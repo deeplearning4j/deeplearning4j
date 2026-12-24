@@ -4096,6 +4096,983 @@ static void runFastBinBinF32(const float* a, const float* b, const float* c, flo
   });
 }
 
+// ============================================================================
+// Wave 105 CPU: Vectorized AVX2+FMA / NEON helpers for bin2+act (AdaIN/F0N),
+// STFT atan2 phase (div+atan+add+sub+gt), less+square, INT divmod, broadcast_to,
+// cast, cmp, cmp+cast, and broadcast Where.
+// ============================================================================
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2,fma"))) static void fastBinBinActRangeAvx2Fma(
+    const float* a, const float* b, float bS, bool bScalar, const float* c, float cS, bool cScalar, float* z,
+    LongType n, FastBinOp op0, FastBinOp op1, bool bRight, bool cRight, float alpha) {
+  const __m256 vbS = _mm256_set1_ps(bS);
+  const __m256 vcS = _mm256_set1_ps(cS);
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vAlpha = _mm256_set1_ps(alpha);
+  const bool isRelu = (alpha == 0.0f);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 va = _mm256_loadu_ps(a + i);
+    __m256 vb = bScalar ? vbS : _mm256_loadu_ps(b + i);
+    __m256 vc = cScalar ? vcS : _mm256_loadu_ps(c + i);
+    __m256 vu;
+    if (op0 == FastBinOp::MUL && op1 == FastBinOp::ADD) {
+      vu = _mm256_fmadd_ps(va, vb, vc);
+    } else if (op0 == FastBinOp::MUL && op1 == FastBinOp::SUB) {
+      vu = cRight ? _mm256_fmsub_ps(va, vb, vc) : _mm256_fnmadd_ps(va, vb, vc);
+    } else {
+      __m256 vt;
+      if (op0 == FastBinOp::ADD) vt = _mm256_add_ps(va, vb);
+      else if (op0 == FastBinOp::MUL) vt = _mm256_mul_ps(va, vb);
+      else if (op0 == FastBinOp::SUB) vt = bRight ? _mm256_sub_ps(va, vb) : _mm256_sub_ps(vb, va);
+      else vt = bRight ? _mm256_div_ps(va, vb) : _mm256_div_ps(vb, va);
+      if (op1 == FastBinOp::ADD) vu = _mm256_add_ps(vt, vc);
+      else if (op1 == FastBinOp::MUL) vu = _mm256_mul_ps(vt, vc);
+      else if (op1 == FastBinOp::SUB) vu = cRight ? _mm256_sub_ps(vt, vc) : _mm256_sub_ps(vc, vt);
+      else vu = cRight ? _mm256_div_ps(vt, vc) : _mm256_div_ps(vc, vt);
+    }
+    __m256 vout;
+    if (isRelu) {
+      vout = _mm256_max_ps(vu, vZero);
+    } else {
+      __m256 vneg = _mm256_mul_ps(vu, vAlpha);
+      __m256 vmask = _mm256_cmp_ps(vu, vZero, _CMP_LT_OQ);
+      vout = _mm256_blendv_ps(vu, vneg, vmask);
+    }
+    _mm256_storeu_ps(z + i, vout);
+  }
+  for (; i < n; ++i) {
+    const float bv = bScalar ? bS : b[i];
+    const float cv = cScalar ? cS : c[i];
+    float t = 0.0f;
+    if (op0 == FastBinOp::ADD) t = a[i] + bv;
+    else if (op0 == FastBinOp::MUL) t = a[i] * bv;
+    else if (op0 == FastBinOp::SUB) t = bRight ? (a[i] - bv) : (bv - a[i]);
+    else t = bRight ? (a[i] / bv) : (bv / a[i]);
+    float u = 0.0f;
+    if (op1 == FastBinOp::ADD) u = t + cv;
+    else if (op1 == FastBinOp::MUL) u = t * cv;
+    else if (op1 == FastBinOp::SUB) u = cRight ? (t - cv) : (cv - t);
+    else u = cRight ? (t / cv) : (cv / t);
+    z[i] = (u < 0.0f) ? (isRelu ? 0.0f : (u * alpha)) : u;
+  }
+}
+
+__attribute__((target("avx2,fma"))) static inline __m256 avx2AtanF32(__m256 x) {
+  const __m256 signMask = _mm256_set1_ps(-0.0f);
+  const __m256 vSign = _mm256_and_ps(x, signMask);
+  const __m256 ax = _mm256_andnot_ps(signMask, x);
+  const __m256 tHi = _mm256_set1_ps(2.414213562373095f);  // tan(3*pi/8)
+  const __m256 tLo = _mm256_set1_ps(0.414213562373095f);  // tan(pi/8)
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vNegOne = _mm256_set1_ps(-1.0f);
+  const __m256 vPi2 = _mm256_set1_ps(1.5707963267948966f);
+  const __m256 vPi4 = _mm256_set1_ps(0.7853981633974483f);
+
+  const __m256 mHi = _mm256_cmp_ps(ax, tHi, _CMP_GT_OQ);
+  const __m256 mMid = _mm256_andnot_ps(mHi, _mm256_cmp_ps(ax, tLo, _CMP_GT_OQ));
+
+  // Region 0: r = ax, y = 0
+  // Region 1: r = (ax - 1) / (ax + 1), y = pi/4
+  // Region 2: r = -1 / ax, y = pi/2
+  const __m256 rMid = _mm256_div_ps(_mm256_sub_ps(ax, vOne), _mm256_add_ps(ax, vOne));
+  const __m256 rHi = _mm256_div_ps(vNegOne, ax);
+  __m256 r = _mm256_blendv_ps(ax, rMid, mMid);
+  r = _mm256_blendv_ps(r, rHi, mHi);
+
+  __m256 y = _mm256_blendv_ps(_mm256_setzero_ps(), vPi4, mMid);
+  y = _mm256_blendv_ps(y, vPi2, mHi);
+
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  __m256 p = _mm256_set1_ps(8.05374449538e-2f);
+  p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(-1.38776856032e-1f));
+  p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(1.99777106478e-1f));
+  p = _mm256_fmadd_ps(p, r2, _mm256_set1_ps(-3.33329491539e-1f));
+  p = _mm256_fmadd_ps(_mm256_mul_ps(p, r2), r, r);
+  return _mm256_or_ps(_mm256_add_ps(y, p), vSign);
+}
+
+__attribute__((target("avx2,fma"))) static void fastStftAtan2PhaseRangeAvx2Fma(
+    const float* im, const float* re, float* atanOut, float* addOut, float* subOut, uint8_t* gtOut,
+    LongType n, float cAdd, float cSub, bool subRight, float cGt) {
+  const __m256 vAdd = _mm256_set1_ps(cAdd);
+  const __m256 vSub = _mm256_set1_ps(cSub);
+  const __m256 vGt = _mm256_set1_ps(cGt);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 vim = _mm256_loadu_ps(im + i);
+    __m256 vre = _mm256_loadu_ps(re + i);
+    __m256 vat = avx2AtanF32(_mm256_div_ps(vim, vre));
+    if (atanOut != nullptr) _mm256_storeu_ps(atanOut + i, vat);
+    _mm256_storeu_ps(addOut + i, _mm256_add_ps(vat, vAdd));
+    _mm256_storeu_ps(subOut + i, subRight ? _mm256_sub_ps(vat, vSub) : _mm256_sub_ps(vSub, vat));
+    const int mask = _mm256_movemask_ps(_mm256_cmp_ps(vim, vGt, _CMP_GT_OQ));
+    for (int k = 0; k < 8; ++k) gtOut[i + k] = static_cast<uint8_t>((mask >> k) & 1);
+  }
+  for (; i < n; ++i) {
+    const float at = std::atan(im[i] / re[i]);
+    if (atanOut != nullptr) atanOut[i] = at;
+    addOut[i] = at + cAdd;
+    subOut[i] = subRight ? (at - cSub) : (cSub - at);
+    gtOut[i] = (im[i] > cGt) ? 1 : 0;
+  }
+}
+
+__attribute__((target("avx2,fma"))) static void fastLessSquareRangeAvx2(
+    const float* xLess, float thresh, bool threshRight, uint8_t* lessOut, const float* xSq, float* sqOut, LongType n) {
+  const __m256 vTh = _mm256_set1_ps(thresh);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 vx = _mm256_loadu_ps(xLess + i);
+    __m256 vs = (xSq == xLess) ? vx : _mm256_loadu_ps(xSq + i);
+    _mm256_storeu_ps(sqOut + i, _mm256_mul_ps(vs, vs));
+    const int mask = _mm256_movemask_ps(threshRight ? _mm256_cmp_ps(vx, vTh, _CMP_LT_OQ)
+                                                    : _mm256_cmp_ps(vTh, vx, _CMP_LT_OQ));
+    for (int k = 0; k < 8; ++k) lessOut[i + k] = static_cast<uint8_t>((mask >> k) & 1);
+  }
+  for (; i < n; ++i) {
+    lessOut[i] = (threshRight ? (xLess[i] < thresh) : (thresh < xLess[i])) ? 1 : 0;
+    const float s = xSq[i];
+    sqOut[i] = s * s;
+  }
+}
+#elif defined(__aarch64__)
+static void fastBinBinActRangeNeon(const float* a, const float* b, float bS, bool bScalar, const float* c, float cS,
+                                   bool cScalar, float* z, LongType n, FastBinOp op0, FastBinOp op1, bool bRight,
+                                   bool cRight, float alpha) {
+  const float32x4_t vbS = vdupq_n_f32(bS);
+  const float32x4_t vcS = vdupq_n_f32(cS);
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vAlpha = vdupq_n_f32(alpha);
+  const bool isRelu = (alpha == 0.0f);
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t va = vld1q_f32(a + i);
+    float32x4_t vb = bScalar ? vbS : vld1q_f32(b + i);
+    float32x4_t vc = cScalar ? vcS : vld1q_f32(c + i);
+    float32x4_t vu;
+    if (op0 == FastBinOp::MUL && op1 == FastBinOp::ADD) {
+      vu = vfmaq_f32(vc, va, vb);
+    } else if (op0 == FastBinOp::MUL && op1 == FastBinOp::SUB) {
+      vu = cRight ? vsubq_f32(vmulq_f32(va, vb), vc) : vfmsq_f32(vc, va, vb);
+    } else {
+      float32x4_t vt;
+      if (op0 == FastBinOp::ADD) vt = vaddq_f32(va, vb);
+      else if (op0 == FastBinOp::MUL) vt = vmulq_f32(va, vb);
+      else if (op0 == FastBinOp::SUB) vt = bRight ? vsubq_f32(va, vb) : vsubq_f32(vb, va);
+      else vt = bRight ? vdivq_f32(va, vb) : vdivq_f32(vb, va);
+      if (op1 == FastBinOp::ADD) vu = vaddq_f32(vt, vc);
+      else if (op1 == FastBinOp::MUL) vu = vmulq_f32(vt, vc);
+      else if (op1 == FastBinOp::SUB) vu = cRight ? vsubq_f32(vt, vc) : vsubq_f32(vc, vt);
+      else vu = cRight ? vdivq_f32(vt, vc) : vdivq_f32(vc, vt);
+    }
+    float32x4_t vout = isRelu ? vmaxq_f32(vu, vZero)
+                              : vbslq_f32(vcltq_f32(vu, vZero), vmulq_f32(vu, vAlpha), vu);
+    vst1q_f32(z + i, vout);
+  }
+  for (; i < n; ++i) {
+    const float bv = bScalar ? bS : b[i];
+    const float cv = cScalar ? cS : c[i];
+    float t = 0.0f;
+    if (op0 == FastBinOp::ADD) t = a[i] + bv;
+    else if (op0 == FastBinOp::MUL) t = a[i] * bv;
+    else if (op0 == FastBinOp::SUB) t = bRight ? (a[i] - bv) : (bv - a[i]);
+    else t = bRight ? (a[i] / bv) : (bv / a[i]);
+    float u = 0.0f;
+    if (op1 == FastBinOp::ADD) u = t + cv;
+    else if (op1 == FastBinOp::MUL) u = t * cv;
+    else if (op1 == FastBinOp::SUB) u = cRight ? (t - cv) : (cv - t);
+    else u = cRight ? (t / cv) : (cv / t);
+    z[i] = (u < 0.0f) ? (isRelu ? 0.0f : (u * alpha)) : u;
+  }
+}
+
+static inline float32x4_t neonAtanF32(float32x4_t x) {
+  const uint32x4_t signMask = vdupq_n_u32(0x80000000u);
+  const uint32x4_t vSign = vandq_u32(vreinterpretq_u32_f32(x), signMask);
+  const float32x4_t ax = vabsq_f32(x);
+  const float32x4_t tHi = vdupq_n_f32(2.414213562373095f);
+  const float32x4_t tLo = vdupq_n_f32(0.414213562373095f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vNegOne = vdupq_n_f32(-1.0f);
+  const float32x4_t vPi2 = vdupq_n_f32(1.5707963267948966f);
+  const float32x4_t vPi4 = vdupq_n_f32(0.7853981633974483f);
+
+  const uint32x4_t mHi = vcgtq_f32(ax, tHi);
+  const uint32x4_t mMid = vbicq_u32(vcgtq_f32(ax, tLo), mHi);
+  const float32x4_t rMid = vdivq_f32(vsubq_f32(ax, vOne), vaddq_f32(ax, vOne));
+  const float32x4_t rHi = vdivq_f32(vNegOne, ax);
+  float32x4_t r = vbslq_f32(mMid, rMid, ax);
+  r = vbslq_f32(mHi, rHi, r);
+
+  float32x4_t y = vbslq_f32(mMid, vPi4, vdupq_n_f32(0.0f));
+  y = vbslq_f32(mHi, vPi2, y);
+
+  const float32x4_t r2 = vmulq_f32(r, r);
+  float32x4_t p = vdupq_n_f32(8.05374449538e-2f);
+  p = vfmaq_f32(vdupq_n_f32(-1.38776856032e-1f), p, r2);
+  p = vfmaq_f32(vdupq_n_f32(1.99777106478e-1f), p, r2);
+  p = vfmaq_f32(vdupq_n_f32(-3.33329491539e-1f), p, r2);
+  p = vfmaq_f32(r, vmulq_f32(p, r2), r);
+  return vreinterpretq_f32_u32(vorrq_u32(vreinterpretq_u32_f32(vaddq_f32(y, p)), vSign));
+}
+
+static void fastStftAtan2PhaseRangeNeon(const float* im, const float* re, float* atanOut, float* addOut, float* subOut,
+                                        uint8_t* gtOut, LongType n, float cAdd, float cSub, bool subRight, float cGt) {
+  const float32x4_t vAdd = vdupq_n_f32(cAdd);
+  const float32x4_t vSub = vdupq_n_f32(cSub);
+  const float32x4_t vGt = vdupq_n_f32(cGt);
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t vim = vld1q_f32(im + i);
+    float32x4_t vre = vld1q_f32(re + i);
+    float32x4_t vat = neonAtanF32(vdivq_f32(vim, vre));
+    if (atanOut != nullptr) vst1q_f32(atanOut + i, vat);
+    vst1q_f32(addOut + i, vaddq_f32(vat, vAdd));
+    vst1q_f32(subOut + i, subRight ? vsubq_f32(vat, vSub) : vsubq_f32(vSub, vat));
+    uint32x4_t m = vcgtq_f32(vim, vGt);
+    gtOut[i] = static_cast<uint8_t>(vgetq_lane_u32(m, 0) & 1u);
+    gtOut[i + 1] = static_cast<uint8_t>(vgetq_lane_u32(m, 1) & 1u);
+    gtOut[i + 2] = static_cast<uint8_t>(vgetq_lane_u32(m, 2) & 1u);
+    gtOut[i + 3] = static_cast<uint8_t>(vgetq_lane_u32(m, 3) & 1u);
+  }
+  for (; i < n; ++i) {
+    const float at = std::atan(im[i] / re[i]);
+    if (atanOut != nullptr) atanOut[i] = at;
+    addOut[i] = at + cAdd;
+    subOut[i] = subRight ? (at - cSub) : (cSub - at);
+    gtOut[i] = (im[i] > cGt) ? 1 : 0;
+  }
+}
+
+static void fastLessSquareRangeNeon(const float* xLess, float thresh, bool threshRight, uint8_t* lessOut,
+                                    const float* xSq, float* sqOut, LongType n) {
+  const float32x4_t vTh = vdupq_n_f32(thresh);
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t vx = vld1q_f32(xLess + i);
+    float32x4_t vs = (xSq == xLess) ? vx : vld1q_f32(xSq + i);
+    vst1q_f32(sqOut + i, vmulq_f32(vs, vs));
+    uint32x4_t m = threshRight ? vcltq_f32(vx, vTh) : vcltq_f32(vTh, vx);
+    lessOut[i] = static_cast<uint8_t>(vgetq_lane_u32(m, 0) & 1u);
+    lessOut[i + 1] = static_cast<uint8_t>(vgetq_lane_u32(m, 1) & 1u);
+    lessOut[i + 2] = static_cast<uint8_t>(vgetq_lane_u32(m, 2) & 1u);
+    lessOut[i + 3] = static_cast<uint8_t>(vgetq_lane_u32(m, 3) & 1u);
+  }
+  for (; i < n; ++i) {
+    lessOut[i] = (threshRight ? (xLess[i] < thresh) : (thresh < xLess[i])) ? 1 : 0;
+    const float s = xSq[i];
+    sqOut[i] = s * s;
+  }
+}
+#endif
+
+static void runFastBinBinActF32(const float* a, const float* b, const float* c, float* z, LongType zLen, FastBinOp op0,
+                                FastBinOp op1, bool bRight, bool cRight, FastBinMode bMode, LongType bMid,
+                                FastBinMode cMode, LongType cMid, LongType inner, float alpha) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  auto execSlice = [&](const float* ap, const float* bp, float bS, bool bScalar, const float* cp, float cS,
+                       bool cScalar, float* zp, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastBinBinActRangeAvx2Fma(ap, bp, bS, bScalar, cp, cS, cScalar, zp, n, op0, op1, bRight, cRight, alpha);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastBinBinActRangeNeon(ap, bp, bS, bScalar, cp, cS, cScalar, zp, n, op0, op1, bRight, cRight, alpha);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    const bool isRelu = (alpha == 0.0f);
+    for (LongType i = 0; i < n; ++i) {
+      const float bv = bScalar ? bS : bp[i];
+      const float cv = cScalar ? cS : cp[i];
+      float t = 0.0f;
+      if (op0 == FastBinOp::ADD) t = ap[i] + bv;
+      else if (op0 == FastBinOp::MUL) t = ap[i] * bv;
+      else if (op0 == FastBinOp::SUB) t = bRight ? (ap[i] - bv) : (bv - ap[i]);
+      else t = bRight ? (ap[i] / bv) : (bv / ap[i]);
+      float u = 0.0f;
+      if (op1 == FastBinOp::ADD) u = t + cv;
+      else if (op1 == FastBinOp::MUL) u = t * cv;
+      else if (op1 == FastBinOp::SUB) u = cRight ? (t - cv) : (cv - t);
+      else u = cRight ? (t / cv) : (cv / t);
+      zp[i] = (u < 0.0f) ? (isRelu ? 0.0f : (u * alpha)) : u;
+    }
+  };
+  const bool bFlatOrScalar = (bMode == FastBinMode::FLAT || bMode == FastBinMode::SCALAR_B);
+  const bool cFlatOrScalar = (cMode == FastBinMode::FLAT || cMode == FastBinMode::SCALAR_B);
+  if (bFlatOrScalar && cFlatOrScalar) {
+    const bool bScalar = (bMode == FastBinMode::SCALAR_B);
+    const bool cScalar = (cMode == FastBinMode::SCALAR_B);
+    const float bS = bScalar ? b[0] : 0.0f;
+    const float cS = cScalar ? c[0] : 0.0f;
+    runFastFlatParallel(zLen, 16384, 8192, [&](LongType s0, LongType s1) {
+      execSlice(a + s0, bScalar ? nullptr : (b + s0), bS, bScalar, cScalar ? nullptr : (c + s0), cS, cScalar, z + s0,
+                s1 - s0);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 16384, 8192, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      const bool bSc = (bMode == FastBinMode::SCALAR_B || bMode == FastBinMode::ROW_CONST_B);
+      const float bS = (bMode == FastBinMode::SCALAR_B) ? b[0]
+                       : ((bMode == FastBinMode::ROW_CONST_B) ? b[r % bMid] : 0.0f);
+      const float* bp = (bMode == FastBinMode::FLAT) ? (b + off) : ((bMode == FastBinMode::LAST_AXIS_B) ? b : nullptr);
+      const bool cSc = (cMode == FastBinMode::SCALAR_B || cMode == FastBinMode::ROW_CONST_B);
+      const float cS = (cMode == FastBinMode::SCALAR_B) ? c[0]
+                       : ((cMode == FastBinMode::ROW_CONST_B) ? c[r % cMid] : 0.0f);
+      const float* cp = (cMode == FastBinMode::FLAT) ? (c + off) : ((cMode == FastBinMode::LAST_AXIS_B) ? c : nullptr);
+      execSlice(a + off, bp, bS, bSc, cp, cS, cSc, z + off, inner);
+    }
+  });
+}
+
+static void runFastStftAtan2PhaseF32(const float* im, const float* re, float* atanOut, float* addOut, float* subOut,
+                                     uint8_t* gtOut, LongType len, float cAdd, float cSub, bool subRight, float cGt) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  runFastFlatParallel(len, 8192, 4096, [&](LongType s0, LongType s1) {
+    const LongType n = s1 - s0;
+    float* ao = (atanOut != nullptr) ? (atanOut + s0) : nullptr;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastStftAtan2PhaseRangeAvx2Fma(im + s0, re + s0, ao, addOut + s0, subOut + s0, gtOut + s0, n, cAdd, cSub,
+                                     subRight, cGt);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastStftAtan2PhaseRangeNeon(im + s0, re + s0, ao, addOut + s0, subOut + s0, gtOut + s0, n, cAdd, cSub, subRight,
+                                cGt);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float at = std::atan(im[s0 + i] / re[s0 + i]);
+      if (ao != nullptr) ao[i] = at;
+      addOut[s0 + i] = at + cAdd;
+      subOut[s0 + i] = subRight ? (at - cSub) : (cSub - at);
+      gtOut[s0 + i] = (im[s0 + i] > cGt) ? 1 : 0;
+    }
+  });
+}
+
+static void runFastLessSquareF32(const float* xLess, float thresh, bool threshRight, uint8_t* lessOut,
+                                 const float* xSq, float* sqOut, LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  runFastFlatParallel(len, 16384, 8192, [&](LongType s0, LongType s1) {
+    const LongType n = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastLessSquareRangeAvx2(xLess + s0, thresh, threshRight, lessOut + s0, xSq + s0, sqOut + s0, n);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastLessSquareRangeNeon(xLess + s0, thresh, threshRight, lessOut + s0, xSq + s0, sqOut + s0, n);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      lessOut[s0 + i] = (threshRight ? (xLess[s0 + i] < thresh) : (thresh < xLess[s0 + i])) ? 1 : 0;
+      const float s = xSq[s0 + i];
+      sqOut[s0 + i] = s * s;
+    }
+  });
+}
+
+template <typename T>
+static bool runFastDivModIntTyped(const T* a, const T* b, T* qOut, T* rOut, LongType zLen, FastBinMode mode,
+                                  LongType mid, LongType inner) {
+  auto divModPair = [](T x, T d, T& q, T& r) {
+    q = x / d;
+    r = x % d;
+    if (r != 0 && ((r < 0) != (d < 0))) {
+      q -= 1;
+      r += d;
+    }
+  };
+  if (mode == FastBinMode::SCALAR_B) {
+    const T d = b[0];
+    if (d == 0) return false;
+    if (d > 0 && (d & (d - 1)) == 0) {
+      int shift = 0;
+      T tmp = d;
+      while (tmp > 1) { tmp >>= 1; ++shift; }
+      const T mask = d - 1;
+      for (LongType i = 0; i < zLen; ++i) {
+        const T x = a[i];
+        qOut[i] = x >> shift;
+        rOut[i] = x & mask;
+      }
+      return true;
+    }
+    for (LongType i = 0; i < zLen; ++i) {
+      divModPair(a[i], d, qOut[i], rOut[i]);
+    }
+    return true;
+  }
+  if (mode == FastBinMode::FLAT) {
+    for (LongType i = 0; i < zLen; ++i) {
+      if (b[i] == 0) return false;
+    }
+    for (LongType i = 0; i < zLen; ++i) {
+      divModPair(a[i], b[i], qOut[i], rOut[i]);
+    }
+    return true;
+  }
+  if (mode == FastBinMode::ROW_CONST_B) {
+    for (LongType m = 0; m < mid; ++m) {
+      if (b[m] == 0) return false;
+    }
+    const LongType numRows = zLen / inner;
+    for (LongType r = 0; r < numRows; ++r) {
+      const T d = b[r % mid];
+      const LongType off = r * inner;
+      for (LongType j = 0; j < inner; ++j) {
+        divModPair(a[off + j], d, qOut[off + j], rOut[off + j]);
+      }
+    }
+    return true;
+  }
+  if (mode == FastBinMode::LAST_AXIS_B) {
+    for (LongType j = 0; j < inner; ++j) {
+      if (b[j] == 0) return false;
+    }
+    const LongType numRows = zLen / inner;
+    for (LongType r = 0; r < numRows; ++r) {
+      const LongType off = r * inner;
+      for (LongType j = 0; j < inner; ++j) {
+        divModPair(a[off + j], b[j], qOut[off + j], rOut[off + j]);
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+template <typename T>
+static void runFastBroadcastToTyped(const T* src, T* dst, LongType zLen, FastBinMode mode, LongType mid,
+                                    LongType inner) {
+  if (mode == FastBinMode::FLAT) {
+    if (src != dst) std::memcpy(dst, src, static_cast<size_t>(zLen) * sizeof(T));
+    return;
+  }
+  if (mode == FastBinMode::SCALAR_B) {
+    const T v = src[0];
+    std::fill_n(dst, static_cast<size_t>(zLen), v);
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  if (mode == FastBinMode::ROW_CONST_B) {
+    runFastRowsParallel(numRows, zLen, 131072, 65536, [&](LongType r0, LongType r1) {
+      for (LongType r = r0; r < r1; ++r) {
+        std::fill_n(dst + r * inner, static_cast<size_t>(inner), src[r % mid]);
+      }
+    });
+    return;
+  }
+  if (mode == FastBinMode::LAST_AXIS_B) {
+    const size_t rowBytes = static_cast<size_t>(inner) * sizeof(T);
+    runFastRowsParallel(numRows, zLen, 131072, 65536, [&](LongType r0, LongType r1) {
+      for (LongType r = r0; r < r1; ++r) {
+        std::memcpy(dst + r * inner, src, rowBytes);
+      }
+    });
+  }
+}
+
+enum class FastCmpOp { LT, GT, GE, LE, EQ, NE };
+
+static inline bool parseFastCmpOp(const std::string& nm, FastCmpOp& outOp) {
+  if (nm == "less") { outOp = FastCmpOp::LT; return true; }
+  if (nm == "greater") { outOp = FastCmpOp::GT; return true; }
+  if (nm == "greater_equal") { outOp = FastCmpOp::GE; return true; }
+  if (nm == "less_equal") { outOp = FastCmpOp::LE; return true; }
+  if (nm == "equals") { outOp = FastCmpOp::EQ; return true; }
+  if (nm == "not_equals") { outOp = FastCmpOp::NE; return true; }
+  return false;
+}
+
+template <typename T>
+static inline uint8_t evalFastCmpScalar(T lhs, T rhs, FastCmpOp op) {
+  switch (op) {
+    case FastCmpOp::LT: return (lhs < rhs) ? 1 : 0;
+    case FastCmpOp::GT: return (lhs > rhs) ? 1 : 0;
+    case FastCmpOp::GE: return (lhs >= rhs) ? 1 : 0;
+    case FastCmpOp::LE: return (lhs <= rhs) ? 1 : 0;
+    case FastCmpOp::EQ: return (lhs == rhs) ? 1 : 0;
+    case FastCmpOp::NE: return (lhs != rhs) ? 1 : 0;
+  }
+  return 0;
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+template <FastCmpOp Op>
+__attribute__((always_inline, target("avx2"))) static inline __m256 fastCmpF32MaskAvx2(__m256 va, __m256 vb) {
+  if constexpr (Op == FastCmpOp::LT) return _mm256_cmp_ps(va, vb, _CMP_LT_OQ);
+  else if constexpr (Op == FastCmpOp::GT) return _mm256_cmp_ps(va, vb, _CMP_GT_OQ);
+  else if constexpr (Op == FastCmpOp::GE) return _mm256_cmp_ps(va, vb, _CMP_GE_OQ);
+  else if constexpr (Op == FastCmpOp::LE) return _mm256_cmp_ps(va, vb, _CMP_LE_OQ);
+  else if constexpr (Op == FastCmpOp::EQ) return _mm256_cmp_ps(va, vb, _CMP_EQ_OQ);
+  else return _mm256_cmp_ps(va, vb, _CMP_NEQ_UQ);
+}
+
+template <typename OutT, bool InvertBool>
+__attribute__((always_inline, target("avx2"))) static inline void fastStoreCmpMask8Avx2(__m256 m, OutT* dst) {
+  if constexpr (std::is_same<OutT, float>::value) {
+    const __m256 vOne = _mm256_set1_ps(1.0f);
+    const __m256 res = InvertBool ? _mm256_andnot_ps(m, vOne) : _mm256_and_ps(m, vOne);
+    _mm256_storeu_ps(dst, res);
+  } else if constexpr (std::is_same<OutT, int32_t>::value) {
+    const __m256i mi = _mm256_castps_si256(m);
+    const __m256i vOne = _mm256_set1_epi32(1);
+    const __m256i res = InvertBool ? _mm256_andnot_si256(mi, vOne) : _mm256_and_si256(mi, vOne);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), res);
+  } else if constexpr (std::is_same<OutT, int64_t>::value) {
+    const __m256i mi = _mm256_castps_si256(m);
+    const __m128i lo = _mm256_castsi256_si128(mi);
+    const __m128i hi = _mm256_extracti128_si256(mi, 1);
+    const __m256i lo64 = _mm256_cvtepi32_epi64(lo);
+    const __m256i hi64 = _mm256_cvtepi32_epi64(hi);
+    const __m256i vOne = _mm256_set1_epi64x(1);
+    const __m256i rLo = InvertBool ? _mm256_andnot_si256(lo64, vOne) : _mm256_and_si256(lo64, vOne);
+    const __m256i rHi = InvertBool ? _mm256_andnot_si256(hi64, vOne) : _mm256_and_si256(hi64, vOne);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), rLo);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 4), rHi);
+  }
+}
+
+template <typename OutT, bool InvertBool, FastCmpOp Op>
+__attribute__((target("avx2"))) static void fastCmpF32FlatAvx2(const float* __restrict__ a, const float* __restrict__ b,
+                                                               OutT* __restrict__ z, LongType n) {
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256 m = fastCmpF32MaskAvx2<Op>(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i));
+    fastStoreCmpMask8Avx2<OutT, InvertBool>(m, z + i);
+  }
+  for (; i < n; ++i) {
+    uint8_t bit = 0;
+    if constexpr (Op == FastCmpOp::LT) bit = (a[i] < b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GT) bit = (a[i] > b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GE) bit = (a[i] >= b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::LE) bit = (a[i] <= b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::EQ) bit = (a[i] == b[i]) ? 1 : 0;
+    else bit = (a[i] != b[i]) ? 1 : 0;
+    z[i] = static_cast<OutT>(InvertBool ? static_cast<uint8_t>(bit ^ 1u) : bit);
+  }
+}
+
+template <typename OutT, bool InvertBool, FastCmpOp Op, bool ScalarOnRight>
+__attribute__((target("avx2"))) static void fastCmpF32ScalarAvx2(const float* __restrict__ v, float s,
+                                                                 OutT* __restrict__ z, LongType n) {
+  const __m256 vs = _mm256_set1_ps(s);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256 vv = _mm256_loadu_ps(v + i);
+    const __m256 m = ScalarOnRight ? fastCmpF32MaskAvx2<Op>(vv, vs) : fastCmpF32MaskAvx2<Op>(vs, vv);
+    fastStoreCmpMask8Avx2<OutT, InvertBool>(m, z + i);
+  }
+  for (; i < n; ++i) {
+    const float lhs = ScalarOnRight ? v[i] : s;
+    const float rhs = ScalarOnRight ? s : v[i];
+    uint8_t bit = 0;
+    if constexpr (Op == FastCmpOp::LT) bit = (lhs < rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GT) bit = (lhs > rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GE) bit = (lhs >= rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::LE) bit = (lhs <= rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::EQ) bit = (lhs == rhs) ? 1 : 0;
+    else bit = (lhs != rhs) ? 1 : 0;
+    z[i] = static_cast<OutT>(InvertBool ? static_cast<uint8_t>(bit ^ 1u) : bit);
+  }
+}
+#elif defined(__aarch64__)
+template <FastCmpOp Op>
+static inline uint32x4_t fastCmpF32MaskNeon(float32x4_t va, float32x4_t vb) {
+  if constexpr (Op == FastCmpOp::LT) return vcltq_f32(va, vb);
+  else if constexpr (Op == FastCmpOp::GT) return vcgtq_f32(va, vb);
+  else if constexpr (Op == FastCmpOp::GE) return vcgeq_f32(va, vb);
+  else if constexpr (Op == FastCmpOp::LE) return vcleq_f32(va, vb);
+  else if constexpr (Op == FastCmpOp::EQ) return vceqq_f32(va, vb);
+  else return vmvnq_u32(vceqq_f32(va, vb));
+}
+
+template <typename OutT, bool InvertBool>
+static inline void fastStoreCmpMask4Neon(uint32x4_t m, OutT* dst) {
+  if constexpr (InvertBool) m = vmvnq_u32(m);
+  if constexpr (std::is_same<OutT, float>::value) {
+    vst1q_f32(dst, vbslq_f32(m, vdupq_n_f32(1.0f), vdupq_n_f32(0.0f)));
+  } else if constexpr (std::is_same<OutT, int32_t>::value) {
+    vst1q_s32(dst, vandq_s32(vreinterpretq_s32_u32(m), vdupq_n_s32(1)));
+  } else if constexpr (std::is_same<OutT, int64_t>::value) {
+    const int32x4_t ones = vandq_s32(vreinterpretq_s32_u32(m), vdupq_n_s32(1));
+    vst1q_s64(dst, vmovl_s32(vget_low_s32(ones)));
+    vst1q_s64(dst + 2, vmovl_s32(vget_high_s32(ones)));
+  }
+}
+
+template <typename OutT, bool InvertBool, FastCmpOp Op>
+static void fastCmpF32FlatNeon(const float* __restrict__ a, const float* __restrict__ b,
+                               OutT* __restrict__ z, LongType n) {
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    fastStoreCmpMask4Neon<OutT, InvertBool>(fastCmpF32MaskNeon<Op>(vld1q_f32(a + i), vld1q_f32(b + i)), z + i);
+  }
+  for (; i < n; ++i) {
+    uint8_t bit = 0;
+    if constexpr (Op == FastCmpOp::LT) bit = (a[i] < b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GT) bit = (a[i] > b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GE) bit = (a[i] >= b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::LE) bit = (a[i] <= b[i]) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::EQ) bit = (a[i] == b[i]) ? 1 : 0;
+    else bit = (a[i] != b[i]) ? 1 : 0;
+    z[i] = static_cast<OutT>(InvertBool ? static_cast<uint8_t>(bit ^ 1u) : bit);
+  }
+}
+
+template <typename OutT, bool InvertBool, FastCmpOp Op, bool ScalarOnRight>
+static void fastCmpF32ScalarNeon(const float* __restrict__ v, float s, OutT* __restrict__ z, LongType n) {
+  const float32x4_t vs = vdupq_n_f32(s);
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t vv = vld1q_f32(v + i);
+    const uint32x4_t m = ScalarOnRight ? fastCmpF32MaskNeon<Op>(vv, vs) : fastCmpF32MaskNeon<Op>(vs, vv);
+    fastStoreCmpMask4Neon<OutT, InvertBool>(m, z + i);
+  }
+  for (; i < n; ++i) {
+    const float lhs = ScalarOnRight ? v[i] : s;
+    const float rhs = ScalarOnRight ? s : v[i];
+    uint8_t bit = 0;
+    if constexpr (Op == FastCmpOp::LT) bit = (lhs < rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GT) bit = (lhs > rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GE) bit = (lhs >= rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::LE) bit = (lhs <= rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::EQ) bit = (lhs == rhs) ? 1 : 0;
+    else bit = (lhs != rhs) ? 1 : 0;
+    z[i] = static_cast<OutT>(InvertBool ? static_cast<uint8_t>(bit ^ 1u) : bit);
+  }
+}
+#endif
+
+template <typename T, typename OutT, bool InvertBool, FastCmpOp Op>
+static void runFastCmpOutLoopTyped(const T* __restrict__ a, const T* __restrict__ b, OutT* __restrict__ z,
+                                   LongType zLen, FastBinMode mode, LongType mid, LongType inner) {
+  constexpr bool kSimdF32 = std::is_same<T, float>::value &&
+                            (std::is_same<OutT, float>::value || std::is_same<OutT, int64_t>::value ||
+                             std::is_same<OutT, int32_t>::value);
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#endif
+  auto cmpBit = [](T lhs, T rhs) -> uint8_t {
+    if constexpr (Op == FastCmpOp::LT) return (lhs < rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GT) return (lhs > rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::GE) return (lhs >= rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::LE) return (lhs <= rhs) ? 1 : 0;
+    else if constexpr (Op == FastCmpOp::EQ) return (lhs == rhs) ? 1 : 0;
+    else return (lhs != rhs) ? 1 : 0;
+  };
+  auto writeVal = [&](T lhs, T rhs) -> OutT {
+    const uint8_t bit = cmpBit(lhs, rhs);
+    const uint8_t v = InvertBool ? static_cast<uint8_t>(bit ^ 1u) : bit;
+    return static_cast<OutT>(v);
+  };
+  if (mode == FastBinMode::FLAT) {
+    runFastFlatParallel(zLen, 131072, 65536, [&](LongType s0, LongType s1) {
+      if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) { fastCmpF32FlatAvx2<OutT, InvertBool, Op>(a + s0, b + s0, z + s0, s1 - s0); return; }
+#elif defined(__aarch64__)
+        fastCmpF32FlatNeon<OutT, InvertBool, Op>(a + s0, b + s0, z + s0, s1 - s0); return;
+#endif
+      }
+      for (LongType i = s0; i < s1; ++i) z[i] = writeVal(a[i], b[i]);
+    });
+    return;
+  }
+  if (mode == FastBinMode::SCALAR_B) {
+    const T bs = b[0];
+    runFastFlatParallel(zLen, 131072, 65536, [&](LongType s0, LongType s1) {
+      if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) { fastCmpF32ScalarAvx2<OutT, InvertBool, Op, true>(a + s0, bs, z + s0, s1 - s0); return; }
+#elif defined(__aarch64__)
+        fastCmpF32ScalarNeon<OutT, InvertBool, Op, true>(a + s0, bs, z + s0, s1 - s0); return;
+#endif
+      }
+      for (LongType i = s0; i < s1; ++i) z[i] = writeVal(a[i], bs);
+    });
+    return;
+  }
+  if (mode == FastBinMode::SCALAR_A) {
+    const T as = a[0];
+    runFastFlatParallel(zLen, 131072, 65536, [&](LongType s0, LongType s1) {
+      if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) { fastCmpF32ScalarAvx2<OutT, InvertBool, Op, false>(b + s0, as, z + s0, s1 - s0); return; }
+#elif defined(__aarch64__)
+        fastCmpF32ScalarNeon<OutT, InvertBool, Op, false>(b + s0, as, z + s0, s1 - s0); return;
+#endif
+      }
+      for (LongType i = s0; i < s1; ++i) z[i] = writeVal(as, b[i]);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 131072, 65536, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      if (mode == FastBinMode::ROW_CONST_B) {
+        const T bs = b[r % mid];
+        if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (useAvx2) { fastCmpF32ScalarAvx2<OutT, InvertBool, Op, true>(a + off, bs, z + off, inner); continue; }
+#elif defined(__aarch64__)
+          fastCmpF32ScalarNeon<OutT, InvertBool, Op, true>(a + off, bs, z + off, inner); continue;
+#endif
+        }
+        for (LongType j = 0; j < inner; ++j) z[off + j] = writeVal(a[off + j], bs);
+      } else if (mode == FastBinMode::LAST_AXIS_B) {
+        if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (useAvx2) { fastCmpF32FlatAvx2<OutT, InvertBool, Op>(a + off, b, z + off, inner); continue; }
+#elif defined(__aarch64__)
+          fastCmpF32FlatNeon<OutT, InvertBool, Op>(a + off, b, z + off, inner); continue;
+#endif
+        }
+        for (LongType j = 0; j < inner; ++j) z[off + j] = writeVal(a[off + j], b[j]);
+      } else if (mode == FastBinMode::ROW_CONST_A) {
+        const T as = a[r % mid];
+        if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (useAvx2) { fastCmpF32ScalarAvx2<OutT, InvertBool, Op, false>(b + off, as, z + off, inner); continue; }
+#elif defined(__aarch64__)
+          fastCmpF32ScalarNeon<OutT, InvertBool, Op, false>(b + off, as, z + off, inner); continue;
+#endif
+        }
+        for (LongType j = 0; j < inner; ++j) z[off + j] = writeVal(as, b[off + j]);
+      } else {
+        if constexpr (kSimdF32) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (useAvx2) { fastCmpF32FlatAvx2<OutT, InvertBool, Op>(a, b + off, z + off, inner); continue; }
+#elif defined(__aarch64__)
+          fastCmpF32FlatNeon<OutT, InvertBool, Op>(a, b + off, z + off, inner); continue;
+#endif
+        }
+        for (LongType j = 0; j < inner; ++j) z[off + j] = writeVal(a[j], b[off + j]);
+      }
+    }
+  });
+}
+
+template <typename T, typename OutT, bool InvertBool>
+static void runFastCmpOutTyped(const T* a, const T* b, OutT* z, LongType zLen, FastCmpOp op, FastBinMode mode,
+                               LongType mid, LongType inner) {
+  switch (op) {
+    case FastCmpOp::LT: runFastCmpOutLoopTyped<T, OutT, InvertBool, FastCmpOp::LT>(a, b, z, zLen, mode, mid, inner); return;
+    case FastCmpOp::GT: runFastCmpOutLoopTyped<T, OutT, InvertBool, FastCmpOp::GT>(a, b, z, zLen, mode, mid, inner); return;
+    case FastCmpOp::GE: runFastCmpOutLoopTyped<T, OutT, InvertBool, FastCmpOp::GE>(a, b, z, zLen, mode, mid, inner); return;
+    case FastCmpOp::LE: runFastCmpOutLoopTyped<T, OutT, InvertBool, FastCmpOp::LE>(a, b, z, zLen, mode, mid, inner); return;
+    case FastCmpOp::EQ: runFastCmpOutLoopTyped<T, OutT, InvertBool, FastCmpOp::EQ>(a, b, z, zLen, mode, mid, inner); return;
+    case FastCmpOp::NE: runFastCmpOutLoopTyped<T, OutT, InvertBool, FastCmpOp::NE>(a, b, z, zLen, mode, mid, inner); return;
+  }
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((target("avx2,fma"))) static void fastIstftSin6RangeAvx2Fma(const float* magA, const float* magB,
+                                                                           const float* x1A, const float* x1B,
+                                                                           float* re, float* im, LongType n) {
+  const bool sameX1 = (x1A == x1B);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    __m256 vmagA = _mm256_loadu_ps(magA + i);
+    __m256 vmagB = (magB == magA) ? vmagA : _mm256_loadu_ps(magB + i);
+    __m256 vx1A = _mm256_loadu_ps(x1A + i);
+    __m256 vpA, vdummy;
+    avx2SinCosF32(vx1A, vpA, vdummy);
+    if (sameX1) {
+      __m256 vs, vc;
+      avx2SinCosF32(vpA, vs, vc);
+      _mm256_storeu_ps(re + i, _mm256_mul_ps(vmagA, vc));
+      _mm256_storeu_ps(im + i, _mm256_mul_ps(vmagB, vs));
+    } else {
+      __m256 vsA, vcA, vpB, vsB, vcB;
+      avx2SinCosF32(vpA, vsA, vcA);
+      avx2SinCosF32(_mm256_loadu_ps(x1B + i), vpB, vdummy);
+      avx2SinCosF32(vpB, vsB, vcB);
+      _mm256_storeu_ps(re + i, _mm256_mul_ps(vmagA, vcA));
+      _mm256_storeu_ps(im + i, _mm256_mul_ps(vmagB, vsB));
+    }
+  }
+  for (; i < n; ++i) {
+    const float pA = std::sin(x1A[i]);
+    const float pB = sameX1 ? pA : std::sin(x1B[i]);
+    re[i] = magA[i] * std::cos(pA);
+    im[i] = magB[i] * std::sin(pB);
+  }
+}
+#elif defined(__aarch64__)
+static void fastIstftSin6RangeNeon(const float* magA, const float* magB, const float* x1A, const float* x1B,
+                                   float* re, float* im, LongType n) {
+  const bool sameX1 = (x1A == x1B);
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t vmagA = vld1q_f32(magA + i);
+    float32x4_t vmagB = (magB == magA) ? vmagA : vld1q_f32(magB + i);
+    float32x4_t vx1A = vld1q_f32(x1A + i);
+    float32x4_t vpA, vdummy;
+    neonSinCosF32(vx1A, vpA, vdummy);
+    if (sameX1) {
+      float32x4_t vs, vc;
+      neonSinCosF32(vpA, vs, vc);
+      vst1q_f32(re + i, vmulq_f32(vmagA, vc));
+      vst1q_f32(im + i, vmulq_f32(vmagB, vs));
+    } else {
+      float32x4_t vsA, vcA, vpB, vsB, vcB;
+      neonSinCosF32(vpA, vsA, vcA);
+      neonSinCosF32(vld1q_f32(x1B + i), vpB, vdummy);
+      neonSinCosF32(vpB, vsB, vcB);
+      vst1q_f32(re + i, vmulq_f32(vmagA, vcA));
+      vst1q_f32(im + i, vmulq_f32(vmagB, vsB));
+    }
+  }
+  for (; i < n; ++i) {
+    const float pA = std::sin(x1A[i]);
+    const float pB = sameX1 ? pA : std::sin(x1B[i]);
+    re[i] = magA[i] * std::cos(pA);
+    im[i] = magB[i] * std::sin(pB);
+  }
+}
+#endif
+
+static void runFastIstftSin6F32(const float* magA, const float* magB, const float* x1A, const float* x1B,
+                                float* re, float* im, LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  runFastFlatParallel(len, 8192, 4096, [&](LongType s0, LongType s1) {
+    const LongType n = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastIstftSin6RangeAvx2Fma(magA + s0, magB + s0, x1A + s0, x1B + s0, re + s0, im + s0, n);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastIstftSin6RangeNeon(magA + s0, magB + s0, x1A + s0, x1B + s0, re + s0, im + s0, n);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    const bool sameX1 = (x1A == x1B);
+    for (LongType i = 0; i < n; ++i) {
+      const float pA = std::sin(x1A[s0 + i]);
+      const float pB = sameX1 ? pA : std::sin(x1B[s0 + i]);
+      re[s0 + i] = magA[s0 + i] * std::cos(pA);
+      im[s0 + i] = magB[s0 + i] * std::sin(pB);
+    }
+  });
+}
+
+template <typename SrcT, typename DstT>
+static void runFastCastTyped(const SrcT* src, DstT* dst, LongType len) {
+  runFastFlatParallel(len, 131072, 65536, [&](LongType s0, LongType s1) {
+    for (LongType i = s0; i < s1; ++i) {
+      if constexpr (std::is_same<DstT, uint8_t>::value) {
+        dst[i] = (src[i] != static_cast<SrcT>(0)) ? 1 : 0;
+      } else if constexpr (std::is_same<SrcT, uint8_t>::value) {
+        dst[i] = (src[i] != 0) ? static_cast<DstT>(1) : static_cast<DstT>(0);
+      } else {
+        dst[i] = static_cast<DstT>(src[i]);
+      }
+    }
+  });
+}
+
+static bool dispatchFastCast(NDArray* srcArr, NDArray* dstArr) {
+  const DataType sdt = srcArr->dataType();
+  const DataType ddt = dstArr->dataType();
+  const LongType len = dstArr->lengthOf();
+  const void* sp = srcArr->bufferWithOffset(0);
+  void* dp = dstArr->bufferWithOffset(0);
+  if (sdt == ddt) {
+    if (sp != dp) std::memcpy(dp, sp, static_cast<size_t>(len) * DataTypeUtils::sizeOfElement(sdt));
+    return true;
+  }
+  auto castFrom = [&](auto* srcPtr) -> bool {
+    using SrcT = typename std::remove_const<typename std::remove_pointer<decltype(srcPtr)>::type>::type;
+    if (ddt == DataType::FLOAT32) { runFastCastTyped<SrcT, float>(srcPtr, static_cast<float*>(dp), len); return true; }
+    if (ddt == DataType::INT64) { runFastCastTyped<SrcT, int64_t>(srcPtr, static_cast<int64_t*>(dp), len); return true; }
+    if (ddt == DataType::INT32) { runFastCastTyped<SrcT, int32_t>(srcPtr, static_cast<int32_t*>(dp), len); return true; }
+    if (ddt == DataType::BOOL) { runFastCastTyped<SrcT, uint8_t>(srcPtr, static_cast<uint8_t*>(dp), len); return true; }
+    return false;
+  };
+  if (sdt == DataType::FLOAT32) return castFrom(static_cast<const float*>(sp));
+  if (sdt == DataType::INT64) return castFrom(static_cast<const int64_t*>(sp));
+  if (sdt == DataType::INT32) return castFrom(static_cast<const int32_t*>(sp));
+  if (sdt == DataType::BOOL) return castFrom(static_cast<const uint8_t*>(sp));
+  return false;
+}
+
+template <typename T>
+static void runFastWhereGeneralTyped(const uint8_t* cond, FastBinMode cMode, LongType cMid, const T* x,
+                                     FastBinMode xMode, LongType xMid, const T* y, FastBinMode yMode, LongType yMid,
+                                     T* z, LongType zLen, LongType inner) {
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 131072, 65536, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      const bool cSc = (cMode == FastBinMode::SCALAR_B || cMode == FastBinMode::ROW_CONST_B);
+      const uint8_t cS = (cMode == FastBinMode::SCALAR_B) ? cond[0]
+                         : ((cMode == FastBinMode::ROW_CONST_B) ? cond[r % cMid] : 0);
+      const uint8_t* cp = (cMode == FastBinMode::FLAT) ? (cond + off)
+                          : ((cMode == FastBinMode::LAST_AXIS_B) ? cond : nullptr);
+      const bool xSc = (xMode == FastBinMode::SCALAR_B || xMode == FastBinMode::ROW_CONST_B);
+      const T xS = (xMode == FastBinMode::SCALAR_B) ? x[0]
+                   : ((xMode == FastBinMode::ROW_CONST_B) ? x[r % xMid] : static_cast<T>(0));
+      const T* xp = (xMode == FastBinMode::FLAT) ? (x + off) : ((xMode == FastBinMode::LAST_AXIS_B) ? x : nullptr);
+      const bool ySc = (yMode == FastBinMode::SCALAR_B || yMode == FastBinMode::ROW_CONST_B);
+      const T yS = (yMode == FastBinMode::SCALAR_B) ? y[0]
+                   : ((yMode == FastBinMode::ROW_CONST_B) ? y[r % yMid] : static_cast<T>(0));
+      const T* yp = (yMode == FastBinMode::FLAT) ? (y + off) : ((yMode == FastBinMode::LAST_AXIS_B) ? y : nullptr);
+      T* zp = z + off;
+      if (cSc) {
+        if (cS != 0) {
+          if (xSc) std::fill_n(zp, static_cast<size_t>(inner), xS);
+          else if (xp != zp) std::memcpy(zp, xp, static_cast<size_t>(inner) * sizeof(T));
+        } else {
+          if (ySc) std::fill_n(zp, static_cast<size_t>(inner), yS);
+          else if (yp != zp) std::memcpy(zp, yp, static_cast<size_t>(inner) * sizeof(T));
+        }
+      } else {
+        for (LongType j = 0; j < inner; ++j) {
+          zp[j] = (cp[j] != 0) ? (xSc ? xS : xp[j]) : (ySc ? yS : yp[j]);
+        }
+      }
+    }
+  });
+}
+
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
 // are shared with CpuIRBuilder's kEngineCpuMlir profile
 // (kernelspec::applyHostCpuDeviceFacts): one program id is one host thread
@@ -6201,12 +7178,49 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     return true;
   };
 
-  // Lazily computed per-output-slot consumer count across the full plan so the
-  // fused mean+centered+variance pass can prove sqOutSlot is dead outside sVar.
-  std::vector<int> planSlotUseCount;
+  // Wave 105 v5 CPU: Cache per-output-slot consumer counts across ALL segments of the same plan
+  // in thread_local storage keyed by static plan topology (slots, totalSlots, totalOutputSlots, reqCount, sampleHash).
+  // Deliberately omits owned->shapeKey (which is per-segment, not plan-wide!) so all 147 Piper & 71 Kokoro segments hit!
+  // Eliminates ~22 us x ~45 segments = ~1.0 ms/inference of repeated 3,946-slot scans + 16 KB heap allocs!
+  struct CachedPlanUseCount {
+    const NativeSlot* slots = nullptr;
+    int totalSlots = 0;
+    int totalOutputSlots = 0;
+    size_t reqCount = 0;
+    uint64_t sampleHash = 0;
+    std::vector<int> useCount;
+  };
+  static thread_local CachedPlanUseCount s_cachedPlanUseCount;
+  static const std::vector<int> s_emptyUseCount;
+  const std::vector<int>* planSlotUseCountPtr = &s_emptyUseCount;
   auto ensurePlanSlotUseCount = [&]() {
-    if (!planSlotUseCount.empty()) return;
-    planSlotUseCount.assign(static_cast<size_t>(std::max(0, totalOutputSlots)), 0);
+    if (planSlotUseCountPtr != &s_emptyUseCount) return;
+    const int nSlots = (owned != nullptr) ? owned->totalSlots : 0;
+    const size_t nReq = (owned != nullptr) ? owned->requestedOutputs.size() : 0u;
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    if (slots != nullptr && nSlots > 0) {
+      const int sampleIdxs[5] = {0, nSlots / 4, nSlots / 2, (nSlots * 3) / 4, nSlots - 1};
+      for (int idx : sampleIdxs) {
+        const auto& w = slots[idx].wiring;
+        mix(static_cast<uint64_t>(slots[idx].ident.opName.size()));
+        mix(static_cast<uint64_t>(w.numInputs));
+        mix(static_cast<uint64_t>(w.numOutputs));
+        if (w.inputSourceIndices != nullptr && w.numInputs > 0) mix(static_cast<uint64_t>(w.inputSourceIndices[0]));
+        if (w.outputSlotIndices != nullptr && w.numOutputs > 0) mix(static_cast<uint64_t>(w.outputSlotIndices[0]));
+      }
+    }
+    if (owned != nullptr) {
+      for (int req : owned->requestedOutputs) mix(static_cast<uint64_t>(req));
+    }
+    if (s_cachedPlanUseCount.slots == slots && s_cachedPlanUseCount.totalSlots == nSlots &&
+        s_cachedPlanUseCount.totalOutputSlots == totalOutputSlots &&
+        s_cachedPlanUseCount.reqCount == nReq && s_cachedPlanUseCount.sampleHash == h &&
+        static_cast<int>(s_cachedPlanUseCount.useCount.size()) == std::max(0, totalOutputSlots)) {
+      planSlotUseCountPtr = &s_cachedPlanUseCount.useCount;
+      return;
+    }
+    s_cachedPlanUseCount.useCount.assign(static_cast<size_t>(std::max(0, totalOutputSlots)), 0);
     if (slots != nullptr && owned != nullptr && owned->totalSlots > 0) {
       for (int s = 0; s < owned->totalSlots; ++s) {
         const auto& w = slots[s].wiring;
@@ -6214,7 +7228,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
         for (int i = 0; i < w.numInputs; ++i) {
           const int src = w.inputSourceIndices[i];
           if (src >= 0 && src < totalOutputSlots) {
-            planSlotUseCount[static_cast<size_t>(src)]++;
+            s_cachedPlanUseCount.useCount[static_cast<size_t>(src)]++;
           }
         }
       }
@@ -6222,10 +7236,19 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     if (owned != nullptr) {
       for (int req : owned->requestedOutputs) {
         if (req >= 0 && req < totalOutputSlots) {
-          planSlotUseCount[static_cast<size_t>(req)]++;
+          s_cachedPlanUseCount.useCount[static_cast<size_t>(req)]++;
         }
       }
     }
+    s_cachedPlanUseCount.slots = slots;
+    s_cachedPlanUseCount.totalSlots = nSlots;
+    s_cachedPlanUseCount.totalOutputSlots = totalOutputSlots;
+    s_cachedPlanUseCount.reqCount = nReq;
+    s_cachedPlanUseCount.sampleHash = h;
+    planSlotUseCountPtr = &s_cachedPlanUseCount.useCount;
+  };
+  auto slotUseCount = [&](int slotIdx) -> int {
+    return (*planSlotUseCountPtr)[static_cast<size_t>(slotIdx)];
   };
 
   auto runNativeRange = [&](int rangeFirst, int rangeLast) -> Status {
@@ -6341,8 +7364,8 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                 t1Out >= 0 && t1Out < totalOutputSlots &&
                 yOut >= 0 && yOut < totalOutputSlots) {
               ensurePlanSlotUseCount();
-              if (planSlotUseCount[static_cast<size_t>(normOut)] == 1 &&
-                  planSlotUseCount[static_cast<size_t>(t1Out)] == 1) {
+              if ((*planSlotUseCountPtr)[static_cast<size_t>(normOut)] == 1 &&
+                  (*planSlotUseCountPtr)[static_cast<size_t>(t1Out)] == 1) {
                 NDArray* xArr = planSourceArray(xSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
                 NDArray* gammaArr = planSourceArray(gammaSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
                 NDArray* betaArr = planSourceArray(betaSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
@@ -6377,7 +7400,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                           wAct.numInputs == 1 && wAct.numOutputs == 1 &&
                           wAct.inputSourceIndices != nullptr && wAct.outputSlotIndices != nullptr &&
                           wAct.inputSourceIndices[0] == yOut &&
-                          planSlotUseCount[static_cast<size_t>(yOut)] == 1) {
+                          (*planSlotUseCountPtr)[static_cast<size_t>(yOut)] == 1) {
                         if (slots[sAct].args.numTArgs >= 1 && slots[sAct].args.tArgs != nullptr) {
                           leakyAlpha = static_cast<float>(slots[sAct].args.tArgs[0]);
                         }
@@ -6385,7 +7408,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                         finalOutSlot = wAct.outputSlotIndices[0];
                         epMatched = true;
                       }
-                    } else if (epLen == 7 && planSlotUseCount[static_cast<size_t>(yOut)] == 2) {
+                    } else if (epLen == 7 && (*planSlotUseCountPtr)[static_cast<size_t>(yOut)] == 2) {
                       const int sMulA = stEp.first + 2;
                       const int sSin = stEp.first + 3;
                       const int sSq = stEp.first + 4;
@@ -6419,10 +7442,10 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                         if (alphaSrc != -1 && ayOut >= 0 && ayOut < totalOutputSlots &&
                             sOut >= 0 && sOut < totalOutputSlots &&
                             wSin.inputSourceIndices[0] == ayOut &&
-                            planSlotUseCount[static_cast<size_t>(ayOut)] == 1 &&
+                            (*planSlotUseCountPtr)[static_cast<size_t>(ayOut)] == 1 &&
                             matchSquareSlot(slots[sSq], sOut, externalInputs, numExternalInputs,
                                             outputSlots, totalOutputSlots, sInternalUses) &&
-                            planSlotUseCount[static_cast<size_t>(sOut)] == sInternalUses) {
+                            (*planSlotUseCountPtr)[static_cast<size_t>(sOut)] == sInternalUses) {
                           const int s2Out = wSq.outputSlotIndices[0];
                           const int termOut = wTerm.outputSlotIndices[0];
                           int invAlphaSrc = -1;
@@ -6440,8 +7463,8 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                           if (invAlphaSrc != -1 && finalAddOk &&
                               s2Out >= 0 && s2Out < totalOutputSlots &&
                               termOut >= 0 && termOut < totalOutputSlots &&
-                              planSlotUseCount[static_cast<size_t>(s2Out)] == 1 &&
-                              planSlotUseCount[static_cast<size_t>(termOut)] == 1) {
+                              (*planSlotUseCountPtr)[static_cast<size_t>(s2Out)] == 1 &&
+                              (*planSlotUseCountPtr)[static_cast<size_t>(termOut)] == 1) {
                             alphaArr = planSourceArray(alphaSrc, externalInputs, numExternalInputs,
                                                        outputSlots, totalOutputSlots);
                             invAlphaArr = planSourceArray(invAlphaSrc, externalInputs, numExternalInputs,
@@ -6614,7 +7637,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           if (sqAndVarWired) {
             {
               ensurePlanSlotUseCount();
-              if (hasMeanSquare || planSlotUseCount[static_cast<size_t>(sqOut)] == 1) {
+              if (hasMeanSquare || (*planSlotUseCountPtr)[static_cast<size_t>(sqOut)] == 1) {
                 // Run any preceding native slots in `step` once before reading xArr.
                 if (step.first < sMean) {
                   const Status prefixSt = runNativeRange(step.first, sMean - 1);
@@ -6662,7 +7685,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                   // Try full L1-resident fusion through st3 (add+sqrt) and st4 (divide+affine[+leakyrelu|+snake1d]),
                   // eliminating diffOut DRAM write+read completely when diffOut is dead outside st1/st4.
                   if (baseGeomOk && sVar == varStep.last && varStepIdx + 2 < compiledSeg->schedule.size() &&
-                      planSlotUseCount[static_cast<size_t>(diffOut)] == diffInternalUses + 1) {
+                      (*planSlotUseCountPtr)[static_cast<size_t>(diffOut)] == diffInternalUses + 1) {
                     const ScheduleStep& st3 = compiledSeg->schedule[varStepIdx + 1];
                     const ScheduleStep& st4 = compiledSeg->schedule[varStepIdx + 2];
                     const int sEps = st3.first;
@@ -6686,7 +7709,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                           wSqrt.outputSlotIndices != nullptr) {
                         varEpsOut = wEps.outputSlotIndices[0];
                         if (varEpsOut >= 0 && varEpsOut < totalOutputSlots &&
-                            planSlotUseCount[static_cast<size_t>(varEpsOut)] == 1 &&
+                            (*planSlotUseCountPtr)[static_cast<size_t>(varEpsOut)] == 1 &&
                             wSqrt.inputSourceIndices[0] == varEpsOut) {
                           if (slots[sEps].ident.opName == "add_scalar" && wEps.numInputs == 1 &&
                               wEps.inputSourceIndices[0] == varOut &&
@@ -6740,8 +7763,8 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                           if (normOut >= 0 && normOut < totalOutputSlots &&
                               t1Out >= 0 && t1Out < totalOutputSlots &&
                               yOut >= 0 && yOut < totalOutputSlots &&
-                              planSlotUseCount[static_cast<size_t>(normOut)] == 1 &&
-                              planSlotUseCount[static_cast<size_t>(t1Out)] == 1 &&
+                              (*planSlotUseCountPtr)[static_cast<size_t>(normOut)] == 1 &&
+                              (*planSlotUseCountPtr)[static_cast<size_t>(t1Out)] == 1 &&
                               gammaSrc != -1 && betaSrc != -1) {
                             NDArray* gammaArr = planSourceArray(gammaSrc, externalInputs, numExternalInputs,
                                                                 outputSlots, totalOutputSlots);
@@ -6772,7 +7795,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                                     wAct.numInputs == 1 && wAct.numOutputs == 1 &&
                                     wAct.inputSourceIndices != nullptr && wAct.outputSlotIndices != nullptr &&
                                     wAct.inputSourceIndices[0] == yOut &&
-                                    planSlotUseCount[static_cast<size_t>(yOut)] == 1) {
+                                    (*planSlotUseCountPtr)[static_cast<size_t>(yOut)] == 1) {
                                   if (slots[sAct].args.numTArgs >= 1 && slots[sAct].args.tArgs != nullptr) {
                                     leakyAlpha = static_cast<float>(slots[sAct].args.tArgs[0]);
                                   }
@@ -6780,7 +7803,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                                   finalOutSlot = wAct.outputSlotIndices[0];
                                   epMatched = true;
                                 }
-                              } else if (st4Len == 8 && planSlotUseCount[static_cast<size_t>(yOut)] == 2) {
+                              } else if (st4Len == 8 && (*planSlotUseCountPtr)[static_cast<size_t>(yOut)] == 2) {
                                 // Kokoro AdaIN Snake1D: y + sin(y * alpha)^2 * invAlpha (or / alpha)
                                 const int sMulA = st4.first + 3;
                                 const int sSin = st4.first + 4;
@@ -6815,10 +7838,10 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                                   if (alphaSrc != -1 && ayOut >= 0 && ayOut < totalOutputSlots &&
                                       sOut >= 0 && sOut < totalOutputSlots &&
                                       wSin.inputSourceIndices[0] == ayOut &&
-                                      planSlotUseCount[static_cast<size_t>(ayOut)] == 1 &&
+                                      (*planSlotUseCountPtr)[static_cast<size_t>(ayOut)] == 1 &&
                                       matchSquareSlot(slots[sSq], sOut, externalInputs, numExternalInputs,
                                                       outputSlots, totalOutputSlots, sInternalUses) &&
-                                      planSlotUseCount[static_cast<size_t>(sOut)] == sInternalUses) {
+                                      (*planSlotUseCountPtr)[static_cast<size_t>(sOut)] == sInternalUses) {
                                     const int s2Out = wSq.outputSlotIndices[0];
                                     const int termOut = wTerm.outputSlotIndices[0];
                                     int invAlphaSrc = -1;
@@ -6836,8 +7859,8 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                                     if (invAlphaSrc != -1 && finalAddOk &&
                                         s2Out >= 0 && s2Out < totalOutputSlots &&
                                         termOut >= 0 && termOut < totalOutputSlots &&
-                                        planSlotUseCount[static_cast<size_t>(s2Out)] == 1 &&
-                                        planSlotUseCount[static_cast<size_t>(termOut)] == 1) {
+                                        (*planSlotUseCountPtr)[static_cast<size_t>(s2Out)] == 1 &&
+                                        (*planSlotUseCountPtr)[static_cast<size_t>(termOut)] == 1) {
                                       alphaArr = planSourceArray(alphaSrc, externalInputs, numExternalInputs,
                                                                  outputSlots, totalOutputSlots);
                                       invAlphaArr = planSourceArray(invAlphaSrc, externalInputs, numExternalInputs,
@@ -6856,7 +7879,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                               if (epMatched && finalOutSlot >= 0 && finalOutSlot < totalOutputSlots) {
                                 NDArray* finalOutArr = outputSlots[finalOutSlot];
                                 NDArray* stdArr = outputSlots[stdOut];
-                                const bool stdSlotLiveOutside = (planSlotUseCount[static_cast<size_t>(stdOut)] > 1);
+                                const bool stdSlotLiveOutside = ((*planSlotUseCountPtr)[static_cast<size_t>(stdOut)] > 1);
                                 const bool stdReady =
                                     stdArr != nullptr && stdArr->dataType() == DataType::FLOAT32 &&
                                     tritonCpuIsDenseC(stdArr) && stdArr->lengthOf() == numRows &&
@@ -7080,10 +8103,10 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
         return false;
       }
       ensurePlanSlotUseCount();
-      if (planSlotUseCount[static_cast<size_t>(ayOut)] != 1 ||
-          planSlotUseCount[static_cast<size_t>(sOut)] != sInternalUses ||
-          planSlotUseCount[static_cast<size_t>(s2Out)] != 1 ||
-          planSlotUseCount[static_cast<size_t>(termOut)] != 1) {
+      if ((*planSlotUseCountPtr)[static_cast<size_t>(ayOut)] != 1 ||
+          (*planSlotUseCountPtr)[static_cast<size_t>(sOut)] != sInternalUses ||
+          (*planSlotUseCountPtr)[static_cast<size_t>(s2Out)] != 1 ||
+          (*planSlotUseCountPtr)[static_cast<size_t>(termOut)] != 1) {
         return false;
       }
       int x0Src = ySrc;
@@ -7108,7 +8131,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           curOut = w0.outputSlotIndices[0];
           if (curOut < 0 || curOut >= totalOutputSlots) return false;
           const int expectedUses = (idx + 1 == sSnake) ? 2 : 1;
-          if (planSlotUseCount[static_cast<size_t>(curOut)] > expectedUses) saveSum1Slot = curOut;
+          if ((*planSlotUseCountPtr)[static_cast<size_t>(curOut)] > expectedUses) saveSum1Slot = curOut;
           ++idx;
         }
         if (idx < sSnake && curOut >= 0 && slots[idx].ident.opName == "add") {
@@ -7124,7 +8147,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           curOut = w1.outputSlotIndices[0];
           if (curOut < 0 || curOut >= totalOutputSlots) return false;
           const int expectedUses = (idx + 1 == sSnake) ? 2 : 1;
-          if (planSlotUseCount[static_cast<size_t>(curOut)] > expectedUses) saveSum2Slot = curOut;
+          if ((*planSlotUseCountPtr)[static_cast<size_t>(curOut)] > expectedUses) saveSum2Slot = curOut;
           ++idx;
         }
         if (idx + 1 < sSnake && curOut >= 0 &&
@@ -7146,7 +8169,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           }
           const int scOut = wSc.outputSlotIndices[0];
           if (scOut < 0 || scOut >= totalOutputSlots ||
-              planSlotUseCount[static_cast<size_t>(scOut)] != 1) return false;
+              (*planSlotUseCountPtr)[static_cast<size_t>(scOut)] != 1) return false;
           curOut = scOut;
           ++idx;
         }
@@ -7167,7 +8190,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           const int gOut = wG.outputSlotIndices[0];
           if (gOut < 0 || gOut >= totalOutputSlots) return false;
           const bool hasBetaAfter = (idx + 1 < sSnake);
-          if (hasBetaAfter && planSlotUseCount[static_cast<size_t>(gOut)] != 1) return false;
+          if (hasBetaAfter && (*planSlotUseCountPtr)[static_cast<size_t>(gOut)] != 1) return false;
           curOut = gOut;
           ++idx;
         }
@@ -7186,7 +8209,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           ++idx;
         }
         if (idx != sSnake || curOut != ySrc) return false;
-        if (planSlotUseCount[static_cast<size_t>(ySrc)] > 2 &&
+        if ((*planSlotUseCountPtr)[static_cast<size_t>(ySrc)] > 2 &&
             ySrc != saveSum1Slot && ySrc != saveSum2Slot) {
           saveYSlot = ySrc;
         }
@@ -7396,7 +8419,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               const auto& wAdd = slots[pos].wiring;
               if (wAdd.numInputs != 2 || wAdd.numOutputs != 1 ||
                   wAdd.inputSourceIndices == nullptr || wAdd.outputSlotIndices == nullptr ||
-                  planSlotUseCount[static_cast<size_t>(curOut)] != 1) {
+                  (*planSlotUseCountPtr)[static_cast<size_t>(curOut)] != 1) {
                 break;
               }
               const int a0 = wAdd.inputSourceIndices[0];
@@ -7419,7 +8442,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               const auto& wSc = slots[pos].wiring;
               if (wSc.numInputs == 2 && wSc.numOutputs == 1 &&
                   wSc.inputSourceIndices != nullptr && wSc.outputSlotIndices != nullptr &&
-                  planSlotUseCount[static_cast<size_t>(curOut)] == 1) {
+                  (*planSlotUseCountPtr)[static_cast<size_t>(curOut)] == 1) {
                 const bool isMul = (slots[pos].ident.opName == "multiply");
                 const int a0 = wSc.inputSourceIndices[0];
                 const int a1 = wSc.inputSourceIndices[1];
@@ -7451,7 +8474,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               if (wAct.numInputs == 1 && wAct.numOutputs == 1 &&
                   wAct.inputSourceIndices != nullptr && wAct.outputSlotIndices != nullptr &&
                   wAct.inputSourceIndices[0] == curOut &&
-                  planSlotUseCount[static_cast<size_t>(curOut)] == 1) {
+                  (*planSlotUseCountPtr)[static_cast<size_t>(curOut)] == 1) {
                 const int nextOut = wAct.outputSlotIndices[0];
                 if (nextOut >= 0 && nextOut < totalOutputSlots && nextOut != curOut) {
                   if (curOut != convOut && numDeadIntermediates < 5) deadIntermediates[numDeadIntermediates++] = curOut;
@@ -7713,13 +8736,13 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             }
             if (tailOk) {
               ensurePlanSlotUseCount();
-              const bool needAddOut = (stepLen == 7 && planSlotUseCount[static_cast<size_t>(s5Out)] > 1);
+              const bool needAddOut = (stepLen == 7 && (*planSlotUseCountPtr)[static_cast<size_t>(s5Out)] > 1);
               const bool intermediatesDead =
-                  planSlotUseCount[static_cast<size_t>(s0Out)] == 1 &&
-                  planSlotUseCount[static_cast<size_t>(s1Out)] == 1 &&
-                  planSlotUseCount[static_cast<size_t>(s2Out)] == 1 &&
-                  planSlotUseCount[static_cast<size_t>(s3Out)] == 1 &&
-                  (stepLen == 5 || planSlotUseCount[static_cast<size_t>(s4Out)] == 1);
+                  (*planSlotUseCountPtr)[static_cast<size_t>(s0Out)] == 1 &&
+                  (*planSlotUseCountPtr)[static_cast<size_t>(s1Out)] == 1 &&
+                  (*planSlotUseCountPtr)[static_cast<size_t>(s2Out)] == 1 &&
+                  (*planSlotUseCountPtr)[static_cast<size_t>(s3Out)] == 1 &&
+                  (stepLen == 5 || (*planSlotUseCountPtr)[static_cast<size_t>(s4Out)] == 1);
               NDArray* zArr = outputSlots[finalOut];
               NDArray* xArr = planSourceArray(xSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
               if (intermediatesDead && zArr != nullptr && xArr != nullptr &&
@@ -7853,7 +8876,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 
       bool matchedWave102 = false;
 
-      if ((stepLen == 2 || stepLen == 3 || stepLen == 6) && allStepSlotsEligible()) {
+      if ((stepLen == 2 || stepLen == 3 || stepLen == 5 || stepLen == 6) && allStepSlotsEligible()) {
         ensurePlanSlotUseCount();
       }
 
@@ -7906,10 +8929,10 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             if (reMulIdx >= 0 && imMulIdx >= 0 && magSlot >= 0 && magSlot < totalOutputSlots &&
                 phaseSlot >= 0 && phaseSlot < totalOutputSlots && cosSlot >= 0 && cosSlot < totalOutputSlots &&
                 sinSlot >= 0 && sinSlot < totalOutputSlots &&
-                planSlotUseCount[static_cast<size_t>(magSlot)] == 2 &&
-                planSlotUseCount[static_cast<size_t>(phaseSlot)] == 2 &&
-                planSlotUseCount[static_cast<size_t>(cosSlot)] == 1 &&
-                planSlotUseCount[static_cast<size_t>(sinSlot)] == 1) {
+                (*planSlotUseCountPtr)[static_cast<size_t>(magSlot)] == 2 &&
+                (*planSlotUseCountPtr)[static_cast<size_t>(phaseSlot)] == 2 &&
+                (*planSlotUseCountPtr)[static_cast<size_t>(cosSlot)] == 1 &&
+                (*planSlotUseCountPtr)[static_cast<size_t>(sinSlot)] == 1) {
               const int reSlot = slots[reMulIdx].wiring.outputSlotIndices[0];
               const int imSlot = slots[imMulIdx].wiring.outputSlotIndices[0];
               NDArray* x0Arr = planSourceArray(slots[expIdx].wiring.inputSourceIndices[0], externalInputs,
@@ -7957,6 +8980,209 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             }
           }
         }
+        if (!matchedWave102) {
+          // Wave 105 v2 CPU: 6-op Kokoro ISTFT polar [sin, cos, multiply, sin, sin, multiply]:
+          // re = mag * cos(sin(x1)), im = mag * sin(sin(x1)) with pre-computed mag (e.g. from fast_exp2)
+          int cosIdx6 = -1, mulA6 = -1, mulB6 = -1;
+          int sinIdxs[3] = {-1, -1, -1};
+          int nSin6 = 0;
+          bool ok6 = true;
+          for (int s = step.first; s <= step.last; ++s) {
+            const std::string& nm = slots[s].ident.opName;
+            if (slots[s].args.numTArgs != 0) { ok6 = false; break; }
+            if (nm == "cos" && slots[s].wiring.numInputs == 1 && cosIdx6 < 0) cosIdx6 = s;
+            else if (nm == "sin" && slots[s].wiring.numInputs == 1 && nSin6 < 3) sinIdxs[nSin6++] = s;
+            else if (nm == "multiply" && slots[s].wiring.numInputs == 2) {
+              if (mulA6 < 0) mulA6 = s;
+              else if (mulB6 < 0) mulB6 = s;
+              else { ok6 = false; break; }
+            } else { ok6 = false; break; }
+          }
+          if (ok6 && cosIdx6 >= 0 && nSin6 == 3 && mulA6 >= 0 && mulB6 >= 0) {
+            const int pSlotA = slots[cosIdx6].wiring.inputSourceIndices[0];
+            int sinPhaseA = -1, sinPhaseB = -1, sinOuter = -1;
+            for (int k = 0; k < 3; ++k) {
+              if (slots[sinIdxs[k]].wiring.outputSlotIndices[0] == pSlotA) sinPhaseA = sinIdxs[k];
+            }
+            if (sinPhaseA >= 0) {
+              const int x1SrcA = slots[sinPhaseA].wiring.inputSourceIndices[0];
+              int rem[2] = {-1, -1};
+              int nr = 0;
+              for (int k = 0; k < 3; ++k) if (sinIdxs[k] != sinPhaseA) rem[nr++] = sinIdxs[k];
+              if (nr == 2) {
+                if (slots[rem[1]].wiring.inputSourceIndices[0] == slots[rem[0]].wiring.outputSlotIndices[0]) {
+                  sinPhaseB = rem[0];
+                  sinOuter = rem[1];
+                } else if (slots[rem[0]].wiring.inputSourceIndices[0] == slots[rem[1]].wiring.outputSlotIndices[0]) {
+                  sinPhaseB = rem[1];
+                  sinOuter = rem[0];
+                }
+              }
+              if (sinPhaseB >= 0 && sinOuter >= 0) {
+                const int x1SrcB = slots[sinPhaseB].wiring.inputSourceIndices[0];
+                const int pSlotB = slots[sinPhaseB].wiring.outputSlotIndices[0];
+                const int cosSlot6 = slots[cosIdx6].wiring.outputSlotIndices[0];
+                const int sinSlot6 = slots[sinOuter].wiring.outputSlotIndices[0];
+                auto findPartner = [](const NativeSlot& sl, int known, int& partner) -> bool {
+                  if (sl.wiring.inputSourceIndices[0] == known) { partner = sl.wiring.inputSourceIndices[1]; return true; }
+                  if (sl.wiring.inputSourceIndices[1] == known) { partner = sl.wiring.inputSourceIndices[0]; return true; }
+                  return false;
+                };
+                int reMul6 = -1, imMul6 = -1, magSrcA = -1, magSrcB = -1;
+                if (findPartner(slots[mulA6], cosSlot6, magSrcA) && findPartner(slots[mulB6], sinSlot6, magSrcB)) {
+                  reMul6 = mulA6; imMul6 = mulB6;
+                } else if (findPartner(slots[mulB6], cosSlot6, magSrcA) && findPartner(slots[mulA6], sinSlot6, magSrcB)) {
+                  reMul6 = mulB6; imMul6 = mulA6;
+                }
+                if (reMul6 >= 0 && imMul6 >= 0 &&
+                    pSlotA >= 0 && pSlotA < totalOutputSlots && pSlotB >= 0 && pSlotB < totalOutputSlots &&
+                    cosSlot6 >= 0 && cosSlot6 < totalOutputSlots && sinSlot6 >= 0 && sinSlot6 < totalOutputSlots &&
+                    (*planSlotUseCountPtr)[static_cast<size_t>(pSlotA)] == 1 &&
+                    (*planSlotUseCountPtr)[static_cast<size_t>(pSlotB)] == 1 &&
+                    (*planSlotUseCountPtr)[static_cast<size_t>(cosSlot6)] == 1 &&
+                    (*planSlotUseCountPtr)[static_cast<size_t>(sinSlot6)] == 1) {
+                  const int reSlot6 = slots[reMul6].wiring.outputSlotIndices[0];
+                  const int imSlot6 = slots[imMul6].wiring.outputSlotIndices[0];
+                  NDArray* magArrA = planSourceArray(magSrcA, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                  NDArray* magArrB = planSourceArray(magSrcB, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                  NDArray* x1ArrA = planSourceArray(x1SrcA, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                  NDArray* x1ArrB = planSourceArray(x1SrcB, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+                  NDArray* reArr = (reSlot6 >= 0 && reSlot6 < totalOutputSlots) ? outputSlots[reSlot6] : nullptr;
+                  NDArray* imArr = (imSlot6 >= 0 && imSlot6 < totalOutputSlots) ? outputSlots[imSlot6] : nullptr;
+                  if (magArrA != nullptr && magArrB != nullptr && x1ArrA != nullptr && x1ArrB != nullptr &&
+                      reArr != nullptr && imArr != nullptr &&
+                      magArrA->dataType() == DataType::FLOAT32 && magArrB->dataType() == DataType::FLOAT32 &&
+                      x1ArrA->dataType() == DataType::FLOAT32 && x1ArrB->dataType() == DataType::FLOAT32 &&
+                      reArr->dataType() == DataType::FLOAT32 && imArr->dataType() == DataType::FLOAT32 &&
+                      magArrA->isSameShape(reArr) && magArrB->isSameShape(reArr) &&
+                      x1ArrA->isSameShape(reArr) && x1ArrB->isSameShape(reArr) && imArr->isSameShape(reArr) &&
+                      tritonCpuIsDenseC(magArrA) && tritonCpuIsDenseC(magArrB) &&
+                      tritonCpuIsDenseC(x1ArrA) && tritonCpuIsDenseC(x1ArrB) &&
+                      tritonCpuIsDenseC(reArr) && tritonCpuIsDenseC(imArr) &&
+                      !magArrA->hasPaddedBuffer() && !magArrB->hasPaddedBuffer() &&
+                      !x1ArrA->hasPaddedBuffer() && !x1ArrB->hasPaddedBuffer() &&
+                      !reArr->hasPaddedBuffer() && !imArr->hasPaddedBuffer() &&
+                      magArrA->buffer() != nullptr && magArrB->buffer() != nullptr &&
+                      x1ArrA->buffer() != nullptr && x1ArrB->buffer() != nullptr &&
+                      reArr->buffer() != nullptr && imArr->buffer() != nullptr && reArr->lengthOf() > 0 &&
+                      reArr->dataBuffer() != imArr->dataBuffer() &&
+                      reArr->dataBuffer() != magArrA->dataBuffer() && reArr->dataBuffer() != magArrB->dataBuffer() &&
+                      reArr->dataBuffer() != x1ArrA->dataBuffer() && reArr->dataBuffer() != x1ArrB->dataBuffer() &&
+                      imArr->dataBuffer() != magArrA->dataBuffer() && imArr->dataBuffer() != magArrB->dataBuffer() &&
+                      imArr->dataBuffer() != x1ArrA->dataBuffer() && imArr->dataBuffer() != x1ArrB->dataBuffer()) {
+                    runFastIstftSin6F32(static_cast<const float*>(magArrA->bufferWithOffset(0)),
+                                        static_cast<const float*>(magArrB->bufferWithOffset(0)),
+                                        static_cast<const float*>(x1ArrA->bufferWithOffset(0)),
+                                        static_cast<const float*>(x1ArrB->bufferWithOffset(0)),
+                                        static_cast<float*>(reArr->bufferWithOffset(0)),
+                                        static_cast<float*>(imArr->bufferWithOffset(0)), reArr->lengthOf());
+                    recordFastStep("fused:fast_istft_polar");
+                    matchedWave102 = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (stepLen == 5 && allStepSlotsEligible()) {
+        // Wave 105 CPU: 5-op STFT atan2 phase: div(im, re) -> atan -> add(atan, pi), sub(atan, pi), greater(im, 0)
+        int divIdx = -1, atanIdx = -1, addIdx = -1, subIdx = -1, gtIdx = -1;
+        bool shapeOk = true;
+        for (int s = step.first; s <= step.last; ++s) {
+          const std::string& nm = slots[s].ident.opName;
+          if (slots[s].args.numTArgs != 0) { shapeOk = false; break; }
+          if ((nm == "divide" || nm == "realdiv") && slots[s].wiring.numInputs == 2 && divIdx < 0) divIdx = s;
+          else if (nm == "atan" && slots[s].wiring.numInputs == 1 && atanIdx < 0) atanIdx = s;
+          else if (nm == "add" && slots[s].wiring.numInputs == 2 && addIdx < 0) addIdx = s;
+          else if (nm == "subtract" && slots[s].wiring.numInputs == 2 && subIdx < 0) subIdx = s;
+          else if (nm == "greater" && slots[s].wiring.numInputs == 2 && gtIdx < 0) gtIdx = s;
+          else { shapeOk = false; break; }
+        }
+        if (shapeOk && divIdx >= 0 && atanIdx >= 0 && addIdx >= 0 && subIdx >= 0 && gtIdx >= 0) {
+          const int divSlot = slots[divIdx].wiring.outputSlotIndices[0];
+          const int atanSlot = slots[atanIdx].wiring.outputSlotIndices[0];
+          const int addSlot = slots[addIdx].wiring.outputSlotIndices[0];
+          const int subSlot = slots[subIdx].wiring.outputSlotIndices[0];
+          const int gtSlot = slots[gtIdx].wiring.outputSlotIndices[0];
+          const int imSrc = slots[divIdx].wiring.inputSourceIndices[0];
+          const int reSrc = slots[divIdx].wiring.inputSourceIndices[1];
+          auto readScalarF32Local = [&](int src, float& val) -> bool {
+            NDArray* a = planSourceArray(src, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            if (a == nullptr || a->dataType() != DataType::FLOAT32 || a->lengthOf() != 1 ||
+                a->buffer() == nullptr || a->hasPaddedBuffer()) return false;
+            val = static_cast<const float*>(a->bufferWithOffset(0))[0];
+            return true;
+          };
+          float cAdd = 0.0f, cSub = 0.0f, cGt = 0.0f;
+          bool addOk = false, subOk = false, subRight = true, gtOk = false;
+          if (slots[atanIdx].wiring.inputSourceIndices[0] == divSlot && divSlot >= 0 && divSlot < totalOutputSlots &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(divSlot)] == 1 && atanSlot >= 0 && atanSlot < totalOutputSlots) {
+            if (slots[addIdx].wiring.inputSourceIndices[0] == atanSlot &&
+                readScalarF32Local(slots[addIdx].wiring.inputSourceIndices[1], cAdd)) {
+              addOk = true;
+            } else if (slots[addIdx].wiring.inputSourceIndices[1] == atanSlot &&
+                       readScalarF32Local(slots[addIdx].wiring.inputSourceIndices[0], cAdd)) {
+              addOk = true;
+            }
+            if (slots[subIdx].wiring.inputSourceIndices[0] == atanSlot &&
+                readScalarF32Local(slots[subIdx].wiring.inputSourceIndices[1], cSub)) {
+              subOk = true;
+              subRight = true;
+            } else if (slots[subIdx].wiring.inputSourceIndices[1] == atanSlot &&
+                       readScalarF32Local(slots[subIdx].wiring.inputSourceIndices[0], cSub)) {
+              subOk = true;
+              subRight = false;
+            }
+            if (slots[gtIdx].wiring.inputSourceIndices[0] == imSrc &&
+                readScalarF32Local(slots[gtIdx].wiring.inputSourceIndices[1], cGt)) {
+              gtOk = true;
+            }
+          }
+          if (addOk && subOk && gtOk && addSlot >= 0 && addSlot < totalOutputSlots &&
+              subSlot >= 0 && subSlot < totalOutputSlots && gtSlot >= 0 && gtSlot < totalOutputSlots) {
+            NDArray* imArr = planSourceArray(imSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            NDArray* reArr = planSourceArray(reSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            NDArray* atanArr = outputSlots[atanSlot];
+            NDArray* addArr = outputSlots[addSlot];
+            NDArray* subArr = outputSlots[subSlot];
+            NDArray* gtArr = outputSlots[gtSlot];
+            const bool atanLive = ((*planSlotUseCountPtr)[static_cast<size_t>(atanSlot)] > 2);
+            const bool atanOk = !atanLive || (atanArr != nullptr && atanArr->dataType() == DataType::FLOAT32 &&
+                                              tritonCpuIsDenseC(atanArr) && !atanArr->hasPaddedBuffer() &&
+                                              atanArr->buffer() != nullptr && atanArr->isSameShape(addArr) &&
+                                              atanArr->dataBuffer() != imArr->dataBuffer() &&
+                                              atanArr->dataBuffer() != reArr->dataBuffer() &&
+                                              atanArr->dataBuffer() != addArr->dataBuffer() &&
+                                              atanArr->dataBuffer() != subArr->dataBuffer() &&
+                                              atanArr->dataBuffer() != gtArr->dataBuffer());
+            if (imArr != nullptr && reArr != nullptr && addArr != nullptr && subArr != nullptr && gtArr != nullptr &&
+                imArr->dataType() == DataType::FLOAT32 && reArr->dataType() == DataType::FLOAT32 &&
+                addArr->dataType() == DataType::FLOAT32 && subArr->dataType() == DataType::FLOAT32 &&
+                gtArr->dataType() == DataType::BOOL && tritonCpuIsDenseC(imArr) && tritonCpuIsDenseC(reArr) &&
+                tritonCpuIsDenseC(addArr) && tritonCpuIsDenseC(subArr) && tritonCpuIsDenseC(gtArr) &&
+                !imArr->hasPaddedBuffer() && !reArr->hasPaddedBuffer() && !addArr->hasPaddedBuffer() &&
+                !subArr->hasPaddedBuffer() && !gtArr->hasPaddedBuffer() &&
+                imArr->buffer() != nullptr && reArr->buffer() != nullptr && addArr->buffer() != nullptr &&
+                subArr->buffer() != nullptr && gtArr->buffer() != nullptr && addArr->lengthOf() > 0 &&
+                imArr->isSameShape(addArr) && reArr->isSameShape(addArr) && subArr->isSameShape(addArr) &&
+                gtArr->isSameShape(addArr) && atanOk &&
+                addArr->dataBuffer() != subArr->dataBuffer() && addArr->dataBuffer() != gtArr->dataBuffer() &&
+                subArr->dataBuffer() != gtArr->dataBuffer() &&
+                addArr->dataBuffer() != imArr->dataBuffer() && addArr->dataBuffer() != reArr->dataBuffer() &&
+                subArr->dataBuffer() != imArr->dataBuffer() && subArr->dataBuffer() != reArr->dataBuffer() &&
+                gtArr->dataBuffer() != imArr->dataBuffer() && gtArr->dataBuffer() != reArr->dataBuffer()) {
+              float* atanPtr = (atanLive && atanArr != nullptr) ? static_cast<float*>(atanArr->bufferWithOffset(0)) : nullptr;
+              runFastStftAtan2PhaseF32(static_cast<const float*>(imArr->bufferWithOffset(0)),
+                                       static_cast<const float*>(reArr->bufferWithOffset(0)), atanPtr,
+                                       static_cast<float*>(addArr->bufferWithOffset(0)),
+                                       static_cast<float*>(subArr->bufferWithOffset(0)),
+                                       static_cast<uint8_t*>(gtArr->bufferWithOffset(0)), addArr->lengthOf(),
+                                       cAdd, cSub, subRight, cGt);
+              recordFastStep("fused:fast_stft_atan2_phase");
+              matchedWave102 = true;
+            }
+          }
+        }
       } else if (stepLen == 3 && allStepSlotsEligible()) {
         const NativeSlot& s0 = slots[step.first];
         const NativeSlot& s1 = slots[step.first + 1];
@@ -7965,14 +9191,101 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
         const int o1 = s1.wiring.outputSlotIndices[0];
         const int o2 = s2.wiring.outputSlotIndices[0];
         NDArray* zArr = (o2 >= 0 && o2 < totalOutputSlots) ? outputSlots[o2] : nullptr;
+        // Wave 105 CPU: 3-op bin + bin + (leakyrelu | relu) (e.g. Kokoro AdaIN/F0N scale*x + shift -> leakyrelu)
         if (zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
+            !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
+            s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && s2.args.numTArgs <= 1 &&
+            s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 && s2.wiring.numInputs == 1 &&
+            (s2.ident.opName == "leakyrelu" || s2.ident.opName == "relu") &&
+            o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+            (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 && (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
+            s2.wiring.inputSourceIndices[0] == o1 &&
+            (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+          FastBinOp op0 = FastBinOp::ADD, op1 = FastBinOp::ADD;
+          if (parseFastBinOp(s0.ident.opName, op0) && parseFastBinOp(s1.ident.opName, op1)) {
+            const float alpha = (s2.ident.opName == "relu")
+                                    ? 0.0f
+                                    : ((s2.args.numTArgs >= 1 && s2.args.tArgs != nullptr)
+                                           ? static_cast<float>(s2.args.tArgs[0])
+                                           : 0.01f);
+            const bool cRight = (s1.wiring.inputSourceIndices[0] == o0);
+            const int cSrc = cRight ? s1.wiring.inputSourceIndices[1] : s1.wiring.inputSourceIndices[0];
+            NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            NDArray* in1 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            NDArray* cArr = planSourceArray(cSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            if (in0 != nullptr && in1 != nullptr && cArr != nullptr &&
+                in0->dataType() == DataType::FLOAT32 && in1->dataType() == DataType::FLOAT32 &&
+                cArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(cArr) &&
+                !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() && !cArr->hasPaddedBuffer() &&
+                in0->buffer() != nullptr && in1->buffer() != nullptr && cArr->buffer() != nullptr) {
+              NDArray* aArr = nullptr;
+              NDArray* bArr = nullptr;
+              bool bRight = true;
+              if (in0->isSameShape(zArr) && tritonCpuIsDenseC(in1)) {
+                aArr = in0;
+                bArr = in1;
+                bRight = true;
+              } else if (in1->isSameShape(zArr) && tritonCpuIsDenseC(in0)) {
+                aArr = in1;
+                bArr = in0;
+                bRight = false;
+              }
+              if (aArr != nullptr && bArr != nullptr) {
+                FastBinMode bMode = FastBinMode::FLAT, cMode = FastBinMode::FLAT;
+                LongType bMid = 1, bInner = zArr->lengthOf(), cMid = 1, cInner = zArr->lengthOf();
+                const bool bOk = bArr->isSameShape(zArr) ||
+                                 matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, bMode, bMid, bInner);
+                if (bArr->isSameShape(zArr)) bMode = FastBinMode::FLAT;
+                const bool cOk = cArr->isSameShape(zArr) ||
+                                 matchFastBroadcastSmallToFull(cArr, zArr, /*smallIsB=*/true, cMode, cMid, cInner);
+                if (cArr->isSameShape(zArr)) cMode = FastBinMode::FLAT;
+                const bool bNeedsRow = (bMode == FastBinMode::ROW_CONST_B || bMode == FastBinMode::LAST_AXIS_B);
+                const bool cNeedsRow = (cMode == FastBinMode::ROW_CONST_B || cMode == FastBinMode::LAST_AXIS_B);
+                const bool rowCompat = (!bNeedsRow || !cNeedsRow || bInner == cInner);
+                if (bOk && cOk && rowCompat) {
+                  const LongType inner = bNeedsRow ? bInner : (cNeedsRow ? cInner : zArr->lengthOf());
+                  float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                  const float* aPtr = nullptr;
+                  bool aOk = false;
+                  const bool bcAliasOk =
+                      (zArr->dataBuffer() != bArr->dataBuffer() ||
+                       (bMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) &&
+                      (zArr->dataBuffer() != cArr->dataBuffer() ||
+                       (cMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)));
+                  if (tritonCpuIsDenseC(aArr) && bcAliasOk &&
+                      (zArr->dataBuffer() != aArr->dataBuffer() ||
+                       zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
+                    aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
+                    aOk = true;
+                  } else if (!tritonCpuIsDenseC(aArr) && zArr->dataBuffer() != aArr->dataBuffer() &&
+                             zArr->dataBuffer() != bArr->dataBuffer() && zArr->dataBuffer() != cArr->dataBuffer() &&
+                             aArr->rankOf() >= 0 && aArr->rankOf() <= SD_MAX_RANK) {
+                    tritonCpuCopyStridedToDenseF32(aArr, zPtr);
+                    aPtr = zPtr;
+                    aOk = true;
+                  }
+                  if (aOk) {
+                    runFastBinBinActF32(aPtr, static_cast<const float*>(bArr->bufferWithOffset(0)),
+                                        static_cast<const float*>(cArr->bufferWithOffset(0)), zPtr, zArr->lengthOf(),
+                                        op0, op1, bRight, cRight, bMode, bMid, cMode, cMid, inner, alpha);
+                    recordFastStep("fused:fast_bin2_act");
+                    matchedWave102 = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (!matchedWave102 && zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
             !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
             s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && s2.args.numTArgs == 0) {
           // 3-op STFT hypot: square(b) + a -> sqrt
           if (s0.ident.opName == "square" && s1.ident.opName == "add" && s2.ident.opName == "sqrt" &&
               s0.wiring.numInputs == 1 && s1.wiring.numInputs == 2 && s2.wiring.numInputs == 1 &&
               o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
-              planSlotUseCount[static_cast<size_t>(o0)] == 1 && planSlotUseCount[static_cast<size_t>(o1)] == 1 &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 && (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
               s2.wiring.inputSourceIndices[0] == o1 &&
               (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
             const int aSrc = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1]
@@ -7999,7 +9312,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               s1.ident.opName == "floor" && s2.ident.opName == "subtract" &&
               s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 && s2.wiring.numInputs == 2 &&
               o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
-              planSlotUseCount[static_cast<size_t>(o0)] == 2 && planSlotUseCount[static_cast<size_t>(o1)] == 1 &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 2 && (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
               s1.wiring.inputSourceIndices[0] == o0 &&
               s2.wiring.inputSourceIndices[0] == o0 && s2.wiring.inputSourceIndices[1] == o1) {
             const bool isDiv = (s0.ident.opName != "multiply");
@@ -8150,7 +9463,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 #endif
           // 2-op unary -> binary: sin*m, softplus+c, relu/leakyrelu*mask
           if (!matchedWave102 && s0.wiring.numInputs == 1 && s1.wiring.numInputs == 2 &&
-              o0 >= 0 && o0 < totalOutputSlots && planSlotUseCount[static_cast<size_t>(o0)] == 1 &&
+              o0 >= 0 && o0 < totalOutputSlots && (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
               s1.args.numTArgs == 0 &&
               (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
             const bool isSinMul =
@@ -8226,7 +9539,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
           FastBinOp op0 = FastBinOp::ADD, op1 = FastBinOp::ADD;
           if (!matchedWave102 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 &&
               s0.args.numTArgs == 0 && s1.args.numTArgs == 0 &&
-              o0 >= 0 && o0 < totalOutputSlots && planSlotUseCount[static_cast<size_t>(o0)] == 1 &&
+              o0 >= 0 && o0 < totalOutputSlots && (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
               parseFastBinOp(s0.ident.opName, op0) && parseFastBinOp(s1.ident.opName, op1) &&
               (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
             const bool cRight = (s1.wiring.inputSourceIndices[0] == o0);
@@ -8298,6 +9611,497 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
               }
             }
           }
+          // Wave 105 v2 CPU: 2-op FP32 binary + binary ONLY when o0 is genuinely small (o0Len*4 <= zLen)
+          // so we avoid 2-pass memory-traffic overhead on full-shape live intermediates.
+          if (!matchedWave102 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 &&
+              s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && o0 >= 0 && o0 < totalOutputSlots &&
+              parseFastBinOp(s0.ident.opName, op0) && parseFastBinOp(s1.ident.opName, op1) &&
+              (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+            NDArray* o0Arr = outputSlots[o0];
+            if (o0Arr != nullptr && o0Arr->lengthOf() > 0 && o0Arr->lengthOf() * 4 <= zArr->lengthOf()) {
+              const bool cRight = (s1.wiring.inputSourceIndices[0] == o0);
+              const int cSrc = cRight ? s1.wiring.inputSourceIndices[1] : s1.wiring.inputSourceIndices[0];
+              NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots);
+              NDArray* in1 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots);
+              NDArray* cArr = planSourceArray(cSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+              if (in0 != nullptr && in1 != nullptr && cArr != nullptr &&
+                  o0Arr->dataType() == DataType::FLOAT32 && in0->dataType() == DataType::FLOAT32 &&
+                  in1->dataType() == DataType::FLOAT32 && cArr->dataType() == DataType::FLOAT32 &&
+                  tritonCpuIsDenseC(o0Arr) && tritonCpuIsDenseC(in0) && tritonCpuIsDenseC(in1) && tritonCpuIsDenseC(cArr) &&
+                  !o0Arr->hasPaddedBuffer() && !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() &&
+                  !cArr->hasPaddedBuffer() && o0Arr->buffer() != nullptr && in0->buffer() != nullptr &&
+                  in1->buffer() != nullptr && cArr->buffer() != nullptr &&
+                  o0Arr->dataBuffer() != zArr->dataBuffer() && o0Arr->dataBuffer() != cArr->dataBuffer() &&
+                  o0Arr->dataBuffer() != in0->dataBuffer() && o0Arr->dataBuffer() != in1->dataBuffer() &&
+                  zArr->dataBuffer() != in0->dataBuffer() && zArr->dataBuffer() != in1->dataBuffer()) {
+                auto matchBinMode = [](NDArray* lhs, NDArray* rhs, NDArray* dst, FastBinMode& m,
+                                       LongType& mid, LongType& inn) -> bool {
+                  const bool lFull = lhs->isSameShape(dst);
+                  const bool rFull = rhs->isSameShape(dst);
+                  if (lFull && rFull) { m = FastBinMode::FLAT; mid = 1; inn = dst->lengthOf(); return true; }
+                  if (lFull) return matchFastBroadcastSmallToFull(rhs, dst, /*smallIsB=*/true, m, mid, inn);
+                  if (rFull) return matchFastBroadcastSmallToFull(lhs, dst, /*smallIsB=*/false, m, mid, inn);
+                  return false;
+                };
+                auto execF32Bin = [](const float* a, const float* b, float* z, LongType len, FastBinOp op,
+                                     FastBinMode m, LongType mid, LongType inn) {
+                  if (op == FastBinOp::ADD) runFastBinaryElemTypedF32<FastBinOp::ADD>(a, b, z, len, m, mid, inn);
+                  else if (op == FastBinOp::SUB) runFastBinaryElemTypedF32<FastBinOp::SUB>(a, b, z, len, m, mid, inn);
+                  else if (op == FastBinOp::MUL) runFastBinaryElemTypedF32<FastBinOp::MUL>(a, b, z, len, m, mid, inn);
+                  else runFastBinaryElemTypedF32<FastBinOp::DIV>(a, b, z, len, m, mid, inn);
+                };
+                FastBinMode m0 = FastBinMode::FLAT, m1 = FastBinMode::FLAT;
+                LongType mid0 = 1, inn0 = o0Arr->lengthOf(), mid1 = 1, inn1 = zArr->lengthOf();
+                NDArray* s1Lhs = cRight ? o0Arr : cArr;
+                NDArray* s1Rhs = cRight ? cArr : o0Arr;
+                if (matchBinMode(in0, in1, o0Arr, m0, mid0, inn0) &&
+                    matchBinMode(s1Lhs, s1Rhs, zArr, m1, mid1, inn1) &&
+                    (zArr->dataBuffer() != cArr->dataBuffer() ||
+                     (cArr->isSameShape(zArr) && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)))) {
+                  execF32Bin(static_cast<const float*>(in0->bufferWithOffset(0)),
+                             static_cast<const float*>(in1->bufferWithOffset(0)),
+                             static_cast<float*>(o0Arr->bufferWithOffset(0)), o0Arr->lengthOf(), op0, m0, mid0, inn0);
+                  execF32Bin(static_cast<const float*>(s1Lhs->bufferWithOffset(0)),
+                             static_cast<const float*>(s1Rhs->bufferWithOffset(0)),
+                             static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(), op1, m1, mid1, inn1);
+                  recordFastStep("fused:fast_bin2");
+                  matchedWave102 = true;
+                }
+              }
+            }
+          }
+          // Wave 105 CPU: 2-op FP32 binary + neg (e.g. Piper multiply+neg(2))
+          if (!matchedWave102 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 &&
+              s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && s1.ident.opName == "neg" &&
+              o0 >= 0 && o0 < totalOutputSlots && (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
+              s1.wiring.inputSourceIndices[0] == o0 && parseFastBinOp(s0.ident.opName, op0)) {
+            NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            NDArray* in1 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            if (in0 != nullptr && in1 != nullptr && in0->dataType() == DataType::FLOAT32 &&
+                in1->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(in0) && tritonCpuIsDenseC(in1) &&
+                !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() && in0->buffer() != nullptr &&
+                in1->buffer() != nullptr) {
+              NDArray* aArr = nullptr;
+              NDArray* bArr = nullptr;
+              bool bRight = true;
+              if (in0->isSameShape(zArr)) { aArr = in0; bArr = in1; bRight = true; }
+              else if (in1->isSameShape(zArr)) { aArr = in1; bArr = in0; bRight = false; }
+              if (aArr != nullptr && bArr != nullptr) {
+                FastBinMode bMode = FastBinMode::FLAT;
+                LongType bMid = 1, bInner = zArr->lengthOf();
+                const bool bOk = bArr->isSameShape(zArr) ||
+                                 matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, bMode, bMid, bInner);
+                if (bArr->isSameShape(zArr)) bMode = FastBinMode::FLAT;
+                if (bOk &&
+                    (zArr->dataBuffer() != aArr->dataBuffer() || zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0)) &&
+                    (zArr->dataBuffer() != bArr->dataBuffer() ||
+                     (bMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0)))) {
+                  const float negOne = -1.0f;
+                  runFastBinBinF32(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                   static_cast<const float*>(bArr->bufferWithOffset(0)), &negOne,
+                                   static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(), op0, FastBinOp::MUL,
+                                   bRight, /*cRight=*/true, bMode, bMid, FastBinMode::SCALAR_B, 1, bInner);
+                  recordFastStep("fused:fast_bin_neg");
+                  matchedWave102 = true;
+                }
+              }
+            }
+          }
+        }
+        // Wave 105 v4 CPU: 2-op INT64/INT32 floordiv + floormod (parallel OR chained unravel_index:
+        // e.g. Piper 21 calls [256,1] // [1,2] -> [256,2]; % [1,2] -> [256,2]!)
+        if (!matchedWave102 && o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+            s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 &&
+            ((s0.ident.opName == "floordiv" && s1.ident.opName == "floormod") ||
+             (s0.ident.opName == "floormod" && s1.ident.opName == "floordiv"))) {
+          const bool s0IsDiv = (s0.ident.opName == "floordiv");
+          const bool chained0to1 = (s1.wiring.inputSourceIndices[0] == o0);
+          const bool parallelPair = (!chained0to1 && s0.wiring.inputSourceIndices[0] == s1.wiring.inputSourceIndices[0]);
+          if (chained0to1 || parallelPair) {
+            NDArray* out0Arr = outputSlots[o0];
+            NDArray* out1Arr = outputSlots[o1];
+            NDArray* a0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+            NDArray* b0 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+            NDArray* b1 = planSourceArray(s1.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+            if (out0Arr != nullptr && out1Arr != nullptr && a0 != nullptr && b0 != nullptr && b1 != nullptr &&
+                (out0Arr->dataType() == DataType::INT64 || out0Arr->dataType() == DataType::INT32) &&
+                out1Arr->dataType() == out0Arr->dataType() && a0->dataType() == out0Arr->dataType() &&
+                b0->dataType() == out0Arr->dataType() && b1->dataType() == out0Arr->dataType() &&
+                tritonCpuIsDenseC(out0Arr) && tritonCpuIsDenseC(out1Arr) && tritonCpuIsDenseC(a0) &&
+                tritonCpuIsDenseC(b0) && tritonCpuIsDenseC(b1) &&
+                !out0Arr->hasPaddedBuffer() && !out1Arr->hasPaddedBuffer() && !a0->hasPaddedBuffer() &&
+                !b0->hasPaddedBuffer() && !b1->hasPaddedBuffer() &&
+                out0Arr->buffer() != nullptr && out1Arr->buffer() != nullptr && a0->buffer() != nullptr &&
+                b0->buffer() != nullptr && b1->buffer() != nullptr &&
+                out0Arr->lengthOf() > 0 && out1Arr->isSameShape(out0Arr) &&
+                out0Arr->dataBuffer() != out1Arr->dataBuffer() && out0Arr->dataBuffer() != a0->dataBuffer() &&
+                out0Arr->dataBuffer() != b0->dataBuffer() && out0Arr->dataBuffer() != b1->dataBuffer() &&
+                out1Arr->dataBuffer() != a0->dataBuffer() && out1Arr->dataBuffer() != b0->dataBuffer() &&
+                out1Arr->dataBuffer() != b1->dataBuffer()) {
+              const size_t elemSz = (out0Arr->dataType() == DataType::INT64) ? sizeof(int64_t) : sizeof(int32_t);
+              const bool bSameShape = b0->isSameShape(b1);
+              const bool sameB = (s0.wiring.inputSourceIndices[1] == s1.wiring.inputSourceIndices[1]) ||
+                                 (bSameShape && std::memcmp(b0->bufferWithOffset(0), b1->bufferWithOffset(0),
+                                                            static_cast<size_t>(b0->lengthOf()) * elemSz) == 0);
+              if (parallelPair && sameB && a0->isSameShape(out0Arr)) {
+                NDArray* qArr = s0IsDiv ? out0Arr : out1Arr;
+                NDArray* rArr = s0IsDiv ? out1Arr : out0Arr;
+                FastBinMode bMode = FastBinMode::FLAT;
+                LongType bMid = 1, bInner = qArr->lengthOf();
+                const bool bOk = b0->isSameShape(qArr) ||
+                                 matchFastBroadcastSmallToFull(b0, qArr, /*smallIsB=*/true, bMode, bMid, bInner);
+                if (b0->isSameShape(qArr)) bMode = FastBinMode::FLAT;
+                if (bOk) {
+                  bool okDiv = false;
+                  if (qArr->dataType() == DataType::INT64) {
+                    okDiv = runFastDivModIntTyped<int64_t>(
+                        static_cast<const int64_t*>(a0->bufferWithOffset(0)),
+                        static_cast<const int64_t*>(b0->bufferWithOffset(0)),
+                        static_cast<int64_t*>(qArr->bufferWithOffset(0)),
+                        static_cast<int64_t*>(rArr->bufferWithOffset(0)), qArr->lengthOf(), bMode, bMid, bInner);
+                  } else {
+                    okDiv = runFastDivModIntTyped<int32_t>(
+                        static_cast<const int32_t*>(a0->bufferWithOffset(0)),
+                        static_cast<const int32_t*>(b0->bufferWithOffset(0)),
+                        static_cast<int32_t*>(qArr->bufferWithOffset(0)),
+                        static_cast<int32_t*>(rArr->bufferWithOffset(0)), qArr->lengthOf(), bMode, bMid, bInner);
+                  }
+                  if (okDiv) {
+                    recordFastStep("fused:fast_divmod");
+                    matchedWave102 = true;
+                  }
+                }
+              }
+              if (!matchedWave102) {
+                FastBinMode mA = FastBinMode::FLAT, mB0 = FastBinMode::FLAT, mB1 = FastBinMode::FLAT;
+                LongType midA = 1, innA = out0Arr->lengthOf();
+                LongType midB0 = 1, innB0 = out0Arr->lengthOf();
+                LongType midB1 = 1, innB1 = out0Arr->lengthOf();
+                const bool okA = a0->isSameShape(out0Arr) ||
+                                 matchFastBroadcastSmallToFull(a0, out0Arr, /*smallIsB=*/true, mA, midA, innA);
+                if (a0->isSameShape(out0Arr)) mA = FastBinMode::FLAT;
+                const bool okB0 = b0->isSameShape(out0Arr) ||
+                                  matchFastBroadcastSmallToFull(b0, out0Arr, /*smallIsB=*/true, mB0, midB0, innB0);
+                if (b0->isSameShape(out0Arr)) mB0 = FastBinMode::FLAT;
+                const bool okB1 = b1->isSameShape(out0Arr) ||
+                                  matchFastBroadcastSmallToFull(b1, out0Arr, /*smallIsB=*/true, mB1, midB1, innB1);
+                if (b1->isSameShape(out0Arr)) mB1 = FastBinMode::FLAT;
+                auto modeUsesInner = [](FastBinMode m) {
+                  return m == FastBinMode::ROW_CONST_B || m == FastBinMode::LAST_AXIS_B;
+                };
+                LongType effInner = out0Arr->lengthOf();
+                bool innerMatch = true;
+                auto unifyInner = [&](FastBinMode m, LongType inn) {
+                  if (!modeUsesInner(m)) return;
+                  if (effInner == out0Arr->lengthOf()) effInner = inn;
+                  else if (effInner != inn) innerMatch = false;
+                };
+                unifyInner(mA, innA);
+                unifyInner(mB0, innB0);
+                unifyInner(mB1, innB1);
+                if (okA && okB0 && okB1 && innerMatch && effInner > 0 && (out0Arr->lengthOf() % effInner) == 0) {
+                  const LongType numRows = out0Arr->lengthOf() / effInner;
+                  auto execGenDivMod = [&](auto* ap, auto* b0p, auto* b1p, auto* o0p, auto* o1p) -> bool {
+                    using T = typename std::remove_pointer<decltype(o0p)>::type;
+                    const T kMinVal = std::numeric_limits<T>::min();
+                    auto getVal = [](const T* p, FastBinMode m, LongType mid, LongType r, LongType j, LongType off) -> T {
+                      if (m == FastBinMode::FLAT) return p[off + j];
+                      if (m == FastBinMode::SCALAR_B) return p[0];
+                      if (m == FastBinMode::ROW_CONST_B) return p[r % mid];
+                      return p[j];
+                    };
+                    auto fDiv = [](T x, T d) -> T {
+                      T q = x / d;
+                      T rem = x % d;
+                      if (rem != 0 && ((rem < 0) != (d < 0))) q -= 1;
+                      return q;
+                    };
+                    auto fMod = [](T x, T d) -> T {
+                      T rem = x % d;
+                      if (rem != 0 && ((rem < 0) != (d < 0))) rem += d;
+                      return rem;
+                    };
+                    const LongType b0Len = b0->lengthOf();
+                    const LongType b1Len = b1->lengthOf();
+                    for (LongType k = 0; k < b0Len; ++k) { if (b0p[k] == 0) return false; }
+                    for (LongType k = 0; k < b1Len; ++k) { if (b1p[k] == 0) return false; }
+                    for (LongType r = 0; r < numRows; ++r) {
+                      const LongType off = r * effInner;
+                      for (LongType j = 0; j < effInner; ++j) {
+                        const T x = getVal(ap, mA, midA, r, j, off);
+                        const T d0 = getVal(b0p, mB0, midB0, r, j, off);
+                        if (x == kMinVal && d0 == static_cast<T>(-1)) return false;
+                        const T v0 = s0IsDiv ? fDiv(x, d0) : fMod(x, d0);
+                        o0p[off + j] = v0;
+                        const T x1 = chained0to1 ? v0 : x;
+                        const T d1 = getVal(b1p, mB1, midB1, r, j, off);
+                        if (x1 == kMinVal && d1 == static_cast<T>(-1)) return false;
+                        o1p[off + j] = s0IsDiv ? fMod(x1, d1) : fDiv(x1, d1);
+                      }
+                    }
+                    return true;
+                  };
+                  bool okDiv = false;
+                  if (out0Arr->dataType() == DataType::INT64) {
+                    okDiv = execGenDivMod(static_cast<const int64_t*>(a0->bufferWithOffset(0)),
+                                          static_cast<const int64_t*>(b0->bufferWithOffset(0)),
+                                          static_cast<const int64_t*>(b1->bufferWithOffset(0)),
+                                          static_cast<int64_t*>(out0Arr->bufferWithOffset(0)),
+                                          static_cast<int64_t*>(out1Arr->bufferWithOffset(0)));
+                  } else {
+                    okDiv = execGenDivMod(static_cast<const int32_t*>(a0->bufferWithOffset(0)),
+                                          static_cast<const int32_t*>(b0->bufferWithOffset(0)),
+                                          static_cast<const int32_t*>(b1->bufferWithOffset(0)),
+                                          static_cast<int32_t*>(out0Arr->bufferWithOffset(0)),
+                                          static_cast<int32_t*>(out1Arr->bufferWithOffset(0)));
+                  }
+                  if (okDiv) {
+                    recordFastStep("fused:fast_divmod");
+                    matchedWave102 = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+        // Wave 105 CPU: 2-op independent FP32 less + square (Kokoro STFT seg=[1772-2309])
+        if (!matchedWave102 && o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+            s0.args.numTArgs == 0 && s1.args.numTArgs == 0 &&
+            ((s0.ident.opName == "less" && s1.ident.opName == "square" && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1) ||
+             (s1.ident.opName == "less" && s0.ident.opName == "square" && s1.wiring.numInputs == 2 && s0.wiring.numInputs == 1))) {
+          const NativeSlot& sLess = (s0.ident.opName == "less") ? s0 : s1;
+          const NativeSlot& sSq = (s0.ident.opName == "less") ? s1 : s0;
+          const int lessSlot = (s0.ident.opName == "less") ? o0 : o1;
+          const int sqSlot = (s0.ident.opName == "less") ? o1 : o0;
+          NDArray* lessArr = outputSlots[lessSlot];
+          NDArray* sqArr = outputSlots[sqSlot];
+          NDArray* lIn0 = planSourceArray(sLess.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* lIn1 = planSourceArray(sLess.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* sqIn = planSourceArray(sSq.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          if (lessArr != nullptr && sqArr != nullptr && lIn0 != nullptr && lIn1 != nullptr && sqIn != nullptr &&
+              lessArr->dataType() == DataType::BOOL && sqArr->dataType() == DataType::FLOAT32 &&
+              lIn0->dataType() == DataType::FLOAT32 && lIn1->dataType() == DataType::FLOAT32 &&
+              sqIn->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(lessArr) && tritonCpuIsDenseC(sqArr) &&
+              tritonCpuIsDenseC(sqIn) && !lessArr->hasPaddedBuffer() && !sqArr->hasPaddedBuffer() &&
+              !lIn0->hasPaddedBuffer() && !lIn1->hasPaddedBuffer() && !sqIn->hasPaddedBuffer() &&
+              lessArr->buffer() != nullptr && sqArr->buffer() != nullptr && lIn0->buffer() != nullptr &&
+              lIn1->buffer() != nullptr && sqIn->buffer() != nullptr && sqArr->lengthOf() > 0 &&
+              lessArr->isSameShape(sqArr) && sqIn->isSameShape(sqArr)) {
+            NDArray* xLess = nullptr;
+            float thresh = 0.0f;
+            bool threshRight = true;
+            if (lIn0->isSameShape(sqArr) && tritonCpuIsDenseC(lIn0) && lIn1->lengthOf() == 1) {
+              xLess = lIn0;
+              thresh = static_cast<const float*>(lIn1->bufferWithOffset(0))[0];
+              threshRight = true;
+            } else if (lIn1->isSameShape(sqArr) && tritonCpuIsDenseC(lIn1) && lIn0->lengthOf() == 1) {
+              xLess = lIn1;
+              thresh = static_cast<const float*>(lIn0->bufferWithOffset(0))[0];
+              threshRight = false;
+            }
+            if (xLess != nullptr && lessArr->dataBuffer() != sqArr->dataBuffer() &&
+                lessArr->dataBuffer() != xLess->dataBuffer() && lessArr->dataBuffer() != sqIn->dataBuffer() &&
+                sqArr->dataBuffer() != xLess->dataBuffer() && sqArr->dataBuffer() != sqIn->dataBuffer()) {
+              runFastLessSquareF32(static_cast<const float*>(xLess->bufferWithOffset(0)), thresh, threshRight,
+                                   static_cast<uint8_t*>(lessArr->bufferWithOffset(0)),
+                                   static_cast<const float*>(sqIn->bufferWithOffset(0)),
+                                   static_cast<float*>(sqArr->bufferWithOffset(0)), sqArr->lengthOf());
+              recordFastStep("fused:fast_less_square");
+              matchedWave102 = true;
+            }
+          }
+        }
+        // Wave 105 CPU: 2-op cmp + not (e.g. Piper not_equals+not(2))
+        FastCmpOp cmpOp2 = FastCmpOp::LT;
+        if (!matchedWave102 && o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+            (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
+            s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 &&
+            parseFastCmpOp(s0.ident.opName, cmpOp2) && (s1.ident.opName == "not" || s1.ident.opName == "boolean_not") &&
+            s1.wiring.inputSourceIndices[0] == o0) {
+          NDArray* outB = outputSlots[o1];
+          NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          if (outB != nullptr && aArr != nullptr && bArr != nullptr && outB->dataType() == DataType::BOOL &&
+              aArr->dataType() == bArr->dataType() &&
+              (aArr->dataType() == DataType::FLOAT32 || aArr->dataType() == DataType::INT64 ||
+               aArr->dataType() == DataType::INT32) &&
+              tritonCpuIsDenseC(outB) && tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) &&
+              !outB->hasPaddedBuffer() && !aArr->hasPaddedBuffer() && !bArr->hasPaddedBuffer() &&
+              outB->buffer() != nullptr && aArr->buffer() != nullptr && bArr->buffer() != nullptr &&
+              outB->lengthOf() > 0 && outB->dataBuffer() != aArr->dataBuffer() &&
+              outB->dataBuffer() != bArr->dataBuffer()) {
+            FastBinMode mode = FastBinMode::FLAT;
+            LongType mid = 1, inner = outB->lengthOf();
+            bool okMode = false;
+            if (aArr->isSameShape(outB) && bArr->isSameShape(outB)) { okMode = true; mode = FastBinMode::FLAT; }
+            else if (aArr->isSameShape(outB)) okMode = matchFastBroadcastSmallToFull(bArr, outB, true, mode, mid, inner);
+            else if (bArr->isSameShape(outB)) okMode = matchFastBroadcastSmallToFull(aArr, outB, false, mode, mid, inner);
+            if (okMode) {
+              auto* zp = static_cast<uint8_t*>(outB->bufferWithOffset(0));
+              if (aArr->dataType() == DataType::FLOAT32) {
+                runFastCmpOutTyped<float, uint8_t, true>(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                                         static_cast<const float*>(bArr->bufferWithOffset(0)),
+                                                         zp, outB->lengthOf(), cmpOp2, mode, mid, inner);
+              } else if (aArr->dataType() == DataType::INT64) {
+                runFastCmpOutTyped<int64_t, uint8_t, true>(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
+                                                           static_cast<const int64_t*>(bArr->bufferWithOffset(0)),
+                                                           zp, outB->lengthOf(), cmpOp2, mode, mid, inner);
+              } else {
+                runFastCmpOutTyped<int32_t, uint8_t, true>(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
+                                                           static_cast<const int32_t*>(bArr->bufferWithOffset(0)),
+                                                           zp, outB->lengthOf(), cmpOp2, mode, mid, inner);
+              }
+              recordFastStep("fused:fast_cmp_not");
+              matchedWave102 = true;
+            }
+          }
+        }
+        // Wave 105 CPU: 2-op INT64/INT32 bin + bin (e.g. Piper index multiply+add(2))
+        FastBinOp iop0 = FastBinOp::ADD, iop1 = FastBinOp::ADD;
+        if (!matchedWave102 && zArr != nullptr &&
+            (zArr->dataType() == DataType::INT64 || zArr->dataType() == DataType::INT32) &&
+            tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
+            o0 >= 0 && o0 < totalOutputSlots && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 &&
+            s0.args.numTArgs == 0 && s1.args.numTArgs == 0 &&
+            parseFastBinOp(s0.ident.opName, iop0) && parseFastBinOp(s1.ident.opName, iop1) &&
+            iop0 != FastBinOp::DIV && iop1 != FastBinOp::DIV &&
+            (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+          NDArray* o0Arr = outputSlots[o0];
+          const bool cRight = (s1.wiring.inputSourceIndices[0] == o0);
+          const int cSrc = cRight ? s1.wiring.inputSourceIndices[1] : s1.wiring.inputSourceIndices[0];
+          NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                         outputSlots, totalOutputSlots);
+          NDArray* in1 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                         outputSlots, totalOutputSlots);
+          NDArray* cArr = planSourceArray(cSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+          const DataType idt = zArr->dataType();
+          if (o0Arr != nullptr && in0 != nullptr && in1 != nullptr && cArr != nullptr &&
+              o0Arr->dataType() == idt && in0->dataType() == idt && in1->dataType() == idt && cArr->dataType() == idt &&
+              tritonCpuIsDenseC(o0Arr) && tritonCpuIsDenseC(in0) && tritonCpuIsDenseC(in1) && tritonCpuIsDenseC(cArr) &&
+              !o0Arr->hasPaddedBuffer() && !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() &&
+              !cArr->hasPaddedBuffer() && o0Arr->buffer() != nullptr && in0->buffer() != nullptr &&
+              in1->buffer() != nullptr && cArr->buffer() != nullptr && o0Arr->lengthOf() > 0 &&
+              o0Arr->dataBuffer() != zArr->dataBuffer() && o0Arr->dataBuffer() != cArr->dataBuffer() &&
+              o0Arr->dataBuffer() != in0->dataBuffer() && o0Arr->dataBuffer() != in1->dataBuffer() &&
+              zArr->dataBuffer() != in0->dataBuffer() && zArr->dataBuffer() != in1->dataBuffer() &&
+              zArr->dataBuffer() != cArr->dataBuffer()) {
+            auto matchIMode = [](NDArray* lhs, NDArray* rhs, NDArray* dst, FastBinMode& m,
+                                 LongType& mid, LongType& inn) -> bool {
+              if (lhs->isSameShape(dst) && rhs->isSameShape(dst)) { m = FastBinMode::FLAT; mid = 1; inn = dst->lengthOf(); return true; }
+              if (lhs->isSameShape(dst)) return matchFastBroadcastSmallToFull(rhs, dst, true, m, mid, inn);
+              if (rhs->isSameShape(dst)) return matchFastBroadcastSmallToFull(lhs, dst, false, m, mid, inn);
+              return false;
+            };
+            FastBinMode m0 = FastBinMode::FLAT, m1 = FastBinMode::FLAT;
+            LongType mid0 = 1, inn0 = o0Arr->lengthOf(), mid1 = 1, inn1 = zArr->lengthOf();
+            NDArray* s1Lhs = cRight ? o0Arr : cArr;
+            NDArray* s1Rhs = cRight ? cArr : o0Arr;
+            if (matchIMode(in0, in1, o0Arr, m0, mid0, inn0) && matchIMode(s1Lhs, s1Rhs, zArr, m1, mid1, inn1)) {
+              auto execIntOp = [](const void* a, const void* b, void* z, LongType len, DataType dt, FastBinOp op,
+                                  FastBinMode m, LongType mid, LongType inn) {
+                if (dt == DataType::INT64) {
+                  const auto* ap = static_cast<const int64_t*>(a);
+                  const auto* bp = static_cast<const int64_t*>(b);
+                  auto* zp = static_cast<int64_t*>(z);
+                  if (op == FastBinOp::ADD) runFastBinaryIntTyped<int64_t, FastBinOp::ADD>(ap, bp, zp, len, m, mid, inn);
+                  else if (op == FastBinOp::SUB) runFastBinaryIntTyped<int64_t, FastBinOp::SUB>(ap, bp, zp, len, m, mid, inn);
+                  else runFastBinaryIntTyped<int64_t, FastBinOp::MUL>(ap, bp, zp, len, m, mid, inn);
+                } else {
+                  const auto* ap = static_cast<const int32_t*>(a);
+                  const auto* bp = static_cast<const int32_t*>(b);
+                  auto* zp = static_cast<int32_t*>(z);
+                  if (op == FastBinOp::ADD) runFastBinaryIntTyped<int32_t, FastBinOp::ADD>(ap, bp, zp, len, m, mid, inn);
+                  else if (op == FastBinOp::SUB) runFastBinaryIntTyped<int32_t, FastBinOp::SUB>(ap, bp, zp, len, m, mid, inn);
+                  else runFastBinaryIntTyped<int32_t, FastBinOp::MUL>(ap, bp, zp, len, m, mid, inn);
+                }
+              };
+              execIntOp(in0->bufferWithOffset(0), in1->bufferWithOffset(0), o0Arr->bufferWithOffset(0),
+                        o0Arr->lengthOf(), idt, iop0, m0, mid0, inn0);
+              execIntOp(s1Lhs->bufferWithOffset(0), s1Rhs->bufferWithOffset(0), zArr->bufferWithOffset(0),
+                        zArr->lengthOf(), idt, iop1, m1, mid1, inn1);
+              recordFastStep("fused:fast_bin2");
+              matchedWave102 = true;
+            }
+          }
+        }
+      } else if (stepLen == 2) {
+        // Wave 105 CPU: 2-op cmp -> cast (cast has numIArgs/numDArgs == 1 so it skips allStepSlotsEligible)
+        const NativeSlot& s0 = slots[step.first];
+        const NativeSlot& s1 = slots[step.first + 1];
+        FastCmpOp cmpOp = FastCmpOp::LT;
+        if (!isSlotFrozenValid(step.first) && !isSlotFrozenValid(step.first + 1) &&
+            !s0.hasDynamicOutputSize() && !s1.hasDynamicOutputSize() &&
+            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            s1.args.numTArgs == 0 && s1.args.numIArgs <= 1 && s1.args.numDArgs <= 1 &&
+            s0.wiring.numOutputs == 1 && s1.wiring.numOutputs == 1 &&
+            s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 &&
+            s0.wiring.inputSourceIndices != nullptr && s0.wiring.outputSlotIndices != nullptr &&
+            s1.wiring.inputSourceIndices != nullptr && s1.wiring.outputSlotIndices != nullptr &&
+            parseFastCmpOp(s0.ident.opName, cmpOp) && s1.ident.opName == "cast") {
+          ensurePlanSlotUseCount();
+          const int o0 = s0.wiring.outputSlotIndices[0];
+          const int o1 = s1.wiring.outputSlotIndices[0];
+          if (o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 && s1.wiring.inputSourceIndices[0] == o0) {
+            NDArray* zArr = outputSlots[o1];
+            NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            if (zArr != nullptr && aArr != nullptr && bArr != nullptr &&
+                (zArr->dataType() == DataType::FLOAT32 || zArr->dataType() == DataType::INT64 ||
+                 zArr->dataType() == DataType::INT32) &&
+                aArr->dataType() == bArr->dataType() &&
+                (aArr->dataType() == DataType::FLOAT32 || aArr->dataType() == DataType::INT64 ||
+                 aArr->dataType() == DataType::INT32) &&
+                tritonCpuIsDenseC(zArr) && tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) &&
+                !zArr->hasPaddedBuffer() && !aArr->hasPaddedBuffer() && !bArr->hasPaddedBuffer() &&
+                zArr->buffer() != nullptr && aArr->buffer() != nullptr && bArr->buffer() != nullptr &&
+                zArr->lengthOf() > 0 && zArr->dataBuffer() != aArr->dataBuffer() &&
+                zArr->dataBuffer() != bArr->dataBuffer()) {
+              FastBinMode mode = FastBinMode::FLAT;
+              LongType mid = 1, inner = zArr->lengthOf();
+              bool okMode = false;
+              if (aArr->isSameShape(zArr) && bArr->isSameShape(zArr)) { okMode = true; mode = FastBinMode::FLAT; }
+              else if (aArr->isSameShape(zArr)) okMode = matchFastBroadcastSmallToFull(bArr, zArr, true, mode, mid, inner);
+              else if (bArr->isSameShape(zArr)) okMode = matchFastBroadcastSmallToFull(aArr, zArr, false, mode, mid, inner);
+              if (okMode) {
+                auto dispatchCmpCast = [&](auto* dstPtr) {
+                  using DstT = typename std::remove_pointer<decltype(dstPtr)>::type;
+                  if (aArr->dataType() == DataType::FLOAT32) {
+                    runFastCmpOutTyped<float, DstT, false>(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                                           static_cast<const float*>(bArr->bufferWithOffset(0)),
+                                                           dstPtr, zArr->lengthOf(), cmpOp, mode, mid, inner);
+                  } else if (aArr->dataType() == DataType::INT64) {
+                    runFastCmpOutTyped<int64_t, DstT, false>(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
+                                                             static_cast<const int64_t*>(bArr->bufferWithOffset(0)),
+                                                             dstPtr, zArr->lengthOf(), cmpOp, mode, mid, inner);
+                  } else {
+                    runFastCmpOutTyped<int32_t, DstT, false>(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
+                                                             static_cast<const int32_t*>(bArr->bufferWithOffset(0)),
+                                                             dstPtr, zArr->lengthOf(), cmpOp, mode, mid, inner);
+                  }
+                };
+                if (zArr->dataType() == DataType::FLOAT32) dispatchCmpCast(static_cast<float*>(zArr->bufferWithOffset(0)));
+                else if (zArr->dataType() == DataType::INT64) dispatchCmpCast(static_cast<int64_t*>(zArr->bufferWithOffset(0)));
+                else dispatchCmpCast(static_cast<int32_t*>(zArr->bufferWithOffset(0)));
+                recordFastStep("fused:fast_cmp_cast");
+                matchedWave102 = true;
+              }
+            }
+          }
         }
       }
 
@@ -8305,7 +10109,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
     }
 
     // Direct AVX2/NEON fast path for single-slot compiled binary (add/subtract/multiply),
-    // Where(cond_bool, x, y), and unary ops: avoids rangeShapeTableBytes allocation & strided JIT decoding.
+    // Where(cond_bool, x, y), broadcast_to, cast, cmp, and unary ops.
     if (!step.native && step.first == step.last && slots != nullptr && outputSlots != nullptr &&
         !isSlotFrozenValid(step.first)) {
       const NativeSlot& s0 = slots[step.first];
@@ -8314,6 +10118,118 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       if (w0.numOutputs == 1 && w0.inputSourceIndices != nullptr && w0.outputSlotIndices != nullptr) {
         const int outSlot = w0.outputSlotIndices[0];
         NDArray* zArr = (outSlot >= 0 && outSlot < totalOutputSlots) ? outputSlots[outSlot] : nullptr;
+        auto recordSingleFast = [&](const std::string& label) {
+          if (recordProfile) {
+            const double us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            totalCompiledUs += us;
+            auto& agg = opAgg[label];
+            agg.totalUs += us;
+            if (us > agg.maxUs) agg.maxUs = us;
+            ++agg.count;
+            topSteps.push_back({label, step.first, step.last, us});
+          }
+        };
+        // Wave 105 CPU: single-slot broadcast_to (Piper 43 calls)
+        if (zArr != nullptr && tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && zArr->lengthOf() > 0 &&
+            zArr->buffer() != nullptr && w0.numInputs >= 1 && s0.args.numIArgs == 0 && s0.args.numTArgs == 0 &&
+            s0.args.numDArgs == 0 && opName == "broadcast_to") {
+          const DataType dt = zArr->dataType();
+          if (dt == DataType::FLOAT32 || dt == DataType::INT64 || dt == DataType::INT32 || dt == DataType::BOOL) {
+            NDArray* srcArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                              outputSlots, totalOutputSlots);
+            if (srcArr != nullptr && srcArr->dataType() == dt && tritonCpuIsDenseC(srcArr) &&
+                !srcArr->hasPaddedBuffer() && srcArr->buffer() != nullptr &&
+                (zArr->dataBuffer() != srcArr->dataBuffer() ||
+                 (srcArr->isSameShape(zArr) && zArr->bufferWithOffset(0) == srcArr->bufferWithOffset(0)))) {
+              FastBinMode mode = FastBinMode::FLAT;
+              LongType mid = 1, inner = zArr->lengthOf();
+              const bool okMode = srcArr->isSameShape(zArr) ||
+                                  matchFastBroadcastSmallToFull(srcArr, zArr, /*smallIsB=*/true, mode, mid, inner);
+              if (srcArr->isSameShape(zArr)) mode = FastBinMode::FLAT;
+              if (okMode) {
+                if (dt == DataType::FLOAT32) {
+                  runFastBroadcastToTyped<float>(static_cast<const float*>(srcArr->bufferWithOffset(0)),
+                                                 static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(), mode,
+                                                 mid, inner);
+                } else if (dt == DataType::INT64) {
+                  runFastBroadcastToTyped<int64_t>(static_cast<const int64_t*>(srcArr->bufferWithOffset(0)),
+                                                   static_cast<int64_t*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                                   mode, mid, inner);
+                } else if (dt == DataType::INT32) {
+                  runFastBroadcastToTyped<int32_t>(static_cast<const int32_t*>(srcArr->bufferWithOffset(0)),
+                                                   static_cast<int32_t*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                                   mode, mid, inner);
+                } else {
+                  runFastBroadcastToTyped<uint8_t>(static_cast<const uint8_t*>(srcArr->bufferWithOffset(0)),
+                                                   static_cast<uint8_t*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                                   mode, mid, inner);
+                }
+                recordSingleFast("fused:fast_broadcast_to");
+                continue;
+              }
+            }
+          }
+        }
+        // Wave 105 CPU: single-slot cast (Kokoro 2 calls ~181us)
+        if (zArr != nullptr && tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && zArr->lengthOf() > 0 &&
+            zArr->buffer() != nullptr && w0.numInputs == 1 && s0.args.numTArgs == 0 &&
+            s0.args.numIArgs <= 1 && s0.args.numDArgs <= 1 && opName == "cast") {
+          NDArray* srcArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+          if (srcArr != nullptr && tritonCpuIsDenseC(srcArr) && !srcArr->hasPaddedBuffer() &&
+              srcArr->buffer() != nullptr && srcArr->isSameShape(zArr) &&
+              (zArr->dataBuffer() != srcArr->dataBuffer() ||
+               (srcArr->dataType() == zArr->dataType() && zArr->bufferWithOffset(0) == srcArr->bufferWithOffset(0)))) {
+            if (dispatchFastCast(srcArr, zArr)) {
+              recordSingleFast("fused:fast_cast");
+              continue;
+            }
+          }
+        }
+        // Wave 105 CPU: single-slot comparisons (less, greater, greater_equal, less_equal, equals, not_equals)
+        FastCmpOp singleCmpOp = FastCmpOp::LT;
+        if (zArr != nullptr && zArr->dataType() == DataType::BOOL && tritonCpuIsDenseC(zArr) &&
+            !zArr->hasPaddedBuffer() && zArr->lengthOf() > 0 && zArr->buffer() != nullptr && w0.numInputs == 2 &&
+            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            parseFastCmpOp(opName, singleCmpOp)) {
+          NDArray* aArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* bArr = planSourceArray(w0.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          if (aArr != nullptr && bArr != nullptr && aArr->dataType() == bArr->dataType() &&
+              (aArr->dataType() == DataType::FLOAT32 || aArr->dataType() == DataType::INT64 ||
+               aArr->dataType() == DataType::INT32) &&
+              tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) && !aArr->hasPaddedBuffer() &&
+              !bArr->hasPaddedBuffer() && aArr->buffer() != nullptr && bArr->buffer() != nullptr &&
+              zArr->dataBuffer() != aArr->dataBuffer() && zArr->dataBuffer() != bArr->dataBuffer()) {
+            FastBinMode mode = FastBinMode::FLAT;
+            LongType mid = 1, inner = zArr->lengthOf();
+            bool okMode = false;
+            if (aArr->isSameShape(zArr) && bArr->isSameShape(zArr)) { okMode = true; mode = FastBinMode::FLAT; }
+            else if (aArr->isSameShape(zArr)) okMode = matchFastBroadcastSmallToFull(bArr, zArr, true, mode, mid, inner);
+            else if (bArr->isSameShape(zArr)) okMode = matchFastBroadcastSmallToFull(aArr, zArr, false, mode, mid, inner);
+            if (okMode) {
+              auto* zp = static_cast<uint8_t*>(zArr->bufferWithOffset(0));
+              if (aArr->dataType() == DataType::FLOAT32) {
+                runFastCmpOutTyped<float, uint8_t, false>(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                                          static_cast<const float*>(bArr->bufferWithOffset(0)),
+                                                          zp, zArr->lengthOf(), singleCmpOp, mode, mid, inner);
+              } else if (aArr->dataType() == DataType::INT64) {
+                runFastCmpOutTyped<int64_t, uint8_t, false>(static_cast<const int64_t*>(aArr->bufferWithOffset(0)),
+                                                            static_cast<const int64_t*>(bArr->bufferWithOffset(0)),
+                                                            zp, zArr->lengthOf(), singleCmpOp, mode, mid, inner);
+              } else {
+                runFastCmpOutTyped<int32_t, uint8_t, false>(static_cast<const int32_t*>(aArr->bufferWithOffset(0)),
+                                                            static_cast<const int32_t*>(bArr->bufferWithOffset(0)),
+                                                            zp, zArr->lengthOf(), singleCmpOp, mode, mid, inner);
+              }
+              recordSingleFast("fused:fast_cmp");
+              continue;
+            }
+          }
+        }
+        // Single-slot Where(cond_bool, x, y) with general broadcast on cond, x, and y
         if (zArr != nullptr && tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() &&
             zArr->lengthOf() > 0 && zArr->buffer() != nullptr && w0.numInputs == 3 &&
             s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
@@ -8331,51 +10247,89 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                 tritonCpuIsDenseC(condArr) && tritonCpuIsDenseC(xArr) && tritonCpuIsDenseC(yArr) &&
                 !condArr->hasPaddedBuffer() && !xArr->hasPaddedBuffer() && !yArr->hasPaddedBuffer() &&
                 condArr->buffer() != nullptr && xArr->buffer() != nullptr && yArr->buffer() != nullptr &&
-                condArr->isSameShape(zArr) && zArr->dataBuffer() != condArr->dataBuffer()) {
-              const bool xSame = xArr->isSameShape(zArr);
-              const bool xScalar = !xSame && xArr->lengthOf() == 1 && xArr->rankOf() <= zArr->rankOf();
-              const bool ySame = yArr->isSameShape(zArr);
-              const bool yScalar = !ySame && yArr->lengthOf() == 1 && yArr->rankOf() <= zArr->rankOf();
+                zArr->dataBuffer() != condArr->dataBuffer()) {
+              FastBinMode cMode = FastBinMode::FLAT, xMode = FastBinMode::FLAT, yMode = FastBinMode::FLAT;
+              LongType cMid = 1, cInner = zArr->lengthOf(), xMid = 1, xInner = zArr->lengthOf(), yMid = 1,
+                       yInner = zArr->lengthOf();
+              const bool cOk = condArr->isSameShape(zArr) ||
+                               matchFastBroadcastSmallToFull(condArr, zArr, true, cMode, cMid, cInner);
+              if (condArr->isSameShape(zArr)) cMode = FastBinMode::FLAT;
+              const bool xOk = xArr->isSameShape(zArr) ||
+                               matchFastBroadcastSmallToFull(xArr, zArr, true, xMode, xMid, xInner);
+              if (xArr->isSameShape(zArr)) xMode = FastBinMode::FLAT;
+              const bool yOk = yArr->isSameShape(zArr) ||
+                               matchFastBroadcastSmallToFull(yArr, zArr, true, yMode, yMid, yInner);
+              if (yArr->isSameShape(zArr)) yMode = FastBinMode::FLAT;
               const bool aliasOk =
                   (zArr->dataBuffer() != xArr->dataBuffer() ||
-                   (xSame && zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) &&
+                   (xMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) &&
                   (zArr->dataBuffer() != yArr->dataBuffer() ||
-                   (ySame && zArr->bufferWithOffset(0) == yArr->bufferWithOffset(0)));
-              if ((xSame || xScalar) && (ySame || yScalar) && aliasOk) {
-                const auto* cp = static_cast<const uint8_t*>(condArr->bufferWithOffset(0));
-                const LongType len = zArr->lengthOf();
-                if (dt == DataType::FLOAT32) {
-                  const auto* xp = static_cast<const float*>(xArr->bufferWithOffset(0));
-                  const auto* yp = static_cast<const float*>(yArr->bufferWithOffset(0));
-                  auto* zp = static_cast<float*>(zArr->bufferWithOffset(0));
-                  runFastWhereF32(cp, xp, yp, xScalar ? xp[0] : 0.0f, yScalar ? yp[0] : 0.0f, zp, len, xScalar, yScalar);
-                } else if (dt == DataType::INT64) {
-                  const auto* xp = static_cast<const int64_t*>(xArr->bufferWithOffset(0));
-                  const auto* yp = static_cast<const int64_t*>(yArr->bufferWithOffset(0));
-                  auto* zp = static_cast<int64_t*>(zArr->bufferWithOffset(0));
-                  const int64_t xs = xScalar ? xp[0] : 0;
-                  const int64_t ys = yScalar ? yp[0] : 0;
-                  for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
-                } else {
-                  const auto* xp = static_cast<const int32_t*>(xArr->bufferWithOffset(0));
-                  const auto* yp = static_cast<const int32_t*>(yArr->bufferWithOffset(0));
-                  auto* zp = static_cast<int32_t*>(zArr->bufferWithOffset(0));
-                  const int32_t xs = xScalar ? xp[0] : 0;
-                  const int32_t ys = yScalar ? yp[0] : 0;
-                  for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+                   (yMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == yArr->bufferWithOffset(0)));
+              if (cOk && xOk && yOk && aliasOk) {
+                const bool fastFlatWhere = (cMode == FastBinMode::FLAT) &&
+                                           (xMode == FastBinMode::FLAT || xMode == FastBinMode::SCALAR_B) &&
+                                           (yMode == FastBinMode::FLAT || yMode == FastBinMode::SCALAR_B);
+                if (fastFlatWhere) {
+                  const bool xScalar = (xMode == FastBinMode::SCALAR_B);
+                  const bool yScalar = (yMode == FastBinMode::SCALAR_B);
+                  const auto* cp = static_cast<const uint8_t*>(condArr->bufferWithOffset(0));
+                  const LongType len = zArr->lengthOf();
+                  if (dt == DataType::FLOAT32) {
+                    const auto* xp = static_cast<const float*>(xArr->bufferWithOffset(0));
+                    const auto* yp = static_cast<const float*>(yArr->bufferWithOffset(0));
+                    auto* zp = static_cast<float*>(zArr->bufferWithOffset(0));
+                    runFastWhereF32(cp, xp, yp, xScalar ? xp[0] : 0.0f, yScalar ? yp[0] : 0.0f, zp, len, xScalar, yScalar);
+                  } else if (dt == DataType::INT64) {
+                    const auto* xp = static_cast<const int64_t*>(xArr->bufferWithOffset(0));
+                    const auto* yp = static_cast<const int64_t*>(yArr->bufferWithOffset(0));
+                    auto* zp = static_cast<int64_t*>(zArr->bufferWithOffset(0));
+                    const int64_t xs = xScalar ? xp[0] : 0;
+                    const int64_t ys = yScalar ? yp[0] : 0;
+                    for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+                  } else {
+                    const auto* xp = static_cast<const int32_t*>(xArr->bufferWithOffset(0));
+                    const auto* yp = static_cast<const int32_t*>(yArr->bufferWithOffset(0));
+                    auto* zp = static_cast<int32_t*>(zArr->bufferWithOffset(0));
+                    const int32_t xs = xScalar ? xp[0] : 0;
+                    const int32_t ys = yScalar ? yp[0] : 0;
+                    for (LongType i = 0; i < len; ++i) zp[i] = (cp[i] != 0) ? (xScalar ? xs : xp[i]) : (yScalar ? ys : yp[i]);
+                  }
+                  recordSingleFast("fused:fast_where");
+                  continue;
                 }
-                if (recordProfile) {
-                  const double us =
-                      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
-                  totalCompiledUs += us;
-                  const std::string label = "fused:fast_where";
-                  auto& agg = opAgg[label];
-                  agg.totalUs += us;
-                  if (us > agg.maxUs) agg.maxUs = us;
-                  ++agg.count;
-                  topSteps.push_back({label, step.first, step.last, us});
+                const bool cNeedsRow = (cMode == FastBinMode::ROW_CONST_B || cMode == FastBinMode::LAST_AXIS_B);
+                const bool xNeedsRow = (xMode == FastBinMode::ROW_CONST_B || xMode == FastBinMode::LAST_AXIS_B);
+                const bool yNeedsRow = (yMode == FastBinMode::ROW_CONST_B || yMode == FastBinMode::LAST_AXIS_B);
+                LongType rowInner = zArr->lengthOf();
+                bool innerCompat = true;
+                bool hasRow = false;
+                if (cNeedsRow) { rowInner = cInner; hasRow = true; }
+                if (xNeedsRow) { if (hasRow && xInner != rowInner) innerCompat = false; else { rowInner = xInner; hasRow = true; } }
+                if (yNeedsRow) { if (hasRow && yInner != rowInner) innerCompat = false; else { rowInner = yInner; hasRow = true; } }
+                if (innerCompat && rowInner > 0) {
+                  const auto* cp = static_cast<const uint8_t*>(condArr->bufferWithOffset(0));
+                  if (dt == DataType::FLOAT32) {
+                    runFastWhereGeneralTyped<float>(cp, cMode, cMid,
+                                                    static_cast<const float*>(xArr->bufferWithOffset(0)), xMode, xMid,
+                                                    static_cast<const float*>(yArr->bufferWithOffset(0)), yMode, yMid,
+                                                    static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                                    rowInner);
+                  } else if (dt == DataType::INT64) {
+                    runFastWhereGeneralTyped<int64_t>(cp, cMode, cMid,
+                                                      static_cast<const int64_t*>(xArr->bufferWithOffset(0)), xMode, xMid,
+                                                      static_cast<const int64_t*>(yArr->bufferWithOffset(0)), yMode, yMid,
+                                                      static_cast<int64_t*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                                      rowInner);
+                  } else {
+                    runFastWhereGeneralTyped<int32_t>(cp, cMode, cMid,
+                                                      static_cast<const int32_t*>(xArr->bufferWithOffset(0)), xMode, xMid,
+                                                      static_cast<const int32_t*>(yArr->bufferWithOffset(0)), yMode, yMid,
+                                                      static_cast<int32_t*>(zArr->bufferWithOffset(0)), zArr->lengthOf(),
+                                                      rowInner);
+                  }
+                  recordSingleFast("fused:fast_where");
+                  continue;
                 }
-                continue;
               }
             }
           }
