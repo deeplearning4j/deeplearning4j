@@ -1981,16 +1981,19 @@ bool canonicalizeRuntimeExtentsCarrier(
         !narrowSubgroup && (dispatch.slot.device.maxWorkgroupSize == 0 || dispatch.slot.device.maxWorkgroupSize >= 256);
     LongType cMVal = 16, cKVal = 16, cNVal = 16;
     if (wideOk) {
-      cKVal = 32;
+      cKVal = (a.k >= 64) ? 64 : 32;
       if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 96) {
         cMVal = 128;
         cNVal = 768;
+        cKVal = 32;
       } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 96) {
         cMVal = 16;
         cNVal = 6144;
+        cKVal = 32;
       } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 96) {
         cMVal = 16;
         cNVal = 3072;
+        cKVal = 32;
       } else if (((a.m + 15) / 16) * ((a.n + 15) / 16) >= 96) {
         cMVal = 16;
         cNVal = 1536;
@@ -2961,16 +2964,19 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
         !narrowSubgroup && (mm.slot.device.maxWorkgroupSize == 0 || mm.slot.device.maxWorkgroupSize >= 256);
     LongType cMVal = 16, cKVal = 16, cNVal = 16;
     if (wideOk) {
-      cKVal = 32;
+      cKVal = (a.k >= 64) ? 64 : 32;
       if (a.m >= 32 && a.n >= 32 && ((a.m + 31) / 32) * ((a.n + 31) / 32) >= 96) {
         cMVal = 128;
         cNVal = 768;
+        cKVal = 32;
       } else if (a.n >= 64 && ((a.m + 15) / 16) * ((a.n + 63) / 64) >= 96) {
         cMVal = 16;
         cNVal = 6144;
+        cKVal = 32;
       } else if (a.n >= 32 && ((a.m + 15) / 16) * ((a.n + 31) / 32) >= 96) {
         cMVal = 16;
         cNVal = 3072;
+        cKVal = 32;
       } else if (((a.m + 15) / 16) * ((a.n + 15) / 16) >= 96) {
         cMVal = 16;
         cNVal = 1536;

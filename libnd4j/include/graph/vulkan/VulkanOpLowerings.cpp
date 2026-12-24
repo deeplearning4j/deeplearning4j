@@ -2951,13 +2951,17 @@ mlir::LogicalResult emitVulkanTiledGemm(
                                    mlir::Value bBufOff, mlir::Value prevSafe) {
     mlir::Value localSafe = prevSafe;
     size_t vi = 0;
+    llvm::SmallVector<mlir::Value, 4> aShRowBase(regM);
+    for (int64_t r = 0; r < regM; ++r) {
+      aShRowBase[static_cast<size_t>(r)] = addIdx(aBufOff, shARowBase[static_cast<size_t>(r)]);
+    }
     for (int64_t ks = 0; ks < kStepsA; ++ks) {
       const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
       for (int64_t r = 0; r < regM; ++r) {
         const mlir::Value loadedA = vals[vi++];
         localSafe = rewriter.create<mlir::arith::AndIOp>(loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedA, 76u));
         rewriter.create<mlir::memref::StoreOp>(
-            loc, loadedA, shA, mlir::ValueRange{addIdx(addIdx(aBufOff, shARowBase[static_cast<size_t>(r)]), localAK)});
+            loc, loadedA, shA, mlir::ValueRange{addIdx(aShRowBase[static_cast<size_t>(r)], localAK)});
       }
     }
     if (bTransposed) {
@@ -2997,16 +3001,23 @@ mlir::LogicalResult emitVulkanTiledGemm(
         loc, mlir::arith::CmpIPredicate::uge, remK, idxConst(tileK));
     const mlir::Value kLim = rewriter.create<mlir::arith::SelectOp>(loc, isFullTile, idxConst(tileK), remK);
 
+    llvm::SmallVector<mlir::Value, 4> aShRowBase(regM), bShColBase(regN);
+    for (int64_t r = 0; r < regM; ++r) {
+      aShRowBase[static_cast<size_t>(r)] = addIdx(aBufOff, shARowBase[static_cast<size_t>(r)]);
+    }
+    for (int64_t cIdx = 0; cIdx < regN; ++cIdx) {
+      bShColBase[static_cast<size_t>(cIdx)] = addIdx(bBufOff, shBColOff[static_cast<size_t>(cIdx)]);
+    }
     auto loadKSlice = [&](mlir::Value kOff, llvm::SmallVector<mlir::Value, 4>& av,
                           llvm::SmallVector<mlir::Value, 4>& bv) {
-      const mlir::Value shBRowBase = addIdx(bBufOff, mulIdx(kOff, idxConst(padN)));
+      const mlir::Value shBKOff = mulIdx(kOff, idxConst(padN));
       for (int64_t r = 0; r < regM; ++r) {
         av[static_cast<size_t>(r)] = rewriter.create<mlir::memref::LoadOp>(
-            loc, shA, mlir::ValueRange{addIdx(addIdx(aBufOff, shARowBase[static_cast<size_t>(r)]), kOff)});
+            loc, shA, mlir::ValueRange{addIdx(aShRowBase[static_cast<size_t>(r)], kOff)});
       }
       for (int64_t cIdx = 0; cIdx < regN; ++cIdx) {
         bv[static_cast<size_t>(cIdx)] = rewriter.create<mlir::memref::LoadOp>(
-            loc, shB, mlir::ValueRange{addIdx(shBRowBase, shBColOff[static_cast<size_t>(cIdx)])});
+            loc, shB, mlir::ValueRange{addIdx(bShColBase[static_cast<size_t>(cIdx)], shBKOff)});
       }
     };
     auto computeKSlice = [&](const llvm::SmallVector<mlir::Value, 4>& av,
@@ -3038,21 +3049,43 @@ mlir::LogicalResult emitVulkanTiledGemm(
       rewriter.setInsertionPointToStart(&fullIf.getThenRegion().front());
       {
         if (!narrowSubgroupGpu && (tileK % 4 == 0)) {
-          // 4-way double-pipelined kLoop4 hiding LDS latency between k0..k3 (desktop GPUs).
+          // 4-way double-pipelined kLoop4 hiding LDS latency between k0..k3 (desktop GPUs),
+          // with Wave 108 hoisted aShRowBase/bShColBase and constant-offset LDS addressing
+          // (1 IMAD per 4 k-steps instead of 4, folding +1..+3 and +kOff*padN into LDS immediates).
           auto kLoop4 = rewriter.create<mlir::scf::ForOp>(loc, c0, idxConst(tileK), idxConst(4), accIn);
           rewriter.setInsertionPointToStart(kLoop4.getBody());
           llvm::SmallVector<mlir::Value, 16> cur(kLoop4.getRegionIterArgs().begin(), kLoop4.getRegionIterArgs().end());
           const mlir::Value k0 = kLoop4.getInductionVar();
-          const mlir::Value k1 = addIdx(k0, c1);
-          const mlir::Value k2 = addIdx(k0, idxConst(2));
-          const mlir::Value k3 = addIdx(k0, idxConst(3));
+          const mlir::Value bK0Off = mulIdx(k0, idxConst(padN));
+          llvm::SmallVector<mlir::Value, 4> aK0Base(regM), bK0Base(regN);
+          for (int64_t r = 0; r < regM; ++r) {
+            aK0Base[static_cast<size_t>(r)] = addIdx(aShRowBase[static_cast<size_t>(r)], k0);
+          }
+          for (int64_t cIdx = 0; cIdx < regN; ++cIdx) {
+            bK0Base[static_cast<size_t>(cIdx)] = addIdx(bShColBase[static_cast<size_t>(cIdx)], bK0Off);
+          }
+          auto loadKSliceAt = [&](int64_t kOff, llvm::SmallVector<mlir::Value, 4>& av,
+                                  llvm::SmallVector<mlir::Value, 4>& bv) {
+            for (int64_t r = 0; r < regM; ++r) {
+              const mlir::Value aIdx = (kOff == 0)
+                  ? aK0Base[static_cast<size_t>(r)]
+                  : addIdx(aK0Base[static_cast<size_t>(r)], idxConst(kOff));
+              av[static_cast<size_t>(r)] = rewriter.create<mlir::memref::LoadOp>(loc, shA, mlir::ValueRange{aIdx});
+            }
+            for (int64_t cIdx = 0; cIdx < regN; ++cIdx) {
+              const mlir::Value bIdx = (kOff == 0)
+                  ? bK0Base[static_cast<size_t>(cIdx)]
+                  : addIdx(bK0Base[static_cast<size_t>(cIdx)], idxConst(kOff * padN));
+              bv[static_cast<size_t>(cIdx)] = rewriter.create<mlir::memref::LoadOp>(loc, shB, mlir::ValueRange{bIdx});
+            }
+          };
           llvm::SmallVector<mlir::Value, 4> aA(regM), bA(regN), aB(regM), bB(regN);
-          loadKSlice(k0, aA, bA);
-          loadKSlice(k1, aB, bB);
+          loadKSliceAt(0, aA, bA);
+          loadKSliceAt(1, aB, bB);
           computeKSlice(aA, bA, cur, /*fast=*/true);
-          loadKSlice(k2, aA, bA);
+          loadKSliceAt(2, aA, bA);
           computeKSlice(aB, bB, cur, /*fast=*/true);
-          loadKSlice(k3, aB, bB);
+          loadKSliceAt(3, aB, bB);
           computeKSlice(aA, bA, cur, /*fast=*/true);
           computeKSlice(aB, bB, cur, /*fast=*/true);
           rewriter.create<mlir::scf::YieldOp>(loc, cur);
@@ -20351,7 +20384,9 @@ namespace {
 // 8-way software-pipelined mLoop8 (32 in-flight 128B L2 requests/SM), and 32/32-lane coalesced gate finalization.
 // v147 Wave 107: Constant-offset LDS addressing inside conv1d:packed kLoop4 (4x fewer IMADs), row-batched
 // FMUL/FADD latency hiding in computeKSlice, and hoisted wIcBase0/xIcBase0/xTapColBaseTap in emitLoadTapTileToRegs.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v147";
+// v148 Wave 108: Upgrade desktop small-M VulkanTiledGemm (16x16 and 16x8, Kokoro ALBERT xw_plus_b) to tileK=64
+// when K>=64 (2x fewer K-tile barriers, 2x longer LDG-compute overlap window) + hoisted constant-offset LDS kLoop4.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v148";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -21515,20 +21550,21 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
       regN = 2;
     } else if (hasEnoughTiles(16, 16)) {
       // Wide-N / small-M tier (e.g. Kokoro ALBERT FFN up M=15, N=2048, K=768 -> gridX=128):
-      // tileK=32 cuts K-tile barriers 2x and doubles FMAs/barrier to overlap with LDG prefetch.
+      // Wave 108: tileK=64 when K>=64 (16.6 KB double-buf smem, 2 blocks/SM, gridX=128 = 1 block/SM)
+      // cuts K-tile barriers 2x vs tileK=32 (24->12 on K=768) and doubles FMAs/barrier (64 vs 32).
       regM = 1;
       regN = 1;
-      tileK = (a.k >= 32 || hasShapeTable) ? 32 : 16;
+      tileK = (a.k >= 64) ? 64 : ((a.k >= 32 || hasShapeTable) ? 32 : 16);
     } else if (a.n >= 16 && (a.k >= 32 || hasShapeTable)) {
       // Small-M / narrow-N tier (e.g. Kokoro ALBERT Q/K/V/AttnOut/FFNDown M=15, N=768, K=768/2048):
-      // 16x8x32 (blockSize=128, 4 warps/WG) doubles SM occupancy (gridX 48->96 on N=768, 32->64 on N=512),
-      // cuts barriers 2x (tileK=32), doubles FMAs/barrier (32 vs 16), 6.4 KB double-buf smem.
+      // Wave 108: 16x8x64 when K>=64 (blockSize=128, 12.6 KB double-buf smem, 3 blocks/SM, gridX=96)
+      // cuts K-tile barriers 2x vs tileK=32 (64->32 on K=2048, 24->12 on K=768) and doubles FMAs/barrier.
       blockSize = 128;
       threadM = 16;
       threadN = 8;
       regM = 1;
       regN = 1;
-      tileK = 32;
+      tileK = (a.k >= 64) ? 64 : 32;
     }
   } else {
     if (device.maxWorkgroupSize > 0 && device.maxWorkgroupSize < 64) return false;
