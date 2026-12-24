@@ -2237,6 +2237,63 @@ static __attribute__((target("avx2"))) void fastSoftmaxRowMaskZeroAvx2F32_(
   }
 }
 
+static __attribute__((target("avx2"))) SD_INLINE float fastSoftmaxTreeSum32Avx2_(const float* p) {
+  const __m256 a0 = _mm256_add_ps(_mm256_load_ps(p + 0), _mm256_load_ps(p + 16));
+  const __m256 a1 = _mm256_add_ps(_mm256_load_ps(p + 8), _mm256_load_ps(p + 24));
+  const __m256 b = _mm256_add_ps(a0, a1);
+  const __m128 c = _mm_add_ps(_mm256_castps256_ps128(b), _mm256_extractf128_ps(b, 1));
+  const __m128 d = _mm_add_ps(c, _mm_movehl_ps(c, c));
+  return _mm_cvtss_f32(_mm_add_ss(d, _mm_shuffle_ps(d, d, 1)));
+}
+
+static __attribute__((target("avx2"))) float fastSoftmaxRowBlockSumAvx2F32_(
+    const float* zRow, LongType length, int lanes, int group) {
+  const __m256 vZero = _mm256_setzero_ps();
+  if (length <= 32 && lanes == 32 && group == 32) {
+    alignas(32) float buf[32];
+    _mm256_store_ps(buf + 0, vZero);
+    _mm256_store_ps(buf + 8, vZero);
+    _mm256_store_ps(buf + 16, vZero);
+    _mm256_store_ps(buf + 24, vZero);
+    LongType j = 0;
+    for (; j + 8 <= length; j += 8) _mm256_store_ps(buf + j, _mm256_loadu_ps(zRow + j));
+    for (; j < length; ++j) buf[j] = zRow[j];
+    return fastSoftmaxTreeSum32Avx2_(buf);
+  }
+  alignas(32) float partials[sd::ops::helpers::kRowBlockFoldMaxLanes];
+  for (int l = 0; l < lanes; l += 8) _mm256_store_ps(partials + l, vZero);
+  LongType base = 0;
+  for (; base + lanes <= length; base += lanes) {
+    const float* chunk = zRow + base;
+    for (int l = 0; l < lanes; l += 8) {
+      _mm256_store_ps(partials + l, _mm256_add_ps(_mm256_load_ps(partials + l), _mm256_loadu_ps(chunk + l)));
+    }
+  }
+  const int rem = static_cast<int>(length - base);
+  if (rem > 0) {
+    const float* chunk = zRow + base;
+    int l = 0;
+    for (; l + 8 <= rem; l += 8) {
+      _mm256_store_ps(partials + l, _mm256_add_ps(_mm256_load_ps(partials + l), _mm256_loadu_ps(chunk + l)));
+    }
+    for (; l < rem; ++l) partials[l] = partials[l] + chunk[l];
+  }
+  const int groups = lanes / group;
+  if (group == 32) {
+    alignas(32) float groupTotals[32];
+    for (int g = 0; g < 32; g += 8) _mm256_store_ps(groupTotals + g, vZero);
+    for (int g = 0; g < groups; ++g) groupTotals[g] = fastSoftmaxTreeSum32Avx2_(partials + g * 32);
+    return fastSoftmaxTreeSum32Avx2_(groupTotals);
+  }
+  auto addF = [](float a, float b) { return a + b; };
+  for (int g = 0; g < groups; ++g) sd::ops::helpers::rowBlockTreeMerge(partials + g * group, group / 2, addF);
+  float groupTotals[sd::ops::helpers::kRowBlockFoldMaxLanes];
+  for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+  for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+  sd::ops::helpers::rowBlockTreeMerge(groupTotals, group / 2, addF);
+  return groupTotals[0];
+}
+
 static __attribute__((target("avx2"))) void fastSoftmaxRowDivAvx2F32_(
     float* zRow, LongType length, float sum) {
   const __m256 vSum = _mm256_set1_ps(sum);
@@ -2249,6 +2306,62 @@ static __attribute__((target("avx2"))) void fastSoftmaxRowDivAvx2F32_(
     _mm256_storeu_ps(zRow + j, _mm256_div_ps(_mm256_loadu_ps(zRow + j), vSum));
   }
   for (; j < length; ++j) zRow[j] /= sum;
+}
+#elif defined(__aarch64__)
+static SD_INLINE float fastSoftmaxTreeSum32Neon_(const float* p) {
+  const float32x4_t a0 = vaddq_f32(vld1q_f32(p + 0), vld1q_f32(p + 16));
+  const float32x4_t a1 = vaddq_f32(vld1q_f32(p + 4), vld1q_f32(p + 20));
+  const float32x4_t a2 = vaddq_f32(vld1q_f32(p + 8), vld1q_f32(p + 24));
+  const float32x4_t a3 = vaddq_f32(vld1q_f32(p + 12), vld1q_f32(p + 28));
+  const float32x4_t b0 = vaddq_f32(a0, a2);
+  const float32x4_t b1 = vaddq_f32(a1, a3);
+  const float32x4_t c = vaddq_f32(b0, b1);
+  const float32x2_t d = vadd_f32(vget_low_f32(c), vget_high_f32(c));
+  return vget_lane_f32(d, 0) + vget_lane_f32(d, 1);
+}
+
+static float fastSoftmaxRowBlockSumNeonF32_(const float* zRow, LongType length, int lanes, int group) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  if (length <= 32 && lanes == 32 && group == 32) {
+    alignas(16) float buf[32];
+    for (int k = 0; k < 32; k += 4) vst1q_f32(buf + k, vZero);
+    LongType j = 0;
+    for (; j + 4 <= length; j += 4) vst1q_f32(buf + j, vld1q_f32(zRow + j));
+    for (; j < length; ++j) buf[j] = zRow[j];
+    return fastSoftmaxTreeSum32Neon_(buf);
+  }
+  alignas(16) float partials[sd::ops::helpers::kRowBlockFoldMaxLanes];
+  for (int l = 0; l < lanes; l += 4) vst1q_f32(partials + l, vZero);
+  LongType base = 0;
+  for (; base + lanes <= length; base += lanes) {
+    const float* chunk = zRow + base;
+    for (int l = 0; l < lanes; l += 4) {
+      vst1q_f32(partials + l, vaddq_f32(vld1q_f32(partials + l), vld1q_f32(chunk + l)));
+    }
+  }
+  const int rem = static_cast<int>(length - base);
+  if (rem > 0) {
+    const float* chunk = zRow + base;
+    int l = 0;
+    for (; l + 4 <= rem; l += 4) {
+      vst1q_f32(partials + l, vaddq_f32(vld1q_f32(partials + l), vld1q_f32(chunk + l)));
+    }
+    for (; l < rem; ++l) partials[l] = partials[l] + chunk[l];
+  }
+  const int groups = lanes / group;
+  if (group == 32) {
+    alignas(16) float groupTotals[32];
+    for (int g = 0; g < 32; g += 4) vst1q_f32(groupTotals + g, vZero);
+    for (int g = 0; g < groups; ++g) groupTotals[g] = fastSoftmaxTreeSum32Neon_(partials + g * 32);
+    return fastSoftmaxTreeSum32Neon_(groupTotals);
+  }
+  auto addF = [](float a, float b) { return a + b; };
+  for (int g = 0; g < groups; ++g) sd::ops::helpers::rowBlockTreeMerge(partials + g * group, group / 2, addF);
+  float groupTotals[sd::ops::helpers::kRowBlockFoldMaxLanes];
+  for (int g = 0; g < group; ++g) groupTotals[g] = 0.0f;
+  for (int g = 0; g < groups; ++g) groupTotals[g] = partials[g * group];
+  sd::ops::helpers::rowBlockTreeMerge(groupTotals, group / 2, addF);
+  return groupTotals[0];
 }
 #endif
 
@@ -2300,9 +2413,20 @@ static void fastSoftmaxRowF32_(const float* xRow, float* zRow, LongType length,
     }
   }
 
-  auto add = [](float a, float b) { return a + b; };
-  float sum = sd::ops::helpers::rowBlockFold<float>(
-      length, block, 0.0f, [zRow](LongType j) { return zRow[j]; }, add, add);
+  float sum = 0.0f;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  if (useAvx2) {
+    sum = fastSoftmaxRowBlockSumAvx2F32_(zRow, length, static_cast<int>(block.lanes), static_cast<int>(block.group));
+  } else
+#elif defined(__aarch64__)
+  sum = fastSoftmaxRowBlockSumNeonF32_(zRow, length, static_cast<int>(block.lanes), static_cast<int>(block.group));
+  if (false)
+#endif
+  {
+    auto add = [](float a, float b) { return a + b; };
+    sum = sd::ops::helpers::rowBlockFold<float>(
+        length, block, 0.0f, [zRow](LongType j) { return zRow[j]; }, add, add);
+  }
   const float sumFloor = static_cast<float>(kernelspec::kRowSoftmaxSumFloor);
   if (sum < sumFloor) sum = sumFloor;
 
@@ -2325,6 +2449,120 @@ static void fastSoftmaxRowF32_(const float* xRow, float* zRow, LongType length,
   return;
 #endif
   for (LongType j = 0; j < length; ++j) zRow[j] /= sum;
+}
+
+static void fastSoftmaxRowsRangeF32_(const float* xBase, float* zBase, LongType rStart, LongType rStop,
+                                     LongType length, const kernelspec::ReduceBlock& block, bool useAvx2) {
+  if (length <= 64 && (rStop - rStart) >= 4) {
+    const float negDom = static_cast<float>(-kernelspec::kSoftmaxExpDomain);
+    const float sumFloor = static_cast<float>(kernelspec::kRowSoftmaxSumFloor);
+    const int lanes = static_cast<int>(block.lanes);
+    const int group = static_cast<int>(block.group);
+    constexpr LongType kMaxStripRows = 64;
+    const LongType stripRows = std::min<LongType>(kMaxStripRows, std::max<LongType>(4, 2048 / std::max<LongType>(1, length)));
+    float rowMax[kMaxStripRows];
+    uint8_t rowBelow[kMaxStripRows];
+    for (LongType r0 = rStart; r0 < rStop; r0 += stripRows) {
+      const LongType cnt = std::min<LongType>(stripRows, rStop - r0);
+      bool allFast = true;
+      for (LongType i = 0; i < cnt; ++i) {
+        const float* xr = xBase + (r0 + i) * length;
+        float* zr = zBase + (r0 + i) * length;
+        float mv = -std::numeric_limits<float>::infinity();
+        bool ab = false;
+        bool ok = false;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) {
+          ok = fastSoftmaxRowPrepAvx2F32_(xr, zr, length, negDom, mv, ab);
+        } else
+#endif
+        {
+          bool hasNan = false;
+          for (LongType j = 0; j < length; ++j) {
+            const float v = xr[j];
+            if (v != v) { hasNan = true; break; }
+            if (v > mv) mv = v;
+          }
+          if (!hasNan && std::isfinite(mv)) {
+            for (LongType j = 0; j < length; ++j) {
+              const float shift = xr[j] - mv;
+              if (shift < negDom) ab = true;
+              zr[j] = shift;
+            }
+            ok = true;
+          }
+        }
+        if (!ok) {
+          allFast = false;
+          break;
+        }
+        rowMax[i] = mv;
+        rowBelow[i] = ab ? 1 : 0;
+      }
+      if (!allFast) {
+        for (LongType i = 0; i < cnt; ++i) {
+          fastSoftmaxRowF32_(xBase + (r0 + i) * length, zBase + (r0 + i) * length, length, block, useAvx2);
+        }
+        continue;
+      }
+      // Single contiguous SIMD exp across the entire L1-hot strip (eliminates cnt-fold per-row scalar tails & call overhead).
+      sd::ops::helpers::fusedUnaryExpRangeF32(zBase + r0 * length, zBase + r0 * length, 0, cnt * length);
+      for (LongType i = 0; i < cnt; ++i) {
+        const float* xr = xBase + (r0 + i) * length;
+        float* zr = zBase + (r0 + i) * length;
+        if (rowBelow[i]) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          if (useAvx2) {
+            fastSoftmaxRowMaskZeroAvx2F32_(xr, zr, length, rowMax[i], negDom);
+          } else
+#endif
+          {
+            for (LongType j = 0; j < length; ++j) {
+              if ((xr[j] - rowMax[i]) < negDom) zr[j] = 0.0f;
+            }
+          }
+        }
+        float sum = 0.0f;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) {
+          sum = fastSoftmaxRowBlockSumAvx2F32_(zr, length, lanes, group);
+        } else
+#elif defined(__aarch64__)
+        sum = fastSoftmaxRowBlockSumNeonF32_(zr, length, lanes, group);
+        if (false)
+#endif
+        {
+          auto add = [](float a, float b) { return a + b; };
+          sum = sd::ops::helpers::rowBlockFold<float>(
+              length, block, 0.0f, [zr](LongType j) { return zr[j]; }, add, add);
+        }
+        if (sum < sumFloor) sum = sumFloor;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) {
+          fastSoftmaxRowDivAvx2F32_(zr, length, sum);
+          continue;
+        }
+#elif defined(__aarch64__)
+        const float32x4_t vSum = vdupq_n_f32(sum);
+        LongType j = 0;
+        for (; j + 8 <= length; j += 8) {
+          vst1q_f32(zr + j, vdivq_f32(vld1q_f32(zr + j), vSum));
+          vst1q_f32(zr + j + 4, vdivq_f32(vld1q_f32(zr + j + 4), vSum));
+        }
+        for (; j + 4 <= length; j += 4) {
+          vst1q_f32(zr + j, vdivq_f32(vld1q_f32(zr + j), vSum));
+        }
+        for (; j < length; ++j) zr[j] /= sum;
+        continue;
+#endif
+        for (LongType j = 0; j < length; ++j) zr[j] /= sum;
+      }
+    }
+    return;
+  }
+  for (LongType r = rStart; r < rStop; ++r) {
+    fastSoftmaxRowF32_(xBase + r * length, zBase + r * length, length, block, useAvx2);
+  }
 }
 
 static bool tryRunFastSoftmaxLastAxisF32_(NDArray* x, NDArray* z, LongType axis) {
@@ -2350,9 +2588,7 @@ static bool tryRunFastSoftmaxLastAxisF32_(NDArray* x, NDArray* z, LongType axis)
 #endif
 
   auto runRows = [&](LongType rStart, LongType rStop) {
-    for (LongType r = rStart; r < rStop; ++r) {
-      fastSoftmaxRowF32_(xBase + r * length, zBase + r * length, length, block, useAvx2);
-    }
+    fastSoftmaxRowsRangeF32_(xBase, zBase, rStart, rStop, length, block, useAvx2);
   };
 
   if (numRows <= 1 || totalElems <= 2048) {
