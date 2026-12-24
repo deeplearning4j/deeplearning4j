@@ -17067,6 +17067,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
       }
+#if !defined(SD_TPU)
       // Inline CPU fast path for tiny INT64/INT32 elementwise ops (add/subtract/multiply/floordiv/floormod)
       // and scalar-broadcast FP32 add/subtract/multiply (e.g. Piper dp.flows spline index math & encoder
       // shape arithmetic), bypassing full DeclarableOp/Context/ShapeUtils dispatch overhead.
@@ -17271,6 +17272,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
       }
+#endif
 #if !defined(SD_TPU) && NOT_EXCLUDED(OP_onnx_multi_head_attention)
       if (allowDirectCpuOps && c0 == 'o' &&
           slot.wiring.numInputs >= 7 && slot.args.numIArgs >= 2 && slot.args.iArgs != nullptr &&
