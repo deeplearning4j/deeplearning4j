@@ -2493,6 +2493,7 @@ SlotDescriptor matmulBackwardPartSlot(const SlotDescriptor& s, const MatmulBackw
   }
   part.outputs = {s.outputs.at(static_cast<size_t>(program.bindings[p].output))};
   part.device = s.device;
+  part.device.mapExtentsFromShapeTable = false;
   part.opTraits = s.opTraits;
   return part;
 }
@@ -2578,6 +2579,7 @@ SlotDescriptor xwPlusBGemmPartSlot(const SlotDescriptor& s, const SlotDescriptor
   part.inputs = {s.inputs.at(static_cast<size_t>(left)), s.inputs.at(static_cast<size_t>(right))};
   part.outputs = {s.outputs.at(static_cast<size_t>(output))};
   part.device = s.device;
+  part.device.mapExtentsFromShapeTable = false;
   part.opTraits = s.opTraits;
   return part;
 }
@@ -2589,6 +2591,7 @@ SlotDescriptor xwPlusBReducePartSlot(const SlotDescriptor& s, const SlotDescript
   part.inputs = {s.inputs.at(static_cast<size_t>(gradOutInput))};
   part.outputs = {s.outputs.at(2)};
   part.device = s.device;
+  part.device.mapExtentsFromShapeTable = false;
   part.opTraits = s.opTraits;
   return part;
 }
@@ -2838,6 +2841,7 @@ void describeMatmulOperandList(RowDispatch& d) {
                    s.inputs.at(static_cast<size_t>(c.rightInputs[static_cast<size_t>(p)]))};
     gemm.outputs = {s.outputs[static_cast<size_t>(p)]};
     gemm.device = s.device;
+    gemm.device.mapExtentsFromShapeTable = false;
     gemm.opTraits = s.opTraits;
     RowDispatch part;
     try {
@@ -2895,6 +2899,7 @@ RowDispatch stagedGemmPartFromCall(const SlotDescriptor& parent, const SlotDescr
   part.inputs = {left, right};
   part.outputs = {output};
   part.device = parent.device;
+  part.device.mapExtentsFromShapeTable = false;
   part.opTraits = parent.opTraits;
   try {
     return dispatchSlot(part);
@@ -2999,6 +3004,7 @@ RowDispatch stagedReducePart(const SlotDescriptor& parent, const SlotDescriptor&
   part.inputs = {input};
   part.outputs = {output};
   part.device = parent.device;
+  part.device.mapExtentsFromShapeTable = false;
   part.opTraits = parent.opTraits;
   try {
     return dispatchSlot(part);

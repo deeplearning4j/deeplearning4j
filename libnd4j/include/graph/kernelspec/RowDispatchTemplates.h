@@ -3786,8 +3786,10 @@ void emitMatmulScratchCombine(Lane& lane, const KernelLane<Lane>& tables, const 
       : d.slot.outputs.at(static_cast<size_t>(combine.output)).type;
   if (outputType != d.compute) combined = mapper.narrow(combined, outputType, d.compute);
   if (matmulCombineWritesScratch(combine.output)) {
-    lane.storeScratch(io.scratchSlot(matmulCombineScratchOrdinal(combine.output)), position, combined);
-    if (epilogue) epilogue();
+    storeMemberRegion(
+        stage, io,
+        [&]() { lane.storeScratch(io.scratchSlot(matmulCombineScratchOrdinal(combine.output)), position, combined); },
+        epilogue);
     return;
   }
   const SlotOperand& output = d.slot.outputs.at(static_cast<size_t>(combine.output));
@@ -4915,7 +4917,9 @@ void emitMemberStage(Lane& lane, const KernelLane<Lane>& tables, const RowDispat
       if (a.outputScratch >= 0) {
         std::vector<LongType> shape(a.output.size());
         for (size_t i = 0; i < a.output.size(); ++i) shape[i] = a.output[i].extent;
-        io.writeScratchOperand(a.outputScratch, shape, matmulCoordinates(a.output, components, io), value);
+        stored([&]() {
+          io.writeScratchOperand(a.outputScratch, shape, matmulCoordinates(a.output, components, io), value);
+        });
       } else {
         stored([&]() { io.write(0, matmulCoordinates(a.output, components, io), value); });
       }
