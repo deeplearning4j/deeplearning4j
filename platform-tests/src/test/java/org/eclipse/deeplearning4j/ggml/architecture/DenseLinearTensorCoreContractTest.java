@@ -384,6 +384,142 @@ class DenseLinearTensorCoreContractTest {
         }
     }
 
+    @Test
+    @DisplayName("GraphOptimizer.optimizeInPlace fuses GeGLU on packed ggml_qmatmul Gemma-4 (FFN + PLE) without touching packed weights")
+    void gemma4PackedGgmlOptimizeInPlaceFusesGeGluAndPreservesPackedWeights() {
+        SameDiff ref = buildTinyPackedGemma4(DataType.HALF, 12345L);
+        SameDiff opt = buildTinyPackedGemma4(DataType.HALF, 12345L);
+
+        int packedBefore = countOpsByName(opt, "ggml_qmatmul");
+        assertTrue(packedBefore > 0, "Expected packed ggml_qmatmul ops in packed Gemma-4 graph");
+        org.nd4j.linalg.api.buffer.DataBuffer gateWeightBufBefore =
+                opt.getVariablesArrays().getArray("blk.0.ffn_gate.weight").data();
+
+        SameDiff returned = GraphOptimizer.optimizeInPlace(opt, opt.outputs());
+        assertTrue(returned == opt, "optimizeInPlace must mutate packed graph in place without dup()");
+
+        int geluAndMuls = 0;
+        int preciseGelus = 0;
+        for (DifferentialFunction fn : opt.ops()) {
+            if (fn instanceof GeluAndMul) geluAndMuls++;
+            if (fn instanceof PreciseGELU) preciseGelus++;
+        }
+        assertEquals(4, geluAndMuls,
+                "Expected all 4 GeGLU chains (2 FFN + 2 PLE) in packed Gemma-4 to fuse into GeluAndMul");
+        assertEquals(0, preciseGelus,
+                "Expected 0 unfused PreciseGELU ops remaining in packed Gemma-4 after optimizeInPlace");
+        assertEquals(packedBefore, countOpsByName(opt, "ggml_qmatmul"),
+                "Packed-safe activation fusion must preserve every ggml_qmatmul op untouched");
+        assertTrue(gateWeightBufBefore == opt.getVariablesArrays().getArray("blk.0.ffn_gate.weight").data(),
+                "Packed-safe optimizeInPlace must preserve packed weight DataBuffer identity");
+
+        Map<String, INDArray> feed = new LinkedHashMap<>();
+        feed.put("input_ids", Nd4j.createFromArray(new long[][]{{1L, 5L, 12L, 3L}}));
+        feed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        feed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 4L));
+        feed.put("_causal_mask", Nd4j.zeros(DataType.FLOAT, 1, 1, 4, 4));
+        for (int l = 0; l < 2; l++) {
+            feed.put("past_key_values." + l + ".key", Nd4j.zeros(DataType.HALF, 1, 0, 2, 16));
+            feed.put("past_key_values." + l + ".value", Nd4j.zeros(DataType.HALF, 1, 0, 2, 16));
+        }
+        try (INDArray rawLogits = ref.outputSingle(feed, "lm_logits_last");
+             INDArray optLogits = opt.outputSingle(feed, "lm_logits_last")) {
+            double diff = maxAbsDiff(rawLogits.castTo(DataType.FLOAT), optLogits.castTo(DataType.FLOAT));
+            assertTrue(diff < 2e-2,
+                    "Packed GeGLU-fused Gemma-4 logits diverged from unoptimized packed graph: maxAbsDiff=" + diff);
+        } finally {
+            feed.values().forEach(INDArray::close);
+            ref.close();
+            opt.close();
+        }
+    }
+
+    private static int countOpsByName(SameDiff sd, String opName) {
+        int count = 0;
+        for (DifferentialFunction fn : sd.ops()) {
+            if (opName.equals(fn.opName())) count++;
+        }
+        return count;
+    }
+
+    private static void putPackedQ8_0(Map<String, INDArray> w, String key, int n, int k, java.util.Random rng) {
+        int blocksPerRow = k / 32;
+        byte[] packed = new byte[n * blocksPerRow * 34];
+        short scaleFp16 = (short) 0x211F; // ~0.01f in IEEE-754 half
+        for (int row = 0; row < n; row++) {
+            for (int b = 0; b < blocksPerRow; b++) {
+                int off = (row * blocksPerRow + b) * 34;
+                packed[off] = (byte) (scaleFp16 & 0xFF);
+                packed[off + 1] = (byte) ((scaleFp16 >>> 8) & 0xFF);
+                for (int i = 0; i < 32; i++) {
+                    packed[off + 2 + i] = (byte) (rng.nextInt(17) - 8);
+                }
+            }
+        }
+        w.put(key, Nd4j.create(packed, new long[]{packed.length}, DataType.BYTE));
+        w.put(key + ".__q__", Nd4j.createFromArray(new long[]{4L, n, k}));
+    }
+
+    private static SameDiff buildTinyPackedGemma4(DataType dtype, long seed) {
+        int hidden = 64, intermediate = 128, ple = 32, heads = 4, kvHeads = 2, headDim = 16, vocab = 64;
+        Nd4j.getRandom().setSeed(seed);
+        java.util.Random rng = new java.util.Random(seed);
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", Nd4j.randn(dtype, vocab, hidden).muli(0.05f));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        w.put("rope_freqs.weight", Nd4j.ones(DataType.FLOAT, headDim / 2));
+        w.put("per_layer_token_embd.weight", Nd4j.randn(dtype, vocab, 2 * ple).muli(0.05f));
+        w.put("per_layer_model_proj.weight", Nd4j.randn(dtype, 2 * ple, hidden).muli(0.05f));
+        w.put("per_layer_proj_norm.weight", Nd4j.ones(DataType.FLOAT, ple));
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l + ".";
+            w.put(p + "attn_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_attention_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "ffn_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_ffw_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "post_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+            w.put(p + "attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+            w.put(p + "attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+            putPackedQ8_0(w, p + "attn_q.weight", heads * headDim, hidden, rng);
+            putPackedQ8_0(w, p + "attn_k.weight", kvHeads * headDim, hidden, rng);
+            putPackedQ8_0(w, p + "attn_v.weight", kvHeads * headDim, hidden, rng);
+            putPackedQ8_0(w, p + "attn_output.weight", hidden, heads * headDim, rng);
+            putPackedQ8_0(w, p + "ffn_gate.weight", intermediate, hidden, rng);
+            putPackedQ8_0(w, p + "ffn_up.weight", intermediate, hidden, rng);
+            putPackedQ8_0(w, p + "ffn_down.weight", hidden, intermediate, rng);
+            putPackedQ8_0(w, p + "inp_gate.weight", ple, hidden, rng);
+            putPackedQ8_0(w, p + "proj.weight", hidden, ple, rng);
+            w.put(p + "layer_output_scale.weight", Nd4j.ones(DataType.FLOAT, 1));
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("gemma4.attention.key_length_swa", headDim);
+        raw.put("gemma4.attention.key_length", headDim);
+        raw.put("gemma4.attention.value_length_swa", headDim);
+        raw.put("gemma4.attention.value_length", headDim);
+        raw.put("gemma4.rope.dimension_count_swa", headDim);
+        raw.put("gemma4.rope.dimension_count", headDim);
+        raw.put("gemma4.attention.sliding_window", 4);
+        raw.put("gemma4.embedding_length_per_layer_input", ple);
+        raw.put("gemma4.attention.layer_norm_rms_epsilon", 1e-6f);
+        raw.put("gemma4.rope.freq_base_swa", 10_000.0f);
+        raw.put("gemma4.rope.freq_base", 1_000_000.0f);
+        raw.put("gemma4.attention.sliding_window_pattern", new boolean[]{true, false});
+        raw.put("gemma4.attention.head_count", new int[]{heads, heads});
+        raw.put("gemma4.attention.head_count_kv", new int[]{kvHeads, kvHeads});
+        raw.put("gemma4.feed_forward_length", new int[]{intermediate, intermediate});
+        GGMLMetadata meta = GGMLMetadata.builder()
+                .architecture("gemma4")
+                .numLayers(2).hiddenSize(hidden).intermediateSize(intermediate)
+                .numAttentionHeads(heads).numKVHeads(kvHeads)
+                .attentionKeyLength(headDim).attentionValueLength(headDim)
+                .vocabSize(vocab).contextLength(64).layerNormEpsilon(1e-6f).ropeFreqBase(10_000.0f)
+                .rawMetadata(raw).build();
+        ConversionOptions opts = ConversionOptions.forInference();
+        opts.setTargetDataType(dtype);
+        return new Gemma4Architecture().buildGraph(meta, w, opts);
+    }
+
     private static double benchDspMatmul(INDArray x, INDArray w, MMulTranspose transB,
                                          Mmul.Arithmetic arithmetic, DataType explicitOut) {
         SameDiff sd = SameDiff.create();

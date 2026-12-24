@@ -53,7 +53,7 @@ public class GraphOptimizer {
      */
     // Non-compile-time-constant (String.valueOf) so downstream modules like samediff-vlm
     // read the live value from nd4j-api instead of inlining a stale literal at compile time.
-    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v13-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu-adain");
+    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v14-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu-adain-packed-actfusion");
 
     /**
      * Maximum number of optimization iterations. Can be overridden via system property.
@@ -200,25 +200,47 @@ public class GraphOptimizer {
         }
 
         // Runtime-quantized (packed ggml_qmatmul / mlx_affine_linear / modelopt_*_linear)
-        // graphs are OUTSIDE the optimizer passes' supported domain: passes treat packed
-        // weight constants as opaque dense values, trigger a full graph.dup() round-trip
-        // (doubling peak RAM on large models), and can rewrite matmul wiring around them,
-        // producing corrupt outputs at runtime. Until passes understand packed quantized
-        // linear ops, be honest about the contract: return the graph unoptimized.
-        // Parity testing can bypass this guard with
-        // -Dnd4j.optimizer.allowPackedGraphs=true to gather numerical evidence
-        // about whether the guard is actually necessary.
+        // graphs must not go through matmul-rewriting passes or full-graph dup() (which
+        // doubles peak RAM on 30B+ checkpoints and can rewrite matmul wiring around packed
+        // weights). When optimizing in place, run packed-safe elementwise activation fusions
+        // (ActivationFusionOptimizations: FuseGeGLUPattern, FuseSwiGLUPattern, etc.) which
+        // never inspect or mutate packed linear ops or weight tensors, and skip DCE.
+        // Parity testing can bypass this guard with -Dnd4j.optimizer.allowPackedGraphs=true.
         boolean allowPacked = Boolean.getBoolean("nd4j.optimizer.allowPackedGraphs");
+        boolean hasPacked = false;
+        String firstPackedOpName = null;
+        String firstPackedOpType = null;
         if (!allowPacked) {
             for (SameDiffOp op : graph.getOps().values()) {
                 if (op.getOp() != null && isRuntimeQuantizedPackedOp(op.getOp().opName())) {
-                    log.warn("Graph contains runtime-quantized ops (op '{}' is {}): "
-                                    + "optimizer passes do not understand packed quantized weights and "
-                                    + "would corrupt matmul wiring — returning the graph UNOPTIMIZED.",
-                            op.getName(), op.getOp().opName());
-                    return graph;
+                    hasPacked = true;
+                    firstPackedOpName = op.getName();
+                    firstPackedOpType = op.getOp().opName();
+                    break;
                 }
             }
+        }
+        if (hasPacked) {
+            List<OptimizerSet> packedSafe = new ArrayList<>();
+            if (inPlace && optimizations != null) {
+                for (OptimizerSet set : optimizations) {
+                    if (set instanceof ActivationFusionOptimizations) {
+                        packedSafe.add(set);
+                    }
+                }
+            }
+            if (packedSafe.isEmpty()) {
+                log.warn("Graph contains runtime-quantized ops (op '{}' is {}): "
+                                + "optimizer passes do not understand packed quantized weights and "
+                                + "would corrupt matmul wiring — returning the graph UNOPTIMIZED.",
+                        firstPackedOpName, firstPackedOpType);
+                return graph;
+            }
+            log.info("Graph contains runtime-quantized ops (op '{}' is {}): "
+                            + "running packed-safe in-place passes only ({}) without touching packed weights.",
+                    firstPackedOpName, firstPackedOpType,
+                    packedSafe.stream().map(s -> s.getClass().getSimpleName()).collect(Collectors.joining(",")));
+            optimizations = packedSafe;
         }
 
         // Snapshot pre-optimization counts and outputs before any in-place mutation.
@@ -300,7 +322,7 @@ public class GraphOptimizer {
         // Placeholders, constants, and variables are never removed — only ARRAY vars
         // produced by unreachable ops.
         int dceRemoved = 0;
-        if (requiredOutputs != null && !requiredOutputs.isEmpty()) {
+        if (!hasPacked && requiredOutputs != null && !requiredOutputs.isEmpty()) {
             Set<String> reachableOps = new HashSet<>();
             Set<String> reachableVars = new HashSet<>();
             // Seed BFS with union of requiredOutputs and sd.outputs() so that
