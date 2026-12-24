@@ -101,6 +101,14 @@ SD_LIB_HIDDEN bool planVulkanDynamicLstmPrecompute(const kernelspec::RowDispatch
                                                    int64_t& outRecurBlockSize,
                                                    int64_t& outWhArgIdx);
 
+SD_LIB_HIDDEN bool planVulkanDynamicLstmStepRecur(const kernelspec::RowDispatch& d,
+                                                  const kernelspec::KernelStages& stages,
+                                                  size_t stageIndex,
+                                                  const kernelspec::DeviceProfile& device,
+                                                  int64_t& outStepGridX,
+                                                  int64_t& outStateElems,
+                                                  int64_t& outSeqLen);
+
 SD_LIB_HIDDEN bool planVulkanFusedStft(const kernelspec::RowDispatch& d,
                                        const kernelspec::DeviceProfile& device,
                                        int32_t outParams[12],
@@ -5004,13 +5012,34 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         planVulkanDynamicLstmPrecompute(dispatch, stages, s, device,
                                         lstmWxElems, lstmWhElems, lstmWxGridX, lstmWhGridX,
                                         lstmRecurGridX, lstmRecurBlockSize, lstmWhArgIdx)) {
-      scratchBindings_.reserve(scratchBindings_.size() + 2);
+      int64_t lstmStepGridX = 0, lstmStateElems = 0, lstmStepSeqLen = 0;
+      const bool useStepRecur =
+          !vulkanIsEagerCaptureHint() &&
+          planVulkanDynamicLstmStepRecur(dispatch, stages, s, device,
+                                         lstmStepGridX, lstmStateElems, lstmStepSeqLen);
+      scratchBindings_.reserve(scratchBindings_.size() + (useStepRecur ? 3u : 2u));
       const int wxProjIdx = allocateScratchBuffer(
           static_cast<VkDeviceSize>(lstmWxElems) * sizeof(float), /*readBeforeWrite=*/false);
       if (wxProjIdx < 0) return fail("lstm wxProj scratch allocation failed: " + lastRecordFailureReason_);
       const int whTransIdx = allocateScratchBuffer(
           static_cast<VkDeviceSize>(lstmWhElems) * sizeof(float), /*readBeforeWrite=*/false);
       if (whTransIdx < 0) return fail("lstm whTrans scratch allocation failed: " + lastRecordFailureReason_);
+      int stepStateIdx = -1;
+      std::vector<int> stepStagedIndices;
+      if (useStepRecur) {
+        stepStateIdx = allocateScratchBuffer(
+            static_cast<VkDeviceSize>(lstmStateElems) * sizeof(float), /*readBeforeWrite=*/false);
+        if (stepStateIdx < 0) return fail("lstm stepState scratch allocation failed: " + lastRecordFailureReason_);
+        stepStagedIndices.reserve(static_cast<size_t>(lstmStepSeqLen));
+        for (int64_t stepT = 0; stepT < lstmStepSeqLen; ++stepT) {
+          std::vector<uint8_t> stepBytes(sizeof(int32_t), 0);
+          const int32_t tVal = static_cast<int32_t>(stepT);
+          std::memcpy(stepBytes.data(), &tVal, sizeof(int32_t));
+          const int idx = allocateStagedBuffer(std::move(stepBytes));
+          if (idx < 0) return fail("lstm step index staged buffer allocation failed: " + lastRecordFailureReason_);
+          stepStagedIndices.push_back(idx);
+        }
+      }
 
       size_t whBindingIndex = SIZE_MAX;
       if (!vulkanIsEagerCaptureHint() && lstmWhArgIdx >= 0 &&
@@ -5032,9 +5061,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         const int idx = scratchIndices[static_cast<size_t>(stage.scratch[si])];
         if (idx >= 0) extOperands[arguments.size() + si] = &scratchBindings_[static_cast<size_t>(idx)];
       }
+      // Refresh offsetOp after stagedBuffers_ allocations above so the pointer cannot be invalidated.
+      OperandBinding* offsetOp = &stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand;
       std::vector<std::string> extTypes = types;
       std::vector<std::string> extCarrierTypes = carrierTypes;
-      OperandBinding* offsetOp = extOperands.back();
       extOperands.pop_back();
       extOperands.push_back(&scratchBindings_[static_cast<size_t>(wxProjIdx)]);
       extOperands.push_back(&scratchBindings_[static_cast<size_t>(whTransIdx)]);
@@ -5097,12 +5127,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         std::vector<uint8_t>* readMask;
         bool captureAsPrepack;
       };
-      const LstmMicroStage microStages[3] = {
+      const LstmMicroStage preStages[3] = {
           {100u, "wx_proj", lstmWxGridX, &wxWrites, &wxReads, false},
           {101u, "wh_pack", lstmWhGridX, &whWrites, &whReads, persistWhPack},
           {102u, "recur", lstmRecurGridX, &recurWrites, &recurReads, false},
       };
-      for (const LstmMicroStage& ms : microStages) {
+      const size_t numDirectStages = useStepRecur ? 2u : 3u;
+      for (size_t mi = 0; mi < numDirectStages; ++mi) {
+        const LstmMicroStage& ms = preStages[mi];
         const std::string msMod = useCanonicalCarrier
             ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
             : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
@@ -5132,6 +5164,69 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         stageTiers[s] = compiled.cacheTier;
         reusedAnyStage = reusedAnyStage || compiled.cacheReused;
         reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      }
+      if (useStepRecur) {
+        std::vector<OperandBinding*> stepOperands = extOperands;
+        stepOperands.pop_back();
+        stepOperands.push_back(&scratchBindings_[static_cast<size_t>(stepStateIdx)]);
+        stepOperands.push_back(&stagedBuffers_[static_cast<size_t>(stepStagedIndices[0])].operand);
+        stepOperands.push_back(offsetOp);
+
+        std::vector<std::string> stepTypes = extTypes;
+        stepTypes.pop_back();
+        stepTypes.push_back(mlirContiguousMemrefBody({lstmStateElems}, "f32"));
+        stepTypes.push_back(mlirContiguousMemrefBody({1}, "i32"));
+        stepTypes.push_back(offType);
+
+        std::vector<std::string> stepCarrierTypes = extCarrierTypes;
+        if (useCanonicalCarrier && !stepCarrierTypes.empty()) {
+          const std::string cOffType = stepCarrierTypes.back();
+          stepCarrierTypes.pop_back();
+          stepCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "f32"));
+          stepCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "i32"));
+          stepCarrierTypes.push_back(cOffType);
+        }
+
+        const size_t stepIdxArgIdx = stepOperands.size() - 2;
+        const size_t stepOffArgIdx = stepOperands.size() - 1;
+        std::vector<uint8_t> stepWrites = recurWrites;
+        stepWrites.pop_back();
+        stepWrites.push_back(1);
+        stepWrites.push_back(0);
+        stepWrites.push_back(offW);
+        std::vector<uint8_t> stepReads = recurReads;
+        stepReads.pop_back();
+        stepReads.push_back(1);
+        stepReads.push_back(1);
+        stepReads.push_back(1);
+        stepReads[stepOffArgIdx] = 1;
+
+        const std::string stepMod = useCanonicalCarrier
+            ? kernelspec::spirvRowDispatchCarrier(stepCarrierTypes, carrierEncodedSlot, 103u)
+            : vulkanRowDispatchCarrier(stepTypes, carried, 103u);
+        if (stepMod.empty()) return fail("lstm micro-stage recur_step has empty carrier");
+        const std::string stepLabel = "stage 0 recur_step";
+        const std::string stepKey = "rowdispatch:" + kernel.name + ":recur_step";
+
+        for (int64_t stepT = 0; stepT < lstmStepSeqLen; ++stepT) {
+          stepOperands[stepIdxArgIdx] = &stagedBuffers_[static_cast<size_t>(stepStagedIndices[static_cast<size_t>(stepT)])].operand;
+          declaredDispatchWrites_ = &stepWrites;
+          tlsDeclaredDispatchReads_ = &stepReads;
+          VulkanResolvedPipeline compiled;
+          const bool ok = recordCarrierStageDispatch(
+              stepLabel, stepKey, stepMod, static_cast<uint32_t>(lstmStepGridX), 1u, stepOperands, 1u, &compiled);
+          declaredDispatchWrites_ = nullptr;
+          tlsDeclaredDispatchReads_ = nullptr;
+          if (!ok) return fail(lastRecordFailureReason_);
+          if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+          if (stepT == 0) {
+            const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
+            programArtifact.update(part.data(), part.size());
+          }
+          stageTiers[s] = compiled.cacheTier;
+          reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+          reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+        }
       }
       stageDigested[s] = 1;
       recordedAnyStage = true;
