@@ -396,6 +396,67 @@ class GgmlOutputDtypeParityTest {
         }
     }
 
+    @Test
+    void q4kAndQ6kLargeMHalfPrefillFp8MatchesReference() {
+        // Exercises sm_89+ FP8 W8A8 prefill (Q4_K/Q6_K -> FP8 per-row + HALF act -> FP8 per-row
+        // + Tier-1 OUTER_VEC_32F or Tier-2 ltMatmulFp8RawFp32 + ggmlApplyOuterScaleKernel)
+        // across both in-place FLOAT32 output and stripped HALF output.
+        final int m = 128;
+        final int n = 512;
+        final int k = 1024;
+        var env = Nd4j.getEnvironment();
+        boolean isCuda = Nd4j.backends().isCudaAvailable();
+        boolean prevTf32 = isCuda && env.cublasTf32Enabled();
+        try {
+            if (isCuda) {
+                env.setCublasTf32Enabled(true);
+            }
+            for (int format : new int[]{Q4_K, Q6_K}) {
+                Random rng = new Random(0xF800L + format);
+                byte[] packed = randomBlocks(format, n * k / elements(format), rng);
+                float[] actArr = new float[m * k];
+                for (int i = 0; i < actArr.length; i++) {
+                    actArr[i] = (float) (rng.nextGaussian() * 0.25);
+                }
+                try (INDArray packedArr = Nd4j.createFromArray(packed);
+                     INDArray actF32 = Nd4j.create(actArr, new long[]{m, k}, DataType.FLOAT);
+                     INDArray actHalf = actF32.castTo(DataType.HALF);
+                     INDArray weights = Nd4j.exec(new GGMLDequantize(packedArr, format, DataType.FLOAT, new long[]{n, k}))[0];
+                     INDArray ref = actHalf.castTo(DataType.FLOAT).mmul(weights.transpose())) {
+                    float[] expected = ref.data().asFloat();
+                    for (int outCode : new int[]{GgmlQMatMul.OUTPUT_FLOAT32, GgmlQMatMul.OUTPUT_FLOAT16}) {
+                        try (INDArray actual = GgmlQMatMul.exec(actHalf, packedArr, format, n, k, outCode);
+                             INDArray actualF32 = actual.dataType() == DataType.FLOAT ? actual : actual.castTo(DataType.FLOAT)) {
+                            assertArrayEquals(new long[]{m, n}, actual.shape());
+                            float[] got = actualF32.data().asFloat();
+                            double dot = 0.0, normExp = 0.0, normGot = 0.0, sqErr = 0.0;
+                            for (int i = 0; i < expected.length; i++) {
+                                assertTrue(Float.isFinite(got[i]), "non-finite FP8 prefill output at " + i);
+                                double e = expected[i];
+                                double g = got[i];
+                                dot += e * g;
+                                normExp += e * e;
+                                normGot += g * g;
+                                double d = e - g;
+                                sqErr += d * d;
+                            }
+                            double cos = dot / (Math.sqrt(normExp) * Math.sqrt(normGot) + 1e-12);
+                            double relRmse = Math.sqrt(sqErr) / (Math.sqrt(normExp) + 1e-12);
+                            assertTrue(cos >= 0.995,
+                                    "format=" + format + " outCode=" + outCode + " cosine=" + cos + " relRmse=" + relRmse);
+                            assertTrue(relRmse <= 0.08,
+                                    "format=" + format + " outCode=" + outCode + " relRmse=" + relRmse + " cosine=" + cos);
+                        }
+                    }
+                }
+            }
+        } finally {
+            if (isCuda) {
+                env.setCublasTf32Enabled(prevTf32);
+            }
+        }
+    }
+
     // ─── ggml_qmatmul_lora ───────────────────────────────────────────────────
 
     @ParameterizedTest

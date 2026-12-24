@@ -173,7 +173,7 @@ class DenseLinearTensorCoreContractTest {
     @DisplayName("M=1 row-vector dense GEMV fast path (N>=2048, K=5376/6656) matches FP32 reference across HALF & BFLOAT16")
     void denseRowVecGemv128Parity() {
         MMulTranspose transB = MMulTranspose.builder().transposeB(true).build();
-        int[][] shapes = {{4096, 5376}, {4096, 6656}};
+        int[][] shapes = {{4096, 5376}, {4096, 6656}, {32768, 512}};
         for (int[] nk : shapes) {
             int n = nk[0];
             int k = nk[1];

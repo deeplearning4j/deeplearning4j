@@ -1293,6 +1293,16 @@ static bool tryLtMatmul(NDArray* A, NDArray* B, NDArray* C, double alpha, double
     // Expect row-major A [1,K] (transA==false) with either row-major B [K,N] (bColMajor==false, transB==true)
     // or col-major B [K,N] (bColMajor==true, transB==false, i.e. zero-copy w[N,K]^T).
     if (transA || (!bColMajor && !transB) || (bColMajor && transB)) return false;
+    // Prefer our 128-bit vectorized denseRowVecGemv128Kernel (~245 GB/s on GB10/Blackwell) over
+    // cuBLASLt gemvx (~175 GB/s) when operands match its exact guard (zero-copy B^T, alpha=1, beta=0,
+    // 16-byte aligned, K>=256, K%8==0, HALF/BF16 -> FLOAT).
+    if (bColMajor && alpha == 1.0 && beta == 0.0 && aType == bType &&
+        (aType == CUDA_R_16F || aType == CUDA_R_16BF) && K >= 256 && (K & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(pA->specialBuffer()) & 15u) == 0) &&
+        ((reinterpret_cast<uintptr_t>(pB->specialBuffer()) & 15u) == 0) &&
+        (N == 1 || (pB->strideAt(1) >= K && (pB->strideAt(1) & 7) == 0))) {
+      return false;
+    }
   }
 
   auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
@@ -1603,6 +1613,16 @@ bool MmulHelper::ltMatmulFp8OuterVec(LaunchContext* context, const void* xFp8, c
   if (ltDeviceSmMajor(deviceId) < 10) return false;
   cudaDataType outputCudaType;
   if (!sdToCudaDataType(outputType, outputCudaType)) return false;
+  // Cache per-(device, outType) OUTER_VEC_32F support: sm_120/sm_121 (RTX 5090 / DGX Spark GB10)
+  // lacks OUTER_VEC_32F cuBLASLt heuristics, so caching unsupported avoids rebuilding descriptors
+  // hundreds of times per prefill chunk before falling through to Tier-2 RawFp32.
+  static std::atomic<int8_t> sOuterVecSupport[64 * 4]{};
+  const int outBucket = outputCudaType == CUDA_R_16F ? 0
+      : (outputCudaType == CUDA_R_16BF ? 1 : (outputCudaType == CUDA_R_32F ? 2 : 3));
+  const int supportSlot = (deviceId >= 0 && deviceId < 64) ? (deviceId * 4 + outBucket) : -1;
+  if (supportSlot >= 0 && sOuterVecSupport[supportSlot].load(std::memory_order_relaxed) < 0) {
+    return false;
+  }
   auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
   if (ltHandlePtr == nullptr) return false;
   auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
@@ -1692,10 +1712,18 @@ bool MmulHelper::ltMatmulFp8OuterVec(LaunchContext* context, const void* xFp8, c
     }
   }
   if (!selected) {
+    if (supportSlot >= 0 && rows >= 32 && (columns & 15) == 0 && (depth & 15) == 0 &&
+        workspaceBytes >= (8ULL * 1024ULL * 1024ULL) &&
+        sOuterVecSupport[supportSlot].load(std::memory_order_relaxed) == 0) {
+      sOuterVecSupport[supportSlot].store(-1, std::memory_order_relaxed);
+    }
     DSP_DIAG(BACKEND, "MmulHelper::ltMatmulFp8OuterVec no heuristic algo: rows=%lld cols=%lld depth=%lld out=%d",
              static_cast<long long>(rows), static_cast<long long>(columns), static_cast<long long>(depth),
              static_cast<int>(outputCudaType));
     return false;
+  }
+  if (supportSlot >= 0) {
+    sOuterVecSupport[supportSlot].store(1, std::memory_order_relaxed);
   }
   if (entry.workspaceSize > workspaceBytes) {
     DSP_DIAG(BACKEND, "MmulHelper::ltMatmulFp8OuterVec algo workspace %zu > avail %zu", entry.workspaceSize,
@@ -1761,7 +1789,11 @@ bool MmulHelper::ltMatmulFp8RawFp32(LaunchContext* context, const void* xFp8, co
   LtMatmulDescriptors launch;
   LtMatmulAlgoCacheEntry entry;
   bool selected = false;
-  for (int8_t fastAccum = 0; fastAccum <= 1 && !selected; ++fastAccum) {
+  // Prefer fastAccum=1 on sm_89+/Hopper/Blackwell FP8 Tensor Cores (up to 2x throughput vs FP32 accum),
+  // falling back to fastAccum=0 if cuBLASLt lacks a fast-accum heuristic for the shape/dtype.
+  constexpr int8_t kFastAccumOrder[2] = {1, 0};
+  for (int i = 0; i < 2 && !selected; ++i) {
+    const int8_t fastAccum = kFastAccumOrder[i];
     LtMatmulDescriptors candidate;
     if (!buildDesc(candidate, fastAccum)) continue;
     LtMatmulCacheKey key;
