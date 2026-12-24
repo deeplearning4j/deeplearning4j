@@ -4863,6 +4863,109 @@ struct CpuFlatPtrSet {
   }
 };
 
+// Wave 122 CPU: generation-stamped flat open-addressed pointer->int refcount map for CpuExecReclaimState.
+// Eliminates per-exec std::unordered_map bucket/node heap churn on liveBufRefCount.
+struct CpuFlatPtrCountMap {
+  std::vector<DataBuffer*> keys;
+  std::vector<int> vals;
+  std::vector<uint32_t> gens;
+  uint32_t curGen = 1;
+  size_t numEntries = 0;
+
+  void rehash(size_t newCap) {
+    size_t cap = 64;
+    while (cap < newCap) cap <<= 1;
+    std::vector<DataBuffer*> newKeys(cap, nullptr);
+    std::vector<int> newVals(cap, 0);
+    std::vector<uint32_t> newGens(cap, 0u);
+    const size_t mask = cap - 1;
+    const size_t oldCap = keys.size();
+    size_t kept = 0;
+    for (size_t i = 0; i < oldCap; ++i) {
+      if (gens[i] == curGen && vals[i] > 0) {
+        DataBuffer* p = keys[i];
+        size_t idx = CpuFlatPtrSet::hashPtr(p) & mask;
+        while (newGens[idx] == 1u) idx = (idx + 1) & mask;
+        newKeys[idx] = p;
+        newVals[idx] = vals[i];
+        newGens[idx] = 1u;
+        ++kept;
+      }
+    }
+    keys.swap(newKeys);
+    vals.swap(newVals);
+    gens.swap(newGens);
+    curGen = 1u;
+    numEntries = kept;
+  }
+
+  void reserve(size_t expected) {
+    const size_t needed = expected * 2 + 16;
+    if (needed > keys.size()) {
+      rehash(needed);
+    }
+  }
+
+  inline void clear() {
+    numEntries = 0;
+    if (++curGen == 0u) {
+      std::fill(gens.begin(), gens.end(), 0u);
+      curGen = 1u;
+    }
+  }
+
+  inline bool isPositive(DataBuffer* p) const {
+    if (p == nullptr || numEntries == 0 || keys.empty()) return false;
+    const size_t mask = keys.size() - 1;
+    size_t idx = CpuFlatPtrSet::hashPtr(p) & mask;
+    while (gens[idx] == curGen) {
+      if (keys[idx] == p) return vals[idx] > 0;
+      idx = (idx + 1) & mask;
+    }
+    return false;
+  }
+
+  inline void increment(DataBuffer* p) {
+    if (p == nullptr) return;
+    if ((numEntries + 1) * 2 > keys.size()) {
+      rehash(std::max<size_t>(64, keys.size() * 2));
+    }
+    const size_t mask = keys.size() - 1;
+    size_t idx = CpuFlatPtrSet::hashPtr(p) & mask;
+    while (gens[idx] == curGen) {
+      if (keys[idx] == p) {
+        ++vals[idx];
+        return;
+      }
+      idx = (idx + 1) & mask;
+    }
+    keys[idx] = p;
+    vals[idx] = 1;
+    gens[idx] = curGen;
+    ++numEntries;
+  }
+
+  // Returns true if the count reached <= 0 from a positive value.
+  inline bool decrementToZero(DataBuffer* p) {
+    if (p == nullptr || numEntries == 0 || keys.empty()) return false;
+    const size_t mask = keys.size() - 1;
+    size_t idx = CpuFlatPtrSet::hashPtr(p) & mask;
+    while (gens[idx] == curGen) {
+      if (keys[idx] == p) {
+        if (vals[idx] > 0) {
+          if (--vals[idx] <= 0) {
+            vals[idx] = 0;
+            return true;
+          }
+        }
+        return false;
+      }
+      idx = (idx + 1) & mask;
+    }
+    return false;
+  }
+};
+
 struct CpuExecReclaimState {
   const NativeDynamicShapePlan* planPtr = nullptr;
   int execCount = -1;
@@ -4872,7 +4975,7 @@ struct CpuExecReclaimState {
   std::vector<int> pendingPostSegmentExpire;
   std::vector<uint8_t> slotDynState;  // 0=untracked, 1=live, 2=expired, 3=post_seg_expire, 4=waiting_on_live_buf
   std::vector<DataBuffer*> slotTrackedBuf;
-  std::unordered_map<DataBuffer*, int> liveBufRefCount;
+  CpuFlatPtrCountMap liveBufRefCount;
   std::unordered_map<DataBuffer*, std::vector<int>> waitingOnLiveBuf;
   size_t lastDeferredCount = 0;
   int lastReclaimSyncedStep = -1;
@@ -4887,22 +4990,20 @@ struct CpuExecReclaimState {
     slotDynState.clear();
     slotTrackedBuf.clear();
     liveBufRefCount.clear();
-    waitingOnLiveBuf.clear();
+    if (!waitingOnLiveBuf.empty()) waitingOnLiveBuf.clear();
     lastDeferredCount = 0;
     lastReclaimSyncedStep = -1;
   }
 
   inline bool isBufLive(DataBuffer* db) const {
-    if (db == nullptr) return false;
-    auto it = liveBufRefCount.find(db);
-    return it != liveBufRefCount.end() && it->second > 0;
+    return liveBufRefCount.isPositive(db);
   }
 
   inline void markSlotLive(int si, DataBuffer* db, bool isPostSeg) {
     slotDynState[si] = isPostSeg ? 3 : 1;
     slotTrackedBuf[si] = db;
     if (db != nullptr) {
-      ++liveBufRefCount[db];
+      liveBufRefCount.increment(db);
     }
   }
 
@@ -4910,20 +5011,16 @@ struct CpuExecReclaimState {
     DataBuffer* oldDb = slotTrackedBuf[si];
     if (oldDb == nullptr) return;
     slotTrackedBuf[si] = nullptr;
-    auto it = liveBufRefCount.find(oldDb);
-    if (it != liveBufRefCount.end()) {
-      if (--(it->second) <= 0) {
-        liveBufRefCount.erase(it);
-        auto wit = waitingOnLiveBuf.find(oldDb);
-        if (wit != waitingOnLiveBuf.end()) {
-          for (int wsi : wit->second) {
-            if (wsi >= 0 && wsi < static_cast<int>(slotDynState.size()) && slotDynState[wsi] == 4) {
-              slotDynState[wsi] = 2;
-              expiredDynamicSlots.push_back(wsi);
-            }
+    if (liveBufRefCount.decrementToZero(oldDb) && !waitingOnLiveBuf.empty()) {
+      auto wit = waitingOnLiveBuf.find(oldDb);
+      if (wit != waitingOnLiveBuf.end()) {
+        for (int wsi : wit->second) {
+          if (wsi >= 0 && wsi < static_cast<int>(slotDynState.size()) && slotDynState[wsi] == 4) {
+            slotDynState[wsi] = 2;
+            expiredDynamicSlots.push_back(wsi);
           }
-          waitingOnLiveBuf.erase(wit);
         }
+        waitingOnLiveBuf.erase(wit);
       }
     }
   }
@@ -15875,7 +15972,6 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         execState.slotDynState.assign(totalOutputSlots_, 0);
         execState.slotTrackedBuf.assign(totalOutputSlots_, nullptr);
         execState.liveBufRefCount.reserve(256);
-        execState.waitingOnLiveBuf.reserve(64);
         execState.expiredDynamicSlots.reserve(32);
         execState.pendingPostSegmentExpire.reserve(32);
         for (int si = 0; si < totalOutputSlots_; ++si) {
