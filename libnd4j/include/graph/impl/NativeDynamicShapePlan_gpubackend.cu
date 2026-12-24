@@ -111,6 +111,8 @@ namespace graph {
 // nvcc on Windows, which leaves the link without sd::graph's definitions.
 void pushOutputAxis1Slices(const sd::LongType* iArgs, size_t count);
 void popOutputAxis1Slices();
+extern thread_local bool tl_addrKeyVerifyManagedOnly;
+extern thread_local bool tl_lastPostReplayFixupRanCudaWork;
 
 namespace dsp_host_arena {
 
@@ -2912,7 +2914,6 @@ Status NativeDynamicShapePlan::compositeReplay(
       seg.exec.addrKeyStableCount++;
       inputAddressesVerified = true;
     } else {
-    extern thread_local bool tl_addrKeyVerifyManagedOnly;
     struct ScopedManagedOnlyAddrKey {
       bool prev;
       explicit ScopedManagedOnlyAddrKey(bool enable) : prev(tl_addrKeyVerifyManagedOnly) {
@@ -3739,7 +3740,6 @@ Status NativeDynamicShapePlan::compositeReplay(
         sched.recordUnitPerf(static_cast<size_t>(&unit - sched.units.data()), mergedUnitUs);
       }
       if (mergedFixupStatus != Status::OK) return mergedFixupStatus;
-      extern thread_local bool tl_lastPostReplayFixupRanCudaWork;
       if (tl_lastPostReplayFixupRanCudaWork) {
         checkReplayCudaError("merged-fixup", rangeMin, rangeMax);
       }

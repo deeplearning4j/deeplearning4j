@@ -88,6 +88,16 @@ extern thread_local bool tl_dspWaiterLegacyOrdered;
 
 namespace graph {
 
+// Declared at namespace scope so MSVC/nvcc on Windows binds them to `sd::graph`
+// rather than the global namespace.
+extern uint64_t dspGetPlacementEpoch();
+extern bool dspIsBlockingCudaStream(cudaStream_t stream);
+extern thread_local int tl_preReplayCurrentDevice;
+extern thread_local const NativeDynamicShapePlan* tl_lastStagingAllManagedVerifiedPlan;
+extern thread_local int tl_lastStagingAllManagedVerifiedExecCount;
+extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
+extern thread_local bool tl_dspVerifiedNonCapturingScopeActive;
+
 namespace dsp_host_arena {
 cudaError_t acquirePlanCaptureHostSlice(const NativeDynamicShapePlan* plan,
                                         size_t slabBytes,
@@ -592,7 +602,6 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     uint8_t isVar;
     uint8_t isManaged;
   };
-  extern uint64_t dspGetPlacementEpoch();
   struct AddrKeySourceCacheEntry {
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
@@ -611,7 +620,6 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
     std::vector<UniqueInputAddrSnap> snapEntries;
     std::vector<size_t> managedSnapIndices;
   };
-  extern thread_local bool tl_addrKeyVerifyManagedOnly;
   struct AddrKeyCacheLookupKey {
     const NativeDynamicShapePlan* plan;
     int startSlot;
@@ -720,8 +728,6 @@ LongType NativeDynamicShapePlan::computeSegmentInputAddrKey(
       return true;
     };
     if (tl_addrKeyVerifyManagedOnly && !cached->managedSnapIndices.empty()) {
-      extern thread_local const NativeDynamicShapePlan* tl_lastStagingAllManagedVerifiedPlan;
-      extern thread_local int tl_lastStagingAllManagedVerifiedExecCount;
       if (seg.def.startSlot == 0 && seg.def.endSlot == numSlots_ - 1 &&
           tl_lastStagingAllManagedVerifiedPlan == this &&
           tl_lastStagingAllManagedVerifiedExecCount == executeCount_) {
@@ -4174,7 +4180,6 @@ Status NativeDynamicShapePlan::postReplayFixupRange(
     std::vector<size_t> step2AuditIndices;
     std::vector<VerifiedZeroNodeEntry> step2ZeroNodeCache;
   };
-  extern uint64_t dspGetPlacementEpoch();
   struct FixupPlanLookupKey {
     const NativeDynamicShapePlan* plan;
     const std::vector<::sd::cuda::CaptureAuditEntry>* auditVec;
@@ -5419,9 +5424,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   const bool lcAlreadyOrderedHint = tl_preReplayLcAlreadyOrdered;
   const cudaStream_t alreadyOrderedLcStream = tl_preReplayOrderedLcStream;
   const cudaStream_t alreadyOrderedDspStream = tl_preReplayOrderedDspStream;
-  extern thread_local int tl_preReplayCurrentDevice;
-  extern thread_local const NativeDynamicShapePlan* tl_lastStagingAllManagedVerifiedPlan;
-  extern thread_local int tl_lastStagingAllManagedVerifiedExecCount;
   const int hintedCurrentDevice = tl_preReplayCurrentDevice;
   tl_preReplayLcAlreadyOrdered = false;
   tl_preReplayOrderedLcStream = nullptr;
@@ -5539,8 +5541,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     const bool isCapturing = (cudaStr != nullptr) && DebugHelper::streamIsBeingCaptured(&captureProbe);
     waiterStreamNotCapturing = (cudaStr != nullptr) && !isCapturing;
     {
-      extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
-      extern thread_local bool tl_dspVerifiedNonCapturingScopeActive;
       if (tl_dspVerifiedNonCapturingScopeActive) {
         tl_dspVerifiedNonCapturingStream = waiterStreamNotCapturing ? cudaStr : nullptr;
       }
@@ -5592,7 +5592,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       }
     }
   }
-  extern bool dspIsBlockingCudaStream(cudaStream_t stream);
   struct ScopedDspWaiterHints {
     cudaStream_t prevStream;
     int prevDevice;

@@ -500,6 +500,16 @@ SD_LIB_EXPORT std::string describeFrozenPinOwners(DataBuffer* db) {
 
 namespace graph {
 
+// MSVC binds block-scope `extern` inside member functions to the global
+// namespace instead of `sd::graph`, producing LNK2019 against definitions in
+// `namespace sd::graph`. Declare cross-TU `sd::graph` helpers at namespace scope.
+#if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
+extern void dspBumpPlacementEpoch();
+#endif
+#ifdef SD_CUDA
+extern void dspBumpManagedExtAddrMapEpoch();
+#endif
+
 void NativeDynamicShapePlan::recordPlanFailureIfMissing(
     Status status, const std::string& detail) {
   auto* errorReference = LaunchContext::defaultContext()->errorReference();
@@ -14245,7 +14255,6 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
         slots_[s].targetDeviceId = targetDevice;
       }
 #if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
-      extern void dspBumpPlacementEpoch();
       dspBumpPlacementEpoch();
 #endif
       segment.exec.captureRehomePending = true;
@@ -14274,7 +14283,6 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
           slots_[segment.def.startSlot + i].targetDeviceId = originalTargets[i];
         }
 #if defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)
-        extern void dspBumpPlacementEpoch();
         dspBumpPlacementEpoch();
 #endif
         segment.exec.captureRehomePending = false;
@@ -15763,7 +15771,6 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
 #ifdef SD_CUDA
   // Captures and staging replicas were released above; baked baselines would
   // name freed or recycled storage in the next lifetime.
-  extern void dspBumpManagedExtAddrMapEpoch();
   managedExtBakedAddrs_.clear();
   managedExtLastLiveAddrs_.clear();
   dspBumpManagedExtAddrMapEpoch();

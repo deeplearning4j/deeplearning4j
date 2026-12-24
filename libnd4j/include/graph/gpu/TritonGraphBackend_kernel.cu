@@ -56,6 +56,9 @@ using namespace triton_internal;
 
 // NativeDynamicShapePlan_cuda.cu: counts a host wait against the executing plan.
 void noteActivePlanHostWait();
+// CudaGraphHandle.cu: declared at namespace scope so MSVC/nvcc on Windows binds
+// it to `sd::graph` rather than the global namespace.
+extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
 
 // The CUDA device current on this thread, the device the segment cache keys
 // compiled segments by. A multi-device plan binds each segment's own device
@@ -1660,7 +1663,6 @@ void TritonGraphBackend::recordArgumentSubmission(GraphSegment& seg, void* strea
     // merged groups per step (each submitting its whole sub-kernel set) the
     // per-kernel query was a dominating host cost of the decode loop.
     if (!captureChecked) {
-      extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
       if (tl_dspVerifiedNonCapturingStream != nullptr &&
           reinterpret_cast<cudaStream_t>(rawStream) == tl_dspVerifiedNonCapturingStream &&
           !DebugHelper::inCaptureRegion()) {

@@ -135,6 +135,13 @@ void dspPublishThreadCompletionEvent(void* streamPtr);
 
 namespace graph {
 
+// Declared at namespace scope so MSVC/nvcc on Windows binds them to `sd::graph`
+// rather than the global namespace.
+extern bool dspHasSwitchedSegmentDevice();
+extern uint64_t dspGetPlacementEpoch();
+extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
+extern thread_local bool tl_dspVerifiedNonCapturingScopeActive;
+
 namespace dsp_host_arena {
 void freePlanCaptureHostArena(const NativeDynamicShapePlan* plan);
 }  // namespace dsp_host_arena
@@ -810,9 +817,7 @@ static bool isSingleDevicePlanNoSwitch(
     const NativeSlot* slots,
     int numSlots,
     int execDeviceId) {
-  extern bool dspHasSwitchedSegmentDevice();
   if (dspHasSwitchedSegmentDevice()) return false;
-  extern uint64_t dspGetPlacementEpoch();
   struct SingleDevCache {
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
@@ -958,8 +963,6 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // unconditionally cleared on exit (and by CudaGraphHandle::beginCapture).
   // Eliminates 2 redundant cudaStreamIsCapturing driver calls per step inside
   // CudaGraphHandle::launchTracked and TritonGraphBackend::recordArgumentSubmission.
-  extern thread_local cudaStream_t tl_dspVerifiedNonCapturingStream;
-  extern thread_local bool tl_dspVerifiedNonCapturingScopeActive;
   struct ScopedVerifiedNonCapturingGuard {
     cudaStream_t prevStream;
     bool prevActive;
@@ -2023,7 +2026,6 @@ bool NativeDynamicShapePlan::platformBindSegmentDevice(const GraphSegment& segme
         return h;
       }
     };
-    extern uint64_t dspGetPlacementEpoch();
     static thread_local std::unordered_set<BoundSegKey, BoundSegHash> tl_verifiedBoundSegments;
     const BoundSegKey bk{this, slots_, segment.def.startSlot, segment.def.endSlot,
                          activeStagingDevice_, dspGetPlacementEpoch()};

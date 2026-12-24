@@ -59,6 +59,13 @@ sd::ContextBuffers& contextBuffersForCurrentDevice();
 namespace sd {
 namespace graph {
 
+// Declared at namespace scope so MSVC/nvcc on Windows binds them to `sd::graph`
+// rather than the global namespace.
+extern bool dspHasSwitchedSegmentDevice();
+extern uint64_t dspGetPlacementEpoch();
+extern thread_local cudaStream_t tl_steadyStateLcOrderedStream;
+extern thread_local cudaStream_t tl_steadyStateDspOrderedStream;
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Staleness detection — verifies that variable inputs flowing into graph
 // replay are fresh and that staging buffers received the D2D copy.
@@ -274,8 +281,6 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       !DSP_DIAG_ENABLED(STREAM_SYNC)) {
     bool singleDeviceSafe = (segments_.size() == 1);
     if (!singleDeviceSafe) {
-      extern bool dspHasSwitchedSegmentDevice();
-      extern uint64_t dspGetPlacementEpoch();
       if (!dspHasSwitchedSegmentDevice()) {
         struct SingleDevicePlanCacheEntry {
           const NativeDynamicShapePlan* plan = nullptr;
@@ -340,7 +345,6 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       return {nullptr, DspStagingSyncStatus::DEVICE_SELECTION_FAILED,
               static_cast<int>(cudaErrorUnknown), false};
     }
-    extern bool dspHasSwitchedSegmentDevice();
     if (target == ExecTarget::GRAPH_REPLAY &&
         injectedFault == nullptr &&
         execCtx->deviceId >= 0 &&
@@ -388,8 +392,6 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   //
   // SBS_ON_LC_STREAM: ops execute on the LC stream — same as assign(). Same-
   // stream ordering is inherent, no cross-stream sync needed.
-  extern thread_local cudaStream_t tl_steadyStateLcOrderedStream;
-  extern thread_local cudaStream_t tl_steadyStateDspOrderedStream;
   bool step1OrderedLcToDsp = false;
   cudaStream_t step1OrderedLcStream = nullptr;
   if (needsCrossStream && !execCtx->isCrossStreamSynced()) {
