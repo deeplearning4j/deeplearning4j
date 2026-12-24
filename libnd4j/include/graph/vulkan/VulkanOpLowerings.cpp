@@ -19695,7 +19695,9 @@ namespace {
 // v139 Wave 104: Persistent coherent out-of-band weight pre-pack for 1D-lifted deconv2d
 // (deconv2d:w_pack stage 100 -> [kW, iC, oC] f32 + deconv2d:packed stage 101 with 100% unit-stride
 // coalesced W loads, [k, padWOut] LDS.128/LDS.64 shW layout, -18 live VGPRs, and V3D coalescing).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v140";
+// v143 Wave 105: Unlock 0.000 ms-replay persistentPrepack conv1d:packed for all kW>=1 & oW>=1
+// (Kokoro Text Encoder kW=5 oW=15 -41% clock-normalized, Decoder kW=1, Piper kW=1 / small-oW).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v143";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -21377,12 +21379,14 @@ SD_LIB_HIDDEN bool planVulkanDynamicConv1dWPack(const kernelspec::RowDispatch& d
   const int64_t iC = xOp.shape[cAxis];
   const int64_t kW = wOp.shape[2];  // wFormat == 1: [oC, iC, kW]
   const int64_t oW = yOp.shape[spAxis0];
-  // Wave 103: When persistentPrepack is true, w_pack runs once out-of-band in prepareReplayInputs()
-  // (0.000 ms replay cost for frozen weights), so even small-oW decoder/flow layers (oW >= 32)
-  // capture the full -25% to -42% conv1d:packed speedup. When inline (!persistentPrepack), require
-  // enough oW tiles (tileN=64 desktop -> >=6 tiles, tileN=32 V3D -> >=4 tiles) to amortize w_pack.
-  const int64_t minOW = persistentPrepack ? 32 : (narrowSubgroupGpu ? 128 : 384);
-  if (oC <= 0 || iC <= 0 || kW < 3 || oW < minOW) return false;
+  // Wave 103 / Wave 105: When persistentPrepack is true, w_pack runs once out-of-band in
+  // prepareReplayInputs() (0.000 ms replay cost for frozen weights), so all conv1d layers
+  // (including Kokoro Text Encoder kW=5 oW=15, Decoder kW=1, and Piper kW=1/small-oW)
+  // capture the coalesced unit-stride conv1d:packed speedup with zero replay penalty.
+  // When inline (!persistentPrepack), require kW >= 3 and enough oW tiles to amortize w_pack.
+  const int64_t minOW = persistentPrepack ? 1 : (narrowSubgroupGpu ? 128 : 384);
+  const int64_t minKW = persistentPrepack ? 1 : 3;
+  if (oC <= 0 || iC <= 0 || kW < minKW || oW < minOW) return false;
   if (oC > kMaxWPackFloats / (iC * kW)) return false;
   const int64_t wElems = oC * iC * kW;
   const int64_t ocTiles = (oC + packTile - 1) / packTile;
