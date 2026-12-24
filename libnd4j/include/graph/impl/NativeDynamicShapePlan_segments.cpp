@@ -5883,6 +5883,106 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           }
         }
       }
+    } else if (in0 != nullptr && in0->isEmpty() && !DataTypeUtils::isS(in0->dataType()) &&
+               c0 == 'r' && (slot.ident.opName == "reshape_no_copy" || slot.ident.opName == "reshape") &&
+               in0->rankOf() >= 1 &&
+               (slot.args.numBArgs == 0 || (slot.args.bArgs != nullptr && !slot.args.bArgs[0]))) {
+      LongType reqDims[SD_MAX_RANK];
+      int outRank = 0;
+      bool reqOk = false;
+      const bool isNoCopy = (slot.ident.opName == "reshape_no_copy");
+      if (slot.wiring.numInputs == 2 &&
+          (slot.args.numIArgs == 0 ||
+           (slot.args.numIArgs == 1 && slot.args.iArgs != nullptr &&
+            slot.args.iArgs[0] == -static_cast<LongType>('c')))) {
+        reqOk = readSmallIntVec(resolveInput(1), reqDims, SD_MAX_RANK, outRank);
+      } else if (!isNoCopy && slot.wiring.numInputs == 1 && slot.args.numIArgs >= 1 &&
+                 slot.args.iArgs != nullptr) {
+        int startIdx = 0;
+        bool cOrderOk = true;
+        if (slot.args.iArgs[0] == -static_cast<LongType>('c')) startIdx = 1;
+        else if (slot.args.iArgs[0] == -static_cast<LongType>('f')) cOrderOk = false;
+        const int cnt = slot.args.numIArgs - startIdx;
+        if (cOrderOk && cnt >= 1 && cnt <= SD_MAX_RANK) {
+          outRank = cnt;
+          for (int d = 0; d < outRank; ++d) reqDims[d] = slot.args.iArgs[startIdx + d];
+          reqOk = true;
+        }
+      }
+      if (reqOk && outRank >= 1) {
+        bool validEmpty = true;
+        bool hasZeroDim = false;
+        int negIdx = -1;
+        for (int d = 0; d < outRank; ++d) {
+          if (reqDims[d] == -1) {
+            if (negIdx >= 0) { validEmpty = false; break; }
+            negIdx = d;
+          } else if (reqDims[d] == 0) {
+            if (d < in0->rankOf()) reqDims[d] = in0->sizeAt(d);
+            if (reqDims[d] == 0) hasZeroDim = true;
+            else if (reqDims[d] < 0) { validEmpty = false; break; }
+          } else if (reqDims[d] < 0) {
+            validEmpty = false;
+            break;
+          }
+        }
+        if (validEmpty && negIdx >= 0) {
+          if (hasZeroDim) {
+            validEmpty = false;
+          } else {
+            reqDims[negIdx] = 0;
+            hasZeroDim = true;
+          }
+        }
+        if (validEmpty && hasZeroDim) {
+          const DataType outDt = in0->dataType();
+          NDArray* outArr = outputSlots[outSi];
+          if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership, outSi)) {
+            outArr = nullptr;
+          }
+          if (outArr != nullptr && outArr->isEmpty() && outArr->dataType() == outDt &&
+              outArr->rankOf() == outRank && outArr->ordering() == 'c' && !outArr->isView()) {
+            bool matchDims = true;
+            const LongType* exDims = shape::shapeOf(outArr->shapeInfo());
+            for (int d = 0; d < outRank; ++d) {
+              if (exDims[d] != reqDims[d]) { matchDims = false; break; }
+            }
+            if (matchDims) {
+              dirtySlotGenerations[outSi] = currentDirtyGeneration;
+              slot.bumpGeneration();
+              return true;
+            }
+          }
+          if (outArr == nullptr) {
+            const LongType* wantShape =
+                ConstantShapeHelper::getInstance().createShapeInfo(outDt, 'c', outRank, reqDims);
+            if (wantShape != nullptr) {
+              NDArray* fresh = new NDArray(const_cast<LongType*>(wantShape), outDt, true,
+                                           LaunchContext::defaultContext(), false);
+              plan->writeOutputSlot(outSi, fresh, "normal-alloc-empty-reshape");
+              if (slot.shapeCache.cachedOutputShapes.empty()) {
+                slot.shapeCache.cachedOutputShapes.push_back(wantShape);
+              } else {
+                slot.shapeCache.cachedOutputShapes[0] = wantShape;
+              }
+              if (contextPool != nullptr && contextPool[targetSlotIdx] != nullptr) {
+                contextPool[targetSlotIdx]->setOutputArray(0, fresh);
+              }
+              if (updateOwnershipNow && slotOwnership != nullptr) {
+                resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+                auto& info = slotOwnership[outSi];
+                info.deviceId = (fresh->dataBuffer() != nullptr) ? fresh->dataBuffer()->deviceId() : -1;
+                info.ownership = BufferOwnership::SLOT_OWNED;
+                info.parentSlotIdx = -1;
+                info.dataBuffer = fresh->dataBuffer();
+              }
+              dirtySlotGenerations[outSi] = currentDirtyGeneration;
+              slot.bumpGeneration();
+              return true;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -7403,7 +7503,33 @@ static bool tryExecuteCpuInlineSplitSlot(
   const bool inTranspose2dF32 =
       (!inDenseC && in0->dataType() == DataType::FLOAT32 && xRank >= 2 && axis == xRank - 2 &&
        in0->stridesOf()[xRank - 2] == 1 && in0->stridesOf()[xRank - 1] >= in0->sizeAt(xRank - 2));
-  if (!inDenseC && !inTranspose2dF32) {
+  bool inStridedInnerContig = false;
+  if (!inDenseC && !inTranspose2dF32 && in0->ordering() == 'c') {
+    LongType expectedInner = 1;
+    bool innerOk = true;
+    for (int d = xRank - 1; d > axis; --d) {
+      const LongType sz = in0->sizeAt(d);
+      if (sz > 1 && in0->strideAt(d) != expectedInner) { innerOk = false; break; }
+      expectedInner *= sz;
+    }
+    if (innerOk) {
+      LongType minOff = in0->offset();
+      LongType maxOff = in0->offset();
+      for (int d = 0; d < xRank; ++d) {
+        const LongType span = (in0->sizeAt(d) - 1) * in0->strideAt(d);
+        if (span < 0) minOff += span;
+        else maxOff += span;
+      }
+      const size_t elemBytesCheck = in0->sizeOfT();
+      const LongType bufElems = (elemBytesCheck > 0)
+                                    ? static_cast<LongType>(in0->dataBuffer()->getLenInBytes() / elemBytesCheck)
+                                    : 0;
+      if (minOff >= 0 && maxOff < bufElems) {
+        inStridedInnerContig = true;
+      }
+    }
+  }
+  if (!inDenseC && !inTranspose2dF32 && !inStridedInnerContig) {
     return false;
   }
   const LongType axisLen = in0->sizeAt(axis);
@@ -7564,7 +7690,30 @@ static bool tryExecuteCpuInlineSplitSlot(
   const auto* srcBase = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
   const size_t totalBytes = static_cast<size_t>(outer) * rowSrcBytes;
 
-  if (inTranspose2dF32) {
+  if (inStridedInnerContig) {
+    const LongType* inStride = in0->stridesOf();
+    const LongType axisStride = inStride[axis];
+    const ptrdiff_t elemBytesS = static_cast<ptrdiff_t>(elemSz);
+    LongType coords[SD_MAX_RANK] = {};
+    for (LongType o = 0; o < outer; ++o) {
+      LongType outerOff = 0;
+      for (int d = 0; d < axis; ++d) outerOff += coords[d] * inStride[d];
+      LongType pos = 0;
+      for (int e = 0; e < numSplits; ++e) {
+        const LongType cs = chunkSizes[e];
+        uint8_t* dstBase = dstPtrs[e] + static_cast<size_t>(o) * chunkBytes[e];
+        for (LongType k = 0; k < cs; ++k) {
+          const ptrdiff_t srcElemOff = static_cast<ptrdiff_t>(outerOff + (pos + k) * axisStride);
+          std::memcpy(dstBase + static_cast<size_t>(k) * innerBytes, srcBase + srcElemOff * elemBytesS, innerBytes);
+        }
+        pos += cs;
+      }
+      for (int d = axis - 1; d >= 0; --d) {
+        if (++coords[d] < baseDims[d]) break;
+        coords[d] = 0;
+      }
+    }
+  } else if (inTranspose2dF32) {
     const LongType cols = baseDims[xRank - 1];
     const LongType* inStride = in0->stridesOf();
     const LongType tColStride = inStride[xRank - 1];
@@ -15484,7 +15633,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       const bool epInlineOkAct =
           (epAct == kernelspec::EpilogueActivation::NONE ||
            epAct == kernelspec::EpilogueActivation::GELU_TANH ||
-           epAct == kernelspec::EpilogueActivation::GELU_ERF);
+           epAct == kernelspec::EpilogueActivation::GELU_ERF ||
+           epAct == kernelspec::EpilogueActivation::SIGMOID ||
+           epAct == kernelspec::EpilogueActivation::TANH ||
+           epAct == kernelspec::EpilogueActivation::RELU);
       const bool isBiasedMatmulChain =
           (slot.flags.ltEpilogue.producer == static_cast<uint8_t>(kernelspec::EpilogueProducer::BIASED_MATMUL));
       if (slot.flags.ltEpilogueMember == 0) {

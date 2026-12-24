@@ -28,6 +28,7 @@
 
 #include <execution/Threads.h>
 #include <graph/DspDeviceDispatch.h>
+#include <graph/FrozenConstantBufferRegistry.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/headers/convo.h>
@@ -231,6 +232,7 @@ class Deconv1dWidenedWeightCache_ {
 
   struct Entry {
     const void* weightPtr = nullptr;
+    const DataBuffer* weightBuf = nullptr;
     DataType srcType = DataType::HALF;
     LongType iC = 0;
     LongType oC = 0;
@@ -239,39 +241,57 @@ class Deconv1dWidenedWeightCache_ {
     LongType sOc = 0;
     LongType sKw = 0;
     bool asTransposed = false;  // true => [iC, oC * kW], false => [oC * kW, iC]
+    bool isConstant = false;
+    uint64_t contentGen = 0;
     size_t userBytes = 0;
     uint64_t userHash = 0;
     std::vector<float> packed;
   };
 
-  float* getOrPackStrided(const void* wPtr, DataType srcType, LongType iC, LongType oC, LongType kW, LongType sIc,
-                          LongType sOc, LongType sKw, bool asTransposed) {
+  float* getOrPackStrided(const void* wPtr, const DataBuffer* wBuf, DataType srcType, LongType iC, LongType oC,
+                          LongType kW, LongType sIc, LongType sOc, LongType sKw, bool asTransposed) {
     const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
-    const size_t userBytes = elems * sizeof(uint16_t);
+    const size_t srcElemBytes = (srcType == DataType::FLOAT32) ? sizeof(float) : sizeof(uint16_t);
+    const size_t userBytes = elems * srcElemBytes;
     const size_t packedBytes = elems * sizeof(float);
-    const uint64_t userHash = deconv1dFastHash64_(wPtr, userBytes);
+    const uint64_t contentGen = (wBuf != nullptr) ? wBuf->contentGeneration() : 0ULL;
+    bool isSealedFrozen = false;
+    const bool isConst =
+        (wBuf != nullptr &&
+         (wBuf->isConstant ||
+          (isSealedFrozen = sd::graph::isSealedFrozenConstantBuffer(wBuf, contentGen))));
     auto mapIt = _byPtr.find(wPtr);
     if (mapIt != _byPtr.end()) {
       for (auto it : mapIt->second) {
         if (it->srcType == srcType && it->iC == iC && it->oC == oC && it->kW == kW && it->sIc == sIc &&
             it->sOc == sOc && it->sKw == sKw && it->asTransposed == asTransposed) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
+          if (isConst && (it->isConstant || isSealedFrozen) && it->weightBuf == wBuf &&
+              it->contentGen == contentGen && it->userBytes == userBytes) {
+            it->isConstant = true;
+            return it->packed.data();
+          }
+          const uint64_t userHash = deconv1dFastHash64_(wPtr, userBytes);
           if (it->userBytes != userBytes || it->userHash != userHash) {
             packAndWidenStrided(wPtr, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, it->packed);
             it->userBytes = userBytes;
             it->userHash = userHash;
           }
+          it->weightBuf = wBuf;
+          it->isConstant = isConst;
+          it->contentGen = contentGen;
           return it->packed.data();
         }
       }
     }
+    const uint64_t userHash = isConst ? 0ULL : deconv1dFastHash64_(wPtr, userBytes);
     std::vector<float> packed(elems);
     packAndWidenStrided(wPtr, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, packed);
     while (!_lru.empty() && (_totalBytes + packedBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
-    _lru.push_front(Entry{wPtr, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, userBytes, userHash,
-                          std::move(packed)});
+    _lru.push_front(Entry{wPtr, wBuf, srcType, iC, oC, kW, sIc, sOc, sKw, asTransposed, isConst, contentGen,
+                          userBytes, userHash, std::move(packed)});
     _byPtr[wPtr].push_back(_lru.begin());
     _totalBytes += packedBytes;
     return _lru.front().packed.data();
@@ -280,9 +300,39 @@ class Deconv1dWidenedWeightCache_ {
   static void packAndWidenStrided(const void* wPtr, DataType srcType, LongType iC, LongType oC, LongType kW,
                                   LongType sIc, LongType sOc, LongType sKw, bool asTransposed,
                                   std::vector<float>& dst) {
+    const LongType totalElems = iC * oC * kW;
+    if (srcType == DataType::FLOAT32) {
+      const auto* srcF = static_cast<const float*>(wPtr);
+      if (asTransposed) {
+        std::memcpy(dst.data(), srcF, static_cast<size_t>(totalElems) * sizeof(float));
+      } else if (sIc == 1) {
+        const LongType totalRows = oC * kW;
+        const size_t rowBytes = static_cast<size_t>(iC) * sizeof(float);
+        deconv2dRunSpinOrParallel_(totalRows, totalElems * 2, [&](LongType start, LongType stop) {
+          for (LongType row = start; row < stop; ++row) {
+            const LongType oc = row / kW;
+            const LongType kw = row % kW;
+            std::memcpy(dst.data() + row * iC, srcF + oc * sOc + kw * sKw, rowBytes);
+          }
+        });
+      } else {
+        const LongType totalRows = oC * kW;
+        deconv2dRunSpinOrParallel_(totalRows, totalElems * 2, [&](LongType start, LongType stop) {
+          for (LongType row = start; row < stop; ++row) {
+            const LongType oc = row / kW;
+            const LongType kw = row % kW;
+            const LongType base = oc * sOc + kw * sKw;
+            float* dRow = dst.data() + row * iC;
+            for (LongType ic = 0; ic < iC; ++ic) {
+              dRow[ic] = srcF[base + ic * sIc];
+            }
+          }
+        });
+      }
+      return;
+    }
     const auto* src16 = static_cast<const uint16_t*>(wPtr);
     const bool isHalf = (srcType == DataType::HALF);
-    const LongType totalElems = iC * oC * kW;
     if (asTransposed) {
       // Backing buffer is contiguous [iC, oC * kW] (dense wFormat==1 OR ONNX ConvTranspose_weightsPerm
       // permuted view): pure parallel SIMD widen with zero permute!
@@ -859,8 +909,8 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, co
   std::vector<float> transientWidenedW;
   if constexpr (std::is_same<T, float>::value) {
     const DataType wDt = weights->dataType();
-    if ((wDt == DataType::HALF || wDt == DataType::BFLOAT16) && !weights->hasPaddedBuffer() &&
-        weights->rankOf() == 4 && weights->lengthOf() == iC * oC * kW &&
+    if ((wDt == DataType::FLOAT32 || wDt == DataType::HALF || wDt == DataType::BFLOAT16) &&
+        !weights->hasPaddedBuffer() && weights->rankOf() == 4 && weights->lengthOf() == iC * oC * kW &&
         (wFormat == 0 || wFormat == 1 || wFormat == 2)) {
       int axKw = 1, axOc = 2, axIc = 3;
       if (wFormat == 1) {
@@ -874,27 +924,40 @@ void deconv1dCpuTiledNchw_(NDArray* input, NDArray* weights, NDArray* output, co
         const LongType sIc = weights->strideAt(axIc);
         if (sKw >= 0 && sOc >= 0 && sIc >= 0) {
           const bool isContigIcOcKw = (kW == 1 || sKw == 1) && (oC == 1 || sOc == kW) && (iC == 1 || sIc == oC * kW);
+          const bool isContigOcKwIc = (iC == 1 || sIc == 1) && (kW == 1 || sKw == iC) && (oC == 1 || sOc == kW * iC);
           const LongType maxOff = (iC - 1) * sIc + (oC - 1) * sOc + (kW - 1) * sKw;
           const LongType totalElems = iC * oC * kW;
           const void* wBase = weights->bufferWithOffset(0);
-          float* packedPtr = nullptr;
-          if (maxOff == totalElems - 1) {
-            packedPtr = deconv1dWidenedWeightCache_().getOrPackStrided(wBase, wDt, iC, oC, kW, sIc, sOc, sKw,
-                                                                       isContigIcOcKw);
-          } else {
-            transientWidenedW.resize(static_cast<size_t>(totalElems));
-            Deconv1dWidenedWeightCache_::packAndWidenStrided(wBase, wDt, iC, oC, kW, sIc, sOc, sKw, isContigIcOcKw,
-                                                             transientWidenedW);
-            packedPtr = transientWidenedW.data();
-          }
-          if (isContigIcOcKw) {
-            w2d = new NDArray(packedPtr, 'c', w2dTransShape, DataType::FLOAT32, ctx, false);
-            transW = true;
-          } else {
-            w2d = new NDArray(packedPtr, 'c', w2dDirectShape, DataType::FLOAT32, ctx, false);
+          if (wDt == DataType::FLOAT32 && isContigOcKwIc) {
+            w2d = new NDArray(const_cast<void*>(wBase), 'c', w2dDirectShape, DataType::FLOAT32, ctx, false);
             transW = false;
+            usedFastWiden = true;
+          } else if (wDt == DataType::FLOAT32 && isContigIcOcKw) {
+            w2d = new NDArray(const_cast<void*>(wBase), 'c', w2dTransShape, DataType::FLOAT32, ctx, false);
+            transW = true;
+            usedFastWiden = true;
+          } else {
+            const bool packTrans = (wDt != DataType::FLOAT32) && isContigIcOcKw;
+            float* packedPtr = nullptr;
+            if (maxOff == totalElems - 1 &&
+                static_cast<size_t>(totalElems) * sizeof(float) <= Deconv1dWidenedWeightCache_::kMaxBytes) {
+              packedPtr = deconv1dWidenedWeightCache_().getOrPackStrided(wBase, weights->dataBuffer(), wDt, iC, oC, kW,
+                                                                         sIc, sOc, sKw, packTrans);
+            } else {
+              transientWidenedW.resize(static_cast<size_t>(totalElems));
+              Deconv1dWidenedWeightCache_::packAndWidenStrided(wBase, wDt, iC, oC, kW, sIc, sOc, sKw, packTrans,
+                                                               transientWidenedW);
+              packedPtr = transientWidenedW.data();
+            }
+            if (packTrans) {
+              w2d = new NDArray(packedPtr, 'c', w2dTransShape, DataType::FLOAT32, ctx, false);
+              transW = true;
+            } else {
+              w2d = new NDArray(packedPtr, 'c', w2dDirectShape, DataType::FLOAT32, ctx, false);
+              transW = false;
+            }
+            usedFastWiden = true;
           }
-          usedFastWiden = true;
         }
       }
     }

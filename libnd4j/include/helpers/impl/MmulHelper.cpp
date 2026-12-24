@@ -3564,6 +3564,140 @@ static void mmulApplyPostActTileF32_(
   }
 }
 
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+static __attribute__((target("avx2,fma"))) void mmulN1SmallKDotBiasAvx2FmaF32_(
+    const float* __restrict aTile, LongType lda, const float* __restrict wLocal, float bias0,
+    float* __restrict cTile, LongType mLen, LongType K) {
+  LongType m = 0;
+  if (K >= 8) {
+    const LongType k8 = K & ~static_cast<LongType>(7);
+    const __m256 vw0 = _mm256_loadu_ps(wLocal);
+    if (K == 8) {
+      for (; m + 4 <= mLen; m += 4) {
+        const __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(aTile + (m + 0) * lda), vw0);
+        const __m256 p1 = _mm256_mul_ps(_mm256_loadu_ps(aTile + (m + 1) * lda), vw0);
+        const __m256 p2 = _mm256_mul_ps(_mm256_loadu_ps(aTile + (m + 2) * lda), vw0);
+        const __m256 p3 = _mm256_mul_ps(_mm256_loadu_ps(aTile + (m + 3) * lda), vw0);
+        const __m256 h01 = _mm256_hadd_ps(p0, p1);
+        const __m256 h23 = _mm256_hadd_ps(p2, p3);
+        const __m256 h = _mm256_hadd_ps(h01, h23);
+        const __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+        _mm_storeu_ps(cTile + m, _mm_add_ps(sum4, _mm_set1_ps(bias0)));
+      }
+    } else if (K == 9) {
+      const float w8 = wLocal[8];
+      const __m128 vw8 = _mm_set1_ps(w8);
+      const __m128 vb = _mm_set1_ps(bias0);
+      for (; m + 4 <= mLen; m += 4) {
+        const float* r0 = aTile + (m + 0) * lda;
+        const float* r1 = aTile + (m + 1) * lda;
+        const float* r2 = aTile + (m + 2) * lda;
+        const float* r3 = aTile + (m + 3) * lda;
+        const __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(r0), vw0);
+        const __m256 p1 = _mm256_mul_ps(_mm256_loadu_ps(r1), vw0);
+        const __m256 p2 = _mm256_mul_ps(_mm256_loadu_ps(r2), vw0);
+        const __m256 p3 = _mm256_mul_ps(_mm256_loadu_ps(r3), vw0);
+        const __m256 h01 = _mm256_hadd_ps(p0, p1);
+        const __m256 h23 = _mm256_hadd_ps(p2, p3);
+        const __m256 h = _mm256_hadd_ps(h01, h23);
+        const __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+        const __m128 tail4 = _mm_set_ps(r3[8], r2[8], r1[8], r0[8]);
+        _mm_storeu_ps(cTile + m, _mm_add_ps(_mm_fmadd_ps(tail4, vw8, sum4), vb));
+      }
+    } else {
+      const __m128 vb = _mm_set1_ps(bias0);
+      for (; m + 4 <= mLen; m += 4) {
+        const float* r0 = aTile + (m + 0) * lda;
+        const float* r1 = aTile + (m + 1) * lda;
+        const float* r2 = aTile + (m + 2) * lda;
+        const float* r3 = aTile + (m + 3) * lda;
+        __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(r0), vw0);
+        __m256 p1 = _mm256_mul_ps(_mm256_loadu_ps(r1), vw0);
+        __m256 p2 = _mm256_mul_ps(_mm256_loadu_ps(r2), vw0);
+        __m256 p3 = _mm256_mul_ps(_mm256_loadu_ps(r3), vw0);
+        for (LongType k = 8; k < k8; k += 8) {
+          const __m256 vw = _mm256_loadu_ps(wLocal + k);
+          p0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + k), vw, p0);
+          p1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + k), vw, p1);
+          p2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + k), vw, p2);
+          p3 = _mm256_fmadd_ps(_mm256_loadu_ps(r3 + k), vw, p3);
+        }
+        const __m256 h01 = _mm256_hadd_ps(p0, p1);
+        const __m256 h23 = _mm256_hadd_ps(p2, p3);
+        const __m256 h = _mm256_hadd_ps(h01, h23);
+        const __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1));
+        alignas(16) float s[4];
+        _mm_store_ps(s, _mm_add_ps(sum4, vb));
+        for (LongType k = k8; k < K; ++k) {
+          const float wk = wLocal[k];
+          s[0] += r0[k] * wk;
+          s[1] += r1[k] * wk;
+          s[2] += r2[k] * wk;
+          s[3] += r3[k] * wk;
+        }
+        cTile[m + 0] = s[0];
+        cTile[m + 1] = s[1];
+        cTile[m + 2] = s[2];
+        cTile[m + 3] = s[3];
+      }
+    }
+  }
+  for (; m < mLen; ++m) {
+    const float* r = aTile + m * lda;
+    float acc = bias0;
+    for (LongType k = 0; k < K; ++k) acc += r[k] * wLocal[k];
+    cTile[m] = acc;
+  }
+}
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+static void mmulN1SmallKDotBiasNeonF32_(
+    const float* __restrict aTile, LongType lda, const float* __restrict wLocal, float bias0,
+    float* __restrict cTile, LongType mLen, LongType K) {
+  LongType m = 0;
+  const LongType k4 = K & ~static_cast<LongType>(3);
+  if (k4 > 0) {
+    for (; m + 4 <= mLen; m += 4) {
+      const float* r0 = aTile + (m + 0) * lda;
+      const float* r1 = aTile + (m + 1) * lda;
+      const float* r2 = aTile + (m + 2) * lda;
+      const float* r3 = aTile + (m + 3) * lda;
+      float32x4_t p0 = vdupq_n_f32(0.0f);
+      float32x4_t p1 = vdupq_n_f32(0.0f);
+      float32x4_t p2 = vdupq_n_f32(0.0f);
+      float32x4_t p3 = vdupq_n_f32(0.0f);
+      for (LongType k = 0; k < k4; k += 4) {
+        const float32x4_t vw = vld1q_f32(wLocal + k);
+        p0 = vfmaq_f32(p0, vld1q_f32(r0 + k), vw);
+        p1 = vfmaq_f32(p1, vld1q_f32(r1 + k), vw);
+        p2 = vfmaq_f32(p2, vld1q_f32(r2 + k), vw);
+        p3 = vfmaq_f32(p3, vld1q_f32(r3 + k), vw);
+      }
+      float s0 = vaddvq_f32(p0) + bias0;
+      float s1 = vaddvq_f32(p1) + bias0;
+      float s2 = vaddvq_f32(p2) + bias0;
+      float s3 = vaddvq_f32(p3) + bias0;
+      for (LongType k = k4; k < K; ++k) {
+        const float wk = wLocal[k];
+        s0 += r0[k] * wk;
+        s1 += r1[k] * wk;
+        s2 += r2[k] * wk;
+        s3 += r3[k] * wk;
+      }
+      cTile[m + 0] = s0;
+      cTile[m + 1] = s1;
+      cTile[m + 2] = s2;
+      cTile[m + 3] = s3;
+    }
+  }
+  for (; m < mLen; ++m) {
+    const float* r = aTile + m * lda;
+    float acc = bias0;
+    for (LongType k = 0; k < K; ++k) acc += r[k] * wLocal[k];
+    cTile[m] = acc;
+  }
+}
+#endif
+
 // Zero-allocation fused FP32 xw_plus_b (x @ w + bias [+ precise_gelu | relu]) on CPU spin pools:
 // - M == 1 (rank 2 [1, K] or rank 3 [1, 1, K]): routes through MmulM1SpinPool_ + inline AVX2/NEON bias + act.
 // - M >= 2 (rank 2 [M, K] or rank 3 [B, S, K]): fuses bias + optional activation into each worker's L1-hot
@@ -3645,89 +3779,106 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
     const bool bNContig = (N <= 1 || bStrideN == 1) && (K <= 1 || bStrideK >= N);
     const bool bKContig = !bNContig && (K <= 1 || bStrideK == 1) && (N <= 1 || bStrideN >= K);
     const LongType totalMacs = N * K;
-    if ((bNContig || bKContig) && totalMacs <= 131072LL) {
+    if ((bNContig || bKContig) && totalMacs <= 524288LL) {
       const float* xPtr = x->bufferAsT<float>();
       const float* yPtr = w->bufferAsT<float>();
-      if (bNContig) {
-        const LongType ldb = (K > 1) ? bStrideK : N;
-        LongType n = 0;
-        for (; n + 16 <= N; n += 16) {
-          float32x4_t a0 = vld1q_f32(biasPtr + n + 0);
-          float32x4_t a1 = vld1q_f32(biasPtr + n + 4);
-          float32x4_t a2 = vld1q_f32(biasPtr + n + 8);
-          float32x4_t a3 = vld1q_f32(biasPtr + n + 12);
-          const float* wp = yPtr + n;
-          for (LongType k = 0; k < K; ++k, wp += ldb) {
-            const float32x4_t vx = vdupq_n_f32(xPtr[k]);
-            a0 = vfmaq_f32(a0, vx, vld1q_f32(wp + 0));
-            a1 = vfmaq_f32(a1, vx, vld1q_f32(wp + 4));
-            a2 = vfmaq_f32(a2, vx, vld1q_f32(wp + 8));
-            a3 = vfmaq_f32(a3, vx, vld1q_f32(wp + 12));
+      auto runNeonM1Range = [&](LongType nBegin, LongType nEnd) {
+        if (bNContig) {
+          const LongType ldb = (K > 1) ? bStrideK : N;
+          LongType n = nBegin;
+          for (; n + 16 <= nEnd; n += 16) {
+            float32x4_t a0 = vld1q_f32(biasPtr + n + 0);
+            float32x4_t a1 = vld1q_f32(biasPtr + n + 4);
+            float32x4_t a2 = vld1q_f32(biasPtr + n + 8);
+            float32x4_t a3 = vld1q_f32(biasPtr + n + 12);
+            const float* wp = yPtr + n;
+            for (LongType k = 0; k < K; ++k, wp += ldb) {
+              const float32x4_t vx = vdupq_n_f32(xPtr[k]);
+              a0 = vfmaq_f32(a0, vx, vld1q_f32(wp + 0));
+              a1 = vfmaq_f32(a1, vx, vld1q_f32(wp + 4));
+              a2 = vfmaq_f32(a2, vx, vld1q_f32(wp + 8));
+              a3 = vfmaq_f32(a3, vx, vld1q_f32(wp + 12));
+            }
+            vst1q_f32(zPtr + n + 0, a0);
+            vst1q_f32(zPtr + n + 4, a1);
+            vst1q_f32(zPtr + n + 8, a2);
+            vst1q_f32(zPtr + n + 12, a3);
           }
-          vst1q_f32(zPtr + n + 0, a0);
-          vst1q_f32(zPtr + n + 4, a1);
-          vst1q_f32(zPtr + n + 8, a2);
-          vst1q_f32(zPtr + n + 12, a3);
-        }
-        for (; n + 4 <= N; n += 4) {
-          float32x4_t a0 = vld1q_f32(biasPtr + n);
-          const float* wp = yPtr + n;
-          for (LongType k = 0; k < K; ++k, wp += ldb) {
-            a0 = vfmaq_f32(a0, vdupq_n_f32(xPtr[k]), vld1q_f32(wp));
+          for (; n + 4 <= nEnd; n += 4) {
+            float32x4_t a0 = vld1q_f32(biasPtr + n);
+            const float* wp = yPtr + n;
+            for (LongType k = 0; k < K; ++k, wp += ldb) {
+              a0 = vfmaq_f32(a0, vdupq_n_f32(xPtr[k]), vld1q_f32(wp));
+            }
+            vst1q_f32(zPtr + n, a0);
           }
-          vst1q_f32(zPtr + n, a0);
-        }
-        for (; n < N; ++n) {
-          float acc = biasPtr[n];
-          const float* wp = yPtr + n;
-          for (LongType k = 0; k < K; ++k, wp += ldb) acc += xPtr[k] * (*wp);
-          zPtr[n] = acc;
-        }
-      } else {
-        const LongType ldb = (N > 1) ? bStrideN : K;
-        LongType n = 0;
-        for (; n + 4 <= N; n += 4) {
-          const float* w0 = yPtr + (n + 0) * ldb;
-          const float* w1 = yPtr + (n + 1) * ldb;
-          const float* w2 = yPtr + (n + 2) * ldb;
-          const float* w3 = yPtr + (n + 3) * ldb;
-          float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
-          float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
-          LongType k = 0;
-          for (; k + 4 <= K; k += 4) {
-            const float32x4_t vx = vld1q_f32(xPtr + k);
-            a0 = vfmaq_f32(a0, vx, vld1q_f32(w0 + k));
-            a1 = vfmaq_f32(a1, vx, vld1q_f32(w1 + k));
-            a2 = vfmaq_f32(a2, vx, vld1q_f32(w2 + k));
-            a3 = vfmaq_f32(a3, vx, vld1q_f32(w3 + k));
+          for (; n < nEnd; ++n) {
+            float acc = biasPtr[n];
+            const float* wp = yPtr + n;
+            for (LongType k = 0; k < K; ++k, wp += ldb) acc += xPtr[k] * (*wp);
+            zPtr[n] = acc;
           }
-          float s0 = vaddvq_f32(a0) + biasPtr[n + 0];
-          float s1 = vaddvq_f32(a1) + biasPtr[n + 1];
-          float s2 = vaddvq_f32(a2) + biasPtr[n + 2];
-          float s3 = vaddvq_f32(a3) + biasPtr[n + 3];
-          for (; k < K; ++k) {
-            const float xk = xPtr[k];
-            s0 += xk * w0[k];
-            s1 += xk * w1[k];
-            s2 += xk * w2[k];
-            s3 += xk * w3[k];
+        } else {
+          const LongType ldb = (N > 1) ? bStrideN : K;
+          LongType n = nBegin;
+          for (; n + 4 <= nEnd; n += 4) {
+            const float* w0 = yPtr + (n + 0) * ldb;
+            const float* w1 = yPtr + (n + 1) * ldb;
+            const float* w2 = yPtr + (n + 2) * ldb;
+            const float* w3 = yPtr + (n + 3) * ldb;
+            float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+            float32x4_t a2 = vdupq_n_f32(0.0f), a3 = vdupq_n_f32(0.0f);
+            LongType k = 0;
+            for (; k + 4 <= K; k += 4) {
+              const float32x4_t vx = vld1q_f32(xPtr + k);
+              a0 = vfmaq_f32(a0, vx, vld1q_f32(w0 + k));
+              a1 = vfmaq_f32(a1, vx, vld1q_f32(w1 + k));
+              a2 = vfmaq_f32(a2, vx, vld1q_f32(w2 + k));
+              a3 = vfmaq_f32(a3, vx, vld1q_f32(w3 + k));
+            }
+            float s0 = vaddvq_f32(a0) + biasPtr[n + 0];
+            float s1 = vaddvq_f32(a1) + biasPtr[n + 1];
+            float s2 = vaddvq_f32(a2) + biasPtr[n + 2];
+            float s3 = vaddvq_f32(a3) + biasPtr[n + 3];
+            for (; k < K; ++k) {
+              const float xk = xPtr[k];
+              s0 += xk * w0[k];
+              s1 += xk * w1[k];
+              s2 += xk * w2[k];
+              s3 += xk * w3[k];
+            }
+            zPtr[n + 0] = s0;
+            zPtr[n + 1] = s1;
+            zPtr[n + 2] = s2;
+            zPtr[n + 3] = s3;
           }
-          zPtr[n + 0] = s0;
-          zPtr[n + 1] = s1;
-          zPtr[n + 2] = s2;
-          zPtr[n + 3] = s3;
+          for (; n < nEnd; ++n) {
+            const float* wr = yPtr + n * ldb;
+            float32x4_t acc = vdupq_n_f32(0.0f);
+            LongType k = 0;
+            for (; k + 4 <= K; k += 4) acc = vfmaq_f32(acc, vld1q_f32(xPtr + k), vld1q_f32(wr + k));
+            float s = vaddvq_f32(acc) + biasPtr[n];
+            for (; k < K; ++k) s += xPtr[k] * wr[k];
+            zPtr[n] = s;
+          }
         }
-        for (; n < N; ++n) {
-          const float* wr = yPtr + n * ldb;
-          float32x4_t acc = vdupq_n_f32(0.0f);
-          LongType k = 0;
-          for (; k + 4 <= K; k += 4) acc = vfmaq_f32(acc, vld1q_f32(xPtr + k), vld1q_f32(wr + k));
-          float s = vaddvq_f32(acc) + biasPtr[n];
-          for (; k < K; ++k) s += xPtr[k] * wr[k];
-          zPtr[n] = s;
-        }
+        if (postAct != 0) mmulApplyPostActTileF32_(zPtr + nBegin, N, 1, nEnd - nBegin, postAct);
+      };
+      const int maxW = std::min(4, std::min(std::max(1, Environment::getInstance().maxMasterThreads()),
+                                            std::max(1, cpuDecodeSpinPoolMaxThreads())));
+      const int nTasks = (totalMacs > 65536LL && N >= 64) ? std::min<int>(maxW, static_cast<int>(N / 32)) : 1;
+      bool ranPar = false;
+      if (nTasks > 1) {
+        struct NeonM1Ctx { decltype(runNeonM1Range)* fn; LongType N; int nTasks; } nctx{&runNeonM1Range, N, nTasks};
+        auto nSpinFn = [](int tid, void* raw) {
+          auto* c = static_cast<NeonM1Ctx*>(raw);
+          const LongType s = (c->N * tid) / c->nTasks;
+          const LongType e = (c->N * (tid + 1)) / c->nTasks;
+          if (s < e) (*c->fn)(s, e);
+        };
+        ranPar = tryRunCpuDecodeSpinTasks(nTasks, nSpinFn, &nctx);
       }
-      if (postAct != 0) mmulApplyPostActTileF32_(zPtr, N, 1, N, postAct);
+      if (!ranPar) runNeonM1Range(0, N);
       return true;
     }
   }
@@ -3762,10 +3913,11 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
   if (maxWorkers > 1) {
     const LongType want = static_cast<LongType>(maxWorkers);
     const LongType maxMTiles = (M >= 32) ? std::min<LongType>(want, M / 16) : 1;
-    const LongType maxNTiles = (N >= 64) ? std::min<LongType>(want, N / 32) : 1;
+    const LongType maxNTiles = (N >= 64) ? std::min<LongType>(want, N / 32)
+                                         : ((N >= 32 && totalMacs >= 65536LL) ? std::min<LongType>(want, N / 16) : 1);
     if (maxNTiles >= maxMTiles && maxNTiles > 1 && M < want * 16) {
       const LongType nTilesWant = std::min<LongType>(want, maxNTiles);
-      LongType rawNTile = std::max<LongType>(32, (N + nTilesWant - 1) / nTilesWant);
+      LongType rawNTile = std::max<LongType>(N >= 64 ? 32 : 16, (N + nTilesWant - 1) / nTilesWant);
       if (N >= 64) rawNTile = (rawNTile + 15) & ~static_cast<LongType>(15);
       nTile = std::min<LongType>(N, rawNTile);
       const LongType actualNTiles = (N + nTile - 1) / nTile;
@@ -3793,13 +3945,22 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
   static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
   const bool useAvx2SmallMNN = hasAvx2Fma && effTransA == 'N' && effTransB == 'N' && mTile >= 1 && mTile <= 64 && N >= 16;
   const bool useNeonSmallMNN = false;
+  const bool useN1SmallK = effTransA == 'N' && N == 1 && K >= 1 && K <= 64;
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
   const bool useAvx2SmallMNN = false;
   const bool useNeonSmallMNN = effTransA == 'N' && effTransB == 'N' && mTile >= 1 && mTile <= 64 && N >= 8;
+  const bool useN1SmallK = effTransA == 'N' && N == 1 && K >= 1 && K <= 64;
 #else
   const bool useAvx2SmallMNN = false;
   const bool useNeonSmallMNN = false;
+  const bool useN1SmallK = effTransA == 'N' && N == 1 && K >= 1 && K <= 64;
 #endif
+  alignas(32) float wLocalN1[64];
+  if (useN1SmallK) {
+    for (LongType k = 0; k < K; ++k) {
+      wLocalN1[k] = yPtr[k * bStrideK];
+    }
+  }
 
   auto runTaskRange = [&](LongType tStart, LongType tStop) {
     for (LongType t = tStart; t < tStop; ++t) {
@@ -3812,6 +3973,31 @@ SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
       const float* aTile = xPtr + (effTransA == 'N' ? m0 * lda : m0);
       const float* bTile = yPtr + (effTransB == 'N' ? n0 : n0 * ldb);
       float* cTile = zPtr + m0 * ldc + n0;
+      if (useN1SmallK) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
+        if (hasAvx2Fma) {
+          mmulN1SmallKDotBiasAvx2FmaF32_(aTile, lda, wLocalN1, biasPtr[0], cTile, mLen, K);
+        } else {
+          for (LongType m = 0; m < mLen; ++m) {
+            const float* r = aTile + m * lda;
+            float acc = biasPtr[0];
+            for (LongType k = 0; k < K; ++k) acc += r[k] * wLocalN1[k];
+            cTile[m] = acc;
+          }
+        }
+#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+        mmulN1SmallKDotBiasNeonF32_(aTile, lda, wLocalN1, biasPtr[0], cTile, mLen, K);
+#else
+        for (LongType m = 0; m < mLen; ++m) {
+          const float* r = aTile + m * lda;
+          float acc = biasPtr[0];
+          for (LongType k = 0; k < K; ++k) acc += r[k] * wLocalN1[k];
+          cTile[m] = acc;
+        }
+#endif
+        if (postAct != 0) mmulApplyPostActTileF32_(cTile, 1, mLen, 1, postAct);
+        continue;
+      }
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC__)
       if (useAvx2SmallMNN && mLen <= 64 && nLen >= 16) {
         const LongType nFull16 = nLen & ~static_cast<LongType>(15);

@@ -324,11 +324,12 @@ bool tryFastCpuStripCopyC_(NDArray* input, NDArray* output) {
     }
   }
   const size_t stripBytes = static_cast<size_t>(innerElems) * elemBytes;
-  if (stripBytes < 64) return false;
+  if (stripBytes == 0) return false;
 
   const LongType outerCount = totalElems / innerElems;
   const size_t totalBytes = static_cast<size_t>(totalElems) * elemBytes;
   if (outerCount <= 1) {
+    if (stripBytes < 64) return false;
     NDArray::preparePrimaryUse({output}, {input});
     if (totalBytes <= 65536) {
       std::memcpy(outBytes, inBytes, totalBytes);
@@ -369,6 +370,7 @@ bool tryFastCpuStripCopyC_(NDArray* input, NDArray* output) {
       ++outerRank;
     }
   }
+  if ((outerRank == 2 && stripBytes < 16) || (outerRank >= 3 && stripBytes < 64)) return false;
 
   NDArray::preparePrimaryUse({output}, {input});
   auto copyRange = [&](LongType rStart, LongType rStop) {
