@@ -678,6 +678,94 @@ OneDnnPackedWeightCache& oneDnnConvPackedWeightCache() {
 // `dnnl_sgemm`) with zero-copy tiled input (`ldb = iW`), hash-verified packed
 // weights, and disjoint write-only col2im stays 100% inside the oneDNN helper
 // with 0 ms cold start and ~0.4-0.6 ms total runtime regardless of oW.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2"))) void deconvPackTransposeRowsAvx2_(
+    const float* __restrict src, float* __restrict out, LongType iC, LongType colRows,
+    LongType rBegin, LongType rFinish) {
+  LongType r0 = rBegin;
+  for (; r0 + 8 <= rFinish; r0 += 8) {
+    LongType c0 = 0;
+    for (; c0 + 8 <= iC; c0 += 8) {
+      const __m256 a0 = _mm256_loadu_ps(src + (c0 + 0) * colRows + r0);
+      const __m256 a1 = _mm256_loadu_ps(src + (c0 + 1) * colRows + r0);
+      const __m256 a2 = _mm256_loadu_ps(src + (c0 + 2) * colRows + r0);
+      const __m256 a3 = _mm256_loadu_ps(src + (c0 + 3) * colRows + r0);
+      const __m256 a4 = _mm256_loadu_ps(src + (c0 + 4) * colRows + r0);
+      const __m256 a5 = _mm256_loadu_ps(src + (c0 + 5) * colRows + r0);
+      const __m256 a6 = _mm256_loadu_ps(src + (c0 + 6) * colRows + r0);
+      const __m256 a7 = _mm256_loadu_ps(src + (c0 + 7) * colRows + r0);
+      const __m256 t0 = _mm256_unpacklo_ps(a0, a1);
+      const __m256 t1 = _mm256_unpackhi_ps(a0, a1);
+      const __m256 t2 = _mm256_unpacklo_ps(a2, a3);
+      const __m256 t3 = _mm256_unpackhi_ps(a2, a3);
+      const __m256 t4 = _mm256_unpacklo_ps(a4, a5);
+      const __m256 t5 = _mm256_unpackhi_ps(a4, a5);
+      const __m256 t6 = _mm256_unpacklo_ps(a6, a7);
+      const __m256 t7 = _mm256_unpackhi_ps(a6, a7);
+      const __m256 s0 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s1 = _mm256_shuffle_ps(t0, t2, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s2 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s3 = _mm256_shuffle_ps(t1, t3, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s4 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s5 = _mm256_shuffle_ps(t4, t6, _MM_SHUFFLE(3, 2, 3, 2));
+      const __m256 s6 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(1, 0, 1, 0));
+      const __m256 s7 = _mm256_shuffle_ps(t5, t7, _MM_SHUFFLE(3, 2, 3, 2));
+      _mm256_storeu_ps(out + (r0 + 0) * iC + c0, _mm256_permute2f128_ps(s0, s4, 0x20));
+      _mm256_storeu_ps(out + (r0 + 1) * iC + c0, _mm256_permute2f128_ps(s1, s5, 0x20));
+      _mm256_storeu_ps(out + (r0 + 2) * iC + c0, _mm256_permute2f128_ps(s2, s6, 0x20));
+      _mm256_storeu_ps(out + (r0 + 3) * iC + c0, _mm256_permute2f128_ps(s3, s7, 0x20));
+      _mm256_storeu_ps(out + (r0 + 4) * iC + c0, _mm256_permute2f128_ps(s0, s4, 0x31));
+      _mm256_storeu_ps(out + (r0 + 5) * iC + c0, _mm256_permute2f128_ps(s1, s5, 0x31));
+      _mm256_storeu_ps(out + (r0 + 6) * iC + c0, _mm256_permute2f128_ps(s2, s6, 0x31));
+      _mm256_storeu_ps(out + (r0 + 7) * iC + c0, _mm256_permute2f128_ps(s3, s7, 0x31));
+    }
+    for (LongType r = r0; r < r0 + 8; ++r) {
+      float* dp = out + r * iC;
+      for (LongType c = c0; c < iC; ++c) dp[c] = src[c * colRows + r];
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    float* dp = out + r * iC;
+    for (LongType c = 0; c < iC; ++c) dp[c] = src[c * colRows + r];
+  }
+}
+#elif defined(__aarch64__)
+static inline void deconvPackTransposeRowsNeon_(
+    const float* __restrict src, float* __restrict out, LongType iC, LongType colRows,
+    LongType rBegin, LongType rFinish) {
+  LongType r0 = rBegin;
+  for (; r0 + 4 <= rFinish; r0 += 4) {
+    LongType c0 = 0;
+    for (; c0 + 4 <= iC; c0 += 4) {
+      const float32x4_t a0 = vld1q_f32(src + (c0 + 0) * colRows + r0);
+      const float32x4_t a1 = vld1q_f32(src + (c0 + 1) * colRows + r0);
+      const float32x4_t a2 = vld1q_f32(src + (c0 + 2) * colRows + r0);
+      const float32x4_t a3 = vld1q_f32(src + (c0 + 3) * colRows + r0);
+      const float32x4_t t0 = vtrn1q_f32(a0, a1);
+      const float32x4_t t1 = vtrn2q_f32(a0, a1);
+      const float32x4_t t2 = vtrn1q_f32(a2, a3);
+      const float32x4_t t3 = vtrn2q_f32(a2, a3);
+      const float32x4_t o0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+      const float32x4_t o1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+      const float32x4_t o2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+      const float32x4_t o3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+      vst1q_f32(out + (r0 + 0) * iC + c0, o0);
+      vst1q_f32(out + (r0 + 1) * iC + c0, o1);
+      vst1q_f32(out + (r0 + 2) * iC + c0, o2);
+      vst1q_f32(out + (r0 + 3) * iC + c0, o3);
+    }
+    for (LongType r = r0; r < r0 + 4; ++r) {
+      float* dp = out + r * iC;
+      for (LongType c = c0; c < iC; ++c) dp[c] = src[c * colRows + r];
+    }
+  }
+  for (LongType r = r0; r < rFinish; ++r) {
+    float* dp = out + r * iC;
+    for (LongType c = 0; c < iC; ++c) dp[c] = src[c * colRows + r];
+  }
+}
+#endif
+
 class OneDnnDeconv1dPackedWeightCache {
  public:
   static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
@@ -695,8 +783,17 @@ class OneDnnDeconv1dPackedWeightCache {
     uint64_t userHash = 0;
     uint64_t contentGen = 0;
     bool isConstant = false;
-    std::vector<float> packed;  // [oC * kW, iC] row-major
+    float* packedData = nullptr;  // [oC * kW, iC] row-major, uninitialized parallel first-touch
+    size_t packedElems = 0;
+    size_t packedBytes = 0;
   };
+
+  ~OneDnnDeconv1dPackedWeightCache() {
+    for (auto& e : _lru) {
+      delete[] e.packedData;
+      e.packedData = nullptr;
+    }
+  }
 
   const float* getOrPackStrided(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
                                 LongType sIc, LongType sOc, LongType sKw) {
@@ -714,50 +811,96 @@ class OneDnnDeconv1dPackedWeightCache {
         if (it->iC == iC && it->oC == oC && it->kW == kW && it->sIc == sIc && it->sOc == sOc && it->sKw == sKw) {
           if (it != _lru.begin()) _lru.splice(_lru.begin(), _lru, it);
           if (isConst && (it->isConstant || isSealedFrozen) && it->contentGen == contentGen &&
-              it->userBytes == userBytes) {
+              it->userBytes == userBytes && it->packedData != nullptr) {
             it->isConstant = true;
-            return it->packed.data();
+            return it->packedData;
           }
-          const uint64_t userHash = oneDnnConvFastHash64(wPtr, userBytes);
-          if (it->userBytes != userBytes || it->userHash != userHash) {
-            packWeightsStrided(wPtr, iC, oC, kW, sIc, sOc, sKw, it->packed);
+          const uint64_t userHash = isConst ? it->userHash : oneDnnConvFastHash64(wPtr, userBytes);
+          const bool hashChanged = (!isConst && (it->userBytes != userBytes || it->userHash != userHash));
+          if (it->packedData == nullptr || hashChanged) {
+            _totalBytes -= it->packedBytes;
+            if (it->packedData == nullptr || it->packedElems != elems) {
+              delete[] it->packedData;
+              it->packedData = new float[elems];
+              it->packedElems = elems;
+            }
+            packWeightsStridedInto(wPtr, iC, oC, kW, sIc, sOc, sKw, it->packedData);
+            it->packedBytes = userBytes;
+            _totalBytes += it->packedBytes;
             it->userBytes = userBytes;
-            it->userHash = userHash;
+            if (!isConst) it->userHash = userHash;
           }
           it->isConstant = isConst;
           it->contentGen = contentGen;
-          return it->packed.data();
+          return it->packedData;
         }
       }
     }
     const uint64_t userHash = isConst ? 0ULL : oneDnnConvFastHash64(wPtr, userBytes);
-    std::vector<float> packed(elems);
-    packWeightsStrided(wPtr, iC, oC, kW, sIc, sOc, sKw, packed);
+    float* packed = new float[elems];
+    packWeightsStridedInto(wPtr, iC, oC, kW, sIc, sOc, sKw, packed);
     while (!_lru.empty() && (_totalBytes + userBytes > kMaxBytes || _lru.size() >= kMaxEntries)) {
       evictBack();
     }
-    _lru.push_front(Entry{wPtr, iC, oC, kW, sIc, sOc, sKw, userBytes, userHash, contentGen, isConst, std::move(packed)});
+    _lru.push_front(Entry{wPtr, iC, oC, kW, sIc, sOc, sKw, userBytes, userHash, contentGen, isConst, packed, elems,
+                          userBytes});
     _byPtr[wPtr].push_back(_lru.begin());
     _totalBytes += userBytes;
-    return _lru.front().packed.data();
+    return _lru.front().packedData;
   }
 
-  static void packWeightsStrided(const float* src, LongType iC, LongType oC, LongType kW, LongType sIc, LongType sOc,
-                                 LongType sKw, std::vector<float>& dst) {
+  static void packWeightsStridedInto(const float* src, LongType iC, LongType oC, LongType kW, LongType sIc,
+                                     LongType sOc, LongType sKw, float* out) {
     const LongType colRows = oC * kW;
+    const size_t totalElems = static_cast<size_t>(colRows) * static_cast<size_t>(iC);
     if (sIc == 1) {
       const size_t rowBytes = static_cast<size_t>(iC) * sizeof(float);
-      for (LongType oc = 0; oc < oC; ++oc) {
-        for (LongType kw = 0; kw < kW; ++kw) {
-          std::memcpy(dst.data() + (oc * kW + kw) * iC, src + oc * sOc + kw * sKw, rowBytes);
+      auto runOcCopy = [&](LongType ocBegin, LongType ocEnd) {
+        for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
+          for (LongType kw = 0; kw < kW; ++kw) {
+            std::memcpy(out + (oc * kW + kw) * iC, src + oc * sOc + kw * sKw, rowBytes);
+          }
+        }
+      };
+      if (oC >= 8 && totalElems >= 65536u) {
+        const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+        const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+        const int maxT = std::min(maxWide, envMax);
+        const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, oC / 4)));
+        if (nTasks >= 2) {
+          struct CopyCtx {
+            decltype(runOcCopy)* fn;
+            LongType oC;
+            int nTasks;
+          } ctx{&runOcCopy, oC, nTasks};
+          auto taskFn = [](int tid, void* vctx) {
+            auto* c = static_cast<CopyCtx*>(vctx);
+            const LongType b = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
+            const LongType e = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+            if (b < e) (*(c->fn))(b, e);
+          };
+          if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
         }
       }
+      runOcCopy(0, oC);
     } else if (sKw == 1 && sOc == kW && sIc == colRows) {
-      // Cache-blocked 8x8 transpose from contiguous [iC, oC*kW] -> [oC*kW, iC] row-major
-      // (eliminates 4K-aliasing on lda = 2048/4096/5120 in transA='T' deconv SGEMM).
-      float* out = dst.data();
-      constexpr LongType kTile = 8;
+      // Wave 127 CPU: Parallel first-touch SIMD-blocked transpose from contiguous [iC, oC*kW] -> [oC*kW, iC].
+      // Eliminates single-threaded std::vector zero-init page faults (~3.5 ms on 10.5 MB Kokoro ups0)
+      // and accelerates 8x8 AVX2 / 4x4 NEON transpose across all cores.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+      const bool useAvx2 = oneDnnConvCpuHasAvx2();
+#endif
       auto runRowTiles = [&](LongType rBegin, LongType rFinish) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+        if (useAvx2) {
+          deconvPackTransposeRowsAvx2_(src, out, iC, colRows, rBegin, rFinish);
+          return;
+        }
+#elif defined(__aarch64__)
+        deconvPackTransposeRowsNeon_(src, out, iC, colRows, rBegin, rFinish);
+        return;
+#endif
+        constexpr LongType kTile = 8;
         for (LongType r0 = rBegin; r0 < rFinish; r0 += kTile) {
           const LongType rEnd = std::min(rFinish, r0 + kTile);
           for (LongType c0 = 0; c0 < iC; c0 += kTile) {
@@ -771,7 +914,7 @@ class OneDnnDeconv1dPackedWeightCache {
           }
         }
       };
-      if (colRows >= 64 && static_cast<size_t>(colRows) * static_cast<size_t>(iC) >= 65536u) {
+      if (colRows >= 64 && totalElems >= 65536u) {
         const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
         const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
         const int maxT = std::min(maxWide, envMax);
@@ -797,23 +940,54 @@ class OneDnnDeconv1dPackedWeightCache {
       }
       runRowTiles(0, colRows);
     } else {
-      for (LongType oc = 0; oc < oC; ++oc) {
-        for (LongType kw = 0; kw < kW; ++kw) {
-          float* dstRow = dst.data() + (oc * kW + kw) * iC;
-          const float* srcBase = src + oc * sOc + kw * sKw;
-          for (LongType ic = 0; ic < iC; ++ic) {
-            dstRow[ic] = srcBase[ic * sIc];
+      auto runOcStrided = [&](LongType ocBegin, LongType ocEnd) {
+        for (LongType oc = ocBegin; oc < ocEnd; ++oc) {
+          for (LongType kw = 0; kw < kW; ++kw) {
+            float* dstRow = out + (oc * kW + kw) * iC;
+            const float* srcBase = src + oc * sOc + kw * sKw;
+            for (LongType ic = 0; ic < iC; ++ic) {
+              dstRow[ic] = srcBase[ic * sIc];
+            }
           }
         }
+      };
+      if (oC >= 8 && totalElems >= 65536u) {
+        const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
+        const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+        const int maxT = std::min(maxWide, envMax);
+        const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, oC / 4)));
+        if (nTasks >= 2) {
+          struct StridedCtx {
+            decltype(runOcStrided)* fn;
+            LongType oC;
+            int nTasks;
+          } ctx{&runOcStrided, oC, nTasks};
+          auto taskFn = [](int tid, void* vctx) {
+            auto* c = static_cast<StridedCtx*>(vctx);
+            const LongType b = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
+            const LongType e = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+            if (b < e) (*(c->fn))(b, e);
+          };
+          if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+        }
       }
+      runOcStrided(0, oC);
     }
   }
 
- private:
+  static void packWeightsStrided(const float* src, LongType iC, LongType oC, LongType kW, LongType sIc, LongType sOc,
+                                 LongType sKw, std::vector<float>& dst) {
+    packWeightsStridedInto(src, iC, oC, kW, sIc, sOc, sKw, dst.data());
+  }
 
+ private:
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
-    _totalBytes -= lastIt->userBytes;
+    _totalBytes -= lastIt->packedBytes;
+    delete[] lastIt->packedData;
+    lastIt->packedData = nullptr;
+    lastIt->packedElems = 0;
+    lastIt->packedBytes = 0;
     auto mapIt = _byPtr.find(lastIt->weightPtr);
     if (mapIt != _byPtr.end()) {
       auto& vec = mapIt->second;
