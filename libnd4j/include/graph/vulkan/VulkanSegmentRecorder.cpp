@@ -6081,9 +6081,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         stepReads.push_back(1);
         stepReads[stepOffArgIdx] = 1;
 
-        const std::string stepMod = useCanonicalCarrier
-            ? kernelspec::spirvRowDispatchCarrier(stepCarrierTypes, carrierEncodedSlot, 103u)
-            : vulkanRowDispatchCarrier(stepTypes, carried, 103u);
+        std::shared_ptr<const std::string> stepModPtr;
+        std::string stepModStorage;
+        if (useCanonicalCarrier) {
+          stepModPtr = cachedCanonicalCarrierMlir(stepCarrierTypes, carrierEncodedSlot, 103u);
+        } else {
+          stepModStorage = vulkanRowDispatchCarrier(stepTypes, carried, 103u);
+        }
+        const std::string& stepMod = useCanonicalCarrier ? *stepModPtr : stepModStorage;
         if (stepMod.empty()) return fail("lstm micro-stage recur_step has empty carrier");
         const std::string stepLabel = "stage 0 recur_step";
         const std::string stepKey = "rowdispatch:" + kernel.name + ":recur_step";
