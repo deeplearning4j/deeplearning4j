@@ -810,74 +810,178 @@ static SD_INLINE __attribute__((target("avx2,fma"))) void lstmSmallMNNKernelMRx1
 // Wave 111 CPU: L1-tiled AVX2+FMA 6x16 small-M row-major NN Wx projection + fused bias.
 // Eliminates 4 KB L1D aliasing on power-of-2 ldWx=4*nOut (e.g. 1024 floats = 4096 B) and
 // eliminates oneDNN sgemm B-packing + the separate bias pass over gatesDir.
+// Wave 130 CPU: Multi-strip k0-outer row-by-row L1-tiled AVX2+FMA 6x16 small-M Wx projection + fused bias.
+// Packs 4 contiguous 16-col strips (256 B = 4 cache lines) per k-row into an 8 KB L1D-resident bBlk (kKC=32)
+// and paces next-k0 prefetches in 16-line bursts inside the FMA compute passes so DRAM/L3 latency overlaps
+// 100% with compute without overflowing Zen 3's 20 LFBs, cutting 4KB-strided (ldWx=1024) TLB walks by 4x.
 static __attribute__((target("avx2,fma"))) void lstmSmallMNNTile16StripsBiasAvx2FmaF32_(
     const float* __restrict aBase, sd::LongType lda,
     const float* __restrict bTile, sd::LongType ldb,
     const float* __restrict biasTile,
     float* __restrict cBase, sd::LongType ldc,
     sd::LongType totalM, sd::LongType nFull16, sd::LongType K) {
-  constexpr sd::LongType kKC = 64;
+  constexpr sd::LongType kKC = 32;
   constexpr sd::LongType kMC = 64;
-  alignas(32) float bBlk[kKC * 16];
-  alignas(32) float cBlk[kMC * 16];
+  constexpr sd::LongType kMaxStrips = 4;
+  alignas(64) float bBlk[kMaxStrips * kKC * 16];
+  alignas(64) float cBlk[kMaxStrips * kMC * 16];
+  const sd::LongType totalStrips = nFull16 / 16;
 
   for (sd::LongType m0 = 0; m0 < totalM; m0 += kMC) {
     const sd::LongType mLen = std::min<sd::LongType>(kMC, totalM - m0);
     const float* aTile = aBase + m0 * lda;
     float* cTile = cBase + m0 * ldc;
-    const bool needPackB = (mLen > 6);
 
-    for (sd::LongType j0 = 0; j0 < nFull16; j0 += 16) {
+    for (sd::LongType s0 = 0; s0 < totalStrips; s0 += kMaxStrips) {
+      const sd::LongType nStrips = std::min<sd::LongType>(kMaxStrips, totalStrips - s0);
+      const sd::LongType jChunk = s0 * 16;
+      const bool directSingleStrip = (nStrips == 1 && mLen <= 6);
+
       for (sd::LongType k0 = 0; k0 < K; k0 += kKC) {
         const sd::LongType kc = std::min<sd::LongType>(kKC, K - k0);
         const bool firstK = (k0 == 0);
-        const float* bStrip = bTile + k0 * ldb + j0;
-        sd::LongType m = 0;
-        for (; m + 6 <= mLen; m += 6) {
-          const bool packNow = (m == 0);
-          lstmSmallMNNKernelMRx16Avx2Fma_<6>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
-        }
-        const sd::LongType mRem = mLen - m;
-        if (mRem > 0) {
-          const bool packNow = (m == 0);
-          switch (mRem) {
+        if (directSingleStrip) {
+          const float* bStrip = bTile + k0 * ldb + jChunk;
+          switch (mLen) {
+            case 6:
+              lstmSmallMNNKernelMRx16Avx2Fma_<6>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
+              break;
             case 5:
-              lstmSmallMNNKernelMRx16Avx2Fma_<5>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              lstmSmallMNNKernelMRx16Avx2Fma_<5>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
             case 4:
-              lstmSmallMNNKernelMRx16Avx2Fma_<4>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              lstmSmallMNNKernelMRx16Avx2Fma_<4>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
             case 3:
-              lstmSmallMNNKernelMRx16Avx2Fma_<3>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              lstmSmallMNNKernelMRx16Avx2Fma_<3>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
             case 2:
-              lstmSmallMNNKernelMRx16Avx2Fma_<2>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              lstmSmallMNNKernelMRx16Avx2Fma_<2>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
             default:
-              lstmSmallMNNKernelMRx16Avx2Fma_<1>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                                 needPackB ? bBlk : nullptr, packNow, cBlk + m * 16, kc, firstK);
+              lstmSmallMNNKernelMRx16Avx2Fma_<1>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
+          }
+          continue;
+        }
+
+        if (firstK) {
+          constexpr sd::LongType kPfDist = 4;
+          for (sd::LongType kk = 0; kk < kc; ++kk) {
+            if (kk + kPfDist < kc) {
+              const float* pfRow = bTile + (k0 + kk + kPfDist) * ldb + jChunk;
+              for (sd::LongType s = 0; s < nStrips; ++s) {
+                _mm_prefetch(reinterpret_cast<const char*>(pfRow + s * 16), _MM_HINT_T0);
+              }
+            }
+            const float* srcRow = bTile + (k0 + kk) * ldb + jChunk;
+            for (sd::LongType s = 0; s < nStrips; ++s) {
+              const __m256 v0 = _mm256_loadu_ps(srcRow + s * 16);
+              const __m256 v1 = _mm256_loadu_ps(srcRow + s * 16 + 8);
+              float* dst = bBlk + (s * kKC + kk) * 16;
+              _mm256_store_ps(dst, v0);
+              _mm256_store_ps(dst + 8, v1);
+            }
+          }
+        } else {
+          for (sd::LongType kk = 0; kk < kc; ++kk) {
+            const float* srcRow = bTile + (k0 + kk) * ldb + jChunk;
+            for (sd::LongType s = 0; s < nStrips; ++s) {
+              const __m256 v0 = _mm256_loadu_ps(srcRow + s * 16);
+              const __m256 v1 = _mm256_loadu_ps(srcRow + s * 16 + 8);
+              float* dst = bBlk + (s * kKC + kk) * 16;
+              _mm256_store_ps(dst, v0);
+              _mm256_store_ps(dst + 8, v1);
+            }
+          }
+        }
+
+        const sd::LongType nextK0 = k0 + kKC;
+        const sd::LongType nextKc = (nextK0 < K) ? std::min<sd::LongType>(kKC, K - nextK0) : 0;
+        const sd::LongType halfNextKc = (nextKc + 1) / 2;
+        for (sd::LongType s = 0; s < nStrips; ++s) {
+          float* bStripBlk = bBlk + s * kKC * 16;
+          float* cStripBlk = cBlk + s * mLen * 16;
+          const float* pfNextStrip = (nextKc > 0) ? (bTile + nextK0 * ldb + jChunk + s * 16) : nullptr;
+          sd::LongType m = 0;
+          int passIdx = 0;
+          while (m < mLen) {
+            if (pfNextStrip != nullptr) {
+              if (passIdx == 0) {
+                for (sd::LongType pkk = 0; pkk < halfNextKc; ++pkk) {
+                  _mm_prefetch(reinterpret_cast<const char*>(pfNextStrip + pkk * ldb), _MM_HINT_T1);
+                }
+              } else if (passIdx == 1) {
+                for (sd::LongType pkk = halfNextKc; pkk < nextKc; ++pkk) {
+                  _mm_prefetch(reinterpret_cast<const char*>(pfNextStrip + pkk * ldb), _MM_HINT_T1);
+                }
+              }
+            }
+            const sd::LongType rem = mLen - m;
+            sd::LongType mr = rem;
+            if (rem == 15) {
+              mr = 5;
+            } else if (rem >= 10 || rem == 6) {
+              mr = 6;
+            } else if (rem == 9) {
+              mr = 5;
+            } else if (rem >= 7) {
+              mr = 4;
+            }
+            switch (mr) {
+              case 6:
+                lstmSmallMNNKernelMRx16Avx2Fma_<6>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                                   cStripBlk + m * 16, kc, firstK);
+                break;
+              case 5:
+                lstmSmallMNNKernelMRx16Avx2Fma_<5>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                                   cStripBlk + m * 16, kc, firstK);
+                break;
+              case 4:
+                lstmSmallMNNKernelMRx16Avx2Fma_<4>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                                   cStripBlk + m * 16, kc, firstK);
+                break;
+              case 3:
+                lstmSmallMNNKernelMRx16Avx2Fma_<3>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                                   cStripBlk + m * 16, kc, firstK);
+                break;
+              case 2:
+                lstmSmallMNNKernelMRx16Avx2Fma_<2>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                                   cStripBlk + m * 16, kc, firstK);
+                break;
+              default:
+                lstmSmallMNNKernelMRx16Avx2Fma_<1>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                                   cStripBlk + m * 16, kc, firstK);
+                break;
+            }
+            m += mr;
+            ++passIdx;
+          }
+          if (pfNextStrip != nullptr && passIdx == 1) {
+            for (sd::LongType pkk = halfNextKc; pkk < nextKc; ++pkk) {
+              _mm_prefetch(reinterpret_cast<const char*>(pfNextStrip + pkk * ldb), _MM_HINT_T1);
+            }
           }
         }
       }
-      if (biasTile != nullptr) {
-        const __m256 b0 = _mm256_loadu_ps(biasTile + j0);
-        const __m256 b1 = _mm256_loadu_ps(biasTile + j0 + 8);
-        for (sd::LongType m = 0; m < mLen; ++m) {
-          float* cRow = cTile + m * ldc + j0;
-          _mm256_storeu_ps(cRow, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16), b0));
-          _mm256_storeu_ps(cRow + 8, _mm256_add_ps(_mm256_load_ps(cBlk + m * 16 + 8), b1));
-        }
-      } else {
-        for (sd::LongType m = 0; m < mLen; ++m) {
-          float* cRow = cTile + m * ldc + j0;
-          _mm256_storeu_ps(cRow, _mm256_load_ps(cBlk + m * 16));
-          _mm256_storeu_ps(cRow + 8, _mm256_load_ps(cBlk + m * 16 + 8));
+
+      for (sd::LongType s = 0; s < nStrips; ++s) {
+        const sd::LongType j0 = jChunk + s * 16;
+        const float* cStripBlk = cBlk + s * mLen * 16;
+        if (biasTile != nullptr) {
+          const __m256 b0 = _mm256_loadu_ps(biasTile + j0);
+          const __m256 b1 = _mm256_loadu_ps(biasTile + j0 + 8);
+          for (sd::LongType m = 0; m < mLen; ++m) {
+            float* cRow = cTile + m * ldc + j0;
+            _mm256_storeu_ps(cRow, _mm256_add_ps(_mm256_load_ps(cStripBlk + m * 16), b0));
+            _mm256_storeu_ps(cRow + 8, _mm256_add_ps(_mm256_load_ps(cStripBlk + m * 16 + 8), b1));
+          }
+        } else {
+          for (sd::LongType m = 0; m < mLen; ++m) {
+            float* cRow = cTile + m * ldc + j0;
+            _mm256_storeu_ps(cRow, _mm256_load_ps(cStripBlk + m * 16));
+            _mm256_storeu_ps(cRow + 8, _mm256_load_ps(cStripBlk + m * 16 + 8));
+          }
         }
       }
     }
@@ -1088,67 +1192,161 @@ static SD_INLINE void lstmSmallMNNKernelMRx8Neon_(
   }
 }
 
-// Wave 111 CPU: L1-tiled ARM64 NEON 4x8 small-M row-major NN Wx projection + fused bias.
+// Wave 130 ARM64: Multi-strip k0-outer row-by-row L1-tiled NEON 4x8 small-M Wx projection + fused bias.
 static void lstmSmallMNNTile8StripsBiasNeonF32_(
     const float* __restrict aBase, sd::LongType lda,
     const float* __restrict bTile, sd::LongType ldb,
     const float* __restrict biasTile,
     float* __restrict cBase, sd::LongType ldc,
     sd::LongType totalM, sd::LongType nFull8, sd::LongType K) {
-  constexpr sd::LongType kKC = 64;
+  constexpr sd::LongType kKC = 32;
   constexpr sd::LongType kMC = 64;
-  alignas(16) float bBlk[kKC * 8];
-  alignas(16) float cBlk[kMC * 8];
+  constexpr sd::LongType kMaxStrips = 4;
+  alignas(64) float bBlk[kMaxStrips * kKC * 8];
+  alignas(64) float cBlk[kMaxStrips * kMC * 8];
+  const sd::LongType totalStrips = nFull8 / 8;
 
   for (sd::LongType m0 = 0; m0 < totalM; m0 += kMC) {
     const sd::LongType mLen = std::min<sd::LongType>(kMC, totalM - m0);
     const float* aTile = aBase + m0 * lda;
     float* cTile = cBase + m0 * ldc;
-    const bool needPackB = (mLen > 4);
 
-    for (sd::LongType j0 = 0; j0 < nFull8; j0 += 8) {
+    for (sd::LongType s0 = 0; s0 < totalStrips; s0 += kMaxStrips) {
+      const sd::LongType nStrips = std::min<sd::LongType>(kMaxStrips, totalStrips - s0);
+      const sd::LongType jChunk = s0 * 8;
+      const bool directSingleStrip = (nStrips == 1 && mLen <= 4);
+
       for (sd::LongType k0 = 0; k0 < K; k0 += kKC) {
         const sd::LongType kc = std::min<sd::LongType>(kKC, K - k0);
         const bool firstK = (k0 == 0);
-        const float* bStrip = bTile + k0 * ldb + j0;
-        sd::LongType m = 0;
-        for (; m + 4 <= mLen; m += 4) {
-          const bool packNow = (m == 0);
-          lstmSmallMNNKernelMRx8Neon_<4>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                         needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
-        }
-        const sd::LongType mRem = mLen - m;
-        if (mRem > 0) {
-          const bool packNow = (m == 0);
-          switch (mRem) {
+        if (directSingleStrip) {
+          const float* bStrip = bTile + k0 * ldb + jChunk;
+          switch (mLen) {
+            case 4:
+              lstmSmallMNNKernelMRx8Neon_<4>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
+              break;
             case 3:
-              lstmSmallMNNKernelMRx8Neon_<3>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+              lstmSmallMNNKernelMRx8Neon_<3>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
             case 2:
-              lstmSmallMNNKernelMRx8Neon_<2>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+              lstmSmallMNNKernelMRx8Neon_<2>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
             default:
-              lstmSmallMNNKernelMRx8Neon_<1>(aTile + m * lda + k0, lda, bStrip, ldb,
-                                             needPackB ? bBlk : nullptr, packNow, cBlk + m * 8, kc, firstK);
+              lstmSmallMNNKernelMRx8Neon_<1>(aTile + k0, lda, bStrip, ldb, nullptr, true, cBlk, kc, firstK);
               break;
+          }
+          continue;
+        }
+
+        if (firstK) {
+          constexpr sd::LongType kPfDist = 4;
+          for (sd::LongType kk = 0; kk < kc; ++kk) {
+            if (kk + kPfDist < kc) {
+              const float* pfRow = bTile + (k0 + kk + kPfDist) * ldb + jChunk;
+              for (sd::LongType s = 0; s < nStrips; s += 2) {
+                __builtin_prefetch(pfRow + s * 8, 0, 1);
+              }
+            }
+            const float* srcRow = bTile + (k0 + kk) * ldb + jChunk;
+            for (sd::LongType s = 0; s < nStrips; ++s) {
+              const float* sp = srcRow + s * 8;
+              const float32x4_t v0 = vld1q_f32(sp);
+              const float32x4_t v1 = vld1q_f32(sp + 4);
+              float* dst = bBlk + (s * kKC + kk) * 8;
+              vst1q_f32(dst, v0);
+              vst1q_f32(dst + 4, v1);
+            }
+          }
+        } else {
+          for (sd::LongType kk = 0; kk < kc; ++kk) {
+            const float* srcRow = bTile + (k0 + kk) * ldb + jChunk;
+            for (sd::LongType s = 0; s < nStrips; ++s) {
+              const float* sp = srcRow + s * 8;
+              const float32x4_t v0 = vld1q_f32(sp);
+              const float32x4_t v1 = vld1q_f32(sp + 4);
+              float* dst = bBlk + (s * kKC + kk) * 8;
+              vst1q_f32(dst, v0);
+              vst1q_f32(dst + 4, v1);
+            }
+          }
+        }
+
+        const sd::LongType nextK0 = k0 + kKC;
+        const sd::LongType nextKc = (nextK0 < K) ? std::min<sd::LongType>(kKC, K - nextK0) : 0;
+        const sd::LongType halfNextKc = (nextKc + 1) / 2;
+        for (sd::LongType s = 0; s < nStrips; ++s) {
+          float* bStripBlk = bBlk + s * kKC * 8;
+          float* cStripBlk = cBlk + s * mLen * 8;
+          const float* pfNextStrip = ((s & 1) == 0 && nextKc > 0) ? (bTile + nextK0 * ldb + jChunk + s * 8) : nullptr;
+          sd::LongType m = 0;
+          int passIdx = 0;
+          while (m < mLen) {
+            if (pfNextStrip != nullptr) {
+              if (passIdx == 0) {
+                for (sd::LongType pkk = 0; pkk < halfNextKc; ++pkk) {
+                  __builtin_prefetch(pfNextStrip + pkk * ldb, 0, 1);
+                }
+              } else if (passIdx == 1) {
+                for (sd::LongType pkk = halfNextKc; pkk < nextKc; ++pkk) {
+                  __builtin_prefetch(pfNextStrip + pkk * ldb, 0, 1);
+                }
+              }
+            }
+            const sd::LongType rem = mLen - m;
+            sd::LongType mr = rem;
+            if (rem >= 7 || rem == 4) {
+              mr = 4;
+            } else if (rem >= 5) {
+              mr = 3;
+            }
+            switch (mr) {
+              case 4:
+                lstmSmallMNNKernelMRx8Neon_<4>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                               cStripBlk + m * 8, kc, firstK);
+                break;
+              case 3:
+                lstmSmallMNNKernelMRx8Neon_<3>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                               cStripBlk + m * 8, kc, firstK);
+                break;
+              case 2:
+                lstmSmallMNNKernelMRx8Neon_<2>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                               cStripBlk + m * 8, kc, firstK);
+                break;
+              default:
+                lstmSmallMNNKernelMRx8Neon_<1>(aTile + m * lda + k0, lda, nullptr, 0, bStripBlk, false,
+                                               cStripBlk + m * 8, kc, firstK);
+                break;
+            }
+            m += mr;
+            ++passIdx;
+          }
+          if (pfNextStrip != nullptr && passIdx == 1) {
+            for (sd::LongType pkk = halfNextKc; pkk < nextKc; ++pkk) {
+              __builtin_prefetch(pfNextStrip + pkk * ldb, 0, 1);
+            }
           }
         }
       }
-      if (biasTile != nullptr) {
-        const float32x4_t b0 = vld1q_f32(biasTile + j0);
-        const float32x4_t b1 = vld1q_f32(biasTile + j0 + 4);
-        for (sd::LongType m = 0; m < mLen; ++m) {
-          float* cRow = cTile + m * ldc + j0;
-          vst1q_f32(cRow, vaddq_f32(vld1q_f32(cBlk + m * 8), b0));
-          vst1q_f32(cRow + 4, vaddq_f32(vld1q_f32(cBlk + m * 8 + 4), b1));
-        }
-      } else {
-        for (sd::LongType m = 0; m < mLen; ++m) {
-          float* cRow = cTile + m * ldc + j0;
-          vst1q_f32(cRow, vld1q_f32(cBlk + m * 8));
-          vst1q_f32(cRow + 4, vld1q_f32(cBlk + m * 8 + 4));
+
+      for (sd::LongType s = 0; s < nStrips; ++s) {
+        const sd::LongType j0 = jChunk + s * 8;
+        const float* cStripBlk = cBlk + s * mLen * 8;
+        if (biasTile != nullptr) {
+          const float32x4_t b0 = vld1q_f32(biasTile + j0);
+          const float32x4_t b1 = vld1q_f32(biasTile + j0 + 4);
+          for (sd::LongType m = 0; m < mLen; ++m) {
+            float* cRow = cTile + m * ldc + j0;
+            const float* cSrc = cStripBlk + m * 8;
+            vst1q_f32(cRow, vaddq_f32(vld1q_f32(cSrc), b0));
+            vst1q_f32(cRow + 4, vaddq_f32(vld1q_f32(cSrc + 4), b1));
+          }
+        } else {
+          for (sd::LongType m = 0; m < mLen; ++m) {
+            float* cRow = cTile + m * ldc + j0;
+            const float* cSrc = cStripBlk + m * 8;
+            vst1q_f32(cRow, vld1q_f32(cSrc));
+            vst1q_f32(cRow + 4, vld1q_f32(cSrc + 4));
+          }
         }
       }
     }
