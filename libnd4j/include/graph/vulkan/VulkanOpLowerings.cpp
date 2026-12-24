@@ -688,6 +688,57 @@ mlir::Value emitIsFiniteSafeF32(mlir::OpBuilder& b, mlir::Location loc, mlir::Va
   return b.create<mlir::arith::OrIOp>(loc, isZero, inFiniteRange);
 }
 
+// Wave 113: Exact bit-equivalent batch S_finite(minBiasedExp) safety tracker across N f32 operands.
+// Replaces per-element 6-op predicate chains (and, cmp eq 0, sub lo, cmp ult, or, and) with 4 branch-free,
+// predicate-free integer ops per element (and, sub 1, maxui, minui) and a single 2-compare check at finish():
+//   maxMag <_u 0x7F800000u  <=>  all elements finite (excludes +/-Inf and NaN)
+//   minNz  >=_u (lo - 1u)   <=>  all elements +/-0.0f (0 - 1 == 0xFFFFFFFFu) OR mag >= lo (excludes subnormals/tiny)
+struct FiniteSafeBatchTracker {
+  mlir::OpBuilder& b;
+  mlir::Location loc;
+  mlir::IntegerType i32;
+  mlir::Value absMask;
+  mlir::Value one;
+  mlir::Value maxMag;
+  mlir::Value minNz;
+
+  FiniteSafeBatchTracker(mlir::OpBuilder& builder, mlir::Location l)
+      : b(builder),
+        loc(l),
+        i32(builder.getI32Type()),
+        absMask(builder.create<mlir::arith::ConstantOp>(l, builder.getI32Type(),
+                                                        builder.getI32IntegerAttr(0x7FFFFFFF))),
+        one(builder.create<mlir::arith::ConstantOp>(l, builder.getI32Type(),
+                                                    builder.getI32IntegerAttr(1))) {}
+
+  void add(mlir::Value v) {
+    const mlir::Value bits = b.create<mlir::arith::BitcastOp>(loc, i32, v);
+    const mlir::Value mag = b.create<mlir::arith::AndIOp>(loc, bits, absMask);
+    const mlir::Value nz = b.create<mlir::arith::SubIOp>(loc, mag, one);
+    if (!maxMag) {
+      maxMag = mag;
+      minNz = nz;
+    } else {
+      maxMag = b.create<mlir::arith::MaxUIOp>(loc, maxMag, mag);
+      minNz = b.create<mlir::arith::MinUIOp>(loc, minNz, nz);
+    }
+  }
+
+  mlir::Value finish(uint32_t minBiasedExp, mlir::Value prevSafe) {
+    if (!maxMag) return prevSafe;
+    const mlir::Value infBits = b.create<mlir::arith::ConstantOp>(
+        loc, i32, b.getI32IntegerAttr(0x7F800000));
+    const mlir::Value thresh = b.create<mlir::arith::ConstantOp>(
+        loc, i32, b.getI32IntegerAttr(static_cast<int32_t>((minBiasedExp << 23) - 1u)));
+    const mlir::Value allFinite =
+        b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, maxMag, infBits);
+    const mlir::Value allLargeOrZero =
+        b.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::uge, minNz, thresh);
+    const mlir::Value batchSafe = b.create<mlir::arith::AndIOp>(loc, allFinite, allLargeOrZero);
+    return prevSafe ? mlir::Value(b.create<mlir::arith::AndIOp>(loc, prevSafe, batchSafe)) : batchSafe;
+  }
+};
+
 // Returns i1 true iff `v` (f32) is +0.0f or finite with biased exponent >= minBiasedExp
 // (excludes -0.0f, subnormals, tiny normals < 2^(minBiasedExp-127), +/-Inf, and NaN).
 // Used after a cold SoftFloat32 K-tile to recover full-speed HW-FP32 on subsequent K-tiles
@@ -2958,7 +3009,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
 
   auto emitStoreRegsToShared = [&](mlir::ValueRange vals, mlir::Value bufIdx, mlir::Value aBufOff,
                                    mlir::Value bBufOff, mlir::Value prevSafe) {
-    mlir::Value localSafe = prevSafe;
+    FiniteSafeBatchTracker safeTracker(rewriter, loc);
     size_t vi = 0;
     llvm::SmallVector<mlir::Value, 4> aShRowBase(regM);
     for (int64_t r = 0; r < regM; ++r) {
@@ -2968,7 +3019,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
       const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
       for (int64_t r = 0; r < regM; ++r) {
         const mlir::Value loadedA = vals[vi++];
-        localSafe = rewriter.create<mlir::arith::AndIOp>(loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedA, 76u));
+        safeTracker.add(loadedA);
         rewriter.create<mlir::memref::StoreOp>(
             loc, loadedA, shA, mlir::ValueRange{addIdx(aShRowBase[static_cast<size_t>(r)], localAK)});
       }
@@ -2977,7 +3028,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
       const mlir::Value shBBase = addIdx(bBufOff, bTransShRowBase);
       for (int64_t s = 0; s < bLoadNSteps; ++s) {
         const mlir::Value loadedB = vals[vi++];
-        localSafe = rewriter.create<mlir::arith::AndIOp>(loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedB, 76u));
+        safeTracker.add(loadedB);
         rewriter.create<mlir::memref::StoreOp>(
             loc, loadedB, shB, mlir::ValueRange{addIdx(shBBase, bTransShCol[static_cast<size_t>(s)])});
       }
@@ -2988,12 +3039,13 @@ mlir::LogicalResult emitVulkanTiledGemm(
             addIdx(bBufOff, (ks == 0) ? shBStoreRowBase : mulIdx(localBK, idxConst(padN)));
         for (int64_t cIdx = 0; cIdx < regN; ++cIdx) {
           const mlir::Value loadedB = vals[vi++];
-          localSafe = rewriter.create<mlir::arith::AndIOp>(loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedB, 76u));
+          safeTracker.add(loadedB);
           rewriter.create<mlir::memref::StoreOp>(
               loc, loadedB, shB, mlir::ValueRange{addIdx(shBBase, shBColOff[static_cast<size_t>(cIdx)])});
         }
       }
     }
+    const mlir::Value localSafe = safeTracker.finish(76u, prevSafe);
     const mlir::Value localUnsafe = rewriter.create<mlir::arith::XOrIOp>(loc, localSafe, trueI1);
     auto unsafeIf = rewriter.create<mlir::scf::IfOp>(loc, localUnsafe, /*withElseRegion=*/false);
     rewriter.setInsertionPointToStart(&unsafeIf.getThenRegion().front());
@@ -7894,7 +7946,7 @@ class VulkanDynamicConvToSpirv final
 
           auto emitStoreRegsToShared = [&](mlir::ValueRange vals, mlir::Value dstWBufOff, mlir::Value dstXBufOff,
                                            mlir::Value dstSafeIdx, mlir::Value prevSafe) {
-            mlir::Value localSafe = prevSafe;
+            FiniteSafeBatchTracker safeTracker(rewriter, loc);
             const int perKh = regM + regN;
             for (int kh = 0; kh < kMult; ++kh) {
               const mlir::Value wKhOff = (kh == 0)
@@ -7905,14 +7957,14 @@ class VulkanDynamicConvToSpirv final
                   : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, dstXBufOff, idxConst(kh * 16 * tilePadX)));
               for (int r = 0; r < regM; ++r) {
                 const mlir::Value v = vals[static_cast<size_t>(kh * perKh + r)];
-                localSafe = rewriter.create<mlir::arith::AndIOp>(loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, v, 76u));
+                safeTracker.add(v);
                 const mlir::Value dstIdx =
                     rewriter.create<mlir::arith::AddIOp>(loc, wKhOff, shWStoreIdxAt(r));
                 rewriter.create<mlir::memref::StoreOp>(loc, v, shW, mlir::ValueRange{dstIdx});
               }
               for (int cIdx = 0; cIdx < regN; ++cIdx) {
                 const mlir::Value v = vals[static_cast<size_t>(kh * perKh + regM + cIdx)];
-                localSafe = rewriter.create<mlir::arith::AndIOp>(loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, v, 76u));
+                safeTracker.add(v);
                 const mlir::Value dstIdx =
                     rewriter.create<mlir::arith::AddIOp>(loc, xKhOff, shXStoreIdxAt(cIdx));
                 rewriter.create<mlir::memref::StoreOp>(loc, v, shX, mlir::ValueRange{dstIdx});
@@ -7921,6 +7973,7 @@ class VulkanDynamicConvToSpirv final
             // Per-tile safety vote: any subnormal/tiny/Inf/NaN operand or unsafe carried
             // accumulator drops THIS K-tile into the exact SoftFloat32 cold arm; subsequent
             // K-tiles recover full-speed HW-FP32 whenever accumulators stay in M_125 and != -0.0f.
+            const mlir::Value localSafe = safeTracker.finish(76u, prevSafe);
             const mlir::Value localUnsafe = rewriter.create<mlir::arith::XOrIOp>(loc, localSafe, trueI1);
             auto unsafeIf = rewriter.create<mlir::scf::IfOp>(loc, localUnsafe, /*withElseRegion=*/false);
             rewriter.setInsertionPointToStart(&unsafeIf.getThenRegion().front());
@@ -9058,7 +9111,7 @@ class VulkanDynamicConvToSpirv final
             {
               // Fast workgroup-uniform interior path: zero inner branches, 4-wide pipelined TMU loads
               // (peak 8 accs + 4 loaded vals = 12 live FP regs -> V3D 2-thread QPU mode preserved).
-              mlir::Value branchSafe = prevAccSafe;
+              FiniteSafeBatchTracker safeTracker(rewriter, loc);
               const mlir::Value icBaseTyIdx = rewriter.create<mlir::arith::IndexCastOp>(
                   loc, idxTy, rewriter.create<mlir::arith::AddIOp>(loc, icBaseI32, tyI32));
               mlir::Value wVals[kRegM];
@@ -9074,7 +9127,7 @@ class VulkanDynamicConvToSpirv final
                       ? shWBaseTyTx
                       : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shWBaseTyTx, idxConst(s * 4 * kSmallPad)));
                   rewriter.create<mlir::memref::StoreOp>(loc, wVals[s], shW, mlir::ValueRange{shWIdx});
-                  branchSafe = rewriter.create<mlir::arith::AndIOp>(loc, branchSafe, emitIsFiniteSafeF32(rewriter, loc, wVals[s], 76u));
+                  safeTracker.add(wVals[s]);
                 }
               } else {
                 const mlir::Value wIcTerm = rewriter.create<mlir::arith::MulIOp>(
@@ -9092,7 +9145,7 @@ class VulkanDynamicConvToSpirv final
                       ? shWColBase
                       : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shWColBase, idxConst(s * 4)));
                   rewriter.create<mlir::memref::StoreOp>(loc, wVals[s], shW, mlir::ValueRange{shWIdx});
-                  branchSafe = rewriter.create<mlir::arith::AndIOp>(loc, branchSafe, emitIsFiniteSafeF32(rewriter, loc, wVals[s], 76u));
+                  safeTracker.add(wVals[s]);
                 }
               }
               const mlir::Value xIcTerm0 = rewriter.create<mlir::arith::MulIOp>(loc, icBaseTyIdx, xStrC);
@@ -9111,10 +9164,10 @@ class VulkanDynamicConvToSpirv final
                       ? shXHBase
                       : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shXHBase, idxConst(s * 4 * kV3dPadX)));
                   rewriter.create<mlir::memref::StoreOp>(loc, xVals[s], shX, mlir::ValueRange{shXIdx});
-                  branchSafe = rewriter.create<mlir::arith::AndIOp>(loc, branchSafe, emitIsFiniteSafeF32(rewriter, loc, xVals[s], 76u));
+                  safeTracker.add(xVals[s]);
                 }
               }
-              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{branchSafe});
+              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{safeTracker.finish(76u, prevAccSafe)});
             }
             rewriter.setInsertionPointToStart(&loadIf.getElseRegion().front());
             {
@@ -10180,7 +10233,7 @@ class VulkanDynamicConvToSpirv final
               rewriter.setInsertionPointToStart(&loadIf.getThenRegion().front());
               {
                 // Fast workgroup-uniform interior path: zero inner branches, 4-wide pipelined TMU loads.
-                mlir::Value branchSafe = trueI1;
+                FiniteSafeBatchTracker safeTracker(rewriter, loc);
                 const mlir::Value icBaseTyIdx = rewriter.create<mlir::arith::IndexCastOp>(
                     loc, idxTy, rewriter.create<mlir::arith::AddIOp>(loc, icBaseI32, tyI32));
                 mlir::Value wVals[kRegM];
@@ -10196,7 +10249,7 @@ class VulkanDynamicConvToSpirv final
                         ? shWBaseTyTx
                         : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shWBaseTyTx, idxConst(s * 4 * kSmallPad)));
                     rewriter.create<mlir::memref::StoreOp>(loc, wVals[s], shW, mlir::ValueRange{shWIdx});
-                    branchSafe = rewriter.create<mlir::arith::AndIOp>(loc, branchSafe, emitIsFiniteSafeF32(rewriter, loc, wVals[s], 76u));
+                    safeTracker.add(wVals[s]);
                   }
                 } else {
                   const mlir::Value wIcTerm = rewriter.create<mlir::arith::MulIOp>(
@@ -10214,7 +10267,7 @@ class VulkanDynamicConvToSpirv final
                         ? shWColBase
                         : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shWColBase, idxConst(s * 4)));
                     rewriter.create<mlir::memref::StoreOp>(loc, wVals[s], shW, mlir::ValueRange{shWIdx});
-                    branchSafe = rewriter.create<mlir::arith::AndIOp>(loc, branchSafe, emitIsFiniteSafeF32(rewriter, loc, wVals[s], 76u));
+                    safeTracker.add(wVals[s]);
                   }
                 }
                 const mlir::Value xIcTerm0 = rewriter.create<mlir::arith::MulIOp>(loc, icBaseTyIdx, xStrC);
@@ -10233,10 +10286,10 @@ class VulkanDynamicConvToSpirv final
                         ? shXHBase
                         : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shXHBase, idxConst(s * 4 * kPadX)));
                     rewriter.create<mlir::memref::StoreOp>(loc, xVals[s], shX, mlir::ValueRange{shXIdx});
-                    branchSafe = rewriter.create<mlir::arith::AndIOp>(loc, branchSafe, emitIsFiniteSafeF32(rewriter, loc, xVals[s], 76u));
+                    safeTracker.add(xVals[s]);
                   }
                 }
-                rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{branchSafe});
+                rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{safeTracker.finish(76u, mlir::Value())});
               }
               rewriter.setInsertionPointToStart(&loadIf.getElseRegion().front());
               {
@@ -10899,7 +10952,7 @@ class VulkanDynamicConvToSpirv final
               const mlir::Value shWBase = coalesceDeconvWByOut
                   ? mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, wBufOff, shWStoreRowBase))
                   : mlir::Value();
-              mlir::Value localSafe = prevSafe;
+              FiniteSafeBatchTracker safeTracker(rewriter, loc);
               for (int km = 0; km < kMult; ++km) {
                 const size_t baseOff = static_cast<size_t>(km * (regM + regN));
                 const mlir::Value shWBaseKm = coalesceDeconvWByOut
@@ -10911,8 +10964,7 @@ class VulkanDynamicConvToSpirv final
                     : mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shXBase, idxConst(km * 16 * padX)));
                 for (int r = 0; r < regM; ++r) {
                   const mlir::Value loadedW = vals[baseOff + static_cast<size_t>(r)];
-                  localSafe = rewriter.create<mlir::arith::AndIOp>(
-                      loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedW, 76u));
+                  safeTracker.add(loadedW);
                   const mlir::Value shWStoreIdx = coalesceDeconvWByOut
                       ? mlir::Value(rewriter.create<mlir::arith::AddIOp>(loc, shWBaseKm, shWLoadColOff[r]))
                       : mlir::Value(rewriter.create<mlir::arith::AddIOp>(
@@ -10921,13 +10973,13 @@ class VulkanDynamicConvToSpirv final
                 }
                 for (int cIdx = 0; cIdx < regN; ++cIdx) {
                   const mlir::Value loadedX = vals[baseOff + static_cast<size_t>(regM + cIdx)];
-                  localSafe = rewriter.create<mlir::arith::AndIOp>(
-                      loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, loadedX, 76u));
+                  safeTracker.add(loadedX);
                   const mlir::Value shXStoreIdx =
                       rewriter.create<mlir::arith::AddIOp>(loc, shXBaseKm, shXLoadColOff[cIdx]);
                   rewriter.create<mlir::memref::StoreOp>(loc, loadedX, shX, mlir::ValueRange{shXStoreIdx});
                 }
               }
+              const mlir::Value localSafe = safeTracker.finish(76u, prevSafe);
               const mlir::Value localUnsafe = rewriter.create<mlir::arith::XOrIOp>(loc, localSafe, trueI1);
               auto unsafeIf = rewriter.create<mlir::scf::IfOp>(loc, localUnsafe, /*withElseRegion=*/false);
               rewriter.setInsertionPointToStart(&unsafeIf.getThenRegion().front());
@@ -17223,11 +17275,11 @@ class VulkanDynamicLstmLayerToSpirv final
             rewriter.create<mlir::memref::StoreOp>(loc, vals[1], shX, mlir::ValueRange{stIdx1});
             rewriter.create<mlir::memref::StoreOp>(loc, vals[2], shW, mlir::ValueRange{stIdx0});
             rewriter.create<mlir::memref::StoreOp>(loc, vals[3], shW, mlir::ValueRange{stIdx1});
-            mlir::Value localSafe = prevSafe;
+            FiniteSafeBatchTracker safeTracker(rewriter, loc);
             for (int i = 0; i < 4; ++i) {
-              localSafe = rewriter.create<mlir::arith::AndIOp>(
-                  loc, localSafe, emitIsFiniteSafeF32(rewriter, loc, vals[static_cast<size_t>(i)], 76u));
+              safeTracker.add(vals[static_cast<size_t>(i)]);
             }
+            const mlir::Value localSafe = safeTracker.finish(76u, prevSafe);
             const mlir::Value localUnsafe = rewriter.create<mlir::arith::XOrIOp>(loc, localSafe, trueI1);
             auto unsafeIf = rewriter.create<mlir::scf::IfOp>(loc, localUnsafe, /*withElseRegion=*/false);
             rewriter.setInsertionPointToStart(&unsafeIf.getThenRegion().front());
@@ -20861,7 +20913,7 @@ namespace {
 // when K>=64 (2x fewer K-tile barriers, 2x longer LDG-compute overlap window) + hoisted constant-offset LDS kLoop4.
 // v150 Wave 109 v2: Upgrade desktop low-grid conv1d:packed 32x16 and 16x16 tiers (Kokoro decoder grid=128,
 // text encoder grid=32, Piper grid=96) to tileK=64 (kMult=4, 26.5 KB double-buf smem with padX=17, 2x fewer barriers).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v154";
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v155";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
