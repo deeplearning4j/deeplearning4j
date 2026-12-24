@@ -4625,14 +4625,16 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     const LongType ocPerTask = maxPanelsPerTask * kConv1dDirect4MR;
     constexpr LongType kMaxSubW = 384;
 #if defined(__aarch64__)
-    constexpr LongType kMaxJBlock = 32;  // 2x16 NEON
-    const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kMaxJBlock + maxSpan) * sizeof(float) +
+    constexpr LongType kBaseMaxJBlock = 32;  // 2x16 NEON (for icBlock/subW sizing)
+    constexpr LongType kMaxJBlock = 64;      // up to 4x16 NEON after icBlock narrowing
+    const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kBaseMaxJBlock + maxSpan) * sizeof(float) +
                              panelElems * sizeof(float) > 28ULL * 1024ULL)
                                 ? 16
                                 : 32;
 #else
-    constexpr LongType kMaxJBlock = 48;  // 2x24 AVX2
-    const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kMaxJBlock + maxSpan) * sizeof(float) +
+    constexpr LongType kBaseMaxJBlock = 48;  // 2x24 AVX2 (for icBlock/subW sizing)
+    constexpr LongType kMaxJBlock = 96;      // up to 4x24 AVX2 after icBlock narrowing
+    const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kBaseMaxJBlock + maxSpan) * sizeof(float) +
                              panelElems * sizeof(float) > 28ULL * 1024ULL)
                                 ? 24
                                 : 48;
@@ -4713,6 +4715,36 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
             icBlock = 64;
             subW = subW64;
           }
+        }
+      }
+    }
+
+    // Wave 133 CPU: Recompute the inner j-loop strip width (execJBlock) using the ACTUAL per-pass
+    // icBlock and per-pass wPanel bytes, strictly bounded to <= 23 KB L1D (empirically verified cliff
+    // on Zen 3 32 KB L1D so cPanel/outBatch/stack retain >= 9 KB headroom). Widens k=3/5/7 small-icBlock
+    // shapes (Kokoro [256,1260] k=3: 24->72, Piper [64,29376] k=3: 48->72, Piper [32,117504] k=3/5/7:
+    // 48->72/96) for 1.5x-3x wPanel L2 reuse and fewer epilogue TLB sweeps with zero L1D spills.
+    LongType execJBlock = jBlock;
+    {
+      const size_t icPanelBytes =
+          static_cast<size_t>(icBlock) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR) * sizeof(float);
+#if defined(__aarch64__)
+      constexpr LongType kCands[] = {64, 48, 32, 16};
+      constexpr size_t kXCap = 18ULL * 1024ULL;
+      constexpr size_t kTotCap = 22ULL * 1024ULL;
+#else
+      constexpr LongType kCands[] = {96, 72, 48, 24};
+      constexpr size_t kXCap = 20ULL * 1024ULL;
+      constexpr size_t kTotCap = 23ULL * 1024ULL;
+#endif
+      for (LongType cand : kCands) {
+        if (cand <= jBlock) break;
+        if (cand > subW) continue;
+        const size_t xStripBytes =
+            static_cast<size_t>(icBlock) * static_cast<size_t>(cand + maxSpan) * sizeof(float);
+        if (xStripBytes <= kXCap && xStripBytes + icPanelBytes <= kTotCap) {
+          execJBlock = cand;
+          break;
         }
       }
     }
@@ -4829,11 +4861,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
               fillInTile(inTile, 0, iC);
             }
 
-            // Wave 103 + Wave 106 CPU: j-outer, p-inner blocking with L1D-aware jBlock keeps
-            // inTile[:, j0..j0+jBlock+maxSpan] 100% L1D-resident across all 8-16 output panels
-            // even on high-dilation k=7,d=12 (maxSpan=72) while wPanel streams from L2.
-            for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
-              const LongType bw = std::min<LongType>(jBlock, tw - j0);
+            // Wave 103 + Wave 106 + Wave 133 CPU: j-outer, p-inner blocking with icBlock-aware L1D
+            // execJBlock keeps inTile[:, j0..j0+execJBlock+maxSpan] 100% L1D-resident across all
+            // 8-16 output panels while wPanel streams from L2.
+            for (LongType j0 = 0; j0 < tw; j0 += execJBlock) {
+              const LongType bw = std::min<LongType>(execJBlock, tw - j0);
               const float* inPtr = nullptr;
               LongType inRowStride = tileStride;
               if (!zeroCopyDirectIn) {
@@ -4862,7 +4894,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           } else {
             // Wave 123 CPU: ic-outer, j-middle, p-inner L1D/L2-blocked direct multi-tap conv1d.
             // Keeps W_block (<= 224 KB) + inTile(icBlock) + cSub(ocPerTask, tw) 100% L2-resident
-            // and X_strip(icBlock, jBlock+maxSpan) <= 24 KB L1D-resident across all output panels.
+            // and X_strip(icBlock, execJBlock+maxSpan) L1D-resident across all output panels.
             float* inTile = nullptr;
             if (!zeroCopyDirectIn) {
               const size_t inNeed = static_cast<size_t>(icBlock) * static_cast<size_t>(tileStride);
@@ -4883,8 +4915,8 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
               }
               const size_t wIcOff = static_cast<size_t>(ic0) * kPanelStep;
 
-              for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
-                const LongType bw = std::min<LongType>(jBlock, tw - j0);
+              for (LongType j0 = 0; j0 < tw; j0 += execJBlock) {
+                const LongType bw = std::min<LongType>(execJBlock, tw - j0);
                 const float* inPtr = nullptr;
                 LongType inRowStride = tileStride;
                 if (!zeroCopyDirectIn) {
