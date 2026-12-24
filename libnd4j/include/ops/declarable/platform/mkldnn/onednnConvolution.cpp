@@ -2434,14 +2434,30 @@ static void conv1dPackedASgemmNeon_(LongType M, LongType N, LongType K, const fl
 // Wave 101: Zero-B-packing direct ARM64 NEON 4x16 multi-tap conv1d microkernel.
 // Keeps 16 NEON accumulators (4 oC x 16 oW) + 4 B regs + 1 A reg = 21/32 V-regs (zero spills,
 // 5 loads per 16 FMAs = 3.2 FMAs/load via vfmaq_laneq_f32), eliminating kW-fold im2col/B-packing on Pi 4B.
-template <int StaticKW>
+template <int StaticKW, bool Accum>
 static void conv1dDirect4x16Neon_(const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride,
-                                  LongType iC, LongType kW, LongType dW, float* __restrict c4, LongType tw,
+                                  LongType iC, LongType kW, LongType dW, float* __restrict c4, LongType cStride,
                                   LongType j) {
-  float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f), c02 = vdupq_n_f32(0.0f), c03 = vdupq_n_f32(0.0f);
-  float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f), c12 = vdupq_n_f32(0.0f), c13 = vdupq_n_f32(0.0f);
-  float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f), c22 = vdupq_n_f32(0.0f), c23 = vdupq_n_f32(0.0f);
-  float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f), c32 = vdupq_n_f32(0.0f), c33 = vdupq_n_f32(0.0f);
+  float* r0 = c4 + 0 * cStride + j;
+  float* r1 = c4 + 1 * cStride + j;
+  float* r2 = c4 + 2 * cStride + j;
+  float* r3 = c4 + 3 * cStride + j;
+  float32x4_t c00 = Accum ? vld1q_f32(r0) : vdupq_n_f32(0.0f);
+  float32x4_t c01 = Accum ? vld1q_f32(r0 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c02 = Accum ? vld1q_f32(r0 + 8) : vdupq_n_f32(0.0f);
+  float32x4_t c03 = Accum ? vld1q_f32(r0 + 12) : vdupq_n_f32(0.0f);
+  float32x4_t c10 = Accum ? vld1q_f32(r1) : vdupq_n_f32(0.0f);
+  float32x4_t c11 = Accum ? vld1q_f32(r1 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c12 = Accum ? vld1q_f32(r1 + 8) : vdupq_n_f32(0.0f);
+  float32x4_t c13 = Accum ? vld1q_f32(r1 + 12) : vdupq_n_f32(0.0f);
+  float32x4_t c20 = Accum ? vld1q_f32(r2) : vdupq_n_f32(0.0f);
+  float32x4_t c21 = Accum ? vld1q_f32(r2 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c22 = Accum ? vld1q_f32(r2 + 8) : vdupq_n_f32(0.0f);
+  float32x4_t c23 = Accum ? vld1q_f32(r2 + 12) : vdupq_n_f32(0.0f);
+  float32x4_t c30 = Accum ? vld1q_f32(r3) : vdupq_n_f32(0.0f);
+  float32x4_t c31 = Accum ? vld1q_f32(r3 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c32 = Accum ? vld1q_f32(r3 + 8) : vdupq_n_f32(0.0f);
+  float32x4_t c33 = Accum ? vld1q_f32(r3 + 12) : vdupq_n_f32(0.0f);
   const LongType kCount = (StaticKW > 0) ? StaticKW : kW;
   const float* wp = wPanel;
   const float* inRow = inAtJ;
@@ -2474,23 +2490,28 @@ static void conv1dDirect4x16Neon_(const float* __restrict wPanel, const float* _
     }
     inRow += inStride;
   }
-  float* r0 = c4 + 0 * tw + j;
-  float* r1 = c4 + 1 * tw + j;
-  float* r2 = c4 + 2 * tw + j;
-  float* r3 = c4 + 3 * tw + j;
   vst1q_f32(r0, c00); vst1q_f32(r0 + 4, c01); vst1q_f32(r0 + 8, c02); vst1q_f32(r0 + 12, c03);
   vst1q_f32(r1, c10); vst1q_f32(r1 + 4, c11); vst1q_f32(r1 + 8, c12); vst1q_f32(r1 + 12, c13);
   vst1q_f32(r2, c20); vst1q_f32(r2 + 4, c21); vst1q_f32(r2 + 8, c22); vst1q_f32(r2 + 12, c23);
   vst1q_f32(r3, c30); vst1q_f32(r3 + 4, c31); vst1q_f32(r3 + 8, c32); vst1q_f32(r3 + 12, c33);
 }
 
+template <bool Accum>
 static void conv1dDirect4x8Neon_(const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride,
-                                 LongType iC, LongType kW, LongType dW, float* __restrict c4, LongType tw,
+                                 LongType iC, LongType kW, LongType dW, float* __restrict c4, LongType cStride,
                                  LongType j) {
-  float32x4_t c00 = vdupq_n_f32(0.0f), c01 = vdupq_n_f32(0.0f);
-  float32x4_t c10 = vdupq_n_f32(0.0f), c11 = vdupq_n_f32(0.0f);
-  float32x4_t c20 = vdupq_n_f32(0.0f), c21 = vdupq_n_f32(0.0f);
-  float32x4_t c30 = vdupq_n_f32(0.0f), c31 = vdupq_n_f32(0.0f);
+  float* r0 = c4 + 0 * cStride + j;
+  float* r1 = c4 + 1 * cStride + j;
+  float* r2 = c4 + 2 * cStride + j;
+  float* r3 = c4 + 3 * cStride + j;
+  float32x4_t c00 = Accum ? vld1q_f32(r0) : vdupq_n_f32(0.0f);
+  float32x4_t c01 = Accum ? vld1q_f32(r0 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c10 = Accum ? vld1q_f32(r1) : vdupq_n_f32(0.0f);
+  float32x4_t c11 = Accum ? vld1q_f32(r1 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c20 = Accum ? vld1q_f32(r2) : vdupq_n_f32(0.0f);
+  float32x4_t c21 = Accum ? vld1q_f32(r2 + 4) : vdupq_n_f32(0.0f);
+  float32x4_t c30 = Accum ? vld1q_f32(r3) : vdupq_n_f32(0.0f);
+  float32x4_t c31 = Accum ? vld1q_f32(r3 + 4) : vdupq_n_f32(0.0f);
   const float* wp = wPanel;
   const float* inRow = inAtJ;
   for (LongType ic = 0; ic < iC; ++ic) {
@@ -2508,16 +2529,24 @@ static void conv1dDirect4x8Neon_(const float* __restrict wPanel, const float* __
     }
     inRow += inStride;
   }
-  vst1q_f32(c4 + 0 * tw + j, c00); vst1q_f32(c4 + 0 * tw + j + 4, c01);
-  vst1q_f32(c4 + 1 * tw + j, c10); vst1q_f32(c4 + 1 * tw + j + 4, c11);
-  vst1q_f32(c4 + 2 * tw + j, c20); vst1q_f32(c4 + 2 * tw + j + 4, c21);
-  vst1q_f32(c4 + 3 * tw + j, c30); vst1q_f32(c4 + 3 * tw + j + 4, c31);
+  vst1q_f32(r0, c00); vst1q_f32(r0 + 4, c01);
+  vst1q_f32(r1, c10); vst1q_f32(r1 + 4, c11);
+  vst1q_f32(r2, c20); vst1q_f32(r2 + 4, c21);
+  vst1q_f32(r3, c30); vst1q_f32(r3 + 4, c31);
 }
 
+template <bool Accum>
 static void conv1dDirect4x4Neon_(const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride,
-                                 LongType iC, LongType kW, LongType dW, float* __restrict c4, LongType tw,
+                                 LongType iC, LongType kW, LongType dW, float* __restrict c4, LongType cStride,
                                  LongType j) {
-  float32x4_t c0 = vdupq_n_f32(0.0f), c1 = vdupq_n_f32(0.0f), c2 = vdupq_n_f32(0.0f), c3 = vdupq_n_f32(0.0f);
+  float* r0 = c4 + 0 * cStride + j;
+  float* r1 = c4 + 1 * cStride + j;
+  float* r2 = c4 + 2 * cStride + j;
+  float* r3 = c4 + 3 * cStride + j;
+  float32x4_t c0 = Accum ? vld1q_f32(r0) : vdupq_n_f32(0.0f);
+  float32x4_t c1 = Accum ? vld1q_f32(r1) : vdupq_n_f32(0.0f);
+  float32x4_t c2 = Accum ? vld1q_f32(r2) : vdupq_n_f32(0.0f);
+  float32x4_t c3 = Accum ? vld1q_f32(r3) : vdupq_n_f32(0.0f);
   const float* wp = wPanel;
   const float* inRow = inAtJ;
   for (LongType ic = 0; ic < iC; ++ic) {
@@ -2534,33 +2563,56 @@ static void conv1dDirect4x4Neon_(const float* __restrict wPanel, const float* __
     }
     inRow += inStride;
   }
-  vst1q_f32(c4 + 0 * tw + j, c0);
-  vst1q_f32(c4 + 1 * tw + j, c1);
-  vst1q_f32(c4 + 2 * tw + j, c2);
-  vst1q_f32(c4 + 3 * tw + j, c3);
+  vst1q_f32(r0, c0);
+  vst1q_f32(r1, c1);
+  vst1q_f32(r2, c2);
+  vst1q_f32(r3, c3);
 }
 
 static void conv1dDirectTile4xNeon_(const float* __restrict wPanel, const float* __restrict inTile, LongType inStride,
-                                    LongType iC, LongType kW, LongType dW, LongType tw, float* __restrict c4) {
+                                    LongType iC, LongType kW, LongType dW, LongType tw, float* __restrict c4,
+                                    LongType cStride, bool accum = false) {
   LongType j = 0;
-  if (kW == 3) {
-    for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<3>(wPanel, inTile + j, inStride, iC, 3, dW, c4, tw, j);
-  } else if (kW == 5) {
-    for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<5>(wPanel, inTile + j, inStride, iC, 5, dW, c4, tw, j);
-  } else if (kW == 7) {
-    for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<7>(wPanel, inTile + j, inStride, iC, 7, dW, c4, tw, j);
-  } else if (kW == 11) {
-    for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<11>(wPanel, inTile + j, inStride, iC, 11, dW, c4, tw, j);
+  if (!accum) {
+    if (kW == 3) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<3, false>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
+    } else if (kW == 5) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<5, false>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
+    } else if (kW == 7) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<7, false>(wPanel, inTile + j, inStride, iC, 7, dW, c4, cStride, j);
+    } else if (kW == 11) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<11, false>(wPanel, inTile + j, inStride, iC, 11, dW, c4, cStride, j);
+    } else {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<0, false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+    }
+    if (j + 8 <= tw) {
+      conv1dDirect4x8Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 8;
+    }
+    if (j + 4 <= tw) {
+      conv1dDirect4x4Neon_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 4;
+    }
   } else {
-    for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<0>(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
-  }
-  if (j + 8 <= tw) {
-    conv1dDirect4x8Neon_(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
-    j += 8;
-  }
-  if (j + 4 <= tw) {
-    conv1dDirect4x4Neon_(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
-    j += 4;
+    if (kW == 3) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<3, true>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
+    } else if (kW == 5) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<5, true>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
+    } else if (kW == 7) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<7, true>(wPanel, inTile + j, inStride, iC, 7, dW, c4, cStride, j);
+    } else if (kW == 11) {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<11, true>(wPanel, inTile + j, inStride, iC, 11, dW, c4, cStride, j);
+    } else {
+      for (; j + 16 <= tw; j += 16) conv1dDirect4x16Neon_<0, true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+    }
+    if (j + 8 <= tw) {
+      conv1dDirect4x8Neon_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 8;
+    }
+    if (j + 4 <= tw) {
+      conv1dDirect4x4Neon_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 4;
+    }
   }
   for (; j < tw; ++j) {
     float32x4_t acc = vdupq_n_f32(0.0f);
@@ -2577,27 +2629,46 @@ static void conv1dDirectTile4xNeon_(const float* __restrict wPanel, const float*
     }
     alignas(16) float tmp[4];
     vst1q_f32(tmp, acc);
-    c4[0 * tw + j] = tmp[0];
-    c4[1 * tw + j] = tmp[1];
-    c4[2 * tw + j] = tmp[2];
-    c4[3 * tw + j] = tmp[3];
+    if (accum) {
+      c4[0 * cStride + j] += tmp[0];
+      c4[1 * cStride + j] += tmp[1];
+      c4[2 * cStride + j] += tmp[2];
+      c4[3 * cStride + j] += tmp[3];
+    } else {
+      c4[0 * cStride + j] = tmp[0];
+      c4[1 * cStride + j] = tmp[1];
+      c4[2 * cStride + j] = tmp[2];
+      c4[3 * cStride + j] = tmp[3];
+    }
   }
 }
 #endif
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
-// Wave 95: Zero-B-packing direct AVX2+FMA 4x24 multi-tap conv1d microkernel.
+// Wave 95 + Wave 123: Zero-B-packing direct AVX2+FMA 4x24 multi-tap conv1d microkernel.
 // Keeps 12 YMM accumulators (4 output channels x 24 output width positions) resident in registers
 // across ALL iC * kW taps (12 acc + 3 B + 1 A = 16 YMM, zero spills, 7 loads per 12 FMAs),
 // eliminating kW-fold B-packing and kW-fold cPanel read-modify-writes in Path 2/3 wide conv1d.
-template <int StaticKW>
+template <int StaticKW, bool Accum>
 static __attribute__((target("avx2,fma"))) void conv1dDirect4x24Avx2Fma_(
     const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
-    LongType dW, float* __restrict c4, LongType tw, LongType j) {
-  __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps(), c02 = _mm256_setzero_ps();
-  __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps(), c12 = _mm256_setzero_ps();
-  __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps(), c22 = _mm256_setzero_ps();
-  __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps(), c32 = _mm256_setzero_ps();
+    LongType dW, float* __restrict c4, LongType cStride, LongType j) {
+  float* r0 = c4 + 0 * cStride + j;
+  float* r1 = c4 + 1 * cStride + j;
+  float* r2 = c4 + 2 * cStride + j;
+  float* r3 = c4 + 3 * cStride + j;
+  __m256 c00 = Accum ? _mm256_loadu_ps(r0) : _mm256_setzero_ps();
+  __m256 c01 = Accum ? _mm256_loadu_ps(r0 + 8) : _mm256_setzero_ps();
+  __m256 c02 = Accum ? _mm256_loadu_ps(r0 + 16) : _mm256_setzero_ps();
+  __m256 c10 = Accum ? _mm256_loadu_ps(r1) : _mm256_setzero_ps();
+  __m256 c11 = Accum ? _mm256_loadu_ps(r1 + 8) : _mm256_setzero_ps();
+  __m256 c12 = Accum ? _mm256_loadu_ps(r1 + 16) : _mm256_setzero_ps();
+  __m256 c20 = Accum ? _mm256_loadu_ps(r2) : _mm256_setzero_ps();
+  __m256 c21 = Accum ? _mm256_loadu_ps(r2 + 8) : _mm256_setzero_ps();
+  __m256 c22 = Accum ? _mm256_loadu_ps(r2 + 16) : _mm256_setzero_ps();
+  __m256 c30 = Accum ? _mm256_loadu_ps(r3) : _mm256_setzero_ps();
+  __m256 c31 = Accum ? _mm256_loadu_ps(r3 + 8) : _mm256_setzero_ps();
+  __m256 c32 = Accum ? _mm256_loadu_ps(r3 + 16) : _mm256_setzero_ps();
   const LongType kCount = (StaticKW > 0) ? StaticKW : kW;
   const float* wp = wPanel;
   const float* inRow = inAtJ;
@@ -2628,10 +2699,6 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x24Avx2Fma_(
     }
     inRow += inStride;
   }
-  float* r0 = c4 + 0 * tw + j;
-  float* r1 = c4 + 1 * tw + j;
-  float* r2 = c4 + 2 * tw + j;
-  float* r3 = c4 + 3 * tw + j;
   _mm256_storeu_ps(r0, c00);
   _mm256_storeu_ps(r0 + 8, c01);
   _mm256_storeu_ps(r0 + 16, c02);
@@ -2646,13 +2713,22 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x24Avx2Fma_(
   _mm256_storeu_ps(r3 + 16, c32);
 }
 
+template <bool Accum>
 static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2Fma_(
     const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
-    LongType dW, float* __restrict c4, LongType tw, LongType j) {
-  __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
-  __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
-  __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
-  __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+    LongType dW, float* __restrict c4, LongType cStride, LongType j) {
+  float* r0 = c4 + 0 * cStride + j;
+  float* r1 = c4 + 1 * cStride + j;
+  float* r2 = c4 + 2 * cStride + j;
+  float* r3 = c4 + 3 * cStride + j;
+  __m256 c00 = Accum ? _mm256_loadu_ps(r0) : _mm256_setzero_ps();
+  __m256 c01 = Accum ? _mm256_loadu_ps(r0 + 8) : _mm256_setzero_ps();
+  __m256 c10 = Accum ? _mm256_loadu_ps(r1) : _mm256_setzero_ps();
+  __m256 c11 = Accum ? _mm256_loadu_ps(r1 + 8) : _mm256_setzero_ps();
+  __m256 c20 = Accum ? _mm256_loadu_ps(r2) : _mm256_setzero_ps();
+  __m256 c21 = Accum ? _mm256_loadu_ps(r2 + 8) : _mm256_setzero_ps();
+  __m256 c30 = Accum ? _mm256_loadu_ps(r3) : _mm256_setzero_ps();
+  __m256 c31 = Accum ? _mm256_loadu_ps(r3 + 8) : _mm256_setzero_ps();
   const float* wp = wPanel;
   const float* inRow = inAtJ;
   for (LongType ic = 0; ic < iC; ++ic) {
@@ -2677,20 +2753,28 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x16Avx2Fma_(
     }
     inRow += inStride;
   }
-  _mm256_storeu_ps(c4 + 0 * tw + j, c00);
-  _mm256_storeu_ps(c4 + 0 * tw + j + 8, c01);
-  _mm256_storeu_ps(c4 + 1 * tw + j, c10);
-  _mm256_storeu_ps(c4 + 1 * tw + j + 8, c11);
-  _mm256_storeu_ps(c4 + 2 * tw + j, c20);
-  _mm256_storeu_ps(c4 + 2 * tw + j + 8, c21);
-  _mm256_storeu_ps(c4 + 3 * tw + j, c30);
-  _mm256_storeu_ps(c4 + 3 * tw + j + 8, c31);
+  _mm256_storeu_ps(r0, c00);
+  _mm256_storeu_ps(r0 + 8, c01);
+  _mm256_storeu_ps(r1, c10);
+  _mm256_storeu_ps(r1 + 8, c11);
+  _mm256_storeu_ps(r2, c20);
+  _mm256_storeu_ps(r2 + 8, c21);
+  _mm256_storeu_ps(r3, c30);
+  _mm256_storeu_ps(r3 + 8, c31);
 }
 
+template <bool Accum>
 static __attribute__((target("avx2,fma"))) void conv1dDirect4x8Avx2Fma_(
     const float* __restrict wPanel, const float* __restrict inAtJ, LongType inStride, LongType iC, LongType kW,
-    LongType dW, float* __restrict c4, LongType tw, LongType j) {
-  __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+    LongType dW, float* __restrict c4, LongType cStride, LongType j) {
+  float* r0 = c4 + 0 * cStride + j;
+  float* r1 = c4 + 1 * cStride + j;
+  float* r2 = c4 + 2 * cStride + j;
+  float* r3 = c4 + 3 * cStride + j;
+  __m256 c0 = Accum ? _mm256_loadu_ps(r0) : _mm256_setzero_ps();
+  __m256 c1 = Accum ? _mm256_loadu_ps(r1) : _mm256_setzero_ps();
+  __m256 c2 = Accum ? _mm256_loadu_ps(r2) : _mm256_setzero_ps();
+  __m256 c3 = Accum ? _mm256_loadu_ps(r3) : _mm256_setzero_ps();
   const float* wp = wPanel;
   const float* inRow = inAtJ;
   for (LongType ic = 0; ic < iC; ++ic) {
@@ -2706,34 +2790,56 @@ static __attribute__((target("avx2,fma"))) void conv1dDirect4x8Avx2Fma_(
     }
     inRow += inStride;
   }
-  _mm256_storeu_ps(c4 + 0 * tw + j, c0);
-  _mm256_storeu_ps(c4 + 1 * tw + j, c1);
-  _mm256_storeu_ps(c4 + 2 * tw + j, c2);
-  _mm256_storeu_ps(c4 + 3 * tw + j, c3);
+  _mm256_storeu_ps(r0, c0);
+  _mm256_storeu_ps(r1, c1);
+  _mm256_storeu_ps(r2, c2);
+  _mm256_storeu_ps(r3, c3);
 }
 
 static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
     const float* __restrict wPanel, const float* __restrict inTile, LongType inStride, LongType iC, LongType kW,
-    LongType dW, LongType tw, float* __restrict c4) {
+    LongType dW, LongType tw, float* __restrict c4, LongType cStride, bool accum = false) {
   LongType j = 0;
-  if (kW == 3) {
-    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<3>(wPanel, inTile + j, inStride, iC, 3, dW, c4, tw, j);
-  } else if (kW == 5) {
-    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<5>(wPanel, inTile + j, inStride, iC, 5, dW, c4, tw, j);
-  } else if (kW == 7) {
-    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<7>(wPanel, inTile + j, inStride, iC, 7, dW, c4, tw, j);
-  } else if (kW == 11) {
-    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<11>(wPanel, inTile + j, inStride, iC, 11, dW, c4, tw, j);
+  if (!accum) {
+    if (kW == 3) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<3, false>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
+    } else if (kW == 5) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<5, false>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
+    } else if (kW == 7) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<7, false>(wPanel, inTile + j, inStride, iC, 7, dW, c4, cStride, j);
+    } else if (kW == 11) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<11, false>(wPanel, inTile + j, inStride, iC, 11, dW, c4, cStride, j);
+    } else {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<0, false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+    }
+    if (j + 16 <= tw) {
+      conv1dDirect4x16Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 16;
+    }
+    if (j + 8 <= tw) {
+      conv1dDirect4x8Avx2Fma_<false>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 8;
+    }
   } else {
-    for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<0>(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
-  }
-  if (j + 16 <= tw) {
-    conv1dDirect4x16Avx2Fma_(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
-    j += 16;
-  }
-  if (j + 8 <= tw) {
-    conv1dDirect4x8Avx2Fma_(wPanel, inTile + j, inStride, iC, kW, dW, c4, tw, j);
-    j += 8;
+    if (kW == 3) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<3, true>(wPanel, inTile + j, inStride, iC, 3, dW, c4, cStride, j);
+    } else if (kW == 5) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<5, true>(wPanel, inTile + j, inStride, iC, 5, dW, c4, cStride, j);
+    } else if (kW == 7) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<7, true>(wPanel, inTile + j, inStride, iC, 7, dW, c4, cStride, j);
+    } else if (kW == 11) {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<11, true>(wPanel, inTile + j, inStride, iC, 11, dW, c4, cStride, j);
+    } else {
+      for (; j + 24 <= tw; j += 24) conv1dDirect4x24Avx2Fma_<0, true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+    }
+    if (j + 16 <= tw) {
+      conv1dDirect4x16Avx2Fma_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 16;
+    }
+    if (j + 8 <= tw) {
+      conv1dDirect4x8Avx2Fma_<true>(wPanel, inTile + j, inStride, iC, kW, dW, c4, cStride, j);
+      j += 8;
+    }
   }
   for (; j < tw; ++j) {
     __m128 acc = _mm_setzero_ps();
@@ -2750,10 +2856,17 @@ static __attribute__((target("avx2,fma"))) void conv1dDirectTile4xAvx2Fma_(
     }
     alignas(16) float tmp[4];
     _mm_store_ps(tmp, acc);
-    c4[0 * tw + j] = tmp[0];
-    c4[1 * tw + j] = tmp[1];
-    c4[2 * tw + j] = tmp[2];
-    c4[3 * tw + j] = tmp[3];
+    if (accum) {
+      c4[0 * cStride + j] += tmp[0];
+      c4[1 * cStride + j] += tmp[1];
+      c4[2 * cStride + j] += tmp[2];
+      c4[3 * cStride + j] += tmp[3];
+    } else {
+      c4[0 * cStride + j] = tmp[0];
+      c4[1 * cStride + j] = tmp[1];
+      c4[2 * cStride + j] = tmp[2];
+      c4[3 * cStride + j] = tmp[3];
+    }
   }
 }
 #endif
@@ -3910,14 +4023,19 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     return true;
   }
 
-  // Path 2A (Wave 95 + Wave 101): Zero-B-packing direct AVX2+FMA 4x24 / ARM64 NEON 4x16 multi-tap conv1d
-  // on small-channel wide stride-1 shapes (iC <= 64, oC <= 64, oW >= 2048: Piper [1,64,14592/28672] &
-  // [1,32,58368/114688] k=3/5/7). W[panel] (3.5-7 KB) + X_strip (12-24 KB) fit inside 32 KB L1D,
-  // eliminating kW-fold im2col + B-packing + 4K-aliasing on power-of-2 iW (-15% to -32% per op).
-  // Larger-channel shapes (iC >= 128: Kokoro [1,256,1260], [1,128,7561]) exceed 32 KB L1D and stay
-  // on L1D-blocked Path 3 SGEMM.
+  // Path 2A (Wave 95 + Wave 101 + Wave 123): Zero-B-packing direct AVX2+FMA 4x24 / ARM64 NEON 4x16
+  // multi-tap conv1d on wide stride-1 shapes:
+  // - Small-channel (iC <= 64, oC <= 64, oW >= 2048: Piper [1,64,14592/28672] & [1,32,58368/114688] k=3/5/7):
+  //   1-pass L1D-resident (fits on both desktop CPUs and Pi 4B's 1 MB shared L2).
+  // - Medium-channel on desktop/server CPUs with LLC > 2 MB (iC <= 256, oC <= 256, oW >= 1024:
+  //   Kokoro [1,128,7561] k=3/7/11, Kokoro [1,256,1260] k=3/7/11, Piper [1,128,3576] k=5/7):
+  //   L1D/L2-blocked icBlock tiling eliminates kW-fold SGEMM A-packing, B-packing, and cPanel RMW.
 #if defined(__aarch64__) || ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)))
-  if (iC <= 64 && oC <= 64 && oW >= 2048 && kW >= 3 && kW <= 15 && oC >= 16 && iC >= 16 &&
+  const size_t llcBytesDirect = sd::detail::cpuLastLevelCacheBytes();
+  const bool directSmallShape = (iC <= 64 && oC <= 64 && oW >= 2048);
+  const bool directMediumShape =
+      (llcBytesDirect > 2ULL * 1024ULL * 1024ULL) && (iC <= 256 && oC <= 256 && oW >= 1024);
+  if ((directSmallShape || directMediumShape) && kW >= 3 && kW <= 15 && oC >= 16 && iC >= 16 &&
 #if !defined(__aarch64__)
       oneDnnConvCpuHasAvx2Fma() &&
 #endif
@@ -3927,11 +4045,14 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     const LongType nPanels = (oC + kConv1dDirect4MR - 1) / kConv1dDirect4MR;
     const size_t panelElems =
         static_cast<size_t>(iC) * static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR);
-    const size_t llcBytes = sd::detail::cpuLastLevelCacheBytes();
+    const size_t llcBytes = llcBytesDirect;
     int nOcTiles = 1;
     int nWTiles = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oW / 64))));
     if (llcBytes > 2ULL * 1024ULL * 1024ULL && maxThreads >= 4 && nPanels >= 8) {
-      const int maxOcTiles = std::min(maxThreads, static_cast<int>(nPanels / 4));
+      const bool preferOcL2Split = (oC >= 128);
+      const int maxOcTiles = preferOcL2Split
+                                 ? std::min(maxThreads, static_cast<int>(oC / 64))
+                                 : std::min(maxThreads, static_cast<int>(nPanels / 4));
       int bestOc = 1;
       int bestW = nWTiles;
       int bestScore = -1;
@@ -3942,10 +4063,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         if (wt < 1) continue;
         const int tot = oct * wt;
         const bool evenPanels = (nPanels % oct == 0);
-        // Wave 103 CPU: Path 2A copies inTile per (ocTile, wTile) task, so prefer LOWER oct (1x16 on
-        // Piper [1,32,113152] & [1,64,28288]) to eliminate 2x-4x redundant inTile memcpy & DRAM reads
-        // and maximize panel reuse per copied inTile while still saturating all physical cores.
-        const int score = tot * 1024 + (evenPanels ? 256 : 0) + (maxOcTiles - oct);
+        // For oC <= 64 (Piper [1,32,*] & [1,64,*]): prefer LOWER oct (1x16) to minimize redundant inTile copies.
+        // For oC >= 128 (Kokoro [1,128,7561] & [1,256,1260], Piper [1,128,3576]): prefer HIGHER oct up to oC/64
+        // (2x8 for oC=128, 4x4 for oC=256 -> ocPerTask=64) so per-worker weights fit inside private 512 KB L2.
+        const int tieBreak = preferOcL2Split ? oct : (maxOcTiles - oct);
+        const int score = tot * 1024 + (evenPanels ? 256 : 0) + tieBreak;
         if (score > bestScore) {
           bestScore = score;
           bestOc = oct;
@@ -3957,31 +4079,72 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     }
     const int totalTasks = nOcTiles * nWTiles;
     const LongType maxSpan = (kW - 1) * dW;
+    const LongType maxPanelsPerTask = (nPanels + nOcTiles - 1) / nOcTiles;
+    const LongType ocPerTask = maxPanelsPerTask * kConv1dDirect4MR;
     constexpr LongType kMaxSubW = 384;
-    const size_t targetInBytes =
-        (llcBytes <= 2ULL * 1024ULL * 1024ULL)
-            ? std::max<size_t>(32ULL * 1024ULL, (llcBytes / 4u) / static_cast<size_t>(std::max(1, totalTasks)))
-            : (192ULL * 1024ULL);
-    const LongType targetFloats = static_cast<LongType>(targetInBytes / sizeof(float));
-    LongType rawSubW = (targetFloats / std::max<LongType>(1, iC)) - maxSpan;
 #if defined(__aarch64__)
     constexpr LongType kMaxJBlock = 32;  // 2x16 NEON
     const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kMaxJBlock + maxSpan) * sizeof(float) +
                              panelElems * sizeof(float) > 28ULL * 1024ULL)
                                 ? 16
                                 : 32;
-    rawSubW = (rawSubW / jBlock) * jBlock;
-    const LongType capSubW = (llcBytes <= 2ULL * 1024ULL * 1024ULL) ? 192 : kMaxSubW;
-    const LongType subW = std::max<LongType>(jBlock * 2, std::min<LongType>(capSubW, rawSubW));
 #else
     constexpr LongType kMaxJBlock = 48;  // 2x24 AVX2
     const LongType jBlock = (static_cast<size_t>(iC) * static_cast<size_t>(kMaxJBlock + maxSpan) * sizeof(float) +
                              panelElems * sizeof(float) > 28ULL * 1024ULL)
                                 ? 24
                                 : 48;
-    rawSubW = (rawSubW / jBlock) * jBlock;
-    const LongType subW = std::max<LongType>(jBlock * 2, std::min<LongType>(kMaxSubW, rawSubW));
 #endif
+    LongType icBlock = iC;
+    if (iC > 64) {
+      const size_t xRowBytes = static_cast<size_t>(jBlock + maxSpan) * sizeof(float);
+      const size_t wPerIcBytes = static_cast<size_t>(ocPerTask) * static_cast<size_t>(kW) * sizeof(float);
+      const size_t fullXBytes = static_cast<size_t>(iC) * xRowBytes;
+      const size_t fullWBytes = static_cast<size_t>(iC) * wPerIcBytes;
+      // Keep 1-pass (zero cSub buffer) when X_strip <= 24 KB (L1D) and worker weights <= 360 KB (private L2).
+      if (fullXBytes > 24ULL * 1024ULL || fullWBytes > 360ULL * 1024ULL) {
+        const LongType maxIcL1 = static_cast<LongType>((24ULL * 1024ULL) / std::max<size_t>(1u, xRowBytes));
+        const LongType maxIcL2 = static_cast<LongType>((288ULL * 1024ULL) / std::max<size_t>(1u, wPerIcBytes));
+        LongType lim = std::min<LongType>(iC, std::min<LongType>(maxIcL1, maxIcL2));
+        if (lim >= iC) {
+          icBlock = iC;
+        } else if (lim >= (iC + 1) / 2) {
+          icBlock = (iC + 1) / 2;
+        } else {
+          icBlock = std::max<LongType>(32, (lim / 32) * 32);
+        }
+      }
+    }
+    const bool multiPassIc = (icBlock < iC);
+    LongType subW = jBlock * 2;
+    if (!multiPassIc) {
+      const size_t targetInBytes =
+          (llcBytes <= 2ULL * 1024ULL * 1024ULL)
+              ? std::max<size_t>(32ULL * 1024ULL, (llcBytes / 4u) / static_cast<size_t>(std::max(1, totalTasks)))
+              : (192ULL * 1024ULL);
+      const LongType targetFloats = static_cast<LongType>(targetInBytes / sizeof(float));
+      LongType rawSubW = (targetFloats / std::max<LongType>(1, iC)) - maxSpan;
+      rawSubW = (rawSubW / jBlock) * jBlock;
+#if defined(__aarch64__)
+      const LongType capSubW = (llcBytes <= 2ULL * 1024ULL * 1024ULL) ? 192 : kMaxSubW;
+#else
+      const LongType capSubW = kMaxSubW;
+#endif
+      subW = std::max<LongType>(jBlock * 2, std::min<LongType>(capSubW, rawSubW));
+    } else {
+      // Reserve private L2 for W_block + inTile(icBlock) + cSub(ocPerTask).
+      const size_t wBlockBytes =
+          static_cast<size_t>(ocPerTask) * static_cast<size_t>(icBlock) * static_cast<size_t>(kW) * sizeof(float);
+      const size_t remL2Bytes = (wBlockBytes < 416ULL * 1024ULL)
+                                    ? std::min<size_t>(192ULL * 1024ULL, 416ULL * 1024ULL - wBlockBytes)
+                                    : (96ULL * 1024ULL);
+      const size_t perColBytes = static_cast<size_t>(icBlock + ocPerTask) * sizeof(float);
+      const size_t spanOverhead = static_cast<size_t>(icBlock) * static_cast<size_t>(maxSpan) * sizeof(float);
+      const size_t availColBytes = (remL2Bytes > spanOverhead) ? (remL2Bytes - spanOverhead) : (remL2Bytes / 2u);
+      LongType rawSubW = static_cast<LongType>(availColBytes / std::max<size_t>(1u, perColBytes));
+      rawSubW = (rawSubW / jBlock) * jBlock;
+      subW = std::max<LongType>(jBlock * 2, std::min<LongType>(kMaxSubW, rawSubW));
+    }
 
     for (LongType b = 0; b < bS; ++b) {
       const float* inBatch = inBase + b * inBatchStride;
@@ -3994,7 +4157,9 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         const LongType wSpan = wEnd - wBegin;
         if (pBegin >= pEnd || wSpan <= 0) return;
         static thread_local std::vector<float> s_inTile;
+        static thread_local std::vector<float> s_cSub;
         alignas(64) float c4[4 * kMaxJBlock];
+        const LongType pCount = pEnd - pBegin;
         const LongType nSub = (wSpan + subW - 1) / subW;
         LongType balSubW = std::max<LongType>(1, (wSpan + nSub - 1) / nSub);
         if (nSub > 1) {
@@ -4006,9 +4171,6 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           const LongType needLen = tw + maxSpan;
           LongType tileStride = (needLen + 15) & ~static_cast<LongType>(15);
           if ((tileStride & 31) == 0) tileStride += 16;  // Guarantee 64B mod 128B (zero 4K/1K/512B aliasing)
-          const size_t inNeed = static_cast<size_t>(iC) * static_cast<size_t>(tileStride);
-          if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
-          float* inTile = s_inTile.data();
 
           const LongType inNeedLo = t0 - pW;
           const LongType inNeedHi = inNeedLo + needLen;
@@ -4021,51 +4183,99 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           const size_t validBytes = static_cast<size_t>(validLen) * sizeof(float);
           const size_t trailBytes = static_cast<size_t>(trailZeros) * sizeof(float);
 
-          if (leadZeros == 0 && trailZeros == 0) {
-            if (applyInputLeakyRelu) {
-              for (LongType ic = 0; ic < iC; ++ic) {
-                applyInputLeakyReluSliceF32(inBatch + ic * iW + validLo, inTile + ic * tileStride, validLen,
-                                            inputLeakyAlpha);
+          auto fillInTile = [&](float* inTileDst, LongType icStart, LongType icLen) {
+            if (leadZeros == 0 && trailZeros == 0) {
+              if (applyInputLeakyRelu) {
+                for (LongType ic = 0; ic < icLen; ++ic) {
+                  applyInputLeakyReluSliceF32(inBatch + (icStart + ic) * iW + validLo, inTileDst + ic * tileStride,
+                                              validLen, inputLeakyAlpha);
+                }
+              } else {
+                for (LongType ic = 0; ic < icLen; ++ic) {
+                  std::memcpy(inTileDst + ic * tileStride, inBatch + (icStart + ic) * iW + validLo, validBytes);
+                }
               }
             } else {
-              for (LongType ic = 0; ic < iC; ++ic) {
-                std::memcpy(inTile + ic * tileStride, inBatch + ic * iW + validLo, validBytes);
+              for (LongType ic = 0; ic < icLen; ++ic) {
+                float* dstRow = inTileDst + ic * tileStride;
+                if (leadBytes > 0) std::memset(dstRow, 0, leadBytes);
+                if (validLen > 0) {
+                  if (applyInputLeakyRelu) {
+                    applyInputLeakyReluSliceF32(inBatch + (icStart + ic) * iW + validLo, dstRow + leadZeros, validLen,
+                                                inputLeakyAlpha);
+                  } else {
+                    std::memcpy(dstRow + leadZeros, inBatch + (icStart + ic) * iW + validLo, validBytes);
+                  }
+                }
+                if (trailBytes > 0) std::memset(dstRow + leadZeros + validLen, 0, trailBytes);
+              }
+            }
+          };
+
+          if (!multiPassIc) {
+            const size_t inNeed = static_cast<size_t>(iC) * static_cast<size_t>(tileStride);
+            if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
+            float* inTile = s_inTile.data();
+            fillInTile(inTile, 0, iC);
+
+            // Wave 103 + Wave 106 CPU: j-outer, p-inner blocking with L1D-aware jBlock keeps
+            // inTile[:, j0..j0+jBlock+maxSpan] 100% L1D-resident across all 8-16 output panels
+            // even on high-dilation k=7,d=12 (maxSpan=72) while wPanel streams from L2.
+            for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
+              const LongType bw = std::min<LongType>(jBlock, tw - j0);
+              for (LongType p = pBegin; p < pEnd; ++p) {
+                const LongType ocBase = p * kConv1dDirect4MR;
+                const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
+#if defined(__aarch64__)
+                conv1dDirectTile4xNeon_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC,
+                                        kW, dW, bw, c4, bw, false);
+#else
+                conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC,
+                                           kW, dW, bw, c4, bw, false);
+#endif
+                conv1dEpilogueTileDispatchF32_(c4, bw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0 + j0, bw,
+                                               applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2,
+                                               resBatch3);
               }
             }
           } else {
-            for (LongType ic = 0; ic < iC; ++ic) {
-              float* dstRow = inTile + ic * tileStride;
-              if (leadBytes > 0) std::memset(dstRow, 0, leadBytes);
-              if (validLen > 0) {
-                if (applyInputLeakyRelu) {
-                  applyInputLeakyReluSliceF32(inBatch + ic * iW + validLo, dstRow + leadZeros, validLen,
-                                              inputLeakyAlpha);
-                } else {
-                  std::memcpy(dstRow + leadZeros, inBatch + ic * iW + validLo, validBytes);
+            // Wave 123 CPU: ic-outer, j-middle, p-inner L1D/L2-blocked direct multi-tap conv1d.
+            // Keeps W_block (<= 224 KB) + inTile(icBlock) + cSub(ocPerTask, tw) 100% L2-resident
+            // and X_strip(icBlock, jBlock+maxSpan) <= 24 KB L1D-resident across all output panels.
+            const size_t inNeed = static_cast<size_t>(icBlock) * static_cast<size_t>(tileStride);
+            if (s_inTile.size() < inNeed) s_inTile.resize(inNeed);
+            float* inTile = s_inTile.data();
+            const size_t cSubNeed = static_cast<size_t>(pCount) * 4u * static_cast<size_t>(tw);
+            if (s_cSub.size() < cSubNeed) s_cSub.resize(cSubNeed);
+            float* cSubBase = s_cSub.data();
+            const size_t kPanelStep = static_cast<size_t>(kW) * static_cast<size_t>(kConv1dDirect4MR);
+
+            for (LongType ic0 = 0; ic0 < iC; ic0 += icBlock) {
+              const LongType icLen = std::min<LongType>(icBlock, iC - ic0);
+              const bool accum = (ic0 > 0);
+              const bool lastIc = (ic0 + icLen >= iC);
+              fillInTile(inTile, ic0, icLen);
+              const size_t wIcOff = static_cast<size_t>(ic0) * kPanelStep;
+
+              for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
+                const LongType bw = std::min<LongType>(jBlock, tw - j0);
+                for (LongType p = pBegin; p < pEnd; ++p) {
+                  float* cPanel = cSubBase + static_cast<size_t>(p - pBegin) * (4u * static_cast<size_t>(tw)) + j0;
+                  const float* wpBlock = wMicroPtr + static_cast<size_t>(p) * panelElems + wIcOff;
+#if defined(__aarch64__)
+                  conv1dDirectTile4xNeon_(wpBlock, inTile + j0, tileStride, icLen, kW, dW, bw, cPanel, tw, accum);
+#else
+                  conv1dDirectTile4xAvx2Fma_(wpBlock, inTile + j0, tileStride, icLen, kW, dW, bw, cPanel, tw, accum);
+#endif
+                  if (lastIc) {
+                    const LongType ocBase = p * kConv1dDirect4MR;
+                    const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
+                    conv1dEpilogueTileDispatchF32_(cPanel, tw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0 + j0,
+                                                   bw, applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal,
+                                                   resBatch2, resBatch3);
+                  }
                 }
               }
-              if (trailBytes > 0) std::memset(dstRow + leadZeros + validLen, 0, trailBytes);
-            }
-          }
-
-          // Wave 103 + Wave 106 CPU: j-outer, p-inner blocking with L1D-aware jBlock keeps
-          // inTile[:, j0..j0+jBlock+maxSpan] 100% L1D-resident across all 8-16 output panels
-          // even on high-dilation k=7,d=12 (maxSpan=72) while wPanel streams from L2.
-          for (LongType j0 = 0; j0 < tw; j0 += jBlock) {
-            const LongType bw = std::min<LongType>(jBlock, tw - j0);
-            for (LongType p = pBegin; p < pEnd; ++p) {
-              const LongType ocBase = p * kConv1dDirect4MR;
-              const LongType ocEndP = std::min<LongType>(oC, ocBase + kConv1dDirect4MR);
-#if defined(__aarch64__)
-              conv1dDirectTile4xNeon_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC, kW,
-                                      dW, bw, c4);
-#else
-              conv1dDirectTile4xAvx2Fma_(wMicroPtr + static_cast<size_t>(p) * panelElems, inTile + j0, tileStride, iC,
-                                         kW, dW, bw, c4);
-#endif
-              conv1dEpilogueTileDispatchF32_(c4, bw, outBatch, biasPtr, resBatch, oW, ocBase, ocEndP, t0 + j0, bw,
-                                             applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2,
-                                             resBatch3);
             }
           }
         }
