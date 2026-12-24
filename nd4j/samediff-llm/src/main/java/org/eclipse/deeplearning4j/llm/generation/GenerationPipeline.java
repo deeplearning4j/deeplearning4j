@@ -1504,6 +1504,7 @@ public class GenerationPipeline implements AutoCloseable {
         this.activeSamplingConfig = chatSampling;
         this.activeChatStopTokenIds = chatStops;
         GenerationResult generated;
+        Consumer<String> effectiveCallback = wrapCallbackForPrefilledBlocks(tokenCallback, outputBlocks);
         try {
             boolean canUseIncrementalSession = embedTokens == null
                     && ModelIOConfig.isInGraphKvCache(decoder)
@@ -1512,11 +1513,11 @@ public class GenerationPipeline implements AutoCloseable {
                     && activeSession.get() == null;
             if (canUseIncrementalSession) {
                 generated = generateIncrementalInSession(
-                        promptTokenIds, maxNewTokens, tokenCallback, isCancelled);
+                        promptTokenIds, maxNewTokens, effectiveCallback, isCancelled);
             } else {
                 generated = generateTokenIds(promptTokenIds, maxNewTokens);
-                if (tokenCallback != null && generated.getText() != null && !generated.getText().isEmpty()) {
-                    tokenCallback.accept(generated.getText());
+                if (effectiveCallback != null && generated.getText() != null && !generated.getText().isEmpty()) {
+                    effectiveCallback.accept(generated.getText());
                 }
             }
         } finally {
@@ -1525,6 +1526,44 @@ public class GenerationPipeline implements AutoCloseable {
             pipelineCancelRequested.set(false);
         }
         return parseEffectiveChatOutput(effective, generated.getText(), outputBlocks, generated);
+    }
+
+    /**
+     * When the chat template's generation prefix already opened an output block (for example Qwen3.6's
+     * prompt-prefilled {@code <think>\n}), the model's generated tokens start inside that block and emit
+     * only the closing delimiter ({@code </think>}). Emit the opening delimiter right before the first
+     * non-empty streamed delta so downstream incremental stream sinks route thinking live instead of
+     * leaking pre-closing text and {@code </think>} into visible answer chunks.
+     */
+    static Consumer<String> wrapCallbackForPrefilledBlocks(
+            Consumer<String> tokenCallback,
+            List<ChatTemplate.OutputBlockDefinition> outputBlocks) {
+        if (tokenCallback == null || outputBlocks == null || outputBlocks.isEmpty()) {
+            return tokenCallback;
+        }
+        StringBuilder prefix = new StringBuilder();
+        for (ChatTemplate.OutputBlockDefinition block : outputBlocks) {
+            if (block != null && block.getOpeningDelimiter() != null && !block.getOpeningDelimiter().isEmpty()) {
+                prefix.append(block.getOpeningDelimiter());
+            }
+        }
+        if (prefix.length() == 0) {
+            return tokenCallback;
+        }
+        String openingPrefix = prefix.toString();
+        boolean[] emitted = {false};
+        return delta -> {
+            if (delta == null || delta.isEmpty()) {
+                return;
+            }
+            if (!emitted[0]) {
+                emitted[0] = true;
+                if (!delta.startsWith(openingPrefix)) {
+                    tokenCallback.accept(openingPrefix);
+                }
+            }
+            tokenCallback.accept(delta);
+        };
     }
 
     private GenerationResult generateIncrementalInSession(

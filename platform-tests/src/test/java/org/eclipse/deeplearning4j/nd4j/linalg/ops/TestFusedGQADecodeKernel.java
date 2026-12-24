@@ -1047,6 +1047,46 @@ public class TestFusedGQADecodeKernel {
     }
 
     @Test
+    @DisplayName("Gemma-4 global layer D=512 GQA decode (32Q/4KV, seqKV=1024, BFLOAT16 MultiQSplit)")
+    public void testGqaDecodeHeadDim512Gemma4MultiQSplitBfloat16() {
+        int batch = 1, numQHeads = 32, numKvHeads = 4, headDim = 512, seqKV = 1024;
+        int qHidden = numQHeads * headDim;
+        int kvHidden = numKvHeads * headDim;
+
+        Random r = new Random(40512L);
+        float[] qData = new float[batch * qHidden];
+        float[] kData = new float[batch * seqKV * kvHidden];
+        float[] vData = new float[batch * seqKV * kvHidden];
+        for (int i = 0; i < qData.length; i++) qData[i] = (float) ((r.nextDouble() - 0.5) * 0.2);
+        for (int i = 0; i < kData.length; i++) kData[i] = (float) ((r.nextDouble() - 0.5) * 0.2);
+        for (int i = 0; i < vData.length; i++) vData[i] = (float) ((r.nextDouble() - 0.5) * 0.5);
+
+        try (INDArray query = Nd4j.create(qData, new long[]{batch, 1, qHidden}).castTo(DataType.BFLOAT16);
+             INDArray key = Nd4j.create(kData, new long[]{batch, seqKV, kvHidden}).castTo(DataType.BFLOAT16);
+             INDArray value = Nd4j.create(vData, new long[]{batch, seqKV, kvHidden}).castTo(DataType.BFLOAT16)) {
+            INDArray[] result = Nd4j.exec(new OnnxMultiHeadAttention(query, key, value, null, null, null,
+                    numQHeads, 0.0, false));
+            INDArray attnOutput = result[0];
+            assertArrayEquals(new long[]{batch, 1, qHidden}, attnOutput.shape());
+
+            INDArray reference = computeReferenceGQA(query.castTo(DataType.FLOAT), key.castTo(DataType.FLOAT),
+                    value.castTo(DataType.FLOAT), null, batch, numQHeads, numKvHeads, headDim, seqKV);
+            float[] refFlat = reference.dup('c').data().asFloat();
+            float[] gotFlat = attnOutput.castTo(DataType.FLOAT).dup('c').data().asFloat();
+            assertEquals(refFlat.length, gotFlat.length);
+            double maxErr = 0.0;
+            for (int i = 0; i < refFlat.length; i++) {
+                assertTrue(Float.isFinite(gotFlat[i]), "Non-finite output at element " + i);
+                double err = Math.abs(refFlat[i] - gotFlat[i]);
+                if (err > maxErr) maxErr = err;
+                assertEquals(refFlat[i], gotFlat[i], 2e-2,
+                        "D=512 MultiQSplit mismatch at element " + i + " (d=" + (i % headDim) + ")");
+            }
+            assertTrue(maxErr < 2e-2, "Unexpected max error on D=512 BF16 MultiQSplit: " + maxErr);
+        }
+    }
+
+    @Test
     @DisplayName("Raw-bit overflow boundary control, GQA decode, HALF, vMagnitude=30000 seqKV=8")
     public void testGqaDecodeOverflowBoundaryHalfControl() {
         runGqaDecodeOverflow(DataType.HALF, 30000.0, 8, "testGqaDecodeOverflowBoundaryHalfControl");

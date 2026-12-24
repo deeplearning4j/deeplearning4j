@@ -7649,16 +7649,20 @@ void fusedGQADecodeImplLauncher(
  }
 
  // Multi-row (and high-G*vCols seqQ=1) GQA-grouped Split-KV fast path (seqQ in [1, 8],
- // headsPerKvHead * seqQ <= 64 [<= 32 for FP64 headDim=256], headDim == valueDim in
- // {64, 128, 256}, seqKV >= 256). Loads each 32-row K/V tile ONCE per (kvHead, split)
- // in native KV dtype and shares it across all (headsPerKvHead * seqQ) queries instead
- // of reading the full KV cache (headsPerKvHead * seqQ) times.
+ // headsPerKvHead * seqQ <= 64 [<= 32 for FP64 headDim=256, <= 16 for headDim=512],
+ // headDim == valueDim in {64, 128, 256, 512}, seqKV >= 256). Loads each 32-row K/V tile
+ // ONCE per (kvHead, split) in native KV dtype and shares it across all (headsPerKvHead * seqQ)
+ // queries instead of reading the full KV cache (headsPerKvHead * seqQ) times.
  const LongType maxMultiQTotalQ =
-     (sizeof(AccT) > sizeof(float) && headDim == 256)
-         ? static_cast<LongType>(GQA_MULTIQ_WARPS * 2)
-         : static_cast<LongType>(GQA_MULTIQ_MAX_TOTAL_Q);
+     (headDim == 512)
+         ? static_cast<LongType>(GQA_MULTIQ_WARPS)
+         : ((sizeof(AccT) > sizeof(float) && headDim == 256)
+                ? static_cast<LongType>(GQA_MULTIQ_WARPS * 2)
+                : static_cast<LongType>(GQA_MULTIQ_MAX_TOTAL_Q));
  if (seqQ >= 1 && seqQ <= 8 && seqKV >= 256 &&
-     headDim == valueDim && (headDim == 64 || headDim == 128 || headDim == 256) &&
+     headDim == valueDim &&
+     (headDim == 64 || headDim == 128 || headDim == 256 ||
+      (headDim == 512 && sizeof(AccT) == sizeof(float))) &&
      headsPerKvHead >= 1 && (headsPerKvHead * seqQ) <= maxMultiQTotalQ &&
      (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
      numQHeads <= 65535 && numKvHeads <= 65535 && batch <= 65535) {
@@ -7695,6 +7699,7 @@ void fusedGQADecodeImplLauncher(
      constexpr bool lowPrecMultiQ = isHalfKVMq || isBf16KVMq || isHalfTMq || isBf16TMq;
      const bool useMultiQMma =
          (sizeof(AccT) == sizeof(float)) && lowPrecMultiQ &&
+         headDim <= 256 &&
          totalQ <= GQA_MMA_BQ &&
          !zluda::isZludaRuntimeAvailable() &&
          gqaDecodeDeviceSmMajor(dev) >= 8;
@@ -7792,7 +7797,7 @@ void fusedGQADecodeImplLauncher(
            } else {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 4, 4>);
            }
-         } else {
+         } else if (headDim == 256) {
            if (totalQ <= GQA_MULTIQ_WARPS) {
              launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 1>);
            } else if (totalQ <= GQA_MULTIQ_WARPS * 2) {
@@ -7804,9 +7809,15 @@ void fusedGQADecodeImplLauncher(
                launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 8, 4>);
              }
            }
+         } else {
+           // headDim == 512 (totalQ <= GQA_MULTIQ_WARPS guaranteed by maxMultiQTotalQ).
+           if constexpr (sizeof(AccT) == sizeof(float)) {
+             launchMultiQ(fusedGQADecodeMultiQSplitKernel<T, KV, B, 16, 1>);
+           }
          }
          }
-         const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
+         const unsigned int combineThreads = valueDim <= 64 ? 64u
+             : (valueDim <= 128 ? 128u : (valueDim <= 256 ? 256u : 512u));
          const dim3 combineGrid(static_cast<unsigned int>(numQHeads),
                                 static_cast<unsigned int>(seqQ),
                                 static_cast<unsigned int>(batch));

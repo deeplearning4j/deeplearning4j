@@ -4,11 +4,15 @@
  */
 package org.eclipse.deeplearning4j.llm.generation;
 
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.junit.jupiter.api.Test;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
+import java.util.function.Consumer;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -110,5 +114,29 @@ class MtpInPlacePrefixReuseTest {
         GenerationPipeline.InPlacePrefixReuse exact = GenerationPipeline.resolveInPlaceChunkedReuse(
                 state, continuing, continuing.length, false, true);
         assertEquals(5, exact.reusePrefixLen);
+    }
+
+    @Test
+    void wrapCallbackForPrefilledBlocksPrependsOpeningDelimiterOnce() {
+        List<ChatTemplate.OutputBlockDefinition> qwenPrefilled = Collections.singletonList(
+                new ChatTemplate.OutputBlockDefinition("think", "<think>", "</think>"));
+
+        List<String> emitted = new ArrayList<>();
+        Consumer<String> wrapped = GenerationPipeline.wrapCallbackForPrefilledBlocks(emitted::add, qwenPrefilled);
+        wrapped.accept("");
+        wrapped.accept("Planning answer...");
+        wrapped.accept("</think>\n\nDONE");
+        assertEquals(List.of("<think>", "Planning answer...", "</think>\n\nDONE"), emitted);
+
+        // Already-prefixed delta does not double-emit <think>.
+        List<String> alreadyPrefixed = new ArrayList<>();
+        Consumer<String> wrappedAlready = GenerationPipeline.wrapCallbackForPrefilledBlocks(alreadyPrefixed::add, qwenPrefilled);
+        wrappedAlready.accept("<think>Already open</think>OK");
+        assertEquals(List.of("<think>Already open</think>OK"), alreadyPrefixed);
+
+        // No prefilled blocks (e.g. Gemma-4 / Muse): pass through unchanged.
+        Consumer<String> raw = s -> {};
+        assertSame(raw, GenerationPipeline.wrapCallbackForPrefilledBlocks(raw, Collections.emptyList()));
+        assertNull(GenerationPipeline.wrapCallbackForPrefilledBlocks(null, qwenPrefilled));
     }
 }
