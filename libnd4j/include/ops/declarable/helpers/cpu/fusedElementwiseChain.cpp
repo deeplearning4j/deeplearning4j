@@ -1667,7 +1667,8 @@ static void fusedChainLinearRangeNeonF32_(
       vst1q_f32(z + i + 4, r1);
     }
     for (; i + 4 <= stop; i += 4) {
-      vst1q_f32(z + i, fusedChainSinCos4F32Neon_<false, true>(vmulq_f32(vld1q_f32(x + i), vAlpha)));
+      const float32x4_t sq = fusedChainSinCos4F32Neon_<false, true>(vmulq_f32(vld1q_f32(x + i), vAlpha));
+      vst1q_f32(z + i, sq);
     }
     for (; i < stop; ++i) {
       const float s = std::sin(x[i] * alpha);
@@ -1742,7 +1743,8 @@ static void fusedChainLinearRangeNeonF32_(
       vst1q_f32(z + i + 4, r1);
     }
     for (; i + 4 <= stop; i += 4) {
-      vst1q_f32(z + i, fusedChainSinCos4F32Neon_<false, true>(vld1q_f32(x + i)));
+      const float32x4_t sq = fusedChainSinCos4F32Neon_<false, true>(vld1q_f32(x + i));
+      vst1q_f32(z + i, sq);
     }
     for (; i < stop; ++i) {
       const float s = std::sin(x[i]);
