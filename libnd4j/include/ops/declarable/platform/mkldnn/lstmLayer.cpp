@@ -58,6 +58,7 @@ namespace sd {
 namespace detail {
 bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 bool tryRunCpuWideSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
+int cpuDecodeSpinPoolMaxThreads();
 int cpuWideSpinPoolMaxThreads();
 }  // namespace detail
 namespace ops {
@@ -990,6 +991,49 @@ static __attribute__((target("avx2,fma"))) void lstmUpdateGatesRangeAvx2_(
     const float* __restrict rcRow, const float* __restrict roRow, float* __restrict cCur, float* __restrict hCur,
     float* __restrict hOutRow, sd::LongType jBegin, sd::LongType jEnd, bool skipRec, bool accumulateOut) {
   sd::LongType j = jBegin;
+  for (; j + 16 <= jEnd; j += 16) {
+    __m256 gi0 = _mm256_loadu_ps(giRow + j);
+    __m256 gi1 = _mm256_loadu_ps(giRow + j + 8);
+    __m256 gf0 = _mm256_loadu_ps(gfRow + j);
+    __m256 gf1 = _mm256_loadu_ps(gfRow + j + 8);
+    __m256 gc0 = _mm256_loadu_ps(gcRow + j);
+    __m256 gc1 = _mm256_loadu_ps(gcRow + j + 8);
+    __m256 go0 = _mm256_loadu_ps(goRow + j);
+    __m256 go1 = _mm256_loadu_ps(goRow + j + 8);
+    if (!skipRec) {
+      gi0 = _mm256_add_ps(gi0, _mm256_loadu_ps(riRow + j));
+      gi1 = _mm256_add_ps(gi1, _mm256_loadu_ps(riRow + j + 8));
+      gf0 = _mm256_add_ps(gf0, _mm256_loadu_ps(rfRow + j));
+      gf1 = _mm256_add_ps(gf1, _mm256_loadu_ps(rfRow + j + 8));
+      gc0 = _mm256_add_ps(gc0, _mm256_loadu_ps(rcRow + j));
+      gc1 = _mm256_add_ps(gc1, _mm256_loadu_ps(rcRow + j + 8));
+      go0 = _mm256_add_ps(go0, _mm256_loadu_ps(roRow + j));
+      go1 = _mm256_add_ps(go1, _mm256_loadu_ps(roRow + j + 8));
+    }
+    const __m256 it0 = lstmAvx2SigmoidF32_(gi0);
+    const __m256 it1 = lstmAvx2SigmoidF32_(gi1);
+    const __m256 ft0 = lstmAvx2SigmoidF32_(gf0);
+    const __m256 ft1 = lstmAvx2SigmoidF32_(gf1);
+    const __m256 ct0 = lstmAvx2TanhF32_(gc0);
+    const __m256 ct1 = lstmAvx2TanhF32_(gc1);
+    const __m256 ot0 = lstmAvx2SigmoidF32_(go0);
+    const __m256 ot1 = lstmAvx2SigmoidF32_(go1);
+    const __m256 cn0 = _mm256_fmadd_ps(it0, ct0, _mm256_mul_ps(ft0, _mm256_loadu_ps(cCur + j)));
+    const __m256 cn1 = _mm256_fmadd_ps(it1, ct1, _mm256_mul_ps(ft1, _mm256_loadu_ps(cCur + j + 8)));
+    const __m256 hn0 = _mm256_mul_ps(ot0, lstmAvx2TanhF32_(cn0));
+    const __m256 hn1 = _mm256_mul_ps(ot1, lstmAvx2TanhF32_(cn1));
+    _mm256_storeu_ps(cCur + j, cn0);
+    _mm256_storeu_ps(cCur + j + 8, cn1);
+    _mm256_storeu_ps(hCur + j, hn0);
+    _mm256_storeu_ps(hCur + j + 8, hn1);
+    if (accumulateOut) {
+      _mm256_storeu_ps(hOutRow + j, _mm256_add_ps(_mm256_loadu_ps(hOutRow + j), hn0));
+      _mm256_storeu_ps(hOutRow + j + 8, _mm256_add_ps(_mm256_loadu_ps(hOutRow + j + 8), hn1));
+    } else {
+      _mm256_storeu_ps(hOutRow + j, hn0);
+      _mm256_storeu_ps(hOutRow + j + 8, hn1);
+    }
+  }
   for (; j + 8 <= jEnd; j += 8) {
     __m256 gi = _mm256_loadu_ps(giRow + j);
     __m256 gf = _mm256_loadu_ps(gfRow + j);
@@ -1382,7 +1426,8 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
     }
   }
 
-  auto runGateUpdateDir = [&](int d, sd::LongType step, bool skipRec) {
+  auto runGateUpdateDirRange = [&](int d, sd::LongType step, bool skipRec, sd::LongType jBegin, sd::LongType jEnd) {
+    if (jBegin >= jEnd) return;
     const bool reverse = (directionMode == 1) || (directionMode >= 2 && d == 1);
     const sd::LongType t = reverse ? (sL - 1 - step) : step;
     const float* gRow = gatesBase + static_cast<size_t>(d) * gatesDirStride + t * fourOut;
@@ -1403,17 +1448,17 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
     const bool accumulateOut = (directionMode == 2 && d == 1);
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
     if (useAvx2Fma) {
-      lstmUpdateGatesRangeAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, 0,
-                                nOut, skipRec, accumulateOut);
+      lstmUpdateGatesRangeAvx2_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, jBegin,
+                                jEnd, skipRec, accumulateOut);
       return;
     }
 #elif defined(__aarch64__)
-    lstmUpdateGatesRangeNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, 0,
-                              nOut, skipRec, accumulateOut);
+    lstmUpdateGatesRangeNeon_(giRow, gfRow, gcRow, goRow, riRow, rfRow, rcRow, roRow, cCur, hCur, hOutRow, jBegin,
+                              jEnd, skipRec, accumulateOut);
     return;
 #endif
     if (skipRec) {
-      for (sd::LongType j = 0; j < nOut; ++j) {
+      for (sd::LongType j = jBegin; j < jEnd; ++j) {
         const float it = 1.0f / (1.0f + std::exp(-giRow[j]));
         const float ft = 1.0f / (1.0f + std::exp(-gfRow[j]));
         const float ctCand = std::tanh(gcRow[j]);
@@ -1426,7 +1471,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
         else hOutRow[j] = hn;
       }
     } else {
-      for (sd::LongType j = 0; j < nOut; ++j) {
+      for (sd::LongType j = jBegin; j < jEnd; ++j) {
         const float it = 1.0f / (1.0f + std::exp(-(giRow[j] + riRow[j])));
         const float ft = 1.0f / (1.0f + std::exp(-(gfRow[j] + rfRow[j])));
         const float ctCand = std::tanh(gcRow[j] + rcRow[j]);
@@ -1438,6 +1483,36 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
         if (accumulateOut) hOutRow[j] += hn;
         else hOutRow[j] = hn;
       }
+    }
+  };
+  auto runGateUpdateDir = [&](int d, sd::LongType step, bool skipRec) {
+    runGateUpdateDirRange(d, step, skipRec, 0, nOut);
+  };
+
+  struct alignas(64) LstmDirBarrier {
+    std::atomic<int> arrived{0};
+    std::atomic<int> epoch{0};
+    inline void wait(int nThreads, int& localEpoch) {
+      if (nThreads <= 1) return;
+      const int next = localEpoch + 1;
+      if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == nThreads) {
+        arrived.store(0, std::memory_order_relaxed);
+        epoch.store(next, std::memory_order_release);
+      } else {
+        uint32_t spins = 0;
+        while (epoch.load(std::memory_order_acquire) != next) {
+          if (++spins >= 65536u && (spins & 1023u) == 0u) {
+            std::this_thread::yield();
+          } else {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+            _mm_pause();
+#elif defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#endif
+          }
+        }
+      }
+      localEpoch = next;
     }
   };
 
@@ -1524,13 +1599,57 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
   };
 
   const sd::LongType recOps = fourOut * nOut;
-  const int decodeCap = std::max(1, std::min(maxThreads, 8));
+  const int poolDecodeMax = std::max(1, sd::detail::cpuDecodeSpinPoolMaxThreads());
+  const int decodeCap = std::max(1, std::min({maxThreads, poolDecodeMax, 8}));
   const int maxColsSplit = usePackedWr ? static_cast<int>(numTiles) : std::max(1, static_cast<int>(fourOut / 32));
   const bool runBiParallel = (dirDim == 2 && (directionMode == 3 || directionMode == 4));
 
+  // Wave 107 CPU: Persistent single-launch spin-wave recurrence with independent per-direction
+  // sense-reversing barriers and parallel per-worker AVX2/NEON gate updates. Eliminates sL-1 outer
+  // spin-pool dispatches, removes cross-direction synchronization stalls, and parallelizes the
+  // 5-transcendental gate update across all workersPerDir cores (up to 8x across both BiLSTM dirs).
+  struct PersistentLstmCtx {
+    const RecWaveCtx* rec;
+    decltype(packWaveFn)* packFn;
+    decltype(recWaveFn)* recFn;
+    decltype(runGateUpdateDirRange)* gateFn;
+    LstmDirBarrier* dirBars;
+    sd::LongType sL;
+    bool hasHI;
+    bool needPackWr;
+  };
+  auto persistentWaveFn = [](int tid, void* raw) {
+    auto* p = static_cast<PersistentLstmCtx*>(raw);
+    const RecWaveCtx* c = p->rec;
+    const int dirLocal = tid / c->workersPerDir;
+    const int d = c->dirOffset + dirLocal;
+    const int lt = tid % c->workersPerDir;
+    const int nW = c->workersPerDir;
+    LstmDirBarrier& bar = p->dirBars[dirLocal];
+    int ep = 0;
+    if (p->needPackWr) {
+      (*p->packFn)(tid, const_cast<RecWaveCtx*>(c));
+      bar.wait(nW, ep);
+    }
+    const sd::LongType nVec8 = (c->nOut + 7) / 8;
+    const sd::LongType v0 = (nVec8 * lt) / nW;
+    const sd::LongType v1 = (nVec8 * (lt + 1)) / nW;
+    const sd::LongType j0 = std::min<sd::LongType>(c->nOut, v0 * 8);
+    const sd::LongType j1 = std::min<sd::LongType>(c->nOut, v1 * 8);
+    for (sd::LongType step = 0; step < p->sL; ++step) {
+      const bool skipRec = (step == 0 && !p->hasHI);
+      if (!skipRec) {
+        (*p->recFn)(tid, const_cast<RecWaveCtx*>(c));
+        bar.wait(nW, ep);
+      }
+      (*p->gateFn)(d, step, skipRec, j0, j1);
+      if (step + 1 < p->sL) {
+        bar.wait(nW, ep);
+      }
+    }
+  };
+
   if (runBiParallel) {
-    // Run forward & backward directions concurrently in one spin-pool wave per step:
-    // halves spin-pool barrier launches and pins each worker to the same Wr slice in L2.
     const int workersPerDir = (recOps >= 32768 && maxColsSplit >= 1 && decodeCap >= 2)
                                   ? std::max(1, std::min({decodeCap / 2, 4, maxColsSplit}))
                                   : 1;
@@ -1543,12 +1662,15 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
                     false
 #endif
     };
-    if (needPackWr) {
-      bool ranPack = false;
-      if (totalWorkers > 1) {
-        ranPack = sd::detail::tryRunCpuDecodeSpinTasks(totalWorkers, packWaveFn, &rctx);
-      }
-      if (!ranPack) {
+    bool ranPersistent = false;
+    if (totalWorkers > 1 && totalWorkers <= decodeCap && sL >= 2) {
+      LstmDirBarrier dirBars[2];
+      PersistentLstmCtx pctx{&rctx, &packWaveFn, &recWaveFn, &runGateUpdateDirRange, dirBars, sL,
+                             hIBase != nullptr, needPackWr};
+      ranPersistent = sd::detail::tryRunCpuDecodeSpinTasks(totalWorkers, persistentWaveFn, &pctx);
+    }
+    if (!ranPersistent) {
+      if (needPackWr) {
         RecWaveCtx sctx = rctx;
         sctx.workersPerDir = 1;
         for (int d = 0; d < 2; ++d) {
@@ -1556,15 +1678,9 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
           packWaveFn(0, &sctx);
         }
       }
-    }
-    for (sd::LongType step = 0; step < sL; ++step) {
-      const bool skipRec = (step == 0 && hIBase == nullptr);
-      if (!skipRec) {
-        bool ranPar = false;
-        if (totalWorkers > 1) {
-          ranPar = sd::detail::tryRunCpuDecodeSpinTasks(totalWorkers, recWaveFn, &rctx);
-        }
-        if (!ranPar) {
+      for (sd::LongType step = 0; step < sL; ++step) {
+        const bool skipRec = (step == 0 && hIBase == nullptr);
+        if (!skipRec) {
           RecWaveCtx sctx = rctx;
           sctx.workersPerDir = 1;
           for (int d = 0; d < 2; ++d) {
@@ -1572,9 +1688,9 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
             recWaveFn(0, &sctx);
           }
         }
+        runGateUpdateDir(0, step, skipRec);
+        runGateUpdateDir(1, step, skipRec);
       }
-      runGateUpdateDir(0, step, skipRec);
-      runGateUpdateDir(1, step, skipRec);
     }
   } else {
     const int workersPerDir = (recOps >= 32768 && maxColsSplit >= 2)
@@ -1589,31 +1705,28 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
                       false
 #endif
       };
-      if (needPackWr) {
-        bool ranPack = false;
-        if (workersPerDir > 1) {
-          ranPack = sd::detail::tryRunCpuDecodeSpinTasks(workersPerDir, packWaveFn, &rctx);
-        }
-        if (!ranPack) {
+      bool ranPersistent = false;
+      if (workersPerDir > 1 && workersPerDir <= decodeCap && sL >= 2) {
+        LstmDirBarrier dirBars[1];
+        PersistentLstmCtx pctx{&rctx, &packWaveFn, &recWaveFn, &runGateUpdateDirRange, dirBars, sL,
+                               hIBase != nullptr, needPackWr};
+        ranPersistent = sd::detail::tryRunCpuDecodeSpinTasks(workersPerDir, persistentWaveFn, &pctx);
+      }
+      if (!ranPersistent) {
+        if (needPackWr) {
           RecWaveCtx sctx = rctx;
           sctx.workersPerDir = 1;
           packWaveFn(0, &sctx);
         }
-      }
-      for (sd::LongType step = 0; step < sL; ++step) {
-        const bool skipRec = (step == 0 && hIBase == nullptr);
-        if (!skipRec) {
-          bool ranPar = false;
-          if (workersPerDir > 1) {
-            ranPar = sd::detail::tryRunCpuDecodeSpinTasks(workersPerDir, recWaveFn, &rctx);
-          }
-          if (!ranPar) {
+        for (sd::LongType step = 0; step < sL; ++step) {
+          const bool skipRec = (step == 0 && hIBase == nullptr);
+          if (!skipRec) {
             RecWaveCtx sctx = rctx;
             sctx.workersPerDir = 1;
             recWaveFn(0, &sctx);
           }
+          runGateUpdateDir(d, step, skipRec);
         }
-        runGateUpdateDir(d, step, skipRec);
       }
     }
   }
