@@ -263,15 +263,15 @@ public static class sdx_generation_session_options_t extends Pointer {
    * Optional app-owned writable directory for content-addressed L3 on-disk
    * KV+recurrent prefix cache snapshots. Copied during session creation.
    * When NULL on mobile builds with a model device compilation cache directory,
-   * defaults to <device_compilation_cache_directory>/kv-prefix-cache unless
-   * kv_prefix_cache_enabled < 0.
+   * defaults to "{device_compilation_cache_directory}/kv-prefix-cache" unless
+   * kv_prefix_cache_enabled is negative.
    */
   public native @Cast("const char*") BytePointer kv_prefix_cache_directory(); public native sdx_generation_session_options_t kv_prefix_cache_directory(BytePointer setter);
   /** Maximum disk cache bytes (0 = default 512 MiB). */
   public native @Cast("uint64_t") long kv_prefix_cache_max_bytes(); public native sdx_generation_session_options_t kv_prefix_cache_max_bytes(long setter);
   /** Minimum prefix length in tokens eligible for L3 disk persistence (0 = default 64). */
   public native @Cast("int32_t") int kv_prefix_cache_min_tokens(); public native sdx_generation_session_options_t kv_prefix_cache_min_tokens(int setter);
-  /** 0 = auto (enabled when directory available), >0 = force enable, <0 = disable. */
+  /** 0 = auto (enabled when directory available), positive = force enable, negative = disable. */
   public native @Cast("int32_t") int kv_prefix_cache_enabled(); public native sdx_generation_session_options_t kv_prefix_cache_enabled(int setter);
   /** Optional model artifact fingerprint mixed into the L3 compatibility salt. */
   public native @Cast("const char*") BytePointer kv_prefix_cache_model_fingerprint(); public native sdx_generation_session_options_t kv_prefix_cache_model_fingerprint(BytePointer setter);

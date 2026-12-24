@@ -151,15 +151,15 @@ typedef struct {
    * Optional app-owned writable directory for content-addressed L3 on-disk
    * KV+recurrent prefix cache snapshots. Copied during session creation.
    * When NULL on mobile builds with a model device compilation cache directory,
-   * defaults to <device_compilation_cache_directory>/kv-prefix-cache unless
-   * kv_prefix_cache_enabled < 0.
+   * defaults to "{device_compilation_cache_directory}/kv-prefix-cache" unless
+   * kv_prefix_cache_enabled is negative.
    */
   const char* kv_prefix_cache_directory;
   /** Maximum disk cache bytes (0 = default 512 MiB). */
   uint64_t kv_prefix_cache_max_bytes;
   /** Minimum prefix length in tokens eligible for L3 disk persistence (0 = default 64). */
   int32_t kv_prefix_cache_min_tokens;
-  /** 0 = auto (enabled when directory available), >0 = force enable, <0 = disable. */
+  /** 0 = auto (enabled when directory available), positive = force enable, negative = disable. */
   int32_t kv_prefix_cache_enabled;
   /** Optional model artifact fingerprint mixed into the L3 compatibility salt. */
   const char* kv_prefix_cache_model_fingerprint;
