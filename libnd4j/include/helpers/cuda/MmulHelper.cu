@@ -2060,6 +2060,153 @@ bool MmulHelper::ltMatmulFp8RawFp32(LaunchContext* context, const void* xFp8, co
 #endif
 }
 
+static int ltMxfp8SupportSlot(int deviceId, DataType outputType) {
+  int outSlot = -1;
+  if (outputType == DataType::BFLOAT16) outSlot = 0;
+  else if (outputType == DataType::HALF) outSlot = 1;
+  else if (outputType == DataType::FLOAT32) outSlot = 2;
+  if (deviceId < 0 || deviceId >= 64 || outSlot < 0) return -1;
+  return deviceId * 4 + outSlot;
+}
+
+static std::atomic<int8_t>& ltMxfp8SupportFlag(int slot) {
+  static std::atomic<int8_t> sMxfp8Support[64 * 4]{};
+  return sMxfp8Support[slot];
+}
+
+bool MmulHelper::ltMatmulMxfp8KnownUnsupported(int deviceId, DataType outputType) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  if (zluda::isZludaRuntimeAvailable() || ltDeviceSmMajor(deviceId) < 10) return true;
+  const int slot = ltMxfp8SupportSlot(deviceId, outputType);
+  if (slot < 0) return true;
+  return ltMxfp8SupportFlag(slot).load(std::memory_order_relaxed) < 0;
+#else
+  (void)deviceId; (void)outputType;
+  return true;
+#endif
+}
+
+bool MmulHelper::ltMatmulMxfp8(LaunchContext* context, const void* xFp8, const void* wFp8, void* z,
+                               const void* xScaleSwizzled, const void* wScaleSwizzled,
+                               LongType rows, LongType columns, LongType depth,
+                               DataType outputType, void* workspace, size_t workspaceBytes) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+  if (zluda::isZludaRuntimeAvailable() || xFp8 == nullptr || wFp8 == nullptr || z == nullptr ||
+      xScaleSwizzled == nullptr || wScaleSwizzled == nullptr) return false;
+  const int deviceId = AffinityManager::currentDeviceId();
+  if (ltDeviceSmMajor(deviceId) < 10) return false;
+  cudaDataType outputCudaType;
+  if (!sdToCudaDataType(outputType, outputCudaType)) return false;
+  const int supportSlot = ltMxfp8SupportSlot(deviceId, outputType);
+  if (supportSlot >= 0 && ltMxfp8SupportFlag(supportSlot).load(std::memory_order_relaxed) < 0) {
+    return false;
+  }
+  auto ltHandlePtr = CublasHelper::getInstance().ltHandle();
+  if (ltHandlePtr == nullptr) return false;
+  auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
+
+  LtMatmulDescriptors launch;
+  cublasStatus_t status = cublasLtMatmulDescCreate(&launch.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+  const cublasOperation_t transposeW = CUBLAS_OP_T;
+  const cublasOperation_t noTranspose = CUBLAS_OP_N;
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW,
+                                            sizeof(transposeW));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
+                                            sizeof(noTranspose));
+  const int32_t scaleMode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode,
+                                            sizeof(scaleMode));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode,
+                                            sizeof(scaleMode));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wScaleSwizzled,
+                                            sizeof(wScaleSwizzled));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &xScaleSwizzled,
+                                            sizeof(xScaleSwizzled));
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&launch.a, CUDA_R_8F_E4M3, depth, columns, depth);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&launch.b, CUDA_R_8F_E4M3, depth, rows, depth);
+  if (status == CUBLAS_STATUS_SUCCESS)
+    status = cublasLtMatrixLayoutCreate(&launch.c, outputCudaType, columns, rows, columns);
+  launch.status = status;
+  launch.valid = (status == CUBLAS_STATUS_SUCCESS);
+  if (!launch.valid) {
+    if (supportSlot >= 0 && status == CUBLAS_STATUS_NOT_SUPPORTED &&
+        ltMxfp8SupportFlag(supportSlot).load(std::memory_order_relaxed) == 0) {
+      ltMxfp8SupportFlag(supportSlot).store(-1, std::memory_order_relaxed);
+    }
+    DSP_DIAG(BACKEND, "MmulHelper::ltMatmulMxfp8 descriptor failed: status=%d rows=%lld cols=%lld depth=%lld out=%d",
+             static_cast<int>(status), static_cast<long long>(rows), static_cast<long long>(columns),
+             static_cast<long long>(depth), static_cast<int>(outputCudaType));
+    return false;
+  }
+
+  LtMatmulCacheKey key;
+  key.deviceId = deviceId;
+  key.M = static_cast<int>(rows);
+  key.N = static_cast<int>(columns);
+  key.K = static_cast<int>(depth);
+  key.aType = CUDA_R_8F_E4M3;
+  key.bType = CUDA_R_8F_E4M3;
+  key.cType = outputCudaType;
+  key.transA = CUBLAS_OP_T;
+  key.transB = CUBLAS_OP_N;
+  key.epilogue = CUBLASLT_EPILOGUE_DEFAULT;
+  key.workspaceSizeHint = workspaceBytes;
+  key.graphCaptureEnabled = 0;
+  key.scaledOperands = 7;  // distinct from scalar/nvfp4/outervec/rawfp32 keys
+  key.deterministic = 1;
+  key.ldc = 0;
+  key.alphaMode = 0;
+
+  LtMatmulAlgoCacheEntry entry;
+  bool selected = ltSelectAlgorithm(*ltHandle, key, launch, workspaceBytes, kLtReductionSchemes, entry);
+  if (!selected && kLtReductionSchemes != CUBLASLT_REDUCTION_SCHEME_MASK) {
+    key.deterministic = 0;
+    selected = ltSelectAlgorithm(*ltHandle, key, launch, workspaceBytes, CUBLASLT_REDUCTION_SCHEME_MASK, entry);
+  }
+  if (!selected) {
+    if (supportSlot >= 0 && rows >= 32 && (columns & 15) == 0 && (depth & 31) == 0 &&
+        workspaceBytes >= (8ULL * 1024ULL * 1024ULL) &&
+        ltMxfp8SupportFlag(supportSlot).load(std::memory_order_relaxed) == 0) {
+      ltMxfp8SupportFlag(supportSlot).store(-1, std::memory_order_relaxed);
+    }
+    DSP_DIAG(BACKEND, "MmulHelper::ltMatmulMxfp8 no heuristic algo: rows=%lld cols=%lld depth=%lld out=%d",
+             static_cast<long long>(rows), static_cast<long long>(columns), static_cast<long long>(depth),
+             static_cast<int>(outputCudaType));
+    return false;
+  }
+  if (supportSlot >= 0) {
+    ltMxfp8SupportFlag(supportSlot).store(1, std::memory_order_relaxed);
+  }
+  if (entry.workspaceSize > workspaceBytes) return false;
+  void* ws = (entry.workspaceSize > 0 && workspace != nullptr) ? workspace : nullptr;
+  const size_t wsBytes = ws != nullptr ? workspaceBytes : 0;
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  const cublasStatus_t runStatus = cublasLtMatmul(
+      *ltHandle, launch.operation, &alpha, wFp8, launch.a, xFp8, launch.b, &beta, z, launch.c, z, launch.c,
+      &entry.algo, ws, wsBytes, *context->getCudaStream());
+  if (runStatus != CUBLAS_STATUS_SUCCESS) {
+    DSP_DIAG(BACKEND, "MmulHelper::ltMatmulMxfp8 launch failed: status=%d rows=%lld cols=%lld depth=%lld",
+             static_cast<int>(runStatus), static_cast<long long>(rows), static_cast<long long>(columns),
+             static_cast<long long>(depth));
+    return false;
+  }
+  return true;
+#else
+  (void)context; (void)xFp8; (void)wFp8; (void)z; (void)xScaleSwizzled; (void)wScaleSwizzled;
+  (void)rows; (void)columns; (void)depth; (void)outputType; (void)workspace; (void)workspaceBytes;
+  return false;
+#endif
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // MXK x KxN = MxN              -> actual sequence of axes doesn't matter
 template <typename T1, typename T2, typename T3>

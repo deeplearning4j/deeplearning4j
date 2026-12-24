@@ -362,6 +362,19 @@ class SD_LIB_EXPORT MmulHelper {
   static bool ltMatmulFp8RawFp32(LaunchContext* context, const void* xFp8, const void* wFp8, float* zFp32,
                                  LongType rows, LongType columns, LongType depth,
                                  void* workspace, size_t workspaceBytes);
+
+  /**
+   * Native Blackwell (sm_100+) MXFP8 (E4M3FN + 128x4 swizzled VEC32_UE8M0 block scales) GEMM
+   * through cuBLASLt:
+   *   z[rows, columns] = (xFp8 * xScaleSwizzled) . (wFp8 * wScaleSwizzled)^T
+   * Writes directly to HALF/BFLOAT16/FLOAT32 output with zero post-GEMM scaling epilogue.
+   * Returns false without launching when unavailable or unsupported on the current device/dtype.
+   */
+  static bool ltMatmulMxfp8(LaunchContext* context, const void* xFp8, const void* wFp8, void* z,
+                            const void* xScaleSwizzled, const void* wScaleSwizzled,
+                            LongType rows, LongType columns, LongType depth,
+                            DataType outputType, void* workspace, size_t workspaceBytes);
+  static bool ltMatmulMxfp8KnownUnsupported(int deviceId, DataType outputType);
 #endif
 
 #ifndef __JAVACPP_HACK__

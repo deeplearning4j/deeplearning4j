@@ -61,6 +61,8 @@ SD_KERNEL void scalarSimpleShaped(
   __shared__ sd::LongType zRank;
   __shared__ const sd::LongType* zShapePtr;
   __shared__ const sd::LongType* zStridePtr;
+  __shared__ bool zDenseAny;
+  __shared__ bool xzDenseC;
 
   // Scalar fast path: strides may not be set for scalars, and the scalar grid spans many blocks
   // (GRID_SIZE_SCALAR_SCAN). If every block's thread 0 wrote zVals[0], an in-place op (z == x)
@@ -83,8 +85,89 @@ SD_KERNEL void scalarSimpleShaped(
     zRank      = shape::rank(zShapeInfo);
     zShapePtr  = shape::shapeOf(zShapeInfo);
     zStridePtr = shape::stride(zShapeInfo);
+
+    const bool zDenseC = (shape::order(zShapeInfo) == 'c') && shape::isDenseRowMajor(zShapeInfo);
+    bool zDenseF = false;
+    if (!zDenseC) {
+      zDenseF = true;
+      sd::LongType expected = 1;
+      for (sd::LongType d = 0; d < zRank; ++d) {
+        if (zShapePtr[d] != 1 && zStridePtr[d] != expected) {
+          zDenseF = false;
+          break;
+        }
+        expected *= zShapePtr[d];
+      }
+    }
+    zDenseAny = zDenseC || zDenseF;
+    xzDenseC = zDenseC && (shape::order(xShapeInfo) == 'c') && shape::isDenseRowMajor(xShapeInfo);
   }
   __syncthreads();
+
+  // Vectorized 128-bit contiguous fill fast path for CopyPws (e.g. KV cache / state zeroing via
+  // INDArray::assign(0)): eliminates INDEX2COORDS/COORDS2INDEX and writes 16 bytes/store (~20-30x
+  // faster on large BF16/FP16/FP32 buffers).
+  if constexpr (std::is_same<OpType, simdOps::CopyPws<X, Y, Z>>::value) {
+    if (zDenseAny) {
+      const Z fillVal = OpType::op(static_cast<X>(0), scalar, pVals);
+      if ((reinterpret_cast<uintptr_t>(zVals) & 15u) == 0u) {
+        if constexpr (sizeof(Z) == 2) {
+          uint16_t raw = 0;
+          memcpy(&raw, &fillVal, sizeof(uint16_t));
+          const uint32_t pair = static_cast<uint32_t>(raw) | (static_cast<uint32_t>(raw) << 16);
+          const uint4 vec = make_uint4(pair, pair, pair, pair);
+          auto* zVec = reinterpret_cast<uint4*>(zVals);
+          const sd::LongType nVec = length >> 3;
+          for (sd::LongType i = tid; i < nVec; i += totalThreads) zVec[i] = vec;
+          for (sd::LongType i = (nVec << 3) + tid; i < length; i += totalThreads) zVals[i] = fillVal;
+          return;
+        } else if constexpr (sizeof(Z) == 4) {
+          uint32_t raw = 0;
+          memcpy(&raw, &fillVal, sizeof(uint32_t));
+          const uint4 vec = make_uint4(raw, raw, raw, raw);
+          auto* zVec = reinterpret_cast<uint4*>(zVals);
+          const sd::LongType nVec = length >> 2;
+          for (sd::LongType i = tid; i < nVec; i += totalThreads) zVec[i] = vec;
+          for (sd::LongType i = (nVec << 2) + tid; i < length; i += totalThreads) zVals[i] = fillVal;
+          return;
+        } else if constexpr (sizeof(Z) == 8) {
+          uint64_t raw = 0;
+          memcpy(&raw, &fillVal, sizeof(uint64_t));
+          const uint32_t lo = static_cast<uint32_t>(raw & 0xFFFFFFFFull);
+          const uint32_t hi = static_cast<uint32_t>(raw >> 32);
+          const uint4 vec = make_uint4(lo, hi, lo, hi);
+          auto* zVec = reinterpret_cast<uint4*>(zVals);
+          const sd::LongType nVec = length >> 1;
+          for (sd::LongType i = tid; i < nVec; i += totalThreads) zVec[i] = vec;
+          for (sd::LongType i = (nVec << 1) + tid; i < length; i += totalThreads) zVals[i] = fillVal;
+          return;
+        } else if constexpr (sizeof(Z) == 1) {
+          uint8_t raw = 0;
+          memcpy(&raw, &fillVal, sizeof(uint8_t));
+          const uint32_t quad = static_cast<uint32_t>(raw) | (static_cast<uint32_t>(raw) << 8) |
+                                (static_cast<uint32_t>(raw) << 16) | (static_cast<uint32_t>(raw) << 24);
+          const uint4 vec = make_uint4(quad, quad, quad, quad);
+          auto* zVec = reinterpret_cast<uint4*>(zVals);
+          const sd::LongType nVec = length >> 4;
+          for (sd::LongType i = tid; i < nVec; i += totalThreads) zVec[i] = vec;
+          for (sd::LongType i = (nVec << 4) + tid; i < length; i += totalThreads) zVals[i] = fillVal;
+          return;
+        }
+      }
+      for (sd::LongType i = tid; i < length; i += totalThreads) {
+        zVals[i] = fillVal;
+      }
+      return;
+    }
+  }
+
+  // Dense C-order fast path for all other scalar transforms: bypasses INDEX2COORDS/COORDS2INDEX.
+  if (xzDenseC) {
+    for (sd::LongType i = tid; i < length; i += totalThreads) {
+      zVals[i] = OpType::op(xVals[i], scalar, pVals);
+    }
+    return;
+  }
 
   for (sd::LongType i = tid; i < length; i += totalThreads) {
     sd::LongType xCoords[SD_MAX_RANK];
