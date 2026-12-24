@@ -482,9 +482,16 @@ SD_KERNEL void causalConv1dPrefillTiledK4Kernel(
     const LongType oBD = b * oS0 + d * oS2;
     const LongType siBD = b * siS0 + d * siS1;
 
+    auto loadX = [&](LongType off) -> AccT {
+        if constexpr (std::is_same<X, float>::value || std::is_same<X, double>::value) {
+            return static_cast<AccT>(__ldg(x + off));
+        } else {
+            return static_cast<AccT>(x[off]);
+        }
+    };
     auto loadHist = [&](LongType srcT) -> AccT {
         if (srcT >= 0) {
-            return static_cast<AccT>(x[xBD + srcT * xS1]);
+            return loadX(xBD + srcT * xS1);
         }
         if (stateIn != nullptr) {
             const LongType stateIdx = 3 + srcT;
@@ -497,7 +504,7 @@ SD_KERNEL void causalConv1dPrefillTiledK4Kernel(
     AccT h3 = loadHist(tStart - 3);
 
     for (LongType t = tStart; t < tEnd; ++t) {
-        const AccT h0 = static_cast<AccT>(x[xBD + t * xS1]);
+        const AccT h0 = loadX(xBD + t * xS1);
         AccT sum = static_cast<AccT>(0);
         sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w0, h0));
         sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w1, h1));
@@ -1002,34 +1009,17 @@ static void launchCausalConv1d(
     }
 
     // Fast path 2: prefill / multi-step (L > 1, K <= 8, dilation == 1) with register-cached weights & sliding input window.
+    // 1 channel per thread keeps register usage low (~24 regs, 100% occupancy) and yields exact 128-byte coalesced
+    // warp loads/stores; TILE_T=32 for L>=256 cuts halo re-reads to 9.4% while maintaining 320..1280+ CTAs.
     if (dilation == 1 && L > 1 && K >= 1 && K <= 8 && B * D > 0 && xOutDisjoint) {
-        if constexpr (std::is_same<X, float>::value) {
-            if (K == 4 && outF32 == nullptr && xS2 == 1 && oS2 == 1 &&
-                (D & 3) == 0 && (xS1 & 3) == 0 && (oS1 & 3) == 0 && (xS0 & 3) == 0 && (oS0 & 3) == 0 &&
-                (reinterpret_cast<uintptr_t>(x) & 15u) == 0u && (reinterpret_cast<uintptr_t>(out) & 15u) == 0u) {
-                constexpr LongType kTileVec = 32;
-                const LongType numTimeTiles = (L + kTileVec - 1) / kTileVec;
-                const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * (D >> 2));
-                causalConv1dPrefillTiledK4Vec4F32Kernel<W, S, static_cast<int>(kTileVec)><<<convDims.x, convDims.y, convDims.z, stream>>>(
-                    x, weight, bias, stateIn, out, B, L, D, numTimeTiles, activation,
-                    xS0, xS1, wChanStride, wDimStride, biasStride, oS0, oS1, siS0, siS1, siS2);
-                DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledK4Vec4F32Kernel failed");
-            } else {
-                constexpr LongType kTileT = 16;
-                const LongType numTimeTiles = (L + kTileT - 1) / kTileT;
-                const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * D);
-                if (K == 4) {
-                    causalConv1dPrefillTiledK4Kernel<X, W, S, static_cast<int>(kTileT)><<<convDims.x, convDims.y, convDims.z, stream>>>(
-                        x, weight, bias, stateIn, out, outF32, B, L, D, numTimeTiles, activation,
-                        xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
-                    DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledK4Kernel failed");
-                } else {
-                    causalConv1dPrefillTiledKernel<X, W, S, static_cast<int>(kTileT)><<<convDims.x, convDims.y, convDims.z, stream>>>(
-                        x, weight, bias, stateIn, out, outF32, B, L, D, K, numTimeTiles, activation,
-                        xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
-                    DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledKernel failed");
-                }
-            }
+        if (K == 4 && L >= 256) {
+            constexpr LongType kTile32 = 32;
+            const LongType numTimeTiles = (L + kTile32 - 1) / kTile32;
+            const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * D);
+            causalConv1dPrefillTiledK4Kernel<X, W, S, static_cast<int>(kTile32)><<<convDims.x, convDims.y, convDims.z, stream>>>(
+                x, weight, bias, stateIn, out, outF32, B, L, D, numTimeTiles, activation,
+                xS0, xS1, xS2, wChanStride, wDimStride, biasStride, oS0, oS1, oS2, siS0, siS1, siS2);
+            DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledK4Kernel failed");
         } else {
             constexpr LongType kTileT = 16;
             const LongType numTimeTiles = (L + kTileT - 1) / kTileT;

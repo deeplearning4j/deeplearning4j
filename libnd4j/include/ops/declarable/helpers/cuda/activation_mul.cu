@@ -125,40 +125,82 @@ static SD_KERNEL void siluAndMulRowStridedKernel(const X* __restrict__ gate, con
 }
 
 template <typename T>
-static SD_KERNEL void siluAndMulRowStridedVecKernel(const T* __restrict__ gate, const T* __restrict__ up,
-                                                    T* __restrict__ output,
-                                                    const LongType rows, const LongType colsVec,
-                                                    const LongType gateRowStrideVec, const LongType upRowStrideVec,
-                                                    const LongType outRowStrideVec, const LongType blocksPerRow) {
+SD_DEVICE SD_INLINE void actMulLoad4(const T* __restrict__ ptr, T (&vals)[4]) {
+    if constexpr (std::is_same<T, float>::value) {
+        const float4 v = __ldg(reinterpret_cast<const float4*>(ptr));
+        vals[0] = v.x; vals[1] = v.y; vals[2] = v.z; vals[3] = v.w;
+    } else if constexpr (sizeof(T) == 2) {
+        const uint2 v = __ldg(reinterpret_cast<const uint2*>(ptr));
+        memcpy(vals, &v, 8);
+    } else {
+        vals[0] = ptr[0]; vals[1] = ptr[1]; vals[2] = ptr[2]; vals[3] = ptr[3];
+    }
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE void actMulStore4(Z* __restrict__ ptr, const Z (&vals)[4]) {
+    if constexpr (std::is_same<Z, float>::value) {
+        *reinterpret_cast<float4*>(ptr) = make_float4(vals[0], vals[1], vals[2], vals[3]);
+    } else if constexpr (sizeof(Z) == 2) {
+        uint2 packed;
+        memcpy(&packed, vals, 8);
+        *reinterpret_cast<uint2*>(ptr) = packed;
+    } else {
+        ptr[0] = vals[0]; ptr[1] = vals[1]; ptr[2] = vals[2]; ptr[3] = vals[3];
+    }
+}
+
+// Flat 1D contiguous vec4 kernel: 4 elements per thread via __ldg + register-only
+// memcpy unpack/pack (zero local-memory spills, zero 2D tail idle threads, 4 CTAs/SM).
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulContigVec4Kernel(
+    const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
+    const LongType vecLen) {
     using AccT = typename simdOps::AggregateType<T>::type;
-    constexpr int VEC = static_cast<int>(sizeof(uint4) / sizeof(T));
-    const LongType colTile = static_cast<LongType>(blockIdx.x) % blocksPerRow;
-    const LongType rowStart = static_cast<LongType>(blockIdx.x) / blocksPerRow;
-    const LongType rowStep = static_cast<LongType>(gridDim.x) / blocksPerRow;
-    const LongType colStart = colTile * static_cast<LongType>(blockDim.x) + static_cast<LongType>(threadIdx.x);
-    const LongType colStep = blocksPerRow * static_cast<LongType>(blockDim.x);
-    const uint4* __restrict__ gBase = reinterpret_cast<const uint4*>(gate);
-    const uint4* __restrict__ uBase = reinterpret_cast<const uint4*>(up);
-    uint4* __restrict__ zBase = reinterpret_cast<uint4*>(output);
-    for (LongType r = rowStart; r < rows; r += rowStep) {
-        const uint4* __restrict__ gRow = gBase + r * gateRowStrideVec;
-        const uint4* __restrict__ uRow = uBase + r * upRowStrideVec;
-        uint4* __restrict__ zRow = zBase + r * outRowStrideVec;
-        for (LongType c = colStart; c < colsVec; c += colStep) {
-            const uint4 gVec = gRow[c];
-            const uint4 uVec = uRow[c];
-            uint4 zVec;
-            const T* gEl = reinterpret_cast<const T*>(&gVec);
-            const T* uEl = reinterpret_cast<const T*>(&uVec);
-            T* zEl = reinterpret_cast<T*>(&zVec);
+    const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = first; i < vecLen; i += stride) {
+        const LongType base = i << 2;
+        T g4[4];
+        T u4[4];
+        T o4[4];
+        actMulLoad4<T>(gate + base, g4);
+        actMulLoad4<T>(up + base, u4);
 #pragma unroll
-            for (int k = 0; k < VEC; ++k) {
-                const T silu = simdOps::Swish<T>::op(gEl[k], nullptr);
-                const AccT u = static_cast<AccT>(uEl[k]);
-                zEl[k] = static_cast<T>(static_cast<AccT>(silu) * u);
-            }
-            zRow[c] = zVec;
+        for (int k = 0; k < 4; ++k) {
+            const T silu = simdOps::Swish<T>::op(g4[k], nullptr);
+            o4[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u4[k]));
         }
+        actMulStore4<T>(output + base, o4);
+    }
+}
+
+// Flat 1D row-strided vec4 kernel (e.g. fused [M, 2*N] gate/up half-slices):
+// maps threads linearly across rows * colsVec4 so non-power-of-two column counts
+// never leave tail blocks idle, with register-only 4-element __ldg loads/stores.
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulRowStridedVecKernel(
+    const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
+    const LongType rows, const LongType colsVec4,
+    const LongType gateRowStride, const LongType upRowStride, const LongType outRowStride) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const LongType totalVecs = rows * colsVec4;
+    const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType idx = first; idx < totalVecs; idx += stride) {
+        const LongType r = idx / colsVec4;
+        const LongType c = (idx - r * colsVec4) << 2;
+        T g4[4];
+        T u4[4];
+        T o4[4];
+        actMulLoad4<T>(gate + r * gateRowStride + c, g4);
+        actMulLoad4<T>(up + r * upRowStride + c, u4);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const T silu = simdOps::Swish<T>::op(g4[k], nullptr);
+            o4[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u4[k]));
+        }
+        actMulStore4<T>(output + r * outRowStride + c, o4);
     }
 }
 
@@ -204,28 +246,34 @@ static void siluAndMulLauncher(NDArray* gate, NDArray* up, NDArray* output, Laun
         if (!aliased) {
             if constexpr (std::is_same<X, Y>::value && std::is_same<X, Z>::value &&
                           (sizeof(X) == 2 || sizeof(X) == 4)) {
-                constexpr LongType VEC = static_cast<LongType>(sizeof(uint4) / sizeof(X));
-                const bool aligned = (cols % VEC == 0) &&
-                                     (rows <= 1 || ((gRowStride % VEC == 0) && (uRowStride % VEC == 0) &&
-                                                    (zRowStride % VEC == 0))) &&
-                                     ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u) &&
-                                     ((reinterpret_cast<uintptr_t>(uPtr) & 15u) == 0u) &&
-                                     ((reinterpret_cast<uintptr_t>(zPtr) & 15u) == 0u);
+                constexpr LongType VEC4 = 4;
+                constexpr size_t VEC4_ALIGN = sizeof(X) * 4;
+                const bool aligned = (dims.y <= 256) &&
+                                     ((cols & 3) == 0) &&
+                                     (rows <= 1 || (((gRowStride & 3) == 0) && ((uRowStride & 3) == 0) &&
+                                                    ((zRowStride & 3) == 0))) &&
+                                     ((reinterpret_cast<uintptr_t>(gPtr) & (VEC4_ALIGN - 1u)) == 0u) &&
+                                     ((reinterpret_cast<uintptr_t>(uPtr) & (VEC4_ALIGN - 1u)) == 0u) &&
+                                     ((reinterpret_cast<uintptr_t>(zPtr) & (VEC4_ALIGN - 1u)) == 0u);
                 if (aligned) {
-                    const LongType colsVec = cols / VEC;
-                    const LongType neededBlocksPerRow = (colsVec + dims.y - 1) / dims.y;
-                    const LongType maxGrid = static_cast<LongType>(dims.x);
-                    LongType blocksPerRow = 1;
-                    if (rows < maxGrid && neededBlocksPerRow > 1) {
-                        blocksPerRow = std::min<LongType>(neededBlocksPerRow, std::max<LongType>(1, maxGrid / rows));
+                    const LongType colsVec4 = cols >> 2;
+                    const LongType totalVecs = rows * colsVec4;
+                    const LongType neededBlocks = (totalVecs + dims.y - 1) / dims.y;
+                    const unsigned int grid = static_cast<unsigned int>(
+                        std::min<LongType>(static_cast<LongType>(dims.x), std::max<LongType>(1, neededBlocks)));
+                    const bool fullyContig =
+                        (rows <= 1) || (gRowStride == cols && uRowStride == cols && zRowStride == cols);
+                    if (fullyContig) {
+                        siluAndMulContigVec4Kernel<X><<<grid, dims.y, 0, *stream>>>(
+                            gPtr, uPtr, zPtr, totalVecs);
+                        if (!DebugHelper::streamIsBeingCaptured(stream))
+                            DebugHelper::checkGlobalErrorCode("siluAndMulContigVec4Kernel failed");
+                    } else {
+                        siluAndMulRowStridedVecKernel<X><<<grid, dims.y, 0, *stream>>>(
+                            gPtr, uPtr, zPtr, rows, colsVec4, gRowStride, uRowStride, zRowStride);
+                        if (!DebugHelper::streamIsBeingCaptured(stream))
+                            DebugHelper::checkGlobalErrorCode("siluAndMulRowStridedVecKernel failed");
                     }
-                    const LongType rowBlocks = std::min<LongType>(rows, std::max<LongType>(1, maxGrid / blocksPerRow));
-                    const unsigned int grid = static_cast<unsigned int>(rowBlocks * blocksPerRow);
-                    siluAndMulRowStridedVecKernel<X><<<grid, dims.y, 0, *stream>>>(
-                        gPtr, uPtr, zPtr, rows, colsVec,
-                        gRowStride / VEC, uRowStride / VEC, zRowStride / VEC, blocksPerRow);
-                    if (!DebugHelper::streamIsBeingCaptured(stream))
-                        DebugHelper::checkGlobalErrorCode("siluAndMulRowStridedVecKernel failed");
                     return;
                 }
             }

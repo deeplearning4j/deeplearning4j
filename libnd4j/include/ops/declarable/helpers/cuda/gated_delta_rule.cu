@@ -2140,13 +2140,12 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
             lcg_s[i] = acc;
         }
     }
-    if (tid == 32) {
-        for (int i = 0; i < GDN_CHUNK; ++i) {
-            bet_s[i] = (i < tt)
-                ? gatedDeltaLoadBeta<T, float>(
-                      betaArr, b * bS0 + static_cast<LongType>(t0 + i) * bS1 + h * bS2, ssmA != nullptr)
-                : 0.0f;
-        }
+    if (tid >= 32 && tid < 32 + GDN_CHUNK) {
+        const int i = tid - 32;
+        bet_s[i] = (i < tt)
+            ? gatedDeltaLoadBeta<T, float>(
+                  betaArr, b * bS0 + static_cast<LongType>(t0 + i) * bS1 + h * bS2, ssmA != nullptr)
+            : 0.0f;
     }
     __syncthreads();
 
@@ -2173,21 +2172,62 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
     float accA[4][4] = {};
     float accM[4][4] = {};
 
+    const bool kVec4 = std::is_same<T, float>::value && (kS3 == 1) && ((kS1 & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(k_bh) & 15u) == 0u);
+    const bool qVec4 = std::is_same<T, float>::value && (qS3 == 1) && ((qS1 & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(q_bh) & 15u) == 0u);
+    const bool vVec4 = std::is_same<T, float>::value && (vS3 == 1) && ((vS1 & 3) == 0) &&
+                       ((reinterpret_cast<uintptr_t>(v_bh) & 15u) == 0u);
+
     for (LongType dt = 0; dt < Dk; dt += 32) {
         const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
-        for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
-            const int r  = p >> 5;
-            const int cc = p & 31;
-            float kv = 0.0f;
-            float qv = 0.0f;
-            if (r < tt && cc < tw) {
-                const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (dt + cc) * kS3;
-                const LongType qidx = static_cast<LongType>(t0 + r) * qS1 + (dt + cc) * qS3;
-                kv = static_cast<float>(k_bh[kidx]);
-                qv = static_cast<float>(q_bh[qidx]);
+        if constexpr (std::is_same<T, float>::value) {
+            if (kVec4 && qVec4 && tw == 32) {
+                for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
+                    const int r  = p4 >> 3;
+                    const int c4 = (p4 & 7) << 2;
+                    float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    if (r < tt) {
+                        kv = __ldg(reinterpret_cast<const float4*>(k_bh + static_cast<LongType>(t0 + r) * kS1 + dt + c4));
+                        qv = __ldg(reinterpret_cast<const float4*>(q_bh + static_cast<LongType>(t0 + r) * qS1 + dt + c4));
+                    }
+                    float* kd = kst + r * GDN_MMA_TILE_STRIDE + c4;
+                    float* qd = qst + r * GDN_MMA_TILE_STRIDE + c4;
+                    kd[0] = kv.x; kd[1] = kv.y; kd[2] = kv.z; kd[3] = kv.w;
+                    qd[0] = qv.x; qd[1] = qv.y; qd[2] = qv.z; qd[3] = qv.w;
+                }
+            } else {
+                for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                    const int r  = p >> 5;
+                    const int cc = p & 31;
+                    float kv = 0.0f;
+                    float qv = 0.0f;
+                    if (r < tt && cc < tw) {
+                        const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (dt + cc) * kS3;
+                        const LongType qidx = static_cast<LongType>(t0 + r) * qS1 + (dt + cc) * qS3;
+                        kv = static_cast<float>(k_bh[kidx]);
+                        qv = static_cast<float>(q_bh[qidx]);
+                    }
+                    kst[r * GDN_MMA_TILE_STRIDE + cc] = kv;
+                    qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
+                }
             }
-            kst[r * GDN_MMA_TILE_STRIDE + cc] = kv;
-            qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
+        } else {
+            for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                const int r  = p >> 5;
+                const int cc = p & 31;
+                float kv = 0.0f;
+                float qv = 0.0f;
+                if (r < tt && cc < tw) {
+                    const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (dt + cc) * kS3;
+                    const LongType qidx = static_cast<LongType>(t0 + r) * qS1 + (dt + cc) * qS3;
+                    kv = static_cast<float>(k_bh[kidx]);
+                    qv = static_cast<float>(q_bh[qidx]);
+                }
+                kst[r * GDN_MMA_TILE_STRIDE + cc] = kv;
+                qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
+            }
         }
         __syncthreads();
 
@@ -2405,15 +2445,43 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
     // ---- Step 3: Kt = X @ (bg * K) and Qeff = eg * Q - M @ Kt (32-col tiles, zero global re-reads) ----
     for (LongType d0 = 0; d0 < Dk; d0 += 32) {
         const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - d0));
-        for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
-            const int r  = p >> 5;
-            const int cc = p & 31;
-            float val = 0.0f;
-            if (r < tt && cc < tw) {
-                const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (d0 + cc) * kS3;
-                val = bg_s[r] * static_cast<float>(k_bh[kidx]);
+        if constexpr (std::is_same<T, float>::value) {
+            if (kVec4 && tw == 32) {
+                for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
+                    const int r  = p4 >> 3;
+                    const int c4 = (p4 & 7) << 2;
+                    float* bd = buf0 + r * GDN_MMA_TILE_STRIDE + c4;
+                    if (r < tt) {
+                        const float bg = bg_s[r];
+                        const float4 kv = __ldg(reinterpret_cast<const float4*>(k_bh + static_cast<LongType>(t0 + r) * kS1 + d0 + c4));
+                        bd[0] = bg * kv.x; bd[1] = bg * kv.y; bd[2] = bg * kv.z; bd[3] = bg * kv.w;
+                    } else {
+                        bd[0] = 0.0f; bd[1] = 0.0f; bd[2] = 0.0f; bd[3] = 0.0f;
+                    }
+                }
+            } else {
+                for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                    const int r  = p >> 5;
+                    const int cc = p & 31;
+                    float val = 0.0f;
+                    if (r < tt && cc < tw) {
+                        const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (d0 + cc) * kS3;
+                        val = bg_s[r] * static_cast<float>(k_bh[kidx]);
+                    }
+                    buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+                }
             }
-            buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+        } else {
+            for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                const int r  = p >> 5;
+                const int cc = p & 31;
+                float val = 0.0f;
+                if (r < tt && cc < tw) {
+                    const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (d0 + cc) * kS3;
+                    val = bg_s[r] * static_cast<float>(k_bh[kidx]);
+                }
+                buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+            }
         }
         __syncthreads();
 
@@ -2433,22 +2501,29 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
                                    buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
             }
         }
-        __syncthreads();
 
         // Store Kt_tile directly to global Kt (Qeff eliminated algebraically; Kernel B uses M and Q).
+        const bool ktVec2 = ((Dk & 1) == 0) && ((reinterpret_cast<uintptr_t>(Kt) & 7u) == 0u);
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int r0 = iBase + g;
             const int r1 = iBase + g + 8;
             const int c0 = cBase32 + nt * 8 + t * 2;
             const int c1 = c0 + 1;
-            if (d0 + c0 < Dk) {
-                Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] = accKt[nt][0];
-                Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c0] = accKt[nt][2];
-            }
-            if (d0 + c1 < Dk) {
-                Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c1] = accKt[nt][1];
-                Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c1] = accKt[nt][3];
+            if (ktVec2 && d0 + c1 < Dk) {
+                *reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r0) * Dk + d0 + c0) =
+                    make_float2(accKt[nt][0], accKt[nt][1]);
+                *reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r1) * Dk + d0 + c0) =
+                    make_float2(accKt[nt][2], accKt[nt][3]);
+            } else {
+                if (d0 + c0 < Dk) {
+                    Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] = accKt[nt][0];
+                    Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c0] = accKt[nt][2];
+                }
+                if (d0 + c1 < Dk) {
+                    Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c1] = accKt[nt][1];
+                    Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c1] = accKt[nt][3];
+                }
             }
         }
         __syncthreads();
@@ -2457,15 +2532,43 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
     // ---- Step 4: U0 = X @ (beta * V) (32-col tiles; MU0 eliminated algebraically) ----
     for (LongType d0 = 0; d0 < Dv; d0 += 32) {
         const int tw = static_cast<int>(min(static_cast<LongType>(32), Dv - d0));
-        for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
-            const int r  = p >> 5;
-            const int cc = p & 31;
-            float val = 0.0f;
-            if (r < tt && cc < tw) {
-                const LongType vidx = static_cast<LongType>(t0 + r) * vS1 + (d0 + cc) * vS3;
-                val = bet_s[r] * static_cast<float>(v_bh[vidx]);
+        if constexpr (std::is_same<T, float>::value) {
+            if (vVec4 && tw == 32) {
+                for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
+                    const int r  = p4 >> 3;
+                    const int c4 = (p4 & 7) << 2;
+                    float* bd = buf0 + r * GDN_MMA_TILE_STRIDE + c4;
+                    if (r < tt) {
+                        const float bt = bet_s[r];
+                        const float4 vv = __ldg(reinterpret_cast<const float4*>(v_bh + static_cast<LongType>(t0 + r) * vS1 + d0 + c4));
+                        bd[0] = bt * vv.x; bd[1] = bt * vv.y; bd[2] = bt * vv.z; bd[3] = bt * vv.w;
+                    } else {
+                        bd[0] = 0.0f; bd[1] = 0.0f; bd[2] = 0.0f; bd[3] = 0.0f;
+                    }
+                }
+            } else {
+                for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                    const int r  = p >> 5;
+                    const int cc = p & 31;
+                    float val = 0.0f;
+                    if (r < tt && cc < tw) {
+                        const LongType vidx = static_cast<LongType>(t0 + r) * vS1 + (d0 + cc) * vS3;
+                        val = bet_s[r] * static_cast<float>(v_bh[vidx]);
+                    }
+                    buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+                }
             }
-            buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+        } else {
+            for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                const int r  = p >> 5;
+                const int cc = p & 31;
+                float val = 0.0f;
+                if (r < tt && cc < tw) {
+                    const LongType vidx = static_cast<LongType>(t0 + r) * vS1 + (d0 + cc) * vS3;
+                    val = bet_s[r] * static_cast<float>(v_bh[vidx]);
+                }
+                buf0[r * GDN_MMA_TILE_STRIDE + cc] = val;
+            }
         }
         __syncthreads();
 
@@ -2484,19 +2587,27 @@ SD_KERNEL void gdnChunkIntraMmaKernel(
                                    buf0[(kk + t + 4) * GDN_MMA_TILE_STRIDE + col]);
             }
         }
+        const bool u0Vec2 = ((Dv & 1) == 0) && ((reinterpret_cast<uintptr_t>(U0) & 7u) == 0u);
         #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             const int r0 = iBase + g;
             const int r1 = iBase + g + 8;
             const int c0 = cBase32 + nt * 8 + t * 2;
             const int c1 = c0 + 1;
-            if (d0 + c0 < Dv) {
-                U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c0] = accU0[nt][0];
-                U0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c0] = accU0[nt][2];
-            }
-            if (d0 + c1 < Dv) {
-                U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c1] = accU0[nt][1];
-                U0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c1] = accU0[nt][3];
+            if (u0Vec2 && d0 + c1 < Dv) {
+                *reinterpret_cast<float2*>(U0 + u0_base + static_cast<LongType>(r0) * Dv + d0 + c0) =
+                    make_float2(accU0[nt][0], accU0[nt][1]);
+                *reinterpret_cast<float2*>(U0 + u0_base + static_cast<LongType>(r1) * Dv + d0 + c0) =
+                    make_float2(accU0[nt][2], accU0[nt][3]);
+            } else {
+                if (d0 + c0 < Dv) {
+                    U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c0] = accU0[nt][0];
+                    U0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c0] = accU0[nt][2];
+                }
+                if (d0 + c1 < Dv) {
+                    U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c1] = accU0[nt][1];
+                    U0[u0_base + static_cast<LongType>(r1) * Dv + d0 + c1] = accU0[nt][3];
+                }
             }
         }
         __syncthreads();
@@ -2690,17 +2801,46 @@ SD_KERNEL void gdnChunkScanMmaKernel(
             }
 
             // ---- B2b: y[i, dv] = accY[i, dv] + eg[i] * (Q[i, :] . S[dv, :]) ----
+            const bool qScanVec4 = std::is_same<T, float>::value && (qS3 == 1) && ((qS1 & 3) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(q_bh) & 15u) == 0u);
+            const bool kScanVec4 = std::is_same<T, float>::value && (kS3 == 1) && ((kS1 & 3) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(k_bh) & 15u) == 0u);
+            const bool yScanVec2 = std::is_same<T, float>::value && (yS3 == 1) && ((yS1 & 1) == 0) &&
+                                   ((dv0 & 1) == 0) && ((reinterpret_cast<uintptr_t>(y_bh) & 7u) == 0u);
             float accQ[2][4] = {};
             for (LongType dt = 0; dt < Dk; dt += 64) {
                 const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
-                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
-                    const int i  = p >> 6;
-                    const int dd = p & 63;
-                    float qv = 0.0f;
-                    if (i < tt && dd < tw) {
-                        qv = static_cast<float>(q_bh[static_cast<LongType>(t0 + i) * qS1 + (dt + dd) * qS3]);
+                if constexpr (std::is_same<T, float>::value) {
+                    if (qScanVec4 && tw == 64) {
+                        for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
+                            const int i  = p4 >> 4;
+                            const int d4 = (p4 & 15) << 2;
+                            const float4 vec = (i < tt)
+                                ? __ldg(reinterpret_cast<const float4*>(q_bh + static_cast<LongType>(t0 + i) * qS1 + dt + d4))
+                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + d4) = vec;
+                        }
+                    } else {
+                        for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                            const int i  = p >> 6;
+                            const int dd = p & 63;
+                            float qv = 0.0f;
+                            if (i < tt && dd < tw) {
+                                qv = static_cast<float>(q_bh[static_cast<LongType>(t0 + i) * qS1 + (dt + dd) * qS3]);
+                            }
+                            tile_s[i * GDN_MMA_K64_STRIDE + dd] = qv;
+                        }
                     }
-                    tile_s[i * GDN_MMA_K64_STRIDE + dd] = qv;
+                } else {
+                    for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                        const int i  = p >> 6;
+                        const int dd = p & 63;
+                        float qv = 0.0f;
+                        if (i < tt && dd < tw) {
+                            qv = static_cast<float>(q_bh[static_cast<LongType>(t0 + i) * qS1 + (dt + dd) * qS3]);
+                        }
+                        tile_s[i * GDN_MMA_K64_STRIDE + dd] = qv;
+                    }
                 }
                 __syncthreads();
 
@@ -2720,18 +2860,55 @@ SD_KERNEL void gdnChunkScanMmaKernel(
                 }
                 __syncthreads();
             }
-            #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
-                const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
-                                     dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+            if constexpr (std::is_same<T, float>::value) {
+                if (yScanVec2) {
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int r0 = iBase + g;
+                        const int r1 = iBase + g + 8;
+                        const int d0 = dvBase + nt * 8 + t * 2;
+                        if (r0 < tt) {
+                            const float eg0 = eg_s[r0];
+                            *reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r0) * yS1 + dv0 + d0) =
+                                make_float2(accY[nt][0] + eg0 * accQ[nt][0], accY[nt][1] + eg0 * accQ[nt][1]);
+                        }
+                        if (r1 < tt) {
+                            const float eg1 = eg_s[r1];
+                            *reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r1) * yS1 + dv0 + d0) =
+                                make_float2(accY[nt][2] + eg1 * accQ[nt][2], accY[nt][3] + eg1 * accQ[nt][3]);
+                        }
+                    }
+                } else {
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+                        const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
+                                             dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+                        #pragma unroll
+                        for (int e = 0; e < 4; ++e) {
+                            const int row = rows[e];
+                            const int dv  = dvs[e];
+                            if (row < tt) {
+                                y_bh[static_cast<LongType>(t0 + row) * yS1 + static_cast<LongType>(dv0 + dv) * yS3] =
+                                    static_cast<T>(accY[nt][e] + eg_s[row] * accQ[nt][e]);
+                            }
+                        }
+                    }
+                }
+            } else {
                 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int row = rows[e];
-                    const int dv  = dvs[e];
-                    if (row < tt) {
-                        y_bh[static_cast<LongType>(t0 + row) * yS1 + static_cast<LongType>(dv0 + dv) * yS3] =
-                            static_cast<T>(accY[nt][e] + eg_s[row] * accQ[nt][e]);
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+                    const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
+                                         dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int row = rows[e];
+                        const int dv  = dvs[e];
+                        if (row < tt) {
+                            y_bh[static_cast<LongType>(t0 + row) * yS1 + static_cast<LongType>(dv0 + dv) * yS3] =
+                                static_cast<T>(accY[nt][e] + eg_s[row] * accQ[nt][e]);
+                        }
                     }
                 }
             }
@@ -2742,14 +2919,37 @@ SD_KERNEL void gdnChunkScanMmaKernel(
         const int dkSBase = wn24 * 16;
         for (LongType dt = 0; dt < Dk; dt += 64) {
             const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
-            for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
-                const int i  = p >> 6;
-                const int dd = p & 63;
-                float kv = 0.0f;
-                if (i < tt && dd < tw) {
-                    kv = static_cast<float>(k_bh[static_cast<LongType>(t0 + i) * kS1 + (dt + dd) * kS3]);
+            if constexpr (std::is_same<T, float>::value) {
+                if (kScanVec4 && tw == 64) {
+                    for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
+                        const int i  = p4 >> 4;
+                        const int d4 = (p4 & 15) << 2;
+                        const float4 vec = (i < tt)
+                            ? __ldg(reinterpret_cast<const float4*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + dt + d4))
+                            : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + d4) = vec;
+                    }
+                } else {
+                    for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                        const int i  = p >> 6;
+                        const int dd = p & 63;
+                        float kv = 0.0f;
+                        if (i < tt && dd < tw) {
+                            kv = static_cast<float>(k_bh[static_cast<LongType>(t0 + i) * kS1 + (dt + dd) * kS3]);
+                        }
+                        tile_s[i * GDN_MMA_K64_STRIDE + dd] = kv;
+                    }
                 }
-                tile_s[i * GDN_MMA_K64_STRIDE + dd] = kv;
+            } else {
+                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                    const int i  = p >> 6;
+                    const int dd = p & 63;
+                    float kv = 0.0f;
+                    if (i < tt && dd < tw) {
+                        kv = static_cast<float>(k_bh[static_cast<LongType>(t0 + i) * kS1 + (dt + dd) * kS3]);
+                    }
+                    tile_s[i * GDN_MMA_K64_STRIDE + dd] = kv;
+                }
             }
             __syncthreads();
 
