@@ -114,6 +114,7 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
   __shared__ int zRank;
   __shared__ const sd::LongType* zShapePtr;
   __shared__ const sd::LongType* zStridePtr;
+  __shared__ bool sameDense;
 
   if (threadIdx.x == 0) {
     length      = shape::length(xShapeInfo);
@@ -125,12 +126,137 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
     zRank       = shape::rank(zShapeInfo);
     zShapePtr   = shape::shapeOf(zShapeInfo);
     zStridePtr  = shape::stride(zShapeInfo);
+
+    const bool lenMatch = (length > 0) && (shape::length(zShapeInfo) == length);
+    auto isDenseC = [](int rank, const sd::LongType* shp, const sd::LongType* str, char ord) -> bool {
+      if (rank <= 0 || ord != 'c') return false;
+      sd::LongType expected = 1;
+      for (int d = rank - 1; d >= 0; --d) {
+        if (shp[d] > 1) {
+          if (str[d] != expected) return false;
+          expected *= shp[d];
+        }
+      }
+      return true;
+    };
+    auto isDenseF = [](int rank, const sd::LongType* shp, const sd::LongType* str, char ord) -> bool {
+      if (rank <= 0 || ord != 'f') return false;
+      sd::LongType expected = 1;
+      for (int d = 0; d < rank; ++d) {
+        if (shp[d] > 1) {
+          if (str[d] != expected) return false;
+          expected *= shp[d];
+        }
+      }
+      return true;
+    };
+    const char xOrd = shape::order(xShapeInfo);
+    const char zOrd = shape::order(zShapeInfo);
+    sameDense = lenMatch && (
+        (isDenseC(xRank, xShapePtr, xStridePtr, xOrd) && isDenseC(zRank, zShapePtr, zStridePtr, zOrd)) ||
+        (isDenseF(xRank, xShapePtr, xStridePtr, xOrd) && isDenseF(zRank, zShapePtr, zStridePtr, zOrd)));
   }
   __syncthreads();
 
   // do the transform
   const sd::LongType tid          = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+
+  if (sameDense) {
+    if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value) {
+      const uintptr_t xAddr = reinterpret_cast<uintptr_t>(x);
+      const uintptr_t zAddr = reinterpret_cast<uintptr_t>(z);
+      if constexpr (sizeof(X) == 4 && sizeof(Z) == 2) {
+        if ((xAddr & 15u) == 0u && (zAddr & 7u) == 0u && length >= 4) {
+          const sd::LongType vecLen = length >> 2;
+          const uint4* xVec = reinterpret_cast<const uint4*>(x);
+          uint2* zVec = reinterpret_cast<uint2*>(z);
+          for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+            const uint4 inRaw = __ldg(xVec + i);
+            const X* xv = reinterpret_cast<const X*>(&inRaw);
+            uint2 outRaw;
+            Z* zv = reinterpret_cast<Z*>(&outRaw);
+            zv[0] = OpType::op(xv[0], params);
+            zv[1] = OpType::op(xv[1], params);
+            zv[2] = OpType::op(xv[2], params);
+            zv[3] = OpType::op(xv[3], params);
+            zVec[i] = outRaw;
+          }
+          for (sd::LongType i = (vecLen << 2) + tid; i < length; i += totalThreads) {
+            z[i] = OpType::op(x[i], params);
+          }
+          return;
+        }
+      } else if constexpr (sizeof(X) == 2 && sizeof(Z) == 4) {
+        if ((xAddr & 7u) == 0u && (zAddr & 15u) == 0u && length >= 4) {
+          const sd::LongType vecLen = length >> 2;
+          const uint2* xVec = reinterpret_cast<const uint2*>(x);
+          uint4* zVec = reinterpret_cast<uint4*>(z);
+          for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+            const uint2 inRaw = __ldg(xVec + i);
+            const X* xv = reinterpret_cast<const X*>(&inRaw);
+            uint4 outRaw;
+            Z* zv = reinterpret_cast<Z*>(&outRaw);
+            zv[0] = OpType::op(xv[0], params);
+            zv[1] = OpType::op(xv[1], params);
+            zv[2] = OpType::op(xv[2], params);
+            zv[3] = OpType::op(xv[3], params);
+            zVec[i] = outRaw;
+          }
+          for (sd::LongType i = (vecLen << 2) + tid; i < length; i += totalThreads) {
+            z[i] = OpType::op(x[i], params);
+          }
+          return;
+        }
+      } else if constexpr (sizeof(X) == 2 && sizeof(Z) == 2) {
+        if ((xAddr & 15u) == 0u && (zAddr & 15u) == 0u && length >= 8) {
+          const sd::LongType vecLen = length >> 3;
+          const uint4* xVec = reinterpret_cast<const uint4*>(x);
+          uint4* zVec = reinterpret_cast<uint4*>(z);
+          for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+            const uint4 inRaw = __ldg(xVec + i);
+            const X* xv = reinterpret_cast<const X*>(&inRaw);
+            uint4 outRaw;
+            Z* zv = reinterpret_cast<Z*>(&outRaw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              zv[k] = OpType::op(xv[k], params);
+            }
+            zVec[i] = outRaw;
+          }
+          for (sd::LongType i = (vecLen << 3) + tid; i < length; i += totalThreads) {
+            z[i] = OpType::op(x[i], params);
+          }
+          return;
+        }
+      } else if constexpr (sizeof(X) == 4 && sizeof(Z) == 4) {
+        if ((xAddr & 15u) == 0u && (zAddr & 15u) == 0u && length >= 4) {
+          const sd::LongType vecLen = length >> 2;
+          const uint4* xVec = reinterpret_cast<const uint4*>(x);
+          uint4* zVec = reinterpret_cast<uint4*>(z);
+          for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+            const uint4 inRaw = __ldg(xVec + i);
+            const X* xv = reinterpret_cast<const X*>(&inRaw);
+            uint4 outRaw;
+            Z* zv = reinterpret_cast<Z*>(&outRaw);
+            zv[0] = OpType::op(xv[0], params);
+            zv[1] = OpType::op(xv[1], params);
+            zv[2] = OpType::op(xv[2], params);
+            zv[3] = OpType::op(xv[3], params);
+            zVec[i] = outRaw;
+          }
+          for (sd::LongType i = (vecLen << 2) + tid; i < length; i += totalThreads) {
+            z[i] = OpType::op(x[i], params);
+          }
+          return;
+        }
+      }
+    }
+    for (sd::LongType i = tid; i < length; i += totalThreads) {
+      z[i] = OpType::op(x[i], params);
+    }
+    return;
+  }
 
   for (sd::LongType i = tid; i < length; i += totalThreads) {
     sd::LongType coordsX[SD_MAX_RANK];
