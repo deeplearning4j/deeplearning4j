@@ -5157,19 +5157,21 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
     const LongType absOffset = in0->offset() + relOffset;
     if (absOffset < 0) return false;
     LongType outLen = 1;
+    LongType minDelta = 0;
     LongType maxDelta = 0;
     for (int d = 0; d < vRank; ++d) {
       if (vDims[d] <= 0) return false;
       outLen *= vDims[d];
       if (!denseC && vDims[d] > 1) {
-        if (vStrides[d] < 0) return false;
-        maxDelta += (vDims[d] - 1) * vStrides[d];
+        const LongType span = (vDims[d] - 1) * vStrides[d];
+        if (span < 0) minDelta += span;
+        else maxDelta += span;
       }
     }
     if (outLen <= 0 || outLen > in0->lengthOf()) return false;
     if (denseC) maxDelta = outLen - 1;
     const LongType bufElems = static_cast<LongType>(in0->dataBuffer()->getNumElements());
-    if (absOffset + maxDelta >= bufElems) return false;
+    if (absOffset + minDelta < 0 || absOffset + maxDelta >= bufElems) return false;
 
     // Zero-lock, zero-alloc exact reuse check directly against stack dims/strides.
     // Note: existing->shapeInfo() has ARRAY_IS_VIEW set, so never compare with equalsStrict
@@ -5439,6 +5441,7 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
             int outRank = 0;
             LongType viewOffset = 0;
             bool valid = true;
+            bool isEmptyOut = false;
             for (int d = 0; d < xRank; ++d) {
               const LongType dim = inDims[d];
               if (dim <= 0) { valid = false; break; }
@@ -5448,31 +5451,127 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
               } else if (d < nB) {
                 specIdx = d;
               }
-              const LongType step = (specIdx >= 0) ? sStack[specIdx] : 1;
-              if (step <= 0) { valid = false; break; }
+              LongType step = (specIdx >= 0) ? sStack[specIdx] : 1;
+              if (step == 0) step = 1;
               const bool shrinkAxis = (specIdx >= 0 && (shrinkAxisMask & (1LL << specIdx)) != 0);
               if (shrinkAxis) {
+                if (step < 0) { valid = false; break; }
                 LongType b = bStack[specIdx];
                 if (b < 0) b += dim;
                 if (b < 0 || b >= dim) { valid = false; break; }
                 viewOffset += b * inStrides[d];
                 continue;
               }
-              LongType b = (specIdx >= 0 && !(beginMask & (1LL << specIdx))) ? bStack[specIdx] : 0;
-              LongType e = (specIdx >= 0 && !(endMask & (1LL << specIdx))) ? eStack[specIdx] : dim;
-              if (b < 0) b += dim;
-              if (e < 0) e += dim;
-              if (b < 0) b = 0;
-              else if (b > dim) b = dim;
-              if (e < 0) e = 0;
-              else if (e > dim) e = dim;
-              if (e <= b) { valid = false; break; }
-              outDims[outRank] = (e - b + step - 1) / step;
-              outStrides[outRank] = inStrides[d] * step;
-              viewOffset += b * inStrides[d];
-              ++outRank;
+              if (step > 0) {
+                LongType b = (specIdx >= 0 && !(beginMask & (1LL << specIdx))) ? bStack[specIdx] : 0;
+                LongType e = (specIdx >= 0 && !(endMask & (1LL << specIdx))) ? eStack[specIdx] : dim;
+                if (b < 0) b += dim;
+                if (e < 0) e += dim;
+                if (b < 0) b = 0;
+                else if (b > dim) b = dim;
+                if (e < 0) e = 0;
+                else if (e > dim) e = dim;
+                if (e <= b) {
+                  outDims[outRank] = 0;
+                  outStrides[outRank] = 1;
+                  isEmptyOut = true;
+                } else {
+                  outDims[outRank] = (e - b + step - 1) / step;
+                  outStrides[outRank] = inStrides[d] * step;
+                  viewOffset += b * inStrides[d];
+                }
+                ++outRank;
+              } else {
+                // Negative step (matches strided_slice.cpp canonical clamping on [-1, dim - 1]).
+                LongType b = (specIdx >= 0 && !(beginMask & (1LL << specIdx))) ? bStack[specIdx] : (dim - 1);
+                LongType e = (specIdx >= 0 && !(endMask & (1LL << specIdx))) ? eStack[specIdx] : -1;
+                if (specIdx >= 0 && !(beginMask & (1LL << specIdx))) {
+                  if (b < 0) b += dim;
+                  if (b < -1) b = -1;
+                  else if (b > dim - 1) b = dim - 1;
+                }
+                if (specIdx >= 0 && !(endMask & (1LL << specIdx))) {
+                  if (e < 0) e += dim;
+                  if (e < -1) e = -1;
+                  else if (e > dim - 1) e = dim - 1;
+                }
+                if (b <= e) {
+                  outDims[outRank] = 0;
+                  outStrides[outRank] = 1;
+                  isEmptyOut = true;
+                } else {
+                  const LongType absStep = -step;
+                  outDims[outRank] = (b - e + absStep - 1) / absStep;
+                  outStrides[outRank] = inStrides[d] * step;
+                  viewOffset += b * inStrides[d];
+                }
+                ++outRank;
+              }
             }
-            if (valid && outRank >= 0) {
+            if (valid && isEmptyOut && outRank >= 1) {
+              // Wave 118 CPU: Fast inline empty-output strided_slice (e.g. Piper slots 1502/1555/1664/2385/3106).
+              NDArray* outArr = outputSlots[outSi];
+              if (isCpuReplaceableShapePrepassPlaceholder(allowPlaceholderReplace, outArr, slotOwnership, outSi)) {
+                outArr = nullptr;
+              }
+              if (outArr != nullptr && outArr->isEmpty() && outArr->dataType() == dt &&
+                  outArr->rankOf() == outRank && outArr->ordering() == 'c') {
+                bool match = true;
+                for (int d = 0; d < outRank; ++d) {
+                  if (outArr->sizeAt(d) != outDims[d]) { match = false; break; }
+                }
+                if (match) {
+                  dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                  slot.bumpGeneration();
+                  return true;
+                }
+              }
+              if (outArr == nullptr) {
+                const LongType* emptyShape = nullptr;
+                if (!slot.shapeCache.cachedOutputShapes.empty()) {
+                  const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
+                  if (cached != nullptr && !ArrayOptions::isView(cached) &&
+                      ArrayOptions::dataType(cached) == dt && shape::isEmptyConst(cached) &&
+                      shape::rank(cached) == outRank && shape::order(cached) == 'c') {
+                    bool match = true;
+                    const LongType* cDims = shape::shapeOf(cached);
+                    for (int d = 0; d < outRank; ++d) {
+                      if (cDims[d] != outDims[d]) { match = false; break; }
+                    }
+                    if (match) emptyShape = cached;
+                  }
+                }
+                if (emptyShape == nullptr) {
+                  std::vector<LongType> emptyVec(outDims, outDims + outRank);
+                  emptyShape = ConstantShapeHelper::getInstance().emptyShapeInfoWithShape(dt, emptyVec);
+                }
+                if (emptyShape != nullptr) {
+                  NDArray* fresh = new NDArray(const_cast<LongType*>(emptyShape), dt, false,
+                                               LaunchContext::defaultContext(), false);
+                  plan->writeOutputSlot(outSi, fresh, "normal-alloc-empty-strided-slice");
+                  if (slot.shapeCache.cachedOutputShapes.empty()) {
+                    slot.shapeCache.cachedOutputShapes.push_back(emptyShape);
+                  } else {
+                    slot.shapeCache.cachedOutputShapes[0] = emptyShape;
+                  }
+                  if (contextPool != nullptr && contextPool[targetSlotIdx] != nullptr) {
+                    contextPool[targetSlotIdx]->setOutputArray(0, fresh);
+                  }
+                  if (updateOwnershipNow && slotOwnership != nullptr) {
+                    resetSlotBufferOwnership(slotOwnership, totalOutputSlots, outSi);
+                    auto& info = slotOwnership[outSi];
+                    info.deviceId = (fresh->dataBuffer() != nullptr) ? fresh->dataBuffer()->deviceId() : -1;
+                    info.ownership = BufferOwnership::SLOT_OWNED;
+                    info.parentSlotIdx = -1;
+                    info.dataBuffer = fresh->dataBuffer();
+                  }
+                  dirtySlotGenerations[outSi] = currentDirtyGeneration;
+                  slot.bumpGeneration();
+                  return true;
+                }
+              }
+            }
+            if (valid && !isEmptyOut && outRank >= 0) {
               if (installViewOutput(in0, in0Src, outRank, outDims, outStrides,
                                     outRank == 0 ? 'c' : in0->ordering(),
                                     /*denseC=*/(outRank == 0), viewOffset)) {
@@ -6971,20 +7070,27 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           in0->rankOf() <= SD_MAX_RANK && !in0->hasPaddedBuffer() &&
           in0->dataBuffer() != nullptr && in0->dataBuffer()->primary() != nullptr &&
           !DataTypeUtils::isS(in0->dataType()) &&
-          (in0->rankOf() == 1 || in0->ordering() == 'c') && shape::isDenseRowMajor(in0->shapeInfo()) &&
           padArr != nullptr && !padArr->isEmpty() && !padArr->hasPaddedBuffer() &&
           padArr->dataBuffer() != nullptr && padArr->dataBuffer()->primary() != nullptr &&
           padArr->rankOf() == 2 && padArr->sizeAt(0) == in0->rankOf() && padArr->sizeAt(1) == 2 &&
           (padArr->dataType() == DataType::INT64 || padArr->dataType() == DataType::INT32) &&
           padArr->ordering() == 'c' && shape::isDenseRowMajor(padArr->shapeInfo())) {
         const int rank = in0->rankOf();
+        const bool inDense = (rank == 1 || in0->ordering() == 'c') && shape::isDenseRowMajor(in0->shapeInfo());
+        bool inStridesOk = inDense;
+        if (!inDense) {
+          inStridesOk = true;
+          for (int d = 0; d < rank; ++d) {
+            if (in0->strideAt(d) < 0) { inStridesOk = false; break; }
+          }
+        }
         const DataType dt = in0->dataType();
         const size_t elemSz = in0->sizeOfT();
         LongType padBefore[SD_MAX_RANK];
         LongType padAfter[SD_MAX_RANK];
         LongType inDims[SD_MAX_RANK];
         LongType outDims[SD_MAX_RANK];
-        bool dimsOk = (elemSz > 0);
+        bool dimsOk = (elemSz > 0 && inStridesOk);
         int paddedAxisCount = 0;
         int singlePadAxis = rank - 1;
         LongType totalOutElems = 1;
@@ -7054,11 +7160,14 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
           }
         }
         const bool canRunSingleAxis =
-            dimsOk && padValOk && paddedAxisCount <= 1 &&
+            inDense && dimsOk && padValOk && paddedAxisCount <= 1 &&
             (mode != 0 || isZeroPadVal || elemSz == 1 || elemSz == 2 || elemSz == 4 || elemSz == 8);
+        const bool canRunStridedLastAxis =
+            !inDense && dimsOk && padValOk && mode == 0 && paddedAxisCount <= 1 &&
+            singlePadAxis == rank - 1 && (elemSz == 4 || elemSz == 8);
         const bool canRunMultiAxisZero =
-            dimsOk && padValOk && paddedAxisCount > 1 && mode == 0 && isZeroPadVal;
-        if (canRunSingleAxis || canRunMultiAxisZero) {
+            inDense && dimsOk && padValOk && paddedAxisCount > 1 && mode == 0 && isZeroPadVal;
+        if (canRunSingleAxis || canRunStridedLastAxis || canRunMultiAxisZero) {
           const LongType* outShape = nullptr;
           if (!slot.shapeCache.cachedOutputShapes.empty()) {
             const LongType* cached = slot.shapeCache.cachedOutputShapes[0];
@@ -7083,7 +7192,66 @@ static bool tryExecuteCpuInlineViewOrMetaSlot(
             const auto* srcBase = static_cast<const uint8_t*>(in0->bufferWithOffset(0));
             auto* dstBase = static_cast<uint8_t*>(outArr->bufferWithOffset(0));
             const size_t totalOutBytes = static_cast<size_t>(totalOutElems) * elemSz;
-            if (canRunSingleAxis) {
+            if (canRunStridedLastAxis) {
+              // Wave 118 CPU: Non-dense strided-view CONSTANT last-axis pad (e.g. Piper
+              // slots 1493/2214/2935: [1,1,256,9]{strides=[7424,7424,1,256]} -> [1,1,256,11]).
+              const LongType inW = inDims[rank - 1];
+              const LongType outW = outDims[rank - 1];
+              const LongType pL = padBefore[rank - 1];
+              const LongType pR = padAfter[rank - 1];
+              const LongType sLast = in0->strideAt(rank - 1);
+              LongType outer = 1;
+              for (int d = 0; d < rank - 1; ++d) outer *= inDims[d];
+              if (elemSz == 4) {
+                uint32_t v32 = 0;
+                if (!isZeroPadVal) std::memcpy(&v32, &padBits, 4);
+                const auto* src32 = reinterpret_cast<const uint32_t*>(srcBase);
+                auto* dst32 = reinterpret_cast<uint32_t*>(dstBase);
+                if (rank == 4 && inDims[0] == 1 && inDims[1] == 1) {
+                  const LongType rowStride = in0->strideAt(2);
+                  for (LongType r = 0; r < outer; ++r) {
+                    const uint32_t* sRow = src32 + r * rowStride;
+                    uint32_t* dRow = dst32 + r * outW;
+                    for (LongType i = 0; i < pL; ++i) dRow[i] = v32;
+                    for (LongType k = 0; k < inW; ++k) dRow[pL + k] = sRow[k * sLast];
+                    for (LongType i = 0; i < pR; ++i) dRow[pL + inW + i] = v32;
+                  }
+                } else {
+                  LongType coords[SD_MAX_RANK] = {};
+                  for (LongType r = 0; r < outer; ++r) {
+                    LongType rowOff = 0;
+                    for (int d = 0; d < rank - 1; ++d) rowOff += coords[d] * in0->strideAt(d);
+                    const uint32_t* sRow = src32 + rowOff;
+                    uint32_t* dRow = dst32 + r * outW;
+                    for (LongType i = 0; i < pL; ++i) dRow[i] = v32;
+                    for (LongType k = 0; k < inW; ++k) dRow[pL + k] = sRow[k * sLast];
+                    for (LongType i = 0; i < pR; ++i) dRow[pL + inW + i] = v32;
+                    for (int d = rank - 2; d >= 0; --d) {
+                      if (++coords[d] < inDims[d]) break;
+                      coords[d] = 0;
+                    }
+                  }
+                }
+              } else {
+                const uint64_t v64 = isZeroPadVal ? 0ull : padBits;
+                const auto* src64 = reinterpret_cast<const uint64_t*>(srcBase);
+                auto* dst64 = reinterpret_cast<uint64_t*>(dstBase);
+                LongType coords[SD_MAX_RANK] = {};
+                for (LongType r = 0; r < outer; ++r) {
+                  LongType rowOff = 0;
+                  for (int d = 0; d < rank - 1; ++d) rowOff += coords[d] * in0->strideAt(d);
+                  const uint64_t* sRow = src64 + rowOff;
+                  uint64_t* dRow = dst64 + r * outW;
+                  for (LongType i = 0; i < pL; ++i) dRow[i] = v64;
+                  for (LongType k = 0; k < inW; ++k) dRow[pL + k] = sRow[k * sLast];
+                  for (LongType i = 0; i < pR; ++i) dRow[pL + inW + i] = v64;
+                  for (int d = rank - 2; d >= 0; --d) {
+                    if (++coords[d] < inDims[d]) break;
+                    coords[d] = 0;
+                  }
+                }
+              }
+            } else if (canRunSingleAxis) {
               if (paddedAxisCount == 0) {
                 std::memcpy(dstBase, srcBase, totalOutBytes);
               } else {
