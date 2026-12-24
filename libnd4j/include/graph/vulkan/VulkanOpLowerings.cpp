@@ -983,6 +983,14 @@ mlir::LogicalResult emitVulkanDynamicReduce(
     const kernelspec::RuntimeShapeTableLayout& layout,
     const std::vector<VulkanDynamicReduceEpilogueStep>& epilogues);
 
+mlir::LogicalResult emitVulkanDynamicPureMap(
+    mlir::scf::ExecuteRegionOp op, mlir::PatternRewriter& rewriter, mlir::func::FuncOp func,
+    const std::vector<kernelspec::RowDispatch>& members,
+    const kernelspec::DispatchKernel& kernel,
+    const std::vector<std::vector<kernelspec::RangeSource>>& memberInputs,
+    const std::vector<std::vector<int>>& memberOutputs,
+    const kernelspec::KernelStage& leadStage);
+
 /// The fused-range analogue of RowDispatchToSpirv: decodes
 /// kVulkanRowDispatchRangeAttr's list of carrier-normalized SlotDescriptors
 /// plus kVulkanRowDispatchRangeOutputsAttr's externally-visible output ids,
@@ -1104,6 +1112,27 @@ struct RowDispatchRangeToSpirv : public mlir::OpRewritePattern<mlir::scf::Execut
                 rangePlan.kernel.shapeTableLayout,
                 reduceRangePlan.epilogues))) {
           return mlir::success();
+        }
+      }
+    }
+    if (stage.getInt() == 0 && !members.empty()) {
+      bool allDynamicPureMap = true;
+      for (const kernelspec::RowDispatch& m : members) {
+        if (m.kind != kernelspec::RowProgramKind::MAP || !m.mapReadsShapeTableExtents) {
+          allDynamicPureMap = false;
+          break;
+        }
+      }
+      if (allDynamicPureMap) {
+        const kernelspec::DispatchRangePlan rangePlan = kernelspec::planDispatchRange(members, segmentOutputs);
+        if (rangePlan.ok() && rangePlan.producer < 0) {
+          const kernelspec::KernelStages rStages =
+              kernelspec::dispatchRangeStages(members, rangePlan, vulkanKernelLane().traits);
+          if (rStages.ok() && rStages.stages.size() == 1 &&
+              mlir::succeeded(emitVulkanDynamicPureMap(op, rewriter, func, members, rangePlan.kernel,
+                                                       rangePlan.inputs, rangePlan.outputs, rStages.stages[0]))) {
+            return mlir::success();
+          }
         }
       }
     }
@@ -13426,6 +13455,578 @@ class VulkanDynamicCastToSpirv final
   }
 };
 
+/// Wave 115: Unified 32-bit dynamic pure-`MAP` SPIR-V lowering for both
+/// standalone `RowProgramKind::MAP` ops (`add`, `subtract`, `multiply`, ...)
+/// and fused pure-`MAP` ranges (`range:multiply+add+multiply+sin+...(7):0`,
+/// `range:add+add+multiply+add+...(9):0`, `range:multiply+add+leakyrelu:0`, ...).
+/// Eliminates:
+///   1. 64-bit `index` `DivUIOp`/`RemUIOp` coordinate decomposition (which
+///      lowered to ~70-inst 64-bit division on desktop and 64-iter software
+///      bit-by-bit loops on Pi 4B V3D `-INT64` because `totalRows = prod(ext)`
+///      had no 32-bit range proof).
+///   2. Redundant per-member/per-input `decomposeRuntime` and `stridedElementOffset`
+///      on flat C-contiguous operands (`inOff + row` / `outOff + row`, 0 divs/muls)
+///      and channel-broadcast operands (1 single shared 32-bit `divui` across all
+///      members in the range, skipping `remui` when outer extents are 1).
+///   3. Per-store `coordinatesInside` branch overhead (`row < totalRows` already
+///      bounds every output coordinate).
+///   4. Redundant SSBO reloads across `sin`/`cos` outlined cold helpers by
+///      memoizing each unique `(arg, axes)` read per invocation.
+/// All scalar math delegates directly to central `emitKernelExprMapPositions`
+/// for 0-ULP bit-exact parity across every dtype and op.
+mlir::LogicalResult emitVulkanDynamicPureMap(
+    mlir::scf::ExecuteRegionOp op, mlir::PatternRewriter& rewriter, mlir::func::FuncOp func,
+    const std::vector<kernelspec::RowDispatch>& members,
+    const kernelspec::DispatchKernel& kernel,
+    const std::vector<std::vector<kernelspec::RangeSource>>& memberInputs,
+    const std::vector<std::vector<int>>& memberOutputs,
+    const kernelspec::KernelStage& leadStage) {
+  if (members.empty() || members.size() != memberInputs.size() || members.size() != memberOutputs.size()) {
+    return mlir::failure();
+  }
+  const kernelspec::DeviceProfile& device = members.front().slot.device;
+  if (leadStage.lanes != 0 || leadStage.rowExtents.empty() || !leadStage.scratch.empty()) {
+    return mlir::failure();
+  }
+  if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+      kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32) {
+    return mlir::failure();
+  }
+  const size_t numKernelInputs = kernel.inputs.size();
+  const size_t numKernelOutputs = kernel.outputs.size();
+  if (numKernelOutputs == 0 || func.getNumArguments() != numKernelInputs + numKernelOutputs + 1) {
+    return mlir::failure();
+  }
+  size_t tensorInputs = 0;
+  while (tensorInputs < numKernelInputs &&
+         kernel.inputs[tensorInputs].role != kernelspec::OperandRole::RUNTIME_STATE) {
+    ++tensorInputs;
+  }
+  for (size_t i = tensorInputs; i < numKernelInputs; ++i) {
+    if (kernel.inputs[i].role != kernelspec::OperandRole::RUNTIME_STATE) return mlir::failure();
+  }
+
+  const size_t yRank = kernel.outputs[0].shape.size();
+  if (yRank == 0 || leadStage.rowExtents.size() != yRank) return mlir::failure();
+  for (const kernelspec::SlotOperand& outOp : kernel.outputs) {
+    if (outOp.shape.size() != yRank) return mlir::failure();
+  }
+
+  mlir::Value shapeTableMem = func.getArgument(static_cast<unsigned>(kernel.shapeTableInput));
+  mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(numKernelInputs + numKernelOutputs));
+  if (!memrefMatchesDataType(shapeTableMem, DataType::INT32)) return mlir::failure();
+  auto offMemTy = llvm::dyn_cast<mlir::MemRefType>(offsetsMem.getType());
+  if (!offMemTy || offMemTy.getRank() != 1) return mlir::failure();
+
+  for (size_t o = 0; o < numKernelOutputs; ++o) {
+    auto outMemTy = llvm::dyn_cast<mlir::MemRefType>(
+        func.getArgument(static_cast<unsigned>(numKernelInputs + o)).getType());
+    if (!outMemTy || outMemTy.getRank() != 1) return mlir::failure();
+  }
+
+  // Validate space extent sources in SHAPE_TABLE.
+  std::vector<std::pair<kernelspec::ShapeTableOperandRef, int32_t>> spaceExtRefs;
+  spaceExtRefs.reserve(yRank);
+  for (size_t a = 0; a < yRank; ++a) {
+    const kernelspec::KernelStageExtent& ext = leadStage.rowExtents[a];
+    if (ext.argument >= 0 && static_cast<size_t>(ext.argument) < tensorInputs) {
+      if (ext.axis < 0 || static_cast<size_t>(ext.axis) >= kernel.inputs[static_cast<size_t>(ext.argument)].shape.size()) {
+        return mlir::failure();
+      }
+      spaceExtRefs.push_back(
+          {{kernelspec::ShapeTableOperandKind::INPUT, ext.argument}, static_cast<int32_t>(ext.axis)});
+    } else if (ext.argument >= static_cast<int>(numKernelInputs) &&
+               static_cast<size_t>(ext.argument) - numKernelInputs < numKernelOutputs) {
+      if (ext.axis < 0 || static_cast<size_t>(ext.axis) >= yRank) return mlir::failure();
+      spaceExtRefs.push_back(
+          {{kernelspec::ShapeTableOperandKind::OUTPUT, ext.argument - static_cast<int>(numKernelInputs)},
+           static_cast<int32_t>(ext.axis)});
+    } else {
+      return mlir::failure();
+    }
+  }
+
+  struct ReadSpec {
+    int arg = -1;
+    std::vector<int> axes;
+    int mappedAxisCount = 0;
+    int singleSpaceAxis = -1;
+    bool isFullRankCandidate = false;
+  };
+  struct BoundWordBinding {
+    int stream = -1;
+    int arg = -1;
+  };
+  struct EdgeBinding {
+    int stream = -1;
+    int producerMember = -1;
+    int producerOutput = -1;
+  };
+  struct ExtReadBinding {
+    int stream = -1;
+    size_t readIdx = 0;
+  };
+  struct MemberPlan {
+    kernelspec::KernelStages ownStages;
+    std::vector<BoundWordBinding> boundWords;
+    std::vector<EdgeBinding> internalEdges;
+    std::vector<ExtReadBinding> extReads;
+  };
+
+  const auto& tables = vulkanKernelLane();
+  std::vector<ReadSpec> reads;
+  std::vector<int> boundWordArgs;
+  std::vector<bool> argNeedsStrides(tensorInputs, false);
+  std::vector<MemberPlan> memberPlans(members.size());
+
+  for (size_t m = 0; m < members.size(); ++m) {
+    const kernelspec::RowDispatch& md = members[m];
+    if (md.kind != kernelspec::RowProgramKind::MAP || !md.mapReadsShapeTableExtents || !md.map.admitted() ||
+        md.map.indexRead.present || !md.shiftedReads.empty() || md.map.outputs.empty() ||
+        md.map.space.size() != yRank) {
+      return mlir::failure();
+    }
+    for (const kernelspec::KernelExprMapOutput& out : md.map.outputs) {
+      if (kernelspec::kernelExprMapFolds(out) || out.shape.size() != yRank) return mlir::failure();
+    }
+    if (memberOutputs[m].size() < md.map.outputs.size()) return mlir::failure();
+    for (size_t k = 0; k < md.map.outputs.size(); ++k) {
+      const int target = memberOutputs[m][k];
+      if (target >= 0 && static_cast<size_t>(target) >= numKernelOutputs) return mlir::failure();
+    }
+    memberPlans[m].ownStages = kernelspec::dispatchStages(md, tables.traits);
+    if (!memberPlans[m].ownStages.ok() || memberPlans[m].ownStages.stages.size() != 1 ||
+        memberPlans[m].ownStages.stages[0].lanes != 0 || !memberPlans[m].ownStages.stages[0].scratch.empty()) {
+      return mlir::failure();
+    }
+    for (const kernelspec::KernelExprMapInput& inp : md.map.inputs) {
+      if (kernelspec::kernelExprMapFills(inp)) continue;
+      if (inp.boundWord >= 0) {
+        const size_t wordOrdinal =
+            md.slot.inputs.size() + static_cast<size_t>(kernelspec::runtimeBoundWordState(md, inp.boundWord));
+        if (wordOrdinal >= memberInputs[m].size()) return mlir::failure();
+        const kernelspec::RangeSource& src = memberInputs[m][wordOrdinal];
+        if (src.internal() || src.scratchBound() || src.outputBound() || src.scratchRetype != DataType::UNKNOWN ||
+            src.argument < 0 || static_cast<size_t>(src.argument) >= numKernelInputs) {
+          return mlir::failure();
+        }
+        auto argTy = llvm::dyn_cast<mlir::MemRefType>(func.getArgument(static_cast<unsigned>(src.argument)).getType());
+        if (!argTy || argTy.getRank() != 1) return mlir::failure();
+        memberPlans[m].boundWords.push_back(BoundWordBinding{inp.stream, src.argument});
+        if (std::find(boundWordArgs.begin(), boundWordArgs.end(), src.argument) == boundWordArgs.end()) {
+          boundWordArgs.push_back(src.argument);
+        }
+        continue;
+      }
+      if (inp.stream < 0 || static_cast<size_t>(inp.stream) >= md.slot.inputs.size() ||
+          static_cast<size_t>(inp.stream) >= memberInputs[m].size()) {
+        return mlir::failure();
+      }
+      const kernelspec::RangeSource& src = memberInputs[m][static_cast<size_t>(inp.stream)];
+      if (src.scratchBound() || src.outputBound() || src.scratchRetype != DataType::UNKNOWN) {
+        return mlir::failure();
+      }
+      if (src.internal()) {
+        if (src.member < 0 || static_cast<size_t>(src.member) >= m || src.output < 0 ||
+            static_cast<size_t>(src.output) >= members[static_cast<size_t>(src.member)].map.outputs.size()) {
+          return mlir::failure();
+        }
+        memberPlans[m].internalEdges.push_back(EdgeBinding{inp.stream, src.member, src.output});
+        continue;
+      }
+      if (src.argument < 0 || static_cast<size_t>(src.argument) >= tensorInputs) return mlir::failure();
+      const auto& inOp = kernel.inputs[static_cast<size_t>(src.argument)];
+      const auto& memberInOp = md.slot.inputs[static_cast<size_t>(inp.stream)];
+      if (inOp.shape.size() != memberInOp.shape.size()) return mlir::failure();
+      auto argTy = llvm::dyn_cast<mlir::MemRefType>(func.getArgument(static_cast<unsigned>(src.argument)).getType());
+      if (!argTy || argTy.getRank() != 1) return mlir::failure();
+      std::vector<int> axes;
+      if (!kernelspec::kernelExprReadAxes(memberInOp.shape, inp.read, md.map.space, axes) || axes.size() != yRank) {
+        return mlir::failure();
+      }
+      int mappedCount = 0;
+      int singleAxis = -1;
+      for (size_t a = 0; a < yRank; ++a) {
+        if (axes[a] >= 0) {
+          if (static_cast<size_t>(axes[a]) >= inOp.shape.size()) return mlir::failure();
+          ++mappedCount;
+          singleAxis = static_cast<int>(a);
+        }
+      }
+      if (mappedCount > 0) argNeedsStrides[static_cast<size_t>(src.argument)] = true;
+      size_t readIdx = reads.size();
+      for (size_t r = 0; r < reads.size(); ++r) {
+        if (reads[r].arg == src.argument && reads[r].axes == axes) {
+          readIdx = r;
+          break;
+        }
+      }
+      if (readIdx == reads.size()) {
+        ReadSpec spec;
+        spec.arg = src.argument;
+        spec.axes = std::move(axes);
+        spec.mappedAxisCount = mappedCount;
+        spec.singleSpaceAxis = (mappedCount == 1) ? singleAxis : -1;
+        spec.isFullRankCandidate = (mappedCount >= 2 || static_cast<size_t>(mappedCount) == yRank);
+        reads.push_back(std::move(spec));
+      }
+      memberPlans[m].extReads.push_back(ExtReadBinding{inp.stream, readIdx});
+    }
+  }
+
+  // Validate layout has every needed word before mutating IR.
+  const kernelspec::RuntimeShapeTableLayout& layout = kernel.shapeTableLayout;
+  if (layout.words() <= 0) return mlir::failure();
+
+  rewriter.setInsertionPoint(op);
+  const mlir::Location loc = op.getLoc();
+  const mlir::Type idxTy = rewriter.getIndexType();
+  const mlir::IntegerType i32Ty = rewriter.getI32Type();
+  const mlir::Value oneI32 = rewriter.create<mlir::arith::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(1));
+  const mlir::Value trueI1 =
+      rewriter.create<mlir::arith::ConstantOp>(loc, rewriter.getI1Type(), rewriter.getBoolAttr(true));
+  const mlir::Value zeroIdx = kernelspec::spirvIdxConst(rewriter, loc, 0);
+
+  const kernelspec::StageSchedule sched =
+      kernelspec::spirvStageSchedule(leadStage.rows, leadStage.lanes, /*dynamicRows=*/true, device);
+  const mlir::Value rawGrid = rewriter.create<mlir::memref::LoadOp>(loc, offsetsMem, mlir::ValueRange{zeroIdx});
+  const mlir::Value launchGridX = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, rawGrid);
+  mlir::gpu::LaunchOp launch = kernelspec::spirvCreateGpuLaunch(rewriter, loc, launchGridX, sched.blockSize);
+  rewriter.setInsertionPointToStart(&launch.getBody().front());
+
+  int64_t extLow = 0, extHigh = 0;
+  const bool haveExtRange =
+      kernelspec::runtimeShapeTableExtentRange(kernelspec::IndexWidthClass::NARROW, extLow, extHigh);
+  const mlir::DenseI64ArrayAttr extRangeAttr =
+      haveExtRange ? rewriter.getDenseI64ArrayAttr({extLow, extHigh}) : mlir::DenseI64ArrayAttr();
+
+  // 1. Load live space extents in 32-bit i32 and compute C-contiguous strides & unit flags.
+  std::vector<mlir::Value> spaceExtI32(yRank);
+  std::vector<mlir::Value> axisIsUnit(yRank);
+  for (size_t a = 0; a < yRank; ++a) {
+    spaceExtI32[a] = DynamicLaunchHelper::loadExtentI32(
+        rewriter, loc, shapeTableMem, layout, extRangeAttr, spaceExtRefs[a].first, spaceExtRefs[a].second);
+    axisIsUnit[a] = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, spaceExtI32[a], oneI32);
+  }
+  std::vector<mlir::Value> yContigStrI32(yRank);
+  yContigStrI32[yRank - 1] = oneI32;
+  for (size_t a = yRank - 1; a-- > 0;) {
+    yContigStrI32[a] = rewriter.create<mlir::arith::MulIOp>(loc, yContigStrI32[a + 1], spaceExtI32[a + 1]);
+  }
+  std::vector<mlir::Value> prefixIsUnit(yRank);
+  prefixIsUnit[0] = trueI1;
+  for (size_t a = 1; a < yRank; ++a) {
+    prefixIsUnit[a] = rewriter.create<mlir::arith::AndIOp>(loc, prefixIsUnit[a - 1], axisIsUnit[a - 1]);
+  }
+
+  mlir::Value totalRowsI32 = spaceExtI32[0];
+  for (size_t a = 1; a < yRank; ++a) {
+    totalRowsI32 = rewriter.create<mlir::arith::MulIOp>(loc, totalRowsI32, spaceExtI32[a]);
+  }
+  const mlir::Value totalRows = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, totalRowsI32);
+  const mlir::Value rowsPerGroup = kernelspec::spirvIdxConst(rewriter, loc, sched.rowsPerGroup);
+  const mlir::Value rowGroups = rewriter.create<mlir::arith::DivUIOp>(
+      loc,
+      rewriter.create<mlir::arith::AddIOp>(
+          loc, totalRows,
+          rewriter.create<mlir::arith::SubIOp>(loc, rowsPerGroup, kernelspec::spirvIdxConst(rewriter, loc, 1))),
+      rowsPerGroup);
+
+  // 2. Hoist BOUND_WORDS scalar loads and rank-0/all-broadcast scalar input loads outside the loop.
+  std::vector<mlir::Value> argOff(numKernelInputs);
+  std::vector<std::vector<mlir::Value>> inStrI32(tensorInputs);
+  std::vector<std::vector<mlir::Value>> inStrIdx(tensorInputs);
+  for (size_t arg = 0; arg < tensorInputs; ++arg) {
+    bool used = argNeedsStrides[arg];
+    if (!used) {
+      for (const ReadSpec& r : reads) {
+        if (static_cast<size_t>(r.arg) == arg) {
+          used = true;
+          break;
+        }
+      }
+    }
+    if (!used) continue;
+    argOff[arg] = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, static_cast<int>(arg));
+    if (argNeedsStrides[arg]) {
+      const size_t inRank = kernel.inputs[arg].shape.size();
+      inStrI32[arg].resize(inRank);
+      inStrIdx[arg].resize(inRank);
+      const kernelspec::ShapeTableOperandRef inRef{kernelspec::ShapeTableOperandKind::INPUT, static_cast<int32_t>(arg)};
+      for (size_t ia = 0; ia < inRank; ++ia) {
+        const int32_t word = layout.strideWord(inRef, static_cast<int32_t>(ia));
+        inStrI32[arg][ia] = rewriter.create<mlir::memref::LoadOp>(
+            loc, shapeTableMem, mlir::ValueRange{kernelspec::spirvIdxConst(rewriter, loc, word)});
+        inStrIdx[arg][ia] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, inStrI32[arg][ia]);
+      }
+    }
+  }
+
+  llvm::DenseMap<int, mlir::Value> hoistedBoundWords;
+  for (int arg : boundWordArgs) {
+    const mlir::Value off = kernelspec::spirvArgumentElementOffset(rewriter, loc, offsetsMem, arg);
+    hoistedBoundWords[arg] =
+        rewriter.create<mlir::memref::LoadOp>(loc, func.getArgument(static_cast<unsigned>(arg)), mlir::ValueRange{off});
+  }
+
+  std::vector<mlir::Value> hoistedScalarReads(reads.size());
+  for (size_t r = 0; r < reads.size(); ++r) {
+    if (reads[r].mappedAxisCount == 0) {
+      const int arg = reads[r].arg;
+      hoistedScalarReads[r] = rewriter.create<mlir::memref::LoadOp>(
+          loc, func.getArgument(static_cast<unsigned>(arg)), mlir::ValueRange{argOff[static_cast<size_t>(arg)]});
+    }
+  }
+
+  std::vector<mlir::Value> outOff(numKernelOutputs);
+  std::vector<std::vector<mlir::Value>> outStrI32(numKernelOutputs);
+  std::vector<std::vector<mlir::Value>> outStrIdx(numKernelOutputs);
+  mlir::Value fastFlatAndBcast = trueI1;
+
+  for (size_t o = 0; o < numKernelOutputs; ++o) {
+    outOff[o] = kernelspec::spirvArgumentElementOffset(
+        rewriter, loc, offsetsMem, static_cast<int>(numKernelInputs + o));
+    outStrI32[o].resize(yRank);
+    outStrIdx[o].resize(yRank);
+    const kernelspec::ShapeTableOperandRef outRef{kernelspec::ShapeTableOperandKind::OUTPUT, static_cast<int32_t>(o)};
+    for (size_t a = 0; a < yRank; ++a) {
+      const int32_t word = layout.strideWord(outRef, static_cast<int32_t>(a));
+      outStrI32[o][a] = rewriter.create<mlir::memref::LoadOp>(
+          loc, shapeTableMem, mlir::ValueRange{kernelspec::spirvIdxConst(rewriter, loc, word)});
+      outStrIdx[o][a] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, outStrI32[o][a]);
+      const mlir::Value strEq = rewriter.create<mlir::arith::CmpIOp>(
+          loc, mlir::arith::CmpIPredicate::eq, outStrI32[o][a], yContigStrI32[a]);
+      const mlir::Value axisOk = rewriter.create<mlir::arith::OrIOp>(loc, axisIsUnit[a], strEq);
+      fastFlatAndBcast = rewriter.create<mlir::arith::AndIOp>(loc, fastFlatAndBcast, axisOk);
+    }
+  }
+
+  // Workgroup-uniform check: every full-rank candidate read matches C-contiguous `inOff + row`.
+  for (size_t r = 0; r < reads.size(); ++r) {
+    const ReadSpec& spec = reads[r];
+    if (!spec.isFullRankCandidate) continue;
+    const size_t arg = static_cast<size_t>(spec.arg);
+    for (size_t a = 0; a < yRank; ++a) {
+      if (spec.axes[a] < 0) {
+        fastFlatAndBcast = rewriter.create<mlir::arith::AndIOp>(loc, fastFlatAndBcast, axisIsUnit[a]);
+      } else {
+        const mlir::Value strEq = rewriter.create<mlir::arith::CmpIOp>(
+            loc, mlir::arith::CmpIPredicate::eq, inStrI32[arg][static_cast<size_t>(spec.axes[a])], yContigStrI32[a]);
+        const mlir::Value axisOk = rewriter.create<mlir::arith::OrIOp>(loc, axisIsUnit[a], strEq);
+        fastFlatAndBcast = rewriter.create<mlir::arith::AndIOp>(loc, fastFlatAndBcast, axisOk);
+      }
+    }
+  }
+
+  std::vector<mlir::Value> allFuncArgs(func.getArguments().begin(), func.getArguments().end());
+
+  auto emitLoopBody = [&](bool fastPath) {
+    auto groupLoop =
+        rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, rowGroups, launch.getGridSize().x);
+    rewriter.setInsertionPointToStart(groupLoop.getBody());
+
+    const mlir::Value row = rewriter.create<mlir::arith::AddIOp>(
+        loc, rewriter.create<mlir::arith::MulIOp>(loc, groupLoop.getInductionVar(), rowsPerGroup),
+        launch.getThreadIds().x);
+    const mlir::Value rowValid =
+        rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, row, totalRows);
+    auto validIf = rewriter.create<mlir::scf::IfOp>(loc, rowValid, /*withElseRegion=*/false);
+    rewriter.setInsertionPointToStart(&validIf.getThenRegion().front());
+
+    const mlir::Value rowI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, row);
+    std::vector<mlir::Value> coordCacheI32(yRank);
+    std::vector<mlir::Value> coordCacheIdx(yRank);
+
+    if (!fastPath) {
+      mlir::Value remI32 = rowI32;
+      for (size_t a = yRank; a-- > 0;) {
+        if (a == 0) {
+          coordCacheI32[0] = remI32;
+        } else {
+          coordCacheI32[a] = rewriter.create<mlir::arith::RemUIOp>(loc, remI32, spaceExtI32[a]);
+          remI32 = rewriter.create<mlir::arith::DivUIOp>(loc, remI32, spaceExtI32[a]);
+        }
+        coordCacheIdx[a] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, coordCacheI32[a]);
+      }
+    }
+
+    auto getFastAxisCoordIdx = [&](size_t a) -> mlir::Value {
+      if (coordCacheIdx[a]) return coordCacheIdx[a];
+      mlir::Value q =
+          (a + 1 == yRank) ? rowI32 : mlir::Value(rewriter.create<mlir::arith::DivUIOp>(loc, rowI32, yContigStrI32[a]));
+      mlir::Value cI32;
+      if (a == 0) {
+        cI32 = q;
+      } else {
+        auto unitIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{i32Ty}, prefixIsUnit[a],
+                                                       /*withElseRegion=*/true);
+        {
+          mlir::OpBuilder::InsertionGuard ig(rewriter);
+          rewriter.setInsertionPointToStart(unitIf.thenBlock());
+          rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{q});
+          rewriter.setInsertionPointToStart(unitIf.elseBlock());
+          mlir::Value r = rewriter.create<mlir::arith::RemUIOp>(loc, q, spaceExtI32[a]);
+          rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{r});
+        }
+        cI32 = unitIf.getResult(0);
+      }
+      coordCacheI32[a] = cI32;
+      coordCacheIdx[a] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, cI32);
+      return coordCacheIdx[a];
+    };
+
+    // Memoize each unique `(arg, axes)` external load across all members in the range.
+    std::vector<mlir::Value> loadedReads(reads.size());
+    auto loadRead = [&](size_t r) -> mlir::Value {
+      if (loadedReads[r]) return loadedReads[r];
+      const ReadSpec& spec = reads[r];
+      if (spec.mappedAxisCount == 0) {
+        loadedReads[r] = hoistedScalarReads[r];
+        return loadedReads[r];
+      }
+      const size_t arg = static_cast<size_t>(spec.arg);
+      mlir::Value addr;
+      if (fastPath && spec.isFullRankCandidate) {
+        addr = rewriter.create<mlir::arith::AddIOp>(loc, argOff[arg], row);
+      } else if (fastPath && spec.mappedAxisCount == 1) {
+        const size_t a0 = static_cast<size_t>(spec.singleSpaceAxis);
+        const mlir::Value cIdx = getFastAxisCoordIdx(a0);
+        const mlir::Value term =
+            rewriter.create<mlir::arith::MulIOp>(loc, cIdx, inStrIdx[arg][static_cast<size_t>(spec.axes[a0])]);
+        addr = rewriter.create<mlir::arith::AddIOp>(loc, argOff[arg], term);
+      } else {
+        addr = argOff[arg];
+        for (size_t a = 0; a < yRank; ++a) {
+          if (spec.axes[a] < 0) continue;
+          const mlir::Value term = rewriter.create<mlir::arith::MulIOp>(
+              loc, coordCacheIdx[a], inStrIdx[arg][static_cast<size_t>(spec.axes[a])]);
+          addr = rewriter.create<mlir::arith::AddIOp>(loc, addr, term);
+        }
+      }
+      loadedReads[r] = rewriter.create<mlir::memref::LoadOp>(
+          loc, func.getArgument(static_cast<unsigned>(arg)), mlir::ValueRange{addr});
+      return loadedReads[r];
+    };
+
+    VulkanSimtLane lane(rewriter, loc, allFuncArgs, device);
+    lane.simtInner().index = zeroIdx;
+    kernelspec::AdmissionDeviceScope deviceScope(device);
+    std::vector<std::vector<VulkanSimtValue>> edges(members.size());
+
+    for (size_t m = 0; m < members.size(); ++m) {
+      const kernelspec::RowDispatch& md = members[m];
+      const kernelspec::KernelStage& ownStage = memberPlans[m].ownStages.stages[0];
+      kernelspec::ProgramPresentationScope presented(kernelspec::programPresentation(tables, ownStage));
+      kernelspec::ExprPositionLimitScope limitScope(kernelspec::dispatchPositionLimit(md));
+      const kernelspec::RouteVerdict bound =
+          kernelspec::bindLaneTypes(lane, kernelspec::dispatchLaneTypes(md, ownStage));
+      if (!bound.empty()) {
+        THROW_EXCEPTION(("VulkanDynamicPureMap bindLaneTypes failed: " + bound.text()).c_str());
+      }
+      for (const BoundWordBinding& bw : memberPlans[m].boundWords) {
+        const mlir::Value bwVal = hoistedBoundWords[bw.arg];
+        lane.bindStream(bw.stream, [bwVal](mlir::Value, char) -> VulkanSimtValue {
+          return VulkanSimtValue{bwVal, 1, 1, 1, false};
+        });
+      }
+      for (const EdgeBinding& eb : memberPlans[m].internalEdges) {
+        const VulkanSimtValue edgeVal =
+            edges[static_cast<size_t>(eb.producerMember)][static_cast<size_t>(eb.producerOutput)];
+        lane.bindStream(eb.stream, [edgeVal](mlir::Value, char) -> VulkanSimtValue { return edgeVal; });
+      }
+      for (const ExtReadBinding& er : memberPlans[m].extReads) {
+        const size_t rIdx = er.readIdx;
+        lane.bindStream(er.stream, [&loadRead, rIdx](mlir::Value, char) -> VulkanSimtValue {
+          return VulkanSimtValue{loadRead(rIdx), 1, 1, 1, false};
+        });
+      }
+      edges[m] = kernelspec::emitKernelExprMapPositions(lane, tables, md.map);
+      for (size_t k = 0; k < edges[m].size(); ++k) {
+        const int target = memberOutputs[m][k];
+        if (target < 0) continue;
+        const size_t o = static_cast<size_t>(target);
+        mlir::Value yAddr;
+        if (fastPath) {
+          yAddr = rewriter.create<mlir::arith::AddIOp>(loc, outOff[o], row);
+        } else {
+          yAddr = outOff[o];
+          for (size_t a = 0; a < yRank; ++a) {
+            const mlir::Value term = rewriter.create<mlir::arith::MulIOp>(loc, coordCacheIdx[a], outStrIdx[o][a]);
+            yAddr = rewriter.create<mlir::arith::AddIOp>(loc, yAddr, term);
+          }
+        }
+        const bool isUnsigned = kernelspec::kernelExprUnsigned(kernel.outputs[o].type);
+        const mlir::Value outMem = func.getArgument(static_cast<unsigned>(numKernelInputs + o));
+        if (!kernelspec::storeScalar(rewriter, loc, edges[m][k].reg, outMem, mlir::ValueRange{yAddr}, isUnsigned,
+                                     isUnsigned)) {
+          THROW_EXCEPTION("VulkanDynamicPureMap: output value is not representable in output storage");
+        }
+      }
+    }
+  };
+
+  auto branch = rewriter.create<mlir::scf::IfOp>(loc, fastFlatAndBcast, /*withElseRegion=*/true);
+  {
+    mlir::OpBuilder::InsertionGuard ig(rewriter);
+    rewriter.setInsertionPointToStart(branch.thenBlock());
+    emitLoopBody(/*fastPath=*/true);
+    rewriter.setInsertionPointToStart(branch.elseBlock());
+    emitLoopBody(/*fastPath=*/false);
+  }
+
+  rewriter.setInsertionPointToEnd(&launch.getBody().front());
+  rewriter.create<mlir::gpu::TerminatorOp>(loc);
+  rewriter.eraseOp(op);
+  return mlir::success();
+}
+
+/// Wave 115: Dynamic-extent ADR-0194 SPIR-V lowering for standalone pure-`MAP`
+/// ops (`add`, `subtract`, `multiply`, `divide`, `sin`, `cos`, `leakyrelu`, ...).
+class VulkanDynamicPureMapToSpirv final
+    : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
+ public:
+  explicit VulkanDynamicPureMapToSpirv(mlir::MLIRContext* context)
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+
+  mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
+                                      mlir::PatternRewriter& rewriter) const override {
+    auto encoded = op->getAttrOfType<mlir::StringAttr>(kernelspec::kSpirvRowDispatchAttr);
+    auto stageAttr = op->getAttrOfType<mlir::IntegerAttr>(kernelspec::kSpirvRowDispatchStageAttr);
+    if (!encoded || !stageAttr || stageAttr.getInt() != 0) return mlir::failure();
+    auto func = op->getParentOfType<mlir::func::FuncOp>();
+    if (!func) return mlir::failure();
+
+    std::string why;
+    const std::string encodedStr = encoded.getValue().str();
+    const CachedVulkanDecodedDispatch* cached = cachedVulkanDecodeAndDispatch(encodedStr, false, why);
+    if (cached == nullptr || cached->dispatch.kind != kernelspec::RowProgramKind::MAP ||
+        !cached->dispatch.mapReadsShapeTableExtents) {
+      return mlir::failure();
+    }
+    cached = cachedVulkanDecodeAndDispatch(encodedStr, true, why);
+    if (cached == nullptr) return mlir::failure();
+
+    const kernelspec::RowDispatch& d = cached->dispatch;
+    const kernelspec::KernelStages& stages = cached->stages;
+    if (stages.stages.size() != 1) return mlir::failure();
+
+    const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
+    std::vector<kernelspec::RowDispatch> members{d};
+    std::vector<std::vector<kernelspec::RangeSource>> memberInputs(1);
+    const size_t totalIn = d.slot.inputs.size() + d.runtimeState.size();
+    memberInputs[0].reserve(totalIn);
+    for (size_t i = 0; i < totalIn; ++i) {
+      memberInputs[0].push_back(kernelspec::RangeSource{static_cast<int>(i)});
+    }
+    std::vector<std::vector<int>> memberOutputs(1);
+    memberOutputs[0].reserve(d.slot.outputs.size());
+    for (size_t o = 0; o < d.slot.outputs.size(); ++o) {
+      memberOutputs[0].push_back(static_cast<int>(o));
+    }
+    return emitVulkanDynamicPureMap(op, rewriter, func, members, kernel, memberInputs, memberOutputs, stages.stages[0]);
+  }
+};
+
 int64_t vulkanDynamicReduceBlockSize(const kernelspec::DeviceProfile& device) {
   const bool narrowSubgroupGpu = device.subgroupSize > 0 && device.subgroupSize <= 16;
   int64_t blockSize = narrowSubgroupGpu ? 64 : 256;
@@ -20924,6 +21525,7 @@ void populateVulkanLoweringPatterns(mlir::RewritePatternSet& patterns) {
   patterns.add<VulkanDynamicRangeToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicFillToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicCastToSpirv>(patterns.getContext());
+  patterns.add<VulkanDynamicPureMapToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicReduceToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicPadToSpirv>(patterns.getContext());
   patterns.add<VulkanDynamicBroadcastToSpirv>(patterns.getContext());
@@ -21096,7 +21698,10 @@ namespace {
 // when K>=64 (2x fewer K-tile barriers, 2x longer LDG-compute overlap window) + hoisted constant-offset LDS kLoop4.
 // v150 Wave 109 v2: Upgrade desktop low-grid conv1d:packed 32x16 and 16x16 tiers (Kokoro decoder grid=128,
 // text encoder grid=32, Piper grid=96) to tileK=64 (kMult=4, 26.5 KB double-buf smem with padX=17, 2x fewer barriers).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v159";
+// v160 Wave 115: Unified 32-bit dynamic pure-MAP fast lowering (VulkanDynamicPureMapToSpirv + RowDispatchRangeToSpirv)
+// eliminating 64-bit index DivUI/RemUI, redundant per-member decomposeRuntime/coordinatesInside, and redundant SSBO
+// reloads across outlined sin/cos helpers on both desktop Vulkan and Pi 4B V3D (-INT64).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v160";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
