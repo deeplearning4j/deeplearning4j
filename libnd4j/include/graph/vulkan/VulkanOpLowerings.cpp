@@ -13725,12 +13725,31 @@ mlir::LogicalResult emitVulkanDynamicPureMap(
   }
   const mlir::Value totalRows = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, totalRowsI32);
   const mlir::Value rowsPerGroup = kernelspec::spirvIdxConst(rewriter, loc, sched.rowsPerGroup);
-  const mlir::Value rowGroups = rewriter.create<mlir::arith::DivUIOp>(
+  constexpr int64_t kPureMapUnroll = 4;
+  const int64_t wgElems = kPureMapUnroll * sched.rowsPerGroup;
+  const mlir::Value wgElemsIdx = kernelspec::spirvIdxConst(rewriter, loc, wgElems);
+  const mlir::Value wgElemsI32 =
+      rewriter.create<mlir::arith::ConstantOp>(loc, i32Ty, rewriter.getI32IntegerAttr(static_cast<int32_t>(wgElems)));
+  const bool narrowSubgroupGpu =
+      (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
+      (!device.subgroups && device.subgroupSize == 0);
+  const int64_t min4xRows = narrowSubgroupGpu ? 4096 : 262144;
+  const mlir::Value use4x = rewriter.create<mlir::arith::CmpIOp>(
+      loc, mlir::arith::CmpIPredicate::uge, totalRows, kernelspec::spirvIdxConst(rewriter, loc, min4xRows));
+  const mlir::Value rowGroups1x = rewriter.create<mlir::arith::DivUIOp>(
       loc,
       rewriter.create<mlir::arith::AddIOp>(
           loc, totalRows,
           rewriter.create<mlir::arith::SubIOp>(loc, rowsPerGroup, kernelspec::spirvIdxConst(rewriter, loc, 1))),
       rowsPerGroup);
+  const mlir::Value rowGroups4x = rewriter.create<mlir::arith::DivUIOp>(
+      loc,
+      rewriter.create<mlir::arith::AddIOp>(
+          loc, totalRows,
+          rewriter.create<mlir::arith::SubIOp>(loc, wgElemsIdx, kernelspec::spirvIdxConst(rewriter, loc, 1))),
+      wgElemsIdx);
+  const mlir::Value rowGroups = rewriter.create<mlir::arith::SelectOp>(loc, use4x, rowGroups4x, rowGroups1x);
+  const mlir::Value stepElems = rewriter.create<mlir::arith::SelectOp>(loc, use4x, wgElemsIdx, rowsPerGroup);
 
   // 2. Hoist BOUND_WORDS scalar loads and rank-0/all-broadcast scalar input loads outside the loop.
   std::vector<mlir::Value> argOff(numKernelInputs);
@@ -13820,19 +13839,27 @@ mlir::LogicalResult emitVulkanDynamicPureMap(
 
   std::vector<mlir::Value> allFuncArgs(func.getArguments().begin(), func.getArguments().end());
 
-  auto emitLoopBody = [&](bool fastPath) {
-    auto groupLoop =
-        rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, rowGroups, launch.getGridSize().x);
-    rewriter.setInsertionPointToStart(groupLoop.getBody());
+  // Collect distinct 1-axis broadcast axes that can be hoisted workgroup-uniform
+  // across an entire `wgElems` tile (any axis `a0 < yRank - 1`, e.g., C in [1, C, W]).
+  std::vector<size_t> hoistableAxes;
+  size_t fullRankReadCount = 0;
+  for (const ReadSpec& spec : reads) {
+    if (spec.isFullRankCandidate) {
+      ++fullRankReadCount;
+    } else if (spec.mappedAxisCount == 1 && spec.singleSpaceAxis >= 0 &&
+               static_cast<size_t>(spec.singleSpaceAxis) + 1 < yRank) {
+      const size_t a0 = static_cast<size_t>(spec.singleSpaceAxis);
+      if (std::find(hoistableAxes.begin(), hoistableAxes.end(), a0) == hoistableAxes.end()) {
+        hoistableAxes.push_back(a0);
+      }
+    }
+  }
+  const bool unrollFlat4Body = (members.size() <= 2);
+  const bool preloadFlat4 = (unrollFlat4Body && fullRankReadCount > 0 && fullRankReadCount <= 4);
 
-    const mlir::Value row = rewriter.create<mlir::arith::AddIOp>(
-        loc, rewriter.create<mlir::arith::MulIOp>(loc, groupLoop.getInductionVar(), rowsPerGroup),
-        launch.getThreadIds().x);
-    const mlir::Value rowValid =
-        rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, row, totalRows);
-    auto validIf = rewriter.create<mlir::scf::IfOp>(loc, rowValid, /*withElseRegion=*/false);
-    rewriter.setInsertionPointToStart(&validIf.getThenRegion().front());
-
+  auto emitOneElement = [&](mlir::Value row, bool fastPath,
+                            const std::vector<mlir::Value>* wgHoistedBcast,
+                            const std::vector<mlir::Value>* preloadedFlatStep) {
     const mlir::Value rowI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, row);
     std::vector<mlir::Value> coordCacheI32(yRank);
     std::vector<mlir::Value> coordCacheIdx(yRank);
@@ -13882,6 +13909,14 @@ mlir::LogicalResult emitVulkanDynamicPureMap(
       const ReadSpec& spec = reads[r];
       if (spec.mappedAxisCount == 0) {
         loadedReads[r] = hoistedScalarReads[r];
+        return loadedReads[r];
+      }
+      if (preloadedFlatStep != nullptr && (*preloadedFlatStep)[r]) {
+        loadedReads[r] = (*preloadedFlatStep)[r];
+        return loadedReads[r];
+      }
+      if (wgHoistedBcast != nullptr && (*wgHoistedBcast)[r]) {
+        loadedReads[r] = (*wgHoistedBcast)[r];
         return loadedReads[r];
       }
       const size_t arg = static_cast<size_t>(spec.arg);
@@ -13962,6 +13997,149 @@ mlir::LogicalResult emitVulkanDynamicPureMap(
           THROW_EXCEPTION("VulkanDynamicPureMap: output value is not representable in output storage");
         }
       }
+    }
+  };
+
+  const mlir::Value oneIdx = kernelspec::spirvIdxConst(rewriter, loc, 1);
+  const mlir::Value unrollIdx = kernelspec::spirvIdxConst(rewriter, loc, kPureMapUnroll);
+  const mlir::Value kBoundIdx = rewriter.create<mlir::arith::SelectOp>(loc, use4x, unrollIdx, oneIdx);
+
+  auto emitLoopBody = [&](bool fastPath) {
+    auto groupLoop =
+        rewriter.create<mlir::scf::ForOp>(loc, launch.getBlockIds().x, rowGroups, launch.getGridSize().x);
+    rewriter.setInsertionPointToStart(groupLoop.getBody());
+
+    const mlir::Value baseRow = rewriter.create<mlir::arith::MulIOp>(loc, groupLoop.getInductionVar(), stepElems);
+    const mlir::Value tid = launch.getThreadIds().x;
+
+    if (fastPath) {
+      // Workgroup-uniform fast check: 4x mode active, full 4*blockSize tile in-bounds,
+      // AND every hoistable 1-axis broadcast parameter constant across the workgroup.
+      const mlir::Value baseEnd = rewriter.create<mlir::arith::AddIOp>(loc, baseRow, wgElemsIdx);
+      mlir::Value wgFastUniform = rewriter.create<mlir::arith::AndIOp>(
+          loc, use4x,
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ule, baseEnd, totalRows));
+      const mlir::Value baseRowI32 = rewriter.create<mlir::arith::IndexCastOp>(loc, i32Ty, baseRow);
+      std::vector<mlir::Value> wgCoordQ(yRank);
+      for (size_t a0 : hoistableAxes) {
+        const mlir::Value qBase = rewriter.create<mlir::arith::DivUIOp>(loc, baseRowI32, yContigStrI32[a0]);
+        const mlir::Value remBase = rewriter.create<mlir::arith::SubIOp>(
+            loc, baseRowI32, rewriter.create<mlir::arith::MulIOp>(loc, qBase, yContigStrI32[a0]));
+        const mlir::Value strFits = rewriter.create<mlir::arith::CmpIOp>(
+            loc, mlir::arith::CmpIPredicate::uge, yContigStrI32[a0], wgElemsI32);
+        const mlir::Value maxRem = rewriter.create<mlir::arith::SubIOp>(loc, yContigStrI32[a0], wgElemsI32);
+        const mlir::Value remFits =
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ule, remBase, maxRem);
+        const mlir::Value wgFits = rewriter.create<mlir::arith::AndIOp>(loc, strFits, remFits);
+        wgFastUniform = rewriter.create<mlir::arith::AndIOp>(loc, wgFastUniform, wgFits);
+        wgCoordQ[a0] = qBase;
+      }
+
+      auto wgIf = rewriter.create<mlir::scf::IfOp>(loc, wgFastUniform, /*withElseRegion=*/true);
+      {
+        mlir::OpBuilder::InsertionGuard ig(rewriter);
+        // Ultra-hot workgroup-uniform 4x path: 0 tail checks, 0 per-element div/rem,
+        // hoisted workgroup-uniform channel params; 4x-unrolled MLP for small bodies
+        // (<=2 members) or compact 4-iter loop for large fused ranges (e.g. Snake1D).
+        rewriter.setInsertionPointToStart(wgIf.thenBlock());
+        std::vector<mlir::Value> wgCoordIdx(yRank);
+        for (size_t a0 : hoistableAxes) {
+          mlir::Value cI32;
+          if (a0 == 0) {
+            cI32 = wgCoordQ[0];
+          } else {
+            auto unitIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{i32Ty}, prefixIsUnit[a0],
+                                                           /*withElseRegion=*/true);
+            {
+              mlir::OpBuilder::InsertionGuard uig(rewriter);
+              rewriter.setInsertionPointToStart(unitIf.thenBlock());
+              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{wgCoordQ[a0]});
+              rewriter.setInsertionPointToStart(unitIf.elseBlock());
+              mlir::Value rem = rewriter.create<mlir::arith::RemUIOp>(loc, wgCoordQ[a0], spaceExtI32[a0]);
+              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{rem});
+            }
+            cI32 = unitIf.getResult(0);
+          }
+          wgCoordIdx[a0] = rewriter.create<mlir::arith::IndexCastOp>(loc, idxTy, cI32);
+        }
+
+        std::vector<mlir::Value> wgHoistedBcast(reads.size());
+        for (size_t r = 0; r < reads.size(); ++r) {
+          const ReadSpec& spec = reads[r];
+          if (!spec.isFullRankCandidate && spec.mappedAxisCount == 1 && spec.singleSpaceAxis >= 0) {
+            const size_t a0 = static_cast<size_t>(spec.singleSpaceAxis);
+            if (wgCoordIdx[a0]) {
+              const size_t arg = static_cast<size_t>(spec.arg);
+              const mlir::Value term = rewriter.create<mlir::arith::MulIOp>(
+                  loc, wgCoordIdx[a0], inStrIdx[arg][static_cast<size_t>(spec.axes[a0])]);
+              const mlir::Value addr = rewriter.create<mlir::arith::AddIOp>(loc, argOff[arg], term);
+              wgHoistedBcast[r] = rewriter.create<mlir::memref::LoadOp>(
+                  loc, func.getArgument(static_cast<unsigned>(arg)), mlir::ValueRange{addr});
+            }
+          }
+        }
+
+        const mlir::Value row0 = rewriter.create<mlir::arith::AddIOp>(loc, baseRow, tid);
+        if (unrollFlat4Body) {
+          mlir::Value rowK[kPureMapUnroll];
+          rowK[0] = row0;
+          for (int64_t k = 1; k < kPureMapUnroll; ++k) {
+            rowK[k] = rewriter.create<mlir::arith::AddIOp>(
+                loc, row0, kernelspec::spirvIdxConst(rewriter, loc, k * sched.rowsPerGroup));
+          }
+          std::vector<std::vector<mlir::Value>> preloadedFlat(kPureMapUnroll, std::vector<mlir::Value>(reads.size()));
+          if (preloadFlat4) {
+            for (size_t r = 0; r < reads.size(); ++r) {
+              if (!reads[r].isFullRankCandidate) continue;
+              const size_t arg = static_cast<size_t>(reads[r].arg);
+              mlir::Value argMem = func.getArgument(static_cast<unsigned>(arg));
+              for (int64_t k = 0; k < kPureMapUnroll; ++k) {
+                const mlir::Value addr = rewriter.create<mlir::arith::AddIOp>(loc, argOff[arg], rowK[k]);
+                preloadedFlat[static_cast<size_t>(k)][r] =
+                    rewriter.create<mlir::memref::LoadOp>(loc, argMem, mlir::ValueRange{addr});
+              }
+            }
+          }
+          for (int64_t k = 0; k < kPureMapUnroll; ++k) {
+            emitOneElement(rowK[k], /*fastPath=*/true, &wgHoistedBcast,
+                           preloadFlat4 ? &preloadedFlat[static_cast<size_t>(k)] : nullptr);
+          }
+        } else {
+          auto kLoop = rewriter.create<mlir::scf::ForOp>(loc, zeroIdx, unrollIdx, oneIdx);
+          rewriter.setInsertionPointToStart(kLoop.getBody());
+          const mlir::Value row = rewriter.create<mlir::arith::AddIOp>(
+              loc, row0, rewriter.create<mlir::arith::MulIOp>(loc, kLoop.getInductionVar(), rowsPerGroup));
+          emitOneElement(row, /*fastPath=*/true, &wgHoistedBcast, nullptr);
+        }
+
+        // Small/medium tensors (1x mode, kBound=1) and 4x boundary/tail tiles (kBound=4).
+        rewriter.setInsertionPointToStart(wgIf.elseBlock());
+        auto kLoop = rewriter.create<mlir::scf::ForOp>(loc, zeroIdx, kBoundIdx, oneIdx);
+        rewriter.setInsertionPointToStart(kLoop.getBody());
+        const mlir::Value row = rewriter.create<mlir::arith::AddIOp>(
+            loc,
+            rewriter.create<mlir::arith::AddIOp>(
+                loc, baseRow, rewriter.create<mlir::arith::MulIOp>(loc, kLoop.getInductionVar(), rowsPerGroup)),
+            tid);
+        const mlir::Value rowValid =
+            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, row, totalRows);
+        auto validIf = rewriter.create<mlir::scf::IfOp>(loc, rowValid, /*withElseRegion=*/false);
+        rewriter.setInsertionPointToStart(&validIf.getThenRegion().front());
+        emitOneElement(row, /*fastPath=*/true, nullptr, nullptr);
+      }
+    } else {
+      auto kLoop = rewriter.create<mlir::scf::ForOp>(loc, zeroIdx, kBoundIdx, oneIdx);
+      rewriter.setInsertionPointToStart(kLoop.getBody());
+      const mlir::Value row = rewriter.create<mlir::arith::AddIOp>(
+          loc,
+          rewriter.create<mlir::arith::AddIOp>(
+              loc, baseRow, rewriter.create<mlir::arith::MulIOp>(loc, kLoop.getInductionVar(), rowsPerGroup)),
+          tid);
+      const mlir::Value rowValid =
+          rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, row, totalRows);
+      auto validIf = rewriter.create<mlir::scf::IfOp>(loc, rowValid, /*withElseRegion=*/false);
+      rewriter.setInsertionPointToStart(&validIf.getThenRegion().front());
+      emitOneElement(row, /*fastPath=*/false, nullptr, nullptr);
     }
   };
 
@@ -21701,7 +21879,10 @@ namespace {
 // v160 Wave 115: Unified 32-bit dynamic pure-MAP fast lowering (VulkanDynamicPureMapToSpirv + RowDispatchRangeToSpirv)
 // eliminating 64-bit index DivUI/RemUI, redundant per-member decomposeRuntime/coordinatesInside, and redundant SSBO
 // reloads across outlined sin/cos helpers on both desktop Vulkan and Pi 4B V3D (-INT64).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v160";
+// v162 Wave 116 v2: Adaptive 4x-MLP + workgroup-uniform channel hoisting for VulkanDynamicPureMap
+// (4x grid only when totalRows >= 262144 desktop / 4096 V3D to preserve 100% SM saturation on small/medium
+// tensors, plus compact scf.for 0..4 for >=3-member ranges to eliminate cold-compile IR bloat).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v162";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -23708,6 +23889,86 @@ SD_LIB_HIDDEN bool planVulkanDynamicReduceRange(const std::vector<kernelspec::Ro
   }
   outGridX = plan.gridX;
   outBlockSize = plan.blockSize;
+  return true;
+}
+
+SD_LIB_HIDDEN bool planVulkanDynamicPureMap(const kernelspec::RowDispatch& d,
+                                            const kernelspec::KernelStages& stages,
+                                            size_t stageIndex,
+                                            const kernelspec::DeviceProfile& device,
+                                            int64_t& outGridX,
+                                            int64_t& outBlockSize) {
+  outGridX = 0;
+  outBlockSize = 0;
+  if (stageIndex != 0 || d.kind != kernelspec::RowProgramKind::MAP || !d.mapReadsShapeTableExtents ||
+      !d.map.admitted() || d.map.indexRead.present || !d.shiftedReads.empty() || d.map.outputs.empty()) {
+    return false;
+  }
+  if (!stages.ok() || stages.stages.size() != 1) return false;
+  const kernelspec::KernelStage& stage = stages.stages[0];
+  if (stage.lanes != 0 || stage.rowExtents.empty() || !stage.scratch.empty() || stage.rows < 1) return false;
+  const kernelspec::DispatchKernel kernel = kernelspec::dispatchKernelOf(d);
+  if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+      kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32 ||
+      kernel.outputs.empty() || kernel.outputs[0].shape.empty()) {
+    return false;
+  }
+  const bool narrowSubgroupGpu =
+      (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
+      (!device.subgroups && device.subgroupSize == 0);
+  const int64_t min4xRows = narrowSubgroupGpu ? 4096 : 262144;
+  if (stage.rows < min4xRows) return false;
+  const kernelspec::StageSchedule sched =
+      kernelspec::spirvStageSchedule(stage.rows, stage.lanes, /*dynamicRows=*/true, device);
+  const int64_t wgElems = 4 * sched.rowsPerGroup;
+  const int64_t maxGrid = 65535;
+  int64_t tiles = (stage.rows + wgElems - 1) / wgElems;
+  if (tiles < 1) tiles = 1;
+  if (tiles > maxGrid) tiles = maxGrid;
+  outGridX = tiles;
+  outBlockSize = sched.blockSize;
+  return true;
+}
+
+SD_LIB_HIDDEN bool planVulkanDynamicPureMapRange(const std::vector<kernelspec::RowDispatch>& members,
+                                                 const kernelspec::DispatchRangePlan& rangePlan,
+                                                 const kernelspec::KernelStages& stages,
+                                                 const kernelspec::DeviceProfile& device,
+                                                 int64_t& outGridX,
+                                                 int64_t& outBlockSize) {
+  outGridX = 0;
+  outBlockSize = 0;
+  if (members.empty() || !rangePlan.ok() || rangePlan.producer >= 0 || !stages.ok() || stages.stages.size() != 1) {
+    return false;
+  }
+  for (const kernelspec::RowDispatch& m : members) {
+    if (m.kind != kernelspec::RowProgramKind::MAP || !m.mapReadsShapeTableExtents || !m.map.admitted() ||
+        m.map.indexRead.present || !m.shiftedReads.empty() || m.map.outputs.empty()) {
+      return false;
+    }
+  }
+  const kernelspec::KernelStage& stage = stages.stages[0];
+  if (stage.lanes != 0 || stage.rowExtents.empty() || !stage.scratch.empty() || stage.rows < 1) return false;
+  const kernelspec::DispatchKernel& kernel = rangePlan.kernel;
+  if (kernel.shapeTableInput < 0 || static_cast<size_t>(kernel.shapeTableInput) >= kernel.inputs.size() ||
+      kernel.inputs[static_cast<size_t>(kernel.shapeTableInput)].type != DataType::INT32 ||
+      kernel.outputs.empty() || kernel.outputs[0].shape.empty()) {
+    return false;
+  }
+  const bool narrowSubgroupGpu =
+      (device.subgroupSize > 0 && device.subgroupSize <= 16) ||
+      (!device.subgroups && device.subgroupSize == 0);
+  const int64_t min4xRows = narrowSubgroupGpu ? 4096 : 262144;
+  if (stage.rows < min4xRows) return false;
+  const kernelspec::StageSchedule sched =
+      kernelspec::spirvStageSchedule(stage.rows, stage.lanes, /*dynamicRows=*/true, device);
+  const int64_t wgElems = 4 * sched.rowsPerGroup;
+  const int64_t maxGrid = 65535;
+  int64_t tiles = (stage.rows + wgElems - 1) / wgElems;
+  if (tiles < 1) tiles = 1;
+  if (tiles > maxGrid) tiles = maxGrid;
+  outGridX = tiles;
+  outBlockSize = sched.blockSize;
   return true;
 }
 

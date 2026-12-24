@@ -166,6 +166,20 @@ SD_LIB_HIDDEN bool planVulkanDynamicNorm(const kernelspec::RowDispatch& d,
                                          int64_t& outGridX,
                                          int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanDynamicPureMap(const kernelspec::RowDispatch& d,
+                                            const kernelspec::KernelStages& stages,
+                                            size_t stageIndex,
+                                            const kernelspec::DeviceProfile& device,
+                                            int64_t& outGridX,
+                                            int64_t& outBlockSize);
+
+SD_LIB_HIDDEN bool planVulkanDynamicPureMapRange(const std::vector<kernelspec::RowDispatch>& members,
+                                                 const kernelspec::DispatchRangePlan& rangePlan,
+                                                 const kernelspec::KernelStages& stages,
+                                                 const kernelspec::DeviceProfile& device,
+                                                 int64_t& outGridX,
+                                                 int64_t& outBlockSize);
+
 namespace {
 thread_local std::string tlsVulkanProfileLabelOverride_;
 thread_local bool tlsVulkanRecorderLastOpUsedGenerator_ = false;
@@ -5437,6 +5451,9 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       } else if (planVulkanDynamicNorm(describedDispatch, stages, s, device, normGridX, normBlockSize)) {
         schedule.gridX = normGridX;
         schedule.blockSize = normBlockSize;
+      } else if (planVulkanDynamicPureMap(describedDispatch, stages, s, device, normGridX, normBlockSize)) {
+        schedule.gridX = normGridX;
+        schedule.blockSize = normBlockSize;
       }
     }
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))
@@ -6008,6 +6025,12 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       int64_t reduceBlockSize = 0;
       if (planVulkanDynamicReduceRange(members, plan, rStages, device, reduceGridX, reduceBlockSize)) {
         dispatchGridX = reduceGridX;
+      }
+    } else if (s == 0 && plan.producer < 0) {
+      int64_t mapGridX = 0;
+      int64_t mapBlockSize = 0;
+      if (planVulkanDynamicPureMapRange(members, plan, stages, device, mapGridX, mapBlockSize)) {
+        dispatchGridX = mapGridX;
       }
     }
     if (stage.rows < 1 || dispatchGridX < 1 || dispatchGridX > static_cast<int64_t>(UINT32_MAX))
