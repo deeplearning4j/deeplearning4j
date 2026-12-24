@@ -1890,7 +1890,7 @@ void runFusedPrefixSnake1dF32(
 // and unary (relu/leakyrelu) elementwise ops. Eliminates rangeShapeTableBytes allocation/serialization
 // and strided JIT index decoding on hot broadcast/contiguous TTS steps (Kokoro ALBERT 73x add,
 // Kokoro vocoder [1,128,7561] add, Kokoro/Piper leakyrelu/relu/multiply).
-enum class FastBinOp { ADD, SUB, MUL };
+enum class FastBinOp { ADD, SUB, MUL, DIV };
 enum class FastBinMode { FLAT, SCALAR_B, SCALAR_A, ROW_CONST_B, ROW_CONST_A, LAST_AXIS_B, LAST_AXIS_A };
 
 static bool matchFastBroadcastSmallToFull(NDArray* smallArr, NDArray* fullArr, bool smallIsB,
@@ -1954,7 +1954,8 @@ template <FastBinOp Op>
 __attribute__((always_inline, target("avx2"))) static inline __m256 fastBinApplyAvx2(__m256 va, __m256 vb) {
   if constexpr (Op == FastBinOp::ADD) return _mm256_add_ps(va, vb);
   else if constexpr (Op == FastBinOp::SUB) return _mm256_sub_ps(va, vb);
-  else return _mm256_mul_ps(va, vb);
+  else if constexpr (Op == FastBinOp::MUL) return _mm256_mul_ps(va, vb);
+  else return _mm256_div_ps(va, vb);
 }
 
 template <FastBinOp Op>
@@ -1973,7 +1974,8 @@ __attribute__((target("avx2"))) static void fastBinFlatRangeAvx2(const float* a,
   for (; i < n; ++i) {
     if constexpr (Op == FastBinOp::ADD) z[i] = a[i] + b[i];
     else if constexpr (Op == FastBinOp::SUB) z[i] = a[i] - b[i];
-    else z[i] = a[i] * b[i];
+    else if constexpr (Op == FastBinOp::MUL) z[i] = a[i] * b[i];
+    else z[i] = a[i] / b[i];
   }
 }
 
@@ -1981,8 +1983,8 @@ template <FastBinOp Op, bool ScalarOnRight>
 __attribute__((always_inline, target("avx2"))) static inline __m256 fastBinApplyScalarAvx2(__m256 vv, __m256 vs) {
   if constexpr (Op == FastBinOp::ADD) return _mm256_add_ps(vv, vs);
   else if constexpr (Op == FastBinOp::MUL) return _mm256_mul_ps(vv, vs);
-  else if constexpr (ScalarOnRight) return _mm256_sub_ps(vv, vs);
-  else return _mm256_sub_ps(vs, vv);
+  else if constexpr (Op == FastBinOp::SUB) return ScalarOnRight ? _mm256_sub_ps(vv, vs) : _mm256_sub_ps(vs, vv);
+  else return ScalarOnRight ? _mm256_div_ps(vv, vs) : _mm256_div_ps(vs, vv);
 }
 
 template <FastBinOp Op, bool ScalarOnRight>
@@ -2001,8 +2003,8 @@ __attribute__((target("avx2"))) static void fastBinScalarRangeAvx2(const float* 
   for (; i < n; ++i) {
     if constexpr (Op == FastBinOp::ADD) z[i] = v[i] + s;
     else if constexpr (Op == FastBinOp::MUL) z[i] = v[i] * s;
-    else if constexpr (ScalarOnRight) z[i] = v[i] - s;
-    else z[i] = s - v[i];
+    else if constexpr (Op == FastBinOp::SUB) z[i] = ScalarOnRight ? (v[i] - s) : (s - v[i]);
+    else z[i] = ScalarOnRight ? (v[i] / s) : (s / v[i]);
   }
 }
 
@@ -2044,7 +2046,8 @@ static void fastBinFlatRangeNeon(const float* a, const float* b, float* z, LongT
   auto applyVec = [](float32x4_t va, float32x4_t vb) -> float32x4_t {
     if constexpr (Op == FastBinOp::ADD) return vaddq_f32(va, vb);
     else if constexpr (Op == FastBinOp::SUB) return vsubq_f32(va, vb);
-    else return vmulq_f32(va, vb);
+    else if constexpr (Op == FastBinOp::MUL) return vmulq_f32(va, vb);
+    else return vdivq_f32(va, vb);
   };
   LongType i = 0;
   for (; i + 16 <= n; i += 16) {
@@ -2057,7 +2060,8 @@ static void fastBinFlatRangeNeon(const float* a, const float* b, float* z, LongT
   for (; i < n; ++i) {
     if constexpr (Op == FastBinOp::ADD) z[i] = a[i] + b[i];
     else if constexpr (Op == FastBinOp::SUB) z[i] = a[i] - b[i];
-    else z[i] = a[i] * b[i];
+    else if constexpr (Op == FastBinOp::MUL) z[i] = a[i] * b[i];
+    else z[i] = a[i] / b[i];
   }
 }
 
@@ -2067,8 +2071,8 @@ static void fastBinScalarRangeNeon(const float* v, float s, float* z, LongType n
   auto applyVec = [&](float32x4_t vv) -> float32x4_t {
     if constexpr (Op == FastBinOp::ADD) return vaddq_f32(vv, vs);
     else if constexpr (Op == FastBinOp::MUL) return vmulq_f32(vv, vs);
-    else if constexpr (ScalarOnRight) return vsubq_f32(vv, vs);
-    else return vsubq_f32(vs, vv);
+    else if constexpr (Op == FastBinOp::SUB) return ScalarOnRight ? vsubq_f32(vv, vs) : vsubq_f32(vs, vv);
+    else return ScalarOnRight ? vdivq_f32(vv, vs) : vdivq_f32(vs, vv);
   };
   LongType i = 0;
   for (; i + 16 <= n; i += 16) {
@@ -2081,8 +2085,8 @@ static void fastBinScalarRangeNeon(const float* v, float s, float* z, LongType n
   for (; i < n; ++i) {
     if constexpr (Op == FastBinOp::ADD) z[i] = v[i] + s;
     else if constexpr (Op == FastBinOp::MUL) z[i] = v[i] * s;
-    else if constexpr (ScalarOnRight) z[i] = v[i] - s;
-    else z[i] = s - v[i];
+    else if constexpr (Op == FastBinOp::SUB) z[i] = ScalarOnRight ? (v[i] - s) : (s - v[i]);
+    else z[i] = ScalarOnRight ? (v[i] / s) : (s / v[i]);
   }
 }
 
@@ -2136,7 +2140,8 @@ static void fastBinFlatDispatch(const float* a, const float* b, float* z, LongTy
   for (LongType i = 0; i < n; ++i) {
     if constexpr (Op == FastBinOp::ADD) z[i] = a[i] + b[i];
     else if constexpr (Op == FastBinOp::SUB) z[i] = a[i] - b[i];
-    else z[i] = a[i] * b[i];
+    else if constexpr (Op == FastBinOp::MUL) z[i] = a[i] * b[i];
+    else z[i] = a[i] / b[i];
   }
 }
 
@@ -2157,8 +2162,8 @@ static void fastBinScalarDispatch(const float* v, float s, float* z, LongType n,
   for (LongType i = 0; i < n; ++i) {
     if constexpr (Op == FastBinOp::ADD) z[i] = v[i] + s;
     else if constexpr (Op == FastBinOp::MUL) z[i] = v[i] * s;
-    else if constexpr (ScalarOnRight) z[i] = v[i] - s;
-    else z[i] = s - v[i];
+    else if constexpr (Op == FastBinOp::SUB) z[i] = ScalarOnRight ? (v[i] - s) : (s - v[i]);
+    else z[i] = ScalarOnRight ? (v[i] / s) : (s / v[i]);
   }
 }
 
@@ -2296,26 +2301,62 @@ static void tritonCpuTranspose2dSliceF32(const float* src, float* dst, LongType 
       }
     }
   };
-  if (rows >= 32 && rows * cols >= 16384) {
+  if (rows * cols >= 16384) {
     const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
-    const int nTasks = static_cast<int>(std::min<LongType>(
-        maxT, std::min<LongType>(rows / 8, std::max<LongType>(1, (rows * cols) / 8192))));
-    if (nTasks >= 2) {
-      struct TspCtx {
-        decltype(runRows)* fn;
-        LongType rows;
-        int nTasks;
-      } ctx{&runRows, rows, nTasks};
-      auto taskFn = [](int tid, void* vctx) {
-        auto* c = static_cast<TspCtx*>(vctx);
-        const LongType r0 =
-            (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->rows) / c->nTasks) & ~static_cast<LongType>(7));
-        const LongType r1 = (tid + 1 == c->nTasks)
-                                ? c->rows
-                                : (((static_cast<LongType>(tid + 1) * c->rows) / c->nTasks) & ~static_cast<LongType>(7));
-        if (r0 < r1) (*(c->fn))(r0, r1);
+    if (rows >= 32) {
+      const int nTasks = static_cast<int>(std::min<LongType>(
+          maxT, std::min<LongType>(rows / 8, std::max<LongType>(1, (rows * cols) / 8192))));
+      if (nTasks >= 2) {
+        struct TspCtx {
+          decltype(runRows)* fn;
+          LongType rows;
+          int nTasks;
+        } ctx{&runRows, rows, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<TspCtx*>(vctx);
+          const LongType r0 =
+              (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->rows) / c->nTasks) & ~static_cast<LongType>(7));
+          const LongType r1 =
+              (tid + 1 == c->nTasks)
+                  ? c->rows
+                  : (((static_cast<LongType>(tid + 1) * c->rows) / c->nTasks) & ~static_cast<LongType>(7));
+          if (r0 < r1) (*(c->fn))(r0, r1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
+    } else if (cols >= 32) {
+      auto runCols = [&](LongType cBegin, LongType cFinish) {
+        constexpr LongType kTile = 8;
+        for (LongType c0 = cBegin; c0 < cFinish; c0 += kTile) {
+          const LongType cEnd = std::min(cFinish, c0 + kTile);
+          for (LongType r = 0; r < rows; ++r) {
+            float* dp = dst + r * cols;
+            for (LongType c = c0; c < cEnd; ++c) {
+              dp[c] = src[c * colStride + r];
+            }
+          }
+        }
       };
-      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      const int nTasks = static_cast<int>(std::min<LongType>(
+          maxT, std::min<LongType>(cols / 8, std::max<LongType>(1, (rows * cols) / 8192))));
+      if (nTasks >= 2) {
+        struct TspColCtx {
+          decltype(runCols)* fn;
+          LongType cols;
+          int nTasks;
+        } ctx{&runCols, cols, nTasks};
+        auto taskFn = [](int tid, void* vctx) {
+          auto* c = static_cast<TspColCtx*>(vctx);
+          const LongType c0 =
+              (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->cols) / c->nTasks) & ~static_cast<LongType>(7));
+          const LongType c1 =
+              (tid + 1 == c->nTasks)
+                  ? c->cols
+                  : (((static_cast<LongType>(tid + 1) * c->cols) / c->nTasks) & ~static_cast<LongType>(7));
+          if (c0 < c1) (*(c->fn))(c0, c1);
+        };
+        if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+      }
     }
   }
   runRows(0, rows);
@@ -2902,6 +2943,1157 @@ static void runFastWhereF32(const uint8_t* cond, const float* x, const float* y,
     }
   }
   runRange(0, len);
+}
+
+// ============================================================================
+// Wave 102 CPU: Vectorized AVX2+FMA / ARM64 NEON elementwise & 2-6 op fused
+// fast paths (sin/cos, sin*s, ISTFT exp+sin+sincos+mul+mul, softplus[+add],
+// sqrt(a+b^2), frac(x*c), relu/leakyrelu*mask, 2-op binary+binary, INT32/INT64
+// binary) — eliminates slow scalar libm / rangeShapeTableBytes JIT overhead.
+// ============================================================================
+
+template <typename T, FastBinOp Op>
+static void runFastBinaryIntTyped(const T* a, const T* b, T* z, LongType zLen, FastBinMode mode, LongType mid,
+                                  LongType inner) {
+  auto apply = [](T x, T y) -> T {
+    if constexpr (Op == FastBinOp::ADD) return x + y;
+    else if constexpr (Op == FastBinOp::SUB) return x - y;
+    else return x * y;
+  };
+  if (mode == FastBinMode::FLAT) {
+    for (LongType i = 0; i < zLen; ++i) z[i] = apply(a[i], b[i]);
+  } else if (mode == FastBinMode::SCALAR_B) {
+    const T s = b[0];
+    for (LongType i = 0; i < zLen; ++i) z[i] = apply(a[i], s);
+  } else if (mode == FastBinMode::SCALAR_A) {
+    const T s = a[0];
+    for (LongType i = 0; i < zLen; ++i) z[i] = apply(s, b[i]);
+  } else {
+    const LongType numRows = zLen / inner;
+    for (LongType r = 0; r < numRows; ++r) {
+      const LongType off = r * inner;
+      if (mode == FastBinMode::ROW_CONST_B) {
+        const T s = b[r % mid];
+        for (LongType j = 0; j < inner; ++j) z[off + j] = apply(a[off + j], s);
+      } else if (mode == FastBinMode::ROW_CONST_A) {
+        const T s = a[r % mid];
+        for (LongType j = 0; j < inner; ++j) z[off + j] = apply(s, b[off + j]);
+      } else if (mode == FastBinMode::LAST_AXIS_B) {
+        for (LongType j = 0; j < inner; ++j) z[off + j] = apply(a[off + j], b[j]);
+      } else {
+        for (LongType j = 0; j < inner; ++j) z[off + j] = apply(a[j], b[off + j]);
+      }
+    }
+  }
+}
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+__attribute__((noinline, target("avx2,fma"))) static void avx2SinCosSlowF32_(
+    __m256 x, __m256& outSin, __m256& outCos) {
+  alignas(32) float in[8], sBuf[8], cBuf[8];
+  _mm256_store_ps(in, x);
+  for (int k = 0; k < 8; ++k) {
+    sBuf[k] = std::sin(in[k]);
+    cBuf[k] = std::cos(in[k]);
+  }
+  outSin = _mm256_load_ps(sBuf);
+  outCos = _mm256_load_ps(cBuf);
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline void avx2SinCosF32(
+    __m256 x, __m256& outSin, __m256& outCos) {
+  const __m256 vSignMask = _mm256_set1_ps(-0.0f);
+  const __m256 absX = _mm256_andnot_ps(vSignMask, x);
+  // dp1 = 1.5703125f = 201/128 (8 mantissa bits), so y * dp1 is bit-exact in FP32 for |y| <= 65535 (|x| <= 102943).
+  const __m256 vBad = _mm256_cmp_ps(absX, _mm256_set1_ps(65536.0f), _CMP_NLE_UQ);
+  if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
+    avx2SinCosSlowF32_(x, outSin, outCos);
+    return;
+  }
+  const __m256 v2OverPi = _mm256_set1_ps(0.636619772367581343075535f);
+  const __m256 y = _mm256_round_ps(_mm256_mul_ps(x, v2OverPi), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  const __m256i q = _mm256_cvtps_epi32(y);
+  const __m256 dp1 = _mm256_set1_ps(1.5703125f);
+  const __m256 dp2 = _mm256_set1_ps(4.837512969970703125e-4f);
+  const __m256 dp3 = _mm256_set1_ps(7.549789948768648e-8f);
+  __m256 r = _mm256_fnmadd_ps(y, dp1, x);
+  r = _mm256_fnmadd_ps(y, dp2, r);
+  r = _mm256_fnmadd_ps(y, dp3, r);
+  const __m256 r2 = _mm256_mul_ps(r, r);
+  const __m256 sPoly = _mm256_fmadd_ps(
+      _mm256_mul_ps(r, r2),
+      _mm256_fmadd_ps(r2, _mm256_fmadd_ps(r2, _mm256_set1_ps(-1.9515295891e-4f), _mm256_set1_ps(8.3321608736e-3f)),
+                      _mm256_set1_ps(-1.6666654611e-1f)),
+      r);
+  const __m256 cPoly = _mm256_fmadd_ps(
+      _mm256_mul_ps(r2, r2),
+      _mm256_fmadd_ps(r2,
+                      _mm256_fmadd_ps(r2, _mm256_set1_ps(2.443315711809948e-5f), _mm256_set1_ps(-1.388731625493765e-3f)),
+                      _mm256_set1_ps(4.166664568298827e-2f)),
+      _mm256_fnmadd_ps(_mm256_set1_ps(0.5f), r2, _mm256_set1_ps(1.0f)));
+  const __m256 oddSin = _mm256_castsi256_ps(_mm256_slli_epi32(q, 31));
+  const __m256 signSin = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(q, _mm256_set1_epi32(2)), 30));
+  outSin = _mm256_xor_ps(_mm256_blendv_ps(sPoly, cPoly, oddSin), signSin);
+  const __m256i qCos = _mm256_add_epi32(q, _mm256_set1_epi32(1));
+  const __m256 oddCos = _mm256_castsi256_ps(_mm256_slli_epi32(qCos, 31));
+  const __m256 signCos = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(qCos, _mm256_set1_epi32(2)), 30));
+  outCos = _mm256_xor_ps(_mm256_blendv_ps(sPoly, cPoly, oddCos), signCos);
+}
+
+__attribute__((noinline, target("avx2,fma"))) static __m256 avx2ExpSlowF32_(__m256 x) {
+  alignas(32) float in[8], out[8];
+  _mm256_store_ps(in, x);
+  for (int k = 0; k < 8; ++k) out[k] = std::exp(in[k]);
+  return _mm256_load_ps(out);
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256 avx2ExpF32(__m256 x) {
+  const __m256 absX = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), x);
+  const __m256 vBad = _mm256_cmp_ps(absX, _mm256_set1_ps(87.0f), _CMP_NLE_UQ);
+  if (__builtin_expect(_mm256_movemask_ps(vBad) != 0, 0)) {
+    return avx2ExpSlowF32_(x);
+  }
+  const __m256 kf = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fmadd_ps(kf, _mm256_set1_ps(-0.693359375f), x);
+  r = _mm256_fmadd_ps(kf, _mm256_set1_ps(0.00021219444005469058f), r);
+  __m256 p = _mm256_fmadd_ps(r, _mm256_set1_ps(0.0013888889f), _mm256_set1_ps(0.00833333377f));
+  p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.0416666679f));
+  p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.1666666716f));
+  p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(0.5f));
+  p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0f));
+  p = _mm256_fmadd_ps(r, p, _mm256_set1_ps(1.0f));
+  const __m256i ki = _mm256_cvtps_epi32(kf);
+  const __m256 scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ki, _mm256_set1_epi32(127)), 23));
+  return _mm256_mul_ps(p, scale);
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256 avx2SoftplusF32(__m256 x) {
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vOne = _mm256_set1_ps(1.0f);
+  const __m256 vTwo = _mm256_set1_ps(2.0f);
+  const __m256 vMinZ = _mm256_set1_ps(-87.3f);
+  const __m256 maxX0 = _mm256_max_ps(vZero, x);  // preserves NaN when x is NaN
+  const __m256 negAbsX = _mm256_or_ps(x, _mm256_set1_ps(-0.0f));
+  const __m256 zClamped = _mm256_max_ps(vMinZ, negAbsX);
+  const __m256 kf = _mm256_round_ps(_mm256_mul_ps(zClamped, _mm256_set1_ps(1.4426950408889634f)),
+                                    _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+  __m256 r = _mm256_fmadd_ps(kf, _mm256_set1_ps(-0.693359375f), zClamped);
+  r = _mm256_fmadd_ps(kf, _mm256_set1_ps(0.00021219444005469058f), r);
+  __m256 ep = _mm256_fmadd_ps(r, _mm256_set1_ps(0.00833333377f), _mm256_set1_ps(0.0416666679f));
+  ep = _mm256_fmadd_ps(r, ep, _mm256_set1_ps(0.1666666716f));
+  ep = _mm256_fmadd_ps(r, ep, _mm256_set1_ps(0.5f));
+  ep = _mm256_fmadd_ps(r, ep, vOne);
+  ep = _mm256_fmadd_ps(r, ep, vOne);
+  const __m256 scale =
+      _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), _mm256_set1_epi32(127)), 23));
+  const __m256 u = _mm256_and_ps(_mm256_mul_ps(ep, scale), _mm256_cmp_ps(negAbsX, vMinZ, _CMP_GT_OQ));
+  const __m256 t = _mm256_div_ps(u, _mm256_add_ps(vTwo, u));
+  const __m256 t2 = _mm256_mul_ps(t, t);
+  __m256 lp = _mm256_fmadd_ps(t2, _mm256_set1_ps(1.0f / 11.0f), _mm256_set1_ps(1.0f / 9.0f));
+  lp = _mm256_fmadd_ps(t2, lp, _mm256_set1_ps(1.0f / 7.0f));
+  lp = _mm256_fmadd_ps(t2, lp, _mm256_set1_ps(1.0f / 5.0f));
+  lp = _mm256_fmadd_ps(t2, lp, _mm256_set1_ps(1.0f / 3.0f));
+  lp = _mm256_fmadd_ps(t2, lp, vOne);
+  return _mm256_fmadd_ps(_mm256_mul_ps(vTwo, t), lp, maxX0);
+}
+
+__attribute__((target("avx2,fma"))) static void fastSinCosUnaryRangeAvx2Fma(const float* x, float* z, LongType n,
+                                                                            bool isCos) {
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m256 s0, c0, s1, c1;
+    avx2SinCosF32(_mm256_loadu_ps(x + i), s0, c0);
+    avx2SinCosF32(_mm256_loadu_ps(x + i + 8), s1, c1);
+    _mm256_storeu_ps(z + i, isCos ? c0 : s0);
+    _mm256_storeu_ps(z + i + 8, isCos ? c1 : s1);
+  }
+  for (; i + 8 <= n; i += 8) {
+    __m256 s0, c0;
+    avx2SinCosF32(_mm256_loadu_ps(x + i), s0, c0);
+    _mm256_storeu_ps(z + i, isCos ? c0 : s0);
+  }
+  for (; i < n; ++i) z[i] = isCos ? std::cos(x[i]) : std::sin(x[i]);
+}
+
+__attribute__((target("avx2,fma"))) static void fastSinMulVecAvx2Fma(const float* x, const float* m, float* z,
+                                                                     LongType n) {
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m256 s0, c0, s1, c1;
+    avx2SinCosF32(_mm256_loadu_ps(x + i), s0, c0);
+    avx2SinCosF32(_mm256_loadu_ps(x + i + 8), s1, c1);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, _mm256_loadu_ps(m + i)));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(s1, _mm256_loadu_ps(m + i + 8)));
+  }
+  for (; i + 8 <= n; i += 8) {
+    __m256 s0, c0;
+    avx2SinCosF32(_mm256_loadu_ps(x + i), s0, c0);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, _mm256_loadu_ps(m + i)));
+  }
+  for (; i < n; ++i) z[i] = std::sin(x[i]) * m[i];
+}
+
+__attribute__((target("avx2,fma"))) static void fastSinMulScalarAvx2Fma(const float* x, float mS, float* z,
+                                                                        LongType n) {
+  const __m256 vm = _mm256_set1_ps(mS);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m256 s0, c0, s1, c1;
+    avx2SinCosF32(_mm256_loadu_ps(x + i), s0, c0);
+    avx2SinCosF32(_mm256_loadu_ps(x + i + 8), s1, c1);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, vm));
+    _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(s1, vm));
+  }
+  for (; i + 8 <= n; i += 8) {
+    __m256 s0, c0;
+    avx2SinCosF32(_mm256_loadu_ps(x + i), s0, c0);
+    _mm256_storeu_ps(z + i, _mm256_mul_ps(s0, vm));
+  }
+  for (; i < n; ++i) z[i] = std::sin(x[i]) * mS;
+}
+
+__attribute__((target("avx2,fma"))) static void fastIstftPolarRangeAvx2Fma(const float* x0, const float* x1, float* re,
+                                                                           float* im, LongType n) {
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const __m256 mag = avx2ExpF32(_mm256_loadu_ps(x0 + i));
+    __m256 phase, unusedCos;
+    avx2SinCosF32(_mm256_loadu_ps(x1 + i), phase, unusedCos);
+    __m256 sinP, cosP;
+    avx2SinCosF32(phase, sinP, cosP);
+    _mm256_storeu_ps(re + i, _mm256_mul_ps(mag, cosP));
+    _mm256_storeu_ps(im + i, _mm256_mul_ps(mag, sinP));
+  }
+  for (; i < n; ++i) {
+    const float mag = std::exp(x0[i]);
+    const float phase = std::sin(x1[i]);
+    re[i] = mag * std::cos(phase);
+    im[i] = mag * std::sin(phase);
+  }
+}
+
+__attribute__((target("avx2,fma"))) static void fastHypotSqRangeAvx2Fma(const float* a, const float* b, float* z,
+                                                                        LongType n) {
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256 b0 = _mm256_loadu_ps(b + i);
+    const __m256 b1 = _mm256_loadu_ps(b + i + 8);
+    _mm256_storeu_ps(z + i, _mm256_sqrt_ps(_mm256_fmadd_ps(b0, b0, _mm256_loadu_ps(a + i))));
+    _mm256_storeu_ps(z + i + 8, _mm256_sqrt_ps(_mm256_fmadd_ps(b1, b1, _mm256_loadu_ps(a + i + 8))));
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 b0 = _mm256_loadu_ps(b + i);
+    _mm256_storeu_ps(z + i, _mm256_sqrt_ps(_mm256_fmadd_ps(b0, b0, _mm256_loadu_ps(a + i))));
+  }
+  for (; i < n; ++i) z[i] = std::sqrt(a[i] + b[i] * b[i]);
+}
+
+__attribute__((target("avx2"))) static void fastMulFracVecAvx2(const float* x, const float* c, float* z, LongType n,
+                                                               bool isDiv) {
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256 v0 = isDiv ? _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(c + i))
+                            : _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(c + i));
+    const __m256 v1 = isDiv ? _mm256_div_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(c + i + 8))
+                            : _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), _mm256_loadu_ps(c + i + 8));
+    _mm256_storeu_ps(z + i, _mm256_sub_ps(v0, _mm256_floor_ps(v0)));
+    _mm256_storeu_ps(z + i + 8, _mm256_sub_ps(v1, _mm256_floor_ps(v1)));
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 v0 = isDiv ? _mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(c + i))
+                            : _mm256_mul_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(c + i));
+    _mm256_storeu_ps(z + i, _mm256_sub_ps(v0, _mm256_floor_ps(v0)));
+  }
+  for (; i < n; ++i) {
+    const float v = isDiv ? (x[i] / c[i]) : (x[i] * c[i]);
+    z[i] = v - std::floor(v);
+  }
+}
+
+__attribute__((target("avx2"))) static void fastMulFracScalarAvx2(const float* x, float cS, float* z, LongType n,
+                                                                  bool isDiv) {
+  const __m256 vc = _mm256_set1_ps(cS);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256 v0 = isDiv ? _mm256_div_ps(_mm256_loadu_ps(x + i), vc) : _mm256_mul_ps(_mm256_loadu_ps(x + i), vc);
+    const __m256 v1 =
+        isDiv ? _mm256_div_ps(_mm256_loadu_ps(x + i + 8), vc) : _mm256_mul_ps(_mm256_loadu_ps(x + i + 8), vc);
+    _mm256_storeu_ps(z + i, _mm256_sub_ps(v0, _mm256_floor_ps(v0)));
+    _mm256_storeu_ps(z + i + 8, _mm256_sub_ps(v1, _mm256_floor_ps(v1)));
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 v0 = isDiv ? _mm256_div_ps(_mm256_loadu_ps(x + i), vc) : _mm256_mul_ps(_mm256_loadu_ps(x + i), vc);
+    _mm256_storeu_ps(z + i, _mm256_sub_ps(v0, _mm256_floor_ps(v0)));
+  }
+  for (; i < n; ++i) {
+    const float v = isDiv ? (x[i] / cS) : (x[i] * cS);
+    z[i] = v - std::floor(v);
+  }
+}
+
+__attribute__((target("avx2,fma"))) static void fastSoftplusRangeAvx2Fma(const float* x, const float* c, float cS,
+                                                                         float* z, LongType n, int addKind) {
+  const __m256 vc = _mm256_set1_ps(cS);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m256 y0 = avx2SoftplusF32(_mm256_loadu_ps(x + i));
+    __m256 y1 = avx2SoftplusF32(_mm256_loadu_ps(x + i + 8));
+    if (addKind == 1) {
+      y0 = _mm256_add_ps(y0, vc);
+      y1 = _mm256_add_ps(y1, vc);
+    } else if (addKind == 2) {
+      y0 = _mm256_add_ps(y0, _mm256_loadu_ps(c + i));
+      y1 = _mm256_add_ps(y1, _mm256_loadu_ps(c + i + 8));
+    }
+    _mm256_storeu_ps(z + i, y0);
+    _mm256_storeu_ps(z + i + 8, y1);
+  }
+  for (; i + 8 <= n; i += 8) {
+    __m256 y0 = avx2SoftplusF32(_mm256_loadu_ps(x + i));
+    if (addKind == 1) y0 = _mm256_add_ps(y0, vc);
+    else if (addKind == 2) y0 = _mm256_add_ps(y0, _mm256_loadu_ps(c + i));
+    _mm256_storeu_ps(z + i, y0);
+  }
+  for (; i < n; ++i) {
+    const float xv = x[i];
+    const float sp = (xv > 0.0f ? xv : 0.0f) + std::log1p(std::exp(-std::fabs(xv)));
+    z[i] = (addKind == 1) ? (sp + cS) : ((addKind == 2) ? (sp + c[i]) : sp);
+  }
+}
+
+__attribute__((target("avx2"))) static void fastReluMulRangeAvx2(const float* x, const float* m, float mS, float* z,
+                                                                 LongType n, bool isRelu, float alpha,
+                                                                 bool scalarMask) {
+  const __m256 vZero = _mm256_setzero_ps();
+  const __m256 vA = _mm256_set1_ps(alpha);
+  const __m256 vMS = _mm256_set1_ps(mS);
+  LongType i = 0;
+  if (isRelu) {
+    for (; i + 16 <= n; i += 16) {
+      const __m256 r0 = _mm256_max_ps(_mm256_loadu_ps(x + i), vZero);
+      const __m256 r1 = _mm256_max_ps(_mm256_loadu_ps(x + i + 8), vZero);
+      const __m256 m0 = scalarMask ? vMS : _mm256_loadu_ps(m + i);
+      const __m256 m1 = scalarMask ? vMS : _mm256_loadu_ps(m + i + 8);
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(r0, m0));
+      _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(r1, m1));
+    }
+    for (; i + 8 <= n; i += 8) {
+      const __m256 r0 = _mm256_max_ps(_mm256_loadu_ps(x + i), vZero);
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(r0, scalarMask ? vMS : _mm256_loadu_ps(m + i)));
+    }
+    for (; i < n; ++i) z[i] = (x[i] > 0.0f ? x[i] : 0.0f) * (scalarMask ? mS : m[i]);
+  } else {
+    for (; i + 16 <= n; i += 16) {
+      const __m256 x0 = _mm256_loadu_ps(x + i);
+      const __m256 x1 = _mm256_loadu_ps(x + i + 8);
+      const __m256 r0 = _mm256_blendv_ps(x0, _mm256_mul_ps(x0, vA), _mm256_cmp_ps(x0, vZero, _CMP_LT_OQ));
+      const __m256 r1 = _mm256_blendv_ps(x1, _mm256_mul_ps(x1, vA), _mm256_cmp_ps(x1, vZero, _CMP_LT_OQ));
+      const __m256 m0 = scalarMask ? vMS : _mm256_loadu_ps(m + i);
+      const __m256 m1 = scalarMask ? vMS : _mm256_loadu_ps(m + i + 8);
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(r0, m0));
+      _mm256_storeu_ps(z + i + 8, _mm256_mul_ps(r1, m1));
+    }
+    for (; i + 8 <= n; i += 8) {
+      const __m256 x0 = _mm256_loadu_ps(x + i);
+      const __m256 r0 = _mm256_blendv_ps(x0, _mm256_mul_ps(x0, vA), _mm256_cmp_ps(x0, vZero, _CMP_LT_OQ));
+      _mm256_storeu_ps(z + i, _mm256_mul_ps(r0, scalarMask ? vMS : _mm256_loadu_ps(m + i)));
+    }
+    for (; i < n; ++i) z[i] = (x[i] < 0.0f ? (x[i] * alpha) : x[i]) * (scalarMask ? mS : m[i]);
+  }
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256 avx2ApplyBinF32(
+    __m256 x, __m256 y, FastBinOp op, bool yOnRight) {
+  if (op == FastBinOp::ADD) return _mm256_add_ps(x, y);
+  if (op == FastBinOp::MUL) return _mm256_mul_ps(x, y);
+  if (op == FastBinOp::SUB) return yOnRight ? _mm256_sub_ps(x, y) : _mm256_sub_ps(y, x);
+  return yOnRight ? _mm256_div_ps(x, y) : _mm256_div_ps(y, x);
+}
+
+__attribute__((always_inline, target("avx2,fma"))) static inline __m256 avx2ApplyBin2F32(
+    __m256 a, __m256 b, __m256 c, FastBinOp op0, FastBinOp op1, bool bRight, bool cRight) {
+  if (op0 == FastBinOp::MUL) {
+    if (op1 == FastBinOp::ADD) return _mm256_fmadd_ps(a, b, c);
+    if (op1 == FastBinOp::SUB) return cRight ? _mm256_fmsub_ps(a, b, c) : _mm256_fnmadd_ps(a, b, c);
+  }
+  const __m256 t = avx2ApplyBinF32(a, b, op0, bRight);
+  return avx2ApplyBinF32(t, c, op1, cRight);
+}
+
+__attribute__((target("avx2,fma"))) static void fastBinBinRangeAvx2Fma(
+    const float* a, const float* b, float bS, bool bScalar, const float* c, float cS, bool cScalar, float* z,
+    LongType n, FastBinOp op0, FastBinOp op1, bool bRight, bool cRight) {
+  const __m256 vbS = _mm256_set1_ps(bS);
+  const __m256 vcS = _mm256_set1_ps(cS);
+  LongType i = 0;
+  for (; i + 16 <= n; i += 16) {
+    const __m256 a0 = _mm256_loadu_ps(a + i);
+    const __m256 a1 = _mm256_loadu_ps(a + i + 8);
+    const __m256 b0 = bScalar ? vbS : _mm256_loadu_ps(b + i);
+    const __m256 b1 = bScalar ? vbS : _mm256_loadu_ps(b + i + 8);
+    const __m256 c0 = cScalar ? vcS : _mm256_loadu_ps(c + i);
+    const __m256 c1 = cScalar ? vcS : _mm256_loadu_ps(c + i + 8);
+    _mm256_storeu_ps(z + i, avx2ApplyBin2F32(a0, b0, c0, op0, op1, bRight, cRight));
+    _mm256_storeu_ps(z + i + 8, avx2ApplyBin2F32(a1, b1, c1, op0, op1, bRight, cRight));
+  }
+  for (; i + 8 <= n; i += 8) {
+    const __m256 a0 = _mm256_loadu_ps(a + i);
+    const __m256 b0 = bScalar ? vbS : _mm256_loadu_ps(b + i);
+    const __m256 c0 = cScalar ? vcS : _mm256_loadu_ps(c + i);
+    _mm256_storeu_ps(z + i, avx2ApplyBin2F32(a0, b0, c0, op0, op1, bRight, cRight));
+  }
+  for (; i < n; ++i) {
+    const float bv = bScalar ? bS : b[i];
+    const float cv = cScalar ? cS : c[i];
+    float t = 0.0f;
+    if (op0 == FastBinOp::ADD) t = a[i] + bv;
+    else if (op0 == FastBinOp::MUL) t = a[i] * bv;
+    else if (op0 == FastBinOp::SUB) t = bRight ? (a[i] - bv) : (bv - a[i]);
+    else t = bRight ? (a[i] / bv) : (bv / a[i]);
+    if (op1 == FastBinOp::ADD) z[i] = t + cv;
+    else if (op1 == FastBinOp::MUL) z[i] = t * cv;
+    else if (op1 == FastBinOp::SUB) z[i] = cRight ? (t - cv) : (cv - t);
+    else z[i] = cRight ? (t / cv) : (cv / t);
+  }
+}
+#elif defined(__aarch64__)
+__attribute__((noinline)) static void neonSinCosSlowF32_(float32x4_t x, float32x4_t& outSin, float32x4_t& outCos) {
+  alignas(16) float in[4], sBuf[4], cBuf[4];
+  vst1q_f32(in, x);
+  for (int k = 0; k < 4; ++k) {
+    sBuf[k] = std::sin(in[k]);
+    cBuf[k] = std::cos(in[k]);
+  }
+  outSin = vld1q_f32(sBuf);
+  outCos = vld1q_f32(cBuf);
+}
+
+static inline void neonSinCosF32(float32x4_t x, float32x4_t& outSin, float32x4_t& outCos) {
+  const float32x4_t absX = vabsq_f32(x);
+  // dp1 = 1.5703125f = 201/128 (8 mantissa bits), so y * dp1 is bit-exact in FP32 for |y| <= 65535 (|x| <= 102943).
+  const uint32x4_t vBad = vorrq_u32(vcgtq_f32(absX, vdupq_n_f32(65536.0f)), vmvnq_u32(vceqq_f32(x, x)));
+  if (__builtin_expect(vmaxvq_u32(vBad) != 0, 0)) {
+    neonSinCosSlowF32_(x, outSin, outCos);
+    return;
+  }
+  const int32x4_t q = vcvtnq_s32_f32(vmulq_f32(x, vdupq_n_f32(0.636619772367581343075535f)));
+  const float32x4_t y = vcvtq_f32_s32(q);
+  float32x4_t r = vfmsq_f32(x, y, vdupq_n_f32(1.5703125f));
+  r = vfmsq_f32(r, y, vdupq_n_f32(4.837512969970703125e-4f));
+  r = vfmsq_f32(r, y, vdupq_n_f32(7.549789948768648e-8f));
+  const float32x4_t r2 = vmulq_f32(r, r);
+  const float32x4_t sPoly = vfmaq_f32(
+      r, vmulq_f32(r, r2),
+      vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f), r2,
+                vfmaq_f32(vdupq_n_f32(8.3321608736e-3f), r2, vdupq_n_f32(-1.9515295891e-4f))));
+  const float32x4_t cPoly = vfmaq_f32(
+      vfmsq_f32(vdupq_n_f32(1.0f), vdupq_n_f32(0.5f), r2), vmulq_f32(r2, r2),
+      vfmaq_f32(vdupq_n_f32(4.166664568298827e-2f), r2,
+                vfmaq_f32(vdupq_n_f32(-1.388731625493765e-3f), r2, vdupq_n_f32(2.443315711809948e-5f))));
+  const uint32x4_t uOne = vdupq_n_u32(1u);
+  const uint32x4_t uTwo = vdupq_n_u32(2u);
+  const uint32x4_t qu = vreinterpretq_u32_s32(q);
+  const float32x4_t selSin = vbslq_f32(vtstq_u32(qu, uOne), cPoly, sPoly);
+  const uint32x4_t signSin = vshlq_n_u32(vandq_u32(qu, uTwo), 30);
+  outSin = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(selSin), signSin));
+  const uint32x4_t qCos = vaddq_u32(qu, uOne);
+  const float32x4_t selCos = vbslq_f32(vtstq_u32(qCos, uOne), cPoly, sPoly);
+  const uint32x4_t signCos = vshlq_n_u32(vandq_u32(qCos, uTwo), 30);
+  outCos = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(selCos), signCos));
+}
+
+__attribute__((noinline)) static float32x4_t neonExpSlowF32_(float32x4_t x) {
+  alignas(16) float in[4], out[4];
+  vst1q_f32(in, x);
+  for (int k = 0; k < 4; ++k) out[k] = std::exp(in[k]);
+  return vld1q_f32(out);
+}
+
+static inline float32x4_t neonExpF32(float32x4_t x) {
+  const uint32x4_t vBad = vorrq_u32(vcgtq_f32(vabsq_f32(x), vdupq_n_f32(87.0f)), vmvnq_u32(vceqq_f32(x, x)));
+  if (__builtin_expect(vmaxvq_u32(vBad) != 0, 0)) return neonExpSlowF32_(x);
+  const float32x4_t kf = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.4426950408889634f)));
+  float32x4_t r = vfmaq_f32(x, kf, vdupq_n_f32(-0.693359375f));
+  r = vfmaq_f32(r, kf, vdupq_n_f32(0.00021219444005469058f));
+  float32x4_t p = vfmaq_f32(vdupq_n_f32(0.00833333377f), r, vdupq_n_f32(0.0013888889f));
+  p = vfmaq_f32(vdupq_n_f32(0.0416666679f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(0.1666666716f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(0.5f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(1.0f), r, p);
+  p = vfmaq_f32(vdupq_n_f32(1.0f), r, p);
+  const int32x4_t ki = vcvtq_s32_f32(kf);
+  const float32x4_t scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(ki, vdupq_n_s32(127)), 23));
+  return vmulq_f32(p, scale);
+}
+
+static inline float32x4_t neonSoftplusF32(float32x4_t x) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vOne = vdupq_n_f32(1.0f);
+  const float32x4_t vTwo = vdupq_n_f32(2.0f);
+  const float32x4_t vMinZ = vdupq_n_f32(-87.3f);
+  const float32x4_t maxX0 = vmaxq_f32(x, vZero);
+  const float32x4_t negAbsX = vnegq_f32(vabsq_f32(x));
+  const float32x4_t zClamped = vmaxq_f32(negAbsX, vMinZ);
+  const float32x4_t kf = vrndnq_f32(vmulq_f32(zClamped, vdupq_n_f32(1.4426950408889634f)));
+  float32x4_t r = vfmaq_f32(zClamped, kf, vdupq_n_f32(-0.693359375f));
+  r = vfmaq_f32(r, kf, vdupq_n_f32(0.00021219444005469058f));
+  float32x4_t ep = vfmaq_f32(vdupq_n_f32(0.0416666679f), r, vdupq_n_f32(0.00833333377f));
+  ep = vfmaq_f32(vdupq_n_f32(0.1666666716f), r, ep);
+  ep = vfmaq_f32(vdupq_n_f32(0.5f), r, ep);
+  ep = vfmaq_f32(vOne, r, ep);
+  ep = vfmaq_f32(vOne, r, ep);
+  const float32x4_t scale = vreinterpretq_f32_s32(vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(kf), vdupq_n_s32(127)), 23));
+  const float32x4_t u = vreinterpretq_f32_u32(
+      vandq_u32(vreinterpretq_u32_f32(vmulq_f32(ep, scale)), vcgtq_f32(negAbsX, vMinZ)));
+  const float32x4_t t = vdivq_f32(u, vaddq_f32(vTwo, u));
+  const float32x4_t t2 = vmulq_f32(t, t);
+  float32x4_t lp = vfmaq_f32(vdupq_n_f32(1.0f / 9.0f), t2, vdupq_n_f32(1.0f / 11.0f));
+  lp = vfmaq_f32(vdupq_n_f32(1.0f / 7.0f), t2, lp);
+  lp = vfmaq_f32(vdupq_n_f32(1.0f / 5.0f), t2, lp);
+  lp = vfmaq_f32(vdupq_n_f32(1.0f / 3.0f), t2, lp);
+  lp = vfmaq_f32(vOne, t2, lp);
+  return vfmaq_f32(maxX0, vmulq_f32(vTwo, t), lp);
+}
+
+static void fastSinCosUnaryRangeNeon(const float* x, float* z, LongType n, bool isCos) {
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    float32x4_t s0, c0, s1, c1;
+    neonSinCosF32(vld1q_f32(x + i), s0, c0);
+    neonSinCosF32(vld1q_f32(x + i + 4), s1, c1);
+    vst1q_f32(z + i, isCos ? c0 : s0);
+    vst1q_f32(z + i + 4, isCos ? c1 : s1);
+  }
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t s0, c0;
+    neonSinCosF32(vld1q_f32(x + i), s0, c0);
+    vst1q_f32(z + i, isCos ? c0 : s0);
+  }
+  for (; i < n; ++i) z[i] = isCos ? std::cos(x[i]) : std::sin(x[i]);
+}
+
+static void fastSinMulVecNeon(const float* x, const float* m, float* z, LongType n) {
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    float32x4_t s0, c0, s1, c1;
+    neonSinCosF32(vld1q_f32(x + i), s0, c0);
+    neonSinCosF32(vld1q_f32(x + i + 4), s1, c1);
+    vst1q_f32(z + i, vmulq_f32(s0, vld1q_f32(m + i)));
+    vst1q_f32(z + i + 4, vmulq_f32(s1, vld1q_f32(m + i + 4)));
+  }
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t s0, c0;
+    neonSinCosF32(vld1q_f32(x + i), s0, c0);
+    vst1q_f32(z + i, vmulq_f32(s0, vld1q_f32(m + i)));
+  }
+  for (; i < n; ++i) z[i] = std::sin(x[i]) * m[i];
+}
+
+static void fastSinMulScalarNeon(const float* x, float mS, float* z, LongType n) {
+  const float32x4_t vm = vdupq_n_f32(mS);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    float32x4_t s0, c0, s1, c1;
+    neonSinCosF32(vld1q_f32(x + i), s0, c0);
+    neonSinCosF32(vld1q_f32(x + i + 4), s1, c1);
+    vst1q_f32(z + i, vmulq_f32(s0, vm));
+    vst1q_f32(z + i + 4, vmulq_f32(s1, vm));
+  }
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t s0, c0;
+    neonSinCosF32(vld1q_f32(x + i), s0, c0);
+    vst1q_f32(z + i, vmulq_f32(s0, vm));
+  }
+  for (; i < n; ++i) z[i] = std::sin(x[i]) * mS;
+}
+
+static void fastIstftPolarRangeNeon(const float* x0, const float* x1, float* re, float* im, LongType n) {
+  LongType i = 0;
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t mag = neonExpF32(vld1q_f32(x0 + i));
+    float32x4_t phase, unusedCos;
+    neonSinCosF32(vld1q_f32(x1 + i), phase, unusedCos);
+    float32x4_t sinP, cosP;
+    neonSinCosF32(phase, sinP, cosP);
+    vst1q_f32(re + i, vmulq_f32(mag, cosP));
+    vst1q_f32(im + i, vmulq_f32(mag, sinP));
+  }
+  for (; i < n; ++i) {
+    const float mag = std::exp(x0[i]);
+    const float phase = std::sin(x1[i]);
+    re[i] = mag * std::cos(phase);
+    im[i] = mag * std::sin(phase);
+  }
+}
+
+static void fastHypotSqRangeNeon(const float* a, const float* b, float* z, LongType n) {
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const float32x4_t b0 = vld1q_f32(b + i);
+    const float32x4_t b1 = vld1q_f32(b + i + 4);
+    vst1q_f32(z + i, vsqrtq_f32(vfmaq_f32(vld1q_f32(a + i), b0, b0)));
+    vst1q_f32(z + i + 4, vsqrtq_f32(vfmaq_f32(vld1q_f32(a + i + 4), b1, b1)));
+  }
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t b0 = vld1q_f32(b + i);
+    vst1q_f32(z + i, vsqrtq_f32(vfmaq_f32(vld1q_f32(a + i), b0, b0)));
+  }
+  for (; i < n; ++i) z[i] = std::sqrt(a[i] + b[i] * b[i]);
+}
+
+static void fastMulFracVecNeon(const float* x, const float* c, float* z, LongType n, bool isDiv) {
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const float32x4_t v0 =
+        isDiv ? vdivq_f32(vld1q_f32(x + i), vld1q_f32(c + i)) : vmulq_f32(vld1q_f32(x + i), vld1q_f32(c + i));
+    const float32x4_t v1 = isDiv ? vdivq_f32(vld1q_f32(x + i + 4), vld1q_f32(c + i + 4))
+                                 : vmulq_f32(vld1q_f32(x + i + 4), vld1q_f32(c + i + 4));
+    vst1q_f32(z + i, vsubq_f32(v0, vrndmq_f32(v0)));
+    vst1q_f32(z + i + 4, vsubq_f32(v1, vrndmq_f32(v1)));
+  }
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t v0 =
+        isDiv ? vdivq_f32(vld1q_f32(x + i), vld1q_f32(c + i)) : vmulq_f32(vld1q_f32(x + i), vld1q_f32(c + i));
+    vst1q_f32(z + i, vsubq_f32(v0, vrndmq_f32(v0)));
+  }
+  for (; i < n; ++i) {
+    const float v = isDiv ? (x[i] / c[i]) : (x[i] * c[i]);
+    z[i] = v - std::floor(v);
+  }
+}
+
+static void fastMulFracScalarNeon(const float* x, float cS, float* z, LongType n, bool isDiv) {
+  const float32x4_t vc = vdupq_n_f32(cS);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const float32x4_t v0 = isDiv ? vdivq_f32(vld1q_f32(x + i), vc) : vmulq_f32(vld1q_f32(x + i), vc);
+    const float32x4_t v1 = isDiv ? vdivq_f32(vld1q_f32(x + i + 4), vc) : vmulq_f32(vld1q_f32(x + i + 4), vc);
+    vst1q_f32(z + i, vsubq_f32(v0, vrndmq_f32(v0)));
+    vst1q_f32(z + i + 4, vsubq_f32(v1, vrndmq_f32(v1)));
+  }
+  for (; i + 4 <= n; i += 4) {
+    const float32x4_t v0 = isDiv ? vdivq_f32(vld1q_f32(x + i), vc) : vmulq_f32(vld1q_f32(x + i), vc);
+    vst1q_f32(z + i, vsubq_f32(v0, vrndmq_f32(v0)));
+  }
+  for (; i < n; ++i) {
+    const float v = isDiv ? (x[i] / cS) : (x[i] * cS);
+    z[i] = v - std::floor(v);
+  }
+}
+
+static void fastSoftplusRangeNeon(const float* x, const float* c, float cS, float* z, LongType n, int addKind) {
+  const float32x4_t vc = vdupq_n_f32(cS);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    float32x4_t y0 = neonSoftplusF32(vld1q_f32(x + i));
+    float32x4_t y1 = neonSoftplusF32(vld1q_f32(x + i + 4));
+    if (addKind == 1) {
+      y0 = vaddq_f32(y0, vc);
+      y1 = vaddq_f32(y1, vc);
+    } else if (addKind == 2) {
+      y0 = vaddq_f32(y0, vld1q_f32(c + i));
+      y1 = vaddq_f32(y1, vld1q_f32(c + i + 4));
+    }
+    vst1q_f32(z + i, y0);
+    vst1q_f32(z + i + 4, y1);
+  }
+  for (; i + 4 <= n; i += 4) {
+    float32x4_t y0 = neonSoftplusF32(vld1q_f32(x + i));
+    if (addKind == 1) y0 = vaddq_f32(y0, vc);
+    else if (addKind == 2) y0 = vaddq_f32(y0, vld1q_f32(c + i));
+    vst1q_f32(z + i, y0);
+  }
+  for (; i < n; ++i) {
+    const float xv = x[i];
+    const float sp = (xv > 0.0f ? xv : 0.0f) + std::log1p(std::exp(-std::fabs(xv)));
+    z[i] = (addKind == 1) ? (sp + cS) : ((addKind == 2) ? (sp + c[i]) : sp);
+  }
+}
+
+static void fastReluMulRangeNeon(const float* x, const float* m, float mS, float* z, LongType n, bool isRelu,
+                                 float alpha, bool scalarMask) {
+  const float32x4_t vZero = vdupq_n_f32(0.0f);
+  const float32x4_t vA = vdupq_n_f32(alpha);
+  const float32x4_t vMS = vdupq_n_f32(mS);
+  LongType i = 0;
+  if (isRelu) {
+    for (; i + 8 <= n; i += 8) {
+      const float32x4_t r0 = vmaxq_f32(vld1q_f32(x + i), vZero);
+      const float32x4_t r1 = vmaxq_f32(vld1q_f32(x + i + 4), vZero);
+      vst1q_f32(z + i, vmulq_f32(r0, scalarMask ? vMS : vld1q_f32(m + i)));
+      vst1q_f32(z + i + 4, vmulq_f32(r1, scalarMask ? vMS : vld1q_f32(m + i + 4)));
+    }
+    for (; i + 4 <= n; i += 4) {
+      vst1q_f32(z + i, vmulq_f32(vmaxq_f32(vld1q_f32(x + i), vZero), scalarMask ? vMS : vld1q_f32(m + i)));
+    }
+    for (; i < n; ++i) z[i] = (x[i] > 0.0f ? x[i] : 0.0f) * (scalarMask ? mS : m[i]);
+  } else {
+    for (; i + 8 <= n; i += 8) {
+      const float32x4_t x0 = vld1q_f32(x + i);
+      const float32x4_t x1 = vld1q_f32(x + i + 4);
+      const float32x4_t r0 = vbslq_f32(vcgeq_f32(x0, vZero), x0, vmulq_f32(x0, vA));
+      const float32x4_t r1 = vbslq_f32(vcgeq_f32(x1, vZero), x1, vmulq_f32(x1, vA));
+      vst1q_f32(z + i, vmulq_f32(r0, scalarMask ? vMS : vld1q_f32(m + i)));
+      vst1q_f32(z + i + 4, vmulq_f32(r1, scalarMask ? vMS : vld1q_f32(m + i + 4)));
+    }
+    for (; i + 4 <= n; i += 4) {
+      const float32x4_t x0 = vld1q_f32(x + i);
+      const float32x4_t r0 = vbslq_f32(vcgeq_f32(x0, vZero), x0, vmulq_f32(x0, vA));
+      vst1q_f32(z + i, vmulq_f32(r0, scalarMask ? vMS : vld1q_f32(m + i)));
+    }
+    for (; i < n; ++i) z[i] = (x[i] < 0.0f ? (x[i] * alpha) : x[i]) * (scalarMask ? mS : m[i]);
+  }
+}
+
+static inline float32x4_t neonApplyBinF32(float32x4_t x, float32x4_t y, FastBinOp op, bool yOnRight) {
+  if (op == FastBinOp::ADD) return vaddq_f32(x, y);
+  if (op == FastBinOp::MUL) return vmulq_f32(x, y);
+  if (op == FastBinOp::SUB) return yOnRight ? vsubq_f32(x, y) : vsubq_f32(y, x);
+  return yOnRight ? vdivq_f32(x, y) : vdivq_f32(y, x);
+}
+
+static inline float32x4_t neonApplyBin2F32(float32x4_t a, float32x4_t b, float32x4_t c, FastBinOp op0, FastBinOp op1,
+                                           bool bRight, bool cRight) {
+  if (op0 == FastBinOp::MUL) {
+    if (op1 == FastBinOp::ADD) return vfmaq_f32(c, a, b);
+    if (op1 == FastBinOp::SUB) return cRight ? vsubq_f32(vmulq_f32(a, b), c) : vfmsq_f32(c, a, b);
+  }
+  const float32x4_t t = neonApplyBinF32(a, b, op0, bRight);
+  return neonApplyBinF32(t, c, op1, cRight);
+}
+
+static void fastBinBinRangeNeon(const float* a, const float* b, float bS, bool bScalar, const float* c, float cS,
+                                bool cScalar, float* z, LongType n, FastBinOp op0, FastBinOp op1, bool bRight,
+                                bool cRight) {
+  const float32x4_t vbS = vdupq_n_f32(bS);
+  const float32x4_t vcS = vdupq_n_f32(cS);
+  LongType i = 0;
+  for (; i + 8 <= n; i += 8) {
+    const float32x4_t a0 = vld1q_f32(a + i);
+    const float32x4_t a1 = vld1q_f32(a + i + 4);
+    const float32x4_t b0 = bScalar ? vbS : vld1q_f32(b + i);
+    const float32x4_t b1 = bScalar ? vbS : vld1q_f32(b + i + 4);
+    const float32x4_t c0 = cScalar ? vcS : vld1q_f32(c + i);
+    const float32x4_t c1 = cScalar ? vcS : vld1q_f32(c + i + 4);
+    vst1q_f32(z + i, neonApplyBin2F32(a0, b0, c0, op0, op1, bRight, cRight));
+    vst1q_f32(z + i + 4, neonApplyBin2F32(a1, b1, c1, op0, op1, bRight, cRight));
+  }
+  for (; i + 4 <= n; i += 4) {
+    vst1q_f32(z + i,
+              neonApplyBin2F32(vld1q_f32(a + i), bScalar ? vbS : vld1q_f32(b + i), cScalar ? vcS : vld1q_f32(c + i),
+                               op0, op1, bRight, cRight));
+  }
+  for (; i < n; ++i) {
+    const float bv = bScalar ? bS : b[i];
+    const float cv = cScalar ? cS : c[i];
+    float t = 0.0f;
+    if (op0 == FastBinOp::ADD) t = a[i] + bv;
+    else if (op0 == FastBinOp::MUL) t = a[i] * bv;
+    else if (op0 == FastBinOp::SUB) t = bRight ? (a[i] - bv) : (bv - a[i]);
+    else t = bRight ? (a[i] / bv) : (bv / a[i]);
+    if (op1 == FastBinOp::ADD) z[i] = t + cv;
+    else if (op1 == FastBinOp::MUL) z[i] = t * cv;
+    else if (op1 == FastBinOp::SUB) z[i] = cRight ? (t - cv) : (cv - t);
+    else z[i] = cRight ? (t / cv) : (cv / t);
+  }
+}
+#endif
+
+template <typename Fn>
+static void runFastFlatParallel(LongType totalLen, LongType minParallel, LongType chunkSize, Fn&& fn) {
+  if (totalLen >= minParallel) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<LongType>(maxT, std::max<LongType>(1, totalLen / chunkSize)));
+    if (nTasks >= 2) {
+      struct Ctx {
+        Fn* fn;
+        LongType totalLen;
+        int nTasks;
+      } ctx{&fn, totalLen, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<Ctx*>(vctx);
+        const LongType p0 =
+            (tid == 0) ? 0 : (((static_cast<LongType>(tid) * c->totalLen) / c->nTasks) & ~static_cast<LongType>(15));
+        const LongType p1 =
+            (tid + 1 == c->nTasks)
+                ? c->totalLen
+                : (((static_cast<LongType>(tid + 1) * c->totalLen) / c->nTasks) & ~static_cast<LongType>(15));
+        if (p0 < p1) (*(c->fn))(p0, p1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
+  }
+  fn(0, totalLen);
+}
+
+template <typename Fn>
+static void runFastRowsParallel(LongType numRows, LongType totalLen, LongType minParallel, LongType chunkSize,
+                                Fn&& fn) {
+  if (numRows >= 2 && totalLen >= minParallel) {
+    const int maxT = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(
+        std::min<LongType>(maxT, std::min<LongType>(numRows, std::max<LongType>(1, totalLen / chunkSize))));
+    if (nTasks >= 2) {
+      struct Ctx {
+        Fn* fn;
+        LongType numRows;
+        int nTasks;
+      } ctx{&fn, numRows, nTasks};
+      auto taskFn = [](int tid, void* vctx) {
+        auto* c = static_cast<Ctx*>(vctx);
+        const LongType r0 = (static_cast<LongType>(tid) * c->numRows) / c->nTasks;
+        const LongType r1 = (static_cast<LongType>(tid + 1) * c->numRows) / c->nTasks;
+        if (r0 < r1) (*(c->fn))(r0, r1);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, taskFn, &ctx)) return;
+    }
+  }
+  fn(0, numRows);
+}
+
+static void runFastSinCosUnaryF32(const float* x, float* z, LongType len, bool isCos) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  runFastFlatParallel(len, 4096, 4096, [&](LongType s0, LongType s1) {
+    const LongType n = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastSinCosUnaryRangeAvx2Fma(x + s0, z + s0, n, isCos);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastSinCosUnaryRangeNeon(x + s0, z + s0, n, isCos);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) z[s0 + i] = isCos ? std::cos(x[s0 + i]) : std::sin(x[s0 + i]);
+  });
+}
+
+static void runFastSinMulF32(const float* x, const float* m, float* z, LongType zLen, FastBinMode mMode, LongType mid,
+                             LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  auto execVec = [&](const float* xp, const float* mp, float* zp, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastSinMulVecAvx2Fma(xp, mp, zp, n);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastSinMulVecNeon(xp, mp, zp, n);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) zp[i] = std::sin(xp[i]) * mp[i];
+  };
+  auto execScalar = [&](const float* xp, float mS, float* zp, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastSinMulScalarAvx2Fma(xp, mS, zp, n);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastSinMulScalarNeon(xp, mS, zp, n);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) zp[i] = std::sin(xp[i]) * mS;
+  };
+  if (mMode == FastBinMode::FLAT || mMode == FastBinMode::SCALAR_B) {
+    runFastFlatParallel(zLen, 4096, 4096, [&](LongType s0, LongType s1) {
+      if (mMode == FastBinMode::FLAT) execVec(x + s0, m + s0, z + s0, s1 - s0);
+      else execScalar(x + s0, m[0], z + s0, s1 - s0);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 4096, 4096, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      if (mMode == FastBinMode::ROW_CONST_B) execScalar(x + off, m[r % mid], z + off, inner);
+      else execVec(x + off, m, z + off, inner);
+    }
+  });
+}
+
+static void runFastIstftPolarF32(const float* x0, const float* x1, float* re, float* im, LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  runFastFlatParallel(len, 4096, 4096, [&](LongType s0, LongType s1) {
+    const LongType n = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastIstftPolarRangeAvx2Fma(x0 + s0, x1 + s0, re + s0, im + s0, n);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastIstftPolarRangeNeon(x0 + s0, x1 + s0, re + s0, im + s0, n);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float mag = std::exp(x0[s0 + i]);
+      const float phase = std::sin(x1[s0 + i]);
+      re[s0 + i] = mag * std::cos(phase);
+      im[s0 + i] = mag * std::sin(phase);
+    }
+  });
+}
+
+static void runFastHypotSqF32(const float* a, const float* b, float* z, LongType len) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  runFastFlatParallel(len, 8192, 8192, [&](LongType s0, LongType s1) {
+    const LongType n = s1 - s0;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastHypotSqRangeAvx2Fma(a + s0, b + s0, z + s0, n);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastHypotSqRangeNeon(a + s0, b + s0, z + s0, n);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) z[s0 + i] = std::sqrt(a[s0 + i] + b[s0 + i] * b[s0 + i]);
+  });
+}
+
+static void runFastMulFracF32(const float* x, const float* c, float* z, LongType zLen, bool isDiv, FastBinMode cMode,
+                              LongType mid, LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto execVec = [&](const float* xp, const float* cp, float* zp, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      fastMulFracVecAvx2(xp, cp, zp, n, isDiv);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2;
+    fastMulFracVecNeon(xp, cp, zp, n, isDiv);
+    return;
+#else
+    (void)useAvx2;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float v = isDiv ? (xp[i] / cp[i]) : (xp[i] * cp[i]);
+      zp[i] = v - std::floor(v);
+    }
+  };
+  auto execScalar = [&](const float* xp, float cS, float* zp, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      fastMulFracScalarAvx2(xp, cS, zp, n, isDiv);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2;
+    fastMulFracScalarNeon(xp, cS, zp, n, isDiv);
+    return;
+#else
+    (void)useAvx2;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float v = isDiv ? (xp[i] / cS) : (xp[i] * cS);
+      zp[i] = v - std::floor(v);
+    }
+  };
+  if (cMode == FastBinMode::FLAT || cMode == FastBinMode::SCALAR_B) {
+    runFastFlatParallel(zLen, 8192, 8192, [&](LongType s0, LongType s1) {
+      if (cMode == FastBinMode::FLAT) execVec(x + s0, c + s0, z + s0, s1 - s0);
+      else execScalar(x + s0, c[0], z + s0, s1 - s0);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 8192, 8192, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      if (cMode == FastBinMode::ROW_CONST_B) execScalar(x + off, c[r % mid], z + off, inner);
+      else execVec(x + off, c, z + off, inner);
+    }
+  });
+}
+
+static void runFastSoftplusF32(const float* x, const float* c, float* z, LongType zLen, bool hasAdd, FastBinMode cMode,
+                               LongType mid, LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  auto execSlice = [&](const float* xp, const float* cp, float cS, float* zp, LongType n, int addKind) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastSoftplusRangeAvx2Fma(xp, cp, cS, zp, n, addKind);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastSoftplusRangeNeon(xp, cp, cS, zp, n, addKind);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float xv = xp[i];
+      const float sp = (xv > 0.0f ? xv : 0.0f) + std::log1p(std::exp(-std::fabs(xv)));
+      zp[i] = (addKind == 1) ? (sp + cS) : ((addKind == 2) ? (sp + cp[i]) : sp);
+    }
+  };
+  if (!hasAdd || cMode == FastBinMode::FLAT || cMode == FastBinMode::SCALAR_B) {
+    const int addKind = !hasAdd ? 0 : (cMode == FastBinMode::SCALAR_B ? 1 : 2);
+    const float cS = (addKind == 1) ? c[0] : 0.0f;
+    runFastFlatParallel(zLen, 4096, 4096, [&](LongType s0, LongType s1) {
+      execSlice(x + s0, (addKind == 2) ? (c + s0) : nullptr, cS, z + s0, s1 - s0, addKind);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 4096, 4096, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      if (cMode == FastBinMode::ROW_CONST_B) execSlice(x + off, nullptr, c[r % mid], z + off, inner, 1);
+      else execSlice(x + off, c, 0.0f, z + off, inner, 2);
+    }
+  });
+}
+
+static void runFastReluMulF32(const float* x, const float* m, float* z, LongType zLen, bool isRelu, float alpha,
+                              FastBinMode mMode, LongType mid, LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2 = __builtin_cpu_supports("avx2");
+#else
+  constexpr bool useAvx2 = false;
+#endif
+  auto execSlice = [&](const float* xp, const float* mp, float mS, float* zp, LongType n, bool scalarMask) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2) {
+      fastReluMulRangeAvx2(xp, mp, mS, zp, n, isRelu, alpha, scalarMask);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2;
+    fastReluMulRangeNeon(xp, mp, mS, zp, n, isRelu, alpha, scalarMask);
+    return;
+#else
+    (void)useAvx2;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float r = isRelu ? (xp[i] > 0.0f ? xp[i] : 0.0f) : (xp[i] < 0.0f ? (xp[i] * alpha) : xp[i]);
+      zp[i] = r * (scalarMask ? mS : mp[i]);
+    }
+  };
+  if (mMode == FastBinMode::FLAT || mMode == FastBinMode::SCALAR_B) {
+    const bool scalarMask = (mMode == FastBinMode::SCALAR_B);
+    const float mS = scalarMask ? m[0] : 0.0f;
+    runFastFlatParallel(zLen, 16384, 8192, [&](LongType s0, LongType s1) {
+      execSlice(x + s0, scalarMask ? nullptr : (m + s0), mS, z + s0, s1 - s0, scalarMask);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 16384, 8192, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      if (mMode == FastBinMode::ROW_CONST_B) execSlice(x + off, nullptr, m[r % mid], z + off, inner, true);
+      else execSlice(x + off, m, 0.0f, z + off, inner, false);
+    }
+  });
+}
+
+static void runFastBinBinF32(const float* a, const float* b, const float* c, float* z, LongType zLen, FastBinOp op0,
+                             FastBinOp op1, bool bRight, bool cRight, FastBinMode bMode, LongType bMid,
+                             FastBinMode cMode, LongType cMid, LongType inner) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+  static const bool useAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+  constexpr bool useAvx2Fma = false;
+#endif
+  auto execSlice = [&](const float* ap, const float* bp, float bS, bool bScalar, const float* cp, float cS,
+                       bool cScalar, float* zp, LongType n) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+    if (useAvx2Fma) {
+      fastBinBinRangeAvx2Fma(ap, bp, bS, bScalar, cp, cS, cScalar, zp, n, op0, op1, bRight, cRight);
+      return;
+    }
+#elif defined(__aarch64__)
+    (void)useAvx2Fma;
+    fastBinBinRangeNeon(ap, bp, bS, bScalar, cp, cS, cScalar, zp, n, op0, op1, bRight, cRight);
+    return;
+#else
+    (void)useAvx2Fma;
+#endif
+    for (LongType i = 0; i < n; ++i) {
+      const float bv = bScalar ? bS : bp[i];
+      const float cv = cScalar ? cS : cp[i];
+      float t = 0.0f;
+      if (op0 == FastBinOp::ADD) t = ap[i] + bv;
+      else if (op0 == FastBinOp::MUL) t = ap[i] * bv;
+      else if (op0 == FastBinOp::SUB) t = bRight ? (ap[i] - bv) : (bv - ap[i]);
+      else t = bRight ? (ap[i] / bv) : (bv / ap[i]);
+      if (op1 == FastBinOp::ADD) zp[i] = t + cv;
+      else if (op1 == FastBinOp::MUL) zp[i] = t * cv;
+      else if (op1 == FastBinOp::SUB) zp[i] = cRight ? (t - cv) : (cv - t);
+      else zp[i] = cRight ? (t / cv) : (cv / t);
+    }
+  };
+  const bool bFlatOrScalar = (bMode == FastBinMode::FLAT || bMode == FastBinMode::SCALAR_B);
+  const bool cFlatOrScalar = (cMode == FastBinMode::FLAT || cMode == FastBinMode::SCALAR_B);
+  if (bFlatOrScalar && cFlatOrScalar) {
+    const bool bScalar = (bMode == FastBinMode::SCALAR_B);
+    const bool cScalar = (cMode == FastBinMode::SCALAR_B);
+    const float bS = bScalar ? b[0] : 0.0f;
+    const float cS = cScalar ? c[0] : 0.0f;
+    runFastFlatParallel(zLen, 16384, 8192, [&](LongType s0, LongType s1) {
+      execSlice(a + s0, bScalar ? nullptr : (b + s0), bS, bScalar, cScalar ? nullptr : (c + s0), cS, cScalar, z + s0,
+                s1 - s0);
+    });
+    return;
+  }
+  const LongType numRows = zLen / inner;
+  runFastRowsParallel(numRows, zLen, 16384, 8192, [&](LongType r0, LongType r1) {
+    for (LongType r = r0; r < r1; ++r) {
+      const LongType off = r * inner;
+      const bool bSc = (bMode == FastBinMode::SCALAR_B || bMode == FastBinMode::ROW_CONST_B);
+      const float bS = (bMode == FastBinMode::SCALAR_B) ? b[0]
+                       : ((bMode == FastBinMode::ROW_CONST_B) ? b[r % bMid] : 0.0f);
+      const float* bp = (bMode == FastBinMode::FLAT) ? (b + off) : ((bMode == FastBinMode::LAST_AXIS_B) ? b : nullptr);
+      const bool cSc = (cMode == FastBinMode::SCALAR_B || cMode == FastBinMode::ROW_CONST_B);
+      const float cS = (cMode == FastBinMode::SCALAR_B) ? c[0]
+                       : ((cMode == FastBinMode::ROW_CONST_B) ? c[r % cMid] : 0.0f);
+      const float* cp = (cMode == FastBinMode::FLAT) ? (c + off) : ((cMode == FastBinMode::LAST_AXIS_B) ? c : nullptr);
+      execSlice(a + off, bp, bS, bSc, cp, cS, cSc, z + off, inner);
+    }
+  });
 }
 
 // Host arch/cpu/ISA/fp16/bf16 detection and the host class's capability facts
@@ -6621,6 +7813,497 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
       }
     }
 
+    // Wave 102 CPU: Direct AVX2+FMA/NEON fast paths for 2-op, 3-op, and 6-op compiled FP32 steps:
+    //   - 6-op ISTFT polar-to-rect: exp(x0)->mag, sin(x1)->p, cos(p), sin(p), mag*cos(p), mag*sin(p)
+    //   - 3-op STFT hypot: square(b) + a -> sqrt
+    //   - 3-op harmonic frac: (x * c) - floor(x * c)  (or divide)
+    //   - 2-op exp+exp, sin*m, softplus+c, relu/leakyrelu*mask, and general binary+binary (FMA)
+    if (!step.native && step.first < step.last && slots != nullptr && outputSlots != nullptr) {
+      const int stepLen = step.last - step.first + 1;
+      auto parseFastBinOp = [](const std::string& nm, FastBinOp& outOp) -> bool {
+        if (nm == "add") { outOp = FastBinOp::ADD; return true; }
+        if (nm == "subtract") { outOp = FastBinOp::SUB; return true; }
+        if (nm == "multiply") { outOp = FastBinOp::MUL; return true; }
+        if (nm == "divide" || nm == "realdiv") { outOp = FastBinOp::DIV; return true; }
+        return false;
+      };
+      auto allStepSlotsEligible = [&]() -> bool {
+        for (int s = step.first; s <= step.last; ++s) {
+          if (isSlotFrozenValid(s) || slots[s].hasDynamicOutputSize()) return false;
+          if (slots[s].args.numIArgs != 0 || slots[s].args.numDArgs != 0) return false;
+          if (slots[s].wiring.numOutputs != 1 || slots[s].wiring.inputSourceIndices == nullptr ||
+              slots[s].wiring.outputSlotIndices == nullptr) {
+            return false;
+          }
+        }
+        return true;
+      };
+      auto recordFastStep = [&](const std::string& label) {
+        if (recordProfile) {
+          const double us =
+              std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+          totalCompiledUs += us;
+          auto& agg = opAgg[label];
+          agg.totalUs += us;
+          if (us > agg.maxUs) agg.maxUs = us;
+          ++agg.count;
+          topSteps.push_back({label, step.first, step.last, us});
+        }
+      };
+
+      bool matchedWave102 = false;
+
+      if ((stepLen == 2 || stepLen == 3 || stepLen == 6) && allStepSlotsEligible()) {
+        ensurePlanSlotUseCount();
+      }
+
+      if (stepLen == 6 && allStepSlotsEligible()) {
+        int expIdx = -1, cosIdx = -1, sinAIdx = -1, sinBIdx = -1, mulAIdx = -1, mulBIdx = -1;
+        bool shapeOk = true;
+        for (int s = step.first; s <= step.last; ++s) {
+          const std::string& nm = slots[s].ident.opName;
+          if (slots[s].args.numTArgs != 0) { shapeOk = false; break; }
+          if (nm == "exp" && slots[s].wiring.numInputs == 1 && expIdx < 0) expIdx = s;
+          else if (nm == "cos" && slots[s].wiring.numInputs == 1 && cosIdx < 0) cosIdx = s;
+          else if (nm == "sin" && slots[s].wiring.numInputs == 1) {
+            if (sinAIdx < 0) sinAIdx = s;
+            else if (sinBIdx < 0) sinBIdx = s;
+            else { shapeOk = false; break; }
+          } else if (nm == "multiply" && slots[s].wiring.numInputs == 2) {
+            if (mulAIdx < 0) mulAIdx = s;
+            else if (mulBIdx < 0) mulBIdx = s;
+            else { shapeOk = false; break; }
+          } else { shapeOk = false; break; }
+        }
+        if (shapeOk && expIdx >= 0 && cosIdx >= 0 && sinAIdx >= 0 && sinBIdx >= 0 && mulAIdx >= 0 && mulBIdx >= 0) {
+          const int magSlot = slots[expIdx].wiring.outputSlotIndices[0];
+          const int phaseSlot = slots[cosIdx].wiring.inputSourceIndices[0];
+          int phaseSinIdx = -1, sinPIdx = -1;
+          if (slots[sinAIdx].wiring.outputSlotIndices[0] == phaseSlot &&
+              slots[sinBIdx].wiring.inputSourceIndices[0] == phaseSlot) {
+            phaseSinIdx = sinAIdx;
+            sinPIdx = sinBIdx;
+          } else if (slots[sinBIdx].wiring.outputSlotIndices[0] == phaseSlot &&
+                     slots[sinAIdx].wiring.inputSourceIndices[0] == phaseSlot) {
+            phaseSinIdx = sinBIdx;
+            sinPIdx = sinAIdx;
+          }
+          if (phaseSinIdx >= 0 && sinPIdx >= 0) {
+            const int cosSlot = slots[cosIdx].wiring.outputSlotIndices[0];
+            const int sinSlot = slots[sinPIdx].wiring.outputSlotIndices[0];
+            auto isPair = [](const NativeSlot& sl, int a, int b) {
+              return (sl.wiring.inputSourceIndices[0] == a && sl.wiring.inputSourceIndices[1] == b) ||
+                     (sl.wiring.inputSourceIndices[0] == b && sl.wiring.inputSourceIndices[1] == a);
+            };
+            int reMulIdx = -1, imMulIdx = -1;
+            if (isPair(slots[mulAIdx], magSlot, cosSlot) && isPair(slots[mulBIdx], magSlot, sinSlot)) {
+              reMulIdx = mulAIdx;
+              imMulIdx = mulBIdx;
+            } else if (isPair(slots[mulBIdx], magSlot, cosSlot) && isPair(slots[mulAIdx], magSlot, sinSlot)) {
+              reMulIdx = mulBIdx;
+              imMulIdx = mulAIdx;
+            }
+            if (reMulIdx >= 0 && imMulIdx >= 0 && magSlot >= 0 && magSlot < totalOutputSlots &&
+                phaseSlot >= 0 && phaseSlot < totalOutputSlots && cosSlot >= 0 && cosSlot < totalOutputSlots &&
+                sinSlot >= 0 && sinSlot < totalOutputSlots &&
+                planSlotUseCount[static_cast<size_t>(magSlot)] == 2 &&
+                planSlotUseCount[static_cast<size_t>(phaseSlot)] == 2 &&
+                planSlotUseCount[static_cast<size_t>(cosSlot)] == 1 &&
+                planSlotUseCount[static_cast<size_t>(sinSlot)] == 1) {
+              const int reSlot = slots[reMulIdx].wiring.outputSlotIndices[0];
+              const int imSlot = slots[imMulIdx].wiring.outputSlotIndices[0];
+              NDArray* x0Arr = planSourceArray(slots[expIdx].wiring.inputSourceIndices[0], externalInputs,
+                                               numExternalInputs, outputSlots, totalOutputSlots);
+              NDArray* x1Arr = planSourceArray(slots[phaseSinIdx].wiring.inputSourceIndices[0], externalInputs,
+                                               numExternalInputs, outputSlots, totalOutputSlots);
+              NDArray* reArr = (reSlot >= 0 && reSlot < totalOutputSlots) ? outputSlots[reSlot] : nullptr;
+              NDArray* imArr = (imSlot >= 0 && imSlot < totalOutputSlots) ? outputSlots[imSlot] : nullptr;
+              if (x0Arr != nullptr && x1Arr != nullptr && reArr != nullptr && imArr != nullptr &&
+                  x0Arr->dataType() == DataType::FLOAT32 && x1Arr->dataType() == DataType::FLOAT32 &&
+                  reArr->dataType() == DataType::FLOAT32 && imArr->dataType() == DataType::FLOAT32 &&
+                  x0Arr->isSameShape(reArr) && x1Arr->isSameShape(reArr) && imArr->isSameShape(reArr) &&
+                  tritonCpuIsDenseC(reArr) && tritonCpuIsDenseC(imArr) &&
+                  !x0Arr->hasPaddedBuffer() && !x1Arr->hasPaddedBuffer() && !reArr->hasPaddedBuffer() &&
+                  !imArr->hasPaddedBuffer() && x0Arr->buffer() != nullptr && x1Arr->buffer() != nullptr &&
+                  reArr->buffer() != nullptr && imArr->buffer() != nullptr && reArr->lengthOf() > 0 &&
+                  reArr->dataBuffer() != imArr->dataBuffer() &&
+                  reArr->dataBuffer() != x0Arr->dataBuffer() && reArr->dataBuffer() != x1Arr->dataBuffer() &&
+                  imArr->dataBuffer() != x0Arr->dataBuffer() && imArr->dataBuffer() != x1Arr->dataBuffer()) {
+                float* rePtr = static_cast<float*>(reArr->bufferWithOffset(0));
+                float* imPtr = static_cast<float*>(imArr->bufferWithOffset(0));
+                const float* x0Ptr = nullptr;
+                const float* x1Ptr = nullptr;
+                bool ok = true;
+                if (tritonCpuIsDenseC(x0Arr)) {
+                  x0Ptr = static_cast<const float*>(x0Arr->bufferWithOffset(0));
+                } else if (x0Arr->rankOf() >= 0 && x0Arr->rankOf() <= SD_MAX_RANK) {
+                  tritonCpuCopyStridedToDenseF32(x0Arr, rePtr);
+                  x0Ptr = rePtr;
+                } else { ok = false; }
+                if (ok) {
+                  if (tritonCpuIsDenseC(x1Arr)) {
+                    x1Ptr = static_cast<const float*>(x1Arr->bufferWithOffset(0));
+                  } else if (x1Arr->rankOf() >= 0 && x1Arr->rankOf() <= SD_MAX_RANK) {
+                    tritonCpuCopyStridedToDenseF32(x1Arr, imPtr);
+                    x1Ptr = imPtr;
+                  } else { ok = false; }
+                }
+                if (ok) {
+                  runFastIstftPolarF32(x0Ptr, x1Ptr, rePtr, imPtr, reArr->lengthOf());
+                  recordFastStep("fused:fast_istft_polar");
+                  matchedWave102 = true;
+                }
+              }
+            }
+          }
+        }
+      } else if (stepLen == 3 && allStepSlotsEligible()) {
+        const NativeSlot& s0 = slots[step.first];
+        const NativeSlot& s1 = slots[step.first + 1];
+        const NativeSlot& s2 = slots[step.first + 2];
+        const int o0 = s0.wiring.outputSlotIndices[0];
+        const int o1 = s1.wiring.outputSlotIndices[0];
+        const int o2 = s2.wiring.outputSlotIndices[0];
+        NDArray* zArr = (o2 >= 0 && o2 < totalOutputSlots) ? outputSlots[o2] : nullptr;
+        if (zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
+            !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0 &&
+            s0.args.numTArgs == 0 && s1.args.numTArgs == 0 && s2.args.numTArgs == 0) {
+          // 3-op STFT hypot: square(b) + a -> sqrt
+          if (s0.ident.opName == "square" && s1.ident.opName == "add" && s2.ident.opName == "sqrt" &&
+              s0.wiring.numInputs == 1 && s1.wiring.numInputs == 2 && s2.wiring.numInputs == 1 &&
+              o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+              planSlotUseCount[static_cast<size_t>(o0)] == 1 && planSlotUseCount[static_cast<size_t>(o1)] == 1 &&
+              s2.wiring.inputSourceIndices[0] == o1 &&
+              (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+            const int aSrc = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1]
+                                                                     : s1.wiring.inputSourceIndices[0];
+            NDArray* aArr = planSourceArray(aSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            if (aArr != nullptr && bArr != nullptr && aArr->dataType() == DataType::FLOAT32 &&
+                bArr->dataType() == DataType::FLOAT32 && aArr->isSameShape(zArr) && bArr->isSameShape(zArr) &&
+                tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) && !aArr->hasPaddedBuffer() &&
+                !bArr->hasPaddedBuffer() && aArr->buffer() != nullptr && bArr->buffer() != nullptr &&
+                (zArr->dataBuffer() != aArr->dataBuffer() || zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0)) &&
+                (zArr->dataBuffer() != bArr->dataBuffer() || zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) {
+              runFastHypotSqF32(static_cast<const float*>(aArr->bufferWithOffset(0)),
+                                static_cast<const float*>(bArr->bufferWithOffset(0)),
+                                static_cast<float*>(zArr->bufferWithOffset(0)), zArr->lengthOf());
+              recordFastStep("fused:fast_hypot_sq");
+              matchedWave102 = true;
+            }
+          }
+          // 3-op harmonic frac: mul|div(x, c) -> floor -> sub(v, floor(v))
+          if (!matchedWave102 &&
+              (s0.ident.opName == "multiply" || s0.ident.opName == "divide" || s0.ident.opName == "realdiv") &&
+              s1.ident.opName == "floor" && s2.ident.opName == "subtract" &&
+              s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 && s2.wiring.numInputs == 2 &&
+              o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+              planSlotUseCount[static_cast<size_t>(o0)] == 2 && planSlotUseCount[static_cast<size_t>(o1)] == 1 &&
+              s1.wiring.inputSourceIndices[0] == o0 &&
+              s2.wiring.inputSourceIndices[0] == o0 && s2.wiring.inputSourceIndices[1] == o1) {
+            const bool isDiv = (s0.ident.opName != "multiply");
+            NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            NDArray* in1 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            if (in0 != nullptr && in1 != nullptr && in0->dataType() == DataType::FLOAT32 &&
+                in1->dataType() == DataType::FLOAT32 && !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() &&
+                in0->buffer() != nullptr && in1->buffer() != nullptr) {
+              NDArray* xArr = nullptr;
+              NDArray* cArr = nullptr;
+              if (in0->isSameShape(zArr) && tritonCpuIsDenseC(in1)) {
+                xArr = in0;
+                cArr = in1;
+              } else if (!isDiv && in1->isSameShape(zArr) && tritonCpuIsDenseC(in0)) {
+                xArr = in1;
+                cArr = in0;
+              }
+              if (xArr != nullptr && cArr != nullptr) {
+                FastBinMode cMode = FastBinMode::FLAT;
+                LongType mid = 1, inner = zArr->lengthOf();
+                bool cOk = cArr->isSameShape(zArr) ||
+                           matchFastBroadcastSmallToFull(cArr, zArr, /*smallIsB=*/true, cMode, mid, inner);
+                if (cArr->isSameShape(zArr)) cMode = FastBinMode::FLAT;
+                if (cOk) {
+                  float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                  const float* xPtr = nullptr;
+                  bool xOk = false;
+                  const bool cAliasOk =
+                      (zArr->dataBuffer() != cArr->dataBuffer() ||
+                       (cMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)));
+                  if (tritonCpuIsDenseC(xArr) && cAliasOk &&
+                      (zArr->dataBuffer() != xArr->dataBuffer() ||
+                       zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) {
+                    xPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
+                    xOk = true;
+                  } else if (!tritonCpuIsDenseC(xArr) && zArr->dataBuffer() != xArr->dataBuffer() &&
+                             zArr->dataBuffer() != cArr->dataBuffer() && xArr->rankOf() >= 0 &&
+                             xArr->rankOf() <= SD_MAX_RANK) {
+                    tritonCpuCopyStridedToDenseF32(xArr, zPtr);
+                    xPtr = zPtr;
+                    xOk = true;
+                  }
+                  if (xOk) {
+                    runFastMulFracF32(xPtr, static_cast<const float*>(cArr->bufferWithOffset(0)), zPtr,
+                                      zArr->lengthOf(), isDiv, cMode, mid, inner);
+                    recordFastStep("fused:fast_mul_frac");
+                    matchedWave102 = true;
+                  }
+                }
+              } else if (!isDiv && tritonCpuIsDenseC(in0) && tritonCpuIsDenseC(in1) &&
+                         zArr->dataBuffer() != in0->dataBuffer() && zArr->dataBuffer() != in1->dataBuffer()) {
+                // Outer-product broadcast: [..., M, 1] * [..., 1, N] -> [..., M, N] (e.g. Kokoro l_sin_gen harmonics)
+                FastBinMode m0 = FastBinMode::FLAT, m1 = FastBinMode::FLAT;
+                LongType mid0 = 1, inn0 = 1, mid1 = 1, inn1 = 1;
+                if (matchFastBroadcastSmallToFull(in0, zArr, /*smallIsB=*/true, m0, mid0, inn0) &&
+                    matchFastBroadcastSmallToFull(in1, zArr, /*smallIsB=*/true, m1, mid1, inn1)) {
+                  const float* rowVec = nullptr;
+                  const float* colVec = nullptr;
+                  LongType rMid = 1, rInner = 1;
+                  if (m0 == FastBinMode::ROW_CONST_B && m1 == FastBinMode::LAST_AXIS_B && inn0 == inn1) {
+                    rowVec = static_cast<const float*>(in0->bufferWithOffset(0));
+                    colVec = static_cast<const float*>(in1->bufferWithOffset(0));
+                    rMid = mid0;
+                    rInner = inn0;
+                  } else if (m1 == FastBinMode::ROW_CONST_B && m0 == FastBinMode::LAST_AXIS_B && inn0 == inn1) {
+                    rowVec = static_cast<const float*>(in1->bufferWithOffset(0));
+                    colVec = static_cast<const float*>(in0->bufferWithOffset(0));
+                    rMid = mid1;
+                    rInner = inn1;
+                  }
+                  if (rowVec != nullptr && colVec != nullptr && rInner > 0) {
+                    float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                    const LongType zLen = zArr->lengthOf();
+                    const LongType numRows = zLen / rInner;
+                    runFastRowsParallel(numRows, zLen, 8192, 8192, [&](LongType r0, LongType r1) {
+                      for (LongType r = r0; r < r1; ++r) {
+                        const float rv = rowVec[r % rMid];
+                        float* zp = zPtr + r * rInner;
+                        for (LongType j = 0; j < rInner; ++j) {
+                          const float v = rv * colVec[j];
+                          zp[j] = v - std::floor(v);
+                        }
+                      }
+                    });
+                    recordFastStep("fused:fast_mul_frac");
+                    matchedWave102 = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (stepLen == 2 && allStepSlotsEligible()) {
+        const NativeSlot& s0 = slots[step.first];
+        const NativeSlot& s1 = slots[step.first + 1];
+        const int o0 = s0.wiring.outputSlotIndices[0];
+        const int o1 = s1.wiring.outputSlotIndices[0];
+        NDArray* zArr = (o1 >= 0 && o1 < totalOutputSlots) ? outputSlots[o1] : nullptr;
+        if (zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
+            !zArr->hasPaddedBuffer() && zArr->buffer() != nullptr && zArr->lengthOf() > 0) {
+          // 2-op exp+exp (independent or chained)
+#if NOT_EXCLUDED(OP_fused_elementwise_chain)
+          if (s0.ident.opName == "exp" && s1.ident.opName == "exp" &&
+              s0.wiring.numInputs == 1 && s1.wiring.numInputs == 1 &&
+              s0.args.numTArgs == 0 && s1.args.numTArgs == 0 &&
+              o0 >= 0 && o0 < totalOutputSlots) {
+            NDArray* z0Arr = outputSlots[o0];
+            NDArray* x0Arr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots);
+            NDArray* x1Arr = planSourceArray(s1.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                             outputSlots, totalOutputSlots);
+            if (z0Arr != nullptr && x0Arr != nullptr && x1Arr != nullptr &&
+                z0Arr->dataType() == DataType::FLOAT32 && x0Arr->dataType() == DataType::FLOAT32 &&
+                x1Arr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(z0Arr) &&
+                !z0Arr->hasPaddedBuffer() && !x0Arr->hasPaddedBuffer() && !x1Arr->hasPaddedBuffer() &&
+                z0Arr->buffer() != nullptr && x0Arr->buffer() != nullptr && x1Arr->buffer() != nullptr &&
+                x0Arr->isSameShape(z0Arr) && x1Arr->isSameShape(zArr) && z0Arr->lengthOf() > 0) {
+              const bool chained = (s1.wiring.inputSourceIndices[0] == o0);
+              const bool z0Ok = (tritonCpuIsDenseC(x0Arr) &&
+                                 (z0Arr->dataBuffer() != x0Arr->dataBuffer() ||
+                                  z0Arr->bufferWithOffset(0) == x0Arr->bufferWithOffset(0))) ||
+                                (!tritonCpuIsDenseC(x0Arr) && z0Arr->dataBuffer() != x0Arr->dataBuffer() &&
+                                 x0Arr->rankOf() >= 0 && x0Arr->rankOf() <= SD_MAX_RANK);
+              const bool z1Ok = (tritonCpuIsDenseC(x1Arr) &&
+                                 (zArr->dataBuffer() != x1Arr->dataBuffer() ||
+                                  zArr->bufferWithOffset(0) == x1Arr->bufferWithOffset(0))) ||
+                                (!tritonCpuIsDenseC(x1Arr) && zArr->dataBuffer() != x1Arr->dataBuffer() &&
+                                 x1Arr->rankOf() >= 0 && x1Arr->rankOf() <= SD_MAX_RANK);
+              const bool crossOk = chained || (z0Arr->dataBuffer() != x1Arr->dataBuffer());
+              if (z0Ok && z1Ok && crossOk) {
+                float* z0Ptr = static_cast<float*>(z0Arr->bufferWithOffset(0));
+                const float* x0Ptr = tritonCpuIsDenseC(x0Arr)
+                                         ? static_cast<const float*>(x0Arr->bufferWithOffset(0))
+                                         : (tritonCpuCopyStridedToDenseF32(x0Arr, z0Ptr), z0Ptr);
+                sd::ops::helpers::fusedUnaryExpF32(x0Ptr, z0Ptr, z0Arr->lengthOf());
+                float* z1Ptr = static_cast<float*>(zArr->bufferWithOffset(0));
+                const float* x1Ptr = tritonCpuIsDenseC(x1Arr)
+                                         ? static_cast<const float*>(x1Arr->bufferWithOffset(0))
+                                         : (tritonCpuCopyStridedToDenseF32(x1Arr, z1Ptr), z1Ptr);
+                sd::ops::helpers::fusedUnaryExpF32(x1Ptr, z1Ptr, zArr->lengthOf());
+                recordFastStep("fused:fast_exp2");
+                matchedWave102 = true;
+              }
+            }
+          }
+#endif
+          // 2-op unary -> binary: sin*m, softplus+c, relu/leakyrelu*mask
+          if (!matchedWave102 && s0.wiring.numInputs == 1 && s1.wiring.numInputs == 2 &&
+              o0 >= 0 && o0 < totalOutputSlots && planSlotUseCount[static_cast<size_t>(o0)] == 1 &&
+              s1.args.numTArgs == 0 &&
+              (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+            const bool isSinMul =
+                (s0.ident.opName == "sin" && s0.args.numTArgs == 0 && s1.ident.opName == "multiply");
+            const bool isSoftplusAdd =
+                (s0.ident.opName == "softplus" && s0.args.numTArgs == 0 && s1.ident.opName == "add");
+            const bool isRelu0 =
+                (s0.ident.opName == "relu" &&
+                 (s0.args.numTArgs == 0 ||
+                  (s0.args.numTArgs == 1 && s0.args.tArgs != nullptr && s0.args.tArgs[0] == 0.0)));
+            const bool isLeaky0 =
+                (s0.ident.opName == "leakyrelu" &&
+                 (s0.args.numTArgs == 0 || (s0.args.numTArgs == 1 && s0.args.tArgs != nullptr)));
+            const bool isReluMul = (isRelu0 || isLeaky0) && s1.ident.opName == "multiply";
+            if (isSinMul || isSoftplusAdd || isReluMul) {
+              const int otherSrc = (s1.wiring.inputSourceIndices[0] == o0) ? s1.wiring.inputSourceIndices[1]
+                                                                           : s1.wiring.inputSourceIndices[0];
+              NDArray* xArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                              outputSlots, totalOutputSlots);
+              NDArray* mArr = planSourceArray(otherSrc, externalInputs, numExternalInputs, outputSlots,
+                                              totalOutputSlots);
+              if (xArr != nullptr && mArr != nullptr && xArr->dataType() == DataType::FLOAT32 &&
+                  mArr->dataType() == DataType::FLOAT32 && xArr->isSameShape(zArr) && tritonCpuIsDenseC(mArr) &&
+                  !xArr->hasPaddedBuffer() && !mArr->hasPaddedBuffer() &&
+                  xArr->buffer() != nullptr && mArr->buffer() != nullptr) {
+                FastBinMode mMode = FastBinMode::FLAT;
+                LongType mid = 1, inner = zArr->lengthOf();
+                const bool mOk = mArr->isSameShape(zArr) ||
+                                 matchFastBroadcastSmallToFull(mArr, zArr, /*smallIsB=*/true, mMode, mid, inner);
+                if (mArr->isSameShape(zArr)) mMode = FastBinMode::FLAT;
+                if (mOk) {
+                  float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                  const float* xPtr = nullptr;
+                  bool xOk = false;
+                  const bool mAliasOk =
+                      (zArr->dataBuffer() != mArr->dataBuffer() ||
+                       (mMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == mArr->bufferWithOffset(0)));
+                  if (tritonCpuIsDenseC(xArr) && mAliasOk &&
+                      (zArr->dataBuffer() != xArr->dataBuffer() ||
+                       zArr->bufferWithOffset(0) == xArr->bufferWithOffset(0))) {
+                    xPtr = static_cast<const float*>(xArr->bufferWithOffset(0));
+                    xOk = true;
+                  } else if (!tritonCpuIsDenseC(xArr) && zArr->dataBuffer() != xArr->dataBuffer() &&
+                             zArr->dataBuffer() != mArr->dataBuffer() && xArr->rankOf() >= 0 &&
+                             xArr->rankOf() <= SD_MAX_RANK) {
+                    tritonCpuCopyStridedToDenseF32(xArr, zPtr);
+                    xPtr = zPtr;
+                    xOk = true;
+                  }
+                  if (xOk) {
+                    const float* mPtr = static_cast<const float*>(mArr->bufferWithOffset(0));
+                    if (isSinMul) {
+                      runFastSinMulF32(xPtr, mPtr, zPtr, zArr->lengthOf(), mMode, mid, inner);
+                      recordFastStep("fused:fast_sin_mul");
+                    } else if (isSoftplusAdd) {
+                      runFastSoftplusF32(xPtr, mPtr, zPtr, zArr->lengthOf(), /*hasAdd=*/true, mMode, mid, inner);
+                      recordFastStep("fused:fast_softplus_add");
+                    } else {
+                      float alpha = 0.01f;
+                      if (!isRelu0 && s0.args.numTArgs >= 1 && s0.args.tArgs != nullptr) {
+                        alpha = static_cast<float>(s0.args.tArgs[0]);
+                      }
+                      runFastReluMulF32(xPtr, mPtr, zPtr, zArr->lengthOf(), isRelu0, alpha, mMode, mid, inner);
+                      recordFastStep("fused:fast_relu_mul");
+                    }
+                    matchedWave102 = true;
+                  }
+                }
+              }
+            }
+          }
+          // 2-op general FP32 binary + binary (FMA mul+add/mul+sub, add+mul, sub+mul, sub+div, mul+mul, add+add)
+          FastBinOp op0 = FastBinOp::ADD, op1 = FastBinOp::ADD;
+          if (!matchedWave102 && s0.wiring.numInputs == 2 && s1.wiring.numInputs == 2 &&
+              s0.args.numTArgs == 0 && s1.args.numTArgs == 0 &&
+              o0 >= 0 && o0 < totalOutputSlots && planSlotUseCount[static_cast<size_t>(o0)] == 1 &&
+              parseFastBinOp(s0.ident.opName, op0) && parseFastBinOp(s1.ident.opName, op1) &&
+              (s1.wiring.inputSourceIndices[0] == o0 || s1.wiring.inputSourceIndices[1] == o0)) {
+            const bool cRight = (s1.wiring.inputSourceIndices[0] == o0);
+            const int cSrc = cRight ? s1.wiring.inputSourceIndices[1] : s1.wiring.inputSourceIndices[0];
+            NDArray* in0 = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            NDArray* in1 = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                           outputSlots, totalOutputSlots);
+            NDArray* cArr = planSourceArray(cSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+            if (in0 != nullptr && in1 != nullptr && cArr != nullptr &&
+                in0->dataType() == DataType::FLOAT32 && in1->dataType() == DataType::FLOAT32 &&
+                cArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(cArr) &&
+                !in0->hasPaddedBuffer() && !in1->hasPaddedBuffer() && !cArr->hasPaddedBuffer() &&
+                in0->buffer() != nullptr && in1->buffer() != nullptr && cArr->buffer() != nullptr) {
+              NDArray* aArr = nullptr;
+              NDArray* bArr = nullptr;
+              bool bRight = true;
+              if (in0->isSameShape(zArr) && tritonCpuIsDenseC(in1)) {
+                aArr = in0;
+                bArr = in1;
+                bRight = true;
+              } else if (in1->isSameShape(zArr) && tritonCpuIsDenseC(in0)) {
+                aArr = in1;
+                bArr = in0;
+                bRight = false;
+              }
+              if (aArr != nullptr && bArr != nullptr) {
+                FastBinMode bMode = FastBinMode::FLAT, cMode = FastBinMode::FLAT;
+                LongType bMid = 1, bInner = zArr->lengthOf(), cMid = 1, cInner = zArr->lengthOf();
+                const bool bOk = bArr->isSameShape(zArr) ||
+                                 matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, bMode, bMid, bInner);
+                if (bArr->isSameShape(zArr)) bMode = FastBinMode::FLAT;
+                const bool cOk = cArr->isSameShape(zArr) ||
+                                 matchFastBroadcastSmallToFull(cArr, zArr, /*smallIsB=*/true, cMode, cMid, cInner);
+                if (cArr->isSameShape(zArr)) cMode = FastBinMode::FLAT;
+                const bool bNeedsRow = (bMode == FastBinMode::ROW_CONST_B || bMode == FastBinMode::LAST_AXIS_B);
+                const bool cNeedsRow = (cMode == FastBinMode::ROW_CONST_B || cMode == FastBinMode::LAST_AXIS_B);
+                const bool rowCompat = (!bNeedsRow || !cNeedsRow || bInner == cInner);
+                if (bOk && cOk && rowCompat) {
+                  const LongType inner = bNeedsRow ? bInner : (cNeedsRow ? cInner : zArr->lengthOf());
+                  float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                  const float* aPtr = nullptr;
+                  bool aOk = false;
+                  const bool bcAliasOk =
+                      (zArr->dataBuffer() != bArr->dataBuffer() ||
+                       (bMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) &&
+                      (zArr->dataBuffer() != cArr->dataBuffer() ||
+                       (cMode == FastBinMode::FLAT && zArr->bufferWithOffset(0) == cArr->bufferWithOffset(0)));
+                  if (tritonCpuIsDenseC(aArr) && bcAliasOk &&
+                      (zArr->dataBuffer() != aArr->dataBuffer() ||
+                       zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
+                    aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
+                    aOk = true;
+                  } else if (!tritonCpuIsDenseC(aArr) && zArr->dataBuffer() != aArr->dataBuffer() &&
+                             zArr->dataBuffer() != bArr->dataBuffer() && zArr->dataBuffer() != cArr->dataBuffer() &&
+                             aArr->rankOf() >= 0 && aArr->rankOf() <= SD_MAX_RANK) {
+                    tritonCpuCopyStridedToDenseF32(aArr, zPtr);
+                    aPtr = zPtr;
+                    aOk = true;
+                  }
+                  if (aOk) {
+                    runFastBinBinF32(aPtr, static_cast<const float*>(bArr->bufferWithOffset(0)),
+                                     static_cast<const float*>(cArr->bufferWithOffset(0)), zPtr, zArr->lengthOf(), op0,
+                                     op1, bRight, cRight, bMode, bMid, cMode, cMid, inner);
+                    recordFastStep("fused:fast_bin2");
+                    matchedWave102 = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (matchedWave102) continue;
+    }
+
     // Direct AVX2/NEON fast path for single-slot compiled binary (add/subtract/multiply),
     // Where(cond_bool, x, y), and unary ops: avoids rangeShapeTableBytes allocation & strided JIT decoding.
     if (!step.native && step.first == step.last && slots != nullptr && outputSlots != nullptr &&
@@ -6697,47 +8380,156 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             }
           }
         }
+        if (zArr != nullptr && (zArr->dataType() == DataType::INT64 || zArr->dataType() == DataType::INT32) &&
+            tritonCpuIsDenseC(zArr) && !zArr->hasPaddedBuffer() && zArr->lengthOf() > 0 && zArr->buffer() != nullptr &&
+            w0.numInputs == 2 && s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            (opName == "add" || opName == "subtract" || opName == "multiply")) {
+          const DataType idt = zArr->dataType();
+          NDArray* aArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          NDArray* bArr = planSourceArray(w0.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                          outputSlots, totalOutputSlots);
+          if (aArr != nullptr && bArr != nullptr && aArr->dataType() == idt && bArr->dataType() == idt &&
+              tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) && !aArr->hasPaddedBuffer() &&
+              !bArr->hasPaddedBuffer() && aArr->buffer() != nullptr && bArr->buffer() != nullptr) {
+            FastBinMode mode = FastBinMode::FLAT;
+            LongType mid = 1, inner = zArr->lengthOf();
+            bool matched = false;
+            const bool aFull = aArr->isSameShape(zArr);
+            const bool bFull = bArr->isSameShape(zArr);
+            if (aFull && bFull) {
+              matched = (zArr->dataBuffer() != aArr->dataBuffer() ||
+                         zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0)) &&
+                        (zArr->dataBuffer() != bArr->dataBuffer() ||
+                         zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0));
+              mode = FastBinMode::FLAT;
+            } else if (aFull && zArr->dataBuffer() != bArr->dataBuffer() &&
+                       (zArr->dataBuffer() != aArr->dataBuffer() ||
+                        zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
+              matched = matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mode, mid, inner);
+            } else if (bFull && zArr->dataBuffer() != aArr->dataBuffer() &&
+                       (zArr->dataBuffer() != bArr->dataBuffer() ||
+                        zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) {
+              matched = matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/false, mode, mid, inner);
+            }
+            if (matched) {
+              const LongType zLen = zArr->lengthOf();
+              if (idt == DataType::INT64) {
+                const auto* ap = static_cast<const int64_t*>(aArr->bufferWithOffset(0));
+                const auto* bp = static_cast<const int64_t*>(bArr->bufferWithOffset(0));
+                auto* zp = static_cast<int64_t*>(zArr->bufferWithOffset(0));
+                if (opName == "add") runFastBinaryIntTyped<int64_t, FastBinOp::ADD>(ap, bp, zp, zLen, mode, mid, inner);
+                else if (opName == "subtract") runFastBinaryIntTyped<int64_t, FastBinOp::SUB>(ap, bp, zp, zLen, mode, mid, inner);
+                else runFastBinaryIntTyped<int64_t, FastBinOp::MUL>(ap, bp, zp, zLen, mode, mid, inner);
+              } else {
+                const auto* ap = static_cast<const int32_t*>(aArr->bufferWithOffset(0));
+                const auto* bp = static_cast<const int32_t*>(bArr->bufferWithOffset(0));
+                auto* zp = static_cast<int32_t*>(zArr->bufferWithOffset(0));
+                if (opName == "add") runFastBinaryIntTyped<int32_t, FastBinOp::ADD>(ap, bp, zp, zLen, mode, mid, inner);
+                else if (opName == "subtract") runFastBinaryIntTyped<int32_t, FastBinOp::SUB>(ap, bp, zp, zLen, mode, mid, inner);
+                else runFastBinaryIntTyped<int32_t, FastBinOp::MUL>(ap, bp, zp, zLen, mode, mid, inner);
+              }
+              if (recordProfile) {
+                const double us =
+                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                totalCompiledUs += us;
+                const std::string label = "fused:fast_" + opName;
+                auto& agg = opAgg[label];
+                agg.totalUs += us;
+                if (us > agg.maxUs) agg.maxUs = us;
+                ++agg.count;
+                topSteps.push_back({label, step.first, step.last, us});
+              }
+              continue;
+            }
+          }
+        }
         if (zArr != nullptr && zArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(zArr) &&
             zArr->lengthOf() > 0 && zArr->buffer() != nullptr) {
-          if (w0.numInputs == 2 && (opName == "add" || opName == "subtract" || opName == "multiply")) {
+          if (w0.numInputs == 2 && s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+              !zArr->hasPaddedBuffer() &&
+              (opName == "add" || opName == "subtract" || opName == "multiply" || opName == "divide" ||
+               opName == "realdiv")) {
             NDArray* aArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
                                             outputSlots, totalOutputSlots);
             NDArray* bArr = planSourceArray(w0.inputSourceIndices[1], externalInputs, numExternalInputs,
                                             outputSlots, totalOutputSlots);
             if (aArr != nullptr && bArr != nullptr && aArr->dataType() == DataType::FLOAT32 &&
-                bArr->dataType() == DataType::FLOAT32 && tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) &&
+                bArr->dataType() == DataType::FLOAT32 && !aArr->hasPaddedBuffer() && !bArr->hasPaddedBuffer() &&
                 aArr->buffer() != nullptr && bArr->buffer() != nullptr) {
               FastBinMode mode = FastBinMode::FLAT;
               LongType mid = 1, inner = zArr->lengthOf();
               bool matched = false;
+              const bool aDense = tritonCpuIsDenseC(aArr);
+              const bool bDense = tritonCpuIsDenseC(bArr);
               const bool aFull = aArr->isSameShape(zArr);
               const bool bFull = bArr->isSameShape(zArr);
-              if (aFull && bFull) {
-                matched = (zArr->dataBuffer() != aArr->dataBuffer() ||
-                           zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0)) &&
-                          (zArr->dataBuffer() != bArr->dataBuffer() ||
-                           zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0));
-                mode = FastBinMode::FLAT;
-              } else if (aFull && zArr->dataBuffer() != bArr->dataBuffer() &&
-                         (zArr->dataBuffer() != aArr->dataBuffer() ||
-                          zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
-                matched = matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mode, mid, inner);
-              } else if (bFull && zArr->dataBuffer() != aArr->dataBuffer() &&
-                         (zArr->dataBuffer() != bArr->dataBuffer() ||
-                          zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) {
-                matched = matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/false, mode, mid, inner);
+              bool copyA = false;
+              bool copyB = false;
+              if (aDense && bDense) {
+                if (aFull && bFull) {
+                  matched = (zArr->dataBuffer() != aArr->dataBuffer() ||
+                             zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0)) &&
+                            (zArr->dataBuffer() != bArr->dataBuffer() ||
+                             zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0));
+                  mode = FastBinMode::FLAT;
+                } else if (aFull && zArr->dataBuffer() != bArr->dataBuffer() &&
+                           (zArr->dataBuffer() != aArr->dataBuffer() ||
+                            zArr->bufferWithOffset(0) == aArr->bufferWithOffset(0))) {
+                  matched = matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mode, mid, inner);
+                } else if (bFull && zArr->dataBuffer() != aArr->dataBuffer() &&
+                           (zArr->dataBuffer() != bArr->dataBuffer() ||
+                            zArr->bufferWithOffset(0) == bArr->bufferWithOffset(0))) {
+                  matched = matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/false, mode, mid, inner);
+                }
+              } else if (!aDense && bDense && aFull && zArr->dataBuffer() != aArr->dataBuffer() &&
+                         zArr->dataBuffer() != bArr->dataBuffer() && aArr->rankOf() >= 0 &&
+                         aArr->rankOf() <= SD_MAX_RANK) {
+                if (bFull) {
+                  mode = FastBinMode::FLAT;
+                  matched = true;
+                  copyA = true;
+                } else if (matchFastBroadcastSmallToFull(bArr, zArr, /*smallIsB=*/true, mode, mid, inner)) {
+                  matched = true;
+                  copyA = true;
+                }
+              } else if (aDense && !bDense && bFull && zArr->dataBuffer() != aArr->dataBuffer() &&
+                         zArr->dataBuffer() != bArr->dataBuffer() && bArr->rankOf() >= 0 &&
+                         bArr->rankOf() <= SD_MAX_RANK) {
+                if (aFull) {
+                  mode = FastBinMode::FLAT;
+                  matched = true;
+                  copyB = true;
+                } else if (matchFastBroadcastSmallToFull(aArr, zArr, /*smallIsB=*/false, mode, mid, inner)) {
+                  matched = true;
+                  copyB = true;
+                }
               }
               if (matched) {
-                const float* aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
-                const float* bPtr = static_cast<const float*>(bArr->bufferWithOffset(0));
                 float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
+                const float* aPtr = nullptr;
+                const float* bPtr = nullptr;
+                if (copyA) {
+                  tritonCpuCopyStridedToDenseF32(aArr, zPtr);
+                  aPtr = zPtr;
+                  bPtr = static_cast<const float*>(bArr->bufferWithOffset(0));
+                } else if (copyB) {
+                  tritonCpuCopyStridedToDenseF32(bArr, zPtr);
+                  aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
+                  bPtr = zPtr;
+                } else {
+                  aPtr = static_cast<const float*>(aArr->bufferWithOffset(0));
+                  bPtr = static_cast<const float*>(bArr->bufferWithOffset(0));
+                }
                 const LongType zLen = zArr->lengthOf();
                 if (opName == "add") {
                   runFastBinaryElemTypedF32<FastBinOp::ADD>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
                 } else if (opName == "subtract") {
                   runFastBinaryElemTypedF32<FastBinOp::SUB>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
-                } else {
+                } else if (opName == "multiply") {
                   runFastBinaryElemTypedF32<FastBinOp::MUL>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
+                } else {
+                  runFastBinaryElemTypedF32<FastBinOp::DIV>(aPtr, bPtr, zPtr, zLen, mode, mid, inner);
                 }
                 if (recordProfile) {
                   const double us =
@@ -6762,8 +8554,11 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
             const bool isLeakyRelu =
                 (opName == "leakyrelu" &&
                  (s0.args.numTArgs == 0 || (s0.args.numTArgs == 1 && s0.args.tArgs != nullptr)));
-#if NOT_EXCLUDED(OP_fused_elementwise_chain)
             const bool noTArgs = (s0.args.numTArgs == 0);
+            const bool isSin = noTArgs && (opName == "sin");
+            const bool isCos = noTArgs && (opName == "cos");
+            const bool isSoftplus = noTArgs && (opName == "softplus");
+#if NOT_EXCLUDED(OP_fused_elementwise_chain)
             const bool isPreciseGelu = noTArgs && (opName == "precise_gelu" || opName == "PreciseGELU");
             const bool isTanh = noTArgs && (opName == "tanh");
             const bool isSigmoid = noTArgs && (opName == "sigmoid");
@@ -6777,7 +8572,7 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
 #else
             constexpr bool isFastChainUnary = false;
 #endif
-            if (isRelu || isLeakyRelu || isFastChainUnary) {
+            if (isRelu || isLeakyRelu || isSin || isCos || isSoftplus || isFastChainUnary) {
               NDArray* xArr = planSourceArray(w0.inputSourceIndices[0], externalInputs, numExternalInputs,
                                               outputSlots, totalOutputSlots);
               if (xArr != nullptr && xArr->dataType() == DataType::FLOAT32 && xArr->isSameShape(zArr) &&
@@ -6805,6 +8600,10 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                       alpha = static_cast<float>(s0.args.tArgs[0]);
                     }
                     runFastLeakyReluF32(xPtr, zPtr, zLen, isRelu, alpha);
+                  } else if (isSin || isCos) {
+                    runFastSinCosUnaryF32(xPtr, zPtr, zLen, isCos);
+                  } else if (isSoftplus) {
+                    runFastSoftplusF32(xPtr, nullptr, zPtr, zLen, /*hasAdd=*/false, FastBinMode::FLAT, 1, zLen);
                   }
 #if NOT_EXCLUDED(OP_fused_elementwise_chain)
                   else if (isPreciseGelu) {
