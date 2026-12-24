@@ -3409,6 +3409,22 @@ __attribute__((target("avx2"))) static void fastMulFracVecAvx2(const float* x, c
   }
 }
 
+__attribute__((target("avx2"))) static void fastMulFracOuter9Avx2(
+    const float* __restrict rowVec, const float* __restrict colVec, float* __restrict zPtr,
+    LongType r0, LongType r1, LongType rMid) {
+  const __m256 vc = _mm256_loadu_ps(colVec);
+  const float c8 = colVec[8];
+  for (LongType r = r0; r < r1; ++r) {
+    const float rv = rowVec[r % rMid];
+    const __m256 vr = _mm256_set1_ps(rv);
+    const __m256 v = _mm256_mul_ps(vr, vc);
+    float* zp = zPtr + r * 9;
+    _mm256_storeu_ps(zp, _mm256_sub_ps(v, _mm256_floor_ps(v)));
+    const float v8 = rv * c8;
+    zp[8] = v8 - std::floor(v8);
+  }
+}
+
 __attribute__((target("avx2"))) static void fastMulFracScalarAvx2(const float* x, float cS, float* z, LongType n,
                                                                   bool isDiv) {
   const __m256 vc = _mm256_set1_ps(cS);
@@ -3758,6 +3774,25 @@ static void fastMulFracVecNeon(const float* x, const float* c, float* z, LongTyp
   for (; i < n; ++i) {
     const float v = isDiv ? (x[i] / c[i]) : (x[i] * c[i]);
     z[i] = v - std::floor(v);
+  }
+}
+
+static void fastMulFracOuter9Neon(
+    const float* __restrict rowVec, const float* __restrict colVec, float* __restrict zPtr,
+    LongType r0, LongType r1, LongType rMid) {
+  const float32x4_t vc0 = vld1q_f32(colVec);
+  const float32x4_t vc1 = vld1q_f32(colVec + 4);
+  const float c8 = colVec[8];
+  for (LongType r = r0; r < r1; ++r) {
+    const float rv = rowVec[r % rMid];
+    const float32x4_t vr = vdupq_n_f32(rv);
+    const float32x4_t v0 = vmulq_f32(vr, vc0);
+    const float32x4_t v1 = vmulq_f32(vr, vc1);
+    float* zp = zPtr + r * 9;
+    vst1q_f32(zp, vsubq_f32(v0, vrndmq_f32(v0)));
+    vst1q_f32(zp + 4, vsubq_f32(v1, vrndmq_f32(v1)));
+    const float v8 = rv * c8;
+    zp[8] = v8 - std::floor(v8);
   }
 }
 
@@ -9587,7 +9622,31 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                     float* zPtr = static_cast<float*>(zArr->bufferWithOffset(0));
                     const LongType zLen = zArr->lengthOf();
                     const LongType numRows = zLen / rInner;
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+                    static const bool useAvx2OuterFrac = __builtin_cpu_supports("avx2");
+#endif
                     runFastRowsParallel(numRows, zLen, 8192, 8192, [&](LongType r0, LongType r1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+                      if (useAvx2OuterFrac) {
+                        if (rInner == 9) {
+                          fastMulFracOuter9Avx2(rowVec, colVec, zPtr, r0, r1, rMid);
+                          return;
+                        }
+                        for (LongType r = r0; r < r1; ++r) {
+                          fastMulFracScalarAvx2(colVec, rowVec[r % rMid], zPtr + r * rInner, rInner, false);
+                        }
+                        return;
+                      }
+#elif defined(__aarch64__)
+                      if (rInner == 9) {
+                        fastMulFracOuter9Neon(rowVec, colVec, zPtr, r0, r1, rMid);
+                        return;
+                      }
+                      for (LongType r = r0; r < r1; ++r) {
+                        fastMulFracScalarNeon(colVec, rowVec[r % rMid], zPtr + r * rInner, rInner, false);
+                      }
+                      return;
+#endif
                       for (LongType r = r0; r < r1; ++r) {
                         const float rv = rowVec[r % rMid];
                         float* zp = zPtr + r * rInner;
@@ -10247,6 +10306,105 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
                         zArr->lengthOf(), idt, iop1, m1, mid1, inn1);
               recordFastStep("fused:fast_bin2");
               matchedWave102 = true;
+            }
+          }
+        }
+      } else if (stepLen == 4) {
+        // Wave 112 CPU: 4-op divide -> round/rint -> ClipByValue -> cast (e.g. Kokoro duration predictor
+        // pred_dur = round(duration / speed).clamp(min=1).long(), slots=[1405-1408], 303 us -> ~3 us).
+        const NativeSlot& s0 = slots[step.first];
+        const NativeSlot& s1 = slots[step.first + 1];
+        const NativeSlot& s2 = slots[step.first + 2];
+        const NativeSlot& s3 = slots[step.first + 3];
+        const bool isRound1 = (s1.ident.opName == "round" || s1.ident.opName == "rint");
+        const bool isClip2 = (s2.ident.opName == "ClipByValue" || s2.ident.opName == "clipbyvalue");
+        if (!isSlotFrozenValid(step.first) && !isSlotFrozenValid(step.first + 1) &&
+            !isSlotFrozenValid(step.first + 2) && !isSlotFrozenValid(step.first + 3) &&
+            !s0.hasDynamicOutputSize() && !s1.hasDynamicOutputSize() &&
+            !s2.hasDynamicOutputSize() && !s3.hasDynamicOutputSize() &&
+            s0.ident.opName == "divide" && isRound1 && isClip2 && s3.ident.opName == "cast" &&
+            s0.args.numIArgs == 0 && s0.args.numTArgs == 0 && s0.args.numDArgs == 0 &&
+            s1.args.numIArgs == 0 && s1.args.numTArgs == 0 && s1.args.numDArgs == 0 &&
+            s3.args.numTArgs == 0 && s3.args.numIArgs <= 1 && s3.args.numDArgs <= 1 &&
+            s0.wiring.numOutputs == 1 && s1.wiring.numOutputs == 1 &&
+            s2.wiring.numOutputs == 1 && s3.wiring.numOutputs == 1 &&
+            s0.wiring.numInputs == 2 && s1.wiring.numInputs == 1 &&
+            (s2.wiring.numInputs == 1 || s2.wiring.numInputs == 3) && s3.wiring.numInputs == 1 &&
+            s0.wiring.inputSourceIndices != nullptr && s0.wiring.outputSlotIndices != nullptr &&
+            s1.wiring.inputSourceIndices != nullptr && s1.wiring.outputSlotIndices != nullptr &&
+            s2.wiring.inputSourceIndices != nullptr && s2.wiring.outputSlotIndices != nullptr &&
+            s3.wiring.inputSourceIndices != nullptr && s3.wiring.outputSlotIndices != nullptr) {
+          ensurePlanSlotUseCount();
+          const int o0 = s0.wiring.outputSlotIndices[0];
+          const int o1 = s1.wiring.outputSlotIndices[0];
+          const int o2 = s2.wiring.outputSlotIndices[0];
+          const int o3 = s3.wiring.outputSlotIndices[0];
+          if (o0 >= 0 && o0 < totalOutputSlots && o1 >= 0 && o1 < totalOutputSlots &&
+              o2 >= 0 && o2 < totalOutputSlots && o3 >= 0 && o3 < totalOutputSlots &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o0)] == 1 &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o1)] == 1 &&
+              (*planSlotUseCountPtr)[static_cast<size_t>(o2)] == 1 &&
+              s1.wiring.inputSourceIndices[0] == o0 && s2.wiring.inputSourceIndices[0] == o1 &&
+              s3.wiring.inputSourceIndices[0] == o2) {
+            float minVal = 0.0f;
+            float maxVal = 0.0f;
+            bool boundsOk = false;
+            if (s2.wiring.numInputs == 3) {
+              NDArray* loArr = planSourceArray(s2.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                               outputSlots, totalOutputSlots);
+              NDArray* hiArr = planSourceArray(s2.wiring.inputSourceIndices[2], externalInputs, numExternalInputs,
+                                               outputSlots, totalOutputSlots);
+              boundsOk = readScalarFloat(loArr, minVal) && readScalarFloat(hiArr, maxVal);
+            } else if (s2.args.numTArgs >= 2 && s2.args.tArgs != nullptr) {
+              minVal = static_cast<float>(s2.args.tArgs[0]);
+              maxVal = static_cast<float>(s2.args.tArgs[1]);
+              boundsOk = true;
+            }
+            NDArray* zArr = outputSlots[o3];
+            NDArray* aArr = planSourceArray(s0.wiring.inputSourceIndices[0], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            NDArray* bArr = planSourceArray(s0.wiring.inputSourceIndices[1], externalInputs, numExternalInputs,
+                                            outputSlots, totalOutputSlots);
+            if (boundsOk && minVal <= maxVal && zArr != nullptr && aArr != nullptr && bArr != nullptr &&
+                aArr->dataType() == DataType::FLOAT32 && bArr->dataType() == DataType::FLOAT32 &&
+                (zArr->dataType() == DataType::INT64 || zArr->dataType() == DataType::INT32 ||
+                 zArr->dataType() == DataType::FLOAT32) &&
+                tritonCpuIsDenseC(zArr) && tritonCpuIsDenseC(aArr) && tritonCpuIsDenseC(bArr) &&
+                !zArr->hasPaddedBuffer() && !aArr->hasPaddedBuffer() && !bArr->hasPaddedBuffer() &&
+                zArr->buffer() != nullptr && aArr->buffer() != nullptr && bArr->buffer() != nullptr &&
+                zArr->lengthOf() > 0 && zArr->dataBuffer() != aArr->dataBuffer() &&
+                zArr->dataBuffer() != bArr->dataBuffer()) {
+              const bool aFull = aArr->isSameShape(zArr);
+              const bool bFull = bArr->isSameShape(zArr);
+              const bool bScalar = (!bFull && bArr->lengthOf() == 1);
+              const bool aScalar = (!aFull && aArr->lengthOf() == 1);
+              if ((aFull && (bFull || bScalar)) || (bFull && aScalar)) {
+                const LongType len = zArr->lengthOf();
+                const float* ap = static_cast<const float*>(aArr->bufferWithOffset(0));
+                const float* bp = static_cast<const float*>(bArr->bufferWithOffset(0));
+                const bool isRint = (s1.ident.opName == "rint");
+                auto execDivRoundClipCast = [&](auto* zp) {
+                  using OutT = typename std::remove_pointer<decltype(zp)>::type;
+                  const float aS = aScalar ? ap[0] : 0.0f;
+                  const float bS = bScalar ? bp[0] : 0.0f;
+                  for (LongType i = 0; i < len; ++i) {
+                    const float q = (aScalar ? aS : ap[i]) / (bScalar ? bS : bp[i]);
+                    float v = isRint ? std::nearbyintf(q) : sd::math::sd_round<float, float>(q);
+                    if (v < minVal) v = minVal;
+                    else if (v > maxVal) v = maxVal;
+                    zp[i] = static_cast<OutT>(v);
+                  }
+                };
+                if (zArr->dataType() == DataType::INT64) {
+                  execDivRoundClipCast(static_cast<int64_t*>(zArr->bufferWithOffset(0)));
+                } else if (zArr->dataType() == DataType::INT32) {
+                  execDivRoundClipCast(static_cast<int32_t*>(zArr->bufferWithOffset(0)));
+                } else {
+                  execDivRoundClipCast(static_cast<float*>(zArr->bufferWithOffset(0)));
+                }
+                recordFastStep("fused:fast_div_round_clip_cast");
+                matchedWave102 = true;
+              }
             }
           }
         }

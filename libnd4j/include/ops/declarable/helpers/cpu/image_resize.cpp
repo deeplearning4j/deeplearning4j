@@ -41,8 +41,14 @@ limitations under the License.
 #include <ops/declarable/helpers/image_resize.h>
 #include <system/Environment.h>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <type_traits>
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "../cross.h"
 #include <system/selective_rendering.h>
@@ -102,6 +108,127 @@ static void imgResizeRunSpinOrParallel_(LongType totalTasks, LongType totalWork,
   auto work = PRAGMA_THREADS_FOR { fn(start, stop); };
   samediff::Threads::parallel_for(work, 0, totalTasks, 1, std::min<LongType>(totalTasks, physMax));
 }
+
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+static __attribute__((target("avx2,fma"))) void imgResize1dLinearUpsampleCh1Avx2Fma_(
+    const float* __restrict inRow, float* __restrict outRow, sd::LongType inputWidth,
+    sd::LongType xStart, sd::LongType xStop, float invScale) {
+  const float maxU = static_cast<float>(inputWidth - 1);
+  const __m256 vInvScale = _mm256_set1_ps(invScale);
+  const __m256 vOff = _mm256_setr_ps(0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f);
+  const __m256 vHalf = _mm256_set1_ps(0.5f);
+  sd::LongType x = xStart;
+  for (; x + 8 <= xStop; x += 8) {
+    const float u0 = (static_cast<float>(x) + 0.5f) * invScale - 0.5f;
+    const float u7 = (static_cast<float>(x + 7) + 0.5f) * invScale - 0.5f;
+    if (u7 <= 0.0f) {
+      _mm256_storeu_ps(outRow + x, _mm256_set1_ps(inRow[0]));
+      continue;
+    }
+    if (u0 >= maxU) {
+      _mm256_storeu_ps(outRow + x, _mm256_set1_ps(inRow[inputWidth - 1]));
+      continue;
+    }
+    if (u0 >= 0.0f && u7 < maxU) {
+      const sd::LongType i0 = static_cast<sd::LongType>(std::floor(u0));
+      const sd::LongType i7 = static_cast<sd::LongType>(std::floor(u7));
+      if (i0 == i7 && i0 + 1 < inputWidth) {
+        const __m256 vx = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), vOff);
+        const __m256 vu = _mm256_fmsub_ps(vx, vInvScale, vHalf);
+        const __m256 vFrac = _mm256_sub_ps(vu, _mm256_set1_ps(static_cast<float>(i0)));
+        const float a = inRow[i0];
+        const float b = inRow[i0 + 1];
+        _mm256_storeu_ps(outRow + x, _mm256_fmadd_ps(vFrac, _mm256_set1_ps(b - a), _mm256_set1_ps(a)));
+        continue;
+      }
+    }
+    for (sd::LongType k = 0; k < 8; ++k) {
+      const float u = (static_cast<float>(x + k) + 0.5f) * invScale - 0.5f;
+      if (u <= 0.0f) {
+        outRow[x + k] = inRow[0];
+      } else if (u >= maxU) {
+        outRow[x + k] = inRow[inputWidth - 1];
+      } else {
+        const sd::LongType idx = static_cast<sd::LongType>(std::floor(u));
+        const float frac = u - static_cast<float>(idx);
+        outRow[x + k] = inRow[idx] + frac * (inRow[idx + 1] - inRow[idx]);
+      }
+    }
+  }
+  for (; x < xStop; ++x) {
+    const float u = (static_cast<float>(x) + 0.5f) * invScale - 0.5f;
+    if (u <= 0.0f) {
+      outRow[x] = inRow[0];
+    } else if (u >= maxU) {
+      outRow[x] = inRow[inputWidth - 1];
+    } else {
+      const sd::LongType idx = static_cast<sd::LongType>(std::floor(u));
+      const float frac = u - static_cast<float>(idx);
+      outRow[x] = inRow[idx] + frac * (inRow[idx + 1] - inRow[idx]);
+    }
+  }
+}
+#elif defined(__aarch64__)
+static void imgResize1dLinearUpsampleCh1Neon_(
+    const float* __restrict inRow, float* __restrict outRow, sd::LongType inputWidth,
+    sd::LongType xStart, sd::LongType xStop, float invScale) {
+  const float maxU = static_cast<float>(inputWidth - 1);
+  const float32x4_t vInvScale = vdupq_n_f32(invScale);
+  const float offArr[4] = {0.5f, 1.5f, 2.5f, 3.5f};
+  const float32x4_t vOff = vld1q_f32(offArr);
+  const float32x4_t vHalf = vdupq_n_f32(0.5f);
+  sd::LongType x = xStart;
+  for (; x + 4 <= xStop; x += 4) {
+    const float u0 = (static_cast<float>(x) + 0.5f) * invScale - 0.5f;
+    const float u3 = (static_cast<float>(x + 3) + 0.5f) * invScale - 0.5f;
+    if (u3 <= 0.0f) {
+      vst1q_f32(outRow + x, vdupq_n_f32(inRow[0]));
+      continue;
+    }
+    if (u0 >= maxU) {
+      vst1q_f32(outRow + x, vdupq_n_f32(inRow[inputWidth - 1]));
+      continue;
+    }
+    if (u0 >= 0.0f && u3 < maxU) {
+      const sd::LongType i0 = static_cast<sd::LongType>(std::floor(u0));
+      const sd::LongType i3 = static_cast<sd::LongType>(std::floor(u3));
+      if (i0 == i3 && i0 + 1 < inputWidth) {
+        const float32x4_t vx = vaddq_f32(vdupq_n_f32(static_cast<float>(x)), vOff);
+        const float32x4_t vu = vsubq_f32(vmulq_f32(vx, vInvScale), vHalf);
+        const float32x4_t vFrac = vsubq_f32(vu, vdupq_n_f32(static_cast<float>(i0)));
+        const float a = inRow[i0];
+        const float b = inRow[i0 + 1];
+        vst1q_f32(outRow + x, vfmaq_f32(vdupq_n_f32(a), vFrac, vdupq_n_f32(b - a)));
+        continue;
+      }
+    }
+    for (sd::LongType k = 0; k < 4; ++k) {
+      const float u = (static_cast<float>(x + k) + 0.5f) * invScale - 0.5f;
+      if (u <= 0.0f) {
+        outRow[x + k] = inRow[0];
+      } else if (u >= maxU) {
+        outRow[x + k] = inRow[inputWidth - 1];
+      } else {
+        const sd::LongType idx = static_cast<sd::LongType>(std::floor(u));
+        const float frac = u - static_cast<float>(idx);
+        outRow[x + k] = inRow[idx] + frac * (inRow[idx + 1] - inRow[idx]);
+      }
+    }
+  }
+  for (; x < xStop; ++x) {
+    const float u = (static_cast<float>(x) + 0.5f) * invScale - 0.5f;
+    if (u <= 0.0f) {
+      outRow[x] = inRow[0];
+    } else if (u >= maxU) {
+      outRow[x] = inRow[inputWidth - 1];
+    } else {
+      const sd::LongType idx = static_cast<sd::LongType>(std::floor(u));
+      const float frac = u - static_cast<float>(idx);
+      outRow[x] = inRow[idx] + frac * (inRow[idx + 1] - inRow[idx]);
+    }
+  }
+}
+#endif
 }  // namespace
 
 template <class Scaler, typename C>
@@ -936,6 +1063,75 @@ static sd::Status resizeKernel(ImageResizeMethods method, double coefficient, ND
     const sd::LongType outW = output->strideAt(2);
     const sd::LongType outC = output->strideAt(3);
     const sd::LongType totalWork = batchSize * outWidth * channels * 4;
+    // Wave 112 CPU: Exact zero-division 1D linear upsampling fast path (columnScale >= 1, invScale <= 1):
+    // every interior sample has spanLen <= 2 with w0 + w1 == 1 identically, eliminating ceil/floor/abs/div.
+    if (columnScale >= C(1)) {
+      if constexpr (std::is_same<X, float>::value && std::is_same<Z, float>::value) {
+        if (channels == 1 && inW == 1 && outW == 1) {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
+          static const bool hasAvx2Fma = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+          if (hasAvx2Fma) {
+            const float invScaleF = static_cast<float>(invScale);
+            imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+              for (sd::LongType b = 0; b < batchSize; ++b) {
+                imgResize1dLinearUpsampleCh1Avx2Fma_(imagePtr + b * inB, outPtr + b * outB, inputWidth,
+                                                     xStart, xStop, invScaleF);
+              }
+            });
+            return sd::Status::OK;
+          }
+#elif defined(__aarch64__)
+          const float invScaleF = static_cast<float>(invScale);
+          imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+            for (sd::LongType b = 0; b < batchSize; ++b) {
+              imgResize1dLinearUpsampleCh1Neon_(imagePtr + b * inB, outPtr + b * outB, inputWidth,
+                                                xStart, xStop, invScaleF);
+            }
+          });
+          return sd::Status::OK;
+#endif
+        }
+      }
+      const C maxU = static_cast<C>(inputWidth - 1);
+      imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
+        for (sd::LongType x = xStart; x < xStop; ++x) {
+          const C u = (static_cast<C>(x) + C(0.5)) * invScale - C(0.5);
+          sd::LongType i0 = 0;
+          sd::LongType i1 = 0;
+          C frac = C(0);
+          if (u <= C(0)) {
+            i0 = 0;
+            i1 = 0;
+          } else if (u >= maxU) {
+            i0 = inputWidth - 1;
+            i1 = inputWidth - 1;
+          } else {
+            i0 = static_cast<sd::LongType>(math::sd_floor<C, C>(u));
+            i1 = i0 + 1;
+            frac = u - static_cast<C>(i0);
+          }
+          const C w0 = C(1) - frac;
+          if (channels == 1) {
+            for (sd::LongType b = 0; b < batchSize; ++b) {
+              const X* base = imagePtr + b * inB;
+              outPtr[b * outB + x * outW] =
+                  static_cast<Z>(w0 * static_cast<C>(base[i0 * inW]) + frac * static_cast<C>(base[i1 * inW]));
+            }
+          } else {
+            for (sd::LongType b = 0; b < batchSize; ++b) {
+              const X* in0 = imagePtr + b * inB + i0 * inW;
+              const X* in1 = imagePtr + b * inB + i1 * inW;
+              Z* outPix = outPtr + b * outB + x * outW;
+              for (sd::LongType c = 0; c < channels; ++c) {
+                outPix[c * outC] =
+                    static_cast<Z>(w0 * static_cast<C>(in0[c * inC]) + frac * static_cast<C>(in1[c * inC]));
+              }
+            }
+          }
+        }
+      });
+      return sd::Status::OK;
+    }
     imgResizeRunSpinOrParallel_(outWidth, totalWork, [=](sd::LongType xStart, sd::LongType xStop) {
       for (sd::LongType x = xStart; x < xStop; ++x) {
         const C sampleFloat = (static_cast<C>(x) + C(0.5)) * invScale;
