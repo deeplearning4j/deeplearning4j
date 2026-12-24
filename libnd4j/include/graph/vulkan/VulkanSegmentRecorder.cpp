@@ -127,6 +127,14 @@ SD_LIB_HIDDEN bool planVulkanDynamicConvGrid(const kernelspec::RowDispatch& d,
                                              int64_t& outGridX,
                                              int64_t& outBlockSize);
 
+SD_LIB_HIDDEN bool planVulkanDynamicConv1dWPack(const kernelspec::RowDispatch& d,
+                                                const kernelspec::KernelStages& stages,
+                                                size_t stageIndex,
+                                                const kernelspec::DeviceProfile& device,
+                                                int64_t& outWPackElems,
+                                                int64_t& outWPackGridX,
+                                                int64_t& outConvGridX);
+
 SD_LIB_HIDDEN bool planVulkanDynamicReduce(const kernelspec::RowDispatch& d,
                                            const kernelspec::KernelStages& stages,
                                            size_t stageIndex,
@@ -5001,6 +5009,105 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
             ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
             : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
         if (msMod.empty()) return fail("lstm micro-stage " + std::string(ms.suffix) + " has empty carrier");
+        const std::string msLabel = std::string("stage 0 ") + ms.suffix;
+        const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
+        declaredDispatchWrites_ = ms.writeMask;
+        tlsDeclaredDispatchReads_ = ms.readMask;
+        VulkanResolvedPipeline compiled;
+        const bool ok = recordCarrierStageDispatch(
+            msLabel, msKey, msMod, static_cast<uint32_t>(ms.gridX), 1u, extOperands, 1u, &compiled);
+        declaredDispatchWrites_ = nullptr;
+        tlsDeclaredDispatchReads_ = nullptr;
+        if (!ok) return fail(lastRecordFailureReason_);
+        if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+        const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
+        programArtifact.update(part.data(), part.size());
+        stageTiers[s] = compiled.cacheTier;
+        reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+        reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      }
+      stageDigested[s] = 1;
+      recordedAnyStage = true;
+      continue;
+    }
+
+    // Wave 102: 2-micro-stage dynamic conv1d weight pack (16x16 bank-conflict-free transpose
+    // of ONNX [oC, iC, kW] weights -> contiguous [kW, iC, oC] f32 scratch, then 100% unit-stride
+    // coalesced conv1d:packed). w_pack only reads constant W + shapeTable so wavefront barriers
+    // overlap it with preceding activation ops for free.
+    int64_t convWPackElems = 0, convWPackGridX = 0, convPackedGridX = 0;
+    if (s == 0 && !fusedCausalConv && launchOrder.size() == 1 &&
+        planVulkanDynamicConv1dWPack(describedDispatch, stages, s, device,
+                                     convWPackElems, convWPackGridX, convPackedGridX)) {
+      scratchBindings_.reserve(scratchBindings_.size() + 1);
+      const int wPackIdx = allocateReusableScratchBuffer(
+          /*slotIndex=*/0, static_cast<VkDeviceSize>(convWPackElems) * sizeof(float),
+          /*readBeforeWrite=*/false);
+      if (wPackIdx < 0) return fail("conv1d wPack scratch allocation failed: " + lastRecordFailureReason_);
+
+      std::vector<OperandBinding*> extOperands = operands;
+      std::vector<std::string> extTypes = types;
+      std::vector<std::string> extCarrierTypes = carrierTypes;
+      OperandBinding* offOp = extOperands.back();
+      extOperands.pop_back();
+      extOperands.push_back(&scratchBindings_[static_cast<size_t>(wPackIdx)]);
+      extOperands.push_back(offOp);
+
+      const std::string offType = extTypes.back();
+      extTypes.pop_back();
+      extTypes.push_back(mlirContiguousMemrefBody({convWPackElems}, "f32"));
+      extTypes.push_back(offType);
+
+      if (useCanonicalCarrier && !extCarrierTypes.empty()) {
+        const std::string cOffType = extCarrierTypes.back();
+        extCarrierTypes.pop_back();
+        extCarrierTypes.push_back(mlirContiguousMemrefBody({1}, "f32"));
+        extCarrierTypes.push_back(cOffType);
+      }
+
+      const size_t wPackArgIdx = extOperands.size() - 2;
+      const size_t offArgIdx = extOperands.size() - 1;
+      const size_t wArgIdx = static_cast<size_t>(describedDispatch.convolution.bindings.weights);
+      const size_t stArgIdx = static_cast<size_t>(kernel.shapeTableInput);
+
+      std::vector<uint8_t> wPackWrites(extOperands.size(), 0);
+      wPackWrites[wPackArgIdx] = 1;
+      std::vector<uint8_t> wPackReads(extOperands.size(), 0);
+      wPackReads[wArgIdx] = 1;
+      wPackReads[stArgIdx] = 1;
+      wPackReads[offArgIdx] = 1;
+
+      std::vector<uint8_t> convWrites = writes;
+      const uint8_t offW = convWrites.back();
+      convWrites.pop_back();
+      convWrites.push_back(0);
+      convWrites.push_back(offW);
+
+      std::vector<uint8_t> convReads(extOperands.size(), 0);
+      for (size_t i = 0; i < arguments.size(); ++i) {
+        if (argumentWrites[i] == 0 && i != wArgIdx) {
+          convReads[i] = 1;
+        }
+      }
+      convReads[wPackArgIdx] = 1;
+      convReads[offArgIdx] = 1;
+
+      struct ConvMicroStage {
+        size_t stageCode;
+        const char* suffix;
+        int64_t gridX;
+        std::vector<uint8_t>* writeMask;
+        std::vector<uint8_t>* readMask;
+      };
+      const ConvMicroStage microStages[2] = {
+          {100u, "w_pack", convWPackGridX, &wPackWrites, &wPackReads},
+          {101u, "packed", convPackedGridX, &convWrites, &convReads},
+      };
+      for (const ConvMicroStage& ms : microStages) {
+        const std::string msMod = useCanonicalCarrier
+            ? kernelspec::spirvRowDispatchCarrier(extCarrierTypes, carrierEncodedSlot, ms.stageCode)
+            : vulkanRowDispatchCarrier(extTypes, carried, ms.stageCode);
+        if (msMod.empty()) return fail("conv1d micro-stage " + std::string(ms.suffix) + " has empty carrier");
         const std::string msLabel = std::string("stage 0 ") + ms.suffix;
         const std::string msKey = "rowdispatch:" + kernel.name + ":" + ms.suffix;
         declaredDispatchWrites_ = ms.writeMask;
