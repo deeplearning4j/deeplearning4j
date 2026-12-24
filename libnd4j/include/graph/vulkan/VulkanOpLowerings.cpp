@@ -2485,7 +2485,7 @@ class VulkanCoalescedMatmulToSpirv final
     : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
  public:
   explicit VulkanCoalescedMatmulToSpirv(mlir::MLIRContext* context)
-      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/3) {}
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/4) {}
 
   mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
                                       mlir::PatternRewriter& rewriter) const override {
@@ -2677,7 +2677,15 @@ mlir::LogicalResult emitVulkanTiledGemm(
   mlir::Value epExtStrideMVal = idxConst(plan.epExtStrideM);
   mlir::Value epExtStrideNVal = idxConst(plan.epExtStrideN);
   mlir::Value nTilesVal = idxConst(nTiles);
+  mlir::Value mTilesVal = idxConst(mTiles);
   mlir::Value totalTilesVal = idxConst(mTiles * nTiles);
+  const int dynOutRank = dyn ? static_cast<int>(storeOutOp.shape.size()) : 0;
+  const int dynNumBatchAxes = (dyn && dynOutRank > 2) ? (dynOutRank - 2) : 0;
+  llvm::SmallVector<mlir::Value, 4> dynCBatchExts;
+  llvm::SmallVector<mlir::Value, 4> dynCBatchStrs;
+  llvm::SmallVector<mlir::Value, 4> dynABatchExts, dynABatchStrs;
+  llvm::SmallVector<mlir::Value, 4> dynBBatchExts, dynBBatchStrs;
+  llvm::SmallVector<mlir::Value, 4> dynEpBatchExts, dynEpBatchStrs;
 
   if (dyn) {
     const kernelspec::RuntimeShapeTableLayout layout =
@@ -2718,16 +2726,70 @@ mlir::LogicalResult emitVulkanTiledGemm(
     }
     if (plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD && epExtOp != nullptr) {
       const kernelspec::ShapeTableOperandRef epRef{kernelspec::ShapeTableOperandKind::INPUT, epExtArgIdx};
-      const size_t extRank = epExtOp->shape.size();
-      epExtStrideMVal = (plan.epExtBroadcastM || extRank < 2) ? c0 : loadStrIdx(epRef, plan.cM);
-      epExtStrideNVal =
-          (plan.epExtBroadcastN || extRank == 0) ? c0 : loadStrIdx(epRef, extRank == 1 ? 0 : plan.cN);
+      const int extRankI = static_cast<int>(epExtOp->shape.size());
+      const int rankDiffI = dynOutRank - extRankI;
+      const int extMIdx = plan.cM - rankDiffI;
+      const int extNIdx = plan.cN - rankDiffI;
+      auto loadBroadcastableStr = [&](int ax) -> mlir::Value {
+        if (ax < 0) return c0;
+        const mlir::Value extV = loadExtIdx(epRef, ax);
+        const mlir::Value strV = loadStrIdx(epRef, ax);
+        const mlir::Value isOne = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, extV, c1);
+        return rewriter.create<mlir::arith::SelectOp>(loc, isOne, c0, strV);
+      };
+      epExtStrideMVal = loadBroadcastableStr(extMIdx);
+      epExtStrideNVal = loadBroadcastableStr(extNIdx);
     }
-    const mlir::Value mTilesVal =
+    mTilesVal =
         rewriter.create<mlir::arith::DivUIOp>(loc, addIdx(mVal, idxConst(tileM - 1)), idxConst(tileM));
     nTilesVal =
         rewriter.create<mlir::arith::DivUIOp>(loc, addIdx(nVal, idxConst(tileN - 1)), idxConst(tileN));
-    totalTilesVal = mulIdx(mTilesVal, nTilesVal);
+    mlir::Value totalBatchVal = c1;
+    if (dynNumBatchAxes > 0) {
+      const int leftRankI = static_cast<int>(leftOp.shape.size());
+      const int rightRankI = static_cast<int>(rightOp.shape.size());
+      const int leftDiff = dynOutRank - leftRankI;
+      const int rightDiff = dynOutRank - rightRankI;
+      const int epDiff = (plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD && epExtOp != nullptr)
+                             ? (dynOutRank - static_cast<int>(epExtOp->shape.size()))
+                             : dynOutRank;
+      const kernelspec::ShapeTableOperandRef epRef{kernelspec::ShapeTableOperandKind::INPUT, epExtArgIdx};
+      dynCBatchExts.resize(static_cast<size_t>(dynNumBatchAxes));
+      dynCBatchStrs.resize(static_cast<size_t>(dynNumBatchAxes));
+      dynABatchExts.resize(static_cast<size_t>(dynNumBatchAxes));
+      dynABatchStrs.resize(static_cast<size_t>(dynNumBatchAxes));
+      dynBBatchExts.resize(static_cast<size_t>(dynNumBatchAxes));
+      dynBBatchStrs.resize(static_cast<size_t>(dynNumBatchAxes));
+      if (plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD && epExtOp != nullptr) {
+        dynEpBatchExts.resize(static_cast<size_t>(dynNumBatchAxes));
+        dynEpBatchStrs.resize(static_cast<size_t>(dynNumBatchAxes));
+      }
+      for (int bi = 0; bi < dynNumBatchAxes; ++bi) {
+        dynCBatchExts[static_cast<size_t>(bi)] = loadExtIdx(cRef, bi);
+        dynCBatchStrs[static_cast<size_t>(bi)] = loadStrIdx(cRef, bi);
+        totalBatchVal = mulIdx(totalBatchVal, dynCBatchExts[static_cast<size_t>(bi)]);
+        const int aAx = bi - leftDiff;
+        if (aAx >= 0) {
+          dynABatchExts[static_cast<size_t>(bi)] = loadExtIdx(aRef, aAx);
+          dynABatchStrs[static_cast<size_t>(bi)] = loadStrIdx(aRef, aAx);
+        }
+        const int bAx = bi - rightDiff;
+        if (bAx >= 0) {
+          dynBBatchExts[static_cast<size_t>(bi)] = loadExtIdx(bRef, bAx);
+          dynBBatchStrs[static_cast<size_t>(bi)] = loadStrIdx(bRef, bAx);
+        }
+        if (!dynEpBatchExts.empty()) {
+          const int eAx = bi - epDiff;
+          if (eAx >= 0) {
+            dynEpBatchExts[static_cast<size_t>(bi)] = loadExtIdx(epRef, eAx);
+            dynEpBatchStrs[static_cast<size_t>(bi)] = loadStrIdx(epRef, eAx);
+          }
+        }
+      }
+      totalTilesVal = mulIdx(mulIdx(totalBatchVal, mTilesVal), nTilesVal);
+    } else {
+      totalTilesVal = mulIdx(mTilesVal, nTilesVal);
+    }
   }
 
   auto loadArgOffset = [&](int64_t argOrdinal) -> mlir::Value {
@@ -2759,8 +2821,16 @@ mlir::LogicalResult emitVulkanTiledGemm(
                                 : remIdx(group, nTiles);
   const mlir::Value tmpGroup = dyn ? mlir::Value(rewriter.create<mlir::arith::DivUIOp>(loc, group, nTilesVal))
                                    : divIdx(group, nTiles);
-  const mlir::Value mTileIdx = dyn ? tmpGroup : remIdx(tmpGroup, mTiles);
-  const mlir::Value batchIdx = (!dyn && a.batch > 1) ? divIdx(tmpGroup, mTiles) : c0;
+  const mlir::Value mTileIdx =
+      dyn ? (dynNumBatchAxes > 0
+                 ? mlir::Value(rewriter.create<mlir::arith::RemUIOp>(loc, tmpGroup, mTilesVal))
+                 : tmpGroup)
+          : remIdx(tmpGroup, mTiles);
+  const mlir::Value batchIdx =
+      dyn ? (dynNumBatchAxes > 0
+                 ? mlir::Value(rewriter.create<mlir::arith::DivUIOp>(loc, tmpGroup, mTilesVal))
+                 : c0)
+          : (a.batch > 1 ? divIdx(tmpGroup, mTiles) : c0);
   const mlir::Value mBase = mulIdx(mTileIdx, idxConst(tileM));
   const mlir::Value nBase = mulIdx(nTile, idxConst(tileN));
 
@@ -2786,23 +2856,50 @@ mlir::LogicalResult emitVulkanTiledGemm(
     return acc;
   };
 
-  const mlir::Value aBatchBase = dyn ? aBaseOff : addIdx(aBaseOff, batchDimOffset(a.left, leftOp.strides));
-  const mlir::Value bBatchBase = dyn ? bBaseOff : addIdx(bBaseOff, batchDimOffset(a.rights[0], rightOp.strides));
-  const mlir::Value cBatchBase = dyn ? cBaseOff : addIdx(cBaseOff, batchDimOffset(a.output, storeOutOp.strides));
+  mlir::Value aBatchBase = aBaseOff;
+  mlir::Value bBatchBase = bBaseOff;
+  mlir::Value cBatchBase = cBaseOff;
   mlir::Value epExtBatchBase = epExtBaseOff;
-  if (!dyn && plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD) {
-    const size_t outRank = a.output.size();
-    const size_t extRank = epExtOp->shape.size();
-    const size_t rankDiff = outRank - extRank;
-    for (size_t i = 0; i < outRank; ++i) {
-      if (i < rankDiff) continue;
-      const size_t ei = i - rankDiff;
-      if (epExtOp->shape[ei] <= 1 || epExtOp->strides[ei] == 0) continue;
-      const kernelspec::MatmulDim& dim = a.output[i];
-      if (dim.component == kernelspec::MatmulDim::BATCH && dim.extent > 1) {
-        mlir::Value coord = remIdx(divIdx(batchIdx, dim.divisor), dim.extent);
-        const LongType st = epExtOp->strides[ei];
-        epExtBatchBase = addIdx(epExtBatchBase, st == 1 ? coord : mulIdx(coord, idxConst(st)));
+  if (!dyn) {
+    aBatchBase = addIdx(aBaseOff, batchDimOffset(a.left, leftOp.strides));
+    bBatchBase = addIdx(bBaseOff, batchDimOffset(a.rights[0], rightOp.strides));
+    cBatchBase = addIdx(cBaseOff, batchDimOffset(a.output, storeOutOp.strides));
+    if (plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD) {
+      const size_t outRank = a.output.size();
+      const size_t extRank = epExtOp->shape.size();
+      const size_t rankDiff = outRank - extRank;
+      for (size_t i = 0; i < outRank; ++i) {
+        if (i < rankDiff) continue;
+        const size_t ei = i - rankDiff;
+        if (epExtOp->shape[ei] <= 1 || epExtOp->strides[ei] == 0) continue;
+        const kernelspec::MatmulDim& dim = a.output[i];
+        if (dim.component == kernelspec::MatmulDim::BATCH && dim.extent > 1) {
+          mlir::Value coord = remIdx(divIdx(batchIdx, dim.divisor), dim.extent);
+          const LongType st = epExtOp->strides[ei];
+          epExtBatchBase = addIdx(epExtBatchBase, st == 1 ? coord : mulIdx(coord, idxConst(st)));
+        }
+      }
+    }
+  } else if (dynNumBatchAxes > 0) {
+    mlir::Value remB = batchIdx;
+    auto addDynBatchCoord = [&](mlir::Value base, mlir::Value opExt, mlir::Value opStr, mlir::Value coord) -> mlir::Value {
+      if (!opExt) return base;
+      const mlir::Value isOne = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, opExt, c1);
+      const mlir::Value eff = rewriter.create<mlir::arith::SelectOp>(loc, isOne, c0, coord);
+      return addIdx(base, mulIdx(eff, opStr));
+    };
+    for (int bi = dynNumBatchAxes - 1; bi >= 0; --bi) {
+      const size_t bu = static_cast<size_t>(bi);
+      const mlir::Value coord =
+          (bi == 0) ? remB : mlir::Value(rewriter.create<mlir::arith::RemUIOp>(loc, remB, dynCBatchExts[bu]));
+      if (bi > 0) {
+        remB = rewriter.create<mlir::arith::DivUIOp>(loc, remB, dynCBatchExts[bu]);
+      }
+      cBatchBase = addIdx(cBatchBase, mulIdx(coord, dynCBatchStrs[bu]));
+      aBatchBase = addDynBatchCoord(aBatchBase, dynABatchExts[bu], dynABatchStrs[bu], coord);
+      bBatchBase = addDynBatchCoord(bBatchBase, dynBBatchExts[bu], dynBBatchStrs[bu], coord);
+      if (!dynEpBatchExts.empty()) {
+        epExtBatchBase = addDynBatchCoord(epExtBatchBase, dynEpBatchExts[bu], dynEpBatchStrs[bu], coord);
       }
     }
   }
@@ -2845,12 +2942,23 @@ mlir::LogicalResult emitVulkanTiledGemm(
     const mlir::Value colValid =
         rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, colIdx, nVal);
     const mlir::Value safeColIdx = rewriter.create<mlir::arith::SelectOp>(loc, colValid, colIdx, c0);
-    const bool bTransposed =
-        dyn ? (plan.bK == 1 && plan.bN == 0) : (plan.bStrideK == 1 && plan.bStrideN > 1);
+    const bool aTransposed = (plan.aStrideM == 1 && plan.aStrideK > 1) && (regM == 4);
+    const bool bTransposed = (plan.bStrideK == 1 && plan.bStrideN > 1);
+    const mlir::Value mTx = aTransposed ? addIdx(mBase, tx) : mlir::Value();
+    const mlir::Value mTxOk = aTransposed
+        ? mlir::Value(rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, mTx, mVal))
+        : mlir::Value();
+    const mlir::Value safeMTx = aTransposed
+        ? mlir::Value(rewriter.create<mlir::arith::SelectOp>(loc, mTxOk, mTx, c0))
+        : mlir::Value();
+    const mlir::Value aRowBaseTrans = aTransposed
+        ? addIdx(aBatchBase, scaleByStride(safeMTx, plan.aStrideM, aStrideMVal))
+        : mlir::Value();
     const mlir::Value bColBase = bTransposed
         ? mlir::Value()
         : addIdx(bBatchBase, scaleByStride(safeColIdx, plan.bStrideN, bStrideNVal));
     const mlir::Value tyPadK = mulIdx(ty, idxConst(padK));
+    const mlir::Value txPadK = aTransposed ? mulIdx(tx, idxConst(padK)) : mlir::Value();
     const mlir::Value txPadN = bTransposed ? mulIdx(tx, idxConst(padN)) : mlir::Value();
     const mlir::Value numKTilesVal =
         dyn ? mlir::Value(rewriter.create<mlir::arith::DivUIOp>(loc, addIdx(kVal, idxConst(15)), idxConst(16)))
@@ -2891,8 +2999,9 @@ mlir::LogicalResult emitVulkanTiledGemm(
           loc, mlir::TypeRange{rewriter.getI1Type()}, tileAllIn, /*withElseRegion=*/true);
       rewriter.setInsertionPointToStart(&loadIf.getThenRegion().front());
       {
-        const mlir::Value kTx = addIdx(kBase, tx);
-        const mlir::Value aKOff = scaleByStride(kTx, plan.aStrideK, aStrideKVal);
+        const mlir::Value kTx = (!aTransposed || bTransposed) ? addIdx(kBase, tx) : mlir::Value();
+        const mlir::Value aKOff =
+            aTransposed ? mlir::Value() : scaleByStride(kTx, plan.aStrideK, aStrideKVal);
         const mlir::Value bKOffTrans =
             bTransposed ? scaleByStride(kTx, plan.bStrideK, bStrideKVal) : mlir::Value();
         auto updateTracker = [&](mlir::Value v, mlir::Value& curMax, mlir::Value& curMin) {
@@ -2904,15 +3013,17 @@ mlir::LogicalResult emitVulkanTiledGemm(
         };
         mlir::Value maxOut, minOut;
         if (regM == 4) {
-          // Single 4-iter loop loading 1 A + 1 B in parallel (2 live FP regs, 64B coalesced).
+          // Single 4-iter loop loading 1 A + 1 B in parallel (2 live FP regs, 64B coalesced
+          // for both normal and transposed A/B operands).
           auto ldLoop = rewriter.create<mlir::scf::ForOp>(
               loc, c0, idxConst(4), c1,
               mlir::ValueRange{i32Const(0), i32Const(static_cast<int32_t>(0xFFFFFFFFu))});
           rewriter.setInsertionPointToStart(ldLoop.getBody());
           const mlir::Value s = ldLoop.getInductionVar();
           const mlir::Value off = addIdx(ty, mulIdx(s, idxConst(4)));
-          const mlir::Value aAddr = addIdx(
-              addIdx(aBatchBase, scaleByStride(addIdx(mBase, off), plan.aStrideM, aStrideMVal)), aKOff);
+          const mlir::Value aAddr = aTransposed
+              ? addIdx(aRowBaseTrans, scaleByStride(addIdx(kBase, off), plan.aStrideK, aStrideKVal))
+              : addIdx(addIdx(aBatchBase, scaleByStride(addIdx(mBase, off), plan.aStrideM, aStrideMVal)), aKOff);
           const mlir::Value bAddr = bTransposed
               ? addIdx(addIdx(bBatchBase, scaleByStride(addIdx(nBase, off), plan.bStrideN, bStrideNVal)), bKOffTrans)
               : addIdx(bColBase, scaleByStride(addIdx(kBase, off), plan.bStrideK, bStrideKVal));
@@ -2920,8 +3031,10 @@ mlir::LogicalResult emitVulkanTiledGemm(
               rewriter, rewriter.create<mlir::memref::LoadOp>(loc, aMem, mlir::ValueRange{aAddr}), aElemTy);
           const mlir::Value bVal = widenF(
               rewriter, rewriter.create<mlir::memref::LoadOp>(loc, bMem, mlir::ValueRange{bAddr}), bElemTy);
-          rewriter.create<mlir::memref::StoreOp>(
-              loc, aVal, shA, mlir::ValueRange{addIdx(mulIdx(off, idxConst(padK)), tx)});
+          const mlir::Value shAIdx = aTransposed
+              ? addIdx(txPadK, off)
+              : addIdx(mulIdx(off, idxConst(padK)), tx);
+          rewriter.create<mlir::memref::StoreOp>(loc, aVal, shA, mlir::ValueRange{shAIdx});
           const mlir::Value shBIdx = bTransposed
               ? addIdx(txPadN, off)
               : addIdx(mulIdx(off, idxConst(padN)), tx);
@@ -2985,22 +3098,38 @@ mlir::LogicalResult emitVulkanTiledGemm(
       }
       rewriter.setInsertionPointToStart(&loadIf.getElseRegion().front());
       {
-        const mlir::Value kTx = addIdx(kBase, tx);
-        const mlir::Value kTxOk =
-            rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, kTx, kVal);
-        const mlir::Value safeKTx = rewriter.create<mlir::arith::SelectOp>(loc, kTxOk, kTx, c0);
-        const mlir::Value aKOff = scaleByStride(safeKTx, plan.aStrideK, aStrideKVal);
+        const mlir::Value kTx = (!aTransposed || bTransposed) ? addIdx(kBase, tx) : mlir::Value();
+        const mlir::Value kTxOk = (!aTransposed || bTransposed)
+            ? mlir::Value(rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, kTx, kVal))
+            : mlir::Value();
+        const mlir::Value safeKTx = (!aTransposed || bTransposed)
+            ? mlir::Value(rewriter.create<mlir::arith::SelectOp>(loc, kTxOk, kTx, c0))
+            : mlir::Value();
+        const mlir::Value aKOff =
+            aTransposed ? mlir::Value() : scaleByStride(safeKTx, plan.aStrideK, aStrideKVal);
         auto ldALoop = rewriter.create<mlir::scf::ForOp>(
             loc, c0, idxConst(regM), c1, mlir::ValueRange{prevAccSafe});
         rewriter.setInsertionPointToStart(ldALoop.getBody());
         const mlir::Value sA = ldALoop.getInductionVar();
         const mlir::Value offA = addIdx(ty, mulIdx(sA, idxConst(4)));
-        const mlir::Value gRow = addIdx(mBase, offA);
-        const mlir::Value aOk = rewriter.create<mlir::arith::AndIOp>(
-            loc, rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, gRow, mVal), kTxOk);
+        mlir::Value aOk, aAddr, shAIdx;
+        if (aTransposed) {
+          const mlir::Value gK = addIdx(kBase, offA);
+          const mlir::Value gKOk =
+              rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, gK, kVal);
+          aOk = rewriter.create<mlir::arith::AndIOp>(loc, mTxOk, gKOk);
+          const mlir::Value safeGK = rewriter.create<mlir::arith::SelectOp>(loc, gKOk, gK, c0);
+          aAddr = addIdx(aRowBaseTrans, scaleByStride(safeGK, plan.aStrideK, aStrideKVal));
+          shAIdx = addIdx(txPadK, offA);
+        } else {
+          const mlir::Value gRow = addIdx(mBase, offA);
+          aOk = rewriter.create<mlir::arith::AndIOp>(
+              loc, rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ult, gRow, mVal), kTxOk);
+          aAddr = addIdx(addIdx(aBatchBase, scaleByStride(gRow, plan.aStrideM, aStrideMVal)), aKOff);
+          shAIdx = addIdx(mulIdx(offA, idxConst(padK)), tx);
+        }
         auto aIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, aOk, /*withElseRegion=*/true);
         rewriter.setInsertionPointToStart(&aIf.getThenRegion().front());
-        const mlir::Value aAddr = addIdx(addIdx(aBatchBase, scaleByStride(gRow, plan.aStrideM, aStrideMVal)), aKOff);
         rewriter.create<mlir::scf::YieldOp>(
             loc, mlir::ValueRange{widenF(
                      rewriter, rewriter.create<mlir::memref::LoadOp>(loc, aMem, mlir::ValueRange{aAddr}), aElemTy)});
@@ -3008,8 +3137,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
         rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{zeroF32});
         rewriter.setInsertionPointAfter(aIf);
         const mlir::Value loadedA = aIf.getResult(0);
-        rewriter.create<mlir::memref::StoreOp>(
-            loc, loadedA, shA, mlir::ValueRange{addIdx(mulIdx(offA, idxConst(padK)), tx)});
+        rewriter.create<mlir::memref::StoreOp>(loc, loadedA, shA, mlir::ValueRange{shAIdx});
         const mlir::Value safeAfterA = rewriter.create<mlir::arith::AndIOp>(
             loc, ldALoop.getRegionIterArg(0), emitIsFiniteSafeF32(rewriter, loc, loadedA, 76u));
         rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{safeAfterA});
@@ -3209,7 +3337,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
     const mlir::Value cColBase = addIdx(cBatchBase, scaleByStride(colIdx, plan.cStrideN, cStrideNVal));
     mlir::Value epExtColBase;
     if (plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD) {
-      const bool zeroN = dyn ? plan.epExtBroadcastN : (plan.epExtStrideN == 0);
+      const bool zeroN = dyn ? false : (plan.epExtStrideN == 0);
       epExtColBase = zeroN ? epExtBatchBase
                            : addIdx(epExtBatchBase, scaleByStride(colIdx, plan.epExtStrideN, epExtStrideNVal));
     }
@@ -3242,7 +3370,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
       case VulkanTiledGemmEpilogueKind::CAST:
         break;
       case VulkanTiledGemmEpilogueKind::ADD: {
-        const bool zeroM = dyn ? plan.epExtBroadcastM : (plan.epExtStrideM == 0);
+        const bool zeroM = dyn ? false : (plan.epExtStrideM == 0);
         const mlir::Value extOff =
             zeroM ? epExtColBase : addIdx(epExtColBase, scaleByStride(rowR, plan.epExtStrideM, epExtStrideMVal));
         const mlir::Value extVal = widenF(
@@ -3322,19 +3450,35 @@ mlir::LogicalResult emitVulkanTiledGemm(
   // and unit-stride coalesced loading for both [K, N] and transposed [N, K] B matrices.
   const int64_t kStepsA = tileK / threadN;
   const int64_t kStepsB = tileK / threadM;
+  const bool aTransposed =
+      (plan.aStrideM == 1 && plan.aStrideK > 1) &&
+      (blockSize % tileM == 0) && (tileK % (blockSize / tileM) == 0);
+  const int64_t aLoadKStep = aTransposed ? (blockSize / tileM) : 1;
+  const int64_t aLoadKSteps = aTransposed ? (tileK / aLoadKStep) : 0;
+  const mlir::Value aLoadM = aTransposed ? remIdx(tid, tileM) : c0;
+  const mlir::Value aLoadK0 = aTransposed ? divIdx(tid, tileM) : c0;
   const bool bTransposed =
-      (dyn ? (plan.bK == 1 && plan.bN == 0) : (plan.bStrideK == 1 && plan.bStrideN > 1)) &&
+      (plan.bStrideK == 1 && plan.bStrideN > 1) &&
       (blockSize % tileK == 0) && (tileN % (blockSize / tileK) == 0);
   const int64_t bLoadNStep = bTransposed ? (blockSize / tileK) : 1;
   const int64_t bLoadNSteps = bTransposed ? (tileN / bLoadNStep) : 0;
   const mlir::Value bLoadK = bTransposed ? remIdx(tid, tileK) : c0;
   const mlir::Value bLoadN0 = bTransposed ? divIdx(tid, tileK) : c0;
-  const int64_t numALoads = kStepsA * regM;
+  const int64_t numALoads = aTransposed ? aLoadKSteps : (kStepsA * regM);
   const int64_t numBLoads = bTransposed ? bLoadNSteps : (kStepsB * regN);
   const int64_t numLoadVals = numALoads + numBLoads;
   llvm::SmallVector<mlir::Type, 16> loadValTypes(static_cast<size_t>(numLoadVals), f32Ty);
   llvm::SmallVector<mlir::Type, 8> aLoadTypes(static_cast<size_t>(numALoads), f32Ty);
   llvm::SmallVector<mlir::Type, 8> bLoadTypes(static_cast<size_t>(numBLoads), f32Ty);
+
+  mlir::Value aTransRowIdx, aTransRowValid, aTransRowBase, aTransShRowBase;
+  if (aTransposed) {
+    aTransRowIdx = addIdx(mBase, aLoadM);
+    aTransRowValid = rewriter.create<mlir::arith::CmpIOp>(
+        loc, mlir::arith::CmpIPredicate::ult, aTransRowIdx, mVal);
+    aTransRowBase = addIdx(aBatchBase, scaleByStride(aTransRowIdx, plan.aStrideM, aStrideMVal));
+    aTransShRowBase = mulIdx(aLoadM, idxConst(padK));
+  }
 
   llvm::SmallVector<mlir::Value, 8> bTransColIdx, bTransColValid, bTransColBase, bTransShCol;
   if (bTransposed) {
@@ -3365,14 +3509,25 @@ mlir::LogicalResult emitVulkanTiledGemm(
     {
       llvm::SmallVector<mlir::Value, 8> aVals;
       aVals.reserve(static_cast<size_t>(numALoads));
-      for (int64_t ks = 0; ks < kStepsA; ++ks) {
-        const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
-        const mlir::Value aKCoord = addIdx(kBaseVal, localAK);
-        const mlir::Value aKTerm = scaleByStride(aKCoord, plan.aStrideK, aStrideKVal);
-        for (int64_t r = 0; r < regM; ++r) {
+      if (aTransposed) {
+        for (int64_t s = 0; s < aLoadKSteps; ++s) {
+          const mlir::Value localAK = (s == 0) ? aLoadK0 : addIdx(aLoadK0, idxConst(s * aLoadKStep));
+          const mlir::Value aKCoord = addIdx(kBaseVal, localAK);
+          const mlir::Value aKTerm = scaleByStride(aKCoord, plan.aStrideK, aStrideKVal);
           const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(
-              loc, aMem, mlir::ValueRange{addIdx(aRowBase[static_cast<size_t>(r)], aKTerm)});
+              loc, aMem, mlir::ValueRange{addIdx(aTransRowBase, aKTerm)});
           aVals.push_back(widenF(rewriter, raw, aElemTy));
+        }
+      } else {
+        for (int64_t ks = 0; ks < kStepsA; ++ks) {
+          const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
+          const mlir::Value aKCoord = addIdx(kBaseVal, localAK);
+          const mlir::Value aKTerm = scaleByStride(aKCoord, plan.aStrideK, aStrideKVal);
+          for (int64_t r = 0; r < regM; ++r) {
+            const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(
+                loc, aMem, mlir::ValueRange{addIdx(aRowBase[static_cast<size_t>(r)], aKTerm)});
+            aVals.push_back(widenF(rewriter, raw, aElemTy));
+          }
         }
       }
       rewriter.create<mlir::scf::YieldOp>(loc, aVals);
@@ -3381,23 +3536,43 @@ mlir::LogicalResult emitVulkanTiledGemm(
     {
       llvm::SmallVector<mlir::Value, 8> aVals;
       aVals.reserve(static_cast<size_t>(numALoads));
-      for (int64_t ks = 0; ks < kStepsA; ++ks) {
-        const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
-        const mlir::Value aKCoord = addIdx(kBaseVal, localAK);
-        const mlir::Value aKTerm = scaleByStride(aKCoord, plan.aStrideK, aStrideKVal);
-        const mlir::Value aKOk = rewriter.create<mlir::arith::CmpIOp>(
-            loc, mlir::arith::CmpIPredicate::ult, aKCoord, kVal);
-        for (int64_t r = 0; r < regM; ++r) {
-          const mlir::Value loadOk = rewriter.create<mlir::arith::AndIOp>(loc, rowValid[static_cast<size_t>(r)], aKOk);
+      if (aTransposed) {
+        for (int64_t s = 0; s < aLoadKSteps; ++s) {
+          const mlir::Value localAK = (s == 0) ? aLoadK0 : addIdx(aLoadK0, idxConst(s * aLoadKStep));
+          const mlir::Value aKCoord = addIdx(kBaseVal, localAK);
+          const mlir::Value aKTerm = scaleByStride(aKCoord, plan.aStrideK, aStrideKVal);
+          const mlir::Value aKOk = rewriter.create<mlir::arith::CmpIOp>(
+              loc, mlir::arith::CmpIPredicate::ult, aKCoord, kVal);
+          const mlir::Value loadOk = rewriter.create<mlir::arith::AndIOp>(loc, aTransRowValid, aKOk);
           auto aIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, loadOk, /*withElseRegion=*/true);
           rewriter.setInsertionPointToStart(&aIf.getThenRegion().front());
           const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(
-              loc, aMem, mlir::ValueRange{addIdx(aRowBase[static_cast<size_t>(r)], aKTerm)});
+              loc, aMem, mlir::ValueRange{addIdx(aTransRowBase, aKTerm)});
           rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{widenF(rewriter, raw, aElemTy)});
           rewriter.setInsertionPointToStart(&aIf.getElseRegion().front());
           rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{zeroF32});
           rewriter.setInsertionPointAfter(aIf);
           aVals.push_back(aIf.getResult(0));
+        }
+      } else {
+        for (int64_t ks = 0; ks < kStepsA; ++ks) {
+          const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
+          const mlir::Value aKCoord = addIdx(kBaseVal, localAK);
+          const mlir::Value aKTerm = scaleByStride(aKCoord, plan.aStrideK, aStrideKVal);
+          const mlir::Value aKOk = rewriter.create<mlir::arith::CmpIOp>(
+              loc, mlir::arith::CmpIPredicate::ult, aKCoord, kVal);
+          for (int64_t r = 0; r < regM; ++r) {
+            const mlir::Value loadOk = rewriter.create<mlir::arith::AndIOp>(loc, rowValid[static_cast<size_t>(r)], aKOk);
+            auto aIf = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, loadOk, /*withElseRegion=*/true);
+            rewriter.setInsertionPointToStart(&aIf.getThenRegion().front());
+            const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(
+                loc, aMem, mlir::ValueRange{addIdx(aRowBase[static_cast<size_t>(r)], aKTerm)});
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{widenF(rewriter, raw, aElemTy)});
+            rewriter.setInsertionPointToStart(&aIf.getElseRegion().front());
+            rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{zeroF32});
+            rewriter.setInsertionPointAfter(aIf);
+            aVals.push_back(aIf.getResult(0));
+          }
         }
       }
       rewriter.create<mlir::scf::YieldOp>(loc, aVals);
@@ -3490,17 +3665,28 @@ mlir::LogicalResult emitVulkanTiledGemm(
                                    mlir::Value bBufOff, mlir::Value prevSafe) {
     FiniteSafeBatchTracker safeTracker(rewriter, loc);
     size_t vi = 0;
-    llvm::SmallVector<mlir::Value, 4> aShRowBase(regM);
-    for (int64_t r = 0; r < regM; ++r) {
-      aShRowBase[static_cast<size_t>(r)] = addIdx(aBufOff, shARowBase[static_cast<size_t>(r)]);
-    }
-    for (int64_t ks = 0; ks < kStepsA; ++ks) {
-      const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
-      for (int64_t r = 0; r < regM; ++r) {
+    if (aTransposed) {
+      const mlir::Value shABase = addIdx(aBufOff, aTransShRowBase);
+      for (int64_t s = 0; s < aLoadKSteps; ++s) {
+        const mlir::Value localAK = (s == 0) ? aLoadK0 : addIdx(aLoadK0, idxConst(s * aLoadKStep));
         const mlir::Value loadedA = vals[vi++];
         safeTracker.add(loadedA);
         rewriter.create<mlir::memref::StoreOp>(
-            loc, loadedA, shA, mlir::ValueRange{addIdx(aShRowBase[static_cast<size_t>(r)], localAK)});
+            loc, loadedA, shA, mlir::ValueRange{addIdx(shABase, localAK)});
+      }
+    } else {
+      llvm::SmallVector<mlir::Value, 4> aShRowBase(regM);
+      for (int64_t r = 0; r < regM; ++r) {
+        aShRowBase[static_cast<size_t>(r)] = addIdx(aBufOff, shARowBase[static_cast<size_t>(r)]);
+      }
+      for (int64_t ks = 0; ks < kStepsA; ++ks) {
+        const mlir::Value localAK = (ks == 0) ? tx : addIdx(tx, idxConst(ks * threadN));
+        for (int64_t r = 0; r < regM; ++r) {
+          const mlir::Value loadedA = vals[vi++];
+          safeTracker.add(loadedA);
+          rewriter.create<mlir::memref::StoreOp>(
+              loc, loadedA, shA, mlir::ValueRange{addIdx(aShRowBase[static_cast<size_t>(r)], localAK)});
+        }
       }
     }
     if (bTransposed) {
@@ -3877,7 +4063,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
         addIdx(cBatchBase, scaleByStride(rowIdx[static_cast<size_t>(r)], plan.cStrideM, cStrideMVal));
     mlir::Value epExtRowBase;
     if (plan.epilogueKind == VulkanTiledGemmEpilogueKind::ADD) {
-      const bool zeroM = dyn ? plan.epExtBroadcastM : (plan.epExtStrideM == 0);
+      const bool zeroM = dyn ? false : (plan.epExtStrideM == 0);
       epExtRowBase = zeroM ? epExtBatchBase
                            : addIdx(epExtBatchBase,
                                     scaleByStride(rowIdx[static_cast<size_t>(r)], plan.epExtStrideM, epExtStrideMVal));
@@ -3900,7 +4086,7 @@ mlir::LogicalResult emitVulkanTiledGemm(
         case VulkanTiledGemmEpilogueKind::CAST:
           break;
         case VulkanTiledGemmEpilogueKind::ADD: {
-          const bool zeroN = dyn ? plan.epExtBroadcastN : (plan.epExtStrideN == 0);
+          const bool zeroN = dyn ? false : (plan.epExtStrideN == 0);
           const mlir::Value extOff =
               zeroN ? epExtRowBase
                     : addIdx(epExtRowBase,
@@ -3945,7 +4131,7 @@ class VulkanTiledGemmToSpirv final
     : public mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp> {
  public:
   explicit VulkanTiledGemmToSpirv(mlir::MLIRContext* context)
-      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/2) {}
+      : mlir::OpRewritePattern<mlir::scf::ExecuteRegionOp>(context, /*benefit=*/3) {}
 
   mlir::LogicalResult matchAndRewrite(mlir::scf::ExecuteRegionOp op,
                                       mlir::PatternRewriter& rewriter) const override {
@@ -17906,6 +18092,8 @@ class VulkanDynamicMatmulToSpirv final
     const kernelspec::RowDispatch& d = cached->dispatch;
     if (d.slot.opName != "matmul") return mlir::failure();
     const kernelspec::KernelStages& stages = cached->stages;
+    VulkanTiledGemmPlan tiledPlan;
+    if (buildVulkanTiledGemmPlan(d, stages, 0, d.slot.device, tiledPlan)) return mlir::failure();
     if (stages.stages.size() != 1 || stages.stages[0].rowExtents.empty() || !stages.stages[0].scratch.empty()) {
       return mlir::failure();
     }
@@ -22328,7 +22516,7 @@ namespace {
 // v162 Wave 116 v2: Adaptive 4x-MLP + workgroup-uniform channel hoisting for VulkanDynamicPureMap
 // (4x grid only when totalRows >= 262144 desktop / 4096 V3D to preserve 100% SM saturation on small/medium
 // tensors, plus compact scf.for 0..4 for >=3-member ranges to eliminate cold-compile IR bloat).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v164";
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v167";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -23352,7 +23540,6 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
   } else if (!d.runtimeState.empty()) {
     return false;
   }
-  if (hasShapeTable && !isXwPlusB) return false;
 
   const kernelspec::MatmulAddressing& a = d.matmulAddressing;
   if (!a.supported() || !d.matmulProgram.passes.empty() || d.matmulProgram.hasLeftPrologue() ||
@@ -23398,9 +23585,16 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
   const kernelspec::SlotOperand& leftOp = d.slot.inputs[static_cast<size_t>(a.leftInput)];
   const kernelspec::SlotOperand& rightOp = d.slot.inputs[static_cast<size_t>(a.rightInputs[0])];
   const kernelspec::SlotOperand& outOp = d.slot.outputs[0];
-  if (hasShapeTable &&
-      (a.batch != 1 || leftOp.shape.size() != 2 || rightOp.shape.size() != 2 || outOp.shape.size() != 2)) {
-    return false;
+  if (hasShapeTable) {
+    const size_t outRank = outOp.shape.size();
+    const size_t leftRank = leftOp.shape.size();
+    const size_t rightRank = rightOp.shape.size();
+    if (outRank < 2 || leftRank < 2 || rightRank < 2 || leftRank > outRank || rightRank > outRank) {
+      return false;
+    }
+    if (isXwPlusB && (a.batch != 1 || outRank != 2 || leftRank != 2 || rightRank != 2)) {
+      return false;
+    }
   }
   auto isSupportedFloat = [&](DataType dt) {
     return dt == DataType::FLOAT32 || (dt == DataType::HALF && vulkanSupportsHalfOperand(device));
@@ -23422,15 +23616,35 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
   int aM = 0, aK = 1, bK = 0, bN = 1, cM = 0, cN = 1;
   if (hasShapeTable) {
     aM = aK = bK = bN = cM = cN = -1;
-    for (int i = 0; i < 2; ++i) {
-      if (a.left[i].component == kernelspec::MatmulDim::M && a.left[i].divisor == 1) aM = i;
-      else if (a.left[i].component == kernelspec::MatmulDim::K && a.left[i].divisor == 1) aK = i;
-      if (a.rights[0][i].component == kernelspec::MatmulDim::K && a.rights[0][i].divisor == 1) bK = i;
-      else if (a.rights[0][i].component == kernelspec::MatmulDim::N && a.rights[0][i].divisor == 1) bN = i;
-      if (a.output[i].component == kernelspec::MatmulDim::M && a.output[i].divisor == 1) cM = i;
-      else if (a.output[i].component == kernelspec::MatmulDim::N && a.output[i].divisor == 1) cN = i;
+    auto checkDynAxes = [](const std::vector<kernelspec::MatmulDim>& dims,
+                           kernelspec::MatmulDim::Component compA,
+                           kernelspec::MatmulDim::Component compB,
+                           int& outA, int& outB) -> bool {
+      const int rank = static_cast<int>(dims.size());
+      for (int i = 0; i < rank; ++i) {
+        const auto& dim = dims[static_cast<size_t>(i)];
+        if (i < rank - 2) {
+          if (dim.component == kernelspec::MatmulDim::BATCH) continue;
+          if (dim.component == kernelspec::MatmulDim::ZERO && dim.at == 0) continue;
+          return false;
+        }
+        if (dim.component == compA && dim.divisor == 1) {
+          if (outA >= 0) return false;
+          outA = i;
+        } else if (dim.component == compB && dim.divisor == 1) {
+          if (outB >= 0) return false;
+          outB = i;
+        } else {
+          return false;
+        }
+      }
+      return outA >= 0 && outB >= 0;
+    };
+    if (!checkDynAxes(a.left, kernelspec::MatmulDim::M, kernelspec::MatmulDim::K, aM, aK) ||
+        !checkDynAxes(a.rights[0], kernelspec::MatmulDim::K, kernelspec::MatmulDim::N, bK, bN) ||
+        !checkDynAxes(a.output, kernelspec::MatmulDim::M, kernelspec::MatmulDim::N, cM, cN)) {
+      return false;
     }
-    if (aM < 0 || aK < 0 || bK < 0 || bN < 0 || cM < 0 || cN < 0) return false;
   }
 
   LongType aStrideM = 0, aStrideK = 0, bStrideK = 0, bStrideN = 0, cStrideM = 0, cStrideN = 0;
@@ -23481,7 +23695,14 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
       if (a.batch >= 96 || mt >= 96 || nt >= 96) return true;
       return a.batch * mt * nt >= 96;
     };
-    if (a.m >= 32 && a.n >= 32 && hasEnoughTiles(32, 32)) {
+    if (hasShapeTable && isMatmul) {
+      // Wave 119: Shape-invariant 32x32x32 single-buf prefetched tile for dynamic SHAPE_TABLE
+      // batched matmuls (e.g. Piper /enc_p attention Q@K^T, Q@RelPos, Attn@V) so canonical-carrier
+      // compilation and live replay dispatch always agree on (tileM, tileN, tileK, blockSize).
+      regM = 2;
+      regN = 2;
+      tileK = 32;
+    } else if (a.m >= 32 && a.n >= 32 && hasEnoughTiles(32, 32)) {
       // Wave 111: single-buffered prefetched tileK=32 (8.3 KB smem -> 5 blocks/SM) halves K-tile
       // iterations & doubles LDG-compute overlap without double-buf's 16.5 KB occupancy cliff.
       regM = 2;
@@ -23534,10 +23755,11 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmPlan(const kernelspec::RowDispatch& d,
   int64_t gridX = 0;
   if (hasShapeTable) {
     if (mTiles < 1 || nTiles < 1) return false;
-    if (mTiles > limits.maxGroupCountX / nTiles) {
+    if (a.batch > limits.maxGroupCountX / mTiles) {
       gridX = limits.maxGroupCountX;
     } else {
-      gridX = mTiles * nTiles;
+      const int64_t bmTiles = a.batch * mTiles;
+      gridX = (bmTiles > limits.maxGroupCountX / nTiles) ? limits.maxGroupCountX : (bmTiles * nTiles);
     }
   } else {
     if (mTiles < 1 || nTiles < 1 || a.batch > limits.maxGroupCountX / mTiles) return false;
@@ -23728,9 +23950,10 @@ SD_LIB_HIDDEN bool buildVulkanTiledGemmRangePlan(const std::vector<kernelspec::R
     plan.epExtStrideM = extStrideM;
     plan.epExtStrideN = extStrideN;
     if (plan.dynamicShapeTable) {
-      plan.epExtBroadcastM = (extRank < 2 || extOp.shape[static_cast<size_t>(plan.cM)] == 1);
-      plan.epExtBroadcastN =
-          (extRank == 0 || extOp.shape[extRank == 1 ? 0u : static_cast<size_t>(plan.cN)] == 1);
+      const int extMIdx = plan.cM - static_cast<int>(rankDiff);
+      const int extNIdx = plan.cN - static_cast<int>(rankDiff);
+      plan.epExtBroadcastM = (extMIdx < 0 || extOp.shape[static_cast<size_t>(extMIdx)] == 1);
+      plan.epExtBroadcastN = (extNIdx < 0 || extOp.shape[static_cast<size_t>(extNIdx)] == 1);
     }
     return true;
   }

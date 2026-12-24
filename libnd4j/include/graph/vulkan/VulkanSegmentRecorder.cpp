@@ -2057,8 +2057,21 @@ bool canonicalizeRuntimeExtentsCarrier(
         rightIdx < 0 || static_cast<size_t>(rightIdx) >= candidate.inputs.size()) {
       return false;
     }
-    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(leftIdx)]);
-    canonicalizeDenseAllAxes(candidate.inputs[static_cast<size_t>(rightIdx)]);
+    // Wave 119 v2: Preserve last-2-axis transposed stride orientation (e.g. permute(0,1,3,2)
+    // attention Q/V views with strides [..., 1, T]) so VulkanTiledGemm emits unit-stride coalesced
+    // aTransposed / bTransposed cooperative tile loads instead of stride-T uncoalesced loads.
+    auto canonicalizeMatmulInput = [&](kernelspec::SlotOperand& op) {
+      const size_t r = op.shape.size();
+      const bool lastTwoTransposed =
+          (r >= 2 && op.strides.size() == r && op.strides[r - 2] == 1 && op.strides[r - 1] > 1);
+      canonicalizeDenseAllAxes(op);
+      if (lastTwoTransposed) {
+        op.strides[r - 2] = 1;
+        op.strides[r - 1] = 2;
+      }
+    };
+    canonicalizeMatmulInput(candidate.inputs[static_cast<size_t>(leftIdx)]);
+    canonicalizeMatmulInput(candidate.inputs[static_cast<size_t>(rightIdx)]);
     canonicalizeDenseAllAxes(candidate.outputs[0]);
     for (kernelspec::SlotOperand& input : candidate.inputs) {
       if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
