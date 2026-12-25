@@ -826,12 +826,16 @@ void NativeDynamicShapePlan::platformCleanupSegmentForRebuild(GraphSegment& seg)
 
 // ── Plan resource cleanup: reset replayHandles on CPU ───────────────────────
 
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
 void beginCpuPlanExecutionReusePool();
 void endCpuPlanExecutionReusePool();
 void clearCpuPlanExecutionReusePool();
+#endif
 
 void NativeDynamicShapePlan::platformFreePlanResources() {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   clearCpuPlanExecutionReusePool();
+#endif
   for (auto& seg : segments_) {
     seg.exec.replayHandle.reset();
     SegmentLifecycle::resetForResourceRelease(seg.exec);
@@ -876,7 +880,9 @@ void NativeDynamicShapePlan::platformMaybeSplitIfEnabled() {
 // ── Additional platform dispatch stubs (extracted from NativeDynamicShapePlan.cpp) ──
 
 void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, int execCount) {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   beginCpuPlanExecutionReusePool();
+#endif
   // Reuse cached context in steady state to avoid heap alloc/free per step.
   // Same optimization as GPU's steadyStateExecCtx_ in executeSteadyState().
   PlanExecutionContext* ctx;
@@ -903,7 +909,9 @@ void* NativeDynamicShapePlan::platformBeginExecution(void* stream, bool frozen, 
 }
 
 void NativeDynamicShapePlan::platformEndExecution(void* executionState, void* stream, bool frozen, int execCount) {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   endCpuPlanExecutionReusePool();
+#endif
   // Don't delete if it's the reused steady-state context
   if (executionState != steadyStateExecCtx_) {
     delete static_cast<PlanExecutionContext*>(executionState);
