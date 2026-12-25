@@ -1280,7 +1280,42 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
 
+        warmupGpuBlasOnce();
         return pipeline;
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean GPU_BLAS_WARMED_UP =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    /**
+     * Pre-warm GPU BLAS (cuBLAS / cuBLASLt nvjet fatbin loading) once per process during model
+     * load rather than stalling the first turn's TTFT (~430 ms on Blackwell BF16, ~70-80 ms on
+     * FP16/FP8/FP4). Runs tiny 256x256 BF16 and FP16 NN+TN matmuls after BenchmarkConfigApplier
+     * has applied the active runtime precision settings and frees them immediately.
+     */
+    private static void warmupGpuBlasOnce() {
+        if (!Nd4j.getBackendDeviceType().isGpu()) {
+            return;
+        }
+        if (!GPU_BLAS_WARMED_UP.compareAndSet(false, true)) {
+            return;
+        }
+        long t0 = System.nanoTime();
+        try {
+            for (DataType dt : new DataType[]{DataType.BFLOAT16, DataType.HALF}) {
+                try (INDArray a = Nd4j.zeros(dt, 256, 256);
+                     INDArray b = Nd4j.zeros(dt, 256, 256);
+                     INDArray cNn = a.mmul(b);
+                     INDArray bt = b.transpose();
+                     INDArray cTn = a.mmul(bt)) {
+                    // Triggers cublasCreate + cuLibraryLoadData (nvjet NN/TN) during model load.
+                }
+            }
+            Nd4j.getExecutioner().commit();
+            log.info("Warmed GPU BLAS (BF16/FP16 NN+TN) in {} ms", (System.nanoTime() - t0) / 1_000_000L);
+        } catch (Throwable t) {
+            log.debug("GPU BLAS warmup skipped: {}", t.getMessage());
+        }
     }
 
     private static BenchmarkConfig resolveDefaultBenchmarkConfig() {
