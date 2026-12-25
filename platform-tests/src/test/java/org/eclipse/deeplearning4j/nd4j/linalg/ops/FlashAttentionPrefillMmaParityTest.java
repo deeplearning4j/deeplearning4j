@@ -321,6 +321,19 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
 
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Long prefill seqQ=576 8-warp 96KB SMEM D=256 and D=512 (Gemma-4 & Qwen3.6)")
+    public void longPrefill8WarpDim256And512(Nd4jBackend backend) {
+        // Exercises fusedGQAPrefillMmaKernel<..., D_TILES=16, BKV=64, MinBlocksPerSm=1, WARPS=8> (BQ=128)
+        // and fusedGQAPrefillMmaDim512Kernel<..., SameKV=false, BKV=32, MinBlocksPerSm=1, WARPS=8> (BQ=64)
+        // including partial tail tiles (576 % 128 = 64; 576 % 64 = 0, plus 544 % 64 = 32).
+        runDirectSameDtype(DataType.HALF, 1, 576, 640, 4, 2, 256, true, 2.0e-2, 4751L, "half_d256_8w_causal");
+        runDirectSameDtype(DataType.BFLOAT16, 1, 576, 640, 4, 2, 256, true, 4.5e-2, 4752L, "bf16_d256_8w_causal");
+        runDirectSameDtype(DataType.HALF, 1, 544, 608, 4, 2, 512, true, 2.0e-2, 4753L, "half_d512_8w_causal");
+        runDirectSameDtype(DataType.BFLOAT16, 1, 544, 608, 4, 2, 512, true, 4.5e-2, 4754L, "bf16_d512_8w_causal");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
     @DisplayName("Pure BFLOAT16 Multi-Q Split-KV Tensor Core decode seqQ=1 & seqQ=5 D=256 (Qwen3.8 exact verify & draft)")
     public void pureBf16MultiQSplitDecodeDim256(Nd4jBackend backend) {
         // Exercises fusedGQADecodeMultiQMmaSplitKernel across seqQ=1 (MTP draft/scalar, totalQ=6)

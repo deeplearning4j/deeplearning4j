@@ -4429,6 +4429,20 @@ int gqaDecodeDeviceSmMajor(int device) {
   return major;
 }
 
+int gqaDecodeDeviceMaxOptinSmem(int device) {
+  static int cachedOptinSmem[16] = {};
+  if (device < 0 || device >= 16) return 49152;
+  int smem = cachedOptinSmem[device];
+  if (smem <= 0) {
+    if (cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) != cudaSuccess || smem <= 0) {
+      DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "gqaDecodeDeviceMaxOptinSmem");
+      smem = 49152;
+    }
+    cachedOptinSmem[device] = smem;
+  }
+  return smem;
+}
+
 void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream) {
   static thread_local GqaSplitScratchSlot tl_scratch[16] = {};
   if (device < 0 || device >= 16) return nullptr;
@@ -4457,6 +4471,7 @@ void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream
 
 int gqaDecodeDeviceSmCount(int device);
 int gqaDecodeDeviceSmMajor(int device);
+int gqaDecodeDeviceMaxOptinSmem(int device);
 void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream);
 
 #endif
@@ -5595,7 +5610,7 @@ static SD_DEVICE SD_INLINE void ldmatrixX4Trans(
 #endif
 }
 
-template <typename T, typename KV, bool UseBf16, int PADDED_DIM, int BKV = GQA_MMA_BKV>
+template <typename T, typename KV, bool UseBf16, int PADDED_DIM, int BKV = GQA_MMA_BKV, int THREADS = GQA_MMA_THREADS>
 static SD_DEVICE SD_INLINE void stageGqaMmaRowsSwizzled(
     uint16_t* __restrict__ sTile, const int tileSize, const LongType firstKv, const int dim,
     const KV* __restrict__ cacheBase, const LongType cacheRowStride, const LongType cacheDimStride,
@@ -5618,7 +5633,7 @@ static SD_DEVICE SD_INLINE void stageGqaMmaRowsSwizzled(
       ((reinterpret_cast<uintptr_t>(windowBase) & 15u) == 0) &&
       (((static_cast<size_t>(windowRowStride) * sizeof(T)) & 15u) == 0);
 
-  for (int idx = static_cast<int>(threadIdx.x); idx < TOTAL_CHUNKS; idx += GQA_MMA_THREADS) {
+  for (int idx = static_cast<int>(threadIdx.x); idx < TOTAL_CHUNKS; idx += THREADS) {
     const int r = idx / CHUNKS_PER_ROW;
     const int c = idx - r * CHUNKS_PER_ROW;
     const int swizzledC = mmaSwizzleChunk(r, c);
@@ -5692,7 +5707,7 @@ static SD_DEVICE SD_INLINE void stageGqaMmaRowsSwizzled(
   }
 }
 
-template <typename T, bool UseBf16, int PADDED_DIM, int BQ = GQA_MMA_BQ>
+template <typename T, bool UseBf16, int PADDED_DIM, int BQ = GQA_MMA_BQ, int THREADS = GQA_MMA_THREADS>
 static SD_DEVICE SD_INLINE void stageGqaMmaQSwizzled(
     uint16_t* __restrict__ sQ, const int tileRows, const LongType firstQ, const int dim,
     const T* __restrict__ qBase, const LongType qRowStride, const LongType qDimStride) {
@@ -5706,7 +5721,7 @@ static SD_DEVICE SD_INLINE void stageGqaMmaQSwizzled(
       ((reinterpret_cast<uintptr_t>(qBase) & 15u) == 0) &&
       (((static_cast<size_t>(qRowStride) * sizeof(T)) & 15u) == 0);
 
-  for (int idx = static_cast<int>(threadIdx.x); idx < TOTAL_CHUNKS; idx += GQA_MMA_THREADS) {
+  for (int idx = static_cast<int>(threadIdx.x); idx < TOTAL_CHUNKS; idx += THREADS) {
     const int r = idx / CHUNKS_PER_ROW;
     const int c = idx - r * CHUNKS_PER_ROW;
     const int swizzledC = mmaSwizzleChunk(r, c);
@@ -5754,8 +5769,8 @@ static SD_DEVICE SD_INLINE void stageGqaMmaQSwizzled(
   }
 }
 
-template <typename T, typename KV, typename B, bool UseBf16, int D_TILES, int BKV = GQA_MMA_BKV, int MinBlocksPerSm = 2>
-SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefillMmaKernel(
+template <typename T, typename KV, typename B, bool UseBf16, int D_TILES, int BKV = GQA_MMA_BKV, int MinBlocksPerSm = 2, int WARPS = GQA_MMA_WARPS>
+SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPrefillMmaKernel(
     const T* __restrict__ query,
     const KV* __restrict__ key,
     const KV* __restrict__ value,
@@ -5794,6 +5809,8 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
     int32_t* __restrict__ status) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(HAVE_ZLUDA)
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
+  constexpr int THREADS = WARPS * WARP_SIZE;
+  constexpr int BQ = WARPS * 16;
   constexpr int PADDED_DIM = D_TILES * 16;
   constexpr int O_NTILES = D_TILES * 2;
   constexpr int S_NTILES = BKV / 8;
@@ -5807,7 +5824,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   const LongType qTileIdx = static_cast<LongType>(blockIdx.x) / headsPerKvHead;
   const LongType qHeadInGroup = static_cast<LongType>(blockIdx.x) - qTileIdx * headsPerKvHead;
   const LongType qHead = kvHead * headsPerKvHead + qHeadInGroup;
-  const LongType qTileStart = qTileIdx * GQA_MMA_BQ;
+  const LongType qTileStart = qTileIdx * BQ;
   if (batchIdx >= batch || kvHead >= numKvHeads || qHead >= numQHeads || qTileStart >= seqQ) return;
 
   const int warpId = static_cast<int>(threadIdx.x) >> 5;
@@ -5854,7 +5871,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   const LongType qPos0 = validQ0 ? cacheWindow.queryPosition(q0) : 0;
   const LongType qPos1 = validQ1 ? cacheWindow.queryPosition(q1) : 0;
   const LongType firstValidQ = qTileStart;
-  const LongType lastValidQ = min(qTileStart + static_cast<LongType>(GQA_MMA_BQ), seqQ) - 1;
+  const LongType lastValidQ = min(qTileStart + static_cast<LongType>(BQ), seqQ) - 1;
 
   LongType blockMinKV = 0;
   LongType blockMaxKV = writtenKV;
@@ -5871,13 +5888,12 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   }
   if (blockMaxKV < 0) blockMaxKV = 0;
 
-  // For D_TILES >= 16 (headDim=256), staging Q in SMEM (32 KB) and reusing a single 16 KB sKV
-  // buffer for K then V (total 48 KB <= static SMEM) drops the 64-register qReg[16][4] array,
-  // eliminating local-memory spills (STACK:40 -> 0) and enabling 2 CTAs/SM occupancy.
+  // For D_TILES >= 16 (headDim=256), staging Q in SMEM and reusing a single sKV buffer
+  // for K then V drops the 64-register qReg[16][4] array (zero local spills).
   constexpr bool kStageQInSmem = (D_TILES >= 16);
   extern __shared__ char sharedMem[];
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
-  uint16_t* sK = kStageQInSmem ? (sQ + GQA_MMA_BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
+  uint16_t* sK = kStageQInSmem ? (sQ + BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
   uint16_t* sV = kStageQInSmem ? sK : (sK + BKV * PADDED_DIM);
   const int ldMatIdx = lane >> 3;
   const int ldRowInMat = lane & 7;
@@ -5885,9 +5901,9 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   // Preload Q rows for this tile: into SMEM (for D=256) or directly into MMA A-fragment registers.
   uint32_t qReg[kStageQInSmem ? 1 : D_TILES][4];
   if constexpr (kStageQInSmem) {
-    const int tileQRows = static_cast<int>(min(static_cast<LongType>(GQA_MMA_BQ), seqQ - qTileStart));
+    const int tileQRows = static_cast<int>(min(static_cast<LongType>(BQ), seqQ - qTileStart));
     const T* Qbase = query + batchIdx * qStride0 + qHead * qStride2;
-    stageGqaMmaQSwizzled<T, UseBf16, PADDED_DIM, GQA_MMA_BQ>(
+    stageGqaMmaQSwizzled<T, UseBf16, PADDED_DIM, BQ, THREADS>(
         sQ, tileQRows, qTileStart, hDim, Qbase, qStride1, qStride3);
     cpAsyncCommitGroup();
     cpAsyncWaitGroup<0>();
@@ -5929,14 +5945,14 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   float rowMax1 = masked;
   float rowSum1 = 0.0f;
 
-  const bool fullBlockQ = (qTileStart + GQA_MMA_BQ) <= seqQ;
+  const bool fullBlockQ = (qTileStart + BQ) <= seqQ;
   const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
 
   for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
 
     // Step 1: Cooperatively stage K into sK (and V into sV when not reusing sKV).
-    stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+    stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
         sK, tileSize, kvStart, hDim,
         Kbase, kStride1, kStride3,
         currentKBase, currentKStride1, currentKStride3,
@@ -5944,7 +5960,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
     cpAsyncCommitGroup();
 
     if constexpr (!kStageQInSmem) {
-      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
           currentVBase, currentVStride1, currentVStride3,
@@ -6001,7 +6017,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
     if constexpr (kStageQInSmem) {
       // Done reading sK: reuse sKV for V and overlap the async V transfer with online softmax.
       __syncthreads();
-      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
           currentVBase, currentVStride1, currentVStride3,
@@ -6236,7 +6252,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
 #endif
 }
 
-template <typename T, typename KV, typename B, bool UseBf16, int D_TILES, int BKV = GQA_MMA_BKV, int MinBlocksPerSm = 2>
+template <typename T, typename KV, typename B, bool UseBf16, int D_TILES, int BKV = GQA_MMA_BKV, int MinBlocksPerSm = 2, int WARPS = GQA_MMA_WARPS>
 static void launchFusedGQAPrefillMma(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
@@ -6255,7 +6271,18 @@ static void launchFusedGQAPrefillMma(
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
     GqaOutputGateParams outputGate,
     int32_t* status) {
-  fusedGQAPrefillMmaKernel<T, KV, B, UseBf16, D_TILES, BKV, MinBlocksPerSm><<<prefillGrid, GQA_MMA_THREADS, prefillSmem, *stream>>>(
+  auto* kernelFn = fusedGQAPrefillMmaKernel<T, KV, B, UseBf16, D_TILES, BKV, MinBlocksPerSm, WARPS>;
+  if (prefillSmem > 49152) {
+    static size_t configuredSmem[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && configuredSmem[dev] < prefillSmem) {
+      if (cudaFuncSetAttribute(kernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(prefillSmem)) == cudaSuccess) {
+        configuredSmem[dev] = prefillSmem;
+      }
+    }
+  }
+  kernelFn<<<prefillGrid, WARPS * WARP_SIZE, prefillSmem, *stream>>>(
       query, key, value,
       currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
       attnBias, output,
@@ -6279,8 +6306,8 @@ static void launchFusedGQAPrefillMma(
 constexpr int GQA_MMA_512_BQ = 32;
 constexpr int GQA_MMA_512_BKV = 16;
 
-template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1>
-SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefillMmaDim512Kernel(
+template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1, int WARPS = GQA_MMA_WARPS>
+SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPrefillMmaDim512Kernel(
     const T* __restrict__ query,
     const KV* __restrict__ key,
     const KV* __restrict__ value,
@@ -6319,6 +6346,8 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
     int32_t* __restrict__ status) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(HAVE_ZLUDA)
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
+  constexpr int THREADS = WARPS * WARP_SIZE;
+  constexpr int BQ = (WARPS / 2) * 16;
   constexpr int PADDED_DIM = 512;
   constexpr int HALF_DIM = 256;
   constexpr int D_HALF_TILES = 16;   // 16 * 16 = 256 dims per warp
@@ -6326,14 +6355,14 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   constexpr int S_NTILES = BKV / 8;  // 2 for BKV=16, 4 for BKV=32
   constexpr int P_KTILES = BKV / 16; // 1 for BKV=16, 2 for BKV=32
   constexpr int PARTIAL_STRIDE = S_NTILES * 4;
-  static_assert((BKV % 16) == 0 && (S_NTILES % 2) == 0, "fusedGQAPrefillMmaDim512Kernel: BKV must be multiple of 16");
+  static_assert((WARPS % 2) == 0 && (BKV % 16) == 0 && (S_NTILES % 2) == 0, "fusedGQAPrefillMmaDim512Kernel: invalid tile");
 
   const LongType kvHead = static_cast<LongType>(blockIdx.y);
   const LongType batchIdx = static_cast<LongType>(blockIdx.z);
   const LongType qTileIdx = static_cast<LongType>(blockIdx.x) / headsPerKvHead;
   const LongType qHeadInGroup = static_cast<LongType>(blockIdx.x) - qTileIdx * headsPerKvHead;
   const LongType qHead = kvHead * headsPerKvHead + qHeadInGroup;
-  const LongType qTileStart = qTileIdx * GQA_MMA_512_BQ;
+  const LongType qTileStart = qTileIdx * BQ;
   if (batchIdx >= batch || kvHead >= numKvHeads || qHead >= numQHeads || qTileStart >= seqQ) return;
 
   const int warpId = static_cast<int>(threadIdx.x) >> 5;
@@ -6384,7 +6413,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   const LongType qPos0 = validQ0 ? cacheWindow.queryPosition(q0) : 0;
   const LongType qPos1 = validQ1 ? cacheWindow.queryPosition(q1) : 0;
   const LongType firstValidQ = qTileStart;
-  const LongType lastValidQ = min(qTileStart + static_cast<LongType>(GQA_MMA_512_BQ), seqQ) - 1;
+  const LongType lastValidQ = min(qTileStart + static_cast<LongType>(BQ), seqQ) - 1;
 
   LongType blockMinKV = 0;
   LongType blockMaxKV = writtenKV;
@@ -6402,16 +6431,15 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   if (blockMaxKV < 0) blockMaxKV = 0;
 
   // For distinct K/V (SameKV == false, e.g. Gemma-4 global attention headDim=512), staging Q
-  // in 32 KB SMEM and reusing a single 16 KB sKV buffer for K -> sPartialS -> async-overlapped V
-  // keeps total SMEM at 48 KB (fitting 2 CTAs/SM), eliminates the 64-register qReg[16][4] array
-  // (STACK:40/48 -> 0), and enables MinBlocksPerSm=2 occupancy.
+  // in SMEM and reusing a single sKV buffer for K -> sPartialS -> async-overlapped V eliminates
+  // the 64-register qReg[16][4] array (zero local spills).
   constexpr bool kStageQInSmem = !SameKV;
   static_assert(!kStageQInSmem ||
-      (sizeof(float) * 4 * 32 * PARTIAL_STRIDE <= static_cast<size_t>(BKV * PADDED_DIM) * sizeof(uint16_t)),
+      (sizeof(float) * WARPS * 32 * PARTIAL_STRIDE <= static_cast<size_t>(BKV * PADDED_DIM) * sizeof(uint16_t)),
       "fusedGQAPrefillMmaDim512Kernel: sPartialS must fit inside reused sKV buffer");
   extern __shared__ char sharedMem[];
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
-  uint16_t* sK = kStageQInSmem ? (sQ + GQA_MMA_512_BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
+  uint16_t* sK = kStageQInSmem ? (sQ + BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
   uint16_t* sV = (SameKV || kStageQInSmem) ? sK : (sK + BKV * PADDED_DIM);
   float* sPartialS = kStageQInSmem
       ? reinterpret_cast<float*>(sK)
@@ -6422,9 +6450,9 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   // Preload Q rows for this tile: into SMEM (for SameKV==false) or into MMA A-fragment registers.
   uint32_t qReg[kStageQInSmem ? 1 : D_HALF_TILES][4];
   if constexpr (kStageQInSmem) {
-    const int tileQRows = static_cast<int>(min(static_cast<LongType>(GQA_MMA_512_BQ), seqQ - qTileStart));
+    const int tileQRows = static_cast<int>(min(static_cast<LongType>(BQ), seqQ - qTileStart));
     const T* Qbase = query + batchIdx * qStride0 + qHead * qStride2;
-    stageGqaMmaQSwizzled<T, UseBf16, PADDED_DIM, GQA_MMA_512_BQ>(
+    stageGqaMmaQSwizzled<T, UseBf16, PADDED_DIM, BQ, THREADS>(
         sQ, tileQRows, qTileStart, hDim, Qbase, qStride1, qStride3);
     cpAsyncCommitGroup();
     cpAsyncWaitGroup<0>();
@@ -6466,14 +6494,14 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   float rowMax1 = masked;
   float rowSum1 = 0.0f;
 
-  const bool fullBlockQ = (qTileStart + GQA_MMA_512_BQ) <= seqQ;
+  const bool fullBlockQ = (qTileStart + BQ) <= seqQ;
   const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
 
   for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
 
     // Step 1: Cooperatively stage full 512-dim K (and V when not reusing sKV) into SMEM via cp.async.cg.
-    stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+    stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
         sK, tileSize, kvStart, hDim,
         Kbase, kStride1, kStride3,
         currentKBase, currentKStride1, currentKStride3,
@@ -6481,7 +6509,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
     cpAsyncCommitGroup();
 
     if constexpr (!SameKV && !kStageQInSmem) {
-      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
           currentVBase, currentVStride1, currentVStride3,
@@ -6564,7 +6592,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
       // Finish reading sPartialS, then launch async V staging into the reused sKV buffer
       // so the global V fetch overlaps with online softmax expf + oAcc rescaling below.
       __syncthreads();
-      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
           currentVBase, currentVStride1, currentVStride3,
@@ -6801,7 +6829,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
 #endif
 }
 
-template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1>
+template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1, int WARPS = GQA_MMA_WARPS>
 static void launchFusedGQAPrefillMmaDim512(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
@@ -6820,7 +6848,18 @@ static void launchFusedGQAPrefillMmaDim512(
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
     GqaOutputGateParams outputGate,
     int32_t* status) {
-  fusedGQAPrefillMmaDim512Kernel<T, KV, B, UseBf16, SameKV, BKV, MinBlocksPerSm><<<prefillGrid, GQA_MMA_THREADS, prefillSmem, *stream>>>(
+  auto* kernelFn = fusedGQAPrefillMmaDim512Kernel<T, KV, B, UseBf16, SameKV, BKV, MinBlocksPerSm, WARPS>;
+  if (prefillSmem > 49152) {
+    static size_t configuredSmem[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && configuredSmem[dev] < prefillSmem) {
+      if (cudaFuncSetAttribute(kernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                               static_cast<int>(prefillSmem)) == cudaSuccess) {
+        configuredSmem[dev] = prefillSmem;
+      }
+    }
+  }
+  kernelFn<<<prefillGrid, WARPS * WARP_SIZE, prefillSmem, *stream>>>(
       query, key, value,
       currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
       attnBias, output,
@@ -8137,6 +8176,29 @@ void fusedGQADecodeImplLauncher(
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
              outputGateParams, status);
+       } else if (seqQ >= 512 && gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
+         // 8-warp 96 KB opt-in SMEM prefill (BQ=128, BKV=64, 1 CTA/SM = same 8 warps/SM as 2x4-warp):
+         // halves K+V DRAM/L2 traffic, sQ SMEM reloads, and __syncthreads() barriers on long prefill.
+         const LongType qTiles256_8w = (seqQ + 127) / 128;
+         const dim3 mmaGrid256_8w(static_cast<unsigned int>(qTiles256_8w * headsPerKvHead),
+                                  static_cast<unsigned int>(numKvHeads),
+                                  static_cast<unsigned int>(batch));
+         const size_t mmaSmem256_8w = static_cast<size_t>((128 + 64) * 256) * sizeof(uint16_t);
+         launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 16, 64, 1, 8>(
+             mmaGrid256_8w, mmaSmem256_8w, stream,
+             query, key, value,
+             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+             attnBias, output,
+             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+             headsPerKvHead, scale, isCausal, windowSize,
+             qStride0, qStride1, qStride2, qStride3,
+             kStride0, kStride1, kStride2, kStride3,
+             vStride0, vStride1, vStride2, vStride3,
+             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+             oStride0, oStride1, oStride2, oStride3,
+             biasStride0, biasStride1, biasStride2, biasStride3,
+             outputGateParams, status);
        } else {
          launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 16, 32, 2>(
              mmaGrid, mmaSmem, stream,
@@ -8184,6 +8246,30 @@ void fusedGQADecodeImplLauncher(
              static_cast<size_t>(2 * 2 * 32 * (kSameKvBkv / 8) * 4) * sizeof(float);
          launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, true, kSameKvBkv, 1>(
              mmaGrid512, mmaSmem512Same, stream,
+             query, key, value,
+             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+             attnBias, output,
+             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+             headsPerKvHead, scale, isCausal, windowSize,
+             qStride0, qStride1, qStride2, qStride3,
+             kStride0, kStride1, kStride2, kStride3,
+             vStride0, vStride1, vStride2, vStride3,
+             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+             oStride0, oStride1, oStride2, oStride3,
+             biasStride0, biasStride1, biasStride2, biasStride3,
+             outputGateParams, status);
+       } else if (seqQ >= 512 && gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
+         // 8-warp 96 KB opt-in SMEM prefill (BQ=64, BKV=32, 1 CTA/SM = 8 warps/SM):
+         // sQ (64x512 = 64 KB) + reused sKV (32x512 = 32 KB, hosting K -> 16 KB sPartialS -> V).
+         // Halves K+V traffic, sQ reloads, and the 6-barrier-per-tile overhead on Gemma-4 global prefill.
+         const LongType qTiles512_8w = (seqQ + 63) / 64;
+         const dim3 mmaGrid512_8w(static_cast<unsigned int>(qTiles512_8w * headsPerKvHead),
+                                  static_cast<unsigned int>(numKvHeads),
+                                  static_cast<unsigned int>(batch));
+         const size_t mmaSmem512_8w = static_cast<size_t>((64 + 32) * 512) * sizeof(uint16_t);
+         launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, false, 32, 1, 8>(
+             mmaGrid512_8w, mmaSmem512_8w, stream,
              query, key, value,
              currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
              attnBias, output,
