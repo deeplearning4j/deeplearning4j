@@ -637,8 +637,31 @@ class SnapshotCarryForwardTests(unittest.TestCase):
             _, patches = self.remote("tokenizers-native", published, corrupt="macosx-arm64")
             with patches[0], patches[1], self.assertRaisesRegex(ValueError, "does not match its published SHA-1"):
                 repository.carry_forward_snapshot_attachments(
-                    root, self.VERSION, self.URL, ["tokenizers-native"], root / "carried"
+                    root, self.VERSION, self.URL, ["tokenizers-native"], root / "carried", retry_delay=0.0
                 )
+
+    def test_transient_checksum_mismatch_recovers_on_retry(self):
+        published = [("macosx-arm64", "jar", "1.0.0-20261211.131735-194")]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(root, "tokenizers-native", ["linux-arm64"])
+            _, patches = self.remote("tokenizers-native", published)
+            real_download = patches[1].kwargs["side_effect"]
+            calls = []
+
+            def flaky_download(url: str, destination: Path) -> str:
+                calls.append(url)
+                if len(calls) == 1:
+                    destination.write_bytes(b"truncated")
+                    return "0" * 40
+                return real_download(url, destination)
+
+            with patches[0], mock.patch.object(repository, "download_remote", side_effect=flaky_download):
+                carried = repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, ["tokenizers-native"], root / "carried", retry_delay=0.0
+                )
+            self.assertEqual(2, len(calls))
+            self.assertEqual(["macosx-arm64"], [c for _, c, _ in carried["tokenizers-native"]])
 
     def test_listed_file_without_a_checksum_stops_the_publication(self):
         published = [("macosx-arm64", "jar", "1.0.0-20261211.131735-194")]

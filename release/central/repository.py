@@ -1120,6 +1120,9 @@ def carry_forward_snapshot_attachments(
     url: str,
     artifact_ids: Iterable[str],
     destination: Path,
+    *,
+    attempts: int = 3,
+    retry_delay: float = 2.0,
 ) -> dict[str, list[tuple[Path, str, str]]]:
     """Fetch the published files of each named component that this repository does not hold.
 
@@ -1170,10 +1173,24 @@ def carry_forward_snapshot_attachments(
             expected = read_remote(f"{remote_dir}/{remote_name}.sha1")
             if expected is None:
                 raise ValueError(f"the snapshot index lists {remote_name} but the repository has no checksum for it")
+            expected_sha1 = expected.decode("ascii").split()[0].lower()
             target = destination / artifact_id / local_name
             target.parent.mkdir(parents=True, exist_ok=True)
-            actual = download_remote(f"{remote_dir}/{remote_name}", target)
-            if actual != expected.decode("ascii").split()[0].lower():
+            actual = ""
+            for attempt in range(1, max(1, attempts) + 1):
+                try:
+                    actual = download_remote(f"{remote_dir}/{remote_name}", target)
+                except (urllib.error.URLError, TimeoutError, OSError):
+                    if attempt >= attempts:
+                        raise
+                    if retry_delay > 0:
+                        time.sleep(retry_delay * attempt)
+                    continue
+                if actual == expected_sha1:
+                    break
+                if attempt < attempts and retry_delay > 0:
+                    time.sleep(retry_delay * attempt)
+            if actual != expected_sha1:
                 raise ValueError(f"carried snapshot file {remote_name} does not match its published SHA-1")
             files.append((target, classifier, extension))
         if files:
