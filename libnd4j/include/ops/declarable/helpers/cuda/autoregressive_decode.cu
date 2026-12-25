@@ -507,6 +507,8 @@ static SD_KERNEL __launch_bounds__(256, 4) void gdnApplyRank1CommitBatchKernel(
     extern __shared__ float r1Smem[];
     float* sExpG = r1Smem;
     float* sK = r1Smem + kGdnRank1MaxSteps;
+    const int sKAligned = (numSteps * Dk + 3) & ~3;
+    float* sBd = sK + sKAligned;
 
     for (int t = 0; t < numSteps; ++t) {
         const float* rec = logPtr + (static_cast<LongType>(t) * batch.H + h) * recordFloats;
@@ -516,20 +518,58 @@ static SD_KERNEL __launch_bounds__(256, 4) void gdnApplyRank1CommitBatchKernel(
         for (int dk = static_cast<int>(threadIdx.x); dk < Dk; dk += static_cast<int>(blockDim.x)) {
             sK[t * Dk + dk] = rec[1 + dk];
         }
+        for (int dv = static_cast<int>(threadIdx.x); dv < Dv; dv += static_cast<int>(blockDim.x)) {
+            sBd[t * Dv + dv] = rec[1 + Dk + dv];
+        }
     }
     __syncthreads();
 
-    for (int dv = static_cast<int>(threadIdx.x); dv < Dv; dv += static_cast<int>(blockDim.x)) {
-        float sbd[kGdnRank1MaxSteps];
-        #pragma unroll
-        for (int t = 0; t < kGdnRank1MaxSteps; ++t) {
-            if (t < numSteps) {
-                const float* rec = logPtr + (static_cast<LongType>(t) * batch.H + h) * recordFloats;
-                sbd[t] = rec[1 + Dk + dv];
-            } else {
-                sbd[t] = 0.0f;
+    const int dvVecs = Dv >> 2;
+    if (((Dv & 3) == 0) && (dvVecs <= 32) && ((blockDim.x & 31u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(headState) & 15u) == 0u)) {
+        const int warpId = static_cast<int>(threadIdx.x) >> 5;
+        const int numWarps = static_cast<int>(blockDim.x) >> 5;
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        if (lane < dvVecs) {
+            const int dv = lane << 2;
+            auto applySteps4 = [&](float4& v, int r) {
+                for (int t = 0; t < numSteps; ++t) {
+                    const float eg = sExpG[t];
+                    const float kt = sK[t * Dk + r];
+                    const float4 bd = *reinterpret_cast<const float4*>(sBd + t * Dv + dv);
+                    v.x = reproducible::add<float>(reproducible::multiply<float>(eg, v.x),
+                                                   reproducible::multiply<float>(bd.x, kt));
+                    v.y = reproducible::add<float>(reproducible::multiply<float>(eg, v.y),
+                                                   reproducible::multiply<float>(bd.y, kt));
+                    v.z = reproducible::add<float>(reproducible::multiply<float>(eg, v.z),
+                                                   reproducible::multiply<float>(bd.z, kt));
+                    v.w = reproducible::add<float>(reproducible::multiply<float>(eg, v.w),
+                                                   reproducible::multiply<float>(bd.w, kt));
+                }
+            };
+            int row = warpId;
+            for (; row + numWarps < Dk; row += 2 * numWarps) {
+                const int row1 = row + numWarps;
+                float4* p0 = reinterpret_cast<float4*>(headState + static_cast<LongType>(row) * Dv + dv);
+                float4* p1 = reinterpret_cast<float4*>(headState + static_cast<LongType>(row1) * Dv + dv);
+                float4 s0 = *p0;
+                float4 s1 = *p1;
+                applySteps4(s0, row);
+                applySteps4(s1, row1);
+                *p0 = s0;
+                *p1 = s1;
+            }
+            for (; row < Dk; row += numWarps) {
+                float4* p0 = reinterpret_cast<float4*>(headState + static_cast<LongType>(row) * Dv + dv);
+                float4 s0 = *p0;
+                applySteps4(s0, row);
+                *p0 = s0;
             }
         }
+        return;
+    }
+
+    for (int dv = static_cast<int>(threadIdx.x); dv < Dv; dv += static_cast<int>(blockDim.x)) {
         int row = 0;
         for (; row + 3 < Dk; row += 4) {
             float s0 = headState[(row + 0) * Dv + dv];
@@ -538,7 +578,7 @@ static SD_KERNEL __launch_bounds__(256, 4) void gdnApplyRank1CommitBatchKernel(
             float s3 = headState[(row + 3) * Dv + dv];
             for (int t = 0; t < numSteps; ++t) {
                 const float eg = sExpG[t];
-                const float bd = sbd[t];
+                const float bd = sBd[t * Dv + dv];
                 const float* kt = sK + t * Dk + row;
                 s0 = reproducible::add<float>(reproducible::multiply<float>(eg, s0),
                                               reproducible::multiply<float>(bd, kt[0]));
@@ -558,7 +598,7 @@ static SD_KERNEL __launch_bounds__(256, 4) void gdnApplyRank1CommitBatchKernel(
             float s0 = headState[row * Dv + dv];
             for (int t = 0; t < numSteps; ++t) {
                 s0 = reproducible::add<float>(reproducible::multiply<float>(sExpG[t], s0),
-                                              reproducible::multiply<float>(sbd[t], sK[t * Dk + row]));
+                                              reproducible::multiply<float>(sBd[t * Dv + dv], sK[t * Dk + row]));
             }
             headState[row * Dv + dv] = s0;
         }
@@ -5869,9 +5909,13 @@ void autoregressiveDecode(
                 batch.rank1Log[i] = static_cast<const float*>(prefixSelectCache.gdnSrc[i]->specialBuffer());
                 batch.stateIn[i] = static_cast<float*>(prefixSelectCache.gdnDst[i]->specialBuffer());
             }
-            const unsigned int blockThreads = std::min<unsigned int>(
-                256u, static_cast<unsigned int>(((batch.Dv + 31) / 32) * 32));
-            const size_t smemBytes = static_cast<size_t>(kGdnRank1MaxSteps + numSteps * batch.Dk) * sizeof(float);
+            const bool useVec4WarpPath = ((batch.Dv & 3) == 0) && ((batch.Dv >> 2) <= 32);
+            const unsigned int blockThreads = useVec4WarpPath
+                ? 256u
+                : std::min<unsigned int>(256u, static_cast<unsigned int>(((batch.Dv + 31) / 32) * 32));
+            const int sKAligned = (numSteps * batch.Dk + 3) & ~3;
+            const size_t smemBytes = static_cast<size_t>(
+                kGdnRank1MaxSteps + sKAligned + numSteps * batch.Dv) * sizeof(float);
             gdnApplyRank1CommitBatchKernel<<<dim3(static_cast<unsigned int>(batch.H),
                                                   static_cast<unsigned int>(batch.count)),
                                              blockThreads, smemBytes, *stream>>>(batch);

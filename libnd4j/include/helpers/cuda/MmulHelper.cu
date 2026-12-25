@@ -614,7 +614,7 @@ static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x,
   auto* c = static_cast<Z*>(z->specialBuffer());
   const LongType nTiles = (layout.n - 1) / serialTile2DN + 1;
   const LongType tiles64 = nTiles * ((layout.m - 1) / serialTile2DM + 1);
-  if (layout.n <= serialTile2DN && layout.m >= 64 && tiles64 < 48) {
+  if (layout.n <= 2 * serialTile2DN && layout.m >= 64 && tiles64 < 96) {
     const LongType narrowNTiles = (layout.n - 1) / 16 + 1;
     const LongType narrowTiles = narrowNTiles * ((layout.m - 1) / 16 + 1);
     const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, narrowTiles));
