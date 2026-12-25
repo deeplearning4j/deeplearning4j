@@ -66,6 +66,7 @@ struct JitEngineLayout {
 constexpr JitEngineLayout kJitEngineLayouts[] = {
     {"nvrtc", ".cubin"},
     {"nvrtc-ptx-libm", ".ptx"},
+    {"ptx", ".cubin"},
     {"triton-cpu", ".o"},
     {"mlir-cpu", ".o"},
 };

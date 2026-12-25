@@ -129,6 +129,8 @@ class PtxGraphBackend : public GraphBackend {
  private:
   JitKernelCache cache_;
   std::mutex cacheMtx_;
+  std::unordered_map<std::string, std::vector<char>> cubinCache_;
+  std::mutex cubinCacheMtx_;
   std::vector<CompilationAuditEntry> lastCompilationAudit_;
 };
 

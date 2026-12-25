@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace sd {
 namespace graph {
@@ -57,6 +58,18 @@ namespace GpuKernelLauncher {
    */
   void* loadPtxModule(const char* image, size_t imageSize, std::string* failure = nullptr,
                       bool generateLineInfo = false);
+
+  /** Query cuDriverGetVersion() (0 on failure). */
+  int cudaDriverVersion();
+
+  /**
+   * Compile PTX text to a target-native CUBIN via the CUDA driver linker
+   * (cuLinkCreate + cuLinkAddData(CU_JIT_INPUT_PTX) + cuLinkComplete) so
+   * PtxGraphBackend can reuse compiled SASS across repeated layers and
+   * processes via in-memory and JitArtifactDiskCache tiers.
+   */
+  bool compilePtxToCubin(const char* ptx, size_t ptxSize, std::vector<char>& cubin,
+                         std::string* failure = nullptr, bool generateLineInfo = false);
 
   /**
    * Get a kernel function handle from a loaded module.
@@ -106,6 +119,13 @@ namespace GpuKernelLauncher {
   inline void* loadPtxModule(const char*, size_t, std::string* failure = nullptr, bool = false) {
     if (failure != nullptr) *failure = "CUDA module loading requires a CUDA build";
     return nullptr;
+  }
+  inline int cudaDriverVersion() { return 0; }
+  inline bool compilePtxToCubin(const char*, size_t, std::vector<char>& cubin, std::string* failure = nullptr,
+                                bool = false) {
+    cubin.clear();
+    if (failure != nullptr) *failure = "CUDA PTX linking requires a CUDA build";
+    return false;
   }
   inline void* getKernelFunc(void*, const char*, std::string* failure = nullptr) {
     if (failure != nullptr) *failure = "CUDA module loading requires a CUDA build";

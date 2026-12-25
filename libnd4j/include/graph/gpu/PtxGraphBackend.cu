@@ -21,6 +21,7 @@
 #include <execution/LaunchContext.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/gpu/GpuKernelLauncher.h>
+#include <graph/gpu/JitArtifactDiskCache.h>
 #include <graph/gpu/PtxKernelExprLane.h>
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/dispatch/DynamicOutputExtents.h>
@@ -342,8 +343,77 @@ bool PtxGraphBackend::compileSegment(const GraphBackendRequest& request, GraphSe
   } moduleCleanup{compiled};
   reason = jitBindRuntimeState(compiled, members, start, compileDevice, &module.dispatchKernel);
   if (!reason.empty()) return failCompilation(reason);
+
+  // Content-addressed CUBIN caching (in-memory across repeated layers + persistent
+  // JitArtifactDiskCache across processes): compiling PTX -> CUBIN once via the CUDA
+  // driver linker eliminates 24-36 repeated ptxas JIT compiles on every cold model load.
+  JitArtifactRequest artifactRequest;
+  artifactRequest.engine = "ptx";
+  artifactRequest.compilerVersion = "cuda-driver-" + std::to_string(GpuKernelLauncher::cudaDriverVersion());
+  artifactRequest.targetArch = "sm_" + std::to_string(module.smVersion);
+  artifactRequest.options = {module.isa};
+  artifactRequest.source = &ptxSrc;
+  const std::string cubinKey = JitArtifactDiskCache::identity(artifactRequest);
+
+  std::vector<char> cubin;
+  bool cubinFromCache = false;
+  {
+    std::lock_guard<std::mutex> cubinLock(cubinCacheMtx_);
+    auto it = cubinCache_.find(cubinKey);
+    if (it != cubinCache_.end() && !it->second.empty()) {
+      cubin = it->second;
+      cubinFromCache = true;
+    }
+  }
+  if (cubinFromCache) {
+    kernelspec::witnessContentAddressedLookup(kernelspec::kEnginePtx, true, kernelspec::ArtifactCacheTier::MEMORY,
+                                              cubinKey);
+  } else if (JitArtifactDiskCache::load(artifactRequest, cubin) && !cubin.empty()) {
+    cubinFromCache = true;
+    std::lock_guard<std::mutex> cubinLock(cubinCacheMtx_);
+    cubinCache_[cubinKey] = cubin;
+  }
+
+  auto compileAndStoreCubin = [&](std::string& linkFailure) -> bool {
+    cubin.clear();
+    if (!GpuKernelLauncher::compilePtxToCubin(ptxSrc.c_str(), ptxSrc.size(), cubin, &linkFailure) || cubin.empty()) {
+      return false;
+    }
+    JitArtifactDiskCache::store(artifactRequest, cubin);
+    std::lock_guard<std::mutex> cubinLock(cubinCacheMtx_);
+    cubinCache_[cubinKey] = cubin;
+    return true;
+  };
+
+  std::string linkFailure;
+  if (!cubinFromCache) {
+    compileAndStoreCubin(linkFailure);
+  }
+
   std::string loadFailure;
-  compiled.gpuModule = GpuKernelLauncher::loadPtxModule(ptxSrc.c_str(), ptxSrc.size(), &loadFailure);
+  if (!cubin.empty()) {
+    compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size(), &loadFailure);
+    if (!compiled.gpuModule && cubinFromCache) {
+      DSP_DIAG(COMPILE,
+               "PtxGraphBackend: driver rejected cached %s CUBIN for [%d-%d] (%s); evicting and recompiling",
+               artifactRequest.targetArch.c_str(), start, end, loadFailure.c_str());
+      {
+        std::lock_guard<std::mutex> cubinLock(cubinCacheMtx_);
+        cubinCache_.erase(cubinKey);
+      }
+      JitArtifactDiskCache::evict(artifactRequest);
+      linkFailure.clear();
+      if (compileAndStoreCubin(linkFailure)) {
+        loadFailure.clear();
+        compiled.gpuModule = GpuKernelLauncher::loadPtxModule(cubin.data(), cubin.size(), &loadFailure);
+      }
+    }
+  }
+  if (!compiled.gpuModule) {
+    // Seamless fallback (e.g. ZLUDA or driver without cuLink support): load PTX text directly.
+    loadFailure.clear();
+    compiled.gpuModule = GpuKernelLauncher::loadPtxModule(ptxSrc.c_str(), ptxSrc.size(), &loadFailure);
+  }
   if (!compiled.gpuModule) return failCompilation("PTX module load failed: " + loadFailure);
 
   std::vector<JitStageKernel> stageKernels;
@@ -501,6 +571,8 @@ void PtxGraphBackend::recordSegmentReplay(GraphSegment& seg, void* stream) {
 
 void PtxGraphBackend::invalidateCache() {
   jitInvalidateCache(cache_, cacheMtx_, lastCompilationAudit_);
+  std::lock_guard<std::mutex> cubinLock(cubinCacheMtx_);
+  cubinCache_.clear();
 }
 
 void PtxGraphBackend::invalidateCacheForSegments(

@@ -190,6 +190,124 @@ void* loadPtxModule(const char* image, size_t imageSize, std::string* failure, b
   return static_cast<void*>(module);
 }
 
+int cudaDriverVersion() {
+  int version = 0;
+  if (cuDriverGetVersion(&version) != CUDA_SUCCESS) return 0;
+  return version;
+}
+
+bool compilePtxToCubin(const char* ptx, size_t ptxSize, std::vector<char>& cubin, std::string* failure,
+                       bool generateLineInfo) {
+  cubin.clear();
+  if (!ptx || ptxSize == 0) {
+    if (failure != nullptr) *failure = "empty PTX image";
+    return false;
+  }
+
+  int currentDev = -1;
+  const cudaError_t getDeviceErr = cudaGetDevice(&currentDev);
+  if (getDeviceErr != cudaSuccess) {
+    DebugHelper::clearExpectedCudaErrorNoexcept(getDeviceErr, "GpuKernelLauncher.cu: compilePtxToCubin cudaGetDevice");
+    if (failure != nullptr) {
+      *failure = std::string("cudaGetDevice failed before cuLinkCreate: ") + cudaGetErrorString(getDeviceErr);
+    }
+    return false;
+  }
+
+  CUdevice cuDev = 0;
+  bool didPush = false;
+  if (cuDeviceGet(&cuDev, currentDev) == CUDA_SUCCESS) {
+    CUcontext existingCtx = nullptr;
+    cuCtxGetCurrent(&existingCtx);
+    if (!existingCtx) {
+      CUcontext primaryCtx = nullptr;
+      if (cuDevicePrimaryCtxRetain(&primaryCtx, cuDev) == CUDA_SUCCESS && primaryCtx) {
+        if (cuCtxPushCurrent(primaryCtx) == CUDA_SUCCESS) {
+          didPush = true;
+        } else {
+          cuDevicePrimaryCtxRelease(cuDev);
+        }
+      }
+    }
+  }
+  struct CtxPopGuard {
+    bool active;
+    CUdevice dev;
+    ~CtxPopGuard() {
+      if (active) {
+        CUcontext popped = nullptr;
+        cuCtxPopCurrent(&popped);
+        cuDevicePrimaryCtxRelease(dev);
+      }
+    }
+  } ctxGuard{didPush, cuDev};
+
+  char jitErr[8192];
+  char jitInfo[8192];
+  std::memset(jitErr, 0, sizeof(jitErr));
+  std::memset(jitInfo, 0, sizeof(jitInfo));
+
+  CUjit_option options[] = {
+      CU_JIT_ERROR_LOG_BUFFER,
+      CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+      CU_JIT_INFO_LOG_BUFFER,
+      CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES,
+      CU_JIT_GENERATE_LINE_INFO
+  };
+  void* optionValues[] = {
+      jitErr,
+      reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(jitErr))),
+      jitInfo,
+      reinterpret_cast<void*>(static_cast<uintptr_t>(sizeof(jitInfo))),
+      reinterpret_cast<void*>(static_cast<uintptr_t>(generateLineInfo ? 1 : 0))
+  };
+
+  CUlinkState linkState = nullptr;
+  CUresult res = cuLinkCreate(static_cast<unsigned int>(sizeof(options) / sizeof(options[0])),
+                              options, optionValues, &linkState);
+  if (res != CUDA_SUCCESS || linkState == nullptr) {
+    if (failure != nullptr) {
+      *failure = std::string("cuLinkCreate failed: ") + driverErrorString(static_cast<int>(res)) +
+                 "; JIT error log: " + (jitErr[0] ? jitErr : "<empty>");
+    }
+    return false;
+  }
+  struct LinkDestroyGuard {
+    CUlinkState state;
+    ~LinkDestroyGuard() {
+      if (state != nullptr) cuLinkDestroy(state);
+    }
+  } linkGuard{linkState};
+
+  // Copy into a NUL-terminated buffer without reading past ptx + ptxSize.
+  std::string ptxBuf(ptx, ptxSize);
+  res = cuLinkAddData(linkState, CU_JIT_INPUT_PTX, const_cast<char*>(ptxBuf.c_str()), ptxBuf.size() + 1,
+                      "ptx_module.ptx", 0, nullptr, nullptr);
+  if (res != CUDA_SUCCESS) {
+    if (failure != nullptr) {
+      *failure = std::string("cuLinkAddData(PTX) failed: ") + driverErrorString(static_cast<int>(res)) +
+                 "; JIT error log: " + (jitErr[0] ? jitErr : "<empty>") +
+                 ptxErrorLines(ptx, ptxSize, jitErr);
+    }
+    return false;
+  }
+
+  void* cubinOut = nullptr;
+  size_t cubinSize = 0;
+  res = cuLinkComplete(linkState, &cubinOut, &cubinSize);
+  if (res != CUDA_SUCCESS || cubinOut == nullptr || cubinSize == 0) {
+    if (failure != nullptr) {
+      *failure = std::string("cuLinkComplete failed: ") + driverErrorString(static_cast<int>(res)) +
+                 "; JIT error log: " + (jitErr[0] ? jitErr : "<empty>");
+    }
+    return false;
+  }
+
+  const auto* bytes = static_cast<const char*>(cubinOut);
+  cubin.assign(bytes, bytes + cubinSize);
+  return true;
+}
+
 void* getKernelFunc(void* module, const char* kernelName, std::string* failure) {
   if (!module || !kernelName) {
     if (failure != nullptr) *failure = "null module or kernel name";
