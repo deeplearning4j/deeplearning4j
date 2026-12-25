@@ -237,4 +237,28 @@ class GenerationRuntimeBudgetTest {
         assertTrue(tightEnv.getMaxKvCacheLength() >= 16384,
                 "Should still preserve multi-10k context window, got " + tightEnv.getSummary());
     }
+
+    @Test
+    void quantizedKvStrategyEnablesChunkedPrefillAndPreservesFullContextWindow() {
+        // EXAONE-3.5-7.8B class model (32 layers, 8 kv heads, 128 headDim, 5.4 GB BF16, 32K ctx)
+        GenerationPipeline.ModelMetadata exaone = modelMeta(32768, 32, 32, 4096, 8, 128, 5L * GIB);
+
+        GenerationRuntimeBudget.RuntimeEnvelope staticEnv = GenerationRuntimeBudget.plan(
+                exaone, KvCacheStrategy.STATIC, 0, 3, 24L * GIB, true, 0, 0, 0, true);
+        // kvQuantFormat=2 -> FP8_E4M3
+        GenerationRuntimeBudget.RuntimeEnvelope fp8Env = GenerationRuntimeBudget.plan(
+                exaone, KvCacheStrategy.QUANTIZED, 2, 3, 24L * GIB, true, 0, 0, 0, true);
+
+        assertEquals(2048, fp8Env.getPrefillChunkSize(),
+                "QUANTIZED KV must enable 2048-token chunked prefill just like STATIC: " + fp8Env.getSummary());
+        assertTrue(fp8Env.getMaxKvCacheLength() >= staticEnv.getMaxKvCacheLength(),
+                "QUANTIZED FP8 KV uses half the KV bytes of STATIC and must not shrink maxKvCacheLength: "
+                        + fp8Env.getSummary() + " vs " + staticEnv.getSummary());
+        assertTrue(fp8Env.getMaxPrefillLength() >= staticEnv.getMaxPrefillLength(),
+                "QUANTIZED FP8 KV must not shrink maxPrefillLength: "
+                        + fp8Env.getSummary() + " vs " + staticEnv.getSummary());
+        assertTrue(fp8Env.getEstimatedKvBytes() < staticEnv.getEstimatedKvBytes(),
+                "QUANTIZED FP8 KV estimate must be strictly smaller than STATIC: "
+                        + fp8Env.getSummary() + " vs " + staticEnv.getSummary());
+    }
 }

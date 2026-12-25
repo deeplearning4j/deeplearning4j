@@ -402,7 +402,7 @@ public final class GenerationRuntimeBudget {
         long chosenActBytes = 0L;
 
         int[] candidates = candidateBucketsForCap(upperCap);
-        if (reqChunk == 0 && strategy == KvCacheStrategy.STATIC) {
+        if (reqChunk == 0 && supportsChunkedPrefill(strategy)) {
             // Prefer the largest prefill chunk that still admits a full multi-10k KV window;
             // on deep / wide-head models (e.g. 60-layer 31B with headDim=512), automatically step
             // prefillChunkSize down (2048 -> 1024 -> 512 -> 256) so per-layer DSP prefill slot
@@ -460,7 +460,7 @@ public final class GenerationRuntimeBudget {
             }
             chosenPrefill = Math.max(Math.min(512, chosenKv - 1), chosenKv - decodeHeadroomFor(chosenKv));
             chosenChunk = resolveAutoOrRequestedChunk(
-                    reqChunk > 0 ? reqChunk : (strategy == KvCacheStrategy.STATIC && chosenPrefill > TINY_CHUNK_SIZE ? TINY_CHUNK_SIZE : 0),
+                    reqChunk > 0 ? reqChunk : (supportsChunkedPrefill(strategy) && chosenPrefill > TINY_CHUNK_SIZE ? TINY_CHUNK_SIZE : 0),
                     chosenPrefill, chosenKv, strategy);
             int stepLen = chosenChunk > 0 ? chosenChunk : chosenPrefill;
             chosenKvBytes = safeMul(kvBytesPerToken, chosenKv);
@@ -754,12 +754,16 @@ public final class GenerationRuntimeBudget {
         return Math.max(MIN_DECODE_HEADROOM, Math.min(MAX_DECODE_HEADROOM, quarter));
     }
 
+    private static boolean supportsChunkedPrefill(KvCacheStrategy strategy) {
+        return strategy == KvCacheStrategy.STATIC || strategy == KvCacheStrategy.QUANTIZED;
+    }
+
     private static int resolveAutoOrRequestedChunk(
             int requestedChunk, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
         if (requestedChunk > 0) {
             return clampChunkSize(requestedChunk, maxPrefill, maxKv, strategy);
         }
-        if (strategy != KvCacheStrategy.STATIC) {
+        if (!supportsChunkedPrefill(strategy)) {
             return 0;
         }
         if (maxKv >= 8192 && maxPrefill > LARGE_CHUNK_SIZE) {
@@ -773,7 +777,7 @@ public final class GenerationRuntimeBudget {
 
     private static int resolveAutoChunkWithCap(
             int chunkCap, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
-        if (strategy != KvCacheStrategy.STATIC) {
+        if (!supportsChunkedPrefill(strategy)) {
             return 0;
         }
         int defaultChunk = resolveAutoOrRequestedChunk(0, maxPrefill, maxKv, strategy);
@@ -784,7 +788,7 @@ public final class GenerationRuntimeBudget {
     }
 
     private static int clampChunkSize(int chunk, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
-        if (chunk <= 0 || strategy != KvCacheStrategy.STATIC) {
+        if (chunk <= 0 || !supportsChunkedPrefill(strategy)) {
             return 0;
         }
         int upper = maxPrefill > 0 ? maxPrefill : (maxKv > 1 ? maxKv - 1 : chunk);

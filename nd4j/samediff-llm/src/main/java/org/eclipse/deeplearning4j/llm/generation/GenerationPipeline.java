@@ -3006,7 +3006,7 @@ public class GenerationPipeline implements AutoCloseable {
         int configuredChunkSize = config.getPrefillChunkSize();
         boolean chunkedPrefill = fixedBuffers
                 && configuredChunkSize > 0
-                && canUseChunkedPrefill(config, decoder, kvInputNames, useNativeDraft, useNativeMtp)
+                && canUseChunkedPrefill(config, decoder, kvInputNames, cachePosName, useNativeDraft, useNativeMtp)
                 && configuredChunkSize < maxKvLen
                 && (((long) Math.max(0, actualPrefillLen - 1) / configuredChunkSize) * configuredChunkSize
                         + configuredChunkSize <= maxKvLen);
@@ -8769,13 +8769,29 @@ public class GenerationPipeline implements AutoCloseable {
             ModelIOConfig.KVCacheNames kvInputNames,
             boolean useNativeDraft,
             boolean useNativeMtp) {
+        return canUseChunkedPrefill(config, decoder, kvInputNames, null, useNativeDraft, useNativeMtp);
+    }
+
+    static boolean canUseChunkedPrefill(
+            GenerationPipelineConfig config,
+            SameDiff decoder,
+            ModelIOConfig.KVCacheNames kvInputNames,
+            String cachePosName,
+            boolean useNativeDraft,
+            boolean useNativeMtp) {
         if (config == null || decoder == null || kvInputNames == null) {
             return false;
         }
+        boolean quantizedChunked = config.getKvCacheStrategy() == KvCacheStrategy.QUANTIZED
+                && config.getKvQuantFormat() > 0;
         if (config.getPrefillChunkSize() <= 0
-                || config.getKvCacheStrategy() != KvCacheStrategy.STATIC
+                || (config.getKvCacheStrategy() != KvCacheStrategy.STATIC && !quantizedChunked)
                 || config.isRotatingKvEnabled()
                 || useNativeDraft) {
+            return false;
+        }
+        if (quantizedChunked
+                && !canSkipChunkedKvReadback(decoder, kvInputNames, cachePosName)) {
             return false;
         }
         if (kvInputNames.keyNames == null || kvInputNames.keyNames.isEmpty()
@@ -8813,7 +8829,7 @@ public class GenerationPipeline implements AutoCloseable {
             boolean useNativeDraft = usesNativeDraft(policy);
             boolean useNativeMtp = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
                     && drafter != SpeculativeDrafter.DRAFT && hasBundledMtpGraph();
-            if (canUseChunkedPrefill(config, decoder, kvInputNames, useNativeDraft, useNativeMtp)
+            if (canUseChunkedPrefill(config, decoder, kvInputNames, ioConfig.getCachePositionName(), useNativeDraft, useNativeMtp)
                     && chunkSize < expectedMaxKvLen
                     && (((long) Math.max(0, actualPrefillLen - 1) / chunkSize) * chunkSize + chunkSize
                             <= expectedMaxKvLen)) {
