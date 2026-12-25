@@ -904,14 +904,54 @@ SD_KERNEL void kvInPlaceWriteBSHDKernel(const X* __restrict__ newKv,
     LongType b = slice / seqKV;
     LongType dstSeq = cachePos + s;
 
-    LongType innerSize = outerDim * innerDim;
+    const LongType innerSize = outerDim * innerDim;
+    const LongType srcBase = b * srcStride0 + s * srcStride1;
+    const LongType dstBase = b * dstStride0 + dstSeq * dstStride1;
+    if constexpr (std::is_same<X, Y>::value) {
+        if (srcStride3 == 1 && dstStride3 == 1) {
+            if (srcStride2 == innerDim && dstStride2 == innerDim) {
+                const X* __restrict__ srcPtr = newKv + srcBase;
+                X* __restrict__ dstPtr = cache + dstBase;
+                const size_t totalBytes = static_cast<size_t>(innerSize) * sizeof(X);
+                if (totalBytes >= 16u &&
+                    ((reinterpret_cast<uintptr_t>(srcPtr) | reinterpret_cast<uintptr_t>(dstPtr)) & 15u) == 0u) {
+                    const LongType vecCount = static_cast<LongType>(totalBytes >> 4);
+                    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(srcPtr);
+                    uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dstPtr);
+                    const LongType bd = static_cast<LongType>(blockDim.x);
+                    LongType i = static_cast<LongType>(threadIdx.x);
+                    for (; i + bd < vecCount; i += (bd << 1)) {
+                        const uint4 v0 = __ldg(src4 + i);
+                        const uint4 v1 = __ldg(src4 + i + bd);
+                        dst4[i] = v0;
+                        dst4[i + bd] = v1;
+                    }
+                    if (i < vecCount) {
+                        dst4[i] = __ldg(src4 + i);
+                    }
+                    const LongType doneElems = (vecCount << 4) / static_cast<LongType>(sizeof(X));
+                    for (LongType j = doneElems + threadIdx.x; j < innerSize; j += blockDim.x) {
+                        dstPtr[j] = srcPtr[j];
+                    }
+                    return;
+                }
+                for (LongType i = threadIdx.x; i < innerSize; i += blockDim.x) {
+                    dstPtr[i] = srcPtr[i];
+                }
+                return;
+            }
+            for (LongType outer = 0; outer < outerDim; ++outer) {
+                kvCopySlice<X>(newKv + srcBase + outer * srcStride2,
+                               cache + dstBase + outer * dstStride2, innerDim);
+            }
+            return;
+        }
+    }
     for (LongType i = threadIdx.x; i < innerSize; i += blockDim.x) {
         LongType outer = i / innerDim;
         LongType inner = i - outer * innerDim;
-        LongType srcOffset = b * srcStride0 + s * srcStride1
-                            + outer * srcStride2 + inner * srcStride3;
-        LongType dstOffset = b * dstStride0 + dstSeq * dstStride1
-                            + outer * dstStride2 + inner * dstStride3;
+        LongType srcOffset = srcBase + outer * srcStride2 + inner * srcStride3;
+        LongType dstOffset = dstBase + outer * dstStride2 + inner * dstStride3;
         cache[dstOffset] = static_cast<Y>(newKv[srcOffset]);
     }
 }
@@ -1227,6 +1267,46 @@ SD_KERNEL void kvInPlaceWriteBSHDPairKernel(const X* __restrict__ newK,
     const LongType innerSize = outerDim * innerDim;
     const LongType srcBase = b * s0 + s * s1;
     const LongType dstBase = b * d0 + dstSeq * d1;
+    if constexpr (std::is_same<X, Y>::value) {
+        if (s3 == 1 && d3 == 1) {
+            if (s2 == innerDim && d2 == innerDim) {
+                const X* __restrict__ srcPtr = src + srcBase;
+                X* __restrict__ dstPtr = dst + dstBase;
+                const size_t totalBytes = static_cast<size_t>(innerSize) * sizeof(X);
+                if (totalBytes >= 16u &&
+                    ((reinterpret_cast<uintptr_t>(srcPtr) | reinterpret_cast<uintptr_t>(dstPtr)) & 15u) == 0u) {
+                    const LongType vecCount = static_cast<LongType>(totalBytes >> 4);
+                    const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(srcPtr);
+                    uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dstPtr);
+                    const LongType bd = static_cast<LongType>(blockDim.x);
+                    LongType i = static_cast<LongType>(threadIdx.x);
+                    for (; i + bd < vecCount; i += (bd << 1)) {
+                        const uint4 v0 = __ldg(src4 + i);
+                        const uint4 v1 = __ldg(src4 + i + bd);
+                        dst4[i] = v0;
+                        dst4[i + bd] = v1;
+                    }
+                    if (i < vecCount) {
+                        dst4[i] = __ldg(src4 + i);
+                    }
+                    const LongType doneElems = (vecCount << 4) / static_cast<LongType>(sizeof(X));
+                    for (LongType j = doneElems + threadIdx.x; j < innerSize; j += blockDim.x) {
+                        dstPtr[j] = srcPtr[j];
+                    }
+                    return;
+                }
+                for (LongType i = threadIdx.x; i < innerSize; i += blockDim.x) {
+                    dstPtr[i] = srcPtr[i];
+                }
+                return;
+            }
+            for (LongType outer = 0; outer < outerDim; ++outer) {
+                kvCopySlice<X>(src + srcBase + outer * s2,
+                               dst + dstBase + outer * d2, innerDim);
+            }
+            return;
+        }
+    }
     for (LongType i = threadIdx.x; i < innerSize; i += blockDim.x) {
         const LongType outer = i / innerDim;
         const LongType inner = i - outer * innerDim;

@@ -8625,6 +8625,7 @@ enum class CpuDirectElemwiseOp : uint8_t {
   SQUARE = 13,
   POW = 14,
   LEAKYRELU = 15,
+  GELU_TANH_MUL = 16,
 };
 
 enum class CpuDirectRhsKind : uint8_t {
@@ -9193,6 +9194,7 @@ TritonIRModule emitCpuDirectElemwiseMlir(const CpuDirectElemwiseSpec& spec,
       case CpuDirectElemwiseOp::SQUARE:
       case CpuDirectElemwiseOp::POW:
       case CpuDirectElemwiseOp::LEAKYRELU:
+      case CpuDirectElemwiseOp::GELU_TANH_MUL:
         break;
     }
     return lhs;
@@ -10298,6 +10300,9 @@ TritonIRModule emitCpuDirectElemwiseChainMlir(const CpuDirectElemwiseChainSpec& 
           res = b.create<mlir::arith::AddFOp>(loc, maxVal, tail);
           break;
         }
+        case CpuDirectElemwiseOp::GELU_TANH_MUL:
+          res = a;
+          break;
       }
       if (st.kernelOutIdx >= 0) {
         const size_t oi = static_cast<size_t>(st.kernelOutIdx);
@@ -10918,6 +10923,29 @@ void emitPtxElemwiseOp(std::ostringstream& os, CpuDirectElemwiseOp op, bool isF6
       emitPtxStorageRoundVal(os, siluRoundType, isF64, t1);
       os << "  mul.rn." << W << " " << dstReg << ", " << t1 << ", " << rhsReg << ";\n";
       break;
+    case CpuDirectElemwiseOp::GELU_TANH_MUL: {
+      // Bit-exact match to KernelSpecRowsMO.cpp geluAndMulProduct(tanhApproximation=true):
+      // inner = kSqrtTwoOverPi * (gate + ((kTanhGeluCubic * gate) * gate) * gate)
+      // gelu = storageRound((0.5 * gate) * (1.0 + tanh(inner)))
+      // out = gelu * up
+      const std::string cHalf = isF64 ? "0d3fe0000000000000" : "0f3f000000";
+      const std::string cCubic = isF64 ? ptxHexF64(sd::math::kernel::kTanhGeluCubic)
+                                       : ptxHexF32(static_cast<float>(sd::math::kernel::kTanhGeluCubic));
+      const std::string cSqrtTwoOverPi = isF64 ? ptxHexF64(sd::math::kernel::kSqrtTwoOverPi)
+                                               : ptxHexF32(static_cast<float>(sd::math::kernel::kSqrtTwoOverPi));
+      os << "  mul.rn." << W << " " << t0 << ", " << cCubic << ", " << lhsReg << ";\n"
+         << "  mul.rn." << W << " " << t0 << ", " << t0 << ", " << lhsReg << ";\n"
+         << "  mul.rn." << W << " " << t0 << ", " << t0 << ", " << lhsReg << ";\n"
+         << "  add.rn." << W << " " << t0 << ", " << lhsReg << ", " << t0 << ";\n"
+         << "  mul.rn." << W << " " << t0 << ", " << cSqrtTwoOverPi << ", " << t0 << ";\n";
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::TANH, isF64, t0, t1);
+      os << "  add.rn." << W << " " << t1 << ", " << cOne << ", " << t1 << ";\n"
+         << "  mul.rn." << W << " " << t0 << ", " << cHalf << ", " << lhsReg << ";\n"
+         << "  mul.rn." << W << " " << t1 << ", " << t0 << ", " << t1 << ";\n";
+      emitPtxStorageRoundVal(os, siluRoundType, isF64, t1);
+      os << "  mul.rn." << W << " " << dstReg << ", " << t1 << ", " << rhsReg << ";\n";
+      break;
+    }
     case CpuDirectElemwiseOp::SOFTPLUS:
       os << "  setp.lt." << W << " %p_c, " << lhsReg << ", " << cZero << ";\n"
          << "  neg." << W << " " << t0 << ", " << lhsReg << ";\n"
@@ -11240,6 +11268,19 @@ bool planCudaDirectElemwiseSingle(const kernelspec::RowDispatch& d,
     op = CpuDirectElemwiseOp::SWISH_MUL;
     isTranscendental = true;
     needsExp = true;
+  } else if (name == "gelu_and_mul") {
+    bool hasTanh = false;
+    bool hasErf = false;
+    if (d.row != nullptr && d.row->hasBody) {
+      for (const auto& node : d.row->body.nodes()) {
+        if (node.op == kernelspec::ExprOp::TANH) hasTanh = true;
+        else if (node.op == kernelspec::ExprOp::ERF) hasErf = true;
+      }
+    }
+    if (!hasTanh || hasErf) return false;
+    op = CpuDirectElemwiseOp::GELU_TANH_MUL;
+    isTranscendental = true;
+    needsTanh = true;
   } else if (name == "sigmoid") {
     op = CpuDirectElemwiseOp::SIGMOID;
     isUnary = true;
@@ -11824,6 +11865,19 @@ bool planCudaDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& mem
       op = CpuDirectElemwiseOp::SWISH_MUL;
       spec.hasTranscendental = true;
       spec.needsExp = true;
+    } else if (name == "gelu_and_mul") {
+      bool hasTanh = false;
+      bool hasErf = false;
+      if (d.row != nullptr && d.row->hasBody) {
+        for (const auto& node : d.row->body.nodes()) {
+          if (node.op == kernelspec::ExprOp::TANH) hasTanh = true;
+          else if (node.op == kernelspec::ExprOp::ERF) hasErf = true;
+        }
+      }
+      if (!hasTanh || hasErf) return false;
+      op = CpuDirectElemwiseOp::GELU_TANH_MUL;
+      spec.hasTranscendental = true;
+      spec.needsTanh = true;
     } else {
       return false;
     }
@@ -11852,7 +11906,7 @@ bool planCudaDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& mem
     if (!isUnary && !resolveOperand(d.map.inputs[1], step.arg1)) return false;
 
     DataType siluRoundType = mOut.type;
-    if (op == CpuDirectElemwiseOp::SWISH_MUL) {
+    if (op == CpuDirectElemwiseOp::SWISH_MUL || op == CpuDirectElemwiseOp::GELU_TANH_MUL) {
       if (step.arg0.kind == CpuDirectChainOperandKind::KERNEL_TENSOR ||
           step.arg0.kind == CpuDirectChainOperandKind::KERNEL_SCALAR) {
         siluRoundType = spec.inputTypes[static_cast<size_t>(step.arg0.index)];
