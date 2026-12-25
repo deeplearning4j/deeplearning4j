@@ -141,6 +141,13 @@ public final class SharedCompilerRuntime {
             configureBuildLinking(properties, manifestPath.getParent(), platform);
         }
 
+        if (manifest.splitRuntimeDirectory != null) {
+            List<String> preloadPaths = properties.get("platform.preloadpath");
+            String splitDir = manifest.splitRuntimeDirectory.toString();
+            preloadPaths.remove(splitDir);
+            preloadPaths.add(0, splitDir);
+        }
+
         List<String> preloads = properties.get("platform.preload");
         int insertionIndex = 0;
         int added = 0;
@@ -404,13 +411,14 @@ public final class SharedCompilerRuntime {
         for (String classifier : classifiers) {
             String resource = resourceRoot + classifier + "/" + MANIFEST_NAME;
             attemptedResources.add(resource);
-            InputStream input = classLoader.getResourceAsStream(resource);
-            if (input == null) {
+            URL manifestUrl = classLoader.getResource(resource);
+            if (manifestUrl == null) {
                 continue;
             }
 
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                    input, StandardCharsets.UTF_8))) {
+            try (InputStream input = manifestUrl.openStream();
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(
+                         input, StandardCharsets.UTF_8))) {
                 RuntimeManifest manifest = readRuntimeManifest(reader, resource);
                 String runtimeResourceRoot = resourceRoot + classifier + "/";
                 for (String runtimeName : manifest.runtimeNames) {
@@ -431,10 +439,33 @@ public final class SharedCompilerRuntime {
                                         + runtimeAlias + " declared by " + resource);
                     }
                 }
+                File cachedManifest = Loader.cacheResource(manifestUrl);
+                if (cachedManifest == null || !cachedManifest.isFile()) {
+                    throw new IllegalStateException(
+                            "Cannot extract compiler runtime manifest " + resource);
+                }
+                Path primaryCacheDirectory = cachedManifest.toPath()
+                        .toAbsolutePath().normalize().getParent();
+                if (materializeSplitRuntimes(
+                        classLoader,
+                        runtimeResourceRoot,
+                        primaryCacheDirectory,
+                        manifest,
+                        resource)) {
+                    manifest.splitRuntimeDirectory = primaryCacheDirectory;
+                }
                 materializeRuntimeAliases(
-                        classLoader, runtimeResourceRoot, manifest, resource);
+                        classLoader,
+                        runtimeResourceRoot,
+                        primaryCacheDirectory,
+                        manifest,
+                        resource);
                 materializeRuntimeResources(
-                        classLoader, runtimeResourceRoot, manifest, resource);
+                        classLoader,
+                        runtimeResourceRoot,
+                        primaryCacheDirectory,
+                        manifest,
+                        resource);
                 return manifest;
             } catch (IOException e) {
                 throw new IllegalStateException(
@@ -660,9 +691,90 @@ public final class SharedCompilerRuntime {
         }
     }
 
+    private static synchronized boolean materializeSplitRuntimes(
+            ClassLoader classLoader,
+            String runtimeResourceRoot,
+            Path primaryCacheDirectory,
+            RuntimeManifest manifest,
+            String source) throws IOException {
+        if (manifest.runtimeNames.isEmpty()) {
+            return false;
+        }
+        boolean anySplit = false;
+        Map<String, Path> splitTargets = new LinkedHashMap<>();
+        for (String runtimeName : manifest.runtimeNames) {
+            URL runtimeResource = classLoader.getResource(
+                    runtimeResourceRoot + runtimeName);
+            File cachedRuntime = runtimeResource == null
+                    ? null : Loader.cacheResource(runtimeResource);
+            if (cachedRuntime == null || !cachedRuntime.isFile()) {
+                throw new IllegalStateException(
+                        "Cannot extract runtime '" + runtimeName
+                                + "' declared by " + source);
+            }
+            Path cachedPath = cachedRuntime.toPath().toAbsolutePath().normalize();
+            if (!primaryCacheDirectory.equals(cachedPath.getParent())) {
+                anySplit = true;
+                splitTargets.put(runtimeName, cachedPath);
+            }
+        }
+        if (!anySplit) {
+            return false;
+        }
+
+        Path lockPath = primaryCacheDirectory.resolve(
+                ".nd4j-shared-runtime-split.lock");
+        try (FileChannel channel = FileChannel.open(
+                lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            for (Map.Entry<String, Path> entry : splitTargets.entrySet()) {
+                String runtimeName = entry.getKey();
+                Path targetPath = entry.getValue();
+                Path coLocated = primaryCacheDirectory.resolve(runtimeName).normalize();
+                if (!primaryCacheDirectory.equals(coLocated.getParent())) {
+                    throw new IllegalStateException(
+                            "Split runtime escapes JavaCPP cache directory: "
+                                    + runtimeName);
+                }
+                if (Files.exists(coLocated, LinkOption.NOFOLLOW_LINKS)
+                        && Files.isSameFile(coLocated, targetPath)) {
+                    continue;
+                }
+                Files.deleteIfExists(coLocated);
+                try {
+                    Files.createSymbolicLink(coLocated, targetPath);
+                } catch (IOException | UnsupportedOperationException
+                         | SecurityException symbolicLinkError) {
+                    Files.deleteIfExists(coLocated);
+                    try {
+                        Files.createLink(coLocated, targetPath);
+                    } catch (FileAlreadyExistsException race) {
+                        if (!Files.isSameFile(coLocated, targetPath)) {
+                            throw race;
+                        }
+                    } catch (IOException | UnsupportedOperationException
+                             | SecurityException hardLinkError) {
+                        Files.copy(
+                                targetPath,
+                                coLocated,
+                                StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+                if (!Files.isRegularFile(coLocated)) {
+                    throw new IllegalStateException(
+                            "Cannot co-locate split runtime '" + runtimeName
+                                    + "' into " + primaryCacheDirectory
+                                    + " declared by " + source);
+                }
+            }
+        }
+        return true;
+    }
+
     private static synchronized void materializeRuntimeResources(
             ClassLoader classLoader,
             String runtimeResourceRoot,
+            Path cacheDirectory,
             RuntimeManifest manifest,
             String source) throws IOException {
         if (manifest.resourceNames.isEmpty()) {
@@ -674,17 +786,6 @@ public final class SharedCompilerRuntime {
                             + " declares resources without a runtime directory");
         }
 
-        String anchorName = manifest.runtimeNames.iterator().next();
-        URL anchorResource = classLoader.getResource(runtimeResourceRoot + anchorName);
-        File cachedAnchor = anchorResource == null
-                ? null : Loader.cacheResource(anchorResource);
-        if (cachedAnchor == null || !cachedAnchor.isFile()) {
-            throw new IllegalStateException(
-                    "Cannot extract runtime anchor '" + anchorName
-                            + "' declared by " + source);
-        }
-        Path cacheDirectory = cachedAnchor.toPath().toAbsolutePath()
-                .normalize().getParent();
         Path lockPath = cacheDirectory.resolve(".nd4j-shared-runtime-resources.lock");
         try (FileChannel channel = FileChannel.open(
                 lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
@@ -730,6 +831,7 @@ public final class SharedCompilerRuntime {
     private static synchronized void materializeRuntimeAliases(
             ClassLoader classLoader,
             String runtimeResourceRoot,
+            Path cacheDirectory,
             RuntimeManifest manifest,
             String source) throws IOException {
         if (manifest.runtimeAliases.isEmpty()) {
@@ -737,23 +839,25 @@ public final class SharedCompilerRuntime {
         }
 
         Map<String, Path> canonicalPaths = new LinkedHashMap<>();
-        Path cacheDirectory = null;
         for (String target : new LinkedHashSet<>(manifest.runtimeAliases.values())) {
-            URL targetResource = classLoader.getResource(runtimeResourceRoot + target);
-            File cachedTarget = targetResource == null
-                    ? null : Loader.cacheResource(targetResource);
-            if (cachedTarget == null || !cachedTarget.isFile()) {
-                throw new IllegalStateException(
-                        "Cannot extract canonical runtime '" + target
-                                + "' declared by " + source);
-            }
-            Path targetPath = cachedTarget.toPath().toAbsolutePath().normalize();
-            if (cacheDirectory == null) {
-                cacheDirectory = targetPath.getParent();
-            } else if (!cacheDirectory.equals(targetPath.getParent())) {
-                throw new IllegalStateException(
-                        "Canonical runtimes declared by " + source
-                                + " were extracted into different directories");
+            Path targetPath = cacheDirectory.resolve(target).normalize();
+            if (!Files.isRegularFile(targetPath)) {
+                URL targetResource = classLoader.getResource(
+                        runtimeResourceRoot + target);
+                File cachedTarget = targetResource == null
+                        ? null : Loader.cacheResource(targetResource);
+                if (cachedTarget == null || !cachedTarget.isFile()) {
+                    throw new IllegalStateException(
+                            "Cannot extract canonical runtime '" + target
+                                    + "' declared by " + source);
+                }
+                targetPath = cachedTarget.toPath().toAbsolutePath().normalize();
+                if (!cacheDirectory.equals(targetPath.getParent())) {
+                    throw new IllegalStateException(
+                            "Canonical runtime '" + target + "' declared by "
+                                    + source + " was not co-located into "
+                                    + cacheDirectory);
+                }
             }
             canonicalPaths.put(target, targetPath);
         }
@@ -814,6 +918,7 @@ public final class SharedCompilerRuntime {
         private final Set<String> runtimeNames;
         private final Map<String, String> runtimeAliases;
         private final Set<String> resourceNames;
+        private Path splitRuntimeDirectory;
 
         private RuntimeManifest(
                 Set<String> runtimeNames,

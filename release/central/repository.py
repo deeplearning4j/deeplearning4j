@@ -28,6 +28,15 @@ from typing import Iterable
 PRIMARY_SUFFIXES = (".pom", ".jar", ".aar", ".war", ".module")
 CHECKSUMS = {"md5": hashlib.md5, "sha1": hashlib.sha1, "sha256": hashlib.sha256, "sha512": hashlib.sha512}  # nosec: Central requires MD5/SHA1 metadata
 MAX_BUNDLE_BYTES = 1_000_000_000
+MAX_CENTRAL_ARTIFACT_BYTES = 995_000_000
+SPLIT_PART_TARGET_BYTES = 850_000_000
+SPLIT_MANIFEST = (
+    "Manifest-Version: 1.0\r\n"
+    "Created-By: Apache Maven\r\n"
+    "Built-By: deeplearning4j-release\r\n"
+    "\r\n"
+).encode("ascii")
+SPLIT_ZIP_DATE = (1980, 1, 1, 0, 0, 0)
 MAVEN_METADATA_NAMESPACE = "http://maven.apache.org/METADATA/1.1.0"
 MAVEN_METADATA_SCHEMA = "https://maven.apache.org/xsd/repository-metadata-1.1.0.xsd"
 XML_SCHEMA_INSTANCE_NAMESPACE = "http://www.w3.org/2001/XMLSchema-instance"
@@ -193,6 +202,297 @@ def _equivalent_duplicate(existing: Path, incoming: Path) -> bool:
     return _jar_content_digest(existing) == _jar_content_digest(incoming)
 
 
+def _is_splittable_classifier_jar(relative: Path) -> bool:
+    """Return whether a repository file is a native classifier JAR eligible for splitting."""
+    if relative.suffix != ".jar" or is_unclassified_coordinate(relative):
+        return False
+    return not relative.name.endswith(("-sources.jar", "-javadoc.jar", "-tests.jar"))
+
+
+def _is_primary_jar_entry(name: str) -> bool:
+    """Return whether a ZIP entry must remain in the primary classifier JAR."""
+    if name.startswith("META-INF/") or name.endswith(".class"):
+        return True
+    basename = name.rsplit("/", 1)[-1]
+    if basename == "shared-runtime-manifest.txt":
+        return True
+    if basename.startswith(("libjnind4j", "jnind4j", "libnd4j")):
+        return True
+    if basename.startswith("nd4j") and basename.endswith((".dll", ".dylib", ".so")):
+        return True
+    return False
+
+
+def _write_split_jar(
+    source_archive: zipfile.ZipFile,
+    entries: list[zipfile.ZipInfo],
+    destination: Path,
+    *,
+    include_split_manifest: bool,
+    compresslevel: int,
+) -> int:
+    """Stream selected ZIP entries into destination and return final file size."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(
+        destination,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+        compresslevel=compresslevel,
+    ) as target:
+        if include_split_manifest:
+            manifest_info = zipfile.ZipInfo("META-INF/MANIFEST.MF", date_time=SPLIT_ZIP_DATE)
+            manifest_info.compress_type = zipfile.ZIP_DEFLATED
+            target.writestr(manifest_info, SPLIT_MANIFEST)
+        for info in entries:
+            out_info = zipfile.ZipInfo(info.filename, date_time=SPLIT_ZIP_DATE)
+            out_info.compress_type = zipfile.ZIP_DEFLATED
+            out_info.external_attr = info.external_attr
+            with source_archive.open(info, "r") as reader, target.open(out_info, "w") as writer:
+                shutil.copyfileobj(reader, writer, length=4 * 1024 * 1024)
+    return destination.stat().st_size
+
+
+def _pack_overflow_buckets(
+    source_archive: zipfile.ZipFile,
+    entries: list[zipfile.ZipInfo],
+    scratch_dir: Path,
+    prefix: str,
+    *,
+    max_artifact_bytes: int,
+    part_target_bytes: int,
+) -> list[tuple[Path, list[zipfile.ZipInfo]]]:
+    """Partition overflow entries into deterministic JARs each <= max_artifact_bytes."""
+    buckets: list[list[zipfile.ZipInfo]] = []
+    current: list[zipfile.ZipInfo] = []
+    current_est = 0
+    for info in entries:
+        est = max(info.compress_size, 1)
+        if current and current_est + est > part_target_bytes:
+            buckets.append(current)
+            current = []
+            current_est = 0
+        current.append(info)
+        current_est += est
+    if current:
+        buckets.append(current)
+
+    produced: list[tuple[Path, list[zipfile.ZipInfo]]] = []
+    queue: list[list[zipfile.ZipInfo]] = list(buckets)
+    index = 0
+    while queue:
+        bucket = queue.pop(0)
+        index += 1
+        candidate = scratch_dir / f"{prefix}-part-{index}.jar"
+        size = _write_split_jar(
+            source_archive,
+            bucket,
+            candidate,
+            include_split_manifest=True,
+            compresslevel=6,
+        )
+        if size > max_artifact_bytes:
+            size = _write_split_jar(
+                source_archive,
+                bucket,
+                candidate,
+                include_split_manifest=True,
+                compresslevel=9,
+            )
+        if size > max_artifact_bytes:
+            candidate.unlink(missing_ok=True)
+            if len(bucket) <= 1:
+                raise ValueError(
+                    f"Single entry {bucket[0].filename} compresses to {size} bytes, "
+                    f"exceeding Central single-artifact limit {max_artifact_bytes}"
+                )
+            mid = len(bucket) // 2
+            queue.insert(0, bucket[mid:])
+            queue.insert(0, bucket[:mid])
+            index -= 1
+            continue
+        produced.append((candidate, bucket))
+    return produced
+
+
+def split_oversized_classifier_jars(
+    output: Path,
+    ownership: dict[str, list[str]],
+    *,
+    max_artifact_bytes: int = MAX_CENTRAL_ARTIFACT_BYTES,
+    part_target_bytes: int = SPLIT_PART_TARGET_BYTES,
+) -> list[dict]:
+    """Split any classified native JAR exceeding max_artifact_bytes into primary + -depsN JARs.
+
+    All secondary JARs preserve the exact classpath resource prefix of the primary JAR so
+    SharedCompilerRuntime co-locates split runtimes, aliases, and resources into the primary
+    JavaCPP cache directory at runtime. JARs <= max_artifact_bytes are left untouched.
+    """
+    records: list[dict] = []
+    candidates = [
+        path
+        for path in repository_files(output)
+        if _is_splittable_classifier_jar(path.relative_to(output))
+        and path.stat().st_size > max_artifact_bytes
+    ]
+    for primary_path in candidates:
+        primary_rel = primary_path.relative_to(output)
+        primary_key = primary_rel.as_posix()
+        original_size = primary_path.stat().st_size
+        primary_shards = list(ownership.get(primary_key, []))
+
+        with tempfile.TemporaryDirectory(prefix="dl4j-jar-split-") as temporary:
+            scratch = Path(temporary)
+            with zipfile.ZipFile(primary_path, "r") as source_archive:
+                all_files = [
+                    info for info in source_archive.infolist() if not info.is_dir()
+                ]
+                primary_entries = [
+                    info for info in all_files if _is_primary_jar_entry(info.filename)
+                ]
+                overflow_entries = sorted(
+                    (info for info in all_files if not _is_primary_jar_entry(info.filename)),
+                    key=lambda item: item.filename,
+                )
+                if not overflow_entries:
+                    raise ValueError(
+                        f"Oversized classifier JAR {primary_key} ({original_size} bytes) "
+                        f"has no splittable secondary runtime/resource entries"
+                    )
+
+                primary_est = sum(max(info.compress_size, 1) for info in primary_entries)
+                kept_in_primary: list[zipfile.ZipInfo] = []
+                remaining_overflow: list[zipfile.ZipInfo] = []
+                for info in overflow_entries:
+                    est = max(info.compress_size, 1)
+                    if primary_est + est <= part_target_bytes:
+                        kept_in_primary.append(info)
+                        primary_est += est
+                    else:
+                        remaining_overflow.append(info)
+                if not remaining_overflow:
+                    # Uncompressed or re-deflated size pushed the archive over limit; move
+                    # the largest overflow entries out to a secondary -deps1 JAR.
+                    by_size = sorted(
+                        kept_in_primary,
+                        key=lambda item: (item.compress_size, item.filename),
+                    )
+                    remaining_overflow = [by_size.pop()]
+                    kept_in_primary = sorted(by_size, key=lambda item: item.filename)
+
+                rebuilt_primary = scratch / "primary.jar"
+                primary_written = primary_entries + kept_in_primary
+                primary_size = _write_split_jar(
+                    source_archive,
+                    primary_written,
+                    rebuilt_primary,
+                    include_split_manifest=False,
+                    compresslevel=6,
+                )
+                if primary_size > max_artifact_bytes and kept_in_primary:
+                    remaining_overflow = sorted(
+                        kept_in_primary + remaining_overflow,
+                        key=lambda item: item.filename,
+                    )
+                    kept_in_primary = []
+                    primary_written = primary_entries
+                    primary_size = _write_split_jar(
+                        source_archive,
+                        primary_written,
+                        rebuilt_primary,
+                        include_split_manifest=False,
+                        compresslevel=6,
+                    )
+                if primary_size > max_artifact_bytes:
+                    primary_size = _write_split_jar(
+                        source_archive,
+                        primary_written,
+                        rebuilt_primary,
+                        include_split_manifest=False,
+                        compresslevel=9,
+                    )
+                if primary_size > max_artifact_bytes:
+                    raise ValueError(
+                        f"Primary classifier JAR {primary_key} still exceeds "
+                        f"{max_artifact_bytes} bytes after splitting ({primary_size} bytes)"
+                    )
+
+                parts = _pack_overflow_buckets(
+                    source_archive,
+                    remaining_overflow,
+                    scratch,
+                    primary_path.stem,
+                    max_artifact_bytes=max_artifact_bytes,
+                    part_target_bytes=part_target_bytes,
+                )
+
+                # Fail-closed integrity check: exact union of non-META-INF entries and CRCs.
+                expected_entries = {
+                    info.filename: (info.file_size, info.CRC)
+                    for info in all_files
+                    if not info.filename.startswith("META-INF/")
+                }
+                actual_entries: dict[str, tuple[int, int]] = {}
+                for archive_path in [rebuilt_primary, *(item[0] for item in parts)]:
+                    if archive_path.stat().st_size > max_artifact_bytes:
+                        raise ValueError(
+                            f"Split JAR {archive_path.name} exceeds {max_artifact_bytes} bytes"
+                        )
+                    with zipfile.ZipFile(archive_path, "r") as check_archive:
+                        for info in check_archive.infolist():
+                            if info.is_dir() or info.filename.startswith("META-INF/"):
+                                continue
+                            if info.filename in actual_entries:
+                                raise ValueError(
+                                    f"Duplicate entry across split JARs: {info.filename}"
+                                )
+                            actual_entries[info.filename] = (info.file_size, info.CRC)
+                if actual_entries != expected_entries:
+                    raise ValueError(
+                        f"Split integrity mismatch for {primary_key}: "
+                        f"expected {len(expected_entries)} entries, got {len(actual_entries)}"
+                    )
+
+            # Remove any stale checksum/signature sidecars for the replaced primary JAR.
+            for sidecar_suffix in (".asc", ".md5", ".sha1", ".sha256", ".sha512"):
+                sidecar = Path(str(primary_path) + sidecar_suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+                    ownership.pop(sidecar.relative_to(output).as_posix(), None)
+
+            shutil.move(str(rebuilt_primary), primary_path)
+            part_records = []
+            for idx, (part_tmp, _) in enumerate(parts, start=1):
+                part_dest = primary_path.with_name(f"{primary_path.stem}-deps{idx}.jar")
+                part_rel = part_dest.relative_to(output).as_posix()
+                shutil.move(str(part_tmp), part_dest)
+                ownership[part_rel] = list(primary_shards)
+                part_records.append(
+                    {
+                        "path": part_rel,
+                        "size": part_dest.stat().st_size,
+                        "sha256": digest(part_dest),
+                    }
+                )
+            records.append(
+                {
+                    "primary": primary_key,
+                    "originalSize": original_size,
+                    "primarySize": primary_path.stat().st_size,
+                    "primarySha256": digest(primary_path),
+                    "parts": part_records,
+                }
+            )
+            print(
+                f"[dl4j-maven] split oversized classifier {primary_key} "
+                f"({original_size} B -> primary {primary_path.stat().st_size} B + "
+                f"{len(part_records)} deps JAR(s): "
+                + ", ".join(f"{Path(p['path']).name}={p['size']}B" for p in part_records)
+                + ")",
+                flush=True,
+            )
+    return records
+
+
 def merge(
     inputs: list[Path],
     output: Path,
@@ -252,8 +552,11 @@ def merge(
                     continue
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(path, destination)
+    split_records = split_oversized_classifier_jars(output, ownership)
     files = [{"path": path.relative_to(output).as_posix(), "sha256": digest(path), "size": path.stat().st_size, "shards": ownership[path.relative_to(output).as_posix()]} for path in repository_files(output)]
     manifest = {"schemaVersion": 1, "releaseVersion": release_version, "commit": commit, "workloads": ["maven", "sdk"], "files": files}
+    if split_records:
+        manifest["splitArtifacts"] = split_records
     if canonical_worker_owners:
         manifest['workerSources'] = [
             {'worker': source.parent.name,

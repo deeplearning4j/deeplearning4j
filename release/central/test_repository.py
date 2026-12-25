@@ -700,5 +700,91 @@ class SnapshotCarryForwardTests(unittest.TestCase):
             self.assertEqual(["nd4j-native"], deploy.call_args.args[5])
 
 
+class OversizedClassifierSplitTests(unittest.TestCase):
+    def _build_classifier_jar(self, path: Path, entries: dict[str, bytes]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n\r\n")
+            for name, payload in entries.items():
+                archive.writestr(name, payload)
+
+    def test_splits_oversized_classifier_jar_preserving_all_entries_and_crcs(self):
+        version = "1.0.0-rewrite-alpha"
+        prefix = "org/nd4j/linalg/jcublas/bindings/linux-x86_64-zluda-rocm-7.2.4/"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jar_dir = root / "org/eclipse/deeplearning4j/nd4j-zluda-12.9" / version
+            primary_jar = jar_dir / f"nd4j-zluda-12.9-{version}-linux-x86_64-zluda-rocm-7.2.4.jar"
+            # High-entropy incompressible payloads so compressed sizes deterministically exceed test limit.
+            import os as _os
+            entries = {
+                prefix + "shared-runtime-manifest.txt": b"# nd4j-shared-runtime-manifest-v1\n# runtime-count=2\nlibLLVM.so\nlibMLIR.so\n",
+                prefix + "libjnind4jcuda.so": _os.urandom(1200),
+                prefix + "libnd4jcuda.so": _os.urandom(1800),
+                prefix + "libLLVM.so": _os.urandom(2600),
+                prefix + "libMLIR.so": _os.urandom(2600),
+                prefix + "rocblas/library/TensileLibrary.dat": _os.urandom(2600),
+            }
+            self._build_classifier_jar(primary_jar, entries)
+            original_size = primary_jar.stat().st_size
+            self.assertGreater(original_size, 5000)
+
+            rel = primary_jar.relative_to(root).as_posix()
+            ownership = {rel: ["worker-zluda"]}
+            records = repository.split_oversized_classifier_jars(
+                root,
+                ownership,
+                max_artifact_bytes=5000,
+                part_target_bytes=3500,
+            )
+
+            self.assertEqual(1, len(records))
+            self.assertLessEqual(primary_jar.stat().st_size, 5000)
+            parts = records[0]["parts"]
+            self.assertGreaterEqual(len(parts), 2)
+            for idx, part in enumerate(parts, start=1):
+                part_path = root / part["path"]
+                self.assertTrue(part_path.is_file())
+                self.assertTrue(part_path.name.endswith(f"-deps{idx}.jar"))
+                self.assertLessEqual(part_path.stat().st_size, 5000)
+                self.assertEqual(["worker-zluda"], ownership[part["path"]])
+
+            # Primary MUST keep manifest and core ND4J/JNI libs.
+            with zipfile.ZipFile(primary_jar, "r") as zf:
+                primary_names = {i.filename for i in zf.infolist() if not i.is_dir()}
+            self.assertIn(prefix + "shared-runtime-manifest.txt", primary_names)
+            self.assertIn(prefix + "libjnind4jcuda.so", primary_names)
+            self.assertIn(prefix + "libnd4jcuda.so", primary_names)
+
+            # Union across primary + all -depsN parts equals exact original payload map.
+            recovered = {}
+            for archive_path in [primary_jar, *(root / p["path"] for p in parts)]:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.filename.startswith("META-INF/"):
+                            continue
+                        self.assertNotIn(info.filename, recovered)
+                        recovered[info.filename] = zf.read(info.filename)
+            self.assertEqual(entries, recovered)
+
+    def test_leaves_under_limit_classifier_jar_untouched(self):
+        version = "1.0.0-rewrite-alpha"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jar_dir = root / "org/eclipse/deeplearning4j/nd4j-cuda-12.9" / version
+            jar_path = jar_dir / f"nd4j-cuda-12.9-{version}-linux-x86_64.jar"
+            self._build_classifier_jar(
+                jar_path,
+                {"org/nd4j/linalg/jcublas/bindings/linux-x86_64/libnd4jcuda.so": b"small"},
+            )
+            before = jar_path.read_bytes()
+            ownership = {jar_path.relative_to(root).as_posix(): ["worker-cuda"]}
+            records = repository.split_oversized_classifier_jars(
+                root, ownership, max_artifact_bytes=100_000, part_target_bytes=50_000
+            )
+            self.assertEqual([], records)
+            self.assertEqual(before, jar_path.read_bytes())
+
+
 if __name__ == "__main__":
     unittest.main()

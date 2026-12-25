@@ -241,6 +241,107 @@ class SharedCompilerRuntimeJarTest {
         }
     }
 
+    @Test
+    void materializesSplitPlatformDepsJarsIntoPrimaryCacheDirectory()
+            throws Exception {
+        Assumptions.assumeTrue(
+                System.getProperty("os.name", "").toLowerCase().contains("linux"));
+        Assumptions.assumeTrue(
+                System.getProperty("os.arch", "").matches("amd64|x86_64"));
+
+        String classifierRoot = RESOURCE_ROOT + "linux-x86_64/";
+        Path primaryJar = temporaryDirectory.resolve("split-primary.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(primaryJar))) {
+            addEntry(output, classifierRoot + SharedCompilerRuntime.MANIFEST_NAME,
+                    String.join("\n",
+                            "# nd4j-shared-runtime-manifest-v1",
+                            "# runtime-count=3",
+                            "# runtime-alias-count=2",
+                            "# resource-count=2",
+                            "# resource=rocblas/library/TensileLibrary.dat",
+                            "# resource=.kpack/blas_lib_gfx1103.kpack",
+                            "# runtime-alias=libcuda.so->libnvcuda.so",
+                            "# runtime-alias=libcuda.so.1->libnvcuda.so",
+                            "libnvcuda.so",
+                            "libLLVM.so.23.0git",
+                            "libMLIR.so.23.0git",
+                            ""));
+            addEntry(output, classifierRoot + "libnd4jcuda.so", "primary-backend");
+        }
+
+        Path deps1Jar = temporaryDirectory.resolve("split-deps1.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(deps1Jar))) {
+            addEntry(output, classifierRoot + "libnvcuda.so", "canonical-zluda");
+            addEntry(output, classifierRoot + "libcuda.so", "packaged-alias");
+            addEntry(output, classifierRoot + "libcuda.so.1", "packaged-alias");
+            addEntry(output, classifierRoot + "libLLVM.so.23.0git", "llvm-runtime");
+        }
+
+        Path deps2Jar = temporaryDirectory.resolve("split-deps2.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(deps2Jar))) {
+            addEntry(output, classifierRoot + "libMLIR.so.23.0git", "mlir-runtime");
+            addEntry(output, classifierRoot + "rocblas/library/TensileLibrary.dat",
+                    "split-tensile-data");
+            addEntry(output, classifierRoot + ".kpack/blas_lib_gfx1103.kpack",
+                    "split-blas-kpack");
+        }
+
+        String cacheProperty = "org.bytedeco.javacpp.cachedir";
+        String previousCache = System.getProperty(cacheProperty);
+        Path cacheDirectory = temporaryDirectory.resolve("javacpp-split-cache");
+        System.setProperty(cacheProperty, cacheDirectory.toString());
+        try (URLClassLoader resourceLoader = new URLClassLoader(
+                new URL[]{
+                        primaryJar.toUri().toURL(),
+                        deps1Jar.toUri().toURL(),
+                        deps2Jar.toUri().toURL()
+                }, null)) {
+            Class<?> presetClass = Proxy.newProxyInstance(
+                    resourceLoader,
+                    new Class<?>[]{Runnable.class},
+                    (proxy, method, arguments) -> null).getClass();
+            Properties loaderProperties = Loader.loadProperties();
+            ClassProperties properties = new ClassProperties(loaderProperties);
+
+            assertEquals(3, SharedCompilerRuntime.configure(
+                    properties, presetClass, RESOURCE_ROOT));
+
+            URL backendResource = resourceLoader.getResource(
+                    classifierRoot + "libnd4jcuda.so");
+            assertTrue(backendResource != null);
+            Path primaryDir = Loader.cacheResource(backendResource)
+                    .toPath().toAbsolutePath().normalize().getParent();
+
+            assertEquals(primaryDir.toString(),
+                    properties.get("platform.preloadpath").get(0));
+            assertEquals("canonical-zluda",
+                    Files.readString(primaryDir.resolve("libnvcuda.so")));
+            assertEquals("llvm-runtime",
+                    Files.readString(primaryDir.resolve("libLLVM.so.23.0git")));
+            assertEquals("mlir-runtime",
+                    Files.readString(primaryDir.resolve("libMLIR.so.23.0git")));
+            assertTrue(Files.isSameFile(
+                    primaryDir.resolve("libcuda.so"),
+                    primaryDir.resolve("libnvcuda.so")));
+            assertTrue(Files.isSameFile(
+                    primaryDir.resolve("libcuda.so.1"),
+                    primaryDir.resolve("libnvcuda.so")));
+            assertEquals("split-tensile-data",
+                    Files.readString(primaryDir.resolve("rocblas/library/TensileLibrary.dat")));
+            assertEquals("split-blas-kpack",
+                    Files.readString(primaryDir.resolve(".kpack/blas_lib_gfx1103.kpack")));
+        } finally {
+            if (previousCache == null) {
+                System.clearProperty(cacheProperty);
+            } else {
+                System.setProperty(cacheProperty, previousCache);
+            }
+        }
+    }
+
     private static void addEntry(
             JarOutputStream output, String name, String contents) throws IOException {
         output.putNextEntry(new JarEntry(name));
