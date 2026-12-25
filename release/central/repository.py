@@ -22,6 +22,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Iterable
 
@@ -37,6 +38,8 @@ SPLIT_MANIFEST = (
     "\r\n"
 ).encode("ascii")
 SPLIT_ZIP_DATE = (1980, 1, 1, 0, 0, 0)
+SPLIT_BINARY_MANIFEST_NAME = "split-binary-manifest.txt"
+SPLIT_BINARY_MANIFEST_FORMAT = "# nd4j-split-binary-manifest-v1"
 MAVEN_METADATA_NAMESPACE = "http://maven.apache.org/METADATA/1.1.0"
 MAVEN_METADATA_SCHEMA = "https://maven.apache.org/xsd/repository-metadata-1.1.0.xsd"
 XML_SCHEMA_INSTANCE_NAMESPACE = "http://www.w3.org/2001/XMLSchema-instance"
@@ -219,13 +222,23 @@ def _is_primary_jar_entry(name: str) -> bool:
     if name.startswith("META-INF/") or name.endswith(".class"):
         return True
     basename = name.rsplit("/", 1)[-1]
-    if basename == "shared-runtime-manifest.txt":
+    if basename in {"shared-runtime-manifest.txt", SPLIT_BINARY_MANIFEST_NAME}:
         return True
     if basename.startswith(("libjnind4j", "jnind4j", "libnd4j")):
         return True
     if basename.startswith("nd4j") and basename.endswith((".dll", ".dylib", ".so")):
         return True
     return False
+
+
+def _is_chunkable_primary_binary(name: str) -> bool:
+    """Return whether an oversized primary native binary can be chunked across -depsN JARs."""
+    basename = name.rsplit("/", 1)[-1]
+    if basename.startswith(("libjnind4j", "jnind4j")):
+        return False
+    if not (basename.startswith("libnd4j") or basename.startswith("nd4j")):
+        return False
+    return bool(re.search(r"\.(so(\.[0-9]+)*|dll|dylib)$", basename))
 
 
 def _write_split_jar(
@@ -235,6 +248,7 @@ def _write_split_jar(
     *,
     include_split_manifest: bool,
     compresslevel: int,
+    extra_entries: dict[str, bytes] | None = None,
 ) -> int:
     """Stream selected ZIP entries into destination and return final file size."""
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -254,7 +268,109 @@ def _write_split_jar(
             out_info.external_attr = info.external_attr
             with source_archive.open(info, "r") as reader, target.open(out_info, "w") as writer:
                 shutil.copyfileobj(reader, writer, length=4 * 1024 * 1024)
+        for extra_name, payload in sorted((extra_entries or {}).items()):
+            extra_info = zipfile.ZipInfo(extra_name, date_time=SPLIT_ZIP_DATE)
+            extra_info.compress_type = zipfile.ZIP_DEFLATED
+            target.writestr(extra_info, payload)
     return destination.stat().st_size
+
+
+def _chunk_oversized_primary_binary(
+    source_archive: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    scratch_dir: Path,
+    *,
+    max_artifact_bytes: int,
+    part_target_bytes: int,
+) -> tuple[str, list[tuple[Path, str]], int, int, str]:
+    """Split one oversized primary native binary into <= max_artifact_bytes chunk JARs.
+
+    Returns (manifest_line, [(jar_path, chunk_entry_name), ...], total_size, crc32, sha256).
+    """
+    prefix, _, basename = info.filename.rpartition("/")
+    raw_file = scratch_dir / f"raw-{basename}"
+    hasher = hashlib.sha256()
+    crc = 0
+    total_size = 0
+    with source_archive.open(info, "r") as reader, raw_file.open("wb") as writer:
+        while True:
+            buf = reader.read(4 * 1024 * 1024)
+            if not buf:
+                break
+            hasher.update(buf)
+            crc = zlib.crc32(buf, crc)
+            total_size += len(buf)
+            writer.write(buf)
+    crc &= 0xFFFFFFFF
+    sha256_hex = hasher.hexdigest()
+    if total_size != info.file_size or crc != info.CRC:
+        raise ValueError(
+            f"Source archive integrity mismatch while reading {info.filename}"
+        )
+
+    target_compressed = max(1, int(part_target_bytes * 0.85))
+    chunk_count = max(
+        2,
+        (max(info.compress_size, 1) + target_compressed - 1) // target_compressed,
+    )
+    while True:
+        chunk_raw_size = (total_size + chunk_count - 1) // chunk_count
+        if chunk_raw_size <= 0:
+            raise ValueError(f"Cannot chunk empty binary {info.filename}")
+        produced: list[tuple[Path, str]] = []
+        chunk_basenames: list[str] = []
+        oversized = False
+        with raw_file.open("rb") as reader:
+            for idx in range(chunk_count):
+                chunk_basename = f"{basename}.part{idx}"
+                chunk_entry = f"{prefix}/{chunk_basename}" if prefix else chunk_basename
+                jar_path = scratch_dir / f"chunk-{basename}-p{idx}-of-{chunk_count}.jar"
+                remaining = min(chunk_raw_size, total_size - idx * chunk_raw_size)
+                if remaining <= 0:
+                    break
+                with zipfile.ZipFile(
+                    jar_path,
+                    "w",
+                    compression=zipfile.ZIP_DEFLATED,
+                    compresslevel=6,
+                ) as target:
+                    manifest_info = zipfile.ZipInfo(
+                        "META-INF/MANIFEST.MF", date_time=SPLIT_ZIP_DATE
+                    )
+                    manifest_info.compress_type = zipfile.ZIP_DEFLATED
+                    target.writestr(manifest_info, SPLIT_MANIFEST)
+                    out_info = zipfile.ZipInfo(chunk_entry, date_time=SPLIT_ZIP_DATE)
+                    out_info.compress_type = zipfile.ZIP_DEFLATED
+                    with target.open(out_info, "w") as writer:
+                        left = remaining
+                        while left > 0:
+                            buf = reader.read(min(4 * 1024 * 1024, left))
+                            if not buf:
+                                break
+                            writer.write(buf)
+                            left -= len(buf)
+                if jar_path.stat().st_size > max_artifact_bytes:
+                    oversized = True
+                    for old_jar, _ in produced:
+                        old_jar.unlink(missing_ok=True)
+                    jar_path.unlink(missing_ok=True)
+                    break
+                produced.append((jar_path, chunk_entry))
+                chunk_basenames.append(chunk_basename)
+        if not oversized:
+            raw_file.unlink(missing_ok=True)
+            manifest_line = (
+                f"{basename}|sha256={sha256_hex}|size={total_size}"
+                f"|chunks={','.join(chunk_basenames)}"
+            )
+            return manifest_line, produced, total_size, crc, sha256_hex
+        if chunk_count >= 64:
+            raw_file.unlink(missing_ok=True)
+            raise ValueError(
+                f"Oversized primary binary {info.filename} could not fit under "
+                f"{max_artifact_bytes} bytes even after {chunk_count} chunks"
+            )
+        chunk_count += 1
 
 
 def _pack_overflow_buckets(
@@ -358,7 +474,11 @@ def split_oversized_classifier_jars(
                     (info for info in all_files if not _is_primary_jar_entry(info.filename)),
                     key=lambda item: item.filename,
                 )
-                if not overflow_entries:
+                chunkable_candidates = sorted(
+                    (info for info in primary_entries if _is_chunkable_primary_binary(info.filename)),
+                    key=lambda item: (-item.compress_size, item.filename),
+                )
+                if not overflow_entries and not chunkable_candidates:
                     raise ValueError(
                         f"Oversized classifier JAR {primary_key} ({original_size} bytes) "
                         f"has no splittable secondary runtime/resource entries"
@@ -374,7 +494,7 @@ def split_oversized_classifier_jars(
                         primary_est += est
                     else:
                         remaining_overflow.append(info)
-                if not remaining_overflow:
+                if overflow_entries and not remaining_overflow:
                     # Uncompressed or re-deflated size pushed the archive over limit; move
                     # the largest overflow entries out to a secondary -deps1 JAR.
                     by_size = sorted(
@@ -386,20 +506,28 @@ def split_oversized_classifier_jars(
 
                 rebuilt_primary = scratch / "primary.jar"
                 primary_written = primary_entries + kept_in_primary
-                primary_size = _write_split_jar(
-                    source_archive,
-                    primary_written,
-                    rebuilt_primary,
-                    include_split_manifest=False,
-                    compresslevel=6,
-                )
+                extra_primary_entries: dict[str, bytes] = {}
+                chunked_parts: list[tuple[Path, str]] = []
+                chunked_metadata: dict[str, tuple[list[str], int, int, str]] = {}
+
+                if overflow_entries:
+                    primary_size = _write_split_jar(
+                        source_archive,
+                        primary_written,
+                        rebuilt_primary,
+                        include_split_manifest=False,
+                        compresslevel=6,
+                    )
+                else:
+                    primary_size = original_size
+
                 if primary_size > max_artifact_bytes and kept_in_primary:
                     remaining_overflow = sorted(
                         kept_in_primary + remaining_overflow,
                         key=lambda item: item.filename,
                     )
                     kept_in_primary = []
-                    primary_written = primary_entries
+                    primary_written = list(primary_entries)
                     primary_size = _write_split_jar(
                         source_archive,
                         primary_written,
@@ -415,28 +543,103 @@ def split_oversized_classifier_jars(
                         include_split_manifest=False,
                         compresslevel=9,
                     )
+                if primary_size > max_artifact_bytes and chunkable_candidates:
+                    # A single primary native library (e.g. multi-arch CUDA 12.6 libnd4jcuda.so)
+                    # exceeds max_artifact_bytes on its own. Chunk it into deterministic .partN
+                    # entries across -depsN JARs and emit split-binary-manifest.txt so
+                    # SharedCompilerRuntime reassembles it atomically into the JavaCPP cache dir.
+                    remaining_primary = list(primary_written)
+                    manifest_lines_by_prefix: dict[str, list[str]] = {}
+                    for candidate_info in chunkable_candidates:
+                        if primary_size <= max_artifact_bytes:
+                            break
+                        manifest_line, binary_parts, total_size, full_crc, full_sha = (
+                            _chunk_oversized_primary_binary(
+                                source_archive,
+                                candidate_info,
+                                scratch,
+                                max_artifact_bytes=max_artifact_bytes,
+                                part_target_bytes=part_target_bytes,
+                            )
+                        )
+                        remaining_primary = [
+                            item
+                            for item in remaining_primary
+                            if item.filename != candidate_info.filename
+                        ]
+                        chunked_parts.extend(binary_parts)
+                        chunked_metadata[candidate_info.filename] = (
+                            [entry_name for _, entry_name in binary_parts],
+                            total_size,
+                            full_crc,
+                            full_sha,
+                        )
+                        prefix = candidate_info.filename.rpartition("/")[0]
+                        manifest_lines_by_prefix.setdefault(prefix, []).append(manifest_line)
+                        extra_primary_entries = {}
+                        for m_prefix, lines in sorted(manifest_lines_by_prefix.items()):
+                            manifest_key = (
+                                f"{m_prefix}/{SPLIT_BINARY_MANIFEST_NAME}"
+                                if m_prefix
+                                else SPLIT_BINARY_MANIFEST_NAME
+                            )
+                            payload = "\n".join(
+                                [
+                                    SPLIT_BINARY_MANIFEST_FORMAT,
+                                    f"# binary-count={len(lines)}",
+                                    *lines,
+                                    "",
+                                ]
+                            ).encode("utf-8")
+                            extra_primary_entries[manifest_key] = payload
+                        primary_written = remaining_primary
+                        primary_size = _write_split_jar(
+                            source_archive,
+                            primary_written,
+                            rebuilt_primary,
+                            include_split_manifest=False,
+                            compresslevel=6,
+                            extra_entries=extra_primary_entries,
+                        )
                 if primary_size > max_artifact_bytes:
                     raise ValueError(
                         f"Primary classifier JAR {primary_key} still exceeds "
                         f"{max_artifact_bytes} bytes after splitting ({primary_size} bytes)"
                     )
 
-                parts = _pack_overflow_buckets(
-                    source_archive,
-                    remaining_overflow,
-                    scratch,
-                    primary_path.stem,
-                    max_artifact_bytes=max_artifact_bytes,
-                    part_target_bytes=part_target_bytes,
+                overflow_parts = (
+                    _pack_overflow_buckets(
+                        source_archive,
+                        remaining_overflow,
+                        scratch,
+                        primary_path.stem,
+                        max_artifact_bytes=max_artifact_bytes,
+                        part_target_bytes=part_target_bytes,
+                    )
+                    if remaining_overflow
+                    else []
                 )
+                parts: list[tuple[Path, object]] = [
+                    *[(part_jar, [entry_name]) for part_jar, entry_name in chunked_parts],
+                    *overflow_parts,
+                ]
 
-                # Fail-closed integrity check: exact union of non-META-INF entries and CRCs.
+                # Fail-closed integrity check: exact union of non-META-INF entries and CRCs,
+                # plus exact byte/CRC/SHA-256 reassembly for any chunked primary binary.
                 expected_entries = {
                     info.filename: (info.file_size, info.CRC)
                     for info in all_files
                     if not info.filename.startswith("META-INF/")
+                    and info.filename not in chunked_metadata
+                }
+                expected_extra_names = set(extra_primary_entries.keys())
+                expected_chunk_names = {
+                    chunk_entry
+                    for chunk_entries, _, _, _ in chunked_metadata.values()
+                    for chunk_entry in chunk_entries
                 }
                 actual_entries: dict[str, tuple[int, int]] = {}
+                chunk_archive_map: dict[str, Path] = {}
                 for archive_path in [rebuilt_primary, *(item[0] for item in parts)]:
                     if archive_path.stat().st_size > max_artifact_bytes:
                         raise ValueError(
@@ -445,6 +648,15 @@ def split_oversized_classifier_jars(
                     with zipfile.ZipFile(archive_path, "r") as check_archive:
                         for info in check_archive.infolist():
                             if info.is_dir() or info.filename.startswith("META-INF/"):
+                                continue
+                            if info.filename in expected_extra_names:
+                                continue
+                            if info.filename in expected_chunk_names:
+                                if info.filename in chunk_archive_map:
+                                    raise ValueError(
+                                        f"Duplicate chunk entry across split JARs: {info.filename}"
+                                    )
+                                chunk_archive_map[info.filename] = archive_path
                                 continue
                             if info.filename in actual_entries:
                                 raise ValueError(
@@ -456,6 +668,35 @@ def split_oversized_classifier_jars(
                         f"Split integrity mismatch for {primary_key}: "
                         f"expected {len(expected_entries)} entries, got {len(actual_entries)}"
                     )
+                for orig_name, (chunk_entries, exp_size, exp_crc, exp_sha) in chunked_metadata.items():
+                    reassembled_hash = hashlib.sha256()
+                    reassembled_crc = 0
+                    reassembled_size = 0
+                    for chunk_entry in chunk_entries:
+                        jar_for_chunk = chunk_archive_map.get(chunk_entry)
+                        if jar_for_chunk is None:
+                            raise ValueError(
+                                f"Missing chunk {chunk_entry} for split binary {orig_name}"
+                            )
+                        with zipfile.ZipFile(jar_for_chunk, "r") as check_archive:
+                            with check_archive.open(chunk_entry, "r") as reader:
+                                while True:
+                                    buf = reader.read(4 * 1024 * 1024)
+                                    if not buf:
+                                        break
+                                    reassembled_hash.update(buf)
+                                    reassembled_crc = zlib.crc32(buf, reassembled_crc)
+                                    reassembled_size += len(buf)
+                    reassembled_crc &= 0xFFFFFFFF
+                    if (
+                        reassembled_size != exp_size
+                        or reassembled_crc != exp_crc
+                        or reassembled_hash.hexdigest() != exp_sha
+                    ):
+                        raise ValueError(
+                            f"Chunked binary integrity mismatch for {orig_name}: "
+                            f"size={reassembled_size}/{exp_size}, crc={reassembled_crc:#x}/{exp_crc:#x}"
+                        )
 
             # Remove any stale checksum/signature sidecars for the replaced primary JAR.
             for sidecar_suffix in (".asc", ".md5", ".sha1", ".sha256", ".sha512"):

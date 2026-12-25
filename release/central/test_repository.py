@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -843,6 +844,66 @@ class OversizedClassifierSplitTests(unittest.TestCase):
             )
             self.assertEqual([], records)
             self.assertEqual(before, jar_path.read_bytes())
+
+    def test_chunks_single_oversized_primary_binary_with_manifest_and_crc_verification(self):
+        version = "1.0.0-SNAPSHOT"
+        prefix = "org/nd4j/linalg/jcublas/bindings/linux-x86_64-compile/"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jar_dir = root / "org/eclipse/deeplearning4j/nd4j-cuda-12.6" / version
+            primary_jar = jar_dir / f"nd4j-cuda-12.6-{version}-linux-x86_64-compile.jar"
+            rng_payload = b"".join(hashlib.sha256(f"primary-{i}".encode()).digest() for i in range(400))
+            overflow_payload = b"".join(hashlib.sha256(f"overflow-{i}".encode()).digest() for i in range(70))
+            entries = {
+                prefix + "shared-runtime-manifest.txt": b"# nd4j-shared-runtime-manifest-v1\n# runtime-count=1\nlibMLIR.so\n",
+                prefix + "libjnind4jcuda.so": b"jni-bridge",
+                prefix + "libnd4jcuda.so": rng_payload,
+                prefix + "libMLIR.so": overflow_payload,
+            }
+            self._build_classifier_jar(primary_jar, entries)
+
+            rel = primary_jar.relative_to(root).as_posix()
+            ownership = {rel: ["worker-cuda-12-6"]}
+            records = repository.split_oversized_classifier_jars(
+                root,
+                ownership,
+                max_artifact_bytes=5500,
+                part_target_bytes=4500,
+            )
+
+            self.assertEqual(1, len(records))
+            self.assertLessEqual(primary_jar.stat().st_size, 5500)
+            parts = records[0]["parts"]
+            self.assertGreaterEqual(len(parts), 4)
+            for idx, part in enumerate(parts, start=1):
+                part_path = root / part["path"]
+                self.assertTrue(part_path.is_file())
+                self.assertTrue(part_path.name.endswith(f"-deps{idx}.jar"))
+                self.assertLessEqual(part_path.stat().st_size, 5500)
+
+            with zipfile.ZipFile(primary_jar, "r") as zf:
+                primary_names = {i.filename for i in zf.infolist() if not i.is_dir()}
+                manifest_text = zf.read(prefix + repository.SPLIT_BINARY_MANIFEST_NAME).decode("utf-8")
+            self.assertIn(prefix + "shared-runtime-manifest.txt", primary_names)
+            self.assertIn(prefix + "libjnind4jcuda.so", primary_names)
+            self.assertNotIn(prefix + "libnd4jcuda.so", primary_names)
+            self.assertIn("# nd4j-split-binary-manifest-v1", manifest_text)
+            self.assertIn("# binary-count=1", manifest_text)
+            expected_sha = hashlib.sha256(rng_payload).hexdigest()
+            self.assertIn(f"libnd4jcuda.so|sha256={expected_sha}|size={len(rng_payload)}|chunks=", manifest_text)
+
+            chunk_line = next(line for line in manifest_text.splitlines() if line.startswith("libnd4jcuda.so|"))
+            chunk_names = chunk_line.split("|chunks=", 1)[1].split(",")
+            all_entries = {}
+            for archive_path in [primary_jar, *(root / p["path"] for p in parts)]:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.filename.startswith("META-INF/"):
+                            continue
+                        all_entries[info.filename] = zf.read(info.filename)
+            reassembled = b"".join(all_entries[prefix + name] for name in chunk_names)
+            self.assertEqual(rng_payload, reassembled)
+            self.assertEqual(overflow_payload, all_entries[prefix + "libMLIR.so"])
 
 
 if __name__ == "__main__":

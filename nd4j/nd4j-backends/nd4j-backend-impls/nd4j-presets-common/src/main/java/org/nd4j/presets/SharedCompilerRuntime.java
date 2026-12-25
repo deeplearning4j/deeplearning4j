@@ -19,10 +19,12 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.URL;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -30,6 +32,9 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,8 +50,13 @@ import java.util.regex.Pattern;
 public final class SharedCompilerRuntime {
 
     public static final String MANIFEST_NAME = "shared-runtime-manifest.txt";
+    public static final String SPLIT_BINARY_MANIFEST_NAME =
+            "split-binary-manifest.txt";
     private static final String MANIFEST_FORMAT =
             "# nd4j-shared-runtime-manifest-v1";
+    private static final String SPLIT_BINARY_MANIFEST_FORMAT =
+            "# nd4j-split-binary-manifest-v1";
+    private static final String SPLIT_BINARY_COUNT_PREFIX = "# binary-count=";
     private static final String RUNTIME_COUNT_PREFIX = "# runtime-count=";
     private static final String RUNTIME_ALIAS_COUNT_PREFIX =
             "# runtime-alias-count=";
@@ -146,6 +156,11 @@ public final class SharedCompilerRuntime {
             String splitDir = manifest.splitRuntimeDirectory.toString();
             preloadPaths.remove(splitDir);
             preloadPaths.add(0, splitDir);
+            if (Loader.isLoadLibraries()) {
+                List<String> linkPaths = properties.get("platform.linkpath");
+                linkPaths.remove(splitDir);
+                linkPaths.add(0, splitDir);
+            }
         }
 
         List<String> preloads = properties.get("platform.preload");
@@ -446,12 +461,20 @@ public final class SharedCompilerRuntime {
                 }
                 Path primaryCacheDirectory = cachedManifest.toPath()
                         .toAbsolutePath().normalize().getParent();
-                if (materializeSplitRuntimes(
+                boolean anySplit = materializeSplitRuntimes(
                         classLoader,
                         runtimeResourceRoot,
                         primaryCacheDirectory,
                         manifest,
+                        resource);
+                if (materializeSplitBinaries(
+                        classLoader,
+                        runtimeResourceRoot,
+                        primaryCacheDirectory,
                         resource)) {
+                    anySplit = true;
+                }
+                if (anySplit) {
                     manifest.splitRuntimeDirectory = primaryCacheDirectory;
                 }
                 materializeRuntimeAliases(
@@ -769,6 +792,239 @@ public final class SharedCompilerRuntime {
             }
         }
         return true;
+    }
+
+    private static synchronized boolean materializeSplitBinaries(
+            ClassLoader classLoader,
+            String runtimeResourceRoot,
+            Path primaryCacheDirectory,
+            String source) throws IOException {
+        String manifestResource = runtimeResourceRoot + SPLIT_BINARY_MANIFEST_NAME;
+        URL splitManifestUrl = classLoader.getResource(manifestResource);
+        if (splitManifestUrl == null) {
+            return false;
+        }
+        List<SplitBinarySpec> specs;
+        try (InputStream stream = splitManifestUrl.openStream();
+             BufferedReader reader = new BufferedReader(
+                     new InputStreamReader(stream, StandardCharsets.UTF_8))) {
+            specs = readSplitBinaryManifest(reader, manifestResource);
+        }
+        if (specs.isEmpty()) {
+            return false;
+        }
+
+        Path lockPath = primaryCacheDirectory.resolve(
+                ".nd4j-shared-runtime-split.lock");
+        try (FileChannel channel = FileChannel.open(
+                lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE);
+             FileLock ignored = channel.lock()) {
+            for (SplitBinarySpec spec : specs) {
+                Path targetPath = primaryCacheDirectory.resolve(spec.binaryName).normalize();
+                if (!primaryCacheDirectory.equals(targetPath.getParent())) {
+                    throw new IllegalStateException(
+                            "Split binary escapes JavaCPP cache directory: "
+                                    + spec.binaryName);
+                }
+                Path markerPath = primaryCacheDirectory.resolve(
+                        "." + spec.binaryName + ".sha256").normalize();
+                if (Files.isRegularFile(targetPath)
+                        && Files.size(targetPath) == spec.expectedSize
+                        && Files.isRegularFile(markerPath)
+                        && spec.expectedSha256.equals(
+                                Files.readString(markerPath, StandardCharsets.UTF_8).trim())) {
+                    continue;
+                }
+
+                Path tempPath = primaryCacheDirectory.resolve(
+                        "." + spec.binaryName + ".reassemble.tmp");
+                Files.deleteIfExists(tempPath);
+                MessageDigest digest;
+                try {
+                    digest = MessageDigest.getInstance("SHA-256");
+                } catch (NoSuchAlgorithmException e) {
+                    throw new IllegalStateException("SHA-256 MessageDigest unavailable", e);
+                }
+                long written = 0L;
+                byte[] buffer = new byte[1024 * 1024];
+                try (OutputStream output = Files.newOutputStream(
+                        tempPath,
+                        StandardOpenOption.CREATE,
+                        StandardOpenOption.TRUNCATE_EXISTING,
+                        StandardOpenOption.WRITE)) {
+                    for (String chunkName : spec.chunkNames) {
+                        String chunkResource = runtimeResourceRoot + chunkName;
+                        try (InputStream chunkStream =
+                                classLoader.getResourceAsStream(chunkResource)) {
+                            if (chunkStream == null) {
+                                throw new IllegalStateException(
+                                        "Split binary chunk '" + chunkResource
+                                                + "' declared by " + manifestResource
+                                                + " (from " + source
+                                                + ") is missing; ensure all -depsN classifier JARs are on the classpath");
+                            }
+                            int read;
+                            while ((read = chunkStream.read(buffer)) != -1) {
+                                digest.update(buffer, 0, read);
+                                output.write(buffer, 0, read);
+                                written += read;
+                            }
+                        }
+                    }
+                }
+                String actualSha256 = toHexLower(digest.digest());
+                if (written != spec.expectedSize || !spec.expectedSha256.equals(actualSha256)) {
+                    Files.deleteIfExists(tempPath);
+                    throw new IllegalStateException(
+                            "Split binary integrity mismatch for '" + spec.binaryName
+                                    + "' declared by " + manifestResource
+                                    + ": expected size=" + spec.expectedSize
+                                    + " sha256=" + spec.expectedSha256
+                                    + ", got size=" + written
+                                    + " sha256=" + actualSha256);
+                }
+                try {
+                    Files.move(
+                            tempPath,
+                            targetPath,
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException fallback) {
+                    Files.move(
+                            tempPath,
+                            targetPath,
+                            StandardCopyOption.REPLACE_EXISTING);
+                }
+                Files.writeString(markerPath, actualSha256 + "\n", StandardCharsets.UTF_8);
+            }
+        }
+        return true;
+    }
+
+    private static List<SplitBinarySpec> readSplitBinaryManifest(
+            BufferedReader reader, String source) throws IOException {
+        boolean formatSeen = false;
+        Integer declaredCount = null;
+        List<SplitBinarySpec> specs = new ArrayList<>();
+        Set<String> seenNames = new LinkedHashSet<>();
+        String line;
+        while ((line = reader.readLine()) != null) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            if (trimmed.equals(SPLIT_BINARY_MANIFEST_FORMAT)) {
+                if (formatSeen) {
+                    throw new IllegalStateException(
+                            "Duplicate format marker in split binary manifest " + source);
+                }
+                formatSeen = true;
+                continue;
+            }
+            if (trimmed.startsWith(SPLIT_BINARY_COUNT_PREFIX)) {
+                if (declaredCount != null) {
+                    throw new IllegalStateException(
+                            "Duplicate binary count in split binary manifest " + source);
+                }
+                String count = trimmed.substring(SPLIT_BINARY_COUNT_PREFIX.length());
+                try {
+                    declaredCount = Integer.valueOf(count);
+                } catch (NumberFormatException e) {
+                    throw new IllegalStateException(
+                            "Invalid binary count '" + count
+                                    + "' in split binary manifest " + source, e);
+                }
+                if (declaredCount < 0) {
+                    throw new IllegalStateException(
+                            "Negative binary count in split binary manifest " + source);
+                }
+                continue;
+            }
+            if (trimmed.startsWith("#")) {
+                continue;
+            }
+            String[] fields = trimmed.split("\\|", -1);
+            if (fields.length != 4
+                    || !fields[1].startsWith("sha256=")
+                    || !fields[2].startsWith("size=")
+                    || !fields[3].startsWith("chunks=")) {
+                throw new IllegalStateException(
+                        "Invalid entry '" + trimmed + "' in split binary manifest " + source);
+            }
+            String binaryName = fields[0];
+            validateRuntimeName(binaryName, source);
+            if (!seenNames.add(binaryName)) {
+                throw new IllegalStateException(
+                        "Duplicate split binary '" + binaryName
+                                + "' in split binary manifest " + source);
+            }
+            String sha256 = fields[1].substring("sha256=".length());
+            if (sha256.length() != 64 || !sha256.matches("[0-9a-f]{64}")) {
+                throw new IllegalStateException(
+                        "Invalid SHA-256 '" + sha256 + "' for split binary '"
+                                + binaryName + "' in " + source);
+            }
+            long expectedSize;
+            try {
+                expectedSize = Long.parseLong(fields[2].substring("size=".length()));
+            } catch (NumberFormatException e) {
+                throw new IllegalStateException(
+                        "Invalid size for split binary '" + binaryName + "' in " + source, e);
+            }
+            if (expectedSize <= 0L) {
+                throw new IllegalStateException(
+                        "Non-positive size for split binary '" + binaryName + "' in " + source);
+            }
+            String rawChunks = fields[3].substring("chunks=".length());
+            if (rawChunks.isEmpty()) {
+                throw new IllegalStateException(
+                        "Empty chunk list for split binary '" + binaryName + "' in " + source);
+            }
+            List<String> chunkNames = new ArrayList<>();
+            for (String chunkName : rawChunks.split(",", -1)) {
+                validateRuntimeName(chunkName, source);
+                chunkNames.add(chunkName);
+            }
+            specs.add(new SplitBinarySpec(binaryName, sha256, expectedSize, chunkNames));
+        }
+        if (!formatSeen || declaredCount == null) {
+            throw new IllegalStateException(
+                    "Split binary manifest " + source
+                            + " has no supported format/count header");
+        }
+        if (declaredCount != specs.size()) {
+            throw new IllegalStateException(
+                    "Split binary manifest " + source + " declares "
+                            + declaredCount + " binaries but contains " + specs.size());
+        }
+        return specs;
+    }
+
+    private static String toHexLower(byte[] bytes) {
+        StringBuilder builder = new StringBuilder(bytes.length * 2);
+        for (byte value : bytes) {
+            builder.append(Character.forDigit((value >>> 4) & 0xF, 16));
+            builder.append(Character.forDigit(value & 0xF, 16));
+        }
+        return builder.toString();
+    }
+
+    private static final class SplitBinarySpec {
+        final String binaryName;
+        final String expectedSha256;
+        final long expectedSize;
+        final List<String> chunkNames;
+
+        SplitBinarySpec(
+                String binaryName,
+                String expectedSha256,
+                long expectedSize,
+                List<String> chunkNames) {
+            this.binaryName = binaryName;
+            this.expectedSha256 = expectedSha256;
+            this.expectedSize = expectedSize;
+            this.chunkNames = chunkNames;
+        }
     }
 
     private static synchronized void materializeRuntimeResources(

@@ -25,11 +25,14 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.util.Properties;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SharedCompilerRuntimeJarTest {
@@ -342,10 +345,134 @@ class SharedCompilerRuntimeJarTest {
         }
     }
 
+    @Test
+    void reassemblesChunkedPrimaryBinaryFromSplitDepsJarsAndHitsCache()
+            throws Exception {
+        Assumptions.assumeTrue(
+                System.getProperty("os.name", "").toLowerCase().contains("linux"));
+        Assumptions.assumeTrue(
+                System.getProperty("os.arch", "").matches("amd64|x86_64"));
+
+        String classifierRoot = RESOURCE_ROOT + "linux-x86_64/";
+        byte[] part0 = "chunk-zero-binary-payload-".getBytes(StandardCharsets.UTF_8);
+        byte[] part1 = "chunk-one-binary-payload".getBytes(StandardCharsets.UTF_8);
+        byte[] fullPayload = new byte[part0.length + part1.length];
+        System.arraycopy(part0, 0, fullPayload, 0, part0.length);
+        System.arraycopy(part1, 0, fullPayload, part0.length, part1.length);
+
+        MessageDigest sha = MessageDigest.getInstance("SHA-256");
+        byte[] digest = sha.digest(fullPayload);
+        StringBuilder hex = new StringBuilder(digest.length * 2);
+        for (byte b : digest) {
+            hex.append(Character.forDigit((b >>> 4) & 0xF, 16));
+            hex.append(Character.forDigit(b & 0xF, 16));
+        }
+
+        Path primaryJar = temporaryDirectory.resolve("chunked-primary.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(primaryJar))) {
+            addEntry(output, classifierRoot + SharedCompilerRuntime.MANIFEST_NAME,
+                    "# nd4j-shared-runtime-manifest-v1\n# runtime-count=0\n");
+            addEntry(output, classifierRoot + SharedCompilerRuntime.SPLIT_BINARY_MANIFEST_NAME,
+                    String.join("\n",
+                            "# nd4j-split-binary-manifest-v1",
+                            "# binary-count=1",
+                            "libnd4jcuda.so|sha256=" + hex + "|size=" + fullPayload.length
+                                    + "|chunks=libnd4jcuda.so.part0,libnd4jcuda.so.part1",
+                            ""));
+            addEntry(output, classifierRoot + "libjnind4jcuda.so", "jni-bridge");
+        }
+
+        Path deps1Jar = temporaryDirectory.resolve("chunked-deps1.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(deps1Jar))) {
+            addBytesEntry(output, classifierRoot + "libnd4jcuda.so.part0", part0);
+        }
+
+        Path deps2Jar = temporaryDirectory.resolve("chunked-deps2.jar");
+        try (JarOutputStream output = new JarOutputStream(
+                Files.newOutputStream(deps2Jar))) {
+            addBytesEntry(output, classifierRoot + "libnd4jcuda.so.part1", part1);
+        }
+
+        String cacheProperty = "org.bytedeco.javacpp.cachedir";
+        String previousCache = System.getProperty(cacheProperty);
+        Path cacheDirectory = temporaryDirectory.resolve("javacpp-chunked-cache");
+        System.setProperty(cacheProperty, cacheDirectory.toString());
+        try {
+            try (URLClassLoader resourceLoader = new URLClassLoader(
+                    new URL[]{
+                            primaryJar.toUri().toURL(),
+                            deps1Jar.toUri().toURL(),
+                            deps2Jar.toUri().toURL()
+                    }, null)) {
+                Class<?> presetClass = Proxy.newProxyInstance(
+                        resourceLoader,
+                        new Class<?>[]{Runnable.class},
+                        (proxy, method, arguments) -> null).getClass();
+                ClassProperties properties = new ClassProperties(Loader.loadProperties());
+
+                assertEquals(0, SharedCompilerRuntime.configure(
+                        properties, presetClass, RESOURCE_ROOT));
+
+                URL jniResource = resourceLoader.getResource(
+                        classifierRoot + "libjnind4jcuda.so");
+                assertTrue(jniResource != null);
+                Path primaryDir = Loader.cacheResource(jniResource)
+                        .toPath().toAbsolutePath().normalize().getParent();
+
+                assertEquals(primaryDir.toString(),
+                        properties.get("platform.preloadpath").get(0));
+                assertEquals(primaryDir.toString(),
+                        properties.get("platform.linkpath").get(0));
+                Path reassembled = primaryDir.resolve("libnd4jcuda.so");
+                assertTrue(Files.isRegularFile(reassembled));
+                assertArrayEquals(fullPayload, Files.readAllBytes(reassembled));
+
+                // Second configure call hits cached reassembled binary cleanly.
+                ClassProperties secondProperties = new ClassProperties(Loader.loadProperties());
+                assertEquals(0, SharedCompilerRuntime.configure(
+                        secondProperties, presetClass, RESOURCE_ROOT));
+                assertArrayEquals(fullPayload, Files.readAllBytes(reassembled));
+            }
+
+            // Missing -deps2 JAR fails closed with clear diagnostic when cache is clean.
+            Path missingPrimaryJar = temporaryDirectory.resolve("chunked-missing-primary.jar");
+            Files.copy(primaryJar, missingPrimaryJar);
+            try (URLClassLoader incompleteLoader = new URLClassLoader(
+                    new URL[]{
+                            missingPrimaryJar.toUri().toURL(),
+                            deps1Jar.toUri().toURL()
+                    }, null)) {
+                Class<?> presetClass = Proxy.newProxyInstance(
+                        incompleteLoader,
+                        new Class<?>[]{Runnable.class},
+                        (proxy, method, arguments) -> null).getClass();
+                ClassProperties properties = new ClassProperties(Loader.loadProperties());
+                IllegalStateException failure = assertThrows(
+                        IllegalStateException.class,
+                        () -> SharedCompilerRuntime.configure(
+                                properties, presetClass, RESOURCE_ROOT));
+                assertTrue(failure.getMessage().contains("libnd4jcuda.so.part1"));
+            }
+        } finally {
+            if (previousCache == null) {
+                System.clearProperty(cacheProperty);
+            } else {
+                System.setProperty(cacheProperty, previousCache);
+            }
+        }
+    }
+
     private static void addEntry(
             JarOutputStream output, String name, String contents) throws IOException {
+        addBytesEntry(output, name, contents.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void addBytesEntry(
+            JarOutputStream output, String name, byte[] contents) throws IOException {
         output.putNextEntry(new JarEntry(name));
-        output.write(contents.getBytes(StandardCharsets.UTF_8));
+        output.write(contents);
         output.closeEntry();
     }
 }
