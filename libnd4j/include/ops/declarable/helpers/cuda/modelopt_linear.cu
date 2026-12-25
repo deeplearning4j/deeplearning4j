@@ -22,6 +22,7 @@
 #include <cuda_runtime.h>
 #include <cstdlib>
 #include <limits>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -2099,6 +2100,175 @@ SD_KERNEL static void modelOptSwizzleWScale128x4Kernel(const ModelOptNvfp4::Scal
   }
 }
 
+// Content-version-keyed per-device LRU cache for cuBLASLt 128x4 swizzled NVFP4
+// weight block scales. Weight block scales are immutable model constants; re-swizzling
+// ~1.25 GB of scales on every prefill chunk costs ~24 ms per turn on GB10.
+// Keyed by (deviceId, contentGeneration, lastWriteTick, offset, columns, kBlocks) so
+// any buffer mutation or address reuse automatically invalidates stale entries.
+static bool modelOptWScaleCacheEnabled() {
+  static const bool enabled = []() -> bool {
+    const char* env = std::getenv("ND4J_MODELOPT_WSCALE_CACHE");
+    if (env == nullptr || env[0] == '\0') return true;
+    return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' ||
+             (env[0] == 'o' && (env[1] == 'f' || env[1] == 'F')));
+  }();
+  return enabled;
+}
+
+struct WScaleSwizzleKey {
+  int deviceId;
+  uint64_t contentGen;
+  uint64_t writeTick;
+  LongType offset;
+  LongType columns;
+  LongType kBlocks;
+  bool operator==(const WScaleSwizzleKey& o) const {
+    return deviceId == o.deviceId && contentGen == o.contentGen && writeTick == o.writeTick &&
+           offset == o.offset && columns == o.columns && kBlocks == o.kBlocks;
+  }
+};
+
+struct WScaleSwizzleKeyHash {
+  size_t operator()(const WScaleSwizzleKey& k) const {
+    size_t h = static_cast<size_t>(k.deviceId);
+    auto mix = [&](uint64_t v) {
+      h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(k.contentGen);
+    mix(k.writeTick);
+    mix(static_cast<uint64_t>(k.offset));
+    mix(static_cast<uint64_t>(k.columns));
+    mix(static_cast<uint64_t>(k.kBlocks));
+    return h;
+  }
+};
+
+struct WScaleSwizzleEntry {
+  WScaleSwizzleKey key;
+  void* devPtr = nullptr;
+  size_t bytes = 0;
+  cudaEvent_t readyEvent = nullptr;
+  cudaStream_t creatorStream = nullptr;
+  bool ready = false;
+};
+
+struct WScaleSwizzleDeviceCache {
+  std::list<WScaleSwizzleEntry> lru;
+  std::unordered_map<WScaleSwizzleKey, std::list<WScaleSwizzleEntry>::iterator, WScaleSwizzleKeyHash> index;
+  size_t usedBytes = 0;
+  size_t capBytes = 0;
+  bool capInitialized = false;
+};
+
+static std::mutex& wScaleCacheMutex() {
+  static std::mutex m;
+  return m;
+}
+
+static std::unordered_map<int, WScaleSwizzleDeviceCache>& wScaleDeviceCaches() {
+  static std::unordered_map<int, WScaleSwizzleDeviceCache> caches;
+  return caches;
+}
+
+static bool buildWScaleSwizzleKey(NDArray* scale, int deviceId, LongType columns, LongType kBlocks,
+                                  WScaleSwizzleKey& out) {
+  if (!modelOptWScaleCacheEnabled() || scale == nullptr) return false;
+  DataBuffer* buf = scale->dataBuffer();
+  if (buf == nullptr || !buf->tracksContentWrites()) return false;
+  out.deviceId = deviceId;
+  out.contentGen = buf->contentGeneration();
+  out.writeTick = static_cast<uint64_t>(buf->lastWriteTick());
+  out.offset = scale->offset();
+  out.columns = columns;
+  out.kBlocks = kBlocks;
+  return true;
+}
+
+// Lookup only: returns cached swizzled pointer if already populated (safe during capture when ready).
+static uint8_t* lookupCachedWScaleSwizzled(const WScaleSwizzleKey& key, cudaStream_t stream, bool capturing) {
+  std::lock_guard<std::mutex> lock(wScaleCacheMutex());
+  auto& dc = wScaleDeviceCaches()[key.deviceId];
+  auto it = dc.index.find(key);
+  if (it == dc.index.end()) return nullptr;
+  auto listIt = it->second;
+  if (!listIt->ready) {
+    if (capturing) return nullptr;
+    if (listIt->readyEvent != nullptr) {
+      const cudaError_t q = cudaEventQuery(listIt->readyEvent);
+      if (q == cudaSuccess) {
+        listIt->ready = true;
+        cudaEventDestroy(listIt->readyEvent);
+        listIt->readyEvent = nullptr;
+      } else if (listIt->creatorStream != stream) {
+        if (cudaStreamWaitEvent(stream, listIt->readyEvent, 0) != cudaSuccess) return nullptr;
+      }
+    }
+  }
+  dc.lru.splice(dc.lru.begin(), dc.lru, listIt);
+  return static_cast<uint8_t*>(listIt->devPtr);
+}
+
+// Allocate persistent cache slot (non-capturing only); returns nullptr if over budget or low VRAM.
+static uint8_t* allocCachedWScaleSwizzledSlot(const WScaleSwizzleKey& key, size_t bytes,
+                                              cudaStream_t stream, cudaEvent_t& outEvent) {
+  outEvent = nullptr;
+  std::lock_guard<std::mutex> lock(wScaleCacheMutex());
+  auto& dc = wScaleDeviceCaches()[key.deviceId];
+  if (!dc.capInitialized) {
+    size_t freeMem = 0, totalMem = 0;
+    if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess && freeMem >= (4ULL << 30)) {
+      const size_t quarterFree = freeMem / 4ULL;
+      constexpr size_t kMaxCacheBytes = 2ULL << 30;  // 2 GiB cap (covers 27B-70B NVFP4 scales)
+      dc.capBytes = quarterFree < kMaxCacheBytes ? quarterFree : kMaxCacheBytes;
+    } else {
+      dc.capBytes = 0;
+    }
+    dc.capInitialized = true;
+  }
+  if (dc.capBytes == 0 || bytes > dc.capBytes) return nullptr;
+
+  std::vector<WScaleSwizzleEntry> toFree;
+  while (dc.usedBytes + bytes > dc.capBytes && !dc.lru.empty()) {
+    auto victim = dc.lru.back();
+    dc.index.erase(victim.key);
+    dc.usedBytes -= victim.bytes;
+    dc.lru.pop_back();
+    toFree.push_back(victim);
+  }
+  if (!toFree.empty()) {
+    // Wait for any in-flight stream readers before freeing evicted persistent buffers.
+    cudaDeviceSynchronize();
+    for (auto& v : toFree) {
+      if (v.readyEvent != nullptr) cudaEventDestroy(v.readyEvent);
+      if (v.devPtr != nullptr) cudaFree(v.devPtr);
+    }
+  }
+
+  void* ptr = nullptr;
+  if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  cudaEvent_t ev = nullptr;
+  if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+    cudaGetLastError();
+    cudaFree(ptr);
+    return nullptr;
+  }
+  WScaleSwizzleEntry entry;
+  entry.key = key;
+  entry.devPtr = ptr;
+  entry.bytes = bytes;
+  entry.readyEvent = ev;
+  entry.creatorStream = stream;
+  entry.ready = false;
+  dc.lru.push_front(entry);
+  dc.index[key] = dc.lru.begin();
+  dc.usedBytes += bytes;
+  outEvent = ev;
+  return static_cast<uint8_t*>(ptr);
+}
+
 template <typename X>
 static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                         NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop,
@@ -2133,11 +2303,21 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
   const size_t xFp4Bytes = align256(static_cast<size_t>(rows) * static_cast<size_t>(depth / 2));
   const size_t xScaleBytes = align256(static_cast<size_t>(paddedRows) * static_cast<size_t>(paddedKBlocks));
   const size_t wScaleBytes = align256(static_cast<size_t>(paddedColumns) * static_cast<size_t>(paddedKBlocks));
+
+  // Try content-version-keyed persistent WScale swizzle cache before reserving slab space.
+  int deviceId = 0;
+  cudaGetDevice(&deviceId);
+  WScaleSwizzleKey wsKey{};
+  const bool wsCacheable = buildWScaleSwizzleKey(scale, deviceId, columns, kBlocks, wsKey);
+  uint8_t* cachedWScalePtr = wsCacheable ? lookupCachedWScaleSwizzled(wsKey, *stream, capturing) : nullptr;
+  bool wScaleAlreadySwizzled = (cachedWScalePtr != nullptr);
+
   constexpr size_t kHeaderBytes = 512ULL;  // 256B amaxBits + 256B alphaBeta
   constexpr size_t kMinLtWsBytes = 4ULL * 1024ULL * 1024ULL;
   constexpr size_t kMaxLtWsBytes = 32ULL * 1024ULL * 1024ULL;
   const size_t usableBytes = slab.bytes - 256ULL;  // preserve trailing zeroed 16B
-  const size_t dataBytes = kHeaderBytes + xFp4Bytes + xScaleBytes + wScaleBytes;
+  const size_t slabWScaleBytes = wScaleAlreadySwizzled ? 0ULL : wScaleBytes;
+  const size_t dataBytes = kHeaderBytes + xFp4Bytes + xScaleBytes + slabWScaleBytes;
   if (dataBytes + kMinLtWsBytes > usableBytes) return false;
   const size_t availWsBytes = (usableBytes - dataBytes) & ~static_cast<size_t>(255);
   const size_t ltWorkspaceBytes = availWsBytes < kMaxLtWsBytes ? availWsBytes : kMaxLtWsBytes;
@@ -2147,10 +2327,18 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
   auto* alphaBetaPtr = reinterpret_cast<float*>(base + 256ULL);
   auto* xFp4Ptr = reinterpret_cast<uint8_t*>(base + kHeaderBytes);
   auto* xScaleSwizzledPtr = reinterpret_cast<uint8_t*>(base + kHeaderBytes + xFp4Bytes);
-  auto* wScaleSwizzledPtr = reinterpret_cast<uint8_t*>(base + kHeaderBytes + xFp4Bytes + xScaleBytes);
   void* ltWorkspacePtr = base + dataBytes;
 
   if (cudaMemsetAsync(amaxBitsPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+
+  // Allocate persistent cache slot only after all early-return checks have passed.
+  cudaEvent_t wScaleReadyEvent = nullptr;
+  if (!wScaleAlreadySwizzled && wsCacheable && !capturing) {
+    cachedWScalePtr = allocCachedWScaleSwizzledSlot(wsKey, wScaleBytes, *stream, wScaleReadyEvent);
+  }
+  auto* wScaleSwizzledPtr = (cachedWScalePtr != nullptr)
+                                ? cachedWScalePtr
+                                : reinterpret_cast<uint8_t*>(base + kHeaderBytes + xFp4Bytes + xScaleBytes);
 
   const unsigned int threads = 256;
   const unsigned int maxBlocks = static_cast<unsigned int>(prop.multiProcessorCount) * 16;
@@ -2171,35 +2359,40 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
       xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
       paddedKBlocks);
 
-  if ((kBlocks & 3) == 0 && (paddedColumns & 127) == 0 &&
-      (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
-      (reinterpret_cast<uintptr_t>(wScaleSwizzledPtr) & 15u) == 0u) {
-    const LongType kTiles = kBlocks >> 2;
-    const LongType paddedKTiles = paddedKBlocks >> 2;
-    const LongType nTiles = paddedColumns >> 7;
-    const LongType ktGroups = (paddedKTiles + 15) >> 4;
-    const LongType totalWork = nTiles * ktGroups;
-    const unsigned int wsBlocks = totalWork < maxBlocks ? static_cast<unsigned int>(totalWork > 0 ? totalWork : 1)
-                                                        : maxBlocks;
-    modelOptSwizzleWScale128x4TiledKernel<<<wsBlocks, threads, 0, *stream>>>(
-        reinterpret_cast<const uint32_t*>(wScalePtr), reinterpret_cast<uint32_t*>(wScaleSwizzledPtr), columns,
-        paddedColumns, kTiles, paddedKTiles);
-  } else if ((kBlocks & 3) == 0 && (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
-      (reinterpret_cast<uintptr_t>(wScaleSwizzledPtr) & 3u) == 0u) {
-    const LongType kTiles = kBlocks >> 2;
-    const LongType paddedKTiles = paddedKBlocks >> 2;
-    const LongType totalPaddedWTiles = paddedColumns * paddedKTiles;
-    const LongType wsNeeded = (totalPaddedWTiles + threads - 1) / threads;
-    const unsigned int wsBlocks = wsNeeded < maxBlocks ? static_cast<unsigned int>(wsNeeded) : maxBlocks;
-    modelOptSwizzleWScale128x4Vec4Kernel<<<wsBlocks, threads, 0, *stream>>>(
-        reinterpret_cast<const uint32_t*>(wScalePtr), reinterpret_cast<uint32_t*>(wScaleSwizzledPtr), columns,
-        paddedColumns, kTiles, paddedKTiles);
-  } else {
-    const LongType totalPaddedWBlocks = paddedColumns * paddedKBlocks;
-    const LongType wsNeeded = (totalPaddedWBlocks + threads - 1) / threads;
-    const unsigned int wsBlocks = wsNeeded < maxBlocks ? static_cast<unsigned int>(wsNeeded) : maxBlocks;
-    modelOptSwizzleWScale128x4Kernel<<<wsBlocks, threads, 0, *stream>>>(
-        wScalePtr, wScaleSwizzledPtr, columns, paddedColumns, kBlocks, paddedKBlocks);
+  if (!wScaleAlreadySwizzled) {
+    if ((kBlocks & 3) == 0 && (paddedColumns & 127) == 0 &&
+        (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(wScaleSwizzledPtr) & 15u) == 0u) {
+      const LongType kTiles = kBlocks >> 2;
+      const LongType paddedKTiles = paddedKBlocks >> 2;
+      const LongType nTiles = paddedColumns >> 7;
+      const LongType ktGroups = (paddedKTiles + 15) >> 4;
+      const LongType totalWork = nTiles * ktGroups;
+      const unsigned int wsBlocks = totalWork < maxBlocks ? static_cast<unsigned int>(totalWork > 0 ? totalWork : 1)
+                                                          : maxBlocks;
+      modelOptSwizzleWScale128x4TiledKernel<<<wsBlocks, threads, 0, *stream>>>(
+          reinterpret_cast<const uint32_t*>(wScalePtr), reinterpret_cast<uint32_t*>(wScaleSwizzledPtr), columns,
+          paddedColumns, kTiles, paddedKTiles);
+    } else if ((kBlocks & 3) == 0 && (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
+        (reinterpret_cast<uintptr_t>(wScaleSwizzledPtr) & 3u) == 0u) {
+      const LongType kTiles = kBlocks >> 2;
+      const LongType paddedKTiles = paddedKBlocks >> 2;
+      const LongType totalPaddedWTiles = paddedColumns * paddedKTiles;
+      const LongType wsNeeded = (totalPaddedWTiles + threads - 1) / threads;
+      const unsigned int wsBlocks = wsNeeded < maxBlocks ? static_cast<unsigned int>(wsNeeded) : maxBlocks;
+      modelOptSwizzleWScale128x4Vec4Kernel<<<wsBlocks, threads, 0, *stream>>>(
+          reinterpret_cast<const uint32_t*>(wScalePtr), reinterpret_cast<uint32_t*>(wScaleSwizzledPtr), columns,
+          paddedColumns, kTiles, paddedKTiles);
+    } else {
+      const LongType totalPaddedWBlocks = paddedColumns * paddedKBlocks;
+      const LongType wsNeeded = (totalPaddedWBlocks + threads - 1) / threads;
+      const unsigned int wsBlocks = wsNeeded < maxBlocks ? static_cast<unsigned int>(wsNeeded) : maxBlocks;
+      modelOptSwizzleWScale128x4Kernel<<<wsBlocks, threads, 0, *stream>>>(
+          wScalePtr, wScaleSwizzledPtr, columns, paddedColumns, kBlocks, paddedKBlocks);
+    }
+    if (wScaleReadyEvent != nullptr) {
+      cudaEventRecord(wScaleReadyEvent, *stream);
+    }
   }
 
   return MmulHelper::ltMatmulNvfp4(context, xFp4Ptr, w->specialBuffer(), z->specialBuffer(), xScaleSwizzledPtr,
