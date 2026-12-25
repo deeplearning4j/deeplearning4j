@@ -6995,6 +6995,14 @@ static void launchFusedGQAPrefillMmaDim512(
         configuredSmem[dev] = prefillSmem;
       }
     }
+  } else if (prefillSmem * static_cast<size_t>(MinBlocksPerSm) > 65536) {
+    static bool configuredCarveout[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveout[dev]) {
+      cudaFuncSetAttribute(kernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                           cudaSharedmemCarveoutMaxShared);
+      configuredCarveout[dev] = true;
+    }
   }
   kernelFn<<<prefillGrid, WARPS * WARP_SIZE, prefillSmem, *stream>>>(
       query, key, value,
@@ -9564,7 +9572,13 @@ void fusedGQADecodeImplLauncher(
                                static_cast<unsigned int>(batch));
          if constexpr (sizeof(AccT) == sizeof(float)) {
            if (anyMultiQMma) {
-             auto launchMultiQMma = [&](auto kernelFn) {
+             static bool configuredMultiQCarveout[8][16] = {};
+             auto launchMultiQMma = [&](auto kernelFn, int slot) {
+               if (multiQSmem > 16384 && dev >= 0 && dev < 16 && !configuredMultiQCarveout[slot][dev]) {
+                 cudaFuncSetAttribute(kernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                      cudaSharedmemCarveoutMaxShared);
+                 configuredMultiQCarveout[slot][dev] = true;
+               }
                kernelFn<<<multiQGrid, GQA_MMA_THREADS, multiQSmem, *stream>>>(
                    query, key, value,
                    currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
@@ -9580,19 +9594,19 @@ void fusedGQADecodeImplLauncher(
                    writeCurrentToCacheCode, status);
              };
              if (useMultiQMmaDim512) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>, 0);
              } else if (useMultiQMmaSplitD256Q32) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 2, 2, 16, 3>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 2, 2, 16, 3>, 1);
              } else if (useMultiQMmaSplitD256Q16) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 1, 4, 16, 4>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 1, 4, 16, 4>, 2);
              } else if (useMultiQMmaSplitD128Q16) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 8, 1, 4, 32, 3>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 8, 1, 4, 32, 3>, 3);
              } else if (headDim == 64) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 4, 32, 2>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 4, 32, 2>, 4);
              } else if (headDim == 128) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 8, 32, 2>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 8, 32, 2>, 5);
              } else {
-               launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 16, 32, 2>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 16, 32, 2>, 6);
              }
            }
          }

@@ -3621,11 +3621,21 @@ static void launchGatedDeltaRuleChunkedMma(
     dim3 gridB(numDvBlocks, B * H, 1);
     const dim3 scanDims = gatedDeltaNamedBlockDims("gdn_chunk", numDvBlocks, 256, 256, 256);
 
-    // Kernel A MMA smem: 4*64 + 64*65 + 64*33 = 6,528 floats = 26,112 bytes (3 CTAs/SM)
+    // Kernel A MMA smem: 4*64 + 64*65 + 64*33 = 6,528 floats = 26,112 bytes (3 CTAs/SM = 78.3 KB -> requires MaxShared carveout)
     const size_t smemAMma = (4 * GDN_CHUNK
                              + GDN_CHUNK * GDN_MMA_MAT_STRIDE
                              + GDN_CHUNK * GDN_MMA_TILE_STRIDE) * sizeof(float);
     const size_t launchSmemAMma = std::max<size_t>(smemAMma, intraDims.z);
+    {
+        static bool configuredCarveoutA[16] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveoutA[dev]) {
+            cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            configuredCarveoutA[dev] = true;
+        }
+    }
     if (launchSmemAMma > 48ULL * 1024ULL &&
         cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3643,12 +3653,22 @@ static void launchGatedDeltaRuleChunkedMma(
         gS0, gS1, gS2);
     DebugHelper::checkGlobalErrorCode("gdnChunkIntraMmaKernel failed");
 
-    // Kernel B MMA smem: 32*132 + 64*40 + 4608 (2*64*36 >= 64*68) + 2*64 = 11,520 floats = 46,080 bytes (<48 KB, 2 CTAs/SM)
+    // Kernel B MMA smem: 32*132 + 64*40 + 4608 (2*64*36 >= 64*68) + 2*64 = 11,520 floats = 46,080 bytes (2 CTAs/SM = 92.2 KB -> requires MaxShared carveout)
     const size_t smemBMma = (static_cast<size_t>(GDN_DV_BLK) * GDN_MMA_S_STRIDE
                              + static_cast<size_t>(GDN_CHUNK) * GDN_MMA_U_STRIDE
                              + static_cast<size_t>(GDN_MMA_SCAN_TILE_FLOATS)
                              + 2 * GDN_CHUNK) * sizeof(float);
     const size_t launchSmemBMma = std::max<size_t>(smemBMma, scanDims.z);
+    {
+        static bool configuredCarveoutB[16] = {};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveoutB[dev]) {
+            cudaFuncSetAttribute(gdnChunkScanMmaKernel<T>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                 cudaSharedmemCarveoutMaxShared);
+            configuredCarveoutB[dev] = true;
+        }
+    }
     if (launchSmemBMma > 48ULL * 1024ULL &&
         cudaFuncSetAttribute(gdnChunkScanMmaKernel<T>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
