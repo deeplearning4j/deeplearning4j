@@ -8810,8 +8810,10 @@ public class GenerationPipeline implements AutoCloseable {
             }
             long[] ks = kVar.getShape();
             long[] vs = vVar.getShape();
-            if (ks == null || ks.length < 4 || ks[2] <= 0 || ks[3] <= 0
-                    || vs == null || vs.length < 4 || vs[2] <= 0 || vs[3] <= 0) {
+            // For QUANTIZED row-inline KV, line 2802 relaxes the trailing headDim axis (ks[3]/vs[3])
+            // to -1 and records the original shape in kvPlaceholderOriginalShapes before prefill runs.
+            if (ks == null || ks.length < 4 || ks[2] <= 0 || (!quantizedChunked && ks[3] <= 0)
+                    || vs == null || vs.length < 4 || vs[2] <= 0 || (!quantizedChunked && vs[3] <= 0)) {
                 return false;
             }
         }

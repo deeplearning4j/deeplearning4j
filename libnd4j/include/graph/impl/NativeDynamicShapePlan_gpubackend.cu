@@ -2114,14 +2114,25 @@ static bool isCaptureSafeInPlaceDpaV2(const NativeSlot& slot,
     return reject("non-empty dropoutMask");
   }
   // FlashAttentionHelper::forward4D handles any combination of native float dtypes
-  // (HALF, BFLOAT16, FLOAT32, DOUBLE) via AttentionWorkspace::getBuffer, which
-  // reuses persistent device buffers with zero allocations after warmup.
+  // (HALF, BFLOAT16, FLOAT32, DOUBLE) via AttentionWorkspace::getBuffer, and
+  // fusedGQADecodeQuantisedCuda + kvInPlaceWriteQuantised* handle INT8-stored
+  // quantized KV caches (INT8 / FP8_E4M3 / FP8_E5M2 / INT4) via persistent
+  // AttentionWorkspace / ensureGqaSplitScratch buffers with zero capture-time allocs.
   const DataType dt = q->dataType();
+  const bool quantisedKv = (pastK->dataType() == DataType::INT8 && pastV->dataType() == DataType::INT8);
   if (!isNativeFloat(dt) ||
       !isNativeFloat(k->dataType()) || !isNativeFloat(v->dataType()) ||
-      !isNativeFloat(pastK->dataType()) || !isNativeFloat(pastV->dataType()) ||
+      (!quantisedKv && (!isNativeFloat(pastK->dataType()) || !isNativeFloat(pastV->dataType()))) ||
       !isNativeFloat(out0->dataType())) {
     return reject("non-native-float operand dtype");
+  }
+  if (quantisedKv) {
+    NDArray* keyScale = resolveIn(9);
+    NDArray* valScale = resolveIn(10);
+    if ((keyScale != nullptr && !keyScale->isEmpty() && keyScale->dataType() != DataType::FLOAT32) ||
+        (valScale != nullptr && !valScale->isEmpty() && valScale->dataType() != DataType::FLOAT32)) {
+      return reject("non-float32 quantized KV scale cache");
+    }
   }
   if (cachePos->dataType() != DataType::INT64) {
     return reject("cachePos is not INT64");

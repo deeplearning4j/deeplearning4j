@@ -182,15 +182,15 @@ SD_KERNEL __launch_bounds__(128, 4) void denseRowVecGemv128Kernel(
   LongType kv = 0;
   for (; kv + 64 <= kVec; kv += 64) {
     const uint4 av0 = __ldg(aVec + kv + laneId);
-    const uint4 bv0 = __ldg(bVec + kv + laneId);
+    const uint4 bv0 = __ldcs(bVec + kv + laneId);
     const uint4 av1 = __ldg(aVec + kv + 32 + laneId);
-    const uint4 bv1 = __ldg(bVec + kv + 32 + laneId);
+    const uint4 bv1 = __ldcs(bVec + kv + 32 + laneId);
     acc0 = denseRowVecDot8<InT>(av0, bv0, acc0);
     acc1 = denseRowVecDot8<InT>(av1, bv1, acc1);
   }
   for (; kv + laneId < kVec; kv += 32) {
     const uint4 av = __ldg(aVec + kv + laneId);
-    const uint4 bv = __ldg(bVec + kv + laneId);
+    const uint4 bv = __ldcs(bVec + kv + laneId);
     acc0 = denseRowVecDot8<InT>(av, bv, acc0);
   }
 

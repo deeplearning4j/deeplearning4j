@@ -4133,10 +4133,10 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
     if (!dc.capInitialized) {
         constexpr size_t kMinTotalMem = 48ULL << 30;  // 48 GiB+ GPUs only (zero alloc on 16-24 GB cards)
         constexpr size_t kMinFreeMem  = 24ULL << 30;  // require >= 24 GiB free at init
-        constexpr size_t kMaxCacheBytes = 36ULL << 30;
+        constexpr size_t kMaxCacheBytes = 40ULL << 30;
         if (totalMem >= kMinTotalMem && freeMem >= kMinFreeMem) {
-            const size_t thirdFree = freeMem / 3ULL;
-            dc.capBytes = thirdFree < kMaxCacheBytes ? thirdFree : kMaxCacheBytes;
+            const size_t halfFree = freeMem / 2ULL;
+            dc.capBytes = halfFree < kMaxCacheBytes ? halfFree : kMaxCacheBytes;
         } else {
             dc.capBytes = 0;
         }
@@ -4144,26 +4144,12 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
     }
     if (dc.capBytes == 0 || bytes > dc.capBytes) return nullptr;
 
+    // Never evict live entries with cudaDeviceSynchronize() + cudaFree() inside the hot
+    // inference loop: on 31B models where a tail chunk switches format (MXFP8 -> FP8-per-row),
+    // synchronous eviction thrashes all 355 weights (~400ms stall). If the budget or free
+    // headroom is full, simply return nullptr and fall back to the zero-sync transient scratch.
     constexpr size_t kReserveHeadroom = 12ULL << 30;  // always leave >= 12 GiB free
-    std::vector<GgmlFp8WeightEntry> toFree;
-    size_t projectedFree = freeMem;
-    while (!dc.lru.empty() &&
-           ((dc.usedBytes + bytes > dc.capBytes) || (projectedFree < kReserveHeadroom + bytes))) {
-        auto victim = dc.lru.back();
-        dc.index.erase(victim.key);
-        dc.usedBytes -= victim.bytes;
-        projectedFree += victim.bytes;
-        dc.lru.pop_back();
-        toFree.push_back(victim);
-    }
-    if (!toFree.empty()) {
-        cudaDeviceSynchronize();
-        for (auto& v : toFree) {
-            if (v.readyEvent != nullptr) cudaEventDestroy(v.readyEvent);
-            if (v.devPtr != nullptr) cudaFree(v.devPtr);
-        }
-    }
-    if (projectedFree < kReserveHeadroom + bytes || dc.usedBytes + bytes > dc.capBytes) {
+    if (freeMem < kReserveHeadroom + bytes || dc.usedBytes + bytes > dc.capBytes) {
         return nullptr;
     }
 
@@ -4255,7 +4241,7 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     }
 
     cudaEvent_t wReadyEvent = nullptr;
-    if (!wAlreadyDequanted && wCacheable && !capturing && M >= 128) {
+    if (!wAlreadyDequanted && wCacheable && !capturing && M >= 512) {
         cachedWPtr = allocCachedGgmlFp8WeightSlot(wKey, wFp8Bytes + wScaleBytes, *stream, wReadyEvent);
     }
     uint8_t* wFp8Ptr = (cachedWPtr != nullptr) ? cachedWPtr : (base + xFp8Bytes + xScaleBytes);
@@ -4406,7 +4392,7 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, N
     }
 
     cudaEvent_t wReadyEvent = nullptr;
-    if (!wAlreadyDequanted && wCacheable && !capturing && M >= 128) {
+    if (!wAlreadyDequanted && wCacheable && !capturing && M >= 512) {
         cachedWPtr = allocCachedGgmlFp8WeightSlot(wKey, wFp8Bytes + wScaleBytes, *stream, wReadyEvent);
     }
     uint8_t* wFp8Ptr = (cachedWPtr != nullptr) ? cachedWPtr : (base + xFp8Bytes + xScaleBytes);

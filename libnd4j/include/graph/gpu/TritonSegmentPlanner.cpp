@@ -580,6 +580,40 @@ std::string dispatchAndAdmitSlots(const kernelspec::DeviceProfile& device, const
     PlannerClock::time_point t0;
     if (profTiming) t0 = PlannerClock::now();
     if (!scopeLiftedByPin) {
+#if defined(SD_CUDA)
+      // On CUDA, in-place quantized KV dot_product_attention_v2 (pastK/pastV stored as INT8 for
+      // INT8/FP8_E4M3/FP8_E5M2/INT4) has fused capture-safe CUDA kernels (kvInPlaceWriteQuantised*
+      // + fusedGQADecodeGqaSplitQuantisedKernel / fusedGQAPrefillQuantisedMmaKernel). Falling into
+      // RowGraph.cpp's CallGraphBuilder decomposes every layer into ~2,000 Triton kernels that
+      // materialize full float32 dequantized KV caches (+60 GB VRAM, ~140x slower). Keep it native
+      // unless explicitly pinned by routing policy or tritonIncludeTypes=FUSED_ATTENTION.
+      if (slots[s].ident.opName == "dot_product_attention_v2" &&
+          slots[s].wiring.numInputs >= 8 && slots[s].wiring.inputSourceIndices != nullptr &&
+          scopePolicy.includedTypes.count(kernelspec::KernelCategory::FUSED_ATTENTION) == 0 &&
+          !tritonSlotLiftedByRoutingPolicy(slots[s], compileSlots, totalOutputSlots)) {
+        auto resolveInArr = [&](int idx) -> NDArray* {
+          const int src = slots[s].wiring.inputSourceIndices[idx];
+          if (src >= 0 && src < totalOutputSlots && compileSlots != nullptr) return compileSlots[src];
+          if (src < 0 && externalInputs != nullptr) {
+            const int extIdx = -(src + 1);
+            if (extIdx >= 0 && extIdx < numExternalInputs) return externalInputs[extIdx];
+          }
+          return nullptr;
+        };
+        NDArray* pastK = resolveInArr(5);
+        NDArray* pastV = resolveInArr(6);
+        if (pastK != nullptr && pastV != nullptr &&
+            pastK->dataType() == DataType::INT8 && pastV->dataType() == DataType::INT8) {
+          out.rejections[at] =
+              "CUDA in-place quantized KV dot_product_attention_v2 stays native for fused FlashAttention";
+          if (profTiming) {
+            tScopeNs += std::chrono::duration<double, std::nano>(PlannerClock::now() - t0).count();
+            ++cntScopeRej;
+          }
+          continue;
+        }
+      }
+#endif
       // Fast-path compile-scope rejection BEFORE building a full SlotDescriptor
       // and running lane admission: on default-scope workloads (tritonCompileAll=false)
       // ~85-90% of transformer slots (MATMUL, ATTENTION, REDUCTION, LAYOUT, etc.)
