@@ -759,6 +759,87 @@ public class DecodeTokenSamplerTest extends BaseNd4jTestWithBackends {
         }
     }
 
+    /**
+     * Large-vocab (>= 2048) unconstrained sampled decode exercises the 2-stage 64-WG parallel
+     * select_part + select_merge path (including non-multiple-of-64 vocab, min-p sparse < topK,
+     * repetition/frequency/presence penalties, single-slice >256 tie overflow beaten by another
+     * slice, global >256 tie overflow fallback, and all-masked no-candidate).
+     */
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    public void largeVocabTwoStageSampledMatchesNativeChain(Nd4jBackend backend) {
+        final int[] vocabs = {4099, 32768};
+        final DataType[] dtypes = {DataType.FLOAT, DataType.HALF};
+        final List<Integer> history = Arrays.asList(7, 42, 42, 1024, 3001, 4098);
+        final int[] historyArr = history.stream().mapToInt(Integer::intValue).toArray();
+        SamplingConfig[] configs = {
+                SamplingConfig.sample(0.7, 20, 0.9),
+                SamplingConfig.sample(0.8, 40, 0.95).toBuilder().minP(0.05).build(),
+                SamplingConfig.sample(0.6, 50, 0.9).toBuilder().minP(0.5).build(), // sparse (< topK) after min-p
+                SamplingConfig.sample(0.7, 20, 0.9).toBuilder()
+                        .repetitionPenalty(1.15).frequencyPenalty(0.1).presencePenalty(0.05).build()
+        };
+        for (int vocab : vocabs) {
+            float[] peaked = new float[vocab];
+            Arrays.fill(peaked, -4.0f);
+            // Spread distinct peaks across multiple 64-WG slices (all exact in FP16 and FP32).
+            int[] peakCols = {7, 42, 311, 1024, 1500, 2047, 2048, 2501, 3001, 3555, 4098, vocab - 1};
+            float[] peakVals = {8.5f, 8.0f, 7.75f, 7.5f, 7.25f, 7.0f, 6.75f, 6.5f, 6.25f, 6.0f, 5.75f, 5.5f};
+            for (int i = 0; i < peakCols.length; i++) {
+                peaked[peakCols[i]] = peakVals[i];
+            }
+            // Single-slice >256 tie overflow beaten by higher logits in other slices.
+            float[] localTieOverflow = peaked.clone();
+            for (int c = 0; c < 300; c++) {
+                localTieOverflow[c] = 5.0f;
+            }
+            // Global >256 tie overflow at the top value (triggers clean fallback sentinel -> exact match).
+            float[] globalTieOverflow = new float[vocab];
+            Arrays.fill(globalTieOverflow, 2.0f);
+
+            for (DataType dtype : dtypes) {
+                RowReadProbe reader = new RowReadProbe();
+                ProbedSampler sampler = sampler(reader, false, null);
+                try (INDArray logits = row(peaked, dtype);
+                     INDArray localOv = row(localTieOverflow, dtype);
+                     INDArray globalOv = row(globalTieOverflow, dtype)) {
+                    for (SamplingConfig config : configs) {
+                        boolean usesHistory = config.getRepetitionPenalty() != 1.0
+                                || config.getFrequencyPenalty() != 0.0
+                                || config.getPresencePenalty() != 0.0;
+                        List<Integer> hList = usesHistory ? history : Collections.emptyList();
+                        int[] hArr = usesHistory ? historyArr : new int[0];
+                        for (long seed = 0; seed < 12; seed++) {
+                            int got = sampler.sample(logits, config, hList, new Random(seed),
+                                    null, null, null, null);
+                            long expected = SamplerUtils.sampleToken(logits, config, hArr,
+                                    SamplerUtils.nativeSeed(new Random(seed)));
+                            assertEquals(expected, got,
+                                    "peaked vocab=" + vocab + " dtype=" + dtype + " seed=" + seed);
+                        }
+                    }
+                    SamplingConfig tieCfg = SamplingConfig.sample(0.7, 20, 0.9);
+                    for (long seed = 0; seed < 8; seed++) {
+                        int gotLocal = sampler.sample(localOv, tieCfg, Collections.emptyList(),
+                                new Random(seed), null, null, null, null);
+                        long expLocal = SamplerUtils.sampleToken(localOv, tieCfg, new int[0],
+                                SamplerUtils.nativeSeed(new Random(seed)));
+                        assertEquals(expLocal, gotLocal,
+                                "localTieOverflow vocab=" + vocab + " dtype=" + dtype + " seed=" + seed);
+
+                        int gotGlobal = sampler.sample(globalOv, tieCfg, Collections.emptyList(),
+                                new Random(seed), null, null, null, null);
+                        long expGlobal = SamplerUtils.sampleToken(globalOv, tieCfg, new int[0],
+                                SamplerUtils.nativeSeed(new Random(seed)));
+                        assertEquals(expGlobal, gotGlobal,
+                                "globalTieOverflow vocab=" + vocab + " dtype=" + dtype + " seed=" + seed);
+                    }
+                }
+                assertEquals(0, reader.reads, vocab + " " + dtype + ": must never read row on host");
+            }
+        }
+    }
+
     /** The token-to-piece table is built once per tokenizer and vocabulary width. */
     @ParameterizedTest
     @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")

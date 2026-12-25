@@ -1528,6 +1528,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   static constexpr uint32_t kSampledCopyMaxGroups = 256;
   static constexpr uint32_t kSampledMaxStops = 60;
   static constexpr uint32_t kSampledSmemSurvCap = 256;
+  static constexpr uint32_t kSampledPartGroups = 64;
+  static constexpr uint32_t kSampledPartMetaStride = 5;
+  static constexpr LongType kSampledPartMinVocab = 2048;
   static constexpr LongType kSampledFallbackSentinel = -2;
 
   void releaseCachedSampled() {
@@ -1547,6 +1550,12 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     sampledFParams_ = nullptr;
     delete sampledIParams_;
     sampledIParams_ = nullptr;
+    delete sampledPartMeta_;
+    sampledPartMeta_ = nullptr;
+    delete sampledPartIdx_;
+    sampledPartIdx_ = nullptr;
+    delete sampledPartVal_;
+    sampledPartVal_ = nullptr;
     sampledDeviceId_ = -1;
     sampledDtype_ = DataType::UNKNOWN;
     sampledVocabSize_ = 0;
@@ -2140,7 +2149,856 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     return os.str();
   }
 
-  // Fast 3-stage parallel sampled decode path for topK in [1, 256], no typical-p/xtc.
+  // Stage 2a (large vocabs >= kSampledPartMinVocab): 64-workgroup parallel local top-K
+  // partitioner. Each workgroup owns a contiguous vocab slice (~3,880 elems for Qwen3.5,
+  // fitting in Mali-G715 L1 cache) and emits its exact local max + ascending-vocab top-K
+  // survivors (<= 256 per WG; if a slice has >256 ties at kThr_g, emits strictly-greater
+  // elems plus overflow flag/key so Stage 2b stays 100% bit-exact).
+  static std::string buildSampledSelectPartMlir(DataType dtype, LongType vocabSize) {
+    const bool isF16 = dtype == DataType::HALF;
+    const char* ty = isF16 ? "f16" : "f32";
+    const char* vfName = isF16 ? "%vf" : "%raw";
+    const char* vf0Name = isF16 ? "%vf0" : "%raw";
+    const LongType partChunk = (vocabSize + kSampledPartGroups - 1) / kSampledPartGroups;
+    const LongType subChunk = (partChunk + kSampledBlockThreads - 1) / kSampledBlockThreads;
+    const uint32_t metaTotal = kSampledPartGroups * kSampledPartMetaStride;
+    const uint32_t candTotal = kSampledPartGroups * kSampledSmemSurvCap;
+    std::ostringstream os;
+    os << "module {\n"
+       << "  func.func @main(%scratch: memref<" << vocabSize << "x" << ty << ">, "
+       << "%fParams: memref<16xf32>, "
+       << "%iParams: memref<64xi64>, "
+       << "%partMeta: memref<" << metaTotal << "xi32>, "
+       << "%partIdx: memref<" << candTotal << "xi64>, "
+       << "%partVal: memref<" << candTotal << "xf32>) {\n"
+       << "    %c1 = arith.constant 1 : index\n"
+       << "    %gx = arith.constant " << kSampledPartGroups << " : index\n"
+       << "    %lx = arith.constant " << kSampledBlockThreads << " : index\n"
+       << "    gpu.launch blocks(%bx, %by, %bz) in (%g0 = %gx, %g1 = %c1, %g2 = %c1)\n"
+       << "               threads(%tx, %ty, %tz) in (%l0 = %lx, %l1 = %c1, %l2 = %c1) function(@main) {\n"
+       << "      %sMax = memref.alloc() : memref<" << kSampledBlockThreads << "xf32, 3>\n"
+       << "      %sAny = memref.alloc() : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "      %sHist = memref.alloc() : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "      %sRadix = memref.alloc() : memref<16xi32, 3>\n"
+       << "      %sScalarI32 = memref.alloc() : memref<4xi32, 3>\n"
+       << "      %sSurvOff = memref.alloc() : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "      %c0 = arith.constant 0 : index\n"
+       << "      %c1_idx = arith.constant 1 : index\n"
+       << "      %c2_idx = arith.constant 2 : index\n"
+       << "      %c3_idx = arith.constant 3 : index\n"
+       << "      %c4_idx = arith.constant 4 : index\n"
+       << "      %c5_idx = arith.constant " << kSampledPartMetaStride << " : index\n"
+       << "      %c16_idx = arith.constant 16 : index\n"
+       << "      %c256_idx = arith.constant " << kSampledSmemSurvCap << " : index\n"
+       << "      %blockSz = arith.constant " << kSampledBlockThreads << " : index\n"
+       << "      %vocabIdx = arith.constant " << vocabSize << " : index\n"
+       << "      %partChunkIdx = arith.constant " << partChunk << " : index\n"
+       << "      %subChunkIdx = arith.constant " << subChunk << " : index\n"
+       << "      %c0_i32 = arith.constant 0 : i32\n"
+       << "      %c1_i32 = arith.constant 1 : i32\n"
+       << "      %c4_i32 = arith.constant 4 : i32\n"
+       << "      %c15_i32 = arith.constant 15 : i32\n"
+       << "      %c256_i32 = arith.constant " << kSampledSmemSurvCap << " : i32\n"
+       << "      %signI32 = arith.constant -2147483648 : i32\n"
+       << "      %neg1I32 = arith.constant -1 : i32\n"
+       << "      %zeroF = arith.constant 0.0 : f32\n"
+       << "      %fltMax = arith.constant 3.4028234663852886e+38 : f32\n"
+       << "      %negFltMax = arith.constant -3.4028234663852886e+38 : f32\n";
+    if (isF16) {
+      os << "      %sentF32 = arith.constant -65504.0 : f32\n";
+    } else {
+      os << "      %negOne = arith.constant -1.0 : f32\n"
+         << "      %sentF32 = arith.divf %negOne, %zeroF : f32\n";
+    }
+    os << "      %invTemp = memref.load %fParams[%c0] : memref<16xf32>\n"
+       << "      %logMinP = memref.load %fParams[%c2_idx] : memref<16xf32>\n"
+       << "      %topKI64 = memref.load %iParams[%c0] : memref<64xi64>\n"
+       << "      %topKI32 = arith.trunci %topKI64 : i64 to i32\n"
+       << "      %minPActI64 = memref.load %iParams[%c3_idx] : memref<64xi64>\n"
+       << "      %c0_i64 = arith.constant 0 : i64\n"
+       << "      %minPAct = arith.cmpi ne, %minPActI64, %c0_i64 : i64\n"
+       << "      %pOrig = arith.muli %bx, %partChunkIdx : index\n"
+       << "      %pOrigLtV = arith.cmpi ult, %pOrig, %vocabIdx : index\n"
+       << "      %pStart = arith.select %pOrigLtV, %pOrig, %vocabIdx : index\n"
+       << "      %pEnd0 = arith.addi %pStart, %partChunkIdx : index\n"
+       << "      %pEndLtV = arith.cmpi ult, %pEnd0, %vocabIdx : index\n"
+       << "      %pEnd = arith.select %pEndLtV, %pEnd0, %vocabIdx : index\n"
+       << "      %mBase = arith.muli %bx, %c5_idx : index\n"
+       << "      %mOff1 = arith.addi %mBase, %c1_idx : index\n"
+       << "      %mOff2 = arith.addi %mBase, %c2_idx : index\n"
+       << "      %mOff3 = arith.addi %mBase, %c3_idx : index\n"
+       << "      %mOff4 = arith.addi %mBase, %c4_idx : index\n"
+       << "      %outBase = arith.muli %bx, %c256_idx : index\n"
+       << "      %pStartTx = arith.addi %pStart, %tx : index\n"
+       << "      %p1:2 = scf.for %i = %pStartTx to %pEnd step %blockSz iter_args(%lMax = %sentF32, %lAny = %c0_i32) -> (f32, i32) {\n"
+       << "        %raw = memref.load %scratch[%i] : memref<" << vocabSize << "x" << ty << ">\n";
+    if (isF16) {
+      os << "        %vf = arith.extf %raw : f16 to f32\n";
+    }
+    os << "        %unm = arith.cmpf ogt, " << vfName << ", %sentF32 : f32\n"
+       << "        %noAny = arith.cmpi eq, %lAny, %c0_i32 : i32\n"
+       << "        %gt = arith.cmpf ogt, " << vfName << ", %lMax : f32\n"
+       << "        %bet = arith.ori %noAny, %gt : i1\n"
+       << "        %tk = arith.andi %unm, %bet : i1\n"
+       << "        %nMax = arith.select %tk, " << vfName << ", %lMax : f32\n"
+       << "        %nAny = arith.select %unm, %c1_i32, %lAny : i32\n"
+       << "        scf.yield %nMax, %nAny : f32, i32\n"
+       << "      }\n"
+       << "      memref.store %p1#0, %sMax[%tx] : memref<" << kSampledBlockThreads << "xf32, 3>\n"
+       << "      memref.store %p1#1, %sAny[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "      gpu.barrier\n";
+    for (uint32_t st = kSampledBlockThreads / 2; st >= 1; st >>= 1) {
+      os << "      %mSt" << st << " = arith.constant " << st << " : index\n"
+         << "      %mAct" << st << " = arith.cmpi ult, %tx, %mSt" << st << " : index\n"
+         << "      scf.if %mAct" << st << " {\n"
+         << "        %pIdx = arith.addi %tx, %mSt" << st << " : index\n"
+         << "        %aV = memref.load %sMax[%tx] : memref<" << kSampledBlockThreads << "xf32, 3>\n"
+         << "        %aA = memref.load %sAny[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+         << "        %bV = memref.load %sMax[%pIdx] : memref<" << kSampledBlockThreads << "xf32, 3>\n"
+         << "        %bA = memref.load %sAny[%pIdx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+         << "        %bHas = arith.cmpi ne, %bA, %c0_i32 : i32\n"
+         << "        %aNo = arith.cmpi eq, %aA, %c0_i32 : i32\n"
+         << "        %bGt = arith.cmpf ogt, %bV, %aV : f32\n"
+         << "        %takeB = arith.andi %bHas, %aNo : i1\n"
+         << "        %takeB2 = arith.andi %bHas, %bGt : i1\n"
+         << "        %pickB = arith.ori %takeB, %takeB2 : i1\n"
+         << "        %mV = arith.select %pickB, %bV, %aV : f32\n"
+         << "        %mA = arith.ori %aA, %bA : i32\n"
+         << "        memref.store %mV, %sMax[%tx] : memref<" << kSampledBlockThreads << "xf32, 3>\n"
+         << "        memref.store %mA, %sAny[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+         << "      }\n"
+         << "      gpu.barrier\n";
+    }
+    os << "      %wgMax = memref.load %sMax[%c0] : memref<" << kSampledBlockThreads << "xf32, 3>\n"
+       << "      %wgAny = memref.load %sAny[%c0] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "      %hasWgAny = arith.cmpi ne, %wgAny, %c0_i32 : i32\n"
+       << "      %isT0 = arith.cmpi eq, %tx, %c0 : index\n"
+       << "      scf.if %hasWgAny {\n"
+       << "        %histBase = arith.muli %tx, %c16_idx : index\n"
+       << "        %c8_idx = arith.constant 8 : index\n"
+       << "        %c28_i32 = arith.constant 28 : i32\n"
+       << "        %cIntMax = arith.constant 2147483647 : i32\n"
+       << "        %radRes:3 = scf.for %pass = %c0 to %c8_idx step %c1_idx "
+       << "iter_args(%kThr = %c0_i32, %rem = %topKI32, %pMask = %c0_i32) -> (i32, i32, i32) {\n"
+       << "          %passI32 = arith.index_cast %pass : index to i32\n"
+       << "          %pass4 = arith.muli %passI32, %c4_i32 : i32\n"
+       << "          %shift = arith.subi %c28_i32, %pass4 : i32\n"
+       << "          scf.for %b = %c0 to %c16_idx step %c1_idx {\n"
+       << "            %hSlot = arith.addi %histBase, %b : index\n"
+       << "            memref.store %c0_i32, %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "          }\n"
+       << "          scf.for %i = %pStartTx to %pEnd step %blockSz {\n"
+       << "            %raw = memref.load %scratch[%i] : memref<" << vocabSize << "x" << ty << ">\n";
+    if (isF16) {
+      os << "            %vf0 = arith.extf %raw : f16 to f32\n";
+    }
+    os << "            %unm0 = arith.cmpf ogt, " << vf0Name << ", %sentF32 : f32\n"
+       << "            %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
+       << "            %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "            %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
+       << "            %isUnm = arith.andi %unm0, %passMin : i1\n"
+       << "            scf.if %isUnm {\n"
+       << "              %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
+       << "              %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "              %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "              %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "              %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "              %bits = arith.bitcast %tv : f32 to i32\n"
+       << "              %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "              %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "              %pk = arith.xori %bits, %xMask : i32\n"
+       << "              %pref = arith.andi %pk, %pMask : i32\n"
+       << "              %pmatch = arith.cmpi eq, %pref, %kThr : i32\n"
+       << "              scf.if %pmatch {\n"
+       << "                %sh = arith.shrui %pk, %shift : i32\n"
+       << "                %nib = arith.andi %sh, %c15_i32 : i32\n"
+       << "                %nibIdx = arith.index_cast %nib : i32 to index\n"
+       << "                %hSlot = arith.addi %histBase, %nibIdx : index\n"
+       << "                %oldC = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "                %newC = arith.addi %oldC, %c1_i32 : i32\n"
+       << "                memref.store %newC, %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "              }\n"
+       << "            }\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          %isBinLane = arith.cmpi ult, %tx, %c16_idx : index\n"
+       << "          scf.if %isBinLane {\n"
+       << "            %binSum = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
+       << "              %tOff = arith.muli %t, %c16_idx : index\n"
+       << "              %hSlot = arith.addi %tOff, %tx : index\n"
+       << "              %cVal = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "              %s2 = arith.addi %acc, %cVal : i32\n"
+       << "              scf.yield %s2 : i32\n"
+       << "            }\n"
+       << "            memref.store %binSum, %sRadix[%tx] : memref<16xi32, 3>\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          scf.if %isT0 {\n"
+       << "            %pick:3 = scf.for %bi = %c0 to %c16_idx step %c1_idx "
+       << "iter_args(%ch = %c0_i32, %rm = %rem, %done = %c0_i32) -> (i32, i32, i32) {\n"
+       << "              %revIdx = arith.subi %c16_idx, %c1_idx : index\n"
+       << "              %bIdx = arith.subi %revIdx, %bi : index\n"
+       << "              %bI32 = arith.index_cast %bIdx : index to i32\n"
+       << "              %notDone = arith.cmpi eq, %done, %c0_i32 : i32\n"
+       << "              %bCnt = memref.load %sRadix[%bIdx] : memref<16xi32, 3>\n"
+       << "              %geRem = arith.cmpi sge, %bCnt, %rm : i32\n"
+       << "              %takeNow = arith.andi %notDone, %geRem : i1\n"
+       << "              %nCh = arith.select %takeNow, %bI32, %ch : i32\n"
+       << "              %nDone = arith.select %takeNow, %c1_i32, %done : i32\n"
+       << "              %rmSub = arith.subi %rm, %bCnt : i32\n"
+       << "              %doSub = arith.xori %takeNow, %notDone : i1\n"
+       << "              %nRm = arith.select %doSub, %rmSub, %rm : i32\n"
+       << "              scf.yield %nCh, %nRm, %nDone : i32, i32, i32\n"
+       << "            }\n"
+       << "            %foundBin = arith.cmpi ne, %pick#2, %c0_i32 : i32\n"
+       << "            %chSh = arith.shli %pick#0, %shift : i32\n"
+       << "            %nKey0 = arith.ori %kThr, %chSh : i32\n"
+       << "            %nKey = arith.select %foundBin, %nKey0, %c0_i32 : i32\n"
+       << "            %nRmF = arith.select %foundBin, %pick#1, %cIntMax : i32\n"
+       << "            memref.store %nKey, %sScalarI32[%c0] : memref<4xi32, 3>\n"
+       << "            memref.store %nRmF, %sScalarI32[%c1_idx] : memref<4xi32, 3>\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          %kNext = memref.load %sScalarI32[%c0] : memref<4xi32, 3>\n"
+       << "          %rNext = memref.load %sScalarI32[%c1_idx] : memref<4xi32, 3>\n"
+       << "          %mBit = arith.shli %c15_i32, %shift : i32\n"
+       << "          %mNext = arith.ori %pMask, %mBit : i32\n"
+       << "          scf.yield %kNext, %rNext, %mNext : i32, i32, i32\n"
+       << "        }\n"
+       << "        %txOff = arith.muli %tx, %subChunkIdx : index\n"
+       << "        %orig = arith.addi %pStart, %txOff : index\n"
+       << "        %oLtE = arith.cmpi ult, %orig, %pEnd : index\n"
+       << "        %cStart = arith.select %oLtE, %orig, %pEnd : index\n"
+       << "        %cEnd0 = arith.addi %cStart, %subChunkIdx : index\n"
+       << "        %eLtE = arith.cmpi ult, %cEnd0, %pEnd : index\n"
+       << "        %cEnd = arith.select %eLtE, %cEnd0, %pEnd : index\n"
+       << "        %localSurv = scf.for %v = %cStart to %cEnd step %c1_idx iter_args(%cnt = %c0_i32) -> (i32) {\n"
+       << "          %raw = memref.load %scratch[%v] : memref<" << vocabSize << "x" << ty << ">\n";
+    if (isF16) {
+      os << "          %vf0 = arith.extf %raw : f16 to f32\n";
+    }
+    os << "          %unm0 = arith.cmpf ogt, " << vf0Name << ", %sentF32 : f32\n"
+       << "          %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
+       << "          %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "          %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
+       << "          %isUnm = arith.andi %unm0, %passMin : i1\n"
+       << "          %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
+       << "          %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "          %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "          %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "          %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "          %bits = arith.bitcast %tv : f32 to i32\n"
+       << "          %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "          %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "          %pk = arith.xori %bits, %xMask : i32\n"
+       << "          %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
+       << "          %surv = arith.andi %isUnm, %kOk : i1\n"
+       << "          %cPlus = arith.addi %cnt, %c1_i32 : i32\n"
+       << "          %nCnt = arith.select %surv, %cPlus, %cnt : i32\n"
+       << "          scf.yield %nCnt : i32\n"
+       << "        }\n"
+       << "        memref.store %localSurv, %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "        gpu.barrier\n"
+       << "        scf.if %isT0 {\n"
+       << "          %tot = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%run = %c0_i32) -> (i32) {\n"
+       << "            %cT = memref.load %sSurvOff[%t] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "            memref.store %run, %sSurvOff[%t] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "            %nRun = arith.addi %run, %cT : i32\n"
+       << "            scf.yield %nRun : i32\n"
+       << "          }\n"
+       << "          memref.store %tot, %sScalarI32[%c2_idx] : memref<4xi32, 3>\n"
+       << "        }\n"
+       << "        gpu.barrier\n"
+       << "        %totalSurv = memref.load %sScalarI32[%c2_idx] : memref<4xi32, 3>\n"
+       << "        %fitsCap = arith.cmpi sle, %totalSurv, %c256_i32 : i32\n"
+       << "        %wgMaxBits = arith.bitcast %wgMax : f32 to i32\n"
+       << "        scf.if %fitsCap {\n"
+       << "          %hasLocal = arith.cmpi sgt, %localSurv, %c0_i32 : i32\n"
+       << "          scf.if %hasLocal {\n"
+       << "            %baseOffI32 = memref.load %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "            %baseOff = arith.index_cast %baseOffI32 : i32 to index\n"
+       << "            %endDst = scf.for %v = %cStart to %cEnd step %c1_idx iter_args(%dst = %baseOff) -> (index) {\n"
+       << "              %raw = memref.load %scratch[%v] : memref<" << vocabSize << "x" << ty << ">\n";
+    if (isF16) {
+      os << "              %vf0 = arith.extf %raw : f16 to f32\n";
+    }
+    os << "              %unm0 = arith.cmpf ogt, " << vf0Name << ", %sentF32 : f32\n"
+       << "              %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
+       << "              %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "              %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
+       << "              %isUnm = arith.andi %unm0, %passMin : i1\n"
+       << "              %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
+       << "              %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "              %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "              %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "              %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "              %bits = arith.bitcast %tv : f32 to i32\n"
+       << "              %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "              %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "              %pk = arith.xori %bits, %xMask : i32\n"
+       << "              %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
+       << "              %surv = arith.andi %isUnm, %kOk : i1\n"
+       << "              %nDst = scf.if %surv -> (index) {\n"
+       << "                %vI64 = arith.index_cast %v : index to i64\n"
+       << "                %slot = arith.addi %outBase, %dst : index\n"
+       << "                memref.store %vI64, %partIdx[%slot] : memref<" << candTotal << "xi64>\n"
+       << "                memref.store " << vf0Name << ", %partVal[%slot] : memref<" << candTotal << "xf32>\n"
+       << "                %d1 = arith.addi %dst, %c1_idx : index\n"
+       << "                scf.yield %d1 : index\n"
+       << "              } else {\n"
+       << "                scf.yield %dst : index\n"
+       << "              }\n"
+       << "              scf.yield %nDst : index\n"
+       << "            }\n"
+       << "          }\n"
+       << "          scf.if %isT0 {\n"
+       << "            memref.store %c1_i32, %partMeta[%mBase] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %wgMaxBits, %partMeta[%mOff1] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %totalSurv, %partMeta[%mOff2] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %c0_i32, %partMeta[%mOff3] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %c0_i32, %partMeta[%mOff4] : memref<" << metaTotal << "xi32>\n"
+       << "          }\n"
+       << "        } else {\n"
+       << "          %strictLocal = scf.for %v = %cStart to %cEnd step %c1_idx iter_args(%cnt = %c0_i32) -> (i32) {\n"
+       << "            %raw = memref.load %scratch[%v] : memref<" << vocabSize << "x" << ty << ">\n";
+    if (isF16) {
+      os << "            %vf0 = arith.extf %raw : f16 to f32\n";
+    }
+    os << "            %unm0 = arith.cmpf ogt, " << vf0Name << ", %sentF32 : f32\n"
+       << "            %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
+       << "            %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "            %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
+       << "            %isUnm = arith.andi %unm0, %passMin : i1\n"
+       << "            %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
+       << "            %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "            %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "            %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "            %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "            %bits = arith.bitcast %tv : f32 to i32\n"
+       << "            %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "            %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "            %pk = arith.xori %bits, %xMask : i32\n"
+       << "            %kGt = arith.cmpi ugt, %pk, %radRes#0 : i32\n"
+       << "            %surv = arith.andi %isUnm, %kGt : i1\n"
+       << "            %cPlus = arith.addi %cnt, %c1_i32 : i32\n"
+       << "            %nCnt = arith.select %surv, %cPlus, %cnt : i32\n"
+       << "            scf.yield %nCnt : i32\n"
+       << "          }\n"
+       << "          memref.store %strictLocal, %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "          gpu.barrier\n"
+       << "          scf.if %isT0 {\n"
+       << "            %totS = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%run = %c0_i32) -> (i32) {\n"
+       << "              %cT = memref.load %sSurvOff[%t] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "              memref.store %run, %sSurvOff[%t] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "              %nRun = arith.addi %run, %cT : i32\n"
+       << "              scf.yield %nRun : i32\n"
+       << "            }\n"
+       << "            memref.store %totS, %sScalarI32[%c3_idx] : memref<4xi32, 3>\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          %strictTot = memref.load %sScalarI32[%c3_idx] : memref<4xi32, 3>\n"
+       << "          %hasStrict = arith.cmpi sgt, %strictLocal, %c0_i32 : i32\n"
+       << "          scf.if %hasStrict {\n"
+       << "            %baseOffI32 = memref.load %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "            %baseOff = arith.index_cast %baseOffI32 : i32 to index\n"
+       << "            %endDst = scf.for %v = %cStart to %cEnd step %c1_idx iter_args(%dst = %baseOff) -> (index) {\n"
+       << "              %raw = memref.load %scratch[%v] : memref<" << vocabSize << "x" << ty << ">\n";
+    if (isF16) {
+      os << "              %vf0 = arith.extf %raw : f16 to f32\n";
+    }
+    os << "              %unm0 = arith.cmpf ogt, " << vf0Name << ", %sentF32 : f32\n"
+       << "              %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
+       << "              %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "              %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
+       << "              %isUnm = arith.andi %unm0, %passMin : i1\n"
+       << "              %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
+       << "              %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "              %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "              %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "              %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "              %bits = arith.bitcast %tv : f32 to i32\n"
+       << "              %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "              %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "              %pk = arith.xori %bits, %xMask : i32\n"
+       << "              %kGt = arith.cmpi ugt, %pk, %radRes#0 : i32\n"
+       << "              %surv = arith.andi %isUnm, %kGt : i1\n"
+       << "              %nDst = scf.if %surv -> (index) {\n"
+       << "                %vI64 = arith.index_cast %v : index to i64\n"
+       << "                %slot = arith.addi %outBase, %dst : index\n"
+       << "                memref.store %vI64, %partIdx[%slot] : memref<" << candTotal << "xi64>\n"
+       << "                memref.store " << vf0Name << ", %partVal[%slot] : memref<" << candTotal << "xf32>\n"
+       << "                %d1 = arith.addi %dst, %c1_idx : index\n"
+       << "                scf.yield %d1 : index\n"
+       << "              } else {\n"
+       << "                scf.yield %dst : index\n"
+       << "              }\n"
+       << "              scf.yield %nDst : index\n"
+       << "            }\n"
+       << "          }\n"
+       << "          scf.if %isT0 {\n"
+       << "            memref.store %c1_i32, %partMeta[%mBase] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %wgMaxBits, %partMeta[%mOff1] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %strictTot, %partMeta[%mOff2] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %c1_i32, %partMeta[%mOff3] : memref<" << metaTotal << "xi32>\n"
+       << "            memref.store %radRes#0, %partMeta[%mOff4] : memref<" << metaTotal << "xi32>\n"
+       << "          }\n"
+       << "        }\n"
+       << "      } else {\n"
+       << "        scf.if %isT0 {\n"
+       << "          memref.store %c0_i32, %partMeta[%mBase] : memref<" << metaTotal << "xi32>\n"
+       << "          memref.store %c0_i32, %partMeta[%mOff1] : memref<" << metaTotal << "xi32>\n"
+       << "          memref.store %c0_i32, %partMeta[%mOff2] : memref<" << metaTotal << "xi32>\n"
+       << "          memref.store %c0_i32, %partMeta[%mOff3] : memref<" << metaTotal << "xi32>\n"
+       << "          memref.store %c0_i32, %partMeta[%mOff4] : memref<" << metaTotal << "xi32>\n"
+       << "        }\n"
+       << "      }\n"
+       << "      gpu.terminator\n"
+       << "    }\n"
+       << "    return\n"
+       << "  }\n"
+       << "}\n";
+    return os.str();
+  }
+
+  // Stage 2b (large vocabs >= kSampledPartMinVocab): 1-workgroup exact merge over the
+  // <= 64*256 (typically ~1,280) pre-filtered ascending-vocab candidates from Stage 2a.
+  // Applies exact global min-p, 8-pass radix top-K, tie-overflow verification, softmax,
+  // top-P binary search, and Philox multinomial draw — 100% bit-exact with Stage 2.
+  static std::string buildSampledSelectMergeMlir(LongType vocabSize) {
+    const uint32_t metaTotal = kSampledPartGroups * kSampledPartMetaStride;
+    const uint32_t candTotal = kSampledPartGroups * kSampledSmemSurvCap;
+    std::ostringstream os;
+    os << "module {\n"
+       << "  func.func @main(%partMeta: memref<" << metaTotal << "xi32>, "
+       << "%partIdx: memref<" << candTotal << "xi64>, "
+       << "%partVal: memref<" << candTotal << "xf32>, "
+       << "%fParams: memref<16xf32>, "
+       << "%iParams: memref<64xi64>, "
+       << "%outTok: memref<1xi64>) {\n"
+       << "    %c1 = arith.constant 1 : index\n"
+       << "    %lx = arith.constant " << kSampledBlockThreads << " : index\n"
+       << "    gpu.launch blocks(%bx, %by, %bz) in (%g0 = %c1, %g1 = %c1, %g2 = %c1)\n"
+       << "               threads(%tx, %ty, %tz) in (%l0 = %lx, %l1 = %c1, %l2 = %c1) function(@main) {\n"
+       << "      %sMax = memref.alloc() : memref<" << kSampledPartGroups << "xf32, 3>\n"
+       << "      %sAny = memref.alloc() : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "      %sCnt = memref.alloc() : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "      %sOvF = memref.alloc() : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "      %sOvK = memref.alloc() : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "      %sHist = memref.alloc() : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "      %sRadix = memref.alloc() : memref<16xi32, 3>\n"
+       << "      %sScalarI32 = memref.alloc() : memref<4xi32, 3>\n"
+       << "      %sSurvOff = memref.alloc() : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "      %sSurvIdx = memref.alloc() : memref<" << kSampledSmemSurvCap << "xi64, 3>\n"
+       << "      %sSurvW = memref.alloc() : memref<" << kSampledSmemSurvCap << "xf32, 3>\n"
+       << "      %c0 = arith.constant 0 : index\n"
+       << "      %c1_idx = arith.constant 1 : index\n"
+       << "      %c2_idx = arith.constant 2 : index\n"
+       << "      %c3_idx = arith.constant 3 : index\n"
+       << "      %c4_idx = arith.constant 4 : index\n"
+       << "      %c5_idx = arith.constant " << kSampledPartMetaStride << " : index\n"
+       << "      %c6_idx = arith.constant 6 : index\n"
+       << "      %c16_idx = arith.constant 16 : index\n"
+       << "      %c32_idx = arith.constant 32 : index\n"
+       << "      %c64_idx = arith.constant " << kSampledPartGroups << " : index\n"
+       << "      %c256_idx = arith.constant " << kSampledSmemSurvCap << " : index\n"
+       << "      %blockSz = arith.constant " << kSampledBlockThreads << " : index\n"
+       << "      %vocabI64 = arith.constant " << vocabSize << " : i64\n"
+       << "      %fallbackI64 = arith.constant " << kSampledFallbackSentinel << " : i64\n"
+       << "      %c0_i32 = arith.constant 0 : i32\n"
+       << "      %c1_i32 = arith.constant 1 : i32\n"
+       << "      %c4_i32 = arith.constant 4 : i32\n"
+       << "      %c15_i32 = arith.constant 15 : i32\n"
+       << "      %c256_i32 = arith.constant " << kSampledSmemSurvCap << " : i32\n"
+       << "      %cIntMax = arith.constant 2147483647 : i32\n"
+       << "      %signI32 = arith.constant -2147483648 : i32\n"
+       << "      %neg1I32 = arith.constant -1 : i32\n"
+       << "      %zeroF = arith.constant 0.0 : f32\n"
+       << "      %halfF = arith.constant 0.5 : f32\n"
+       << "      %oneF = arith.constant 1.0 : f32\n"
+       << "      %expFloor = arith.constant -88.0 : f32\n"
+       << "      %fltMax = arith.constant 3.4028234663852886e+38 : f32\n"
+       << "      %negFltMax = arith.constant -3.4028234663852886e+38 : f32\n"
+       << "      %negOne = arith.constant -1.0 : f32\n"
+       << "      %sentF32 = arith.divf %negOne, %zeroF : f32\n"
+       << "      %invTemp = memref.load %fParams[%c0] : memref<16xf32>\n"
+       << "      %topP = memref.load %fParams[%c1_idx] : memref<16xf32>\n"
+       << "      %logMinP = memref.load %fParams[%c2_idx] : memref<16xf32>\n"
+       << "      %uDraw = memref.load %fParams[%c6_idx] : memref<16xf32>\n"
+       << "      %topKI64 = memref.load %iParams[%c0] : memref<64xi64>\n"
+       << "      %topKI32 = arith.trunci %topKI64 : i64 to i32\n"
+       << "      %minPActI64 = memref.load %iParams[%c3_idx] : memref<64xi64>\n"
+       << "      %c0_i64 = arith.constant 0 : i64\n"
+       << "      %minPAct = arith.cmpi ne, %minPActI64, %c0_i64 : i64\n"
+       << "      %isGrpLane = arith.cmpi ult, %tx, %c64_idx : index\n"
+       << "      scf.if %isGrpLane {\n"
+       << "        %mBase = arith.muli %tx, %c5_idx : index\n"
+       << "        %m1 = arith.addi %mBase, %c1_idx : index\n"
+       << "        %m2 = arith.addi %mBase, %c2_idx : index\n"
+       << "        %m3 = arith.addi %mBase, %c3_idx : index\n"
+       << "        %m4 = arith.addi %mBase, %c4_idx : index\n"
+       << "        %gAny = memref.load %partMeta[%mBase] : memref<" << metaTotal << "xi32>\n"
+       << "        %gMaxBits = memref.load %partMeta[%m1] : memref<" << metaTotal << "xi32>\n"
+       << "        %gMaxF = arith.bitcast %gMaxBits : i32 to f32\n"
+       << "        %gCnt = memref.load %partMeta[%m2] : memref<" << metaTotal << "xi32>\n"
+       << "        %gOvF = memref.load %partMeta[%m3] : memref<" << metaTotal << "xi32>\n"
+       << "        %gOvK = memref.load %partMeta[%m4] : memref<" << metaTotal << "xi32>\n"
+       << "        memref.store %gAny, %sAny[%tx] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "        memref.store %gMaxF, %sMax[%tx] : memref<" << kSampledPartGroups << "xf32, 3>\n"
+       << "        memref.store %gCnt, %sCnt[%tx] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "        memref.store %gOvF, %sOvF[%tx] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "        memref.store %gOvK, %sOvK[%tx] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "      }\n"
+       << "      gpu.barrier\n"
+       << "      %isT0 = arith.cmpi eq, %tx, %c0 : index\n"
+       << "      scf.if %isT0 {\n"
+       << "        %gRed:2 = scf.for %g = %c0 to %c64_idx step %c1_idx iter_args(%rMax = %sentF32, %rAny = %c0_i32) -> (f32, i32) {\n"
+       << "          %ga = memref.load %sAny[%g] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "          %gm = memref.load %sMax[%g] : memref<" << kSampledPartGroups << "xf32, 3>\n"
+       << "          %gHas = arith.cmpi ne, %ga, %c0_i32 : i32\n"
+       << "          %rNo = arith.cmpi eq, %rAny, %c0_i32 : i32\n"
+       << "          %gGt = arith.cmpf ogt, %gm, %rMax : f32\n"
+       << "          %tk0 = arith.andi %gHas, %rNo : i1\n"
+       << "          %tk1 = arith.andi %gHas, %gGt : i1\n"
+       << "          %tk = arith.ori %tk0, %tk1 : i1\n"
+       << "          %nMax = arith.select %tk, %gm, %rMax : f32\n"
+       << "          %nAny = arith.ori %rAny, %ga : i32\n"
+       << "          scf.yield %nMax, %nAny : f32, i32\n"
+       << "        }\n"
+       << "        %rMaxBits = arith.bitcast %gRed#0 : f32 to i32\n"
+       << "        memref.store %rMaxBits, %sScalarI32[%c0] : memref<4xi32, 3>\n"
+       << "        memref.store %gRed#1, %sScalarI32[%c1_idx] : memref<4xi32, 3>\n"
+       << "      }\n"
+       << "      gpu.barrier\n"
+       << "      %rawMaxBits = memref.load %sScalarI32[%c0] : memref<4xi32, 3>\n"
+       << "      %rawMax = arith.bitcast %rawMaxBits : i32 to f32\n"
+       << "      %anyGlobal = memref.load %sScalarI32[%c1_idx] : memref<4xi32, 3>\n"
+       << "      %hasAnyGlobal = arith.cmpi ne, %anyGlobal, %c0_i32 : i32\n"
+       << "      scf.if %hasAnyGlobal {\n"
+       << "        %rmRaw = arith.mulf %rawMax, %invTemp : f32\n"
+       << "        %rmHi = arith.cmpf ogt, %rmRaw, %fltMax : f32\n"
+       << "        %rmLo = arith.cmpf olt, %rmRaw, %negFltMax : f32\n"
+       << "        %rm1 = arith.select %rmHi, %fltMax, %rmRaw : f32\n"
+       << "        %rowMax = arith.select %rmLo, %negFltMax, %rm1 : f32\n"
+       << "        %histBase = arith.muli %tx, %c16_idx : index\n"
+       << "        %c8_idx = arith.constant 8 : index\n"
+       << "        %c28_i32 = arith.constant 28 : i32\n"
+       << "        %radRes:3 = scf.for %pass = %c0 to %c8_idx step %c1_idx "
+       << "iter_args(%kThr = %c0_i32, %rem = %topKI32, %pMask = %c0_i32) -> (i32, i32, i32) {\n"
+       << "          %passI32 = arith.index_cast %pass : index to i32\n"
+       << "          %pass4 = arith.muli %passI32, %c4_i32 : i32\n"
+       << "          %shift = arith.subi %c28_i32, %pass4 : i32\n"
+       << "          scf.for %b = %c0 to %c16_idx step %c1_idx {\n"
+       << "            %hSlot = arith.addi %histBase, %b : index\n"
+       << "            memref.store %c0_i32, %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "          }\n"
+       << "          scf.for %g = %c0 to %c64_idx step %c1_idx {\n"
+       << "            %gCntI32 = memref.load %sCnt[%g] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "            %gCnt = arith.index_cast %gCntI32 : i32 to index\n"
+       << "            %gBase = arith.muli %g, %c256_idx : index\n"
+       << "            scf.for %k = %tx to %gCnt step %blockSz {\n"
+       << "              %slot = arith.addi %gBase, %k : index\n"
+       << "              %vf0 = memref.load %partVal[%slot] : memref<" << candTotal << "xf32>\n"
+       << "              %diffMin = arith.subf %vf0, %rawMax : f32\n"
+       << "              %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "              %cTrue = arith.constant true\n"
+       << "              %isUnm = arith.select %minPAct, %keepMin, %cTrue : i1\n"
+       << "              scf.if %isUnm {\n"
+       << "                %tv0 = arith.mulf %vf0, %invTemp : f32\n"
+       << "                %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "                %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "                %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "                %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "                %bits = arith.bitcast %tv : f32 to i32\n"
+       << "                %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "                %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "                %pk = arith.xori %bits, %xMask : i32\n"
+       << "                %pref = arith.andi %pk, %pMask : i32\n"
+       << "                %pmatch = arith.cmpi eq, %pref, %kThr : i32\n"
+       << "                scf.if %pmatch {\n"
+       << "                  %sh = arith.shrui %pk, %shift : i32\n"
+       << "                  %nib = arith.andi %sh, %c15_i32 : i32\n"
+       << "                  %nibIdx = arith.index_cast %nib : i32 to index\n"
+       << "                  %hSlot = arith.addi %histBase, %nibIdx : index\n"
+       << "                  %oldC = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "                  %newC = arith.addi %oldC, %c1_i32 : i32\n"
+       << "                  memref.store %newC, %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "                }\n"
+       << "              }\n"
+       << "            }\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          %isBinLane = arith.cmpi ult, %tx, %c16_idx : index\n"
+       << "          scf.if %isBinLane {\n"
+       << "            %binSum = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
+       << "              %tOff = arith.muli %t, %c16_idx : index\n"
+       << "              %hSlot = arith.addi %tOff, %tx : index\n"
+       << "              %cVal = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "              %s2 = arith.addi %acc, %cVal : i32\n"
+       << "              scf.yield %s2 : i32\n"
+       << "            }\n"
+       << "            memref.store %binSum, %sRadix[%tx] : memref<16xi32, 3>\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          scf.if %isT0 {\n"
+       << "            %pick:3 = scf.for %bi = %c0 to %c16_idx step %c1_idx "
+       << "iter_args(%ch = %c0_i32, %rm = %rem, %done = %c0_i32) -> (i32, i32, i32) {\n"
+       << "              %revIdx = arith.subi %c16_idx, %c1_idx : index\n"
+       << "              %bIdx = arith.subi %revIdx, %bi : index\n"
+       << "              %bI32 = arith.index_cast %bIdx : index to i32\n"
+       << "              %notDone = arith.cmpi eq, %done, %c0_i32 : i32\n"
+       << "              %bCnt = memref.load %sRadix[%bIdx] : memref<16xi32, 3>\n"
+       << "              %geRem = arith.cmpi sge, %bCnt, %rm : i32\n"
+       << "              %takeNow = arith.andi %notDone, %geRem : i1\n"
+       << "              %nCh = arith.select %takeNow, %bI32, %ch : i32\n"
+       << "              %nDone = arith.select %takeNow, %c1_i32, %done : i32\n"
+       << "              %rmSub = arith.subi %rm, %bCnt : i32\n"
+       << "              %doSub = arith.xori %takeNow, %notDone : i1\n"
+       << "              %nRm = arith.select %doSub, %rmSub, %rm : i32\n"
+       << "              scf.yield %nCh, %nRm, %nDone : i32, i32, i32\n"
+       << "            }\n"
+       << "            %foundBin = arith.cmpi ne, %pick#2, %c0_i32 : i32\n"
+       << "            %chSh = arith.shli %pick#0, %shift : i32\n"
+       << "            %nKey0 = arith.ori %kThr, %chSh : i32\n"
+       << "            %nKey = arith.select %foundBin, %nKey0, %c0_i32 : i32\n"
+       << "            %nRmF = arith.select %foundBin, %pick#1, %cIntMax : i32\n"
+       << "            memref.store %nKey, %sScalarI32[%c0] : memref<4xi32, 3>\n"
+       << "            memref.store %nRmF, %sScalarI32[%c1_idx] : memref<4xi32, 3>\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          %kNext = memref.load %sScalarI32[%c0] : memref<4xi32, 3>\n"
+       << "          %rNext = memref.load %sScalarI32[%c1_idx] : memref<4xi32, 3>\n"
+       << "          %mBit = arith.shli %c15_i32, %shift : i32\n"
+       << "          %mNext = arith.ori %pMask, %mBit : i32\n"
+       << "          scf.yield %kNext, %rNext, %mNext : i32, i32, i32\n"
+       << "        }\n"
+       << "        scf.if %isT0 {\n"
+       << "          %minPKey = scf.if %minPAct -> (i32) {\n"
+       << "            %mc0 = arith.addf %rawMax, %logMinP : f32\n"
+       << "            %mcHi = arith.cmpf ogt, %mc0, %fltMax : f32\n"
+       << "            %mcLo = arith.cmpf olt, %mc0, %negFltMax : f32\n"
+       << "            %mc1 = arith.select %mcHi, %fltMax, %mc0 : f32\n"
+       << "            %mc = arith.select %mcLo, %negFltMax, %mc1 : f32\n"
+       << "            %mt0 = arith.mulf %mc, %invTemp : f32\n"
+       << "            %mtHi = arith.cmpf ogt, %mt0, %fltMax : f32\n"
+       << "            %mtLo = arith.cmpf olt, %mt0, %negFltMax : f32\n"
+       << "            %mt1 = arith.select %mtHi, %fltMax, %mt0 : f32\n"
+       << "            %mt = arith.select %mtLo, %negFltMax, %mt1 : f32\n"
+       << "            %mb = arith.bitcast %mt : f32 to i32\n"
+       << "            %mNeg = arith.cmpi slt, %mb, %c0_i32 : i32\n"
+       << "            %mXm = arith.select %mNeg, %neg1I32, %signI32 : i32\n"
+       << "            %mpk = arith.xori %mb, %mXm : i32\n"
+       << "            scf.yield %mpk : i32\n"
+       << "          } else {\n"
+       << "            scf.yield %c0_i32 : i32\n"
+       << "          }\n"
+       << "          %anyOv = scf.for %g = %c0 to %c64_idx step %c1_idx iter_args(%ov = %c0_i32) -> (i32) {\n"
+       << "            %of = memref.load %sOvF[%g] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "            %ok = memref.load %sOvK[%g] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "            %hasOf = arith.cmpi ne, %of, %c0_i32 : i32\n"
+       << "            %geK = arith.cmpi uge, %ok, %radRes#0 : i32\n"
+       << "            %geMin = arith.cmpi uge, %ok, %minPKey : i32\n"
+       << "            %cTrueO = arith.constant true\n"
+       << "            %minOk = arith.select %minPAct, %geMin, %cTrueO : i1\n"
+       << "            %hit0 = arith.andi %hasOf, %geK : i1\n"
+       << "            %hit = arith.andi %hit0, %minOk : i1\n"
+       << "            %nOv = arith.select %hit, %c1_i32, %ov : i32\n"
+       << "            scf.yield %nOv : i32\n"
+       << "          }\n"
+       << "          memref.store %anyOv, %sScalarI32[%c3_idx] : memref<4xi32, 3>\n"
+       << "        }\n"
+       << "        gpu.barrier\n"
+       << "        %ovGlobal = memref.load %sScalarI32[%c3_idx] : memref<4xi32, 3>\n"
+       << "        %hasOvGlobal = arith.cmpi ne, %ovGlobal, %c0_i32 : i32\n"
+       << "        scf.if %hasOvGlobal {\n"
+       << "          scf.if %isT0 {\n"
+       << "            memref.store %fallbackI64, %outTok[%c0] : memref<1xi64>\n"
+       << "          }\n"
+       << "        } else {\n"
+       << "          %gIdx = arith.divui %tx, %c2_idx : index\n"
+       << "          %halfIdx = arith.remui %tx, %c2_idx : index\n"
+       << "          %gCntI32 = memref.load %sCnt[%gIdx] : memref<" << kSampledPartGroups << "xi32, 3>\n"
+       << "          %gCnt = arith.index_cast %gCntI32 : i32 to index\n"
+       << "          %kStart0 = arith.muli %halfIdx, %blockSz : index\n"
+       << "          %sLtC = arith.cmpi ult, %kStart0, %gCnt : index\n"
+       << "          %kStart = arith.select %sLtC, %kStart0, %gCnt : index\n"
+       << "          %kEnd0 = arith.addi %kStart0, %blockSz : index\n"
+       << "          %eLtC = arith.cmpi ult, %kEnd0, %gCnt : index\n"
+       << "          %kEnd = arith.select %eLtC, %kEnd0, %gCnt : index\n"
+       << "          %gBase = arith.muli %gIdx, %c256_idx : index\n"
+       << "          %localSurv = scf.for %k = %kStart to %kEnd step %c1_idx iter_args(%cnt = %c0_i32) -> (i32) {\n"
+       << "            %slot = arith.addi %gBase, %k : index\n"
+       << "            %vf0 = memref.load %partVal[%slot] : memref<" << candTotal << "xf32>\n"
+       << "            %diffMin = arith.subf %vf0, %rawMax : f32\n"
+       << "            %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "            %cTrueC = arith.constant true\n"
+       << "            %isUnm = arith.select %minPAct, %keepMin, %cTrueC : i1\n"
+       << "            %tv0 = arith.mulf %vf0, %invTemp : f32\n"
+       << "            %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "            %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "            %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "            %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "            %bits = arith.bitcast %tv : f32 to i32\n"
+       << "            %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "            %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "            %pk = arith.xori %bits, %xMask : i32\n"
+       << "            %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
+       << "            %surv = arith.andi %isUnm, %kOk : i1\n"
+       << "            %cPlus = arith.addi %cnt, %c1_i32 : i32\n"
+       << "            %nCnt = arith.select %surv, %cPlus, %cnt : i32\n"
+       << "            scf.yield %nCnt : i32\n"
+       << "          }\n"
+       << "          memref.store %localSurv, %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "          gpu.barrier\n"
+       << "          scf.if %isT0 {\n"
+       << "            %tot = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%run = %c0_i32) -> (i32) {\n"
+       << "              %cT = memref.load %sSurvOff[%t] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "              memref.store %run, %sSurvOff[%t] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "              %nRun = arith.addi %run, %cT : i32\n"
+       << "              scf.yield %nRun : i32\n"
+       << "            }\n"
+       << "            memref.store %tot, %sScalarI32[%c2_idx] : memref<4xi32, 3>\n"
+       << "          }\n"
+       << "          gpu.barrier\n"
+       << "          %totalSurv = memref.load %sScalarI32[%c2_idx] : memref<4xi32, 3>\n"
+       << "          %isZeroSurv = arith.cmpi sle, %totalSurv, %c0_i32 : i32\n"
+       << "          %fitsCap = arith.cmpi sle, %totalSurv, %c256_i32 : i32\n"
+       << "          scf.if %isZeroSurv {\n"
+       << "            scf.if %isT0 {\n"
+       << "              memref.store %vocabI64, %outTok[%c0] : memref<1xi64>\n"
+       << "            }\n"
+       << "          } else {\n"
+       << "            scf.if %fitsCap {\n"
+       << "              %hasLocal = arith.cmpi sgt, %localSurv, %c0_i32 : i32\n"
+       << "              scf.if %hasLocal {\n"
+       << "                %baseOffI32 = memref.load %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "                %baseOff = arith.index_cast %baseOffI32 : i32 to index\n"
+       << "                %endDst = scf.for %k = %kStart to %kEnd step %c1_idx iter_args(%dst = %baseOff) -> (index) {\n"
+       << "                  %slot = arith.addi %gBase, %k : index\n"
+       << "                  %vf0 = memref.load %partVal[%slot] : memref<" << candTotal << "xf32>\n"
+       << "                  %diffMin = arith.subf %vf0, %rawMax : f32\n"
+       << "                  %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
+       << "                  %cTrueW = arith.constant true\n"
+       << "                  %isUnm = arith.select %minPAct, %keepMin, %cTrueW : i1\n"
+       << "                  %tv0 = arith.mulf %vf0, %invTemp : f32\n"
+       << "                  %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+       << "                  %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+       << "                  %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+       << "                  %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+       << "                  %bits = arith.bitcast %tv : f32 to i32\n"
+       << "                  %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+       << "                  %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+       << "                  %pk = arith.xori %bits, %xMask : i32\n"
+       << "                  %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
+       << "                  %surv = arith.andi %isUnm, %kOk : i1\n"
+       << "                  %nDst = scf.if %surv -> (index) {\n"
+       << "                    %vI64 = memref.load %partIdx[%slot] : memref<" << candTotal << "xi64>\n"
+       << "                    %dExp = arith.subf %tv, %rowMax : f32\n"
+       << "                    %ltFl = arith.cmpf olt, %dExp, %expFloor : f32\n"
+       << "                    %clExp = arith.select %ltFl, %expFloor, %dExp : f32\n"
+       << "                    %w = math.exp %clExp : f32\n"
+       << "                    memref.store %vI64, %sSurvIdx[%dst] : memref<" << kSampledSmemSurvCap << "xi64, 3>\n"
+       << "                    memref.store %w, %sSurvW[%dst] : memref<" << kSampledSmemSurvCap << "xf32, 3>\n"
+       << "                    %d1 = arith.addi %dst, %c1_idx : index\n"
+       << "                    scf.yield %d1 : index\n"
+       << "                  } else {\n"
+       << "                    scf.yield %dst : index\n"
+       << "                  }\n"
+       << "                  scf.yield %nDst : index\n"
+       << "                }\n"
+       << "              }\n"
+       << "              gpu.barrier\n"
+       << "              scf.if %isT0 {\n"
+       << "                %totIdx = arith.index_cast %totalSurv : i32 to index\n"
+       << "                %sumK = scf.for %si = %c0 to %totIdx step %c1_idx iter_args(%s = %zeroF) -> (f32) {\n"
+       << "                  %sw = memref.load %sSurvW[%si] : memref<" << kSampledSmemSurvCap << "xf32, 3>\n"
+       << "                  %ns = arith.addf %s, %sw : f32\n"
+       << "                  scf.yield %ns : f32\n"
+       << "                }\n"
+       << "                %tpGt0 = arith.cmpf ogt, %topP, %zeroF : f32\n"
+       << "                %tpLt1 = arith.cmpf olt, %topP, %oneF : f32\n"
+       << "                %skGt0 = arith.cmpf ogt, %sumK, %zeroF : f32\n"
+       << "                %doTopP0 = arith.andi %tpGt0, %tpLt1 : i1\n"
+       << "                %doTopP = arith.andi %doTopP0, %skGt0 : i1\n"
+       << "                %pThr = scf.if %doTopP -> (f32) {\n"
+       << "                  %tpTarget = arith.mulf %topP, %sumK : f32\n"
+       << "                  %bs:3 = scf.for %it = %c0 to %c32_idx step %c1_idx "
+       << "iter_args(%lo = %zeroF, %hi = %oneF, %pt = %zeroF) -> (f32, f32, f32) {\n"
+       << "                    %lh = arith.addf %lo, %hi : f32\n"
+       << "                    %mid = arith.mulf %lh, %halfF : f32\n"
+       << "                    %kept = scf.for %si = %c0 to %totIdx step %c1_idx iter_args(%ks = %zeroF) -> (f32) {\n"
+       << "                      %sw = memref.load %sSurvW[%si] : memref<" << kSampledSmemSurvCap << "xf32, 3>\n"
+       << "                      %ge = arith.cmpf oge, %sw, %mid : f32\n"
+       << "                      %add = arith.addf %ks, %sw : f32\n"
+       << "                      %nk = arith.select %ge, %add, %ks : f32\n"
+       << "                      scf.yield %nk : f32\n"
+       << "                    }\n"
+       << "                    %ok = arith.cmpf oge, %kept, %tpTarget : f32\n"
+       << "                    %nLo = arith.select %ok, %mid, %lo : f32\n"
+       << "                    %nHi = arith.select %ok, %hi, %mid : f32\n"
+       << "                    %nPt = arith.select %ok, %mid, %pt : f32\n"
+       << "                    scf.yield %nLo, %nHi, %nPt : f32, f32, f32\n"
+       << "                  }\n"
+       << "                  scf.yield %bs#2 : f32\n"
+       << "                } else {\n"
+       << "                  scf.yield %zeroF : f32\n"
+       << "                }\n"
+       << "                %sumFinal = scf.for %si = %c0 to %totIdx step %c1_idx iter_args(%sf = %zeroF) -> (f32) {\n"
+       << "                  %sw = memref.load %sSurvW[%si] : memref<" << kSampledSmemSurvCap << "xf32, 3>\n"
+       << "                  %ge = arith.cmpf oge, %sw, %pThr : f32\n"
+       << "                  %add = arith.addf %sf, %sw : f32\n"
+       << "                  %nsf = arith.select %ge, %add, %sf : f32\n"
+       << "                  scf.yield %nsf : f32\n"
+       << "                }\n"
+       << "                %target = arith.mulf %uDraw, %sumFinal : f32\n"
+       << "                %draw:4 = scf.for %si = %c0 to %totIdx step %c1_idx "
+       << "iter_args(%cum = %zeroF, %picked = %vocabI64, %bestW = %sentF32, %bestI = %vocabI64) -> (f32, i64, f32, i64) {\n"
+       << "                  %sw = memref.load %sSurvW[%si] : memref<" << kSampledSmemSurvCap << "xf32, 3>\n"
+       << "                  %sIdx = memref.load %sSurvIdx[%si] : memref<" << kSampledSmemSurvCap << "xi64, 3>\n"
+       << "                  %ge = arith.cmpf oge, %sw, %pThr : f32\n"
+       << "                  %cumAdd = arith.addf %cum, %sw : f32\n"
+       << "                  %nCum = arith.select %ge, %cumAdd, %cum : f32\n"
+       << "                  %notPicked = arith.cmpi sge, %picked, %vocabI64 : i64\n"
+       << "                  %hit = arith.cmpf oge, %nCum, %target : f32\n"
+       << "                  %takeDraw0 = arith.andi %ge, %notPicked : i1\n"
+       << "                  %takeDraw = arith.andi %takeDraw0, %hit : i1\n"
+       << "                  %nPicked = arith.select %takeDraw, %sIdx, %picked : i64\n"
+       << "                  %noBest = arith.cmpi sge, %bestI, %vocabI64 : i64\n"
+       << "                  %gtB = arith.cmpf ogt, %sw, %bestW : f32\n"
+       << "                  %eqB = arith.cmpf oeq, %sw, %bestW : f32\n"
+       << "                  %ltI = arith.cmpi slt, %sIdx, %bestI : i64\n"
+       << "                  %tieB = arith.andi %eqB, %ltI : i1\n"
+       << "                  %cmpB = arith.ori %gtB, %tieB : i1\n"
+       << "                  %betB = arith.ori %noBest, %cmpB : i1\n"
+       << "                  %takeB = arith.andi %ge, %betB : i1\n"
+       << "                  %nBestW = arith.select %takeB, %sw, %bestW : f32\n"
+       << "                  %nBestI = arith.select %takeB, %sIdx, %bestI : i64\n"
+       << "                  scf.yield %nCum, %nPicked, %nBestW, %nBestI : f32, i64, f32, i64\n"
+       << "                }\n"
+       << "                %stillNone = arith.cmpi sge, %draw#1, %vocabI64 : i64\n"
+       << "                %finalTok = arith.select %stillNone, %draw#3, %draw#1 : i64\n"
+       << "                memref.store %finalTok, %outTok[%c0] : memref<1xi64>\n"
+       << "              }\n"
+       << "            } else {\n"
+       << "              scf.if %isT0 {\n"
+       << "                memref.store %fallbackI64, %outTok[%c0] : memref<1xi64>\n"
+       << "              }\n"
+       << "            }\n"
+       << "          }\n"
+       << "        }\n"
+       << "      } else {\n"
+       << "        scf.if %isT0 {\n"
+       << "          memref.store %vocabI64, %outTok[%c0] : memref<1xi64>\n"
+       << "        }\n"
+       << "      }\n"
+       << "      gpu.terminator\n"
+       << "    }\n"
+       << "    return\n"
+       << "  }\n"
+       << "}\n";
+    return os.str();
+  }
+
+  // Fast 3/4-stage parallel sampled decode path for topK in [1, 256], no typical-p/xtc.
   // Returns true if the replay produced a valid token (or no-candidate V); returns false
   // to fall back cleanly to tokenSamplePolicy (e.g. >256 ties or offline bundle miss).
   bool tryReplayCachedSampled(NDArray* row, NDArray* token, NDArray* history, LongType historyLength,
@@ -2195,11 +3053,14 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
         sampledTokenBuf_ != tokenRec.buffer || sampledPromptBuf_ != promptRec.buffer;
 
     if (needsRebuild) {
+      const bool useTwoStageSelect = vocabSize >= kSampledPartMinVocab;
       const uint32_t copyGroups = static_cast<uint32_t>(
           std::min<LongType>(kSampledCopyMaxGroups,
                              (vocabSize + kSampledCopyThreads - 1) / kSampledCopyThreads));
       const bool needScratchRealloc =
           sampledScratch_ == nullptr || sampledFParams_ == nullptr || sampledIParams_ == nullptr ||
+          (useTwoStageSelect && (sampledPartMeta_ == nullptr || sampledPartIdx_ == nullptr ||
+                                 sampledPartVal_ == nullptr)) ||
           sampledDeviceId_ != deviceId || sampledDtype_ != dtype || sampledVocabSize_ != vocabSize;
       if (sampledHandle_ != nullptr) {
         sampledHandle_->waitForReplayIdle();
@@ -2215,22 +3076,53 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
         sampledFParams_ = nullptr;
         delete sampledIParams_;
         sampledIParams_ = nullptr;
+        delete sampledPartMeta_;
+        sampledPartMeta_ = nullptr;
+        delete sampledPartIdx_;
+        sampledPartIdx_ = nullptr;
+        delete sampledPartVal_;
+        sampledPartVal_ = nullptr;
         sampledScratch_ = NDArrayFactory::create(
             'c', std::vector<LongType>{vocabSize}, dtype, row->getContext());
         sampledFParams_ = NDArrayFactory::create(
             'c', std::vector<LongType>{16}, DataType::FLOAT32, row->getContext());
         sampledIParams_ = NDArrayFactory::create(
             'c', std::vector<LongType>{64}, DataType::INT64, row->getContext());
+        if (useTwoStageSelect) {
+          sampledPartMeta_ = NDArrayFactory::create(
+              'c', std::vector<LongType>{static_cast<LongType>(kSampledPartGroups * kSampledPartMetaStride)},
+              DataType::INT32, row->getContext());
+          sampledPartIdx_ = NDArrayFactory::create(
+              'c', std::vector<LongType>{static_cast<LongType>(kSampledPartGroups * kSampledSmemSurvCap)},
+              DataType::INT64, row->getContext());
+          sampledPartVal_ = NDArrayFactory::create(
+              'c', std::vector<LongType>{static_cast<LongType>(kSampledPartGroups * kSampledSmemSurvCap)},
+              DataType::FLOAT32, row->getContext());
+        }
       }
-      NDArray::prepareSpecialUse({sampledScratch_, sampledFParams_, sampledIParams_}, {});
+      if (useTwoStageSelect) {
+        NDArray::prepareSpecialUse({sampledScratch_, sampledFParams_, sampledIParams_,
+                                    sampledPartMeta_, sampledPartIdx_, sampledPartVal_}, {});
+      } else {
+        NDArray::prepareSpecialUse({sampledScratch_, sampledFParams_, sampledIParams_}, {});
+      }
       graph::VulkanAllocRecord scratchRec;
       graph::VulkanAllocRecord fParamsRec;
       graph::VulkanAllocRecord iParamsRec;
+      graph::VulkanAllocRecord partMetaRec;
+      graph::VulkanAllocRecord partIdxRec;
+      graph::VulkanAllocRecord partValRec;
       if (!pool.queryRecord(sd::graph::dspBuffer(sampledScratch_), scratchRec) ||
           !pool.queryRecord(sd::graph::dspBuffer(sampledFParams_), fParamsRec) ||
           !pool.queryRecord(sd::graph::dspBuffer(sampledIParams_), iParamsRec) ||
           scratchRec.buffer == VK_NULL_HANDLE || fParamsRec.buffer == VK_NULL_HANDLE ||
-          iParamsRec.buffer == VK_NULL_HANDLE) {
+          iParamsRec.buffer == VK_NULL_HANDLE ||
+          (useTwoStageSelect &&
+           (!pool.queryRecord(sd::graph::dspBuffer(sampledPartMeta_), partMetaRec) ||
+            !pool.queryRecord(sd::graph::dspBuffer(sampledPartIdx_), partIdxRec) ||
+            !pool.queryRecord(sd::graph::dspBuffer(sampledPartVal_), partValRec) ||
+            partMetaRec.buffer == VK_NULL_HANDLE || partIdxRec.buffer == VK_NULL_HANDLE ||
+            partValRec.buffer == VK_NULL_HANDLE))) {
         releaseCachedSampled();
         return false;
       }
@@ -2247,16 +3139,33 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       const std::string mlirCopy = buildSampledCopyMlir(dtype, vocabSize, copyGroups);
       const std::string mlirPen =
           buildSampledPenaltiesMlir(dtype, vocabSize, kernelspec::kDecodeSamplerHistoryCapacity);
-      const std::string mlirSel = buildSampledSelectMlir(dtype, vocabSize);
       graph::VulkanResolvedPipeline pCopy;
       graph::VulkanResolvedPipeline pPen;
       graph::VulkanResolvedPipeline pSel;
-      if (!sampledHandle_->acquirePipeline("token_sample_fast_copy", mlirCopy, compilationPolicy_, 0, pCopy) ||
-          !sampledHandle_->acquirePipeline("token_sample_fast_penalties", mlirPen, compilationPolicy_, 0, pPen) ||
-          !sampledHandle_->acquirePipeline("token_sample_fast_select", mlirSel, compilationPolicy_, 0, pSel) ||
-          pCopy.bufferAddresses || pPen.bufferAddresses || pSel.bufferAddresses ||
-          pCopy.descriptorBindings.size() != 2 || pPen.descriptorBindings.size() != 4 ||
-          pSel.descriptorBindings.size() != 4) {
+      graph::VulkanResolvedPipeline pPart;
+      graph::VulkanResolvedPipeline pMerge;
+      bool pipelinesOk =
+          sampledHandle_->acquirePipeline("token_sample_fast_copy", mlirCopy, compilationPolicy_, 0, pCopy) &&
+          sampledHandle_->acquirePipeline("token_sample_fast_penalties", mlirPen, compilationPolicy_, 0, pPen) &&
+          !pCopy.bufferAddresses && !pPen.bufferAddresses &&
+          pCopy.descriptorBindings.size() == 2 && pPen.descriptorBindings.size() == 4;
+      if (pipelinesOk) {
+        if (useTwoStageSelect) {
+          const std::string mlirPart = buildSampledSelectPartMlir(dtype, vocabSize);
+          const std::string mlirMerge = buildSampledSelectMergeMlir(vocabSize);
+          pipelinesOk =
+              sampledHandle_->acquirePipeline("token_sample_fast_select_part", mlirPart, compilationPolicy_, 0, pPart) &&
+              sampledHandle_->acquirePipeline("token_sample_fast_select_merge", mlirMerge, compilationPolicy_, 0, pMerge) &&
+              !pPart.bufferAddresses && !pMerge.bufferAddresses &&
+              pPart.descriptorBindings.size() == 6 && pMerge.descriptorBindings.size() == 6;
+        } else {
+          const std::string mlirSel = buildSampledSelectMlir(dtype, vocabSize);
+          pipelinesOk =
+              sampledHandle_->acquirePipeline("token_sample_fast_select", mlirSel, compilationPolicy_, 0, pSel) &&
+              !pSel.bufferAddresses && pSel.descriptorBindings.size() == 4;
+        }
+      }
+      if (!pipelinesOk) {
         sampledHandle_->endCapture(stream);
         releaseCachedSampled();
         sampledCompileFailed_ = true;
@@ -2269,10 +3178,10 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       VkDevice dev = sampledHandle_->getDevice();
       VkDescriptorPoolSize poolSize = {};
       poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-      poolSize.descriptorCount = 10;
+      poolSize.descriptorCount = useTwoStageSelect ? 18 : 10;
       VkDescriptorPoolCreateInfo poolInfo = {};
       poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-      poolInfo.maxSets = 3;
+      poolInfo.maxSets = useTwoStageSelect ? 4 : 3;
       poolInfo.poolSizeCount = 1;
       poolInfo.pPoolSizes = &poolSize;
       if (vkCreateDescriptorPool(dev, &poolInfo, nullptr, &sampledDescPool_) != VK_SUCCESS) {
@@ -2282,13 +3191,16 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       }
       sampledDevice_ = dev;
 
-      VkDescriptorSetLayout layouts[3] = {pCopy.descSetLayout, pPen.descSetLayout, pSel.descSetLayout};
+      VkDescriptorSetLayout layouts[4] = {
+          pCopy.descSetLayout, pPen.descSetLayout,
+          useTwoStageSelect ? pPart.descSetLayout : pSel.descSetLayout,
+          useTwoStageSelect ? pMerge.descSetLayout : VK_NULL_HANDLE};
       VkDescriptorSetAllocateInfo dsAlloc = {};
       dsAlloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
       dsAlloc.descriptorPool = sampledDescPool_;
-      dsAlloc.descriptorSetCount = 3;
+      dsAlloc.descriptorSetCount = useTwoStageSelect ? 4 : 3;
       dsAlloc.pSetLayouts = layouts;
-      VkDescriptorSet sets[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+      VkDescriptorSet sets[4] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
       if (vkAllocateDescriptorSets(dev, &dsAlloc, sets) != VK_SUCCESS) {
         sampledHandle_->endCapture(stream);
         releaseCachedSampled();
@@ -2307,31 +3219,35 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
           makeBufInfo(scratchRec), makeBufInfo(promptRec), makeBufInfo(fParamsRec), makeBufInfo(iParamsRec)};
       VkDescriptorBufferInfo bSel[4] = {
           makeBufInfo(scratchRec), makeBufInfo(fParamsRec), makeBufInfo(iParamsRec), makeBufInfo(tokenRec)};
-      VkWriteDescriptorSet writes[10] = {};
-      for (int i = 0; i < 2; ++i) {
-        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[i].dstSet = sets[0];
-        writes[i].dstBinding = pCopy.descriptorBindings[static_cast<size_t>(i)];
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[i].pBufferInfo = &bCopy[i];
+      VkDescriptorBufferInfo bPart[6] = {
+          makeBufInfo(scratchRec), makeBufInfo(fParamsRec), makeBufInfo(iParamsRec),
+          makeBufInfo(partMetaRec), makeBufInfo(partIdxRec), makeBufInfo(partValRec)};
+      VkDescriptorBufferInfo bMerge[6] = {
+          makeBufInfo(partMetaRec), makeBufInfo(partIdxRec), makeBufInfo(partValRec),
+          makeBufInfo(fParamsRec), makeBufInfo(iParamsRec), makeBufInfo(tokenRec)};
+      VkWriteDescriptorSet writes[18] = {};
+      uint32_t wIdx = 0;
+      auto pushWrites = [&](VkDescriptorSet dstSet, const std::vector<uint32_t>& bindings,
+                            VkDescriptorBufferInfo* infos, uint32_t count) {
+        for (uint32_t i = 0; i < count; ++i) {
+          writes[wIdx].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+          writes[wIdx].dstSet = dstSet;
+          writes[wIdx].dstBinding = bindings[static_cast<size_t>(i)];
+          writes[wIdx].descriptorCount = 1;
+          writes[wIdx].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+          writes[wIdx].pBufferInfo = &infos[i];
+          ++wIdx;
+        }
+      };
+      pushWrites(sets[0], pCopy.descriptorBindings, bCopy, 2);
+      pushWrites(sets[1], pPen.descriptorBindings, bPen, 4);
+      if (useTwoStageSelect) {
+        pushWrites(sets[2], pPart.descriptorBindings, bPart, 6);
+        pushWrites(sets[3], pMerge.descriptorBindings, bMerge, 6);
+      } else {
+        pushWrites(sets[2], pSel.descriptorBindings, bSel, 4);
       }
-      for (int i = 0; i < 4; ++i) {
-        writes[2 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[2 + i].dstSet = sets[1];
-        writes[2 + i].dstBinding = pPen.descriptorBindings[static_cast<size_t>(i)];
-        writes[2 + i].descriptorCount = 1;
-        writes[2 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[2 + i].pBufferInfo = &bPen[i];
-
-        writes[6 + i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[6 + i].dstSet = sets[2];
-        writes[6 + i].dstBinding = pSel.descriptorBindings[static_cast<size_t>(i)];
-        writes[6 + i].descriptorCount = 1;
-        writes[6 + i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        writes[6 + i].pBufferInfo = &bSel[i];
-      }
-      vkUpdateDescriptorSets(dev, 10, writes, 0, nullptr);
+      vkUpdateDescriptorSets(dev, wIdx, writes, 0, nullptr);
 
       sampledHandle_->setNextDispatchLabel("token_sample_fast:copy");
       sampledHandle_->recordDispatch(pCopy.pipeline, pCopy.layout, sets[0], copyGroups, 1, 1);
@@ -2339,8 +3255,16 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       sampledHandle_->setNextDispatchLabel("token_sample_fast:penalties");
       sampledHandle_->recordDispatch(pPen.pipeline, pPen.layout, sets[1], 1, 1, 1);
       sampledHandle_->recordComputeBarrier();
-      sampledHandle_->setNextDispatchLabel("token_sample_fast:select");
-      sampledHandle_->recordDispatch(pSel.pipeline, pSel.layout, sets[2], 1, 1, 1);
+      if (useTwoStageSelect) {
+        sampledHandle_->setNextDispatchLabel("token_sample_fast:select_part");
+        sampledHandle_->recordDispatch(pPart.pipeline, pPart.layout, sets[2], kSampledPartGroups, 1, 1);
+        sampledHandle_->recordComputeBarrier();
+        sampledHandle_->setNextDispatchLabel("token_sample_fast:select_merge");
+        sampledHandle_->recordDispatch(pMerge.pipeline, pMerge.layout, sets[3], 1, 1, 1);
+      } else {
+        sampledHandle_->setNextDispatchLabel("token_sample_fast:select");
+        sampledHandle_->recordDispatch(pSel.pipeline, pSel.layout, sets[2], 1, 1, 1);
+      }
       if (!sampledHandle_->endCapture(stream) || !sampledHandle_->finalize()) {
         releaseCachedSampled();
         return false;
@@ -2547,6 +3471,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   NDArray* sampledScratch_ = nullptr;
   NDArray* sampledFParams_ = nullptr;
   NDArray* sampledIParams_ = nullptr;
+  NDArray* sampledPartMeta_ = nullptr;
+  NDArray* sampledPartIdx_ = nullptr;
+  NDArray* sampledPartVal_ = nullptr;
   int sampledDeviceId_ = -1;
   DataType sampledDtype_ = DataType::UNKNOWN;
   LongType sampledVocabSize_ = 0;
