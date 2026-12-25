@@ -975,6 +975,57 @@ std::unique_ptr<NDArray> createRecurrentArray(
   return createArray(shape, state.dataType);
 }
 
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+struct ScopedVulkanDeferredStepBatch {
+  sd::graph::VulkanDeviceContext* ctx = nullptr;
+  bool active = false;
+  ScopedVulkanDeferredStepBatch() {
+    auto* candidate = sd::graph::VulkanDeviceContext::getContext(
+        sd::graph::VulkanDeviceManager::currentDeviceId());
+    if (candidate != nullptr && candidate->beginDeferredSubmission()) {
+      ctx = candidate;
+      active = true;
+    }
+  }
+  ~ScopedVulkanDeferredStepBatch() {
+    if (active && ctx != nullptr) {
+      active = false;
+      (void)ctx->endDeferredSubmission();
+    }
+  }
+};
+
+bool tryCopyRecurrentDeviceToDevice(
+    NDArray* source,
+    NDArray* destination,
+    size_t elementSize,
+    size_t bytes) {
+  if (bytes == 0) return true;
+  auto* sourceData = source->dataBuffer();
+  auto* destinationData = destination->dataBuffer();
+  if (sourceData == nullptr || destinationData == nullptr) return false;
+  if (sourceData == destinationData && source->offset() == destination->offset()) {
+    return true;
+  }
+  const LongType length = source->lengthOf();
+  if (source->ordering() == destination->ordering() &&
+      shape::strideDescendingCAscendingF(const_cast<LongType*>(source->shapeInfo())) &&
+      shape::strideDescendingCAscendingF(const_cast<LongType*>(destination->shapeInfo())) &&
+      source->offset() >= 0 && destination->offset() >= 0 &&
+      static_cast<uint64_t>(source->offset() + length) * elementSize <=
+          static_cast<uint64_t>(sourceData->getLenInBytes()) &&
+      static_cast<uint64_t>(destination->offset() + length) * elementSize <=
+          static_cast<uint64_t>(destinationData->getLenInBytes())) {
+    destinationData->copyBufferFrom(
+        *sourceData, bytes, destination->offset(), source->offset());
+    return true;
+  }
+  return false;
+}
+#else
+struct ScopedVulkanDeferredStepBatch {};
+#endif
+
 bool copyRecurrentArrayInto(
     NDArray* source,
     NDArray* destination,
@@ -984,13 +1035,6 @@ bool copyRecurrentArrayInto(
       !validateRecurrentArray(destination, state, error)) {
     return false;
   }
-
-  // Recurrent outputs can be returned by an accelerator segment with the
-  // device copy authoritative. Materialize both sides at this context
-  // boundary, then copy bytes explicitly so the next host-only tensor view
-  // never observes a borrowed or null pointer.
-  source->forceSyncToHost();
-  destination->forceSyncToHost();
 
   const size_t elementSize =
       sd::DataTypeUtils::sizeOfElement(state.dataType);
@@ -1003,6 +1047,18 @@ bool copyRecurrentArrayInto(
     return false;
   }
   const size_t bytes = static_cast<size_t>(elements) * elementSize;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  if (tryCopyRecurrentDeviceToDevice(source, destination, elementSize, bytes)) {
+    return true;
+  }
+#endif
+
+  // Recurrent outputs can be returned by an accelerator segment with the
+  // device copy authoritative. Materialize both sides at this context
+  // boundary, then copy bytes explicitly so the next host-only tensor view
+  // never observes a borrowed or null pointer.
+  source->forceSyncToHost();
+  destination->forceSyncToHost();
 
   auto* sourceData = source->dataBuffer();
   auto* destinationData = destination->dataBuffer();
@@ -1313,6 +1369,7 @@ bool feedbackRecurrentState(
   const auto& recurrentStates = session->metadata.recurrentStates;
   if (recurrentStates.empty()) return true;
 
+  ScopedVulkanDeferredStepBatch deferredBatch;
   struct CopyJob {
     const void* src = nullptr;
     void* dst = nullptr;
@@ -1343,8 +1400,6 @@ bool feedbackRecurrentState(
         !validateRecurrentArray(destination, state, error)) {
       return false;
     }
-    source->forceSyncToHost();
-    destination->forceSyncToHost();
 
     const size_t elementSize =
         sd::DataTypeUtils::sizeOfElement(state.dataType);
@@ -1358,6 +1413,14 @@ bool feedbackRecurrentState(
     }
     const size_t bytes = static_cast<size_t>(elements) * elementSize;
     if (bytes == 0) continue;
+
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+    if (tryCopyRecurrentDeviceToDevice(source, destination, elementSize, bytes)) {
+      continue;
+    }
+#endif
+    source->forceSyncToHost();
+    destination->forceSyncToHost();
 
     auto* sourceData = source->dataBuffer();
     auto* destinationData = destination->dataBuffer();
@@ -1614,6 +1677,10 @@ bool tryRunPrefillDirectPlan(
   for (int32_t index = startIndex; index < promptCount; ++index) {
     if (cancellationRequested(session, callbacks)) break;
     const bool isLastToken = (index + 1 == promptCount);
+    // Batch the step's 5 H2D parameter uploads, recorded Vulkan replay, 36 D2D
+    // recurrent state copies, and (on the last prompt token) sampler kernels
+    // into a single vkQueueSubmit with zero intermediate GPU->CPU stalls.
+    ScopedVulkanDeferredStepBatch deferredBatch;
     inputIds->p(0, static_cast<LongType>(prompt[index]));
     mask->p(static_cast<LongType>(index), 0.0);
     positionOffset->p(0, static_cast<LongType>(index));
@@ -1656,8 +1723,6 @@ bool tryRunPrefillDirectPlan(
           *statusOut = SDX_STATUS_EXECUTION_FAILED;
           return true;
         }
-        source->forceSyncToHost();
-        destination->forceSyncToHost();
         const uint64_t elements = static_cast<uint64_t>(source->lengthOf());
         if (pair.elementSize != 0 &&
             elements > std::numeric_limits<size_t>::max() / pair.elementSize) {
@@ -1669,6 +1734,13 @@ bool tryRunPrefillDirectPlan(
         }
         const size_t bytes = static_cast<size_t>(elements) * pair.elementSize;
         if (bytes == 0) continue;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+        if (tryCopyRecurrentDeviceToDevice(source, destination, pair.elementSize, bytes)) {
+          continue;
+        }
+#endif
+        source->forceSyncToHost();
+        destination->forceSyncToHost();
         auto* srcData = source->dataBuffer();
         auto* dstData = destination->dataBuffer();
         if (srcData == nullptr || dstData == nullptr) {
@@ -2384,6 +2456,37 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
 
   const int32_t loadExecutionCount =
       session->lastExecutionReport.execution_count;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  // Best-effort prewarm of Vulkan token-sampler shaders (greedy + standard sampled
+  // chain) during startup plan warmup so turn-1 chat incurs zero mid-execution
+  // shader loads or compilations at the end of prefill.
+  if (NDArray* warmupLogits = sd::dsp::runtime::detail::contextOutputArray(
+          session->decodeContext, session->decodeLogitsOutputIndex);
+      warmupLogits != nullptr) {
+    LongType dummyToken = -1;
+    std::string prewarmError;
+    const std::vector<LongType> dummyHistory{warmupToken};
+    GenerationPolicy greedyPolicy;
+    greedyPolicy.temperature = 0.0;
+    if (!sampleFromLogits(
+            warmupLogits, 0, dummyHistory, greedyPolicy, session->metadata, 0,
+            session->samplerCompilationPolicy, &dummyToken, &prewarmError)) {
+      DSP_DIAG(COMPILE, "SDX_SAMPLER_PREWARM greedy skipped: %s", prewarmError.c_str());
+    }
+    prewarmError.clear();
+    GenerationPolicy sampledPolicy;
+    sampledPolicy.temperature = 0.7;
+    sampledPolicy.topK = 40;
+    sampledPolicy.topP = 0.9;
+    sampledPolicy.repetitionPenalty = 1.05;
+    sampledPolicy.seed = 42;
+    if (!sampleFromLogits(
+            warmupLogits, 0, dummyHistory, sampledPolicy, session->metadata, 0,
+            session->samplerCompilationPolicy, &dummyToken, &prewarmError)) {
+      DSP_DIAG(COMPILE, "SDX_SAMPLER_PREWARM sampled skipped: %s", prewarmError.c_str());
+    }
+  }
+#endif
   session->decodeReady = true;
   if (!resetFixedExecutionState(session, &error)) {
     return fail(session, SDX_STATUS_EXECUTION_FAILED, error);

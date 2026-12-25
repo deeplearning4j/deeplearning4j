@@ -146,8 +146,12 @@ void endBuildSegmentsConstSourceMemo();
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
-#if (defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)) && defined(__GLIBC__)
+#if (defined(SD_CUDA) || (defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN)) && \
+    (defined(__GLIBC__) || defined(__ANDROID__))
 #include <malloc.h>
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+#endif
 #endif
 #include <exception>
 #include <future>
@@ -4606,9 +4610,6 @@ static void evictFrozenWeightPrimaryBuffers(
     if (!isWeightDtype) continue;
     DataBuffer* db = arr->dataBuffer();
     if (db == nullptr || !db->isValid() || db->isClosed() || !db->_isOwnerPrimary) continue;
-#if defined(SD_VULKAN) && !defined(SD_CUDA)
-    if (db->isConstant) continue;
-#endif
     if (!protectedWeightBuffers.empty() && protectedWeightBuffers.count(db) == 0) continue;
     const size_t lenBytes = db->getLenInBytes();
     if (lenBytes < (256ULL * 1024ULL)) continue;
@@ -4623,6 +4624,13 @@ static void evictFrozenWeightPrimaryBuffers(
   if (evictedCount > 0) {
 #ifdef __GLIBC__
     malloc_trim(0);
+#elif defined(__ANDROID__) && defined(M_PURGE)
+    using MalloptFunction = int (*)(int, int);
+    static auto malloptFn =
+        reinterpret_cast<MalloptFunction>(dlsym(RTLD_DEFAULT, "mallopt"));
+    if (malloptFn != nullptr) {
+      malloptFn(M_PURGE, 0);
+    }
 #endif
     DSP_DIAG(MEMORY, "FROZEN_WEIGHT_PRIMARY_EVICT: evicted=%d bytes=%zuMB",
              evictedCount, evictedBytes / (1024ULL * 1024ULL));

@@ -611,7 +611,11 @@ void DataBuffer::freeGpuOnStream(void* stream) {
 void DataBuffer::syncToPrimary(const LaunchContext* /*context*/, const bool forceSync) {
   throwIfContentsLost(this, "DataBuffer::syncToPrimary");
   if (_specialBuffer == nullptr || _lenInBytes == 0 || closed) return;
-  if (isConstant && !forceSync) return;
+  // Match CUDA DataBuffer::syncToPrimary: keep constant buffers with live host
+  // storage (e.g., ConstantShapeBuffer) untouched, while still allowing a
+  // frozen constant weight whose host primary was evicted (_primaryBuffer == nullptr)
+  // to lazily re-sync from authoritative device storage if ever read on host.
+  if (isConstant && !forceSync && _primaryBuffer != nullptr) return;
   if (tl_graphExecutionActive && !forceSync) return;
   if (isPrimaryActual() && !forceSync) return;
   // A forced read bypasses the skips above, never the content stamps: a newer host write must not be
