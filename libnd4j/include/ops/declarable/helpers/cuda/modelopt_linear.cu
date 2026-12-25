@@ -1774,8 +1774,35 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4AmaxKern
   static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
   const auto* xVec = reinterpret_cast<const uint4*>(x);
   const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
-  uint32_t localMaxBits = 0u;
-  for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalVecs; idx += stride) {
+  const LongType stride4 = stride * 4;
+  uint32_t max0 = 0u, max1 = 0u, max2 = 0u, max3 = 0u;
+  LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (; idx + stride * 3 < totalVecs; idx += stride4) {
+    const uint4 r0 = __ldg(xVec + idx);
+    const uint4 r1 = __ldg(xVec + idx + stride);
+    const uint4 r2 = __ldg(xVec + idx + stride * 2);
+    const uint4 r3 = __ldg(xVec + idx + stride * 3);
+    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.x, max0);
+    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.y, max0);
+    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.z, max0);
+    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.w, max0);
+    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.x, max1);
+    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.y, max1);
+    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.z, max1);
+    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.w, max1);
+    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.x, max2);
+    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.y, max2);
+    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.z, max2);
+    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.w, max2);
+    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.x, max3);
+    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.y, max3);
+    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.z, max3);
+    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.w, max3);
+  }
+  uint32_t localMaxBits = (max0 > max1) ? max0 : max1;
+  const uint32_t m23 = (max2 > max3) ? max2 : max3;
+  if (m23 > localMaxBits) localMaxBits = m23;
+  for (; idx < totalVecs; idx += stride) {
     const uint4 raw = __ldg(xVec + idx);
     localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.x, localMaxBits);
     localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.y, localMaxBits);
