@@ -8176,7 +8176,9 @@ void fusedGQADecodeImplLauncher(
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
              outputGateParams, status);
-       } else if (seqQ >= 512 && gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
+       } else if (seqQ >= 256 &&
+                  ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
+                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
          // 8-warp 96 KB opt-in SMEM prefill (BQ=128, BKV=64, 1 CTA/SM = same 8 warps/SM as 2x4-warp):
          // halves K+V DRAM/L2 traffic, sQ SMEM reloads, and __syncthreads() barriers on long prefill.
          const LongType qTiles256_8w = (seqQ + 127) / 128;
@@ -8259,7 +8261,9 @@ void fusedGQADecodeImplLauncher(
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
              outputGateParams, status);
-       } else if (seqQ >= 512 && gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
+       } else if (seqQ >= 256 &&
+                  ((seqQ + 63) / 64) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
+                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
          // 8-warp 96 KB opt-in SMEM prefill (BQ=64, BKV=32, 1 CTA/SM = 8 warps/SM):
          // sQ (64x512 = 64 KB) + reused sKV (32x512 = 32 KB, hosting K -> 16 KB sPartialS -> V).
          // Halves K+V traffic, sQ reloads, and the 6-barrier-per-tile overhead on Gemma-4 global prefill.
