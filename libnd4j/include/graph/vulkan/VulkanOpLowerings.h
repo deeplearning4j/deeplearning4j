@@ -162,6 +162,15 @@ bool planVulkanCoalescedMatmulRange(const std::vector<kernelspec::RowDispatch>& 
                                     const kernelspec::DeviceProfile& device,
                                     VulkanCoalescedMatmulPlan& plan);
 
+/// True when `stageIndex` of a `ggml_qmatmul` dispatch (standalone or producer
+/// of a fused range) is the elided `ggml_dequantize` stage whose full [N, K]
+/// FP32 scratch write is skipped in favor of direct on-the-fly dequantization
+/// on the `matmul` stage, so `VulkanSegmentRecorder` launches a 1x1 sentinel
+/// grid instead of 14k-16k empty workgroups.
+bool isVulkanDirectGgmlQmatmulElidedDequantStage(const kernelspec::RowDispatch& d,
+                                                 const kernelspec::KernelStages& stages,
+                                                 size_t stageIndex);
+
 /// Dispatch geometry shared by `VulkanSegmentRecorder` and
 /// `VulkanGatedDeltaRuleToSpirv`. When `splitR` is true (32-lane subgroups,
 /// R >= 16 power-of-two, C divisible by 16), each 32-thread workgroup covers

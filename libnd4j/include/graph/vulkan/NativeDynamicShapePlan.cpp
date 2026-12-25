@@ -617,6 +617,99 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     }
   }
 
+  // When the caller explicitly masks out outputs (for example, prefill steps that
+  // do not consume lm_logits_last), skip pure tail segments that feed no delivered
+  // output and perform no in-place/stateful mutation (mirrors CPU frozen fast path).
+  std::vector<uint8_t> segmentNeeded;
+  if (deliverOutputs != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
+      !segments_.empty() && requestedOutputSlotIndices_ != nullptr &&
+      deliverOutputs->size() == static_cast<size_t>(numRequestedOutputs)) {
+    bool anyUndelivered = false;
+    for (int i = 0; i < numRequestedOutputs; ++i) {
+      if (!(*deliverOutputs)[static_cast<size_t>(i)]) {
+        anyUndelivered = true;
+        break;
+      }
+    }
+    if (anyUndelivered) {
+      auto slotHasSideEffect = [](const NativeSlot& slot) -> bool {
+        if (slot.isInPlaceFused() ||
+            slot.cf.controlFlowType != CF_NONE ||
+            slot.hasOpTrait(sd::ops::OP_TRAIT_STATEFUL |
+                            sd::ops::OP_TRAIT_SCATTER_ND |
+                            sd::ops::OP_TRAIT_SCATTER_ND_UPDATE |
+                            sd::ops::OP_TRAIT_NATIVE_HOST_LOOP) ||
+            slot.wiring.numOutputs <= 0 ||
+            slot.wiring.outputSlotIndices == nullptr) {
+          return true;
+        }
+        const std::string& name = slot.ident.opName;
+        if (name.empty()) return true;
+        return name.find("scatter") != std::string::npos ||
+               name.find("assign") != std::string::npos ||
+               name.find("update") != std::string::npos ||
+               name.find("kv_") != std::string::npos ||
+               name.find("cache") != std::string::npos ||
+               name.find("state") != std::string::npos ||
+               name.find("random") != std::string::npos ||
+               name.find("rng") != std::string::npos ||
+               name.find("print") != std::string::npos ||
+               name.find("assert") != std::string::npos ||
+               name.find("inplace") != std::string::npos;
+      };
+      std::vector<uint8_t> neededSlot(static_cast<size_t>(totalOutputSlots_), 0);
+      for (int i = 0; i < numRequestedOutputs; ++i) {
+        if ((*deliverOutputs)[static_cast<size_t>(i)]) {
+          const int slotIdx = requestedOutputSlotIndices_[i];
+          if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {
+            neededSlot[static_cast<size_t>(slotIdx)] = 1;
+          }
+        }
+      }
+      segmentNeeded.assign(segments_.size(), 0);
+      for (size_t segIdx = segments_.size(); segIdx-- > 0;) {
+        const auto& seg = segments_[segIdx];
+        if (seg.def.allFrozenConstants) continue;
+        bool needed = false;
+        const int sBegin = std::max(0, seg.def.startSlot);
+        const int sEnd = std::min(numSlots_ - 1, seg.def.endSlot);
+        for (int s = sBegin; s <= sEnd && !needed; ++s) {
+          const NativeSlot& slot = slots_[s];
+          if (slotHasSideEffect(slot)) {
+            needed = true;
+            break;
+          }
+          for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+            const int outIdx = slot.wiring.outputSlotIndices[o];
+            if (outIdx >= 0 && outIdx < totalOutputSlots_ &&
+                neededSlot[static_cast<size_t>(outIdx)] != 0) {
+              needed = true;
+              break;
+            }
+          }
+        }
+        if (needed) {
+          segmentNeeded[segIdx] = 1;
+          for (int s = sBegin; s <= sEnd; ++s) {
+            const NativeSlot& slot = slots_[s];
+            if (slot.wiring.inputSourceTypes == nullptr ||
+                slot.wiring.inputSourceIndices == nullptr) {
+              continue;
+            }
+            for (int j = 0; j < slot.wiring.numInputs; ++j) {
+              if (slot.wiring.inputSourceTypes[j] == SOURCE_OP_OUTPUT) {
+                const int src = slot.wiring.inputSourceIndices[j];
+                if (src >= 0 && src < totalOutputSlots_) {
+                  neededSlot[static_cast<size_t>(src)] = 1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
   bool anyDirectReplay = false;
   bool allSegmentsUsedGraph = true;
@@ -624,6 +717,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     auto& segment = segments_[segIdx];
     if (segment.def.allFrozenConstants) {
       segment.exec.executionCount++;
+      continue;
+    }
+    if (!segmentNeeded.empty() && segmentNeeded[segIdx] == 0) {
       continue;
     }
     const SegmentRunProbe runProbe(segment, totalGraphReplays_);

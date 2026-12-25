@@ -7645,6 +7645,7 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulStage(
   };
 
   // Stage A: Elide the full [N, K] FP32 scratch materialization of ggml_dequantize.
+  // VulkanSegmentRecorder shrinks this stage's launch grid to (1, 1, 1) x 1 thread.
   if (stage.part == info.dequantPartIdx) {
     const int deqArg = findScratchArg(info.dequantScratchOrd);
     if (deqArg < 0) return mlir::failure();
@@ -7653,19 +7654,9 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulStage(
     if (!deqTy || deqTy.getRank() != 1 || deqTy.getElementType() != f32Ty) return mlir::failure();
 
     mlir::gpu::LaunchOp launch =
-        kernelspec::spirvCreateGpuLaunch(rewriter, loc, idxConst(sched.gridX), sched.blockSize);
+        kernelspec::spirvCreateGpuLaunch(rewriter, loc, idxConst(1), 1);
     rewriter.setInsertionPointToStart(&launch.getBody().front());
-    const mlir::Value isWg0 = rewriter.create<mlir::arith::CmpIOp>(
-        loc, mlir::arith::CmpIPredicate::eq, launch.getBlockIds().x, idxConst(0));
-    const mlir::Value isTid0 = rewriter.create<mlir::arith::CmpIOp>(
-        loc, mlir::arith::CmpIPredicate::eq, launch.getThreadIds().x, idxConst(0));
-    const mlir::Value isOrigin = rewriter.create<mlir::arith::AndIOp>(loc, isWg0, isTid0);
-    auto ifZero = rewriter.create<mlir::scf::IfOp>(loc, isOrigin, /*withElseRegion=*/false);
-    {
-      mlir::OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(&ifZero.getThenRegion().front());
-      rewriter.create<mlir::memref::StoreOp>(loc, f32Const(0.0), deqMem, mlir::ValueRange{idxConst(0)});
-    }
+    rewriter.create<mlir::memref::StoreOp>(loc, f32Const(0.0), deqMem, mlir::ValueRange{idxConst(0)});
     rewriter.create<mlir::gpu::TerminatorOp>(loc);
     rewriter.eraseOp(op);
     return mlir::success();
@@ -24563,7 +24554,10 @@ namespace {
 // (1x expression body + 1x SoftFloat32 callsites, eliminating 7x body duplication on heavy/multi-op
 // spline ranges without multi-result scf.if over index/load values), while simple <=2-weight ops
 // keep fastFlatAndBcast + wgHoist (1x kLoop on narrowSubgroupGpu V3D, 4x unroll on Desktop).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v186";
+// v187: Mali-G715 / narrow-subgroup speedups: enable zero-shmem/zero-barrier kContigWarpGemv for
+// large-N lm_head (N > 16384) on subgroupSize=16 mobile GPUs, and shrink elided ggml_qmatmul:1
+// sentinel launch from 14k-16k empty workgroups to 1x1.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v187";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -25074,6 +25068,16 @@ const char* vulkanStorageElementType(sd::DataType type) { return kernelspec::mli
 namespace sd {
 namespace graph {
 
+bool isVulkanDirectGgmlQmatmulElidedDequantStage(const kernelspec::RowDispatch& d,
+                                                 const kernelspec::KernelStages& stages,
+                                                 size_t stageIndex) {
+  if (!stages.ok() || stageIndex >= stages.stages.size()) return false;
+  VulkanDirectGgmlQmatmulInfo info;
+  if (!planVulkanDirectGgmlQmatmul(d, d.slot.device, info)) return false;
+  const kernelspec::KernelStage& stage = stages.stages[stageIndex];
+  return stage.composedStage == 0 && stage.part == info.dequantPartIdx;
+}
+
 bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspec::KernelStages& stages,
                                size_t stageIndex, const kernelspec::DeviceProfile& device,
                                VulkanCoalescedMatmulPlan& plan) {
@@ -25276,15 +25280,26 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
   }
 
   // Wave 91: High-occupancy K-contiguous ([N, K], bStrideK == 1) single-row TILED_DOT GEMV:
-  // each subgroup (32 lanes on desktop, 16 lanes on Pi 4B V3D) cooperatively reduces one
-  // output column with 100% coalesced B[n, k] loads, S_126 HW-FP32 4-way pipelining, and
+  // each subgroup (32 lanes on desktop, 16 lanes on Mali-G715 / Pi 4B V3D) cooperatively reduces
+  // one output column with 100% coalesced B[n, k] loads, S_126 HW-FP32 4-way pipelining, and
   // pure register subgroup XOR shuffle reduction (ZERO shared memory, ZERO barriers).
-  if (d.matmul.kind == kernelspec::MatmulProgramKind::TILED_DOT && singleRow && a.n <= 16384) {
+  // On subgroupSize=16 mobile GPUs (e.g. Mali-G715 where workgroup shared memory is L2/DRAM-backed
+  // rather than dedicated SRAM), also route large-N lm_head (N > 16384) here with colsPerWg=8
+  // (or 16 if needed for maxGroupCountX) to avoid copying 508 MB through L2 shmem + 62k barriers.
+  const bool narrowSubgroupGpu = device.subgroupSize > 0 && device.subgroupSize <= 16;
+  const bool allowLargeNMobileWarpGemv =
+      narrowSubgroupGpu && device.subgroups && device.subgroupSize == 16;
+  if (d.matmul.kind == kernelspec::MatmulProgramKind::TILED_DOT && singleRow &&
+      (a.n <= 16384 || allowLargeNMobileWarpGemv)) {
     const int64_t sgSize = device.subgroupSize;
     const bool hasSupportedSg = device.subgroups && (sgSize == 16 || sgSize == 32);
     const int64_t kLanes = hasSupportedSg ? sgSize : 16;
     int64_t colsPerWg =
-        (kLanes == 32) ? (a.n <= 128 ? 1 : (a.n <= 256 ? 2 : 4)) : (a.n <= 64 ? 2 : 4);
+        (kLanes == 32) ? (a.n <= 128 ? 1 : (a.n <= 256 ? 2 : 4))
+                       : (a.n <= 64 ? 2 : (a.n > 16384 ? 8 : 4));
+    if (a.n > 16384 && ((a.n + colsPerWg - 1) / colsPerWg) > limits.maxGroupCountX) {
+      colsPerWg = 16;
+    }
     if (device.maxWorkgroupSize > 0) {
       const int64_t maxCols = device.maxWorkgroupSize / kLanes;
       if (maxCols < 1) colsPerWg = 0;
@@ -25308,7 +25323,6 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
     }
   }
 
-  const bool narrowSubgroupGpu = device.subgroupSize > 0 && device.subgroupSize <= 16;
   int64_t blockSize = baseSched.blockSize;
   int64_t colsPerWg = baseSched.blockSize;
   int64_t gridX = baseSched.gridX;

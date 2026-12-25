@@ -6747,6 +6747,9 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       } else if (planVulkanDynamicPureMap(describedDispatch, stages, s, device, normGridX, normBlockSize)) {
         schedule.gridX = normGridX;
         schedule.blockSize = normBlockSize;
+      } else if (isVulkanDirectGgmlQmatmulElidedDequantStage(dispatch, stages, s)) {
+        schedule.gridX = 1;
+        schedule.blockSize = 1;
       }
     }
     if (stage.rows < 1 || schedule.gridX < 1 || schedule.gridX > static_cast<int64_t>(UINT32_MAX))
@@ -7339,6 +7342,9 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       if (planVulkanDynamicPureMapRange(members, plan, stages, device, mapGridX, mapBlockSize)) {
         dispatchGridX = mapGridX;
       }
+    } else if (!members.empty() && plan.producer == 0 && s + 1 < stages.stages.size() &&
+               isVulkanDirectGgmlQmatmulElidedDequantStage(members[0], stages, s)) {
+      dispatchGridX = 1;
     }
     if (stage.rows < 1 || dispatchGridX < 1 || dispatchGridX > static_cast<int64_t>(UINT32_MAX))
       return fail("stage " + std::to_string(s) + " has no launchable grid (" + std::to_string(stage.rows) + " rows)");
