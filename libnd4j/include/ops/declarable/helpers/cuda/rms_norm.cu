@@ -1094,37 +1094,78 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
     if (vecCols == 32) {
         const float4 gv = rmsLoadVec4AsFloat<G>(gamma, lane);
         if (gateDense) {
-            for (LongType row = globalWarp; row < rows; row += totalWarps) {
-                const LongType off = row << 7;
-                const float4 xv = rmsLoadVec4AsFloat<T>(x + off, lane);
-                const float4 zv = rmsLoadVec4AsFloat<T>(gate + off, lane);
-                float sumSq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
-                for (int o = 16; o > 0; o >>= 1) {
-                    sumSq += __shfl_xor_sync(0xffffffffu, sumSq, o);
+            if (globalWarp < rows) {
+                LongType row = globalWarp;
+                LongType off = row << 7;
+                float4 xvCur = rmsLoadVec4AsFloat<T>(x + off, lane);
+                float4 zvCur = rmsLoadVec4AsFloat<T>(gate + off, lane);
+                for (;;) {
+                    const LongType nextRow = row + totalWarps;
+                    float4 xvNext, zvNext;
+                    if (nextRow < rows) {
+                        const LongType nextOff = nextRow << 7;
+                        xvNext = rmsLoadVec4AsFloat<T>(x + nextOff, lane);
+                        zvNext = rmsLoadVec4AsFloat<T>(gate + nextOff, lane);
+                    }
+                    float sumSq = xvCur.x * xvCur.x + xvCur.y * xvCur.y + xvCur.z * xvCur.z + xvCur.w * xvCur.w;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        sumSq += __shfl_xor_sync(0xffffffffu, sumSq, o);
+                    }
+                    const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
+                    const float r0 = (xvCur.x * invRms * gv.x) * rmsGatedAct<float>(zvCur.x, gateAct);
+                    const float r1 = (xvCur.y * invRms * gv.y) * rmsGatedAct<float>(zvCur.y, gateAct);
+                    const float r2 = (xvCur.z * invRms * gv.z) * rmsGatedAct<float>(zvCur.z, gateAct);
+                    const float r3 = (xvCur.w * invRms * gv.w) * rmsGatedAct<float>(zvCur.w, gateAct);
+                    storeVec4(out + off, lane, r0, r1, r2, r3);
+                    if (nextRow >= rows) break;
+                    row = nextRow;
+                    off = nextRow << 7;
+                    xvCur = xvNext;
+                    zvCur = zvNext;
                 }
-                const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
-                const float r0 = (xv.x * invRms * gv.x) * rmsGatedAct<float>(zv.x, gateAct);
-                const float r1 = (xv.y * invRms * gv.y) * rmsGatedAct<float>(zv.y, gateAct);
-                const float r2 = (xv.z * invRms * gv.z) * rmsGatedAct<float>(zv.z, gateAct);
-                const float r3 = (xv.w * invRms * gv.w) * rmsGatedAct<float>(zv.w, gateAct);
-                storeVec4(out + off, lane, r0, r1, r2, r3);
             }
         } else {
-            for (LongType row = globalWarp; row < rows; row += totalWarps) {
-                const LongType off = row << 7;
-                const LongType gateOff = (row / gateInnerRows) * gateOuterStride + (row % gateInnerRows) * 128;
-                const float4 xv = rmsLoadVec4AsFloat<T>(x + off, lane);
-                const float4 zv = rmsLoadVec4AsFloat<T>(gate + gateOff, lane);
-                float sumSq = xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
-                for (int o = 16; o > 0; o >>= 1) {
-                    sumSq += __shfl_xor_sync(0xffffffffu, sumSq, o);
+            const bool useU32Div = (rows <= 0x7FFFFFFFLL) && (gateInnerRows <= 0x7FFFFFFFLL);
+            const uint32_t gir32 = static_cast<uint32_t>(gateInnerRows);
+            auto calcGateOff = [&](LongType r) -> LongType {
+                if (useU32Div) {
+                    const uint32_t ru = static_cast<uint32_t>(r);
+                    const uint32_t q = ru / gir32;
+                    const uint32_t rem = ru - q * gir32;
+                    return static_cast<LongType>(q) * gateOuterStride + (static_cast<LongType>(rem) << 7);
                 }
-                const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
-                const float r0 = (xv.x * invRms * gv.x) * rmsGatedAct<float>(zv.x, gateAct);
-                const float r1 = (xv.y * invRms * gv.y) * rmsGatedAct<float>(zv.y, gateAct);
-                const float r2 = (xv.z * invRms * gv.z) * rmsGatedAct<float>(zv.z, gateAct);
-                const float r3 = (xv.w * invRms * gv.w) * rmsGatedAct<float>(zv.w, gateAct);
-                storeVec4(out + off, lane, r0, r1, r2, r3);
+                return (r / gateInnerRows) * gateOuterStride + ((r % gateInnerRows) << 7);
+            };
+            if (globalWarp < rows) {
+                LongType row = globalWarp;
+                LongType off = row << 7;
+                float4 xvCur = rmsLoadVec4AsFloat<T>(x + off, lane);
+                float4 zvCur = rmsLoadVec4AsFloat<T>(gate + calcGateOff(row), lane);
+                for (;;) {
+                    const LongType nextRow = row + totalWarps;
+                    float4 xvNext, zvNext;
+                    if (nextRow < rows) {
+                        xvNext = rmsLoadVec4AsFloat<T>(x + (nextRow << 7), lane);
+                        zvNext = rmsLoadVec4AsFloat<T>(gate + calcGateOff(nextRow), lane);
+                    }
+                    float sumSq = xvCur.x * xvCur.x + xvCur.y * xvCur.y + xvCur.z * xvCur.z + xvCur.w * xvCur.w;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        sumSq += __shfl_xor_sync(0xffffffffu, sumSq, o);
+                    }
+                    const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
+                    const float r0 = (xvCur.x * invRms * gv.x) * rmsGatedAct<float>(zvCur.x, gateAct);
+                    const float r1 = (xvCur.y * invRms * gv.y) * rmsGatedAct<float>(zvCur.y, gateAct);
+                    const float r2 = (xvCur.z * invRms * gv.z) * rmsGatedAct<float>(zvCur.z, gateAct);
+                    const float r3 = (xvCur.w * invRms * gv.w) * rmsGatedAct<float>(zvCur.w, gateAct);
+                    storeVec4(out + off, lane, r0, r1, r2, r3);
+                    if (nextRow >= rows) break;
+                    row = nextRow;
+                    off = nextRow << 7;
+                    xvCur = xvNext;
+                    zvCur = zvNext;
+                }
             }
         }
         return;
