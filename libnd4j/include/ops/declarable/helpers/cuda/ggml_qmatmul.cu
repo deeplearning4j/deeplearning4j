@@ -970,7 +970,7 @@ SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaHalf(
 }
 
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMulQ6KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -1038,40 +1038,24 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
 
             AccT acc0 = static_cast<AccT>(0);
             AccT acc1 = static_cast<AccT>(0);
-            AccT acc2 = static_cast<AccT>(0);
-            AccT acc3 = static_cast<AccT>(0);
             long long b = 0;
-            for (; b + 3 < numBlocks; b += 4) {
+            for (; b + 1 < numBlocks; b += 2) {
                 const uint8_t* blk0 = wRow + b * 210;
                 const uint8_t* blk1 = blk0 + 210;
-                const uint8_t* blk2 = blk0 + 420;
-                const uint8_t* blk3 = blk0 + 630;
                 const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
                 const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
                 const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
                 const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
                 const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
                 const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
-                const uint16_t ql0_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql0Off));
-                const uint16_t ql1_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql1Off));
-                const uint16_t qh_2  = __ldg(reinterpret_cast<const uint16_t*>(blk2 + qhOff));
-                const uint16_t ql0_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql0Off));
-                const uint16_t ql1_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql1Off));
-                const uint16_t qh_3  = __ldg(reinterpret_cast<const uint16_t*>(blk3 + qhOff));
-
-                AccT d0, d1, d2, d3;
-                int s0_0, s0_1, s0_2, s0_3, s1_0, s1_1, s1_2, s1_3;
-                int s2_0, s2_1, s2_2, s2_3, s3_0, s3_1, s3_2, s3_3;
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk0, laneId, halfIdx, isHalf, d0, s0_0, s0_1, s0_2, s0_3);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk1, laneId, halfIdx, isHalf, d1, s1_0, s1_1, s1_2, s1_3);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk2, laneId, halfIdx, isHalf, d2, s2_0, s2_1, s2_2, s2_3);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk3, laneId, halfIdx, isHalf, d3, s3_0, s3_1, s3_2, s3_3);
 
                 const long long kBase = b * 256;
-                accumQ6Block(d0, s0_0, s0_1, s0_2, s0_3, ql0_0, ql1_0, qh_0, kBase, acc0);
-                accumQ6Block(d1, s1_0, s1_1, s1_2, s1_3, ql0_1, ql1_1, qh_1, kBase + 256, acc1);
-                accumQ6Block(d2, s2_0, s2_1, s2_2, s2_3, ql0_2, ql1_2, qh_2, kBase + 512, acc2);
-                accumQ6Block(d3, s3_0, s3_1, s3_2, s3_3, ql0_3, ql1_3, qh_3, kBase + 768, acc3);
+                AccT d;
+                int s0, s1, s2, s3;
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk0, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
+                accumQ6Block(d, s0, s1, s2, s3, ql0_0, ql1_0, qh_0, kBase, acc0);
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk1, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
+                accumQ6Block(d, s0, s1, s2, s3, ql0_1, ql1_1, qh_1, kBase + 256, acc1);
             }
             for (; b < numBlocks; ++b) {
                 const uint8_t* blk = wRow + b * 210;
@@ -1083,7 +1067,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
                 qmmLoadQ6KBlockMetaHalf<AccT>(blk, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
                 accumQ6Block(d, s0, s1, s2, s3, ql0, ql1, qh, b * 256, acc0);
             }
-            const AccT sum = sd::device::warpReduceSum<AccT>((acc0 + acc1) + (acc2 + acc3));
+            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
             if (laneId == 0) {
                 out[n] = static_cast<OutT>(sum);
             }
@@ -3015,64 +2999,70 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
     LongType kBlocks,
     LongType paddedKBlocks) {
     static_assert(sizeof(ActT) == 2, "MXFP8 activation quantizer requires HALF/BFLOAT16");
-    const LongType totalGroups = paddedM * paddedKBlocks;
-    const LongType groupStride = (static_cast<LongType>(gridDim.x) * static_cast<LongType>(blockDim.x)) >> 2;
-    const LongType globalTid = static_cast<LongType>(blockIdx.x) * static_cast<LongType>(blockDim.x) +
-                               static_cast<LongType>(threadIdx.x);
+    const uint32_t totalGroups = static_cast<uint32_t>(paddedM * paddedKBlocks);
+    const uint32_t groupStride = (static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(blockDim.x)) >> 2;
+    const uint32_t globalTid = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) +
+                               static_cast<uint32_t>(threadIdx.x);
+    const uint32_t padKBlks32 = static_cast<uint32_t>(paddedKBlocks);
     const int subLane = static_cast<int>(threadIdx.x) & 3;
+    const bool quadLeader = (static_cast<int>(threadIdx.x) & 15) == 0;
 
-    for (LongType g = globalTid >> 2; g < totalGroups; g += groupStride) {
-        const LongType m = g / paddedKBlocks;
-        const LongType kBlk = g % paddedKBlocks;
-        if (m >= M || kBlk >= kBlocks) {
-            if (subLane == 0) {
-                xScaleSwizzledOut[ggmlMxfp8Swizzle128x4Offset(m, kBlk, paddedKBlocks)] = 127u;
+    auto absFinite = [](float v) -> float {
+        const float a = fabsf(v);
+        return (__float_as_uint(a) < 0x7F800000u) ? a : 0.0f;
+    };
+
+    for (uint32_t g = globalTid >> 2; g < totalGroups; g += groupStride) {
+        const LongType m = static_cast<LongType>(g / padKBlks32);
+        const LongType kBlk = static_cast<LongType>(g % padKBlks32);
+        uint8_t ue8m0 = 127u;
+        if (m < M && kBlk < kBlocks) {
+            const LongType elemOff = m * K + (kBlk << 5) + (subLane << 3);
+            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            if constexpr (std::is_same<ActT, float16>::value) {
+                const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
+                f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
+            } else {
+                f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+                f1 = __uint_as_float(raw.x & 0xFFFF0000u);
+                f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+                f3 = __uint_as_float(raw.y & 0xFFFF0000u);
+                f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+                f5 = __uint_as_float(raw.z & 0xFFFF0000u);
+                f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+                f7 = __uint_as_float(raw.w & 0xFFFF0000u);
             }
-            continue;
-        }
-        const LongType elemOff = m * K + (kBlk << 5) + (subLane << 3);
-        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
-        float f0, f1, f2, f3, f4, f5, f6, f7;
-        if constexpr (std::is_same<ActT, float16>::value) {
-            const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-            const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-            const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
-            const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-            f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
-            f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
-        } else {
-            f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
-            f1 = __uint_as_float(raw.x & 0xFFFF0000u);
-            f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
-            f3 = __uint_as_float(raw.y & 0xFFFF0000u);
-            f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
-            f5 = __uint_as_float(raw.z & 0xFFFF0000u);
-            f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
-            f7 = __uint_as_float(raw.w & 0xFFFF0000u);
-        }
-        float localMax = 0.0f;
-        auto updMax = [&](float v) {
-            const float a = fabsf(v);
-            if (isfinite(a) && a > localMax) localMax = a;
-        };
-        updMax(f0); updMax(f1); updMax(f2); updMax(f3);
-        updMax(f4); updMax(f5); updMax(f6); updMax(f7);
+            float localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+            localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
 
-        float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
-        bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
-        uint8_t ue8m0;
-        float invScale;
-        ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
-        if (subLane == 0) {
-            xScaleSwizzledOut[ggmlMxfp8Swizzle128x4Offset(m, kBlk, paddedKBlocks)] = ue8m0;
+            float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
+            bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
+            float invScale;
+            ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
+            const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
+            const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
+            const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
+            const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
+            *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
+                make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                           static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
         }
-        const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
-        const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
-        const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
-        const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
-        *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
-            make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
-                       static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+        // Coalesce 4 consecutive UE8M0 scale bytes (paddedKBlocks is always a multiple of 4, so
+        // 4 consecutive groups stay within the same row m and map to 4 contiguous swizzled bytes).
+        const uint32_t u0 = static_cast<uint32_t>(ue8m0);
+        const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
+        const uint32_t pair = u0 | (u1 << 8);
+        const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
+        if (quadLeader) {
+            const uint32_t quad = pair | (hiPair << 16);
+            *reinterpret_cast<uint32_t*>(
+                xScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(m, kBlk, paddedKBlocks)) = quad;
+        }
     }
 }
 

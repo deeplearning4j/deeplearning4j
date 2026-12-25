@@ -47,8 +47,131 @@ template <typename G, typename AccT>
 SD_DEVICE SD_INLINE AccT rmsLoadGamma(const G* __restrict__ ptr) {
     if constexpr (std::is_same<G, float>::value || std::is_same<G, double>::value) {
         return static_cast<AccT>(__ldg(ptr));
+#if defined(HAS_FLOAT16)
+    } else if constexpr (std::is_same<G, float16>::value) {
+        const unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+        return static_cast<AccT>(__half2float(__ushort_as_half(raw)));
+#endif
+#if defined(HAS_BFLOAT16)
+    } else if constexpr (std::is_same<G, bfloat16>::value) {
+        const unsigned short raw = __ldg(reinterpret_cast<const unsigned short*>(ptr));
+        return static_cast<AccT>(__uint_as_float(static_cast<unsigned int>(raw) << 16));
+#endif
     } else {
         return static_cast<AccT>(*ptr);
+    }
+}
+
+// Lean bit-exact kernel for dense-C or 2-level strided rows with unit gamma stride and no bias
+// (covers all LLM hidden-dim rms_norm/skip_rms_norm rows cols=5120/5376/6656 and global-attention
+// headDim=512 views). Splitting out of monolithic rmsNormKernel eliminates 4 inlined rmsRowOffset
+// calls (which inflated register pressure to 112-120 regs/thread = 2 CTAs/SM), caps registers via
+// __launch_bounds__(256, 4), halves shared memory for pure rms_norm on FP16/BF16 by caching raw T
+// (exact bit-for-bit promotion), and preserves the exact i = tid + k*256 blockReduceSum tree.
+template <typename T, typename G, typename Z>
+SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
+    const T* x, const G* __restrict__ g, Z* z,
+    const T* skip, T* hidden,
+    LongType rows, LongType cols,
+    LongType xInnerRows, LongType xOuterStride, bool xDense,
+    LongType zInnerRows, LongType zOuterStride, bool zDense,
+    double epsilon, bool useSharedRowT, bool useSharedRowAcc) {
+    using AccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, Z>::type>::type;
+    extern __shared__ double rmsShared[];
+    AccT* scratch = reinterpret_cast<AccT*>(rmsShared);
+    __shared__ AccT inv;
+    const LongType bd = static_cast<LongType>(blockDim.x);
+    const LongType tid = static_cast<LongType>(threadIdx.x);
+    const LongType reduceElems = ((bd / RMS_WARP_SIZE) + 3) & ~static_cast<LongType>(3);
+    AccT* sRowAcc = useSharedRowAcc ? (scratch + reduceElems) : nullptr;
+    T* sRowT = useSharedRowT ? reinterpret_cast<T*>(scratch + reduceElems) : nullptr;
+    const bool useReg2 = cols <= bd * 2;
+    const bool useReg4 = (!useReg2) && (cols <= bd * 4);
+
+    for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
+        const LongType xo = xDense
+            ? (row * cols)
+            : ((row / xInnerRows) * xOuterStride + (row % xInnerRows) * cols);
+        const LongType zo = zDense
+            ? (row * cols)
+            : ((row / zInnerRows) * zOuterStride + (row % zInnerRows) * cols);
+        const LongType so = (skip != nullptr) ? (row * cols) : 0;
+        const LongType ho = (hidden != nullptr) ? (row * cols) : 0;
+
+        auto loadElem = [&](LongType i) -> AccT {
+            AccT v = static_cast<AccT>(x[xo + i]);
+            if (skip != nullptr) v += static_cast<AccT>(skip[so + i]);
+            return v;
+        };
+        auto storeElem = [&](LongType i, AccT v, AccT invVal) {
+            const AccT scale = g != nullptr ? rmsLoadGamma<G, AccT>(g + i) : AccT(1);
+            z[zo + i] = static_cast<Z>(v * invVal * scale);
+            if (hidden != nullptr) hidden[ho + i] = static_cast<T>(v);
+        };
+
+        AccT v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+        AccT sumSq = 0;
+        if (useReg2) {
+            const LongType i0 = tid;
+            const LongType i1 = tid + bd;
+            if (i0 < cols) { v0 = loadElem(i0); sumSq += v0 * v0; }
+            if (i1 < cols) { v1 = loadElem(i1); sumSq += v1 * v1; }
+        } else if (useReg4) {
+            const LongType i0 = tid;
+            const LongType i1 = tid + bd;
+            const LongType i2 = tid + bd * 2;
+            const LongType i3 = tid + bd * 3;
+            if (i0 < cols) { v0 = loadElem(i0); sumSq += v0 * v0; }
+            if (i1 < cols) { v1 = loadElem(i1); sumSq += v1 * v1; }
+            if (i2 < cols) { v2 = loadElem(i2); sumSq += v2 * v2; }
+            if (i3 < cols) { v3 = loadElem(i3); sumSq += v3 * v3; }
+        } else if (useSharedRowT) {
+            for (LongType i = tid; i < cols; i += bd) {
+                const T raw = x[xo + i];
+                sRowT[i] = raw;
+                const AccT v = static_cast<AccT>(raw);
+                sumSq += v * v;
+            }
+        } else {
+            for (LongType i = tid; i < cols; i += bd) {
+                const AccT v = loadElem(i);
+                if (useSharedRowAcc) sRowAcc[i] = v;
+                sumSq += v * v;
+            }
+        }
+
+        const AccT total = sd::device::blockReduceSum(sumSq, scratch);
+        if (threadIdx.x == 0)
+            inv = AccT(1) / math::sd_sqrt<AccT, AccT>(total / AccT(cols) + AccT(epsilon));
+        __syncthreads();
+        const AccT invVal = inv;
+
+        if (useReg2) {
+            const LongType i0 = tid;
+            const LongType i1 = tid + bd;
+            if (i0 < cols) storeElem(i0, v0, invVal);
+            if (i1 < cols) storeElem(i1, v1, invVal);
+        } else if (useReg4) {
+            const LongType i0 = tid;
+            const LongType i1 = tid + bd;
+            const LongType i2 = tid + bd * 2;
+            const LongType i3 = tid + bd * 3;
+            if (i0 < cols) storeElem(i0, v0, invVal);
+            if (i1 < cols) storeElem(i1, v1, invVal);
+            if (i2 < cols) storeElem(i2, v2, invVal);
+            if (i3 < cols) storeElem(i3, v3, invVal);
+        } else if (useSharedRowT) {
+            for (LongType i = tid; i < cols; i += bd) {
+                const AccT v = static_cast<AccT>(sRowT[i]);
+                storeElem(i, v, invVal);
+            }
+        } else {
+            for (LongType i = tid; i < cols; i += bd) {
+                const AccT v = useSharedRowAcc ? sRowAcc[i] : loadElem(i);
+                storeElem(i, v, invVal);
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
     }
 }
 
@@ -292,6 +415,41 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     const size_t reduceElems = ((dims.y / RMS_WARP_SIZE) + 3u) & ~static_cast<size_t>(3u);
     const size_t reduceBytes = reduceElems * sizeof(AccT);
     const size_t maxShared = rmsSharedMemoryPerBlock(context);
+    const bool sDenseC =
+        skip != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(skip->shapeInfo()).isDenseC();
+    const bool hDenseC =
+        hidden != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(hidden->shapeInfo()).isDenseC();
+    const bool gDense = (gamma == nullptr) || (gamma->strideAt(0) == 1);
+    const bool sOk = (skip == nullptr) || sDenseC;
+    const bool hOk = (hidden == nullptr) || hDenseC;
+    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
+
+    if (bias == nullptr && dims.y == 256 && gDense && sOk && hOk &&
+        rmsDetect2LevelStrided(input, rows, cols, xDenseC, xInnerRows, xOuterStride, xDenseEff) &&
+        rmsDetect2LevelStrided(output, rows, cols, zDenseC, zInnerRows, zOuterStride, zDenseEff) &&
+        (skip == nullptr || xDenseEff) && (hidden == nullptr || zDenseEff)) {
+        const size_t rowTBytes = static_cast<size_t>(cols) * sizeof(T);
+        const size_t rowAccBytes = static_cast<size_t>(cols) * sizeof(AccT);
+        const bool useSharedRowT = (skip == nullptr) && (cols > 1024) && (sizeof(T) < sizeof(AccT)) &&
+                                   (rowTBytes <= 32768u) && (reduceBytes + rowTBytes <= maxShared);
+        const bool useSharedRowAcc = (!useSharedRowT) && (cols > 1024) &&
+                                     (rowAccBytes <= 32768u) && (reduceBytes + rowAccBytes <= maxShared);
+        const size_t denseShared =
+            reduceBytes + (useSharedRowT ? rowTBytes : (useSharedRowAcc ? rowAccBytes : 0u));
+        rmsNormDenseBitExactKernel<T, G, Z><<<blocks, dims.y, denseShared, *stream>>>(
+            static_cast<const T*>(input->specialBuffer()),
+            gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
+            static_cast<Z*>(output->specialBuffer()),
+            skip != nullptr ? static_cast<const T*>(skip->specialBuffer()) : nullptr,
+            hidden != nullptr ? static_cast<T*>(hidden->specialBuffer()) : nullptr,
+            rows, cols, xInnerRows, xOuterStride, xDenseEff, zInnerRows, zOuterStride, zDenseEff,
+            epsilon, useSharedRowT, useSharedRowAcc);
+        if (!DebugHelper::streamIsBeingCaptured(stream)) {
+            DebugHelper::checkGlobalErrorCode("rmsNormDenseBitExactKernel failed");
+        }
+        return;
+    }
+
     const size_t rowCacheBytes = static_cast<size_t>(cols) * sizeof(AccT);
     const bool useSharedRow = (cols > static_cast<LongType>(dims.y) * 4) &&
                               (rows >= 8) &&
@@ -302,11 +460,6 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
     const auto* zInfo = output->specialShapeInfo();
     const auto* sInfo = skip != nullptr ? skip->specialShapeInfo() : nullptr;
     const auto* hInfo = hidden != nullptr ? hidden->specialShapeInfo() : nullptr;
-    const bool sDenseC =
-        skip != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(skip->shapeInfo()).isDenseC();
-    const bool hDenseC =
-        hidden != nullptr && kernelspec::VendorTensorLayout::fromShapeInfo(hidden->shapeInfo()).isDenseC();
-    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, dims.x));
     rmsNormKernel<T, G, Z><<<blocks, dims.y, shared, *stream>>>(
         static_cast<const T*>(input->specialBuffer()), gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,
         static_cast<Z*>(output->specialBuffer()), skip != nullptr ? static_cast<const T*>(skip->specialBuffer()) : nullptr,
