@@ -14,6 +14,7 @@ open module nd4j.common {
     exports org.nd4j.common.function;
     exports org.nd4j.common.holder;
     exports org.nd4j.common.io;
+    exports org.nd4j.common.io.xet;
     exports org.nd4j.common.loader;
     exports org.nd4j.common.primitives;
     exports org.nd4j.common.primitives.serde;
