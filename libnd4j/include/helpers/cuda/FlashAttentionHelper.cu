@@ -6640,28 +6640,30 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     }
 
     // Step 2b: Exchange and sum the two 256-dim halves per Q-group via SMEM.
+    // SoA layout [warp][nt][4][32]: all 32 lanes access 32 consecutive banks (0 bank conflicts vs 16-way AoS).
     // Both halves perform the same floating-point addition (commutative), yielding identical S.
     if constexpr (kStageQInSmem) {
       // Wait for all warps to finish reading K from sK before overlaying sPartialS into sK.
       __syncthreads();
     }
-    float* myPartial = sPartialS + ((qGroup * 2 + dHalf) * 32 + lane) * PARTIAL_STRIDE;
+    constexpr int PARTIAL_WARP_FLOATS = S_NTILES * 128;
+    float* myPartial = sPartialS + (qGroup * 2 + dHalf) * PARTIAL_WARP_FLOATS + lane;
 #pragma unroll
     for (int nt = 0; nt < S_NTILES; ++nt) {
-      myPartial[nt * 4 + 0] = sAcc[nt][0];
-      myPartial[nt * 4 + 1] = sAcc[nt][1];
-      myPartial[nt * 4 + 2] = sAcc[nt][2];
-      myPartial[nt * 4 + 3] = sAcc[nt][3];
+      myPartial[nt * 128 + 0]  = sAcc[nt][0];
+      myPartial[nt * 128 + 32] = sAcc[nt][1];
+      myPartial[nt * 128 + 64] = sAcc[nt][2];
+      myPartial[nt * 128 + 96] = sAcc[nt][3];
     }
     __syncthreads();
 
-    const float* otherPartial = sPartialS + ((qGroup * 2 + (dHalf ^ 1)) * 32 + lane) * PARTIAL_STRIDE;
+    const float* otherPartial = sPartialS + (qGroup * 2 + (dHalf ^ 1)) * PARTIAL_WARP_FLOATS + lane;
 #pragma unroll
     for (int nt = 0; nt < S_NTILES; ++nt) {
-      sAcc[nt][0] += otherPartial[nt * 4 + 0];
-      sAcc[nt][1] += otherPartial[nt * 4 + 1];
-      sAcc[nt][2] += otherPartial[nt * 4 + 2];
-      sAcc[nt][3] += otherPartial[nt * 4 + 3];
+      sAcc[nt][0] += otherPartial[nt * 128 + 0];
+      sAcc[nt][1] += otherPartial[nt * 128 + 32];
+      sAcc[nt][2] += otherPartial[nt * 128 + 64];
+      sAcc[nt][3] += otherPartial[nt * 128 + 96];
     }
 
     if constexpr (kStageQInSmem) {
@@ -8241,8 +8243,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   constexpr int WARP_O_NTILES = 16; // 16 * 8 = 128 cols per warp
   constexpr int S_NTILES = BKV / 8;
   constexpr int P_KTILES = BKV / 16;
-  constexpr int PARTIAL_S_ROW_STRIDE = BKV + 1; // 33 floats -> bank-conflict-free across 8 groupIDs
-  constexpr int PARTIAL_S_WARP_STRIDE = 16 * PARTIAL_S_ROW_STRIDE;
+  constexpr int PARTIAL_S_WARP_FLOATS = S_NTILES * 128; // SoA [warp][nt][4][32]: 0 bank conflicts
   static_assert((BKV % 16) == 0 && (S_NTILES % 2) == 0, "fusedGQADecodeMultiQMmaDim512SplitKernel: BKV must be multiple of 16");
 
   const LongType kvHead = static_cast<LongType>(blockIdx.x);
@@ -8362,8 +8363,9 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
         currentKStride1 == currentVStride1 && currentKStride3 == currentVStride3));
 
   extern __shared__ char sharedMem[];
-  uint16_t* sKV = reinterpret_cast<uint16_t*>(sharedMem);
-  float* sPartialS = reinterpret_cast<float*>(sharedMem + static_cast<size_t>(BKV) * PADDED_DIM * sizeof(uint16_t));
+  uint16_t* sKV0 = reinterpret_cast<uint16_t*>(sharedMem);
+  uint16_t* sKV1 = sKV0 + static_cast<size_t>(BKV) * PADDED_DIM;
+  float* sPartialS = reinterpret_cast<float*>(sKV1 + static_cast<size_t>(BKV) * PADDED_DIM);
 
   // Each warp loads only its 128-col slice of Q (8 K-tiles = 32 regs) once.
   uint32_t qReg[WARP_D_TILES][4];
@@ -8402,17 +8404,49 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   float rowSum1 = 0.0f;
   const LongType firstQPos = cacheWindow.queryPosition(0);
 
-  for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += BKV) {
-    const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - kvStart));
-
-    // Step 1: Cooperatively stage K (also serves as V when sameKV) via 128-bit cp.async.cg.
+  // Prologue: start async cp.async.cg fetch of first K tile into sKV0.
+  {
+    const int firstTileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - splitStart));
     stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
-        sKV, tileSize, kvStart, hDim,
+        sKV0, firstTileSize, splitStart, hDim,
         Kbase, kStride1, kStride3,
         currentKBase, currentKStride1, currentKStride3,
         validCurrentWindow, currentStart, currentSeq);
     cpAsyncCommitGroup();
-    cpAsyncWaitGroup<0>();
+  }
+
+  int stage = 0;
+  for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += BKV) {
+    const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - kvStart));
+    const bool hasNext = (kvStart + BKV < splitEnd);
+    uint16_t* sKCur = sameKV ? ((stage == 0) ? sKV0 : sKV1) : sKV0;
+    uint16_t* sVCur = sameKV ? sKCur : sKV1;
+
+    // Step 1: Overlap next tile (sameKV) or curr V tile (!sameKV) async fetch with Q_w @ K_w^T + softmax.
+    if (sameKV) {
+      if (hasNext) {
+        uint16_t* sKNext = (stage == 0) ? sKV1 : sKV0;
+        const LongType nextKvStart = kvStart + BKV;
+        const int nextTileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - nextKvStart));
+        stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+            sKNext, nextTileSize, nextKvStart, hDim,
+            Kbase, kStride1, kStride3,
+            currentKBase, currentKStride1, currentKStride3,
+            validCurrentWindow, currentStart, currentSeq);
+        cpAsyncCommitGroup();
+        cpAsyncWaitGroup<1>();
+      } else {
+        cpAsyncWaitGroup<0>();
+      }
+    } else {
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+          sVCur, tileSize, kvStart, vDim,
+          Vbase, vStride1, vStride3,
+          currentVBase, currentVStride1, currentVStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
+      cpAsyncWaitGroup<1>();
+    }
     __syncthreads();
 
     // Step 2: Each warp computes its 128-col partial dot product S_w = Q_w @ K_w^T via Tensor Cores.
@@ -8435,7 +8469,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; nt += 2) {
         const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
-        const uint16_t* kPtr = sKV + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
+        const uint16_t* kPtr = sKCur + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
         uint32_t b0_0, b1_0, b0_1, b1_1;
         ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
         mmaM16N8K16<UseBf16>(
@@ -8449,48 +8483,41 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
       }
     }
 
-    // Step 3: Publish warp partial scores to SMEM; wait for all 4 warps.
-    float* myPartialS = sPartialS + warpId * PARTIAL_S_WARP_STRIDE;
+    // Step 3: Publish warp partial scores to zero-bank-conflict SoA SMEM; wait for all 4 warps.
+    float* myPartialS = sPartialS + warpId * PARTIAL_S_WARP_FLOATS + lane;
 #pragma unroll
     for (int nt = 0; nt < S_NTILES; ++nt) {
-      const int col0 = nt * 8 + tid * 2;
-      const int col1 = col0 + 1;
-      const int off0 = groupID * PARTIAL_S_ROW_STRIDE;
-      const int off1 = (groupID + 8) * PARTIAL_S_ROW_STRIDE;
-      myPartialS[off0 + col0] = sAcc[nt][0];
-      myPartialS[off0 + col1] = sAcc[nt][1];
-      myPartialS[off1 + col0] = sAcc[nt][2];
-      myPartialS[off1 + col1] = sAcc[nt][3];
+      myPartialS[nt * 128 + 0]  = sAcc[nt][0];
+      myPartialS[nt * 128 + 32] = sAcc[nt][1];
+      myPartialS[nt * 128 + 64] = sAcc[nt][2];
+      myPartialS[nt * 128 + 96] = sAcc[nt][3];
     }
     __syncthreads();
 
-    // Step 4: When V != K, overlap async V staging into sKV with score reduction + online softmax.
-    if (!sameKV) {
+    // Step 4: When V != K, prefetch next K tile into sKV0 overlapped with score reduction + softmax + P@V.
+    if (!sameKV && hasNext) {
+      const LongType nextKvStart = kvStart + BKV;
+      const int nextTileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - nextKvStart));
       stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
-          sKV, tileSize, kvStart, vDim,
-          Vbase, vStride1, vStride3,
-          currentVBase, currentVStride1, currentVStride3,
+          sKV0, nextTileSize, nextKvStart, hDim,
+          Kbase, kStride1, kStride3,
+          currentKBase, currentKStride1, currentKStride3,
           validCurrentWindow, currentStart, currentSeq);
       cpAsyncCommitGroup();
     }
 
-    // Step 5: All 4 warps sum the 4 partial scores and compute identical softmax P + rescale own oAcc.
+    // Step 5: All 4 warps sum the 4 partial scores in fixed order and compute identical softmax P + rescale own oAcc.
+    const float* p0 = sPartialS + lane;
+    const float* p1 = p0 + PARTIAL_S_WARP_FLOATS;
+    const float* p2 = p1 + PARTIAL_S_WARP_FLOATS;
+    const float* p3 = p2 + PARTIAL_S_WARP_FLOATS;
 #pragma unroll
     for (int nt = 0; nt < S_NTILES; ++nt) {
-      const int col0 = nt * 8 + tid * 2;
-      const int col1 = col0 + 1;
-      const int off00 = groupID * PARTIAL_S_ROW_STRIDE + col0;
-      const int off01 = groupID * PARTIAL_S_ROW_STRIDE + col1;
-      const int off10 = (groupID + 8) * PARTIAL_S_ROW_STRIDE + col0;
-      const int off11 = (groupID + 8) * PARTIAL_S_ROW_STRIDE + col1;
-      sAcc[nt][0] = sPartialS[off00] + sPartialS[PARTIAL_S_WARP_STRIDE + off00]
-                  + sPartialS[2 * PARTIAL_S_WARP_STRIDE + off00] + sPartialS[3 * PARTIAL_S_WARP_STRIDE + off00];
-      sAcc[nt][1] = sPartialS[off01] + sPartialS[PARTIAL_S_WARP_STRIDE + off01]
-                  + sPartialS[2 * PARTIAL_S_WARP_STRIDE + off01] + sPartialS[3 * PARTIAL_S_WARP_STRIDE + off01];
-      sAcc[nt][2] = sPartialS[off10] + sPartialS[PARTIAL_S_WARP_STRIDE + off10]
-                  + sPartialS[2 * PARTIAL_S_WARP_STRIDE + off10] + sPartialS[3 * PARTIAL_S_WARP_STRIDE + off10];
-      sAcc[nt][3] = sPartialS[off11] + sPartialS[PARTIAL_S_WARP_STRIDE + off11]
-                  + sPartialS[2 * PARTIAL_S_WARP_STRIDE + off11] + sPartialS[3 * PARTIAL_S_WARP_STRIDE + off11];
+      const int baseOff = nt * 128;
+      sAcc[nt][0] = p0[baseOff + 0]  + p1[baseOff + 0]  + p2[baseOff + 0]  + p3[baseOff + 0];
+      sAcc[nt][1] = p0[baseOff + 32] + p1[baseOff + 32] + p2[baseOff + 32] + p3[baseOff + 32];
+      sAcc[nt][2] = p0[baseOff + 64] + p1[baseOff + 64] + p2[baseOff + 64] + p3[baseOff + 64];
+      sAcc[nt][3] = p0[baseOff + 96] + p1[baseOff + 96] + p2[baseOff + 96] + p3[baseOff + 96];
     }
 
     const bool tileFullyUnmasked =
@@ -8657,7 +8684,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
     }
 
     if (!sameKV) {
-      cpAsyncWaitGroup<0>();
+      if (hasNext) {
+        cpAsyncWaitGroup<1>();
+      } else {
+        cpAsyncWaitGroup<0>();
+      }
       __syncthreads();
     }
 
@@ -8673,7 +8704,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
       for (int nt = 0; nt < WARP_O_NTILES; nt += 2) {
         const int globalNt = oWarpNTileBase + nt;
         const int vChunk = globalNt + (ldMatIdx >> 1);
-        const uint16_t* vPtr = sKV + vRow * PADDED_DIM + mmaSwizzleChunk(vRow, vChunk) * 8;
+        const uint16_t* vPtr = sVCur + vRow * PADDED_DIM + mmaSwizzleChunk(vRow, vChunk) * 8;
         uint32_t b0_0, b1_0, b0_1, b1_1;
         ldmatrixX4Trans(b0_0, b1_0, b0_1, b1_1, vPtr);
         mmaM16N8K16<UseBf16>(
@@ -8686,7 +8717,10 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
             oAcc[nt + 1][0], oAcc[nt + 1][1], oAcc[nt + 1][2], oAcc[nt + 1][3]);
       }
     }
-    if (kvStart + BKV < splitEnd) __syncthreads();
+    if (hasNext) {
+      __syncthreads();
+      stage ^= 1;
+    }
   }
 
   // Step 7: Each warp writes its disjoint 128-col slice of partialOut; warp 0 writes partialMax/Sum.
@@ -9440,8 +9474,8 @@ void fusedGQADecodeImplLauncher(
        const size_t scratchBytes = (outElems + 2 * totalPartials) * sizeof(AccT);
        const size_t paddedDimMultiQMma = (headDim == 64) ? 64u : ((headDim == 128) ? 128u : 256u);
        const size_t multiQSmem = useMultiQMmaDim512
-           ? (static_cast<size_t>(32u * 512u) * sizeof(uint16_t) +
-              static_cast<size_t>(4u * 16u * 33u) * sizeof(float))
+           ? (static_cast<size_t>(2u * 16u * 512u) * sizeof(uint16_t) +
+              static_cast<size_t>(4u * 2u * 128u) * sizeof(float))
            : ((useMultiQMmaSplitD256Q32 || useMultiQMmaSplitD256Q16)
                ? (static_cast<size_t>(2u * 16u * 256u) * sizeof(uint16_t) +
                   static_cast<size_t>(4u * 16u * 24u) * sizeof(float))
@@ -9483,7 +9517,7 @@ void fusedGQADecodeImplLauncher(
                    writeCurrentToCacheCode, status);
              };
              if (useMultiQMmaDim512) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 32, 2>);
+               launchMultiQMma(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>);
              } else if (useMultiQMmaSplitD256Q32) {
                launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 2, 2, 16, 3>);
              } else if (useMultiQMmaSplitD256Q16) {
