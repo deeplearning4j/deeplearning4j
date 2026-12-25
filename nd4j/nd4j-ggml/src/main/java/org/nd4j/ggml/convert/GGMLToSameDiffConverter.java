@@ -274,12 +274,18 @@ public class GGMLToSameDiffConverter {
 
             List<GGMLTensorInfo> tensorInfos = metadata.getTensors();
             boolean compactTokenEmbedding = shouldUseCompactTokenEmbedding(tensorInfos);
+            boolean hasOutputWeight = hasDedicatedOutputWeight(tensorInfos);
             Map<String, Pair<Long, Long>> manifest = new LinkedHashMap<>();
             long offset = 0;
             for (GGMLTensorInfo info : tensorInfos) {
                 long tensorBytes = estimateDestinationBytes(info, compactTokenEmbedding);
                 manifest.put(info.getName(), Pair.of(offset, tensorBytes));
                 offset = Math.addExact(offset, tensorBytes);
+                if (shouldSynthesizePackedTiedOutputWeight(info, hasOutputWeight)) {
+                    long packedBytes = info.getDataSize();
+                    manifest.put("output.weight", Pair.of(offset, packedBytes));
+                    offset = Math.addExact(offset, packedBytes);
+                }
             }
 
             return ModelSizeInfo.fromManifest(manifest);
@@ -387,6 +393,7 @@ public class GGMLToSameDiffConverter {
         int totalTensors = tensorInfos.size();
         int loadedCount = 0;
         boolean compactTokenEmbedding = shouldUseCompactTokenEmbedding(tensorInfos);
+        boolean hasOutputWeight = hasDedicatedOutputWeight(tensorInfos);
 
         log.info("Loading {} tensors from GGUF file (batch GPU transfer: {})",
                 totalTensors, context != null ? "enabled" : "disabled");
@@ -442,6 +449,34 @@ public class GGMLToSameDiffConverter {
                     context.scheduleTransfer(array);
                 }
 
+                // When a model ties token_embd.weight to the LM head (no dedicated output.weight)
+                // and runs packed matmul on non-compact (desktop/server) targets, keep a raw packed
+                // copy under "output.weight" + "output.weight.__q__" so the LM head runs ggml_qmatmul
+                // at quantized bandwidth (e.g. 1.16 GB Q6_K instead of 2.82 GB FP16) while token_embd
+                // stays dense for gather.
+                if (shouldSynthesizePackedTiedOutputWeight(info, hasOutputWeight)) {
+                    byte[] packedBytes = reader.readTensorData(info);
+                    INDArray packedOutput = convertTensorData(packedBytes, info, true,
+                            getTargetDataType(info, compactTokenEmbedding));
+                    long[] shape = reverseShape(info.getShape());
+                    if (shape != null && shape.length == 2) {
+                        long N = shape[0];
+                        long K = shape[1];
+                        int ggmlQuantType = info.getDataType().toGgmlQuantType();
+                        weights.put("output.weight.__q__",
+                                Nd4j.createFromArray(new long[]{ggmlQuantType, N, K}));
+                        weights.put("output.weight", packedOutput);
+                        if (context != null) {
+                            context.onArrayLoaded(packedOutput);
+                            context.scheduleTransfer(packedOutput);
+                        }
+                        log.info("Synthesized packed tied output.weight from token_embd.weight ({}, {}x{}, {} bytes)",
+                                info.getDataType(), N, K, packedBytes.length);
+                    } else {
+                        packedOutput.close();
+                    }
+                }
+
                 loadedCount++;
                 if (MEMORY_TRACE) {
                     log.info("MEM_TRACE tensor {}/{} {} bytes={} rssKb={}",
@@ -470,6 +505,21 @@ public class GGMLToSameDiffConverter {
     private boolean shouldUseRuntimeQuantizedMatmul(GGMLTensorInfo info) {
         return options.isRuntimeQuantizedMatmul()
                 && isLinearWeight(info)
+                && isRuntimeQuantizationTypeAllowed(info.getDataType())
+                && hasRuntimePackedRowLayout(info);
+    }
+
+    private static boolean hasDedicatedOutputWeight(List<GGMLTensorInfo> tensorInfos) {
+        return tensorInfos.stream().anyMatch(t -> "output.weight".equals(t.getName()));
+    }
+
+    private boolean shouldSynthesizePackedTiedOutputWeight(GGMLTensorInfo info, boolean hasOutputWeight) {
+        return !hasOutputWeight
+                && options.isRuntimeQuantizedMatmul()
+                && options.getEmbeddingDataType() == null
+                && !options.isLastPositionLogitsOnly()
+                && "token_embd.weight".equals(info.getName())
+                && info.getDataType().isQuantized()
                 && isRuntimeQuantizationTypeAllowed(info.getDataType())
                 && hasRuntimePackedRowLayout(info);
     }

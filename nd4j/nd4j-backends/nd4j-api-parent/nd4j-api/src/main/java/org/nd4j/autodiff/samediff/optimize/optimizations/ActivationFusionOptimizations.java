@@ -392,6 +392,30 @@ public class ActivationFusionOptimizations extends BaseOptimizerSet {
                 return false;
             }
             String gateVarName = geluInputs.get(0);
+            String preCastOutputVar = null;
+            SameDiffOp preCastOp = null;
+            Variable gateV = helper != null ? helper.getVariable(gateVarName) : sd.getVariables().get(gateVarName);
+            if (gateV != null && gateV.getOutputOfOp() != null && isSingleConsumerNonOutput(gateV, graphOutputs)) {
+                SameDiffOp gateProd = sd.getOps().get(gateV.getOutputOfOp());
+                if (gateProd != null && gateProd.getOp() instanceof Cast) {
+                    List<String> preCastIns = gateProd.getInputsToOp();
+                    if (preCastIns != null && preCastIns.size() == 1) {
+                        SDVariable innerGateSdv = sd.getVariable(preCastIns.get(0));
+                        SDVariable castGateSdv = sd.getVariable(gateVarName);
+                        // gelu_and_mul widens HALF/BFLOAT16 gates to FP32 internally before g^3/tanh,
+                        // so a single-consumer widening Cast(HALF/BF16 -> FLOAT) before precise_gelu is
+                        // redundant and prevents the vectorized 16-byte HALF/BF16 gelu_and_mul fast path.
+                        if (innerGateSdv != null && castGateSdv != null
+                                && (innerGateSdv.dataType() == DataType.HALF
+                                    || innerGateSdv.dataType() == DataType.BFLOAT16)
+                                && castGateSdv.dataType() == DataType.FLOAT) {
+                            preCastOutputVar = gateVarName;
+                            preCastOp = gateProd;
+                            gateVarName = preCastIns.get(0);
+                        }
+                    }
+                }
+            }
             SDVariable gateVar = sd.getVariable(gateVarName);
             SDVariable upVar = sd.getVariable(upVarName);
             if (gateVar == null || upVar == null) {
@@ -429,11 +453,17 @@ public class ActivationFusionOptimizations extends BaseOptimizerSet {
                     OptimizationUtils.removeOp(sd, helper, castOp.getName());
                 }
                 OptimizationUtils.removeOp(sd, helper, geluOp.getName());
+                if (preCastOp != null) {
+                    OptimizationUtils.removeOp(sd, helper, preCastOp.getName());
+                }
 
                 if (castOutputVar != null) {
                     OptimizationUtils.removeVariable(sd, helper, castOutputVar);
                 }
                 OptimizationUtils.removeVariable(sd, helper, geluOutputVar);
+                if (preCastOutputVar != null) {
+                    OptimizationUtils.removeVariable(sd, helper, preCastOutputVar);
+                }
                 OptimizationUtils.removeVariable(sd, helper, mulOutputVar);
 
                 if (!fusedName.equals(mulOutputVar)) {

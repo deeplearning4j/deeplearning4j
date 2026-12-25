@@ -147,8 +147,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
             SDVariable ffn = rmsNorm(sd, "ffn_norm_" + l, hidden,
                     weight(sd, weights, p + "ffn_norm.weight"), c.epsilon);
             SDVariable gate = gelu(sd, "ffn_gelu_" + l,
-                    QuantizedLinear.matMulFloatOutput(sd, "ffn_gate_" + l, ffn,
-                            weight(sd, weights, p + "ffn_gate.weight"), weights, p + "ffn_gate.weight", dtype),
+                    linear(sd, weights, "ffn_gate_" + l, ffn, p + "ffn_gate.weight", dtype),
                     dtype);
             SDVariable up = linear(sd, weights, "ffn_up_" + l, ffn, p + "ffn_up.weight", dtype);
             ffn = linear(sd, weights, "ffn_down_" + l, gate.mul(up), p + "ffn_down.weight", dtype);
@@ -159,8 +158,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
                 SDVariable layerPle = sd.gather(ple, new int[]{l}, 2);
                 layerPle = sd.reshape("ple_input_" + l, layerPle, shape(sd, ids, c.ple));
                 SDVariable pleGate = gelu(sd, "ple_gelu_" + l,
-                        QuantizedLinear.matMulFloatOutput(sd, "ple_gate_" + l, hidden,
-                                weight(sd, weights, p + "inp_gate.weight"), weights, p + "inp_gate.weight", dtype),
+                        linear(sd, weights, "ple_gate_" + l, hidden, p + "inp_gate.weight", dtype),
                         dtype);
                 SDVariable correction = linear(sd, weights, "ple_back_projection_" + l,
                         pleGate.mul(layerPle), p + "proj.weight", dtype);
