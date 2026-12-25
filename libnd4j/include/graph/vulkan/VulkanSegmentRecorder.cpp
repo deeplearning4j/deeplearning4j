@@ -463,7 +463,9 @@ void appendSlotDescriptorBinaryKey(std::string& out, const kernelspec::SlotDescr
     const uint32_t n = static_cast<uint32_t>(ops.size());
     appendPod(n);
     for (const auto& op : ops) {
+      appendPod(static_cast<int32_t>(op.role));
       appendPod(static_cast<int32_t>(op.type));
+      appendPod(static_cast<int32_t>(op.liveType));
       appendPod(static_cast<int32_t>(op.inputRole));
       const uint32_t rank = static_cast<uint32_t>(op.shape.size());
       appendPod(rank);

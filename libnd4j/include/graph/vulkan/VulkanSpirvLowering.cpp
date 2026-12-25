@@ -976,6 +976,13 @@ VulkanSpirvModule vulkanLowerMlirToSpirv(
   // ── Stage 1: VulkanOpLowerings (our custom patterns) ─────────────────────
   // createVulkanOpLoweringPass() wraps populateVulkanLoweringPatterns() in an
   // OperationPass<ModuleOp> that uses applyPartialConversion.
+  // Propagate driver-declared FP32 denorm preservation (already hashed in the
+  // SPIR-V disk cache key via caps.denormPreserveMask) so custom Vulkan
+  // lowerings skip dead S_126 subnormal guard branches on HW-denorm GPUs
+  // (e.g. ARM Mali-G715), avoiding register-file occupancy cliffs.
+  if ((spirvProfile.denormPreserveMask & 0x2u) != 0) {
+    (*moduleOp)->setAttr("nd4j.vulkan_hw_f32_denorm", mlir::UnitAttr::get(&ctx));
+  }
   pm.addPass(sd::graph::createVulkanOpLoweringPass());
   // ── Legalization (ADR-0191 phase 7): the one sequence every SPIR-V producer runs, decided by spirvProfile alone
   // (addSpirvLegalizationPasses, VulkanOpLowerings.h). The profile carries caps.fp16 / fp64 / int64 and the RAW
