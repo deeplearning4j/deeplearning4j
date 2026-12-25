@@ -1280,39 +1280,95 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
 
-        warmupGpuBlasOnce();
+        warmupGpuBlasOnce(decoder);
         return pipeline;
     }
 
     private static final java.util.concurrent.atomic.AtomicBoolean GPU_BLAS_WARMED_UP =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    private static final java.util.concurrent.atomic.AtomicBoolean GPU_CONV1D_WARMED_UP =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     /**
-     * Pre-warm GPU BLAS (cuBLAS / cuBLASLt nvjet fatbin loading) once per process during model
-     * load rather than stalling the first turn's TTFT (~430 ms on Blackwell BF16, ~70-80 ms on
-     * FP16/FP8/FP4). Runs tiny 256x256 BF16 and FP16 NN+TN matmuls after BenchmarkConfigApplier
-     * has applied the active runtime precision settings and frees them immediately.
+     * Pre-warm GPU BLAS (cuBLAS / cuBLASLt nvjet fatbin loading) and hot LLM CUDA op modules
+     * (GEMV, rms_norm, activation_mul, FlashAttention, and causal_conv1d when present) once per
+     * process during model load rather than stalling the first turn's TTFT.
      */
-    private static void warmupGpuBlasOnce() {
+    private static void warmupGpuBlasOnce(SameDiff decoder) {
         if (!Nd4j.getBackendDeviceType().isGpu()) {
             return;
         }
-        if (!GPU_BLAS_WARMED_UP.compareAndSet(false, true)) {
+        boolean runCoreWarmup = GPU_BLAS_WARMED_UP.compareAndSet(false, true);
+        boolean hasCausalConv1d = false;
+        if (decoder != null && !GPU_CONV1D_WARMED_UP.get()) {
+            for (DifferentialFunction fn : decoder.ops()) {
+                if (fn != null && ("causal_conv1d".equals(fn.opName()) || "causal_conv1d_with_prefix".equals(fn.opName()))) {
+                    hasCausalConv1d = true;
+                    break;
+                }
+            }
+        }
+        boolean runConvWarmup = hasCausalConv1d && GPU_CONV1D_WARMED_UP.compareAndSet(false, true);
+        if (!runCoreWarmup && !runConvWarmup) {
             return;
         }
         long t0 = System.nanoTime();
         try {
-            for (DataType dt : new DataType[]{DataType.BFLOAT16, DataType.HALF}) {
-                try (INDArray a = Nd4j.zeros(dt, 256, 256);
-                     INDArray b = Nd4j.zeros(dt, 256, 256);
-                     INDArray cNn = a.mmul(b);
-                     INDArray bt = b.transpose();
-                     INDArray cTn = a.mmul(bt)) {
-                    // Triggers cublasCreate + cuLibraryLoadData (nvjet NN/TN) during model load.
+            if (runCoreWarmup) {
+                for (DataType dt : new DataType[]{DataType.BFLOAT16, DataType.HALF}) {
+                    try (INDArray a = Nd4j.zeros(dt, 256, 256);
+                         INDArray b = Nd4j.zeros(dt, 256, 256);
+                         INDArray cNn = a.mmul(b);
+                         INDArray bt = b.transpose();
+                         INDArray cTn = a.mmul(bt);
+                         INDArray row = Nd4j.zeros(dt, 1, 256);
+                         INDArray cGemv = row.mmul(bt)) {
+                        // Triggers cublasCreate + cuLibraryLoadData (nvjet NN/TN + denseRowVecGemv128).
+                    }
+                }
+                try (INDArray rx = Nd4j.zeros(DataType.BFLOAT16, 2, 256);
+                     INDArray rg = Nd4j.ones(DataType.FLOAT, 256)) {
+                    INDArray[] normOut = Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("rms_norm")
+                            .addInputs(rx, rg)
+                            .addFloatingPointArguments(1e-5)
+                            .build());
+                    for (INDArray o : normOut) {
+                        if (o != null) o.close();
+                    }
+                    INDArray[] actOut = Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("silu_and_mul")
+                            .addInputs(rx, rx)
+                            .build());
+                    for (INDArray o : actOut) {
+                        if (o != null) o.close();
+                    }
+                } catch (Throwable ignored) {
+                }
+                try (INDArray q = Nd4j.zeros(DataType.BFLOAT16, 1, 16, 1, 64);
+                     INDArray k = Nd4j.zeros(DataType.BFLOAT16, 1, 16, 1, 64);
+                     INDArray v = Nd4j.zeros(DataType.BFLOAT16, 1, 16, 1, 64)) {
+                    INDArray[] attnOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(
+                            q, v, k, null, null, null, 0.125, 0.0, true, false));
+                    for (INDArray o : attnOut) {
+                        if (o != null) o.close();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            if (runConvWarmup) {
+                try (INDArray cx = Nd4j.zeros(DataType.FLOAT, 1, 16, 64);
+                     INDArray cw = Nd4j.zeros(DataType.BFLOAT16, 64, 4);
+                     INDArray cs = Nd4j.zeros(DataType.BFLOAT16, 1, 64, 3)) {
+                    INDArray[] convOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d(
+                            cx, cw, null, cs, 1));
+                    for (INDArray o : convOut) {
+                        if (o != null) o.close();
+                    }
+                } catch (Throwable ignored) {
                 }
             }
             Nd4j.getExecutioner().commit();
-            log.info("Warmed GPU BLAS (BF16/FP16 NN+TN) in {} ms", (System.nanoTime() - t0) / 1_000_000L);
+            log.info("Warmed GPU BLAS + hot LLM ops (core={}, conv1d={}) in {} ms",
+                    runCoreWarmup, runConvWarmup, (System.nanoTime() - t0) / 1_000_000L);
         } catch (Throwable t) {
             log.debug("GPU BLAS warmup skipped: {}", t.getMessage());
         }
@@ -3174,13 +3230,20 @@ public class GenerationPipeline implements AutoCloseable {
                 staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
                         ? reuseState.staticKvBuffers : new LinkedHashMap<>();
             }
+            // In-place DotProductAttentionV2 writes slots [currentKvPosition .. currentKvPosition+currentSeq-1]
+            // before attending and strictly bounds attention to [0 .. writtenKV-1], so unwritten tail slots
+            // beyond writtenKV are never read. Skipping synchronous cudaMemset zero-init of multi-GB fixed
+            // KV buffers eliminates 110-510ms of Turn-1 cold TTFT (and new-conversation reset) on GPU.
+            boolean skipKvZeroInit = skipChunkedKvReadback
+                    && !config.isRotatingKvEnabled()
+                    && Nd4j.getBackendDeviceType().isGpu();
             Map<String, INDArray> chunkedKvBuffers = chunkedQuantizedKv ? quantizedKvBuffers : staticKvBuffers;
             for (int i = 0; i < numLayers; i++) {
                 String keyName = kvInputNames.keyNames.get(i);
                 String valName = kvInputNames.valueNames.get(i);
                 INDArray keyBuf = chunkedKvBuffers.get(keyName);
                 if (keyBuf != null) {
-                    if (reusePrefixLen == 0) {
+                    if (reusePrefixLen == 0 && !skipKvZeroInit) {
                         keyBuf.assign(0);
                     }
                 } else {
@@ -3192,17 +3255,21 @@ public class GenerationPipeline implements AutoCloseable {
                         long headDim = (origShape != null && origShape.length >= 4 && origShape[3] > 0)
                                 ? origShape[3] : shape[3];
                         long rowWidth = KVCacheQuantize.quantizedRowWidth(chunkedNativeKvFormat, headDim, true);
-                        keyBuf = Nd4j.zeros(DataType.INT8, 1, maxKvLen, shape[2], rowWidth);
+                        keyBuf = skipKvZeroInit
+                                ? Nd4j.createUninitialized(DataType.INT8, 1, maxKvLen, shape[2], rowWidth)
+                                : Nd4j.zeros(DataType.INT8, 1, maxKvLen, shape[2], rowWidth);
                     } else {
                         DataType keyDtype = keyVar.dataType() != null && keyVar.dataType() != DataType.UNKNOWN
                                 ? keyVar.dataType() : DataType.FLOAT;
-                        keyBuf = Nd4j.zeros(keyDtype, 1, maxKvLen, shape[2], shape[3]);
+                        keyBuf = skipKvZeroInit
+                                ? Nd4j.createUninitialized(keyDtype, 1, maxKvLen, shape[2], shape[3])
+                                : Nd4j.zeros(keyDtype, 1, maxKvLen, shape[2], shape[3]);
                     }
                     chunkedKvBuffers.put(keyName, keyBuf);
                 }
                 INDArray valBuf = chunkedKvBuffers.get(valName);
                 if (valBuf != null) {
-                    if (reusePrefixLen == 0) {
+                    if (reusePrefixLen == 0 && !skipKvZeroInit) {
                         valBuf.assign(0);
                     }
                 } else {
@@ -3214,11 +3281,15 @@ public class GenerationPipeline implements AutoCloseable {
                         long headDim = (origShape != null && origShape.length >= 4 && origShape[3] > 0)
                                 ? origShape[3] : shape[3];
                         long rowWidth = KVCacheQuantize.quantizedRowWidth(chunkedNativeKvFormat, headDim, true);
-                        valBuf = Nd4j.zeros(DataType.INT8, 1, maxKvLen, shape[2], rowWidth);
+                        valBuf = skipKvZeroInit
+                                ? Nd4j.createUninitialized(DataType.INT8, 1, maxKvLen, shape[2], rowWidth)
+                                : Nd4j.zeros(DataType.INT8, 1, maxKvLen, shape[2], rowWidth);
                     } else {
                         DataType valDtype = valVar.dataType() != null && valVar.dataType() != DataType.UNKNOWN
                                 ? valVar.dataType() : DataType.FLOAT;
-                        valBuf = Nd4j.zeros(valDtype, 1, maxKvLen, shape[2], shape[3]);
+                        valBuf = skipKvZeroInit
+                                ? Nd4j.createUninitialized(valDtype, 1, maxKvLen, shape[2], shape[3])
+                                : Nd4j.zeros(valDtype, 1, maxKvLen, shape[2], shape[3]);
                     }
                     chunkedKvBuffers.put(valName, valBuf);
                 }
