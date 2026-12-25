@@ -361,7 +361,8 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     simtInner().gatherOffsets = offsetsArg_;
     stageLanes_ = 0;
     ctx_.row = row;
-    ctx_.rowValid = builder().create<mlir::arith::ConstantIntOp>(loc(), 1, 1);
+    mlir::OpBuilder& b = builder();
+    ctx_.rowValid = b.create<mlir::arith::ConstantIntOp>(loc(), 1, 1);
     simtInner().index = ctx_.row;
     shapeTable_ = KernelShapeTable<Index>{};
     simtInner().gatherShapeTable = nullptr;
