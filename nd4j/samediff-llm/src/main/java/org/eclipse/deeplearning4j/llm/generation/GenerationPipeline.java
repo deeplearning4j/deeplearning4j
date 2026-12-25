@@ -1999,7 +1999,9 @@ public class GenerationPipeline implements AutoCloseable {
                         overlay.getNumKvHeads() > 0 ? overlay.getNumKvHeads() : base.getNumKvHeads(),
                         overlay.getHeadDim() > 0 ? overlay.getHeadDim() : base.getHeadDim(),
                         overlay.getModelBytes() > 0 ? overlay.getModelBytes() : base.getModelBytes(),
-                        overlay.getKvElementBytes() > 0 ? overlay.getKvElementBytes() : base.getKvElementBytes());
+                        overlay.getKvElementBytes() > 0 ? overlay.getKvElementBytes() : base.getKvElementBytes())
+                .withTotalKvChannels(
+                        overlay.getTotalKvChannels() > 0 ? overlay.getTotalKvChannels() : base.getTotalKvChannels());
     }
 
     private static ModelMetadata enrichModelMetadata(
@@ -2014,6 +2016,7 @@ public class GenerationPipeline implements AutoCloseable {
         int numKvHeads = current.getNumKvHeads();
         int headDim = current.getHeadDim();
         int kvElementBytes = current.getKvElementBytes();
+        long totalKvChannels = current.getTotalKvChannels();
         long hiddenSize = current.getHiddenSize() > 0 ? current.getHiddenSize() : resolvedHiddenSize;
         long modelBytes = current.getModelBytes();
 
@@ -2024,17 +2027,21 @@ public class GenerationPipeline implements AutoCloseable {
                     if (attentionLayers <= 0) {
                         attentionLayers = kvNames.keyNames.size();
                     }
-                    String firstKey = kvNames.keyNames.get(0);
-                    SDVariable kvVar = decoder.getVariable(firstKey);
-                    if (kvVar != null) {
+                    long summedKvChannels = 0L;
+                    int resolvedKvLayers = 0;
+                    for (String keyName : kvNames.keyNames) {
+                        SDVariable kvVar = decoder.getVariable(keyName);
+                        if (kvVar == null) continue;
                         long[] shape = kvVar.getShape();
-                        if (shape != null && shape.length >= 4) {
-                            if (numKvHeads <= 0 && shape[2] > 0) {
+                        if (shape != null && shape.length >= 4 && shape[2] > 0 && shape[3] > 0) {
+                            if (numKvHeads <= 0) {
                                 numKvHeads = (int) shape[2];
                             }
-                            if (headDim <= 0 && shape[3] > 0) {
+                            if (headDim <= 0) {
                                 headDim = (int) shape[3];
                             }
+                            summedKvChannels += shape[2] * shape[3];
+                            resolvedKvLayers++;
                         }
                         if (kvElementBytes <= 0 && kvVar.dataType() != null && kvVar.dataType() != DataType.UNKNOWN) {
                             int width = kvVar.dataType().width();
@@ -2042,6 +2049,11 @@ public class GenerationPipeline implements AutoCloseable {
                                 kvElementBytes = width;
                             }
                         }
+                    }
+                    if (resolvedKvLayers == kvNames.keyNames.size() && summedKvChannels > 0L) {
+                        // Authoritative per-layer KV channel sum from decoder placeholders
+                        // (accurately handles heterogeneous SWA + global models like Gemma-4).
+                        totalKvChannels = summedKvChannels;
                     }
                 }
                 if (numLayers <= 0 && attentionLayers > 0) {
@@ -2072,7 +2084,8 @@ public class GenerationPipeline implements AutoCloseable {
                 numKvHeads,
                 headDim,
                 modelBytes,
-                kvElementBytes);
+                kvElementBytes)
+                .withTotalKvChannels(totalKvChannels);
     }
 
     private ChatTemplate activeChatTemplate() {
@@ -12773,7 +12786,7 @@ public class GenerationPipeline implements AutoCloseable {
     public static final class ModelMetadata {
         private static final ModelMetadata EMPTY = new ModelMetadata(
                 -1, -1, -1, null, null, Collections.emptySet(), Collections.emptySet(),
-                0, 0, 0, 0L, 0, 0, 0L, 0);
+                0, 0, 0, 0L, 0, 0, 0L, 0, 0L);
 
         private final int bosTokenId;
         private final int eosTokenId;
@@ -12796,6 +12809,8 @@ public class GenerationPipeline implements AutoCloseable {
         private final int headDim;
         private final long modelBytes;
         private final int kvElementBytes;
+        /** Exact sum of {@code kvHeads * headDim} across all attention layers (0 = use uniform product). */
+        private final long totalKvChannels;
 
         private ModelMetadata(
                 int bosTokenId,
@@ -12812,7 +12827,8 @@ public class GenerationPipeline implements AutoCloseable {
                 int numKvHeads,
                 int headDim,
                 long modelBytes,
-                int kvElementBytes) {
+                int kvElementBytes,
+                long totalKvChannels) {
             this.bosTokenId = bosTokenId;
             this.eosTokenId = eosTokenId;
             this.padTokenId = padTokenId;
@@ -12828,6 +12844,7 @@ public class GenerationPipeline implements AutoCloseable {
             this.headDim = Math.max(0, headDim);
             this.modelBytes = Math.max(0L, modelBytes);
             this.kvElementBytes = Math.max(0, kvElementBytes);
+            this.totalKvChannels = Math.max(0L, totalKvChannels);
         }
 
         public static ModelMetadata empty() {
@@ -12860,7 +12877,7 @@ public class GenerationPipeline implements AutoCloseable {
                 Set<Integer> specialTokenIds) {
             return new ModelMetadata(bosTokenId, eosTokenId, padTokenId, addBosToken,
                     chatTemplate, stopTokenIds, specialTokenIds,
-                    0, 0, 0, 0L, 0, 0, 0L, 0);
+                    0, 0, 0, 0L, 0, 0, 0L, 0, 0L);
         }
 
         /**
@@ -12880,7 +12897,20 @@ public class GenerationPipeline implements AutoCloseable {
                     bosTokenId, eosTokenId, padTokenId, addBosToken,
                     chatTemplate, stopTokenIds, specialTokenIds,
                     contextLength, numLayers, attentionLayers,
-                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes);
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes, totalKvChannels);
+        }
+
+        /**
+         * Return a copy carrying the exact sum of {@code kvHeads * headDim} across all attention
+         * layers, overriding the uniform {@code attentionLayers * numKvHeads * headDim} fallback
+         * for heterogeneous-KV models (e.g., hybrid SWA + global architectures like Gemma-4).
+         */
+        public ModelMetadata withTotalKvChannels(long totalKvChannels) {
+            return new ModelMetadata(
+                    bosTokenId, eosTokenId, padTokenId, addBosToken,
+                    chatTemplate, stopTokenIds, specialTokenIds,
+                    contextLength, numLayers, attentionLayers,
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes, totalKvChannels);
         }
 
         /** Convenience overload defaulting {@code kvElementBytes} to 0 (inferred from graph / FP16). */
@@ -12971,6 +13001,11 @@ public class GenerationPipeline implements AutoCloseable {
 
         public int getKvElementBytes() {
             return kvElementBytes;
+        }
+
+        /** Exact sum of {@code kvHeads * headDim} across attention layers, or 0 when uniform. */
+        public long getTotalKvChannels() {
+            return totalKvChannels;
         }
     }
 

@@ -200,25 +200,41 @@ class GenerationRuntimeBudgetTest {
     }
 
     @Test
-    void deepLargeHeadDimModelAutoDownsizesPrefillChunkToFitDeviceMemory() {
-        // Gemma-4-31B-Persona-Voice-GGUF on DGX Spark: 60 layers, hidden=5376, kvHeads=8, headDim=512,
-        // 262144 declared ctx, 18.94 GiB Q4_K_M weights, 72.3 GiB free after weights.
+    void deepLargeHeadDimModelAutoDownsizesPrefillChunkOnTightMemoryAndKeeps2048OnSpark() {
+        // Gemma-4-31B-Persona-Voice-GGUF: 60 layers (50 SWA @ 16x256 + 10 global @ 4x512 = 225,280 KV channels),
+        // hidden=5376, 262144 declared ctx, 18.94 GiB Q4_K_M weights.
         long weights = 20_336_390_878L;
-        long postLoadFree = 77_629_293_630L;
-        GenerationPipeline.ModelMetadata gemma4 = modelMeta(262144, 60, 60, 5376, 8, 512, weights);
+        long totalKvChannels = 50L * 16L * 256L + 10L * 4L * 512L;
+        GenerationPipeline.ModelMetadata gemma4 = modelMeta(262144, 60, 60, 5376, 16, 512, weights)
+                .withTotalKvChannels(totalKvChannels);
 
-        GenerationRuntimeBudget.RuntimeEnvelope env = GenerationRuntimeBudget.plan(
-                gemma4, KvCacheStrategy.STATIC, 0, 3, postLoadFree, false, 0, 0, 0, true);
+        // Exact per-layer KV channel sum avoids the 2.18x (16*512 vs actual) overestimate.
+        long kvPerTok = GenerationRuntimeBudget.estimateKvBytesPerToken(gemma4, KvCacheStrategy.STATIC, 0, 3);
+        assertEquals(2L * totalKvChannels * 2L, kvPerTok);
 
-        assertEquals(GenerationRuntimeBudget.SizingMode.AUTO, env.getSizingMode());
-        assertTrue(env.getPrefillChunkSize() <= 1024,
-                "60-layer 31B model with headDim=512 must step chunk down from 2048 to avoid prefill OOM, got "
-                        + env.getSummary());
-        assertTrue(env.getMaxKvCacheLength() >= 16384,
-                "Should still preserve multi-10k context window, got " + env.getSummary());
-        assertTrue(env.getEstimatedPrefillActivationBytes() >= 15L * GIB,
-                "Activation estimate must account for all 60 layers of DSP prefill slots, got " + env.getSummary());
-        assertTrue(env.estimatedWorkingMemoryBytes() < postLoadFree - 15L * GIB,
-                "Working memory must leave >=15 GiB headroom for decode plan and prefix cache: " + env.getSummary());
+        // 1. On DGX Spark (72.3 GiB free after weights), fits 32K KV + 2048-token prefill chunk
+        //    with >=20 GiB headroom (and still rejects 64K KV to avoid prefill OOM).
+        long sparkPostLoadFree = 77_629_293_630L;
+        GenerationRuntimeBudget.RuntimeEnvelope sparkEnv = GenerationRuntimeBudget.plan(
+                gemma4, KvCacheStrategy.STATIC, 0, 3, sparkPostLoadFree, false, 0, 0, 0, true);
+        assertEquals(GenerationRuntimeBudget.SizingMode.AUTO, sparkEnv.getSizingMode());
+        assertEquals(32768, sparkEnv.getMaxKvCacheLength(), sparkEnv.getSummary());
+        assertEquals(2048, sparkEnv.getPrefillChunkSize(),
+                "Gemma-4 on 128 GB Spark must keep 2048-token prefill chunks instead of halving to 1024: "
+                        + sparkEnv.getSummary());
+        assertTrue(sparkEnv.estimatedWorkingMemoryBytes() < sparkPostLoadFree - 20L * GIB,
+                "Working memory must leave >=20 GiB headroom: " + sparkEnv.getSummary());
+
+        // 2. On a tighter 48 GB GPU (~29 GiB free after weights), automatically steps prefillChunkSize
+        //    down from 2048 -> 1024 while still preserving a multi-10k KV window.
+        long tightPostLoadFree = 29L * GIB;
+        GenerationRuntimeBudget.RuntimeEnvelope tightEnv = GenerationRuntimeBudget.plan(
+                gemma4, KvCacheStrategy.STATIC, 0, 3, tightPostLoadFree, false, 0, 0, 0, true);
+        assertEquals(GenerationRuntimeBudget.SizingMode.AUTO, tightEnv.getSizingMode());
+        assertTrue(tightEnv.getPrefillChunkSize() <= 1024,
+                "Tight-memory device must step chunk down from 2048 to avoid prefill OOM, got "
+                        + tightEnv.getSummary());
+        assertTrue(tightEnv.getMaxKvCacheLength() >= 16384,
+                "Should still preserve multi-10k context window, got " + tightEnv.getSummary());
     }
 }

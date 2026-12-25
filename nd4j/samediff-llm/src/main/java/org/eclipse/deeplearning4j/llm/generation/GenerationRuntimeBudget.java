@@ -580,7 +580,10 @@ public final class GenerationRuntimeBudget {
         } else {
             bytesPerElem = baseElemBytes;
         }
-        double total = 2.0 * attentionLayers * kvHeads * headDim * bytesPerElem;
+        double totalKvChannels = (meta != null && meta.getTotalKvChannels() > 0L)
+                ? (double) meta.getTotalKvChannels()
+                : (double) attentionLayers * kvHeads * headDim;
+        double total = 2.0 * totalKvChannels * bytesPerElem;
         return Math.max(1024L, Math.round(total));
     }
 
@@ -596,14 +599,20 @@ public final class GenerationRuntimeBudget {
         int layers = meta != null && meta.getNumLayers() > 0
                 ? meta.getNumLayers()
                 : (meta != null && meta.getAttentionLayers() > 0 ? meta.getAttentionLayers() : 32);
+        int attnLayers = meta != null && meta.getAttentionLayers() > 0
+                ? meta.getAttentionLayers() : layers;
         long hidden = meta != null && meta.getHiddenSize() > 0 ? meta.getHiddenSize() : 4096L;
         long kvHeads = meta != null && meta.getNumKvHeads() > 0 ? meta.getNumKvHeads() : 8L;
         long headDim = meta != null && meta.getHeadDim() > 0 ? meta.getHeadDim() : 128L;
-        // DynamicShapePlan retains pre-allocated per-layer slot buffers across the compiled graph
-        // for native CUDA graph replay (~40 B per hidden + ~40 B per kvHeads*headDim per layer per
-        // step token covering QKV, attention, FFN gate/up/silu/mul/down, norms, and casts).
-        long perLayerPerToken = safeAdd(safeMul(hidden, 40L), safeMul(safeMul(kvHeads, headDim), 40L));
-        long mlpAndNormScratch = safeMul(safeMul(layers, stepLen), perLayerPerToken);
+        // DynamicShapePlan reuses aliased activation buffers across layers via liveness pooling;
+        // 16 B per hidden + 16 B per KV channel across attention layers per step token keeps a
+        // ~2.5x-5x safety margin above measured peak poolReserved across 48-64L models without
+        // forcing deep 31B models down to 1024-token chunks when plenty of unified/device RAM is free.
+        long hiddenActPerToken = safeMul(layers, safeMul(hidden, 16L));
+        long kvActPerToken = (meta != null && meta.getTotalKvChannels() > 0L)
+                ? safeMul(meta.getTotalKvChannels(), 16L)
+                : safeMul(attnLayers, safeMul(safeMul(kvHeads, headDim), 16L));
+        long mlpAndNormScratch = safeMul(stepLen, safeAdd(hiddenActPerToken, kvActPerToken));
         // Causal mask + attention scratch for [stepLen, kvLen]
         long maskAndAttnScratch = safeMul(safeMul(stepLen, Math.max(stepLen, kvLen)), 4L);
         return safeAdd(mlpAndNormScratch, maskAndAttnScratch);
