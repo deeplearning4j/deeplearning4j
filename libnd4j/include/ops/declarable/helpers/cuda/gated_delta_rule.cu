@@ -2076,7 +2076,7 @@ static constexpr int GDN_MMA_U_STRIDE = 36;     // 32 + 4 padding (bank-conflict
 static constexpr int GDN_MMA_K64_STRIDE = 68;   // 64 + 4 padding (bank-conflict-free)
 
 template <typename T>
-SD_KERNEL void gdnChunkIntraMmaKernel(
+SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
     const T* __restrict__ v,

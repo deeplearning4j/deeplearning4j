@@ -1907,6 +1907,87 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
   const bool quadScaleSafe = ((totalPaddedBlocks & 31) == 0) && ((paddedKBlocks & 3) == 0) &&
                              ((reinterpret_cast<uintptr_t>(xScaleSwizzledOut) & 3u) == 0u);
 
+  auto encodeBlock16 = [&](const uint4 raw0, const uint4 raw1, uint8_t& sCode, uint32_t& loWord, uint32_t& hiWord) {
+    uint32_t bMaxBits = 0u;
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
+    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
+    if (bMaxBits == 0u) {
+      sCode = 0u;
+      loWord = 0u;
+      hiWord = 0u;
+      return;
+    }
+    const float bMax = moNvfp4AbsBits16ToFloat<X>(bMaxBits);
+    const float bsIdeal = bMax * invBlockDenom;
+    sCode = modelOptEncodeE4m3Pos(bsIdeal);
+    const float denom = modelOptDecodeE4m3Pos(sCode) * xGlobalScale;
+    loWord = 0u;
+    hiWord = 0u;
+    if (denom > 0.0f) {
+      const float invDenom = __frcp_rn(denom);
+      loWord = moNvfp4EncodePair16<X>(raw0.x, invDenom) |
+               (moNvfp4EncodePair16<X>(raw0.y, invDenom) << 8) |
+               (moNvfp4EncodePair16<X>(raw0.z, invDenom) << 16) |
+               (moNvfp4EncodePair16<X>(raw0.w, invDenom) << 24);
+      hiWord = moNvfp4EncodePair16<X>(raw1.x, invDenom) |
+               (moNvfp4EncodePair16<X>(raw1.y, invDenom) << 8) |
+               (moNvfp4EncodePair16<X>(raw1.z, invDenom) << 16) |
+               (moNvfp4EncodePair16<X>(raw1.w, invDenom) << 24);
+    }
+  };
+
+  // Fast 2-block-per-thread path (32 BF16/FP16 elements = 4x uint4 loads -> 1x uint4 128-bit FP4 store,
+  // 1 shuffle per quad scale, half the integer divisions).
+  const bool pairFast = quadScaleSafe && ((kBlocks & 1) == 0) && ((totalPaddedBlocks & 63) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(xFp4Out) & 15u) == 0u);
+  if (pairFast) {
+    const LongType totalPairs = totalPaddedBlocks >> 1;
+    const LongType paddedKPairs = paddedKBlocks >> 1;
+    const bool useU32Pair = (totalPairs <= 0x7FFFFFFFLL) && (paddedKPairs <= 0x7FFFFFFFLL);
+    const uint32_t pkp32 = static_cast<uint32_t>(paddedKPairs);
+    auto* fp4Vec16 = reinterpret_cast<uint4*>(xFp4Out);
+    for (LongType pidx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; pidx < totalPairs;
+         pidx += stride) {
+      LongType r, bPair;
+      if (useU32Pair) {
+        const uint32_t u = static_cast<uint32_t>(pidx);
+        const uint32_t ru = u / pkp32;
+        r = static_cast<LongType>(ru);
+        bPair = static_cast<LongType>(u - ru * pkp32);
+      } else {
+        r = pidx / paddedKPairs;
+        bPair = pidx - r * paddedKPairs;
+      }
+      const LongType b0 = bPair << 1;
+      uint8_t sCode0 = 0u, sCode1 = 0u;
+      if (r < rows && b0 < kBlocks) {
+        const LongType blockLinear0 = r * kBlocks + b0;
+        const uint4 raw00 = __ldg(xVec + blockLinear0 * 2);
+        const uint4 raw01 = __ldg(xVec + blockLinear0 * 2 + 1);
+        const uint4 raw10 = __ldg(xVec + blockLinear0 * 2 + 2);
+        const uint4 raw11 = __ldg(xVec + blockLinear0 * 2 + 3);
+        uint32_t lo0, hi0, lo1, hi1;
+        encodeBlock16(raw00, raw01, sCode0, lo0, hi0);
+        encodeBlock16(raw10, raw11, sCode1, lo1, hi1);
+        fp4Vec16[blockLinear0 >> 1] = make_uint4(lo0, hi0, lo1, hi1);
+      }
+      const uint32_t pairS = static_cast<uint32_t>(sCode0) | (static_cast<uint32_t>(sCode1) << 8);
+      const uint32_t nextPairS = __shfl_down_sync(0xFFFFFFFFu, pairS, 1);
+      if ((static_cast<int>(threadIdx.x) & 1) == 0) {
+        const uint32_t quadS = pairS | (nextPairS << 16);
+        *reinterpret_cast<uint32_t*>(
+            xScaleSwizzledOut + moNvfp4Swizzle128x4Offset(r, b0, paddedKBlocks)) = quadS;
+      }
+    }
+    return;
+  }
+
   for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; idx < totalPaddedBlocks;
        idx += stride) {
     LongType r, b;
@@ -1925,39 +2006,9 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
       const LongType blockLinear = r * kBlocks + b;
       const uint4 raw0 = __ldg(xVec + blockLinear * 2);
       const uint4 raw1 = __ldg(xVec + blockLinear * 2 + 1);
-      uint32_t bMaxBits = 0u;
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
-
-      if (bMaxBits == 0u) {
-        fp4Vec[blockLinear] = make_uint2(0u, 0u);
-      } else {
-        const float bMax = moNvfp4AbsBits16ToFloat<X>(bMaxBits);
-        const float bsIdeal = bMax * invBlockDenom;
-        sCode = modelOptEncodeE4m3Pos(bsIdeal);
-        const float denom = modelOptDecodeE4m3Pos(sCode) * xGlobalScale;
-
-        uint32_t loWord = 0u;
-        uint32_t hiWord = 0u;
-        if (denom > 0.0f) {
-          const float invDenom = __frcp_rn(denom);
-          loWord = moNvfp4EncodePair16<X>(raw0.x, invDenom) |
-                   (moNvfp4EncodePair16<X>(raw0.y, invDenom) << 8) |
-                   (moNvfp4EncodePair16<X>(raw0.z, invDenom) << 16) |
-                   (moNvfp4EncodePair16<X>(raw0.w, invDenom) << 24);
-          hiWord = moNvfp4EncodePair16<X>(raw1.x, invDenom) |
-                   (moNvfp4EncodePair16<X>(raw1.y, invDenom) << 8) |
-                   (moNvfp4EncodePair16<X>(raw1.z, invDenom) << 16) |
-                   (moNvfp4EncodePair16<X>(raw1.w, invDenom) << 24);
-        }
-        fp4Vec[blockLinear] = make_uint2(loWord, hiWord);
-      }
+      uint32_t loWord, hiWord;
+      encodeBlock16(raw0, raw1, sCode, loWord, hiWord);
+      fp4Vec[blockLinear] = make_uint2(loWord, hiWord);
     }
 
     if (quadScaleSafe) {
