@@ -279,7 +279,7 @@ SD_KERNEL void rmsNormKernel(const T* x, const G* g, Z* z,
 // the slice sums in the exact 8-warp tree order of device::blockReduceSum with
 // zero shared memory and zero __syncthreads() barriers.
 template <typename T, typename G, typename Z, int MAX_SLICES>
-SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z* z,
+SD_KERNEL __launch_bounds__(256, 4) void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z* z,
                                          LongType gs, LongType rows, LongType cols,
                                          LongType xInnerRows, LongType xOuterStride, bool xDense,
                                          LongType zInnerRows, LongType zOuterStride, bool zDense,
@@ -290,6 +290,10 @@ SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z*
     const unsigned int warpsPerBlock = blockDim.x >> 5;
     const LongType globalWarp = static_cast<LongType>(blockIdx.x) * warpsPerBlock + warpInBlock;
     const LongType totalWarps = static_cast<LongType>(gridDim.x) * warpsPerBlock;
+    const bool useLdg = (static_cast<const void*>(x) != static_cast<const void*>(z));
+    const bool fitU32 = (rows <= 0xffffffffLL);
+    const uint32_t xInnerU32 = static_cast<uint32_t>(xInnerRows);
+    const uint32_t zInnerU32 = static_cast<uint32_t>(zInnerRows);
 
     AccT gReg[MAX_SLICES];
 #pragma unroll
@@ -299,20 +303,47 @@ SD_KERNEL void rmsNormWarpBitExactKernel(const T* x, const G* __restrict__ g, Z*
     }
 
     for (LongType row = globalWarp; row < rows; row += totalWarps) {
-        const LongType xOff = xDense
-            ? (row * cols)
-            : ((row / xInnerRows) * xOuterStride + (row % xInnerRows) * cols);
-        const LongType zOff = zDense
-            ? (row * cols)
-            : ((row / zInnerRows) * zOuterStride + (row % zInnerRows) * cols);
+        LongType xOff;
+        if (xDense) {
+            xOff = row * cols;
+        } else if (fitU32) {
+            const uint32_t r32 = static_cast<uint32_t>(row);
+            const uint32_t q = r32 / xInnerU32;
+            const uint32_t rem = r32 - q * xInnerU32;
+            xOff = static_cast<LongType>(q) * xOuterStride + static_cast<LongType>(rem) * cols;
+        } else {
+            const LongType q = row / xInnerRows;
+            xOff = q * xOuterStride + (row - q * xInnerRows) * cols;
+        }
+        LongType zOff;
+        if (zDense) {
+            zOff = row * cols;
+        } else if (fitU32) {
+            const uint32_t r32 = static_cast<uint32_t>(row);
+            const uint32_t q = r32 / zInnerU32;
+            const uint32_t rem = r32 - q * zInnerU32;
+            zOff = static_cast<LongType>(q) * zOuterStride + static_cast<LongType>(rem) * cols;
+        } else {
+            const LongType q = row / zInnerRows;
+            zOff = q * zOuterStride + (row - q * zInnerRows) * cols;
+        }
         const T* xRow = x + xOff;
         Z* zRow = z + zOff;
         AccT v[MAX_SLICES];
         AccT w[MAX_SLICES];
+        // Issue all MAX_SLICES loads back-to-back for 4x/8x memory-level parallelism
+        // before running the bit-exact warp reduction tree.
 #pragma unroll
         for (int s = 0; s < MAX_SLICES; ++s) {
             const LongType c = static_cast<LongType>(s * 32 + lane);
-            v[s] = (c < cols) ? static_cast<AccT>(xRow[c]) : AccT(0);
+            if (c < cols) {
+                v[s] = useLdg ? rmsLoadGamma<T, AccT>(xRow + c) : static_cast<AccT>(xRow[c]);
+            } else {
+                v[s] = AccT(0);
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < MAX_SLICES; ++s) {
             w[s] = sd::device::warpReduceSum<AccT>(v[s] * v[s]);
         }
         AccT invVal = AccT(0);

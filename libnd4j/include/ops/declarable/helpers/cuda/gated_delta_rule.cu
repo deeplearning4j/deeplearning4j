@@ -2072,7 +2072,7 @@ static SD_DEVICE __forceinline__ void gdnMmaAccum(
 static constexpr int GDN_MMA_MAT_STRIDE = 65;   // 64 + 1 padding (bank-conflict-free)
 static constexpr int GDN_MMA_TILE_STRIDE = 33;  // 32 + 1 padding (bank-conflict-free)
 static constexpr int GDN_MMA_S_STRIDE = 132;    // 128 + 4 padding (bank-conflict-free)
-static constexpr int GDN_MMA_U_STRIDE = 36;     // 32 + 4 padding (bank-conflict-free)
+static constexpr int GDN_MMA_U_STRIDE = 40;     // 32 + 8 padding (0 bank conflicts on column-major B2a/B3 MMA reads)
 static constexpr int GDN_MMA_K64_STRIDE = 68;   // 64 + 4 padding (bank-conflict-free)
 
 template <typename T>
@@ -2616,7 +2616,7 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
 }
 
 template <typename T>
-SD_KERNEL void gdnChunkScanMmaKernel(
+SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
     const float* __restrict__ Kt,
@@ -2660,17 +2660,16 @@ SD_KERNEL void gdnChunkScanMmaKernel(
 
     extern __shared__ char smem_raw[];
     float* S_s    = reinterpret_cast<float*>(smem_raw);             // [32 * 132]
-    float* U_s    = S_s    + GDN_DV_BLK * GDN_MMA_S_STRIDE;         // [64 * 36]
+    float* U_s    = S_s    + GDN_DV_BLK * GDN_MMA_S_STRIDE;         // [64 * 40]
     float* tile_s = U_s    + GDN_CHUNK * GDN_MMA_U_STRIDE;          // [64 * 68]
-    float* lcg_s  = tile_s + GDN_CHUNK * GDN_MMA_K64_STRIDE;        // [64]
-    float* r_s    = lcg_s  + GDN_CHUNK;                             // [64]
+    float* r_s    = tile_s + GDN_CHUNK * GDN_MMA_K64_STRIDE;        // [64]
     float* eg_s   = r_s    + GDN_CHUNK;                             // [64]
 
-    // Load initial recurrent state slice [32, Dk] directly from stateIn (or zero when null)
+    // Coalesced load of initial recurrent state slice [32, Dk] from stateIn (adjacent threads read contiguous dv = 0..31)
     const LongType stateBase = (static_cast<LongType>(b) * H + h) * Dk * Dv;
     for (int p = tid; p < GDN_DV_BLK * 128; p += 256) {
-        const int dv = p >> 7;
-        const int dk = p & 127;
+        const int dk = p >> 5;
+        const int dv = p & 31;
         S_s[dv * GDN_MMA_S_STRIDE + dk] = (stateIn != nullptr && dk < static_cast<int>(Dk))
             ? static_cast<float>(stateIn[stateBase + static_cast<LongType>(dk) * Dv + (dv0 + dv)])
             : 0.0f;
@@ -2682,6 +2681,8 @@ SD_KERNEL void gdnChunkScanMmaKernel(
     T* y_bh       = y + static_cast<LongType>(b) * yS0 + static_cast<LongType>(h) * yS2;
     const int iBase  = wm42 * 16;
     const int dvBase = wn42 * 16;
+    const bool u0Vec2 = ((Dv & 1) == 0) && ((dv0 & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(U0) & 7u) == 0u);
 
     for (int c = 0; c < static_cast<int>(nC); ++c) {
         const int t0 = c * GDN_CHUNK;
@@ -2692,16 +2693,12 @@ SD_KERNEL void gdnChunkScanMmaKernel(
         const LongType io_off = ((static_cast<LongType>(b) * H + h) * nC + c) * static_cast<LongType>(GDN_CHUNK);
 
         if (tt > 0) {
-            if (tid < GDN_CHUNK) {
-                lcg_s[tid] = lcgIn[chunk_off + tid];
-            }
-            __syncthreads();
-
-            const float lcgLast = lcg_s[GDN_CHUNK - 1];
+            const float lcgLast = __ldg(lcgIn + chunk_off + GDN_CHUNK - 1);
             const float gateScale = expf(lcgLast);
             if (tid < GDN_CHUNK) {
-                r_s[tid]  = expf(lcgLast - lcg_s[tid]);
-                eg_s[tid] = expf(lcg_s[tid]);
+                const float lv = __ldg(lcgIn + chunk_off + tid);
+                r_s[tid]  = expf(lcgLast - lv);
+                eg_s[tid] = expf(lv);
             }
             __syncthreads();
 
@@ -2713,8 +2710,8 @@ SD_KERNEL void gdnChunkScanMmaKernel(
                     for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
                         const int i  = p4 >> 4;
                         const int d4 = (p4 & 15) << 2;
-                        const float4 vec = *reinterpret_cast<const float4*>(
-                            Kt + io_off * Dk + static_cast<LongType>(i) * Dk + dt + d4);
+                        const float4 vec = __ldg(reinterpret_cast<const float4*>(
+                            Kt + io_off * Dk + static_cast<LongType>(i) * Dk + dt + d4));
                         *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + d4) = vec;
                     }
                 } else {
@@ -2722,7 +2719,7 @@ SD_KERNEL void gdnChunkScanMmaKernel(
                         const int i  = p >> 6;
                         const int dd = p & 63;
                         tile_s[i * GDN_MMA_K64_STRIDE + dd] = (dd < tw)
-                            ? Kt[io_off * Dk + static_cast<LongType>(i) * Dk + dt + dd]
+                            ? __ldg(Kt + io_off * Dk + static_cast<LongType>(i) * Dk + dt + dd)
                             : 0.0f;
                     }
                 }
@@ -2744,20 +2741,48 @@ SD_KERNEL void gdnChunkScanMmaKernel(
                 }
                 __syncthreads();
             }
-            #pragma unroll
-            for (int nt = 0; nt < 2; ++nt) {
-                const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
-                const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
-                                     dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+            if (u0Vec2) {
+                const int r0 = iBase + g;
+                const int r1 = iBase + g + 8;
+                const float* u0Base = U0 + io_off * Dv;
                 #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const int row = rows[e];
-                    const int dv  = dvs[e];
-                    if (row < tt) {
-                        const float u0v = U0[io_off * Dv + static_cast<LongType>(row) * Dv + (dv0 + dv)];
-                        U_s[row * GDN_MMA_U_STRIDE + dv] = u0v - accU[nt][e];
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int d0 = dvBase + nt * 8 + t * 2;
+                    if (r0 < tt) {
+                        const float2 u0p = __ldg(reinterpret_cast<const float2*>(
+                            u0Base + static_cast<LongType>(r0) * Dv + (dv0 + d0)));
+                        U_s[r0 * GDN_MMA_U_STRIDE + d0]     = u0p.x - accU[nt][0];
+                        U_s[r0 * GDN_MMA_U_STRIDE + d0 + 1] = u0p.y - accU[nt][1];
                     } else {
-                        U_s[row * GDN_MMA_U_STRIDE + dv] = 0.0f;
+                        U_s[r0 * GDN_MMA_U_STRIDE + d0]     = 0.0f;
+                        U_s[r0 * GDN_MMA_U_STRIDE + d0 + 1] = 0.0f;
+                    }
+                    if (r1 < tt) {
+                        const float2 u0p = __ldg(reinterpret_cast<const float2*>(
+                            u0Base + static_cast<LongType>(r1) * Dv + (dv0 + d0)));
+                        U_s[r1 * GDN_MMA_U_STRIDE + d0]     = u0p.x - accU[nt][2];
+                        U_s[r1 * GDN_MMA_U_STRIDE + d0 + 1] = u0p.y - accU[nt][3];
+                    } else {
+                        U_s[r1 * GDN_MMA_U_STRIDE + d0]     = 0.0f;
+                        U_s[r1 * GDN_MMA_U_STRIDE + d0 + 1] = 0.0f;
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+                    const int dvs[4]  = {dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1,
+                                         dvBase + nt * 8 + t * 2, dvBase + nt * 8 + t * 2 + 1};
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int row = rows[e];
+                        const int dv  = dvs[e];
+                        if (row < tt) {
+                            const float u0v = __ldg(U0 + io_off * Dv + static_cast<LongType>(row) * Dv + (dv0 + dv));
+                            U_s[row * GDN_MMA_U_STRIDE + dv] = u0v - accU[nt][e];
+                        } else {
+                            U_s[row * GDN_MMA_U_STRIDE + dv] = 0.0f;
+                        }
                     }
                 }
             }
@@ -2769,8 +2794,8 @@ SD_KERNEL void gdnChunkScanMmaKernel(
             for (int p4 = tid; p4 < (GDN_CHUNK * GDN_CHUNK) / 4; p4 += 256) {
                 const int i  = p4 >> 4;
                 const int c4 = (p4 & 15) << 2;
-                const float4 vec = *reinterpret_cast<const float4*>(
-                    MIn + m_base + static_cast<LongType>(i) * GDN_CHUNK + c4);
+                const float4 vec = __ldg(reinterpret_cast<const float4*>(
+                    MIn + m_base + static_cast<LongType>(i) * GDN_CHUNK + c4));
                 *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + c4) = vec;
             }
             __syncthreads();
@@ -3045,11 +3070,11 @@ SD_KERNEL void gdnChunkScanMmaKernel(
         }
     }
 
-    // Write final recurrent state slice directly to stateTarget (honors in-place commitFlag)
+    // Coalesced write of final recurrent state slice directly to stateTarget (honors in-place commitFlag)
     T* stateTarget = gatedDeltaStateTarget<T>(stateIn, stateOut, commitFlag);
     for (int p = tid; p < GDN_DV_BLK * static_cast<int>(Dk); p += 256) {
-        const int dv = p / static_cast<int>(Dk);
-        const int dk = p % static_cast<int>(Dk);
+        const int dk = p >> 5;
+        const int dv = p & 31;
         stateTarget[stateBase + static_cast<LongType>(dk) * Dv + (dv0 + dv)] =
             static_cast<T>(S_s[dv * GDN_MMA_S_STRIDE + dk]);
     }
@@ -3205,11 +3230,11 @@ static void launchGatedDeltaRuleChunkedMma(
         gS0, gS1, gS2);
     DebugHelper::checkGlobalErrorCode("gdnChunkIntraMmaKernel failed");
 
-    // Kernel B MMA smem: 32*132 + 64*36 + 64*68 + 3*64 = 11,072 floats = 44,288 bytes (<48 KB, 2 CTAs/SM)
+    // Kernel B MMA smem: 32*132 + 64*40 + 64*68 + 2*64 = 11,264 floats = 45,056 bytes (<48 KB, 2 CTAs/SM)
     const size_t smemBMma = (static_cast<size_t>(GDN_DV_BLK) * GDN_MMA_S_STRIDE
                              + static_cast<size_t>(GDN_CHUNK) * GDN_MMA_U_STRIDE
                              + static_cast<size_t>(GDN_CHUNK) * GDN_MMA_K64_STRIDE
-                             + 3 * GDN_CHUNK) * sizeof(float);
+                             + 2 * GDN_CHUNK) * sizeof(float);
     const size_t launchSmemBMma = std::max<size_t>(smemBMma, scanDims.z);
     if (launchSmemBMma > 48ULL * 1024ULL &&
         cudaFuncSetAttribute(gdnChunkScanMmaKernel<T>,
