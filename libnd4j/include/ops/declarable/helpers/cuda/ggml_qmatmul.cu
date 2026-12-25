@@ -2088,17 +2088,17 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToFp8PerRowKernel(
             ds1 * static_cast<float>(q4 >> 28) - dm1);
         const uint32_t hiWord = static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
 
-        // Reorder across the warp via register shuffles so all 32 lanes emit two 100% contiguous
-        // 128-byte full-cache-line STG.32 stores (eliminating 8 partial-sector scatters per block).
-        const int src0 = ((lane >> 4) << 3) | (lane & 7);
-        const uint32_t lo0 = __shfl_sync(0xFFFFFFFFu, loWord, src0);
-        const uint32_t hi0 = __shfl_sync(0xFFFFFFFFu, hiWord, src0);
-        const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, loWord, src0 + 16);
-        const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, hiWord, src0 + 16);
-        const bool pickHi = ((lane >> 3) & 1) != 0;
-        uint32_t* dst32 = reinterpret_cast<uint32_t*>(dstBlk);
-        dst32[lane]      = pickHi ? hi0 : lo0;
-        dst32[32 + lane] = pickHi ? hi1 : lo1;
+        // Reorder across the warp via register shuffles so all 32 lanes emit ONE contiguous
+        // 256-byte streaming STG.64 (uint2 __stcs) store per block, preserving L2 activations.
+        const int sb = lane >> 2;
+        const int src0 = ((sb >> 1) << 3) | ((lane & 3) << 1);
+        const bool pickHi = (sb & 1) != 0;
+        const uint32_t l0 = __shfl_sync(0xFFFFFFFFu, loWord, src0);
+        const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hiWord, src0);
+        const uint32_t l1 = __shfl_sync(0xFFFFFFFFu, loWord, src0 + 1);
+        const uint32_t h1 = __shfl_sync(0xFFFFFFFFu, hiWord, src0 + 1);
+        __stcs(reinterpret_cast<uint2*>(dstBlk) + lane,
+               make_uint2(pickHi ? h0 : l0, pickHi ? h1 : l1));
     };
 
     for (LongType n = static_cast<LongType>(blockIdx.x); n < N; n += static_cast<LongType>(gridDim.x)) {
@@ -2316,8 +2316,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToFp8PerRowKernel(
                     static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
 
                 __syncwarp();
-                reinterpret_cast<uint2*>(dstRow + (blkIdx << 8))[lane] =
-                    reinterpret_cast<const uint2*>(sWarpOut[warp])[lane];
+                __stcs(reinterpret_cast<uint2*>(dstRow + (blkIdx << 8)) + lane,
+                       reinterpret_cast<const uint2*>(sWarpOut[warp])[lane]);
             };
 
             const bool blkEvenAligned4 = (((reinterpret_cast<uintptr_t>(wRow) & 3u) == 0u) && ((warp & 1) == 0)) ||
@@ -3323,8 +3323,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
         const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hiWord, src0);
         const uint32_t l1 = __shfl_sync(0xFFFFFFFFu, loWord, src0 + 1);
         const uint32_t h1 = __shfl_sync(0xFFFFFFFFu, hiWord, src0 + 1);
-        reinterpret_cast<uint2*>(wFp8Out + (blkIdx << 8))[lane] =
-            make_uint2(pickHi ? h0 : l0, pickHi ? h1 : l1);
+        __stcs(reinterpret_cast<uint2*>(wFp8Out + (blkIdx << 8)) + lane,
+               make_uint2(pickHi ? h0 : l0, pickHi ? h1 : l1));
     };
 
     for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
@@ -3479,8 +3479,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
         uint16_t* sOut16 = reinterpret_cast<uint16_t*>(sWarpBuf[warp]) + halfIdx * 64 + (l0 >> 1);
         sOut16[0] = o0; sOut16[16] = o1; sOut16[32] = o2; sOut16[48] = o3;
         __syncwarp();
-        reinterpret_cast<uint2*>(wFp8Out + (blkIdx << 8))[lane] =
-            reinterpret_cast<const uint2*>(sWarpBuf[warp])[lane];
+        __stcs(reinterpret_cast<uint2*>(wFp8Out + (blkIdx << 8)) + lane,
+               reinterpret_cast<const uint2*>(sWarpBuf[warp])[lane]);
         __syncwarp();
     };
 

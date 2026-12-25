@@ -455,6 +455,12 @@ SD_LIB_HIDDEN void modelOptLinear(LaunchContext* context, NDArray* x, NDArray* w
 // ─── Shared ModelOpt FP8 (E4M3FN) -> NVFP4 scalar quantizer math ────────────
 
 SD_HOST_DEVICE SD_INLINE float modelOptDecodeE4m3Pos(uint8_t magCode) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint32_t h2 = 0u;
+  const uint16_t packed = static_cast<uint16_t>(magCode);
+  asm("{cvt.rn.f16x2.e4m3x2 %0, %1;}" : "=r"(h2) : "h"(packed));
+  return __half2float(__ushort_as_half(static_cast<unsigned short>(h2 & 0xFFFFu)));
+#else
   const uint32_t exp = static_cast<uint32_t>(magCode) >> 3;
   const uint32_t mant = static_cast<uint32_t>(magCode) & 7u;
   if (exp == 0u) {
@@ -464,11 +470,18 @@ SD_HOST_DEVICE SD_INLINE float modelOptDecodeE4m3Pos(uint8_t magCode) {
   float val = 0.0f;
   memcpy(&val, &bits, sizeof(float));
   return val;
+#endif
 }
 
 // Branchless O(1) IEEE-754 rounding of non-negative value in [0, 464) to E4M3FN magnitude code [0..126],
 // ties to even code (bit-identical to MtpDraftLmHeadQuantizer.encodeE4m3).
 SD_HOST_DEVICE SD_INLINE uint8_t modelOptEncodeE4m3Pos(float value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+  uint16_t packed = 0u;
+  const float pos = value > 0.0f ? value : 0.0f;
+  asm("{cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;}" : "=h"(packed) : "f"(pos), "f"(0.0f));
+  return static_cast<uint8_t>(packed & 0x7Fu);
+#else
   if (value < 0.015625f) {
     // Subnormal range [0, 2^-6): step is 2^-9, rintf rounds half-to-even (returns 0..8).
 #if defined(__CUDA_ARCH__)
@@ -482,6 +495,7 @@ SD_HOST_DEVICE SD_INLINE uint8_t modelOptEncodeE4m3Pos(float value) {
   const uint32_t rounded = bits + 0x7FFFFu + ((bits >> 20) & 1u);
   const uint32_t code = (rounded >> 20) - 960u;
   return static_cast<uint8_t>(code > 126u ? 126u : code);
+#endif
 }
 
 // Non-negative E2M1 magnitude code {0..7}, nearest with ties to even code

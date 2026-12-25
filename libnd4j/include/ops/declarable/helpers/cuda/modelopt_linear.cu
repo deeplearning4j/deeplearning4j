@@ -2058,7 +2058,7 @@ SD_DEVICE SD_INLINE float moNvfp4AbsBits16ToFloat(uint32_t absBits16) {
 }
 
 template <typename X>
-SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4AmaxKernel(const X* __restrict__ x, LongType totalVecs,
+SD_KERNEL __launch_bounds__(256, 6) static void modelOptQuantizeXToNvfp4AmaxKernel(const X* __restrict__ x, LongType totalVecs,
                                                          uint32_t* __restrict__ amaxBitsOut) {
   static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
   const auto* xVec = reinterpret_cast<const uint4*>(x);
@@ -2267,7 +2267,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
 // 32 coalesced 16-byte uint4 stores — eliminating the 512B-strided 4B scale scatters (8x L2 write-
 // sector amplification) and per-block div/mod of modelOptQuantizeXToNvfp4BlockKernel.
 template <typename X>
-SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKernel(
+SD_KERNEL __launch_bounds__(256, 6) static void modelOptQuantizeXToNvfp4TiledKernel(
     const X* __restrict__ x, const uint32_t* __restrict__ amaxBits,
     const float* __restrict__ wGlobalScalePtr,
     uint8_t* __restrict__ xFp4Out,
@@ -2301,7 +2301,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKer
 
     uint8_t sCode = 0u;
     if (bMaxBits == 0u) {
-      fp4Vec[blockLinear] = make_uint2(0u, 0u);
+      __stcs(fp4Vec + blockLinear, make_uint2(0u, 0u));
     } else {
       const float bMax = moNvfp4AbsBits16ToFloat<X>(bMaxBits);
       const float bsIdeal = bMax * invBlockDenom;
@@ -2321,7 +2321,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKer
                  (moNvfp4EncodePair16<X>(raw1.z, invDenom) << 16) |
                  (moNvfp4EncodePair16<X>(raw1.w, invDenom) << 24);
       }
-      fp4Vec[blockLinear] = make_uint2(loWord, hiWord);
+      __stcs(fp4Vec + blockLinear, make_uint2(loWord, hiWord));
     }
     const uint32_t s0 = static_cast<uint32_t>(sCode);
     const uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 1);
