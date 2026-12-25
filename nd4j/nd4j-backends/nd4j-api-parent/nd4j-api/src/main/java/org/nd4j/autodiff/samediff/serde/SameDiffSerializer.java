@@ -2683,6 +2683,17 @@ public class SameDiffSerializer {
             }
 
             // --- Read Data From Channel into Array Buffer ---
+            // Freshly allocated uninitialized CUDA buffers start device-authoritative with no
+            // host backing yet. Because the read below overwrites 100% of the buffer from the
+            // shard file, tag HOST before asNio()/pointer() so lazyAllocateHostPointer() calls
+            // dbAllocatePrimaryBuffer() instead of dbForceSyncToPrimary() (which otherwise does
+            // a synchronous D2H copy of the entire uninitialized device allocation — e.g. 53 GB
+            // on Muse-30B / 19.5 GB on Gemma-4-31B — immediately before overwriting every byte).
+            if (lengthBytes > 0 && !mapped && !isString && targetBuffer != null
+                    && resultArr.offset() == 0
+                    && lengthBytes == targetBuffer.length() * targetBuffer.getElementSize()) {
+                Nd4j.getAffinityManager().tagLocation(targetBuffer, AffinityManager.Location.HOST);
+            }
             // Skip reading if array is empty
             if (useParallelPread) {
                 if (lengthBytes > 0 && !mapped && !isString) {
