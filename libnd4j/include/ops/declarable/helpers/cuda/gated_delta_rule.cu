@@ -859,7 +859,7 @@ static SD_DEVICE SD_INLINE AccT gatedDeltaReduceWarpSumsAndInvFast(
 }
 
 template <typename T, int Parts, int PartRows, bool FusedQkNorm>
-SD_KERNEL void gatedDeltaRuleSplitRegKernel(
+SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
     const T* __restrict__ v,
