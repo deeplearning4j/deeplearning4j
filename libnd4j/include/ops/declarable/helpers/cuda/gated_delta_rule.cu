@@ -24,6 +24,8 @@
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
 #include <helpers/PointersManager.h>
+#include <helpers/cublasHelper.h>
+#include <system/Environment.h>
 #include <array/NDArray.h>
 #include <math/templatemath.h>
 #include <memory/cuda/CudaMemoryPool.h>
@@ -2216,7 +2218,7 @@ static constexpr int GDN_MMA_K32_STRIDE = 36;   // 32 + 4 padding (bank-conflict
 static constexpr int GDN_MMA_K16_STRIDE = 20;   // 16 + 4 padding (bank-conflict-free, 16B aligned for cp.async)
 static constexpr int GDN_MMA_SCAN_TILE_FLOATS = 4 * GDN_CHUNK * GDN_MMA_K16_STRIDE; // 5,120 == 2*64*40 >= 2*64*36=4,608 >= 64*68=4,352
 
-template <typename T>
+template <typename T, bool kDual = std::is_same<T, float>::value>
 SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
@@ -2241,7 +2243,6 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     LongType gS0, LongType gS1, LongType gS2)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr bool kDual = std::is_same<T, float>::value;
     const int c   = blockIdx.x;
     const int bh  = blockIdx.y;
     const int b   = bh / static_cast<int>(H);
@@ -2909,7 +2910,7 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
 #endif
 }
 
-template <typename T>
+template <typename T, bool kDual = std::is_same<T, float>::value>
 SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
     const T* __restrict__ q,
     const T* __restrict__ k,
@@ -2930,7 +2931,6 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
     LongType yS0, LongType yS1, LongType yS2, LongType yS3)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr bool kDual = std::is_same<T, float>::value;
     const int dvBlk  = blockIdx.x;
     const int bh     = blockIdx.y;
     const int b      = bh / static_cast<int>(H);
@@ -3587,10 +3587,19 @@ static void* acquireGdnChunkScratch(int deviceId, cudaStream_t stream, size_t ne
     return slot.ptr;
 }
 
+static bool gdnForceDualTf32() {
+    static const bool forced = []() -> bool {
+        const char* env = std::getenv("ND4J_GDN_DUAL_TF32");
+        if (env == nullptr || env[0] == '\0') return false;
+        return env[0] == '1' || env[0] == 't' || env[0] == 'T' || env[0] == 'y' || env[0] == 'Y';
+    }();
+    return forced;
+}
+
 // ---------------------------------------------------------------------------
 // Host launcher for sm_80+ Tensor Core MMA chunked path (compact M, direct state I/O)
 // ---------------------------------------------------------------------------
-template<typename T>
+template<typename T, bool kDual = std::is_same<T, float>::value>
 static void launchGatedDeltaRuleChunkedMma(
     const T* q, const T* k, const T* v,
     const T* betaArr, const T* gateArr,
@@ -3630,19 +3639,19 @@ static void launchGatedDeltaRuleChunkedMma(
         static bool configuredCarveoutA[16] = {};
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveoutA[dev]) {
-            cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T>,
+            cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T, kDual>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
             configuredCarveoutA[dev] = true;
         }
     }
     if (launchSmemAMma > 48ULL * 1024ULL &&
-        cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T>,
+        cudaFuncSetAttribute(gdnChunkIntraMmaKernel<T, kDual>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(launchSmemAMma)) != cudaSuccess) {
         THROW_EXCEPTION("gdnChunkIntraMmaKernel shared-memory opt-in failed");
     }
-    gdnChunkIntraMmaKernel<T><<<gridA, intraDims.y, launchSmemAMma, stream>>>(
+    gdnChunkIntraMmaKernel<T, kDual><<<gridA, intraDims.y, launchSmemAMma, stream>>>(
         q, k, v, betaArr, gateArr, dtBias, dtBiasS0, ssmA, ssmAS0,
         d_Kt, d_U0, d_M, d_lcg, actualLenDevice,
         B, L, H, Dk, Dv, nC,
@@ -3663,19 +3672,19 @@ static void launchGatedDeltaRuleChunkedMma(
         static bool configuredCarveoutB[16] = {};
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveoutB[dev]) {
-            cudaFuncSetAttribute(gdnChunkScanMmaKernel<T>,
+            cudaFuncSetAttribute(gdnChunkScanMmaKernel<T, kDual>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
             configuredCarveoutB[dev] = true;
         }
     }
     if (launchSmemBMma > 48ULL * 1024ULL &&
-        cudaFuncSetAttribute(gdnChunkScanMmaKernel<T>,
+        cudaFuncSetAttribute(gdnChunkScanMmaKernel<T, kDual>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              static_cast<int>(launchSmemBMma)) != cudaSuccess) {
         THROW_EXCEPTION("gdnChunkScanMmaKernel shared-memory opt-in failed");
     }
-    gdnChunkScanMmaKernel<T><<<gridB, scanDims.y, launchSmemBMma, stream>>>(
+    gdnChunkScanMmaKernel<T, kDual><<<gridB, scanDims.y, launchSmemBMma, stream>>>(
         q, k, d_Kt, d_U0, d_M, d_lcg, actualLenDevice,
         stateIn, stateOut, commitFlagDevice, out,
         B, L, H, Dk, Dv, nC, qkGroup,
@@ -4187,27 +4196,42 @@ static void gatedDeltaRuleFromArrays(
                 float* d_U0  = reinterpret_cast<float*>(slabCursor); slabCursor += u0RegionBytes;
                 float* d_M   = reinterpret_cast<float*>(slabCursor); slabCursor += mOrMu0RegionBytes;
                 float* d_lcg = reinterpret_cast<float*>(slabCursor);
-                launchGatedDeltaRuleChunkedMma<T>(
-                    qChunkPtr,
-                    kChunkPtr,
-                    reinterpret_cast<const T*>(V->specialBuffer()),
-                    reinterpret_cast<const T*>(beta->specialBuffer()),
-                    reinterpret_cast<const T*>(gate->specialBuffer()),
-                    dtBiasDevice, dtBiasS0, ssmADevice, ssmAS0,
-                    actualLen != nullptr ? reinterpret_cast<const LongType*>(actualLen->specialBuffer()) : nullptr,
-                    stateIn != nullptr ? reinterpret_cast<const T*>(stateIn->specialBuffer()) : nullptr,
-                    reinterpret_cast<T*>(stateOut->specialBuffer()),
-                    commitFlagDevice,
-                    d_Kt, d_U0, d_M, d_lcg,
-                    reinterpret_cast<T*>(output->specialBuffer()),
-                    B, L, H, D_k, D_v,
-                    qkGroup, qChunkS0, qChunkS1, qChunkS2, qChunkS3,
-                    kChunkS0, kChunkS1, kChunkS2, kChunkS3,
-                    V->strideAt(0), V->strideAt(1), V->strideAt(2), V->strideAt(3),
-                    beta->strideAt(0), beta->strideAt(1), beta->strideAt(2),
-                    gate->strideAt(0), gate->strideAt(1), gate->strideAt(2),
-                    output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
-                    *stream);
+                auto invokeMmaChunked = [&](auto dualTag) {
+                    constexpr bool kDualMode = decltype(dualTag)::value;
+                    launchGatedDeltaRuleChunkedMma<T, kDualMode>(
+                        qChunkPtr,
+                        kChunkPtr,
+                        reinterpret_cast<const T*>(V->specialBuffer()),
+                        reinterpret_cast<const T*>(beta->specialBuffer()),
+                        reinterpret_cast<const T*>(gate->specialBuffer()),
+                        dtBiasDevice, dtBiasS0, ssmADevice, ssmAS0,
+                        actualLen != nullptr ? reinterpret_cast<const LongType*>(actualLen->specialBuffer()) : nullptr,
+                        stateIn != nullptr ? reinterpret_cast<const T*>(stateIn->specialBuffer()) : nullptr,
+                        reinterpret_cast<T*>(stateOut->specialBuffer()),
+                        commitFlagDevice,
+                        d_Kt, d_U0, d_M, d_lcg,
+                        reinterpret_cast<T*>(output->specialBuffer()),
+                        B, L, H, D_k, D_v,
+                        qkGroup, qChunkS0, qChunkS1, qChunkS2, qChunkS3,
+                        kChunkS0, kChunkS1, kChunkS2, kChunkS3,
+                        V->strideAt(0), V->strideAt(1), V->strideAt(2), V->strideAt(3),
+                        beta->strideAt(0), beta->strideAt(1), beta->strideAt(2),
+                        gate->strideAt(0), gate->strideAt(1), gate->strideAt(2),
+                        output->strideAt(0), output->strideAt(1), output->strideAt(2), output->strideAt(3),
+                        *stream);
+                };
+                if constexpr (std::is_same<T, float>::value) {
+                    const bool useDual = gdnForceDualTf32()
+                        || !sd::Environment::getInstance().cublasTf32Enabled()
+                        || CublasHelper::inDeterministicWindow();
+                    if (useDual) {
+                        invokeMmaChunked(std::true_type{});
+                    } else {
+                        invokeMmaChunked(std::false_type{});
+                    }
+                } else {
+                    invokeMmaChunked(std::false_type{});
+                }
             }
         }
         if (!useMmaChunked) {

@@ -59,6 +59,9 @@
 
 #include <climits>
 #include <cstdlib>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 // Defined (global scope) in NativeDynamicShapePlan_batchgemm.cu — true when DSP's
@@ -4005,7 +4008,191 @@ static int qmatmulMxfp8PrefillMode() {
     return mode;
 }
 
-static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act, const uint8_t* wDev,
+// Persistent content-version-keyed per-device LRU cache for dequantized Q4_K/Q6_K -> FP8/MXFP8
+// weights + scales on high-VRAM unified/datacenter GPUs (totalMem >= 48 GiB, freeMem >= 24 GiB).
+// Eliminates redundant weight dequantization across multi-chunk prefill (e.g. 5-30 chunks of 1024)
+// and subsequent warm chat turns while keeping 0 bytes allocated on 16-24 GB cards.
+static bool qmatmulFp8WeightCacheEnabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("ND4J_GGML_FP8_WEIGHT_CACHE");
+        if (env == nullptr || env[0] == '\0') return true;
+        return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
+                 (env[0] == 'o' && (env[1] == 'f' || env[1] == 'F')));
+    }();
+    return enabled;
+}
+
+struct GgmlFp8WeightKey {
+    int deviceId;
+    uint64_t contentGen;
+    uint64_t writeTick;
+    LongType offset;
+    long long N;
+    long long K;
+    int quantType;
+    int format;  // 1 = MXFP8 (UE8M0), 2 = FP8 per-row (FP32 scale)
+    bool operator==(const GgmlFp8WeightKey& o) const {
+        return deviceId == o.deviceId && contentGen == o.contentGen && writeTick == o.writeTick &&
+               offset == o.offset && N == o.N && K == o.K && quantType == o.quantType && format == o.format;
+    }
+};
+
+struct GgmlFp8WeightKeyHash {
+    size_t operator()(const GgmlFp8WeightKey& k) const {
+        size_t h = static_cast<size_t>(k.deviceId);
+        auto mix = [&](uint64_t v) {
+            h ^= static_cast<size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        };
+        mix(k.contentGen);
+        mix(k.writeTick);
+        mix(static_cast<uint64_t>(k.offset));
+        mix(static_cast<uint64_t>(k.N));
+        mix(static_cast<uint64_t>(k.K));
+        mix((static_cast<uint64_t>(k.quantType) << 8) | static_cast<uint64_t>(k.format));
+        return h;
+    }
+};
+
+struct GgmlFp8WeightEntry {
+    GgmlFp8WeightKey key;
+    void* devPtr = nullptr;
+    size_t bytes = 0;
+    cudaEvent_t readyEvent = nullptr;
+    cudaStream_t creatorStream = nullptr;
+    bool ready = false;
+};
+
+struct GgmlFp8WeightDeviceCache {
+    std::list<GgmlFp8WeightEntry> lru;
+    std::unordered_map<GgmlFp8WeightKey, std::list<GgmlFp8WeightEntry>::iterator, GgmlFp8WeightKeyHash> index;
+    size_t usedBytes = 0;
+    size_t capBytes = 0;
+    bool capInitialized = false;
+};
+
+static std::mutex& ggmlFp8WeightCacheMutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<int, GgmlFp8WeightDeviceCache>& ggmlFp8WeightDeviceCaches() {
+    static std::unordered_map<int, GgmlFp8WeightDeviceCache> caches;
+    return caches;
+}
+
+static bool buildGgmlFp8WeightKey(NDArray* weights, int deviceId, long long N, long long K,
+                                  int quantType, int format, GgmlFp8WeightKey& out) {
+    if (!qmatmulFp8WeightCacheEnabled() || weights == nullptr) return false;
+    DataBuffer* buf = weights->dataBuffer();
+    if (buf == nullptr || !buf->tracksContentWrites()) return false;
+    out.deviceId = deviceId;
+    out.contentGen = buf->contentGeneration();
+    out.writeTick = static_cast<uint64_t>(buf->lastWriteTick());
+    out.offset = weights->offset();
+    out.N = N;
+    out.K = K;
+    out.quantType = quantType;
+    out.format = format;
+    return true;
+}
+
+static uint8_t* lookupCachedGgmlFp8Weight(const GgmlFp8WeightKey& key, cudaStream_t stream, bool capturing) {
+    std::lock_guard<std::mutex> lock(ggmlFp8WeightCacheMutex());
+    auto& dc = ggmlFp8WeightDeviceCaches()[key.deviceId];
+    auto it = dc.index.find(key);
+    if (it == dc.index.end()) return nullptr;
+    auto listIt = it->second;
+    if (!listIt->ready) {
+        if (listIt->readyEvent != nullptr) {
+            const cudaError_t q = cudaEventQuery(listIt->readyEvent);
+            if (q == cudaSuccess) {
+                listIt->ready = true;
+                cudaEventDestroy(listIt->readyEvent);
+                listIt->readyEvent = nullptr;
+            } else if (capturing) {
+                if (listIt->creatorStream != stream) return nullptr;
+            } else if (listIt->creatorStream != stream) {
+                if (cudaStreamWaitEvent(stream, listIt->readyEvent, 0) != cudaSuccess) return nullptr;
+            }
+        }
+    }
+    dc.lru.splice(dc.lru.begin(), dc.lru, listIt);
+    return static_cast<uint8_t*>(listIt->devPtr);
+}
+
+static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t bytes,
+                                             cudaStream_t stream, cudaEvent_t& outEvent) {
+    outEvent = nullptr;
+    std::lock_guard<std::mutex> lock(ggmlFp8WeightCacheMutex());
+    auto& dc = ggmlFp8WeightDeviceCaches()[key.deviceId];
+    size_t freeMem = 0, totalMem = 0;
+    if (cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    if (!dc.capInitialized) {
+        constexpr size_t kMinTotalMem = 48ULL << 30;  // 48 GiB+ GPUs only (zero alloc on 16-24 GB cards)
+        constexpr size_t kMinFreeMem  = 24ULL << 30;  // require >= 24 GiB free at init
+        constexpr size_t kMaxCacheBytes = 36ULL << 30;
+        if (totalMem >= kMinTotalMem && freeMem >= kMinFreeMem) {
+            const size_t thirdFree = freeMem / 3ULL;
+            dc.capBytes = thirdFree < kMaxCacheBytes ? thirdFree : kMaxCacheBytes;
+        } else {
+            dc.capBytes = 0;
+        }
+        dc.capInitialized = true;
+    }
+    if (dc.capBytes == 0 || bytes > dc.capBytes) return nullptr;
+
+    constexpr size_t kReserveHeadroom = 12ULL << 30;  // always leave >= 12 GiB free
+    std::vector<GgmlFp8WeightEntry> toFree;
+    size_t projectedFree = freeMem;
+    while (!dc.lru.empty() &&
+           ((dc.usedBytes + bytes > dc.capBytes) || (projectedFree < kReserveHeadroom + bytes))) {
+        auto victim = dc.lru.back();
+        dc.index.erase(victim.key);
+        dc.usedBytes -= victim.bytes;
+        projectedFree += victim.bytes;
+        dc.lru.pop_back();
+        toFree.push_back(victim);
+    }
+    if (!toFree.empty()) {
+        cudaDeviceSynchronize();
+        for (auto& v : toFree) {
+            if (v.readyEvent != nullptr) cudaEventDestroy(v.readyEvent);
+            if (v.devPtr != nullptr) cudaFree(v.devPtr);
+        }
+    }
+    if (projectedFree < kReserveHeadroom + bytes || dc.usedBytes + bytes > dc.capBytes) {
+        return nullptr;
+    }
+
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+        cudaGetLastError();
+        return nullptr;
+    }
+    cudaEvent_t ev = nullptr;
+    if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        cudaFree(ptr);
+        return nullptr;
+    }
+    GgmlFp8WeightEntry entry;
+    entry.key = key;
+    entry.devPtr = ptr;
+    entry.bytes = bytes;
+    entry.readyEvent = ev;
+    entry.creatorStream = stream;
+    entry.ready = false;
+    dc.lru.push_front(entry);
+    dc.index[key] = dc.lru.begin();
+    dc.usedBytes += bytes;
+    outEvent = ev;
+    return static_cast<uint8_t*>(ptr);
+}
+
+static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act, NDArray* weights, const uint8_t* wDev,
                                            NDArray* result, long long M, long long N, long long K,
                                            int quantType, cudaStream_t* stream, bool capturing) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
@@ -4033,7 +4220,13 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     constexpr size_t kMinLtWsBytes = 8ULL * 1024ULL * 1024ULL;
     constexpr size_t kTargetLtWsBytes = 16ULL * 1024ULL * 1024ULL;
 
-    const size_t dataBytes = wFp8Bytes + wScaleBytes + xFp8Bytes + xScaleBytes;
+    GgmlFp8WeightKey wKey{};
+    const bool wCacheable = buildGgmlFp8WeightKey(weights, device, N, K, quantType, /*format=*/1, wKey);
+    uint8_t* cachedWPtr = wCacheable ? lookupCachedGgmlFp8Weight(wKey, *stream, capturing) : nullptr;
+    const bool wAlreadyDequanted = (cachedWPtr != nullptr);
+
+    const size_t slabWBytes = wAlreadyDequanted ? 0ULL : (wFp8Bytes + wScaleBytes);
+    const size_t dataBytes = slabWBytes + xFp8Bytes + xScaleBytes;
     const size_t maxScratchBytes = qmatmulMaxScratchBytes(device);
     if (dataBytes + kMinLtWsBytes > maxScratchBytes) return false;
 
@@ -4050,8 +4243,6 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     // zero extra VRAM even when N differs across projections.
     uint8_t* xFp8Ptr = base;
     uint8_t* xScalePtr = base + xFp8Bytes;
-    uint8_t* wFp8Ptr = base + xFp8Bytes + xScaleBytes;
-    uint8_t* wScalePtr = base + xFp8Bytes + xScaleBytes + wFp8Bytes;
     void* ltWsPtr = base + dataBytes;
     const size_t rawWsBytes = (availBytes - dataBytes) & ~static_cast<size_t>(255ULL);
     const size_t ltWsBytes = rawWsBytes < kTargetLtWsBytes ? rawWsBytes : kTargetLtWsBytes;
@@ -4063,20 +4254,32 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
         invalidateQMatMulSlabActTag(scratchBuf);
     }
 
-    const LongType numBlocks = static_cast<LongType>(K >> 8);
-    const LongType totalWTiles = (paddedN >> 7) * numBlocks;
-    const unsigned int maxWBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 32u;
-    const unsigned int wBlocks = totalWTiles < maxWBlocks
-        ? static_cast<unsigned int>(totalWTiles > 0 ? totalWTiles : 1)
-        : maxWBlocks;
-    if (quantType == GGML_QUANT_Q4_K) {
-        ggmlQ4KDequantToMxfp8Kernel<<<wBlocks, 256, 0, *stream>>>(
-            wDev, wFp8Ptr, wScalePtr, static_cast<LongType>(N), paddedN,
-            static_cast<LongType>(K), numBlocks, paddedKBlocks);
-    } else {
-        ggmlQ6KDequantToMxfp8Kernel<<<wBlocks, 256, 0, *stream>>>(
-            wDev, wFp8Ptr, wScalePtr, static_cast<LongType>(N), paddedN,
-            static_cast<LongType>(K), numBlocks, paddedKBlocks);
+    cudaEvent_t wReadyEvent = nullptr;
+    if (!wAlreadyDequanted && wCacheable && !capturing && M >= 128) {
+        cachedWPtr = allocCachedGgmlFp8WeightSlot(wKey, wFp8Bytes + wScaleBytes, *stream, wReadyEvent);
+    }
+    uint8_t* wFp8Ptr = (cachedWPtr != nullptr) ? cachedWPtr : (base + xFp8Bytes + xScaleBytes);
+    uint8_t* wScalePtr = (cachedWPtr != nullptr) ? (cachedWPtr + wFp8Bytes) : (base + xFp8Bytes + xScaleBytes + wFp8Bytes);
+
+    if (!wAlreadyDequanted) {
+        const LongType numBlocks = static_cast<LongType>(K >> 8);
+        const LongType totalWTiles = (paddedN >> 7) * numBlocks;
+        const unsigned int maxWBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 32u;
+        const unsigned int wBlocks = totalWTiles < maxWBlocks
+            ? static_cast<unsigned int>(totalWTiles > 0 ? totalWTiles : 1)
+            : maxWBlocks;
+        if (quantType == GGML_QUANT_Q4_K) {
+            ggmlQ4KDequantToMxfp8Kernel<<<wBlocks, 256, 0, *stream>>>(
+                wDev, wFp8Ptr, wScalePtr, static_cast<LongType>(N), paddedN,
+                static_cast<LongType>(K), numBlocks, paddedKBlocks);
+        } else {
+            ggmlQ6KDequantToMxfp8Kernel<<<wBlocks, 256, 0, *stream>>>(
+                wDev, wFp8Ptr, wScalePtr, static_cast<LongType>(N), paddedN,
+                static_cast<LongType>(K), numBlocks, paddedKBlocks);
+        }
+        if (wReadyEvent != nullptr) {
+            cudaEventRecord(wReadyEvent, *stream);
+        }
     }
 
     if (!reuseQuantAct) {
@@ -4111,7 +4314,7 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     }
     return ok;
 #else
-    (void)context; (void)act; (void)wDev; (void)result; (void)M; (void)N; (void)K;
+    (void)context; (void)act; (void)weights; (void)wDev; (void)result; (void)M; (void)N; (void)K;
     (void)quantType; (void)stream; (void)capturing;
     return false;
 #endif
@@ -4122,7 +4325,7 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
 // Tier 1 (sm_100 datacenter): per-row FP8 OUTER_VEC_32F directly into result.
 // Tier 2 (universal sm_89+): ltMatmulFp8RawFp32 + coalesced outer-scale epilogue (zero-strip
 // in-place when outType == FLOAT32).
-static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, const uint8_t* wDev,
+static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, NDArray* weights, const uint8_t* wDev,
                                          NDArray* result, long long M, long long N, long long K,
                                          int quantType, cudaStream_t* stream, bool capturing) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
@@ -4150,7 +4353,7 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
 
     // Tier 0 (sm_100+ Blackwell, incl. sm_120 RTX 5090 & sm_121 DGX Spark GB10):
     // 1-pass Q4_K/Q6_K -> MXFP8 (E4M3FN + VEC32_UE8M0) directly into result with zero epilogue.
-    if (tryLaunchQMatMulMxfp8Blackwell(context, act, wDev, result, M, N, K, quantType, stream, capturing)) {
+    if (tryLaunchQMatMulMxfp8Blackwell(context, act, weights, wDev, result, M, N, K, quantType, stream, capturing)) {
         return true;
     }
     if (actType == DataType::FLOAT32) {
@@ -4165,7 +4368,13 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
     constexpr size_t kMinLtWsBytes = 8ULL * 1024ULL * 1024ULL;
     constexpr size_t kTargetLtWsBytes = 16ULL * 1024ULL * 1024ULL;
 
-    const size_t dataBytes = wFp8Bytes + wScaleBytes + xFp8Bytes + xScaleBytes;
+    GgmlFp8WeightKey wKey{};
+    const bool wCacheable = buildGgmlFp8WeightKey(weights, device, N, K, quantType, /*format=*/2, wKey);
+    uint8_t* cachedWPtr = wCacheable ? lookupCachedGgmlFp8Weight(wKey, *stream, capturing) : nullptr;
+    const bool wAlreadyDequanted = (cachedWPtr != nullptr);
+
+    const size_t slabWBytes = wAlreadyDequanted ? 0ULL : (wFp8Bytes + wScaleBytes);
+    const size_t dataBytes = slabWBytes + xFp8Bytes + xScaleBytes;
     const size_t maxScratchBytes = qmatmulMaxScratchBytes(device);
     if (dataBytes + kMinLtWsBytes > maxScratchBytes) return false;
 
@@ -4185,8 +4394,6 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
     // Place quantized activations (xFp8, xRowScale) at the front of the slab for sibling reuse.
     uint8_t* xFp8Ptr = base;
     float* xRowScalePtr = reinterpret_cast<float*>(base + xFp8Bytes);
-    uint8_t* wFp8Ptr = base + xFp8Bytes + xScaleBytes;
-    float* wRowScalePtr = reinterpret_cast<float*>(base + xFp8Bytes + xScaleBytes + wFp8Bytes);
     void* ltWsPtr = base + dataBytes;
     const size_t rawWsBytes = (availBytes - dataBytes) & ~static_cast<size_t>(255ULL);
     const size_t ltWsBytes = rawWsBytes < kTargetLtWsBytes ? rawWsBytes : kTargetLtWsBytes;
@@ -4198,14 +4405,27 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
         invalidateQMatMulSlabActTag(scratchBuf);
     }
 
-    const unsigned int wBlocks = N < 65535 ? static_cast<unsigned int>(N) : 65535u;
-    const LongType numBlocks = static_cast<LongType>(K >> 8);
-    if (quantType == GGML_QUANT_Q4_K) {
-        ggmlQ4KDequantToFp8PerRowKernel<<<wBlocks, 256, 0, *stream>>>(
-            wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
-    } else {
-        ggmlQ6KDequantToFp8PerRowKernel<<<wBlocks, 256, 0, *stream>>>(
-            wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
+    cudaEvent_t wReadyEvent = nullptr;
+    if (!wAlreadyDequanted && wCacheable && !capturing && M >= 128) {
+        cachedWPtr = allocCachedGgmlFp8WeightSlot(wKey, wFp8Bytes + wScaleBytes, *stream, wReadyEvent);
+    }
+    uint8_t* wFp8Ptr = (cachedWPtr != nullptr) ? cachedWPtr : (base + xFp8Bytes + xScaleBytes);
+    float* wRowScalePtr = reinterpret_cast<float*>(
+        (cachedWPtr != nullptr) ? (cachedWPtr + wFp8Bytes) : (base + xFp8Bytes + xScaleBytes + wFp8Bytes));
+
+    if (!wAlreadyDequanted) {
+        const unsigned int wBlocks = N < 65535 ? static_cast<unsigned int>(N) : 65535u;
+        const LongType numBlocks = static_cast<LongType>(K >> 8);
+        if (quantType == GGML_QUANT_Q4_K) {
+            ggmlQ4KDequantToFp8PerRowKernel<<<wBlocks, 256, 0, *stream>>>(
+                wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
+        } else {
+            ggmlQ6KDequantToFp8PerRowKernel<<<wBlocks, 256, 0, *stream>>>(
+                wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
+        }
+        if (wReadyEvent != nullptr) {
+            cudaEventRecord(wReadyEvent, *stream);
+        }
     }
 
     if (!reuseQuantAct) {
@@ -4294,7 +4514,7 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
     }
     return true;
 #else
-    (void)context; (void)act; (void)wDev; (void)result; (void)M; (void)N; (void)K;
+    (void)context; (void)act; (void)weights; (void)wDev; (void)result; (void)M; (void)N; (void)K;
     (void)quantType; (void)stream; (void)capturing;
     return false;
 #endif
@@ -4590,7 +4810,8 @@ void ggmlQMatMul(sd::LaunchContext* context,
 
     bool handledByCublas = false;
     if (!exactSerialOrder) {
-        handledByCublas = tryLaunchQMatMulFp8Blackwell(context, act, wDev, result, M, N, K, quantType, stream, capturing);
+        NDArray* cacheableWeights = (weights == packedWeights) ? weights : nullptr;
+        handledByCublas = tryLaunchQMatMulFp8Blackwell(context, act, cacheableWeights, wDev, result, M, N, K, quantType, stream, capturing);
         if (!handledByCublas) {
             handledByCublas = tryLaunchQMatMulCublas(context, act, wDev, result, M, N, K, quantType, stream, capturing);
         }
