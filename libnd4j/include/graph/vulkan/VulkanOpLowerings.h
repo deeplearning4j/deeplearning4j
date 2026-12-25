@@ -142,11 +142,13 @@ struct VulkanCoalescedMatmulPlan {
   int64_t bShStride = 0;
   int64_t kLanes = 1;
   int64_t mTile = 1;
+  int64_t rowsPerSg = 1;
   LongType bStrideN = 0;
   LongType bStrideK = 1;
   LongType aStrideK = 0;
   LongType aStrideM = 0;
   LongType cStrideM = 0;
+  LongType cStrideN = 1;
   bool kContiguous = true;
   bool singleRow = false;
   bool nExact = false;

@@ -179,6 +179,16 @@ public class VulkanMatmulShapesTest {
         runMatmul("gemv 1x2048 * 2048x4093 f16", DataType.HALF,
                 new long[]{1, 2048}, new long[]{2048, 4093}, false, false, false, 1.0,
                 F16_ABS, F16_REL);
+        // Exercise kContigWarpGemv rowsPerSg=4 + contiguous 4-elem-per-lane loads (exact & tail K, f16 & f32).
+        runMatmul("gemv 1x1024 * (4096x1024)^T f16", DataType.HALF,
+                new long[]{1, 1024}, new long[]{4096, 1024}, false, true, false, 1.0,
+                F16_ABS, F16_REL);
+        runMatmul("gemv 1x1040 * (4096x1040)^T f16", DataType.HALF,
+                new long[]{1, 1040}, new long[]{4096, 1040}, false, true, false, 1.0,
+                F16_ABS, F16_REL);
+        runMatmul("gemv 1x1024 * (4096x1024)^T f32", DataType.FLOAT,
+                new long[]{1, 1024}, new long[]{4096, 1024}, false, true, false, 1.0,
+                F32_ABS, F32_REL);
     }
 
     @Test
