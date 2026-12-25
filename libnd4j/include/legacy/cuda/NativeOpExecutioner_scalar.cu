@@ -51,43 +51,84 @@
 #include <helpers/ConstantTadHelper.h>
 #include <helpers/DebugHelper.h>
 #include <system/selective_rendering.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cstdint>
 
 namespace {
 
 template <typename T>
-SD_KERNEL __launch_bounds__(256, 4) void scalarMulContigVec8Kernel(
+SD_KERNEL __launch_bounds__(256, 6) void scalarMulContigVec8Kernel(
     const void* vx, const void* vScalar, void* vz, sd::LongType len) {
   constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
-  union Vec128 {
-    uint4 u4;
-    T v[kVec];
-    SD_DEVICE Vec128() {}
-    SD_DEVICE ~Vec128() {}
-  };
   const T s = reinterpret_cast<const T*>(vScalar)[0];
   const sd::LongType vecLen = len / kVec;
   const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
   const uint4* xVec = reinterpret_cast<const uint4*>(vx);
   uint4* zVec = reinterpret_cast<uint4*>(vz);
+  const bool aliased = (vx == vz);
 
-  sd::LongType i = tid;
-  for (; i + step < vecLen; i += 2 * step) {
-    Vec128 x0, x1, z0, z1;
-    x0.u4 = __ldg(xVec + i);
-    x1.u4 = __ldg(xVec + i + step);
-#pragma unroll
-    for (int k = 0; k < static_cast<int>(kVec); ++k) {
-      z0.v[k] = simdOps::Multiply<T, T, T>::op(x0.v[k], s, nullptr);
-      z1.v[k] = simdOps::Multiply<T, T, T>::op(x1.v[k], s, nullptr);
+#if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+  if constexpr (std::is_same<T, float16>::value) {
+    const __half sHalf = *reinterpret_cast<const __half*>(&s);
+    const __half2 s2 = __halves2half2(sHalf, sHalf);
+    for (sd::LongType i = tid; i < vecLen; i += step) {
+      const uint4 raw = aliased ? xVec[i] : __ldg(xVec + i);
+      const __half2 r0 = __hmul2(*reinterpret_cast<const __half2*>(&raw.x), s2);
+      const __half2 r1 = __hmul2(*reinterpret_cast<const __half2*>(&raw.y), s2);
+      const __half2 r2 = __hmul2(*reinterpret_cast<const __half2*>(&raw.z), s2);
+      const __half2 r3 = __hmul2(*reinterpret_cast<const __half2*>(&raw.w), s2);
+      uint4 out;
+      out.x = *reinterpret_cast<const uint32_t*>(&r0);
+      out.y = *reinterpret_cast<const uint32_t*>(&r1);
+      out.z = *reinterpret_cast<const uint32_t*>(&r2);
+      out.w = *reinterpret_cast<const uint32_t*>(&r3);
+      zVec[i] = out;
     }
-    zVec[i] = z0.u4;
-    zVec[i + step] = z1.u4;
+    const T* x = reinterpret_cast<const T*>(vx);
+    T* z = reinterpret_cast<T*>(vz);
+    for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) {
+      z[j] = simdOps::Multiply<T, T, T>::op(x[j], s, nullptr);
+    }
+    return;
   }
-  if (i < vecLen) {
+#endif
+#if defined(HAS_BFLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same<T, bfloat16>::value) {
+    const __nv_bfloat16 sBf = *reinterpret_cast<const __nv_bfloat16*>(&s);
+    const __nv_bfloat162 s2 = __halves2bfloat162(sBf, sBf);
+    for (sd::LongType i = tid; i < vecLen; i += step) {
+      const uint4 raw = aliased ? xVec[i] : __ldg(xVec + i);
+      const __nv_bfloat162 r0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x), s2);
+      const __nv_bfloat162 r1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y), s2);
+      const __nv_bfloat162 r2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z), s2);
+      const __nv_bfloat162 r3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w), s2);
+      uint4 out;
+      out.x = *reinterpret_cast<const uint32_t*>(&r0);
+      out.y = *reinterpret_cast<const uint32_t*>(&r1);
+      out.z = *reinterpret_cast<const uint32_t*>(&r2);
+      out.w = *reinterpret_cast<const uint32_t*>(&r3);
+      zVec[i] = out;
+    }
+    const T* x = reinterpret_cast<const T*>(vx);
+    T* z = reinterpret_cast<T*>(vz);
+    for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) {
+      z[j] = simdOps::Multiply<T, T, T>::op(x[j], s, nullptr);
+    }
+    return;
+  }
+#endif
+
+  union Vec128 {
+    uint4 u4;
+    T v[kVec];
+    SD_DEVICE Vec128() {}
+    SD_DEVICE ~Vec128() {}
+  };
+  for (sd::LongType i = tid; i < vecLen; i += step) {
     Vec128 x0, z0;
-    x0.u4 = __ldg(xVec + i);
+    x0.u4 = aliased ? xVec[i] : __ldg(xVec + i);
 #pragma unroll
     for (int k = 0; k < static_cast<int>(kVec); ++k) {
       z0.v[k] = simdOps::Multiply<T, T, T>::op(x0.v[k], s, nullptr);
@@ -106,10 +147,9 @@ static void launchScalarMulContigVec8(const void* dX, const void* dScalar, void*
                                       cudaStream_t* stream) {
   constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
   const sd::LongType vecLen = len / kVec;
-  const sd::LongType pairs = (vecLen + 1) / 2;
   constexpr unsigned int kThreads = 256u;
   const unsigned int blocks = static_cast<unsigned int>(
-      std::min<sd::LongType>(std::max<sd::LongType>(1, (pairs + kThreads - 1) / kThreads), 2048));
+      std::min<sd::LongType>(std::max<sd::LongType>(1, (vecLen + kThreads - 1) / kThreads), 2048));
   scalarMulContigVec8Kernel<T><<<blocks, kThreads, 0, *stream>>>(dX, dScalar, dZ, len);
   sd::DebugHelper::checkErrorCode(stream, "scalarMulContigVec8Kernel failed");
 }

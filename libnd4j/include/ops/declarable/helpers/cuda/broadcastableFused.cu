@@ -19,6 +19,8 @@
 #include <helpers/DebugHelper.h>
 #include <execution/cuda/LaunchDims.h>
 #include <math/templatemath.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cstdint>
 #include <cstring>
 
@@ -30,10 +32,11 @@ namespace helpers {
 // CUDA kernel implementations for same-shape contiguous operations.
 // Every index is 64-bit: blockIdx.x * blockDim.x in unsigned int wraps past 2^32 threads.
 // Fast path uses 128-bit uint4 vectorized loads/stores (8x 16-bit or 4x 32-bit elements per
-// transaction) while preserving exact per-element operator semantics and in-place aliasing safety.
+// transaction) with hardware packed __hadd2/__hsub2/__hmul2 for FP16/BF16 (IEEE round-to-nearest-
+// even, 100% bit-exact with FP32-promoted scalar arithmetic) and 6 CTAs/SM occupancy.
 
 template <typename T>
-SD_KERNEL __launch_bounds__(256, 4) static void addContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
+SD_KERNEL __launch_bounds__(256, 6) static void addContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
@@ -43,12 +46,6 @@ SD_KERNEL __launch_bounds__(256, 4) static void addContiguousKernel(const void* 
 
   if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
     constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
-    union Vec128 {
-      uint4 u4;
-      T v[kVec];
-      SD_DEVICE Vec128() {}
-      SD_DEVICE ~Vec128() {}
-    };
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
@@ -56,25 +53,57 @@ SD_KERNEL __launch_bounds__(256, 4) static void addContiguousKernel(const void* 
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
-      sd::LongType i = tid;
-      for (; i + step < vecLen; i += 2 * step) {
-        Vec128 x0, y0, x1, y1, z0, z1;
-        x0.u4 = __ldg(xVec + i);
-        y0.u4 = __ldg(yVec + i);
-        x1.u4 = __ldg(xVec + i + step);
-        y1.u4 = __ldg(yVec + i + step);
-        #pragma unroll
-        for (int k = 0; k < static_cast<int>(kVec); ++k) {
-          z0.v[k] = x0.v[k] + y0.v[k];
-          z1.v[k] = x1.v[k] + y1.v[k];
+      const bool aliased = (vx == vz) || (vy == vz);
+#if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+      if constexpr (std::is_same<T, float16>::value) {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[i] : __ldg(yVec + i);
+          const __half2 r0 = __hadd2(*reinterpret_cast<const __half2*>(&rx.x), *reinterpret_cast<const __half2*>(&ry.x));
+          const __half2 r1 = __hadd2(*reinterpret_cast<const __half2*>(&rx.y), *reinterpret_cast<const __half2*>(&ry.y));
+          const __half2 r2 = __hadd2(*reinterpret_cast<const __half2*>(&rx.z), *reinterpret_cast<const __half2*>(&ry.z));
+          const __half2 r3 = __hadd2(*reinterpret_cast<const __half2*>(&rx.w), *reinterpret_cast<const __half2*>(&ry.w));
+          uint4 out;
+          out.x = *reinterpret_cast<const uint32_t*>(&r0);
+          out.y = *reinterpret_cast<const uint32_t*>(&r1);
+          out.z = *reinterpret_cast<const uint32_t*>(&r2);
+          out.w = *reinterpret_cast<const uint32_t*>(&r3);
+          zVec[i] = out;
         }
-        zVec[i] = z0.u4;
-        zVec[i + step] = z1.u4;
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] + y[j];
+        return;
       }
-      if (i < vecLen) {
+#endif
+#if defined(HAS_BFLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (std::is_same<T, bfloat16>::value) {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[i] : __ldg(yVec + i);
+          const __nv_bfloat162 r0 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&rx.x), *reinterpret_cast<const __nv_bfloat162*>(&ry.x));
+          const __nv_bfloat162 r1 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&rx.y), *reinterpret_cast<const __nv_bfloat162*>(&ry.y));
+          const __nv_bfloat162 r2 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&rx.z), *reinterpret_cast<const __nv_bfloat162*>(&ry.z));
+          const __nv_bfloat162 r3 = __hadd2(*reinterpret_cast<const __nv_bfloat162*>(&rx.w), *reinterpret_cast<const __nv_bfloat162*>(&ry.w));
+          uint4 out;
+          out.x = *reinterpret_cast<const uint32_t*>(&r0);
+          out.y = *reinterpret_cast<const uint32_t*>(&r1);
+          out.z = *reinterpret_cast<const uint32_t*>(&r2);
+          out.w = *reinterpret_cast<const uint32_t*>(&r3);
+          zVec[i] = out;
+        }
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] + y[j];
+        return;
+      }
+#endif
+      union Vec128 {
+        uint4 u4;
+        T v[kVec];
+        SD_DEVICE Vec128() {}
+        SD_DEVICE ~Vec128() {}
+      };
+      for (sd::LongType i = tid; i < vecLen; i += step) {
         Vec128 x0, y0, z0;
-        x0.u4 = __ldg(xVec + i);
-        y0.u4 = __ldg(yVec + i);
+        x0.u4 = aliased ? xVec[i] : __ldg(xVec + i);
+        y0.u4 = aliased ? yVec[i] : __ldg(yVec + i);
         #pragma unroll
         for (int k = 0; k < static_cast<int>(kVec); ++k) {
           z0.v[k] = x0.v[k] + y0.v[k];
@@ -94,7 +123,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void addContiguousKernel(const void* 
 }
 
 template <typename T>
-SD_KERNEL __launch_bounds__(256, 4) static void subtractContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
+SD_KERNEL __launch_bounds__(256, 6) static void subtractContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
@@ -104,12 +133,6 @@ SD_KERNEL __launch_bounds__(256, 4) static void subtractContiguousKernel(const v
 
   if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
     constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
-    union Vec128 {
-      uint4 u4;
-      T v[kVec];
-      SD_DEVICE Vec128() {}
-      SD_DEVICE ~Vec128() {}
-    };
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
@@ -117,25 +140,57 @@ SD_KERNEL __launch_bounds__(256, 4) static void subtractContiguousKernel(const v
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
-      sd::LongType i = tid;
-      for (; i + step < vecLen; i += 2 * step) {
-        Vec128 x0, y0, x1, y1, z0, z1;
-        x0.u4 = __ldg(xVec + i);
-        y0.u4 = __ldg(yVec + i);
-        x1.u4 = __ldg(xVec + i + step);
-        y1.u4 = __ldg(yVec + i + step);
-        #pragma unroll
-        for (int k = 0; k < static_cast<int>(kVec); ++k) {
-          z0.v[k] = x0.v[k] - y0.v[k];
-          z1.v[k] = x1.v[k] - y1.v[k];
+      const bool aliased = (vx == vz) || (vy == vz);
+#if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+      if constexpr (std::is_same<T, float16>::value) {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[i] : __ldg(yVec + i);
+          const __half2 r0 = __hsub2(*reinterpret_cast<const __half2*>(&rx.x), *reinterpret_cast<const __half2*>(&ry.x));
+          const __half2 r1 = __hsub2(*reinterpret_cast<const __half2*>(&rx.y), *reinterpret_cast<const __half2*>(&ry.y));
+          const __half2 r2 = __hsub2(*reinterpret_cast<const __half2*>(&rx.z), *reinterpret_cast<const __half2*>(&ry.z));
+          const __half2 r3 = __hsub2(*reinterpret_cast<const __half2*>(&rx.w), *reinterpret_cast<const __half2*>(&ry.w));
+          uint4 out;
+          out.x = *reinterpret_cast<const uint32_t*>(&r0);
+          out.y = *reinterpret_cast<const uint32_t*>(&r1);
+          out.z = *reinterpret_cast<const uint32_t*>(&r2);
+          out.w = *reinterpret_cast<const uint32_t*>(&r3);
+          zVec[i] = out;
         }
-        zVec[i] = z0.u4;
-        zVec[i + step] = z1.u4;
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] - y[j];
+        return;
       }
-      if (i < vecLen) {
+#endif
+#if defined(HAS_BFLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (std::is_same<T, bfloat16>::value) {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[i] : __ldg(yVec + i);
+          const __nv_bfloat162 r0 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&rx.x), *reinterpret_cast<const __nv_bfloat162*>(&ry.x));
+          const __nv_bfloat162 r1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&rx.y), *reinterpret_cast<const __nv_bfloat162*>(&ry.y));
+          const __nv_bfloat162 r2 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&rx.z), *reinterpret_cast<const __nv_bfloat162*>(&ry.z));
+          const __nv_bfloat162 r3 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&rx.w), *reinterpret_cast<const __nv_bfloat162*>(&ry.w));
+          uint4 out;
+          out.x = *reinterpret_cast<const uint32_t*>(&r0);
+          out.y = *reinterpret_cast<const uint32_t*>(&r1);
+          out.z = *reinterpret_cast<const uint32_t*>(&r2);
+          out.w = *reinterpret_cast<const uint32_t*>(&r3);
+          zVec[i] = out;
+        }
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] - y[j];
+        return;
+      }
+#endif
+      union Vec128 {
+        uint4 u4;
+        T v[kVec];
+        SD_DEVICE Vec128() {}
+        SD_DEVICE ~Vec128() {}
+      };
+      for (sd::LongType i = tid; i < vecLen; i += step) {
         Vec128 x0, y0, z0;
-        x0.u4 = __ldg(xVec + i);
-        y0.u4 = __ldg(yVec + i);
+        x0.u4 = aliased ? xVec[i] : __ldg(xVec + i);
+        y0.u4 = aliased ? yVec[i] : __ldg(yVec + i);
         #pragma unroll
         for (int k = 0; k < static_cast<int>(kVec); ++k) {
           z0.v[k] = x0.v[k] - y0.v[k];
@@ -155,7 +210,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void subtractContiguousKernel(const v
 }
 
 template <typename T>
-SD_KERNEL __launch_bounds__(256, 4) static void multiplyContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
+SD_KERNEL __launch_bounds__(256, 6) static void multiplyContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
@@ -165,12 +220,6 @@ SD_KERNEL __launch_bounds__(256, 4) static void multiplyContiguousKernel(const v
 
   if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
     constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
-    union Vec128 {
-      uint4 u4;
-      T v[kVec];
-      SD_DEVICE Vec128() {}
-      SD_DEVICE ~Vec128() {}
-    };
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
@@ -178,25 +227,57 @@ SD_KERNEL __launch_bounds__(256, 4) static void multiplyContiguousKernel(const v
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
-      sd::LongType i = tid;
-      for (; i + step < vecLen; i += 2 * step) {
-        Vec128 x0, y0, x1, y1, z0, z1;
-        x0.u4 = __ldg(xVec + i);
-        y0.u4 = __ldg(yVec + i);
-        x1.u4 = __ldg(xVec + i + step);
-        y1.u4 = __ldg(yVec + i + step);
-        #pragma unroll
-        for (int k = 0; k < static_cast<int>(kVec); ++k) {
-          z0.v[k] = x0.v[k] * y0.v[k];
-          z1.v[k] = x1.v[k] * y1.v[k];
+      const bool aliased = (vx == vz) || (vy == vz);
+#if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+      if constexpr (std::is_same<T, float16>::value) {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[i] : __ldg(yVec + i);
+          const __half2 r0 = __hmul2(*reinterpret_cast<const __half2*>(&rx.x), *reinterpret_cast<const __half2*>(&ry.x));
+          const __half2 r1 = __hmul2(*reinterpret_cast<const __half2*>(&rx.y), *reinterpret_cast<const __half2*>(&ry.y));
+          const __half2 r2 = __hmul2(*reinterpret_cast<const __half2*>(&rx.z), *reinterpret_cast<const __half2*>(&ry.z));
+          const __half2 r3 = __hmul2(*reinterpret_cast<const __half2*>(&rx.w), *reinterpret_cast<const __half2*>(&ry.w));
+          uint4 out;
+          out.x = *reinterpret_cast<const uint32_t*>(&r0);
+          out.y = *reinterpret_cast<const uint32_t*>(&r1);
+          out.z = *reinterpret_cast<const uint32_t*>(&r2);
+          out.w = *reinterpret_cast<const uint32_t*>(&r3);
+          zVec[i] = out;
         }
-        zVec[i] = z0.u4;
-        zVec[i + step] = z1.u4;
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] * y[j];
+        return;
       }
-      if (i < vecLen) {
+#endif
+#if defined(HAS_BFLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+      if constexpr (std::is_same<T, bfloat16>::value) {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[i] : __ldg(yVec + i);
+          const __nv_bfloat162 r0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&rx.x), *reinterpret_cast<const __nv_bfloat162*>(&ry.x));
+          const __nv_bfloat162 r1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&rx.y), *reinterpret_cast<const __nv_bfloat162*>(&ry.y));
+          const __nv_bfloat162 r2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&rx.z), *reinterpret_cast<const __nv_bfloat162*>(&ry.z));
+          const __nv_bfloat162 r3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&rx.w), *reinterpret_cast<const __nv_bfloat162*>(&ry.w));
+          uint4 out;
+          out.x = *reinterpret_cast<const uint32_t*>(&r0);
+          out.y = *reinterpret_cast<const uint32_t*>(&r1);
+          out.z = *reinterpret_cast<const uint32_t*>(&r2);
+          out.w = *reinterpret_cast<const uint32_t*>(&r3);
+          zVec[i] = out;
+        }
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] * y[j];
+        return;
+      }
+#endif
+      union Vec128 {
+        uint4 u4;
+        T v[kVec];
+        SD_DEVICE Vec128() {}
+        SD_DEVICE ~Vec128() {}
+      };
+      for (sd::LongType i = tid; i < vecLen; i += step) {
         Vec128 x0, y0, z0;
-        x0.u4 = __ldg(xVec + i);
-        y0.u4 = __ldg(yVec + i);
+        x0.u4 = aliased ? xVec[i] : __ldg(xVec + i);
+        y0.u4 = aliased ? yVec[i] : __ldg(yVec + i);
         #pragma unroll
         for (int k = 0; k < static_cast<int>(kVec); ++k) {
           z0.v[k] = x0.v[k] * y0.v[k];
@@ -362,7 +443,7 @@ static dim3 contiguousVecLaunchDims(const void* vx, const void* vy, const void* 
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
       const sd::LongType vecLen = (len + kVec - 1) / kVec;
-      workItems = (vecLen + 1) / 2;
+      workItems = vecLen;
     }
   }
   return getGridStrideLaunchDims("broadcastable_fused", workItems);

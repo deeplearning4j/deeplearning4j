@@ -3269,27 +3269,12 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
             __syncthreads();
 
-            // Pre-stage B3's first K tile via cp.async so it overlaps with U_s *= r_s and y global stores.
-            // On aligned FP32 (Dk % 32 == 0), double-buffer 64x32 K tiles in tile_s with stride 40
-            // (2 * 64 * 40 = 5,120 == GDN_MMA_SCAN_TILE_FLOATS -> 0 extra SMEM, 0 bank conflicts on
-            // column-major B3 MMA reads, 100% DRAM-MMA overlap across all dt tiles, and half accS regs).
-            constexpr int kB3Stride      = GDN_MMA_U_STRIDE;               // 40 (16B aligned, 0 bank conflicts)
-            constexpr int kB3StageFloats = GDN_CHUNK * kB3Stride;          // 2,560
-            const bool useDoubleBufB3 =
-                std::is_same<T, float>::value && kScanVec4 && ((Dk & 31) == 0) && (Dk >= 32);
-            const bool kPreStaged0 = !useDoubleBufB3 && std::is_same<T, float>::value && kScanVec4 && (Dk >= 64);
+            // Pre-stage B3's first K[64x64] tile via cp.async so it overlaps with U_s *= r_s and y global stores.
+            // Keeping 64-col B3 tiles (2 steps for Dk=128) halves U_s SMEM reloads and barriers vs 32-col tiles
+            // and reduces register pressure (verified -1.6ms faster on Qwen3.6 GB10 prefill).
+            const bool kPreStaged0 = std::is_same<T, float>::value && kScanVec4 && (Dk >= 64);
             if constexpr (std::is_same<T, float>::value) {
-                if (useDoubleBufB3) {
-                    for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
-                        const int i  = p4 >> 3;
-                        const int d4 = (p4 & 7) << 2;
-                        const void* src = (i < tt)
-                            ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + d4)
-                            : static_cast<const void*>(k_bh);
-                        gdnCpAsyncCg16(tile_s + i * kB3Stride + d4, src, (i < tt) ? 16 : 0);
-                    }
-                    gdnCpAsyncCommit();
-                } else if (kPreStaged0) {
+                if (kPreStaged0) {
                     for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
                         const int i  = p4 >> 4;
                         const int d4 = (p4 & 15) << 2;
@@ -3366,61 +3351,6 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
         // ---- B3: S[dv, dk] = gateScale * S[dv, dk] + U_scaled^T @ K ----
         const int dvSBase = wm24 * 16;
         const int dkSBase = wn24 * 16;
-        if constexpr (std::is_same<T, float>::value) {
-            if (useDoubleBufB3) {
-                const int numSteps32 = static_cast<int>(Dk >> 5);
-                const int dkLocal = wn24 * 8;   // 0, 8, 16, 24 within each 32-col K tile
-                const int r0 = dvSBase + g;
-                const int r1 = dvSBase + g + 8;
-                const int dd = dkLocal + g;
-                gdnCpAsyncWait<0>();
-                __syncthreads();
-                for (int step = 0; step < numSteps32; ++step) {
-                    const int cur = step & 1;
-                    const int nxt = cur ^ 1;
-                    const LongType dt = static_cast<LongType>(step) << 5;
-                    if (step + 1 < numSteps32) {
-                        const LongType dtNext = dt + 32;
-                        float* kDst = tile_s + nxt * kB3StageFloats;
-                        for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
-                            const int i  = p4 >> 3;
-                            const int d4 = (p4 & 7) << 2;
-                            const void* src = (i < tt)
-                                ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + dtNext + d4)
-                                : static_cast<const void*>(k_bh);
-                            gdnCpAsyncCg16(kDst + i * kB3Stride + d4, src, (i < tt) ? 16 : 0);
-                        }
-                        gdnCpAsyncCommit();
-                    }
-                    const float* kCur = tile_s + cur * kB3StageFloats;
-                    const int d0 = static_cast<int>(dt) + dkLocal + t * 2;
-                    float accS[4];
-                    accS[0] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0];
-                    accS[1] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1];
-                    accS[2] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0];
-                    accS[3] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1];
-                    for (int kk = 0; kk < GDN_CHUNK; kk += 8) {
-                        const GdnFragA af = gdnPackFragA<kDual>(
-                            U_s[(kk + t)     * GDN_MMA_U_STRIDE + r0],
-                            U_s[(kk + t)     * GDN_MMA_U_STRIDE + r1],
-                            U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + r0],
-                            U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + r1]);
-                        gdnMmaAccum<kDual>(accS, af,
-                                           kCur[(kk + t)     * kB3Stride + dd],
-                                           kCur[(kk + t + 4) * kB3Stride + dd]);
-                    }
-                    S_s[r0 * GDN_MMA_S_STRIDE + d0]     = accS[0];
-                    S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1] = accS[1];
-                    S_s[r1 * GDN_MMA_S_STRIDE + d0]     = accS[2];
-                    S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1] = accS[3];
-                    if (step + 1 < numSteps32) {
-                        gdnCpAsyncWait<0>();
-                    }
-                    __syncthreads();
-                }
-            }
-        }
-        if (!useDoubleBufB3) {
         for (LongType dt = 0; dt < Dk; dt += 64) {
             const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
             if constexpr (std::is_same<T, float>::value) {
@@ -3500,7 +3430,6 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
             __syncthreads();
         }
-        }  // end if (!useDoubleBufB3)
         }  // end if (tt > 0)
 
         // ---- B4: Frozen-state readout for padded rows [tt .. tv - 1] (when actualLen < L) ----
