@@ -970,7 +970,7 @@ SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaHalf(
 }
 
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMulQ6KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -1038,24 +1038,40 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMul
 
             AccT acc0 = static_cast<AccT>(0);
             AccT acc1 = static_cast<AccT>(0);
+            AccT acc2 = static_cast<AccT>(0);
+            AccT acc3 = static_cast<AccT>(0);
             long long b = 0;
-            for (; b + 1 < numBlocks; b += 2) {
+            for (; b + 3 < numBlocks; b += 4) {
                 const uint8_t* blk0 = wRow + b * 210;
                 const uint8_t* blk1 = blk0 + 210;
+                const uint8_t* blk2 = blk0 + 420;
+                const uint8_t* blk3 = blk0 + 630;
                 const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
                 const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
                 const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
                 const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
                 const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
                 const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
+                const uint16_t ql0_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql0Off));
+                const uint16_t ql1_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql1Off));
+                const uint16_t qh_2  = __ldg(reinterpret_cast<const uint16_t*>(blk2 + qhOff));
+                const uint16_t ql0_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql0Off));
+                const uint16_t ql1_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql1Off));
+                const uint16_t qh_3  = __ldg(reinterpret_cast<const uint16_t*>(blk3 + qhOff));
+
+                AccT d0, d1, d2, d3;
+                int s0_0, s0_1, s0_2, s0_3, s1_0, s1_1, s1_2, s1_3;
+                int s2_0, s2_1, s2_2, s2_3, s3_0, s3_1, s3_2, s3_3;
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk0, laneId, halfIdx, isHalf, d0, s0_0, s0_1, s0_2, s0_3);
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk1, laneId, halfIdx, isHalf, d1, s1_0, s1_1, s1_2, s1_3);
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk2, laneId, halfIdx, isHalf, d2, s2_0, s2_1, s2_2, s2_3);
+                qmmLoadQ6KBlockMetaHalf<AccT>(blk3, laneId, halfIdx, isHalf, d3, s3_0, s3_1, s3_2, s3_3);
 
                 const long long kBase = b * 256;
-                AccT d;
-                int s0, s1, s2, s3;
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk0, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
-                accumQ6Block(d, s0, s1, s2, s3, ql0_0, ql1_0, qh_0, kBase, acc0);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk1, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
-                accumQ6Block(d, s0, s1, s2, s3, ql0_1, ql1_1, qh_1, kBase + 256, acc1);
+                accumQ6Block(d0, s0_0, s0_1, s0_2, s0_3, ql0_0, ql1_0, qh_0, kBase, acc0);
+                accumQ6Block(d1, s1_0, s1_1, s1_2, s1_3, ql0_1, ql1_1, qh_1, kBase + 256, acc1);
+                accumQ6Block(d2, s2_0, s2_1, s2_2, s2_3, ql0_2, ql1_2, qh_2, kBase + 512, acc2);
+                accumQ6Block(d3, s3_0, s3_1, s3_2, s3_3, ql0_3, ql1_3, qh_3, kBase + 768, acc3);
             }
             for (; b < numBlocks; ++b) {
                 const uint8_t* blk = wRow + b * 210;
@@ -1067,7 +1083,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMul
                 qmmLoadQ6KBlockMetaHalf<AccT>(blk, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
                 accumQ6Block(d, s0, s1, s2, s3, ql0, ql1, qh, b * 256, acc0);
             }
-            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
+            const AccT sum = sd::device::warpReduceSum<AccT>((acc0 + acc1) + (acc2 + acc3));
             if (laneId == 0) {
                 out[n] = static_cast<OutT>(sum);
             }
@@ -1864,9 +1880,9 @@ static SD_DEVICE SD_INLINE uint8_t ggmlFloatToE4m3(float v) {
 }
 
 // 1 block (256 threads = 8 warps) per output row n: header-only Pass 1 scale bound (16 B/block,
-// 9x less traffic than scanning qs[]) + vectorized 1-pass Q4_K -> FP8 E4M3 quantization (uint4
-// header load, uint32_t qs load, e4m3x2 paired cvt, and 4-byte vectorized stores).
-SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
+// 9x less traffic than scanning qs[], caching uint4 headers in SMEM for K <= 32768) + 2x-prefetched
+// vectorized 1-pass Q4_K -> FP8 E4M3 quantization (e4m3x2 paired cvt, 4-byte coalesced stores).
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToFp8PerRowKernel(
     const uint8_t* __restrict__ wBytes,
     uint8_t* __restrict__ wFp8Out,
     float* __restrict__ wRowScaleOut,
@@ -1883,8 +1899,30 @@ SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
     const int s1 = s0 + 1;
     const int qsOff = 16 + pairIdx * 32 + sub * 4;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(wBytes) & 15u) == 0);
+    const bool cacheHdrs = aligned16 && (numBlocks <= 128);
     __shared__ float warpMax[8];
     __shared__ float sInvScale;
+    __shared__ uint4 sHdr[128];
+
+    auto writeQ4KBlockFp8 = [&](uint8_t* dstBlk, float ds0, float dm0, float ds1, float dm1, uint32_t q4) {
+        const uint16_t lo01 = ggmlFloat2ToE4m3x2(
+            ds0 * static_cast<float>(q4 & 0x0Fu) - dm0,
+            ds0 * static_cast<float>((q4 >> 8) & 0x0Fu) - dm0);
+        const uint16_t lo23 = ggmlFloat2ToE4m3x2(
+            ds0 * static_cast<float>((q4 >> 16) & 0x0Fu) - dm0,
+            ds0 * static_cast<float>((q4 >> 24) & 0x0Fu) - dm0);
+        *reinterpret_cast<uint32_t*>(dstBlk + s0 * 32 + sub * 4) =
+            static_cast<uint32_t>(lo01) | (static_cast<uint32_t>(lo23) << 16);
+
+        const uint16_t hi01 = ggmlFloat2ToE4m3x2(
+            ds1 * static_cast<float>((q4 >> 4) & 0x0Fu) - dm1,
+            ds1 * static_cast<float>((q4 >> 12) & 0x0Fu) - dm1);
+        const uint16_t hi23 = ggmlFloat2ToE4m3x2(
+            ds1 * static_cast<float>((q4 >> 20) & 0x0Fu) - dm1,
+            ds1 * static_cast<float>(q4 >> 28) - dm1);
+        *reinterpret_cast<uint32_t*>(dstBlk + s1 * 32 + sub * 4) =
+            static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
+    };
 
     for (LongType n = static_cast<LongType>(blockIdx.x); n < N; n += static_cast<LongType>(gridDim.x)) {
         const uint8_t* wRow = wBytes + n * numBlocks * 144;
@@ -1898,6 +1936,9 @@ SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
             int scale, minV;
             if (aligned16) {
                 const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
+                if (cacheHdrs && s == 0) {
+                    sHdr[b] = hdr;
+                }
                 const float2 ddmin = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
                 d = ddmin.x;
                 dmin = ddmin.y;
@@ -1950,43 +1991,43 @@ SD_KERNEL static void ggmlQ4KDequantToFp8PerRowKernel(
 
         const float invScale = sInvScale;
         uint8_t* dstRow = wFp8Out + n * K;
-        for (LongType b = warp; b < numBlocks; b += numWarps) {
-            const uint8_t* blk = wRow + b * 144;
-            float ds0, dm0, ds1, dm1;
-            uint32_t q4;
-            qmmLoadQ4KHeaderAndQs<float>(blk, aligned16, pairIdx, s0, s1, qsOff, ds0, dm0, ds1, dm1, q4);
-            ds0 *= invScale;
-            dm0 *= invScale;
-            ds1 *= invScale;
-            dm1 *= invScale;
-
-            uint8_t* dstBlk = dstRow + (b << 8);
-            const uint16_t lo01 = ggmlFloat2ToE4m3x2(
-                ds0 * static_cast<float>(q4 & 0x0Fu) - dm0,
-                ds0 * static_cast<float>((q4 >> 8) & 0x0Fu) - dm0);
-            const uint16_t lo23 = ggmlFloat2ToE4m3x2(
-                ds0 * static_cast<float>((q4 >> 16) & 0x0Fu) - dm0,
-                ds0 * static_cast<float>((q4 >> 24) & 0x0Fu) - dm0);
-            *reinterpret_cast<uint32_t*>(dstBlk + s0 * 32 + sub * 4) =
-                static_cast<uint32_t>(lo01) | (static_cast<uint32_t>(lo23) << 16);
-
-            const uint16_t hi01 = ggmlFloat2ToE4m3x2(
-                ds1 * static_cast<float>((q4 >> 4) & 0x0Fu) - dm1,
-                ds1 * static_cast<float>((q4 >> 12) & 0x0Fu) - dm1);
-            const uint16_t hi23 = ggmlFloat2ToE4m3x2(
-                ds1 * static_cast<float>((q4 >> 20) & 0x0Fu) - dm1,
-                ds1 * static_cast<float>(q4 >> 28) - dm1);
-            *reinterpret_cast<uint32_t*>(dstBlk + s1 * 32 + sub * 4) =
-                static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
+        if (cacheHdrs) {
+            LongType b = warp;
+            for (; b + numWarps < numBlocks; b += numWarps * 2) {
+                const LongType b1 = b + numWarps;
+                const uint32_t q4_0 = __ldg(reinterpret_cast<const uint32_t*>(wRow + b * 144 + qsOff));
+                const uint32_t q4_1 = __ldg(reinterpret_cast<const uint32_t*>(wRow + b1 * 144 + qsOff));
+                const uint4 hdr0 = sHdr[b];
+                const uint4 hdr1 = sHdr[b1];
+                float ds0, dm0, ds1, dm1;
+                qmmDecodeQ4KHeaderUint4<float>(hdr0, pairIdx, s0, ds0, dm0, ds1, dm1);
+                writeQ4KBlockFp8(dstRow + (b << 8), ds0 * invScale, dm0 * invScale, ds1 * invScale, dm1 * invScale, q4_0);
+                qmmDecodeQ4KHeaderUint4<float>(hdr1, pairIdx, s0, ds0, dm0, ds1, dm1);
+                writeQ4KBlockFp8(dstRow + (b1 << 8), ds0 * invScale, dm0 * invScale, ds1 * invScale, dm1 * invScale, q4_1);
+            }
+            for (; b < numBlocks; b += numWarps) {
+                const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(wRow + b * 144 + qsOff));
+                float ds0, dm0, ds1, dm1;
+                qmmDecodeQ4KHeaderUint4<float>(sHdr[b], pairIdx, s0, ds0, dm0, ds1, dm1);
+                writeQ4KBlockFp8(dstRow + (b << 8), ds0 * invScale, dm0 * invScale, ds1 * invScale, dm1 * invScale, q4);
+            }
+        } else {
+            for (LongType b = warp; b < numBlocks; b += numWarps) {
+                const uint8_t* blk = wRow + b * 144;
+                float ds0, dm0, ds1, dm1;
+                uint32_t q4;
+                qmmLoadQ4KHeaderAndQs<float>(blk, aligned16, pairIdx, s0, s1, qsOff, ds0, dm0, ds1, dm1, q4);
+                writeQ4KBlockFp8(dstRow + (b << 8), ds0 * invScale, dm0 * invScale, ds1 * invScale, dm1 * invScale, q4);
+            }
         }
         __syncthreads();
     }
 }
 
 // 1 block (256 threads = 8 warps) per output row n: header-only Pass 1 scale bound (18 B/block,
-// 11.7x less traffic than scanning ql[]/qh[]) + 1-pass Q6_K -> FP8 E4M3 quantization.
+// 11.7x less traffic than scanning ql[]/qh[]) + 2x-prefetched 1-pass Q6_K -> FP8 E4M3 quantization.
 // Because Q6_K val(q) = d * sc * (q - 32) with q in [0, 63], |val(q)| <= |d * sc| * 32.
-SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToFp8PerRowKernel(
     const uint8_t* __restrict__ wBytes,
     uint8_t* __restrict__ wFp8Out,
     float* __restrict__ wRowScaleOut,
@@ -2048,25 +2089,17 @@ SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
             const int ql0Off  = halfIdx * 64 + l0;
             const int ql1Off  = ql0Off + 32;
             const int qhOff   = 128 + halfIdx * 32 + l0;
-            for (LongType b = warp; b < numBlocks; b += numWarps) {
-                const uint8_t* blk = wRow + b * 210;
-                const uint16_t ql0p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
-                const uint16_t ql1p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
-                const uint16_t qhp  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
-                float d;
-                int sc0, sc1, sc2, sc3;
-                qmmLoadQ6KBlockMetaHalf<float>(blk, lane, halfIdx, isHalf, d, sc0, sc1, sc2, sc3);
+            auto emitQ6BlockFp8 = [&](LongType blkIdx, float d, int sc0, int sc1, int sc2, int sc3,
+                                      uint16_t ql0p, uint16_t ql1p, uint16_t qhp) {
                 const float dScaled = d * invScale;
                 const float ds0 = dScaled * static_cast<float>(sc0);
                 const float ds1 = dScaled * static_cast<float>(sc1);
                 const float ds2 = dScaled * static_cast<float>(sc2);
                 const float ds3 = dScaled * static_cast<float>(sc3);
-
                 const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
                 const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
                 const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
-
-                uint16_t* hDst16 = reinterpret_cast<uint16_t*>(dstRow + (b << 8) + halfIdx * 128 + l0);
+                uint16_t* hDst16 = reinterpret_cast<uint16_t*>(dstRow + (blkIdx << 8) + halfIdx * 128 + l0);
                 hDst16[0] = ggmlFloat2ToE4m3x2(
                     ds0 * static_cast<float>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32),
                     ds0 * static_cast<float>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32));
@@ -2079,6 +2112,34 @@ SD_KERNEL static void ggmlQ6KDequantToFp8PerRowKernel(
                 hDst16[48] = ggmlFloat2ToE4m3x2(
                     ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
                     ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
+            };
+            LongType b = warp;
+            for (; b + numWarps < numBlocks; b += numWarps * 2) {
+                const LongType b1 = b + numWarps;
+                const uint8_t* blk0 = wRow + b * 210;
+                const uint8_t* blk1 = wRow + b1 * 210;
+                const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
+                const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
+                const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
+                const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
+                const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
+                const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
+                float d0, d1;
+                int sc0_0, sc0_1, sc0_2, sc0_3, sc1_0, sc1_1, sc1_2, sc1_3;
+                qmmLoadQ6KBlockMetaHalf<float>(blk0, lane, halfIdx, isHalf, d0, sc0_0, sc0_1, sc0_2, sc0_3);
+                qmmLoadQ6KBlockMetaHalf<float>(blk1, lane, halfIdx, isHalf, d1, sc1_0, sc1_1, sc1_2, sc1_3);
+                emitQ6BlockFp8(b,  d0, sc0_0, sc0_1, sc0_2, sc0_3, ql0_0, ql1_0, qh_0);
+                emitQ6BlockFp8(b1, d1, sc1_0, sc1_1, sc1_2, sc1_3, ql0_1, ql1_1, qh_1);
+            }
+            for (; b < numBlocks; b += numWarps) {
+                const uint8_t* blk = wRow + b * 210;
+                const uint16_t ql0p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
+                const uint16_t ql1p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
+                const uint16_t qhp  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
+                float d;
+                int sc0, sc1, sc2, sc3;
+                qmmLoadQ6KBlockMetaHalf<float>(blk, lane, halfIdx, isHalf, d, sc0, sc1, sc2, sc3);
+                emitQ6BlockFp8(b, d, sc0, sc1, sc2, sc3, ql0p, ql1p, qhp);
             }
         } else {
             for (LongType b = warp; b < numBlocks; b += numWarps) {
@@ -2251,7 +2312,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel
 // zOut[r, colStart + c] = OutT(fp32Strip[r, c] * xRowScale[r] * wColScale[colStart + c]).
 // Supports in-place execution when fp32Strip == zOut (OutT == float, colStart == 0, stripCols == outLd).
 template <typename OutT>
-SD_KERNEL static void ggmlApplyOuterScaleKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlApplyOuterScaleKernel(
     const float* __restrict__ fp32Strip,
     const float* __restrict__ xRowScale,
     const float* __restrict__ wColScale,
@@ -2264,10 +2325,20 @@ SD_KERNEL static void ggmlApplyOuterScaleKernel(
     const LongType vec4PerRow = stripCols >> 2;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
     const auto* inVec = reinterpret_cast<const float4*>(fp32Strip);
+    const bool useU32Div = (totalVec4 <= 0x7FFFFFFFLL) && (vec4PerRow <= 0x7FFFFFFFLL);
+    const uint32_t vpr32 = static_cast<uint32_t>(vec4PerRow);
     for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
          idx < totalVec4; idx += stride) {
-        const LongType r = idx / vec4PerRow;
-        const LongType c4 = (idx % vec4PerRow) << 2;
+        LongType r, c4;
+        if (useU32Div) {
+            const uint32_t u = static_cast<uint32_t>(idx);
+            const uint32_t ru = u / vpr32;
+            r = static_cast<LongType>(ru);
+            c4 = static_cast<LongType>(u - ru * vpr32) << 2;
+        } else {
+            r = idx / vec4PerRow;
+            c4 = (idx - r * vec4PerRow) << 2;
+        }
         const float xs = __ldg(xRowScale + r);
         const float4 v = inVec[idx];
         const float4 ws = __ldg(reinterpret_cast<const float4*>(wColScale + colStart + c4));

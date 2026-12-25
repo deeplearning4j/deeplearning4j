@@ -534,12 +534,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeDenseVec8Kernel(
   }
   const auto quantizer = ModelOptQuantizer<Q, AccT>::of(scale);
   const auto* srcVec = reinterpret_cast<const uint4*>(x);
-  auto* dstVec = reinterpret_cast<uint2*>(quantized);
-  const LongType vecCount = length >> 3;
-  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vecCount;
-       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
-    const uint4 raw = __ldg(srcVec + i);
-    AccT vals[8];
+  auto decodeVec8 = [](const uint4 raw, AccT (&vals)[8]) {
 #if defined(HAS_FLOAT16)
     if constexpr (std::is_same<X, float16>::value) {
       const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
@@ -564,6 +559,38 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeDenseVec8Kernel(
       vals[7] = static_cast<AccT>(__uint_as_float(raw.w & 0xFFFF0000u));
     }
 #endif
+  };
+
+  if ((length & 15) == 0 && (reinterpret_cast<uintptr_t>(quantized) & 15u) == 0u) {
+    auto* dstVec16 = reinterpret_cast<uint4*>(quantized);
+    const LongType vec16Count = length >> 4;
+    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vec16Count;
+         i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+      const uint4 raw0 = __ldg(srcVec + i * 2);
+      const uint4 raw1 = __ldg(srcVec + i * 2 + 1);
+      AccT vals0[8];
+      AccT vals1[8];
+      decodeVec8(raw0, vals0);
+      decodeVec8(raw1, vals1);
+      Q codes0[8];
+      Q codes1[8];
+      quantizer.template quantize<8>(vals0, codes0);
+      quantizer.template quantize<8>(vals1, codes1);
+      uint2 p0, p1;
+      memcpy(&p0, codes0, sizeof(uint2));
+      memcpy(&p1, codes1, sizeof(uint2));
+      dstVec16[i] = make_uint4(p0.x, p0.y, p1.x, p1.y);
+    }
+    return;
+  }
+
+  auto* dstVec = reinterpret_cast<uint2*>(quantized);
+  const LongType vecCount = length >> 3;
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vecCount;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const uint4 raw = __ldg(srcVec + i);
+    AccT vals[8];
+    decodeVec8(raw, vals);
     Q codes[8];
     quantizer.template quantize<8>(vals, codes);
     uint2 packed;
