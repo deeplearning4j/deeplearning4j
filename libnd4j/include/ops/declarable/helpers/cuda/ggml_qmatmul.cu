@@ -947,6 +947,75 @@ SD_DEVICE SD_INLINE void qmmLoadAct2(const ActT* __restrict__ ptr, AccT& a0, Acc
     }
 }
 
+template <typename ActT, typename AccT>
+SD_DEVICE SD_INLINE void qmmLoadAct4(const ActT* __restrict__ ptr,
+                                     AccT& a0, AccT& a1, AccT& a2, AccT& a3) {
+    if constexpr (std::is_same<ActT, float16>::value) {
+        const uint2 bits = __ldg(reinterpret_cast<const uint2*>(ptr));
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&bits.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&bits.y));
+        a0 = static_cast<AccT>(f0.x);
+        a1 = static_cast<AccT>(f0.y);
+        a2 = static_cast<AccT>(f1.x);
+        a3 = static_cast<AccT>(f1.y);
+    } else if constexpr (std::is_same<ActT, bfloat16>::value) {
+        const uint2 bits = __ldg(reinterpret_cast<const uint2*>(ptr));
+        a0 = static_cast<AccT>(__uint_as_float((bits.x & 0xFFFFu) << 16));
+        a1 = static_cast<AccT>(__uint_as_float(bits.x & 0xFFFF0000u));
+        a2 = static_cast<AccT>(__uint_as_float((bits.y & 0xFFFFu) << 16));
+        a3 = static_cast<AccT>(__uint_as_float(bits.y & 0xFFFF0000u));
+    } else if constexpr (std::is_same<ActT, float>::value) {
+        const float4 f = __ldg(reinterpret_cast<const float4*>(ptr));
+        a0 = static_cast<AccT>(f.x);
+        a1 = static_cast<AccT>(f.y);
+        a2 = static_cast<AccT>(f.z);
+        a3 = static_cast<AccT>(f.w);
+    } else {
+        a0 = static_cast<AccT>(ptr[0]);
+        a1 = static_cast<AccT>(ptr[1]);
+        a2 = static_cast<AccT>(ptr[2]);
+        a3 = static_cast<AccT>(ptr[3]);
+    }
+}
+
+template <bool Aligned4>
+SD_DEVICE SD_INLINE uint32_t qmmLoadU32FromU16Aligned(const uint8_t* __restrict__ ptr) {
+    if constexpr (Aligned4) {
+        return __ldg(reinterpret_cast<const uint32_t*>(ptr));
+    } else {
+        const uint16_t* p16 = reinterpret_cast<const uint16_t*>(ptr);
+        const uint32_t lo = static_cast<uint32_t>(__ldg(p16));
+        const uint32_t hi = static_cast<uint32_t>(__ldg(p16 + 1));
+        return lo | (hi << 16);
+    }
+}
+
+// Quarter-pair Q6_K metadata loader: lanes 0..8 load scales[16]+d[2] as uint16_t, then each lane
+// shuffles only d and the 2 scales for its (halfIdx, qPair) quarter pair (3 shuffles vs 5/9).
+template <typename AccT>
+SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaQPair(
+    const uint8_t* __restrict__ block,
+    int laneId,
+    int halfIdx,
+    int qPair,
+    int is,
+    AccT& dsLo,
+    AccT& dsHi)
+{
+    const uint16_t* tail16 = reinterpret_cast<const uint16_t*>(block + 192);
+    const unsigned int raw = (laneId < 9) ? static_cast<unsigned int>(__ldg(tail16 + laneId)) : 0u;
+    const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
+    const AccT d = static_cast<AccT>(__half2float(__ushort_as_half(static_cast<unsigned short>(dBits))));
+    const int scWordIdx = halfIdx * 4 + qPair;
+    const unsigned int scLoPair = __shfl_sync(0xFFFFFFFFu, raw, scWordIdx);
+    const unsigned int scHiPair = __shfl_sync(0xFFFFFFFFu, raw, scWordIdx + 2);
+    const int shift = is * 8;
+    const int scLo = static_cast<int>(static_cast<int8_t>((scLoPair >> shift) & 0xFFu));
+    const int scHi = static_cast<int>(static_cast<int8_t>((scHiPair >> shift) & 0xFFu));
+    dsLo = d * static_cast<AccT>(scLo);
+    dsHi = d * static_cast<AccT>(scHi);
+}
+
 // Half-lane Q6_K metadata loader: lanes 0..8 load scales[16]+d[2] as uint16_t, then each lane
 // shuffles only d and the 4 scales for its own 128-element half (5 shuffles vs 9).
 template <typename AccT>
@@ -971,7 +1040,7 @@ SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaHalf(
 }
 
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMulQ6KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -990,101 +1059,106 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
     const int is = laneId >> 4;  // 0 for lanes 0..15, 1 for lanes 16..31 (used by multi-row path)
     const uint8_t* wRow = wBytes + n * numBlocks * 210;
     const bool aligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0);
-    const bool alignedActVec = ((reinterpret_cast<uintptr_t>(act) & (sizeof(ActT) * 2 - 1)) == 0);
+    const bool alignedActVec4 = ((reinterpret_cast<uintptr_t>(act) & (sizeof(ActT) * 4 - 1)) == 0);
 
-    // M == 1 vectorized decode fast path: each lane handles 2 contiguous elements per quarter
-    // in one 128-element half (halfIdx=laneId>>4, isHalf=(laneId>>3)&1, l0=(laneId&15)*2):
-    //   - 3 x uint16_t __ldg weight loads per block (2x fewer loads, 64B coalesced sectors)
-    //   - 4 x packed-pair activation loads (__half22float2 / float2, 2x fewer loads)
-    //   - 5 __shfl_syncs (vs 9) and 4 scale multiplies (vs 8), 2x K-block unrolled (420B in flight).
+    // M == 1 vectorized decode fast path: 4-element quarter-pair warp mapping:
+    //   halfIdx = laneId>>4 (0..1), qPair = (laneId>>3)&1 (q0/q2 vs q1/q3), chunk = laneId&7 (l0 = chunk*4).
+    //   - 128B coalesced ql load (1 x uint32_t on 4B-aligned even blocks), 16-lane shared qh load + 1 shuffle
+    //   - 2 x 4-element activation loads (uint2 / float4) instead of 4 x 2-element loads
+    //   - 3 __shfl_syncs (vs 5/9) and 2 live scales (dsLo, dsHi) per block
+    //   - 2-block prefetch keeps registers <= 64 (8 CTAs/SM = 32 warps/SM, +33% occupancy, 0 spills).
     if constexpr (BM == 1) {
-        if (M == 1 && blockIdx.y == 0 && aligned2 && alignedActVec) {
-            const int halfIdx = laneId >> 4;       // 0..1
-            const int isHalf  = (laneId >> 3) & 1; // 0 for l0 in 0..14, 1 for l0 in 16..30
-            const int l0      = (laneId & 15) * 2; // 0, 2, ..., 30 (even)
-            const int ql0Off  = halfIdx * 64 + l0;
-            const int ql1Off  = ql0Off + 32;
-            const int qhOff   = 128 + halfIdx * 32 + l0;
-            const int actHalfOff = halfIdx * 128 + l0;
+        if (M == 1 && blockIdx.y == 0 && aligned2 && alignedActVec4) {
+            const int halfIdx   = laneId >> 4;        // 0..1
+            const int qPair     = (laneId >> 3) & 1;  // 0 -> q0/q2, 1 -> q1/q3
+            const int chunk     = laneId & 7;         // 0..7
+            const int isQPair   = chunk >> 2;         // 0 for l0 in 0..12, 1 for l0 in 16..28
+            const int l0        = chunk * 4;          // 0, 4, ..., 28
+            const int qlOff     = halfIdx * 64 + qPair * 32 + l0;
+            const int qhOff     = 128 + halfIdx * 32 + l0;
+            const int actOff    = halfIdx * 128 + qPair * 32 + l0;
+            const int qhShiftLo = qPair * 2;
+            const int qhShiftHi = qhShiftLo + 4;
+            const int qhSrcLane = laneId & ~8;
 
-            auto accumQ6Block = [&](AccT d, int sc0, int sc1, int sc2, int sc3,
-                                    uint16_t ql0p, uint16_t ql1p, uint16_t qhp,
+            auto accumQ6Block = [&](AccT dsLo, AccT dsHi, uint32_t ql4, uint32_t qh4,
                                     long long kBase, AccT& acc) {
-                const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
-                const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
-                const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
-                const AccT ds0 = d * static_cast<AccT>(sc0);
-                const AccT ds1 = d * static_cast<AccT>(sc1);
-                const AccT ds2 = d * static_cast<AccT>(sc2);
-                const AccT ds3 = d * static_cast<AccT>(sc3);
-                const long long aBase = kBase + actHalfOff;
-                AccT x0, x1;
-                qmmLoadAct2<ActT, AccT>(act + aBase, x0, x1);
-                acc += ds0 * (
-                    static_cast<AccT>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32) * x0 +
-                    static_cast<AccT>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32) * x1);
-                qmmLoadAct2<ActT, AccT>(act + aBase + 32, x0, x1);
-                acc += ds1 * (
-                    static_cast<AccT>((static_cast<int>(ql1a & 0xFu) | (static_cast<int>((qha >> 2) & 3u) << 4)) - 32) * x0 +
-                    static_cast<AccT>((static_cast<int>(ql1b & 0xFu) | (static_cast<int>((qhb >> 2) & 3u) << 4)) - 32) * x1);
-                qmmLoadAct2<ActT, AccT>(act + aBase + 64, x0, x1);
-                acc += ds2 * (
-                    static_cast<AccT>((static_cast<int>(ql0a >> 4) | (static_cast<int>((qha >> 4) & 3u) << 4)) - 32) * x0 +
-                    static_cast<AccT>((static_cast<int>(ql0b >> 4) | (static_cast<int>((qhb >> 4) & 3u) << 4)) - 32) * x1);
-                qmmLoadAct2<ActT, AccT>(act + aBase + 96, x0, x1);
-                acc += ds3 * (
-                    static_cast<AccT>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32) * x0 +
-                    static_cast<AccT>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32) * x1);
+                const long long aBase = kBase + actOff;
+                AccT x0, x1, x2, x3;
+                qmmLoadAct4<ActT, AccT>(act + aBase, x0, x1, x2, x3);
+                const uint32_t qlB0 = ql4 & 0xFFu;
+                const uint32_t qlB1 = (ql4 >> 8) & 0xFFu;
+                const uint32_t qlB2 = (ql4 >> 16) & 0xFFu;
+                const uint32_t qlB3 = ql4 >> 24;
+                const uint32_t qhB0 = qh4 & 0xFFu;
+                const uint32_t qhB1 = (qh4 >> 8) & 0xFFu;
+                const uint32_t qhB2 = (qh4 >> 16) & 0xFFu;
+                const uint32_t qhB3 = qh4 >> 24;
+                AccT sumLo =
+                    static_cast<AccT>((static_cast<int>(qlB0 & 0xFu) | (static_cast<int>((qhB0 >> qhShiftLo) & 3u) << 4)) - 32) * x0 +
+                    static_cast<AccT>((static_cast<int>(qlB1 & 0xFu) | (static_cast<int>((qhB1 >> qhShiftLo) & 3u) << 4)) - 32) * x1 +
+                    static_cast<AccT>((static_cast<int>(qlB2 & 0xFu) | (static_cast<int>((qhB2 >> qhShiftLo) & 3u) << 4)) - 32) * x2 +
+                    static_cast<AccT>((static_cast<int>(qlB3 & 0xFu) | (static_cast<int>((qhB3 >> qhShiftLo) & 3u) << 4)) - 32) * x3;
+                acc += dsLo * sumLo;
+
+                qmmLoadAct4<ActT, AccT>(act + aBase + 64, x0, x1, x2, x3);
+                AccT sumHi =
+                    static_cast<AccT>((static_cast<int>(qlB0 >> 4) | (static_cast<int>((qhB0 >> qhShiftHi) & 3u) << 4)) - 32) * x0 +
+                    static_cast<AccT>((static_cast<int>(qlB1 >> 4) | (static_cast<int>((qhB1 >> qhShiftHi) & 3u) << 4)) - 32) * x1 +
+                    static_cast<AccT>((static_cast<int>(qlB2 >> 4) | (static_cast<int>((qhB2 >> qhShiftHi) & 3u) << 4)) - 32) * x2 +
+                    static_cast<AccT>((static_cast<int>(qlB3 >> 4) | (static_cast<int>((qhB3 >> qhShiftHi) & 3u) << 4)) - 32) * x3;
+                acc += dsHi * sumHi;
             };
 
+            const bool rowAligned4 = ((reinterpret_cast<uintptr_t>(wRow) & 3u) == 0u);
             AccT acc0 = static_cast<AccT>(0);
             AccT acc1 = static_cast<AccT>(0);
-            AccT acc2 = static_cast<AccT>(0);
-            AccT acc3 = static_cast<AccT>(0);
             long long b = 0;
-            for (; b + 3 < numBlocks; b += 4) {
-                const uint8_t* blk0 = wRow + b * 210;
-                const uint8_t* blk1 = blk0 + 210;
-                const uint8_t* blk2 = blk0 + 420;
-                const uint8_t* blk3 = blk0 + 630;
-                const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
-                const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
-                const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
-                const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
-                const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
-                const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
-                const uint16_t ql0_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql0Off));
-                const uint16_t ql1_2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + ql1Off));
-                const uint16_t qh_2  = __ldg(reinterpret_cast<const uint16_t*>(blk2 + qhOff));
-                const uint16_t ql0_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql0Off));
-                const uint16_t ql1_3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + ql1Off));
-                const uint16_t qh_3  = __ldg(reinterpret_cast<const uint16_t*>(blk3 + qhOff));
-
-                AccT d0, d1, d2, d3;
-                int s0_0, s0_1, s0_2, s0_3, s1_0, s1_1, s1_2, s1_3;
-                int s2_0, s2_1, s2_2, s2_3, s3_0, s3_1, s3_2, s3_3;
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk0, laneId, halfIdx, isHalf, d0, s0_0, s0_1, s0_2, s0_3);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk1, laneId, halfIdx, isHalf, d1, s1_0, s1_1, s1_2, s1_3);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk2, laneId, halfIdx, isHalf, d2, s2_0, s2_1, s2_2, s2_3);
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk3, laneId, halfIdx, isHalf, d3, s3_0, s3_1, s3_2, s3_3);
-
-                const long long kBase = b * 256;
-                accumQ6Block(d0, s0_0, s0_1, s0_2, s0_3, ql0_0, ql1_0, qh_0, kBase, acc0);
-                accumQ6Block(d1, s1_0, s1_1, s1_2, s1_3, ql0_1, ql1_1, qh_1, kBase + 256, acc1);
-                accumQ6Block(d2, s2_0, s2_1, s2_2, s2_3, ql0_2, ql1_2, qh_2, kBase + 512, acc2);
-                accumQ6Block(d3, s3_0, s3_1, s3_2, s3_3, ql0_3, ql1_3, qh_3, kBase + 768, acc3);
+            if (rowAligned4) {
+                for (; b + 1 < numBlocks; b += 2) {
+                    const uint8_t* blk0 = wRow + b * 210;
+                    const uint8_t* blk1 = blk0 + 210;
+                    const uint32_t ql0 = qmmLoadU32FromU16Aligned<true>(blk0 + qlOff);
+                    uint32_t qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<true>(blk0 + qhOff) : 0u;
+                    const uint32_t ql1 = qmmLoadU32FromU16Aligned<false>(blk1 + qlOff);
+                    uint32_t qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk1 + qhOff) : 0u;
+                    qh0 = __shfl_sync(0xFFFFFFFFu, qh0, qhSrcLane);
+                    qh1 = __shfl_sync(0xFFFFFFFFu, qh1, qhSrcLane);
+                    AccT dsLo0, dsHi0, dsLo1, dsHi1;
+                    qmmLoadQ6KBlockMetaQPair<AccT>(blk0, laneId, halfIdx, qPair, isQPair, dsLo0, dsHi0);
+                    qmmLoadQ6KBlockMetaQPair<AccT>(blk1, laneId, halfIdx, qPair, isQPair, dsLo1, dsHi1);
+                    const long long kBase = b * 256;
+                    accumQ6Block(dsLo0, dsHi0, ql0, qh0, kBase, acc0);
+                    accumQ6Block(dsLo1, dsHi1, ql1, qh1, kBase + 256, acc1);
+                }
+            } else {
+                for (; b + 1 < numBlocks; b += 2) {
+                    const uint8_t* blk0 = wRow + b * 210;
+                    const uint8_t* blk1 = blk0 + 210;
+                    const uint32_t ql0 = qmmLoadU32FromU16Aligned<false>(blk0 + qlOff);
+                    uint32_t qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk0 + qhOff) : 0u;
+                    const uint32_t ql1 = qmmLoadU32FromU16Aligned<true>(blk1 + qlOff);
+                    uint32_t qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<true>(blk1 + qhOff) : 0u;
+                    qh0 = __shfl_sync(0xFFFFFFFFu, qh0, qhSrcLane);
+                    qh1 = __shfl_sync(0xFFFFFFFFu, qh1, qhSrcLane);
+                    AccT dsLo0, dsHi0, dsLo1, dsHi1;
+                    qmmLoadQ6KBlockMetaQPair<AccT>(blk0, laneId, halfIdx, qPair, isQPair, dsLo0, dsHi0);
+                    qmmLoadQ6KBlockMetaQPair<AccT>(blk1, laneId, halfIdx, qPair, isQPair, dsLo1, dsHi1);
+                    const long long kBase = b * 256;
+                    accumQ6Block(dsLo0, dsHi0, ql0, qh0, kBase, acc0);
+                    accumQ6Block(dsLo1, dsHi1, ql1, qh1, kBase + 256, acc1);
+                }
             }
             for (; b < numBlocks; ++b) {
                 const uint8_t* blk = wRow + b * 210;
-                const uint16_t ql0 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
-                const uint16_t ql1 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
-                const uint16_t qh  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
-                AccT d;
-                int s0, s1, s2, s3;
-                qmmLoadQ6KBlockMetaHalf<AccT>(blk, laneId, halfIdx, isHalf, d, s0, s1, s2, s3);
-                accumQ6Block(d, s0, s1, s2, s3, ql0, ql1, qh, b * 256, acc0);
+                const uint32_t ql = qmmLoadU32FromU16Aligned<false>(blk + qlOff);
+                uint32_t qh = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk + qhOff) : 0u;
+                qh = __shfl_sync(0xFFFFFFFFu, qh, qhSrcLane);
+                AccT dsLo, dsHi;
+                qmmLoadQ6KBlockMetaQPair<AccT>(blk, laneId, halfIdx, qPair, isQPair, dsLo, dsHi);
+                accumQ6Block(dsLo, dsHi, ql, qh, b * 256, acc0);
             }
-            const AccT sum = sd::device::warpReduceSum<AccT>((acc0 + acc1) + (acc2 + acc3));
+            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
             if (laneId == 0) {
                 out[n] = static_cast<OutT>(sum);
             }
@@ -2081,66 +2155,92 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToFp8PerRowKernel(
 
         const float invScale = sInvScale;
         uint8_t* dstRow = wFp8Out + n * K;
-        const bool vecAligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0u) &&
-                                 ((reinterpret_cast<uintptr_t>(wFp8Out) & 1u) == 0u);
-        if (vecAligned2) {
-            const int halfIdx = lane >> 4;
-            const int isHalf  = (lane >> 3) & 1;
-            const int l0      = (lane & 15) * 2;
-            const int ql0Off  = halfIdx * 64 + l0;
-            const int ql1Off  = ql0Off + 32;
-            const int qhOff   = 128 + halfIdx * 32 + l0;
-            auto emitQ6BlockFp8 = [&](LongType blkIdx, float d, int sc0, int sc1, int sc2, int sc3,
-                                      uint16_t ql0p, uint16_t ql1p, uint16_t qhp) {
-                const float dScaled = d * invScale;
-                const float ds0 = dScaled * static_cast<float>(sc0);
-                const float ds1 = dScaled * static_cast<float>(sc1);
-                const float ds2 = dScaled * static_cast<float>(sc2);
-                const float ds3 = dScaled * static_cast<float>(sc3);
-                const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
-                const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
-                const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
-                uint16_t* hDst16 = reinterpret_cast<uint16_t*>(dstRow + (blkIdx << 8) + halfIdx * 128 + l0);
-                hDst16[0] = ggmlFloat2ToE4m3x2(
-                    ds0 * static_cast<float>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32),
-                    ds0 * static_cast<float>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32));
-                hDst16[16] = ggmlFloat2ToE4m3x2(
-                    ds1 * static_cast<float>((static_cast<int>(ql1a & 0xFu) | (static_cast<int>((qha >> 2) & 3u) << 4)) - 32),
-                    ds1 * static_cast<float>((static_cast<int>(ql1b & 0xFu) | (static_cast<int>((qhb >> 2) & 3u) << 4)) - 32));
-                hDst16[32] = ggmlFloat2ToE4m3x2(
-                    ds2 * static_cast<float>((static_cast<int>(ql0a >> 4) | (static_cast<int>((qha >> 4) & 3u) << 4)) - 32),
-                    ds2 * static_cast<float>((static_cast<int>(ql0b >> 4) | (static_cast<int>((qhb >> 4) & 3u) << 4)) - 32));
-                hDst16[48] = ggmlFloat2ToE4m3x2(
-                    ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
-                    ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
+        const bool vecAligned4 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0u) &&
+                                 ((reinterpret_cast<uintptr_t>(wFp8Out) & 3u) == 0u);
+        if (vecAligned4) {
+            const int halfIdx   = lane >> 4;
+            const int qPair     = (lane >> 3) & 1;
+            const int chunk     = lane & 7;
+            const int isQPair   = chunk >> 2;
+            const int l0        = chunk * 4;
+            const int qlOff     = halfIdx * 64 + qPair * 32 + l0;
+            const int qhOff     = 128 + halfIdx * 32 + l0;
+            const int dstOff    = halfIdx * 128 + qPair * 32 + l0;
+            const int qhShiftLo = qPair * 2;
+            const int qhShiftHi = qhShiftLo + 4;
+            const int qhSrcLane = lane & ~8;
+
+            auto emitQ6BlockFp8 = [&](LongType blkIdx, float dsLo, float dsHi, uint32_t ql4, uint32_t qh4) {
+                const float sLo = dsLo * invScale;
+                const float sHi = dsHi * invScale;
+                const uint32_t qlB0 = ql4 & 0xFFu;
+                const uint32_t qlB1 = (ql4 >> 8) & 0xFFu;
+                const uint32_t qlB2 = (ql4 >> 16) & 0xFFu;
+                const uint32_t qlB3 = ql4 >> 24;
+                const uint32_t qhB0 = qh4 & 0xFFu;
+                const uint32_t qhB1 = (qh4 >> 8) & 0xFFu;
+                const uint32_t qhB2 = (qh4 >> 16) & 0xFFu;
+                const uint32_t qhB3 = qh4 >> 24;
+                uint8_t* baseDst = dstRow + (blkIdx << 8) + dstOff;
+                const uint16_t lo01 = ggmlFloat2ToE4m3x2(
+                    sLo * static_cast<float>((static_cast<int>(qlB0 & 0xFu) | (static_cast<int>((qhB0 >> qhShiftLo) & 3u) << 4)) - 32),
+                    sLo * static_cast<float>((static_cast<int>(qlB1 & 0xFu) | (static_cast<int>((qhB1 >> qhShiftLo) & 3u) << 4)) - 32));
+                const uint16_t lo23 = ggmlFloat2ToE4m3x2(
+                    sLo * static_cast<float>((static_cast<int>(qlB2 & 0xFu) | (static_cast<int>((qhB2 >> qhShiftLo) & 3u) << 4)) - 32),
+                    sLo * static_cast<float>((static_cast<int>(qlB3 & 0xFu) | (static_cast<int>((qhB3 >> qhShiftLo) & 3u) << 4)) - 32));
+                *reinterpret_cast<uint32_t*>(baseDst) =
+                    static_cast<uint32_t>(lo01) | (static_cast<uint32_t>(lo23) << 16);
+
+                const uint16_t hi01 = ggmlFloat2ToE4m3x2(
+                    sHi * static_cast<float>((static_cast<int>(qlB0 >> 4) | (static_cast<int>((qhB0 >> qhShiftHi) & 3u) << 4)) - 32),
+                    sHi * static_cast<float>((static_cast<int>(qlB1 >> 4) | (static_cast<int>((qhB1 >> qhShiftHi) & 3u) << 4)) - 32));
+                const uint16_t hi23 = ggmlFloat2ToE4m3x2(
+                    sHi * static_cast<float>((static_cast<int>(qlB2 >> 4) | (static_cast<int>((qhB2 >> qhShiftHi) & 3u) << 4)) - 32),
+                    sHi * static_cast<float>((static_cast<int>(qlB3 >> 4) | (static_cast<int>((qhB3 >> qhShiftHi) & 3u) << 4)) - 32));
+                *reinterpret_cast<uint32_t*>(baseDst + 64) =
+                    static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
             };
+
+            const bool blkEvenAligned4 = (((reinterpret_cast<uintptr_t>(wRow) & 3u) == 0u) && ((warp & 1) == 0)) ||
+                                         (((reinterpret_cast<uintptr_t>(wRow) & 3u) == 2u) && ((warp & 1) == 1));
             LongType b = warp;
             for (; b + numWarps < numBlocks; b += numWarps * 2) {
                 const LongType b1 = b + numWarps;
                 const uint8_t* blk0 = wRow + b * 210;
                 const uint8_t* blk1 = wRow + b1 * 210;
-                const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
-                const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
-                const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
-                const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
-                const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
-                const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
-                float d0, d1;
-                int sc0_0, sc0_1, sc0_2, sc0_3, sc1_0, sc1_1, sc1_2, sc1_3;
-                qmmLoadQ6KBlockMetaHalf<float>(blk0, lane, halfIdx, isHalf, d0, sc0_0, sc0_1, sc0_2, sc0_3);
-                qmmLoadQ6KBlockMetaHalf<float>(blk1, lane, halfIdx, isHalf, d1, sc1_0, sc1_1, sc1_2, sc1_3);
-                emitQ6BlockFp8(b,  d0, sc0_0, sc0_1, sc0_2, sc0_3, ql0_0, ql1_0, qh_0);
-                emitQ6BlockFp8(b1, d1, sc1_0, sc1_1, sc1_2, sc1_3, ql0_1, ql1_1, qh_1);
+                uint32_t ql0, qh0, ql1, qh1;
+                if (blkEvenAligned4) {
+                    ql0 = qmmLoadU32FromU16Aligned<true>(blk0 + qlOff);
+                    qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<true>(blk0 + qhOff) : 0u;
+                    ql1 = qmmLoadU32FromU16Aligned<true>(blk1 + qlOff);
+                    qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<true>(blk1 + qhOff) : 0u;
+                } else {
+                    ql0 = qmmLoadU32FromU16Aligned<false>(blk0 + qlOff);
+                    qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk0 + qhOff) : 0u;
+                    ql1 = qmmLoadU32FromU16Aligned<false>(blk1 + qlOff);
+                    qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk1 + qhOff) : 0u;
+                }
+                qh0 = __shfl_sync(0xFFFFFFFFu, qh0, qhSrcLane);
+                qh1 = __shfl_sync(0xFFFFFFFFu, qh1, qhSrcLane);
+                float dsLo0, dsHi0, dsLo1, dsHi1;
+                qmmLoadQ6KBlockMetaQPair<float>(blk0, lane, halfIdx, qPair, isQPair, dsLo0, dsHi0);
+                qmmLoadQ6KBlockMetaQPair<float>(blk1, lane, halfIdx, qPair, isQPair, dsLo1, dsHi1);
+                emitQ6BlockFp8(b,  dsLo0, dsHi0, ql0, qh0);
+                emitQ6BlockFp8(b1, dsLo1, dsHi1, ql1, qh1);
             }
             for (; b < numBlocks; b += numWarps) {
                 const uint8_t* blk = wRow + b * 210;
-                const uint16_t ql0p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
-                const uint16_t ql1p = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
-                const uint16_t qhp  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
-                float d;
-                int sc0, sc1, sc2, sc3;
-                qmmLoadQ6KBlockMetaHalf<float>(blk, lane, halfIdx, isHalf, d, sc0, sc1, sc2, sc3);
-                emitQ6BlockFp8(b, d, sc0, sc1, sc2, sc3, ql0p, ql1p, qhp);
+                const uint32_t ql = blkEvenAligned4
+                    ? qmmLoadU32FromU16Aligned<true>(blk + qlOff)
+                    : qmmLoadU32FromU16Aligned<false>(blk + qlOff);
+                uint32_t qh = (qPair == 0)
+                    ? (blkEvenAligned4 ? qmmLoadU32FromU16Aligned<true>(blk + qhOff)
+                                       : qmmLoadU32FromU16Aligned<false>(blk + qhOff))
+                    : 0u;
+                qh = __shfl_sync(0xFFFFFFFFu, qh, qhSrcLane);
+                float dsLo, dsHi;
+                qmmLoadQ6KBlockMetaQPair<float>(blk, lane, halfIdx, qPair, isQPair, dsLo, dsHi);
+                emitQ6BlockFp8(b, dsLo, dsHi, ql, qh);
             }
         } else {
             for (LongType b = warp; b < numBlocks; b += numWarps) {
