@@ -3271,17 +3271,17 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
             ds1 * static_cast<float>(q4 >> 28) - dm1);
         const uint32_t hiWord = static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
 
-        // Reorder across the warp via register shuffles so all 32 lanes emit two 100% contiguous
-        // 128-byte full-cache-line STG.32 stores (eliminating 8 partial-sector scatters per block).
-        const int src0 = ((lane >> 4) << 3) | (lane & 7);
-        const uint32_t lo0 = __shfl_sync(0xFFFFFFFFu, loWord, src0);
-        const uint32_t hi0 = __shfl_sync(0xFFFFFFFFu, hiWord, src0);
-        const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, loWord, src0 + 16);
-        const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, hiWord, src0 + 16);
-        const bool pickHi = ((lane >> 3) & 1) != 0;
-        uint32_t* dst32 = reinterpret_cast<uint32_t*>(wFp8Out + (blkIdx << 8));
-        dst32[lane]      = pickHi ? hi0 : lo0;
-        dst32[32 + lane] = pickHi ? hi1 : lo1;
+        // Reorder across the warp via register shuffles so all 32 lanes emit ONE contiguous
+        // 256-byte STG.64 (uint2) store per block (halves store transactions vs two STG.32).
+        const int sb = lane >> 2;
+        const int src0 = ((sb >> 1) << 3) | ((lane & 3) << 1);
+        const bool pickHi = (sb & 1) != 0;
+        const uint32_t l0 = __shfl_sync(0xFFFFFFFFu, loWord, src0);
+        const uint32_t h0 = __shfl_sync(0xFFFFFFFFu, hiWord, src0);
+        const uint32_t l1 = __shfl_sync(0xFFFFFFFFu, loWord, src0 + 1);
+        const uint32_t h1 = __shfl_sync(0xFFFFFFFFu, hiWord, src0 + 1);
+        reinterpret_cast<uint2*>(wFp8Out + (blkIdx << 8))[lane] =
+            make_uint2(pickHi ? h0 : l0, pickHi ? h1 : l1);
     };
 
     for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
@@ -3291,24 +3291,31 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
         const bool fullTile = (rowBase + 128 <= N);
 
         if (fullTile && aligned16) {
+            // Software-pipelined 16-block loop: keep the next block's 144B LDG in flight while
+            // converting & emitting STG.64 for the current block (hides LPDDR5X read latency).
+            LongType curBlkIdx = (rowBase + warp) * numBlocks + static_cast<LongType>(b);
+            const uint8_t* curBlk = wBytes + curBlkIdx * 144;
+            uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(curBlk));
+            uint32_t curQ4 = __ldg(reinterpret_cast<const uint32_t*>(curBlk + qsOff));
+            const LongType stride8 = numBlocks << 3;
+            const LongType stride8Bytes = stride8 * 144;
 #pragma unroll 1
-            for (int step = 0; step < 8; ++step) {
-                const int r0 = warp + (step << 4);
-                const int r1 = r0 + 8;
-                const LongType blkIdx0 = (rowBase + r0) * numBlocks + static_cast<LongType>(b);
-                const LongType blkIdx1 = blkIdx0 + (numBlocks << 3);
-                const uint8_t* blk0 = wBytes + blkIdx0 * 144;
-                const uint8_t* blk1 = wBytes + blkIdx1 * 144;
-                const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
-                const uint32_t q4_0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
-                const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
-                const uint32_t q4_1 = __ldg(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
-
+            for (int step = 0; step < 16; ++step) {
+                const int r = warp + (step << 3);
+                uint4 nextHdr;
+                uint32_t nextQ4;
+                if (step + 1 < 16) {
+                    const uint8_t* nextBlk = curBlk + stride8Bytes;
+                    nextHdr = __ldg(reinterpret_cast<const uint4*>(nextBlk));
+                    nextQ4 = __ldg(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
+                }
                 float ds0, dm0, ds1, dm1;
-                qmmDecodeQ4KHeaderUint4<float>(hdr0, pairIdx, s0, ds0, dm0, ds1, dm1);
-                emitQ4Block(blkIdx0, r0, ds0, dm0, ds1, dm1, q4_0);
-                qmmDecodeQ4KHeaderUint4<float>(hdr1, pairIdx, s0, ds0, dm0, ds1, dm1);
-                emitQ4Block(blkIdx1, r1, ds0, dm0, ds1, dm1, q4_1);
+                qmmDecodeQ4KHeaderUint4<float>(curHdr, pairIdx, s0, ds0, dm0, ds1, dm1);
+                emitQ4Block(curBlkIdx, r, ds0, dm0, ds1, dm1, curQ4);
+                curBlkIdx += stride8;
+                curBlk += stride8Bytes;
+                curHdr = nextHdr;
+                curQ4 = nextQ4;
             }
         } else {
             for (int step = 0; step < 16; ++step) {
@@ -3468,14 +3475,56 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
         const bool fullTile = (rowBase + 128 <= N);
 
         if (fullTile && aligned2) {
+            // Software-pipelined 16-block loop: keep the next block's 14x LDG.128 burst in registers
+            // while converting & flushing STG.64 for the current block (overlaps DRAM fetch with ALU+STG).
+            const LongType stride8 = numBlocks << 3;
+            const LongType stride8Bytes = stride8 * 210;
+            LongType curBlkIdx = (rowBase + warp) * numBlocks + static_cast<LongType>(b);
+            const uint8_t* curBlk = wBytes + curBlkIdx * 210;
+            bool curFast = (curBlkIdx + 1 < totalWeightBlocks);
+            uint4 curVec = make_uint4(0u, 0u, 0u, 0u);
+            if (curFast && lane < 14) {
+                const uint4* base16 = reinterpret_cast<const uint4*>(
+                    reinterpret_cast<uintptr_t>(curBlk) & ~static_cast<uintptr_t>(15u));
+                curVec = __ldg(base16 + lane);
+            }
 #pragma unroll 1
-            for (int step = 0; step < 8; ++step) {
-                const int r0 = warp + (step << 4);
-                const int r1 = r0 + 8;
-                const LongType blkIdx0 = (rowBase + r0) * numBlocks + static_cast<LongType>(b);
-                const LongType blkIdx1 = blkIdx0 + (numBlocks << 3);
-                processQ6BlockStaged(blkIdx0, r0, wBytes + blkIdx0 * 210);
-                processQ6BlockStaged(blkIdx1, r1, wBytes + blkIdx1 * 210);
+            for (int step = 0; step < 16; ++step) {
+                const int r = warp + (step << 3);
+                unsigned int raw;
+                uint16_t ql0, ql1, qh;
+                if (curFast) {
+                    const int byteShift = static_cast<int>(reinterpret_cast<uintptr_t>(curBlk) & 15u);
+                    if (lane < 14) {
+                        reinterpret_cast<uint4*>(sWarpBuf[warp])[lane] = curVec;
+                    }
+                    __syncwarp();
+                    const uint8_t* sBlk = reinterpret_cast<const uint8_t*>(sWarpBuf[warp]) + byteShift;
+                    raw = (lane < 9) ? static_cast<unsigned int>(reinterpret_cast<const uint16_t*>(sBlk + 192)[lane]) : 0u;
+                    ql0 = *reinterpret_cast<const uint16_t*>(sBlk + ql0Off);
+                    ql1 = *reinterpret_cast<const uint16_t*>(sBlk + ql1Off);
+                    qh  = *reinterpret_cast<const uint16_t*>(sBlk + qhOff);
+                    __syncwarp();
+                } else {
+                    raw = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(curBlk + 192) + lane)) : 0u;
+                    ql0 = __ldg(reinterpret_cast<const uint16_t*>(curBlk + ql0Off));
+                    ql1 = __ldg(reinterpret_cast<const uint16_t*>(curBlk + ql1Off));
+                    qh  = __ldg(reinterpret_cast<const uint16_t*>(curBlk + qhOff));
+                }
+                const LongType nextBlkIdx = curBlkIdx + stride8;
+                const uint8_t* nextBlk = curBlk + stride8Bytes;
+                const bool nextFast = (step + 1 < 16) && (nextBlkIdx + 1 < totalWeightBlocks);
+                uint4 nextVec = make_uint4(0u, 0u, 0u, 0u);
+                if (nextFast && lane < 14) {
+                    const uint4* nextBase16 = reinterpret_cast<const uint4*>(
+                        reinterpret_cast<uintptr_t>(nextBlk) & ~static_cast<uintptr_t>(15u));
+                    nextVec = __ldg(nextBase16 + lane);
+                }
+                emitQ6BlockAligned(curBlkIdx, r, raw, ql0, ql1, qh);
+                curBlkIdx = nextBlkIdx;
+                curBlk = nextBlk;
+                curFast = nextFast;
+                curVec = nextVec;
             }
         } else {
             for (int step = 0; step < 16; ++step) {
