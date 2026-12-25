@@ -21,6 +21,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <list>
 #include <memory>
@@ -676,6 +677,136 @@ struct ModelOptPrefillScratch {
   size_t bytes;
 };
 
+// Zero-extra-VRAM sibling-projection quantized-activation reuse across consecutive ModelOpt
+// linear ops sharing the exact same input X on the same stream (e.g. gate_proj + up_proj
+// in NVFP4 and in_proj_qkv + in_proj_z / q+k+v in FP8).
+static bool modelOptActReuseEnabled() {
+  static const bool enabled = []() -> bool {
+    const char* env = std::getenv("ND4J_MODELOPT_ACT_REUSE");
+    if (env == nullptr || env[0] == '\0') return true;
+    return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' ||
+             (env[0] == 'o' && (env[1] == 'f' || env[1] == 'F')));
+  }();
+  return enabled;
+}
+
+struct ModelOptSlabActTag {
+  cudaStream_t stream = nullptr;
+  uint64_t contentGen = 0;
+  uint64_t writeTick = 0;
+  LongType offset = 0;
+  const void* xSpecialPtr = nullptr;
+  DataType xType = DataType::UNKNOWN;
+  LongType rows = 0;
+  LongType depth = 0;
+  int mode = 0;  // 1 = NVFP4 W4A4, 2 = FP8 per-tensor
+  // For mode == 2 (FP8 per-tensor): either exact host FP32 scale bits or content-version match.
+  bool scaleByBits = false;
+  uint32_t scaleBits = 0;
+  uint64_t scaleGen = 0;
+  uint64_t scaleTick = 0;
+  LongType scaleOffset = 0;
+  const void* scalePtr = nullptr;
+};
+
+static std::mutex& modelOptSlabActMutex() {
+  static std::mutex m;
+  return m;
+}
+
+static std::unordered_map<void*, ModelOptSlabActTag>& modelOptSlabActTags() {
+  static std::unordered_map<void*, ModelOptSlabActTag> tags;
+  return tags;
+}
+
+static void invalidateModelOptSlabActTag(void* slabPtr) {
+  if (slabPtr == nullptr) return;
+  std::lock_guard<std::mutex> lock(modelOptSlabActMutex());
+  modelOptSlabActTags().erase(slabPtr);
+}
+
+static bool buildModelOptSlabActTag(NDArray* x, NDArray* inputScale, cudaStream_t stream,
+                                    LongType rows, LongType depth, int mode, ModelOptSlabActTag& out) {
+  if (!modelOptActReuseEnabled() || x == nullptr) return false;
+  DataBuffer* buf = x->dataBuffer();
+  if (buf == nullptr || !buf->tracksContentWrites()) return false;
+  out = ModelOptSlabActTag{};
+  out.stream = stream;
+  out.contentGen = buf->contentGeneration();
+  out.writeTick = static_cast<uint64_t>(buf->lastWriteTick());
+  out.offset = x->offset();
+  out.xSpecialPtr = x->specialBuffer();
+  out.xType = x->dataType();
+  out.rows = rows;
+  out.depth = depth;
+  out.mode = mode;
+  if (mode == 2) {
+    if (inputScale == nullptr) return false;
+    if (inputScale->isActualOnHostSide() && inputScale->dataType() == DataType::FLOAT32 &&
+        inputScale->buffer() != nullptr) {
+      const float sv = static_cast<const float*>(inputScale->buffer())[inputScale->offset()];
+      uint32_t bits = 0u;
+      std::memcpy(&bits, &sv, sizeof(bits));
+      out.scaleByBits = true;
+      out.scaleBits = bits;
+    } else {
+      DataBuffer* sbuf = inputScale->dataBuffer();
+      if (sbuf == nullptr || !sbuf->tracksContentWrites()) return false;
+      out.scaleByBits = false;
+      out.scaleGen = sbuf->contentGeneration();
+      out.scaleTick = static_cast<uint64_t>(sbuf->lastWriteTick());
+      out.scaleOffset = inputScale->offset();
+      out.scalePtr = inputScale->specialBuffer();
+    }
+  }
+  return true;
+}
+
+static bool matchModelOptSlabActTag(void* slabPtr, const ModelOptSlabActTag& tag) {
+  std::lock_guard<std::mutex> lock(modelOptSlabActMutex());
+  auto& tags = modelOptSlabActTags();
+  auto it = tags.find(slabPtr);
+  if (it == tags.end()) return false;
+  const auto& cur = it->second;
+  if (cur.stream != tag.stream || cur.contentGen != tag.contentGen ||
+      cur.writeTick != tag.writeTick || cur.offset != tag.offset ||
+      cur.xSpecialPtr != tag.xSpecialPtr || cur.xType != tag.xType ||
+      cur.rows != tag.rows || cur.depth != tag.depth || cur.mode != tag.mode) {
+    return false;
+  }
+  if (tag.mode == 2) {
+    if (cur.scaleByBits && tag.scaleByBits) return cur.scaleBits == tag.scaleBits;
+    if (!cur.scaleByBits && !tag.scaleByBits) {
+      return cur.scaleGen == tag.scaleGen && cur.scaleTick == tag.scaleTick &&
+             cur.scaleOffset == tag.scaleOffset && cur.scalePtr == tag.scalePtr;
+    }
+    return false;
+  }
+  return true;
+}
+
+static void recordModelOptSlabActTag(void* slabPtr, const ModelOptSlabActTag& tag) {
+  std::lock_guard<std::mutex> lock(modelOptSlabActMutex());
+  modelOptSlabActTags()[slabPtr] = tag;
+}
+
+template <typename Format>
+SD_KERNEL static void modelOptValidateFp8ScalesKernel(const typename Format::Scale* __restrict__ inputScale,
+                                                      const typename Format::ScaleStorage* __restrict__ weightScale) {
+  modelOptScaleChecked(inputScale[0]);
+  Format::weightScale(weightScale, inputScale[0]);
+}
+
+SD_KERNEL static void modelOptNvfp4UpdateAlphaKernel(const uint32_t* __restrict__ amaxBits,
+                                                     const float* __restrict__ wGlobalScalePtr,
+                                                     float* __restrict__ alphaBetaOut) {
+  const float xAmax = __uint_as_float(*amaxBits);
+  const float xGlobalScale = (xAmax > 0.0f && isfinite(xAmax)) ? (xAmax / (448.0f * 6.0f)) : 1.0f;
+  const float wGlobalScale = modelOptScaleChecked(wGlobalScalePtr != nullptr ? *wGlobalScalePtr : 1.0f);
+  alphaBetaOut[0] = reproducible::multiply<float>(xGlobalScale, wGlobalScale);
+  alphaBetaOut[1] = 0.0f;
+}
+
 static ModelOptPrefillScratch acquireModelOptPrefillScratch(cudaStream_t stream, const cudaDeviceProp& prop,
                                                             bool capturing);
 
@@ -699,12 +830,14 @@ static bool modelOptLinearLt(LaunchContext* context, NDArray* x, NDArray* w, NDA
   const size_t quantBytes = static_cast<size_t>(rows) * static_cast<size_t>(depth) * sizeof(Operand);
   auto* stream = context->getCudaStream();
   Operand* quantized = nullptr;
+  void* slabPtr = nullptr;
   std::unique_ptr<PointersManager> fallbackManager;
   if (stream != nullptr) {
     const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
     // Preserve the trailing 256 bytes of the shared per-stream slab (stores the zeroed 16B beta scalar).
     if (slab.ptr != nullptr && slab.bytes > 256ULL && quantBytes <= slab.bytes - 256ULL) {
       quantized = static_cast<Operand*>(slab.ptr);
+      slabPtr = slab.ptr;
     }
   }
   if (quantized == nullptr) {
@@ -716,19 +849,38 @@ static bool modelOptLinearLt(LaunchContext* context, NDArray* x, NDArray* w, NDA
     fallbackManager.reset(new PointersManager(context, "modelOptLinearLt"));
     quantized = static_cast<Operand*>(fallbackManager->allocateDevMem(quantBytes));
   }
-  const dim3 dims = modelOptLaunchDims("modelopt_fp8_quantize", prop);
-  if (x->dataType() == DataType::FLOAT8) {
-    modelOptQuantize_<float8_e4m3>(Format{}, context, x, quantized, scale, secondScale, dims);
-  } else if (x->dataType() == DataType::FLOAT8_E5M2) {
-    modelOptQuantize_<float8_e5m2>(Format{}, context, x, quantized, scale, secondScale, dims);
+  ModelOptSlabActTag actTag{};
+  const bool actTrackable = (slabPtr != nullptr) && !capturing &&
+                            buildModelOptSlabActTag(x, secondScale, *stream, rows, depth, /*mode=*/2, actTag);
+  const bool reuseQuantAct = actTrackable && matchModelOptSlabActTag(slabPtr, actTag);
+  if (reuseQuantAct) {
+    modelOptValidateFp8ScalesKernel<Format><<<1, 1, 0, *stream>>>(
+        static_cast<const typename Format::Scale*>(secondScale->specialBuffer()),
+        static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()));
   } else {
-    BUILD_SINGLE_SELECTOR(x->dataType(), modelOptQuantize_,
-                          (Format{}, context, x, quantized, scale, secondScale, dims), SD_NUMERIC_TYPES);
+    if (slabPtr != nullptr) invalidateModelOptSlabActTag(slabPtr);
+    const dim3 dims = modelOptLaunchDims("modelopt_fp8_quantize", prop);
+    if (x->dataType() == DataType::FLOAT8) {
+      modelOptQuantize_<float8_e4m3>(Format{}, context, x, quantized, scale, secondScale, dims);
+    } else if (x->dataType() == DataType::FLOAT8_E5M2) {
+      modelOptQuantize_<float8_e5m2>(Format{}, context, x, quantized, scale, secondScale, dims);
+    } else {
+      BUILD_SINGLE_SELECTOR(x->dataType(), modelOptQuantize_,
+                            (Format{}, context, x, quantized, scale, secondScale, dims), SD_NUMERIC_TYPES);
+    }
   }
-  return MmulHelper::ltMatmulScaled(context, quantized, w->specialBuffer(), z->specialBuffer(), rows, w->sizeAt(0),
-                                    depth, DataTypeUtils::fromT<Operand>(), z->dataType(),
-                                    static_cast<const typename Format::Scale*>(secondScale->specialBuffer()),
-                                    static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()));
+  const bool ok = MmulHelper::ltMatmulScaled(context, quantized, w->specialBuffer(), z->specialBuffer(), rows,
+                                             w->sizeAt(0), depth, DataTypeUtils::fromT<Operand>(), z->dataType(),
+                                             static_cast<const typename Format::Scale*>(secondScale->specialBuffer()),
+                                             static_cast<const typename Format::ScaleStorage*>(scale->specialBuffer()));
+  if (slabPtr != nullptr) {
+    if (ok && actTrackable) {
+      recordModelOptSlabActTag(slabPtr, actTag);
+    } else {
+      invalidateModelOptSlabActTag(slabPtr);
+    }
+  }
+  return ok;
 }
 
 // An FP8 activation (E4M3 / E5M2) on the native kernels: the two FP8 storages sit outside SD_NUMERIC_TYPES
@@ -1050,6 +1202,7 @@ static bool modelOptLinearDequantLtTyped_(LaunchContext* context, NDArray* x, ND
   auto* stream = context->getCudaStream();
   const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
   if (slab.ptr == nullptr || slab.bytes <= 256) return false;
+  invalidateModelOptSlabActTag(slab.ptr);
   void* scratch = slab.ptr;
 
   const LongType rowBytes = depth * static_cast<LongType>(sizeof(X));
@@ -2329,7 +2482,14 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
   auto* xScaleSwizzledPtr = reinterpret_cast<uint8_t*>(base + kHeaderBytes + xFp4Bytes);
   void* ltWorkspacePtr = base + dataBytes;
 
-  if (cudaMemsetAsync(amaxBitsPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+  ModelOptSlabActTag actTag{};
+  const bool actTrackable = !capturing &&
+                            buildModelOptSlabActTag(x, nullptr, *stream, rows, depth, /*mode=*/1, actTag);
+  const bool reuseQuantAct = actTrackable && matchModelOptSlabActTag(slab.ptr, actTag);
+  if (!reuseQuantAct) {
+    invalidateModelOptSlabActTag(slab.ptr);
+    if (cudaMemsetAsync(amaxBitsPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+  }
 
   // Allocate persistent cache slot only after all early-return checks have passed.
   cudaEvent_t wScaleReadyEvent = nullptr;
@@ -2347,17 +2507,23 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
   const auto* wGlobalScalePtr =
       secondScale != nullptr ? static_cast<const float*>(secondScale->specialBuffer()) : nullptr;
 
-  const LongType totalXVecs = (rows * depth) / 8;
-  const LongType amaxNeeded = (totalXVecs + threads - 1) / threads;
-  const unsigned int amaxBlocks = amaxNeeded < maxBlocks ? static_cast<unsigned int>(amaxNeeded) : maxBlocks;
-  modelOptQuantizeXToNvfp4AmaxKernel<X><<<amaxBlocks, threads, 0, *stream>>>(xPtr, totalXVecs, amaxBitsPtr);
+  if (reuseQuantAct) {
+    // Reuse amaxBitsPtr, xFp4Ptr, xScaleSwizzledPtr already in the front of slab.ptr;
+    // update alphaBetaPtr[0] for this weight's wGlobalScalePtr (also validates wGlobalScalePtr).
+    modelOptNvfp4UpdateAlphaKernel<<<1, 1, 0, *stream>>>(amaxBitsPtr, wGlobalScalePtr, alphaBetaPtr);
+  } else {
+    const LongType totalXVecs = (rows * depth) / 8;
+    const LongType amaxNeeded = (totalXVecs + threads - 1) / threads;
+    const unsigned int amaxBlocks = amaxNeeded < maxBlocks ? static_cast<unsigned int>(amaxNeeded) : maxBlocks;
+    modelOptQuantizeXToNvfp4AmaxKernel<X><<<amaxBlocks, threads, 0, *stream>>>(xPtr, totalXVecs, amaxBitsPtr);
 
-  const LongType totalPaddedXBlocks = paddedRows * paddedKBlocks;
-  const LongType xqNeeded = (totalPaddedXBlocks + threads - 1) / threads;
-  const unsigned int xqBlocks = xqNeeded < maxBlocks ? static_cast<unsigned int>(xqNeeded) : maxBlocks;
-  modelOptQuantizeXToNvfp4BlockKernel<X><<<xqBlocks, threads, 0, *stream>>>(
-      xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
-      paddedKBlocks);
+    const LongType totalPaddedXBlocks = paddedRows * paddedKBlocks;
+    const LongType xqNeeded = (totalPaddedXBlocks + threads - 1) / threads;
+    const unsigned int xqBlocks = xqNeeded < maxBlocks ? static_cast<unsigned int>(xqNeeded) : maxBlocks;
+    modelOptQuantizeXToNvfp4BlockKernel<X><<<xqBlocks, threads, 0, *stream>>>(
+        xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
+        paddedKBlocks);
+  }
 
   if (!wScaleAlreadySwizzled) {
     if ((kBlocks & 3) == 0 && (paddedColumns & 127) == 0 &&
@@ -2395,9 +2561,15 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
     }
   }
 
-  return MmulHelper::ltMatmulNvfp4(context, xFp4Ptr, w->specialBuffer(), z->specialBuffer(), xScaleSwizzledPtr,
-                                   wScaleSwizzledPtr, rows, columns, depth, z->dataType(), alphaBetaPtr,
-                                   alphaBetaPtr + 1, ltWorkspacePtr, ltWorkspaceBytes);
+  const bool ok = MmulHelper::ltMatmulNvfp4(context, xFp4Ptr, w->specialBuffer(), z->specialBuffer(),
+                                            xScaleSwizzledPtr, wScaleSwizzledPtr, rows, columns, depth, z->dataType(),
+                                            alphaBetaPtr, alphaBetaPtr + 1, ltWorkspacePtr, ltWorkspaceBytes);
+  if (ok && actTrackable) {
+    recordModelOptSlabActTag(slab.ptr, actTag);
+  } else {
+    invalidateModelOptSlabActTag(slab.ptr);
+  }
+  return ok;
 }
 
 template <typename Format>
@@ -2616,6 +2788,7 @@ static bool modelOptLinearFp8W8a8LtTyped_(LaunchContext* context, NDArray* x, ND
   auto* stream = context->getCudaStream();
   const ModelOptPrefillScratch slab = acquireModelOptPrefillScratch(*stream, prop, capturing);
   if (slab.ptr == nullptr || slab.bytes <= 4096) return false;
+  invalidateModelOptSlabActTag(slab.ptr);
 
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
   const size_t xFp8Bytes = align256(static_cast<size_t>(rows) * static_cast<size_t>(depth));

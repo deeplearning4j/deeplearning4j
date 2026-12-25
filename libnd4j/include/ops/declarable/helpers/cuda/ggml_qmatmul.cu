@@ -2633,6 +2633,82 @@ static bool qmatmulFp8PrefillEnabled() {
     return enabled;
 }
 
+// Zero-extra-VRAM sibling-projection quantized-activation reuse (e.g. Q/K/V and gate/up
+// sharing the exact same input activation tensor X on the same stream).
+// Keyed by DataBuffer contentGeneration + lastWriteTick + offset + specialBuffer pointer so
+// any in-place write or allocation reuse invalidates immediately.
+static bool qmatmulActReuseEnabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("ND4J_GGML_QMATMUL_ACT_REUSE");
+        if (env == nullptr || env[0] == '\0') return true;
+        return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' ||
+                 (env[0] == 'o' && (env[1] == 'f' || env[1] == 'F')));
+    }();
+    return enabled;
+}
+
+struct QMatMulSlabActTag {
+    cudaStream_t stream = nullptr;
+    uint64_t contentGen = 0;
+    uint64_t writeTick = 0;
+    LongType offset = 0;
+    const void* actSpecialPtr = nullptr;
+    DataType actType = DataType::UNKNOWN;
+    long long M = 0;
+    long long K = 0;
+    int mode = 0;  // 1 = MXFP8, 2 = FP8 per-row
+};
+
+static std::mutex& qmatmulSlabActMutex() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<void*, QMatMulSlabActTag>& qmatmulSlabActTags() {
+    static std::unordered_map<void*, QMatMulSlabActTag> tags;
+    return tags;
+}
+
+static void invalidateQMatMulSlabActTag(void* scratchBuf) {
+    if (scratchBuf == nullptr) return;
+    std::lock_guard<std::mutex> lock(qmatmulSlabActMutex());
+    qmatmulSlabActTags().erase(scratchBuf);
+}
+
+static bool buildQMatMulSlabActTag(NDArray* act, cudaStream_t stream, long long M, long long K,
+                                   int mode, QMatMulSlabActTag& out) {
+    if (!qmatmulActReuseEnabled() || act == nullptr) return false;
+    DataBuffer* buf = act->dataBuffer();
+    if (buf == nullptr || !buf->tracksContentWrites()) return false;
+    out.stream = stream;
+    out.contentGen = buf->contentGeneration();
+    out.writeTick = static_cast<uint64_t>(buf->lastWriteTick());
+    out.offset = act->offset();
+    out.actSpecialPtr = act->specialBuffer();
+    out.actType = act->dataType();
+    out.M = M;
+    out.K = K;
+    out.mode = mode;
+    return true;
+}
+
+static bool matchQMatMulSlabActTag(void* scratchBuf, const QMatMulSlabActTag& tag) {
+    std::lock_guard<std::mutex> lock(qmatmulSlabActMutex());
+    auto& tags = qmatmulSlabActTags();
+    auto it = tags.find(scratchBuf);
+    if (it == tags.end()) return false;
+    const auto& cur = it->second;
+    return cur.stream == tag.stream && cur.contentGen == tag.contentGen &&
+           cur.writeTick == tag.writeTick && cur.offset == tag.offset &&
+           cur.actSpecialPtr == tag.actSpecialPtr && cur.actType == tag.actType &&
+           cur.M == tag.M && cur.K == tag.K && cur.mode == tag.mode;
+}
+
+static void recordQMatMulSlabActTag(void* scratchBuf, const QMatMulSlabActTag& tag) {
+    std::lock_guard<std::mutex> lock(qmatmulSlabActMutex());
+    qmatmulSlabActTags()[scratchBuf] = tag;
+}
+
 static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t desiredBytes,
                                          cudaStream_t* stream, bool capturing, size_t* availBytes) {
     static thread_local QMatMulDequantScratchSlot tl_scratch[16] = {};
@@ -2649,6 +2725,7 @@ static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t 
         return nullptr;
     }
     if (tl_scratch[device].ptr != nullptr) {
+        invalidateQMatMulSlabActTag(tl_scratch[device].ptr);
         cudaStreamSynchronize(*stream);
         cudaFree(tl_scratch[device].ptr);
         tl_scratch[device].ptr = nullptr;
@@ -2806,6 +2883,7 @@ static bool tryLaunchQMatMulCublas(LaunchContext* context, NDArray* act, const u
     void* scratchBuf = ensureQMatMulDequantScratch(context->getDeviceID(), rowBytesOut, desiredBytes,
                                                    stream, capturing, &availBytes);
     if (scratchBuf == nullptr) return false;
+    invalidateQMatMulSlabActTag(scratchBuf);
 
     long long nTileMax = static_cast<long long>(availBytes / rowBytesOut);
     if (nTileMax > N) nTileMax = N;
@@ -3414,13 +3492,23 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     if (scratchBuf == nullptr || availBytes < dataBytes + kMinLtWsBytes) return false;
 
     auto* base = static_cast<uint8_t*>(scratchBuf);
-    uint8_t* wFp8Ptr = base;
-    uint8_t* wScalePtr = base + wFp8Bytes;
-    uint8_t* xFp8Ptr = base + wFp8Bytes + wScaleBytes;
-    uint8_t* xScalePtr = base + wFp8Bytes + wScaleBytes + xFp8Bytes;
+    // Place quantized activations (xFp8, xScale) at the front of the slab so consecutive
+    // sibling projections (Q/K/V, gate/up) sharing the exact same X can reuse them with
+    // zero extra VRAM even when N differs across projections.
+    uint8_t* xFp8Ptr = base;
+    uint8_t* xScalePtr = base + xFp8Bytes;
+    uint8_t* wFp8Ptr = base + xFp8Bytes + xScaleBytes;
+    uint8_t* wScalePtr = base + xFp8Bytes + xScaleBytes + wFp8Bytes;
     void* ltWsPtr = base + dataBytes;
     const size_t rawWsBytes = (availBytes - dataBytes) & ~static_cast<size_t>(255ULL);
     const size_t ltWsBytes = rawWsBytes < kTargetLtWsBytes ? rawWsBytes : kTargetLtWsBytes;
+
+    QMatMulSlabActTag actTag{};
+    const bool actTrackable = !capturing && buildQMatMulSlabActTag(act, *stream, M, K, /*mode=*/1, actTag);
+    const bool reuseQuantAct = actTrackable && matchQMatMulSlabActTag(scratchBuf, actTag);
+    if (!reuseQuantAct) {
+        invalidateQMatMulSlabActTag(scratchBuf);
+    }
 
     const LongType numBlocks = static_cast<LongType>(K >> 8);
     const LongType totalWBlocks = static_cast<LongType>(N) * numBlocks;
@@ -3439,26 +3527,34 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
             static_cast<LongType>(K), numBlocks, paddedKBlocks);
     }
 
-    const LongType totalActGroups = paddedM * paddedKBlocks;
-    const LongType neededActBlocks = (totalActGroups * 4 + 255) / 256;
-    const unsigned int maxActBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 16u;
-    const unsigned int actBlocks = neededActBlocks < maxActBlocks
-        ? static_cast<unsigned int>(neededActBlocks > 0 ? neededActBlocks : 1)
-        : maxActBlocks;
-    if (actType == DataType::BFLOAT16) {
-        ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actBlocks, 256, 0, *stream>>>(
-            static_cast<const bfloat16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
-            static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
-    } else {
-        ggmlQuantizeActToMxfp8Kernel<float16><<<actBlocks, 256, 0, *stream>>>(
-            static_cast<const float16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
-            static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+    if (!reuseQuantAct) {
+        const LongType totalActGroups = paddedM * paddedKBlocks;
+        const LongType neededActBlocks = (totalActGroups * 4 + 255) / 256;
+        const unsigned int maxActBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 16u;
+        const unsigned int actBlocks = neededActBlocks < maxActBlocks
+            ? static_cast<unsigned int>(neededActBlocks > 0 ? neededActBlocks : 1)
+            : maxActBlocks;
+        if (actType == DataType::BFLOAT16) {
+            ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actBlocks, 256, 0, *stream>>>(
+                static_cast<const bfloat16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
+                static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+        } else {
+            ggmlQuantizeActToMxfp8Kernel<float16><<<actBlocks, 256, 0, *stream>>>(
+                static_cast<const float16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
+                static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+        }
     }
 
-    return MmulHelper::ltMatmulMxfp8(
+    const bool ok = MmulHelper::ltMatmulMxfp8(
         context, xFp8Ptr, wFp8Ptr, result->specialBuffer(), xScalePtr, wScalePtr,
         static_cast<LongType>(M), static_cast<LongType>(N), static_cast<LongType>(K),
         outType, ltWsPtr, ltWsBytes);
+    if (ok && actTrackable) {
+        recordQMatMulSlabActTag(scratchBuf, actTag);
+    } else {
+        invalidateQMatMulSlabActTag(scratchBuf);
+    }
+    return ok;
 #else
     (void)context; (void)act; (void)wDev; (void)result; (void)M; (void)N; (void)K;
     (void)quantType; (void)stream; (void)capturing;
@@ -3527,13 +3623,21 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
     if (scratchBuf == nullptr || availBytes < dataBytes + kMinLtWsBytes) return false;
 
     auto* base = static_cast<uint8_t*>(scratchBuf);
-    uint8_t* wFp8Ptr = base;
-    float* wRowScalePtr = reinterpret_cast<float*>(base + wFp8Bytes);
-    uint8_t* xFp8Ptr = base + wFp8Bytes + wScaleBytes;
-    float* xRowScalePtr = reinterpret_cast<float*>(base + wFp8Bytes + wScaleBytes + xFp8Bytes);
+    // Place quantized activations (xFp8, xRowScale) at the front of the slab for sibling reuse.
+    uint8_t* xFp8Ptr = base;
+    float* xRowScalePtr = reinterpret_cast<float*>(base + xFp8Bytes);
+    uint8_t* wFp8Ptr = base + xFp8Bytes + xScaleBytes;
+    float* wRowScalePtr = reinterpret_cast<float*>(base + xFp8Bytes + xScaleBytes + wFp8Bytes);
     void* ltWsPtr = base + dataBytes;
     const size_t rawWsBytes = (availBytes - dataBytes) & ~static_cast<size_t>(255ULL);
     const size_t ltWsBytes = rawWsBytes < kTargetLtWsBytes ? rawWsBytes : kTargetLtWsBytes;
+
+    QMatMulSlabActTag actTag{};
+    const bool actTrackable = !capturing && buildQMatMulSlabActTag(act, *stream, M, K, /*mode=*/2, actTag);
+    const bool reuseQuantAct = actTrackable && matchQMatMulSlabActTag(scratchBuf, actTag);
+    if (!reuseQuantAct) {
+        invalidateQMatMulSlabActTag(scratchBuf);
+    }
 
     const unsigned int wBlocks = N < 65535 ? static_cast<unsigned int>(N) : 65535u;
     const LongType numBlocks = static_cast<LongType>(K >> 8);
@@ -3545,15 +3649,20 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
             wDev, wFp8Ptr, wRowScalePtr, static_cast<LongType>(N), static_cast<LongType>(K), numBlocks);
     }
 
-    if (actType == DataType::BFLOAT16) {
-        launchQuantizeActToFp8PerRow<bfloat16>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
-                                               static_cast<LongType>(M), static_cast<LongType>(K), *stream);
-    } else if (actType == DataType::HALF) {
-        launchQuantizeActToFp8PerRow<float16>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
-                                              static_cast<LongType>(M), static_cast<LongType>(K), *stream);
-    } else {
-        launchQuantizeActToFp8PerRow<float>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
-                                            static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+    if (!reuseQuantAct) {
+        if (actType == DataType::BFLOAT16) {
+            launchQuantizeActToFp8PerRow<bfloat16>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
+                                                   static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+        } else if (actType == DataType::HALF) {
+            launchQuantizeActToFp8PerRow<float16>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
+                                                  static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+        } else {
+            launchQuantizeActToFp8PerRow<float>(act->specialBuffer(), xFp8Ptr, xRowScalePtr,
+                                                static_cast<LongType>(M), static_cast<LongType>(K), *stream);
+        }
+        if (actTrackable) {
+            recordQMatMulSlabActTag(scratchBuf, actTag);
+        }
     }
 
     // Tier 1 (sm_100 datacenter Blackwell): zero-epilogue OUTER_VEC_32F directly into result.
