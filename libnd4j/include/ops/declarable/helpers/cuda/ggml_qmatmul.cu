@@ -3108,15 +3108,13 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
         ds1 *= inv1;
         dm1 *= inv1;
 
-        uint8_t* dstBlk = wFp8Out + (blkIdx << 8);
         const uint16_t lo01 = ggmlFloat2ToE4m3x2(
             ds0 * static_cast<float>(q4 & 0x0Fu) - dm0,
             ds0 * static_cast<float>((q4 >> 8) & 0x0Fu) - dm0);
         const uint16_t lo23 = ggmlFloat2ToE4m3x2(
             ds0 * static_cast<float>((q4 >> 16) & 0x0Fu) - dm0,
             ds0 * static_cast<float>((q4 >> 24) & 0x0Fu) - dm0);
-        *reinterpret_cast<uint32_t*>(dstBlk + s0 * 32 + sub * 4) =
-            static_cast<uint32_t>(lo01) | (static_cast<uint32_t>(lo23) << 16);
+        const uint32_t loWord = static_cast<uint32_t>(lo01) | (static_cast<uint32_t>(lo23) << 16);
 
         const uint16_t hi01 = ggmlFloat2ToE4m3x2(
             ds1 * static_cast<float>((q4 >> 4) & 0x0Fu) - dm1,
@@ -3124,8 +3122,19 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
         const uint16_t hi23 = ggmlFloat2ToE4m3x2(
             ds1 * static_cast<float>((q4 >> 20) & 0x0Fu) - dm1,
             ds1 * static_cast<float>(q4 >> 28) - dm1);
-        *reinterpret_cast<uint32_t*>(dstBlk + s1 * 32 + sub * 4) =
-            static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
+        const uint32_t hiWord = static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
+
+        // Reorder across the warp via register shuffles so all 32 lanes emit two 100% contiguous
+        // 128-byte full-cache-line STG.32 stores (eliminating 8 partial-sector scatters per block).
+        const int src0 = ((lane >> 4) << 3) | (lane & 7);
+        const uint32_t lo0 = __shfl_sync(0xFFFFFFFFu, loWord, src0);
+        const uint32_t hi0 = __shfl_sync(0xFFFFFFFFu, hiWord, src0);
+        const uint32_t lo1 = __shfl_sync(0xFFFFFFFFu, loWord, src0 + 16);
+        const uint32_t hi1 = __shfl_sync(0xFFFFFFFFu, hiWord, src0 + 16);
+        const bool pickHi = ((lane >> 3) & 1) != 0;
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(wFp8Out + (blkIdx << 8));
+        dst32[lane]      = pickHi ? hi0 : lo0;
+        dst32[32 + lane] = pickHi ? hi1 : lo1;
     };
 
     for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
@@ -3192,13 +3201,15 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
     LongType numBlocks,
     LongType paddedKBlocks) {
     (void)K;
-    __shared__ alignas(16) uint32_t sScale[256];  // 2 contiguous 128x4 tiles = 1024 B
+    __shared__ alignas(16) uint32_t sScale[256];     // 2 contiguous 128x4 tiles = 1024 B
+    __shared__ alignas(16) uint32_t sWarpBuf[8][64]; // 256 B per warp for LDG.128 load + STG.64 store staging
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const uint32_t numRowTiles = static_cast<uint32_t>(paddedN >> 7);
     const uint32_t numBlocks32 = static_cast<uint32_t>(numBlocks);
     const uint32_t totalTiles = numRowTiles * numBlocks32;
+    const LongType totalWeightBlocks = N * numBlocks;
     const LongType kTiles = paddedKBlocks >> 2;
     const int halfIdx = lane >> 4;
     const int isHalf  = (lane >> 3) & 1;
@@ -3209,7 +3220,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
     const int scBase  = halfIdx * 4;
     const int shift   = isHalf * 8;
     const bool aligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0u) &&
-                          ((reinterpret_cast<uintptr_t>(wFp8Out) & 1u) == 0u);
+                          ((reinterpret_cast<uintptr_t>(wFp8Out) & 7u) == 0u);
 
     auto emitQ6BlockAligned = [&](LongType blkIdx, int r, unsigned int raw, uint16_t ql0p, uint16_t ql1p, uint16_t qhp) {
         const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
@@ -3267,8 +3278,40 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
             ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
             ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
 
-        uint16_t* hDst16 = reinterpret_cast<uint16_t*>(wFp8Out + (blkIdx << 8) + halfIdx * 128 + l0);
-        hDst16[0] = o0; hDst16[16] = o1; hDst16[32] = o2; hDst16[48] = o3;
+        // Stage 256B into per-warp SMEM and flush with ONE contiguous STG.64 (uint2) across all 32 lanes.
+        uint16_t* sOut16 = reinterpret_cast<uint16_t*>(sWarpBuf[warp]) + halfIdx * 64 + (l0 >> 1);
+        sOut16[0] = o0; sOut16[16] = o1; sOut16[32] = o2; sOut16[48] = o3;
+        __syncwarp();
+        reinterpret_cast<uint2*>(wFp8Out + (blkIdx << 8))[lane] =
+            reinterpret_cast<const uint2*>(sWarpBuf[warp])[lane];
+        __syncwarp();
+    };
+
+    auto processQ6BlockStaged = [&](LongType blkIdx, int r, const uint8_t* blk) {
+        unsigned int raw;
+        uint16_t ql0, ql1, qh;
+        if (blkIdx + 1 < totalWeightBlocks) {
+            // Safe 16B-aligned LDG.128 burst (14 x 16B = 224B; trailing <=14B stay within next 210B block).
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(blk);
+            const int byteShift = static_cast<int>(addr & 15u);
+            const uint4* base16 = reinterpret_cast<const uint4*>(addr & ~static_cast<uintptr_t>(15u));
+            if (lane < 14) {
+                reinterpret_cast<uint4*>(sWarpBuf[warp])[lane] = __ldg(base16 + lane);
+            }
+            __syncwarp();
+            const uint8_t* sBlk = reinterpret_cast<const uint8_t*>(sWarpBuf[warp]) + byteShift;
+            raw = (lane < 9) ? static_cast<unsigned int>(reinterpret_cast<const uint16_t*>(sBlk + 192)[lane]) : 0u;
+            ql0 = *reinterpret_cast<const uint16_t*>(sBlk + ql0Off);
+            ql1 = *reinterpret_cast<const uint16_t*>(sBlk + ql1Off);
+            qh  = *reinterpret_cast<const uint16_t*>(sBlk + qhOff);
+            __syncwarp();
+        } else {
+            raw = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk + 192) + lane)) : 0u;
+            ql0 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
+            ql1 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
+            qh  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
+        }
+        emitQ6BlockAligned(blkIdx, r, raw, ql0, ql1, qh);
     };
 
     for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
@@ -3284,19 +3327,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
                 const int r1 = r0 + 8;
                 const LongType blkIdx0 = (rowBase + r0) * numBlocks + static_cast<LongType>(b);
                 const LongType blkIdx1 = blkIdx0 + (numBlocks << 3);
-                const uint8_t* blk0 = wBytes + blkIdx0 * 210;
-                const uint8_t* blk1 = wBytes + blkIdx1 * 210;
-                const unsigned int raw0 = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk0 + 192) + lane)) : 0u;
-                const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
-                const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
-                const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
-                const unsigned int raw1 = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk1 + 192) + lane)) : 0u;
-                const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
-                const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
-                const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
-
-                emitQ6BlockAligned(blkIdx0, r0, raw0, ql0_0, ql1_0, qh_0);
-                emitQ6BlockAligned(blkIdx1, r1, raw1, ql0_1, ql1_1, qh_1);
+                processQ6BlockStaged(blkIdx0, r0, wBytes + blkIdx0 * 210);
+                processQ6BlockStaged(blkIdx1, r1, wBytes + blkIdx1 * 210);
             }
         } else {
             for (int step = 0; step < 16; ++step) {
@@ -3306,11 +3338,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
                     const LongType blkIdx = row * numBlocks + static_cast<LongType>(b);
                     const uint8_t* blk = wBytes + blkIdx * 210;
                     if (aligned2) {
-                        const unsigned int raw = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk + 192) + lane)) : 0u;
-                        const uint16_t ql0 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
-                        const uint16_t ql1 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
-                        const uint16_t qh  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
-                        emitQ6BlockAligned(blkIdx, r, raw, ql0, ql1, qh);
+                        processQ6BlockStaged(blkIdx, r, blk);
                     } else {
                         unsigned int raw = 0u;
                         if (lane < 9) {
