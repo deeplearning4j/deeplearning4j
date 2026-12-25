@@ -3563,7 +3563,7 @@ static void launchGatedDeltaRuleChunked(
 // before launchGatedDeltaRuleChunked when fused Q/K RMSNorm is active (prefill L >= 64).
 // One warp per (b, t, h_qk) row, grid-stride over rows, zero shared memory.
 template <typename T>
-SD_KERNEL static void gdnNormalizeQkPairKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void gdnNormalizeQkPairKernel(
     const T* __restrict__ qSrc,
     const T* __restrict__ kSrc,
     T* __restrict__ qDst,
@@ -3581,6 +3581,98 @@ SD_KERNEL static void gdnNormalizeQkPairKernel(
     const AccT eps = static_cast<AccT>(qkNormEps);
     const AccT qScale = static_cast<AccT>(qNormScale);
     const AccT kScale = static_cast<AccT>(kNormScale);
+    const bool useU32 = (totalRows <= 0x7FFFFFFFLL);
+    const uint32_t h32 = static_cast<uint32_t>(H_qk);
+    const uint32_t l32 = static_cast<uint32_t>(L);
+    const bool unitStride = (qS3 == 1 && kS3 == 1);
+
+    auto loadVal = [](const T* __restrict__ ptr) -> AccT {
+        if constexpr (std::is_same<T, float>::value || std::is_same<T, double>::value) {
+            return static_cast<AccT>(__ldg(ptr));
+        } else {
+            return static_cast<AccT>(*ptr);
+        }
+    };
+
+    if (D_k == 128 && unitStride) {
+        // Register-cached single-read path for D_k == 128 (STACK:0):
+        // eliminates the redundant second global memory read of qSrc and kSrc while
+        // preserving exact per-lane reproducible accumulation order.
+        for (LongType row = warpIdx; row < totalRows; row += totalWarps) {
+            LongType h_qk, t, b;
+            if (useU32) {
+                const uint32_t r32 = static_cast<uint32_t>(row);
+                const uint32_t bt32 = r32 / h32;
+                h_qk = static_cast<LongType>(r32 - bt32 * h32);
+                if (B == 1) {
+                    t = static_cast<LongType>(bt32);
+                    b = 0;
+                } else {
+                    const uint32_t b32 = bt32 / l32;
+                    t = static_cast<LongType>(bt32 - b32 * l32);
+                    b = static_cast<LongType>(b32);
+                }
+            } else {
+                h_qk = row % H_qk;
+                const LongType bt = row / H_qk;
+                t = bt % L;
+                b = bt / L;
+            }
+            const T* __restrict__ qRow = qSrc + b * qS0 + t * qS1 + h_qk * qS2;
+            const T* __restrict__ kRow = kSrc + b * kS0 + t * kS1 + h_qk * kS2;
+            T* __restrict__ qOutRow = qDst + row * 128;
+            T* __restrict__ kOutRow = kDst + row * 128;
+
+            const AccT q0 = loadVal(qRow + lane);
+            const AccT q1 = loadVal(qRow + lane + 32);
+            const AccT q2 = loadVal(qRow + lane + 64);
+            const AccT q3 = loadVal(qRow + lane + 96);
+            const AccT k0 = loadVal(kRow + lane);
+            const AccT k1 = loadVal(kRow + lane + 32);
+            const AccT k2 = loadVal(kRow + lane + 64);
+            const AccT k3 = loadVal(kRow + lane + 96);
+
+            AccT qSq = static_cast<AccT>(0);
+            qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(q0, q0));
+            qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(q1, q1));
+            qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(q2, q2));
+            qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(q3, q3));
+
+            AccT kSq = static_cast<AccT>(0);
+            kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(k0, k0));
+            kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(k1, k1));
+            kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(k2, k2));
+            kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(k3, k3));
+
+            #pragma unroll
+            for (unsigned int offset = 16; offset > 0; offset >>= 1) {
+                qSq = reproducible::add<AccT>(qSq, __shfl_xor_sync(0xffffffffu, qSq, offset));
+                kSq = reproducible::add<AccT>(kSq, __shfl_xor_sync(0xffffffffu, kSq, offset));
+            }
+            const AccT qInv = reproducible::multiply<AccT>(
+                qScale,
+                reproducible::divide<AccT>(
+                    static_cast<AccT>(1),
+                    sd::math::sd_sqrt<AccT, AccT>(
+                        reproducible::add<AccT>(reproducible::divide<AccT>(qSq, static_cast<AccT>(128)), eps))));
+            const AccT kInv = reproducible::multiply<AccT>(
+                kScale,
+                reproducible::divide<AccT>(
+                    static_cast<AccT>(1),
+                    sd::math::sd_sqrt<AccT, AccT>(
+                        reproducible::add<AccT>(reproducible::divide<AccT>(kSq, static_cast<AccT>(128)), eps))));
+
+            qOutRow[lane]      = static_cast<T>(reproducible::multiply<AccT>(q0, qInv));
+            qOutRow[lane + 32] = static_cast<T>(reproducible::multiply<AccT>(q1, qInv));
+            qOutRow[lane + 64] = static_cast<T>(reproducible::multiply<AccT>(q2, qInv));
+            qOutRow[lane + 96] = static_cast<T>(reproducible::multiply<AccT>(q3, qInv));
+            kOutRow[lane]      = static_cast<T>(reproducible::multiply<AccT>(k0, kInv));
+            kOutRow[lane + 32] = static_cast<T>(reproducible::multiply<AccT>(k1, kInv));
+            kOutRow[lane + 64] = static_cast<T>(reproducible::multiply<AccT>(k2, kInv));
+            kOutRow[lane + 96] = static_cast<T>(reproducible::multiply<AccT>(k3, kInv));
+        }
+        return;
+    }
 
     for (LongType row = warpIdx; row < totalRows; row += totalWarps) {
         const LongType h_qk = row % H_qk;

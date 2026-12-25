@@ -566,7 +566,46 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeDenseVec8Kernel(
   if ((length & 15) == 0 && (reinterpret_cast<uintptr_t>(quantized) & 15u) == 0u) {
     auto* dstVec16 = reinterpret_cast<uint4*>(quantized);
     const LongType vec16Count = length >> 4;
-    for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vec16Count;
+    const LongType fullWarps = vec16Count >> 5;
+    const LongType globalTid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType globalWarp = globalTid >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const unsigned int lane = static_cast<unsigned int>(threadIdx.x & 31u);
+    const unsigned int srcEven = (lane & 15u) << 1;
+    const unsigned int srcOdd = srcEven | 1u;
+    const bool hiHalf = (lane >= 16u);
+
+    // Warp-coalesced 512B LDG.128 + register-shuffle 512B STG.128: eliminates
+    // stride-2 cache-line splitting on srcVec while keeping both LDG.128s in flight.
+    for (LongType w = globalWarp; w < fullWarps; w += totalWarps) {
+      const LongType wBase = w << 5;
+      const LongType sBase = wBase << 1;
+      const uint4 rawA = __ldg(srcVec + sBase + lane);
+      const uint4 rawB = __ldg(srcVec + sBase + 32 + lane);
+      AccT valsA[8];
+      AccT valsB[8];
+      decodeVec8(rawA, valsA);
+      decodeVec8(rawB, valsB);
+      Q codesA[8];
+      Q codesB[8];
+      quantizer.template quantize<8>(valsA, codesA);
+      quantizer.template quantize<8>(valsB, codesB);
+      uint2 pA, pB;
+      memcpy(&pA, codesA, sizeof(uint2));
+      memcpy(&pB, codesB, sizeof(uint2));
+      const uint32_t a0 = __shfl_sync(0xffffffffu, pA.x, srcEven);
+      const uint32_t a1 = __shfl_sync(0xffffffffu, pA.y, srcEven);
+      const uint32_t a2 = __shfl_sync(0xffffffffu, pA.x, srcOdd);
+      const uint32_t a3 = __shfl_sync(0xffffffffu, pA.y, srcOdd);
+      const uint32_t b0 = __shfl_sync(0xffffffffu, pB.x, srcEven);
+      const uint32_t b1 = __shfl_sync(0xffffffffu, pB.y, srcEven);
+      const uint32_t b2 = __shfl_sync(0xffffffffu, pB.x, srcOdd);
+      const uint32_t b3 = __shfl_sync(0xffffffffu, pB.y, srcOdd);
+      dstVec16[wBase + lane] = make_uint4(hiHalf ? b0 : a0, hiHalf ? b1 : a1,
+                                          hiHalf ? b2 : a2, hiHalf ? b3 : a3);
+    }
+    const LongType tailStart = fullWarps << 5;
+    for (LongType i = tailStart + globalTid; i < vec16Count;
          i += static_cast<LongType>(gridDim.x) * blockDim.x) {
       const uint4 raw0 = __ldg(srcVec + i * 2);
       const uint4 raw1 = __ldg(srcVec + i * 2 + 1);
@@ -610,9 +649,10 @@ static void modelOptQuantize_(Format, LaunchContext* context, NDArray* x, typena
     if (length > 0 && (length & 7) == 0 && shape::isDenseRowMajor(x->shapeInfo()) &&
         (reinterpret_cast<uintptr_t>(x->specialBuffer()) & 15u) == 0u &&
         (reinterpret_cast<uintptr_t>(quantized) & 7u) == 0u) {
-      const LongType vecCount = length >> 3;
-      const LongType needed = (vecCount - 1) / dims.y + 1;
-      const unsigned int maxBlocks = dims.x < 512u ? 512u : dims.x;
+      const bool vec16 = ((length & 15) == 0) && ((reinterpret_cast<uintptr_t>(quantized) & 15u) == 0u);
+      const LongType workCount = vec16 ? (length >> 4) : (length >> 3);
+      const LongType needed = (workCount - 1) / dims.y + 1;
+      const unsigned int maxBlocks = dims.x < 1536u ? 1536u : dims.x;
       const unsigned int blocks = needed < maxBlocks ? static_cast<unsigned int>(needed) : maxBlocks;
       modelOptQuantizeDenseVec8Kernel<X, Format><<<blocks, dims.y, dims.z, *context->getCudaStream()>>>(
           static_cast<const X*>(x->specialBuffer()), quantized, length,
