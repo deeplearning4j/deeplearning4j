@@ -93,6 +93,7 @@ struct BuildSegmentsDescribedSlotKey {
   int totalSlots = 0;
   bool recordsKernelStatus = false;
   bool runtimeCompilationAllowed = true;
+  std::string runtimeArtifactDirectory;
   const NDArray* const* liveOutputSlots = nullptr;
   int numLiveOutputSlots = 0;
   const LongType* const* externalInputShapeInfos = nullptr;
@@ -105,6 +106,7 @@ struct BuildSegmentsDescribedSlotKey {
     return slotIndex == o.slotIndex && totalSlots == o.totalSlots &&
            recordsKernelStatus == o.recordsKernelStatus &&
            runtimeCompilationAllowed == o.runtimeCompilationAllowed &&
+           runtimeArtifactDirectory == o.runtimeArtifactDirectory &&
            liveOutputSlots == o.liveOutputSlots && numLiveOutputSlots == o.numLiveOutputSlots &&
            externalInputShapeInfos == o.externalInputShapeInfos &&
            numExternalInputShapeInfos == o.numExternalInputShapeInfos &&
@@ -120,6 +122,9 @@ struct BuildSegmentsDescribedSlotKeyHash {
     h ^= static_cast<size_t>(k.totalSlots) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
     h ^= (static_cast<size_t>(k.recordsKernelStatus ? 1 : 0) |
           (static_cast<size_t>(k.runtimeCompilationAllowed ? 2 : 0))) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    if (!k.runtimeArtifactDirectory.empty()) {
+      h ^= std::hash<std::string>{}(k.runtimeArtifactDirectory) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
+    }
     h ^= reinterpret_cast<uintptr_t>(k.liveOutputSlots) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
     h ^= reinterpret_cast<uintptr_t>(k.externalInputShapeInfos) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
     h ^= reinterpret_cast<uintptr_t>(k.externalInputValues) + 0x9e3779b9ULL + (h << 6) + (h >> 2);
@@ -172,6 +177,7 @@ struct BuildSegmentsPrefixDef {
   std::string profileKey;
   int executionMode = 0;
   bool runtimeCompilationAllowed = false;
+  std::string runtimeArtifactDirectory;
   bool hasLiveOutputs = false;
   bool explicitSegmentOverride = false;
   int readableTotal = 0;
@@ -283,7 +289,9 @@ uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::Devic
   for (size_t i = 0; i < gBuildSegmentsMemo.prefixDefs.size(); ++i) {
     const BuildSegmentsPrefixDef& def = gBuildSegmentsMemo.prefixDefs[i];
     if (def.cachedProfilePtr == &device && def.executionMode == execMode &&
-        def.runtimeCompilationAllowed == runtimeAllowed && def.hasLiveOutputs == hasLive &&
+        def.runtimeCompilationAllowed == runtimeAllowed &&
+        def.runtimeArtifactDirectory == request.runtimeArtifactDirectory &&
+        def.hasLiveOutputs == hasLive &&
         def.explicitSegmentOverride == explicitOv && def.readableTotal == readableTotal && def.engine == eng) {
       if (compactPrefixOut != nullptr) *compactPrefixOut = &def.compactPrefix;
       return static_cast<uint32_t>(i);
@@ -302,7 +310,9 @@ uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::Devic
   for (size_t i = 0; i < gBuildSegmentsMemo.prefixDefs.size(); ++i) {
     const BuildSegmentsPrefixDef& def = gBuildSegmentsMemo.prefixDefs[i];
     if (def.ordinal == device.ordinal && def.executionMode == execMode &&
-        def.runtimeCompilationAllowed == runtimeAllowed && def.hasLiveOutputs == hasLive &&
+        def.runtimeCompilationAllowed == runtimeAllowed &&
+        def.runtimeArtifactDirectory == request.runtimeArtifactDirectory &&
+        def.hasLiveOutputs == hasLive &&
         def.explicitSegmentOverride == explicitOv && def.readableTotal == readableTotal && def.engine == eng &&
         def.profileKey == pkey) {
       if (compactPrefixOut != nullptr) *compactPrefixOut = &def.compactPrefix;
@@ -313,6 +323,7 @@ uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::Devic
   for (const BuildSegmentsPrefixDef& existing : gBuildSegmentsMemo.prefixDefs) {
     if (existing.ordinal == device.ordinal &&
         existing.runtimeCompilationAllowed == runtimeAllowed &&
+        existing.runtimeArtifactDirectory == request.runtimeArtifactDirectory &&
         existing.engine == eng &&
         existing.profileKey == pkey) {
       structuralId = existing.structuralId;
@@ -328,6 +339,7 @@ uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::Devic
   added.profileKey = pkey;
   added.executionMode = execMode;
   added.runtimeCompilationAllowed = runtimeAllowed;
+  added.runtimeArtifactDirectory = request.runtimeArtifactDirectory;
   added.hasLiveOutputs = hasLive;
   added.explicitSegmentOverride = explicitOv;
   added.readableTotal = readableTotal;
@@ -1080,7 +1092,7 @@ std::string checkIncrementalWorkingSet_(const kernelspec::RowDispatch& d, const 
 const BuildSegmentsInputShapeReachability* ensureBuildSegmentsInputShapeReachability_(
     const NativeSlot* slots, int nSlots, const GraphBackendRequest& request) {
   if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots || slots == nullptr || nSlots <= 0 ||
-      !request.runtimeArtifactDirectory.empty() || !request.artifactOutputDirectory.empty()) {
+      !request.artifactOutputDirectory.empty()) {
     return nullptr;
   }
   auto& reach = gBuildSegmentsMemo.inputShapeReachability;
@@ -1338,7 +1350,7 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
     const int knownTotal = totalSlots > 0 ? totalSlots : request.totalSlots;
     const int readableTotal = knownTotal > 0 ? knownTotal : end + 1;
     const bool useMemo = gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
-                         request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty();
+                         request.artifactOutputDirectory.empty();
     uint32_t prefixId = 0;
     const std::string* compactPrefix = nullptr;
     uint64_t prefixKey = 0;
@@ -1841,13 +1853,14 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
   const bool useDescribedMemo =
       gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
       externalInputs == nullptr && numExternalInputs == 0 &&
-      request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty();
+      request.artifactOutputDirectory.empty();
   BuildSegmentsDescribedSlotKey descKey;
   if (useDescribedMemo) {
     descKey.slotIndex = slotIndex;
     descKey.totalSlots = totalSlots;
     descKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
     descKey.runtimeCompilationAllowed = request.runtimeCompilationAllowed;
+    descKey.runtimeArtifactDirectory = request.runtimeArtifactDirectory;
     descKey.liveOutputSlots = resolvedOutputSlots;
     descKey.numLiveOutputSlots = resolvedTotalOutputSlots;
     descKey.externalInputShapeInfos = request.externalInputShapeInfos;
@@ -2328,7 +2341,7 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
     const ErrorContextProbeGuard callerError;
     const int total = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
     if (gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
-        request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty()) {
+        request.artifactOutputDirectory.empty()) {
       if (!request.explicitSegmentOverride && !kernelspec::kernelSpecCensusAbsorbsDefect()) {
         const BuildSegmentsInputShapeReachability* reach =
             ensureBuildSegmentsInputShapeReachability_(slots, total, request);
@@ -2419,7 +2432,7 @@ std::string kernelLaneSegmentRejection(const char* engine, const kernelspec::Dev
     }
   };
   const bool useMemo = gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
-                       request.runtimeArtifactDirectory.empty() && request.artifactOutputDirectory.empty();
+                       request.artifactOutputDirectory.empty();
   const LaneSegTimingGuard timingGuard(engine, start, end, useMemo);
   if (useMemo) {
     std::string why = rangeBounds(request, slots, start, end, totalSlots);
@@ -3063,7 +3076,7 @@ bool lookupBuildSegmentsRawBufferCopy(const NativeSlot* slots, const char* engin
                                       int slotIndex, bool& isRawOut) {
   isRawOut = false;
   if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots ||
-      !request.runtimeArtifactDirectory.empty() || !request.artifactOutputDirectory.empty()) {
+      !request.artifactOutputDirectory.empty()) {
     return false;
   }
   const int readableTotal = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
@@ -3108,7 +3121,7 @@ bool lookupBuildSegmentsMixedRange(const NativeSlot* slots, const char* engine,
   admittedOut = false;
   nextSlotOut = start;
   if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots ||
-      !request.runtimeArtifactDirectory.empty() || !request.artifactOutputDirectory.empty()) {
+      !request.artifactOutputDirectory.empty()) {
     return false;
   }
   const int readableTotal = request.totalSlots > 0 ? request.totalSlots : end + 1;
@@ -3139,7 +3152,7 @@ void recordBuildSegmentsMixedRange(const NativeSlot* slots, const char* engine,
                                    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
                                    int start, int checkedEnd, int admittedSlot, const std::string& firstRejection) {
   if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots ||
-      !request.runtimeArtifactDirectory.empty() || !request.artifactOutputDirectory.empty()) {
+      !request.artifactOutputDirectory.empty()) {
     return;
   }
   const int readableTotal = request.totalSlots > 0 ? request.totalSlots : checkedEnd + 1;

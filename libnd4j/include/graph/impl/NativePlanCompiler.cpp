@@ -1239,6 +1239,68 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     }
   }
 
+  // Demand-aware optional output elision (mirrors DynamicShapePlanCompiler.java):
+  // keep logical output positions intact, but mark dead auxiliary outputs in
+  // slot.wiring.optionalOutputMask so native slot execution and compiled lanes
+  // skip materializing and computing unconsumed attention scores/logits, ONNX
+  // MHA present_key/present_value, and recurrent prefix checkpoints.
+  {
+    auto markOptionalOutput = [](NativeSlot& slot, int outputIdx) {
+      if (slot.wiring.optionalOutputMask == nullptr) {
+        slot.wiring.optionalOutputMask = new uint8_t[slot.wiring.numOutputs]();
+      }
+      slot.wiring.optionalOutputMask[outputIdx] = 1;
+    };
+    int optionalAttentionOutputs = 0;
+    int optionalMhaOutputs = 0;
+    int optionalRecurrentPrefixOutputs = 0;
+    for (int s = 0; s < numSteps; s++) {
+      auto& slot = plan->slots_[s];
+      if (slot.wiring.outputSlotIndices == nullptr || slot.wiring.numOutputs <= 1) continue;
+      const std::string& opName = slot.ident.opName;
+      if (opName == "dot_product_attention_v2") {
+        const bool training = slot.args.bArgs != nullptr && slot.args.numBArgs > 1 && slot.args.bArgs[1];
+        const bool useFlash = slot.args.bArgs == nullptr || slot.args.numBArgs <= 2 || slot.args.bArgs[2];
+        if (training || !useFlash) continue;
+        for (int o = 1; o <= 3 && o < slot.wiring.numOutputs; o++) {
+          const int outSlot = slot.wiring.outputSlotIndices[o];
+          if (outSlot >= 0 && outSlot < totalOutputSlots && slotLastConsumerStep[outSlot] < 0) {
+            markOptionalOutput(slot, o);
+            optionalAttentionOutputs++;
+          }
+        }
+      } else if (opName == "onnx_multi_head_attention") {
+        for (int o = 1; o <= 2 && o < slot.wiring.numOutputs; o++) {
+          const int outSlot = slot.wiring.outputSlotIndices[o];
+          if (outSlot >= 0 && outSlot < totalOutputSlots && slotLastConsumerStep[outSlot] < 0) {
+            markOptionalOutput(slot, o);
+            optionalMhaOutputs++;
+          }
+        }
+      } else if (opName == "gated_delta_rule_with_prefix" || opName == "causal_conv1d_with_prefix") {
+        if (slot.wiring.numOutputs > 2) {
+          const int outSlot = slot.wiring.outputSlotIndices[2];
+          if (outSlot >= 0 && outSlot < totalOutputSlots && slotLastConsumerStep[outSlot] < 0) {
+            markOptionalOutput(slot, 2);
+            optionalRecurrentPrefixOutputs++;
+          }
+        }
+      }
+    }
+    if (optionalAttentionOutputs > 0) {
+      DSP_DIAG(COMPILE, "NativePlanCompiler: eliding %d dead dot_product_attention_v2 score/logit outputs",
+               optionalAttentionOutputs);
+    }
+    if (optionalMhaOutputs > 0) {
+      DSP_DIAG(COMPILE, "NativePlanCompiler: eliding %d dead onnx_multi_head_attention present_key/present_value outputs",
+               optionalMhaOutputs);
+    }
+    if (optionalRecurrentPrefixOutputs > 0) {
+      DSP_DIAG(COMPILE, "NativePlanCompiler: eliding %d dead recurrent prefix checkpoint outputs",
+               optionalRecurrentPrefixOutputs);
+    }
+  }
+
   // Build external input classification. externalInputIsVariable_ is the
   // replay/staging class (PLACEHOLDER inputs need refresh before graph replay).
   // externalInputIsPlaceholder_ is the lifecycle class (placeholders are not

@@ -141,7 +141,7 @@ inline std::string recurrentScanOperandReason(const RecurrentScanProgram& p, con
   if (p.hasStateFeedReduce && o.stateFeed < 0) return "the state-feed weight is not a kernel input";
   if (p.hasSecondUpdateTerm && o.secondRow < 0) return "the second update row is not a kernel input";
   if (p.hasOutputBonus && o.outputBonus < 0) return "the output bonus is not a kernel input";
-  if (p.hasPrefix && (o.prefix < 0 || o.actualLen < 0)) return "a prefix checkpoint needs its output and actualLen";
+  if (c.hasPrefix && (o.prefix < 0 || o.actualLen < 0)) return "a prefix checkpoint needs its output and actualLen";
   if (c.hasCommitFlag && (o.commitFlag < 0 || o.stateIn < 0))
     return "the in-place commit form needs its flag and stateIn as kernel inputs";
   if (o.prefix >= 0 && o.prefixCapacity < c.seqLen) return "the prefix output holds fewer than seqLen checkpoints";
