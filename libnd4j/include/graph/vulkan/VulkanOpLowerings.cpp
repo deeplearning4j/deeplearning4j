@@ -8942,67 +8942,6 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
         const mlir::Value scaleVal = mulHw(baseScale, i32ToF32(q6));
 
         const int64_t qsOffBase = info.quantType == 8 ? 16 : 48;
-        if (!needF32DenormGuard && sgSize == 16) {
-          // Mali-G715 / 16-lane contiguous 4-byte qs + vec4 A mapping:
-          // Split the 16-lane subgroup into two 8-lane halves (half = lane >> 3, jBase = (lane & 7) * 4).
-          // Each outer step g in {0, 1} covers p = 2*g + half across all 16 lanes so all 16 lanes read
-          // 64 consecutive qs bytes (1 full Valhall cache line, auto-vectorizable to LOAD.i32 per lane)
-          // and 4 consecutive A elements per lane (LOAD.i128), while halving gpu.shuffle scale lookups
-          // from 16 -> 8 per super-block.
-          const mlir::Value halfI32 = rewriter.create<mlir::arith::ShRUIOp>(loc, laneI32, i32Const(3));
-          const mlir::Value halfIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), halfI32);
-          const mlir::Value jBaseI32 = rewriter.create<mlir::arith::ShLIOp>(
-              loc, rewriter.create<mlir::arith::AndIOp>(loc, laneI32, i32Const(7)), i32Const(2));
-          const mlir::Value jBase = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), jBaseI32);
-          llvm::SmallVector<mlir::Value, 4> qhVals4;
-          if (info.quantType == 9) {
-            for (int u = 0; u < 4; ++u) {
-              qhVals4.push_back(loadU8(blkByteBase, addIdx(idxConst(16 + u), jBase)));
-            }
-          }
-          for (int g = 0; g < 2; ++g) {
-            const mlir::Value pIdx = addIdx(idxConst(2 * g), halfIdx);
-            const mlir::Value s0I32 = rewriter.create<mlir::arith::AddIOp>(
-                loc, i32Const(4 * g), rewriter.create<mlir::arith::ShLIOp>(loc, halfI32, i32Const(1)));
-            const mlir::Value s1I32 = rewriter.create<mlir::arith::OrIOp>(loc, s0I32, i32Const(1));
-            const mlir::Value dsc0 = shufIdx(scaleVal, s0I32);
-            const mlir::Value dsc1 = shufIdx(scaleVal, s1I32);
-            const mlir::Value dmn0 = shufIdx(scaleVal, rewriter.create<mlir::arith::AddIOp>(loc, s0I32, i32Const(8)));
-            const mlir::Value dmn1 = shufIdx(scaleVal, rewriter.create<mlir::arith::AddIOp>(loc, s1I32, i32Const(8)));
-            const mlir::Value qsBase = addIdx(addIdx(idxConst(qsOffBase), mulIdx(pIdx, idxConst(32))), jBase);
-            const mlir::Value s0Idx = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), s0I32);
-            const mlir::Value s1Idx = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), s1I32);
-            const mlir::Value a0Base = addIdx(mulIdx(s0Idx, idxConst(32)), jBase);
-            const mlir::Value a1Base = addIdx(mulIdx(s1Idx, idxConst(32)), jBase);
-            for (int u = 0; u < 4; ++u) {
-              const mlir::Value uIdx = idxConst(u);
-              const mlir::Value qb = loadU8(blkByteBase, addIdx(qsBase, uIdx));
-              mlir::Value q0 = rewriter.create<mlir::arith::AndIOp>(loc, qb, i32Const(15));
-              mlir::Value q1 = rewriter.create<mlir::arith::ShRUIOp>(loc, qb, i32Const(4));
-              if (info.quantType == 9) {
-                const mlir::Value qh = qhVals4[static_cast<size_t>(u)];
-                const mlir::Value hb0 = rewriter.create<mlir::arith::ShLIOp>(
-                    loc,
-                    rewriter.create<mlir::arith::AndIOp>(
-                        loc, rewriter.create<mlir::arith::ShRUIOp>(loc, qh, s0I32), i32Const(1)),
-                    i32Const(4));
-                const mlir::Value hb1 = rewriter.create<mlir::arith::ShLIOp>(
-                    loc,
-                    rewriter.create<mlir::arith::AndIOp>(
-                        loc, rewriter.create<mlir::arith::ShRUIOp>(loc, qh, s1I32), i32Const(1)),
-                    i32Const(4));
-                q0 = rewriter.create<mlir::arith::OrIOp>(loc, q0, hb0);
-                q1 = rewriter.create<mlir::arith::OrIOp>(loc, q1, hb1);
-              }
-              const mlir::Value w0 = subHw(mulHw(dsc0, i32ToF32(q0)), dmn0);
-              const mlir::Value w1 = subHw(mulHw(dsc1, i32ToF32(q1)), dmn1);
-              const mlir::Value a0 = loadAct(aBlkBase, addIdx(a0Base, uIdx));
-              const mlir::Value a1 = loadAct(aBlkBase, addIdx(a1Base, uIdx));
-              acc = addHw(acc, mulHw(a0, w0));
-              acc = addHw(acc, mulHw(a1, w1));
-            }
-          }
-        } else {
         llvm::SmallVector<mlir::Value, 2> qhVals;
         if (info.quantType == 9) {
           for (mlir::Value j : jVals) {
@@ -9100,7 +9039,6 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
           }
           acc = pLoop.getResult(0);
           accSafe = pLoop.getResult(1);
-        }
         }
       } else if (info.quantType == 10) {
         // Cooperative 1-byte-per-lane Q6_K scale load + 16-lane parallel dScale * sc[0..15]:
@@ -26175,7 +26113,11 @@ namespace {
 // emitDispatchRangeMapEpilogueInline, eliminating 108 epilogue dispatches, 108 GPU barriers, and
 // 108 scratch DRAM round-trips per token in Qwen3.5 seg[0-726]; (2) 4-byte contiguous qs & vec4 A
 // lane mapping for 16-lane HW-denorm GPUs (Mali-G715) in Q4_K/Q5_K, halving scale shuffles 16->8.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v197";
+// v198: Revert the Mali-only stride-4 jBase=(lane&7)*4 Q4_K/Q5_K loop from v197 (Build 234 live
+// Pixel 8a Mali-G715 telemetry proved stride-4 coalescing + dynamic shuffle regressed seg[0-726]
+// 2.28x while fused range 1002 cleanly cut dispatches 567->501), restoring unit-stride 16-lane
+// coalesced loads + constant-index broadcast alongside fused range 1002.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v198";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
