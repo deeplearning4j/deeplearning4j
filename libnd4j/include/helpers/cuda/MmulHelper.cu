@@ -603,6 +603,152 @@ static SD_KERNEL __launch_bounds__(256, 4) void serialGemmTiled2DNarrowKernel(
   }
 }
 
+// Bit-exact 32x32x64 2x2 register-blocked, 2-stage double-buffered uint16_t SMEM narrow-N serial-FMA
+// kernel (256 threads = 16x16 grid, 4 outputs/thread, 1 uint4 LDG.128 per thread for A and B per 64-K step,
+// 18 KB SMEM = 4 CTAs/SM, 1 __syncthreads() per 64-K step, 4x fewer SMEM loads & 2x less DRAM traffic vs 16x16).
+template <typename X, typename Y, typename Z>
+static SD_KERNEL __launch_bounds__(256, 4) void serialGemmTiled2DNarrow32Kernel(
+    const X* __restrict__ x, const Y* __restrict__ y, Z* __restrict__ z,
+    SerialTileLayout layout, double alpha, double beta) {
+  static_assert((std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value) &&
+                (std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value),
+                "serialGemmTiled2DNarrow32Kernel requires 16-bit X and Y");
+  constexpr int kTileM = 32;
+  constexpr int kTileN = 32;
+  constexpr int kTileK = 64;
+  constexpr int kRowStrideU4 = 9;          // 9 uint4 = 72 elems (64 + 8 pad, bank-conflict-free)
+  constexpr int kMatU4 = kTileM * kRowStrideU4;  // 288 uint4 = 4,608 B
+  constexpr int kStageU4 = 2 * kMatU4;     // 576 uint4 = 9,216 B per stage (18,432 B for 2 stages)
+  extern __shared__ unsigned char sharedStorage[];
+  auto* sBase = reinterpret_cast<uint4*>(sharedStorage);
+
+  const LongType nTiles = (layout.n - 1) / kTileN + 1;
+  const LongType mTiles = (layout.m - 1) / kTileM + 1;
+  const LongType tiles = mTiles * nTiles;
+  const LongType numSteps = layout.k >> 6;  // k / 64 (caller verifies k % 64 == 0 && k >= 64)
+  const LongType aRowU4 = layout.aRow >> 3;
+  const LongType bRowU4 = layout.k >> 3;
+  const auto* xU4 = reinterpret_cast<const uint4*>(x);
+  const auto* yU4 = reinterpret_cast<const uint4*>(y);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int ty = tid >> 4;        // 0..15 (rows ty and ty+16)
+  const int tx = tid & 15;        // 0..15 (cols tx and tx+16)
+  const int loadRow = tid >> 3;   // 0..31
+  const int loadK8 = tid & 7;     // 0..7 (8 elems = 16 B = 1 uint4)
+  const uint4 zeroU4 = make_uint4(0u, 0u, 0u, 0u);
+
+  for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const LongType firstRow = (tile / nTiles) * kTileM;
+    const LongType firstCol = (tile % nTiles) * kTileN;
+    const bool loadAValid = (firstRow + loadRow < layout.m);
+    const bool loadBValid = (firstCol + loadRow < layout.n);
+    const uint4* aLoadBase = xU4 + (firstRow + loadRow) * aRowU4 + loadK8;
+    const uint4* bLoadBase = yU4 + (firstCol + loadRow) * bRowU4 + loadK8;
+
+    // Prologue: load stage 0
+    sBase[loadRow * kRowStrideU4 + loadK8] = loadAValid ? __ldg(aLoadBase) : zeroU4;
+    sBase[kMatU4 + loadRow * kRowStrideU4 + loadK8] = loadBValid ? __ldg(bLoadBase) : zeroU4;
+    __syncthreads();
+
+    float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+    for (LongType step = 0; step < numSteps; ++step) {
+      const int cur = static_cast<int>(step & 1);
+      const int nxt = cur ^ 1;
+      const bool hasNext = (step + 1 < numSteps);
+      uint4 aNext = zeroU4;
+      uint4 bNext = zeroU4;
+      if (hasNext) {
+        const LongType nextOffU4 = (step + 1) << 3;
+        if (loadAValid) aNext = __ldg(aLoadBase + nextOffU4);
+        if (loadBValid) bNext = __ldg(bLoadBase + nextOffU4);
+      }
+
+      const uint4* sACur = sBase + cur * kStageU4;
+      const uint4* sBCur = sACur + kMatU4;
+      const uint4* aRow0 = sACur + ty * kRowStrideU4;
+      const uint4* aRow1 = sACur + (ty + 16) * kRowStrideU4;
+      const uint4* bRow0 = sBCur + tx * kRowStrideU4;
+      const uint4* bRow1 = sBCur + (tx + 16) * kRowStrideU4;
+
+      #pragma unroll 2
+      for (int k8 = 0; k8 < 8; ++k8) {
+        const uint4 a0u = aRow0[k8];
+        const uint4 a1u = aRow1[k8];
+        const uint4 b0u = bRow0[k8];
+        const uint4 b1u = bRow1[k8];
+
+        const float4 a0Lo = serialUnpack4ToFloat4<X>(make_uint2(a0u.x, a0u.y));
+        const float4 a1Lo = serialUnpack4ToFloat4<X>(make_uint2(a1u.x, a1u.y));
+        const float4 b0Lo = serialUnpack4ToFloat4<Y>(make_uint2(b0u.x, b0u.y));
+        const float4 b1Lo = serialUnpack4ToFloat4<Y>(make_uint2(b1u.x, b1u.y));
+        s00 = ops::helpers::matmulFma(a0Lo.x, b0Lo.x, s00);
+        s01 = ops::helpers::matmulFma(a0Lo.x, b1Lo.x, s01);
+        s10 = ops::helpers::matmulFma(a1Lo.x, b0Lo.x, s10);
+        s11 = ops::helpers::matmulFma(a1Lo.x, b1Lo.x, s11);
+        s00 = ops::helpers::matmulFma(a0Lo.y, b0Lo.y, s00);
+        s01 = ops::helpers::matmulFma(a0Lo.y, b1Lo.y, s01);
+        s10 = ops::helpers::matmulFma(a1Lo.y, b0Lo.y, s10);
+        s11 = ops::helpers::matmulFma(a1Lo.y, b1Lo.y, s11);
+        s00 = ops::helpers::matmulFma(a0Lo.z, b0Lo.z, s00);
+        s01 = ops::helpers::matmulFma(a0Lo.z, b1Lo.z, s01);
+        s10 = ops::helpers::matmulFma(a1Lo.z, b0Lo.z, s10);
+        s11 = ops::helpers::matmulFma(a1Lo.z, b1Lo.z, s11);
+        s00 = ops::helpers::matmulFma(a0Lo.w, b0Lo.w, s00);
+        s01 = ops::helpers::matmulFma(a0Lo.w, b1Lo.w, s01);
+        s10 = ops::helpers::matmulFma(a1Lo.w, b0Lo.w, s10);
+        s11 = ops::helpers::matmulFma(a1Lo.w, b1Lo.w, s11);
+
+        const float4 a0Hi = serialUnpack4ToFloat4<X>(make_uint2(a0u.z, a0u.w));
+        const float4 a1Hi = serialUnpack4ToFloat4<X>(make_uint2(a1u.z, a1u.w));
+        const float4 b0Hi = serialUnpack4ToFloat4<Y>(make_uint2(b0u.z, b0u.w));
+        const float4 b1Hi = serialUnpack4ToFloat4<Y>(make_uint2(b1u.z, b1u.w));
+        s00 = ops::helpers::matmulFma(a0Hi.x, b0Hi.x, s00);
+        s01 = ops::helpers::matmulFma(a0Hi.x, b1Hi.x, s01);
+        s10 = ops::helpers::matmulFma(a1Hi.x, b0Hi.x, s10);
+        s11 = ops::helpers::matmulFma(a1Hi.x, b1Hi.x, s11);
+        s00 = ops::helpers::matmulFma(a0Hi.y, b0Hi.y, s00);
+        s01 = ops::helpers::matmulFma(a0Hi.y, b1Hi.y, s01);
+        s10 = ops::helpers::matmulFma(a1Hi.y, b0Hi.y, s10);
+        s11 = ops::helpers::matmulFma(a1Hi.y, b1Hi.y, s11);
+        s00 = ops::helpers::matmulFma(a0Hi.z, b0Hi.z, s00);
+        s01 = ops::helpers::matmulFma(a0Hi.z, b1Hi.z, s01);
+        s10 = ops::helpers::matmulFma(a1Hi.z, b0Hi.z, s10);
+        s11 = ops::helpers::matmulFma(a1Hi.z, b1Hi.z, s11);
+        s00 = ops::helpers::matmulFma(a0Hi.w, b0Hi.w, s00);
+        s01 = ops::helpers::matmulFma(a0Hi.w, b1Hi.w, s01);
+        s10 = ops::helpers::matmulFma(a1Hi.w, b0Hi.w, s10);
+        s11 = ops::helpers::matmulFma(a1Hi.w, b1Hi.w, s11);
+      }
+
+      if (hasNext) {
+        uint4* sANxt = sBase + nxt * kStageU4;
+        sANxt[loadRow * kRowStrideU4 + loadK8] = aNext;
+        sANxt[kMatU4 + loadRow * kRowStrideU4 + loadK8] = bNext;
+        __syncthreads();
+      }
+    }
+
+    auto storeOut = [&](LongType r, LongType c, float acc) {
+      if (r < layout.m && c < layout.n) {
+        const LongType offset = r * layout.cRow + c * layout.cCol;
+        float result = ops::helpers::matmulMultiply(static_cast<float>(alpha), acc);
+        if (beta != 0.0)
+          result = ops::helpers::matmulFma(static_cast<float>(beta), static_cast<float>(z[offset]), result);
+        z[offset] = static_cast<Z>(result);
+      }
+    };
+    storeOut(firstRow + ty,      firstCol + tx,      s00);
+    storeOut(firstRow + ty,      firstCol + tx + 16, s01);
+    storeOut(firstRow + ty + 16, firstCol + tx,      s10);
+    storeOut(firstRow + ty + 16, firstCol + tx + 16, s11);
+
+    if (tile + gridDim.x < tiles) {
+      __syncthreads();
+    }
+  }
+}
+
 template <typename X, typename Y, typename Z>
 static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x, NDArray* y, NDArray* z,
                                     SerialTileLayout layout, double alpha, double beta) {
@@ -615,6 +761,19 @@ static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x,
   const LongType nTiles = (layout.n - 1) / serialTile2DN + 1;
   const LongType tiles64 = nTiles * ((layout.m - 1) / serialTile2DM + 1);
   if (layout.n <= 2 * serialTile2DN && layout.m >= 64 && tiles64 < 96) {
+    if constexpr ((std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value) &&
+                  (std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value) &&
+                  std::is_same<AccT, float>::value) {
+      if (layout.m >= 1024 && layout.k >= 64 && ((layout.k & 63) == 0) && ((layout.aRow & 7) == 0) &&
+          ((reinterpret_cast<uintptr_t>(a) & 15u) == 0u) &&
+          ((reinterpret_cast<uintptr_t>(b) & 15u) == 0u)) {
+        const LongType narrow32Tiles = ((layout.n - 1) / 32 + 1) * ((layout.m - 1) / 32 + 1);
+        const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, narrow32Tiles));
+        constexpr size_t kNarrow32Smem = static_cast<size_t>(2 * 2 * 32 * 9) * sizeof(uint4);  // 18,432 B
+        serialGemmTiled2DNarrow32Kernel<X, Y, Z><<<blocks, 256, kNarrow32Smem, *stream>>>(a, b, c, layout, alpha, beta);
+        return;
+      }
+    }
     const LongType narrowNTiles = (layout.n - 1) / 16 + 1;
     const LongType narrowTiles = narrowNTiles * ((layout.m - 1) / 16 + 1);
     const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, narrowTiles));

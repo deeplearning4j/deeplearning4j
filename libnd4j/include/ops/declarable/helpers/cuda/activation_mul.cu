@@ -174,7 +174,31 @@ static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulContigVec8Kernel(
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
-    for (LongType i = first; i < vec8Len; i += stride) {
+    const LongType stride2 = stride << 1;
+    LongType i = first;
+    for (; i + stride < vec8Len; i += stride2) {
+        const LongType b0 = i << 3;
+        const LongType b1 = (i + stride) << 3;
+        T g8_0[8], u8_0[8], g8_1[8], u8_1[8];
+        T o8_0[8], o8_1[8];
+        actMulLoad8<T>(gate + b0, g8_0);
+        actMulLoad8<T>(up + b0, u8_0);
+        actMulLoad8<T>(gate + b1, g8_1);
+        actMulLoad8<T>(up + b1, u8_1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const T silu0 = simdOps::Swish<T>::op(g8_0[k], nullptr);
+            o8_0[k] = static_cast<T>(static_cast<AccT>(silu0) * static_cast<AccT>(u8_0[k]));
+        }
+        actMulStore8<T>(output + b0, o8_0);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const T silu1 = simdOps::Swish<T>::op(g8_1[k], nullptr);
+            o8_1[k] = static_cast<T>(static_cast<AccT>(silu1) * static_cast<AccT>(u8_1[k]));
+        }
+        actMulStore8<T>(output + b1, o8_1);
+    }
+    for (; i < vec8Len; i += stride) {
         const LongType base = i << 3;
         T g8[8];
         T u8[8];
@@ -780,7 +804,40 @@ static SD_KERNEL __launch_bounds__(256, 4) void geluTanhAndMulKernel(const X* ga
                 ((reinterpret_cast<uintptr_t>(output) & 15u) == 0);
             if (aligned8) {
                 const LongType vecLen = len >> 3;
-                for (LongType i = first; i < vecLen; i += stride) {
+                const LongType stride2 = stride << 1;
+                LongType i = first;
+                for (; i + stride < vecLen; i += stride2) {
+                    const LongType b0 = i << 3;
+                    const LongType b1 = (i + stride) << 3;
+                    const uint4 gRaw0 = __ldg(reinterpret_cast<const uint4*>(gate + b0));
+                    const uint4 uRaw0 = __ldg(reinterpret_cast<const uint4*>(up + b0));
+                    const uint4 gRaw1 = __ldg(reinterpret_cast<const uint4*>(gate + b1));
+                    const uint4 uRaw1 = __ldg(reinterpret_cast<const uint4*>(up + b1));
+                    X g8_0[8], g8_1[8];
+                    Y u8_0[8], u8_1[8];
+                    Z o8_0[8], o8_1[8];
+                    memcpy(g8_0, &gRaw0, 16);
+                    memcpy(u8_0, &uRaw0, 16);
+                    memcpy(g8_1, &gRaw1, 16);
+                    memcpy(u8_1, &uRaw1, 16);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const X gelu0 = geluTanhGateValue<X>(g8_0[k]);
+                        o8_0[k] = static_cast<Z>(static_cast<AccT>(gelu0) * static_cast<AccT>(u8_0[k]));
+                    }
+                    uint4 packed0;
+                    memcpy(&packed0, o8_0, 16);
+                    *reinterpret_cast<uint4*>(output + b0) = packed0;
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const X gelu1 = geluTanhGateValue<X>(g8_1[k]);
+                        o8_1[k] = static_cast<Z>(static_cast<AccT>(gelu1) * static_cast<AccT>(u8_1[k]));
+                    }
+                    uint4 packed1;
+                    memcpy(&packed1, o8_1, 16);
+                    *reinterpret_cast<uint4*>(output + b1) = packed1;
+                }
+                for (; i < vecLen; i += stride) {
                     const LongType base = i << 3;
                     const uint4 gRaw = __ldg(reinterpret_cast<const uint4*>(gate + base));
                     const uint4 uRaw = __ldg(reinterpret_cast<const uint4*>(up + base));
@@ -857,7 +914,25 @@ static void geluTanhAndMulLauncher(NDArray* gate, NDArray* up, NDArray* output, 
         shape::strideDescendingCAscendingF(up->shapeInfo()) &&
         shape::strideDescendingCAscendingF(output->shapeInfo());
 
-    geluTanhAndMulKernel<X, Y, Z><<<dims.x, dims.y, dims.z, *stream>>>(
+    unsigned int launchGrid = dims.x;
+    if (contiguous) {
+        const auto* gPtr = reinterpret_cast<const X*>(gate->specialBuffer());
+        const auto* uPtr = reinterpret_cast<const Y*>(up->specialBuffer());
+        const auto* zPtr = reinterpret_cast<const Z*>(output->specialBuffer());
+        if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+            if (((len & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(uPtr) & 15u) == 0u) &&
+                ((reinterpret_cast<uintptr_t>(zPtr) & 15u) == 0u)) {
+                const LongType vecLen = len >> 3;
+                const LongType needed = (vecLen + dims.y - 1) / dims.y;
+                launchGrid = static_cast<unsigned int>(
+                    std::min<LongType>(static_cast<LongType>(dims.x), std::max<LongType>(1, needed)));
+            }
+        }
+    }
+
+    geluTanhAndMulKernel<X, Y, Z><<<launchGrid, dims.y, dims.z, *stream>>>(
         reinterpret_cast<const X*>(gate->specialBuffer()), reinterpret_cast<const Y*>(up->specialBuffer()),
         reinterpret_cast<Z*>(output->specialBuffer()), gate->specialShapeInfo(), up->specialShapeInfo(),
         output->specialShapeInfo(), len, contiguous);
