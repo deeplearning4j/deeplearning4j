@@ -133,6 +133,10 @@ namespace sd {
 
 void dspPublishThreadCompletionEvent(void* streamPtr);
 
+namespace memory {
+bool isCudaPoolStreamOrderedAllocation(void* ptr);
+}  // namespace memory
+
 namespace graph {
 
 // Declared at namespace scope so MSVC/nvcc on Windows binds them to `sd::graph`
@@ -5468,6 +5472,20 @@ void NativeDynamicShapePlan::platformMigrateWeightsAndClearCaches() {
       }
       if (ptrAttrs.type != cudaMemoryTypeDevice) {
         skippedNonDevice++;
+        continue;
+      }
+
+      // On NVIDIA CUDA, allocateDirect() allocates via cudaMallocAsync from the
+      // exact same default cudaMemPool_t as CudaMemoryPool::allocate(), and
+      // CudaMemoryPool::free() already defers stream-ordered frees during capture.
+      // Copying a buffer that is already a live stream-ordered pool allocation into
+      // allocateDirect() does zero pool defragmentation while mutating its device
+      // address and burning multi-GB synchronous D2D copies (e.g., 32x256 MiB KV
+      // caches = 8.59 GB / 74 ms between chunked prefill plans). Keep the device
+      // recorded for trimPool() and skip the redundant pool-to-same-pool copy.
+      if (memory::isCudaPoolStreamOrderedAllocation(oldPtr)) {
+        if (ptrAttrs.device >= 0) migrationDevices.insert(ptrAttrs.device);
+        skippedDirect++;
         continue;
       }
 

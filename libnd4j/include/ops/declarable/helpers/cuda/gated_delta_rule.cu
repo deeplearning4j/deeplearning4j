@@ -3840,6 +3840,61 @@ SD_KERNEL __launch_bounds__(256, 4) static void gdnNormalizeQkPairKernel(
             T* __restrict__ qOutRow = qDst + row * 128;
             T* __restrict__ kOutRow = kDst + row * 128;
 
+            if constexpr (std::is_same<T, float>::value) {
+                const bool aligned16 =
+                    (((reinterpret_cast<uintptr_t>(qRow) | reinterpret_cast<uintptr_t>(kRow) |
+                       reinterpret_cast<uintptr_t>(qOutRow) | reinterpret_cast<uintptr_t>(kOutRow)) & 15u) == 0u);
+                if (aligned16) {
+                    const float4 qv = __ldcs(reinterpret_cast<const float4*>(qRow) + lane);
+                    const float4 kv = __ldcs(reinterpret_cast<const float4*>(kRow) + lane);
+
+                    AccT qSq = static_cast<AccT>(0);
+                    qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv.x, qv.x));
+                    qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv.y, qv.y));
+                    qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv.z, qv.z));
+                    qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv.w, qv.w));
+
+                    AccT kSq = static_cast<AccT>(0);
+                    kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv.x, kv.x));
+                    kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv.y, kv.y));
+                    kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv.z, kv.z));
+                    kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv.w, kv.w));
+
+                    #pragma unroll
+                    for (unsigned int offset = 16; offset > 0; offset >>= 1) {
+                        qSq = reproducible::add<AccT>(qSq, __shfl_xor_sync(0xffffffffu, qSq, offset));
+                        kSq = reproducible::add<AccT>(kSq, __shfl_xor_sync(0xffffffffu, kSq, offset));
+                    }
+                    const AccT qInv = reproducible::multiply<AccT>(
+                        qScale,
+                        reproducible::divide<AccT>(
+                            static_cast<AccT>(1),
+                            sd::math::sd_sqrt<AccT, AccT>(
+                                reproducible::add<AccT>(reproducible::divide<AccT>(qSq, static_cast<AccT>(128)), eps))));
+                    const AccT kInv = reproducible::multiply<AccT>(
+                        kScale,
+                        reproducible::divide<AccT>(
+                            static_cast<AccT>(1),
+                            sd::math::sd_sqrt<AccT, AccT>(
+                                reproducible::add<AccT>(reproducible::divide<AccT>(kSq, static_cast<AccT>(128)), eps))));
+
+                    float4 qOut;
+                    qOut.x = reproducible::multiply<AccT>(qv.x, qInv);
+                    qOut.y = reproducible::multiply<AccT>(qv.y, qInv);
+                    qOut.z = reproducible::multiply<AccT>(qv.z, qInv);
+                    qOut.w = reproducible::multiply<AccT>(qv.w, qInv);
+                    float4 kOut;
+                    kOut.x = reproducible::multiply<AccT>(kv.x, kInv);
+                    kOut.y = reproducible::multiply<AccT>(kv.y, kInv);
+                    kOut.z = reproducible::multiply<AccT>(kv.z, kInv);
+                    kOut.w = reproducible::multiply<AccT>(kv.w, kInv);
+
+                    __stcs(reinterpret_cast<float4*>(qOutRow) + lane, qOut);
+                    __stcs(reinterpret_cast<float4*>(kOutRow) + lane, kOut);
+                    continue;
+                }
+            }
+
             const AccT q0 = loadVal(qRow + lane);
             const AccT q1 = loadVal(qRow + lane + 32);
             const AccT q2 = loadVal(qRow + lane + 64);

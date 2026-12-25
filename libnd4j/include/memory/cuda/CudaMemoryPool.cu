@@ -3524,6 +3524,19 @@ bool CudaMemoryPool::isDirectAllocation(void* ptr) const {
   return directAllocations_.count(ptr) > 0 || directAsyncAllocations_.count(ptr) > 0;
 }
 
+bool isCudaPoolStreamOrderedAllocation(void* ptr) {
+#if defined(HAVE_ZLUDA_HIP_MEMORY_BRIDGE)
+  (void)ptr;
+  return false;
+#else
+  auto& pool = CudaMemoryPool::getInstance();
+  if (ptr == nullptr || !pool.isEnabled()) return false;
+  if (pool.isInCaptureWorkspace(ptr)) return false;
+  std::lock_guard<std::mutex> lock(allocationReadinessMutex);
+  return allocationReadiness.count(reinterpret_cast<uintptr_t>(ptr)) != 0;
+#endif
+}
+
 void CudaMemoryPool::releaseAll() {
   // Signal all concurrent free() calls to become no-ops BEFORE touching any maps.
   // GC finalizer threads may be in CudaMemoryPool::free() right now, walking the
