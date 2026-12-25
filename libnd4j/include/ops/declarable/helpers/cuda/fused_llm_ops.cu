@@ -459,6 +459,94 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEBackwardKernel(
 // Fused RoPE with pre-computed cos/sin (cached variant)
 //////////////////////////////////////////////////////////////////////////////
 
+// Vectorized 4-pair split-half (ropeType != 1) cached RoPE kernel: 4x fewer threads, 32-bit
+// index math, 4-element coalesced loads/stores (uint2 for FP16/BF16, float4 for FP32), and
+// bit-identical ropeRotatePair<AccT> arithmetic. Safe for in-place input == output.
+template <typename T, typename CS = T>
+SD_KERNEL __launch_bounds__(256, 4) void fusedRoPECachedVec4Kernel(
+    const T* input,
+    const CS* __restrict__ cosValues,
+    const CS* __restrict__ sinValues,
+    T* output,
+    const uint32_t seqLen,
+    const uint32_t numHeads,
+    const uint32_t headDim,
+    const uint32_t halfDimVec4,
+    const uint32_t totalVec4,
+    const LongType cosStride0,
+    const LongType cosStride1,
+    const LongType sinStride0,
+    const LongType sinStride1) {
+  const uint32_t idx = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) +
+                       static_cast<uint32_t>(threadIdx.x);
+  if (idx >= totalVec4) return;
+
+  using AccT = typename simdOps::AggregateType<T>::type;
+
+  const uint32_t pVec = idx % halfDimVec4;
+  uint32_t rem = idx / halfDimVec4;
+  const uint32_t h = rem % numHeads;
+  rem /= numHeads;
+  const uint32_t s = rem % seqLen;
+  const uint32_t b = rem / seqLen;
+
+  const uint32_t pairBase = pVec << 2;
+  const uint32_t halfDim = headDim >> 1;
+  const LongType rowBase =
+      (static_cast<LongType>(b) * seqLen + s) * numHeads + h;
+  const LongType idx1 = rowBase * headDim + pairBase;
+  const LongType idx2 = idx1 + halfDim;
+
+  const LongType cosBase = static_cast<LongType>(b) * cosStride0 + static_cast<LongType>(s) * cosStride1 + pairBase;
+  const LongType sinBase = static_cast<LongType>(b) * sinStride0 + static_cast<LongType>(s) * sinStride1 + pairBase;
+
+  T x1[4], x2[4], o1[4], o2[4];
+  if constexpr (std::is_same<T, float>::value) {
+    const float4 v1 = *reinterpret_cast<const float4*>(input + idx1);
+    const float4 v2 = *reinterpret_cast<const float4*>(input + idx2);
+    x1[0] = v1.x; x1[1] = v1.y; x1[2] = v1.z; x1[3] = v1.w;
+    x2[0] = v2.x; x2[1] = v2.y; x2[2] = v2.z; x2[3] = v2.w;
+  } else if constexpr (sizeof(T) == 2) {
+    const uint2 v1 = *reinterpret_cast<const uint2*>(input + idx1);
+    const uint2 v2 = *reinterpret_cast<const uint2*>(input + idx2);
+    memcpy(x1, &v1, 8);
+    memcpy(x2, &v2, 8);
+  } else {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      x1[k] = input[idx1 + k];
+      x2[k] = input[idx2 + k];
+    }
+  }
+
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const AccT cosVal = static_cast<AccT>(cosValues[cosBase + k]);
+    const AccT sinVal = static_cast<AccT>(sinValues[sinBase + k]);
+    AccT first, second;
+    ropeRotatePair<AccT>(static_cast<AccT>(x1[k]), static_cast<AccT>(x2[k]), cosVal, sinVal, first, second);
+    o1[k] = static_cast<T>(first);
+    o2[k] = static_cast<T>(second);
+  }
+
+  if constexpr (std::is_same<T, float>::value) {
+    *reinterpret_cast<float4*>(output + idx1) = make_float4(o1[0], o1[1], o1[2], o1[3]);
+    *reinterpret_cast<float4*>(output + idx2) = make_float4(o2[0], o2[1], o2[2], o2[3]);
+  } else if constexpr (sizeof(T) == 2) {
+    uint2 p1, p2;
+    memcpy(&p1, o1, 8);
+    memcpy(&p2, o2, 8);
+    *reinterpret_cast<uint2*>(output + idx1) = p1;
+    *reinterpret_cast<uint2*>(output + idx2) = p2;
+  } else {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      output[idx1 + k] = o1[k];
+      output[idx2 + k] = o2[k];
+    }
+  }
+}
+
 template <typename T, typename CS = T>
 SD_KERNEL __launch_bounds__(256, 2) void fusedRoPECachedKernel(
     const T* __restrict__ input,
@@ -932,6 +1020,30 @@ static void fusedRoPECachedLaunch_(NDArray* input, NDArray* cosValues, NDArray* 
                                    LongType cosStride0, LongType cosStride1, LongType cosStride2,
                                    LongType sinStride0, LongType sinStride1, LongType sinStride2, int ropeType,
                                    int numBlocks, int threadsPerBlock, cudaStream_t stream) {
+  if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
+    const LongType halfDim = headDim >> 1;
+    const LongType totalVec4 = batch * seqLen * numHeads * (halfDim >> 2);
+    const size_t vecAlign = sizeof(T) * 4;
+    if (ropeType != 1 && (halfDim & 3) == 0 && halfDim > 0 &&
+        cosStride2 == 1 && sinStride2 == 1 &&
+        totalVec4 > 0 && totalVec4 <= 0x7FFFFFFFLL &&
+        batch <= 0x7FFFFFFFLL && seqLen <= 0x7FFFFFFFLL && numHeads <= 0x7FFFFFFFLL && headDim <= 0x7FFFFFFFLL &&
+        ((reinterpret_cast<uintptr_t>(input->specialBuffer()) & (vecAlign - 1u)) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & (vecAlign - 1u)) == 0u)) {
+      const int vecThreads = 256;
+      const int vecBlocks = static_cast<int>((totalVec4 + vecThreads - 1) / vecThreads);
+      fusedRoPECachedVec4Kernel<T, CS><<<vecBlocks, vecThreads, 0, stream>>>(
+          reinterpret_cast<const T*>(input->specialBuffer()),
+          reinterpret_cast<const CS*>(cosValues->specialBuffer()),
+          reinterpret_cast<const CS*>(sinValues->specialBuffer()),
+          reinterpret_cast<T*>(output->specialBuffer()),
+          static_cast<uint32_t>(seqLen), static_cast<uint32_t>(numHeads),
+          static_cast<uint32_t>(headDim), static_cast<uint32_t>(halfDim >> 2),
+          static_cast<uint32_t>(totalVec4),
+          cosStride0, cosStride1, sinStride0, sinStride1);
+      return;
+    }
+  }
   fusedRoPECachedKernel<T, CS><<<numBlocks, threadsPerBlock, 0, stream>>>(
       reinterpret_cast<const T*>(input->specialBuffer()),
       reinterpret_cast<const CS*>(cosValues->specialBuffer()),

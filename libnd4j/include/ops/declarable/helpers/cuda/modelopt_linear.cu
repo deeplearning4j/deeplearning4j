@@ -1922,6 +1922,67 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
   }
 }
 
+// SMEM-tiled 128x4 weight-scale swizzler: coalesced 64B global reads across 16 consecutive
+// kTiles (4 sfCols each = 1 uint32_t), exact E4M3 positive-finite validation in registers,
+// and 100% coalesced 128-bit uint4 global stores (512B contiguous per warp) into cuBLASLt's
+// 128x4 swizzled scale layout — eliminates the 512B-strided scattered stores of Vec4Kernel.
+SD_KERNEL __launch_bounds__(256, 4) static void modelOptSwizzleWScale128x4TiledKernel(
+    const uint32_t* __restrict__ wScaleU32,
+    uint32_t* __restrict__ wScaleSwizzledU32,
+    LongType columns, LongType paddedColumns,
+    LongType kTiles, LongType paddedKTiles) {
+  // Stride 132 uint32_t = 528B: 16B-aligned for uint4 reads and gcd(33, 8) == 1 to minimize bank conflicts.
+  __shared__ alignas(16) uint32_t smem[16][132];
+  const LongType nTiles = paddedColumns >> 7;
+  const LongType ktGroups = (paddedKTiles + 15) >> 4;
+  const LongType totalWork = nTiles * ktGroups;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int tx = tid & 15;       // 0..15 across kt
+  const int ty = tid >> 4;       // 0..15 across rows
+  const int warpId = tid >> 5;   // 0..7
+  const int lane = tid & 31;     // 0..31
+
+  for (LongType work = static_cast<LongType>(blockIdx.x); work < totalWork;
+       work += static_cast<LongType>(gridDim.x)) {
+    const LongType nTile = work / ktGroups;
+    const LongType ktGroup = work - nTile * ktGroups;
+    const LongType nBase = nTile << 7;
+    const LongType ktBase = ktGroup << 4;
+    const LongType kt = ktBase + tx;
+
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      const int ln = (r << 4) + ty;
+      const LongType n = nBase + ln;
+      uint32_t v = 0u;
+      if (n < columns && kt < kTiles) {
+        v = __ldg(wScaleU32 + n * kTiles + kt);
+        const uint32_t b0 = v & 0xFFu;
+        const uint32_t b1 = (v >> 8) & 0xFFu;
+        const uint32_t b2 = (v >> 16) & 0xFFu;
+        const uint32_t b3 = (v >> 24) & 0xFFu;
+        if (((b0 - 1u) >= 126u) | ((b1 - 1u) >= 126u) | ((b2 - 1u) >= 126u) | ((b3 - 1u) >= 126u)) {
+          __trap();
+        }
+      }
+      smem[tx][((ln & 31) << 2) + (ln >> 5)] = v;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int t = warpId + (pass << 3);
+      const LongType ktOut = ktBase + t;
+      if (ktOut < paddedKTiles) {
+        const LongType tileIdx = nTile * paddedKTiles + ktOut;
+        reinterpret_cast<uint4*>(wScaleSwizzledU32 + (tileIdx << 7))[lane] =
+            reinterpret_cast<const uint4*>(smem[t])[lane];
+      }
+    }
+    if (work + static_cast<LongType>(gridDim.x) < totalWork) __syncthreads();
+  }
+}
+
 SD_KERNEL static void modelOptSwizzleWScale128x4Vec4Kernel(const uint32_t* __restrict__ wScaleU32,
                                                            uint32_t* __restrict__ wScaleSwizzledU32,
                                                            LongType columns, LongType paddedColumns,
@@ -2056,7 +2117,20 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
       xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
       paddedKBlocks);
 
-  if ((kBlocks & 3) == 0 && (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
+  if ((kBlocks & 3) == 0 && (paddedColumns & 127) == 0 &&
+      (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
+      (reinterpret_cast<uintptr_t>(wScaleSwizzledPtr) & 15u) == 0u) {
+    const LongType kTiles = kBlocks >> 2;
+    const LongType paddedKTiles = paddedKBlocks >> 2;
+    const LongType nTiles = paddedColumns >> 7;
+    const LongType ktGroups = (paddedKTiles + 15) >> 4;
+    const LongType totalWork = nTiles * ktGroups;
+    const unsigned int wsBlocks = totalWork < maxBlocks ? static_cast<unsigned int>(totalWork > 0 ? totalWork : 1)
+                                                        : maxBlocks;
+    modelOptSwizzleWScale128x4TiledKernel<<<wsBlocks, threads, 0, *stream>>>(
+        reinterpret_cast<const uint32_t*>(wScalePtr), reinterpret_cast<uint32_t*>(wScaleSwizzledPtr), columns,
+        paddedColumns, kTiles, paddedKTiles);
+  } else if ((kBlocks & 3) == 0 && (reinterpret_cast<uintptr_t>(wScalePtr) & 3u) == 0u &&
       (reinterpret_cast<uintptr_t>(wScaleSwizzledPtr) & 3u) == 0u) {
     const LongType kTiles = kBlocks >> 2;
     const LongType paddedKTiles = paddedKBlocks >> 2;
