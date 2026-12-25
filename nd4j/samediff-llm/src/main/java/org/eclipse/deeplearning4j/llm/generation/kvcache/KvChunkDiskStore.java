@@ -242,7 +242,15 @@ public class KvChunkDiskStore implements AutoCloseable {
         final int layerIndex;
         final DataType dtype;
         final long[] shape;
-        final byte[] bytes;
+        INDArray snapshot;
+        byte[] bytes;
+
+        LayerPayload(int layerIndex, DataType dtype, long[] shape, INDArray snapshot) {
+            this.layerIndex = layerIndex;
+            this.dtype = dtype;
+            this.shape = shape;
+            this.snapshot = snapshot;
+        }
 
         LayerPayload(int layerIndex, DataType dtype, long[] shape, byte[] bytes) {
             this.layerIndex = layerIndex;
@@ -250,19 +258,70 @@ public class KvChunkDiskStore implements AutoCloseable {
             this.shape = shape;
             this.bytes = bytes;
         }
+
+        void closeSnapshot() {
+            INDArray s = this.snapshot;
+            this.snapshot = null;
+            if (s != null && !s.wasClosed()) {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     private static final class RecurrentPayload {
         final String name;
         final DataType dtype;
         final long[] shape;
-        final byte[] bytes;
+        INDArray snapshot;
+        byte[] bytes;
+
+        RecurrentPayload(String name, DataType dtype, long[] shape, INDArray snapshot) {
+            this.name = name;
+            this.dtype = dtype;
+            this.shape = shape;
+            this.snapshot = snapshot;
+        }
 
         RecurrentPayload(String name, DataType dtype, long[] shape, byte[] bytes) {
             this.name = name;
             this.dtype = dtype;
             this.shape = shape;
             this.bytes = bytes;
+        }
+
+        void closeSnapshot() {
+            INDArray s = this.snapshot;
+            this.snapshot = null;
+            if (s != null && !s.wasClosed()) {
+                try {
+                    s.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static final class InFlightCoverage {
+        final int tokenCount;
+        final BitSet storedLayers;
+        final boolean hasRecurrentState;
+
+        InFlightCoverage(int tokenCount, BitSet storedLayers, boolean hasRecurrentState) {
+            this.tokenCount = tokenCount;
+            this.storedLayers = (BitSet) storedLayers.clone();
+            this.hasRecurrentState = hasRecurrentState;
+        }
+
+        boolean covers(int len, BitSet needed, boolean needRecurrent) {
+            if (tokenCount != len) return false;
+            if (needRecurrent && !hasRecurrentState) return false;
+            for (int i = needed.nextSetBit(0); i >= 0; i = needed.nextSetBit(i + 1)) {
+                if (!storedLayers.get(i)) return false;
+            }
+            return true;
         }
     }
 
@@ -276,11 +335,13 @@ public class KvChunkDiskStore implements AutoCloseable {
         final List<LayerPayload> layers;
         final List<RecurrentPayload> recurrentPayloads;
         final long estimatedBytes;
+        final int deviceId;
+        final InFlightCoverage coverage;
 
         PendingChunkWrite(String chunkKey, String prevKey, byte[] chunkHash, byte[] prevHash,
                           int tokenCount, BitSet storedLayers,
                           List<LayerPayload> layers, List<RecurrentPayload> recurrentPayloads,
-                          long estimatedBytes) {
+                          long estimatedBytes, int deviceId) {
             this.chunkKey = chunkKey;
             this.prevKey = prevKey;
             this.chunkHash = chunkHash;
@@ -290,6 +351,17 @@ public class KvChunkDiskStore implements AutoCloseable {
             this.layers = layers;
             this.recurrentPayloads = recurrentPayloads;
             this.estimatedBytes = estimatedBytes;
+            this.deviceId = deviceId;
+            this.coverage = new InFlightCoverage(tokenCount, storedLayers, !recurrentPayloads.isEmpty());
+        }
+
+        void closeSnapshots() {
+            for (LayerPayload lp : layers) {
+                lp.closeSnapshot();
+            }
+            for (RecurrentPayload rp : recurrentPayloads) {
+                rp.closeSnapshot();
+            }
         }
     }
 
@@ -315,6 +387,10 @@ public class KvChunkDiskStore implements AutoCloseable {
     private final AtomicLong queuedWriteBytes = new AtomicLong(0L);
     private final AtomicLong tmpSeq = new AtomicLong(0L);
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final java.util.concurrent.ConcurrentHashMap<String, InFlightCoverage> inFlightChunks =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final Set<PendingChunkWrite> activePendingWrites =
+            java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     // Observability stats
     private final AtomicLong diskHits = new AtomicLong(0L);
@@ -545,6 +621,8 @@ public class KvChunkDiskStore implements AutoCloseable {
         String prevKey = saltPrefix;
         int offset = 0;
         int chunkIdx = 0;
+        int deviceId = Nd4j.getAffinityManager().getDeviceForCurrentThread();
+        List<PendingChunkWrite> toEnqueue = new ArrayList<>();
 
         while (offset < coveredTokens) {
             int len = Math.min(chunkTokens, coveredTokens - offset);
@@ -570,13 +648,19 @@ public class KvChunkDiskStore implements AutoCloseable {
             } finally {
                 lock.readLock().unlock();
             }
+            if (!alreadyCovered) {
+                InFlightCoverage inFlight = inFlightChunks.get(chunkKey);
+                if (inFlight != null && inFlight.covers(len, layersToStore, storeRecurrent)) {
+                    alreadyCovered = true;
+                }
+            }
 
             if (!alreadyCovered) {
                 PendingChunkWrite pending = extractChunkWrite(
                         chunkKey, prevKey, chunkHash, prevHash, offset, len,
-                        layersToStore, srcBuffers, storeRecurrent ? recurrentState : null);
+                        layersToStore, srcBuffers, storeRecurrent ? recurrentState : null, deviceId);
                 if (pending != null) {
-                    enqueueWrite(pending);
+                    toEnqueue.add(pending);
                 }
             }
 
@@ -584,6 +668,15 @@ public class KvChunkDiskStore implements AutoCloseable {
             prevKey = chunkKey;
             offset = chunkEnd;
             chunkIdx++;
+        }
+
+        if (!toEnqueue.isEmpty()) {
+            // Single stream barrier ensures all async D2D dup('c') snapshots are visible
+            // to the background writer thread without stalling per-layer D2H on the request thread.
+            Nd4j.getExecutioner().commit();
+            for (PendingChunkWrite pending : toEnqueue) {
+                enqueueWrite(pending);
+            }
         }
     }
 
@@ -693,6 +786,12 @@ public class KvChunkDiskStore implements AutoCloseable {
         } catch (InterruptedException e) {
             writeExecutor.shutdownNow();
             Thread.currentThread().interrupt();
+        } finally {
+            for (PendingChunkWrite pending : activePendingWrites) {
+                pending.closeSnapshots();
+            }
+            activePendingWrites.clear();
+            inFlightChunks.clear();
         }
     }
 
@@ -752,12 +851,19 @@ public class KvChunkDiskStore implements AutoCloseable {
                                                 int tokenLen,
                                                 BitSet layersToStore,
                                                 INDArray[] srcBuffers,
-                                                Map<String, INDArray> recurrentState) {
+                                                Map<String, INDArray> recurrentState,
+                                                int deviceId) {
         long estimated = 0L;
-        int numLayers = schema.getNumLayers();
         for (int li = layersToStore.nextSetBit(0); li >= 0; li = layersToStore.nextSetBit(li + 1)) {
             estimated += (long) tokenLen * schema.getLayerKvHeads()[li] * schema.getLayerHeadDims()[li]
                     * schema.getLayerDtypes()[li].width();
+        }
+        if (recurrentState != null && !recurrentState.isEmpty()) {
+            for (INDArray arr : recurrentState.values()) {
+                if (arr != null && !arr.wasClosed()) {
+                    estimated += arr.length() * (long) arr.dataType().width();
+                }
+            }
         }
         if (queuedWriteBytes.get() + estimated > MAX_QUEUED_WRITE_BYTES) {
             diskDroppedWrites.incrementAndGet();
@@ -768,38 +874,58 @@ public class KvChunkDiskStore implements AutoCloseable {
         }
 
         List<LayerPayload> layerPayloads = new ArrayList<>(layersToStore.cardinality());
+        List<RecurrentPayload> recurrentPayloads = recurrentState != null && !recurrentState.isEmpty()
+                ? new ArrayList<>(recurrentState.size()) : Collections.emptyList();
         long actualBytes = 0L;
-        for (int li = layersToStore.nextSetBit(0); li >= 0; li = layersToStore.nextSetBit(li + 1)) {
-            INDArray src = srcBuffers[li];
-            INDArray slice = src.get(
-                    NDArrayIndex.all(),
-                    NDArrayIndex.interval(tokenStart, tokenStart + tokenLen),
-                    NDArrayIndex.all(),
-                    NDArrayIndex.all());
-            byte[] raw = extractRawBytes(slice);
-            layerPayloads.add(new LayerPayload(li, src.dataType(), slice.shape().clone(), raw));
-            actualBytes += raw.length;
-        }
-
-        List<RecurrentPayload> recurrentPayloads = Collections.emptyList();
-        if (recurrentState != null && !recurrentState.isEmpty()) {
-            recurrentPayloads = new ArrayList<>(recurrentState.size());
-            for (Map.Entry<String, INDArray> entry : recurrentState.entrySet()) {
-                INDArray arr = entry.getValue();
-                if (arr == null || arr.wasClosed()) continue;
-                byte[] raw = extractRawBytes(arr);
-                recurrentPayloads.add(new RecurrentPayload(
-                        entry.getKey(), arr.dataType(), arr.shape().clone(), raw));
-                actualBytes += raw.length;
+        try {
+            // Async D2D contiguous snapshot only — D2H ensureLocation(HOST) + byte[] copy runs
+            // asynchronously on writeExecutor so closeSession() never stalls the request thread.
+            for (int li = layersToStore.nextSetBit(0); li >= 0; li = layersToStore.nextSetBit(li + 1)) {
+                INDArray src = srcBuffers[li];
+                INDArray slice = src.get(
+                        NDArrayIndex.all(),
+                        NDArrayIndex.interval(tokenStart, tokenStart + tokenLen),
+                        NDArrayIndex.all(),
+                        NDArrayIndex.all());
+                INDArray snapshot = slice.dup('c');
+                long byteLen = snapshot.length() * (long) snapshot.dataType().width();
+                if (byteLen > Integer.MAX_VALUE) {
+                    snapshot.close();
+                    throw new IllegalStateException("Tensor byte length exceeds 2GB limit: " + byteLen);
+                }
+                layerPayloads.add(new LayerPayload(li, src.dataType(), snapshot.shape().clone(), snapshot));
+                actualBytes += byteLen;
             }
+
+            if (recurrentState != null && !recurrentState.isEmpty()) {
+                for (Map.Entry<String, INDArray> entry : recurrentState.entrySet()) {
+                    INDArray arr = entry.getValue();
+                    if (arr == null || arr.wasClosed()) continue;
+                    INDArray snapshot = arr.dup('c');
+                    long byteLen = snapshot.length() * (long) snapshot.dataType().width();
+                    if (byteLen > Integer.MAX_VALUE) {
+                        snapshot.close();
+                        throw new IllegalStateException("Tensor byte length exceeds 2GB limit: " + byteLen);
+                    }
+                    recurrentPayloads.add(new RecurrentPayload(
+                            entry.getKey(), arr.dataType(), snapshot.shape().clone(), snapshot));
+                    actualBytes += byteLen;
+                }
+            }
+        } catch (RuntimeException e) {
+            for (LayerPayload lp : layerPayloads) lp.closeSnapshot();
+            for (RecurrentPayload rp : recurrentPayloads) rp.closeSnapshot();
+            throw e;
         }
 
         return new PendingChunkWrite(chunkKey, prevKey, chunkHash, prevHash, tokenLen,
-                layersToStore, layerPayloads, recurrentPayloads, actualBytes);
+                layersToStore, layerPayloads, recurrentPayloads, actualBytes, deviceId);
     }
 
     private void enqueueWrite(PendingChunkWrite pending) {
         queuedWriteBytes.addAndGet(pending.estimatedBytes);
+        inFlightChunks.put(pending.chunkKey, pending.coverage);
+        activePendingWrites.add(pending);
         try {
             writeExecutor.execute(() -> {
                 try {
@@ -807,10 +933,16 @@ public class KvChunkDiskStore implements AutoCloseable {
                 } catch (Throwable t) {
                     log.warn("[KvChunkDiskStore] failed to persist chunk {}: {}", pending.chunkKey, t.getMessage());
                 } finally {
+                    pending.closeSnapshots();
+                    activePendingWrites.remove(pending);
+                    inFlightChunks.remove(pending.chunkKey, pending.coverage);
                     queuedWriteBytes.addAndGet(-pending.estimatedBytes);
                 }
             });
         } catch (RejectedExecutionException e) {
+            pending.closeSnapshots();
+            activePendingWrites.remove(pending);
+            inFlightChunks.remove(pending.chunkKey, pending.coverage);
             queuedWriteBytes.addAndGet(-pending.estimatedBytes);
             diskDroppedWrites.incrementAndGet();
             log.debug("[KvChunkDiskStore] write queue full; dropped chunk {}", pending.chunkKey);
@@ -818,6 +950,12 @@ public class KvChunkDiskStore implements AutoCloseable {
     }
 
     private void writeChunkToDisk(PendingChunkWrite pending) throws IOException {
+        if (pending.deviceId >= 0) {
+            try {
+                Nd4j.getAffinityManager().setDeviceForCurrentThread(pending.deviceId);
+            } catch (Exception ignored) {
+            }
+        }
         Path finalFile = namespaceDir.resolve(pending.chunkKey + CHUNK_EXT);
         Path tmpFile = namespaceDir.resolve(
                 pending.chunkKey + ".tmp." + ProcessHandle.current().pid() + "." + tmpSeq.incrementAndGet());
@@ -825,10 +963,24 @@ public class KvChunkDiskStore implements AutoCloseable {
         CRC32 crc = new CRC32();
         long payloadBytes = 0L;
         for (LayerPayload lp : pending.layers) {
+            if (lp.bytes == null && lp.snapshot != null) {
+                try {
+                    lp.bytes = extractRawBytes(lp.snapshot);
+                } finally {
+                    lp.closeSnapshot();
+                }
+            }
             crc.update(lp.bytes);
             payloadBytes += lp.bytes.length;
         }
         for (RecurrentPayload rp : pending.recurrentPayloads) {
+            if (rp.bytes == null && rp.snapshot != null) {
+                try {
+                    rp.bytes = extractRawBytes(rp.snapshot);
+                } finally {
+                    rp.closeSnapshot();
+                }
+            }
             crc.update(rp.bytes);
             payloadBytes += rp.bytes.length;
         }
