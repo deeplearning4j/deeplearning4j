@@ -481,7 +481,14 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
       for (int sl = 0; sl < MAX_SLICES; ++sl) {
         const int c = sl * 32 + lane;
         const NormAccT v = (useVec128 || c < headDim) ? static_cast<NormAccT>(inSrc[c]) : NormAccT(0);
-        w[sl] = sd::device::warpReduceSum<NormAccT>(v * v);
+        w[sl] = v * v;
+      }
+#pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int sl = 0; sl < MAX_SLICES; ++sl) {
+          w[sl] += __shfl_down_sync(0xffffffffu, w[sl], offset);
+        }
       }
 
       NormAccT invVal = NormAccT(0);

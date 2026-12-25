@@ -3764,7 +3764,23 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
     LongType K,
     LongType kBlocks,
     LongType paddedKBlocks) {
-    static_assert(sizeof(ActT) == 2, "MXFP8 activation quantizer requires HALF/BFLOAT16");
+    static_assert(sizeof(ActT) == 2 || std::is_same<ActT, float>::value,
+                  "MXFP8 activation quantizer requires HALF/BFLOAT16/FLOAT32");
+    struct ActFloat8 {
+        float4 lo;
+        float4 hi;
+    };
+    using RawVec = typename std::conditional<std::is_same<ActT, float>::value, ActFloat8, uint4>::type;
+    auto loadRaw = [](const ActT* ptr) -> RawVec {
+        if constexpr (std::is_same<ActT, float>::value) {
+            return ActFloat8{
+                __ldg(reinterpret_cast<const float4*>(ptr)),
+                __ldg(reinterpret_cast<const float4*>(ptr + 4))
+            };
+        } else {
+            return __ldg(reinterpret_cast<const uint4*>(ptr));
+        }
+    };
     __shared__ alignas(16) uint32_t sScale[128];  // 1 128x4 tile = 512 B
     const int tid = static_cast<int>(threadIdx.x);
     const int halfWarp = tid >> 4;    // 0..15 (16 rows per step)
@@ -3789,10 +3805,22 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
         const bool validK = (kBlk < kBlocks);
         const bool fullTile = (rowBase + 128 <= M) && validK;
 
-        auto quantizeRawRow = [&](LongType elemOff, int r, uint4 raw) {
+        auto quantizeRawRow = [&](LongType elemOff, int r, RawVec raw) {
             float f0, f1, f2, f3, f4, f5, f6, f7;
             float localMax;
-            if constexpr (std::is_same<ActT, float16>::value) {
+            if constexpr (std::is_same<ActT, float>::value) {
+                f0 = raw.lo.x; f1 = raw.lo.y; f2 = raw.lo.z; f3 = raw.lo.w;
+                f4 = raw.hi.x; f5 = raw.hi.y; f6 = raw.hi.z; f7 = raw.hi.w;
+                const float m01 = fmaxf(fabsf(f0), fabsf(f1));
+                const float m23 = fmaxf(fabsf(f2), fabsf(f3));
+                const float m45 = fmaxf(fabsf(f4), fabsf(f5));
+                const float m67 = fmaxf(fabsf(f6), fabsf(f7));
+                localMax = fmaxf(fmaxf(m01, m23), fmaxf(m45, m67));
+                if (__builtin_expect(!(localMax < 3.4e38f), 0)) {
+                    localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                    localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+                }
+            } else if constexpr (std::is_same<ActT, float16>::value) {
                 const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
                 const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
                 const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
@@ -3872,14 +3900,14 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
             LongType curOff = (rowBase + halfWarp) * K + kColOff;
             // Software-pipelined 8-step prefetch: overlap next-row uint4 __ldg latency
             // with the current row's FP8 conversion, STG.64, and warp scale shuffles.
-            uint4 rawCur = __ldg(reinterpret_cast<const uint4*>(act + curOff));
+            RawVec rawCur = loadRaw(act + curOff);
 #pragma unroll 1
             for (int step = 0; step < 8; ++step) {
                 const int r = (step << 4) + halfWarp;
                 const LongType nextOff = curOff + rowStride16;
-                uint4 rawNext;
+                RawVec rawNext;
                 if (step < 7) {
-                    rawNext = __ldg(reinterpret_cast<const uint4*>(act + nextOff));
+                    rawNext = loadRaw(act + nextOff);
                 }
                 quantizeRawRow(curOff, r, rawCur);
                 rawCur = rawNext;
@@ -3896,8 +3924,11 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
                 LongType elemOff = 0;
                 if (valid) {
                     elemOff = m * K + kColOff;
-                    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
-                    if constexpr (std::is_same<ActT, float16>::value) {
+                    const RawVec raw = loadRaw(act + elemOff);
+                    if constexpr (std::is_same<ActT, float>::value) {
+                        f0 = raw.lo.x; f1 = raw.lo.y; f2 = raw.lo.z; f3 = raw.lo.w;
+                        f4 = raw.hi.x; f5 = raw.hi.y; f6 = raw.hi.z; f7 = raw.hi.w;
+                    } else if constexpr (std::is_same<ActT, float16>::value) {
                         const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
                         const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
                         const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
@@ -3980,14 +4011,14 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     const int mode = qmatmulMxfp8PrefillMode();
     if (mode == 0) return false;
-    const long long minM = (mode == 1) ? 16 : 512;
-    if (M < minM) return false;
     const int device = context->getDeviceID();
     const DataType actType = act->dataType();
     const DataType outType = result->dataType();
+    const long long minM = (mode == 1 || actType == DataType::FLOAT32) ? 16 : 512;
+    if (M < minM) return false;
     if (MmulHelper::ltMatmulMxfp8KnownUnsupported(device, outType)) return false;
     if ((reinterpret_cast<uintptr_t>(act->specialBuffer()) & 15u) != 0u) return false;
-    if (actType != DataType::BFLOAT16 && actType != DataType::HALF) return false;
+    if (actType != DataType::BFLOAT16 && actType != DataType::HALF && actType != DataType::FLOAT32) return false;
 
     auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
     const LongType paddedM = ((static_cast<LongType>(M) + 127) / 128) * 128;
@@ -4058,6 +4089,10 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
             ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actGrid, 256, 0, *stream>>>(
                 static_cast<const bfloat16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
                 static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+        } else if (actType == DataType::FLOAT32) {
+            ggmlQuantizeActToMxfp8Kernel<float><<<actGrid, 256, 0, *stream>>>(
+                static_cast<const float*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
+                static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
         } else {
             ggmlQuantizeActToMxfp8Kernel<float16><<<actGrid, 256, 0, *stream>>>(
                 static_cast<const float16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
@@ -4104,9 +4139,10 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
 
     const DataType actType = act->dataType();
     const DataType outType = result->dataType();
-    // Only apply FP8 W8A8 prefill to low-precision HALF/BFLOAT16 model activations; explicit
-    // FLOAT32 activations preserve the FP16-TC / exact-FP32 contract.
-    if ((actType != DataType::BFLOAT16 && actType != DataType::HALF) ||
+    // Tier 0 (sm_100+ Blackwell MXFP8) also accelerates FLOAT32 activations produced by legacy
+    // staged HALF->FLOAT32 GGUF models; Tier 1/2 (sm_89 Ada per-row FP8) remains HALF/BFLOAT16
+    // only so explicit FLOAT32 activations preserve the FP16-TC / exact-FP32 contract on sm_89.
+    if ((actType != DataType::BFLOAT16 && actType != DataType::HALF && actType != DataType::FLOAT32) ||
         (outType != DataType::BFLOAT16 && outType != DataType::HALF && outType != DataType::FLOAT32)) {
         return false;
     }
@@ -4116,6 +4152,9 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
     // 1-pass Q4_K/Q6_K -> MXFP8 (E4M3FN + VEC32_UE8M0) directly into result with zero epilogue.
     if (tryLaunchQMatMulMxfp8Blackwell(context, act, wDev, result, M, N, K, quantType, stream, capturing)) {
         return true;
+    }
+    if (actType == DataType::FLOAT32) {
+        return false;
     }
 
     auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
