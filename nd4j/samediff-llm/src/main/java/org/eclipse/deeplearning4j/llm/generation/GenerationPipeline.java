@@ -5866,9 +5866,14 @@ public class GenerationPipeline implements AutoCloseable {
 
         // ── Store the completed prefill in the prefix cache ────────────────────────────────────────
         // We store the FULL prompt (not just suffix) so future requests with longer shared prefixes
-        // can get a bigger hit. The pool will handle deduplication via the radix trie.
-        storePrefillInPrefixCache(promptTokenIds, actualPrefillLen, staticKvBuffers,
-                kvInputNames, recurrentStateBuffers, recurrentStates);
+        // can get a bigger hit. For non-recurrent models, defer the KV copy/disk snapshot until after
+        // decode finishes (matching startSession()) so D2D/D2H copies and commit() never delay TTFT
+        // or contend with decode bandwidth (decode only appends at >= actualPrefillLen).
+        boolean deferSuffixPrefixStore = recurrentStates.isEmpty();
+        if (!deferSuffixPrefixStore) {
+            storePrefillInPrefixCache(promptTokenIds, actualPrefillLen, staticKvBuffers,
+                    kvInputNames, recurrentStateBuffers, recurrentStates);
+        }
 
         // ── Warmup decode step (STEP 3 of prefillWarmupAndFreeze) ────────────────────────────────
         // Use cachePosition = actualPrefillLen (the slot for the first decode token).
@@ -6129,6 +6134,10 @@ public class GenerationPipeline implements AutoCloseable {
         state.cancelRequested = false;
         state.terminalResult = null;
         state.closed = false;
+        if (deferSuffixPrefixStore && prefixBlockPool != null) {
+            state.deferredPrefixCachePromptIds = Arrays.copyOf(promptTokenIds, actualPrefillLen);
+            state.deferredPrefixCachePrefillLen = actualPrefillLen;
+        }
         // Draft-model drafter (see prefillWarmupAndFreeze): the draft prefills the whole prompt through its own
         // plan, so a prefix-cache hit on the target changes nothing for it.
         if (usesNativeDraft(decodePolicy)) {
@@ -6233,6 +6242,19 @@ public class GenerationPipeline implements AutoCloseable {
         }
         prefixBlockPool.storeCompletedPrefill(
                 promptTokenIds, prefillLen, staticKvBuffers, allLayerNames, recurrentSnapshot);
+    }
+
+    private void flushDeferredPrefixCacheStore(InGraphKvState state, ModelIOConfig.KVCacheNames kvInputNames) {
+        if (prefixBlockPool == null || state == null || state.deferredPrefixCachePromptIds == null
+                || state.staticKvBuffers == null || state.closed) {
+            return;
+        }
+        int[] deferredIds = state.deferredPrefixCachePromptIds;
+        int deferredLen = state.deferredPrefixCachePrefillLen;
+        state.deferredPrefixCachePromptIds = null;
+        state.deferredPrefixCachePrefillLen = 0;
+        storePrefillInPrefixCache(deferredIds, deferredLen, state.staticKvBuffers,
+                kvInputNames, state.recurrentStateBuffers, Collections.emptyList());
     }
 
     /**
@@ -6343,12 +6365,15 @@ public class GenerationPipeline implements AutoCloseable {
                         state.close();
                         throw decodeFailure;
                     }
+                    flushDeferredPrefixCacheStore(state, kvInputNames);
                     cachedFixedBufferState = state;
                     SameDiffMemoryUtils.trimAllDevicePools();
                     return result;
                 }
                 try {
-                    return runInGraphNativeDecode(state, maxNewTokens, false, startTime);
+                    GenerationResult result = runInGraphNativeDecode(state, maxNewTokens, false, startTime);
+                    flushDeferredPrefixCacheStore(state, kvInputNames);
+                    return result;
                 } finally {
                     state.close();
                 }
@@ -6380,14 +6405,22 @@ public class GenerationPipeline implements AutoCloseable {
             return state.terminalResult;
         }
         if (fixedBuffers) {
-            // Store the completed prefill in the prefix cache before returning (skip MTP/draft
-            // pipelines whose fixed-buffer prefill does not restore from prefixBlockPool).
+            // Store the completed prefill in the prefix cache (skip MTP/draft pipelines whose
+            // fixed-buffer prefill does not restore from prefixBlockPool). For non-recurrent
+            // models, defer the KV snapshot (D2D slab dup + L3 disk D2H + commit) until AFTER
+            // decode finishes (matching startSession()) so prefix-cache copies never add latency
+            // to TTFT or contend with decode bandwidth; decode only appends at >= actualPrefillLen.
+            boolean deferPrefixStore = false;
+            List<ModelIOConfig.RecurrentStatePair> recurrentStatesForCache = null;
             if (prefixBlockPool != null && state.staticKvBuffers != null
                     && state.mtpSession == null && state.draftModel == null) {
-                List<ModelIOConfig.RecurrentStatePair> recurrentStates =
-                        ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
-                storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
-                        state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStates);
+                recurrentStatesForCache = ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
+                if (recurrentStatesForCache.isEmpty()) {
+                    deferPrefixStore = true;
+                } else {
+                    storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
+                            state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStatesForCache);
+                }
             }
             GenerationResult result;
             try {
@@ -6399,6 +6432,10 @@ public class GenerationPipeline implements AutoCloseable {
                 cachedFixedBufferState = null;
                 throw decodeFailure;
             }
+            if (deferPrefixStore) {
+                storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
+                        state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStatesForCache);
+            }
             // Retain for the next generate; do NOT close here — the buffers/plan are reused in place.
             cachedFixedBufferState = state;
             // Return reserved-but-unused pool blocks so the device counters do not ratchet to
@@ -6409,16 +6446,27 @@ public class GenerationPipeline implements AutoCloseable {
             SameDiffMemoryUtils.trimAllDevicePools();
             return result;
         }
-        // Store the completed prefill in the prefix cache (skip MTP/draft pipelines)
+        // Store the completed prefill in the prefix cache (skip MTP/draft pipelines).
+        // Defer non-recurrent snapshots until after decode finishes so they never delay TTFT.
+        boolean deferPrefixStore = false;
+        List<ModelIOConfig.RecurrentStatePair> recurrentStatesForCache = null;
         if (prefixBlockPool != null && state.staticKvBuffers != null
                 && state.mtpSession == null && state.draftModel == null) {
-            List<ModelIOConfig.RecurrentStatePair> recurrentStates =
-                    ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
-            storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
-                    state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStates);
+            recurrentStatesForCache = ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
+            if (recurrentStatesForCache.isEmpty()) {
+                deferPrefixStore = true;
+            } else {
+                storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
+                        state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStatesForCache);
+            }
         }
         try {
-            return runInGraphNativeDecode(state, maxNewTokens, false, startTime);
+            GenerationResult result = runInGraphNativeDecode(state, maxNewTokens, false, startTime);
+            if (deferPrefixStore) {
+                storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
+                        state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStatesForCache);
+            }
+            return result;
         } finally {
             state.close();
         }
