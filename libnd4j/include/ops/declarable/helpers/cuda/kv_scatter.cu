@@ -1215,8 +1215,76 @@ void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
     publishKernelStatus(context, static_cast<void*>(stream));
 }
 
+// Persistent 4x-unrolled 1D contiguous uint4 BSHD KV-pair writer for batch==1 dense prefill slices:
+// eliminates thousands of 1-iteration per-token CTAs and 64-bit div/mod per token (6 CTAs/SM, 0 SMEM).
+template <typename X>
+SD_KERNEL __launch_bounds__(256, 6) void kvInPlaceWriteBSHDPairContigKernel(
+    const X* __restrict__ newK,
+    X* __restrict__ cacheK,
+    const X* __restrict__ newV,
+    X* __restrict__ cacheV,
+    const LongType* __restrict__ cachePosPtr,
+    const KvWindow windowK,
+    const KvWindow windowV,
+    LongType rowElemsK,
+    LongType rowElemsV,
+    int32_t* __restrict__ status) {
+    const LongType cachePos = *cachePosPtr;
+    const bool isV = (blockIdx.y != 0);
+    const KvWindow window = isV ? windowV : windowK;
+
+    if (!window.admits(cachePos)) {
+        if (blockIdx.x == 0 && threadIdx.x == 0) {
+            if (!isV || windowK.admits(cachePos)) {
+                recordKernelStatus(status, window.code, cachePos, window.maxStart());
+            }
+        }
+        return;
+    }
+
+    const LongType rowElems = isV ? rowElemsV : rowElemsK;
+    const LongType totalElems = window.rows * rowElems;
+    if (totalElems <= 0) return;
+
+    const X* __restrict__ srcPtr = isV ? newV : newK;
+    X* __restrict__ dstPtr = (isV ? cacheV : cacheK) + cachePos * rowElems;
+    const size_t totalBytes = static_cast<size_t>(totalElems) * sizeof(X);
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+
+    if (totalBytes >= 16u &&
+        ((reinterpret_cast<uintptr_t>(srcPtr) | reinterpret_cast<uintptr_t>(dstPtr)) & 15u) == 0u) {
+        const LongType vecCount = static_cast<LongType>(totalBytes >> 4);
+        const uint4* __restrict__ src4 = reinterpret_cast<const uint4*>(srcPtr);
+        uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dstPtr);
+        LongType i = tid;
+        const LongType stride4 = stride << 2;
+        for (; i + stride * 3 < vecCount; i += stride4) {
+            const uint4 v0 = __ldg(src4 + i);
+            const uint4 v1 = __ldg(src4 + i + stride);
+            const uint4 v2 = __ldg(src4 + i + (stride << 1));
+            const uint4 v3 = __ldg(src4 + i + stride * 3);
+            dst4[i] = v0;
+            dst4[i + stride] = v1;
+            dst4[i + (stride << 1)] = v2;
+            dst4[i + stride * 3] = v3;
+        }
+        for (; i < vecCount; i += stride) {
+            dst4[i] = __ldg(src4 + i);
+        }
+        const LongType doneElems = (vecCount << 4) / static_cast<LongType>(sizeof(X));
+        for (LongType j = doneElems + tid; j < totalElems; j += stride) {
+            dstPtr[j] = srcPtr[j];
+        }
+        return;
+    }
+    for (LongType j = tid; j < totalElems; j += stride) {
+        dstPtr[j] = srcPtr[j];
+    }
+}
+
 template <typename X, typename Y>
-SD_KERNEL __launch_bounds__(256, 4) void kvInPlaceWriteBSHDPairKernel(const X* __restrict__ newK,
+SD_KERNEL __launch_bounds__(256, 6) void kvInPlaceWriteBSHDPairKernel(const X* __restrict__ newK,
                                              Y* __restrict__ cacheK,
                                              const X* __restrict__ newV,
                                              Y* __restrict__ cacheV,
@@ -1329,13 +1397,38 @@ static void kvInPlaceWriteBSHDPairCudaLauncher(const cudaStream_t* stream,
                                                 LongType srcV0, LongType srcV1, LongType srcV2, LongType srcV3,
                                                 LongType dstV0, LongType dstV1, LongType dstV2, LongType dstV3,
                                                 int32_t* status) {
+    if constexpr (std::is_same<X, Y>::value) {
+        const LongType rowElemsK = outerDimK * innerDimK;
+        const LongType rowElemsV = outerDimV * innerDimV;
+        if (batch == 1 && windowK.rows > 1 &&
+            srcK3 == 1 && dstK3 == 1 && srcK2 == innerDimK && dstK2 == innerDimK &&
+            srcK1 == rowElemsK && dstK1 == rowElemsK &&
+            srcV3 == 1 && dstV3 == 1 && srcV2 == innerDimV && dstV2 == innerDimV &&
+            srcV1 == rowElemsV && dstV1 == rowElemsV) {
+            const LongType maxElems = windowK.rows * (rowElemsK > rowElemsV ? rowElemsK : rowElemsV);
+            const LongType vecCount = (maxElems * static_cast<LongType>(sizeof(X))) >> 4;
+            const LongType neededBlocks = (vecCount + 1023LL) >> 10;  // 4 uint4/thread * 256 threads
+            const unsigned int contigBlocks = neededBlocks > 288LL
+                ? 288u
+                : static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1);
+            const dim3 contigGrid(contigBlocks, 2u, 1u);
+            kvInPlaceWriteBSHDPairContigKernel<X><<<contigGrid, 256u, 0, *stream>>>(
+                reinterpret_cast<const X*>(vNewK), reinterpret_cast<X*>(vCacheK),
+                reinterpret_cast<const X*>(vNewV), reinterpret_cast<X*>(vCacheV),
+                reinterpret_cast<const LongType*>(cachePosPtr),
+                windowK, windowV, rowElemsK, rowElemsV, status);
+            DebugHelper::checkGlobalErrorCode("kvInPlaceWriteBSHDPairContig kernel failed");
+            return;
+        }
+    }
+
     const LongType numSlices = batch * windowK.rows;
     const LongType blocks = numSlices > 0 ? numSlices : 1;
     const dim3 launchDims = getLaunchDims("kv_scatter");
     const unsigned int threads = launchDims.y > 256u ? 256u : launchDims.y;
     const dim3 grid(static_cast<unsigned int>(blocks), 2u, 1u);
 
-    kvInPlaceWriteBSHDPairKernel<X, Y><<<grid, threads, launchDims.z, *stream>>>(
+    kvInPlaceWriteBSHDPairKernel<X, Y><<<grid, threads, 0, *stream>>>(
         reinterpret_cast<const X*>(vNewK), reinterpret_cast<Y*>(vCacheK),
         reinterpret_cast<const X*>(vNewV), reinterpret_cast<Y*>(vCacheV),
         reinterpret_cast<const LongType*>(cachePosPtr),

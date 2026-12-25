@@ -2404,7 +2404,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToFp8PerRowKernel(
 // For 16B-aligned FP16/BF16 rows with K <= 8192 (16 KiB), caches the uint4 row in shared memory
 // during Pass 1 so Pass 2 performs zero DRAM re-reads.
 template <typename ActT>
-SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel(
+SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToFp8PerRowKernel(
     const ActT* __restrict__ act,
     uint8_t* __restrict__ actFp8Out,
     float* __restrict__ xRowScaleOut,
@@ -2435,6 +2435,65 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel
         if constexpr (std::is_same<ActT, float16>::value || std::is_same<ActT, bfloat16>::value) {
             if (vecFast) {
                 const auto* srcVec = reinterpret_cast<const uint4*>(srcRow);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                uint32_t accMax = 0u;
+                for (LongType i = tid; i < vecs; i += static_cast<int>(blockDim.x)) {
+                    const uint4 raw = __ldg(srcVec + i);
+                    if (useSmemCache) sRowCache[i] = raw;
+                    const uint32_t m01 = raw.x & 0x7FFF7FFFu;
+                    const uint32_t m23 = raw.y & 0x7FFF7FFFu;
+                    const uint32_t m45 = raw.z & 0x7FFF7FFFu;
+                    const uint32_t m67 = raw.w & 0x7FFF7FFFu;
+                    uint32_t p0, p1, p;
+                    if constexpr (std::is_same<ActT, float16>::value) {
+                        asm("max.f16x2 %0, %1, %2;" : "=r"(p0) : "r"(m01), "r"(m23));
+                        asm("max.f16x2 %0, %1, %2;" : "=r"(p1) : "r"(m45), "r"(m67));
+                        asm("max.f16x2 %0, %1, %2;" : "=r"(p)  : "r"(p0), "r"(p1));
+                        asm("max.f16x2 %0, %1, %2;" : "=r"(accMax) : "r"(accMax), "r"(p));
+                    } else {
+                        asm("max.bf16x2 %0, %1, %2;" : "=r"(p0) : "r"(m01), "r"(m23));
+                        asm("max.bf16x2 %0, %1, %2;" : "=r"(p1) : "r"(m45), "r"(m67));
+                        asm("max.bf16x2 %0, %1, %2;" : "=r"(p)  : "r"(p0), "r"(p1));
+                        asm("max.bf16x2 %0, %1, %2;" : "=r"(accMax) : "r"(accMax), "r"(p));
+                    }
+                }
+                if constexpr (std::is_same<ActT, float16>::value) {
+                    const float2 pm = __half22float2(*reinterpret_cast<const __half2*>(&accMax));
+                    localMax = fmaxf(pm.x, pm.y);
+                } else {
+                    localMax = fmaxf(__uint_as_float((accMax & 0xFFFFu) << 16),
+                                     __uint_as_float(accMax & 0xFFFF0000u));
+                }
+                constexpr float kFiniteLimit = std::is_same<ActT, float16>::value ? 65536.0f : 3.4e38f;
+                if (__builtin_expect(!(localMax < kFiniteLimit), 0)) {
+                    localMax = 0.0f;
+                    for (LongType i = tid; i < vecs; i += static_cast<int>(blockDim.x)) {
+                        const uint4 raw = useSmemCache ? sRowCache[i] : __ldg(srcVec + i);
+                        float f[8];
+                        if constexpr (std::is_same<ActT, float16>::value) {
+                            const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                            const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                            const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                            const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                            f[0] = fabsf(a01.x); f[1] = fabsf(a01.y); f[2] = fabsf(a23.x); f[3] = fabsf(a23.y);
+                            f[4] = fabsf(a45.x); f[5] = fabsf(a45.y); f[6] = fabsf(a67.x); f[7] = fabsf(a67.y);
+                        } else {
+                            f[0] = fabsf(__uint_as_float((raw.x & 0xFFFFu) << 16));
+                            f[1] = fabsf(__uint_as_float(raw.x & 0xFFFF0000u));
+                            f[2] = fabsf(__uint_as_float((raw.y & 0xFFFFu) << 16));
+                            f[3] = fabsf(__uint_as_float(raw.y & 0xFFFF0000u));
+                            f[4] = fabsf(__uint_as_float((raw.z & 0xFFFFu) << 16));
+                            f[5] = fabsf(__uint_as_float(raw.z & 0xFFFF0000u));
+                            f[6] = fabsf(__uint_as_float((raw.w & 0xFFFFu) << 16));
+                            f[7] = fabsf(__uint_as_float(raw.w & 0xFFFF0000u));
+                        }
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            if (isfinite(f[j]) && f[j] > localMax) localMax = f[j];
+                        }
+                    }
+                }
+#else
                 for (LongType i = tid; i < vecs; i += static_cast<int>(blockDim.x)) {
                     const uint4 raw = __ldg(srcVec + i);
                     if (useSmemCache) sRowCache[i] = raw;
@@ -2465,6 +2524,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel
                     if (isfinite(f6) && f6 > localMax) localMax = f6;
                     if (isfinite(f7) && f7 > localMax) localMax = f7;
                 }
+#endif
             } else {
                 for (LongType k = tid; k < K; k += static_cast<int>(blockDim.x)) {
                     const float a = fabsf(static_cast<float>(srcRow[k]));
@@ -2529,8 +2589,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel
                     const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
                     const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
                     const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
-                    dstVec[i] = make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
-                                           static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+                    __stcs(dstVec + i, make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                                                  static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16)));
                 }
                 __syncthreads();
                 continue;
@@ -2571,8 +2631,8 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlApplyOuterScaleRowVec8Kernel
         OutT* outRow = zOut + r * outLd + colStart;
         for (LongType c8 = c8Start; c8 < vec8PerRow; c8 += colStep) {
             const LongType c4Idx = c8 << 1;
-            const float4 v0 = inRow[c4Idx];
-            const float4 v1 = inRow[c4Idx + 1];
+            const float4 v0 = __ldcs(inRow + c4Idx);
+            const float4 v1 = __ldcs(inRow + c4Idx + 1);
             const float4 ws0 = __ldg(wsBase + c4Idx);
             const float4 ws1 = __ldg(wsBase + c4Idx + 1);
             if constexpr (std::is_same<OutT, float16>::value) {
@@ -2586,6 +2646,14 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlApplyOuterScaleRowVec8Kernel
                     *reinterpret_cast<const uint32_t*>(&h45),
                     *reinterpret_cast<const uint32_t*>(&h67));
             } else if constexpr (std::is_same<OutT, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                uint32_t b01, b23, b45, b67;
+                asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(b01) : "f"(v0.x * xs * ws0.x), "f"(v0.y * xs * ws0.y));
+                asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(b23) : "f"(v0.z * xs * ws0.z), "f"(v0.w * xs * ws0.w));
+                asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(b45) : "f"(v1.x * xs * ws1.x), "f"(v1.y * xs * ws1.y));
+                asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(b67) : "f"(v1.z * xs * ws1.z), "f"(v1.w * xs * ws1.w));
+                reinterpret_cast<uint4*>(outRow)[c8] = make_uint4(b01, b23, b45, b67);
+#else
                 alignas(16) bfloat16 out8[8];
                 out8[0] = static_cast<bfloat16>(v0.x * xs * ws0.x);
                 out8[1] = static_cast<bfloat16>(v0.y * xs * ws0.y);
@@ -2596,6 +2664,7 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlApplyOuterScaleRowVec8Kernel
                 out8[6] = static_cast<bfloat16>(v1.z * xs * ws1.z);
                 out8[7] = static_cast<bfloat16>(v1.w * xs * ws1.w);
                 reinterpret_cast<uint4*>(outRow)[c8] = *reinterpret_cast<const uint4*>(out8);
+#endif
             } else {
                 auto* outF4 = reinterpret_cast<float4*>(outRow);
                 outF4[c4Idx] = make_float4(
@@ -2639,7 +2708,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlApplyOuterScaleKernel(
             c4 = (idx - r * vec4PerRow) << 2;
         }
         const float xs = __ldg(xRowScale + r);
-        const float4 v = inVec[idx];
+        const float4 v = __ldcs(inVec + idx);
         const float4 ws = __ldg(reinterpret_cast<const float4*>(wColScale + colStart + c4));
         const LongType outOff = r * outLd + colStart + c4;
         if constexpr (std::is_same<OutT, float16>::value) {
@@ -2649,12 +2718,19 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlApplyOuterScaleKernel(
                 *reinterpret_cast<const uint32_t*>(&h01),
                 *reinterpret_cast<const uint32_t*>(&h23));
         } else if constexpr (std::is_same<OutT, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint32_t b01, b23;
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(b01) : "f"(v.x * xs * ws.x), "f"(v.y * xs * ws.y));
+            asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(b23) : "f"(v.z * xs * ws.z), "f"(v.w * xs * ws.w));
+            *reinterpret_cast<uint2*>(zOut + outOff) = make_uint2(b01, b23);
+#else
             alignas(8) bfloat16 out4[4];
             out4[0] = static_cast<bfloat16>(v.x * xs * ws.x);
             out4[1] = static_cast<bfloat16>(v.y * xs * ws.y);
             out4[2] = static_cast<bfloat16>(v.z * xs * ws.z);
             out4[3] = static_cast<bfloat16>(v.w * xs * ws.w);
             *reinterpret_cast<uint2*>(zOut + outOff) = *reinterpret_cast<const uint2*>(out4);
+#endif
         } else {
             *reinterpret_cast<float4*>(zOut + outOff) = make_float4(
                 v.x * xs * ws.x, v.y * xs * ws.y, v.z * xs * ws.z, v.w * xs * ws.w);
@@ -2706,6 +2782,16 @@ static void launchGgmlApplyOuterScale(
 template <typename ActT>
 static void launchQuantizeActToFp8PerRow(const void* actBuf, uint8_t* actFp8Out, float* xRowScaleOut,
                                          LongType M, LongType K, cudaStream_t stream) {
+    // 16.03 KiB static sRowCache exceeds 64 KiB at 4 CTAs/SM (throttled to 3 CTAs/SM under default
+    // carveout); MaxShared (99 KiB on sm_89/sm_121) unlocks full 6 CTAs/SM (2x occupancy).
+    static bool configuredCarveout[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveout[dev]) {
+        cudaFuncSetAttribute(ggmlQuantizeActToFp8PerRowKernel<ActT>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared);
+        configuredCarveout[dev] = true;
+    }
     const unsigned int blocks = M < 4096 ? static_cast<unsigned int>(M) : 4096u;
     ggmlQuantizeActToFp8PerRowKernel<ActT><<<blocks, 256, 0, stream>>>(
         reinterpret_cast<const ActT*>(actBuf), actFp8Out, xRowScaleOut, M, K);

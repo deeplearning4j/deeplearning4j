@@ -9002,19 +9002,19 @@ void fusedGQADecodeImplLauncher(
                biasStride0, biasStride1, biasStride2, biasStride3,
                outputGateParams, status);
          }
-       } else if (seqQ >= 64 &&
-                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 65536) {
-         // Round 76: Split-D 8-warp (4 Q-groups x 2 D-halves => BQ=64, BKV=64, 64 KB opt-in SMEM):
-         // Q stays 100% in registers (qReg[8][4], zero sQ SMEM reloads), oAcc halves to 64 regs/warp,
-         // BKV=64 halves KV tiles/softmax/oAcc rescales, and separate 32 KB sK + 32 KB sV overlap
-         // K[next] with P@V and V[curr] with Q@K^T+softmax while overlaying sPartialS inside sK.
-         const LongType qTiles256_sd = (seqQ + 63) / 64;
-         const dim3 mmaGrid256_sd(static_cast<unsigned int>(qTiles256_sd * headsPerKvHead),
+       } else if (seqQ >= 256 &&
+                  ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
+                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
+         // 8-warp 96 KB opt-in SMEM prefill (BQ=128, BKV=32 with separate 16 KB sK + 16 KB sV):
+         // outperforms Split-D BQ=64/BKV=64 on DGX Spark GB10 (-20ms Gemma-4 D=256, -12ms Qwen3.6 D=256)
+         // because BQ=128 halves global K/V DRAM reads and avoids Split-D sPartialS barriers.
+         const LongType qTiles256_8w = (seqQ + 127) / 128;
+         const dim3 mmaGrid256_8w(static_cast<unsigned int>(qTiles256_8w * headsPerKvHead),
                                   static_cast<unsigned int>(numKvHeads),
                                   static_cast<unsigned int>(batch));
-         const size_t mmaSmem256_sd = static_cast<size_t>(2 * 64 * 256) * sizeof(uint16_t);
-         launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, false, 64, 1, 8, 256>(
-             mmaGrid256_sd, mmaSmem256_sd, stream,
+         const size_t mmaSmem256_8w = static_cast<size_t>((128 + 2 * 32) * 256) * sizeof(uint16_t);
+         launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 16, 32, 1, 8>(
+             mmaGrid256_8w, mmaSmem256_8w, stream,
              query, key, value,
              currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
              attnBias, output,
