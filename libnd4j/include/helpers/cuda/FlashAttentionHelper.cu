@@ -6401,31 +6401,52 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   }
   if (blockMaxKV < 0) blockMaxKV = 0;
 
+  // For distinct K/V (SameKV == false, e.g. Gemma-4 global attention headDim=512), staging Q
+  // in 32 KB SMEM and reusing a single 16 KB sKV buffer for K -> sPartialS -> async-overlapped V
+  // keeps total SMEM at 48 KB (fitting 2 CTAs/SM), eliminates the 64-register qReg[16][4] array
+  // (STACK:40/48 -> 0), and enables MinBlocksPerSm=2 occupancy.
+  constexpr bool kStageQInSmem = !SameKV;
+  static_assert(!kStageQInSmem ||
+      (sizeof(float) * 4 * 32 * PARTIAL_STRIDE <= static_cast<size_t>(BKV * PADDED_DIM) * sizeof(uint16_t)),
+      "fusedGQAPrefillMmaDim512Kernel: sPartialS must fit inside reused sKV buffer");
   extern __shared__ char sharedMem[];
-  uint16_t* sK = reinterpret_cast<uint16_t*>(sharedMem);
-  uint16_t* sV = SameKV ? sK : (sK + BKV * PADDED_DIM);
-  float* sPartialS = reinterpret_cast<float*>(SameKV ? (sK + BKV * PADDED_DIM) : (sV + BKV * PADDED_DIM));
+  uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
+  uint16_t* sK = kStageQInSmem ? (sQ + GQA_MMA_512_BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
+  uint16_t* sV = (SameKV || kStageQInSmem) ? sK : (sK + BKV * PADDED_DIM);
+  float* sPartialS = kStageQInSmem
+      ? reinterpret_cast<float*>(sK)
+      : reinterpret_cast<float*>(SameKV ? (sK + BKV * PADDED_DIM) : (sV + BKV * PADDED_DIM));
   const int ldMatIdx = lane >> 3;
   const int ldRowInMat = lane & 7;
 
-  // Preload this warp's 256-dim half of Q directly into MMA A-fragment registers.
-  uint32_t qReg[D_HALF_TILES][4];
+  // Preload Q rows for this tile: into SMEM (for SameKV==false) or into MMA A-fragment registers.
+  uint32_t qReg[kStageQInSmem ? 1 : D_HALF_TILES][4];
+  if constexpr (kStageQInSmem) {
+    const int tileQRows = static_cast<int>(min(static_cast<LongType>(GQA_MMA_512_BQ), seqQ - qTileStart));
+    const T* Qbase = query + batchIdx * qStride0 + qHead * qStride2;
+    stageGqaMmaQSwizzled<T, UseBf16, PADDED_DIM, GQA_MMA_512_BQ>(
+        sQ, tileQRows, qTileStart, hDim, Qbase, qStride1, qStride3);
+    cpAsyncCommitGroup();
+    cpAsyncWaitGroup<0>();
+    __syncthreads();
+  } else {
 #pragma unroll
-  for (int kt = 0; kt < D_HALF_TILES; ++kt) {
-    const int cLo = dOffset + kt * 16 + tid * 2;
-    const int cHi = cLo + 8;
-    const float q0_0 = (validQ0 && cLo + 0 < hDim) ? static_cast<float>(Q0[(cLo + 0) * qStride3]) : 0.0f;
-    const float q0_1 = (validQ0 && cLo + 1 < hDim) ? static_cast<float>(Q0[(cLo + 1) * qStride3]) : 0.0f;
-    const float q1_0 = (validQ1 && cLo + 0 < hDim) ? static_cast<float>(Q1[(cLo + 0) * qStride3]) : 0.0f;
-    const float q1_1 = (validQ1 && cLo + 1 < hDim) ? static_cast<float>(Q1[(cLo + 1) * qStride3]) : 0.0f;
-    const float q0_2 = (validQ0 && cHi + 0 < hDim) ? static_cast<float>(Q0[(cHi + 0) * qStride3]) : 0.0f;
-    const float q0_3 = (validQ0 && cHi + 1 < hDim) ? static_cast<float>(Q0[(cHi + 1) * qStride3]) : 0.0f;
-    const float q1_2 = (validQ1 && cHi + 0 < hDim) ? static_cast<float>(Q1[(cHi + 0) * qStride3]) : 0.0f;
-    const float q1_3 = (validQ1 && cHi + 1 < hDim) ? static_cast<float>(Q1[(cHi + 1) * qStride3]) : 0.0f;
-    qReg[kt][0] = mmaPackPair<UseBf16>(q0_0, q0_1);
-    qReg[kt][1] = mmaPackPair<UseBf16>(q1_0, q1_1);
-    qReg[kt][2] = mmaPackPair<UseBf16>(q0_2, q0_3);
-    qReg[kt][3] = mmaPackPair<UseBf16>(q1_2, q1_3);
+    for (int kt = 0; kt < D_HALF_TILES; ++kt) {
+      const int cLo = dOffset + kt * 16 + tid * 2;
+      const int cHi = cLo + 8;
+      const float q0_0 = (validQ0 && cLo + 0 < hDim) ? static_cast<float>(Q0[(cLo + 0) * qStride3]) : 0.0f;
+      const float q0_1 = (validQ0 && cLo + 1 < hDim) ? static_cast<float>(Q0[(cLo + 1) * qStride3]) : 0.0f;
+      const float q1_0 = (validQ1 && cLo + 0 < hDim) ? static_cast<float>(Q1[(cLo + 0) * qStride3]) : 0.0f;
+      const float q1_1 = (validQ1 && cLo + 1 < hDim) ? static_cast<float>(Q1[(cLo + 1) * qStride3]) : 0.0f;
+      const float q0_2 = (validQ0 && cHi + 0 < hDim) ? static_cast<float>(Q0[(cHi + 0) * qStride3]) : 0.0f;
+      const float q0_3 = (validQ0 && cHi + 1 < hDim) ? static_cast<float>(Q0[(cHi + 1) * qStride3]) : 0.0f;
+      const float q1_2 = (validQ1 && cHi + 0 < hDim) ? static_cast<float>(Q1[(cHi + 0) * qStride3]) : 0.0f;
+      const float q1_3 = (validQ1 && cHi + 1 < hDim) ? static_cast<float>(Q1[(cHi + 1) * qStride3]) : 0.0f;
+      qReg[kt][0] = mmaPackPair<UseBf16>(q0_0, q0_1);
+      qReg[kt][1] = mmaPackPair<UseBf16>(q1_0, q1_1);
+      qReg[kt][2] = mmaPackPair<UseBf16>(q0_2, q0_3);
+      qReg[kt][3] = mmaPackPair<UseBf16>(q1_2, q1_3);
+    }
   }
 
   float oAcc[O_HALF_NTILES][4];
@@ -6451,7 +6472,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
   for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
 
-    // Step 1: Cooperatively stage full 512-dim K (and V when distinct) into SMEM via cp.async.cg.
+    // Step 1: Cooperatively stage full 512-dim K (and V when not reusing sKV) into SMEM via cp.async.cg.
     stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
         sK, tileSize, kvStart, hDim,
         Kbase, kStride1, kStride3,
@@ -6459,7 +6480,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
         validCurrentWindow, currentStart, currentSeq);
     cpAsyncCommitGroup();
 
-    if constexpr (!SameKV) {
+    if constexpr (!SameKV && !kStageQInSmem) {
       stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
@@ -6484,10 +6505,18 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
 
 #pragma unroll
     for (int kt = 0; kt < D_HALF_TILES; ++kt) {
-      const uint32_t a0 = qReg[kt][0];
-      const uint32_t a1 = qReg[kt][1];
-      const uint32_t a2 = qReg[kt][2];
-      const uint32_t a3 = qReg[kt][3];
+      uint32_t a0, a1, a2, a3;
+      if constexpr (kStageQInSmem) {
+        const int qRow = qGroup * 16 + (ldMatIdx & 1) * 8 + ldRowInMat;
+        const int qChunk = dChunkOffset + kt * 2 + (ldMatIdx >> 1);
+        const uint16_t* qPtr = sQ + qRow * PADDED_DIM + mmaSwizzleChunk(qRow, qChunk) * 8;
+        ldmatrixX4(a0, a1, a2, a3, qPtr);
+      } else {
+        a0 = qReg[kt][0];
+        a1 = qReg[kt][1];
+        a2 = qReg[kt][2];
+        a3 = qReg[kt][3];
+      }
       const int kChunk = dChunkOffset + kt * 2 + (ldMatIdx & 1);
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; nt += 2) {
@@ -6508,6 +6537,10 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
 
     // Step 2b: Exchange and sum the two 256-dim halves per Q-group via SMEM.
     // Both halves perform the same floating-point addition (commutative), yielding identical S.
+    if constexpr (kStageQInSmem) {
+      // Wait for all warps to finish reading K from sK before overlaying sPartialS into sK.
+      __syncthreads();
+    }
     float* myPartial = sPartialS + ((qGroup * 2 + dHalf) * 32 + lane) * PARTIAL_STRIDE;
 #pragma unroll
     for (int nt = 0; nt < S_NTILES; ++nt) {
@@ -6525,6 +6558,18 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQAPrefil
       sAcc[nt][1] += otherPartial[nt * 4 + 1];
       sAcc[nt][2] += otherPartial[nt * 4 + 2];
       sAcc[nt][3] += otherPartial[nt * 4 + 3];
+    }
+
+    if constexpr (kStageQInSmem) {
+      // Finish reading sPartialS, then launch async V staging into the reused sKV buffer
+      // so the global V fetch overlaps with online softmax expf + oAcc rescaling below.
+      __syncthreads();
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+          sV, tileSize, kvStart, vDim,
+          Vbase, vStride1, vStride3,
+          currentVBase, currentVStride1, currentVStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
     }
 
     // Step 3: Online softmax in FP32 registers + pack P into MMA A-fragment registers.
@@ -7497,10 +7542,10 @@ void fusedGQADecodeImplLauncher(
              biasStride0, biasStride1, biasStride2, biasStride3,
              outputGateParams, status);
        } else {
+         // sQ (32x512 = 32 KB) + reused sKV (16x512 = 16 KB, hosting K -> 4 KB sPartialS -> V) = 48 KB -> 2 CTAs/SM.
          const size_t mmaSmem512 =
-             static_cast<size_t>(2 * GQA_MMA_512_BKV * 512) * sizeof(uint16_t) +
-             static_cast<size_t>(2 * 2 * 32 * 8) * sizeof(float);
-         launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, false, GQA_MMA_512_BKV, 1>(
+             static_cast<size_t>((GQA_MMA_512_BQ + GQA_MMA_512_BKV) * 512) * sizeof(uint16_t);
+         launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, false, GQA_MMA_512_BKV, 2>(
              mmaGrid512, mmaSmem512, stream,
              query, key, value,
              currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,

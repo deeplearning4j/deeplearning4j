@@ -148,9 +148,15 @@ class MtpInPlacePrefixReuseTest {
         assertEquals(256, GenerationPipeline.resolveChunkedPrefillBucket(1024, 66, 3560, 32768));
         assertEquals(256, GenerationPipeline.resolveChunkedPrefillBucket(2048, 256, 0, 65536));
 
-        // Larger suffixes stay on the configured full chunk size.
-        assertEquals(2048, GenerationPipeline.resolveChunkedPrefillBucket(2048, 257, 0, 65536));
-        assertEquals(1024, GenerationPipeline.resolveChunkedPrefillBucket(1024, 512, 0, 32768));
+        // Intermediate tails snap to the smallest covering power-of-2 bucket (512 or 1024)
+        // instead of right-padding all the way to 2048/1024.
+        assertEquals(512, GenerationPipeline.resolveChunkedPrefillBucket(2048, 257, 0, 65536));
+        assertEquals(512, GenerationPipeline.resolveChunkedPrefillBucket(2048, 435, 4096, 32768));
+        assertEquals(512, GenerationPipeline.resolveChunkedPrefillBucket(1024, 512, 0, 32768));
+        assertEquals(1024, GenerationPipeline.resolveChunkedPrefillBucket(2048, 586, 4096, 65536));
+        assertEquals(1024, GenerationPipeline.resolveChunkedPrefillBucket(2048, 1024, 4096, 65536));
+        assertEquals(2048, GenerationPipeline.resolveChunkedPrefillBucket(2048, 1025, 0, 65536));
+        assertEquals(1024, GenerationPipeline.resolveChunkedPrefillBucket(1024, 513, 0, 32768));
 
         // Small configured chunks (< 1024) or tail exceeding maxKvLen stay unchanged.
         assertEquals(512, GenerationPipeline.resolveChunkedPrefillBucket(512, 20, 0, 65536));
