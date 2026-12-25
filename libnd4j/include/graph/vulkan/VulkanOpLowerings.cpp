@@ -26039,7 +26039,11 @@ namespace {
 // (lm_head [1,1024]x[248320,1024]^T HALF on Mali-G715 & large-N K-contiguous GEMV): cuts A LSU traffic 4x
 // (496 MB -> 124 MB), cuts workgroup count 4x (31,040 -> 7,760), and coalesces B loads to 128B (2 full 64B
 // cache lines/subgroup) while keeping the exact same 4 accumulator registers (zero occupancy cliff).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v195";
+// v196: Restrict kContigWarpGemv rowsPerSg=4 to wide-subgroup GPUs (kLanes==32), restoring lean
+// rowsPerSg=1 (~943 words, max 64 warps/core occupancy) with zero-cost contiguous 4-elem loads
+// on narrow-subgroup mobile GPUs (Mali-G715: Build 232 live telemetry proved rowsPerSg=4 regressed
+// DRAM-bound lm_head +22% due to register pressure).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v196";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -26806,8 +26810,8 @@ bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspe
       else if (sgPerWg > maxCols) sgPerWg = maxCols;
     }
     int64_t rowsPerSg = 1;
-    if (sgPerWg >= 1 && hasSupportedSg && !hasBias && cSimpleN && cNCount == 1 && cStrideN >= 0 &&
-        a.k >= 4 * kLanes && (a.n % (sgPerWg * 4)) == 0) {
+    if (!narrowSubgroupGpu && sgPerWg >= 1 && hasSupportedSg && !hasBias && cSimpleN && cNCount == 1 &&
+        cStrideN >= 0 && a.k >= 4 * kLanes && (a.n % (sgPerWg * 4)) == 0) {
       const int64_t candGrid4 = a.n / (sgPerWg * 4);
       if (candGrid4 <= limits.maxGroupCountX &&
           (candGrid4 >= 256 || (a.n > 16384 && candGrid4 >= 64))) {
