@@ -353,48 +353,28 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
         } else if (useSharedRowAcc) {
             if constexpr (kVec8Eligible) {
                 if (skip != nullptr && xRowVec8 && skipRowVec8 && hiddenRowVec8) {
-                    const uint2* xVec4 = reinterpret_cast<const uint2*>(x + xo);
-                    const uint2* sVec4 = reinterpret_cast<const uint2*>(skip + so);
-                    uint2* hVec4 = hidden != nullptr ? reinterpret_cast<uint2*>(hidden + ho) : nullptr;
+                    const uint4* xVec8 = reinterpret_cast<const uint4*>(x + xo);
+                    const uint4* sVec8 = reinterpret_cast<const uint4*>(skip + so);
+                    uint4* hVec8 = hidden != nullptr ? reinterpret_cast<uint4*>(hidden + ho) : nullptr;
                     float4* sAccVec = reinterpret_cast<float4*>(sRowAcc);
-                    const LongType vec4Cols = cols >> 2;
-                    const LongType bd2 = bd << 1;
+                    const LongType vec8Cols = cols >> 3;
                     const bool skipNoAliasOut =
                         xNoAliasZ &&
                         (reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(z)) &&
                         (hidden == nullptr ||
                          ((reinterpret_cast<const void*>(x) != reinterpret_cast<const void*>(hidden)) &&
                           (reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(hidden))));
-                    LongType v4 = tid;
-                    for (; v4 + bd < vec4Cols; v4 += bd2) {
-                        const uint2 rx0 = skipNoAliasOut ? __ldg(xVec4 + v4) : xVec4[v4];
-                        const uint2 rs0 = skipNoAliasOut ? __ldg(sVec4 + v4) : sVec4[v4];
-                        const uint2 rx1 = skipNoAliasOut ? __ldg(xVec4 + v4 + bd) : xVec4[v4 + bd];
-                        const uint2 rs1 = skipNoAliasOut ? __ldg(sVec4 + v4 + bd) : sVec4[v4 + bd];
-                        float xf0[4], sf0[4], xf1[4], sf1[4];
-                        rmsUnpack4ToFloat<T>(rx0, xf0);
-                        rmsUnpack4ToFloat<T>(rs0, sf0);
-                        const float a00 = xf0[0] + sf0[0], a01 = xf0[1] + sf0[1],
-                                    a02 = xf0[2] + sf0[2], a03 = xf0[3] + sf0[3];
-                        sAccVec[v4] = make_float4(a00, a01, a02, a03);
-                        if (hVec4 != nullptr) hVec4[v4] = rmsPack4FromFloat<T>(a00, a01, a02, a03);
-                        rmsUnpack4ToFloat<T>(rx1, xf1);
-                        rmsUnpack4ToFloat<T>(rs1, sf1);
-                        const float a10 = xf1[0] + sf1[0], a11 = xf1[1] + sf1[1],
-                                    a12 = xf1[2] + sf1[2], a13 = xf1[3] + sf1[3];
-                        sAccVec[v4 + bd] = make_float4(a10, a11, a12, a13);
-                        if (hVec4 != nullptr) hVec4[v4 + bd] = rmsPack4FromFloat<T>(a10, a11, a12, a13);
-                    }
-                    for (; v4 < vec4Cols; v4 += bd) {
-                        const uint2 rx = skipNoAliasOut ? __ldg(xVec4 + v4) : xVec4[v4];
-                        const uint2 rs = skipNoAliasOut ? __ldg(sVec4 + v4) : sVec4[v4];
-                        float xf[4], sf[4];
-                        rmsUnpack4ToFloat<T>(rx, xf);
-                        rmsUnpack4ToFloat<T>(rs, sf);
-                        const float a0 = xf[0] + sf[0], a1 = xf[1] + sf[1],
-                                    a2 = xf[2] + sf[2], a3 = xf[3] + sf[3];
-                        sAccVec[v4] = make_float4(a0, a1, a2, a3);
-                        if (hVec4 != nullptr) hVec4[v4] = rmsPack4FromFloat<T>(a0, a1, a2, a3);
+                    for (LongType v = tid; v < vec8Cols; v += bd) {
+                        const uint4 rx = skipNoAliasOut ? __ldg(xVec8 + v) : xVec8[v];
+                        const uint4 rs = skipNoAliasOut ? __ldg(sVec8 + v) : sVec8[v];
+                        float xf[8], sf[8], af[8];
+                        rmsUnpack8ToFloat<T>(rx, xf);
+                        rmsUnpack8ToFloat<T>(rs, sf);
+#pragma unroll
+                        for (int k = 0; k < 8; ++k) af[k] = xf[k] + sf[k];
+                        sAccVec[(v << 1) + 0] = make_float4(af[0], af[1], af[2], af[3]);
+                        sAccVec[(v << 1) + 1] = make_float4(af[4], af[5], af[6], af[7]);
+                        if (hVec8 != nullptr) hVec8[v] = rmsPack8FromFloat<T>(af);
                     }
                     __syncthreads();
                     LongType i = tid;
@@ -1070,6 +1050,16 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
                                      (rowAccBytes <= 32768u) && (reduceBytes + rowAccBytes <= maxShared);
         const size_t denseShared =
             reduceBytes + (useSharedRowT ? rowTBytes : (useSharedRowAcc ? rowAccBytes : 0u));
+        if (denseShared > 12288u) {
+            static bool configuredCarveout[16] = {};
+            const int dev = context->getDeviceID();
+            if (dev >= 0 && dev < 16 && !configuredCarveout[dev]) {
+                cudaFuncSetAttribute(rmsNormDenseBitExactKernel<T, G, Z>,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout,
+                                     cudaSharedmemCarveoutMaxShared);
+                configuredCarveout[dev] = true;
+            }
+        }
         rmsNormDenseBitExactKernel<T, G, Z><<<blocks, dims.y, denseShared, *stream>>>(
             static_cast<const T*>(input->specialBuffer()),
             gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr,

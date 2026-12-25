@@ -3669,7 +3669,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
 // uint4 loads and uint2 stores, buffers the 128 swizzled UE8M0 quads in 512 B SMEM, and flushes
 // the entire 512 B scale tile via 32 coalesced uint4 stores (zero 512B-strided 4B scale scatter).
 template <typename ActT>
-SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
+SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
     const ActT* __restrict__ act,
     uint8_t* __restrict__ actFp8Out,
     uint8_t* __restrict__ xScaleSwizzledOut,
@@ -3705,6 +3705,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
 
         auto quantizeRawRow = [&](LongType elemOff, int r, uint4 raw) {
             float f0, f1, f2, f3, f4, f5, f6, f7;
+            float localMax;
             if constexpr (std::is_same<ActT, float16>::value) {
                 const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
                 const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
@@ -3712,6 +3713,25 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
                 const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
                 f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
                 f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint32_t m01 = raw.x & 0x7FFF7FFFu;
+                const uint32_t m23 = raw.y & 0x7FFF7FFFu;
+                const uint32_t m45 = raw.z & 0x7FFF7FFFu;
+                const uint32_t m67 = raw.w & 0x7FFF7FFFu;
+                uint32_t pMax0, pMax1, pMax;
+                asm("max.f16x2 %0, %1, %2;" : "=r"(pMax0) : "r"(m01), "r"(m23));
+                asm("max.f16x2 %0, %1, %2;" : "=r"(pMax1) : "r"(m45), "r"(m67));
+                asm("max.f16x2 %0, %1, %2;" : "=r"(pMax)  : "r"(pMax0), "r"(pMax1));
+                const float2 pm = __half22float2(*reinterpret_cast<const __half2*>(&pMax));
+                localMax = fmaxf(pm.x, pm.y);
+                if (__builtin_expect(!(localMax < 65536.0f), 0)) {
+                    localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                    localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+                }
+#else
+                localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+#endif
             } else {
                 f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
                 f1 = __uint_as_float(raw.x & 0xFFFF0000u);
@@ -3721,9 +3741,25 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
                 f5 = __uint_as_float(raw.z & 0xFFFF0000u);
                 f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
                 f7 = __uint_as_float(raw.w & 0xFFFF0000u);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                const uint32_t m01 = raw.x & 0x7FFF7FFFu;
+                const uint32_t m23 = raw.y & 0x7FFF7FFFu;
+                const uint32_t m45 = raw.z & 0x7FFF7FFFu;
+                const uint32_t m67 = raw.w & 0x7FFF7FFFu;
+                uint32_t pMax0, pMax1, pMax;
+                asm("max.bf16x2 %0, %1, %2;" : "=r"(pMax0) : "r"(m01), "r"(m23));
+                asm("max.bf16x2 %0, %1, %2;" : "=r"(pMax1) : "r"(m45), "r"(m67));
+                asm("max.bf16x2 %0, %1, %2;" : "=r"(pMax)  : "r"(pMax0), "r"(pMax1));
+                localMax = fmaxf(__uint_as_float((pMax & 0xFFFFu) << 16), __uint_as_float(pMax & 0xFFFF0000u));
+                if (__builtin_expect(!(localMax < 3.4e38f), 0)) {
+                    localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                    localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+                }
+#else
+                localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+#endif
             }
-            float localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
-            localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
             float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
             bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
             uint8_t ue8m0;
@@ -3733,9 +3769,9 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
             const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
             const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
             const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
-            *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
-                make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
-                           static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+            __stcs(reinterpret_cast<uint2*>(actFp8Out + elemOff),
+                   make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                              static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16)));
             const uint32_t u0 = static_cast<uint32_t>(ue8m0);
             const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
             const uint32_t pair = u0 | (u1 << 8);

@@ -6353,6 +6353,14 @@ static void launchFusedGQAPrefillMma(
         configuredSmem[dev] = prefillSmem;
       }
     }
+  } else if (prefillSmem * static_cast<size_t>(MinBlocksPerSm) > 65536) {
+    static bool configuredCarveout[16] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveout[dev]) {
+      cudaFuncSetAttribute(kernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                           cudaSharedmemCarveoutMaxShared);
+      configuredCarveout[dev] = true;
+    }
   }
   kernelFn<<<prefillGrid, WARPS * WARP_SIZE, prefillSmem, *stream>>>(
       query, key, value,
@@ -8950,16 +8958,12 @@ void fusedGQADecodeImplLauncher(
              biasStride0, biasStride1, biasStride2, biasStride3,
              outputGateParams, status);
        } else if (maxDim <= 128) {
-         if (seqQ >= 256 &&
-             ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev))) {
-           // 8-warp BQ=128, BKV=64 prefill (32 KB SMEM = fits standard 48 KB, 1 CTA/SM = 8 warps/SM):
-           // halves K+V DRAM/L2 traffic and __syncthreads() barriers for D<=128 models (Muse-30B, Llama, Qwen).
-           const LongType qTiles128_8w = (seqQ + 127) / 128;
-           const dim3 mmaGrid128_8w(static_cast<unsigned int>(qTiles128_8w * headsPerKvHead),
-                                    static_cast<unsigned int>(numKvHeads),
-                                    static_cast<unsigned int>(batch));
-           launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8, GQA_MMA_BKV, 1, 8>(
-               mmaGrid128_8w, mmaSmem, stream,
+         if (seqQ >= 256) {
+           // Round 78: 4-warp BQ=64, BKV=32, 3 CTAs/SM = 12 warps/SM (+50% occupancy vs 8-warp 1-CTA/SM):
+           // 16 KB SMEM/CTA (3 x 16 = 48 KB standard SMEM) and zero-spill REG<=160 (vs STACK:48 at BKV=64).
+           const size_t mmaSmem128_32 = static_cast<size_t>(2 * 32 * 128) * sizeof(uint16_t);
+           launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8, 32, 3, 4>(
+               mmaGrid, mmaSmem128_32, stream,
                query, key, value,
                currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
                attnBias, output,
@@ -9315,11 +9319,19 @@ void fusedGQADecodeImplLauncher(
        const LongType fullWaveBlocks = useGqaGroupedSplit
            ? static_cast<LongType>(smCount) * 4
            : static_cast<LongType>(smCount);
+       const bool wasSingleTile = useGqaGroupedSplit &&
+           ((effectiveSeqKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits)) <=
+           static_cast<LongType>(GQA_SPLITK_TILE_KV);
+       auto preservesSingleTile = [&](int candSplits) -> bool {
+         return !wasSingleTile ||
+                ((effectiveSeqKV + static_cast<LongType>(candSplits) - 1) / static_cast<LongType>(candSplits)) <=
+                static_cast<LongType>(GQA_SPLITK_TILE_KV);
+       };
        if (totalSplitBlocks > fullWaveBlocks && totalSplitBlocks <= (fullWaveBlocks * 3) / 2) {
          const int exactWaveSplits = static_cast<int>(fullWaveBlocks / workUnits);
-         if (exactWaveSplits >= 2) numSplits = exactWaveSplits;
+         if (exactWaveSplits >= 2 && preservesSingleTile(exactWaveSplits)) numSplits = exactWaveSplits;
        } else if (totalSplitBlocks > smCount && totalSplitBlocks <= (static_cast<LongType>(smCount) * 3) / 2 &&
-           oneWaveSplits >= 2) {
+           oneWaveSplits >= 2 && preservesSingleTile(oneWaveSplits)) {
          numSplits = oneWaveSplits;
        }
      }
