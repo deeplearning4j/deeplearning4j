@@ -36,6 +36,7 @@ import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
@@ -1470,6 +1471,161 @@ public class TestGraphOptimizerFusions {
             double maxDiff = refY.sub(optY).amaxNumber().doubleValue();
             assertTrue(maxDiff <= 1e-6, "GDN static cast fold diverged for " + paramDt + ": maxDiff=" + maxDiff);
         }
+    }
+
+    @Test
+    @DisplayName("GraphOptimizer.optimizeInPlace runs packed-safe GDN, Attention outputGate, RmsNormGated, and SkipRmsNorm fusions on ModelOpt packed graphs")
+    public void testPackedGraphOptimizeInPlaceRunsGdnAttentionAndNormFusions() {
+        Nd4j.getRandom().setSeed(5601L);
+        int batch = 1;
+        int seq = 2;
+        int heads = 4;
+        int d = 16;
+        int hidden = heads * d;
+
+        INDArray fp8W = Nd4j.randn(DataType.FLOAT, hidden, hidden).mul(0.2).castTo(DataType.FLOAT8);
+        INDArray fp8Scale = Nd4j.scalar(DataType.FLOAT, 1.0f);
+        INDArray normGamma = Nd4j.randn(DataType.FLOAT, hidden).mul(0.1).add(1.0).castTo(DataType.BFLOAT16);
+        INDArray ssmNormW = Nd4j.randn(DataType.FLOAT, d).mul(0.1).add(1.0);
+        INDArray dtBiasArr = Nd4j.randn(DataType.FLOAT, heads).mul(0.1);
+        INDArray ssmAArr = Transforms.abs(Nd4j.randn(DataType.FLOAT, heads)).neg().mul(0.5);
+
+        java.util.function.Supplier<SameDiff> buildGraph = () -> {
+            SameDiff sd = SameDiff.create();
+            SDVariable hiddenIn = sd.placeHolder("hidden_in", DataType.BFLOAT16, -1, -1, hidden);
+            SDVariable qRaw = sd.placeHolder("gdn_q_raw", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable kRaw = sd.placeHolder("gdn_k_raw", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable vIn = sd.placeHolder("gdn_v", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable zIn = sd.placeHolder("gdn_z", DataType.FLOAT, -1, -1, heads, d);
+            SDVariable betaRaw = sd.placeHolder("gdn_beta_raw", DataType.FLOAT, -1, -1, heads);
+            SDVariable alphaRaw = sd.placeHolder("gdn_alpha_raw", DataType.FLOAT, -1, -1, heads);
+            SDVariable stateIn = sd.placeHolder("gdn_state_in", DataType.FLOAT, -1, heads, d, d);
+
+            SDVariable qgFlat = sd.placeHolder("qg_flat", DataType.BFLOAT16, -1, -1, heads * 2 * d);
+            SDVariable kAttn = sd.placeHolder("k_attn", DataType.BFLOAT16, -1, -1, heads, d);
+            SDVariable vAttn = sd.placeHolder("v_attn", DataType.BFLOAT16, -1, -1, heads, d);
+            SDVariable keyCache = sd.placeHolder("key_cache", DataType.BFLOAT16, -1, -1, heads, d);
+            SDVariable valCache = sd.placeHolder("val_cache", DataType.BFLOAT16, -1, -1, heads, d);
+            SDVariable cachePos = sd.placeHolder("cache_pos", DataType.INT64);
+
+            // 1. GDN: Q/K rms_norm + beta/gate + gated_delta_rule + ssm_norm + swish_mul + cast(BF16)
+            SDVariable qGamma = sd.constant("q_l2_gamma", Nd4j.valueArrayOf(new long[]{d}, (float) (1.0 / d), DataType.FLOAT));
+            SDVariable kGamma = sd.constant("k_l2_gamma", Nd4j.valueArrayOf(new long[]{d}, (float) (1.0 / Math.sqrt(d)), DataType.FLOAT));
+            SDVariable qNorm = sd.nn().rmsNorm("gdn_q_norm", qRaw, qGamma, 1e-6 / d);
+            SDVariable kNorm = sd.nn().rmsNorm("gdn_k_norm", kRaw, kGamma, 1e-6 / d);
+            SDVariable dtBias = sd.var("dt_bias", dtBiasArr.dup());
+            SDVariable ssmA = sd.var("ssm_a", ssmAArr.dup());
+            SDVariable beta = sd.nn().sigmoid("gdn_beta", betaRaw);
+            SDVariable gate = sd.nn().softplus("gdn_sp", alphaRaw.add("gdn_a_bias", dtBias)).mul("gdn_gate", ssmA);
+            SDVariable[] gdr = new GatedDeltaRule(sd, qNorm, kNorm, vIn, beta, gate, stateIn).outputVariables();
+            SDVariable ssmNorm = sd.nn().rmsNorm("ssm_norm", gdr[0], sd.var("ssm_norm_w", ssmNormW.dup()), 1e-6);
+            SDVariable gdnGated = sd.nn().swishMul("gdn_gated", zIn, ssmNorm);
+            SDVariable gdnBf16 = gdnGated.castTo("gdn_out_bf16", DataType.BFLOAT16);
+            SDVariable gdnFlat = sd.reshape("gdn_flat", gdnBf16, batch, seq, hidden);
+
+            // 2. Packed modelopt_fp8_linear + residual add + rms_norm -> skip_rms_norm
+            SDVariable wVar = sd.var("proj_w", fp8W.dup());
+            SDVariable wScaleVar = sd.var("proj_scale", fp8Scale.dup());
+            SDVariable proj = new ModelOptFp8Linear(sd, gdnFlat, wVar, wScaleVar, false).outputVariable();
+            SDVariable residual = hiddenIn.add("residual_add", proj);
+            SDVariable normed = sd.nn().rmsNorm("post_norm", residual, sd.var("post_norm_w", normGamma.dup()), 1e-6);
+
+            // 3. Full attention outputGate fusion
+            SDVariable qg4d = sd.reshape("qg_4d", qgFlat, batch, seq, heads, 2 * d);
+            SDVariable qAttn = qg4d.get(
+                    org.nd4j.autodiff.samediff.SDIndex.all(),
+                    org.nd4j.autodiff.samediff.SDIndex.all(),
+                    org.nd4j.autodiff.samediff.SDIndex.all(),
+                    org.nd4j.autodiff.samediff.SDIndex.interval(0, d));
+            SDVariable gatePerHead = qg4d.get(
+                    org.nd4j.autodiff.samediff.SDIndex.all(),
+                    org.nd4j.autodiff.samediff.SDIndex.all(),
+                    org.nd4j.autodiff.samediff.SDIndex.all(),
+                    org.nd4j.autodiff.samediff.SDIndex.interval(d, 2 * d));
+            SDVariable attn4d = new DotProductAttentionV2(
+                    sd, qAttn, vAttn, kAttn, null, null,
+                    keyCache, valCache, cachePos, null,
+                    1.0 / Math.sqrt(d), 0.0, true, false).outputVariable();
+            SDVariable attnFlat = sd.reshape("attn_flat", attn4d, batch, seq, hidden);
+            SDVariable gateFlat = sd.reshape("gate_flat", gatePerHead, batch, seq, hidden);
+            SDVariable gatedAttn = attnFlat.mul("gated_attn", sd.nn().sigmoid("gate_sig", gateFlat));
+
+            SDVariable finalOut = normed.add("final_out", gatedAttn);
+            sd.setOutputs(Arrays.asList(finalOut.name(), gdr[1].name()));
+            return sd;
+        };
+
+        SameDiff ref = buildGraph.get();
+        SameDiff opt = buildGraph.get();
+        List<String> outputs = new ArrayList<>(opt.outputs());
+        SameDiff optimized = GraphOptimizer.optimizeInPlace(opt, outputs);
+        assertSame(opt, optimized, "Packed graph optimizeInPlace must mutate in place");
+        logOpTypes(optimized, "After packed-safe optimizeInPlace");
+
+        Map<String, Integer> opCounts = new HashMap<>();
+        SameDiffOp gdrOp = null;
+        SameDiffOp dpaOp = null;
+        for (SameDiffOp op : optimized.getOps().values()) {
+            String opName = op.getOp().opName();
+            opCounts.merge(opName, 1, Integer::sum);
+            if ("gated_delta_rule".equals(opName)) gdrOp = op;
+            if ("dot_product_attention_v2".equals(opName)) dpaOp = op;
+        }
+        assertEquals(1, opCounts.getOrDefault("modelopt_fp8_linear", 0), "Packed linear op must remain untouched");
+        assertEquals(0, opCounts.getOrDefault("sigmoid", 0), "Both GDN beta sigmoid and attention gate sigmoid must fuse");
+        assertEquals(0, opCounts.getOrDefault("softplus", 0), "GDN gate softplus must fuse into gated_delta_rule");
+        assertEquals(0, opCounts.getOrDefault("swish_mul", 0), "GDN ssm_norm + swish_mul + cast must fuse into gated rms_norm");
+        assertEquals(0, opCounts.getOrDefault("cast", 0), "Trailing GDN cast(BF16) must fold into gated rms_norm");
+        assertEquals(1, opCounts.getOrDefault("skip_rms_norm", 0), "Packed-linear residual add + rms_norm must fuse into skip_rms_norm");
+        assertEquals(1, opCounts.getOrDefault("rms_norm", 0), "Only the 3-input gated ssm_norm rms_norm should remain");
+        assertNotNull(gdrOp);
+        assertTrue(gdrOp.getOp() instanceof DynamicCustomOp);
+        long[] gdrIArgs = ((DynamicCustomOp) gdrOp.getOp()).iArgs();
+        assertTrue(gdrIArgs != null && gdrIArgs.length >= 3 && gdrIArgs[1] == 1L && gdrIArgs[2] == 1L,
+                "gated_delta_rule must have both fused gates (iArg1=1) and fused QK norm (iArg2=1)");
+        assertNotNull(dpaOp);
+        assertEquals(12, dpaOp.getInputsToOp().size(), "dot_product_attention_v2 must have outputGate wired at slot 11");
+
+        // End-to-end execution parity check on active backend (CUDA/CPU)
+        INDArray hiddenArr = Nd4j.randn(DataType.FLOAT, batch, seq, hidden).mul(0.2).castTo(DataType.BFLOAT16);
+        INDArray qArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, d).mul(0.2);
+        INDArray kArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, d).mul(0.2);
+        INDArray vArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, d).mul(0.2);
+        INDArray zArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, d).mul(0.2);
+        INDArray betaArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads).mul(0.2);
+        INDArray alphaArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads).mul(0.2);
+        INDArray stateArr = Nd4j.zeros(DataType.FLOAT, batch, heads, d, d);
+        INDArray qgArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads * 2 * d).mul(0.2).castTo(DataType.BFLOAT16);
+        INDArray kAttnArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, d).mul(0.2).castTo(DataType.BFLOAT16);
+        INDArray vAttnArr = Nd4j.randn(DataType.FLOAT, batch, seq, heads, d).mul(0.2).castTo(DataType.BFLOAT16);
+        INDArray kcArr = Nd4j.zeros(DataType.BFLOAT16, batch, 16, heads, d);
+        INDArray vcArr = Nd4j.zeros(DataType.BFLOAT16, batch, 16, heads, d);
+        INDArray posArr = Nd4j.scalar(DataType.INT64, 0L);
+
+        java.util.function.Supplier<Map<String, INDArray>> makeFeeds = () -> {
+            Map<String, INDArray> f = new HashMap<>();
+            f.put("hidden_in", hiddenArr);
+            f.put("gdn_q_raw", qArr);
+            f.put("gdn_k_raw", kArr);
+            f.put("gdn_v", vArr);
+            f.put("gdn_z", zArr);
+            f.put("gdn_beta_raw", betaArr);
+            f.put("gdn_alpha_raw", alphaArr);
+            f.put("gdn_state_in", stateArr.dup());
+            f.put("qg_flat", qgArr);
+            f.put("k_attn", kAttnArr);
+            f.put("v_attn", vAttnArr);
+            f.put("key_cache", kcArr.dup());
+            f.put("val_cache", vcArr.dup());
+            f.put("cache_pos", posArr);
+            return f;
+        };
+
+        INDArray refOut = ref.output(makeFeeds.get(), "final_out").get("final_out");
+        INDArray optOut = optimized.output(makeFeeds.get(), "final_out").get("final_out");
+        double maxDiff = refOut.castTo(DataType.FLOAT).sub(optOut.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
+        log.info("Packed-safe optimizeInPlace end-to-end maxDiff={}", maxDiff);
+        assertTrue(maxDiff <= 2e-2, "Packed-safe fused graph diverged from unfused reference (BF16): maxDiff=" + maxDiff);
     }
 
     private void logOpTypes(SameDiff sd, String label) {

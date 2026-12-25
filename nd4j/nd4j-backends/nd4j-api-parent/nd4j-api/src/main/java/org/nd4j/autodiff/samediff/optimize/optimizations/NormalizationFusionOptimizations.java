@@ -1937,7 +1937,8 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
     public static class FuseAddRmsNorm implements Optimizer {
 
         private static final Set<String> RESIDUAL_PRODUCER_OPS = new HashSet<>(Arrays.asList(
-                "matmul", "mmul", "tensor_mmul", "ggml_qmatmul", "xw_plus_b",
+                "matmul", "mmul", "tensor_mmul", "ggml_qmatmul", "mlx_affine_linear",
+                "modelopt_nvfp4_linear", "modelopt_fp8_linear", "xw_plus_b",
                 "add", "skip_rms_norm", "rms_norm", "gather", "cast", "identity",
                 "reshape", "reshape_no_copy", "swish_mul", "multiply", "dot_product_attention_v2",
                 "onnx_multi_head_attention", "flash_attention", "grouped_query_attention"
@@ -2060,7 +2061,8 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
         }
 
         private static final Set<String> LINEAR_PROJECTION_OPS = new HashSet<>(Arrays.asList(
-                "matmul", "mmul", "tensor_mmul", "ggml_qmatmul", "xw_plus_b"
+                "matmul", "mmul", "tensor_mmul", "ggml_qmatmul", "mlx_affine_linear",
+                "modelopt_nvfp4_linear", "modelopt_fp8_linear", "xw_plus_b"
         ));
 
         private boolean isProvenNonBroadcastResidualPair(SameDiff sd, SDVariable x, SDVariable skip) {

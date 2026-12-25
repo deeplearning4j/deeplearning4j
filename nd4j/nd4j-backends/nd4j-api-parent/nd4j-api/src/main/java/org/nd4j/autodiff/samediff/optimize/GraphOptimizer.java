@@ -53,7 +53,7 @@ public class GraphOptimizer {
      */
     // Non-compile-time-constant (String.valueOf) so downstream modules like samediff-vlm
     // read the live value from nd4j-api instead of inlining a stale literal at compile time.
-    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v14-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu-adain-packed-actfusion");
+    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v15-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu-adain-packed-gdn-attn-norm");
 
     /**
      * Maximum number of optimization iterations. Can be overridden via system property.
@@ -226,6 +226,12 @@ public class GraphOptimizer {
                 for (OptimizerSet set : optimizations) {
                     if (set instanceof ActivationFusionOptimizations) {
                         packedSafe.add(set);
+                    } else if (set instanceof AttentionFusionOptimizations
+                            || set instanceof NormalizationFusionOptimizations) {
+                        OptimizerSet filtered = filterPackedSafeOptimizers(set);
+                        if (filtered != null) {
+                            packedSafe.add(filtered);
+                        }
                     }
                 }
             }
@@ -239,7 +245,11 @@ public class GraphOptimizer {
             log.info("Graph contains runtime-quantized ops (op '{}' is {}): "
                             + "running packed-safe in-place passes only ({}) without touching packed weights.",
                     firstPackedOpName, firstPackedOpType,
-                    packedSafe.stream().map(s -> s.getClass().getSimpleName()).collect(Collectors.joining(",")));
+                    packedSafe.stream()
+                            .map(s -> s instanceof PackedSafeOptimizerSet
+                                    ? ((PackedSafeOptimizerSet) s).describe()
+                                    : s.getClass().getSimpleName())
+                            .collect(Collectors.joining(",")));
             optimizations = packedSafe;
         }
 
@@ -725,6 +735,55 @@ public class GraphOptimizer {
                 || "mlx_affine_linear".equals(opName)
                 || "modelopt_nvfp4_linear".equals(opName)
                 || "modelopt_fp8_linear".equals(opName);
+    }
+
+    /**
+     * Pure non-matmul fusion optimizers that never inspect, rewrite, or touch packed
+     * quantized linear ops or weight tensors, making them safe to run in place on
+     * runtime-quantized (GGUF / ModelOpt NVFP4+FP8 / MLX) graphs.
+     */
+    private static boolean isPackedSafeOptimizer(Optimizer opt) {
+        return opt instanceof AttentionFusionOptimizations.FuseGatedDeltaRuleGates
+                || opt instanceof AttentionFusionOptimizations.FuseGatedDeltaRuleQkNorm
+                || opt instanceof AttentionFusionOptimizations.FuseCausalConv1dOutputCast
+                || opt instanceof AttentionFusionOptimizations.FuseAttentionOutputGate
+                || opt instanceof NormalizationFusionOptimizations.FuseDuplicateSkipAdd
+                || opt instanceof NormalizationFusionOptimizations.FuseAddRmsNorm
+                || opt instanceof NormalizationFusionOptimizations.FuseRmsNormGated;
+    }
+
+    private static OptimizerSet filterPackedSafeOptimizers(OptimizerSet set) {
+        List<Optimizer> allowed = new ArrayList<>();
+        for (Optimizer opt : set.getOptimizers()) {
+            if (isPackedSafeOptimizer(opt)) {
+                allowed.add(opt);
+            }
+        }
+        if (allowed.isEmpty()) {
+            return null;
+        }
+        return new PackedSafeOptimizerSet(set.getClass().getSimpleName(), allowed);
+    }
+
+    private static final class PackedSafeOptimizerSet implements OptimizerSet {
+        private final String sourceName;
+        private final List<Optimizer> optimizers;
+
+        private PackedSafeOptimizerSet(String sourceName, List<Optimizer> optimizers) {
+            this.sourceName = sourceName;
+            this.optimizers = Collections.unmodifiableList(optimizers);
+        }
+
+        @Override
+        public List<Optimizer> getOptimizers() {
+            return optimizers;
+        }
+
+        private String describe() {
+            return sourceName + "[" + optimizers.stream()
+                    .map(o -> o.getClass().getSimpleName())
+                    .collect(Collectors.joining("+")) + "]";
+        }
     }
 
 }
