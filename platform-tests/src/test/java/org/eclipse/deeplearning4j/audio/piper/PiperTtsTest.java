@@ -30,6 +30,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -555,6 +557,145 @@ public class PiperTtsTest {
             assertTrue(peakGrowthMb <= 128L && endGrowthMb <= 128L,
                     "Bucketed Piper RSS grew across repeated 6-sentence cycles on a single frozen plan: "
                             + "peakGrowth=" + peakGrowthMb + "MB endGrowth=" + endGrowthMb + "MB");
+        }
+    }
+
+    @Test
+    void testRealPiperDeterministicReplayParity() throws Exception {
+        String dirProp = System.getProperty("piper.model.dir", "");
+        Assumptions.assumeTrue(!dirProp.isBlank(),
+                "Set -Dpiper.model.dir=<dir containing *.onnx + *.onnx.json> to run deterministic Piper replay parity test");
+        Path dir = Path.of(dirProp);
+        String modelName = System.getProperty("piper.model.name", "en_US-lessac-medium.onnx");
+        Path modelPath = dir.resolve(modelName);
+        Assumptions.assumeTrue(Files.isRegularFile(modelPath),
+                "Missing " + modelName + " in " + dir);
+        Path configPath = Path.of(modelPath.toAbsolutePath() + ".json");
+        assertTrue(Files.isRegularFile(configPath), "Missing companion config for " + modelPath);
+
+        String sentenceIpa = "ˌɑːɹtɪfˈɪʃəl ɪntˈɛlɪdʒəns ˈɔːdioʊ sˈɪnθəsɪs ɹˈʌnz lˈoʊkəli ɑːn ɛdʒ hˈɑːɹdwɛɹ wɪðˈaʊt klˈaʊd lˈeɪtənsi.";
+
+        try (PiperTtsModel piper = PiperTtsModel.builder()
+                .modelPath(modelPath)
+                .configPath(configPath)
+                .phonemizer(KokoroPhonemizer.passthrough())
+                .padToBucketLength(256)
+                .build()) {
+            Long sid = piper.supportsMultiSpeaker() ? 0L : null;
+            long[] ids = piper.getTokenizer().encodePhonemes(sentenceIpa);
+
+            float[] ref = null;
+            long refSamples = -1L;
+            double refRms = 0.0;
+            double refPeak = 0.0;
+
+            for (int exec = 0; exec < 3; exec++) {
+                long t0 = System.nanoTime();
+                try (INDArray w = piper.inferChunk(ids, 0.0f, 1.0f, 0.0f, sid)) {
+                    long ms = (System.nanoTime() - t0) / 1_000_000L;
+                    assertFalse(w.isNaN().any(), "exec=" + exec + " produced NaN");
+                    assertFalse(w.isInfinite().any(), "exec=" + exec + " produced Inf");
+                    float[] data = w.data().asFloat();
+                    long samples = data.length;
+                    double sumSq = 0.0;
+                    double peak = 0.0;
+                    for (float v : data) {
+                        double a = Math.abs(v);
+                        if (a > peak) peak = a;
+                        sumSq += (double) v * (double) v;
+                    }
+                    double rms = Math.sqrt(sumSq / Math.max(1, samples));
+                    double maxAbsDiff = 0.0;
+                    if (ref == null) {
+                        ref = data;
+                        refSamples = samples;
+                        refRms = rms;
+                        refPeak = peak;
+                    } else if (samples == refSamples) {
+                        for (int i = 0; i < data.length; i++) {
+                            double d = Math.abs(data[i] - ref[i]);
+                            if (d > maxAbsDiff) maxAbsDiff = d;
+                        }
+                    } else {
+                        maxAbsDiff = Double.NaN;
+                    }
+                    System.out.printf("PIPER_DET_REPLAY exec=%d samples=%d tMel=%d rms=%.6f peak=%.6f maxAbsDiff=%.6g ms=%d%n",
+                            exec, samples, samples / 256L, rms, peak, maxAbsDiff, ms);
+                    if (exec > 0) {
+                        assertEquals(refSamples, samples,
+                                "Frozen DSP replay exec=" + exec + " drifted T_mel/samples vs exec=0 capture "
+                                        + "(refSamples=" + refSamples + " tMel=" + (refSamples / 256L)
+                                        + ", actualSamples=" + samples + " tMel=" + (samples / 256L)
+                                        + ", refRms=" + refRms + ", actualRms=" + rms
+                                        + ", refPeak=" + refPeak + ", actualPeak=" + peak + ")");
+                        assertTrue(maxAbsDiff <= 1e-4,
+                                "Frozen DSP replay exec=" + exec + " drifted waveform vs exec=0 capture: maxAbsDiff=" + maxAbsDiff);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void testPublishedInternalOutputPureMapRangeReplayParity() {
+        // Guards Wave 136 root cause: a fused 2-op pure-map range (`s = a + b`, `p = s * mask`)
+        // whose intermediate `s` is ALSO published for a later residual add (`out = s + slice(p)`).
+        // Varying inputs across exec=0 (capture) and exec=1,2 (frozen DSP replay) catches any
+        // read-before-write hazard where preloaded/deferred vec4/4x paths read stale memory for `s`
+        // (both V3D `totalRows >= 4096` and Desktop `totalRows >= 262144`).
+        int[] widths = {256, 1536};
+        for (int width : widths) {
+            int channels = 192;
+            int total = channels * width;
+            try (SameDiff sd = SameDiff.create()) {
+                SDVariable a = sd.placeHolder("a", DataType.FLOAT, 1, channels, width);
+                SDVariable b = sd.placeHolder("b", DataType.FLOAT, 1, channels, width);
+                SDVariable m = sd.placeHolder("m", DataType.FLOAT, 1, 1, width);
+                SDVariable s = a.add("s", b);
+                SDVariable p = s.mul("p", m);
+                SDVariable sl = sd.slice("sl", p, new int[]{0, 0, 0}, new int[]{1, channels, width});
+                SDVariable out = s.add("out", sl);
+
+                float[] maskVals = new float[width];
+                int active = (width * 3) / 4;
+                for (int w = 0; w < width; w++) {
+                    maskVals[w] = (w < active) ? 1.0f : 0.0f;
+                }
+                try (INDArray mArr = Nd4j.create(maskVals, new long[]{1, 1, width}, DataType.FLOAT)) {
+                    for (int exec = 0; exec < 3; exec++) {
+                        float scale = 1.0f + 0.37f * exec;
+                        float shift = -0.25f * exec;
+                        try (INDArray aArr = Nd4j.linspace(DataType.FLOAT, -scale + shift, scale + shift, total)
+                                .reshape(1, channels, width);
+                             INDArray bArr = Nd4j.linspace(DataType.FLOAT, 0.5f * scale, -0.5f * scale, total)
+                                     .reshape(1, channels, width)) {
+                            Map<String, INDArray> ph = new LinkedHashMap<>();
+                            ph.put("a", aArr);
+                            ph.put("b", bArr);
+                            ph.put("m", mArr);
+                            Map<String, INDArray> res = sd.output(ph, out.name());
+                            try (INDArray actual = res.get(out.name())) {
+                                float[] aData = aArr.reshape(total).dup().data().asFloat();
+                                float[] bData = bArr.reshape(total).dup().data().asFloat();
+                                float[] outData = actual.reshape(total).dup().data().asFloat();
+                                double maxAbsDiff = 0.0;
+                                for (int i = 0; i < total; i++) {
+                                    int w = i % width;
+                                    float sv = aData[i] + bData[i];
+                                    float expected = sv + (sv * maskVals[w]);
+                                    double diff = Math.abs(outData[i] - expected);
+                                    if (Double.isNaN(diff) || diff > maxAbsDiff) {
+                                        maxAbsDiff = diff;
+                                    }
+                                }
+                                assertTrue(maxAbsDiff <= 1e-4,
+                                        "Published internal output pure-map range drifted at width=" + width
+                                                + " exec=" + exec + " maxAbsDiff=" + maxAbsDiff);
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
