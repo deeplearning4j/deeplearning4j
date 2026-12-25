@@ -518,8 +518,12 @@ SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Kernel(
     AccT h2 = loadHist(tStart - 2);
     AccT h3 = loadHist(tStart - 3);
 
+    LongType xOff = xBD + tStart * xS1;
+    LongType oOff = oBD + tStart * oS1;
+    AccT h0 = (tStart < tEnd) ? loadX(xOff) : static_cast<AccT>(0);
     for (LongType t = tStart; t < tEnd; ++t) {
-        const AccT h0 = loadX(xBD + t * xS1);
+        const LongType nextXOff = xOff + xS1;
+        const AccT nextH0 = (t + 1 < tEnd) ? loadX(nextXOff) : static_cast<AccT>(0);
         AccT sum = static_cast<AccT>(0);
         sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w0, h0));
         sum = reproducible::add<AccT>(sum, reproducible::multiply<AccT>(w1, h1));
@@ -534,10 +538,13 @@ SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Kernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        storeCausalConvOut<X, AccT>(out, outF32, oBD + t * oS1, sum);
+        storeCausalConvOut<X, AccT>(out, outF32, oOff, sum);
+        xOff = nextXOff;
+        oOff += oS1;
         h3 = h2;
         h2 = h1;
         h1 = h0;
+        h0 = nextH0;
     }
 }
 

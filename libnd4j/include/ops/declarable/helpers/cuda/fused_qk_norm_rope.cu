@@ -341,8 +341,8 @@ SD_KERNEL void fusedQkNormRopePairKernel(
 // elements/lane), folds sumSq in the exact device::blockReduceSum 8-warp tree order, pairs
 // (v[ps], v[ps + halfSlices]) directly in-register with zero shared memory and zero __syncthreads(),
 // and reuses sincosf(pos * invFreq) across up to 8 heads of the same token position during prefill.
-template <typename T, typename G, typename P, int MAX_SLICES>
-SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
+template <typename T, typename G, typename P, int MAX_SLICES, bool SINGLE_WARP = false>
+SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fusedQkNormRopePairWarpKernel(
     const T* qIn, const G* __restrict__ gQ, T* qOut,
     const T* kIn, const G* __restrict__ gK, T* kOut,
     const P* __restrict__ position, LongType positionOffset,
@@ -361,14 +361,15 @@ SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
   constexpr int kHalfElems = MAX_HALF * 32;
   constexpr bool kVecHalf2 = (sizeof(T) == 2) && (MAX_SLICES == 4 || MAX_SLICES == 8);
   constexpr int kVecU4Count = kVecHalf2 ? ((MAX_SLICES == 8) ? 32 : 16) : 1;
-  __shared__ alignas(16) uint4 sHeadBuf[8][kVecU4Count];
-  __shared__ NormAccT sGQ[kHeadElems];
-  __shared__ NormAccT sGK[kHeadElems];
-  __shared__ RopeAccT sInvFreq[kHalfElems];
+  constexpr int kWarpSlots = SINGLE_WARP ? 1 : 8;
+  __shared__ alignas(16) uint4 sHeadBuf[kWarpSlots][kVecU4Count];
+  __shared__ NormAccT sGQ[SINGLE_WARP ? 1 : kHeadElems];
+  __shared__ NormAccT sGK[SINGLE_WARP ? 1 : kHeadElems];
+  __shared__ RopeAccT sInvFreq[SINGLE_WARP ? 1 : kHalfElems];
 
   const int lane = static_cast<int>(threadIdx.x & 31u);
-  const unsigned int warpInBlock = threadIdx.x >> 5;
-  const unsigned int warpsPerBlock = blockDim.x >> 5;
+  const unsigned int warpInBlock = SINGLE_WARP ? 0u : (threadIdx.x >> 5);
+  const unsigned int warpsPerBlock = SINGLE_WARP ? 1u : (blockDim.x >> 5);
   const LongType globalWarp = static_cast<LongType>(blockIdx.x) * warpsPerBlock + warpInBlock;
   const LongType totalWarps = static_cast<LongType>(gridDim.x) * warpsPerBlock;
   uint4* sWarpU4 = sHeadBuf[warpInBlock];
@@ -379,19 +380,21 @@ SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
   const RopeAccT scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(halfSlices * 64);
 
-  // Stage CTA-invariant gammas and inverse frequencies once per block in SMEM instead of holding
-  // 20 live registers/thread (gQReg[8]+gKReg[8]+invFreq[4]), eliminating local stack spills.
-  for (int c = static_cast<int>(threadIdx.x); c < kHeadElems; c += static_cast<int>(blockDim.x)) {
-    sGQ[c] = (c < headDim) ? static_cast<NormAccT>(gQ[static_cast<LongType>(c) * gQs]) : NormAccT(0);
-    sGK[c] = (c < headDim) ? static_cast<NormAccT>(gK[static_cast<LongType>(c) * gKs]) : NormAccT(0);
+  if constexpr (!SINGLE_WARP) {
+    // Stage CTA-invariant gammas and inverse frequencies once per block in SMEM instead of holding
+    // 20 live registers/thread (gQReg[8]+gKReg[8]+invFreq[4]), eliminating local stack spills.
+    for (int c = static_cast<int>(threadIdx.x); c < kHeadElems; c += static_cast<int>(blockDim.x)) {
+      sGQ[c] = (c < headDim) ? static_cast<NormAccT>(gQ[static_cast<LongType>(c) * gQs]) : NormAccT(0);
+      sGK[c] = (c < headDim) ? static_cast<NormAccT>(gK[static_cast<LongType>(c) * gKs]) : NormAccT(0);
+    }
+    const int rotHalfDim = halfSlices * 32;
+    for (int p = static_cast<int>(threadIdx.x); p < kHalfElems; p += static_cast<int>(blockDim.x)) {
+      sInvFreq[p] = (p < rotHalfDim)
+          ? ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width)
+          : RopeAccT(0);
+    }
+    __syncthreads();
   }
-  const int rotHalfDim = halfSlices * 32;
-  for (int p = static_cast<int>(threadIdx.x); p < kHalfElems; p += static_cast<int>(blockDim.x)) {
-    sInvFreq[p] = (p < rotHalfDim)
-        ? ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(p), width)
-        : RopeAccT(0);
-  }
-  __syncthreads();
 
   auto evalSinCos = [](RopeAccT theta, RopeAccT& cosOut, RopeAccT& sinOut) {
     if constexpr (std::is_same<RopeAccT, float>::value) {
@@ -418,7 +421,10 @@ SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
 #pragma unroll
     for (int ps = 0; ps < MAX_HALF; ++ps) {
       if (ps < halfSlices) {
-        evalSinCos(pos * sInvFreq[ps * 32 + lane], cosReg[ps], sinReg[ps]);
+        const RopeAccT invF = SINGLE_WARP
+            ? ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(ps * 32 + lane), width)
+            : sInvFreq[ps * 32 + lane];
+        evalSinCos(pos * invF, cosReg[ps], sinReg[ps]);
       } else {
         cosReg[ps] = RopeAccT(1);
         sinReg[ps] = RopeAccT(0);
@@ -438,6 +444,15 @@ SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
       const T* xRow = isKey ? (kIn + kBaseIn + h * kS2) : (qIn + qBaseIn + h * qS2);
       T* zRow = isKey ? (kOut + kBaseOut + h * koS2) : (qOut + qBaseOut + h * qoS2);
       const NormAccT* sG = isKey ? sGK : sGQ;
+      const G* gDirect = isKey ? gK : gQ;
+      const LongType gDirectStride = isKey ? gKs : gQs;
+      auto loadGamma = [&](int c) -> NormAccT {
+        if constexpr (SINGLE_WARP) {
+          return static_cast<NormAccT>(gDirect[static_cast<LongType>(c) * gDirectStride]);
+        } else {
+          return sG[c];
+        }
+      };
 
       const bool useVec128 = kVecHalf2 && (headDim == MAX_SLICES * 32) &&
                              ((reinterpret_cast<uintptr_t>(xRow) & 15u) == 0u) &&
@@ -480,8 +495,8 @@ SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
         if (ps < halfSlices) {
           const int cFirst = ps * 32 + lane;
           const int cSecond = (ps + halfSlices) * 32 + lane;
-          const T a = static_cast<T>(static_cast<NormAccT>(inSrc[cFirst]) * invVal * sG[cFirst]);
-          const T bVal = static_cast<T>(static_cast<NormAccT>(inSrc[cSecond]) * invVal * sG[cSecond]);
+          const T a = static_cast<T>(static_cast<NormAccT>(inSrc[cFirst]) * invVal * loadGamma(cFirst));
+          const T bVal = static_cast<T>(static_cast<NormAccT>(inSrc[cSecond]) * invVal * loadGamma(cSecond));
           RopeAccT outFirst, outSecond;
           ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(bVal),
                                    cosReg[ps], sinReg[ps], outFirst, outSecond);
@@ -496,7 +511,7 @@ SD_KERNEL __launch_bounds__(256, 4) void fusedQkNormRopePairWarpKernel(
           if (ts >= rotSlices) {
             const int c = ts * 32 + lane;
             if (useVec128 || c < headDim) {
-              outDst[c] = static_cast<T>(static_cast<NormAccT>(inSrc[c]) * invVal * sG[c]);
+              outDst[c] = static_cast<T>(static_cast<NormAccT>(inSrc[c]) * invVal * loadGamma(c));
             }
           }
         }
@@ -547,33 +562,65 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
     const unsigned int blocks = std::min<unsigned int>(gridCap, std::max<unsigned int>(1u, neededBlocks));
     const int halfSlices = static_cast<int>(rotaryDims >> 6);
     if (headDim <= 128) {
-      fusedQkNormRopePairWarpKernel<T, G, P, 4><<<blocks, threads, 0, *stream>>>(
-          static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
-          static_cast<T*>(queryOut->specialBuffer()),
-          static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
-          static_cast<T*>(keyOut->specialBuffer()),
-          position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
-          query->strideAt(0), query->strideAt(1), query->strideAt(2),
-          queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
-          key->strideAt(0), key->strideAt(1), key->strideAt(2),
-          keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2),
-          gammaQ->strideAt(0), gammaK->strideAt(0),
-          seqLen, qHeads, kHeads, totalTokens, headDim, halfSlices, headsPerChunk,
-          epsilon, freqBase, freqScale);
+      if (warpsPerBlock == 1u) {
+        fusedQkNormRopePairWarpKernel<T, G, P, 4, true><<<blocks, threads, 0, *stream>>>(
+            static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
+            static_cast<T*>(queryOut->specialBuffer()),
+            static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
+            static_cast<T*>(keyOut->specialBuffer()),
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            query->strideAt(0), query->strideAt(1), query->strideAt(2),
+            queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
+            key->strideAt(0), key->strideAt(1), key->strideAt(2),
+            keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2),
+            gammaQ->strideAt(0), gammaK->strideAt(0),
+            seqLen, qHeads, kHeads, totalTokens, headDim, halfSlices, headsPerChunk,
+            epsilon, freqBase, freqScale);
+      } else {
+        fusedQkNormRopePairWarpKernel<T, G, P, 4, false><<<blocks, threads, 0, *stream>>>(
+            static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
+            static_cast<T*>(queryOut->specialBuffer()),
+            static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
+            static_cast<T*>(keyOut->specialBuffer()),
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            query->strideAt(0), query->strideAt(1), query->strideAt(2),
+            queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
+            key->strideAt(0), key->strideAt(1), key->strideAt(2),
+            keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2),
+            gammaQ->strideAt(0), gammaK->strideAt(0),
+            seqLen, qHeads, kHeads, totalTokens, headDim, halfSlices, headsPerChunk,
+            epsilon, freqBase, freqScale);
+      }
     } else {
-      fusedQkNormRopePairWarpKernel<T, G, P, 8><<<blocks, threads, 0, *stream>>>(
-          static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
-          static_cast<T*>(queryOut->specialBuffer()),
-          static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
-          static_cast<T*>(keyOut->specialBuffer()),
-          position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
-          query->strideAt(0), query->strideAt(1), query->strideAt(2),
-          queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
-          key->strideAt(0), key->strideAt(1), key->strideAt(2),
-          keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2),
-          gammaQ->strideAt(0), gammaK->strideAt(0),
-          seqLen, qHeads, kHeads, totalTokens, headDim, halfSlices, headsPerChunk,
-          epsilon, freqBase, freqScale);
+      if (warpsPerBlock == 1u) {
+        fusedQkNormRopePairWarpKernel<T, G, P, 8, true><<<blocks, threads, 0, *stream>>>(
+            static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
+            static_cast<T*>(queryOut->specialBuffer()),
+            static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
+            static_cast<T*>(keyOut->specialBuffer()),
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            query->strideAt(0), query->strideAt(1), query->strideAt(2),
+            queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
+            key->strideAt(0), key->strideAt(1), key->strideAt(2),
+            keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2),
+            gammaQ->strideAt(0), gammaK->strideAt(0),
+            seqLen, qHeads, kHeads, totalTokens, headDim, halfSlices, headsPerChunk,
+            epsilon, freqBase, freqScale);
+      } else {
+        fusedQkNormRopePairWarpKernel<T, G, P, 8, false><<<blocks, threads, 0, *stream>>>(
+            static_cast<const T*>(query->specialBuffer()), static_cast<const G*>(gammaQ->specialBuffer()),
+            static_cast<T*>(queryOut->specialBuffer()),
+            static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
+            static_cast<T*>(keyOut->specialBuffer()),
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            query->strideAt(0), query->strideAt(1), query->strideAt(2),
+            queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
+            key->strideAt(0), key->strideAt(1), key->strideAt(2),
+            keyOut->strideAt(0), keyOut->strideAt(1), keyOut->strideAt(2),
+            gammaQ->strideAt(0), gammaK->strideAt(0),
+            seqLen, qHeads, kHeads, totalTokens, headDim, halfSlices, headsPerChunk,
+            epsilon, freqBase, freqScale);
+      }
     }
     if (!DebugHelper::streamIsBeingCaptured(stream)) {
       DebugHelper::checkGlobalErrorCode("fusedQkNormRopePairWarpKernel failed");

@@ -33,7 +33,7 @@ namespace helpers {
 // transaction) while preserving exact per-element operator semantics and in-place aliasing safety.
 
 template <typename T>
-SD_KERNEL static void addContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
+SD_KERNEL __launch_bounds__(256, 4) static void addContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
@@ -43,6 +43,12 @@ SD_KERNEL static void addContiguousKernel(const void* vx, const void* vy, void* 
 
   if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
     constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+    union Vec128 {
+      uint4 u4;
+      T v[kVec];
+      SD_DEVICE Vec128() {}
+      SD_DEVICE ~Vec128() {}
+    };
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
@@ -50,24 +56,33 @@ SD_KERNEL static void addContiguousKernel(const void* vx, const void* vy, void* 
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
-      for (sd::LongType i = tid; i < vecLen; i += step) {
-        const uint4 xr = xVec[i];
-        const uint4 yr = yVec[i];
-        T xv[kVec];
-        T yv[kVec];
-        T zv[kVec];
-        memcpy(xv, &xr, 16);
-        memcpy(yv, &yr, 16);
+      sd::LongType i = tid;
+      for (; i + step < vecLen; i += 2 * step) {
+        Vec128 x0, y0, x1, y1, z0, z1;
+        x0.u4 = __ldg(xVec + i);
+        y0.u4 = __ldg(yVec + i);
+        x1.u4 = __ldg(xVec + i + step);
+        y1.u4 = __ldg(yVec + i + step);
         #pragma unroll
         for (int k = 0; k < static_cast<int>(kVec); ++k) {
-          zv[k] = xv[k] + yv[k];
+          z0.v[k] = x0.v[k] + y0.v[k];
+          z1.v[k] = x1.v[k] + y1.v[k];
         }
-        uint4 zr;
-        memcpy(&zr, zv, 16);
-        zVec[i] = zr;
+        zVec[i] = z0.u4;
+        zVec[i + step] = z1.u4;
       }
-      for (sd::LongType i = vecLen * kVec + tid; i < len; i += step) {
-        z[i] = x[i] + y[i];
+      if (i < vecLen) {
+        Vec128 x0, y0, z0;
+        x0.u4 = __ldg(xVec + i);
+        y0.u4 = __ldg(yVec + i);
+        #pragma unroll
+        for (int k = 0; k < static_cast<int>(kVec); ++k) {
+          z0.v[k] = x0.v[k] + y0.v[k];
+        }
+        zVec[i] = z0.u4;
+      }
+      for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) {
+        z[j] = x[j] + y[j];
       }
       return;
     }
@@ -79,7 +94,7 @@ SD_KERNEL static void addContiguousKernel(const void* vx, const void* vy, void* 
 }
 
 template <typename T>
-SD_KERNEL static void subtractContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
+SD_KERNEL __launch_bounds__(256, 4) static void subtractContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
@@ -89,6 +104,12 @@ SD_KERNEL static void subtractContiguousKernel(const void* vx, const void* vy, v
 
   if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
     constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+    union Vec128 {
+      uint4 u4;
+      T v[kVec];
+      SD_DEVICE Vec128() {}
+      SD_DEVICE ~Vec128() {}
+    };
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
@@ -96,24 +117,33 @@ SD_KERNEL static void subtractContiguousKernel(const void* vx, const void* vy, v
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
-      for (sd::LongType i = tid; i < vecLen; i += step) {
-        const uint4 xr = xVec[i];
-        const uint4 yr = yVec[i];
-        T xv[kVec];
-        T yv[kVec];
-        T zv[kVec];
-        memcpy(xv, &xr, 16);
-        memcpy(yv, &yr, 16);
+      sd::LongType i = tid;
+      for (; i + step < vecLen; i += 2 * step) {
+        Vec128 x0, y0, x1, y1, z0, z1;
+        x0.u4 = __ldg(xVec + i);
+        y0.u4 = __ldg(yVec + i);
+        x1.u4 = __ldg(xVec + i + step);
+        y1.u4 = __ldg(yVec + i + step);
         #pragma unroll
         for (int k = 0; k < static_cast<int>(kVec); ++k) {
-          zv[k] = xv[k] - yv[k];
+          z0.v[k] = x0.v[k] - y0.v[k];
+          z1.v[k] = x1.v[k] - y1.v[k];
         }
-        uint4 zr;
-        memcpy(&zr, zv, 16);
-        zVec[i] = zr;
+        zVec[i] = z0.u4;
+        zVec[i + step] = z1.u4;
       }
-      for (sd::LongType i = vecLen * kVec + tid; i < len; i += step) {
-        z[i] = x[i] - y[i];
+      if (i < vecLen) {
+        Vec128 x0, y0, z0;
+        x0.u4 = __ldg(xVec + i);
+        y0.u4 = __ldg(yVec + i);
+        #pragma unroll
+        for (int k = 0; k < static_cast<int>(kVec); ++k) {
+          z0.v[k] = x0.v[k] - y0.v[k];
+        }
+        zVec[i] = z0.u4;
+      }
+      for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) {
+        z[j] = x[j] - y[j];
       }
       return;
     }
@@ -125,7 +155,7 @@ SD_KERNEL static void subtractContiguousKernel(const void* vx, const void* vy, v
 }
 
 template <typename T>
-SD_KERNEL static void multiplyContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
+SD_KERNEL __launch_bounds__(256, 4) static void multiplyContiguousKernel(const void* vx, const void* vy, void* vz, sd::LongType len) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
@@ -135,6 +165,12 @@ SD_KERNEL static void multiplyContiguousKernel(const void* vx, const void* vy, v
 
   if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
     constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+    union Vec128 {
+      uint4 u4;
+      T v[kVec];
+      SD_DEVICE Vec128() {}
+      SD_DEVICE ~Vec128() {}
+    };
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
@@ -142,24 +178,33 @@ SD_KERNEL static void multiplyContiguousKernel(const void* vx, const void* vy, v
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
-      for (sd::LongType i = tid; i < vecLen; i += step) {
-        const uint4 xr = xVec[i];
-        const uint4 yr = yVec[i];
-        T xv[kVec];
-        T yv[kVec];
-        T zv[kVec];
-        memcpy(xv, &xr, 16);
-        memcpy(yv, &yr, 16);
+      sd::LongType i = tid;
+      for (; i + step < vecLen; i += 2 * step) {
+        Vec128 x0, y0, x1, y1, z0, z1;
+        x0.u4 = __ldg(xVec + i);
+        y0.u4 = __ldg(yVec + i);
+        x1.u4 = __ldg(xVec + i + step);
+        y1.u4 = __ldg(yVec + i + step);
         #pragma unroll
         for (int k = 0; k < static_cast<int>(kVec); ++k) {
-          zv[k] = xv[k] * yv[k];
+          z0.v[k] = x0.v[k] * y0.v[k];
+          z1.v[k] = x1.v[k] * y1.v[k];
         }
-        uint4 zr;
-        memcpy(&zr, zv, 16);
-        zVec[i] = zr;
+        zVec[i] = z0.u4;
+        zVec[i + step] = z1.u4;
       }
-      for (sd::LongType i = vecLen * kVec + tid; i < len; i += step) {
-        z[i] = x[i] * y[i];
+      if (i < vecLen) {
+        Vec128 x0, y0, z0;
+        x0.u4 = __ldg(xVec + i);
+        y0.u4 = __ldg(yVec + i);
+        #pragma unroll
+        for (int k = 0; k < static_cast<int>(kVec); ++k) {
+          z0.v[k] = x0.v[k] * y0.v[k];
+        }
+        zVec[i] = z0.u4;
+      }
+      for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) {
+        z[j] = x[j] * y[j];
       }
       return;
     }
@@ -316,7 +361,8 @@ static dim3 contiguousVecLaunchDims(const void* vx, const void* vy, const void* 
     if (len >= kVec &&
         ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
           reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
-      workItems = (len + kVec - 1) / kVec;
+      const sd::LongType vecLen = (len + kVec - 1) / kVec;
+      workItems = (vecLen + 1) / 2;
     }
   }
   return getGridStrideLaunchDims("broadcastable_fused", workItems);

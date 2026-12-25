@@ -49,7 +49,72 @@
 #include <loops/transform_strict.h>
 #include <system/op_boilerplate.h>
 #include <helpers/ConstantTadHelper.h>
+#include <helpers/DebugHelper.h>
 #include <system/selective_rendering.h>
+#include <cstdint>
+
+namespace {
+
+template <typename T>
+SD_KERNEL __launch_bounds__(256, 4) void scalarMulContigVec8Kernel(
+    const void* vx, const void* vScalar, void* vz, sd::LongType len) {
+  constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+  union Vec128 {
+    uint4 u4;
+    T v[kVec];
+    SD_DEVICE Vec128() {}
+    SD_DEVICE ~Vec128() {}
+  };
+  const T s = reinterpret_cast<const T*>(vScalar)[0];
+  const sd::LongType vecLen = len / kVec;
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const uint4* xVec = reinterpret_cast<const uint4*>(vx);
+  uint4* zVec = reinterpret_cast<uint4*>(vz);
+
+  sd::LongType i = tid;
+  for (; i + step < vecLen; i += 2 * step) {
+    Vec128 x0, x1, z0, z1;
+    x0.u4 = __ldg(xVec + i);
+    x1.u4 = __ldg(xVec + i + step);
+#pragma unroll
+    for (int k = 0; k < static_cast<int>(kVec); ++k) {
+      z0.v[k] = simdOps::Multiply<T, T, T>::op(x0.v[k], s, nullptr);
+      z1.v[k] = simdOps::Multiply<T, T, T>::op(x1.v[k], s, nullptr);
+    }
+    zVec[i] = z0.u4;
+    zVec[i + step] = z1.u4;
+  }
+  if (i < vecLen) {
+    Vec128 x0, z0;
+    x0.u4 = __ldg(xVec + i);
+#pragma unroll
+    for (int k = 0; k < static_cast<int>(kVec); ++k) {
+      z0.v[k] = simdOps::Multiply<T, T, T>::op(x0.v[k], s, nullptr);
+    }
+    zVec[i] = z0.u4;
+  }
+  const T* x = reinterpret_cast<const T*>(vx);
+  T* z = reinterpret_cast<T*>(vz);
+  for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) {
+    z[j] = simdOps::Multiply<T, T, T>::op(x[j], s, nullptr);
+  }
+}
+
+template <typename T>
+static void launchScalarMulContigVec8(const void* dX, const void* dScalar, void* dZ, sd::LongType len,
+                                      cudaStream_t* stream) {
+  constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+  const sd::LongType vecLen = len / kVec;
+  const sd::LongType pairs = (vecLen + 1) / 2;
+  constexpr unsigned int kThreads = 256u;
+  const unsigned int blocks = static_cast<unsigned int>(
+      std::min<sd::LongType>(std::max<sd::LongType>(1, (pairs + kThreads - 1) / kThreads), 2048));
+  scalarMulContigVec8Kernel<T><<<blocks, kThreads, 0, *stream>>>(dX, dScalar, dZ, len);
+  sd::DebugHelper::checkErrorCode(stream, "scalarMulContigVec8Kernel failed");
+}
+
+}  // namespace
 
 ////////////////////////////////////////////////////////////////////////
 void NativeOpExecutioner::execScalarBool(sd::LaunchContext* lc, int opNum, void const* hX, sd::LongType const* hXShapeInfo,
@@ -174,6 +239,24 @@ void NativeOpExecutioner::execScalar(sd::LaunchContext* lc, int opNum, void cons
     errorMessage += ", Z=";
     errorMessage += sd::DataTypeUtils::asString(zType);
     THROW_EXCEPTION(errorMessage.c_str());
+  }
+  if (opNum == sd::scalar::Multiply &&
+      (xType == sd::DataType::HALF || xType == sd::DataType::BFLOAT16 || xType == sd::DataType::FLOAT32)) {
+    const sd::LongType len = shape::length(hXShapeInfo);
+    if (len >= 16 && len == shape::length(hZShapeInfo) &&
+        !shape::isEmptyConst(hXShapeInfo) && !shape::isEmptyConst(hZShapeInfo) &&
+        shape::order(hXShapeInfo) == 'c' && shape::order(hZShapeInfo) == 'c' &&
+        shape::isDenseRowMajor(hXShapeInfo) && shape::isDenseRowMajor(hZShapeInfo) &&
+        ((reinterpret_cast<uintptr_t>(dX) | reinterpret_cast<uintptr_t>(dZ)) & 15u) == 0u) {
+      if (xType == sd::DataType::HALF) {
+        launchScalarMulContigVec8<float16>(dX, dScalar, dZ, len, stream);
+      } else if (xType == sd::DataType::BFLOAT16) {
+        launchScalarMulContigVec8<bfloat16>(dX, dScalar, dZ, len, stream);
+      } else {
+        launchScalarMulContigVec8<float>(dX, dScalar, dZ, len, stream);
+      }
+      return;
+    }
   }
   BUILD_SINGLE_SELECTOR_THRICE(xType, functions::scalar::ScalarTransform,
                                ::executeCudaShaped(launchDims, stream, opNum, dX, dXShapeInfo, hXShapeInfo, dZ,
