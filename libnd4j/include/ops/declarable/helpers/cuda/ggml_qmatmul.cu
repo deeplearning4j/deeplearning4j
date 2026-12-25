@@ -614,7 +614,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
 // 1 output row per block (N blocks x 128 threads), 4 warps stride across K super-blocks
 // for 4x higher SM occupancy on wide-SM GPUs (e.g. RTX 4090 128 SMs).
 template <typename ActT, typename OutT>
-SD_KERNEL static void ggmlQMatMulQ4KSplitKKernel(
+SD_KERNEL __launch_bounds__(128, 6) static void ggmlQMatMulQ4KSplitKKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -642,31 +642,74 @@ SD_KERNEL static void ggmlQMatMulQ4KSplitKKernel(
     const bool alignedAct   = ((reinterpret_cast<uintptr_t>(act) & 15u) == 0);
 
     AccT acc = static_cast<AccT>(0);
-    for (long long b = warpId; b < numBlocks; b += WARPS_PER_BLOCK_QMM) {
-        const uint8_t* block = wRow + b * 144;
-        AccT dSc0, dMin0, dSc1, dMin1;
-        uint32_t q4;
-        qmmLoadQ4KHeaderAndQs<AccT>(block, alignedBlock, pairIdx, s0, s1, qsOff,
-                                    dSc0, dMin0, dSc1, dMin1, q4);
+    if (alignedBlock && alignedAct) {
+        AccT acc0 = static_cast<AccT>(0);
+        AccT acc1 = static_cast<AccT>(0);
+        auto accumBlock = [&](uint4 hdr, uint32_t q4, long long kBase, AccT& targetAcc) {
+            AccT dSc0, dMin0, dSc1, dMin1;
+            qmmDecodeQ4KHeaderUint4<AccT>(hdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
+            AccT a0, a1, a2, a3, b0, b1, b2, b3;
+            qmmLoad4<ActT, AccT>(act + kBase + elem0, true, a0, a1, a2, a3);
+            qmmLoad4<ActT, AccT>(act + kBase + elem1, true, b0, b1, b2, b3);
+            const AccT dot0 = a0 * static_cast<AccT>(q4 & 0x0Fu)
+                            + a1 * static_cast<AccT>((q4 >> 8) & 0x0Fu)
+                            + a2 * static_cast<AccT>((q4 >> 16) & 0x0Fu)
+                            + a3 * static_cast<AccT>((q4 >> 24) & 0x0Fu);
+            const AccT sum0 = a0 + a1 + a2 + a3;
+            const AccT dot1 = b0 * static_cast<AccT>((q4 >> 4) & 0x0Fu)
+                            + b1 * static_cast<AccT>((q4 >> 12) & 0x0Fu)
+                            + b2 * static_cast<AccT>((q4 >> 20) & 0x0Fu)
+                            + b3 * static_cast<AccT>(q4 >> 28);
+            const AccT sum1 = b0 + b1 + b2 + b3;
+            targetAcc += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
+        };
 
-        const long long kBase = b * 256;
-        AccT a0, a1, a2, a3;
-        qmmLoad4<ActT, AccT>(act + kBase + elem0, alignedAct, a0, a1, a2, a3);
-        const AccT dot0 = a0 * static_cast<AccT>(q4 & 0x0Fu)
-                        + a1 * static_cast<AccT>((q4 >> 8) & 0x0Fu)
-                        + a2 * static_cast<AccT>((q4 >> 16) & 0x0Fu)
-                        + a3 * static_cast<AccT>((q4 >> 24) & 0x0Fu);
-        const AccT sum0 = a0 + a1 + a2 + a3;
+        long long b = warpId;
+        constexpr long long kStep2 = 2 * WARPS_PER_BLOCK_QMM;
+        for (; b + WARPS_PER_BLOCK_QMM < numBlocks; b += kStep2) {
+            const uint8_t* blk0 = wRow + b * 144;
+            const uint8_t* blk1 = blk0 + WARPS_PER_BLOCK_QMM * 144;
+            const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+            const uint32_t q4_0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
+            const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
+            const uint32_t q4_1 = __ldg(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
+            accumBlock(hdr0, q4_0, b * 256, acc0);
+            accumBlock(hdr1, q4_1, (b + WARPS_PER_BLOCK_QMM) * 256, acc1);
+        }
+        if (b < numBlocks) {
+            const uint8_t* blk = wRow + b * 144;
+            const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
+            const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + qsOff));
+            accumBlock(hdr, q4, b * 256, acc0);
+        }
+        acc = acc0 + acc1;
+    } else {
+        for (long long b = warpId; b < numBlocks; b += WARPS_PER_BLOCK_QMM) {
+            const uint8_t* block = wRow + b * 144;
+            AccT dSc0, dMin0, dSc1, dMin1;
+            uint32_t q4;
+            qmmLoadQ4KHeaderAndQs<AccT>(block, alignedBlock, pairIdx, s0, s1, qsOff,
+                                        dSc0, dMin0, dSc1, dMin1, q4);
 
-        AccT b0, b1, b2, b3;
-        qmmLoad4<ActT, AccT>(act + kBase + elem1, alignedAct, b0, b1, b2, b3);
-        const AccT dot1 = b0 * static_cast<AccT>((q4 >> 4) & 0x0Fu)
-                        + b1 * static_cast<AccT>((q4 >> 12) & 0x0Fu)
-                        + b2 * static_cast<AccT>((q4 >> 20) & 0x0Fu)
-                        + b3 * static_cast<AccT>(q4 >> 28);
-        const AccT sum1 = b0 + b1 + b2 + b3;
+            const long long kBase = b * 256;
+            AccT a0, a1, a2, a3;
+            qmmLoad4<ActT, AccT>(act + kBase + elem0, alignedAct, a0, a1, a2, a3);
+            const AccT dot0 = a0 * static_cast<AccT>(q4 & 0x0Fu)
+                            + a1 * static_cast<AccT>((q4 >> 8) & 0x0Fu)
+                            + a2 * static_cast<AccT>((q4 >> 16) & 0x0Fu)
+                            + a3 * static_cast<AccT>((q4 >> 24) & 0x0Fu);
+            const AccT sum0 = a0 + a1 + a2 + a3;
 
-        acc += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
+            AccT b0, b1, b2, b3;
+            qmmLoad4<ActT, AccT>(act + kBase + elem1, alignedAct, b0, b1, b2, b3);
+            const AccT dot1 = b0 * static_cast<AccT>((q4 >> 4) & 0x0Fu)
+                            + b1 * static_cast<AccT>((q4 >> 12) & 0x0Fu)
+                            + b2 * static_cast<AccT>((q4 >> 20) & 0x0Fu)
+                            + b3 * static_cast<AccT>(q4 >> 28);
+            const AccT sum1 = b0 + b1 + b2 + b3;
+
+            acc += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
+        }
     }
 
     const AccT warpSum = sd::device::warpReduceSum<AccT>(acc);

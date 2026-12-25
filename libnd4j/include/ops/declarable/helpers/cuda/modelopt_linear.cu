@@ -1977,6 +1977,74 @@ SD_DEVICE SD_INLINE uint32_t moNvfp4FiniteAbsMaxWord16(uint32_t pairBits, uint32
   return curMax;
 }
 
+// Fast packed 16-bit abs-max on sm_80+ using hardware max.bf16x2 / max.f16x2.
+// IEEE-754 max without .NaN ignores NaN lanes when curMax2 starts at 0 (+0.0, +0.0);
+// +/-Inf sets the lane to kInfBits (0x7F80 BF16 / 0x7C00 FP16), which callers detect once
+// after reduction and fall back to exact finite-only moNvfp4FiniteAbsMaxWord16.
+template <typename X>
+SD_DEVICE SD_INLINE uint32_t moNvfp4AbsMaxPair16Fast(uint32_t pairBits, uint32_t curMax2) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t absPair = pairBits & 0x7FFF7FFFu;
+  uint32_t out;
+  if constexpr (std::is_same<X, bfloat16>::value) {
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(curMax2), "r"(absPair));
+  } else {
+    asm("max.f16x2 %0, %1, %2;" : "=r"(out) : "r"(curMax2), "r"(absPair));
+  }
+  return out;
+#else
+  return moNvfp4FiniteAbsMaxWord16<X>(pairBits, curMax2);
+#endif
+}
+
+template <typename X>
+SD_DEVICE SD_INLINE uint32_t moNvfp4ReducePair16Max(uint32_t a, uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  uint32_t out;
+  if constexpr (std::is_same<X, bfloat16>::value) {
+    asm("max.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
+  } else {
+    asm("max.f16x2 %0, %1, %2;" : "=r"(out) : "r"(a), "r"(b));
+  }
+  return out;
+#else
+  return (a > b) ? a : b;
+#endif
+}
+
+template <typename X>
+SD_DEVICE SD_INLINE uint32_t moNvfp4BlockFiniteAbsMax16(uint4 raw0, uint4 raw1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr uint32_t kInfBits = std::is_same<X, bfloat16>::value ? 0x7F80u : 0x7C00u;
+  uint32_t m0 = moNvfp4AbsMaxPair16Fast<X>(raw0.x, 0u);
+  uint32_t m1 = moNvfp4AbsMaxPair16Fast<X>(raw0.z, 0u);
+  uint32_t m2 = moNvfp4AbsMaxPair16Fast<X>(raw1.x, 0u);
+  uint32_t m3 = moNvfp4AbsMaxPair16Fast<X>(raw1.z, 0u);
+  m0 = moNvfp4AbsMaxPair16Fast<X>(raw0.y, m0);
+  m1 = moNvfp4AbsMaxPair16Fast<X>(raw0.w, m1);
+  m2 = moNvfp4AbsMaxPair16Fast<X>(raw1.y, m2);
+  m3 = moNvfp4AbsMaxPair16Fast<X>(raw1.w, m3);
+  const uint32_t m01 = moNvfp4ReducePair16Max<X>(m0, m1);
+  const uint32_t m23 = moNvfp4ReducePair16Max<X>(m2, m3);
+  const uint32_t mAll = moNvfp4ReducePair16Max<X>(m01, m23);
+  const uint32_t lo = mAll & 0xFFFFu;
+  const uint32_t hi = mAll >> 16;
+  if (__builtin_expect(lo < kInfBits && hi < kInfBits, 1)) {
+    return (lo > hi) ? lo : hi;
+  }
+#endif
+  uint32_t bMaxBits = 0u;
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
+  bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
+  return bMaxBits;
+}
+
 template <typename X>
 SD_DEVICE SD_INLINE float moNvfp4AbsBits16ToFloat(uint32_t absBits16) {
   if constexpr (std::is_same<X, bfloat16>::value) {
@@ -1996,40 +2064,61 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4AmaxKern
   const auto* xVec = reinterpret_cast<const uint4*>(x);
   const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
   const LongType stride4 = stride * 4;
+  const LongType startIdx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   uint32_t max0 = 0u, max1 = 0u, max2 = 0u, max3 = 0u;
-  LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  LongType idx = startIdx;
   for (; idx + stride * 3 < totalVecs; idx += stride4) {
     const uint4 r0 = __ldg(xVec + idx);
     const uint4 r1 = __ldg(xVec + idx + stride);
     const uint4 r2 = __ldg(xVec + idx + stride * 2);
     const uint4 r3 = __ldg(xVec + idx + stride * 3);
-    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.x, max0);
-    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.y, max0);
-    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.z, max0);
-    max0 = moNvfp4FiniteAbsMaxWord16<X>(r0.w, max0);
-    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.x, max1);
-    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.y, max1);
-    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.z, max1);
-    max1 = moNvfp4FiniteAbsMaxWord16<X>(r1.w, max1);
-    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.x, max2);
-    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.y, max2);
-    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.z, max2);
-    max2 = moNvfp4FiniteAbsMaxWord16<X>(r2.w, max2);
-    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.x, max3);
-    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.y, max3);
-    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.z, max3);
-    max3 = moNvfp4FiniteAbsMaxWord16<X>(r3.w, max3);
+    max0 = moNvfp4AbsMaxPair16Fast<X>(r0.x, max0);
+    max1 = moNvfp4AbsMaxPair16Fast<X>(r1.x, max1);
+    max2 = moNvfp4AbsMaxPair16Fast<X>(r2.x, max2);
+    max3 = moNvfp4AbsMaxPair16Fast<X>(r3.x, max3);
+    max0 = moNvfp4AbsMaxPair16Fast<X>(r0.y, max0);
+    max1 = moNvfp4AbsMaxPair16Fast<X>(r1.y, max1);
+    max2 = moNvfp4AbsMaxPair16Fast<X>(r2.y, max2);
+    max3 = moNvfp4AbsMaxPair16Fast<X>(r3.y, max3);
+    max0 = moNvfp4AbsMaxPair16Fast<X>(r0.z, max0);
+    max1 = moNvfp4AbsMaxPair16Fast<X>(r1.z, max1);
+    max2 = moNvfp4AbsMaxPair16Fast<X>(r2.z, max2);
+    max3 = moNvfp4AbsMaxPair16Fast<X>(r3.z, max3);
+    max0 = moNvfp4AbsMaxPair16Fast<X>(r0.w, max0);
+    max1 = moNvfp4AbsMaxPair16Fast<X>(r1.w, max1);
+    max2 = moNvfp4AbsMaxPair16Fast<X>(r2.w, max2);
+    max3 = moNvfp4AbsMaxPair16Fast<X>(r3.w, max3);
   }
-  uint32_t localMaxBits = (max0 > max1) ? max0 : max1;
-  const uint32_t m23 = (max2 > max3) ? max2 : max3;
-  if (m23 > localMaxBits) localMaxBits = m23;
+  uint32_t localMax2 = moNvfp4ReducePair16Max<X>(
+      moNvfp4ReducePair16Max<X>(max0, max1),
+      moNvfp4ReducePair16Max<X>(max2, max3));
   for (; idx < totalVecs; idx += stride) {
     const uint4 raw = __ldg(xVec + idx);
-    localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.x, localMaxBits);
-    localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.y, localMaxBits);
-    localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.z, localMaxBits);
-    localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.w, localMaxBits);
+    localMax2 = moNvfp4AbsMaxPair16Fast<X>(raw.x, localMax2);
+    localMax2 = moNvfp4AbsMaxPair16Fast<X>(raw.y, localMax2);
+    localMax2 = moNvfp4AbsMaxPair16Fast<X>(raw.z, localMax2);
+    localMax2 = moNvfp4AbsMaxPair16Fast<X>(raw.w, localMax2);
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  constexpr uint32_t kInfBits = std::is_same<X, bfloat16>::value ? 0x7F80u : 0x7C00u;
+  const uint32_t lo = localMax2 & 0xFFFFu;
+  const uint32_t hi = localMax2 >> 16;
+  uint32_t localMaxBits;
+  if (__builtin_expect(lo < kInfBits && hi < kInfBits, 1)) {
+    localMaxBits = (lo > hi) ? lo : hi;
+  } else {
+    localMaxBits = 0u;
+    for (LongType j = startIdx; j < totalVecs; j += stride) {
+      const uint4 raw = __ldg(xVec + j);
+      localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.x, localMaxBits);
+      localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.y, localMaxBits);
+      localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.z, localMaxBits);
+      localMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw.w, localMaxBits);
+    }
+  }
+#else
+  uint32_t localMaxBits = localMax2;
+#endif
   float localMax = moNvfp4AbsBits16ToFloat<X>(localMaxBits);
   const unsigned int mask = 0xFFFFFFFFu;
   #pragma unroll
@@ -2056,6 +2145,17 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4AmaxKern
   }
 }
 
+SD_DEVICE SD_INLINE uint8_t moNvfp4EncodeE2m1PosFast(float mag) {
+  if (mag < 1.75f) {
+    if (mag < 0.75f) return mag > 0.25f ? 1u : 0u;
+    return mag > 1.25f ? 3u : 2u;
+  }
+  if (mag < 3.5f) {
+    return mag > 2.5f ? 5u : 4u;
+  }
+  return mag > 5.0f ? 7u : 6u;
+}
+
 template <typename X>
 SD_DEVICE SD_INLINE uint32_t moNvfp4EncodePair16(uint32_t pairBits, float invDenom) {
   float v0, v1;
@@ -2066,9 +2166,9 @@ SD_DEVICE SD_INLINE uint32_t moNvfp4EncodePair16(uint32_t pairBits, float invDen
     v0 = __half2float(__ushort_as_half(static_cast<unsigned short>(pairBits & 0xFFFFu)));
     v1 = __half2float(__ushort_as_half(static_cast<unsigned short>(pairBits >> 16)));
   }
-  const uint8_t m0 = modelOptEncodeE2m1Pos(fabsf(v0) * invDenom);
+  const uint8_t m0 = moNvfp4EncodeE2m1PosFast(fabsf(v0) * invDenom);
   const uint8_t n0 = (m0 != 0u && v0 < 0.0f) ? 8u : 0u;
-  const uint8_t m1 = modelOptEncodeE2m1Pos(fabsf(v1) * invDenom);
+  const uint8_t m1 = moNvfp4EncodeE2m1PosFast(fabsf(v1) * invDenom);
   const uint8_t n1 = (m1 != 0u && v1 < 0.0f) ? 8u : 0u;
   return static_cast<uint32_t>(m0 | n0) | (static_cast<uint32_t>(m1 | n1) << 4);
 }
@@ -2119,15 +2219,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
       const LongType blockLinear = r * kBlocks + b;
       const uint4 raw0 = __ldg(xVec + blockLinear * 2);
       const uint4 raw1 = __ldg(xVec + blockLinear * 2 + 1);
-      uint32_t bMaxBits = 0u;
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
-      bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
+      const uint32_t bMaxBits = moNvfp4BlockFiniteAbsMax16<X>(raw0, raw1);
 
       if (bMaxBits == 0u) {
         fp4Vec[blockLinear] = make_uint2(0u, 0u);
@@ -2205,15 +2297,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKer
   auto* fp4Vec = reinterpret_cast<uint2*>(xFp4Out);
 
   auto quantizePair = [&](LongType blockLinear, int r, uint4 raw0, uint4 raw1) {
-    uint32_t bMaxBits = 0u;
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
-    bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
+    const uint32_t bMaxBits = moNvfp4BlockFiniteAbsMax16<X>(raw0, raw1);
 
     uint8_t sCode = 0u;
     if (bMaxBits == 0u) {
@@ -2276,15 +2360,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKer
             const LongType blockLinear = m * kBlocks + b;
             const uint4 raw0 = __ldg(xVec + blockLinear * 2);
             const uint4 raw1 = __ldg(xVec + blockLinear * 2 + 1);
-            uint32_t bMaxBits = 0u;
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
-            bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
+            const uint32_t bMaxBits = moNvfp4BlockFiniteAbsMax16<X>(raw0, raw1);
 
             if (bMaxBits == 0u) {
               fp4Vec[blockLinear] = make_uint2(0u, 0u);
