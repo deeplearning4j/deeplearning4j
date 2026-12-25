@@ -726,6 +726,100 @@ struct ModelOptFp8Weights {
   }
 };
 
+// Pre-quantized FP8 activation variant of ModelOptFp8Weights: activations are quantized
+// once per GEMM into a compact 1-byte E4M3 scratch buffer using the exact same
+// ModelOptQuantizer<float8_e4m3, float> arithmetic, eliminating redundant per-block
+// BF16/FP16 -> FP32 -> E4M3 quantization, halving L1 activation footprint (25.6 KB vs
+// 51.2 KB at MTP K=4 rows=5, K=5120), and unlocking TMA bulk weight staging (cp.async.bulk)
+// with bit-identical results.
+struct ModelOptFp8PrequantWeights : ModelOptFp8Weights {
+  using Base = ModelOptFp8Weights;
+  using Format = Base::Format;
+  using Storage = Base::Storage;
+  using Activation = Base::Activation;
+  using ScaleStorage = Base::ScaleStorage;
+  using Scale = Base::Scale;
+  using Operand = Base::Operand;
+
+  template <typename X>
+  static constexpr bool admits() {
+    return std::is_same<X, Activation>::value;
+  }
+
+  static constexpr bool kQuantizesActivations = true;
+  static constexpr bool kStaging = true;
+
+  struct Constants {
+    Scale outputScale;
+  };
+
+  static ModelOptFp8PrequantWeights from(NDArray* w, NDArray* scale, NDArray* secondScale, LongType depth) {
+    ModelOptFp8PrequantWeights out;
+    static_cast<Base&>(out) = Base::from(w, scale, secondScale, depth);
+    return out;
+  }
+
+  SD_DEVICE Constants prepare() const {
+    const Scale scale = ops::helpers::modelOptScaleChecked(inputScale[0]);
+    Constants constants;
+    constants.outputScale =
+        ops::helpers::reproducible::multiply<Scale>(scale, Format::weightScale(weightScale, scale));
+    return constants;
+  }
+
+  template <typename X>
+  SD_DEVICE uint2 activations(const X* row, Constants) const {
+    static_assert(std::is_same<X, Activation>::value, "pre-quantized FP8 GEMM expects E4M3 activations");
+    static_assert(sizeof(Quad<Operand>) == sizeof(uint2), "4 operands fill the A fragment's two words");
+    const uint32_t packed = *reinterpret_cast<const uint32_t*>(row);
+    Activation codes[4];
+    memcpy(codes, &packed, sizeof(uint32_t));
+    Quad<Operand> operands;
+    CUTLASS_PRAGMA_UNROLL
+    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Activation, Operand, 2>(codes + e, operands.values + e);
+    return *reinterpret_cast<const uint2*>(&operands);
+  }
+
+  template <typename X>
+  SD_DEVICE void dequantize(const LaneWeights& lane, int step, Constants, Element<X> (&weights)[4]) const {
+    static_assert(sizeof(Operand) == sizeof(Element<X>), "an element holds its operand's bits");
+    const Storage* codePtr = reinterpret_cast<const Storage*>(lane.words) + 4 * step;
+    Operand operands[4];
+    CUTLASS_PRAGMA_UNROLL
+    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Storage, Operand, 2>(codePtr + e, operands + e);
+    memcpy(weights, operands, sizeof(operands));
+  }
+
+  template <typename AccT>
+  SD_DEVICE AccT finish(AccT sum, Constants constants, LongType) const {
+    return ops::helpers::reproducible::multiply<AccT>(sum, static_cast<AccT>(constants.outputScale));
+  }
+};
+
+template <typename X>
+SD_KERNEL static void modelOptWeightOnlyPrequantFp8Kernel(
+    const X* __restrict__ x, float8_e4m3* __restrict__ dst, LongType totalElems,
+    const float* __restrict__ inputScale) {
+  const float scale = ops::helpers::modelOptScaleChecked(inputScale[0]);
+  const auto quantizer = ops::helpers::ModelOptQuantizer<float8_e4m3, float>::of(scale);
+  const LongType vecCount = totalElems >> 2;
+  const auto* srcVec = reinterpret_cast<const uint2*>(x);
+  auto* dstVec = reinterpret_cast<uint32_t*>(dst);
+  for (LongType i = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; i < vecCount;
+       i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+    const uint2 raw = __ldg(srcVec + i);
+    Quad<X> values;
+    memcpy(&values, &raw, sizeof(uint2));
+    float widened[4];
+    math::sd_convert_n<X, float, 4>(values.values, widened);
+    float8_e4m3 codes[4];
+    quantizer.template quantize<4>(widened, codes);
+    uint32_t packed;
+    memcpy(&packed, codes, sizeof(uint32_t));
+    dstVec[i] = packed;
+  }
+}
+
 // Weight-only FP8 (W8A16): W [N, K] E4M3, FP32 per-tensor ([], [1], [1, 1]) or
 // per-channel ([N], [N, 1]) weight scale. Activations feed the HALF/BFLOAT16
 // tensor-core MMA unchanged, E4M3 codes convert exactly to the activation dtype
@@ -1497,14 +1591,48 @@ static Staging configuredStaging() {
   return configured;
 }
 
+struct Fp8ActScratch {
+  float8_e4m3* ptr = nullptr;
+  LongType bytes = 0;
+};
+
+static std::mutex fp8ActScratchLock;
+static std::vector<Fp8ActScratch> fp8ActScratchByDevice;
+
+// Persistent per-device scratch for pre-quantized FP8 decode activations.
+// Grows only outside capture (returns nullptr if growth would be needed during capture,
+// allowing the caller to fall back cleanly to the direct un-prequantized path).
+static float8_e4m3* ensureFp8ActScratch(cudaStream_t stream, LongType bytes) {
+  const int device = AffinityManager::currentDeviceId();
+  std::lock_guard<std::mutex> guard(fp8ActScratchLock);
+  if (static_cast<int>(fp8ActScratchByDevice.size()) <= device) fp8ActScratchByDevice.resize(device + 1);
+  Fp8ActScratch& scratch = fp8ActScratchByDevice[device];
+  if (scratch.bytes < bytes) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) {
+      return nullptr;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) {
+      return nullptr;
+    }
+    const LongType allocBytes = std::max<LongType>(bytes, 256 * 1024);
+    if (scratch.ptr != nullptr) cudaFree(scratch.ptr);
+    scratch.ptr = nullptr;
+    scratch.bytes = 0;
+    if (cudaMalloc(&scratch.ptr, allocBytes) != cudaSuccess) {
+      return nullptr;
+    }
+    scratch.bytes = allocBytes;
+  }
+  return scratch.ptr;
+}
+
 // scale and secondScale: the format's scale tensor and scalar scale.
 template <typename X, typename Z, typename Weights>
-static void weightOnlyGemm_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* secondScale,
-                            NDArray* z, unsigned int blocks) {
+static void weightOnlyGemmBuffer_(LaunchContext* context, const X* xBuf, LongType rows, LongType depth, NDArray* w,
+                                  NDArray* scale, NDArray* secondScale, NDArray* z, unsigned int blocks) {
   if constexpr (Weights::template admits<X>()) {
     using AccT = WeightOnlyAccumulator<X>;
-    const LongType depth = x->sizeAt(-1);
-    const LongType rows = x->lengthOf() / depth;
     const LongType columns = w->sizeAt(0);
     const Weights weights = Weights::from(w, scale, secondScale, depth);
     const int splitBlocks = splitBlocksFor(columns, depth);
@@ -1549,7 +1677,7 @@ static void weightOnlyGemm_(LaunchContext* context, NDArray* x, NDArray* w, NDAr
       report(bulk ? "bulk" : "direct", tile.bytes);
       if (bulk) {
         weightOnlyGemmBulkKernel<X, Z, Weights><<<launched, kBlockThreads, static_cast<size_t>(tile.bytes), stream>>>(
-            static_cast<const X*>(x->specialBuffer()), weights, static_cast<Z*>(z->specialBuffer()), rows, columns,
+            xBuf, weights, static_cast<Z*>(z->specialBuffer()), rows, columns,
             depth, splitBlocks, scratch, tickets, tile);
         return;
       }
@@ -1557,11 +1685,20 @@ static void weightOnlyGemm_(LaunchContext* context, NDArray* x, NDArray* w, NDAr
       report("direct", 0);
     }
     weightOnlyGemmKernel<X, Z, Weights><<<launched, kBlockThreads, 0, stream>>>(
-        static_cast<const X*>(x->specialBuffer()), weights, static_cast<Z*>(z->specialBuffer()), rows, columns, depth,
+        xBuf, weights, static_cast<Z*>(z->specialBuffer()), rows, columns, depth,
         splitBlocks, scratch, tickets);
   } else {
     THROW_EXCEPTION("WeightOnlyGemm: the weight format does not multiply this activation type");
   }
+}
+
+template <typename X, typename Z, typename Weights>
+static void weightOnlyGemm_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* secondScale,
+                            NDArray* z, unsigned int blocks) {
+  const LongType depth = x->sizeAt(-1);
+  const LongType rows = x->lengthOf() / depth;
+  weightOnlyGemmBuffer_<X, Z, Weights>(context, static_cast<const X*>(x->specialBuffer()), rows, depth, w, scale,
+                                       secondScale, z, blocks);
 }
 
 // BUILD_DOUBLE_SELECTOR names one function template of (X, Z); each format
@@ -1575,6 +1712,30 @@ static void weightOnlyGemmNvfp4_(LaunchContext* context, NDArray* x, NDArray* w,
 template <typename X, typename Z>
 static void weightOnlyGemmFp8_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale, NDArray* secondScale,
                                NDArray* z, unsigned int blocks) {
+  if constexpr (std::is_same<X, bfloat16>::value || std::is_same<X, float16>::value) {
+    const LongType depth = x->sizeAt(-1);
+    const LongType rows = x->lengthOf() / depth;
+    const LongType columns = w->sizeAt(0);
+    const LongType totalElems = rows * depth;
+    const bool canPrequant =
+        rows >= 1 && (columns >= 512 || rows >= 2) && (depth & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x->specialBuffer()) & 7u) == 0u) &&
+        totalElems > 0 && totalElems <= 256 * 1024;
+    if (canPrequant) {
+      cudaStream_t stream = *context->getCudaStream();
+      float8_e4m3* prequantBuf = ensureFp8ActScratch(stream, totalElems);
+      if (prequantBuf != nullptr) {
+        const LongType vecCount = totalElems >> 2;
+        const unsigned int preBlocks = static_cast<unsigned int>(std::min<LongType>(512, (vecCount + 255) / 256));
+        modelOptWeightOnlyPrequantFp8Kernel<X><<<preBlocks, 256, 0, stream>>>(
+            static_cast<const X*>(x->specialBuffer()), prequantBuf, totalElems,
+            static_cast<const float*>(secondScale->specialBuffer()));
+        weightOnlyGemmBuffer_<float8_e4m3, Z, ModelOptFp8PrequantWeights>(
+            context, prequantBuf, rows, depth, w, scale, secondScale, z, blocks);
+        return;
+      }
+    }
+  }
   weightOnlyGemm_<X, Z, ModelOptFp8Weights>(context, x, w, scale, secondScale, z, blocks);
 }
 
