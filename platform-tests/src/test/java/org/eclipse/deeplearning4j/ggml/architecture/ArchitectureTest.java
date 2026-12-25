@@ -281,4 +281,60 @@ class ArchitectureTest {
         assertEquals(32, config.getNumLayers());
         assertEquals(32, config.getNumAttentionHeads());
     }
+
+    @Test
+    @DisplayName("EXAONE-3.5 resolves to LLaMAArchitecture with NEOX RoPE and rope_freqs.weight scaling")
+    void testExaoneArchitectureWithRopeFreqs() {
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("exaone")
+                .hiddenSize(8)
+                .intermediateSize(16)
+                .numLayers(1)
+                .numAttentionHeads(2)
+                .numKVHeads(1)
+                .vocabSize(16)
+                .contextLength(32)
+                .ropeFreqBase(1000000.0f)
+                .ropeDimensionCount(4)
+                .ropeType(GGMLMetadata.inferRopeType("exaone"))
+                .build();
+
+        assertEquals(0, metadata.getRopeType(), "EXAONE must use split-half NEOX RoPE (type 0)");
+        ModelArchitecture detected = ArchitectureRegistry.detectArchitecture(metadata);
+        assertNotNull(detected);
+        assertEquals(LLaMAArchitecture.class, detected.getClass());
+
+        Map<String, INDArray> weights = new HashMap<>();
+        weights.put("token_embd.weight", Nd4j.ones(DataType.FLOAT, 16, 8));
+        weights.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, 8));
+        weights.put("output.weight", Nd4j.ones(DataType.FLOAT, 16, 8));
+        weights.put("rope_freqs.weight", Nd4j.create(new float[]{1.0f, 4.0f}));
+        weights.put("blk.0.attn_norm.weight", Nd4j.ones(DataType.FLOAT, 8));
+        weights.put("blk.0.attn_q.weight", Nd4j.ones(DataType.FLOAT, 8, 8));
+        weights.put("blk.0.attn_k.weight", Nd4j.ones(DataType.FLOAT, 4, 8));
+        weights.put("blk.0.attn_v.weight", Nd4j.ones(DataType.FLOAT, 4, 8));
+        weights.put("blk.0.attn_output.weight", Nd4j.ones(DataType.FLOAT, 8, 8));
+        weights.put("blk.0.ffn_norm.weight", Nd4j.ones(DataType.FLOAT, 8));
+        weights.put("blk.0.ffn_gate.weight", Nd4j.ones(DataType.FLOAT, 16, 8));
+        weights.put("blk.0.ffn_up.weight", Nd4j.ones(DataType.FLOAT, 16, 8));
+        weights.put("blk.0.ffn_down.weight", Nd4j.ones(DataType.FLOAT, 8, 16));
+
+        SameDiff graph = detected.buildGraph(
+                metadata,
+                weights,
+                ConversionOptions.builder()
+                        .targetDataType(DataType.FLOAT)
+                        .lastPositionLogitsOnly(true)
+                        .build());
+
+        assertTrue(graph.ops().length > 0, "EXAONE graph must emit executable ops");
+        assertTrue(graph.hasVariable("shared_rope_freqs_cos_trunk"),
+                "rope_freqs.weight must produce shared cos table");
+        assertTrue(graph.hasVariable("shared_rope_freqs_sin_trunk"),
+                "rope_freqs.weight must produce shared sin table");
+        INDArray invFreq = graph.getVariable("shared_rope_inv_freq_trunk").getArr();
+        assertNotNull(invFreq);
+        assertEquals(1.0f, invFreq.getFloat(0, 0), 1e-6f);
+        assertEquals((float) (Math.pow(1000000.0, -0.5) / 4.0), invFreq.getFloat(0, 1), 1e-7f);
+    }
 }

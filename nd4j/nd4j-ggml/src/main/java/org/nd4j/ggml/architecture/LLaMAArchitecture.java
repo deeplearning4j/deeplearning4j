@@ -70,7 +70,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             "llama", "llama2", "llama3", "codellama",
             "yi", "deepseek",
             "qwen", "qwen2", "qwen3", "qwen3.5", "qwen35",
-            "internlm", "internlm2"
+            "internlm", "internlm2",
+            "exaone"
     );
 
     @Override
@@ -895,6 +896,61 @@ public class LLaMAArchitecture implements ModelArchitecture {
         return sd.stack(name, 0, parts);
     }
 
+    /**
+     * Builds and caches shared RoPE {@code [cos, sin]} tables incorporating the optional GGUF
+     * {@code rope_freqs.weight} frequency-scaling factors (used by EXAONE-3.5 and Llama-3.x
+     * long-context models: {@code inv_freq[i] = base^(-2i / rotDim) / rope_freqs[i]}).
+     * Returns {@code null} when the checkpoint carries no {@code rope_freqs.weight}, leaving
+     * standard models on the direct dynamic-offset {@code FusedRoPE} path.
+     */
+    protected static SDVariable[] sharedRopeFreqsTrig(SameDiff sd, SDVariable reference, int layerIdx,
+            SDVariable positionOffset, ArchitectureConfig config, Map<String, INDArray> weights, int headDim) {
+        INDArray ropeFreqs = weights.get("rope_freqs.weight");
+        if (ropeFreqs == null) {
+            return null;
+        }
+        int rotDim = config.getRopeDimensionCount() > 0 ? config.getRopeDimensionCount() : headDim;
+        int halfDim = rotDim / 2;
+        if (halfDim <= 0 || ropeFreqs.length() < halfDim) {
+            return null;
+        }
+        String scope = shapeScope(layerIdx, config);
+        String cosName = "shared_rope_freqs_cos_" + scope;
+        String sinName = "shared_rope_freqs_sin_" + scope;
+        if (sd.hasVariable(cosName) && sd.hasVariable(sinName)) {
+            return new SDVariable[]{sd.getVariable(cosName), sd.getVariable(sinName)};
+        }
+        INDArray ropeFreqsF32 = ropeFreqs.dataType() == DataType.FLOAT
+                ? ropeFreqs
+                : ropeFreqs.castTo(DataType.FLOAT);
+        float[] factors = ropeFreqsF32.data().asFloat();
+        if (ropeFreqsF32 != ropeFreqs) {
+            ropeFreqsF32.close();
+        }
+        float[] invFreqs = new float[halfDim];
+        double base = config.getRopeFreqBase();
+        for (int i = 0; i < halfDim; i++) {
+            invFreqs[i] = (float) (Math.pow(base, -2.0 * i / rotDim) / factors[i]);
+        }
+        SDVariable seqLen = sharedSeqDim(sd, reference, scope);
+        SDVariable zero = sd.hasVariable("shared_dim_const_0")
+                ? sd.getVariable("shared_dim_const_0")
+                : sd.constant("shared_dim_const_0", Nd4j.scalar(0L));
+        SDVariable one = sd.hasVariable("shared_dim_const_1")
+                ? sd.getVariable("shared_dim_const_1")
+                : sd.constant("shared_dim_const_1", Nd4j.scalar(1L));
+        SDVariable positions = sd.range(zero, seqLen, one, DataType.INT64)
+                .add(positionOffset)
+                .castTo(DataType.FLOAT)
+                .reshape(-1, 1);
+        SDVariable invVar = sd.constant("shared_rope_inv_freq_" + scope,
+                Nd4j.createFromArray(invFreqs).reshape(1, halfDim));
+        SDVariable angle = positions.mul(invVar);
+        SDVariable cos = sd.math().cos(cosName, angle);
+        SDVariable sin = sd.math().sin(sinName, angle);
+        return new SDVariable[]{cos, sin};
+    }
+
     // ========================================================================
     // Attention variants
     // ========================================================================
@@ -972,7 +1028,10 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // writes them and this builder dropped them silently, changing the model).
         INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
         INDArray kNormWeight = weights.get(prefix + ".attn_k_norm.weight");
-        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings()) {
+        SDVariable[] ropeTrig = config.isUseRotaryEmbeddings()
+                ? sharedRopeFreqsTrig(sd, input, layerIdx, positionOffset, config, weights, headDim)
+                : null;
+        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings() && ropeTrig == null) {
             SDVariable wQNorm = sd.var("model.layers." + layerIdx + ".self_attn.q_norm.weight", qNormWeight);
             SDVariable wKNorm = sd.var("model.layers." + layerIdx + ".self_attn.k_norm.weight", kNormWeight);
             SDVariable[] qkRope = sd.nn().fusedQkNormRope(
@@ -994,13 +1053,22 @@ public class LLaMAArchitecture implements ModelArchitecture {
 
             // Apply RoPE with dynamic position offset (enables DSP replay)
             if (config.isUseRotaryEmbeddings()) {
-                q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
-                        config.getRopeType(), config.getRopeFreqBase(), 1.0,
-                        config.getRopeDimensionCount());
+                if (ropeTrig != null) {
+                    q = sd.updateVariableNameAndReference(
+                            new FusedRoPE(sd, q, ropeTrig[0], ropeTrig[1], config.getRopeType()).outputVariable(),
+                            "q_rope_" + layerIdx);
+                    k = sd.updateVariableNameAndReference(
+                            new FusedRoPE(sd, k, ropeTrig[0], ropeTrig[1], config.getRopeType()).outputVariable(),
+                            "k_rope_" + layerIdx);
+                } else {
+                    q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
+                            config.getRopeType(), config.getRopeFreqBase(), 1.0,
+                            config.getRopeDimensionCount());
 
-                k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
-                        config.getRopeType(), config.getRopeFreqBase(), 1.0,
-                        config.getRopeDimensionCount());
+                    k = sd.nn().fusedRoPE("k_rope_" + layerIdx, k, positionOffset,
+                            config.getRopeType(), config.getRopeFreqBase(), 1.0,
+                            config.getRopeDimensionCount());
+                }
             }
         }
 

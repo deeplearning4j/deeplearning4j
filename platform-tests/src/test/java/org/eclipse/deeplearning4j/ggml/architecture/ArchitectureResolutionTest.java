@@ -102,7 +102,7 @@ class ArchitectureResolutionTest {
         Map<String, Class<? extends ModelArchitecture>> table = new LinkedHashMap<>();
         add(table, LLaMAArchitecture.class,
                 "llama", "llama2", "llama3", "codellama", "yi", "deepseek",
-                "qwen", "qwen2", "qwen3", "qwen3.5", "qwen35", "internlm", "internlm2");
+                "qwen", "qwen2", "qwen3", "qwen3.5", "qwen35", "internlm", "internlm2", "exaone");
         add(table, DeepSeek2Architecture.class,
                 "deepseek2", "deepseek_v2", "deepseek-v2", "deepseekv2",
                 "deepseek3", "deepseek_v3", "deepseek-v3", "deepseekv3");

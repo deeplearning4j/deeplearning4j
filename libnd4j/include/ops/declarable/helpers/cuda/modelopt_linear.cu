@@ -2130,6 +2130,111 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
   }
 }
 
+// SMEM-tiled 128x4 NVFP4 activation quantizer: each CTA owns one 128-row x 4-kBlock (128x64 elem)
+// tile, buffers all 128 swizzled UE4M3 scale quads in 512B shared memory, and flushes the tile with
+// 32 coalesced 16-byte uint4 stores — eliminating the 512B-strided 4B scale scatters (8x L2 write-
+// sector amplification) and per-block div/mod of modelOptQuantizeXToNvfp4BlockKernel.
+template <typename X>
+SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKernel(
+    const X* __restrict__ x, const uint32_t* __restrict__ amaxBits,
+    const float* __restrict__ wGlobalScalePtr,
+    uint8_t* __restrict__ xFp4Out,
+    uint8_t* __restrict__ xScaleSwizzledOut,
+    float* __restrict__ alphaBetaOut, LongType rows,
+    LongType paddedRows, LongType kBlocks,
+    LongType paddedKBlocks) {
+  static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
+  __shared__ alignas(16) uint32_t sScale[128];
+  const float xAmax = __uint_as_float(*amaxBits);
+  const float xGlobalScale = (xAmax > 0.0f && isfinite(xAmax)) ? (xAmax / (448.0f * 6.0f)) : 1.0f;
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    const float wGlobalScale = modelOptScaleChecked(wGlobalScalePtr != nullptr ? *wGlobalScalePtr : 1.0f);
+    alphaBetaOut[0] = reproducible::multiply<float>(xGlobalScale, wGlobalScale);
+    alphaBetaOut[1] = 0.0f;
+  }
+
+  const float invBlockDenom = (xGlobalScale > 0.0f) ? __frcp_rn(6.0f * xGlobalScale) : 0.0f;
+  const int tid = static_cast<int>(threadIdx.x);
+  const int laneInQuad = tid & 3;
+  const int rowInPass = tid >> 2;  // 0..63
+  const uint32_t numRowTiles = static_cast<uint32_t>(paddedRows >> 7);
+  const uint32_t kTiles32 = static_cast<uint32_t>(paddedKBlocks >> 2);
+  const uint32_t totalTiles = numRowTiles * kTiles32;
+  const LongType kTiles = paddedKBlocks >> 2;
+  const auto* xVec = reinterpret_cast<const uint4*>(x);
+  auto* fp4Vec = reinterpret_cast<uint2*>(xFp4Out);
+
+  for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles;
+       tile += static_cast<uint32_t>(gridDim.x)) {
+    const uint32_t rowTile = tile / kTiles32;
+    const uint32_t kTile = tile - rowTile * kTiles32;
+    const LongType rowBase = static_cast<LongType>(rowTile) << 7;
+    const LongType b = (static_cast<LongType>(kTile) << 2) + static_cast<LongType>(laneInQuad);
+    const bool validB = (b < kBlocks);
+
+    #pragma unroll
+    for (int step = 0; step < 2; ++step) {
+      const int r = (step << 6) + rowInPass;
+      const LongType m = rowBase + r;
+      uint8_t sCode = 0u;
+      if (m < rows && validB) {
+        const LongType blockLinear = m * kBlocks + b;
+        const uint4 raw0 = __ldg(xVec + blockLinear * 2);
+        const uint4 raw1 = __ldg(xVec + blockLinear * 2 + 1);
+        uint32_t bMaxBits = 0u;
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.x, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.y, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.z, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw0.w, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.x, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.y, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.z, bMaxBits);
+        bMaxBits = moNvfp4FiniteAbsMaxWord16<X>(raw1.w, bMaxBits);
+
+        if (bMaxBits == 0u) {
+          fp4Vec[blockLinear] = make_uint2(0u, 0u);
+        } else {
+          const float bMax = moNvfp4AbsBits16ToFloat<X>(bMaxBits);
+          const float bsIdeal = bMax * invBlockDenom;
+          sCode = modelOptEncodeE4m3Pos(bsIdeal);
+          const float denom = modelOptDecodeE4m3Pos(sCode) * xGlobalScale;
+
+          uint32_t loWord = 0u;
+          uint32_t hiWord = 0u;
+          if (denom > 0.0f) {
+            const float invDenom = __frcp_rn(denom);
+            loWord = moNvfp4EncodePair16<X>(raw0.x, invDenom) |
+                     (moNvfp4EncodePair16<X>(raw0.y, invDenom) << 8) |
+                     (moNvfp4EncodePair16<X>(raw0.z, invDenom) << 16) |
+                     (moNvfp4EncodePair16<X>(raw0.w, invDenom) << 24);
+            hiWord = moNvfp4EncodePair16<X>(raw1.x, invDenom) |
+                     (moNvfp4EncodePair16<X>(raw1.y, invDenom) << 8) |
+                     (moNvfp4EncodePair16<X>(raw1.z, invDenom) << 16) |
+                     (moNvfp4EncodePair16<X>(raw1.w, invDenom) << 24);
+          }
+          fp4Vec[blockLinear] = make_uint2(loWord, hiWord);
+        }
+      }
+      const uint32_t s0 = static_cast<uint32_t>(sCode);
+      const uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 1);
+      const uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
+      const uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 3);
+      if (laneInQuad == 0) {
+        const int swiz = ((r & 31) << 2) | (r >> 5);
+        sScale[swiz] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+      }
+    }
+
+    __syncthreads();
+    if (tid < 32) {
+      const LongType tileIdx = static_cast<LongType>(rowTile) * kTiles + static_cast<LongType>(kTile);
+      reinterpret_cast<uint4*>(xScaleSwizzledOut + (tileIdx << 9))[tid] =
+          reinterpret_cast<const uint4*>(sScale)[tid];
+    }
+    __syncthreads();
+  }
+}
+
 // SMEM-tiled 128x4 weight-scale swizzler: coalesced 64B global reads across 16 consecutive
 // kTiles (4 sfCols each = 1 uint32_t), exact E4M3 positive-finite validation in registers,
 // and 100% coalesced 128-bit uint4 global stores (512B contiguous per warp) into cuBLASLt's
@@ -2517,12 +2622,24 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
     const unsigned int amaxBlocks = amaxNeeded < maxBlocks ? static_cast<unsigned int>(amaxNeeded) : maxBlocks;
     modelOptQuantizeXToNvfp4AmaxKernel<X><<<amaxBlocks, threads, 0, *stream>>>(xPtr, totalXVecs, amaxBitsPtr);
 
-    const LongType totalPaddedXBlocks = paddedRows * paddedKBlocks;
-    const LongType xqNeeded = (totalPaddedXBlocks + threads - 1) / threads;
-    const unsigned int xqBlocks = xqNeeded < maxBlocks ? static_cast<unsigned int>(xqNeeded) : maxBlocks;
-    modelOptQuantizeXToNvfp4BlockKernel<X><<<xqBlocks, threads, 0, *stream>>>(
-        xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
-        paddedKBlocks);
+    const LongType totalActTiles = (paddedRows >> 7) * (paddedKBlocks >> 2);
+    if ((paddedRows & 127) == 0 && (paddedKBlocks & 3) == 0 && totalActTiles > 0 &&
+        ((reinterpret_cast<uintptr_t>(xScaleSwizzledPtr) & 15u) == 0u)) {
+      const unsigned int maxActBlocks = static_cast<unsigned int>(prop.multiProcessorCount) * 32u;
+      const unsigned int xqBlocks = totalActTiles < maxActBlocks
+                                        ? static_cast<unsigned int>(totalActTiles)
+                                        : maxActBlocks;
+      modelOptQuantizeXToNvfp4TiledKernel<X><<<xqBlocks, threads, 0, *stream>>>(
+          xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
+          paddedKBlocks);
+    } else {
+      const LongType totalPaddedXBlocks = paddedRows * paddedKBlocks;
+      const LongType xqNeeded = (totalPaddedXBlocks + threads - 1) / threads;
+      const unsigned int xqBlocks = xqNeeded < maxBlocks ? static_cast<unsigned int>(xqNeeded) : maxBlocks;
+      modelOptQuantizeXToNvfp4BlockKernel<X><<<xqBlocks, threads, 0, *stream>>>(
+          xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
+          paddedKBlocks);
+    }
   }
 
   if (!wScaleAlreadySwizzled) {

@@ -433,7 +433,7 @@ public class GGMLMetadata {
      *       Qwen3.5 / Qwen3VL, Mistral, Mixtral, DeepSeek, Yi, InternLM, Phi-2.</li>
      * </ul>
      */
-    private static int inferRopeType(String architecture) {
+    public static int inferRopeType(String architecture) {
         if (architecture == null) return 0;
         String arch = architecture.toLowerCase(Locale.ROOT);
         // Qwen3.5 / Qwen3VL / Qwen4 use interleaved IMROPE (1D text rotates adjacent pairs = type 1).
@@ -443,7 +443,8 @@ public class GGMLMetadata {
             return 1;
         }
         if (arch.contains("qwen") || arch.contains("gemma") || arch.contains("granite")
-                || arch.contains("llama4") || arch.contains("lfm2") || arch.contains("phi3")) {
+                || arch.contains("llama4") || arch.contains("lfm2") || arch.contains("phi3")
+                || arch.contains("exaone")) {
             return 0;
         }
         // LLaMA 1-3 (GGUF converter permutes Q/K weights to NORM), Mistral, Mixtral, Phi-2,
