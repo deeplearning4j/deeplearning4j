@@ -150,8 +150,87 @@ SD_DEVICE SD_INLINE void actMulStore4(Z* __restrict__ ptr, const Z (&vals)[4]) {
     }
 }
 
+template <typename T>
+SD_DEVICE SD_INLINE void actMulLoad8(const T* __restrict__ ptr, T (&vals)[8]) {
+    static_assert(sizeof(T) == 2, "actMulLoad8 requires 16-bit elements");
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr));
+    memcpy(vals, &v, 16);
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE void actMulStore8(Z* __restrict__ ptr, const Z (&vals)[8]) {
+    static_assert(sizeof(Z) == 2, "actMulStore8 requires 16-bit elements");
+    uint4 packed;
+    memcpy(&packed, vals, 16);
+    *reinterpret_cast<uint4*>(ptr) = packed;
+}
+
+// Flat 1D contiguous 128-bit vec8 kernel for 16-bit types (BF16/FP16): 8 elements per thread
+// per uint4 __ldg load and uint4 store (halves memory transactions vs uint2 vec4).
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulContigVec8Kernel(
+    const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
+    const LongType vec8Len) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = first; i < vec8Len; i += stride) {
+        const LongType base = i << 3;
+        T g8[8];
+        T u8[8];
+        T o8[8];
+        actMulLoad8<T>(gate + base, g8);
+        actMulLoad8<T>(up + base, u8);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
+            o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
+        }
+        actMulStore8<T>(output + base, o8);
+    }
+}
+
+// Flat 1D row-strided 128-bit vec8 kernel for 16-bit fused [M, 2*N] gate/up half-slices:
+// 128-bit uint4 loads/stores + 32-bit div/mod index math when totalVecs fits in uint32_t.
+template <typename T>
+static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulRowStridedVec8Kernel(
+    const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
+    const LongType rows, const LongType colsVec8,
+    const LongType gateRowStride, const LongType upRowStride, const LongType outRowStride) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const LongType totalVecs = rows * colsVec8;
+    const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    const bool useU32 = (totalVecs <= 0x7FFFFFFFLL) && (colsVec8 <= 0x7FFFFFFFLL);
+    const uint32_t cv32 = static_cast<uint32_t>(colsVec8);
+    for (LongType idx = first; idx < totalVecs; idx += stride) {
+        LongType r, c;
+        if (useU32) {
+            const uint32_t u = static_cast<uint32_t>(idx);
+            const uint32_t ru = u / cv32;
+            r = static_cast<LongType>(ru);
+            c = static_cast<LongType>(u - ru * cv32) << 3;
+        } else {
+            r = idx / colsVec8;
+            c = (idx - r * colsVec8) << 3;
+        }
+        T g8[8];
+        T u8[8];
+        T o8[8];
+        actMulLoad8<T>(gate + r * gateRowStride + c, g8);
+        actMulLoad8<T>(up + r * upRowStride + c, u8);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
+            o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
+        }
+        actMulStore8<T>(output + r * outRowStride + c, o8);
+    }
+}
+
 // Flat 1D contiguous vec4 kernel: 4 elements per thread via __ldg + register-only
-// memcpy unpack/pack (zero local-memory spills, zero 2D tail idle threads, 4 CTAs/SM).
+// memcpy unpack/pack (zero local-memory spills, zero 2D tail idle threads, 4 CTAs/SM),
+// 2x unrolled on FP32 to keep two 128-bit float4 pairs in flight per thread.
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulContigVec4Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
@@ -159,6 +238,41 @@ static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulContigVec4Kernel(
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if constexpr (std::is_same<T, float>::value) {
+        LongType i = first;
+        for (; i + stride < vecLen; i += stride * 2) {
+            const LongType b0 = i << 2;
+            const LongType b1 = (i + stride) << 2;
+            T g0[4], u0[4], o0[4];
+            T g1[4], u1[4], o1[4];
+            actMulLoad4<T>(gate + b0, g0);
+            actMulLoad4<T>(up + b0, u0);
+            actMulLoad4<T>(gate + b1, g1);
+            actMulLoad4<T>(up + b1, u1);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const T silu0 = simdOps::Swish<T>::op(g0[k], nullptr);
+                o0[k] = static_cast<T>(static_cast<AccT>(silu0) * static_cast<AccT>(u0[k]));
+                const T silu1 = simdOps::Swish<T>::op(g1[k], nullptr);
+                o1[k] = static_cast<T>(static_cast<AccT>(silu1) * static_cast<AccT>(u1[k]));
+            }
+            actMulStore4<T>(output + b0, o0);
+            actMulStore4<T>(output + b1, o1);
+        }
+        for (; i < vecLen; i += stride) {
+            const LongType base = i << 2;
+            T g4[4], u4[4], o4[4];
+            actMulLoad4<T>(gate + base, g4);
+            actMulLoad4<T>(up + base, u4);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const T silu = simdOps::Swish<T>::op(g4[k], nullptr);
+                o4[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u4[k]));
+            }
+            actMulStore4<T>(output + base, o4);
+        }
+        return;
+    }
     for (LongType i = first; i < vecLen; i += stride) {
         const LongType base = i << 2;
         T g4[4];
@@ -246,7 +360,36 @@ static void siluAndMulLauncher(NDArray* gate, NDArray* up, NDArray* output, Laun
         if (!aliased) {
             if constexpr (std::is_same<X, Y>::value && std::is_same<X, Z>::value &&
                           (sizeof(X) == 2 || sizeof(X) == 4)) {
-                constexpr LongType VEC4 = 4;
+                if constexpr (sizeof(X) == 2) {
+                    const bool aligned8 = (dims.y <= 256) &&
+                                          ((cols & 7) == 0) &&
+                                          (rows <= 1 || (((gRowStride & 7) == 0) && ((uRowStride & 7) == 0) &&
+                                                         ((zRowStride & 7) == 0))) &&
+                                          ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u) &&
+                                          ((reinterpret_cast<uintptr_t>(uPtr) & 15u) == 0u) &&
+                                          ((reinterpret_cast<uintptr_t>(zPtr) & 15u) == 0u);
+                    if (aligned8) {
+                        const LongType colsVec8 = cols >> 3;
+                        const LongType totalVec8 = rows * colsVec8;
+                        const LongType neededBlocks = (totalVec8 + dims.y - 1) / dims.y;
+                        const unsigned int grid = static_cast<unsigned int>(
+                            std::min<LongType>(static_cast<LongType>(dims.x), std::max<LongType>(1, neededBlocks)));
+                        const bool fullyContig =
+                            (rows <= 1) || (gRowStride == cols && uRowStride == cols && zRowStride == cols);
+                        if (fullyContig) {
+                            siluAndMulContigVec8Kernel<X><<<grid, dims.y, 0, *stream>>>(
+                                gPtr, uPtr, zPtr, totalVec8);
+                            if (!DebugHelper::streamIsBeingCaptured(stream))
+                                DebugHelper::checkGlobalErrorCode("siluAndMulContigVec8Kernel failed");
+                        } else {
+                            siluAndMulRowStridedVec8Kernel<X><<<grid, dims.y, 0, *stream>>>(
+                                gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                            if (!DebugHelper::streamIsBeingCaptured(stream))
+                                DebugHelper::checkGlobalErrorCode("siluAndMulRowStridedVec8Kernel failed");
+                        }
+                        return;
+                    }
+                }
                 constexpr size_t VEC4_ALIGN = sizeof(X) * 4;
                 const bool aligned = (dims.y <= 256) &&
                                      ((cols & 3) == 0) &&
