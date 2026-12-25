@@ -7038,19 +7038,23 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
       ? (attnBias + batchIdx * biasStride0 + qHead1 * biasStride1 + static_cast<LongType>(qRow1) * biasStride2)
       : nullptr;
 
-  // For D_TILES >= 16 (headDim=256, e.g. Qwen3.6 MTP decode), staging Q in 32 KB SMEM and
-  // reusing a single 16 KB sKV buffer for K then async-overlapped V keeps total SMEM at 48 KB
-  // (fitting 2 CTAs/SM), eliminates qReg[16][4] (64 regs), removes spills, and unlocks 2x occupancy.
+  // For D_TILES >= 16 (headDim=256, e.g. Qwen3.6 MTP decode), staging Q in SMEM eliminates
+  // qReg[16][4] (64 regs) and keeps total SMEM at 48 KB (fitting 2 CTAs/SM). When totalQ <= 32
+  // (e.g. Qwen3.6 MTP K=4 totalQ=24, scalar totalQ=6, Gemma-4 local totalQ<=8), sQ needs only
+  // 16 KB (32 rows), leaving separate 16 KB sK + 16 KB sV buffers inside the exact same 48 KB
+  // SMEM so BOTH K and V cp.async fetches fully overlap with Q@K^T, softmax, and P@V.
   constexpr bool kStageQInSmem = (D_TILES >= 16);
+  const bool separateKv = !kStageQInSmem || (totalQ <= 32);
+  const int qRowsStaged = (kStageQInSmem && totalQ <= 32) ? 32 : GQA_MMA_BQ;
   extern __shared__ char sharedMem[];
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
-  uint16_t* sK = kStageQInSmem ? (sQ + GQA_MMA_BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
-  uint16_t* sV = kStageQInSmem ? sK : (sK + BKV * PADDED_DIM);
+  uint16_t* sK = kStageQInSmem ? (sQ + qRowsStaged * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
+  uint16_t* sV = separateKv ? (sK + BKV * PADDED_DIM) : sK;
 
   uint32_t qReg[kStageQInSmem ? 1 : D_TILES][4];
   if constexpr (kStageQInSmem) {
     constexpr int CHUNKS_PER_ROW = PADDED_DIM / 8;
-    constexpr int TOTAL_Q_CHUNKS = GQA_MMA_BQ * CHUNKS_PER_ROW;
+    const int totalQChunks = qRowsStaged * CHUNKS_PER_ROW;
     constexpr bool directQCopy =
         (std::is_same<T, float16>::value && !UseBf16) ||
         (std::is_same<T, bfloat16>::value && UseBf16);
@@ -7060,7 +7064,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
         ((reinterpret_cast<uintptr_t>(qBatchBase) & 15u) == 0) &&
         (((static_cast<size_t>(qStride1) * sizeof(T)) & 15u) == 0) &&
         (((static_cast<size_t>(qStride2) * sizeof(T)) & 15u) == 0);
-    for (int idx = threadId; idx < TOTAL_Q_CHUNKS; idx += GQA_MMA_THREADS) {
+    for (int idx = threadId; idx < totalQChunks; idx += GQA_MMA_THREADS) {
       const int r = idx / CHUNKS_PER_ROW;
       const int c = idx - r * CHUNKS_PER_ROW;
       const int swizzledC = mmaSwizzleChunk(r, c);
@@ -7146,18 +7150,23 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   float rowSum1 = 0.0f;
   const LongType firstQPos = cacheWindow.queryPosition(0);
 
-  for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += BKV) {
-    const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - kvStart));
-
-    // Step 1: Cooperatively stage K (and V when not reusing sKV) via 128-bit cp.async.cg.
+  if (separateKv) {
+    const int firstTileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - splitStart));
     stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
-        sK, tileSize, kvStart, hDim,
+        sK, firstTileSize, splitStart, hDim,
         Kbase, kStride1, kStride3,
         currentKBase, currentKStride1, currentKStride3,
         validCurrentWindow, currentStart, currentSeq);
     cpAsyncCommitGroup();
+  }
 
-    if constexpr (!kStageQInSmem) {
+  for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += BKV) {
+    const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - kvStart));
+    const bool hasNext = (kvStart + BKV < splitEnd);
+
+    // Step 1: With separate sK/sV buffers, curr sK is already in flight (prologue or prior iter);
+    // issue curr sV now so V overlaps Q @ K^T + softmax, then wait only for curr sK.
+    if (separateKv) {
       stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
@@ -7166,6 +7175,12 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
       cpAsyncCommitGroup();
       cpAsyncWaitGroup<1>();
     } else {
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+          sK, tileSize, kvStart, hDim,
+          Kbase, kStride1, kStride3,
+          currentKBase, currentKStride1, currentKStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
       cpAsyncWaitGroup<0>();
     }
     __syncthreads();
@@ -7214,7 +7229,21 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
       }
     }
 
-    if constexpr (kStageQInSmem) {
+    if (separateKv) {
+      if (hasNext) {
+        // All warps finished reading curr sK; prefetch next sK so it overlaps BOTH
+        // online softmax + oAcc rescaling AND the P @ V Tensor Core loop below.
+        __syncthreads();
+        const LongType nextKvStart = kvStart + BKV;
+        const int nextTileSize = static_cast<int>(min(static_cast<LongType>(BKV), splitEnd - nextKvStart));
+        stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV>(
+            sK, nextTileSize, nextKvStart, hDim,
+            Kbase, kStride1, kStride3,
+            currentKBase, currentKStride1, currentKStride3,
+            validCurrentWindow, currentStart, currentSeq);
+        cpAsyncCommitGroup();
+      }
+    } else {
       // All warps finished reading sK; launch async V staging into reused sKV
       // so the global V fetch overlaps with online softmax + oAcc rescaling below.
       __syncthreads();
@@ -7391,7 +7420,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
       }
     }
 
-    cpAsyncWaitGroup<0>();
+    if (separateKv && hasNext) {
+      cpAsyncWaitGroup<1>();
+    } else {
+      cpAsyncWaitGroup<0>();
+    }
     __syncthreads();
 
     if (warpActive) {

@@ -3463,59 +3463,119 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
         const LongType kBlk = (static_cast<LongType>(kTile) << 2) + static_cast<LongType>(kInTile);
         const LongType kColOff = (static_cast<LongType>(kTile) << 7) + (static_cast<LongType>(lane16) << 3);
         const bool validK = (kBlk < kBlocks);
+        const bool fullTile = (rowBase + 128 <= M) && validK;
 
-        for (int step = 0; step < 8; ++step) {
-            const int r = (step << 4) + halfWarp;
-            const LongType m = rowBase + r;
-            const bool valid = (m < M) && validK;
-            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
-            float f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f;
-            float localMax = 0.0f;
-            LongType elemOff = 0;
-            if (valid) {
-                elemOff = m * K + kColOff;
-                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
-                if constexpr (std::is_same<ActT, float16>::value) {
-                    const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-                    const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-                    const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
-                    const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-                    f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
-                    f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
-                } else {
-                    f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
-                    f1 = __uint_as_float(raw.x & 0xFFFF0000u);
-                    f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
-                    f3 = __uint_as_float(raw.y & 0xFFFF0000u);
-                    f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
-                    f5 = __uint_as_float(raw.z & 0xFFFF0000u);
-                    f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
-                    f7 = __uint_as_float(raw.w & 0xFFFF0000u);
-                }
-                localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
-                localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+        auto quantizeRawRow = [&](LongType elemOff, int r, uint4 raw) {
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            if constexpr (std::is_same<ActT, float16>::value) {
+                const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
+                f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
+            } else {
+                f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+                f1 = __uint_as_float(raw.x & 0xFFFF0000u);
+                f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+                f3 = __uint_as_float(raw.y & 0xFFFF0000u);
+                f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+                f5 = __uint_as_float(raw.z & 0xFFFF0000u);
+                f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+                f7 = __uint_as_float(raw.w & 0xFFFF0000u);
             }
-            // Unconditional full-warp shuffles keep mask 0xFFFFFFFFu legal even when M is not a multiple of 2.
+            float localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+            localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
             float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
             bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
-            uint8_t ue8m0 = 127u;
-            if (valid) {
-                float invScale;
-                ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
-                const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
-                const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
-                const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
-                const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
-                *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
-                    make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
-                               static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
-            }
+            uint8_t ue8m0;
+            float invScale;
+            ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
+            const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
+            const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
+            const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
+            const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
+            *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
+                make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                           static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
             const uint32_t u0 = static_cast<uint32_t>(ue8m0);
             const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
             const uint32_t pair = u0 | (u1 << 8);
             const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
             if (quadLeader) {
                 sScale[ggmlMxfp8SwizzleWordIdx(r)] = pair | (hiPair << 16);
+            }
+        };
+
+        if (fullTile) {
+            const LongType rowStride16 = K << 4;
+            LongType off0 = (rowBase + halfWarp) * K + kColOff;
+#pragma unroll 1
+            for (int pairStep = 0; pairStep < 4; ++pairStep) {
+                const int r0 = (pairStep << 5) + halfWarp;
+                const int r1 = r0 + 16;
+                const LongType off1 = off0 + rowStride16;
+                // Double-issue uint4 __ldg loads for 2 rows per half-warp to overlap DRAM latency.
+                const uint4 raw0 = __ldg(reinterpret_cast<const uint4*>(act + off0));
+                const uint4 raw1 = __ldg(reinterpret_cast<const uint4*>(act + off1));
+                quantizeRawRow(off0, r0, raw0);
+                quantizeRawRow(off1, r1, raw1);
+                off0 = off1 + rowStride16;
+            }
+        } else {
+            for (int step = 0; step < 8; ++step) {
+                const int r = (step << 4) + halfWarp;
+                const LongType m = rowBase + r;
+                const bool valid = (m < M) && validK;
+                float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+                float f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f;
+                float localMax = 0.0f;
+                LongType elemOff = 0;
+                if (valid) {
+                    elemOff = m * K + kColOff;
+                    const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
+                    if constexpr (std::is_same<ActT, float16>::value) {
+                        const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                        const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                        const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                        const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                        f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
+                        f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
+                    } else {
+                        f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+                        f1 = __uint_as_float(raw.x & 0xFFFF0000u);
+                        f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+                        f3 = __uint_as_float(raw.y & 0xFFFF0000u);
+                        f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+                        f5 = __uint_as_float(raw.z & 0xFFFF0000u);
+                        f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+                        f7 = __uint_as_float(raw.w & 0xFFFF0000u);
+                    }
+                    localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                    localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+                }
+                // Unconditional full-warp shuffles keep mask 0xFFFFFFFFu legal even when M is not a multiple of 2.
+                float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
+                bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
+                uint8_t ue8m0 = 127u;
+                if (valid) {
+                    float invScale;
+                    ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
+                    const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
+                    const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
+                    const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
+                    const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
+                    *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
+                        make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                                   static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+                }
+                const uint32_t u0 = static_cast<uint32_t>(ue8m0);
+                const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
+                const uint32_t pair = u0 | (u1 << 8);
+                const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
+                if (quadLeader) {
+                    sScale[ggmlMxfp8SwizzleWordIdx(r)] = pair | (hiPair << 16);
+                }
             }
         }
 
