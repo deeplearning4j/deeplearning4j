@@ -5759,12 +5759,20 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
   }
 
+  VulkanDirectGgmlQmatmulPlan ggmlCollapsedPlan;
+  const bool collapsedGgmlQmatmul =
+      !fusedStft && dispatch.kind == kernelspec::RowProgramKind::ROW_GRAPH &&
+      dispatch.slot.opName == "ggml_qmatmul" &&
+      planVulkanDirectGgmlQmatmulCollapsed(dispatch, stages, carried.device, /*isRangeProducer=*/false,
+                                           ggmlCollapsedPlan);
+
   // Stage scratch: recorder-owned device intermediates the stages exchange,
-  // allocated once for the program. Fused single-dispatch STFT needs zero
-  // ROW_GRAPH intermediate scratch buffers.
-  std::vector<int> scratchIndices(fusedStft ? 0 : stages.scratch.size(), -1);
-  std::vector<std::string> scratchTypes(fusedStft ? 0 : stages.scratch.size());
-  if (!fusedStft) {
+  // allocated once for the program. Fused single-dispatch STFT and collapsed
+  // direct-dequant ggml_qmatmul need zero ROW_GRAPH intermediate scratch buffers.
+  const bool skipAllScratch = fusedStft || collapsedGgmlQmatmul;
+  std::vector<int> scratchIndices(skipAllScratch ? 0 : stages.scratch.size(), -1);
+  std::vector<std::string> scratchTypes(skipAllScratch ? 0 : stages.scratch.size());
+  if (!skipAllScratch) {
     scratchBindings_.reserve(scratchBindings_.size() + stages.scratch.size());
     for (size_t b = 0; b < stages.scratch.size(); ++b) {
       const kernelspec::KernelScratch& scratch = stages.scratch[b];
@@ -5815,22 +5823,23 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   // from a cache tier emits nothing. With the scope open the last stage's lowering leaves the witness to the publish
   // after the loop, which knows every stage's tier (EmissionEvidence.h).
   kernelspec::LaneEmittedWitnessScope witnessScope;
-  std::vector<std::string> stageTiers(fusedStft ? 1 : stages.stages.size());
+  std::vector<std::string> stageTiers((fusedStft || collapsedGgmlQmatmul) ? 1 : stages.stages.size());
   bool reusedAnyStage = false;
   std::vector<size_t> launchOrder;
-  if (fusedStft) {
+  if (fusedStft || collapsedGgmlQmatmul) {
     launchOrder = {0};
   } else {
     const std::string launchFailure = kernelspec::stageLaunchOrder(stages, launchOrder);
     if (!launchFailure.empty()) return fail(launchFailure);
   }
   VulkanCausalConv1dPlan causalConvPlan;
-  const bool fusedCausalConv = !fusedStft && planVulkanCausalConv1d(dispatch, stages, device, causalConvPlan);
+  const bool fusedCausalConv = !fusedStft && !collapsedGgmlQmatmul &&
+                               planVulkanCausalConv1d(dispatch, stages, device, causalConvPlan);
   if (fusedCausalConv) {
     launchOrder = {0};
     stageTiers.assign(1, std::string());
   }
-  std::vector<uint8_t> stageDigested(fusedStft ? 1 : stages.stages.size(), 0);
+  std::vector<uint8_t> stageDigested((fusedStft || collapsedGgmlQmatmul) ? 1 : stages.stages.size(), 0);
   // Memoize per-unique-stage compiled pipeline and projected bindings across
   // launchOrder so repeated ROW_GRAPH loop stages (e.g. skipgram/cbow) encode
   // the carrier and acquire the pipeline once per unique stage instead of once
@@ -5847,7 +5856,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   const auto tAfterBind = timingDiag ? RecClock::now() : RecClock::time_point{};
   double opCanonUs = 0.0;
   double opStageUs = 0.0;
-  std::vector<PreparedStage> preparedStages(fusedStft ? 1 : stages.stages.size());
+  std::vector<PreparedStage> preparedStages((fusedStft || collapsedGgmlQmatmul) ? 1 : stages.stages.size());
   ContentDigest programArtifact;
   size_t programArtifactParts = 0;
   std::string singleArtifactId;
@@ -5929,6 +5938,36 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       const bool ok = recordCarrierStageDispatch(
           "stage 0 stft_fused", "rowdispatch:stft:fused", stftMod,
           static_cast<uint32_t>(stftGridX), 1u, stftOperands, 1u, &compiled);
+      declaredDispatchWrites_ = nullptr;
+      if (timingDiag) {
+        opStageUs += std::chrono::duration<double, std::micro>(RecClock::now() - tStage0).count();
+      }
+      if (!ok) return fail(lastRecordFailureReason_);
+      if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+      addProgramArtifactPart(compiled.artifactIdentity);
+      stageDigested[0] = 1;
+      stageTiers[0] = compiled.cacheTier;
+      reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+      reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      recordedAnyStage = true;
+      continue;
+    }
+    if (collapsedGgmlQmatmul) {
+      std::vector<OperandBinding*> ggmlOperands = arguments;
+      ggmlOperands.push_back(&stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand);
+      std::vector<std::string> ggmlTypes = argumentTypes;
+      ggmlTypes.push_back(offsetTableType);
+      std::vector<uint8_t> ggmlWrites = argumentWrites;
+      ggmlWrites.push_back(0);
+      const std::string ggmlMod =
+          vulkanRowDispatchCarrier(ggmlTypes, carried, kVulkanGgmlQmatmulCollapsedStageCode);
+      if (ggmlMod.empty()) return fail("collapsed ggml_qmatmul kernel has empty carrier");
+      const auto tStage0 = timingDiag ? RecClock::now() : RecClock::time_point{};
+      declaredDispatchWrites_ = &ggmlWrites;
+      VulkanResolvedPipeline compiled;
+      const bool ok = recordCarrierStageDispatch(
+          "stage 0 ggml_qmatmul_direct", "rowdispatch:ggml_qmatmul:direct", ggmlMod,
+          static_cast<uint32_t>(ggmlCollapsedPlan.gridX), 1u, ggmlOperands, 1u, &compiled);
       declaredDispatchWrites_ = nullptr;
       if (timingDiag) {
         opStageUs += std::chrono::duration<double, std::micro>(RecClock::now() - tStage0).count();
@@ -7221,6 +7260,26 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
   offsetTable.sources = std::move(argumentOffsetSources);
   offsetTables_.push_back(std::move(offsetTable));
 
+  VulkanDirectGgmlQmatmulPlan ggmlRangePlan;
+  const bool collapsedGgmlRange =
+      !members.empty() && plan.producer == 0 &&
+      members[0].kind == kernelspec::RowProgramKind::ROW_GRAPH &&
+      members[0].slot.opName == "ggml_qmatmul" &&
+      planVulkanDirectGgmlQmatmulCollapsed(members[0], stages, members.front().slot.device,
+                                           /*isRangeProducer=*/true, ggmlRangePlan);
+  std::vector<uint8_t> scratchNeeded(stages.scratch.size(), collapsedGgmlRange ? 0u : 1u);
+  if (collapsedGgmlRange) {
+    if (ggmlRangePlan.rangeOutScratchOrd >= 0 &&
+        static_cast<size_t>(ggmlRangePlan.rangeOutScratchOrd) < scratchNeeded.size()) {
+      scratchNeeded[static_cast<size_t>(ggmlRangePlan.rangeOutScratchOrd)] = 1u;
+    }
+    for (int buf : stages.stages.back().scratch) {
+      if (buf >= 0 && static_cast<size_t>(buf) < scratchNeeded.size()) {
+        scratchNeeded[static_cast<size_t>(buf)] = 1u;
+      }
+    }
+  }
+
   // Stage scratch: recorder-owned device intermediates the range's stages
   // exchange (both intra-stage scratch and the materialized intra-range
   // producer/consumer values planDispatchRange() decided stay off the
@@ -7235,7 +7294,7 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       return reject("Vulkan stores no " + DataTypeUtils::asString(scratch.type) + " scratch of " +
                     std::to_string(scratch.elements) + " elements");
     scratchTypes[b] = mlirContiguousMemrefBody({scratch.elements}, element);
-    if (scratch.elements == 0) continue;
+    if (scratch.elements == 0 || !scratchNeeded[b]) continue;
     const VkDeviceSize bytes =
         static_cast<VkDeviceSize>(scratch.elements) * static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(scratch.type));
     scratchIndices[b] = allocateReusableScratchBuffer(b, bytes, /*readBeforeWrite=*/false);
@@ -7274,6 +7333,15 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
   std::vector<size_t> launchOrder;
   const std::string launchFailure = kernelspec::stageLaunchOrder(stages, launchOrder);
   if (!launchFailure.empty()) return fail(launchFailure);
+  if (collapsedGgmlRange) {
+    const size_t epilogueStage = stages.stages.size() - 1;
+    for (size_t si = 0; si < stages.stages.size(); ++si) {
+      if (si != ggmlRangePlan.matmulStageIdx && si != epilogueStage) {
+        stageTiers[si] = "no launch: collapsed into direct ggml_qmatmul";
+      }
+    }
+    launchOrder = {ggmlRangePlan.matmulStageIdx, epilogueStage};
+  }
   std::vector<uint8_t> stageDigested(stages.stages.size(), 0);
   ContentDigest programArtifact;
   bool reusedEveryStage = true;
@@ -7285,6 +7353,61 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
     // (SpirvSimtLane::beginKernel), so it records no dispatch — mirror recordOp's skip.
     if (stage.rows == 0) {
       stageTiers[s] = "no launch: the stage has 0 rows";
+      continue;
+    }
+    if (collapsedGgmlRange && s == ggmlRangePlan.matmulStageIdx) {
+      std::vector<OperandBinding*> operands = arguments;
+      std::vector<std::string> types = argumentTypes;
+      std::vector<uint8_t> writes = argumentWrites;
+      const int outBuf = ggmlRangePlan.rangeOutScratchOrd;
+      if (outBuf < 0 || static_cast<size_t>(outBuf) >= stages.scratch.size()) {
+        return fail("collapsed ggml_qmatmul range output scratch out of bounds");
+      }
+      const int outIdx = scratchIndices[static_cast<size_t>(outBuf)];
+      OperandBinding* outScratch = outIdx >= 0 ? &scratchBindings_[static_cast<size_t>(outIdx)] : placeholderBinding();
+      if (outScratch == nullptr) return fail("binding collapsed ggml_qmatmul range scratch failed: " + lastRecordFailureReason_);
+      operands.push_back(outScratch);
+      types.push_back(scratchTypes[static_cast<size_t>(outBuf)]);
+      writes.push_back(outIdx >= 0 ? 1 : 0);
+      operands.push_back(&stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand);
+      types.push_back(offsetTableType);
+      writes.push_back(0);
+      const std::string module = vulkanRowDispatchRangeCarrier(
+          types, carriedMembers, carriedOutputs, kVulkanGgmlQmatmulCollapsedStageCode);
+      if (module.empty()) return fail("collapsed ggml_qmatmul range stage has empty carrier");
+      const std::string stageLabel = "stage " + std::to_string(s) + " ggml_qmatmul_direct (" + label + ")";
+      declaredDispatchWrites_ = &writes;
+      VulkanResolvedPipeline compiled;
+      if (DSP_DIAG_ENABLED(TIMING)) {
+        std::string sig = "range:";
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+          if (mi > 0) sig += "+";
+          if (mi == 4) {
+            sig += "...(" + std::to_string(members.size()) + ")";
+            break;
+          }
+          sig += members[mi].slot.opName;
+        }
+        sig += ":direct#" + std::to_string(startSlot) + "-" + std::to_string(endSlot);
+        tlsVulkanProfileLabelOverride_ = std::move(sig);
+      }
+      const bool recorded = recordCarrierStageDispatch(
+          stageLabel,
+          "rowdispatchrange:" + std::to_string(startSlot) + "-" + std::to_string(endSlot) + ":1001",
+          module, static_cast<uint32_t>(ggmlRangePlan.gridX), 1u, operands, 1u, &compiled);
+      tlsVulkanProfileLabelOverride_.clear();
+      declaredDispatchWrites_ = nullptr;
+      if (!recorded) return fail(lastRecordFailureReason_);
+      if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
+      if (stageDigested[s] == 0) {
+        stageDigested[s] = 1;
+        stageTiers[s] = compiled.cacheTier;
+        reusedAnyStage = reusedAnyStage || compiled.cacheReused;
+        const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
+        programArtifact.update(part.data(), part.size());
+      }
+      reusedEveryStage = reusedEveryStage && compiled.cacheReused;
+      recordedAnyStage = true;
       continue;
     }
     std::vector<OperandBinding*> operands = arguments;

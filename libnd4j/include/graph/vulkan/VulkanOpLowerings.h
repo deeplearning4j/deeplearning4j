@@ -171,6 +171,27 @@ bool isVulkanDirectGgmlQmatmulElidedDequantStage(const kernelspec::RowDispatch& 
                                                  const kernelspec::KernelStages& stages,
                                                  size_t stageIndex);
 
+/// Dedicated carrier stage code for the collapsed zero-shmem/zero-barrier
+/// 1-subgroup-per-row direct-dequant `ggml_qmatmul` dispatch (standalone:
+/// 6->1 stages, 0 scratch; fused range: 6->2 stages, 1 tiny epilogue scratch).
+constexpr size_t kVulkanGgmlQmatmulCollapsedStageCode = 1001u;
+
+struct VulkanDirectGgmlQmatmulPlan {
+  bool collapsed = false;
+  bool subgroupPerRow = false;
+  size_t matmulStageIdx = 0;
+  int rangeOutScratchOrd = -1;
+  int64_t gridX = 0;
+  int64_t blockSize = 0;
+  int64_t colsPerWg = 1;
+};
+
+bool planVulkanDirectGgmlQmatmulCollapsed(const kernelspec::RowDispatch& d,
+                                          const kernelspec::KernelStages& stages,
+                                          const kernelspec::DeviceProfile& device,
+                                          bool isRangeProducer,
+                                          VulkanDirectGgmlQmatmulPlan& plan);
+
 /// Dispatch geometry shared by `VulkanSegmentRecorder` and
 /// `VulkanGatedDeltaRuleToSpirv`. When `splitR` is true (32-lane subgroups,
 /// R >= 16 power-of-two, C divisible by 16), each 32-thread workgroup covers
