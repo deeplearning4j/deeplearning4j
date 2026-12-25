@@ -1331,7 +1331,6 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
   LongType j = jBegin;
 #if defined(__aarch64__)
   if (sW == 2 || sW == 4 || sW == 6 || sW == 8 || sW == 10) {
-    const float32x4_t vZero = vdupq_n_f32(0.0f);
     const float32x4_t vBias = vdupq_n_f32(bVal);
     auto transpose4x4 = [](float32x4_t r0, float32x4_t r1, float32x4_t r2, float32x4_t r3,
                            float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
@@ -1346,8 +1345,8 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
     };
     if (sW == 2) {
       for (; j + 4 <= jEnd; j += 4) {
-        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 2 * tw + j - 1));
-        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 3 * tw + j - 1));
+        float32x4_t a0 = vaddq_f32(vld1q_f32(colCh + 0 * tw + j), vld1q_f32(colCh + 2 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vld1q_f32(colCh + 1 * tw + j), vld1q_f32(colCh + 3 * tw + j - 1));
         if (fuseBias) {
           a0 = vaddq_f32(a0, vBias);
           a1 = vaddq_f32(a1, vBias);
@@ -1357,10 +1356,10 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
       }
     } else if (sW == 4) {
       for (; j + 4 <= jEnd; j += 4) {
-        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 4 * tw + j - 1));
-        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 5 * tw + j - 1));
-        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 6 * tw + j - 1));
-        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 7 * tw + j - 1));
+        float32x4_t a0 = vaddq_f32(vld1q_f32(colCh + 0 * tw + j), vld1q_f32(colCh + 4 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vld1q_f32(colCh + 1 * tw + j), vld1q_f32(colCh + 5 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vld1q_f32(colCh + 2 * tw + j), vld1q_f32(colCh + 6 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vld1q_f32(colCh + 3 * tw + j), vld1q_f32(colCh + 7 * tw + j - 1));
         if (fuseBias) {
           a0 = vaddq_f32(a0, vBias);
           a1 = vaddq_f32(a1, vBias);
@@ -1377,12 +1376,12 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
       }
     } else if (sW == 6) {
       for (; j + 4 <= jEnd; j += 4) {
-        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 6 * tw + j - 1));
-        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 7 * tw + j - 1));
-        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 8 * tw + j - 1));
-        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 9 * tw + j - 1));
-        float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 4 * tw + j)), vld1q_f32(colCh + 10 * tw + j - 1));
-        float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 5 * tw + j)), vld1q_f32(colCh + 11 * tw + j - 1));
+        float32x4_t a0 = vaddq_f32(vld1q_f32(colCh + 0 * tw + j), vld1q_f32(colCh + 6 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vld1q_f32(colCh + 1 * tw + j), vld1q_f32(colCh + 7 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vld1q_f32(colCh + 2 * tw + j), vld1q_f32(colCh + 8 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vld1q_f32(colCh + 3 * tw + j), vld1q_f32(colCh + 9 * tw + j - 1));
+        float32x4_t a4 = vaddq_f32(vld1q_f32(colCh + 4 * tw + j), vld1q_f32(colCh + 10 * tw + j - 1));
+        float32x4_t a5 = vaddq_f32(vld1q_f32(colCh + 5 * tw + j), vld1q_f32(colCh + 11 * tw + j - 1));
         if (fuseBias) {
           a0 = vaddq_f32(a0, vBias);
           a1 = vaddq_f32(a1, vBias);
@@ -1407,14 +1406,14 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
       }
     } else if (sW == 8) {
       for (; j + 4 <= jEnd; j += 4) {
-        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 8 * tw + j - 1));
-        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 9 * tw + j - 1));
-        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 10 * tw + j - 1));
-        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 11 * tw + j - 1));
-        float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 4 * tw + j)), vld1q_f32(colCh + 12 * tw + j - 1));
-        float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 5 * tw + j)), vld1q_f32(colCh + 13 * tw + j - 1));
-        float32x4_t a6 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 6 * tw + j)), vld1q_f32(colCh + 14 * tw + j - 1));
-        float32x4_t a7 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 7 * tw + j)), vld1q_f32(colCh + 15 * tw + j - 1));
+        float32x4_t a0 = vaddq_f32(vld1q_f32(colCh + 0 * tw + j), vld1q_f32(colCh + 8 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vld1q_f32(colCh + 1 * tw + j), vld1q_f32(colCh + 9 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vld1q_f32(colCh + 2 * tw + j), vld1q_f32(colCh + 10 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vld1q_f32(colCh + 3 * tw + j), vld1q_f32(colCh + 11 * tw + j - 1));
+        float32x4_t a4 = vaddq_f32(vld1q_f32(colCh + 4 * tw + j), vld1q_f32(colCh + 12 * tw + j - 1));
+        float32x4_t a5 = vaddq_f32(vld1q_f32(colCh + 5 * tw + j), vld1q_f32(colCh + 13 * tw + j - 1));
+        float32x4_t a6 = vaddq_f32(vld1q_f32(colCh + 6 * tw + j), vld1q_f32(colCh + 14 * tw + j - 1));
+        float32x4_t a7 = vaddq_f32(vld1q_f32(colCh + 7 * tw + j), vld1q_f32(colCh + 15 * tw + j - 1));
         if (fuseBias) {
           a0 = vaddq_f32(a0, vBias);
           a1 = vaddq_f32(a1, vBias);
@@ -1440,16 +1439,16 @@ static inline void oneDnnDeconv1dWriteInteriorR2(float* __restrict outRow, const
       }
     } else {
       for (; j + 4 <= jEnd; j += 4) {
-        float32x4_t a0 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 0 * tw + j)), vld1q_f32(colCh + 10 * tw + j - 1));
-        float32x4_t a1 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 1 * tw + j)), vld1q_f32(colCh + 11 * tw + j - 1));
-        float32x4_t a2 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 2 * tw + j)), vld1q_f32(colCh + 12 * tw + j - 1));
-        float32x4_t a3 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 3 * tw + j)), vld1q_f32(colCh + 13 * tw + j - 1));
-        float32x4_t a4 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 4 * tw + j)), vld1q_f32(colCh + 14 * tw + j - 1));
-        float32x4_t a5 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 5 * tw + j)), vld1q_f32(colCh + 15 * tw + j - 1));
-        float32x4_t a6 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 6 * tw + j)), vld1q_f32(colCh + 16 * tw + j - 1));
-        float32x4_t a7 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 7 * tw + j)), vld1q_f32(colCh + 17 * tw + j - 1));
-        float32x4_t a8 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 8 * tw + j)), vld1q_f32(colCh + 18 * tw + j - 1));
-        float32x4_t a9 = vaddq_f32(vaddq_f32(vZero, vld1q_f32(colCh + 9 * tw + j)), vld1q_f32(colCh + 19 * tw + j - 1));
+        float32x4_t a0 = vaddq_f32(vld1q_f32(colCh + 0 * tw + j), vld1q_f32(colCh + 10 * tw + j - 1));
+        float32x4_t a1 = vaddq_f32(vld1q_f32(colCh + 1 * tw + j), vld1q_f32(colCh + 11 * tw + j - 1));
+        float32x4_t a2 = vaddq_f32(vld1q_f32(colCh + 2 * tw + j), vld1q_f32(colCh + 12 * tw + j - 1));
+        float32x4_t a3 = vaddq_f32(vld1q_f32(colCh + 3 * tw + j), vld1q_f32(colCh + 13 * tw + j - 1));
+        float32x4_t a4 = vaddq_f32(vld1q_f32(colCh + 4 * tw + j), vld1q_f32(colCh + 14 * tw + j - 1));
+        float32x4_t a5 = vaddq_f32(vld1q_f32(colCh + 5 * tw + j), vld1q_f32(colCh + 15 * tw + j - 1));
+        float32x4_t a6 = vaddq_f32(vld1q_f32(colCh + 6 * tw + j), vld1q_f32(colCh + 16 * tw + j - 1));
+        float32x4_t a7 = vaddq_f32(vld1q_f32(colCh + 7 * tw + j), vld1q_f32(colCh + 17 * tw + j - 1));
+        float32x4_t a8 = vaddq_f32(vld1q_f32(colCh + 8 * tw + j), vld1q_f32(colCh + 18 * tw + j - 1));
+        float32x4_t a9 = vaddq_f32(vld1q_f32(colCh + 9 * tw + j), vld1q_f32(colCh + 19 * tw + j - 1));
         if (fuseBias) {
           a0 = vaddq_f32(a0, vBias);
           a1 = vaddq_f32(a1, vBias);

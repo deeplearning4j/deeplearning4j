@@ -1049,12 +1049,8 @@ __attribute__((noinline)) static float32x4_t neonSinSqSlowF32_(float32x4_t x) {
   return vld1q_f32(out);
 }
 
-static inline float32x4_t neonSinSqF32(float32x4_t x) {
+static inline float32x4_t neonSinSqNoCheckF32(float32x4_t x) {
   const float32x4_t vAbs = vabsq_f32(x);
-  const uint32x4_t vBad = vorrq_u32(vcgtq_f32(vAbs, vdupq_n_f32(8192.0f)), vmvnq_u32(vceqq_f32(x, x)));
-  if (__builtin_expect(vmaxvq_u32(vBad) != 0, 0)) {
-    return neonSinSqSlowF32_(x);
-  }
   const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
   const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
   const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
@@ -1073,17 +1069,9 @@ static inline float32x4_t neonSinSqF32(float32x4_t x) {
   return vbslq_f32(useCos, vsubq_f32(vdupq_n_f32(1.0f), p), p);
 }
 
-static inline void neonSinSq2x4F32(float32x4_t x0, float32x4_t x1, float32x4_t& out0, float32x4_t& out1) {
+static inline void neonSinSq2x4NoCheckF32(float32x4_t x0, float32x4_t x1, float32x4_t& out0, float32x4_t& out1) {
   const float32x4_t vAbs0 = vabsq_f32(x0);
   const float32x4_t vAbs1 = vabsq_f32(x1);
-  const float32x4_t vLim = vdupq_n_f32(8192.0f);
-  const uint32x4_t vBad0 = vorrq_u32(vcgtq_f32(vAbs0, vLim), vmvnq_u32(vceqq_f32(x0, x0)));
-  const uint32x4_t vBad1 = vorrq_u32(vcgtq_f32(vAbs1, vLim), vmvnq_u32(vceqq_f32(x1, x1)));
-  if (__builtin_expect(vmaxvq_u32(vorrq_u32(vBad0, vBad1)) != 0, 0)) {
-    out0 = neonSinSqSlowF32_(x0);
-    out1 = neonSinSqSlowF32_(x1);
-    return;
-  }
   const float32x4_t vInvPi2 = vdupq_n_f32(0.63661977236758134308f);
   const float32x4_t vPi2Hi = vdupq_n_f32(1.57079637050628662109f);
   const float32x4_t vPi2Lo = vdupq_n_f32(-4.37113900018624283e-8f);
@@ -1116,6 +1104,72 @@ static inline void neonSinSq2x4F32(float32x4_t x0, float32x4_t x1, float32x4_t& 
   const uint32x4_t uOne = vdupq_n_u32(1U);
   out0 = vbslq_f32(vtstq_u32(vreinterpretq_u32_s32(q0), uOne), vsubq_f32(vOne, p0), p0);
   out1 = vbslq_f32(vtstq_u32(vreinterpretq_u32_s32(q1), uOne), vsubq_f32(vOne, p1), p1);
+}
+
+static inline float32x4_t neonSinSqF32(float32x4_t x) {
+  const float32x4_t vAbs = vabsq_f32(x);
+  // vcleq_f32(vAbs, 8192.0f) is all-ones iff every lane is finite and |x| <= 8192.0f (false on NaN/Inf/>8192).
+  const uint32x4_t vOk = vcleq_f32(vAbs, vdupq_n_f32(8192.0f));
+  if (__builtin_expect(vminvq_u32(vOk) != 0xFFFFFFFFU, 0)) {
+    return neonSinSqSlowF32_(x);
+  }
+  return neonSinSqNoCheckF32(x);
+}
+
+static inline void neonSinSq2x4F32(float32x4_t x0, float32x4_t x1, float32x4_t& out0, float32x4_t& out1) {
+  const float32x4_t vAbs0 = vabsq_f32(x0);
+  const float32x4_t vAbs1 = vabsq_f32(x1);
+  const float32x4_t vLim = vdupq_n_f32(8192.0f);
+  const uint32x4_t vOk = vandq_u32(vcleq_f32(vAbs0, vLim), vcleq_f32(vAbs1, vLim));
+  if (__builtin_expect(vminvq_u32(vOk) != 0xFFFFFFFFU, 0)) {
+    out0 = neonSinSqSlowF32_(x0);
+    out1 = neonSinSqSlowF32_(x1);
+    return;
+  }
+  neonSinSq2x4NoCheckF32(x0, x1, out0, out1);
+}
+
+// Dedicated leaf helper for range-proven ARM64 NEON InstanceNorm+Snake1D rows:
+// zero per-iter range/NaN checks, zero vminvq horizontal stalls, zero slow-path call ABI clobbers,
+// and parallel u = x * (scale * a) + (bias * a) alongside y = x * scale + bias.
+__attribute__((noinline)) static void fusedNormSnake1dRowFastNeon_(
+    const float* __restrict xr, float* __restrict outr, LongType rowLen,
+    float scale, float bias, float a, float invA) {
+  const float scaleA = scale * a;
+  const float biasA = bias * a;
+  const float32x4_t vScale = vdupq_n_f32(scale);
+  const float32x4_t vBias = vdupq_n_f32(bias);
+  const float32x4_t vScaleA = vdupq_n_f32(scaleA);
+  const float32x4_t vBiasA = vdupq_n_f32(biasA);
+  const float32x4_t vInvAlpha = vdupq_n_f32(invA);
+  LongType j = 0;
+  for (; j + 8 <= rowLen; j += 8) {
+    const float32x4_t x0 = vld1q_f32(xr + j);
+    const float32x4_t x1 = vld1q_f32(xr + j + 4);
+    const float32x4_t y0 = vfmaq_f32(vBias, x0, vScale);
+    const float32x4_t y1 = vfmaq_f32(vBias, x1, vScale);
+    const float32x4_t u0 = vfmaq_f32(vBiasA, x0, vScaleA);
+    const float32x4_t u1 = vfmaq_f32(vBiasA, x1, vScaleA);
+    float32x4_t s2_0, s2_1;
+    neonSinSq2x4NoCheckF32(u0, u1, s2_0, s2_1);
+    const float32x4_t o0 = vfmaq_f32(y0, s2_0, vInvAlpha);
+    const float32x4_t o1 = vfmaq_f32(y1, s2_1, vInvAlpha);
+    vst1q_f32(outr + j, o0);
+    vst1q_f32(outr + j + 4, o1);
+  }
+  for (; j + 4 <= rowLen; j += 4) {
+    const float32x4_t x0 = vld1q_f32(xr + j);
+    const float32x4_t y = vfmaq_f32(vBias, x0, vScale);
+    const float32x4_t u = vfmaq_f32(vBiasA, x0, vScaleA);
+    const float32x4_t s2 = neonSinSqNoCheckF32(u);
+    const float32x4_t o0 = vfmaq_f32(y, s2, vInvAlpha);
+    vst1q_f32(outr + j, o0);
+  }
+  for (; j < rowLen; ++j) {
+    const float y = xr[j] * scale + bias;
+    const float s = std::sin(y * a);
+    outr[j] = y + (s * s) * invA;
+  }
 }
 
 void fusedNormEpilogueRowsNeon(
@@ -1263,25 +1317,41 @@ void fusedNormEpilogueRowsNeon(
         const float a = (alphaMode == NormParamMode::SCALAR) ? alpha[0] : alpha[r];
         const float invA = snakeDiv ? (1.0f / ((invAlphaMode == NormParamMode::SCALAR) ? invAlpha[0] : invAlpha[r]))
                                     : ((invAlphaMode == NormParamMode::SCALAR) ? invAlpha[0] : invAlpha[r]);
-        const float32x4_t vAlpha = vdupq_n_f32(a);
-        const float32x4_t vInvAlpha = vdupq_n_f32(invA);
-        for (; j + 8 <= rowLen; j += 8) {
-          const float32x4_t y0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
-          const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
-          float32x4_t s2_0, s2_1;
-          neonSinSq2x4F32(vmulq_f32(y0, vAlpha), vmulq_f32(y1, vAlpha), s2_0, s2_1);
-          vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
-          vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
-        }
-        for (; j + 4 <= rowLen; j += 4) {
-          const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
-          const float32x4_t s2 = neonSinSqF32(vmulq_f32(y, vAlpha));
-          vst1q_f32(outr + j, vfmaq_f32(y, s2, vInvAlpha));
-        }
-        for (; j < rowLen; ++j) {
-          const float y = xr[j] * scale + bias;
-          const float s = std::sin(y * a);
-          outr[j] = y + (s * s) * invA;
+        const double maxAbsD = (std::isfinite(sumD2) && sumD2 >= 0.0) ? std::sqrt(sumD2) : 1e30;
+        const double maxAbsU = ((maxAbsD + std::fabs(meanD)) * std::fabs(static_cast<double>(scale)) +
+                                std::fabs(static_cast<double>(b))) *
+                               std::fabs(static_cast<double>(a));
+        const double maxAbsXA =
+            (std::fabs(x0d) + maxAbsD) * std::fabs(static_cast<double>(scale)) * std::fabs(static_cast<double>(a));
+        if (__builtin_expect(std::isfinite(sumD) && std::isfinite(sumD2) && sumD2 >= 0.0 &&
+                                 std::isfinite(scale) && std::isfinite(bias) && std::isfinite(a) &&
+                                 std::isfinite(invA) && maxAbsU <= 8190.0 && maxAbsXA <= 8190.0,
+                             1)) {
+          fusedNormSnake1dRowFastNeon_(xr, outr, rowLen, scale, bias, a, invA);
+        } else {
+          const float32x4_t vAlpha = vdupq_n_f32(a);
+          const float32x4_t vInvAlpha = vdupq_n_f32(invA);
+          for (; j + 8 <= rowLen; j += 8) {
+            const float32x4_t y0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+            const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
+            float32x4_t s2_0, s2_1;
+            neonSinSq2x4F32(vmulq_f32(y0, vAlpha), vmulq_f32(y1, vAlpha), s2_0, s2_1);
+            const float32x4_t o0 = vfmaq_f32(y0, s2_0, vInvAlpha);
+            const float32x4_t o1 = vfmaq_f32(y1, s2_1, vInvAlpha);
+            vst1q_f32(outr + j, o0);
+            vst1q_f32(outr + j + 4, o1);
+          }
+          for (; j + 4 <= rowLen; j += 4) {
+            const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+            const float32x4_t s2 = neonSinSqF32(vmulq_f32(y, vAlpha));
+            const float32x4_t o0 = vfmaq_f32(y, s2, vInvAlpha);
+            vst1q_f32(outr + j, o0);
+          }
+          for (; j < rowLen; ++j) {
+            const float y = xr[j] * scale + bias;
+            const float s = std::sin(y * a);
+            outr[j] = y + (s * s) * invA;
+          }
         }
       }
     } else {
