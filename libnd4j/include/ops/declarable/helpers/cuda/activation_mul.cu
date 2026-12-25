@@ -581,6 +581,35 @@ static SD_KERNEL __launch_bounds__(256, 4) void geluTanhAndMulKernel(const X* ga
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
 
     if (contiguous) {
+        if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+            const bool aligned8 =
+                ((len & 7) == 0) &&
+                ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(up) & 15u) == 0) &&
+                ((reinterpret_cast<uintptr_t>(output) & 15u) == 0);
+            if (aligned8) {
+                const LongType vecLen = len >> 3;
+                for (LongType i = first; i < vecLen; i += stride) {
+                    const LongType base = i << 3;
+                    const uint4 gRaw = __ldg(reinterpret_cast<const uint4*>(gate + base));
+                    const uint4 uRaw = __ldg(reinterpret_cast<const uint4*>(up + base));
+                    X g8[8];
+                    Y u8[8];
+                    Z o8[8];
+                    memcpy(g8, &gRaw, 16);
+                    memcpy(u8, &uRaw, 16);
+                    #pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const X gelu = geluTanhGateValue<X>(g8[k]);
+                        o8[k] = static_cast<Z>(static_cast<AccT>(gelu) * static_cast<AccT>(u8[k]));
+                    }
+                    uint4 packed;
+                    memcpy(&packed, o8, 16);
+                    *reinterpret_cast<uint4*>(output + base) = packed;
+                }
+                return;
+            }
+        }
         if constexpr ((sizeof(X) == 2 || sizeof(X) == 4) &&
                       (sizeof(Y) == 2 || sizeof(Y) == 4) &&
                       (sizeof(Z) == 2 || sizeof(Z) == 4)) {

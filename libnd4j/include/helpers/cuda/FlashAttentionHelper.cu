@@ -2587,12 +2587,15 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
                                (kvStart >= currentStart + currentSeq);
 
     // Step 1: Warp-cooperative Q @ K^T — load each K row ONCE for all G query heads.
+    // Every kvIdx in [splitStart, splitEnd) is already clamped to [minKV, maxKV), so
+    // sliding-window attention (windowSize > 0) satisfies flashWindowKeyExcluded == false
+    // identically and takes the vectorized kRegQ fast path without per-row bounds checks.
     if constexpr (kRegQ) {
-      if (tilePureCache && windowSize <= 0 && kStride3 == 1 && attnBias == nullptr) {
+      if (tilePureCache && kStride3 == 1 && attnBias == nullptr) {
         const KV* tileKBase = Kbase + kvStart * kStride1;
         const AccT scaleAcc = static_cast<AccT>(scale);
         int r = warpId;
-        if constexpr (kMaxCols <= 4) {
+        if constexpr (kMaxCols <= 4 || (kMaxCols == 8 && kMaxG <= 2)) {
           for (; r + GQA_SPLITK_WARPS < tileSize; r += 2 * GQA_SPLITK_WARPS) {
             AccT kReg0[kMaxCols];
             AccT kReg1[kMaxCols];
@@ -2966,7 +2969,7 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKe
       if (tilePureCache && vStride3 == 1) {
         const KV* tileVBase = Vbase + kvStart * vStride1;
         int r = warpId;
-        if constexpr (kMaxCols <= 4) {
+        if constexpr (kMaxCols <= 4 || (kMaxCols == 8 && kMaxG <= 2)) {
           for (; r + GQA_SPLITK_WARPS < tileSize; r += 2 * GQA_SPLITK_WARPS) {
             AccT w0[kMaxG];
             AccT w1[kMaxG];
@@ -3970,6 +3973,13 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
     }
   }
 
+  const bool sameKV =
+      (reinterpret_cast<uintptr_t>(Kbase) == reinterpret_cast<uintptr_t>(Vbase)) &&
+      (headDim == valueDim) && (kStride1 == vStride1) && (kStride3 == vStride3) &&
+      (!validCurrentWindow ||
+       (reinterpret_cast<uintptr_t>(currentKBase) == reinterpret_cast<uintptr_t>(currentVBase) &&
+        currentKStride1 == currentVStride1 && currentKStride3 == currentVStride3));
+
   for (LongType kvStart = splitStart; kvStart < splitEnd; kvStart += GQA_MULTIQ_TILE_KV) {
     const LongType remaining = splitEnd - kvStart;
     const int tileSize = remaining < GQA_MULTIQ_TILE_KV ? static_cast<int>(remaining) : GQA_MULTIQ_TILE_KV;
@@ -4121,26 +4131,28 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
         }
       }
     }
-    __syncthreads();
+    if (!sameKV) {
+      __syncthreads();
 
-    // Phase 3: Cooperatively load V tile ONCE in native KV dtype into the same kvTile SMEM buffer.
-    if (tilePureCache && vStride3 == 1) {
-      flashLoadKvTileContiguous(Vbase + kvStart * vStride1, kvTile, tileSize, valueDim, vStride1, tid);
-    } else {
-      const LongType totalVElems = static_cast<LongType>(tileSize) * valueDim;
-      for (LongType idx = tid; idx < totalVElems; idx += GQA_MULTIQ_THREADS) {
-        const LongType r = idx / valueDim;
-        const LongType d = idx - r * valueDim;
-        const LongType kvIdx = kvStart + r;
-        const LongType windowIndex = kvIdx - currentStart;
-        if (validCurrentWindow && windowIndex >= 0 && windowIndex < currentSeq) {
-          kvTile[idx] = static_cast<KV>(currentVBase[windowIndex * currentVStride1 + d * currentVStride3]);
-        } else {
-          kvTile[idx] = Vbase[kvIdx * vStride1 + d * vStride3];
+      // Phase 3: Cooperatively load V tile ONCE in native KV dtype into the same kvTile SMEM buffer.
+      if (tilePureCache && vStride3 == 1) {
+        flashLoadKvTileContiguous(Vbase + kvStart * vStride1, kvTile, tileSize, valueDim, vStride1, tid);
+      } else {
+        const LongType totalVElems = static_cast<LongType>(tileSize) * valueDim;
+        for (LongType idx = tid; idx < totalVElems; idx += GQA_MULTIQ_THREADS) {
+          const LongType r = idx / valueDim;
+          const LongType d = idx - r * valueDim;
+          const LongType kvIdx = kvStart + r;
+          const LongType windowIndex = kvIdx - currentStart;
+          if (validCurrentWindow && windowIndex >= 0 && windowIndex < currentSeq) {
+            kvTile[idx] = static_cast<KV>(currentVBase[windowIndex * currentVStride1 + d * currentVStride3]);
+          } else {
+            kvTile[idx] = Vbase[kvIdx * vStride1 + d * vStride3];
+          }
         }
       }
+      __syncthreads();
     }
-    __syncthreads();
 
     // Phase 4: Accumulate O += P @ V directly in registers from shared V tile (1 SMEM read per V
     // element across all kMaxSlots).
