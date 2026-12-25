@@ -374,7 +374,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                         for (int k = 0; k < 8; ++k) af[k] = xf[k] + sf[k];
                         sAccVec[(v << 1) + 0] = make_float4(af[0], af[1], af[2], af[3]);
                         sAccVec[(v << 1) + 1] = make_float4(af[4], af[5], af[6], af[7]);
-                        if (hVec8 != nullptr) hVec8[v] = rmsPack8FromFloat<T>(af);
+                        if (hVec8 != nullptr) __stcs(hVec8 + v, rmsPack8FromFloat<T>(af));
                     }
                     __syncthreads();
                     LongType i = tid;
@@ -569,7 +569,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                                 outF[k]     = af[k]     * invVal * g0[k];
                                 outF[k + 4] = af[k + 4] * invVal * g1[k];
                             }
-                            zVec[v] = rmsPack8FromFloat<Z>(outF);
+                            __stcs(zVec + v, rmsPack8FromFloat<Z>(outF));
                         }
                     } else {
                         for (LongType v = tid; v < vecCols; v += bd) {
@@ -577,7 +577,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                             rmsUnpack8ToFloat<T>(sVec[v], af);
 #pragma unroll
                             for (int k = 0; k < 8; ++k) outF[k] = af[k] * invVal;
-                            zVec[v] = rmsPack8FromFloat<Z>(outF);
+                            __stcs(zVec + v, rmsPack8FromFloat<Z>(outF));
                         }
                     }
                 } else {
@@ -656,23 +656,32 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
             if constexpr (kVec8Eligible) {
                 if (zRowVec8 && gVec4) {
                     const float4* sAccVec = reinterpret_cast<const float4*>(sRowAcc);
-                    uint2* zVec4 = reinterpret_cast<uint2*>(z + zo);
-                    const LongType vec4Cols = cols >> 2;
+                    uint4* zVec8 = reinterpret_cast<uint4*>(z + zo);
+                    const LongType vec8Cols = cols >> 3;
                     if (g != nullptr) {
-                        for (LongType v4 = tid; v4 < vec4Cols; v4 += bd) {
-                            const float4 a0 = sAccVec[v4];
-                            float g0[4];
-                            rmsLoadGamma4<G, float>(g + (v4 << 2), g0);
-                            zVec4[v4] = rmsPack4FromFloat<Z>(
+                        for (LongType v = tid; v < vec8Cols; v += bd) {
+                            const float4 a0 = sAccVec[(v << 1) + 0];
+                            const float4 a1 = sAccVec[(v << 1) + 1];
+                            float g0[4], g1[4];
+                            rmsLoadGamma4<G, float>(g + (v << 3) + 0, g0);
+                            rmsLoadGamma4<G, float>(g + (v << 3) + 4, g1);
+                            float outF[8] = {
                                 a0.x * invVal * g0[0], a0.y * invVal * g0[1],
-                                a0.z * invVal * g0[2], a0.w * invVal * g0[3]);
+                                a0.z * invVal * g0[2], a0.w * invVal * g0[3],
+                                a1.x * invVal * g1[0], a1.y * invVal * g1[1],
+                                a1.z * invVal * g1[2], a1.w * invVal * g1[3]
+                            };
+                            __stcs(zVec8 + v, rmsPack8FromFloat<Z>(outF));
                         }
                     } else {
-                        for (LongType v4 = tid; v4 < vec4Cols; v4 += bd) {
-                            const float4 a0 = sAccVec[v4];
-                            zVec4[v4] = rmsPack4FromFloat<Z>(
-                                a0.x * invVal, a0.y * invVal,
-                                a0.z * invVal, a0.w * invVal);
+                        for (LongType v = tid; v < vec8Cols; v += bd) {
+                            const float4 a0 = sAccVec[(v << 1) + 0];
+                            const float4 a1 = sAccVec[(v << 1) + 1];
+                            float outF[8] = {
+                                a0.x * invVal, a0.y * invVal, a0.z * invVal, a0.w * invVal,
+                                a1.x * invVal, a1.y * invVal, a1.z * invVal, a1.w * invVal
+                            };
+                            __stcs(zVec8 + v, rmsPack8FromFloat<Z>(outF));
                         }
                     }
                 } else {
@@ -1141,7 +1150,7 @@ static SD_DEVICE SD_INLINE float4 rmsLoadVec4AsFloat(const SrcT* base, LongType 
 }
 
 template <typename T, typename G, typename OutT>
-static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
+static SD_KERNEL __launch_bounds__(256, 6) void rmsNormGatedWarpKernel(
     const T* __restrict__ x, const G* __restrict__ gamma, const T* __restrict__ gate,
     OutT* __restrict__ out, LongType rows, LongType cols,
     LongType gateInnerRows, LongType gateOuterStride, bool gateDense,
@@ -1155,9 +1164,9 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
 
     auto storeVec4 = [](OutT* outRow, LongType v, float r0, float r1, float r2, float r3) {
         if constexpr (std::is_same<OutT, float>::value) {
-            reinterpret_cast<float4*>(outRow)[v] = make_float4(r0, r1, r2, r3);
+            __stcs(reinterpret_cast<float4*>(outRow) + v, make_float4(r0, r1, r2, r3));
         } else if constexpr (sizeof(OutT) == 2) {
-            reinterpret_cast<uint2*>(outRow)[v] = rmsPack4FromFloat<OutT>(r0, r1, r2, r3);
+            __stcs(reinterpret_cast<uint2*>(outRow) + v, rmsPack4FromFloat<OutT>(r0, r1, r2, r3));
         } else {
             const LongType c = v << 2;
             outRow[c + 0] = static_cast<OutT>(r0);

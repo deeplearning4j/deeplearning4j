@@ -153,7 +153,7 @@ SD_DEVICE SD_INLINE void actMulStore4(Z* __restrict__ ptr, const Z (&vals)[4]) {
 template <typename T>
 SD_DEVICE SD_INLINE void actMulLoad8(const T* __restrict__ ptr, T (&vals)[8]) {
     static_assert(sizeof(T) == 2, "actMulLoad8 requires 16-bit elements");
-    const uint4 v = __ldg(reinterpret_cast<const uint4*>(ptr));
+    const uint4 v = __ldcs(reinterpret_cast<const uint4*>(ptr));
     memcpy(vals, &v, 16);
 }
 
@@ -185,11 +185,11 @@ SD_DEVICE SD_INLINE uint32_t actMulPackPair16FromFloat(float loF, float hiF) {
 template <typename Z>
 SD_DEVICE SD_INLINE void actMulStore8FromFloat(Z* __restrict__ ptr, const float (&vals)[8]) {
     static_assert(sizeof(Z) == 2, "actMulStore8FromFloat requires 16-bit elements");
-    *reinterpret_cast<uint4*>(ptr) = make_uint4(
+    __stcs(reinterpret_cast<uint4*>(ptr), make_uint4(
         actMulPackPair16FromFloat<Z>(vals[0], vals[1]),
         actMulPackPair16FromFloat<Z>(vals[2], vals[3]),
         actMulPackPair16FromFloat<Z>(vals[4], vals[5]),
-        actMulPackPair16FromFloat<Z>(vals[6], vals[7]));
+        actMulPackPair16FromFloat<Z>(vals[6], vals[7])));
 }
 
 template <typename Z>
@@ -197,12 +197,11 @@ SD_DEVICE SD_INLINE void actMulStore8(Z* __restrict__ ptr, const Z (&vals)[8]) {
     static_assert(sizeof(Z) == 2, "actMulStore8 requires 16-bit elements");
     uint4 packed;
     memcpy(&packed, vals, 16);
-    *reinterpret_cast<uint4*>(ptr) = packed;
+    __stcs(reinterpret_cast<uint4*>(ptr), packed);
 }
 
 // Flat 1D contiguous 128-bit vec8 kernel for 16-bit types (BF16/FP16): 8 elements per thread
-// per uint4 __ldg load and PTX cvt.rn.{bf16x2,f16x2}.f32 uint4 store, single-vector live
-// registers for 6+ CTAs/SM occupancy to hide expf/fdiv latency.
+// per uint4 __ldcs load, SFU __expf/__frcp_rn SiLU, and PTX cvt.rn.{bf16x2,f16x2}.f32 __stcs store.
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
@@ -236,7 +235,7 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
 }
 
 // Flat 1D row-strided 128-bit vec8 kernel for 16-bit fused [M, 2*N] gate/up half-slices:
-// 128-bit uint4 loads/stores + 32-bit div/mod index math when totalVecs fits in uint32_t.
+// 128-bit uint4 __ldcs/__stcs + SFU __expf/__frcp_rn SiLU + 32-bit div/mod index math.
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
@@ -296,15 +295,25 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
         }
         T g8[8];
         T u8[8];
-        T o8[8];
         actMulLoad8<T>(gate + r * gateRowStride + c, g8);
         actMulLoad8<T>(up + r * upRowStride + c, u8);
+        if constexpr (std::is_same<AccT, float>::value) {
+            float o8[8];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
-            o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
+            for (int k = 0; k < 8; ++k) {
+                const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
+                o8[k] = static_cast<float>(silu) * static_cast<float>(u8[k]);
+            }
+            actMulStore8FromFloat<T>(output + r * outRowStride + c, o8);
+        } else {
+            T o8[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
+                o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
+            }
+            actMulStore8<T>(output + r * outRowStride + c, o8);
         }
-        actMulStore8<T>(output + r * outRowStride + c, o8);
     }
 }
 
@@ -805,8 +814,8 @@ static SD_KERNEL __launch_bounds__(256, 6) void geluTanhAndMulContigVec8Kernel(
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
     for (LongType i = first; i < vecLen; i += stride) {
         const LongType base = i << 3;
-        const uint4 gRaw = __ldg(reinterpret_cast<const uint4*>(gate + base));
-        const uint4 uRaw = __ldg(reinterpret_cast<const uint4*>(up + base));
+        const uint4 gRaw = __ldcs(reinterpret_cast<const uint4*>(gate + base));
+        const uint4 uRaw = __ldcs(reinterpret_cast<const uint4*>(up + base));
         X g8[8];
         Y u8[8];
         memcpy(g8, &gRaw, 16);
@@ -828,7 +837,7 @@ static SD_KERNEL __launch_bounds__(256, 6) void geluTanhAndMulContigVec8Kernel(
             }
             uint4 packed;
             memcpy(&packed, o8, 16);
-            *reinterpret_cast<uint4*>(output + base) = packed;
+            __stcs(reinterpret_cast<uint4*>(output + base), packed);
         }
     }
 }
