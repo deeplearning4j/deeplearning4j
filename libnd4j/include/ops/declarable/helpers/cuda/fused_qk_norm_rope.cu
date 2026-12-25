@@ -342,7 +342,7 @@ SD_KERNEL void fusedQkNormRopePairKernel(
 // (v[ps], v[ps + halfSlices]) directly in-register with zero shared memory and zero __syncthreads(),
 // and reuses sincosf(pos * invFreq) across up to 8 heads of the same token position during prefill.
 template <typename T, typename G, typename P, int MAX_SLICES, bool SINGLE_WARP = false>
-SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fusedQkNormRopePairWarpKernel(
+SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fusedQkNormRopePairWarpKernel(
     const T* qIn, const G* __restrict__ gQ, T* qOut,
     const T* kIn, const G* __restrict__ gK, T* kOut,
     const P* __restrict__ position, LongType positionOffset,
@@ -398,7 +398,10 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fu
 
   auto evalSinCos = [](RopeAccT theta, RopeAccT& cosOut, RopeAccT& sinOut) {
     if constexpr (std::is_same<RopeAccT, float>::value) {
-      sincosf(theta, &sinOut, &cosOut);
+      float sTmp, cTmp;
+      sincosf(theta, &sTmp, &cTmp);
+      sinOut = sTmp;
+      cosOut = cTmp;
     } else {
       cosOut = math::sd_cos<RopeAccT, RopeAccT>(theta);
       sinOut = math::sd_sin<RopeAccT, RopeAccT>(theta);
@@ -411,9 +414,9 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fu
 
   for (LongType work = globalWarp; work < totalWork; work += totalWarps) {
     const LongType bs = work / chunksPerToken;
-    const LongType chunk = work % chunksPerToken;
-    const LongType s = bs % seqLen;
+    const LongType chunk = work - bs * chunksPerToken;
     const LongType b = bs / seqLen;
+    const LongType s = bs - b * seqLen;
     const RopeAccT pos = static_cast<RopeAccT>(start + s);
 
     RopeAccT cosReg[MAX_HALF];
@@ -424,7 +427,10 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fu
         const RopeAccT invF = SINGLE_WARP
             ? ropeInverseFrequency<RopeAccT>(base, scale, static_cast<RopeAccT>(ps * 32 + lane), width)
             : sInvFreq[ps * 32 + lane];
-        evalSinCos(pos * invF, cosReg[ps], sinReg[ps]);
+        RopeAccT cVal, sVal;
+        evalSinCos(pos * invF, cVal, sVal);
+        cosReg[ps] = cVal;
+        sinReg[ps] = sVal;
       } else {
         cosReg[ps] = RopeAccT(1);
         sinReg[ps] = RopeAccT(0);
@@ -433,16 +439,16 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fu
 
     const LongType hStart = chunk * headsPerChunk;
     const LongType hEnd = (hStart + headsPerChunk < totalHeads) ? (hStart + headsPerChunk) : totalHeads;
-    const LongType qBaseIn = b * qS0 + s * qS1;
-    const LongType qBaseOut = b * qoS0 + s * qoS1;
-    const LongType kBaseIn = b * kS0 + s * kS1;
-    const LongType kBaseOut = b * koS0 + s * koS1;
 
     for (LongType hh = hStart; hh < hEnd; ++hh) {
       const bool isKey = hh >= qHeads;
       const LongType h = isKey ? (hh - qHeads) : hh;
-      const T* xRow = isKey ? (kIn + kBaseIn + h * kS2) : (qIn + qBaseIn + h * qS2);
-      T* zRow = isKey ? (kOut + kBaseOut + h * koS2) : (qOut + qBaseOut + h * qoS2);
+      const T* xRow = isKey
+          ? (kIn + b * kS0 + s * kS1 + h * kS2)
+          : (qIn + b * qS0 + s * qS1 + h * qS2);
+      T* zRow = isKey
+          ? (kOut + b * koS0 + s * koS1 + h * koS2)
+          : (qOut + b * qoS0 + s * qoS1 + h * qoS2);
       const NormAccT* sG = isKey ? sGK : sGQ;
       const G* gDirect = isKey ? gK : gQ;
       const LongType gDirectStride = isKey ? gKs : gQs;
@@ -460,9 +466,9 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 4) void fu
       if constexpr (kVecHalf2) {
         if (useVec128) {
           if constexpr (MAX_SLICES == 8) {
-            sWarpU4[lane] = *reinterpret_cast<const uint4*>(xRow + (lane << 3));
+            sWarpU4[lane] = __ldg(reinterpret_cast<const uint4*>(xRow + (lane << 3)));
           } else {
-            if (lane < 16) sWarpU4[lane] = *reinterpret_cast<const uint4*>(xRow + (lane << 3));
+            if (lane < 16) sWarpU4[lane] = __ldg(reinterpret_cast<const uint4*>(xRow + (lane << 3)));
           }
           __syncwarp();
         }

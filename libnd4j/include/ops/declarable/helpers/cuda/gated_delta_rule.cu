@@ -2310,19 +2310,14 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     const T* q_bh = q + static_cast<LongType>(b) * qS0 + static_cast<LongType>(h / qkGroup) * qS2;
     const T* v_bh = v + static_cast<LongType>(b) * vS0 + static_cast<LongType>(h) * vS2;
 
-    // ---- Step 1: A = K @ K^T and M = Q @ K^T via TF32 MMA (balanced 8-warp lower-tri partition) ----
-    // 20 lower-triangular 16x8 blocks partitioned across all 8 warps (2,2,2,3,3,3,3,2 -> max 3 tiles/warp
-    // vs 4 with 2 idle warps, -25% critical path + -8 regs/thread eliminating STACK:8 spill).
-    // Alias K/Q staging tiles into As+buf0 (6,272 floats >= 4*64*20=5,120 floats for 2-stage cp.async.cg).
-    static constexpr int kTriIBase[8]  = { 0, 16, 16, 32, 32, 48, 48, 48};
-    static constexpr int kTriJb0[8]    = { 0,  0, 16,  0, 24,  0, 24, 48};
-    static constexpr int kTriNTiles[8] = { 2,  2,  2,  3,  3,  3,  3,  2};
-    const int triIBase  = kTriIBase[warpId];
-    const int triJb0    = kTriJb0[warpId];
-    const int triNTiles = kTriNTiles[warpId];
+    // ---- Step 1: A = K @ K^T and M = Q @ K^T via TF32 MMA (4x2 warp grid over 64x64) ----
+    // Alias K/Q 64x32 staging tiles into As and buf0 while accumulators live in registers.
+    float* kst = As;
+    float* qst = buf0;
     const int iBase = wm * 16;
-    float accA[3][4] = {};
-    float accM[3][4] = {};
+    const int jBase = wn * 32;
+    float accA[4][4] = {};
+    float accM[4][4] = {};
 
     const bool kVec4 = std::is_same<T, float>::value && (kS3 == 1) && ((kS1 & 3) == 0) &&
                        ((reinterpret_cast<uintptr_t>(k_bh) & 15u) == 0u);
@@ -2331,75 +2326,6 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     const bool vVec4 = std::is_same<T, float>::value && (vS3 == 1) && ((vS1 & 3) == 0) &&
                        ((reinterpret_cast<uintptr_t>(v_bh) & 15u) == 0u);
 
-    const bool useDoubleBufStep1 = std::is_same<T, float>::value && kVec4 && qVec4 &&
-                                   ((Dk & 15) == 0) && (Dk > 0);
-    if constexpr (std::is_same<T, float>::value) {
-        if (useDoubleBufStep1) {
-            constexpr int kIntraTile16Floats = GDN_CHUNK * GDN_MMA_K16_STRIDE;   // 1,280 floats (16B aligned)
-            constexpr int kIntraStage16Floats = 2 * kIntraTile16Floats;          // 2,560 floats (2 stages = 5,120 <= 6,272)
-            const int i16   = tid >> 2;         // 0..63
-            const int d4_16 = (tid & 3) << 2;   // 0, 4, 8, 12
-            const int numSteps16 = static_cast<int>(Dk >> 4);
-            {
-                float* kDst0 = As;
-                float* qDst0 = As + kIntraTile16Floats;
-                const void* kSrc0 = (i16 < tt) ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i16) * kS1 + d4_16) : static_cast<const void*>(k_bh);
-                const void* qSrc0 = (i16 < tt) ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d4_16) : static_cast<const void*>(q_bh);
-                gdnCpAsyncCg16(kDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16, kSrc0, (i16 < tt) ? 16 : 0);
-                gdnCpAsyncCg16(qDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc0, (i16 < tt) ? 16 : 0);
-                gdnCpAsyncCommit();
-                gdnCpAsyncWait<0>();
-                __syncthreads();
-            }
-            for (int step = 0; step < numSteps16; ++step) {
-                const int cur = step & 1;
-                const int nxt = cur ^ 1;
-                if (step + 1 < numSteps16) {
-                    const LongType dtNext = static_cast<LongType>(step + 1) << 4;
-                    float* kDst = As + nxt * kIntraStage16Floats;
-                    float* qDst = kDst + kIntraTile16Floats;
-                    const void* kSrc = (i16 < tt) ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i16) * kS1 + dtNext + d4_16) : static_cast<const void*>(k_bh);
-                    const void* qSrc = (i16 < tt) ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d4_16) : static_cast<const void*>(q_bh);
-                    gdnCpAsyncCg16(kDst + i16 * GDN_MMA_K16_STRIDE + d4_16, kSrc, (i16 < tt) ? 16 : 0);
-                    gdnCpAsyncCg16(qDst + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc, (i16 < tt) ? 16 : 0);
-                    gdnCpAsyncCommit();
-                }
-                const float* kCur = As + cur * kIntraStage16Floats;
-                const float* qCur = kCur + kIntraTile16Floats;
-                #pragma unroll
-                for (int kk = 0; kk < 16; kk += 8) {
-                    const GdnFragA ka = gdnPackFragA<kDual>(
-                        kCur[(triIBase + g)     * GDN_MMA_K16_STRIDE + (kk + t)],
-                        kCur[(triIBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t)],
-                        kCur[(triIBase + g)     * GDN_MMA_K16_STRIDE + (kk + t + 4)],
-                        kCur[(triIBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
-                    const GdnFragA qa = gdnPackFragA<kDual>(
-                        qCur[(triIBase + g)     * GDN_MMA_K16_STRIDE + (kk + t)],
-                        qCur[(triIBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t)],
-                        qCur[(triIBase + g)     * GDN_MMA_K16_STRIDE + (kk + t + 4)],
-                        qCur[(triIBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
-                    #pragma unroll
-                    for (int nt = 0; nt < 3; ++nt) {
-                        if (nt < triNTiles) {
-                            const int jb = triJb0 + nt * 8;
-                            const GdnFragB kb = gdnPackFragB<kDual>(
-                                kCur[(jb + g) * GDN_MMA_K16_STRIDE + (kk + t)],
-                                kCur[(jb + g) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
-                            gdnMmaAccumB<kDual>(accA[nt], ka, kb);
-                            gdnMmaAccumB<kDual>(accM[nt], qa, kb);
-                        }
-                    }
-                }
-                if (step + 1 < numSteps16) {
-                    gdnCpAsyncWait<0>();
-                }
-                __syncthreads();
-            }
-        }
-    }
-    if (!useDoubleBufStep1) {
-    float* kst = As;
-    float* qst = buf0;
     for (LongType dt = 0; dt < Dk; dt += 32) {
         const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
         if constexpr (std::is_same<T, float>::value) {
@@ -2452,32 +2378,33 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
         }
         __syncthreads();
 
-        for (int kk = 0; kk < tw; kk += 8) {
-            const GdnFragA ka = gdnPackFragA<kDual>(
-                kst[(triIBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
-                kst[(triIBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
-                kst[(triIBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
-                kst[(triIBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-            const GdnFragA qa = gdnPackFragA<kDual>(
-                qst[(triIBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
-                qst[(triIBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
-                qst[(triIBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
-                qst[(triIBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+        if (jBase <= iBase + 15) {
+            for (int kk = 0; kk < tw; kk += 8) {
+                const GdnFragA ka = gdnPackFragA<kDual>(
+                    kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
+                    kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                const GdnFragA qa = gdnPackFragA<kDual>(
+                    qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                    qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
+                    qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
 
-            #pragma unroll
-            for (int nt = 0; nt < 3; ++nt) {
-                if (nt < triNTiles) {
-                    const int jb = triJb0 + nt * 8;
-                    const GdnFragB kb = gdnPackFragB<kDual>(
-                        kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)],
-                        kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-                    gdnMmaAccumB<kDual>(accA[nt], ka, kb);
-                    gdnMmaAccumB<kDual>(accM[nt], qa, kb);
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int jb = jBase + nt * 8;
+                    if (jb <= iBase + 15) {
+                        const GdnFragB kb = gdnPackFragB<kDual>(
+                            kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                            kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                        gdnMmaAccumB<kDual>(accA[nt], ka, kb);
+                        gdnMmaAccumB<kDual>(accM[nt], qa, kb);
+                    }
                 }
             }
         }
         __syncthreads();
-    }
     }
 
     // Write scaled A (strict lower triangular) into As and M (lower triangular) directly to MOut.
@@ -2486,13 +2413,13 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     const LongType m_base = ((static_cast<LongType>(b) * H + h) * nC + c)
                           * static_cast<LongType>(GDN_CHUNK * GDN_CHUNK);
     const bool mVec2 = ((reinterpret_cast<uintptr_t>(MOut) & 7u) == 0u);
-    {
-        const int r0 = triIBase + g;
-        const int r1 = triIBase + g + 8;
+    if (jBase <= iBase + 15) {
+        const int r0 = iBase + g;
+        const int r1 = iBase + g + 8;
         #pragma unroll
-        for (int nt = 0; nt < 3; ++nt) {
-            if (nt < triNTiles) {
-                const int jb = triJb0 + nt * 8;
+        for (int nt = 0; nt < 4; ++nt) {
+            const int jb = jBase + nt * 8;
+            if (jb <= iBase + 15) {
                 const int c0 = jb + t * 2;
                 const int c1 = c0 + 1;
                 float a00 = 0.0f, m00 = 0.0f, a01 = 0.0f, m01 = 0.0f;
@@ -3232,20 +3159,17 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
             __syncthreads();
 
-            // Pre-stage B3's first K[64x32] tile via cp.async so it overlaps with U_s *= r_s and y stores.
-            // On aligned FP32 (Dk % 32 == 0), 2-stage double-buffer 64x32 tiles (2*64*36 = 4,608 <= 5,120 floats)
-            // so every subsequent K tile overlaps 100% with U_scaled^T @ K Dual-TF32 MMAs (zero exposed DRAM stall).
-            const bool useDoubleBufB3 = std::is_same<T, float>::value && kScanVec4 && ((Dk & 31) == 0) && (Dk > 0);
+            // Pre-stage B3's first K[64x64] tile via cp.async so it overlaps with U_s *= r_s and y global stores.
+            const bool kPreStaged0 = std::is_same<T, float>::value && kScanVec4 && (Dk >= 64);
             if constexpr (std::is_same<T, float>::value) {
-                if (useDoubleBufB3) {
-                    #pragma unroll 1
-                    for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
-                        const int i  = p4 >> 3;
-                        const int d4 = (p4 & 7) << 2;
+                if (kPreStaged0) {
+                    for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
+                        const int i  = p4 >> 4;
+                        const int d4 = (p4 & 15) << 2;
                         const void* src = (i < tt)
                             ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + d4)
                             : static_cast<const void*>(k_bh);
-                        gdnCpAsyncCg16(tile_s + i * GDN_MMA_K32_STRIDE + d4, src, (i < tt) ? 16 : 0);
+                        gdnCpAsyncCg16(tile_s + i * GDN_MMA_K64_STRIDE + d4, src, (i < tt) ? 16 : 0);
                     }
                     gdnCpAsyncCommit();
                 }
@@ -3314,77 +3238,13 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
 
         // ---- B3: S[dv, dk] = gateScale * S[dv, dk] + U_scaled^T @ K ----
         const int dvSBase = wm24 * 16;
-        if constexpr (std::is_same<T, float>::value) {
-            if (useDoubleBufB3) {
-                constexpr int kB3Tile32Floats = GDN_CHUNK * GDN_MMA_K32_STRIDE;  // 2,304 floats (2 stages = 4,608 <= 5,120)
-                const int dkSBase32 = wn24 * 8;
-                const int numSteps32 = static_cast<int>(Dk >> 5);
-                gdnCpAsyncWait<0>();
-                __syncthreads();
-                for (int step = 0; step < numSteps32; ++step) {
-                    const int cur = step & 1;
-                    const int nxt = cur ^ 1;
-                    const LongType dt = static_cast<LongType>(step) << 5;
-                    if (step + 1 < numSteps32) {
-                        const LongType dtNext = dt + 32;
-                        float* kDst = tile_s + nxt * kB3Tile32Floats;
-                        #pragma unroll 1
-                        for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
-                            const int i  = p4 >> 3;
-                            const int d4 = (p4 & 7) << 2;
-                            const void* src = (i < tt)
-                                ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + dtNext + d4)
-                                : static_cast<const void*>(k_bh);
-                            gdnCpAsyncCg16(kDst + i * GDN_MMA_K32_STRIDE + d4, src, (i < tt) ? 16 : 0);
-                        }
-                        gdnCpAsyncCommit();
-                    }
-                    const float* kCur = tile_s + cur * kB3Tile32Floats;
-                    float accS[4];
-                    {
-                        const int r0 = dvSBase + g;
-                        const int r1 = dvSBase + g + 8;
-                        const int d0 = static_cast<int>(dt) + dkSBase32 + t * 2;
-                        accS[0] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0];
-                        accS[1] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1];
-                        accS[2] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0];
-                        accS[3] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1];
-                    }
-                    const int dd = dkSBase32 + g;
-                    #pragma unroll 1
-                    for (int kk = 0; kk < GDN_CHUNK; kk += 8) {
-                        const GdnFragA af = gdnPackFragA<kDual>(
-                            U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g)],
-                            U_s[(kk + t)     * GDN_MMA_U_STRIDE + (dvSBase + g + 8)],
-                            U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g)],
-                            U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + (dvSBase + g + 8)]);
-                        gdnMmaAccum<kDual>(accS, af,
-                                           kCur[(kk + t)     * GDN_MMA_K32_STRIDE + dd],
-                                           kCur[(kk + t + 4) * GDN_MMA_K32_STRIDE + dd]);
-                    }
-                    {
-                        const int r0 = dvSBase + g;
-                        const int r1 = dvSBase + g + 8;
-                        const int d0 = static_cast<int>(dt) + dkSBase32 + t * 2;
-                        S_s[r0 * GDN_MMA_S_STRIDE + d0]     = accS[0];
-                        S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1] = accS[1];
-                        S_s[r1 * GDN_MMA_S_STRIDE + d0]     = accS[2];
-                        S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1] = accS[3];
-                    }
-                    if (step + 1 < numSteps32) {
-                        gdnCpAsyncWait<0>();
-                    }
-                    __syncthreads();
-                }
-            }
-        }
-        if (!useDoubleBufB3) {
         const int dkSBase = wn24 * 16;
-        #pragma unroll 1
         for (LongType dt = 0; dt < Dk; dt += 64) {
             const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
             if constexpr (std::is_same<T, float>::value) {
-                if (kScanVec4 && tw == 64) {
+                if (dt == 0 && kPreStaged0) {
+                    gdnCpAsyncWait<0>();
+                } else if (kScanVec4 && tw == 64) {
                     for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
                         const int i  = p4 >> 4;
                         const int d4 = (p4 & 15) << 2;
@@ -3458,7 +3318,6 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
             __syncthreads();
         }
-        }  // end if (!useDoubleBufB3)
         }  // end if (tt > 0)
 
         // ---- B4: Frozen-state readout for padded rows [tt .. tv - 1] (when actualLen < L) ----
