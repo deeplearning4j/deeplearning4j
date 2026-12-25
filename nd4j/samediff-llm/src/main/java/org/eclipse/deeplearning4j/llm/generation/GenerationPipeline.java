@@ -3151,12 +3151,34 @@ public class GenerationPipeline implements AutoCloseable {
             final boolean ownsFreshChunkedBuffers = (reuseState == null);
             prefillInputMap = null;
             try {
-            staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
-                    ? reuseState.staticKvBuffers : new LinkedHashMap<>();
+            final boolean chunkedQuantizedKv = config.getKvCacheStrategy() == KvCacheStrategy.QUANTIZED
+                    && config.getKvQuantFormat() > 0;
+            final int chunkedNativeKvFormat = chunkedQuantizedKv
+                    ? mapConfiguredKvQuantFormat(config.getKvQuantFormat()) : 0;
+            if (chunkedQuantizedKv) {
+                if (config.isRotatingKvEnabled()) {
+                    throw new IllegalStateException(
+                            "KvCacheStrategy.QUANTIZED is not compatible with rotatingKvEnabled=true. "
+                            + "Use STATIC strategy with rotating KV, or QUANTIZED without rotating KV.");
+                }
+                if (!skipChunkedKvReadback) {
+                    throw new IllegalStateException(
+                            "Chunked fixed-buffer prefill with KvCacheStrategy.QUANTIZED requires in-place DotProductAttentionV2 KV writes.");
+                }
+                isQuantizedV2 = true;
+                kvQuantFormat = config.getKvQuantFormat();
+                quantizedKvBuffers = reuseState != null && reuseState.quantizedKvBuffers != null
+                        ? reuseState.quantizedKvBuffers : new LinkedHashMap<>();
+                staticKvBuffers = null;
+            } else {
+                staticKvBuffers = reuseState != null && reuseState.staticKvBuffers != null
+                        ? reuseState.staticKvBuffers : new LinkedHashMap<>();
+            }
+            Map<String, INDArray> chunkedKvBuffers = chunkedQuantizedKv ? quantizedKvBuffers : staticKvBuffers;
             for (int i = 0; i < numLayers; i++) {
                 String keyName = kvInputNames.keyNames.get(i);
                 String valName = kvInputNames.valueNames.get(i);
-                INDArray keyBuf = staticKvBuffers.get(keyName);
+                INDArray keyBuf = chunkedKvBuffers.get(keyName);
                 if (keyBuf != null) {
                     if (reusePrefixLen == 0) {
                         keyBuf.assign(0);
@@ -3164,12 +3186,21 @@ public class GenerationPipeline implements AutoCloseable {
                 } else {
                     SDVariable keyVar = decoder.getVariable(keyName);
                     long[] shape = keyVar.getShape();
-                    DataType keyDtype = keyVar.dataType() != null && keyVar.dataType() != DataType.UNKNOWN
-                            ? keyVar.dataType() : DataType.FLOAT;
-                    keyBuf = Nd4j.zeros(keyDtype, 1, maxKvLen, shape[2], shape[3]);
-                    staticKvBuffers.put(keyName, keyBuf);
+                    if (chunkedQuantizedKv) {
+                        long[] origShape = kvPlaceholderOriginalShapes != null
+                                ? kvPlaceholderOriginalShapes.get(keyName) : null;
+                        long headDim = (origShape != null && origShape.length >= 4 && origShape[3] > 0)
+                                ? origShape[3] : shape[3];
+                        long rowWidth = KVCacheQuantize.quantizedRowWidth(chunkedNativeKvFormat, headDim, true);
+                        keyBuf = Nd4j.zeros(DataType.INT8, 1, maxKvLen, shape[2], rowWidth);
+                    } else {
+                        DataType keyDtype = keyVar.dataType() != null && keyVar.dataType() != DataType.UNKNOWN
+                                ? keyVar.dataType() : DataType.FLOAT;
+                        keyBuf = Nd4j.zeros(keyDtype, 1, maxKvLen, shape[2], shape[3]);
+                    }
+                    chunkedKvBuffers.put(keyName, keyBuf);
                 }
-                INDArray valBuf = staticKvBuffers.get(valName);
+                INDArray valBuf = chunkedKvBuffers.get(valName);
                 if (valBuf != null) {
                     if (reusePrefixLen == 0) {
                         valBuf.assign(0);
@@ -3177,10 +3208,19 @@ public class GenerationPipeline implements AutoCloseable {
                 } else {
                     SDVariable valVar = decoder.getVariable(valName);
                     long[] shape = valVar.getShape();
-                    DataType valDtype = valVar.dataType() != null && valVar.dataType() != DataType.UNKNOWN
-                            ? valVar.dataType() : DataType.FLOAT;
-                    valBuf = Nd4j.zeros(valDtype, 1, maxKvLen, shape[2], shape[3]);
-                    staticKvBuffers.put(valName, valBuf);
+                    if (chunkedQuantizedKv) {
+                        long[] origShape = kvPlaceholderOriginalShapes != null
+                                ? kvPlaceholderOriginalShapes.get(valName) : null;
+                        long headDim = (origShape != null && origShape.length >= 4 && origShape[3] > 0)
+                                ? origShape[3] : shape[3];
+                        long rowWidth = KVCacheQuantize.quantizedRowWidth(chunkedNativeKvFormat, headDim, true);
+                        valBuf = Nd4j.zeros(DataType.INT8, 1, maxKvLen, shape[2], rowWidth);
+                    } else {
+                        DataType valDtype = valVar.dataType() != null && valVar.dataType() != DataType.UNKNOWN
+                                ? valVar.dataType() : DataType.FLOAT;
+                        valBuf = Nd4j.zeros(valDtype, 1, maxKvLen, shape[2], shape[3]);
+                    }
+                    chunkedKvBuffers.put(valName, valBuf);
                 }
             }
 
@@ -3248,7 +3288,7 @@ public class GenerationPipeline implements AutoCloseable {
             }
 
             Nd4j.getExecutioner().commit();
-            for (INDArray buf : staticKvBuffers.values()) {
+            for (INDArray buf : chunkedKvBuffers.values()) {
                 if (buf != null && !buf.wasClosed() && buf.length() > 0) buf.syncToDevice();
             }
             for (INDArray st : recurrentStateBuffers.values()) {
@@ -3316,13 +3356,13 @@ public class GenerationPipeline implements AutoCloseable {
                                     : Nd4j.zeros(maskDtype, 1, 1, activeChunkSeqLen, maxKvLen));
                         }
                         for (String keyName : kvInputNames.keyNames) {
-                            INDArray buf = staticKvBuffers.get(keyName);
+                            INDArray buf = chunkedKvBuffers.get(keyName);
                             if (buf != null && decoder.hasVariable(keyName)) {
                                 prefillInputMap.put(keyName, buf);
                             }
                         }
                         for (String valName : kvInputNames.valueNames) {
-                            INDArray buf = staticKvBuffers.get(valName);
+                            INDArray buf = chunkedKvBuffers.get(valName);
                             if (buf != null && decoder.hasVariable(valName)) {
                                 prefillInputMap.put(valName, buf);
                             }
@@ -3618,6 +3658,11 @@ public class GenerationPipeline implements AutoCloseable {
                             if (v != null && !v.wasClosed()) v.close();
                         }
                     }
+                    if (quantizedKvBuffers != null) {
+                        for (INDArray v : quantizedKvBuffers.values()) {
+                            if (v != null && !v.wasClosed()) v.close();
+                        }
+                    }
                     if (recurrentStateBuffers != null) {
                         for (INDArray v : recurrentStateBuffers.values()) {
                             if (v != null && !v.wasClosed()) v.close();
@@ -3866,6 +3911,9 @@ public class GenerationPipeline implements AutoCloseable {
                 for (INDArray v : prefillInputMap.values()) { if (v != null && !v.wasClosed()) v.close(); }
                 if (staticKvBuffers != null) {
                     for (INDArray v : staticKvBuffers.values()) { if (v != null && !v.wasClosed()) v.close(); }
+                }
+                if (quantizedKvBuffers != null) {
+                    for (INDArray v : quantizedKvBuffers.values()) { if (v != null && !v.wasClosed()) v.close(); }
                 }
                 if (recurrentStateBuffers != null) {
                     for (INDArray v : recurrentStateBuffers.values()) { if (v != null && !v.wasClosed()) v.close(); }
@@ -8553,8 +8601,11 @@ public class GenerationPipeline implements AutoCloseable {
     static InPlacePrefixReuse resolveInPlaceChunkedReuse(
             InGraphKvState reuseState, int[] promptTokenIds, int actualPrefillLen,
             boolean hasRecurrentStates, boolean requireMtpShiftBoundary) {
-        if (reuseState == null || reuseState.staticKvBuffers == null
-                || reuseState.isRotatingKvEnabled() || reuseState.isQuantizedV2
+        Map<String, INDArray> liveKv = reuseState != null
+                ? (reuseState.isQuantizedV2 ? reuseState.quantizedKvBuffers : reuseState.staticKvBuffers)
+                : null;
+        if (reuseState == null || liveKv == null
+                || reuseState.isRotatingKvEnabled()
                 || promptTokenIds == null || actualPrefillLen <= 1) {
             return InPlacePrefixReuse.NONE;
         }

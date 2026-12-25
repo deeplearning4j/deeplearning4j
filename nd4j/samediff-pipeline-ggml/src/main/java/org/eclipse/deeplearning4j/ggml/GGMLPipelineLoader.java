@@ -30,6 +30,7 @@ import org.nd4j.ggml.GGMLModelImport;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGUFHeader;
 import org.nd4j.ggml.format.GGUFReader;
+import org.nd4j.linalg.api.buffer.DataType;
 
 import java.io.File;
 import java.io.IOException;
@@ -169,6 +170,22 @@ public class GGMLPipelineLoader implements PipelineLoader {
 
         ConversionOptions options = ConversionOptions.forInference(requestedType);
         options.setUseMemoryMapping(config.useMmap());
+        String workingDtype = config.getWorkingDataType();
+        if (workingDtype != null && !workingDtype.isBlank() && options.isRuntimeQuantizedMatmul()) {
+            ND4JInferenceWeightDataType parsedWorking;
+            try {
+                parsedWorking = ND4JInferenceWeightDataType.fromString(workingDtype);
+            } catch (IllegalArgumentException e) {
+                throw new IOException("Unsupported workingDataType '" + workingDtype + "': " + e.getMessage(), e);
+            }
+            if (parsedWorking == ND4JInferenceWeightDataType.BFLOAT16) {
+                options.setTargetDataType(DataType.BFLOAT16);
+            } else if (parsedWorking == ND4JInferenceWeightDataType.FLOAT16) {
+                options.setTargetDataType(DataType.HALF);
+            } else if (parsedWorking == ND4JInferenceWeightDataType.FLOAT32) {
+                options.setTargetDataType(DataType.FLOAT);
+            }
+        }
         return options;
     }
 }

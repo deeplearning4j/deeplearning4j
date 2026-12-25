@@ -57,6 +57,8 @@ public interface PipelineLoader {
         File getCacheDirectory();
         boolean convertToFloat32();
         boolean dequantize();
+        /** Optional working/activation dtype override for runtime-quantized models (e.g. {@code "bf16"}). */
+        default String getWorkingDataType() { return null; }
 
         static LoadConfig defaults() { return new DefaultLoadConfig(); }
         static LoadConfigBuilder builder() { return new LoadConfigBuilder(); }
@@ -80,6 +82,7 @@ public interface PipelineLoader {
 
     class LoadConfigBuilder {
         private String dataType;
+        private String workingDataType;
         private String device = "cpu";
         private boolean useMmap = true;
         private boolean cacheConvertedModel = true;
@@ -99,6 +102,10 @@ public interface PipelineLoader {
             this.convertToFloat32 = parsed == ND4JInferenceWeightDataType.FLOAT32;
             return this;
         }
+        public LoadConfigBuilder workingDataType(String workingDataType) {
+            this.workingDataType = workingDataType;
+            return this;
+        }
         public LoadConfigBuilder device(String device) { this.device = device; return this; }
         public LoadConfigBuilder useMmap(boolean useMmap) { this.useMmap = useMmap; return this; }
         public LoadConfigBuilder cacheConvertedModel(boolean cache) { this.cacheConvertedModel = cache; return this; }
@@ -116,10 +123,12 @@ public interface PipelineLoader {
         public LoadConfigBuilder dequantize(boolean dequantize) { this.dequantize = dequantize; return this; }
 
         public LoadConfig build() {
+            final String finalWorkingDataType = workingDataType;
             final boolean finalConvertToFloat32 = convertToFloat32;
             final boolean finalDequantize = dequantize;
             return new LoadConfig() {
                 @Override public String getDataType() { return dataType; }
+                @Override public String getWorkingDataType() { return finalWorkingDataType; }
                 @Override public String getDevice() { return device; }
                 @Override public boolean useMmap() { return useMmap; }
                 @Override public boolean cacheConvertedModel() { return cacheConvertedModel; }
