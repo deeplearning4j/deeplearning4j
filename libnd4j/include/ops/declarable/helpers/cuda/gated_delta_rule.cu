@@ -2298,28 +2298,64 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     }
 
     // Write scaled A (strict lower triangular) into As and M (lower triangular) directly to MOut.
+    // Upper-triangular 16x16 blocks (jb > iBase + 15) are never read by Step 2-4 or gdnChunkScanMmaKernel
+    // (both skip kk >= (wm42+1)*16), cutting 37.5% of MOut DRAM writes; float2 halves store instruction count.
     const LongType m_base = ((static_cast<LongType>(b) * H + h) * nC + c)
                           * static_cast<LongType>(GDN_CHUNK * GDN_CHUNK);
-    #pragma unroll
-    for (int nt = 0; nt < 4; ++nt) {
-        const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
-        const int cols[4] = {jBase + nt * 8 + t * 2, jBase + nt * 8 + t * 2 + 1,
-                             jBase + nt * 8 + t * 2, jBase + nt * 8 + t * 2 + 1};
+    const bool mVec2 = ((reinterpret_cast<uintptr_t>(MOut) & 7u) == 0u);
+    if (jBase <= iBase + 15) {
+        const int r0 = iBase + g;
+        const int r1 = iBase + g + 8;
         #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-            const int row = rows[e];
-            const int col = cols[e];
-            float aOut = 0.0f;
-            float mOut = 0.0f;
-            if (col <= row && row < tt) {
-                const float decay = expf(lcg_s[row] - lcg_s[col]);
-                mOut = accM[nt][e] * decay;
-                if (col < row) {
-                    aOut = bet_s[row] * decay * accA[nt][e];
+        for (int nt = 0; nt < 4; ++nt) {
+            const int jb = jBase + nt * 8;
+            if (jb <= iBase + 15) {
+                const int c0 = jb + t * 2;
+                const int c1 = c0 + 1;
+                float a00 = 0.0f, m00 = 0.0f, a01 = 0.0f, m01 = 0.0f;
+                float a10 = 0.0f, m10 = 0.0f, a11 = 0.0f, m11 = 0.0f;
+                if (r0 < tt) {
+                    const float lcgR0 = lcg_s[r0];
+                    const float betR0 = bet_s[r0];
+                    if (c0 <= r0) {
+                        const float d0 = expf(lcgR0 - lcg_s[c0]);
+                        m00 = accM[nt][0] * d0;
+                        if (c0 < r0) a00 = betR0 * d0 * accA[nt][0];
+                    }
+                    if (c1 <= r0) {
+                        const float d1 = expf(lcgR0 - lcg_s[c1]);
+                        m01 = accM[nt][1] * d1;
+                        if (c1 < r0) a01 = betR0 * d1 * accA[nt][1];
+                    }
+                }
+                if (r1 < tt) {
+                    const float lcgR1 = lcg_s[r1];
+                    const float betR1 = bet_s[r1];
+                    if (c0 <= r1) {
+                        const float d0 = expf(lcgR1 - lcg_s[c0]);
+                        m10 = accM[nt][2] * d0;
+                        if (c0 < r1) a10 = betR1 * d0 * accA[nt][2];
+                    }
+                    if (c1 <= r1) {
+                        const float d1 = expf(lcgR1 - lcg_s[c1]);
+                        m11 = accM[nt][3] * d1;
+                        if (c1 < r1) a11 = betR1 * d1 * accA[nt][3];
+                    }
+                }
+                As[r0 * GDN_MMA_MAT_STRIDE + c0] = a00;
+                As[r0 * GDN_MMA_MAT_STRIDE + c1] = a01;
+                As[r1 * GDN_MMA_MAT_STRIDE + c0] = a10;
+                As[r1 * GDN_MMA_MAT_STRIDE + c1] = a11;
+                if (mVec2) {
+                    *reinterpret_cast<float2*>(MOut + m_base + static_cast<LongType>(r0) * GDN_CHUNK + c0) = make_float2(m00, m01);
+                    *reinterpret_cast<float2*>(MOut + m_base + static_cast<LongType>(r1) * GDN_CHUNK + c0) = make_float2(m10, m11);
+                } else {
+                    MOut[m_base + static_cast<LongType>(r0) * GDN_CHUNK + c0] = m00;
+                    MOut[m_base + static_cast<LongType>(r0) * GDN_CHUNK + c1] = m01;
+                    MOut[m_base + static_cast<LongType>(r1) * GDN_CHUNK + c0] = m10;
+                    MOut[m_base + static_cast<LongType>(r1) * GDN_CHUNK + c1] = m11;
                 }
             }
-            As[row * GDN_MMA_MAT_STRIDE + col] = aOut;
-            MOut[m_base + static_cast<LongType>(row) * GDN_CHUNK + col] = mOut;
         }
     }
     __syncthreads();
@@ -2838,24 +2874,29 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                 __syncthreads();
             }
 
-            // Launch async MIn[64x64] staging into tile_s so it overlaps with U0 global loads + U_s writes.
+            // Launch async lower-triangular MIn[64x64] staging into tile_s (skipping upper-triangular
+            // 16x16 blocks c4 >= (i & ~15) + 16 that B2a never reads — saves 37.5% of MIn DRAM traffic).
             const LongType m_base = ((static_cast<LongType>(b) * H + h) * nC + c)
                                   * static_cast<LongType>(GDN_CHUNK * GDN_CHUNK);
             if (mScanVec4) {
                 for (int p4 = tid; p4 < (GDN_CHUNK * GDN_CHUNK) / 4; p4 += 256) {
                     const int i  = p4 >> 4;
                     const int c4 = (p4 & 15) << 2;
-                    gdnCpAsyncCg16(tile_s + i * GDN_MMA_K64_STRIDE + c4,
-                                   MIn + m_base + static_cast<LongType>(i) * GDN_CHUNK + c4, 16);
+                    if (c4 < (i & ~15) + 16) {
+                        gdnCpAsyncCg16(tile_s + i * GDN_MMA_K64_STRIDE + c4,
+                                       MIn + m_base + static_cast<LongType>(i) * GDN_CHUNK + c4, 16);
+                    }
                 }
                 gdnCpAsyncCommit();
             } else {
                 for (int p4 = tid; p4 < (GDN_CHUNK * GDN_CHUNK) / 4; p4 += 256) {
                     const int i  = p4 >> 4;
                     const int c4 = (p4 & 15) << 2;
-                    const float4 vec = __ldg(reinterpret_cast<const float4*>(
-                        MIn + m_base + static_cast<LongType>(i) * GDN_CHUNK + c4));
-                    *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + c4) = vec;
+                    if (c4 < (i & ~15) + 16) {
+                        const float4 vec = __ldg(reinterpret_cast<const float4*>(
+                            MIn + m_base + static_cast<LongType>(i) * GDN_CHUNK + c4));
+                        *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + c4) = vec;
+                    }
                 }
             }
 

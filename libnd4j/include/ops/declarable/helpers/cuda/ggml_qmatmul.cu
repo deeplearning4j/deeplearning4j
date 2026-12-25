@@ -990,6 +990,30 @@ SD_DEVICE SD_INLINE uint32_t qmmLoadU32FromU16Aligned(const uint8_t* __restrict_
     }
 }
 
+// Quarter-pair Q6_K metadata decoder from an already-prefetched tail16 raw register
+// (lanes 0..8 hold uint16_t scales[16]+d[2]). Separating the load from the shuffles lets
+// the 4-block unrolled loop issue all 4 blocks' ql/qh/tail loads before any warp sync.
+template <typename AccT>
+SD_DEVICE SD_INLINE void qmmDecodeQ6KMetaQPairFromRaw(
+    unsigned int raw,
+    int halfIdx,
+    int qPair,
+    int is,
+    AccT& dsLo,
+    AccT& dsHi)
+{
+    const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
+    const AccT d = static_cast<AccT>(__half2float(__ushort_as_half(static_cast<unsigned short>(dBits))));
+    const int scWordIdx = halfIdx * 4 + qPair;
+    const unsigned int scLoPair = __shfl_sync(0xFFFFFFFFu, raw, scWordIdx);
+    const unsigned int scHiPair = __shfl_sync(0xFFFFFFFFu, raw, scWordIdx + 2);
+    const int shift = is * 8;
+    const int scLo = static_cast<int>(static_cast<int8_t>((scLoPair >> shift) & 0xFFu));
+    const int scHi = static_cast<int>(static_cast<int8_t>((scHiPair >> shift) & 0xFFu));
+    dsLo = d * static_cast<AccT>(scLo);
+    dsHi = d * static_cast<AccT>(scHi);
+}
+
 // Quarter-pair Q6_K metadata loader: lanes 0..8 load scales[16]+d[2] as uint16_t, then each lane
 // shuffles only d and the 2 scales for its (halfIdx, qPair) quarter pair (3 shuffles vs 5/9).
 template <typename AccT>
@@ -1004,16 +1028,7 @@ SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaQPair(
 {
     const uint16_t* tail16 = reinterpret_cast<const uint16_t*>(block + 192);
     const unsigned int raw = (laneId < 9) ? static_cast<unsigned int>(__ldg(tail16 + laneId)) : 0u;
-    const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
-    const AccT d = static_cast<AccT>(__half2float(__ushort_as_half(static_cast<unsigned short>(dBits))));
-    const int scWordIdx = halfIdx * 4 + qPair;
-    const unsigned int scLoPair = __shfl_sync(0xFFFFFFFFu, raw, scWordIdx);
-    const unsigned int scHiPair = __shfl_sync(0xFFFFFFFFu, raw, scWordIdx + 2);
-    const int shift = is * 8;
-    const int scLo = static_cast<int>(static_cast<int8_t>((scLoPair >> shift) & 0xFFu));
-    const int scHi = static_cast<int>(static_cast<int8_t>((scHiPair >> shift) & 0xFFu));
-    dsLo = d * static_cast<AccT>(scLo);
-    dsHi = d * static_cast<AccT>(scHi);
+    qmmDecodeQ6KMetaQPairFromRaw<AccT>(raw, halfIdx, qPair, is, dsLo, dsHi);
 }
 
 // Half-lane Q6_K metadata loader: lanes 0..8 load scales[16]+d[2] as uint16_t, then each lane
@@ -1040,7 +1055,7 @@ SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaHalf(
 }
 
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMulQ6KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -1113,52 +1128,78 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMul
             const bool rowAligned4 = ((reinterpret_cast<uintptr_t>(wRow) & 3u) == 0u);
             AccT acc0 = static_cast<AccT>(0);
             AccT acc1 = static_cast<AccT>(0);
+            AccT acc2 = static_cast<AccT>(0);
+            AccT acc3 = static_cast<AccT>(0);
             long long b = 0;
+            auto runQ6Quad = [&](auto evenAlignedTag, const uint8_t* blk0, long long kBase) {
+                constexpr bool EvenAligned4 = decltype(evenAlignedTag)::value;
+                const uint8_t* blk1 = blk0 + 210;
+                const uint8_t* blk2 = blk0 + 420;
+                const uint8_t* blk3 = blk0 + 630;
+                // Issue ALL 4 blocks' ql, qh, AND tail16 (scales+d) loads up front before ANY
+                // __shfl_sync so all 840 bytes are in flight in DRAM simultaneously (zero
+                // serialized DRAM latency barriers across the 4-block burst).
+                const uint32_t ql0 = qmmLoadU32FromU16Aligned<EvenAligned4>(blk0 + qlOff);
+                uint32_t qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<EvenAligned4>(blk0 + qhOff) : 0u;
+                const unsigned int raw0 = (laneId < 9)
+                    ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk0 + 192) + laneId)) : 0u;
+
+                const uint32_t ql1 = qmmLoadU32FromU16Aligned<!EvenAligned4>(blk1 + qlOff);
+                uint32_t qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<!EvenAligned4>(blk1 + qhOff) : 0u;
+                const unsigned int raw1 = (laneId < 9)
+                    ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk1 + 192) + laneId)) : 0u;
+
+                const uint32_t ql2 = qmmLoadU32FromU16Aligned<EvenAligned4>(blk2 + qlOff);
+                uint32_t qh2 = (qPair == 0) ? qmmLoadU32FromU16Aligned<EvenAligned4>(blk2 + qhOff) : 0u;
+                const unsigned int raw2 = (laneId < 9)
+                    ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk2 + 192) + laneId)) : 0u;
+
+                const uint32_t ql3 = qmmLoadU32FromU16Aligned<!EvenAligned4>(blk3 + qlOff);
+                uint32_t qh3 = (qPair == 0) ? qmmLoadU32FromU16Aligned<!EvenAligned4>(blk3 + qhOff) : 0u;
+                const unsigned int raw3 = (laneId < 9)
+                    ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk3 + 192) + laneId)) : 0u;
+
+                qh0 = __shfl_sync(0xFFFFFFFFu, qh0, qhSrcLane);
+                AccT dsLo0, dsHi0;
+                qmmDecodeQ6KMetaQPairFromRaw<AccT>(raw0, halfIdx, qPair, isQPair, dsLo0, dsHi0);
+                accumQ6Block(dsLo0, dsHi0, ql0, qh0, kBase, acc0);
+
+                qh1 = __shfl_sync(0xFFFFFFFFu, qh1, qhSrcLane);
+                AccT dsLo1, dsHi1;
+                qmmDecodeQ6KMetaQPairFromRaw<AccT>(raw1, halfIdx, qPair, isQPair, dsLo1, dsHi1);
+                accumQ6Block(dsLo1, dsHi1, ql1, qh1, kBase + 256, acc1);
+
+                qh2 = __shfl_sync(0xFFFFFFFFu, qh2, qhSrcLane);
+                AccT dsLo2, dsHi2;
+                qmmDecodeQ6KMetaQPairFromRaw<AccT>(raw2, halfIdx, qPair, isQPair, dsLo2, dsHi2);
+                accumQ6Block(dsLo2, dsHi2, ql2, qh2, kBase + 512, acc2);
+
+                qh3 = __shfl_sync(0xFFFFFFFFu, qh3, qhSrcLane);
+                AccT dsLo3, dsHi3;
+                qmmDecodeQ6KMetaQPairFromRaw<AccT>(raw3, halfIdx, qPair, isQPair, dsLo3, dsHi3);
+                accumQ6Block(dsLo3, dsHi3, ql3, qh3, kBase + 768, acc3);
+            };
             if (rowAligned4) {
-                for (; b + 1 < numBlocks; b += 2) {
-                    const uint8_t* blk0 = wRow + b * 210;
-                    const uint8_t* blk1 = blk0 + 210;
-                    const uint32_t ql0 = qmmLoadU32FromU16Aligned<true>(blk0 + qlOff);
-                    uint32_t qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<true>(blk0 + qhOff) : 0u;
-                    const uint32_t ql1 = qmmLoadU32FromU16Aligned<false>(blk1 + qlOff);
-                    uint32_t qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk1 + qhOff) : 0u;
-                    qh0 = __shfl_sync(0xFFFFFFFFu, qh0, qhSrcLane);
-                    qh1 = __shfl_sync(0xFFFFFFFFu, qh1, qhSrcLane);
-                    AccT dsLo0, dsHi0, dsLo1, dsHi1;
-                    qmmLoadQ6KBlockMetaQPair<AccT>(blk0, laneId, halfIdx, qPair, isQPair, dsLo0, dsHi0);
-                    qmmLoadQ6KBlockMetaQPair<AccT>(blk1, laneId, halfIdx, qPair, isQPair, dsLo1, dsHi1);
-                    const long long kBase = b * 256;
-                    accumQ6Block(dsLo0, dsHi0, ql0, qh0, kBase, acc0);
-                    accumQ6Block(dsLo1, dsHi1, ql1, qh1, kBase + 256, acc1);
+                for (; b + 3 < numBlocks; b += 4) {
+                    runQ6Quad(std::true_type{}, wRow + b * 210, b * 256);
                 }
             } else {
-                for (; b + 1 < numBlocks; b += 2) {
-                    const uint8_t* blk0 = wRow + b * 210;
-                    const uint8_t* blk1 = blk0 + 210;
-                    const uint32_t ql0 = qmmLoadU32FromU16Aligned<false>(blk0 + qlOff);
-                    uint32_t qh0 = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk0 + qhOff) : 0u;
-                    const uint32_t ql1 = qmmLoadU32FromU16Aligned<true>(blk1 + qlOff);
-                    uint32_t qh1 = (qPair == 0) ? qmmLoadU32FromU16Aligned<true>(blk1 + qhOff) : 0u;
-                    qh0 = __shfl_sync(0xFFFFFFFFu, qh0, qhSrcLane);
-                    qh1 = __shfl_sync(0xFFFFFFFFu, qh1, qhSrcLane);
-                    AccT dsLo0, dsHi0, dsLo1, dsHi1;
-                    qmmLoadQ6KBlockMetaQPair<AccT>(blk0, laneId, halfIdx, qPair, isQPair, dsLo0, dsHi0);
-                    qmmLoadQ6KBlockMetaQPair<AccT>(blk1, laneId, halfIdx, qPair, isQPair, dsLo1, dsHi1);
-                    const long long kBase = b * 256;
-                    accumQ6Block(dsLo0, dsHi0, ql0, qh0, kBase, acc0);
-                    accumQ6Block(dsLo1, dsHi1, ql1, qh1, kBase + 256, acc1);
+                for (; b + 3 < numBlocks; b += 4) {
+                    runQ6Quad(std::false_type{}, wRow + b * 210, b * 256);
                 }
             }
             for (; b < numBlocks; ++b) {
                 const uint8_t* blk = wRow + b * 210;
                 const uint32_t ql = qmmLoadU32FromU16Aligned<false>(blk + qlOff);
                 uint32_t qh = (qPair == 0) ? qmmLoadU32FromU16Aligned<false>(blk + qhOff) : 0u;
+                const unsigned int raw = (laneId < 9)
+                    ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk + 192) + laneId)) : 0u;
                 qh = __shfl_sync(0xFFFFFFFFu, qh, qhSrcLane);
                 AccT dsLo, dsHi;
-                qmmLoadQ6KBlockMetaQPair<AccT>(blk, laneId, halfIdx, qPair, isQPair, dsLo, dsHi);
+                qmmDecodeQ6KMetaQPairFromRaw<AccT>(raw, halfIdx, qPair, isQPair, dsLo, dsHi);
                 accumQ6Block(dsLo, dsHi, ql, qh, b * 256, acc0);
             }
-            const AccT sum = sd::device::warpReduceSum<AccT>(acc0 + acc1);
+            const AccT sum = sd::device::warpReduceSum<AccT>((acc0 + acc1) + (acc2 + acc3));
             if (laneId == 0) {
                 out[n] = static_cast<OutT>(sum);
             }
@@ -2988,14 +3029,13 @@ static int qmatmulDeviceSmCount(int device) {
 
 // ─── Blackwell sm_100+ 1-pass MXFP8 (E4M3FN + VEC32_UE8M0) prefill kernels ────
 // Q4_K sub-blocks are 32 elements and Q6_K quarters are 32 elements — an exact 1:1
-// match to Blackwell MXFP8 VEC32_UE8M0. Each kernel runs in ONE pass with zero
-// shared memory and zero __syncthreads(), writing directly into cuBLASLt's 128x4
-// swizzled UE8M0 scale layout so ltMatmulMxfp8 outputs HALF/BFLOAT16/FLOAT32 directly
-// without any post-GEMM scaling epilogue or FP32 strip buffer.
-static SD_DEVICE SD_INLINE LongType ggmlMxfp8Swizzle128x4Offset(LongType row, LongType sfCol, LongType paddedKBlocks) {
-    const LongType kTiles = paddedKBlocks >> 2;
-    const LongType tileIdx = (row >> 7) * kTiles + (sfCol >> 2);
-    return (tileIdx << 9) + ((row & 31) << 4) + (((row & 127) >> 5) << 2) + (sfCol & 3);
+// match to Blackwell MXFP8 VEC32_UE8M0. Each CTA processes a 128-row scale tile,
+// buffers the swizzled UE8M0 quads in 512B/1KB shared memory, and flushes the
+// entire 128x4 tile(s) with 100% coalesced 16-byte uint4 stores (eliminating the
+// 8x L2 write-sector amplification of 512B-strided 4B scale scatters and absorbing
+// paddedN/paddedM scale padding in-place).
+static SD_DEVICE SD_INLINE int ggmlMxfp8SwizzleWordIdx(int r) {
+    return ((r & 31) << 2) | (r >> 5);
 }
 
 static SD_DEVICE SD_INLINE void ggmlComputeUe8m0Scale(float bMax, uint8_t& ue8m0Out, float& invScaleOut) {
@@ -3024,15 +3064,14 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
     LongType numBlocks,
     LongType paddedKBlocks) {
     (void)K;
+    __shared__ alignas(16) uint32_t sScale[256];  // 2 contiguous 128x4 tiles = 1024 B
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int warpsPerBlock = static_cast<int>(blockDim.x) >> 5;
-    const uint32_t globalWarp = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(warpsPerBlock) +
-                                static_cast<uint32_t>(warp);
-    const uint32_t totalWarps = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(warpsPerBlock);
-    const uint32_t totalBlocks = static_cast<uint32_t>(N * numBlocks);
+    const uint32_t numRowTiles = static_cast<uint32_t>(paddedN >> 7);
     const uint32_t numBlocks32 = static_cast<uint32_t>(numBlocks);
+    const uint32_t totalTiles = numRowTiles * numBlocks32;
+    const LongType kTiles = paddedKBlocks >> 2;
     const int pairIdx = lane >> 3;  // 0..3
     const int sub     = lane & 7;   // 0..7
     const int s0      = pairIdx * 2;
@@ -3040,9 +3079,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
     const int qsOff   = 16 + pairIdx * 32 + sub * 4;
     const bool aligned16 = ((reinterpret_cast<uintptr_t>(wBytes) & 15u) == 0u);
 
-    auto emitQ4Block = [&](uint32_t blkIdx, float ds0, float dm0, float ds1, float dm1, uint32_t q4) {
-        const uint32_t n = blkIdx / numBlocks32;
-        const uint32_t b = blkIdx - n * numBlocks32;
+    auto emitQ4Block = [&](LongType blkIdx, int r, float ds0, float dm0, float ds1, float dm1, uint32_t q4) {
         const float bMax0 = fmaxf(fabsf(dm0), fabsf(ds0 * 15.0f - dm0));
         const float bMax1 = fmaxf(fabsf(dm1), fabsf(ds1 * 15.0f - dm1));
         uint8_t ue0, ue1;
@@ -3054,9 +3091,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
         const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pairPacked, 8);
         if (lane == 0 || lane == 16) {
             const uint32_t quadUe = pairPacked | (hiPair << 16);
-            const LongType sfCol = (static_cast<LongType>(b) << 3) + (lane == 0 ? 0 : 4);
-            *reinterpret_cast<uint32_t*>(
-                wScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(static_cast<LongType>(n), sfCol, paddedKBlocks)) = quadUe;
+            const int swiz = ggmlMxfp8SwizzleWordIdx(r);
+            sScale[(lane == 0 ? 0 : 128) + swiz] = quadUe;
         }
 
         ds0 *= inv0;
@@ -3064,7 +3100,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
         ds1 *= inv1;
         dm1 *= inv1;
 
-        uint8_t* dstBlk = wFp8Out + (static_cast<LongType>(blkIdx) << 8);
+        uint8_t* dstBlk = wFp8Out + (blkIdx << 8);
         const uint16_t lo01 = ggmlFloat2ToE4m3x2(
             ds0 * static_cast<float>(q4 & 0x0Fu) - dm0,
             ds0 * static_cast<float>((q4 >> 8) & 0x0Fu) - dm0);
@@ -3084,56 +3120,57 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
             static_cast<uint32_t>(hi01) | (static_cast<uint32_t>(hi23) << 16);
     };
 
-    if (aligned16) {
-        const uint32_t totalPairs = totalBlocks >> 1;
-        for (uint32_t p = globalWarp; p < totalPairs; p += totalWarps) {
-            const uint32_t blkIdx0 = p << 1;
-            const uint8_t* blk0 = wBytes + static_cast<LongType>(blkIdx0) * 144;
-            const uint8_t* blk1 = blk0 + 144;
-            const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
-            const uint32_t q4_0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
-            const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
-            const uint32_t q4_1 = __ldg(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
+    for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
+        const uint32_t rowTile = tile / numBlocks32;
+        const uint32_t b = tile - rowTile * numBlocks32;
+        const LongType rowBase = static_cast<LongType>(rowTile) << 7;
+        const bool fullTile = (rowBase + 128 <= N);
 
-            float ds0, dm0, ds1, dm1;
-            qmmDecodeQ4KHeaderUint4<float>(hdr0, pairIdx, s0, ds0, dm0, ds1, dm1);
-            emitQ4Block(blkIdx0, ds0, dm0, ds1, dm1, q4_0);
-            qmmDecodeQ4KHeaderUint4<float>(hdr1, pairIdx, s0, ds0, dm0, ds1, dm1);
-            emitQ4Block(blkIdx0 + 1u, ds0, dm0, ds1, dm1, q4_1);
-        }
-        if ((totalBlocks & 1u) != 0u && globalWarp == 0u) {
-            const uint32_t lastIdx = totalBlocks - 1u;
-            const uint8_t* blk = wBytes + static_cast<LongType>(lastIdx) * 144;
-            const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
-            const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + qsOff));
-            float ds0, dm0, ds1, dm1;
-            qmmDecodeQ4KHeaderUint4<float>(hdr, pairIdx, s0, ds0, dm0, ds1, dm1);
-            emitQ4Block(lastIdx, ds0, dm0, ds1, dm1, q4);
-        }
-    } else {
-        for (uint32_t blkIdx = globalWarp; blkIdx < totalBlocks; blkIdx += totalWarps) {
-            const uint8_t* blk = wBytes + static_cast<LongType>(blkIdx) * 144;
-            float ds0, dm0, ds1, dm1;
-            uint32_t q4;
-            qmmLoadQ4KHeaderAndQs<float>(blk, false, pairIdx, s0, s1, qsOff, ds0, dm0, ds1, dm1, q4);
-            emitQ4Block(blkIdx, ds0, dm0, ds1, dm1, q4);
-        }
-    }
+        if (fullTile && aligned16) {
+#pragma unroll 1
+            for (int step = 0; step < 8; ++step) {
+                const int r0 = warp + (step << 4);
+                const int r1 = r0 + 8;
+                const LongType blkIdx0 = (rowBase + r0) * numBlocks + static_cast<LongType>(b);
+                const LongType blkIdx1 = blkIdx0 + (numBlocks << 3);
+                const uint8_t* blk0 = wBytes + blkIdx0 * 144;
+                const uint8_t* blk1 = wBytes + blkIdx1 * 144;
+                const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+                const uint32_t q4_0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
+                const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
+                const uint32_t q4_1 = __ldg(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
 
-    if (paddedN > N) {
-        const uint32_t kTiles = static_cast<uint32_t>(paddedKBlocks >> 2);
-        const uint32_t totalPadQuads = static_cast<uint32_t>(paddedN - N) * kTiles;
-        const uint32_t gTid = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) +
-                              static_cast<uint32_t>(tid);
-        const uint32_t gStep = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(blockDim.x);
-        for (uint32_t q = gTid; q < totalPadQuads; q += gStep) {
-            const uint32_t r = q / kTiles;
-            const uint32_t kt = q - r * kTiles;
-            *reinterpret_cast<uint32_t*>(
-                wScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(N + static_cast<LongType>(r),
-                                                                 static_cast<LongType>(kt) << 2,
-                                                                 paddedKBlocks)) = 0x7F7F7F7Fu;
+                float ds0, dm0, ds1, dm1;
+                qmmDecodeQ4KHeaderUint4<float>(hdr0, pairIdx, s0, ds0, dm0, ds1, dm1);
+                emitQ4Block(blkIdx0, r0, ds0, dm0, ds1, dm1, q4_0);
+                qmmDecodeQ4KHeaderUint4<float>(hdr1, pairIdx, s0, ds0, dm0, ds1, dm1);
+                emitQ4Block(blkIdx1, r1, ds0, dm0, ds1, dm1, q4_1);
+            }
+        } else {
+            for (int step = 0; step < 16; ++step) {
+                const int r = warp + (step << 3);
+                const LongType row = rowBase + r;
+                if (row < N) {
+                    const LongType blkIdx = row * numBlocks + static_cast<LongType>(b);
+                    const uint8_t* blk = wBytes + blkIdx * 144;
+                    float ds0, dm0, ds1, dm1;
+                    uint32_t q4;
+                    qmmLoadQ4KHeaderAndQs<float>(blk, aligned16, pairIdx, s0, s1, qsOff, ds0, dm0, ds1, dm1, q4);
+                    emitQ4Block(blkIdx, r, ds0, dm0, ds1, dm1, q4);
+                } else if (lane == 0 || lane == 16) {
+                    const int swiz = ggmlMxfp8SwizzleWordIdx(r);
+                    sScale[(lane == 0 ? 0 : 128) + swiz] = 0x7F7F7F7Fu;
+                }
+            }
         }
+
+        __syncthreads();
+        if (tid < 64) {
+            const LongType tileIdx0 = static_cast<LongType>(rowTile) * kTiles + (static_cast<LongType>(b) << 1);
+            reinterpret_cast<uint4*>(wScaleSwizzledOut + (tileIdx0 << 9))[tid] =
+                reinterpret_cast<const uint4*>(sScale)[tid];
+        }
+        __syncthreads();
     }
 }
 
@@ -3147,15 +3184,14 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
     LongType numBlocks,
     LongType paddedKBlocks) {
     (void)K;
+    __shared__ alignas(16) uint32_t sScale[256];  // 2 contiguous 128x4 tiles = 1024 B
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int warpsPerBlock = static_cast<int>(blockDim.x) >> 5;
-    const uint32_t globalWarp = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(warpsPerBlock) +
-                                static_cast<uint32_t>(warp);
-    const uint32_t totalWarps = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(warpsPerBlock);
-    const uint32_t totalBlocks = static_cast<uint32_t>(N * numBlocks);
+    const uint32_t numRowTiles = static_cast<uint32_t>(paddedN >> 7);
     const uint32_t numBlocks32 = static_cast<uint32_t>(numBlocks);
+    const uint32_t totalTiles = numRowTiles * numBlocks32;
+    const LongType kTiles = paddedKBlocks >> 2;
     const int halfIdx = lane >> 4;
     const int isHalf  = (lane >> 3) & 1;
     const int l0      = (lane & 15) * 2;
@@ -3167,9 +3203,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
     const bool aligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0u) &&
                           ((reinterpret_cast<uintptr_t>(wFp8Out) & 1u) == 0u);
 
-    auto emitQ6BlockAligned = [&](uint32_t blkIdx, unsigned int raw, uint16_t ql0p, uint16_t ql1p, uint16_t qhp) {
-        const uint32_t n = blkIdx / numBlocks32;
-        const uint32_t b = blkIdx - n * numBlocks32;
+    auto emitQ6BlockAligned = [&](LongType blkIdx, int r, unsigned int raw, uint16_t ql0p, uint16_t ql1p, uint16_t qhp) {
         const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
         const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(dBits)));
         const float absD32 = fabsf(d) * 32.0f;
@@ -3196,13 +3230,11 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
         quarterScale(p3, sc3, ue3, inv3);
 
         if (l0 == 0) {
-            const LongType sfBase = (static_cast<LongType>(b) << 3) + halfIdx * 4;
             const uint32_t quadUe = static_cast<uint32_t>(ue0) |
                                     (static_cast<uint32_t>(ue1) << 8) |
                                     (static_cast<uint32_t>(ue2) << 16) |
                                     (static_cast<uint32_t>(ue3) << 24);
-            *reinterpret_cast<uint32_t*>(
-                wScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(static_cast<LongType>(n), sfBase, paddedKBlocks)) = quadUe;
+            sScale[(halfIdx << 7) + ggmlMxfp8SwizzleWordIdx(r)] = quadUe;
         }
 
         const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
@@ -3227,134 +3259,140 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
             ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
             ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
 
-        uint16_t* hDst16 = reinterpret_cast<uint16_t*>(wFp8Out + (static_cast<LongType>(blkIdx) << 8) + halfIdx * 128 + l0);
+        uint16_t* hDst16 = reinterpret_cast<uint16_t*>(wFp8Out + (blkIdx << 8) + halfIdx * 128 + l0);
         hDst16[0] = o0; hDst16[16] = o1; hDst16[32] = o2; hDst16[48] = o3;
     };
 
-    if (aligned2) {
-        const uint32_t totalPairs = totalBlocks >> 1;
-        for (uint32_t p = globalWarp; p < totalPairs; p += totalWarps) {
-            const uint32_t blkIdx0 = p << 1;
-            const uint8_t* blk0 = wBytes + static_cast<LongType>(blkIdx0) * 210;
-            const uint8_t* blk1 = blk0 + 210;
-            const unsigned int raw0 = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk0 + 192) + lane)) : 0u;
-            const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
-            const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
-            const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
-            const unsigned int raw1 = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk1 + 192) + lane)) : 0u;
-            const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
-            const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
-            const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
+    for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
+        const uint32_t rowTile = tile / numBlocks32;
+        const uint32_t b = tile - rowTile * numBlocks32;
+        const LongType rowBase = static_cast<LongType>(rowTile) << 7;
+        const bool fullTile = (rowBase + 128 <= N);
 
-            emitQ6BlockAligned(blkIdx0, raw0, ql0_0, ql1_0, qh_0);
-            emitQ6BlockAligned(blkIdx0 + 1u, raw1, ql0_1, ql1_1, qh_1);
-        }
-        if ((totalBlocks & 1u) != 0u && globalWarp == 0u) {
-            const uint32_t lastIdx = totalBlocks - 1u;
-            const uint8_t* blk = wBytes + static_cast<LongType>(lastIdx) * 210;
-            const unsigned int raw = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk + 192) + lane)) : 0u;
-            const uint16_t ql0 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
-            const uint16_t ql1 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
-            const uint16_t qh  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
-            emitQ6BlockAligned(lastIdx, raw, ql0, ql1, qh);
-        }
-    } else {
-        for (uint32_t blkIdx = globalWarp; blkIdx < totalBlocks; blkIdx += totalWarps) {
-            const uint32_t n = blkIdx / numBlocks32;
-            const uint32_t b = blkIdx - n * numBlocks32;
-            const uint8_t* blk = wBytes + static_cast<LongType>(blkIdx) * 210;
-            unsigned int raw = 0u;
-            if (lane < 9) {
-                raw = static_cast<unsigned int>(blk[192 + lane * 2]) |
-                      (static_cast<unsigned int>(blk[192 + lane * 2 + 1]) << 8);
+        if (fullTile && aligned2) {
+#pragma unroll 1
+            for (int step = 0; step < 8; ++step) {
+                const int r0 = warp + (step << 4);
+                const int r1 = r0 + 8;
+                const LongType blkIdx0 = (rowBase + r0) * numBlocks + static_cast<LongType>(b);
+                const LongType blkIdx1 = blkIdx0 + (numBlocks << 3);
+                const uint8_t* blk0 = wBytes + blkIdx0 * 210;
+                const uint8_t* blk1 = wBytes + blkIdx1 * 210;
+                const unsigned int raw0 = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk0 + 192) + lane)) : 0u;
+                const uint16_t ql0_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql0Off));
+                const uint16_t ql1_0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + ql1Off));
+                const uint16_t qh_0  = __ldg(reinterpret_cast<const uint16_t*>(blk0 + qhOff));
+                const unsigned int raw1 = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk1 + 192) + lane)) : 0u;
+                const uint16_t ql0_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql0Off));
+                const uint16_t ql1_1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + ql1Off));
+                const uint16_t qh_1  = __ldg(reinterpret_cast<const uint16_t*>(blk1 + qhOff));
+
+                emitQ6BlockAligned(blkIdx0, r0, raw0, ql0_0, ql1_0, qh_0);
+                emitQ6BlockAligned(blkIdx1, r1, raw1, ql0_1, ql1_1, qh_1);
             }
-            const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
-            const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(dBits)));
-            const float absD32 = fabsf(d) * 32.0f;
+        } else {
+            for (int step = 0; step < 16; ++step) {
+                const int r = warp + (step << 3);
+                const LongType row = rowBase + r;
+                if (row < N) {
+                    const LongType blkIdx = row * numBlocks + static_cast<LongType>(b);
+                    const uint8_t* blk = wBytes + blkIdx * 210;
+                    if (aligned2) {
+                        const unsigned int raw = (lane < 9) ? static_cast<unsigned int>(__ldg(reinterpret_cast<const uint16_t*>(blk + 192) + lane)) : 0u;
+                        const uint16_t ql0 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql0Off));
+                        const uint16_t ql1 = __ldg(reinterpret_cast<const uint16_t*>(blk + ql1Off));
+                        const uint16_t qh  = __ldg(reinterpret_cast<const uint16_t*>(blk + qhOff));
+                        emitQ6BlockAligned(blkIdx, r, raw, ql0, ql1, qh);
+                    } else {
+                        unsigned int raw = 0u;
+                        if (lane < 9) {
+                            raw = static_cast<unsigned int>(blk[192 + lane * 2]) |
+                                  (static_cast<unsigned int>(blk[192 + lane * 2 + 1]) << 8);
+                        }
+                        const unsigned int dBits = __shfl_sync(0xFFFFFFFFu, raw, 8);
+                        const float d = __half2float(__ushort_as_half(static_cast<unsigned short>(dBits)));
+                        const float absD32 = fabsf(d) * 32.0f;
 
-            const unsigned int p0 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 0);
-            const unsigned int p1 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 1);
-            const unsigned int p2 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 2);
-            const unsigned int p3 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 3);
+                        const unsigned int p0 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 0);
+                        const unsigned int p1 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 1);
+                        const unsigned int p2 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 2);
+                        const unsigned int p3 = __shfl_sync(0xFFFFFFFFu, raw, scBase + 3);
 
-            auto quarterScale = [&](unsigned int pair, int& scOut, uint8_t& ueOut, float& invOut) {
-                const int sLo = static_cast<int>(static_cast<int8_t>(pair & 0xFFu));
-                const int sHi = static_cast<int>(static_cast<int8_t>((pair >> 8) & 0xFFu));
-                scOut = static_cast<int>(static_cast<int8_t>((pair >> shift) & 0xFFu));
-                const float maxSc = fmaxf(fabsf(static_cast<float>(sLo)), fabsf(static_cast<float>(sHi)));
-                ggmlComputeUe8m0Scale(absD32 * maxSc, ueOut, invOut);
-            };
+                        auto quarterScale = [&](unsigned int pair, int& scOut, uint8_t& ueOut, float& invOut) {
+                            const int sLo = static_cast<int>(static_cast<int8_t>(pair & 0xFFu));
+                            const int sHi = static_cast<int>(static_cast<int8_t>((pair >> 8) & 0xFFu));
+                            scOut = static_cast<int>(static_cast<int8_t>((pair >> shift) & 0xFFu));
+                            const float maxSc = fmaxf(fabsf(static_cast<float>(sLo)), fabsf(static_cast<float>(sHi)));
+                            ggmlComputeUe8m0Scale(absD32 * maxSc, ueOut, invOut);
+                        };
 
-            int sc0, sc1, sc2, sc3;
-            uint8_t ue0, ue1, ue2, ue3;
-            float inv0, inv1, inv2, inv3;
-            quarterScale(p0, sc0, ue0, inv0);
-            quarterScale(p1, sc1, ue1, inv1);
-            quarterScale(p2, sc2, ue2, inv2);
-            quarterScale(p3, sc3, ue3, inv3);
+                        int sc0, sc1, sc2, sc3;
+                        uint8_t ue0, ue1, ue2, ue3;
+                        float inv0, inv1, inv2, inv3;
+                        quarterScale(p0, sc0, ue0, inv0);
+                        quarterScale(p1, sc1, ue1, inv1);
+                        quarterScale(p2, sc2, ue2, inv2);
+                        quarterScale(p3, sc3, ue3, inv3);
 
-            if (l0 == 0) {
-                const LongType sfBase = (static_cast<LongType>(b) << 3) + halfIdx * 4;
-                const uint32_t quadUe = static_cast<uint32_t>(ue0) |
-                                        (static_cast<uint32_t>(ue1) << 8) |
-                                        (static_cast<uint32_t>(ue2) << 16) |
-                                        (static_cast<uint32_t>(ue3) << 24);
-                *reinterpret_cast<uint32_t*>(
-                    wScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(static_cast<LongType>(n), sfBase, paddedKBlocks)) = quadUe;
+                        if (l0 == 0) {
+                            const uint32_t quadUe = static_cast<uint32_t>(ue0) |
+                                                    (static_cast<uint32_t>(ue1) << 8) |
+                                                    (static_cast<uint32_t>(ue2) << 16) |
+                                                    (static_cast<uint32_t>(ue3) << 24);
+                            sScale[(halfIdx << 7) + ggmlMxfp8SwizzleWordIdx(r)] = quadUe;
+                        }
+
+                        const uint16_t ql0p = static_cast<uint16_t>(blk[ql0Off]) | (static_cast<uint16_t>(blk[ql0Off + 1]) << 8);
+                        const uint16_t ql1p = static_cast<uint16_t>(blk[ql1Off]) | (static_cast<uint16_t>(blk[ql1Off + 1]) << 8);
+                        const uint16_t qhp  = static_cast<uint16_t>(blk[qhOff])  | (static_cast<uint16_t>(blk[qhOff + 1]) << 8);
+                        const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
+                        const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
+                        const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
+
+                        const float ds0 = d * static_cast<float>(sc0) * inv0;
+                        const float ds1 = d * static_cast<float>(sc1) * inv1;
+                        const float ds2 = d * static_cast<float>(sc2) * inv2;
+                        const float ds3 = d * static_cast<float>(sc3) * inv3;
+
+                        const uint16_t o0 = ggmlFloat2ToE4m3x2(
+                            ds0 * static_cast<float>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32),
+                            ds0 * static_cast<float>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32));
+                        const uint16_t o1 = ggmlFloat2ToE4m3x2(
+                            ds1 * static_cast<float>((static_cast<int>(ql1a & 0xFu) | (static_cast<int>((qha >> 2) & 3u) << 4)) - 32),
+                            ds1 * static_cast<float>((static_cast<int>(ql1b & 0xFu) | (static_cast<int>((qhb >> 2) & 3u) << 4)) - 32));
+                        const uint16_t o2 = ggmlFloat2ToE4m3x2(
+                            ds2 * static_cast<float>((static_cast<int>(ql0a >> 4) | (static_cast<int>((qha >> 4) & 3u) << 4)) - 32),
+                            ds2 * static_cast<float>((static_cast<int>(ql0b >> 4) | (static_cast<int>((qhb >> 4) & 3u) << 4)) - 32));
+                        const uint16_t o3 = ggmlFloat2ToE4m3x2(
+                            ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
+                            ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
+
+                        uint8_t* hDst = wFp8Out + (blkIdx << 8) + halfIdx * 128 + l0;
+                        hDst[0]  = static_cast<uint8_t>(o0 & 0xFFu); hDst[1]  = static_cast<uint8_t>(o0 >> 8);
+                        hDst[32] = static_cast<uint8_t>(o1 & 0xFFu); hDst[33] = static_cast<uint8_t>(o1 >> 8);
+                        hDst[64] = static_cast<uint8_t>(o2 & 0xFFu); hDst[65] = static_cast<uint8_t>(o2 >> 8);
+                        hDst[96] = static_cast<uint8_t>(o3 & 0xFFu); hDst[97] = static_cast<uint8_t>(o3 >> 8);
+                    }
+                } else if (l0 == 0) {
+                    sScale[(halfIdx << 7) + ggmlMxfp8SwizzleWordIdx(r)] = 0x7F7F7F7Fu;
+                }
             }
-
-            const uint16_t ql0p = static_cast<uint16_t>(blk[ql0Off]) | (static_cast<uint16_t>(blk[ql0Off + 1]) << 8);
-            const uint16_t ql1p = static_cast<uint16_t>(blk[ql1Off]) | (static_cast<uint16_t>(blk[ql1Off + 1]) << 8);
-            const uint16_t qhp  = static_cast<uint16_t>(blk[qhOff])  | (static_cast<uint16_t>(blk[qhOff + 1]) << 8);
-            const uint32_t ql0a = ql0p & 0xFFu, ql0b = ql0p >> 8;
-            const uint32_t ql1a = ql1p & 0xFFu, ql1b = ql1p >> 8;
-            const uint32_t qha  = qhp  & 0xFFu, qhb  = qhp  >> 8;
-
-            const float ds0 = d * static_cast<float>(sc0) * inv0;
-            const float ds1 = d * static_cast<float>(sc1) * inv1;
-            const float ds2 = d * static_cast<float>(sc2) * inv2;
-            const float ds3 = d * static_cast<float>(sc3) * inv3;
-
-            const uint16_t o0 = ggmlFloat2ToE4m3x2(
-                ds0 * static_cast<float>((static_cast<int>(ql0a & 0xFu) | (static_cast<int>(qha & 3u) << 4)) - 32),
-                ds0 * static_cast<float>((static_cast<int>(ql0b & 0xFu) | (static_cast<int>(qhb & 3u) << 4)) - 32));
-            const uint16_t o1 = ggmlFloat2ToE4m3x2(
-                ds1 * static_cast<float>((static_cast<int>(ql1a & 0xFu) | (static_cast<int>((qha >> 2) & 3u) << 4)) - 32),
-                ds1 * static_cast<float>((static_cast<int>(ql1b & 0xFu) | (static_cast<int>((qhb >> 2) & 3u) << 4)) - 32));
-            const uint16_t o2 = ggmlFloat2ToE4m3x2(
-                ds2 * static_cast<float>((static_cast<int>(ql0a >> 4) | (static_cast<int>((qha >> 4) & 3u) << 4)) - 32),
-                ds2 * static_cast<float>((static_cast<int>(ql0b >> 4) | (static_cast<int>((qhb >> 4) & 3u) << 4)) - 32));
-            const uint16_t o3 = ggmlFloat2ToE4m3x2(
-                ds3 * static_cast<float>((static_cast<int>(ql1a >> 4) | (static_cast<int>((qha >> 6) & 3u) << 4)) - 32),
-                ds3 * static_cast<float>((static_cast<int>(ql1b >> 4) | (static_cast<int>((qhb >> 6) & 3u) << 4)) - 32));
-
-            uint8_t* hDst = wFp8Out + (static_cast<LongType>(blkIdx) << 8) + halfIdx * 128 + l0;
-            hDst[0]  = static_cast<uint8_t>(o0 & 0xFFu); hDst[1]  = static_cast<uint8_t>(o0 >> 8);
-            hDst[32] = static_cast<uint8_t>(o1 & 0xFFu); hDst[33] = static_cast<uint8_t>(o1 >> 8);
-            hDst[64] = static_cast<uint8_t>(o2 & 0xFFu); hDst[65] = static_cast<uint8_t>(o2 >> 8);
-            hDst[96] = static_cast<uint8_t>(o3 & 0xFFu); hDst[97] = static_cast<uint8_t>(o3 >> 8);
         }
-    }
 
-    if (paddedN > N) {
-        const uint32_t kTiles = static_cast<uint32_t>(paddedKBlocks >> 2);
-        const uint32_t totalPadQuads = static_cast<uint32_t>(paddedN - N) * kTiles;
-        const uint32_t gTid = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) +
-                              static_cast<uint32_t>(tid);
-        const uint32_t gStep = static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(blockDim.x);
-        for (uint32_t q = gTid; q < totalPadQuads; q += gStep) {
-            const uint32_t r = q / kTiles;
-            const uint32_t kt = q - r * kTiles;
-            *reinterpret_cast<uint32_t*>(
-                wScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(N + static_cast<LongType>(r),
-                                                                 static_cast<LongType>(kt) << 2,
-                                                                 paddedKBlocks)) = 0x7F7F7F7Fu;
+        __syncthreads();
+        if (tid < 64) {
+            const LongType tileIdx0 = static_cast<LongType>(rowTile) * kTiles + (static_cast<LongType>(b) << 1);
+            reinterpret_cast<uint4*>(wScaleSwizzledOut + (tileIdx0 << 9))[tid] =
+                reinterpret_cast<const uint4*>(sScale)[tid];
         }
+        __syncthreads();
     }
 }
 
-// 1-pass MXFP8 activation quantizer: 4 threads per 32-element block (each thread loads 1 uint4 = 8
-// FP16/BF16 elements), butterfly max-reduces in 2 warp shuffles, writes swizzled UE8M0 scale + uint2 FP8.
+// 1-pass MXFP8 activation quantizer: each 256-thread CTA owns a 128-row x 4-kBlock (128-element)
+// scale tile. Each half-warp (16 threads) quantizes 1 row x 128 elements with 100% coalesced
+// uint4 loads and uint2 stores, buffers the 128 swizzled UE8M0 quads in 512 B SMEM, and flushes
+// the entire 512 B scale tile via 32 coalesced uint4 stores (zero 512B-strided 4B scale scatter).
 template <typename ActT>
 SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
     const ActT* __restrict__ act,
@@ -3366,70 +3404,92 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
     LongType kBlocks,
     LongType paddedKBlocks) {
     static_assert(sizeof(ActT) == 2, "MXFP8 activation quantizer requires HALF/BFLOAT16");
-    const uint32_t totalGroups = static_cast<uint32_t>(paddedM * paddedKBlocks);
-    const uint32_t groupStride = (static_cast<uint32_t>(gridDim.x) * static_cast<uint32_t>(blockDim.x)) >> 2;
-    const uint32_t globalTid = static_cast<uint32_t>(blockIdx.x) * static_cast<uint32_t>(blockDim.x) +
-                               static_cast<uint32_t>(threadIdx.x);
-    const uint32_t padKBlks32 = static_cast<uint32_t>(paddedKBlocks);
-    const int subLane = static_cast<int>(threadIdx.x) & 3;
-    const bool quadLeader = (static_cast<int>(threadIdx.x) & 15) == 0;
+    __shared__ alignas(16) uint32_t sScale[128];  // 1 128x4 tile = 512 B
+    const int tid = static_cast<int>(threadIdx.x);
+    const int halfWarp = tid >> 4;    // 0..15 (16 rows per step)
+    const int lane16   = tid & 15;    // 0..15 (4 kBlocks x 4 subLanes)
+    const int kInTile  = lane16 >> 2; // 0..3
+    const bool quadLeader = (lane16 == 0);
+    const uint32_t numRowTiles = static_cast<uint32_t>(paddedM >> 7);
+    const uint32_t kTiles32 = static_cast<uint32_t>(paddedKBlocks >> 2);
+    const uint32_t totalTiles = numRowTiles * kTiles32;
+    const LongType kTiles = paddedKBlocks >> 2;
 
     auto absFinite = [](float v) -> float {
         const float a = fabsf(v);
         return (__float_as_uint(a) < 0x7F800000u) ? a : 0.0f;
     };
 
-    for (uint32_t g = globalTid >> 2; g < totalGroups; g += groupStride) {
-        const LongType m = static_cast<LongType>(g / padKBlks32);
-        const LongType kBlk = static_cast<LongType>(g % padKBlks32);
-        uint8_t ue8m0 = 127u;
-        if (m < M && kBlk < kBlocks) {
-            const LongType elemOff = m * K + (kBlk << 5) + (subLane << 3);
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
-            float f0, f1, f2, f3, f4, f5, f6, f7;
-            if constexpr (std::is_same<ActT, float16>::value) {
-                const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
-                const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
-                const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
-                const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
-                f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
-                f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
-            } else {
-                f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
-                f1 = __uint_as_float(raw.x & 0xFFFF0000u);
-                f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
-                f3 = __uint_as_float(raw.y & 0xFFFF0000u);
-                f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
-                f5 = __uint_as_float(raw.z & 0xFFFF0000u);
-                f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
-                f7 = __uint_as_float(raw.w & 0xFFFF0000u);
-            }
-            float localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
-            localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+    for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
+        const uint32_t rowTile = tile / kTiles32;
+        const uint32_t kTile = tile - rowTile * kTiles32;
+        const LongType rowBase = static_cast<LongType>(rowTile) << 7;
+        const LongType kBlk = (static_cast<LongType>(kTile) << 2) + static_cast<LongType>(kInTile);
+        const LongType kColOff = (static_cast<LongType>(kTile) << 7) + (static_cast<LongType>(lane16) << 3);
+        const bool validK = (kBlk < kBlocks);
 
+        for (int step = 0; step < 8; ++step) {
+            const int r = (step << 4) + halfWarp;
+            const LongType m = rowBase + r;
+            const bool valid = (m < M) && validK;
+            float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+            float f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f;
+            float localMax = 0.0f;
+            LongType elemOff = 0;
+            if (valid) {
+                elemOff = m * K + kColOff;
+                const uint4 raw = __ldg(reinterpret_cast<const uint4*>(act + elemOff));
+                if constexpr (std::is_same<ActT, float16>::value) {
+                    const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                    const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                    const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                    const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                    f0 = a01.x; f1 = a01.y; f2 = a23.x; f3 = a23.y;
+                    f4 = a45.x; f5 = a45.y; f6 = a67.x; f7 = a67.y;
+                } else {
+                    f0 = __uint_as_float((raw.x & 0xFFFFu) << 16);
+                    f1 = __uint_as_float(raw.x & 0xFFFF0000u);
+                    f2 = __uint_as_float((raw.y & 0xFFFFu) << 16);
+                    f3 = __uint_as_float(raw.y & 0xFFFF0000u);
+                    f4 = __uint_as_float((raw.z & 0xFFFFu) << 16);
+                    f5 = __uint_as_float(raw.z & 0xFFFF0000u);
+                    f6 = __uint_as_float((raw.w & 0xFFFFu) << 16);
+                    f7 = __uint_as_float(raw.w & 0xFFFF0000u);
+                }
+                localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+            }
+            // Unconditional full-warp shuffles keep mask 0xFFFFFFFFu legal even when M is not a multiple of 2.
             float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
             bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
-            float invScale;
-            ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
-            const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
-            const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
-            const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
-            const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
-            *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
-                make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
-                           static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+            uint8_t ue8m0 = 127u;
+            if (valid) {
+                float invScale;
+                ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
+                const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
+                const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
+                const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
+                const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
+                *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
+                    make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                               static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+            }
+            const uint32_t u0 = static_cast<uint32_t>(ue8m0);
+            const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
+            const uint32_t pair = u0 | (u1 << 8);
+            const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
+            if (quadLeader) {
+                sScale[ggmlMxfp8SwizzleWordIdx(r)] = pair | (hiPair << 16);
+            }
         }
-        // Coalesce 4 consecutive UE8M0 scale bytes (paddedKBlocks is always a multiple of 4, so
-        // 4 consecutive groups stay within the same row m and map to 4 contiguous swizzled bytes).
-        const uint32_t u0 = static_cast<uint32_t>(ue8m0);
-        const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
-        const uint32_t pair = u0 | (u1 << 8);
-        const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
-        if (quadLeader) {
-            const uint32_t quad = pair | (hiPair << 16);
-            *reinterpret_cast<uint32_t*>(
-                xScaleSwizzledOut + ggmlMxfp8Swizzle128x4Offset(m, kBlk, paddedKBlocks)) = quad;
+
+        __syncthreads();
+        if (tid < 32) {
+            const LongType tileIdx = static_cast<LongType>(rowTile) * kTiles + static_cast<LongType>(kTile);
+            reinterpret_cast<uint4*>(xScaleSwizzledOut + (tileIdx << 9))[tid] =
+                reinterpret_cast<const uint4*>(sScale)[tid];
         }
+        __syncthreads();
     }
 }
 
@@ -3511,11 +3571,10 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     }
 
     const LongType numBlocks = static_cast<LongType>(K >> 8);
-    const LongType totalWBlocks = static_cast<LongType>(N) * numBlocks;
-    const LongType neededWBlocks = (totalWBlocks + 7) / 8;  // 8 warps per 256-thread CTA
+    const LongType totalWTiles = (paddedN >> 7) * numBlocks;
     const unsigned int maxWBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 32u;
-    const unsigned int wBlocks = neededWBlocks < maxWBlocks
-        ? static_cast<unsigned int>(neededWBlocks > 0 ? neededWBlocks : 1)
+    const unsigned int wBlocks = totalWTiles < maxWBlocks
+        ? static_cast<unsigned int>(totalWTiles > 0 ? totalWTiles : 1)
         : maxWBlocks;
     if (quantType == GGML_QUANT_Q4_K) {
         ggmlQ4KDequantToMxfp8Kernel<<<wBlocks, 256, 0, *stream>>>(
@@ -3528,11 +3587,10 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     }
 
     if (!reuseQuantAct) {
-        const LongType totalActGroups = paddedM * paddedKBlocks;
-        const LongType neededActBlocks = (totalActGroups * 4 + 255) / 256;
-        const unsigned int maxActBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 16u;
-        const unsigned int actBlocks = neededActBlocks < maxActBlocks
-            ? static_cast<unsigned int>(neededActBlocks > 0 ? neededActBlocks : 1)
+        const LongType totalActTiles = (paddedM >> 7) * (paddedKBlocks >> 2);
+        const unsigned int maxActBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 32u;
+        const unsigned int actBlocks = totalActTiles < maxActBlocks
+            ? static_cast<unsigned int>(totalActTiles > 0 ? totalActTiles : 1)
             : maxActBlocks;
         if (actType == DataType::BFLOAT16) {
             ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actBlocks, 256, 0, *stream>>>(

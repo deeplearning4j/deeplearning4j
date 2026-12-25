@@ -111,6 +111,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
 
         AccT v0 = 0, v1 = 0, v2 = 0, v3 = 0;
         AccT sumSq = 0;
+        const LongType step4 = bd << 2;
         if (useReg2) {
             const LongType i0 = tid;
             const LongType i1 = tid + bd;
@@ -126,16 +127,100 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
             if (i2 < cols) { v2 = loadElem(i2); sumSq += v2 * v2; }
             if (i3 < cols) { v3 = loadElem(i3); sumSq += v3 * v3; }
         } else if (useSharedRowT) {
-            for (LongType i = tid; i < cols; i += bd) {
+            // 4-deep prefetched loads with strict ascending i = tid + k*bd addition order (bit-exact).
+            LongType i = tid;
+            for (; i + bd * 3 < cols; i += step4) {
+                const T r0 = x[xo + i];
+                const T r1 = x[xo + i + bd];
+                const T r2 = x[xo + i + bd * 2];
+                const T r3 = x[xo + i + bd * 3];
+                sRowT[i]          = r0;
+                sRowT[i + bd]     = r1;
+                sRowT[i + bd * 2] = r2;
+                sRowT[i + bd * 3] = r3;
+                const AccT a0 = static_cast<AccT>(r0);
+                const AccT a1 = static_cast<AccT>(r1);
+                const AccT a2 = static_cast<AccT>(r2);
+                const AccT a3 = static_cast<AccT>(r3);
+                sumSq += a0 * a0;
+                sumSq += a1 * a1;
+                sumSq += a2 * a2;
+                sumSq += a3 * a3;
+            }
+            for (; i < cols; i += bd) {
                 const T raw = x[xo + i];
                 sRowT[i] = raw;
                 const AccT v = static_cast<AccT>(raw);
                 sumSq += v * v;
             }
+        } else if (useSharedRowAcc) {
+            LongType i = tid;
+            if (skip != nullptr) {
+                for (; i + bd * 3 < cols; i += step4) {
+                    const T x0 = x[xo + i];
+                    const T x1 = x[xo + i + bd];
+                    const T x2 = x[xo + i + bd * 2];
+                    const T x3 = x[xo + i + bd * 3];
+                    const T s0 = skip[so + i];
+                    const T s1 = skip[so + i + bd];
+                    const T s2 = skip[so + i + bd * 2];
+                    const T s3 = skip[so + i + bd * 3];
+                    const AccT a0 = static_cast<AccT>(x0) + static_cast<AccT>(s0);
+                    const AccT a1 = static_cast<AccT>(x1) + static_cast<AccT>(s1);
+                    const AccT a2 = static_cast<AccT>(x2) + static_cast<AccT>(s2);
+                    const AccT a3 = static_cast<AccT>(x3) + static_cast<AccT>(s3);
+                    sRowAcc[i]          = a0;
+                    sRowAcc[i + bd]     = a1;
+                    sRowAcc[i + bd * 2] = a2;
+                    sRowAcc[i + bd * 3] = a3;
+                    if (hidden != nullptr) {
+                        hidden[ho + i]          = static_cast<T>(a0);
+                        hidden[ho + i + bd]     = static_cast<T>(a1);
+                        hidden[ho + i + bd * 2] = static_cast<T>(a2);
+                        hidden[ho + i + bd * 3] = static_cast<T>(a3);
+                    }
+                    sumSq += a0 * a0;
+                    sumSq += a1 * a1;
+                    sumSq += a2 * a2;
+                    sumSq += a3 * a3;
+                }
+                for (; i < cols; i += bd) {
+                    const AccT v = static_cast<AccT>(x[xo + i]) + static_cast<AccT>(skip[so + i]);
+                    sRowAcc[i] = v;
+                    if (hidden != nullptr) hidden[ho + i] = static_cast<T>(v);
+                    sumSq += v * v;
+                }
+            } else {
+                for (; i + bd * 3 < cols; i += step4) {
+                    const AccT a0 = static_cast<AccT>(x[xo + i]);
+                    const AccT a1 = static_cast<AccT>(x[xo + i + bd]);
+                    const AccT a2 = static_cast<AccT>(x[xo + i + bd * 2]);
+                    const AccT a3 = static_cast<AccT>(x[xo + i + bd * 3]);
+                    sRowAcc[i]          = a0;
+                    sRowAcc[i + bd]     = a1;
+                    sRowAcc[i + bd * 2] = a2;
+                    sRowAcc[i + bd * 3] = a3;
+                    if (hidden != nullptr) {
+                        hidden[ho + i]          = static_cast<T>(a0);
+                        hidden[ho + i + bd]     = static_cast<T>(a1);
+                        hidden[ho + i + bd * 2] = static_cast<T>(a2);
+                        hidden[ho + i + bd * 3] = static_cast<T>(a3);
+                    }
+                    sumSq += a0 * a0;
+                    sumSq += a1 * a1;
+                    sumSq += a2 * a2;
+                    sumSq += a3 * a3;
+                }
+                for (; i < cols; i += bd) {
+                    const AccT v = static_cast<AccT>(x[xo + i]);
+                    sRowAcc[i] = v;
+                    if (hidden != nullptr) hidden[ho + i] = static_cast<T>(v);
+                    sumSq += v * v;
+                }
+            }
         } else {
             for (LongType i = tid; i < cols; i += bd) {
                 const AccT v = loadElem(i);
-                if (useSharedRowAcc) sRowAcc[i] = v;
                 sumSq += v * v;
             }
         }
@@ -161,13 +246,78 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
             if (i2 < cols) storeElem(i2, v2, invVal);
             if (i3 < cols) storeElem(i3, v3, invVal);
         } else if (useSharedRowT) {
-            for (LongType i = tid; i < cols; i += bd) {
-                const AccT v = static_cast<AccT>(sRowT[i]);
-                storeElem(i, v, invVal);
+            LongType i = tid;
+            if (g != nullptr) {
+                for (; i + bd * 3 < cols; i += step4) {
+                    const AccT a0 = static_cast<AccT>(sRowT[i]);
+                    const AccT a1 = static_cast<AccT>(sRowT[i + bd]);
+                    const AccT a2 = static_cast<AccT>(sRowT[i + bd * 2]);
+                    const AccT a3 = static_cast<AccT>(sRowT[i + bd * 3]);
+                    const AccT g0 = rmsLoadGamma<G, AccT>(g + i);
+                    const AccT g1 = rmsLoadGamma<G, AccT>(g + i + bd);
+                    const AccT g2 = rmsLoadGamma<G, AccT>(g + i + bd * 2);
+                    const AccT g3 = rmsLoadGamma<G, AccT>(g + i + bd * 3);
+                    z[zo + i]          = static_cast<Z>(a0 * invVal * g0);
+                    z[zo + i + bd]     = static_cast<Z>(a1 * invVal * g1);
+                    z[zo + i + bd * 2] = static_cast<Z>(a2 * invVal * g2);
+                    z[zo + i + bd * 3] = static_cast<Z>(a3 * invVal * g3);
+                }
+                for (; i < cols; i += bd) {
+                    z[zo + i] = static_cast<Z>(static_cast<AccT>(sRowT[i]) * invVal * rmsLoadGamma<G, AccT>(g + i));
+                }
+            } else {
+                for (; i + bd * 3 < cols; i += step4) {
+                    const AccT a0 = static_cast<AccT>(sRowT[i]);
+                    const AccT a1 = static_cast<AccT>(sRowT[i + bd]);
+                    const AccT a2 = static_cast<AccT>(sRowT[i + bd * 2]);
+                    const AccT a3 = static_cast<AccT>(sRowT[i + bd * 3]);
+                    z[zo + i]          = static_cast<Z>(a0 * invVal);
+                    z[zo + i + bd]     = static_cast<Z>(a1 * invVal);
+                    z[zo + i + bd * 2] = static_cast<Z>(a2 * invVal);
+                    z[zo + i + bd * 3] = static_cast<Z>(a3 * invVal);
+                }
+                for (; i < cols; i += bd) {
+                    z[zo + i] = static_cast<Z>(static_cast<AccT>(sRowT[i]) * invVal);
+                }
+            }
+        } else if (useSharedRowAcc) {
+            LongType i = tid;
+            if (g != nullptr) {
+                for (; i + bd * 3 < cols; i += step4) {
+                    const AccT a0 = sRowAcc[i];
+                    const AccT a1 = sRowAcc[i + bd];
+                    const AccT a2 = sRowAcc[i + bd * 2];
+                    const AccT a3 = sRowAcc[i + bd * 3];
+                    const AccT g0 = rmsLoadGamma<G, AccT>(g + i);
+                    const AccT g1 = rmsLoadGamma<G, AccT>(g + i + bd);
+                    const AccT g2 = rmsLoadGamma<G, AccT>(g + i + bd * 2);
+                    const AccT g3 = rmsLoadGamma<G, AccT>(g + i + bd * 3);
+                    z[zo + i]          = static_cast<Z>(a0 * invVal * g0);
+                    z[zo + i + bd]     = static_cast<Z>(a1 * invVal * g1);
+                    z[zo + i + bd * 2] = static_cast<Z>(a2 * invVal * g2);
+                    z[zo + i + bd * 3] = static_cast<Z>(a3 * invVal * g3);
+                }
+                for (; i < cols; i += bd) {
+                    z[zo + i] = static_cast<Z>(sRowAcc[i] * invVal * rmsLoadGamma<G, AccT>(g + i));
+                }
+            } else {
+                for (; i + bd * 3 < cols; i += step4) {
+                    const AccT a0 = sRowAcc[i];
+                    const AccT a1 = sRowAcc[i + bd];
+                    const AccT a2 = sRowAcc[i + bd * 2];
+                    const AccT a3 = sRowAcc[i + bd * 3];
+                    z[zo + i]          = static_cast<Z>(a0 * invVal);
+                    z[zo + i + bd]     = static_cast<Z>(a1 * invVal);
+                    z[zo + i + bd * 2] = static_cast<Z>(a2 * invVal);
+                    z[zo + i + bd * 3] = static_cast<Z>(a3 * invVal);
+                }
+                for (; i < cols; i += bd) {
+                    z[zo + i] = static_cast<Z>(sRowAcc[i] * invVal);
+                }
             }
         } else {
             for (LongType i = tid; i < cols; i += bd) {
-                const AccT v = useSharedRowAcc ? sRowAcc[i] : loadElem(i);
+                const AccT v = loadElem(i);
                 storeElem(i, v, invVal);
             }
         }
@@ -461,7 +611,7 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
         (skip == nullptr || xDenseEff) && (hidden == nullptr || zDenseEff)) {
         const size_t rowTBytes = static_cast<size_t>(cols) * sizeof(T);
         const size_t rowAccBytes = static_cast<size_t>(cols) * sizeof(AccT);
-        const bool useSharedRowT = (skip == nullptr) && (cols > 1024) && (sizeof(T) < sizeof(AccT)) &&
+        const bool useSharedRowT = (skip == nullptr) && (hidden == nullptr) && (cols > 1024) && (sizeof(T) < sizeof(AccT)) &&
                                    (rowTBytes <= 32768u) && (reduceBytes + rowTBytes <= maxShared);
         const bool useSharedRowAcc = (!useSharedRowT) && (cols > 1024) &&
                                      (rowAccBytes <= 32768u) && (reduceBytes + rowAccBytes <= maxShared);
