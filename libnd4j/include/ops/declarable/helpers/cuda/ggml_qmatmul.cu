@@ -4125,19 +4125,23 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
     outEvent = nullptr;
     std::lock_guard<std::mutex> lock(ggmlFp8WeightCacheMutex());
     auto& dc = ggmlFp8WeightDeviceCaches()[key.deviceId];
-    size_t freeMem = 0, totalMem = 0;
-    if (cudaMemGetInfo(&freeMem, &totalMem) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
     if (!dc.capInitialized) {
-        constexpr size_t kMinTotalMem = 48ULL << 30;  // 48 GiB+ GPUs only (zero alloc on 16-24 GB cards)
-        constexpr size_t kMinFreeMem  = 24ULL << 30;  // require >= 24 GiB free at init
-        constexpr size_t kMaxCacheBytes = 40ULL << 30;
-        if (totalMem >= kMinTotalMem && freeMem >= kMinFreeMem) {
-            const size_t halfFree = freeMem / 2ULL;
-            dc.capBytes = halfFree < kMaxCacheBytes ? halfFree : kMaxCacheBytes;
+        size_t freeMem = 0, totalMem = 0;
+        if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess) {
+            constexpr size_t kMinTotalMem = 48ULL << 30;  // 48 GiB+ GPUs only (zero alloc on 16-24 GB cards)
+            constexpr size_t kMinFreeMem  = 24ULL << 30;  // require >= 24 GiB free at init
+            constexpr size_t kReserveHeadroom = 12ULL << 30;  // always leave >= 12 GiB free
+            constexpr size_t kMaxCacheBytes = 40ULL << 30;
+            if (totalMem >= kMinTotalMem && freeMem >= kMinFreeMem && freeMem > kReserveHeadroom) {
+                const size_t halfFree = freeMem / 2ULL;
+                const size_t safeFree = freeMem - kReserveHeadroom;
+                const size_t budget = halfFree < safeFree ? halfFree : safeFree;
+                dc.capBytes = budget < kMaxCacheBytes ? budget : kMaxCacheBytes;
+            } else {
+                dc.capBytes = 0;
+            }
         } else {
+            cudaGetLastError();
             dc.capBytes = 0;
         }
         dc.capInitialized = true;
@@ -4145,23 +4149,42 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
     if (dc.capBytes == 0 || bytes > dc.capBytes) return nullptr;
 
     // Never evict live entries with cudaDeviceSynchronize() + cudaFree() inside the hot
-    // inference loop: on 31B models where a tail chunk switches format (MXFP8 -> FP8-per-row),
-    // synchronous eviction thrashes all 355 weights (~400ms stall). If the budget or free
-    // headroom is full, simply return nullptr and fall back to the zero-sync transient scratch.
-    constexpr size_t kReserveHeadroom = 12ULL << 30;  // always leave >= 12 GiB free
-    if (freeMem < kReserveHeadroom + bytes || dc.usedBytes + bytes > dc.capBytes) {
+    // inference loop. If the budget is full, return nullptr and use the transient scratch.
+    if (dc.usedBytes + bytes > dc.capBytes) {
         return nullptr;
     }
 
     void* ptr = nullptr;
-    if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+    bool usedAsync = false;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020
+    if (!zluda::isZludaRuntimeAvailable()) {
+        int memPoolSupported = 0;
+        if (cudaDeviceGetAttribute(&memPoolSupported, cudaDevAttrMemoryPoolsSupported, key.deviceId) == cudaSuccess &&
+            memPoolSupported != 0) {
+            if (cudaMallocAsync(&ptr, bytes, stream) == cudaSuccess && ptr != nullptr) {
+                usedAsync = true;
+            } else {
+                cudaGetLastError();
+                ptr = nullptr;
+            }
+        }
+    }
+#endif
+    if (ptr == nullptr && (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr)) {
         cudaGetLastError();
         return nullptr;
     }
     cudaEvent_t ev = nullptr;
     if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
         cudaGetLastError();
-        cudaFree(ptr);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020
+        if (usedAsync) {
+            cudaFreeAsync(ptr, stream);
+        } else
+#endif
+        {
+            cudaFree(ptr);
+        }
         return nullptr;
     }
     GgmlFp8WeightEntry entry;
@@ -4188,10 +4211,20 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     const DataType actType = act->dataType();
     const DataType outType = result->dataType();
     const long long minM = (mode == 1 || actType == DataType::FLOAT32) ? 16 : 512;
-    if (M < minM) return false;
+    if (M < 16) return false;
     if (MmulHelper::ltMatmulMxfp8KnownUnsupported(device, outType)) return false;
     if ((reinterpret_cast<uintptr_t>(act->specialBuffer()) & 15u) != 0u) return false;
     if (actType != DataType::BFLOAT16 && actType != DataType::HALF && actType != DataType::FLOAT32) return false;
+
+    // Check the persistent MXFP8 weight cache BEFORE enforcing the cold minM=512 gate:
+    // once Chunk 1 (M>=512) has cached all Q4_K/Q6_K weights in MXFP8 format, tail chunks
+    // (e.g. M=437) and warm-turn prefills (M=64..511) reuse the already-dequantized weights
+    // with zero Q4_K/Q6_K->FP8-per-row re-dequant and zero outer-scale epilogue.
+    GgmlFp8WeightKey wKey{};
+    const bool wCacheable = buildGgmlFp8WeightKey(weights, device, N, K, quantType, /*format=*/1, wKey);
+    uint8_t* cachedWPtr = wCacheable ? lookupCachedGgmlFp8Weight(wKey, *stream, capturing) : nullptr;
+    const bool wAlreadyDequanted = (cachedWPtr != nullptr);
+    if (!wAlreadyDequanted && M < minM) return false;
 
     auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
     const LongType paddedM = ((static_cast<LongType>(M) + 127) / 128) * 128;
@@ -4205,11 +4238,6 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     const size_t xScaleBytes = align256(static_cast<size_t>(paddedM) * static_cast<size_t>(paddedKBlocks));
     constexpr size_t kMinLtWsBytes = 8ULL * 1024ULL * 1024ULL;
     constexpr size_t kTargetLtWsBytes = 16ULL * 1024ULL * 1024ULL;
-
-    GgmlFp8WeightKey wKey{};
-    const bool wCacheable = buildGgmlFp8WeightKey(weights, device, N, K, quantType, /*format=*/1, wKey);
-    uint8_t* cachedWPtr = wCacheable ? lookupCachedGgmlFp8Weight(wKey, *stream, capturing) : nullptr;
-    const bool wAlreadyDequanted = (cachedWPtr != nullptr);
 
     const size_t slabWBytes = wAlreadyDequanted ? 0ULL : (wFp8Bytes + wScaleBytes);
     const size_t dataBytes = slabWBytes + xFp8Bytes + xScaleBytes;

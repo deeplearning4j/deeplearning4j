@@ -2664,32 +2664,43 @@ static uint8_t* allocCachedWScaleSwizzledSlot(const WScaleSwizzleKey& key, size_
   }
   if (dc.capBytes == 0 || bytes > dc.capBytes) return nullptr;
 
-  std::vector<WScaleSwizzleEntry> toFree;
-  while (dc.usedBytes + bytes > dc.capBytes && !dc.lru.empty()) {
-    auto victim = dc.lru.back();
-    dc.index.erase(victim.key);
-    dc.usedBytes -= victim.bytes;
-    dc.lru.pop_back();
-    toFree.push_back(victim);
-  }
-  if (!toFree.empty()) {
-    // Wait for any in-flight stream readers before freeing evicted persistent buffers.
-    cudaDeviceSynchronize();
-    for (auto& v : toFree) {
-      if (v.readyEvent != nullptr) cudaEventDestroy(v.readyEvent);
-      if (v.devPtr != nullptr) cudaFree(v.devPtr);
-    }
+  // Never stall the inference stream with cudaDeviceSynchronize() + cudaFree() eviction;
+  // when full, fall back to the zero-sync transient scratch slab.
+  if (dc.usedBytes + bytes > dc.capBytes) {
+    return nullptr;
   }
 
   void* ptr = nullptr;
-  if (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr) {
+  bool usedAsync = false;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020
+  if (!zluda::isZludaRuntimeAvailable()) {
+    int memPoolSupported = 0;
+    if (cudaDeviceGetAttribute(&memPoolSupported, cudaDevAttrMemoryPoolsSupported, key.deviceId) == cudaSuccess &&
+        memPoolSupported != 0) {
+      if (cudaMallocAsync(&ptr, bytes, stream) == cudaSuccess && ptr != nullptr) {
+        usedAsync = true;
+      } else {
+        cudaGetLastError();
+        ptr = nullptr;
+      }
+    }
+  }
+#endif
+  if (ptr == nullptr && (cudaMalloc(&ptr, bytes) != cudaSuccess || ptr == nullptr)) {
     cudaGetLastError();
     return nullptr;
   }
   cudaEvent_t ev = nullptr;
   if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) {
     cudaGetLastError();
-    cudaFree(ptr);
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11020
+    if (usedAsync) {
+      cudaFreeAsync(ptr, stream);
+    } else
+#endif
+    {
+      cudaFree(ptr);
+    }
     return nullptr;
   }
   WScaleSwizzleEntry entry;
