@@ -3517,7 +3517,7 @@ public class GenerationPipeline implements AutoCloseable {
                     // penultimate chunk boundary (e.g. 4096 tokens for a ~5000-token prompt) so a
                     // subsequent prompt sharing the system prefix can skip straight to the final chunk.
                     if (!isLastChunk && !recurrentStates.isEmpty() && !useNativeDraft
-                            && !config.isRotatingKvEnabled() && !isQuantizedV2
+                            && !config.isRotatingKvEnabled()
                             && (chunkOffset + actualChunkLen + prefillSeqLen >= actualPrefillLen)) {
                         chunkRecurrentSnapshot = snapshotRecurrentBuffersInPlace(
                                 recurrentStateBuffers, chunkRecurrentSnapshot);
@@ -4877,7 +4877,8 @@ public class GenerationPipeline implements AutoCloseable {
         state.prefillSeqLen = prefillSeqLen;
         state.promptTokenCount = actualPrefillLen;
         state.maskDtype = maskDtype;
-        if (!config.isRotatingKvEnabled() && !isQuantizedV2 && staticKvBuffers != null
+        Map<String, INDArray> residentKvMap = isQuantizedV2 ? quantizedKvBuffers : staticKvBuffers;
+        if (!config.isRotatingKvEnabled() && residentKvMap != null && !residentKvMap.isEmpty()
                 && !useNativeDraft) {
             state.residentPrefillTokenIds = (chunkedPrefill || recurrentStates.isEmpty())
                     ? Arrays.copyOf(promptTokenIds, actualPrefillLen)
@@ -8691,8 +8692,10 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     private static void updateResidentTokenIds(InGraphKvState state) {
-        if (state == null || state.isRotatingKvEnabled() || state.isQuantizedV2
-                || state.staticKvBuffers == null || state.residentPrefillTokenIds == null) {
+        Map<String, INDArray> kvBufs = state == null ? null
+                : (state.isQuantizedV2 ? state.quantizedKvBuffers : state.staticKvBuffers);
+        if (state == null || state.isRotatingKvEnabled()
+                || kvBufs == null || kvBufs.isEmpty() || state.residentPrefillTokenIds == null) {
             if (state != null) state.residentTokenIds = null;
             return;
         }
