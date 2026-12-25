@@ -6378,7 +6378,7 @@ static void launchFusedGQAPrefillMma(
 constexpr int GQA_MMA_512_BQ = 32;
 constexpr int GQA_MMA_512_BKV = 16;
 
-template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1, int WARPS = GQA_MMA_WARPS>
+template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1, int WARPS = GQA_MMA_WARPS, int PADDED_DIM = 512>
 SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPrefillMmaDim512Kernel(
     const T* __restrict__ query,
     const KV* __restrict__ key,
@@ -6420,14 +6420,14 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
   constexpr int THREADS = WARPS * WARP_SIZE;
   constexpr int BQ = (WARPS / 2) * 16;
-  constexpr int PADDED_DIM = 512;
-  constexpr int HALF_DIM = 256;
-  constexpr int D_HALF_TILES = 16;   // 16 * 16 = 256 dims per warp
-  constexpr int O_HALF_NTILES = 32;  // 32 * 8 = 256 output cols per warp
-  constexpr int S_NTILES = BKV / 8;  // 2 for BKV=16, 4 for BKV=32
-  constexpr int P_KTILES = BKV / 16; // 1 for BKV=16, 2 for BKV=32
+  constexpr int HALF_DIM = PADDED_DIM / 2;
+  constexpr int D_HALF_TILES = HALF_DIM / 16;   // 8 for D=256, 16 for D=512
+  constexpr int O_HALF_NTILES = HALF_DIM / 8;   // 16 for D=256, 32 for D=512
+  constexpr int S_NTILES = BKV / 8;  // 2 for BKV=16, 4 for BKV=32, 8 for BKV=64
+  constexpr int P_KTILES = BKV / 16; // 1 for BKV=16, 2 for BKV=32, 4 for BKV=64
   constexpr int PARTIAL_STRIDE = S_NTILES * 4;
-  static_assert((WARPS % 2) == 0 && (BKV % 16) == 0 && (S_NTILES % 2) == 0, "fusedGQAPrefillMmaDim512Kernel: invalid tile");
+  static_assert((WARPS % 2) == 0 && (PADDED_DIM % 32) == 0 && (BKV % 16) == 0 && (S_NTILES % 2) == 0,
+                "fusedGQAPrefillMmaDim512Kernel: invalid tile");
 
   const LongType kvHead = static_cast<LongType>(blockIdx.y);
   const LongType batchIdx = static_cast<LongType>(blockIdx.z);
@@ -6506,18 +6506,22 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   }
   if (blockMaxKV < 0) blockMaxKV = 0;
 
-  // For distinct K/V (SameKV == false, e.g. Gemma-4 global attention headDim=512), staging Q
+  // For PADDED_DIM > 256 with distinct K/V (e.g. Gemma-4 global attention headDim=512), staging Q
   // in SMEM and reusing a single sKV buffer for K -> sPartialS -> async-overlapped V eliminates
   // the 64-register qReg[16][4] array (zero local spills).
-  constexpr bool kStageQInSmem = !SameKV;
-  static_assert(!kStageQInSmem ||
+  // For PADDED_DIM <= 256 with distinct K/V (e.g. Gemma-4/Qwen3.6 headDim=256, BKV=64, 8 warps),
+  // Q fits cleanly in registers (qReg[8][4] = 32 regs) with separate 32 KB sK + 32 KB sV (64 KB
+  // total) while overlaying sPartialS inside sK, enabling full K[next]/V[curr] cp.async overlap.
+  constexpr bool kStageQInSmem = (PADDED_DIM > 256) && !SameKV;
+  constexpr bool kPipelineSeparateKv = (PADDED_DIM <= 256) && !SameKV;
+  static_assert((!kStageQInSmem && !kPipelineSeparateKv) ||
       (sizeof(float) * WARPS * 32 * PARTIAL_STRIDE <= static_cast<size_t>(BKV * PADDED_DIM) * sizeof(uint16_t)),
-      "fusedGQAPrefillMmaDim512Kernel: sPartialS must fit inside reused sKV buffer");
+      "fusedGQAPrefillMmaDim512Kernel: sPartialS must fit inside reused sK buffer");
   extern __shared__ char sharedMem[];
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
   uint16_t* sK = kStageQInSmem ? (sQ + BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
   uint16_t* sV = (SameKV || kStageQInSmem) ? sK : (sK + BKV * PADDED_DIM);
-  float* sPartialS = kStageQInSmem
+  float* sPartialS = (kStageQInSmem || kPipelineSeparateKv)
       ? reinterpret_cast<float*>(sK)
       : reinterpret_cast<float*>(SameKV ? (sK + BKV * PADDED_DIM) : (sV + BKV * PADDED_DIM));
   const int ldMatIdx = lane >> 3;
@@ -6573,18 +6577,26 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const bool fullBlockQ = (qTileStart + BQ) <= seqQ;
   const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
 
+  if constexpr (kPipelineSeparateKv) {
+    if (blockMinKV < blockMaxKV) {
+      const int firstTileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - blockMinKV));
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+          sK, firstTileSize, blockMinKV, hDim,
+          Kbase, kStride1, kStride3,
+          currentKBase, currentKStride1, currentKStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
+    }
+  }
+
   for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
+    const bool hasNext = (kvStart + BKV < blockMaxKV);
 
-    // Step 1: Cooperatively stage full 512-dim K (and V when not reusing sKV) into SMEM via cp.async.cg.
-    stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
-        sK, tileSize, kvStart, hDim,
-        Kbase, kStride1, kStride3,
-        currentKBase, currentKStride1, currentKStride3,
-        validCurrentWindow, currentStart, currentSeq);
-    cpAsyncCommitGroup();
-
-    if constexpr (!SameKV && !kStageQInSmem) {
+    // Step 1: Cooperatively stage full K (and V when separate) into SMEM via cp.async.cg.
+    if constexpr (kPipelineSeparateKv) {
+      // curr sK is already in flight (prologue or prior iter); issue curr sV now so V overlaps
+      // Q@K^T + sPartialS + softmax, then wait for curr sK.
       stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
           sV, tileSize, kvStart, vDim,
           Vbase, vStride1, vStride3,
@@ -6593,7 +6605,24 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       cpAsyncCommitGroup();
       cpAsyncWaitGroup<1>();
     } else {
-      cpAsyncWaitGroup<0>();
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+          sK, tileSize, kvStart, hDim,
+          Kbase, kStride1, kStride3,
+          currentKBase, currentKStride1, currentKStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
+
+      if constexpr (!SameKV && !kStageQInSmem) {
+        stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+            sV, tileSize, kvStart, vDim,
+            Vbase, vStride1, vStride3,
+            currentVBase, currentVStride1, currentVStride3,
+            validCurrentWindow, currentStart, currentSeq);
+        cpAsyncCommitGroup();
+        cpAsyncWaitGroup<1>();
+      } else {
+        cpAsyncWaitGroup<0>();
+      }
     }
     __syncthreads();
 
@@ -6639,10 +6668,10 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       }
     }
 
-    // Step 2b: Exchange and sum the two 256-dim halves per Q-group via SMEM.
+    // Step 2b: Exchange and sum the two D-halves per Q-group via SMEM.
     // SoA layout [warp][nt][4][32]: all 32 lanes access 32 consecutive banks (0 bank conflicts vs 16-way AoS).
     // Both halves perform the same floating-point addition (commutative), yielding identical S.
-    if constexpr (kStageQInSmem) {
+    if constexpr (kStageQInSmem || kPipelineSeparateKv) {
       // Wait for all warps to finish reading K from sK before overlaying sPartialS into sK.
       __syncthreads();
     }
@@ -6676,6 +6705,20 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
           currentVBase, currentVStride1, currentVStride3,
           validCurrentWindow, currentStart, currentSeq);
       cpAsyncCommitGroup();
+    } else if constexpr (kPipelineSeparateKv) {
+      if (hasNext) {
+        // Done reading sPartialS (which overlaid sK): prefetch K[next] into sK so it overlaps
+        // BOTH online softmax AND P @ V below.
+        __syncthreads();
+        const LongType nextKvStart = kvStart + BKV;
+        const int nextTileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - nextKvStart));
+        stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+            sK, nextTileSize, nextKvStart, hDim,
+            Kbase, kStride1, kStride3,
+            currentKBase, currentKStride1, currentKStride3,
+            validCurrentWindow, currentStart, currentSeq);
+        cpAsyncCommitGroup();
+      }
     }
 
     // Step 3: Online softmax in FP32 registers + pack P into MMA A-fragment registers.
@@ -6838,9 +6881,17 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       pReg[pk][3] = mmaPackPair<UseBf16>(sAcc[pk * 2 + 1][2], sAcc[pk * 2 + 1][3]);
     }
 
-    // Step 4: Wait for V tile async copy (no-op when SameKV since sK is already ready).
+    // Step 4: Wait for V tile async copy (keep next sK in flight during P @ V when kPipelineSeparateKv).
     if constexpr (!SameKV) {
-      cpAsyncWaitGroup<0>();
+      if constexpr (kPipelineSeparateKv) {
+        if (hasNext) {
+          cpAsyncWaitGroup<1>();
+        } else {
+          cpAsyncWaitGroup<0>();
+        }
+      } else {
+        cpAsyncWaitGroup<0>();
+      }
       __syncthreads();
     }
 
@@ -6907,7 +6958,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
 #endif
 }
 
-template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1, int WARPS = GQA_MMA_WARPS>
+template <typename T, typename KV, typename B, bool UseBf16, bool SameKV = false, int BKV = GQA_MMA_512_BKV, int MinBlocksPerSm = 1, int WARPS = GQA_MMA_WARPS, int PADDED_DIM = 512>
 static void launchFusedGQAPrefillMmaDim512(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
@@ -6926,7 +6977,7 @@ static void launchFusedGQAPrefillMmaDim512(
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
     GqaOutputGateParams outputGate,
     int32_t* status) {
-  auto* kernelFn = fusedGQAPrefillMmaDim512Kernel<T, KV, B, UseBf16, SameKV, BKV, MinBlocksPerSm, WARPS>;
+  auto* kernelFn = fusedGQAPrefillMmaDim512Kernel<T, KV, B, UseBf16, SameKV, BKV, MinBlocksPerSm, WARPS, PADDED_DIM>;
   if (prefillSmem > 49152) {
     static size_t configuredSmem[16] = {};
     int dev = 0;
@@ -8939,19 +8990,19 @@ void fusedGQADecodeImplLauncher(
                biasStride0, biasStride1, biasStride2, biasStride3,
                outputGateParams, status);
          }
-       } else if (seqQ >= 256 &&
-                  ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
-                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
-         // 8-warp 96 KB opt-in SMEM prefill (BQ=128, BKV=32 with separate 16 KB sK + 16 KB sV):
-         // overlaps K[next] with P@V and V[curr] with Q@K^T+softmax (zero exposed cp.async stalls)
-         // and cuts ~24 regs/thread (sAcc[4][4] + pReg[2][4] vs BKV=64).
-         const LongType qTiles256_8w = (seqQ + 127) / 128;
-         const dim3 mmaGrid256_8w(static_cast<unsigned int>(qTiles256_8w * headsPerKvHead),
+       } else if (seqQ >= 64 &&
+                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 65536) {
+         // Round 76: Split-D 8-warp (4 Q-groups x 2 D-halves => BQ=64, BKV=64, 64 KB opt-in SMEM):
+         // Q stays 100% in registers (qReg[8][4], zero sQ SMEM reloads), oAcc halves to 64 regs/warp,
+         // BKV=64 halves KV tiles/softmax/oAcc rescales, and separate 32 KB sK + 32 KB sV overlap
+         // K[next] with P@V and V[curr] with Q@K^T+softmax while overlaying sPartialS inside sK.
+         const LongType qTiles256_sd = (seqQ + 63) / 64;
+         const dim3 mmaGrid256_sd(static_cast<unsigned int>(qTiles256_sd * headsPerKvHead),
                                   static_cast<unsigned int>(numKvHeads),
                                   static_cast<unsigned int>(batch));
-         const size_t mmaSmem256_8w = static_cast<size_t>((128 + 2 * 32) * 256) * sizeof(uint16_t);
-         launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 16, 32, 1, 8>(
-             mmaGrid256_8w, mmaSmem256_8w, stream,
+         const size_t mmaSmem256_sd = static_cast<size_t>(2 * 64 * 256) * sizeof(uint16_t);
+         launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, false, 64, 1, 8, 256>(
+             mmaGrid256_sd, mmaSmem256_sd, stream,
              query, key, value,
              currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
              attnBias, output,
