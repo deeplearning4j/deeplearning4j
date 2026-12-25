@@ -6866,7 +6866,7 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
   if (spec.hasGamma) os << "  .reg .u64 %rd_G;\n";
   if (spec.hasBias) os << "  .reg .u64 %rd_B;\n";
   if (spec.hasHidden) os << "  .reg .u64 %rd_H, %rd_hRow;\n";
-  const bool preloadGamma = spec.hasGamma && (iters <= 8);
+  const bool preloadGamma = spec.hasGamma && (iters <= 8 || (spec.rows <= 64 && iters <= 32));
   const auto fitsImm32 = [&](int64_t strideElems, int elemBytes) {
     const int64_t maxOff = std::abs(strideElems) * static_cast<int64_t>(elemBytes) *
                            static_cast<int64_t>(iters) * static_cast<int64_t>(spec.blockThreads);
@@ -6879,6 +6879,7 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
       (!spec.hasGamma || fitsImm32(spec.gammaStride, gB)) &&
       (!spec.hasBias || fitsImm32(spec.biasStride, bB)) &&
       (!spec.hasHidden || fitsImm32(spec.hiddenElemStride, hB));
+  const bool burstPreloadFullIters = useBasePtrImm && spec.rows <= 64 && fullIters > 1 && iters <= 32;
   const auto emitStoreOff = [&](DataType dt, const char* gAddr64, int immOff, const char* srcF) {
     if (dt == DataType::HALF) {
       os << "  cvt.rn.f16.f32 %h_out, " << srcF << ";\n"
@@ -6890,10 +6891,46 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
       os << "  st.global.f32 [" << gAddr64 << " + " << immOff << "], " << srcF << ";\n";
     }
   };
+  const auto emitLoadRaw = [&](DataType dt, const char* dstRaw, const char* gAddr64, int immOff) {
+    if (dt == DataType::FLOAT32) {
+      os << "  ld.global.nc.f32 " << dstRaw << ", [" << gAddr64 << " + " << immOff << "];\n";
+    } else {
+      os << "  ld.global.nc.b16 " << dstRaw << ", [" << gAddr64 << " + " << immOff << "];\n";
+    }
+  };
+  const auto emitUnpackRawToF32 = [&](DataType dt, const char* dstF, const char* srcRaw) {
+    if (dt == DataType::FLOAT32) {
+      if (std::string(dstF) != std::string(srcRaw)) {
+        os << "  mov.f32 " << dstF << ", " << srcRaw << ";\n";
+      }
+    } else if (dt == DataType::HALF) {
+      os << "  cvt.f32.f16 " << dstF << ", " << srcRaw << ";\n";
+    } else {
+      os << "  cvt.u32.u16 %r_bf, " << srcRaw << ";\n"
+         << "  shl.b32 %r_bf, %r_bf, 16;\n"
+         << "  mov.b32 " << dstF << ", %r_bf;\n";
+    }
+  };
   os << "  .reg .f32 %f_sum, %f_sq, %f_shfl, %f_tot, %f_inv, %f_tmp, %f_add;\n"
      << "  .reg .f32 %v<" << iters << ">;\n";
   if (preloadGamma) {
-    os << "  .reg .f32 %g<" << iters << ">;\n";
+    if (burstPreloadFullIters && spec.gammaType != DataType::FLOAT32) {
+      os << "  .reg .b16 %hg<" << iters << ">;\n";
+    } else {
+      os << "  .reg .f32 %g<" << iters << ">;\n";
+    }
+  }
+  if (burstPreloadFullIters) {
+    if (spec.xType != DataType::FLOAT32) {
+      os << "  .reg .b16 %hx<" << fullIters << ">;\n";
+    }
+    if (spec.isSkip) {
+      if (spec.skipType != DataType::FLOAT32) {
+        os << "  .reg .b16 %hs<" << fullIters << ">;\n";
+      } else {
+        os << "  .reg .f32 %fs<" << fullIters << ">;\n";
+      }
+    }
   }
   if (numWarps > 1) {
     os << "  .reg .f32 %w<" << numWarps << ">;\n";
@@ -6962,9 +6999,49 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
   }
 
   os << "  mov.f32 %f_sum, 0f00000000;\n";
-  for (int k = 0; k < iters; ++k) {
+  if (burstPreloadFullIters) {
+    // Issue all full-iteration global loads back-to-back with distinct destination registers
+    // so DRAM/L2 requests for x, skip, and gamma fly in parallel without load-use stalls.
+    for (int k = 0; k < fullIters; ++k) {
+      const int kBase = k * spec.blockThreads;
+      const std::string xDst = (spec.xType == DataType::FLOAT32) ? ("%v" + std::to_string(k)) : ("%hx" + std::to_string(k));
+      emitLoadRaw(spec.xType, xDst.c_str(), "%rd_xRow", static_cast<int>(kBase * spec.xElemStride * xB));
+      if (spec.isSkip) {
+        const std::string sDst = (spec.skipType == DataType::FLOAT32) ? ("%fs" + std::to_string(k)) : ("%hs" + std::to_string(k));
+        emitLoadRaw(spec.skipType, sDst.c_str(), "%rd_sRow", static_cast<int>(kBase * spec.skipElemStride * sB));
+      }
+      if (preloadGamma) {
+        const std::string gDst = (spec.gammaType == DataType::FLOAT32) ? ("%g" + std::to_string(k)) : ("%hg" + std::to_string(k));
+        emitLoadRaw(spec.gammaType, gDst.c_str(), "%rd_G", static_cast<int>(kBase * spec.gammaStride * gB));
+      }
+    }
+    for (int k = 0; k < fullIters; ++k) {
+      const std::string vReg = "%v" + std::to_string(k);
+      const int kBase = k * spec.blockThreads;
+      if (spec.xType != DataType::FLOAT32) {
+        const std::string xSrc = "%hx" + std::to_string(k);
+        emitUnpackRawToF32(spec.xType, vReg.c_str(), xSrc.c_str());
+      }
+      if (spec.isSkip) {
+        const std::string sSrc = (spec.skipType == DataType::FLOAT32) ? ("%fs" + std::to_string(k)) : ("%hs" + std::to_string(k));
+        emitUnpackRawToF32(spec.skipType, "%f_add", sSrc.c_str());
+        os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      }
+      if (spec.hasBias) {
+        emitPtxLoadGlobalToF32(os, spec.biasType, "%f_add", "%rd_B",
+                               static_cast<int>(kBase * spec.biasStride * bB));
+        os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
+      }
+      os << "  mul.rn.f32 %f_sq, " << vReg << ", " << vReg << ";\n"
+         << "  add.rn.f32 %f_sum, %f_sum, %f_sq;\n";
+    }
+  }
+  const int loopStart = burstPreloadFullIters ? fullIters : 0;
+  for (int k = loopStart; k < iters; ++k) {
     const std::string vReg = "%v" + std::to_string(k);
-    const std::string gReg = "%g" + std::to_string(k);
+    const std::string gReg = (burstPreloadFullIters && spec.gammaType != DataType::FLOAT32)
+                                 ? ("%hg" + std::to_string(k))
+                                 : ("%g" + std::to_string(k));
     const bool isTail = (k >= fullIters);
     const int kBase = k * spec.blockThreads;
     if (isTail || !useBasePtrImm) {
@@ -6992,10 +7069,15 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
         os << "  add.rn.f32 " << vReg << ", " << vReg << ", %f_add;\n";
       }
       if (preloadGamma) {
-        emitPtxLoadGlobalToF32(os, spec.gammaType, gReg.c_str(), "%rd_G",
-                               static_cast<int>(kBase * spec.gammaStride * gB));
+        if (burstPreloadFullIters && spec.gammaType != DataType::FLOAT32) {
+          emitLoadRaw(spec.gammaType, gReg.c_str(), "%rd_G",
+                      static_cast<int>(kBase * spec.gammaStride * gB));
+        } else {
+          emitPtxLoadGlobalToF32(os, spec.gammaType, gReg.c_str(), "%rd_G",
+                                 static_cast<int>(kBase * spec.gammaStride * gB));
+        }
       }
-      if (spec.hasHidden) {
+      if (spec.hasHidden && !burstPreloadFullIters) {
         emitStoreOff(spec.hiddenType, "%rd_hRow",
                      static_cast<int>(kBase * spec.hiddenElemStride * hB), vReg.c_str());
       }
@@ -7077,7 +7159,9 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
 
   for (int k = 0; k < iters; ++k) {
     const std::string vReg = "%v" + std::to_string(k);
-    const std::string gReg = "%g" + std::to_string(k);
+    const std::string gReg = (burstPreloadFullIters && spec.gammaType != DataType::FLOAT32)
+                                 ? ("%hg" + std::to_string(k))
+                                 : ("%g" + std::to_string(k));
     const bool isTail = (k >= fullIters);
     const int kBase = k * spec.blockThreads;
     if (isTail || !useBasePtrImm) {
@@ -7091,9 +7175,18 @@ TritonIRModule emitCudaRmsNormPtx(const CudaRmsNormSpec& spec,
            << "  @!%p_in bra L_STORE_END_" << k << ";\n";
       }
     }
+    if (spec.hasHidden && burstPreloadFullIters) {
+      emitStoreOff(spec.hiddenType, "%rd_hRow",
+                   static_cast<int>(kBase * spec.hiddenElemStride * hB), vReg.c_str());
+    }
     os << "  mul.rn.f32 %f_tmp, " << vReg << ", %f_inv;\n";
     if (preloadGamma) {
-      os << "  mul.rn.f32 %f_tmp, %f_tmp, " << gReg << ";\n";
+      if (burstPreloadFullIters && spec.gammaType != DataType::FLOAT32) {
+        emitUnpackRawToF32(spec.gammaType, "%f_add", gReg.c_str());
+        os << "  mul.rn.f32 %f_tmp, %f_tmp, %f_add;\n";
+      } else {
+        os << "  mul.rn.f32 %f_tmp, %f_tmp, " << gReg << ";\n";
+      }
     } else if (spec.hasGamma) {
       if (useBasePtrImm) {
         emitPtxLoadGlobalToF32(os, spec.gammaType, "%f_add", "%rd_G",

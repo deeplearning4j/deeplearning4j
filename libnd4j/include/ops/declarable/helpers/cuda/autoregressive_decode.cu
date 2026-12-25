@@ -552,18 +552,38 @@ static SD_KERNEL __launch_bounds__(256, 4) void gdnApplyRank1CommitBatchKernel(
                 const int row1 = row + numWarps;
                 float4* p0 = reinterpret_cast<float4*>(headState + static_cast<LongType>(row) * Dv + dv);
                 float4* p1 = reinterpret_cast<float4*>(headState + static_cast<LongType>(row1) * Dv + dv);
-                float4 s0 = *p0;
-                float4 s1 = *p1;
-                applySteps4(s0, row);
-                applySteps4(s1, row1);
-                *p0 = s0;
-                *p1 = s1;
+                float4 s0 = __ldcs(p0);
+                float4 s1 = __ldcs(p1);
+                for (int t = 0; t < numSteps; ++t) {
+                    const float eg = sExpG[t];
+                    const float kt0 = sK[t * Dk + row];
+                    const float kt1 = sK[t * Dk + row1];
+                    const float4 bd = *reinterpret_cast<const float4*>(sBd + t * Dv + dv);
+                    s0.x = reproducible::add<float>(reproducible::multiply<float>(eg, s0.x),
+                                                    reproducible::multiply<float>(bd.x, kt0));
+                    s0.y = reproducible::add<float>(reproducible::multiply<float>(eg, s0.y),
+                                                    reproducible::multiply<float>(bd.y, kt0));
+                    s0.z = reproducible::add<float>(reproducible::multiply<float>(eg, s0.z),
+                                                    reproducible::multiply<float>(bd.z, kt0));
+                    s0.w = reproducible::add<float>(reproducible::multiply<float>(eg, s0.w),
+                                                    reproducible::multiply<float>(bd.w, kt0));
+                    s1.x = reproducible::add<float>(reproducible::multiply<float>(eg, s1.x),
+                                                    reproducible::multiply<float>(bd.x, kt1));
+                    s1.y = reproducible::add<float>(reproducible::multiply<float>(eg, s1.y),
+                                                    reproducible::multiply<float>(bd.y, kt1));
+                    s1.z = reproducible::add<float>(reproducible::multiply<float>(eg, s1.z),
+                                                    reproducible::multiply<float>(bd.z, kt1));
+                    s1.w = reproducible::add<float>(reproducible::multiply<float>(eg, s1.w),
+                                                    reproducible::multiply<float>(bd.w, kt1));
+                }
+                __stcs(p0, s0);
+                __stcs(p1, s1);
             }
             for (; row < Dk; row += numWarps) {
                 float4* p0 = reinterpret_cast<float4*>(headState + static_cast<LongType>(row) * Dv + dv);
-                float4 s0 = *p0;
+                float4 s0 = __ldcs(p0);
                 applySteps4(s0, row);
-                *p0 = s0;
+                __stcs(p0, s0);
             }
         }
         return;
