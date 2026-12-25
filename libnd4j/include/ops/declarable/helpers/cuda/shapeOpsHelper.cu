@@ -40,8 +40,41 @@
 #include <system/op_boilerplate.h>
 
 namespace sd {
+class DataBuffer;
+bool cudaWriteSmallHostMirrorAsync(DataBuffer* db, const void* srcBytes, size_t numBytes,
+                                   const cudaStream_t* streamPtr);
+
 namespace ops {
 namespace helpers {
+
+template <typename T>
+static void tryHostMirrorScalar(LaunchContext* context, NDArray* output, LongType value, bool& mirrored) {
+  mirrored = false;
+  if (context == nullptr || output == nullptr || output->isEmpty() || output->isView() ||
+      output->offset() != 0 || output->lengthOf() != 1) {
+    return;
+  }
+  const T typedVal = static_cast<T>(value);
+  mirrored = ::sd::cudaWriteSmallHostMirrorAsync(output->dataBuffer(), &typedVal, sizeof(T),
+                                                 context->getCudaStream());
+}
+
+template <typename T>
+static void tryHostMirrorShape(LaunchContext* context, NDArray* z, const LongType* xShape, int rank, bool& mirrored) {
+  mirrored = false;
+  if (context == nullptr || z == nullptr || z->isEmpty() || z->isView() || z->offset() != 0 ||
+      rank <= 0 || rank > SD_MAX_RANK || z->lengthOf() != rank ||
+      (rank > 1 && (z->ews() != 1 || z->ordering() != 'c'))) {
+    return;
+  }
+  T hostShape[SD_MAX_RANK];
+  for (int i = 0; i < rank; ++i) {
+    hostShape[i] = static_cast<T>(xShape[i]);
+  }
+  mirrored = ::sd::cudaWriteSmallHostMirrorAsync(z->dataBuffer(), hostShape,
+                                                 static_cast<size_t>(rank) * sizeof(T),
+                                                 context->getCudaStream());
+}
 
 ///////////////////////////////////////////////////////////////////
 // shape_of: copy rank dimension values from device shapeInfo to device output
@@ -71,6 +104,17 @@ static void shapeOfCudaLauncher(LaunchContext* context, const LongType* deviceSh
 }
 
 void shapeOfHelper(LaunchContext* context, NDArray* x, NDArray* z, int rank) {
+  // Eager non-capturing fast path: mirror shape dimensions directly to host + stream-ordered H2D
+  // so downstream stack/reshape ops never trigger VALUE_SHAPE_PRODUCER_SYNC. During CUDA graph
+  // capture, cudaWriteSmallHostMirrorAsync returns false and we run the capturable kernel below.
+  if (rank > 0 && rank <= SD_MAX_RANK) {
+    bool mirrored = false;
+    BUILD_SINGLE_SELECTOR(z->dataType(), tryHostMirrorShape,
+                          (context, z, shape::shapeOf(x->shapeInfo()), rank, mirrored),
+                          SD_INTEGER_TYPES);
+    if (mirrored) return;
+  }
+
   // Validated before the bracket opens (rank 0 still gets the one block it always had).
   const dim3 dims = getGridStrideLaunchDims("shape_of", rank > 0 ? rank : 1);
   NDArray::prepareSpecialUse({z}, {});
@@ -103,6 +147,14 @@ static void rankCudaLauncher(LaunchContext* context, const LongType* deviceShape
 }
 
 void rankHelper(LaunchContext* context, NDArray* input, NDArray* output) {
+  {
+    bool mirrored = false;
+    BUILD_SINGLE_SELECTOR(output->dataType(), tryHostMirrorScalar,
+                          (context, output, static_cast<LongType>(input->rankOf()), mirrored),
+                          SD_COMMON_TYPES);
+    if (mirrored) return;
+  }
+
   const dim3 dims = getGridStrideLaunchDims("shape_scalar_ops", 1);
   NDArray::prepareSpecialUse({output}, {});
 
@@ -134,6 +186,14 @@ static void sizeCudaLauncher(LaunchContext* context, const LongType* deviceShape
 }
 
 void sizeHelper(LaunchContext* context, NDArray* input, NDArray* output) {
+  {
+    bool mirrored = false;
+    BUILD_SINGLE_SELECTOR(output->dataType(), tryHostMirrorScalar,
+                          (context, output, input->lengthOf(), mirrored),
+                          SD_COMMON_TYPES);
+    if (mirrored) return;
+  }
+
   const dim3 dims = getGridStrideLaunchDims("shape_scalar_ops", 1);
   NDArray::prepareSpecialUse({output}, {});
 
@@ -165,6 +225,14 @@ static void sizeAtCudaLauncher(LaunchContext* context, const LongType* deviceSha
 }
 
 void sizeAtHelper(LaunchContext* context, NDArray* input, NDArray* output, int dim) {
+  {
+    bool mirrored = false;
+    BUILD_SINGLE_SELECTOR(output->dataType(), tryHostMirrorScalar,
+                          (context, output, input->sizeAt(dim), mirrored),
+                          SD_NUMERIC_TYPES);
+    if (mirrored) return;
+  }
+
   const dim3 dims = getGridStrideLaunchDims("shape_scalar_ops", 1);
   NDArray::prepareSpecialUse({output}, {});
 

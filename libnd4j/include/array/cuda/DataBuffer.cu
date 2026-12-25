@@ -2484,6 +2484,70 @@ void dspBatchSyncBuffersToPrimary(DataBuffer* const* bufs, size_t count) {
 }
 
 ////////////////////////////////////////////////////////////////////////
+bool cudaWriteSmallHostMirrorAsync(DataBuffer* db, const void* srcBytes, size_t numBytes,
+                                   const cudaStream_t* streamPtr) {
+  if (db == nullptr || db->isClosed() || db->isConstant || srcBytes == nullptr ||
+      numBytes == 0 || numBytes > 4096 || streamPtr == nullptr) {
+    return false;
+  }
+  if (static_cast<size_t>(db->getLenInBytes()) < numBytes) {
+    return false;
+  }
+  cudaStream_t stream = *streamPtr;
+  cudaStream_t capStream = DebugHelper::currentCaptureStream();
+  if (DebugHelper::streamIsBeingCaptured(&stream) ||
+      (capStream != nullptr && DebugHelper::streamIsBeingCaptured(&capStream))) {
+    return false;
+  }
+  const int currentDeviceId = AffinityManager::currentDeviceId();
+  if (currentDeviceId < 0) return false;
+  if (stream != nullptr &&
+      streamDevice(stream, currentDeviceId, "cudaWriteSmallHostMirrorAsync") != currentDeviceId) {
+    return false;
+  }
+  db->allocatePrimary();
+  db->allocateSpecial();
+  void* primaryPtr = db->primary();
+  void* specialPtr = db->special();
+  if (primaryPtr == nullptr || specialPtr == nullptr) {
+    return false;
+  }
+  cudaPointerAttributes ptrAttrs{};
+  const cudaError_t attrRes = cudaPointerGetAttributes(&ptrAttrs, specialPtr);
+  if (attrRes != cudaSuccess) {
+    DebugHelper::clearExpectedCudaErrorNoexcept(attrRes, "cudaWriteSmallHostMirrorAsync: cudaPointerGetAttributes");
+    return false;
+  }
+  if (ptrAttrs.type == cudaMemoryTypeDevice && ptrAttrs.device != currentDeviceId) {
+    return false;
+  }
+  if (db->writeEventRecorded()) {
+    db->waitForSpecialWriteEvent(reinterpret_cast<void*>(stream));
+  }
+  // Stream-ordered H2D from the caller's small pageable stack buffer (<= 4096B): CUDA stages
+  // small pageable H2D copies into the driver ring buffer synchronously on the host without any
+  // GPU/stream sync, then DMAs in stream order on `stream`. Since `_primaryBuffer` is not the
+  // H2D source, no recordPrimaryReadPending is needed.
+  const cudaError_t copyErr =
+      memory::CudaMemoryPool::memcpyAsync(specialPtr, srcBytes, numBytes, cudaMemcpyHostToDevice, stream);
+  if (copyErr != cudaSuccess) {
+    DebugHelper::clearExpectedCudaErrorNoexcept(copyErr, "cudaWriteSmallHostMirrorAsync: memcpyAsync");
+    return false;
+  }
+  db->waitPrimaryPending();
+  clearPrimaryReadPending(db);
+  std::memcpy(primaryPtr, srcBytes, numBytes);
+  // Mark host primary authoritative and device special synchronized:
+  //   _writePrimary = T (> _writeSpecial) -> isPrimaryActual() == true, advances lastWriteTick()
+  //   _readSpecial  = T + 1 (> _writePrimary) -> isSpecialActual() == true, calls noteSpecialUse()
+  //   recordSpecialWriteEvent(stream) -> orders cross-stream consumers/frees after `stream`.
+  db->writePrimary();
+  db->readSpecial();
+  db->recordSpecialWriteEvent(reinterpret_cast<void*>(stream));
+  return true;
+}
+
+////////////////////////////////////////////////////////////////////////
 void DataBuffer::syncToSpecial(const bool forceSync) {
   // Nothing to do for null or zero-length buffers
   if (_primaryBuffer == nullptr || _lenInBytes == 0) return;

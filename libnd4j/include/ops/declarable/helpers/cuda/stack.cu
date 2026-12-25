@@ -35,6 +35,10 @@
 #include <legacy/NativeOpExecutioner.h>
 
 namespace sd {
+class DataBuffer;
+bool cudaWriteSmallHostMirrorAsync(DataBuffer* db, const void* srcBytes, size_t numBytes,
+                                   const cudaStream_t* streamPtr);
+
 namespace ops {
 namespace helpers {
 
@@ -112,6 +116,42 @@ static void stack_(LaunchContext* context, const std::vector<NDArray*>& inArrs, 
                    NDArray& output, NDArray& storageOut, const int dim) {
   const int numOfSubArrs = inArrs.size();
   const DataType outputType = output.dataType();
+
+  // Eager non-capturing fast path for small scalar stacks (e.g. [batch, seqLen, heads, headDim]
+  // shape-control vectors from size_at + constants). Packs values on the host and mirrors them
+  // asynchronously to device without PointersManager allocations, stackScalarsCuda launch, or
+  // leaving output device-only (which would otherwise force VALUE_SHAPE_PRODUCER_SYNC + D2H in
+  // downstream reshape/strided_slice). Returns false immediately during CUDA graph capture.
+  if (context != nullptr && numOfSubArrs > 0 && numOfSubArrs <= 16 && !output.isEmpty() && !output.isView() &&
+      output.offset() == 0 && output.lengthOf() == numOfSubArrs &&
+      (numOfSubArrs == 1 || (output.ews() == 1 && output.ordering() == 'c'))) {
+    bool allHostScalarSameType = true;
+    for (int i = 0; i < numOfSubArrs; ++i) {
+      NDArray* arr = inArrs[i];
+      if (arr == nullptr || arr->isEmpty() || arr->lengthOf() != 1 || arr->dataType() != outputType) {
+        allHostScalarSameType = false;
+        break;
+      }
+      auto* db = arr->dataBuffer();
+      if (db == nullptr || db->isClosed() || !db->isPrimaryActual() || db->primary() == nullptr) {
+        allHostScalarSameType = false;
+        break;
+      }
+    }
+    if (allHostScalarSameType) {
+      T hostVals[16];
+      for (int i = 0; i < numOfSubArrs; ++i) {
+        auto* db = storageIn[i]->dataBuffer();
+        db->waitPrimaryPending();
+        hostVals[i] = static_cast<const T*>(db->primary())[storageIn[i]->offset()];
+      }
+      if (::sd::cudaWriteSmallHostMirrorAsync(output.dataBuffer(), hostVals,
+                                              static_cast<size_t>(numOfSubArrs) * sizeof(T),
+                                              context->getCudaStream())) {
+        return;
+      }
+    }
+  }
 
   // The storage views share the originals' DataBuffers, so preparing the originals prepares them too.
   NDArray::prepareSpecialUse({&output}, inArrs);
