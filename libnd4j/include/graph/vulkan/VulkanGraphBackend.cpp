@@ -619,15 +619,21 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
     kernelspec::RegisteredLaneTables tables;
     const bool haveTables = kernelspec::findLaneTables(kernelspec::kEngineVulkan, tables) && tables.traits != nullptr;
     const VulkanDeviceCaps* caps = handle->getDeviceCaps();
-    const bool narrowSubgroupGpu = caps != nullptr && caps->subgroupSize > 0 && caps->subgroupSize <= 16;
+    // Register-constrained 16-wide GPUs without native FP16/INT64/HW-FP32-denorms (Broadcom V3D 4.2,
+    // 64 physical registers, where Mesa V3DV nir_inline_functions inlines SoftFloat32/transcendentals
+    // into the entry point) hang for minutes in VIR register allocation on long fused ranges
+    // (e.g. 16-op spline quadratic with div/sqrt or 7-op erf chains). Modern 16-wide mobile GPUs
+    // with native FP16, INT64, and HW FP32 denorms (e.g. ARM Mali-G715) emit compact hardware ops
+    // with zero SoftFloat32 inlining and benefit heavily from full epilogue fusion
+    // (ggml_qmatmul+swish_mul/sigmoid/add+softplus+multiply, swish+multiply, sigmoid+multiply).
+    const bool softFloatNarrowSubgroupGpu =
+        caps != nullptr && caps->subgroupSize > 0 && caps->subgroupSize <= 16 &&
+        (!caps->fp16 || !caps->int64 || (caps->denormPreserveMask & 0x2u) == 0);
     const LaneRangeCheck check = [&](const LaneSegmentAdmission& candidate,
                                      const kernelspec::DispatchRangePlan& plan) -> std::string {
-      if (narrowSubgroupGpu && candidate.members.size() >= 2) {
-        // Register-constrained 16-wide GPUs (Broadcom V3D 4.2, 64 physical registers,
-        // where Mesa V3DV nir_inline_functions inlines SoftFloat32/transcendentals into
-        // the entry point) hang for minutes in VIR register allocation on long fused
-        // ranges (e.g. 16-op spline quadratic with div/sqrt or 7-op erf chains).
-        // Split ranges centrally by ExprOp cost while keeping desktop GPUs untouched.
+      if (softFloatNarrowSubgroupGpu && candidate.members.size() >= 2) {
+        // Split ranges centrally by ExprOp cost on soft-float V3D-class GPUs while keeping
+        // desktop GPUs and modern HW-denorm 16-wide mobile GPUs untouched.
         if (candidate.members.size() > 4) {
           return "narrow-subgroup device caps fused range length at 4 ops to avoid VIR register-allocator hang";
         }
