@@ -6712,22 +6712,34 @@ class VulkanGatedDeltaRuleToSpirv final
         if (!singleStep) {
           nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, post, 91u));
         }
-        if (singleStep) {
-          const mlir::Value outAddr = sOutRStride == 0 ? sOutBase : addIdx(sOutBase, mulIdx(r, idxConst(sOutRStride)));
-          rewriter.create<mlir::memref::StoreOp>(loc, narrow(post, stateOutElemTy), stateOutMem, mlir::ValueRange{outAddr});
-        } else {
+        if (!singleStep) {
           rewriter.create<mlir::memref::StoreOp>(loc, post, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, c32), tid)});
         }
         qProd[j] = mulOpt(qv, post, fast);
       }
-      if (singleStep && o.commitFlag >= 0 && o.stateIn >= 0) {
-        auto ifC = rewriter.create<mlir::scf::IfOp>(loc, doCommit, /*withElseRegion=*/false);
-        rewriter.setInsertionPointToStart(ifC.thenBlock());
-        for (int j = 0; j < 8; ++j) {
-          const mlir::Value inAddr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(rVals[j], idxConst(sInRStride)));
-          rewriter.create<mlir::memref::StoreOp>(loc, narrow(postVals[j], stateInElemTy), stateInMem, mlir::ValueRange{inAddr});
+      if (singleStep) {
+        if (o.commitFlag >= 0 && o.stateIn >= 0) {
+          // Match CPU/CUDA in-place commit contract: when commitFlag != 0, write ONLY
+          // directly to stateInMem (skipping the dead 18 MB stateOutMem write and the
+          // subsequent 36 MB D2D feedback copy); when commitFlag == 0, write stateOutMem.
+          auto ifC = rewriter.create<mlir::scf::IfOp>(loc, doCommit, /*withElseRegion=*/true);
+          rewriter.setInsertionPointToStart(ifC.thenBlock());
+          for (int j = 0; j < 8; ++j) {
+            const mlir::Value inAddr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(rVals[j], idxConst(sInRStride)));
+            rewriter.create<mlir::memref::StoreOp>(loc, narrow(postVals[j], stateInElemTy), stateInMem, mlir::ValueRange{inAddr});
+          }
+          rewriter.setInsertionPointToStart(ifC.elseBlock());
+          for (int j = 0; j < 8; ++j) {
+            const mlir::Value outAddr = sOutRStride == 0 ? sOutBase : addIdx(sOutBase, mulIdx(rVals[j], idxConst(sOutRStride)));
+            rewriter.create<mlir::memref::StoreOp>(loc, narrow(postVals[j], stateOutElemTy), stateOutMem, mlir::ValueRange{outAddr});
+          }
+          rewriter.setInsertionPointAfter(ifC);
+        } else {
+          for (int j = 0; j < 8; ++j) {
+            const mlir::Value outAddr = sOutRStride == 0 ? sOutBase : addIdx(sOutBase, mulIdx(rVals[j], idxConst(sOutRStride)));
+            rewriter.create<mlir::memref::StoreOp>(loc, narrow(postVals[j], stateOutElemTy), stateOutMem, mlir::ValueRange{outAddr});
+          }
         }
-        rewriter.setInsertionPointAfter(ifC);
       }
       if (o.prefix >= 0) {
         auto ifPref = rewriter.create<mlir::scf::IfOp>(loc, checkpoint, /*withElseRegion=*/false);
@@ -6789,14 +6801,18 @@ class VulkanGatedDeltaRuleToSpirv final
       const mlir::Value r = splitR ? addIdx(rStart, rLocal) : rLocal;
       const mlir::Value finalVal = rewriter.create<mlir::memref::LoadOp>(
           loc, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, c32), tid)});
-      const mlir::Value outAddr = sOutRStride == 0 ? sOutBase : addIdx(sOutBase, mulIdx(r, idxConst(sOutRStride)));
-      rewriter.create<mlir::memref::StoreOp>(loc, narrow(finalVal, stateOutElemTy), stateOutMem, mlir::ValueRange{outAddr});
       if (o.commitFlag >= 0 && o.stateIn >= 0) {
-        auto ifC = rewriter.create<mlir::scf::IfOp>(loc, doCommit, /*withElseRegion=*/false);
+        auto ifC = rewriter.create<mlir::scf::IfOp>(loc, doCommit, /*withElseRegion=*/true);
         rewriter.setInsertionPointToStart(ifC.thenBlock());
         const mlir::Value inAddr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(r, idxConst(sInRStride)));
         rewriter.create<mlir::memref::StoreOp>(loc, narrow(finalVal, stateInElemTy), stateInMem, mlir::ValueRange{inAddr});
+        rewriter.setInsertionPointToStart(ifC.elseBlock());
+        const mlir::Value outAddr = sOutRStride == 0 ? sOutBase : addIdx(sOutBase, mulIdx(r, idxConst(sOutRStride)));
+        rewriter.create<mlir::memref::StoreOp>(loc, narrow(finalVal, stateOutElemTy), stateOutMem, mlir::ValueRange{outAddr});
         rewriter.setInsertionPointAfter(ifC);
+      } else {
+        const mlir::Value outAddr = sOutRStride == 0 ? sOutBase : addIdx(sOutBase, mulIdx(r, idxConst(sOutRStride)));
+        rewriter.create<mlir::memref::StoreOp>(loc, narrow(finalVal, stateOutElemTy), stateOutMem, mlir::ValueRange{outAddr});
       }
       rewriter.setInsertionPointAfter(storeOut);
     }
@@ -26119,7 +26135,10 @@ namespace {
 // guards on scalar/wgHoist/preloadFlat4/vec4ContigNarrow); (2) emitV3d16x16Conv1d restores -102's
 // fast hoisted coords/strides + unpredicated loadIf.thenBlock (removing per-K-tile shapeTable/shParams
 // reloads, 4th SMEM buffer, and 4th barrier) while keeping v3dConvPad=16 (64B TMU aligned SMEM).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v199";
+// v200: Zero-copy in-place GDN state commit on Vulkan: when commitFlag != 0, gated_delta_rule_with_prefix
+// writes updated state ONLY directly to stateInMem (skipping the dead 18 MB stateOutMem write and the
+// subsequent 36 MB D2D feedback copy on every prefill and decode token).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v200";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();

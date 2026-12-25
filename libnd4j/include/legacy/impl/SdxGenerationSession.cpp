@@ -1161,6 +1161,7 @@ struct sdx_generation_session {
   int decodePositionOffsetPlanIndex = -1;
   int decodeCachePositionPlanIndex = -1;
   int decodeActualSequenceLengthPlanIndex = -1;
+  int decodeRecurrentCommitFlagPlanIndex = -1;
   int decodeLogitsOutputIndex = -1;
 
   std::unique_ptr<NDArray> dummyEmbedding;
@@ -1240,6 +1241,7 @@ void destroyExecutionState(sdx_generation_session_t* session) {
   session->decodePositionOffsetPlanIndex = -1;
   session->decodeCachePositionPlanIndex = -1;
   session->decodeActualSequenceLengthPlanIndex = -1;
+  session->decodeRecurrentCommitFlagPlanIndex = -1;
   session->decodeLogitsOutputIndex = -1;
   session->hasPrompt = false;
   session->decodeReady = false;
@@ -1648,6 +1650,36 @@ bool tryRunPrefillDirectPlan(
     return false;
   }
 
+  NDArray* recurrentCommitFlag =
+      session->decodeRecurrentCommitFlagPlanIndex >= 0
+          ? sd::dsp::runtime::detail::contextPlanInputArray(
+                session->decodeContext, session->decodeRecurrentCommitFlagPlanIndex)
+          : nullptr;
+  const bool inPlaceGdnCommit =
+      recurrentCommitFlag != nullptr &&
+      !session->decodeGdnStatePlanIndices.empty() &&
+      plan->steadyStateFastPathReady();
+  struct DirectPrefillCommitFlagGuard {
+    NDArray* flag = nullptr;
+    bool active = false;
+    void enable() {
+      if (flag == nullptr || active) return;
+      flag->p(0, static_cast<int32_t>(1));
+      flag->syncToDevice();
+      active = true;
+    }
+    ~DirectPrefillCommitFlagGuard() {
+      if (flag != nullptr && active) {
+        flag->p(0, static_cast<int32_t>(0));
+        flag->syncToDevice();
+        active = false;
+      }
+    }
+  } commitFlagGuard{recurrentCommitFlag, false};
+  if (inPlaceGdnCommit) {
+    plan->markExternalInputVariable(session->decodeRecurrentCommitFlagPlanIndex);
+  }
+
   std::vector<NDArray*> extInputs(static_cast<size_t>(numInputs), nullptr);
   for (int32_t i = 0; i < numInputs; ++i) {
     extInputs[static_cast<size_t>(i)] = extCtx->array(i);
@@ -1664,6 +1696,9 @@ bool tryRunPrefillDirectPlan(
   recurrentPairs.reserve(session->metadata.recurrentStates.size());
   std::vector<bool> deliverOutputs(static_cast<size_t>(numOutputs), false);
   for (const auto& state : session->metadata.recurrentStates) {
+    if (inPlaceGdnCommit && state.kind == TextGenerationRecurrentStateKind::GDN) {
+      continue;
+    }
     const int32_t inIdx =
         sd::dsp::runtime::detail::contextPlanInputIndex(session->decodeContext, state.input);
     int32_t outIdx = -1;
@@ -1684,6 +1719,11 @@ bool tryRunPrefillDirectPlan(
     mask->p(static_cast<LongType>(i), 0.0);
   }
   mask->syncToDevice();
+  actualLength->p(0, static_cast<LongType>(1));
+  actualLength->syncToDevice();
+  if (inPlaceGdnCommit) {
+    commitFlagGuard.enable();
+  }
 
   std::vector<NDArray*> planOutputs(static_cast<size_t>(numOutputs), nullptr);
   void* stream = sd::graph::dspHasDeviceMemory()
@@ -1702,20 +1742,19 @@ bool tryRunPrefillDirectPlan(
   for (int32_t index = startIndex; index < promptCount; ++index) {
     if (cancellationRequested(session, callbacks)) break;
     const bool isLastToken = (index + 1 == promptCount);
-    // Batch the step's 5 H2D parameter uploads, recorded Vulkan replay, 36 D2D
-    // recurrent state copies, and (on the last prompt token) sampler kernels
-    // into a single vkQueueSubmit with zero intermediate GPU->CPU stalls.
+    // Batch the step's 4 H2D parameter uploads, recorded Vulkan replay, conv D2D
+    // recurrent state copies (GDN states commit in-place when inPlaceGdnCommit is
+    // active), and (on the last prompt token) sampler kernels into a single
+    // vkQueueSubmit with zero intermediate GPU->CPU stalls.
     ScopedVulkanDeferredStepBatch deferredBatch;
     inputIds->p(0, static_cast<LongType>(prompt[index]));
     mask->p(static_cast<LongType>(index), 0.0);
     positionOffset->p(0, static_cast<LongType>(index));
     cachePosition->p(0, static_cast<LongType>(index));
-    actualLength->p(0, static_cast<LongType>(1));
     inputIds->syncToDevice();
     mask->syncToDevice();
     positionOffset->syncToDevice();
     cachePosition->syncToDevice();
-    actualLength->syncToDevice();
 
     deliverOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)] = isLastToken;
     sd::Status planStatus = plan->executeSteadyState(
@@ -2098,6 +2137,19 @@ bool resolveDecodePlanBindings(
           session->metadata.actualSequenceLength,
           &session->decodeActualSequenceLengthPlanIndex)) {
     return false;
+  }
+
+  session->decodeRecurrentCommitFlagPlanIndex = -1;
+  if (!session->metadata.recurrentCommitFlag.empty()) {
+    const int flagIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
+        session->decodeContext, session->metadata.recurrentCommitFlag);
+    if (flagIdx >= 0) {
+      session->decodeRecurrentCommitFlagPlanIndex = flagIdx;
+      if (auto* plan = sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+          plan != nullptr) {
+        plan->markExternalInputVariable(flagIdx);
+      }
+    }
   }
 
   session->decodeKvPlanIndices.clear();
@@ -2681,6 +2733,12 @@ sdx_status_t runNativeDecode(
           : session->decodeConvStateOutputIndices.data();
   config.numConvStatePairs =
       static_cast<int>(session->decodeConvStatePlanIndices.size());
+  config.recurrentCommitFlag =
+      session->decodeRecurrentCommitFlagPlanIndex >= 0
+          ? sd::dsp::runtime::detail::contextPlanInputArray(
+                session->decodeContext,
+                session->decodeRecurrentCommitFlagPlanIndex)
+          : nullptr;
   config.sampleConfig =
       sampleConfig(
           policy, session->metadata, session->totalGenerated);

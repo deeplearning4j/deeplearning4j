@@ -1079,13 +1079,33 @@ void autoregressiveDecode(
 
     // In-place GDN state commit flag (DecodeConfig::recurrentCommitFlag): same wiring
     // contract as the CUDA loop - the flag must be the target plan's own external input,
-    // marked VARIABLE, and held at 0 except around a steady-state scalar step where
+    // marked VARIABLE, and held at 0 except during steady-state scalar steps where
     // executeSteadyState() applies each GDN op once so it commits directly into stateIn.
+    struct RecurrentCommitFlagGuard {
+        NDArray* flag = nullptr;
+        int32_t value = 0;
+        void set(int32_t next) {
+            if (flag == nullptr || value == next) return;
+            flag->p(0, next);
+            flag->syncToDevice();
+            value = next;
+        }
+        ~RecurrentCommitFlagGuard() {
+            if (flag != nullptr && value != 0) {
+                flag->p(0, static_cast<int32_t>(0));
+                flag->syncToDevice();
+                value = 0;
+            }
+        }
+    } recurrentCommitGuard;
     if (config->recurrentCommitFlag != nullptr) {
         NDArray* recurrentCommitFlag = config->recurrentCommitFlag;
         int flagExtIdx = -1;
         for (int i = 0; i < numExtInputs && flagExtIdx < 0; ++i) {
-            if (extInputs[i] != nullptr && extInputs[i]->buffer() == recurrentCommitFlag->buffer()) {
+            if (extInputs[i] != nullptr &&
+                (extInputs[i] == recurrentCommitFlag ||
+                 (extInputs[i]->dataBuffer() != nullptr &&
+                  extInputs[i]->dataBuffer() == recurrentCommitFlag->dataBuffer()))) {
                 flagExtIdx = i;
             }
         }
@@ -1094,6 +1114,9 @@ void autoregressiveDecode(
                      "of the target plan");
         plan->markExternalInputVariable(flagExtIdx);
         recurrentCommitFlag->p(0, static_cast<int32_t>(0));
+        recurrentCommitFlag->syncToDevice();
+        recurrentCommitGuard.flag = recurrentCommitFlag;
+        recurrentCommitGuard.value = 0;
     }
 
     // ── ADR 0106 Phase 1: window substrate ──────────────────────────────────
@@ -2270,25 +2293,20 @@ void autoregressiveDecode(
         const auto tStepBegin = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
         const auto targetSettledBefore = decode::SettledSteps::before(plan);
         plan->bindRandomGenerator(planRandomGenerator);
-#if !defined(SD_VULKAN)
-        // Scalar steady-state step on CPU: executeSteadyState() applies each GDN op once,
-        // so commit directly into stateIn (skipping both stateOut RFO reads and the 18 MB copy).
+        // Scalar steady-state step (CPU & Vulkan): executeSteadyState() applies each GDN op once,
+        // so commit directly into stateIn (skipping both stateOut writes and the 18 MB copy).
+        // On Vulkan, recurrentCommitGuard only syncs on 0<->1 transitions (once per loop, 0 per step).
         const bool inPlaceRecurrentCommit = config->recurrentCommitFlag != nullptr
             && !(useSpeculative_cpu && proposedCount_cpu > 0)
             && plan->steadyStateFastPathReady();
-        if (inPlaceRecurrentCommit) {
-            config->recurrentCommitFlag->p(0, static_cast<int32_t>(1));
-        }
-#else
-        const bool inPlaceRecurrentCommit = false;
-#endif
+        recurrentCommitGuard.set(inPlaceRecurrentCommit ? 1 : 0);
         Status planStatus = plan->executeSteadyState(
             extInputs, numExtInputs,
             planOutputs, numPlanOutputs,
             nullptr, &planOutputsRead);
 #if !defined(SD_VULKAN)
         if (inPlaceRecurrentCommit) {
-            config->recurrentCommitFlag->p(0, static_cast<int32_t>(0));
+            recurrentCommitGuard.set(0);
         }
 #endif
         const auto tAfterPlan = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
