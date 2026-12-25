@@ -346,11 +346,28 @@ CanonicalCarrierMlirCache& canonicalCarrierMlirCache() {
   return *cache;
 }
 
+std::atomic<uint64_t> gCompileCachesTrimEpoch{1};
+std::atomic<uint64_t> gDynamicTemplateCacheVersion{1};
+
 std::shared_ptr<const std::string> cachedCanonicalCarrierMlir(const std::vector<std::string>& carrierTypes,
                                                               const std::string& carrierEncodedSlot,
                                                               size_t stageIndex) {
   const uint64_t stamp = kernelspec::emissionOracleStamp();
-  std::string key;
+  const uint64_t trimEpoch = gCompileCachesTrimEpoch.load(std::memory_order_acquire);
+  struct TlsCarrierMlirCache {
+    uint64_t oracleStamp = 0;
+    uint64_t trimEpoch = 0;
+    std::string keyBuf;
+    std::unordered_map<std::string, std::shared_ptr<const std::string>> entries;
+  };
+  thread_local TlsCarrierMlirCache tlsCache;
+  if (tlsCache.oracleStamp != stamp || tlsCache.trimEpoch != trimEpoch) {
+    tlsCache.entries.clear();
+    tlsCache.oracleStamp = stamp;
+    tlsCache.trimEpoch = trimEpoch;
+  }
+  std::string& key = tlsCache.keyBuf;
+  key.clear();
   key.reserve(carrierEncodedSlot.size() + carrierTypes.size() * 24u + 16u);
   key.append(std::to_string(stageIndex));
   key.push_back('|');
@@ -361,6 +378,11 @@ std::shared_ptr<const std::string> cachedCanonicalCarrierMlir(const std::vector<
   key.push_back('|');
   key.append(carrierEncodedSlot);
 
+  auto tlsIt = tlsCache.entries.find(key);
+  if (tlsIt != tlsCache.entries.end()) {
+    return tlsIt->second;
+  }
+
   auto& cache = canonicalCarrierMlirCache();
   {
     std::lock_guard<std::mutex> lock(cache.mutex);
@@ -370,6 +392,8 @@ std::shared_ptr<const std::string> cachedCanonicalCarrierMlir(const std::vector<
     } else {
       auto it = cache.entries.find(key);
       if (it != cache.entries.end()) {
+        if (tlsCache.entries.size() >= kMaxCanonicalCarrierMlirEntries) tlsCache.entries.clear();
+        tlsCache.entries.emplace(key, it->second);
         return it->second;
       }
     }
@@ -377,11 +401,15 @@ std::shared_ptr<const std::string> cachedCanonicalCarrierMlir(const std::vector<
   auto built = std::make_shared<std::string>(
       kernelspec::spirvRowDispatchCarrier(carrierTypes, carrierEncodedSlot, stageIndex));
   if (!built->empty()) {
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    if (cache.oracleStamp == stamp) {
-      if (cache.entries.size() >= kMaxCanonicalCarrierMlirEntries) cache.entries.clear();
-      cache.entries.emplace(std::move(key), built);
+    {
+      std::lock_guard<std::mutex> lock(cache.mutex);
+      if (cache.oracleStamp == stamp) {
+        if (cache.entries.size() >= kMaxCanonicalCarrierMlirEntries) cache.entries.clear();
+        cache.entries.emplace(key, built);
+      }
     }
+    if (tlsCache.entries.size() >= kMaxCanonicalCarrierMlirEntries) tlsCache.entries.clear();
+    tlsCache.entries.emplace(key, built);
   }
   return built;
 }
@@ -674,14 +702,19 @@ bool rowMayHaveHostRuntimeGuard(const kernelspec::KernelSpec* row) {
 
 bool isDenseNarrowDynamicTemplateOperand(const kernelspec::SlotOperand& op,
                                          bool allowStridedPositiveSlice,
+                                         bool allowScalar,
                                          LongType& outTotalRows) {
-  if (op.shape.empty() || (op.order != 'c' && op.shape.size() > 1u) || op.flaggedEmpty ||
+  if ((op.shape.empty() && !allowScalar) || (op.order != 'c' && op.shape.size() > 1u) || op.flaggedEmpty ||
       op.quantFormat != kernelspec::QuantFormat::NONE ||
       op.valuesKeyed || op.valuesPending || op.keyedRangeKnown ||
       op.values.size() > 64u ||
       ((!op.values.empty() || op.valuesKnown) && op.inputRole != sd::ops::InputRole::DATA) ||
       op.strides.size() != op.shape.size()) {
     return false;
+  }
+  if (op.shape.empty()) {
+    outTotalRows = 1;
+    return true;
   }
   LongType running = 1;
   LongType maxOffset = 0;
@@ -718,12 +751,16 @@ bool canUseDynamicExtentTemplate(const kernelspec::SlotDescriptor& described, Lo
   for (uint8_t opt : described.optionalOutputs) {
     if (opt != 0) return false;
   }
-  const bool allowStridedInput = (described.opName == "conv1d" || described.opName == "deconv2d");
+  const bool allowStridedInput =
+      (described.opName == "conv1d" || described.opName == "deconv2d" || described.iArgs.empty());
   LongType dummy = 0;
   for (const auto& inp : described.inputs) {
-    if (!isDenseNarrowDynamicTemplateOperand(inp, allowStridedInput, dummy)) return false;
+    if (!isDenseNarrowDynamicTemplateOperand(inp, allowStridedInput, /*allowScalar=*/described.iArgs.empty(), dummy)) {
+      return false;
+    }
   }
-  return isDenseNarrowDynamicTemplateOperand(described.outputs[0], /*allowStridedPositiveSlice=*/false, outTotalRows);
+  return isDenseNarrowDynamicTemplateOperand(
+      described.outputs[0], /*allowStridedPositiveSlice=*/false, /*allowScalar=*/false, outTotalRows);
 }
 
 void normalizeSizeOneStridesC(kernelspec::SlotOperand& op) {
@@ -1608,6 +1645,8 @@ SD_LIB_HIDDEN void vulkanSegmentRecorderTrimCompileCaches() {
     std::lock_guard<std::mutex> lock(cache.mutex);
     cache.entries.clear();
   }
+  gCompileCachesTrimEpoch.fetch_add(1, std::memory_order_release);
+  gDynamicTemplateCacheVersion.fetch_add(1, std::memory_order_release);
 }
 
 // Wave 16C: per-recorder thread-local evidence deduplication (mirrors
@@ -4644,19 +4683,43 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       }
     }
   }
-  std::string dispatchCacheKey;
+  thread_local std::string tlsDispatchKeyBuf;
+  std::string& dispatchCacheKey = tlsDispatchKeyBuf;
+  dispatchCacheKey.clear();
   uint64_t dispatchOracleStamp = kernelspec::emissionOracleStamp();
+  const uint64_t dispatchTrimEpoch = gCompileCachesTrimEpoch.load(std::memory_order_acquire);
+  struct TlsRecordDispatchCache {
+    uint64_t oracleStamp = 0;
+    uint64_t trimEpoch = 0;
+    std::unordered_map<std::string, std::shared_ptr<const CachedRecordOpDispatch>> entries;
+  };
+  thread_local TlsRecordDispatchCache tlsRecDispatchCache;
+  if (tlsRecDispatchCache.oracleStamp != dispatchOracleStamp ||
+      tlsRecDispatchCache.trimEpoch != dispatchTrimEpoch) {
+    tlsRecDispatchCache.entries.clear();
+    tlsRecDispatchCache.oracleStamp = dispatchOracleStamp;
+    tlsRecDispatchCache.trimEpoch = dispatchTrimEpoch;
+  }
   std::shared_ptr<const CachedRecordOpDispatch> cachedRecordDispatch;
   if (canCacheRecordDispatch) {
     appendSlotDescriptorBinaryKey(dispatchCacheKey, described, /*scrubDynamicExtents=*/false);
-    auto& dCache = recordOpDispatchCache();
-    std::lock_guard<std::mutex> lock(dCache.mutex);
-    if (dCache.oracleStamp != dispatchOracleStamp) {
-      dCache.entries.clear();
-      dCache.oracleStamp = dispatchOracleStamp;
+    auto tlsIt = tlsRecDispatchCache.entries.find(dispatchCacheKey);
+    if (tlsIt != tlsRecDispatchCache.entries.end()) {
+      cachedRecordDispatch = tlsIt->second;
     } else {
-      auto it = dCache.entries.find(dispatchCacheKey);
-      if (it != dCache.entries.end()) cachedRecordDispatch = it->second;
+      auto& dCache = recordOpDispatchCache();
+      std::lock_guard<std::mutex> lock(dCache.mutex);
+      if (dCache.oracleStamp != dispatchOracleStamp) {
+        dCache.entries.clear();
+        dCache.oracleStamp = dispatchOracleStamp;
+      } else {
+        auto it = dCache.entries.find(dispatchCacheKey);
+        if (it != dCache.entries.end()) {
+          cachedRecordDispatch = it->second;
+          if (tlsRecDispatchCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) tlsRecDispatchCache.entries.clear();
+          tlsRecDispatchCache.entries.emplace(dispatchCacheKey, cachedRecordDispatch);
+        }
+      }
     }
   }
   std::shared_ptr<CachedRecordOpDispatch> freshRecordDispatch;
@@ -4664,13 +4727,44 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   std::string carriedCacheKey;
   bool canUseDynTemplate = false;
   LongType dynTemplateOutRows = 0;
-  std::string dynTemplateKey;
+  thread_local std::string tlsDynTemplateKeyBuf;
+  std::string& dynTemplateKey = tlsDynTemplateKeyBuf;
+  dynTemplateKey.clear();
   if (!cachedRecordDispatch && canCacheRecordDispatch && !kernelspec::kernelSpecCensusProbeActive() &&
       canUseDynamicExtentTemplate(described, dynTemplateOutRows)) {
     canUseDynTemplate = true;
     appendSlotDescriptorBinaryKey(dynTemplateKey, described, /*scrubDynamicExtents=*/true);
     std::shared_ptr<const CachedDynamicExtentTemplate> tmpl;
-    {
+    struct TlsDynTemplateCache {
+      uint64_t oracleStamp = 0;
+      uint64_t version = 0;
+      std::unordered_map<std::string, std::vector<std::shared_ptr<const CachedDynamicExtentTemplate>>> entries;
+    };
+    thread_local TlsDynTemplateCache tlsDynCache;
+    const uint64_t dynVer = gDynamicTemplateCacheVersion.load(std::memory_order_acquire);
+    if (tlsDynCache.oracleStamp != dispatchOracleStamp || tlsDynCache.version != dynVer) {
+      tlsDynCache.entries.clear();
+      tlsDynCache.oracleStamp = dispatchOracleStamp;
+      tlsDynCache.version = dynVer;
+    }
+    auto matchBucket = [&](const std::vector<std::shared_ptr<const CachedDynamicExtentTemplate>>& bucket) {
+      for (const auto& cand : bucket) {
+        if (!cand) continue;
+        if (cand->describedDispatch.kind == kernelspec::RowProgramKind::CONVOLUTION) {
+          if (matchConvDynamicTemplate(*cand, described)) {
+            tmpl = cand;
+            break;
+          }
+        } else {
+          tmpl = cand;
+          break;
+        }
+      }
+    };
+    auto tlsIt = tlsDynCache.entries.find(dynTemplateKey);
+    if (tlsIt != tlsDynCache.entries.end()) {
+      matchBucket(tlsIt->second);
+    } else {
       auto& tCache = dynamicExtentTemplateCache();
       std::lock_guard<std::mutex> lock(tCache.mutex);
       if (tCache.oracleStamp != dispatchOracleStamp) {
@@ -4679,59 +4773,50 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       } else {
         auto it = tCache.entries.find(dynTemplateKey);
         if (it != tCache.entries.end()) {
-          for (const auto& cand : it->second) {
-            if (!cand) continue;
-            if (cand->describedDispatch.kind == kernelspec::RowProgramKind::CONVOLUTION) {
-              if (matchConvDynamicTemplate(*cand, described)) {
-                tmpl = cand;
-                break;
-              }
-            } else {
-              tmpl = cand;
-              break;
-            }
-          }
+          if (tlsDynCache.entries.size() >= kMaxCarriedDispatchCacheEntries) tlsDynCache.entries.clear();
+          tlsDynCache.entries.emplace(dynTemplateKey, it->second);
+          matchBucket(it->second);
         }
       }
     }
     if (tmpl) {
       freshRecordDispatch = std::make_shared<CachedRecordOpDispatch>();
-      freshRecordDispatch->describedDispatch = tmpl->describedDispatch;
-      freshRecordDispatch->describedDispatch.slot = described;
-      if (freshRecordDispatch->describedDispatch.kind == kernelspec::RowProgramKind::MAP) {
-        freshRecordDispatch->describedDispatch.map.space = described.outputs[0].shape;
+      CachedRecordOpDispatch& dst = *freshRecordDispatch;
+      dst.describedDispatch = tmpl->describedDispatch;
+      dst.describedDispatch.slot = described;
+      if (dst.describedDispatch.kind == kernelspec::RowProgramKind::MAP) {
+        dst.describedDispatch.map.space = described.outputs[0].shape;
       }
-      freshRecordDispatch->carried = tmpl->carried;
+      dst.carried = tmpl->carried;
       for (size_t i = 0; i < described.inputs.size(); ++i) {
-        freshRecordDispatch->carried.inputs[i].shape = described.inputs[i].shape;
-        freshRecordDispatch->carried.inputs[i].strides = described.inputs[i].strides;
-        normalizeSizeOneStridesC(freshRecordDispatch->carried.inputs[i]);
+        dst.carried.inputs[i].shape = described.inputs[i].shape;
+        dst.carried.inputs[i].strides = described.inputs[i].strides;
+        normalizeSizeOneStridesC(dst.carried.inputs[i]);
       }
-      freshRecordDispatch->carried.outputs[0].shape = described.outputs[0].shape;
-      freshRecordDispatch->carried.outputs[0].strides = described.outputs[0].strides;
-      normalizeSizeOneStridesC(freshRecordDispatch->carried.outputs[0]);
-      freshRecordDispatch->dispatch = tmpl->dispatch;
-      freshRecordDispatch->dispatch.slot = freshRecordDispatch->carried;
-      if (freshRecordDispatch->dispatch.kind == kernelspec::RowProgramKind::MAP) {
-        freshRecordDispatch->dispatch.map.space = freshRecordDispatch->carried.outputs[0].shape;
+      dst.carried.outputs[0].shape = described.outputs[0].shape;
+      dst.carried.outputs[0].strides = described.outputs[0].strides;
+      normalizeSizeOneStridesC(dst.carried.outputs[0]);
+      dst.dispatch = tmpl->dispatch;
+      dst.dispatch.slot = dst.carried;
+      if (dst.dispatch.kind == kernelspec::RowProgramKind::MAP) {
+        dst.dispatch.map.space = dst.carried.outputs[0].shape;
       }
-      freshRecordDispatch->stages = tmpl->stages;
-      if (!freshRecordDispatch->stages.stages[0].space.empty()) {
-        freshRecordDispatch->stages.stages[0].space = described.outputs[0].shape;
+      dst.stages = tmpl->stages;
+      if (!dst.stages.stages[0].space.empty()) {
+        dst.stages.stages[0].space = described.outputs[0].shape;
       }
-      freshRecordDispatch->stages.stages[0].rows = dynTemplateOutRows;
-      freshRecordDispatch->kernel = tmpl->kernel;
+      dst.stages.stages[0].rows = dynTemplateOutRows;
+      dst.kernel = tmpl->kernel;
       for (size_t i = 0; i < described.inputs.size(); ++i) {
-        freshRecordDispatch->kernel.inputs[i].shape = freshRecordDispatch->carried.inputs[i].shape;
-        freshRecordDispatch->kernel.inputs[i].strides = freshRecordDispatch->carried.inputs[i].strides;
+        dst.kernel.inputs[i].shape = dst.carried.inputs[i].shape;
+        dst.kernel.inputs[i].strides = dst.carried.inputs[i].strides;
       }
-      freshRecordDispatch->kernel.outputs[0].shape = freshRecordDispatch->carried.outputs[0].shape;
-      freshRecordDispatch->kernel.outputs[0].strides = freshRecordDispatch->carried.outputs[0].strides;
-      freshRecordDispatch->hasStagesAndKernel = true;
+      dst.kernel.outputs[0].shape = dst.carried.outputs[0].shape;
+      dst.kernel.outputs[0].strides = dst.carried.outputs[0].strides;
+      dst.hasStagesAndKernel = true;
+      dst.hasDynamicCanonical = tmpl->hasCanonical;
       if (tmpl->hasCanonical) {
-        freshRecordDispatch->hasDynamicCanonical = true;
-        freshRecordDispatch->dynamicCanonicalSlot = tmpl->canonicalSlot;
-        freshRecordDispatch->dynamicCanonicalEncodedSlot = tmpl->canonicalEncodedSlot;
+        dst.dynamicCanonicalEncodedSlot = tmpl->canonicalEncodedSlot;
       }
     }
   }
@@ -5150,21 +5235,29 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         freshRecordDispatch->hasStagesAndKernel = true;
       }
       if (canCacheRecordDispatch) {
-        auto& dCache = recordOpDispatchCache();
-        std::lock_guard<std::mutex> lock(dCache.mutex);
-        if (dCache.oracleStamp == dispatchOracleStamp) {
-          if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
-          dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+        {
+          auto& dCache = recordOpDispatchCache();
+          std::lock_guard<std::mutex> lock(dCache.mutex);
+          if (dCache.oracleStamp == dispatchOracleStamp) {
+            if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
+            dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+          }
         }
+        if (tlsRecDispatchCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) tlsRecDispatchCache.entries.clear();
+        tlsRecDispatchCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
       }
     }
   } else if (canCacheRecordDispatch && !cachedRecordDispatch && freshRecordDispatch != nullptr && !fusedStft) {
-    auto& dCache = recordOpDispatchCache();
-    std::lock_guard<std::mutex> lock(dCache.mutex);
-    if (dCache.oracleStamp == dispatchOracleStamp) {
-      if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
-      dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+    {
+      auto& dCache = recordOpDispatchCache();
+      std::lock_guard<std::mutex> lock(dCache.mutex);
+      if (dCache.oracleStamp == dispatchOracleStamp) {
+        if (dCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) dCache.entries.clear();
+        dCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
+      }
     }
+    if (tlsRecDispatchCache.entries.size() >= kMaxRecordOpDispatchCacheEntries) tlsRecDispatchCache.entries.clear();
+    tlsRecDispatchCache.entries.emplace(dispatchCacheKey, freshRecordDispatch);
   }
   const kernelspec::KernelStages& stages =
       activeRecordDispatch.carriedRef
@@ -5756,6 +5849,22 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   double opStageUs = 0.0;
   std::vector<PreparedStage> preparedStages(fusedStft ? 1 : stages.stages.size());
   ContentDigest programArtifact;
+  size_t programArtifactParts = 0;
+  std::string singleArtifactId;
+  auto addProgramArtifactPart = [&](const std::string& id) {
+    if (programArtifactParts == 0) {
+      singleArtifactId = id;
+      programArtifactParts = 1;
+      return;
+    }
+    if (programArtifactParts == 1) {
+      const std::string first = std::to_string(singleArtifactId.size()) + ":" + singleArtifactId;
+      programArtifact.update(first.data(), first.size());
+    }
+    const std::string part = std::to_string(id.size()) + ":" + id;
+    programArtifact.update(part.data(), part.size());
+    ++programArtifactParts;
+  };
   bool reusedEveryStage = true;
   bool recordedAnyStage = false;
   for (size_t entry = 0; entry < launchOrder.size(); ++entry) {
@@ -5826,8 +5935,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       }
       if (!ok) return fail(lastRecordFailureReason_);
       if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
-      const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
-      programArtifact.update(part.data(), part.size());
+      addProgramArtifactPart(compiled.artifactIdentity);
       stageDigested[0] = 1;
       stageTiers[0] = compiled.cacheTier;
       reusedAnyStage = reusedAnyStage || compiled.cacheReused;
@@ -5889,14 +5997,14 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     writes.push_back(0);
     kernelspec::SlotDescriptor carrierSlot;
     std::vector<std::string> carrierTypes;
-    std::string carrierEncodedSlot;
+    std::string carrierEncodedSlotStorage;
+    const std::string* carrierEncodedSlotPtr = &carrierEncodedSlotStorage;
     const auto tCanon0 = timingDiag ? RecClock::now() : RecClock::time_point{};
     bool useCanonicalCarrier = false;
     bool hitCanonicalCache = false;
     if (s == 0 && allBackingNarrow && activeRecordDispatch.hasDynamicCanonical) {
       useCanonicalCarrier = true;
-      carrierSlot = activeRecordDispatch.dynamicCanonicalSlot;
-      carrierEncodedSlot = activeRecordDispatch.dynamicCanonicalEncodedSlot;
+      carrierEncodedSlotPtr = &activeRecordDispatch.dynamicCanonicalEncodedSlot;
       applyCanonicalizedCarrierTypes(types, argumentCanonicalizable, /*canonicalizeScratchArg=*/false, carrierTypes);
       hitCanonicalCache = true;
     } else if (activeRecordDispatch.carriedRef != nullptr) {
@@ -5906,8 +6014,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
         if (ce.stageIndex == s && ce.allBackingNarrow == allBackingNarrow) {
           useCanonicalCarrier = ce.eligible;
           if (ce.eligible) {
-            carrierSlot = ce.slot;
-            carrierEncodedSlot = ce.encodedSlot;
+            carrierEncodedSlotStorage = ce.encodedSlot;
             applyCanonicalizedCarrierTypes(types, argumentCanonicalizable, ce.canonicalizeScratchArg, carrierTypes);
           }
           hitCanonicalCache = true;
@@ -5918,7 +6025,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     if (!hitCanonicalCache) {
       useCanonicalCarrier = canonicalizeRuntimeExtentsCarrier(
           carried, dispatch, kernel, stages, s, tables.traits(tables.accessor), types,
-          argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes, &carrierEncodedSlot);
+          argumentCanonicalizable, allBackingNarrow, carrierSlot, carrierTypes, &carrierEncodedSlotStorage);
       if (activeRecordDispatch.carriedRef != nullptr) {
         const auto& cref = *activeRecordDispatch.carriedRef;
         CachedCanonicalStage ce;
@@ -5929,8 +6036,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
             useCanonicalCarrier && dispatch.kind == kernelspec::RowProgramKind::DENSE_RECURRENCE &&
             !stage.scratch.empty();
         if (useCanonicalCarrier) {
-          ce.slot = carrierSlot;
-          ce.encodedSlot = carrierEncodedSlot;
+          ce.encodedSlot = carrierEncodedSlotStorage;
         }
         std::lock_guard<std::mutex> cl(cref.canonicalMutex);
         bool exists = false;
@@ -5994,8 +6100,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           tmpl->kernel = kernel;
           tmpl->hasCanonical = true;
           tmpl->convTileTier = storeConvTileTier;
-          tmpl->canonicalSlot = carrierSlot;
-          tmpl->canonicalEncodedSlot = carrierEncodedSlot;
+          tmpl->canonicalEncodedSlot = carrierEncodedSlotStorage;
           auto& tCache = dynamicExtentTemplateCache();
           std::lock_guard<std::mutex> lock(tCache.mutex);
           if (tCache.oracleStamp == dispatchOracleStamp) {
@@ -6010,11 +6115,13 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
             }
             if (!dup && bucket.size() < 4u) {
               bucket.push_back(std::move(tmpl));
+              gDynamicTemplateCacheVersion.fetch_add(1, std::memory_order_release);
             }
           }
         }
       }
     }
+    const std::string& carrierEncodedSlot = *carrierEncodedSlotPtr;
     const auto tCanon1 = timingDiag ? RecClock::now() : RecClock::time_point{};
     if (timingDiag) {
       opCanonUs += std::chrono::duration<double, std::micro>(tCanon1 - tCanon0).count();
@@ -6181,8 +6288,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           registerPrepackDispatch(this, prepackItem, 0u);
         }
         if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
-        const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
-        programArtifact.update(part.data(), part.size());
+        addProgramArtifactPart(compiled.artifactIdentity);
         stageTiers[s] = compiled.cacheTier;
         reusedAnyStage = reusedAnyStage || compiled.cacheReused;
         reusedEveryStage = reusedEveryStage && compiled.cacheReused;
@@ -6247,8 +6353,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           if (!ok) return fail(lastRecordFailureReason_);
           if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
           if (stepT == 0) {
-            const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
-            programArtifact.update(part.data(), part.size());
+            addProgramArtifactPart(compiled.artifactIdentity);
           }
           stageTiers[s] = compiled.cacheTier;
           reusedAnyStage = reusedAnyStage || compiled.cacheReused;
@@ -6576,8 +6681,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
             registerPrepackDispatch(this, prepackItem, static_cast<size_t>(wPackBytes));
           }
           if (compiled.artifactIdentity.empty()) return fail("successful pipeline has no device artifact identity");
-          const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
-          programArtifact.update(part.data(), part.size());
+          addProgramArtifactPart(compiled.artifactIdentity);
           stageTiers[s] = compiled.cacheTier;
           reusedAnyStage = reusedAnyStage || compiled.cacheReused;
           reusedEveryStage = reusedEveryStage && compiled.cacheReused;
@@ -6669,8 +6773,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       stageDigested[s] = 1;
       stageTiers[s] = compiled.cacheTier;
       reusedAnyStage = reusedAnyStage || compiled.cacheReused;
-      const std::string part = std::to_string(compiled.artifactIdentity.size()) + ":" + compiled.artifactIdentity;
-      programArtifact.update(part.data(), part.size());
+      addProgramArtifactPart(compiled.artifactIdentity);
     }
     reusedEveryStage = reusedEveryStage && compiled.cacheReused;
     recordedAnyStage = true;
@@ -6689,7 +6792,22 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   }
   const auto tEv0 = timingDiag ? RecClock::now() : RecClock::time_point{};
   if (fusedStft || !stages.stages.empty()) {
-    const std::string artifact = "vulkan-program:" + programArtifact.hexDigest();
+    std::string artifact;
+    if (programArtifactParts == 1) {
+      thread_local std::unordered_map<std::string, std::string> tlsSingleProgramArtifact;
+      auto it = tlsSingleProgramArtifact.find(singleArtifactId);
+      if (it != tlsSingleProgramArtifact.end()) {
+        artifact = it->second;
+      } else {
+        const std::string part = std::to_string(singleArtifactId.size()) + ":" + singleArtifactId;
+        programArtifact.update(part.data(), part.size());
+        artifact = "vulkan-program:" + programArtifact.hexDigest();
+        if (tlsSingleProgramArtifact.size() >= 1024u) tlsSingleProgramArtifact.clear();
+        tlsSingleProgramArtifact.emplace(singleArtifactId, artifact);
+      }
+    } else {
+      artifact = "vulkan-program:" + programArtifact.hexDigest();
+    }
     lastRecordArtifact_ = artifact;
     std::string& evKey = tlsEvidenceDedup.keyBuf;
     buildEvidenceDedupKey(describedDispatch, artifact, evKey);
