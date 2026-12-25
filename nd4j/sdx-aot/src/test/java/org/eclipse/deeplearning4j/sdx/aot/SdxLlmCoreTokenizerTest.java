@@ -511,4 +511,65 @@ class SdxLlmCoreTokenizerTest {
         assertEquals(48, cfg.getPrefixCacheDiskMinTokens());
         assertEquals("ios-model-v1", cfg.getPrefixCacheModelFingerprint());
     }
+
+    @Test
+    void compiledSessionOptionsHonorExplicitContextCapacityWithProviderCeiling() {
+        org.nd4j.shade.jackson.databind.ObjectMapper om =
+                new org.nd4j.shade.jackson.databind.ObjectMapper();
+        org.nd4j.shade.jackson.databind.node.ObjectNode opts = om.createObjectNode();
+        opts.put("maxContextLength", 4096);
+
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions vulkanOpts =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.ANDROID_ARM64_VULKAN, "/tmp/model.sdz", opts);
+        assertEquals(4096, vulkanOpts.fixedContextCapacity());
+
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions iosOpts =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.IOS_ARM64_METAL, "/tmp/model.sdz", opts);
+        assertEquals(4096, iosOpts.fixedContextCapacity());
+
+        // Provider with strict fixed ceiling (Tensor G3 NNAPI = 256) must clamp downward.
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions nnapiOpts =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.ANDROID_ARM64_NNAPI_ACCELERATOR, "/tmp/model.sdz", opts);
+        assertEquals(256, nnapiOpts.fixedContextCapacity());
+
+        opts.put("maxContextLength", 128);
+        org.nd4j.dsp.runtime.SdxTextSession.SessionOptions nnapiSmall =
+                SdxCompiledLlmCore.sessionOptions(
+                        SdxTargetProfile.ANDROID_ARM64_NNAPI_ACCELERATOR, "/tmp/model.sdz", opts);
+        assertEquals(128, nnapiSmall.fixedContextCapacity());
+    }
+
+    @Test
+    void sdxLlmCoreConfiguresKvCacheFromUnifiedJsonOptions() {
+        org.nd4j.shade.jackson.databind.ObjectMapper om =
+                new org.nd4j.shade.jackson.databind.ObjectMapper();
+        org.nd4j.shade.jackson.databind.node.ObjectNode opts = om.createObjectNode();
+        opts.put("maxContextLength", 4096);
+        opts.put("kvQuantFormat", "INT8");
+
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.GenerationPipelineConfigBuilder builder =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder();
+        SdxLlmCore.configureKvCache(builder, opts);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig cfg = builder.build();
+
+        assertEquals(4096, cfg.getMaxKvCacheLength());
+        assertEquals(org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy.QUANTIZED,
+                cfg.getKvCacheStrategy());
+        assertEquals(1, cfg.getKvQuantFormat());
+
+        org.nd4j.shade.jackson.databind.node.ObjectNode fp8Opts = om.createObjectNode();
+        fp8Opts.put("fixedContextCapacity", 2048);
+        fp8Opts.put("kvQuantFormat", "FP8_E4M3");
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.GenerationPipelineConfigBuilder b2 =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder();
+        SdxLlmCore.configureKvCache(b2, fp8Opts);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig cfg2 = b2.build();
+        assertEquals(2048, cfg2.getMaxKvCacheLength());
+        assertEquals(org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy.QUANTIZED,
+                cfg2.getKvCacheStrategy());
+        assertEquals(2, cfg2.getKvQuantFormat());
+    }
 }

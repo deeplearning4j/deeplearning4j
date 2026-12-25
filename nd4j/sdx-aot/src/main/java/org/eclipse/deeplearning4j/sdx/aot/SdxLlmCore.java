@@ -22,6 +22,7 @@ import org.eclipse.deeplearning4j.llm.generation.ChatGenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipeline;
 import org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Encoding;
@@ -99,6 +100,7 @@ public final class SdxLlmCore implements SdxLlmModel {
                         .samplingConfig(sampling)
                         .maxNewTokens(maxNewTokens)
                         .graphOptimizerEnabled(graphOptimizer);
+        configureKvCache(configBuilder, opts);
         configurePrefixCache(configBuilder, modelPath, opts);
         GenerationPipelineConfig config = configBuilder.build();
 
@@ -106,6 +108,71 @@ public final class SdxLlmCore implements SdxLlmModel {
         log.info("sdx-llm loaded model={} tokenizer={} maxNewTokens={}", modelPath,
                 tokenizerPath == null ? "(model dir)" : tokenizerPath, maxNewTokens);
         return new SdxLlmCore(decoder, tokenizer, pipeline, maxNewTokens, sampling);
+    }
+
+    static void configureKvCache(
+            GenerationPipelineConfig.GenerationPipelineConfigBuilder builder,
+            JsonNode opts) {
+        if (opts == null) {
+            return;
+        }
+        int maxKv = 0;
+        for (String key : new String[]{"maxKvCacheLength", "maxContextLength", "fixedContextCapacity"}) {
+            JsonNode node = opts.path(key);
+            if (node.isNumber() && node.asInt(0) > 0) {
+                maxKv = node.asInt(0);
+                break;
+            }
+        }
+        if (maxKv > 0) {
+            builder.maxKvCacheLength(maxKv);
+        }
+        int quantFormat = parseKvQuantFormat(opts.path("kvQuantFormat"));
+        if (quantFormat > 0) {
+            builder.kvCacheStrategy(KvCacheStrategy.QUANTIZED)
+                    .kvQuantFormat(quantFormat);
+        } else if (opts.path("kvCacheStrategy").isTextual()) {
+            String rawStrategy = opts.path("kvCacheStrategy").asText("").trim().toUpperCase(Locale.ROOT);
+            if (!rawStrategy.isEmpty()) {
+                builder.kvCacheStrategy(KvCacheStrategy.valueOf(rawStrategy));
+            }
+        }
+    }
+
+    private static int parseKvQuantFormat(JsonNode node) {
+        if (node == null || node.isMissingNode() || node.isNull()) return 0;
+        if (node.isNumber()) {
+            int val = node.asInt(0);
+            if (val < 0 || val > 4) {
+                throw new IllegalArgumentException("Unsupported kvQuantFormat: " + val + " (expected 0..4)");
+            }
+            return val;
+        }
+        if (node.isTextual()) {
+            String text = node.asText("").trim().toUpperCase(Locale.ROOT);
+            switch (text) {
+                case "":
+                case "NONE":
+                case "OFF":
+                    return 0;
+                case "INT8":
+                case "Q8":
+                case "Q8_0":
+                    return 1;
+                case "FP8":
+                case "FP8_E4M3":
+                    return 2;
+                case "FP8_E5M2":
+                    return 3;
+                case "INT4":
+                case "Q4":
+                case "Q4_0":
+                    return 4;
+                default:
+                    throw new IllegalArgumentException("Unsupported kvQuantFormat: " + text);
+            }
+        }
+        return 0;
     }
 
     static void configurePrefixCache(

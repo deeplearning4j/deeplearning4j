@@ -70,6 +70,31 @@
 #define SDX_SESSION_HAS_FILESYSTEM 0
 #endif
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+#define SDX_SESSION_IS_IOS 1
+#if defined(__has_include) && __has_include(<os/proc.h>)
+#include <os/proc.h>
+#define SDX_SESSION_HAS_OS_PROC 1
+#else
+#define SDX_SESSION_HAS_OS_PROC 0
+#endif
+#else
+#define SDX_SESSION_IS_IOS 0
+#define SDX_SESSION_HAS_OS_PROC 0
+#endif
+#else
+#define SDX_SESSION_IS_IOS 0
+#define SDX_SESSION_HAS_OS_PROC 0
+#endif
+
+#if defined(__ANDROID__) || SDX_SESSION_IS_IOS
+#define SDX_SESSION_IS_MOBILE 1
+#else
+#define SDX_SESSION_IS_MOBILE 0
+#endif
+
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #include <unistd.h>
@@ -2870,31 +2895,86 @@ sdx_status_t continueLocked(
   return SDX_STATUS_OK;
 }
 
+uint64_t queryMobileAvailableMemoryBytes() {
 #if defined(__ANDROID__)
-int32_t clampDefaultAndroidContextCapacity(
+  std::ifstream meminfo("/proc/meminfo");
+  if (!meminfo.is_open()) return 0;
+  std::string line;
+  uint64_t memFreeBytes = 0;
+  while (std::getline(meminfo, line)) {
+    if (line.rfind("MemAvailable:", 0) == 0) {
+      unsigned long long kb = 0;
+      if (std::sscanf(line.c_str() + 13, "%llu", &kb) == 1 && kb > 0) {
+        return static_cast<uint64_t>(kb) * 1024ULL;
+      }
+    } else if (line.rfind("MemFree:", 0) == 0) {
+      unsigned long long kb = 0;
+      if (std::sscanf(line.c_str() + 8, "%llu", &kb) == 1 && kb > 0) {
+        memFreeBytes = static_cast<uint64_t>(kb) * 1024ULL;
+      }
+    }
+  }
+  return memFreeBytes;
+#elif SDX_SESSION_IS_IOS && SDX_SESSION_HAS_OS_PROC
+  return static_cast<uint64_t>(os_proc_available_memory());
+#else
+  return 0;
+#endif
+}
+
+int32_t snapDownPowerOfTwoCapacity(int32_t value, int32_t minFloor) {
+  if (value <= minFloor) return value;
+  int32_t pow2 = 1;
+  while (pow2 <= (value >> 1)) {
+    pow2 <<= 1;
+  }
+  return std::max(minFloor, pow2);
+}
+
+int32_t resolveDefaultMobileContextCapacity(
     const sdx_generation_session_t* session,
     int32_t candidate) {
   if (session == nullptr || candidate <= 2) return candidate;
 
-  int32_t maxDefaultCap = 2048;
-  if (const char* envMax = std::getenv("ND4J_SDX_ANDROID_DEFAULT_MAX_CONTEXT");
-      envMax != nullptr && envMax[0] != '\0') {
-    char* end = nullptr;
-    const long parsed = std::strtol(envMax, &end, 10);
-    if (end != envMax && parsed >= 2 &&
-        parsed <= static_cast<long>(std::numeric_limits<int32_t>::max())) {
-      maxDefaultCap = static_cast<int32_t>(parsed);
+  auto readEnvLong = [](const char* primary, const char* legacy, long minVal, long maxVal,
+                        long& out) -> bool {
+    const char* raw = std::getenv(primary);
+    if ((raw == nullptr || raw[0] == '\0') && legacy != nullptr) {
+      raw = std::getenv(legacy);
     }
+    if (raw == nullptr || raw[0] == '\0') return false;
+    char* end = nullptr;
+    const long parsed = std::strtol(raw, &end, 10);
+    if (end != raw && parsed >= minVal && parsed <= maxVal) {
+      out = parsed;
+      return true;
+    }
+    return false;
+  };
+
+  int32_t maxDefaultCap = 2048;
+  long envMax = 0;
+  if (readEnvLong("ND4J_SDX_MOBILE_DEFAULT_MAX_CONTEXT",
+                  "ND4J_SDX_ANDROID_DEFAULT_MAX_CONTEXT",
+                  2L, static_cast<long>(std::numeric_limits<int32_t>::max()), envMax)) {
+    maxDefaultCap = static_cast<int32_t>(envMax);
   }
 
+  const uint64_t availBytes = queryMobileAvailableMemoryBytes();
   uint64_t kvBudgetBytes = 64ULL * 1024ULL * 1024ULL;
-  if (const char* envBudget = std::getenv("ND4J_SDX_ANDROID_KV_BUDGET_MB");
-      envBudget != nullptr && envBudget[0] != '\0') {
-    char* end = nullptr;
-    const long parsed = std::strtol(envBudget, &end, 10);
-    if (end != envBudget && parsed >= 8 && parsed <= 4096) {
-      kvBudgetBytes = static_cast<uint64_t>(parsed) * 1024ULL * 1024ULL;
-    }
+  long envBudgetMb = 0;
+  if (readEnvLong("ND4J_SDX_MOBILE_KV_BUDGET_MB",
+                  "ND4J_SDX_ANDROID_KV_BUDGET_MB",
+                  8L, 4096L, envBudgetMb)) {
+    kvBudgetBytes = static_cast<uint64_t>(envBudgetMb) * 1024ULL * 1024ULL;
+  } else if (availBytes > 0) {
+    // Scale KV budget to available mobile RAM / iOS Jetsam headroom (~1/16th,
+    // capped at [16 MiB .. 256 MiB] and never exceeding 1/8th of available RAM).
+    const uint64_t sixteenth = availBytes / 16ULL;
+    const uint64_t eighth = availBytes / 8ULL;
+    constexpr uint64_t kMinBudget = 16ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMaxBudget = 256ULL * 1024ULL * 1024ULL;
+    kvBudgetBytes = std::min(kMaxBudget, std::max(kMinBudget, std::min(sixteenth, eighth)));
   }
 
   const auto& metadata = session->metadata;
@@ -2931,20 +3011,30 @@ int32_t clampDefaultAndroidContextCapacity(
     const uint64_t budgetCap = kvBudgetBytes / bytesPerToken;
     const int32_t floorCap = std::min(clamped, 256);
     if (budgetCap < static_cast<uint64_t>(clamped)) {
-      clamped = std::max(floorCap, static_cast<int32_t>(budgetCap));
+      const int32_t rawBudget = std::max(floorCap, static_cast<int32_t>(budgetCap));
+      // Snap budget-clamped capacities to discrete power-of-2 buckets (256, 512, 1024, 2048...)
+      // so fixed-shape DSP plans and SPIR-V caches stay reusable across runs and RAM levels.
+      clamped = snapDownPowerOfTwoCapacity(rawBudget, floorCap);
     }
   }
   clamped = std::max<int32_t>(2, std::min(candidate, clamped));
   if (clamped != candidate) {
+#if defined(__ANDROID__)
+    const char* platformTag = "android";
+#elif SDX_SESSION_IS_IOS
+    const char* platformTag = "ios";
+#else
+    const char* platformTag = "desktop";
+#endif
     DSP_DIAG(
         COMPILE,
-        "SDX_ANDROID_DEFAULT_CONTEXT_CAP raw=%d clamped=%d kv_bytes_per_token=%llu budget_mb=%llu",
-        candidate, clamped, static_cast<unsigned long long>(bytesPerToken),
-        static_cast<unsigned long long>(kvBudgetBytes / (1024ULL * 1024ULL)));
+        "SDX_MOBILE_DEFAULT_CONTEXT_CAP platform=%s raw=%d clamped=%d kv_bytes_per_token=%llu budget_mb=%llu avail_mb=%llu",
+        platformTag, candidate, clamped, static_cast<unsigned long long>(bytesPerToken),
+        static_cast<unsigned long long>(kvBudgetBytes / (1024ULL * 1024ULL)),
+        static_cast<unsigned long long>(availBytes / (1024ULL * 1024ULL)));
   }
   return clamped;
 }
-#endif
 
 // ── Content-addressed L3 on-disk KV + recurrent prefix cache (SDXK v1) ───────
 
@@ -3631,16 +3721,20 @@ SDX_API sdx_status_t sdxCreateGenerationSession(
       requestedCapacity > 0
           ? requestedCapacity
           : session->metadata.maxPrefillLength);
-#if defined(__ANDROID__)
-  // Mobile providers with fixedTextContextCapacity == 0 (e.g. Android Vulkan)
-  // inherit the raw model context_length (up to 262144 for Qwen3.5), which
-  // would preallocate 3-6+ GiB of fixed KV cache tensors on UMA and trigger an
-  // immediate Android LMKD OOM kill during LOAD_MODEL_BUNDLE.
-  if (requestedCapacity == 0 && session->activeContextCapacity >= 2) {
-    session->activeContextCapacity = clampDefaultAndroidContextCapacity(
+  // Mobile providers with fixedTextContextCapacity == 0 (Android Vulkan, Hexagon,
+  // Tensor G5, iOS Metal/CoreML) inherit the raw model context_length (up to 262144
+  // for Qwen3.5), which would preallocate 3-6+ GiB of fixed KV cache tensors on UMA
+  // and trigger an immediate Android LMKD or iOS Jetsam OOM kill during model load.
+  const bool explicitMobileClampEnv =
+      (std::getenv("ND4J_SDX_MOBILE_DEFAULT_MAX_CONTEXT") != nullptr &&
+       std::getenv("ND4J_SDX_MOBILE_DEFAULT_MAX_CONTEXT")[0] != '\0') ||
+      (std::getenv("ND4J_SDX_MOBILE_KV_BUDGET_MB") != nullptr &&
+       std::getenv("ND4J_SDX_MOBILE_KV_BUDGET_MB")[0] != '\0');
+  if (requestedCapacity == 0 && session->activeContextCapacity >= 2 &&
+      (SDX_SESSION_IS_MOBILE || explicitMobileClampEnv)) {
+    session->activeContextCapacity = resolveDefaultMobileContextCapacity(
         session.get(), session->activeContextCapacity);
   }
-#endif
   if (session->activeContextCapacity < 2) {
     sd::dsp::runtime::detail::setModelError(
         model, "fixed generation context capacity must be at least 2");

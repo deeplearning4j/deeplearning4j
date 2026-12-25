@@ -272,8 +272,19 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
     static SdxTextSession.SessionOptions sessionOptions(
             SdxTargetProfile target, String bundlePath, JsonNode options) {
         JsonNode opts = options == null ? MAPPER.createObjectNode() : options;
+        int providerCap = target.platformProvider().fixedTextContextCapacity();
+        int requestedCap = positiveIntOption(opts, "fixedContextCapacity", "maxContextLength", "maxKvCacheLength");
+        int resolvedCap;
+        if (requestedCap > 0) {
+            // Respect a provider's strict compiled ceiling (e.g. Tensor G3 NNAPI = 256)
+            // while allowing apps on dynamic-bucket providers (Vulkan, Hexagon, iOS Metal)
+            // to select an explicit fixed DSP context capacity.
+            resolvedCap = providerCap > 0 ? Math.min(requestedCap, providerCap) : requestedCap;
+        } else {
+            resolvedCap = providerCap;
+        }
         SdxTextSession.SessionOptions sessionOpts = new SdxTextSession.SessionOptions()
-                .fixedContextCapacity(target.platformProvider().fixedTextContextCapacity());
+                .fixedContextCapacity(resolvedCap);
 
         boolean diskEnabled = opts.path("prefixCacheDiskEnabled").asBoolean(true);
         sessionOpts.kvPrefixCacheEnabled(diskEnabled);
@@ -379,6 +390,18 @@ final class SdxCompiledLlmCore implements SdxLlmModel {
         JsonNode value = MAPPER.readTree(json);
         if (value == null || !value.isObject()) throw new IllegalArgumentException("options JSON must be an object");
         return value;
+    }
+
+    private static int positiveIntOption(JsonNode opts, String... keys) {
+        if (opts == null) return 0;
+        for (String key : keys) {
+            JsonNode node = opts.path(key);
+            if (node.isNumber()) {
+                int v = node.asInt(0);
+                if (v > 0) return v;
+            }
+        }
+        return 0;
     }
 
     private static String textOrNull(JsonNode node, String field) {
