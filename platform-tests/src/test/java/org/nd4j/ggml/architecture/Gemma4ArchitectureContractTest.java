@@ -196,6 +196,10 @@ class Gemma4ArchitectureContractTest {
                 assertEquals(LOCAL[l] ? 2 : 0, ((DotProductAttentionV2) attn.getOp()).getWindowSize(),
                         "Layer " + l + " native sliding window size mismatch");
                 assertEquals(1.0, ((DynamicCustomOp)attn.getOp()).tArgs()[0]);
+                if (l < 2 && LOCAL[l]) {
+                    assertEquals("fused_qk_norm_rope", producer(sd, "q_rope_" + l).getOp().opName());
+                    assertEquals("fused_qk_norm_rope", producer(sd, "k_rope_" + l).getOp().opName());
+                }
                 if (l >= 2) {
                     assertEquals(List.of("k_rope_" + (l - 2)), producer(sd, "k_rope_" + l).getInputsToOp());
                     assertEquals(List.of("v_heads_" + (l - 2)), producer(sd, "v_heads_" + l).getInputsToOp());
@@ -650,7 +654,9 @@ class Gemma4ArchitectureContractTest {
             double[] n = norm(hidden, w.get(p + "attn_norm.weight"), H);
             result.put("attn_norm_" + l, n);
             double[] q = norm(linear(n, w.get(p + "attn_q.weight"), H), w.get(p + "attn_q_norm.weight"), d);
-            result.put("q_norm_" + l, q);
+            if (!LOCAL[l] || l >= 2) {
+                result.put("q_norm_" + l, q);
+            }
             q = rotate(q, batch, seq, HEADS, d, offset, LOCAL[l], w.get("rope_freqs.weight"));
             double[] k, v;
             if (l < 2) {

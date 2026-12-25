@@ -93,14 +93,20 @@ public final class Gemma4Architecture implements ModelArchitecture {
             ple = projected.add(tokenPle).mul("per_layer_inputs", 1.0 / Math.sqrt(2.0));
         }
 
-        SDVariable positions = sd.range(sd.constant(0L), dim(sd, ids, 1), sd.constant(1L), DataType.INT64)
-                .add(position).castTo(DataType.FLOAT).reshape(-1, 1);
+        SDVariable positions = null;
         SDVariable[][] trig = new SDVariable[2][];
         for (int l = 0; l < c.layers; l++) {
             String p = "blk." + l + ".";
             int d = c.headDim(l);
             int type = c.local[l] ? 0 : 1;
-            if (trig[type] == null) {
+            // Local donor layers use standard theta without rope_freqs.weight, so QK-norm + RoPE
+            // fuses directly into fused_qk_norm_rope (eliminating 3 ops/layer and local cos/sin).
+            boolean fuseLocalQkRope = c.local[l] && c.donor[l] == l;
+            if (!fuseLocalQkRope && trig[type] == null) {
+                if (positions == null) {
+                    positions = sd.range(sd.constant(0L), dim(sd, ids, 1), sd.constant(1L), DataType.INT64)
+                            .add(position).castTo(DataType.FLOAT).reshape(-1, 1);
+                }
                 float[] frequencies = new float[d / 2];
                 for (int i = 0; i < frequencies.length; i++) {
                     frequencies[i] = (float)Math.pow(c.local[l] ? c.localTheta : c.globalTheta, -2.0 * i / d);
@@ -116,22 +122,40 @@ public final class Gemma4Architecture implements ModelArchitecture {
                     weight(sd, weights, p + "attn_norm.weight"), c.epsilon);
             SDVariable q = linear(sd, weights, "q_proj_" + l, normed, p + "attn_q.weight", dtype);
             q = sd.reshape("q_heads_" + l, q, shape(sd, ids, c.heads[l], d));
-            q = rmsNorm(sd, "q_norm_" + l, q, weight(sd, weights, p + "attn_q_norm.weight"), c.epsilon);
-            q = rope(sd, "q_rope_" + l, q, trig[type]);
-            if (c.donor[l] == l) {
+            if (fuseLocalQkRope) {
                 SDVariable kProj = linear(sd, weights, "k_proj_" + l, normed, p + "attn_k.weight", dtype);
                 SDVariable vProj = weights.containsKey(p + "attn_v.weight")
                         ? linear(sd, weights, "v_proj_" + l, normed, p + "attn_v.weight", dtype)
                         : kProj;
                 SDVariable k = sd.reshape("k_heads_" + l, kProj, shape(sd, ids, c.kvHeads[l], d));
                 SDVariable v = sd.reshape("v_projected_heads_" + l, vProj, shape(sd, ids, c.kvHeads[l], d));
-                k = rmsNorm(sd, "k_norm_" + l, k, weight(sd, weights, p + "attn_k_norm.weight"), c.epsilon);
-                keys[l] = rope(sd, "k_rope_" + l, k, trig[type]);
+                SDVariable qNormW = cast(weight(sd, weights, p + "attn_q_norm.weight"), DataType.FLOAT);
+                SDVariable kNormW = cast(weight(sd, weights, p + "attn_k_norm.weight"), DataType.FLOAT);
+                SDVariable[] qkRope = sd.nn().fusedQkNormRope(
+                        new String[]{"q_rope_" + l, "k_rope_" + l},
+                        q, k, qNormW, kNormW, position,
+                        FusedRoPE.ROPE_TYPE_STANDARD, 0, d, c.epsilon, c.localTheta, 1.0);
+                q = qkRope[0];
+                keys[l] = qkRope[1];
                 values[l] = rmsNorm(sd, "v_heads_" + l, v, null, c.epsilon);
             } else {
-                // Real identity nodes: merely listing output names does not create aliases.
-                keys[l] = sd.identity("k_rope_" + l, keys[c.donor[l]]);
-                values[l] = sd.identity("v_heads_" + l, values[c.donor[l]]);
+                q = rmsNorm(sd, "q_norm_" + l, q, weight(sd, weights, p + "attn_q_norm.weight"), c.epsilon);
+                q = rope(sd, "q_rope_" + l, q, trig[type]);
+                if (c.donor[l] == l) {
+                    SDVariable kProj = linear(sd, weights, "k_proj_" + l, normed, p + "attn_k.weight", dtype);
+                    SDVariable vProj = weights.containsKey(p + "attn_v.weight")
+                            ? linear(sd, weights, "v_proj_" + l, normed, p + "attn_v.weight", dtype)
+                            : kProj;
+                    SDVariable k = sd.reshape("k_heads_" + l, kProj, shape(sd, ids, c.kvHeads[l], d));
+                    SDVariable v = sd.reshape("v_projected_heads_" + l, vProj, shape(sd, ids, c.kvHeads[l], d));
+                    k = rmsNorm(sd, "k_norm_" + l, k, weight(sd, weights, p + "attn_k_norm.weight"), c.epsilon);
+                    keys[l] = rope(sd, "k_rope_" + l, k, trig[type]);
+                    values[l] = rmsNorm(sd, "v_heads_" + l, v, null, c.epsilon);
+                } else {
+                    // Real identity nodes: merely listing output names does not create aliases.
+                    keys[l] = sd.identity("k_rope_" + l, keys[c.donor[l]]);
+                    values[l] = sd.identity("v_heads_" + l, values[c.donor[l]]);
+                }
             }
             SDVariable kc = sd.placeHolder("past_key_values." + l + ".key", dtype, -1, -1, c.kvHeads[l], d);
             SDVariable vc = sd.placeHolder("past_key_values." + l + ".value", dtype, -1, -1, c.kvHeads[l], d);
