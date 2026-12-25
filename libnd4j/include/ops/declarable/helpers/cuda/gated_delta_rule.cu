@@ -905,17 +905,12 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     const LongType tilePlaneElems = static_cast<LongType>(Parts) * partStride;
     AccT* const sharedKVBase = reinterpret_cast<AccT*>(
         gatedDeltaSharedStorage + gdrSplitRegTileBytes<T>(Parts, PartRows, columnsPerBlock));
-    auto kSharedSlot = [&](int slot) -> AccT* {
-        return sharedKVBase + static_cast<LongType>(slot) * (2 * kDepth);
-    };
-    auto qSharedSlot = [&](int slot) -> AccT* {
-        return sharedKVBase + static_cast<LongType>(slot) * (2 * kDepth) + kDepth;
-    };
     const LongType headOffset = (b * H + h) * kDepth * D_v;
-    __shared__ AccT expGateShared[2];
-    __shared__ AccT betaShared[2];
-    __shared__ AccT kWarpSum[2][kDepthWarps];
-    __shared__ AccT qWarpSum[2][kDepthWarps];
+    constexpr int kMaxPrestageSteps = 8;
+    __shared__ AccT expGateShared[kMaxPrestageSteps];
+    __shared__ AccT betaShared[kMaxPrestageSteps];
+    __shared__ AccT kWarpSum[kMaxPrestageSteps][kDepthWarps];
+    __shared__ AccT qWarpSum[kMaxPrestageSteps][kDepthWarps];
     const unsigned int nWarps = (blockDim.x + 31u) >> 5;
     const unsigned int activeWarps = (kDepthWarps < nWarps) ? kDepthWarps : nWarps;
     const unsigned int warpId = threadIdx.x >> 5;
@@ -957,6 +952,19 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     // onto stateIn with bit-identical reproducible::add/multiply arithmetic.
     const bool rank1Mode = std::is_same<T, float>::value
         && commitFlag != nullptr && *commitFlag == 2 && prefixOut != nullptr;
+    // In rank1Mode, tilePlane(1) is never used for state/prefix writeback. When L <= 8 and
+    // tilePlane(1) fits all L step k/q vectors, pre-stage all L steps in parallel across all
+    // warps during the async stateIn transfer so the L-step recurrence executes with 0 barriers.
+    const bool prestageAllRank1 = rank1Mode && wordTile && (L > 0) && (L <= kMaxPrestageSteps) &&
+        (static_cast<size_t>(tilePlaneElems) * sizeof(T) >=
+         static_cast<size_t>(L) * static_cast<size_t>(2 * kDepth) * sizeof(AccT));
+    AccT* const kvBase = prestageAllRank1 ? reinterpret_cast<AccT*>(tilePlane(1)) : sharedKVBase;
+    auto kStepSlot = [&](int slot) -> AccT* {
+        return kvBase + static_cast<LongType>(slot) * (2 * kDepth);
+    };
+    auto qStepSlot = [&](int slot) -> AccT* {
+        return kvBase + static_cast<LongType>(slot) * (2 * kDepth) + kDepth;
+    };
     const LongType qkHead = h / qkGroup;
     const T* const qHeadBase = q + b * qS0 + qkHead * qS2;
     const T* const kHeadBase = k + b * kS0 + qkHead * kS2;
@@ -977,8 +985,8 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
         }
         const T* const kStepPtr = kHeadBase + step * kS1;
         const T* const qStepPtr = qHeadBase + step * qS1;
-        AccT* kDst = kSharedSlot(slot);
-        AccT* qDst = qSharedSlot(slot);
+        AccT* kDst = kStepSlot(slot);
+        AccT* qDst = qStepSlot(slot);
         AccT kSq = static_cast<AccT>(0);
         AccT qSq = static_cast<AccT>(0);
         for (int dk = static_cast<int>(threadIdx.x); dk < kDepth; dk += static_cast<int>(blockDim.x)) {
@@ -1006,12 +1014,20 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
         }
     };
 
-    AccT regCol[PartRows];
     const bool loadStateViaShared = wordTile && stateIn != nullptr;
     if (loadStateViaShared) {
-        // Batch at most 2 uint4 loads (8 regs) instead of kGdrWordBatch=8 (32 regs):
-        // keeps regCol[PartRows] register-resident with zero local-stack spills while still
-        // hiding latency when rowStep < kDepth (for Qwen3.5 D_k=128/cols=8, rowStep == kDepth).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        // Stream stateIn directly from L2/DRAM into tilePlane(0) via cp.async.cg while all
+        // warps simultaneously stage step inputs (q/k/gate/beta/norm sums) in parallel.
+        for (int row = wordRow; row < kDepth; row += rowStep) {
+            const uint32_t smemAddr = static_cast<uint32_t>(
+                __cvta_generic_to_shared(sharedRowSlot(0, row) + wordColumn));
+            const void* gmemPtr =
+                stateIn + headOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn;
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smemAddr), "l"(gmemPtr));
+        }
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+#else
         static constexpr int kGdrRegWordBatch = 2;
         for (int rowBase = wordRow; rowBase < kDepth; rowBase += kGdrRegWordBatch * rowStep) {
             uint4 words[kGdrRegWordBatch];
@@ -1031,6 +1047,80 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
                 }
             }
         }
+#endif
+    }
+
+    if (prestageAllRank1) {
+        // Stage all L steps in parallel (kDepthWarps warps per step, bit-exact element-to-warp order).
+        const unsigned int stepGroups = (nWarps >= kDepthWarps) ? (nWarps / kDepthWarps) : 1u;
+        const unsigned int myGroup = (nWarps >= kDepthWarps) ? (warpId / kDepthWarps) : 0u;
+        const unsigned int subWarp = (nWarps >= kDepthWarps) ? (warpId & (kDepthWarps - 1u)) : warpId;
+        if (myGroup < stepGroups && subWarp < activeWarps) {
+            const int subTid = static_cast<int>((subWarp << 5) | laneId);
+            const int subStride = static_cast<int>(activeWarps << 5);
+            for (int step = static_cast<int>(myGroup); step < static_cast<int>(L);
+                 step += static_cast<int>(stepGroups)) {
+                const bool stepUpdates = static_cast<LongType>(step) < effectiveLen;
+                if (subTid == 0) {
+                    expGateShared[step] = stepUpdates
+                        ? reproducible::exp<AccT>(gatedDeltaLoadGate<T, AccT>(
+                              gateArr, b * gS0 + static_cast<LongType>(step) * gS1 + h * gS2,
+                              dtBias, dtBiasS0, ssmA, ssmAS0, h))
+                        : static_cast<AccT>(1);
+                    betaShared[step] = stepUpdates
+                        ? gatedDeltaLoadBeta<T, AccT>(
+                              betaArr, b * bS0 + static_cast<LongType>(step) * bS1 + h * bS2, ssmA != nullptr)
+                        : static_cast<AccT>(0);
+                }
+                const T* const kStepPtr = kHeadBase + static_cast<LongType>(step) * kS1;
+                const T* const qStepPtr = qHeadBase + static_cast<LongType>(step) * qS1;
+                AccT* kDst = kStepSlot(step);
+                AccT* qDst = qStepSlot(step);
+                AccT kSq = static_cast<AccT>(0);
+                AccT qSq = static_cast<AccT>(0);
+                for (int dk = subTid; dk < kDepth; dk += subStride) {
+                    if (stepUpdates) {
+                        const AccT kv = static_cast<AccT>(kStepPtr[dk * kS3]);
+                        kDst[dk] = kv;
+                        if constexpr (FusedQkNorm) kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv, kv));
+                    }
+                    const AccT qv = static_cast<AccT>(qStepPtr[dk * qS3]);
+                    qDst[dk] = qv;
+                    if constexpr (FusedQkNorm) qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv, qv));
+                }
+                if constexpr (FusedQkNorm) {
+                    #pragma unroll
+                    for (unsigned int offset = 16; offset > 0; offset >>= 1) {
+                        kSq = reproducible::add<AccT>(kSq, __shfl_down_sync(0xffffffffu, kSq, offset));
+                        qSq = reproducible::add<AccT>(qSq, __shfl_down_sync(0xffffffffu, qSq, offset));
+                    }
+                    if (laneId == 0) {
+                        kWarpSum[step][subWarp] = kSq;
+                        qWarpSum[step][subWarp] = qSq;
+                    }
+                }
+            }
+        }
+    } else if (L > 0) {
+        stageStepInputs(0, 0);
+    }
+    if (loadStateViaShared) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+#endif
+    }
+    if (loadStateViaShared || L > 0) {
+        __syncthreads();
+    }
+
+    AccT regCol[PartRows];
+    int tileSlot = 0;
+    if (loadStateViaShared) {
+        const T* const initCol = columnSlot(0);
+        #pragma unroll
+        for (int r = 0; r < PartRows; ++r) {
+            regCol[r] = static_cast<AccT>(initCol[r * tileColumns]);
+        }
     } else if (stateIn != nullptr) {
         #pragma unroll
         for (int r = 0; r < PartRows; ++r) {
@@ -1044,27 +1134,13 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
         }
     }
 
-    if (L > 0) {
-        stageStepInputs(0, 0);
-    }
-    if (loadStateViaShared || L > 0) {
-        __syncthreads();
-    }
-    int tileSlot = 0;
-    if (loadStateViaShared) {
-        const T* const initCol = columnSlot(0);
-        #pragma unroll
-        for (int r = 0; r < PartRows; ++r) {
-            regCol[r] = static_cast<AccT>(initCol[r * tileColumns]);
-        }
-    }
-
+    #pragma unroll 1
     for (LongType t = 0; t < L; ++t) {
-        const int curSlot = static_cast<int>(t & 1);
+        const int curSlot = prestageAllRank1 ? static_cast<int>(t) : static_cast<int>(t & 1);
         const bool updateState = t < effectiveLen;
         const AccT expGate = expGateShared[curSlot];
-        const AccT* kPart = kSharedSlot(curSlot) + firstRow;
-        const AccT* qPart = qSharedSlot(curSlot) + firstRow;
+        const AccT* kPart = kStepSlot(curSlot) + firstRow;
+        const AccT* qPart = qStepSlot(curSlot) + firstRow;
 
         if (updateState) {
             const AccT betaValue = betaShared[curSlot];
@@ -1096,7 +1172,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
                         prefixOut[recBase] = static_cast<T>(expGate);
                     }
                     for (unsigned int dk = threadIdx.x; dk < static_cast<unsigned int>(kDepth); dk += blockDim.x) {
-                        prefixOut[recBase + 1 + dk] = static_cast<T>(kSharedSlot(curSlot)[dk]);
+                        prefixOut[recBase + 1 + dk] = static_cast<T>(kStepSlot(curSlot)[dk]);
                     }
                 }
                 if (part == 0) {
@@ -1146,7 +1222,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
             }
         }
 
-        if (t + 1 < L && !stagedNext) {
+        if (!prestageAllRank1 && t + 1 < L && !stagedNext) {
             stageStepInputs(t + 1, curSlot ^ 1);
             __syncthreads();
         }
