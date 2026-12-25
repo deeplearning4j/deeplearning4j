@@ -229,6 +229,157 @@ public class TestMtpPrefixRerunState {
         }
     }
 
+    @Test
+    public void testRank1GdnSelectCommitBitExactAtDk128Dv128() {
+        assertEquals("1", System.getenv("SD_MTP_MULTI_ROW_COMMIT"),
+                "This SELECT proof requires multi-row commit. Run with -Dnd4j.mtp.multiRowCommit=1.");
+        final int H = 2, DK = 128, DV = 128;
+        java.util.Random rng = new java.util.Random(20261225L);
+        java.util.function.BiFunction<Float, long[], INDArray> randArr = (scale, shape) -> {
+            long n = 1;
+            for (long d : shape) n *= d;
+            float[] vals = new float[(int) n];
+            for (int i = 0; i < vals.length; i++) vals[i] = (rng.nextFloat() * 2f - 1f) * scale;
+            return Nd4j.create(vals, shape, 'c');
+        };
+        try (INDArray qArr = randArr.apply(0.5f, new long[]{1, WIDTH, H, DK});
+             INDArray kArr = randArr.apply(0.2f, new long[]{1, WIDTH, H, DK});
+             INDArray vArr = randArr.apply(1.0f, new long[]{1, WIDTH, H, DV});
+             INDArray betaArr = Nd4j.rand(DataType.FLOAT, 1, WIDTH, H);
+             INDArray gateArr = randArr.apply(0.1f, new long[]{1, WIDTH, H}).subi(0.2f);
+             INDArray initGdn = randArr.apply(0.5f, new long[]{1, H, DK, DV});
+             INDArray refLen = Nd4j.scalar(DataType.INT64, (long) WIDTH);
+             INDArray refFlag0 = Nd4j.scalar(DataType.INT, 0)) {
+
+            // Exact flag-0 reference for all consumed lengths 1..5 (prefix[0..3] and final stateOut).
+            INDArray[] ref = Nd4j.exec(new GatedDeltaRuleWithPrefix(
+                    qArr, kArr, vArr, betaArr, gateArr, initGdn.dup(), refLen, refFlag0));
+            try {
+                Plan target = new Plan();
+                SDVariable ids = target.placeholder("ids", Nd4j.ones(DataType.INT64, 1, WIDTH));
+                SDVariable mask = target.placeholder("mask", mask(WIDTH));
+                target.echo("position", Nd4j.valueArrayOf(new long[]{1}, START, DataType.INT64));
+                SDVariable position = target.placeholder("cache_position", Nd4j.valueArrayOf(new long[]{1}, START, DataType.INT64));
+                SDVariable length = target.placeholder("actual_length", Nd4j.scalar(DataType.INT64, WIDTH));
+                SDVariable accepted = target.placeholder("accepted", Nd4j.valueArrayOf(new long[]{1}, 3, DataType.INT64));
+                SDVariable convState = target.placeholder("conv", Nd4j.createFromArray(0.25f, -0.5f).reshape(1, 1, 2));
+                SDVariable gdnState = target.placeholder("gdn", initGdn.dup());
+                SDVariable commitFlag = target.placeholder("recurrent_state_commit", Nd4j.scalar(DataType.INT, 0));
+                SDVariable key = target.placeholder("key", cache());
+                SDVariable value = target.placeholder("value", cache());
+                SDVariable x = ids.castTo(DataType.FLOAT).reshape(1, WIDTH, 1);
+                SDVariable[] conv = new CausalConv1dWithPrefix(target.graph, x,
+                        target.graph.constant(Nd4j.createFromArray(0.25f, 0.5f, 1f).reshape(1, 3)),
+                        null, convState, length, 0, 0).outputVariables();
+                target.namedOutput(conv[1], "conv_next");
+                target.namedOutput(conv[2], "conv_prefix");
+                SDVariable[] gdn = new GatedDeltaRuleWithPrefix(target.graph,
+                        target.graph.constant(qArr.dup()), target.graph.constant(kArr.dup()),
+                        target.graph.constant(vArr.dup()), target.graph.constant(betaArr.dup()),
+                        target.graph.constant(gateArr.dup()), gdnState, length, commitFlag)
+                        .outputVariables();
+                target.namedOutput(gdn[1], "gdn_next");
+                target.namedOutput(gdn[2], "gdn_prefix");
+                SDVariable gdnScalar = gdn[0].mean(2, 3).reshape(1, WIDTH, 1, 1);
+                SDVariable qkZero = target.graph.constant(Nd4j.zeros(DataType.FLOAT, 1, WIDTH, 1, 1));
+                SDVariable attention = target.graph.nn().dotProductAttentionV2("attention", qkZero,
+                        conv[0].reshape(1, WIDTH, 1, 1), gdnScalar, null, null,
+                        key, value, position, mask, 0.0, 0.0, false, false);
+                SDVariable hidden = gdnScalar.add(attention).reshape(1, WIDTH, 1);
+                target.namedOutput(hidden, "hidden");
+                SDVariable rows = target.graph.constant(Nd4j.createFromArray(0L, 1L, 2L, 3L, 4L).reshape(1, WIDTH, 1));
+                SDVariable match = rows.lt(accepted.reshape(1, 1, 1)).castTo(DataType.FLOAT);
+                SDVariable draftBias = target.graph.constant(Nd4j.createFromArray(0f, 0f, 0f, 0f, 40f).reshape(1, 1, VOCAB));
+                SDVariable eosBias = target.graph.constant(Nd4j.createFromArray(40f, 0f, 0f, 0f, 0f).reshape(1, 1, VOCAB));
+                SDVariable slope = target.graph.constant(Nd4j.createFromArray(1f, 2f, 3f, 4f, 5f).reshape(1, 1, VOCAB)).div(16);
+                target.namedOutput(match.mul(draftBias).add(match.rsub(1).mul(eosBias)).add(hidden.mul(slope)), "logits");
+
+                try (Plan tPlan = target; Plan predictor = predictor()) {
+                    tPlan.compile();
+                    predictor.compile();
+                    reset(tPlan, predictor);
+                    tPlan.input("gdn").assign(initGdn);
+                    tPlan.input("recurrent_state_commit").assign(0);
+                    try (Snapshot targetBefore = new Snapshot(tPlan);
+                         Snapshot predictorBefore = new Snapshot(predictor)) {
+                        for (int consumed : new int[]{1, 2, 3, 4, 5}) {
+                            targetBefore.restore(tPlan);
+                            predictorBefore.restore(predictor);
+                            tPlan.input("accepted").assign(consumed - 1);
+                            tPlan.binding.beginNativeUse();
+                            try {
+                                predictor.binding.beginNativeUse();
+                                try (INDArray embeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
+                                     INDArray table = Nd4j.ones(DataType.FLOAT, VOCAB, 1);
+                                     INDArray positions = Nd4j.valueArrayOf(new long[]{1, 1}, START, DataType.INT64)) {
+                                    AutoregressiveDecode op = new AutoregressiveDecode(
+                                            embeddings, table, tPlan.input("ids"), tPlan.input("mask"), positions,
+                                            new INDArray[]{tPlan.input("key"), tPlan.input("value")},
+                                            tPlan.binding.getPlanHandle(), tPlan.binding.getContextHandle(),
+                                            tPlan.binding.getInputCount(), tPlan.binding.getOutputCount(),
+                                            -1, -1, tPlan.ext("mask"), -1, tPlan.ext("ids"), tPlan.out("logits"),
+                                            -1, tPlan.ext("position"), tPlan.ext("cache_position"),
+                                            new int[]{tPlan.ext("key"), tPlan.ext("value")}, new int[0],
+                                            new int[]{tPlan.ext("gdn")}, new int[]{tPlan.out("gdn_next")},
+                                            new int[]{tPlan.ext("conv")}, new int[]{tPlan.out("conv_next")},
+                                            WIDTH, EOS, 1, START, 0.0, 0, 0.0, 1.0, Set.of());
+                                    op.withDecodePolicy(AutoregressiveDecode.DECODE_STRATEGY_SPECULATIVE,
+                                                    1, WIDTH, 1, 1, -1, 1, 1.0, 0.0, 0)
+                                            .withActualSequenceLengthExtIdx(tPlan.ext("actual_length"))
+                                            .withSpeculativeDecoding(WIDTH - 1, AutoregressiveDecode.SPECULATOR_TYPE_MTP)
+                                            .withMtpPlan(predictor.input("ids"), predictor.input("carry"),
+                                                    predictor.input("mask"), predictor.input("position"),
+                                                    predictor.input("cache_position"),
+                                                    new INDArray[]{predictor.input("key"), predictor.input("value")},
+                                                    predictor.binding.getPlanHandle(), predictor.binding.getContextHandle(),
+                                                    predictor.binding.getInputCount(), predictor.binding.getOutputCount(),
+                                                    predictor.ext("ids"), predictor.ext("carry"),
+                                                    predictor.ext("mask"), predictor.ext("position"),
+                                                    predictor.ext("cache_position"),
+                                                    new int[]{predictor.ext("key"), predictor.ext("value")},
+                                                    predictor.out("logits"), predictor.out("hidden"), tPlan.out("hidden"))
+                                            .withMtpPrefixSelect(2,
+                                                    new int[]{tPlan.ext("gdn")}, new int[]{tPlan.out("gdn_next")},
+                                                    new int[]{tPlan.ext("conv")}, new int[]{tPlan.out("conv_next")},
+                                                    new int[]{tPlan.out("gdn_prefix"), tPlan.out("conv_prefix")})
+                                            .withRecurrentCommitFlag(tPlan.input("recurrent_state_commit"));
+                                    INDArray[] result = Nd4j.getExecutioner().exec(op);
+                                    try {
+                                        assertEquals(consumed, result[1].getLong(0), "consumed=" + consumed);
+                                    } finally {
+                                        for (INDArray a : result) a.close();
+                                    }
+                                } finally {
+                                    Nd4j.getExecutioner().commit();
+                                    predictor.binding.completeNativeUse();
+                                }
+                            } finally {
+                                tPlan.binding.completeNativeUse();
+                            }
+                            INDArray expectedState = (consumed < WIDTH)
+                                    ? ref[2].slice(consumed - 1, 0).dup('c')
+                                    : ref[1].dup('c');
+                            try {
+                                float[] ev = expectedState.data().asFloat();
+                                float[] av = tPlan.input("gdn").dup('c').data().asFloat();
+                                assertEquals(ev.length, av.length);
+                                for (int i = 0; i < ev.length; i++) {
+                                    assertEquals(Float.floatToRawIntBits(ev[i]), Float.floatToRawIntBits(av[i]),
+                                            "rank1 GDN bit-exact mismatch at consumed=" + consumed + " idx=" + i
+                                                    + " expected=" + ev[i] + " actual=" + av[i]);
+                                }
+                            } finally {
+                                expectedState.close();
+                            }
+                        }
+                    }
+                }
+            } finally {
+                for (INDArray a : ref) a.close();
+            }
+        }
+    }
+
     /**
      * Continuation from the selected state. Transaction 1 forces the SELECT commit
      * (checkpoint[1] -> GDN 2.890625, conv [1,4]); transaction 2 then runs on the

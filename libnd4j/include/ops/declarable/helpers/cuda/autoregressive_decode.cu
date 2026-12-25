@@ -25,6 +25,7 @@
 #include <ops/declarable/helpers/token_sample.h>
 #include <ops/declarable/helpers/token_sample_semantics.h>
 #include <ops/declarable/helpers/cuda/argmax_row_scan.cuh>
+#include <ops/declarable/helpers/reproducible_math.h>
 #include <ops/declarable/helpers/kv_scatter.h>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
 #include <execution/LaunchContext.h>
@@ -473,6 +474,95 @@ static SD_KERNEL void stateCommitCopyKernel(const StateCommitCopyBatch batch) {
         vectorBytes = words * 16;
     }
     for (unsigned long long b = vectorBytes + first; b < bytes; b += stride) dst[b] = src[b];
+}
+
+// Compact rank-1 GDN speculative state commit (pairs with gatedDeltaRuleSplitRegKernel
+// *commitFlag == 2): replays consumedCount rank-1 updates in-place onto stateIn using
+// the exact reproducible::add/multiply sequence, replacing 4x151 MB prefixOut writes +
+// 151 MB stateOut write + 302 MB stateCommitCopy with one coalesced 302 MB in-place pass.
+static constexpr int kGdnRank1MaxSteps = 8;
+struct GdnRank1CommitBatch {
+    int count;
+    const float* rank1Log[kStateCommitCopyMax];
+    float* stateIn[kStateCommitCopyMax];
+    int H;
+    int Dk;
+    int Dv;
+    int recordFloats;
+    int numSteps;
+};
+
+static SD_KERNEL __launch_bounds__(256, 4) void gdnApplyRank1CommitBatchKernel(
+        const GdnRank1CommitBatch batch) {
+    const int layer = static_cast<int>(blockIdx.y);
+    const int h = static_cast<int>(blockIdx.x);
+    if (layer >= batch.count || h >= batch.H) return;
+    const int Dk = batch.Dk;
+    const int Dv = batch.Dv;
+    const int numSteps = batch.numSteps;
+    const int recordFloats = batch.recordFloats;
+    const float* __restrict__ logPtr = batch.rank1Log[layer];
+    float* __restrict__ headState = batch.stateIn[layer] + static_cast<LongType>(h) * Dk * Dv;
+
+    extern __shared__ float r1Smem[];
+    float* sExpG = r1Smem;
+    float* sK = r1Smem + kGdnRank1MaxSteps;
+
+    for (int t = 0; t < numSteps; ++t) {
+        const float* rec = logPtr + (static_cast<LongType>(t) * batch.H + h) * recordFloats;
+        if (threadIdx.x == 0) {
+            sExpG[t] = rec[0];
+        }
+        for (int dk = static_cast<int>(threadIdx.x); dk < Dk; dk += static_cast<int>(blockDim.x)) {
+            sK[t * Dk + dk] = rec[1 + dk];
+        }
+    }
+    __syncthreads();
+
+    for (int dv = static_cast<int>(threadIdx.x); dv < Dv; dv += static_cast<int>(blockDim.x)) {
+        float sbd[kGdnRank1MaxSteps];
+        #pragma unroll
+        for (int t = 0; t < kGdnRank1MaxSteps; ++t) {
+            if (t < numSteps) {
+                const float* rec = logPtr + (static_cast<LongType>(t) * batch.H + h) * recordFloats;
+                sbd[t] = rec[1 + Dk + dv];
+            } else {
+                sbd[t] = 0.0f;
+            }
+        }
+        int row = 0;
+        for (; row + 3 < Dk; row += 4) {
+            float s0 = headState[(row + 0) * Dv + dv];
+            float s1 = headState[(row + 1) * Dv + dv];
+            float s2 = headState[(row + 2) * Dv + dv];
+            float s3 = headState[(row + 3) * Dv + dv];
+            for (int t = 0; t < numSteps; ++t) {
+                const float eg = sExpG[t];
+                const float bd = sbd[t];
+                const float* kt = sK + t * Dk + row;
+                s0 = reproducible::add<float>(reproducible::multiply<float>(eg, s0),
+                                              reproducible::multiply<float>(bd, kt[0]));
+                s1 = reproducible::add<float>(reproducible::multiply<float>(eg, s1),
+                                              reproducible::multiply<float>(bd, kt[1]));
+                s2 = reproducible::add<float>(reproducible::multiply<float>(eg, s2),
+                                              reproducible::multiply<float>(bd, kt[2]));
+                s3 = reproducible::add<float>(reproducible::multiply<float>(eg, s3),
+                                              reproducible::multiply<float>(bd, kt[3]));
+            }
+            headState[(row + 0) * Dv + dv] = s0;
+            headState[(row + 1) * Dv + dv] = s1;
+            headState[(row + 2) * Dv + dv] = s2;
+            headState[(row + 3) * Dv + dv] = s3;
+        }
+        for (; row < Dk; ++row) {
+            float s0 = headState[row * Dv + dv];
+            for (int t = 0; t < numSteps; ++t) {
+                s0 = reproducible::add<float>(reproducible::multiply<float>(sExpG[t], s0),
+                                              reproducible::multiply<float>(sbd[t], sK[t * Dk + row]));
+            }
+            headState[row * Dv + dv] = s0;
+        }
+    }
 }
 
 /**
@@ -4859,6 +4949,12 @@ void autoregressiveDecode(
     // verify pass: the commit will select a checkpoint, so the rerun-only
     // pre-verification snapshots were not taken this step.
     bool selectAdmittedPreVerify = false;
+    bool gdnRank1CommitActive = false;
+    int gdnRank1PendingSteps = 0;
+    const bool gdnRank1CommitEnvEnabled = []() {
+        const char* env = std::getenv("ND4J_GDN_RANK1_COMMIT");
+        return env == nullptr || env[0] != '0';
+    }();
 
     // Per-invocation SELECT scratch. Reserved before the step loop so
     // the per-step eligibility probe never allocates, and cleared per step so the
@@ -4903,6 +4999,18 @@ void autoregressiveDecode(
         std::vector<const LongType*> dstShape;
         std::vector<size_t> rowBytes;
         std::uint64_t expectedBytes = 0;
+        bool gdnRank1Eligible = false;
+        int gdnCount = 0;
+        int gdnH = 0;
+        int gdnDk = 0;
+        int gdnDv = 0;
+        int gdnRank1RecordFloats = 0;
+        int gdnRank1MaxSteps = 0;
+        std::vector<NDArray*> gdnSrc;
+        std::vector<NDArray*> gdnDst;
+        std::vector<NDArray*> convSrc;
+        std::vector<NDArray*> convDst;
+        std::uint64_t gdnExpectedBytes = 0;
     } prefixSelectCache;
     auto admitPrefixSelect = [&](int requiredRows, bool report) -> bool {
         if (prefixSelectCache.valid
@@ -4984,8 +5092,79 @@ void autoregressiveDecode(
             prefixSelectCache.expectedBytes = totalBytes;
             prefixSelectCache.maxRows = (nLayers > 0) ? minCap : 0;
             prefixSelectCache.valid = (nLayers > 0);
+
+            // Check whether every GDN layer qualifies for compact rank-1 commit (*commitFlag == 2):
+            // requires uniform FLOAT [1, H, 128, Dv] contiguous layout (guaranteed to dispatch
+            // gatedDeltaRuleSplitRegKernel<float, 16, 8>) and every GDN state pair covered.
+            prefixSelectCache.gdnRank1Eligible = false;
+            prefixSelectCache.gdnSrc.clear();
+            prefixSelectCache.gdnDst.clear();
+            prefixSelectCache.convSrc.clear();
+            prefixSelectCache.convDst.clear();
+            prefixSelectCache.gdnExpectedBytes = 0;
+            const int gdnCount = config->mtpPrefixGdnLayerCount;
+            if (gdnRank1CommitEnvEnabled && gdnCount > 0 && gdnCount <= kStateCommitCopyMax
+                    && gdnCount == config->numGdnStatePairs
+                    && static_cast<size_t>(gdnCount) <= nLayers) {
+                bool eligible = true;
+                int refH = 0, refDk = 0, refDv = 0, refRecFloats = 0, minSteps = kGdnRank1MaxSteps;
+                std::uint64_t gdnBytesSum = 0;
+                for (int gi = 0; gi < gdnCount && eligible; ++gi) {
+                    NDArray* src = prefixSelectCache.src[gi];
+                    NDArray* dst = prefixSelectCache.dst[gi];
+                    if (src == nullptr || dst == nullptr
+                            || src->dataType() != DataType::FLOAT32 || dst->dataType() != DataType::FLOAT32
+                            || src->ews() != 1 || src->ordering() != 'c'
+                            || dst->ews() != 1 || dst->ordering() != 'c'
+                            || dst->rankOf() != 4 || dst->sizeAt(0) != 1) {
+                        eligible = false;
+                        break;
+                    }
+                    const LongType H = dst->sizeAt(1);
+                    const LongType Dk = dst->sizeAt(2);
+                    const LongType Dv = dst->sizeAt(3);
+                    if (H <= 0 || Dk != 128 || Dv < 16 || Dv > 256 || (Dv % 16) != 0) {
+                        eligible = false;
+                        break;
+                    }
+                    const int recFloats = static_cast<int>((1 + Dk + Dv + 3) & ~static_cast<LongType>(3));
+                    const LongType maxStepsHere = src->lengthOf() / (H * static_cast<LongType>(recFloats));
+                    if (maxStepsHere < 2) {
+                        eligible = false;
+                        break;
+                    }
+                    if (gi == 0) {
+                        refH = static_cast<int>(H);
+                        refDk = static_cast<int>(Dk);
+                        refDv = static_cast<int>(Dv);
+                        refRecFloats = recFloats;
+                    } else if (H != refH || Dk != refDk || Dv != refDv) {
+                        eligible = false;
+                        break;
+                    }
+                    minSteps = std::min<int>(minSteps, static_cast<int>(std::min<LongType>(maxStepsHere, kGdnRank1MaxSteps)));
+                    gdnBytesSum += prefixSelectCache.rowBytes[gi];
+                }
+                if (eligible && minSteps >= 2) {
+                    prefixSelectCache.gdnRank1Eligible = true;
+                    prefixSelectCache.gdnCount = gdnCount;
+                    prefixSelectCache.gdnH = refH;
+                    prefixSelectCache.gdnDk = refDk;
+                    prefixSelectCache.gdnDv = refDv;
+                    prefixSelectCache.gdnRank1RecordFloats = refRecFloats;
+                    prefixSelectCache.gdnRank1MaxSteps = minSteps;
+                    prefixSelectCache.gdnExpectedBytes = gdnBytesSum;
+                    prefixSelectCache.gdnSrc.assign(prefixSelectCache.src.begin(), prefixSelectCache.src.begin() + gdnCount);
+                    prefixSelectCache.gdnDst.assign(prefixSelectCache.dst.begin(), prefixSelectCache.dst.begin() + gdnCount);
+                    if (static_cast<size_t>(gdnCount) < nLayers) {
+                        prefixSelectCache.convSrc.assign(prefixSelectCache.src.begin() + gdnCount, prefixSelectCache.src.end());
+                        prefixSelectCache.convDst.assign(prefixSelectCache.dst.begin() + gdnCount, prefixSelectCache.dst.end());
+                    }
+                }
+            }
         } else {
             prefixSelectCache.valid = false;
+            prefixSelectCache.gdnRank1Eligible = false;
         }
         return ok;
     };
@@ -5044,6 +5223,8 @@ void autoregressiveDecode(
         kvRowSnapshotBase = -1;
         selectStateCommittedThisStep = false;
         selectAdmittedPreVerify = false;
+        gdnRank1CommitActive = false;
+        gdnRank1PendingSteps = 0;
 
         // SEAM_WATCH: arm Observation A for this step when its global output
         // window intersects the watched range. globalBegin for this step is
@@ -5491,7 +5672,13 @@ void autoregressiveDecode(
             && (!(useSpeculative && proposedCount > 0) || selectCanCommitInPlace)
             && pinnedCommittedStateSamples == nullptr
             && plan->steadyStateFastPathReady();
-        if (inPlaceRecurrentCommit) setRecurrentCommitFlag(1);
+        gdnRank1CommitActive = inPlaceRecurrentCommit
+            && useSpeculative && proposedCount > 0
+            && selectCanCommitInPlace
+            && prefixSelectCache.gdnRank1Eligible
+            && (1 + proposedCount) <= prefixSelectCache.gdnRank1MaxSteps;
+        if (gdnRank1CommitActive) setRecurrentCommitFlag(2);
+        else if (inPlaceRecurrentCommit) setRecurrentCommitFlag(1);
         const auto targetPhaseBefore = plan->getPlanPhase();
         const auto targetSettledBefore = decode::SettledSteps::before(plan);
         plan->bindRandomGenerator(planRandomGenerator);
@@ -5501,7 +5688,7 @@ void autoregressiveDecode(
             reinterpret_cast<void*>(const_cast<cudaStream_t*>(stream)),
             planDeliveryAt(step));
         settledSteps.after(plan, targetSettledBefore);
-        if (inPlaceRecurrentCommit) setRecurrentCommitFlag(0);
+        if (gdnRank1CommitActive || inPlaceRecurrentCommit) setRecurrentCommitFlag(0);
         const auto targetPhaseAfter = plan->getPlanPhase();
         if (targetPhaseBefore != targetPhaseAfter) p0.planPhaseTransitions++;
         if (targetPhaseAfter == graph::PlanPhase::REPLAYING) p0.planReplayForwards++;
@@ -5665,6 +5852,35 @@ void autoregressiveDecode(
             }
             NDArray::registerSpecialUse(dsts, srcs);
         };
+        auto launchGdnRank1Commit = [&](int numSteps) {
+            if (!prefixSelectCache.gdnRank1Eligible || prefixSelectCache.gdnCount <= 0 || numSteps <= 0) return;
+            REQUIRE_TRUE(numSteps <= prefixSelectCache.gdnRank1MaxSteps, 0,
+                "autoregressive_decode: GDN rank-1 commit numSteps=%d exceeds maxSteps=%d",
+                numSteps, prefixSelectCache.gdnRank1MaxSteps);
+            NDArray::prepareSpecialUse(prefixSelectCache.gdnDst, prefixSelectCache.gdnSrc);
+            GdnRank1CommitBatch batch{};
+            batch.count = prefixSelectCache.gdnCount;
+            batch.H = prefixSelectCache.gdnH;
+            batch.Dk = prefixSelectCache.gdnDk;
+            batch.Dv = prefixSelectCache.gdnDv;
+            batch.recordFloats = prefixSelectCache.gdnRank1RecordFloats;
+            batch.numSteps = numSteps;
+            for (int i = 0; i < batch.count; ++i) {
+                batch.rank1Log[i] = static_cast<const float*>(prefixSelectCache.gdnSrc[i]->specialBuffer());
+                batch.stateIn[i] = static_cast<float*>(prefixSelectCache.gdnDst[i]->specialBuffer());
+            }
+            const unsigned int blockThreads = std::min<unsigned int>(
+                256u, static_cast<unsigned int>(((batch.Dv + 31) / 32) * 32));
+            const size_t smemBytes = static_cast<size_t>(kGdnRank1MaxSteps + numSteps * batch.Dk) * sizeof(float);
+            gdnApplyRank1CommitBatchKernel<<<dim3(static_cast<unsigned int>(batch.H),
+                                                  static_cast<unsigned int>(batch.count)),
+                                             blockThreads, smemBytes, *stream>>>(batch);
+            const cudaError_t r1Err = cudaGetLastError();
+            REQUIRE_TRUE(r1Err == cudaSuccess, 0,
+                "autoregressive_decode: gdnApplyRank1CommitBatchKernel failed (layers=%d, steps=%d): %s",
+                batch.count, numSteps, cudaGetErrorString(r1Err));
+            NDArray::registerSpecialUse(prefixSelectCache.gdnDst, prefixSelectCache.gdnSrc);
+        };
         auto commitRecurrentState = [&]() {
             if (selectStateCommittedThisStep) {
                 // The selected-state commit already wrote the live
@@ -5674,6 +5890,12 @@ void autoregressiveDecode(
                 // overwrite the selection. The copy cost was already accounted
                 // as checkpointSelectBytes.
                 return;
+            }
+            if (gdnRank1CommitActive) {
+                // Full-accept rank-1 commit: verify ran read-only on stateIn and recorded
+                // compact rank-1 updates in prefixOut; apply all consumedCount steps in-place.
+                launchGdnRank1Commit(gdnRank1PendingSteps);
+                p0.stateCommitBytes += prefixSelectCache.gdnExpectedBytes;
             }
             std::vector<NDArray*> commitSrc;
             std::vector<NDArray*> commitDst;
@@ -6193,6 +6415,7 @@ void autoregressiveDecode(
                 NDArray::registerSpecialUse({sampledToken}, {logitsOutput});
                 return false;  // terminal: runDecodeLoop stops after this step
             }
+            gdnRank1PendingSteps = consumedCount;
             // Finalized emission truncation note: carryRow is re-derived below
             // (inside the rerun-transaction block) from the FINALIZED
             // consumedCount - a truncated commit must not leave the predictor
@@ -6266,6 +6489,43 @@ void autoregressiveDecode(
                     const LongType selectedRow = static_cast<LongType>(consumedCount) - 1;
                     const auto tSelectValidated = std::chrono::high_resolution_clock::now();
                     std::uint64_t copiedBytes = 0;
+                    if (gdnRank1CommitActive) {
+                        // Rank-1 fast path: replay consumedCount rank-1 updates in-place onto
+                        // GDN stateIn (zero 151 MB D2D memcpy), then copy only tiny conv layers.
+                        launchGdnRank1Commit(consumedCount);
+                        copiedBytes += prefixSelectCache.gdnExpectedBytes;
+                        const size_t gdnOff = static_cast<size_t>(prefixSelectCache.gdnCount);
+                        if (gdnOff < selectStateDst.size()) {
+                            NDArray::prepareSpecialUse(prefixSelectCache.convDst, prefixSelectCache.convSrc);
+                            const dim3 selectCopyDims = getLaunchDims("state_commit_copy");
+                            for (size_t begin = gdnOff; begin < selectStateDst.size(); begin += kStateCommitCopyMax) {
+                                StateCommitCopyBatch batch{};
+                                batch.count = static_cast<int>(
+                                    std::min<size_t>(kStateCommitCopyMax, selectStateDst.size() - begin));
+                                for (int i = 0; i < batch.count; i++) {
+                                    const size_t li = begin + static_cast<size_t>(i);
+                                    NDArray* src = selectPrefixSrc[li];
+                                    NDArray* dst = selectStateDst[li];
+                                    const size_t rowBytes = selectRowBytes[li];
+                                    const void* srcBase = static_cast<const char*>(src->specialBuffer())
+                                        + static_cast<size_t>(selectedRow) * rowBytes;
+                                    void* dstAddr = dst->specialBuffer();
+                                    batch.src[i] = srcBase;
+                                    batch.dst[i] = dstAddr;
+                                    batch.bytes[i] = static_cast<unsigned long long>(rowBytes);
+                                    copiedBytes += static_cast<std::uint64_t>(rowBytes);
+                                }
+                                stateCommitCopyKernel<<<dim3(selectCopyDims.x, batch.count), selectCopyDims.y, 0, *stream>>>(batch);
+                                const cudaError_t selErr = cudaGetLastError();
+                                REQUIRE_TRUE(selErr == cudaSuccess, 0,
+                                    "autoregressive_decode: prefix conv checkpoint select batch copy failed "
+                                    "(batch begin=%zu of %zu, %llu bytes): %s",
+                                    begin, selectStateDst.size(), static_cast<unsigned long long>(copiedBytes),
+                                    cudaGetErrorString(selErr));
+                            }
+                            NDArray::registerSpecialUse(prefixSelectCache.convDst, prefixSelectCache.convSrc);
+                        }
+                    } else {
                     // Batched device-to-device copy (same vectorized stateCommitCopyKernel
                     // used by launchStateCommitCopies): replaces 36+ individual
                     // prepareSpecialUse/cudaMemcpyAsync/registerSpecialUse calls whose host
@@ -6304,6 +6564,7 @@ void autoregressiveDecode(
                             cudaGetErrorString(selErr));
                     }
                     NDArray::registerSpecialUse(selectStateDst, selectPrefixSrc);
+                    }
                     // The transaction is selected only after EVERY admitted layer's
                     // copy has been submitted.
                     REQUIRE_TRUE(copiedBytes == expectedSelectBytes, 0,

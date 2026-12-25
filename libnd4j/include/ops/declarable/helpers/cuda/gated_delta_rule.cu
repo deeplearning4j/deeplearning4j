@@ -949,6 +949,14 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     };
 
     const LongType effectiveLen = gatedDeltaEffectiveLength(actualLen, L);
+    // Compact rank-1 log mode (*commitFlag == 2, FLOAT, non-null prefixOut):
+    // Speculative verification reads stateIn read-only and records only the tiny
+    // per-step rank-1 update vectors (expGate, raw k[D_k], scaledBetaDelta[D_v])
+    // into prefixOut (~250 KB/layer instead of 12.6 MB prefix checkpoints + 3.14 MB
+    // stateOut write), then post-accept replays consumedCount rank-1 updates in-place
+    // onto stateIn with bit-identical reproducible::add/multiply arithmetic.
+    const bool rank1Mode = std::is_same<T, float>::value
+        && commitFlag != nullptr && *commitFlag == 2 && prefixOut != nullptr;
     const LongType qkHead = h / qkGroup;
     const T* const qHeadBase = q + b * qS0 + qkHead * qS2;
     const T* const kHeadBase = k + b * kS0 + qkHead * kS2;
@@ -1080,6 +1088,21 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
                     reproducible::multiply<AccT>(expGate, regCol[r]),
                     reproducible::multiply<AccT>(scaledBetaDelta, kPart[r]));
             }
+            if (rank1Mode) {
+                const LongType recordFloats = (1 + kDepth + D_v + 3) & ~static_cast<LongType>(3);
+                const LongType recBase = ((t * B + b) * H + h) * recordFloats;
+                if (dvBegin == 0) {
+                    if (threadIdx.x == 0) {
+                        prefixOut[recBase] = static_cast<T>(expGate);
+                    }
+                    for (unsigned int dk = threadIdx.x; dk < static_cast<unsigned int>(kDepth); dk += blockDim.x) {
+                        prefixOut[recBase + 1 + dk] = static_cast<T>(kSharedSlot(curSlot)[dk]);
+                    }
+                }
+                if (part == 0) {
+                    prefixOut[recBase + 1 + kDepth + dv] = static_cast<T>(scaledBetaDelta);
+                }
+            }
         }
 
         const AccT rawOut = gatedDeltaCombinePartsExact<AccT, Parts>(
@@ -1095,7 +1118,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
         }
 
         bool stagedNext = false;
-        if (updateState && prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
+        if (!rank1Mode && updateState && prefixOut != nullptr && t + 1 < effectiveLen && t < prefixW) {
             const LongType prefixHeadOffset = ((t * B + b) * H + h) * kDepth * D_v;
             if (prefixWordAligned) {
                 tileSlot ^= 1;
@@ -1127,6 +1150,10 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
             stageStepInputs(t + 1, curSlot ^ 1);
             __syncthreads();
         }
+    }
+
+    if (rank1Mode) {
+        return;
     }
 
     T* stateTarget = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
