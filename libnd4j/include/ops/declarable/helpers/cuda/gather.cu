@@ -34,6 +34,11 @@
 #include "execution/cuda/LaunchDims.h"
 #include "helpers/DebugHelper.h"
 
+namespace sd {
+class DataBuffer;
+bool cudaWriteSmallHostMirrorAsync(DataBuffer* db, const void* srcBytes, size_t numBytes,
+                                   const cudaStream_t* streamPtr);
+}  // namespace sd
 
 namespace sd {
 namespace ops {
@@ -308,6 +313,65 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
   // later replay. The record (KERNEL_STATUS_GATHER_INDEX) fails the next op on the device, or the
   // plan at its exit. Every kernel writes the defined zero slice for an out-of-range index
   // (ADR 0128) and never clamps; with checkIndices off the zero slice is the whole contract.
+
+  // Eager non-capturing fast path for 1D host-actual scalar gather (e.g. gather(shape_of(x), idx)
+  // feeding stack([B, L, H, D]) -> reshape). Reads the element on the host and mirrors it
+  // asynchronously to device so downstream stack() and reshape() stay host-actual without
+  // an 8B GPU D2D copy, stackScalarsCuda launch, or VALUE_SHAPE_PRODUCER_SYNC + 32B D2H.
+  // Returns false immediately during CUDA graph capture.
+  if (context != nullptr && inputRank == 1 && !input->isEmpty() && !output->isEmpty() &&
+      output->lengthOf() == 1 && !output->isView() && output->offset() == 0 &&
+      input->dataType() == output->dataType()) {
+    auto* inDb = input->dataBuffer();
+    if (inDb != nullptr && !inDb->isClosed() && inDb->isPrimaryActual() && inDb->primary() != nullptr) {
+      bool haveHostIdx = false;
+      LongType hostIdx = -1;
+      if (indices == nullptr && numOfIntArgs == 2) {
+        haveHostIdx = true;
+        hostIdx = intArgs[1];
+      } else if (indices != nullptr && !indices->isEmpty() && indices->lengthOf() == 1 &&
+                 DataTypeUtils::isZ(indices->dataType())) {
+        auto* idxDb = indices->dataBuffer();
+        if (idxDb != nullptr && !idxDb->isClosed() && idxDb->isPrimaryActual() && idxDb->primary() != nullptr) {
+          idxDb->waitPrimaryPending();
+          const LongType idxOff = indices->offset();
+          switch (indices->dataType()) {
+            case INT64:
+              hostIdx = static_cast<const LongType*>(idxDb->primary())[idxOff];
+              haveHostIdx = true;
+              break;
+            case INT32:
+              hostIdx = static_cast<LongType>(static_cast<const int32_t*>(idxDb->primary())[idxOff]);
+              haveHostIdx = true;
+              break;
+            case INT16:
+              hostIdx = static_cast<LongType>(static_cast<const int16_t*>(idxDb->primary())[idxOff]);
+              haveHostIdx = true;
+              break;
+            case INT8:
+              hostIdx = static_cast<LongType>(static_cast<const int8_t*>(idxDb->primary())[idxOff]);
+              haveHostIdx = true;
+              break;
+            default:
+              break;
+          }
+        }
+      }
+      if (haveHostIdx && hostIdx >= 0 && hostIdx < dimSize) {
+        const size_t elemBytes = DataTypeUtils::sizeOf(input->dataType());
+        if (elemBytes > 0 && elemBytes <= 16) {
+          inDb->waitPrimaryPending();
+          const LongType elemOff = input->offset() + hostIdx * input->strideAt(0);
+          const auto* srcBytes =
+              static_cast<const uint8_t*>(inDb->primary()) + static_cast<size_t>(elemOff) * elemBytes;
+          if (::sd::cudaWriteSmallHostMirrorAsync(output->dataBuffer(), srcBytes, elemBytes,
+                                                  context->getCudaStream())) {
+            return;
+          }
+        }
+      }
+    }
+  }
 
   if (indices == nullptr && numOfIntArgs == 2) {
     // Single int-arg index: a host value, so the range check happens on the host (no device read,
