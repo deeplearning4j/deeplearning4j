@@ -664,6 +664,37 @@ class SnapshotCarryForwardTests(unittest.TestCase):
                         self.index("tokenizers-native", [(classifier, extension, value)]), self.VERSION
                     )
 
+    def test_carry_forward_skips_stale_split_deps_parts_when_primary_classifier_is_staged(self):
+        published = [
+            ("", "jar", "1.0.0-20261225.100000-10"),
+            ("", "pom", "1.0.0-20261225.100000-10"),
+            ("linux-x86_64-zluda-rocm-7.2.4", "jar", "1.0.0-20261225.100000-10"),
+            ("linux-x86_64-zluda-rocm-7.2.4-deps1", "jar", "1.0.0-20261225.100000-10"),
+            ("linux-x86_64-zluda-rocm-7.2.4-deps2", "jar", "1.0.0-20261225.100000-10"),
+            ("linux-x86_64-zluda-rocm-6.2.4", "jar", "1.0.0-20261225.100000-10"),
+            ("linux-x86_64-zluda-rocm-6.2.4-deps1", "jar", "1.0.0-20261225.100000-10"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.stage(
+                root,
+                "nd4j-zluda-12.9",
+                ["linux-x86_64-zluda-rocm-7.2.4", "linux-x86_64-zluda-rocm-7.2.4-deps1"],
+            )
+            _, patches = self.remote("nd4j-zluda-12.9", published)
+            with patches[0], patches[1]:
+                carried = repository.carry_forward_snapshot_attachments(
+                    root, self.VERSION, self.URL, repository.SNAPSHOT_CARRY_FORWARD, root / "carried"
+                )
+            carried_classifiers = [classifier for _, classifier, _ in carried.get("nd4j-zluda-12.9", [])]
+            self.assertEqual(
+                [
+                    "linux-x86_64-zluda-rocm-6.2.4",
+                    "linux-x86_64-zluda-rocm-6.2.4-deps1",
+                ],
+                carried_classifiers,
+            )
+
     def test_command_line_default_names_the_tokenizer_components(self):
         self.assertEqual(
             (
@@ -674,8 +705,13 @@ class SnapshotCarryForwardTests(unittest.TestCase):
                 "nd4j-native-preset",
                 "nd4j-sdx",
                 "nd4j-vulkan",
+                "nd4j-cuda-12.6",
+                "nd4j-cuda-12.6-preset",
                 "nd4j-cuda-12.9",
+                "nd4j-cuda-12.9-preset",
                 "nd4j-cuda-13.1",
+                "nd4j-cuda-13.1-preset",
+                "nd4j-zluda-12.9",
                 "sdx-aot",
             ),
             repository.SNAPSHOT_CARRY_FORWARD,

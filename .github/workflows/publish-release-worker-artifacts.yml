@@ -594,6 +594,13 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
+      - name: Free disk space for snapshot carry-forward
+        if: ${{ needs.publish.outputs['publication-mode'] == 'snapshot' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h /
       - name: Download verified Maven handoff
         uses: actions/download-artifact@v8
         with:

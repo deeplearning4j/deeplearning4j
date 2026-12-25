@@ -53,8 +53,13 @@ SNAPSHOT_CARRY_FORWARD = (
     "nd4j-native-preset",
     "nd4j-sdx",
     "nd4j-vulkan",
+    "nd4j-cuda-12.6",
+    "nd4j-cuda-12.6-preset",
     "nd4j-cuda-12.9",
+    "nd4j-cuda-12.9-preset",
     "nd4j-cuda-13.1",
+    "nd4j-cuda-13.1-preset",
+    "nd4j-zluda-12.9",
     "sdx-aot",
 )
 
@@ -1139,6 +1144,14 @@ def carry_forward_snapshot_attachments(
             continue
         base = f"{artifact_id}-{version}"
         holds_main = any((version_dir / f"{base}{suffix}").is_file() for suffix in SNAPSHOT_ARTIFACT_SUFFIXES)
+        staged_classifiers: set[str] = set()
+        for local_path in version_dir.iterdir():
+            if not local_path.is_file() or local_path.suffix not in SNAPSHOT_ARTIFACT_SUFFIXES:
+                continue
+            if local_path.name.startswith(base + "-"):
+                staged_classifier = local_path.name[len(base) + 1:-len(local_path.suffix)]
+                if staged_classifier:
+                    staged_classifiers.add(staged_classifier)
         files: list[tuple[Path, str, str]] = []
         for classifier, extension, value in advertised_snapshot_files(metadata, version):
             if f".{extension}" not in SNAPSHOT_ARTIFACT_SUFFIXES:
@@ -1146,6 +1159,13 @@ def carry_forward_snapshot_attachments(
             local_name = f"{base}-{classifier}.{extension}" if classifier else f"{base}.{extension}"
             if (holds_main and not classifier) or (version_dir / local_name).is_file():
                 continue
+            if classifier:
+                # Split overflow parts (-deps1, -deps2, ...) belong strictly to their primary
+                # classifier build; never carry forward stale overflow parts when this build
+                # replaces that primary classifier (e.g. with fewer split parts or unsplit).
+                primary_classifier = re.sub(r"-deps[0-9]+$", "", classifier)
+                if primary_classifier != classifier and primary_classifier in staged_classifiers:
+                    continue
             remote_name = f"{artifact_id}-{value}" + (f"-{classifier}" if classifier else "") + f".{extension}"
             expected = read_remote(f"{remote_dir}/{remote_name}.sha1")
             if expected is None:
