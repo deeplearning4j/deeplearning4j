@@ -349,6 +349,28 @@ class SpirvSimtLane : public SimtLane<SpirvExprLane>, public SpirvSimtPrimitives
     return why;
   }
 
+  // Attach this lane to an already-open gpu.launch at a single scalar `row`
+  // (used by collapsed direct ggml_qmatmul to evaluate a fused MAP epilogue
+  // inline on lane 0 without opening a second gpu.launch or scratch buffer).
+  void attachInlineRowKernel(const DispatchKernel& kernel, const KernelStage& stage, mlir::Value row) {
+    resetKernel();
+    bindArguments(kernel);
+    simtInner().outputShape = stageOutputShape(kernel, stage);
+    simtInner().gatherMemrefs = inputs_;
+    simtInner().gatherOperands = inputOperands_;
+    simtInner().gatherOffsets = offsetsArg_;
+    stageLanes_ = 0;
+    ctx_.row = row;
+    ctx_.rowValid = builder().create<mlir::arith::ConstantIntOp>(loc(), 1, 1);
+    simtInner().index = ctx_.row;
+    shapeTable_ = KernelShapeTable<Index>{};
+    simtInner().gatherShapeTable = nullptr;
+    KernelShapeTable<Index> table = readKernelShapeTable(*this, kernel);
+    shapeTable_ = std::move(table);
+    simtInner().gatherShapeTable = &shapeTable_;
+    stateShapeTableExtentRanges(kernel);
+  }
+
   // (e) Opens the stage's gpu.launch. The arguments are kernel.inputs,
   // kernel.outputs, the stage's scratch, then (always last) the trailing
   // per-argument element-offset table.

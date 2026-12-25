@@ -7269,8 +7269,13 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       members[0].slot.opName == "ggml_qmatmul" &&
       planVulkanDirectGgmlQmatmulCollapsed(members[0], stages, members.front().slot.device,
                                            /*isRangeProducer=*/true, ggmlRangePlan);
+  const bool fusedGgmlRange =
+      collapsedGgmlRange && canFuseVulkanDirectGgmlRangeEpilogue(members, plan, stages, ggmlRangePlan);
+  if (fusedGgmlRange) {
+    ggmlRangePlan.fusedRangeEpilogue = true;
+  }
   std::vector<uint8_t> scratchNeeded(stages.scratch.size(), collapsedGgmlRange ? 0u : 1u);
-  if (collapsedGgmlRange) {
+  if (collapsedGgmlRange && !fusedGgmlRange) {
     if (ggmlRangePlan.rangeOutScratchOrd >= 0 &&
         static_cast<size_t>(ggmlRangePlan.rangeOutScratchOrd) < scratchNeeded.size()) {
       scratchNeeded[static_cast<size_t>(ggmlRangePlan.rangeOutScratchOrd)] = 1u;
@@ -7338,11 +7343,16 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
   if (collapsedGgmlRange) {
     const size_t epilogueStage = stages.stages.size() - 1;
     for (size_t si = 0; si < stages.stages.size(); ++si) {
-      if (si != ggmlRangePlan.matmulStageIdx && si != epilogueStage) {
+      if (si == ggmlRangePlan.matmulStageIdx) continue;
+      if (fusedGgmlRange && si == epilogueStage) {
+        stageTiers[si] = "no launch: fused into direct ggml_qmatmul";
+      } else if (si != epilogueStage) {
         stageTiers[si] = "no launch: collapsed into direct ggml_qmatmul";
       }
     }
-    launchOrder = {ggmlRangePlan.matmulStageIdx, epilogueStage};
+    launchOrder = fusedGgmlRange
+                      ? std::vector<size_t>{ggmlRangePlan.matmulStageIdx}
+                      : std::vector<size_t>{ggmlRangePlan.matmulStageIdx, epilogueStage};
   }
   std::vector<uint8_t> stageDigested(stages.stages.size(), 0);
   ContentDigest programArtifact;
@@ -7361,23 +7371,29 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       std::vector<OperandBinding*> operands = arguments;
       std::vector<std::string> types = argumentTypes;
       std::vector<uint8_t> writes = argumentWrites;
-      const int outBuf = ggmlRangePlan.rangeOutScratchOrd;
-      if (outBuf < 0 || static_cast<size_t>(outBuf) >= stages.scratch.size()) {
-        return fail("collapsed ggml_qmatmul range output scratch out of bounds");
+      if (!fusedGgmlRange) {
+        const int outBuf = ggmlRangePlan.rangeOutScratchOrd;
+        if (outBuf < 0 || static_cast<size_t>(outBuf) >= stages.scratch.size()) {
+          return fail("collapsed ggml_qmatmul range output scratch out of bounds");
+        }
+        const int outIdx = scratchIndices[static_cast<size_t>(outBuf)];
+        OperandBinding* outScratch = outIdx >= 0 ? &scratchBindings_[static_cast<size_t>(outIdx)] : placeholderBinding();
+        if (outScratch == nullptr) return fail("binding collapsed ggml_qmatmul range scratch failed: " + lastRecordFailureReason_);
+        operands.push_back(outScratch);
+        types.push_back(scratchTypes[static_cast<size_t>(outBuf)]);
+        writes.push_back(outIdx >= 0 ? 1 : 0);
       }
-      const int outIdx = scratchIndices[static_cast<size_t>(outBuf)];
-      OperandBinding* outScratch = outIdx >= 0 ? &scratchBindings_[static_cast<size_t>(outIdx)] : placeholderBinding();
-      if (outScratch == nullptr) return fail("binding collapsed ggml_qmatmul range scratch failed: " + lastRecordFailureReason_);
-      operands.push_back(outScratch);
-      types.push_back(scratchTypes[static_cast<size_t>(outBuf)]);
-      writes.push_back(outIdx >= 0 ? 1 : 0);
       operands.push_back(&stagedBuffers_[static_cast<size_t>(offsetTableIndex)].operand);
       types.push_back(offsetTableType);
       writes.push_back(0);
+      const size_t stageCode =
+          fusedGgmlRange ? kVulkanGgmlQmatmulFusedRangeStageCode : kVulkanGgmlQmatmulCollapsedStageCode;
       const std::string module = vulkanRowDispatchRangeCarrier(
-          types, carriedMembers, carriedOutputs, kVulkanGgmlQmatmulCollapsedStageCode);
+          types, carriedMembers, carriedOutputs, stageCode);
       if (module.empty()) return fail("collapsed ggml_qmatmul range stage has empty carrier");
-      const std::string stageLabel = "stage " + std::to_string(s) + " ggml_qmatmul_direct (" + label + ")";
+      const std::string stageLabel =
+          "stage " + std::to_string(s) + (fusedGgmlRange ? " ggml_qmatmul_fused (" : " ggml_qmatmul_direct (") +
+          label + ")";
       declaredDispatchWrites_ = &writes;
       VulkanResolvedPipeline compiled;
       if (DSP_DIAG_ENABLED(TIMING)) {
@@ -7390,12 +7406,13 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
           }
           sig += members[mi].slot.opName;
         }
-        sig += ":direct#" + std::to_string(startSlot) + "-" + std::to_string(endSlot);
+        sig += (fusedGgmlRange ? ":fused#" : ":direct#") + std::to_string(startSlot) + "-" + std::to_string(endSlot);
         tlsVulkanProfileLabelOverride_ = std::move(sig);
       }
       const bool recorded = recordCarrierStageDispatch(
           stageLabel,
-          "rowdispatchrange:" + std::to_string(startSlot) + "-" + std::to_string(endSlot) + ":1001",
+          "rowdispatchrange:" + std::to_string(startSlot) + "-" + std::to_string(endSlot) + ":" +
+              std::to_string(stageCode),
           module, static_cast<uint32_t>(ggmlRangePlan.gridX), 1u, operands, 1u, &compiled);
       tlsVulkanProfileLabelOverride_.clear();
       declaredDispatchWrites_ = nullptr;

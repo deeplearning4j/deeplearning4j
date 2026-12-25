@@ -173,14 +173,17 @@ bool isVulkanDirectGgmlQmatmulElidedDequantStage(const kernelspec::RowDispatch& 
                                                  const kernelspec::KernelStages& stages,
                                                  size_t stageIndex);
 
-/// Dedicated carrier stage code for the collapsed zero-shmem/zero-barrier
-/// 1-subgroup-per-row direct-dequant `ggml_qmatmul` dispatch (standalone:
-/// 6->1 stages, 0 scratch; fused range: 6->2 stages, 1 tiny epilogue scratch).
+/// Dedicated carrier stage codes for the collapsed zero-shmem/zero-barrier
+/// 1-subgroup-per-row direct-dequant `ggml_qmatmul` dispatch:
+/// - 1001: standalone (6->1 stages, 0 scratch) or 2-stage fused range producer
+/// - 1002: single-dispatch fused range with inline MAP epilogue on lane 0 (6->1 stages, 0 scratch, 0 barrier)
 constexpr size_t kVulkanGgmlQmatmulCollapsedStageCode = 1001u;
+constexpr size_t kVulkanGgmlQmatmulFusedRangeStageCode = 1002u;
 
 struct VulkanDirectGgmlQmatmulPlan {
   bool collapsed = false;
   bool subgroupPerRow = false;
+  bool fusedRangeEpilogue = false;
   size_t matmulStageIdx = 0;
   int rangeOutScratchOrd = -1;
   int64_t gridX = 0;
@@ -193,6 +196,11 @@ bool planVulkanDirectGgmlQmatmulCollapsed(const kernelspec::RowDispatch& d,
                                           const kernelspec::DeviceProfile& device,
                                           bool isRangeProducer,
                                           VulkanDirectGgmlQmatmulPlan& plan);
+
+bool canFuseVulkanDirectGgmlRangeEpilogue(const std::vector<kernelspec::RowDispatch>& members,
+                                          const kernelspec::DispatchRangePlan& rangePlan,
+                                          const kernelspec::KernelStages& stages,
+                                          const VulkanDirectGgmlQmatmulPlan& plan);
 
 /// Dispatch geometry shared by `VulkanSegmentRecorder` and
 /// `VulkanGatedDeltaRuleToSpirv`. When `splitR` is true (32-lane subgroups,

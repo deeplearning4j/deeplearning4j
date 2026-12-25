@@ -5776,6 +5776,50 @@ void emitAdmittedDispatchRangeStage(Lane& lane, const KernelLane<Lane>& tables, 
     for (const RowDispatch& member : members) row_dispatch::logGenerated(tables.tensors.laneName(), member);
 }
 
+// Inline evaluation of a fused range's trailing MAP epilogue members (producer + 1 .. end)
+// at one scalar position `row` inside an already-open producer kernel (e.g. Vulkan collapsed
+// direct-dequant `ggml_qmatmul`), feeding `producerValue` directly through `edges[producer][0]`
+// without materializing scratch or launching a second dispatch across a compute barrier.
+template <typename Lane>
+void emitDispatchRangeMapEpilogueInline(Lane& lane, const KernelLane<Lane>& tables,
+                                        const std::vector<RowDispatch>& members,
+                                        const DispatchRangePlan& plan, const KernelStages& stages,
+                                        typename Lane::Index row, const typename Lane::Value& producerValue) {
+  const DeviceProfile& device = row_dispatch::admissionDevice(members.front());
+  AdmissionDeviceScope scope(device);
+  const size_t producer = static_cast<size_t>(plan.producer);
+  const KernelStage& epStage = stages.stages.back();
+  lane.attachInlineRowKernel(plan.kernel, epStage, row);
+  lane.bindSlot(plan.kernel);
+  ProgramPresentationScope presented(programPresentation(tables, epStage));
+  ExprGatherSourcesScope gathered(dispatchGatherSources(tables, plan.kernel.inputs));
+  std::vector<std::vector<typename Lane::Value>> edges(members.size());
+  edges[producer] = {producerValue};
+  if (!plan.outputs.at(producer).empty() && plan.outputs.at(producer)[0] >= 0) {
+    const int outTarget = plan.outputs.at(producer)[0];
+    const auto& outShape = members[producer].slot.outputs[0].shape;
+    const char outOrder = members[producer].slot.outputs[0].order;
+    DispatchIO<Lane> pIo{lane};
+    const auto coords = pIo.outputCoordinates(0, outShape, row, outOrder);
+    lane.storeTensor(outTarget, coords, producerValue);
+  }
+  for (size_t m = producer + 1; m < members.size(); ++m) {
+    const RangeMemberScope memberScope(static_cast<int>(m));
+    const RowDispatch& member = members[m];
+    const ExprPositionLimitScope memberLimit(dispatchPositionLimit(member));
+    const KernelStages own = dispatchRangeMemberStages(members, plan, tables.traits, m);
+    if (!own.ok()) row_dispatch::throwUnadmitted("range member", row_dispatch::memberName(member), own.rejection);
+    const RouteVerdict bound = bindLaneTypes(lane, dispatchLaneTypes(member, own.stages.back()));
+    if (!bound.empty()) row_dispatch::throwUnadmitted("range member", row_dispatch::memberName(member), bound);
+    row_dispatch::MemberWiring wiring;
+    wiring.inputs = plan.inputs.at(m);
+    wiring.outputs = plan.outputs.at(m);
+    wiring.member = static_cast<int>(m);
+    row_dispatch::emitMemberStage(lane, tables, member, own, own.stages.size() - 1, wiring, edges,
+                                  std::function<void()>());
+  }
+}
+
 // One stage of a range entered on its own (Triton's per-stage modules, Vulkan's per-stage carriers): admitted here,
 // once per entry. A one-member range's member was admitted by admitDispatchRange itself, so it is not admitted again.
 template <typename Lane>

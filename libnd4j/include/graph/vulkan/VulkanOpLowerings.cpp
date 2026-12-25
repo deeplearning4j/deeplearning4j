@@ -1007,7 +1007,9 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
     mlir::scf::ExecuteRegionOp op, mlir::PatternRewriter& rewriter, mlir::func::FuncOp func,
     const kernelspec::RowDispatch& d, const kernelspec::KernelStages& stages,
     bool isRangeProducer, size_t numBaseArgs, unsigned aArgIdx, unsigned wArgIdx,
-    unsigned outArgIdx);
+    unsigned outArgIdx,
+    const std::vector<kernelspec::RowDispatch>* fusedRangeMembers = nullptr,
+    const kernelspec::DispatchRangePlan* fusedRangePlan = nullptr);
 
 /// The fused-range analogue of RowDispatchToSpirv: decodes
 /// kVulkanRowDispatchRangeAttr's list of carrier-normalized SlotDescriptors
@@ -1162,7 +1164,9 @@ struct RowDispatchRangeToSpirv : public mlir::OpRewritePattern<mlir::scf::Execut
         const kernelspec::KernelStages rStages =
             kernelspec::dispatchRangeStages(members, rangePlan, vulkanKernelLane().traits);
         const size_t stIdx = static_cast<size_t>(stage.getInt());
-        if (rStages.ok() && stIdx == kVulkanGgmlQmatmulCollapsedStageCode) {
+        if (rStages.ok() &&
+            (stIdx == kVulkanGgmlQmatmulCollapsedStageCode || stIdx == kVulkanGgmlQmatmulFusedRangeStageCode)) {
+          const bool fusedEpilogue = (stIdx == kVulkanGgmlQmatmulFusedRangeStageCode);
           const size_t numBase = rangePlan.kernel.inputs.size() + rangePlan.kernel.outputs.size();
           const int aArgIdx = (!rangePlan.inputs.empty() && rangePlan.inputs[0].size() >= 1)
                                   ? rangePlan.inputs[0][0].argument
@@ -1174,7 +1178,9 @@ struct RowDispatchRangeToSpirv : public mlir::OpRewritePattern<mlir::scf::Execut
               mlir::succeeded(emitVulkanDirectGgmlQmatmulCollapsed(
                   op, rewriter, func, members[0], rStages, /*isRangeProducer=*/true, numBase,
                   static_cast<unsigned>(aArgIdx), static_cast<unsigned>(wArgIdx),
-                  static_cast<unsigned>(numBase)))) {
+                  static_cast<unsigned>(numBase),
+                  fusedEpilogue ? &members : nullptr,
+                  fusedEpilogue ? &rangePlan : nullptr))) {
             return mlir::success();
           }
         }
@@ -8044,6 +8050,37 @@ bool planVulkanDirectGgmlQmatmulCollapsedImpl(const kernelspec::RowDispatch& d,
   return true;
 }
 
+bool canFuseVulkanDirectGgmlRangeEpilogueImpl(const std::vector<kernelspec::RowDispatch>& members,
+                                              const kernelspec::DispatchRangePlan& rangePlan,
+                                              const kernelspec::KernelStages& stages,
+                                              const VulkanDirectGgmlQmatmulPlan& plan) {
+  if (!plan.collapsed || plan.rangeOutScratchOrd < 0 || !rangePlan.ok() || rangePlan.producer != 0 ||
+      members.size() < 2 || !stages.ok() || stages.stages.empty()) {
+    return false;
+  }
+  if (rangePlan.outputs.empty() || rangePlan.outputs[0].size() != 1 || members[0].slot.outputs.size() != 1) {
+    return false;
+  }
+  const kernelspec::KernelStage& epStage = stages.stages.back();
+  if (epStage.lanes != 0) return false;
+  VulkanDirectGgmlQmatmulInfo info;
+  if (!planVulkanDirectGgmlQmatmul(members[0], members.front().slot.device, info)) return false;
+  if (epStage.rows != info.m * info.n) return false;
+  for (int buf : epStage.scratch) {
+    if (buf != plan.rangeOutScratchOrd) return false;
+  }
+  const auto& traits = vulkanKernelLane().traits;
+  for (size_t m = 1; m < members.size(); ++m) {
+    const kernelspec::KernelStages own = kernelspec::dispatchRangeMemberStages(members, rangePlan, traits, m);
+    if (!own.ok() || own.stages.size() != 1) return false;
+    const kernelspec::KernelStage& ms = own.stages[0];
+    if (ms.lanes != 0 || !ms.scratch.empty() || ms.rows != info.m * info.n) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /// Direct on-the-fly GGML quantized matmul lowering for Vulkan (both standalone
 /// `ggml_qmatmul` and `range:ggml_qmatmul+add`/`swish_mul`/`sigmoid`/etc.):
 /// - On the `ggml_dequantize` stage: skips writing the full [N, K] FP32 scratch
@@ -8575,7 +8612,9 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
     mlir::scf::ExecuteRegionOp op, mlir::PatternRewriter& rewriter, mlir::func::FuncOp func,
     const kernelspec::RowDispatch& d, const kernelspec::KernelStages& stages,
     bool isRangeProducer, size_t numBaseArgs, unsigned aArgIdx, unsigned wArgIdx,
-    unsigned outArgIdx) {
+    unsigned outArgIdx,
+    const std::vector<kernelspec::RowDispatch>* fusedRangeMembers,
+    const kernelspec::DispatchRangePlan* fusedRangePlan) {
   const kernelspec::DeviceProfile& device = d.slot.device;
   VulkanDirectGgmlQmatmulInfo info;
   VulkanDirectGgmlQmatmulPlan plan;
@@ -8583,9 +8622,15 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
       !planVulkanDirectGgmlQmatmulCollapsedImpl(d, stages, device, isRangeProducer, plan)) {
     return mlir::failure();
   }
-  const size_t expectedArgs = numBaseArgs + (isRangeProducer ? 1u : 0u) + 1u;
+  const bool fusedRangeEpilogue =
+      isRangeProducer && fusedRangeMembers != nullptr && fusedRangePlan != nullptr;
+  if (fusedRangeEpilogue &&
+      !canFuseVulkanDirectGgmlRangeEpilogueImpl(*fusedRangeMembers, *fusedRangePlan, stages, plan)) {
+    return mlir::failure();
+  }
+  const size_t expectedArgs = numBaseArgs + ((isRangeProducer && !fusedRangeEpilogue) ? 1u : 0u) + 1u;
   if (func.getNumArguments() != expectedArgs || aArgIdx >= numBaseArgs || wArgIdx >= numBaseArgs ||
-      outArgIdx >= expectedArgs - 1u) {
+      (!fusedRangeEpilogue && outArgIdx >= expectedArgs - 1u)) {
     return mlir::failure();
   }
 
@@ -8605,19 +8650,31 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
 
   mlir::Value aMem = func.getArgument(aArgIdx);
   mlir::Value wMem = func.getArgument(wArgIdx);
-  mlir::Value outMem = func.getArgument(outArgIdx);
+  mlir::Value outMem = fusedRangeEpilogue ? mlir::Value{} : func.getArgument(outArgIdx);
   mlir::Value offsetsMem = func.getArgument(static_cast<unsigned>(expectedArgs - 1u));
 
   auto aTy = llvm::dyn_cast<mlir::MemRefType>(aMem.getType());
   auto wTy = llvm::dyn_cast<mlir::MemRefType>(wMem.getType());
-  auto outTy = llvm::dyn_cast<mlir::MemRefType>(outMem.getType());
+  auto outTy = fusedRangeEpilogue ? mlir::MemRefType{} : llvm::dyn_cast<mlir::MemRefType>(outMem.getType());
   auto offTy = llvm::dyn_cast<mlir::MemRefType>(offsetsMem.getType());
   if (!aTy || aTy.getRank() != 1 || !wTy || wTy.getRank() != 1 || !wTy.getElementType().isInteger(8) ||
-      !outTy || outTy.getRank() != 1 || !offTy || offTy.getRank() != 1) {
+      (!fusedRangeEpilogue && (!outTy || outTy.getRank() != 1)) || !offTy || offTy.getRank() != 1) {
     return mlir::failure();
   }
   const mlir::Type aElemTy = aTy.getElementType();
-  const mlir::Type outElemTy = outTy.getElementType();
+  mlir::Type outElemTy;
+  if (fusedRangeEpilogue) {
+    const DataType prodOutDt = d.slot.outputs[0].type;
+    if (prodOutDt == DataType::FLOAT32) {
+      outElemTy = f32Ty;
+    } else if (prodOutDt == DataType::HALF) {
+      outElemTy = f16Ty;
+    } else {
+      return mlir::failure();
+    }
+  } else {
+    outElemTy = outTy.getElementType();
+  }
   const bool aOk = (aElemTy == f32Ty) || (aElemTy == f16Ty && device.fp16 && device.storage16);
   const bool outOk = (outElemTy == f32Ty) || (outElemTy == f16Ty && device.fp16 && device.storage16);
   if (!aOk || !outOk) return mlir::failure();
@@ -8885,6 +8942,67 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
         const mlir::Value scaleVal = mulHw(baseScale, i32ToF32(q6));
 
         const int64_t qsOffBase = info.quantType == 8 ? 16 : 48;
+        if (!needF32DenormGuard && sgSize == 16) {
+          // Mali-G715 / 16-lane contiguous 4-byte qs + vec4 A mapping:
+          // Split the 16-lane subgroup into two 8-lane halves (half = lane >> 3, jBase = (lane & 7) * 4).
+          // Each outer step g in {0, 1} covers p = 2*g + half across all 16 lanes so all 16 lanes read
+          // 64 consecutive qs bytes (1 full Valhall cache line, auto-vectorizable to LOAD.i32 per lane)
+          // and 4 consecutive A elements per lane (LOAD.i128), while halving gpu.shuffle scale lookups
+          // from 16 -> 8 per super-block.
+          const mlir::Value halfI32 = rewriter.create<mlir::arith::ShRUIOp>(loc, laneI32, i32Const(3));
+          const mlir::Value halfIdx = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), halfI32);
+          const mlir::Value jBaseI32 = rewriter.create<mlir::arith::ShLIOp>(
+              loc, rewriter.create<mlir::arith::AndIOp>(loc, laneI32, i32Const(7)), i32Const(2));
+          const mlir::Value jBase = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), jBaseI32);
+          llvm::SmallVector<mlir::Value, 4> qhVals4;
+          if (info.quantType == 9) {
+            for (int u = 0; u < 4; ++u) {
+              qhVals4.push_back(loadU8(blkByteBase, addIdx(idxConst(16 + u), jBase)));
+            }
+          }
+          for (int g = 0; g < 2; ++g) {
+            const mlir::Value pIdx = addIdx(idxConst(2 * g), halfIdx);
+            const mlir::Value s0I32 = rewriter.create<mlir::arith::AddIOp>(
+                loc, i32Const(4 * g), rewriter.create<mlir::arith::ShLIOp>(loc, halfI32, i32Const(1)));
+            const mlir::Value s1I32 = rewriter.create<mlir::arith::OrIOp>(loc, s0I32, i32Const(1));
+            const mlir::Value dsc0 = shufIdx(scaleVal, s0I32);
+            const mlir::Value dsc1 = shufIdx(scaleVal, s1I32);
+            const mlir::Value dmn0 = shufIdx(scaleVal, rewriter.create<mlir::arith::AddIOp>(loc, s0I32, i32Const(8)));
+            const mlir::Value dmn1 = shufIdx(scaleVal, rewriter.create<mlir::arith::AddIOp>(loc, s1I32, i32Const(8)));
+            const mlir::Value qsBase = addIdx(addIdx(idxConst(qsOffBase), mulIdx(pIdx, idxConst(32))), jBase);
+            const mlir::Value s0Idx = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), s0I32);
+            const mlir::Value s1Idx = rewriter.create<mlir::arith::IndexCastOp>(loc, rewriter.getIndexType(), s1I32);
+            const mlir::Value a0Base = addIdx(mulIdx(s0Idx, idxConst(32)), jBase);
+            const mlir::Value a1Base = addIdx(mulIdx(s1Idx, idxConst(32)), jBase);
+            for (int u = 0; u < 4; ++u) {
+              const mlir::Value uIdx = idxConst(u);
+              const mlir::Value qb = loadU8(blkByteBase, addIdx(qsBase, uIdx));
+              mlir::Value q0 = rewriter.create<mlir::arith::AndIOp>(loc, qb, i32Const(15));
+              mlir::Value q1 = rewriter.create<mlir::arith::ShRUIOp>(loc, qb, i32Const(4));
+              if (info.quantType == 9) {
+                const mlir::Value qh = qhVals4[static_cast<size_t>(u)];
+                const mlir::Value hb0 = rewriter.create<mlir::arith::ShLIOp>(
+                    loc,
+                    rewriter.create<mlir::arith::AndIOp>(
+                        loc, rewriter.create<mlir::arith::ShRUIOp>(loc, qh, s0I32), i32Const(1)),
+                    i32Const(4));
+                const mlir::Value hb1 = rewriter.create<mlir::arith::ShLIOp>(
+                    loc,
+                    rewriter.create<mlir::arith::AndIOp>(
+                        loc, rewriter.create<mlir::arith::ShRUIOp>(loc, qh, s1I32), i32Const(1)),
+                    i32Const(4));
+                q0 = rewriter.create<mlir::arith::OrIOp>(loc, q0, hb0);
+                q1 = rewriter.create<mlir::arith::OrIOp>(loc, q1, hb1);
+              }
+              const mlir::Value w0 = subHw(mulHw(dsc0, i32ToF32(q0)), dmn0);
+              const mlir::Value w1 = subHw(mulHw(dsc1, i32ToF32(q1)), dmn1);
+              const mlir::Value a0 = loadAct(aBlkBase, addIdx(a0Base, uIdx));
+              const mlir::Value a1 = loadAct(aBlkBase, addIdx(a1Base, uIdx));
+              acc = addHw(acc, mulHw(a0, w0));
+              acc = addHw(acc, mulHw(a1, w1));
+            }
+          }
+        } else {
         llvm::SmallVector<mlir::Value, 2> qhVals;
         if (info.quantType == 9) {
           for (mlir::Value j : jVals) {
@@ -8982,6 +9100,7 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
           }
           acc = pLoop.getResult(0);
           accSafe = pLoop.getResult(1);
+        }
         }
       } else if (info.quantType == 10) {
         // Cooperative 1-byte-per-lane Q6_K scale load + 16-lane parallel dScale * sc[0..15]:
@@ -9160,7 +9279,15 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
       rewriter.setInsertionPointToStart(&ifStore.getThenRegion().front());
       const mlir::Value stored =
           outElemTy == f32Ty ? cur : mlir::Value(rewriter.create<mlir::arith::TruncFOp>(loc, outElemTy, cur));
-      rewriter.create<mlir::memref::StoreOp>(loc, stored, outMem, mlir::ValueRange{addIdx(outBaseOff, row)});
+      if (fusedRangeEpilogue) {
+        std::vector<mlir::Value> arguments(func.getArguments().begin(), func.getArguments().end());
+        VulkanSimtLane simtLane(rewriter, loc, std::move(arguments), device);
+        kernelspec::emitDispatchRangeMapEpilogueInline(
+            simtLane, vulkanKernelLane(), *fusedRangeMembers, *fusedRangePlan, stages, row,
+            kernelspec::SimtValue<mlir::Value>{stored});
+      } else {
+        rewriter.create<mlir::memref::StoreOp>(loc, stored, outMem, mlir::ValueRange{addIdx(outBaseOff, row)});
+      }
     }
   }
 
@@ -26043,7 +26170,12 @@ namespace {
 // rowsPerSg=1 (~943 words, max 64 warps/core occupancy) with zero-cost contiguous 4-elem loads
 // on narrow-subgroup mobile GPUs (Mali-G715: Build 232 live telemetry proved rowsPerSg=4 regressed
 // DRAM-bound lm_head +22% due to register pressure).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v196";
+// v197: (1) Single-dispatch fused range:ggml_qmatmul+* epilogue (stage code 1002): evaluates
+// trailing MAP members (add/swish_mul/sigmoid/add+softplus+multiply) inline on lane 0 via
+// emitDispatchRangeMapEpilogueInline, eliminating 108 epilogue dispatches, 108 GPU barriers, and
+// 108 scratch DRAM round-trips per token in Qwen3.5 seg[0-726]; (2) 4-byte contiguous qs & vec4 A
+// lane mapping for 16-lane HW-denorm GPUs (Mali-G715) in Q4_K/Q5_K, halving scale shuffles 16->8.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v197";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -26570,6 +26702,13 @@ bool planVulkanDirectGgmlQmatmulCollapsed(const kernelspec::RowDispatch& d,
                                           bool isRangeProducer,
                                           VulkanDirectGgmlQmatmulPlan& plan) {
   return planVulkanDirectGgmlQmatmulCollapsedImpl(d, stages, device, isRangeProducer, plan);
+}
+
+bool canFuseVulkanDirectGgmlRangeEpilogue(const std::vector<kernelspec::RowDispatch>& members,
+                                          const kernelspec::DispatchRangePlan& rangePlan,
+                                          const kernelspec::KernelStages& stages,
+                                          const VulkanDirectGgmlQmatmulPlan& plan) {
+  return canFuseVulkanDirectGgmlRangeEpilogueImpl(members, rangePlan, stages, plan);
 }
 
 bool planVulkanCoalescedMatmul(const kernelspec::RowDispatch& d, const kernelspec::KernelStages& stages,
