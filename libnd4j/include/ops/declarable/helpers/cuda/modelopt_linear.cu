@@ -2625,13 +2625,17 @@ static uint8_t* lookupCachedWScaleSwizzled(const WScaleSwizzleKey& key, cudaStre
   if (it == dc.index.end()) return nullptr;
   auto listIt = it->second;
   if (!listIt->ready) {
-    if (capturing) return nullptr;
     if (listIt->readyEvent != nullptr) {
+      // cudaEventQuery is host-only and safe during CUDA stream capture.
       const cudaError_t q = cudaEventQuery(listIt->readyEvent);
       if (q == cudaSuccess) {
         listIt->ready = true;
         cudaEventDestroy(listIt->readyEvent);
         listIt->readyEvent = nullptr;
+      } else if (capturing) {
+        // Same-stream pre-capture swizzle is strictly ordered before any captured node launches;
+        // cross-stream unready entries cannot safely enqueue cudaStreamWaitEvent inside capture.
+        if (listIt->creatorStream != stream) return nullptr;
       } else if (listIt->creatorStream != stream) {
         if (cudaStreamWaitEvent(stream, listIt->readyEvent, 0) != cudaSuccess) return nullptr;
       }
@@ -2651,7 +2655,7 @@ static uint8_t* allocCachedWScaleSwizzledSlot(const WScaleSwizzleKey& key, size_
     size_t freeMem = 0, totalMem = 0;
     if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess && freeMem >= (4ULL << 30)) {
       const size_t quarterFree = freeMem / 4ULL;
-      constexpr size_t kMaxCacheBytes = 2ULL << 30;  // 2 GiB cap (covers 27B-70B NVFP4 scales)
+      constexpr size_t kMaxCacheBytes = 4ULL << 30;  // 4 GiB cap (covers 27B-70B NVFP4 scales)
       dc.capBytes = quarterFree < kMaxCacheBytes ? quarterFree : kMaxCacheBytes;
     } else {
       dc.capBytes = 0;

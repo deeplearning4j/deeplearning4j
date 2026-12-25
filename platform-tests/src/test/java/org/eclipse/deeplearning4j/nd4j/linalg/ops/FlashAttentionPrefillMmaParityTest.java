@@ -37,6 +37,8 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
@@ -493,6 +495,87 @@ public class FlashAttentionPrefillMmaParityTest extends BaseNd4jTestWithBackends
                 q, curK, curV, null, pastK, pastV, pos, numQHeads, scale, true));
         float[] actual = outs[0].castTo(DataType.FLOAT).data().asFloat();
         assertClose(expected, actual, 4.0e-2, "inPlaceBf16KvChunkedPrefillDim512");
+    }
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Quantized FP8 E4M3 & INT8 KV Tensor Core MMA chunked prefill (D=64, 128, 256)")
+    public void quantizedFp8AndInt8PrefillMmaParity(Nd4jBackend backend) {
+        runQuantizedPrefillMma(DataType.BFLOAT16, KVCacheQuantize.FORMAT_FP8_E4M3, 1, 64, 192, 128, 8, 2, 64, 2.5e-2, 4801L, "bf16_fp8e4m3_d64");
+        runQuantizedPrefillMma(DataType.BFLOAT16, KVCacheQuantize.FORMAT_FP8_E4M3, 1, 64, 192, 128, 8, 2, 128, 2.5e-2, 4802L, "bf16_fp8e4m3_d128");
+        runQuantizedPrefillMma(DataType.BFLOAT16, KVCacheQuantize.FORMAT_FP8_E4M3, 1, 64, 192, 128, 8, 2, 256, 2.5e-2, 4803L, "bf16_fp8e4m3_d256");
+        runQuantizedPrefillMma(DataType.HALF, KVCacheQuantize.FORMAT_FP8_E4M3, 1, 64, 192, 128, 8, 2, 128, 1.0e-2, 4804L, "half_fp8e4m3_d128");
+        runQuantizedPrefillMma(DataType.FLOAT, KVCacheQuantize.FORMAT_INT8, 1, 64, 192, 128, 8, 2, 128, 1.0e-2, 4805L, "f32_int8_d128");
+    }
+
+    private void runQuantizedPrefillMma(DataType dtype, int kvFormat, int batch, int seqQ, int maxKv, int cachePos,
+                                        int numQHeads, int numKvHeads, int headDim, double tol, long seed, String label) {
+        double scale = 1.0 / Math.sqrt(headDim);
+        Random rng = new Random(seed);
+        float[] qArr = randomFloats(rng, batch * seqQ * numQHeads * headDim, 0.25f);
+        float[] curKArr = randomFloats(rng, batch * seqQ * numKvHeads * headDim, 0.25f);
+        float[] curVArr = randomFloats(rng, batch * seqQ * numKvHeads * headDim, 0.25f);
+        float[] histKArr = randomFloats(rng, batch * maxKv * numKvHeads * headDim, 0.25f);
+        float[] histVArr = randomFloats(rng, batch * maxKv * numKvHeads * headDim, 0.25f);
+
+        INDArray q = Nd4j.create(qArr, new long[]{batch, seqQ, numQHeads, headDim}, DataType.FLOAT).castTo(dtype);
+        INDArray curK = Nd4j.create(curKArr, new long[]{batch, seqQ, numKvHeads, headDim}, DataType.FLOAT).castTo(dtype);
+        INDArray curV = Nd4j.create(curVArr, new long[]{batch, seqQ, numKvHeads, headDim}, DataType.FLOAT).castTo(dtype);
+        INDArray histK = Nd4j.create(histKArr, new long[]{batch, maxKv, numKvHeads, headDim}, DataType.FLOAT);
+        INDArray histV = Nd4j.create(histVArr, new long[]{batch, maxKv, numKvHeads, headDim}, DataType.FLOAT);
+
+        INDArray keyCache = Nd4j.exec(new KVCacheQuantize(histK, kvFormat, true))[0];
+        INDArray valCache = Nd4j.exec(new KVCacheQuantize(histV, kvFormat, true))[0];
+        INDArray[] sepK = Nd4j.exec(new KVCacheQuantize(histK, kvFormat));
+        INDArray[] sepV = Nd4j.exec(new KVCacheQuantize(histV, kvFormat));
+        INDArray deqHistK = Nd4j.exec(new KVCacheDequantize(sepK[0], sepK[1], kvFormat, headDim))[0];
+        INDArray deqHistV = Nd4j.exec(new KVCacheDequantize(sepV[0], sepV[1], kvFormat, headDim))[0];
+
+        float[] qQuant = q.castTo(DataType.FLOAT).data().asFloat();
+        float[] curKQuant = curK.castTo(DataType.FLOAT).data().asFloat();
+        float[] curVQuant = curV.castTo(DataType.FLOAT).data().asFloat();
+        float[] deqKFloats = deqHistK.castTo(DataType.FLOAT).data().asFloat();
+        float[] deqVFloats = deqHistV.castTo(DataType.FLOAT).data().asFloat();
+        int writtenKv = cachePos + seqQ;
+        double[] refK = new double[batch * writtenKv * numKvHeads * headDim];
+        double[] refV = new double[batch * writtenKv * numKvHeads * headDim];
+        for (int b = 0; b < batch; b++) {
+            for (int t = 0; t < cachePos; t++) {
+                for (int h = 0; h < numKvHeads; h++) {
+                    for (int d = 0; d < headDim; d++) {
+                        int srcIdx = ((b * maxKv + t) * numKvHeads + h) * headDim + d;
+                        int dstIdx = ((b * writtenKv + t) * numKvHeads + h) * headDim + d;
+                        refK[dstIdx] = deqKFloats[srcIdx];
+                        refV[dstIdx] = deqVFloats[srcIdx];
+                    }
+                }
+            }
+            for (int t = 0; t < seqQ; t++) {
+                for (int h = 0; h < numKvHeads; h++) {
+                    for (int d = 0; d < headDim; d++) {
+                        int srcIdx = ((b * seqQ + t) * numKvHeads + h) * headDim + d;
+                        int dstIdx = ((b * writtenKv + (cachePos + t)) * numKvHeads + h) * headDim + d;
+                        refK[dstIdx] = curKQuant[srcIdx];
+                        refV[dstIdx] = curVQuant[srcIdx];
+                    }
+                }
+            }
+        }
+        double[] expected = referenceBshd(toDouble(qQuant), refK, refV, batch, seqQ, writtenKv,
+                numQHeads, numKvHeads, headDim, scale, true, cachePos);
+
+        INDArray empty = Nd4j.empty(dtype);
+        INDArray pos = Nd4j.scalar(DataType.INT64, cachePos);
+        DynamicCustomOp op = DynamicCustomOp.builder("dot_product_attention_v2")
+                .addInputs(q, curV, curK, empty, empty, keyCache, valCache, pos, empty)
+                .addFloatingPointArguments(scale, 0.0)
+                .addBooleanArguments(true, false, true)
+                .addIntegerArguments(0, kvFormat)
+                .build();
+        INDArray[] outs = Nd4j.exec(op);
+        Nd4j.getExecutioner().commit();
+        float[] actual = outs[0].castTo(DataType.FLOAT).data().asFloat();
+        assertClose(expected, actual, tol, label);
     }
 
     private void runDirectSameDtype(DataType dtype, int batch, int seqQ, int seqKV,
