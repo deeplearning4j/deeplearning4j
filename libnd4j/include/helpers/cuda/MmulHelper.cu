@@ -482,126 +482,136 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
   }
 }
 
-// Bit-exact narrow-N 16x64x32 tiled serial-FMA kernel for tall-skinny matrices (layout.n <= 64,
-// e.g. M=256..2048, N=48, K=5120 in Qwen3.6 in_proj_a/in_proj_b). Keeps all N <= 64 columns in a
-// single CTA (nTiles == 1) so matrix A is read from DRAM ONCE (3x less DRAM traffic than 16x16),
-// computes 4 independent output columns per thread (4x ILP + 4x fewer aTile SMEM loads), loads
-// aTile and bTile via 128-bit uint4 __ldg, and accumulates k = 0..K-1 in exact matmulFma order.
+// Bit-exact narrow-N 16x16x64 tiled serial-FMA kernel with 64 threads/block (2x2 = 4 independent
+// FMA chains per thread) for tall-skinny matrices (layout.n <= 64, e.g. M=256..2048, N=48, K=5120
+// in Qwen3.6 in_proj_a/in_proj_b). Keeps g=48..384 blocks (100% of 48 SMs active even at M=256),
+// hides 4-cycle serial FP32 FMA latency with 4x ILP, halves SMEM reads per FMA (4 loads -> 4 FMAs),
+// uses 8704B SMEM (high multi-CTA occupancy), and accumulates k = 0..K-1 in exact matmulFma order.
 template <typename X, typename Y, typename Z>
-static SD_KERNEL __launch_bounds__(256, 4) void serialGemmTiled2DNarrowKernel(
+static SD_KERNEL __launch_bounds__(64, 8) void serialGemmTiled2DNarrowKernel(
     const X* __restrict__ x, const Y* __restrict__ y, Z* __restrict__ z,
     SerialTileLayout layout, double alpha, double beta) {
   using AccT = typename simdOps::AggregateType<Z>::type;
   constexpr int kTileM = 16;
-  constexpr int kTileN = 64;
-  constexpr int kTileK = 32;
-  constexpr int kAStride = 17;  // 16 + 1 padding: 32 * 17 * 4 = 2176B
-  constexpr int kBStride = 65;  // 64 + 1 padding: 32 * 65 * 4 = 8320B; total 10496B <= 16896B
+  constexpr int kTileN = 16;
+  constexpr int kTileK = 64;
+  constexpr int kStride = 17;  // 16 + 1 padding: 2 * 64 * 17 * 4 = 8704B
   extern __shared__ unsigned char sharedStorage[];
   auto* aTile = reinterpret_cast<AccT*>(sharedStorage);
-  AccT* bTile = aTile + kTileK * kAStride;
+  AccT* bTile = aTile + kTileK * kStride;
+  const LongType nTiles = (layout.n - 1) / kTileN + 1;
   const LongType mTiles = (layout.m - 1) / kTileM + 1;
-  const int tid = threadIdx.x;
-  const int ty = tid >> 4;        // 0..15 (row in M tile)
-  const int tx = tid & 15;        // 0..15 (col lane; covers tx + {0,16,32,48})
-  const int loadRow = tid >> 2;   // 0..15 for A (tid<64), 0..63 for B (all 256)
-  const int loadK0  = (tid & 3) << 3;  // 0, 8, 16, 24
+  const LongType tiles = mTiles * nTiles;
+  const int tid = threadIdx.x;        // 0..63
+  const int ty = (tid >> 3) << 1;     // 0, 2, ..., 14 (2 rows per thread)
+  const int tx = (tid & 7) << 1;      // 0, 2, ..., 14 (2 cols per thread)
+  const int loadRow0 = tid >> 3;      // 0..7
+  const int loadRow1 = loadRow0 + 8;  // 8..15
+  const int loadK0 = (tid & 7) << 3;  // 0, 8, ..., 56
 
-  for (LongType tile = blockIdx.x; tile < mTiles; tile += gridDim.x) {
-    const LongType firstRow = tile * kTileM;
-    AccT sum0 = static_cast<AccT>(0);
-    AccT sum1 = static_cast<AccT>(0);
-    AccT sum2 = static_cast<AccT>(0);
-    AccT sum3 = static_cast<AccT>(0);
+  for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+    const LongType firstRow = (tile / nTiles) * kTileM;
+    const LongType firstCol = (tile % nTiles) * kTileN;
+    AccT sum00 = static_cast<AccT>(0);
+    AccT sum01 = static_cast<AccT>(0);
+    AccT sum10 = static_cast<AccT>(0);
+    AccT sum11 = static_cast<AccT>(0);
     for (LongType firstK = 0; firstK < layout.k;) {
       const int activeK = static_cast<int>(layout.k - firstK < kTileK ? layout.k - firstK : kTileK);
       if constexpr ((std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value) &&
                     (std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value) &&
                     std::is_same<AccT, float>::value) {
         if (activeK == kTileK) {
-          float xv[8] = {};
-          const bool loadA = (tid < 64);
-          if (loadA && firstRow + loadRow < layout.m) {
-            const X* xPtr = x + (firstRow + loadRow) * layout.aRow + firstK + loadK0;
-            if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
-              const uint4 raw = __ldg(reinterpret_cast<const uint4*>(xPtr));
-              serialUnpack8ToFloat<X>(raw, xv);
+          auto loadRow8A = [&](int rowOff, float (&dst)[8]) {
+            if (firstRow + rowOff < layout.m) {
+              const X* xPtr = x + (firstRow + rowOff) * layout.aRow + firstK + loadK0;
+              if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
+                serialUnpack8ToFloat<X>(__ldg(reinterpret_cast<const uint4*>(xPtr)), dst);
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[j] = static_cast<float>(xPtr[j]);
+              }
             } else {
               #pragma unroll
-              for (int j = 0; j < 8; ++j) xv[j] = static_cast<float>(xPtr[j]);
+              for (int j = 0; j < 8; ++j) dst[j] = 0.0f;
             }
-          }
-          float yv[8] = {};
-          if (loadRow < layout.n) {
-            const Y* yPtr = y + loadRow * layout.k + firstK + loadK0;
-            if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
-              const uint4 raw = __ldg(reinterpret_cast<const uint4*>(yPtr));
-              serialUnpack8ToFloat<Y>(raw, yv);
+          };
+          auto loadRow8B = [&](int colOff, float (&dst)[8]) {
+            if (firstCol + colOff < layout.n) {
+              const Y* yPtr = y + (firstCol + colOff) * layout.k + firstK + loadK0;
+              if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
+                serialUnpack8ToFloat<Y>(__ldg(reinterpret_cast<const uint4*>(yPtr)), dst);
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) dst[j] = static_cast<float>(yPtr[j]);
+              }
             } else {
               #pragma unroll
-              for (int j = 0; j < 8; ++j) yv[j] = static_cast<float>(yPtr[j]);
+              for (int j = 0; j < 8; ++j) dst[j] = 0.0f;
             }
-          }
-          if (loadA) {
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) aTile[(loadK0 + j) * kAStride + loadRow] = xv[j];
-          }
+          };
+          float xa0[8], xa1[8], yb0[8], yb1[8];
+          loadRow8A(loadRow0, xa0);
+          loadRow8A(loadRow1, xa1);
+          loadRow8B(loadRow0, yb0);
+          loadRow8B(loadRow1, yb1);
           #pragma unroll
-          for (int j = 0; j < 8; ++j) bTile[(loadK0 + j) * kBStride + loadRow] = yv[j];
-        } else {
-          for (int i = tid; i < kTileM * activeK; i += 256) {
-            const int r = i / activeK, k = i % activeK;
-            aTile[k * kAStride + r] = (firstRow + r < layout.m)
-                ? static_cast<float>(x[(firstRow + r) * layout.aRow + firstK + k]) : 0.0f;
+          for (int j = 0; j < 8; ++j) {
+            const int ks = (loadK0 + j) * kStride;
+            aTile[ks + loadRow0] = xa0[j];
+            aTile[ks + loadRow1] = xa1[j];
+            bTile[ks + loadRow0] = yb0[j];
+            bTile[ks + loadRow1] = yb1[j];
           }
-          for (int i = tid; i < kTileN * activeK; i += 256) {
-            const int n = i / activeK, k = i % activeK;
-            bTile[k * kBStride + n] = (n < layout.n)
-                ? static_cast<float>(y[n * layout.k + firstK + k]) : 0.0f;
+        } else {
+          for (int i = tid; i < kTileM * activeK; i += 64) {
+            const int r = i / activeK, k = i % activeK;
+            aTile[k * kStride + r] = (firstRow + r < layout.m)
+                ? static_cast<float>(x[(firstRow + r) * layout.aRow + firstK + k]) : 0.0f;
+            bTile[k * kStride + r] = (firstCol + r < layout.n)
+                ? static_cast<float>(y[(firstCol + r) * layout.k + firstK + k]) : 0.0f;
           }
         }
       } else {
-        for (int i = tid; i < kTileM * activeK; i += 256) {
+        for (int i = tid; i < kTileM * activeK; i += 64) {
           const int r = i / activeK, k = i % activeK;
-          aTile[k * kAStride + r] = (firstRow + r < layout.m)
+          aTile[k * kStride + r] = (firstRow + r < layout.m)
               ? static_cast<AccT>(x[(firstRow + r) * layout.aRow + firstK + k]) : static_cast<AccT>(0);
-        }
-        for (int i = tid; i < kTileN * activeK; i += 256) {
-          const int n = i / activeK, k = i % activeK;
-          bTile[k * kBStride + n] = (n < layout.n)
-              ? static_cast<AccT>(y[n * layout.k + firstK + k]) : static_cast<AccT>(0);
+          bTile[k * kStride + r] = (firstCol + r < layout.n)
+              ? static_cast<AccT>(y[(firstCol + r) * layout.k + firstK + k]) : static_cast<AccT>(0);
         }
       }
       __syncthreads();
       #pragma unroll 8
       for (int k = 0; k < activeK; ++k) {
-        const AccT av = aTile[k * kAStride + ty];
-        const AccT* bRow = bTile + k * kBStride + tx;
-        sum0 = ops::helpers::matmulFma(av, bRow[0],  sum0);
-        sum1 = ops::helpers::matmulFma(av, bRow[16], sum1);
-        sum2 = ops::helpers::matmulFma(av, bRow[32], sum2);
-        sum3 = ops::helpers::matmulFma(av, bRow[48], sum3);
+        const int ks = k * kStride;
+        const AccT a0 = aTile[ks + ty];
+        const AccT a1 = aTile[ks + ty + 1];
+        const AccT b0 = bTile[ks + tx];
+        const AccT b1 = bTile[ks + tx + 1];
+        sum00 = ops::helpers::matmulFma(a0, b0, sum00);
+        sum01 = ops::helpers::matmulFma(a0, b1, sum01);
+        sum10 = ops::helpers::matmulFma(a1, b0, sum10);
+        sum11 = ops::helpers::matmulFma(a1, b1, sum11);
       }
       __syncthreads();
       firstK += activeK;
     }
-    const LongType row = firstRow + ty;
-    if (row < layout.m) {
-      auto writeCol = [&](int colOff, AccT sumVal) {
-        const LongType col = tx + colOff;
-        if (col < layout.n) {
-          const LongType offset = row * layout.cRow + col * layout.cCol;
-          AccT result = ops::helpers::matmulMultiply(static_cast<AccT>(alpha), sumVal);
-          if (beta != 0.0)
-            result = ops::helpers::matmulFma(static_cast<AccT>(beta), static_cast<AccT>(z[offset]), result);
-          z[offset] = static_cast<Z>(result);
-        }
-      };
-      writeCol(0,  sum0);
-      writeCol(16, sum1);
-      writeCol(32, sum2);
-      writeCol(48, sum3);
-    }
+    auto writeOut = [&](int rOff, int cOff, AccT sumVal) {
+      const LongType row = firstRow + rOff;
+      const LongType col = firstCol + cOff;
+      if (row < layout.m && col < layout.n) {
+        const LongType offset = row * layout.cRow + col * layout.cCol;
+        AccT result = ops::helpers::matmulMultiply(static_cast<AccT>(alpha), sumVal);
+        if (beta != 0.0)
+          result = ops::helpers::matmulFma(static_cast<AccT>(beta), static_cast<AccT>(z[offset]), result);
+        z[offset] = static_cast<Z>(result);
+      }
+    };
+    writeOut(ty,     tx,     sum00);
+    writeOut(ty,     tx + 1, sum01);
+    writeOut(ty + 1, tx,     sum10);
+    writeOut(ty + 1, tx + 1, sum11);
   }
 }
 
@@ -617,9 +627,11 @@ static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x,
   const LongType nTiles = (layout.n - 1) / serialTile2DN + 1;
   const LongType tiles64 = nTiles * ((layout.m - 1) / serialTile2DM + 1);
   if (layout.n <= serialTile2DN && layout.m >= 64 && tiles64 < 48) {
-    const LongType narrowTiles = (layout.m - 1) / 16 + 1;
+    const LongType narrowNTiles = (layout.n - 1) / 16 + 1;
+    const LongType narrowTiles = narrowNTiles * ((layout.m - 1) / 16 + 1);
     const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, narrowTiles));
-    serialGemmTiled2DNarrowKernel<X, Y, Z><<<blocks, dims.y, dims.z, *stream>>>(a, b, c, layout, alpha, beta);
+    const size_t narrowSmem = static_cast<size_t>(2 * 64 * 17) * sizeof(AccT);
+    serialGemmTiled2DNarrowKernel<X, Y, Z><<<blocks, 64, narrowSmem, *stream>>>(a, b, c, layout, alpha, beta);
     return;
   }
   const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, tiles64));
