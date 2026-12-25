@@ -40,7 +40,7 @@ import java.util.concurrent.Future;
  * Native ND4J execution engine for the 48-layer Zyphra ZONOS3-Small Audio-Language Model
  * backbone ({@code lm_dense.safetensors} + {@code lm_experts_{nvfp4|q8|bf16}.safetensors}).
  *
- * <p>Implements the exact ZONOS3-Small architecture:
+ * <p>Implements the exact ZONOS3-Small architecture:</p>
  * <ul>
  *   <li>Multi-stream {@code embed_norm} (audio codebook 0 + codebook 1 + text token, or refcomp override)</li>
  *   <li>Block Attention Residuals ({@code block_attnres_block_size = 8}, 4 layers/block)</li>
@@ -48,7 +48,7 @@ import java.util.concurrent.Future;
  *   <li>Layer 0 Dense SwiGLU + Layers 1..47 Latent-MoE (256 experts, top-8, on-demand NVFP4/Q8/BF16 expert reads)</li>
  *   <li>Text head ({@code 41088}) and 10-codebook Audio head ({@code 10 x 4098}) with logit softcapping ({@code 15.0})</li>
  * </ul>
- * Keeps expert weights compact in quantized on-disk / file-backed storage and dequantizes ONLY
+ * <p>Keeps expert weights compact in quantized on-disk / file-backed storage and dequantizes ONLY
  * the 8 active experts per layer per token, so the 61B model runs comfortably inside 121 GiB RAM
  * on ARM64 GB10 (spark) as well as x86_64 GPU/CPU hosts.</p>
  */

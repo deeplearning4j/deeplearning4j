@@ -41,8 +41,8 @@ import java.util.function.Consumer;
 /**
  * Unified native DL4J model for {@code Zyphra/ZONOS3-Small} supporting BOTH:
  * <ul>
- *   <li><b>Text-to-Speech & Voice Design</b> ({@link StreamingAudioGenerator}, 44.1 kHz via ZAC-1)</li>
- *   <li><b>Speech-to-Text (ASR) & Speech Translation</b> ({@link StreamingSpeechTranscriber}, via WaveEncoder + Refcomp)</li>
+ *   <li><b>Text-to-Speech &amp; Voice Design</b> ({@link StreamingAudioGenerator}, 44.1 kHz via ZAC-1)</li>
+ *   <li><b>Speech-to-Text (ASR) &amp; Speech Translation</b> ({@link StreamingSpeechTranscriber}, via WaveEncoder + Refcomp)</li>
  * </ul>
  *
  * <p>Components are lazy-loaded on first use (e.g., ASR loads {@code wave_encoder} + {@code refcomp} + {@code lm};

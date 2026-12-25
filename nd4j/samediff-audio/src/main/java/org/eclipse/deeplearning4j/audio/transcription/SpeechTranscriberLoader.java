@@ -30,14 +30,13 @@ import java.util.Locale;
 /**
  * Auto-detecting loader for local Speech-to-Text (STT) models in {@code samediff-audio}.
  *
- * <p>Supports:
+ * <p>Supports:</p>
  * <ul>
  *   <li>NVIDIA Parakeet TDT / RNN-T ONNX directories ({@code encoder-model.onnx} + {@code decoder_joint-model.onnx})</li>
  *   <li>Moonshine ONNX directories ({@code encoder_model.onnx} + {@code decoder_model*.onnx})</li>
  *   <li>Whisper ONNX directories and GGML/GGUF files</li>
  *   <li>Conformer-CTC / Parakeet-CTC / Wav2Vec2 / HuBERT / SenseVoice ONNX directories</li>
  * </ul>
- * </p>
  */
 @Slf4j
 public final class SpeechTranscriberLoader {

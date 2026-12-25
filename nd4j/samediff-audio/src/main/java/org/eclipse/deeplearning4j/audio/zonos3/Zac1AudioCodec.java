@@ -32,14 +32,14 @@ import java.util.Map;
  * Native ND4J implementation of Zyphra's ZAC-1 Neural Audio Codec decoder
  * ({@code codec_decoder.safetensors}), implementing {@link NeuralAudioCodec}.
  *
- * <p>Decodes 10 codebooks (1 semantic + 9 residual, vocab 4096) at 15 Hz through:
+ * <p>Decodes 10 codebooks (1 semantic + 9 residual, vocab 4096) at 15 Hz through:</p>
  * <ol>
  *   <li>Semantic Factorized VQ + 4 causal ConvNeXt blocks + 9 Residual Factorized VQs → {@code [1, 1024, T]}</li>
  *   <li>5 ProjectedTransformer stages with 2× {@code patch_up} upsampling (15→30→60→120→240 Hz)</li>
  *   <li>iSTFT Head: 8 causal ConvNeXt blocks + LayerNorm + dual-resolution iSTFT ({@code fft=736, 2208, hop=184}) + 127-tap FIR mixer</li>
  *   <li>Polyphase sinc resample (44160→44100 Hz, ratio 735/736) × headroom gain</li>
  * </ol>
- * Runs natively on CPU, CUDA, and ARM64/GB10 without Hopper-only kernels.</p>
+ * <p>Runs natively on CPU, CUDA, and ARM64/GB10 without Hopper-only kernels.</p>
  */
 @Slf4j
 public class Zac1AudioCodec implements NeuralAudioCodec {

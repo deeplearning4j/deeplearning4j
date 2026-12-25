@@ -49,14 +49,14 @@ import java.util.function.Consumer;
  * NVIDIA Parakeet TDT (v2 / v3) and FastConformer RNN-T Speech-to-Text model
  * backed by SameDiff ONNX import.
  *
- * <p>Supports standard onnx-asr / sherpa-onnx / NeMo ONNX exports containing:
+ * <p>Supports standard onnx-asr / sherpa-onnx / NeMo ONNX exports containing:</p>
  * <ul>
  *   <li>{@code encoder-model.onnx} (or {@code encoder.onnx} / {@code encoder-model.int8.onnx})</li>
  *   <li>{@code decoder_joint-model.onnx} (or {@code decoder_joint.onnx} / {@code decoder_joint-model.int8.onnx})</li>
  *   <li>{@code vocab.txt}, {@code tokens.txt}, or {@code tokenizer.json}</li>
  *   <li>optional {@code config.json} / {@code nemo128.onnx} metadata</li>
  * </ul>
- * Automatically detects 80-bin (Parakeet TDT v2) vs 128-bin (Parakeet TDT v3) mel features,
+ * <p>Automatically detects 80-bin (Parakeet TDT v2) vs 128-bin (Parakeet TDT v3) mel features,
  * TDT duration logits ({@code [0, 1, 2, 3, 4]}) vs plain RNN-T, and recurrent LSTM state shapes.</p>
  */
 @Slf4j
