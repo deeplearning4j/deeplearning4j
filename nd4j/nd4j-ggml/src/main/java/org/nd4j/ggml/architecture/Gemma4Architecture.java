@@ -93,7 +93,7 @@ public final class Gemma4Architecture implements ModelArchitecture {
             ple = projected.add(tokenPle).mul("per_layer_inputs", 1.0 / Math.sqrt(2.0));
         }
 
-        SDVariable positions = sd.range(sd.constant(0L), sd.sizeAt(ids, 1), sd.constant(1L), DataType.INT64)
+        SDVariable positions = sd.range(sd.constant(0L), dim(sd, ids, 1), sd.constant(1L), DataType.INT64)
                 .add(position).castTo(DataType.FLOAT).reshape(-1, 1);
         SDVariable[][] trig = new SDVariable[2][];
         for (int l = 0; l < c.layers; l++) {
@@ -228,12 +228,21 @@ public final class Gemma4Architecture implements ModelArchitecture {
         return sd.updateVariableNameAndReference(rotated, name);
     }
 
+    private static SDVariable dim(SameDiff sd, SDVariable ids, int axis) {
+        String name = "__shape_" + ids.name() + "_d" + axis;
+        return sd.hasVariable(name) ? sd.getVariable(name) : sd.sizeAt(name, ids, axis);
+    }
+
     private static SDVariable shape(SameDiff sd, SDVariable ids, int... tail) {
+        StringBuilder key = new StringBuilder("__shape_").append(ids.name());
+        for (int t : tail) key.append('_').append(t);
+        String name = key.toString();
+        if (sd.hasVariable(name)) return sd.getVariable(name);
         SDVariable[] dims = new SDVariable[2 + tail.length];
-        dims[0] = sd.sizeAt(ids, 0);
-        dims[1] = sd.sizeAt(ids, 1);
+        dims[0] = dim(sd, ids, 0);
+        dims[1] = dim(sd, ids, 1);
         for (int i = 0; i < tail.length; i++) dims[i + 2] = sd.constant((long)tail[i]);
-        return sd.stack(0, dims);
+        return sd.stack(name, 0, dims);
     }
 
     private static SDVariable cast(SDVariable x, DataType dtype) {

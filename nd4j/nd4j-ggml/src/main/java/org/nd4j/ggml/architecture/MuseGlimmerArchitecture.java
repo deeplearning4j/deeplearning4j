@@ -406,14 +406,27 @@ public final class MuseGlimmerArchitecture implements ModelArchitecture {
         return sd.constant(key, Nd4j.ones(DataType.FLOAT, headDim));
     }
 
+    private static SDVariable dim(SameDiff sd, SDVariable ids, int axis) {
+        String name = "__shape_" + ids.name() + "_d" + axis;
+        return sd.hasVariable(name) ? sd.getVariable(name) : sd.sizeAt(name, ids, axis);
+    }
+
     private static SDVariable shape(SameDiff sd, SDVariable ids, int... tail) {
+        StringBuilder key = new StringBuilder("__shape_").append(ids.name());
+        for (int t : tail) {
+            key.append('_').append(t);
+        }
+        String name = key.toString();
+        if (sd.hasVariable(name)) {
+            return sd.getVariable(name);
+        }
         SDVariable[] dims = new SDVariable[2 + tail.length];
-        dims[0] = sd.sizeAt(ids, 0);
-        dims[1] = sd.sizeAt(ids, 1);
+        dims[0] = dim(sd, ids, 0);
+        dims[1] = dim(sd, ids, 1);
         for (int i = 0; i < tail.length; i++) {
             dims[i + 2] = sd.constant((long) tail[i]);
         }
-        return sd.stack(0, dims);
+        return sd.stack(name, 0, dims);
     }
 
     private static SDVariable cast(SDVariable x, DataType dtype) {

@@ -1628,6 +1628,84 @@ public class TestGraphOptimizerFusions {
         assertTrue(maxDiff <= 2e-2, "Packed-safe fused graph diverged from unfused reference (BF16): maxDiff=" + maxDiff);
     }
 
+    @Test
+    @DisplayName("GraphOptimizer optimizeInPlace on packed graph runs CSE + FuseParallelMatmuls on dense SERIAL_FMA siblings")
+    public void testPackedSafeOptimizeInPlaceRunsCseAndHorizontalMatmulFusion() {
+        Nd4j.getRandom().setSeed(5409L);
+        int batch = 1;
+        int seq = 5;
+        int hidden = 64;
+        int nA = 16;
+        int nB = 16;
+
+        INDArray packedW = Nd4j.zeros(DataType.BYTE, hidden, hidden);
+        INDArray packedScale = Nd4j.ones(DataType.FLOAT, 1);
+        INDArray wAlpha = Nd4j.randn(DataType.FLOAT, nA, hidden).mul(0.1).castTo(DataType.BFLOAT16);
+        INDArray wBeta = Nd4j.randn(DataType.FLOAT, nB, hidden).mul(0.1).castTo(DataType.BFLOAT16);
+
+        java.util.function.Supplier<SameDiff> buildGraph = () -> {
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.placeHolder("x", DataType.BFLOAT16, -1, -1, hidden);
+            SDVariable ids = sd.placeHolder("ids", DataType.INT64, -1, -1);
+
+            // Duplicate size_at ops that CSE must collapse to 2 total (axis 0 and axis 1)
+            SDVariable b0 = sd.sizeAt(ids, 0);
+            SDVariable s0 = sd.sizeAt(ids, 1);
+            SDVariable b1 = sd.sizeAt(ids, 0);
+            SDVariable s1 = sd.sizeAt(ids, 1);
+            SDVariable shapeA = sd.stack("shape_a", 0, b0, s0, sd.constant((long) nA));
+            SDVariable shapeB = sd.stack("shape_b", 0, b1, s1, sd.constant((long) nB));
+
+            // Packed linear op present in the graph (forces packed-safe mode)
+            SDVariable pw = sd.constant("packed_w", packedW.dup());
+            SDVariable ps = sd.constant("packed_s", packedScale.dup());
+            SDVariable packedOut = new DynamicCustomOp("modelopt_fp8_linear", sd,
+                    new SDVariable[]{x, pw, ps}).outputVariable();
+
+            // Two sibling dense SERIAL_FMA matmuls (Qwen3.6 GDN in_proj_a / in_proj_b pattern)
+            SDVariable wa = sd.constant("w_alpha", wAlpha.dup());
+            SDVariable wb = sd.constant("w_beta", wBeta.dup());
+            org.nd4j.linalg.api.blas.params.MMulTranspose tb =
+                    org.nd4j.linalg.api.blas.params.MMulTranspose.builder().transposeB(true).build();
+            SDVariable alpha = new org.nd4j.linalg.api.ops.impl.reduce.Mmul(
+                    sd, x, wa, tb,
+                    org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT)
+                    .outputVariable().rename("gdn_alpha");
+            SDVariable beta = new org.nd4j.linalg.api.ops.impl.reduce.Mmul(
+                    sd, x, wb, tb,
+                    org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.SERIAL_FMA, DataType.FLOAT)
+                    .outputVariable().rename("gdn_beta");
+
+            SDVariable alphaR = sd.reshape("alpha_r", alpha, shapeA);
+            SDVariable betaR = sd.reshape("beta_r", beta, shapeB);
+            SDVariable combined = alphaR.add("combined", betaR);
+            sd.setOutputs(Arrays.asList(combined.name(), packedOut.name()));
+            return sd;
+        };
+
+        SameDiff ref = buildGraph.get();
+        SameDiff opt = buildGraph.get();
+        SameDiff optimized = GraphOptimizer.optimizeInPlace(opt, new ArrayList<>(opt.outputs()));
+        assertSame(opt, optimized);
+
+        Map<String, Integer> opCounts = new HashMap<>();
+        for (SameDiffOp op : optimized.getOps().values()) {
+            opCounts.merge(op.getOp().opName(), 1, Integer::sum);
+        }
+        assertEquals(1, opCounts.getOrDefault("modelopt_fp8_linear", 0), "Packed op must remain untouched");
+        assertEquals(2, opCounts.getOrDefault("size_at", 0), "CSE must collapse 4 duplicate size_at ops down to 2");
+        assertEquals(1, opCounts.getOrDefault("matmul", 0), "FuseParallelMatmuls must merge sibling SERIAL_FMA matmuls");
+        assertEquals(2, opCounts.getOrDefault("strided_slice", 0), "Fused matmul must split into 2 strided slices");
+
+        INDArray xArr = Nd4j.randn(DataType.FLOAT, batch, seq, hidden).mul(0.2).castTo(DataType.BFLOAT16);
+        INDArray idsArr = Nd4j.zeros(DataType.INT64, batch, seq);
+        Map<String, INDArray> feeds = Map.of("x", xArr, "ids", idsArr);
+        INDArray refOut = ref.output(feeds, "combined").get("combined");
+        INDArray optOut = optimized.output(feeds, "combined").get("combined");
+        assertArrayEquals(refOut.toFloatVector(), optOut.toFloatVector(), 0.0f,
+                "Fused SERIAL_FMA sibling matmuls must be 0-ULP bit-exact");
+    }
+
     private void logOpTypes(SameDiff sd, String label) {
         Map<String, Integer> counts = new TreeMap<>();
         for (SameDiffOp op : sd.getOps().values()) {

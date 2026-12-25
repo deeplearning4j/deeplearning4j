@@ -224,10 +224,12 @@ public class GraphOptimizer {
             List<OptimizerSet> packedSafe = new ArrayList<>();
             if (inPlace && optimizations != null) {
                 for (OptimizerSet set : optimizations) {
-                    if (set instanceof ActivationFusionOptimizations) {
+                    if (set instanceof ActivationFusionOptimizations
+                            || set instanceof CommonSubexpressionElimination) {
                         packedSafe.add(set);
                     } else if (set instanceof AttentionFusionOptimizations
-                            || set instanceof NormalizationFusionOptimizations) {
+                            || set instanceof NormalizationFusionOptimizations
+                            || set instanceof HorizontalFusionOptimizations) {
                         OptimizerSet filtered = filterPackedSafeOptimizers(set);
                         if (filtered != null) {
                             packedSafe.add(filtered);
@@ -749,7 +751,8 @@ public class GraphOptimizer {
                 || opt instanceof AttentionFusionOptimizations.FuseAttentionOutputGate
                 || opt instanceof NormalizationFusionOptimizations.FuseDuplicateSkipAdd
                 || opt instanceof NormalizationFusionOptimizations.FuseAddRmsNorm
-                || opt instanceof NormalizationFusionOptimizations.FuseRmsNormGated;
+                || opt instanceof NormalizationFusionOptimizations.FuseRmsNormGated
+                || opt instanceof HorizontalFusionOptimizations.FuseParallelMatmuls;
     }
 
     private static OptimizerSet filterPackedSafeOptimizers(OptimizerSet set) {
