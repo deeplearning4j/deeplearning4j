@@ -3644,17 +3644,16 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
     const bool quadLeader = (lane16 == 0);
     const uint32_t numRowTiles = static_cast<uint32_t>(paddedM >> 7);
     const uint32_t kTiles32 = static_cast<uint32_t>(paddedKBlocks >> 2);
-    const uint32_t totalTiles = numRowTiles * kTiles32;
     const LongType kTiles = paddedKBlocks >> 2;
+    const bool multiTile = (gridDim.x < kTiles32) || (gridDim.y < numRowTiles);
 
     auto absFinite = [](float v) -> float {
         const float a = fabsf(v);
         return (__float_as_uint(a) < 0x7F800000u) ? a : 0.0f;
     };
 
-    for (uint32_t tile = static_cast<uint32_t>(blockIdx.x); tile < totalTiles; tile += static_cast<uint32_t>(gridDim.x)) {
-        const uint32_t rowTile = tile / kTiles32;
-        const uint32_t kTile = tile - rowTile * kTiles32;
+    for (uint32_t rowTile = static_cast<uint32_t>(blockIdx.y); rowTile < numRowTiles; rowTile += static_cast<uint32_t>(gridDim.y)) {
+      for (uint32_t kTile = static_cast<uint32_t>(blockIdx.x); kTile < kTiles32; kTile += static_cast<uint32_t>(gridDim.x)) {
         const LongType rowBase = static_cast<LongType>(rowTile) << 7;
         const LongType kBlk = (static_cast<LongType>(kTile) << 2) + static_cast<LongType>(kInTile);
         const LongType kColOff = (static_cast<LongType>(kTile) << 7) + (static_cast<LongType>(lane16) << 3);
@@ -3705,18 +3704,21 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
 
         if (fullTile) {
             const LongType rowStride16 = K << 4;
-            LongType off0 = (rowBase + halfWarp) * K + kColOff;
+            LongType curOff = (rowBase + halfWarp) * K + kColOff;
+            // Software-pipelined 8-step prefetch: overlap next-row uint4 __ldg latency
+            // with the current row's FP8 conversion, STG.64, and warp scale shuffles.
+            uint4 rawCur = __ldg(reinterpret_cast<const uint4*>(act + curOff));
 #pragma unroll 1
-            for (int pairStep = 0; pairStep < 4; ++pairStep) {
-                const int r0 = (pairStep << 5) + halfWarp;
-                const int r1 = r0 + 16;
-                const LongType off1 = off0 + rowStride16;
-                // Double-issue uint4 __ldg loads for 2 rows per half-warp to overlap DRAM latency.
-                const uint4 raw0 = __ldg(reinterpret_cast<const uint4*>(act + off0));
-                const uint4 raw1 = __ldg(reinterpret_cast<const uint4*>(act + off1));
-                quantizeRawRow(off0, r0, raw0);
-                quantizeRawRow(off1, r1, raw1);
-                off0 = off1 + rowStride16;
+            for (int step = 0; step < 8; ++step) {
+                const int r = (step << 4) + halfWarp;
+                const LongType nextOff = curOff + rowStride16;
+                uint4 rawNext;
+                if (step < 7) {
+                    rawNext = __ldg(reinterpret_cast<const uint4*>(act + nextOff));
+                }
+                quantizeRawRow(curOff, r, rawCur);
+                rawCur = rawNext;
+                curOff = nextOff;
             }
         } else {
             for (int step = 0; step < 8; ++step) {
@@ -3781,7 +3783,10 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToMxfp8Kernel(
             reinterpret_cast<uint4*>(xScaleSwizzledOut + (tileIdx << 9))[tid] =
                 reinterpret_cast<const uint4*>(sScale)[tid];
         }
-        __syncthreads();
+        if (multiTile) {
+            __syncthreads();
+        }
+      }
     }
 }
 
@@ -3879,17 +3884,17 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     }
 
     if (!reuseQuantAct) {
-        const LongType totalActTiles = (paddedM >> 7) * (paddedKBlocks >> 2);
-        const unsigned int maxActBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 32u;
-        const unsigned int actBlocks = totalActTiles < maxActBlocks
-            ? static_cast<unsigned int>(totalActTiles > 0 ? totalActTiles : 1)
-            : maxActBlocks;
+        const LongType numRowTiles = paddedM >> 7;
+        const LongType numKTiles = paddedKBlocks >> 2;
+        const unsigned int gx = numKTiles > 65535LL ? 65535u : static_cast<unsigned int>(numKTiles > 0 ? numKTiles : 1);
+        const unsigned int gy = numRowTiles > 65535LL ? 65535u : static_cast<unsigned int>(numRowTiles > 0 ? numRowTiles : 1);
+        const dim3 actGrid(gx, gy, 1u);
         if (actType == DataType::BFLOAT16) {
-            ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actBlocks, 256, 0, *stream>>>(
+            ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actGrid, 256, 0, *stream>>>(
                 static_cast<const bfloat16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
                 static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
         } else {
-            ggmlQuantizeActToMxfp8Kernel<float16><<<actBlocks, 256, 0, *stream>>>(
+            ggmlQuantizeActToMxfp8Kernel<float16><<<actGrid, 256, 0, *stream>>>(
                 static_cast<const float16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
                 static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
         }

@@ -11271,8 +11271,11 @@ bool planCudaDirectElemwiseSingle(const kernelspec::RowDispatch& d,
   } else if (name == "gelu_and_mul") {
     bool hasTanh = false;
     bool hasErf = false;
-    if (d.row != nullptr && d.row->hasBody) {
-      for (const auto& node : d.row->body.nodes()) {
+    const kernelspec::KernelSpec* bodySpec =
+        d.map.invocation.spec != nullptr ? d.map.invocation.spec
+                                         : (d.programSpec != nullptr ? d.programSpec : d.row);
+    if (bodySpec != nullptr && bodySpec->hasBody) {
+      for (const auto& node : bodySpec->body.nodes()) {
         if (node.op == kernelspec::ExprOp::TANH) hasTanh = true;
         else if (node.op == kernelspec::ExprOp::ERF) hasErf = true;
       }
@@ -11868,8 +11871,11 @@ bool planCudaDirectElemwiseChain(const std::vector<kernelspec::RowDispatch>& mem
     } else if (name == "gelu_and_mul") {
       bool hasTanh = false;
       bool hasErf = false;
-      if (d.row != nullptr && d.row->hasBody) {
-        for (const auto& node : d.row->body.nodes()) {
+      const kernelspec::KernelSpec* bodySpec =
+          d.map.invocation.spec != nullptr ? d.map.invocation.spec
+                                           : (d.programSpec != nullptr ? d.programSpec : d.row);
+      if (bodySpec != nullptr && bodySpec->hasBody) {
+        for (const auto& node : bodySpec->body.nodes()) {
           if (node.op == kernelspec::ExprOp::TANH) hasTanh = true;
           else if (node.op == kernelspec::ExprOp::ERF) hasErf = true;
         }

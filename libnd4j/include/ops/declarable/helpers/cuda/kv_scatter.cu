@@ -868,7 +868,7 @@ void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
  * (KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD) in `status` (the device's kernel status record).
  */
 template <typename X, typename Y>
-SD_KERNEL void kvInPlaceWriteBSHDKernel(const X* __restrict__ newKv,
+SD_KERNEL __launch_bounds__(256, 4) void kvInPlaceWriteBSHDKernel(const X* __restrict__ newKv,
                                          Y* __restrict__ cache,
                                          const LongType* __restrict__ cachePosPtr,
                                          LongType batch,
@@ -975,8 +975,9 @@ static void kvInPlaceWriteBSHDCudaLauncher(const cudaStream_t* stream,
     auto numSlices = batch * window.rows;
     const LongType blocks = numSlices > 0 ? numSlices : 1;
     dim3 launchDims = getLaunchDims("kv_scatter");
+    const unsigned int threads = launchDims.y > 256u ? 256u : launchDims.y;
 
-    kvInPlaceWriteBSHDKernel<X, Y><<<blocks, launchDims.y, launchDims.z, *stream>>>(
+    kvInPlaceWriteBSHDKernel<X, Y><<<blocks, threads, launchDims.z, *stream>>>(
         newKv, cache, posPtr, batch, window, outerDim, innerDim,
         srcStride0, srcStride1, srcStride2, srcStride3,
         dstStride0, dstStride1, dstStride2, dstStride3, status);
@@ -1215,7 +1216,7 @@ void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
 }
 
 template <typename X, typename Y>
-SD_KERNEL void kvInPlaceWriteBSHDPairKernel(const X* __restrict__ newK,
+SD_KERNEL __launch_bounds__(256, 4) void kvInPlaceWriteBSHDPairKernel(const X* __restrict__ newK,
                                              Y* __restrict__ cacheK,
                                              const X* __restrict__ newV,
                                              Y* __restrict__ cacheV,
@@ -1331,9 +1332,10 @@ static void kvInPlaceWriteBSHDPairCudaLauncher(const cudaStream_t* stream,
     const LongType numSlices = batch * windowK.rows;
     const LongType blocks = numSlices > 0 ? numSlices : 1;
     const dim3 launchDims = getLaunchDims("kv_scatter");
+    const unsigned int threads = launchDims.y > 256u ? 256u : launchDims.y;
     const dim3 grid(static_cast<unsigned int>(blocks), 2u, 1u);
 
-    kvInPlaceWriteBSHDPairKernel<X, Y><<<grid, launchDims.y, launchDims.z, *stream>>>(
+    kvInPlaceWriteBSHDPairKernel<X, Y><<<grid, threads, launchDims.z, *stream>>>(
         reinterpret_cast<const X*>(vNewK), reinterpret_cast<Y*>(vCacheK),
         reinterpret_cast<const X*>(vNewV), reinterpret_cast<Y*>(vCacheV),
         reinterpret_cast<const LongType*>(cachePosPtr),
