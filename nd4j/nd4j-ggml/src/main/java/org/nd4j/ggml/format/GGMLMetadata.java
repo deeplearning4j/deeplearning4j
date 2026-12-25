@@ -27,9 +27,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * High-level metadata container for GGML/GGUF models.
@@ -270,7 +272,7 @@ public class GGMLMetadata {
                 .layerNormEpsilon(header.getLayerNormRmsEpsilon())
                 .ropeFreqBase(header.getRopeFreqBase())
                 .ropeDimensionCount(header.getRopeDimensionCount())
-                .ropeType(inferRopeType(header.getArchitecture()))
+                .ropeType(inferRopeType(header.getArchitecture(), header.getMetadata()))
                 .attentionKeyLength(header.getAttentionKeyLength())
                 .attentionValueLength(header.getAttentionValueLength())
                 .expertCount(header.getExpertCount())
@@ -434,7 +436,32 @@ public class GGMLMetadata {
      * </ul>
      */
     public static int inferRopeType(String architecture) {
-        if (architecture == null) return 0;
+        Integer known = inferKnownRopeType(architecture);
+        return known != null ? known : 0;
+    }
+
+    /**
+     * Infer the fused RoPE pairing from the GGUF architecture name, falling back to
+     * base-model provenance ({@code general.base_model.*}, {@code general.finetune},
+     * {@code general.name}) when {@code architecture} is not directly recognized.
+     */
+    public static int inferRopeType(String architecture, Map<String, Object> rawMetadata) {
+        Integer known = inferKnownRopeType(architecture);
+        if (known != null) {
+            return known;
+        }
+        String baseArch = inferBaseArchitectureFromProvenance(rawMetadata, 0);
+        if (baseArch != null) {
+            Integer baseRope = inferKnownRopeType(baseArch);
+            if (baseRope != null) {
+                return baseRope;
+            }
+        }
+        return 0;
+    }
+
+    private static Integer inferKnownRopeType(String architecture) {
+        if (architecture == null) return null;
         String arch = architecture.toLowerCase(Locale.ROOT);
         // Qwen3.5 / Qwen3VL / Qwen4 use interleaved IMROPE (1D text rotates adjacent pairs = type 1).
         // Qwen / Qwen2 / Qwen3 / Qwen3Next use split-half NEOX (type 0).
@@ -455,8 +482,216 @@ public class GGMLMetadata {
                 || arch.contains("muse_glimmer") || arch.contains("museglimmer")) {
             return 1;
         }
-        // Default: split-half RoPE for unknown architectures
-        return 0;
+        return null;
+    }
+
+    /**
+     * Extract ordered base-model provenance hints from GGUF metadata ({@code general.base_model.*},
+     * {@code general.finetune}, {@code general.name}, and {@link #modelName}).
+     */
+    public List<String> getBaseModelHints() {
+        List<String> hints = extractBaseModelHints(rawMetadata);
+        if (modelName != null && !modelName.trim().isEmpty() && !hints.contains(modelName.trim())) {
+            hints.add(modelName.trim());
+        }
+        return hints;
+    }
+
+    /**
+     * Extract ordered base-model provenance hints from raw GGUF metadata.
+     */
+    public static List<String> extractBaseModelHints(Map<String, Object> rawMetadata) {
+        if (rawMetadata == null || rawMetadata.isEmpty()) {
+            return new ArrayList<>();
+        }
+        Set<String> hints = new LinkedHashSet<>();
+        for (int i = 0; i < 8; i++) {
+            String prefix = "general.base_model." + i + ".";
+            addMetadataString(rawMetadata, prefix + "name", hints);
+            addMetadataString(rawMetadata, prefix + "repo_url", hints);
+            addMetadataString(rawMetadata, prefix + "organization", hints);
+        }
+        addMetadataString(rawMetadata, "general.base_model.name", hints);
+        addMetadataString(rawMetadata, "general.base_model.repo_url", hints);
+        addMetadataString(rawMetadata, "general.base_model.organization", hints);
+        addMetadataString(rawMetadata, "general.finetune", hints);
+        addMetadataString(rawMetadata, "general.name", hints);
+        return new ArrayList<>(hints);
+    }
+
+    private static void addMetadataString(Map<String, Object> rawMetadata, String key, Set<String> out) {
+        Object v = rawMetadata.get(key);
+        if (v instanceof String) {
+            String s = ((String) v).trim();
+            if (!s.isEmpty()) {
+                out.add(s);
+            }
+        }
+    }
+
+    /**
+     * Infer a canonical base architecture key from this checkpoint's base-model provenance metadata,
+     * or {@code null} when no safe base family can be identified.
+     */
+    public String inferBaseArchitectureFromProvenance() {
+        for (String hint : getBaseModelHints()) {
+            String matched = matchBaseArchitectureHint(hint, expertCount);
+            if (matched != null) {
+                return matched;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Infer a canonical base architecture key from raw GGUF provenance metadata.
+     */
+    public static String inferBaseArchitectureFromProvenance(Map<String, Object> rawMetadata, int expertCount) {
+        for (String hint : extractBaseModelHints(rawMetadata)) {
+            String matched = matchBaseArchitectureHint(hint, expertCount);
+            if (matched != null) {
+                return matched;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Map a provenance string (e.g. {@code "meta-llama/Llama-3.1-8B-Instruct"},
+     * {@code "LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct"}, {@code "mistralai/Mistral-7B-v0.3"})
+     * to a registered GGUF architecture key, failing closed on unimplemented MoE/hybrid/VL variants.
+     */
+    public static String matchBaseArchitectureHint(String hint, int expertCount) {
+        if (hint == null || hint.trim().isEmpty()) {
+            return null;
+        }
+        String h = hint.toLowerCase(Locale.ROOT);
+
+        // Fail closed on explicitly unimplemented or incompatible derivative families
+        if (h.contains("gemma3n") || h.contains("gemma-3n") || h.contains("gemma_3n")
+                || h.contains("mistral3") || h.contains("mistral-3") || h.contains("mistral_3")
+                || h.contains("olmoe") || h.contains("phimoe")
+                || h.contains("glm-dsa") || h.contains("glm_dsa")
+                || h.contains("qwen2moe") || h.contains("qwen3moe")
+                || h.contains("qwen2-moe") || h.contains("qwen3-moe")
+                || h.contains("qwen2_moe") || h.contains("qwen3_moe")
+                || h.contains("qwen2vl") || h.contains("qwen3vlmoe") || h.contains("qwen3-vl-moe")) {
+            return null;
+        }
+        if (h.contains("granite") && (h.contains("hybrid") || h.contains("moe")
+                || h.contains("switch") || h.contains("swa"))) {
+            return null;
+        }
+        if (containsToken(h, "moe") && expertCount == 0
+                && !h.contains("mixtral") && !h.contains("lfm2") && !h.contains("nemotron")) {
+            return null;
+        }
+
+        String candidate = null;
+        if (h.contains("exaone")) {
+            candidate = "exaone";
+        } else if (h.contains("muse_glimmer") || h.contains("muse-glimmer") || h.contains("museglimmer")) {
+            candidate = "muse-glimmer";
+        } else if (h.contains("qwen3-next") || h.contains("qwen3_next") || h.contains("qwen3next")) {
+            candidate = "qwen3next";
+        } else if (h.contains("qwen3.5") || h.contains("qwen35") || h.contains("qwen-3.5")
+                || h.contains("qwen3_5") || h.contains("qwen3.6") || h.contains("qwen36")
+                || h.contains("qwen-3.6") || h.contains("qwen3_6")) {
+            candidate = expertCount > 0 ? "qwen35moe" : "qwen35";
+        } else if (h.contains("qwen4") || h.contains("qwen-4") || h.contains("qwen_4")) {
+            candidate = expertCount > 0 ? "qwen4moe" : "qwen4";
+        } else if (h.contains("qwen3-vl") || h.contains("qwen3_vl") || h.contains("qwen3vl")
+                || h.contains("qwen2.5-vl") || h.contains("qwen2.5_vl") || h.contains("qwen2_vl")) {
+            candidate = "qwen3vl";
+        } else if (h.contains("qwen3") || h.contains("qwen-3") || h.contains("qwen_3")) {
+            candidate = "qwen3";
+        } else if (h.contains("qwen2") || h.contains("qwen-2") || h.contains("qwen_2")) {
+            candidate = "qwen2";
+        } else if (h.contains("qwen")) {
+            candidate = "qwen";
+        } else if (h.contains("gemma-4") || h.contains("gemma4") || h.contains("gemma_4")) {
+            candidate = "gemma4";
+        } else if (h.contains("gemma-3") || h.contains("gemma3") || h.contains("gemma_3")) {
+            candidate = "gemma3";
+        } else if (h.contains("gemma-2") || h.contains("gemma2") || h.contains("gemma_2")) {
+            candidate = "gemma2";
+        } else if (h.contains("gemma")) {
+            candidate = "gemma";
+        } else if (h.contains("llama-4") || h.contains("llama4") || h.contains("llama_4")) {
+            candidate = "llama4";
+        } else if (h.contains("codellama") || h.contains("code-llama") || h.contains("code_llama")) {
+            candidate = "codellama";
+        } else if (h.contains("llama-3") || h.contains("llama3") || h.contains("llama_3")) {
+            candidate = "llama3";
+        } else if (h.contains("llama-2") || h.contains("llama2") || h.contains("llama_2")) {
+            candidate = "llama2";
+        } else if (h.contains("llama")) {
+            candidate = "llama";
+        } else if (h.contains("mixtral")) {
+            candidate = "mixtral";
+        } else if (h.contains("mistral") || h.contains("codestral") || h.contains("ministral")) {
+            candidate = "mistral";
+        } else if (h.contains("phi-4") || h.contains("phi4") || h.contains("phi_4")) {
+            candidate = "phi4";
+        } else if (h.contains("phi-3") || h.contains("phi3") || h.contains("phi_3")) {
+            candidate = "phi3";
+        } else if (h.contains("phi-2") || h.contains("phi2") || h.contains("phi_2")) {
+            candidate = "phi2";
+        } else if (h.contains("granite")) {
+            candidate = "granite";
+        } else if (h.contains("olmo-2") || h.contains("olmo2") || h.contains("olmo_2")) {
+            candidate = "olmo2";
+        } else if (h.contains("olmo")) {
+            candidate = "olmo";
+        } else if (h.contains("nemotron")) {
+            candidate = "nemotron";
+        } else if (h.contains("lfm2") || h.contains("lfm-2") || h.contains("lfm_2")) {
+            candidate = expertCount > 0 ? "lfm2moe" : "lfm2";
+        } else if (h.contains("internlm")) {
+            candidate = "internlm2";
+        } else if (h.contains("deepseek-v3") || h.contains("deepseek_v3") || h.contains("deepseekv3")
+                || h.contains("deepseek-r1") || h.contains("deepseek_r1")
+                || h.contains("deepseek-v2") || h.contains("deepseek_v2") || h.contains("deepseekv2")) {
+            candidate = "deepseek2";
+        } else if (h.contains("deepseek")) {
+            candidate = "deepseek";
+        } else if (h.contains("glm-4") || h.contains("glm4") || h.contains("glm_4") || h.contains("chatglm")) {
+            candidate = expertCount > 0 ? "glm4moe" : "glm4";
+        } else if (h.contains("openelm")) {
+            candidate = "openelm";
+        } else if (containsToken(h, "yi")) {
+            candidate = "yi";
+        }
+
+        if (candidate == null) {
+            return null;
+        }
+        // If the checkpoint declares routed experts, refuse mapping to a dense-only base architecture.
+        if (expertCount > 0 && !isMoeArchKey(candidate)) {
+            return null;
+        }
+        return candidate;
+    }
+
+    private static boolean isMoeArchKey(String key) {
+        return "mixtral".equals(key) || "llama4".equals(key) || "deepseek2".equals(key)
+                || "qwen3next".equals(key) || "qwen35moe".equals(key) || "qwen4moe".equals(key)
+                || "glm4moe".equals(key) || "nemotron".equals(key) || "lfm2moe".equals(key);
+    }
+
+    private static boolean containsToken(String text, String token) {
+        int idx = 0;
+        int len = token.length();
+        while ((idx = text.indexOf(token, idx)) >= 0) {
+            boolean startOk = idx == 0 || !Character.isLetterOrDigit(text.charAt(idx - 1));
+            int end = idx + len;
+            boolean endOk = end == text.length() || !Character.isLetterOrDigit(text.charAt(end));
+            if (startOk && endOk) {
+                return true;
+            }
+            idx += len;
+        }
+        return false;
     }
 
     /**

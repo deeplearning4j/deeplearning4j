@@ -22,9 +22,11 @@ package org.nd4j.ggml.architecture;
 
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.format.GGMLTensorInfo;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -204,15 +206,206 @@ public class ArchitectureRegistry {
             }
         }
 
-        // Try all registered architectures
+        // Try all registered non-generic architectures (e.g. CLIP mmproj vision projectors)
         for (ModelArchitecture arch : architectures.values()) {
-            if (arch.canHandle(metadata)) {
+            if (!(arch instanceof GenericArchitecture) && arch.canHandle(metadata)) {
                 return arch;
             }
         }
 
+        // For unrecognized fine-tuned / derived checkpoints outside refused families, try
+        // base-model provenance and structural tensor-signature compatibility before falling
+        // back to GenericArchitecture (which imports 0 ops).
+        ModelArchitecture inferred = inferCompatibleArchitecture(metadata);
+        if (inferred != null) {
+            return inferred;
+        }
+
         // Fall back to generic architecture
         return architectures.get("generic");
+    }
+
+    /**
+     * Attempt to map an unregistered architecture (typically a fine-tune or derivative model whose
+     * converter wrote a new {@code general.architecture} name) to a compatible registered trunk.
+     *
+     * <p>Two ordered tiers, both fail-closed against incompatible structures (MoE, SSM, vision,
+     * audio, AltUp, MLA, encoder-only):</p>
+     * <ol>
+     *   <li><b>Base-model provenance</b>: inspects {@code general.base_model.*} / {@code general.finetune}
+     *       / {@code general.name} and verifies structural tensor compatibility when tensors are present.</li>
+     *   <li><b>Structural tensor signature</b>: when tensors and core dimensions are present for a dense
+     *       decoder ({@code expertCount == 0}) with no exotic tensors, maps standard split-QKV SwiGLU
+     *       check-points to {@link LLaMAArchitecture} and fused-QKV/gate-up checkpoints to
+     *       {@link PhiArchitecture}.</li>
+     * </ol>
+     *
+     * @return a compatible registered trunk, or {@code null} when no safe mapping can be proven
+     */
+    private static ModelArchitecture inferCompatibleArchitecture(GGMLMetadata metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        String archName = metadata.getArchitecture();
+        if (archName != null) {
+            String key = normalize(archName);
+            if ("generic".equals(key) || "unknown".equals(key) || "bert".equals(key) || key.contains("clip")) {
+                return null;
+            }
+        }
+
+        List<GGMLTensorInfo> tensors = metadata.getTensors();
+        boolean hasTensors = tensors != null && !tensors.isEmpty();
+        Set<String> tensorNames = hasTensors ? collectTensorNames(tensors) : Collections.emptySet();
+
+        // Tier 1: base-model provenance (e.g. general.base_model.0.name / repo_url)
+        String baseArch = metadata.inferBaseArchitectureFromProvenance();
+        if (baseArch != null) {
+            ModelArchitecture candidate = architectures.get(normalize(baseArch));
+            if (candidate != null && isSafeProvenanceTarget(candidate)
+                    && isCompatibleWithTarget(candidate, metadata, tensorNames, hasTensors)) {
+                log.info("Architecture '{}' is not directly registered; mapped via base-model provenance ('{}') to {}",
+                        archName, baseArch, candidate.getClass().getSimpleName());
+                return candidate;
+            }
+        }
+
+        // Tier 2: structural tensor-signature fallback for dense decoder-only checkpoints
+        if (!hasTensors
+                || metadata.getNumLayers() <= 0
+                || metadata.getHiddenSize() <= 0
+                || metadata.getNumAttentionHeads() <= 0
+                || metadata.getExpertCount() > 0) {
+            return null;
+        }
+
+        if (hasUnsupportedExoticTensors(tensorNames, false)) {
+            return null;
+        }
+
+        boolean hasCore = tensorNames.contains("token_embd.weight")
+                && tensorNames.contains("output_norm.weight")
+                && tensorNames.contains("blk.0.attn_norm.weight")
+                && tensorNames.contains("blk.0.attn_output.weight")
+                && tensorNames.contains("blk.0.ffn_down.weight");
+        if (!hasCore) {
+            return null;
+        }
+
+        // Standard dense GQA-SwiGLU LLaMA-layout decoder (e.g. EXAONE, Solar, SmolLM, InternLM3, Baichuan)
+        boolean hasSplitQkv = tensorNames.contains("blk.0.attn_q.weight")
+                && tensorNames.contains("blk.0.attn_k.weight")
+                && tensorNames.contains("blk.0.attn_v.weight");
+        boolean hasSwiGlu = tensorNames.contains("blk.0.ffn_gate.weight")
+                && tensorNames.contains("blk.0.ffn_up.weight")
+                && (tensorNames.contains("blk.0.ffn_norm.weight")
+                        || tensorNames.contains("blk.0.post_attention_norm.weight"));
+        boolean hasSandwichNorm = tensorNames.contains("blk.0.post_ffw_norm.weight");
+        if (hasSplitQkv && hasSwiGlu && !tensorNames.contains("blk.0.attn_qkv.weight") && !hasSandwichNorm) {
+            ModelArchitecture llama = architectures.get("llama");
+            if (llama != null) {
+                log.info("Architecture '{}' is not directly registered; mapped via dense GQA-SwiGLU tensor signature to {}",
+                        archName, llama.getClass().getSimpleName());
+                return llama;
+            }
+        }
+
+        // Fused-QKV + fused-gate-up Phi-layout dense decoder
+        if (tensorNames.contains("blk.0.attn_qkv.weight")
+                && tensorNames.contains("blk.0.ffn_gate_up.weight")
+                && tensorNames.contains("blk.0.ffn_norm.weight")
+                && !hasSandwichNorm) {
+            ModelArchitecture phi = architectures.get("phi3");
+            if (phi != null) {
+                log.info("Architecture '{}' is not directly registered; mapped via fused-QKV tensor signature to {}",
+                        archName, phi.getClass().getSimpleName());
+                return phi;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Trunks whose {@code buildGraph} reads tensors and hyperparameters safely for an arbitrary
+     * {@code general.architecture} name without requiring exact-name generation switching (e.g.
+     * Gemma 1/2/3/4 or Muse Glimmer strict assertions).
+     */
+    private static boolean isSafeProvenanceTarget(ModelArchitecture candidate) {
+        return candidate instanceof LLaMAArchitecture
+                || candidate instanceof MistralArchitecture
+                || candidate instanceof PhiArchitecture
+                || candidate instanceof GraniteArchitecture
+                || candidate instanceof OLMoArchitecture
+                || candidate instanceof NemotronArchitecture
+                || candidate instanceof LFM2Architecture
+                || candidate instanceof OpenELMArchitecture;
+    }
+
+    private static boolean isCompatibleWithTarget(ModelArchitecture candidate, GGMLMetadata metadata,
+                                                  Set<String> tensorNames, boolean hasTensors) {
+        boolean allowsMoe = candidate instanceof MistralArchitecture
+                || candidate instanceof NemotronArchitecture
+                || candidate instanceof LFM2Architecture;
+        if (metadata.getExpertCount() > 0 && !allowsMoe) {
+            return false;
+        }
+        if (!hasTensors) {
+            return true;
+        }
+        boolean allowsSsm = candidate instanceof LLaMAArchitecture
+                || candidate instanceof NemotronArchitecture
+                || candidate instanceof LFM2Architecture;
+        if (hasUnsupportedExoticTensors(tensorNames, allowsSsm)) {
+            return false;
+        }
+        if (!tensorNames.contains("token_embd.weight") || !tensorNames.contains("output_norm.weight")) {
+            return false;
+        }
+        if (candidate instanceof PhiArchitecture) {
+            boolean hasFused = tensorNames.contains("blk.0.attn_qkv.weight")
+                    && tensorNames.contains("blk.0.attn_output.weight");
+            boolean hasSplit = tensorNames.contains("blk.0.attn_q.weight")
+                    && tensorNames.contains("blk.0.attn_k.weight")
+                    && tensorNames.contains("blk.0.attn_v.weight");
+            return hasFused || hasSplit;
+        }
+        return tensorNames.contains("blk.0.attn_output.weight")
+                && tensorNames.contains("blk.0.ffn_down.weight")
+                && (tensorNames.contains("blk.0.attn_q.weight") || allowsSsm);
+    }
+
+    private static Set<String> collectTensorNames(List<GGMLTensorInfo> tensors) {
+        Set<String> names = new HashSet<>(tensors.size() * 2);
+        for (GGMLTensorInfo t : tensors) {
+            if (t != null && t.getName() != null) {
+                names.add(t.getName());
+            }
+        }
+        return names;
+    }
+
+    private static boolean hasUnsupportedExoticTensors(Set<String> tensorNames, boolean allowSsm) {
+        for (String name : tensorNames) {
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (lower.contains("ffn_gate_exps") || lower.contains("ffn_up_exps")
+                    || lower.contains("ffn_down_exps") || lower.contains("ffn_gate_inp")
+                    || lower.contains("ffn_gate_shexp")
+                    || lower.startsWith("v.blk.") || lower.startsWith("mm.")
+                    || lower.startsWith("audio.") || lower.contains("altup")
+                    || lower.contains("laurel") || lower.contains("attn_kv_a")
+                    || lower.contains("attn_q_a") || lower.contains("attn_indexer")
+                    || lower.contains("ffn_norm_ada") || lower.contains("per_layer_")
+                    || lower.contains("attn_sinks") || lower.contains("token_types")
+                    || lower.contains("position_embd") || lower.contains("encoder.layer")
+                    || lower.startsWith("bert.") || lower.startsWith("transformer.h.")) {
+                return true;
+            }
+            if (!allowSsm && (lower.contains("ssm_") || lower.contains("shortconv"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

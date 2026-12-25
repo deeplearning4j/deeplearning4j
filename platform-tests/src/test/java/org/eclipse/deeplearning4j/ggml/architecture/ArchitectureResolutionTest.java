@@ -53,8 +53,14 @@ import org.nd4j.ggml.architecture.Qwen4Architecture;
 import org.nd4j.ggml.architecture.SmolVLM2Architecture;
 import org.nd4j.ggml.architecture.UnsupportedArchitectureException;
 import org.nd4j.ggml.architecture.WhisperArchitecture;
+import org.eclipse.deeplearning4j.safetensors.architecture.MuseGlimmerSafeTensorsBuilder;
+import org.eclipse.deeplearning4j.safetensors.architecture.Qwen35SafeTensorsBuilder;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitecture;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitectureRegistry;
 import org.nd4j.ggml.convert.GGMLToSameDiffConverter;
+import org.nd4j.ggml.format.GGMLDataType;
 import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.format.GGMLTensorInfo;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -323,6 +329,171 @@ class ArchitectureResolutionTest {
         assertEquals(GenericArchitecture.class, resolvedClass("bert"));
         assertEquals(GenericArchitecture.class, resolvedClass("some_unknown_architecture"));
         assertEquals(GenericArchitecture.class, resolvedClass(null));
+    }
+
+    @Test
+    @DisplayName("Unregistered fine-tuned architectures map via base-model provenance and inherit RoPE pairing")
+    void fineTunedArchitecturesMapViaBaseModelProvenance() {
+        Map<String, Object> mistralProv = Map.of(
+                "general.base_model.0.name", "Mistral-7B-v0.3",
+                "general.base_model.0.repo_url", "https://huggingface.co/mistralai/Mistral-7B-v0.3");
+        GGMLMetadata solar = GGMLMetadata.builder()
+                .architecture("solar")
+                .rawMetadata(mistralProv)
+                .tensors(denseLlamaTensors())
+                .numLayers(32).hiddenSize(4096).numAttentionHeads(32)
+                .build();
+        assertEquals(MistralArchitecture.class, ArchitectureRegistry.detectArchitecture(solar).getClass());
+        assertEquals(1, GGMLMetadata.inferRopeType("solar", mistralProv));
+
+        Map<String, Object> exaoneProv = Map.of(
+                "general.base_model.0.repo_url", "https://huggingface.co/LGAI-EXAONE/EXAONE-3.5-7.8B-Instruct");
+        GGMLMetadata exaoneFt = GGMLMetadata.builder()
+                .architecture("exaone4")
+                .rawMetadata(exaoneProv)
+                .tensors(denseLlamaTensors())
+                .numLayers(32).hiddenSize(4096).numAttentionHeads(32)
+                .build();
+        assertEquals(LLaMAArchitecture.class, ArchitectureRegistry.detectArchitecture(exaoneFt).getClass());
+        assertEquals(0, GGMLMetadata.inferRopeType("exaone4", exaoneProv));
+
+        Map<String, Object> llamaProv = Map.of("general.base_model.0.name", "meta-llama/Llama-3.1-8B-Instruct");
+        assertEquals(1, GGMLMetadata.inferRopeType("hermes_custom", llamaProv));
+        assertEquals(0, GGMLMetadata.inferRopeType("custom_q2", Map.of("general.base_model.0.name", "Qwen/Qwen2.5-7B-Instruct")));
+
+        GGMLMetadata phiFt = GGMLMetadata.builder()
+                .architecture("orca_mini_custom")
+                .rawMetadata(Map.of("general.base_model.0.name", "microsoft/Phi-3.5-mini-instruct"))
+                .tensors(fusedPhiTensors())
+                .numLayers(32).hiddenSize(3072).numAttentionHeads(32)
+                .build();
+        assertEquals(PhiArchitecture.class, ArchitectureRegistry.detectArchitecture(phiFt).getClass());
+    }
+
+    @Test
+    @DisplayName("Unregistered dense checkpoints without provenance map via structural tensor signature")
+    void denseCheckpointsMapViaTensorSignature() {
+        GGMLMetadata smol = GGMLMetadata.builder()
+                .architecture("smollm2")
+                .numLayers(24).hiddenSize(2048).numAttentionHeads(32)
+                .tensors(denseLlamaTensors())
+                .build();
+        assertEquals(LLaMAArchitecture.class, ArchitectureRegistry.detectArchitecture(smol).getClass());
+
+        GGMLMetadata fused = GGMLMetadata.builder()
+                .architecture("custom_fused_decoder")
+                .numLayers(24).hiddenSize(2048).numAttentionHeads(32)
+                .tensors(fusedPhiTensors())
+                .build();
+        assertEquals(PhiArchitecture.class, ArchitectureRegistry.detectArchitecture(fused).getClass());
+    }
+
+    @Test
+    @DisplayName("Provenance and tensor-signature fallback fail closed on MoE, SSM, AltUp, vision, and refused families")
+    void provenanceAndStructuralFallbackFailClosed() {
+        // MoE checkpoint claiming Llama base model must NOT route to dense LLaMAArchitecture
+        List<GGMLTensorInfo> moeTensors = new ArrayList<>(denseLlamaTensors());
+        moeTensors.add(tensor("blk.0.ffn_gate_exps.weight"));
+        GGMLMetadata customMoe = GGMLMetadata.builder()
+                .architecture("custom_moe")
+                .expertCount(8).expertUsedCount(2)
+                .numLayers(32).hiddenSize(4096).numAttentionHeads(32)
+                .rawMetadata(Map.of("general.base_model.0.name", "meta-llama/Llama-3.1-8B"))
+                .tensors(moeTensors)
+                .build();
+        assertEquals(GenericArchitecture.class, ArchitectureRegistry.detectArchitecture(customMoe).getClass());
+
+        // Sandwich-norm or AltUp tensors must NOT blindly fall back to LLaMAArchitecture
+        List<GGMLTensorInfo> sandwichTensors = new ArrayList<>(denseLlamaTensors());
+        sandwichTensors.add(tensor("blk.0.post_ffw_norm.weight"));
+        GGMLMetadata customSandwich = GGMLMetadata.builder()
+                .architecture("custom_sandwich")
+                .numLayers(32).hiddenSize(4096).numAttentionHeads(32)
+                .tensors(sandwichTensors)
+                .build();
+        assertEquals(GenericArchitecture.class, ArchitectureRegistry.detectArchitecture(customSandwich).getClass());
+
+        // Refused family names MUST still throw UnsupportedArchitectureException even with provenance + tensors
+        GGMLMetadata refusedWithProv = GGMLMetadata.builder()
+                .architecture("llama-custom")
+                .numLayers(32).hiddenSize(4096).numAttentionHeads(32)
+                .rawMetadata(Map.of("general.base_model.0.name", "meta-llama/Llama-3.1-8B"))
+                .tensors(denseLlamaTensors())
+                .build();
+        assertThrows(UnsupportedArchitectureException.class,
+                () -> ArchitectureRegistry.detectArchitecture(refusedWithProv));
+    }
+
+    @Test
+    @DisplayName("SafeTensors registry resolves fine-tunes via nested text_config and base-model provenance")
+    void safeTensorsRegistryResolvesFinetuneProvenance() {
+        Map<String, Object> qwenFt = Map.of(
+                "model_type", "custom_reasoning_ft",
+                "architectures", List.of("CustomReasoningForCausalLM"),
+                "base_model_name_or_path", "nvidia/Qwen3.6-27B-NVFP4",
+                "num_hidden_layers", 64,
+                "hidden_size", 5120);
+        SafeTensorsArchitecture resolvedQwen = SafeTensorsArchitectureRegistry.detect(qwenFt);
+        assertNotNull(resolvedQwen);
+        assertEquals(Qwen35SafeTensorsBuilder.class, resolvedQwen.getClass());
+
+        Map<String, Object> museFt = Map.of(
+                "model_type", "custom_muse_wrapper",
+                "_name_or_path", "meta-models/Muse-Glimmer-1.5-30B",
+                "text_config", Map.of("num_hidden_layers", 48, "hidden_size", 5120));
+        SafeTensorsArchitecture resolvedMuse = SafeTensorsArchitectureRegistry.detect(museFt);
+        assertNotNull(resolvedMuse);
+        assertEquals(MuseGlimmerSafeTensorsBuilder.class, resolvedMuse.getClass());
+
+        Map<String, Object> nestedText = Map.of(
+                "model_type", "custom_multimodal_wrapper",
+                "text_config", Map.of("model_type", "muse_glimmer_text"));
+        SafeTensorsArchitecture resolvedNested = SafeTensorsArchitectureRegistry.detect(nestedText);
+        assertNotNull(resolvedNested);
+        assertEquals(MuseGlimmerSafeTensorsBuilder.class, resolvedNested.getClass());
+
+        // Missing transformer structure must fail closed (return null)
+        Map<String, Object> noStructure = Map.of(
+                "model_type", "unknown_non_transformer",
+                "_name_or_path", "nvidia/Qwen3.6-27B-NVFP4");
+        assertNull(SafeTensorsArchitectureRegistry.detect(noStructure));
+    }
+
+    private static GGMLTensorInfo tensor(String name) {
+        return GGMLTensorInfo.builder()
+                .name(name)
+                .numDimensions(2)
+                .shape(new long[]{64, 64})
+                .dataType(GGMLDataType.GGML_TYPE_F16)
+                .dataOffset(0L)
+                .build();
+    }
+
+    private static List<GGMLTensorInfo> denseLlamaTensors() {
+        return List.of(
+                tensor("token_embd.weight"),
+                tensor("output_norm.weight"),
+                tensor("blk.0.attn_norm.weight"),
+                tensor("blk.0.attn_q.weight"),
+                tensor("blk.0.attn_k.weight"),
+                tensor("blk.0.attn_v.weight"),
+                tensor("blk.0.attn_output.weight"),
+                tensor("blk.0.ffn_norm.weight"),
+                tensor("blk.0.ffn_gate.weight"),
+                tensor("blk.0.ffn_up.weight"),
+                tensor("blk.0.ffn_down.weight"));
+    }
+
+    private static List<GGMLTensorInfo> fusedPhiTensors() {
+        return List.of(
+                tensor("token_embd.weight"),
+                tensor("output_norm.weight"),
+                tensor("blk.0.attn_norm.weight"),
+                tensor("blk.0.attn_qkv.weight"),
+                tensor("blk.0.attn_output.weight"),
+                tensor("blk.0.ffn_norm.weight"),
+                tensor("blk.0.ffn_gate_up.weight"),
+                tensor("blk.0.ffn_down.weight"));
     }
 
     @Test
