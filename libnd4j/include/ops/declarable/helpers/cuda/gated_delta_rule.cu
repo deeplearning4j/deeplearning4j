@@ -2208,13 +2208,13 @@ static SD_DEVICE __forceinline__ void gdnCpAsyncWait() {
 #endif
 
 static constexpr int GDN_MMA_MAT_STRIDE = 65;   // 64 + 1 padding (bank-conflict-free)
-static constexpr int GDN_MMA_TILE_STRIDE = 33;  // 32 + 1 padding (bank-conflict-free)
+static constexpr int GDN_MMA_TILE_STRIDE = 40;  // 32 + 8 padding (16B aligned for ST.S.128 + 0 bank conflicts on column-major MMA reads)
 static constexpr int GDN_MMA_S_STRIDE = 132;    // 128 + 4 padding (bank-conflict-free)
 static constexpr int GDN_MMA_U_STRIDE = 40;     // 32 + 8 padding (0 bank conflicts on column-major B2a/B3 MMA reads)
 static constexpr int GDN_MMA_K64_STRIDE = 68;   // 64 + 4 padding (bank-conflict-free, 16B aligned for cp.async)
 static constexpr int GDN_MMA_K32_STRIDE = 36;   // 32 + 4 padding (bank-conflict-free, 16B aligned for cp.async)
 static constexpr int GDN_MMA_K16_STRIDE = 20;   // 16 + 4 padding (bank-conflict-free, 16B aligned for cp.async)
-static constexpr int GDN_MMA_SCAN_TILE_FLOATS = 4 * GDN_CHUNK * GDN_MMA_K16_STRIDE; // 5,120 >= 2*64*36=4,608 >= 64*68=4,352
+static constexpr int GDN_MMA_SCAN_TILE_FLOATS = 4 * GDN_CHUNK * GDN_MMA_K16_STRIDE; // 5,120 == 2*64*40 >= 2*64*36=4,608 >= 64*68=4,352
 
 template <typename T>
 SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
@@ -2297,21 +2297,20 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     __syncthreads();
 
     if (tid < GDN_CHUNK) {
-        const float eg = expf(lcg_s[tid]);
+        const float eg = __expf(lcg_s[tid]);
         eg_s[tid] = eg;
         bg_s[tid] = bet_s[tid] * eg;
         const LongType chunk_off = (static_cast<LongType>(b) * H + h) * nC * GDN_CHUNK
                                  + static_cast<LongType>(c) * GDN_CHUNK;
         lcgOut[chunk_off + tid] = lcg_s[tid];
     }
-    __syncthreads();
 
     const T* k_bh = k + static_cast<LongType>(b) * kS0 + static_cast<LongType>(h / qkGroup) * kS2;
     const T* q_bh = q + static_cast<LongType>(b) * qS0 + static_cast<LongType>(h / qkGroup) * qS2;
     const T* v_bh = v + static_cast<LongType>(b) * vS0 + static_cast<LongType>(h) * vS2;
 
     // ---- Step 1: A = K @ K^T and M = Q @ K^T via TF32 MMA (4x2 warp grid over 64x64) ----
-    // Alias K/Q 64x32 staging tiles into As and buf0 while accumulators live in registers.
+    // Alias K/Q staging tiles into As + buf0 (>= 6,720 floats) while accumulators live in registers.
     float* kst = As;
     float* qst = buf0;
     const int iBase = wm * 16;
@@ -2326,23 +2325,115 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     const bool vVec4 = std::is_same<T, float>::value && (vS3 == 1) && ((vS1 & 3) == 0) &&
                        ((reinterpret_cast<uintptr_t>(v_bh) & 15u) == 0u);
 
-    for (LongType dt = 0; dt < Dk; dt += 32) {
-        const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
-        if constexpr (std::is_same<T, float>::value) {
-            if (kVec4 && qVec4 && tw == 32) {
-                for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
-                    const int r  = p4 >> 3;
-                    const int c4 = (p4 & 7) << 2;
-                    float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    if (r < tt) {
-                        kv = __ldg(reinterpret_cast<const float4*>(k_bh + static_cast<LongType>(t0 + r) * kS1 + dt + c4));
-                        qv = __ldg(reinterpret_cast<const float4*>(q_bh + static_cast<LongType>(t0 + r) * qS1 + dt + c4));
+    const bool useDoubleBufA1 =
+        std::is_same<T, float>::value && kVec4 && qVec4 && ((Dk & 15) == 0) && (Dk >= 16);
+    if constexpr (std::is_same<T, float>::value) {
+        if (useDoubleBufA1) {
+            constexpr int kStage16Floats = 2 * GDN_CHUNK * GDN_MMA_K16_STRIDE; // 2,560
+            constexpr int kTile16Floats  = GDN_CHUNK * GDN_MMA_K16_STRIDE;     // 1,280
+            const int i16   = tid >> 2;         // 0..63
+            const int d4_16 = (tid & 3) << 2;   // 0, 4, 8, 12
+            const int numSteps16 = static_cast<int>(Dk >> 4);
+            // Pre-stage tile 0 while Step 0's eg_s/bg_s/lcgOut finish before the barrier.
+            float* kDst0 = As;
+            float* qDst0 = As + kTile16Floats;
+            const void* kSrc0 = (i16 < tt)
+                ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i16) * kS1 + d4_16)
+                : static_cast<const void*>(k_bh);
+            const void* qSrc0 = (i16 < tt)
+                ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d4_16)
+                : static_cast<const void*>(q_bh);
+            gdnCpAsyncCg16(kDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16, kSrc0, (i16 < tt) ? 16 : 0);
+            gdnCpAsyncCg16(qDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc0, (i16 < tt) ? 16 : 0);
+            gdnCpAsyncCommit();
+            gdnCpAsyncWait<0>();
+            __syncthreads();
+
+            for (int step = 0; step < numSteps16; ++step) {
+                const int cur = step & 1;
+                const int nxt = cur ^ 1;
+                if (step + 1 < numSteps16) {
+                    const LongType dtNext = static_cast<LongType>(step + 1) << 4;
+                    float* kDst = As + nxt * kStage16Floats;
+                    float* qDst = kDst + kTile16Floats;
+                    const void* kSrc = (i16 < tt)
+                        ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i16) * kS1 + dtNext + d4_16)
+                        : static_cast<const void*>(k_bh);
+                    const void* qSrc = (i16 < tt)
+                        ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d4_16)
+                        : static_cast<const void*>(q_bh);
+                    gdnCpAsyncCg16(kDst + i16 * GDN_MMA_K16_STRIDE + d4_16, kSrc, (i16 < tt) ? 16 : 0);
+                    gdnCpAsyncCg16(qDst + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc, (i16 < tt) ? 16 : 0);
+                    gdnCpAsyncCommit();
+                }
+                if (jBase <= iBase + 15) {
+                    const float* kCur = As + cur * kStage16Floats;
+                    const float* qCur = kCur + kTile16Floats;
+                    #pragma unroll
+                    for (int kk = 0; kk < 16; kk += 8) {
+                        const GdnFragA ka = gdnPackFragA<kDual>(
+                            kCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t)],
+                            kCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t)],
+                            kCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t + 4)],
+                            kCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
+                        const GdnFragA qa = gdnPackFragA<kDual>(
+                            qCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t)],
+                            qCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t)],
+                            qCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t + 4)],
+                            qCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
+                        #pragma unroll
+                        for (int nt = 0; nt < 4; ++nt) {
+                            const int jb = jBase + nt * 8;
+                            if (jb <= iBase + 15) {
+                                const GdnFragB kb = gdnPackFragB<kDual>(
+                                    kCur[(jb + g) * GDN_MMA_K16_STRIDE + (kk + t)],
+                                    kCur[(jb + g) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
+                                gdnMmaAccumB<kDual>(accA[nt], ka, kb);
+                                gdnMmaAccumB<kDual>(accM[nt], qa, kb);
+                            }
+                        }
                     }
-                    float* kd = kst + r * GDN_MMA_TILE_STRIDE + c4;
-                    float* qd = qst + r * GDN_MMA_TILE_STRIDE + c4;
-                    kd[0] = kv.x; kd[1] = kv.y; kd[2] = kv.z; kd[3] = kv.w;
-                    qd[0] = qv.x; qd[1] = qv.y; qd[2] = qv.z; qd[3] = qv.w;
+                }
+                if (step + 1 < numSteps16) {
+                    gdnCpAsyncWait<0>();
+                }
+                __syncthreads();
+            }
+        }
+    }
+    if (!useDoubleBufA1) {
+        __syncthreads();
+        for (LongType dt = 0; dt < Dk; dt += 32) {
+            const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
+            if constexpr (std::is_same<T, float>::value) {
+                if (kVec4 && qVec4 && tw == 32) {
+                    for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
+                        const int r  = p4 >> 3;
+                        const int c4 = (p4 & 7) << 2;
+                        float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 qv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (r < tt) {
+                            kv = __ldg(reinterpret_cast<const float4*>(k_bh + static_cast<LongType>(t0 + r) * kS1 + dt + c4));
+                            qv = __ldg(reinterpret_cast<const float4*>(q_bh + static_cast<LongType>(t0 + r) * qS1 + dt + c4));
+                        }
+                        *reinterpret_cast<float4*>(kst + r * GDN_MMA_TILE_STRIDE + c4) = kv;
+                        *reinterpret_cast<float4*>(qst + r * GDN_MMA_TILE_STRIDE + c4) = qv;
+                    }
+                } else {
+                    for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                        const int r  = p >> 5;
+                        const int cc = p & 31;
+                        float kv = 0.0f;
+                        float qv = 0.0f;
+                        if (r < tt && cc < tw) {
+                            const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (dt + cc) * kS3;
+                            const LongType qidx = static_cast<LongType>(t0 + r) * qS1 + (dt + cc) * qS3;
+                            kv = static_cast<float>(k_bh[kidx]);
+                            qv = static_cast<float>(q_bh[qidx]);
+                        }
+                        kst[r * GDN_MMA_TILE_STRIDE + cc] = kv;
+                        qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
+                    }
                 }
             } else {
                 for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
@@ -2360,51 +2451,36 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
                     qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
                 }
             }
-        } else {
-            for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
-                const int r  = p >> 5;
-                const int cc = p & 31;
-                float kv = 0.0f;
-                float qv = 0.0f;
-                if (r < tt && cc < tw) {
-                    const LongType kidx = static_cast<LongType>(t0 + r) * kS1 + (dt + cc) * kS3;
-                    const LongType qidx = static_cast<LongType>(t0 + r) * qS1 + (dt + cc) * qS3;
-                    kv = static_cast<float>(k_bh[kidx]);
-                    qv = static_cast<float>(q_bh[qidx]);
-                }
-                kst[r * GDN_MMA_TILE_STRIDE + cc] = kv;
-                qst[r * GDN_MMA_TILE_STRIDE + cc] = qv;
-            }
-        }
-        __syncthreads();
+            __syncthreads();
 
-        if (jBase <= iBase + 15) {
-            for (int kk = 0; kk < tw; kk += 8) {
-                const GdnFragA ka = gdnPackFragA<kDual>(
-                    kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
-                    kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
-                    kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
-                    kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-                const GdnFragA qa = gdnPackFragA<kDual>(
-                    qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
-                    qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
-                    qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
-                    qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+            if (jBase <= iBase + 15) {
+                for (int kk = 0; kk < tw; kk += 8) {
+                    const GdnFragA ka = gdnPackFragA<kDual>(
+                        kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
+                        kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                        kst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
+                        kst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                    const GdnFragA qa = gdnPackFragA<kDual>(
+                        qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t)],
+                        qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                        qst[(iBase + g)     * GDN_MMA_TILE_STRIDE + (kk + t + 4)],
+                        qst[(iBase + g + 8) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
 
-                #pragma unroll
-                for (int nt = 0; nt < 4; ++nt) {
-                    const int jb = jBase + nt * 8;
-                    if (jb <= iBase + 15) {
-                        const GdnFragB kb = gdnPackFragB<kDual>(
-                            kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)],
-                            kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
-                        gdnMmaAccumB<kDual>(accA[nt], ka, kb);
-                        gdnMmaAccumB<kDual>(accM[nt], qa, kb);
+                    #pragma unroll
+                    for (int nt = 0; nt < 4; ++nt) {
+                        const int jb = jBase + nt * 8;
+                        if (jb <= iBase + 15) {
+                            const GdnFragB kb = gdnPackFragB<kDual>(
+                                kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t)],
+                                kst[(jb + g) * GDN_MMA_TILE_STRIDE + (kk + t + 4)]);
+                            gdnMmaAccumB<kDual>(accA[nt], ka, kb);
+                            gdnMmaAccumB<kDual>(accM[nt], qa, kb);
+                        }
                     }
                 }
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
 
     // Write scaled A (strict lower triangular) into As and M (lower triangular) directly to MOut.
@@ -2428,12 +2504,12 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
                     const float lcgR0 = lcg_s[r0];
                     const float betR0 = bet_s[r0];
                     if (c0 <= r0) {
-                        const float d0 = expf(lcgR0 - lcg_s[c0]);
+                        const float d0 = __expf(lcgR0 - lcg_s[c0]);
                         m00 = accM[nt][0] * d0;
                         if (c0 < r0) a00 = betR0 * d0 * accA[nt][0];
                     }
                     if (c1 <= r0) {
-                        const float d1 = expf(lcgR0 - lcg_s[c1]);
+                        const float d1 = __expf(lcgR0 - lcg_s[c1]);
                         m01 = accM[nt][1] * d1;
                         if (c1 < r0) a01 = betR0 * d1 * accA[nt][1];
                     }
@@ -2442,12 +2518,12 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
                     const float lcgR1 = lcg_s[r1];
                     const float betR1 = bet_s[r1];
                     if (c0 <= r1) {
-                        const float d0 = expf(lcgR1 - lcg_s[c0]);
+                        const float d0 = __expf(lcgR1 - lcg_s[c0]);
                         m10 = accM[nt][2] * d0;
                         if (c0 < r1) a10 = betR1 * d0 * accA[nt][2];
                     }
                     if (c1 <= r1) {
-                        const float d1 = expf(lcgR1 - lcg_s[c1]);
+                        const float d1 = __expf(lcgR1 - lcg_s[c1]);
                         m11 = accM[nt][3] * d1;
                         if (c1 < r1) a11 = betR1 * d1 * accA[nt][3];
                     }
@@ -2495,50 +2571,83 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
     __syncthreads();
 
     // Stage 2: Sub-diagonal blocks X_{1,0}, X_{2,1}, X_{3,2} into buf0[0..2] (leaving A untouched in As).
-    if (warpId < 3) {
-        const int Rb = (warpId + 1) * 16;
-        const int Cb = warpId * 16;
-        float* slot = buf0 + warpId * 256;
-        for (int p = lane; p < 256; p += 32) {
-            const int r = p >> 4;
-            const int cc = p & 15;
-            float s = 0.0f;
-            for (int kk = cc; kk < 16; ++kk) {
-                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Cb + kk)],
-                         As[(Cb + kk) * GDN_MMA_MAT_STRIDE + (Cb + cc)], s);
+    // 6 warps active (2 warps/block -> 2x faster) with bank-conflict-free stride 17 (6*16*17=1,632 <= 2,560 floats).
+    constexpr int kInvSlotStride = 17;
+    constexpr int kInvSlotFloats = 16 * kInvSlotStride;  // 272
+    {
+        float outReg2[4];
+        if (warpId < 6) {
+            const int blk  = warpId >> 1;   // 0..2
+            const int half = warpId & 1;    // 0..1
+            const int Rb   = (blk + 1) * 16;
+            const int Cb   = blk * 16;
+            float* slot = buf0 + blk * kInvSlotFloats;
+            const int pBase = half * 128 + lane;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int p  = pBase + u * 32;
+                const int r  = p >> 4;
+                const int cc = p & 15;
+                float s = 0.0f;
+                for (int kk = cc; kk < 16; ++kk) {
+                    s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Cb + kk)],
+                             As[(Cb + kk) * GDN_MMA_MAT_STRIDE + (Cb + cc)], s);
+                }
+                slot[r * kInvSlotStride + cc] = s;
             }
-            slot[p] = s;
         }
-        __syncwarp();
-        float outReg[8];
-        #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int p = lane + u * 32;
-            const int r = p >> 4;
-            const int cc = p & 15;
-            float s = 0.0f;
-            for (int kk = 0; kk <= r; ++kk) {
-                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Rb + kk)], slot[kk * 16 + cc], s);
+        __syncthreads();
+        if (warpId < 6) {
+            const int blk  = warpId >> 1;
+            const int half = warpId & 1;
+            const int Rb   = (blk + 1) * 16;
+            float* slot = buf0 + blk * kInvSlotFloats;
+            const int pBase = half * 128 + lane;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int p  = pBase + u * 32;
+                const int r  = p >> 4;
+                const int cc = p & 15;
+                float s = 0.0f;
+                for (int kk = 0; kk <= r; ++kk) {
+                    s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Rb + kk)],
+                             slot[kk * kInvSlotStride + cc], s);
+                }
+                outReg2[u] = -s;
             }
-            outReg[u] = -s;
         }
-        __syncwarp();
-        #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            slot[lane + u * 32] = outReg[u];
+        __syncthreads();
+        if (warpId < 6) {
+            const int blk  = warpId >> 1;
+            const int half = warpId & 1;
+            float* slot = buf0 + blk * kInvSlotFloats;
+            const int pBase = half * 128 + lane;
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int p  = pBase + u * 32;
+                const int r  = p >> 4;
+                const int cc = p & 15;
+                slot[r * kInvSlotStride + cc] = outReg2[u];
+            }
         }
     }
     __syncthreads();
 
     // Stage 3: Second sub-diagonal blocks X_{2,0} -> buf0[3], X_{3,1} -> buf0[4].
-    if (warpId < 2) {
-        const int Rb = (warpId + 2) * 16;
-        const int Mb = (warpId + 1) * 16;
-        const int Cb = warpId * 16;
-        const float* xPrev = buf0 + warpId * 256;  // X_{C+1, C}
-        float* slot = buf0 + (3 + warpId) * 256;
-        for (int p = lane; p < 256; p += 32) {
-            const int r = p >> 4;
+    // All 8 warps active (4 warps/block -> 4x faster, 2 elems/thread).
+    {
+        const int blk = warpId >> 2;   // 0..1
+        const int sub = warpId & 3;    // 0..3
+        const int Rb  = (blk + 2) * 16;
+        const int Mb  = (blk + 1) * 16;
+        const int Cb  = blk * 16;
+        const float* xPrev = buf0 + blk * kInvSlotFloats;
+        float* slot = buf0 + (3 + blk) * kInvSlotFloats;
+        const int pBase = sub * 64 + lane;
+        #pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int p  = pBase + u * 32;
+            const int r  = p >> 4;
             const int cc = p & 15;
             float s = 0.0f;
             for (int kk = cc; kk < 16; ++kk) {
@@ -2547,62 +2656,64 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
             }
             for (int kk = 0; kk < 16; ++kk) {
                 s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Mb + kk)],
-                         xPrev[kk * 16 + cc], s);
+                         xPrev[kk * kInvSlotStride + cc], s);
             }
-            slot[p] = s;
+            slot[r * kInvSlotStride + cc] = s;
         }
-        __syncwarp();
-        float outReg[8];
+        __syncthreads();
+        float outReg3[2];
         #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            const int p = lane + u * 32;
-            const int r = p >> 4;
+        for (int u = 0; u < 2; ++u) {
+            const int p  = pBase + u * 32;
+            const int r  = p >> 4;
             const int cc = p & 15;
             float s = 0.0f;
             for (int kk = 0; kk <= r; ++kk) {
-                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Rb + kk)], slot[kk * 16 + cc], s);
+                s = fmaf(As[(Rb + r) * GDN_MMA_MAT_STRIDE + (Rb + kk)],
+                         slot[kk * kInvSlotStride + cc], s);
             }
-            outReg[u] = -s;
+            outReg3[u] = -s;
         }
-        __syncwarp();
+        __syncthreads();
         #pragma unroll
-        for (int u = 0; u < 8; ++u) {
-            slot[lane + u * 32] = outReg[u];
+        for (int u = 0; u < 2; ++u) {
+            const int p  = pBase + u * 32;
+            const int r  = p >> 4;
+            const int cc = p & 15;
+            slot[r * kInvSlotStride + cc] = outReg3[u];
         }
     }
     __syncthreads();
 
     // Stage 4: Bottom-left block X_{3,0} written straight into As[48..63, 0..15].
-    if (warpId == 0) {
-        const float* x10 = buf0 + 0 * 256;
-        const float* x20 = buf0 + 3 * 256;
-        float* slot = buf0 + 5 * 256;
-        for (int p = lane; p < 256; p += 32) {
-            const int r = p >> 4;
-            const int cc = p & 15;
-            float s = 0.0f;
-            for (int kk = cc; kk < 16; ++kk) {
-                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + kk],
-                         As[kk * GDN_MMA_MAT_STRIDE + cc], s);
-            }
-            for (int kk = 0; kk < 16; ++kk) {
-                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (16 + kk)], x10[kk * 16 + cc], s);
-            }
-            for (int kk = 0; kk < 16; ++kk) {
-                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (32 + kk)], x20[kk * 16 + cc], s);
-            }
-            slot[p] = s;
+    // All 256 threads active (1 element per thread -> 8x faster than single-warp!).
+    {
+        const float* x10 = buf0 + 0 * kInvSlotFloats;
+        const float* x20 = buf0 + 3 * kInvSlotFloats;
+        float* slot = buf0 + 5 * kInvSlotFloats;
+        const int r  = tid >> 4;
+        const int cc = tid & 15;
+        float s = 0.0f;
+        for (int kk = cc; kk < 16; ++kk) {
+            s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + kk],
+                     As[kk * GDN_MMA_MAT_STRIDE + cc], s);
         }
-        __syncwarp();
-        for (int p = lane; p < 256; p += 32) {
-            const int r = p >> 4;
-            const int cc = p & 15;
-            float s = 0.0f;
-            for (int kk = 0; kk <= r; ++kk) {
-                s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (48 + kk)], slot[kk * 16 + cc], s);
-            }
-            As[(48 + r) * GDN_MMA_MAT_STRIDE + cc] = -s;
+        for (int kk = 0; kk < 16; ++kk) {
+            s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (16 + kk)],
+                     x10[kk * kInvSlotStride + cc], s);
         }
+        for (int kk = 0; kk < 16; ++kk) {
+            s = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (32 + kk)],
+                     x20[kk * kInvSlotStride + cc], s);
+        }
+        slot[r * kInvSlotStride + cc] = s;
+        __syncthreads();
+        float s2 = 0.0f;
+        for (int kk = 0; kk <= r; ++kk) {
+            s2 = fmaf(As[(48 + r) * GDN_MMA_MAT_STRIDE + (48 + kk)],
+                      slot[kk * kInvSlotStride + cc], s2);
+        }
+        As[(48 + r) * GDN_MMA_MAT_STRIDE + cc] = -s2;
     }
     __syncthreads();
 
@@ -2615,7 +2726,8 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
             const int p  = idx & 255;
             const int r  = p >> 4;
             const int cc = p & 15;
-            As[(kBlkR[bi] + r) * GDN_MMA_MAT_STRIDE + (kBlkC[bi] + cc)] = buf0[idx];
+            As[(kBlkR[bi] + r) * GDN_MMA_MAT_STRIDE + (kBlkC[bi] + cc)] =
+                buf0[bi * kInvSlotFloats + r * kInvSlotStride + cc];
         }
     }
     __syncthreads();
@@ -2634,14 +2746,13 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
                 for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
                     const int r  = p4 >> 3;
                     const int c4 = (p4 & 7) << 2;
-                    float* bd = buf0 + r * GDN_MMA_TILE_STRIDE + c4;
+                    float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (r < tt) {
                         const float bg = bg_s[r];
                         const float4 kv = __ldg(reinterpret_cast<const float4*>(k_bh + static_cast<LongType>(t0 + r) * kS1 + d0 + c4));
-                        bd[0] = bg * kv.x; bd[1] = bg * kv.y; bd[2] = bg * kv.z; bd[3] = bg * kv.w;
-                    } else {
-                        bd[0] = 0.0f; bd[1] = 0.0f; bd[2] = 0.0f; bd[3] = 0.0f;
+                        val = make_float4(bg * kv.x, bg * kv.y, bg * kv.z, bg * kv.w);
                     }
+                    *reinterpret_cast<float4*>(buf0 + r * GDN_MMA_TILE_STRIDE + c4) = val;
                 }
             } else {
                 for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
@@ -2721,14 +2832,13 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
                 for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
                     const int r  = p4 >> 3;
                     const int c4 = (p4 & 7) << 2;
-                    float* bd = buf0 + r * GDN_MMA_TILE_STRIDE + c4;
+                    float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (r < tt) {
                         const float bt = bet_s[r];
                         const float4 vv = __ldg(reinterpret_cast<const float4*>(v_bh + static_cast<LongType>(t0 + r) * vS1 + d0 + c4));
-                        bd[0] = bt * vv.x; bd[1] = bt * vv.y; bd[2] = bt * vv.z; bd[3] = bt * vv.w;
-                    } else {
-                        bd[0] = 0.0f; bd[1] = 0.0f; bd[2] = 0.0f; bd[3] = 0.0f;
+                        val = make_float4(bt * vv.x, bt * vv.y, bt * vv.z, bt * vv.w);
                     }
+                    *reinterpret_cast<float4*>(buf0 + r * GDN_MMA_TILE_STRIDE + c4) = val;
                 }
             } else {
                 for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
@@ -2910,11 +3020,11 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
 
             const float lcgLast = __ldg(lcgIn + chunk_off + GDN_CHUNK - 1);
-            const float gateScale = expf(lcgLast);
+            const float gateScale = __expf(lcgLast);
             if (tid < GDN_CHUNK) {
                 const float lv = __ldg(lcgIn + chunk_off + tid);
-                r_s[tid]  = expf(lcgLast - lv);
-                eg_s[tid] = expf(lv);
+                r_s[tid]  = __expf(lcgLast - lv);
+                eg_s[tid] = __expf(lv);
             }
             if constexpr (std::is_same<T, float>::value) {
                 if (useDoubleBufB1) {
@@ -3159,10 +3269,27 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
             __syncthreads();
 
-            // Pre-stage B3's first K[64x64] tile via cp.async so it overlaps with U_s *= r_s and y global stores.
-            const bool kPreStaged0 = std::is_same<T, float>::value && kScanVec4 && (Dk >= 64);
+            // Pre-stage B3's first K tile via cp.async so it overlaps with U_s *= r_s and y global stores.
+            // On aligned FP32 (Dk % 32 == 0), double-buffer 64x32 K tiles in tile_s with stride 40
+            // (2 * 64 * 40 = 5,120 == GDN_MMA_SCAN_TILE_FLOATS -> 0 extra SMEM, 0 bank conflicts on
+            // column-major B3 MMA reads, 100% DRAM-MMA overlap across all dt tiles, and half accS regs).
+            constexpr int kB3Stride      = GDN_MMA_U_STRIDE;               // 40 (16B aligned, 0 bank conflicts)
+            constexpr int kB3StageFloats = GDN_CHUNK * kB3Stride;          // 2,560
+            const bool useDoubleBufB3 =
+                std::is_same<T, float>::value && kScanVec4 && ((Dk & 31) == 0) && (Dk >= 32);
+            const bool kPreStaged0 = !useDoubleBufB3 && std::is_same<T, float>::value && kScanVec4 && (Dk >= 64);
             if constexpr (std::is_same<T, float>::value) {
-                if (kPreStaged0) {
+                if (useDoubleBufB3) {
+                    for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
+                        const int i  = p4 >> 3;
+                        const int d4 = (p4 & 7) << 2;
+                        const void* src = (i < tt)
+                            ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + d4)
+                            : static_cast<const void*>(k_bh);
+                        gdnCpAsyncCg16(tile_s + i * kB3Stride + d4, src, (i < tt) ? 16 : 0);
+                    }
+                    gdnCpAsyncCommit();
+                } else if (kPreStaged0) {
                     for (int p4 = tid; p4 < (GDN_CHUNK * 64) / 4; p4 += 256) {
                         const int i  = p4 >> 4;
                         const int d4 = (p4 & 15) << 2;
@@ -3239,6 +3366,61 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
         // ---- B3: S[dv, dk] = gateScale * S[dv, dk] + U_scaled^T @ K ----
         const int dvSBase = wm24 * 16;
         const int dkSBase = wn24 * 16;
+        if constexpr (std::is_same<T, float>::value) {
+            if (useDoubleBufB3) {
+                const int numSteps32 = static_cast<int>(Dk >> 5);
+                const int dkLocal = wn24 * 8;   // 0, 8, 16, 24 within each 32-col K tile
+                const int r0 = dvSBase + g;
+                const int r1 = dvSBase + g + 8;
+                const int dd = dkLocal + g;
+                gdnCpAsyncWait<0>();
+                __syncthreads();
+                for (int step = 0; step < numSteps32; ++step) {
+                    const int cur = step & 1;
+                    const int nxt = cur ^ 1;
+                    const LongType dt = static_cast<LongType>(step) << 5;
+                    if (step + 1 < numSteps32) {
+                        const LongType dtNext = dt + 32;
+                        float* kDst = tile_s + nxt * kB3StageFloats;
+                        for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
+                            const int i  = p4 >> 3;
+                            const int d4 = (p4 & 7) << 2;
+                            const void* src = (i < tt)
+                                ? static_cast<const void*>(k_bh + static_cast<LongType>(t0 + i) * kS1 + dtNext + d4)
+                                : static_cast<const void*>(k_bh);
+                            gdnCpAsyncCg16(kDst + i * kB3Stride + d4, src, (i < tt) ? 16 : 0);
+                        }
+                        gdnCpAsyncCommit();
+                    }
+                    const float* kCur = tile_s + cur * kB3StageFloats;
+                    const int d0 = static_cast<int>(dt) + dkLocal + t * 2;
+                    float accS[4];
+                    accS[0] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0];
+                    accS[1] = gateScale * S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1];
+                    accS[2] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0];
+                    accS[3] = gateScale * S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1];
+                    for (int kk = 0; kk < GDN_CHUNK; kk += 8) {
+                        const GdnFragA af = gdnPackFragA<kDual>(
+                            U_s[(kk + t)     * GDN_MMA_U_STRIDE + r0],
+                            U_s[(kk + t)     * GDN_MMA_U_STRIDE + r1],
+                            U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + r0],
+                            U_s[(kk + t + 4) * GDN_MMA_U_STRIDE + r1]);
+                        gdnMmaAccum<kDual>(accS, af,
+                                           kCur[(kk + t)     * kB3Stride + dd],
+                                           kCur[(kk + t + 4) * kB3Stride + dd]);
+                    }
+                    S_s[r0 * GDN_MMA_S_STRIDE + d0]     = accS[0];
+                    S_s[r0 * GDN_MMA_S_STRIDE + d0 + 1] = accS[1];
+                    S_s[r1 * GDN_MMA_S_STRIDE + d0]     = accS[2];
+                    S_s[r1 * GDN_MMA_S_STRIDE + d0 + 1] = accS[3];
+                    if (step + 1 < numSteps32) {
+                        gdnCpAsyncWait<0>();
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+        if (!useDoubleBufB3) {
         for (LongType dt = 0; dt < Dk; dt += 64) {
             const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
             if constexpr (std::is_same<T, float>::value) {
@@ -3318,6 +3500,7 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             }
             __syncthreads();
         }
+        }  // end if (!useDoubleBufB3)
         }  // end if (tt > 0)
 
         // ---- B4: Frozen-state readout for padded rows [tt .. tv - 1] (when actualLen < L) ----
