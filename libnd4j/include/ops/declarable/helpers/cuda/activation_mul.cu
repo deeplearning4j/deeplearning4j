@@ -198,6 +198,54 @@ static SD_KERNEL __launch_bounds__(256, 4) void siluAndMulRowStridedVec8Kernel(
     const LongType rows, const LongType colsVec8,
     const LongType gateRowStride, const LongType upRowStride, const LongType outRowStride) {
     using AccT = typename simdOps::AggregateType<T>::type;
+    if (rows >= 192) {
+        // Zero-division row-persistent path for prefill: each CTA processes whole rows with
+        // 2x-pipelined 128-bit uint4 loads/stores and zero per-vector integer div/mod.
+        const LongType tid = static_cast<LongType>(threadIdx.x);
+        const LongType bd = static_cast<LongType>(blockDim.x);
+        const LongType bd2 = bd << 1;
+        for (LongType r = static_cast<LongType>(blockIdx.x); r < rows; r += static_cast<LongType>(gridDim.x)) {
+            const T* gRow = gate + r * gateRowStride;
+            const T* uRow = up + r * upRowStride;
+            T* oRow = output + r * outRowStride;
+            LongType c = tid;
+            for (; c + bd < colsVec8; c += bd2) {
+                const LongType b0 = c << 3;
+                const LongType b1 = (c + bd) << 3;
+                T g0[8], u0[8], o0[8];
+                T g1[8], u1[8], o1[8];
+                actMulLoad8<T>(gRow + b0, g0);
+                actMulLoad8<T>(uRow + b0, u0);
+                actMulLoad8<T>(gRow + b1, g1);
+                actMulLoad8<T>(uRow + b1, u1);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const T silu0 = simdOps::Swish<T>::op(g0[k], nullptr);
+                    o0[k] = static_cast<T>(static_cast<AccT>(silu0) * static_cast<AccT>(u0[k]));
+                }
+                actMulStore8<T>(oRow + b0, o0);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const T silu1 = simdOps::Swish<T>::op(g1[k], nullptr);
+                    o1[k] = static_cast<T>(static_cast<AccT>(silu1) * static_cast<AccT>(u1[k]));
+                }
+                actMulStore8<T>(oRow + b1, o1);
+            }
+            for (; c < colsVec8; c += bd) {
+                const LongType b0 = c << 3;
+                T g8[8], u8[8], o8[8];
+                actMulLoad8<T>(gRow + b0, g8);
+                actMulLoad8<T>(uRow + b0, u8);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
+                    o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
+                }
+                actMulStore8<T>(oRow + b0, o8);
+            }
+        }
+        return;
+    }
     const LongType totalVecs = rows * colsVec8;
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;

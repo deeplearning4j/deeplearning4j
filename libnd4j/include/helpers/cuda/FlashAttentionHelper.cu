@@ -5948,17 +5948,24 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const bool fullBlockQ = (qTileStart + BQ) <= seqQ;
   const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
 
+  if constexpr (!kStageQInSmem) {
+    if (blockMinKV < blockMaxKV) {
+      const int firstTileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - blockMinKV));
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+          sK, firstTileSize, blockMinKV, hDim,
+          Kbase, kStride1, kStride3,
+          currentKBase, currentKStride1, currentKStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
+    }
+  }
+
   for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
+    const bool hasNext = (kvStart + BKV < blockMaxKV);
 
-    // Step 1: Cooperatively stage K into sK (and V into sV when not reusing sKV).
-    stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
-        sK, tileSize, kvStart, hDim,
-        Kbase, kStride1, kStride3,
-        currentKBase, currentKStride1, currentKStride3,
-        validCurrentWindow, currentStart, currentSeq);
-    cpAsyncCommitGroup();
-
+    // Step 1: When sK/sV are separate (!kStageQInSmem, D<=128), curr sK is already in flight
+    // (prologue or prior iter); issue curr sV now so V overlaps Q@K^T + softmax, then wait for curr sK.
     if constexpr (!kStageQInSmem) {
       stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
           sV, tileSize, kvStart, vDim,
@@ -5968,6 +5975,12 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       cpAsyncCommitGroup();
       cpAsyncWaitGroup<1>();
     } else {
+      stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+          sK, tileSize, kvStart, hDim,
+          Kbase, kStride1, kStride3,
+          currentKBase, currentKStride1, currentKStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      cpAsyncCommitGroup();
       cpAsyncWaitGroup<0>();
     }
     __syncthreads();
@@ -6014,7 +6027,20 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       }
     }
 
-    if constexpr (kStageQInSmem) {
+    if constexpr (!kStageQInSmem) {
+      if (hasNext) {
+        // Done reading curr sK: prefetch next sK so it overlaps BOTH softmax AND P @ V below.
+        __syncthreads();
+        const LongType nextKvStart = kvStart + BKV;
+        const int nextTileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - nextKvStart));
+        stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
+            sK, nextTileSize, nextKvStart, hDim,
+            Kbase, kStride1, kStride3,
+            currentKBase, currentKStride1, currentKStride3,
+            validCurrentWindow, currentStart, currentSeq);
+        cpAsyncCommitGroup();
+      }
+    } else {
       // Done reading sK: reuse sKV for V and overlap the async V transfer with online softmax.
       __syncthreads();
       stageGqaMmaRowsSwizzled<T, KV, UseBf16, PADDED_DIM, BKV, THREADS>(
@@ -6185,8 +6211,16 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       pReg[kt][3] = mmaPackPair<UseBf16>(sAcc[kt * 2 + 1][2], sAcc[kt * 2 + 1][3]);
     }
 
-    // Step 4: Wait for the V tile async copy (issued alongside K in Step 1).
-    cpAsyncWaitGroup<0>();
+    // Step 4: Wait for the V tile async copy (keep next sK in flight during P @ V when !kStageQInSmem).
+    if constexpr (!kStageQInSmem) {
+      if (hasNext) {
+        cpAsyncWaitGroup<1>();
+      } else {
+        cpAsyncWaitGroup<0>();
+      }
+    } else {
+      cpAsyncWaitGroup<0>();
+    }
     __syncthreads();
 
     // Step 5: Tensor Core O += P @ V via hardware-transposed ldmatrix.x4.trans.
@@ -8194,21 +8228,46 @@ void fusedGQADecodeImplLauncher(
              biasStride0, biasStride1, biasStride2, biasStride3,
              outputGateParams, status);
        } else if (maxDim <= 128) {
-         launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8, GQA_MMA_BKV, 2>(
-             mmaGrid, mmaSmem, stream,
-             query, key, value,
-             currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
-             attnBias, output,
-             batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
-             headsPerKvHead, scale, isCausal, windowSize,
-             qStride0, qStride1, qStride2, qStride3,
-             kStride0, kStride1, kStride2, kStride3,
-             vStride0, vStride1, vStride2, vStride3,
-             currentKStride0, currentKStride1, currentKStride2, currentKStride3,
-             currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-             oStride0, oStride1, oStride2, oStride3,
-             biasStride0, biasStride1, biasStride2, biasStride3,
-             outputGateParams, status);
+         if (seqQ >= 256 &&
+             ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev))) {
+           // 8-warp BQ=128, BKV=64 prefill (32 KB SMEM = fits standard 48 KB, 1 CTA/SM = 8 warps/SM):
+           // halves K+V DRAM/L2 traffic and __syncthreads() barriers for D<=128 models (Muse-30B, Llama, Qwen).
+           const LongType qTiles128_8w = (seqQ + 127) / 128;
+           const dim3 mmaGrid128_8w(static_cast<unsigned int>(qTiles128_8w * headsPerKvHead),
+                                    static_cast<unsigned int>(numKvHeads),
+                                    static_cast<unsigned int>(batch));
+           launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8, GQA_MMA_BKV, 1, 8>(
+               mmaGrid128_8w, mmaSmem, stream,
+               query, key, value,
+               currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+               attnBias, output,
+               batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+               headsPerKvHead, scale, isCausal, windowSize,
+               qStride0, qStride1, qStride2, qStride3,
+               kStride0, kStride1, kStride2, kStride3,
+               vStride0, vStride1, vStride2, vStride3,
+               currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+               currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+               oStride0, oStride1, oStride2, oStride3,
+               biasStride0, biasStride1, biasStride2, biasStride3,
+               outputGateParams, status);
+         } else {
+           launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8, GQA_MMA_BKV, 2>(
+               mmaGrid, mmaSmem, stream,
+               query, key, value,
+               currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+               attnBias, output,
+               batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+               headsPerKvHead, scale, isCausal, windowSize,
+               qStride0, qStride1, qStride2, qStride3,
+               kStride0, kStride1, kStride2, kStride3,
+               vStride0, vStride1, vStride2, vStride3,
+               currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+               currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+               oStride0, oStride1, oStride2, oStride3,
+               biasStride0, biasStride1, biasStride2, biasStride3,
+               outputGateParams, status);
+         }
        } else if (seqQ >= 256 &&
                   ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
                   gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {

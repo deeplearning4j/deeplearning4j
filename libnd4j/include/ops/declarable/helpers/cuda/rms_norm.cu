@@ -144,8 +144,8 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
     const LongType reduceElems = ((bd / RMS_WARP_SIZE) + 3) & ~static_cast<LongType>(3);
     AccT* sRowAcc = useSharedRowAcc ? (scratch + reduceElems) : nullptr;
     T* sRowT = useSharedRowT ? reinterpret_cast<T*>(scratch + reduceElems) : nullptr;
-    const bool useReg2 = cols <= bd * 2;
-    const bool useReg4 = (!useReg2) && (cols <= bd * 4);
+    const bool useReg2 = (!useSharedRowT) && (cols <= bd * 2);
+    const bool useReg4 = (!useSharedRowT) && (!useReg2) && (cols <= bd * 4);
     constexpr bool kVec8Eligible = (sizeof(T) == 2) && (sizeof(Z) == 2) && std::is_same<AccT, float>::value;
     const bool vec8Cols = kVec8Eligible && ((cols & 7) == 0);
     const bool gVec4 = (g == nullptr) || (!std::is_same<G, float>::value) ||
@@ -978,7 +978,8 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
         (skip == nullptr || xDenseEff) && (hidden == nullptr || zDenseEff)) {
         const size_t rowTBytes = static_cast<size_t>(cols) * sizeof(T);
         const size_t rowAccBytes = static_cast<size_t>(cols) * sizeof(AccT);
-        const bool useSharedRowT = (skip == nullptr) && (hidden == nullptr) && (cols > 1024) && (sizeof(T) < sizeof(AccT)) &&
+        const bool useSharedRowT = (skip == nullptr) && (hidden == nullptr) && (sizeof(T) < sizeof(AccT)) &&
+                                   ((cols > 1024) || ((cols > 256) && ((cols & 7) == 0))) &&
                                    (rowTBytes <= 32768u) && (reduceBytes + rowTBytes <= maxShared);
         const bool useSharedRowAcc = (!useSharedRowT) && (cols > 1024) &&
                                      (rowAccBytes <= 32768u) && (reduceBytes + rowAccBytes <= maxShared);
