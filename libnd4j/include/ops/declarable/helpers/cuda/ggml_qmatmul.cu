@@ -1055,7 +1055,7 @@ SD_DEVICE SD_INLINE void qmmLoadQ6KBlockMetaHalf(
 }
 
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMulQ6KWarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMulQ6KWarpKernel(
     const ActT*    __restrict__ act,
     const uint8_t* __restrict__ wBytes,
     OutT*          __restrict__ out,
@@ -1072,17 +1072,19 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
     if (n >= N) return;
 
     const int is = laneId >> 4;  // 0 for lanes 0..15, 1 for lanes 16..31 (used by multi-row path)
-    const uint8_t* wRow = wBytes + n * numBlocks * 210;
+    const long long rowByteOff = n * numBlocks * 210LL;
+    const uint8_t* wRow = wBytes + rowByteOff;
     const bool aligned2 = ((reinterpret_cast<uintptr_t>(wBytes) & 1u) == 0);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(wBytes) & 15u) == 0);
     const bool alignedActVec4 = ((reinterpret_cast<uintptr_t>(act) & (sizeof(ActT) * 4 - 1)) == 0);
 
-    // M == 1 vectorized decode fast path: 4-element quarter-pair warp mapping with ZERO
-    // __shfl_sync barriers and ZERO divergent load predicates inside the 4-block unrolled loop:
-    //   halfIdx = laneId>>4 (0..1), qPair = (laneId>>3)&1 (q0/q2 vs q1/q3), chunk = laneId&7 (l0 = chunk*4).
-    //   - All 32 lanes directly __ldg their ql (128B), qh (64B L1 hit), 2x int8 scales & uniform fp16 d
-    //     (18B tail in a single 32B L1 sector) across 4 super-blocks up front so all 840B overlap in DRAM.
-    //   - Factors -32 out of the 4-element dot (removes 8 signed subtracts per block).
+    // M == 1 vectorized decode fast path: software-pipelined 128-bit LDG.128 bulk staging of
+    // 4 consecutive Q6_K super-blocks (840 bytes -> at most 54 aligned uint4s = 2 LDG.128/lane)
+    // into a 896B/warp shared-memory buffer, overlapped with 1-cycle LDS consumption and zero
+    // __shfl_sync barriers or divergent predicates. Drops 24 unaligned LDG.8/16/32 per quad to
+    // 2 coalesced 128-bit LDG.128 and lowers register pressure to <=64 regs (8 CTAs/SM).
     if constexpr (BM == 1) {
+        __shared__ alignas(16) uint4 sQ6WarpBuf[WARPS_PER_BLOCK_QMM][56];
         if (M == 1 && blockIdx.y == 0 && aligned2 && alignedActVec4) {
             const int halfIdx   = laneId >> 4;        // 0..1
             const int qPair     = (laneId >> 3) & 1;  // 0 -> q0/q2, 1 -> q1/q3
@@ -1133,55 +1135,67 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
                 acc += dsHi * sumHi;
             };
 
-            const bool rowAligned4 = ((reinterpret_cast<uintptr_t>(wRow) & 3u) == 0u);
+            auto loadSmemU32 = [](const uint8_t* p) -> uint32_t {
+                if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+                    return *reinterpret_cast<const uint32_t*>(p);
+                }
+                const uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
+                const uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
+                return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+            };
+            auto accumQ6SmemBlock = [&](const uint8_t* sBlk, long long kBase, AccT& acc) {
+                const uint32_t ql = loadSmemU32(sBlk + qlOff);
+                const uint32_t qh = loadSmemU32(sBlk + qhOff);
+                const int8_t scLo = *reinterpret_cast<const int8_t*>(sBlk + scLoOff);
+                const int8_t scHi = *reinterpret_cast<const int8_t*>(sBlk + scHiOff);
+                const uint16_t dBits = *reinterpret_cast<const uint16_t*>(sBlk + 208);
+                accumQ6Block(dBits, scLo, scHi, ql, qh, kBase, acc);
+            };
+
             AccT acc0 = static_cast<AccT>(0);
             AccT acc1 = static_cast<AccT>(0);
             AccT acc2 = static_cast<AccT>(0);
             AccT acc3 = static_cast<AccT>(0);
             long long b = 0;
-            auto runQ6Quad = [&](auto evenAlignedTag, const uint8_t* blk0, long long kBase) {
-                constexpr bool EvenAligned4 = decltype(evenAlignedTag)::value;
-                const uint8_t* blk1 = blk0 + 210;
-                const uint8_t* blk2 = blk0 + 420;
-                const uint8_t* blk3 = blk0 + 630;
-                // Issue ALL 4 blocks' ql, qh, scales, and d loads up front with ZERO __shfl_sync
-                // barriers and ZERO divergent predicates so all 840 bytes overlap freely in DRAM.
-                const uint32_t ql0 = qmmLoadU32FromU16Aligned<EvenAligned4>(blk0 + qlOff);
-                const uint32_t qh0 = qmmLoadU32FromU16Aligned<EvenAligned4>(blk0 + qhOff);
-                const int8_t scLo0 = __ldg(reinterpret_cast<const int8_t*>(blk0 + scLoOff));
-                const int8_t scHi0 = __ldg(reinterpret_cast<const int8_t*>(blk0 + scHiOff));
-                const uint16_t dBits0 = __ldg(reinterpret_cast<const uint16_t*>(blk0 + 208));
 
-                const uint32_t ql1 = qmmLoadU32FromU16Aligned<!EvenAligned4>(blk1 + qlOff);
-                const uint32_t qh1 = qmmLoadU32FromU16Aligned<!EvenAligned4>(blk1 + qhOff);
-                const int8_t scLo1 = __ldg(reinterpret_cast<const int8_t*>(blk1 + scLoOff));
-                const int8_t scHi1 = __ldg(reinterpret_cast<const int8_t*>(blk1 + scHiOff));
-                const uint16_t dBits1 = __ldg(reinterpret_cast<const uint16_t*>(blk1 + 208));
-
-                const uint32_t ql2 = qmmLoadU32FromU16Aligned<EvenAligned4>(blk2 + qlOff);
-                const uint32_t qh2 = qmmLoadU32FromU16Aligned<EvenAligned4>(blk2 + qhOff);
-                const int8_t scLo2 = __ldg(reinterpret_cast<const int8_t*>(blk2 + scLoOff));
-                const int8_t scHi2 = __ldg(reinterpret_cast<const int8_t*>(blk2 + scHiOff));
-                const uint16_t dBits2 = __ldg(reinterpret_cast<const uint16_t*>(blk2 + 208));
-
-                const uint32_t ql3 = qmmLoadU32FromU16Aligned<!EvenAligned4>(blk3 + qlOff);
-                const uint32_t qh3 = qmmLoadU32FromU16Aligned<!EvenAligned4>(blk3 + qhOff);
-                const int8_t scLo3 = __ldg(reinterpret_cast<const int8_t*>(blk3 + scLoOff));
-                const int8_t scHi3 = __ldg(reinterpret_cast<const int8_t*>(blk3 + scHiOff));
-                const uint16_t dBits3 = __ldg(reinterpret_cast<const uint16_t*>(blk3 + 208));
-
-                accumQ6Block(dBits0, scLo0, scHi0, ql0, qh0, kBase,       acc0);
-                accumQ6Block(dBits1, scLo1, scHi1, ql1, qh1, kBase + 256, acc1);
-                accumQ6Block(dBits2, scLo2, scHi2, ql2, qh2, kBase + 512, acc2);
-                accumQ6Block(dBits3, scLo3, scHi3, ql3, qh3, kBase + 768, acc3);
-            };
-            if (rowAligned4) {
-                for (; b + 3 < numBlocks; b += 4) {
-                    runQ6Quad(std::true_type{}, wRow + b * 210, b * 256);
+            if (aligned16 && numBlocks >= 4) {
+                const long long totalWeightBytes = N * numBlocks * 210LL;
+                long long quadLimitB = numBlocks - 4;
+                if (rowByteOff + quadLimitB * 210LL + 864LL > totalWeightBytes) {
+                    quadLimitB -= 4;
                 }
-            } else {
-                for (; b + 3 < numBlocks; b += 4) {
-                    runQ6Quad(std::false_type{}, wRow + b * 210, b * 256);
+                if (quadLimitB >= 0) {
+                    uint4* warpSmem = sQ6WarpBuf[warpId];
+                    auto loadQuad16 = [&](long long bIdx, uint4& v0, uint4& v1, int& lead) {
+                        const uintptr_t raw = reinterpret_cast<uintptr_t>(wRow + bIdx * 210LL);
+                        lead = static_cast<int>(raw & 15u);
+                        const uint4* src = reinterpret_cast<const uint4*>(raw & ~static_cast<uintptr_t>(15u));
+                        v0 = __ldg(src + laneId);
+                        if (laneId < 22) {
+                            v1 = __ldg(src + 32 + laneId);
+                        }
+                    };
+                    uint4 curV0, curV1;
+                    int curLead = 0;
+                    loadQuad16(0, curV0, curV1, curLead);
+                    for (; b <= quadLimitB; b += 4) {
+                        warpSmem[laneId] = curV0;
+                        if (laneId < 22) {
+                            warpSmem[32 + laneId] = curV1;
+                        }
+                        __syncwarp();
+                        const int lead = curLead;
+                        const long long kBase = b * 256LL;
+                        if (b + 4 <= quadLimitB) {
+                            loadQuad16(b + 4, curV0, curV1, curLead);
+                        }
+                        const uint8_t* sBlk = reinterpret_cast<const uint8_t*>(warpSmem) + lead;
+                        accumQ6SmemBlock(sBlk,       kBase,       acc0);
+                        accumQ6SmemBlock(sBlk + 210, kBase + 256, acc1);
+                        accumQ6SmemBlock(sBlk + 420, kBase + 512, acc2);
+                        accumQ6SmemBlock(sBlk + 630, kBase + 768, acc3);
+                        __syncwarp();
+                    }
                 }
             }
             for (; b < numBlocks; ++b) {
