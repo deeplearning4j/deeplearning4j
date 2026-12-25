@@ -22,6 +22,7 @@
 #include <graph/vulkan/VulkanRowSchedule.h>
 #include <array/DataTypeUtils.h>
 #include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/ElidedOutputs.h>
 #include <graph/kernelspec/EmissionProbe.h>
 #include <graph/kernelspec/FmaSumContraction.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
@@ -7121,7 +7122,8 @@ class VulkanCausalConv1dToSpirv final
       histOutElemTy = check1DFloat(histOutMem);
       if (!histOutElemTy) return mlir::failure();
     }
-    if (c.prefixCapture && b.prefixOutput >= 0) {
+    const bool writePrefix = c.prefixCapture && b.prefixOutput >= 0 && plan.prefixSlots > 0;
+    if (writePrefix) {
       prefixOutMem = func.getArgument(static_cast<unsigned>(numInputs + b.prefixOutput));
       prefixOutElemTy = check1DFloat(prefixOutMem);
       if (!prefixOutElemTy) return mlir::failure();
@@ -7378,7 +7380,7 @@ class VulkanCausalConv1dToSpirv final
     }
 
     // 6. Write prefix snapshots [W, B, D, K-1]: slot w covers consumed = w + 1 <= effLen.
-    if (c.prefixCapture && b.prefixOutput >= 0) {
+    if (writePrefix) {
       const mlir::Value prefixBase = loadArgOffset(static_cast<int64_t>(numInputs + b.prefixOutput));
       const auto& pStrides = d.slot.outputs[static_cast<size_t>(b.prefixOutput)].strides;
       for (int64_t wIdx = 0; wIdx < W; ++wIdx) {
@@ -23614,7 +23616,10 @@ namespace {
 // 16x16x16 @ 128T (8x16 threads, regM=2 -> only 2 FP accs/thread in conv1d/GEMM/wx_proj and 4 total in deconv2d,
 // 2.13 KB SMEM, single compact kLoop, 0 duplicated load/tail loops, 0 hoisted stride multiples across K-loops ->
 // 0:0 TMU scratch spills targeting 4-thread QPU mode <=38 max-temps & 4 KB I-cache residency). Desktop untouched.
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v179";
+// v180: Honor slotOutputElided(d.slot, b.prefixOutput) in planVulkanCausalConv1d and VulkanCausalConv1dToSpirv
+// so elided output 2 of causal_conv1d_with_prefix (bound to the 16-byte placeholderBinding) is never accessed
+// or written in SPIR-V (fixes Mali-G715 GPU MMU page fault / VK_ERROR_DEVICE_LOST and skips dead prefix stores).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v180";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -25964,12 +25969,14 @@ bool planVulkanCausalConv1d(const kernelspec::RowDispatch& d, const kernelspec::
   int64_t prefixSlots = 0;
   if (c.prefixCapture) {
     if (b.prefixOutput < 0 || static_cast<size_t>(b.prefixOutput) >= outputs.size()) return false;
-    const kernelspec::SlotOperand& pOut = outputs[static_cast<size_t>(b.prefixOutput)];
-    if (!isFloat16Or32(pOut.type) || pOut.shape.size() != 4 || pOut.shape[0] < L || pOut.shape[0] > 8 ||
-        pOut.shape[1] != B || pOut.shape[2] != D || pOut.shape[3] != K - 1 || !stridesOk(pOut)) {
-      return false;
+    if (!kernelspec::slotOutputElided(d.slot, static_cast<size_t>(b.prefixOutput))) {
+      const kernelspec::SlotOperand& pOut = outputs[static_cast<size_t>(b.prefixOutput)];
+      if (!isFloat16Or32(pOut.type) || pOut.shape.size() != 4 || pOut.shape[0] < L || pOut.shape[0] > 8 ||
+          pOut.shape[1] != B || pOut.shape[2] != D || pOut.shape[3] != K - 1 || !stridesOk(pOut)) {
+        return false;
+      }
+      prefixSlots = pOut.shape[0];
     }
-    prefixSlots = pOut.shape[0];
   }
 
   const kernelspec::ScheduleLimits limits = kernelspec::spirvDeviceScheduleLimits(device);
