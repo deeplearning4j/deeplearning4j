@@ -2765,66 +2765,36 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       {
         auto entry = buildSlotCaptureAudit(stepIdx, nodesBefore, nodesAfter,
                                            captureExternals, numExt, lastCaptureAudit_);
-        entry.kernels = 0;  // exact node-type breakdown below replaces the presence estimate
-
-        // Populate per-op node type breakdown by querying the in-progress capture graph.
-        // This lets postGraphReplayFixup distinguish ops with only memcpy/memset nodes
-        // (no compute kernel) from ops with actual kernel launches.
-        if (nodesContributed > 0) {
-          cudaStreamCaptureStatus auditCapStatus;
-          cudaGraph_t auditCapGraph = nullptr;
-          unsigned long long auditCapId = 0;
-          cudaError_t auditErr = cudaStreamGetCaptureInfo_v2(
-              cudaStr, &auditCapStatus, &auditCapId, &auditCapGraph, nullptr, nullptr);
-          if (auditErr == cudaSuccess && auditCapStatus == cudaStreamCaptureStatusActive
-              && auditCapGraph != nullptr) {
-            size_t totalNodes = 0;
-            auditErr = cudaGraphGetNodes(auditCapGraph, nullptr, &totalNodes);
-            if (auditErr == cudaSuccess && totalNodes >= nodesAfter) {
-              std::vector<cudaGraphNode_t> allNodes(totalNodes);
-              auditErr = cudaGraphGetNodes(auditCapGraph, allNodes.data(), &totalNodes);
-              if (auditErr == cudaSuccess) {
-                for (size_t ni = nodesBefore; ni < nodesAfter && ni < totalNodes; ni++) {
-                  cudaGraphNodeType nodeType;
-                  cudaGraphNodeGetType(allNodes[ni], &nodeType);
-                  switch (nodeType) {
-                    case cudaGraphNodeTypeKernel:  entry.kernels++;  break;
-                    case cudaGraphNodeTypeMemcpy:  entry.memcpys++;  break;
-                    case cudaGraphNodeTypeMemset:  entry.memsets++;  break;
-                    case cudaGraphNodeTypeMemAlloc: entry.memAllocs++; break;
-                    case cudaGraphNodeTypeMemFree:  entry.memFrees++;  break;
-                    default: break;
-                  }
-                }
-              }
-            }
-          }
-          if (auditErr != cudaSuccess) DebugHelper::clearExpectedCudaError(auditErr, "capture audit: graph node query failed");
-        }
-
         handle->recordAuditEntry(entry);  // per-handle copy
         lastCaptureAudit_.push_back(std::move(entry));
       }
 
-      // Per-slot capture diagnostic: shows exactly which ops contribute GPU nodes
-      // and which are host-only (contribute 0 nodes). Host-only ops inside capture
-      // are valid (e.g. shape ops) but are a source of confusion when replaying.
-      // Also shows kernel/memcpy/memset breakdown for ops that contribute nodes
-      // but have no compute kernel (e.g. relu alpha setup).
       DSP_DIAG(GRAPH_REPLAY,
                "CAPTURE_SLOT[%d/%d] op='%s' nodesBefore=%zu nodesAfter=%zu "
-               "nodesContributed=%zu kernels=%d memcpys=%d memsets=%d hostOnly=%s "
-               "replayStable=%s totalSoFar=%zu",
+               "nodesContributed=%zu hostOnly=%s replayStable=%s totalSoFar=%zu",
                stepIdx, seg.def.endSlot,
                slots_[stepIdx].ident.opName.c_str(),
                nodesBefore, nodesAfter, nodesContributed,
-               lastCaptureAudit_.back().kernels,
-               lastCaptureAudit_.back().memcpys,
-               lastCaptureAudit_.back().memsets,
                lastCaptureAudit_.back().isHostOnly() ? "YES" : "no",
                lastCaptureAudit_.back().hasReplayStableOutputs() ? "yes" : "no",
                nodesAfter);
 
+    }
+    // Single O(N) pass to populate exact per-slot kernel/memcpy/memset counts before endCapture.
+    if (handle->finalizeAuditNodeTypesDuringCapture(cudaStr)) {
+      const auto& hAudit = handle->getCaptureAudit();
+      const size_t n = std::min(hAudit.size(), lastCaptureAudit_.size());
+      const size_t hOff = hAudit.size() - n;
+      const size_t lOff = lastCaptureAudit_.size() - n;
+      for (size_t ai = 0; ai < n; ++ai) {
+        if (lastCaptureAudit_[lOff + ai].slotIndex == hAudit[hOff + ai].slotIndex) {
+          lastCaptureAudit_[lOff + ai].kernels = hAudit[hOff + ai].kernels;
+          lastCaptureAudit_[lOff + ai].memcpys = hAudit[hOff + ai].memcpys;
+          lastCaptureAudit_[lOff + ai].memsets = hAudit[hOff + ai].memsets;
+          lastCaptureAudit_[lOff + ai].memAllocs = hAudit[hOff + ai].memAllocs;
+          lastCaptureAudit_[lOff + ai].memFrees = hAudit[hOff + ai].memFrees;
+        }
+      }
     }
     // captureSync (SyncOverride) destroyed automatically at scope exit.
     // Log total graph node count after all slots have been captured.

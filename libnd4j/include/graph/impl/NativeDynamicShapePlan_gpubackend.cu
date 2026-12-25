@@ -8179,51 +8179,14 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                 captureStatus = slotStatus;
                 break;
               }
-              // Per-slot audit entry with exact node-type breakdown (matching
-              // captureSegment in NativeDynamicShapePlan_cudagraph.cu): 0 contributed
-              // nodes → host-only, >0 nodes with 0 kernels → setup-only (e.g. H2D
-              // memcpy of a host-computed result), so postReplayFixupRange re-executes
-              // it live instead of replaying frozen capture-time bytes.
+              // Per-slot audit entry: exact node-type breakdown is populated in a single
+              // O(N) pass after the loop via finalizeAuditNodeTypesDuringCapture (avoids
+              // O(N^2) per-slot cudaGraphGetNodes full-graph copies during capture).
               {
                 const size_t auditNodesAfter = handle->getNumNodesDuringCapture(ctx.cudaStr);
                 auto entry = buildSlotCaptureAudit(
                     s, auditNodesBefore, auditNodesAfter,
                     effectiveExternalsForCapture, numExt, handle->getCaptureAudit());
-                if (entry.nodesContributed > 0) {
-                  entry.kernels = 0;
-                  cudaStreamCaptureStatus auditCapStatus;
-                  cudaGraph_t auditCapGraph = nullptr;
-                  unsigned long long auditCapId = 0;
-                  cudaError_t auditErr = cudaStreamGetCaptureInfo_v2(
-                      ctx.cudaStr, &auditCapStatus, &auditCapId, &auditCapGraph, nullptr, nullptr);
-                  if (auditErr == cudaSuccess && auditCapStatus == cudaStreamCaptureStatusActive &&
-                      auditCapGraph != nullptr) {
-                    size_t totalNodes = 0;
-                    auditErr = cudaGraphGetNodes(auditCapGraph, nullptr, &totalNodes);
-                    if (auditErr == cudaSuccess && totalNodes >= auditNodesAfter) {
-                      std::vector<cudaGraphNode_t> allNodes(totalNodes);
-                      auditErr = cudaGraphGetNodes(auditCapGraph, allNodes.data(), &totalNodes);
-                      if (auditErr == cudaSuccess) {
-                        for (size_t ni = auditNodesBefore; ni < auditNodesAfter && ni < totalNodes; ni++) {
-                          cudaGraphNodeType nodeType;
-                          cudaGraphNodeGetType(allNodes[ni], &nodeType);
-                          switch (nodeType) {
-                            case cudaGraphNodeTypeKernel:  entry.kernels++;   break;
-                            case cudaGraphNodeTypeMemcpy:  entry.memcpys++;   break;
-                            case cudaGraphNodeTypeMemset:  entry.memsets++;   break;
-                            case cudaGraphNodeTypeMemAlloc: entry.memAllocs++; break;
-                            case cudaGraphNodeTypeMemFree:  entry.memFrees++;  break;
-                            default: break;
-                          }
-                        }
-                      }
-                    }
-                  }
-                  if (auditErr != cudaSuccess) {
-                    DebugHelper::clearExpectedCudaError(auditErr, "native-only capture audit: graph node query failed");
-                    entry.kernels = 1;  // conservative fallback if graph query failed
-                  }
-                }
                 handle->recordAuditEntry(std::move(entry));
               }
               {
@@ -8259,6 +8222,11 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                      seg.exec.excludedViewSlotIndices.size());
           }
           } // end nativeRecaptureOk
+
+          // Populate exact per-slot kernel/memcpy/memset counts in one O(N) graph scan.
+          if (handle != nullptr) {
+            handle->finalizeAuditNodeTypesDuringCapture(ctx.cudaStr);
+          }
 
           // Check how many nodes are in the graph now
           size_t nativeNodes = 0;

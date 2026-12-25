@@ -1336,6 +1336,59 @@ size_t CudaGraphHandle::getNumNodesDuringCapture(cudaStream_t captureStream) con
     return numNodes;
 }
 
+bool CudaGraphHandle::finalizeAuditNodeTypesDuringCapture(cudaStream_t captureStream) {
+    if (captureStream == nullptr || _captureAudit.empty()) return true;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    cudaGraph_t capGraph = nullptr;
+    unsigned long long captureId = 0;
+    cudaError_t err = cudaStreamGetCaptureInfo_v2(captureStream, &status, &captureId,
+                                                  &capGraph, nullptr, nullptr);
+    if (err != cudaSuccess || status != cudaStreamCaptureStatusActive || capGraph == nullptr) {
+        if (err != cudaSuccess) {
+            sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::finalizeAuditNodeTypesDuringCapture: captureInfo failed");
+        }
+        return false;
+    }
+
+    size_t totalNodes = 0;
+    err = cudaGraphGetNodes(capGraph, nullptr, &totalNodes);
+    if (err != cudaSuccess) {
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::finalizeAuditNodeTypesDuringCapture: cudaGraphGetNodes(count) failed");
+        return false;
+    }
+    if (totalNodes == 0) return true;
+
+    std::vector<cudaGraphNode_t> allNodes(totalNodes);
+    err = cudaGraphGetNodes(capGraph, allNodes.data(), &totalNodes);
+    if (err != cudaSuccess) {
+        sd::DebugHelper::clearExpectedCudaError(err, "CudaGraphHandle::finalizeAuditNodeTypesDuringCapture: cudaGraphGetNodes(nodes) failed");
+        return false;
+    }
+
+    for (auto& entry : _captureAudit) {
+        if (entry.nodesContributed == 0) continue;
+        if (entry.nodesAfter > totalNodes) continue;
+        entry.kernels = 0;
+        entry.memcpys = 0;
+        entry.memsets = 0;
+        entry.memAllocs = 0;
+        entry.memFrees = 0;
+        for (size_t ni = entry.nodesBefore; ni < entry.nodesAfter && ni < totalNodes; ++ni) {
+            cudaGraphNodeType nodeType;
+            if (cudaGraphNodeGetType(allNodes[ni], &nodeType) != cudaSuccess) continue;
+            switch (nodeType) {
+                case cudaGraphNodeTypeKernel:  entry.kernels++;   break;
+                case cudaGraphNodeTypeMemcpy:  entry.memcpys++;   break;
+                case cudaGraphNodeTypeMemset:  entry.memsets++;   break;
+                case cudaGraphNodeTypeMemAlloc: entry.memAllocs++; break;
+                case cudaGraphNodeTypeMemFree:  entry.memFrees++;  break;
+                default: break;
+            }
+        }
+    }
+    return true;
+}
+
 // ============================================================================
 // Chrome Trace Export (PyTorch-style visualization)
 // ============================================================================

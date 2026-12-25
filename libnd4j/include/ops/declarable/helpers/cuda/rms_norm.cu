@@ -105,20 +105,76 @@ SD_DEVICE SD_INLINE void rmsUnpack8ToFloat(uint4 raw, float (&out)[8]) {
     }
 }
 
+template <typename T>
+SD_DEVICE SD_INLINE void rmsUnpack4ToFloat(uint2 raw, float (&out)[4]) {
+    static_assert(sizeof(T) == 2, "rmsUnpack4ToFloat requires 2-byte element type");
+    const uint32_t w[2] = {raw.x, raw.y};
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const unsigned short lo = static_cast<unsigned short>(w[p] & 0xFFFFu);
+        const unsigned short hi = static_cast<unsigned short>(w[p] >> 16);
+#if defined(HAS_FLOAT16)
+        if constexpr (std::is_same<T, float16>::value) {
+            out[p * 2 + 0] = __half2float(__ushort_as_half(lo));
+            out[p * 2 + 1] = __half2float(__ushort_as_half(hi));
+            continue;
+        }
+#endif
+#if defined(HAS_BFLOAT16)
+        if constexpr (std::is_same<T, bfloat16>::value) {
+            out[p * 2 + 0] = __uint_as_float(static_cast<unsigned int>(lo) << 16);
+            out[p * 2 + 1] = __uint_as_float(static_cast<unsigned int>(hi) << 16);
+            continue;
+        }
+#endif
+        T t0, t1;
+        memcpy(&t0, &lo, 2);
+        memcpy(&t1, &hi, 2);
+        out[p * 2 + 0] = static_cast<float>(t0);
+        out[p * 2 + 1] = static_cast<float>(t1);
+    }
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE uint32_t rmsPackPair16FromFloat(float loF, float hiF) {
+    static_assert(sizeof(Z) == 2, "rmsPackPair16FromFloat requires 2-byte element type");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(HAS_BFLOAT16)
+    if constexpr (std::is_same<Z, bfloat16>::value) {
+        uint32_t out;
+        asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(loF), "f"(hiF));
+        return out;
+    }
+#endif
+#if defined(HAS_FLOAT16)
+    if constexpr (std::is_same<Z, float16>::value) {
+        uint32_t out;
+        asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(loF), "f"(hiF));
+        return out;
+    }
+#endif
+#endif
+    const Z z0 = static_cast<Z>(loF);
+    const Z z1 = static_cast<Z>(hiF);
+    unsigned short lo = 0, hi = 0;
+    memcpy(&lo, &z0, 2);
+    memcpy(&hi, &z1, 2);
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE uint2 rmsPack4FromFloat(float f0, float f1, float f2, float f3) {
+    return make_uint2(rmsPackPair16FromFloat<Z>(f0, f1), rmsPackPair16FromFloat<Z>(f2, f3));
+}
+
 template <typename Z>
 SD_DEVICE SD_INLINE uint4 rmsPack8FromFloat(const float (&in)[8]) {
     static_assert(sizeof(Z) == 2, "rmsPack8FromFloat requires 2-byte element type");
-    uint32_t w[4];
-#pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const Z z0 = static_cast<Z>(in[p * 2 + 0]);
-        const Z z1 = static_cast<Z>(in[p * 2 + 1]);
-        unsigned short lo = 0, hi = 0;
-        memcpy(&lo, &z0, 2);
-        memcpy(&hi, &z1, 2);
-        w[p] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-    }
-    return make_uint4(w[0], w[1], w[2], w[3]);
+    return make_uint4(
+        rmsPackPair16FromFloat<Z>(in[0], in[1]),
+        rmsPackPair16FromFloat<Z>(in[2], in[3]),
+        rmsPackPair16FromFloat<Z>(in[4], in[5]),
+        rmsPackPair16FromFloat<Z>(in[6], in[7]));
 }
 
 // Lean bit-exact kernel for dense-C or 2-level strided rows with unit gamma stride and no bias
@@ -200,12 +256,26 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                     const uint4* xVec = reinterpret_cast<const uint4*>(x + xo);
                     uint4* sVec = reinterpret_cast<uint4*>(sRowT);
                     const LongType vecCols = cols >> 3;
+                    const LongType bd2 = bd << 1;
+                    LongType v = tid;
                     if (xNoAliasZ) {
-                        for (LongType v = tid; v < vecCols; v += bd) {
+                        for (; v + bd < vecCols; v += bd2) {
+                            const uint4 r0 = __ldg(xVec + v);
+                            const uint4 r1 = __ldg(xVec + v + bd);
+                            sVec[v] = r0;
+                            sVec[v + bd] = r1;
+                        }
+                        for (; v < vecCols; v += bd) {
                             sVec[v] = __ldg(xVec + v);
                         }
                     } else {
-                        for (LongType v = tid; v < vecCols; v += bd) {
+                        for (; v + bd < vecCols; v += bd2) {
+                            const uint4 r0 = xVec[v];
+                            const uint4 r1 = xVec[v + bd];
+                            sVec[v] = r0;
+                            sVec[v + bd] = r1;
+                        }
+                        for (; v < vecCols; v += bd) {
                             sVec[v] = xVec[v];
                         }
                     }
@@ -283,24 +353,48 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
         } else if (useSharedRowAcc) {
             if constexpr (kVec8Eligible) {
                 if (skip != nullptr && xRowVec8 && skipRowVec8 && hiddenRowVec8) {
-                    const uint4* xVec = reinterpret_cast<const uint4*>(x + xo);
-                    const uint4* sVec = reinterpret_cast<const uint4*>(skip + so);
-                    uint4* hVec = hidden != nullptr ? reinterpret_cast<uint4*>(hidden + ho) : nullptr;
+                    const uint2* xVec4 = reinterpret_cast<const uint2*>(x + xo);
+                    const uint2* sVec4 = reinterpret_cast<const uint2*>(skip + so);
+                    uint2* hVec4 = hidden != nullptr ? reinterpret_cast<uint2*>(hidden + ho) : nullptr;
                     float4* sAccVec = reinterpret_cast<float4*>(sRowAcc);
-                    const LongType vecCols = cols >> 3;
-                    for (LongType v = tid; v < vecCols; v += bd) {
-                        const uint4 rx = xVec[v];
-                        const uint4 rs = sVec[v];
-                        float xf[8], sf[8], af[8];
-                        rmsUnpack8ToFloat<T>(rx, xf);
-                        rmsUnpack8ToFloat<T>(rs, sf);
-#pragma unroll
-                        for (int k = 0; k < 8; ++k) af[k] = xf[k] + sf[k];
-                        sAccVec[v * 2 + 0] = make_float4(af[0], af[1], af[2], af[3]);
-                        sAccVec[v * 2 + 1] = make_float4(af[4], af[5], af[6], af[7]);
-                        if (hVec != nullptr) {
-                            hVec[v] = rmsPack8FromFloat<T>(af);
-                        }
+                    const LongType vec4Cols = cols >> 2;
+                    const LongType bd2 = bd << 1;
+                    const bool skipNoAliasOut =
+                        xNoAliasZ &&
+                        (reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(z)) &&
+                        (hidden == nullptr ||
+                         ((reinterpret_cast<const void*>(x) != reinterpret_cast<const void*>(hidden)) &&
+                          (reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(hidden))));
+                    LongType v4 = tid;
+                    for (; v4 + bd < vec4Cols; v4 += bd2) {
+                        const uint2 rx0 = skipNoAliasOut ? __ldg(xVec4 + v4) : xVec4[v4];
+                        const uint2 rs0 = skipNoAliasOut ? __ldg(sVec4 + v4) : sVec4[v4];
+                        const uint2 rx1 = skipNoAliasOut ? __ldg(xVec4 + v4 + bd) : xVec4[v4 + bd];
+                        const uint2 rs1 = skipNoAliasOut ? __ldg(sVec4 + v4 + bd) : sVec4[v4 + bd];
+                        float xf0[4], sf0[4], xf1[4], sf1[4];
+                        rmsUnpack4ToFloat<T>(rx0, xf0);
+                        rmsUnpack4ToFloat<T>(rs0, sf0);
+                        const float a00 = xf0[0] + sf0[0], a01 = xf0[1] + sf0[1],
+                                    a02 = xf0[2] + sf0[2], a03 = xf0[3] + sf0[3];
+                        sAccVec[v4] = make_float4(a00, a01, a02, a03);
+                        if (hVec4 != nullptr) hVec4[v4] = rmsPack4FromFloat<T>(a00, a01, a02, a03);
+                        rmsUnpack4ToFloat<T>(rx1, xf1);
+                        rmsUnpack4ToFloat<T>(rs1, sf1);
+                        const float a10 = xf1[0] + sf1[0], a11 = xf1[1] + sf1[1],
+                                    a12 = xf1[2] + sf1[2], a13 = xf1[3] + sf1[3];
+                        sAccVec[v4 + bd] = make_float4(a10, a11, a12, a13);
+                        if (hVec4 != nullptr) hVec4[v4 + bd] = rmsPack4FromFloat<T>(a10, a11, a12, a13);
+                    }
+                    for (; v4 < vec4Cols; v4 += bd) {
+                        const uint2 rx = skipNoAliasOut ? __ldg(xVec4 + v4) : xVec4[v4];
+                        const uint2 rs = skipNoAliasOut ? __ldg(sVec4 + v4) : sVec4[v4];
+                        float xf[4], sf[4];
+                        rmsUnpack4ToFloat<T>(rx, xf);
+                        rmsUnpack4ToFloat<T>(rs, sf);
+                        const float a0 = xf[0] + sf[0], a1 = xf[1] + sf[1],
+                                    a2 = xf[2] + sf[2], a3 = xf[3] + sf[3];
+                        sAccVec[v4] = make_float4(a0, a1, a2, a3);
+                        if (hVec4 != nullptr) hVec4[v4] = rmsPack4FromFloat<T>(a0, a1, a2, a3);
                     }
                     __syncthreads();
                     LongType i = tid;
@@ -582,32 +676,23 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
             if constexpr (kVec8Eligible) {
                 if (zRowVec8 && gVec4) {
                     const float4* sAccVec = reinterpret_cast<const float4*>(sRowAcc);
-                    uint4* zVec = reinterpret_cast<uint4*>(z + zo);
-                    const LongType vecCols = cols >> 3;
+                    uint2* zVec4 = reinterpret_cast<uint2*>(z + zo);
+                    const LongType vec4Cols = cols >> 2;
                     if (g != nullptr) {
-                        for (LongType v = tid; v < vecCols; v += bd) {
-                            const float4 a0 = sAccVec[v * 2 + 0];
-                            const float4 a1 = sAccVec[v * 2 + 1];
-                            float g0[4], g1[4];
-                            rmsLoadGamma4<G, float>(g + (v << 3) + 0, g0);
-                            rmsLoadGamma4<G, float>(g + (v << 3) + 4, g1);
-                            float outF[8] = {
+                        for (LongType v4 = tid; v4 < vec4Cols; v4 += bd) {
+                            const float4 a0 = sAccVec[v4];
+                            float g0[4];
+                            rmsLoadGamma4<G, float>(g + (v4 << 2), g0);
+                            zVec4[v4] = rmsPack4FromFloat<Z>(
                                 a0.x * invVal * g0[0], a0.y * invVal * g0[1],
-                                a0.z * invVal * g0[2], a0.w * invVal * g0[3],
-                                a1.x * invVal * g1[0], a1.y * invVal * g1[1],
-                                a1.z * invVal * g1[2], a1.w * invVal * g1[3]
-                            };
-                            zVec[v] = rmsPack8FromFloat<Z>(outF);
+                                a0.z * invVal * g0[2], a0.w * invVal * g0[3]);
                         }
                     } else {
-                        for (LongType v = tid; v < vecCols; v += bd) {
-                            const float4 a0 = sAccVec[v * 2 + 0];
-                            const float4 a1 = sAccVec[v * 2 + 1];
-                            float outF[8] = {
-                                a0.x * invVal, a0.y * invVal, a0.z * invVal, a0.w * invVal,
-                                a1.x * invVal, a1.y * invVal, a1.z * invVal, a1.w * invVal
-                            };
-                            zVec[v] = rmsPack8FromFloat<Z>(outF);
+                        for (LongType v4 = tid; v4 < vec4Cols; v4 += bd) {
+                            const float4 a0 = sAccVec[v4];
+                            zVec4[v4] = rmsPack4FromFloat<Z>(
+                                a0.x * invVal, a0.y * invVal,
+                                a0.z * invVal, a0.w * invVal);
                         }
                     }
                 } else {
@@ -1033,8 +1118,13 @@ void rmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma, NDArray* ou
 
 template <typename AccT>
 static SD_DEVICE SD_INLINE AccT rmsGatedAct(AccT z, int gateAct) {
-    const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + math::sd_exp<AccT, AccT>(-z));
-    return gateAct == 1 ? (z * sig) : sig;
+    if constexpr (std::is_same<AccT, float>::value) {
+        const float sig = __frcp_rn(1.0f + __expf(-z));
+        return gateAct == 1 ? (z * sig) : sig;
+    } else {
+        const AccT sig = static_cast<AccT>(1) / (static_cast<AccT>(1) + math::sd_exp<AccT, AccT>(-z));
+        return gateAct == 1 ? (z * sig) : sig;
+    }
 }
 
 // 0-barrier 1-warp-per-row vectorized kernel for FLOAT32/HALF/BFLOAT16 input/gamma/gate/output
@@ -1077,11 +1167,7 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
         if constexpr (std::is_same<OutT, float>::value) {
             reinterpret_cast<float4*>(outRow)[v] = make_float4(r0, r1, r2, r3);
         } else if constexpr (sizeof(OutT) == 2) {
-            OutT packed[4] = {static_cast<OutT>(r0), static_cast<OutT>(r1),
-                              static_cast<OutT>(r2), static_cast<OutT>(r3)};
-            uint2 u;
-            memcpy(&u, packed, sizeof(uint2));
-            reinterpret_cast<uint2*>(outRow)[v] = u;
+            reinterpret_cast<uint2*>(outRow)[v] = rmsPack4FromFloat<OutT>(r0, r1, r2, r3);
         } else {
             const LongType c = v << 2;
             outRow[c + 0] = static_cast<OutT>(r0);
@@ -1112,7 +1198,7 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
                     for (int o = 16; o > 0; o >>= 1) {
                         sumSq += __shfl_xor_sync(0xffffffffu, sumSq, o);
                     }
-                    const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
+                    const float invRms = rsqrtf(sumSq * (1.0f / 128.0f) + epsilon);
                     const float r0 = (xvCur.x * invRms * gv.x) * rmsGatedAct<float>(zvCur.x, gateAct);
                     const float r1 = (xvCur.y * invRms * gv.y) * rmsGatedAct<float>(zvCur.y, gateAct);
                     const float r2 = (xvCur.z * invRms * gv.z) * rmsGatedAct<float>(zvCur.z, gateAct);
@@ -1154,7 +1240,7 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
                     for (int o = 16; o > 0; o >>= 1) {
                         sumSq += __shfl_xor_sync(0xffffffffu, sumSq, o);
                     }
-                    const float invRms = 1.0f / sqrtf(sumSq * (1.0f / 128.0f) + epsilon);
+                    const float invRms = rsqrtf(sumSq * (1.0f / 128.0f) + epsilon);
                     const float r0 = (xvCur.x * invRms * gv.x) * rmsGatedAct<float>(zvCur.x, gateAct);
                     const float r1 = (xvCur.y * invRms * gv.y) * rmsGatedAct<float>(zvCur.y, gateAct);
                     const float r2 = (xvCur.z * invRms * gv.z) * rmsGatedAct<float>(zvCur.z, gateAct);
@@ -1187,7 +1273,7 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
         for (int off = 16; off > 0; off >>= 1) {
             sumSq += __shfl_xor_sync(0xffffffffu, sumSq, off);
         }
-        const float invRms = 1.0f / sqrtf(sumSq / static_cast<float>(cols) + epsilon);
+        const float invRms = rsqrtf(sumSq / static_cast<float>(cols) + epsilon);
 
         for (LongType v = lane; v < vecCols; v += 32) {
             const float4 xv = rmsLoadVec4AsFloat<T>(xRow, v);

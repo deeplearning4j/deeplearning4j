@@ -317,8 +317,12 @@ public:
         recordSlotAudit(slotIndex, opName, nodesBefore,
                         getNumNodesDuringCapture(captureStream));
     }
-    // Pre-built entries (captureSegment fills node-type breakdowns itself).
+    // Pre-built entries (captureSegment fills node-type breakdowns in a single O(N) pass).
     void recordAuditEntry(const CaptureAuditEntry& entry) { _captureAudit.push_back(entry); }
+    // Single O(N) pass after all slots are captured (before endCapture) to populate
+    // kernels/memcpys/memsets/memAllocs/memFrees on every entry with nodesContributed > 0.
+    // Replaces O(N^2) per-slot cudaGraphGetNodes(allNodes) copies during large-model capture.
+    bool finalizeAuditNodeTypesDuringCapture(cudaStream_t captureStream);
     bool hasCaptureAudit() const { return !_captureAudit.empty(); }
     const std::vector<CaptureAuditEntry>& getCaptureAudit() const { return _captureAudit; }
     // Validate once when publishing a newly captured handle, not in the replay hot path.
