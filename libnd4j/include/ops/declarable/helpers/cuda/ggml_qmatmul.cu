@@ -2500,7 +2500,71 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQuantizeActToFp8PerRowKernel
     }
 }
 
-// Coalesced outer-scale epilogue for Tier-2 universal sm_89+ FP8 W8A8 prefill:
+// Dedicated low-register (__launch_bounds__(256, 6)) zero-division row-persistent vec8 outer-scale
+// epilogue for aligned Tier-2 FP8 W8A8 prefill. Split out from the vec4 fallback so nvcc does not
+// union register files (keeps REG<=32..40, 6-8 CTAs/SM instead of REG=64), and supports ctasPerRow
+// splitting so mid-M calls (e.g. M=64..256) keep all SMs 100% saturated.
+template <typename OutT>
+SD_KERNEL __launch_bounds__(256, 6) static void ggmlApplyOuterScaleRowVec8Kernel(
+    const float* __restrict__ fp32Strip,
+    const float* __restrict__ xRowScale,
+    const float* __restrict__ wColScale,
+    OutT* __restrict__ zOut,
+    LongType outLd,
+    LongType colStart,
+    LongType rows,
+    LongType stripCols,
+    unsigned int ctasPerRow) {
+    const LongType vec8PerRow = stripCols >> 3;
+    const unsigned int colPhase = (ctasPerRow > 1u) ? (blockIdx.x % ctasPerRow) : 0u;
+    const LongType r0 = static_cast<LongType>((ctasPerRow > 1u) ? (blockIdx.x / ctasPerRow) : blockIdx.x);
+    const LongType rowStep = static_cast<LongType>((ctasPerRow > 1u) ? (gridDim.x / ctasPerRow) : gridDim.x);
+    const LongType c8Start = static_cast<LongType>(colPhase) * 256LL + static_cast<LongType>(threadIdx.x);
+    const LongType colStep = static_cast<LongType>(ctasPerRow) * 256LL;
+    const float4* wsBase = reinterpret_cast<const float4*>(wColScale + colStart);
+    for (LongType r = r0; r < rows; r += rowStep) {
+        const float xs = __ldg(xRowScale + r);
+        const float4* inRow = reinterpret_cast<const float4*>(fp32Strip + r * stripCols);
+        OutT* outRow = zOut + r * outLd + colStart;
+        for (LongType c8 = c8Start; c8 < vec8PerRow; c8 += colStep) {
+            const LongType c4Idx = c8 << 1;
+            const float4 v0 = inRow[c4Idx];
+            const float4 v1 = inRow[c4Idx + 1];
+            const float4 ws0 = __ldg(wsBase + c4Idx);
+            const float4 ws1 = __ldg(wsBase + c4Idx + 1);
+            if constexpr (std::is_same<OutT, float16>::value) {
+                const __half2 h01 = __floats2half2_rn(v0.x * xs * ws0.x, v0.y * xs * ws0.y);
+                const __half2 h23 = __floats2half2_rn(v0.z * xs * ws0.z, v0.w * xs * ws0.w);
+                const __half2 h45 = __floats2half2_rn(v1.x * xs * ws1.x, v1.y * xs * ws1.y);
+                const __half2 h67 = __floats2half2_rn(v1.z * xs * ws1.z, v1.w * xs * ws1.w);
+                reinterpret_cast<uint4*>(outRow)[c8] = make_uint4(
+                    *reinterpret_cast<const uint32_t*>(&h01),
+                    *reinterpret_cast<const uint32_t*>(&h23),
+                    *reinterpret_cast<const uint32_t*>(&h45),
+                    *reinterpret_cast<const uint32_t*>(&h67));
+            } else if constexpr (std::is_same<OutT, bfloat16>::value) {
+                alignas(16) bfloat16 out8[8];
+                out8[0] = static_cast<bfloat16>(v0.x * xs * ws0.x);
+                out8[1] = static_cast<bfloat16>(v0.y * xs * ws0.y);
+                out8[2] = static_cast<bfloat16>(v0.z * xs * ws0.z);
+                out8[3] = static_cast<bfloat16>(v0.w * xs * ws0.w);
+                out8[4] = static_cast<bfloat16>(v1.x * xs * ws1.x);
+                out8[5] = static_cast<bfloat16>(v1.y * xs * ws1.y);
+                out8[6] = static_cast<bfloat16>(v1.z * xs * ws1.z);
+                out8[7] = static_cast<bfloat16>(v1.w * xs * ws1.w);
+                reinterpret_cast<uint4*>(outRow)[c8] = *reinterpret_cast<const uint4*>(out8);
+            } else {
+                auto* outF4 = reinterpret_cast<float4*>(outRow);
+                outF4[c4Idx] = make_float4(
+                    v0.x * xs * ws0.x, v0.y * xs * ws0.y, v0.z * xs * ws0.z, v0.w * xs * ws0.w);
+                outF4[c4Idx + 1] = make_float4(
+                    v1.x * xs * ws1.x, v1.y * xs * ws1.y, v1.z * xs * ws1.z, v1.w * xs * ws1.w);
+            }
+        }
+    }
+}
+
+// Coalesced outer-scale epilogue fallback for unaligned Tier-2 FP8 W8A8 prefill:
 // zOut[r, colStart + c] = OutT(fp32Strip[r, c] * xRowScale[r] * wColScale[colStart + c]).
 // Supports in-place execution when fp32Strip == zOut (OutT == float, colStart == 0, stripCols == outLd).
 template <typename OutT>
@@ -2513,57 +2577,6 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlApplyOuterScaleKernel(
     LongType colStart,
     LongType rows,
     LongType stripCols) {
-    // Zero-division row-persistent vec8 fast path for prefill: hoists xRowScale[r] once per row,
-    // eliminates per-vector integer division, and emits 128-bit uint4 STG.128 stores for FP16/BF16.
-    if (rows >= 64 && ((stripCols & 7) == 0) && ((colStart & 7) == 0) && ((outLd & 7) == 0) &&
-        ((reinterpret_cast<uintptr_t>(zOut) & 15u) == 0u)) {
-        const LongType vec8PerRow = stripCols >> 3;
-        const int tid = static_cast<int>(threadIdx.x);
-        const int bd = static_cast<int>(blockDim.x);
-        const float4* wsBase = reinterpret_cast<const float4*>(wColScale + colStart);
-        for (LongType r = static_cast<LongType>(blockIdx.x); r < rows; r += static_cast<LongType>(gridDim.x)) {
-            const float xs = __ldg(xRowScale + r);
-            const float4* inRow = reinterpret_cast<const float4*>(fp32Strip + r * stripCols);
-            OutT* outRow = zOut + r * outLd + colStart;
-            for (LongType c8 = tid; c8 < vec8PerRow; c8 += bd) {
-                const LongType c4Idx = c8 << 1;
-                const float4 v0 = inRow[c4Idx];
-                const float4 v1 = inRow[c4Idx + 1];
-                const float4 ws0 = __ldg(wsBase + c4Idx);
-                const float4 ws1 = __ldg(wsBase + c4Idx + 1);
-                if constexpr (std::is_same<OutT, float16>::value) {
-                    const __half2 h01 = __floats2half2_rn(v0.x * xs * ws0.x, v0.y * xs * ws0.y);
-                    const __half2 h23 = __floats2half2_rn(v0.z * xs * ws0.z, v0.w * xs * ws0.w);
-                    const __half2 h45 = __floats2half2_rn(v1.x * xs * ws1.x, v1.y * xs * ws1.y);
-                    const __half2 h67 = __floats2half2_rn(v1.z * xs * ws1.z, v1.w * xs * ws1.w);
-                    reinterpret_cast<uint4*>(outRow)[c8] = make_uint4(
-                        *reinterpret_cast<const uint32_t*>(&h01),
-                        *reinterpret_cast<const uint32_t*>(&h23),
-                        *reinterpret_cast<const uint32_t*>(&h45),
-                        *reinterpret_cast<const uint32_t*>(&h67));
-                } else if constexpr (std::is_same<OutT, bfloat16>::value) {
-                    alignas(16) bfloat16 out8[8];
-                    out8[0] = static_cast<bfloat16>(v0.x * xs * ws0.x);
-                    out8[1] = static_cast<bfloat16>(v0.y * xs * ws0.y);
-                    out8[2] = static_cast<bfloat16>(v0.z * xs * ws0.z);
-                    out8[3] = static_cast<bfloat16>(v0.w * xs * ws0.w);
-                    out8[4] = static_cast<bfloat16>(v1.x * xs * ws1.x);
-                    out8[5] = static_cast<bfloat16>(v1.y * xs * ws1.y);
-                    out8[6] = static_cast<bfloat16>(v1.z * xs * ws1.z);
-                    out8[7] = static_cast<bfloat16>(v1.w * xs * ws1.w);
-                    reinterpret_cast<uint4*>(outRow)[c8] = *reinterpret_cast<const uint4*>(out8);
-                } else {
-                    auto* outF4 = reinterpret_cast<float4*>(outRow);
-                    outF4[c4Idx] = make_float4(
-                        v0.x * xs * ws0.x, v0.y * xs * ws0.y, v0.z * xs * ws0.z, v0.w * xs * ws0.w);
-                    outF4[c4Idx + 1] = make_float4(
-                        v1.x * xs * ws1.x, v1.y * xs * ws1.y, v1.z * xs * ws1.z, v1.w * xs * ws1.w);
-                }
-            }
-        }
-        return;
-    }
-
     const LongType totalVec4 = (rows * stripCols) >> 2;
     const LongType vec4PerRow = stripCols >> 2;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
@@ -2604,6 +2617,47 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlApplyOuterScaleKernel(
                 v.x * xs * ws.x, v.y * xs * ws.y, v.z * xs * ws.z, v.w * xs * ws.w);
         }
     }
+}
+
+template <typename OutT>
+static void launchGgmlApplyOuterScale(
+    const float* fp32Strip,
+    const float* xRowScale,
+    const float* wColScale,
+    OutT* zOut,
+    LongType outLd,
+    LongType colStart,
+    LongType rows,
+    LongType stripCols,
+    unsigned int maxEpiBlocks,
+    cudaStream_t stream) {
+    constexpr unsigned int kEpiThreads = 256u;
+    if (rows > 0 && ((stripCols & 7) == 0) && ((colStart & 7) == 0) && ((outLd & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(zOut) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(fp32Strip) & 15u) == 0u)) {
+        const LongType vec8PerRow = stripCols >> 3;
+        unsigned int ctasPerRow = 1u;
+        unsigned int epiBlocks = maxEpiBlocks;
+        if (rows < static_cast<LongType>(maxEpiBlocks)) {
+            const unsigned int neededRowCtas = static_cast<unsigned int>(
+                (vec8PerRow + kEpiThreads - 1) / kEpiThreads);
+            const unsigned int targetRowCtas = static_cast<unsigned int>(
+                (static_cast<LongType>(maxEpiBlocks) + rows - 1) / rows);
+            ctasPerRow = neededRowCtas < targetRowCtas ? neededRowCtas : targetRowCtas;
+            if (ctasPerRow < 1u) ctasPerRow = 1u;
+            epiBlocks = static_cast<unsigned int>(rows) * ctasPerRow;
+        }
+        ggmlApplyOuterScaleRowVec8Kernel<OutT><<<epiBlocks, kEpiThreads, 0, stream>>>(
+            fp32Strip, xRowScale, wColScale, zOut, outLd, colStart, rows, stripCols, ctasPerRow);
+        return;
+    }
+    const LongType totalVec4 = (rows * stripCols) >> 2;
+    const LongType neededBlocks = (totalVec4 + kEpiThreads - 1) / kEpiThreads;
+    const unsigned int epiBlocks = neededBlocks < maxEpiBlocks
+        ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+        : maxEpiBlocks;
+    ggmlApplyOuterScaleKernel<OutT><<<epiBlocks, kEpiThreads, 0, stream>>>(
+        fp32Strip, xRowScale, wColScale, zOut, outLd, colStart, rows, stripCols);
 }
 
 template <typename ActT>
@@ -3924,7 +3978,6 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
     // Tier 2 (Universal sm_89+, incl. sm_121 DGX Spark GB10 / sm_120 RTX 5090):
     // standard FP8xFP8 -> FP32 cuBLASLt GEMM (fastAccum=1 preferred) + coalesced outer-scale epilogue.
     const unsigned int maxEpiBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 8u;
-    constexpr unsigned int kEpiThreads = 256u;
 
     // Fast path for FLOAT32 output (e.g. Gemma-4 ffn_gate / ple_gate): write directly to result
     // and scale in-place with zero strip buffer overhead.
@@ -3936,14 +3989,10 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
                 ltWsPtr, ltWsBytes)) {
             return false;
         }
-        const LongType totalVec4 = (static_cast<LongType>(M) * static_cast<LongType>(N)) >> 2;
-        const LongType neededBlocks = (totalVec4 + kEpiThreads - 1) / kEpiThreads;
-        const unsigned int epiBlocks = neededBlocks < maxEpiBlocks
-            ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-            : maxEpiBlocks;
-        ggmlApplyOuterScaleKernel<float><<<epiBlocks, kEpiThreads, 0, *stream>>>(
+        launchGgmlApplyOuterScale<float>(
             outFp32, xRowScalePtr, wRowScalePtr, outFp32,
-            static_cast<LongType>(N), 0, static_cast<LongType>(M), static_cast<LongType>(N));
+            static_cast<LongType>(N), 0, static_cast<LongType>(M), static_cast<LongType>(N),
+            maxEpiBlocks, *stream);
         return true;
     }
 
@@ -3973,19 +4022,16 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, c
             if (colStart == 0) return false;
             THROW_EXCEPTION("ggml_qmatmul FP8 Tier-2 cuBLASLt failed mid-strip");
         }
-        const LongType totalVec4 = (static_cast<LongType>(M) * stripCols) >> 2;
-        const LongType neededBlocks = (totalVec4 + kEpiThreads - 1) / kEpiThreads;
-        const unsigned int epiBlocks = neededBlocks < maxEpiBlocks
-            ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-            : maxEpiBlocks;
         if (outType == DataType::HALF) {
-            ggmlApplyOuterScaleKernel<float16><<<epiBlocks, kEpiThreads, 0, *stream>>>(
+            launchGgmlApplyOuterScale<float16>(
                 fp32StripPtr, xRowScalePtr, wRowScalePtr, static_cast<float16*>(result->specialBuffer()),
-                static_cast<LongType>(N), colStart, static_cast<LongType>(M), stripCols);
+                static_cast<LongType>(N), colStart, static_cast<LongType>(M), stripCols,
+                maxEpiBlocks, *stream);
         } else {
-            ggmlApplyOuterScaleKernel<bfloat16><<<epiBlocks, kEpiThreads, 0, *stream>>>(
+            launchGgmlApplyOuterScale<bfloat16>(
                 fp32StripPtr, xRowScalePtr, wRowScalePtr, static_cast<bfloat16*>(result->specialBuffer()),
-                static_cast<LongType>(N), colStart, static_cast<LongType>(M), stripCols);
+                static_cast<LongType>(N), colStart, static_cast<LongType>(M), stripCols,
+                maxEpiBlocks, *stream);
         }
     }
     return true;
