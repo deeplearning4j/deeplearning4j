@@ -929,7 +929,8 @@ static NDArray* tryArmModelOptPreAmax_(const NativeSlot* slots, int numSlots,
     return nullptr;
   }
   const std::string& op = slot.ident.opName;
-  if (op != "silu_and_mul" && op != "swish_mul" && op != "rms_norm" && op != "skip_rms_norm") {
+  if (op != "silu_and_mul" && op != "swish_mul" && op != "rms_norm" && op != "skip_rms_norm" &&
+      op != "rms_norm_gated") {
     return nullptr;
   }
   const int outSi = slot.wiring.outputSlotIndices[0];

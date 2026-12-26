@@ -1514,24 +1514,33 @@ static SD_DEVICE SD_INLINE float4 rmsLoadVec4AsFloat(const SrcT* base, LongType 
     }
 }
 
-template <typename T, typename G, typename OutT>
+template <typename T, typename G, typename OutT, bool kEmitAmax = false>
 static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
     const T* __restrict__ x, const G* __restrict__ gamma, const T* __restrict__ gate,
     OutT* __restrict__ out, LongType rows, LongType cols,
     LongType gateInnerRows, LongType gateOuterStride, bool gateDense,
-    float epsilon, int gateAct) {
+    float epsilon, int gateAct, uint32_t* __restrict__ amaxBitsOut = nullptr) {
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int warpInBlock = threadIdx.x >> 5;
     const unsigned int warpsPerBlock = blockDim.x >> 5;
     const LongType globalWarp = static_cast<LongType>(blockIdx.x) * warpsPerBlock + warpInBlock;
     const LongType totalWarps = static_cast<LongType>(gridDim.x) * warpsPerBlock;
     const LongType vecCols = cols >> 2;
+    uint32_t localMaxBits = 0u;
 
-    auto storeVec4 = [](OutT* outRow, LongType v, float r0, float r1, float r2, float r3) {
+    auto storeVec4 = [&](OutT* outRow, LongType v, float r0, float r1, float r2, float r3) {
         if constexpr (std::is_same<OutT, float>::value) {
             __stcs(reinterpret_cast<float4*>(outRow) + v, make_float4(r0, r1, r2, r3));
         } else if constexpr (sizeof(OutT) == 2) {
-            __stcs(reinterpret_cast<uint2*>(outRow) + v, rmsPack4FromFloat<OutT>(r0, r1, r2, r3));
+            const uint2 packed = rmsPack4FromFloat<OutT>(r0, r1, r2, r3);
+            if constexpr (kEmitAmax) {
+                // Keep output warm in L2 for the immediately following NVFP4 activation quantizer.
+                reinterpret_cast<uint2*>(outRow)[v] = packed;
+                localMaxBits = rmsFiniteAbsMaxPair16<OutT>(packed.x, localMaxBits);
+                localMaxBits = rmsFiniteAbsMaxPair16<OutT>(packed.y, localMaxBits);
+            } else {
+                __stcs(reinterpret_cast<uint2*>(outRow) + v, packed);
+            }
         } else {
             const LongType c = v << 2;
             outRow[c + 0] = static_cast<OutT>(r0);
@@ -1618,6 +1627,10 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
                 }
             }
         }
+        if constexpr (kEmitAmax && (std::is_same<OutT, bfloat16>::value || std::is_same<OutT, float16>::value)) {
+            __shared__ float amaxScratch[32];
+            rmsEmitBlockAmax16<OutT>(localMaxBits, amaxScratch, amaxBitsOut);
+        }
         return;
     }
 
@@ -1649,6 +1662,10 @@ static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
             const float r3 = (xv.w * invRms * gv.w) * rmsGatedAct<float>(zv.w, gateAct);
             storeVec4(outRow, v, r0, r1, r2, r3);
         }
+    }
+    if constexpr (kEmitAmax && (std::is_same<OutT, bfloat16>::value || std::is_same<OutT, float16>::value)) {
+        __shared__ float amaxScratch[32];
+        rmsEmitBlockAmax16<OutT>(localMaxBits, amaxScratch, amaxBitsOut);
     }
 }
 
@@ -1815,10 +1832,23 @@ static void launchRmsNormGated(LaunchContext* context, NDArray* input, NDArray* 
             const unsigned int threads = warpsPerBlock * 32u;
             const unsigned int neededBlocks = static_cast<unsigned int>((rows + warpsPerBlock - 1) / warpsPerBlock);
             const unsigned int blocks = std::min<unsigned int>(dims.x, std::max<unsigned int>(1u, neededBlocks));
-            rmsNormGatedWarpKernel<T, G, OutT><<<blocks, threads, 0, *stream>>>(
-                xPtr, gPtr, gatePtr, outPtr, rows, cols,
-                gateInnerRows, gateOuterStride, gateDenseEffective,
-                static_cast<float>(epsilon), gateAct);
+            uint32_t* preAmaxPtr = nullptr;
+#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+            if constexpr (std::is_same<OutT, bfloat16>::value || std::is_same<OutT, float16>::value) {
+                preAmaxPtr = modelOptClaimPrecomputedAmaxWriter(output, stream);
+            }
+#endif
+            if (preAmaxPtr != nullptr) {
+                rmsNormGatedWarpKernel<T, G, OutT, true><<<blocks, threads, 0, *stream>>>(
+                    xPtr, gPtr, gatePtr, outPtr, rows, cols,
+                    gateInnerRows, gateOuterStride, gateDenseEffective,
+                    static_cast<float>(epsilon), gateAct, preAmaxPtr);
+            } else {
+                rmsNormGatedWarpKernel<T, G, OutT, false><<<blocks, threads, 0, *stream>>>(
+                    xPtr, gPtr, gatePtr, outPtr, rows, cols,
+                    gateInnerRows, gateOuterStride, gateDenseEffective,
+                    static_cast<float>(epsilon), gateAct);
+            }
             if (!DebugHelper::streamIsBeingCaptured(stream)) {
                 DebugHelper::checkGlobalErrorCode("rmsNormGatedWarpKernel failed");
             }

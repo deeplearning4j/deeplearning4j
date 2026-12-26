@@ -2690,6 +2690,36 @@ static uint8_t* lookupCachedWScaleSwizzled(const WScaleSwizzleKey& key, cudaStre
   return static_cast<uint8_t*>(listIt->devPtr);
 }
 
+static size_t modelOptEffectiveFreeGpuMemBytes(int deviceId, size_t cudaFreeMem, size_t cudaTotalMem) {
+#if defined(__linux__)
+  int integrated = 0;
+  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, deviceId) == cudaSuccess && integrated != 0) {
+    // On Linux UMA/integrated GPUs (e.g. DGX Spark GB10), cudaMemGetInfo subtracts
+    // reclaimable OS page cache, risking latching wScale cache capBytes=0 under heavy page cache.
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (f != nullptr) {
+      char line[256];
+      unsigned long long availKb = 0;
+      while (std::fgets(line, sizeof(line), f) != nullptr) {
+        if (std::sscanf(line, "MemAvailable: %llu kB", &availKb) == 1) {
+          break;
+        }
+      }
+      std::fclose(f);
+      if (availKb > 0) {
+        size_t availBytes = static_cast<size_t>(availKb) * 1024ULL;
+        if (availBytes > cudaTotalMem) availBytes = cudaTotalMem;
+        if (availBytes > cudaFreeMem) return availBytes;
+      }
+    }
+  }
+#else
+  (void)deviceId;
+  (void)cudaTotalMem;
+#endif
+  return cudaFreeMem;
+}
+
 // Allocate persistent cache slot (non-capturing only); returns nullptr if over budget or low VRAM.
 static uint8_t* allocCachedWScaleSwizzledSlot(const WScaleSwizzleKey& key, size_t bytes,
                                               cudaStream_t stream, cudaEvent_t& outEvent) {
@@ -2698,7 +2728,12 @@ static uint8_t* allocCachedWScaleSwizzledSlot(const WScaleSwizzleKey& key, size_
   auto& dc = wScaleDeviceCaches()[key.deviceId];
   if (!dc.capInitialized) {
     size_t freeMem = 0, totalMem = 0;
-    if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess && freeMem >= (4ULL << 30)) {
+    if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess) {
+      freeMem = modelOptEffectiveFreeGpuMemBytes(key.deviceId, freeMem, totalMem);
+    } else {
+      freeMem = 0;
+    }
+    if (freeMem >= (4ULL << 30)) {
       const size_t quarterFree = freeMem / 4ULL;
       constexpr size_t kMaxCacheBytes = 4ULL << 30;  // 4 GiB cap (covers 27B-70B NVFP4 scales)
       dc.capBytes = quarterFree < kMaxCacheBytes ? quarterFree : kMaxCacheBytes;

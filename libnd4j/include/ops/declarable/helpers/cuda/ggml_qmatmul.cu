@@ -4355,6 +4355,37 @@ static uint8_t* lookupCachedGgmlFp8Weight(const GgmlFp8WeightKey& key, cudaStrea
     return static_cast<uint8_t*>(listIt->devPtr);
 }
 
+static size_t ggmlEffectiveFreeGpuMemBytes(int deviceId, size_t cudaFreeMem, size_t cudaTotalMem) {
+#if defined(__linux__)
+    int integrated = 0;
+    if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, deviceId) == cudaSuccess && integrated != 0) {
+        // On Linux UMA/integrated GPUs (e.g. DGX Spark GB10), cudaMemGetInfo subtracts
+        // reclaimable OS page cache (often 50-80 GiB after prior model loads), causing
+        // the MXFP8 weight cache gate to latch capBytes=0 even with >70 GiB MemAvailable.
+        FILE* f = std::fopen("/proc/meminfo", "r");
+        if (f != nullptr) {
+            char line[256];
+            unsigned long long availKb = 0;
+            while (std::fgets(line, sizeof(line), f) != nullptr) {
+                if (std::sscanf(line, "MemAvailable: %llu kB", &availKb) == 1) {
+                    break;
+                }
+            }
+            std::fclose(f);
+            if (availKb > 0) {
+                size_t availBytes = static_cast<size_t>(availKb) * 1024ULL;
+                if (availBytes > cudaTotalMem) availBytes = cudaTotalMem;
+                if (availBytes > cudaFreeMem) return availBytes;
+            }
+        }
+    }
+#else
+    (void)deviceId;
+    (void)cudaTotalMem;
+#endif
+    return cudaFreeMem;
+}
+
 static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t bytes,
                                              cudaStream_t stream, cudaEvent_t& outEvent) {
     outEvent = nullptr;
@@ -4363,6 +4394,7 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
     if (!dc.capInitialized) {
         size_t freeMem = 0, totalMem = 0;
         if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess) {
+            freeMem = ggmlEffectiveFreeGpuMemBytes(key.deviceId, freeMem, totalMem);
             constexpr size_t kMinTotalMem = 48ULL << 30;  // 48 GiB+ GPUs only (zero alloc on 16-24 GB cards)
             constexpr size_t kMinFreeMem  = 24ULL << 30;  // require >= 24 GiB free at init
             constexpr size_t kReserveHeadroom = 16ULL << 30;  // always leave >= 16 GiB free for OS + KV + graphs
