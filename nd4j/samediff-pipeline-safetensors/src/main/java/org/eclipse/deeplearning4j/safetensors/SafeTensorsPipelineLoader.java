@@ -157,11 +157,10 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
         if (modelDir == null || !modelDir.isDirectory()) {
             throw new IOException("Invalid SafeTensors model directory: " + modelDir);
         }
-        File configFile = new File(modelDir, "config.json");
-        if (!configFile.isFile()) {
-            throw new IOException("Missing config.json in SafeTensors directory: " + modelDir);
+        Map<String, Object> modelConfig = loadModelConfig(modelDir);
+        if (modelConfig == null || modelConfig.isEmpty()) {
+            throw new IOException("Missing config.json or params.json in SafeTensors directory: " + modelDir);
         }
-        Map<String, Object> modelConfig = parseConfigJson(configFile);
         SafeTensorsArchitecture arch = SafeTensorsArchitectureRegistry.detect(modelConfig);
         if (arch == null || !arch.hasVisionEncoder(modelConfig)) {
             throw new IOException("No multimodal vision SafeTensors architecture detected in " + modelDir
@@ -184,12 +183,7 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
         if (modelDir == null || !modelDir.isDirectory()) {
             return null;
         }
-        File configFile = new File(modelDir, "config.json");
-        if (!configFile.isFile()) {
-            return null;
-        }
-
-        Map<String, Object> modelConfig = parseConfigJson(configFile);
+        Map<String, Object> modelConfig = loadModelConfig(modelDir);
         if (modelConfig == null || modelConfig.isEmpty()) {
             return null;
         }
@@ -262,6 +256,34 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
         }
     }
 
+    /**
+     * Load SafeTensors model config from {@code params.json} (Mistral native format) and/or
+     * {@code config.json} (HuggingFace format). When both exist (e.g., NemoChonk NVFP4-Spark with a
+     * minimal {@code config.json} architecture shim alongside {@code params.json}), {@code config.json}
+     * keys are merged on top of {@code params.json}.
+     */
+    private static Map<String, Object> loadModelConfig(File modelDir) throws IOException {
+        File paramsFile = new File(modelDir, "params.json");
+        File configFile = new File(modelDir, "config.json");
+        if (!paramsFile.isFile() && !configFile.isFile()) {
+            return null;
+        }
+        Map<String, Object> merged = new LinkedHashMap<>();
+        if (paramsFile.isFile()) {
+            Map<String, Object> params = parseConfigJson(paramsFile);
+            if (params != null) {
+                merged.putAll(params);
+            }
+        }
+        if (configFile.isFile()) {
+            Map<String, Object> cfg = parseConfigJson(configFile);
+            if (cfg != null) {
+                merged.putAll(cfg);
+            }
+        }
+        return merged;
+    }
+
     private static Map<String, Object> parseConfigJson(File configFile) throws IOException {
         try (Reader reader = new InputStreamReader(new FileInputStream(configFile), StandardCharsets.UTF_8)) {
             return GSON.fromJson(reader, CONFIG_MAP_TYPE);
@@ -273,6 +295,12 @@ public class SafeTensorsPipelineLoader implements PipelineLoader {
     static List<File> resolveShardFiles(File modelDir, List<File> manifestFiles, File inputFile) throws IOException {
         if (modelDir != null && modelDir.isDirectory()) {
             File indexFile = new File(modelDir, "model.safetensors.index.json");
+            if (!indexFile.isFile()) {
+                File consolidatedIndex = new File(modelDir, "consolidated.safetensors.index.json");
+                if (consolidatedIndex.isFile()) {
+                    indexFile = consolidatedIndex;
+                }
+            }
             if (inputFile != null && inputFile.isFile() && inputFile.getName().endsWith(".index.json")) {
                 indexFile = inputFile;
             }

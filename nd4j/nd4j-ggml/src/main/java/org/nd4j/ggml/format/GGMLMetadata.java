@@ -466,17 +466,20 @@ public class GGMLMetadata {
         // Qwen3.5 / Qwen3VL / Qwen4 use interleaved IMROPE (1D text rotates adjacent pairs = type 1).
         // Qwen / Qwen2 / Qwen3 / Qwen3Next use split-half NEOX (type 0).
         if (arch.contains("qwen35") || arch.contains("qwen3.5") || arch.contains("qwen3vl")
-                || arch.contains("qwen4")) {
+                || arch.contains("qwen4") || arch.contains("sensenova_loop") || arch.contains("sensenova-loop")
+                || arch.contains("glm-loop") || arch.contains("glm_loop")
+                || arch.contains("glm-dsa") || arch.contains("glm_dsa") || arch.contains("glm_moe_dsa")) {
             return 1;
         }
         if (arch.contains("qwen") || arch.contains("gemma") || arch.contains("granite")
-                || arch.contains("llama4") || arch.contains("lfm2") || arch.contains("phi3")
+                || arch.contains("llama4") || arch.contains("lfm2") || arch.contains("lfm3")
+                || arch.contains("hrm_text") || arch.contains("hrm-text") || arch.contains("phi3")
                 || arch.contains("exaone")) {
             return 0;
         }
-        // LLaMA 1-3 (GGUF converter permutes Q/K weights to NORM), Mistral, Mixtral, Phi-2,
-        // DeepSeek, Yi, InternLM, and Muse Glimmer use adjacent pairing (type 1, ggml NORM).
-        if (arch.contains("llama") || arch.contains("mistral") || arch.contains("mixtral")
+        // LLaMA 1-3 (GGUF converter permutes Q/K weights to NORM), Ouro GGUF (undo_permute=True),
+        // Mistral, Mixtral, Phi-2, DeepSeek, Yi, InternLM, and Muse Glimmer use adjacent pairing (type 1, ggml NORM).
+        if (arch.contains("llama") || arch.contains("ouro") || arch.contains("mistral") || arch.contains("mixtral")
                 || arch.contains("phi") || arch.contains("deepseek") || arch.contains("yi")
                 || arch.contains("internlm") || arch.contains("muse-glimmer")
                 || arch.contains("muse_glimmer") || arch.contains("museglimmer")) {
@@ -571,7 +574,6 @@ public class GGMLMetadata {
         if (h.contains("gemma3n") || h.contains("gemma-3n") || h.contains("gemma_3n")
                 || h.contains("mistral3") || h.contains("mistral-3") || h.contains("mistral_3")
                 || h.contains("olmoe") || h.contains("phimoe")
-                || h.contains("glm-dsa") || h.contains("glm_dsa")
                 || h.contains("qwen2moe") || h.contains("qwen3moe")
                 || h.contains("qwen2-moe") || h.contains("qwen3-moe")
                 || h.contains("qwen2_moe") || h.contains("qwen3_moe")
@@ -629,6 +631,9 @@ public class GGMLMetadata {
             candidate = "llama";
         } else if (h.contains("mixtral")) {
             candidate = "mixtral";
+        } else if (h.contains("nemochonk") || h.contains("nemo-chonk") || h.contains("nemo_chonk")
+                || h.contains("mistral-5") || h.contains("mistral5") || h.contains("mistral_5")) {
+            candidate = "nemochonk";
         } else if (h.contains("mistral") || h.contains("codestral") || h.contains("ministral")) {
             candidate = "mistral";
         } else if (h.contains("phi-4") || h.contains("phi4") || h.contains("phi_4")) {
@@ -645,8 +650,25 @@ public class GGMLMetadata {
             candidate = "olmo";
         } else if (h.contains("nemotron")) {
             candidate = "nemotron";
+        } else if (h.contains("lfm3") || h.contains("lfm-3") || h.contains("lfm_3")) {
+            candidate = "lfm3";
         } else if (h.contains("lfm2") || h.contains("lfm-2") || h.contains("lfm_2")) {
             candidate = expertCount > 0 ? "lfm2moe" : "lfm2";
+        } else if (h.contains("inkling-2-mini") || h.contains("inkling2_loop") || h.contains("inkling2-loop")) {
+            candidate = "inkling2_loop";
+        } else if (h.contains("inkling-2") || h.contains("inkling2")) {
+            candidate = "inkling2";
+        } else if (h.contains("sensenova-loop") || h.contains("sensenova_loop")) {
+            candidate = "sensenova_loop";
+        } else if (h.contains("glm-5.4") || h.contains("glm_loop") || h.contains("glm-loop")) {
+            candidate = "glm-loop";
+        } else if (h.contains("glm-dsa") || h.contains("glm_dsa") || h.contains("glm_moe_dsa")
+                || h.contains("glm-5.1") || h.contains("glm-5.2")) {
+            candidate = "glm-dsa";
+        } else if (containsToken(h, "ouro")) {
+            candidate = "ouro";
+        } else if (h.contains("hrm-text") || h.contains("hrm_text")) {
+            candidate = "hrm_text";
         } else if (h.contains("internlm")) {
             candidate = "internlm2";
         } else if (h.contains("deepseek-v3") || h.contains("deepseek_v3") || h.contains("deepseekv3")

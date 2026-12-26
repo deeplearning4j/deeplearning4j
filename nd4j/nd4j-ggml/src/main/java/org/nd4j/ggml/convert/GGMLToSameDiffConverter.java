@@ -1114,7 +1114,11 @@ public class GGMLToSameDiffConverter {
         String name = info.getName();
         if (info.getDataType() == GGMLDataType.GGML_TYPE_F32 && name != null
                 && (name.endsWith("norm.weight") || name.endsWith("rope_freqs.weight")
-                    || name.endsWith("layer_output_scale.weight"))) {
+                    || name.endsWith("layer_output_scale.weight")
+                    || name.contains("mhc_attn.") || name.contains("mhc_ffn.")
+                    || name.startsWith("loop_gate_")
+                    || name.endsWith("res_query.weight") || name.endsWith("loop_msg_query.weight")
+                    || name.endsWith("attn_rel_bias.weight"))) {
             return DataType.FLOAT;
         }
         if (compactTokenEmbedding && "token_embd.weight".equals(info.getName())) {

@@ -30,11 +30,15 @@ import org.nd4j.ggml.GGMLImportException;
 import org.nd4j.ggml.architecture.ArchitectureRegistry;
 import org.nd4j.ggml.architecture.DeepSeek2Architecture;
 import org.nd4j.ggml.architecture.GLMArchitecture;
+import org.nd4j.ggml.architecture.GlmLoopArchitecture;
 import org.nd4j.ggml.architecture.GemmaArchitecture;
 import org.nd4j.ggml.architecture.GenericArchitecture;
 import org.nd4j.ggml.architecture.GptOssArchitecture;
 import org.nd4j.ggml.architecture.GraniteArchitecture;
+import org.nd4j.ggml.architecture.HrmTextArchitecture;
+import org.nd4j.ggml.architecture.Inkling2Architecture;
 import org.nd4j.ggml.architecture.LFM2Architecture;
+import org.nd4j.ggml.architecture.LFM3Architecture;
 import org.nd4j.ggml.architecture.LLaMAArchitecture;
 import org.nd4j.ggml.architecture.Llama4Architecture;
 import org.nd4j.ggml.architecture.MiniCPMVArchitecture;
@@ -42,14 +46,17 @@ import org.nd4j.ggml.architecture.MistralArchitecture;
 import org.nd4j.ggml.architecture.ModelArchitecture;
 import org.nd4j.ggml.architecture.MuseGlimmerArchitecture;
 import org.nd4j.ggml.architecture.MuseGlimmerVisionArchitecture;
+import org.nd4j.ggml.architecture.NemoChonkArchitecture;
 import org.nd4j.ggml.architecture.NemotronArchitecture;
 import org.nd4j.ggml.architecture.OLMoArchitecture;
 import org.nd4j.ggml.architecture.OpenELMArchitecture;
+import org.nd4j.ggml.architecture.OuroArchitecture;
 import org.nd4j.ggml.architecture.PhiArchitecture;
 import org.nd4j.ggml.architecture.Qwen35MoeArchitecture;
 import org.nd4j.ggml.architecture.Qwen3NextArchitecture;
 import org.nd4j.ggml.architecture.Qwen3VLArchitecture;
 import org.nd4j.ggml.architecture.Qwen4Architecture;
+import org.nd4j.ggml.architecture.SenseNovaLoopArchitecture;
 import org.nd4j.ggml.architecture.SmolVLM2Architecture;
 import org.nd4j.ggml.architecture.UnsupportedArchitectureException;
 import org.nd4j.ggml.architecture.WhisperArchitecture;
@@ -100,7 +107,7 @@ class ArchitectureResolutionTest {
             "qwen2moe", "qwen3moe", "qwen2vl", "qwen3vlmoe",
             "olmoe", "phimoe",
             "granitemoe", "granitemoeshared", "granitehybrid", "graniteswitch", "granite_swa",
-            "mistral3", "glm-dsa", "gemma3n",
+            "mistral3", "gemma3n",
             "qwen-custom", "llama-custom");
 
     /** Every registered name with the handler class that must resolve it. */
@@ -127,6 +134,12 @@ class ArchitectureResolutionTest {
         add(table, GemmaArchitecture.class, "gemma", "gemma2", "gemma3", "gemma4");
         add(table, NemotronArchitecture.class, "nemotron", "nemotron_h", "nemotron_h_moe");
         add(table, LFM2Architecture.class, "lfm2", "lfm2moe");
+        add(table, LFM3Architecture.class, "lfm3");
+        add(table, OuroArchitecture.class, "ouro");
+        add(table, HrmTextArchitecture.class, "hrm_text", "hrm-text", "hrm");
+        add(table, SenseNovaLoopArchitecture.class, "sensenova_loop", "sensenova-loop");
+        add(table, Inkling2Architecture.class, "inkling2", "inkling2_loop", "inkling2-loop");
+        add(table, GlmLoopArchitecture.class, "glm-loop", "glm_loop", "glm-dsa", "glm_dsa", "glm_moe_dsa");
         add(table, OLMoArchitecture.class, "olmo", "olmo2");
         add(table, PhiArchitecture.class, "phi", "phi2", "phi3", "phi3.5", "phi4");
         add(table, OpenELMArchitecture.class, "openelm");
@@ -138,6 +151,8 @@ class ArchitectureResolutionTest {
         add(table, SmolVLM2Architecture.class, "smolvlm", "smolvlm2", "smolvlm2-video", "idefics3");
         add(table, MiniCPMVArchitecture.class,
                 "minicpmv", "minicpm-v", "minicpm_v", "minicpm_v_4_5", "minicpmv45");
+        add(table, NemoChonkArchitecture.class,
+                "nemochonk", "nemo_chonk", "nemo-chonk", "mistral5", "mistral_5", "mistral-5");
         add(table, GenericArchitecture.class, "generic", "unknown");
         return table;
     }
@@ -238,7 +253,6 @@ class ArchitectureResolutionTest {
         assertTrue(hybrid.contains("Mamba-2"), hybrid);
         assertTrue(refusalPiecesOf("GRANITE_SWA").contains("sliding-window"), "granite_swa case");
         assertTrue(refusalPiecesOf("mistral3").contains("temperature_scale"), "mistral3");
-        assertTrue(refusalPiecesOf("glm-dsa").contains("attention.indexer"), "glm-dsa");
         assertTrue(refusalPiecesOf("gemma3n").contains("AltUp"), "gemma3n");
     }
 

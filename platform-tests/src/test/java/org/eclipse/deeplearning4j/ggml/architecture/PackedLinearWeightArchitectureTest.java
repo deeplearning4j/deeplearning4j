@@ -30,13 +30,20 @@ import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
+import org.nd4j.ggml.architecture.GlmLoopArchitecture;
 import org.nd4j.ggml.architecture.GraniteArchitecture;
+import org.nd4j.ggml.architecture.HrmTextArchitecture;
+import org.nd4j.ggml.architecture.Inkling2Architecture;
+import org.nd4j.ggml.architecture.LFM3Architecture;
 import org.nd4j.ggml.architecture.MiniCPMVArchitecture;
 import org.nd4j.ggml.architecture.ModelArchitecture;
 import org.nd4j.ggml.architecture.MuseGlimmerArchitecture;
 import org.nd4j.ggml.architecture.MuseGlimmerVisionArchitecture;
+import org.nd4j.ggml.architecture.NemoChonkArchitecture;
 import org.nd4j.ggml.architecture.NemotronArchitecture;
+import org.nd4j.ggml.architecture.OuroArchitecture;
 import org.nd4j.ggml.architecture.Qwen3VLArchitecture;
+import org.nd4j.ggml.architecture.SenseNovaLoopArchitecture;
 import org.nd4j.ggml.architecture.SmolVLM2Architecture;
 import org.nd4j.ggml.architecture.WhisperArchitecture;
 import org.nd4j.ggml.convert.ConversionOptions;
@@ -418,6 +425,637 @@ public class PackedLinearWeightArchitectureTest {
                 "ffn_up_0_fp32", "ffn_down_0_fp32",
                 "q_proj_1_fp32", "ffn_down_1_fp32",
                 "mm_0_fp32", "mm_1_fp32", "mm_2_fp32");
+    }
+
+    @Test
+    @DisplayName("LFM-3: short-conv, full_attention, sliding_attention, head gate, FFN and LM head run Q4_K packed weights")
+    void lfm3() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvHeads = 2;
+        int headDim = 64;
+        int vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        w.put("rope_freqs.weight", Nd4j.ones(DataType.FLOAT, headDim / 2));
+        addLinear(w, "output", vocab, hidden, false);
+
+        for (int l = 0; l < 3; l++) {
+            String p = "blk." + l;
+            addNorm(w, p + ".attn_norm", hidden);
+            addNorm(w, p + ".post_attention_norm", hidden);
+            addNorm(w, p + ".ffn_norm", hidden);
+            addNorm(w, p + ".post_ffw_norm", hidden);
+            addSwiGLU(w, p, hidden, intermediate);
+            if (l == 0) {
+                addLinear(w, p + ".shortconv.in_proj", 3 * hidden, hidden, false);
+                addLinear(w, p + ".shortconv.out_proj", hidden, hidden, false);
+                w.put(p + ".shortconv.conv.weight", rand(hidden, 7));
+            } else {
+                addLinear(w, p + ".attn_q", heads * headDim, hidden, false);
+                addLinear(w, p + ".attn_k", kvHeads * headDim, hidden, false);
+                addLinear(w, p + ".attn_v", kvHeads * headDim, hidden, false);
+                addLinear(w, p + ".attn_output", hidden, heads * headDim, false);
+                addLinear(w, p + ".attn_gate", heads, hidden, false);
+                w.put(p + ".attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                w.put(p + ".attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+            }
+        }
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put(LFM3Architecture.RAW_KEY_SLIDING_WINDOW, 4);
+        raw.put(LFM3Architecture.RAW_KEY_SLIDING_WINDOW_PATTERN, new boolean[]{false, false, true});
+        raw.put(LFM3Architecture.RAW_KEY_ROPE_FREQ_BASE_SWA, 10_000.0);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("lfm3")
+                .numLayers(3)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .kvHeadsPerLayer(Arrays.asList(0, kvHeads, kvHeads))
+                .layerTypes(Arrays.asList("conv", "full_attention", "sliding_attention"))
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .ropeFreqBase(1_000_000.0f)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertTrue(weights.packedNames.size() >= 20, "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new LFM3Architecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "conv_in_proj_0", "conv_out_proj_0", "q_1", "attn_gate_proj_1", "attn_proj_1",
+                "q_2", "attn_gate_proj_2", "gate_0", "down_2", "lm_logits", "lm_logits_last");
+    }
+
+    @Test
+    @DisplayName("Ouro: looped shared-weight Q/K/V/O/FFN and LM head run Q4_K packed weights")
+    void ouro() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvHeads = 2;
+        int headDim = 64;
+        int vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        addLinear(w, "output", vocab, hidden, false);
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l;
+            addNorm(w, p + ".attn_norm", hidden);
+            addNorm(w, p + ".post_attention_norm", hidden);
+            addNorm(w, p + ".ffn_norm", hidden);
+            addNorm(w, p + ".post_ffw_norm", hidden);
+            addLinear(w, p + ".attn_q", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_k", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_v", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_output", hidden, heads * headDim, false);
+            addSwiGLU(w, p, hidden, intermediate);
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put(OuroArchitecture.RAW_KEY_NUM_LOOPS, 2);
+        raw.put(OuroArchitecture.RAW_KEY_ROPE_TYPE, 0);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("ouro")
+                .numLayers(2)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-6f)
+                .ropeFreqBase(1_000_000.0f)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertEquals(15, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new OuroArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "q_0", "attn_proj_0", "down_0", "q_2", "attn_proj_3", "down_3", "lm_logits", "lm_logits_last");
+    }
+
+    @Test
+    @DisplayName("HRM-Text: alternating low/high stacks with attn_gate run Q4_K packed weights")
+    void hrmText() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvHeads = 2;
+        int headDim = 64;
+        int vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("hrm.z_l_init", Nd4j.zeros(DataType.FLOAT, hidden));
+        addLinear(w, "output", vocab, hidden, false);
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l;
+            addLinear(w, p + ".attn_q", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_k", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_v", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_gate", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_output", hidden, heads * headDim, false);
+            addSwiGLU(w, p, hidden, intermediate);
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put(HrmTextArchitecture.RAW_KEY_LAYERS_PER_STACK, 1);
+        raw.put(HrmTextArchitecture.RAW_KEY_H_CYCLES, 1);
+        raw.put(HrmTextArchitecture.RAW_KEY_L_CYCLES, 2);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("hrm_text")
+                .numLayers(3)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .ropeFreqBase(10_000.0f)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertEquals(17, weights.packedNames.size(), "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new HrmTextArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "q_0", "attn_gate_proj_0", "attn_proj_1", "down_2", "lm_logits", "lm_logits_last");
+    }
+
+    @Test
+    @DisplayName("Inkling-2-Loop: Block AttnRes, loop controllers, rel/sink/gate projections and LM head run Q4_K packed weights")
+    void inkling2Loop() {
+        int hidden = 256;
+        int heads = 4;
+        int kvHeads = 2;
+        int headDim = 64;
+        int dRel = 16;
+        int extent = 8;
+        int nConv = 4;
+        int nExperts = 2;
+        int ffnExp = 256;
+        int gateRank = 32;
+        int vocabPadded = 64;
+        int vocabUnpadded = 60;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocabPadded, hidden));
+        w.put("token_embd_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        w.put("output_res_query.weight", rand(1, hidden));
+        addLinear(w, "output", vocabPadded, hidden, false);
+
+        boolean[] isSwa = new boolean[]{true, false, true};
+        for (int l = 0; l < 3; l++) {
+            String p = "blk." + l;
+            addLinear(w, p + ".attn_q", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_k", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_v", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_output", hidden, heads * headDim, false);
+            addLinear(w, p + ".attn_gate", heads * headDim, hidden, false);
+            w.put(p + ".attn_q_clip.weight", Nd4j.ones(DataType.FLOAT, heads, headDim));
+            addLinear(w, p + ".attn_sink_proj", heads, hidden, false);
+            addLinear(w, p + ".attn_rel", heads * dRel, hidden, false);
+            w.put(p + ".attn_rel_bias.weight", rand(extent, dRel));
+            w.put(p + ".attn_rel_clip.weight", Nd4j.ones(DataType.FLOAT, heads, dRel));
+            w.put(p + ".attn_k_conv.weight", rand(kvHeads * headDim, nConv));
+            w.put(p + ".attn_v_conv.weight", rand(kvHeads * headDim, nConv));
+            w.put(p + ".attn_post_conv.weight", rand(hidden, nConv));
+            w.put(p + ".ffn_post_conv.weight", rand(hidden, nConv));
+            if (isSwa[l]) {
+                addNorm(w, p + ".attn_norm", hidden);
+            } else {
+                addNorm(w, p + ".attn_q_inp_norm", hidden);
+                addNorm(w, p + ".attn_k_inp_norm", hidden);
+                addNorm(w, p + ".attn_v_inp_norm", hidden);
+                addLinear(w, p + ".attn_k_conv_proj", kvHeads * nConv, hidden, false);
+                addLinear(w, p + ".attn_v_conv_proj", kvHeads * nConv, hidden, false);
+            }
+            if (l > 0) {
+                w.put(p + ".attn_res_query.weight", rand(isSwa[l] ? 1 : 3, hidden));
+            }
+            w.put(p + ".ffn_res_query.weight", rand(1, hidden));
+            addNorm(w, p + ".ffn_norm", hidden);
+            addLinear(w, p + ".ffn_gate_inp", nExperts, hidden, false);
+            w.put(p + ".ffn_gate_up_exps.weight", rand(nExperts, 2 * ffnExp, hidden));
+            w.put(p + ".ffn_down_exps.weight", rand(nExperts, hidden, ffnExp));
+            if (l == 1) {
+                w.put(p + ".loop_msg_query.weight", rand(4, hidden));
+                for (String ctrl : new String[]{"q", "k", "v", "ffn"}) {
+                    addLinear(w, p + ".loop_" + ctrl + "_ctrl_down", gateRank, 2 * hidden, false);
+                    addLinear(w, p + ".loop_" + ctrl + "_ctrl_gain", hidden, gateRank, false);
+                    addLinear(w, p + ".loop_" + ctrl + "_ctrl_forget", hidden, gateRank, false);
+                }
+            }
+        }
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("inkling2_loop.attention.relative_length", dRel);
+        raw.put("inkling2_loop.attention.relative_extent", extent);
+        raw.put("inkling2_loop.attention.sliding_window", extent);
+        raw.put("inkling2_loop.attention.sliding_window_pattern", isSwa);
+        raw.put("inkling2_loop.attn_res.block_size", 1);
+        raw.put("inkling2_loop.shortconv.l_cache", nConv);
+        raw.put("inkling2_loop.vocab_size", vocabPadded);
+        raw.put("inkling2_loop.vocab_size_unpadded", vocabUnpadded);
+        raw.put("inkling2_loop.loop.start", 1);
+        raw.put("inkling2_loop.loop.end", 2);
+        raw.put("inkling2_loop.loop.count", 2);
+        raw.put("inkling2_loop.loop.gate_rank", gateRank);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("inkling2_loop")
+                .numLayers(3)
+                .hiddenSize(hidden)
+                .intermediateSize(ffnExp)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocabPadded)
+                .contextLength(64)
+                .layerNormEpsilon(1e-6f)
+                .expertCount(nExperts)
+                .expertUsedCount(1)
+                .expertFeedForwardLength(ffnExp)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertTrue(weights.packedNames.size() >= 25, "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new Inkling2Architecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "q_0", "attn_gate_proj_0", "q_3", "ctrl_q_3_down", "logits_raw", "logits_last_raw");
+    }
+
+    @Test
+    @DisplayName("GLM-Loop: MLA, Lightning Indexer, loop boundary gates and FFN run Q4_K packed weights")
+    void glmLoop() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvLora = 64;
+        int qLora = 256;
+        int qkNope = 32;
+        int qkRope = 32;
+        int vDim = 32;
+        int idxHeads = 2;
+        int idxDim = 64;
+        int vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        addLinear(w, "output", vocab, hidden, false);
+        addLinear(w, "loop_gate_0", 1, hidden, true);
+        addLinear(w, "loop_gate_1", 1, hidden, true);
+
+        for (int l = 0; l < 3; l++) {
+            String p = "blk." + l;
+            addNorm(w, p + ".attn_norm", hidden);
+            addNorm(w, p + ".attn_q_a_norm", qLora);
+            addNorm(w, p + ".attn_kv_a_norm", kvLora);
+            addLinear(w, p + ".attn_q_a", qLora, hidden, false);
+            addLinear(w, p + ".attn_q_b", heads * (qkNope + qkRope), qLora, false);
+            addLinear(w, p + ".attn_kv_a_mqa", kvLora + qkRope, hidden, false);
+            w.put(p + ".attn_k_b.weight", rand(heads, qkNope, kvLora));
+            w.put(p + ".attn_v_b.weight", rand(heads, kvLora, vDim));
+            addLinear(w, p + ".attn_output", hidden, heads * vDim, false);
+            addNorm(w, p + ".ffn_norm", hidden);
+            addSwiGLU(w, p, hidden, intermediate);
+            if (l != 2) {
+                addLinear(w, p + ".indexer.wq_b", idxHeads * idxDim, qLora, false);
+                addLinear(w, p + ".indexer.wk", idxDim, hidden, false);
+                addLayerNorm(w, p + ".indexer.k_norm", idxDim);
+                addLinear(w, p + ".indexer.proj", idxHeads, hidden, false);
+            }
+        }
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("glm-loop.loop.start", 1);
+        raw.put("glm-loop.loop.end", 2);
+        raw.put("glm-loop.loop.count", 2);
+        raw.put("glm-loop.attention.sliding_window", 4);
+        raw.put("glm-loop.attention.kv_lora_rank", kvLora);
+        raw.put("glm-loop.attention.q_lora_rank", qLora);
+        raw.put("glm-loop.attention.key_length_mla", qkNope + qkRope);
+        raw.put("glm-loop.attention.value_length_mla", vDim);
+        raw.put("glm-loop.attention.indexer.head_count", idxHeads);
+        raw.put("glm-loop.attention.indexer.key_length", idxDim);
+        raw.put("glm-loop.attention.indexer.top_k", 4);
+        raw.put("glm-loop.attention.indexer.types", Arrays.asList("full", "full", "shared"));
+        raw.put("glm-loop.leading_dense_block_count", 3);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("glm-loop")
+                .numLayers(3)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(1)
+                .attentionKeyLength(qkNope + qkRope)
+                .attentionValueLength(vDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .ropeFreqBase(8_000_000.0f)
+                .ropeDimensionCount(qkRope)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertTrue(weights.packedNames.size() >= 25, "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new GlmLoopArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "qr_proj_0", "q_b_0", "kv_a_0", "idx_q_proj_0", "loop_gate_mm_0", "loop_gate_mm_1",
+                "qr_proj_2", "lm_logits", "lm_logits_last");
+    }
+
+    @Test
+    @DisplayName("GLM-DSA: non-looped GLM-5 MLA + Lightning Indexer DSA + FFN run Q4_K packed weights")
+    void glmDsa() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvLora = 64;
+        int qLora = 256;
+        int qkNope = 32;
+        int qkRope = 32;
+        int vDim = 32;
+        int idxHeads = 2;
+        int idxDim = 64;
+        int vocab = 64;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        addLinear(w, "output", vocab, hidden, false);
+
+        for (int l = 0; l < 3; l++) {
+            String p = "blk." + l;
+            addNorm(w, p + ".attn_norm", hidden);
+            addNorm(w, p + ".attn_q_a_norm", qLora);
+            addNorm(w, p + ".attn_kv_a_norm", kvLora);
+            addLinear(w, p + ".attn_q_a", qLora, hidden, false);
+            addLinear(w, p + ".attn_q_b", heads * (qkNope + qkRope), qLora, false);
+            addLinear(w, p + ".attn_kv_a_mqa", kvLora + qkRope, hidden, false);
+            w.put(p + ".attn_k_b.weight", rand(heads, qkNope, kvLora));
+            w.put(p + ".attn_v_b.weight", rand(heads, kvLora, vDim));
+            addLinear(w, p + ".attn_output", hidden, heads * vDim, false);
+            addNorm(w, p + ".ffn_norm", hidden);
+            addSwiGLU(w, p, hidden, intermediate);
+            if (l != 2) {
+                addLinear(w, p + ".indexer.wq_b", idxHeads * idxDim, qLora, false);
+                addLinear(w, p + ".indexer.wk", idxDim, hidden, false);
+                addLayerNorm(w, p + ".indexer.k_norm", idxDim);
+                addLinear(w, p + ".indexer.proj", idxHeads, hidden, false);
+            }
+        }
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("glm-dsa.attention.kv_lora_rank", kvLora);
+        raw.put("glm-dsa.attention.q_lora_rank", qLora);
+        raw.put("glm-dsa.attention.key_length_mla", qkNope + qkRope);
+        raw.put("glm-dsa.attention.value_length_mla", vDim);
+        raw.put("glm-dsa.attention.indexer.head_count", idxHeads);
+        raw.put("glm-dsa.attention.indexer.key_length", idxDim);
+        raw.put("glm-dsa.attention.indexer.top_k", 2);
+        raw.put("glm-dsa.leading_dense_block_count", 3);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("glm-dsa")
+                .numLayers(3)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(1)
+                .attentionKeyLength(qkNope + qkRope)
+                .attentionValueLength(vDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .ropeFreqBase(1_000_000.0f)
+                .ropeDimensionCount(qkRope)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertTrue(weights.packedNames.size() >= 25, "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new GlmLoopArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "qr_proj_0", "q_b_0", "kv_a_0", "idx_q_proj_0",
+                "qr_proj_2", "lm_logits", "lm_logits_last");
+    }
+
+    @Test
+    @DisplayName("SenseNova-Loop: looped Qwen3.5 full-attention + mHC FP32 routers run Q4_K packed weights")
+    void senseNovaLoop() {
+        int hidden = 256;
+        int intermediate = 512;
+        int heads = 4;
+        int kvHeads = 2;
+        int headDim = 64;
+        int vocab = 64;
+        int streams = 2;
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        addLinear(w, "output", vocab, hidden, false);
+        for (int l = 0; l < 2; l++) {
+            String p = "blk." + l;
+            addNorm(w, p + ".attn_norm", hidden);
+            addNorm(w, p + ".ffn_norm", hidden);
+            addLinear(w, p + ".attn_q", heads * headDim, hidden, false);
+            addLinear(w, p + ".attn_k", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_v", kvHeads * headDim, hidden, false);
+            addLinear(w, p + ".attn_output", hidden, heads * headDim, false);
+            addSwiGLU(w, p, hidden, intermediate);
+            if (l == 1) {
+                int outDim = 2 * streams + streams * streams;
+                w.put(p + ".mhc_attn.weight", rand(outDim, streams * hidden));
+                w.put(p + ".mhc_attn.bias", Nd4j.zeros(DataType.FLOAT, outDim));
+                w.put(p + ".mhc_ffn.weight", rand(outDim, streams * hidden));
+                w.put(p + ".mhc_ffn.bias", Nd4j.zeros(DataType.FLOAT, outDim));
+            }
+        }
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_LOOP_START, 1);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_LOOP_END, 2);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_LOOP_COUNT, 2);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_MHC_ENABLED, true);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_MHC_START, 1);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_MHC_END, 2);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_MHC_STREAMS, streams);
+        raw.put(SenseNovaLoopArchitecture.RAW_KEY_MHC_ITERATIONS, 4);
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("sensenova_loop")
+                .numLayers(2)
+                .hiddenSize(hidden)
+                .intermediateSize(intermediate)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-6f)
+                .ropeFreqBase(10_000_000.0f)
+                .ropeDimensionCount(headDim)
+                .layerTypes(Arrays.asList("full_attention", "full_attention"))
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertTrue(weights.packedNames.size() >= 15, "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new SenseNovaLoopArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "q_full_0", "down_0", "q_full_1", "q_full_2", "mhc_attn_1_logits_mm", "mhc_ffn_2_logits_mm",
+                "lm_logits", "lm_logits_last");
+    }
+
+    @Test
+    @DisplayName("NemoChonk (Mistral 5): GDP, sparse-MQA, DSA indexer, dense FFN, latent MoE and LM head run Q4_K packed weights")
+    void nemoChonk() {
+        int hidden = 256;
+        int heads = 4;
+        int kvHeads = 1;
+        int headDim = 64;
+        int denseFfn = 512;
+        int vocab = 64;
+        int streams = 3;
+        int gdpHeads = 4;
+        int gdpQkDim = 64;
+        int gdpVDim = 64;
+        int householder = 3;
+        int convK = 4;
+        int idxHeads = 2;
+        int idxDim = 64;
+        int nExperts = 4;
+        int expLatent = 256;
+        int expFfn = 256;
+
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, hidden));
+        w.put("output_norm.weight", Nd4j.ones(DataType.FLOAT, hidden));
+        w.put("hc_head_read.weight", Nd4j.valueArrayOf(new long[]{streams}, 0.5f, DataType.FLOAT));
+        addLinear(w, "output", vocab, hidden, false);
+
+        // Layer 0: GDP + dense clamped squared-ReLU FFN
+        addNorm(w, "blk.0.attn_norm", hidden);
+        addNorm(w, "blk.0.ffn_norm", hidden);
+        w.put("blk.0.hc_attn_read.weight", Nd4j.valueArrayOf(new long[]{streams}, 0.5f, DataType.FLOAT));
+        w.put("blk.0.hc_attn_write.weight", Nd4j.valueArrayOf(new long[]{streams}, 1.0f, DataType.FLOAT));
+        w.put("blk.0.hc_attn_mix.weight", Nd4j.eye(streams).castTo(DataType.FLOAT));
+        w.put("blk.0.hc_ffn_read.weight", Nd4j.valueArrayOf(new long[]{streams}, 0.5f, DataType.FLOAT));
+        w.put("blk.0.hc_ffn_write.weight", Nd4j.valueArrayOf(new long[]{streams}, 1.0f, DataType.FLOAT));
+        w.put("blk.0.hc_ffn_mix.weight", Nd4j.eye(streams).castTo(DataType.FLOAT));
+        int qDim = gdpHeads * gdpQkDim;
+        int kDim = householder * gdpHeads * gdpQkDim;
+        int vDim = householder * gdpHeads * gdpVDim;
+        int oDim = gdpHeads * gdpVDim;
+        addLinear(w, "blk.0.attn_q", qDim, hidden, false);
+        addLinear(w, "blk.0.attn_k", kDim, hidden, false);
+        addLinear(w, "blk.0.attn_v", vDim, hidden, false);
+        addLinear(w, "blk.0.attn_gate", oDim, hidden, false);
+        addLinear(w, "blk.0.attn_output", hidden, oDim, false);
+        addLinear(w, "blk.0.ssm_alpha", gdpHeads, hidden, false);
+        addLinear(w, "blk.0.ssm_beta", householder * gdpHeads, hidden, false);
+        w.put("blk.0.ssm_a", Nd4j.valueArrayOf(new long[]{gdpHeads}, -0.5f, DataType.FLOAT));
+        w.put("blk.0.ssm_dt.bias", Nd4j.zeros(DataType.FLOAT, gdpHeads));
+        w.put("blk.0.ssm_norm.weight", Nd4j.ones(DataType.FLOAT, oDim));
+        w.put("blk.0.ssm_conv1d.weight", rand(qDim + kDim + vDim, convK));
+        addLinear(w, "blk.0.ffn_up", denseFfn, hidden, false);
+        addLinear(w, "blk.0.ffn_down", hidden, denseFfn, false);
+
+        // Layer 1: NoPE Sparse-MQA + DSA indexer + Shortcut Latent MoE
+        addNorm(w, "blk.1.attn_norm", hidden);
+        addNorm(w, "blk.1.ffn_norm", hidden);
+        addNorm(w, "blk.1.ffn_pre_exp_norm", hidden);
+        w.put("blk.1.hc_attn_read.weight", Nd4j.valueArrayOf(new long[]{streams}, 0.5f, DataType.FLOAT));
+        w.put("blk.1.hc_attn_write.weight", Nd4j.valueArrayOf(new long[]{streams}, 1.0f, DataType.FLOAT));
+        w.put("blk.1.hc_attn_mix.weight", Nd4j.eye(streams).castTo(DataType.FLOAT));
+        w.put("blk.1.hc_ffn_read.weight", Nd4j.valueArrayOf(new long[]{streams}, 0.5f, DataType.FLOAT));
+        w.put("blk.1.hc_ffn_write.weight", Nd4j.valueArrayOf(new long[]{streams}, 1.0f, DataType.FLOAT));
+        w.put("blk.1.hc_ffn_mix.weight", Nd4j.eye(streams).castTo(DataType.FLOAT));
+        w.put("blk.1.hc_moe_read.weight", Nd4j.valueArrayOf(new long[]{streams}, 0.5f, DataType.FLOAT));
+        addLinear(w, "blk.1.attn_q", heads * headDim, hidden, false);
+        addLinear(w, "blk.1.attn_k", kvHeads * headDim, hidden, false);
+        addLinear(w, "blk.1.attn_v", kvHeads * headDim, hidden, false);
+        addLinear(w, "blk.1.attn_output", hidden, heads * headDim, false);
+        addLayerNorm(w, "blk.1.indexer.q_norm", hidden);
+        addLayerNorm(w, "blk.1.indexer.k_norm", idxDim);
+        addLinear(w, "blk.1.indexer.attn_q_b", idxHeads * idxDim, hidden, false);
+        addLinear(w, "blk.1.indexer.attn_k", idxDim, hidden, false);
+        addLinear(w, "blk.1.indexer.proj", idxHeads, hidden, false);
+        addLinear(w, "blk.1.ffn_gate_inp", nExperts, hidden, false);
+        w.put("blk.1.ffn_exp_probs_b.bias", Nd4j.zeros(DataType.FLOAT, nExperts));
+        addLinear(w, "blk.1.ffn_latent_down", expLatent, hidden, false);
+        addNorm(w, "blk.1.ffn_routed_norm", expLatent);
+        addLinear(w, "blk.1.ffn_latent_up", hidden, expLatent, false);
+        addLinear(w, "blk.1.ffn_up_shexp", expFfn, hidden, false);
+        addLinear(w, "blk.1.ffn_down_shexp", hidden, expFfn, false);
+        w.put("blk.1.ffn_up_exps.weight", rand(nExperts, expFfn, expLatent));
+        w.put("blk.1.ffn_down_exps.weight", rand(nExperts, expLatent, expFfn));
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("nemochonk.block_count", 2);
+        raw.put("nemochonk.attention.head_count_kv", new int[]{0, kvHeads});
+        raw.put("nemochonk.feed_forward_length", new int[]{denseFfn, 0});
+        raw.put("nemochonk.expert_feed_forward_length", new int[]{0, expFfn});
+        raw.put("nemochonk.attention.indexer.head_count", idxHeads);
+        raw.put("nemochonk.attention.indexer.key_length", idxDim);
+        raw.put("nemochonk.attention.indexer.top_k", 4);
+        raw.put("nemochonk.ssm.conv_kernel", convK);
+        raw.put("nemochonk.ssm.inner_size", gdpHeads * gdpVDim);
+        raw.put("nemochonk.ssm.state_size", gdpQkDim);
+        raw.put("nemochonk.ssm.time_step_rank", gdpHeads);
+        raw.put("nemochonk.ssm.group_count", gdpHeads);
+        raw.put("nemochonk.ssm.householder_count", householder);
+        raw.put("nemochonk.hyper_connection.count", streams);
+        raw.put("nemochonk.moe_latent_size", expLatent);
+        raw.put("nemochonk.expert_weights_scale", 3.16);
+        raw.put("nemochonk.expert_weights_norm", true);
+        raw.put("nemochonk.router_bias_space", "score");
+
+        GGMLMetadata metadata = GGMLMetadata.builder()
+                .architecture("nemochonk")
+                .numLayers(2)
+                .hiddenSize(hidden)
+                .intermediateSize(denseFfn)
+                .numAttentionHeads(heads)
+                .numKVHeads(kvHeads)
+                .attentionKeyLength(headDim)
+                .attentionValueLength(headDim)
+                .vocabSize(vocab)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .expertCount(nExperts)
+                .expertUsedCount(2)
+                .expertFeedForwardLength(expFfn)
+                .ssmGroupCount(gdpHeads)
+                .ssmTimeStepRank(gdpHeads)
+                .rawMetadata(raw)
+                .build();
+
+        PackedWeights weights = packEligible(w, GGMLDataType.GGML_TYPE_Q4_K, DataType.HALF);
+        assertTrue(weights.packedNames.size() >= 20, "packed: " + weights.packedNames);
+        assertPackedAndDenseGraphs(new NemoChonkArchitecture(), metadata, weights,
+                ND4JInferenceWeightDataType.INT4, ND4JInferenceWeightDataType.FLOAT16,
+                "gdp_q_proj_0", "gdp_out_0", "ffn_up_l0", "mqa_q_l1", "idx_q_proj_l1",
+                "moe_latent_down_l1", "moe_sh_up_l1", "logits");
     }
 
     // ========================================================================

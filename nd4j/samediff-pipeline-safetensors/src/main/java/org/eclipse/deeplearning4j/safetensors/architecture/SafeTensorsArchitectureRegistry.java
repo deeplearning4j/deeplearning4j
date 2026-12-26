@@ -53,6 +53,13 @@ public class SafeTensorsArchitectureRegistry {
         register(new Qwen4SafeTensorsBuilder());
         register(new MuseGlimmerSafeTensorsBuilder());
         register(new SmolVLM2SafeTensorsBuilder());
+        register(new Lfm3SafeTensorsBuilder());
+        register(new OuroSafeTensorsBuilder());
+        register(new HrmTextSafeTensorsBuilder());
+        register(new SenseNovaLoopSafeTensorsBuilder());
+        register(new Inkling2SafeTensorsBuilder());
+        register(new GlmLoopSafeTensorsBuilder());
+        register(new NemoChonkSafeTensorsBuilder());
     }
 
     private SafeTensorsArchitectureRegistry() {
@@ -235,6 +242,26 @@ public class SafeTensorsArchitectureRegistry {
         if (h.contains("qwen3_vl") || h.contains("qwen3-vl") || h.contains("qwen3vl")
                 || h.contains("qwen2_vl") || h.contains("qwen2.5-vl") || h.contains("qwen2.5_vl")) {
             return "qwen3_vl";
+        }
+        if (h.contains("lfm3") || h.contains("lfm-3") || h.contains("lfm_3")) {
+            return "lfm3";
+        }
+        if (h.contains("sensenova-loop") || h.contains("sensenova_loop")) {
+            return "sensenova_loop";
+        }
+        if (h.contains("inkling-2") || h.contains("inkling2")) {
+            return "inkling2_loop";
+        }
+        if (h.contains("glm-5.4") || h.contains("glm_loop") || h.contains("glm-loop")
+                || h.contains("glm-dsa") || h.contains("glm_dsa") || h.contains("glm_moe_dsa")
+                || h.contains("glm-5.1") || h.contains("glm-5.2")) {
+            return "glm_loop";
+        }
+        if (h.contains("ouro-1.4b") || h.contains("ouro-2.6b") || h.contains("/ouro")) {
+            return "ouro";
+        }
+        if (h.contains("hrm-text") || h.contains("hrm_text")) {
+            return "hrm_text";
         }
         if (h.contains("smolvlm") || h.contains("idefics3")) {
             return "smolvlm2";

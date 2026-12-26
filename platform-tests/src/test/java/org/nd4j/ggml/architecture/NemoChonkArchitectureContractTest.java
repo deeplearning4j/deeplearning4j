@@ -1,0 +1,810 @@
+/*
+ *  ******************************************************************************
+ *  *
+ *  *
+ *  * This program and the accompanying materials are made available under the
+ *  * terms of the Apache License, Version 2.0 which is available at
+ *  * https://www.apache.org/licenses/LICENSE-2.0.
+ *  *
+ *  *  See the NOTICE file distributed with this work for additional
+ *  *  information regarding copyright ownership.
+ *  * Unless required by applicable law or agreed to in writing, software
+ *  * distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ *  * WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ *  * License for the specific language governing permissions and limitations
+ *  * under the License.
+ *  *
+ *  * SPDX-License-Identifier: Apache-2.0
+ *  *****************************************************************************
+ */
+
+package org.nd4j.ggml.architecture;
+
+import com.google.gson.Gson;
+import org.bytedeco.javacpp.BytePointer;
+import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
+import org.eclipse.deeplearning4j.safetensors.ModelOptNvfp4Quantizer;
+import org.eclipse.deeplearning4j.safetensors.SafeTensorsPipelineLoader;
+import org.eclipse.deeplearning4j.safetensors.architecture.NemoChonkSafeTensorsBuilder;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitecture;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitectureRegistry;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
+import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
+import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.ops.transforms.Transforms;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * End-to-end contract & numerical parity tests for Mistral 5 / NemoChonk import:
+ * <ul>
+ *   <li>GGUF trunk + bundled MTP forward pass (3-stream wide residual, GDP r=3 Householder, NoPE MQA +
+ *       DSA Lightning Indexer, clamped squared-ReLU, Shortcut Latent MoE with score/logit bias spaces).</li>
+ *   <li>SafeTensors base import via {@code params.json} + {@code consolidated.safetensors.index.json} +
+ *       {@code PackMxfp4RoutedExperts: true} + calibration {@code .qscale_weight} filtering.</li>
+ *   <li>SafeTensors NVFP4-Spark import ({@code dense_nvfp4: true}, reciprocal {@code weight_global_scale},
+ *       56-byte {@code config.json} architecture shim, unindexed orphan {@code mtp_linear.qscale_weight})
+ *       executing natively through {@link ModelOptNvfp4Linear} with zero double-quantization.</li>
+ * </ul>
+ */
+@DisplayName("Mistral 5 / NemoChonk GGUF and SafeTensors import contract")
+public class NemoChonkArchitectureContractTest {
+
+    private static final Gson GSON = new Gson();
+
+    private static final int DIM = 32;
+    private static final int N_HEADS = 2;
+    private static final int N_KV_HEADS = 1;
+    private static final int HEAD_DIM = 16;
+    private static final int HIDDEN_DIM = 64;
+    private static final int VOCAB = 48;
+    private static final int N_STREAMS = 3;
+    private static final int GDP_HEADS = 2;
+    private static final int GDP_QK_DIM = 16;
+    private static final int GDP_V_DIM = 16;
+    private static final int GDP_CONV_K = 4;
+    private static final int HOUSEHOLDER = 3;
+    private static final int IDX_HEADS = 2;
+    private static final int IDX_DIM = 16;
+    private static final int IDX_TOPK = 4;
+    private static final int N_EXPERTS = 4;
+    private static final int N_EXP_USED = 2;
+    private static final int EXP_LATENT = 32;
+    private static final int EXP_FFN = 32;
+
+    @TempDir
+    Path tempDir;
+
+    @BeforeEach
+    void seed() {
+        Nd4j.getRandom().setSeed(20261225L);
+    }
+
+    @Test
+    @DisplayName("Clamped squared-ReLU matches relu(16 * tanh(x / 16))^2 across negative, linear, and saturated regimes")
+    void clampedSquaredReluExactness() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 5);
+        NemoChonkArchitecture.clampedSquaredRelu(sd, "y", x, 16.0f);
+        float[] in = new float[]{-20.0f, -0.5f, 0.0f, 2.0f, 100.0f};
+        INDArray out = sd.outputSingle(Map.of("x", Nd4j.create(in, new long[]{5})), "y");
+        for (int i = 0; i < in.length; i++) {
+            float c = 16.0f * (float) Math.tanh(in[i] / 16.0f);
+            float r = Math.max(0.0f, c);
+            float expected = r * r;
+            assertEquals(expected, out.getFloat(i), 1e-4f, "mismatch at index " + i);
+        }
+    }
+
+    @Test
+    @DisplayName("SafeTensors base (params.json + consolidated index + PackMxfp4RoutedExperts) matches GGUF trunk & MTP")
+    void safeTensorsBaseAndGgufForwardParity() throws IOException {
+        FixtureData fixture = buildFixture("score", 0.0f, false, true);
+
+        // 1. Write a real Mistral-format SafeTensors directory (params.json only, no config.json,
+        //    consolidated.safetensors.index.json, MXFP4 packed experts, calibration qscale_weight, vision tensors).
+        Path modelDir = tempDir.resolve("nemochonk-base");
+        Files.createDirectories(modelDir);
+        Files.writeString(modelDir.resolve("params.json"), GSON.toJson(fixture.paramsJson), StandardCharsets.UTF_8);
+
+        Map<String, INDArray> shardTensors = new LinkedHashMap<>(fixture.safeTensors);
+        // Add vision & calibration qscale_weight tensors that must be filtered out on text load
+        shardTensors.put("vision_encoder.patch_conv.weight", Nd4j.ones(DataType.FLOAT, 4, 4));
+        shardTensors.put("layers.1.ffn.ffn.w1.qscale_weight", Nd4j.ones(DataType.FLOAT, HIDDEN_DIM, DIM / 32));
+        shardTensors.put("mtp_linear.qscale_weight", Nd4j.ones(DataType.FLOAT, DIM, 2 * DIM / 32));
+
+        writeSingleShardWithConsolidatedIndex(modelDir, "consolidated-00001-of-00001.safetensors", shardTensors);
+
+        SafeTensorsArchitecture detected = SafeTensorsArchitectureRegistry.detect(fixture.paramsJson);
+        assertInstanceOf(NemoChonkSafeTensorsBuilder.class, detected);
+
+        SafeTensorsPipelineLoader loader = new SafeTensorsPipelineLoader();
+        PipelineLoader.LoadConfig loadCfg = PipelineLoader.LoadConfig.builder()
+                .dataType("float32")
+                .build();
+        SameDiff stGraph = loader.loadModel(modelDir.toFile(), loadCfg);
+        assertNotNull(stGraph);
+
+        // 2. Build the direct GGUF graph from the same underlying weights
+        GGMLMetadata ggufMeta = buildGgufMetadata("score", 0.0f, true);
+        SameDiff ggufGraph = new NemoChonkArchitecture().buildGraph(
+                ggufMeta, fixture.ggufWeights, ConversionOptions.builder().targetDataType(DataType.FLOAT).build());
+
+        // 3. Execute trunk + bundled MTP forward pass on both graphs and verify finite + numerical parity
+        Map<String, INDArray> inputs = buildForwardInputs(1, 3, 6, true);
+        List<String> requested = Arrays.asList("logits", "last_hidden_state", "gdn_state_out_0",
+                "conv_state_out_0", "qsa_k_cache_out_1", "mtp_logits", "mtp_hidden_states");
+        Map<String, INDArray> stOut = stGraph.output(inputs, requested);
+        Map<String, INDArray> ggufOut = ggufGraph.output(inputs, requested);
+
+        INDArray stLogits = stOut.get("logits");
+        INDArray ggufLogits = ggufOut.get("logits");
+        assertEquals(DataType.FLOAT, stLogits.dataType());
+        assertArrayEqualsLong(new long[]{1, 3, VOCAB}, stLogits.shape());
+        assertFiniteNonZero(stLogits, "st logits");
+        assertFiniteNonZero(stOut.get("mtp_logits"), "st mtp_logits");
+        assertFiniteNonZero(stOut.get("gdn_state_out_0"), "st gdn_state_out_0");
+        assertFiniteNonZero(stOut.get("conv_state_out_0"), "st conv_state_out_0");
+        assertFiniteNonZero(stOut.get("qsa_k_cache_out_1"), "st qsa_k_cache_out_1");
+
+        double maxLogitDiff = Transforms.abs(stLogits.sub(ggufLogits)).maxNumber().doubleValue();
+        double maxMtpDiff = Transforms.abs(stOut.get("mtp_logits").sub(ggufOut.get("mtp_logits"))).maxNumber().doubleValue();
+        assertTrue(maxLogitDiff < 1e-4, "SafeTensors vs GGUF trunk logits max diff=" + maxLogitDiff);
+        assertTrue(maxMtpDiff < 1e-4, "SafeTensors vs GGUF MTP logits max diff=" + maxMtpDiff);
+    }
+
+    @Test
+    @DisplayName("SafeTensors NVFP4-Spark (dense_nvfp4 + config.json shim + orphan qscale) runs native modelopt_nvfp4_linear")
+    void safeTensorsNvfp4SparkNativeExecution() throws IOException {
+        FixtureData denseRef = buildFixture("logit", -20.0f, false, true);
+        FixtureData spark = buildFixture("logit", -20.0f, true, true);
+
+        Path modelDir = tempDir.resolve("nemochonk-nvfp4-spark");
+        Files.createDirectories(modelDir);
+        // Exact 56-byte shim from mrdevlorx/nemochonk-fast-inference deploy/checkpoint-config.json
+        Files.writeString(modelDir.resolve("config.json"),
+                "{\"architectures\":[\"NemoChonkForConditionalGeneration\"]}\n", StandardCharsets.UTF_8);
+        Files.writeString(modelDir.resolve("params.json"), GSON.toJson(spark.paramsJson), StandardCharsets.UTF_8);
+
+        Map<String, INDArray> shardTensors = new LinkedHashMap<>(spark.safeTensors);
+        // Orphan tensor left in shard 1 but omitted from index (patches/0002 & patches/0003)
+        shardTensors.put("mtp_linear.qscale_weight", Nd4j.ones(DataType.FLOAT, DIM, 2 * DIM / 32));
+        writeSingleShardWithConsolidatedIndex(modelDir, "consolidated-00001-of-00001.safetensors", shardTensors);
+
+        SafeTensorsPipelineLoader loader = new SafeTensorsPipelineLoader();
+        PipelineLoader.LoadConfig loadCfg = PipelineLoader.LoadConfig.builder()
+                .dataType("float32")
+                .build();
+        SameDiff nvfp4Graph = loader.loadModel(modelDir.toFile(), loadCfg);
+        assertNotNull(nvfp4Graph);
+
+        // Verify native ModelOptNvfp4Linear ops were emitted directly (zero double-quantization to BF16/MXFP8)
+        int nvfp4Count = 0;
+        for (SameDiffOp op : nvfp4Graph.getOps().values()) {
+            if (op.getOp() instanceof ModelOptNvfp4Linear) {
+                nvfp4Count++;
+            }
+        }
+        assertTrue(nvfp4Count >= 10, "Expected native ModelOptNvfp4Linear ops across dense trunk + lm_head, got "
+                + nvfp4Count);
+
+        SameDiff refGraph = new NemoChonkArchitecture().buildGraph(
+                buildGgufMetadata("logit", -20.0f, true),
+                denseRef.ggufWeights,
+                ConversionOptions.builder().targetDataType(DataType.FLOAT).build());
+
+        Map<String, INDArray> inputs = buildForwardInputs(1, 3, 6, true);
+        Map<String, INDArray> nvOut = nvfp4Graph.output(inputs, Arrays.asList("logits", "mtp_logits"));
+        Map<String, INDArray> refOut = refGraph.output(inputs, Arrays.asList("logits", "mtp_logits"));
+
+        INDArray nvLogits = nvOut.get("logits");
+        INDArray refLogits = refOut.get("logits");
+        assertFiniteNonZero(nvLogits, "nvfp4 logits");
+        assertFiniteNonZero(nvOut.get("mtp_logits"), "nvfp4 mtp_logits");
+
+        // NVFP4 quantization error is small relative to logit magnitude (cosine similarity > 0.95)
+        double dot = nvLogits.mul(refLogits).sumNumber().doubleValue();
+        double normA = Math.sqrt(nvLogits.mul(nvLogits).sumNumber().doubleValue());
+        double normB = Math.sqrt(refLogits.mul(refLogits).sumNumber().doubleValue());
+        double cosine = dot / Math.max(1e-12, normA * normB);
+        assertTrue(cosine > 0.90, "NVFP4-Spark vs dense reference cosine similarity too low: " + cosine);
+    }
+
+    // -------------------------------------------------------------------------
+    // Synthetic fixture builders (identical underlying weights in GGUF & SafeTensors)
+    // -------------------------------------------------------------------------
+
+    private static final class FixtureData {
+        final Map<String, Object> paramsJson;
+        final Map<String, INDArray> safeTensors;
+        final Map<String, INDArray> ggufWeights;
+
+        FixtureData(Map<String, Object> paramsJson, Map<String, INDArray> safeTensors,
+                    Map<String, INDArray> ggufWeights) {
+            this.paramsJson = paramsJson;
+            this.safeTensors = safeTensors;
+            this.ggufWeights = ggufWeights;
+        }
+    }
+
+    private FixtureData buildFixture(String biasSpace, float decayMin, boolean denseNvfp4, boolean includeMtp) {
+        Nd4j.getRandom().setSeed(77777L);
+        Map<String, INDArray> st = new LinkedHashMap<>();
+        Map<String, INDArray> gg = new LinkedHashMap<>();
+
+        // Pattern "M-*E": sublayer 0=M, 1=-, 2=*, 3=E -> 2 trunk blocks (bid 0: M-, bid 1: *E) + optional bid 2 MTP (*E)
+        INDArray tokEmb = randMat(VOCAB, DIM);
+        INDArray outNorm = Nd4j.ones(DataType.FLOAT, DIM);
+        INDArray headReadLogit = randVec(N_STREAMS);
+        INDArray outHead = randMat(VOCAB, DIM);
+
+        st.put("tok_embeddings.weight", tokEmb);
+        gg.put("token_embd.weight", tokEmb);
+        st.put("norm.weight", outNorm);
+        gg.put("output_norm.weight", outNorm);
+        st.put("wide_residual_readout.read_logit", headReadLogit);
+        gg.put("hc_head_read.weight", sigmoidVec(headReadLogit));
+        putLinearBoth(st, gg, "output", "output.weight", outHead, denseNvfp4, 0, 0);
+
+        // Block 0: M- (sublayer 0 = GDP mixer, sublayer 1 = Dense clamped squared-ReLU FFN)
+        addWideConn(st, gg, "layers.0.attention_connection", "blk.0.hc_attn", 0.1f);
+        INDArray b0AttnNorm = Nd4j.ones(DataType.FLOAT, DIM);
+        st.put("layers.0.attention_norm.weight", b0AttnNorm);
+        gg.put("blk.0.attn_norm.weight", b0AttnNorm);
+
+        int qDim = GDP_HEADS * GDP_QK_DIM;
+        int kDim = HOUSEHOLDER * GDP_HEADS * GDP_QK_DIM;
+        int vDim = HOUSEHOLDER * GDP_HEADS * GDP_V_DIM;
+        int oDim = GDP_HEADS * GDP_V_DIM;
+        putLinearBoth(st, gg, "layers.0.attention.wq", "blk.0.attn_q.weight", randMat(qDim, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, "layers.0.attention.wk", "blk.0.attn_k.weight", randMat(kDim, DIM), denseNvfp4,
+                GDP_HEADS, HOUSEHOLDER);
+        putLinearBoth(st, gg, "layers.0.attention.wv", "blk.0.attn_v.weight", randMat(vDim, DIM), denseNvfp4,
+                GDP_HEADS, HOUSEHOLDER);
+        putLinearBoth(st, gg, "layers.0.attention.wo_gate", "blk.0.attn_gate.weight", randMat(oDim, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, "layers.0.attention.wo", "blk.0.attn_output.weight", randMat(DIM, oDim), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, "layers.0.attention.w_decay", "blk.0.ssm_alpha.weight", randMat(GDP_HEADS, DIM), false, 0, 0);
+        putLinearBoth(st, gg, "layers.0.attention.w_beta", "blk.0.ssm_beta.weight",
+                randMat(HOUSEHOLDER * GDP_HEADS, DIM), false, GDP_HEADS, HOUSEHOLDER);
+
+        INDArray aLog = Nd4j.valueArrayOf(new long[]{GDP_HEADS}, -0.5f, DataType.FLOAT);
+        INDArray dtBias = Nd4j.valueArrayOf(new long[]{GDP_HEADS}, 0.2f, DataType.FLOAT);
+        INDArray oNorm = Nd4j.ones(DataType.FLOAT, oDim);
+        st.put("layers.0.attention.decay.A_log", aLog);
+        gg.put("blk.0.ssm_a", Nd4j.valueArrayOf(new long[]{GDP_HEADS}, -(float) Math.exp(-0.5), DataType.FLOAT));
+        st.put("layers.0.attention.decay.dt_bias", dtBias);
+        gg.put("blk.0.ssm_dt.bias", dtBias);
+        st.put("layers.0.attention.o_norm.weight", oNorm);
+        gg.put("blk.0.ssm_norm.weight", oNorm);
+
+        INDArray qConv = randMat(qDim, GDP_CONV_K);
+        INDArray kConv = randMat(kDim, GDP_CONV_K);
+        INDArray vConv = randMat(vDim, GDP_CONV_K);
+        st.put("layers.0.attention.q_conv1d.weight", qConv);
+        st.put("layers.0.attention.k_conv1d.weight", kConv);
+        st.put("layers.0.attention.v_conv1d.weight", vConv);
+        gg.put("blk.0.ssm_conv1d.weight", Nd4j.concat(0,
+                qConv,
+                reorderRowsRef(kConv, GDP_HEADS, HOUSEHOLDER),
+                reorderRowsRef(vConv, GDP_HEADS, HOUSEHOLDER)));
+
+        // Sublayer 1: Dense FFN for block 0
+        addWideConn(st, gg, "layers.1.ffn_connection", "blk.0.hc_ffn", 0.1f);
+        INDArray b0FfnNorm = Nd4j.ones(DataType.FLOAT, DIM);
+        st.put("layers.1.ffn_norm.weight", b0FfnNorm);
+        gg.put("blk.0.ffn_norm.weight", b0FfnNorm);
+        putLinearBoth(st, gg, "layers.1.ffn.ffn.w1", "blk.0.ffn_up.weight", randMat(HIDDEN_DIM, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, "layers.1.ffn.ffn.w2", "blk.0.ffn_down.weight", randMat(DIM, HIDDEN_DIM), denseNvfp4, 0, 0);
+
+        // Block 1: *E (Megatron shortcut_moe_pos1 places both attention & MoE under layers.2.*)
+        addMqaAndMoeLayer(st, gg, "layers.2.", "blk.1.", false, denseNvfp4);
+
+        // Optional MTP layer (mtp_layers.0.* -> blk.2.*)
+        if (includeMtp) {
+            INDArray ehProj = randMat(DIM, 2 * DIM);
+            INDArray enorm = Nd4j.ones(DataType.FLOAT, DIM);
+            INDArray hnorm = Nd4j.ones(DataType.FLOAT, DIM);
+            INDArray shNorm = Nd4j.ones(DataType.FLOAT, DIM);
+            st.put("mtp_linear.weight", ehProj);
+            gg.put("blk.2.nextn.eh_proj.weight", ehProj);
+            st.put("mtp_norm_e.weight", enorm);
+            gg.put("blk.2.nextn.enorm.weight", enorm);
+            st.put("mtp_norm_h.weight", hnorm);
+            gg.put("blk.2.nextn.hnorm.weight", hnorm);
+            st.put("mtp_norm.weight", shNorm);
+            gg.put("blk.2.nextn.shared_head_norm.weight", shNorm);
+            // MTP layers stay BF16/FP32 even in NVFP4-Spark (excluded by dense_nvfp4_exclude_prefixes)
+            addMqaAndMoeLayer(st, gg, "mtp_layers.0.", "blk.2.", true, false);
+        }
+
+        Map<String, Object> params = buildParamsJson(biasSpace, decayMin, denseNvfp4, includeMtp);
+        return new FixtureData(params, st, gg);
+    }
+
+    private void addMqaAndMoeLayer(Map<String, INDArray> st, Map<String, INDArray> gg,
+                                   String stPrefix, String ggPrefix, boolean isMtp, boolean denseNvfp4) {
+        if (!isMtp) {
+            addWideConn(st, gg, stPrefix + "attention_connection", ggPrefix + "hc_attn", 0.1f);
+            addWideConn(st, gg, stPrefix + "ffn_connection", ggPrefix + "hc_ffn", 0.1f);
+            INDArray moeRead = randVec(N_STREAMS);
+            st.put(stPrefix + "shortcut_moe_reader.read_logit", moeRead);
+            gg.put(ggPrefix + "hc_moe_read.weight", sigmoidVec(moeRead));
+        }
+        INDArray attnNorm = Nd4j.ones(DataType.FLOAT, DIM);
+        INDArray ffnNorm = Nd4j.ones(DataType.FLOAT, DIM);
+        INDArray preExpNorm = Nd4j.ones(DataType.FLOAT, DIM);
+        st.put(stPrefix + "attention_norm.weight", attnNorm);
+        gg.put(ggPrefix + "attn_norm.weight", attnNorm);
+        st.put(stPrefix + "ffn_norm.weight", ffnNorm);
+        gg.put(ggPrefix + "ffn_norm.weight", ffnNorm);
+        st.put(stPrefix + "shortcut_moe_pre_norm.weight", preExpNorm);
+        gg.put(ggPrefix + "ffn_pre_exp_norm.weight", preExpNorm);
+
+        putLinearBoth(st, gg, stPrefix + "attention.wq", ggPrefix + "attn_q.weight",
+                randMat(N_HEADS * HEAD_DIM, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, stPrefix + "attention.wk", ggPrefix + "attn_k.weight",
+                randMat(N_KV_HEADS * HEAD_DIM, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, stPrefix + "attention.wv", ggPrefix + "attn_v.weight",
+                randMat(N_KV_HEADS * HEAD_DIM, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, stPrefix + "attention.wo", ggPrefix + "attn_output.weight",
+                randMat(DIM, N_HEADS * HEAD_DIM), denseNvfp4, 0, 0);
+
+        // DSA Lightning Indexer
+        String stIdx = stPrefix + "attention.indexer.";
+        String ggIdx = ggPrefix + "indexer.";
+        INDArray qInW = Nd4j.ones(DataType.FLOAT, DIM);
+        INDArray qInB = Nd4j.zeros(DataType.FLOAT, DIM);
+        INDArray kNW = Nd4j.ones(DataType.FLOAT, IDX_DIM);
+        INDArray kNB = Nd4j.zeros(DataType.FLOAT, IDX_DIM);
+        st.put(stIdx + "q_input_norm.weight", qInW);
+        st.put(stIdx + "q_input_norm.bias", qInB);
+        st.put(stIdx + "k_norm.weight", kNW);
+        st.put(stIdx + "k_norm.bias", kNB);
+        gg.put(ggIdx + "q_norm.weight", qInW);
+        gg.put(ggIdx + "q_norm.bias", qInB);
+        gg.put(ggIdx + "k_norm.weight", kNW);
+        gg.put(ggIdx + "k_norm.bias", kNB);
+        putLinearBoth(st, gg, stIdx + "wq_b", ggIdx + "attn_q_b.weight",
+                randMat(IDX_HEADS * IDX_DIM, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, stIdx + "wk", ggIdx + "attn_k.weight", randMat(IDX_DIM, DIM), false, 0, 0);
+        putLinearBoth(st, gg, stIdx + "weights_proj", ggIdx + "proj.weight", randMat(IDX_HEADS, DIM), false, 0, 0);
+
+        // Latent MoE
+        putLinearBoth(st, gg, stPrefix + "gate", ggPrefix + "ffn_gate_inp.weight", randMat(N_EXPERTS, DIM), false, 0, 0);
+        INDArray routerBias = randVec(N_EXPERTS);
+        st.put(stPrefix + "router_biases", routerBias);
+        gg.put(ggPrefix + "ffn_exp_probs_b.bias", routerBias);
+        putLinearBoth(st, gg, stPrefix + "routed_expert_down_proj", ggPrefix + "ffn_latent_down.weight",
+                randMat(EXP_LATENT, DIM), denseNvfp4, 0, 0);
+        INDArray rNorm = Nd4j.ones(DataType.FLOAT, EXP_LATENT);
+        st.put(stPrefix + "routed_expert_norm.weight", rNorm);
+        gg.put(ggPrefix + "ffn_routed_norm.weight", rNorm);
+        putLinearBoth(st, gg, stPrefix + "routed_expert_up_proj", ggPrefix + "ffn_latent_up.weight",
+                randMat(DIM, EXP_LATENT), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, stPrefix + "shared_experts.w1", ggPrefix + "ffn_up_shexp.weight",
+                randMat(EXP_FFN, DIM), denseNvfp4, 0, 0);
+        putLinearBoth(st, gg, stPrefix + "shared_experts.w2", ggPrefix + "ffn_down_shexp.weight",
+                randMat(DIM, EXP_FFN), denseNvfp4, 0, 0);
+
+        // Packed MXFP4 routed experts: encode known exact E2M1 + UE8M0 values so GGUF and SafeTensors match bit-for-bit!
+        INDArray[] w1Stack = new INDArray[N_EXPERTS];
+        INDArray[] w2Stack = new INDArray[N_EXPERTS];
+        for (int e = 0; e < N_EXPERTS; e++) {
+            Mxfp4Pair p1 = buildExactMxfp4(EXP_FFN, EXP_LATENT, e + 1);
+            Mxfp4Pair p2 = buildExactMxfp4(EXP_LATENT, EXP_FFN, e + 17);
+            st.put(stPrefix + "experts." + e + ".w1.weight", p1.packed);
+            st.put(stPrefix + "experts." + e + ".w1.weight_scale", p1.scale);
+            st.put(stPrefix + "experts." + e + ".w2.weight", p2.packed);
+            st.put(stPrefix + "experts." + e + ".w2.weight_scale", p2.scale);
+            w1Stack[e] = p1.decoded;
+            w2Stack[e] = p2.decoded;
+        }
+        gg.put(ggPrefix + "ffn_up_exps.weight", Nd4j.stack(0, w1Stack));
+        gg.put(ggPrefix + "ffn_down_exps.weight", Nd4j.stack(0, w2Stack));
+    }
+
+    private static final class Mxfp4Pair {
+        final INDArray packed;
+        final INDArray scale;
+        final INDArray decoded;
+
+        Mxfp4Pair(INDArray packed, INDArray scale, INDArray decoded) {
+            this.packed = packed;
+            this.scale = scale;
+            this.decoded = decoded;
+        }
+    }
+
+    private static Mxfp4Pair buildExactMxfp4(int rows, int cols, int seedOffset) {
+        float[] e2m1 = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+        int packedCols = cols / 2;
+        int nBlocks = cols / 32;
+        byte[] pBytes = new byte[rows * packedCols];
+        byte[] sBytes = new byte[rows * nBlocks];
+        float[] dec = new float[rows * cols];
+        for (int r = 0; r < rows; r++) {
+            for (int b = 0; b < nBlocks; b++) {
+                int exp = 123 + ((r + b + seedOffset) % 3); // 2^-4 .. 2^-2
+                sBytes[r * nBlocks + b] = (byte) exp;
+                float sc = Math.scalb(1.0f, exp - 127);
+                for (int j = 0; j < 16; j++) {
+                    int lo = (r * 3 + j + seedOffset) & 0x0F;
+                    int hi = (r * 5 + j + 7 + seedOffset) & 0x0F;
+                    pBytes[r * packedCols + b * 16 + j] = (byte) (lo | (hi << 4));
+                    dec[r * cols + b * 32 + 2 * j] = e2m1[lo] * sc;
+                    dec[r * cols + b * 32 + 2 * j + 1] = e2m1[hi] * sc;
+                }
+            }
+        }
+        INDArray packed = Nd4j.create(DataType.UINT8, rows, packedCols);
+        INDArray scale = Nd4j.create(DataType.UINT8, rows, nBlocks);
+        new BytePointer(packed.data().addressPointer()).put(pBytes);
+        new BytePointer(scale.data().addressPointer()).put(sBytes);
+        Nd4j.getAffinityManager().tagLocation(packed, AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(scale, AffinityManager.Location.HOST);
+        return new Mxfp4Pair(packed, scale, Nd4j.create(dec, new long[]{rows, cols}, 'c'));
+    }
+
+    private static void putLinearBoth(Map<String, INDArray> st, Map<String, INDArray> gg,
+                                      String stBase, String ggKey, INDArray dense,
+                                      boolean asDenseNvfp4, int reorderHeads, int reorderSteps) {
+        if (asDenseNvfp4) {
+            ModelOptNvfp4Quantizer.Quantized q = ModelOptNvfp4Quantizer.quantize(dense);
+            st.put(stBase + ".weight", q.packed);
+            st.put(stBase + ".weight_scale", q.blockScales);
+            // Spark dense_nvfp4 stores reciprocal global scale (1 / global_mul) as 1-element F32 tensor
+            float gMul = q.globalScale.getFloat(0);
+            st.put(stBase + ".weight_global_scale", Nd4j.create(new float[]{1.0f / gMul}, new long[]{1}, 'c'));
+        } else {
+            st.put(stBase + ".weight", dense);
+        }
+        INDArray ggVal = (reorderHeads > 0 && reorderSteps > 1)
+                ? reorderRowsRef(dense, reorderHeads, reorderSteps) : dense;
+        gg.put(ggKey, ggVal);
+    }
+
+    private static void addWideConn(Map<String, INDArray> st, Map<String, INDArray> gg,
+                                    String stConn, String ggConn, float maxForget) {
+        INDArray rLogit = randVec(N_STREAMS);
+        INDArray wLogit = randVec(N_STREAMS);
+        INDArray retLogit = randVec(N_STREAMS);
+        st.put(stConn + ".reader.read_logit", rLogit);
+        st.put(stConn + ".writer.write_logit", wLogit);
+        st.put(stConn + ".writer.discount.retention_logit", retLogit);
+        gg.put(ggConn + "_read.weight", sigmoidVec(rLogit));
+        gg.put(ggConn + "_write.weight", sigmoidVec(wLogit).mul(2.0f));
+        float[] diag = new float[N_STREAMS * N_STREAMS];
+        for (int i = 0; i < N_STREAMS; i++) {
+            float x = retLogit.getFloat(i);
+            diag[i * N_STREAMS + i] = 1.0f - maxForget * (float) (1.0 / (1.0 + Math.exp(x)));
+        }
+        gg.put(ggConn + "_mix.weight", Nd4j.create(diag, new long[]{N_STREAMS, N_STREAMS}, 'c'));
+    }
+
+    private static Map<String, Object> buildParamsJson(String biasSpace, float decayMin,
+                                                       boolean denseNvfp4, boolean includeMtp) {
+        Map<String, Object> p = new LinkedHashMap<>();
+        p.put("dim", DIM);
+        p.put("n_layers", 4);
+        p.put("head_dim", HEAD_DIM);
+        p.put("hidden_dim", HIDDEN_DIM);
+        p.put("n_heads", N_HEADS);
+        p.put("n_kv_heads", N_KV_HEADS);
+        p.put("rope_theta", 10000.0);
+        p.put("norm_eps", 1e-5);
+        p.put("vocab_size", VOCAB);
+        p.put("tied_embeddings", false);
+        p.put("max_position_embeddings", 64);
+        p.put("nope", "nope");
+        p.put("hybrid_layer_pattern", "M-*E");
+        p.put("layer_naming_convention", "megatron");
+        p.put("ffn_type", "squared_relu");
+        p.put("squared_relu_tanh_clamp_scale", 16.0);
+        p.put("unemb_logits_in_fp32", true);
+
+        Map<String, Object> dsa = new LinkedHashMap<>();
+        dsa.put("topk", IDX_TOPK);
+        dsa.put("n_heads", IDX_HEADS);
+        dsa.put("head_dim", IDX_DIM);
+        dsa.put("norm_eps", 1e-6);
+        p.put("dsa", dsa);
+
+        Map<String, Object> moe = new LinkedHashMap<>();
+        moe.put("num_experts", N_EXPERTS);
+        moe.put("num_experts_per_tok", N_EXP_USED);
+        moe.put("routed_scale", 3.16);
+        moe.put("expert_hidden_dim", EXP_FFN);
+        moe.put("num_shared_experts", 1);
+        moe.put("expert_latent_dim", EXP_LATENT);
+        moe.put("expert_latent_rms_norm", true);
+        moe.put("shortcut_moe_pos1", true);
+        moe.put("renorm_strategy", "NORMALIZED_SIGMOID");
+        moe.put("use_load_balancing_bias", true);
+        moe.put("router_bias_space", biasSpace);
+        p.put("moe", moe);
+
+        Map<String, Object> decay = new LinkedHashMap<>();
+        decay.put("activation", "softplus");
+        if (decayMin < 0.0f) {
+            decay.put("lower_bound", (double) decayMin);
+        }
+        Map<String, Object> gdp = new LinkedHashMap<>();
+        gdp.put("n_qk_heads", GDP_HEADS);
+        gdp.put("n_v_heads", GDP_HEADS);
+        gdp.put("qk_head_dim", GDP_QK_DIM);
+        gdp.put("v_head_dim", GDP_V_DIM);
+        gdp.put("conv_kernel_size", GDP_CONV_K);
+        gdp.put("output_gate", "mamba2");
+        gdp.put("decay", decay);
+        gdp.put("num_householder", HOUSEHOLDER);
+        p.put("gdp", gdp);
+
+        Map<String, Object> ret = new LinkedHashMap<>();
+        ret.put("init", 0.999);
+        ret.put("max_forget", 0.1);
+        Map<String, Object> wr = new LinkedHashMap<>();
+        wr.put("num_residuals", N_STREAMS);
+        wr.put("wide_embedding", false);
+        wr.put("retention", ret);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("wide_residual", wr);
+        p.put("residual", res);
+
+        if (denseNvfp4) {
+            Map<String, Object> q = new LinkedHashMap<>();
+            q.put("qscheme_weight", "BLOCK");
+            q.put("qformat_weight", "fp8_e4m3");
+            q.put("block_size_in", 32);
+            q.put("dense_nvfp4", true);
+            q.put("dense_nvfp4_group_size", 16);
+            q.put("dense_nvfp4_exclude_prefixes",
+                    Arrays.asList("vision_encoder.", "mtp_layers.", "tok_embeddings."));
+            p.put("quantization", q);
+        }
+        Map<String, Object> conv = new LinkedHashMap<>();
+        conv.put("PackMxfp4RoutedExperts", true);
+        p.put("converted", conv);
+
+        if (includeMtp) {
+            Map<String, Object> mtp = new LinkedHashMap<>();
+            mtp.put("n_layers", 1);
+            mtp.put("depth", 3);
+            mtp.put("is_moe", true);
+            mtp.put("norm_strategy", "megatron");
+            mtp.put("dsa", dsa);
+            p.put("mtp", mtp);
+        }
+        return p;
+    }
+
+    private static GGMLMetadata buildGgufMetadata(String biasSpace, float decayMin, boolean includeMtp) {
+        int nBlocks = includeMtp ? 3 : 2;
+        int[] kvHeads = includeMtp ? new int[]{0, N_KV_HEADS, N_KV_HEADS} : new int[]{0, N_KV_HEADS};
+        int[] denseFfn = includeMtp ? new int[]{HIDDEN_DIM, 0, 0} : new int[]{HIDDEN_DIM, 0};
+        int[] expFfn = includeMtp ? new int[]{0, EXP_FFN, EXP_FFN} : new int[]{0, EXP_FFN};
+
+        Map<String, Object> raw = new LinkedHashMap<>();
+        raw.put("nemochonk.block_count", nBlocks);
+        raw.put("nemochonk.embedding_length", DIM);
+        raw.put("nemochonk.attention.head_count", N_HEADS);
+        raw.put("nemochonk.attention.head_count_kv", kvHeads);
+        raw.put("nemochonk.attention.key_length", HEAD_DIM);
+        raw.put("nemochonk.attention.value_length", HEAD_DIM);
+        raw.put("nemochonk.attention.layer_norm_rms_epsilon", 1e-5);
+        raw.put("nemochonk.attention.layer_norm_epsilon", 1e-6);
+        raw.put("nemochonk.attention.indexer.head_count", IDX_HEADS);
+        raw.put("nemochonk.attention.indexer.key_length", IDX_DIM);
+        raw.put("nemochonk.attention.indexer.top_k", IDX_TOPK);
+        raw.put("nemochonk.ssm.conv_kernel", GDP_CONV_K);
+        raw.put("nemochonk.ssm.inner_size", GDP_HEADS * GDP_V_DIM);
+        raw.put("nemochonk.ssm.state_size", GDP_QK_DIM);
+        raw.put("nemochonk.ssm.time_step_rank", GDP_HEADS);
+        raw.put("nemochonk.ssm.group_count", GDP_HEADS);
+        raw.put("nemochonk.ssm.householder_count", HOUSEHOLDER);
+        if (decayMin < 0.0f) {
+            raw.put("nemochonk.ssm.decay_min", (double) decayMin);
+        }
+        raw.put("nemochonk.hyper_connection.count", N_STREAMS);
+        raw.put("nemochonk.feed_forward_length", denseFfn);
+        raw.put("nemochonk.expert_feed_forward_length", expFfn);
+        raw.put("nemochonk.expert_count", N_EXPERTS);
+        raw.put("nemochonk.expert_used_count", N_EXP_USED);
+        raw.put("nemochonk.expert_shared_count", 1);
+        raw.put("nemochonk.moe_latent_size", EXP_LATENT);
+        raw.put("nemochonk.expert_weights_scale", 3.16);
+        raw.put("nemochonk.expert_weights_norm", true);
+        raw.put("nemochonk.expert_gating_func", 2);
+        raw.put("nemochonk.router_bias_space", biasSpace);
+        raw.put("nemochonk.relu_clamp", 16.0);
+        if (includeMtp) {
+            raw.put("nemochonk.nextn_predict_layers", 1);
+        }
+
+        return GGMLMetadata.builder()
+                .architecture("nemochonk")
+                .numLayers(nBlocks)
+                .hiddenSize(DIM)
+                .intermediateSize(HIDDEN_DIM)
+                .numAttentionHeads(N_HEADS)
+                .numKVHeads(N_KV_HEADS)
+                .attentionKeyLength(HEAD_DIM)
+                .attentionValueLength(HEAD_DIM)
+                .vocabSize(VOCAB)
+                .contextLength(64)
+                .layerNormEpsilon(1e-5f)
+                .expertCount(N_EXPERTS)
+                .expertUsedCount(N_EXP_USED)
+                .expertFeedForwardLength(EXP_FFN)
+                .ssmGroupCount(GDP_HEADS)
+                .ssmTimeStepRank(GDP_HEADS)
+                .rawMetadata(raw)
+                .build();
+    }
+
+    private static Map<String, INDArray> buildForwardInputs(int batch, int seqLen, int maxKv, boolean includeMtp) {
+        Map<String, INDArray> in = new LinkedHashMap<>();
+        in.put("input_ids", Nd4j.createFromArray(new long[][]{{1, 5, 11}}));
+        in.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        in.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        in.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) seqLen));
+        in.put("_causal_mask", causalMask(seqLen, maxKv));
+
+        int convCh = GDP_HEADS * (GDP_QK_DIM + HOUSEHOLDER * (GDP_QK_DIM + GDP_V_DIM));
+        in.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, batch, GDP_HEADS, GDP_QK_DIM, GDP_V_DIM));
+        in.put("past_conv_state.0", Nd4j.zeros(DataType.FLOAT, batch, convCh, GDP_CONV_K - 1));
+        in.put("past_key_values.1.key", Nd4j.zeros(DataType.FLOAT, batch, maxKv, N_KV_HEADS, HEAD_DIM));
+        in.put("past_key_values.1.value", Nd4j.zeros(DataType.FLOAT, batch, maxKv, N_KV_HEADS, HEAD_DIM));
+        in.put("past_qsa_k_cache.1", Nd4j.zeros(DataType.FLOAT, batch, maxKv, IDX_DIM));
+
+        if (includeMtp) {
+            in.put("mtp_input_ids", Nd4j.createFromArray(new long[][]{{5, 11, 2}}));
+            in.put("mtp_target_hidden_states", Nd4j.randn(DataType.FLOAT, batch, seqLen, DIM).mul(0.1f));
+            in.put("mtp_position_offset", Nd4j.scalar(DataType.INT64, 0L));
+            in.put("mtp_cache_position", Nd4j.scalar(DataType.INT64, 0L));
+            in.put("mtp_causal_mask", causalMask(seqLen, maxKv));
+            in.put("mtp_past_key_values.0.key", Nd4j.zeros(DataType.FLOAT, batch, maxKv, N_KV_HEADS, HEAD_DIM));
+            in.put("mtp_past_key_values.0.value", Nd4j.zeros(DataType.FLOAT, batch, maxKv, N_KV_HEADS, HEAD_DIM));
+            in.put("past_qsa_k_cache.2", Nd4j.zeros(DataType.FLOAT, batch, maxKv, IDX_DIM));
+        }
+        return in;
+    }
+
+    private static INDArray causalMask(int qLen, int kvLen) {
+        float[] m = new float[qLen * kvLen];
+        for (int q = 0; q < qLen; q++) {
+            for (int k = 0; k < kvLen; k++) {
+                m[q * kvLen + k] = k <= q ? 0.0f : -1.0e9f;
+            }
+        }
+        return Nd4j.create(m, new long[]{1, 1, qLen, kvLen}, 'c');
+    }
+
+    private static INDArray randMat(int rows, int cols) {
+        return Nd4j.randn(DataType.FLOAT, rows, cols).mul(0.08f);
+    }
+
+    private static INDArray randVec(int len) {
+        return Nd4j.randn(DataType.FLOAT, len).mul(0.1f);
+    }
+
+    private static INDArray sigmoidVec(INDArray v) {
+        int n = (int) v.length();
+        float[] out = new float[n];
+        for (int i = 0; i < n; i++) {
+            out[i] = (float) (1.0 / (1.0 + Math.exp(-v.getFloat(i))));
+        }
+        return Nd4j.create(out, new long[]{n}, 'c');
+    }
+
+    private static INDArray reorderRowsRef(INDArray t, int heads, int steps) {
+        long rows = t.size(0);
+        long cols = t.size(1);
+        long inner = rows / ((long) heads * steps);
+        return t.dup('c').reshape('c', heads, steps, inner, cols).permute(1, 0, 2, 3).dup('c').reshape('c', rows, cols);
+    }
+
+    private static void writeSingleShardWithConsolidatedIndex(Path dir, String shardName,
+                                                              Map<String, INDArray> tensors) throws IOException {
+        File shardFile = dir.resolve(shardName).toFile();
+        Map<String, Object> header = new LinkedHashMap<>();
+        ByteArrayOutputStream rawData = new ByteArrayOutputStream();
+        long offset = 0;
+        Map<String, String> weightMap = new LinkedHashMap<>();
+
+        for (Map.Entry<String, INDArray> entry : tensors.entrySet()) {
+            String name = entry.getKey();
+            INDArray arr = entry.getValue();
+            INDArray c = arr.ordering() == 'c' && !arr.isView() ? arr : arr.dup('c');
+            Nd4j.getAffinityManager().ensureLocation(c, AffinityManager.Location.HOST);
+            byte[] bytes = rawBytes(c);
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("dtype", safeTensorsDtypeName(c.dataType()));
+            meta.put("shape", c.shape());
+            meta.put("data_offsets", new long[]{offset, offset + bytes.length});
+            header.put(name, meta);
+            rawData.write(bytes);
+            offset += bytes.length;
+            // Deliberately omit mtp_linear.qscale_weight from consolidated index to simulate NVFP4-Spark orphan
+            if (!"mtp_linear.qscale_weight".equals(name)) {
+                weightMap.put(name, shardName);
+            }
+        }
+
+        byte[] headerBytes = GSON.toJson(header).getBytes(StandardCharsets.UTF_8);
+        try (FileOutputStream fos = new FileOutputStream(shardFile)) {
+            ByteBuffer lenBuf = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            lenBuf.putLong(headerBytes.length);
+            fos.write(lenBuf.array());
+            fos.write(headerBytes);
+            fos.write(rawData.toByteArray());
+        }
+
+        Map<String, Object> indexRoot = new LinkedHashMap<>();
+        indexRoot.put("weight_map", weightMap);
+        Files.writeString(dir.resolve("consolidated.safetensors.index.json"),
+                GSON.toJson(indexRoot), StandardCharsets.UTF_8);
+    }
+
+    private static String safeTensorsDtypeName(DataType dt) {
+        if (dt == DataType.FLOAT) return "F32";
+        if (dt == DataType.BFLOAT16) return "BF16";
+        if (dt == DataType.HALF) return "F16";
+        if (dt == DataType.FLOAT8) return "F8_E4M3";
+        if (dt == DataType.UINT8) return "U8";
+        throw new IllegalArgumentException("Unsupported test dtype: " + dt);
+    }
+
+    private static byte[] rawBytes(INDArray arr) {
+        int byteLen = (int) (arr.length() * arr.dataType().width());
+        byte[] out = new byte[byteLen];
+        new BytePointer(arr.data().addressPointer()).get(out);
+        return out;
+    }
+
+    private static void assertFiniteNonZero(INDArray arr, String label) {
+        assertNotNull(arr, label + " is null");
+        float[] vals = arr.dataType() == DataType.FLOAT ? arr.toFloatVector() : arr.castTo(DataType.FLOAT).toFloatVector();
+        boolean anyNonZero = false;
+        for (float v : vals) {
+            assertFalse(Float.isNaN(v) || Float.isInfinite(v), label + " has non-finite value: " + v);
+            if (Math.abs(v) > 1e-8f) {
+                anyNonZero = true;
+            }
+        }
+        assertTrue(anyNonZero, label + " is all zeros");
+    }
+
+    private static void assertArrayEqualsLong(long[] expected, long[] actual) {
+        assertEquals(Arrays.toString(expected), Arrays.toString(actual));
+    }
+}

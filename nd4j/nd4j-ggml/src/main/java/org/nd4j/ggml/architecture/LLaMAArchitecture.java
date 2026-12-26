@@ -653,13 +653,33 @@ public class LLaMAArchitecture implements ModelArchitecture {
         return config.getHeadDimension();
     }
 
+    /**
+     * Maps a logical (virtual) execution layer index to its physical weight layer index.
+     * Non-looped architectures return {@code layerIdx} unchanged; looped subclasses
+     * (e.g. {@link SenseNovaLoopArchitecture}) override this so repeated visits reuse the
+     * exact same physical {@link SDVariable} weight tensors instead of duplicating constants.
+     */
+    protected int physicalWeightLayer(int layerIdx) {
+        return layerIdx;
+    }
+
+    /**
+     * Returns an existing SameDiff weight variable or creates it once, enabling looped
+     * architectures to share a single physical weight variable across multiple virtual visits.
+     */
+    protected static SDVariable weightVar(SameDiff sd, String name, INDArray arr) {
+        SDVariable existing = sd.getVariable(name);
+        return existing != null ? existing : sd.var(name, arr);
+    }
+
     protected SDVariable buildTransformerBlock(SameDiff sd, SDVariable input, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             SDVariable positionOffset, SDVariable cachePosition, SDVariable actualSequenceLength,
             SDVariable causalMask, SDVariable keyCache, SDVariable valueCache,
             SDVariable gdnStateIn, SDVariable convStateIn) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
 
         // Determine layer type from GGUF metadata
         String layerType = getLayerType(config, layerIdx);
@@ -670,6 +690,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // Pre-attention RMS normalization
         SDVariable normed = buildRMSNorm(sd, input,
                 "model.layers." + layerIdx + ".input_layernorm",
+                "model.layers." + physLayer + ".input_layernorm.weight",
                 prefix + ".attn_norm", weights, config, dtype);
 
         // Self-attention - dispatch based on layer type from metadata
@@ -683,6 +704,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 : prefix + ".ffn_norm";
         SDVariable[] skipNormOut = buildSkipRMSNorm(sd, attnOut, input,
                 "model.layers." + layerIdx + ".post_attention_layernorm",
+                "model.layers." + physLayer + ".post_attention_layernorm.weight",
                 "post_attn_" + layerIdx, postAttnNormKey, weights, config, dtype);
         SDVariable ffnNormed = skipNormOut[0];
         SDVariable postAttn = skipNormOut[1];
@@ -718,7 +740,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 // GGUF (attn_qkv.weight without separate attn_q/attn_k/attn_v) dispatches to the
                 // fused builder -- "qwen" GGUFs carry one form or the other per converter, and
                 // silently passing through would build a no-op layer.
-                String attnPrefix = "blk." + layerIdx;
+                String attnPrefix = "blk." + physicalWeightLayer(layerIdx);
                 if (weights.containsKey(attnPrefix + ".attn_qkv.weight")
                         && !weights.containsKey(attnPrefix + ".attn_q.weight")) {
                     return buildFusedQKVAttention(sd, normed, layerIdx, config, weights, dtype);
@@ -741,7 +763,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
     protected SDVariable buildFeedForward(SameDiff sd, SDVariable ffnNormed, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             boolean enableRuntimeLoraHooks) {
-        String prefix = "blk." + layerIdx;
+        String prefix = "blk." + physicalWeightLayer(layerIdx);
         SDVariable ffnOut;
         if (weights.containsKey(prefix + ".ffn_gate_inp.weight")) {
             INDArray routerGate = weights.get(prefix + ".ffn_gate_inp.weight");
@@ -804,13 +826,20 @@ public class LLaMAArchitecture implements ModelArchitecture {
     protected SDVariable[] buildSkipRMSNorm(SameDiff sd, SDVariable input, SDVariable skip,
             String normOutputName, String hiddenOutputName,
             String weightKey, Map<String, INDArray> weights, ArchitectureConfig config, DataType dtype) {
+        return buildSkipRMSNorm(sd, input, skip, normOutputName, normOutputName + ".weight",
+                hiddenOutputName, weightKey, weights, config, dtype);
+    }
+
+    protected SDVariable[] buildSkipRMSNorm(SameDiff sd, SDVariable input, SDVariable skip,
+            String normOutputName, String gammaVarName, String hiddenOutputName,
+            String weightKey, Map<String, INDArray> weights, ArchitectureConfig config, DataType dtype) {
         INDArray normWeight = weights.get(weightKey + ".weight");
         // Emit skip_rms_norm directly for native low-precision (BF16/FP16) graphs (including
         // packed NVFP4/FP8/GGUF models that bypass GraphOptimizer). FP32 graphs stay Add+RmsNorm
         // here so GraphOptimizer's QuantizeConstantsToFP16 + FuseAddRmsNorm can preserve FP32
         // GDN projections without introducing mixed HALF/FLOAT skip_rms_norm operands.
         if (normWeight != null && dtype != DataType.FLOAT && input.dataType() == skip.dataType()) {
-            SDVariable gamma = sd.var(normOutputName + ".weight", normWeight);
+            SDVariable gamma = weightVar(sd, gammaVarName, normWeight);
             SDVariable[] skipOut = new SkipRmsNorm(sd, input, skip, gamma, null,
                     config.getLayerNormEpsilon(), 2).outputVariables();
             SDVariable normed = sd.updateVariableNameAndReference(skipOut[0], normOutputName);
@@ -818,12 +847,18 @@ public class LLaMAArchitecture implements ModelArchitecture {
             return new SDVariable[]{normed, hidden};
         }
         SDVariable hidden = skip.add(hiddenOutputName, input);
-        SDVariable normed = buildRMSNorm(sd, hidden, normOutputName, weightKey, weights, config, dtype);
+        SDVariable normed = buildRMSNorm(sd, hidden, normOutputName, gammaVarName, weightKey, weights, config, dtype);
         return new SDVariable[]{normed, hidden};
     }
 
     protected SDVariable buildRMSNorm(SameDiff sd, SDVariable input, String outputName,
             String weightKey, Map<String, INDArray> weights, ArchitectureConfig config, DataType dtype) {
+        return buildRMSNorm(sd, input, outputName, outputName + ".weight", weightKey, weights, config, dtype);
+    }
+
+    protected SDVariable buildRMSNorm(SameDiff sd, SDVariable input, String outputName,
+            String gammaVarName, String weightKey, Map<String, INDArray> weights,
+            ArchitectureConfig config, DataType dtype) {
 
         INDArray normWeight = weights.get(weightKey + ".weight");
         if (normWeight == null) {
@@ -831,7 +866,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
             return input;
         }
 
-        SDVariable gamma = sd.var(outputName + ".weight", normWeight);
+        SDVariable gamma = weightVar(sd, gammaVarName, normWeight);
         // Emit native fused rms_norm directly: libnd4j rms_norm accumulates in FP32, scales by
         // gamma in FP32, and stores in input.dataType() across CUDA/ZLUDA/Vulkan/CPU/MLX/ACL.
         // Direct emission ensures runtime-quantized models (which bypass GraphOptimizer) avoid
@@ -846,7 +881,12 @@ public class LLaMAArchitecture implements ModelArchitecture {
      */
     protected SDVariable applyHeadNorm(SameDiff sd, SDVariable input, String outputName,
             INDArray normWeight, float eps) {
-        SDVariable gamma = sd.var(outputName + ".weight", normWeight);
+        return applyHeadNorm(sd, input, outputName, outputName + ".weight", normWeight, eps);
+    }
+
+    protected SDVariable applyHeadNorm(SameDiff sd, SDVariable input, String outputName,
+            String gammaVarName, INDArray normWeight, float eps) {
+        SDVariable gamma = weightVar(sd, gammaVarName, normWeight);
         return sd.nn().rmsNorm(outputName, input, gamma, eps);
     }
 
@@ -963,7 +1003,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             SDVariable positionOffset, SDVariable cachePosition, SDVariable causalMask,
             SDVariable keyCache, SDVariable valueCache) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
         int numHeads = config.getNumAttentionHeads();
         int numKVHeads = config.getNumKVHeads();
 
@@ -994,11 +1035,11 @@ public class LLaMAArchitecture implements ModelArchitecture {
                     layerIdx, actualNumHeads, numKVHeads, headDim, qOutDim, kOutDim);
         }
 
-        String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
-        SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
-        SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
-        SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
-        SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
+        String attnPrefix = "model.layers." + physLayer + ".self_attn.";
+        SDVariable wq = weightVar(sd, attnPrefix + "q_proj.weight", qWeight);
+        SDVariable wk = weightVar(sd, attnPrefix + "k_proj.weight", kWeight);
+        SDVariable wv = weightVar(sd, attnPrefix + "v_proj.weight", vWeight);
+        SDVariable wo = weightVar(sd, attnPrefix + "o_proj.weight", oWeight);
 
         // Project to Q, K, V: [batch, seq, hidden] -> [batch, seq, proj_dim]
         // Upcast to FP32 inside fp32Mmul to prevent FP16 overflow (hidden=1024 dot products
@@ -1011,9 +1052,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
         INDArray qBias = weights.get(prefix + ".attn_q.bias");
         INDArray kBias = weights.get(prefix + ".attn_k.bias");
         INDArray vBias = weights.get(prefix + ".attn_v.bias");
-        if (qBias != null) q = q.add(sd.var(attnPrefix + "q_proj.bias", qBias));
-        if (kBias != null) k = k.add(sd.var(attnPrefix + "k_proj.bias", kBias));
-        if (vBias != null) v = v.add(sd.var(attnPrefix + "v_proj.bias", vBias));
+        if (qBias != null) q = q.add(weightVar(sd, attnPrefix + "q_proj.bias", qBias));
+        if (kBias != null) k = k.add(weightVar(sd, attnPrefix + "k_proj.bias", kBias));
+        if (vBias != null) v = v.add(weightVar(sd, attnPrefix + "v_proj.bias", vBias));
 
         SDVariable qShapeVar = sharedShapeVector(sd, input, layerIdx, config, actualNumHeads, headDim);
         SDVariable kvShapeVar = sharedShapeVector(sd, input, layerIdx, config, numKVHeads, headDim);
@@ -1032,8 +1073,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 ? sharedRopeFreqsTrig(sd, input, layerIdx, positionOffset, config, weights, headDim)
                 : null;
         if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings() && ropeTrig == null) {
-            SDVariable wQNorm = sd.var("model.layers." + layerIdx + ".self_attn.q_norm.weight", qNormWeight);
-            SDVariable wKNorm = sd.var("model.layers." + layerIdx + ".self_attn.k_norm.weight", kNormWeight);
+            SDVariable wQNorm = weightVar(sd, "model.layers." + physLayer + ".self_attn.q_norm.weight", qNormWeight);
+            SDVariable wKNorm = weightVar(sd, "model.layers." + physLayer + ".self_attn.k_norm.weight", kNormWeight);
             SDVariable[] qkRope = sd.nn().fusedQkNormRope(
                     new String[]{"q_rope_" + layerIdx, "k_rope_" + layerIdx},
                     q, k, wQNorm, wKNorm, positionOffset,
@@ -1043,11 +1084,13 @@ public class LLaMAArchitecture implements ModelArchitecture {
             k = qkRope[1];
         } else {
             if (qNormWeight != null) {
-                q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm", qNormWeight,
+                q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm",
+                        "model.layers." + physLayer + ".self_attn.q_norm.weight", qNormWeight,
                         config.getLayerNormEpsilon());
             }
             if (kNormWeight != null) {
-                k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm", kNormWeight,
+                k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm",
+                        "model.layers." + physLayer + ".self_attn.k_norm.weight", kNormWeight,
                         config.getLayerNormEpsilon());
             }
 
@@ -1107,7 +1150,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             SDVariable positionOffset, SDVariable cachePosition, SDVariable causalMask,
             SDVariable keyCache, SDVariable valueCache) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
         int numHeads = config.getNumAttentionHeads();
         int numKVHeads = config.getNumKVHeads();
         int headDim = config.getHeadDimension();
@@ -1134,18 +1178,18 @@ public class LLaMAArchitecture implements ModelArchitecture {
                     layerIdx, numHeads, numKVHeads, headDim, qOutDim, attnDim, gateDim);
         }
 
-        String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
-        SDVariable wq = sd.var(attnPrefix + "q_proj.weight", qWeight);
-        SDVariable wk = sd.var(attnPrefix + "k_proj.weight", kWeight);
-        SDVariable wv = sd.var(attnPrefix + "v_proj.weight", vWeight);
-        SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
+        String attnPrefix = "model.layers." + physLayer + ".self_attn.";
+        SDVariable wq = weightVar(sd, attnPrefix + "q_proj.weight", qWeight);
+        SDVariable wk = weightVar(sd, attnPrefix + "k_proj.weight", kWeight);
+        SDVariable wv = weightVar(sd, attnPrefix + "v_proj.weight", vWeight);
+        SDVariable wo = weightVar(sd, attnPrefix + "o_proj.weight", oWeight);
 
         // Project Q (includes gate), K, V
         // Upcast to FP32 inside fp32Mmul to prevent FP16 overflow (hidden=1024 dot products
         // easily exceed ?65504 in FP16). Result is cast back to dtype after the multiply.
-        SDVariable qFull = QuantizedLinear.matMul(sd, "q_full_" + layerIdx, input, wq, weights, "blk." + layerIdx + ".attn_q.weight", dtype);
-        SDVariable k = QuantizedLinear.matMul(sd, "k_" + layerIdx, input, wk, weights, "blk." + layerIdx + ".attn_k.weight", dtype);
-        SDVariable v = QuantizedLinear.matMul(sd, "v_" + layerIdx, input, wv, weights, "blk." + layerIdx + ".attn_v.weight", dtype);
+        SDVariable qFull = QuantizedLinear.matMul(sd, "q_full_" + layerIdx, input, wq, weights, prefix + ".attn_q.weight", dtype);
+        SDVariable k = QuantizedLinear.matMul(sd, "k_" + layerIdx, input, wk, weights, prefix + ".attn_k.weight", dtype);
+        SDVariable v = QuantizedLinear.matMul(sd, "v_" + layerIdx, input, wv, weights, prefix + ".attn_v.weight", dtype);
 
         // Split Q into attention Q and gate per-head (interleaved layout):
         // Reference: view(B, L, num_heads, head_dim*2) then chunk along last dim
@@ -1182,8 +1226,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
 
         // Apply QK norms + RoPE in one fused op when both QK norms and RoPE are present
         if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings()) {
-            SDVariable wQNorm = sd.var(attnPrefix + "q_norm_" + layerIdx + ".weight", qNormWeight);
-            SDVariable wKNorm = sd.var(attnPrefix + "k_norm_" + layerIdx + ".weight", kNormWeight);
+            SDVariable wQNorm = weightVar(sd, attnPrefix + "q_norm_" + physLayer + ".weight", qNormWeight);
+            SDVariable wKNorm = weightVar(sd, attnPrefix + "k_norm_" + physLayer + ".weight", kNormWeight);
             SDVariable[] qkRope = sd.nn().fusedQkNormRope(
                     new String[]{"q_rope_" + layerIdx, "k_rope_" + layerIdx},
                     q, k, wQNorm, wKNorm, positionOffset,
@@ -1193,10 +1237,12 @@ public class LLaMAArchitecture implements ModelArchitecture {
             k = qkRope[1];
         } else {
             if (qNormWeight != null) {
-                q = applyHeadNorm(sd, q, attnPrefix + "q_norm_" + layerIdx, qNormWeight, config.getLayerNormEpsilon());
+                q = applyHeadNorm(sd, q, "model.layers." + layerIdx + ".self_attn.q_norm_" + layerIdx,
+                        attnPrefix + "q_norm_" + physLayer + ".weight", qNormWeight, config.getLayerNormEpsilon());
             }
             if (kNormWeight != null) {
-                k = applyHeadNorm(sd, k, attnPrefix + "k_norm_" + layerIdx, kNormWeight, config.getLayerNormEpsilon());
+                k = applyHeadNorm(sd, k, "model.layers." + layerIdx + ".self_attn.k_norm_" + layerIdx,
+                        attnPrefix + "k_norm_" + physLayer + ".weight", kNormWeight, config.getLayerNormEpsilon());
             }
 
             // Apply RoPE after QK norms with dynamic position offset (enables DSP replay)
@@ -1230,7 +1276,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable gatedOut = attnFlat.mul("gated_attn_" + layerIdx, gateActivated);
 
         // Output projection
-        return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, gatedOut, wo, weights, "blk." + layerIdx + ".attn_output.weight", dtype);
+        return QuantizedLinear.matMul(sd, "attn_proj_" + layerIdx, gatedOut, wo, weights, prefix + ".attn_output.weight", dtype);
     }
 
     /**
@@ -1252,8 +1298,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             SDVariable gdnStateIn, SDVariable convStateIn, SDVariable actualSequenceLength) {
 
-        String prefix = "blk." + layerIdx;
-        String attnPrefix = "model.layers." + layerIdx + ".gdn.";
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
+        String attnPrefix = "model.layers." + physLayer + ".gdn.";
 
         // Load all GDN weights
         INDArray qkvGateWeight = weights.get(prefix + ".attn_qkv_gate.weight");
@@ -1388,22 +1435,22 @@ public class LLaMAArchitecture implements ModelArchitecture {
         SDVariable qkv;
         SDVariable fusedZ = null;
         if (qkvGateWeight != null) {
-            SDVariable wQkvGate = sd.var(attnPrefix + "qkv_gate.weight", qkvGateWeight);
+            SDVariable wQkvGate = weightVar(sd, attnPrefix + "qkv_gate.weight", qkvGateWeight);
             SDVariable qkvz = matMulAccumOutput(sd, "gdn_qkvz_" + layerIdx, input, wQkvGate,
-                    weights, "blk." + layerIdx + ".attn_qkv_gate.weight", dtype);
+                    weights, prefix + ".attn_qkv_gate.weight", dtype);
             qkv = qkvz.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qkvDim));
             sd.updateVariableNameAndReference(qkv, "gdn_qkv_" + layerIdx);
             fusedZ = qkvz.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qkvDim, qkvDim + vDim));
             sd.updateVariableNameAndReference(fusedZ, "gdn_gate_proj_" + layerIdx);
         } else {
-            SDVariable wqkv = sd.var(attnPrefix + "qkv.weight", qkvWeight);
+            SDVariable wqkv = weightVar(sd, attnPrefix + "qkv.weight", qkvWeight);
             qkv = matMulAccumOutput(sd, "gdn_qkv_" + layerIdx, input, wqkv,
-                    weights, "blk." + layerIdx + ".attn_qkv.weight", dtype);
+                    weights, prefix + ".attn_qkv.weight", dtype);
         }
 
         // 2. Causal conv1d with SiLU activation
         if (convWeight != null) {
-            SDVariable wConv = sd.var(attnPrefix + "conv.weight", convWeight);
+            SDVariable wConv = weightVar(sd, attnPrefix + "conv.weight", convWeight);
             if (config.isExportRecurrentStatePrefixes()) {
                 // Accepted-prefix capture: emit per-prefix history checkpoints.
                 // Namespaces a per-layer prefix output for the controller's
@@ -1495,17 +1542,17 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
         SDVariable beta;
         if (betaWeight != null) {
-            SDVariable wBeta = sd.var(attnPrefix + "beta.weight", betaWeight);
-            beta = matMulAccumOutput(sd, "gdn_beta_proj_" + layerIdx, input, wBeta, weights, "blk." + layerIdx + ".ssm_beta.weight", dtype);
+            SDVariable wBeta = weightVar(sd, attnPrefix + "beta.weight", betaWeight);
+            beta = matMulAccumOutput(sd, "gdn_beta_proj_" + layerIdx, input, wBeta, weights, prefix + ".ssm_beta.weight", dtype);
         } else if (ssmBa != null) {
-            SDVariable wBa = sd.var(attnPrefix + "ba.weight", ssmBa);
+            SDVariable wBa = weightVar(sd, attnPrefix + "ba.weight", ssmBa);
             // The fused tensor's row h names beta when h % 2g < g: the split gather selects
             // the beta rows, and the projection reads them from one matmul of the whole
             // tensor (the rows the alpha side selects are the complement).
-            beta = matMulAccumOutput(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_ba.weight", dtype);
+            beta = matMulAccumOutput(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, prefix + ".ssm_ba.weight", dtype);
         } else if (ssmBetaAlpha != null) {
-            SDVariable wBa = sd.var(attnPrefix + "beta_alpha", ssmBetaAlpha);
-            beta = matMulAccumOutput(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, "blk." + layerIdx + ".ssm_beta_alpha", dtype);
+            SDVariable wBa = weightVar(sd, attnPrefix + "beta_alpha", ssmBetaAlpha);
+            beta = matMulAccumOutput(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, prefix + ".ssm_beta_alpha", dtype);
         } else {
             throw new IllegalStateException("Layer " + layerIdx + " GDN has no beta source"
                     + " (ssm_beta.weight, ssm_ba.weight or ssm_beta_alpha): the update gate"
@@ -1544,7 +1591,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
                     : shiftGather(valueHeadGather, numGdnHeads);
         }
         SDVariable decayCoefficient = GGMLDTypePolicy.castForAccumulation(
-                sd.var(attnPrefix + "a", ssmA), "gdn_decay_coefficient_" + layerIdx);
+                weightVar(sd, attnPrefix + "a", ssmA), "gdn_decay_coefficient_" + layerIdx);
         if (valueHeadGather != null) {
             // ssm_a and ssm_dt.bias are [n_v] vectors in the stored value-head order.
             decayCoefficient = gatherHeadRows(sd, "gdn_a_gather_" + layerIdx, decayCoefficient,
@@ -1552,23 +1599,23 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
         SDVariable aProj;
         if (alphaWeight != null) {
-            SDVariable wAlpha = sd.var(attnPrefix + "alpha.weight", alphaWeight);
+            SDVariable wAlpha = weightVar(sd, attnPrefix + "alpha.weight", alphaWeight);
             aProj = GGMLDTypePolicy.castForAccumulation(
                     matMulAccumOutput(sd, "gdn_alpha_proj_" + layerIdx, input, wAlpha,
-                            weights, "blk." + layerIdx + ".ssm_alpha.weight", dtype),
+                            weights, prefix + ".ssm_alpha.weight", dtype),
                     "gdn_alpha_proj_accum_" + layerIdx); // [B,L,H]
         } else {
             // One matmul of the fused tensor supplies the alpha rows (the complement of the
             // beta side's gather on the same projection).
             INDArray fusedAlpha = ssmBa != null ? ssmBa : ssmBetaAlpha;
-            SDVariable wBa = sd.var(attnPrefix + (ssmBa != null ? "ba.alpha" : "beta_alpha.alpha"),
+            SDVariable wBa = weightVar(sd, attnPrefix + (ssmBa != null ? "ba.alpha" : "beta_alpha.alpha"),
                     fusedAlpha);
             aProj = GGMLDTypePolicy.castForAccumulation(
                     matMulAccumOutput(sd,
                             ssmBa != null ? "gdn_ba_alpha_proj_" + layerIdx : "gdn_beta_alpha_proj_" + layerIdx,
                             input, wBa, weights,
-                            ssmBa != null ? "blk." + layerIdx + ".ssm_ba.weight"
-                                          : "blk." + layerIdx + ".ssm_beta_alpha", dtype),
+                            ssmBa != null ? prefix + ".ssm_ba.weight"
+                                          : prefix + ".ssm_beta_alpha", dtype),
                     "gdn_alpha_proj_accum_" + layerIdx); // [B,L,H or 2H]
         }
         if (alphaRowGather != null) {
@@ -1576,7 +1623,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
         if (dtBias != null) {
             SDVariable dtBiasAccum = GGMLDTypePolicy.castForAccumulation(
-                    sd.var(attnPrefix + "dt.bias", dtBias), "gdn_dt_bias_" + layerIdx);
+                    weightVar(sd, attnPrefix + "dt.bias", dtBias), "gdn_dt_bias_" + layerIdx);
             if (valueHeadGather != null) {
                 dtBiasAccum = gatherHeadRows(sd, "gdn_dt_bias_gather_" + layerIdx, dtBiasAccum,
                         valueHeadGather, 0);
@@ -1627,7 +1674,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
         // gdnOut is still [B, L, H, D] here
         if (ssmNormWeight != null) {
             // Per-head RMSNorm: normalize along last dim (headDim=128), weight is [128]
-            gdnOut = applyHeadNorm(sd, gdnOut, attnPrefix + "ssm_norm_" + layerIdx,
+            gdnOut = applyHeadNorm(sd, gdnOut, "model.layers." + layerIdx + ".gdn.ssm_norm_" + layerIdx,
+                    attnPrefix + "ssm_norm_" + physLayer + ".weight",
                     ssmNormWeight, config.getLayerNormEpsilon());
         }
         if (fusedZ != null || gateWeight != null) {
@@ -1635,8 +1683,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             if (fusedZ != null) {
                 z = fusedZ;
             } else {
-                SDVariable wGate = sd.var(attnPrefix + "gate.weight", gateWeight);
-                z = matMulAccumOutput(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, "blk." + layerIdx + ".attn_gate.weight", dtype); // [B,L,vDim]
+                SDVariable wGate = weightVar(sd, attnPrefix + "gate.weight", gateWeight);
+                z = matMulAccumOutput(sd, "gdn_gate_proj_" + layerIdx, input, wGate, weights, prefix + ".attn_gate.weight", dtype); // [B,L,vDim]
             }
             SDVariable zReshaped = sd.reshape("gdn_z_reshaped_" + layerIdx, z, vHeadShape); // [B,L,H,headDimV]
             if (valueHeadGather != null) {
@@ -1667,8 +1715,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
         gdnOut = sd.reshape("gdn_flat_" + layerIdx, gdnOut, flatShape);
 
         // 11. Output projection: [B, L, vDim] -> [B, L, hidden]
-        SDVariable wOut = sd.var(attnPrefix + "out.weight", outWeight);
-        return QuantizedLinear.matMul(sd, "gdn_proj_" + layerIdx, gdnOut, wOut, weights, "blk." + layerIdx + ".ssm_out.weight", dtype);
+        SDVariable wOut = weightVar(sd, attnPrefix + "out.weight", outWeight);
+        return QuantizedLinear.matMul(sd, "gdn_proj_" + layerIdx, gdnOut, wOut, weights, prefix + ".ssm_out.weight", dtype);
     }
 
     /**
@@ -1749,7 +1797,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
     private SDVariable buildFusedQKVAttention(SameDiff sd, SDVariable input, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
         int numHeads = config.getNumAttentionHeads();
         int numKVHeads = config.getNumKVHeads();
         int headDim = config.getHeadDimension();
@@ -1774,16 +1823,16 @@ public class LLaMAArchitecture implements ModelArchitecture {
         int kDim = numKVHeads * headDim;
         int vDim = numKVHeads * headDim;
 
-        String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
-        SDVariable wqkv = sd.var(attnPrefix + "qkv_proj.weight", qkvWeight);
-        SDVariable wo = sd.var(attnPrefix + "o_proj.weight", oWeight);
+        String attnPrefix = "model.layers." + physLayer + ".self_attn.";
+        SDVariable wqkv = weightVar(sd, attnPrefix + "qkv_proj.weight", qkvWeight);
+        SDVariable wo = weightVar(sd, attnPrefix + "o_proj.weight", oWeight);
 
         // Upcast to FP32 to prevent FP16 overflow in large fused QKV projections.
         SDVariable qkv = QuantizedLinear.matMul(sd, "qkv_" + layerIdx, input, wqkv, weights, prefix + ".attn_qkv.weight", dtype);
 
         INDArray qkvBias = weights.get(prefix + ".attn_qkv.bias");
         if (qkvBias != null) {
-            qkv = qkv.add(sd.var(attnPrefix + "qkv_proj.bias", qkvBias));
+            qkv = qkv.add(weightVar(sd, attnPrefix + "qkv_proj.bias", qkvBias));
         }
 
         SDVariable q = qkv.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qDim));
@@ -1839,7 +1888,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             boolean enableRuntimeLoraHooks) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
 
         INDArray gateWeight = weights.get(prefix + ".ffn_gate.weight");
         INDArray upWeight = weights.get(prefix + ".ffn_up.weight");
@@ -1850,10 +1900,10 @@ public class LLaMAArchitecture implements ModelArchitecture {
             return input;
         }
 
-        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
-        SDVariable wGate = sd.var(mlpPrefix + "gate_proj.weight", gateWeight);
-        SDVariable wUp = sd.var(mlpPrefix + "up_proj.weight", upWeight);
-        SDVariable wDown = sd.var(mlpPrefix + "down_proj.weight", downWeight);
+        String mlpPrefix = "model.layers." + physLayer + ".mlp.";
+        SDVariable wGate = weightVar(sd, mlpPrefix + "gate_proj.weight", gateWeight);
+        SDVariable wUp = weightVar(sd, mlpPrefix + "up_proj.weight", upWeight);
+        SDVariable wDown = weightVar(sd, mlpPrefix + "down_proj.weight", downWeight);
 
         // Upcast to FP32 to prevent FP16 overflow in large intermediate projections.
         SDVariable gate = QuantizedLinear.matMul(sd, "gate_" + layerIdx, input, wGate, weights, prefix + ".ffn_gate.weight", dtype);
@@ -1881,7 +1931,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
     private SDVariable buildGELUFFN(SameDiff sd, SDVariable input, int layerIdx,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
 
         INDArray upWeight = weights.get(prefix + ".ffn_up.weight");
         INDArray downWeight = weights.get(prefix + ".ffn_down.weight");
@@ -1891,9 +1942,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
             return input;
         }
 
-        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
-        SDVariable wUp = sd.var(mlpPrefix + "up_proj.weight", upWeight);
-        SDVariable wDown = sd.var(mlpPrefix + "down_proj.weight", downWeight);
+        String mlpPrefix = "model.layers." + physLayer + ".mlp.";
+        SDVariable wUp = weightVar(sd, mlpPrefix + "up_proj.weight", upWeight);
+        SDVariable wDown = weightVar(sd, mlpPrefix + "down_proj.weight", downWeight);
 
         // Upcast to FP32 to prevent FP16 overflow in large intermediate projections.
         SDVariable up = QuantizedLinear.matMul(sd, "up_" + layerIdx, input, wUp, weights, prefix + ".ffn_up.weight", dtype);
@@ -1908,10 +1959,11 @@ public class LLaMAArchitecture implements ModelArchitecture {
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             INDArray routerGateWeight) {
 
-        String prefix = "blk." + layerIdx;
-        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
+        String mlpPrefix = "model.layers." + physLayer + ".mlp.";
 
-        SDVariable gate = sd.var(mlpPrefix + "gate.weight", routerGateWeight);
+        SDVariable gate = weightVar(sd, mlpPrefix + "gate.weight", routerGateWeight);
         // Router logits: small dimension (num_experts), FP32 cast still avoids NaN in softmax
         SDVariable routerLogits = QuantizedLinear.matMul(sd, "router_logits_" + layerIdx, input, gate, weights, prefix + ".ffn_gate_inp.weight", dtype);
         SDVariable routerWeights = sd.nn.softmax("router_weights_" + layerIdx, routerLogits, -1);
@@ -1951,7 +2003,8 @@ public class LLaMAArchitecture implements ModelArchitecture {
     private SDVariable buildExpertSwiGLU(SameDiff sd, SDVariable input, int layerIdx,
             String expertId, Map<String, INDArray> weights, DataType dtype) {
 
-        String prefix = "blk." + layerIdx;
+        int physLayer = physicalWeightLayer(layerIdx);
+        String prefix = "blk." + physLayer;
         String weightSuffix = "shared".equals(expertId) ? "_shexp" : "." + expertId;
         String nameSuffix = "_" + layerIdx + "_e" + expertId;
 
@@ -1964,10 +2017,10 @@ public class LLaMAArchitecture implements ModelArchitecture {
             return input;
         }
 
-        String mlpPrefix = "model.layers." + layerIdx + ".mlp.expert_" + expertId + ".";
-        SDVariable wGate = sd.var(mlpPrefix + "gate_proj.weight", gateW);
-        SDVariable wUp = sd.var(mlpPrefix + "up_proj.weight", upW);
-        SDVariable wDown = sd.var(mlpPrefix + "down_proj.weight", downW);
+        String mlpPrefix = "model.layers." + physLayer + ".mlp.expert_" + expertId + ".";
+        SDVariable wGate = weightVar(sd, mlpPrefix + "gate_proj.weight", gateW);
+        SDVariable wUp = weightVar(sd, mlpPrefix + "up_proj.weight", upW);
+        SDVariable wDown = weightVar(sd, mlpPrefix + "down_proj.weight", downW);
 
         // Upcast to FP32 to prevent FP16 overflow in large expert projections.
         SDVariable g = QuantizedLinear.matMul(sd, "gate" + nameSuffix, input, wGate, weights, prefix + ".ffn_gate" + weightSuffix + ".weight", dtype);

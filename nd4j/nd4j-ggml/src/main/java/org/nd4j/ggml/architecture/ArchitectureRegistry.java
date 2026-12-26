@@ -87,10 +87,6 @@ public class ArchitectureRegistry {
             "the Mamba-2 recurrence (ssm_in/ssm_conv1d/ssm_a/ssm_dt/ssm_d/ssm_out interleaved with attention, "
                     + "llama.cpp llm_arch_is_hybrid): GraniteArchitecture has no mamba or ssm code at all";
 
-    private static final String DSA_INDEXER =
-            "the DeepSeek-style sparse attention indexer (the attention.indexer.* KV family: head_count, "
-                    + "key_length, top_k, block_size, local_blocks, kpool, and its per-layer tensors)";
-
     private static final String ALTUP =
             "gemma3n's AltUp/Laurel correction (blk.N.altup_* and laurel tensors): no nd4j-ggml builder "
                     + "reads them (GemmaArchitecture handles per-layer embeddings but has no altup code)";
@@ -126,7 +122,6 @@ public class ArchitectureRegistry {
             Map.entry("graniteswitch", List.of(ROUTED_EXPERTS)),
             Map.entry("granite_swa", List.of(SLIDING_WINDOW)),
             Map.entry("mistral3", List.of(ATTENTION_TEMPERATURE_SCALE, REALTIME_ADA_NORM)),
-            Map.entry("glm-dsa", List.of(DSA_INDEXER, ROUTED_EXPERTS)),
             Map.entry("gemma3n", List.of(ALTUP)));
 
     static {
@@ -139,6 +134,18 @@ public class ArchitectureRegistry {
         register(new GemmaArchitecture());
         register(new NemotronArchitecture());
         register(new LFM2Architecture());
+        // Liquid AI LFM-3 (GGUF "lfm3"): 3-way hybrid conv(L=7) + SWA + full_attention (zero-tail partial RoPE) + head gate + sandwich norms
+        register(new LFM3Architecture());
+        // ByteDance Seed Ouro (GGUF "ouro"): looped universal transformer with sandwich norms and between-loop output norm
+        register(new OuroArchitecture());
+        // HRM-Text (GGUF "hrm_text"): alternating low/high transformer stacks with weightless norms and sigmoid-gated GQA
+        register(new HrmTextArchitecture());
+        // SenseNova-Loop (GGUF "sensenova_loop"): looped Qwen3.5 hybrid backbone + manifold-constrained hyper-connections (mHC)
+        register(new SenseNovaLoopArchitecture());
+        // Thinking Machines Lab Inkling-2 & Inkling-2-Loop (GGUF "inkling2", "inkling2_loop"): Block AttnRes + rel-bias zero-sink attn + SiTU MoE + cross-pass loop controller
+        register(new Inkling2Architecture());
+        // Z.ai GLM-5 / GLM-5.1 / GLM-5.2 (GGUF "glm-dsa") and GLM-5.4 (GGUF "glm-loop"): MLA + Lightning Indexer DSA + optional 2-cycle SWA loop + boundary gates + MoE
+        register(new GlmLoopArchitecture());
         register(new OLMoArchitecture());
         register(new PhiArchitecture());
         register(new OpenELMArchitecture());
@@ -159,6 +166,8 @@ public class ArchitectureRegistry {
         register(new MuseGlimmerArchitecture());
         // Meta Muse Glimmer 1.0/1.5 Vision Encoder + Multimodal Adapter/Projection (GGUF mmproj "clip" + projector_type "muse_glimmer"/"muse_glimmer_1_5")
         register(new MuseGlimmerVisionArchitecture());
+        // Mistral 5 / NemoChonk (GGUF "nemochonk"): 3-stream wide residual + GDP (Householder r=3) + NoPE MQA + DSA indexer + clamped ReLU^2 + Shortcut Latent MoE + MTP
+        register(new NemoChonkArchitecture());
         register(new GenericArchitecture());
     }
 
