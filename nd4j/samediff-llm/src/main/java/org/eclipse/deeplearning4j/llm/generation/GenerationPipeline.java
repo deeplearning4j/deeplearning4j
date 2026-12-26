@@ -8492,6 +8492,24 @@ public class GenerationPipeline implements AutoCloseable {
         } else {
             shape = deriveRecurrentStateShape(decoder, pair.inputName);
         }
+        if ((shape == null || shape.length == 0) && !pair.isQsaKeyCache() && decoder.hasVariable(pair.inputName)) {
+            long[] declared = decoder.getVariable(pair.inputName).getShape();
+            if (declared != null && declared.length >= 2) {
+                boolean innerConcrete = true;
+                for (int d = 1; d < declared.length; d++) {
+                    if (declared[d] <= 0) {
+                        innerConcrete = false;
+                        break;
+                    }
+                }
+                if (innerConcrete) {
+                    shape = Arrays.copyOf(declared, declared.length);
+                    if (shape[0] <= 0) {
+                        shape[0] = 1L;
+                    }
+                }
+            }
+        }
         if (shape == null || shape.length == 0) {
             StringBuilder consumers = new StringBuilder();
             Variable var = decoder.getVariables().get(pair.inputName);
@@ -8534,6 +8552,17 @@ public class GenerationPipeline implements AutoCloseable {
             // The state has one [D_k, D_v] matrix per VALUE head; Q/K may carry fewer
             // (grouped) heads, shared by consecutive value heads.
             return new long[]{1, vDims[0], qDims[1], vDims[1]};
+        }
+        // NemoChonk GDP feeds gated_delta_rule from gdp_prepare_inputs (iArgs: [H, D_k, D_v, r]).
+        Variable qVar = sd.getVariables().get(inputNames[0]);
+        if (qVar != null && qVar.getOutputOfOp() != null) {
+            DifferentialFunction prod = sd.getOpById(qVar.getOutputOfOp());
+            if (prod instanceof CustomOp && "gdp_prepare_inputs".equals(prod.opName())) {
+                long[] iArgs = ((CustomOp) prod).iArgs();
+                if (iArgs != null && iArgs.length >= 3 && iArgs[0] > 0 && iArgs[1] > 0 && iArgs[2] > 0) {
+                    return new long[]{1, iArgs[0], iArgs[1], iArgs[2]};
+                }
+            }
         }
         log.warn("[state-shape] Could not resolve Q/V dims for GDN state '{}'", stateName);
         return null;

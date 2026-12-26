@@ -5284,8 +5284,9 @@ bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* context,
         !gate->isSameShape(up) || !gate->isSameShape(deferredOutput) || gate->rankOf() < 2) {
         return reject("shape");
     }
-    if (gate->ordering() != 'c' || up->ordering() != 'c' || deferredOutput->ordering() != 'c' ||
-        gate->ews() != 1 || up->ews() != 1 || deferredOutput->ews() != 1) {
+    if (!kernelspec::VendorTensorLayout::fromShapeInfo(gate->shapeInfo()).isDenseC() ||
+        !kernelspec::VendorTensorLayout::fromShapeInfo(up->shapeInfo()).isDenseC() ||
+        !kernelspec::VendorTensorLayout::fromShapeInfo(deferredOutput->shapeInfo()).isDenseC()) {
         return reject("layout");
     }
     if (deferredOutput->dataBuffer() == nullptr) {

@@ -1197,8 +1197,10 @@ public class SameDiffSerializer {
                         long bytesWritten = 0;
                         // Fast contiguous native-pointer chunked path: supports >2 GiB tensors (e.g. 11.5 GiB
                         // packed Qwen4 PLE) with 64-bit pointer offsets, zero reshape(length) 9B-dim limit hits,
-                        // and zero per-chunk NDArray dup allocations.
-                        Pointer rawPtr = (!arr.isView() && arr.elementWiseStride() == 1) ? buffer.pointer() : null;
+                        // and zero per-chunk NDArray dup allocations. Note: BaseNDArray.elementWiseStride()
+                        // returns 0 unconditionally, so contiguity is checked via Shape.hasDefaultStridesForShape.
+                        Pointer rawPtr = (!arr.isView() && arr.ordering() == 'c' && Shape.hasDefaultStridesForShape(arr))
+                                ? buffer.pointer() : null;
                         if (rawPtr != null && rawPtr.address() != 0L) {
                             Nd4j.getAffinityManager().ensureLocation(arr, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
                             rawPtr = buffer.pointer();
