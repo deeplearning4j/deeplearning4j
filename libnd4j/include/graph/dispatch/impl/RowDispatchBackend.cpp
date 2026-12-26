@@ -11,6 +11,7 @@
 #include <graph/RoutingPolicySegmentHelpers.h>
 #include <graph/kernelspec/EmissionProbe.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/RuntimeOracles.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/dispatch/LaneSegmentAdmission.h>
 #include <graph/kernelspec/RowDispatch.h>
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <mutex>
 #include <unordered_map>
 
 namespace sd {
@@ -1274,6 +1276,33 @@ std::string firstUnrecordedExternalInputRejection(const GraphBackendRequest& req
   return "";
 }
 
+constexpr size_t kMaxPersistentLaneAdmitCacheEntries = 4096;
+
+struct PersistentLaneAdmitCache {
+  std::mutex mutex;
+  std::unordered_map<std::string, LaneMemberMemoValue> entries;
+};
+
+PersistentLaneAdmitCache& persistentLaneAdmitCache() {
+  static auto* cache = new PersistentLaneAdmitCache();
+  return *cache;
+}
+
+std::string buildPersistentLaneAdmitKey(const kernelspec::RegisteredLaneTables& entry,
+                                        const kernelspec::RowDispatch& member,
+                                        const std::string& rawMemberKey) {
+  const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
+  const std::string devKey = (active != nullptr ? *active : member.slot.device).profileKey();
+  std::string out;
+  out.reserve(sizeof(entry.accessor) + sizeof(size_t) + devKey.size() + rawMemberKey.size());
+  out.append(reinterpret_cast<const char*>(&entry.accessor), sizeof(entry.accessor));
+  const size_t devLen = devKey.size();
+  out.append(reinterpret_cast<const char*>(&devLen), sizeof(devLen));
+  out.append(devKey);
+  out.append(rawMemberKey);
+  return out;
+}
+
 std::string admitSlotMemberOnLaneMemoized(
     const kernelspec::RegisteredLaneTables& entry, const kernelspec::RowDispatch& member, const NativeSlot& slot,
     bool* nativeRegion, std::unordered_map<std::string, LaneMemberMemoValue>& memo, std::string& keyBuf,
@@ -1283,7 +1312,8 @@ std::string admitSlotMemberOnLaneMemoized(
   bool region = false;
   std::string admWhy;
   if (memoEligible) {
-    if (keyPrefix != nullptr && !keyPrefix->empty()) {
+    const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
+    if (prefixLen > 0) {
       keyBuf.insert(0, *keyPrefix);
     }
     auto it = memo.find(keyBuf);
@@ -1291,8 +1321,34 @@ std::string admitSlotMemberOnLaneMemoized(
       admWhy = it->second.rejection;
       region = it->second.nativeRegion;
     } else {
-      std::string supply;
-      admWhy = kernelspec::admitMemberOnLane(entry, member, &region, &supply).text();
+      const bool usePersistent = kernelspec::probeDepth() == 0 && !kernelspec::kernelSpecCensusAbsorbsDefect() &&
+                                 kernelspec::boundEmissionOracleTape() == nullptr &&
+                                 member.slot.compilation.artifactOutputDirectory.empty();
+      bool persistentHit = false;
+      std::string persistentKey;
+      if (usePersistent) {
+        const std::string rawMemberKey = prefixLen > 0 ? keyBuf.substr(prefixLen) : keyBuf;
+        persistentKey = buildPersistentLaneAdmitKey(entry, member, rawMemberKey);
+        auto& pcache = persistentLaneAdmitCache();
+        std::lock_guard<std::mutex> lock(pcache.mutex);
+        auto pit = pcache.entries.find(persistentKey);
+        if (pit != pcache.entries.end()) {
+          admWhy = pit->second.rejection;
+          region = pit->second.nativeRegion;
+          persistentHit = true;
+        }
+      }
+      if (!persistentHit) {
+        std::string supply;
+        admWhy = kernelspec::admitMemberOnLane(entry, member, &region, &supply).text();
+        if (usePersistent) {
+          auto& pcache = persistentLaneAdmitCache();
+          std::lock_guard<std::mutex> lock(pcache.mutex);
+          if (pcache.entries.size() < kMaxPersistentLaneAdmitCacheEntries) {
+            pcache.entries.emplace(std::move(persistentKey), LaneMemberMemoValue{admWhy, region});
+          }
+        }
+      }
       memo.emplace(keyBuf, LaneMemberMemoValue{admWhy, region});
     }
   } else {
@@ -2447,9 +2503,16 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
       }
       return it->second.rejection;
     }
-    return admitSlotMemberOnRegisteredLane(engine, dispatchLaneSlot(device, request, slots, slotIndex, total),
-                                           slots[slotIndex])
-        .text();
+    kernelspec::RowDispatch dispatched = dispatchLaneSlot(device, request, slots, slotIndex, total);
+    kernelspec::RegisteredLaneTables slotTables;
+    if (!kernelspec::kernelSpecCensusAbsorbsDefect() && request.artifactOutputDirectory.empty() &&
+        kernelspec::findLaneTables(engine, slotTables)) {
+      std::unordered_map<std::string, LaneMemberMemoValue> localMemo;
+      std::string keyBuf;
+      keyBuf.reserve(512);
+      return admitSlotMemberOnLaneMemoized(slotTables, dispatched, slots[slotIndex], nullptr, localMemo, keyBuf);
+    }
+    return admitSlotMemberOnRegisteredLane(engine, dispatched, slots[slotIndex]).text();
   } catch (const std::exception& e) {
     if (!kernelspec::kernelSpecCensusAbsorbsDefect()) throw;
     return std::string(engine) + " slot admission failed: " + e.what();

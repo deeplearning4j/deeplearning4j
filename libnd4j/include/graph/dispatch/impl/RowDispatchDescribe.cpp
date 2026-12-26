@@ -1073,7 +1073,17 @@ class DescribedSampleStoragePool {
     }
     // The buffer NDArray's allocating constructor makes for this input (NDArray.hXX:775), never workspace-owned
     // (describeRowSample keeps fresh storage under a workspace-bound default context).
+    // On Vulkan, DescribedSampleStorage only serves host-side shape functions and host value reads (never GPU
+    // kernels); using host-only primary storage avoids thousands of Vulkan device allocations, vkCmdFillBuffer
+    // submissions, and GPU->host syncToPrimary stalls during KernelSpec registration and probe description.
+#if defined(SD_VULKAN)
+    DataBuffer* buffer = new DataBuffer(static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                                        static_cast<size_t>(std::get<2>(key)),
+                                        static_cast<DataType>(std::get<1>(key)), false, false, nullptr);
+    buffer->allocatePrimary();
+#else
     DataBuffer* buffer = new DataBuffer(std::get<2>(key), static_cast<DataType>(std::get<1>(key)), nullptr);
+#endif
     size_t entries = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -1159,7 +1169,13 @@ class DescribedSampleStorage {
     DataBuffer* buffer = describedSampleStoragePool().checkOut(key);
     borrowed_.emplace_back(key, buffer);
     // The allocating constructor's nullify (NDArray.hXX:779), on every check-out.
+#if defined(SD_VULKAN)
+    if (buffer->primary() == nullptr) buffer->allocatePrimary();
+    if (buffer->primary() != nullptr && bytes > 0) std::memset(buffer->primary(), 0, static_cast<size_t>(bytes));
+    buffer->writePrimary();
+#else
     buffer->setToZeroBuffers();
+#endif
     return new NDArray(buffer, arrayInfo, launch, 0, false);
   }
 
@@ -1184,7 +1200,9 @@ static std::string buildNativeSampleCall(const KernelSpec& row, DataType dtype, 
                                          RowSampleInstance& instance, int& n,
                                          const OperandTypeOverride* operandType = nullptr,
                                          const SampleInputFill* fill = nullptr,
-                                         DescribedSampleStorage* described = nullptr);
+                                         DescribedSampleStorage* described = nullptr,
+                                         NativeSampleCallIdentity* earlyRejectCall = nullptr,
+                                         bool* earlyRejected = nullptr);
 
 // buildRowSampleInstance with buildNativeSampleCall's optional operand type and input fill.
 static void buildTypedRowSampleInstance(const KernelSpec& row, DataType dtype, const DeviceProfile& device,
@@ -1339,15 +1357,18 @@ DataType evaluateNativeRowSampleOutputType(const KernelSpec& row, DataType dtype
     RowSampleInstance instance;
     int n = 0;
     bool built = false;
+    bool earlyRejected = false;
     try {
       // The probe asks native a question; an exception is its answer, not the caller's error.
       const ErrorContextProbeGuard callerError;
-      built = buildNativeSampleCall(row, dtype, ProbeExtents{}, instance, n, nullptr, nullptr, &storage).empty();
+      built = buildNativeSampleCall(row, dtype, ProbeExtents{}, instance, n, nullptr, nullptr, &storage,
+                                    &call, &earlyRejected)
+                  .empty();
     } catch (const std::exception&) {
       built = false;
     }
     // The call native was asked, whatever it answered: the oracle's query names it.
-    call = nativeSampleCallIdentityOf(instance);
+    if (!earlyRejected) call = nativeSampleCallIdentityOf(instance);
     if (!built) return DataType::UNKNOWN;
     const DataType written =
         storage.outputInfos.empty() ? dtype : ArrayOptions::dataType(storage.outputInfos[0]);
@@ -1431,7 +1452,9 @@ static void applySampleOperandRelations(const KernelSpec& row, NDArray* const* i
 static std::string buildNativeSampleCall(const KernelSpec& row, DataType dtype, const ProbeExtents& extents,
                                          RowSampleInstance& instance, int& n,
                                          const OperandTypeOverride* operandType, const SampleInputFill* fill,
-                                         DescribedSampleStorage* described) {
+                                         DescribedSampleStorage* described,
+                                         NativeSampleCallIdentity* earlyRejectCall,
+                                         bool* earlyRejected) {
   buildKernelCoverageProbeSlot(&row, instance.slot);
   // A row whose DArgs select its output type (KernelSpec::sampleDTypeArgumentCount: tri, sequence_mask) has output 0
   // as its dtype cell (kernelCoverageDtypeCell), so each DArg binds the census dtype: the sample is the call a caller
@@ -1503,6 +1526,41 @@ static std::string buildNativeSampleCall(const KernelSpec& row, DataType dtype, 
       const auto outputSize = DataTypeUtils::sizeOf(target);
       if (inputSize > 0 && inputSize < outputSize)
         operandShapes[0].push_back(static_cast<LongType>(outputSize / inputSize));
+    }
+  }
+
+  // Fast-path for oracle-only type probes (evaluateNativeRowSampleOutputType): check the op
+  // descriptor's input dtype admission BEFORE allocating ShapeInfos, NDArrays, DataBuffers, or
+  // running sample fills. When rejected, populate earlyRejectCall with the exact same identity
+  // nativeSampleCallIdentityOf(instance) would emit so catalogEmissionOracleTape() is bit-exact.
+  if (earlyRejectCall != nullptr && instance.slot.ident.op != nullptr) {
+    if (sd::ops::OpDescriptor* inputDescriptor = instance.slot.ident.op->getOpDescriptor()) {
+      std::string earlyWhy;
+      const SlotPolicyArguments callArgs = slotPolicyArguments(instance.slot.args);
+      for (int i = 0; i < n && earlyWhy.empty(); ++i) {
+        const DataType type = types[static_cast<size_t>(i)];
+        if (sd::ops::admitInputDataType(*inputDescriptor, i, type, types,
+                                        static_cast<int>(callArgs.iArgs.size()), callArgs.bArgs) !=
+            sd::ops::InputDataTypeAdmission::ADMITTED)
+          earlyWhy = row.name + ": native reads input " + std::to_string(i) + " typed " +
+                     DataTypeUtils::asString(type) + " as numbers (STRING_READ_AS_NUMBER)";
+        else if (!sd::ops::admitLegalizedInputDataType(*inputDescriptor, i, type, types, nullptr,
+                                                       callArgs.iArgs, callArgs.tArgs, callArgs.bArgs))
+          earlyWhy = row.name + ": native's op descriptor does not admit input " + std::to_string(i) + " typed " +
+                     DataTypeUtils::asString(type);
+      }
+      if (!earlyWhy.empty()) {
+        *earlyRejectCall = nativeSampleCallIdentityOf(instance);
+        earlyRejectCall->inputTypes.reserve(static_cast<size_t>(n));
+        earlyRejectCall->inputShapes.reserve(static_cast<size_t>(n));
+        for (int i = 0; i < n; ++i) {
+          earlyRejectCall->inputTypes.push_back(types[static_cast<size_t>(i)]);
+          earlyRejectCall->inputShapes.push_back(
+              static_cast<size_t>(i) < operandShapes.size() ? operandShapes[static_cast<size_t>(i)] : uniformShape);
+        }
+        if (earlyRejected != nullptr) *earlyRejected = true;
+        return earlyWhy;
+      }
     }
   }
 

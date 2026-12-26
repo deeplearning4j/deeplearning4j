@@ -9370,15 +9370,12 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
         // Native 32-bit / 64-bit Q4_K fast path (144 B = 36 u32 words = 18 vec2i32):
         // On 16-lane subgroups (ARM Mali-G715) with vector<2xi32>, replaces 2 strided 32-bit
         // qs loads with ONE contiguous 128-byte 64-bit warp burst (blkVec2Base + 2 + lane),
-        // hoisted right next to hdrPair so the 128B DRAM burst overlaps behind header decode
-        // and the 10 subgroup shuffles (+0 peak regs at the FMA loop, splitting a0Arr/a1Arr).
+        // keeping qPair local to the FMA loop (v206/v207 schedule; hoisting qPair across
+        // header decode + 10 subgroup shuffles regressed Mali-G715 Q4_K +7-10% in Build #251).
         mlir::Value dWord, w1, w2, w3;
-        mlir::Value qPair;
         if (wIsVec2I32) {
           const mlir::Value hdrPair = rewriter.create<mlir::memref::LoadOp>(
               loc, wMem, mlir::ValueRange{addIdx(blkByteBase, laneMod2)});
-          qPair = rewriter.create<mlir::memref::LoadOp>(
-              loc, wMem, mlir::ValueRange{addIdx(blkByteBase, addIdx(idxConst(2), lane))});
           const mlir::Value h0 = rewriter.create<mlir::vector::ExtractOp>(loc, hdrPair, llvm::ArrayRef<int64_t>{0});
           const mlir::Value h1 = rewriter.create<mlir::vector::ExtractOp>(loc, hdrPair, llvm::ArrayRef<int64_t>{1});
           dWord = shufIdx(h0, i32Const(0));
@@ -9445,6 +9442,8 @@ mlir::LogicalResult emitVulkanDirectGgmlQmatmulCollapsed(
 
         mlir::Value qWords[2];
         if (wIsVec2I32) {
+          const mlir::Value qPair = rewriter.create<mlir::memref::LoadOp>(
+              loc, wMem, mlir::ValueRange{addIdx(blkByteBase, addIdx(idxConst(2), lane))});
           qWords[0] = rewriter.create<mlir::vector::ExtractOp>(loc, qPair, llvm::ArrayRef<int64_t>{0});
           qWords[1] = rewriter.create<mlir::vector::ExtractOp>(loc, qPair, llvm::ArrayRef<int64_t>{1});
         }
@@ -27188,9 +27187,9 @@ namespace {
 // path for cols <= 128 (0 sWarp, 0 barriers, 16x fewer threads on Qwen3.5's 54 head-wise norms/tok).
 // v207: 2x K-unrolled double-buffered 128-bit load schedule + u-outer 2-reg aVec unpack for
 // Mali-G715 FP16 lm_head (doubles DRAM MLP to 4 concurrent 128-bit B bursts while staying <=28 regs).
-// v208: Hoist 128B vector<2xi32> qPair weight burst next to hdrPair in Mali-G715 Q4_K ggml_qmatmul
-// so the 128B DRAM fetch overlaps behind header decode + 10 subgroup shuffles (+0 peak FMA regs).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v208";
+// v208: Hoist 128B vector<2xi32> qPair weight burst next to hdrPair in Mali-G715 Q4_K ggml_qmatmul.
+// v209: Revert v208 qPair hoist (Build #251 proved +7-10% Mali-G715 Q4_K regression), restoring v206/v207 schedule.
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v209";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
