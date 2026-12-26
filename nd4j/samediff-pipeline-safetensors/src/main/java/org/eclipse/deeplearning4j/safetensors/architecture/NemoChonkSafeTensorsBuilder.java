@@ -621,6 +621,27 @@ public class NemoChonkSafeTensorsBuilder implements SafeTensorsArchitecture {
         if (!src.containsKey(expPrefix + "0.w1.weight")) {
             return;
         }
+        // Keep SafeTensors PackMxfp4RoutedExperts natively packed (U8 + U8 UE8M0) on GPU — zero CPU
+        // dequantization and 4x smaller VRAM; executed directly by native moe_indexed_ffn.
+        INDArray w1Zero = src.get(expPrefix + "0.w1.weight");
+        INDArray s1Zero = src.get(expPrefix + "0.w1.weight_scale");
+        INDArray w2Zero = src.get(expPrefix + "0.w2.weight");
+        INDArray s2Zero = src.get(expPrefix + "0.w2.weight_scale");
+        if (w1Zero != null && w1Zero.dataType() == DataType.UINT8
+                && s1Zero != null && s1Zero.dataType() == DataType.UINT8
+                && w2Zero != null && w2Zero.dataType() == DataType.UINT8
+                && s2Zero != null && s2Zero.dataType() == DataType.UINT8) {
+            out.put(bp + "ffn_up_exps.weight",
+                    stackUint8Experts(src, expPrefix, "w1.weight", numExperts, releaseConsumed));
+            out.put(bp + "ffn_up_exps.weight_scale",
+                    stackUint8Experts(src, expPrefix, "w1.weight_scale", numExperts, releaseConsumed));
+            out.put(bp + "ffn_down_exps.weight",
+                    stackUint8Experts(src, expPrefix, "w2.weight", numExperts, releaseConsumed));
+            out.put(bp + "ffn_down_exps.weight_scale",
+                    stackUint8Experts(src, expPrefix, "w2.weight_scale", numExperts, releaseConsumed));
+            return;
+        }
+
         INDArray[] w1List = new INDArray[numExperts];
         INDArray[] w2List = new INDArray[numExperts];
         for (int e = 0; e < numExperts; e++) {
@@ -634,6 +655,40 @@ public class NemoChonkSafeTensorsBuilder implements SafeTensorsArchitecture {
             w1List[e].close();
             w2List[e].close();
         }
+    }
+
+    private static INDArray stackUint8Experts(Map<String, INDArray> src, String expPrefix, String suffix,
+                                              int numExperts, boolean releaseConsumed) {
+        INDArray first = src.get(expPrefix + "0." + suffix);
+        if (first == null) {
+            throw new IllegalStateException("Missing NemoChonk packed MXFP4 expert tensor: " + expPrefix + "0." + suffix);
+        }
+        long rows = first.size(0);
+        long cols = first.size(1);
+        long sliceBytes = rows * cols;
+        INDArray stacked = Nd4j.create(DataType.UINT8, numExperts, rows, cols);
+        BytePointer dstPtr = new BytePointer(stacked.data().addressPointer());
+        byte[] tmp = new byte[(int) sliceBytes];
+        for (int e = 0; e < numExperts; e++) {
+            String key = expPrefix + e + "." + suffix;
+            INDArray t = src.get(key);
+            if (t == null || t.dataType() != DataType.UINT8 || t.size(0) != rows || t.size(1) != cols) {
+                stacked.close();
+                throw new IllegalStateException("Invalid MXFP4 expert tensor at " + key);
+            }
+            INDArray contig = (t.ordering() == 'c' && !t.isView()) ? t : t.dup('c');
+            Nd4j.getAffinityManager().ensureLocation(contig, AffinityManager.Location.HOST);
+            new BytePointer(contig.data().addressPointer()).get(tmp);
+            dstPtr.position((long) e * sliceBytes).put(tmp);
+            if (contig != t) {
+                contig.close();
+            }
+            if (releaseConsumed) {
+                closeRemoved(src, key);
+            }
+        }
+        Nd4j.getAffinityManager().tagLocation(stacked, AffinityManager.Location.HOST);
+        return stacked;
     }
 
     private static INDArray loadExpertMatrix(Map<String, INDArray> src, String prefix,

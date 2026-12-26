@@ -40,7 +40,10 @@ import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
@@ -154,6 +157,25 @@ public class NemoChonkArchitectureContractTest {
         SameDiff stGraph = loader.loadModel(modelDir.toFile(), loadCfg);
         assertNotNull(stGraph);
 
+        // Verify PackMxfp4RoutedExperts stayed natively packed UINT8 + UE8M0 (zero CPU dequantization!)
+        assertEquals(DataType.UINT8, stGraph.getVariable("blk.1.ffn_up_exps.weight").getArr().dataType(),
+                "Routed MXFP4 w1 must remain packed UINT8 on GPU");
+        assertEquals(DataType.UINT8, stGraph.getVariable("blk.1.ffn_up_exps.weight_scale").getArr().dataType(),
+                "Routed MXFP4 w1 scale must remain packed UINT8 UE8M0");
+        assertEquals(DataType.UINT8, stGraph.getVariable("blk.1.ffn_down_exps.weight").getArr().dataType(),
+                "Routed MXFP4 w2 must remain packed UINT8 on GPU");
+        assertEquals(DataType.UINT8, stGraph.getVariable("blk.1.ffn_down_exps.weight_scale").getArr().dataType(),
+                "Routed MXFP4 w2 scale must remain packed UINT8 UE8M0");
+        int moeIndexedCount = 0, moeRouterCount = 0, fusedLnCount = 0;
+        for (SameDiffOp op : stGraph.getOps().values()) {
+            if (op.getOp() instanceof MoeIndexedFfn) moeIndexedCount++;
+            if (op.getOp() instanceof MoeTopkSigmoid) moeRouterCount++;
+            if (op.getOp() instanceof FusedLayerNorm) fusedLnCount++;
+        }
+        assertTrue(moeIndexedCount >= 2, "Expected native MoeIndexedFfn ops (trunk + MTP), got " + moeIndexedCount);
+        assertTrue(moeRouterCount >= 2, "Expected native MoeTopkSigmoid ops (trunk + MTP), got " + moeRouterCount);
+        assertTrue(fusedLnCount >= 2, "Expected native FusedLayerNorm ops (DSA indexer), got " + fusedLnCount);
+
         // 2. Build the direct GGUF graph from the same underlying weights
         GGMLMetadata ggufMeta = buildGgufMetadata("score", 0.0f, true);
         SameDiff ggufGraph = new NemoChonkArchitecture().buildGraph(
@@ -237,6 +259,193 @@ public class NemoChonkArchitectureContractTest {
         double normB = Math.sqrt(refLogits.mul(refLogits).sumNumber().doubleValue());
         double cosine = dot / Math.max(1e-12, normA * normB);
         assertTrue(cosine > 0.90, "NVFP4-Spark vs dense reference cosine similarity too low: " + cosine);
+    }
+
+    @Test
+    @DisplayName("MoeTopkSigmoid matches exact reference across legacy, score-space, and logit-space bias modes")
+    void moeTopkSigmoidAllBiasModesExact() {
+        Nd4j.getRandom().setSeed(12345L);
+        int numExperts = 16;
+        int topK = 4;
+        float routingScale = 2.5f;
+        float normEps = 1e-20f;
+        INDArray logits = Nd4j.randn(DataType.FLOAT, 2, 10, numExperts);
+        INDArray bias = Nd4j.randn(DataType.FLOAT, numExperts).mul(0.3f);
+
+        for (int biasMode : new int[]{0, 1, 2}) {
+            INDArray[] outs = Nd4j.exec(new MoeTopkSigmoid(
+                    logits, bias, topK, true, biasMode, routingScale, normEps));
+            INDArray scores = outs[0].reshape(-1, topK);
+            INDArray indices = outs[1].reshape(-1, topK);
+            INDArray flatLogits = logits.reshape(-1, numExperts);
+
+            int numTokens = (int) flatLogits.size(0);
+            for (int t = 0; t < numTokens; t++) {
+                double[] probs = new double[numExperts];
+                double[] sel = new double[numExperts];
+                Integer[] order = new Integer[numExperts];
+                for (int e = 0; e < numExperts; e++) {
+                    double l = flatLogits.getFloat(t, e);
+                    double b = bias.getFloat(e);
+                    if (biasMode == 0) {
+                        probs[e] = 1.0 / (1.0 + Math.exp(-(l + b)));
+                        sel[e] = probs[e];
+                    } else if (biasMode == 1) {
+                        probs[e] = 1.0 / (1.0 + Math.exp(-l));
+                        sel[e] = probs[e] + b;
+                    } else {
+                        probs[e] = 1.0 / (1.0 + Math.exp(-l));
+                        sel[e] = l + b;
+                    }
+                    order[e] = e;
+                }
+                Arrays.sort(order, (a, b) -> {
+                    int cmp = Double.compare(sel[b], sel[a]);
+                    return cmp != 0 ? cmp : Integer.compare(a, b);
+                });
+                double sum = 0.0;
+                for (int k = 0; k < topK; k++) sum += probs[order[k]];
+                sum += normEps;
+                for (int k = 0; k < topK; k++) {
+                    int expectedIdx = order[k];
+                    float expectedW = (float) ((probs[expectedIdx] / sum) * routingScale);
+                    assertEquals(expectedIdx, indices.getInt(t, k),
+                            "biasMode=" + biasMode + " tok=" + t + " k=" + k + " idx mismatch");
+                    assertEquals(expectedW, scores.getFloat(t, k), 1e-5f,
+                            "biasMode=" + biasMode + " tok=" + t + " k=" + k + " weight mismatch");
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("MoeIndexedFfn packed MXFP4 and dense paths match exact reference for decode (T=1,4) and grouped prefill (T=32,64)")
+    void moeIndexedFfnDecodeAndPrefillParityMxfp4AndDense() {
+        Nd4j.getRandom().setSeed(54321L);
+        int numExperts = 8;
+        int topK = 3;
+        int dIn = 64;
+        int hExp = 96;
+        float clampScale = 16.0f;
+
+        INDArray[] w1Packed = new INDArray[numExperts];
+        INDArray[] s1Packed = new INDArray[numExperts];
+        INDArray[] w1Decoded = new INDArray[numExperts];
+        INDArray[] w2Packed = new INDArray[numExperts];
+        INDArray[] s2Packed = new INDArray[numExperts];
+        INDArray[] w2Decoded = new INDArray[numExperts];
+        for (int e = 0; e < numExperts; e++) {
+            Mxfp4Pair p1 = buildExactMxfp4(hExp, dIn, e * 3 + 1);
+            Mxfp4Pair p2 = buildExactMxfp4(dIn, hExp, e * 5 + 11);
+            w1Packed[e] = p1.packed;
+            s1Packed[e] = p1.scale;
+            w1Decoded[e] = p1.decoded;
+            w2Packed[e] = p2.packed;
+            s2Packed[e] = p2.scale;
+            w2Decoded[e] = p2.decoded;
+        }
+        INDArray wUpMxfp4 = Nd4j.stack(0, w1Packed);
+        INDArray sUpMxfp4 = Nd4j.stack(0, s1Packed);
+        INDArray wDnMxfp4 = Nd4j.stack(0, w2Packed);
+        INDArray sDnMxfp4 = Nd4j.stack(0, s2Packed);
+        INDArray wUpDenseF32 = Nd4j.stack(0, w1Decoded);
+        INDArray wDnDenseF32 = Nd4j.stack(0, w2Decoded);
+        INDArray wUpDenseBf16 = wUpDenseF32.castTo(DataType.BFLOAT16);
+        INDArray wDnDenseBf16 = wDnDenseF32.castTo(DataType.BFLOAT16);
+
+        for (int numTokens : new int[]{1, 4, 32, 64}) {
+            INDArray xF32 = Nd4j.randn(DataType.FLOAT, numTokens, dIn).mul(0.5f);
+            INDArray xBf16 = xF32.castTo(DataType.BFLOAT16);
+            int[] idxData = new int[numTokens * topK];
+            float[] wgtData = new float[numTokens * topK];
+            for (int t = 0; t < numTokens; t++) {
+                float wSum = 0.0f;
+                for (int k = 0; k < topK; k++) {
+                    idxData[t * topK + k] = (t * 3 + k * 2) % numExperts;
+                    float w = 0.2f + 0.15f * ((t + k) % 5);
+                    wgtData[t * topK + k] = w;
+                    wSum += w;
+                }
+                for (int k = 0; k < topK; k++) wgtData[t * topK + k] /= wSum;
+            }
+            INDArray topkIdx = Nd4j.createFromArray(idxData).reshape(numTokens, topK);
+            INDArray topkWgt = Nd4j.createFromArray(wgtData).reshape(numTokens, topK);
+
+            // Compute exact Java FP32 reference from decoded weights
+            float[] ref = new float[numTokens * dIn];
+            float[] xArr = xF32.dup('c').data().asFloat();
+            float[] wUpArr = wUpDenseF32.dup('c').data().asFloat();
+            float[] wDnArr = wDnDenseF32.dup('c').data().asFloat();
+            float[] inter = new float[hExp];
+            for (int t = 0; t < numTokens; t++) {
+                for (int k = 0; k < topK; k++) {
+                    int e = idxData[t * topK + k];
+                    float rw = wgtData[t * topK + k];
+                    for (int h = 0; h < hExp; h++) {
+                        float acc = 0.0f;
+                        int uOff = (e * hExp + h) * dIn;
+                        for (int d = 0; d < dIn; d++) acc += xArr[t * dIn + d] * wUpArr[uOff + d];
+                        float c = clampScale * (float) Math.tanh(acc / clampScale);
+                        float r = Math.max(0.0f, c);
+                        inter[h] = r * r;
+                    }
+                    for (int d = 0; d < dIn; d++) {
+                        float acc = 0.0f;
+                        int dOff = (e * dIn + d) * hExp;
+                        for (int h = 0; h < hExp; h++) acc += inter[h] * wDnArr[dOff + h];
+                        ref[t * dIn + d] += rw * acc;
+                    }
+                }
+            }
+            INDArray refArr = Nd4j.create(ref, new long[]{numTokens, dIn}, 'c');
+
+            // 1. Packed MXFP4 with FP32 activations
+            INDArray outMxfp4F32 = Nd4j.exec(new MoeIndexedFfn(
+                    xF32, wUpMxfp4, wDnMxfp4, topkIdx, topkWgt, sUpMxfp4, sDnMxfp4,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, false))[0];
+            double diffMxfp4 = Transforms.abs(outMxfp4F32.sub(refArr)).maxNumber().doubleValue();
+
+            // 2. Dense FP32
+            INDArray outDenseF32 = Nd4j.exec(new MoeIndexedFfn(
+                    xF32, wUpDenseF32, wDnDenseF32, topkIdx, topkWgt, null, null,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, false))[0];
+            double diffDense = Transforms.abs(outDenseF32.sub(refArr)).maxNumber().doubleValue();
+            double diffMxfp4VsDense = Transforms.abs(outMxfp4F32.sub(outDenseF32)).maxNumber().doubleValue();
+            assertTrue(diffDense < 1e-4, "Dense F32 T=" + numTokens + " max diff=" + diffDense
+                    + " (ref0=" + refArr.getFloat(0, 0) + " dense0=" + outDenseF32.getFloat(0, 0)
+                    + " mxfp4_0=" + outMxfp4F32.getFloat(0, 0) + ")");
+            assertTrue(diffMxfp4 < 1e-4, "MXFP4 F32 T=" + numTokens + " max diff=" + diffMxfp4
+                    + " (diffDense=" + diffDense + " diffMxfp4VsDense=" + diffMxfp4VsDense
+                    + " ref0=" + refArr.getFloat(0, 0) + " dense0=" + outDenseF32.getFloat(0, 0)
+                    + " mxfp4_0=" + outMxfp4F32.getFloat(0, 0)
+                    + " wUpMxfp4[0,0,0]=" + wUpMxfp4.getInt(0, 0, 0) + " w1P[0][0,0]=" + w1Packed[0].getInt(0, 0)
+                    + " sUpMxfp4[0,0,0]=" + sUpMxfp4.getInt(0, 0, 0) + " s1P[0][0,0]=" + s1Packed[0].getInt(0, 0) + ")");
+
+            // 3. Packed MXFP4 with BF16 activations (real NemoChonk-Nano runtime path!)
+            INDArray outMxfp4Bf16 = Nd4j.exec(new MoeIndexedFfn(
+                    xBf16, wUpMxfp4, wDnMxfp4, topkIdx, topkWgt, sUpMxfp4, sDnMxfp4,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, false))[0];
+            assertEquals(DataType.BFLOAT16, outMxfp4Bf16.dataType());
+            double maxRef = Math.max(1.0, Transforms.abs(refArr).maxNumber().doubleValue());
+            double diffMxfp4Bf16 = Transforms.abs(outMxfp4Bf16.castTo(DataType.FLOAT).sub(refArr)).maxNumber().doubleValue();
+            assertTrue(diffMxfp4Bf16 / maxRef < 0.02,
+                    "MXFP4 BF16 T=" + numTokens + " rel diff=" + (diffMxfp4Bf16 / maxRef)
+                            + " (abs=" + diffMxfp4Bf16 + ", maxRef=" + maxRef + ")");
+
+            // 4. Dense BF16 — also verify MXFP4 BF16 matches Dense BF16 tightly
+            INDArray outDenseBf16 = Nd4j.exec(new MoeIndexedFfn(
+                    xBf16, wUpDenseBf16, wDnDenseBf16, topkIdx, topkWgt, null, null,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, false))[0];
+            assertEquals(DataType.BFLOAT16, outDenseBf16.dataType());
+            double diffDenseBf16 = Transforms.abs(outDenseBf16.castTo(DataType.FLOAT).sub(refArr)).maxNumber().doubleValue();
+            assertTrue(diffDenseBf16 / maxRef < 0.02,
+                    "Dense BF16 T=" + numTokens + " rel diff=" + (diffDenseBf16 / maxRef)
+                            + " (abs=" + diffDenseBf16 + ", maxRef=" + maxRef + ")");
+            double diffBf16Mxfp4VsDense = Transforms.abs(
+                    outMxfp4Bf16.castTo(DataType.FLOAT).sub(outDenseBf16.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+            assertTrue(diffBf16Mxfp4VsDense / maxRef < 0.01,
+                    "MXFP4 BF16 vs Dense BF16 T=" + numTokens + " rel diff=" + (diffBf16Mxfp4VsDense / maxRef));
+        }
     }
 
     // -------------------------------------------------------------------------

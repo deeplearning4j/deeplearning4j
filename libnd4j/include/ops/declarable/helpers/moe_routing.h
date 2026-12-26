@@ -52,6 +52,45 @@ SD_LIB_HIDDEN void moeTopkSigmoid(LaunchContext* context,
                                     float routingScale);
 
 /**
+ * Extended MoE top-K routing with sigmoid gating supporting bias space and norm epsilon.
+ *
+ * biasMode:
+ *   0 = legacy: score_e = sigmoid(logit_e + bias_e) for both selection and output weight
+ *   1 = score-space (NemoChonk-Nano / DeepSeek V3): prob_e = sigmoid(logit_e),
+ *       sel_e = prob_e + bias_e, select top-K by sel_e, output unbiased prob_e
+ *   2 = logit-space (NemoChonk-Flash): prob_e = sigmoid(logit_e),
+ *       sel_e = logit_e + bias_e, select top-K by sel_e, output unbiased prob_e
+ */
+SD_LIB_HIDDEN void moeTopkSigmoid(LaunchContext* context,
+                                    NDArray* gatingLogits,
+                                    NDArray* expertBias,
+                                    NDArray* expertScores,
+                                    NDArray* expertIndices,
+                                    int topK,
+                                    bool renormalize,
+                                    float routingScale,
+                                    int biasMode,
+                                    float normEps);
+
+/**
+ * Sparse indexed / token-grouped routed MoE FFN supporting both packed MXFP4 (U8 + UE8M0)
+ * and dense floating expert weights without gathering or dequantizing full expert banks.
+ *
+ * actKind: 0 = clamped squared-ReLU (relu(c*tanh(v/c))^2), 1 = squared-ReLU, 2 = SiLU.
+ */
+SD_LIB_HIDDEN void moeIndexedFfn(LaunchContext* context,
+                                   NDArray* x,
+                                   NDArray* wUp,
+                                   NDArray* wDown,
+                                   NDArray* topkIdx,
+                                   NDArray* topkWeights,
+                                   NDArray* wUpScale,
+                                   NDArray* wDownScale,
+                                   NDArray* output,
+                                   int actKind,
+                                   float clampScale);
+
+/**
  * MoE top-K routing with softmax gating.
  *
  * Computes softmax over gating logits, then selects top-K experts.

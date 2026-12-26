@@ -2056,6 +2056,35 @@ DECLARE_CUSTOM_OP(paged_attention, 5, 1, false, -2, -2);
 DECLARE_CUSTOM_OP(moe_expert_ffn, 4, 1, false, 0, -2);
 #endif
 
+/**
+ * moe_topk_sigmoid — fused sigmoid top-K MoE router.
+ * Inputs: 0 gatingLogits [..., E], optional 1 expertBias [E].
+ * Outputs: 0 expertScores [..., topK], 1 expertIndices [..., topK] (INT32).
+ * I args: 0=topK, 1=renormalize (0/1, default 1), 2=biasMode (0=legacy sigmoid(logit+bias),
+ *         1=score-space select sigmoid(logit)+bias with unbiased weights,
+ *         2=logit-space select logit+bias with unbiased weights).
+ * T args: 0=routingScale (default 1.0), 1=normEps (default 0.0).
+ */
+#if NOT_EXCLUDED(OP_moe_topk_sigmoid)
+DECLARE_CUSTOM_OP(moe_topk_sigmoid, 1, 2, false, -2, -2);
+#endif
+
+/**
+ * moe_indexed_ffn — sparse indexed / token-grouped routed MoE FFN with native packed MXFP4 or dense weights.
+ * Computes output[t] = sum_{k=0}^{K-1} topkWeights[t,k] * (act(x[t] @ W_up[e]^T) @ W_down[e]^T), e = topkIdx[t,k].
+ * Inputs: 0 x [..., D_in], 1 wUp [E, H_exp, D_in (dense) or D_in/2 (UINT8 MXFP4)],
+ *         2 wDown [E, D_in, H_exp (dense) or H_exp/2 (UINT8 MXFP4)],
+ *         3 topkIdx [..., K] (INT32/INT64), 4 topkWeights [..., K],
+ *         optional 5 wUpScale [E, H_exp, D_in/32] (UINT8 UE8M0),
+ *         optional 6 wDownScale [E, D_in, H_exp/32] (UINT8 UE8M0).
+ * Output: 0 [..., D_in].
+ * I args: 0=actKind (0=clampedSqRelu, 1=sqRelu, 2=silu), 1=floatOutput (0/1, default 0).
+ * T args: 0=clampScale (default 0.0).
+ */
+#if NOT_EXCLUDED(OP_moe_indexed_ffn)
+DECLARE_CUSTOM_OP(moe_indexed_ffn, 5, 1, false, -2, -2);
+#endif
+
 // ── GLU-family gated activations: out = act(x[...,:D/2]) * x[...,D/2:] ──
 // (implementations in generic/nn/llm_composed_ops.cpp)
 #if NOT_EXCLUDED(OP_swiglu)

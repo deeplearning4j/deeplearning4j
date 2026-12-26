@@ -33,6 +33,7 @@
 #include <ops/declarable/headers/blas.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/headers/nn.h>
+#include <ops/declarable/helpers/moe_routing.h>
 #include <ops/declarable/helpers/one_hot.h>
 #include <ops/declarable/helpers/scatter.h>
 
@@ -275,6 +276,227 @@ DECLARE_SHAPE_FN(moe_expert_ffn) {
                                           shape::sizeAt(expertShape, static_cast<sd::LongType>(2))};
     return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
         sd::ArrayOptions::dataType(inShape), 'c', outShape));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_moe_topk_sigmoid)
+CUSTOM_OP_IMPL(moe_topk_sigmoid, 1, 2, false, -2, -2) {
+    REQUIRE_TRUE(block.width() == 1 || block.width() == 2, 0,
+                 "moe_topk_sigmoid: expected 1 or 2 inputs (gatingLogits, optional expertBias), got %d",
+                 block.width());
+    REQUIRE_TRUE(block.numI() >= 1, 0, "moe_topk_sigmoid: iArg 0 (topK) is required");
+
+    auto logitsIn = INPUT_VARIABLE(0);
+    NDArray* biasIn = block.width() > 1 ? INPUT_VARIABLE(1) : nullptr;
+    auto scoresOut = OUTPUT_VARIABLE(0);
+    auto indicesOut = OUTPUT_VARIABLE(1);
+
+    REQUIRE_TRUE(logitsIn->rankOf() >= 2 && logitsIn->isR(), 0,
+                 "moe_topk_sigmoid: gatingLogits must be floating rank >= 2, got rank %i", logitsIn->rankOf());
+    const LongType numExperts = logitsIn->sizeAt(-1);
+    const int topK = INT_ARG(0);
+    const bool renormalize = block.numI() > 1 ? (INT_ARG(1) != 0) : true;
+    const int biasMode = block.numI() > 2 ? INT_ARG(2) : 0;
+    const float routingScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
+    const float normEps = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : 0.0f;
+
+    REQUIRE_TRUE(topK >= 1 && topK <= numExperts, 0,
+                 "moe_topk_sigmoid: topK (%d) must be in [1, numExperts=%lld]", topK, (long long)numExperts);
+    REQUIRE_TRUE(biasMode >= 0 && biasMode <= 2, 0,
+                 "moe_topk_sigmoid: biasMode must be 0, 1, or 2, got %d", biasMode);
+    if (biasIn != nullptr) {
+        REQUIRE_TRUE(biasIn->rankOf() == 1 && biasIn->sizeAt(0) == numExperts && biasIn->isR(), 0,
+                     "moe_topk_sigmoid: expertBias must be floating [numExperts=%lld]", (long long)numExperts);
+    }
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        if (arr == nullptr) {
+            owned = false;
+            return nullptr;
+        }
+        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) {
+            owned = false;
+            return arr;
+        }
+        owned = true;
+        return arr->dup('c');
+    };
+
+    bool ownLogits = false, ownBias = false;
+    NDArray* logits = makeContig(logitsIn, ownLogits);
+    NDArray* bias = makeContig(biasIn, ownBias);
+    if (bias != nullptr && bias->dataType() != logits->dataType()) {
+        NDArray* castBias = bias->cast(logits->dataType());
+        if (ownBias) MmulHelper::deleteTemporary(bias);
+        bias = castBias;
+        ownBias = true;
+    }
+
+    helpers::moeTopkSigmoid(block.launchContext(), logits, bias, scoresOut, indicesOut,
+                            topK, renormalize, routingScale, biasMode, normEps);
+
+    if (ownBias) MmulHelper::deleteTemporary(bias);
+    if (ownLogits) MmulHelper::deleteTemporary(logits);
+    return Status::OK;
+}
+
+DECLARE_TYPES(moe_topk_sigmoid) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->setAllowedOutputTypes(1, {INT32})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(moe_topk_sigmoid) {
+    REQUIRE_TRUE(block.numI() >= 1, 0, "moe_topk_sigmoid: iArg 0 (topK) is required");
+    auto inShape = inputShape->at(0);
+    const int rank = shape::rank(inShape);
+    REQUIRE_TRUE(rank >= 2, 0, "moe_topk_sigmoid: gatingLogits must have rank >= 2, got %d", rank);
+    const LongType topK = static_cast<LongType>(INT_ARG(0));
+    REQUIRE_TRUE(topK >= 1 && topK <= shape::sizeAt(inShape, rank - 1), 0,
+                 "moe_topk_sigmoid: invalid topK %lld", (long long)topK);
+    std::vector<LongType> outDims(rank);
+    for (int d = 0; d < rank - 1; ++d) outDims[d] = shape::sizeAt(inShape, d);
+    outDims[rank - 1] = topK;
+    auto scoresShape = ConstantShapeHelper::getInstance().createShapeInfo(
+        ArrayOptions::dataType(inShape), 'c', outDims);
+    auto idxShape = ConstantShapeHelper::getInstance().createShapeInfo(
+        DataType::INT32, 'c', outDims);
+    return SHAPELIST(scoresShape, idxShape);
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_moe_indexed_ffn)
+CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
+    REQUIRE_TRUE(block.width() == 5 || block.width() == 7, 0,
+                 "moe_indexed_ffn: expected 5 inputs (dense) or 7 inputs (packed MXFP4), got %d",
+                 block.width());
+
+    auto xIn = INPUT_VARIABLE(0);
+    auto wUpIn = INPUT_VARIABLE(1);
+    auto wDownIn = INPUT_VARIABLE(2);
+    auto idxIn = INPUT_VARIABLE(3);
+    auto wgtIn = INPUT_VARIABLE(4);
+    NDArray* wUpScaleIn = block.width() == 7 ? INPUT_VARIABLE(5) : nullptr;
+    NDArray* wDownScaleIn = block.width() == 7 ? INPUT_VARIABLE(6) : nullptr;
+    auto out = OUTPUT_VARIABLE(0);
+
+    const int actKind = block.numI() > 0 ? INT_ARG(0) : 0;
+    const int floatOut = block.numI() > 1 ? INT_ARG(1) : 0;
+    const float clampScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 0.0f;
+
+    REQUIRE_TRUE(actKind >= 0 && actKind <= 2, 0, "moe_indexed_ffn: actKind must be 0, 1, or 2");
+    REQUIRE_TRUE(floatOut == 0 || floatOut == 1, 0, "moe_indexed_ffn: floatOutput must be 0 or 1");
+    REQUIRE_TRUE(xIn->rankOf() >= 2 && xIn->isR(), 0,
+                 "moe_indexed_ffn: x must be floating rank >= 2, got rank %i", xIn->rankOf());
+    REQUIRE_TRUE(wUpIn->rankOf() == 3 && wDownIn->rankOf() == 3, 0,
+                 "moe_indexed_ffn: wUp and wDown must be rank 3");
+    REQUIRE_TRUE(idxIn->rankOf() == xIn->rankOf() && wgtIn->rankOf() == xIn->rankOf(), 0,
+                 "moe_indexed_ffn: topkIdx and topkWeights must match x rank (%i)", xIn->rankOf());
+    REQUIRE_TRUE(idxIn->dataType() == DataType::INT32 || idxIn->dataType() == DataType::INT64, 0,
+                 "moe_indexed_ffn: topkIdx must be INT32 or INT64");
+    REQUIRE_TRUE(wgtIn->isR(), 0, "moe_indexed_ffn: topkWeights must be floating");
+
+    const LongType dIn = xIn->sizeAt(-1);
+    const LongType numExperts = wUpIn->sizeAt(0);
+    const LongType hExp = wUpIn->sizeAt(1);
+    const LongType topK = idxIn->sizeAt(-1);
+    REQUIRE_TRUE(wgtIn->sizeAt(-1) == topK, 0, "moe_indexed_ffn: topkWeights K dim mismatch");
+    for (int d = 0; d < xIn->rankOf() - 1; ++d) {
+        REQUIRE_TRUE(idxIn->sizeAt(d) == xIn->sizeAt(d) && wgtIn->sizeAt(d) == xIn->sizeAt(d), 0,
+                     "moe_indexed_ffn: leading dimensions of topkIdx/topkWeights must match x");
+    }
+    REQUIRE_TRUE(wDownIn->sizeAt(0) == numExperts && wDownIn->sizeAt(1) == dIn, 0,
+                 "moe_indexed_ffn: wDown shape must be [E=%lld, D_in=%lld, ...]",
+                 (long long)numExperts, (long long)dIn);
+
+    const bool isMxfp4 = (wUpIn->dataType() == DataType::UINT8);
+    if (isMxfp4) {
+        REQUIRE_TRUE(block.width() == 7 && wDownIn->dataType() == DataType::UINT8 &&
+                         wUpScaleIn->dataType() == DataType::UINT8 &&
+                         wDownScaleIn->dataType() == DataType::UINT8,
+                     0, "moe_indexed_ffn: MXFP4 mode requires 7 inputs with UINT8 packed weights and UE8M0 scales");
+        REQUIRE_TRUE((dIn % 32) == 0 && (hExp % 32) == 0, 0,
+                     "moe_indexed_ffn: MXFP4 requires D_in (%lld) and H_exp (%lld) divisible by 32",
+                     (long long)dIn, (long long)hExp);
+        REQUIRE_TRUE(wUpIn->sizeAt(2) == dIn / 2 && wDownIn->sizeAt(2) == hExp / 2, 0,
+                     "moe_indexed_ffn: packed MXFP4 inner dim mismatch");
+        REQUIRE_TRUE(wUpScaleIn->rankOf() == 3 && wUpScaleIn->sizeAt(0) == numExperts &&
+                         wUpScaleIn->sizeAt(1) == hExp && wUpScaleIn->sizeAt(2) == dIn / 32,
+                     0, "moe_indexed_ffn: wUpScale shape mismatch");
+        REQUIRE_TRUE(wDownScaleIn->rankOf() == 3 && wDownScaleIn->sizeAt(0) == numExperts &&
+                         wDownScaleIn->sizeAt(1) == dIn && wDownScaleIn->sizeAt(2) == hExp / 32,
+                     0, "moe_indexed_ffn: wDownScale shape mismatch");
+    } else {
+        REQUIRE_TRUE(block.width() == 5 && wUpIn->isR() && wDownIn->isR() &&
+                         wUpIn->dataType() == wDownIn->dataType(),
+                     0, "moe_indexed_ffn: dense mode requires 5 inputs with matching floating wUp/wDown");
+        REQUIRE_TRUE(wUpIn->sizeAt(2) == dIn && wDownIn->sizeAt(2) == hExp, 0,
+                     "moe_indexed_ffn: dense wUp/wDown inner dim mismatch");
+    }
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        if (arr == nullptr) {
+            owned = false;
+            return nullptr;
+        }
+        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) {
+            owned = false;
+            return arr;
+        }
+        owned = true;
+        return arr->dup('c');
+    };
+
+    bool ownX = false, ownWUp = false, ownWDown = false, ownIdx = false, ownWgt = false;
+    bool ownWUpS = false, ownWDownS = false;
+    NDArray* x = makeContig(xIn, ownX);
+    NDArray* wUp = makeContig(wUpIn, ownWUp);
+    NDArray* wDown = makeContig(wDownIn, ownWDown);
+    NDArray* idx = makeContig(idxIn, ownIdx);
+    NDArray* wgt = makeContig(wgtIn, ownWgt);
+    NDArray* wUpScale = makeContig(wUpScaleIn, ownWUpS);
+    NDArray* wDownScale = makeContig(wDownScaleIn, ownWDownS);
+
+    helpers::moeIndexedFfn(block.launchContext(), x, wUp, wDown, idx, wgt,
+                           wUpScale, wDownScale, out, actKind, clampScale);
+
+    if (ownWDownS) MmulHelper::deleteTemporary(wDownScale);
+    if (ownWUpS) MmulHelper::deleteTemporary(wUpScale);
+    if (ownWgt) MmulHelper::deleteTemporary(wgt);
+    if (ownIdx) MmulHelper::deleteTemporary(idx);
+    if (ownWDown) MmulHelper::deleteTemporary(wDown);
+    if (ownWUp) MmulHelper::deleteTemporary(wUp);
+    if (ownX) MmulHelper::deleteTemporary(x);
+    return Status::OK;
+}
+
+DECLARE_TYPES(moe_indexed_ffn) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS, UINT8})
+        ->setAllowedInputTypes(2, {ALL_FLOATS, UINT8})
+        ->setAllowedInputTypes(3, {INT32, INT64})
+        ->setAllowedInputTypes(4, {ALL_FLOATS})
+        ->setAllowedInputTypes(5, {UINT8})
+        ->setAllowedInputTypes(6, {UINT8})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(moe_indexed_ffn) {
+    auto xShape = inputShape->at(0);
+    const int rank = shape::rank(xShape);
+    REQUIRE_TRUE(rank >= 2, 0, "moe_indexed_ffn: x must have rank >= 2");
+    const int floatOut = block.numI() > 1 ? INT_ARG(1) : 0;
+    const DataType outType = (floatOut == 1) ? DataType::FLOAT32 : ArrayOptions::dataType(xShape);
+    std::vector<LongType> outDims(rank);
+    for (int d = 0; d < rank; ++d) outDims[d] = shape::sizeAt(xShape, d);
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outType, 'c', outDims));
 }
 #endif
 

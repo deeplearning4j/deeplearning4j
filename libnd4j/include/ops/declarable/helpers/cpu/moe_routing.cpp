@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 #include <vector>
@@ -93,59 +94,85 @@ using MoeAccT = kernelspec::DoubleOrFloat32AccT<T>;
 template <typename T>
 static void moeTopkSigmoidCpu_(NDArray* gatingLogits, NDArray* expertBias,
                                  NDArray* expertScores, NDArray* expertIndices,
-                                 int topK, bool renormalize, float routingScale) {
+                                 int topK, bool renormalize, float routingScale,
+                                 int biasMode, float normEps) {
     using AccT = MoeAccT<T>;
-    const LongType numTokens = gatingLogits->sizeAt(0);
-    const LongType numExperts = gatingLogits->sizeAt(1);
+    const LongType numExperts = gatingLogits->sizeAt(-1);
+    const LongType numTokens = numExperts > 0 ? (gatingLogits->lengthOf() / numExperts) : 0;
+    if (numTokens <= 0) return;
 
     const T* logits = gatingLogits->bufferAsT<T>();
-    const T* bias = (expertBias != nullptr) ? expertBias->bufferAsT<T>() : nullptr;
     T* scores = expertScores->bufferAsT<T>();
     int32_t* indices = reinterpret_cast<int32_t*>(expertIndices->buffer());
     const AccT scale = static_cast<AccT>(routingScale);
+    const AccT eps = static_cast<AccT>(normEps);
+
+    std::vector<AccT> biasBuf;
+    const AccT* bias = nullptr;
+    if (expertBias != nullptr) {
+        biasBuf.resize(static_cast<size_t>(numExperts));
+        for (LongType e = 0; e < numExperts; ++e) {
+            biasBuf[static_cast<size_t>(e)] = static_cast<AccT>(expertBias->e<double>(e));
+        }
+        bias = biasBuf.data();
+    }
 
     moeRunSpinOrParallel_(numTokens, numTokens * numExperts * 4, [&](LongType start, LongType stop) {
-        // Per-thread scratch for top-K selection
-        std::vector<std::pair<AccT, int32_t>> expertVals(numExperts);
+        std::vector<AccT> probs(static_cast<size_t>(numExperts));
+        std::vector<std::pair<AccT, int32_t>> expertVals(static_cast<size_t>(numExperts));
 
         for (LongType t = start; t < stop; ++t) {
             const T* tokenLogits = logits + t * numExperts;
 
-            // Compute sigmoid scores
             for (LongType e = 0; e < numExperts; ++e) {
                 AccT logit = static_cast<AccT>(tokenLogits[e]);
-                if (bias != nullptr) {
-                    logit += static_cast<AccT>(bias[e]);
+                AccT b = (bias != nullptr) ? bias[e] : static_cast<AccT>(0);
+                AccT prob;
+                AccT selScore;
+                if (biasMode == 1) {
+                    prob = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-logit));
+                    selScore = prob + b;
+                } else if (biasMode == 2) {
+                    prob = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-logit));
+                    selScore = logit + b;
+                } else {
+                    AccT z = logit + b;
+                    prob = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-z));
+                    selScore = prob;
                 }
-                AccT score = static_cast<AccT>(1) / (static_cast<AccT>(1) + sd::math::sd_exp<AccT, AccT>(-logit));
-                expertVals[e] = {score, static_cast<int32_t>(e)};
+                probs[static_cast<size_t>(e)] = prob;
+                expertVals[static_cast<size_t>(e)] = {selScore, static_cast<int32_t>(e)};
             }
 
-            // Partial sort to find top-K (descending by score)
             std::partial_sort(expertVals.begin(), expertVals.begin() + topK,
                              expertVals.end(),
-                             [](const auto& a, const auto& b) { return a.first > b.first; });
+                             [](const auto& a, const auto& b) {
+                                 return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                             });
 
-            // Optional renormalization
             AccT sumScores = static_cast<AccT>(0);
             if (renormalize) {
                 for (int k = 0; k < topK; ++k) {
-                    sumScores += expertVals[k].first;
+                    sumScores += probs[static_cast<size_t>(expertVals[k].second)];
                 }
-                if (sumScores == static_cast<AccT>(0)) sumScores = static_cast<AccT>(1);
+                if (eps > static_cast<AccT>(0)) {
+                    sumScores += eps;
+                } else if (sumScores == static_cast<AccT>(0)) {
+                    sumScores = static_cast<AccT>(1);
+                }
             }
 
-            // Write outputs
             T* tokenScores = scores + t * topK;
             int32_t* tokenIndices = indices + t * topK;
             for (int k = 0; k < topK; ++k) {
-                AccT s = expertVals[k].first;
+                int32_t idx = expertVals[k].second;
+                AccT s = probs[static_cast<size_t>(idx)];
                 if (renormalize) {
                     s /= sumScores;
                 }
                 s *= scale;
                 tokenScores[k] = static_cast<T>(s);
-                tokenIndices[k] = expertVals[k].second;
+                tokenIndices[k] = idx;
             }
         }
     });
@@ -373,12 +400,219 @@ void moeTopkSigmoid(LaunchContext* context,
                       NDArray* expertIndices,
                       int topK,
                       bool renormalize,
-                      float routingScale) {
+                      float routingScale,
+                      int biasMode,
+                      float normEps) {
     NDArray::preparePrimaryUse({expertScores, expertIndices}, {gatingLogits, expertBias});
     BUILD_SINGLE_SELECTOR(gatingLogits->dataType(), moeTopkSigmoidCpu_,
                           (gatingLogits, expertBias, expertScores, expertIndices,
-                           topK, renormalize, routingScale), SD_FLOAT_TYPES);
+                           topK, renormalize, routingScale, biasMode, normEps), SD_FLOAT_TYPES);
     NDArray::registerPrimaryUse({expertScores, expertIndices}, {gatingLogits, expertBias});
+}
+
+void moeTopkSigmoid(LaunchContext* context,
+                      NDArray* gatingLogits,
+                      NDArray* expertBias,
+                      NDArray* expertScores,
+                      NDArray* expertIndices,
+                      int topK,
+                      bool renormalize,
+                      float routingScale) {
+    moeTopkSigmoid(context, gatingLogits, expertBias, expertScores, expertIndices,
+                   topK, renormalize, routingScale, 0, 0.0f);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: moeIndexedFfn (CPU reference — packed MXFP4 U8+UE8M0 and dense)
+//////////////////////////////////////////////////////////////////////////////
+static inline float moeCpuUe8m0Scale(uint8_t expByte) {
+    uint32_t bits = (expByte == 0u) ? 0x00400000u : (static_cast<uint32_t>(expByte) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+static inline float moeCpuApplyAct(float v, int actKind, float clampScale) {
+    if (actKind == 0) {
+        if (v <= 0.0f) return (v != v) ? v : 0.0f;
+        float c = (clampScale > 0.0f) ? (clampScale * std::tanh(v / clampScale)) : v;
+        return c * c;
+    }
+    if (actKind == 1) {
+        return (v > 0.0f) ? (v * v) : ((v != v) ? v : 0.0f);
+    }
+    return v / (1.0f + std::exp(-v));
+}
+
+static inline float moeCpuDotMxfp4(const float* x, const uint8_t* wRow, const uint8_t* sRow, LongType K) {
+    static constexpr float kE2m1[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    const LongType nBlocks = K / 32;
+    float acc = 0.0f;
+    for (LongType b = 0; b < nBlocks; ++b) {
+        const float sc = moeCpuUe8m0Scale(sRow[b]);
+        const uint8_t* p = wRow + b * 16;
+        const float* xb = x + b * 32;
+        float blockSum = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = p[j];
+            blockSum += xb[2 * j] * kE2m1[byte & 0x0Fu] + xb[2 * j + 1] * kE2m1[(byte >> 4) & 0x0Fu];
+        }
+        acc += blockSum * sc;
+    }
+    return acc;
+}
+
+template <typename W>
+static inline float moeCpuDotDenseT(const float* x, const W* wRow, LongType K) {
+    float acc = 0.0f;
+    for (LongType k = 0; k < K; ++k) {
+        acc += x[k] * static_cast<float>(wRow[k]);
+    }
+    return acc;
+}
+
+static inline float moeCpuDotDense(const float* x, const void* wBase, DataType wType, LongType rowOffset, LongType K) {
+    switch (wType) {
+        case DataType::FLOAT32:
+            return moeCpuDotDenseT<float>(x, static_cast<const float*>(wBase) + rowOffset, K);
+        case DataType::HALF:
+            return moeCpuDotDenseT<float16>(x, static_cast<const float16*>(wBase) + rowOffset, K);
+        case DataType::BFLOAT16:
+            return moeCpuDotDenseT<bfloat16>(x, static_cast<const bfloat16*>(wBase) + rowOffset, K);
+        case DataType::DOUBLE:
+            return moeCpuDotDenseT<double>(x, static_cast<const double*>(wBase) + rowOffset, K);
+        default:
+            THROW_EXCEPTION("moeIndexedFfn CPU: unsupported dense weight dtype");
+    }
+}
+
+void moeIndexedFfn(LaunchContext* context,
+                     NDArray* x,
+                     NDArray* wUp,
+                     NDArray* wDown,
+                     NDArray* topkIdx,
+                     NDArray* topkWeights,
+                     NDArray* wUpScale,
+                     NDArray* wDownScale,
+                     NDArray* output,
+                     int actKind,
+                     float clampScale) {
+    (void)context;
+    const LongType dIn = x->sizeAt(-1);
+    const LongType numTokens = dIn > 0 ? (x->lengthOf() / dIn) : 0;
+    const LongType numExperts = wUp->sizeAt(0);
+    const LongType hExp = wUp->sizeAt(1);
+    const int topK = static_cast<int>(topkIdx->sizeAt(-1));
+    if (numTokens <= 0 || dIn <= 0 || hExp <= 0 || topK <= 0) return;
+
+    const bool isMxfp4 = (wUp->dataType() == DataType::UINT8);
+    if (isMxfp4) {
+        NDArray::preparePrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights, wUpScale, wDownScale});
+    } else {
+        NDArray::preparePrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights});
+    }
+
+    const DataType xType = x->dataType();
+    const DataType wUpType = wUp->dataType();
+    const DataType wDownType = wDown->dataType();
+    const DataType idxType = topkIdx->dataType();
+    const DataType wgtType = topkWeights->dataType();
+    const DataType outType = output->dataType();
+
+    const void* xBuf = x->buffer();
+    const void* wUpBuf = wUp->buffer();
+    const void* wDownBuf = wDown->buffer();
+    const void* idxBuf = topkIdx->buffer();
+    const void* wgtBuf = topkWeights->buffer();
+    const uint8_t* wUpScaleBuf = isMxfp4 ? static_cast<const uint8_t*>(wUpScale->buffer()) : nullptr;
+    const uint8_t* wDownScaleBuf = isMxfp4 ? static_cast<const uint8_t*>(wDownScale->buffer()) : nullptr;
+    void* outBuf = output->buffer();
+
+    const LongType upRowStride = wUp->sizeAt(2);
+    const LongType downRowStride = wDown->sizeAt(2);
+    const LongType upScaleStride = isMxfp4 ? wUpScale->sizeAt(2) : 0;
+    const LongType downScaleStride = isMxfp4 ? wDownScale->sizeAt(2) : 0;
+
+    auto readFloat = [](const void* buf, DataType dt, LongType idx) -> float {
+        switch (dt) {
+            case DataType::FLOAT32: return static_cast<const float*>(buf)[idx];
+            case DataType::HALF: return static_cast<float>(static_cast<const float16*>(buf)[idx]);
+            case DataType::BFLOAT16: return static_cast<float>(static_cast<const bfloat16*>(buf)[idx]);
+            case DataType::DOUBLE: return static_cast<float>(static_cast<const double*>(buf)[idx]);
+            default: return 0.0f;
+        }
+    };
+    auto writeFloat = [](void* buf, DataType dt, LongType idx, float val) {
+        switch (dt) {
+            case DataType::FLOAT32: static_cast<float*>(buf)[idx] = val; break;
+            case DataType::HALF: static_cast<float16*>(buf)[idx] = static_cast<float16>(val); break;
+            case DataType::BFLOAT16: static_cast<bfloat16*>(buf)[idx] = static_cast<bfloat16>(val); break;
+            case DataType::DOUBLE: static_cast<double*>(buf)[idx] = static_cast<double>(val); break;
+            default: break;
+        }
+    };
+    auto readIdx = [](const void* buf, DataType dt, LongType idx) -> LongType {
+        return (dt == DataType::INT64) ? static_cast<const LongType*>(buf)[idx]
+                                       : static_cast<LongType>(static_cast<const int32_t*>(buf)[idx]);
+    };
+
+    const LongType workOps = numTokens * static_cast<LongType>(topK) * hExp * dIn * 2;
+    moeRunSpinOrParallel_(numTokens, workOps, [&](LongType start, LongType stop) {
+        std::vector<float> xRow(static_cast<size_t>(dIn));
+        std::vector<float> inter(static_cast<size_t>(hExp));
+        std::vector<float> accOut(static_cast<size_t>(dIn));
+
+        for (LongType t = start; t < stop; ++t) {
+            for (LongType d = 0; d < dIn; ++d) {
+                xRow[static_cast<size_t>(d)] = readFloat(xBuf, xType, t * dIn + d);
+                accOut[static_cast<size_t>(d)] = 0.0f;
+            }
+            for (int k = 0; k < topK; ++k) {
+                const LongType slot = t * topK + k;
+                const LongType e = readIdx(idxBuf, idxType, slot);
+                if (e < 0 || e >= numExperts) continue;
+                const float rw = readFloat(wgtBuf, wgtType, slot);
+
+                if (isMxfp4) {
+                    const uint8_t* uBase = static_cast<const uint8_t*>(wUpBuf) + e * hExp * upRowStride;
+                    const uint8_t* usBase = wUpScaleBuf + e * hExp * upScaleStride;
+                    for (LongType h = 0; h < hExp; ++h) {
+                        float v = moeCpuDotMxfp4(xRow.data(), uBase + h * upRowStride, usBase + h * upScaleStride, dIn);
+                        inter[static_cast<size_t>(h)] = moeCpuApplyAct(v, actKind, clampScale);
+                    }
+                    const uint8_t* dBase = static_cast<const uint8_t*>(wDownBuf) + e * dIn * downRowStride;
+                    const uint8_t* dsBase = wDownScaleBuf + e * dIn * downScaleStride;
+                    for (LongType d = 0; d < dIn; ++d) {
+                        float v = moeCpuDotMxfp4(inter.data(), dBase + d * downRowStride, dsBase + d * downScaleStride, hExp);
+                        accOut[static_cast<size_t>(d)] += rw * v;
+                    }
+                } else {
+                    const LongType uExpOff = e * hExp * upRowStride;
+                    for (LongType h = 0; h < hExp; ++h) {
+                        float v = moeCpuDotDense(xRow.data(), wUpBuf, wUpType, uExpOff + h * upRowStride, dIn);
+                        inter[static_cast<size_t>(h)] = moeCpuApplyAct(v, actKind, clampScale);
+                    }
+                    const LongType dExpOff = e * dIn * downRowStride;
+                    for (LongType d = 0; d < dIn; ++d) {
+                        float v = moeCpuDotDense(inter.data(), wDownBuf, wDownType, dExpOff + d * downRowStride, hExp);
+                        accOut[static_cast<size_t>(d)] += rw * v;
+                    }
+                }
+            }
+            for (LongType d = 0; d < dIn; ++d) {
+                writeFloat(outBuf, outType, t * dIn + d, accOut[static_cast<size_t>(d)]);
+            }
+        }
+    });
+
+    if (isMxfp4) {
+        NDArray::registerPrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights, wUpScale, wDownScale});
+    } else {
+        NDArray::registerPrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights});
+    }
 }
 
 //////////////////////////////////////////////////////////////////////////////

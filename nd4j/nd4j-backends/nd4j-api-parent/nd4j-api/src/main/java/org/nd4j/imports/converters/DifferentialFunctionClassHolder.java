@@ -822,6 +822,8 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.ColumnParallelLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RowParallelLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeGate;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeWeightedSum;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedBiasDropoutResidual;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedElementwiseChain;
@@ -1805,6 +1807,8 @@ public class DifferentialFunctionClassHolder {
                 // MoE ops
                 MixtureOfExperts.class,
                 MoeGate.class,
+                MoeIndexedFfn.class,
+                MoeTopkSigmoid.class,
                 MoeWeightedSum.class,
                 // Fused ops
                 FusedBiasDropoutResidual.class,

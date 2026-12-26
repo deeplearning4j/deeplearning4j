@@ -28,6 +28,9 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -597,73 +600,45 @@ public class NemoChonkArchitecture implements ModelArchitecture {
 
     private SDVariable buildLatentMoe(SameDiff sd, SDVariable sharedIn, SDVariable routedIn, int layerIdx,
                                       String p, String tag, Layout c, Map<String, INDArray> weights, DataType dtype) {
-        int nExp = c.numExperts;
         int topK = c.numExpertsUsed;
-        int latentDim = c.moeLatentSize;
-        int hidden = c.hiddenSize;
 
-        // 1. Router (FP32): normalized sigmoid with score-space (Nano) or logit-space (Flash) bias
+        // 1. Fused sigmoid top-K router (FP32): score-space (Nano) or logit-space (Flash) bias, unbiased weights
         SDVariable routerLogits = linearFloat(sd, weights, "moe_router_" + tag,
                 routedIn, p + "ffn_gate_inp.weight", dtype);
-        SDVariable probs = sd.nn().sigmoid("moe_probs_" + tag, routerLogits);
         INDArray biasArr = weights.containsKey(p + "ffn_exp_probs_b.bias")
                 ? weights.get(p + "ffn_exp_probs_b.bias")
                 : weights.get(p + "ffn_exp_probs_b.weight");
-        SDVariable selScores = c.routerBiasOnLogits ? routerLogits : probs;
+        SDVariable biasVar = null;
         if (biasArr != null) {
             String biasName = weights.containsKey(p + "ffn_exp_probs_b.bias")
                     ? p + "ffn_exp_probs_b.bias" : p + "ffn_exp_probs_b.weight";
-            SDVariable biasVar = cast(weight(sd, weights, biasName), DataType.FLOAT);
-            selScores = selScores.add("moe_sel_scores_" + tag, biasVar);
+            biasVar = cast(weight(sd, weights, biasName), DataType.FLOAT);
         }
+        int biasMode = biasVar == null
+                ? MoeTopkSigmoid.BIAS_MODE_LEGACY
+                : (c.routerBiasOnLogits ? MoeTopkSigmoid.BIAS_MODE_LOGIT_SPACE : MoeTopkSigmoid.BIAS_MODE_SCORE_SPACE);
+        float routingScale = (c.expertWeightsScale != 0.0f) ? c.expertWeightsScale : 1.0f;
+        SDVariable[] routerOut = new MoeTopkSigmoid(
+                sd, routerLogits, biasVar, topK, c.expertWeightsNorm, biasMode, routingScale, ROUTER_NORM_EPS)
+                .outputVariables();
+        SDVariable selW = sd.updateVariableNameAndReference(routerOut[0], "moe_sel_w_" + tag);
+        SDVariable topkIdx = sd.updateVariableNameAndReference(routerOut[1], "moe_topk_idx_" + tag);
 
+        // 2. Sparse indexed / token-grouped routed experts in latent space (native packed MXFP4 or dense)
         SDVariable latent = linear(sd, weights, "moe_latent_down_" + tag,
                 routedIn, p + "ffn_latent_down.weight", dtype);
-        SDVariable latentFlat = sd.reshape("moe_lat_flat_" + tag, cast(latent, DataType.FLOAT), -1, latentDim);
-        SDVariable probsFlat = sd.reshape("moe_probs_flat_" + tag, probs, -1, nExp);
-        SDVariable scoresFlat = sd.reshape("moe_scores_flat_" + tag, selScores, -1, nExp);
+        SDVariable wUpExps = weight(sd, weights, p + "ffn_up_exps.weight");
+        SDVariable wDownExps = weight(sd, weights, p + "ffn_down_exps.weight");
+        SDVariable wUpScale = optionalWeight(sd, weights, p + "ffn_up_exps.weight_scale");
+        SDVariable wDownScale = optionalWeight(sd, weights, p + "ffn_down_exps.weight_scale");
+        SDVariable latentOut = new MoeIndexedFfn(
+                sd, latent, wUpExps, wDownExps, topkIdx, selW, wUpScale, wDownScale,
+                MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false).outputVariable();
+        latentOut = sd.updateVariableNameAndReference(latentOut, "moe_lat_out_" + tag);
 
-        SDVariable[] topkOut = sd.nn().topK(scoresFlat, (double) topK, true);
-        SDVariable topkIdx = topkOut[1].castTo(DataType.INT64);
-
-        SDVariable nTokens = sd.sizeAt("moe_ntok_" + tag, latentFlat, 0);
-        SDVariable tokIdx = sd.range(sd.constant(0L), nTokens, sd.constant(1L), DataType.INT64).reshape(-1, 1);
-        SDVariable flatGatherIdx = tokIdx.mul((long) nExp).add(topkIdx);
-        SDVariable selW = sd.gather("moe_sel_w_" + tag, sd.reshape(probsFlat, -1), flatGatherIdx, 0);
-        if (c.expertWeightsNorm) {
-            selW = selW.div("moe_sel_wnorm_" + tag, selW.sum(true, -1).add(ROUTER_NORM_EPS));
-        }
-        if (c.expertWeightsScale != 0.0f && c.expertWeightsScale != 1.0f) {
-            selW = selW.mul("moe_sel_wscale_" + tag, c.expertWeightsScale);
-        }
-
-        // 2. Sparse top-K routed experts in latent space with clamped squared-ReLU
-        SDVariable wUpExps = cast(weight(sd, weights, p + "ffn_up_exps.weight"), DataType.FLOAT);
-        SDVariable wDownExps = cast(weight(sd, weights, p + "ffn_down_exps.weight"), DataType.FLOAT);
-        SDVariable xRow = sd.expandDims("moe_xrow_" + tag, latentFlat, 1); // [T, 1, latentDim]
-        SDVariable accum = null;
-        for (int k = 0; k < topK; k++) {
-            SDVariable eIdx = topkIdx.get(SDIndex.all(), SDIndex.point(k));
-            SDVariable uW = sd.gather("moe_u_k" + k + "_" + tag, wUpExps, eIdx, 0);
-            SDVariable dW = sd.gather("moe_d_k" + k + "_" + tag, wDownExps, eIdx, 0);
-            SDVariable hUp = sd.linalg().mmul("moe_up_k" + k + "_" + tag, xRow, uW.permute(0, 2, 1));
-            SDVariable hAct = clampedSquaredRelu(sd, "moe_act_k" + k + "_" + tag, hUp, c.reluClamp);
-            SDVariable hDown = sd.linalg().mmul("moe_dn_k" + k + "_" + tag, hAct, dW.permute(0, 2, 1));
-            SDVariable hSqueezed = sd.squeeze("moe_sq_k" + k + "_" + tag, hDown, 1); // [T, latentDim]
-            SDVariable wk = sd.expandDims("moe_wk_k" + k + "_" + tag,
-                    selW.get(SDIndex.all(), SDIndex.point(k)), 1); // [T, 1]
-            SDVariable weighted = hSqueezed.mul("moe_w_k" + k + "_" + tag, wk);
-            accum = accum == null ? weighted : accum.add("moe_acc_k" + k + "_" + tag, weighted);
-        }
-
-        SDVariable latentOut = sd.reshape("moe_lat_out_" + tag, accum,
-                shape3d(sd, sharedIn, latentDim));
         if (weights.containsKey(p + "ffn_routed_norm.weight")) {
-            latentOut = rmsNorm(sd, "moe_routed_norm_" + tag,
-                    GGMLDTypePolicy.castTo(latentOut, "moe_lat_c_" + tag, dtype),
+            latentOut = rmsNorm(sd, "moe_routed_norm_" + tag, latentOut,
                     weight(sd, weights, p + "ffn_routed_norm.weight"), c.rmsNormEps);
-        } else {
-            latentOut = GGMLDTypePolicy.castTo(latentOut, "moe_lat_c_" + tag, dtype);
         }
         SDVariable routedOut = linear(sd, weights, "moe_latent_up_" + tag,
                 latentOut, p + "ffn_latent_up.weight", dtype);
@@ -766,17 +741,10 @@ public class NemoChonkArchitecture implements ModelArchitecture {
 
     private static SDVariable layerNorm(SameDiff sd, String name, SDVariable x,
                                         SDVariable gamma, SDVariable beta, double eps) {
-        SDVariable xF32 = cast(x, DataType.FLOAT);
-        SDVariable mean = xF32.mean(true, -1);
-        SDVariable diff = xF32.sub(mean);
-        SDVariable var = diff.mul(diff).mean(true, -1);
-        SDVariable norm = diff.div(sd.math().sqrt(var.add(eps)));
-        norm = norm.mul(cast(gamma, DataType.FLOAT));
-        if (beta != null) {
-            norm = norm.add(cast(beta, DataType.FLOAT));
-        }
-        return sd.updateVariableNameAndReference(
-                GGMLDTypePolicy.castTo(norm, name + "_cast", x.dataType()), name);
+        SDVariable g = gamma == null ? null : cast(gamma, DataType.FLOAT);
+        SDVariable b = beta == null ? null : cast(beta, DataType.FLOAT);
+        SDVariable normalized = new FusedLayerNorm(sd, x, g, b, eps).outputVariable();
+        return sd.updateVariableNameAndReference(normalized, name);
     }
 
     private static SDVariable linear(SameDiff sd, Map<String, INDArray> weights, String name,

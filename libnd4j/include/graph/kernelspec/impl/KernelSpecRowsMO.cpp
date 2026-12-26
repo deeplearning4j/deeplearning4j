@@ -483,6 +483,36 @@ bool registerMORows(std::string* err) {
   }
 #endif
 
+#if NOT_EXCLUDED(OP_moe_topk_sigmoid)
+  // moe_topk_sigmoid (llm_compat_ops.cpp): fused sigmoid top-K MoE router supporting legacy, score-space,
+  // and logit-space load-balancing bias. Body-less FUSED_LLM row; native CUDA/CPU kernels own execution.
+  require(KernelSpecBuilder("moe_topk_sigmoid")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(1)
+              .iArgDefault("topK", 0, 2)
+              .iArgDefault("renormalize", 1, 1)
+              .iArgDefault("biasMode", 2, 0)
+              .sampleInputShapes({{2, 4}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_moe_indexed_ffn)
+  // moe_indexed_ffn (llm_compat_ops.cpp): sparse indexed / token-grouped routed MoE FFN supporting both
+  // packed MXFP4 (U8 + UE8M0) and dense floating expert weights. Body-less FUSED_LLM row.
+  require(KernelSpecBuilder("moe_indexed_ffn")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(5)
+              .iArgDefault("actKind", 0, 0)
+              .iArgDefault("floatOutput", 1, 0)
+              .sampleInputShapes({{2, 4}, {3, 4, 4}, {3, 4, 4}, {2, 2}, {2, 2}})
+              .literalIntInput(3, {0, 1, 2, 0}, DataType::INT32, {2, 2})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_per_layer_embedding)
   // per_layer_embedding.cpp:50-111, helpers/cpu/per_layer_embedding.cpp:38-101, helpers/cuda/per_layer_embedding.cu:
   // hiddenStates [B, S, D], pleWeight [V, D] of hidden's dtype, tokenIds [B, S] INT32 / INT64, the output hidden's
