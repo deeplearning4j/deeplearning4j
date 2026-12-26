@@ -40,6 +40,39 @@ class TokenizerChatTemplateOverrideTest {
             + "}";
 
     @Test
+    void loadsSiblingChatTemplateJinjaWhenTokenizerConfigOmitsIt() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("lfm3-jinja-test");
+        try {
+            java.nio.file.Path tokJson = dir.resolve("tokenizer.json");
+            java.nio.file.Path tokCfg = dir.resolve("tokenizer_config.json");
+            java.nio.file.Path jinjaFile = dir.resolve("chat_template.jinja");
+            java.nio.file.Files.writeString(tokJson, TEST_TOKENIZER_JSON);
+            java.nio.file.Files.writeString(tokCfg,
+                    "{\"bos_token\":\"<|startoftext|>\",\"eos_token\":\"<|im_end|>\"}");
+            java.nio.file.Files.writeString(jinjaFile,
+                    "{{- bos_token -}}{%- for m in messages -%}<|im_start|>{{ m.role }}\n{{ m.content }}{{- \"<|im_end|>\\n\" -}}{%- endfor -%}{%- if add_generation_prompt -%}{{- \"<|im_start|>assistant\\n\" -}}{%- endif -%}");
+
+            org.eclipse.deeplearning4j.llm.config.TokenizerConfig cfg =
+                    org.eclipse.deeplearning4j.llm.config.TokenizerConfig.fromFile(tokCfg.toFile());
+            assertTrue(cfg.hasChatTemplate(), "TokenizerConfig.fromFile must load sibling chat_template.jinja");
+            assertTrue(cfg.getChatTemplate().contains("<|im_start|>"));
+
+            try (HuggingFaceTokenizer tok = HuggingFaceTokenizer.fromFile(tokJson.toFile())) {
+                assertTrue(tok.getConfig() != null && tok.getConfig().hasChatTemplate(),
+                        "HuggingFaceTokenizer must load sibling chat_template.jinja");
+                String rendered = tok.applyChatTemplate(
+                        List.of(ChatTemplate.Message.user("hello")), true);
+                assertEquals("<|startoftext|><|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n", rendered);
+            }
+        } finally {
+            try (var stream = java.nio.file.Files.walk(dir)) {
+                stream.sorted(java.util.Comparator.reverseOrder())
+                        .forEach(p -> p.toFile().delete());
+            }
+        }
+    }
+
+    @Test
     void addedSpecialTokensComeFromTokenizerMetadata() {
         String tokenizerJson = "{\"added_tokens\":["
                 + "{\"id\":6,\"content\":\"<|im_start|>\",\"special\":true},"

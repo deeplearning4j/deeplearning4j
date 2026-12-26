@@ -28,6 +28,8 @@ import lombok.NoArgsConstructor;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 /**
  * Configuration loaded from tokenizer_config.json.
@@ -107,7 +109,20 @@ public class TokenizerConfig {
      * @throws IOException if reading fails
      */
     public static TokenizerConfig fromFile(File file) throws IOException {
-        return MAPPER.readValue(file, TokenizerConfig.class);
+        TokenizerConfig config = MAPPER.readValue(file, TokenizerConfig.class);
+        if (config != null && !config.hasChatTemplate() && file != null) {
+            File parent = file.getParentFile();
+            if (parent != null) {
+                File jinjaFile = new File(parent, "chat_template.jinja");
+                if (jinjaFile.isFile()) {
+                    String jinja = Files.readString(jinjaFile.toPath(), StandardCharsets.UTF_8);
+                    if (jinja != null && !jinja.isBlank()) {
+                        config.setChatTemplate(jinja);
+                    }
+                }
+            }
+        }
+        return config;
     }
 
     /**

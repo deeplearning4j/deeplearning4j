@@ -289,7 +289,23 @@ public class HuggingFaceTokenizer implements Tokenizer {
             return null;
         }
         try {
-            return Files.readString(configFile.toPath());
+            String raw = Files.readString(configFile.toPath());
+            File jinjaFile = new File(parentDir, "chat_template.jinja");
+            if (jinjaFile.isFile()) {
+                JsonNode parsed = JSON_MAPPER.readTree(raw);
+                if (parsed instanceof ObjectNode) {
+                    ObjectNode obj = (ObjectNode) parsed;
+                    JsonNode existing = obj.get("chat_template");
+                    if (existing == null || existing.isNull() || existing.asText("").isBlank()) {
+                        String jinja = Files.readString(jinjaFile.toPath());
+                        if (jinja != null && !jinja.isBlank()) {
+                            obj.put("chat_template", jinja);
+                            return JSON_MAPPER.writeValueAsString(obj);
+                        }
+                    }
+                }
+            }
+            return raw;
         } catch (Exception e) {
             throw new TokenizerException("Could not load tokenizer_config.json: " + e.getMessage(), e);
         }
