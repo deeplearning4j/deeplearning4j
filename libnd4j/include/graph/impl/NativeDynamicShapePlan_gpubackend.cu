@@ -43,7 +43,6 @@
 #include <graph/DspHashUtils.h>
 #include <graph/TritonDiskCacheLayout.h>
 #include <graph/DspStreamGuard.h>
-#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/DspThreadState.h>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspAnalysisUtils.h>
@@ -2351,18 +2350,6 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
                "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' isCapturable=false",
                startSlot, endSlot, s, slots[s].ident.opName.c_str());
       return false;
-    }
-    if (sd::kernelspec::hasActiveKernelTunings()) {
-      sd::kernelspec::KernelTuningQuery pq;
-      pq.backend = "cuda";
-      pq.opName = slots[s].ident.opName;
-      const sd::kernelspec::ResolvedKernelTuning pol = sd::kernelspec::resolveKernelTuning(pq);
-      if (pol.matched && pol.config.allowGraphCapture == 0) {
-        DSP_DIAG(SEGMENT,
-                 "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' denied by runtime policy allowGraphCapture=false",
-                 startSlot, endSlot, s, slots[s].ident.opName.c_str());
-        return false;
-      }
     }
     // Zero-compute view/identity/frozen slots are capture-safe and record no
     // CUDA graph nodes, so they do not count against maxCapturableGapSlots.
