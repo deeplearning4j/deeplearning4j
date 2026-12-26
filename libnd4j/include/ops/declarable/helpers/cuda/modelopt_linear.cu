@@ -2192,14 +2192,24 @@ SD_DEVICE SD_INLINE uint32_t moNvfp4EncodePair16(uint32_t pairBits, float invDen
     v0 = __uint_as_float((pairBits & 0xFFFFu) << 16);
     v1 = __uint_as_float(pairBits & 0xFFFF0000u);
   } else {
-    v0 = __half2float(__ushort_as_half(static_cast<unsigned short>(pairBits & 0xFFFFu)));
-    v1 = __half2float(__ushort_as_half(static_cast<unsigned short>(pairBits >> 16)));
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&pairBits));
+    v0 = f.x;
+    v1 = f.y;
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+  uint32_t packed = 0u;
+  asm("{ .reg .b8 __e2m1; cvt.rn.satfinite.e2m1x2.f32 __e2m1, %1, %2; cvt.u32.u8 %0, __e2m1; }"
+      : "=r"(packed)
+      : "f"(v1 * invDenom), "f"(v0 * invDenom));
+  return packed;
+#else
   const uint8_t m0 = moNvfp4EncodeE2m1PosFast(fabsf(v0) * invDenom);
   const uint8_t n0 = (m0 != 0u && v0 < 0.0f) ? 8u : 0u;
   const uint8_t m1 = moNvfp4EncodeE2m1PosFast(fabsf(v1) * invDenom);
   const uint8_t n1 = (m1 != 0u && v1 < 0.0f) ? 8u : 0u;
   return static_cast<uint32_t>(m0 | n0) | (static_cast<uint32_t>(m1 | n1) << 4);
+#endif
 }
 
 template <typename X>
@@ -2296,7 +2306,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
 // 32 coalesced 16-byte uint4 stores — eliminating the 512B-strided 4B scale scatters (8x L2 write-
 // sector amplification) and per-block div/mod of modelOptQuantizeXToNvfp4BlockKernel.
 template <typename X>
-SD_KERNEL __launch_bounds__(256, 6) static void modelOptQuantizeXToNvfp4TiledKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKernel(
     const X* __restrict__ x, const uint32_t* __restrict__ amaxBits,
     const float* __restrict__ wGlobalScalePtr,
     uint8_t* __restrict__ xFp4Out,

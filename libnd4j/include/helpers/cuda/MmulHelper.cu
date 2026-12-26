@@ -4396,7 +4396,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      const bool useDenseGemv128 =
          bColFast && alpha == 1.0 && beta == 0.0 && alignedRowVec16 &&
          K >= 256 && (K & 7) == 0 && (ldaFast & 7) == 0 && N >= 2048 &&
-         (typeHalfFloat || typeBfloatFloat || ((typeHalf || typeBfloat) && N <= 8192));
+         (typeHalfFloat || typeBfloatFloat || typeHalf || typeBfloat);
 
      if (useDenseGemv128) {
        cudaStream_t gemvStream = *stream;
