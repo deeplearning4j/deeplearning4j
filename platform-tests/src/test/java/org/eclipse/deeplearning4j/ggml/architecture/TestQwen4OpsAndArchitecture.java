@@ -930,6 +930,169 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 124: Inline 256-elem GGML MoE FFN decoders (Q4_K/Q5_K/Q6_K/IQ3_XXS/IQ3_S/IQ4_XS) decode+prefill (TILE_T=16/8) + 512E/256E parallel MoeTopk parity")
+    void testRound124InlineGgmlSuperBlockDecodersAndLargeExpertTopk() {
+        final int E = 4, D = 256, H = 256, K = 2;
+        java.util.Random rng = new java.util.Random(124L);
+
+        // {quantType, blockBytes, halfOffset0, halfOffset1 (-1 if none)}
+        int[][] formats = new int[][]{
+                {8,  144, 0,   2},   // Q4_K
+                {9,  176, 0,   2},   // Q5_K
+                {10, 210, 208, -1},  // Q6_K
+                {14, 98,  0,   -1},  // IQ3_XXS
+                {17, 110, 0,   -1},  // IQ3_S
+                {19, 136, 0,   -1},  // IQ4_XS
+        };
+
+        for (int[] fmt : formats) {
+            int qType = fmt[0];
+            int bpb = fmt[1];
+            int hOff0 = fmt[2];
+            int hOff1 = fmt[3];
+
+            byte[] gatePacked = makeFiniteSuperBlocks(rng, E * H, bpb, hOff0, hOff1);
+            byte[] upPacked   = makeFiniteSuperBlocks(rng, E * H, bpb, hOff0, hOff1);
+            byte[] downPacked = makeFiniteSuperBlocks(rng, E * D, bpb, hOff0, hOff1);
+
+            INDArray wGateU8 = unsignedByteArray(gatePacked, E, H, bpb);
+            INDArray wUpU8   = unsignedByteArray(upPacked,   E, H, bpb);
+            INDArray wDownU8 = unsignedByteArray(downPacked, E, D, bpb);
+
+            INDArray wGateF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wGateU8.reshape('c', (long) E * H * bpb), qType, DataType.FLOAT, new long[]{E, H, D}))[0];
+            INDArray wUpF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wUpU8.reshape('c', (long) E * H * bpb), qType, DataType.FLOAT, new long[]{E, H, D}))[0];
+            INDArray wDownF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wDownU8.reshape('c', (long) E * D * bpb), qType, DataType.FLOAT, new long[]{E, D, H}))[0];
+
+            // T=1 (decode), T=40 (>16: exercises multiple TILE_T=16 and TILE_T=8 tiles + partial tail!)
+            for (int T : new int[]{1, 40}) {
+                INDArray x = Nd4j.rand(DataType.FLOAT, 1, T, D).sub(0.5f).mul(0.25f);
+                int[] idxFlat = new int[T * K];
+                float[] wgtFlat = new float[T * K];
+                for (int t = 0; t < T; t++) {
+                    idxFlat[t * K]     = t % E;
+                    idxFlat[t * K + 1] = (t + 1) % E;
+                    wgtFlat[t * K]     = 0.6f;
+                    wgtFlat[t * K + 1] = 0.4f;
+                }
+                INDArray topkIdx = Nd4j.createFromArray(idxFlat).reshape('c', 1, T, K);
+                INDArray topkWgt = Nd4j.createFromArray(wgtFlat).reshape('c', 1, T, K);
+
+                // A. SwiGLU 6-input (Qwen4 path, TILE_T=8 on prefill)
+                INDArray swiDense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                        x, wGateF, wUpF, wDownF, topkIdx, topkWgt, false, -1, -1, -1))[0];
+                INDArray swiPacked = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                        x, wGateU8, wUpU8, wDownU8, topkIdx, topkWgt, false, qType, qType, qType))[0];
+                double swiDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(swiDense.sub(swiPacked)).maxNumber().doubleValue();
+                assertFalse(swiPacked.isNaN().any(), "SwiGLU NaN for quant=" + qType + " T=" + T);
+                assertTrue(swiDiff < 5e-3, "SwiGLU quant=" + qType + " T=" + T + " maxDiff=" + swiDiff);
+
+                // B. 1-proj ClampedSquaredReLU (NemoChonk path, TILE_T=16 on prefill)
+                INDArray r2Dense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                        x, wUpF, wDownF, topkIdx, topkWgt, null, null,
+                        org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+                INDArray r2Packed = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                        x, wUpU8, wDownU8, topkIdx, topkWgt,
+                        org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                        qType, qType))[0];
+                double r2Diff = org.nd4j.linalg.ops.transforms.Transforms.abs(r2Dense.sub(r2Packed)).maxNumber().doubleValue();
+                assertFalse(r2Packed.isNaN().any(), "ClampedRelu2 NaN for quant=" + qType + " T=" + T);
+                assertTrue(r2Diff < 5e-3, "ClampedRelu2 quant=" + qType + " T=" + T + " maxDiff=" + r2Diff);
+            }
+        }
+
+        // C. Parallel MoeTopkSigmoid (512 experts, topK=10, NemoChonk scale + tie-breaking!)
+        int nSigE = 512, kSig = 10;
+        float[] sigLogits = new float[2 * nSigE];
+        float[] sigBias = new float[nSigE];
+        for (int e = 0; e < nSigE; e++) {
+            sigBias[e] = (float) ((rng.nextDouble() - 0.5) * 0.1);
+            sigLogits[e] = (float) ((rng.nextDouble() - 0.5) * 4.0);
+            sigLogits[nSigE + e] = 0.25f; // exact tie across all 512 experts!
+        }
+        // Zero bias for tie token? Use bias=0 on token 1 by testing bias=null and bias!=null:
+        INDArray logitsSig = Nd4j.createFromArray(sigLogits).reshape('c', 2, nSigE);
+        INDArray biasSig = Nd4j.createFromArray(sigBias).reshape('c', nSigE);
+        INDArray[] sigOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid(
+                logitsSig, biasSig, kSig, true, 1, 3.16f, 1e-6f));
+        float[] gpuScores = sigOut[0].data().asFloat();
+        int[] gpuIdx = sigOut[1].data().asInt();
+        for (int t = 0; t < 2; t++) {
+            double[] probs = new double[nSigE];
+            double[] sels = new double[nSigE];
+            Integer[] order = new Integer[nSigE];
+            for (int e = 0; e < nSigE; e++) {
+                probs[e] = 1.0 / (1.0 + Math.exp(-sigLogits[t * nSigE + e]));
+                sels[e] = probs[e] + sigBias[e];
+                order[e] = e;
+            }
+            java.util.Arrays.sort(order, (a, b) -> {
+                int cmp = Double.compare(sels[b], sels[a]);
+                return cmp != 0 ? cmp : Integer.compare(a, b);
+            });
+            double sum = 1e-6;
+            for (int k = 0; k < kSig; k++) sum += probs[order[k]];
+            for (int k = 0; k < kSig; k++) {
+                assertEquals(order[k].intValue(), gpuIdx[t * kSig + k], "MoeTopkSigmoid idx mismatch tok=" + t + " k=" + k);
+                double expected = (probs[order[k]] / sum) * 3.16;
+                assertEquals(expected, gpuScores[t * kSig + k], 1e-4, "MoeTopkSigmoid score mismatch tok=" + t + " k=" + k);
+            }
+        }
+
+        // D. Parallel MoeTopkSigmoid exact tie-breaking + >512 expert SMEM-fallback path (600 experts, topK=8)
+        int nBigE = 600, kBig = 8;
+        float[] bigLogits = new float[2 * nBigE];
+        for (int e = 0; e < nBigE; e++) {
+            bigLogits[e] = (float) ((rng.nextDouble() - 0.5) * 6.0);
+            bigLogits[nBigE + e] = 1.0f; // exact tie -> must pick 0,1,2,3,4,5,6,7!
+        }
+        INDArray logitsBig = Nd4j.createFromArray(bigLogits).reshape('c', 2, nBigE);
+        INDArray[] bigOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid(
+                logitsBig, null, kBig, true, 0, 1.0f, 0.0f));
+        float[] bigScores = bigOut[0].data().asFloat();
+        int[] bigIdx = bigOut[1].data().asInt();
+        for (int k = 0; k < kBig; k++) {
+            assertEquals(k, bigIdx[kBig + k], "MoeTopkSigmoid >512E tie-break must pick lowest indices");
+            assertEquals(1.0 / kBig, bigScores[kBig + k], 1e-4, "MoeTopkSigmoid >512E renormalized tie score");
+        }
+        // Also verify token 0 matches exact CPU reference
+        Integer[] bigOrder = new Integer[nBigE];
+        double[] bigProbs = new double[nBigE];
+        for (int e = 0; e < nBigE; e++) {
+            bigProbs[e] = 1.0 / (1.0 + Math.exp(-bigLogits[e]));
+            bigOrder[e] = e;
+        }
+        java.util.Arrays.sort(bigOrder, (a, b) -> {
+            int cmp = Double.compare(bigProbs[b], bigProbs[a]);
+            return cmp != 0 ? cmp : Integer.compare(a, b);
+        });
+        double bigSum = 0.0;
+        for (int k = 0; k < kBig; k++) bigSum += bigProbs[bigOrder[k]];
+        for (int k = 0; k < kBig; k++) {
+            assertEquals(bigOrder[k].intValue(), bigIdx[k], "MoeTopkSigmoid >512E tok0 idx mismatch k=" + k);
+            assertEquals(bigProbs[bigOrder[k]] / bigSum, bigScores[k], 1e-4, "MoeTopkSigmoid >512E tok0 score mismatch k=" + k);
+        }
+    }
+
+    private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
+        byte[] buf = new byte[nBlocks * bpb];
+        rng.nextBytes(buf);
+        for (int b = 0; b < nBlocks; b++) {
+            int off = b * bpb;
+            // Small positive finite FP16 (~0.0039 = 0x1800) so products stay well-conditioned
+            buf[off + hOff0] = 0x00;
+            buf[off + hOff0 + 1] = 0x18;
+            if (hOff1 >= 0) {
+                buf[off + hOff1] = 0x00;
+                buf[off + hOff1 + 1] = 0x18;
+            }
+        }
+        return buf;
+    }
+
     private static INDArray unsignedByteArray(byte[] raw, long... shape) {
         INDArray arr = Nd4j.createUninitialized(DataType.UINT8, shape, 'c');
         for (int i = 0; i < raw.length; i++) {

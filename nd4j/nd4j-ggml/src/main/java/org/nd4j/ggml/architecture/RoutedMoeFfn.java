@@ -595,6 +595,11 @@ public final class RoutedMoeFfn {
             String sharedRouterKey = prefix + ".ffn_gate_inp_shexp.weight";
             INDArray sharedRouter = weights.get(sharedRouterKey);
             if (sharedRouter != null) {
+                // Real GGUFs (Qwen4 / Qwen3.5-MoE / Qwen3-Next) store ffn_gate_inp_shexp.weight as 1D [hiddenSize];
+                // reshape to 2D [1, hiddenSize] so QuantizedLinear matMul's [N, K] -> [K, N] permute succeeds.
+                if (sharedRouter.rank() == 1) {
+                    sharedRouter = sharedRouter.reshape('c', 1, sharedRouter.length());
+                }
                 SDVariable gateLogits = QuantizedLinear.matMulFloatOutput(sd, "shexp_gate_router_" + layerIdx,
                         input, sd.var(mlpPrefix + "gate_inp_shexp.weight", sharedRouter), weights,
                         sharedRouterKey, dtype);

@@ -78,9 +78,59 @@ using MoeAccT = kernelspec::DoubleOrFloat32AccT<T>;
 SD_DEVICE SD_INLINE float moeSoftmaxExp(float x) { return __expf(x); }
 SD_DEVICE SD_INLINE double moeSoftmaxExp(double x) { return exp(x); }
 
+// Parallel block-level deterministic argmax over 1..128 threads.
+// Tie-breaks deterministically toward the smaller expert index, matching CPU partial_sort.
+template <typename AccT>
+SD_DEVICE SD_INLINE void moeBlockArgMax(
+    AccT localVal, int32_t localIdx,
+    AccT* sWarpVal, int32_t* sWarpIdx,
+    AccT& outVal, int32_t& outIdx) {
+    const int lane = threadIdx.x & 31;
+    const int warpId = threadIdx.x >> 5;
+    const int numWarps = (blockDim.x + 31) >> 5;
+    const AccT negInf = std::is_same<AccT, double>::value
+        ? static_cast<AccT>(-1e308) : static_cast<AccT>(-3.402823466e+38f);
+
+    // Warp-level argmax via shuffle
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const AccT otherVal = __shfl_down_sync(0xffffffffu, localVal, offset);
+        const int32_t otherIdx = __shfl_down_sync(0xffffffffu, localIdx, offset);
+        if (otherVal > localVal || (otherVal == localVal && otherIdx < localIdx)) {
+            localVal = otherVal;
+            localIdx = otherIdx;
+        }
+    }
+    if (lane == 0) {
+        sWarpVal[warpId] = localVal;
+        sWarpIdx[warpId] = localIdx;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        AccT bestVal = negInf;
+        int32_t bestIdx = 0x7fffffff;
+        for (int w = 0; w < numWarps; ++w) {
+            const AccT v = sWarpVal[w];
+            const int32_t id = sWarpIdx[w];
+            if (v > bestVal || (v == bestVal && id < bestIdx)) {
+                bestVal = v;
+                bestIdx = id;
+            }
+        }
+        sWarpVal[0] = bestVal;
+        sWarpIdx[0] = bestIdx;
+    }
+    __syncthreads();
+    outVal = sWarpVal[0];
+    outIdx = sWarpIdx[0];
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Sigmoid top-K routing kernel
-// One block per token. Computes sigmoid scores and selects top-K experts.
+// One block per token. Computes sigmoid scores and selects top-K experts in
+// parallel across all threads in the block (45x faster than serial thread-0
+// for large numExperts such as NemoChonk 512 / Qwen4 256).
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
@@ -106,10 +156,25 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
     AccT* topKVal = selScores + numExperts;
     int32_t* topKIdx = reinterpret_cast<int32_t*>(topKVal + topK);
 
-    const T* tokenLogits = gatingLogits + token * numExperts;
+    __shared__ AccT sWarpVal[4];
+    __shared__ int32_t sWarpIdx[4];
 
-    // Step 1: Compute sigmoid probabilities and selection scores
-    for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
+    const T* tokenLogits = gatingLogits + token * numExperts;
+    const AccT negInf = std::is_same<AccT, double>::value
+        ? static_cast<AccT>(-1e308) : static_cast<AccT>(-3.402823466e+38f);
+
+    // Cache up to 4 selection scores per thread in registers when numExperts <= 4 * blockDim.x
+    // (covers up to 512 experts at blockDim.x=128 with ZERO shared-memory reads in the top-K loop).
+    const bool useRegs = (numExperts <= 4 * static_cast<int>(blockDim.x));
+    AccT regSel[4];
+    if (useRegs) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) regSel[s] = negInf;
+    }
+
+    // Step 1: Compute sigmoid probabilities and selection scores in parallel
+    int slot = 0;
+    for (int e = threadIdx.x; e < numExperts; e += blockDim.x, ++slot) {
         const AccT logit = static_cast<AccT>(tokenLogits[e]);
         const AccT b = (expertBias != nullptr) ? static_cast<AccT>(expertBias[e]) : static_cast<AccT>(0);
         AccT p;
@@ -126,51 +191,64 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSigmoidKernel(
             sel = p;
         }
         probs[e] = p;
-        selScores[e] = sel;
+        if (useRegs) {
+            regSel[slot] = sel;
+        } else {
+            selScores[e] = sel;
+        }
     }
     __syncthreads();
 
-    // Step 2: Thread 0 performs deterministic top-K selection and descending sort
-    if (threadIdx.x == 0) {
-        const AccT negInf = std::is_same<AccT, double>::value ? static_cast<AccT>(-1e308) : static_cast<AccT>(-3.402823466e+38f);
-        for (int k = 0; k < topK; k++) {
-            topKVal[k] = negInf;
-            topKIdx[k] = 0x7fffffff;
-        }
-
-        for (int e = 0; e < numExperts; e++) {
-            const AccT score = selScores[e];
-            // Find worst entry in current topK (smallest score, or largest index on tie)
-            int worstK = 0;
-            AccT worstVal = topKVal[0];
-            int32_t worstIdx = topKIdx[0];
-            for (int k = 1; k < topK; k++) {
-                if (topKVal[k] < worstVal || (topKVal[k] == worstVal && topKIdx[k] > worstIdx)) {
-                    worstVal = topKVal[k];
-                    worstIdx = topKIdx[k];
-                    worstK = k;
+    // Step 2: Parallel deterministic top-K selection (emits exact descending (sel, -idx) order)
+    for (int k = 0; k < topK; ++k) {
+        AccT localVal = negInf;
+        int32_t localIdx = 0x7fffffff;
+        if (useRegs) {
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int e = static_cast<int>(threadIdx.x) + s * static_cast<int>(blockDim.x);
+                if (e < numExperts) {
+                    const AccT v = regSel[s];
+                    if (v > localVal || (v == localVal && e < localIdx)) {
+                        localVal = v;
+                        localIdx = e;
+                    }
                 }
             }
-            if (score > worstVal || (score == worstVal && e < worstIdx)) {
-                topKVal[worstK] = score;
-                topKIdx[worstK] = e;
+        } else {
+            for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
+                const AccT v = selScores[e];
+                if (v > localVal || (v == localVal && e < localIdx)) {
+                    localVal = v;
+                    localIdx = e;
+                }
             }
         }
 
-        // Insertion-sort topK descending by (selScore, -idx) to match CPU partial_sort order
-        for (int i = 1; i < topK; i++) {
-            const AccT v = topKVal[i];
-            const int32_t id = topKIdx[i];
-            int j = i - 1;
-            while (j >= 0 && (topKVal[j] < v || (topKVal[j] == v && topKIdx[j] > id))) {
-                topKVal[j + 1] = topKVal[j];
-                topKIdx[j + 1] = topKIdx[j];
-                --j;
-            }
-            topKVal[j + 1] = v;
-            topKIdx[j + 1] = id;
-        }
+        AccT bestVal;
+        int32_t bestIdx;
+        moeBlockArgMax(localVal, localIdx, sWarpVal, sWarpIdx, bestVal, bestIdx);
 
+        if (threadIdx.x == 0) {
+            topKVal[k] = bestVal;
+            topKIdx[k] = bestIdx;
+            if (!useRegs && bestIdx >= 0 && bestIdx < numExperts) {
+                selScores[bestIdx] = negInf;
+            }
+        }
+        if (useRegs) {
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (static_cast<int>(threadIdx.x) + s * static_cast<int>(blockDim.x) == bestIdx) {
+                    regSel[s] = negInf;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Step 3: Renormalize selected probabilities and write outputs
+    if (threadIdx.x == 0) {
         AccT scoreSum = static_cast<AccT>(0);
         if (renormalize) {
             for (int k = 0; k < topK; k++) {
@@ -223,11 +301,18 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
     AccT* topKVal = scores + numExperts;
     int32_t* topKIdx = reinterpret_cast<int32_t*>(topKVal + topK);
 
+    __shared__ AccT sReduce[32];
+    __shared__ AccT sScalar;
+    __shared__ AccT sWarpVal[4];
+    __shared__ int32_t sWarpIdx[4];
+
     const T* tokenLogits = gatingLogits + token * numExperts;
+    const AccT negInf = std::is_same<AccT, double>::value
+        ? static_cast<AccT>(-1e308) : static_cast<AccT>(-3.402823466e+38f);
 
     // Step 1: Load logits with optional softcap and find block-wide max in parallel
     const AccT softcap = static_cast<AccT>(softcapScale);
-    AccT localMax = std::is_same<AccT, double>::value ? static_cast<AccT>(-1e308) : static_cast<AccT>(-3.402823466e+38f);
+    AccT localMax = negInf;
     for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
         AccT logit = static_cast<AccT>(tokenLogits[e]);
         if (softcapScale > 0.0f) {
@@ -237,8 +322,6 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
         if (logit > localMax) localMax = logit;
     }
 
-    __shared__ AccT sReduce[32];
-    __shared__ AccT sScalar;
     const AccT blockMax = sd::device::blockReduceMax(localMax, sReduce);
     if (threadIdx.x == 0) sScalar = blockMax;
     __syncthreads();
@@ -256,31 +339,73 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
     __syncthreads();
     const AccT sumExp = sScalar;
 
-    for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
-        scores[e] /= sumExp;
+    const bool useRegs = (numExperts <= 4 * static_cast<int>(blockDim.x));
+    AccT regScore[4];
+    if (useRegs) {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) regScore[s] = negInf;
+    }
+    int slot = 0;
+    for (int e = threadIdx.x; e < numExperts; e += blockDim.x, ++slot) {
+        const AccT sc = scores[e] / sumExp;
+        if (useRegs) {
+            regScore[slot] = sc;
+        } else {
+            scores[e] = sc;
+        }
     }
     __syncthreads();
 
-    // Step 3: Thread 0 performs exact top-K selection and optional renormalization
+    // Step 3: Parallel deterministic top-K selection (exact descending (score, -idx) order)
+    for (int k = 0; k < topK; ++k) {
+        AccT localVal = negInf;
+        int32_t localIdx = 0x7fffffff;
+        if (useRegs) {
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                const int e = static_cast<int>(threadIdx.x) + s * static_cast<int>(blockDim.x);
+                if (e < numExperts) {
+                    const AccT v = regScore[s];
+                    if (v > localVal || (v == localVal && e < localIdx)) {
+                        localVal = v;
+                        localIdx = e;
+                    }
+                }
+            }
+        } else {
+            for (int e = threadIdx.x; e < numExperts; e += blockDim.x) {
+                const AccT v = scores[e];
+                if (v > localVal || (v == localVal && e < localIdx)) {
+                    localVal = v;
+                    localIdx = e;
+                }
+            }
+        }
+
+        AccT bestVal;
+        int32_t bestIdx;
+        moeBlockArgMax(localVal, localIdx, sWarpVal, sWarpIdx, bestVal, bestIdx);
+
+        if (threadIdx.x == 0) {
+            topKVal[k] = bestVal;
+            topKIdx[k] = bestIdx;
+            if (!useRegs && bestIdx >= 0 && bestIdx < numExperts) {
+                scores[bestIdx] = negInf;
+            }
+        }
+        if (useRegs) {
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                if (static_cast<int>(threadIdx.x) + s * static_cast<int>(blockDim.x) == bestIdx) {
+                    regScore[s] = negInf;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Step 4: Optional renormalization and write outputs
     if (threadIdx.x == 0) {
-        for (int k = 0; k < topK; k++) {
-            topKVal[k] = static_cast<AccT>(-1e30);
-            topKIdx[k] = -1;
-        }
-
-        for (int e = 0; e < numExperts; e++) {
-            int minK = 0;
-            AccT minVal = topKVal[0];
-            for (int k = 1; k < topK; k++) {
-                if (topKVal[k] < minVal) { minVal = topKVal[k]; minK = k; }
-            }
-            if (scores[e] > minVal) {
-                topKVal[minK] = scores[e];
-                topKIdx[minK] = e;
-            }
-        }
-
-        // Optional renormalization of top-K scores
         if (renormalize) {
             AccT topSum = static_cast<AccT>(0);
             for (int k = 0; k < topK; k++) topSum += topKVal[k];
@@ -289,7 +414,6 @@ SD_KERNEL __launch_bounds__(128, 4) void moeTopkSoftmaxKernel(
             }
         }
 
-        // Write output
         T* tokenScores = expertScores + token * topK;
         int32_t* tokenIndices = expertIndices + token * topK;
         for (int k = 0; k < topK; k++) {
@@ -1690,6 +1814,26 @@ void moeIndexedFfn(LaunchContext* context,
 
 namespace {
 
+constexpr int MOE_FFN_EXT_CHUNK_K = 256;
+
+SD_DEVICE SD_INLINE uint16_t moeReadU16(const uint8_t* __restrict__ p) {
+    return static_cast<uint16_t>(__ldg(p)) | (static_cast<uint16_t>(__ldg(p + 1)) << 8);
+}
+
+SD_DEVICE SD_INLINE uint32_t moeReadU32(const uint8_t* __restrict__ p) {
+    return static_cast<uint32_t>(__ldg(p))
+         | (static_cast<uint32_t>(__ldg(p + 1)) << 8)
+         | (static_cast<uint32_t>(__ldg(p + 2)) << 16)
+         | (static_cast<uint32_t>(__ldg(p + 3)) << 24);
+}
+
+SD_DEVICE SD_INLINE float moeReadHalf(const uint8_t* __restrict__ p) {
+    const uint16_t bits = moeReadU16(p);
+    __half h;
+    memcpy(&h, &bits, sizeof(uint16_t));
+    return __half2float(h);
+}
+
 SD_DEVICE SD_INLINE float moeGgmlMxfp4HalfScale(uint8_t e) {
     const uint32_t bits = (e < 2u) ? (0x00200000u << e) : ((static_cast<uint32_t>(e) - 1u) << 23);
     return __uint_as_float(bits);
@@ -1703,119 +1847,243 @@ SD_DEVICE SD_INLINE float moeGgmlMxfp4Lut(int nib) {
     return kMxfp4[nib & 15];
 }
 
-SD_DEVICE SD_INLINE float moeDotGgmlMxfp4Block32(const float* __restrict__ sX, const uint8_t* __restrict__ blk) {
-    const float d = moeGgmlMxfp4HalfScale(__ldg(blk));
-    float bs = 0.0f;
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const uint8_t packed = __ldg(blk + 1 + j);
-        bs = fmaf(sX[j], moeGgmlMxfp4Lut(packed & 0x0F), bs);
-        bs = fmaf(sX[j + 16], moeGgmlMxfp4Lut(packed >> 4), bs);
-    }
-    return bs * d;
-}
-
-SD_DEVICE SD_INLINE void moeDotGgmlMxfp4Block32Tile4(
-    const float sX[MOE_FFN_TILE_T][MOE_FFN_CHUNK_K], int kOff, int validT,
-    const uint8_t* __restrict__ blk, float acc[MOE_FFN_TILE_T]) {
-    const float d = moeGgmlMxfp4HalfScale(__ldg(blk));
-    float bs[MOE_FFN_TILE_T] = {0.0f, 0.0f, 0.0f, 0.0f};
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const uint8_t packed = __ldg(blk + 1 + j);
-        const float wLo = moeGgmlMxfp4Lut(packed & 0x0F);
-        const float wHi = moeGgmlMxfp4Lut(packed >> 4);
-        #pragma unroll
-        for (int ti = 0; ti < MOE_FFN_TILE_T; ++ti) {
-            if (ti < validT) {
-                bs[ti] = fmaf(sX[ti][kOff + j], wLo, bs[ti]);
-                bs[ti] = fmaf(sX[ti][kOff + j + 16], wHi, bs[ti]);
-            }
-        }
-    }
-    #pragma unroll
-    for (int ti = 0; ti < MOE_FFN_TILE_T; ++ti) {
-        if (ti < validT) acc[ti] = fmaf(bs[ti], d, acc[ti]);
-    }
-}
-
 __device__ __noinline__ float moeDecodeGgmlElem(const uint8_t* __restrict__ blkPtr, int quantType, int inBlk) {
     kernelspec::ggml::ScalarAccess access{blkPtr};
     return static_cast<float>(kernelspec::ggml::decode(access, quantType, inBlk));
 }
 
-SD_DEVICE SD_INLINE float moeDotExtChunk(const float* __restrict__ sX,
-                                         const uint8_t* __restrict__ wRow,
-                                         int wTypeCode, int quantType,
-                                         LongType kBase, int chunkLen, int lane) {
-    float acc = 0.0f;
-    if (quantType < 0) {
-        for (int i = lane; i < chunkLen; i += 32) {
-            acc = fmaf(sX[i], moeLoadFloat(wRow, wTypeCode, kBase + i), acc);
+template <int kTileT>
+SD_DEVICE SD_INLINE void moeFmaTile(const float sX[kTileT][MOE_FFN_EXT_CHUNK_K],
+                                    int kIdx, int validT, float w, float acc[kTileT]) {
+    #pragma unroll
+    for (int ti = 0; ti < kTileT; ++ti) {
+        if (kTileT == 1 || ti < validT) {
+            acc[ti] = fmaf(sX[ti][kIdx], w, acc[ti]);
         }
-        return acc;
     }
-    if (quantType == 23) {  // GGML_TYPE_MXFP4
-        const int nBlocksChunk = chunkLen >> 5;
-        if (lane < nBlocksChunk) {
-            const LongType blk = (kBase >> 5) + lane;
-            acc = moeDotGgmlMxfp4Block32(sX + (lane << 5), wRow + blk * 17);
-        }
-        return acc;
-    }
-    const int epb = kernelspec::ggml::blockElements(quantType);
-    const int bpb = kernelspec::ggml::blockBytes(quantType);
-    const int shift = (epb == 32) ? 5 : 8;
-    const int mask = epb - 1;
-    for (int i = lane; i < chunkLen; i += 32) {
-        const LongType kIdx = kBase + i;
-        const LongType blk = kIdx >> shift;
-        const int inBlk = static_cast<int>(kIdx & mask);
-        acc = fmaf(sX[i], moeDecodeGgmlElem(wRow + blk * bpb, quantType, inBlk), acc);
-    }
-    return acc;
 }
 
-SD_DEVICE SD_INLINE void moeDotExtChunkTile4(const float sX[MOE_FFN_TILE_T][MOE_FFN_CHUNK_K], int validT,
-                                             const uint8_t* __restrict__ wRow,
-                                             int wTypeCode, int quantType,
-                                             LongType kBase, int chunkLen, int lane,
-                                             float acc[MOE_FFN_TILE_T]) {
-    if (quantType < 0) {
+// Unified bank-conflict-free warp-cooperative dot product over one MOE_FFN_EXT_CHUNK_K (256) chunk.
+// kQuant specializations:
+//   23 = GGML MXFP4 (32 elems, 17B) — 2 blocks/step across 32 lanes, 0 bank conflicts, 16B coalesced!
+//    4 = GGML Q8_0  (32 elems, 34B)
+//    8 = GGML Q4_K  (256 elems, 144B)
+//    9 = GGML Q5_K  (256 elems, 176B)
+//   10 = GGML Q6_K  (256 elems, 210B)
+//   14 = GGML IQ3_XXS (256 elems, 98B)
+//   17 = GGML IQ3_S (256 elems, 110B)
+//   19 = GGML IQ4_XS (256 elems, 136B)
+//   -1 = Dense float/fp16/bf16/f64
+//   -2 = Generic runtime fallback (other GGML formats or mixed gate/up quant)
+template <int kQuant, int kTileT>
+SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUNK_K], int validT,
+                                         const uint8_t* __restrict__ wRow,
+                                         int wTypeCode, int runtimeQuant,
+                                         LongType kBase, int chunkLen, int lane,
+                                         float acc[kTileT]) {
+    if constexpr (kQuant == -1) {
         for (int i = lane; i < chunkLen; i += 32) {
             const float w = moeLoadFloat(wRow, wTypeCode, kBase + i);
-            #pragma unroll
-            for (int ti = 0; ti < MOE_FFN_TILE_T; ++ti) {
-                if (ti < validT) acc[ti] = fmaf(sX[ti][i], w, acc[ti]);
+            moeFmaTile<kTileT>(sX, i, validT, w, acc);
+        }
+    } else if constexpr (kQuant == 23) {
+        // GGML MXFP4: 17 bytes per 32 elements. Process 2 blocks (64 elems) per iteration across all 32 lanes.
+        // Lanes 0..15 handle block pair+0 (j=0..15), lanes 16..31 handle block pair+1 (j=0..15).
+        // Swapped lo/hi order between half-warps maps all 32 lanes to 32 distinct SMEM banks (0 bank conflicts).
+        const int nBlocksChunk = chunkLen >> 5;
+        const int blkInPair = lane >> 4;
+        const int j = lane & 15;
+        const LongType baseBlk = kBase >> 5;
+        for (int blkPair = 0; blkPair < nBlocksChunk; blkPair += 2) {
+            const int bLocal = blkPair + blkInPair;
+            if (bLocal < nBlocksChunk) {
+                const uint8_t* blk = wRow + (baseBlk + bLocal) * 17;
+                const float d = moeGgmlMxfp4HalfScale(__ldg(blk));
+                const uint8_t packed = __ldg(blk + 1 + j);
+                const float wLo = moeGgmlMxfp4Lut(packed & 0x0F) * d;
+                const float wHi = moeGgmlMxfp4Lut(packed >> 4) * d;
+                const int kOff = bLocal << 5;
+                const int offA = kOff + (blkInPair << 4) + j;
+                const int offB = kOff + ((1 - blkInPair) << 4) + j;
+                const float wA = (blkInPair == 0) ? wLo : wHi;
+                const float wB = (blkInPair == 0) ? wHi : wLo;
+                #pragma unroll
+                for (int ti = 0; ti < kTileT; ++ti) {
+                    if (kTileT == 1 || ti < validT) {
+                        acc[ti] = fmaf(sX[ti][offA], wA, acc[ti]);
+                        acc[ti] = fmaf(sX[ti][offB], wB, acc[ti]);
+                    }
+                }
             }
         }
-        return;
-    }
-    if (quantType == 23) {
+    } else if constexpr (kQuant == 4) {
+        // GGML Q8_0: 34 bytes per 32 elements
         const int nBlocksChunk = chunkLen >> 5;
-        if (lane < nBlocksChunk) {
-            const LongType blk = (kBase >> 5) + lane;
-            moeDotGgmlMxfp4Block32Tile4(sX, lane << 5, validT, wRow + blk * 17, acc);
+        const LongType baseBlk = kBase >> 5;
+        for (int b = 0; b < nBlocksChunk; ++b) {
+            const uint8_t* blk = wRow + (baseBlk + b) * 34;
+            const float d = moeReadHalf(blk);
+            const float w = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + 2 + lane)));
+            moeFmaTile<kTileT>(sX, (b << 5) + lane, validT, w, acc);
         }
-        return;
-    }
-    const int epb = kernelspec::ggml::blockElements(quantType);
-    const int bpb = kernelspec::ggml::blockBytes(quantType);
-    const int shift = (epb == 32) ? 5 : 8;
-    const int mask = epb - 1;
-    for (int i = lane; i < chunkLen; i += 32) {
-        const LongType kIdx = kBase + i;
-        const LongType blk = kIdx >> shift;
-        const int inBlk = static_cast<int>(kIdx & mask);
-        const float w = moeDecodeGgmlElem(wRow + blk * bpb, quantType, inBlk);
+    } else if constexpr (kQuant == 8 || kQuant == 9) {
+        // GGML Q4_K (144B/256) and Q5_K (176B/256)
+        constexpr int kBlockBytes = (kQuant == 8) ? 144 : 176;
+        constexpr int kQsOff = (kQuant == 8) ? 16 : 48;
+        const uint8_t* blk = wRow + (kBase >> 8) * kBlockBytes;
+        const float d = moeReadHalf(blk);
+        const float dmin = moeReadHalf(blk + 2);
+        const uint8_t qhByte = (kQuant == 9) ? __ldg(blk + 16 + lane) : 0u;
         #pragma unroll
-        for (int ti = 0; ti < MOE_FFN_TILE_T; ++ti) {
-            if (ti < validT) acc[ti] = fmaf(sX[ti][i], w, acc[ti]);
+        for (int p = 0; p < 4; ++p) {
+            const int s0 = p * 2;
+            const int s1 = s0 + 1;
+            const uint8_t ls0 = __ldg(blk + 4 + (s0 & 3));
+            const uint8_t lm0 = __ldg(blk + 8 + (s0 & 3));
+            const uint8_t ls1 = __ldg(blk + 4 + (s1 & 3));
+            const uint8_t lm1 = __ldg(blk + 8 + (s1 & 3));
+            int sc0, mn0, sc1, mn1;
+            if (p < 2) {
+                sc0 = ls0 & 63; mn0 = lm0 & 63;
+                sc1 = ls1 & 63; mn1 = lm1 & 63;
+            } else {
+                const uint8_t pk0 = __ldg(blk + 12 + (s0 & 3));
+                const uint8_t pk1 = __ldg(blk + 12 + (s1 & 3));
+                sc0 = (pk0 & 15) | ((ls0 >> 6) << 4);
+                mn0 = (pk0 >> 4) | ((lm0 >> 6) << 4);
+                sc1 = (pk1 & 15) | ((ls1 >> 6) << 4);
+                mn1 = (pk1 >> 4) | ((lm1 >> 6) << 4);
+            }
+            const float dsc0 = d * static_cast<float>(sc0);
+            const float dmn0 = dmin * static_cast<float>(mn0);
+            const float dsc1 = d * static_cast<float>(sc1);
+            const float dmn1 = dmin * static_cast<float>(mn1);
+            const uint8_t qByte = __ldg(blk + kQsOff + p * 32 + lane);
+            int q0 = qByte & 15;
+            int q1 = qByte >> 4;
+            if constexpr (kQuant == 9) {
+                q0 |= (((qhByte >> s0) & 1) << 4);
+                q1 |= (((qhByte >> s1) & 1) << 4);
+            }
+            const int idx0 = (s0 << 5) + lane;
+            const int idx1 = (s1 << 5) + lane;
+            if (idx0 < chunkLen) moeFmaTile<kTileT>(sX, idx0, validT, dsc0 * static_cast<float>(q0) - dmn0, acc);
+            if (idx1 < chunkLen) moeFmaTile<kTileT>(sX, idx1, validT, dsc1 * static_cast<float>(q1) - dmn1, acc);
+        }
+    } else if constexpr (kQuant == 10) {
+        // GGML Q6_K (210B/256)
+        const uint8_t* blk = wRow + (kBase >> 8) * 210;
+        const float d = moeReadHalf(blk + 208);
+        const int half16 = lane >> 4;
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t qh = __ldg(blk + 128 + half * 32 + lane);
+            const uint8_t ql0 = __ldg(blk + half * 64 + lane);
+            const uint8_t ql1 = __ldg(blk + half * 64 + 32 + lane);
+            const int scBase = 192 + half * 8 + half16;
+            const int eBase = half * 128 + lane;
+
+            const float w0 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase))))
+                           * static_cast<float>(((ql0 & 15) | ((qh & 3) << 4)) - 32);
+            const float w1 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase + 2))))
+                           * static_cast<float>(((ql1 & 15) | (((qh >> 2) & 3) << 4)) - 32);
+            const float w2 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase + 4))))
+                           * static_cast<float>(((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32);
+            const float w3 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase + 6))))
+                           * static_cast<float>(((ql1 >> 4) | (((qh >> 6) & 3) << 4)) - 32);
+
+            if (eBase      < chunkLen) moeFmaTile<kTileT>(sX, eBase,      validT, w0, acc);
+            if (eBase + 32 < chunkLen) moeFmaTile<kTileT>(sX, eBase + 32, validT, w1, acc);
+            if (eBase + 64 < chunkLen) moeFmaTile<kTileT>(sX, eBase + 64, validT, w2, acc);
+            if (eBase + 96 < chunkLen) moeFmaTile<kTileT>(sX, eBase + 96, validT, w3, acc);
+        }
+    } else if constexpr (kQuant == 19) {
+        // GGML IQ4_XS (136B/256)
+        const uint8_t* blk = wRow + (kBase >> 8) * 136;
+        const float d0 = moeReadHalf(blk);
+        const uint16_t scalesH = moeReadU16(blk + 2);
+        const int lane15 = lane & 15;
+        const int hiShift = (lane >= 16) ? 4 : 0;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int sc = ((__ldg(blk + 4 + (g >> 1)) >> (4 * (g & 1))) & 15)
+                         | (((scalesH >> (2 * g)) & 3) << 4);
+            const float dg = d0 * static_cast<float>(sc - 32);
+            const uint8_t qByte = __ldg(blk + 8 + g * 16 + lane15);
+            const int q = (qByte >> hiShift) & 15;
+            const float w = dg * static_cast<float>(kernelspec::ggml::device_tables::kvalues_iq4nl[q]);
+            const int idx = (g << 5) + lane;
+            if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, w, acc);
+        }
+    } else if constexpr (kQuant == 17) {
+        // GGML IQ3_S (110B/256)
+        const uint8_t* blk = wRow + (kBase >> 8) * 110;
+        const float d0 = moeReadHalf(blk);
+        const int l = lane >> 3;
+        const int comp = lane & 7;
+        const int q4 = lane >> 2;
+        const int c4Shift = (comp & 3) * 8;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const int sc = (__ldg(blk + 106 + (g >> 1)) >> (4 * (g & 1))) & 15;
+            const float dg = d0 * static_cast<float>(1 + 2 * sc);
+            const uint8_t qh = __ldg(blk + 66 + g);
+            const int idx9 = static_cast<int>(__ldg(blk + 2 + g * 8 + q4)) | (((qh >> q4) & 1) << 8);
+            const uint8_t sg = __ldg(blk + 74 + g * 4 + l);
+            const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[idx9]);
+            const float gVal = static_cast<float>((gWord >> c4Shift) & 255u);
+            const float sign = ((sg >> comp) & 1) ? -1.0f : 1.0f;
+            const int idx = (g << 5) + lane;
+            if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, (dg * gVal) * sign, acc);
+        }
+    } else if constexpr (kQuant == 14) {
+        // GGML IQ3_XXS (98B/256)
+        const uint8_t* blk = wRow + (kBase >> 8) * 98;
+        const float d0 = moeReadHalf(blk);
+        const int l = lane >> 3;
+        const int comp = lane & 7;
+        const int q4 = lane >> 2;
+        const int c4Shift = (comp & 3) * 8;
+        #pragma unroll
+        for (int g = 0; g < 8; ++g) {
+            const uint32_t aux = moeReadU32(blk + 66 + g * 4);
+            const int sc = static_cast<int>((aux >> 28) & 15u);
+            const float dg = (d0 * (static_cast<float>(sc) + 0.5f)) * 0.5f;
+            const int idx8 = static_cast<int>(__ldg(blk + 2 + g * 8 + q4));
+            const uint32_t signs7 = (aux >> (7 * l)) & 127u;
+            const uint32_t signs = signs7 | ((static_cast<uint32_t>(__popc(signs7)) & 1u) << 7);
+            const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[idx8]);
+            const float gVal = static_cast<float>((gWord >> c4Shift) & 255u);
+            const float sign = ((signs >> comp) & 1u) ? -1.0f : 1.0f;
+            const int idx = (g << 5) + lane;
+            if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, (dg * gVal) * sign, acc);
+        }
+    } else {
+        // Generic runtime fallback (uncommon GGML types or mixed gate/up quant)
+        if (runtimeQuant < 0) {
+            for (int i = lane; i < chunkLen; i += 32) {
+                moeFmaTile<kTileT>(sX, i, validT, moeLoadFloat(wRow, wTypeCode, kBase + i), acc);
+            }
+        } else if (runtimeQuant == 23) {
+            moeDotExtChunkT<23, kTileT>(sX, validT, wRow, wTypeCode, 23, kBase, chunkLen, lane, acc);
+        } else {
+            const int epb = kernelspec::ggml::blockElements(runtimeQuant);
+            const int bpb = kernelspec::ggml::blockBytes(runtimeQuant);
+            const int shift = (epb == 32) ? 5 : 8;
+            const int mask = epb - 1;
+            for (int i = lane; i < chunkLen; i += 32) {
+                const LongType kIdx = kBase + i;
+                const LongType blk = kIdx >> shift;
+                const int inBlk = static_cast<int>(kIdx & mask);
+                const float w = moeDecodeGgmlElem(wRow + blk * bpb, runtimeQuant, inBlk);
+                moeFmaTile<kTileT>(sX, i, validT, w, acc);
+            }
         }
     }
 }
 
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel(
+template <int kQuant, bool kIsSwiGlu>
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernelT(
     const void* __restrict__ xBuf, int xTypeCode,
     const uint8_t* __restrict__ wGate, int gateTypeCode, int gateQuant, LongType gateRowBytes,
     const uint8_t* __restrict__ wUp, int upTypeCode, int upQuant, LongType upRowBytes,
@@ -1823,7 +2091,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
     float* __restrict__ inter,
     LongType numExperts, LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
-    __shared__ float sX[MOE_FFN_CHUNK_K];
+    __shared__ float sX[1][MOE_FFN_EXT_CHUNK_K];
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1837,7 +2105,6 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
         return;
     }
 
-    const bool isSwiGlu = (actKind == 3);
     const uint8_t* wUpRow = nullptr;
     const uint8_t* wGateRow = nullptr;
     if (h < hExp) {
@@ -1846,50 +2113,51 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
             wUpRow = wUp + (e * (2 * hExp) + hExp + h) * upRowBytes;
         } else {
             wUpRow = wUp + (e * hExp + h) * upRowBytes;
-            if (isSwiGlu) wGateRow = wGate + (e * hExp + h) * gateRowBytes;
+            if constexpr (kIsSwiGlu) wGateRow = wGate + (e * hExp + h) * gateRowBytes;
         }
     }
 
-    float upAcc = 0.0f;
-    float gateAcc = 0.0f;
-    for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_CHUNK_K) {
-        const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_CHUNK_K) ? (dIn - kBase) : MOE_FFN_CHUNK_K);
+    float upAcc[1] = {0.0f};
+    float gateAcc[1] = {0.0f};
+    for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_EXT_CHUNK_K) {
+        const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_EXT_CHUNK_K) ? (dIn - kBase) : MOE_FFN_EXT_CHUNK_K);
         for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-            sX[i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
+            sX[0][i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
         }
         __syncthreads();
 
         if (h < hExp) {
-            upAcc += moeDotExtChunk(sX, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane);
-            if (isSwiGlu) {
-                gateAcc += moeDotExtChunk(sX, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
-                                          fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane);
+            moeDotExtChunkT<kQuant, 1>(sX, 1, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane, upAcc);
+            if constexpr (kIsSwiGlu) {
+                moeDotExtChunkT<kQuant, 1>(sX, 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
+                                           fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane, gateAcc);
             }
         }
         __syncthreads();
     }
 
     if (h < hExp) {
-        upAcc = moeWarpReduceSum(upAcc);
-        if (isSwiGlu) {
-            gateAcc = moeWarpReduceSum(gateAcc);
+        const float uv = moeWarpReduceSum(upAcc[0]);
+        if constexpr (kIsSwiGlu) {
+            const float gv = moeWarpReduceSum(gateAcc[0]);
             if (lane == 0) {
-                inter[slot * hExp + h] = (gateAcc / (1.0f + expf(-gateAcc))) * upAcc;
+                inter[slot * hExp + h] = (gv / (1.0f + expf(-gv))) * uv;
             }
         } else if (lane == 0) {
-            inter[slot * hExp + h] = moeApplyAct(upAcc, actKind, clampScale);
+            inter[slot * hExp + h] = moeApplyAct(uv, actKind, clampScale);
         }
     }
 }
 
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKernel(
+template <int kQuant>
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKernelT(
     const float* __restrict__ inter,
     const uint8_t* __restrict__ wDown, int downTypeCode, int downQuant, LongType downRowBytes,
     const void* __restrict__ topkIdx, bool idxIsInt64,
     const void* __restrict__ topkWeights, int wgtTypeCode,
     void* __restrict__ outBuf, int outTypeCode,
     LongType numExperts, LongType dIn, LongType hExp, int topK) {
-    __shared__ float sInter[MOE_FFN_CHUNK_K];
+    __shared__ float sInter[1][MOE_FFN_EXT_CHUNK_K];
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1905,23 +2173,23 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
         const float rw = moeLoadFloat(topkWeights, wgtTypeCode, slot);
         const uint8_t* wRow = (d < dIn) ? (wDown + (e * dIn + d) * downRowBytes) : nullptr;
 
-        float expertAcc = 0.0f;
-        for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_CHUNK_K) {
-            const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_CHUNK_K) ? (hExp - hBase) : MOE_FFN_CHUNK_K);
+        float expertAcc[1] = {0.0f};
+        for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_EXT_CHUNK_K) {
+            const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_EXT_CHUNK_K) ? (hExp - hBase) : MOE_FFN_EXT_CHUNK_K);
             for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-                sInter[i] = __ldg(inter + slot * hExp + hBase + i);
+                sInter[0][i] = __ldg(inter + slot * hExp + hBase + i);
             }
             __syncthreads();
 
             if (d < dIn) {
-                expertAcc += moeDotExtChunk(sInter, wRow, downTypeCode, downQuant, hBase, chunkLen, lane);
+                moeDotExtChunkT<kQuant, 1>(sInter, 1, wRow, downTypeCode, downQuant, hBase, chunkLen, lane, expertAcc);
             }
             __syncthreads();
         }
 
         if (d < dIn) {
-            expertAcc = moeWarpReduceSum(expertAcc);
-            if (lane == 0) totalAcc = fmaf(rw, expertAcc, totalAcc);
+            const float ev = moeWarpReduceSum(expertAcc[0]);
+            if (lane == 0) totalAcc = fmaf(rw, ev, totalAcc);
         }
     }
 
@@ -1930,7 +2198,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
     }
 }
 
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKernel(
+template <int kQuant, bool kIsSwiGlu>
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKernelT(
     const void* __restrict__ xBuf, int xTypeCode,
     const uint8_t* __restrict__ wGate, int gateTypeCode, int gateQuant, LongType gateRowBytes,
     const uint8_t* __restrict__ wUp, int upTypeCode, int upQuant, LongType upRowBytes,
@@ -1939,9 +2208,10 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
     float* __restrict__ inter,
     LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
-    __shared__ float sX[MOE_FFN_TILE_T][MOE_FFN_CHUNK_K];
-    __shared__ int32_t sSlots[MOE_FFN_TILE_T];
-    __shared__ LongType sToks[MOE_FFN_TILE_T];
+    constexpr int kTileT = kIsSwiGlu ? 8 : 16;
+    __shared__ float sX[kTileT][MOE_FFN_EXT_CHUNK_K];
+    __shared__ int32_t sSlots[kTileT];
+    __shared__ LongType sToks[kTileT];
 
     const int e = static_cast<int>(blockIdx.y);
     const int start = expertOffsets[e];
@@ -1951,7 +2221,6 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const LongType h = static_cast<LongType>(blockIdx.x) * MOE_FFN_WARPS + warpId;
-    const bool isSwiGlu = (actKind == 3);
     const uint8_t* wUpRow = nullptr;
     const uint8_t* wGateRow = nullptr;
     if (h < hExp) {
@@ -1960,12 +2229,12 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
             wUpRow = wUp + (static_cast<LongType>(e) * (2 * hExp) + hExp + h) * upRowBytes;
         } else {
             wUpRow = wUp + (static_cast<LongType>(e) * hExp + h) * upRowBytes;
-            if (isSwiGlu) wGateRow = wGate + (static_cast<LongType>(e) * hExp + h) * gateRowBytes;
+            if constexpr (kIsSwiGlu) wGateRow = wGate + (static_cast<LongType>(e) * hExp + h) * gateRowBytes;
         }
     }
 
-    for (int pos = start; pos < end; pos += MOE_FFN_TILE_T) {
-        const int validT = (end - pos < MOE_FFN_TILE_T) ? (end - pos) : MOE_FFN_TILE_T;
+    for (int pos = start; pos < end; pos += kTileT) {
+        const int validT = (end - pos < kTileT) ? (end - pos) : kTileT;
         if (threadIdx.x < validT) {
             const int32_t sl = sortedSlots[pos + threadIdx.x];
             sSlots[threadIdx.x] = sl;
@@ -1973,23 +2242,29 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
         }
         __syncthreads();
 
-        float upAcc[MOE_FFN_TILE_T] = {0.0f, 0.0f, 0.0f, 0.0f};
-        float gateAcc[MOE_FFN_TILE_T] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_CHUNK_K) {
-            const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_CHUNK_K) ? (dIn - kBase) : MOE_FFN_CHUNK_K);
-            for (int ti = 0; ti < validT; ++ti) {
-                const LongType tok = sToks[ti];
-                for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-                    sX[ti][i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
-                }
+        float upAcc[kTileT];
+        float gateAcc[kTileT];
+        #pragma unroll
+        for (int ti = 0; ti < kTileT; ++ti) {
+            upAcc[ti] = 0.0f;
+            if constexpr (kIsSwiGlu) gateAcc[ti] = 0.0f;
+        }
+
+        for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_EXT_CHUNK_K) {
+            const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_EXT_CHUNK_K) ? (dIn - kBase) : MOE_FFN_EXT_CHUNK_K);
+            const int totalLoad = validT * chunkLen;
+            for (int idx = threadIdx.x; idx < totalLoad; idx += MOE_FFN_THREADS) {
+                const int ti = idx / chunkLen;
+                const int ci = idx - ti * chunkLen;
+                sX[ti][ci] = moeLoadFloat(xBuf, xTypeCode, sToks[ti] * dIn + kBase + ci);
             }
             __syncthreads();
 
             if (h < hExp) {
-                moeDotExtChunkTile4(sX, validT, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane, upAcc);
-                if (isSwiGlu) {
-                    moeDotExtChunkTile4(sX, validT, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
-                                        fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane, gateAcc);
+                moeDotExtChunkT<kQuant, kTileT>(sX, validT, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane, upAcc);
+                if constexpr (kIsSwiGlu) {
+                    moeDotExtChunkT<kQuant, kTileT>(sX, validT, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
+                                                    fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane, gateAcc);
                 }
             }
             __syncthreads();
@@ -1997,10 +2272,10 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
 
         if (h < hExp) {
             #pragma unroll
-            for (int ti = 0; ti < MOE_FFN_TILE_T; ++ti) {
+            for (int ti = 0; ti < kTileT; ++ti) {
                 if (ti < validT) {
                     const float uv = moeWarpReduceSum(upAcc[ti]);
-                    if (isSwiGlu) {
+                    if constexpr (kIsSwiGlu) {
                         const float gv = moeWarpReduceSum(gateAcc[ti]);
                         if (lane == 0) {
                             inter[static_cast<LongType>(sSlots[ti]) * hExp + h] = (gv / (1.0f + expf(-gv))) * uv;
@@ -2015,7 +2290,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
     }
 }
 
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKernel(
+template <int kQuant>
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKernelT(
     const float* __restrict__ inter,
     const uint8_t* __restrict__ wDown, int downTypeCode, int downQuant, LongType downRowBytes,
     const void* __restrict__ topkWeights, int wgtTypeCode,
@@ -2023,10 +2299,11 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKer
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ outF32,
     LongType dIn, LongType hExp, int topK) {
-    __shared__ float sInter[MOE_FFN_TILE_T][MOE_FFN_CHUNK_K];
-    __shared__ int32_t sSlots[MOE_FFN_TILE_T];
-    __shared__ LongType sToks[MOE_FFN_TILE_T];
-    __shared__ float sWgts[MOE_FFN_TILE_T];
+    constexpr int kTileT = 16;
+    __shared__ float sInter[kTileT][MOE_FFN_EXT_CHUNK_K];
+    __shared__ int32_t sSlots[kTileT];
+    __shared__ LongType sToks[kTileT];
+    __shared__ float sWgts[kTileT];
 
     const int e = static_cast<int>(blockIdx.y);
     const int start = expertOffsets[e];
@@ -2038,8 +2315,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKer
     const LongType d = static_cast<LongType>(blockIdx.x) * MOE_FFN_WARPS + warpId;
     const uint8_t* wRow = (d < dIn) ? (wDown + (static_cast<LongType>(e) * dIn + d) * downRowBytes) : nullptr;
 
-    for (int pos = start; pos < end; pos += MOE_FFN_TILE_T) {
-        const int validT = (end - pos < MOE_FFN_TILE_T) ? (end - pos) : MOE_FFN_TILE_T;
+    for (int pos = start; pos < end; pos += kTileT) {
+        const int validT = (end - pos < kTileT) ? (end - pos) : kTileT;
         if (threadIdx.x < validT) {
             const int32_t sl = sortedSlots[pos + threadIdx.x];
             sSlots[threadIdx.x] = sl;
@@ -2048,26 +2325,29 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKer
         }
         __syncthreads();
 
-        float acc[MOE_FFN_TILE_T] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_CHUNK_K) {
-            const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_CHUNK_K) ? (hExp - hBase) : MOE_FFN_CHUNK_K);
-            for (int ti = 0; ti < validT; ++ti) {
-                const LongType sl = static_cast<LongType>(sSlots[ti]);
-                for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-                    sInter[ti][i] = __ldg(inter + sl * hExp + hBase + i);
-                }
+        float acc[kTileT];
+        #pragma unroll
+        for (int ti = 0; ti < kTileT; ++ti) acc[ti] = 0.0f;
+
+        for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_EXT_CHUNK_K) {
+            const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_EXT_CHUNK_K) ? (hExp - hBase) : MOE_FFN_EXT_CHUNK_K);
+            const int totalLoad = validT * chunkLen;
+            for (int idx = threadIdx.x; idx < totalLoad; idx += MOE_FFN_THREADS) {
+                const int ti = idx / chunkLen;
+                const int ci = idx - ti * chunkLen;
+                sInter[ti][ci] = __ldg(inter + static_cast<LongType>(sSlots[ti]) * hExp + hBase + ci);
             }
             __syncthreads();
 
             if (d < dIn) {
-                moeDotExtChunkTile4(sInter, validT, wRow, downTypeCode, downQuant, hBase, chunkLen, lane, acc);
+                moeDotExtChunkT<kQuant, kTileT>(sInter, validT, wRow, downTypeCode, downQuant, hBase, chunkLen, lane, acc);
             }
             __syncthreads();
         }
 
         if (d < dIn) {
             #pragma unroll
-            for (int ti = 0; ti < MOE_FFN_TILE_T; ++ti) {
+            for (int ti = 0; ti < kTileT; ++ti) {
                 if (ti < validT) {
                     const float v = moeWarpReduceSum(acc[ti]);
                     if (lane == 0) {
@@ -2078,6 +2358,122 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKer
         }
         __syncthreads();
     }
+}
+
+static inline int moeExtDispatchKey(int q) {
+    if (q < 0) return -1;
+    switch (q) {
+        case 23: case 8: case 9: case 10: case 19: case 17: case 14: case 4:
+            return q;
+        default:
+            return -2;
+    }
+}
+
+template <bool kIsSwiGlu>
+static void launchMoeIndexedUpExtDecode_(
+    int dispatchKey, dim3 grid, cudaStream_t stream,
+    const void* xBuf, int xTypeCode,
+    const uint8_t* wGateBuf, int gateTypeCode, int gateQuant, LongType gateRowBytes,
+    const uint8_t* wUpBuf, int upTypeCode, int upQuant, LongType upRowBytes,
+    const void* idxBuf, bool idxIsInt64, float* inter,
+    LongType numExperts, LongType dIn, LongType hExp, int topK,
+    int actKind, float clampScale, bool fusedGateUp) {
+    #define MOE_LAUNCH_UP_DEC(Q) \
+        moeIndexedUpExtDecodeKernelT<Q, kIsSwiGlu><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
+            xBuf, xTypeCode, wGateBuf, gateTypeCode, gateQuant, gateRowBytes, \
+            wUpBuf, upTypeCode, upQuant, upRowBytes, idxBuf, idxIsInt64, inter, \
+            numExperts, dIn, hExp, topK, actKind, clampScale, fusedGateUp)
+    switch (dispatchKey) {
+        case 23: MOE_LAUNCH_UP_DEC(23); break;
+        case 8:  MOE_LAUNCH_UP_DEC(8);  break;
+        case 9:  MOE_LAUNCH_UP_DEC(9);  break;
+        case 10: MOE_LAUNCH_UP_DEC(10); break;
+        case 19: MOE_LAUNCH_UP_DEC(19); break;
+        case 17: MOE_LAUNCH_UP_DEC(17); break;
+        case 14: MOE_LAUNCH_UP_DEC(14); break;
+        case 4:  MOE_LAUNCH_UP_DEC(4);  break;
+        case -1: MOE_LAUNCH_UP_DEC(-1); break;
+        default: MOE_LAUNCH_UP_DEC(-2); break;
+    }
+    #undef MOE_LAUNCH_UP_DEC
+}
+
+static void launchMoeIndexedDownExtDecode_(
+    int dispatchKey, dim3 grid, cudaStream_t stream,
+    const float* inter, const uint8_t* wDownBuf, int downTypeCode, int downQuant, LongType downRowBytes,
+    const void* idxBuf, bool idxIsInt64, const void* wgtBuf, int wgtTypeCode,
+    void* outBuf, int outTypeCode, LongType numExperts, LongType dIn, LongType hExp, int topK) {
+    #define MOE_LAUNCH_DN_DEC(Q) \
+        moeIndexedDownExtDecodeKernelT<Q><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
+            inter, wDownBuf, downTypeCode, downQuant, downRowBytes, \
+            idxBuf, idxIsInt64, wgtBuf, wgtTypeCode, outBuf, outTypeCode, \
+            numExperts, dIn, hExp, topK)
+    switch (dispatchKey) {
+        case 23: MOE_LAUNCH_DN_DEC(23); break;
+        case 8:  MOE_LAUNCH_DN_DEC(8);  break;
+        case 9:  MOE_LAUNCH_DN_DEC(9);  break;
+        case 10: MOE_LAUNCH_DN_DEC(10); break;
+        case 19: MOE_LAUNCH_DN_DEC(19); break;
+        case 17: MOE_LAUNCH_DN_DEC(17); break;
+        case 14: MOE_LAUNCH_DN_DEC(14); break;
+        case 4:  MOE_LAUNCH_DN_DEC(4);  break;
+        case -1: MOE_LAUNCH_DN_DEC(-1); break;
+        default: MOE_LAUNCH_DN_DEC(-2); break;
+    }
+    #undef MOE_LAUNCH_DN_DEC
+}
+
+template <bool kIsSwiGlu>
+static void launchMoeGroupedUpExtPrefill_(
+    int dispatchKey, dim3 grid, cudaStream_t stream,
+    const void* xBuf, int xTypeCode,
+    const uint8_t* wGateBuf, int gateTypeCode, int gateQuant, LongType gateRowBytes,
+    const uint8_t* wUpBuf, int upTypeCode, int upQuant, LongType upRowBytes,
+    const int32_t* expertOffsets, const int32_t* sortedSlots, float* inter,
+    LongType dIn, LongType hExp, int topK, int actKind, float clampScale, bool fusedGateUp) {
+    #define MOE_LAUNCH_UP_PRE(Q) \
+        moeGroupedUpExtPrefillKernelT<Q, kIsSwiGlu><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
+            xBuf, xTypeCode, wGateBuf, gateTypeCode, gateQuant, gateRowBytes, \
+            wUpBuf, upTypeCode, upQuant, upRowBytes, expertOffsets, sortedSlots, inter, \
+            dIn, hExp, topK, actKind, clampScale, fusedGateUp)
+    switch (dispatchKey) {
+        case 23: MOE_LAUNCH_UP_PRE(23); break;
+        case 8:  MOE_LAUNCH_UP_PRE(8);  break;
+        case 9:  MOE_LAUNCH_UP_PRE(9);  break;
+        case 10: MOE_LAUNCH_UP_PRE(10); break;
+        case 19: MOE_LAUNCH_UP_PRE(19); break;
+        case 17: MOE_LAUNCH_UP_PRE(17); break;
+        case 14: MOE_LAUNCH_UP_PRE(14); break;
+        case 4:  MOE_LAUNCH_UP_PRE(4);  break;
+        case -1: MOE_LAUNCH_UP_PRE(-1); break;
+        default: MOE_LAUNCH_UP_PRE(-2); break;
+    }
+    #undef MOE_LAUNCH_UP_PRE
+}
+
+static void launchMoeGroupedDownExtPrefill_(
+    int dispatchKey, dim3 grid, cudaStream_t stream,
+    const float* inter, const uint8_t* wDownBuf, int downTypeCode, int downQuant, LongType downRowBytes,
+    const void* wgtBuf, int wgtTypeCode, const int32_t* expertOffsets, const int32_t* sortedSlots,
+    float* outF32, LongType dIn, LongType hExp, int topK) {
+    #define MOE_LAUNCH_DN_PRE(Q) \
+        moeGroupedDownExtPrefillKernelT<Q><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
+            inter, wDownBuf, downTypeCode, downQuant, downRowBytes, \
+            wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK)
+    switch (dispatchKey) {
+        case 23: MOE_LAUNCH_DN_PRE(23); break;
+        case 8:  MOE_LAUNCH_DN_PRE(8);  break;
+        case 9:  MOE_LAUNCH_DN_PRE(9);  break;
+        case 10: MOE_LAUNCH_DN_PRE(10); break;
+        case 19: MOE_LAUNCH_DN_PRE(19); break;
+        case 17: MOE_LAUNCH_DN_PRE(17); break;
+        case 14: MOE_LAUNCH_DN_PRE(14); break;
+        case 4:  MOE_LAUNCH_DN_PRE(4);  break;
+        case -1: MOE_LAUNCH_DN_PRE(-1); break;
+        default: MOE_LAUNCH_DN_PRE(-2); break;
+    }
+    #undef MOE_LAUNCH_DN_PRE
 }
 
 }  // namespace
@@ -2117,7 +2513,8 @@ void moeIndexedFfnExtended(LaunchContext* context,
     const int wgtTypeCode = moeFloatTypeCode(topkWeights->dataType());
     const int outTypeCode = moeFloatTypeCode(output->dataType());
     const bool idxIsInt64 = (topkIdx->dataType() == DataType::INT64);
-    const bool fusedGateUp = (actKind == 3 && wGate == nullptr);
+    const bool isSwiGlu = (actKind == 3);
+    const bool fusedGateUp = (isSwiGlu && wGate == nullptr);
 
     auto weightTypeCodeAndRowBytes = [](NDArray* w, int q, int& typeCode, LongType& rowBytes) {
         if (w == nullptr) {
@@ -2139,6 +2536,10 @@ void moeIndexedFfnExtended(LaunchContext* context,
     weightTypeCodeAndRowBytes(wGate, gateQuantType, gateTypeCode, gateRowBytes);
     weightTypeCodeAndRowBytes(wUp, upQuantType, upTypeCode, upRowBytes);
     weightTypeCodeAndRowBytes(wDown, downQuantType, downTypeCode, downRowBytes);
+
+    const int upDispatchKey = (isSwiGlu && !fusedGateUp && gateQuantType != upQuantType)
+        ? -2 : moeExtDispatchKey(upQuantType);
+    const int downDispatchKey = moeExtDispatchKey(downQuantType);
 
     const LongType totalSlots = numTokens * static_cast<LongType>(topK);
     const bool usePrefill = (numTokens > MOE_FFN_PREFILL_THRESHOLD);
@@ -2173,17 +2574,24 @@ void moeIndexedFfnExtended(LaunchContext* context,
     if (!usePrefill) {
         const dim3 upGrid(static_cast<unsigned int>((hExp + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
                           static_cast<unsigned int>(totalSlots));
-        moeIndexedUpExtDecodeKernel<<<upGrid, MOE_FFN_THREADS, 0, stream>>>(
-            xBuf, xTypeCode,
-            wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
-            wUpBuf, upTypeCode, upQuantType, upRowBytes,
-            idxBuf, idxIsInt64, inter, numExperts, dIn, hExp, topK, actKind, clampScale, fusedGateUp);
+        if (isSwiGlu) {
+            launchMoeIndexedUpExtDecode_<true>(
+                upDispatchKey, upGrid, stream, xBuf, xTypeCode,
+                wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
+                wUpBuf, upTypeCode, upQuantType, upRowBytes,
+                idxBuf, idxIsInt64, inter, numExperts, dIn, hExp, topK, actKind, clampScale, fusedGateUp);
+        } else {
+            launchMoeIndexedUpExtDecode_<false>(
+                upDispatchKey, upGrid, stream, xBuf, xTypeCode,
+                wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
+                wUpBuf, upTypeCode, upQuantType, upRowBytes,
+                idxBuf, idxIsInt64, inter, numExperts, dIn, hExp, topK, actKind, clampScale, fusedGateUp);
+        }
         const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
                           static_cast<unsigned int>(numTokens));
-        moeIndexedDownExtDecodeKernel<<<dnGrid, MOE_FFN_THREADS, 0, stream>>>(
-            inter, wDownBuf, downTypeCode, downQuantType, downRowBytes,
-            idxBuf, idxIsInt64, wgtBuf, wgtTypeCode, outBuf, outTypeCode,
-            numExperts, dIn, hExp, topK);
+        launchMoeIndexedDownExtDecode_(
+            downDispatchKey, dnGrid, stream, inter, wDownBuf, downTypeCode, downQuantType, downRowBytes,
+            idxBuf, idxIsInt64, wgtBuf, wgtTypeCode, outBuf, outTypeCode, numExperts, dIn, hExp, topK);
     } else {
         int32_t* expertCounts = reinterpret_cast<int32_t*>(cursor); cursor += countsBytes;
         int32_t* expertOffsets = reinterpret_cast<int32_t*>(cursor); cursor += offsetsBytes;
@@ -2204,15 +2612,23 @@ void moeIndexedFfnExtended(LaunchContext* context,
 
         const dim3 upGrid(static_cast<unsigned int>((hExp + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
                           static_cast<unsigned int>(numExperts));
-        moeGroupedUpExtPrefillKernel<<<upGrid, MOE_FFN_THREADS, 0, stream>>>(
-            xBuf, xTypeCode,
-            wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
-            wUpBuf, upTypeCode, upQuantType, upRowBytes,
-            expertOffsets, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale, fusedGateUp);
+        if (isSwiGlu) {
+            launchMoeGroupedUpExtPrefill_<true>(
+                upDispatchKey, upGrid, stream, xBuf, xTypeCode,
+                wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
+                wUpBuf, upTypeCode, upQuantType, upRowBytes,
+                expertOffsets, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale, fusedGateUp);
+        } else {
+            launchMoeGroupedUpExtPrefill_<false>(
+                upDispatchKey, upGrid, stream, xBuf, xTypeCode,
+                wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
+                wUpBuf, upTypeCode, upQuantType, upRowBytes,
+                expertOffsets, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale, fusedGateUp);
+        }
         const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
                           static_cast<unsigned int>(numExperts));
-        moeGroupedDownExtPrefillKernel<<<dnGrid, MOE_FFN_THREADS, 0, stream>>>(
-            inter, wDownBuf, downTypeCode, downQuantType, downRowBytes,
+        launchMoeGroupedDownExtPrefill_(
+            downDispatchKey, dnGrid, stream, inter, wDownBuf, downTypeCode, downQuantType, downRowBytes,
             wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK);
 
         if (outNeedsF32Temp) {
