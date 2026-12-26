@@ -98,6 +98,18 @@ bool isShapeTableReduceStage(const RowDispatch& d, const LaneTableTraits& traits
   return false;
 }
 
+bool isShapeTableNormStage(const RowDispatch& d, const LaneTableTraits& traits) {
+  if (traits.foldOrder != LaneFoldOrder::DEVICE_BLOCK || !traits.stageRowsFromShapeTable ||
+      d.kind != RowProgramKind::NORM || !d.norm.supported() || !d.norm.paramOutSlots.empty() ||
+      d.normProgram.windowed || d.normProgram.hasRowFolds()) {
+    return false;
+  }
+  for (size_t state = 0; state < d.runtimeState.size(); ++state) {
+    if (runtimeStateContent(d, state) == RuntimeStateContent::SHAPE_TABLE) return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 std::string dispatchFoldOrder(const RowDispatch& d, const LaneTableTraits& traits, const KernelStage& stage,
@@ -140,6 +152,7 @@ std::string dispatchFoldOrder(const RowDispatch& d, const LaneTableTraits& trait
       // (nativeNormRowsOrder), host and device alike; its stage 0's rows fold each
       // row's classes through distillationRowBlock (nativeNormOrder /
       // nativeCpuNormOrder resolve the same one). Its gradient has the one stage.
+      if (isShapeTableNormStage(d, traits)) return "";
       if (d.normProgram.hasRowFolds() && stage.part > 0) return nativeNormRowsOrder(d.norm, order);
       if (stage.part > 0 && !d.normProgram.windowed) return nativeNormParamOrder(d.norm, stage.part - 1, traits.foldOrder, order);
       return host ? nativeCpuNormOrder(d.norm, order) : nativeNormOrder(d.norm, order);
@@ -934,7 +947,15 @@ static KernelStages programStages(const RowDispatch& d, const LaneTableTraits& t
       }
       return reduceStagesOf(d.reduceOutputs);
     }
-    if (d.kind == RowProgramKind::NORM) return normStagesOf(d.norm);
+    if (d.kind == RowProgramKind::NORM) {
+      if (isShapeTableNormStage(d, traits)) {
+        KernelStages stages;
+        const LongType rows = normRowCount(d.norm);
+        stages.stages.push_back(KernelStage{-1, -1, rows, 1, {}});
+        return stages;
+      }
+      return normStagesOf(d.norm);
+    }
   }
   KernelStages result;
   switch (d.kind) {
