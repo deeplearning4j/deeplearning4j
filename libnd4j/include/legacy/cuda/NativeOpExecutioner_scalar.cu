@@ -68,23 +68,40 @@ SD_KERNEL __launch_bounds__(256, 6) void scalarMulContigVec8Kernel(
   const uint4* xVec = reinterpret_cast<const uint4*>(vx);
   uint4* zVec = reinterpret_cast<uint4*>(vz);
   const bool aliased = (vx == vz);
+  const bool streamLarge = !aliased && vecLen >= 8192;
 
 #if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
   if constexpr (std::is_same<T, float16>::value) {
     const __half sHalf = *reinterpret_cast<const __half*>(&s);
     const __half2 s2 = __halves2half2(sHalf, sHalf);
-    for (sd::LongType i = tid; i < vecLen; i += step) {
-      const uint4 raw = aliased ? xVec[i] : __ldg(xVec + i);
-      const __half2 r0 = __hmul2(*reinterpret_cast<const __half2*>(&raw.x), s2);
-      const __half2 r1 = __hmul2(*reinterpret_cast<const __half2*>(&raw.y), s2);
-      const __half2 r2 = __hmul2(*reinterpret_cast<const __half2*>(&raw.z), s2);
-      const __half2 r3 = __hmul2(*reinterpret_cast<const __half2*>(&raw.w), s2);
-      uint4 out;
-      out.x = *reinterpret_cast<const uint32_t*>(&r0);
-      out.y = *reinterpret_cast<const uint32_t*>(&r1);
-      out.z = *reinterpret_cast<const uint32_t*>(&r2);
-      out.w = *reinterpret_cast<const uint32_t*>(&r3);
-      zVec[i] = out;
+    if (streamLarge) {
+      for (sd::LongType i = tid; i < vecLen; i += step) {
+        const uint4 raw = __ldcs(xVec + i);
+        const __half2 r0 = __hmul2(*reinterpret_cast<const __half2*>(&raw.x), s2);
+        const __half2 r1 = __hmul2(*reinterpret_cast<const __half2*>(&raw.y), s2);
+        const __half2 r2 = __hmul2(*reinterpret_cast<const __half2*>(&raw.z), s2);
+        const __half2 r3 = __hmul2(*reinterpret_cast<const __half2*>(&raw.w), s2);
+        uint4 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&r0);
+        out.y = *reinterpret_cast<const uint32_t*>(&r1);
+        out.z = *reinterpret_cast<const uint32_t*>(&r2);
+        out.w = *reinterpret_cast<const uint32_t*>(&r3);
+        __stcs(zVec + i, out);
+      }
+    } else {
+      for (sd::LongType i = tid; i < vecLen; i += step) {
+        const uint4 raw = aliased ? xVec[i] : __ldg(xVec + i);
+        const __half2 r0 = __hmul2(*reinterpret_cast<const __half2*>(&raw.x), s2);
+        const __half2 r1 = __hmul2(*reinterpret_cast<const __half2*>(&raw.y), s2);
+        const __half2 r2 = __hmul2(*reinterpret_cast<const __half2*>(&raw.z), s2);
+        const __half2 r3 = __hmul2(*reinterpret_cast<const __half2*>(&raw.w), s2);
+        uint4 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&r0);
+        out.y = *reinterpret_cast<const uint32_t*>(&r1);
+        out.z = *reinterpret_cast<const uint32_t*>(&r2);
+        out.w = *reinterpret_cast<const uint32_t*>(&r3);
+        zVec[i] = out;
+      }
     }
     const T* x = reinterpret_cast<const T*>(vx);
     T* z = reinterpret_cast<T*>(vz);
@@ -98,18 +115,34 @@ SD_KERNEL __launch_bounds__(256, 6) void scalarMulContigVec8Kernel(
   if constexpr (std::is_same<T, bfloat16>::value) {
     const __nv_bfloat16 sBf = *reinterpret_cast<const __nv_bfloat16*>(&s);
     const __nv_bfloat162 s2 = __halves2bfloat162(sBf, sBf);
-    for (sd::LongType i = tid; i < vecLen; i += step) {
-      const uint4 raw = aliased ? xVec[i] : __ldg(xVec + i);
-      const __nv_bfloat162 r0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x), s2);
-      const __nv_bfloat162 r1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y), s2);
-      const __nv_bfloat162 r2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z), s2);
-      const __nv_bfloat162 r3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w), s2);
-      uint4 out;
-      out.x = *reinterpret_cast<const uint32_t*>(&r0);
-      out.y = *reinterpret_cast<const uint32_t*>(&r1);
-      out.z = *reinterpret_cast<const uint32_t*>(&r2);
-      out.w = *reinterpret_cast<const uint32_t*>(&r3);
-      zVec[i] = out;
+    if (streamLarge) {
+      for (sd::LongType i = tid; i < vecLen; i += step) {
+        const uint4 raw = __ldcs(xVec + i);
+        const __nv_bfloat162 r0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x), s2);
+        const __nv_bfloat162 r1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y), s2);
+        const __nv_bfloat162 r2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z), s2);
+        const __nv_bfloat162 r3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w), s2);
+        uint4 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&r0);
+        out.y = *reinterpret_cast<const uint32_t*>(&r1);
+        out.z = *reinterpret_cast<const uint32_t*>(&r2);
+        out.w = *reinterpret_cast<const uint32_t*>(&r3);
+        __stcs(zVec + i, out);
+      }
+    } else {
+      for (sd::LongType i = tid; i < vecLen; i += step) {
+        const uint4 raw = aliased ? xVec[i] : __ldg(xVec + i);
+        const __nv_bfloat162 r0 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x), s2);
+        const __nv_bfloat162 r1 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y), s2);
+        const __nv_bfloat162 r2 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.z), s2);
+        const __nv_bfloat162 r3 = __hmul2(*reinterpret_cast<const __nv_bfloat162*>(&raw.w), s2);
+        uint4 out;
+        out.x = *reinterpret_cast<const uint32_t*>(&r0);
+        out.y = *reinterpret_cast<const uint32_t*>(&r1);
+        out.z = *reinterpret_cast<const uint32_t*>(&r2);
+        out.w = *reinterpret_cast<const uint32_t*>(&r3);
+        zVec[i] = out;
+      }
     }
     const T* x = reinterpret_cast<const T*>(vx);
     T* z = reinterpret_cast<T*>(vz);

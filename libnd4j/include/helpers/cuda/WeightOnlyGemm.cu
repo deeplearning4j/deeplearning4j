@@ -1047,15 +1047,17 @@ SD_DEVICE SD_INLINE static void multiplyChunkStep(
 
 // One chunk of one row tile: the lane's kLaneDepth K elements of rows g and
 // g + 8 against its dequantized weights of each column tile, one MMA per step.
-template <typename X, typename Weights>
+template <bool kBulk = false, typename X, typename Weights>
 SD_DEVICE SD_INLINE static void multiplyChunk(
     const X* __restrict__ x, const Weights& weights, const typename Weights::Constants constants,
     const typename Weights::LaneWeights (&current)[kColumnTilesPerWarp], const bool (&active)[kColumnTilesPerWarp],
     LongType rowLow, LongType rowHigh, LongType rows, LongType depth, LongType chunkK, int member,
     typename WeightOnlyMma<X, Weights>::FragmentC (&accumulators)[kColumnTilesPerWarp]) {
-  if constexpr (std::is_base_of<ModelOptFp8Weights, Weights>::value) {
-    // FP8 weights hold 2x uint4 (8 regs) per chunk + 8 regs for pipelined `next`; avoid full 8x
-    // step unroll so activations/dequantize stay inside the 64-reg budget (cuts STACK 72->32B).
+  if constexpr (!kBulk && std::is_base_of<ModelOptFp8Weights, Weights>::value) {
+    // Non-bulk FP8 holds 2x uint4 (8 regs) for `current` + 8 regs for pipelined `next`; avoid full 8x
+    // step unroll so activations/dequantize stay inside the 64-reg budget (cuts STACK 72->32B, -7.3% on GB10).
+    // Bulk TMA staging keeps weights in SMEM (no `next` register copy), so full unroll folds step indexing
+    // to zero instructions and pipelines all 8 MMAs.
 #pragma unroll 1
     for (int step = 0; step < kStepsPerChunk; ++step) {
       multiplyChunkStep(step, x, weights, constants, current, active, rowLow, rowHigh, rows, depth, chunkK, member,
@@ -1352,8 +1354,8 @@ SD_KERNEL static __launch_bounds__(kBlockThreads, kMinBlocksPerSm) void weightOn
         const bool active[kColumnTilesPerWarp] = {laneActive};
         typename Weights::LaneWeights current[kColumnTilesPerWarp];
         if (laneActive) current[0] = weights.unpack(weights.staged(staged, chunk - stageBegin));
-        multiplyChunk(x, weights, constants, current, active, rowLow, rowHigh, rows, depth, chunkK, member,
-                      accumulators);
+        multiplyChunk<true>(x, weights, constants, current, active, rowLow, rowHigh, rows, depth, chunkK, member,
+                            accumulators);
       }
       reduceRowTile<X, Z>(partials, accumulators, weights, constants, z, scratch, rowBase, blockColumn, rows, columns,
                           splitBlocks, splitIndex, warp, lane);
