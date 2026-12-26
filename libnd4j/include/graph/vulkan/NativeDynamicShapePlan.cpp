@@ -1391,6 +1391,14 @@ bool NativeDynamicShapePlan::platformShouldKeepSegmentCache(
           (segment.def.isCapturable && !segment.exec.compilationFailed));
 }
 
+bool dspShouldDeferDynamicBoundaryPrecompile(
+    GraphExecutionMode mode, bool hasDynamicSegmentBoundaries,
+    const GraphBackendRequest& request, const std::vector<std::string>& backendPriority,
+    const GraphSegment& seg, int planExecuteCount);
+void dspMarkSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const GraphSegment& seg,
+                                 NativeSlot* slots, int numSlots, int totalOutputSlots,
+                                 const int* reqSlots, int numReq, LongType shapeKey);
+
 void NativeDynamicShapePlan::platformPrecompileSegments(
     NDArray** externalInputs, int numExternalInputs) {
   DSP_REQUIRE_PLAN_PHASE_AT_MOST(PlanPhase::SHAPES_FROZEN,
@@ -1434,11 +1442,15 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     return false;
   };
   for (auto& seg : segments_) {
+    const GraphBackendRequest deferPreCheckRequest = makeSegmentGraphBackendRequest(seg);
+    const bool deferDynamicPrecompile = dspShouldDeferDynamicBoundaryPrecompile(
+        graphExecutionMode_, hasDynamicSegmentBoundaries_,
+        deferPreCheckRequest, backendPriority_, seg, executeCount_);
     if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
         seg.resolvedGraphBackend != nullptr ||
         !seg.def.isCapturable || seg.exec.compilationFailed ||
         (seg.def.allFrozenConstants && !seg.exec.compiledByBackend.empty()) ||
-        seg.exec.executionCount == 0 ||
+        (seg.exec.executionCount == 0 && !deferDynamicPrecompile) ||
         hasDeadOrUnpopulatedInternalInput(seg)) {
       continue;
     }
@@ -1519,6 +1531,15 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     const LongType segShapeKey =
         computeSegmentShapeKey(seg, effectiveInputs, numExternalInputs);
     seg.def.shapeKeyState.recordComputed(segShapeKey);
+
+    if (deferDynamicPrecompile) {
+      dspMarkSegmentDriftDeferred(this, seg, slots_, numSlots_, totalOutputSlots_,
+                                  requestedOutputSlotIndices_, numRequestedOutputs_, segShapeKey);
+      DSP_DIAG(COMPILE,
+               "DYNAMIC_DRIFT_PRECOMPILE_DEFERRED: seg[%d-%d] shapeKey=%lld — deferring Vulkan precompile until shape repeats",
+               seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+      continue;
+    }
 
     // Pre-grow data-dependent output buffers (e.g. Where/NonZero compaction)
     // to their upper-bound capacity BEFORE recording this segment and its

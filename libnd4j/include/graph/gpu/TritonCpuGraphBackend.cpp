@@ -7715,26 +7715,122 @@ Status TritonCpuGraphBackend::executeCompiledSegment(const GraphBackendRequest& 
              seg.def.endSlot);
     return Status::BAD_GRAPH;
   }
-  const SegmentCacheKey key =
-      makeCacheKey(seg, owned->shapeKey, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+  // Fast ABA-safe operand shapeInfo-pointer check before scanning all slots via makeCacheKey()/segmentEmissionIdentity():
+  // ConstantShapeBuffer pointers are immutable, so identical shapeInfo() pointers for every referenced input/output array
+  // in [startSlot..endSlot] plus unchanged dispatchFingerprint, runtimeValueGeneration, and slots pointer guarantee the
+  // exact same SegmentCacheKey without allocating slotCompilationIArgs/TArgs vectors on every warm replay.
+  struct FastVariantSnapshot {
+    std::weak_ptr<SegmentArtifacts> weakOwned;
+    std::weak_ptr<const CompiledSegment> weakVariant;
+    uint64_t dispatchFingerprint = 0;
+    uint64_t runtimeValueGen = 0;
+    const NativeSlot* slotsPtr = nullptr;
+    int startSlot = -1;
+    int endSlot = -1;
+    // sourceIndex >= 0 -> outputSlots[sourceIndex]; sourceIndex < 0 -> externalInputs[-(sourceIndex + 1)]
+    std::vector<std::pair<int, const LongType*>> operands;
+  };
+  static thread_local std::unordered_map<const SegmentArtifacts*, FastVariantSnapshot> tl_fastVariants;
+
+  const uint64_t liveDispatchFp = config::DispatchEpoch::getInstance().fingerprint();
+  const bool fastEligible = !seg.def.hasValueDepOps && !kernelspec::artifactCacheWitnessEnabled();
   std::shared_ptr<const CompiledSegment> compiledSeg;
-  {
-    std::lock_guard<std::mutex> lock(owned->mtx);
-    for (const auto& variant : owned->variants)
-      if (variant->key == key) compiledSeg = variant;
+
+  if (fastEligible) {
+    auto it = tl_fastVariants.find(owned.get());
+    if (it != tl_fastVariants.end()) {
+      const FastVariantSnapshot& snap = it->second;
+      auto lockedOwned = snap.weakOwned.lock();
+      auto lockedVariant = snap.weakVariant.lock();
+      if (lockedOwned.get() == owned.get() &&
+          lockedVariant != nullptr &&
+          lockedVariant->valid &&
+          snap.dispatchFingerprint == liveDispatchFp &&
+          snap.runtimeValueGen == seg.exec.runtimeValueGeneration &&
+          snap.slotsPtr == slots &&
+          snap.startSlot == seg.def.startSlot &&
+          snap.endSlot == seg.def.endSlot) {
+        bool allMatch = true;
+        for (const auto& entry : snap.operands) {
+          const int src = entry.first;
+          NDArray* arr = nullptr;
+          if (src < 0) {
+            const int ext = -(src + 1);
+            if (externalInputs != nullptr && ext < numExternalInputs) arr = externalInputs[ext];
+          } else if (outputSlots != nullptr && src < totalOutputSlots) {
+            arr = outputSlots[src];
+          }
+          const LongType* liveInfo = (arr != nullptr && arr->hasValidShapeInfo()) ? arr->shapeInfo() : nullptr;
+          if (liveInfo != entry.second) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) {
+          compiledSeg = std::move(lockedVariant);
+        }
+      }
+    }
   }
+
   if (compiledSeg == nullptr) {
-    // Same shape key, different emission identity (an internal layout or a
-    // baked argument value changed): that program is obtained once and kept
-    // with the segment, like a CPU-MLIR binding variant.
-    std::string failure;
-    bool admitted = false;
-    compiledSeg = obtainProgram(request, seg, key, slots, externalInputs, numExternalInputs, outputSlots,
-                                totalOutputSlots, owned->totalSlots, owned->requestedOutputs.data(),
-                                static_cast<int>(owned->requestedOutputs.size()), failure, admitted);
-    if (compiledSeg == nullptr) return failSegment("failed to compile the live emission identity: " + failure);
-    std::lock_guard<std::mutex> lock(owned->mtx);
-    owned->variants.push_back(compiledSeg);
+    const SegmentCacheKey key =
+        makeCacheKey(seg, owned->shapeKey, slots, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+    {
+      std::lock_guard<std::mutex> lock(owned->mtx);
+      for (const auto& variant : owned->variants)
+        if (variant->key == key) compiledSeg = variant;
+    }
+    if (compiledSeg == nullptr) {
+      // Same shape key, different emission identity (an internal layout or a
+      // baked argument value changed): that program is obtained once and kept
+      // with the segment, like a CPU-MLIR binding variant.
+      std::string failure;
+      bool admitted = false;
+      compiledSeg = obtainProgram(request, seg, key, slots, externalInputs, numExternalInputs, outputSlots,
+                                  totalOutputSlots, owned->totalSlots, owned->requestedOutputs.data(),
+                                  static_cast<int>(owned->requestedOutputs.size()), failure, admitted);
+      if (compiledSeg == nullptr) return failSegment("failed to compile the live emission identity: " + failure);
+      std::lock_guard<std::mutex> lock(owned->mtx);
+      owned->variants.push_back(compiledSeg);
+    }
+    if (fastEligible && compiledSeg->valid && slots != nullptr && seg.def.startSlot >= 0 &&
+        seg.def.endSlot >= seg.def.startSlot) {
+      if (tl_fastVariants.size() >= 4096) {
+        for (auto it = tl_fastVariants.begin(); it != tl_fastVariants.end(); ) {
+          if (it->second.weakOwned.expired()) it = tl_fastVariants.erase(it);
+          else ++it;
+        }
+        if (tl_fastVariants.size() >= 4096) tl_fastVariants.clear();
+      }
+      FastVariantSnapshot snap;
+      snap.weakOwned = owned;
+      snap.weakVariant = compiledSeg;
+      snap.dispatchFingerprint = liveDispatchFp;
+      snap.runtimeValueGen = seg.exec.runtimeValueGeneration;
+      snap.slotsPtr = slots;
+      snap.startSlot = seg.def.startSlot;
+      snap.endSlot = seg.def.endSlot;
+      std::unordered_set<int> seenSrc;
+      auto recordSrc = [&](int src) {
+        if (!seenSrc.insert(src).second) return;
+        NDArray* arr = nullptr;
+        if (src < 0) {
+          const int ext = -(src + 1);
+          if (externalInputs != nullptr && ext < numExternalInputs) arr = externalInputs[ext];
+        } else if (outputSlots != nullptr && src < totalOutputSlots) {
+          arr = outputSlots[src];
+        }
+        const LongType* info = (arr != nullptr && arr->hasValidShapeInfo()) ? arr->shapeInfo() : nullptr;
+        snap.operands.emplace_back(src, info);
+      };
+      for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+        const NativeSlot& slot = slots[s];
+        for (int i = 0; i < slot.wiring.numInputs; ++i) recordSrc(slot.wiring.inputSourceIndices[i]);
+        for (int o = 0; o < slot.wiring.numOutputs; ++o) recordSrc(slot.wiring.outputSlotIndices[o]);
+      }
+      tl_fastVariants[owned.get()] = std::move(snap);
+    }
   }
   if (!compiledSeg->valid) return failSegment("the segment's compiled program is invalid");
 

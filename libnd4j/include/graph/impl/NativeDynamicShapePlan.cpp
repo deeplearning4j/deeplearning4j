@@ -10388,6 +10388,12 @@ static bool segmentHoldsRecorderUncapturableSlot(NativeSlot* slots,
   return false;
 }
 
+thread_local bool tl_inExplicitPrecompilePlan = false;
+
+bool dspIsSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const GraphSegment& seg,
+                               NativeSlot* slots, int numSlots, int totalOutputSlots,
+                               const int* reqSlots, int numReq);
+
 void NativeDynamicShapePlan::compileAndSealSegments(NDArray** externalInputs, int numExternalInputs) {
   platformPrecompileSegments(externalInputs, numExternalInputs);
 
@@ -10425,6 +10431,14 @@ void NativeDynamicShapePlan::compileAndSealSegments(NDArray** externalInputs, in
       if (hasDeadOrUnpopulatedInternalInput(seg)) {
         DSP_DIAG(COMPILE,
                  "phaseCompile: seg[%d-%d] has dead/unpopulated control-flow inputs at seal; deferring lowering until live dispatch",
+                 seg.def.startSlot, seg.def.endSlot);
+        continue;
+      }
+      if (!tl_inExplicitPrecompilePlan &&
+          dspIsSegmentDriftDeferred(this, seg, slots_, numSlots_, totalOutputSlots_,
+                                    requestedOutputSlotIndices_, numRequestedOutputs_)) {
+        DSP_DIAG(COMPILE,
+                 "phaseCompile: seg[%d-%d] dynamic-boundary precompile deferred until shape repeats",
                  seg.def.startSlot, seg.def.endSlot);
         continue;
       }
@@ -10711,6 +10725,11 @@ void NativeDynamicShapePlan::recordMidExecutionCompile(int startSlot, int endSlo
 
 Status NativeDynamicShapePlan::precompilePlan(NDArray** externalInputs, int numExternalInputs,
                                               void* stream) {
+  struct ExplicitPrecompileGuard {
+    bool prev;
+    ExplicitPrecompileGuard() : prev(tl_inExplicitPrecompilePlan) { tl_inExplicitPrecompilePlan = true; }
+    ~ExplicitPrecompileGuard() { tl_inExplicitPrecompilePlan = prev; }
+  } explicitPrecompileGuard;
   // precompilePlan can execute identity/control-flow/in-place paths before
   // execute() has populated the persistent external-wrapper snapshot. Publish
   // the current borrowed wrappers first so warmup never enrolls caller arrays

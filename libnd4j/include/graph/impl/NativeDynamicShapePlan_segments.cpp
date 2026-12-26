@@ -11299,10 +11299,18 @@ struct SegmentTopologyCacheEntry {
   std::vector<int> funcCrossSegIndices;
   std::vector<int> funcProducedOutputIndices;
 
-  // Dynamic-shape drift stabilization state (CPU GEM_AUTO and Vulkan GEM_AUTO/GEM_VULKAN).
+  // Dynamic-shape drift stabilization state (CPU GEM_AUTO/GEM_TRITON and Vulkan GEM_AUTO/GEM_VULKAN).
   int driftConsecutiveUnreplayed = 0;
   bool driftWaitingForRepeat = false;
   LongType driftPendingShapeKey = 0;
+
+  // Fast boundary shapeInfo-pointer snapshot for frozen static DIRECT_COMPILED segments
+  // (Triton CPU, oneDNN Graph, OpenVINO, MLIR CPU, ACL, NNAPI, MLX): when every cross-boundary
+  // input carries the exact same immutable ConstantShapeBuffer pointer as the last verified key
+  // and runtimeValueGeneration is unchanged, return cachedShapeKey without rehashing every layout.
+  LongType directFastShapeKey = 0;
+  uint64_t directFastRuntimeGen = 0;
+  std::vector<const LongType*> directFastBoundaryShapeInfos;
 
 #if defined(SD_VULKAN)
   // Pure-shape-derived control outputs produced by this segment that are consumed
@@ -11528,18 +11536,23 @@ void ensureSegmentPureShapeCone(
 #if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
 static constexpr int kDynamicShapeDriftStabilizeThreshold = 1;
 
+static inline bool canStabilizeDynamicShapeDriftMode(GraphExecutionMode mode) {
+#if defined(SD_VULKAN)
+  return mode == GraphExecutionMode::GEM_AUTO || mode == GraphExecutionMode::GEM_VULKAN;
+#else
+  return mode == GraphExecutionMode::GEM_AUTO || mode == GraphExecutionMode::GEM_TRITON;
+#endif
+}
+
 static inline bool canStabilizeDynamicShapeDrift(
     GraphExecutionMode mode,
     bool hasDynamicSegmentBoundaries,
     const GraphBackendRequest& request,
     const std::vector<std::string>& backendPriority,
-    const GraphSegment& seg) {
+    const GraphSegment& seg,
+    int planExecuteCount = 0) {
   if (!hasDynamicSegmentBoundaries) return false;
-#if defined(SD_VULKAN)
-  if (mode != GraphExecutionMode::GEM_AUTO && mode != GraphExecutionMode::GEM_VULKAN) return false;
-#else
-  if (mode != GraphExecutionMode::GEM_AUTO) return false;
-#endif
+  if (!canStabilizeDynamicShapeDriftMode(mode)) return false;
   if (request.explicitSegmentOverride) return false;
   if (!backendPriority.empty()) return false;
   if (sd::coverage::ledgerEnabled()) return false;
@@ -11548,7 +11561,7 @@ static inline bool canStabilizeDynamicShapeDrift(
       routing.hasRules(sd::config::RoutingLevel::DSP_LANE_ROUTE)) {
     return false;
   }
-  if (seg.exec.executionCount <= 0) return false;
+  if (seg.exec.executionCount <= 0 && planExecuteCount <= 0) return false;
   return true;
 }
 #endif
@@ -11685,6 +11698,74 @@ struct ScopedPrecomputedShapeKeyHint {
 
 }  // namespace
 
+extern thread_local bool tl_inExplicitPrecompilePlan;
+
+bool dspShouldDeferDynamicBoundaryPrecompile(
+    GraphExecutionMode mode, bool hasDynamicSegmentBoundaries,
+    const GraphBackendRequest& request, const std::vector<std::string>& backendPriority,
+    const GraphSegment& seg, int planExecuteCount) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  if (tl_inExplicitPrecompilePlan) return false;
+  if (!seg.def.hasDynamicBoundaryInputs) return false;
+  if (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
+      !seg.def.isCapturable || seg.def.allFrozenConstants ||
+      seg.exec.compilationFailed || !seg.def.backendOverride.empty()) {
+    return false;
+  }
+  return canStabilizeDynamicShapeDrift(
+      mode, hasDynamicSegmentBoundaries, request, backendPriority, seg, planExecuteCount);
+#else
+  (void)mode;
+  (void)hasDynamicSegmentBoundaries;
+  (void)request;
+  (void)backendPriority;
+  (void)seg;
+  (void)planExecuteCount;
+  return false;
+#endif
+}
+
+void dspMarkSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const GraphSegment& seg,
+                                 NativeSlot* slots, int numSlots, int totalOutputSlots,
+                                 const int* reqSlots, int numReq, LongType shapeKey) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+      plan, seg, slots, numSlots, totalOutputSlots, reqSlots, numReq);
+  segTopo.driftWaitingForRepeat = true;
+  segTopo.driftPendingShapeKey = shapeKey;
+  if (segTopo.driftConsecutiveUnreplayed < kDynamicShapeDriftStabilizeThreshold) {
+    segTopo.driftConsecutiveUnreplayed = kDynamicShapeDriftStabilizeThreshold;
+  }
+#else
+  (void)plan;
+  (void)seg;
+  (void)slots;
+  (void)numSlots;
+  (void)totalOutputSlots;
+  (void)reqSlots;
+  (void)numReq;
+  (void)shapeKey;
+#endif
+}
+
+bool dspIsSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const GraphSegment& seg,
+                               NativeSlot* slots, int numSlots, int totalOutputSlots,
+                               const int* reqSlots, int numReq) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  return getSegmentTopologyCacheEntry(plan, seg, slots, numSlots, totalOutputSlots, reqSlots, numReq)
+      .driftWaitingForRepeat;
+#else
+  (void)plan;
+  (void)seg;
+  (void)slots;
+  (void)numSlots;
+  (void)totalOutputSlots;
+  (void)reqSlots;
+  (void)numReq;
+  return false;
+#endif
+}
+
 // ─── Segment shape key computation ──────────────────────────────────────────
 
 LongType NativeDynamicShapePlan::computeSegmentShapeKey(
@@ -11711,6 +11792,46 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       !seg.def.hasValueDepOps &&
       !directBackendNeedsLiveLayoutKey) {
     return seg.exec.cachedShapeKey;
+  }
+
+  SegmentTopologyCacheEntry& topo = getSegmentTopologyCacheEntry(
+      this, seg, slots_, numSlots_, totalOutputSlots_,
+      requestedOutputSlotIndices_, numRequestedOutputs_);
+
+  // Fast boundary shapeInfo-pointer check for frozen static DIRECT_COMPILED segments
+  // (Triton CPU, oneDNN Graph, OpenVINO, MLIR CPU, ACL, NNAPI, MLX): ConstantShapeBuffer
+  // pointers are immutable, so matching pointers across every cross-boundary input plus
+  // unchanged runtimeValueGeneration guarantees the exact same shape/stride/dtype/ordering key.
+  if (directBackendNeedsLiveLayoutKey &&
+      !planLifecycle_.isSlotBySlot() &&
+      seg.exec.cachedShapeKey != 0 &&
+      !seg.def.hasDynamicBoundaryInputs &&
+      !seg.def.hasValueDepOps &&
+      topo.prefixHashValid &&
+      topo.hostShapedSlots.empty() &&
+      topo.shapeControlRefs.empty() &&
+      topo.directFastShapeKey == seg.exec.cachedShapeKey &&
+      topo.directFastRuntimeGen == seg.exec.runtimeValueGeneration &&
+      topo.directFastBoundaryShapeInfos.size() == topo.crossBoundarySources.size()) {
+    bool allBoundaryMatch = true;
+    for (size_t i = 0; i < topo.crossBoundarySources.size(); ++i) {
+      const int srcIdx = topo.crossBoundarySources[i];
+      NDArray* arr = nullptr;
+      if (srcIdx < 0) {
+        const int extIdx = -(srcIdx + 1);
+        if (extIdx < numExt && externalInputs != nullptr) arr = externalInputs[extIdx];
+      } else if (srcIdx < totalOutputSlots_ && outputSlots_ != nullptr) {
+        arr = outputSlots_[srcIdx];
+      }
+      const LongType* liveInfo = (arr != nullptr) ? arr->shapeInfo() : nullptr;
+      if (liveInfo == nullptr || liveInfo != topo.directFastBoundaryShapeInfos[i]) {
+        allBoundaryMatch = false;
+        break;
+      }
+    }
+    if (allBoundaryMatch) {
+      return seg.exec.cachedShapeKey;
+    }
   }
 
   // Requested outputs are part of compiled-kernel semantics: a value consumed
@@ -11753,9 +11874,7 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   // on the device are brought to the host there. The one read that cannot be served is one
   // syncToPrimary skips (a stream mid-capture, or DSP replay), which it counts in
   // tl_staleHostReadSkips; such a read would key a stale extent, so it fails closed.
-  SegmentTopologyCacheEntry& topo = getSegmentTopologyCacheEntry(
-      this, seg, slots_, numSlots_, totalOutputSlots_,
-      requestedOutputSlotIndices_, numRequestedOutputs_);
+  // `topo` was already resolved at function entry for the DIRECT_COMPILED fast path.
 
   auto mixHostShapedExtents = [&](auto&& mixValue) {
     if (!seg.def.isCapturable || topo.hostShapedSlots.empty()) return;
@@ -12137,6 +12256,39 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   // mixHostShapedExtents above). Mixed after the declared controls so a segment
   // without such a slot keeps its previous key exactly.
   mixHostShapedExtents(mix);
+
+  // Record boundary shapeInfo pointers for the frozen static DIRECT_COMPILED fast path above.
+  if (directBackendNeedsLiveLayoutKey &&
+      !planLifecycle_.isSlotBySlot() &&
+      !seg.def.hasDynamicBoundaryInputs &&
+      !seg.def.hasValueDepOps &&
+      topo.prefixHashValid &&
+      topo.hostShapedSlots.empty() &&
+      topo.shapeControlRefs.empty()) {
+    topo.directFastBoundaryShapeInfos.resize(topo.crossBoundarySources.size());
+    bool allNonNull = true;
+    for (size_t i = 0; i < topo.crossBoundarySources.size(); ++i) {
+      const int srcIdx = topo.crossBoundarySources[i];
+      NDArray* arr = nullptr;
+      if (srcIdx < 0) {
+        const int extIdx = -(srcIdx + 1);
+        if (extIdx < numExt && externalInputs != nullptr) arr = externalInputs[extIdx];
+      } else if (srcIdx < totalOutputSlots_ && outputSlots_ != nullptr) {
+        arr = outputSlots_[srcIdx];
+      }
+      const LongType* liveInfo = (arr != nullptr) ? arr->shapeInfo() : nullptr;
+      topo.directFastBoundaryShapeInfos[i] = liveInfo;
+      if (liveInfo == nullptr) allNonNull = false;
+    }
+    if (allNonNull) {
+      topo.directFastShapeKey = static_cast<LongType>(key);
+      topo.directFastRuntimeGen = seg.exec.runtimeValueGeneration;
+    } else {
+      topo.directFastShapeKey = 0;
+    }
+  } else {
+    topo.directFastShapeKey = 0;
+  }
 
   // NOTE: Do NOT set seg.exec.cachedShapeKey here. It must only be written after
   // a successful compile+execute in executeSegmentWithSpecificBackend() (line ~681).
@@ -13057,7 +13209,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     request.numLiveOutputSlots = totalOutputSlots_;
   }
 #if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
-  if (seg.exec.executionCount == 0) {
+  if (seg.exec.executionCount == 0 && executeCount_ == 0) {
     SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
         this, seg, slots_, numSlots_, totalOutputSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -13066,7 +13218,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     segTopo.driftPendingShapeKey = 0;
   } else if (canStabilizeDynamicShapeDrift(
                  graphExecutionMode_, hasDynamicSegmentBoundaries_,
-                 request, backendPriority_, seg)) {
+                 request, backendPriority_, seg, executeCount_)) {
     SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
         this, seg, slots_, numSlots_, totalOutputSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -13948,7 +14100,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
 #if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
   if (canStabilizeDynamicShapeDrift(
           graphExecutionMode_, hasDynamicSegmentBoundaries_,
-          request, backendPriority_, seg)) {
+          request, backendPriority_, seg, executeCount_)) {
     SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
         this, seg, slots_, numSlots_, totalOutputSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -14062,9 +14214,40 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     SyncOverride driftWarmupSyncGuard(*this, "vulkan_shape_change_warmup");
 #endif
     ShapeChangeWarmupGuard warmupGuard(*this, seg.def.startSlot, seg.def.endSlot);
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+    bool preMarkedDriftDeferred = false;
+    if (hadRealShapeDrift) {
+      seg.def.hasDynamicBoundaryInputs = true;
+      hasDynamicSegmentBoundaries_ = true;
+      if (canStabilizeDynamicShapeDrift(
+              graphExecutionMode_, hasDynamicSegmentBoundaries_,
+              request, backendPriority_, seg, executeCount_)) {
+        SegmentTopologyCacheEntry& preDriftTopo = getSegmentTopologyCacheEntry(
+            this, seg, slots_, numSlots_, totalOutputSlots_,
+            requestedOutputSlotIndices_, numRequestedOutputs_);
+        if (preDriftTopo.driftConsecutiveUnreplayed + 1 >= kDynamicShapeDriftStabilizeThreshold) {
+          preDriftTopo.driftWaitingForRepeat = true;
+          preMarkedDriftDeferred = true;
+          if (planLifecycle_.isReplaying()) {
+            planLifecycle_.unseal();
+          }
+        }
+      }
+    }
+#endif
     Status warmupStatus = executeSegmentSlotBySlot(
         seg, externalArrays, numExt, stream);
-    if (warmupStatus != Status::OK) return warmupStatus;
+    if (warmupStatus != Status::OK) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+      if (preMarkedDriftDeferred) {
+        getSegmentTopologyCacheEntry(
+            this, seg, slots_, numSlots_, totalOutputSlots_,
+            requestedOutputSlotIndices_, numRequestedOutputs_)
+            .driftWaitingForRepeat = false;
+      }
+#endif
+      return warmupStatus;
+    }
     SegmentLifecycle::markWarmupDone(seg.exec);
     resetBuildSegmentsLiveMemoEntries();
     invocationSatisfiedByWarmup = true;
@@ -14083,7 +14266,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     if (hadRealShapeDrift &&
         canStabilizeDynamicShapeDrift(
             graphExecutionMode_, hasDynamicSegmentBoundaries_,
-            request, backendPriority_, seg)) {
+            request, backendPriority_, seg, executeCount_)) {
       SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
           this, seg, slots_, numSlots_, totalOutputSlots_,
           requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -15708,13 +15891,27 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       getSegmentTopologyCacheEntry(this, seg, slots_, numSlots_, totalOutputSlots_,
                                    requestedOutputSlotIndices_, numRequestedOutputs_)
           .driftWaitingForRepeat;
+#if !defined(SD_TPU)
+  const bool isDeferredDynamicGraphSegAtExec0 =
+      executeCount_ == 0 && !tl_inExplicitPrecompilePlan &&
+      hasDynamicSegmentBoundaries_ && seg.def.hasDynamicBoundaryInputs &&
+      !seg.def.allFrozenConstants &&
+      seg.def.backendOverride.empty() && backendPriority_.empty() &&
+      canStabilizeDynamicShapeDriftMode(graphExecutionMode_) &&
+      !sd::coverage::ledgerEnabled() &&
+      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE) &&
+      !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_LANE_ROUTE);
+#else
+  const bool isDeferredDynamicGraphSegAtExec0 = false;
+#endif
+  const bool isCurrentSegDriftDeferred = isDriftDeferredGraphSeg || isDeferredDynamicGraphSegAtExec0;
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
        (!runtimeCompilationAllowed_ && !hasActiveGraphBackends) ||
        (executeCount_ == 0 && !hasActiveGraphBackends) ||
        (!planLifecycle_.isSlotBySlot() && !seg.def.isCapturable) ||
-       isDriftDeferredGraphSeg ||
+       isCurrentSegDriftDeferred ||
        (!planLifecycle_.isReplaying() && !planLifecycle_.isSlotBySlot() &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed)));
@@ -15732,7 +15929,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       segSig ^= static_cast<uint64_t>(sObj.def.selectedBackend);
       segSig *= 1099511628211ULL;
     }
-    segSig ^= static_cast<uint64_t>(isDriftDeferredGraphSeg ? (seg.def.startSlot + 1) : 0);
+    segSig ^= static_cast<uint64_t>(isCurrentSegDriftDeferred ? (seg.def.startSlot + 1) : 0);
     segSig *= 1099511628211ULL;
     const int planPhaseVal = static_cast<int>(planLifecycle_.phase);
     const int execModeKey =
@@ -15783,7 +15980,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       std::vector<uint8_t> slotInCapturableSeg(static_cast<size_t>(numSlots_), 0);
       for (const auto& otherSeg : segments_) {
         if (!otherSeg.def.isCapturable) continue;
-        if (isDriftDeferredGraphSeg &&
+        if (isCurrentSegDriftDeferred &&
             otherSeg.def.startSlot == seg.def.startSlot &&
             otherSeg.def.endSlot == seg.def.endSlot) {
           continue;
@@ -15827,52 +16024,50 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // so computeSegmentInputAddrKeyPortable and pointer snapshots stay fixed and converge
       // cleanly to REPLAYING without blocking strictly-internal or dynamic-segment reclamation.
       for (const auto& otherSeg : segments_) {
-        if (otherSeg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND) {
-          const bool isCurrentDriftDeferred =
-              isDriftDeferredGraphSeg &&
-              otherSeg.def.startSlot == seg.def.startSlot &&
-              otherSeg.def.endSlot == seg.def.endSlot;
-          if (isCurrentDriftDeferred) {
-            for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
-              const auto& c = slots_[s];
-              for (int o = 0; o < c.wiring.numOutputs; ++o) {
-                const int si = c.wiring.outputSlotIndices[o];
-                if (si >= 0 && si < totalOutputSlots_ && cache.cpuLastUse[si] > otherSeg.def.endSlot) {
+        const bool isCurrentDriftDeferred =
+            isCurrentSegDriftDeferred &&
+            otherSeg.def.startSlot == seg.def.startSlot &&
+            otherSeg.def.endSlot == seg.def.endSlot;
+        if (isCurrentDriftDeferred) {
+          for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+            const auto& c = slots_[s];
+            for (int o = 0; o < c.wiring.numOutputs; ++o) {
+              const int si = c.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < totalOutputSlots_ && cache.cpuLastUse[si] > otherSeg.def.endSlot) {
+                cache.cpuLastUse[si] = numSlots_;
+              }
+            }
+            for (int i = 0; i < c.wiring.numInputs; ++i) {
+              const int si = c.wiring.inputSourceIndices[i];
+              if (si >= 0 && si < totalOutputSlots_) {
+                const int prod = cache.slotProducer[si];
+                if (prod < otherSeg.def.startSlot || prod > otherSeg.def.endSlot) {
                   cache.cpuLastUse[si] = numSlots_;
                 }
               }
-              for (int i = 0; i < c.wiring.numInputs; ++i) {
-                const int si = c.wiring.inputSourceIndices[i];
-                if (si >= 0 && si < totalOutputSlots_) {
-                  const int prod = cache.slotProducer[si];
-                  if (prod < otherSeg.def.startSlot || prod > otherSeg.def.endSlot) {
-                    cache.cpuLastUse[si] = numSlots_;
-                  }
-                }
-              }
             }
-            const auto& driftTopo = getSegmentTopologyCacheEntry(
-                this, otherSeg, slots_, numSlots_, totalOutputSlots_,
-                requestedOutputSlotIndices_, numRequestedOutputs_);
-            for (int hs : driftTopo.hostShapedSlots) {
-              if (hs < 0 || hs >= numSlots_) continue;
-              const auto& c = slots_[hs];
-              for (int i = 0; i < c.wiring.numInputs; ++i) {
-                const int si = c.wiring.inputSourceIndices[i];
-                if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
-              }
+          }
+          const auto& driftTopo = getSegmentTopologyCacheEntry(
+              this, otherSeg, slots_, numSlots_, totalOutputSlots_,
+              requestedOutputSlotIndices_, numRequestedOutputs_);
+          for (int hs : driftTopo.hostShapedSlots) {
+            if (hs < 0 || hs >= numSlots_) continue;
+            const auto& c = slots_[hs];
+            for (int i = 0; i < c.wiring.numInputs; ++i) {
+              const int si = c.wiring.inputSourceIndices[i];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
             }
-          } else {
-            for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
-              const auto& c = slots_[s];
-              for (int o = 0; o < c.wiring.numOutputs; ++o) {
-                const int si = c.wiring.outputSlotIndices[o];
-                if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
-              }
-              for (int i = 0; i < c.wiring.numInputs; ++i) {
-                const int si = c.wiring.inputSourceIndices[i];
-                if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
-              }
+          }
+        } else if (otherSeg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND) {
+          for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
+            const auto& c = slots_[s];
+            for (int o = 0; o < c.wiring.numOutputs; ++o) {
+              const int si = c.wiring.outputSlotIndices[o];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            }
+            for (int i = 0; i < c.wiring.numInputs; ++i) {
+              const int si = c.wiring.inputSourceIndices[i];
+              if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
             }
           }
         } else if ((pinEmulatedCrossSegForReplay || (isFirstExec && planTargetsReplay)) &&
@@ -15989,7 +16184,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       planCachePtr = &cache;
 
       auto& execState = tlCpuExecReclaimState;
-      if (!execState.initialized || execState.planPtr != this || execState.execCount != executeCount_ ||
+      if (!cacheHit || !execState.initialized || execState.planPtr != this || execState.execCount != executeCount_ ||
           static_cast<int>(execState.slotDynState.size()) != totalOutputSlots_) {
         execState.reset();
         execState.planPtr = this;
