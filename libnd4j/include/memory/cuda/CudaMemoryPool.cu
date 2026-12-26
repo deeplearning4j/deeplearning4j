@@ -2434,6 +2434,12 @@ void CudaMemoryPool::free(void* ptr, int deviceId, cudaStream_t stream) {
   if (needDeviceRestore) cudaSetDevice(savedDev);
 }
 
+static std::atomic<int> g_activeCudaCaptureClaims{0};
+
+bool cudaMemoryPoolHasActiveCaptureClaims() noexcept {
+  return g_activeCudaCaptureClaims.load(std::memory_order_acquire) > 0;
+}
+
 void CudaMemoryPool::claimCaptureStream(int deviceId, cudaStream_t stream) {
   if (deviceId < 0 || deviceId >= MAX_DEVICES) {
     reportPoolStreamFault(cudaErrorInvalidDevice, "CudaMemoryPool::claimCaptureStream", deviceId, stream,
@@ -2464,6 +2470,7 @@ void CudaMemoryPool::claimCaptureStream(int deviceId, cudaStream_t stream) {
     // before it. The in-flight count of the key can only fall from here, so the wait ends when the syncs
     // already running have returned; the claimer calls no CUDA API and the wait has no deadline.
     nested = captureClaim_.claims[key]++ > 0;
+    g_activeCudaCaptureClaims.fetch_add(1, std::memory_order_acq_rel);
     captureClaim_.drained.wait(lock, [this, &key]() {
       return captureClaim_.inFlight.find(key) == captureClaim_.inFlight.end();
     });
@@ -2486,6 +2493,7 @@ int CudaMemoryPool::releaseCaptureStream(int deviceId, cudaStream_t stream) noex
     std::lock_guard<std::mutex> lock(captureClaim_.mutex);
     auto it = captureClaim_.claims.find(key);
     if (it != captureClaim_.claims.end()) {
+      g_activeCudaCaptureClaims.fetch_sub(1, std::memory_order_acq_rel);
       remaining = it->second - 1;
       if (remaining <= 0) {
         captureClaim_.claims.erase(it);

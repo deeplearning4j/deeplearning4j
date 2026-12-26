@@ -70,7 +70,116 @@ namespace memory {
 // Defined in CudaMemoryPool.cu: the MemoryCounter charge of the next allocate()
 // request on this thread, admitted against the device's cap (-1: uncharged).
 extern thread_local LongType tl_cappedAllocationCharge;
+// Defined in CudaMemoryPool.cu: true iff at least one CUDA stream capture claim
+// (CaptureStateGuard::beginStreamCapture) is live anywhere in the process.
+bool cudaMemoryPoolHasActiveCaptureClaims() noexcept;
 }  // namespace memory
+
+namespace {
+// Lock-free fast path for stream-capture checks: CaptureBeginRoutingSourcePinTest guarantees
+// every cudaStreamBeginCapture claims the stream in CudaMemoryPool first. When 0 captures are
+// active process-wide, skip the ~120ns cudaStreamIsCapturing driver call entirely.
+SD_INLINE bool fastStreamIsBeingCaptured(cudaStream_t* stream) {
+  if (stream == nullptr) return false;
+  if (!sd::memory::cudaMemoryPoolHasActiveCaptureClaims()) return false;
+  return DebugHelper::streamIsBeingCaptured(stream);
+}
+
+SD_INLINE int cachedCudaDeviceCount() noexcept {
+  static std::atomic<int> count{-1};
+  int c = count.load(std::memory_order_acquire);
+  if (c > 0) return c;
+  int queried = 0;
+  if (cudaGetDeviceCount(&queried) == cudaSuccess && queried > 0) {
+    count.store(queried, std::memory_order_release);
+    return queried;
+  }
+  return 0;
+}
+
+SD_INLINE bool isConcreteCudaStream(cudaStream_t stream) noexcept {
+  return stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread;
+}
+
+// 64-stripe lock-free spinlock LRU mapping DataBuffer::_writeEvent -> last concrete recording
+// cudaStream_t. Lets waitForSpecialWriteEvent / recordSpecialWriteEvent skip redundant
+// cudaStreamWaitEvent calls on the SAME FIFO stream (already strictly ordered by CUDA) with
+// zero header ABI changes and zero heap allocation.
+class WriteEventStreamCache {
+ public:
+  static constexpr size_t kStripes = 64;
+  static constexpr size_t kSlots = 8;
+  struct Entry {
+    const void* eventPtr = nullptr;
+    cudaStream_t stream = nullptr;
+  };
+  struct alignas(64) Stripe {
+    std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    uint32_t cursor = 0;
+    Entry entries[kSlots]{};
+  };
+
+  cudaStream_t lookup(const void* eventPtr) noexcept {
+    if (eventPtr == nullptr) return nullptr;
+    Stripe& s = stripeFor(eventPtr);
+    while (s.lock.test_and_set(std::memory_order_acquire)) {}
+    cudaStream_t result = nullptr;
+    for (size_t i = 0; i < kSlots; ++i) {
+      if (s.entries[i].eventPtr == eventPtr) {
+        result = s.entries[i].stream;
+        break;
+      }
+    }
+    s.lock.clear(std::memory_order_release);
+    return result;
+  }
+
+  void set(const void* eventPtr, cudaStream_t stream) noexcept {
+    if (eventPtr == nullptr) return;
+    Stripe& s = stripeFor(eventPtr);
+    while (s.lock.test_and_set(std::memory_order_acquire)) {}
+    size_t emptyIdx = kSlots;
+    for (size_t i = 0; i < kSlots; ++i) {
+      if (s.entries[i].eventPtr == eventPtr) {
+        s.entries[i].stream = stream;
+        s.lock.clear(std::memory_order_release);
+        return;
+      }
+      if (emptyIdx == kSlots && s.entries[i].eventPtr == nullptr) emptyIdx = i;
+    }
+    const size_t slot = (emptyIdx < kSlots) ? emptyIdx : (s.cursor++ & (kSlots - 1));
+    s.entries[slot].eventPtr = eventPtr;
+    s.entries[slot].stream = stream;
+    s.lock.clear(std::memory_order_release);
+  }
+
+  void erase(const void* eventPtr) noexcept {
+    if (eventPtr == nullptr) return;
+    Stripe& s = stripeFor(eventPtr);
+    while (s.lock.test_and_set(std::memory_order_acquire)) {}
+    for (size_t i = 0; i < kSlots; ++i) {
+      if (s.entries[i].eventPtr == eventPtr) {
+        s.entries[i].eventPtr = nullptr;
+        s.entries[i].stream = nullptr;
+        break;
+      }
+    }
+    s.lock.clear(std::memory_order_release);
+  }
+
+ private:
+  Stripe stripes_[kStripes]{};
+  Stripe& stripeFor(const void* eventPtr) noexcept {
+    const uintptr_t h = reinterpret_cast<uintptr_t>(eventPtr);
+    return stripes_[((h >> 4) ^ (h >> 11)) & (kStripes - 1)];
+  }
+};
+
+WriteEventStreamCache& writeEventStreamCache() {
+  static WriteEventStreamCache cache;
+  return cache;
+}
+}  // namespace
 
 // Plain C++ declarable-op translation units cannot see DebugHelper's CUDA-only
 // inline overloads. Expose the same capture authority for host-side scalar-op
@@ -82,7 +191,7 @@ SD_LIB_EXPORT bool isCudaGraphCaptureActiveForScalarOps(void* stream) {
   // captures (streamIsBeingCaptured), so this must be true in exactly those cases; otherwise a pre-begin
   // region would pick "migrate", be declined, and throw "could not be migrated".
   return DebugHelper::inCaptureRegion() ||
-         DebugHelper::streamIsBeingCaptured(reinterpret_cast<cudaStream_t*>(stream));
+         fastStreamIsBeingCaptured(reinterpret_cast<cudaStream_t*>(stream));
 }
 
 SD_LIB_EXPORT DataBufferThreadState& dataBufferThreadState() {
@@ -93,10 +202,13 @@ SD_LIB_EXPORT DataBufferThreadState& dataBufferThreadState() {
 namespace {
 SD_INLINE cudaStream_t captureSafeStreamOrDefault() {
   // Thin no-arg adapter over the authority: route async ops onto the active capture stream
-  // (per-group / composite / ground-truth), else the LaunchContext stream. The three-tier
-  // logic lives ONCE in DebugHelper::captureSafeStream — never re-derive the tl_* checks here.
+  // (per-group / composite / ground-truth), else the LaunchContext stream.
   auto* streamPtr = LaunchContext::defaultContext()->getCudaStream();
   cudaStream_t lcStream = (streamPtr != nullptr) ? *streamPtr : nullptr;
+  if (!DebugHelper::inCaptureRegion() && tl_compositeCaptureStream == nullptr &&
+      !sd::memory::cudaMemoryPoolHasActiveCaptureClaims()) {
+    return lcStream;
+  }
   return DebugHelper::captureSafeStream(lcStream);
 }
 
@@ -231,7 +343,7 @@ SD_INLINE void waitForLastDspCompletionIfNeeded(cudaStream_t stream) {
   // recording a wait on a prior step's event would bake a stale cross-replay dependency) or
   // when already on a DSP execution stream. streamIsBeingCaptured on `stream` is the capture authority:
   // a live gap inside a capture region records nothing, so it still waits.
-  if (DebugHelper::streamIsBeingCaptured(&stream) || tl_dspExecutionStream != nullptr) return;
+  if (fastStreamIsBeingCaptured(&stream) || tl_dspExecutionStream != nullptr) return;
   if (!tl_dspCompletionEvent.recorded || tl_dspCompletionEvent.event == nullptr) return;
   auto waitErr = cudaStreamWaitEvent(stream, tl_dspCompletionEvent.event, 0);
   if (waitErr != cudaSuccess) {
@@ -256,6 +368,7 @@ struct CopyDeviceScope {
 // handle was chosen).
 SD_INLINE int streamDevice(cudaStream_t stream, int contextDevice, const char* caller) {
   if (stream == nullptr || stream == cudaStreamPerThread || stream == cudaStreamLegacy) return contextDevice;
+  if (cachedCudaDeviceCount() == 1) return 0;
   int device = -1;
   auto err = sd::cudaStreamGetDeviceCompat(stream, &device);
   if (err != cudaSuccess) throwCudaStatus(caller, err);
@@ -448,7 +561,7 @@ void issueRoutedCopy(void* dst, const cudaPointerAttributes& dstAttrs, const voi
   };
   if (!route.peer) {
     issue(route.device, dst, src);
-  } else if (!DebugHelper::streamIsBeingCaptured(&stream)) {
+  } else if (!fastStreamIsBeingCaptured(&stream)) {
     err = cudaSetDevice(route.device);
     if (err == cudaSuccess)
       err = memory::CudaMemoryPool::memcpyPeerAsync(dst, dstAttrs.device, src, srcAttrs->device, bytes, stream);
@@ -691,7 +804,7 @@ void DataBuffer::expand(const uint64_t size) {
   // captures. A composite window with no region flag and nothing capturing (live gap) is neither, so it
   // expands eagerly instead of throwing "requires a capture workspace"; a real capture with no region flag
   // still reaches the throw below.
-  const bool capturing = DebugHelper::inCaptureRegion() || DebugHelper::streamIsBeingCaptured(&executionStream);
+  const bool capturing = DebugHelper::inCaptureRegion() || fastStreamIsBeingCaptured(&executionStream);
   if (capturing && _workspace == nullptr && (!DebugHelper::inCaptureRegion() || tl_captureWorkspace == nullptr))
     THROW_EXCEPTION("DataBuffer::expand: capture expansion requires a capture workspace");
 
@@ -731,7 +844,7 @@ void DataBuffer::expand(const uint64_t size) {
     AffinityManager::setCurrentNativeDevice(source.device);
     auto* sourceStream = LaunchContext::defaultContext()->getCudaStream();
     if (sourceStream != nullptr && *sourceStream != nullptr) {
-      if (DebugHelper::streamIsBeingCaptured(sourceStream))
+      if (fastStreamIsBeingCaptured(sourceStream))
         THROW_EXCEPTION("DataBuffer::expand: source stream is capturing");
       sourceDeviceStream = *sourceStream;
     }
@@ -760,7 +873,7 @@ void DataBuffer::expand(const uint64_t size) {
   const size_t allocSize = static_cast<size_t>(bytes) + 8;
   const size_t hostAllocSize = static_cast<size_t>(bytes) + (_workspace == nullptr ? HOST_ALLOC_PADDING : 0);
   cudaStream_t copyStream = capturing ? executionStream : cudaStreamPerThread;
-  if (!capturing && DebugHelper::streamIsBeingCaptured(&copyStream))
+  if (!capturing && fastStreamIsBeingCaptured(&copyStream))
     THROW_EXCEPTION("DataBuffer::expand: allocation stream is capturing");
   special.pointer = _workspace == nullptr ? pool.allocate(allocSize, requestedDevice, copyStream, &special.device) :
       _workspace->allocateBytes(memory::MemoryType::DEVICE, allocSize);
@@ -850,7 +963,7 @@ void DataBuffer::expand(const uint64_t size) {
   const auto route = memory::routeCudaCopy(targetAttrs, copyPrimary ? nullptr : &sourceAttrs, special.device);
   if (!capturing) {
     AffinityManager::setCurrentNativeDevice(route.device);
-    if (DebugHelper::streamIsBeingCaptured(&copyStream))
+    if (fastStreamIsBeingCaptured(&copyStream))
       THROW_EXCEPTION("DataBuffer::expand: target stream is capturing");
     // The copy stream (per-thread stream of route.device) waits for every writer/consumer of the
     // source; the old storage is later freed behind it (event waits, no host block).
@@ -1390,7 +1503,7 @@ void DataBuffer::allocateSpecial() {
       // still maps it to the recorded capture stream while the region flag is set.
       cudaStream_t allocStream = nullptr;
       cudaStream_t legacyProbe = nullptr;
-      if (DebugHelper::streamIsBeingCaptured(&legacyProbe)) {
+      if (fastStreamIsBeingCaptured(&legacyProbe)) {
         allocStream = captureSafeStreamOrDefault();
       }
       // This allocation is charged getLenInBytes() below: the pool admits that charge
@@ -1485,7 +1598,7 @@ void DataBuffer::waitForSpecialWriteEvent(void* streamPtr) const {
     // any capture on `stream`. A capturing stream cannot wait on it: the wait fails with
     // cudaErrorStreamCaptureIsolation and invalidates the capture. An external wait node is no
     // answer either, since the event dies with this buffer while the graph lives on.
-    if (DebugHelper::streamIsBeingCaptured(&stream)) return;
+    if (fastStreamIsBeingCaptured(&stream)) return;
     // Copies are consumers too. Order them after the producer/use streams, not only after
     // previous copies that happened to publish a write event. This also prevents a write
     // into an allocation while a copy on another stream is still reading it.
@@ -1497,6 +1610,7 @@ void DataBuffer::waitForSpecialWriteEvent(void* streamPtr) const {
   }
   orderStreamAfterUses(streamPtr, copyDevice, /*forFree=*/false);
   if (!_writeEventRecorded.load(std::memory_order_acquire) || _writeEvent == nullptr) return;
+  if (isConcreteCudaStream(stream) && writeEventStreamCache().lookup(_writeEvent) == stream) return;
   auto err = cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(_writeEvent), 0);
   if (err != cudaSuccess) {
     throwCudaStatus("DataBuffer::waitForSpecialWriteEvent: cudaStreamWaitEvent failed", err);
@@ -1515,18 +1629,29 @@ void DataBuffer::recordSpecialWriteEvent(void* streamPtr) const {
   // Per-buffer events are skipped on a capturing stream: a record there belongs to the
   // capture, and an eager wait on it later would cross the capture boundary.
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(streamPtr);
-  if (DebugHelper::streamIsBeingCaptured(&stream)) {
+  if (fastStreamIsBeingCaptured(&stream)) {
     return;
   }
 
-  int currentDevice = -1;
-  auto devErr = cudaGetDevice(&currentDevice);
-  if (devErr != cudaSuccess) {
-    throwCudaStatus("DataBuffer::recordSpecialWriteEvent: cudaGetDevice failed", devErr);
+  int currentDevice = 0;
+  int targetDevice = 0;
+  if (cachedCudaDeviceCount() == 1) {
+    currentDevice = 0;
+    targetDevice = 0;
+  } else if (tl_dspWaiterStream != nullptr && stream == tl_dspWaiterStream && tl_dspWaiterDevice >= 0) {
+    auto devErr = cudaGetDevice(&currentDevice);
+    if (devErr != cudaSuccess) {
+      throwCudaStatus("DataBuffer::recordSpecialWriteEvent: cudaGetDevice failed", devErr);
+    }
+    targetDevice = tl_dspWaiterDevice;
+  } else {
+    auto devErr = cudaGetDevice(&currentDevice);
+    if (devErr != cudaSuccess) {
+      throwCudaStatus("DataBuffer::recordSpecialWriteEvent: cudaGetDevice failed", devErr);
+    }
+    // Events belong to the actual copy stream, not the allocation's affinity tag.
+    targetDevice = streamDevice(stream, currentDevice, "DataBuffer::recordSpecialWriteEvent");
   }
-
-  // Events belong to the actual copy stream, not the allocation's affinity tag.
-  const int targetDevice = streamDevice(stream, currentDevice, "DataBuffer::recordSpecialWriteEvent");
   CopyDeviceScope restore{currentDevice, currentDevice != targetDevice};
   if (currentDevice != targetDevice) {
     auto setErr = cudaSetDevice(targetDevice);
@@ -1535,14 +1660,19 @@ void DataBuffer::recordSpecialWriteEvent(void* streamPtr) const {
   }
   // Preserve all previously published accesses before re-recording/replacing the
   // event. A cross-device wait consumes the old record, even after its destruction.
+  // Skip the wait when re-recording on the exact same concrete FIFO stream (already ordered).
+  const bool concreteStream = isConcreteCudaStream(stream);
   if (_writeEvent != nullptr && _writeEventRecorded.load(std::memory_order_acquire)) {
-    auto waitErr = cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(_writeEvent), 0);
-    if (waitErr != cudaSuccess)
-      throwCudaStatus("DataBuffer::recordSpecialWriteEvent: previous access wait failed", waitErr);
+    if (!concreteStream || writeEventStreamCache().lookup(_writeEvent) != stream) {
+      auto waitErr = cudaStreamWaitEvent(stream, reinterpret_cast<cudaEvent_t>(_writeEvent), 0);
+      if (waitErr != cudaSuccess)
+        throwCudaStatus("DataBuffer::recordSpecialWriteEvent: previous access wait failed", waitErr);
+    }
   }
 
   int eventDevice = _writeEventDeviceId.load(std::memory_order_acquire);
   if (_writeEvent != nullptr && eventDevice != targetDevice) {
+    writeEventStreamCache().erase(_writeEvent);
     // Event is on wrong device — destroy on its original device and recreate
     if (eventDevice >= 0 && eventDevice != targetDevice) {
       auto switchErr = cudaSetDevice(eventDevice);
@@ -1574,11 +1704,13 @@ void DataBuffer::recordSpecialWriteEvent(void* streamPtr) const {
   if (recordErr != cudaSuccess) {
     throwCudaStatus("DataBuffer::recordSpecialWriteEvent: cudaEventRecord failed", recordErr);
   }
+  writeEventStreamCache().set(_writeEvent, concreteStream ? stream : nullptr);
   _writeEventRecorded.store(true, std::memory_order_release);
 }
 
 void DataBuffer::clearSpecialWriteEvent() const {
   if (_writeEvent == nullptr) return;
+  writeEventStreamCache().erase(_writeEvent);
 
   int currentDevice = -1;
   bool switchedDevice = false;
@@ -1643,7 +1775,7 @@ struct PrimaryReadPending {
 std::unordered_map<const sd::DataBuffer*, PrimaryReadPending> g_primaryReadPendingEvents;
 
 void recordPrimaryReadPending(const sd::DataBuffer* buffer, cudaStream_t stream) {
-  if (buffer == nullptr || stream == nullptr || sd::DebugHelper::streamIsBeingCaptured(&stream)) return;
+  if (buffer == nullptr || stream == nullptr || fastStreamIsBeingCaptured(&stream)) return;
   // The stream belongs to the current device: every caller issues its copy on `stream` from that device.
   int device = -1;
   auto deviceErr = cudaGetDevice(&device);
@@ -1700,7 +1832,7 @@ void clearPrimaryReadPending(const sd::DataBuffer* buffer) {
   // No stream here: ground truth on the stream capture would record into (TLS-resolved). A live gap or
   // pre-begin window inside a capture region is not capturing, so the pending read is settled there.
   cudaStream_t captureRecordStream = sd::DebugHelper::currentCaptureStream();
-  if (captureRecordStream != nullptr && sd::DebugHelper::streamIsBeingCaptured(&captureRecordStream)) return;
+  if (captureRecordStream != nullptr && fastStreamIsBeingCaptured(&captureRecordStream)) return;
   cudaEvent_t event = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_primaryReadPendingMutex);
@@ -1731,7 +1863,7 @@ void DataBuffer::recordPrimaryPendingEvent(void* streamPtr) const {
   // A copy recorded into a capture runs only at replay; an eager event recorded there would
   // belong to the capture and could never be waited on eagerly. Replayed results reach the
   // host through the normal syncToPrimary path.
-  if (DebugHelper::streamIsBeingCaptured(&stream)) return;
+  if (fastStreamIsBeingCaptured(&stream)) return;
 
   int currentDevice = -1;
   auto devErr = cudaGetDevice(&currentDevice);
@@ -1812,7 +1944,7 @@ void DataBuffer::waitPrimaryPending() const {
 void DataBuffer::orderStreamAfterPrimaryPending(void* streamPtr) const {
   if (!_primaryPendingRecorded.load(std::memory_order_acquire) || _primaryPendingEvent == nullptr) return;
   cudaStream_t stream = reinterpret_cast<cudaStream_t>(streamPtr);
-  if (DebugHelper::streamIsBeingCaptured(&stream)) {
+  if (fastStreamIsBeingCaptured(&stream)) {
     // A capturing stream cannot wait on an eager event (cudaErrorStreamCaptureIsolation, and the
     // event dies with this buffer while the graph lives on) — and the capturing thread cannot
     // settle it host-side either (cudaEventSynchronize is error 900, "operation not permitted
@@ -1852,7 +1984,7 @@ void DataBuffer::clearPrimaryPendingEvent() const {
   // the next non-capturing call to this function (or to waitPrimaryPending) retires it instead.
   if (_primaryPendingRecorded.load(std::memory_order_acquire)) {
     cudaStream_t captureRecordStream = DebugHelper::currentCaptureStream();
-    if (captureRecordStream != nullptr && DebugHelper::streamIsBeingCaptured(&captureRecordStream)) {
+    if (captureRecordStream != nullptr && fastStreamIsBeingCaptured(&captureRecordStream)) {
       sd_printf("DataBuffer::clearPrimaryPendingEvent: skipping host sync of a pending "
                 "device->host copy while a CUDA graph is capturing; deferred.\n");
       return;
@@ -1981,7 +2113,7 @@ cudaStream_t threadStreamForDevice(int device, bool forFree) {
     knownDevice = buffers.deviceId();
   }
   if (stream == nullptr) return forFree ? contextlessFreeStream(device) : cudaStreamPerThread;
-  if (DebugHelper::streamIsBeingCaptured(&stream)) return forFree ? stream : cudaStreamPerThread;
+  if (fastStreamIsBeingCaptured(&stream)) return forFree ? stream : cudaStreamPerThread;
   if (knownDevice < 0) knownDevice = queryStreamDevice(stream);
   if (knownDevice == device) return stream;
   return forFree ? contextlessFreeStream(device) : cudaStreamPerThread;
@@ -2021,7 +2153,7 @@ void DataBuffer::noteSpecialUse() const {
     // ordering after `stream` still covers those uses.
     auto oldest = reinterpret_cast<cudaStream_t>(_useStreams[0]);
     cudaStream_t newestStream = stream;
-    const bool capturing = DebugHelper::streamIsBeingCaptured(&oldest) || DebugHelper::streamIsBeingCaptured(&newestStream);
+    const bool capturing = fastStreamIsBeingCaptured(&oldest) || fastStreamIsBeingCaptured(&newestStream);
     cudaError_t err = cudaErrorStreamCaptureUnsupported;
     if (!capturing) {
       const int oldestDevice = _useStreamDevices[0] >= 0 ? _useStreamDevices[0] : queryStreamDevice(oldest);
@@ -2059,7 +2191,7 @@ void DataBuffer::orderStreamAfterUses(void* streamHandle, int device, bool forFr
   // invalidate the capture). Nothing captured has run yet, so the recorded uses stay recorded.
   if (!dspPreOrderedWaiter) {
     cudaStream_t waiterProbe = waiter;
-    if (DebugHelper::streamIsBeingCaptured(&waiterProbe)) return;
+    if (fastStreamIsBeingCaptured(&waiterProbe)) return;
   }
 
   std::lock_guard<std::mutex> lock(_useStreamsMutex);
@@ -2073,7 +2205,7 @@ void DataBuffer::orderStreamAfterUses(void* streamHandle, int device, bool forFr
     // Thread launch streams are never captured in this runtime (captures run on plan-owned
     // streams under the capture thread-locals); a capturing one cannot be recorded on.
     cudaStream_t useProbe = use;
-    if (DebugHelper::streamIsBeingCaptured(&useProbe)) continue;
+    if (fastStreamIsBeingCaptured(&useProbe)) continue;
     const int useDevice = _useStreamDevices[i] >= 0 ? _useStreamDevices[i] : queryStreamDevice(use);
     auto err = tl_streamOrderEvents.tryOrderOn(use, useDevice, waiter, device);
     // Only reachable with a faulted context; the waiter would reuse or read memory `use` may
@@ -2118,12 +2250,12 @@ void* DataBuffer::prepareSpecialFree(int device, void* callerStream) const {
     const cudaStream_t requested = *reinterpret_cast<cudaStream_t*>(callerStream);
     // streamIsBeingCaptured first: querying a capturing stream's device would invalidate its capture.
     cudaStream_t requestedProbe = requested;
-    if (requested != nullptr && (DebugHelper::streamIsBeingCaptured(&requestedProbe) || queryStreamDevice(requested) == device))
+    if (requested != nullptr && (fastStreamIsBeingCaptured(&requestedProbe) || queryStreamDevice(requested) == device))
       freeStream = requested;
   }
   if (freeStream == nullptr) freeStream = threadStreamForDevice(device, /*forFree=*/true);
   // CudaMemoryPool defers a free on a capturing stream; nothing to order yet.
-  if (DebugHelper::streamIsBeingCaptured(&freeStream)) return reinterpret_cast<void*>(freeStream);
+  if (fastStreamIsBeingCaptured(&freeStream)) return reinterpret_cast<void*>(freeStream);
 
   if (_writeEventRecorded.load(std::memory_order_acquire) && _writeEvent != nullptr) {
     auto err = cudaStreamWaitEvent(freeStream, reinterpret_cast<cudaEvent_t>(_writeEvent), 0);
@@ -2138,7 +2270,7 @@ void* DataBuffer::prepareSpecialFree(int device, void* callerStream) const {
     auto* execPtr = buffers.isInitialized() ? reinterpret_cast<cudaStream_t*>(buffers.execStream()) : nullptr;
     const cudaStream_t exec = execPtr != nullptr ? *execPtr : nullptr;
     cudaStream_t execProbe = exec;
-    if (exec != nullptr && exec != freeStream && !DebugHelper::streamIsBeingCaptured(&execProbe)) {
+    if (exec != nullptr && exec != freeStream && !fastStreamIsBeingCaptured(&execProbe)) {
       const int execDevice = buffers.deviceId() >= 0 ? buffers.deviceId() : queryStreamDevice(exec);
       auto err = tl_streamOrderEvents.tryOrderOn(exec, execDevice, freeStream, device);
       if (err != cudaSuccess)
@@ -2149,7 +2281,7 @@ void* DataBuffer::prepareSpecialFree(int device, void* callerStream) const {
 
   // Gap ops of a DSP replay ran on the gap stream; when it is not the free stream, carry it over.
   if (tl_dspGapStream != nullptr && tl_dspGapStream != freeStream &&
-      !DebugHelper::streamIsBeingCaptured(&tl_dspGapStream)) {
+      !fastStreamIsBeingCaptured(&tl_dspGapStream)) {
     auto err = tl_streamOrderEvents.tryOrderOn(tl_dspGapStream, queryStreamDevice(tl_dspGapStream), freeStream,
                                                device);
     if (err != cudaSuccess)
@@ -2168,7 +2300,7 @@ void DataBuffer::syncToPrimary(const LaunchContext* context, const bool forceSyn
   if (_primaryPendingRecorded.load(std::memory_order_acquire) && !closed) {
     // Ground truth on the stream capture records into (TLS-resolved; no stream of our own yet).
     cudaStream_t pendingCaptureStream = DebugHelper::currentCaptureStream();
-    if (pendingCaptureStream != nullptr && DebugHelper::streamIsBeingCaptured(&pendingCaptureStream)) {
+    if (pendingCaptureStream != nullptr && fastStreamIsBeingCaptured(&pendingCaptureStream)) {
       // Never host-sync while a CUDA graph is capturing (cudaEventSynchronize there is error 900,
       // regardless of which event is being waited on — a forced sync is no exception). Without a
       // forced sync this is just a stale read, counted and allowed through; with one, the pending
@@ -2220,7 +2352,7 @@ void DataBuffer::syncToPrimary(const LaunchContext* context, const bool forceSyn
   // H1: skipping there handed out stale extents). A skip that does happen stays counted (tl_staleHostReadSkips)
   // and a forced sync still bypasses it.
   cudaStream_t readCaptureStream = DebugHelper::currentCaptureStream();
-  const bool readIsCapturing = readCaptureStream != nullptr && DebugHelper::streamIsBeingCaptured(&readCaptureStream);
+  const bool readIsCapturing = readCaptureStream != nullptr && fastStreamIsBeingCaptured(&readCaptureStream);
   if (readIsCapturing && !forceSync) {
     if (!isPrimaryActual()) tl_staleHostReadSkips++;
     return;
@@ -2409,7 +2541,7 @@ void dspBatchSyncBuffersToPrimary(DataBuffer* const* bufs, size_t count) {
   if (bufs == nullptr || count == 0) return;
 
   cudaStream_t readCaptureStream = DebugHelper::currentCaptureStream();
-  if (readCaptureStream != nullptr && DebugHelper::streamIsBeingCaptured(&readCaptureStream)) {
+  if (readCaptureStream != nullptr && fastStreamIsBeingCaptured(&readCaptureStream)) {
     return;
   }
   if (tl_dspReplayActive) {
@@ -2495,8 +2627,8 @@ bool cudaWriteSmallHostMirrorAsync(DataBuffer* db, const void* srcBytes, size_t 
   }
   cudaStream_t stream = *streamPtr;
   cudaStream_t capStream = DebugHelper::currentCaptureStream();
-  if (DebugHelper::streamIsBeingCaptured(&stream) ||
-      (capStream != nullptr && DebugHelper::streamIsBeingCaptured(&capStream))) {
+  if (fastStreamIsBeingCaptured(&stream) ||
+      (capStream != nullptr && fastStreamIsBeingCaptured(&capStream))) {
     return false;
   }
   const int currentDeviceId = AffinityManager::currentDeviceId();
@@ -2593,7 +2725,7 @@ void DataBuffer::syncToSpecial(const bool forceSync) {
   // capture-host snapshot, so it must run only when that stream captures. A pre-begin or live-gap window in a
   // capture region takes the eager path below.
   cudaStream_t captureRecordStream = DebugHelper::currentCaptureStream();
-  if (captureRecordStream != nullptr && DebugHelper::streamIsBeingCaptured(&captureRecordStream)) {
+  if (captureRecordStream != nullptr && fastStreamIsBeingCaptured(&captureRecordStream)) {
     allocateSpecial();
     if (_specialBuffer == nullptr) return;
 
@@ -2762,7 +2894,7 @@ void DataBuffer::syncToSpecial(const bool forceSync) {
   // the write event recorded below. A capturing stream is not queried (the device query invalidates
   // the capture) and capture runs with that stream's device current.
   try {
-    if (!DebugHelper::streamIsBeingCaptured(&stream) &&
+    if (!fastStreamIsBeingCaptured(&stream) &&
         streamDevice(stream, bufferDeviceId, "DataBuffer::syncToSpecial: stream device query failed") !=
             bufferDeviceId) {
       stream = cudaStreamPerThread;
@@ -2795,7 +2927,7 @@ void DataBuffer::syncToSpecial(const bool forceSync) {
       // the capture stream, causing all subsequent operations (cuLaunchKernel,
       // cudaMemcpyAsync, etc.) to fail with error 901 ("operation failed due
       // to a previous error during capture").
-      bool skipStreamQuery = DebugHelper::streamIsBeingCaptured(&stream);
+      bool skipStreamQuery = fastStreamIsBeingCaptured(&stream);
       if (!skipStreamQuery) {
         cudaError_t streamErr = cudaStreamQuery(stream);
         // cudaSuccess or cudaErrorNotReady both mean stream is valid
@@ -3143,6 +3275,9 @@ void DataBuffer::setCountersToZero() {
 
   // Write events are created lazily by async copy paths. Constructor/reset does
   // not allocate CUDA objects.
+  if (_writeEvent != nullptr) {
+    writeEventStreamCache().erase(_writeEvent);
+  }
   _writeEventRecorded.store(false);
   _writeEventDeviceId.store(-1);
 }
@@ -3230,7 +3365,7 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other, size_t sizeToCopyinByte
   // Fork the copy from the caller's stream and join it back when it runs on another device (see
   // DataBuffer::memcpy); capture records the copy on the capture stream instead.
   cudaStream_t homeStream = asyncTransferStream(false);
-  const bool forkJoin = switchedDevice && !DebugHelper::streamIsBeingCaptured(&homeStream);
+  const bool forkJoin = switchedDevice && !fastStreamIsBeingCaptured(&homeStream);
   if (switchedDevice) {
     auto setErr = cudaSetDevice(copyDeviceId);
     if (setErr != cudaSuccess) throwCudaStatus("DataBuffer::copyBufferFrom: copy device switch failed", setErr);
@@ -3241,7 +3376,7 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other, size_t sizeToCopyinByte
   cudaStream_t copyStream = asyncTransferStream(switchedDevice);
   // A capturing stream records the copy: a host source goes through a capture snapshot, and device
   // memory on two devices takes the two-hop route instead of the peer API (issueRoutedCopy).
-  const bool capturedCopy = DebugHelper::streamIsBeingCaptured(&copyStream);
+  const bool capturedCopy = fastStreamIsBeingCaptured(&copyStream);
   if (forkJoin)
     tl_streamOrderEvents.order(homeStream, currentDeviceId, copyStream, copyDeviceId,
                                "DataBuffer::copyBufferFrom: copy fork failed");
@@ -3350,7 +3485,7 @@ void DataBuffer::copyBufferFromHost(const void* hostBuffer, size_t sizeToCopyinB
   // Fork from and join back into the caller's stream when the copy runs on another device (see
   // DataBuffer::memcpy); capture records the copy on the capture stream instead.
   cudaStream_t homeStream = asyncTransferStream(false);
-  const bool forkJoin = switchedDevice && !DebugHelper::streamIsBeingCaptured(&homeStream);
+  const bool forkJoin = switchedDevice && !fastStreamIsBeingCaptured(&homeStream);
   if (switchedDevice) {
     auto setErr = cudaSetDevice(bufferDeviceId);
     if (setErr != cudaSuccess) throwCudaStatus("DataBuffer::copyBufferFromHost: copy device switch failed", setErr);
@@ -3362,7 +3497,7 @@ void DataBuffer::copyBufferFromHost(const void* hostBuffer, size_t sizeToCopyinB
     tl_streamOrderEvents.order(homeStream, currentDeviceId, copyStream, bufferDeviceId,
                                "DataBuffer::copyBufferFromHost: copy fork failed");
   // Ground truth on the copy stream: a capture region around a non-capturing window records nothing.
-  const bool capturedCopy = DebugHelper::streamIsBeingCaptured(&copyStream);
+  const bool capturedCopy = fastStreamIsBeingCaptured(&copyStream);
   // A partial copy must land after an earlier write to this buffer published from another stream.
   if (!capturedCopy) waitForSpecialWriteEvent(copyStream);
   // A capturing stream records the host address and replays re-read it: copy through a snapshot.
@@ -3467,7 +3602,7 @@ void DataBuffer::allocateBuffers(const bool allocBoth) {  // always allocate spe
   // device cannot be queried (cudaStreamGetDevice invalidates the capture); capture runs with that
   // stream's device current, so the current device stands in for it.
   cudaStream_t homeStream = captureSafeStreamOrDefault();
-  const bool homeCaptures = DebugHelper::streamIsBeingCaptured(&homeStream);
+  const bool homeCaptures = fastStreamIsBeingCaptured(&homeStream);
   const int homeDevice = homeCaptures ? currentDeviceId
                                       : streamDevice(homeStream, currentDeviceId,
                                                      "DataBuffer::setToZeroBuffers: stream device query failed");
@@ -3529,7 +3664,7 @@ void DataBuffer::allocateBuffers(const bool allocBoth) {  // always allocate spe
     if (attrRes != cudaSuccess) {
       DebugHelper::clearExpectedCudaError(attrRes, "setToZeroBuffers: cudaPointerGetAttributes (fallback) failed");
     }
-    if (!isHostPtr || DebugHelper::streamIsBeingCaptured(&stream)) {
+    if (!isHostPtr || fastStreamIsBeingCaptured(&stream)) {
       // No silent "context recovery" for error 201/200/InvalidResourceHandle here.
       // A dead-stream 201 is a real bug (stale/cross-thread execution stream) and is
       // fixed at the root in platformBeginExecution / DynamicShapePlanExecutor. Fail
@@ -3638,7 +3773,7 @@ void memcpyWithT(DataBuffer* dst, DataBuffer* src, sd::LongType startingOffset, 
   // copy issued on another device is forked from that stream and joined back into it. Capture
   // records the copy on the capture stream instead and needs neither.
   cudaStream_t homeStream = asyncTransferStream(false);
-  const bool forkJoin = switchedDevice && !DebugHelper::streamIsBeingCaptured(&homeStream);
+  const bool forkJoin = switchedDevice && !fastStreamIsBeingCaptured(&homeStream);
   if (switchedDevice) {
     res = cudaSetDevice(route.device);
     if (res != cudaSuccess) throwCudaStatus("DataBuffer::memcpy: copy device switch failed", res);
@@ -3648,7 +3783,7 @@ void memcpyWithT(DataBuffer* dst, DataBuffer* src, sd::LongType startingOffset, 
   cudaStream_t stream = asyncTransferStream(switchedDevice);
   // A capturing stream records the copy: host sources go through capture snapshots, and device
   // memory on two devices takes the two-hop route instead of the peer API (issueRoutedCopy).
-  const bool capturedCopy = DebugHelper::streamIsBeingCaptured(&stream);
+  const bool capturedCopy = fastStreamIsBeingCaptured(&stream);
   DSP_DIAG(STREAM_SYNC,
            "STREAM_ROUTE site=memcpyWithT dst=%p src=%p bytes=%lld dstDev=%d srcDev=%d copyDev=%d peer=%d "
            "forkJoin=%d resolved=%p",
@@ -3891,7 +4026,7 @@ void DataBuffer::migrate() {
   }
 
   auto* callerStream = LaunchContext::defaultContext()->getCudaStream();
-  if (DebugHelper::streamIsBeingCaptured(callerStream)) return;
+  if (fastStreamIsBeingCaptured(callerStream)) return;
   const bool copyPrimary = _primaryBuffer != nullptr && (oldBuffer == nullptr || !isSpecialActual());
   void* const copySource = copyPrimary ? _primaryBuffer : oldBuffer;
   if (copyPrimary && _primaryAllocBytes > 0 && _primaryAllocBytes < bytes)
@@ -3904,7 +4039,7 @@ void DataBuffer::migrate() {
   if (oldBuffer != nullptr) {
     AffinityManager::setCurrentNativeDevice(sourceDevice);
     auto* sourceStream = LaunchContext::defaultContext()->getCudaStream();
-    if (DebugHelper::streamIsBeingCaptured(sourceStream))
+    if (fastStreamIsBeingCaptured(sourceStream))
       THROW_EXCEPTION("DataBuffer::migrate: source stream is capturing");
     if (sourceStream != nullptr) sourceLaunchStream = *sourceStream;
   }
@@ -3971,7 +4106,7 @@ void DataBuffer::migrate() {
   // behind the copy stream with event waits below.
   AffinityManager::setCurrentNativeDevice(candidate.device);
   cudaStream_t copyStream = cudaStreamPerThread;
-  if (DebugHelper::streamIsBeingCaptured(&copyStream))
+  if (fastStreamIsBeingCaptured(&copyStream))
     THROW_EXCEPTION("DataBuffer::migrate: target stream is capturing");
   if (copySource != nullptr) {
     cudaError_t err;

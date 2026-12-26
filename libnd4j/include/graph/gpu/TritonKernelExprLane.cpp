@@ -4722,10 +4722,19 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       cols = std::max(1, std::min<int>({2, 32 / rowsM, static_cast<int>(a.n)}));
       mParallel = true;
     } else {
-      // Small N (<= 512, e.g. 512 K/V, 16 alpha/beta): cols=1 maximizes SM count.
-      warps = 1;
-      cols = 1;
-      mParallel = true;
+      // Small N (<= 512, e.g. 96 alpha/beta, 512 K/V): for 2 <= M <= 8 BF16/FP16 with large K,
+      // mParallel=false engages interleaveAcc (rowsM independent FP32 accumulators per thread),
+      // hiding the 4-cycle FMA dependency chain, unpacking B once across all M rows, and halving
+      // A-row L2 loads (cols=2 lands N=96 on g=48 = 1 block/SM on 48-SM Blackwell GB10).
+      if (both2B && rowsM >= 2 && rowsM <= 8 && a.k >= 1024) {
+        warps = 1;
+        cols = (a.n > 128) ? 4 : (a.n >= 64 ? 2 : 1);
+        mParallel = false;
+      } else {
+        warps = 1;
+        cols = 1;
+        mParallel = true;
+      }
     }
   }
   const int shStrideA = tileK + (aB == 2 ? 8 : 4);

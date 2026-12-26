@@ -2687,6 +2687,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
   }
 
   try {
+    size_t runningNodes = handle->getNumNodesDuringCapture(cudaStr);
     for (int stepIdx = seg.def.startSlot; stepIdx <= seg.def.endSlot; stepIdx++) {
       lastCaptureSlot = stepIdx;
 
@@ -2701,8 +2702,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           }
         }
         if (allOutputsPopulated) {
-          const size_t nodes = handle->getNumNodesDuringCapture(cudaStr);
-          auto entry = buildSlotCaptureAudit(stepIdx, nodes, nodes, captureExternals, numExt,
+          auto entry = buildSlotCaptureAudit(stepIdx, runningNodes, runningNodes, captureExternals, numExt,
                                              lastCaptureAudit_);
           handle->recordAuditEntry(entry);
           lastCaptureAudit_.push_back(std::move(entry));
@@ -2711,23 +2711,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
         }
       }
 
-      {
-        cudaStreamCaptureStatus capStatus;
-        cudaError_t capErr = cudaStreamGetCaptureInfo(cudaStr, &capStatus, nullptr);
-        if (capErr != cudaSuccess || capStatus != cudaStreamCaptureStatusActive) {
-          DSP_DIAG_SLOT(COMPILE, stepIdx, "CAPTURE BROKEN before slot %d (%s): "
-                       "capErr=%d capStatus=%d",
-                        stepIdx, slots_[stepIdx].ident.opName.c_str(),
-                       static_cast<int>(capErr), static_cast<int>(capStatus));
-          captureOk = false;
-          captureFailure = isCaptureOom(capErr)
-              ? CaptureFailureKind::OOM
-              : CaptureFailureKind::CAPTURE_API;
-          break;
-        }
-      }
-
-      size_t nodesBefore = handle->getNumNodesDuringCapture(cudaStr);
+      const size_t nodesBefore = runningNodes;
 
       auto status = executeSlot(stepIdx, captureExternals, numExt, stream);
       if (status != Status::OK) {
@@ -2744,9 +2728,12 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
         break;
       }
 
+      size_t nodesAfter = nodesBefore;
       {
-        cudaStreamCaptureStatus capStatus;
-        cudaError_t capErr = cudaStreamGetCaptureInfo(cudaStr, &capStatus, nullptr);
+        cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
+        cudaGraph_t capGraph = nullptr;
+        unsigned long long capId = 0;
+        cudaError_t capErr = cudaStreamGetCaptureInfo_v2(cudaStr, &capStatus, &capId, &capGraph, nullptr, nullptr);
         if (capErr != cudaSuccess || capStatus != cudaStreamCaptureStatusActive) {
           DSP_DIAG_SLOT(COMPILE, stepIdx, "CAPTURE INVALIDATED by slot %d (%s)! "
                        "capErr=%d capStatus=%d",
@@ -2758,9 +2745,17 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
               : CaptureFailureKind::CAPTURE_API;
           break;
         }
+        if (capGraph != nullptr) {
+          size_t n = 0;
+          cudaError_t nErr = cudaGraphGetNodes(capGraph, nullptr, &n);
+          if (nErr == cudaSuccess) {
+            nodesAfter = n;
+          } else {
+            DebugHelper::clearExpectedCudaError(nErr, "captureSegment: cudaGraphGetNodes failed");
+          }
+        }
       }
-
-      size_t nodesAfter = handle->getNumNodesDuringCapture(cudaStr);
+      runningNodes = nodesAfter;
       size_t nodesContributed = (nodesAfter > nodesBefore) ? (nodesAfter - nodesBefore) : 0;
       {
         auto entry = buildSlotCaptureAudit(stepIdx, nodesBefore, nodesAfter,

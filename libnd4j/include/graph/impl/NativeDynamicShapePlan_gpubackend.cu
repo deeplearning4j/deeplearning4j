@@ -43,6 +43,7 @@
 #include <graph/DspHashUtils.h>
 #include <graph/TritonDiskCacheLayout.h>
 #include <graph/DspStreamGuard.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/DspThreadState.h>
 #include <graph/DspVerifyUtils.h>
 #include <graph/DspAnalysisUtils.h>
@@ -1303,6 +1304,50 @@ static bool probeCaptureStatusAlways(cudaStream_t stream, int slot, const char* 
   return true;
 }
 
+// Combined capture validity probe + node-count query: retrieves captureStatus and capGraph
+// in a single cudaStreamGetCaptureInfo_v2 call instead of separate probe + getNumNodes calls.
+static bool probeCaptureAndGetNodes(cudaStream_t stream, int slot, const char* tag,
+                                    const char* op, size_t* outNodes,
+                                    std::string* failureDetail = nullptr) {
+  if (!tl_graphExecutionActive) return false;
+  cudaStreamCaptureStatus captureStatus = cudaStreamCaptureStatusNone;
+  cudaGraph_t capGraph = nullptr;
+  unsigned long long captureId = 0;
+  cudaError_t captureError = cudaStreamGetCaptureInfo_v2(
+      stream, &captureStatus, &captureId, &capGraph, nullptr, nullptr);
+  if (captureError == cudaSuccess && captureStatus != cudaStreamCaptureStatusInvalidated) {
+    if (outNodes != nullptr) {
+      if (captureStatus == cudaStreamCaptureStatusActive && capGraph != nullptr) {
+        size_t numNodes = 0;
+        cudaError_t nErr = cudaGraphGetNodes(capGraph, nullptr, &numNodes);
+        if (nErr == cudaSuccess) {
+          *outNodes = numNodes;
+        } else {
+          DebugHelper::clearExpectedCudaError(nErr, "probeCaptureAndGetNodes: cudaGraphGetNodes failed");
+        }
+      }
+    }
+    return false;
+  }
+
+  const char* safeTag = tag != nullptr ? tag : "?";
+  const char* safeOp = op != nullptr ? op : "?";
+  if (failureDetail != nullptr && failureDetail->empty()) {
+    *failureDetail = "capture invalidated at " + std::string(safeTag) +
+                     " slot=" + std::to_string(slot) + " op=" + safeOp +
+                     " captureError=" + std::to_string(static_cast<int>(captureError)) +
+                     " captureStatus=" + std::to_string(static_cast<int>(captureStatus));
+  }
+  if (DSP_DIAG_ENABLED(GRAPH_REPLAY)) {
+    DSP_DIAG_SLOT(GRAPH_REPLAY, slot,
+                  "CAPTURE_INVALIDATED: slot=%d tag=%s op=%s capErr=%d capStat=%d",
+                  slot, safeTag, safeOp, static_cast<int>(captureError),
+                  static_cast<int>(captureStatus));
+  }
+  if (captureError != cudaSuccess) DebugHelper::clearExpectedCudaError(captureError, "CAPTURE_INVALIDATED: pending capture error");
+  return true;
+}
+
 // Snapshot existing addresses without synchronizing, allocating, or migrating
 // arrays belonging to other devices. Preserve the view's byte offset.
 static void extractDeviceAddrs(NDArray** arrays, int count, std::vector<void*>& out) {
@@ -2306,6 +2351,18 @@ static bool isGapRangeCaptureSafe(NativeSlot* slots, int startSlot, int endSlot,
                "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' isCapturable=false",
                startSlot, endSlot, s, slots[s].ident.opName.c_str());
       return false;
+    }
+    if (sd::kernelspec::hasActiveKernelTunings()) {
+      sd::kernelspec::KernelTuningQuery pq;
+      pq.backend = "cuda";
+      pq.opName = slots[s].ident.opName;
+      const sd::kernelspec::ResolvedKernelTuning pol = sd::kernelspec::resolveKernelTuning(pq);
+      if (pol.matched && pol.config.allowGraphCapture == 0) {
+        DSP_DIAG(SEGMENT,
+                 "isGapRangeCaptureSafe [%d-%d] UNSAFE: slot=%d op='%s' denied by runtime policy allowGraphCapture=false",
+                 startSlot, endSlot, s, slots[s].ident.opName.c_str());
+        return false;
+      }
     }
     // Zero-compute view/identity/frozen slots are capture-safe and record no
     // CUDA graph nodes, so they do not count against maxCapturableGapSlots.
@@ -6882,6 +6939,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                SyncOverride gapSyncGuard(*this, "merged_capture_gap_begin");
 
                bool gapOk = true;
+               size_t runningGapNodes = nodesAtCaptureStart;
                for (int s = unit.startSlot; s <= unit.endSlot; s++) {
                  // Skip frozen constant slots — their outputs are populated from
                  // warmup and excluding them reduces the captured graph node count.
@@ -6899,21 +6957,14 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                    // Use effectiveExternalsForCapture (staging buffers) so the CUDA graph
                    // bakes in stable plan-owned device addresses, not Java-side pointers
                    // that may be reallocated between steps.
-                   {
-                     if (probeCaptureStatusAlways(ctx.cudaStr, s, "BEFORE_GAP_SLOT",
-                                                  slots_[s].ident.opName.c_str(),
-                                                  &compositeCaptureFailureDetail)) {
-                       gapOk = false;
-                       break;
-                     }
-                   }
-                   size_t auditNodesBefore = (mergedNativeHandle != nullptr)
-                       ? mergedNativeHandle->getNumNodesDuringCapture(ctx.cudaStr) : 0;
+                   const size_t auditNodesBefore = runningGapNodes;
                    auto gapStatus = executeSlot(s, effectiveExternalsForCapture, numExt, stream);
+                   size_t auditNodesAfter = auditNodesBefore;
                    {
-                     if (probeCaptureStatusAlways(ctx.cudaStr, s, "AFTER_GAP_SLOT",
-                                                  slots_[s].ident.opName.c_str(),
-                                                  &compositeCaptureFailureDetail)) {
+                     if (probeCaptureAndGetNodes(ctx.cudaStr, s, "AFTER_GAP_SLOT",
+                                                 slots_[s].ident.opName.c_str(),
+                                                 mergedNativeHandle != nullptr ? &auditNodesAfter : nullptr,
+                                                 &compositeCaptureFailureDetail)) {
                        gapOk = false;
                        break;
                      }
@@ -6943,9 +6994,10 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   // still contribute 0 device nodes at runtime (cached-constant or
                   // zero-length fast paths). Record actual node deltas so the merged
                   // replay tick only marks device-actual what the graph truly wrote.
+                  runningGapNodes = auditNodesAfter;
                   if (mergedNativeHandle != nullptr) {
                     mergedNativeHandle->recordAuditEntry(buildSlotCaptureAudit(
-                        s, auditNodesBefore, mergedNativeHandle->getNumNodesDuringCapture(ctx.cudaStr),
+                        s, auditNodesBefore, auditNodesAfter,
                         effectiveExternalsForCapture, numExt, mergedNativeHandle->getCaptureAudit()));
                   }
                 }
@@ -6992,7 +7044,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
 
                // ── Incremental node tracking: gap ──────────────────────────────
                if (mergedNativeHandle != nullptr) {
-                 size_t nodesNow = mergedNativeHandle->getNumNodesDuringCapture(ctx.cudaStr);
+                 size_t nodesNow = runningGapNodes;
                  size_t delta = (nodesNow > nodesAtCaptureStart) ? (nodesNow - nodesAtCaptureStart) : 0;
                  int gapSlotCount = unit.endSlot - unit.startSlot + 1;
                  DSP_DIAG(EXECUTE, "MERGED_CAPTURE_NODES: after gap [%d-%d] (%d slots) "
@@ -7136,17 +7188,19 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   effectiveExternalsForCapture, numExt, outputSlots_,
                   totalOutputSlots_, stream);
 
+               size_t islandNodesNow = nodesAtCaptureStart;
                {
-                 if (probeCaptureStatusAlways(ctx.cudaStr, unit.startSlot,
-                                              "AFTER_TRITON_ISLAND", "triton_island",
-                                              &compositeCaptureFailureDetail)) {
+                 if (probeCaptureAndGetNodes(ctx.cudaStr, unit.startSlot,
+                                             "AFTER_TRITON_ISLAND", "triton_island",
+                                             mergedNativeHandle != nullptr ? &islandNodesNow : nullptr,
+                                             &compositeCaptureFailureDetail)) {
                    captureStatus = Status::KERNEL_FAILURE;
                  }
                }
 
                // ── Incremental node tracking: island ────────────────────────────
                if (captureStatus == Status::OK && mergedNativeHandle != nullptr) {
-                 size_t nodesNow = mergedNativeHandle->getNumNodesDuringCapture(ctx.cudaStr);
+                 size_t nodesNow = islandNodesNow;
                  size_t delta = (nodesNow > nodesAtCaptureStart) ? (nodesNow - nodesAtCaptureStart) : 0;
                  DSP_DIAG(EXECUTE, "MERGED_CAPTURE_NODES: after island %d [%d-%d] "
                           "totalNodes=%zu delta=+%zu group=%d",
@@ -8126,6 +8180,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
           captureStatus = Status::OK;
           {
             SyncOverride capSync(*this, "native_only_capture");
+            size_t runningNativeNodes = handle->getNumNodesDuringCapture(ctx.cudaStr);
             for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
               if (slots_[s].frozenConstantSlot()) {
                 bool allOutputsPopulated = true;
@@ -8137,9 +8192,8 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   }
                 }
                 if (allOutputsPopulated) {
-                  const size_t nodes = handle->getNumNodesDuringCapture(ctx.cudaStr);
                   handle->recordAuditEntry(buildSlotCaptureAudit(
-                      s, nodes, nodes, effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
+                      s, runningNativeNodes, runningNativeNodes, effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
                   frozenSkipped++;
                   continue;
                 }
@@ -8159,9 +8213,8 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                 // view slot (reshape of a non-contiguous permute) whose output
                 // buffer was recycled from an in-graph producer's output would
                 // otherwise replay stale/clobbered values indefinitely.
-                const size_t nodes = handle->getNumNodesDuringCapture(ctx.cudaStr);
                 handle->recordAuditEntry(buildSlotCaptureAudit(
-                    s, nodes, nodes, effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
+                    s, runningNativeNodes, runningNativeNodes, effectiveExternalsForCapture, numExt, handle->getCaptureAudit()));
                 excludedViewSlots.push_back(s);
                 continue;
               }
@@ -8179,7 +8232,7 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   continue;
                 }
               }
-              size_t auditNodesBefore = handle->getNumNodesDuringCapture(ctx.cudaStr);
+              const size_t auditNodesBefore = runningNativeNodes;
               auto slotStatus = executeSlot(s, effectiveExternalsForCapture, numExt, stream);
               slotsExecuted++;
               if (slotStatus != Status::OK) {
@@ -8190,22 +8243,21 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                 captureStatus = slotStatus;
                 break;
               }
+              size_t auditNodesAfter = auditNodesBefore;
+              if (probeCaptureAndGetNodes(ctx.cudaStr, s, "AFTER_NATIVE_SLOT",
+                                          slots_[s].ident.opName.c_str(), &auditNodesAfter)) {
+                captureStatus = Status::KERNEL_FAILURE;
+                break;
+              }
+              runningNativeNodes = auditNodesAfter;
               // Per-slot audit entry: exact node-type breakdown is populated in a single
               // O(N) pass after the loop via finalizeAuditNodeTypesDuringCapture (avoids
               // O(N^2) per-slot cudaGraphGetNodes full-graph copies during capture).
               {
-                const size_t auditNodesAfter = handle->getNumNodesDuringCapture(ctx.cudaStr);
                 auto entry = buildSlotCaptureAudit(
                     s, auditNodesBefore, auditNodesAfter,
                     effectiveExternalsForCapture, numExt, handle->getCaptureAudit());
                 handle->recordAuditEntry(std::move(entry));
-              }
-              {
-                if (probeCaptureStatusAlways(ctx.cudaStr, s, "AFTER_NATIVE_SLOT",
-                                             slots_[s].ident.opName.c_str())) {
-                  captureStatus = Status::KERNEL_FAILURE;
-                  break;
-                }
               }
             }
           }
