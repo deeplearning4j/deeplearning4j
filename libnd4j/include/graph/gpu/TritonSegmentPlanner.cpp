@@ -585,16 +585,29 @@ std::string dispatchAndAdmitSlots(const kernelspec::DeviceProfile& device, const
       // INT8/FP8_E4M3/FP8_E5M2/INT4) has fused capture-safe CUDA kernels (kvInPlaceWriteQuantised*
       // + fusedGQADecodeGqaSplitQuantisedKernel / fusedGQAPrefillQuantisedMmaKernel). Falling into
       // RowGraph.cpp's CallGraphBuilder decomposes every layer into ~2,000 Triton kernels that
-      // materialize full float32 dequantized KV caches (+60 GB VRAM, ~140x slower). Keep it native
-      // unless explicitly pinned by routing policy or tritonIncludeTypes=FUSED_ATTENTION.
+      // materialize full float32 dequantized KV caches (+60 GB VRAM, ~140x slower / OOM). Keep it
+      // native even when LLM presets include ATTENTION in tritonIncludeTypes; only an explicit
+      // segment pin (scopeLiftedByPin) or ADR-0167 opBackendPriority routing policy lifts it.
       if (slots[s].ident.opName == "dot_product_attention_v2" &&
           slots[s].wiring.numInputs >= 8 && slots[s].wiring.inputSourceIndices != nullptr &&
-          scopePolicy.includedTypes.count(kernelspec::KernelCategory::FUSED_ATTENTION) == 0 &&
           !tritonSlotLiftedByRoutingPolicy(slots[s], compileSlots, totalOutputSlots)) {
         auto resolveInDataType = [&](int idx) -> DataType {
           const int src = slots[s].wiring.inputSourceIndices[idx];
-          if (src >= 0 && src < totalOutputSlots && compileSlots != nullptr && compileSlots[src] != nullptr)
-            return compileSlots[src]->dataType();
+          if (src >= 0) {
+            if (src < totalOutputSlots && compileSlots != nullptr && compileSlots[src] != nullptr)
+              return compileSlots[src]->dataType();
+            for (int si = 0; si < totalSlots; ++si) {
+              const auto& producer = slots[si];
+              if (producer.wiring.outputSlotIndices == nullptr) continue;
+              for (int oi = 0; oi < producer.wiring.numOutputs; ++oi) {
+                if (producer.wiring.outputSlotIndices[oi] == src &&
+                    oi < static_cast<int>(producer.shapeCache.cachedOutputShapes.size()) &&
+                    producer.shapeCache.cachedOutputShapes[oi] != nullptr) {
+                  return ArrayOptions::dataType(producer.shapeCache.cachedOutputShapes[oi]);
+                }
+              }
+            }
+          }
           if (src < 0) {
             const int extIdx = -(src + 1);
             if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs != nullptr &&

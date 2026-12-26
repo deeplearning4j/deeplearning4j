@@ -1268,11 +1268,64 @@ struct LtMatmulCacheKeyHash {
   }
 };
 
-// Cached cuBLAS Lt algorithm descriptor
+// Cached cuBLAS Lt algorithm descriptor (found=false caches negative heuristic misses
+// so repeated fallback calls skip cublasLtMatmulPreferenceCreate/AlgoGetHeuristic/Destroy).
 struct LtMatmulAlgoCacheEntry {
-  cublasLtMatmulAlgo_t algo;
-  size_t workspaceSize;
+  cublasLtMatmulAlgo_t algo{};
+  size_t workspaceSize = 0;
+  bool found = true;
 };
+
+// Bounded thread-local cache for cublasLtMatrixLayout_t keyed by (type, rows, cols, ld).
+// Like CastCacheScope, does not invoke cublasLtMatrixLayoutDestroy in thread_local
+// destructors so JVM/process teardown never calls into an already-unloaded cuBLASLt driver.
+struct LtMatrixLayoutKey {
+  int type;
+  uint64_t rows;
+  uint64_t cols;
+  int64_t ld;
+  bool operator==(const LtMatrixLayoutKey& o) const {
+    return type == o.type && rows == o.rows && cols == o.cols && ld == o.ld;
+  }
+};
+
+struct LtMatrixLayoutKeyHash {
+  size_t operator()(const LtMatrixLayoutKey& k) const {
+    size_t h = std::hash<int>{}(k.type);
+    h ^= std::hash<uint64_t>{}(k.rows) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<uint64_t>{}(k.cols) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    h ^= std::hash<int64_t>{}(k.ld) + 0x9e3779b9 + (h << 6) + (h >> 2);
+    return h;
+  }
+};
+
+static constexpr size_t kLtMatrixLayoutCacheMax = 256;
+static thread_local std::unordered_map<LtMatrixLayoutKey, cublasLtMatrixLayout_t, LtMatrixLayoutKeyHash>
+    tl_ltMatrixLayoutCache;
+
+static cublasStatus_t getOrCreateLtMatrixLayout(cudaDataType type, uint64_t rows, uint64_t cols, int64_t ld,
+                                                cublasLtMatrixLayout_t& out, bool& ownedTemp) {
+  ownedTemp = false;
+  const LtMatrixLayoutKey key{static_cast<int>(type), rows, cols, ld};
+  auto it = tl_ltMatrixLayoutCache.find(key);
+  if (it != tl_ltMatrixLayoutCache.end()) {
+    out = it->second;
+    return CUBLAS_STATUS_SUCCESS;
+  }
+  cublasLtMatrixLayout_t layout = nullptr;
+  const cublasStatus_t st = cublasLtMatrixLayoutCreate(&layout, type, rows, cols, ld);
+  if (st != CUBLAS_STATUS_SUCCESS) {
+    out = nullptr;
+    return st;
+  }
+  if (tl_ltMatrixLayoutCache.size() < kLtMatrixLayoutCacheMax) {
+    tl_ltMatrixLayoutCache.emplace(key, layout);
+  } else {
+    ownedTemp = true;
+  }
+  out = layout;
+  return CUBLAS_STATUS_SUCCESS;
+}
 
 // Thread-local cuBLAS Lt algorithm cache
 static thread_local std::unordered_map<LtMatmulCacheKey, LtMatmulAlgoCacheEntry, LtMatmulCacheKeyHash> tl_ltAlgoCache;
@@ -1497,15 +1550,19 @@ struct LtMatmulDescriptors {
   cublasLtMatrixLayout_t a = nullptr;
   cublasLtMatrixLayout_t b = nullptr;
   cublasLtMatrixLayout_t c = nullptr;
+  bool ownsOperation = true;
+  bool ownsA = true;
+  bool ownsB = true;
+  bool ownsC = true;
   bool valid = false;
   // The first failing cuBLASLt status of the builder (SUCCESS when valid), for the report.
   cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
 
   ~LtMatmulDescriptors() {
-    if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-    if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
-    if (a != nullptr) cublasLtMatrixLayoutDestroy(a);
-    if (operation != nullptr) cublasLtMatmulDescDestroy(operation);
+    if (ownsC && c != nullptr) cublasLtMatrixLayoutDestroy(c);
+    if (ownsB && b != nullptr) cublasLtMatrixLayoutDestroy(b);
+    if (ownsA && a != nullptr) cublasLtMatrixLayoutDestroy(a);
+    if (ownsOperation && operation != nullptr) cublasLtMatmulDescDestroy(operation);
   }
 };
 
@@ -1536,6 +1593,7 @@ static bool ltSelectAlgorithm(cublasLtHandle_t handle, const LtMatmulCacheKey& k
                               uint32_t reductionSchemes, LtMatmulAlgoCacheEntry& entry) {
   auto cached = tl_ltAlgoCache.find(key);
   if (cached != tl_ltAlgoCache.end()) {
+    if (!cached->second.found) return false;
     entry = cached->second;
     return true;
   }
@@ -1562,10 +1620,15 @@ static bool ltSelectAlgorithm(cublasLtHandle_t handle, const LtMatmulCacheKey& k
              static_cast<int>(status), returned, key.M, key.N, key.K, static_cast<int>(key.aType),
              static_cast<int>(key.bType), static_cast<int>(key.cType), static_cast<int>(key.epilogue),
              reductionSchemes, key.scaledOperands, static_cast<int>(kLtComputeType));
+    if (status != CUBLAS_STATUS_NOT_INITIALIZED && status != CUBLAS_STATUS_ALLOC_FAILED) {
+      LtMatmulAlgoCacheEntry miss{};
+      miss.found = false;
+      tl_ltAlgoCache[key] = miss;
+    }
     return false;
   }
 
-  entry = {result.algo, result.workspaceSize};
+  entry = {result.algo, result.workspaceSize, true};
   tl_ltAlgoCache[key] = entry;
   return true;
 }
@@ -2008,28 +2071,39 @@ bool MmulHelper::ltMatmulNvfp4(LaunchContext* context, const void* xFp4, const v
   if (ltHandlePtr == nullptr) return false;
   auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
 
-  LtMatmulDescriptors launch;
-  cublasStatus_t status = cublasLtMatmulDescCreate(&launch.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-  if (status == CUBLAS_STATUS_SUCCESS) {
-    const cublasLtPointerMode_t ptrMode = CUBLASLT_POINTER_MODE_DEVICE;
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptrMode,
-                                            sizeof(ptrMode));
+  // Reuse a thread-local NVFP4 MatmulDesc (static attributes set once; only per-call
+  // A/B scale pointers updated) and bounded thread-local MatrixLayouts to eliminate 13
+  // cuBLASLt create/set/destroy API calls per prefill GEMM (~7.6K calls/turn on Qwen3.6).
+  static thread_local cublasLtMatmulDesc_t tl_nvfp4OpDesc = nullptr;
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+  if (tl_nvfp4OpDesc == nullptr) {
+    cublasLtMatmulDesc_t desc = nullptr;
+    status = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      const cublasLtPointerMode_t ptrMode = CUBLASLT_POINTER_MODE_DEVICE;
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptrMode, sizeof(ptrMode));
+    }
+    const cublasOperation_t transposeW = CUBLAS_OP_T;
+    const cublasOperation_t noTranspose = CUBLAS_OP_N;
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW, sizeof(transposeW));
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose, sizeof(noTranspose));
+    const int32_t scaleMode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      tl_nvfp4OpDesc = desc;
+    } else if (desc != nullptr) {
+      cublasLtMatmulDescDestroy(desc);
+    }
   }
-  const cublasOperation_t transposeW = CUBLAS_OP_T;
-  const cublasOperation_t noTranspose = CUBLAS_OP_N;
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW,
-                                            sizeof(transposeW));
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
-                                            sizeof(noTranspose));
-  const int32_t scaleMode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3);
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode,
-                                            sizeof(scaleMode));
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode,
-                                            sizeof(scaleMode));
+
+  LtMatmulDescriptors launch;
+  launch.operation = tl_nvfp4OpDesc;
+  launch.ownsOperation = false;
   if (status == CUBLAS_STATUS_SUCCESS)
     status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wScaleSwizzled,
                                             sizeof(wScaleSwizzled));
@@ -2037,11 +2111,11 @@ bool MmulHelper::ltMatmulNvfp4(LaunchContext* context, const void* xFp4, const v
     status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &xScaleSwizzled,
                                             sizeof(xScaleSwizzled));
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&launch.a, CUDA_R_4F_E2M1, depth, columns, depth);
+    status = getOrCreateLtMatrixLayout(CUDA_R_4F_E2M1, depth, columns, depth, launch.a, launch.ownsA);
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&launch.b, CUDA_R_4F_E2M1, depth, rows, depth);
+    status = getOrCreateLtMatrixLayout(CUDA_R_4F_E2M1, depth, rows, depth, launch.b, launch.ownsB);
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&launch.c, outputCudaType, columns, rows, columns);
+    status = getOrCreateLtMatrixLayout(outputCudaType, columns, rows, columns, launch.c, launch.ownsC);
   launch.status = status;
   launch.valid = (status == CUBLAS_STATUS_SUCCESS);
   if (!launch.valid) {
@@ -2387,23 +2461,35 @@ bool MmulHelper::ltMatmulMxfp8(LaunchContext* context, const void* xFp8, const v
   if (ltHandlePtr == nullptr) return false;
   auto ltHandle = reinterpret_cast<cublasLtHandle_t*>(ltHandlePtr);
 
+  // Reuse a thread-local MXFP8 MatmulDesc (static attributes set once; only per-call
+  // A/B scale pointers updated) and bounded thread-local MatrixLayouts to eliminate 12
+  // cuBLASLt create/set/destroy API calls per prefill GEMM (~10K calls/turn on Gemma-4).
+  static thread_local cublasLtMatmulDesc_t tl_mxfp8OpDesc = nullptr;
+  cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+  if (tl_mxfp8OpDesc == nullptr) {
+    cublasLtMatmulDesc_t desc = nullptr;
+    status = cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
+    const cublasOperation_t transposeW = CUBLAS_OP_T;
+    const cublasOperation_t noTranspose = CUBLAS_OP_N;
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW, sizeof(transposeW));
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose, sizeof(noTranspose));
+    const int32_t scaleMode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    if (status == CUBLAS_STATUS_SUCCESS)
+      status = cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode, sizeof(scaleMode));
+    if (status == CUBLAS_STATUS_SUCCESS) {
+      tl_mxfp8OpDesc = desc;
+    } else if (desc != nullptr) {
+      cublasLtMatmulDescDestroy(desc);
+    }
+  }
+
   LtMatmulDescriptors launch;
-  cublasStatus_t status = cublasLtMatmulDescCreate(&launch.operation, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-  const cublasOperation_t transposeW = CUBLAS_OP_T;
-  const cublasOperation_t noTranspose = CUBLAS_OP_N;
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSA, &transposeW,
-                                            sizeof(transposeW));
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_TRANSB, &noTranspose,
-                                            sizeof(noTranspose));
-  const int32_t scaleMode = static_cast<int32_t>(CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0);
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scaleMode,
-                                            sizeof(scaleMode));
-  if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scaleMode,
-                                            sizeof(scaleMode));
+  launch.operation = tl_mxfp8OpDesc;
+  launch.ownsOperation = false;
   if (status == CUBLAS_STATUS_SUCCESS)
     status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &wScaleSwizzled,
                                             sizeof(wScaleSwizzled));
@@ -2411,11 +2497,11 @@ bool MmulHelper::ltMatmulMxfp8(LaunchContext* context, const void* xFp8, const v
     status = cublasLtMatmulDescSetAttribute(launch.operation, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &xScaleSwizzled,
                                             sizeof(xScaleSwizzled));
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&launch.a, CUDA_R_8F_E4M3, depth, columns, depth);
+    status = getOrCreateLtMatrixLayout(CUDA_R_8F_E4M3, depth, columns, depth, launch.a, launch.ownsA);
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&launch.b, CUDA_R_8F_E4M3, depth, rows, depth);
+    status = getOrCreateLtMatrixLayout(CUDA_R_8F_E4M3, depth, rows, depth, launch.b, launch.ownsB);
   if (status == CUBLAS_STATUS_SUCCESS)
-    status = cublasLtMatrixLayoutCreate(&launch.c, outputCudaType, columns, rows, columns);
+    status = getOrCreateLtMatrixLayout(outputCudaType, columns, rows, columns, launch.c, launch.ownsC);
   launch.status = status;
   launch.valid = (status == CUBLAS_STATUS_SUCCESS);
   if (!launch.valid) {
@@ -2470,10 +2556,10 @@ bool MmulHelper::ltMatmulMxfp8(LaunchContext* context, const void* xFp8, const v
   if (entry.workspaceSize > workspaceBytes) return false;
   void* ws = (entry.workspaceSize > 0 && workspace != nullptr) ? workspace : nullptr;
   const size_t wsBytes = ws != nullptr ? workspaceBytes : 0;
-  const float alpha = 1.0f;
-  const float beta = 0.0f;
+  static const float kAlphaOne = 1.0f;
+  static const float kBetaZero = 0.0f;
   const cublasStatus_t runStatus = cublasLtMatmul(
-      *ltHandle, launch.operation, &alpha, wFp8, launch.a, xFp8, launch.b, &beta, z, launch.c, z, launch.c,
+      *ltHandle, launch.operation, &kAlphaOne, wFp8, launch.a, xFp8, launch.b, &kBetaZero, z, launch.c, z, launch.c,
       &entry.algo, ws, wsBytes, *context->getCudaStream());
   if (runStatus != CUBLAS_STATUS_SUCCESS) {
     DSP_DIAG(BACKEND, "MmulHelper::ltMatmulMxfp8 launch failed: status=%d rows=%lld cols=%lld depth=%lld",

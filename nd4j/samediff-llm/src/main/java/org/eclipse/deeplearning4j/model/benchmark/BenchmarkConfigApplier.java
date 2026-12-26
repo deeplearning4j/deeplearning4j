@@ -247,12 +247,6 @@ public class BenchmarkConfigApplier {
             // Relying on a later incidental DspDiagnostics call leaves requested categories
             // silently disabled when the benchmark itself does not touch the Java facade.
             DspDiagnostics.initialize();
-        } else if (config.isTritonGraphCapture()
-                || config.getExecutionMode() == GraphExecutionMode.CUDA_GRAPHS) {
-            DspDiagnostics.enableCategories(
-                    DspDiagnostics.COMPILE | DspDiagnostics.FALLBACK |
-                    DspDiagnostics.BACKEND);
-            DspDiagnostics.setLevel(DspDiagnostics.LEVEL_DETAILED);
         }
 
         log.info("  Config applied: mode={} types='{}' fusion={} gc={} argTable={} dirty={} " +
