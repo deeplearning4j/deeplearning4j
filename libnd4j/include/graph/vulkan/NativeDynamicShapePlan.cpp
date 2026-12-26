@@ -64,7 +64,14 @@
 #include <vector>
 
 namespace sd {
+namespace kernelspec {
+void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
+void endBuildSegmentsConstSourceMemo();
+}  // namespace kernelspec
 namespace graph {
+
+void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
+void endBuildSegmentsAdmissionMemo();
 
 void vulkanPinGraphBakedAddress(void* ptr, int deviceId);
 void vulkanUnpinGraphBakedAddress(void* ptr);
@@ -1109,6 +1116,17 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     DSP_DIAG(COMPILE, "platformPrecompileSegments: no Vulkan graph backend resolved, skipping");
     return;
   }
+
+  struct PrecompileAdmissionMemoGuard {
+    PrecompileAdmissionMemoGuard(const NativeSlot* s, int n) {
+      beginBuildSegmentsAdmissionMemo(s);
+      kernelspec::beginBuildSegmentsConstSourceMemo(s, n);
+    }
+    ~PrecompileAdmissionMemoGuard() {
+      kernelspec::endBuildSegmentsConstSourceMemo();
+      endBuildSegmentsAdmissionMemo();
+    }
+  } precompileMemoGuard(slots_, numSlots_);
 
   auto hasDeadOrUnpopulatedInternalInput = [&](const GraphSegment& candidate) -> bool {
     if (!hasControlFlow_) return false;

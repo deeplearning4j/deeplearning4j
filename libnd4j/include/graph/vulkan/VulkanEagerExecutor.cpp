@@ -51,6 +51,7 @@ namespace graph {
 
 extern void vulkanSetEagerCaptureHint(bool active);
 extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
+extern void vulkanFlushTransferBatchesForDevice(int deviceId);
 SD_LIB_HIDDEN bool vulkanRecorderLastOpUsedGenerator();
 
 namespace {
@@ -1033,6 +1034,12 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     }
 
     if (canFuseIntoBatch) {
+      // Flush this thread's open coalesced transfer batches into deferredCommandBuffers_
+      // BEFORE publishing any op into the process-global ActiveEagerBatch registry.
+      // Otherwise another thread (e.g. a GC/finalizer reclaiming a Vulkan buffer) can
+      // flush and submit this eager batch via submitCompute() before this thread flushes
+      // its thread-local tlOpenTransferBatches holding the H2D/D2D inputs this op reads.
+      sd::graph::vulkanFlushTransferBatchesForDevice(replayDeviceId);
       const std::thread::id self = std::this_thread::get_id();
       ActiveEagerBatch batch;
       uint64_t inFlightId = 0;

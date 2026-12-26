@@ -744,27 +744,73 @@ kernelspec::RowDispatch dispatchLaneSlotMemoized(
     if (it != dispatchMemo.end()) {
       kernelspec::RowDispatch out;
       copyActiveRowDispatchRuns_(it->second, out);
-      for (size_t i = 0; i < described.inputs.size(); ++i) out.slot.inputs[i].id = described.inputs[i].id;
-      for (size_t o = 0; o < described.outputs.size(); ++o) out.slot.outputs[o].id = described.outputs[o].id;
+      std::pair<LongType, LongType> idMap[32];
+      size_t idMapCount = 0;
+      auto recordIdMap = [&](LongType oldId, LongType newId) {
+        if (oldId == newId) return;
+        for (size_t k = 0; k < idMapCount; ++k) {
+          if (idMap[k].first == oldId) return;
+        }
+        if (idMapCount < 32) {
+          idMap[idMapCount++] = {oldId, newId};
+        }
+      };
+      for (size_t i = 0; i < described.inputs.size(); ++i) {
+        recordIdMap(out.slot.inputs[i].id, described.inputs[i].id);
+        out.slot.inputs[i].id = described.inputs[i].id;
+      }
+      for (size_t o = 0; o < described.outputs.size(); ++o) {
+        recordIdMap(out.slot.outputs[o].id, described.outputs[o].id);
+        out.slot.outputs[o].id = described.outputs[o].id;
+      }
+      if (idMapCount > 0 && !out.matmulParts.empty()) {
+        auto remapSlotIds = [&](auto&& self, kernelspec::RowDispatch& part) -> void {
+          for (kernelspec::SlotOperand& inOp : part.slot.inputs) {
+            for (size_t k = 0; k < idMapCount; ++k) {
+              if (inOp.id == idMap[k].first) {
+                inOp.id = idMap[k].second;
+                break;
+              }
+            }
+          }
+          for (kernelspec::SlotOperand& outOp : part.slot.outputs) {
+            for (size_t k = 0; k < idMapCount; ++k) {
+              if (outOp.id == idMap[k].first) {
+                outOp.id = idMap[k].second;
+                break;
+              }
+            }
+          }
+          for (kernelspec::RowDispatch& sub : part.matmulParts) {
+            self(self, sub);
+          }
+        };
+        for (kernelspec::RowDispatch& part : out.matmulParts) {
+          remapSlotIds(remapSlotIds, part);
+        }
+      }
       out.slot.fusedChain = std::move(described.fusedChain);
       return out;
     }
   }
   kernelspec::RowDispatch out = kernelspec::dispatchSlot(described);
-  if (eligible && out.matmulParts.empty() && out.matmulCombines.empty() &&
-      out.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE &&
+  if (eligible && out.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE &&
       out.slot.inputs.size() == described.inputs.size() &&
       out.slot.outputs.size() == described.outputs.size()) {
-    bool pureRuntimeState = true;
-    for (size_t rs = 0; rs < out.runtimeState.size(); ++rs) {
-      const auto content = kernelspec::runtimeStateContent(out, rs);
-      if (content != kernelspec::RuntimeStateContent::SHAPE_TABLE &&
-          content != kernelspec::RuntimeStateContent::BOUND_WORDS) {
-        pureRuntimeState = false;
-        break;
+    auto hasPureRuntimeState = [](auto&& self, const kernelspec::RowDispatch& rd) -> bool {
+      for (size_t rs = 0; rs < rd.runtimeState.size(); ++rs) {
+        const auto content = kernelspec::runtimeStateContent(rd, rs);
+        if (content != kernelspec::RuntimeStateContent::SHAPE_TABLE &&
+            content != kernelspec::RuntimeStateContent::BOUND_WORDS) {
+          return false;
+        }
       }
-    }
-    if (pureRuntimeState) {
+      for (const kernelspec::RowDispatch& part : rd.matmulParts) {
+        if (!self(self, part)) return false;
+      }
+      return true;
+    };
+    if (hasPureRuntimeState(hasPureRuntimeState, out)) {
       dispatchMemo.emplace(keyBuf, out);
     }
   }
@@ -2829,21 +2875,83 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   std::vector<kernelspec::RowDispatch> members(static_cast<size_t>(count));
   std::vector<std::string> rejections(static_cast<size_t>(count));
   std::vector<char> computes(static_cast<size_t>(count), 0);
+  const bool useMemo = !kernelspec::kernelSpecCensusAbsorbsDefect() &&
+                       gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
+                       request.artifactOutputDirectory.empty();
+  const bool useStructuralMemo = !kernelspec::kernelSpecCensusAbsorbsDefect() && (useMemo || count >= 4);
+  kernelspec::RegisteredLaneTables laneTables;
+  const bool haveLaneTables = useStructuralMemo && kernelspec::findLaneTables(engine, laneTables);
+  std::unordered_map<std::string, kernelspec::RowDispatch> localDispatchMemo;
+  std::unordered_map<std::string, LaneMemberMemoValue> localProbeMemo;
+  std::string descKeyBuf;
+  std::string probeKeyBuf;
+  if (useStructuralMemo) {
+    if (!useMemo) {
+      localDispatchMemo.reserve(64);
+      localProbeMemo.reserve(64);
+    }
+    descKeyBuf.reserve(512);
+    probeKeyBuf.reserve(512);
+  }
+  auto& dispatchMemoRef = useMemo ? gBuildSegmentsMemo.dispatchStructuralEntries : localDispatchMemo;
+  auto& probeMemoRef = useMemo ? gBuildSegmentsMemo.probeStructuralEntries : localProbeMemo;
   bool everyMemberAdmitted = true;
   for (int i = 0; i < count; ++i) {
     const size_t at = static_cast<size_t>(i);
+    const int s = start + i;
     try {
       const ErrorContextProbeGuard callerError;
-      members[at] = dispatchLaneSlot(device, request, slots, start + i, readableTotal);
-      bool nativeRegion = false;
-      rejections[at] = admitSlotMemberOnRegisteredLane(engine, members[at], slots[start + i], &nativeRegion).text();
-      computes[at] = nativeRegion ? 0 : 1;
+      if (useMemo) {
+        const bool slotHasLive = slotHasAnyLiveOutputSlot_(
+            slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots);
+        GraphBackendRequest normalizedReq = request;
+        if (!slotHasLive && normalizedReq.liveOutputSlots != nullptr) {
+          normalizedReq.liveOutputSlots = nullptr;
+          normalizedReq.numLiveOutputSlots = 0;
+        }
+        const std::string* compactPrefix = nullptr;
+        const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, normalizedReq, readableTotal, &compactPrefix);
+        const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, s);
+        auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
+        if (it != gBuildSegmentsMemo.slotEntries.end()) {
+          members[at] = it->second.member;
+          rejections[at] = it->second.rejection;
+          computes[at] = it->second.nativeRegion ? 0 : 1;
+        } else {
+          BuildSegmentsSlotMemoEntry entry;
+          entry.member = dispatchLaneSlotMemoized(device, normalizedReq, slots, s, readableTotal,
+                                                  dispatchMemoRef, descKeyBuf, compactPrefix);
+          if (haveLaneTables) {
+            entry.rejection = admitSlotMemberOnLaneMemoized(
+                laneTables, entry.member, slots[s], &entry.nativeRegion, probeMemoRef, probeKeyBuf, compactPrefix);
+          } else {
+            entry.rejection =
+                admitSlotMemberOnRegisteredLane(engine, entry.member, slots[s], &entry.nativeRegion).text();
+          }
+          members[at] = entry.member;
+          rejections[at] = entry.rejection;
+          computes[at] = entry.nativeRegion ? 0 : 1;
+          gBuildSegmentsMemo.slotEntries.emplace(slotKey, std::move(entry));
+        }
+      } else if (useStructuralMemo && haveLaneTables) {
+        members[at] = dispatchLaneSlotMemoized(device, request, slots, s, readableTotal,
+                                               dispatchMemoRef, descKeyBuf, nullptr);
+        bool nativeRegion = false;
+        rejections[at] = admitSlotMemberOnLaneMemoized(
+            laneTables, members[at], slots[s], &nativeRegion, probeMemoRef, probeKeyBuf, nullptr);
+        computes[at] = nativeRegion ? 0 : 1;
+      } else {
+        members[at] = dispatchLaneSlot(device, request, slots, s, readableTotal);
+        bool nativeRegion = false;
+        rejections[at] = admitSlotMemberOnRegisteredLane(engine, members[at], slots[s], &nativeRegion).text();
+        computes[at] = nativeRegion ? 0 : 1;
+      }
     } catch (const std::exception& e) {
       if (!kernelspec::kernelSpecCensusAbsorbsDefect()) throw;
       rejections[at] = std::string(engine) + " slot admission failed: " + e.what();
     }
     if (!rejections[at].empty()) {
-      rejections[at] = "slot " + std::to_string(start + i) + ": " + rejections[at];
+      rejections[at] = "slot " + std::to_string(s) + ": " + rejections[at];
       everyMemberAdmitted = false;
     }
   }

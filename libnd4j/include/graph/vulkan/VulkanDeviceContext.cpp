@@ -2154,6 +2154,7 @@ VkResult VulkanDeviceContext::submitCompute(
   }
   // A lost device (driver-reported or injected) accepts no further work.
   if (isLost()) return VK_ERROR_DEVICE_LOST;
+  vulkanFlushTransferBatchesForDevice(deviceId_);
   vulkanEagerFlushBatchesForDevice(deviceId_);
   vulkanFlushTransferBatchesForDevice(deviceId_);
   for (;;) {
@@ -2257,6 +2258,7 @@ VkResult VulkanDeviceContext::endDeferredSubmission() {
     willClose = true;
   }
   if (willClose) {
+    vulkanFlushTransferBatchesForDevice(deviceId_);
     vulkanEagerFlushBatchesForDevice(deviceId_);
     vulkanFlushTransferBatchesForDevice(deviceId_);
   }
@@ -2365,6 +2367,7 @@ VkResult VulkanDeviceContext::flushDeferredLocked() {
 }
 
 VkResult VulkanDeviceContext::flushDeferredSubmission() {
+  vulkanFlushTransferBatchesForDevice(deviceId_);
   vulkanEagerFlushBatchesForDevice(deviceId_);
   vulkanFlushTransferBatchesForDevice(deviceId_);
   if (!deferredPending_.load(std::memory_order_acquire)) return VK_SUCCESS;

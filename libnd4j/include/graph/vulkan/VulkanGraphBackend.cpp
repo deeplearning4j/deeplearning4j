@@ -45,7 +45,35 @@
 #include <vector>
 
 namespace sd {
+namespace kernelspec {
+void beginBuildSegmentsConstSourceMemo(const graph::NativeSlot* slots, int numSlots);
+void endBuildSegmentsConstSourceMemo();
+}  // namespace kernelspec
 namespace graph {
+
+void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots);
+void endBuildSegmentsAdmissionMemo();
+
+namespace {
+
+struct VulkanScopedAdmissionMemoGuard {
+  bool active = false;
+  VulkanScopedAdmissionMemoGuard(const NativeSlot* slots, int numSlots, bool enable)
+      : active(enable && slots != nullptr && numSlots > 0) {
+    if (active) {
+      beginBuildSegmentsAdmissionMemo(slots);
+      kernelspec::beginBuildSegmentsConstSourceMemo(slots, numSlots);
+    }
+  }
+  ~VulkanScopedAdmissionMemoGuard() {
+    if (active) {
+      kernelspec::endBuildSegmentsConstSourceMemo();
+      endBuildSegmentsAdmissionMemo();
+    }
+  }
+};
+
+}  // namespace
 
 SD_LIB_HIDDEN void setVulkanPrecomputedRecordOpDispatch(
     const kernelspec::SlotDescriptor* described,
@@ -1127,6 +1155,8 @@ std::string VulkanGraphBackend::segmentRejection(const GraphBackendRequest& requ
   if (slots == nullptr || start < 0 || end < start) {
     return "invalid range " + std::to_string(start) + "-" + std::to_string(end);
   }
+  const int memoTotalSlots = request.totalSlots > 0 ? request.totalSlots : (end + 1);
+  VulkanScopedAdmissionMemoGuard memoGuard(slots, memoTotalSlots, end > start);
   int recordingOrdinal = -1;
   for (int slotIndex = start; slotIndex <= end; ++slotIndex) {
     if (!slotRecordsDeviceWork(slots[slotIndex])) continue;
@@ -1179,6 +1209,8 @@ bool VulkanGraphBackend::compileSegment(const GraphBackendRequest& request, Grap
   const int start = seg.def.startSlot;
   const int end = seg.def.endSlot;
   const int recordSlots = totalSlots > 0 ? totalSlots : request.totalSlots;
+  const int memoTotalSlots = recordSlots > 0 ? recordSlots : (end + 1);
+  VulkanScopedAdmissionMemoGuard memoGuard(slots, memoTotalSlots, end > start);
   std::vector<CompilationAuditEntry> audit;
   // The segment's own copy is the authoritative one: this backend is one
   // process-wide instance, so between this call and the resolver's read of

@@ -636,24 +636,28 @@ std::string VulkanSpirvDiskCache::computeContentDigest(const std::string& mlirMo
 // miss instead of silently accepted SPIR-V.
 const char* VulkanSpirvDiskCache::loweringAbi() { return LIBND4J_VULKAN_LOWERING_ABI; }
 
-bool VulkanSpirvDiskCache::loadFromDir(const std::string& dir,
-                                       const std::string& key,
-                                       const std::string& contentDigest,
-                                       const std::string& opName,
-                                       std::vector<uint32_t>& bytecode,
-                                       std::vector<uint32_t>& descriptorBindings,
-                                       std::string* emissionOracles) {
+namespace {
+
+template <typename ResolveDigestFn>
+bool loadFromDirImpl(const KernelArtifactLayout& layout,
+                     const std::string& dir,
+                     const std::string& key,
+                     ResolveDigestFn&& resolveDigest,
+                     const std::string& opName,
+                     std::vector<uint32_t>& bytecode,
+                     std::vector<uint32_t>& descriptorBindings,
+                     std::string* emissionOracles) {
   if (dir.empty()) return false;
   // The store applies the gates every engine shares (the entry's cacheAbi and loweringAbi equal this runtime's, and
   // every recorded emission-oracle answer still holds); what follows is the SPIR-V entry's own contract.
   std::string spvBytes;
   KernelArtifactFields fields;
   std::string missReason;
-  if (!KernelArtifactStore::loadFromDirectory(layout(), dir, key, KernelArtifactGate::CACHED, spvBytes, fields,
+  if (!KernelArtifactStore::loadFromDirectory(layout, dir, key, KernelArtifactGate::CACHED, spvBytes, fields,
                                               &missReason)) {
     if (missReason == "lowering-abi") {
       DSP_DIAG(JIT, "VulkanSpirvDiskCache: entry %s was lowered by another lowering ABI, this runtime is '%s'",
-               key.c_str(), loweringAbi());
+               key.c_str(), VulkanSpirvDiskCache::loweringAbi());
     }
     return false;
   }
@@ -686,26 +690,16 @@ bool VulkanSpirvDiskCache::loadFromDir(const std::string& dir,
     if (endPtr == words->c_str()) metaWords = -1;
   }
 
-  // No native-build gate: the key hashes the pre-lowering module text (op, dtypes, extents, push constants,
-  // caps), and loweringAbi hashes everything that maps that text to SPIR-V (the closure-checked lowering
-  // sources, the LLVM/MLIR pin and patches, the lowering configuration). A rebuild that changes neither
-  // produces identical SPIR-V, so it must not orphan the cache; nativeBuildInfoHash in .meta is informational.
-  // The key is a 64-bit hash of the keyed content; the entry's full-width
-  // content digest is what identifies it. opName in .meta is informational
-  // only: per-shader entries are portable across ops, slots, plans and shapes
-  // (ADR-0115), so an op name is no identity.
   if (metaContentDigest.empty()) {
     DSP_DIAG(JIT, "VulkanSpirvDiskCache: entry %s records no contentDigest (written before it existed); miss",
              key.c_str());
     return false;
   }
-  // Every v11 entry records both float-controls masks (INC-35b88cdc0bb9). Their identity is enforced by the content
-  // digest below, which hashes both, so a mask mismatch is a digest mismatch and is never served. loadFromDir has no
-  // caps of its own to compare against; the fields are required so an entry that never recorded them is a miss.
   if (!denormMaskPresent || !signedZeroMaskPresent) {
     DSP_DIAG(JIT, "VulkanSpirvDiskCache: entry %s records no float-controls masks; miss", key.c_str());
     return false;
   }
+  const std::string contentDigest = resolveDigest();
   if (contentDigest.empty() || metaContentDigest != contentDigest) {
     DSP_DIAG(JIT,
              "VulkanSpirvDiskCache: key collision on entry %s for op '%s': the entry holds content %s, "
@@ -736,6 +730,20 @@ bool VulkanSpirvDiskCache::loadFromDir(const std::string& dir,
   // The store's gate proved the field present and current.
   if (emissionOracles != nullptr) *emissionOracles = fields["emissionOracles"];
   return true;
+}
+
+}  // namespace
+
+bool VulkanSpirvDiskCache::loadFromDir(const std::string& dir,
+                                       const std::string& key,
+                                       const std::string& contentDigest,
+                                       const std::string& opName,
+                                       std::vector<uint32_t>& bytecode,
+                                       std::vector<uint32_t>& descriptorBindings,
+                                       std::string* emissionOracles) {
+  return loadFromDirImpl(
+      layout(), dir, key, [&contentDigest]() -> const std::string& { return contentDigest; }, opName, bytecode,
+      descriptorBindings, emissionOracles);
 }
 
 KernelArtifactLayout VulkanSpirvDiskCache::layout() {
@@ -825,8 +833,10 @@ bool VulkanSpirvDiskCache::loadCompatibleFromDirectory(
       std::vector<uint32_t> candidateBytecode;
       std::vector<uint32_t> candidateBindings;
       std::string candidateOracles;
-      if (!loadFromDir(directory, key, computeContentDigest(mlirModuleStr, pushConstantBytes, candidate), opName,
-                       candidateBytecode, candidateBindings, &candidateOracles)) {
+      if (!loadFromDirImpl(
+              layout(), directory, key,
+              [&]() { return computeContentDigest(mlirModuleStr, pushConstantBytes, candidate); }, opName,
+              candidateBytecode, candidateBindings, &candidateOracles)) {
         continue;
       }
       bytecode = std::move(candidateBytecode);

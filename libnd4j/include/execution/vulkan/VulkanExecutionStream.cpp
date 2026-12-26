@@ -2291,6 +2291,7 @@ uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer) {
 
 uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer, std::function<void()> onSuccess) {
   if (!isActive() || commandBuffer == VK_NULL_HANDLE) return 0;
+  vulkanFlushTransferBatchesForDevice(deviceId_);
   vulkanEagerFlushBatchesForDevice(deviceId_);
   vulkanFlushTransferBatchesForDevice(deviceId_);
   std::lock_guard<std::mutex> guard(mutex_);
@@ -2304,6 +2305,7 @@ uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer, st
 
 uint64_t VulkanExecutionStream::enqueueHostCallback(std::function<void()> callback) {
   if (!isActive() || !callback) return 0;
+  vulkanFlushTransferBatchesForDevice(deviceId_);
   vulkanEagerFlushBatchesForStream(this);
   vulkanFlushTransferBatchesForDevice(deviceId_);
   std::lock_guard<std::mutex> guard(mutex_);
@@ -2483,6 +2485,7 @@ bool VulkanExecutionStream::isComplete(uint64_t sequence) {
 }
 
 bool VulkanExecutionStream::synchronize() {
+  vulkanFlushTransferBatchesForDevice(deviceId_);
   vulkanEagerFlushBatchesForDevice(deviceId_);
   vulkanFlushTransferBatchesForDevice(deviceId_);
   std::lock_guard<std::mutex> guard(mutex_);
