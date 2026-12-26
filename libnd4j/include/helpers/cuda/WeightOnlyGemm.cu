@@ -343,8 +343,9 @@ struct ModelOptNvfp4Weights {
   SD_DEVICE Packed fetch(LongType column, LongType chunkK, int member) const {
     const LongType k = chunkK + laneOffset(member, 0);
     Packed raw;
-    raw.packed = *reinterpret_cast<const uint4*>(packedRow(column, k));
-    raw.scales = *reinterpret_cast<const LaneScales*>(scaleRow(column, k));
+    raw.packed = __ldcs(reinterpret_cast<const uint4*>(packedRow(column, k)));
+    const uint16_t rawScales = __ldcs(reinterpret_cast<const uint16_t*>(scaleRow(column, k)));
+    memcpy(&raw.scales, &rawScales, sizeof(uint16_t));
     return raw;
   }
 
@@ -387,7 +388,11 @@ struct ModelOptNvfp4Weights {
     using Word = uint32_t;
     constexpr int kCodesPerWord = Format::Weight::codesPer<Word>();
     static_assert(kCodesPerWord % 4 == 0 && Format::kBlockLength % 4 == 0, "a step's codes share a word and a block");
-    const Word word = reinterpret_cast<const Word*>(&lane.packed)[4 * step / kCodesPerWord];
+    const int wordIdx = (4 * step) / kCodesPerWord;
+    const Word word = (wordIdx == 0) ? lane.packed.x
+                    : (wordIdx == 1) ? lane.packed.y
+                    : (wordIdx == 2) ? lane.packed.z
+                                     : lane.packed.w;
     const Scale blockScale = lane.blockScale[4 * step / Format::kBlockLength];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const float effScale = ops::helpers::reproducible::multiply<float>(blockScale, global);
@@ -638,16 +643,44 @@ struct ModelOptFp8Weights {
     return ops::helpers::reproducible::multiply<AccT>(sum, static_cast<AccT>(constants.outputScale));
   }
 
+  // Convert 4 packed E4M3 codes (in one u32 register) to 4 FP16 operands (in one uint2 register)
+  // without taking addresses of register structs (avoids local-memory stack spills).
+  SD_DEVICE SD_INLINE static uint2 e4m3x4ToHalf2Pair(uint32_t packed4) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint32_t h0, h1;
+    const uint16_t lo16 = static_cast<uint16_t>(packed4 & 0xFFFFu);
+    const uint16_t hi16 = static_cast<uint16_t>(packed4 >> 16);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h0) : "h"(lo16));
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h1) : "h"(hi16));
+    return make_uint2(h0, h1);
+#else
+    Storage codes[4];
+    memcpy(codes, &packed4, sizeof(uint32_t));
+    Operand operands[4];
+    CUTLASS_PRAGMA_UNROLL
+    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Storage, Operand, 2>(codes + e, operands + e);
+    uint2 out;
+    memcpy(&out, operands, sizeof(uint2));
+    return out;
+#endif
+  }
+
+  SD_DEVICE SD_INLINE static uint32_t extractStepWord(const LaneWeights& lane, int step) {
+    const uint4& q = (step < 4) ? lane.words[0] : lane.words[1];
+    const int sub = step & 3;
+    return (sub == 0) ? q.x : (sub == 1) ? q.y : (sub == 2) ? q.z : q.w;
+  }
+
   // A run past K holds zero codes (E4M3 +0). Runs start at multiples of
   // kRunDepth and K is a multiple of kLaneDepth (admission): 16-byte aligned
-  // loads from a 16-byte-aligned base.
+  // streaming loads from a 16-byte-aligned base (avoids L2 thrashing of hot activations).
   SD_DEVICE Packed fetch(LongType column, LongType chunkK, int member) const {
     const Storage* row = codes + column * depth;
     Packed raw;
     CUTLASS_PRAGMA_UNROLL
     for (int word = 0; word < kLaneWords; ++word) {
       const LongType k = chunkK + laneOffset(member, word * kStepsPerRun);
-      raw.words[word] = k < depth ? *reinterpret_cast<const uint4*>(row + k) : make_uint4(0, 0, 0, 0);
+      raw.words[word] = k < depth ? __ldcs(reinterpret_cast<const uint4*>(row + k)) : make_uint4(0, 0, 0, 0);
     }
     return raw;
   }
@@ -659,11 +692,8 @@ struct ModelOptFp8Weights {
   template <typename X>
   SD_DEVICE void dequantize(const LaneWeights& lane, int step, Constants, Element<X> (&weights)[4]) const {
     static_assert(sizeof(Operand) == sizeof(Element<X>), "an element holds its operand's bits");
-    const Storage* codes = reinterpret_cast<const Storage*>(lane.words) + 4 * step;
-    Operand operands[4];
-    CUTLASS_PRAGMA_UNROLL
-    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Storage, Operand, 2>(codes + e, operands + e);
-    memcpy(weights, operands, sizeof(operands));
+    const uint2 h = e4m3x4ToHalf2Pair(extractStepWord(lane, step));
+    memcpy(weights, &h, sizeof(uint2));
   }
 
   // The scales are scalars the lanes read themselves: any operands stage.
@@ -772,22 +802,14 @@ struct ModelOptFp8PrequantWeights : ModelOptFp8Weights {
     static_assert(std::is_same<X, Activation>::value, "pre-quantized FP8 GEMM expects E4M3 activations");
     static_assert(sizeof(Quad<Operand>) == sizeof(uint2), "4 operands fill the A fragment's two words");
     const uint32_t packed = *reinterpret_cast<const uint32_t*>(row);
-    Activation codes[4];
-    memcpy(codes, &packed, sizeof(uint32_t));
-    Quad<Operand> operands;
-    CUTLASS_PRAGMA_UNROLL
-    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Activation, Operand, 2>(codes + e, operands.values + e);
-    return *reinterpret_cast<const uint2*>(&operands);
+    return Base::e4m3x4ToHalf2Pair(packed);
   }
 
   template <typename X>
   SD_DEVICE void dequantize(const LaneWeights& lane, int step, Constants, Element<X> (&weights)[4]) const {
     static_assert(sizeof(Operand) == sizeof(Element<X>), "an element holds its operand's bits");
-    const Storage* codePtr = reinterpret_cast<const Storage*>(lane.words) + 4 * step;
-    Operand operands[4];
-    CUTLASS_PRAGMA_UNROLL
-    for (int e = 0; e < 4; e += 2) math::sd_convert_n<Storage, Operand, 2>(codePtr + e, operands + e);
-    memcpy(weights, operands, sizeof(operands));
+    const uint2 h = Base::e4m3x4ToHalf2Pair(Base::extractStepWord(lane, step));
+    memcpy(weights, &h, sizeof(uint2));
   }
 
   template <typename AccT>
@@ -984,6 +1006,45 @@ SD_DEVICE static ChunkStorage<Weights> fetchChunk(const Weights& weights, LongTy
   return storage;
 }
 
+template <typename X, typename Weights>
+SD_DEVICE SD_INLINE static void multiplyChunkStep(
+    int step, const X* __restrict__ x, const Weights& weights, const typename Weights::Constants constants,
+    const typename Weights::LaneWeights (&current)[kColumnTilesPerWarp], const bool (&active)[kColumnTilesPerWarp],
+    LongType rowLow, LongType rowHigh, LongType rows, LongType depth, LongType chunkK, int member,
+    typename WeightOnlyMma<X, Weights>::FragmentC (&accumulators)[kColumnTilesPerWarp]) {
+  using Mma = WeightOnlyMma<X, Weights>;
+  using Element = typename Weights::template Element<X>;
+  const int offset = Weights::laneOffset(member, step);
+  // The step's run lies inside K or past it as a whole: one test per run,
+  // shared by its steps.
+  const bool stepActive = chunkK + Weights::laneOffset(member, step - step % Weights::kStepsPerRun) < depth;
+  // A fragment words: 0 = row g, 1 = row g+8 (K positions 2m, 2m+1);
+  // 2 = row g, 3 = row g+8 (K positions 2m+8, 2m+9).
+  typename Mma::FragmentA a;
+  auto* aWords = reinterpret_cast<uint32_t*>(&a);
+  uint2 low = make_uint2(0, 0);
+  uint2 high = make_uint2(0, 0);
+  if (stepActive && rowLow < rows)
+    low = weights.template activations<X>(x + rowLow * depth + chunkK + offset, constants);
+  if (stepActive && rowHigh < rows)
+    high = weights.template activations<X>(x + rowHigh * depth + chunkK + offset, constants);
+  aWords[0] = low.x;
+  aWords[1] = high.x;
+  aWords[2] = low.y;
+  aWords[3] = high.y;
+
+  CUTLASS_PRAGMA_UNROLL
+  for (int c = 0; c < kColumnTilesPerWarp; ++c) {
+    // B fragment: elements 0,1 at K positions 2m, 2m+1; 2,3 at 2m+8, 2m+9.
+    Element dequantized[4] = {};
+    if (active[c] && stepActive) weights.template dequantize<X>(current[c], step, constants, dequantized);
+    typename Mma::FragmentB b;
+    CUTLASS_PRAGMA_UNROLL
+    for (int e = 0; e < 4; ++e) b[e] = dequantized[e];
+    Mma()(accumulators[c], a, b, accumulators[c]);
+  }
+}
+
 // One chunk of one row tile: the lane's kLaneDepth K elements of rows g and
 // g + 8 against its dequantized weights of each column tile, one MMA per step.
 template <typename X, typename Weights>
@@ -992,40 +1053,35 @@ SD_DEVICE SD_INLINE static void multiplyChunk(
     const typename Weights::LaneWeights (&current)[kColumnTilesPerWarp], const bool (&active)[kColumnTilesPerWarp],
     LongType rowLow, LongType rowHigh, LongType rows, LongType depth, LongType chunkK, int member,
     typename WeightOnlyMma<X, Weights>::FragmentC (&accumulators)[kColumnTilesPerWarp]) {
-  using Mma = WeightOnlyMma<X, Weights>;
-  using Element = typename Weights::template Element<X>;
-  CUTLASS_PRAGMA_UNROLL
-  for (int step = 0; step < kStepsPerChunk; ++step) {
-    const int offset = Weights::laneOffset(member, step);
-    // The step's run lies inside K or past it as a whole: one test per run,
-    // shared by its steps.
-    const bool stepActive = chunkK + Weights::laneOffset(member, step - step % Weights::kStepsPerRun) < depth;
-    // A fragment words: 0 = row g, 1 = row g+8 (K positions 2m, 2m+1);
-    // 2 = row g, 3 = row g+8 (K positions 2m+8, 2m+9).
-    typename Mma::FragmentA a;
-    auto* aWords = reinterpret_cast<uint32_t*>(&a);
-    uint2 low = make_uint2(0, 0);
-    uint2 high = make_uint2(0, 0);
-    if (stepActive && rowLow < rows)
-      low = weights.template activations<X>(x + rowLow * depth + chunkK + offset, constants);
-    if (stepActive && rowHigh < rows)
-      high = weights.template activations<X>(x + rowHigh * depth + chunkK + offset, constants);
-    aWords[0] = low.x;
-    aWords[1] = high.x;
-    aWords[2] = low.y;
-    aWords[3] = high.y;
-
+  if constexpr (std::is_base_of<ModelOptFp8Weights, Weights>::value) {
+    // FP8 weights hold 2x uint4 (8 regs) per chunk + 8 regs for pipelined `next`; avoid full 8x
+    // step unroll so activations/dequantize stay inside the 64-reg budget (cuts STACK 72->32B).
+#pragma unroll 1
+    for (int step = 0; step < kStepsPerChunk; ++step) {
+      multiplyChunkStep(step, x, weights, constants, current, active, rowLow, rowHigh, rows, depth, chunkK, member,
+                        accumulators);
+    }
+  } else {
     CUTLASS_PRAGMA_UNROLL
-    for (int c = 0; c < kColumnTilesPerWarp; ++c) {
-      // B fragment: elements 0,1 at K positions 2m, 2m+1; 2,3 at 2m+8, 2m+9.
-      Element dequantized[4] = {};
-      if (active[c] && stepActive) weights.template dequantize<X>(current[c], step, constants, dequantized);
-      typename Mma::FragmentB b;
-      CUTLASS_PRAGMA_UNROLL
-      for (int e = 0; e < 4; ++e) b[e] = dequantized[e];
-      Mma()(accumulators[c], a, b, accumulators[c]);
+    for (int step = 0; step < kStepsPerChunk; ++step) {
+      multiplyChunkStep(step, x, weights, constants, current, active, rowLow, rowHigh, rows, depth, chunkK, member,
+                        accumulators);
     }
   }
+}
+
+// Single-instruction hardware BF16 conversion on sm_80+ (bit-identical IEEE RN + canonical qNaN
+// 0x7FC0 to bfloat16::operator=(float), avoiding software bit-manipulation & local stack spills).
+template <typename Z, typename AccT>
+SD_DEVICE SD_INLINE Z convertWeightOnlyOutput(AccT value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same<Z, bfloat16>::value && std::is_same<AccT, float>::value) {
+    uint16_t bits;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(value));
+    return bfloat16::fromBits(bits);
+  }
+#endif
+  return static_cast<Z>(value);
 }
 
 // Fixed-order split-K reduction of one row tile: warp w sums column tiles w,
@@ -1062,7 +1118,7 @@ SD_DEVICE SD_INLINE static void reduceRowTile(
         if (splitBlocks > 1)
           scratch[static_cast<LongType>(splitIndex) * rows * columns + zOffset] = total;
         else
-          z[zOffset] = static_cast<Z>(weights.finish(total, constants, column));
+          z[zOffset] = convertWeightOnlyOutput<Z>(weights.finish(total, constants, column));
       }
     }
   }
@@ -1107,7 +1163,7 @@ SD_DEVICE SD_INLINE static void combineSplits(bool& lastArrival, unsigned int* _
       AccT total = __ldcg(scratch + zOffset);
       for (int split = 1; split < splitBlocks; ++split)
         total += __ldcg(scratch + static_cast<LongType>(split) * rows * columns + zOffset);
-      z[zOffset] = static_cast<Z>(weights.finish(total, constants, column));
+      z[zOffset] = convertWeightOnlyOutput<Z>(weights.finish(total, constants, column));
     }
   }
   __syncthreads();  // lastArrival is rewritten by the next unit

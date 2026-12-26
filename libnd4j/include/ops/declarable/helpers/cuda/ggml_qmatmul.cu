@@ -3427,8 +3427,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
             // converting & emitting STG.64 for the current block (hides LPDDR5X read latency).
             LongType curBlkIdx = (rowBase + warp) * numBlocks + static_cast<LongType>(b);
             const uint8_t* curBlk = wBytes + curBlkIdx * 144;
-            uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(curBlk));
-            uint32_t curQ4 = __ldg(reinterpret_cast<const uint32_t*>(curBlk + qsOff));
+            uint4 curHdr = __ldcs(reinterpret_cast<const uint4*>(curBlk));
+            uint32_t curQ4 = __ldcs(reinterpret_cast<const uint32_t*>(curBlk + qsOff));
             const LongType stride8 = numBlocks << 3;
             const LongType stride8Bytes = stride8 * 144;
 #pragma unroll 1
@@ -3438,8 +3438,8 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
                 uint32_t nextQ4;
                 if (step + 1 < 16) {
                     const uint8_t* nextBlk = curBlk + stride8Bytes;
-                    nextHdr = __ldg(reinterpret_cast<const uint4*>(nextBlk));
-                    nextQ4 = __ldg(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
+                    nextHdr = __ldcs(reinterpret_cast<const uint4*>(nextBlk));
+                    nextQ4 = __ldcs(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
                 }
                 float ds0, dm0, ds1, dm1;
                 qmmDecodeQ4KHeaderUint4<float>(curHdr, pairIdx, s0, ds0, dm0, ds1, dm1);
@@ -3473,7 +3473,9 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
             reinterpret_cast<uint4*>(wScaleSwizzledOut + (tileIdx0 << 9))[tid] =
                 reinterpret_cast<const uint4*>(sScale)[tid];
         }
-        __syncthreads();
+        if (tile + static_cast<uint32_t>(gridDim.x) < totalTiles) {
+            __syncthreads();
+        }
     }
 }
 
@@ -3582,7 +3584,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
             const int byteShift = static_cast<int>(addr & 15u);
             const uint4* base16 = reinterpret_cast<const uint4*>(addr & ~static_cast<uintptr_t>(15u));
             if (lane < 14) {
-                reinterpret_cast<uint4*>(sWarpBuf[warp])[lane] = __ldg(base16 + lane);
+                reinterpret_cast<uint4*>(sWarpBuf[warp])[lane] = __ldcs(base16 + lane);
             }
             __syncwarp();
             const uint8_t* sBlk = reinterpret_cast<const uint8_t*>(sWarpBuf[warp]) + byteShift;
@@ -3618,7 +3620,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
             if (curFast && lane < 14) {
                 const uint4* base16 = reinterpret_cast<const uint4*>(
                     reinterpret_cast<uintptr_t>(curBlk) & ~static_cast<uintptr_t>(15u));
-                curVec = __ldg(base16 + lane);
+                curVec = __ldcs(base16 + lane);
             }
 #pragma unroll 1
             for (int step = 0; step < 16; ++step) {
@@ -3650,7 +3652,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
                 if (nextFast && lane < 14) {
                     const uint4* nextBase16 = reinterpret_cast<const uint4*>(
                         reinterpret_cast<uintptr_t>(nextBlk) & ~static_cast<uintptr_t>(15u));
-                    nextVec = __ldg(nextBase16 + lane);
+                    nextVec = __ldcs(nextBase16 + lane);
                 }
                 emitQ6BlockAligned(curBlkIdx, r, raw, ql0, ql1, qh);
                 curBlkIdx = nextBlkIdx;
@@ -3749,7 +3751,9 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
             reinterpret_cast<uint4*>(wScaleSwizzledOut + (tileIdx0 << 9))[tid] =
                 reinterpret_cast<const uint4*>(sScale)[tid];
         }
-        __syncthreads();
+        if (tile + static_cast<uint32_t>(gridDim.x) < totalTiles) {
+            __syncthreads();
+        }
     }
 }
 
