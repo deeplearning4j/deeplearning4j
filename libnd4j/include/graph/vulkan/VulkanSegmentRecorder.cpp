@@ -6778,7 +6778,8 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     int64_t tiledGemmBlockSize = 0;
     const bool hasCoalescedMatmul = planVulkanCoalescedMatmul(dispatch, stages, s, device, coalescedPlan);
     if (hasCoalescedMatmul && coalescedPlan.kContiguous && coalescedPlan.kLanes > 1 &&
-        coalescedPlan.rowsPerSg == 1 && coalescedPlan.aStrideK == 1 && coalescedPlan.bStrideK == 1 &&
+        (coalescedPlan.rowsPerSg == 1 || coalescedPlan.rowsPerSg == 2 || coalescedPlan.rowsPerSg == 4) &&
+        coalescedPlan.aStrideK == 1 && coalescedPlan.bStrideK == 1 &&
         (dispatch.matmulAddressing.k % (4 * coalescedPlan.kLanes)) == 0 &&
         (coalescedPlan.bStrideN % 4) == 0 && (coalescedPlan.aStrideM % 4) == 0 &&
         dispatch.matmulAddressing.leftInput >= 0 && !dispatch.matmulAddressing.rightInputs.empty() &&
@@ -6795,35 +6796,52 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           }
           return idx < argumentOffsetSources.size() ? argumentOffsetSources[idx].currentElementOffset : -1;
         };
-        auto tryRetypeMatmulVec4 = [&](size_t idx, DataType dt) {
-          const char* vecElemStr = nullptr;
-          VkDeviceSize vecBytes = 0;
-          if (dt == DataType::HALF && device.fp16 && device.storage16) {
-            vecElemStr = "vector<4xf16>";
-            vecBytes = 8;
-          } else if (dt == DataType::FLOAT32) {
-            vecElemStr = "vector<4xf32>";
-            vecBytes = 16;
-          } else {
-            return;
-          }
+        const DataType aDt = dispatch.slot.inputs[aIdx].type;
+        const DataType bDt = dispatch.slot.inputs[bIdx].type;
+        auto canRetype = [&](size_t idx, int64_t alignElems, VkDeviceSize vecBytes) -> bool {
           OperandBinding* op = operands[idx];
           const LongType off = curOff(idx);
-          if (op == nullptr || op->bytes < vecBytes || (op->bytes % vecBytes) != 0 ||
-              (op->exactLenBytes % vecBytes) != 0 || off < 0 || (off % 4) != 0) {
-            return;
-          }
+          return op != nullptr && op->bytes >= vecBytes && (op->bytes % vecBytes) == 0 &&
+                 (op->exactLenBytes % vecBytes) == 0 && off >= 0 && (off % alignElems) == 0;
+        };
+        auto applyRetype = [&](size_t idx, uint8_t alignElems, VkDeviceSize vecBytes, const char* vecElemStr) {
+          OperandBinding* op = operands[idx];
           types[idx] = mlirContiguousMemrefBody({static_cast<LongType>(op->bytes / vecBytes)}, vecElemStr);
           if (useCanonicalCarrier && idx < carrierTypes.size()) {
             carrierTypes[idx] = mlirContiguousMemrefBody({1}, vecElemStr);
           }
           if (activeOffsetTable != nullptr && idx < activeOffsetTable->sources.size()) {
             activeOffsetTable->sources[idx].requiredOffsetAlign =
-                std::max<uint8_t>(activeOffsetTable->sources[idx].requiredOffsetAlign, 4u);
+                std::max<uint8_t>(activeOffsetTable->sources[idx].requiredOffsetAlign, alignElems);
           }
         };
-        tryRetypeMatmulVec4(aIdx, dispatch.slot.inputs[aIdx].type);
-        tryRetypeMatmulVec4(bIdx, dispatch.slot.inputs[bIdx].type);
+        const bool tryI32x4 =
+            aDt == DataType::HALF && bDt == DataType::HALF && device.fp16 && device.storage16 &&
+            (dispatch.matmulAddressing.k % (8 * coalescedPlan.kLanes)) == 0 &&
+            (coalescedPlan.bStrideN % 8) == 0 && (coalescedPlan.aStrideM % 8) == 0 &&
+            canRetype(aIdx, 8, 16) && canRetype(bIdx, 8, 16);
+        if (tryI32x4) {
+          applyRetype(aIdx, 8u, 16, "vector<4xi32>");
+          applyRetype(bIdx, 8u, 16, "vector<4xi32>");
+        } else if (coalescedPlan.rowsPerSg == 1) {
+          auto tryRetypeMatmulVec4 = [&](size_t idx, DataType dt) {
+            const char* vecElemStr = nullptr;
+            VkDeviceSize vecBytes = 0;
+            if (dt == DataType::HALF && device.fp16 && device.storage16) {
+              vecElemStr = "vector<4xf16>";
+              vecBytes = 8;
+            } else if (dt == DataType::FLOAT32) {
+              vecElemStr = "vector<4xf32>";
+              vecBytes = 16;
+            } else {
+              return;
+            }
+            if (!canRetype(idx, 4, vecBytes)) return;
+            applyRetype(idx, 4u, vecBytes, vecElemStr);
+          };
+          tryRetypeMatmulVec4(aIdx, aDt);
+          tryRetypeMatmulVec4(bIdx, bDt);
+        }
       }
     }
 

@@ -5115,6 +5115,10 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // ── Additional platform dispatch (extracted from NativeDynamicShapePlan.cpp) ──
 #if defined(SD_VULKAN)
   void* platformGetExecutionStream() const;
+  uint64_t vulkanPreReplayPureShapeConeHash(const GraphSegment& seg,
+                                            NDArray** externalArrays, int numExt);
+  void vulkanPostReplayPureShapeConeUpdate(const GraphSegment& seg,
+                                           uint64_t pureShapePreReplayConeHash);
 #endif
   void* platformBeginExecution(void* stream, bool frozen, int execCount);
   void platformEndExecution(void* executionState, void* stream, bool frozen, int execCount);

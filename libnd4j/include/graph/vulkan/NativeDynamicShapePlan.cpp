@@ -812,10 +812,13 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           req.liveOutputSlots = outputSlots_;
           req.numLiveOutputSlots = totalOutputSlots_;
         }
+        const uint64_t pureShapePreReplayConeHash =
+            vulkanPreReplayPureShapeConeHash(segment, externalInputs, numExternalInputs);
         status = segment.resolvedGraphBackend->executeSegment(
             req, segment, slots_, externalInputs, numExternalInputs,
             outputSlots_, totalOutputSlots_, stream);
         if (status == Status::OK) {
+          vulkanPostReplayPureShapeConeUpdate(segment, pureShapePreReplayConeHash);
           recordBackendExecution(segment);
           segment.exec.executionCount++;
           totalGraphReplays_++;
