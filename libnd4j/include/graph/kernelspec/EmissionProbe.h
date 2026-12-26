@@ -388,9 +388,12 @@ inline ProbeCacheState& probeCacheState() {
 // kMaxProbeCacheEntries). Defined in EmittedPrimitives.cpp so this header pulls no Environment.h.
 size_t probeCacheCapacity();
 // Persistent cross-process cache for verified ADMIT probe verdicts stored under
-// key.runtimeArtifactDirectory, versioned by LIBND4J_BUILD_STAMP (EmittedPrimitives.cpp).
-// Active only when runtimeArtifactDirectory is non-empty, artifactOutputDirectory is empty,
+// either the lane's configured writable cache directory (configureProbeDiskCache) or
+// key.runtimeArtifactDirectory, versioned by the runtime build stamp (EmittedPrimitives.cpp).
+// Active only when a cache directory is available, artifactOutputDirectory is empty,
 // probeCacheCapacity() > 0, and neither census nor emission oracle tape is active.
+void configureProbeDiskCache(const std::string& lane, const std::string& directory,
+                             const std::string& buildStamp);
 bool lookupDiskProbeAdmit(const ProbeKey& key);
 void storeDiskProbeAdmit(const ProbeKey& key);
 

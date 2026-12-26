@@ -59,9 +59,14 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
 namespace sd {
 namespace kernelspec {
+
+// Defined in graph/dispatch/impl/RuntimeOracles.cpp; forward-declared here to keep
+// kernelspec/ independent of graph/dispatch/ (CheckLoweringAbiClosure).
+SD_LIB_EXPORT uint64_t emissionOracleStamp();
 
 LongType SlotOperand::elements() const {
   LongType n = 1;
@@ -4057,6 +4062,205 @@ std::vector<std::string> routeVerdictTextFallbacks() {
   return out;
 }
 
+namespace {
+
+constexpr size_t kMaxRegisteredLaneAdmitCacheEntries = 4096;
+
+struct RegisteredLaneAdmitCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  std::unordered_map<std::string, RouteVerdict> entries;
+};
+
+RegisteredLaneAdmitCache& registeredLaneAdmitCache() {
+  static auto* cache = new RegisteredLaneAdmitCache();
+  return *cache;
+}
+
+bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDispatch& d, std::string& keyOut) {
+  const SlotDescriptor& sl = d.slot;
+  if (sl.opName == "fused_elementwise_chain" || d.compaction.kind != KernelSpec::CompactionKind::NONE) {
+    return false;
+  }
+  keyOut.clear();
+  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  };
+  auto appendStr = [&](const std::string& str) {
+    const size_t n = str.size();
+    appendPod(n);
+    if (n > 0) keyOut.append(str.data(), n);
+  };
+  LongType seenIds[16];
+  int numSeen = 0;
+  auto internId = [&](LongType id) -> int {
+    for (int i = 0; i < numSeen; ++i)
+      if (seenIds[i] == id) return i;
+    if (numSeen >= 16) return -1;
+    seenIds[numSeen] = id;
+    return numSeen++;
+  };
+  auto appendOperand = [&](const SlotOperand& op) -> bool {
+    const int cid = internId(op.id);
+    if (cid < 0) return false;
+    appendPod(cid);
+    appendPod(op.role);
+    appendPod(op.inputRole);
+    appendPod(op.type);
+    appendPod(op.liveType);
+    appendPod(op.order);
+    appendPod(op.quantFormat);
+    appendPod(op.flaggedEmpty);
+    const size_t nShape = op.shape.size();
+    appendPod(nShape);
+    if (nShape > 0) appendBytes(op.shape.data(), nShape * sizeof(LongType));
+    const size_t nStrides = op.strides.size();
+    appendPod(nStrides);
+    if (nStrides > 0) appendBytes(op.strides.data(), nStrides * sizeof(LongType));
+    appendPod(op.valuesKnown);
+    appendPod(op.valuesKeyed);
+    appendPod(op.valuesPending);
+    const size_t nVals = op.values.size();
+    appendPod(nVals);
+    for (double v : op.values) appendDouble(v);
+    appendPod(op.keyedRangeKnown);
+    if (op.keyedRangeKnown) {
+      appendDouble(op.keyedMin);
+      appendDouble(op.keyedMax);
+    }
+    return true;
+  };
+  appendPod(entry.accessor);
+  const DeviceProfile* active = activeAdmissionDevice();
+  appendStr((active != nullptr ? *active : sl.device).profileKey());
+  appendPod(d.row);
+  appendPod(d.programSpec);
+  appendPod(d.kind);
+  appendPod(d.compute);
+  appendPod(d.storage);
+  appendPod(d.randomDrawCount);
+  const size_t nRs = d.runtimeState.size();
+  appendPod(nRs);
+  for (const SlotOperand& st : d.runtimeState) {
+    appendPod(st.role);
+    appendPod(st.type);
+    const size_t nStShape = st.shape.size();
+    appendPod(nStShape);
+    if (nStShape > 0) appendBytes(st.shape.data(), nStShape * sizeof(LongType));
+    const size_t nStStrides = st.strides.size();
+    appendPod(nStStrides);
+    if (nStStrides > 0) appendBytes(st.strides.data(), nStStrides * sizeof(LongType));
+  }
+  const size_t nRsc = d.runtimeStateContents.size();
+  appendPod(nRsc);
+  for (const auto& rsc : d.runtimeStateContents) {
+    const int32_t tag = static_cast<int32_t>(rsc);
+    appendPod(tag);
+  }
+  appendPod(d.mapReadsShapeTableExtents);
+  const size_t nStIArgs = d.shapeTableIArgs.size();
+  appendPod(nStIArgs);
+  if (nStIArgs > 0) appendBytes(d.shapeTableIArgs.data(), nStIArgs * sizeof(int));
+  const size_t nIntSrc = d.integralScalarSources.size();
+  appendPod(nIntSrc);
+  for (const auto& src : d.integralScalarSources) {
+    appendPod(src.op);
+    appendPod(src.ordinal);
+    appendPod(src.selector);
+    appendPod(src.hasDefault);
+    appendPod(src.defaultValue);
+    appendPod(src.valueOnly);
+    appendPod(src.part);
+  }
+  appendPod(sl.opHash);
+  appendPod(sl.legacyFamily);
+  appendPod(sl.legacyOpNum);
+  appendPod(sl.opTraits);
+  appendStr(sl.opName);
+  appendPod(sl.flags.isCustomOp);
+  appendPod(sl.flags.inPlaceFused);
+  appendPod(sl.flags.inPlaceFusedInputIdx);
+  appendPod(sl.flags.ltEpilogueType);
+  appendPod(sl.flags.ltEpilogueMember);
+  appendPod(sl.flags.priorOutputInputs);
+  appendPod(sl.flags.structuralIArgCount);
+  const size_t nOpt = sl.optionalOutputs.size();
+  appendPod(nOpt);
+  if (nOpt > 0) appendBytes(sl.optionalOutputs.data(), nOpt);
+  const size_t nSame = sl.sameInputViews.size();
+  appendPod(nSame);
+  for (const auto& p : sl.sameInputViews) {
+    appendPod(p.first);
+    appendPod(p.second);
+  }
+  const size_t nI = sl.iArgs.size();
+  appendPod(nI);
+  if (nI > 0) appendBytes(sl.iArgs.data(), nI * sizeof(LongType));
+  const size_t nT = sl.tArgs.size();
+  appendPod(nT);
+  for (double tv : sl.tArgs) appendDouble(tv);
+  const size_t nB = sl.bArgs.size();
+  appendPod(nB);
+  if (nB > 0) appendBytes(sl.bArgs.data(), nB);
+  const size_t nD = sl.dArgs.size();
+  appendPod(nD);
+  if (nD > 0) appendBytes(sl.dArgs.data(), nD * sizeof(DataType));
+  const size_t nS = sl.sArgs.size();
+  appendPod(nS);
+  for (const std::string& sv : sl.sArgs) appendStr(sv);
+  const size_t nIn = sl.inputs.size();
+  appendPod(nIn);
+  for (const SlotOperand& inOp : sl.inputs)
+    if (!appendOperand(inOp)) return false;
+  appendStr(sl.rejection);
+  appendPod(sl.compilation.runtimeCompilationAllowed);
+  appendStr(sl.compilation.runtimeArtifactDirectory);
+  appendStr(sl.compilation.artifactOutputDirectory);
+  const size_t nOut = sl.outputs.size();
+  appendPod(nOut);
+  for (const SlotOperand& outOp : sl.outputs)
+    if (!appendOperand(outOp)) return false;
+  return true;
+}
+
+RouteVerdict admitEntryCached(const RegisteredLaneTables& entry, const RowDispatch& dispatch) {
+  if (probeDepth() != 0 || kernelSpecCensusAbsorbsDefect() || boundEmissionOracleTape() != nullptr ||
+      !dispatch.slot.compilation.artifactOutputDirectory.empty()) {
+    return entry.admit(entry, dispatch);
+  }
+  thread_local std::string keyBuf;
+  if (!buildRegisteredLaneAdmitKey(entry, dispatch, keyBuf)) {
+    return entry.admit(entry, dispatch);
+  }
+  const uint64_t stamp = emissionOracleStamp();
+  auto& cache = registeredLaneAdmitCache();
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp != stamp) {
+      cache.entries.clear();
+      cache.oracleStamp = stamp;
+    } else {
+      auto it = cache.entries.find(keyBuf);
+      if (it != cache.entries.end()) return it->second;
+    }
+  }
+  RouteVerdict verdict = entry.admit(entry, dispatch);
+  if (verdict.cause() != RouteCause::EMISSION_DEFECT) {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp == stamp) {
+      if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries) cache.entries.clear();
+      cache.entries.emplace(keyBuf, verdict);
+    }
+  }
+  return verdict;
+}
+
+}  // namespace
+
 RouteVerdict admitOnRegisteredLane(const std::string& engine, const RowDispatch& dispatch) {
   if (!dispatch.hasProgram())
     return RouteVerdict::decline(RouteCause::NO_PROGRAM, dispatch.nativeReason.empty()
@@ -4064,7 +4268,7 @@ RouteVerdict admitOnRegisteredLane(const std::string& engine, const RowDispatch&
                                                              : dispatch.nativeReason);
   RegisteredLaneTables entry;
   if (!findLaneTables(engine, entry)) return "lane " + engine + " registered no KernelLane tables";
-  return entry.admit(entry, dispatch);
+  return admitEntryCached(entry, dispatch);
 }
 
 bool resolveMappedCallOnRegisteredLane(const std::string& engine, const RowDispatch& dispatch,
@@ -4103,7 +4307,7 @@ RouteVerdict admitMemberOnLane(const RegisteredLaneTables& entry, const RowDispa
     return RouteVerdict::decline(RouteCause::NO_PROGRAM, dispatch.nativeReason.empty()
                                                              ? std::string("the row has no primitive program")
                                                              : dispatch.nativeReason);
-  const RouteVerdict admission = entry.admit(entry, dispatch);
+  const RouteVerdict admission = admitEntryCached(entry, dispatch);
   const std::string supply = admission.empty() ? std::string() : entry.nativeSupply(entry.accessor, dispatch, admission);
   bool region = false;
   const RouteVerdict why = nativeRegionAdmission(dispatch, admission, supply,

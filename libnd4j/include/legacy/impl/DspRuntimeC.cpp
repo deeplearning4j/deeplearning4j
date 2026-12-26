@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <build_stamp.h>
 #include <dsp/runtime/dsp_runtime_c.h>
 #include <dsp/runtime/detail/DspRuntimeInternal.h>
 #include <dsp/NativeOpsDsp.h>
@@ -23,6 +24,8 @@
 #include <graph/DspDeviceDispatch.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/kernelspec/EmissionProbe.h>
+#include <graph/kernelspec/LaneEngineNames.h>
 
 #include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
@@ -1354,6 +1357,15 @@ static sdx_status_t createContextInternal(
       mutableOutputNames.empty()
           ? nullptr
           : reinterpret_cast<sd::Pointer>(mutableOutputNames.data());
+
+#if defined(HAVE_VULKAN) && HAVE_VULKAN
+  if (!model->device_compilation_cache_directory.empty()) {
+    sd::kernelspec::configureProbeDiskCache(
+        sd::kernelspec::kEngineVulkan,
+        model->device_compilation_cache_directory + "/vulkan/spirv_cache",
+        LIBND4J_BUILD_STAMP);
+  }
+#endif
 
   sd::Pointer planHandle = compileModelPlanWithRuntimeOptions(
       model->model_handle, outputNamesPtr, num_requested_outputs,

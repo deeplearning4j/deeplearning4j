@@ -36,12 +36,14 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
 #include <sys/stat.h>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace sd {
 namespace graph {
@@ -787,6 +789,26 @@ bool VulkanSpirvDiskCache::loadCompatibleFromDirectory(
   descriptorBindings.clear();
   if (matchedKey != nullptr) matchedKey->clear();
 
+  const KernelArtifactLayout entryLayout = layout();
+  std::unordered_set<std::string> presentKeys;
+  {
+    std::error_code dirEc;
+    std::filesystem::directory_iterator it(directory, dirEc);
+    if (dirEc) return false;
+    const std::string& prefix = entryLayout.filePrefix;
+    const std::string& ext = entryLayout.payloadExtension;
+    const size_t minLen = prefix.size() + ext.size() + 1u;
+    for (const auto& entry : it) {
+      const std::string name = entry.path().filename().string();
+      if (name.size() >= minLen &&
+          name.compare(0, prefix.size(), prefix) == 0 &&
+          name.compare(name.size() - ext.size(), ext.size(), ext) == 0) {
+        presentKeys.insert(name.substr(prefix.size(), name.size() - prefix.size() - ext.size()));
+      }
+    }
+  }
+  if (presentKeys.empty()) return false;
+
   const uint32_t runtimeApi = normalizeApiVersion(runtimeCaps.apiVersion);
   std::vector<uint32_t> apiCandidates{runtimeApi};
   if (runtimeApi > VULKAN_API_1_1) apiCandidates.push_back(VULKAN_API_1_1);
@@ -830,11 +852,14 @@ bool VulkanSpirvDiskCache::loadCompatibleFromDirectory(
       candidate.int16 = (mask & (1u << 5u)) != 0;
       const std::string key =
           computeKey(mlirModuleStr, pushConstantBytes, candidate);
+      if (presentKeys.find(key) == presentKeys.end()) {
+        continue;
+      }
       std::vector<uint32_t> candidateBytecode;
       std::vector<uint32_t> candidateBindings;
       std::string candidateOracles;
       if (!loadFromDirImpl(
-              layout(), directory, key,
+              entryLayout, directory, key,
               [&]() { return computeContentDigest(mlirModuleStr, pushConstantBytes, candidate); }, opName,
               candidateBytecode, candidateBindings, &candidateOracles)) {
         continue;

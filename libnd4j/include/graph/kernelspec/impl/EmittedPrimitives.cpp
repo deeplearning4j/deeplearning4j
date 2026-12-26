@@ -474,6 +474,8 @@ struct DirProbeDiskCache {
 
 struct ProbeDiskCacheRegistry {
   std::mutex mutex;
+  std::string configuredBuildStamp;
+  std::unordered_map<std::string, std::string> configuredDirByLane;
   std::unordered_map<std::string, DirProbeDiskCache> byDir;
 };
 
@@ -482,10 +484,24 @@ ProbeDiskCacheRegistry& probeDiskCacheRegistry() {
   return *reg;
 }
 
-bool probeDiskCacheEligible(const ProbeKey& key) {
-  return probeCacheCapacity() > 0 && !kernelSpecCensusAbsorbsDefect() &&
-         boundEmissionOracleTape() == nullptr && !key.runtimeArtifactDirectory.empty() &&
-         key.artifactOutputDirectory.empty();
+std::string effectiveProbeDiskBuildStampLocked(const ProbeDiskCacheRegistry& reg) {
+  if (!reg.configuredBuildStamp.empty()) return reg.configuredBuildStamp;
+  return probeDiskBuildStamp();
+}
+
+std::string resolveProbeDiskCacheDirLocked(const ProbeDiskCacheRegistry& reg, const ProbeKey& key) {
+  if (probeCacheCapacity() == 0 || kernelSpecCensusAbsorbsDefect() ||
+      boundEmissionOracleTape() != nullptr || !key.artifactOutputDirectory.empty()) {
+    return {};
+  }
+  auto it = reg.configuredDirByLane.find(key.lane);
+  if (it != reg.configuredDirByLane.end() && !it->second.empty()) {
+    return it->second;
+  }
+  if (!key.runtimeArtifactDirectory.empty()) {
+    return key.runtimeArtifactDirectory;
+  }
+  return {};
 }
 
 DirProbeDiskCache& ensureDirProbeCacheLoaded(ProbeDiskCacheRegistry& reg, const std::string& dir) {
@@ -509,7 +525,7 @@ DirProbeDiskCache& ensureDirProbeCacheLoaded(ProbeDiskCacheRegistry& reg, const 
   if (stampLen > 0 && !in.read(&fileStamp[0], static_cast<std::streamsize>(stampLen))) {
     return entry;
   }
-  if (fileStamp != probeDiskBuildStamp()) {
+  if (fileStamp != effectiveProbeDiskBuildStampLocked(reg)) {
     return entry;
   }
   entry.headerWritten = true;
@@ -523,31 +539,50 @@ DirProbeDiskCache& ensureDirProbeCacheLoaded(ProbeDiskCacheRegistry& reg, const 
 
 }  // namespace
 
-bool lookupDiskProbeAdmit(const ProbeKey& key) {
-  if (!probeDiskCacheEligible(key)) return false;
-  const ProbeDigest128 digest = digestProbeKey(key);
+void configureProbeDiskCache(const std::string& lane, const std::string& directory,
+                             const std::string& buildStamp) {
   auto& reg = probeDiskCacheRegistry();
   std::lock_guard<std::mutex> lock(reg.mutex);
-  DirProbeDiskCache& entry = ensureDirProbeCacheLoaded(reg, key.runtimeArtifactDirectory);
+  if (!buildStamp.empty() && reg.configuredBuildStamp != buildStamp) {
+    reg.configuredBuildStamp = buildStamp;
+    reg.byDir.clear();
+  }
+  if (!lane.empty()) {
+    if (directory.empty()) {
+      reg.configuredDirByLane.erase(lane);
+    } else {
+      reg.configuredDirByLane[lane] = directory;
+    }
+  }
+}
+
+bool lookupDiskProbeAdmit(const ProbeKey& key) {
+  auto& reg = probeDiskCacheRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  const std::string dir = resolveProbeDiskCacheDirLocked(reg, key);
+  if (dir.empty()) return false;
+  const ProbeDigest128 digest = digestProbeKey(key);
+  DirProbeDiskCache& entry = ensureDirProbeCacheLoaded(reg, dir);
   return entry.admitted.find(digest) != entry.admitted.end();
 }
 
 void storeDiskProbeAdmit(const ProbeKey& key) {
-  if (!probeDiskCacheEligible(key)) return;
-  const ProbeDigest128 digest = digestProbeKey(key);
   auto& reg = probeDiskCacheRegistry();
   std::lock_guard<std::mutex> lock(reg.mutex);
-  DirProbeDiskCache& entry = ensureDirProbeCacheLoaded(reg, key.runtimeArtifactDirectory);
+  const std::string dir = resolveProbeDiskCacheDirLocked(reg, key);
+  if (dir.empty()) return;
+  const ProbeDigest128 digest = digestProbeKey(key);
+  DirProbeDiskCache& entry = ensureDirProbeCacheLoaded(reg, dir);
   if (entry.admitted.size() >= kProbeDiskCacheMaxEntries) return;
   if (!entry.admitted.insert(digest).second) return;
   std::error_code ec;
-  std::filesystem::create_directories(std::filesystem::path(key.runtimeArtifactDirectory), ec);
+  std::filesystem::create_directories(std::filesystem::path(dir), ec);
   if (!entry.headerWritten) {
     std::ofstream out(entry.filePath, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) return;
     const uint32_t magic = kProbeDiskCacheMagic;
     const uint32_t ver = kProbeDiskCacheVersion;
-    const std::string stamp = probeDiskBuildStamp();
+    const std::string stamp = effectiveProbeDiskBuildStampLocked(reg);
     const uint32_t stampLen = static_cast<uint32_t>(stamp.size());
     out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
     out.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
