@@ -46,11 +46,6 @@ import org.nd4j.nativeblas.Nd4jBlas;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.bytedeco.cuda.cudart.*;
-import org.bytedeco.cuda.cublas.*;
-
-import static org.bytedeco.cuda.global.cublas.*;
-
 /**
  * @author Adam Gibson
  */
@@ -133,20 +128,15 @@ public class JcublasLevel1 extends BaseLevel1 {
         val yCPointer = new CublasPointer(Y, ctx);
 
         val handle = ctx.getCublasHandle();
-
-        val cctx = new cublasContext(handle);
         synchronized (handle) {
-            long result = cublasSetStream_v2(cctx, new CUstream_st(ctx.getCublasStream()));
-            if (result != 0)
-                throw new IllegalStateException("cublasSetStream failed");
-
             // Account for view offset: CublasPointer returns the base of the buffer.
             // Views (e.g. getRow()) have a non-zero offset into that buffer.
             FloatPointer xDevPtr = new FloatPointer(xCPointer.getDevicePointer()).position(X.offset());
             FloatPointer yDevPtr = new FloatPointer(yCPointer.getDevicePointer()).position(Y.offset());
 
             val resultPointer = new FloatPointer(0.0f);
-            result = cublasSdot_v2(cctx, (int) N, xDevPtr, incX, yDevPtr, incY, resultPointer);
+            int result = nativeOps.cudaBlasSdot(handle, ctx.getCublasStream(), (int) N,
+                    xDevPtr, incX, yDevPtr, incY, resultPointer);
 
             if (result != 0)
                 throw new IllegalStateException("cublasSdot_v2 failed. Error code: " + result);
@@ -189,16 +179,16 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         val handle = ctx.getCublasHandle();
         synchronized (handle) {
-            val cctx = new cublasContext(handle);
-            cublasSetStream_v2(cctx, new CUstream_st(ctx.getCublasStream()));
-
             // Account for view offset: CublasPointer returns the base of the buffer.
             // Views (e.g. getRow()) have a non-zero offset into that buffer.
             DoublePointer xDevPtr = new DoublePointer(xCPointer.getDevicePointer()).position(X.offset());
             DoublePointer yDevPtr = new DoublePointer(yCPointer.getDevicePointer()).position(Y.offset());
 
             val resultPointer = new DoublePointer(0.0);
-            cublasDdot_v2(cctx, (int) N, xDevPtr, incX, yDevPtr, incY, resultPointer);
+            int result = nativeOps.cudaBlasDdot(handle, ctx.getCublasStream(), (int) N,
+                    xDevPtr, incX, yDevPtr, incY, resultPointer);
+            if (result != 0)
+                throw new IllegalStateException("cublasDdot_v2 failed. Error code: " + result);
             ret = resultPointer.get();
         }
 
@@ -226,12 +216,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             FloatPointer xDevPtr = new FloatPointer(cAPointer.getDevicePointer()).position(X.offset());
             FloatPointer resultPointer = new FloatPointer(0.0f);
-            cublasSnrm2_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            resultPointer);
+            nativeOps.cudaBlasSnrm2(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    resultPointer);
             ret = resultPointer.get();
         }
 
@@ -285,12 +273,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             DoublePointer xDevPtr = new DoublePointer(cAPointer.getDevicePointer()).position(X.offset());
             DoublePointer resultPointer = new DoublePointer(0.0f);
-            cublasDnrm2_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            resultPointer);
+            nativeOps.cudaBlasDnrm2(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    resultPointer);
             ret = resultPointer.get();
         }
 
@@ -327,12 +313,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             FloatPointer xDevPtr = new FloatPointer(xCPointer.getDevicePointer()).position(X.offset());
             IntPointer resultPointer = new IntPointer(new int[] {0});
-            cublasIsamax_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            resultPointer);
+            nativeOps.cudaBlasIsamax(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    resultPointer);
             ret2 = resultPointer.get();
         }
         allocator.registerAction(ctx, null, X);
@@ -358,12 +342,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             DoublePointer xDevPtr = new DoublePointer(xCPointer.getDevicePointer()).position(X.offset());
             IntPointer resultPointer = new IntPointer(new int[] {0});
-            cublasIdamax_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            resultPointer);
+            nativeOps.cudaBlasIdamax(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    resultPointer);
             ret2 = resultPointer.get();
         }
 
@@ -390,12 +372,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             FloatPointer xDevPtr = new FloatPointer(xCPointer.getDevicePointer()).position(X.offset());
             FloatPointer yDevPtr = new FloatPointer(yCPointer.getDevicePointer()).position(Y.offset());
-            cublasSswap_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            yDevPtr, incY);
+            nativeOps.cudaBlasSswap(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    yDevPtr, incY);
         }
 
         allocator.registerAction(ctx, Y, X);
@@ -416,12 +396,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             FloatPointer xDevPtr = new FloatPointer(xCPointer.getDevicePointer()).position(X.offset());
             FloatPointer yDevPtr = new FloatPointer(yCPointer.getDevicePointer()).position(Y.offset());
-            cublasScopy_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            yDevPtr, incY);
+            nativeOps.cudaBlasScopy(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    yDevPtr, incY);
         }
 
         allocator.registerAction(ctx, Y, X);
@@ -474,12 +452,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             DoublePointer xDevPtr = new DoublePointer(xCPointer.getDevicePointer()).position(X.offset());
             DoublePointer yDevPtr = new DoublePointer(yCPointer.getDevicePointer()).position(Y.offset());
-            cublasDswap_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            yDevPtr, incY);
+            nativeOps.cudaBlasDswap(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    yDevPtr, incY);
         }
 
         allocator.registerAction(ctx, Y, X);
@@ -498,12 +474,10 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             DoublePointer xDevPtr = new DoublePointer(xCPointer.getDevicePointer()).position(X.offset());
             DoublePointer yDevPtr = new DoublePointer(yCPointer.getDevicePointer()).position(Y.offset());
-            cublasDcopy_v2(new cublasContext(handle), (int) N, xDevPtr, incX,
-                            yDevPtr, incY);
+            nativeOps.cudaBlasDcopy(handle, ctx.getCublasStream(), (int) N, xDevPtr, incX,
+                    yDevPtr, incY);
         }
 
         allocator.registerAction(ctx, Y, X);
@@ -594,11 +568,9 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             FloatPointer xDevPtr = new FloatPointer(xCPointer.getDevicePointer()).position(X.offset());
-            cublasSscal_v2(new cublasContext(handle),(int) N, new FloatPointer(alpha),
-                            xDevPtr, incX);
+            nativeOps.cudaBlasSscal(handle, ctx.getCublasStream(), (int) N, alpha,
+                    xDevPtr, incX);
         }
 
         allocator.registerAction(ctx, X);
@@ -618,11 +590,9 @@ public class JcublasLevel1 extends BaseLevel1 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             DoublePointer xDevPtr = new DoublePointer(xCPointer.getDevicePointer()).position(X.offset());
-            cublasDscal_v2(new cublasContext(handle), (int) N, new DoublePointer(alpha),
-                            xDevPtr, incX);
+            nativeOps.cudaBlasDscal(handle, ctx.getCublasStream(), (int) N, alpha,
+                    xDevPtr, incX);
         }
 
         allocator.registerAction(ctx, X);

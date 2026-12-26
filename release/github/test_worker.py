@@ -636,6 +636,26 @@ class WorkflowMatrixTests(unittest.TestCase):
             )
             self.assertIn(":nd4j-cuda-13.1-platform", shard["build"]["modules"])
 
+    def test_windows_arm64_cuda_13_5_uses_windows_11_arm_without_cudnn(self):
+        rows = prepare_worker.workflow_rows(
+            self.plan,
+            self.matrix,
+            "build-deploy-windows-arm64-cuda-13.5.yml",
+            "host",
+        )
+        self.assertEqual(["base", "compile"], [row["variant"] for row in rows])
+        self.assertEqual(
+            [
+                "windows-arm64-cuda-13-5",
+                "windows-arm64-cuda-13-5-compile",
+            ],
+            [row["artifactId"] for row in rows],
+        )
+        self.assertEqual({"windows-11-arm"}, {row["runner"] for row in rows})
+        shard = prepare_worker.plan_shards(self.plan)["windows-arm64-cuda-13-5"]
+        self.assertEqual("13.5", shard["build"]["cudaVersion"])
+        self.assertEqual("windows-arm64", shard["build"]["javacppPlatform"])
+
     def test_cuda_lane_identities_are_distinct_across_release_providers(self):
         expected = {
             f"{platform}-cuda-{version.replace('.', '-')}": version
@@ -643,6 +663,7 @@ class WorkflowMatrixTests(unittest.TestCase):
             for version in ("12.6", "12.9", "13.1")
         }
         expected["linux-arm64-cuda-13-1"] = "13.1"
+        expected["windows-arm64-cuda-13-5"] = "13.5"
         for provider in ("aws", "gcp"):
             plan = prepare_worker.load_json(ROOT / f"release/{provider}/release-plan.json")
             shards = prepare_worker.plan_shards(plan)
@@ -660,9 +681,15 @@ class WorkflowMatrixTests(unittest.TestCase):
                     for module in build["modules"]:
                         if module.startswith(":nd4j-cuda-"):
                             self.assertTrue(module == ":" + identity or module.startswith(":" + identity + "-"), module)
+                    expected_variants = {
+                        "base": f"-cuda-{version}",
+                        "compile": f"-cuda-{version}-compile",
+                    }
+                    # NVIDIA CUDA 13.5.0 ships windows-arm64 toolkit packages without a windows-arm64 cuDNN archive.
+                    if key != "windows-arm64-cuda-13-5":
+                        expected_variants["cudnn"] = f"-cuda-{version}-cudnn"
                     self.assertEqual(
-                        {"base": f"-cuda-{version}", "cudnn": f"-cuda-{version}-cudnn",
-                         "compile": f"-cuda-{version}-compile"},
+                        expected_variants,
                         {variant["name"]: variant["classifierSuffix"] for variant in build["variants"]},
                     )
                     if shard["os"] == "linux":

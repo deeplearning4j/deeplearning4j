@@ -79,7 +79,6 @@ import org.nd4j.nativeblas.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
-import static org.bytedeco.cuda.global.cudart.*;
 import org.nd4j.linalg.jcublas.JCublasNDArray;
 
 /**
@@ -1641,6 +1640,11 @@ public class CudaExecutioner extends DefaultOpExecutioner {
      */
     @Override
     public void prepareRelease() {
+    }
+
+    @Override
+    public synchronized void refreshCustomOperations() {
+        customOps = null;
     }
 
     @Override

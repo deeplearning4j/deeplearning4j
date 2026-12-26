@@ -22,15 +22,44 @@ package org.nd4j.linalg.jcublas.blas;
 
 import org.nd4j.nativeblas.Nd4jBlas;
 
-import org.bytedeco.cuda.cublas.*;
-import static org.bytedeco.cuda.global.cublas.*;
-
 /**
  * Implementation of Nd4jBlas for cuBLAS
  *
  * @author saudet
  */
 public class CudaBlas extends Nd4jBlas {
+
+    // Standard NVIDIA cuBLAS / cuSOLVER ABI enum constants (stable since CUDA 6.0).
+    static final int CUBLAS_STATUS_SUCCESS = 0;
+    static final int CUBLAS_STATUS_NOT_INITIALIZED = 1;
+    static final int CUBLAS_STATUS_ALLOC_FAILED = 3;
+    static final int CUBLAS_STATUS_INVALID_VALUE = 7;
+    static final int CUBLAS_STATUS_ARCH_MISMATCH = 8;
+    static final int CUBLAS_STATUS_MAPPING_ERROR = 11;
+    static final int CUBLAS_STATUS_EXECUTION_FAILED = 13;
+    static final int CUBLAS_STATUS_INTERNAL_ERROR = 14;
+    static final int CUBLAS_STATUS_NOT_SUPPORTED = 15;
+    static final int CUBLAS_STATUS_LICENSE_ERROR = 16;
+
+    static final int CUBLAS_FILL_MODE_LOWER = 0;
+    static final int CUBLAS_FILL_MODE_UPPER = 1;
+
+    static final int CUBLAS_DIAG_NON_UNIT = 0;
+    static final int CUBLAS_DIAG_UNIT = 1;
+
+    static final int CUBLAS_SIDE_LEFT = 0;
+    static final int CUBLAS_SIDE_RIGHT = 1;
+
+    static final int CUBLAS_OP_N = 0;
+    static final int CUBLAS_OP_T = 1;
+    static final int CUBLAS_OP_C = 2;
+
+    static final int CUBLAS_POINTER_MODE_HOST = 0;
+    static final int CUBLAS_POINTER_MODE_DEVICE = 1;
+
+    static final int CUSOLVER_STATUS_SUCCESS = 0;
+    static final int CUSOLVER_EIG_MODE_NOVECTOR = 0;
+    static final int CUSOLVER_EIG_MODE_VECTOR = 1;
 
     static int convertStatus(int status) {
         switch (status) {

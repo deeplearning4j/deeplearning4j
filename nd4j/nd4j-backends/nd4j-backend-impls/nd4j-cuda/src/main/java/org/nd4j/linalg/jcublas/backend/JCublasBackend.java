@@ -37,14 +37,14 @@ import org.nd4j.common.io.Resource;
 import org.nd4j.linalg.jcublas.CudaEnvironment;
 import org.nd4j.linalg.jcublas.JCublasNDArray;
 import org.nd4j.linalg.jcublas.bindings.Nd4jCuda;
+import org.bytedeco.javacpp.IntPointer;
+import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
-
-import static org.bytedeco.cuda.global.cudart.*;
 
 /**
  *
@@ -76,17 +76,20 @@ public class JCublasBackend extends Nd4jBackend {
         // This is the NVIDIA CUDA backend. ZLUDA has a separate backend and
         // platform classifier, so environment variables must not change this
         // backend's device-selection behavior.
-        int[] count = { 0 };
-        int errorCode = org.bytedeco.cuda.global.cudart.cudaGetDeviceCount(count);
-        if(errorCode != cudaSuccess) {
-            System.out.println(cudaGetErrorString(errorCode).getString());
+        // Probe directly through NativeOps (loading Nd4jCuda before NativeOpsHolder
+        // initializes avoids a recursive Nd4jBackend.load() cycle).
+        NativeOps probeOps = new Nd4jCuda();
+        try (IntPointer count = new IntPointer(1)) {
+            count.put(0, 0);
+            int errorCode = probeOps.cudaGetDeviceCountRaw(count);
+            if (errorCode != 0) {
+                String msg = probeOps.cudaGetErrorStringRaw(errorCode);
+                System.out.println(msg != null ? msg : ("CUDA error " + errorCode));
+            }
+            if (count.get(0) <= 0) {
+                throw new RuntimeException("No CUDA devices were found in system");
+            }
         }
-
-        if (count[0] <= 0) {
-            throw new RuntimeException("No CUDA devices were found in system");
-        }
-        Loader.load(org.bytedeco.cuda.global.cublas.class);
-
         return true;
     }
 

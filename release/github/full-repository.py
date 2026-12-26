@@ -67,14 +67,16 @@ def shared_owners(plan: dict) -> dict[str, tuple[str, str]]:
         "nd4j-native", "nd4j-native-preset", "nd4j-cpu-backend-common",
         *driver.TOKENIZER_ARTIFACT_IDS, *driver.SDX_ARTIFACT_IDS,
     )}
-    for shard in worker.plan_shards(plan).values():
+    shards = worker.plan_shards(plan)
+    for shard in shards.values():
         build = shard["build"]
         if build["backend"] == "cuda" and not build.get("zludaVersion"):
             cuda = build["cudaVersion"]
-            owner = (f"linux-x86_64-cuda-{cuda.replace('.', '-')}", "base")
+            linux_owner = f"linux-x86_64-cuda-{cuda.replace('.', '-')}"
+            owner = (linux_owner if linux_owner in shards else shard["id"], "base")
             for artifact in (f"nd4j-cuda-{cuda}", f"nd4j-cuda-{cuda}-preset",
                              f"nd4j-cuda-{cuda}-backend-common"):
-                owners[artifact] = owner
+                owners.setdefault(artifact, owner)
     for backend in ("vulkan", "hexagon", "tpu"):
         for artifact in (f"nd4j-{backend}", f"nd4j-{backend}-preset"):
             owners[artifact] = (f"linux-x86_64-{backend}", "base")

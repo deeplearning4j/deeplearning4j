@@ -4937,7 +4937,7 @@ class ReleaseValidationTest(unittest.TestCase):
                     targets, profile = contract(shard_build)
                     if shard_build.get("zludaVersion"):
                         self.assertEqual(("", ""), (targets, profile))
-                    elif shard.get("architecture") == "arm64":
+                    elif shard["id"] == "linux-arm64-cuda-13-1":
                         self.assertEqual(("12.1", ""), (targets, profile))
                     else:
                         self.assertEqual(("", "release"), (targets, profile))

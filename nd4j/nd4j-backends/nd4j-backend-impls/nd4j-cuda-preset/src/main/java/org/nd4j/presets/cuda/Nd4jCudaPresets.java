@@ -79,6 +79,7 @@ import org.nd4j.presets.SharedCompilerRuntime;
                 "types/utf8string.h",
                 "legacy/NativeOps.h",
                 "dsp/NativeOpsDsp.h",
+                "legacy/NativeOpsCudaBlas.h",
                 "memory/ExternalWorkspace.h",
                 "memory/Workspace.h",
                 "indexing/NDIndex.h",
@@ -244,41 +245,77 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
             return;
         }
 
-        int i = sharedRuntimePreloadCount(preloads);
-
-        // Add CUDA libraries to preload list with correct version suffixes for CUDA 12.x
-        // Library version mapping (from /usr/local/cuda-12.9/lib64/):
-        //   libcudart.so.12, libcublas.so.12, libcublasLt.so.12, libcusparse.so.12
-        //   libcurand.so.10 (curand is still version 10), libcusolver.so.11 (cusolver is still version 11)
-        String[] libs = {"cudart", "cublasLt", "cublas", "curand", "cusolver", "cusparse"};
-        for (String lib : libs) {
+        // Add optional system CUDA toolkit preload hints when the classifier manifest did not
+        // already stage bundled CUDA runtime libraries (e.g. local developer builds using a
+        // system toolkit). Supports both CUDA 12.x and CUDA 13.x without org.bytedeco:cuda.
+        if (!hasBundledCudaRuntime(preloads)) {
+            List<String> preloadPaths = properties.get("platform.preloadpath");
+            String cudaPathEnv = System.getenv("CUDA_PATH");
+            if (cudaPathEnv == null || cudaPathEnv.isEmpty()) {
+                cudaPathEnv = System.getenv("CUDA_HOME");
+            }
             if (platform.startsWith("linux")) {
-                // Version suffixes for CUDA 12.x
-                if (lib.equals("curand")) {
-                    lib += "@.10";  // curand is still version 10
-                } else if (lib.equals("cusolver")) {
-                    lib += "@.11";  // cusolver is still version 11
+                if (cudaPathEnv != null && !cudaPathEnv.isEmpty()) {
+                    addPreloadPathIfAbsent(preloadPaths, cudaPathEnv + "/lib64/");
+                    addPreloadPathIfAbsent(preloadPaths, cudaPathEnv + "/lib/");
+                }
+                addPreloadPathIfAbsent(preloadPaths, "/usr/local/cuda/lib64/");
+                if ("linux-arm64".equals(platform)) {
+                    addPreloadPathIfAbsent(preloadPaths, "/usr/local/cuda/targets/sbsa-linux/lib/");
                 } else {
-                    lib += "@.12";  // cudart, cublas, cublasLt, cusparse use version 12
+                    addPreloadPathIfAbsent(preloadPaths, "/usr/local/cuda/targets/x86_64-linux/lib/");
                 }
             } else if (platform.startsWith("windows")) {
-                // Windows version suffixes for CUDA 12.x
-                if (lib.equals("curand")) {
-                    lib += "64_10";
-                } else if (lib.equals("cusolver")) {
-                    lib += "64_11";
-                } else {
-                    lib += "64_12";
+                if (cudaPathEnv != null && !cudaPathEnv.isEmpty()) {
+                    addPreloadPathIfAbsent(preloadPaths, cudaPathEnv + "\\bin\\");
                 }
-            } else {
-                continue; // no CUDA
             }
-            if (!preloads.contains(lib)) {
-                preloads.add(i++, lib);
+            int i = sharedRuntimePreloadCount(preloads);
+            String[] libs = {"cudart", "cublasLt", "cublas", "curand", "cusolver", "cusparse"};
+            for (String lib : libs) {
+                if (platform.startsWith("linux")) {
+                    if (lib.equals("curand")) {
+                        addPreloadIfAbsent(preloads, i++, lib + "@.10");
+                    } else if (lib.equals("cusolver")) {
+                        addPreloadIfAbsent(preloads, i++, lib + "@.12");
+                        addPreloadIfAbsent(preloads, i++, lib + "@.11");
+                    } else {
+                        addPreloadIfAbsent(preloads, i++, lib + "@.13");
+                        addPreloadIfAbsent(preloads, i++, lib + "@.12");
+                    }
+                } else if (platform.startsWith("windows")) {
+                    if (lib.equals("curand")) {
+                        addPreloadIfAbsent(preloads, i++, lib + "64_10");
+                    } else if (lib.equals("cusolver")) {
+                        addPreloadIfAbsent(preloads, i++, lib + "64_12");
+                        addPreloadIfAbsent(preloads, i++, lib + "64_11");
+                    } else {
+                        addPreloadIfAbsent(preloads, i++, lib + "64_13");
+                        addPreloadIfAbsent(preloads, i++, lib + "64_12");
+                    }
+                }
             }
         }
-        if (i > 0) {
-            resources.add("/org/bytedeco/cuda/");
+    }
+
+    private static void addPreloadPathIfAbsent(List<String> preloadPaths, String path) {
+        if (!preloadPaths.contains(path)) {
+            preloadPaths.add(path);
+        }
+    }
+
+    private static boolean hasBundledCudaRuntime(List<String> preloads) {
+        for (String entry : preloads) {
+            if (entry != null && (entry.contains("cudart") || entry.contains("cublas"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void addPreloadIfAbsent(List<String> preloads, int index, String lib) {
+        if (!preloads.contains(lib)) {
+            preloads.add(Math.min(index, preloads.size()), lib);
         }
     }
 
@@ -403,7 +440,7 @@ public class Nd4jCudaPresets implements LoadEnabled, BuildEnabled,InfoMapper {
         logger.info("==============================================");
         infoMap.put(new Info("thread_local", "SD_LIB_EXPORT", "SD_LIB_HIDDEN", "SD_INLINE", "SD_TLS_EXPORT", "CUBLASWINAPI",
                         "SD_HOST", "SD_DEVICE", "SD_KERNEL", "SD_HOST_DEVICE", "SD_ALL_OPS", "NOT_EXCLUDED", "DEFAULT_ENGINE").cppTypes().annotations())
-                .put(new Info("NativeOps.h", "build_info.h").objectify())
+                .put(new Info("NativeOps.h", "NativeOpsDsp.h", "NativeOpsCudaBlas.h", "build_info.h").objectify())
                 .put(new Info("OpaqueNDArray").pointerTypes("org.nd4j.nativeblas.OpaqueNDArray"))
                 .put(new Info("OpaqueNDArrayArr").pointerTypes("org.nd4j.nativeblas.OpaqueNDArrayArr"))
 

@@ -37,10 +37,6 @@ import org.nd4j.nativeblas.Nd4jBlas;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.bytedeco.cuda.cudart.*;
-import org.bytedeco.cuda.cublas.*;
-
-import static org.bytedeco.cuda.global.cublas.*;
 import static org.nd4j.linalg.jcublas.blas.CudaBlas.convertTranspose;
 
 /**
@@ -66,11 +62,9 @@ public class JcublasLevel2 extends BaseLevel2 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasSgemv_v2(new cublasContext(handle), convertTranspose(TransA), M, N, new FloatPointer(alpha),
+            nativeOps.cudaBlasSgemv(handle, ctx.getCublasStream(), convertTranspose(TransA), M, N, alpha,
                             (FloatPointer) cAPointer.getDevicePointer(), lda,
-                            (FloatPointer) cBPointer.getDevicePointer(), incX, new FloatPointer(beta),
+                            (FloatPointer) cBPointer.getDevicePointer(), incX, beta,
                             (FloatPointer) cCPointer.getDevicePointer(), incY);
         }
 
@@ -138,11 +132,9 @@ public class JcublasLevel2 extends BaseLevel2 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDgemv_v2(new cublasContext(handle), convertTranspose(TransA), M, N, new DoublePointer(alpha),
+            nativeOps.cudaBlasDgemv(handle, ctx.getCublasStream(), convertTranspose(TransA), M, N, alpha,
                             (DoublePointer) cAPointer.getDevicePointer(), lda,
-                            (DoublePointer) cBPointer.getDevicePointer(), incX, new DoublePointer(beta),
+                            (DoublePointer) cBPointer.getDevicePointer(), incX, beta,
                             (DoublePointer) cCPointer.getDevicePointer(), incY);
         }
 

@@ -12,6 +12,7 @@
     "windows-x86_64-cuda-12-6": {"group": "host", "runner": "windows-2022"},
     "windows-x86_64-cuda-12-9": {"group": "host", "runner": "windows-2022"},
     "windows-x86_64-cuda-13-1": {"group": "host", "runner": "windows-2022"},
+    "windows-arm64-cuda-13-5": {"group": "host", "runner": "windows-11-arm"},
     "macos-14-arm64-cpu": {"group": "host", "runner": "macos-15"},
     "android-arm64": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
     "android-arm64-vulkan": {"group": "linux", "runner": "ubuntu-22.04", "container": "ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb"},
@@ -48,6 +49,7 @@
     "build-deploy-windows-cuda-12.6.yml": [{"shard": "windows-x86_64-cuda-12-6"}],
     "build-deploy-windows-cuda-12.9.yml": [{"shard": "windows-x86_64-cuda-12-9"}],
     "build-deploy-windows-cuda-13.1.yml": [{"shard": "windows-x86_64-cuda-13-1"}],
+    "build-deploy-windows-arm64-cuda-13.5.yml": [{"shard": "windows-arm64-cuda-13-5"}],
     "build-deploy-mac-arm64.yml": [{"shard": "macos-14-arm64-cpu"}],
     "build-deploy-android-arm64.yml": [
       {"shard": "android-arm64"},

@@ -41,10 +41,6 @@ import org.nd4j.nativeblas.Nd4jBlas;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.bytedeco.cuda.cudart.*;
-import org.bytedeco.cuda.cublas.*;
-import static org.bytedeco.cuda.global.cudart.*;
-import static org.bytedeco.cuda.global.cublas.*;
 import static org.nd4j.linalg.jcublas.blas.CudaBlas.*;
 
 /**
@@ -75,13 +71,12 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
             // HALF storage must not imply HALF dot-product or scalar precision.
-            int status = cublasGemmEx(new cublasContext(handle), convertTranspose(TransA), convertTranspose(TransB),
-                    M, N, K, new FloatPointer(alpha), cAPointer.getDevicePointer(), CUDA_R_16F, lda,
-                    cBPointer.getDevicePointer(), CUDA_R_16F, ldb, new FloatPointer(beta),
-                    cCPointer.getDevicePointer(), CUDA_R_16F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            int status = nativeOps.cudaBlasHgemm(handle, ctx.getCublasStream(),
+                    convertTranspose(TransA), convertTranspose(TransB),
+                    M, N, K, alpha, cAPointer.getDevicePointer(), lda,
+                    cBPointer.getDevicePointer(), ldb, beta,
+                    cCPointer.getDevicePointer(), ldc);
             if (status != CUBLAS_STATUS_SUCCESS)
                 throw new IllegalStateException("HALF GEMM failed with cuBLAS status " + status);
         }
@@ -112,12 +107,10 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         val handle = ctx.getCublasHandle();
         synchronized (handle) {
-            //log.info("Handle: {}; Stream: {}", handle.address(), ctx.getCublasStream().address());
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasSgemm_v2(new cublasContext(handle), convertTranspose(TransA), convertTranspose(TransB), M, N, K,
-                            new FloatPointer(alpha), (FloatPointer) cAPointer.getDevicePointer(), lda,
-                            (FloatPointer) cBPointer.getDevicePointer(), ldb, new FloatPointer(beta),
+            nativeOps.cudaBlasSgemm(handle, ctx.getCublasStream(),
+                            convertTranspose(TransA), convertTranspose(TransB), M, N, K,
+                            alpha, (FloatPointer) cAPointer.getDevicePointer(), lda,
+                            (FloatPointer) cBPointer.getDevicePointer(), ldb, beta,
                             (FloatPointer) cCPointer.getDevicePointer(), ldc);
         }
 
@@ -140,11 +133,9 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasSsymm_v2(new cublasContext(handle), convertSideMode(Side), convertUplo(Uplo), M, N,
-                            new FloatPointer(alpha), (FloatPointer) aPointer.getDevicePointer(), lda,
-                            (FloatPointer) bPointer.getDevicePointer(), ldb, new FloatPointer(beta),
+            nativeOps.cudaBlasSsymm(handle, ctx.getCublasStream(), convertSideMode(Side), convertUplo(Uplo), M, N,
+                            alpha, (FloatPointer) aPointer.getDevicePointer(), lda,
+                            (FloatPointer) bPointer.getDevicePointer(), ldb, beta,
                             (FloatPointer) cPointer.getDevicePointer(), ldc);
         }
 
@@ -165,11 +156,9 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasSsyrk_v2(new cublasContext(handle), convertUplo(Uplo), convertTranspose(Trans), N, K,
-                            new FloatPointer(alpha), (FloatPointer) aPointer.getDevicePointer(), lda,
-                            new FloatPointer(beta), (FloatPointer) cPointer.getDevicePointer(), ldc);
+            nativeOps.cudaBlasSsyrk(handle, ctx.getCublasStream(), convertUplo(Uplo), convertTranspose(Trans), N, K,
+                            alpha, (FloatPointer) aPointer.getDevicePointer(), lda,
+                            beta, (FloatPointer) cPointer.getDevicePointer(), ldc);
         }
 
         allocator.registerAction(ctx, C, A);
@@ -202,10 +191,8 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasStrsm_v2(new cublasContext(handle), convertSideMode(Side), convertUplo(Uplo),
-                            convertTranspose(TransA), convertDiag(Diag), M, N, new FloatPointer(alpha),
+            nativeOps.cudaBlasStrsm(handle, ctx.getCublasStream(), convertSideMode(Side), convertUplo(Uplo),
+                            convertTranspose(TransA), convertDiag(Diag), M, N, alpha,
                             (FloatPointer) aPointer.getDevicePointer(), lda, (FloatPointer) bPointer.getDevicePointer(),
                             ldb);
         }
@@ -232,11 +219,10 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         val handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDgemm_v2(new cublasContext(handle), convertTranspose(TransA), convertTranspose(TransB), M, N, K,
-                            new DoublePointer(alpha), (DoublePointer) cAPointer.getDevicePointer(), lda,
-                            (DoublePointer) cBPointer.getDevicePointer(), ldb, new DoublePointer(beta),
+            nativeOps.cudaBlasDgemm(handle, ctx.getCublasStream(),
+                            convertTranspose(TransA), convertTranspose(TransB), M, N, K,
+                            alpha, (DoublePointer) cAPointer.getDevicePointer(), lda,
+                            (DoublePointer) cBPointer.getDevicePointer(), ldb, beta,
                             (DoublePointer) cCPointer.getDevicePointer(), ldc);
         }
 
@@ -257,11 +243,9 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDsymm_v2(new cublasContext(handle), convertSideMode(Side), convertUplo(Uplo), M, N,
-                            new DoublePointer(alpha), (DoublePointer) aPointer.getDevicePointer(), lda,
-                            (DoublePointer) bPointer.getDevicePointer(), ldb, new DoublePointer(beta),
+            nativeOps.cudaBlasDsymm(handle, ctx.getCublasStream(), convertSideMode(Side), convertUplo(Uplo), M, N,
+                            alpha, (DoublePointer) aPointer.getDevicePointer(), lda,
+                            (DoublePointer) bPointer.getDevicePointer(), ldb, beta,
                             (DoublePointer) cPointer.getDevicePointer(), ldc);
         }
 
@@ -282,10 +266,8 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDsyrk_v2(new cublasContext(handle), convertUplo(Uplo), Trans, N, K, new DoublePointer(alpha),
-                            (DoublePointer) aPointer.getDevicePointer(), lda, new DoublePointer(beta),
+            nativeOps.cudaBlasDsyrk(handle, ctx.getCublasStream(), convertUplo(Uplo), convertTranspose(Trans), N, K,
+                            alpha, (DoublePointer) aPointer.getDevicePointer(), lda, beta,
                             (DoublePointer) cPointer.getDevicePointer(), ldc);
         }
 
@@ -307,11 +289,9 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDsyr2k_v2(new cublasContext(handle), convertUplo(Uplo), Trans, N, K, new DoublePointer(alpha),
-                            (DoublePointer) aPointer.getDevicePointer(), lda,
-                            (DoublePointer) bPointer.getDevicePointer(), ldb, new DoublePointer(beta),
+            nativeOps.cudaBlasDsyr2k(handle, ctx.getCublasStream(), convertUplo(Uplo), convertTranspose(Trans), N, K,
+                            alpha, (DoublePointer) aPointer.getDevicePointer(), lda,
+                            (DoublePointer) bPointer.getDevicePointer(), ldb, beta,
                             (DoublePointer) cPointer.getDevicePointer(), ldc);
         }
 
@@ -332,10 +312,8 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDtrmm_v2(new cublasContext(handle), convertSideMode(Side), convertUplo(Uplo),
-                            convertTranspose(TransA), convertDiag(Diag), M, N, new DoublePointer(alpha),
+            nativeOps.cudaBlasDtrmm(handle, ctx.getCublasStream(), convertSideMode(Side), convertUplo(Uplo),
+                            convertTranspose(TransA), convertDiag(Diag), M, N, alpha,
                             (DoublePointer) aPointer.getDevicePointer(), lda,
                             (DoublePointer) bPointer.getDevicePointer(), ldb,
                             (DoublePointer) bPointer.getDevicePointer(), ldb);
@@ -358,10 +336,8 @@ public class JcublasLevel3 extends BaseLevel3 {
 
         cublasHandle_t handle = ctx.getCublasHandle();
         synchronized (handle) {
-            cublasSetStream_v2(new cublasContext(handle), new CUstream_st(ctx.getCublasStream()));
-
-            cublasDtrsm_v2(new cublasContext(handle), convertSideMode(Side), convertUplo(Uplo),
-                            convertTranspose(TransA), convertDiag(Diag), M, N, new DoublePointer(alpha),
+            nativeOps.cudaBlasDtrsm(handle, ctx.getCublasStream(), convertSideMode(Side), convertUplo(Uplo),
+                            convertTranspose(TransA), convertDiag(Diag), M, N, alpha,
                             (DoublePointer) aPointer.getDevicePointer(), lda,
                             (DoublePointer) bPointer.getDevicePointer(), ldb);
         }

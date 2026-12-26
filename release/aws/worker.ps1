@@ -181,7 +181,43 @@ try {
     Write-Phase 'cuda-toolchain' 'started' "version=$($Shard.build.cudaVersion)"
     $env:CUDA_VERSION = $Shard.build.cudaVersion
     $CudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$($Shard.build.cudaVersion)"
-    if ($Shard.build.cudaVersion -eq '13.1') {
+    if ($Shard.build.cudaVersion -eq '13.5' -and $Shard.architecture -eq 'arm64') {
+      New-Item -ItemType Directory -Force -Path $CudaPath | Out-Null
+      $CudaRedistBase = 'https://developer.download.nvidia.com/compute/cuda/redist'
+      $CudaArm64Packages = @(
+        @{ Path = 'cccl/windows-arm64/cccl-windows-arm64-13.3.5.0.6-archive.zip'; Sha256 = 'b640d71365ed2f0c70de918f41ded5e84474f773cefeff094f395c5d1e5a7a53' }
+        @{ Path = 'cuda_crt/windows-arm64/cuda_crt-windows-arm64-13.5.37-archive.zip'; Sha256 = 'd473996aed38f077a59fdf3bae637da5f424dc41dc3db26a7eedf3f5710d2144' }
+        @{ Path = 'cuda_cudart/windows-arm64/cuda_cudart-windows-arm64-13.5.37-archive.zip'; Sha256 = '2327bb5c60b24dfdfec4ab12504afc32d93eb22b35c116d1ba8a6f63648e2376' }
+        @{ Path = 'cuda_nvcc/windows-arm64/cuda_nvcc-windows-arm64-13.5.37-archive.zip'; Sha256 = '95257306e88e163f6c23ddba8708111db0422ec18b7901e121bfe21acff5ea98' }
+        @{ Path = 'cuda_nvml_dev/windows-arm64/cuda_nvml_dev-windows-arm64-13.5.37-archive.zip'; Sha256 = 'b163899dc00918585c3bcaf578f1804a306dc534dbb893f65073206767e34d81' }
+        @{ Path = 'cuda_nvrtc/windows-arm64/cuda_nvrtc-windows-arm64-13.5.37-archive.zip'; Sha256 = '273de63a64bbea79e657693d8c2a7157e3ab6b94048ea757055f625f47235b55' }
+        @{ Path = 'libcublas/windows-arm64/libcublas-windows-arm64-13.10.0.20-archive.zip'; Sha256 = '346c7a5a18b2b1955b48d8a9daf7b7090eba3175e3b721538b2b41ac61954685' }
+        @{ Path = 'libcufft/windows-arm64/libcufft-windows-arm64-12.5.0.14-archive.zip'; Sha256 = '96d6b5496e3a1ed692f079338ef4c5f393f4652cce72088b8e5ea2beebfcdc32' }
+        @{ Path = 'libcurand/windows-arm64/libcurand-windows-arm64-10.4.5.25-archive.zip'; Sha256 = '39495f3b4073236b8ad906ab22c3413192da76885ded7cf9be2d8aab17936f96' }
+        @{ Path = 'libcusolver/windows-arm64/libcusolver-windows-arm64-12.4.1.2-archive.zip'; Sha256 = 'f973a0b1c5507068fac63d9c57667ed3dbb07c3d8ba25d7d7a403c799f9814dd' }
+        @{ Path = 'libcusparse/windows-arm64/libcusparse-windows-arm64-12.9.4.2-archive.zip'; Sha256 = 'd01a5dbbabf5fa37f20b83481952ad0550c9713fd28b1bc9eb53ae980604323a' }
+        @{ Path = 'libnvfatbin/windows-arm64/libnvfatbin-windows-arm64-13.5.37-archive.zip'; Sha256 = '354eae8b0cdee659d107547c6438cfb67dcd5c6482e0a27ff80b086c1f0247a3' }
+        @{ Path = 'libnvjitlink/windows-arm64/libnvjitlink-windows-arm64-13.5.37-archive.zip'; Sha256 = '2a025b50ddb9a83e5da6031bfa0755fababe6062af254df84c95b5cfdb9eff36' }
+        @{ Path = 'libnvptxcompiler/windows-arm64/libnvptxcompiler-windows-arm64-13.5.37-archive.zip'; Sha256 = '678b11ef15fe634a89214b4c2d9fba620b5e64ba225475797374a344a0486206' }
+        @{ Path = 'libnvvm/windows-arm64/libnvvm-windows-arm64-13.5.37-archive.zip'; Sha256 = '69c107867727c4bc2d52c4db8307256ec6f5207eeb466526d774bd8bc390208e' }
+      )
+      foreach ($pkg in $CudaArm64Packages) {
+        $pkgName = [System.IO.Path]::GetFileNameWithoutExtension($pkg.Path)
+        $pkgZip = Join-Path $WorkRoot "$pkgName.zip"
+        $pkgDir = Join-Path $WorkRoot $pkgName
+        Invoke-WebRequest "$CudaRedistBase/$($pkg.Path)" -OutFile $pkgZip -UseBasicParsing
+        $actualSha256 = (Get-FileHash -LiteralPath $pkgZip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualSha256 -ne $pkg.Sha256) {
+          throw "CUDA 13.5.0 windows-arm64 package $($pkg.Path) SHA-256 mismatch: expected $($pkg.Sha256), got $actualSha256"
+        }
+        Remove-Item -LiteralPath $pkgDir -Recurse -Force -ErrorAction SilentlyContinue
+        Expand-Archive -LiteralPath $pkgZip -DestinationPath $pkgDir -Force
+        $pkgRoot = Get-ChildItem -LiteralPath $pkgDir -Directory | Select-Object -First 1
+        if ($null -eq $pkgRoot) { throw "CUDA 13.5.0 archive $($pkg.Path) did not contain a redistribution root" }
+        Copy-Item "$($pkgRoot.FullName)\*" $CudaPath -Recurse -Force
+        Remove-Item -LiteralPath $pkgDir,$pkgZip -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    } elseif ($Shard.build.cudaVersion -eq '13.1') {
       $CudaInstaller = Join-Path $WorkRoot 'cuda_13.1.2_windows_network.exe'
       $CudaInstallerUrl = 'https://developer.download.nvidia.com/compute/cuda/13.1.2/network_installers/cuda_13.1.2_windows_network.exe'
       $CudaInstallerMd5 = '2d5ebeee9c16f9fbe7186ac663bc0d58'

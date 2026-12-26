@@ -2171,8 +2171,12 @@ if [ "$(uname)" == "Darwin" ]; then
     echo "RUNNING OSX CLANG"
 elif [ "$(expr substr $(uname -s) 1 5)" == "MINGW" ] || [ "$(expr substr $(uname -s) 1 4)" == "MSYS" ]; then
     HOST="windows"
-    KERNEL="windows-x86_64"
-    echo "Running windows"
+    if [ "$(uname -m)" == "aarch64" ] || [ "$(uname -m)" == "arm64" ] || [ "${PROCESSOR_ARCHITECTURE:-}" == "ARM64" ] || [ "${PROCESSOR_ARCHITEW6432:-}" == "ARM64" ]; then
+        KERNEL="windows-arm64"
+    else
+        KERNEL="windows-x86_64"
+    fi
+    echo "Running windows ($KERNEL)"
 elif [ "$(uname -m)" == "ppc64le" ]; then
     if [ -z "$ARCH" ]; then
         ARCH="power8"
@@ -2349,6 +2353,11 @@ case "$OS" in
 
     windows*)
         # Do something under Windows NT platform
+        if [ "$OS" == "windows-arm64" ] || [ "$KERNEL" == "windows-arm64" ]; then
+            if [ -z "$ARCH" ]; then
+                ARCH="armv8-a"
+            fi
+        fi
         if [ "$CHIP" == "cuda" ]; then
             # MSVC (cl.exe) + Ninja for CUDA builds.
             # CRITICAL: Must NOT use MinGW cmake (/mingw64/bin/cmake) because

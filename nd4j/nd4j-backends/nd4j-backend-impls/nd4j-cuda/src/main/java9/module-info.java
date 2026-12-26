@@ -1,6 +1,5 @@
 open module nd4j.cuda {
     requires org.apache.commons.lang3;
-    requires org.bytedeco.cuda;
     requires slf4j.api;
     requires flatbuffers.java;
     requires guava;

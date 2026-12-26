@@ -415,15 +415,6 @@
                                 <artifactId>nd4j-native-api</artifactId>
                                 <version>${project.version}</version>
                             </dependency>
-                            <!-- Build-host CUDA headers/classes only.  Runtime
-                                 libraries are selected from CMake's ZLUDA/AMD
-                                 manifest and copied into this classifier. -->
-                            <dependency>
-                                <groupId>org.bytedeco</groupId>
-                                <artifactId>cuda</artifactId>
-                                <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                                <classifier>${javacpp.platform}</classifier>
-                            </dependency>
                         </dependencies>
                         <configuration>
                             <properties>${javacpp.platform}</properties>

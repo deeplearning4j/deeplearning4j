@@ -96,7 +96,7 @@ runs:
         bash release/github/bootstrap-worker.sh "${{ inputs.shard }}" "$ndk" "${{ inputs.variant }}"
 
     - name: Set up MSYS2 MinGW64
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && runner.arch != 'ARM64'
       uses: msys2/setup-msys2@v2
       with:
         msystem: MINGW64
@@ -107,7 +107,7 @@ runs:
         update: true
 
     - name: Install pinned MSYS2 MinGW64 toolchain
-      if: runner.os == 'Windows'
+      if: runner.os == 'Windows' && runner.arch != 'ARM64'
       shell: msys2 {0}
       run: bash release/github/msys2-pinned-toolchain.sh
 
@@ -119,7 +119,7 @@ runs:
     - name: Set up Rust
       uses: dtolnay/rust-toolchain@stable
       with:
-        toolchain: ${{ runner.os == 'Windows' && 'stable-x86_64-pc-windows-gnu' || 'stable' }}
+        toolchain: ${{ runner.os == 'Windows' && (runner.arch == 'ARM64' && 'stable-aarch64-pc-windows-msvc' || 'stable-x86_64-pc-windows-gnu') || 'stable' }}
 
     - name: Prepare Python 3.10+ and boto3 for R2 cache
       id: r2-python

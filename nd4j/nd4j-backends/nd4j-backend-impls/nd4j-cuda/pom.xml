@@ -266,12 +266,6 @@
                                 <artifactId>nd4j-native-api</artifactId>
                                 <version>${project.version}</version>
                             </dependency>
-                            <dependency>
-                                <groupId>org.bytedeco</groupId>
-                                <artifactId>cuda</artifactId>
-                                <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                                <classifier>${javacpp.platform}</classifier>
-                            </dependency>
                         </dependencies>
                         <configuration>
                             <properties>${javacpp.platform}</properties>
@@ -371,12 +365,6 @@
                                 <groupId>org.eclipse.deeplearning4j</groupId>
                                 <artifactId>nd4j-native-api</artifactId>
                                 <version>${project.version}</version>
-                            </dependency>
-                            <dependency>
-                                <groupId>org.bytedeco</groupId>
-                                <artifactId>cuda</artifactId>
-                                <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-                                <classifier>${javacpp.platform}</classifier>
                             </dependency>
                         </dependencies>
                         <configuration>
@@ -562,13 +550,6 @@
                     <groupId>org.bytedeco</groupId>
                     <artifactId>javacpp</artifactId>
                     <version>${javacpp.version}</version>
-                    <classifier>${javacpp.platform}</classifier>
-                    <optional>true</optional>
-                </dependency>
-                <dependency>
-                    <groupId>org.bytedeco</groupId>
-                    <artifactId>cuda</artifactId>
-                    <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
                     <classifier>${javacpp.platform}</classifier>
                     <optional>true</optional>
                 </dependency>

@@ -59,11 +59,6 @@
             <artifactId>javacpp</artifactId>
             <version>${javacpp.version}</version>
         </dependency>
-        <dependency>
-            <groupId>org.bytedeco</groupId>
-            <artifactId>cuda</artifactId>
-            <version>${cuda.version}-${cudnn.version}-${javacpp-presets.cuda.version}</version>
-        </dependency>
 
         <dependency>
             <groupId>org.eclipse.deeplearning4j</groupId>

@@ -44,11 +44,7 @@ import org.nd4j.linalg.jcublas.context.CudaContext;
 import org.nd4j.nativeblas.NativeOps;
 import org.nd4j.nativeblas.NativeOpsHolder;
 
-import org.bytedeco.cuda.cudart.*;
-import org.bytedeco.cuda.cusolver.*;
-
-import static org.bytedeco.cuda.global.cublas.*;
-import static org.bytedeco.cuda.global.cusolver.*;
+import static org.nd4j.linalg.jcublas.blas.CudaBlas.*;
 
 /**
  * JCublas lapack
@@ -80,11 +76,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -94,7 +89,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnSgetrf_bufferSize(solverDn, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
+            int stat = nativeOps.cudaSolverSgetrfBufferSize(handle, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
                     worksizeBuffer // we intentionally use host pointer here
             );
 
@@ -108,7 +103,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual LU decomp
             try {
-                stat = cusolverDnSgetrf(solverDn, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
+                stat = nativeOps.cudaSolverSgetrf(handle, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
                         new CudaPointer(workspace).asFloatPointer(),
                         new CudaPointer(allocator.getPointer(IPIV, ctx)).asIntPointer(),
                         new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
@@ -147,11 +142,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -161,7 +155,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnDgetrf_bufferSize(solverDn, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
+            int stat = nativeOps.cudaSolverDgetrfBufferSize(handle, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
                     worksizeBuffer // we intentionally use host pointer here
             );
 
@@ -175,7 +169,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual LU decomp
             try {
-                stat = cusolverDnDgetrf(solverDn, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
+                stat = nativeOps.cudaSolverDgetrf(handle, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
                         new CudaPointer(workspace).asDoublePointer(),
                         new CudaPointer(allocator.getPointer(IPIV, ctx)).asIntPointer(),
                         new CudaPointer(allocator.getPointer(INFO, ctx)).asIntPointer());
@@ -222,11 +216,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new IllegalStateException("solverSetStream failed");
 
@@ -237,7 +230,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnSgeqrf_bufferSize(solverDn, M, N,
+            int stat = nativeOps.cudaSolverSgeqrfBufferSize(handle, M, N,
                     (FloatPointer) xAPointer.getDevicePointer(), M,
                     worksizeBuffer // we intentionally use host pointer here
             );
@@ -252,7 +245,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual QR decomp
             try {
-                stat = cusolverDnSgeqrf(solverDn, M, N,
+                stat = nativeOps.cudaSolverSgeqrf(handle, M, N,
                         (FloatPointer) xAPointer.getDevicePointer(), M,
                         (FloatPointer) xTauPointer.getDevicePointer(),
                         new CudaPointer(workspace).asFloatPointer(),
@@ -288,7 +281,7 @@ public class JcublasLapack extends BaseLapack {
                 }
             }
 
-            stat = cusolverDnSorgqr_bufferSize(solverDn, M, N, N,
+            stat = nativeOps.cudaSolverSorgqrBufferSize(handle, M, N, N,
                     (FloatPointer) xAPointer.getDevicePointer(), M,
                     (FloatPointer) xTauPointer.getDevicePointer(),
                     worksizeBuffer
@@ -300,7 +293,7 @@ public class JcublasLapack extends BaseLapack {
             workspace = new Workspace(ctx, worksize, DataType.FLOAT);
 
             try {
-                stat = cusolverDnSorgqr(solverDn, M, N, N,
+                stat = nativeOps.cudaSolverSorgqr(handle, M, N, N,
                         (FloatPointer) xAPointer.getDevicePointer(), M,
                         (FloatPointer) xTauPointer.getDevicePointer(),
                         new CudaPointer(workspace).asFloatPointer(),
@@ -351,11 +344,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -366,7 +358,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnDgeqrf_bufferSize(solverDn, M, N,
+            int stat = nativeOps.cudaSolverDgeqrfBufferSize(handle, M, N,
                     (DoublePointer) xAPointer.getDevicePointer(), M,
                     worksizeBuffer // we intentionally use host pointer here
             );
@@ -380,7 +372,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual QR decomp
             try {
-                stat = cusolverDnDgeqrf(solverDn, M, N,
+                stat = nativeOps.cudaSolverDgeqrf(handle, M, N,
                         (DoublePointer) xAPointer.getDevicePointer(), M,
                         (DoublePointer) xTauPointer.getDevicePointer(),
                         new CudaPointer(workspace).asDoublePointer(),
@@ -415,7 +407,7 @@ public class JcublasLapack extends BaseLapack {
                     }
                 }
             }
-            stat = cusolverDnDorgqr_bufferSize(solverDn, M, N, N,
+            stat = nativeOps.cudaSolverDorgqrBufferSize(handle, M, N, N,
                     (DoublePointer) xAPointer.getDevicePointer(), M,
                     (DoublePointer) xTauPointer.getDevicePointer(),
                     worksizeBuffer
@@ -427,7 +419,7 @@ public class JcublasLapack extends BaseLapack {
             workspace = new Workspace(ctx, worksize, DataType.DOUBLE);
 
             try {
-                stat = cusolverDnDorgqr(solverDn, M, N, N,
+                stat = nativeOps.cudaSolverDorgqr(handle, M, N, N,
                         (DoublePointer) xAPointer.getDevicePointer(), M,
                         (DoublePointer) xTauPointer.getDevicePointer(),
                         new CudaPointer(workspace).asDoublePointer(),
@@ -475,11 +467,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -489,7 +480,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnSpotrf_bufferSize(solverDn, uplo, N,
+            int stat = nativeOps.cudaSolverSpotrfBufferSize(handle, uplo, N,
                     (FloatPointer) xAPointer.getDevicePointer(), N,
                     worksizeBuffer // we intentionally use host pointer here
             );
@@ -504,7 +495,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual decomp
             try {
-                stat = cusolverDnSpotrf(solverDn, uplo, N,
+                stat = nativeOps.cudaSolverSpotrf(handle, uplo, N,
                         (FloatPointer) xAPointer.getDevicePointer(), N,
                         new CudaPointer(workspace).asFloatPointer(),
                         worksize,
@@ -564,11 +555,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(solverDn, new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -578,7 +568,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnDpotrf_bufferSize(solverDn, uplo, N,
+            int stat = nativeOps.cudaSolverDpotrfBufferSize(handle, uplo, N,
                     (DoublePointer) xAPointer.getDevicePointer(), N,
                     worksizeBuffer // we intentionally use host pointer here
             );
@@ -593,7 +583,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual decomp
             try {
-                stat = cusolverDnDpotrf(solverDn, uplo, N,
+                stat = nativeOps.cudaSolverDpotrf(handle, uplo, N,
                         (DoublePointer) xAPointer.getDevicePointer(), N,
                         new CudaPointer(workspace).asDoublePointer(),
                         worksize,
@@ -690,11 +680,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(solverDn, new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -704,13 +693,13 @@ public class JcublasLapack extends BaseLapack {
 
             int stat;
             if (A.dataType() == DataType.FLOAT) {
-                stat = cusolverDnSgetrs(solverDn, CUBLAS_OP_N, N, N,
+                stat = nativeOps.cudaSolverSgetrs(handle, CUBLAS_OP_N, N, N,
                         (FloatPointer) xAPointer.getDevicePointer(), lda,
                         new CudaPointer(allocator.getPointer(ipivArr, ctx)).asIntPointer(),
                         (FloatPointer) xBPointer.getDevicePointer(), N,
                         new CudaPointer(allocator.getPointer(infoArr, ctx)).asIntPointer());
             } else {
-                stat = cusolverDnDgetrs(solverDn, CUBLAS_OP_N, N, N,
+                stat = nativeOps.cudaSolverDgetrs(handle, CUBLAS_OP_N, N, N,
                         (DoublePointer) xAPointer.getDevicePointer(), lda,
                         new CudaPointer(allocator.getPointer(ipivArr, ctx)).asIntPointer(),
                         (DoublePointer) xBPointer.getDevicePointer(), N,
@@ -786,11 +775,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -800,7 +788,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnSgesvd_bufferSize(solverDn, M, N, worksizeBuffer // we intentionally use host pointer here
+            int stat = nativeOps.cudaSolverSgesvdBufferSize(handle, M, N, worksizeBuffer // we intentionally use host pointer here
             );
             if (stat != CUSOLVER_STATUS_SUCCESS) {
                 throw new BlasException("cusolverDnSgesvd_bufferSize failed", stat);
@@ -814,7 +802,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual decomp
             try {
-                stat = cusolverDnSgesvd(solverDn, jobu, jobvt, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
+                stat = nativeOps.cudaSolverSgesvd(handle, jobu, jobvt, M, N, (FloatPointer) xAPointer.getDevicePointer(), M,
                         new CudaPointer(allocator.getPointer(S, ctx)).asFloatPointer(),
                         u == null ? null : new CudaPointer(allocator.getPointer(u, ctx)).asFloatPointer(), M,
                         vt == null ? null : new CudaPointer(allocator.getPointer(vt, ctx)).asFloatPointer(), N,
@@ -901,11 +889,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            int result = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            int result = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (result != 0)
                 throw new BlasException("solverSetStream failed");
 
@@ -915,7 +902,7 @@ public class JcublasLapack extends BaseLapack {
             // this output - indicates how much memory we'll need for the real operation
             val worksizeBuffer = new IntPointer(1);
 
-            int stat = cusolverDnDgesvd_bufferSize(solverDn, M, N, worksizeBuffer // we intentionally use host pointer here
+            int stat = nativeOps.cudaSolverDgesvdBufferSize(handle, M, N, worksizeBuffer // we intentionally use host pointer here
             );
 
             if (stat != CUSOLVER_STATUS_SUCCESS) {
@@ -929,7 +916,7 @@ public class JcublasLapack extends BaseLapack {
 
             // Do the actual decomp
             try {
-                stat = cusolverDnDgesvd(solverDn, jobu, jobvt, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
+                stat = nativeOps.cudaSolverDgesvd(handle, jobu, jobvt, M, N, (DoublePointer) xAPointer.getDevicePointer(), M,
                         new CudaPointer(allocator.getPointer(S, ctx)).asDoublePointer(),
                         u == null ? null : new CudaPointer(allocator.getPointer(u, ctx)).asDoublePointer(), M,
                         vt == null ? null : new CudaPointer(allocator.getPointer(vt, ctx)).asDoublePointer(), N,
@@ -993,11 +980,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            status = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            status = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (status == 0) {
                 // transfer the INDArray into GPU memory
                 CublasPointer xAPointer = new CublasPointer(a, ctx);
@@ -1006,8 +992,8 @@ public class JcublasLapack extends BaseLapack {
                 // this output - indicates how much memory we'll need for the real operation
                 val worksizeBuffer = new IntPointer(1);
 
-                status = cusolverDnSsyevd_bufferSize(
-                        solverDn, jobz, uplo, M,
+                status = nativeOps.cudaSolverSsyevdBufferSize(
+                        handle, jobz, uplo, M,
                         (FloatPointer) xAPointer.getDevicePointer(), M,
                         (FloatPointer) xRPointer.getDevicePointer(),
                         worksizeBuffer);
@@ -1022,7 +1008,7 @@ public class JcublasLapack extends BaseLapack {
 
                     // Do the actual decomp
                     try {
-                        status = cusolverDnSsyevd(solverDn, jobz, uplo, M,
+                        status = nativeOps.cudaSolverSsyevd(handle, jobz, uplo, M,
                                 (FloatPointer) xAPointer.getDevicePointer(), M,
                                 (FloatPointer) xRPointer.getDevicePointer(),
                                 new CudaPointer(workspace).asFloatPointer(), worksize,
@@ -1072,11 +1058,10 @@ public class JcublasLapack extends BaseLapack {
 
         // setup the solver handles for cuSolver calls
         cusolverDnHandle_t handle = ctx.getSolverHandle();
-        cusolverDnContext solverDn = new cusolverDnContext(handle);
 
         // synchronized on the solver
         synchronized (handle) {
-            status = cusolverDnSetStream(new cusolverDnContext(handle), new CUstream_st(ctx.getCublasStream()));
+            status = nativeOps.cudaSolverSetStream(handle, ctx.getCublasStream());
             if (status == 0) {
                 // transfer the INDArray into GPU memory
                 CublasPointer xAPointer = new CublasPointer(a, ctx);
@@ -1085,8 +1070,8 @@ public class JcublasLapack extends BaseLapack {
                 // this output - indicates how much memory we'll need for the real operation
                 val worksizeBuffer = new IntPointer(1);
 
-                status = cusolverDnDsyevd_bufferSize(
-                        solverDn, jobz, uplo, M,
+                status = nativeOps.cudaSolverDsyevdBufferSize(
+                        handle, jobz, uplo, M,
                         (DoublePointer) xAPointer.getDevicePointer(), M,
                         (DoublePointer) xRPointer.getDevicePointer(),
                         worksizeBuffer);
@@ -1101,7 +1086,7 @@ public class JcublasLapack extends BaseLapack {
 
                     // Do the actual decomp
                     try {
-                        status = cusolverDnDsyevd(solverDn, jobz, uplo, M,
+                        status = nativeOps.cudaSolverDsyevd(handle, jobz, uplo, M,
                                 (DoublePointer) xAPointer.getDevicePointer(), M,
                                 (DoublePointer) xRPointer.getDevicePointer(),
                                 new CudaPointer(workspace).asDoublePointer(), worksize,

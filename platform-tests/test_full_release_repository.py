@@ -67,8 +67,10 @@ class FullRepositoryTest(unittest.TestCase):
         self.assertEqual(arm64, {key for key in expected if key[0] == "linux-arm64-cuda-13-1"})
         self.assertIn(("linux-arm64-vulkan", "base"), expected)
         self.assertIn(("linux-arm64-vulkan-mlir", "compile"), expected)
-        self.assertEqual(68, len(expected - arm64))
-        self.assertEqual(71, len(expected))
+        self.assertIn(("windows-arm64-cuda-13-5", "base"), expected)
+        self.assertIn(("windows-arm64-cuda-13-5", "compile"), expected)
+        self.assertEqual(70, len(expected - arm64))
+        self.assertEqual(73, len(expected))
         self.assertEqual(len(expected), len(rows))
         self.assertEqual(expected, {(row["shard"], row["variant"]) for row in rows})
         self.assertEqual(len(rows), len({row["artifactId"] for row in rows}))
@@ -83,9 +85,11 @@ class FullRepositoryTest(unittest.TestCase):
     def test_receipts_require_complete_same_source_same_run_matrix(self):
         workers = self.receipts()
         found = full.inspect_workers(workers, self.plan, VERSION, COMMIT, RUN)
-        self.assertEqual(71, len(found))
+        self.assertEqual(73, len(found))
         for variant in ("base", "cudnn", "compile"):
             self.assertIn(("linux-arm64-cuda-13-1", variant), found)
+        for variant in ("base", "compile"):
+            self.assertIn(("windows-arm64-cuda-13-5", variant), found)
         receipt = next(workers.rglob("worker-config.json"))
         original = full.load_json(receipt)
         for field, value in (("commit", "b" * 40), ("releaseVersion", "1.0.0-SNAPSHOT"),
@@ -171,11 +175,11 @@ class FullRepositoryTest(unittest.TestCase):
                 patch.object(full.driver, "attest_classifier_archive_contract") as archives:
             local = self.root / "m2"
             inventory = full.seed_native(found, self.plan, local, VERSION)
-        self.assertEqual(71, variants.call_count)
+        self.assertEqual(73, variants.call_count)
         self.assertEqual(len(expected), archives.call_count)
         self.assertTrue(expected.issubset({Path(p) for p in inventory}))
         self.assertFalse(any("/libnd4j/" in p for p in inventory))
-        for cuda in ("12.6", "12.9", "13.1"):
+        for cuda in ("12.6", "12.9", "13.1", "13.5"):
             self.assertIn(f"nd4j-cuda-{cuda}-backend-common", owners)
         self.assertTrue(all((local / path).is_file() for path in inventory))
 
@@ -215,8 +219,8 @@ class FullRepositoryTest(unittest.TestCase):
                             "1.0.0-SNAPSHOT", {}, self.plan)
         targets = [call.args[0][-1] for call in run.call_args_list
                    if call.args[0][:2] == ["bash", "./change-cuda-versions.sh"]]
-        self.assertEqual(["12.9", "12.6", "12.9", "13.1"], targets)
-        self.assertEqual(7, install.call_count)
+        self.assertEqual(["12.9", "12.6", "12.9", "13.1", "13.5"], targets)
+        self.assertEqual(8, install.call_count)
         for call in install.call_args_list[1:]:
             self.assertNotIn("--also-make", call.args[0])
             self.assertFalse(any(arg.startswith("-Djavacpp.platform=") for arg in call.args[0]))

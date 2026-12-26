@@ -1719,7 +1719,7 @@ def build_cross_platform(source: Path, build: dict, repository: Path, env: dict[
         cross_env["PATH"] = f"/opt/protoc-21.7/bin:{cross_env.get('PATH', '')}"
     cross_env.update({
         "DL4J_PLATFORM": platform,
-        "DL4J_OS": "windows" if platform == "windows-x86_64" else ("macos" if platform == "macosx-arm64" else "linux"),
+        "DL4J_OS": "windows" if platform.startswith("windows-") else ("macos" if platform == "macosx-arm64" else "linux"),
         "DL4J_MAVEN_GOAL": "install",
         "DL4J_MAVEN_REPOSITORY": str(repository),
         "DL4J_RELEASE_METADATA": "1" if build.get("releaseMetadata") else "0",

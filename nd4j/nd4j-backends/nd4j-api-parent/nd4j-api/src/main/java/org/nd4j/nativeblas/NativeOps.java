@@ -3930,4 +3930,305 @@ public interface NativeOps {
    */
   String getPlanFingerprintJson(Pointer planHandle);
 
+  // ── Direct CUDA runtime / cuBLAS / cuSOLVER bridge (implemented natively by Nd4jCuda) ──
+
+  default int cudaGetDeviceCountRaw(IntPointer count) {
+    throw new UnsupportedOperationException("cudaGetDeviceCountRaw requires a CUDA backend");
+  }
+
+  default String cudaGetErrorStringRaw(int errorCode) {
+    throw new UnsupportedOperationException("cudaGetErrorStringRaw requires a CUDA backend");
+  }
+
+  default int cudaBlasSdot(Pointer handle, Pointer stream, int n,
+                           FloatPointer x, int incx, FloatPointer y, int incy, FloatPointer result) {
+    throw new UnsupportedOperationException("cudaBlasSdot requires a CUDA backend");
+  }
+
+  default int cudaBlasDdot(Pointer handle, Pointer stream, int n,
+                           DoublePointer x, int incx, DoublePointer y, int incy, DoublePointer result) {
+    throw new UnsupportedOperationException("cudaBlasDdot requires a CUDA backend");
+  }
+
+  default int cudaBlasSnrm2(Pointer handle, Pointer stream, int n,
+                            FloatPointer x, int incx, FloatPointer result) {
+    throw new UnsupportedOperationException("cudaBlasSnrm2 requires a CUDA backend");
+  }
+
+  default int cudaBlasDnrm2(Pointer handle, Pointer stream, int n,
+                            DoublePointer x, int incx, DoublePointer result) {
+    throw new UnsupportedOperationException("cudaBlasDnrm2 requires a CUDA backend");
+  }
+
+  default int cudaBlasIsamax(Pointer handle, Pointer stream, int n,
+                             FloatPointer x, int incx, IntPointer result) {
+    throw new UnsupportedOperationException("cudaBlasIsamax requires a CUDA backend");
+  }
+
+  default int cudaBlasIdamax(Pointer handle, Pointer stream, int n,
+                             DoublePointer x, int incx, IntPointer result) {
+    throw new UnsupportedOperationException("cudaBlasIdamax requires a CUDA backend");
+  }
+
+  default int cudaBlasSswap(Pointer handle, Pointer stream, int n,
+                            FloatPointer x, int incx, FloatPointer y, int incy) {
+    throw new UnsupportedOperationException("cudaBlasSswap requires a CUDA backend");
+  }
+
+  default int cudaBlasDswap(Pointer handle, Pointer stream, int n,
+                            DoublePointer x, int incx, DoublePointer y, int incy) {
+    throw new UnsupportedOperationException("cudaBlasDswap requires a CUDA backend");
+  }
+
+  default int cudaBlasScopy(Pointer handle, Pointer stream, int n,
+                            FloatPointer x, int incx, FloatPointer y, int incy) {
+    throw new UnsupportedOperationException("cudaBlasScopy requires a CUDA backend");
+  }
+
+  default int cudaBlasDcopy(Pointer handle, Pointer stream, int n,
+                            DoublePointer x, int incx, DoublePointer y, int incy) {
+    throw new UnsupportedOperationException("cudaBlasDcopy requires a CUDA backend");
+  }
+
+  default int cudaBlasSscal(Pointer handle, Pointer stream, int n,
+                            float alpha, FloatPointer x, int incx) {
+    throw new UnsupportedOperationException("cudaBlasSscal requires a CUDA backend");
+  }
+
+  default int cudaBlasDscal(Pointer handle, Pointer stream, int n,
+                            double alpha, DoublePointer x, int incx) {
+    throw new UnsupportedOperationException("cudaBlasDscal requires a CUDA backend");
+  }
+
+  default int cudaBlasSgemv(Pointer handle, Pointer stream, int trans, int m, int n,
+                            float alpha, FloatPointer A, int lda,
+                            FloatPointer x, int incx, float beta, FloatPointer y, int incy) {
+    throw new UnsupportedOperationException("cudaBlasSgemv requires a CUDA backend");
+  }
+
+  default int cudaBlasDgemv(Pointer handle, Pointer stream, int trans, int m, int n,
+                            double alpha, DoublePointer A, int lda,
+                            DoublePointer x, int incx, double beta, DoublePointer y, int incy) {
+    throw new UnsupportedOperationException("cudaBlasDgemv requires a CUDA backend");
+  }
+
+  default int cudaBlasHgemm(Pointer handle, Pointer stream, int transA, int transB,
+                            int m, int n, int k, float alpha,
+                            Pointer A, int lda, Pointer B, int ldb,
+                            float beta, Pointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasHgemm requires a CUDA backend");
+  }
+
+  default int cudaBlasSgemm(Pointer handle, Pointer stream, int transA, int transB,
+                            int m, int n, int k, float alpha,
+                            FloatPointer A, int lda, FloatPointer B, int ldb,
+                            float beta, FloatPointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasSgemm requires a CUDA backend");
+  }
+
+  default int cudaBlasDgemm(Pointer handle, Pointer stream, int transA, int transB,
+                            int m, int n, int k, double alpha,
+                            DoublePointer A, int lda, DoublePointer B, int ldb,
+                            double beta, DoublePointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasDgemm requires a CUDA backend");
+  }
+
+  default int cudaBlasSsymm(Pointer handle, Pointer stream, int side, int uplo,
+                            int m, int n, float alpha,
+                            FloatPointer A, int lda, FloatPointer B, int ldb,
+                            float beta, FloatPointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasSsymm requires a CUDA backend");
+  }
+
+  default int cudaBlasDsymm(Pointer handle, Pointer stream, int side, int uplo,
+                            int m, int n, double alpha,
+                            DoublePointer A, int lda, DoublePointer B, int ldb,
+                            double beta, DoublePointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasDsymm requires a CUDA backend");
+  }
+
+  default int cudaBlasSsyrk(Pointer handle, Pointer stream, int uplo, int trans,
+                            int n, int k, float alpha,
+                            FloatPointer A, int lda, float beta, FloatPointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasSsyrk requires a CUDA backend");
+  }
+
+  default int cudaBlasDsyrk(Pointer handle, Pointer stream, int uplo, int trans,
+                            int n, int k, double alpha,
+                            DoublePointer A, int lda, double beta, DoublePointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasDsyrk requires a CUDA backend");
+  }
+
+  default int cudaBlasDsyr2k(Pointer handle, Pointer stream, int uplo, int trans,
+                             int n, int k, double alpha,
+                             DoublePointer A, int lda, DoublePointer B, int ldb,
+                             double beta, DoublePointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasDsyr2k requires a CUDA backend");
+  }
+
+  default int cudaBlasDtrmm(Pointer handle, Pointer stream, int side, int uplo,
+                            int transA, int diag, int m, int n, double alpha,
+                            DoublePointer A, int lda, DoublePointer B, int ldb,
+                            DoublePointer C, int ldc) {
+    throw new UnsupportedOperationException("cudaBlasDtrmm requires a CUDA backend");
+  }
+
+  default int cudaBlasStrsm(Pointer handle, Pointer stream, int side, int uplo,
+                            int transA, int diag, int m, int n, float alpha,
+                            FloatPointer A, int lda, FloatPointer B, int ldb) {
+    throw new UnsupportedOperationException("cudaBlasStrsm requires a CUDA backend");
+  }
+
+  default int cudaBlasDtrsm(Pointer handle, Pointer stream, int side, int uplo,
+                            int transA, int diag, int m, int n, double alpha,
+                            DoublePointer A, int lda, DoublePointer B, int ldb) {
+    throw new UnsupportedOperationException("cudaBlasDtrsm requires a CUDA backend");
+  }
+
+  default int cudaSolverSetStream(Pointer handle, Pointer stream) {
+    throw new UnsupportedOperationException("cudaSolverSetStream requires a CUDA backend");
+  }
+
+  default int cudaSolverSgetrfBufferSize(Pointer handle, int m, int n,
+                                         FloatPointer A, int lda, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverSgetrfBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverSgetrf(Pointer handle, int m, int n,
+                               FloatPointer A, int lda, FloatPointer workspace,
+                               IntPointer devIpiv, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSgetrf requires a CUDA backend");
+  }
+
+  default int cudaSolverDgetrfBufferSize(Pointer handle, int m, int n,
+                                         DoublePointer A, int lda, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverDgetrfBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverDgetrf(Pointer handle, int m, int n,
+                               DoublePointer A, int lda, DoublePointer workspace,
+                               IntPointer devIpiv, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDgetrf requires a CUDA backend");
+  }
+
+  default int cudaSolverSgeqrfBufferSize(Pointer handle, int m, int n,
+                                         FloatPointer A, int lda, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverSgeqrfBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverSgeqrf(Pointer handle, int m, int n,
+                               FloatPointer A, int lda, FloatPointer tau,
+                               FloatPointer workspace, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSgeqrf requires a CUDA backend");
+  }
+
+  default int cudaSolverDgeqrfBufferSize(Pointer handle, int m, int n,
+                                         DoublePointer A, int lda, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverDgeqrfBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverDgeqrf(Pointer handle, int m, int n,
+                               DoublePointer A, int lda, DoublePointer tau,
+                               DoublePointer workspace, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDgeqrf requires a CUDA backend");
+  }
+
+  default int cudaSolverSorgqrBufferSize(Pointer handle, int m, int n, int k,
+                                         FloatPointer A, int lda, FloatPointer tau, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverSorgqrBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverSorgqr(Pointer handle, int m, int n, int k,
+                               FloatPointer A, int lda, FloatPointer tau,
+                               FloatPointer workspace, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSorgqr requires a CUDA backend");
+  }
+
+  default int cudaSolverDorgqrBufferSize(Pointer handle, int m, int n, int k,
+                                         DoublePointer A, int lda, DoublePointer tau, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverDorgqrBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverDorgqr(Pointer handle, int m, int n, int k,
+                               DoublePointer A, int lda, DoublePointer tau,
+                               DoublePointer workspace, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDorgqr requires a CUDA backend");
+  }
+
+  default int cudaSolverSpotrfBufferSize(Pointer handle, int uplo, int n,
+                                         FloatPointer A, int lda, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverSpotrfBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverSpotrf(Pointer handle, int uplo, int n,
+                               FloatPointer A, int lda, FloatPointer workspace, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSpotrf requires a CUDA backend");
+  }
+
+  default int cudaSolverDpotrfBufferSize(Pointer handle, int uplo, int n,
+                                         DoublePointer A, int lda, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverDpotrfBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverDpotrf(Pointer handle, int uplo, int n,
+                               DoublePointer A, int lda, DoublePointer workspace, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDpotrf requires a CUDA backend");
+  }
+
+  default int cudaSolverSgetrs(Pointer handle, int trans, int n, int nrhs,
+                               FloatPointer A, int lda, IntPointer devIpiv,
+                               FloatPointer B, int ldb, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSgetrs requires a CUDA backend");
+  }
+
+  default int cudaSolverDgetrs(Pointer handle, int trans, int n, int nrhs,
+                               DoublePointer A, int lda, IntPointer devIpiv,
+                               DoublePointer B, int ldb, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDgetrs requires a CUDA backend");
+  }
+
+  default int cudaSolverSgesvdBufferSize(Pointer handle, int m, int n, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverSgesvdBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverSgesvd(Pointer handle, int jobu, int jobvt, int m, int n,
+                               FloatPointer A, int lda, FloatPointer S,
+                               FloatPointer U, int ldu, FloatPointer VT, int ldvt,
+                               FloatPointer work, int lwork, FloatPointer rwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSgesvd requires a CUDA backend");
+  }
+
+  default int cudaSolverDgesvdBufferSize(Pointer handle, int m, int n, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverDgesvdBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverDgesvd(Pointer handle, int jobu, int jobvt, int m, int n,
+                               DoublePointer A, int lda, DoublePointer S,
+                               DoublePointer U, int ldu, DoublePointer VT, int ldvt,
+                               DoublePointer work, int lwork, DoublePointer rwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDgesvd requires a CUDA backend");
+  }
+
+  default int cudaSolverSsyevdBufferSize(Pointer handle, int jobz, int uplo, int n,
+                                         FloatPointer A, int lda, FloatPointer W, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverSsyevdBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverSsyevd(Pointer handle, int jobz, int uplo, int n,
+                               FloatPointer A, int lda, FloatPointer W,
+                               FloatPointer work, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverSsyevd requires a CUDA backend");
+  }
+
+  default int cudaSolverDsyevdBufferSize(Pointer handle, int jobz, int uplo, int n,
+                                         DoublePointer A, int lda, DoublePointer W, IntPointer lwork) {
+    throw new UnsupportedOperationException("cudaSolverDsyevdBufferSize requires a CUDA backend");
+  }
+
+  default int cudaSolverDsyevd(Pointer handle, int jobz, int uplo, int n,
+                               DoublePointer A, int lda, DoublePointer W,
+                               DoublePointer work, int lwork, IntPointer devInfo) {
+    throw new UnsupportedOperationException("cudaSolverDsyevd requires a CUDA backend");
+  }
+
 }

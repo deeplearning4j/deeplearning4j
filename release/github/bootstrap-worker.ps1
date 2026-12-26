@@ -6,9 +6,16 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-ExecutionPolicy Bypass -Scope Process -Force
 
+$isWindowsArm64 = $Shard -like 'windows-arm64-*'
+
 choco install -y --no-progress cmake git maven ninja temurin11 7zip
-rustup toolchain install stable-x86_64-pc-windows-gnu
-rustup default stable-x86_64-pc-windows-gnu
+if ($isWindowsArm64) {
+  rustup toolchain install stable-aarch64-pc-windows-msvc
+  rustup default stable-aarch64-pc-windows-msvc
+} else {
+  rustup toolchain install stable-x86_64-pc-windows-gnu
+  rustup default stable-x86_64-pc-windows-gnu
+}
 if (-not (Get-Command cbindgen -ErrorAction SilentlyContinue)) {
   cargo install --locked cbindgen
 }
@@ -16,47 +23,49 @@ $gitBash = 'C:\Program Files\Git\bin\bash.exe'
 if (-not (Test-Path -LiteralPath $gitBash)) {
   throw "Git Bash was not installed at $gitBash"
 }
-# The MSYS2 setup action installs the pinned MINGW64 toolchain before this
-# script runs. Prefer that root explicitly; falling back to PATH is allowed
-# for older callers, but never mix gcc and g++ from different installations.
-$preferredMingwPath = 'C:\msys64\mingw64\bin'
-$preferredGcc = Join-Path $preferredMingwPath 'gcc.exe'
-$gccCommand = Get-Command gcc.exe -ErrorAction SilentlyContinue
-$gccPath = if (Test-Path -LiteralPath $preferredGcc) {
-  $preferredGcc
-} elseif ($gccCommand) {
-  $gccCommand.Source
-} else {
-  $null
-}
-if ([string]::IsNullOrWhiteSpace($gccPath)) {
-  throw 'Pinned MSYS2 MinGW64 gcc.exe was not found; toolchain setup did not complete'
-}
-$mingwPath = Split-Path -Parent $gccPath
-$gxxPath = Join-Path $mingwPath 'g++.exe'
-if (-not (Test-Path -LiteralPath $gxxPath)) {
-  throw "MinGW g++.exe is missing beside gcc.exe at $mingwPath"
-}
-$mingwTarget = (& $gccPath -dumpmachine | Out-String).Trim()
-if ($mingwTarget -notmatch '^x86_64-w64-mingw32') {
-  throw "Expected an x86_64 MinGW compiler, got '$mingwTarget' from $gccPath"
-}
-$runtimeNames = @('libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll')
-$missingRuntime = @($runtimeNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $mingwPath $_)) })
-if ($missingRuntime.Count -gt 0) {
-  throw "MinGW runtime is incomplete under ${mingwPath}: $($missingRuntime -join ', ')"
-}
-$msysRoot = Split-Path -Parent (Split-Path -Parent $mingwPath)
-$msysPath = Join-Path $msysRoot 'usr\bin'
-if (Test-Path -LiteralPath $msysPath) {
-  Add-Content -Path $env:GITHUB_PATH -Value $msysPath
-}
-Add-Content -Path $env:GITHUB_PATH -Value $mingwPath
 Add-Content -Path $env:GITHUB_ENV -Value "DL4J_BASH_EXE=$gitBash"
-Add-Content -Path $env:GITHUB_ENV -Value "DL4J_MINGW_BIN=$mingwPath"
-Add-Content -Path $env:GITHUB_ENV -Value "DL4J_MINGW_GCC=$gccPath"
-Add-Content -Path $env:GITHUB_ENV -Value "DL4J_MINGW_GXX=$gxxPath"
-Write-Host "[dl4j-bootstrap] mingw-target=$mingwTarget gcc=$gccPath gxx=$gxxPath"
+if (-not $isWindowsArm64) {
+  # The MSYS2 setup action installs the pinned MINGW64 toolchain before this
+  # script runs. Prefer that root explicitly; falling back to PATH is allowed
+  # for older callers, but never mix gcc and g++ from different installations.
+  $preferredMingwPath = 'C:\msys64\mingw64\bin'
+  $preferredGcc = Join-Path $preferredMingwPath 'gcc.exe'
+  $gccCommand = Get-Command gcc.exe -ErrorAction SilentlyContinue
+  $gccPath = if (Test-Path -LiteralPath $preferredGcc) {
+    $preferredGcc
+  } elseif ($gccCommand) {
+    $gccCommand.Source
+  } else {
+    $null
+  }
+  if ([string]::IsNullOrWhiteSpace($gccPath)) {
+    throw 'Pinned MSYS2 MinGW64 gcc.exe was not found; toolchain setup did not complete'
+  }
+  $mingwPath = Split-Path -Parent $gccPath
+  $gxxPath = Join-Path $mingwPath 'g++.exe'
+  if (-not (Test-Path -LiteralPath $gxxPath)) {
+    throw "MinGW g++.exe is missing beside gcc.exe at $mingwPath"
+  }
+  $mingwTarget = (& $gccPath -dumpmachine | Out-String).Trim()
+  if ($mingwTarget -notmatch '^x86_64-w64-mingw32') {
+    throw "Expected an x86_64 MinGW compiler, got '$mingwTarget' from $gccPath"
+  }
+  $runtimeNames = @('libstdc++-6.dll', 'libgcc_s_seh-1.dll', 'libwinpthread-1.dll')
+  $missingRuntime = @($runtimeNames | Where-Object { -not (Test-Path -LiteralPath (Join-Path $mingwPath $_)) })
+  if ($missingRuntime.Count -gt 0) {
+    throw "MinGW runtime is incomplete under ${mingwPath}: $($missingRuntime -join ', ')"
+  }
+  $msysRoot = Split-Path -Parent (Split-Path -Parent $mingwPath)
+  $msysPath = Join-Path $msysRoot 'usr\bin'
+  if (Test-Path -LiteralPath $msysPath) {
+    Add-Content -Path $env:GITHUB_PATH -Value $msysPath
+  }
+  Add-Content -Path $env:GITHUB_PATH -Value $mingwPath
+  Add-Content -Path $env:GITHUB_ENV -Value "DL4J_MINGW_BIN=$mingwPath"
+  Add-Content -Path $env:GITHUB_ENV -Value "DL4J_MINGW_GCC=$gccPath"
+  Add-Content -Path $env:GITHUB_ENV -Value "DL4J_MINGW_GXX=$gxxPath"
+  Write-Host "[dl4j-bootstrap] mingw-target=$mingwTarget gcc=$gccPath gxx=$gxxPath"
+}
 
 # Use the exact upstream host compiler for schema generation. The MinGW-built
 # flatc from the same source tree has crashed while executing on hosted Windows
@@ -90,9 +99,17 @@ Write-Host "[dl4j-bootstrap] flatc=$flatcVersion path=$flatcPath"
   if (-not (Test-Path -LiteralPath $vsWhere)) {
     throw "Visual Studio locator was not found at $vsWhere"
   }
-  $vsInstall = (& $vsWhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+  $vsRequiredComponent = if ($isWindowsArm64) {
+    'Microsoft.VisualStudio.Component.VC.Tools.ARM64'
+  } else {
+    'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+  }
+  $vsInstall = (& $vsWhere -latest -products '*' -version '[17.0,18.0)' -requires $vsRequiredComponent -property installationPath | Select-Object -First 1)
+  if (-not $vsInstall -and $isWindowsArm64) {
+    $vsInstall = (& $vsWhere -latest -products '*' -requires $vsRequiredComponent -property installationPath | Select-Object -First 1)
+  }
   if (-not $vsInstall) {
-    throw 'Visual Studio 2022 C++ Build Tools installation was not found'
+    throw "Visual Studio C++ Build Tools installation with $vsRequiredComponent was not found"
   }
   $vcVarsVersion = $null
   if ($Shard -match 'cuda-(12-6|13-1)') {
@@ -132,9 +149,18 @@ Write-Host "[dl4j-bootstrap] flatc=$flatcVersion path=$flatcPath"
     }
     $vcVarsVersion = $cudaSupportedToolsetVersion
   }
-  $vcVars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
+  $vcVars = if ($isWindowsArm64) {
+    $nativeArm64Vars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvarsarm64.bat'
+    if (Test-Path -LiteralPath $nativeArm64Vars) {
+      $nativeArm64Vars
+    } else {
+      Join-Path $vsInstall 'VC\Auxiliary\Build\vcvarsamd64_arm64.bat'
+    }
+  } else {
+    Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
+  }
   if (-not (Test-Path -LiteralPath $vcVars)) {
-    throw "Visual Studio x64 environment script was not found at $vcVars"
+    throw "Visual Studio environment script was not found at $vcVars"
   }
   $originalPathSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
   foreach ($pathEntry in ($env:PATH -split ';')) {
@@ -188,8 +214,10 @@ Write-Host "[dl4j-bootstrap] flatc=$flatcVersion path=$flatcPath"
   }
   Write-Host "[dl4j-bootstrap] visual-studio=$vsInstall cl=$((Get-Command cl.exe).Source)"
 
-if ($Shard -match 'cuda-(12-([69])|13-1)' -or $Shard -match 'zluda') {
-  $cudaVersion = if ($Shard -match '13-1') {
+if ($Shard -match 'cuda-(12-([69])|13-[15])' -or $Shard -match 'zluda') {
+  $cudaVersion = if ($Shard -match '13-5') {
+    '13.5'
+  } elseif ($Shard -match '13-1') {
     '13.1'
   } elseif ($Shard -match '12-6') {
     '12.6'
@@ -197,7 +225,46 @@ if ($Shard -match 'cuda-(12-([69])|13-1)' -or $Shard -match 'zluda') {
     '12.9'
   }
   $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$cudaVersion"
-  if ($cudaVersion -eq '13.1') {
+  if ($cudaVersion -eq '13.5' -and $isWindowsArm64) {
+    # NVIDIA CUDA 13.5.0 redistrib_13.5.0.json (2026-11-04) — official windows-arm64 archives.
+    New-Item -ItemType Directory -Force -Path $cudaPath | Out-Null
+    $cudaRedistBase = 'https://developer.download.nvidia.com/compute/cuda/redist'
+    $cudaArm64Packages = @(
+      @{ Path = 'cccl/windows-arm64/cccl-windows-arm64-13.3.5.0.6-archive.zip'; Sha256 = 'b640d71365ed2f0c70de918f41ded5e84474f773cefeff094f395c5d1e5a7a53' }
+      @{ Path = 'cuda_crt/windows-arm64/cuda_crt-windows-arm64-13.5.37-archive.zip'; Sha256 = 'd473996aed38f077a59fdf3bae637da5f424dc41dc3db26a7eedf3f5710d2144' }
+      @{ Path = 'cuda_cudart/windows-arm64/cuda_cudart-windows-arm64-13.5.37-archive.zip'; Sha256 = '2327bb5c60b24dfdfec4ab12504afc32d93eb22b35c116d1ba8a6f63648e2376' }
+      @{ Path = 'cuda_nvcc/windows-arm64/cuda_nvcc-windows-arm64-13.5.37-archive.zip'; Sha256 = '95257306e88e163f6c23ddba8708111db0422ec18b7901e121bfe21acff5ea98' }
+      @{ Path = 'cuda_nvml_dev/windows-arm64/cuda_nvml_dev-windows-arm64-13.5.37-archive.zip'; Sha256 = 'b163899dc00918585c3bcaf578f1804a306dc534dbb893f65073206767e34d81' }
+      @{ Path = 'cuda_nvrtc/windows-arm64/cuda_nvrtc-windows-arm64-13.5.37-archive.zip'; Sha256 = '273de63a64bbea79e657693d8c2a7157e3ab6b94048ea757055f625f47235b55' }
+      @{ Path = 'libcublas/windows-arm64/libcublas-windows-arm64-13.10.0.20-archive.zip'; Sha256 = '346c7a5a18b2b1955b48d8a9daf7b7090eba3175e3b721538b2b41ac61954685' }
+      @{ Path = 'libcufft/windows-arm64/libcufft-windows-arm64-12.5.0.14-archive.zip'; Sha256 = '96d6b5496e3a1ed692f079338ef4c5f393f4652cce72088b8e5ea2beebfcdc32' }
+      @{ Path = 'libcurand/windows-arm64/libcurand-windows-arm64-10.4.5.25-archive.zip'; Sha256 = '39495f3b4073236b8ad906ab22c3413192da76885ded7cf9be2d8aab17936f96' }
+      @{ Path = 'libcusolver/windows-arm64/libcusolver-windows-arm64-12.4.1.2-archive.zip'; Sha256 = 'f973a0b1c5507068fac63d9c57667ed3dbb07c3d8ba25d7d7a403c799f9814dd' }
+      @{ Path = 'libcusparse/windows-arm64/libcusparse-windows-arm64-12.9.4.2-archive.zip'; Sha256 = 'd01a5dbbabf5fa37f20b83481952ad0550c9713fd28b1bc9eb53ae980604323a' }
+      @{ Path = 'libnvfatbin/windows-arm64/libnvfatbin-windows-arm64-13.5.37-archive.zip'; Sha256 = '354eae8b0cdee659d107547c6438cfb67dcd5c6482e0a27ff80b086c1f0247a3' }
+      @{ Path = 'libnvjitlink/windows-arm64/libnvjitlink-windows-arm64-13.5.37-archive.zip'; Sha256 = '2a025b50ddb9a83e5da6031bfa0755fababe6062af254df84c95b5cfdb9eff36' }
+      @{ Path = 'libnvptxcompiler/windows-arm64/libnvptxcompiler-windows-arm64-13.5.37-archive.zip'; Sha256 = '678b11ef15fe634a89214b4c2d9fba620b5e64ba225475797374a344a0486206' }
+      @{ Path = 'libnvvm/windows-arm64/libnvvm-windows-arm64-13.5.37-archive.zip'; Sha256 = '69c107867727c4bc2d52c4db8307256ec6f5207eeb466526d774bd8bc390208e' }
+    )
+    foreach ($pkg in $cudaArm64Packages) {
+      $pkgName = [System.IO.Path]::GetFileNameWithoutExtension($pkg.Path)
+      $pkgZip = Join-Path $env:RUNNER_TEMP "$pkgName.zip"
+      $pkgDir = Join-Path $env:RUNNER_TEMP $pkgName
+      Invoke-WebRequest "$cudaRedistBase/$($pkg.Path)" -OutFile $pkgZip -UseBasicParsing
+      $actualSha256 = (Get-FileHash -LiteralPath $pkgZip -Algorithm SHA256).Hash.ToLowerInvariant()
+      if ($actualSha256 -ne $pkg.Sha256) {
+        throw "CUDA 13.5.0 windows-arm64 package $($pkg.Path) SHA-256 mismatch: expected $($pkg.Sha256), got $actualSha256"
+      }
+      Remove-Item -LiteralPath $pkgDir -Recurse -Force -ErrorAction SilentlyContinue
+      Expand-Archive -LiteralPath $pkgZip -DestinationPath $pkgDir -Force
+      $pkgRoot = Get-ChildItem -LiteralPath $pkgDir -Directory | Select-Object -First 1
+      if ($null -eq $pkgRoot) {
+        throw "CUDA 13.5.0 archive $($pkg.Path) did not contain a redistribution root"
+      }
+      Copy-Item "$($pkgRoot.FullName)\*" $cudaPath -Recurse -Force
+      Remove-Item -LiteralPath $pkgDir,$pkgZip -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  } elseif ($cudaVersion -eq '13.1') {
     $cudaInstaller = Join-Path $env:RUNNER_TEMP 'cuda_13.1.2_windows_network.exe'
     $cudaInstallerUrl = 'https://developer.download.nvidia.com/compute/cuda/13.1.2/network_installers/cuda_13.1.2_windows_network.exe'
     $cudaInstallerMd5 = '2d5ebeee9c16f9fbe7186ac663bc0d58'
@@ -265,6 +332,10 @@ if ($Shard -match 'cuda-(12-([69])|13-1)' -or $Shard -match 'zluda') {
     '13.1' {
       $sparseVersion = '12.7.3.1'
       $sparseSha256 = '602cf803627f75a2b123bbf7bf735389721274d0ad486697b43c1f1f74eb29cf'
+    }
+    '13.5' {
+      $sparseVersion = '12.9.4.2'
+      $sparseSha256 = 'd01a5dbbabf5fa37f20b83481952ad0550c9713fd28b1bc9eb53ae980604323a'
     }
     default { throw "No cuSPARSE redistribution is pinned for CUDA $cudaVersion" }
   }

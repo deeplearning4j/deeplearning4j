@@ -2,7 +2,6 @@ open module nd4j.cuda.backend.common {
     requires static lombok;
     requires org.apache.commons.lang3;
     requires commons.math3;
-    requires org.bytedeco.cuda;
     requires org.bytedeco.javacpp;
     requires org.slf4j;
     requires flatbuffers.java;
