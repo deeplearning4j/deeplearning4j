@@ -5986,10 +5986,13 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
           }
           return true;
         };
-        // Retype aligned Q4_K weights (i8 -> i32) to bypass MLIR's 8-bit storage emulation
-        // (4x redundant 32-bit loads + shift/mask), and activations (f16/f32 -> vector<4x...>)
-        // for 4x fewer activation LSU loads.
-        if (tryRetypeGgmlArg(1, 4, 4, "i32")) {
+        // Retype aligned Q4_K weights (i8 -> vector<2xi32> on 16-lane Mali subgroups for
+        // 1 contiguous 128B warp burst, or i32 on 32-lane GPUs), and activations (f16/f32
+        // -> vector<4x...>) for 4x fewer activation LSU loads.
+        const bool preferVec2I32 = (carried.device.subgroups && carried.device.subgroupSize == 16);
+        const bool retypedW = (preferVec2I32 && tryRetypeGgmlArg(1, 8, 8, "vector<2xi32>")) ||
+                              tryRetypeGgmlArg(1, 4, 4, "i32");
+        if (retypedW) {
           const DataType actDt = dispatch.slot.inputs[0].type;
           if (actDt == DataType::HALF && carried.device.fp16 && carried.device.storage16) {
             tryRetypeGgmlArg(0, 4, 8, "vector<4xf16>");
@@ -6888,6 +6891,9 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       } else if (planVulkanDynamicReduce(describedDispatch, stages, s, device, reduceGridX, reduceBlockSize)) {
         schedule.gridX = reduceGridX;
         schedule.blockSize = reduceBlockSize;
+      } else if (planVulkanStaticRmsNorm(dispatch, stages, s, device, normGridX, normBlockSize)) {
+        schedule.gridX = normGridX;
+        schedule.blockSize = normBlockSize;
       } else if (planVulkanDynamicNorm(describedDispatch, stages, s, device, normGridX, normBlockSize)) {
         schedule.gridX = normGridX;
         schedule.blockSize = normBlockSize;
@@ -7512,9 +7518,13 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
           }
           return true;
         };
-        if (aArgIdx != wArgIdx && tryRetypeRangeGgmlArg(wArgIdx, 4, 4, "i32")) {
+        const auto& rangeDev = members.front().slot.device;
+        const bool preferVec2I32 = (rangeDev.subgroups && rangeDev.subgroupSize == 16);
+        const bool retypedW = aArgIdx != wArgIdx &&
+                              ((preferVec2I32 && tryRetypeRangeGgmlArg(wArgIdx, 8, 8, "vector<2xi32>")) ||
+                               tryRetypeRangeGgmlArg(wArgIdx, 4, 4, "i32"));
+        if (retypedW) {
           const DataType actDt = members[0].slot.inputs[0].type;
-          const auto& rangeDev = members.front().slot.device;
           if (actDt == DataType::HALF && rangeDev.fp16 && rangeDev.storage16) {
             tryRetypeRangeGgmlArg(aArgIdx, 4, 8, "vector<4xf16>");
           } else if (actDt == DataType::FLOAT32) {

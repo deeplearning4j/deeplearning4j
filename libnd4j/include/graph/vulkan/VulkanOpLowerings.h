@@ -222,6 +222,14 @@ bool planVulkanGatedDeltaRule(const kernelspec::RowDispatch& d, const kernelspec
                               size_t stageIndex, const kernelspec::DeviceProfile& device,
                               VulkanGatedDeltaRulePlan& plan);
 
+/// Dispatch geometry shared by `VulkanSegmentRecorder` and `VulkanRmsNormToSpirv`:
+/// 1-subgroup zero-barrier fast path for static `rms_norm` / `skip_rms_norm` when
+/// `cols <= 128` and `(cols % subgroupSize) == 0` (eliminates 2 barriers, `sWarp`,
+/// and idle half-workgroups across Qwen3.5's 54 head-wise norms/token).
+bool planVulkanStaticRmsNorm(const kernelspec::RowDispatch& d, const kernelspec::KernelStages& stages,
+                             size_t stageIndex, const kernelspec::DeviceProfile& device,
+                             int64_t& outGridX, int64_t& outBlockSize);
+
 /// Dispatch geometry shared by `VulkanSegmentRecorder` and
 /// `VulkanCausalConv1dToSpirv`: collapses the multi-output stages of
 /// `causal_conv1d` / `causal_conv1d_with_prefix` (data output, prefix
