@@ -83,19 +83,32 @@ static SD_INLINE int32_t readScalarAsInt32(NDArray* arr, LongType idx = 0) {
 
 // ============================================================================
 // Constant packed INT8 weight cache (1 byte/weight — zero 4x FP32 expansion)
-// Layout: N-panels of width NR=8, each panel is [K, 8] int8_t row-major.
+// Layout: N-panels of width NR=4, K-blocked in 16-byte chunks:
+//   [numPanels, kBlocks, NR=4, kPackK=16] int8_t (64 B = 1 cache line / block).
+// Zero-padded from K to K_pad = kBlocks * 16 so inner loops have zero tail
+// branches and execute pure 16-byte SIMD dot products (ARM64 NEON vmull_s8 +
+// vpadalq_s16 = 8 MACs/cycle/core on Cortex-A72; vdotq_s32 on dotprod CPUs;
+// SSE2/AVX2 _mm_madd_epi16 on x86_64).
 // Also precomputes colSumB[j] = sum_{k=0..K-1} B_s8[k, j].
 // Thread-safe via intrusive atomic refcount (no shared_ptr).
 // ============================================================================
 
-constexpr int kPanelNR = 8;
+constexpr int kPanelNR = 4;
+constexpr int kPackK = 16;
+constexpr LongType kConvTileM = 64;
+
+static SD_INLINE LongType roundUpK(LongType K) {
+  return (K <= 0) ? 0 : ((K + kPackK - 1) / kPackK) * kPackK;
+}
 
 struct PackedInt8Weight {
   std::atomic<int> refs{1};
   LongType K = 0;
+  LongType Kpad = 0;
+  LongType kBlocks = 0;
   LongType N = 0;
   LongType numPanels = 0;
-  std::vector<int8_t> packed;   // [numPanels * K * kPanelNR]
+  std::vector<int8_t> packed;   // [numPanels * Kpad * kPanelNR]
   std::vector<int32_t> colSum;  // [N]
 
   void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
@@ -153,9 +166,11 @@ static PackedInt8Weight* packBMatrixKN(const uint8_t* raw, LongType K, LongType 
                                        bool isUint8, LongType strideK, LongType strideN) {
   auto* w = new PackedInt8Weight();
   w->K = K;
+  w->Kpad = roundUpK(K);
+  w->kBlocks = w->Kpad / kPackK;
   w->N = N;
   w->numPanels = (N + kPanelNR - 1) / kPanelNR;
-  w->packed.assign(static_cast<size_t>(w->numPanels * K * kPanelNR), 0);
+  w->packed.assign(static_cast<size_t>(w->numPanels * w->Kpad * kPanelNR), 0);
   w->colSum.assign(static_cast<size_t>(N), 0);
 
   const uint8_t xorMask = isUint8 ? 0x80u : 0x00u;
@@ -163,26 +178,30 @@ static PackedInt8Weight* packBMatrixKN(const uint8_t* raw, LongType K, LongType 
     const LongType j0 = p * kPanelNR;
     const LongType jEnd = std::min<LongType>(j0 + kPanelNR, N);
     const LongType panelCols = jEnd - j0;
-    int8_t* dst = w->packed.data() + p * K * kPanelNR;
-    int32_t sums[kPanelNR] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int8_t* dstPanel = w->packed.data() + p * w->Kpad * kPanelNR;
+    int32_t sums[kPanelNR] = {0, 0, 0, 0};
 
-    if (strideN == 1) {
-      for (LongType k = 0; k < K; ++k) {
-        const uint8_t* row = raw + k * strideK + j0;
-        int8_t* dp = dst + k * kPanelNR;
-        for (LongType c = 0; c < panelCols; ++c) {
-          const int8_t v = static_cast<int8_t>(row[c] ^ xorMask);
-          dp[c] = v;
-          sums[c] += static_cast<int32_t>(v);
+    for (LongType kb = 0; kb < w->kBlocks; ++kb) {
+      const LongType k0 = kb * kPackK;
+      const LongType kEnd = std::min<LongType>(k0 + kPackK, K);
+      const LongType kLen = kEnd - k0;
+      int8_t* dstBlock = dstPanel + kb * (kPanelNR * kPackK);
+      if (strideN == 1) {
+        for (LongType kk = 0; kk < kLen; ++kk) {
+          const uint8_t* row = raw + (k0 + kk) * strideK + j0;
+          for (LongType c = 0; c < panelCols; ++c) {
+            const int8_t v = static_cast<int8_t>(row[c] ^ xorMask);
+            dstBlock[c * kPackK + kk] = v;
+            sums[c] += static_cast<int32_t>(v);
+          }
         }
-      }
-    } else {
-      for (LongType k = 0; k < K; ++k) {
-        int8_t* dp = dst + k * kPanelNR;
-        for (LongType c = 0; c < panelCols; ++c) {
-          const int8_t v = static_cast<int8_t>(raw[k * strideK + (j0 + c) * strideN] ^ xorMask);
-          dp[c] = v;
-          sums[c] += static_cast<int32_t>(v);
+      } else {
+        for (LongType kk = 0; kk < kLen; ++kk) {
+          for (LongType c = 0; c < panelCols; ++c) {
+            const int8_t v = static_cast<int8_t>(raw[(k0 + kk) * strideK + (j0 + c) * strideN] ^ xorMask);
+            dstBlock[c * kPackK + kk] = v;
+            sums[c] += static_cast<int32_t>(v);
+          }
         }
       }
     }
@@ -194,12 +213,15 @@ static PackedInt8Weight* packBMatrixKN(const uint8_t* raw, LongType K, LongType 
 }
 
 static PackedInt8Weight* packWMatrixNK(const uint8_t* raw, LongType N, LongType K, bool isUint8) {
-  // raw is [N, K] contiguous row-major; transpose-pack into [numPanels, K, kPanelNR]
+  // raw is [N, K] contiguous row-major; pack directly in contiguous 16-byte K-chunks into
+  // [numPanels, kBlocks, NR=4, 16] with zero-padded K tail.
   auto* w = new PackedInt8Weight();
   w->K = K;
+  w->Kpad = roundUpK(K);
+  w->kBlocks = w->Kpad / kPackK;
   w->N = N;
   w->numPanels = (N + kPanelNR - 1) / kPanelNR;
-  w->packed.assign(static_cast<size_t>(w->numPanels * K * kPanelNR), 0);
+  w->packed.assign(static_cast<size_t>(w->numPanels * w->Kpad * kPanelNR), 0);
   w->colSum.assign(static_cast<size_t>(N), 0);
 
   const uint8_t xorMask = isUint8 ? 0x80u : 0x00u;
@@ -207,14 +229,24 @@ static PackedInt8Weight* packWMatrixNK(const uint8_t* raw, LongType N, LongType 
     const LongType j0 = p * kPanelNR;
     const LongType jEnd = std::min<LongType>(j0 + kPanelNR, N);
     const LongType panelCols = jEnd - j0;
-    int8_t* dst = w->packed.data() + p * K * kPanelNR;
+    int8_t* dstPanel = w->packed.data() + p * w->Kpad * kPanelNR;
     for (LongType c = 0; c < panelCols; ++c) {
       const uint8_t* srcRow = raw + (j0 + c) * K;
       int32_t sum = 0;
-      for (LongType k = 0; k < K; ++k) {
-        const int8_t v = static_cast<int8_t>(srcRow[k] ^ xorMask);
-        dst[k * kPanelNR + c] = v;
-        sum += static_cast<int32_t>(v);
+      for (LongType kb = 0; kb < w->kBlocks; ++kb) {
+        const LongType k0 = kb * kPackK;
+        const LongType kLen = std::min<LongType>(kPackK, K - k0);
+        int8_t* dst = dstPanel + kb * (kPanelNR * kPackK) + c * kPackK;
+        if (!isUint8 && kLen == kPackK) {
+          std::memcpy(dst, srcRow + k0, kPackK);
+          for (LongType kk = 0; kk < kPackK; ++kk) sum += static_cast<int32_t>(dst[kk]);
+        } else {
+          for (LongType kk = 0; kk < kLen; ++kk) {
+            const int8_t v = static_cast<int8_t>(srcRow[k0 + kk] ^ xorMask);
+            dst[kk] = v;
+            sum += static_cast<int32_t>(v);
+          }
+        }
       }
       w->colSum[static_cast<size_t>(j0 + c)] = sum;
     }
@@ -261,19 +293,20 @@ static PackedInt8Weight* getOrPackConstantWeight(const uint8_t* raw, LongType K,
 }
 
 // ============================================================================
-// Core u8 x s8 -> s32 GEMM microkernel (4x8 panel) + optional FP32 epilogue
+// Core s8 x s8 -> s32 GEMM microkernel (4x4 panel, K_pad=16*kBlocks) + optional FP32 epilogue
 //
 // Computes for each (i in 0..M-1, j in 0..N-1):
-//   acc = sum_{k=0..K-1} A_u8[i, k] * B_s8[k, j]
-//       - azp[i] * colSumB[j] - bzp[j] * rowSumA[i] + K * azp[i] * bzp[j]
+//   acc = sum_{k=0..K-1} A_s8[i, k] * B_s8[k, j]
+//       - azpEff[i] * colSumB[j] - bzpEff[j] * rowSumA[i] + K * azpEff[i] * bzpEff[j]
 // Output layout:
-//   rowMajorOut == true  -> out[i * N + j]
-//   rowMajorOut == false -> out[j * M + i]  (direct NCW/NCHW [Cout, outPos] write!)
+//   rowMajorOut == true  -> out[i * outColStride + j]
+//   rowMajorOut == false -> out[j * outColStride + i]  (direct NCW/NCHW [Cout, outPos] write!)
 // ============================================================================
 
 struct GemmEpilogue {
   bool fusedFloat = false;
   bool rowMajorOut = true;
+  LongType outColStride = 0;        // N when rowMajorOut==true, full M when rowMajorOut==false
   int32_t* outI32 = nullptr;
   float* outF32 = nullptr;
   const int32_t* azpRow = nullptr;  // length M or null (use azpScalar)
@@ -290,7 +323,7 @@ struct GemmEpilogue {
   bool hasBiasScalar = false;
 };
 
-static SD_INLINE void storeCell(const GemmEpilogue& ep, LongType M, LongType N, LongType K,
+static SD_INLINE void storeCell(const GemmEpilogue& ep, LongType K,
                                 LongType i, LongType j, int32_t dot, int32_t colSumBj) {
   const int32_t azp = ep.azpRow ? ep.azpRow[i] : ep.azpScalar;
   const int32_t bzp = ep.bzpCol ? ep.bzpCol[j] : ep.bzpScalar;
@@ -298,7 +331,7 @@ static SD_INLINE void storeCell(const GemmEpilogue& ep, LongType M, LongType N, 
   if (bzp != 0) {
     val -= bzp * ep.rowSumA[i] - static_cast<int32_t>(K) * azp * bzp;
   }
-  const LongType outIdx = ep.rowMajorOut ? (i * N + j) : (j * M + i);
+  const LongType outIdx = ep.rowMajorOut ? (i * ep.outColStride + j) : (j * ep.outColStride + i);
   if (ep.fusedFloat) {
     const float scA = ep.aScaleRow ? ep.aScaleRow[i] : ep.aScaleScalar;
     const float scB = ep.bScaleCol ? ep.bScaleCol[j] : ep.bScaleScalar;
@@ -314,267 +347,475 @@ static SD_INLINE void storeCell(const GemmEpilogue& ep, LongType M, LongType N, 
   }
 }
 
-static void gemmPanelU8S8S32(const uint8_t* A, LongType M, LongType K,
+#if defined(__SSE2__) && !defined(__aarch64__)
+static SD_INLINE int32_t hsum128_epi32(__m128i v) {
+  __m128i hi = _mm_shuffle_epi32(v, _MM_SHUFFLE(1, 0, 3, 2));
+  __m128i s = _mm_add_epi32(v, hi);
+  __m128i s2 = _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1));
+  return _mm_cvtsi128_si32(_mm_add_epi32(s, s2));
+}
+
+static SD_INLINE __m128i dot16_s8_sse2(__m128i a, __m128i b, __m128i vZero) {
+  const __m128i aSign = _mm_cmpgt_epi8(vZero, a);
+  const __m128i bSign = _mm_cmpgt_epi8(vZero, b);
+  const __m128i aLo = _mm_unpacklo_epi8(a, aSign);
+  const __m128i aHi = _mm_unpackhi_epi8(a, aSign);
+  const __m128i bLo = _mm_unpacklo_epi8(b, bSign);
+  const __m128i bHi = _mm_unpackhi_epi8(b, bSign);
+  return _mm_add_epi32(_mm_madd_epi16(aLo, bLo), _mm_madd_epi16(aHi, bHi));
+}
+#endif
+
+static void gemmPanelS8S8S32(const int8_t* A, LongType M, LongType K, LongType Kpad,
                              const PackedInt8Weight* W,
                              LongType panelBegin, LongType panelEnd,
                              const GemmEpilogue& ep) {
   const LongType N = W->N;
+  const LongType kBlocks = W->kBlocks;
   const int8_t* packedBase = W->packed.data();
   const int32_t* colSum = W->colSum.data();
 
-  // Block M in MC=64 chunks so A[iBlock..iBlock+64, 0..K] stays hot in L2 cache across all N-panels
-  // (critical on Raspberry Pi 4B's 1 MB L2 when Conv1D M=1000, K=3584, 64 N-panels).
+  // Block M in MC=64 chunks so A[iBlock..iBlock+64, 0..Kpad] stays hot in L2 cache across all N-panels.
   constexpr LongType kBlockMC = 64;
   for (LongType iBlock = 0; iBlock < M; iBlock += kBlockMC) {
     const LongType iBlockEnd = std::min<LongType>(iBlock + kBlockMC, M);
 
-  for (LongType p = panelBegin; p < panelEnd; ++p) {
-    const LongType j0 = p * kPanelNR;
-    const LongType jEnd = std::min<LongType>(j0 + kPanelNR, N);
-    const LongType cols = jEnd - j0;
-    const int8_t* Bpanel = packedBase + p * K * kPanelNR;
+    for (LongType p = panelBegin; p < panelEnd; ++p) {
+      const LongType j0 = p * kPanelNR;
+      const LongType jEnd = std::min<LongType>(j0 + kPanelNR, N);
+      const LongType cols = jEnd - j0;
+      const int8_t* Bpanel = packedBase + p * Kpad * kPanelNR;
 
-    LongType i = iBlock;
-    for (; i + 4 <= iBlockEnd; i += 4) {
-      const uint8_t* a0 = A + (i + 0) * K;
-      const uint8_t* a1 = A + (i + 1) * K;
-      const uint8_t* a2 = A + (i + 2) * K;
-      const uint8_t* a3 = A + (i + 3) * K;
-      int32_t acc[4][kPanelNR];
+      LongType i = iBlock;
+      for (; i + 4 <= iBlockEnd; i += 4) {
+        const int8_t* a0 = A + (i + 0) * Kpad;
+        const int8_t* a1 = A + (i + 1) * Kpad;
+        const int8_t* a2 = A + (i + 2) * Kpad;
+        const int8_t* a3 = A + (i + 3) * Kpad;
+        int32_t acc[4][kPanelNR];
 
 #if defined(__aarch64__)
-      int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0);
-      int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0);
-      int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0);
-      int32x4_t c30 = vdupq_n_s32(0), c31 = vdupq_n_s32(0);
+        int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0), c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+        int32x4_t c10 = vdupq_n_s32(0), c11 = vdupq_n_s32(0), c12 = vdupq_n_s32(0), c13 = vdupq_n_s32(0);
+        int32x4_t c20 = vdupq_n_s32(0), c21 = vdupq_n_s32(0), c22 = vdupq_n_s32(0), c23 = vdupq_n_s32(0);
+        int32x4_t c30 = vdupq_n_s32(0), c31 = vdupq_n_s32(0), c32 = vdupq_n_s32(0), c33 = vdupq_n_s32(0);
 
-      LongType k = 0;
-      const int8_t* bp = Bpanel;
-      // Pure-NEON 8-step K unroll: load 8 bytes of each A row into NEON regs once (ZERO GP-to-NEON transfers!)
-      // and accumulate directly into int32x4 via vmlal_lane_s16 (exact, zero 16-bit saturation).
-      for (; k + 8 <= K; k += 8) {
-        const int16x8_t a0v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a0 + k)));
-        const int16x8_t a1v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a1 + k)));
-        const int16x8_t a2v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a2 + k)));
-        const int16x8_t a3v = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(a3 + k)));
-        const int16x4_t a0l = vget_low_s16(a0v), a0h = vget_high_s16(a0v);
-        const int16x4_t a1l = vget_low_s16(a1v), a1h = vget_high_s16(a1v);
-        const int16x4_t a2l = vget_low_s16(a2v), a2h = vget_high_s16(a2v);
-        const int16x4_t a3l = vget_low_s16(a3v), a3h = vget_high_s16(a3v);
+        const int8_t* bp = Bpanel;
+        for (LongType kb = 0; kb < kBlocks; ++kb, bp += 64) {
+          const LongType kOff = kb * kPackK;
+          const int8x16_t va0 = vld1q_s8(a0 + kOff);
+          const int8x16_t va1 = vld1q_s8(a1 + kOff);
+          const int8x16_t va2 = vld1q_s8(a2 + kOff);
+          const int8x16_t va3 = vld1q_s8(a3 + kOff);
+          const int8x16_t vb0 = vld1q_s8(bp + 0);
+          const int8x16_t vb1 = vld1q_s8(bp + 16);
+          const int8x16_t vb2 = vld1q_s8(bp + 32);
+          const int8x16_t vb3 = vld1q_s8(bp + 48);
 
-#define ONNX_Q_MAC_LANE(OFF, A0R, A1R, A2R, A3R, LANE) do { \
-          const int16x8_t b16 = vmovl_s8(vld1_s8(bp + (OFF) * kPanelNR)); \
-          const int16x4_t bLo = vget_low_s16(b16); \
-          const int16x4_t bHi = vget_high_s16(b16); \
-          c00 = vmlal_lane_s16(c00, bLo, (A0R), (LANE)); \
-          c01 = vmlal_lane_s16(c01, bHi, (A0R), (LANE)); \
-          c10 = vmlal_lane_s16(c10, bLo, (A1R), (LANE)); \
-          c11 = vmlal_lane_s16(c11, bHi, (A1R), (LANE)); \
-          c20 = vmlal_lane_s16(c20, bLo, (A2R), (LANE)); \
-          c21 = vmlal_lane_s16(c21, bHi, (A2R), (LANE)); \
-          c30 = vmlal_lane_s16(c30, bLo, (A3R), (LANE)); \
-          c31 = vmlal_lane_s16(c31, bHi, (A3R), (LANE)); \
-        } while (0)
-
-        ONNX_Q_MAC_LANE(0, a0l, a1l, a2l, a3l, 0);
-        ONNX_Q_MAC_LANE(1, a0l, a1l, a2l, a3l, 1);
-        ONNX_Q_MAC_LANE(2, a0l, a1l, a2l, a3l, 2);
-        ONNX_Q_MAC_LANE(3, a0l, a1l, a2l, a3l, 3);
-        ONNX_Q_MAC_LANE(4, a0h, a1h, a2h, a3h, 0);
-        ONNX_Q_MAC_LANE(5, a0h, a1h, a2h, a3h, 1);
-        ONNX_Q_MAC_LANE(6, a0h, a1h, a2h, a3h, 2);
-        ONNX_Q_MAC_LANE(7, a0h, a1h, a2h, a3h, 3);
-#undef ONNX_Q_MAC_LANE
-        bp += 8 * kPanelNR;
-      }
-      for (; k < K; ++k, bp += kPanelNR) {
-        const int16x8_t b16 = vmovl_s8(vld1_s8(bp));
-        const int16x4_t bLo = vget_low_s16(b16);
-        const int16x4_t bHi = vget_high_s16(b16);
-        const int16_t v0 = static_cast<int16_t>(a0[k]);
-        const int16_t v1 = static_cast<int16_t>(a1[k]);
-        const int16_t v2 = static_cast<int16_t>(a2[k]);
-        const int16_t v3 = static_cast<int16_t>(a3[k]);
-        c00 = vmlal_n_s16(c00, bLo, v0);
-        c01 = vmlal_n_s16(c01, bHi, v0);
-        c10 = vmlal_n_s16(c10, bLo, v1);
-        c11 = vmlal_n_s16(c11, bHi, v1);
-        c20 = vmlal_n_s16(c20, bLo, v2);
-        c21 = vmlal_n_s16(c21, bHi, v2);
-        c30 = vmlal_n_s16(c30, bLo, v3);
-        c31 = vmlal_n_s16(c31, bHi, v3);
-      }
-      vst1q_s32(&acc[0][0], c00); vst1q_s32(&acc[0][4], c01);
-      vst1q_s32(&acc[1][0], c10); vst1q_s32(&acc[1][4], c11);
-      vst1q_s32(&acc[2][0], c20); vst1q_s32(&acc[2][4], c21);
-      vst1q_s32(&acc[3][0], c30); vst1q_s32(&acc[3][4], c31);
-#elif defined(__AVX2__)
-      __m256i c0 = _mm256_setzero_si256();
-      __m256i c1 = _mm256_setzero_si256();
-      __m256i c2 = _mm256_setzero_si256();
-      __m256i c3 = _mm256_setzero_si256();
-      const int8_t* bp = Bpanel;
-      for (LongType k = 0; k < K; ++k, bp += kPanelNR) {
-        const __m256i b32 = _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp)));
-        c0 = _mm256_add_epi32(c0, _mm256_mullo_epi32(b32, _mm256_set1_epi32(static_cast<int32_t>(a0[k]))));
-        c1 = _mm256_add_epi32(c1, _mm256_mullo_epi32(b32, _mm256_set1_epi32(static_cast<int32_t>(a1[k]))));
-        c2 = _mm256_add_epi32(c2, _mm256_mullo_epi32(b32, _mm256_set1_epi32(static_cast<int32_t>(a2[k]))));
-        c3 = _mm256_add_epi32(c3, _mm256_mullo_epi32(b32, _mm256_set1_epi32(static_cast<int32_t>(a3[k]))));
-      }
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc[0][0]), c0);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc[1][0]), c1);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc[2][0]), c2);
-      _mm256_storeu_si256(reinterpret_cast<__m256i*>(&acc[3][0]), c3);
-#elif defined(__SSE2__)
-      __m128i c00 = _mm_setzero_si128(), c01 = _mm_setzero_si128();
-      __m128i c10 = _mm_setzero_si128(), c11 = _mm_setzero_si128();
-      __m128i c20 = _mm_setzero_si128(), c21 = _mm_setzero_si128();
-      __m128i c30 = _mm_setzero_si128(), c31 = _mm_setzero_si128();
-      const __m128i vZero = _mm_setzero_si128();
-      const int8_t* bp = Bpanel;
-      // Exact u8 [0..255] * s8 [-128..127] = [-32640, 32385] fits 100% in signed int16 with zero overflow!
-      for (LongType k = 0; k < K; ++k, bp += kPanelNR) {
-        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp));
-        const __m128i b16 = _mm_unpacklo_epi8(raw8, _mm_cmpgt_epi8(vZero, raw8));
-        const __m128i p0 = _mm_mullo_epi16(b16, _mm_set1_epi16(static_cast<int16_t>(a0[k])));
-        const __m128i p1 = _mm_mullo_epi16(b16, _mm_set1_epi16(static_cast<int16_t>(a1[k])));
-        const __m128i p2 = _mm_mullo_epi16(b16, _mm_set1_epi16(static_cast<int16_t>(a2[k])));
-        const __m128i p3 = _mm_mullo_epi16(b16, _mm_set1_epi16(static_cast<int16_t>(a3[k])));
-        const __m128i s0 = _mm_srai_epi16(p0, 15);
-        const __m128i s1 = _mm_srai_epi16(p1, 15);
-        const __m128i s2 = _mm_srai_epi16(p2, 15);
-        const __m128i s3 = _mm_srai_epi16(p3, 15);
-        c00 = _mm_add_epi32(c00, _mm_unpacklo_epi16(p0, s0));
-        c01 = _mm_add_epi32(c01, _mm_unpackhi_epi16(p0, s0));
-        c10 = _mm_add_epi32(c10, _mm_unpacklo_epi16(p1, s1));
-        c11 = _mm_add_epi32(c11, _mm_unpackhi_epi16(p1, s1));
-        c20 = _mm_add_epi32(c20, _mm_unpacklo_epi16(p2, s2));
-        c21 = _mm_add_epi32(c21, _mm_unpackhi_epi16(p2, s2));
-        c30 = _mm_add_epi32(c30, _mm_unpacklo_epi16(p3, s3));
-        c31 = _mm_add_epi32(c31, _mm_unpackhi_epi16(p3, s3));
-      }
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[0][0]), c00);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[0][4]), c01);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[1][0]), c10);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[1][4]), c11);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[2][0]), c20);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[2][4]), c21);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[3][0]), c30);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[3][4]), c31);
+#if defined(__ARM_FEATURE_DOTPROD)
+          c00 = vdotq_s32(c00, va0, vb0); c01 = vdotq_s32(c01, va0, vb1);
+          c02 = vdotq_s32(c02, va0, vb2); c03 = vdotq_s32(c03, va0, vb3);
+          c10 = vdotq_s32(c10, va1, vb0); c11 = vdotq_s32(c11, va1, vb1);
+          c12 = vdotq_s32(c12, va1, vb2); c13 = vdotq_s32(c13, va1, vb3);
+          c20 = vdotq_s32(c20, va2, vb0); c21 = vdotq_s32(c21, va2, vb1);
+          c22 = vdotq_s32(c22, va2, vb2); c23 = vdotq_s32(c23, va2, vb3);
+          c30 = vdotq_s32(c30, va3, vb0); c31 = vdotq_s32(c31, va3, vb1);
+          c32 = vdotq_s32(c32, va3, vb2); c33 = vdotq_s32(c33, va3, vb3);
 #else
-      std::memset(acc, 0, sizeof(acc));
-      const int8_t* bp = Bpanel;
-      for (LongType k = 0; k < K; ++k, bp += kPanelNR) {
-        const int32_t v0 = static_cast<int32_t>(a0[k]);
-        const int32_t v1 = static_cast<int32_t>(a1[k]);
-        const int32_t v2 = static_cast<int32_t>(a2[k]);
-        const int32_t v3 = static_cast<int32_t>(a3[k]);
-        for (int c = 0; c < kPanelNR; ++c) {
-          const int32_t bv = static_cast<int32_t>(bp[c]);
-          acc[0][c] += v0 * bv;
-          acc[1][c] += v1 * bv;
-          acc[2][c] += v2 * bv;
-          acc[3][c] += v3 * bv;
+          // Exact s8*s8 -> s16 (max +-16384, zero overflow) + pairwise widen-add into s32
+          // Dual-issues smull (F1) + sadalp (F0) on Cortex-A72 = 8 MACs/cycle/core (2.5x vs vmlal_lane_s16).
+          const int8x8_t va0l = vget_low_s8(va0);
+          const int8x8_t va1l = vget_low_s8(va1);
+          const int8x8_t va2l = vget_low_s8(va2);
+          const int8x8_t va3l = vget_low_s8(va3);
+          const int8x8_t vb0l = vget_low_s8(vb0);
+          const int8x8_t vb1l = vget_low_s8(vb1);
+          const int8x8_t vb2l = vget_low_s8(vb2);
+          const int8x8_t vb3l = vget_low_s8(vb3);
+
+#define ONNX_Q_S8_ACC16(C, VA, VAL, VB, VBL) do { \
+            (C) = vpadalq_s16((C), vmull_s8((VAL), (VBL))); \
+            (C) = vpadalq_s16((C), vmull_high_s8((VA), (VB))); \
+          } while (0)
+
+          ONNX_Q_S8_ACC16(c00, va0, va0l, vb0, vb0l);
+          ONNX_Q_S8_ACC16(c01, va0, va0l, vb1, vb1l);
+          ONNX_Q_S8_ACC16(c02, va0, va0l, vb2, vb2l);
+          ONNX_Q_S8_ACC16(c03, va0, va0l, vb3, vb3l);
+
+          ONNX_Q_S8_ACC16(c10, va1, va1l, vb0, vb0l);
+          ONNX_Q_S8_ACC16(c11, va1, va1l, vb1, vb1l);
+          ONNX_Q_S8_ACC16(c12, va1, va1l, vb2, vb2l);
+          ONNX_Q_S8_ACC16(c13, va1, va1l, vb3, vb3l);
+
+          ONNX_Q_S8_ACC16(c20, va2, va2l, vb0, vb0l);
+          ONNX_Q_S8_ACC16(c21, va2, va2l, vb1, vb1l);
+          ONNX_Q_S8_ACC16(c22, va2, va2l, vb2, vb2l);
+          ONNX_Q_S8_ACC16(c23, va2, va2l, vb3, vb3l);
+
+          ONNX_Q_S8_ACC16(c30, va3, va3l, vb0, vb0l);
+          ONNX_Q_S8_ACC16(c31, va3, va3l, vb1, vb1l);
+          ONNX_Q_S8_ACC16(c32, va3, va3l, vb2, vb2l);
+          ONNX_Q_S8_ACC16(c33, va3, va3l, vb3, vb3l);
+#undef ONNX_Q_S8_ACC16
+#endif
+        }
+
+        vst1q_s32(&acc[0][0], vpaddq_s32(vpaddq_s32(c00, c01), vpaddq_s32(c02, c03)));
+        vst1q_s32(&acc[1][0], vpaddq_s32(vpaddq_s32(c10, c11), vpaddq_s32(c12, c13)));
+        vst1q_s32(&acc[2][0], vpaddq_s32(vpaddq_s32(c20, c21), vpaddq_s32(c22, c23)));
+        vst1q_s32(&acc[3][0], vpaddq_s32(vpaddq_s32(c30, c31), vpaddq_s32(c32, c33)));
+#elif defined(__SSE2__)
+        __m128i c00 = _mm_setzero_si128(), c01 = _mm_setzero_si128(), c02 = _mm_setzero_si128(), c03 = _mm_setzero_si128();
+        __m128i c10 = _mm_setzero_si128(), c11 = _mm_setzero_si128(), c12 = _mm_setzero_si128(), c13 = _mm_setzero_si128();
+        __m128i c20 = _mm_setzero_si128(), c21 = _mm_setzero_si128(), c22 = _mm_setzero_si128(), c23 = _mm_setzero_si128();
+        __m128i c30 = _mm_setzero_si128(), c31 = _mm_setzero_si128(), c32 = _mm_setzero_si128(), c33 = _mm_setzero_si128();
+        const __m128i vZero = _mm_setzero_si128();
+        const int8_t* bp = Bpanel;
+        for (LongType kb = 0; kb < kBlocks; ++kb, bp += 64) {
+          const LongType kOff = kb * kPackK;
+          const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a0 + kOff));
+          const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a1 + kOff));
+          const __m128i va2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a2 + kOff));
+          const __m128i va3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a3 + kOff));
+          const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 0));
+          const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 16));
+          const __m128i vb2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 32));
+          const __m128i vb3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 48));
+
+          c00 = _mm_add_epi32(c00, dot16_s8_sse2(va0, vb0, vZero));
+          c01 = _mm_add_epi32(c01, dot16_s8_sse2(va0, vb1, vZero));
+          c02 = _mm_add_epi32(c02, dot16_s8_sse2(va0, vb2, vZero));
+          c03 = _mm_add_epi32(c03, dot16_s8_sse2(va0, vb3, vZero));
+
+          c10 = _mm_add_epi32(c10, dot16_s8_sse2(va1, vb0, vZero));
+          c11 = _mm_add_epi32(c11, dot16_s8_sse2(va1, vb1, vZero));
+          c12 = _mm_add_epi32(c12, dot16_s8_sse2(va1, vb2, vZero));
+          c13 = _mm_add_epi32(c13, dot16_s8_sse2(va1, vb3, vZero));
+
+          c20 = _mm_add_epi32(c20, dot16_s8_sse2(va2, vb0, vZero));
+          c21 = _mm_add_epi32(c21, dot16_s8_sse2(va2, vb1, vZero));
+          c22 = _mm_add_epi32(c22, dot16_s8_sse2(va2, vb2, vZero));
+          c23 = _mm_add_epi32(c23, dot16_s8_sse2(va2, vb3, vZero));
+
+          c30 = _mm_add_epi32(c30, dot16_s8_sse2(va3, vb0, vZero));
+          c31 = _mm_add_epi32(c31, dot16_s8_sse2(va3, vb1, vZero));
+          c32 = _mm_add_epi32(c32, dot16_s8_sse2(va3, vb2, vZero));
+          c33 = _mm_add_epi32(c33, dot16_s8_sse2(va3, vb3, vZero));
+        }
+        acc[0][0] = hsum128_epi32(c00); acc[0][1] = hsum128_epi32(c01);
+        acc[0][2] = hsum128_epi32(c02); acc[0][3] = hsum128_epi32(c03);
+        acc[1][0] = hsum128_epi32(c10); acc[1][1] = hsum128_epi32(c11);
+        acc[1][2] = hsum128_epi32(c12); acc[1][3] = hsum128_epi32(c13);
+        acc[2][0] = hsum128_epi32(c20); acc[2][1] = hsum128_epi32(c21);
+        acc[2][2] = hsum128_epi32(c22); acc[2][3] = hsum128_epi32(c23);
+        acc[3][0] = hsum128_epi32(c30); acc[3][1] = hsum128_epi32(c31);
+        acc[3][2] = hsum128_epi32(c32); acc[3][3] = hsum128_epi32(c33);
+#else
+        std::memset(acc, 0, sizeof(acc));
+        const int8_t* bp = Bpanel;
+        for (LongType kb = 0; kb < kBlocks; ++kb, bp += 64) {
+          const LongType kOff = kb * kPackK;
+          for (int c = 0; c < kPanelNR; ++c) {
+            const int8_t* bRow = bp + c * kPackK;
+            int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            for (int kk = 0; kk < kPackK; ++kk) {
+              const int32_t bv = static_cast<int32_t>(bRow[kk]);
+              s0 += static_cast<int32_t>(a0[kOff + kk]) * bv;
+              s1 += static_cast<int32_t>(a1[kOff + kk]) * bv;
+              s2 += static_cast<int32_t>(a2[kOff + kk]) * bv;
+              s3 += static_cast<int32_t>(a3[kOff + kk]) * bv;
+            }
+            acc[0][c] += s0;
+            acc[1][c] += s1;
+            acc[2][c] += s2;
+            acc[3][c] += s3;
+          }
+        }
+#endif
+        if (ep.rowMajorOut) {
+          for (int r = 0; r < 4; ++r) {
+            for (LongType c = 0; c < cols; ++c) {
+              storeCell(ep, K, i + r, j0 + c, acc[r][c], colSum[j0 + c]);
+            }
+          }
+        } else {
+          // Contiguous 4-element store per output channel for NCW/NCHW conv output
+          for (LongType c = 0; c < cols; ++c) {
+            const LongType j = j0 + c;
+            const int32_t cs = colSum[j];
+            for (int r = 0; r < 4; ++r) {
+              storeCell(ep, K, i + r, j, acc[r][c], cs);
+            }
+          }
         }
       }
+
+      for (; i < iBlockEnd; ++i) {
+        const int8_t* a0 = A + i * Kpad;
+        int32_t acc[kPanelNR];
+#if defined(__aarch64__)
+        int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0), c02 = vdupq_n_s32(0), c03 = vdupq_n_s32(0);
+        const int8_t* bp = Bpanel;
+        for (LongType kb = 0; kb < kBlocks; ++kb, bp += 64) {
+          const int8x16_t va0 = vld1q_s8(a0 + kb * kPackK);
+          const int8x16_t vb0 = vld1q_s8(bp + 0);
+          const int8x16_t vb1 = vld1q_s8(bp + 16);
+          const int8x16_t vb2 = vld1q_s8(bp + 32);
+          const int8x16_t vb3 = vld1q_s8(bp + 48);
+#if defined(__ARM_FEATURE_DOTPROD)
+          c00 = vdotq_s32(c00, va0, vb0);
+          c01 = vdotq_s32(c01, va0, vb1);
+          c02 = vdotq_s32(c02, va0, vb2);
+          c03 = vdotq_s32(c03, va0, vb3);
+#else
+          const int8x8_t va0l = vget_low_s8(va0);
+          c00 = vpadalq_s16(c00, vmull_s8(va0l, vget_low_s8(vb0)));
+          c00 = vpadalq_s16(c00, vmull_high_s8(va0, vb0));
+          c01 = vpadalq_s16(c01, vmull_s8(va0l, vget_low_s8(vb1)));
+          c01 = vpadalq_s16(c01, vmull_high_s8(va0, vb1));
+          c02 = vpadalq_s16(c02, vmull_s8(va0l, vget_low_s8(vb2)));
+          c02 = vpadalq_s16(c02, vmull_high_s8(va0, vb2));
+          c03 = vpadalq_s16(c03, vmull_s8(va0l, vget_low_s8(vb3)));
+          c03 = vpadalq_s16(c03, vmull_high_s8(va0, vb3));
 #endif
-      for (int r = 0; r < 4; ++r) {
+        }
+        vst1q_s32(&acc[0], vpaddq_s32(vpaddq_s32(c00, c01), vpaddq_s32(c02, c03)));
+#elif defined(__SSE2__)
+        __m128i c00 = _mm_setzero_si128(), c01 = _mm_setzero_si128(), c02 = _mm_setzero_si128(), c03 = _mm_setzero_si128();
+        const __m128i vZero = _mm_setzero_si128();
+        const int8_t* bp = Bpanel;
+        for (LongType kb = 0; kb < kBlocks; ++kb, bp += 64) {
+          const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a0 + kb * kPackK));
+          c00 = _mm_add_epi32(c00, dot16_s8_sse2(va0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 0)), vZero));
+          c01 = _mm_add_epi32(c01, dot16_s8_sse2(va0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 16)), vZero));
+          c02 = _mm_add_epi32(c02, dot16_s8_sse2(va0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 32)), vZero));
+          c03 = _mm_add_epi32(c03, dot16_s8_sse2(va0, _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp + 48)), vZero));
+        }
+        acc[0] = hsum128_epi32(c00);
+        acc[1] = hsum128_epi32(c01);
+        acc[2] = hsum128_epi32(c02);
+        acc[3] = hsum128_epi32(c03);
+#else
+        std::memset(acc, 0, sizeof(acc));
+        const int8_t* bp = Bpanel;
+        for (LongType kb = 0; kb < kBlocks; ++kb, bp += 64) {
+          const LongType kOff = kb * kPackK;
+          for (int c = 0; c < kPanelNR; ++c) {
+            const int8_t* bRow = bp + c * kPackK;
+            int32_t s0 = 0;
+            for (int kk = 0; kk < kPackK; ++kk) {
+              s0 += static_cast<int32_t>(a0[kOff + kk]) * static_cast<int32_t>(bRow[kk]);
+            }
+            acc[c] += s0;
+          }
+        }
+#endif
         for (LongType c = 0; c < cols; ++c) {
-          storeCell(ep, M, N, K, i + r, j0 + c, acc[r][c], colSum[j0 + c]);
+          storeCell(ep, K, i, j0 + c, acc[c], colSum[j0 + c]);
         }
       }
     }
-
-    for (; i < iBlockEnd; ++i) {
-      const uint8_t* a0 = A + i * K;
-      int32_t acc[kPanelNR];
-#if defined(__aarch64__)
-      int32x4_t c00 = vdupq_n_s32(0), c01 = vdupq_n_s32(0);
-      const int8_t* bp = Bpanel;
-      for (LongType k = 0; k < K; ++k, bp += kPanelNR) {
-        const int16x8_t b16 = vmovl_s8(vld1_s8(bp));
-        const int16_t v0 = static_cast<int16_t>(a0[k]);
-        c00 = vmlal_n_s16(c00, vget_low_s16(b16), v0);
-        c01 = vmlal_n_s16(c01, vget_high_s16(b16), v0);
-      }
-      vst1q_s32(&acc[0], c00);
-      vst1q_s32(&acc[4], c01);
-#elif defined(__SSE2__)
-      __m128i c00 = _mm_setzero_si128(), c01 = _mm_setzero_si128();
-      const __m128i vZero = _mm_setzero_si128();
-      const int8_t* bp = Bpanel;
-      for (LongType k = 0; k < K; ++k, bp += kPanelNR) {
-        const __m128i raw8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(bp));
-        const __m128i b16 = _mm_unpacklo_epi8(raw8, _mm_cmpgt_epi8(vZero, raw8));
-        const __m128i p0 = _mm_mullo_epi16(b16, _mm_set1_epi16(static_cast<int16_t>(a0[k])));
-        const __m128i s0 = _mm_srai_epi16(p0, 15);
-        c00 = _mm_add_epi32(c00, _mm_unpacklo_epi16(p0, s0));
-        c01 = _mm_add_epi32(c01, _mm_unpackhi_epi16(p0, s0));
-      }
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[0]), c00);
-      _mm_storeu_si128(reinterpret_cast<__m128i*>(&acc[4]), c01);
-#else
-      std::memset(acc, 0, sizeof(acc));
-      const int8_t* bp = Bpanel;
-      for (LongType k = 0; k < K; ++k, bp += kPanelNR) {
-        const int32_t v0 = static_cast<int32_t>(a0[k]);
-        for (int c = 0; c < kPanelNR; ++c) {
-          acc[c] += v0 * static_cast<int32_t>(bp[c]);
-        }
-      }
-#endif
-      for (LongType c = 0; c < cols; ++c) {
-        storeCell(ep, M, N, K, i, j0 + c, acc[c], colSum[j0 + c]);
-      }
-    }
-  }
   }
 }
 
-static void runGemmU8S8S32(const uint8_t* A, LongType M, LongType K,
+static void runGemmS8S8S32(const int8_t* A, LongType M, LongType K, LongType Kpad,
                            const PackedInt8Weight* W, const GemmEpilogue& ep) {
   const LongType numPanels = W->numPanels;
   if (M <= 0 || W->N <= 0 || numPanels <= 0) return;
 
   const LongType macs = M * W->N * std::max<LongType>(K, 1);
-  const int nThreads = effectiveQuantThreads(macs, 131072);
-  if (nThreads <= 1 || numPanels < 2) {
-    gemmPanelU8S8S32(A, M, K, W, 0, numPanels, ep);
+  const int nThreads = effectiveQuantThreads(macs, 65536);
+  if (nThreads <= 1) {
+    gemmPanelS8S8S32(A, M, K, Kpad, W, 0, numPanels, ep);
     return;
   }
 
-  const int actualThreads = static_cast<int>(std::min<LongType>(nThreads, numPanels));
-  samediff::Threads::parallel_for(
-      [&](uint64_t /*thread_id*/, int64_t start, int64_t stop, int64_t /*inc*/) {
-        gemmPanelU8S8S32(A, M, K, W, static_cast<LongType>(start), static_cast<LongType>(stop), ep);
-      },
-      0, numPanels, 1, actualThreads);
+  // Use Threads::parallel_tad (NOT parallel_for!) so small iteration counts like numPanels=64
+  // are never throttled to 1 thread by ThreadsHelper::numberOfThreads (delta / 1024).
+  const LongType numMTiles = (M + kConvTileM - 1) / kConvTileM;
+  if (numPanels >= nThreads) {
+    const int actualThreads = static_cast<int>(std::min<LongType>(nThreads, numPanels));
+    samediff::Threads::parallel_tad(
+        [&](uint64_t /*tid*/, int64_t start, int64_t stop, int64_t /*inc*/) {
+          gemmPanelS8S8S32(A, M, K, Kpad, W, static_cast<LongType>(start), static_cast<LongType>(stop), ep);
+        },
+        0, numPanels, 1, actualThreads);
+  } else if (numMTiles >= 2) {
+    const int actualThreads = static_cast<int>(std::min<LongType>(nThreads, numMTiles));
+    samediff::Threads::parallel_tad(
+        [&](uint64_t /*tid*/, int64_t startTile, int64_t stopTile, int64_t /*inc*/) {
+          const LongType mBegin = static_cast<LongType>(startTile) * kConvTileM;
+          const LongType mEnd = std::min<LongType>(static_cast<LongType>(stopTile) * kConvTileM, M);
+          const LongType mLen = mEnd - mBegin;
+          if (mLen <= 0) return;
+          GemmEpilogue sub = ep;
+          if (ep.rowMajorOut) {
+            sub.outI32 = ep.outI32 ? (ep.outI32 + mBegin * ep.outColStride) : nullptr;
+            sub.outF32 = ep.outF32 ? (ep.outF32 + mBegin * ep.outColStride) : nullptr;
+          } else {
+            sub.outI32 = ep.outI32 ? (ep.outI32 + mBegin) : nullptr;
+            sub.outF32 = ep.outF32 ? (ep.outF32 + mBegin) : nullptr;
+          }
+          if (ep.azpRow != nullptr) sub.azpRow = ep.azpRow + mBegin;
+          if (ep.rowSumA != nullptr) sub.rowSumA = ep.rowSumA + mBegin;
+          if (ep.aScaleRow != nullptr) sub.aScaleRow = ep.aScaleRow + mBegin;
+          gemmPanelS8S8S32(A + mBegin * Kpad, mLen, K, Kpad, W, 0, numPanels, sub);
+        },
+        0, numMTiles, 1, actualThreads);
+  } else {
+    gemmPanelS8S8S32(A, M, K, Kpad, W, 0, numPanels, ep);
+  }
 }
 
-static void computeRowSumsU8(const uint8_t* A, LongType M, LongType K, std::vector<int32_t>& rowSums) {
+static void computeRowSumsS8(const int8_t* A, LongType M, LongType K, LongType Kpad, std::vector<int32_t>& rowSums) {
   rowSums.resize(static_cast<size_t>(M));
   for (LongType i = 0; i < M; ++i) {
-    const uint8_t* row = A + i * K;
+    const int8_t* row = A + i * Kpad;
     int32_t sum = 0;
     LongType k = 0;
 #if defined(__aarch64__)
-    uint32x4_t acc = vdupq_n_u32(0);
-    for (; k + 16 <= K; k += 16) {
-      const uint8x16_t v = vld1q_u8(row + k);
-      const uint16x8_t s16 = vpaddlq_u8(v);
-      acc = vpadalq_u16(acc, s16);
+    int32x4_t acc = vdupq_n_s32(0);
+    for (; k + 16 <= Kpad; k += 16) {
+      const int8x16_t v = vld1q_s8(row + k);
+      const int16x8_t s16 = vpaddlq_s8(v);
+      acc = vpadalq_s16(acc, s16);
     }
-    sum = static_cast<int32_t>(vaddvq_u32(acc));
-#endif
+    sum = vaddvq_s32(acc);
+#else
     for (; k < K; ++k) sum += static_cast<int32_t>(row[k]);
+#endif
     rowSums[static_cast<size_t>(i)] = sum;
+  }
+}
+
+static SD_INLINE void copyRowToS8Padded(const uint8_t* src, int8_t* dst, LongType K, LongType Kpad, bool srcIsUint8) {
+  LongType k = 0;
+  if (srcIsUint8) {
+#if defined(__aarch64__)
+    const uint8x16_t mask = vdupq_n_u8(0x80u);
+    for (; k + 16 <= K; k += 16) {
+      vst1q_s8(dst + k, vreinterpretq_s8_u8(veorq_u8(vld1q_u8(src + k), mask)));
+    }
+#elif defined(__SSE2__)
+    const __m128i mask = _mm_set1_epi8(static_cast<char>(0x80));
+    for (; k + 16 <= K; k += 16) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + k),
+                       _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k)), mask));
+    }
+#endif
+    for (; k < K; ++k) dst[k] = static_cast<int8_t>(src[k] ^ 0x80u);
+  } else {
+    if (K > 0) std::memcpy(dst, src, static_cast<size_t>(K));
+  }
+  if (Kpad > K) {
+    std::memset(dst + K, 0, static_cast<size_t>(Kpad - K));
+  }
+}
+
+static void buildConvIm2ColTileS8(const uint8_t* xGroup,
+                                  int spatialDims,
+                                  LongType cInPerGroup,
+                                  LongType inH, LongType inW,
+                                  LongType outH, LongType outW,
+                                  LongType kH, LongType kW,
+                                  LongType sH, LongType sW,
+                                  LongType pTop, LongType pLeft,
+                                  LongType dH, LongType dW,
+                                  LongType mBegin, LongType mEnd,
+                                  LongType K, LongType Kpad,
+                                  int8_t padS8, bool xIsUint8,
+                                  int8_t* tileDst) {
+  const uint8_t xorMask = xIsUint8 ? 0x80u : 0x00u;
+  const LongType tailZero = Kpad - K;
+
+  if (spatialDims == 1) {
+    if (kW == 1 && sW == 1 && pLeft == 0 && dW == 1 && inW == outW) {
+      for (LongType ow = mBegin; ow < mEnd; ++ow) {
+        int8_t* dst = tileDst + (ow - mBegin) * Kpad;
+        for (LongType ic = 0; ic < cInPerGroup; ++ic) {
+          dst[ic] = static_cast<int8_t>(xGroup[ic * inW + ow] ^ xorMask);
+        }
+        if (tailZero > 0) std::memset(dst + K, 0, static_cast<size_t>(tailZero));
+      }
+    } else if (dW == 1) {
+      for (LongType ow = mBegin; ow < mEnd; ++ow) {
+        int8_t* dst = tileDst + (ow - mBegin) * Kpad;
+        const LongType iwBase = ow * sW - pLeft;
+        const bool inside = (iwBase >= 0 && iwBase + kW <= inW);
+        if (inside) {
+          if (!xIsUint8) {
+            for (LongType ic = 0; ic < cInPerGroup; ++ic) {
+              std::memcpy(dst + ic * kW, xGroup + ic * inW + iwBase, static_cast<size_t>(kW));
+            }
+          } else {
+            for (LongType ic = 0; ic < cInPerGroup; ++ic) {
+              const uint8_t* xCh = xGroup + ic * inW + iwBase;
+              int8_t* dstCh = dst + ic * kW;
+              for (LongType kw = 0; kw < kW; ++kw) {
+                dstCh[kw] = static_cast<int8_t>(xCh[kw] ^ 0x80u);
+              }
+            }
+          }
+        } else {
+          for (LongType ic = 0; ic < cInPerGroup; ++ic) {
+            const uint8_t* xCh = xGroup + ic * inW;
+            int8_t* dstCh = dst + ic * kW;
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const LongType iw = iwBase + kw;
+              dstCh[kw] = (iw >= 0 && iw < inW) ? static_cast<int8_t>(xCh[iw] ^ xorMask) : padS8;
+            }
+          }
+        }
+        if (tailZero > 0) std::memset(dst + K, 0, static_cast<size_t>(tailZero));
+      }
+    } else {
+      for (LongType ow = mBegin; ow < mEnd; ++ow) {
+        int8_t* dst = tileDst + (ow - mBegin) * Kpad;
+        const LongType iwBase = ow * sW - pLeft;
+        for (LongType ic = 0; ic < cInPerGroup; ++ic) {
+          const uint8_t* xCh = xGroup + ic * inW;
+          int8_t* dstCh = dst + ic * kW;
+          for (LongType kw = 0; kw < kW; ++kw) {
+            const LongType iw = iwBase + kw * dW;
+            dstCh[kw] = (iw >= 0 && iw < inW) ? static_cast<int8_t>(xCh[iw] ^ xorMask) : padS8;
+          }
+        }
+        if (tailZero > 0) std::memset(dst + K, 0, static_cast<size_t>(tailZero));
+      }
+    }
+  } else {
+    for (LongType m = mBegin; m < mEnd; ++m) {
+      const LongType oh = m / outW;
+      const LongType ow = m % outW;
+      const LongType ihBase = oh * sH - pTop;
+      const LongType iwBase = ow * sW - pLeft;
+      int8_t* dst = tileDst + (m - mBegin) * Kpad;
+      for (LongType ic = 0; ic < cInPerGroup; ++ic) {
+        const uint8_t* xCh = xGroup + ic * inH * inW;
+        int8_t* dstCh = dst + ic * kH * kW;
+        for (LongType kh = 0; kh < kH; ++kh) {
+          const LongType ih = ihBase + kh * dH;
+          if (ih < 0 || ih >= inH) {
+            std::memset(dstCh + kh * kW, static_cast<unsigned char>(padS8), static_cast<size_t>(kW));
+          } else {
+            const uint8_t* xRow = xCh + ih * inW;
+            for (LongType kw = 0; kw < kW; ++kw) {
+              const LongType iw = iwBase + kw * dW;
+              dstCh[kh * kW + kw] = (iw >= 0 && iw < inW) ? static_cast<int8_t>(xRow[iw] ^ xorMask) : padS8;
+            }
+          }
+        }
+      }
+      if (tailZero > 0) std::memset(dst + K, 0, static_cast<size_t>(tailZero));
+    }
   }
 }
 
 }  // namespace
 
 // ============================================================================
-// 1. DynamicQuantizeLinear
+// 1. DynamicQuantizeLinear (multi-threaded 2-pass ARM64 NEON via parallel_tad)
 // ============================================================================
 
 void dynamicQuantizeLinear(LaunchContext* /*context*/,
@@ -609,28 +850,56 @@ void dynamicQuantizeLinear(LaunchContext* /*context*/,
     xPtr = tmpF32.data();
   }
 
+  const int nThreads = effectiveQuantThreads(len, 32768);
+
   // Pass 1: find min and max (clamped to include 0 per ONNX spec)
+  auto minMaxRange = [&](LongType begin, LongType end, float& outMin, float& outMax) {
+    float lMin = 0.0f;
+    float lMax = 0.0f;
+    LongType i = begin;
+#if defined(__aarch64__)
+    float32x4_t vmin0 = vdupq_n_f32(0.0f), vmin1 = vdupq_n_f32(0.0f);
+    float32x4_t vmax0 = vdupq_n_f32(0.0f), vmax1 = vdupq_n_f32(0.0f);
+    for (; i + 8 <= end; i += 8) {
+      const float32x4_t v0 = vld1q_f32(xPtr + i);
+      const float32x4_t v1 = vld1q_f32(xPtr + i + 4);
+      vmin0 = vminq_f32(vmin0, v0);
+      vmin1 = vminq_f32(vmin1, v1);
+      vmax0 = vmaxq_f32(vmax0, v0);
+      vmax1 = vmaxq_f32(vmax1, v1);
+    }
+    lMin = vminvq_f32(vminq_f32(vmin0, vmin1));
+    lMax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+#endif
+    for (; i < end; ++i) {
+      const float v = xPtr[i];
+      if (v < lMin) lMin = v;
+      if (v > lMax) lMax = v;
+    }
+    outMin = lMin;
+    outMax = lMax;
+  };
+
   float xMin = 0.0f;
   float xMax = 0.0f;
-  LongType i = 0;
-#if defined(__aarch64__)
-  float32x4_t vmin0 = vdupq_n_f32(0.0f), vmin1 = vdupq_n_f32(0.0f);
-  float32x4_t vmax0 = vdupq_n_f32(0.0f), vmax1 = vdupq_n_f32(0.0f);
-  for (; i + 8 <= len; i += 8) {
-    const float32x4_t v0 = vld1q_f32(xPtr + i);
-    const float32x4_t v1 = vld1q_f32(xPtr + i + 4);
-    vmin0 = vminq_f32(vmin0, v0);
-    vmin1 = vminq_f32(vmin1, v1);
-    vmax0 = vmaxq_f32(vmax0, v0);
-    vmax1 = vmaxq_f32(vmax1, v1);
-  }
-  xMin = vminvq_f32(vminq_f32(vmin0, vmin1));
-  xMax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
-#endif
-  for (; i < len; ++i) {
-    const float v = xPtr[i];
-    if (v < xMin) xMin = v;
-    if (v > xMax) xMax = v;
+  if (nThreads <= 1) {
+    minMaxRange(0, len, xMin, xMax);
+  } else {
+    std::vector<float> mins(static_cast<size_t>(nThreads), 0.0f);
+    std::vector<float> maxs(static_cast<size_t>(nThreads), 0.0f);
+    samediff::Threads::parallel_tad(
+        [&](uint64_t /*tid*/, int64_t start, int64_t stop, int64_t /*inc*/) {
+          for (int64_t t = start; t < stop; ++t) {
+            const LongType b = (len * t) / nThreads;
+            const LongType e = (len * (t + 1)) / nThreads;
+            minMaxRange(b, e, mins[static_cast<size_t>(t)], maxs[static_cast<size_t>(t)]);
+          }
+        },
+        0, nThreads, 1, nThreads);
+    for (int t = 0; t < nThreads; ++t) {
+      if (mins[static_cast<size_t>(t)] < xMin) xMin = mins[static_cast<size_t>(t)];
+      if (maxs[static_cast<size_t>(t)] > xMax) xMax = maxs[static_cast<size_t>(t)];
+    }
   }
 
   const float qMin = std::min(xMin, 0.0f);
@@ -693,15 +962,18 @@ void dynamicQuantizeLinear(LaunchContext* /*context*/,
     }
   };
 
-  const int nThreads = effectiveQuantThreads(len, 65536);
   if (nThreads <= 1) {
     quantizeRange(0, len);
   } else {
-    samediff::Threads::parallel_for(
+    samediff::Threads::parallel_tad(
         [&](uint64_t /*tid*/, int64_t start, int64_t stop, int64_t /*inc*/) {
-          quantizeRange(static_cast<LongType>(start), static_cast<LongType>(stop));
+          for (int64_t t = start; t < stop; ++t) {
+            const LongType b = (len * t) / nThreads;
+            const LongType e = (len * (t + 1)) / nThreads;
+            quantizeRange(b, e);
+          }
         },
-        0, len, 1, nThreads);
+        0, nThreads, 1, nThreads);
   }
 
   y->tickWriteHost();
@@ -735,6 +1007,7 @@ void matmulInteger(LaunchContext* /*context*/,
   const int rankOut = output->rankOf();
   const LongType M = (rankA >= 2) ? a->sizeAt(rankA - 2) : 1;
   const LongType K = a->sizeAt(rankA - 1);
+  const LongType Kpad = roundUpK(K);
   const LongType N = (rankB >= 2) ? b->sizeAt(rankB - 1) : 1;
 
   if (output->lengthOf() == 0) {
@@ -743,30 +1016,82 @@ void matmulInteger(LaunchContext* /*context*/,
   }
 
   const bool fusedFloat = (aScale != nullptr && bScale != nullptr);
-  const bool aIsInt8 = (a->dataType() == DataType::INT8);
+  const bool aIsUint8 = (a->dataType() == DataType::UINT8);
   const bool bIsUint8 = (b->dataType() == DataType::UINT8);
-  const int32_t aShift = aIsInt8 ? 128 : 0;
+  const int32_t aShift = aIsUint8 ? -128 : 0;
   const int32_t bShift = bIsUint8 ? -128 : 0;
 
-  // Compute batch dimensions (broadcasting leading dims)
+  // Compute batch dims
+  const int numBatchDims = std::max(0, rankOut - 2);
+  std::vector<LongType> outBatchDims(static_cast<size_t>(numBatchDims), 1);
   LongType batchTotal = 1;
-  std::vector<LongType> outBatchDims;
-  for (int d = 0; d < rankOut - 2; ++d) {
-    outBatchDims.push_back(output->sizeAt(d));
+  for (int d = 0; d < numBatchDims; ++d) {
+    outBatchDims[static_cast<size_t>(d)] = output->sizeAt(d);
     batchTotal *= output->sizeAt(d);
   }
-  const int numBatchDims = static_cast<int>(outBatchDims.size());
 
-  // Fast path: 2D B constant weight shared across all batch slices
-  const bool aContigByte = isContiguousCOrder(a) &&
-                           (a->dataType() == DataType::UINT8 || a->dataType() == DataType::INT8);
-  const bool bContigByte = isContiguousCOrder(b) &&
-                           (b->dataType() == DataType::UINT8 || b->dataType() == DataType::INT8);
+  // Extract bZp (scalar or length-N)
+  std::vector<int32_t> bzpVec;
+  int32_t bzpScalar = bShift;
+  bool anyBzpNonZero = false;
+  if (bZp != nullptr && !bZp->isEmpty() && bZp->lengthOf() > 0) {
+    if (bZp->lengthOf() == 1) {
+      bzpScalar = readScalarAsInt32(bZp, 0) + bShift;
+      anyBzpNonZero = (bzpScalar != 0);
+    } else {
+      bzpVec.resize(static_cast<size_t>(N));
+      for (LongType j = 0; j < N; ++j) {
+        const int32_t v = readScalarAsInt32(bZp, j % bZp->lengthOf()) + bShift;
+        bzpVec[static_cast<size_t>(j)] = v;
+        if (v != 0) anyBzpNonZero = true;
+      }
+    }
+  } else {
+    anyBzpNonZero = (bzpScalar != 0);
+  }
+
+  // Extract bScale (scalar or length-N) and bias (scalar or length-N)
+  std::vector<float> bScaleVec;
+  float bScaleScalar = 1.0f;
+  if (fusedFloat && bScale != nullptr && !bScale->isEmpty() && bScale->lengthOf() > 0) {
+    if (bScale->lengthOf() == 1) {
+      bScaleScalar = readScalarAsFloat(bScale, 0);
+    } else {
+      bScaleVec.resize(static_cast<size_t>(N));
+      for (LongType j = 0; j < N; ++j) {
+        bScaleVec[static_cast<size_t>(j)] = readScalarAsFloat(bScale, j % bScale->lengthOf());
+      }
+    }
+  }
+
+  std::vector<float> biasVec;
+  float biasScalar = 0.0f;
+  bool hasBiasScalar = false;
+  if (fusedFloat && bias != nullptr && !bias->isEmpty() && bias->lengthOf() > 0) {
+    if (bias->lengthOf() == 1) {
+      biasScalar = readScalarAsFloat(bias, 0);
+      hasBiasScalar = true;
+    } else {
+      biasVec.resize(static_cast<size_t>(N));
+      for (LongType j = 0; j < N; ++j) {
+        biasVec[static_cast<size_t>(j)] = readScalarAsFloat(bias, j % bias->lengthOf());
+      }
+    }
+  }
+
+  const bool aZpIsScalar = (aZp == nullptr || aZp->isEmpty() || aZp->lengthOf() <= 1);
+  const int32_t aZpScalarVal = (aZp != nullptr && !aZp->isEmpty() && aZp->lengthOf() > 0)
+                                   ? (readScalarAsInt32(aZp, 0) + aShift)
+                                   : aShift;
+  const bool aScaleIsScalar = (!fusedFloat || aScale == nullptr || aScale->isEmpty() || aScale->lengthOf() <= 1);
+  const float aScaleScalarVal = (fusedFloat && aScale != nullptr && !aScale->isEmpty() && aScale->lengthOf() > 0)
+                                    ? readScalarAsFloat(aScale, 0)
+                                    : 1.0f;
+
+  // Output host buffer
   const bool outContig = isContiguousCOrder(output) &&
                          (fusedFloat ? (output->dataType() == DataType::FLOAT32)
                                      : (output->dataType() == DataType::INT32));
-
-  // If output isn't contiguous or is non-standard dtype (e.g. HALF/DOUBLE in fused mode), use staging buffer
   std::vector<int32_t> tmpOutI32;
   std::vector<float> tmpOutF32;
   int32_t* outI32Base = nullptr;
@@ -787,80 +1112,33 @@ void matmulInteger(LaunchContext* /*context*/,
     }
   }
 
-  // Extract bZp (scalar or [N])
-  std::vector<int32_t> bzpVec;
-  int32_t bzpScalar = bShift;
-  bool anyBzpNonZero = (bzpScalar != 0);
-  if (bZp != nullptr && !bZp->isEmpty() && bZp->lengthOf() > 0) {
-    if (bZp->lengthOf() == 1) {
-      bzpScalar = readScalarAsInt32(bZp, 0) + bShift;
-      anyBzpNonZero = (bzpScalar != 0);
-    } else {
-      bzpVec.resize(static_cast<size_t>(N));
-      anyBzpNonZero = false;
-      for (LongType j = 0; j < N; ++j) {
-        const int32_t v = readScalarAsInt32(bZp, j % bZp->lengthOf()) + bShift;
-        bzpVec[static_cast<size_t>(j)] = v;
-        if (v != 0) anyBzpNonZero = true;
-      }
-    }
-  }
+  // Fast path: 2D weight B [K, N] broadcast across all batch dims of A, scalar aZp & scalar aScale
+  const bool bIs2D = (rankB == 2);
+  const bool aContigByte = isContiguousCOrder(a) &&
+                           (a->dataType() == DataType::UINT8 || a->dataType() == DataType::INT8);
+  const bool bContigByte = isContiguousCOrder(b) &&
+                           (b->dataType() == DataType::UINT8 || b->dataType() == DataType::INT8);
 
-  // Extract bScale (scalar or [N]) and bias (scalar or [N])
-  std::vector<float> bScaleVec;
-  float bScaleScalar = 1.0f;
-  if (fusedFloat) {
-    if (bScale->lengthOf() == 1) {
-      bScaleScalar = readScalarAsFloat(bScale, 0);
-    } else {
-      bScaleVec.resize(static_cast<size_t>(N));
-      for (LongType j = 0; j < N; ++j) {
-        bScaleVec[static_cast<size_t>(j)] = readScalarAsFloat(bScale, j % bScale->lengthOf());
-      }
-    }
-  }
-  std::vector<float> biasVec;
-  float biasScalar = 0.0f;
-  bool hasBiasScalar = false;
-  if (fusedFloat && bias != nullptr && !bias->isEmpty() && bias->lengthOf() > 0) {
-    if (bias->lengthOf() == 1) {
-      biasScalar = readScalarAsFloat(bias, 0);
-      hasBiasScalar = true;
-    } else {
-      biasVec.resize(static_cast<size_t>(N));
-      for (LongType j = 0; j < N; ++j) {
-        biasVec[static_cast<size_t>(j)] = readScalarAsFloat(bias, j % bias->lengthOf());
-      }
-    }
-  }
-
-  // Extract aZp and aScale helpers
-  const bool aZpIsScalar = (aZp == nullptr || aZp->isEmpty() || aZp->lengthOf() <= 1);
-  const int32_t aZpScalarVal = aZpIsScalar ? (readScalarAsInt32(aZp, 0) + aShift) : aShift;
-  const bool aScaleIsScalar = (!fusedFloat || aScale->lengthOf() <= 1);
-  const float aScaleScalarVal = fusedFloat && aScaleIsScalar ? readScalarAsFloat(aScale, 0) : 1.0f;
-
-  // Fast path: rankB == 2 and contiguous byte B (covers 100% of Kokoro/ALBERT/LLM MatMulInteger layers!)
-  // When aZp and aScale are scalar and A is contiguous [..., M, K], collapse ALL batch dims into M_total = batchTotal * M!
-  if (rankB == 2 && bContigByte && aZpIsScalar && aScaleIsScalar) {
-    const LongType totalM = batchTotal * M;
+  if (bIs2D && bContigByte && aZpIsScalar && aScaleIsScalar) {
     const bool canCacheB = (b->dataBuffer() != nullptr && b->dataBuffer()->isConstant);
     PackedInt8Weight* packedB = getOrPackConstantWeight(
         static_cast<const uint8_t*>(b->buffer()), K, N, b->dataType(), 0, canCacheB, N, 1);
 
-    std::vector<uint8_t> aBuf;
-    const uint8_t* aU8Ptr = nullptr;
-    if (aContigByte && !aIsInt8 && a->lengthOf() == totalM * K) {
-      aU8Ptr = static_cast<const uint8_t*>(a->buffer());
+    const LongType totalM = batchTotal * M;
+    const bool aMatchesBatch = (a->lengthOf() == totalM * K);
+
+    thread_local std::vector<int8_t> aBuf;
+    const int8_t* aS8Ptr = nullptr;
+    if (aContigByte && aMatchesBatch && !aIsUint8 && K == Kpad) {
+      aS8Ptr = static_cast<const int8_t*>(a->buffer());
     } else {
-      aBuf.resize(static_cast<size_t>(totalM * K));
-      if (aContigByte && aIsInt8 && a->lengthOf() == totalM * K) {
+      aBuf.resize(static_cast<size_t>(totalM * Kpad));
+      if (aContigByte && aMatchesBatch) {
         const uint8_t* src = static_cast<const uint8_t*>(a->buffer());
-        for (LongType idx = 0; idx < totalM * K; ++idx) {
-          aBuf[static_cast<size_t>(idx)] = src[idx] ^ 0x80u;
+        for (LongType row = 0; row < totalM; ++row) {
+          copyRowToS8Padded(src + row * K, aBuf.data() + row * Kpad, K, Kpad, aIsUint8);
         }
       } else {
-        // General broadcast / non-contiguous A extraction
         std::vector<LongType> aCoords(static_cast<size_t>(rankA), 0);
         for (LongType bi = 0; bi < batchTotal; ++bi) {
           LongType rem = bi;
@@ -874,27 +1152,29 @@ void matmulInteger(LaunchContext* /*context*/,
           }
           for (LongType mi = 0; mi < M; ++mi) {
             if (rankA >= 2) aCoords[static_cast<size_t>(rankA - 2)] = mi;
-            uint8_t* dstRow = aBuf.data() + (bi * M + mi) * K;
+            int8_t* dstRow = aBuf.data() + (bi * M + mi) * Kpad;
             for (LongType ki = 0; ki < K; ++ki) {
               aCoords[static_cast<size_t>(rankA - 1)] = ki;
               const LongType off = logicalIndex(a, aCoords);
               const int32_t v = static_cast<int32_t>(a->e<int64_t>(off)) + aShift;
-              dstRow[ki] = static_cast<uint8_t>(v);
+              dstRow[ki] = static_cast<int8_t>(v);
             }
+            if (Kpad > K) std::memset(dstRow + K, 0, static_cast<size_t>(Kpad - K));
           }
         }
       }
-      aU8Ptr = aBuf.data();
+      aS8Ptr = aBuf.data();
     }
 
     std::vector<int32_t> rowSums;
     if (anyBzpNonZero) {
-      computeRowSumsU8(aU8Ptr, totalM, K, rowSums);
+      computeRowSumsS8(aS8Ptr, totalM, K, Kpad, rowSums);
     }
 
     GemmEpilogue ep;
     ep.fusedFloat = fusedFloat;
     ep.rowMajorOut = true;
+    ep.outColStride = N;
     ep.outI32 = outI32Base;
     ep.outF32 = outF32Base;
     ep.azpScalar = aZpScalarVal;
@@ -908,11 +1188,11 @@ void matmulInteger(LaunchContext* /*context*/,
     ep.biasScalar = biasScalar;
     ep.hasBiasScalar = hasBiasScalar;
 
-    runGemmU8S8S32(aU8Ptr, totalM, K, packedB, ep);
+    runGemmS8S8S32(aS8Ptr, totalM, K, Kpad, packedB, ep);
     packedB->release();
   } else {
     // General batched / per-row aZp / per-row aScale / non-contiguous B path
-    std::vector<uint8_t> aSlice(static_cast<size_t>(M * K));
+    std::vector<int8_t> aSlice(static_cast<size_t>(M * Kpad));
     std::vector<uint8_t> bSlice(static_cast<size_t>(K * N));
     std::vector<int32_t> rowSums;
     std::vector<int32_t> azpRow;
@@ -940,12 +1220,13 @@ void matmulInteger(LaunchContext* /*context*/,
 
       for (LongType mi = 0; mi < M; ++mi) {
         if (rankA >= 2) aCoords[static_cast<size_t>(rankA - 2)] = mi;
+        int8_t* dstRow = aSlice.data() + mi * Kpad;
         for (LongType ki = 0; ki < K; ++ki) {
           aCoords[static_cast<size_t>(rankA - 1)] = ki;
           const LongType off = logicalIndex(a, aCoords);
-          aSlice[static_cast<size_t>(mi * K + ki)] =
-              static_cast<uint8_t>(static_cast<int32_t>(a->e<int64_t>(off)) + aShift);
+          dstRow[ki] = static_cast<int8_t>(static_cast<int32_t>(a->e<int64_t>(off)) + aShift);
         }
+        if (Kpad > K) std::memset(dstRow + K, 0, static_cast<size_t>(Kpad - K));
       }
 
       PackedInt8Weight* curB = sharedB;
@@ -976,12 +1257,13 @@ void matmulInteger(LaunchContext* /*context*/,
         }
       }
       if (anyBzpNonZero) {
-        computeRowSumsU8(aSlice.data(), M, K, rowSums);
+        computeRowSumsS8(aSlice.data(), M, K, Kpad, rowSums);
       }
 
       GemmEpilogue ep;
       ep.fusedFloat = fusedFloat;
       ep.rowMajorOut = true;
+      ep.outColStride = N;
       ep.outI32 = outI32Base ? (outI32Base + bi * M * N) : nullptr;
       ep.outF32 = outF32Base ? (outF32Base + bi * M * N) : nullptr;
       ep.azpRow = aZpIsScalar ? nullptr : azpRow.data();
@@ -997,7 +1279,7 @@ void matmulInteger(LaunchContext* /*context*/,
       ep.biasScalar = biasScalar;
       ep.hasBiasScalar = hasBiasScalar;
 
-      runGemmU8S8S32(aSlice.data(), M, K, curB, ep);
+      runGemmS8S8S32(aSlice.data(), M, K, Kpad, curB, ep);
       if (curB != sharedB) curB->release();
     }
     if (sharedB != nullptr) sharedB->release();
@@ -1015,7 +1297,7 @@ void matmulInteger(LaunchContext* /*context*/,
 }
 
 // ============================================================================
-// 3. ConvInteger (1D NCW / 2D NCHW + optional fused FP32 dequantize & bias)
+// 3. ConvInteger (1D NCW / 2D NCHW + cache-tiled parallel im2col+GEMM + epilogue)
 // ============================================================================
 
 void convInteger(LaunchContext* /*context*/,
@@ -1060,15 +1342,16 @@ void convInteger(LaunchContext* /*context*/,
   const LongType outW = (spatialDims == 2) ? output->sizeAt(3) : output->sizeAt(2);
   const LongType M = outH * outW;
   const LongType K = cInPerGroup * kH * kW;
+  const LongType Kpad = roundUpK(K);
 
   const bool fusedFloat = (xScale != nullptr && wScale != nullptr);
-  const bool xIsInt8 = (x->dataType() == DataType::INT8);
+  const bool xIsUint8 = (x->dataType() == DataType::UINT8);
   const bool wIsUint8 = (w->dataType() == DataType::UINT8);
-  const int32_t xShift = xIsInt8 ? 128 : 0;
+  const int32_t xShift = xIsUint8 ? -128 : 0;
   const int32_t wShift = wIsUint8 ? -128 : 0;
 
   const int32_t xZpEff = readScalarAsInt32(xZp, 0) + xShift;
-  const uint8_t padByte = static_cast<uint8_t>(std::max<int32_t>(0, std::min<int32_t>(255, xZpEff)));
+  const int8_t padS8 = static_cast<int8_t>(std::max<int32_t>(-128, std::min<int32_t>(127, xZpEff)));
 
   // Extract wZp (scalar or [cOut])
   std::vector<int32_t> wzpVec(static_cast<size_t>(cOut), wShift);
@@ -1102,24 +1385,19 @@ void convInteger(LaunchContext* /*context*/,
     }
   }
 
-  // Contiguous host access for X and W
+  // Contiguous host access for X (raw bytes — XOR 0x80 fused into per-tile im2col!) and W
   std::vector<uint8_t> xCopy;
   const uint8_t* xBase = nullptr;
+  bool xBufIsUint8 = xIsUint8;
   if (isContiguousCOrder(x) && (x->dataType() == DataType::UINT8 || x->dataType() == DataType::INT8)) {
-    if (!xIsInt8) {
-      xBase = static_cast<const uint8_t*>(x->buffer());
-    } else {
-      xCopy.resize(static_cast<size_t>(x->lengthOf()));
-      const uint8_t* src = static_cast<const uint8_t*>(x->buffer());
-      for (LongType i = 0; i < x->lengthOf(); ++i) xCopy[static_cast<size_t>(i)] = src[i] ^ 0x80u;
-      xBase = xCopy.data();
-    }
+    xBase = static_cast<const uint8_t*>(x->buffer());
   } else {
     xCopy.resize(static_cast<size_t>(x->lengthOf()));
     for (LongType i = 0; i < x->lengthOf(); ++i) {
-      xCopy[static_cast<size_t>(i)] = static_cast<uint8_t>(static_cast<int32_t>(x->e<int64_t>(i)) + xShift);
+      xCopy[static_cast<size_t>(i)] = static_cast<uint8_t>(static_cast<int8_t>(static_cast<int32_t>(x->e<int64_t>(i)) + xShift));
     }
     xBase = xCopy.data();
+    xBufIsUint8 = false;
   }
 
   std::vector<uint8_t> wCopy;
@@ -1160,10 +1438,9 @@ void convInteger(LaunchContext* /*context*/,
     }
   }
 
-  // Compact 1-byte thread-local im2col buffer [M, K] (4x smaller than FP32 im2col, zero per-call malloc!)
-  thread_local std::vector<uint8_t> colBuf;
-  colBuf.resize(static_cast<size_t>(M * K));
-  thread_local std::vector<int32_t> rowSums;
+  const LongType numMTiles = (M + kConvTileM - 1) / kConvTileM;
+  const LongType macsPerGroup = M * cOutPerGroup * std::max<LongType>(K, 1);
+  const int nThreads = effectiveQuantThreads(macsPerGroup, 65536);
 
   for (LongType g = 0; g < group; ++g) {
     const uint8_t* wGroupPtr = wBase + g * cOutPerGroup * K;
@@ -1172,79 +1449,100 @@ void convInteger(LaunchContext* /*context*/,
 
     for (LongType n = 0; n < batch; ++n) {
       const uint8_t* xGroup = xBase + (n * cIn + g * cInPerGroup) * inH * inW;
-
-      // Build 1-byte im2col [M, K] where col[pos, (ic*kH + kh)*kW + kw] = x[ic, ih, iw] or padByte
-      if (spatialDims == 1) {
-        if (kW == 1 && sW == 1 && pLeft == 0 && dW == 1 && inW == outW) {
-          // Fast pointwise 1x1 transpose [cInPerGroup, M] -> [M, cInPerGroup]
-          for (LongType ow = 0; ow < outW; ++ow) {
-            uint8_t* dst = colBuf.data() + ow * cInPerGroup;
-            for (LongType ic = 0; ic < cInPerGroup; ++ic) {
-              dst[ic] = xGroup[ic * inW + ow];
-            }
-          }
-        } else {
-          for (LongType ow = 0; ow < outW; ++ow) {
-            uint8_t* dst = colBuf.data() + ow * K;
-            const LongType iwBase = ow * sW - pLeft;
-            for (LongType ic = 0; ic < cInPerGroup; ++ic) {
-              const uint8_t* xCh = xGroup + ic * inW;
-              uint8_t* dstCh = dst + ic * kW;
-              for (LongType kw = 0; kw < kW; ++kw) {
-                const LongType iw = iwBase + kw * dW;
-                dstCh[kw] = (iw >= 0 && iw < inW) ? xCh[iw] : padByte;
-              }
-            }
-          }
-        }
-      } else {
-        for (LongType oh = 0; oh < outH; ++oh) {
-          const LongType ihBase = oh * sH - pTop;
-          for (LongType ow = 0; ow < outW; ++ow) {
-            const LongType iwBase = ow * sW - pLeft;
-            uint8_t* dst = colBuf.data() + (oh * outW + ow) * K;
-            for (LongType ic = 0; ic < cInPerGroup; ++ic) {
-              const uint8_t* xCh = xGroup + ic * inH * inW;
-              uint8_t* dstCh = dst + ic * kH * kW;
-              for (LongType kh = 0; kh < kH; ++kh) {
-                const LongType ih = ihBase + kh * dH;
-                if (ih < 0 || ih >= inH) {
-                  std::memset(dstCh + kh * kW, padByte, static_cast<size_t>(kW));
-                } else {
-                  const uint8_t* xRow = xCh + ih * inW;
-                  for (LongType kw = 0; kw < kW; ++kw) {
-                    const LongType iw = iwBase + kw * dW;
-                    dstCh[kh * kW + kw] = (iw >= 0 && iw < inW) ? xRow[iw] : padByte;
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (anyWzpNonZero) {
-        computeRowSumsU8(colBuf.data(), M, K, rowSums);
-      }
-
       const LongType outGroupOffset = (n * cOut + g * cOutPerGroup) * M;
-      GemmEpilogue ep;
-      ep.fusedFloat = fusedFloat;
-      ep.rowMajorOut = false;  // direct write to [cOutPerGroup, M] == NCW / NCHW!
-      ep.outI32 = outI32Base ? (outI32Base + outGroupOffset) : nullptr;
-      ep.outF32 = outF32Base ? (outF32Base + outGroupOffset) : nullptr;
-      ep.azpScalar = xZpEff;
-      ep.bzpCol = wzpVec.data() + g * cOutPerGroup;
-      ep.bzpScalar = 0;
-      ep.rowSumA = rowSums.empty() ? nullptr : rowSums.data();
-      ep.aScaleScalar = xScaleVal;
-      ep.bScaleCol = wScaleVec.empty() ? nullptr : (wScaleVec.data() + g * cOutPerGroup);
-      ep.bScaleScalar = 1.0f;
-      ep.biasCol = biasVec.empty() ? nullptr : (biasVec.data() + g * cOutPerGroup);
-      ep.biasScalar = 0.0f;
-      ep.hasBiasScalar = false;
 
-      runGemmU8S8S32(colBuf.data(), M, K, packedW, ep);
+      GemmEpilogue baseEp;
+      baseEp.fusedFloat = fusedFloat;
+      baseEp.rowMajorOut = false;  // direct write to [cOutPerGroup, M] == NCW / NCHW!
+      baseEp.outColStride = M;
+      baseEp.outI32 = outI32Base ? (outI32Base + outGroupOffset) : nullptr;
+      baseEp.outF32 = outF32Base ? (outF32Base + outGroupOffset) : nullptr;
+      baseEp.azpScalar = xZpEff;
+      baseEp.bzpCol = wzpVec.data() + g * cOutPerGroup;
+      baseEp.bzpScalar = 0;
+      baseEp.aScaleScalar = xScaleVal;
+      baseEp.bScaleCol = wScaleVec.empty() ? nullptr : (wScaleVec.data() + g * cOutPerGroup);
+      baseEp.bScaleScalar = 1.0f;
+      baseEp.biasCol = biasVec.empty() ? nullptr : (biasVec.data() + g * cOutPerGroup);
+      baseEp.biasScalar = 0.0f;
+      baseEp.hasBiasScalar = false;
+
+      if (nThreads > 1 && numMTiles >= nThreads) {
+        // Large-M path (Kokoro decoder/generator Conv1D M=200..40,000):
+        // Parallelize across MC=64 M-tiles via Threads::parallel_tad!
+        // Each thread builds ONLY a tiny L2-hot tileCol[<=64 * Kpad] (~360 KB max — zero 225 MB alloc!)
+        // and immediately executes all N-panels while tileCol stays resident in L2 cache.
+        const int actualThreads = static_cast<int>(std::min<LongType>(nThreads, numMTiles));
+        samediff::Threads::parallel_tad(
+            [&](uint64_t /*tid*/, int64_t tileStart, int64_t tileStop, int64_t /*inc*/) {
+              thread_local std::vector<int8_t> tileCol;
+              thread_local std::vector<int32_t> tileRowSums;
+              for (int64_t ti = tileStart; ti < tileStop; ++ti) {
+                const LongType mBegin = static_cast<LongType>(ti) * kConvTileM;
+                const LongType mEnd = std::min<LongType>(mBegin + kConvTileM, M);
+                const LongType tileM = mEnd - mBegin;
+                if (tileM <= 0) continue;
+                tileCol.resize(static_cast<size_t>(tileM * Kpad));
+                buildConvIm2ColTileS8(xGroup, spatialDims, cInPerGroup, inH, inW, outH, outW,
+                                      kH, kW, sH, sW, pTop, pLeft, dH, dW,
+                                      mBegin, mEnd, K, Kpad, padS8, xBufIsUint8, tileCol.data());
+                GemmEpilogue ep = baseEp;
+                ep.outI32 = baseEp.outI32 ? (baseEp.outI32 + mBegin) : nullptr;
+                ep.outF32 = baseEp.outF32 ? (baseEp.outF32 + mBegin) : nullptr;
+                if (anyWzpNonZero) {
+                  computeRowSumsS8(tileCol.data(), tileM, K, Kpad, tileRowSums);
+                  ep.rowSumA = tileRowSums.data();
+                } else {
+                  ep.rowSumA = nullptr;
+                }
+                gemmPanelS8S8S32(tileCol.data(), tileM, K, Kpad, packedW, 0, packedW->numPanels, ep);
+              }
+            },
+            0, numMTiles, 1, actualThreads);
+      } else if (nThreads > 1 && packedW->numPanels >= 2) {
+        // Small-M path (e.g. text encoder M=44): build single compact tileCol[M * Kpad] once,
+        // then parallelize across N-panels via Threads::parallel_tad.
+        thread_local std::vector<int8_t> smallCol;
+        thread_local std::vector<int32_t> smallRowSums;
+        smallCol.resize(static_cast<size_t>(M * Kpad));
+        buildConvIm2ColTileS8(xGroup, spatialDims, cInPerGroup, inH, inW, outH, outW,
+                              kH, kW, sH, sW, pTop, pLeft, dH, dW,
+                              0, M, K, Kpad, padS8, xBufIsUint8, smallCol.data());
+        GemmEpilogue ep = baseEp;
+        if (anyWzpNonZero) {
+          computeRowSumsS8(smallCol.data(), M, K, Kpad, smallRowSums);
+          ep.rowSumA = smallRowSums.data();
+        }
+        const int8_t* smallColPtr = smallCol.data();
+        const int actualThreads = static_cast<int>(std::min<LongType>(nThreads, packedW->numPanels));
+        samediff::Threads::parallel_tad(
+            [&](uint64_t /*tid*/, int64_t pStart, int64_t pStop, int64_t /*inc*/) {
+              gemmPanelS8S8S32(smallColPtr, M, K, Kpad, packedW,
+                               static_cast<LongType>(pStart), static_cast<LongType>(pStop), ep);
+            },
+            0, packedW->numPanels, 1, actualThreads);
+      } else {
+        // Serial cache-tiled path (still MC=64 L2-tiled, zero large im2col alloc!)
+        thread_local std::vector<int8_t> tileCol;
+        thread_local std::vector<int32_t> tileRowSums;
+        for (LongType ti = 0; ti < numMTiles; ++ti) {
+          const LongType mBegin = ti * kConvTileM;
+          const LongType mEnd = std::min<LongType>(mBegin + kConvTileM, M);
+          const LongType tileM = mEnd - mBegin;
+          tileCol.resize(static_cast<size_t>(tileM * Kpad));
+          buildConvIm2ColTileS8(xGroup, spatialDims, cInPerGroup, inH, inW, outH, outW,
+                                kH, kW, sH, sW, pTop, pLeft, dH, dW,
+                                mBegin, mEnd, K, Kpad, padS8, xBufIsUint8, tileCol.data());
+          GemmEpilogue ep = baseEp;
+          ep.outI32 = baseEp.outI32 ? (baseEp.outI32 + mBegin) : nullptr;
+          ep.outF32 = baseEp.outF32 ? (baseEp.outF32 + mBegin) : nullptr;
+          if (anyWzpNonZero) {
+            computeRowSumsS8(tileCol.data(), tileM, K, Kpad, tileRowSums);
+            ep.rowSumA = tileRowSums.data();
+          }
+          gemmPanelS8S8S32(tileCol.data(), tileM, K, Kpad, packedW, 0, packedW->numPanels, ep);
+        }
+      }
     }
 
     packedW->release();

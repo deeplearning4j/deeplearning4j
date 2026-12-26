@@ -585,14 +585,22 @@ int Threads::parallel_for(FUNC_1D function, sd::LongType start, sd::LongType sto
   const ThreadsTopology_ topo = threadsDetectTopology_();
   int maxTeam = topo.physicalCores;
 #if defined(__aarch64__)
-  constexpr sd::LongType kInlineMaxTeamThreshold = 16384;
+  // On 4-core ARM64 edge CPUs (e.g. Raspberry Pi 4B Cortex-A72), waking a 4-thread team costs
+  // ~15-40 us, which exceeds single-core NEON runtime for elementwise ops <= 65536 elements (256 KB)
+  // and causes 4T regressions on small add/multiply/leakyrelu/create ops. Keep chunk counts bit-exact
+  // while scaling the active worker team at 65536-element steps.
+  constexpr sd::LongType kInlineMaxTeamThreshold = 65536;
+  constexpr sd::LongType kTeamScaleStep = 65536;
+  constexpr sd::LongType kTeamScaleCeiling = 524288;
 #else
   constexpr sd::LongType kInlineMaxTeamThreshold = 4096;
+  constexpr sd::LongType kTeamScaleStep = 16384;
+  constexpr sd::LongType kTeamScaleCeiling = 262144;
 #endif
   if (numElements <= kInlineMaxTeamThreshold) {
     maxTeam = 1;
-  } else if (numElements <= 262144) {
-    const sd::LongType scaled = sd::math::sd_max<sd::LongType>(2, (numElements + 16383) / 16384);
+  } else if (numElements <= kTeamScaleCeiling) {
+    const sd::LongType scaled = sd::math::sd_max<sd::LongType>(2, (numElements + kTeamScaleStep - 1) / kTeamScaleStep);
     maxTeam = static_cast<int>(sd::math::sd_min<sd::LongType>(scaled, topo.l3PhysicalCores));
   }
 
@@ -654,10 +662,24 @@ int Threads::parallel_for(FUNC_2D function, int64_t startX, int64_t stopX, int64
     return numThreads;
   }
   else {
-    runChunks(numThreads, [&](sd::LongType chunk) {
-      auto span = Span2::build(splitLoop, chunk, numThreads, startX, stopX, incX, startY, stopY, incY);
-      function(chunk, span.startX(), span.stopX(), span.incX(), span.startY(), span.stopY(), span.incY());
-    });
+    int maxTeam = 0;
+#if defined(__aarch64__)
+    const ThreadsTopology_ topo = threadsDetectTopology_();
+    maxTeam = topo.physicalCores;
+    if (iters_t <= 65536) {
+      maxTeam = 1;
+    } else if (iters_t <= 524288) {
+      const sd::LongType scaled = sd::math::sd_max<sd::LongType>(2, (static_cast<sd::LongType>(iters_t) + 65535) / 65536);
+      maxTeam = static_cast<int>(sd::math::sd_min<sd::LongType>(scaled, topo.l3PhysicalCores));
+    }
+#endif
+    runChunks(
+        numThreads,
+        [&](sd::LongType chunk) {
+          auto span = Span2::build(splitLoop, chunk, numThreads, startX, stopX, incX, startY, stopY, incY);
+          function(chunk, span.startX(), span.stopX(), span.incX(), span.startY(), span.stopY(), span.incY());
+        },
+        maxTeam);
     return numThreads;
   }
 }
@@ -693,10 +715,25 @@ int Threads::parallel_for(FUNC_3D function, int64_t startX, int64_t stopX, int64
   }
 
   auto splitLoop = ThreadsHelper::pickLoop3d(numThreads, itersX, itersY, itersZ);
-  runChunks(numThreads, [&](sd::LongType chunk) {
-    auto span = Span3::build(splitLoop, numThreads - chunk - 1, numThreads, startX, stopX, incX, startY, stopY, incY, startZ, stopZ, incZ);
-    function(chunk, span.startX(), span.stopX(), span.incX(), span.startY(), span.stopY(), span.incY(), span.startZ(), span.stopZ(), span.incZ());
-  });
+  int maxTeam = 0;
+#if defined(__aarch64__)
+  const auto itersT = static_cast<sd::LongType>(itersX) * static_cast<sd::LongType>(itersY) * static_cast<sd::LongType>(itersZ);
+  const ThreadsTopology_ topo = threadsDetectTopology_();
+  maxTeam = topo.physicalCores;
+  if (itersT <= 65536) {
+    maxTeam = 1;
+  } else if (itersT <= 524288) {
+    const sd::LongType scaled = sd::math::sd_max<sd::LongType>(2, (itersT + 65535) / 65536);
+    maxTeam = static_cast<int>(sd::math::sd_min<sd::LongType>(scaled, topo.l3PhysicalCores));
+  }
+#endif
+  runChunks(
+      numThreads,
+      [&](sd::LongType chunk) {
+        auto span = Span3::build(splitLoop, numThreads - chunk - 1, numThreads, startX, stopX, incX, startY, stopY, incY, startZ, stopZ, incZ);
+        function(chunk, span.startX(), span.stopX(), span.incX(), span.startY(), span.stopY(), span.incY(), span.startZ(), span.stopZ(), span.incZ());
+      },
+      maxTeam);
   return numThreads;
 }
 

@@ -29,6 +29,7 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Native ONNX ConvInteger op (1D NCW or 2D NCHW, ONNX OIW/OIHW weights)
@@ -70,5 +71,10 @@ public class ConvInteger extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    @Override
+    public Map<String, Object> propertiesForFunction() {
+        return Collections.emptyMap();
     }
 }

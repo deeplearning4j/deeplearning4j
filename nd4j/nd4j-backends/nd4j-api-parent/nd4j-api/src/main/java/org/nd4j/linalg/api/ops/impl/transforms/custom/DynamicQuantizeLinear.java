@@ -28,7 +28,9 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Native ONNX DynamicQuantizeLinear op: computes dynamic per-tensor UINT8 quantization
@@ -61,5 +63,10 @@ public class DynamicQuantizeLinear extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 3;
+    }
+
+    @Override
+    public Map<String, Object> propertiesForFunction() {
+        return Collections.emptyMap();
     }
 }

@@ -29,6 +29,7 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Native ONNX MatMulInteger op with optional fused FP32 dequantize + bias epilogue.
@@ -63,5 +64,10 @@ public class MatMulInteger extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return 1;
+    }
+
+    @Override
+    public Map<String, Object> propertiesForFunction() {
+        return Collections.emptyMap();
     }
 }
