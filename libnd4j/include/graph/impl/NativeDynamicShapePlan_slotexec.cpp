@@ -853,12 +853,32 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
 
   const int outSi = slot.wiring.outputSlotIndices[0];
   if (outSi < 0) return false;
-  const NativeSlot& nextSlot = slots[stepIdx + 1];
-  if (nextSlot.ident.opName != "ggml_qmatmul" || nextSlot.wiring.numInputs < 2 ||
-      nextSlot.wiring.inputSourceIndices == nullptr || nextSlot.wiring.inputSourceIndices[0] != outSi) {
-    return false;
+  // Scan ahead up to 16 slots for the unique ggml_qmatmul consumer of outSi.
+  // In SwiGLU architectures (EXAONE, LFM3, LLaMA), DSP topological scheduling
+  // frequently places independent shape/metadata/next-layer prep slots between
+  // swish_mul and its down_proj ggml_qmatmul. Intervening slots are kept safe by
+  // checking non-compiled/non-conflicting op kind here AND runtime buffer-alias
+  // checking in flushPendingGgmlActMulIfNeeded_ before each intervening slot runs.
+  constexpr int kMaxActMulLookahead = 16;
+  const int scanEnd = std::min(numSlots, stepIdx + 1 + kMaxActMulLookahead);
+  int consumerIdx = -1;
+  for (int s = stepIdx + 1; s < scanEnd; ++s) {
+    const NativeSlot& cand = slots[s];
+    if (cand.ident.opName == "ggml_qmatmul" && cand.wiring.numInputs >= 2 &&
+        cand.wiring.inputSourceIndices != nullptr && cand.wiring.inputSourceIndices[0] == outSi) {
+      consumerIdx = s;
+      break;
+    }
+    if (slotRunsInCompiledProgram(segments, s) ||
+        cand.ident.opName == "ggml_qmatmul" ||
+        cand.ident.opName == "silu_and_mul" ||
+        cand.ident.opName == "swish_mul" ||
+        cand.ident.opName == "gelu_and_mul") {
+      return false;
+    }
   }
-  if (slotRunsInCompiledProgram(segments, stepIdx + 1)) return false;
+  if (consumerIdx < 0) return false;
+  if (slotRunsInCompiledProgram(segments, consumerIdx)) return false;
 
   if (requestedOutputSlotIndices != nullptr) {
     for (int r = 0; r < numRequestedOutputs; ++r) {
@@ -870,15 +890,23 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
     const int* inSrc = slots[s].wiring.inputSourceIndices;
     if (inSrc == nullptr) continue;
     for (int i = 0; i < nIn; ++i) {
-      if (inSrc[i] == outSi && !(s == stepIdx + 1 && i == 0)) return false;
+      if (inSrc[i] == outSi && !(s == consumerIdx && i == 0)) return false;
     }
   }
-  if (!ctx.isFastPath() || ctx.fastpath_in().size() != 2 || ctx.fastpath_out().size() != 1) {
-    return false;
+  NDArray* gate = nullptr;
+  NDArray* up = nullptr;
+  NDArray* out = nullptr;
+  if (ctx.isFastPath()) {
+    if (ctx.fastpath_in().size() != 2 || ctx.fastpath_out().size() != 1) return false;
+    gate = ctx.fastpath_in()[0];
+    up = ctx.fastpath_in()[1];
+    out = ctx.fastpath_out()[0];
+  } else {
+    if (ctx.width() != 2 || ctx.outputWidth() != 1) return false;
+    gate = ctx.array(0);
+    up = ctx.array(1);
+    out = ctx.outputArray(0);
   }
-  NDArray* gate = ctx.fastpath_in()[0];
-  NDArray* up = ctx.fastpath_in()[1];
-  NDArray* out = ctx.fastpath_out()[0];
   if (!ops::helpers::ggmlCanOfferActMulMxfp8Prologue(ctx.launchContext(), gate, up, out, kind)) {
     return false;
   }
@@ -891,13 +919,46 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
 #endif
 }
 
-static inline void flushPendingGgmlActMulIfNeeded_(const NativeSlot& slot) {
+static inline void flushPendingGgmlActMulIfNeeded_(const NativeSlot& slot, Context& ctx) {
 #if defined(SD_CUDA) && NOT_EXCLUDED(OP_ggml_qmatmul)
-  if (slot.ident.opName != "ggml_qmatmul") {
+  if (!ops::helpers::ggmlHasPendingActMulPrologue()) return;
+  if (slot.ident.opName == "ggml_qmatmul") return;
+  if (slot.ident.opName == "silu_and_mul" || slot.ident.opName == "swish_mul" ||
+      slot.ident.opName == "gelu_and_mul") {
     ops::helpers::ggmlFlushPendingActMulPrologue();
+    return;
   }
+  constexpr int kMaxCheck = 16;
+  NDArray* inPtrs[kMaxCheck];
+  NDArray* outPtrs[kMaxCheck];
+  int nIn = 0;
+  int nOut = 0;
+  if (ctx.isFastPath()) {
+    const auto& fpIn = ctx.fastpath_in();
+    const auto& fpOut = ctx.fastpath_out();
+    if (static_cast<int>(fpIn.size()) > kMaxCheck || static_cast<int>(fpOut.size()) > kMaxCheck) {
+      ops::helpers::ggmlFlushPendingActMulPrologue();
+      return;
+    }
+    nIn = static_cast<int>(fpIn.size());
+    nOut = static_cast<int>(fpOut.size());
+    for (int i = 0; i < nIn; ++i) inPtrs[i] = fpIn[i];
+    for (int j = 0; j < nOut; ++j) outPtrs[j] = fpOut[j];
+  } else {
+    const int w = static_cast<int>(ctx.width());
+    const int ow = static_cast<int>(ctx.outputWidth());
+    if (w > kMaxCheck || ow > kMaxCheck) {
+      ops::helpers::ggmlFlushPendingActMulPrologue();
+      return;
+    }
+    nIn = w;
+    nOut = ow;
+    for (int i = 0; i < nIn; ++i) inPtrs[i] = ctx.array(i);
+    for (int j = 0; j < nOut; ++j) outPtrs[j] = ctx.outputArray(j);
+  }
+  ops::helpers::ggmlFlushPendingActMulIfUnsafeForSlot(inPtrs, nIn, outPtrs, nOut);
 #else
-  (void)slot;
+  (void)slot; (void)ctx;
 #endif
 }
 
@@ -5403,8 +5464,8 @@ Status NativeDynamicShapePlan::executeSlot(
           NDArray* ffResidual = producerEpilogueResidual(slot, offered, outputSlots_, externalArrays, numExt);
           epilogueOffer.open(producer, offered, ffBias, ffEpilogueOutput, this, executeCount_, ffResidual);
         }
+        flushPendingGgmlActMulIfNeeded_(slot, ffCtx);
         prezeroThisSlot();
-        flushPendingGgmlActMulIfNeeded_(slot);
         if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
                                           requestedOutputSlotIndices_, numRequestedOutputs_,
                                           stepIdx, slot, ffCtx)) {
@@ -6903,9 +6964,9 @@ Status NativeDynamicShapePlan::executeSlot(
                      slot.ident.opName.c_str());
         }
       }
+      flushPendingGgmlActMulIfNeeded_(slot, ctx);
       prezeroThisSlot();
       try {
-        flushPendingGgmlActMulIfNeeded_(slot);
         if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
                                           requestedOutputSlotIndices_, numRequestedOutputs_,
                                           stepIdx, slot, ctx)) {
@@ -9780,7 +9841,7 @@ Status NativeDynamicShapePlan::executeSlot(
   }
 
   try {
-    flushPendingGgmlActMulIfNeeded_(slot);
+    flushPendingGgmlActMulIfNeeded_(slot, ctx);
     if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
                                       requestedOutputSlotIndices_, numRequestedOutputs_,
                                       stepIdx, slot, ctx)) {
@@ -10417,7 +10478,7 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
   // selection is a hash-set lookup for a native-only op
   // (KernelDispatchHelper::dispatchWithAutoTune).
   Status result = Status::OK;
-  flushPendingGgmlActMulIfNeeded_(slot);
+  flushPendingGgmlActMulIfNeeded_(slot, ctx);
   if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
                                     requestedOutputSlotIndices_, numRequestedOutputs_,
                                     slotIdx, slot, ctx)) {

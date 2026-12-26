@@ -91,6 +91,11 @@ SD_LIB_HIDDEN void ggmlSetPendingActMulPrologue(sd::LaunchContext* context,
                                                 sd::NDArray* deferredOutput,
                                                 GgmlPendingActMulKind kind);
 SD_LIB_HIDDEN void ggmlFlushPendingActMulPrologue();
+SD_LIB_HIDDEN bool ggmlHasPendingActMulPrologue();
+SD_LIB_HIDDEN void ggmlFlushPendingActMulIfUnsafeForSlot(sd::NDArray* const* inputs,
+                                                         int numInputs,
+                                                         sd::NDArray* const* outputs,
+                                                         int numOutputs);
 
 // The bytes of one packed block of GGML format `quantType`: GgmlBlockDecodeTemplates.h's one geometry table, the table
 // ggml_dequantize, the central block-decode program and both fused kernels read. -1 for a value that names no format.

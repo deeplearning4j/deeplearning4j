@@ -5322,6 +5322,72 @@ void ggmlFlushPendingActMulPrologue() {
 #endif
 }
 
+bool ggmlHasPendingActMulPrologue() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    return tl_ggmlPendingActMul.active;
+#else
+    return false;
+#endif
+}
+
+void ggmlFlushPendingActMulIfUnsafeForSlot(sd::NDArray* const* inputs,
+                                           int numInputs,
+                                           sd::NDArray* const* outputs,
+                                           int numOutputs) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!tl_ggmlPendingActMul.active) return;
+
+    auto arraysMayOverlap = [](sd::NDArray* a, sd::NDArray* b) -> bool {
+        if (a == nullptr || b == nullptr) return true;
+        if (a == b) return true;
+        if (a->dataBuffer() != nullptr && b->dataBuffer() != nullptr && a->dataBuffer() == b->dataBuffer()) {
+            return true;
+        }
+        const void* aSp = a->specialBuffer();
+        const void* bSp = b->specialBuffer();
+        if (aSp != nullptr && bSp != nullptr) {
+            const uintptr_t a0 = reinterpret_cast<uintptr_t>(aSp);
+            const uintptr_t b0 = reinterpret_cast<uintptr_t>(bSp);
+            const size_t aBytes = static_cast<size_t>(a->lengthOf()) * static_cast<size_t>(a->sizeOfT());
+            const size_t bBytes = static_cast<size_t>(b->lengthOf()) * static_cast<size_t>(b->sizeOfT());
+            const uintptr_t a1 = a0 + (aBytes > 0 ? aBytes : 1u);
+            const uintptr_t b1 = b0 + (bBytes > 0 ? bBytes : 1u);
+            if (a0 < b1 && b0 < a1) return true;
+        }
+        return false;
+    };
+
+    sd::NDArray* deferredOut = tl_ggmlPendingActMul.deferredOutput;
+    sd::NDArray* gate = tl_ggmlPendingActMul.gate;
+    sd::NDArray* up = tl_ggmlPendingActMul.up;
+
+    if (numInputs > 0 && inputs == nullptr) {
+        ggmlFlushPendingActMulPrologue();
+        return;
+    }
+    for (int i = 0; i < numInputs; ++i) {
+        if (arraysMayOverlap(inputs[i], deferredOut)) {
+            ggmlFlushPendingActMulPrologue();
+            return;
+        }
+    }
+    if (numOutputs > 0 && outputs == nullptr) {
+        ggmlFlushPendingActMulPrologue();
+        return;
+    }
+    for (int j = 0; j < numOutputs; ++j) {
+        sd::NDArray* out = outputs[j];
+        if (out == nullptr || out->specialBuffer() == nullptr ||
+            arraysMayOverlap(out, gate) || arraysMayOverlap(out, up) || arraysMayOverlap(out, deferredOut)) {
+            ggmlFlushPendingActMulPrologue();
+            return;
+        }
+    }
+#else
+    (void)inputs; (void)numInputs; (void)outputs; (void)numOutputs;
+#endif
+}
+
 // ggmlQMatMulBytesPerBlock and ggmlQMatMulElemsPerBlock are declared as
 // static SD_INLINE in ggml_qmatmul.h — each TU gets its own inline copy.
 // No redefinition needed here.

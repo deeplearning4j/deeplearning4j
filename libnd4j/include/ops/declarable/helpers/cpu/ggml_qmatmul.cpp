@@ -2823,6 +2823,13 @@ void ggmlSetPendingActMulPrologue(sd::LaunchContext* /*context*/,
 
 void ggmlFlushPendingActMulPrologue() {}
 
+bool ggmlHasPendingActMulPrologue() { return false; }
+
+void ggmlFlushPendingActMulIfUnsafeForSlot(sd::NDArray* const* /*inputs*/,
+                                           int /*numInputs*/,
+                                           sd::NDArray* const* /*outputs*/,
+                                           int /*numOutputs*/) {}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd
