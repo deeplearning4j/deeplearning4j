@@ -6569,18 +6569,30 @@ class VulkanGatedDeltaRuleToSpirv final
 
     const mlir::Value bx = launch.getBlockIds().x;
     const mlir::Value tid = launch.getThreadIds().x;
-    // Always stage state in shState (zero-bank-conflict rLocal * 32 + tid) so
-    // even singleStep reads stateIn from HBM only ONCE (instead of Pass 1 + Pass 2)
-    // and checks S_126 stateSafe in that single load.
-    const mlir::Value shState = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, rHalf * 32);
+    const int64_t wgSize = gdrPlan.blockSize;
+    const bool hwFp32Denorms = moduleHasHwF32Denorms(func);
+    const bool needF32DenormGuard = !hwFp32Denorms;
+    bool stateInNonOverlapping = (o.stateIn < 0);
+    if (o.stateIn >= 0) {
+      const auto& sInS = d.slot.inputs[static_cast<size_t>(o.stateIn)].strides;
+      stateInNonOverlapping =
+          (sInS[2] >= C * sInS[3] && sInS[3] > 0) || (sInS[3] >= R * sInS[2] && sInS[2] > 0);
+    }
+    // On single-step HW-denorm GPUs (ARM Mali-G715, NVIDIA RTX) with non-overlapping
+    // stateIn, skip the 16 KB L2-backed shState staging copy completely: Pass 1 streams
+    // stateIn directly into L1/L2 and Pass 2 reads it hot from L1/L2 before writing post.
+    const bool zeroShState = singleStep && hwFp32Denorms && stateInNonOverlapping;
+    const mlir::Value shState =
+        !zeroShState ? kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, rHalf * wgSize)
+                     : mlir::Value();
     const mlir::Value shK = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, R);
     const mlir::Value shQ = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, R);
-    const mlir::Value shRed = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, chunks * 32);
+    const mlir::Value shRed = kernelspec::spirvAddWorkgroupScratch(rewriter, loc, f32Ty, chunks * wgSize);
 
     const mlir::Value c0 = idxConst(0);
     const mlir::Value c1 = idxConst(1);
     const mlir::Value c8 = idxConst(8);
-    const mlir::Value c32 = idxConst(32);
+    const mlir::Value wgSizeConst = idxConst(wgSize);
     const mlir::Value rConst = idxConst(R);
     const mlir::Value rHalfConst = idxConst(rHalf);
     const mlir::Value chunksConst = idxConst(chunks);
@@ -6590,9 +6602,11 @@ class VulkanGatedDeltaRuleToSpirv final
     const mlir::Value zeroI32 = rewriter.create<mlir::arith::ConstantIntOp>(loc, 0, 32);
     const bool hasSubgroup32 = d.slot.device.subgroups && d.slot.device.subgroupSize == 32;
     const bool hasSubgroup16 = d.slot.device.subgroups && d.slot.device.subgroupSize == 16;
+    const bool singleSubgroup16 = hasSubgroup16 && wgSize == 16;
     const mlir::Value shWarpSafe =
-        !hasSubgroup32 ? kernelspec::spirvAddWorkgroupScratch(rewriter, loc, i32Ty, hasSubgroup16 ? 2 : 32)
-                       : mlir::Value();
+        (needF32DenormGuard && !hasSubgroup32 && !singleSubgroup16)
+            ? kernelspec::spirvAddWorkgroupScratch(rewriter, loc, i32Ty, hasSubgroup16 ? 2 : wgSize)
+            : mlir::Value();
     const mlir::Value shufW32 =
         (splitR || hasSubgroup32) ? rewriter.create<mlir::arith::ConstantIntOp>(loc, 32, 32).getResult()
                                   : mlir::Value();
@@ -6638,6 +6652,9 @@ class VulkanGatedDeltaRuleToSpirv final
           mlir::Value peer = rewriter.create<mlir::gpu::ShuffleOp>(loc, v, offV, shufW16, mlir::gpu::ShuffleMode::XOR)
                                  .getShuffleResult();
           v = rewriter.create<mlir::arith::AndIOp>(loc, v, peer);
+        }
+        if (singleSubgroup16) {
+          return rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, v, zeroI32);
         }
         const mlir::Value sgLane = rewriter.create<mlir::arith::RemUIOp>(loc, tid, idxConst(16));
         const mlir::Value sgId = rewriter.create<mlir::arith::DivUIOp>(loc, tid, idxConst(16));
@@ -6743,41 +6760,58 @@ class VulkanGatedDeltaRuleToSpirv final
       doCommit = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::ne, flagVal, zeroI32);
     }
 
-    // Seed shState[rLocal * 32 + tid] once from stateIn (or 0.0) and check
-    // stateSafe (all elements 0 or >= 2^-44, biased exp >= 83) in the same pass.
+    // Seed shState[rLocal * wgSize + tid] once from stateIn (or 0.0) when shState is
+    // active (multi-step scans or software-denorm GPUs), and check S_126 stateSafe
+    // when software denorm guards are required.
     mlir::Value initStateSafe = trueI1;
-    {
-      auto initLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, rHalfConst, c1, mlir::ValueRange{trueI1});
-      rewriter.setInsertionPointToStart(initLoop.getBody());
-      const mlir::Value rLocal = initLoop.getInductionVar();
-      const mlir::Value r = splitR ? addIdx(rStart, rLocal) : rLocal;
-      mlir::Value val = zeroF;
-      mlir::Value nextSafe = initLoop.getRegionIterArg(0);
-      if (o.stateIn >= 0) {
-        mlir::Value addr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(r, idxConst(sInRStride)));
-        mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, stateInMem, mlir::ValueRange{addr});
-        val = widen(raw, stateInElemTy);
-        if (stateInElemTy == f32Ty) {
-          nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, val, 91u));
+    if (!zeroShState) {
+      if (needF32DenormGuard) {
+        auto initLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, rHalfConst, c1, mlir::ValueRange{trueI1});
+        rewriter.setInsertionPointToStart(initLoop.getBody());
+        const mlir::Value rLocal = initLoop.getInductionVar();
+        const mlir::Value r = splitR ? addIdx(rStart, rLocal) : rLocal;
+        mlir::Value val = zeroF;
+        mlir::Value nextSafe = initLoop.getRegionIterArg(0);
+        if (o.stateIn >= 0) {
+          mlir::Value addr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(r, idxConst(sInRStride)));
+          mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, stateInMem, mlir::ValueRange{addr});
+          val = widen(raw, stateInElemTy);
+          if (stateInElemTy == f32Ty) {
+            nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, val, 91u));
+          }
         }
+        const mlir::Value shIdx = addIdx(mulIdx(rLocal, wgSizeConst), tid);
+        rewriter.create<mlir::memref::StoreOp>(loc, val, shState, mlir::ValueRange{shIdx});
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextSafe});
+        rewriter.setInsertionPointAfter(initLoop);
+        initStateSafe = andAcrossSplits(initLoop.getResult(0));
+      } else {
+        auto initLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, rHalfConst, c1);
+        rewriter.setInsertionPointToStart(initLoop.getBody());
+        const mlir::Value rLocal = initLoop.getInductionVar();
+        const mlir::Value r = splitR ? addIdx(rStart, rLocal) : rLocal;
+        mlir::Value val = zeroF;
+        if (o.stateIn >= 0) {
+          mlir::Value addr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(r, idxConst(sInRStride)));
+          mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, stateInMem, mlir::ValueRange{addr});
+          val = widen(raw, stateInElemTy);
+        }
+        const mlir::Value shIdx = addIdx(mulIdx(rLocal, wgSizeConst), tid);
+        rewriter.create<mlir::memref::StoreOp>(loc, val, shState, mlir::ValueRange{shIdx});
+        rewriter.setInsertionPointAfter(initLoop);
       }
-      const mlir::Value shIdx = addIdx(mulIdx(rLocal, c32), tid);
-      rewriter.create<mlir::memref::StoreOp>(loc, val, shState, mlir::ValueRange{shIdx});
-      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextSafe});
-      rewriter.setInsertionPointAfter(initLoop);
-      initStateSafe = andAcrossSplits(initLoop.getResult(0));
     }
 
     auto reduceShRed = [&](bool fast) -> mlir::Value {
       for (int64_t active = chunks; active > 1; active >>= 1) {
         const int64_t pairs = active >> 1;
         for (int64_t i = 0; i < pairs; ++i) {
-          const mlir::Value i0 = addIdx(idxConst((2 * i) * 32), tid);
-          const mlir::Value i1 = addIdx(idxConst((2 * i + 1) * 32), tid);
+          const mlir::Value i0 = addIdx(idxConst((2 * i) * wgSize), tid);
+          const mlir::Value i1 = addIdx(idxConst((2 * i + 1) * wgSize), tid);
           const mlir::Value v0 = rewriter.create<mlir::memref::LoadOp>(loc, shRed, mlir::ValueRange{i0});
           const mlir::Value v1 = rewriter.create<mlir::memref::LoadOp>(loc, shRed, mlir::ValueRange{i1});
           const mlir::Value sum = addOpt(v0, v1, fast);
-          rewriter.create<mlir::memref::StoreOp>(loc, sum, shRed, mlir::ValueRange{addIdx(idxConst(i * 32), tid)});
+          rewriter.create<mlir::memref::StoreOp>(loc, sum, shRed, mlir::ValueRange{addIdx(idxConst(i * wgSize), tid)});
         }
       }
       return rewriter.create<mlir::memref::LoadOp>(loc, shRed, mlir::ValueRange{tid});
@@ -6798,47 +6832,72 @@ class VulkanGatedDeltaRuleToSpirv final
       return addOpt(acc, peer16, fast);
     };
 
-    auto loadPreState = [&](mlir::Value rLocal, mlir::Value /*r*/) -> mlir::Value {
-      return rewriter.create<mlir::memref::LoadOp>(loc, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, c32), tid)});
+    auto loadPreState = [&](mlir::Value rLocal, mlir::Value r) -> mlir::Value {
+      if (zeroShState) {
+        if (o.stateIn < 0) return zeroF;
+        const mlir::Value addr = sInRStride == 0 ? sInBase : addIdx(sInBase, mulIdx(r, idxConst(sInRStride)));
+        const mlir::Value raw = rewriter.create<mlir::memref::LoadOp>(loc, stateInMem, mlir::ValueRange{addr});
+        return widen(raw, stateInElemTy);
+      }
+      return rewriter.create<mlir::memref::LoadOp>(loc, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, wgSizeConst), tid)});
     };
 
     mlir::scf::ForOp tLoop;
     mlir::Value t = c0;
     mlir::Value stateSafe = initStateSafe;
     if (!singleStep) {
-      tLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, idxConst(c.seqLen), c1, mlir::ValueRange{initStateSafe});
-      rewriter.setInsertionPointToStart(tLoop.getBody());
-      t = tLoop.getInductionVar();
-      stateSafe = tLoop.getRegionIterArg(0);
+      if (needF32DenormGuard) {
+        tLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, idxConst(c.seqLen), c1, mlir::ValueRange{initStateSafe});
+        rewriter.setInsertionPointToStart(tLoop.getBody());
+        t = tLoop.getInductionVar();
+        stateSafe = tLoop.getRegionIterArg(0);
+      } else {
+        tLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, idxConst(c.seqLen), c1);
+        rewriter.setInsertionPointToStart(tLoop.getBody());
+        t = tLoop.getInductionVar();
+      }
     }
 
     // Cooperatively load K[b, t, hq, 0..R-1] and Q[b, t, hq, 0..R-1] into shK/shQ
-    // and track kqSafe (all elements 0 or >= 2^-26, biased exp >= 101).
+    // and track kqSafe when software denorm guards are required.
     mlir::Value kqSafe = trueI1;
     {
       const mlir::Value kBase = strideOffset(kOff, {kStrides[0], kStrides[1], kStrides[2]}, {b, t, hq});
       const mlir::Value qBase = strideOffset(qOff, {qStrides[0], qStrides[1], qStrides[2]}, {b, t, hq});
       const int64_t kRStride = kStrides[3];
       const int64_t qRStride = qStrides[3];
-      auto loadKQ = rewriter.create<mlir::scf::ForOp>(loc, tid, rConst, c32, mlir::ValueRange{trueI1});
-      rewriter.setInsertionPointToStart(loadKQ.getBody());
-      const mlir::Value r = loadKQ.getInductionVar();
-      const mlir::Value kAddr = kRStride == 1 ? addIdx(kBase, r) : addIdx(kBase, mulIdx(r, idxConst(kRStride)));
-      const mlir::Value qAddr = qRStride == 1 ? addIdx(qBase, r) : addIdx(qBase, mulIdx(r, idxConst(qRStride)));
-      const mlir::Value kVal = widen(rewriter.create<mlir::memref::LoadOp>(loc, kMem, mlir::ValueRange{kAddr}), kElemTy);
-      const mlir::Value qVal = widen(rewriter.create<mlir::memref::LoadOp>(loc, qMem, mlir::ValueRange{qAddr}), qElemTy);
-      rewriter.create<mlir::memref::StoreOp>(loc, kVal, shK, mlir::ValueRange{r});
-      rewriter.create<mlir::memref::StoreOp>(loc, qVal, shQ, mlir::ValueRange{r});
-      mlir::Value nextSafe = loadKQ.getRegionIterArg(0);
-      if (kElemTy == f32Ty) {
-        nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, kVal, 103u));
+      if (needF32DenormGuard) {
+        auto loadKQ = rewriter.create<mlir::scf::ForOp>(loc, tid, rConst, wgSizeConst, mlir::ValueRange{trueI1});
+        rewriter.setInsertionPointToStart(loadKQ.getBody());
+        const mlir::Value r = loadKQ.getInductionVar();
+        const mlir::Value kAddr = kRStride == 1 ? addIdx(kBase, r) : addIdx(kBase, mulIdx(r, idxConst(kRStride)));
+        const mlir::Value qAddr = qRStride == 1 ? addIdx(qBase, r) : addIdx(qBase, mulIdx(r, idxConst(qRStride)));
+        const mlir::Value kVal = widen(rewriter.create<mlir::memref::LoadOp>(loc, kMem, mlir::ValueRange{kAddr}), kElemTy);
+        const mlir::Value qVal = widen(rewriter.create<mlir::memref::LoadOp>(loc, qMem, mlir::ValueRange{qAddr}), qElemTy);
+        rewriter.create<mlir::memref::StoreOp>(loc, kVal, shK, mlir::ValueRange{r});
+        rewriter.create<mlir::memref::StoreOp>(loc, qVal, shQ, mlir::ValueRange{r});
+        mlir::Value nextSafe = loadKQ.getRegionIterArg(0);
+        if (kElemTy == f32Ty) {
+          nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, kVal, 103u));
+        }
+        if (qElemTy == f32Ty) {
+          nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, qVal, 103u));
+        }
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextSafe});
+        rewriter.setInsertionPointAfter(loadKQ);
+        kqSafe = andAcrossWarp(loadKQ.getResult(0));
+      } else {
+        auto loadKQ = rewriter.create<mlir::scf::ForOp>(loc, tid, rConst, wgSizeConst);
+        rewriter.setInsertionPointToStart(loadKQ.getBody());
+        const mlir::Value r = loadKQ.getInductionVar();
+        const mlir::Value kAddr = kRStride == 1 ? addIdx(kBase, r) : addIdx(kBase, mulIdx(r, idxConst(kRStride)));
+        const mlir::Value qAddr = qRStride == 1 ? addIdx(qBase, r) : addIdx(qBase, mulIdx(r, idxConst(qRStride)));
+        const mlir::Value kVal = widen(rewriter.create<mlir::memref::LoadOp>(loc, kMem, mlir::ValueRange{kAddr}), kElemTy);
+        const mlir::Value qVal = widen(rewriter.create<mlir::memref::LoadOp>(loc, qMem, mlir::ValueRange{qAddr}), qElemTy);
+        rewriter.create<mlir::memref::StoreOp>(loc, kVal, shK, mlir::ValueRange{r});
+        rewriter.create<mlir::memref::StoreOp>(loc, qVal, shQ, mlir::ValueRange{r});
+        rewriter.setInsertionPointAfter(loadKQ);
       }
-      if (qElemTy == f32Ty) {
-        nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, qVal, 103u));
-      }
-      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextSafe});
-      rewriter.setInsertionPointAfter(loadKQ);
-      kqSafe = andAcrossWarp(loadKQ.getResult(0));
       rewriter.create<mlir::gpu::BarrierOp>(loc);
     }
 
@@ -6852,44 +6911,50 @@ class VulkanGatedDeltaRuleToSpirv final
     const mlir::Value decay = emitFastExpReproducibleF32(gateVal);
 
     // Pass 1: prediction = pairwise_sum_r(shK[r] * state_pre[r, col]) in 8-way chunks.
-    // Under pass1Safe (kqSafe >= 2^-26 && stateSafe >= 2^-28), every product is
-    // 0 or >= 2^-54 >> 2^-102 (in S_126), so the entire pairwise reduction stays in S_126.
-    const mlir::Value pass1Safe = rewriter.create<mlir::arith::AndIOp>(loc, kqSafe, stateSafe);
+    // Incrementally fold exact binary pairs ((p0+p1)+(p2+p3)) + ((p4+p5)+(p6+p7)) to keep
+    // live FP32 register pressure <= 3 across the 8-way chunk (critical on Mali Valhall).
     auto emitPass1 = [&](bool fast) -> mlir::Value {
       auto predLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, chunksConst, c1);
       rewriter.setInsertionPointToStart(predLoop.getBody());
       const mlir::Value g = predLoop.getInductionVar();
       const mlir::Value rLocalBase = mulIdx(g, c8);
       const mlir::Value rBase = splitR ? addIdx(rStart, rLocalBase) : rLocalBase;
-      mlir::Value p[8];
-      for (int j = 0; j < 8; ++j) {
+      auto loadProd = [&](int j) -> mlir::Value {
         const mlir::Value rLocal = j == 0 ? rLocalBase : addIdx(rLocalBase, idxConst(j));
         const mlir::Value r = j == 0 ? rBase : addIdx(rBase, idxConst(j));
         const mlir::Value kv = rewriter.create<mlir::memref::LoadOp>(loc, shK, mlir::ValueRange{r});
         const mlir::Value sv = loadPreState(rLocal, r);
-        p[j] = mulOpt(kv, sv, fast);
-      }
-      const mlir::Value s01 = addOpt(p[0], p[1], fast);
-      const mlir::Value s23 = addOpt(p[2], p[3], fast);
-      const mlir::Value s45 = addOpt(p[4], p[5], fast);
-      const mlir::Value s67 = addOpt(p[6], p[7], fast);
-      const mlir::Value cSum = addOpt(addOpt(s01, s23, fast), addOpt(s45, s67, fast), fast);
-      rewriter.create<mlir::memref::StoreOp>(loc, cSum, shRed, mlir::ValueRange{addIdx(mulIdx(g, c32), tid)});
+        return mulOpt(kv, sv, fast);
+      };
+      const mlir::Value s01 = addOpt(loadProd(0), loadProd(1), fast);
+      const mlir::Value s23 = addOpt(loadProd(2), loadProd(3), fast);
+      const mlir::Value s0123 = addOpt(s01, s23, fast);
+      const mlir::Value s45 = addOpt(loadProd(4), loadProd(5), fast);
+      const mlir::Value s67 = addOpt(loadProd(6), loadProd(7), fast);
+      const mlir::Value cSum = addOpt(s0123, addOpt(s45, s67, fast), fast);
+      rewriter.create<mlir::memref::StoreOp>(loc, cSum, shRed, mlir::ValueRange{addIdx(mulIdx(g, wgSizeConst), tid)});
       rewriter.setInsertionPointAfter(predLoop);
       return combineHalvesIfSplit(reduceShRed(fast), fast);
     };
-    auto ifP1 = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, pass1Safe, /*withElseRegion=*/true);
-    {
-      mlir::OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(ifP1.thenBlock());
-      rewriter.create<mlir::scf::YieldOp>(loc, emitPass1(/*fast=*/true));
+    mlir::Value pass1Safe = trueI1;
+    mlir::Value prediction;
+    if (needF32DenormGuard) {
+      pass1Safe = rewriter.create<mlir::arith::AndIOp>(loc, kqSafe, stateSafe);
+      auto ifP1 = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty}, pass1Safe, /*withElseRegion=*/true);
+      {
+        mlir::OpBuilder::InsertionGuard g(rewriter);
+        rewriter.setInsertionPointToStart(ifP1.thenBlock());
+        rewriter.create<mlir::scf::YieldOp>(loc, emitPass1(/*fast=*/true));
+      }
+      {
+        mlir::OpBuilder::InsertionGuard g(rewriter);
+        rewriter.setInsertionPointToStart(ifP1.elseBlock());
+        rewriter.create<mlir::scf::YieldOp>(loc, emitPass1(/*fast=*/false));
+      }
+      prediction = ifP1.getResult(0);
+    } else {
+      prediction = emitPass1(/*fast=*/true);
     }
-    {
-      mlir::OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(ifP1.elseBlock());
-      rewriter.create<mlir::scf::YieldOp>(loc, emitPass1(/*fast=*/false));
-    }
-    const mlir::Value prediction = ifP1.getResult(0);
     const mlir::Value colVec = mulExact(betaVal, subExact(vVal, mulExact(decay, prediction)));
 
     mlir::Value live;
@@ -6905,9 +6970,6 @@ class VulkanGatedDeltaRuleToSpirv final
     }
 
     // Pass 2: fused state update + output pairwise 8-way accumulation.
-    // Under pass2Safe (|state| >= 2^-36 [91u], |k|,|q| >= 2^-24 [103u], |decay| >= 2^-20 [107u], |colVec| >= 2^-32 [95u]):
-    //   decay * pre >= 2^-56 (S_79), kv * colVec >= 2^-56 (S_79) => post in S_79
-    //   => qv * post >= 2^-103 (S_126) => pairwise y closed in S_126.
     mlir::Value prefBase = c0;
     int64_t prefRStride = 0;
     if (o.prefix >= 0) {
@@ -6915,20 +6977,19 @@ class VulkanGatedDeltaRuleToSpirv final
       prefBase = strideOffset(prefixOff, {pStrides[0], pStrides[1], pStrides[2], pStrides[4]}, {t, b, h, col});
       prefRStride = pStrides[3];
     }
-    const mlir::Value decayAndColSafe = rewriter.create<mlir::arith::AndIOp>(
-        loc, emitIsSafeF32(rewriter, loc, decay, 107u), emitIsSafeF32(rewriter, loc, colVec, 95u));
-    const mlir::Value pass2Safe = rewriter.create<mlir::arith::AndIOp>(loc, pass1Safe, decayAndColSafe);
     auto emitPass2 = [&](bool fast) -> std::pair<mlir::Value, mlir::Value> {
-      auto updLoop = rewriter.create<mlir::scf::ForOp>(loc, c0, chunksConst, c1, mlir::ValueRange{trueI1});
+      const bool trackNextSafe = needF32DenormGuard && !singleStep;
+      auto updLoop = trackNextSafe
+                         ? rewriter.create<mlir::scf::ForOp>(loc, c0, chunksConst, c1, mlir::ValueRange{trueI1})
+                         : rewriter.create<mlir::scf::ForOp>(loc, c0, chunksConst, c1);
       rewriter.setInsertionPointToStart(updLoop.getBody());
       const mlir::Value g = updLoop.getInductionVar();
       const mlir::Value rLocalBase = mulIdx(g, c8);
       const mlir::Value rBase = splitR ? addIdx(rStart, rLocalBase) : rLocalBase;
       mlir::Value postVals[8];
       mlir::Value rVals[8];
-      mlir::Value qProd[8];
-      mlir::Value nextSafe = updLoop.getRegionIterArg(0);
-      for (int j = 0; j < 8; ++j) {
+      mlir::Value nextSafe = trackNextSafe ? updLoop.getRegionIterArg(0) : trueI1;
+      auto stepElem = [&](int j) -> mlir::Value {
         const mlir::Value rLocal = j == 0 ? rLocalBase : addIdx(rLocalBase, idxConst(j));
         const mlir::Value r = j == 0 ? rBase : addIdx(rBase, idxConst(j));
         rVals[j] = r;
@@ -6940,14 +7001,23 @@ class VulkanGatedDeltaRuleToSpirv final
           post = rewriter.create<mlir::arith::SelectOp>(exactLoc, live, post, pre);
         }
         postVals[j] = post;
-        if (!singleStep) {
+        if (trackNextSafe) {
           nextSafe = rewriter.create<mlir::arith::AndIOp>(loc, nextSafe, emitIsSafeF32(rewriter, loc, post, 91u));
         }
         if (!singleStep) {
-          rewriter.create<mlir::memref::StoreOp>(loc, post, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, c32), tid)});
+          rewriter.create<mlir::memref::StoreOp>(loc, post, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, wgSizeConst), tid)});
         }
-        qProd[j] = mulOpt(qv, post, fast);
-      }
+        return mulOpt(qv, post, fast);
+      };
+      // Reduce qProd[0..7] incrementally in exact 8-way binary tree order and spill cSum
+      // to shRed BEFORE the state store branch so qProd registers die early.
+      const mlir::Value s01 = addOpt(stepElem(0), stepElem(1), fast);
+      const mlir::Value s23 = addOpt(stepElem(2), stepElem(3), fast);
+      const mlir::Value s0123 = addOpt(s01, s23, fast);
+      const mlir::Value s45 = addOpt(stepElem(4), stepElem(5), fast);
+      const mlir::Value s67 = addOpt(stepElem(6), stepElem(7), fast);
+      const mlir::Value cSum = addOpt(s0123, addOpt(s45, s67, fast), fast);
+      rewriter.create<mlir::memref::StoreOp>(loc, cSum, shRed, mlir::ValueRange{addIdx(mulIdx(g, wgSizeConst), tid)});
       if (singleStep) {
         if (o.commitFlag >= 0 && o.stateIn >= 0) {
           // Match CPU/CUDA in-place commit contract: when commitFlag != 0, write ONLY
@@ -6981,34 +7051,41 @@ class VulkanGatedDeltaRuleToSpirv final
         }
         rewriter.setInsertionPointAfter(ifPref);
       }
-      const mlir::Value s01 = addOpt(qProd[0], qProd[1], fast);
-      const mlir::Value s23 = addOpt(qProd[2], qProd[3], fast);
-      const mlir::Value s45 = addOpt(qProd[4], qProd[5], fast);
-      const mlir::Value s67 = addOpt(qProd[6], qProd[7], fast);
-      const mlir::Value cSum = addOpt(addOpt(s01, s23, fast), addOpt(s45, s67, fast), fast);
-      rewriter.create<mlir::memref::StoreOp>(loc, cSum, shRed, mlir::ValueRange{addIdx(mulIdx(g, c32), tid)});
-      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextSafe});
+      if (trackNextSafe) {
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextSafe});
+      }
       rewriter.setInsertionPointAfter(updLoop);
       const mlir::Value yOut = combineHalvesIfSplit(reduceShRed(fast), fast);
-      const mlir::Value nextStSafe = singleStep ? trueI1 : andAcrossSplits(updLoop.getResult(0));
+      const mlir::Value nextStSafe = trackNextSafe ? andAcrossSplits(updLoop.getResult(0)) : trueI1;
       return {yOut, nextStSafe};
     };
-    auto ifP2 = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty, rewriter.getI1Type()}, pass2Safe,
-                                                 /*withElseRegion=*/true);
-    {
-      mlir::OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(ifP2.thenBlock());
+    mlir::Value yVal;
+    mlir::Value nextStateSafe = trueI1;
+    if (needF32DenormGuard) {
+      const mlir::Value decayAndColSafe = rewriter.create<mlir::arith::AndIOp>(
+          loc, emitIsSafeF32(rewriter, loc, decay, 107u), emitIsSafeF32(rewriter, loc, colVec, 95u));
+      const mlir::Value pass2Safe = rewriter.create<mlir::arith::AndIOp>(loc, pass1Safe, decayAndColSafe);
+      auto ifP2 = rewriter.create<mlir::scf::IfOp>(loc, mlir::TypeRange{f32Ty, rewriter.getI1Type()}, pass2Safe,
+                                                   /*withElseRegion=*/true);
+      {
+        mlir::OpBuilder::InsertionGuard g(rewriter);
+        rewriter.setInsertionPointToStart(ifP2.thenBlock());
+        auto res = emitPass2(/*fast=*/true);
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{res.first, res.second});
+      }
+      {
+        mlir::OpBuilder::InsertionGuard g(rewriter);
+        rewriter.setInsertionPointToStart(ifP2.elseBlock());
+        auto res = emitPass2(/*fast=*/false);
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{res.first, res.second});
+      }
+      yVal = ifP2.getResult(0);
+      nextStateSafe = ifP2.getResult(1);
+    } else {
       auto res = emitPass2(/*fast=*/true);
-      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{res.first, res.second});
+      yVal = res.first;
+      nextStateSafe = res.second;
     }
-    {
-      mlir::OpBuilder::InsertionGuard g(rewriter);
-      rewriter.setInsertionPointToStart(ifP2.elseBlock());
-      auto res = emitPass2(/*fast=*/false);
-      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{res.first, res.second});
-    }
-    const mlir::Value yVal = ifP2.getResult(0);
-    const mlir::Value nextStateSafe = ifP2.getResult(1);
     const mlir::Value yAddr = strideOffset(yOff, yStrides, {b, t, h, col});
     if (splitR) {
       const mlir::Value isHalf0 = rewriter.create<mlir::arith::CmpIOp>(loc, mlir::arith::CmpIPredicate::eq, half, c0);
@@ -7022,7 +7099,9 @@ class VulkanGatedDeltaRuleToSpirv final
 
     if (!singleStep) {
       rewriter.create<mlir::gpu::BarrierOp>(loc);
-      rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextStateSafe});
+      if (needF32DenormGuard) {
+        rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{nextStateSafe});
+      }
       rewriter.setInsertionPointAfter(tLoop);
 
       // Store final stateOut[b, h, r, col] once (and commit to stateIn if commitFlag != 0).
@@ -7031,7 +7110,7 @@ class VulkanGatedDeltaRuleToSpirv final
       const mlir::Value rLocal = storeOut.getInductionVar();
       const mlir::Value r = splitR ? addIdx(rStart, rLocal) : rLocal;
       const mlir::Value finalVal = rewriter.create<mlir::memref::LoadOp>(
-          loc, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, c32), tid)});
+          loc, shState, mlir::ValueRange{addIdx(mulIdx(rLocal, wgSizeConst), tid)});
       if (o.commitFlag >= 0 && o.stateIn >= 0) {
         auto ifC = rewriter.create<mlir::scf::IfOp>(loc, doCommit, /*withElseRegion=*/true);
         rewriter.setInsertionPointToStart(ifC.thenBlock());
@@ -26974,7 +27053,10 @@ namespace {
 // v204: Restore low-register Q4_K ggml_qmatmul + Mali-G715 colsPerWg=8 (blockSize=128) after
 // Build #243 showed hoisted/factored Q4_K + colsPerWg=4 regressed Mali seg[0-726] +8.65ms (50.2->58.9ms),
 // while retaining v203's 128-bit vector<4xi32> FP16 lm_head + rowsPerSg=2 (38.2->28.75ms, -24.7%).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v204";
+// v205: VulkanGatedDeltaRuleToSpirv zero-shState singleStep fast path + skip dead S_126 subnormal
+// guards/branches on HW-denorm GPUs + 16-lane subgroup 16-col workgroup plan for ARM Mali-G715
+// (2 KB SMEM vs 19.5 KB, 128 WGs vs 64, 64B cache-line coalesced loads/stores, low-reg pairwise fold).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v205";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();
@@ -29306,6 +29388,25 @@ bool planVulkanGatedDeltaRule(const kernelspec::RowDispatch& d, const kernelspec
       plan.rHalf = rHalf;
       plan.rSplits = 2;
       plan.splitR = true;
+      return true;
+    }
+  }
+
+  // Prefer 1-subgroup 16-column workgroups on 16-lane subgroup GPUs (ARM Mali-G715):
+  // 16 contiguous FP32 columns = exact 64-byte L1 cache line per coalesced load/store,
+  // 2x higher workgroup occupancy (128 WGs vs 64 WGs), half the multi-step shState
+  // (8 KB vs 16 KB; 0 KB on singleStep HW-denorm GPUs), and 0 shWarpSafe / extra barrier.
+  if (device.subgroups && device.subgroupSize == 16 && (C % 16) == 0) {
+    const int64_t chunks = R / 8;
+    const int64_t shBytes = (R * 16 + R + R + chunks * 16) * 4;
+    const int64_t gridX = c.batch * c.heads * (C / 16);
+    if (shBytes <= limitSh && gridX >= 1 && gridX <= static_cast<int64_t>(UINT32_MAX)) {
+      plan.gridX = gridX;
+      plan.blockSize = 16;
+      plan.colTile = 16;
+      plan.rHalf = R;
+      plan.rSplits = 1;
+      plan.splitR = false;
       return true;
     }
   }
