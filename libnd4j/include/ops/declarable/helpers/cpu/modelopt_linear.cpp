@@ -343,6 +343,14 @@ void modelOptFp8ToNvfp4(LaunchContext*, NDArray* fp8Weight, NDArray* weightScale
   NDArray::registerPrimaryUse({packed, blockScales, globalScale}, {fp8Weight, weightScale});
 }
 
+bool modelOptArmPrecomputedAmax(LaunchContext*, NDArray*) { return false; }
+
+uint32_t* modelOptClaimPrecomputedAmaxWriter(NDArray*, void*) { return nullptr; }
+
+void modelOptFinalizePrecomputedAmax(LaunchContext*, NDArray*) {}
+
+void modelOptClearPrecomputedAmax() {}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

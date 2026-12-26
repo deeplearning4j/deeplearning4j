@@ -52,6 +52,7 @@
 #include <system/common.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
 #include <ops/declarable/helpers/ggml_qmatmul.h>
+#include <ops/declarable/helpers/modelopt_linear.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/DenseOutputShape.h>
 #include <helpers/ShapeBuilders.h>
@@ -907,6 +908,74 @@ static inline void flushPendingGgmlActMulAfterConsumer_(const NativeSlot& slot) 
   }
 #else
   (void)slot;
+#endif
+}
+
+static inline bool isShapeOnlyViewOpForAmax_(const std::string& name) {
+  return name == "reshape" || name == "reshape_no_copy" || name == "squeeze" ||
+         name == "expand_dims" || name == "flatten_2d";
+}
+
+static NDArray* tryArmModelOptPreAmax_(const NativeSlot* slots, int numSlots,
+                                       const std::vector<GraphSegment>& segments,
+                                       int stepIdx, const NativeSlot& slot, Context& ctx) {
+#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+  if (tl_graphExecutionActive) return nullptr;
+  if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isDebugAndVerbose()) {
+    return nullptr;
+  }
+  if (slots == nullptr || stepIdx < 0 || stepIdx + 1 >= numSlots) return nullptr;
+  if (slot.wiring.numOutputs < 1 || slot.wiring.outputSlotIndices == nullptr || slot.flags.ltEpilogueType > 0) {
+    return nullptr;
+  }
+  const std::string& op = slot.ident.opName;
+  if (op != "silu_and_mul" && op != "swish_mul" && op != "rms_norm" && op != "skip_rms_norm") {
+    return nullptr;
+  }
+  const int outSi = slot.wiring.outputSlotIndices[0];
+  if (outSi < 0) return nullptr;
+  int curSi = outSi;
+  bool feedsNvfp4 = false;
+  const int limit = std::min(numSlots, stepIdx + 5);
+  for (int s = stepIdx + 1; s < limit; ++s) {
+    const NativeSlot& cand = slots[s];
+    if (cand.wiring.numInputs >= 4 && cand.wiring.inputSourceIndices != nullptr &&
+        cand.wiring.inputSourceIndices[0] == curSi &&
+        cand.ident.opName == "modelopt_nvfp4_linear" &&
+        !slotRunsInCompiledProgram(segments, s)) {
+      feedsNvfp4 = true;
+      break;
+    }
+    if (cand.wiring.numInputs >= 1 && cand.wiring.numOutputs == 1 &&
+        cand.wiring.inputSourceIndices != nullptr && cand.wiring.outputSlotIndices != nullptr &&
+        cand.wiring.inputSourceIndices[0] == curSi &&
+        isShapeOnlyViewOpForAmax_(cand.ident.opName)) {
+      curSi = cand.wiring.outputSlotIndices[0];
+    }
+  }
+  if (!feedsNvfp4) return nullptr;
+  NDArray* out = (ctx.isFastPath() && !ctx.fastpath_out().empty())
+                     ? ctx.fastpath_out()[0]
+                     : (ctx.outputWidth() > 0 ? ctx.outputArray(0) : nullptr);
+  if (out == nullptr) return nullptr;
+  if (!ops::helpers::modelOptArmPrecomputedAmax(ctx.launchContext(), out)) return nullptr;
+  return out;
+#else
+  (void)slots; (void)numSlots; (void)segments; (void)stepIdx; (void)slot; (void)ctx;
+  return nullptr;
+#endif
+}
+
+static inline void finishModelOptPreAmax_(Context& ctx, NDArray* armedOut, Status status) {
+#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+  if (armedOut == nullptr) return;
+  if (status == Status::OK) {
+    ops::helpers::modelOptFinalizePrecomputedAmax(ctx.launchContext(), armedOut);
+  } else {
+    ops::helpers::modelOptClearPrecomputedAmax();
+  }
+#else
+  (void)ctx; (void)armedOut; (void)status;
 #endif
 }
 
@@ -5278,9 +5347,13 @@ Status NativeDynamicShapePlan::executeSlot(
                                           requestedOutputSlotIndices_, numRequestedOutputs_,
                                           stepIdx, slot, ffCtx)) {
           ffStatus = Status::OK;
-        } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ffCtx, ffStatus,
-                                                [&](Context& c) { return platformExecuteSlot(slot, c); })) {
-          ffStatus = platformExecuteSlot(slot, ffCtx);
+        } else {
+          NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, stepIdx, slot, ffCtx);
+          if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ffCtx, ffStatus,
+                                                  [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+            ffStatus = platformExecuteSlot(slot, ffCtx);
+          }
+          finishModelOptPreAmax_(ffCtx, armedPreAmax, ffStatus);
         }
         flushPendingGgmlActMulAfterConsumer_(slot);
       }
@@ -6772,9 +6845,13 @@ Status NativeDynamicShapePlan::executeSlot(
                                           requestedOutputSlotIndices_, numRequestedOutputs_,
                                           stepIdx, slot, ctx)) {
           status = Status::OK;
-        } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
-                                                [&](Context& c) { return platformExecuteSlot(slot, c); })) {
-          status = platformExecuteSlot(slot, ctx);
+        } else {
+          NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, stepIdx, slot, ctx);
+          if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
+                                                  [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+            status = platformExecuteSlot(slot, ctx);
+          }
+          finishModelOptPreAmax_(ctx, armedPreAmax, status);
         }
         flushPendingGgmlActMulAfterConsumer_(slot);
       } catch (const std::exception& e) {
@@ -9640,9 +9717,13 @@ Status NativeDynamicShapePlan::executeSlot(
                                       requestedOutputSlotIndices_, numRequestedOutputs_,
                                       stepIdx, slot, ctx)) {
       status = Status::OK;
-    } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
-                                            [&](Context& c) { return platformExecuteSlot(slot, c); })) {
-      status = platformExecuteSlot(slot, ctx);
+    } else {
+      NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, stepIdx, slot, ctx);
+      if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
+                                              [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+        status = platformExecuteSlot(slot, ctx);
+      }
+      finishModelOptPreAmax_(ctx, armedPreAmax, status);
     }
     flushPendingGgmlActMulAfterConsumer_(slot);
     // Debug diagnostics inspect immediate launch errors without changing GPU
@@ -10271,9 +10352,13 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
                                     requestedOutputSlotIndices_, numRequestedOutputs_,
                                     slotIdx, slot, ctx)) {
     result = Status::OK;
-  } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, slotIdx, slot, ctx, result,
-                                          [&](Context& c) { return platformExecuteSlot(slot, c); })) {
-    result = platformExecuteSlot(slot, ctx);
+  } else {
+    NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, slotIdx, slot, ctx);
+    if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, slotIdx, slot, ctx, result,
+                                            [&](Context& c) { return platformExecuteSlot(slot, c); })) {
+      result = platformExecuteSlot(slot, ctx);
+    }
+    finishModelOptPreAmax_(ctx, armedPreAmax, result);
   }
   flushPendingGgmlActMulAfterConsumer_(slot);
 

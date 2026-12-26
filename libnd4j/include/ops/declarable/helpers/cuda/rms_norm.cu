@@ -28,6 +28,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
+#include <ops/declarable/helpers/modelopt_linear.h>
 #include <array/NDArrayFactory.h>
 #include <array/DataTypeUtils.h>
 #include <execution/cuda/LaunchDims.h>
@@ -179,15 +180,67 @@ SD_DEVICE SD_INLINE uint4 rmsPack8FromFloat(const float (&in)[8]) {
         rmsPackPair16FromFloat<Z>(in[6], in[7]));
 }
 
+template <typename Z>
+SD_DEVICE SD_INLINE uint32_t rmsFiniteAbsMaxPair16(uint32_t word, uint32_t curMax) {
+    constexpr uint32_t kInfBits = std::is_same<Z, bfloat16>::value ? 0x7F80u : 0x7C00u;
+    const uint32_t a0 = word & 0x7FFFu;
+    const uint32_t a1 = (word >> 16) & 0x7FFFu;
+    if (a0 < kInfBits && a0 > curMax) curMax = a0;
+    if (a1 < kInfBits && a1 > curMax) curMax = a1;
+    return curMax;
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE uint32_t rmsFiniteAbsMaxVec8(uint4 packed, uint32_t curMax) {
+    curMax = rmsFiniteAbsMaxPair16<Z>(packed.x, curMax);
+    curMax = rmsFiniteAbsMaxPair16<Z>(packed.y, curMax);
+    curMax = rmsFiniteAbsMaxPair16<Z>(packed.z, curMax);
+    curMax = rmsFiniteAbsMaxPair16<Z>(packed.w, curMax);
+    return curMax;
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE void rmsEmitBlockAmax16(uint32_t localMaxBits, float* scratch, uint32_t* __restrict__ amaxBitsOut) {
+    float localMax = 0.0f;
+    if constexpr (std::is_same<Z, bfloat16>::value) {
+        localMax = __uint_as_float(localMaxBits << 16);
+    } else {
+        localMax = __half2float(__ushort_as_half(static_cast<unsigned short>(localMaxBits)));
+    }
+    const unsigned int mask = 0xFFFFFFFFu;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, localMax, offset);
+        if (other > localMax) localMax = other;
+    }
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int numWarps = static_cast<int>(blockDim.x + 31) >> 5;
+    if (lane == 0) scratch[warp] = localMax;
+    __syncthreads();
+    if (warp == 0) {
+        float bMax = (lane < numWarps) ? scratch[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_down_sync(mask, bMax, offset);
+            if (other > bMax) bMax = other;
+        }
+        if (lane == 0 && bMax > 0.0f) {
+            atomicMax(amaxBitsOut, __float_as_uint(bMax));
+        }
+    }
+}
+
 // Dedicated 6-CTA/SM pure dense-C 16-bit vec8 bit-exact RMSNorm kernel (no skip/hidden,
 // cols % 8 == 0, 16B aligned x/z). Splitting from monolithic rmsNormDenseBitExactKernel lowers
-// registers to <=40 (6 CTAs/SM = 1536 threads/SM on sm_121 with 10-13 KB SMEM/CTA) and streams
-// x/z via 128-bit __ldcs/__stcs (safe even for in-place x == z because __syncthreads separates
-// all loads from all stores) while preserving the exact ascending i = tid + k*256 sumSq order.
-template <typename T, typename G, typename Z>
-SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
+// registers to <=40 (6 CTAs/SM = 1536 threads/SM on sm_121 with 10-13 KB SMEM/CTA) while preserving
+// the exact ascending i = tid + k*256 sumSq order. When kEmitAmax=true, piggybacks the exact finite
+// abs-max reduction of the stored 16-bit output into amaxBitsOut once per CTA.
+template <typename T, typename G, typename Z, bool kEmitAmax = false>
+SD_KERNEL __launch_bounds__(256, kEmitAmax ? 5 : 6) void rmsNormDenseVec8PureKernel(
     const T* x, const G* __restrict__ g, Z* z,
-    LongType rows, LongType cols, double epsilon) {
+    LongType rows, LongType cols, double epsilon,
+    uint32_t* __restrict__ amaxBitsOut = nullptr) {
     static_assert(sizeof(T) == 2 && sizeof(Z) == 2, "rmsNormDenseVec8PureKernel requires 2-byte T/Z");
     extern __shared__ double rmsShared[];
     float* scratch = reinterpret_cast<float*>(rmsShared);
@@ -200,6 +253,7 @@ SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
     const LongType vecCols = cols >> 3;
     const LongType bd2 = bd << 1;
     const LongType step4 = bd << 2;
+    uint32_t localMaxBits = 0u;
 
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
         const LongType off = row * cols;
@@ -252,7 +306,11 @@ SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
                     af[k]     = af[k]     * invVal * g0[k];
                     af[k + 4] = af[k + 4] * invVal * g1[k];
                 }
-                zVec[u] = rmsPack8FromFloat<Z>(af);
+                const uint4 packed = rmsPack8FromFloat<Z>(af);
+                zVec[u] = packed;
+                if constexpr (kEmitAmax) {
+                    localMaxBits = rmsFiniteAbsMaxVec8<Z>(packed, localMaxBits);
+                }
             }
         } else {
             for (LongType u = tid; u < vecCols; u += bd) {
@@ -260,22 +318,29 @@ SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
                 rmsUnpack8ToFloat<T>(sVec[u], af);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) af[k] = af[k] * invVal;
-                zVec[u] = rmsPack8FromFloat<Z>(af);
+                const uint4 packed = rmsPack8FromFloat<Z>(af);
+                zVec[u] = packed;
+                if constexpr (kEmitAmax) {
+                    localMaxBits = rmsFiniteAbsMaxVec8<Z>(packed, localMaxBits);
+                }
             }
         }
         if (row + gridDim.x < rows) __syncthreads();
     }
+    if constexpr (kEmitAmax) {
+        rmsEmitBlockAmax16<Z>(localMaxBits, scratch, amaxBitsOut);
+    }
 }
 
 // Dedicated zero-spill dense-C 16-bit vec8 bit-exact Skip-RMSNorm kernel (skip != nullptr,
-// cols % 8 == 0, 16B aligned x/skip/z/hidden). Splitting from monolithic rmsNormDenseBitExactKernel
-// eliminates the float16 STACK:8 local spill and enables 128-bit __ldcs/__stcs even for in-place
-// residual updates (hidden == skip or hidden == x) where each thread reads before writing its own v.
-template <typename T, typename G, typename Z>
+// cols % 8 == 0, 16B aligned x/skip/z/hidden). When kEmitAmax=true, piggybacks the exact finite
+// abs-max reduction of the stored 16-bit output into amaxBitsOut once per CTA.
+template <typename T, typename G, typename Z, bool kEmitAmax = false>
 SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
     const T* x, const G* __restrict__ g, Z* z,
     const T* skip, T* hidden,
-    LongType rows, LongType cols, double epsilon, bool streamLoad) {
+    LongType rows, LongType cols, double epsilon, bool streamLoad,
+    uint32_t* __restrict__ amaxBitsOut = nullptr) {
     static_assert(sizeof(T) == 2 && sizeof(Z) == 2, "rmsNormDenseVec8SkipKernel requires 2-byte T/Z");
     extern __shared__ double rmsShared[];
     float* scratch = reinterpret_cast<float*>(rmsShared);
@@ -287,6 +352,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
     float4* sAccVec = reinterpret_cast<float4*>(sRowAcc);
     const LongType vecCols = cols >> 3;
     const LongType step4 = bd << 2;
+    uint32_t localMaxBits = 0u;
 
     for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
         const LongType off = row * cols;
@@ -345,7 +411,11 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
                     a1.x * invVal * g1[0], a1.y * invVal * g1[1],
                     a1.z * invVal * g1[2], a1.w * invVal * g1[3]
                 };
-                zVec[u] = rmsPack8FromFloat<Z>(outF);
+                const uint4 packed = rmsPack8FromFloat<Z>(outF);
+                zVec[u] = packed;
+                if constexpr (kEmitAmax) {
+                    localMaxBits = rmsFiniteAbsMaxVec8<Z>(packed, localMaxBits);
+                }
             }
         } else {
             for (LongType u = tid; u < vecCols; u += bd) {
@@ -355,10 +425,17 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
                     a0.x * invVal, a0.y * invVal, a0.z * invVal, a0.w * invVal,
                     a1.x * invVal, a1.y * invVal, a1.z * invVal, a1.w * invVal
                 };
-                zVec[u] = rmsPack8FromFloat<Z>(outF);
+                const uint4 packed = rmsPack8FromFloat<Z>(outF);
+                zVec[u] = packed;
+                if constexpr (kEmitAmax) {
+                    localMaxBits = rmsFiniteAbsMaxVec8<Z>(packed, localMaxBits);
+                }
             }
         }
         if (row + gridDim.x < rows) __syncthreads();
+    }
+    if constexpr (kEmitAmax) {
+        rmsEmitBlockAmax16<Z>(localMaxBits, scratch, amaxBitsOut);
     }
 }
 
@@ -1255,18 +1332,39 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
                                      ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) &&
                                      ((reinterpret_cast<uintptr_t>(zPtr) & 15u) == 0u);
             if (baseAligned && useSharedRowT && sPtr == nullptr && hPtr == nullptr) {
-                if (denseShared > 8192u) {
-                    static bool configuredPureCarveout[16] = {};
-                    const int dev = context->getDeviceID();
-                    if (dev >= 0 && dev < 16 && !configuredPureCarveout[dev]) {
-                        cudaFuncSetAttribute(rmsNormDenseVec8PureKernel<T, G, Z>,
-                                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                                             cudaSharedmemCarveoutMaxShared);
-                        configuredPureCarveout[dev] = true;
-                    }
+                uint32_t* preAmaxPtr = nullptr;
+#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+                if constexpr (std::is_same<Z, bfloat16>::value || std::is_same<Z, float16>::value) {
+                    preAmaxPtr = modelOptClaimPrecomputedAmaxWriter(output, stream);
                 }
-                rmsNormDenseVec8PureKernel<T, G, Z><<<blocks, dims.y, denseShared, *stream>>>(
-                    xPtr, gPtr, zPtr, rows, cols, epsilon);
+#endif
+                if (preAmaxPtr != nullptr) {
+                    if (denseShared > 8192u) {
+                        static bool configuredPureAmaxCarveout[16] = {};
+                        const int dev = context->getDeviceID();
+                        if (dev >= 0 && dev < 16 && !configuredPureAmaxCarveout[dev]) {
+                            cudaFuncSetAttribute(rmsNormDenseVec8PureKernel<T, G, Z, true>,
+                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                            configuredPureAmaxCarveout[dev] = true;
+                        }
+                    }
+                    rmsNormDenseVec8PureKernel<T, G, Z, true><<<blocks, dims.y, denseShared, *stream>>>(
+                        xPtr, gPtr, zPtr, rows, cols, epsilon, preAmaxPtr);
+                } else {
+                    if (denseShared > 8192u) {
+                        static bool configuredPureCarveout[16] = {};
+                        const int dev = context->getDeviceID();
+                        if (dev >= 0 && dev < 16 && !configuredPureCarveout[dev]) {
+                            cudaFuncSetAttribute(rmsNormDenseVec8PureKernel<T, G, Z, false>,
+                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                            configuredPureCarveout[dev] = true;
+                        }
+                    }
+                    rmsNormDenseVec8PureKernel<T, G, Z, false><<<blocks, dims.y, denseShared, *stream>>>(
+                        xPtr, gPtr, zPtr, rows, cols, epsilon);
+                }
                 if (!DebugHelper::streamIsBeingCaptured(stream)) {
                     DebugHelper::checkGlobalErrorCode("rmsNormDenseVec8PureKernel failed");
                 }
@@ -1285,18 +1383,39 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
                 };
                 const bool streamLoad = (hPtr == nullptr) ||
                                         (exactOrDisjoint(hAddr, xAddr) && exactOrDisjoint(hAddr, sAddr));
-                if (denseShared > 8192u) {
-                    static bool configuredSkipCarveout[16] = {};
-                    const int dev = context->getDeviceID();
-                    if (dev >= 0 && dev < 16 && !configuredSkipCarveout[dev]) {
-                        cudaFuncSetAttribute(rmsNormDenseVec8SkipKernel<T, G, Z>,
-                                             cudaFuncAttributePreferredSharedMemoryCarveout,
-                                             cudaSharedmemCarveoutMaxShared);
-                        configuredSkipCarveout[dev] = true;
-                    }
+                uint32_t* preAmaxPtr = nullptr;
+#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+                if constexpr (std::is_same<Z, bfloat16>::value || std::is_same<Z, float16>::value) {
+                    preAmaxPtr = modelOptClaimPrecomputedAmaxWriter(output, stream);
                 }
-                rmsNormDenseVec8SkipKernel<T, G, Z><<<blocks, dims.y, denseShared, *stream>>>(
-                    xPtr, gPtr, zPtr, sPtr, hPtr, rows, cols, epsilon, streamLoad);
+#endif
+                if (preAmaxPtr != nullptr) {
+                    if (denseShared > 8192u) {
+                        static bool configuredSkipAmaxCarveout[16] = {};
+                        const int dev = context->getDeviceID();
+                        if (dev >= 0 && dev < 16 && !configuredSkipAmaxCarveout[dev]) {
+                            cudaFuncSetAttribute(rmsNormDenseVec8SkipKernel<T, G, Z, true>,
+                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                            configuredSkipAmaxCarveout[dev] = true;
+                        }
+                    }
+                    rmsNormDenseVec8SkipKernel<T, G, Z, true><<<blocks, dims.y, denseShared, *stream>>>(
+                        xPtr, gPtr, zPtr, sPtr, hPtr, rows, cols, epsilon, streamLoad, preAmaxPtr);
+                } else {
+                    if (denseShared > 8192u) {
+                        static bool configuredSkipCarveout[16] = {};
+                        const int dev = context->getDeviceID();
+                        if (dev >= 0 && dev < 16 && !configuredSkipCarveout[dev]) {
+                            cudaFuncSetAttribute(rmsNormDenseVec8SkipKernel<T, G, Z, false>,
+                                                 cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                 cudaSharedmemCarveoutMaxShared);
+                            configuredSkipCarveout[dev] = true;
+                        }
+                    }
+                    rmsNormDenseVec8SkipKernel<T, G, Z, false><<<blocks, dims.y, denseShared, *stream>>>(
+                        xPtr, gPtr, zPtr, sPtr, hPtr, rows, cols, epsilon, streamLoad);
+                }
                 if (!DebugHelper::streamIsBeingCaptured(stream)) {
                     DebugHelper::checkGlobalErrorCode("rmsNormDenseVec8SkipKernel failed");
                 }

@@ -19,6 +19,7 @@
  */
 
 #include <ops/declarable/helpers/activation_mul.h>
+#include <ops/declarable/helpers/modelopt_linear.h>
 #include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
 #include <cuda_fp16.h>
@@ -183,13 +184,71 @@ SD_DEVICE SD_INLINE uint32_t actMulPackPair16FromFloat(float loF, float hiF) {
 }
 
 template <typename Z>
-SD_DEVICE SD_INLINE void actMulStore8FromFloat(Z* __restrict__ ptr, const float (&vals)[8]) {
-    static_assert(sizeof(Z) == 2, "actMulStore8FromFloat requires 16-bit elements");
-    __stcs(reinterpret_cast<uint4*>(ptr), make_uint4(
+SD_DEVICE SD_INLINE uint4 actMulPack8FromFloat(const float (&vals)[8]) {
+    static_assert(sizeof(Z) == 2, "actMulPack8FromFloat requires 16-bit elements");
+    return make_uint4(
         actMulPackPair16FromFloat<Z>(vals[0], vals[1]),
         actMulPackPair16FromFloat<Z>(vals[2], vals[3]),
         actMulPackPair16FromFloat<Z>(vals[4], vals[5]),
-        actMulPackPair16FromFloat<Z>(vals[6], vals[7])));
+        actMulPackPair16FromFloat<Z>(vals[6], vals[7]));
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE void actMulStore8FromFloat(Z* __restrict__ ptr, const float (&vals)[8]) {
+    static_assert(sizeof(Z) == 2, "actMulStore8FromFloat requires 16-bit elements");
+    __stcs(reinterpret_cast<uint4*>(ptr), actMulPack8FromFloat<Z>(vals));
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE uint32_t actMulFiniteAbsMaxPair16(uint32_t word, uint32_t curMax) {
+    constexpr uint32_t kInfBits = std::is_same<Z, bfloat16>::value ? 0x7F80u : 0x7C00u;
+    const uint32_t a0 = word & 0x7FFFu;
+    const uint32_t a1 = (word >> 16) & 0x7FFFu;
+    if (a0 < kInfBits && a0 > curMax) curMax = a0;
+    if (a1 < kInfBits && a1 > curMax) curMax = a1;
+    return curMax;
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE uint32_t actMulFiniteAbsMaxVec8(uint4 packed, uint32_t curMax) {
+    curMax = actMulFiniteAbsMaxPair16<Z>(packed.x, curMax);
+    curMax = actMulFiniteAbsMaxPair16<Z>(packed.y, curMax);
+    curMax = actMulFiniteAbsMaxPair16<Z>(packed.z, curMax);
+    curMax = actMulFiniteAbsMaxPair16<Z>(packed.w, curMax);
+    return curMax;
+}
+
+template <typename Z>
+SD_DEVICE SD_INLINE void actMulEmitBlockAmax16(uint32_t localMaxBits, uint32_t* __restrict__ amaxBitsOut) {
+    float localMax = 0.0f;
+    if constexpr (std::is_same<Z, bfloat16>::value) {
+        localMax = __uint_as_float(localMaxBits << 16);
+    } else {
+        localMax = __half2float(__ushort_as_half(static_cast<unsigned short>(localMaxBits)));
+    }
+    const unsigned int mask = 0xFFFFFFFFu;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float other = __shfl_down_sync(mask, localMax, offset);
+        if (other > localMax) localMax = other;
+    }
+    __shared__ float warpMax[8];
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int numWarps = static_cast<int>(blockDim.x + 31) >> 5;
+    if (lane == 0) warpMax[warp] = localMax;
+    __syncthreads();
+    if (warp == 0) {
+        float bMax = (lane < numWarps) ? warpMax[lane] : 0.0f;
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float other = __shfl_down_sync(mask, bMax, offset);
+            if (other > bMax) bMax = other;
+        }
+        if (lane == 0 && bMax > 0.0f) {
+            atomicMax(amaxBitsOut, __float_as_uint(bMax));
+        }
+    }
 }
 
 template <typename Z>
@@ -229,13 +288,14 @@ SD_DEVICE SD_INLINE float actMulSwishStorageFloat(T g) {
 
 // Flat 1D contiguous 128-bit vec8 kernel for 16-bit types (BF16/FP16): 8 elements per thread
 // per uint4 __ldcs load, hardware cvt.rn.{bf16,f16}.f32 SiLU storage round, and PTX cvt.rn.{bf16x2,f16x2}.f32 __stcs store.
-template <typename T>
+template <typename T, bool kEmitAmax = false>
 static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
-    const LongType vec8Len) {
+    const LongType vec8Len, uint32_t* __restrict__ amaxBitsOut = nullptr) {
     using AccT = typename simdOps::AggregateType<T>::type;
     const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    uint32_t localMaxBits = 0u;
     for (LongType i = first; i < vec8Len; i += stride) {
         const LongType base = i << 3;
         T g8[8], u8[8];
@@ -247,7 +307,11 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
             for (int k = 0; k < 8; ++k) {
                 o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
             }
-            actMulStore8FromFloat<T>(output + base, o8);
+            const uint4 packed = actMulPack8FromFloat<T>(o8);
+            __stcs(reinterpret_cast<uint4*>(output + base), packed);
+            if constexpr (kEmitAmax) {
+                localMaxBits = actMulFiniteAbsMaxVec8<T>(packed, localMaxBits);
+            }
         } else {
             T o8[8];
 #pragma unroll
@@ -258,16 +322,21 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
             actMulStore8<T>(output + base, o8);
         }
     }
+    if constexpr (kEmitAmax) {
+        actMulEmitBlockAmax16<T>(localMaxBits, amaxBitsOut);
+    }
 }
 
 // Flat 1D row-strided 128-bit vec8 kernel for 16-bit fused [M, 2*N] gate/up half-slices:
 // 128-bit uint4 __ldcs/__stcs + hardware cvt.rn.{bf16,f16}.f32 SiLU + 32-bit div/mod index math.
-template <typename T>
+template <typename T, bool kEmitAmax = false>
 static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
     const LongType rows, const LongType colsVec8,
-    const LongType gateRowStride, const LongType upRowStride, const LongType outRowStride) {
+    const LongType gateRowStride, const LongType upRowStride, const LongType outRowStride,
+    uint32_t* __restrict__ amaxBitsOut = nullptr) {
     using AccT = typename simdOps::AggregateType<T>::type;
+    uint32_t localMaxBits = 0u;
     if (gridDim.y > 1 || rows >= 192) {
         // Zero-division 2D-tiled row-persistent path for prefill: gridDim.x blocks cooperate
         // across wide rows (e.g. Muse colsVec8=2048) while gridDim.y covers rows with zero empty blocks.
@@ -294,7 +363,11 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
                     for (int k = 0; k < 8; ++k) {
                         o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
                     }
-                    actMulStore8FromFloat<T>(oRow + b0, o8);
+                    const uint4 packed = actMulPack8FromFloat<T>(o8);
+                    __stcs(reinterpret_cast<uint4*>(oRow + b0), packed);
+                    if constexpr (kEmitAmax) {
+                        localMaxBits = actMulFiniteAbsMaxVec8<T>(packed, localMaxBits);
+                    }
                 } else {
                     T o8[8];
 #pragma unroll
@@ -306,44 +379,51 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
                 }
             }
         }
-        return;
+    } else {
+        const LongType totalVecs = rows * colsVec8;
+        const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+        const bool useU32 = (totalVecs <= 0x7FFFFFFFLL) && (colsVec8 <= 0x7FFFFFFFLL);
+        const uint32_t cv32 = static_cast<uint32_t>(colsVec8);
+        for (LongType idx = first; idx < totalVecs; idx += stride) {
+            LongType r, c;
+            if (useU32) {
+                const uint32_t u = static_cast<uint32_t>(idx);
+                const uint32_t ru = u / cv32;
+                r = static_cast<LongType>(ru);
+                c = static_cast<LongType>(u - ru * cv32) << 3;
+            } else {
+                r = idx / colsVec8;
+                c = (idx - r * colsVec8) << 3;
+            }
+            T g8[8];
+            T u8[8];
+            actMulLoad8<T>(gate + r * gateRowStride + c, g8);
+            actMulLoad8<T>(up + r * upRowStride + c, u8);
+            if constexpr (std::is_same<AccT, float>::value) {
+                float o8[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
+                }
+                const uint4 packed = actMulPack8FromFloat<T>(o8);
+                __stcs(reinterpret_cast<uint4*>(output + r * outRowStride + c), packed);
+                if constexpr (kEmitAmax) {
+                    localMaxBits = actMulFiniteAbsMaxVec8<T>(packed, localMaxBits);
+                }
+            } else {
+                T o8[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
+                    o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
+                }
+                actMulStore8<T>(output + r * outRowStride + c, o8);
+            }
+        }
     }
-    const LongType totalVecs = rows * colsVec8;
-    const LongType first = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
-    const bool useU32 = (totalVecs <= 0x7FFFFFFFLL) && (colsVec8 <= 0x7FFFFFFFLL);
-    const uint32_t cv32 = static_cast<uint32_t>(colsVec8);
-    for (LongType idx = first; idx < totalVecs; idx += stride) {
-        LongType r, c;
-        if (useU32) {
-            const uint32_t u = static_cast<uint32_t>(idx);
-            const uint32_t ru = u / cv32;
-            r = static_cast<LongType>(ru);
-            c = static_cast<LongType>(u - ru * cv32) << 3;
-        } else {
-            r = idx / colsVec8;
-            c = (idx - r * colsVec8) << 3;
-        }
-        T g8[8];
-        T u8[8];
-        actMulLoad8<T>(gate + r * gateRowStride + c, g8);
-        actMulLoad8<T>(up + r * upRowStride + c, u8);
-        if constexpr (std::is_same<AccT, float>::value) {
-            float o8[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
-            }
-            actMulStore8FromFloat<T>(output + r * outRowStride + c, o8);
-        } else {
-            T o8[8];
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
-                o8[k] = static_cast<T>(static_cast<AccT>(silu) * static_cast<AccT>(u8[k]));
-            }
-            actMulStore8<T>(output + r * outRowStride + c, o8);
-        }
+    if constexpr (kEmitAmax) {
+        actMulEmitBlockAmax16<T>(localMaxBits, amaxBitsOut);
     }
 }
 
@@ -495,9 +575,20 @@ static void siluAndMulLauncher(NDArray* gate, NDArray* up, NDArray* output, Laun
                             std::min<LongType>(static_cast<LongType>(dims.x), std::max<LongType>(1, neededBlocks)));
                         const bool fullyContig =
                             (rows <= 1) || (gRowStride == cols && uRowStride == cols && zRowStride == cols);
+                        uint32_t* preAmaxPtr = nullptr;
+#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+                        if constexpr (std::is_same<X, bfloat16>::value || std::is_same<X, float16>::value) {
+                            preAmaxPtr = modelOptClaimPrecomputedAmaxWriter(output, stream);
+                        }
+#endif
                         if (fullyContig) {
-                            siluAndMulContigVec8Kernel<X><<<grid, dims.y, 0, *stream>>>(
-                                gPtr, uPtr, zPtr, totalVec8);
+                            if (preAmaxPtr != nullptr) {
+                                siluAndMulContigVec8Kernel<X, true><<<grid, dims.y, 0, *stream>>>(
+                                    gPtr, uPtr, zPtr, totalVec8, preAmaxPtr);
+                            } else {
+                                siluAndMulContigVec8Kernel<X, false><<<grid, dims.y, 0, *stream>>>(
+                                    gPtr, uPtr, zPtr, totalVec8);
+                            }
                             if (!DebugHelper::streamIsBeingCaptured(stream))
                                 DebugHelper::checkGlobalErrorCode("siluAndMulContigVec8Kernel failed");
                         } else {
@@ -507,11 +598,21 @@ static void siluAndMulLauncher(NDArray* gate, NDArray* up, NDArray* output, Laun
                                 const unsigned int rowGrid = static_cast<unsigned int>(
                                     std::min<LongType>(rows, 4096));
                                 const dim3 grid2d(blocksPerRow, rowGrid, 1u);
-                                siluAndMulRowStridedVec8Kernel<X><<<grid2d, dims.y, 0, *stream>>>(
-                                    gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                                if (preAmaxPtr != nullptr) {
+                                    siluAndMulRowStridedVec8Kernel<X, true><<<grid2d, dims.y, 0, *stream>>>(
+                                        gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride, preAmaxPtr);
+                                } else {
+                                    siluAndMulRowStridedVec8Kernel<X, false><<<grid2d, dims.y, 0, *stream>>>(
+                                        gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                                }
                             } else {
-                                siluAndMulRowStridedVec8Kernel<X><<<grid, dims.y, 0, *stream>>>(
-                                    gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                                if (preAmaxPtr != nullptr) {
+                                    siluAndMulRowStridedVec8Kernel<X, true><<<grid, dims.y, 0, *stream>>>(
+                                        gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride, preAmaxPtr);
+                                } else {
+                                    siluAndMulRowStridedVec8Kernel<X, false><<<grid, dims.y, 0, *stream>>>(
+                                        gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                                }
                             }
                             if (!DebugHelper::streamIsBeingCaptured(stream))
                                 DebugHelper::checkGlobalErrorCode("siluAndMulRowStridedVec8Kernel failed");

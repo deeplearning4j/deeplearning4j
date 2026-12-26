@@ -517,6 +517,16 @@ SD_HOST_DEVICE SD_INLINE uint8_t modelOptEncodeE2m1Pos(float mag) {
 SD_LIB_HIDDEN void modelOptFp8ToNvfp4(LaunchContext* context, NDArray* fp8Weight, NDArray* weightScale,
                                       NDArray* packed, NDArray* blockScales, NDArray* globalScale);
 
+// Precomputed NVFP4 global abs-max handoff: eliminates the standalone full-tensor DRAM read
+// pass of modelOptQuantizeXToNvfp4AmaxKernel when the producer op (silu_and_mul / swish_mul /
+// rms_norm / skip_rms_norm) already holds the exact output BF16/FP16 bits in registers.
+// Active on CUDA sm_100+ (Blackwell NVFP4 cuBLASLt W4A4 prefill) or when ND4J_MODELOPT_FUSE_AMAX=1.
+// Kill switch: ND4J_MODELOPT_FUSE_AMAX=0.
+SD_LIB_HIDDEN bool modelOptArmPrecomputedAmax(LaunchContext* context, NDArray* out);
+SD_LIB_HIDDEN uint32_t* modelOptClaimPrecomputedAmaxWriter(NDArray* out, void* cudaStream);
+SD_LIB_HIDDEN void modelOptFinalizePrecomputedAmax(LaunchContext* context, NDArray* out);
+SD_LIB_HIDDEN void modelOptClearPrecomputedAmax();
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

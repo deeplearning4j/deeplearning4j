@@ -2218,13 +2218,16 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4BlockKer
                                                           const float* __restrict__ wGlobalScalePtr,
                                                           uint8_t* __restrict__ xFp4Out,
                                                           uint8_t* __restrict__ xScaleSwizzledOut,
-                                                          float* __restrict__ alphaBetaOut, LongType rows,
+                                                          float* __restrict__ alphaBetaOut,
+                                                          uint32_t* __restrict__ amaxBitsCopyOut, LongType rows,
                                                           LongType paddedRows, LongType kBlocks,
                                                           LongType paddedKBlocks) {
   static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
-  const float xAmax = __uint_as_float(*amaxBits);
+  const uint32_t rawAmaxBits = *amaxBits;
+  const float xAmax = __uint_as_float(rawAmaxBits);
   const float xGlobalScale = (xAmax > 0.0f && isfinite(xAmax)) ? (xAmax / (448.0f * 6.0f)) : 1.0f;
   if (blockIdx.x == 0 && threadIdx.x == 0) {
+    if (amaxBitsCopyOut != nullptr) *amaxBitsCopyOut = rawAmaxBits;
     const float wGlobalScale = modelOptScaleChecked(wGlobalScalePtr != nullptr ? *wGlobalScalePtr : 1.0f);
     alphaBetaOut[0] = reproducible::multiply<float>(xGlobalScale, wGlobalScale);
     alphaBetaOut[1] = 0.0f;
@@ -2311,14 +2314,17 @@ SD_KERNEL __launch_bounds__(256, 4) static void modelOptQuantizeXToNvfp4TiledKer
     const float* __restrict__ wGlobalScalePtr,
     uint8_t* __restrict__ xFp4Out,
     uint8_t* __restrict__ xScaleSwizzledOut,
-    float* __restrict__ alphaBetaOut, LongType rows,
+    float* __restrict__ alphaBetaOut,
+    uint32_t* __restrict__ amaxBitsCopyOut, LongType rows,
     LongType paddedRows, LongType kBlocks,
     LongType paddedKBlocks) {
   static_assert(sizeof(X) == 2, "NVFP4 W4A4 prefill requires 2-byte BF16/HALF activations");
   __shared__ alignas(16) uint32_t sScale[128];
-  const float xAmax = __uint_as_float(*amaxBits);
+  const uint32_t rawAmaxBits = *amaxBits;
+  const float xAmax = __uint_as_float(rawAmaxBits);
   const float xGlobalScale = (xAmax > 0.0f && isfinite(xAmax)) ? (xAmax / (448.0f * 6.0f)) : 1.0f;
   if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+    if (amaxBitsCopyOut != nullptr) *amaxBitsCopyOut = rawAmaxBits;
     const float wGlobalScale = modelOptScaleChecked(wGlobalScalePtr != nullptr ? *wGlobalScalePtr : 1.0f);
     alphaBetaOut[0] = reproducible::multiply<float>(xGlobalScale, wGlobalScale);
     alphaBetaOut[1] = 0.0f;
@@ -2756,6 +2762,177 @@ static uint8_t* allocCachedWScaleSwizzledSlot(const WScaleSwizzleKey& key, size_
   return static_cast<uint8_t*>(ptr);
 }
 
+static int modelOptFuseAmaxMode() {
+  static const int mode = []() -> int {
+    const char* env = std::getenv("ND4J_MODELOPT_FUSE_AMAX");
+    if (env == nullptr || env[0] == '\0') return 2;  // auto: sm_100+ NVFP4 prefill
+    if (env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
+        (env[0] == 'o' && env[1] == 'f')) {
+      return 0;
+    }
+    return 1;  // explicit enable: sm_80+ & rows >= 16 (allows RTX 4090 unit testing)
+  }();
+  return mode;
+}
+
+static uint32_t* acquireModelOptPreAmaxBuffer(int deviceId) {
+  if (deviceId < 0 || deviceId >= 16) return nullptr;
+  static std::mutex s_mu;
+  static uint32_t* s_buf[16] = {};
+  std::lock_guard<std::mutex> lock(s_mu);
+  if (s_buf[deviceId] == nullptr) {
+    void* ptr = nullptr;
+    if (cudaMalloc(&ptr, 256ULL) != cudaSuccess || ptr == nullptr) {
+      return nullptr;
+    }
+    s_buf[deviceId] = static_cast<uint32_t*>(ptr);
+  }
+  return s_buf[deviceId];
+}
+
+struct ModelOptPreAmaxState {
+  bool armed = false;
+  bool written = false;
+  int deviceId = -1;
+  cudaStream_t stream = nullptr;
+  const void* specialPtr = nullptr;
+  LongType offset = 0;
+  DataType dtype = DataType::UNKNOWN;
+  LongType totalElems = 0;
+  uint32_t* devAmaxPtr = nullptr;
+
+  bool ready = false;
+  int readyDeviceId = -1;
+  cudaStream_t readyStream = nullptr;
+  uint64_t readyContentGen = 0;
+  uint64_t readyWriteTick = 0;
+  LongType readyOffset = 0;
+  const void* readySpecialPtr = nullptr;
+  DataType readyDtype = DataType::UNKNOWN;
+  LongType readyTotalElems = 0;
+  const uint32_t* readyDevAmaxPtr = nullptr;
+};
+
+static thread_local ModelOptPreAmaxState tl_modelOptPreAmax;
+
+void modelOptClearPrecomputedAmax() {
+  tl_modelOptPreAmax.armed = false;
+  tl_modelOptPreAmax.written = false;
+  tl_modelOptPreAmax.ready = false;
+}
+
+bool modelOptArmPrecomputedAmax(LaunchContext* context, NDArray* out) {
+  modelOptClearPrecomputedAmax();
+  const int fuseMode = modelOptFuseAmaxMode();
+  if (fuseMode == 0 || context == nullptr || out == nullptr) return false;
+  if (zluda::isZludaRuntimeAvailable()) return false;
+  const DataType dt = out->dataType();
+  if (dt != DataType::BFLOAT16 && dt != DataType::HALF) return false;
+  if (out->rankOf() < 2 || out->isEmpty()) return false;
+  const LongType depth = out->sizeAt(-1);
+  if (depth <= 0 || (depth % 32) != 0) return false;
+  const LongType totalElems = out->lengthOf();
+  const LongType rows = totalElems / depth;
+  const int w4a4Mode = modelOptNvfp4PrefillW4a4Mode();
+  if (fuseMode == 2 && w4a4Mode == 0) return false;
+  const LongType minRows = (fuseMode == 1 || w4a4Mode == 1) ? 16 : 128;
+  if (rows < minRows) return false;
+  if (!shape::isDenseRowMajor(out->shapeInfo())) return false;
+  const void* sp = out->specialBuffer();
+  if (sp == nullptr || (reinterpret_cast<uintptr_t>(sp) & 15u) != 0u) return false;
+  DataBuffer* buf = out->dataBuffer();
+  if (buf == nullptr || !buf->tracksContentWrites()) return false;
+  auto* stream = context->getCudaStream();
+  if (stream == nullptr || DebugHelper::streamIsBeingCaptured(stream)) return false;
+
+  int deviceId = 0;
+  if (cudaGetDevice(&deviceId) != cudaSuccess || deviceId < 0 || deviceId >= 16) return false;
+  cudaDeviceProp prop{};
+  if (cudaGetDeviceProperties(&prop, deviceId) != cudaSuccess) return false;
+  const int minMajor = (fuseMode == 1) ? 8 : 10;
+  if (prop.major < minMajor) return false;
+
+  uint32_t* devAmaxPtr = acquireModelOptPreAmaxBuffer(deviceId);
+  if (devAmaxPtr == nullptr) return false;
+  if (cudaMemsetAsync(devAmaxPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+
+  tl_modelOptPreAmax.armed = true;
+  tl_modelOptPreAmax.written = false;
+  tl_modelOptPreAmax.deviceId = deviceId;
+  tl_modelOptPreAmax.stream = *stream;
+  tl_modelOptPreAmax.specialPtr = sp;
+  tl_modelOptPreAmax.offset = out->offset();
+  tl_modelOptPreAmax.dtype = dt;
+  tl_modelOptPreAmax.totalElems = totalElems;
+  tl_modelOptPreAmax.devAmaxPtr = devAmaxPtr;
+  return true;
+}
+
+uint32_t* modelOptClaimPrecomputedAmaxWriter(NDArray* out, void* cudaStream) {
+  if (!tl_modelOptPreAmax.armed || out == nullptr || cudaStream == nullptr) return nullptr;
+  auto stream = *static_cast<cudaStream_t*>(cudaStream);
+  if (tl_modelOptPreAmax.stream != stream ||
+      tl_modelOptPreAmax.specialPtr != out->specialBuffer() ||
+      tl_modelOptPreAmax.offset != out->offset() ||
+      tl_modelOptPreAmax.dtype != out->dataType() ||
+      tl_modelOptPreAmax.totalElems != out->lengthOf()) {
+    return nullptr;
+  }
+  tl_modelOptPreAmax.armed = false;
+  tl_modelOptPreAmax.written = true;
+  return tl_modelOptPreAmax.devAmaxPtr;
+}
+
+void modelOptFinalizePrecomputedAmax(LaunchContext* context, NDArray* out) {
+  tl_modelOptPreAmax.armed = false;
+  if (!tl_modelOptPreAmax.written || context == nullptr || out == nullptr) {
+    tl_modelOptPreAmax.written = false;
+    tl_modelOptPreAmax.ready = false;
+    return;
+  }
+  tl_modelOptPreAmax.written = false;
+  auto* stream = context->getCudaStream();
+  DataBuffer* buf = out->dataBuffer();
+  if (stream == nullptr || buf == nullptr || !buf->tracksContentWrites() ||
+      *stream != tl_modelOptPreAmax.stream ||
+      out->specialBuffer() != tl_modelOptPreAmax.specialPtr ||
+      out->offset() != tl_modelOptPreAmax.offset ||
+      out->dataType() != tl_modelOptPreAmax.dtype ||
+      out->lengthOf() != tl_modelOptPreAmax.totalElems) {
+    tl_modelOptPreAmax.ready = false;
+    return;
+  }
+  tl_modelOptPreAmax.ready = true;
+  tl_modelOptPreAmax.readyDeviceId = tl_modelOptPreAmax.deviceId;
+  tl_modelOptPreAmax.readyStream = tl_modelOptPreAmax.stream;
+  tl_modelOptPreAmax.readyContentGen = buf->contentGeneration();
+  tl_modelOptPreAmax.readyWriteTick = static_cast<uint64_t>(buf->lastWriteTick());
+  tl_modelOptPreAmax.readyOffset = out->offset();
+  tl_modelOptPreAmax.readySpecialPtr = tl_modelOptPreAmax.specialPtr;
+  tl_modelOptPreAmax.readyDtype = tl_modelOptPreAmax.dtype;
+  tl_modelOptPreAmax.readyTotalElems = tl_modelOptPreAmax.totalElems;
+  tl_modelOptPreAmax.readyDevAmaxPtr = tl_modelOptPreAmax.devAmaxPtr;
+}
+
+static const uint32_t* modelOptConsumePrecomputedAmax_(NDArray* x, cudaStream_t stream, int deviceId,
+                                                       LongType rows, LongType depth) {
+  if (!tl_modelOptPreAmax.ready || x == nullptr) return nullptr;
+  DataBuffer* buf = x->dataBuffer();
+  if (buf == nullptr || !buf->tracksContentWrites()) return nullptr;
+  if (tl_modelOptPreAmax.readyDeviceId != deviceId ||
+      tl_modelOptPreAmax.readyStream != stream ||
+      tl_modelOptPreAmax.readyContentGen != buf->contentGeneration() ||
+      tl_modelOptPreAmax.readyWriteTick != static_cast<uint64_t>(buf->lastWriteTick()) ||
+      tl_modelOptPreAmax.readyOffset != x->offset() ||
+      tl_modelOptPreAmax.readySpecialPtr != x->specialBuffer() ||
+      tl_modelOptPreAmax.readyDtype != x->dataType() ||
+      tl_modelOptPreAmax.readyTotalElems != rows * depth) {
+    return nullptr;
+  }
+  tl_modelOptPreAmax.ready = false;
+  return tl_modelOptPreAmax.readyDevAmaxPtr;
+}
+
 template <typename X>
 static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDArray* w, NDArray* scale,
                                         NDArray* secondScale, NDArray* z, const cudaDeviceProp& prop,
@@ -2820,9 +2997,14 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
   const bool actTrackable = !capturing &&
                             buildModelOptSlabActTag(x, nullptr, *stream, rows, depth, /*mode=*/1, actTag);
   const bool reuseQuantAct = actTrackable && matchModelOptSlabActTag(slab.ptr, actTag);
+  const uint32_t* preAmaxPtr = (!reuseQuantAct && !capturing)
+                                   ? modelOptConsumePrecomputedAmax_(x, *stream, deviceId, rows, depth)
+                                   : nullptr;
   if (!reuseQuantAct) {
     invalidateModelOptSlabActTag(slab.ptr);
-    if (cudaMemsetAsync(amaxBitsPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+    if (preAmaxPtr == nullptr) {
+      if (cudaMemsetAsync(amaxBitsPtr, 0, sizeof(uint32_t), *stream) != cudaSuccess) return false;
+    }
   }
 
   // Allocate persistent cache slot only after all early-return checks have passed.
@@ -2846,10 +3028,14 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
     // update alphaBetaPtr[0] for this weight's wGlobalScalePtr (also validates wGlobalScalePtr).
     modelOptNvfp4UpdateAlphaKernel<<<1, 1, 0, *stream>>>(amaxBitsPtr, wGlobalScalePtr, alphaBetaPtr);
   } else {
-    const LongType totalXVecs = (rows * depth) / 8;
-    const LongType amaxNeeded = (totalXVecs + threads - 1) / threads;
-    const unsigned int amaxBlocks = amaxNeeded < maxBlocks ? static_cast<unsigned int>(amaxNeeded) : maxBlocks;
-    modelOptQuantizeXToNvfp4AmaxKernel<X><<<amaxBlocks, threads, 0, *stream>>>(xPtr, totalXVecs, amaxBitsPtr);
+    const uint32_t* quantAmaxPtr = (preAmaxPtr != nullptr) ? preAmaxPtr : amaxBitsPtr;
+    uint32_t* amaxCopyOut = (preAmaxPtr != nullptr) ? amaxBitsPtr : nullptr;
+    if (preAmaxPtr == nullptr) {
+      const LongType totalXVecs = (rows * depth) / 8;
+      const LongType amaxNeeded = (totalXVecs + threads - 1) / threads;
+      const unsigned int amaxBlocks = amaxNeeded < maxBlocks ? static_cast<unsigned int>(amaxNeeded) : maxBlocks;
+      modelOptQuantizeXToNvfp4AmaxKernel<X><<<amaxBlocks, threads, 0, *stream>>>(xPtr, totalXVecs, amaxBitsPtr);
+    }
 
     const LongType numRowTiles = paddedRows >> 7;
     const LongType numKTiles = paddedKBlocks >> 2;
@@ -2859,15 +3045,15 @@ static bool modelOptLinearNvfp4LtTyped_(LaunchContext* context, NDArray* x, NDAr
       const unsigned int gy = numRowTiles > 65535LL ? 65535u : static_cast<unsigned int>(numRowTiles);
       const dim3 xqGrid(gx, gy, 1u);
       modelOptQuantizeXToNvfp4TiledKernel<X><<<xqGrid, threads, 0, *stream>>>(
-          xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
-          paddedKBlocks);
+          xPtr, quantAmaxPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, amaxCopyOut,
+          rows, paddedRows, kBlocks, paddedKBlocks);
     } else {
       const LongType totalPaddedXBlocks = paddedRows * paddedKBlocks;
       const LongType xqNeeded = (totalPaddedXBlocks + threads - 1) / threads;
       const unsigned int xqBlocks = xqNeeded < maxBlocks ? static_cast<unsigned int>(xqNeeded) : maxBlocks;
       modelOptQuantizeXToNvfp4BlockKernel<X><<<xqBlocks, threads, 0, *stream>>>(
-          xPtr, amaxBitsPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, rows, paddedRows, kBlocks,
-          paddedKBlocks);
+          xPtr, quantAmaxPtr, wGlobalScalePtr, xFp4Ptr, xScaleSwizzledPtr, alphaBetaPtr, amaxCopyOut,
+          rows, paddedRows, kBlocks, paddedKBlocks);
     }
   }
 
