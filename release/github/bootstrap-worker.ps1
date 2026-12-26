@@ -4,6 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Set-ExecutionPolicy Bypass -Scope Process -Force
 
 $isWindowsArm64 = $Shard -like 'windows-arm64-*'

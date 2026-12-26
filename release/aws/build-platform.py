@@ -1767,6 +1767,13 @@ def prepare_openblas(
     if ":libnd4j" not in build.get("modules", []):
         return
     classifier = build["javacppPlatform"]
+    if build.get("backend") == "cuda" and classifier == "windows-arm64":
+        print(
+            "[dl4j-openblas] skipped for windows-arm64 CUDA (cuBLAS is used; "
+            "org.bytedeco:openblas publishes no windows-arm64 artifact)",
+            flush=True,
+        )
+        return
     version = "0.3.28-1.5.11"
     archive = source / f"openblas-{version}-{classifier}.jar"
     url = f"https://repo1.maven.org/maven2/org/bytedeco/openblas/{version}/{archive.name}"
