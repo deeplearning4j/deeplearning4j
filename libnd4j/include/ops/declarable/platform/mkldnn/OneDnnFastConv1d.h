@@ -19,6 +19,7 @@
 #ifndef LIBND4J_ONEDNN_FAST_CONV1D_H
 #define LIBND4J_ONEDNN_FAST_CONV1D_H
 
+#include <config.h>
 #include <array/NDArray.h>
 #include <system/op_boilerplate.h>
 
@@ -26,7 +27,8 @@ namespace sd {
 namespace ops {
 namespace platforms {
 
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__))
 // Executes an FP32 NCW stride-1 1D convolution with an optional input LeakyReLU prologue
 // and/or optional elementwise residual addition and/or output LeakyReLU activation
 // (z = act_out(conv1d(act_in(x), w, bias) + residual)) inside L1/L2-hot tiles, eliminating

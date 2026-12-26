@@ -20,6 +20,7 @@
 //  @author raver119@gmail.com
 //  @author Yurii Shyrma
 
+#include <config.h>
 #include <system/op_boilerplate.h>
 #if NOT_EXCLUDED(OP_conv1d)
 
@@ -29,6 +30,10 @@
 #include <ops/declarable/helpers/convolutions.h>
 #include <ops/declarable/helpers/convolution_output_type.h>
 #include <ops/declarable/helpers/matmul.h>
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    defined(__aarch64__) && !(defined(HAVE_ONEDNN) && HAVE_ONEDNN)
+#include <ops/declarable/platform/mkldnn/OneDnnFastConv1d.h>
+#endif
 
 namespace sd {
 namespace ops {
@@ -76,6 +81,51 @@ CUSTOM_OP_IMPL(conv1d, 2, 1, false, 0, 5) {
   } else {
     oW = ConvolutionUtils::calcOutDimConv(iW,kW,sW,pW,dW,paddingMode);
   }
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    defined(__aarch64__) && !(defined(HAVE_ONEDNN) && HAVE_ONEDNN)
+  // Wave 145: Direct ARM64 NEON 1D convolution fast path in non-oneDNN CPU builds
+  // (linux-arm64-compile, linux-arm64, macosx-arm64): bypasses 4D reshape + OpenBLAS im2col+GEMM.
+  if (isNCW && (paddingMode == 0 || paddingMode == 1) && wFormat >= 0 && wFormat <= 2 &&
+      input->rankOf() == 3 && weights->rankOf() == 3 && output->rankOf() == 3 &&
+      input->dataType() == DataType::FLOAT32 && weights->dataType() == DataType::FLOAT32 &&
+      output->dataType() == DataType::FLOAT32 &&
+      (bias == nullptr || bias->dataType() == DataType::FLOAT32) &&
+      input->dataBuffer() != output->dataBuffer() && weights->dataBuffer() != output->dataBuffer() &&
+      (bias == nullptr || bias->dataBuffer() != output->dataBuffer()) &&
+      kW > 0 && sW >= 1 && dW >= 1 && bS >= 1 && iC >= 1 && iW >= 1 && oC >= 1 && oW >= 1) {
+    const LongType kEff = (kW - 1) * dW + 1;
+    LongType pWEff = pW;
+    bool padOk = false;
+    if (paddingMode == 0) {
+      padOk = (pWEff >= 0 && iW + 2 * pWEff >= kEff);
+    } else {
+      const LongType totalPad = std::max<LongType>(0, (oW - 1) * sW + kEff - iW);
+      if ((totalPad & 1) == 0) {
+        pWEff = totalPad / 2;
+        padOk = true;
+      }
+    }
+    if (padOk) {
+      if (bias != nullptr) {
+        NDArray::preparePrimaryUse({output}, {input, weights, bias});
+      } else {
+        NDArray::preparePrimaryUse({output}, {input, weights});
+      }
+      if (sd::ops::platforms::tryRunOneDnnFast1dConvWithEpilogueF32(
+              input, weights, bias, /*residual=*/nullptr, output, kW, sW, pWEff, dW,
+              /*channelsFirst=*/true, static_cast<int>(wFormat),
+              /*applyLeakyRelu=*/false, 0.0f, /*applyInputLeakyRelu=*/false, 0.0f)) {
+        if (bias != nullptr) {
+          NDArray::registerPrimaryUse({output}, {input, weights, bias});
+        } else {
+          NDArray::registerPrimaryUse({output}, {input, weights});
+        }
+        return Status::OK;
+      }
+    }
+  }
+#endif
 
 
   std::vector<LongType> reshapeForInput, reshapeForOutput;

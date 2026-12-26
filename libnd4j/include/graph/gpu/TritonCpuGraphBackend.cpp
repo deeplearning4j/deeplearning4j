@@ -89,7 +89,8 @@
 namespace sd {
 namespace ops {
 namespace platforms {
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__))
 bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual,
                                                NDArray* residual2, NDArray* residual3, NDArray* z,
                                                LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,

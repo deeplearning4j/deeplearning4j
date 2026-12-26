@@ -19,15 +19,20 @@
 //
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
+#include <config.h>
+#include <array/NDArray.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/FrozenConstantBufferRegistry.h>
+#include <helpers/reshapeCopy.h>
+#include <system/Environment.h>
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 #include <graph/dispatch/DelegationBackend.h>
 #include <graph/kernelspec/DenseRecurrenceRegionMapping.h>
 #include <graph/kernelspec/OneDnnElements.h>
 #include <graph/kernelspec/OneDnnNumerics.h>
 #include <graph/kernelspec/RecurrentLayerContract.h>
-#include <helpers/reshapeCopy.h>
 #include <ops/declarable/OpRegistrator.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -45,14 +50,18 @@
 #include <arm_neon.h>
 #endif
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 #include "mkldnnUtils.h"
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <dnnl_threadpool.hpp>
 #endif
-#include "OneDnnFastSgemm.h"
 #include "onednnDenseRecurrencePrimitives.h"
+#endif
+#include "OneDnnFastSgemm.h"
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 using namespace dnnl;
+#endif
 
 namespace sd {
 namespace detail {
@@ -64,11 +73,14 @@ int cpuWideSpinPoolMaxThreads();
 namespace ops {
 namespace platforms {
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 using kernelspec::ResolvedProgramCall;
 using kernelspec::VendorPrimitive;
+#endif
 
 namespace {
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 // Returns true when `arr` occupies the exact contiguous byte span
 // [arr->buffer(), arr->buffer() + arr->lengthOf() * arr->sizeOfT()) in any
 // axis permutation (e.g. dense row-major OR ONNX LSTM.kt transposed col-major
@@ -221,6 +233,7 @@ static LstmThreadScratch& lstmThreadScratch() {
   static thread_local LstmThreadScratch scratch;
   return scratch;
 }
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
 static bool lstmIsDenseC(NDArray* arr) {
   if (arr == nullptr || arr->lengthOf() == 0) return true;
@@ -238,6 +251,7 @@ static bool lstmIsDenseC(NDArray* arr) {
   return true;
 }
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 static bool canUseDirectLstmWeight(NDArray* W, int dirDim, sd::LongType dimIn, sd::LongType nOut) {
   if (W == nullptr || dimIn <= 0 || nOut <= 0 || W->lengthOf() <= 0) return false;
   const sd::LongType* str = W->stridesOf();
@@ -534,6 +548,7 @@ static void execReorder2(const dnnl::reorder& r, const dnnl::stream& stream, dnn
   const dnnl_status_t st = dnnl_primitive_execute(r.get(), stream.get(), 2, rArgs);
   if (st != dnnl_success) throw dnnl::error(st, errMsg);
 }
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
 static bool lstmBufferAliasesInputs(NDArray* out, NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
                                     NDArray* cI) {
@@ -545,7 +560,7 @@ static bool lstmBufferAliasesInputs(NDArray* out, NDArray* x, NDArray* Wx, NDArr
          (hI != nullptr && hI->dataBuffer() == db) || (cI != nullptr && cI->dataBuffer() == db);
 }
 
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
 class OneDnnLstmSingleThreadPool final : public dnnl::threadpool_interop::threadpool_iface {
  public:
   int get_num_threads() const override { return 1; }
@@ -2431,6 +2446,7 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
 
 }  // namespace
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 static void lstmLayerMKLDNN(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI,
                             NDArray* cI, const std::vector<double>& params, NDArray* h, NDArray* hL, NDArray* cL) {
   // equations (no peephole connections)
@@ -3178,6 +3194,7 @@ kernelspec::VendorPrimitive& oneDnnLstmLayerPrimitive() {
   static OneDnnLstmLayerPrimitive primitive;
   return primitive;
 }
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
 SD_LIB_HIDDEN bool tryRunCpuDirectF32LstmB1(
     NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,

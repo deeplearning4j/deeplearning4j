@@ -86,24 +86,29 @@
 // below for them, and the hand files stay for that mixed subset.
 //
 
-#include "onednnConvolution.h"
-#include <graph/FrozenConstantBufferRegistry.h>
-#include "mkldnnUtils.h"
-
+#include <config.h>
+#include <system/op_boilerplate.h>
+#include <array/NDArray.h>
 #include <execution/Threads.h>
 #include <graph/DspDiagnosticsCore.h>
+#include <graph/FrozenConstantBufferRegistry.h>
 #include <graph/kernelspec/ConvolutionPadding.h>
+#include <graph/kernelspec/RowDispatch.h>
+#include <system/Environment.h>
+
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+#include "onednnConvolution.h"
+#include "mkldnnUtils.h"
 #include <graph/kernelspec/OneDnnElements.h>
 #include <graph/kernelspec/OneDnnNumerics.h>
 #include <graph/kernelspec/QuantizedConvolutionContract.h>
-#include <graph/kernelspec/RowDispatch.h>
 #include <helpers/MKLDNNStream.h>
-
 #if DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <oneapi/dnnl/dnnl_threadpool.h>
 #endif
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <dnnl_threadpool.hpp>
+#endif
 #endif
 
 #include <algorithm>
@@ -128,7 +133,15 @@
 #include "OneDnnFastConv1d.h"
 #include "OneDnnFastSgemm.h"
 
+#if defined(__aarch64__) || (defined(HAVE_ONEDNN) && HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL))
+#define SD_FAST_CONV1D_HAS_ST_SGEMM 1
+#else
+#define SD_FAST_CONV1D_HAS_ST_SGEMM 0
+#endif
+
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 using namespace dnnl;
+#endif
 
 namespace sd {
 namespace detail {
@@ -155,6 +168,7 @@ using kernelspec::ResolvedProgramCall;
 using kernelspec::WindowRegion;
 using kernelspec::WindowWeights;
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 // Which physical oneDNN composition a call picks: PLAIN -> dnnl::convolution_*
 // (CONV_IM2COL_GEMM(_BP) or any expansion this file has no separate
 // composition for), DEPTHWISE -> the same convolution_* primitives with a
@@ -321,6 +335,7 @@ dnnl::memory::desc convWeightUserDesc(NDArray& weights, const ConvGeometry& g, d
   onednnUtils::setBlockStrides(weights, md, g.weightPermut);
   return md;
 }
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
 //////////////////////////////////////////////////////////////////////////
 // Fast 4-way unrolled 64-bit content hash for dense contiguous weight tensors.
@@ -513,6 +528,7 @@ uint64_t oneDnnConvFastHash64(const void* data, size_t bytes) {
   return oneDnnConvHashChunk(p, bytes, 0ULL);
 }
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 // Thread-local 64-byte-aligned reusable scratch buffers for src/dst reorders.
 // Shared across all cached ForwardArtifact entries so dynamic sequence lengths
 // (e.g. Piper VITS / HiFi-GAN vocoder) never retain per-shape activation buffers.
@@ -656,6 +672,7 @@ OneDnnPackedWeightCache& oneDnnConvPackedWeightCache() {
   static thread_local OneDnnPackedWeightCache cache;
   return cache;
 }
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
 //////////////////////////////////////////////////////////////////////////
 // Fast 1D strided FP32 deconvolution via oneDNN's own dnnl_sgemm + tiled
@@ -1578,7 +1595,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   const LongType colRows = oC * kW;
   char transA = 'N';
   const float* wPtrA = nullptr;
-  dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
+  LongType lda = iC;
   std::vector<float> transientPackedW;
   const bool isContigIcOcKw = (kW == 1 || sKw == 1) && (oC == 1 || sOc == kW) && (iC == 1 || sIc == oC * kW);
   const bool isContigOcKwIc = (iC == 1 || sIc == 1) && (kW == 1 || sKw == iC) && (oC == 1 || sOc == kW * iC);
@@ -1586,7 +1603,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     // Already contiguous [oC * kW, iC] row-major in memory: zero-copy transA='N'!
     transA = 'N';
     wPtrA = wRaw;
-    lda = static_cast<dnnl_dim_t>(iC);
+    lda = iC;
   } else if (isContigIcOcKw) {
     // Contiguous [iC, oC * kW] row-major (ONNX ConvTranspose): when weights are constant and large
     // enough that transA='T' lda = oC*kW (2048/4096/5120) causes 4K-aliasing and strided A-packing,
@@ -1598,16 +1615,16 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     const size_t wBytes = static_cast<size_t>(iC) * static_cast<size_t>(colRows) * sizeof(float);
     if (wIsConst && colRows >= 512 && iC >= 64 && wBytes <= 16ULL * 1024ULL * 1024ULL) {
       transA = 'N';
-      lda = static_cast<dnnl_dim_t>(iC);
+      lda = iC;
       wPtrA = oneDnnDeconv1dWeightCache().getOrPackStrided(wRaw, wBuf, iC, oC, kW, sIc, sOc, sKw);
     } else {
       transA = 'T';
       wPtrA = wRaw;
-      lda = static_cast<dnnl_dim_t>(colRows);
+      lda = colRows;
     }
   } else {
     transA = 'N';
-    lda = static_cast<dnnl_dim_t>(iC);
+    lda = iC;
     const LongType maxOff = (iC - 1) * sIc + (oC - 1) * sOc + (kW - 1) * sKw;
     const LongType totalElems = iC * oC * kW;
     if (maxOff == totalElems - 1) {
@@ -1625,7 +1642,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   const LongType inBatchStride = iC * iW;
   const LongType outBatchStride = oC * oW;
 
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#if SD_FAST_CONV1D_HAS_ST_SGEMM
   // Single-barrier L2-tiled zero-futex spin-pool path for write-only upsampling deconv1d
   // (all HiFi-GAN & ISTFTNet upsamplers: kW == R * sW, e.g. k=20/s=10, k=12/s=6, k=16/s=8, k=8/s=4).
   // Eliminates the 4 MB DRAM colPtr round-trip, memset(outBatch, 0), second barrier, and
@@ -1841,7 +1858,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
         }
         if (!ranPar) runSubRange(0, oC, 0, numQ);
         if (failed.load(std::memory_order_relaxed)) {
-          throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D deconv L2-tiled SGEMM");
+          THROW_EXCEPTION("could not execute fast 1D deconv L2-tiled SGEMM");
         }
       }
       return true;
@@ -1849,6 +1866,7 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
   }
 #endif
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
   if (leakyZ != nullptr) return false;
 
   constexpr size_t kTargetColBytes = 4ULL * 1024ULL * 1024ULL;
@@ -1936,15 +1954,15 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
       if (hasTp) {
         gemmSt = dnnl_threadpool_interop_sgemm(
             transA, 'N', static_cast<dnnl_dim_t>(colRows), static_cast<dnnl_dim_t>(tw), static_cast<dnnl_dim_t>(iC),
-            1.0f, wPtrA, lda, bPtr, static_cast<dnnl_dim_t>(iW), 0.0f, colPtr, static_cast<dnnl_dim_t>(tw), tp);
+            1.0f, wPtrA, static_cast<dnnl_dim_t>(lda), bPtr, static_cast<dnnl_dim_t>(iW), 0.0f, colPtr, static_cast<dnnl_dim_t>(tw), tp);
       } else {
         gemmSt = dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(colRows), static_cast<dnnl_dim_t>(tw),
-                            static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, bPtr, static_cast<dnnl_dim_t>(iW), 0.0f,
+                            static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, static_cast<dnnl_dim_t>(lda), bPtr, static_cast<dnnl_dim_t>(iW), 0.0f,
                             colPtr, static_cast<dnnl_dim_t>(tw));
       }
 #else
       gemmSt = dnnl_sgemm(transA, 'N', static_cast<dnnl_dim_t>(colRows), static_cast<dnnl_dim_t>(tw),
-                          static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, bPtr, static_cast<dnnl_dim_t>(iW), 0.0f,
+                          static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, static_cast<dnnl_dim_t>(lda), bPtr, static_cast<dnnl_dim_t>(iW), 0.0f,
                           colPtr, static_cast<dnnl_dim_t>(tw));
 #endif
       if (gemmSt != dnnl_success) throw dnnl::error(gemmSt, "could not execute oneDNN 1D deconv SGEMM");
@@ -2080,6 +2098,10 @@ bool tryRunOneDnnFast1dDeconvF32(const WindowRegion& region, NDArray* x, NDArray
     }
   }
   return true;
+#else
+  (void)transientPackedW;
+  return false;
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 }
 
 // Fast pointwise (kW == 1, sW == 1, dW == 1, pW == 0) 1D FLOAT32 NCW convolution via
@@ -3645,7 +3667,7 @@ static inline void resolveConv1dWeightAxes(int weightLayout, int& axOc, int& axI
 static inline bool oneDnnConvPreferDirectPointwiseF32_(NDArray* w, LongType iC, LongType oC, LongType iW, LongType oW,
                                                        LongType kW, LongType sW, LongType pW, LongType dW,
                                                        bool xDenseNwcView, bool applyInputLeakyRelu) {
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL && \
+#if SD_FAST_CONV1D_HAS_ST_SGEMM && \
     (defined(__aarch64__) || ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))))
   if (applyInputLeakyRelu || xDenseNwcView || kW != 1 || sW != 1 || dW != 1 || pW != 0 || iW != oW) return false;
   if (iC < 16 || iC > 1280 || oC < 16 || oC > 1024 || oW < 48) return false;
@@ -3727,7 +3749,7 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
     return false;  // Hand off to Path 2A zero-B-pack cached-weight direct 4x24 AVX2 / 4x16 NEON.
   }
   const char transB = xDenseNwcView ? 'T' : 'N';
-  const dnnl_dim_t ldb = static_cast<dnnl_dim_t>(xDenseNwcView ? iC : iW);
+  const LongType ldb = xDenseNwcView ? iC : iW;
   const LongType inColStep = xDenseNwcView ? iC : 1;
 
   int axOc = 0, axIc = 1, axKw = 2;
@@ -3744,24 +3766,24 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
   const bool isRowMajorOcIc = (iC == 1 || sIc == 1) && (oC == 1 || sOc == iC);
   const bool isColMajorOcIc = (oC == 1 || sOc == 1) && (iC == 1 || sIc == oC);
   char transA = 'N';
-  dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
+  LongType lda = iC;
   const float* wPtrA = nullptr;
   std::vector<float> transientPackedW;
   if (isRowMajorOcIc) {
     transA = 'N';
-    lda = static_cast<dnnl_dim_t>(iC);
+    lda = iC;
     wPtrA = wRaw;
   } else if (isColMajorOcIc) {
     transA = 'T';
-    lda = static_cast<dnnl_dim_t>(oC);
+    lda = oC;
     wPtrA = wRaw;
   } else if (oneDnnConvIsDenseContiguousOrPermuted(w)) {
     transA = 'N';
-    lda = static_cast<dnnl_dim_t>(iC);
+    lda = iC;
     wPtrA = oneDnnConv1dTapWeightCache().getOrPack(wRaw, w->dataBuffer(), iC, oC, 1, sOc, sIc, sKw);
   } else {
     transA = 'N';
-    lda = static_cast<dnnl_dim_t>(iC);
+    lda = iC;
     OneDnnConv1dTapWeightCache::packTaps(wRaw, iC, oC, 1, sOc, sIc, sKw, transientPackedW);
     wPtrA = transientPackedW.data();
   }
@@ -3776,7 +3798,7 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
   const LongType inBatchStride = iC * iW;
   const LongType outBatchStride = oC * oW;
 
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#if SD_FAST_CONV1D_HAS_ST_SGEMM
   const int maxWide = std::max(1, sd::detail::cpuWideSpinPoolMaxThreads());
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
   const int maxThreads = std::min(maxWide, envMax);
@@ -3876,10 +3898,10 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
       runTileRange(0, oC, 0, oW);
     }
     if (failed.load(std::memory_order_relaxed)) {
-      throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D pointwise conv SGEMM");
+      THROW_EXCEPTION("could not execute fast 1D pointwise conv SGEMM");
     }
   }
-#else
+#elif defined(HAVE_ONEDNN) && HAVE_ONEDNN
   for (LongType b = 0; b < bS; ++b) {
     const float* inBatch = inBase + b * inBatchStride;
     const float* resBatch = resBase != nullptr ? (resBase + b * outBatchStride) : nullptr;
@@ -3888,7 +3910,7 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
     float* outBatch = outBase + b * outBatchStride;
     const dnnl_status_t gemmSt =
         dnnl_sgemm(transA, transB, static_cast<dnnl_dim_t>(oC), static_cast<dnnl_dim_t>(oW),
-                   static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, lda, inBatch, ldb, 0.0f,
+                   static_cast<dnnl_dim_t>(iC), 1.0f, wPtrA, static_cast<dnnl_dim_t>(lda), inBatch, static_cast<dnnl_dim_t>(ldb), 0.0f,
                    outBatch, static_cast<dnnl_dim_t>(oW));
     if (gemmSt != dnnl_success) throw dnnl::error(gemmSt, "could not execute oneDNN 1D pointwise conv SGEMM");
     if (biasPtr != nullptr || resBatch != nullptr || resBatch2 != nullptr || resBatch3 != nullptr ||
@@ -3899,18 +3921,34 @@ bool tryRunOneDnnFast1dConvPointwiseF32Core(NDArray* x, NDArray* w, NDArray* bia
       });
     }
   }
+#else
+  (void)inBase;
+  (void)biasPtr;
+  (void)resBase;
+  (void)resBase2;
+  (void)resBase3;
+  (void)outBase;
+  (void)wPtrA;
+  (void)lda;
+  (void)ldb;
+  (void)inColStep;
+  (void)inBatchStride;
+  (void)outBatchStride;
+  return false;
 #endif
   return true;
 }
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 bool tryRunOneDnnFast1dConvF32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z) {
   if (!region.channelsFirst || region.spatial != 1) return false;
   return tryRunOneDnnFast1dConvPointwiseF32Core(x, w, bias, /*residual=*/nullptr, z, region.kernel[0],
                                                 region.strides[0], region.padsBegin[0], region.dilations[0],
                                                 region.channelsFirst, region.weightLayout);
 }
+#endif
 
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#if SD_FAST_CONV1D_HAS_ST_SGEMM
 // Zero-reorder, zero-JIT spin-pool SGEMM for 1D FP32 NCW stride-1 convolutions
 // (Piper VITS / WaveNet flow + HiFi-GAN vocoder and Kokoro decoder / ISTFTNet vocoder):
 // - Short/medium width (8 <= oW < 512, oC >= 64): zero-pack [oC, iC*kW] im2col + oC-parallel single SGEMM
@@ -4299,7 +4337,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           }
           if (!ranPar) runFusedTileRange(0, oC, 0, oW);
           if (failed.load(std::memory_order_relaxed)) {
-            throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 fused-im2col conv SGEMM");
+            THROW_EXCEPTION("could not execute fast 1D stride-1 fused-im2col conv SGEMM");
           }
         }
         return true;
@@ -4416,7 +4454,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         }
         if (!ranPar) runTileRange(0, oC, 0, oW);
         if (failed.load(std::memory_order_relaxed)) {
-          throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 im2col conv SGEMM");
+          THROW_EXCEPTION("could not execute fast 1D stride-1 im2col conv SGEMM");
         }
       }
       return true;
@@ -4427,14 +4465,14 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
     const bool isTapRowMajor = (iC == 1 || sIc == 1) && (oC == 1 || sOc == iC) && (kW == 1 || sKw == tapStride);
     const bool isTapColMajor = (oC == 1 || sOc == 1) && (iC == 1 || sIc == oC) && (kW == 1 || sKw == tapStride);
     char transA = 'N';
-    dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
+    LongType lda = iC;
     const float* wPtrA = nullptr;
     std::vector<float> transientPackedW;
     if (isTapRowMajor) {
       wPtrA = wRaw;
     } else if (isTapColMajor) {
       transA = 'T';
-      lda = static_cast<dnnl_dim_t>(oC);
+      lda = oC;
       wPtrA = wRaw;
     } else if (oneDnnConvIsDenseContiguousOrPermuted(w)) {
       wPtrA = oneDnnConv1dTapWeightCache().getOrPack(wRaw, w->dataBuffer(), iC, oC, kW, sOc, sIc, sKw);
@@ -4513,7 +4551,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       }
       if (!ranPar) runOcRange(0, oC);
       if (failed.load(std::memory_order_relaxed)) {
-        throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 channel-parallel conv SGEMM");
+        THROW_EXCEPTION("could not execute fast 1D stride-1 channel-parallel conv SGEMM");
       }
     }
     return true;
@@ -5153,7 +5191,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       }
       if (!ranParallel) runIm2ColRange(0, oW);
       if (failed.load(std::memory_order_relaxed)) {
-        throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 small-channel im2col conv SGEMM");
+        THROW_EXCEPTION("could not execute fast 1D stride-1 small-channel im2col conv SGEMM");
       }
     }
     return true;
@@ -5173,7 +5211,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 #endif
 
   char transA = 'N';
-  dnnl_dim_t lda = static_cast<dnnl_dim_t>(iC);
+  LongType lda = iC;
   const float* wPtrA = nullptr;
   std::vector<float> transientPackedW;
 #if defined(__aarch64__)
@@ -5183,11 +5221,11 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 #endif
   if (isTapRowMajor) {
     transA = 'N';
-    lda = static_cast<dnnl_dim_t>(iC);
+    lda = iC;
     wPtrA = wRaw;
   } else if (isTapColMajor) {
     transA = 'T';
-    lda = static_cast<dnnl_dim_t>(oC);
+    lda = oC;
     wPtrA = wRaw;
   } else if (oneDnnConvIsDenseContiguousOrPermuted(w)) {
     wPtrA = oneDnnConv1dTapWeightCache().getOrPack(wRaw, w->dataBuffer(), iC, oC, kW, sOc, sIc, sKw);
@@ -5342,7 +5380,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         }
         if (!ranPar) runOcAllChunks(0, oC);
         if (failed.load(std::memory_order_relaxed)) {
-          throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 LLC-blocked conv SGEMM");
+          THROW_EXCEPTION("could not execute fast 1D stride-1 LLC-blocked conv SGEMM");
         }
         continue;
       }
@@ -5466,7 +5504,7 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         }
         if (!ranPar) runOcChunk(0, oC);
         if (failed.load(std::memory_order_relaxed)) {
-          throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 LLC-blocked conv SGEMM");
+          THROW_EXCEPTION("could not execute fast 1D stride-1 LLC-blocked conv SGEMM");
         }
       }
     }
@@ -5716,12 +5754,13 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       runRange(0, oC, 0, oW);
     }
     if (failed.load(std::memory_order_relaxed)) {
-      throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 tiled conv SGEMM");
+      THROW_EXCEPTION("could not execute fast 1D stride-1 tiled conv SGEMM");
     }
   }
   return true;
 }
 
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
 bool tryRunOneDnnFast1dConvS1F32(const WindowRegion& region, NDArray* x, NDArray* w, NDArray* bias, NDArray* z) {
   if (!region.channelsFirst || region.spatial != 1) return false;
   return tryRunOneDnnFast1dConvS1F32Core(x, w, bias, /*residual=*/nullptr, z, region.kernel[0], region.strides[0],
@@ -5729,6 +5768,11 @@ bool tryRunOneDnnFast1dConvS1F32(const WindowRegion& region, NDArray* x, NDArray
                                          region.weightLayout);
 }
 #endif
+#endif  // SD_FAST_CONV1D_HAS_ST_SGEMM
+}  // namespace
+
+#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+namespace {
 // dnnl::convolution_forward or dnnl::deconvolution_forward, ported from
 // conv2dMKLDNN / depthwiseConv2dMKLDNN / deconv2dMKLDNN's forward halves.
 struct ForwardArtifact {
@@ -6609,6 +6653,7 @@ void appendOneDnnConvolutionOps(std::vector<kernelspec::DelegatedOp>& ops) {
                                        primitive));
   }
 }
+#endif  // defined(HAVE_ONEDNN) && HAVE_ONEDNN
 
 bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual,
                                                NDArray* residual2, NDArray* residual3, NDArray* z,
@@ -6624,7 +6669,7 @@ bool tryRunOneDnnFast1dConvWithPostAdd3ScaleF32(NDArray* x, NDArray* w, NDArray*
       return true;
     }
   }
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
+#if SD_FAST_CONV1D_HAS_ST_SGEMM
   return tryRunOneDnnFast1dConvS1F32Core(x, w, bias, residual, z, kW, sW, pW, dW, channelsFirst, weightLayout,
                                          applyLeakyRelu, leakyReluAlpha, applyInputLeakyRelu, inputLeakyAlpha,
                                          postScaleMode, postScaleVal, residual2, residual3);

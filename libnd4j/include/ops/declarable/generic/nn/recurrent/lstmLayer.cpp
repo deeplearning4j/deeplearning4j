@@ -22,6 +22,7 @@
 // @author Yurii Shyrma (iuriish@yahoo.com)
 //
 
+#include <config.h>
 #include <system/op_boilerplate.h>
 #include <array/NDArrayFactory.h>
 #if NOT_EXCLUDED(OP_lstmLayer)
@@ -35,6 +36,14 @@
 
 namespace sd {
 namespace ops {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    defined(__aarch64__) && !(defined(HAVE_ONEDNN) && HAVE_ONEDNN)
+namespace platforms {
+SD_LIB_HIDDEN bool tryRunCpuDirectF32LstmB1(
+    NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,
+    int directionMode, NDArray* h, NDArray* hL, NDArray* cL, int dataFormat);
+}  // namespace platforms
+#endif
 
 namespace {
 // The arrays lstmLayer_bp makes to expand a scalar gradient to the full shape are read by the time loop's kernels, which
@@ -298,6 +307,30 @@ CUSTOM_OP_IMPL(lstmLayer, 3, 1, false, 1, 5) {
       static_cast<double>(gateAct),    static_cast<double>(gateAlpha),     static_cast<double>(gateBeta),
       static_cast<double>(cellAct),    static_cast<double>(cellAlpha),     static_cast<double>(cellBeta),
       static_cast<double>(outAct),     static_cast<double>(outAlpha),      static_cast<double>(outBeta)};
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    defined(__aarch64__) && !(defined(HAVE_ONEDNN) && HAVE_ONEDNN)
+  // Wave 145: Direct ARM64 NEON FP32 bS=1 LSTM/BiLSTM fast path in non-oneDNN CPU builds
+  // (linux-arm64-compile, linux-arm64, macosx-arm64).
+  if (bS == 1 && h != nullptr && seqLen == nullptr && Wp == nullptr && cellClip == 0.0 &&
+      gateAct == 2 && cellAct == 0 && outAct == 0 &&
+      x->dataType() == DataType::FLOAT32 && Wx->dataType() == DataType::FLOAT32 &&
+      Wr->dataType() == DataType::FLOAT32 && h->dataType() == DataType::FLOAT32) {
+    std::vector<NDArray*> inList = {x, Wx, Wr};
+    if (b != nullptr) inList.push_back(b);
+    if (hI != nullptr) inList.push_back(hI);
+    if (cI != nullptr) inList.push_back(cI);
+    std::vector<NDArray*> outList = {h};
+    if (hL != nullptr) outList.push_back(hL);
+    if (cL != nullptr) outList.push_back(cL);
+    NDArray::preparePrimaryUse(outList, inList);
+    if (sd::ops::platforms::tryRunCpuDirectF32LstmB1(
+            x, Wx, Wr, b, hI, cI, static_cast<int>(directionMode), h, hL, cL, static_cast<int>(dataFormat))) {
+      NDArray::registerPrimaryUse(outList, inList);
+      return Status::OK;
+    }
+  }
+#endif
 
   if (directionMode == 0) {  // forward
 

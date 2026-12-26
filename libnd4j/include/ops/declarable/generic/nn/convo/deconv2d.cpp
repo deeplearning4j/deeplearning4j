@@ -21,6 +21,7 @@
 // @author Yurii Shyrma
 //
 
+#include <config.h>
 #include <system/op_boilerplate.h>
 #include <array/NDArrayFactory.h>
 #include <graph/kernelspec/ConvolutionWeightAxes.h>
@@ -57,6 +58,20 @@
 #endif
 #if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#endif
+
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    defined(__aarch64__) && !(defined(HAVE_ONEDNN) && HAVE_ONEDNN)
+namespace sd {
+namespace ops {
+namespace platforms {
+bool tryRunOneDnnFast1dDeconvWithLeakyOutF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* z,
+                                             NDArray* leakyZ, float leakyAlpha,
+                                             LongType kW, LongType sW, LongType pW, LongType dW,
+                                             LongType iW, LongType oW, int weightLayout);
+}  // namespace platforms
+}  // namespace ops
+}  // namespace sd
 #endif
 
 namespace sd {
@@ -1341,8 +1356,20 @@ CUSTOM_OP_IMPL(deconv2d, 2, 1, false, 0, 9) {
       NDArray::preparePrimaryUse({target.get()}, {input, weights});
     }
     if (computeDt == DataType::FLOAT32) {
-      const float* biasF32 = fuseBias ? static_cast<const float*>(bias->buffer()) : nullptr;
-      deconv1dCpuTiledNchw_<float>(input, weights, target.get(), biasF32, wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+      bool ranFastArm64Deconv = false;
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    defined(__aarch64__) && !(defined(HAVE_ONEDNN) && HAVE_ONEDNN)
+      if (weights->dataType() == DataType::FLOAT32 && dW == 1 && sW > 1 && pW >= 0 &&
+          wFormat >= 0 && wFormat <= 2) {
+        ranFastArm64Deconv = sd::ops::platforms::tryRunOneDnnFast1dDeconvWithLeakyOutF32(
+            input, weights, fuseBias ? bias : nullptr, target.get(),
+            /*leakyZ=*/nullptr, 0.0f, kW, sW, pW, dW, iW, oW, static_cast<int>(wFormat));
+      }
+#endif
+      if (!ranFastArm64Deconv) {
+        const float* biasF32 = fuseBias ? static_cast<const float*>(bias->buffer()) : nullptr;
+        deconv1dCpuTiledNchw_<float>(input, weights, target.get(), biasF32, wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);
+      }
     } else {
       const double* biasF64 = fuseBias ? static_cast<const double*>(bias->buffer()) : nullptr;
       deconv1dCpuTiledNchw_<double>(input, weights, target.get(), biasF64, wFormat, bS, iC, iW, oC, oW, kW, sW, pW, dW);

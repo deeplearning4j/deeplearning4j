@@ -133,7 +133,8 @@ SD_LIB_HIDDEN bool tryRunCpuDirectDepthwiseConv2dF32(
     int paddingMode, int isNCHW, int wFormat);
 #endif
 }  // namespace helpers
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && NOT_EXCLUDED(OP_lstmLayer)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__)) && NOT_EXCLUDED(OP_lstmLayer)
 namespace platforms {
 SD_LIB_HIDDEN bool tryRunCpuDirectF32LstmB1(
     NDArray* x, NDArray* Wx, NDArray* Wr, NDArray* b, NDArray* hI, NDArray* cI,
@@ -145,7 +146,8 @@ namespace helpers {
 void concat(sd::LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray& output, const int axis);
 #endif
 }  // namespace helpers
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__))
 namespace platforms {
 bool tryRunOneDnnFast1dConvWithPostScaleF32(NDArray* x, NDArray* w, NDArray* bias, NDArray* residual, NDArray* z,
                                            LongType kW, LongType sW, LongType pW, LongType dW, bool channelsFirst,
@@ -8423,7 +8425,8 @@ static bool tryExecuteCpuInlineSplitSlot(
   return true;
 }
 
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && NOT_EXCLUDED(OP_lstmLayer)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__)) && NOT_EXCLUDED(OP_lstmLayer)
 // Fast inline CPU FP32 bS=1 lstmLayer dispatch: bypasses Context/ShapeList/calculateOutputShape/
 // KernelSelection/DelegatedOp wrapper overhead (~65-115 us/call on Kokoro's 12 BiLSTMs) and reuses
 // CpuSbsReusePool output buffers across all 1 or 3 outputs (h, optional hL/cL).
@@ -10344,7 +10347,8 @@ static bool tryExecuteCpuInlineElemFastSlot(
   }
 #endif
 
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && NOT_EXCLUDED(OP_conv1d)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__)) && NOT_EXCLUDED(OP_conv1d)
   // Standalone CPU FP32 NCW conv1d fast path (Kokoro ~50+ & Piper ~60+ unfused conv1d slots):
   // bypasses Context/ShapeList/conv1d->conv2d 4D reshape/KernelSelection wrapper (+40-125 us/call)
   // and invokes tryRunOneDnnFast1dConvWithEpilogueF32 directly with CpuSbsReusePool output.
@@ -14546,7 +14550,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                   /*updateOwnershipNow=*/true)) {
             continue;
           }
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && NOT_EXCLUDED(OP_lstmLayer)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__)) && NOT_EXCLUDED(OP_lstmLayer)
           if (allowDirectCpuDecodeOps && !slot.hasDynamicOutputSize() &&
               (slot.wiring.numOutputs == 1 || slot.wiring.numOutputs == 3) &&
               c0 == 'l' && slot.ident.opName == "lstmLayer" &&
@@ -16513,7 +16518,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             allowCpuPlaceholderReplace)) {
       return Status::OK;
     }
-#if defined(HAVE_ONEDNN) && HAVE_ONEDNN && NOT_EXCLUDED(OP_lstmLayer)
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__)) && NOT_EXCLUDED(OP_lstmLayer)
     if (cpuInlineMultiEligible && !slot.hasDynamicOutputSize() &&
         (slot.wiring.numOutputs == 1 || slot.wiring.numOutputs == 3) &&
         slot.flags.ltEpilogueType == 0 &&
@@ -17738,7 +17744,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // Eliminates multi-MB intermediate DRAM write+read passes & pool churn on x86_64 and ARM64 Pi 4B.
   auto tryRunSbsFusedConv1dEpilogue = [&](int sStart, int maxContig, int* outConsumed, const char** outLabel) -> bool {
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU) && \
-    defined(HAVE_ONEDNN) && HAVE_ONEDNN
+    ((defined(HAVE_ONEDNN) && HAVE_ONEDNN) || defined(__aarch64__))
     if (hasControlFlow_ || streamIsCapturing || shapeOnlyMode_ || maxContig < 2 ||
         sStart < seg.def.startSlot || sStart + 1 > seg.def.endSlot ||
         sd::coverage::ledgerEnabled() || graph::OpTimingTracker::getInstance().isEnabled() ||
