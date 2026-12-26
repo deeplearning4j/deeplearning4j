@@ -1739,155 +1739,215 @@ bool tryRunPrefillDirectPlan(
   std::vector<DirectCopyJob> copyJobs;
   copyJobs.reserve(recurrentPairs.size());
 
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  // Bound in-flight Vulkan prefill step batches to a 2-step sliding window.
+  // Without backpressure, a multi-dozen or multi-hundred token prompt queues
+  // every token's full replay command buffer + copy/staging buffers into the
+  // GPU driver simultaneously (e.g., +1.3 GB /dev/mali0 RssFile on Pixel 8a
+  // Mali-G715 for a 72-token prompt, triggering mali-mem-purge and 800ms+
+  // swap-in stalls on decode step 0). Waiting on step (t - 2) before recording
+  // step t keeps 2 steps queued in hardware at all times (zero GPU bubble)
+  // while reaping and recycling staging buffers and one-shot copy command
+  // buffers every token.
+  constexpr size_t kMaxInFlightPrefillSteps = 2;
+  std::array<uint64_t, kMaxInFlightPrefillSteps> inFlightPrefillSeqs = {};
+  size_t inFlightPrefillCount = 0;
+  size_t inFlightPrefillHead = 0;
+  const int prefillVkDeviceId = sd::graph::VulkanDeviceManager::currentDeviceId();
+  sd::graph::VulkanExecutionStream* prefillVkStream =
+      stream != nullptr
+          ? sd::graph::VulkanExecutionStream::fromOpaque(stream, false)
+          : nullptr;
+  if (prefillVkStream == nullptr || prefillVkStream->deviceId() != prefillVkDeviceId) {
+    prefillVkStream = sd::graph::VulkanExecutionStream::currentOrDefault(prefillVkDeviceId);
+  }
+  sd::graph::VulkanExecutionStream* prefillVkCopyStream =
+      sd::graph::VulkanExecutionStream::defaultCopy(prefillVkDeviceId);
+#endif
+
   for (int32_t index = startIndex; index < promptCount; ++index) {
     if (cancellationRequested(session, callbacks)) break;
     const bool isLastToken = (index + 1 == promptCount);
-    // Batch the step's 4 H2D parameter uploads, recorded Vulkan replay, conv D2D
-    // recurrent state copies (GDN states commit in-place when inPlaceGdnCommit is
-    // active), and (on the last prompt token) sampler kernels into a single
-    // vkQueueSubmit with zero intermediate GPU->CPU stalls.
-    ScopedVulkanDeferredStepBatch deferredBatch;
-    inputIds->p(0, static_cast<LongType>(prompt[index]));
-    mask->p(static_cast<LongType>(index), 0.0);
-    positionOffset->p(0, static_cast<LongType>(index));
-    cachePosition->p(0, static_cast<LongType>(index));
-    inputIds->syncToDevice();
-    mask->syncToDevice();
-    positionOffset->syncToDevice();
-    cachePosition->syncToDevice();
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+    if (prefillVkStream != nullptr &&
+        inFlightPrefillCount >= kMaxInFlightPrefillSteps) {
+      const uint64_t oldestSeq = inFlightPrefillSeqs[inFlightPrefillHead];
+      inFlightPrefillHead = (inFlightPrefillHead + 1) % kMaxInFlightPrefillSteps;
+      --inFlightPrefillCount;
+      if (oldestSeq != 0) {
+        (void)prefillVkStream->waitThrough(oldestSeq);
+        // Reap completed staging buffers and one-shot copy command buffers on
+        // the copy stream now (non-blocking atomic timeline check) so this
+        // token's H2D/D2D transfers immediately reuse pooled handles.
+        if (prefillVkCopyStream != nullptr &&
+            prefillVkCopyStream != prefillVkStream) {
+          const uint64_t copySeq = prefillVkCopyStream->lastSequence();
+          if (copySeq != 0) {
+            (void)prefillVkCopyStream->isComplete(copySeq);
+          }
+        }
+      }
+    }
+#endif
+    {
+      // Batch the step's 4 H2D parameter uploads, recorded Vulkan replay, conv D2D
+      // recurrent state copies (GDN states commit in-place when inPlaceGdnCommit is
+      // active), and (on the last prompt token) sampler kernels into a single
+      // vkQueueSubmit with zero intermediate GPU->CPU stalls.
+      ScopedVulkanDeferredStepBatch deferredBatch;
+      inputIds->p(0, static_cast<LongType>(prompt[index]));
+      mask->p(static_cast<LongType>(index), 0.0);
+      positionOffset->p(0, static_cast<LongType>(index));
+      cachePosition->p(0, static_cast<LongType>(index));
+      inputIds->syncToDevice();
+      mask->syncToDevice();
+      positionOffset->syncToDevice();
+      cachePosition->syncToDevice();
 
-    deliverOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)] = isLastToken;
-    sd::Status planStatus = plan->executeSteadyState(
-        extInputs.data(), numInputs,
-        planOutputs.data(), numOutputs,
-        stream, &deliverOutputs);
-    if (planStatus == sd::Status::BAD_ARGUMENTS) {
-      planStatus = plan->execute(
+      deliverOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)] = isLastToken;
+      sd::Status planStatus = plan->executeSteadyState(
           extInputs.data(), numInputs,
           planOutputs.data(), numOutputs,
-          stream);
-    }
-    if (planStatus != sd::Status::OK) {
-      if (error != nullptr) {
-        *error = "direct prefill plan step failed at position " + std::to_string(index) +
-                 " with status " + std::to_string(static_cast<int>(planStatus));
+          stream, &deliverOutputs);
+      if (planStatus == sd::Status::BAD_ARGUMENTS) {
+        planStatus = plan->execute(
+            extInputs.data(), numInputs,
+            planOutputs.data(), numOutputs,
+            stream);
       }
-      *statusOut = SDX_STATUS_EXECUTION_FAILED;
-      return true;
-    }
-
-    if (!recurrentPairs.empty()) {
-      copyJobs.clear();
-      size_t totalBytes = 0;
-      for (const auto& pair : recurrentPairs) {
-        NDArray* source = planOutputs[static_cast<size_t>(pair.outputIndex)];
-        NDArray* destination = extInputs[static_cast<size_t>(pair.inputIndex)];
-        if (!validateRecurrentArray(source, *pair.state, error) ||
-            !validateRecurrentArray(destination, *pair.state, error)) {
-          *statusOut = SDX_STATUS_EXECUTION_FAILED;
-          return true;
+      if (planStatus != sd::Status::OK) {
+        if (error != nullptr) {
+          *error = "direct prefill plan step failed at position " + std::to_string(index) +
+                   " with status " + std::to_string(static_cast<int>(planStatus));
         }
-        const uint64_t elements = static_cast<uint64_t>(source->lengthOf());
-        if (pair.elementSize != 0 &&
-            elements > std::numeric_limits<size_t>::max() / pair.elementSize) {
-          if (error != nullptr) {
-            *error = "recurrent state byte size overflow: " + pair.state->output;
-          }
-          *statusOut = SDX_STATUS_EXECUTION_FAILED;
-          return true;
-        }
-        const size_t bytes = static_cast<size_t>(elements) * pair.elementSize;
-        if (bytes == 0) continue;
-#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
-        if (tryCopyRecurrentDeviceToDevice(source, destination, pair.elementSize, bytes)) {
-          continue;
-        }
-#endif
-        source->forceSyncToHost();
-        destination->forceSyncToHost();
-        auto* srcData = source->dataBuffer();
-        auto* dstData = destination->dataBuffer();
-        if (srcData == nullptr || dstData == nullptr) {
-          if (error != nullptr) {
-            *error = "recurrent state has no DataBuffer: " + pair.state->output;
-          }
-          *statusOut = SDX_STATUS_EXECUTION_FAILED;
-          return true;
-        }
-        if (destination->buffer() == nullptr) {
-          dstData->allocatePrimary();
-        }
-        void* srcBuf = source->buffer();
-        void* dstBuf = destination->buffer();
-        if (srcBuf == nullptr || dstBuf == nullptr ||
-            srcData->getLenInBytes() < bytes || dstData->getLenInBytes() < bytes) {
-          if (error != nullptr) {
-            *error = "recurrent state buffer invalid during direct prefill: " + pair.state->output;
-          }
-          *statusOut = SDX_STATUS_EXECUTION_FAILED;
-          return true;
-        }
-        copyJobs.push_back(DirectCopyJob{srcBuf, dstBuf, bytes, destination});
-        totalBytes += bytes;
-      }
-      if (!copyJobs.empty()) {
-        bool copiedInParallel = false;
-        if (copyJobs.size() > 1 && totalBytes >= 65536) {
-          struct DirectFeedbackCtx {
-            const DirectCopyJob* jobs;
-            size_t count;
-            std::atomic<size_t> nextIndex;
-          } fctx{copyJobs.data(), copyJobs.size(), {0}};
-          auto worker = +[](int /*tid*/, void* raw) {
-            auto* c = static_cast<DirectFeedbackCtx*>(raw);
-            for (;;) {
-              const size_t idx = c->nextIndex.fetch_add(1, std::memory_order_relaxed);
-              if (idx >= c->count) break;
-              const auto& job = c->jobs[idx];
-              std::memcpy(job.dst, job.src, job.bytes);
-            }
-          };
-          const int numTasks = static_cast<int>(std::min<size_t>(copyJobs.size(), 5));
-          copiedInParallel = sd::detail::tryRunCpuDecodeSpinTasks(numTasks, worker, &fctx);
-        }
-        if (!copiedInParallel) {
-          for (const auto& job : copyJobs) {
-            std::memcpy(job.dst, job.src, job.bytes);
-          }
-        }
-        for (const auto& job : copyJobs) {
-          job.destination->tickWriteHost();
-          job.destination->syncToDevice();
-        }
-      }
-    }
-
-    session->cachePosition = index + 1;
-    session->committedTokens.push_back(static_cast<LongType>(prompt[index]));
-    {
-      sd::graph::DspDiagnostics::LivePhaseUpdate upd;
-      upd.phase = "prefill";
-      upd.detail = "Evaluating prompt tokens on accelerator";
-      upd.promptTokens = promptCount;
-      upd.prefillDone = index + 1;
-      upd.force = isLastToken;
-      sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
-    }
-
-    if (isLastToken && firstTokenOut != nullptr) {
-      NDArray* logits = planOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)];
-      if (logits == nullptr) {
-        logits = sd::dsp::runtime::detail::contextOutputArray(
-            session->decodeContext, session->decodeLogitsOutputIndex);
-      }
-      if (!sampleFromLogits(
-              logits, 0, session->history, policy, session->metadata,
-              session->totalGenerated, session->samplerCompilationPolicy,
-              firstTokenOut, error)) {
         *statusOut = SDX_STATUS_EXECUTION_FAILED;
         return true;
       }
+
+      if (!recurrentPairs.empty()) {
+        copyJobs.clear();
+        size_t totalBytes = 0;
+        for (const auto& pair : recurrentPairs) {
+          NDArray* source = planOutputs[static_cast<size_t>(pair.outputIndex)];
+          NDArray* destination = extInputs[static_cast<size_t>(pair.inputIndex)];
+          if (!validateRecurrentArray(source, *pair.state, error) ||
+              !validateRecurrentArray(destination, *pair.state, error)) {
+            *statusOut = SDX_STATUS_EXECUTION_FAILED;
+            return true;
+          }
+          const uint64_t elements = static_cast<uint64_t>(source->lengthOf());
+          if (pair.elementSize != 0 &&
+              elements > std::numeric_limits<size_t>::max() / pair.elementSize) {
+            if (error != nullptr) {
+              *error = "recurrent state byte size overflow: " + pair.state->output;
+            }
+            *statusOut = SDX_STATUS_EXECUTION_FAILED;
+            return true;
+          }
+          const size_t bytes = static_cast<size_t>(elements) * pair.elementSize;
+          if (bytes == 0) continue;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+          if (tryCopyRecurrentDeviceToDevice(source, destination, pair.elementSize, bytes)) {
+            continue;
+          }
+#endif
+          source->forceSyncToHost();
+          destination->forceSyncToHost();
+          auto* srcData = source->dataBuffer();
+          auto* dstData = destination->dataBuffer();
+          if (srcData == nullptr || dstData == nullptr) {
+            if (error != nullptr) {
+              *error = "recurrent state has no DataBuffer: " + pair.state->output;
+            }
+            *statusOut = SDX_STATUS_EXECUTION_FAILED;
+            return true;
+          }
+          if (destination->buffer() == nullptr) {
+            dstData->allocatePrimary();
+          }
+          void* srcBuf = source->buffer();
+          void* dstBuf = destination->buffer();
+          if (srcBuf == nullptr || dstBuf == nullptr ||
+              srcData->getLenInBytes() < bytes || dstData->getLenInBytes() < bytes) {
+            if (error != nullptr) {
+              *error = "recurrent state buffer invalid during direct prefill: " + pair.state->output;
+            }
+            *statusOut = SDX_STATUS_EXECUTION_FAILED;
+            return true;
+          }
+          copyJobs.push_back(DirectCopyJob{srcBuf, dstBuf, bytes, destination});
+          totalBytes += bytes;
+        }
+        if (!copyJobs.empty()) {
+          bool copiedInParallel = false;
+          if (copyJobs.size() > 1 && totalBytes >= 65536) {
+            struct DirectFeedbackCtx {
+              const DirectCopyJob* jobs;
+              size_t count;
+              std::atomic<size_t> nextIndex;
+            } fctx{copyJobs.data(), copyJobs.size(), {0}};
+            auto worker = +[](int /*tid*/, void* raw) {
+              auto* c = static_cast<DirectFeedbackCtx*>(raw);
+              for (;;) {
+                const size_t idx = c->nextIndex.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= c->count) break;
+                const auto& job = c->jobs[idx];
+                std::memcpy(job.dst, job.src, job.bytes);
+              }
+            };
+            const int numTasks = static_cast<int>(std::min<size_t>(copyJobs.size(), 5));
+            copiedInParallel = sd::detail::tryRunCpuDecodeSpinTasks(numTasks, worker, &fctx);
+          }
+          if (!copiedInParallel) {
+            for (const auto& job : copyJobs) {
+              std::memcpy(job.dst, job.src, job.bytes);
+            }
+          }
+          for (const auto& job : copyJobs) {
+            job.destination->tickWriteHost();
+            job.destination->syncToDevice();
+          }
+        }
+      }
+
+      session->cachePosition = index + 1;
+      session->committedTokens.push_back(static_cast<LongType>(prompt[index]));
+      {
+        sd::graph::DspDiagnostics::LivePhaseUpdate upd;
+        upd.phase = "prefill";
+        upd.detail = "Evaluating prompt tokens on accelerator";
+        upd.promptTokens = promptCount;
+        upd.prefillDone = index + 1;
+        upd.force = isLastToken;
+        sd::graph::DspDiagnostics::getInstance().publishLivePhase(upd);
+      }
+
+      if (isLastToken && firstTokenOut != nullptr) {
+        NDArray* logits = planOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)];
+        if (logits == nullptr) {
+          logits = sd::dsp::runtime::detail::contextOutputArray(
+              session->decodeContext, session->decodeLogitsOutputIndex);
+        }
+        if (!sampleFromLogits(
+                logits, 0, session->history, policy, session->metadata,
+                session->totalGenerated, session->samplerCompilationPolicy,
+                firstTokenOut, error)) {
+          *statusOut = SDX_STATUS_EXECUTION_FAILED;
+          return true;
+        }
+      }
     }
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+    if (prefillVkStream != nullptr && !isLastToken) {
+      const uint64_t seq = prefillVkStream->lastSequence();
+      if (seq != 0) {
+        const size_t tail =
+            (inFlightPrefillHead + inFlightPrefillCount) % kMaxInFlightPrefillSteps;
+        inFlightPrefillSeqs[tail] = seq;
+        ++inFlightPrefillCount;
+      }
+    }
+#endif
   }
 
   captureExecutionReport(session, session->decodeContext);
