@@ -53,6 +53,18 @@ SD_DEVICE SD_INLINE void storeCausalConvOut(X* __restrict__ out, float* __restri
     }
 }
 
+template <typename X, typename AccT>
+SD_DEVICE SD_INLINE void storeCausalConvOutStreaming(X* __restrict__ out, float* __restrict__ outF32,
+                                                     LongType idx, AccT sum) {
+    if (outF32 != nullptr) {
+        __stcs(outF32 + idx, static_cast<float>(static_cast<X>(sum)));
+    } else if constexpr (std::is_same<X, float>::value) {
+        __stcs(out + idx, static_cast<float>(sum));
+    } else {
+        out[idx] = static_cast<X>(sum);
+    }
+}
+
 // One thread per (batch, time, channel) element. Activations/state/output use X;
 // weights may use a lower-precision storage type W. When outF32 != nullptr, output
 // is written as float(X(sum)) (bit-exact fused upcast for HALF/BFLOAT16 -> FLOAT32).
@@ -538,7 +550,11 @@ SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Kernel(
                 one, reproducible::add<AccT>(one, reproducible::fastExp<AccT>(-sum)));
             sum = reproducible::multiply<AccT>(sum, sigmoid);
         }
-        storeCausalConvOut<X, AccT>(out, outF32, oOff, sum);
+        if constexpr (TILE_T >= 32) {
+            storeCausalConvOutStreaming<X, AccT>(out, outF32, oOff, sum);
+        } else {
+            storeCausalConvOut<X, AccT>(out, outF32, oOff, sum);
+        }
         xOff = nextXOff;
         oOff += oS1;
         h3 = h2;

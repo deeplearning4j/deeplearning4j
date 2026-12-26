@@ -6597,11 +6597,14 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   // For PADDED_DIM > 256 with distinct K/V (e.g. Gemma-4 global attention headDim=512), staging Q
   // in SMEM and reusing a single sKV buffer for K -> sPartialS -> async-overlapped V eliminates
   // the 64-register qReg[16][4] array (zero local spills).
-  // For PADDED_DIM <= 256 with distinct K/V (e.g. Gemma-4/Qwen3.6 headDim=256, BKV=64, 8 warps),
-  // Q fits cleanly in registers (qReg[8][4] = 32 regs) with separate 32 KB sK + 32 KB sV (64 KB
-  // total) while overlaying sPartialS inside sK, enabling full K[next]/V[curr] cp.async overlap.
-  constexpr bool kStageQInSmem = (PADDED_DIM > 256) && !SameKV;
-  constexpr bool kPipelineSeparateKv = (PADDED_DIM <= 256) && !SameKV;
+  // For PADDED_DIM <= 256 with distinct K/V (e.g. Gemma-4/Qwen3.6 headDim=256, BKV=64, 8 warps)
+  // AND for PADDED_DIM == 512 with 8 warps at 1 CTA/SM (255 regs/thread -> qReg[16][4]=64 +
+  // oAcc[32][4]=128 <= 255 regs), keep Q in registers with separate sK + sV (64 KB total for
+  // D=512 BKV=32 vs 96 KB with sQ) while overlaying sPartialS (16 KB) inside sK (32 KB),
+  // eliminating per-tile sQ reloads, cutting 6->4 barriers, and overlapping K[next]/V[curr] cp.async.
+  constexpr bool kRegQDim512 = (PADDED_DIM == 512) && !SameKV && (BKV == 32) && (WARPS == 8) && (MinBlocksPerSm == 1);
+  constexpr bool kStageQInSmem = (PADDED_DIM > 256) && !SameKV && !kRegQDim512;
+  constexpr bool kPipelineSeparateKv = !SameKV && ((PADDED_DIM <= 256) || kRegQDim512);
   static_assert((!kStageQInSmem && !kPipelineSeparateKv) ||
       (sizeof(float) * WARPS * 32 * PARTIAL_STRIDE <= static_cast<size_t>(BKV * PADDED_DIM) * sizeof(uint16_t)),
       "fusedGQAPrefillMmaDim512Kernel: sPartialS must fit inside reused sK buffer");
@@ -9170,15 +9173,15 @@ void fusedGQADecodeImplLauncher(
              outputGateParams, status);
        } else if (seqQ >= 256 &&
                   ((seqQ + 63) / 64) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
-                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
-         // 8-warp 96 KB opt-in SMEM prefill (BQ=64, BKV=32, 1 CTA/SM = 8 warps/SM):
-         // sQ (64x512 = 64 KB) + reused sKV (32x512 = 32 KB, hosting K -> 16 KB sPartialS -> V).
-         // Halves K+V traffic, sQ reloads, and the 6-barrier-per-tile overhead on Gemma-4 global prefill.
+                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 65536) {
+         // 8-warp register-Q 64 KB opt-in SMEM prefill (BQ=64, BKV=32, 1 CTA/SM = 8 warps/SM):
+         // Q stays in qReg[16][4]; separate 32 KB sK (with 16 KB sPartialS overlaid) + 32 KB sV = 64 KB
+         // (down from 96 KB), enabling full K[next]/V[curr] cp.async overlap and cutting barriers 6 -> 4.
          const LongType qTiles512_8w = (seqQ + 63) / 64;
          const dim3 mmaGrid512_8w(static_cast<unsigned int>(qTiles512_8w * headsPerKvHead),
                                   static_cast<unsigned int>(numKvHeads),
                                   static_cast<unsigned int>(batch));
-         const size_t mmaSmem512_8w = static_cast<size_t>((64 + 32) * 512) * sizeof(uint16_t);
+         const size_t mmaSmem512_8w = static_cast<size_t>(2 * 32 * 512) * sizeof(uint16_t);
          launchFusedGQAPrefillMmaDim512<T, KV, B, useBf16Mma, false, 32, 1, 8>(
              mmaGrid512_8w, mmaSmem512_8w, stream,
              query, key, value,
