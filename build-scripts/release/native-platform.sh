@@ -153,11 +153,14 @@ case "${DL4J_FAMILY}" in
         *) printf 'Unsupported Linux CUDA platform: %s\n' "${platform}" >&2; exit 2 ;;
       esac
     else
-      platform=windows-x86_64
-      if [ -n "${DL4J_PLATFORM}" ] && [ "${DL4J_PLATFORM}" != "${platform}" ]; then
-        printf 'Windows CUDA requires DL4J_PLATFORM=windows-x86_64, got %s\n' "${DL4J_PLATFORM}" >&2
-        exit 2
-      fi
+      platform=${DL4J_PLATFORM:-windows-x86_64}
+      case "${platform}" in
+        windows-x86_64|windows-arm64) ;;
+        *)
+          printf 'Unsupported Windows CUDA platform: %s\n' "${platform}" >&2
+          exit 2
+          ;;
+      esac
     fi
     # Explicit targets override the profile; without either, build the
     # release targets (ADR 0124).
@@ -184,7 +187,7 @@ case "${DL4J_FAMILY}" in
     else
       variant=("-Dlibnd4j.classifier=${platform}-cuda-${DL4J_CUDA_VERSION}")
     fi
-    win=(); [ "${DL4J_FAMILY}" = linux-cuda ] || win=(-Dlibnd4j.platform=windows-x86_64 -Dlibnd4j.oom.killer=OFF)
+    win=(); [ "${DL4J_FAMILY}" = linux-cuda ] || win=("-Dlibnd4j.platform=${platform}" -Dlibnd4j.oom.killer=OFF)
     command=(mvn ${split_flags[@]+"${split_flags[@]}"} ${repo[@]+"${repo[@]}"} "${cuda_profiles[@]}" "${sdx_profile[@]}" -Dlibnd4j.generate.flatc=ON -Dlibnd4j.sdx.standalone=ON -Dlibnd4j.oom.memory.threshold=95 -Dlibnd4j.oom.velocity.threshold=40 --no-transfer-progress -Dlibnd4j.cuda.compile.skip=false -Dlibnd4j.chip=cuda "-Dlibnd4j.compute=${DL4J_COMPUTE}" "-Dlibnd4j.compute.profile=${compute_profile}" "${cuda_compiler_parallelism[@]}" -Dlibnd4j.cpu.compile.skip=true "-Dlibnd4j.buildthreads=${DL4J_BUILD_THREADS}" -Dhttp.keepAlive=false -Dmaven.wagon.http.pool=false -Dmaven.wagon.http.retryHandler.count=3 "-Djavacpp.platform=${platform}" "${cuda_host[@]}" ${win[@]+"${win[@]}"} -DskipTests "${variant[@]}" "${sdx_maven_flags[@]}" -pl "${modules}" ${also_make[@]+"${also_make[@]}"} "${DL4J_MAVEN_GOAL}")
     ;;
   windows-cpu)
