@@ -2314,48 +2314,51 @@ SD_KERNEL __launch_bounds__(256, 6) static void modelOptQuantizeXToNvfp4TiledKer
     alphaBetaOut[1] = 0.0f;
   }
 
-  // Coalesced 2-threads-per-kBlock layout (8 consecutive threads = 4 kBlocks = 64 elements = 128B):
-  // eliminates stride-2 LDG.128 sector waste and STACK:32 register spills from 4-uint4 preloading.
+  // 1-thread-per-kBlock layout with streaming __ldcs reads and __stcs stores:
+  // avoids duplicate scale encode/decode and warp-amax shuffles (verified faster on GB10).
   const float invBlockDenom = (xGlobalScale > 0.0f) ? __frcp_rn(6.0f * xGlobalScale) : 0.0f;
   const int tid = static_cast<int>(threadIdx.x);
-  const int lane8 = tid & 7;       // 0..7 (4 kBlocks x 2 halves)
-  const int kInTile = lane8 >> 1;  // 0..3
-  const int rowInPass = tid >> 3;  // 0..31 (4 passes x 32 rows = 128 rows)
+  const int laneInQuad = tid & 3;
+  const int rowInPass = tid >> 2;  // 0..63
   const uint32_t numRowTiles = static_cast<uint32_t>(paddedRows >> 7);
   const uint32_t kTiles32 = static_cast<uint32_t>(paddedKBlocks >> 2);
   const LongType kTiles = paddedKBlocks >> 2;
-  const LongType rowVecStride = kBlocks << 1;  // uint4s (8 elems) and uint32s (8 fp4s) per row
   const bool multiTile = (gridDim.x < kTiles32) || (gridDim.y < numRowTiles);
   const auto* xVec = reinterpret_cast<const uint4*>(x);
-  auto* fp4Word = reinterpret_cast<uint32_t*>(xFp4Out);
+  auto* fp4Vec = reinterpret_cast<uint2*>(xFp4Out);
 
-  auto quantizeHalf = [&](LongType vecIdx, int r, uint4 raw) {
-    const uint32_t halfMax = moNvfp4Vec8FiniteAbsMax<X>(raw);
-    const uint32_t peerMax = __shfl_xor_sync(0xFFFFFFFFu, halfMax, 1);
-    const uint32_t bMaxBits = (halfMax > peerMax) ? halfMax : peerMax;
+  auto quantizePair = [&](LongType blockLinear, int r, uint4 raw0, uint4 raw1) {
+    const uint32_t bMaxBits = moNvfp4BlockFiniteAbsMax16<X>(raw0, raw1);
 
     uint8_t sCode = 0u;
-    uint32_t word = 0u;
-    if (bMaxBits != 0u) {
+    if (bMaxBits == 0u) {
+      __stcs(fp4Vec + blockLinear, make_uint2(0u, 0u));
+    } else {
       const float bMax = moNvfp4AbsBits16ToFloat<X>(bMaxBits);
       const float bsIdeal = bMax * invBlockDenom;
       sCode = modelOptEncodeE4m3Pos(bsIdeal);
       const float denom = modelOptDecodeE4m3Pos(sCode) * xGlobalScale;
+
+      uint32_t loWord = 0u;
+      uint32_t hiWord = 0u;
       if (denom > 0.0f) {
         const float invDenom = __frcp_rn(denom);
-        word = moNvfp4EncodePair16<X>(raw.x, invDenom) |
-               (moNvfp4EncodePair16<X>(raw.y, invDenom) << 8) |
-               (moNvfp4EncodePair16<X>(raw.z, invDenom) << 16) |
-               (moNvfp4EncodePair16<X>(raw.w, invDenom) << 24);
+        loWord = moNvfp4EncodePair16<X>(raw0.x, invDenom) |
+                 (moNvfp4EncodePair16<X>(raw0.y, invDenom) << 8) |
+                 (moNvfp4EncodePair16<X>(raw0.z, invDenom) << 16) |
+                 (moNvfp4EncodePair16<X>(raw0.w, invDenom) << 24);
+        hiWord = moNvfp4EncodePair16<X>(raw1.x, invDenom) |
+                 (moNvfp4EncodePair16<X>(raw1.y, invDenom) << 8) |
+                 (moNvfp4EncodePair16<X>(raw1.z, invDenom) << 16) |
+                 (moNvfp4EncodePair16<X>(raw1.w, invDenom) << 24);
       }
+      __stcs(fp4Vec + blockLinear, make_uint2(loWord, hiWord));
     }
-    __stcs(fp4Word + vecIdx, word);
-
     const uint32_t s0 = static_cast<uint32_t>(sCode);
-    const uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
-    const uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 4);
-    const uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 6);
-    if (lane8 == 0) {
+    const uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 1);
+    const uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
+    const uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 3);
+    if (laneInQuad == 0) {
       const int swiz = ((r & 31) << 2) | (r >> 5);
       sScale[swiz] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
     }
@@ -2366,61 +2369,57 @@ SD_KERNEL __launch_bounds__(256, 6) static void modelOptQuantizeXToNvfp4TiledKer
     for (uint32_t kTile = static_cast<uint32_t>(blockIdx.x); kTile < kTiles32;
          kTile += static_cast<uint32_t>(gridDim.x)) {
       const LongType rowBase = static_cast<LongType>(rowTile) << 7;
-      const LongType kBase = static_cast<LongType>(kTile) << 2;
-      const LongType b = kBase + static_cast<LongType>(kInTile);
-      const LongType kVecCol = (static_cast<LongType>(kTile) << 3) + static_cast<LongType>(lane8);
-      const bool fullTile = (rowBase + 128 <= rows) && (kBase + 4 <= kBlocks);
+      const LongType b = (static_cast<LongType>(kTile) << 2) + static_cast<LongType>(laneInQuad);
+      const bool validB = (b < kBlocks);
 
-      if (fullTile) {
-        const LongType passStride = rowVecStride << 5;  // 32 rows
-        LongType curIdx = (rowBase + rowInPass) * rowVecStride + kVecCol;
-        #pragma unroll 1
-        for (int step = 0; step < 4; ++step) {
-          const int r = (step << 5) + rowInPass;
-          const uint4 rawCur = __ldcs(xVec + curIdx);
-          quantizeHalf(curIdx, r, rawCur);
-          curIdx += passStride;
-        }
+      if (rowBase + 128 <= rows && validB) {
+        const LongType blk0 = (rowBase + rowInPass) * kBlocks + b;
+        const LongType blk1 = blk0 + (kBlocks << 6);
+        const uint4 raw0_0 = __ldcs(xVec + (blk0 << 1));
+        const uint4 raw1_0 = __ldcs(xVec + (blk0 << 1) + 1);
+        quantizePair(blk0, rowInPass, raw0_0, raw1_0);
+        const uint4 raw0_1 = __ldcs(xVec + (blk1 << 1));
+        const uint4 raw1_1 = __ldcs(xVec + (blk1 << 1) + 1);
+        quantizePair(blk1, rowInPass + 64, raw0_1, raw1_1);
       } else {
-        const bool validB = (b < kBlocks);
-        #pragma unroll 1
-        for (int step = 0; step < 4; ++step) {
-          const int r = (step << 5) + rowInPass;
+        #pragma unroll
+        for (int step = 0; step < 2; ++step) {
+          const int r = (step << 6) + rowInPass;
           const LongType m = rowBase + r;
-          const bool valid = (m < rows) && validB;
-          uint4 raw = make_uint4(0u, 0u, 0u, 0u);
-          LongType vecIdx = 0;
-          uint32_t halfMax = 0u;
-          if (valid) {
-            vecIdx = m * rowVecStride + kVecCol;
-            raw = __ldcs(xVec + vecIdx);
-            halfMax = moNvfp4Vec8FiniteAbsMax<X>(raw);
-          }
-          const uint32_t peerMax = __shfl_xor_sync(0xFFFFFFFFu, halfMax, 1);
-          const uint32_t bMaxBits = (halfMax > peerMax) ? halfMax : peerMax;
           uint8_t sCode = 0u;
-          if (valid) {
-            uint32_t word = 0u;
-            if (bMaxBits != 0u) {
+          if (m < rows && validB) {
+            const LongType blockLinear = m * kBlocks + b;
+            const uint4 raw0 = __ldcs(xVec + (blockLinear << 1));
+            const uint4 raw1 = __ldcs(xVec + (blockLinear << 1) + 1);
+            const uint32_t bMaxBits = moNvfp4BlockFiniteAbsMax16<X>(raw0, raw1);
+            if (bMaxBits == 0u) {
+              __stcs(fp4Vec + blockLinear, make_uint2(0u, 0u));
+            } else {
               const float bMax = moNvfp4AbsBits16ToFloat<X>(bMaxBits);
               const float bsIdeal = bMax * invBlockDenom;
               sCode = modelOptEncodeE4m3Pos(bsIdeal);
               const float denom = modelOptDecodeE4m3Pos(sCode) * xGlobalScale;
+              uint32_t loWord = 0u;
+              uint32_t hiWord = 0u;
               if (denom > 0.0f) {
                 const float invDenom = __frcp_rn(denom);
-                word = moNvfp4EncodePair16<X>(raw.x, invDenom) |
-                       (moNvfp4EncodePair16<X>(raw.y, invDenom) << 8) |
-                       (moNvfp4EncodePair16<X>(raw.z, invDenom) << 16) |
-                       (moNvfp4EncodePair16<X>(raw.w, invDenom) << 24);
+                loWord = moNvfp4EncodePair16<X>(raw0.x, invDenom) |
+                         (moNvfp4EncodePair16<X>(raw0.y, invDenom) << 8) |
+                         (moNvfp4EncodePair16<X>(raw0.z, invDenom) << 16) |
+                         (moNvfp4EncodePair16<X>(raw0.w, invDenom) << 24);
+                hiWord = moNvfp4EncodePair16<X>(raw1.x, invDenom) |
+                         (moNvfp4EncodePair16<X>(raw1.y, invDenom) << 8) |
+                         (moNvfp4EncodePair16<X>(raw1.z, invDenom) << 16) |
+                         (moNvfp4EncodePair16<X>(raw1.w, invDenom) << 24);
               }
+              __stcs(fp4Vec + blockLinear, make_uint2(loWord, hiWord));
             }
-            fp4Word[vecIdx] = word;
           }
           const uint32_t s0 = static_cast<uint32_t>(sCode);
-          const uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
-          const uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 4);
-          const uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 6);
-          if (lane8 == 0) {
+          const uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 1);
+          const uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
+          const uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 3);
+          if (laneInQuad == 0) {
             const int swiz = ((r & 31) << 2) | (r >> 5);
             sScale[swiz] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
           }

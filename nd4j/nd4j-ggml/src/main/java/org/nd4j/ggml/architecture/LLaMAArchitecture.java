@@ -239,7 +239,12 @@ public class LLaMAArchitecture implements ModelArchitecture {
                         -1, -1, -1, -1);
                 gdnStatePlaceholders.put(layer, gdnStateIn);
                 // CausalConv1d state: [batch, convDim, kernelSize-1]
-                SDVariable convStateIn = sd.placeHolder("past_conv_state." + layer, dtype, -1, -1, -1);
+                // Retain in FP32 accumulation precision matching gdn_qkv_ (matMulAccumOutput)
+                // so multi-row speculative windows and chained single-token decode observe
+                // bit-identical conv history with zero FP16/BF16 state round-trip truncation.
+                SDVariable convStateIn = sd.placeHolder(
+                        "past_conv_state." + layer, GGMLDTypePolicy.accumulationType(dtype),
+                        -1, -1, -1);
                 convStatePlaceholders.put(layer, convStateIn);
             }
         }

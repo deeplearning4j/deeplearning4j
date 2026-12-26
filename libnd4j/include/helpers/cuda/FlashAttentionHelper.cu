@@ -5963,10 +5963,6 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
-  const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + q0 * qStride1 + qHead * qStride2) : nullptr;
-  const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + q1 * qStride1 + qHead * qStride2) : nullptr;
-  T* O0 = validQ0 ? (output + batchIdx * oStride0 + q0 * oStride1 + qHead * oStride2) : nullptr;
-  T* O1 = validQ1 ? (output + batchIdx * oStride0 + q1 * oStride1 + qHead * oStride2) : nullptr;
   const B* biasRow0 = (validQ0 && attnBias != nullptr)
       ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + q0 * biasStride2)
       : nullptr;
@@ -6027,6 +6023,8 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     cpAsyncWaitGroup<0>();
     __syncthreads();
   } else {
+    const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + q0 * qStride1 + qHead * qStride2) : nullptr;
+    const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + q1 * qStride1 + qHead * qStride2) : nullptr;
 #pragma unroll
     for (int kt = 0; kt < D_TILES; ++kt) {
       const int cLo = kt * 16 + tid * 2;
@@ -6369,8 +6367,35 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   }
 
   // Step 6: Finalize output scale and store to O directly from registers.
+  T* O0 = validQ0 ? (output + batchIdx * oStride0 + q0 * oStride1 + qHead * oStride2) : nullptr;
+  T* O1 = validQ1 ? (output + batchIdx * oStride0 + q1 * oStride1 + qHead * oStride2) : nullptr;
   const float outScale0 = validQ0 ? kernelspec::onlineSoftmaxOutputScale(softmax, rowSum0, normalizeBeforePv) : 0.0f;
   const float outScale1 = validQ1 ? kernelspec::onlineSoftmaxOutputScale(softmax, rowSum1, normalizeBeforePv) : 0.0f;
+  constexpr bool kDirectHalfOut =
+      (std::is_same<T, bfloat16>::value && UseBf16) || (std::is_same<T, float16>::value && !UseBf16);
+  const bool fastVec2Out =
+      kDirectHalfOut && (outputGate.gateDtype == 0) && (oStride3 == 1) && ((vDim & 1) == 0) &&
+      (!validQ0 || ((reinterpret_cast<uintptr_t>(O0) & 3u) == 0u)) &&
+      (!validQ1 || ((reinterpret_cast<uintptr_t>(O1) & 3u) == 0u));
+  if constexpr (kDirectHalfOut) {
+    if (fastVec2Out) {
+#pragma unroll
+      for (int nt = 0; nt < O_NTILES; ++nt) {
+        const int col0 = nt * 8 + tid * 2;
+        if (col0 + 1 < vDim) {
+          if (validQ0) {
+            *reinterpret_cast<uint32_t*>(O0 + col0) =
+                mmaPackPair<UseBf16>(oAcc[nt][0] * outScale0, oAcc[nt][1] * outScale0);
+          }
+          if (validQ1) {
+            *reinterpret_cast<uint32_t*>(O1 + col0) =
+                mmaPackPair<UseBf16>(oAcc[nt][2] * outScale1, oAcc[nt][3] * outScale1);
+          }
+        }
+      }
+      return;
+    }
+  }
   const LongType gateRow0 = (outputGate.gateDtype != 0 && validQ0)
       ? (batchIdx * outputGate.stride0 + q0 * outputGate.stride1 + qHead * outputGate.stride2) : 0;
   const LongType gateRow1 = (outputGate.gateDtype != 0 && validQ1)
