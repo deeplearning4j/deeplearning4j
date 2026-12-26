@@ -22,7 +22,8 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
-import org.nd4j.linalg.api.buffer.DataType
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatMulInteger as NativeMatMulInteger
+import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
 import org.nd4j.samediff.frameworkimport.hooks.annotations.PreHookRule
@@ -31,23 +32,8 @@ import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of ONNX MatMulInteger operation.
- *
- * ONNX MatMulInteger spec: https://github.com/onnx/onnx/blob/main/docs/Operators.md#MatMulInteger
- *
- * Matrix multiplication with integer inputs. The inputs are dequantized, multiplied,
- * and the result is returned as int32.
- *
- * Y = (A - a_zero_point) * (B - b_zero_point)
- *
- * Inputs:
- * - A: First matrix (M x K), int8 or uint8
- * - B: Second matrix (K x N), int8 or uint8
- * - a_zero_point: Zero point for A (optional)
- * - b_zero_point: Zero point for B (optional)
- *
- * Output:
- * - Y: Result matrix (M x N), int32
+ * Implementation of ONNX MatMulInteger operation backed by the native {@code matmul_integer} op.
+ * Keeps weights as 1-byte INT8/UINT8 in memory (no 4x FP32 expansion) and accumulates exact INT32.
  *
  * @author Adam Gibson
  */
@@ -71,20 +57,16 @@ class MatMulInteger : PreImportHook {
         val aZeroPoint = QLinearHelpers.optInput(sd, inputs, 2)
         val bZeroPoint = QLinearHelpers.optInput(sd, inputs, 3)
 
-        var aFloat = a.castTo(DataType.FLOAT)
-        if (aZeroPoint != null) {
-            val azp = sd.reshape("${opName}_azp_row", aZeroPoint.castTo(DataType.FLOAT), -1, 1)
-            aFloat = sd.math.sub("${opName}_a_shifted", aFloat, azp)
+        val opInputs = when {
+            bZeroPoint != null -> {
+                val azp = aZeroPoint ?: sd.constant("${opName}_azp0", Nd4j.scalar(a.dataType(), 0))
+                arrayOf(a, b, azp, bZeroPoint)
+            }
+            aZeroPoint != null -> arrayOf(a, b, aZeroPoint)
+            else -> arrayOf(a, b)
         }
 
-        var bFloat = b.castTo(DataType.FLOAT)
-        if (bZeroPoint != null) {
-            val bzp = bZeroPoint.castTo(DataType.FLOAT)
-            bFloat = sd.math.sub("${opName}_b_shifted", bFloat, bzp)
-        }
-
-        val result = sd.mmul("${opName}_mmul", aFloat, bFloat)
-        val output = sd.math.round("${opName}_round", result).castTo(DataType.INT32).rename(outputNames[0])
+        val output = NativeMatMulInteger(sd, opInputs).outputVariable().rename(outputNames[0])
         return mapOf(outputNames[0] to listOf(output))
     }
 }

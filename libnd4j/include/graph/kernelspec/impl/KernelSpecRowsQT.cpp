@@ -796,6 +796,48 @@ bool registerQTRows(std::string* err) {
   }
 #endif
 
+#if NOT_EXCLUDED(OP_dynamic_quantize_linear)
+  // CUSTOM_OP_IMPL(dynamic_quantize_linear, 1, 3, false, 0, 0): body-less FUSED_LLM row (ONNX DynamicQuantizeLinear,
+  // 3 heterogeneous outputs [UINT8 tensor, scalar FLOAT scale, scalar UINT8 zero_point]).
+  require(KernelSpecBuilder("dynamic_quantize_linear")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_COMMON_TYPES)
+              .inputs(1)
+              .sampleInputShapes({{2, 8}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_matmul_integer)
+  // CUSTOM_OP_IMPL(matmul_integer, 2, 1, false, 0, 0): body-less FUSED_LLM row (ONNX MatMulInteger u8/s8 -> s32
+  // with optional zero-points and optional fused dequantize/bias epilogue).
+  require(KernelSpecBuilder("matmul_integer")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_COMMON_TYPES)
+              .inputs(2)
+              .sampleInputShapes({{2, 4}, {4, 3}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_conv_integer)
+  // CUSTOM_OP_IMPL(conv_integer, 2, 1, false, 0, 5): body-less FUSED_LLM row (ONNX ConvInteger 1D/2D u8/s8 -> s32
+  // with optional zero-points and optional fused dequantize/bias epilogue).
+  require(KernelSpecBuilder("conv_integer")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_COMMON_TYPES)
+              .inputs(2)
+              .iArgDefault("kW", 0, 3)
+              .iArgDefault("sW", 1, 1)
+              .iArgDefault("pLeft", 2, 1)
+              .iArgDefault("pRight", 3, 1)
+              .iArgDefault("dW", 4, 1)
+              .iArgDefault("group", 5, 1)
+              .sampleInputShapes({{1, 2, 4}, {2, 2, 3}})
+              .registerSpec(&rowErr));
+#endif
+
   return ok;
 }
 

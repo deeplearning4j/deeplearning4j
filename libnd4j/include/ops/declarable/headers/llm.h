@@ -2209,6 +2209,33 @@ DECLARE_CUSTOM_OP(rwkv_wkv7, 7, 2, false, 0, 0);
 DECLARE_CUSTOM_OP(gated_linear_attn, 3, 1, false, -2, 0);
 #endif
 
+/**
+ * dynamic_quantize_linear — ONNX DynamicQuantizeLinear (1 input -> 3 outputs:
+ * y [UINT8], y_scale [scalar FP], y_zero_point [scalar UINT8]).
+ */
+#if NOT_EXCLUDED(OP_dynamic_quantize_linear)
+DECLARE_CUSTOM_OP(dynamic_quantize_linear, 1, 3, false, 0, 0);
+#endif
+
+/**
+ * matmul_integer — ONNX MatMulInteger with optional fused FP32 dequantize + bias epilogue.
+ * Inputs: 0 A [UINT8/INT8], 1 B [INT8/UINT8], optional 2 a_zp, 3 b_zp,
+ *         optional fused epilogue 4 a_scale, 5 b_scale, 6 bias.
+ */
+#if NOT_EXCLUDED(OP_matmul_integer)
+DECLARE_CUSTOM_OP(matmul_integer, 2, 1, false, 0, 0);
+#endif
+
+/**
+ * conv_integer — ONNX ConvInteger (1D NCW / 2D NCHW, ONNX OIHW/OIW weights)
+ * with optional fused FP32 dequantize + bias epilogue.
+ * Inputs: 0 X [UINT8/INT8], 1 W [INT8/UINT8], optional 2 x_zp, 3 w_zp,
+ *         optional fused epilogue 4 x_scale, 5 w_scale, 6 bias.
+ */
+#if NOT_EXCLUDED(OP_conv_integer)
+DECLARE_CUSTOM_OP(conv_integer, 2, 1, false, 0, 5);
+#endif
+
 }  // namespace ops
 }  // namespace sd
 

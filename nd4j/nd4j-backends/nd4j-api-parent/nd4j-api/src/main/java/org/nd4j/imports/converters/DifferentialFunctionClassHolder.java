@@ -899,6 +899,9 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.SiluAndMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GeluAndMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Fp8Quantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.Fp8Dequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DynamicQuantizeLinear;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatMulInteger;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ConvInteger;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopKRenorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopPRenorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TypicalPFilter;
@@ -1920,6 +1923,9 @@ public class DifferentialFunctionClassHolder {
                 GeluAndMul.class,
                 Fp8Quantize.class,
                 Fp8Dequantize.class,
+                DynamicQuantizeLinear.class,
+                MatMulInteger.class,
+                ConvInteger.class,
                 TopKRenorm.class,
                 TopPRenorm.class,
                 TypicalPFilter.class,

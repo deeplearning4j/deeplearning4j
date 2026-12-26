@@ -22,12 +22,7 @@ package org.nd4j.samediff.frameworkimport.onnx.definitions.implementations
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
-import org.nd4j.enums.PadMode
-import org.nd4j.enums.WeightsFormat
-import org.nd4j.linalg.api.buffer.DataType
-import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv1DConfig
-import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig
-import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ConvInteger as NativeConvInteger
 import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
@@ -37,12 +32,9 @@ import org.nd4j.shade.protobuf.GeneratedMessageV3
 import org.nd4j.shade.protobuf.ProtocolMessageEnum
 
 /**
- * Implementation of ONNX ConvInteger operation (1D and 2D).
- *
- * ONNX ConvInteger spec: https://github.com/onnx/onnx/blob/main/docs/Operators.md#ConvInteger
- *
- * Performs integer convolution with zero-point handling:
- * Y = (X - x_zero_point) conv (W - w_zero_point)
+ * Implementation of ONNX ConvInteger operation (1D and 2D) backed by the native {@code conv_integer} op.
+ * Keeps weights as 1-byte INT8/UINT8 in ONNX OIW/OIHW layout (no 4x FP32 expansion, no permute,
+ * native group support, native asymmetric/SAME padding with x_zero_point fill).
  *
  * @author Adam Gibson
  */
@@ -66,7 +58,12 @@ class ConvInteger : PreImportHook {
         val wZeroPoint = if (op.inputsToOp.size > 3 && op.inputsToOp[3].isNotEmpty()) sd.getVariable(op.inputsToOp[3]) else null
 
         val autoPad = attributes.getOrDefault("auto_pad", "NOTSET") as? String ?: "NOTSET"
-        val group = (attributes.getOrDefault("group", 1L) as Number).toInt()
+        val autoPadMode = when (autoPad) {
+            "SAME_UPPER" -> 1L
+            "SAME_LOWER" -> 2L
+            else -> 0L
+        }
+        val group = (attributes.getOrDefault("group", 1L) as Number).toLong()
         val kernelShape = getIntList(attributes, "kernel_shape", listOf())
         val wShape = w.shape
         val spatialDims = when {
@@ -75,105 +72,58 @@ class ConvInteger : PreImportHook {
             else -> 2
         }
 
-        // Subtract zero points in FLOAT (exact for 8-bit integer products up to 2^24)
-        var xFloat = x.castTo(DataType.FLOAT)
-        if (xZeroPoint != null) {
-            xFloat = sd.math.sub("${opName}_x_shift", xFloat, xZeroPoint.castTo(DataType.FLOAT))
-        }
-
-        var wFloat = w.castTo(DataType.FLOAT)
-        if (wZeroPoint != null) {
-            var wzp = wZeroPoint.castTo(DataType.FLOAT)
-            val wzpShape = wZeroPoint.shape
-            if (wzpShape != null && wzpShape.size == 1 && wzpShape[0] > 1) {
-                wzp = if (spatialDims == 1) sd.reshape("${opName}_wzp", wzp, -1, 1, 1)
-                else sd.reshape("${opName}_wzp", wzp, -1, 1, 1, 1)
+        val opInputs = when {
+            wZeroPoint != null -> {
+                val xzp = xZeroPoint ?: sd.constant("${opName}_xzp0", Nd4j.scalar(x.dataType(), 0))
+                arrayOf(x, w, xzp, wZeroPoint)
             }
-            wFloat = sd.math.sub("${opName}_w_shift", wFloat, wzp)
+            xZeroPoint != null -> arrayOf(x, w, xZeroPoint)
+            else -> arrayOf(x, w)
         }
 
-        val isSame = autoPad == "SAME_UPPER" || autoPad == "SAME_LOWER"
-        val paddingMode = if (isSame) PaddingMode.SAME else PaddingMode.VALID
-
-        val convResult: SDVariable = if (spatialDims == 1) {
+        val iArgs: LongArray = if (spatialDims == 1) {
             val strides = getIntList(attributes, "strides", listOf(1))
             val dilations = getIntList(attributes, "dilations", listOf(1))
             val pads = getIntList(attributes, "pads", listOf(0, 0))
-            val pLeft = pads.getOrElse(0) { 0 }
-            val pRight = pads.getOrElse(1) { pLeft }
-            val kW = if (kernelShape.isNotEmpty()) kernelShape[0] else wShape?.get(2)?.toInt() ?: 1
-
-            var xIn = xFloat
-            val explicitAsym = !isSame && (pLeft != pRight)
-            if (explicitAsym) {
-                val padSpec = sd.constant(Nd4j.createFromArray(
-                    0L, 0L, 0L, 0L, pLeft.toLong(), pRight.toLong()
-                ).reshape(3, 2))
-                xIn = sd.nn.pad("${opName}_pad", xIn, padSpec, PadMode.CONSTANT, 0.0)
-            }
-            // ONNX [C_out, C_in/group, kW] -> SameDiff Conv1D [kW, C_in/group, C_out]
-            val wPerm = sd.permute("${opName}_wperm", wFloat, 2, 1, 0)
-            val config = Conv1DConfig.builder()
-                .k(kW.toLong())
-                .s(strides.getOrElse(0) { 1 }.toLong())
-                .p(if (isSame || explicitAsym) 0L else pLeft.toLong())
-                .d(dilations.getOrElse(0) { 1 }.toLong())
-                .paddingMode(paddingMode)
-                .dataFormat("NCW")
-                .build()
-            if (group == 1) {
-                sd.cnn.conv1d("${opName}_conv1d", xIn, wPerm, config)
-            } else {
-                val xGroups = sd.split(xIn, group, 1)
-                val wGroups = sd.split(wPerm, group, 2)
-                val outs = (0 until group).map { g -> sd.cnn.conv1d("${opName}_conv1d_g$g", xGroups[g], wGroups[g], config) }
-                sd.concat("${opName}_gcat", 1, *outs.toTypedArray())
-            }
+            val pLeft = pads.getOrElse(0) { 0 }.toLong()
+            val pRight = pads.getOrElse(1) { pLeft.toInt() }.toLong()
+            val kW = (if (kernelShape.isNotEmpty()) kernelShape[0] else wShape?.get(2)?.toInt() ?: 1).toLong()
+            longArrayOf(
+                kW,
+                strides.getOrElse(0) { 1 }.toLong(),
+                pLeft,
+                pRight,
+                dilations.getOrElse(0) { 1 }.toLong(),
+                group,
+                autoPadMode
+            )
         } else {
             val strides = getIntList(attributes, "strides", listOf(1, 1))
             val dilations = getIntList(attributes, "dilations", listOf(1, 1))
             val pads = getIntList(attributes, "pads", listOf(0, 0, 0, 0))
-            val pTop = pads.getOrElse(0) { 0 }
-            val pLeft = pads.getOrElse(1) { 0 }
-            val pBottom = pads.getOrElse(2) { pTop }
-            val pRight = pads.getOrElse(3) { pLeft }
-            val kH = if (kernelShape.isNotEmpty()) kernelShape[0] else wShape?.get(2)?.toInt() ?: 1
-            val kW = if (kernelShape.size > 1) kernelShape[1] else wShape?.get(3)?.toInt() ?: 1
-
-            var xIn = xFloat
-            val explicitAsym = !isSame && (pTop != pBottom || pLeft != pRight)
-            if (explicitAsym) {
-                val padSpec = sd.constant(Nd4j.createFromArray(
-                    0L, 0L, 0L, 0L, pTop.toLong(), pBottom.toLong(), pLeft.toLong(), pRight.toLong()
-                ).reshape(4, 2))
-                xIn = sd.nn.pad("${opName}_pad", xIn, padSpec, PadMode.CONSTANT, 0.0)
-            }
-            // ONNX [C_out, C_in/group, kH, kW] -> SameDiff YXIO [kH, kW, C_in/group, C_out]
-            val wPerm = sd.permute("${opName}_wperm", wFloat, 2, 3, 1, 0)
-            val config = Conv2DConfig.builder()
-                .kH(kH.toLong())
-                .kW(kW.toLong())
-                .sH(strides.getOrElse(0) { 1 }.toLong())
-                .sW(strides.getOrElse(1) { 1 }.toLong())
-                .pH(if (isSame || explicitAsym) 0L else pTop.toLong())
-                .pW(if (isSame || explicitAsym) 0L else pLeft.toLong())
-                .dH(dilations.getOrElse(0) { 1 }.toLong())
-                .dW(dilations.getOrElse(1) { 1 }.toLong())
-                .paddingMode(paddingMode)
-                .dataFormat("NCHW")
-                .weightsFormat(WeightsFormat.YXIO)
-                .build()
-            if (group == 1) {
-                sd.cnn.conv2d("${opName}_conv", xIn, wPerm, config)
-            } else {
-                val xGroups = sd.split(xIn, group, 1)
-                val wGroups = sd.split(wPerm, group, 3)
-                val outs = (0 until group).map { g -> sd.cnn.conv2d("${opName}_conv_g$g", xGroups[g], wGroups[g], config) }
-                sd.concat("${opName}_gcat", 1, *outs.toTypedArray())
-            }
+            val pTop = pads.getOrElse(0) { 0 }.toLong()
+            val pLeft = pads.getOrElse(1) { 0 }.toLong()
+            val pBottom = pads.getOrElse(2) { pTop.toInt() }.toLong()
+            val pRight = pads.getOrElse(3) { pLeft.toInt() }.toLong()
+            val kH = (if (kernelShape.isNotEmpty()) kernelShape[0] else wShape?.get(2)?.toInt() ?: 1).toLong()
+            val kW = (if (kernelShape.size > 1) kernelShape[1] else wShape?.get(3)?.toInt() ?: 1).toLong()
+            longArrayOf(
+                kH,
+                kW,
+                strides.getOrElse(0) { 1 }.toLong(),
+                strides.getOrElse(1) { 1 }.toLong(),
+                pTop,
+                pLeft,
+                pBottom,
+                pRight,
+                dilations.getOrElse(0) { 1 }.toLong(),
+                dilations.getOrElse(1) { 1 }.toLong(),
+                group,
+                autoPadMode
+            )
         }
 
-        val output = sd.math.round("${opName}_round", convResult).castTo(DataType.INT32).rename(outputNames[0])
+        val output = NativeConvInteger(sd, opInputs, *iArgs).outputVariable().rename(outputNames[0])
         return mapOf(outputNames[0] to listOf(output))
     }
 

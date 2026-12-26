@@ -4289,6 +4289,30 @@
     "allPublicClasses": true
   },
   {
+    "name": "org.nd4j.linalg.api.ops.impl.transforms.custom.DynamicQuantizeLinear",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
+    "name": "org.nd4j.linalg.api.ops.impl.transforms.custom.MatMulInteger",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
+    "name": "org.nd4j.linalg.api.ops.impl.transforms.custom.ConvInteger",
+    "allDeclaredFields": true,
+    "allDeclaredMethods": true,
+    "allDeclaredConstructors": true,
+    "allDeclaredClasses": true,
+    "allPublicClasses": true
+  },
+  {
     "name": "org.nd4j.linalg.api.ops.impl.transforms.custom.FusedBiasDropoutResidual",
     "allDeclaredFields": true,
     "allDeclaredMethods": true,

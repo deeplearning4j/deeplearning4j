@@ -33,10 +33,16 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.autodiff.samediff.serde.FlatBuffersMapper;
 import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.dtype.Cast;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.AddOp;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.MulOp;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.api.ops.impl.shape.StridedSlice;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ConvInteger;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DynamicQuantizeLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MatMulInteger;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNormLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
@@ -76,6 +82,7 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
     public List<Optimizer> getOptimizers() {
         return Arrays.<Optimizer>asList(
                 new RemoveRedundantCasts(),
+                new FuseIntegerOpDequantize(),
                 new FuseMixedPrecisionGatedMLP(),
                 new FuseSkipRmsNormIntoMixedLinearAndSwiglu(),
                 new QuantizeConstantsToFP16(),
@@ -85,14 +92,18 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
 
     /**
      * Precision-preserving subset of {@link QuantizationOptimizations} containing only
-     * {@link RemoveRedundantCasts}, safe for {@code GraphOptimizer.defaultCorrectnessOptimizations()}
-     * and FP32-preserved inference caches without casting weights to FP16/BF16/INT8.
+     * {@link RemoveRedundantCasts} and {@link FuseIntegerOpDequantize}, safe for
+     * {@code GraphOptimizer.defaultCorrectnessOptimizations()} and FP32-preserved inference
+     * caches without casting weights to FP16/BF16/INT8.
      */
     public static BaseOptimizerSet precisionPreservingOptimizations() {
         return new BaseOptimizerSet() {
             @Override
             public List<Optimizer> getOptimizers() {
-                return Collections.<Optimizer>singletonList(new RemoveRedundantCasts());
+                return Arrays.<Optimizer>asList(
+                        new RemoveRedundantCasts(),
+                        new FuseIntegerOpDequantize()
+                );
             }
         };
     }
@@ -2056,6 +2067,611 @@ public class QuantizationOptimizations extends BaseOptimizerSet {
                     graphOutputs.add(oldHiddenOutName);
                 }
             }
+        }
+    }
+
+    /**
+     * Fuses ONNX dynamically-quantized epilogues directly into {@link MatMulInteger} and
+     * {@link ConvInteger}:
+     * <pre>
+     *   intOut = MatMulInteger/ConvInteger(A, B[, a_zp, b_zp])
+     *   f32Out = Cast(intOut, FLOAT)
+     *   scaled = Mul(f32Out, Mul(a_scale, b_scale))   // or single scale tensor
+     *   [biased = Add(scaled, bias)]                  // optional 1D/scalar constant bias
+     * </pre>
+     * into a single fused {@code MatMulInteger} / {@code ConvInteger} op (6 or 7 inputs) writing
+     * {@code FLOAT} directly — eliminating the intermediate INT32 buffer and 3–4 elementwise passes
+     * with identical arithmetic.
+     */
+    public static class FuseIntegerOpDequantize implements Optimizer {
+
+        private static final Set<Class<? extends DifferentialFunction>> APPLICABLE_OPS = new HashSet<>();
+        static {
+            APPLICABLE_OPS.add(MatMulInteger.class);
+            APPLICABLE_OPS.add(ConvInteger.class);
+        }
+
+        @Override
+        public Set<Class<? extends DifferentialFunction>> getApplicableOpTypes() {
+            return APPLICABLE_OPS;
+        }
+
+        @Override
+        public boolean checkAndApply(SameDiff sd, OptimizationHelper helper, SameDiffOp op,
+                                     ArrayHolder constantArrays, ArrayHolder variablesArrays) {
+            DifferentialFunction df = op.getOp();
+            boolean isMatMul = df instanceof MatMulInteger;
+            boolean isConv = df instanceof ConvInteger;
+            if (!isMatMul && !isConv) return false;
+
+            List<String> origInputs = op.getInputsToOp();
+            List<String> origOutputs = op.getOutputsOfOp();
+            if (origInputs == null || origInputs.size() < 2 || origInputs.size() >= 6
+                    || origOutputs == null || origOutputs.size() != 1) {
+                return false;
+            }
+
+            List<String> graphOutputs = sd.outputs();
+            String intOutName = origOutputs.get(0);
+            if (graphOutputs != null && graphOutputs.contains(intOutName)) return false;
+
+            // Step 1: intOut -> [optional INT32 Add(intOut, dynamically-quantized bias)] -> Cast(FLOAT)
+            SameDiffOp preAddOp = null;
+            String preAddOutName = null;
+            String preBiasFp32Name = null;
+            String preBiasScaleVar = null;
+            List<SameDiffOp> preBiasOpsToClean = new ArrayList<>();
+            List<String> preBiasVarsToClean = new ArrayList<>();
+
+            // Resolve expected output channels N / Cout from weight input (slot 1)
+            long expectedOutChannels = resolveExpectedOutChannels(sd, origInputs.get(1), isConv);
+
+            SameDiffOp firstConsumer = singleConsumerOp(sd, helper, intOutName);
+            SameDiffOp castOp;
+            if (firstConsumer != null && firstConsumer.getOp() instanceof AddOp
+                    && firstConsumer.getInputsToOp() != null && firstConsumer.getInputsToOp().size() == 2
+                    && firstConsumer.getOutputsOfOp() != null && firstConsumer.getOutputsOfOp().size() == 1) {
+                // ONNX Runtime dynamic-quantized ConvInteger pattern:
+                //   ConvInteger -> Add(conv_i32, Reshape*(Cast(INT32, Floor/Round(Div(bias_fp32, bias_scale)))))
+                //               -> Cast(FLOAT) -> Mul(cast_out, bias_scale)
+                String addOut = firstConsumer.getOutputsOfOp().get(0);
+                if (graphOutputs != null && graphOutputs.contains(addOut)) return false;
+                String otherIn = intOutName.equals(firstConsumer.getInputsToOp().get(0))
+                        ? firstConsumer.getInputsToOp().get(1)
+                        : (intOutName.equals(firstConsumer.getInputsToOp().get(1)) ? firstConsumer.getInputsToOp().get(0) : null);
+                if (otherIn == null || otherIn.equals(intOutName)) return false;
+
+                // Trace otherIn back through Reshape/ExpandDims* -> Cast(INT32) -> Floor/Round -> Div(biasFp32, divScale)
+                String curBiasVar = otherIn;
+                for (int d = 0; d < 4 && curBiasVar != null; d++) {
+                    Variable bm = getVar(sd, helper, curBiasVar);
+                    SameDiffOp bp = (bm != null && bm.getOutputOfOp() != null) ? getOp(sd, helper, bm.getOutputOfOp()) : null;
+                    if (bp != null && isRankOnlyShapeOp(bp.getOp())
+                            && bp.getInputsToOp() != null && !bp.getInputsToOp().isEmpty()) {
+                        preBiasOpsToClean.add(bp);
+                        preBiasVarsToClean.add(curBiasVar);
+                        curBiasVar = bp.getInputsToOp().get(0);
+                    } else {
+                        break;
+                    }
+                }
+                Variable biasCastMeta = getVar(sd, helper, curBiasVar);
+                SameDiffOp biasCastOp = (biasCastMeta != null && biasCastMeta.getOutputOfOp() != null)
+                        ? getOp(sd, helper, biasCastMeta.getOutputOfOp()) : null;
+                if (biasCastOp == null || !(biasCastOp.getOp() instanceof Cast)
+                        || biasCastOp.getInputsToOp() == null || biasCastOp.getInputsToOp().size() != 1) {
+                    return false;
+                }
+                preBiasOpsToClean.add(biasCastOp);
+                preBiasVarsToClean.add(curBiasVar);
+
+                String beforeCastVar = biasCastOp.getInputsToOp().get(0);
+                Variable roundMeta = getVar(sd, helper, beforeCastVar);
+                SameDiffOp roundOp = (roundMeta != null && roundMeta.getOutputOfOp() != null)
+                        ? getOp(sd, helper, roundMeta.getOutputOfOp()) : null;
+                String divOutVar = beforeCastVar;
+                if (roundOp != null && roundOp.getOp() != null && roundOp.getOp().opName() != null
+                        && roundOp.getInputsToOp() != null && roundOp.getInputsToOp().size() == 1) {
+                    String rn = roundOp.getOp().opName().toLowerCase();
+                    if ("floor".equals(rn) || "round".equals(rn) || "rint".equals(rn)) {
+                        preBiasOpsToClean.add(roundOp);
+                        preBiasVarsToClean.add(beforeCastVar);
+                        divOutVar = roundOp.getInputsToOp().get(0);
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+
+                Variable divMeta = getVar(sd, helper, divOutVar);
+                SameDiffOp divOp = (divMeta != null && divMeta.getOutputOfOp() != null)
+                        ? getOp(sd, helper, divMeta.getOutputOfOp()) : null;
+                if (divOp == null || divOp.getOp() == null || divOp.getOp().opName() == null
+                        || divOp.getInputsToOp() == null || divOp.getInputsToOp().size() != 2) {
+                    return false;
+                }
+                String dn = divOp.getOp().opName().toLowerCase();
+                if (!"divide".equals(dn) && !"realdiv".equals(dn) && !"div".equals(dn)) {
+                    return false;
+                }
+                preBiasOpsToClean.add(divOp);
+                preBiasVarsToClean.add(divOutVar);
+
+                String rawBiasFp32 = divOp.getInputsToOp().get(0);
+                String divScale = divOp.getInputsToOp().get(1);
+                String unwrappedBiasFp32 = unwrapConstantShapeOp(sd, helper, rawBiasFp32);
+                if (!isValidBiasTensor(sd, unwrappedBiasFp32, expectedOutChannels)) {
+                    return false;
+                }
+                // Record any shape ops between unwrappedBiasFp32 and rawBiasFp32
+                collectShapeOpsBetween(sd, helper, rawBiasFp32, unwrappedBiasFp32, preBiasOpsToClean, preBiasVarsToClean);
+
+                preAddOp = firstConsumer;
+                preAddOutName = addOut;
+                preBiasFp32Name = unwrappedBiasFp32;
+                preBiasScaleVar = divScale;
+                castOp = singleConsumerOp(sd, helper, preAddOutName);
+            } else {
+                castOp = firstConsumer;
+            }
+
+            if (castOp == null || !(castOp.getOp() instanceof Cast)) {
+                return false;
+            }
+            List<String> castOutputs = castOp.getOutputsOfOp();
+            if (castOutputs == null || castOutputs.size() != 1) return false;
+            String castOutName = castOutputs.get(0);
+            if (graphOutputs != null && graphOutputs.contains(castOutName)) return false;
+
+            Cast castFn = (Cast) castOp.getOp();
+            DataType castTarget = null;
+            try {
+                List<DataType> calcDtypes = castFn.calculateOutputDataTypes(Collections.singletonList(DataType.INT32));
+                if (calcDtypes != null && !calcDtypes.isEmpty() && calcDtypes.get(0) != null) {
+                    castTarget = calcDtypes.get(0);
+                }
+            } catch (Exception ignored) { }
+            if (castTarget == null) {
+                long[] castIArgs = castFn.iArgs();
+                if (castIArgs != null && castIArgs.length > 0) {
+                    castTarget = FlatBuffersMapper.getDataTypeFromByte((byte) castIArgs[0]);
+                }
+            }
+            if (castTarget == null) {
+                SDVariable castOutSd = sd.getVariable(castOutName);
+                if (castOutSd != null) castTarget = castOutSd.dataType();
+            }
+            if (castTarget != DataType.FLOAT) {
+                return false;
+            }
+
+            // Step 2: Cast(FLOAT) -> Mul(castOut, scaleExpr) [optionally followed by a second Mul(..., scale2)]
+            SameDiffOp mulOp = singleConsumerOp(sd, helper, castOutName);
+            if (mulOp == null || !(mulOp.getOp() instanceof MulOp)) {
+                return false;
+            }
+            List<String> mulInputs = mulOp.getInputsToOp();
+            List<String> mulOutputs = mulOp.getOutputsOfOp();
+            if (mulInputs == null || mulInputs.size() != 2 || mulOutputs == null || mulOutputs.size() != 1) {
+                return false;
+            }
+            String scaleVarName = castOutName.equals(mulInputs.get(0)) ? mulInputs.get(1)
+                    : (castOutName.equals(mulInputs.get(1)) ? mulInputs.get(0) : null);
+            if (scaleVarName == null || scaleVarName.equals(castOutName)) return false;
+            String mulOutName = mulOutputs.get(0);
+
+            // Step 3: decompose scale into (aScaleVar, bScaleVar)
+            // Supports:
+            //  (a) Mul(castOut, Mul(s0, s1))
+            //  (b) Mul(castOut, Reshape/ExpandDims*(Mul(s0, s1)))
+            //  (c) Mul(Mul(castOut, s0), s1)  [two sequential Muls]
+            //  (d) Mul(castOut, singleScale)
+            String aScaleName = null;
+            String bScaleName = null;
+            SameDiffOp scaleMulOp = null;
+            String scaleMulOutToClean = null;
+            List<SameDiffOp> scaleShapeOps = new ArrayList<>();
+            List<String> scaleShapeVars = new ArrayList<>();
+            SameDiffOp secondMulOp = null;
+            String effectiveMulOutName = mulOutName;
+
+            // Unwrap 0..4 Reshape / ExpandDims / Squeeze ops on scaleVarName
+            String unwrappedScaleName = scaleVarName;
+            Variable scaleMeta = getVar(sd, helper, unwrappedScaleName);
+            SameDiffOp scaleProd = (scaleMeta != null && scaleMeta.getOutputOfOp() != null)
+                    ? getOp(sd, helper, scaleMeta.getOutputOfOp()) : null;
+            for (int d = 0; d < 4 && scaleProd != null && isRankOnlyShapeOp(scaleProd.getOp())
+                    && scaleProd.getInputsToOp() != null && !scaleProd.getInputsToOp().isEmpty(); d++) {
+                scaleShapeOps.add(scaleProd);
+                scaleShapeVars.add(unwrappedScaleName);
+                unwrappedScaleName = scaleProd.getInputsToOp().get(0);
+                scaleMeta = getVar(sd, helper, unwrappedScaleName);
+                scaleProd = (scaleMeta != null && scaleMeta.getOutputOfOp() != null)
+                        ? getOp(sd, helper, scaleMeta.getOutputOfOp()) : null;
+            }
+
+            if (scaleProd != null && scaleProd.getOp() instanceof MulOp
+                    && scaleProd.getInputsToOp() != null && scaleProd.getInputsToOp().size() == 2) {
+                String s0 = unwrapConstantShapeOp(sd, helper, scaleProd.getInputsToOp().get(0));
+                String s1 = unwrapConstantShapeOp(sd, helper, scaleProd.getInputsToOp().get(1));
+                if (isValidScaleFactor(sd, helper, s0, expectedOutChannels)
+                        && isValidScaleFactor(sd, helper, s1, expectedOutChannels)) {
+                    if (isPerChannelScale(sd, s0) && !isPerChannelScale(sd, s1)) {
+                        aScaleName = s1;
+                        bScaleName = s0;
+                    } else if (isDynamicScalarScale(sd, helper, s1) && !isDynamicScalarScale(sd, helper, s0)) {
+                        aScaleName = s1;
+                        bScaleName = s0;
+                    } else {
+                        aScaleName = s0;
+                        bScaleName = s1;
+                    }
+                    scaleMulOp = scaleProd;
+                    scaleMulOutToClean = unwrappedScaleName;
+                }
+            }
+
+            // Check pattern (c): Mul(Mul(castOut, s0), s1)
+            if (aScaleName == null && (graphOutputs == null || !graphOutputs.contains(mulOutName))) {
+                String s0 = unwrapConstantShapeOp(sd, helper, scaleVarName);
+                if (isValidScaleFactor(sd, helper, s0, expectedOutChannels)) {
+                    SameDiffOp candMul2 = singleConsumerOp(sd, helper, mulOutName);
+                    if (candMul2 != null && candMul2.getOp() instanceof MulOp
+                            && candMul2.getInputsToOp() != null && candMul2.getInputsToOp().size() == 2
+                            && candMul2.getOutputsOfOp() != null && candMul2.getOutputsOfOp().size() == 1) {
+                        String other2 = mulOutName.equals(candMul2.getInputsToOp().get(0))
+                                ? candMul2.getInputsToOp().get(1)
+                                : (mulOutName.equals(candMul2.getInputsToOp().get(1)) ? candMul2.getInputsToOp().get(0) : null);
+                        if (other2 != null && !other2.equals(mulOutName)) {
+                            String s1 = unwrapConstantShapeOp(sd, helper, other2);
+                            if (isValidScaleFactor(sd, helper, s1, expectedOutChannels)) {
+                                if (isPerChannelScale(sd, s0) && !isPerChannelScale(sd, s1)) {
+                                    aScaleName = s1;
+                                    bScaleName = s0;
+                                } else if (isDynamicScalarScale(sd, helper, s1) && !isDynamicScalarScale(sd, helper, s0)) {
+                                    aScaleName = s1;
+                                    bScaleName = s0;
+                                } else {
+                                    aScaleName = s0;
+                                    bScaleName = s1;
+                                }
+                                secondMulOp = candMul2;
+                                effectiveMulOutName = candMul2.getOutputsOfOp().get(0);
+                                scaleShapeOps.clear();
+                                scaleShapeVars.clear();
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Check pattern (d): Mul(castOut, singleScale)
+            boolean usedUnitScale = false;
+            String singleScaleOrigName = null;
+            if (aScaleName == null) {
+                String sOnly = unwrapConstantShapeOp(sd, helper, scaleVarName);
+                if (!isValidScaleFactor(sd, helper, sOnly, expectedOutChannels)) {
+                    return false;
+                }
+                singleScaleOrigName = sOnly;
+                usedUnitScale = true;
+                scaleShapeOps.clear();
+                scaleShapeVars.clear();
+            }
+
+            // If preAddOp was matched, verify the bias quantization divisor matches the exact same dequant scale
+            if (preAddOp != null) {
+                String unwrappedDivScale = unwrapRankOnlyShapeOps(sd, helper, preBiasScaleVar, preBiasOpsToClean, preBiasVarsToClean);
+                boolean scaleMatches = unwrappedDivScale.equals(unwrappedScaleName);
+                if (!scaleMatches && !usedUnitScale && aScaleName != null && bScaleName != null) {
+                    Variable dsm = getVar(sd, helper, unwrappedDivScale);
+                    SameDiffOp dsp = (dsm != null && dsm.getOutputOfOp() != null) ? getOp(sd, helper, dsm.getOutputOfOp()) : null;
+                    if (dsp != null && dsp.getOp() instanceof MulOp
+                            && dsp.getInputsToOp() != null && dsp.getInputsToOp().size() == 2) {
+                        String ds0 = unwrapConstantShapeOp(sd, helper, dsp.getInputsToOp().get(0));
+                        String ds1 = unwrapConstantShapeOp(sd, helper, dsp.getInputsToOp().get(1));
+                        scaleMatches = (aScaleName.equals(ds0) && bScaleName.equals(ds1))
+                                || (aScaleName.equals(ds1) && bScaleName.equals(ds0));
+                        if (scaleMatches) {
+                            preBiasOpsToClean.add(dsp);
+                            preBiasVarsToClean.add(unwrappedDivScale);
+                        }
+                    }
+                } else if (!scaleMatches && usedUnitScale && singleScaleOrigName != null) {
+                    scaleMatches = singleScaleOrigName.equals(unwrapConstantShapeOp(sd, helper, unwrappedDivScale));
+                }
+                if (!scaleMatches) {
+                    return false;
+                }
+            }
+
+            if (usedUnitScale) {
+                SDVariable oneConst = sd.constant(sd.generateNewVarName(op.getName() + "_scale1", 0),
+                        Nd4j.scalar(DataType.FLOAT, 1.0f));
+                if (helper != null) {
+                    helper.updateVariable(oneConst.name(), sd.getVariables().get(oneConst.name()));
+                }
+                if (isPerChannelScale(sd, singleScaleOrigName)) {
+                    aScaleName = oneConst.name();
+                    bScaleName = singleScaleOrigName;
+                } else {
+                    aScaleName = singleScaleOrigName;
+                    bScaleName = oneConst.name();
+                }
+            }
+
+            // Native convInteger requires scalar x_scale in slot 4
+            if (isConv && isPerChannelScale(sd, aScaleName)) {
+                return false;
+            }
+
+            // Step 4: optional single-consumer Add(effectiveMulOut, biasVar) where biasVar is a constant/variable 1D/scalar bias
+            SameDiffOp addOp = null;
+            String biasName = preBiasFp32Name;
+            String finalOutName = effectiveMulOutName;
+            if (preAddOp == null && (graphOutputs == null || !graphOutputs.contains(effectiveMulOutName))) {
+                SameDiffOp candAdd = singleConsumerOp(sd, helper, effectiveMulOutName);
+                if (candAdd != null && candAdd.getOp() instanceof AddOp
+                        && candAdd.getInputsToOp() != null && candAdd.getInputsToOp().size() == 2
+                        && candAdd.getOutputsOfOp() != null && candAdd.getOutputsOfOp().size() == 1) {
+                    String bCand = effectiveMulOutName.equals(candAdd.getInputsToOp().get(0))
+                            ? candAdd.getInputsToOp().get(1)
+                            : (effectiveMulOutName.equals(candAdd.getInputsToOp().get(1)) ? candAdd.getInputsToOp().get(0) : null);
+                    if (bCand != null && !bCand.equals(effectiveMulOutName)) {
+                        String bUnwrapped = unwrapConstantShapeOp(sd, helper, bCand);
+                        if (isValidBiasTensor(sd, bUnwrapped, expectedOutChannels)) {
+                            addOp = candAdd;
+                            biasName = bUnwrapped;
+                            finalOutName = candAdd.getOutputsOfOp().get(0);
+                        }
+                    }
+                }
+            }
+
+            // Build padded inputs [A/X, B/W, aZp, bZp, aScale, bScale(, bias)]
+            SDVariable in0 = sd.getVariable(origInputs.get(0));
+            SDVariable in1 = sd.getVariable(origInputs.get(1));
+            SDVariable in2 = origInputs.size() > 2 ? sd.getVariable(origInputs.get(2))
+                    : sd.constant(sd.generateNewVarName(op.getName() + "_azp0", 0), Nd4j.scalar(DataType.INT32, 0));
+            SDVariable in3 = origInputs.size() > 3 ? sd.getVariable(origInputs.get(3))
+                    : sd.constant(sd.generateNewVarName(op.getName() + "_bzp0", 0), Nd4j.scalar(DataType.INT32, 0));
+            if (helper != null) {
+                if (origInputs.size() <= 2) helper.updateVariable(in2.name(), sd.getVariables().get(in2.name()));
+                if (origInputs.size() <= 3) helper.updateVariable(in3.name(), sd.getVariables().get(in3.name()));
+            }
+            SDVariable in4 = sd.getVariable(aScaleName);
+            SDVariable in5 = sd.getVariable(bScaleName);
+            if (in0 == null || in1 == null || in2 == null || in3 == null || in4 == null || in5 == null) {
+                return false;
+            }
+            SDVariable[] fusedInputs;
+            if (biasName != null) {
+                SDVariable in6 = sd.getVariable(biasName);
+                if (in6 == null) return false;
+                fusedInputs = new SDVariable[]{in0, in1, in2, in3, in4, in5, in6};
+            } else {
+                fusedInputs = new SDVariable[]{in0, in1, in2, in3, in4, in5};
+            }
+
+            SDVariable fusedOut;
+            if (isMatMul) {
+                fusedOut = new MatMulInteger(sd, fusedInputs).outputVariable();
+            } else {
+                long[] origIArgs = ((DynamicCustomOp) df).iArgs();
+                fusedOut = new ConvInteger(sd, fusedInputs, origIArgs != null ? origIArgs : new long[0]).outputVariable();
+            }
+            String tempOutName = fusedOut.name();
+
+            // Rewire all consumers of finalOutName -> tempOutName
+            OptimizationUtils.replaceOpInputsWith(sd, helper, finalOutName, tempOutName);
+            boolean wasGraphOutput = graphOutputs != null && graphOutputs.remove(finalOutName);
+
+            if (addOp != null) {
+                OptimizationUtils.removeOp(sd, helper, addOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, finalOutName);
+            }
+            if (secondMulOp != null) {
+                OptimizationUtils.removeOp(sd, helper, secondMulOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, effectiveMulOutName);
+            }
+            OptimizationUtils.removeOp(sd, helper, mulOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, mulOutName);
+            OptimizationUtils.removeOp(sd, helper, castOp.getName());
+            OptimizationUtils.removeVariable(sd, helper, castOutName);
+            if (preAddOp != null) {
+                OptimizationUtils.removeOp(sd, helper, preAddOp.getName());
+                OptimizationUtils.removeVariable(sd, helper, preAddOutName);
+            }
+            OptimizationUtils.removeOp(sd, helper, op.getName());
+            OptimizationUtils.removeVariable(sd, helper, intOutName);
+
+            // Clean up now-dead bias quantization chain (downstream -> upstream so consumer counts drop to 0)
+            for (int idx = 0; idx < preBiasOpsToClean.size(); idx++) {
+                String vName = preBiasVarsToClean.get(idx);
+                SameDiffOp cleanOp = preBiasOpsToClean.get(idx);
+                if (graphOutputs == null || !graphOutputs.contains(vName)) {
+                    Variable vm = getVar(sd, helper, vName);
+                    if (vm != null && (vm.getInputsForOp() == null || vm.getInputsForOp().isEmpty())) {
+                        OptimizationUtils.removeOp(sd, helper, cleanOp.getName());
+                        OptimizationUtils.removeVariable(sd, helper, vName);
+                    }
+                }
+            }
+            // Clean up now-dead scale shape ops and scale MulOp (downstream -> upstream)
+            for (int idx = 0; idx < scaleShapeOps.size(); idx++) {
+                String vName = scaleShapeVars.get(idx);
+                SameDiffOp cleanOp = scaleShapeOps.get(idx);
+                if (graphOutputs == null || !graphOutputs.contains(vName)) {
+                    Variable shMeta = getVar(sd, helper, vName);
+                    if (shMeta != null && (shMeta.getInputsForOp() == null || shMeta.getInputsForOp().isEmpty())) {
+                        OptimizationUtils.removeOp(sd, helper, cleanOp.getName());
+                        OptimizationUtils.removeVariable(sd, helper, vName);
+                    }
+                }
+            }
+            if (scaleMulOp != null && scaleMulOutToClean != null
+                    && (graphOutputs == null || !graphOutputs.contains(scaleMulOutToClean))) {
+                Variable sMeta = getVar(sd, helper, scaleMulOutToClean);
+                if (sMeta != null && (sMeta.getInputsForOp() == null || sMeta.getInputsForOp().isEmpty())) {
+                    OptimizationUtils.removeOp(sd, helper, scaleMulOp.getName());
+                    OptimizationUtils.removeVariable(sd, helper, scaleMulOutToClean);
+                }
+            }
+
+            sd.renameVariable(tempOutName, finalOutName);
+            if (helper != null) {
+                helper.updateVariable(tempOutName, null);
+                helper.updateVariable(finalOutName, sd.getVariables().get(finalOutName));
+            }
+            if (wasGraphOutput) {
+                graphOutputs.add(finalOutName);
+            }
+            return true;
+        }
+
+        private static String unwrapRankOnlyShapeOps(SameDiff sd, OptimizationHelper helper, String varName,
+                                                     List<SameDiffOp> opsOut, List<String> varsOut) {
+            String cur = varName;
+            for (int d = 0; d < 4 && cur != null; d++) {
+                Variable m = getVar(sd, helper, cur);
+                SameDiffOp p = (m != null && m.getOutputOfOp() != null) ? getOp(sd, helper, m.getOutputOfOp()) : null;
+                if (p != null && isRankOnlyShapeOp(p.getOp())
+                        && p.getInputsToOp() != null && !p.getInputsToOp().isEmpty()) {
+                    opsOut.add(p);
+                    varsOut.add(cur);
+                    cur = p.getInputsToOp().get(0);
+                } else {
+                    break;
+                }
+            }
+            return cur;
+        }
+
+        private static void collectShapeOpsBetween(SameDiff sd, OptimizationHelper helper, String startVar, String endVar,
+                                                   List<SameDiffOp> opsOut, List<String> varsOut) {
+            String cur = startVar;
+            for (int d = 0; d < 4 && cur != null && !cur.equals(endVar); d++) {
+                Variable m = getVar(sd, helper, cur);
+                SameDiffOp p = (m != null && m.getOutputOfOp() != null) ? getOp(sd, helper, m.getOutputOfOp()) : null;
+                if (p != null && isRankOnlyShapeOp(p.getOp())
+                        && p.getInputsToOp() != null && !p.getInputsToOp().isEmpty()) {
+                    opsOut.add(p);
+                    varsOut.add(cur);
+                    cur = p.getInputsToOp().get(0);
+                } else {
+                    break;
+                }
+            }
+        }
+
+        private static boolean isRankOnlyShapeOp(DifferentialFunction fn) {
+            if (fn == null || fn.opName() == null) return false;
+            String n = fn.opName().toLowerCase();
+            return "reshape".equals(n) || "reshape_no_copy".equals(n) || "expand_dims".equals(n) || "squeeze".equals(n);
+        }
+
+        private static String unwrapConstantShapeOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            String cur = varName;
+            for (int depth = 0; depth < 4 && cur != null; depth++) {
+                SDVariable v = sd.getVariable(cur);
+                if (v != null && (v.getVariableType() == VariableType.CONSTANT || v.getVariableType() == VariableType.VARIABLE)) {
+                    return cur;
+                }
+                Variable meta = getVar(sd, helper, cur);
+                if (meta == null || meta.getOutputOfOp() == null) return cur;
+                SameDiffOp prod = getOp(sd, helper, meta.getOutputOfOp());
+                if (prod == null || !isRankOnlyShapeOp(prod.getOp())
+                        || prod.getInputsToOp() == null || prod.getInputsToOp().isEmpty()) {
+                    return cur;
+                }
+                cur = prod.getInputsToOp().get(0);
+            }
+            return cur;
+        }
+
+        private static Variable getVar(SameDiff sd, OptimizationHelper helper, String name) {
+            Variable v = helper != null ? helper.getVariable(name) : null;
+            return v != null ? v : sd.getVariables().get(name);
+        }
+
+        private static SameDiffOp getOp(SameDiff sd, OptimizationHelper helper, String name) {
+            SameDiffOp o = helper != null ? helper.getOp(name) : null;
+            return o != null ? o : sd.getOps().get(name);
+        }
+
+        private static SameDiffOp singleConsumerOp(SameDiff sd, OptimizationHelper helper, String varName) {
+            Variable v = getVar(sd, helper, varName);
+            if (v == null || v.getInputsForOp() == null || v.getInputsForOp().size() != 1) return null;
+            return getOp(sd, helper, v.getInputsForOp().get(0));
+        }
+
+        private static long resolveExpectedOutChannels(SameDiff sd, String weightName, boolean isConv) {
+            SDVariable wVar = sd.getVariable(weightName);
+            if (wVar == null) return -1L;
+            INDArray wArr = wVar.getArr();
+            long[] shape = wArr != null ? wArr.shape() : wVar.getShape();
+            if (shape == null || shape.length < 2) return -1L;
+            return isConv ? shape[0] : shape[shape.length - 1];
+        }
+
+        private static boolean isDynamicScalarScale(SameDiff sd, OptimizationHelper helper, String name) {
+            Variable meta = getVar(sd, helper, name);
+            if (meta == null || meta.getOutputOfOp() == null) return false;
+            SameDiffOp prod = getOp(sd, helper, meta.getOutputOfOp());
+            if (prod == null || !(prod.getOp() instanceof DynamicQuantizeLinear)) return false;
+            List<String> outs = prod.getOutputsOfOp();
+            return outs != null && outs.size() >= 2 && name.equals(outs.get(1));
+        }
+
+        private static INDArray lookupStaticArr(SameDiff sd, String name) {
+            INDArray arr = sd.getConstantArrays() != null ? sd.getConstantArrays().getArray(name) : null;
+            if (arr == null && sd.getVariablesArrays() != null) {
+                arr = sd.getVariablesArrays().getArray(name);
+            }
+            if (arr == null) {
+                SDVariable v = sd.getVariable(name);
+                if (v != null) arr = v.getArr();
+            }
+            return arr;
+        }
+
+        private static boolean isPerChannelScale(SameDiff sd, String name) {
+            INDArray arr = lookupStaticArr(sd, name);
+            return arr != null && arr.length() > 1;
+        }
+
+        private static boolean isValidScaleFactor(SameDiff sd, OptimizationHelper helper, String name, long expectedOutChannels) {
+            if (isDynamicScalarScale(sd, helper, name)) return true;
+            SDVariable v = sd.getVariable(name);
+            if (v == null) return false;
+            if (v.getVariableType() == VariableType.CONSTANT || v.getVariableType() == VariableType.VARIABLE) {
+                INDArray arr = lookupStaticArr(sd, name);
+                if (arr == null || !arr.dataType().isFPType()) return false;
+                if (arr.length() == 1) return true;
+                int nonUnitDims = 0;
+                for (long d : arr.shape()) {
+                    if (d > 1) nonUnitDims++;
+                }
+                return nonUnitDims <= 1 && (expectedOutChannels <= 0 || arr.length() == expectedOutChannels);
+            }
+            return false;
+        }
+
+        private static boolean isValidBiasTensor(SameDiff sd, String name, long expectedOutChannels) {
+            SDVariable v = sd.getVariable(name);
+            if (v == null) return false;
+            if (v.getVariableType() != VariableType.CONSTANT && v.getVariableType() != VariableType.VARIABLE) {
+                return false;
+            }
+            INDArray arr = lookupStaticArr(sd, name);
+            if (arr == null || !arr.dataType().isFPType()) return false;
+            if (arr.length() == 1) return true;
+            int nonUnitDims = 0;
+            for (long d : arr.shape()) {
+                if (d > 1) nonUnitDims++;
+            }
+            return nonUnitDims <= 1 && (expectedOutChannels <= 0 || arr.length() == expectedOutChannels);
         }
     }
 

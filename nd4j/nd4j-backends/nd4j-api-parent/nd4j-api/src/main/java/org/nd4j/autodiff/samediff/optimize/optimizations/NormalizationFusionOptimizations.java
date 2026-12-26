@@ -1225,6 +1225,24 @@ public class NormalizationFusionOptimizations extends BaseOptimizerSet {
                 case "conv3d":
                 case "deconv3d":
                     return 5;
+                case "conv_integer":
+                    if (in != null && in.size() >= 2) {
+                        int wRank = inferKnownRank(sd, in.get(1), depth + 1);
+                        if (wRank > 0) return wRank;
+                    }
+                    return (in != null && !in.isEmpty()) ? inferKnownRank(sd, in.get(0), depth + 1) : -1;
+                case "matmul_integer":
+                    return (in != null && !in.isEmpty()) ? inferKnownRank(sd, in.get(0), depth + 1) : -1;
+                case "dynamic_quantize_linear": {
+                    List<String> outs = prod.getOutputsOfOp();
+                    if (outs != null && outs.size() >= 2 && varName.equals(outs.get(1))) {
+                        return 0; // y_scale is always scalar (rank 0)
+                    }
+                    if (outs != null && outs.size() >= 3 && varName.equals(outs.get(2))) {
+                        return 0; // y_zero_point is always scalar (rank 0)
+                    }
+                    return (in != null && !in.isEmpty()) ? inferKnownRank(sd, in.get(0), depth + 1) : -1;
+                }
                 case "xw_plus_b":
                 case "matmul": {
                     if (in != null && !in.isEmpty()) {
