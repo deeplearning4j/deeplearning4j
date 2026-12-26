@@ -1522,12 +1522,16 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
         bytes > (dstRecord.logicalSize - dstInterior) - dstOffset) {
       return false;
     }
-    // UMA direct-write fast path for large host-to-device uploads (>= 1 MiB,
-    // e.g. model weight loading on Android Mali/Adreno): the destination
-    // DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT allocation is already mapped in
-    // unified physical RAM, so copying directly avoids doubling peak GPU RAM
-    // with temporary staging VkDeviceMemory and eliminates the GPU copy pass.
-    if (commandBytes >= kUmaDirectUploadThreshold &&
+    // UMA direct-write fast path: on unified-memory GPUs (Android Mali/Adreno) whose
+    // DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT allocation is already mapped, copying
+    // directly avoids temporary staging VkDeviceMemory + GPU copy pass. Always take
+    // this path for large uploads (>= 1 MiB) to avoid doubling peak RAM; also take it
+    // for medium uploads (> 64 KiB, above vkCmdUpdateBuffer) whenever this stream is
+    // idle and outside a deferred submission batch (e.g. initial model weight loading).
+    const bool idleUmaMediumUpload =
+        commandBytes > 65536 && pending_.empty() && tlOpenTransferBatches.empty() &&
+        !vulkanDeviceDeferredActiveOnThisThread(deviceId_);
+    if ((commandBytes >= kUmaDirectUploadThreshold || idleUmaMediumUpload) &&
         context_ != nullptr && context_->caps().uma &&
         dstRecord.hostVisible && dstRecord.mappedPtr != nullptr &&
         (dstRecord.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {

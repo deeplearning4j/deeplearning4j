@@ -25,12 +25,18 @@
 #include <graph/kernelspec/EmissionProbe.h>
 #include <graph/kernelspec/KernelExpr.h>
 #include <graph/kernelspec/RowDispatch.h>
+#include <graph/kernelspec/RuntimeOracles.h>
 #include <system/common.h>
 
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -372,6 +378,192 @@ void endLaneEmittedWitness() {
 
 // A dry-run probe nested inside the scope (EmissionProbe.h's probeDepth) publishes its own lines, as everywhere else.
 bool laneEmittedWitnessOpen() { return tlLaneEmittedWitnessDepth > 0 && probeDepth() == 0; }
+
+namespace {
+
+constexpr uint32_t kProbeDiskCacheMagic = 0x4B535043u;  // "KSPC"
+constexpr uint32_t kProbeDiskCacheVersion = 1u;
+constexpr size_t kProbeDiskCacheMaxEntries = 8192;
+
+struct ProbeDigest128 {
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  bool operator==(const ProbeDigest128& o) const { return lo == o.lo && hi == o.hi; }
+};
+
+struct ProbeDigest128Hash {
+  size_t operator()(const ProbeDigest128& d) const {
+    return static_cast<size_t>(d.lo ^ (d.hi * 0x9e3779b97f4a7c15ULL));
+  }
+};
+
+struct ProbeDiskHasher {
+  uint64_t h1 = 14695981039346656037ULL;  // FNV-1a 64-bit offset basis
+  uint64_t h2 = 0x6a09e667f3bcc909ULL;    // SHA-256 H0 independent lane
+
+  void feedBytes(const void* data, size_t n) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) {
+      h1 ^= static_cast<uint64_t>(p[i]);
+      h1 *= 1099511628211ULL;
+      h2 ^= static_cast<uint64_t>(p[i]) + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2);
+      h2 *= 0xbf58476d1ce4e5b9ULL;
+      h2 ^= (h2 >> 31);
+    }
+  }
+  template <typename T>
+  void feedPod(const T& v) {
+    feedBytes(&v, sizeof(T));
+  }
+  void feedStr(const std::string& s) {
+    const uint64_t len = static_cast<uint64_t>(s.size());
+    feedPod(len);
+    if (!s.empty()) feedBytes(s.data(), s.size());
+  }
+  ProbeDigest128 finish() const { return {h1, h2}; }
+};
+
+std::string probeDiskBuildStamp() {
+#ifdef LIBND4J_BUILD_STAMP
+  return std::string(LIBND4J_BUILD_STAMP);
+#else
+  return std::string("dev");
+#endif
+}
+
+ProbeDigest128 digestProbeKey(const ProbeKey& key) {
+  ProbeDiskHasher h;
+  h.feedStr(key.row);
+  h.feedPod(static_cast<int32_t>(key.kind));
+  h.feedStr(key.lane);
+  h.feedStr(key.device);
+  h.feedPod(static_cast<uint64_t>(key.dtypes.size()));
+  for (DataType dt : key.dtypes) h.feedPod(static_cast<int32_t>(dt));
+  h.feedPod(static_cast<uint64_t>(key.rankBuckets.size()));
+  for (int r : key.rankBuckets) h.feedPod(static_cast<int32_t>(r));
+  h.feedPod(static_cast<uint64_t>(key.runtimeState.size()));
+  for (int s : key.runtimeState) h.feedPod(static_cast<int32_t>(s));
+  h.feedPod(static_cast<uint8_t>(key.wholeSpace ? 1 : 0));
+  h.feedPod(static_cast<uint8_t>(key.hasEmptyOperand ? 1 : 0));
+  h.feedPod(static_cast<uint64_t>(key.iArgs.size()));
+  for (LongType v : key.iArgs) h.feedPod(v);
+  h.feedPod(static_cast<uint64_t>(key.tArgs.size()));
+  for (double v : key.tArgs) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    h.feedPod(bits);
+  }
+  h.feedPod(static_cast<uint64_t>(key.bArgs.size()));
+  if (!key.bArgs.empty()) h.feedBytes(key.bArgs.data(), key.bArgs.size());
+  h.feedPod(static_cast<uint64_t>(key.dArgs.size()));
+  for (DataType dt : key.dArgs) h.feedPod(static_cast<int32_t>(dt));
+  h.feedPod(static_cast<uint64_t>(key.sArgs.size()));
+  for (const std::string& s : key.sArgs) h.feedStr(s);
+  h.feedPod(static_cast<uint8_t>(key.runtimeCompilationAllowed ? 1 : 0));
+  h.feedStr(key.runtimeArtifactDirectory);
+  h.feedStr(key.artifactOutputDirectory);
+  return h.finish();
+}
+
+struct DirProbeDiskCache {
+  bool loaded = false;
+  bool headerWritten = false;
+  std::string filePath;
+  std::unordered_set<ProbeDigest128, ProbeDigest128Hash> admitted;
+};
+
+struct ProbeDiskCacheRegistry {
+  std::mutex mutex;
+  std::unordered_map<std::string, DirProbeDiskCache> byDir;
+};
+
+ProbeDiskCacheRegistry& probeDiskCacheRegistry() {
+  static auto* reg = new ProbeDiskCacheRegistry();
+  return *reg;
+}
+
+bool probeDiskCacheEligible(const ProbeKey& key) {
+  return probeCacheCapacity() > 0 && !kernelSpecCensusAbsorbsDefect() &&
+         boundEmissionOracleTape() == nullptr && !key.runtimeArtifactDirectory.empty() &&
+         key.artifactOutputDirectory.empty();
+}
+
+DirProbeDiskCache& ensureDirProbeCacheLoaded(ProbeDiskCacheRegistry& reg, const std::string& dir) {
+  DirProbeDiskCache& entry = reg.byDir[dir];
+  if (entry.loaded) return entry;
+  entry.loaded = true;
+  std::error_code ec;
+  entry.filePath = (std::filesystem::path(dir) / "emission_probe_admit_v1.bin").string();
+  std::ifstream in(entry.filePath, std::ios::binary);
+  if (!in.is_open()) return entry;
+  uint32_t magic = 0;
+  uint32_t ver = 0;
+  uint32_t stampLen = 0;
+  if (!in.read(reinterpret_cast<char*>(&magic), sizeof(magic)) ||
+      !in.read(reinterpret_cast<char*>(&ver), sizeof(ver)) ||
+      !in.read(reinterpret_cast<char*>(&stampLen), sizeof(stampLen)) ||
+      magic != kProbeDiskCacheMagic || ver != kProbeDiskCacheVersion || stampLen > 512) {
+    return entry;
+  }
+  std::string fileStamp(stampLen, '\0');
+  if (stampLen > 0 && !in.read(&fileStamp[0], static_cast<std::streamsize>(stampLen))) {
+    return entry;
+  }
+  if (fileStamp != probeDiskBuildStamp()) {
+    return entry;
+  }
+  entry.headerWritten = true;
+  ProbeDigest128 d{};
+  while (entry.admitted.size() < kProbeDiskCacheMaxEntries &&
+         in.read(reinterpret_cast<char*>(&d), sizeof(d))) {
+    entry.admitted.insert(d);
+  }
+  return entry;
+}
+
+}  // namespace
+
+bool lookupDiskProbeAdmit(const ProbeKey& key) {
+  if (!probeDiskCacheEligible(key)) return false;
+  const ProbeDigest128 digest = digestProbeKey(key);
+  auto& reg = probeDiskCacheRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  DirProbeDiskCache& entry = ensureDirProbeCacheLoaded(reg, key.runtimeArtifactDirectory);
+  return entry.admitted.find(digest) != entry.admitted.end();
+}
+
+void storeDiskProbeAdmit(const ProbeKey& key) {
+  if (!probeDiskCacheEligible(key)) return;
+  const ProbeDigest128 digest = digestProbeKey(key);
+  auto& reg = probeDiskCacheRegistry();
+  std::lock_guard<std::mutex> lock(reg.mutex);
+  DirProbeDiskCache& entry = ensureDirProbeCacheLoaded(reg, key.runtimeArtifactDirectory);
+  if (entry.admitted.size() >= kProbeDiskCacheMaxEntries) return;
+  if (!entry.admitted.insert(digest).second) return;
+  std::error_code ec;
+  std::filesystem::create_directories(std::filesystem::path(key.runtimeArtifactDirectory), ec);
+  if (!entry.headerWritten) {
+    std::ofstream out(entry.filePath, std::ios::binary | std::ios::trunc);
+    if (!out.is_open()) return;
+    const uint32_t magic = kProbeDiskCacheMagic;
+    const uint32_t ver = kProbeDiskCacheVersion;
+    const std::string stamp = probeDiskBuildStamp();
+    const uint32_t stampLen = static_cast<uint32_t>(stamp.size());
+    out.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+    out.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
+    out.write(reinterpret_cast<const char*>(&stampLen), sizeof(stampLen));
+    if (stampLen > 0) out.write(stamp.data(), static_cast<std::streamsize>(stampLen));
+    for (const ProbeDigest128& existing : entry.admitted) {
+      out.write(reinterpret_cast<const char*>(&existing), sizeof(existing));
+    }
+    if (out.good()) entry.headerWritten = true;
+    return;
+  }
+  std::ofstream out(entry.filePath, std::ios::binary | std::ios::app);
+  if (out.is_open()) {
+    out.write(reinterpret_cast<const char*>(&digest), sizeof(digest));
+  }
+}
 
 }  // namespace kernelspec
 }  // namespace sd

@@ -1527,7 +1527,7 @@ static sdx_status_t runInternal(
     const std::vector<sd::NDArray*>* ownedInputs = nullptr,
     bool steadyState = false) {
   if (context == nullptr || num_inputs < 0 ||
-      (num_inputs > 0 && inputs == nullptr) ||
+      (num_inputs > 0 && inputs == nullptr && ownedInputs == nullptr) ||
       (copy_to_caller_outputs &&
        (num_outputs < 0 || (num_outputs > 0 && outputs == nullptr)))) {
     return SDX_STATUS_INVALID_ARGUMENT;
@@ -1633,9 +1633,11 @@ static sdx_status_t runInternal(
       return SDX_STATUS_OK;
     };
 
-    for (int i = 0; i < context->num_inputs; i++) {
-      auto st = scanTensor(inputs[i], inputs[i].bytes);
-      if (st != SDX_STATUS_OK) return st;
+    if (inputs != nullptr) {
+      for (int i = 0; i < context->num_inputs; i++) {
+        auto st = scanTensor(inputs[i], inputs[i].bytes);
+        if (st != SDX_STATUS_OK) return st;
+      }
     }
     if (copy_to_caller_outputs) {
       for (int i = 0; i < context->num_outputs; i++) {
@@ -2424,7 +2426,11 @@ sdx_status_t runOwnedArrays(
     return SDX_STATUS_INVALID_ARGUMENT;
   }
 
-  std::vector<sdx_tensor_view_t> views(publicInputs.size());
+  // runInternal() consumes ownedInputs directly by borrowing each NDArray's
+  // DataBuffer (line 1739), never reading sdx_tensor_view_t host pointers.
+  // Validate array presence and byte bounds without calling array->syncToHost():
+  // forcing D2H syncs here copies 130+ MiB of KV/GDN/conv state GPU->CPU across
+  // warmup convergence passes on Vulkan/CUDA purely to discard the host views.
   for (size_t i = 0; i < publicInputs.size(); ++i) {
     NDArray* array = publicInputs[i];
     if (array == nullptr) {
@@ -2435,7 +2441,6 @@ sdx_status_t runOwnedArrays(
     }
 
     try {
-      array->syncToHost();
       const LongType length = array->lengthOf();
       const size_t elementSize = DataTypeUtils::sizeOfElement(array->dataType());
       if (length < 0 ||
@@ -2445,27 +2450,16 @@ sdx_status_t runOwnedArrays(
         setContextError(context, "runOwnedArrays input byte size overflow");
         return SDX_STATUS_INVALID_ARGUMENT;
       }
-
-      auto& view = views[i];
-      view.data = array->buffer();
-      view.shape = array->rankOf() == 0
-                       ? nullptr
-                       : reinterpret_cast<const int64_t*>(array->shapeOf());
-      view.rank = static_cast<int32_t>(array->rankOf());
-      view.dtype = static_cast<int32_t>(array->dataType());
-      view.bytes = static_cast<size_t>(length) * elementSize;
-      if (view.bytes > 0 && view.data == nullptr) {
+      if (length > 0 && elementSize > 0 && array->dataBuffer() == nullptr) {
         setContextError(
-            context, "runOwnedArrays input has no host buffer at index " +
+            context, "runOwnedArrays input has no DataBuffer at index " +
                          std::to_string(i));
         return SDX_STATUS_INVALID_ARGUMENT;
       }
-      view.device_type = static_cast<int32_t>(SDX_DEVICE_HOST);
-      view.device_id = -1;
     } catch (const std::exception& e) {
       safeSetErrorContext(1, e.what());
       setContextError(
-          context, std::string("runOwnedArrays failed to expose input: ") +
+          context, std::string("runOwnedArrays failed to validate input: ") +
                        e.what());
       return SDX_STATUS_EXECUTION_FAILED;
     }
@@ -2473,8 +2467,8 @@ sdx_status_t runOwnedArrays(
 
   return runInternal(
       context,
-      views.empty() ? nullptr : views.data(),
-      static_cast<int32_t>(views.size()),
+      nullptr,
+      static_cast<int32_t>(publicInputs.size()),
       nullptr, 0, nullptr, false, &publicInputs);
 }
 

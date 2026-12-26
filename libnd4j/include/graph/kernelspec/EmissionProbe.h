@@ -387,6 +387,12 @@ inline ProbeCacheState& probeCacheState() {
 // The capacity in force (CoreConfig::kernelSpecProbeCacheCapacity, nd4j.kernelspec.probeCacheCapacity; default
 // kMaxProbeCacheEntries). Defined in EmittedPrimitives.cpp so this header pulls no Environment.h.
 size_t probeCacheCapacity();
+// Persistent cross-process cache for verified ADMIT probe verdicts stored under
+// key.runtimeArtifactDirectory, versioned by LIBND4J_BUILD_STAMP (EmittedPrimitives.cpp).
+// Active only when runtimeArtifactDirectory is non-empty, artifactOutputDirectory is empty,
+// probeCacheCapacity() > 0, and neither census nor emission oracle tape is active.
+bool lookupDiskProbeAdmit(const ProbeKey& key);
+void storeDiskProbeAdmit(const ProbeKey& key);
 
 inline bool lookupProbeCache(const ProbeKey& key, RouteVerdict& verdict) {
   // A zero capacity keeps no verdict, an entry stored before it was set included.
@@ -562,6 +568,11 @@ RouteVerdict probeRowEmission(Lane& lane, const KernelLane<Lane>& tables, const 
     const ProbeKey key = makeProbeKey(tables, d);
     RouteVerdict cached;
     if (lookupProbeCache(key, cached)) return productionEmissionVerdict(cached);
+    if (lookupDiskProbeAdmit(key)) {
+      const RouteVerdict admitted = RouteVerdict::admit();
+      storeProbeCache(key, admitted);
+      return admitted;
+    }
     ProbeResult result;
     (void)takeEmissionFailurePrimitive();
     {
@@ -598,6 +609,7 @@ RouteVerdict probeRowEmission(Lane& lane, const KernelLane<Lane>& tables, const 
       verdict = RouteVerdict(rejection).classifiedAs(RouteCause::EMISSION_DEFECT);
     }
     storeProbeCache(key, verdict);
+    if (verdict.admitted()) storeDiskProbeAdmit(key);
     return productionEmissionVerdict(verdict);
   }
 }
