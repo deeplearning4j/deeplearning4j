@@ -2674,9 +2674,21 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
                 As[r0 * GDN_MMA_MAT_STRIDE + c1] = a01;
                 As[r1 * GDN_MMA_MAT_STRIDE + c0] = a10;
                 As[r1 * GDN_MMA_MAT_STRIDE + c1] = a11;
-                if (mVec2) {
-                    *reinterpret_cast<float2*>(MOut + m_base + static_cast<LongType>(r0) * GDN_CHUNK + c0) = make_float2(m00, m01);
-                    *reinterpret_cast<float2*>(MOut + m_base + static_cast<LongType>(r1) * GDN_CHUNK + c0) = make_float2(m10, m11);
+                if constexpr (!kDual) {
+                    // !kDual Scan Step B2a immediately narrows MIn to 10-bit TF32; storing M in 10-bit FP16
+                    // halves MOut/MIn DRAM traffic (-157MB/layer at L=2048, H=48) with identical 10-bit precision.
+                    uint16_t* MOut16 = reinterpret_cast<uint16_t*>(MOut);
+                    const __half2 h0 = __floats2half2_rn(m00, m01);
+                    const __half2 h1 = __floats2half2_rn(m10, m11);
+                    __stcs(reinterpret_cast<uint32_t*>(MOut16 + m_base + static_cast<LongType>(r0) * GDN_CHUNK + c0),
+                           *reinterpret_cast<const uint32_t*>(&h0));
+                    __stcs(reinterpret_cast<uint32_t*>(MOut16 + m_base + static_cast<LongType>(r1) * GDN_CHUNK + c0),
+                           *reinterpret_cast<const uint32_t*>(&h1));
+                } else if (mVec2) {
+                    __stcs(reinterpret_cast<float2*>(MOut + m_base + static_cast<LongType>(r0) * GDN_CHUNK + c0),
+                           make_float2(m00, m01));
+                    __stcs(reinterpret_cast<float2*>(MOut + m_base + static_cast<LongType>(r1) * GDN_CHUNK + c0),
+                           make_float2(m10, m11));
                 } else {
                     MOut[m_base + static_cast<LongType>(r0) * GDN_CHUNK + c0] = m00;
                     MOut[m_base + static_cast<LongType>(r0) * GDN_CHUNK + c1] = m01;
@@ -2973,10 +2985,10 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
             const int c0 = cBase32 + nt * 8 + t * 2;
             const int c1 = c0 + 1;
             if (ktVec2 && d0 + c1 < Dk) {
-                *reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r0) * Dk + d0 + c0) =
-                    make_float2(accKt[nt][0], accKt[nt][1]);
-                *reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r1) * Dk + d0 + c0) =
-                    make_float2(accKt[nt][2], accKt[nt][3]);
+                __stcs(reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r0) * Dk + d0 + c0),
+                       make_float2(accKt[nt][0], accKt[nt][1]));
+                __stcs(reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r1) * Dk + d0 + c0),
+                       make_float2(accKt[nt][2], accKt[nt][3]));
             } else {
                 if (d0 + c0 < Dk) {
                     Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] = accKt[nt][0];
@@ -3081,10 +3093,10 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
             const int c0 = cBase32 + nt * 8 + t * 2;
             const int c1 = c0 + 1;
             if (u0Vec2 && d0 + c1 < Dv) {
-                *reinterpret_cast<float2*>(U0 + u0_base + static_cast<LongType>(r0) * Dv + d0 + c0) =
-                    make_float2(accU0[nt][0], accU0[nt][1]);
-                *reinterpret_cast<float2*>(U0 + u0_base + static_cast<LongType>(r1) * Dv + d0 + c0) =
-                    make_float2(accU0[nt][2], accU0[nt][3]);
+                __stcs(reinterpret_cast<float2*>(U0 + u0_base + static_cast<LongType>(r0) * Dv + d0 + c0),
+                       make_float2(accU0[nt][0], accU0[nt][1]));
+                __stcs(reinterpret_cast<float2*>(U0 + u0_base + static_cast<LongType>(r1) * Dv + d0 + c0),
+                       make_float2(accU0[nt][2], accU0[nt][3]));
             } else {
                 if (d0 + c0 < Dv) {
                     U0[u0_base + static_cast<LongType>(r0) * Dv + d0 + c0] = accU0[nt][0];
@@ -3384,7 +3396,25 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             // 16x16 blocks c4 >= (i & ~15) + 16 that B2a never reads — saves 37.5% of MIn DRAM traffic).
             const LongType m_base = ((static_cast<LongType>(b) * H + h) * nC + c)
                                   * static_cast<LongType>(GDN_CHUNK * GDN_CHUNK);
-            if (mScanVec4) {
+            uint4 mHalfReg0 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 mHalfReg1 = make_uint4(0u, 0u, 0u, 0u);
+            if constexpr (!kDual) {
+                // 512 8-half (16B) chunks across 256 threads = exactly 2 coalesced LDG.128 loads per thread;
+                // issue before U0 loads so DRAM latency overlaps with U0 correction.
+                const uint16_t* MIn16 = reinterpret_cast<const uint16_t*>(MIn);
+                const int i0  = tid >> 3;
+                const int c80 = (tid & 7) << 3;
+                if (c80 < (i0 & ~15) + 16) {
+                    mHalfReg0 = __ldg(reinterpret_cast<const uint4*>(
+                        MIn16 + m_base + static_cast<LongType>(i0) * GDN_CHUNK + c80));
+                }
+                const int i1  = (tid + 256) >> 3;
+                const int c81 = ((tid + 256) & 7) << 3;
+                if (c81 < (i1 & ~15) + 16) {
+                    mHalfReg1 = __ldg(reinterpret_cast<const uint4*>(
+                        MIn16 + m_base + static_cast<LongType>(i1) * GDN_CHUNK + c81));
+                }
+            } else if (mScanVec4) {
                 for (int p4 = tid; p4 < (GDN_CHUNK * GDN_CHUNK) / 4; p4 += 256) {
                     const int i  = p4 >> 4;
                     const int c4 = (p4 & 15) << 2;
@@ -3414,7 +3444,7 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                 for (int nt = 0; nt < 2; ++nt) {
                     const int d0 = dvBase + nt * 8 + t * 2;
                     if (r0 < tt) {
-                        const float2 u0p = __ldg(reinterpret_cast<const float2*>(
+                        const float2 u0p = __ldcs(reinterpret_cast<const float2*>(
                             u0Base + static_cast<LongType>(r0) * Dv + (dv0 + d0)));
                         U_s[r0 * GDN_MMA_U_STRIDE + d0]     = u0p.x - accU[nt][0];
                         U_s[r0 * GDN_MMA_U_STRIDE + d0 + 1] = u0p.y - accU[nt][1];
@@ -3423,7 +3453,7 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                         U_s[r0 * GDN_MMA_U_STRIDE + d0 + 1] = 0.0f;
                     }
                     if (r1 < tt) {
-                        const float2 u0p = __ldg(reinterpret_cast<const float2*>(
+                        const float2 u0p = __ldcs(reinterpret_cast<const float2*>(
                             u0Base + static_cast<LongType>(r1) * Dv + (dv0 + d0)));
                         U_s[r1 * GDN_MMA_U_STRIDE + d0]     = u0p.x - accU[nt][2];
                         U_s[r1 * GDN_MMA_U_STRIDE + d0 + 1] = u0p.y - accU[nt][3];
@@ -3451,7 +3481,22 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                     }
                 }
             }
-            if (mScanVec4) {
+            if constexpr (!kDual) {
+                auto unpackM8 = [&](int i, int c8, const uint4 raw) {
+                    const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+                    const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+                    const float2 f45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+                    const float2 f67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+                    *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + c8)     = make_float4(f01.x, f01.y, f23.x, f23.y);
+                    *reinterpret_cast<float4*>(tile_s + i * GDN_MMA_K64_STRIDE + c8 + 4) = make_float4(f45.x, f45.y, f67.x, f67.y);
+                };
+                const int i0  = tid >> 3;
+                const int c80 = (tid & 7) << 3;
+                if (c80 < (i0 & ~15) + 16) unpackM8(i0, c80, mHalfReg0);
+                const int i1  = (tid + 256) >> 3;
+                const int c81 = ((tid + 256) & 7) << 3;
+                if (c81 < (i1 & ~15) + 16) unpackM8(i1, c81, mHalfReg1);
+            } else if (mScanVec4) {
                 gdnCpAsyncWait<0>();
             }
             __syncthreads();
@@ -3510,13 +3555,13 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                         const int d0 = dvBase + nt * 8 + t * 2;
                         if (r0 < tt) {
                             const float eg0 = eg_s[r0];
-                            *reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r0) * yS1 + dv0 + d0) =
-                                make_float2(accY[nt][0] + eg0 * accQ[nt][0], accY[nt][1] + eg0 * accQ[nt][1]);
+                            __stcs(reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r0) * yS1 + dv0 + d0),
+                                   make_float2(accY[nt][0] + eg0 * accQ[nt][0], accY[nt][1] + eg0 * accQ[nt][1]));
                         }
                         if (r1 < tt) {
                             const float eg1 = eg_s[r1];
-                            *reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r1) * yS1 + dv0 + d0) =
-                                make_float2(accY[nt][2] + eg1 * accQ[nt][2], accY[nt][3] + eg1 * accQ[nt][3]);
+                            __stcs(reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r1) * yS1 + dv0 + d0),
+                                   make_float2(accY[nt][2] + eg1 * accQ[nt][2], accY[nt][3] + eg1 * accQ[nt][3]));
                         }
                     }
                 } else {
