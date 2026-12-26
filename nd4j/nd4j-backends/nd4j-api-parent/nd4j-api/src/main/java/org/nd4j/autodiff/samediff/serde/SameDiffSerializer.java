@@ -1159,16 +1159,15 @@ public class SameDiffSerializer {
                     log.debug("SAVE [{}]: Appending {} bytes. File Offset={}, Order={}, DType={}",
                             name, lengthBytes, currentWriteOffset, arr.ordering(), arr.dataType());
 
-                    ByteBuffer dataNio = buffer.asNio();
+                    long arrOffsetBytes = arr.offset() * buffer.getElementSize();
                     boolean usedDirectNio = false;
 
-                    if (dataNio != null) {
-                        dataNio.order(ByteOrder.nativeOrder());
-                        long arrOffsetBytes = arr.offset() * buffer.getElementSize();
-                        if (arrOffsetBytes >= 0 && arrOffsetBytes <= Integer.MAX_VALUE &&
-                                lengthBytes >= 0 && lengthBytes <= Integer.MAX_VALUE &&
-                                (arrOffsetBytes + lengthBytes) >= 0 && (arrOffsetBytes + lengthBytes) <= Integer.MAX_VALUE)
-                        {
+                    if (arrOffsetBytes >= 0 && arrOffsetBytes <= Integer.MAX_VALUE &&
+                            lengthBytes >= 0 && lengthBytes <= Integer.MAX_VALUE &&
+                            (arrOffsetBytes + lengthBytes) >= 0 && (arrOffsetBytes + lengthBytes) <= Integer.MAX_VALUE) {
+                        ByteBuffer dataNio = buffer.asNio();
+                        if (dataNio != null) {
+                            dataNio.order(ByteOrder.nativeOrder());
                             log.debug("SAVE [{}]: Attempting Direct NIO write path.", name);
                             try {
                                 dataNio.position((int) arrOffsetBytes);
@@ -1188,17 +1187,42 @@ public class SameDiffSerializer {
                                 usedDirectNio = false;
                             }
                         } else {
-                            log.warn("SAVE [{}]: Variable offset/length (BufferOffset={}, Length={}) exceeds Integer.MAX_VALUE for direct NIO. Using fallback.", name, arrOffsetBytes, lengthBytes);
-                            usedDirectNio = false;
+                            log.warn("SAVE [{}]: Direct NIO buffer not available (buffer.asNio() returned null). Using fallback.", name);
                         }
                     } else {
-                        log.warn("SAVE [{}]: Direct NIO buffer not available (buffer.asNio() returned null). Using fallback.", name);
-                        usedDirectNio = false;
+                        log.info("SAVE [{}]: Variable offset/length (BufferOffset={}, Length={}) exceeds Integer.MAX_VALUE; using chunked native-pointer write.", name, arrOffsetBytes, lengthBytes);
                     }
 
                     if (!usedDirectNio) {
-                        log.warn("SAVE [{}]: Using chunked fallback write path. Attempting NIO write per chunk with NATIVE ORDER.", name);
                         long bytesWritten = 0;
+                        // Fast contiguous native-pointer chunked path: supports >2 GiB tensors (e.g. 11.5 GiB
+                        // packed Qwen4 PLE) with 64-bit pointer offsets, zero reshape(length) 9B-dim limit hits,
+                        // and zero per-chunk NDArray dup allocations.
+                        Pointer rawPtr = (!arr.isView() && arr.elementWiseStride() == 1) ? buffer.pointer() : null;
+                        if (rawPtr != null && rawPtr.address() != 0L) {
+                            Nd4j.getAffinityManager().ensureLocation(arr, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+                            rawPtr = buffer.pointer();
+                            int bounceBytes = (int) Math.min(64L * 1024L * 1024L, lengthBytes);
+                            ByteBuffer bounce = ByteBuffer.allocateDirect(bounceBytes);
+                            BytePointer dstPtr = new BytePointer(bounce);
+                            BytePointer srcPtr = new BytePointer(rawPtr);
+                            while (bytesWritten < lengthBytes) {
+                                int cLen = (int) Math.min(bounceBytes, lengthBytes - bytesWritten);
+                                srcPtr.position(arrOffsetBytes + bytesWritten);
+                                Pointer.memcpy(dstPtr, srcPtr, cLen);
+                                bounce.position(0);
+                                bounce.limit(cLen);
+                                writeFully(channel, bounce, currentWriteOffset + bytesWritten, "raw array pointer chunk for " + name);
+                                bytesWritten += cLen;
+                            }
+                            if (bytesWritten != lengthBytes) {
+                                throw new IOException("Pointer chunked write incomplete for " + name + ". Expected: " + lengthBytes + ", Written: " + bytesWritten);
+                            }
+                            currentWriteOffset += lengthBytes;
+                            raf.seek(currentWriteOffset);
+                            log.debug("SAVE [{}]: Contiguous native-pointer chunked write completed ({} bytes).", name, bytesWritten);
+                        } else {
+                        log.warn("SAVE [{}]: Using chunked fallback write path. Attempting NIO write per chunk with NATIVE ORDER.", name);
                         long sourceElementOffset = arr.offset();
                         long totalElementsInArray = arr.length();
                         long fallbackWriteStartTime = System.currentTimeMillis();
@@ -1266,6 +1290,7 @@ public class SameDiffSerializer {
                         currentWriteOffset += lengthBytes;
                         raf.seek(currentWriteOffset);
                         log.debug("SAVE [{}]: Fallback chunking write path completed successfully ({} bytes).", name, bytesWritten);
+                        }
                     }
 
                     raf.seek(currentWriteOffset);
