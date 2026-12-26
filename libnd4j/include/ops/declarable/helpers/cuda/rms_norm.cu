@@ -81,22 +81,23 @@ SD_DEVICE SD_INLINE void rmsUnpack8ToFloat(uint4 raw, float (&out)[8]) {
     const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
-        const unsigned short lo = static_cast<unsigned short>(w[p] & 0xFFFFu);
-        const unsigned short hi = static_cast<unsigned short>(w[p] >> 16);
 #if defined(HAS_FLOAT16)
         if constexpr (std::is_same<T, float16>::value) {
-            out[p * 2 + 0] = __half2float(__ushort_as_half(lo));
-            out[p * 2 + 1] = __half2float(__ushort_as_half(hi));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&w[p]));
+            out[p * 2 + 0] = f2.x;
+            out[p * 2 + 1] = f2.y;
             continue;
         }
 #endif
 #if defined(HAS_BFLOAT16)
         if constexpr (std::is_same<T, bfloat16>::value) {
-            out[p * 2 + 0] = __uint_as_float(static_cast<unsigned int>(lo) << 16);
-            out[p * 2 + 1] = __uint_as_float(static_cast<unsigned int>(hi) << 16);
+            out[p * 2 + 0] = __uint_as_float((w[p] & 0xFFFFu) << 16);
+            out[p * 2 + 1] = __uint_as_float(w[p] & 0xFFFF0000u);
             continue;
         }
 #endif
+        const unsigned short lo = static_cast<unsigned short>(w[p] & 0xFFFFu);
+        const unsigned short hi = static_cast<unsigned short>(w[p] >> 16);
         T t0, t1;
         memcpy(&t0, &lo, 2);
         memcpy(&t1, &hi, 2);
@@ -111,22 +112,23 @@ SD_DEVICE SD_INLINE void rmsUnpack4ToFloat(uint2 raw, float (&out)[4]) {
     const uint32_t w[2] = {raw.x, raw.y};
 #pragma unroll
     for (int p = 0; p < 2; ++p) {
-        const unsigned short lo = static_cast<unsigned short>(w[p] & 0xFFFFu);
-        const unsigned short hi = static_cast<unsigned short>(w[p] >> 16);
 #if defined(HAS_FLOAT16)
         if constexpr (std::is_same<T, float16>::value) {
-            out[p * 2 + 0] = __half2float(__ushort_as_half(lo));
-            out[p * 2 + 1] = __half2float(__ushort_as_half(hi));
+            const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&w[p]));
+            out[p * 2 + 0] = f2.x;
+            out[p * 2 + 1] = f2.y;
             continue;
         }
 #endif
 #if defined(HAS_BFLOAT16)
         if constexpr (std::is_same<T, bfloat16>::value) {
-            out[p * 2 + 0] = __uint_as_float(static_cast<unsigned int>(lo) << 16);
-            out[p * 2 + 1] = __uint_as_float(static_cast<unsigned int>(hi) << 16);
+            out[p * 2 + 0] = __uint_as_float((w[p] & 0xFFFFu) << 16);
+            out[p * 2 + 1] = __uint_as_float(w[p] & 0xFFFF0000u);
             continue;
         }
 #endif
+        const unsigned short lo = static_cast<unsigned short>(w[p] & 0xFFFFu);
+        const unsigned short hi = static_cast<unsigned short>(w[p] >> 16);
         T t0, t1;
         memcpy(&t0, &lo, 2);
         memcpy(&t1, &hi, 2);
@@ -175,6 +177,189 @@ SD_DEVICE SD_INLINE uint4 rmsPack8FromFloat(const float (&in)[8]) {
         rmsPackPair16FromFloat<Z>(in[2], in[3]),
         rmsPackPair16FromFloat<Z>(in[4], in[5]),
         rmsPackPair16FromFloat<Z>(in[6], in[7]));
+}
+
+// Dedicated 6-CTA/SM pure dense-C 16-bit vec8 bit-exact RMSNorm kernel (no skip/hidden,
+// cols % 8 == 0, 16B aligned x/z). Splitting from monolithic rmsNormDenseBitExactKernel lowers
+// registers to <=40 (6 CTAs/SM = 1536 threads/SM on sm_121 with 10-13 KB SMEM/CTA) and streams
+// x/z via 128-bit __ldcs/__stcs (safe even for in-place x == z because __syncthreads separates
+// all loads from all stores) while preserving the exact ascending i = tid + k*256 sumSq order.
+template <typename T, typename G, typename Z>
+SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
+    const T* x, const G* __restrict__ g, Z* z,
+    LongType rows, LongType cols, double epsilon) {
+    static_assert(sizeof(T) == 2 && sizeof(Z) == 2, "rmsNormDenseVec8PureKernel requires 2-byte T/Z");
+    extern __shared__ double rmsShared[];
+    float* scratch = reinterpret_cast<float*>(rmsShared);
+    __shared__ float inv;
+    const LongType bd = static_cast<LongType>(blockDim.x);
+    const LongType tid = static_cast<LongType>(threadIdx.x);
+    const LongType reduceElems = ((bd / RMS_WARP_SIZE) + 3) & ~static_cast<LongType>(3);
+    T* sRowT = reinterpret_cast<T*>(scratch + reduceElems);
+    uint4* sVec = reinterpret_cast<uint4*>(sRowT);
+    const LongType vecCols = cols >> 3;
+    const LongType bd2 = bd << 1;
+    const LongType step4 = bd << 2;
+
+    for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
+        const LongType off = row * cols;
+        const uint4* xVec = reinterpret_cast<const uint4*>(x + off);
+        uint4* zVec = reinterpret_cast<uint4*>(z + off);
+
+        LongType v = tid;
+        for (; v + bd < vecCols; v += bd2) {
+            const uint4 r0 = __ldcs(xVec + v);
+            const uint4 r1 = __ldcs(xVec + v + bd);
+            sVec[v]      = r0;
+            sVec[v + bd] = r1;
+        }
+        if (v < vecCols) {
+            sVec[v] = __ldcs(xVec + v);
+        }
+        __syncthreads();
+
+        float sumSq = 0.0f;
+        LongType i = tid;
+        for (; i + bd * 3 < cols; i += step4) {
+            const float a0 = static_cast<float>(sRowT[i]);
+            const float a1 = static_cast<float>(sRowT[i + bd]);
+            const float a2 = static_cast<float>(sRowT[i + bd * 2]);
+            const float a3 = static_cast<float>(sRowT[i + bd * 3]);
+            sumSq += a0 * a0;
+            sumSq += a1 * a1;
+            sumSq += a2 * a2;
+            sumSq += a3 * a3;
+        }
+        for (; i < cols; i += bd) {
+            const float a = static_cast<float>(sRowT[i]);
+            sumSq += a * a;
+        }
+
+        const float total = sd::device::blockReduceSum(sumSq, scratch);
+        if (threadIdx.x == 0)
+            inv = 1.0f / math::sd_sqrt<float, float>(total / static_cast<float>(cols) + static_cast<float>(epsilon));
+        __syncthreads();
+        const float invVal = inv;
+
+        if (g != nullptr) {
+            for (LongType u = tid; u < vecCols; u += bd) {
+                float af[8], g0[4], g1[4];
+                rmsUnpack8ToFloat<T>(sVec[u], af);
+                rmsLoadGamma4<G, float>(g + (u << 3) + 0, g0);
+                rmsLoadGamma4<G, float>(g + (u << 3) + 4, g1);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    af[k]     = af[k]     * invVal * g0[k];
+                    af[k + 4] = af[k + 4] * invVal * g1[k];
+                }
+                __stcs(zVec + u, rmsPack8FromFloat<Z>(af));
+            }
+        } else {
+            for (LongType u = tid; u < vecCols; u += bd) {
+                float af[8];
+                rmsUnpack8ToFloat<T>(sVec[u], af);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) af[k] = af[k] * invVal;
+                __stcs(zVec + u, rmsPack8FromFloat<Z>(af));
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
+}
+
+// Dedicated zero-spill dense-C 16-bit vec8 bit-exact Skip-RMSNorm kernel (skip != nullptr,
+// cols % 8 == 0, 16B aligned x/skip/z/hidden). Splitting from monolithic rmsNormDenseBitExactKernel
+// eliminates the float16 STACK:8 local spill and enables 128-bit __ldcs/__stcs even for in-place
+// residual updates (hidden == skip or hidden == x) where each thread reads before writing its own v.
+template <typename T, typename G, typename Z>
+SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
+    const T* x, const G* __restrict__ g, Z* z,
+    const T* skip, T* hidden,
+    LongType rows, LongType cols, double epsilon, bool streamLoad) {
+    static_assert(sizeof(T) == 2 && sizeof(Z) == 2, "rmsNormDenseVec8SkipKernel requires 2-byte T/Z");
+    extern __shared__ double rmsShared[];
+    float* scratch = reinterpret_cast<float*>(rmsShared);
+    __shared__ float inv;
+    const LongType bd = static_cast<LongType>(blockDim.x);
+    const LongType tid = static_cast<LongType>(threadIdx.x);
+    const LongType reduceElems = ((bd / RMS_WARP_SIZE) + 3) & ~static_cast<LongType>(3);
+    float* sRowAcc = scratch + reduceElems;
+    float4* sAccVec = reinterpret_cast<float4*>(sRowAcc);
+    const LongType vecCols = cols >> 3;
+    const LongType step4 = bd << 2;
+
+    for (LongType row = blockIdx.x; row < rows; row += gridDim.x) {
+        const LongType off = row * cols;
+        const uint4* xVec = reinterpret_cast<const uint4*>(x + off);
+        const uint4* sVec = reinterpret_cast<const uint4*>(skip + off);
+        uint4* hVec = hidden != nullptr ? reinterpret_cast<uint4*>(hidden + off) : nullptr;
+        uint4* zVec = reinterpret_cast<uint4*>(z + off);
+
+        for (LongType v = tid; v < vecCols; v += bd) {
+            const uint4 rx = streamLoad ? __ldcs(xVec + v) : xVec[v];
+            const uint4 rs = streamLoad ? __ldcs(sVec + v) : sVec[v];
+            float xf[8], sf[8];
+            rmsUnpack8ToFloat<T>(rx, xf);
+            rmsUnpack8ToFloat<T>(rs, sf);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) xf[k] += sf[k];
+            sAccVec[(v << 1) + 0] = make_float4(xf[0], xf[1], xf[2], xf[3]);
+            sAccVec[(v << 1) + 1] = make_float4(xf[4], xf[5], xf[6], xf[7]);
+            if (hVec != nullptr) __stcs(hVec + v, rmsPack8FromFloat<T>(xf));
+        }
+        __syncthreads();
+
+        float sumSq = 0.0f;
+        LongType i = tid;
+        for (; i + bd * 3 < cols; i += step4) {
+            const float a0 = sRowAcc[i];
+            const float a1 = sRowAcc[i + bd];
+            const float a2 = sRowAcc[i + bd * 2];
+            const float a3 = sRowAcc[i + bd * 3];
+            sumSq += a0 * a0;
+            sumSq += a1 * a1;
+            sumSq += a2 * a2;
+            sumSq += a3 * a3;
+        }
+        for (; i < cols; i += bd) {
+            const float a = sRowAcc[i];
+            sumSq += a * a;
+        }
+
+        const float total = sd::device::blockReduceSum(sumSq, scratch);
+        if (threadIdx.x == 0)
+            inv = 1.0f / math::sd_sqrt<float, float>(total / static_cast<float>(cols) + static_cast<float>(epsilon));
+        __syncthreads();
+        const float invVal = inv;
+
+        if (g != nullptr) {
+            for (LongType u = tid; u < vecCols; u += bd) {
+                const float4 a0 = sAccVec[(u << 1) + 0];
+                const float4 a1 = sAccVec[(u << 1) + 1];
+                float g0[4], g1[4];
+                rmsLoadGamma4<G, float>(g + (u << 3) + 0, g0);
+                rmsLoadGamma4<G, float>(g + (u << 3) + 4, g1);
+                float outF[8] = {
+                    a0.x * invVal * g0[0], a0.y * invVal * g0[1],
+                    a0.z * invVal * g0[2], a0.w * invVal * g0[3],
+                    a1.x * invVal * g1[0], a1.y * invVal * g1[1],
+                    a1.z * invVal * g1[2], a1.w * invVal * g1[3]
+                };
+                __stcs(zVec + u, rmsPack8FromFloat<Z>(outF));
+            }
+        } else {
+            for (LongType u = tid; u < vecCols; u += bd) {
+                const float4 a0 = sAccVec[(u << 1) + 0];
+                const float4 a1 = sAccVec[(u << 1) + 1];
+                float outF[8] = {
+                    a0.x * invVal, a0.y * invVal, a0.z * invVal, a0.w * invVal,
+                    a1.x * invVal, a1.y * invVal, a1.z * invVal, a1.w * invVal
+                };
+                __stcs(zVec + u, rmsPack8FromFloat<Z>(outF));
+            }
+        }
+        if (row + gridDim.x < rows) __syncthreads();
+    }
 }
 
 // Lean bit-exact kernel for dense-C or 2-level strided rows with unit gamma stride and no bias
@@ -1058,6 +1243,66 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
                                      (rowAccBytes <= 32768u) && (reduceBytes + rowAccBytes <= maxShared);
         const size_t denseShared =
             reduceBytes + (useSharedRowT ? rowTBytes : (useSharedRowAcc ? rowAccBytes : 0u));
+        if constexpr (sizeof(T) == 2 && sizeof(Z) == 2 && std::is_same<AccT, float>::value) {
+            const auto* xPtr = static_cast<const T*>(input->specialBuffer());
+            const auto* gPtr = gamma != nullptr ? static_cast<const G*>(gamma->specialBuffer()) : nullptr;
+            auto* zPtr = static_cast<Z*>(output->specialBuffer());
+            const auto* sPtr = skip != nullptr ? static_cast<const T*>(skip->specialBuffer()) : nullptr;
+            auto* hPtr = hidden != nullptr ? static_cast<T*>(hidden->specialBuffer()) : nullptr;
+            const bool gAligned = (gPtr == nullptr) || (!std::is_same<G, float>::value) ||
+                                  ((reinterpret_cast<uintptr_t>(gPtr) & 15u) == 0u);
+            const bool baseAligned = xDenseEff && zDenseEff && ((cols & 7) == 0) && gAligned &&
+                                     ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) &&
+                                     ((reinterpret_cast<uintptr_t>(zPtr) & 15u) == 0u);
+            if (baseAligned && useSharedRowT && sPtr == nullptr && hPtr == nullptr) {
+                if (denseShared > 8192u) {
+                    static bool configuredPureCarveout[16] = {};
+                    const int dev = context->getDeviceID();
+                    if (dev >= 0 && dev < 16 && !configuredPureCarveout[dev]) {
+                        cudaFuncSetAttribute(rmsNormDenseVec8PureKernel<T, G, Z>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared);
+                        configuredPureCarveout[dev] = true;
+                    }
+                }
+                rmsNormDenseVec8PureKernel<T, G, Z><<<blocks, dims.y, denseShared, *stream>>>(
+                    xPtr, gPtr, zPtr, rows, cols, epsilon);
+                if (!DebugHelper::streamIsBeingCaptured(stream)) {
+                    DebugHelper::checkGlobalErrorCode("rmsNormDenseVec8PureKernel failed");
+                }
+                return;
+            }
+            if (baseAligned && useSharedRowAcc && sPtr != nullptr &&
+                ((reinterpret_cast<uintptr_t>(sPtr) & 15u) == 0u) &&
+                (hPtr == nullptr || ((reinterpret_cast<uintptr_t>(hPtr) & 15u) == 0u))) {
+                const uintptr_t xAddr = reinterpret_cast<uintptr_t>(xPtr);
+                const uintptr_t sAddr = reinterpret_cast<uintptr_t>(sPtr);
+                const uintptr_t hAddr = reinterpret_cast<uintptr_t>(hPtr);
+                const size_t totalBytes = static_cast<size_t>(rows) * static_cast<size_t>(cols) * sizeof(T);
+                auto exactOrDisjoint = [&](uintptr_t a, uintptr_t b) -> bool {
+                    if (a == b) return true;
+                    return (a > b) ? ((a - b) >= totalBytes) : ((b - a) >= totalBytes);
+                };
+                const bool streamLoad = (hPtr == nullptr) ||
+                                        (exactOrDisjoint(hAddr, xAddr) && exactOrDisjoint(hAddr, sAddr));
+                if (denseShared > 8192u) {
+                    static bool configuredSkipCarveout[16] = {};
+                    const int dev = context->getDeviceID();
+                    if (dev >= 0 && dev < 16 && !configuredSkipCarveout[dev]) {
+                        cudaFuncSetAttribute(rmsNormDenseVec8SkipKernel<T, G, Z>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             cudaSharedmemCarveoutMaxShared);
+                        configuredSkipCarveout[dev] = true;
+                    }
+                }
+                rmsNormDenseVec8SkipKernel<T, G, Z><<<blocks, dims.y, denseShared, *stream>>>(
+                    xPtr, gPtr, zPtr, sPtr, hPtr, rows, cols, epsilon, streamLoad);
+                if (!DebugHelper::streamIsBeingCaptured(stream)) {
+                    DebugHelper::checkGlobalErrorCode("rmsNormDenseVec8SkipKernel failed");
+                }
+                return;
+            }
+        }
         if (denseShared > 8192u) {
             static bool configuredCarveout[16] = {};
             const int dev = context->getDeviceID();
