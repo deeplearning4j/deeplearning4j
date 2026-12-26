@@ -3341,7 +3341,7 @@ static SD_DEVICE SD_INLINE void ggmlComputeUe8m0Scale(float bMax, uint8_t& ue8m0
     invScaleOut = __uint_as_float((254u - exp) << 23);
 }
 
-SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
+SD_KERNEL __launch_bounds__(256, 5) static void ggmlQ4KDequantToMxfp8Kernel(
     const uint8_t* __restrict__ wBytes,
     uint8_t* __restrict__ wFp8Out,
     uint8_t* __restrict__ wScaleSwizzledOut,
@@ -3427,7 +3427,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
             // converting & emitting STG.64 for the current block (hides LPDDR5X read latency).
             LongType curBlkIdx = (rowBase + warp) * numBlocks + static_cast<LongType>(b);
             const uint8_t* curBlk = wBytes + curBlkIdx * 144;
-            uint4 curHdr = __ldcs(reinterpret_cast<const uint4*>(curBlk));
+            uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(curBlk));
             uint32_t curQ4 = __ldcs(reinterpret_cast<const uint32_t*>(curBlk + qsOff));
             const LongType stride8 = numBlocks << 3;
             const LongType stride8Bytes = stride8 * 144;
@@ -3438,7 +3438,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
                 uint32_t nextQ4;
                 if (step + 1 < 16) {
                     const uint8_t* nextBlk = curBlk + stride8Bytes;
-                    nextHdr = __ldcs(reinterpret_cast<const uint4*>(nextBlk));
+                    nextHdr = __ldg(reinterpret_cast<const uint4*>(nextBlk));
                     nextQ4 = __ldcs(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
                 }
                 float ds0, dm0, ds1, dm1;
@@ -3479,7 +3479,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantToMxfp8Kernel(
     }
 }
 
-SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantToMxfp8Kernel(
+SD_KERNEL __launch_bounds__(256, 5) static void ggmlQ6KDequantToMxfp8Kernel(
     const uint8_t* __restrict__ wBytes,
     uint8_t* __restrict__ wFp8Out,
     uint8_t* __restrict__ wScaleSwizzledOut,
@@ -4282,7 +4282,10 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     if (!wAlreadyDequanted) {
         const LongType numBlocks = static_cast<LongType>(K >> 8);
         const LongType totalWTiles = (paddedN >> 7) * numBlocks;
-        const unsigned int maxWBlocks = static_cast<unsigned int>(qmatmulDeviceSmCount(device)) * 32u;
+        // Launch 1 CTA per 128x256 tile directly (up to 65535) so large Gemma-4/EXAONE matrices
+        // (e.g. 3528 tiles) load-balance smoothly across SMs without 2-vs-3 persistent-loop tail
+        // imbalance and skip the second loop-wrap __syncthreads().
+        constexpr unsigned int maxWBlocks = 65535u;
         const unsigned int wBlocks = totalWTiles < maxWBlocks
             ? static_cast<unsigned int>(totalWTiles > 0 ? totalWTiles : 1)
             : maxWBlocks;
