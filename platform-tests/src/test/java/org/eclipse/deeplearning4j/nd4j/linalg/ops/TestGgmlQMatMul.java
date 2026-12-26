@@ -956,4 +956,87 @@ public class TestGgmlQMatMul {
             Nd4j.getEnvironment().setEnableBlas(prevBlas);
         }
     }
+
+    /**
+     * Round 125 parity gate for vectorized 4x-unrolled Q5_K & 4-block Q8_0 warp decode
+     * and 4-warp K-split decode kernels (both BF16->BF16 and BF16->FP32, plus tail blocks).
+     */
+    @Test
+    void testRound125Q5KAndQ8_0VectorizedWarpAndSplitK() {
+        java.util.Random rng = new java.util.Random(1252026L);
+
+        // 1. Q5_K (qType=9, bpb=176, epb=256): SplitK (N=64, K=3072), 4x-Warp (N=2560, K=3072),
+        //    plus tail super-blocks (K=1280 = 5 blocks = 4 + 1) and BM=4 (M=4, K=512, N=64).
+        int[][] q5Cases = {
+                {1, 3072,   64},  // ggmlQMatMulQ5KSplitKKernel (M=1, N<=2048, numBlocks=12)
+                {1, 3072, 2560},  // ggmlQMatMulQ5KWarpKernel BM=1 4x-unrolled (numBlocks=12)
+                {1, 1280, 2560},  // ggmlQMatMulQ5KWarpKernel BM=1 with 4 + 1 tail super-block
+                {4,  512,   64},  // ggmlQMatMulQ5KWarpKernel BM=4
+        };
+        for (int[] c : q5Cases) {
+            int M = c[0], K = c[1], N = c[2];
+            int numBlocks = K / 256;
+            byte[] raw = new byte[N * numBlocks * 176];
+            rng.nextBytes(raw);
+            for (int b = 0; b < N * numBlocks; b++) {
+                int off = b * 176;
+                raw[off]     = 0x00; raw[off + 1] = 0x18; // d ~ 0.0039
+                raw[off + 2] = 0x00; raw[off + 3] = 0x18; // dmin ~ 0.0039
+            }
+            try (INDArray wU8 = Nd4j.createFromArray(raw);
+                 INDArray wF = Nd4j.exec(new GGMLDequantize(wU8, 9, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray wFT = wF.transpose().dup('c')) {
+                for (int outCode : new int[]{GgmlQMatMul.OUTPUT_BFLOAT16, GgmlQMatMul.OUTPUT_FLOAT32}) {
+                    try (INDArray x = Nd4j.rand(DataType.FLOAT, M, K).sub(0.5f).mul(0.25f).castTo(DataType.BFLOAT16);
+                         INDArray ref = x.castTo(DataType.FLOAT).mmul(wFT);
+                         INDArray got = Nd4j.exec(new GgmlQMatMul(x, wU8, 9, N, K, outCode))[0]) {
+                        Assertions.assertFalse(got.isNaN().any(), "Q5_K NaN M=" + M + " K=" + K + " N=" + N + " out=" + outCode);
+                        double maxAbs = Transforms.abs(got.castTo(DataType.FLOAT).sub(ref)).maxNumber().doubleValue();
+                        double maxRef = Math.max(1.0, Transforms.abs(ref).maxNumber().doubleValue());
+                        double tol = (outCode == GgmlQMatMul.OUTPUT_BFLOAT16) ? 1.5e-2 : 2e-3;
+                        Assertions.assertTrue(maxAbs / maxRef < tol,
+                                String.format("Q5_K M=%d K=%d N=%d out=%d relErr=%.6f (maxAbs=%.6f maxRef=%.6f)",
+                                        M, K, N, outCode, maxAbs / maxRef, maxAbs, maxRef));
+                    }
+                }
+            }
+        }
+
+        // 2. Q8_0 (qType=4, bpb=34, epb=32): SplitK (N=768, K=3072 and tail K=1056=33 blocks),
+        //    4-block Warp (N=2560, K=3072 and tail K=160=5 blocks), and BM=4.
+        int[][] q8Cases = {
+                {1, 3072,  768},  // ggmlQMatMulQ8_0SplitKKernel (numBlocks=96)
+                {1, 1056,  128},  // ggmlQMatMulQ8_0SplitKKernel with 33 = 8*4 + 1 tail block
+                {1, 3072, 2560},  // ggmlQMatMulQ8_0WarpKernel BM=1 8-block unroll (numBlocks=96)
+                {1,  160, 2560},  // ggmlQMatMulQ8_0WarpKernel BM=1 with 5 = 4 + 1 tail block
+                {4,  512,   64},  // ggmlQMatMulQ8_0WarpKernel BM=4
+        };
+        for (int[] c : q8Cases) {
+            int M = c[0], K = c[1], N = c[2];
+            int numBlocks = K / 32;
+            byte[] raw = new byte[N * numBlocks * 34];
+            rng.nextBytes(raw);
+            for (int b = 0; b < N * numBlocks; b++) {
+                int off = b * 34;
+                raw[off] = 0x00; raw[off + 1] = 0x18; // d ~ 0.0039
+            }
+            try (INDArray wU8 = Nd4j.createFromArray(raw);
+                 INDArray wF = Nd4j.exec(new GGMLDequantize(wU8, QUANT_Q8_0, DataType.FLOAT, new long[]{N, K}))[0];
+                 INDArray wFT = wF.transpose().dup('c')) {
+                for (int outCode : new int[]{GgmlQMatMul.OUTPUT_BFLOAT16, GgmlQMatMul.OUTPUT_FLOAT32}) {
+                    try (INDArray x = Nd4j.rand(DataType.FLOAT, M, K).sub(0.5f).mul(0.25f).castTo(DataType.BFLOAT16);
+                         INDArray ref = x.castTo(DataType.FLOAT).mmul(wFT);
+                         INDArray got = Nd4j.exec(new GgmlQMatMul(x, wU8, QUANT_Q8_0, N, K, outCode))[0]) {
+                        Assertions.assertFalse(got.isNaN().any(), "Q8_0 NaN M=" + M + " K=" + K + " N=" + N + " out=" + outCode);
+                        double maxAbs = Transforms.abs(got.castTo(DataType.FLOAT).sub(ref)).maxNumber().doubleValue();
+                        double maxRef = Math.max(1.0, Transforms.abs(ref).maxNumber().doubleValue());
+                        double tol = (outCode == GgmlQMatMul.OUTPUT_BFLOAT16) ? 1.5e-2 : 2e-3;
+                        Assertions.assertTrue(maxAbs / maxRef < tol,
+                                String.format("Q8_0 M=%d K=%d N=%d out=%d relErr=%.6f (maxAbs=%.6f maxRef=%.6f)",
+                                        M, K, N, outCode, maxAbs / maxRef, maxAbs, maxRef));
+                    }
+                }
+            }
+        }
+    }
 }
