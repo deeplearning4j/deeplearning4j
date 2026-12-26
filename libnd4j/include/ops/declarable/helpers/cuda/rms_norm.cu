@@ -1058,7 +1058,7 @@ static void launchRmsNorm(LaunchContext* context, NDArray* input, NDArray* gamma
                                      (rowAccBytes <= 32768u) && (reduceBytes + rowAccBytes <= maxShared);
         const size_t denseShared =
             reduceBytes + (useSharedRowT ? rowTBytes : (useSharedRowAcc ? rowAccBytes : 0u));
-        if (denseShared > 12288u) {
+        if (denseShared > 8192u) {
             static bool configuredCarveout[16] = {};
             const int dev = context->getDeviceID();
             if (dev >= 0 && dev < 16 && !configuredCarveout[dev]) {
