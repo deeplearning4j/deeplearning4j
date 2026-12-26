@@ -2983,26 +2983,61 @@ SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
         }
 
         // Store Kt_tile directly to global Kt (Qeff eliminated algebraically; Kernel B uses M and Q).
-        const bool ktVec2 = ((Dk & 1) == 0) && ((reinterpret_cast<uintptr_t>(Kt) & 7u) == 0u);
-        #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
-            const int r0 = iBase + g;
-            const int r1 = iBase + g + 8;
-            const int c0 = cBase32 + nt * 8 + t * 2;
-            const int c1 = c0 + 1;
-            if (ktVec2 && d0 + c1 < Dk) {
-                __stcs(reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r0) * Dk + d0 + c0),
-                       make_float2(accKt[nt][0], accKt[nt][1]));
-                __stcs(reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r1) * Dk + d0 + c0),
-                       make_float2(accKt[nt][2], accKt[nt][3]));
-            } else {
-                if (d0 + c0 < Dk) {
-                    Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] = accKt[nt][0];
-                    Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c0] = accKt[nt][2];
+        if constexpr (!kDual) {
+            // !kDual Scan Step B1 immediately narrows Kt to 10-bit TF32; storing Kt in 10-bit FP16
+            // halves Kt DRAM write + 4x Scan read traffic (-314MB/layer at L=2048, H=48) with matching 10-bit precision.
+            uint16_t* Kt16 = reinterpret_cast<uint16_t*>(Kt);
+            const bool kt16Vec2 = ((Dk & 1) == 0) && ((reinterpret_cast<uintptr_t>(Kt16) & 3u) == 0u);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int r0 = iBase + g;
+                const int r1 = iBase + g + 8;
+                const int c0 = cBase32 + nt * 8 + t * 2;
+                const int c1 = c0 + 1;
+                if (kt16Vec2 && d0 + c1 < Dk) {
+                    const __half2 h0 = __floats2half2_rn(accKt[nt][0], accKt[nt][1]);
+                    const __half2 h1 = __floats2half2_rn(accKt[nt][2], accKt[nt][3]);
+                    __stcs(reinterpret_cast<uint32_t*>(Kt16 + kt_base + static_cast<LongType>(r0) * Dk + d0 + c0),
+                           *reinterpret_cast<const uint32_t*>(&h0));
+                    __stcs(reinterpret_cast<uint32_t*>(Kt16 + kt_base + static_cast<LongType>(r1) * Dk + d0 + c0),
+                           *reinterpret_cast<const uint32_t*>(&h1));
+                } else {
+                    if (d0 + c0 < Dk) {
+                        Kt16[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] =
+                            __half_as_ushort(__float2half_rn(accKt[nt][0]));
+                        Kt16[kt_base + static_cast<LongType>(r1) * Dk + d0 + c0] =
+                            __half_as_ushort(__float2half_rn(accKt[nt][2]));
+                    }
+                    if (d0 + c1 < Dk) {
+                        Kt16[kt_base + static_cast<LongType>(r0) * Dk + d0 + c1] =
+                            __half_as_ushort(__float2half_rn(accKt[nt][1]));
+                        Kt16[kt_base + static_cast<LongType>(r1) * Dk + d0 + c1] =
+                            __half_as_ushort(__float2half_rn(accKt[nt][3]));
+                    }
                 }
-                if (d0 + c1 < Dk) {
-                    Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c1] = accKt[nt][1];
-                    Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c1] = accKt[nt][3];
+            }
+        } else {
+            const bool ktVec2 = ((Dk & 1) == 0) && ((reinterpret_cast<uintptr_t>(Kt) & 7u) == 0u);
+            #pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                const int r0 = iBase + g;
+                const int r1 = iBase + g + 8;
+                const int c0 = cBase32 + nt * 8 + t * 2;
+                const int c1 = c0 + 1;
+                if (ktVec2 && d0 + c1 < Dk) {
+                    __stcs(reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r0) * Dk + d0 + c0),
+                           make_float2(accKt[nt][0], accKt[nt][1]));
+                    __stcs(reinterpret_cast<float2*>(Kt + kt_base + static_cast<LongType>(r1) * Dk + d0 + c0),
+                           make_float2(accKt[nt][2], accKt[nt][3]));
+                } else {
+                    if (d0 + c0 < Dk) {
+                        Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c0] = accKt[nt][0];
+                        Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c0] = accKt[nt][2];
+                    }
+                    if (d0 + c1 < Dk) {
+                        Kt[kt_base + static_cast<LongType>(r0) * Dk + d0 + c1] = accKt[nt][1];
+                        Kt[kt_base + static_cast<LongType>(r1) * Dk + d0 + c1] = accKt[nt][3];
+                    }
                 }
             }
         }
@@ -3222,18 +3257,27 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             constexpr int kTile16Floats  = GDN_CHUNK * GDN_MMA_K16_STRIDE;     // 1,280
 
             // Overlap stage-0 Kt+Q fetch with r_s/eg_s expf computation.
+            const uint16_t* Kt16 = reinterpret_cast<const uint16_t*>(Kt);
+            uint2 ktHalfPref0 = make_uint2(0u, 0u);
             if (useDoubleBufB1) {
                 float* ktDst0 = tile_s;
                 float* qDst0  = tile_s + kTile16Floats;
-                gdnCpAsyncCg16(ktDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16,
-                               Kt + io_off * Dk + static_cast<LongType>(i16) * Dk + d4_16, 16);
+                if constexpr (!kDual) {
+                    ktHalfPref0 = __ldg(reinterpret_cast<const uint2*>(
+                        Kt16 + io_off * Dk + static_cast<LongType>(i16) * Dk + d4_16));
+                } else {
+                    gdnCpAsyncCg16(ktDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16,
+                                   Kt + io_off * Dk + static_cast<LongType>(i16) * Dk + d4_16, 16);
+                }
                 if constexpr (std::is_same<T, float>::value) {
                     const void* qSrc0 = (i16 < tt)
                         ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d4_16)
                         : static_cast<const void*>(q_bh);
                     gdnCpAsyncCg16(qDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc0, (i16 < tt) ? 16 : 0);
                 }
-                gdnCpAsyncCommit();
+                if constexpr (kDual || std::is_same<T, float>::value) {
+                    gdnCpAsyncCommit();
+                }
                 if constexpr (kIsHalfT) {
                     *reinterpret_cast<float4*>(qDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16) = (i16 < tt)
                         ? gdnLoadHalf4AsFloat4<T>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d4_16)
@@ -3249,12 +3293,20 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                 eg_s[tid] = __expf(lv);
             }
             if (useDoubleBufB1) {
-                gdnCpAsyncWait<0>();
+                if constexpr (!kDual) {
+                    const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPref0.x));
+                    const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPref0.y));
+                    *reinterpret_cast<float4*>(tile_s + i16 * GDN_MMA_K16_STRIDE + d4_16) =
+                        make_float4(h01.x, h01.y, h23.x, h23.y);
+                }
+                if constexpr (kDual || std::is_same<T, float>::value) {
+                    gdnCpAsyncWait<0>();
+                }
             }
             __syncthreads();
 
             // ---- Fused B1 (Kt @ S) + B2b (Q @ S) in ONE pass over S_s ----
-            // Double-buffer 64x16 tiles via cp.async.cg (Kt + FP32 Q) and coalesced uint2 (BF16/FP16 Q)
+            // Double-buffer 64x16 tiles via cp.async.cg (FP32 Q / dual Kt) and L2-cached uint2 FP16 Kt (!kDual)
             // so next-tile DRAM loads overlap 100% with current-tile Tensor Core MMAs.
             float accU[2][4] = {};
             float accQ[2][4] = {};
@@ -3264,19 +3316,27 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                     const int cur = step & 1;
                     const int nxt = cur ^ 1;
                     const LongType dt = static_cast<LongType>(step) << 4;
+                    uint2 ktHalfPrefNext = make_uint2(0u, 0u);
                     if (step + 1 < numSteps16) {
                         const LongType dtNext = dt + 16;
                         float* ktDst = tile_s + nxt * kStage16Floats;
                         float* qDst  = ktDst + kTile16Floats;
-                        gdnCpAsyncCg16(ktDst + i16 * GDN_MMA_K16_STRIDE + d4_16,
-                                       Kt + io_off * Dk + static_cast<LongType>(i16) * Dk + dtNext + d4_16, 16);
+                        if constexpr (!kDual) {
+                            ktHalfPrefNext = __ldg(reinterpret_cast<const uint2*>(
+                                Kt16 + io_off * Dk + static_cast<LongType>(i16) * Dk + dtNext + d4_16));
+                        } else {
+                            gdnCpAsyncCg16(ktDst + i16 * GDN_MMA_K16_STRIDE + d4_16,
+                                           Kt + io_off * Dk + static_cast<LongType>(i16) * Dk + dtNext + d4_16, 16);
+                        }
                         if constexpr (std::is_same<T, float>::value) {
                             const void* qSrc = (i16 < tt)
                                 ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d4_16)
                                 : static_cast<const void*>(q_bh);
                             gdnCpAsyncCg16(qDst + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc, (i16 < tt) ? 16 : 0);
                         }
-                        gdnCpAsyncCommit();
+                        if constexpr (kDual || std::is_same<T, float>::value) {
+                            gdnCpAsyncCommit();
+                        }
                         if constexpr (kIsHalfT) {
                             *reinterpret_cast<float4*>(qDst + i16 * GDN_MMA_K16_STRIDE + d4_16) = (i16 < tt)
                                 ? gdnLoadHalf4AsFloat4<T>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d4_16)
@@ -3308,7 +3368,16 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
                         }
                     }
                     if (step + 1 < numSteps16) {
-                        gdnCpAsyncWait<0>();
+                        if constexpr (!kDual) {
+                            float* ktDst = tile_s + nxt * kStage16Floats;
+                            const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPrefNext.x));
+                            const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPrefNext.y));
+                            *reinterpret_cast<float4*>(ktDst + i16 * GDN_MMA_K16_STRIDE + d4_16) =
+                                make_float4(h01.x, h01.y, h23.x, h23.y);
+                        }
+                        if constexpr (kDual || std::is_same<T, float>::value) {
+                            gdnCpAsyncWait<0>();
+                        }
                     }
                     __syncthreads();
                 }
@@ -3317,7 +3386,15 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
             for (LongType dt = 0; dt < Dk; dt += 32) {
                 const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
                 bool usedAsync = false;
-                if (tw == 32 && ktScanVec4) {
+                if constexpr (!kDual) {
+                    for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                        const int i  = p >> 5;
+                        const int dd = p & 31;
+                        tileKt_s[i * GDN_MMA_K32_STRIDE + dd] = (dd < tw)
+                            ? __half2float(__ushort_as_half(__ldg(Kt16 + io_off * Dk + static_cast<LongType>(i) * Dk + dt + dd)))
+                            : 0.0f;
+                    }
+                } else if (tw == 32 && ktScanVec4) {
                     for (int p4 = tid; p4 < (GDN_CHUNK * 32) / 4; p4 += 256) {
                         const int i  = p4 >> 3;
                         const int d4 = (p4 & 7) << 2;
@@ -4481,11 +4558,16 @@ static void gatedDeltaRuleFromArrays(
             const LongType H_qk = Q->sizeAt(2);
             qkNormRegionBytes = gdnAlign256(static_cast<size_t>(B * L * H_qk * D_k) * sizeof(T));
         }
+        const bool useDualMma = useMmaChunked && std::is_same<T, float>::value &&
+            (gdnForceDualTf32() || !sd::Environment::getInstance().cublasTf32Enabled() ||
+             CublasHelper::inDeterministicWindow());
         if (useMmaChunked) {
             // Compact MMA slab: Kt + U0 + M(64x64) + lcg (+ optional Q/K norm), zero workingState!
-            ktRegionBytes     = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_k) * sizeof(float));
+            // In single-TF32 (!useDualMma) mode, both Kt and M are stored in 10-bit FP16 (matching TF32 precision).
+            const size_t ktMBytes = useDualMma ? sizeof(float) : sizeof(uint16_t);
+            ktRegionBytes     = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_k) * ktMBytes);
             u0RegionBytes     = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * D_v) * sizeof(float));
-            mOrMu0RegionBytes = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * GDN_CHUNK) * sizeof(float));
+            mOrMu0RegionBytes = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK * GDN_CHUNK) * ktMBytes);
             lcgRegionBytes    = gdnAlign256(static_cast<size_t>(B * H * nC * GDN_CHUNK) * sizeof(float));
         } else {
             stateRegionBytes  = gdnAlign256(stateBytes);
