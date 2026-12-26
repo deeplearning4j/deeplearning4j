@@ -315,6 +315,13 @@ public interface OpExecutioner {
     Map<String, CustomOpDescriptor> getCustomOperations();
 
     /**
+     * Invalidates any cached custom-operation descriptor map so ops registered at runtime
+     * (e.g. via {@code KernelSpecSideLoader}) become visible on the next {@link #getCustomOperations()} call.
+     */
+    default void refreshCustomOperations() {
+    }
+
+    /**
      * This method executes given CustomOp
      *
      * PLEASE NOTE: You're responsible for input/output validation
