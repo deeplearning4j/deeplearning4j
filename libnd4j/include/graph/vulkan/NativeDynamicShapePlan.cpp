@@ -1704,8 +1704,9 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       if (bytes > 0) {
         const bool directHostToStaging =
             srcDb->deviceId() == device && srcDb->isPrimaryActual() &&
-            !srcDb->isSpecialActual() && srcDb->primary() != nullptr &&
-            staging->dataBuffer()->special() != nullptr;
+            srcDb->primary() != nullptr &&
+            staging->dataBuffer()->special() != nullptr &&
+            (!srcDb->isSpecialActual() || (bytes <= 65536 && (bytes & 3) == 0));
         const bool copied = directHostToStaging
             ? executionStream->enqueueCopy(staging->dataBuffer()->special(),
                                            srcDb->primary(), bytes, 1)
