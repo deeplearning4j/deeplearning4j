@@ -53,7 +53,7 @@ public class GraphOptimizer {
      */
     // Non-compile-time-constant (String.valueOf) so downstream modules like samediff-vlm
     // read the live value from nd4j-api instead of inlining a stale literal at compile time.
-    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v15-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu-adain-packed-gdn-attn-norm");
+    public static final String SCHEMA_VERSION = String.valueOf("graph-optimizer-v16-inplace-topo-norm-const64m-pad-deconv-var-bias-layernorm-cast-elim-tanh-gelu-adain-packed-gdn-attn-norm");
 
     /**
      * Maximum number of optimization iterations. Can be overridden via system property.
@@ -275,6 +275,9 @@ public class GraphOptimizer {
         // DifferentialFunction objects which corrupts the original). In-place callers own the graph
         // exclusively and mutate it directly so peak native weight memory stays near 1x model size.
         SameDiff sd = inPlace ? graph : graph.dup();
+        if (inPlace) {
+            normalizeGraphTopologyInPlace(sd);
+        }
 
         // dup() via SDNB round-trip may not preserve graph-level outputs.
         // Restore them so fusion optimizers can detect which variables are outputs.
@@ -546,6 +549,83 @@ public class GraphOptimizer {
         }
 
         return sd;
+    }
+
+    /**
+     * Normalize variable consumer/producer links and {@link DifferentialFunction#getOwnName()}
+     * in-place so {@link #optimizeInPlace} sees the exact same clean graph topology that
+     * {@link SameDiff#dup()} reconstructs during FlatBuffers deserialization — without cloning
+     * any weight buffers.
+     */
+    private static void normalizeGraphTopologyInPlace(SameDiff sd) {
+        Map<String, Variable> variables = sd.getVariables();
+        Map<String, SameDiffOp> ops = sd.getOps();
+        if (variables == null || ops == null) {
+            return;
+        }
+        // Reset inputsForOp / controlDepsForOp and rebuild cleanly from live sd.ops entries.
+        for (Variable v : variables.values()) {
+            if (v == null) continue;
+            if (v.getInputsForOp() != null && !v.getInputsForOp().isEmpty()) {
+                v.setInputsForOp(new ArrayList<>());
+            }
+            if (v.getControlDepsForOp() != null && !v.getControlDepsForOp().isEmpty()) {
+                v.setControlDepsForOp(new ArrayList<>());
+            }
+        }
+        for (Map.Entry<String, SameDiffOp> entry : ops.entrySet()) {
+            String opName = entry.getKey();
+            SameDiffOp sdo = entry.getValue();
+            if (opName == null || sdo == null) continue;
+            if (!opName.equals(sdo.getName())) {
+                sdo.setName(opName);
+            }
+            DifferentialFunction df = sdo.getOp();
+            if (df != null && !opName.equals(df.getOwnName())) {
+                df.setOwnName(opName);
+            }
+            List<String> inputs = sdo.getInputsToOp();
+            if (inputs != null) {
+                for (String inName : inputs) {
+                    Variable inMeta = variables.get(inName);
+                    if (inMeta != null) {
+                        List<String> consumers = inMeta.getInputsForOp();
+                        if (consumers == null) {
+                            consumers = new ArrayList<>();
+                            inMeta.setInputsForOp(consumers);
+                        }
+                        if (!consumers.contains(opName)) {
+                            consumers.add(opName);
+                        }
+                    }
+                }
+            }
+            List<String> controlDeps = sdo.getControlDeps();
+            if (controlDeps != null) {
+                for (String cdName : controlDeps) {
+                    Variable cdMeta = variables.get(cdName);
+                    if (cdMeta != null) {
+                        List<String> cdConsumers = cdMeta.getControlDepsForOp();
+                        if (cdConsumers == null) {
+                            cdConsumers = new ArrayList<>();
+                            cdMeta.setControlDepsForOp(cdConsumers);
+                        }
+                        if (!cdConsumers.contains(opName)) {
+                            cdConsumers.add(opName);
+                        }
+                    }
+                }
+            }
+            List<String> outputs = sdo.getOutputsOfOp();
+            if (outputs != null) {
+                for (String outName : outputs) {
+                    Variable outMeta = variables.get(outName);
+                    if (outMeta != null && outMeta.getOutputOfOp() == null) {
+                        outMeta.setOutputOfOp(opName);
+                    }
+                }
+            }
+        }
     }
 
     /**

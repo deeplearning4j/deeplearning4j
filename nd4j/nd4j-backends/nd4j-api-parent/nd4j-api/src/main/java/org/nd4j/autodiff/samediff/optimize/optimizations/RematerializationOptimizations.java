@@ -103,6 +103,16 @@ public class RematerializationOptimizations extends BaseOptimizerSet {
             // Create a duplicate op for the second consumer
             String consumer1 = consumers.get(0);
             String consumer2 = consumers.get(1);
+            if (consumer1 == null || consumer2 == null || consumer1.equals(consumer2)) return false;
+
+            // Validate both consumers exist in sd.ops BEFORE duplicating the op so a stale or
+            // phantom consumer entry can never leak an orphaned __remat op into the graph.
+            SameDiffOp consumer1Op = sd.getOps().get(consumer1);
+            SameDiffOp consumer2Op = sd.getOps().get(consumer2);
+            if (consumer1Op == null || consumer2Op == null) return false;
+
+            List<String> consumer2Inputs = consumer2Op.getInputsToOp();
+            if (consumer2Inputs == null || !consumer2Inputs.contains(outputVar)) return false;
 
             // Create a copy of this op with a new output name
             String dupOutputName = outputVar + "__remat";
@@ -114,13 +124,6 @@ public class RematerializationOptimizations extends BaseOptimizerSet {
             try {
                 // Duplicate the op by creating the same operation
                 if (!duplicateUnaryOp(sd, fn, inputVar, dupOutputName)) return false;
-
-                // Redirect consumer2 to use the duplicate output
-                SameDiffOp consumer2Op = sd.getOps().get(consumer2);
-                if (consumer2Op == null) return false;
-
-                List<String> consumer2Inputs = consumer2Op.getInputsToOp();
-                if (consumer2Inputs == null) return false;
 
                 boolean replaced = false;
                 for (int i = 0; i < consumer2Inputs.size(); i++) {

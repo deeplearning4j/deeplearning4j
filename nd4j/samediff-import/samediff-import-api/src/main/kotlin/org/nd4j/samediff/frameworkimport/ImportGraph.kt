@@ -881,6 +881,20 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
 
             if(proceedWithInit && !sd.ops.containsKey(nodeName))
                 sd.ops[nodeName] = op
+            else if(!proceedWithInit && !sd.ops.containsKey(nodeName)) {
+                // Pre-hooks replaced this IR node with custom SameDiff ops and skipped registering
+                // `nodeName` in `sd.ops`. Remove the tentative `nodeName` consumer edge added before
+                // pre-hooks ran so input variables do not carry phantom consumers that block
+                // GraphOptimizer fusions and unused-constant removal.
+                inNames.forEach { inName ->
+                    sd.variables[inName]?.inputsForOp?.remove(nodeName)
+                }
+                controlDeps?.forEach { cdName ->
+                    if (cdName != null) {
+                        sd.variables[cdName]?.controlDepsForOp?.remove(nodeName)
+                    }
+                }
+            }
 
             if(proceedWithInit)
                 defaultRunner.initAttributes(df, sd, importInfoForNode)
@@ -1003,17 +1017,45 @@ open class ImportGraph <GRAPH_TYPE: GeneratedMessageV3,
             val v = sd.variables[value]
             if(v != null) {
                 if ( v!!.inputsForOp == null) v.inputsForOp = ArrayList()
-                v.inputsForOp.add(key)
+                if (!v.inputsForOp.contains(key)) v.inputsForOp.add(key)
             }
         }
 
-        sd.variables.forEach { (varName, variable) ->
-            if (variable.outputOfOp == null && variable.variable.variableType == VariableType.ARRAY) {
-                sd.ops.forEach { (opName, op) ->
-                    if (op.outputsOfOp.contains(varName) && variable.outputOfOp == null) {
-                        variable.outputOfOp = opName
+        // Scrub phantom consumer edges (e.g. from pre-hooks that replaced or renamed IR nodes)
+        // and sync each op's DifferentialFunction.ownName with its authoritative sd.ops map key.
+        sd.ops.forEach { (opName, op) ->
+            if (op.op != null && op.op.ownName != opName) {
+                op.op.ownName = opName
+            }
+            op.outputsOfOp?.forEach { outVarName ->
+                val outVar = sd.variables[outVarName]
+                if (outVar != null && outVar.outputOfOp == null && outVar.variable?.variableType == VariableType.ARRAY) {
+                    outVar.outputOfOp = opName
+                }
+            }
+        }
+        sd.variables.values.forEach { variable ->
+            val inputsFor = variable.inputsForOp
+            if (inputsFor != null && inputsFor.isNotEmpty()) {
+                val cleaned = ArrayList<String>(inputsFor.size)
+                val seen = HashSet<String>(inputsFor.size)
+                for (consumer in inputsFor) {
+                    if (consumer != null && sd.ops.containsKey(consumer) && seen.add(consumer)) {
+                        cleaned.add(consumer)
                     }
                 }
+                variable.inputsForOp = cleaned
+            }
+            val cdFor = variable.controlDepsForOp
+            if (cdFor != null && cdFor.isNotEmpty()) {
+                val cleanedCd = ArrayList<String>(cdFor.size)
+                val seenCd = HashSet<String>(cdFor.size)
+                for (consumer in cdFor) {
+                    if (consumer != null && sd.ops.containsKey(consumer) && seenCd.add(consumer)) {
+                        cleanedCd.add(consumer)
+                    }
+                }
+                variable.controlDepsForOp = cleanedCd
             }
         }
 
