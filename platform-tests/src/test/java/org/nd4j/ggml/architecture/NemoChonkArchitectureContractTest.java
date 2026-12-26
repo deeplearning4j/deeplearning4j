@@ -40,10 +40,14 @@ import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ClampedSquaredRelu;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DsaLightningIndexer;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamMixWrite;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamReadRmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
@@ -167,14 +171,23 @@ public class NemoChonkArchitectureContractTest {
         assertEquals(DataType.UINT8, stGraph.getVariable("blk.1.ffn_down_exps.weight_scale").getArr().dataType(),
                 "Routed MXFP4 w2 scale must remain packed UINT8 UE8M0");
         int moeIndexedCount = 0, moeRouterCount = 0, fusedLnCount = 0;
+        int clampedSqReluCount = 0, wideReadCount = 0, wideWriteCount = 0, dsaIdxCount = 0;
         for (SameDiffOp op : stGraph.getOps().values()) {
             if (op.getOp() instanceof MoeIndexedFfn) moeIndexedCount++;
             if (op.getOp() instanceof MoeTopkSigmoid) moeRouterCount++;
             if (op.getOp() instanceof FusedLayerNorm) fusedLnCount++;
+            if (op.getOp() instanceof ClampedSquaredRelu) clampedSqReluCount++;
+            if (op.getOp() instanceof WideStreamReadRmsNorm) wideReadCount++;
+            if (op.getOp() instanceof WideStreamMixWrite) wideWriteCount++;
+            if (op.getOp() instanceof DsaLightningIndexer) dsaIdxCount++;
         }
         assertTrue(moeIndexedCount >= 2, "Expected native MoeIndexedFfn ops (trunk + MTP), got " + moeIndexedCount);
         assertTrue(moeRouterCount >= 2, "Expected native MoeTopkSigmoid ops (trunk + MTP), got " + moeRouterCount);
         assertTrue(fusedLnCount >= 2, "Expected native FusedLayerNorm ops (DSA indexer), got " + fusedLnCount);
+        assertTrue(clampedSqReluCount >= 2, "Expected native ClampedSquaredRelu ops, got " + clampedSqReluCount);
+        assertTrue(wideReadCount >= 4, "Expected native WideStreamReadRmsNorm ops, got " + wideReadCount);
+        assertTrue(wideWriteCount >= 4, "Expected native WideStreamMixWrite ops, got " + wideWriteCount);
+        assertTrue(dsaIdxCount >= 2, "Expected native DsaLightningIndexer ops, got " + dsaIdxCount);
 
         // 2. Build the direct GGUF graph from the same underlying weights
         GGMLMetadata ggufMeta = buildGgufMetadata("score", 0.0f, true);
@@ -445,6 +458,154 @@ public class NemoChonkArchitectureContractTest {
                     outMxfp4Bf16.castTo(DataType.FLOAT).sub(outDenseBf16.castTo(DataType.FLOAT))).maxNumber().doubleValue();
             assertTrue(diffBf16Mxfp4VsDense / maxRef < 0.01,
                     "MXFP4 BF16 vs Dense BF16 T=" + numTokens + " rel diff=" + (diffBf16Mxfp4VsDense / maxRef));
+        }
+    }
+
+    @Test
+    @DisplayName("WideStreamReadRmsNorm and WideStreamMixWrite match exact reference across F32 and BF16")
+    void wideStreamReadRmsNormAndMixWriteExact() {
+        Nd4j.getRandom().setSeed(24680L);
+        int B = 2, L = 5, S = 3, H = 128;
+        float eps = 1e-5f;
+        INDArray streams = Nd4j.randn(DataType.FLOAT, B, L, S, H);
+        INDArray readW = Nd4j.createFromArray(new float[]{0.35f, 0.45f, 0.20f});
+        INDArray normW = Nd4j.randn(DataType.FLOAT, H).mul(0.2f).add(1.0f);
+        INDArray mixW = Nd4j.randn(DataType.FLOAT, S, S).mul(0.4f);
+        INDArray writeW = Nd4j.createFromArray(new float[]{0.6f, 0.9f, 1.2f});
+        INDArray updateF32 = Nd4j.randn(DataType.FLOAT, B, L, H);
+        INDArray updateBf16 = updateF32.castTo(DataType.BFLOAT16);
+
+        INDArray readOutF32 = Nd4j.exec(new WideStreamReadRmsNorm(streams, readW, normW, eps, DataType.FLOAT))[0];
+        INDArray readOutBf16 = Nd4j.exec(new WideStreamReadRmsNorm(streams, readW, normW, eps, DataType.BFLOAT16))[0];
+        assertEquals(DataType.BFLOAT16, readOutBf16.dataType());
+        INDArray mixOutF32 = Nd4j.exec(new WideStreamMixWrite(streams, mixW, writeW, updateF32))[0];
+        INDArray mixOutBf16 = Nd4j.exec(new WideStreamMixWrite(streams, mixW, writeW, updateBf16))[0];
+
+        float[] sArr = streams.dup('c').data().asFloat();
+        float[] rwArr = readW.dup('c').data().asFloat();
+        float[] nwArr = normW.dup('c').data().asFloat();
+        float[] mArr = mixW.dup('c').data().asFloat();
+        float[] wwArr = writeW.dup('c').data().asFloat();
+        float[] uArr = updateF32.dup('c').data().asFloat();
+        float[] gotRead = readOutF32.dup('c').data().asFloat();
+        float[] gotReadBf = readOutBf16.castTo(DataType.FLOAT).dup('c').data().asFloat();
+        float[] gotMix = mixOutF32.dup('c').data().asFloat();
+        float[] gotMixBf = mixOutBf16.dup('c').data().asFloat();
+
+        double maxReadDiff = 0.0, maxReadBfDiff = 0.0, maxMixDiff = 0.0, maxMixBfDiff = 0.0;
+        for (int t = 0; t < B * L; t++) {
+            double sumSq = 0.0;
+            float[] row = new float[H];
+            for (int h = 0; h < H; h++) {
+                float v = 0.0f;
+                for (int s = 0; s < S; s++) v += sArr[(t * S + s) * H + h] * rwArr[s];
+                row[h] = v;
+                sumSq += (double) v * v;
+            }
+            float invRms = (float) (1.0 / Math.sqrt(sumSq / H + eps));
+            for (int h = 0; h < H; h++) {
+                float expR = row[h] * invRms * nwArr[h];
+                maxReadDiff = Math.max(maxReadDiff, Math.abs(expR - gotRead[t * H + h]));
+                maxReadBfDiff = Math.max(maxReadBfDiff, Math.abs(expR - gotReadBf[t * H + h]));
+                for (int so = 0; so < S; so++) {
+                    float expM = wwArr[so] * uArr[t * H + h];
+                    for (int si = 0; si < S; si++) expM += mArr[so * S + si] * sArr[(t * S + si) * H + h];
+                    int oIdx = (t * S + so) * H + h;
+                    maxMixDiff = Math.max(maxMixDiff, Math.abs(expM - gotMix[oIdx]));
+                    maxMixBfDiff = Math.max(maxMixBfDiff, Math.abs(expM - gotMixBf[oIdx]));
+                }
+            }
+        }
+        assertTrue(maxReadDiff < 1e-4, "WideStreamReadRmsNorm F32 max diff=" + maxReadDiff);
+        assertTrue(maxReadBfDiff < 2e-2, "WideStreamReadRmsNorm BF16 max diff=" + maxReadBfDiff);
+        assertTrue(maxMixDiff < 1e-4, "WideStreamMixWrite F32 max diff=" + maxMixDiff);
+        assertTrue(maxMixBfDiff < 2e-2, "WideStreamMixWrite BF16-update max diff=" + maxMixBfDiff);
+    }
+
+    @Test
+    @DisplayName("DsaLightningIndexer matches exact QSA K-cache update and bit-exact causal top-K mask")
+    void dsaLightningIndexerExactTopKMask() {
+        Nd4j.getRandom().setSeed(13579L);
+        int B = 2, Tq = 4, Hidx = 4, Didx = 16, Tk = 32, cachePos = 8, topK = 5;
+        float wScale = (float) (1.0 / Math.sqrt((double) Hidx * Didx));
+        float maskFill = -1.0e9f;
+
+        INDArray idxQ = Nd4j.randn(DataType.FLOAT, B, Tq, Hidx, Didx);
+        INDArray idxK = Nd4j.randn(DataType.FLOAT, B, Tq, Didx);
+        INDArray idxW = Nd4j.randn(DataType.FLOAT, B, Tq, Hidx);
+        INDArray pastK = Nd4j.randn(DataType.FLOAT, B, Tk, Didx);
+        float[] cmData = new float[Tq * Tk];
+        for (int q = 0; q < Tq; q++) {
+            for (int k = 0; k < Tk; k++) {
+                cmData[q * Tk + k] = (k <= cachePos + q) ? 0.0f : maskFill;
+            }
+        }
+        INDArray causalMask = Nd4j.create(cmData, new long[]{1, 1, Tq, Tk}, 'c');
+        INDArray posScalar = Nd4j.scalar(DataType.INT64, cachePos);
+
+        INDArray[] outs = Nd4j.exec(new DsaLightningIndexer(
+                idxQ, idxK, idxW, pastK, causalMask, posScalar, topK, wScale, maskFill));
+        INDArray kOut = outs[0];
+        INDArray effMask = outs[1];
+        assertArrayEqualsLong(new long[]{B, Tk, Didx}, kOut.shape());
+        assertArrayEqualsLong(new long[]{B, 1, Tq, Tk}, effMask.shape());
+
+        float[] qArr = idxQ.dup('c').data().asFloat();
+        float[] kNewArr = idxK.dup('c').data().asFloat();
+        float[] wArr = idxW.dup('c').data().asFloat();
+        float[] pArr = pastK.dup('c').data().asFloat();
+        float[] kOutArr = kOut.dup('c').data().asFloat();
+        float[] maskOutArr = effMask.dup('c').data().asFloat();
+
+        // 1. Verify QSA K-cache update exactness
+        for (int b = 0; b < B; b++) {
+            for (int k = 0; k < Tk; k++) {
+                for (int d = 0; d < Didx; d++) {
+                    float expected = (k >= cachePos && k < cachePos + Tq)
+                            ? kNewArr[((b * Tq + (k - cachePos)) * Didx) + d]
+                            : pArr[((b * Tk + k) * Didx) + d];
+                    assertEquals(expected, kOutArr[((b * Tk + k) * Didx) + d], 1e-6f);
+                }
+            }
+        }
+
+        // 2. Verify causal + top-K sparse mask exactness
+        for (int b = 0; b < B; b++) {
+            for (int q = 0; q < Tq; q++) {
+                float[] sc = new float[Tk];
+                float[] valid = new float[cachePos + q + 1];
+                int nValid = 0;
+                for (int k = 0; k < Tk; k++) {
+                    float cm = cmData[q * Tk + k];
+                    if (cm <= -1.0e4f) {
+                        sc[k] = maskFill;
+                        continue;
+                    }
+                    float s = cm;
+                    for (int h = 0; h < Hidx; h++) {
+                        float dot = 0.0f;
+                        int qOff = ((b * Tq + q) * Hidx + h) * Didx;
+                        int kOff = (b * Tk + k) * Didx;
+                        for (int d = 0; d < Didx; d++) dot += qArr[qOff + d] * kOutArr[kOff + d];
+                        if (dot > 0.0f) s += (wArr[(b * Tq + q) * Hidx + h] * wScale) * dot;
+                    }
+                    sc[k] = s;
+                    valid[nValid++] = s;
+                }
+                Arrays.sort(valid, 0, nValid);
+                float kthVal = valid[nValid - topK];
+                int kept = 0;
+                for (int k = 0; k < Tk; k++) {
+                    boolean expKeep = (cmData[q * Tk + k] > -1.0e4f) && (sc[k] >= kthVal);
+                    float expMask = expKeep ? 0.0f : maskFill;
+                    float got = maskOutArr[((b * Tq + q) * Tk) + k];
+                    assertEquals(expMask, got, 1e-4f,
+                            "DSA mask mismatch b=" + b + " q=" + q + " k=" + k
+                                    + " sc=" + sc[k] + " kth=" + kthVal);
+                    if (expKeep) kept++;
+                }
+                assertTrue(kept >= topK, "Expected at least topK kept keys, got " + kept);
+            }
         }
     }
 

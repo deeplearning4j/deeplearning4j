@@ -90,6 +90,38 @@ SD_LIB_HIDDEN void moeIndexedFfn(LaunchContext* context,
                                    int actKind,
                                    float clampScale);
 
+SD_LIB_HIDDEN void clampedSquaredRelu(LaunchContext* context,
+                                        NDArray* input,
+                                        NDArray* output,
+                                        float clampScale);
+
+SD_LIB_HIDDEN void wideStreamReadRmsNorm(LaunchContext* context,
+                                           NDArray* streams,
+                                           NDArray* readW,
+                                           NDArray* normW,
+                                           NDArray* output,
+                                           float eps);
+
+SD_LIB_HIDDEN void wideStreamMixWrite(LaunchContext* context,
+                                        NDArray* streams,
+                                        NDArray* mixW,
+                                        NDArray* writeW,
+                                        NDArray* update,
+                                        NDArray* output);
+
+SD_LIB_HIDDEN void dsaLightningIndexer(LaunchContext* context,
+                                         NDArray* idxQ,
+                                         NDArray* idxK,
+                                         NDArray* idxW,
+                                         NDArray* pastQsaKCache,
+                                         NDArray* causalMask,
+                                         NDArray* cachePosition,
+                                         NDArray* qsaKCacheOut,
+                                         NDArray* effectiveMask,
+                                         int topK,
+                                         float wScale,
+                                         float maskFill);
+
 /**
  * MoE top-K routing with softmax gating.
  *

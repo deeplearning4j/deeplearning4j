@@ -616,6 +616,251 @@ void moeIndexedFfn(LaunchContext* context,
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Public: clampedSquaredRelu (CPU)
+//////////////////////////////////////////////////////////////////////////////
+static inline float moeCpuReadF(const void* buf, DataType dt, LongType idx) {
+    switch (dt) {
+        case DataType::FLOAT32: return static_cast<const float*>(buf)[idx];
+        case DataType::HALF: return static_cast<float>(static_cast<const float16*>(buf)[idx]);
+        case DataType::BFLOAT16: return static_cast<float>(static_cast<const bfloat16*>(buf)[idx]);
+        case DataType::DOUBLE: return static_cast<float>(static_cast<const double*>(buf)[idx]);
+        default: return 0.0f;
+    }
+}
+
+static inline void moeCpuWriteF(void* buf, DataType dt, LongType idx, float val) {
+    switch (dt) {
+        case DataType::FLOAT32: static_cast<float*>(buf)[idx] = val; break;
+        case DataType::HALF: static_cast<float16*>(buf)[idx] = static_cast<float16>(val); break;
+        case DataType::BFLOAT16: static_cast<bfloat16*>(buf)[idx] = static_cast<bfloat16>(val); break;
+        case DataType::DOUBLE: static_cast<double*>(buf)[idx] = static_cast<double>(val); break;
+        default: break;
+    }
+}
+
+void clampedSquaredRelu(LaunchContext* context, NDArray* input, NDArray* output, float clampScale) {
+    (void)context;
+    const LongType n = input->lengthOf();
+    if (n <= 0) return;
+    NDArray::preparePrimaryUse({output}, {input});
+    const void* inBuf = input->buffer();
+    void* outBuf = output->buffer();
+    const DataType inDt = input->dataType();
+    const DataType outDt = output->dataType();
+    moeRunSpinOrParallel_(n, n * 4, [&](LongType start, LongType stop) {
+        for (LongType i = start; i < stop; ++i) {
+            const float v = moeCpuReadF(inBuf, inDt, i);
+            moeCpuWriteF(outBuf, outDt, i, moeCpuApplyAct(v, 0, clampScale));
+        }
+    });
+    NDArray::registerPrimaryUse({output}, {input});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: wideStreamReadRmsNorm (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* readW,
+                           NDArray* normW, NDArray* output, float eps) {
+    (void)context;
+    const LongType H = streams->sizeAt(-1);
+    const LongType S = streams->sizeAt(-2);
+    const LongType numTokens = (S > 0 && H > 0) ? (streams->lengthOf() / (S * H)) : 0;
+    if (numTokens <= 0) return;
+    NDArray::preparePrimaryUse({output}, {streams, readW, normW});
+    const void* sBuf = streams->buffer();
+    const void* rwBuf = readW->buffer();
+    const void* nwBuf = normW->buffer();
+    void* outBuf = output->buffer();
+    const DataType sDt = streams->dataType();
+    const DataType rwDt = readW->dataType();
+    const DataType nwDt = normW->dataType();
+    const DataType outDt = output->dataType();
+
+    std::vector<float> rw(static_cast<size_t>(S));
+    for (LongType s = 0; s < S; ++s) rw[static_cast<size_t>(s)] = moeCpuReadF(rwBuf, rwDt, s);
+    std::vector<float> nw(static_cast<size_t>(H));
+    for (LongType h = 0; h < H; ++h) nw[static_cast<size_t>(h)] = moeCpuReadF(nwBuf, nwDt, h);
+
+    moeRunSpinOrParallel_(numTokens, numTokens * S * H * 2, [&](LongType start, LongType stop) {
+        std::vector<float> row(static_cast<size_t>(H));
+        for (LongType t = start; t < stop; ++t) {
+            double sumSq = 0.0;
+            const LongType base = t * S * H;
+            for (LongType h = 0; h < H; ++h) {
+                float acc = 0.0f;
+                for (LongType s = 0; s < S; ++s) {
+                    acc += moeCpuReadF(sBuf, sDt, base + s * H + h) * rw[static_cast<size_t>(s)];
+                }
+                row[static_cast<size_t>(h)] = acc;
+                sumSq += static_cast<double>(acc) * static_cast<double>(acc);
+            }
+            const float invRms = 1.0f / std::sqrt(static_cast<float>(sumSq / static_cast<double>(H)) + eps);
+            for (LongType h = 0; h < H; ++h) {
+                moeCpuWriteF(outBuf, outDt, t * H + h, row[static_cast<size_t>(h)] * invRms * nw[static_cast<size_t>(h)]);
+            }
+        }
+    });
+    NDArray::registerPrimaryUse({output}, {streams, readW, normW});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: wideStreamMixWrite (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void wideStreamMixWrite(LaunchContext* context, NDArray* streams, NDArray* mixW,
+                        NDArray* writeW, NDArray* update, NDArray* output) {
+    (void)context;
+    const LongType H = streams->sizeAt(-1);
+    const LongType S = streams->sizeAt(-2);
+    const LongType numTokens = (S > 0 && H > 0) ? (streams->lengthOf() / (S * H)) : 0;
+    if (numTokens <= 0) return;
+    NDArray::preparePrimaryUse({output}, {streams, mixW, writeW, update});
+    const void* sBuf = streams->buffer();
+    const void* mBuf = mixW->buffer();
+    const void* wBuf = writeW->buffer();
+    const void* uBuf = update->buffer();
+    void* outBuf = output->buffer();
+    const DataType sDt = streams->dataType();
+    const DataType mDt = mixW->dataType();
+    const DataType wDt = writeW->dataType();
+    const DataType uDt = update->dataType();
+    const DataType outDt = output->dataType();
+
+    std::vector<float> mix(static_cast<size_t>(S * S));
+    for (LongType i = 0; i < S * S; ++i) mix[static_cast<size_t>(i)] = moeCpuReadF(mBuf, mDt, i);
+    std::vector<float> ww(static_cast<size_t>(S));
+    for (LongType s = 0; s < S; ++s) ww[static_cast<size_t>(s)] = moeCpuReadF(wBuf, wDt, s);
+
+    moeRunSpinOrParallel_(numTokens, numTokens * S * S * H, [&](LongType start, LongType stop) {
+        std::vector<float> sIn(static_cast<size_t>(S));
+        for (LongType t = start; t < stop; ++t) {
+            const LongType base = t * S * H;
+            for (LongType h = 0; h < H; ++h) {
+                for (LongType s = 0; s < S; ++s) sIn[static_cast<size_t>(s)] = moeCpuReadF(sBuf, sDt, base + s * H + h);
+                const float u = moeCpuReadF(uBuf, uDt, t * H + h);
+                for (LongType so = 0; so < S; ++so) {
+                    float acc = ww[static_cast<size_t>(so)] * u;
+                    for (LongType si = 0; si < S; ++si) {
+                        acc += mix[static_cast<size_t>(so * S + si)] * sIn[static_cast<size_t>(si)];
+                    }
+                    moeCpuWriteF(outBuf, outDt, base + so * H + h, acc);
+                }
+            }
+        }
+    });
+    NDArray::registerPrimaryUse({output}, {streams, mixW, writeW, update});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: dsaLightningIndexer (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, NDArray* idxW,
+                         NDArray* pastQsaKCache, NDArray* causalMask, NDArray* cachePosition,
+                         NDArray* qsaKCacheOut, NDArray* effectiveMask,
+                         int topK, float wScale, float maskFill) {
+    (void)context;
+    const LongType B = idxQ->sizeAt(0);
+    const LongType Tq = idxQ->sizeAt(1);
+    const LongType Hidx = idxQ->sizeAt(2);
+    const LongType Didx = idxQ->sizeAt(3);
+    const LongType Tk = pastQsaKCache->sizeAt(1);
+    if (B <= 0 || Tq <= 0 || Tk <= 0) return;
+
+    NDArray::preparePrimaryUse({qsaKCacheOut, effectiveMask},
+                               {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
+
+    const LongType cachePos = (cachePosition->dataType() == DataType::INT64)
+        ? static_cast<const LongType*>(cachePosition->buffer())[0]
+        : static_cast<LongType>(static_cast<const int32_t*>(cachePosition->buffer())[0]);
+
+    const void* qBuf = idxQ->buffer();
+    const void* kBuf = idxK->buffer();
+    const void* wBuf = idxW->buffer();
+    const void* pastBuf = pastQsaKCache->buffer();
+    const float* maskBuf = static_cast<const float*>(causalMask->buffer());
+    void* kOutBuf = qsaKCacheOut->buffer();
+    float* effOutBuf = static_cast<float*>(effectiveMask->buffer());
+
+    const DataType qDt = idxQ->dataType();
+    const DataType kDt = idxK->dataType();
+    const DataType wDt = idxW->dataType();
+    const DataType pastDt = pastQsaKCache->dataType();
+    const DataType kOutDt = qsaKCacheOut->dataType();
+    const bool maskHasBatch = (causalMask->sizeAt(0) == B);
+
+    // 1. Update qsaKCacheOut
+    for (LongType b = 0; b < B; ++b) {
+        for (LongType k = 0; k < Tk; ++k) {
+            const bool isNew = (k >= cachePos && k < cachePos + Tq);
+            for (LongType d = 0; d < Didx; ++d) {
+                float val = isNew ? moeCpuReadF(kBuf, kDt, ((b * Tq + (k - cachePos)) * Didx) + d)
+                                  : moeCpuReadF(pastBuf, pastDt, ((b * Tk + k) * Didx) + d);
+                moeCpuWriteF(kOutBuf, kOutDt, ((b * Tk + k) * Didx) + d, val);
+            }
+        }
+    }
+
+    // 2. Score + causal top-K selection per (b, q)
+    const LongType totalQ = B * Tq;
+    moeRunSpinOrParallel_(totalQ, totalQ * Tk * Hidx * Didx, [&](LongType start, LongType stop) {
+        std::vector<float> scores(static_cast<size_t>(Tk));
+        std::vector<float> validScores;
+        validScores.reserve(static_cast<size_t>(Tk));
+
+        for (LongType bq = start; bq < stop; ++bq) {
+            const LongType b = bq / Tq;
+            const LongType q = bq % Tq;
+            const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
+            float* outRow = effOutBuf + (b * Tq + q) * Tk;
+
+            if (topK <= 0) {
+                for (LongType k = 0; k < Tk; ++k) outRow[k] = maskBuf[mBase + k];
+                continue;
+            }
+
+            validScores.clear();
+            for (LongType k = 0; k < Tk; ++k) {
+                const float cm = maskBuf[mBase + k];
+                if (cm <= -1.0e4f) {
+                    scores[static_cast<size_t>(k)] = maskFill;
+                    continue;
+                }
+                float s = cm;
+                for (LongType h = 0; h < Hidx; ++h) {
+                    const float wh = moeCpuReadF(wBuf, wDt, (b * Tq + q) * Hidx + h) * wScale;
+                    float dot = 0.0f;
+                    const LongType qOff = ((b * Tq + q) * Hidx + h) * Didx;
+                    const LongType kOff = (b * Tk + k) * Didx;
+                    for (LongType d = 0; d < Didx; ++d) {
+                        dot += moeCpuReadF(qBuf, qDt, qOff + d) * moeCpuReadF(kOutBuf, kOutDt, kOff + d);
+                    }
+                    if (dot > 0.0f) s += wh * dot;
+                }
+                scores[static_cast<size_t>(k)] = s;
+                validScores.push_back(s);
+            }
+
+            if (static_cast<int>(validScores.size()) <= topK) {
+                for (LongType k = 0; k < Tk; ++k) {
+                    const float cm = maskBuf[mBase + k];
+                    outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
+                }
+            } else {
+                std::nth_element(validScores.begin(), validScores.begin() + (topK - 1), validScores.end(),
+                                 std::greater<float>());
+                const float kthVal = validScores[static_cast<size_t>(topK - 1)];
+                for (LongType k = 0; k < Tk; ++k) {
+                    const float cm = maskBuf[mBase + k];
+                    outRow[k] = (cm > -1.0e4f && scores[static_cast<size_t>(k)] >= kthVal) ? cm : maskFill;
+                }
+            }
+        }
+    });
+
+    NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask},
+                                {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Public: moeTopkSoftmax
 //////////////////////////////////////////////////////////////////////////////
 void moeTopkSoftmax(LaunchContext* context,

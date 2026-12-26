@@ -2085,6 +2085,46 @@ DECLARE_CUSTOM_OP(moe_topk_sigmoid, 1, 2, false, -2, -2);
 DECLARE_CUSTOM_OP(moe_indexed_ffn, 5, 1, false, -2, -2);
 #endif
 
+/**
+ * clamped_squared_relu — fused relu(clamp * tanh(x / clamp))^2 elementwise activation.
+ * Input: 0 x (floating, any rank). Output: 0 (same shape & dtype as x).
+ * T arg 0: clampScale (default 16.0; <= 0 reduces to relu(x)^2).
+ */
+#if NOT_EXCLUDED(OP_clamped_squared_relu)
+DECLARE_CUSTOM_OP(clamped_squared_relu, 1, 1, true, -2, 0);
+#endif
+
+/**
+ * wide_stream_read_rms_norm — fused N-stream wide-residual weighted read + RMSNorm.
+ * Inputs: 0 streams [..., S, H], 1 readW [S], 2 normW [H].
+ * Output: 0 [..., H] with dtype from iArg 0 (0=same as streams, 1=FLOAT32, 2=HALF, 3=BFLOAT16).
+ * T arg 0: eps (default 1e-5).
+ */
+#if NOT_EXCLUDED(OP_wide_stream_read_rms_norm)
+DECLARE_CUSTOM_OP(wide_stream_read_rms_norm, 3, 1, false, -2, -2);
+#endif
+
+/**
+ * wide_stream_mix_write — fused N-stream wide-residual channel mix + update write.
+ * Computes out[..., s_out, h] = sum_{s_in} mixW[s_out, s_in] * streams[..., s_in, h] + writeW[s_out] * update[..., h].
+ * Inputs: 0 streams [..., S, H], 1 mixW [S, S], 2 writeW [S], 3 update [..., H].
+ * Output: 0 [..., S, H] (same dtype as streams).
+ */
+#if NOT_EXCLUDED(OP_wide_stream_mix_write)
+DECLARE_CUSTOM_OP(wide_stream_mix_write, 4, 1, false, 0, 0);
+#endif
+
+/**
+ * dsa_lightning_indexer — fused QSA key cache update + DSA Lightning Indexer ReLU(Q@K^T)*w + causal top-K mask.
+ * Inputs: 0 idxQ [B, Tq, H_idx, D_idx], 1 idxK [B, Tq, D_idx], 2 idxW [B, Tq, H_idx],
+ *         3 pastQsaKCache [B, Tk, D_idx], 4 causalMask [1 or B, 1, Tq, Tk], 5 cachePosition [] (INT32/INT64 scalar).
+ * Outputs: 0 qsaKCacheOut [B, Tk, D_idx], 1 effectiveMask [B, 1, Tq, Tk] (FLOAT32).
+ * I arg 0: topK (<=0 passes causalMask through). T arg 0: wScale (default 1.0), T arg 1: maskFill (default -1e9).
+ */
+#if NOT_EXCLUDED(OP_dsa_lightning_indexer)
+DECLARE_CUSTOM_OP(dsa_lightning_indexer, 6, 2, false, -2, -2);
+#endif
+
 // ── GLU-family gated activations: out = act(x[...,:D/2]) * x[...,D/2:] ──
 // (implementations in generic/nn/llm_composed_ops.cpp)
 #if NOT_EXCLUDED(OP_swiglu)

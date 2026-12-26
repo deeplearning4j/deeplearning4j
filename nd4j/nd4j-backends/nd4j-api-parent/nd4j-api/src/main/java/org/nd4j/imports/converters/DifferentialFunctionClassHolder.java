@@ -821,10 +821,14 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.QuantizedMatmul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ColumnParallelLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RowParallelLinear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MixtureOfExperts;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ClampedSquaredRelu;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DsaLightningIndexer;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeGate;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeWeightedSum;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamMixWrite;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamReadRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedBiasDropoutResidual;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedElementwiseChain;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
@@ -1810,6 +1814,10 @@ public class DifferentialFunctionClassHolder {
                 MoeIndexedFfn.class,
                 MoeTopkSigmoid.class,
                 MoeWeightedSum.class,
+                ClampedSquaredRelu.class,
+                DsaLightningIndexer.class,
+                WideStreamReadRmsNorm.class,
+                WideStreamMixWrite.class,
                 // Fused ops
                 FusedBiasDropoutResidual.class,
                 FusedElementwiseChain.class,

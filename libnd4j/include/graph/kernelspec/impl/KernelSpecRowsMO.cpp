@@ -513,6 +513,52 @@ bool registerMORows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
+#if NOT_EXCLUDED(OP_clamped_squared_relu)
+  require(KernelSpecBuilder("clamped_squared_relu")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(1)
+              .sampleTArgs({16.0})
+              .sampleInputShapes({{2, 4}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_wide_stream_read_rms_norm)
+  require(KernelSpecBuilder("wide_stream_read_rms_norm")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(3)
+              .iArgDefault("outDtypeCode", 0, 0)
+              .sampleTArgs({1e-5})
+              .sampleInputShapes({{1, 2, 3, 4}, {3}, {4}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_wide_stream_mix_write)
+  require(KernelSpecBuilder("wide_stream_mix_write")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(4)
+              .sampleInputShapes({{1, 2, 3, 4}, {3, 3}, {3}, {1, 2, 4}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_dsa_lightning_indexer)
+  require(KernelSpecBuilder("dsa_lightning_indexer")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(6)
+              .iArgDefault("topK", 0, 2)
+              .sampleTArgs({0.25, -1.0e9})
+              .sampleInputShapes({{1, 2, 2, 4}, {1, 2, 4}, {1, 2, 2}, {1, 4, 4}, {1, 1, 2, 4}, {}})
+              .literalIntInput(5, {0}, DataType::INT64, {})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_per_layer_embedding)
   // per_layer_embedding.cpp:50-111, helpers/cpu/per_layer_embedding.cpp:38-101, helpers/cuda/per_layer_embedding.cu:
   // hiddenStates [B, S, D], pleWeight [V, D] of hidden's dtype, tokenIds [B, S] INT32 / INT64, the output hidden's

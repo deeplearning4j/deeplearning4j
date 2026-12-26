@@ -500,5 +500,230 @@ DECLARE_SHAPE_FN(moe_indexed_ffn) {
 }
 #endif
 
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_clamped_squared_relu)
+CUSTOM_OP_IMPL(clamped_squared_relu, 1, 1, true, -2, 0) {
+    auto xIn = INPUT_VARIABLE(0);
+    auto out = OUTPUT_VARIABLE(0);
+    const float clampScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 16.0f;
+    REQUIRE_TRUE(xIn->isR() && out->isR(), 0, "clamped_squared_relu: input and output must be floating");
+    bool ownX = false;
+    NDArray* x = (xIn->ordering() == 'c' && !xIn->isView() && xIn->ews() == 1) ? xIn : (ownX = true, xIn->dup('c'));
+    helpers::clampedSquaredRelu(block.launchContext(), x, out, clampScale);
+    if (ownX) MmulHelper::deleteTemporary(x);
+    return Status::OK;
+}
+
+DECLARE_TYPES(clamped_squared_relu) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(clamped_squared_relu) {
+    auto xShape = inputShape->at(0);
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+        ArrayOptions::dataType(xShape), 'c', shape::rank(xShape), shape::shapeOf(xShape)));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_wide_stream_read_rms_norm)
+static DataType wideStreamDecodeOutDtype(int code, DataType fallback) {
+    if (code == 1) return DataType::FLOAT32;
+    if (code == 2) return DataType::HALF;
+    if (code == 3) return DataType::BFLOAT16;
+    return fallback;
+}
+
+CUSTOM_OP_IMPL(wide_stream_read_rms_norm, 3, 1, false, -2, -2) {
+    auto sIn = INPUT_VARIABLE(0);
+    auto rwIn = INPUT_VARIABLE(1);
+    auto nwIn = INPUT_VARIABLE(2);
+    auto out = OUTPUT_VARIABLE(0);
+    const float eps = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1e-5f;
+
+    REQUIRE_TRUE(sIn->rankOf() >= 2 && sIn->isR() && rwIn->isR() && nwIn->isR() && out->isR(), 0,
+                 "wide_stream_read_rms_norm: invalid input/output ranks or dtypes");
+    REQUIRE_TRUE(rwIn->lengthOf() == sIn->sizeAt(-2) && nwIn->lengthOf() == sIn->sizeAt(-1), 0,
+                 "wide_stream_read_rms_norm: readW/normW length mismatch");
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) { owned = false; return arr; }
+        owned = true;
+        return arr->dup('c');
+    };
+    bool ownS = false, ownRw = false, ownNw = false;
+    NDArray* s = makeContig(sIn, ownS);
+    NDArray* rw = makeContig(rwIn, ownRw);
+    NDArray* nw = makeContig(nwIn, ownNw);
+
+    helpers::wideStreamReadRmsNorm(block.launchContext(), s, rw, nw, out, eps);
+
+    if (ownNw) MmulHelper::deleteTemporary(nw);
+    if (ownRw) MmulHelper::deleteTemporary(rw);
+    if (ownS) MmulHelper::deleteTemporary(s);
+    return Status::OK;
+}
+
+DECLARE_TYPES(wide_stream_read_rms_norm) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(wide_stream_read_rms_norm) {
+    auto sShape = inputShape->at(0);
+    const int rank = shape::rank(sShape);
+    REQUIRE_TRUE(rank >= 2, 0, "wide_stream_read_rms_norm: streams must have rank >= 2");
+    const int dtypeCode = block.numI() > 0 ? INT_ARG(0) : 0;
+    const DataType outType = wideStreamDecodeOutDtype(dtypeCode, ArrayOptions::dataType(sShape));
+    std::vector<LongType> outDims;
+    outDims.reserve(rank - 1);
+    for (int d = 0; d < rank - 2; ++d) outDims.push_back(shape::sizeAt(sShape, d));
+    outDims.push_back(shape::sizeAt(sShape, rank - 1));
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outType, 'c', outDims));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_wide_stream_mix_write)
+CUSTOM_OP_IMPL(wide_stream_mix_write, 4, 1, false, 0, 0) {
+    auto sIn = INPUT_VARIABLE(0);
+    auto mIn = INPUT_VARIABLE(1);
+    auto wIn = INPUT_VARIABLE(2);
+    auto uIn = INPUT_VARIABLE(3);
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(sIn->rankOf() >= 2 && uIn->rankOf() == sIn->rankOf() - 1, 0,
+                 "wide_stream_mix_write: rank mismatch");
+    const LongType S = sIn->sizeAt(-2);
+    const LongType H = sIn->sizeAt(-1);
+    REQUIRE_TRUE(mIn->rankOf() == 2 && mIn->sizeAt(0) == S && mIn->sizeAt(1) == S &&
+                     wIn->lengthOf() == S && uIn->sizeAt(-1) == H,
+                 0, "wide_stream_mix_write: shape mismatch");
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) { owned = false; return arr; }
+        owned = true;
+        return arr->dup('c');
+    };
+    bool ownS = false, ownM = false, ownW = false, ownU = false;
+    NDArray* s = makeContig(sIn, ownS);
+    NDArray* m = makeContig(mIn, ownM);
+    NDArray* w = makeContig(wIn, ownW);
+    NDArray* u = makeContig(uIn, ownU);
+
+    helpers::wideStreamMixWrite(block.launchContext(), s, m, w, u, out);
+
+    if (ownU) MmulHelper::deleteTemporary(u);
+    if (ownW) MmulHelper::deleteTemporary(w);
+    if (ownM) MmulHelper::deleteTemporary(m);
+    if (ownS) MmulHelper::deleteTemporary(s);
+    return Status::OK;
+}
+
+DECLARE_TYPES(wide_stream_mix_write) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedInputTypes(3, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(wide_stream_mix_write) {
+    auto sShape = inputShape->at(0);
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+        ArrayOptions::dataType(sShape), 'c', shape::rank(sShape), shape::shapeOf(sShape)));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_dsa_lightning_indexer)
+CUSTOM_OP_IMPL(dsa_lightning_indexer, 6, 2, false, -2, -2) {
+    auto qIn = INPUT_VARIABLE(0);
+    auto kIn = INPUT_VARIABLE(1);
+    auto wIn = INPUT_VARIABLE(2);
+    auto pastIn = INPUT_VARIABLE(3);
+    auto maskIn = INPUT_VARIABLE(4);
+    auto posIn = INPUT_VARIABLE(5);
+    auto kOut = OUTPUT_VARIABLE(0);
+    auto effOut = OUTPUT_VARIABLE(1);
+
+    const int topK = block.numI() > 0 ? INT_ARG(0) : 0;
+    const float wScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
+    const float maskFill = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : -1.0e9f;
+
+    REQUIRE_TRUE(qIn->rankOf() == 4 && kIn->rankOf() == 3 && wIn->rankOf() == 3 &&
+                     pastIn->rankOf() == 3 && maskIn->rankOf() == 4,
+                 0, "dsa_lightning_indexer: invalid input ranks");
+    REQUIRE_TRUE(posIn->dataType() == DataType::INT32 || posIn->dataType() == DataType::INT64, 0,
+                 "dsa_lightning_indexer: cachePosition must be INT32 or INT64");
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) { owned = false; return arr; }
+        owned = true;
+        return arr->dup('c');
+    };
+    bool ownQ = false, ownK = false, ownW = false, ownPast = false, ownMask = false, ownPos = false;
+    NDArray* q = makeContig(qIn, ownQ);
+    NDArray* k = makeContig(kIn, ownK);
+    NDArray* w = makeContig(wIn, ownW);
+    NDArray* past = makeContig(pastIn, ownPast);
+    NDArray* mask = makeContig(maskIn, ownMask);
+    if (mask->dataType() != DataType::FLOAT32) {
+        NDArray* castMask = mask->cast(DataType::FLOAT32);
+        if (ownMask) MmulHelper::deleteTemporary(mask);
+        mask = castMask;
+        ownMask = true;
+    }
+    NDArray* pos = makeContig(posIn, ownPos);
+
+    helpers::dsaLightningIndexer(block.launchContext(), q, k, w, past, mask, pos,
+                                 kOut, effOut, topK, wScale, maskFill);
+
+    if (ownPos) MmulHelper::deleteTemporary(pos);
+    if (ownMask) MmulHelper::deleteTemporary(mask);
+    if (ownPast) MmulHelper::deleteTemporary(past);
+    if (ownW) MmulHelper::deleteTemporary(w);
+    if (ownK) MmulHelper::deleteTemporary(k);
+    if (ownQ) MmulHelper::deleteTemporary(q);
+    return Status::OK;
+}
+
+DECLARE_TYPES(dsa_lightning_indexer) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedInputTypes(3, {ALL_FLOATS})
+        ->setAllowedInputTypes(4, {ALL_FLOATS})
+        ->setAllowedInputTypes(5, {INT32, INT64})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->setAllowedOutputTypes(1, {FLOAT32})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(dsa_lightning_indexer) {
+    auto qShape = inputShape->at(0);
+    auto pastShape = inputShape->at(3);
+    const LongType B = shape::sizeAt(qShape, 0);
+    const LongType Tq = shape::sizeAt(qShape, 1);
+    const LongType Tk = shape::sizeAt(pastShape, 1);
+    const LongType Didx = shape::sizeAt(pastShape, 2);
+    auto kOutShape = ConstantShapeHelper::getInstance().createShapeInfo(
+        ArrayOptions::dataType(pastShape), 'c', {B, Tk, Didx});
+    auto effShape = ConstantShapeHelper::getInstance().createShapeInfo(
+        DataType::FLOAT32, 'c', {B, 1, Tq, Tk});
+    return SHAPELIST(kOutShape, effShape);
+}
+#endif
+
 }  // namespace ops
 }  // namespace sd

@@ -28,10 +28,14 @@ import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.ClampedSquaredRelu;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DsaLightningIndexer;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamMixWrite;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamReadRmsNorm;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -327,23 +331,15 @@ public class NemoChonkArchitecture implements ModelArchitecture {
     private static SDVariable readWideStream(SameDiff sd, SDVariable streams,
                                              SDVariable readW, SDVariable normW,
                                              double eps, String outName, DataType dtype) {
-        SDVariable w = sd.reshape(outName + "_rw", cast(readW, DataType.FLOAT), 1, 1, -1, 1);
-        SDVariable sum = streams.mul(outName + "_rmul", w).sum(outName + "_rsum", false, 2);
-        return rmsNorm(sd, outName, GGMLDTypePolicy.castTo(sum, outName + "_rcast", dtype), normW, eps);
+        SDVariable out = new WideStreamReadRmsNorm(sd, streams, readW, normW, eps, dtype).outputVariable();
+        return sd.updateVariableNameAndReference(out, outName);
     }
 
     private static SDVariable writeWideStream(SameDiff sd, SDVariable streams,
                                               SDVariable mixW, SDVariable writeW,
                                               SDVariable update, String outName) {
-        // streams: [B, L, S, H]; mixW: [S, S]; writeW: [S]; update: [B, L, H]
-        SDVariable mixF32 = cast(mixW, DataType.FLOAT);
-        SDVariable streamsPerm = streams.permute(0, 1, 3, 2); // [B, L, H, S]
-        SDVariable mixedPerm = sd.mmul(outName + "_mix_mm", streamsPerm, mixF32.permute(1, 0));
-        SDVariable mixed = mixedPerm.permute(0, 1, 3, 2); // [B, L, S, H]
-
-        SDVariable w = sd.reshape(outName + "_ww", cast(writeW, DataType.FLOAT), 1, 1, -1, 1);
-        SDVariable updExp = sd.expandDims(outName + "_uexp", cast(update, DataType.FLOAT), 2);
-        return mixed.add(outName, updExp.mul(outName + "_wmul", w));
+        SDVariable out = new WideStreamMixWrite(sd, streams, mixW, writeW, update).outputVariable();
+        return sd.updateVariableNameAndReference(out, outName);
     }
 
     // -------------------------------------------------------------------------
@@ -522,69 +518,28 @@ public class NemoChonkArchitecture implements ModelArchitecture {
                                            DataType dtype, SDVariable positionOffset, SDVariable cachePosition,
                                            SDVariable causalMask, SDVariable qsaKCache, String qsaKOutName,
                                            List<String> outputs) {
-        SDVariable batch = sd.sizeAt("idx_b_" + tag, inputIds, 0);
-        SDVariable tq = sd.sizeAt("idx_tq_" + tag, inputIds, 1);
-        SDVariable tk = sd.sizeAt("idx_tk_" + tag, qsaKCache, 1);
-        SDVariable zero64 = sd.constant(0L);
-        SDVariable one64 = sd.constant(1L);
-
-        // 1. Indexer keys: LayerNorm(x @ W_k^T) and append to past_qsa_k_cache
+        // 1. Indexer keys: LayerNorm(x @ W_k^T)
         SDVariable idxKRaw = linear(sd, weights, "idx_k_proj_" + tag, x, p + "indexer.attn_k.weight", dtype);
         SDVariable idxK = layerNorm(sd, "idx_k_ln_" + tag, idxKRaw,
                 weight(sd, weights, p + "indexer.k_norm.weight"),
                 optionalWeight(sd, weights, p + "indexer.k_norm.bias"), c.indexerNormEps);
 
-        SDVariable kvRange = sd.range(zero64, tk, one64, DataType.INT64);
-        SDVariable relPos = kvRange.sub(cachePosition);
-        SDVariable isNew = sd.math().and(kvRange.gte(cachePosition), kvRange.lt(cachePosition.add(tq)));
-        SDVariable maxRel = sd.math().max(tq.sub(one64), zero64);
-        SDVariable clampedRel = sd.math().min(sd.math().max(relPos, zero64), maxRel);
-        SDVariable gatheredNew = sd.gather("idx_k_gath_" + tag, idxK, clampedRel, 1);
-        gatheredNew = GGMLDTypePolicy.castTo(gatheredNew, "idx_k_gath_c_" + tag, qsaKCache.dataType());
-        SDVariable isNew3d = sd.reshape("idx_k_new3d_" + tag, isNew, sd.stack(0, one64, tk, one64));
-        SDVariable fullK = sd.where(qsaKOutName, gatheredNew, qsaKCache, isNew3d);
-        outputs.add(qsaKOutName);
-
-        // 2. Indexer queries: W_qb @ LayerNorm(x), weights: (W_proj @ x) / sqrt(idxHeads * idxHeadDim)
+        // 2. Indexer queries: W_qb @ LayerNorm(x), weights: (W_proj @ x) * (1 / sqrt(idxHeads * idxHeadDim))
         SDVariable qNormed = layerNorm(sd, "idx_q_ln_" + tag, x,
                 weight(sd, weights, p + "indexer.q_norm.weight"),
                 optionalWeight(sd, weights, p + "indexer.q_norm.bias"), c.indexerNormEps);
         SDVariable idxQFlat = linear(sd, weights, "idx_q_proj_" + tag, qNormed, p + "indexer.attn_q_b.weight", dtype);
-        SDVariable idxQ = sd.reshape("idx_q_4d_" + tag, cast(idxQFlat, DataType.FLOAT),
-                shape4d(sd, inputIds, c.idxHeads, c.idxHeadDim));
-        SDVariable idxW = linearFloat(sd, weights, "idx_w_proj_" + tag, x, p + "indexer.proj.weight", dtype)
-                .mul("idx_w_scale_" + tag, 1.0 / Math.sqrt((double) c.idxHeads * c.idxHeadDim));
+        SDVariable idxQ = sd.reshape("idx_q_4d_" + tag, idxQFlat, shape4d(sd, inputIds, c.idxHeads, c.idxHeadDim));
+        SDVariable idxW = linearFloat(sd, weights, "idx_w_proj_" + tag, x, p + "indexer.proj.weight", dtype);
 
-        // 3. Lightning indexer score[b, q, k] = sum_h(idxW[b, q, h] * ReLU(idxQ[b, q, h, :] . fullK[b, k, :]))
-        SDVariable qPerm = idxQ.permute(0, 2, 1, 3); // [B, H_idx, Tq, D_idx]
-        SDVariable q3d = sd.reshape("idx_q_3d_" + tag, qPerm,
-                sd.stack(0, batch, tq.mul((long) c.idxHeads), sd.constant((long) c.idxHeadDim)));
-        SDVariable k3d = cast(fullK, DataType.FLOAT).permute(0, 2, 1); // [B, D_idx, Tk]
-        SDVariable dot3d = sd.linalg().mmul("idx_dot_3d_" + tag, q3d, k3d); // [B, H_idx * Tq, Tk]
-        SDVariable dot = sd.reshape("idx_dot_4d_" + tag, dot3d,
-                sd.stack(0, batch, sd.constant((long) c.idxHeads), tq, tk));
-        SDVariable reluDot = sd.nn().relu("idx_relu_" + tag, dot, 0.0);
-        SDVariable wExp = sd.expandDims("idx_w_exp_" + tag, idxW.permute(0, 2, 1), 3); // [B, H_idx, Tq, 1]
-        SDVariable scores = reluDot.mul("idx_wmul_" + tag, wExp).sum("idx_scores_" + tag, false, 1); // [B, Tq, Tk]
-
-        // 4. Causal + top-K sparse mask: pad scores by topK MASK_FILL entries so static topK always succeeds;
-        //    when Tk <= topK, kthVal == MASK_FILL so every causally valid key passes unchanged.
-        SDVariable causal3d = sd.squeeze("idx_cmask_3d_" + tag, causalMask, 1); // [1 or B, Tq, Tk]
-        if (c.idxTopK <= 0) {
-            return causalMask;
-        }
-        SDVariable maskedScores = scores.add("idx_scores_c_" + tag, causal3d);
-        SDVariable padShape = sd.stack("idx_pad_s_" + tag, 0, batch, tq, sd.constant((long) c.idxTopK));
-        SDVariable padFill = sd.fill("idx_pad_f_" + tag, padShape, DataType.FLOAT, MASK_FILL);
-        SDVariable paddedScores = sd.concat("idx_scores_pad_" + tag, 2, maskedScores, padFill);
-        SDVariable[] topk = sd.nn().topK(paddedScores, (double) c.idxTopK, true);
-        SDVariable kthVal = topk[0].get(SDIndex.all(), SDIndex.all(),
-                SDIndex.interval(c.idxTopK - 1, c.idxTopK));
-        SDVariable isCausal = causal3d.gt(-1.0e4);
-        SDVariable keep = sd.math().and(maskedScores.gte(kthVal), isCausal);
-        SDVariable keep4d = sd.expandDims("idx_keep_4d_" + tag, keep, 1);
-        SDVariable fill4d = sd.fill("idx_mfill_" + tag, sd.shape(keep4d), DataType.FLOAT, MASK_FILL);
-        return sd.where("idx_eff_mask_" + tag, causalMask, fill4d, keep4d);
+        // 3. Fused QSA K-cache update + ReLU(Q@K^T)*w scoring + causal top-K mask (zero [B, H_idx, Tq, Tk] buffer!)
+        float wScale = (float) (1.0 / Math.sqrt((double) c.idxHeads * c.idxHeadDim));
+        SDVariable[] idxRes = new DsaLightningIndexer(
+                sd, idxQ, idxK, idxW, qsaKCache, causalMask, cachePosition,
+                c.idxTopK, wScale, (float) MASK_FILL).outputVariables();
+        sd.updateVariableNameAndReference(idxRes[0], qsaKOutName);
+        outputs.add(qsaKOutName);
+        return sd.updateVariableNameAndReference(idxRes[1], "idx_eff_mask_" + tag);
     }
 
     // -------------------------------------------------------------------------
@@ -653,18 +608,8 @@ public class NemoChonkArchitecture implements ModelArchitecture {
 
     /** Clamped squared-ReLU: {@code relu(clamp * tanh(x / clamp))^2}, computed in FP32. */
     static SDVariable clampedSquaredRelu(SameDiff sd, String name, SDVariable x, float clampScale) {
-        SDVariable xF32 = cast(x, DataType.FLOAT);
-        SDVariable clamped = xF32;
-        if (clampScale > 0.0f) {
-            clamped = sd.math().tanh(name + "_tanh", xF32.mul(name + "_inv", 1.0f / clampScale))
-                    .mul(name + "_scl", clampScale);
-        }
-        SDVariable relu = sd.nn().relu(name + "_relu", clamped, 0.0);
-        if (x.dataType() == DataType.FLOAT) {
-            return relu.mul(name, relu);
-        }
-        SDVariable sq = relu.mul(name + "_sq", relu);
-        return GGMLDTypePolicy.castTo(sq, name, x.dataType());
+        SDVariable out = new ClampedSquaredRelu(sd, x, clampScale).outputVariable();
+        return sd.updateVariableNameAndReference(out, name);
     }
 
     // -------------------------------------------------------------------------

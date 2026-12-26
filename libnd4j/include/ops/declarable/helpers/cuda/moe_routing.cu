@@ -41,6 +41,7 @@
 #include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/modelopt_linear.h>
 #include <ops/declarable/helpers/moe_routing.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 
@@ -1676,6 +1677,573 @@ void moeIndexedFfn(LaunchContext* context,
     } else {
         NDArray::registerSpecialUse({output}, {x, wUp, wDown, topkIdx, topkWeights});
     }
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// NemoChonk Phase 2 CUDA Kernels:
+// - clamped_squared_relu (with optional Round 116 NVFP4 precomputed amax!)
+// - wide_stream_read_rms_norm (single-pass shared/register, NVFP4 amax!)
+// - wide_stream_mix_write (coalesced in-register S=3 mix+write, zero permute)
+// - dsa_lightning_indexer (fused QSA K-cache update + ReLU(Q@K^T)*w + exact
+//   32-step floatToOrdered parallel binary-search top-K mask, zero 1GB buffer!)
+//////////////////////////////////////////////////////////////////////////////
+namespace {
+
+SD_DEVICE SD_INLINE uint32_t moeFiniteAbs16(uint16_t raw, bool isBf16) {
+    const uint32_t abs16 = static_cast<uint32_t>(raw) & 0x7FFFu;
+    const uint32_t expMask = isBf16 ? 0x7F80u : 0x7C00u;
+    return ((abs16 & expMask) != expMask) ? abs16 : 0u;
+}
+
+template <bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 4) void clampedSquaredReluContigKernel(
+    const void* __restrict__ inBuf, int inTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType n, float clampScale, uint32_t* __restrict__ amaxOut) {
+    uint32_t localMax = 0u;
+    const bool isBf16 = (outTypeCode == 2);
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = start; i < n; i += step) {
+        const float v = moeLoadFloat(inBuf, inTypeCode, i);
+        const float y = moeApplyAct(v, 0, clampScale);
+        if constexpr (kEmitAmax) {
+            if (isBf16) {
+                const bfloat16 b = static_cast<bfloat16>(y);
+                reinterpret_cast<bfloat16*>(outBuf)[i] = b;
+                uint16_t raw = 0;
+                memcpy(&raw, &b, sizeof(uint16_t));
+                const uint32_t m = moeFiniteAbs16(raw, true);
+                if (m > localMax) localMax = m;
+            } else {
+                const float16 h = static_cast<float16>(y);
+                reinterpret_cast<float16*>(outBuf)[i] = h;
+                uint16_t raw = 0;
+                memcpy(&raw, &h, sizeof(uint16_t));
+                const uint32_t m = moeFiniteAbs16(raw, false);
+                if (m > localMax) localMax = m;
+            }
+        } else {
+            moeStoreFloat(outBuf, outTypeCode, i, y);
+        }
+    }
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        const int warpId = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 2) void wideStreamReadRmsNormKernel(
+    const void* __restrict__ sBuf, int sTypeCode,
+    const void* __restrict__ rwBuf, int rwTypeCode,
+    const void* __restrict__ nwBuf, int nwTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType numTokens, int S, LongType H, float eps,
+    bool useSmemCache, uint32_t* __restrict__ amaxOut) {
+    extern __shared__ float sDyn[];
+    __shared__ float sReadW[16];
+    __shared__ float sWarpSum[8];
+    __shared__ float sInvRms;
+
+    const LongType tok = static_cast<LongType>(blockIdx.x);
+    if (tok >= numTokens) return;
+
+    if (threadIdx.x < S && threadIdx.x < 16) {
+        sReadW[threadIdx.x] = moeLoadFloat(rwBuf, rwTypeCode, threadIdx.x);
+    }
+    __syncthreads();
+
+    const LongType base = tok * static_cast<LongType>(S) * H;
+    float localSumSq = 0.0f;
+
+    if (S == 3) {
+        const float w0 = sReadW[0];
+        const float w1 = sReadW[1];
+        const float w2 = sReadW[2];
+        for (LongType h = threadIdx.x; h < H; h += blockDim.x) {
+            const float v = moeLoadFloat(sBuf, sTypeCode, base + h) * w0
+                          + moeLoadFloat(sBuf, sTypeCode, base + H + h) * w1
+                          + moeLoadFloat(sBuf, sTypeCode, base + 2 * H + h) * w2;
+            if (useSmemCache) sDyn[h] = v;
+            localSumSq = fmaf(v, v, localSumSq);
+        }
+    } else {
+        for (LongType h = threadIdx.x; h < H; h += blockDim.x) {
+            float v = 0.0f;
+            for (int s = 0; s < S; ++s) {
+                const float ws = (s < 16) ? sReadW[s] : moeLoadFloat(rwBuf, rwTypeCode, s);
+                v = fmaf(moeLoadFloat(sBuf, sTypeCode, base + static_cast<LongType>(s) * H + h), ws, v);
+            }
+            if (useSmemCache) sDyn[h] = v;
+            localSumSq = fmaf(v, v, localSumSq);
+        }
+    }
+
+    localSumSq = moeWarpReduceSum(localSumSq);
+    const int warpId = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) sWarpSum[warpId] = localSumSq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += sWarpSum[w];
+        sInvRms = rsqrtf(total / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+
+    const float invRms = sInvRms;
+    const bool isBf16 = (outTypeCode == 2);
+    uint32_t localMax = 0u;
+
+    for (LongType h = threadIdx.x; h < H; h += blockDim.x) {
+        float v;
+        if (useSmemCache) {
+            v = sDyn[h];
+        } else if (S == 3) {
+            v = moeLoadFloat(sBuf, sTypeCode, base + h) * sReadW[0]
+              + moeLoadFloat(sBuf, sTypeCode, base + H + h) * sReadW[1]
+              + moeLoadFloat(sBuf, sTypeCode, base + 2 * H + h) * sReadW[2];
+        } else {
+            v = 0.0f;
+            for (int s = 0; s < S; ++s) {
+                const float ws = (s < 16) ? sReadW[s] : moeLoadFloat(rwBuf, rwTypeCode, s);
+                v = fmaf(moeLoadFloat(sBuf, sTypeCode, base + static_cast<LongType>(s) * H + h), ws, v);
+            }
+        }
+        const float y = v * invRms * moeLoadFloat(nwBuf, nwTypeCode, h);
+        const LongType outIdx = tok * H + h;
+        if constexpr (kEmitAmax) {
+            if (isBf16) {
+                const bfloat16 b = static_cast<bfloat16>(y);
+                reinterpret_cast<bfloat16*>(outBuf)[outIdx] = b;
+                uint16_t raw = 0;
+                memcpy(&raw, &b, sizeof(uint16_t));
+                const uint32_t m = moeFiniteAbs16(raw, true);
+                if (m > localMax) localMax = m;
+            } else {
+                const float16 hf = static_cast<float16>(y);
+                reinterpret_cast<float16*>(outBuf)[outIdx] = hf;
+                uint16_t raw = 0;
+                memcpy(&raw, &hf, sizeof(uint16_t));
+                const uint32_t m = moeFiniteAbs16(raw, false);
+                if (m > localMax) localMax = m;
+            }
+        } else {
+            moeStoreFloat(outBuf, outTypeCode, outIdx, y);
+        }
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+SD_KERNEL __launch_bounds__(256, 4) void wideStreamMixWriteKernel(
+    const void* __restrict__ sBuf, int sTypeCode,
+    const void* __restrict__ mBuf, int mTypeCode,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const void* __restrict__ uBuf, int uTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType numTokens, int S, LongType H) {
+    __shared__ float sMix[256];
+    __shared__ float sWrite[16];
+    if (S <= 16) {
+        if (threadIdx.x < S * S) sMix[threadIdx.x] = moeLoadFloat(mBuf, mTypeCode, threadIdx.x);
+        if (threadIdx.x < S) sWrite[threadIdx.x] = moeLoadFloat(wBuf, wTypeCode, threadIdx.x);
+    }
+    __syncthreads();
+
+    const LongType total = numTokens * H;
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+
+    if (S == 3) {
+        const float m00 = sMix[0], m01 = sMix[1], m02 = sMix[2];
+        const float m10 = sMix[3], m11 = sMix[4], m12 = sMix[5];
+        const float m20 = sMix[6], m21 = sMix[7], m22 = sMix[8];
+        const float w0 = sWrite[0], w1 = sWrite[1], w2 = sWrite[2];
+        for (LongType idx = start; idx < total; idx += step) {
+            const LongType tok = idx / H;
+            const LongType h = idx - tok * H;
+            const LongType base = tok * 3 * H + h;
+            const float x0 = moeLoadFloat(sBuf, sTypeCode, base);
+            const float x1 = moeLoadFloat(sBuf, sTypeCode, base + H);
+            const float x2 = moeLoadFloat(sBuf, sTypeCode, base + 2 * H);
+            const float u = moeLoadFloat(uBuf, uTypeCode, idx);
+            moeStoreFloat(outBuf, outTypeCode, base,         fmaf(m00, x0, fmaf(m01, x1, fmaf(m02, x2, w0 * u))));
+            moeStoreFloat(outBuf, outTypeCode, base + H,     fmaf(m10, x0, fmaf(m11, x1, fmaf(m12, x2, w1 * u))));
+            moeStoreFloat(outBuf, outTypeCode, base + 2 * H, fmaf(m20, x0, fmaf(m21, x1, fmaf(m22, x2, w2 * u))));
+        }
+    } else {
+        for (LongType idx = start; idx < total; idx += step) {
+            const LongType tok = idx / H;
+            const LongType h = idx - tok * H;
+            const LongType base = tok * static_cast<LongType>(S) * H + h;
+            const float u = moeLoadFloat(uBuf, uTypeCode, idx);
+            for (int so = 0; so < S; ++so) {
+                const float ws = (S <= 16) ? sWrite[so] : moeLoadFloat(wBuf, wTypeCode, so);
+                float acc = ws * u;
+                for (int si = 0; si < S; ++si) {
+                    const float ms = (S <= 16) ? sMix[so * S + si] : moeLoadFloat(mBuf, mTypeCode, so * S + si);
+                    acc = fmaf(ms, moeLoadFloat(sBuf, sTypeCode, base + static_cast<LongType>(si) * H), acc);
+                }
+                moeStoreFloat(outBuf, outTypeCode, base + static_cast<LongType>(so) * H, acc);
+            }
+        }
+    }
+}
+
+SD_DEVICE SD_INLINE uint32_t dsaFloatToOrdered(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+SD_DEVICE SD_INLINE float dsaOrderedToFloat(uint32_t u) {
+    const uint32_t bits = (u & 0x80000000u) ? (u & 0x7FFFFFFFu) : ~u;
+    return __uint_as_float(bits);
+}
+
+SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheKernel(
+    const void* __restrict__ pastBuf, int pastTypeCode,
+    const void* __restrict__ idxKBuf, int kTypeCode,
+    const void* __restrict__ cachePosBuf, bool posIsInt64,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType B, LongType Tq, LongType Tk, LongType Didx) {
+    const LongType cachePos = moeLoadIndex(cachePosBuf, posIsInt64, 0);
+    const LongType total = B * Tk * Didx;
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = start; i < total; i += step) {
+        const LongType d = i % Didx;
+        const LongType bk = i / Didx;
+        const LongType k = bk % Tk;
+        const LongType b = bk / Tk;
+        float val;
+        if (k >= cachePos && k < cachePos + Tq) {
+            val = moeLoadFloat(idxKBuf, kTypeCode, ((b * Tq + (k - cachePos)) * Didx) + d);
+        } else {
+            val = moeLoadFloat(pastBuf, pastTypeCode, i);
+        }
+        moeStoreFloat(outBuf, outTypeCode, i, val);
+    }
+}
+
+// One 128-thread block per (b, q): computes score[k] = causalMask[k] + sum_h w[h]*ReLU(Q[h].K[k])
+// into scoresScratch[bq * Tk + k], then finds exact kthVal via 32-step bit-exact floatToOrdered
+// parallel binary search (zero sorting buffer, arbitrary topK up to 131072+, STACK:0!).
+SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
+    const void* __restrict__ qBuf, int qTypeCode,
+    const void* __restrict__ kCacheBuf, int kTypeCode,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const float* __restrict__ causalMask, bool maskHasBatch,
+    float* __restrict__ scoresScratch,
+    float* __restrict__ effOutBuf,
+    LongType B, LongType Tq, LongType Hidx, LongType Didx, LongType Tk,
+    int topK, float wScale, float maskFill, bool useSmemQ) {
+    extern __shared__ float sDyn[];
+    __shared__ int sWarpCount[4];
+    __shared__ int sBlockCount;
+
+    const LongType bq = static_cast<LongType>(blockIdx.x);
+    if (bq >= B * Tq) return;
+    const LongType b = bq / Tq;
+    const LongType q = bq % Tq;
+    const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
+    const float* maskRow = causalMask + mBase;
+    float* scoreRow = scoresScratch + bq * Tk;
+    float* outRow = effOutBuf + bq * Tk;
+
+    if (topK <= 0) {
+        for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+            outRow[k] = maskRow[k];
+        }
+        return;
+    }
+
+    float* sW = sDyn;
+    float* sQ = sDyn + Hidx;
+    for (LongType h = threadIdx.x; h < Hidx; h += blockDim.x) {
+        sW[h] = moeLoadFloat(wBuf, wTypeCode, bq * Hidx + h) * wScale;
+    }
+    if (useSmemQ) {
+        const LongType qBase = bq * Hidx * Didx;
+        const LongType qLen = Hidx * Didx;
+        for (LongType i = threadIdx.x; i < qLen; i += blockDim.x) {
+            sQ[i] = moeLoadFloat(qBuf, qTypeCode, qBase + i);
+        }
+    }
+    __syncthreads();
+
+    // Pass 1: compute scores for all causally valid keys and count valid keys
+    int localValid = 0;
+    const LongType qGlobalBase = bq * Hidx * Didx;
+    for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+        const float cm = maskRow[k];
+        if (cm <= -1.0e4f) {
+            scoreRow[k] = maskFill;
+            continue;
+        }
+        ++localValid;
+        float s = cm;
+        const LongType kOff = (b * Tk + k) * Didx;
+        for (LongType h = 0; h < Hidx; ++h) {
+            float dot = 0.0f;
+            if (useSmemQ) {
+                const float* qh = sQ + h * Didx;
+                for (LongType d = 0; d < Didx; ++d) {
+                    dot = fmaf(qh[d], moeLoadFloat(kCacheBuf, kTypeCode, kOff + d), dot);
+                }
+            } else {
+                const LongType qOff = qGlobalBase + h * Didx;
+                for (LongType d = 0; d < Didx; ++d) {
+                    dot = fmaf(moeLoadFloat(qBuf, qTypeCode, qOff + d),
+                               moeLoadFloat(kCacheBuf, kTypeCode, kOff + d), dot);
+                }
+            }
+            if (dot > 0.0f) s = fmaf(sW[h], dot, s);
+        }
+        scoreRow[k] = s;
+    }
+
+    // Block sum of valid count
+    const int warpId = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
+    }
+    if (lane == 0) sWarpCount[warpId] = localValid;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        sBlockCount = sWarpCount[0] + sWarpCount[1] + sWarpCount[2] + sWarpCount[3];
+    }
+    __syncthreads();
+
+    if (sBlockCount <= topK) {
+        for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+            const float cm = maskRow[k];
+            outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
+        }
+        return;
+    }
+
+    // Pass 2: 32-step bit-exact binary search on floatToOrdered(score) for the topK-th largest valid score
+    uint32_t lo = 0u;
+    uint32_t hi = 0xFFFFFFFFu;
+    for (int iter = 0; iter < 32; ++iter) {
+        const uint32_t diff = hi - lo;
+        const uint32_t mid = lo + (diff >> 1) + (diff & 1u);
+        int localGe = 0;
+        for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+            if (maskRow[k] > -1.0e4f && dsaFloatToOrdered(scoreRow[k]) >= mid) {
+                ++localGe;
+            }
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            localGe += __shfl_down_sync(0xffffffffu, localGe, offset);
+        }
+        if (lane == 0) sWarpCount[warpId] = localGe;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            sBlockCount = sWarpCount[0] + sWarpCount[1] + sWarpCount[2] + sWarpCount[3];
+        }
+        __syncthreads();
+        if (sBlockCount >= topK) {
+            lo = mid;
+        } else {
+            hi = mid - 1u;
+        }
+    }
+
+    const float kthVal = dsaOrderedToFloat(lo);
+    for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+        const float cm = maskRow[k];
+        outRow[k] = (cm > -1.0e4f && scoreRow[k] >= kthVal) ? cm : maskFill;
+    }
+}
+
+}  // namespace
+
+void clampedSquaredRelu(LaunchContext* context, NDArray* input, NDArray* output, float clampScale) {
+    const LongType n = input->lengthOf();
+    if (n <= 0) return;
+    NDArray::prepareSpecialUse({output}, {input});
+
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+    const int inTypeCode = moeFloatTypeCode(input->dataType());
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((n + 255) / 256, 4096));
+
+    uint32_t* amaxOut = nullptr;
+    if ((outTypeCode == 1 || outTypeCode == 2) && modelOptArmPrecomputedAmax(context, output)) {
+        amaxOut = modelOptClaimPrecomputedAmaxWriter(output, static_cast<void*>(streamPtr));
+    }
+
+    if (amaxOut != nullptr) {
+        clampedSquaredReluContigKernel<true><<<blocks, 256, 0, stream>>>(
+            input->specialBuffer(), inTypeCode, output->specialBuffer(), outTypeCode, n, clampScale, amaxOut);
+        modelOptFinalizePrecomputedAmax(context, output);
+    } else {
+        clampedSquaredReluContigKernel<false><<<blocks, 256, 0, stream>>>(
+            input->specialBuffer(), inTypeCode, output->specialBuffer(), outTypeCode, n, clampScale, nullptr);
+    }
+
+    DebugHelper::checkGlobalErrorCode("clampedSquaredRelu failed");
+    NDArray::registerSpecialUse({output}, {input});
+}
+
+void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* readW,
+                           NDArray* normW, NDArray* output, float eps) {
+    const LongType H = streams->sizeAt(-1);
+    const int S = static_cast<int>(streams->sizeAt(-2));
+    const LongType numTokens = (S > 0 && H > 0) ? (streams->lengthOf() / (static_cast<LongType>(S) * H)) : 0;
+    if (numTokens <= 0) return;
+
+    NDArray::prepareSpecialUse({output}, {streams, readW, normW});
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+
+    const int sTypeCode = moeFloatTypeCode(streams->dataType());
+    const int rwTypeCode = moeFloatTypeCode(readW->dataType());
+    const int nwTypeCode = moeFloatTypeCode(normW->dataType());
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+
+    const bool useSmemCache = (H <= 8192);
+    const size_t smemBytes = useSmemCache ? (static_cast<size_t>(H) * sizeof(float)) : 0;
+
+    uint32_t* amaxOut = nullptr;
+    if ((outTypeCode == 1 || outTypeCode == 2) && modelOptArmPrecomputedAmax(context, output)) {
+        amaxOut = modelOptClaimPrecomputedAmaxWriter(output, static_cast<void*>(streamPtr));
+    }
+
+    if (amaxOut != nullptr) {
+        wideStreamReadRmsNormKernel<true><<<static_cast<unsigned int>(numTokens), 256, smemBytes, stream>>>(
+            streams->specialBuffer(), sTypeCode, readW->specialBuffer(), rwTypeCode,
+            normW->specialBuffer(), nwTypeCode, output->specialBuffer(), outTypeCode,
+            numTokens, S, H, eps, useSmemCache, amaxOut);
+        modelOptFinalizePrecomputedAmax(context, output);
+    } else {
+        wideStreamReadRmsNormKernel<false><<<static_cast<unsigned int>(numTokens), 256, smemBytes, stream>>>(
+            streams->specialBuffer(), sTypeCode, readW->specialBuffer(), rwTypeCode,
+            normW->specialBuffer(), nwTypeCode, output->specialBuffer(), outTypeCode,
+            numTokens, S, H, eps, useSmemCache, nullptr);
+    }
+
+    DebugHelper::checkGlobalErrorCode("wideStreamReadRmsNorm failed");
+    NDArray::registerSpecialUse({output}, {streams, readW, normW});
+}
+
+void wideStreamMixWrite(LaunchContext* context, NDArray* streams, NDArray* mixW,
+                        NDArray* writeW, NDArray* update, NDArray* output) {
+    const LongType H = streams->sizeAt(-1);
+    const int S = static_cast<int>(streams->sizeAt(-2));
+    const LongType numTokens = (S > 0 && H > 0) ? (streams->lengthOf() / (static_cast<LongType>(S) * H)) : 0;
+    if (numTokens <= 0) return;
+
+    NDArray::prepareSpecialUse({output}, {streams, mixW, writeW, update});
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+
+    const LongType total = numTokens * H;
+    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((total + 255) / 256, 4096));
+    wideStreamMixWriteKernel<<<blocks, 256, 0, stream>>>(
+        streams->specialBuffer(), moeFloatTypeCode(streams->dataType()),
+        mixW->specialBuffer(), moeFloatTypeCode(mixW->dataType()),
+        writeW->specialBuffer(), moeFloatTypeCode(writeW->dataType()),
+        update->specialBuffer(), moeFloatTypeCode(update->dataType()),
+        output->specialBuffer(), moeFloatTypeCode(output->dataType()),
+        numTokens, S, H);
+
+    DebugHelper::checkGlobalErrorCode("wideStreamMixWrite failed");
+    NDArray::registerSpecialUse({output}, {streams, mixW, writeW, update});
+}
+
+void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, NDArray* idxW,
+                         NDArray* pastQsaKCache, NDArray* causalMask, NDArray* cachePosition,
+                         NDArray* qsaKCacheOut, NDArray* effectiveMask,
+                         int topK, float wScale, float maskFill) {
+    const LongType B = idxQ->sizeAt(0);
+    const LongType Tq = idxQ->sizeAt(1);
+    const LongType Hidx = idxQ->sizeAt(2);
+    const LongType Didx = idxQ->sizeAt(3);
+    const LongType Tk = pastQsaKCache->sizeAt(1);
+    if (B <= 0 || Tq <= 0 || Tk <= 0) return;
+
+    NDArray::prepareSpecialUse({qsaKCacheOut, effectiveMask},
+                               {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+    const bool capturing = DebugHelper::streamIsBeingCaptured(streamPtr);
+    const int deviceId = context->getDeviceID();
+
+    const bool posIsInt64 = (cachePosition->dataType() == DataType::INT64);
+    const LongType cacheElems = B * Tk * Didx;
+    const unsigned int cacheBlocks = static_cast<unsigned int>(std::min<LongType>((cacheElems + 255) / 256, 4096));
+    dsaUpdateQsaKCacheKernel<<<cacheBlocks, 256, 0, stream>>>(
+        pastQsaKCache->specialBuffer(), moeFloatTypeCode(pastQsaKCache->dataType()),
+        idxK->specialBuffer(), moeFloatTypeCode(idxK->dataType()),
+        cachePosition->specialBuffer(), posIsInt64,
+        qsaKCacheOut->specialBuffer(), moeFloatTypeCode(qsaKCacheOut->dataType()),
+        B, Tq, Tk, Didx);
+
+    const size_t scoresBytes = moeAlign256(static_cast<size_t>(B) * static_cast<size_t>(Tq) * static_cast<size_t>(Tk) * sizeof(float));
+    float* scoresScratch = reinterpret_cast<float*>(
+        acquireMoeIndexedFfnScratch(deviceId, stream, scoresBytes, capturing));
+    if (scoresScratch == nullptr) {
+        THROW_EXCEPTION("dsaLightningIndexer CUDA: failed to allocate scores scratch slab");
+    }
+
+    const bool useSmemQ = (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) <= 8192);
+    const size_t smemBytes = (static_cast<size_t>(Hidx) + (useSmemQ ? static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) : 0)) * sizeof(float);
+    const bool maskHasBatch = (causalMask->sizeAt(0) == B);
+
+    dsaScoreAndTopkMaskKernel<<<static_cast<unsigned int>(B * Tq), 128, smemBytes, stream>>>(
+        idxQ->specialBuffer(), moeFloatTypeCode(idxQ->dataType()),
+        qsaKCacheOut->specialBuffer(), moeFloatTypeCode(qsaKCacheOut->dataType()),
+        idxW->specialBuffer(), moeFloatTypeCode(idxW->dataType()),
+        reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+        scoresScratch,
+        reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+        B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, useSmemQ);
+
+    DebugHelper::checkGlobalErrorCode("dsaLightningIndexer failed");
+    NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask},
+                                {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
 }
 
 }  // namespace helpers
