@@ -107,7 +107,10 @@ static void launchGgmlDecode(LaunchContext* context, NDArray* input, NDArray* ou
   const auto* inBytes = static_cast<const uint8_t*>(input->specialBuffer());
   auto* outBuf = static_cast<T*>(output->specialBuffer());
 
-  const bool denseContiguous = (input->strideAt(0) == 1) &&
+  const bool inContig = (input->rankOf() == 1)
+                            ? (input->strideAt(0) == 1)
+                            : kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  const bool denseContiguous = inContig &&
                                kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
   if (denseContiguous) {
     if (format == GGML_QUANT_Q4_K && (length & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
@@ -172,8 +175,10 @@ void ggmlDequantize(LaunchContext* context, NDArray* input, NDArray* output, int
     const std::string message = "ggml_dequantize: unknown quantType " + std::to_string(quantType);
     THROW_EXCEPTION(message.c_str());
   }
-  if (input->rankOf() != 1 || (input->dataType() != DataType::INT8 && input->dataType() != DataType::UINT8))
-    THROW_EXCEPTION("ggml_dequantize: packed input must be a rank-one INT8/UINT8 byte array");
+  const bool inDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
+  if (input->rankOf() < 1 || (input->rankOf() > 1 && !inDenseC) ||
+      (input->dataType() != DataType::INT8 && input->dataType() != DataType::UINT8))
+    THROW_EXCEPTION("ggml_dequantize: packed input must be a dense C-order INT8/UINT8 byte array");
   const LongType elements = ggml::blockElements(quantType);
   const LongType length = output->lengthOf();
   const LongType blocks = length / elements + (length % elements != 0);

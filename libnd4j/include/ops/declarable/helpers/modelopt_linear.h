@@ -525,6 +525,8 @@ SD_LIB_HIDDEN void modelOptFp8ToNvfp4(LaunchContext* context, NDArray* fp8Weight
 SD_LIB_HIDDEN bool modelOptArmPrecomputedAmax(LaunchContext* context, NDArray* out);
 SD_LIB_HIDDEN uint32_t* modelOptClaimPrecomputedAmaxWriter(NDArray* out, void* cudaStream);
 SD_LIB_HIDDEN void modelOptFinalizePrecomputedAmax(LaunchContext* context, NDArray* out);
+SD_LIB_HIDDEN bool modelOptPrecomputedAmaxMatches(LaunchContext* context, NDArray* arr);
+SD_LIB_HIDDEN void modelOptRefreshPrecomputedAmaxTick(LaunchContext* context, NDArray* viewOut);
 SD_LIB_HIDDEN void modelOptClearPrecomputedAmax();
 
 }  // namespace helpers

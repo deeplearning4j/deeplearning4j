@@ -53,9 +53,11 @@ import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.ggml.quantization.QuantizerFactory;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -647,6 +649,67 @@ public class TestQwen4OpsAndArchitecture {
         SameDiff sd = new Qwen4Architecture().buildGraph(cfg, packed, ConversionOptions.forInference());
         long qMatmulOps = Arrays.stream(sd.ops()).filter(op -> "ggml_qmatmul".equals(op.opName())).count();
         assertTrue(qMatmulOps >= 18, "Every packed 2D linear must lower to ggml_qmatmul, got " + qMatmulOps);
+    }
+
+    @Test
+    @DisplayName("Qwen4 Packed PLE Table: dynamic 2-iArg ggml_dequantize matches static decode across prefill (S=4) and decode (S=1)")
+    void testQwen4PackedPleGatherDynamicDequantize() {
+        final int numRows = 64;
+        final int headDim = 128; // 4 blocks of 32 elems (IQ4_NL / Q4_0: 18 bytes/block -> 72 bytes/row)
+        final int rowBytes = (headDim / 32) * 18;
+        final int totalHeads = 4;
+
+        // Deterministic synthetic IQ4_NL packed bytes with valid non-NaN FP16 block scales (0x3800 = 0.5f).
+        byte[] rawBytes = new byte[numRows * rowBytes];
+        for (int r = 0; r < numRows; r++) {
+            for (int b = 0; b < headDim / 32; b++) {
+                int base = r * rowBytes + b * 18;
+                rawBytes[base] = 0x00;
+                rawBytes[base + 1] = 0x38; // FP16 0.5
+                for (int j = 0; j < 16; j++) {
+                    rawBytes[base + 2 + j] = (byte) ((r * 7 + b * 3 + j) & 0xFF);
+                }
+            }
+        }
+        INDArray packedFlat = Nd4j.create(DataType.UINT8, new long[]{(long) numRows * rowBytes}, 'c');
+        for (int i = 0; i < rawBytes.length; i++) {
+            packedFlat.putScalar(i, rawBytes[i] & 0xFF);
+        }
+        INDArray packedTable = packedFlat.reshape('c', numRows, rowBytes).dup('c');
+
+        // Reference: static 1D dequantize of entire table -> [numRows, headDim] BFLOAT16
+        INDArray denseRef = Nd4j.exec(new GGMLDequantize(packedFlat, GGMLDequantize.QUANT_IQ4_NL, DataType.BFLOAT16,
+                new long[]{numRows, headDim}))[0];
+
+        // Dynamic SameDiff graph: gather([numRows, rowBytes] UINT8, ids[B, S, H], 0) -> ggml_dequantize(2 iArgs)
+        SameDiff sd = SameDiff.create();
+        SDVariable ids = sd.placeHolder("ids", DataType.INT64, -1, -1, totalHeads);
+        SDVariable tableVar = sd.var("ple_table", packedTable);
+        SDVariable gatheredRaw = sd.gather("ple_raw", tableVar, ids, 0);
+        SDVariable decoded = new GGMLDequantize(sd, gatheredRaw, GGMLDequantize.QUANT_IQ4_NL, DataType.BFLOAT16)
+                .outputVariable();
+        String outName = decoded.name();
+
+        for (int seq : new int[]{4, 1}) {
+            long[] idxData = new long[seq * totalHeads];
+            for (int i = 0; i < idxData.length; i++) {
+                idxData[i] = (i * 11 + seq) % numRows;
+            }
+            INDArray idsArr = Nd4j.createFromArray(idxData).reshape('c', 1, seq, totalHeads);
+            Map<String, INDArray> out = sd.output(Map.of("ids", idsArr), outName);
+            INDArray actual = out.get(outName);
+            assertArrayEquals(new long[]{1, seq, totalHeads, headDim}, actual.shape(),
+                    "Dynamic 2-iArg ggml_dequantize shape mismatch for seq=" + seq);
+            assertEquals(DataType.BFLOAT16, actual.dataType());
+
+            INDArray expected = Nd4j.exec(DynamicCustomOp.builder("gather")
+                    .addInputs(denseRef, idsArr)
+                    .addIntegerArguments(0)
+                    .build())[0];
+            assertArrayEquals(expected.castTo(DataType.FLOAT).data().asFloat(),
+                    actual.castTo(DataType.FLOAT).data().asFloat(), 0.0f,
+                    "Dynamic gather+ggml_dequantize must match static dense gather bit-for-bit for seq=" + seq);
+        }
     }
 
     @Test

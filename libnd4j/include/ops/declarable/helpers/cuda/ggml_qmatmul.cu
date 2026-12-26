@@ -5259,9 +5259,18 @@ bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* context,
         gate->ews() != 1 || up->ews() != 1 || deferredOutput->ews() != 1) {
         return false;
     }
-    if (deferredOutput->dataBuffer() == nullptr ||
-        deferredOutput->dataBuffer() == gate->dataBuffer() ||
-        deferredOutput->dataBuffer() == up->dataBuffer()) {
+    if (deferredOutput->dataBuffer() == nullptr) {
+        return false;
+    }
+    const uintptr_t gateAddr = reinterpret_cast<uintptr_t>(gate->specialBuffer());
+    const uintptr_t upAddr = reinterpret_cast<uintptr_t>(up->specialBuffer());
+    const uintptr_t outAddr = reinterpret_cast<uintptr_t>(deferredOutput->specialBuffer());
+    const size_t tensorBytes = static_cast<size_t>(gate->lengthOf()) * static_cast<size_t>(gate->sizeOfT());
+    auto safeAliasOrDisjoint = [&](uintptr_t a, uintptr_t b) -> bool {
+        if (a == b) return true;
+        return (a > b) ? ((a - b) >= tensorBytes) : ((b - a) >= tensorBytes);
+    };
+    if (!safeAliasOrDisjoint(outAddr, gateAddr) || !safeAliasOrDisjoint(outAddr, upAddr)) {
         return false;
     }
     const LongType K = gate->sizeAt(-1);

@@ -349,6 +349,10 @@ uint32_t* modelOptClaimPrecomputedAmaxWriter(NDArray*, void*) { return nullptr; 
 
 void modelOptFinalizePrecomputedAmax(LaunchContext*, NDArray*) {}
 
+bool modelOptPrecomputedAmaxMatches(LaunchContext*, NDArray*) { return false; }
+
+void modelOptRefreshPrecomputedAmaxTick(LaunchContext*, NDArray*) {}
+
 void modelOptClearPrecomputedAmax() {}
 
 }  // namespace helpers

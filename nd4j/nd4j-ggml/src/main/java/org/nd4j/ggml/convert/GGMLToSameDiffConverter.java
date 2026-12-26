@@ -403,14 +403,25 @@ public class GGMLToSameDiffConverter {
                 validateRuntimeWeightPolicy(info);
                 INDArray array;
                 if (info.getDataType().isQuantized()) {
-                    // Quantized tensors need dequantization or runtime-packed matmul storage.
+                    // Quantized tensors need dequantization, runtime-packed matmul storage,
+                    // or runtime-packed 2D row-gather storage (e.g. >2 GiB Qwen4 PLE tables).
                     boolean runtimePackedMatmul = shouldUseRuntimeQuantizedMatmul(info);
-                    if (runtimePackedMatmul || options.getQuantizationMode()
+                    boolean runtimePackedPleTable = !runtimePackedMatmul && shouldUseRuntimeQuantizedPleTable(info);
+                    if (runtimePackedPleTable) {
+                        array = loadRawPacked2DStreaming(reader, info);
+                        long[] shape = reverseShape(info.getShape());
+                        weights.put(info.getName() + ".__q__",
+                                Nd4j.createFromArray(new long[]{info.getDataType().toGgmlQuantType(), shape[0], shape[1]}));
+                    } else if (runtimePackedMatmul || options.getQuantizationMode()
                             == ConversionOptions.QuantizationMode.PRESERVE_QUANTIZATION) {
-                        // Packed storage keeps the complete payload: read it in one pass.
-                        byte[] data = reader.readTensorData(info);
-                        array = convertTensorData(data, info, runtimePackedMatmul,
-                                getTargetDataType(info, compactTokenEmbedding));
+                        if (info.getDataSize() > Integer.MAX_VALUE) {
+                            array = loadRawPacked1DStreaming(reader, info);
+                        } else {
+                            // Packed storage keeps the complete payload: read it in one pass.
+                            byte[] data = reader.readTensorData(info);
+                            array = convertTensorData(data, info, runtimePackedMatmul,
+                                    getTargetDataType(info, compactTokenEmbedding));
+                        }
                     } else {
                         // Dense dequantization streams the payload in bounded, block-aligned
                         // chunks so the full packed bytes never coexist with the full output.
@@ -507,6 +518,76 @@ public class GGMLToSameDiffConverter {
                 && isLinearWeight(info)
                 && isRuntimeQuantizationTypeAllowed(info.getDataType())
                 && hasRuntimePackedRowLayout(info);
+    }
+
+    /**
+     * Huge quantized Per-Layer Embedding (PLE) tables (e.g. Qwen4-35B-A3B's 11.52 GiB IQ4_NL
+     * {@code per_layer_token_embd.weight} with 160M rows x 128 dims) stay packed as 2D
+     * {@code [numRows, rowBytes]} UINT8 and dequantize only the gathered n-gram rows on the fly
+     * via dynamic-shape {@code ggml_dequantize}, avoiding >40 GiB dense materialization.
+     */
+    private boolean shouldUseRuntimeQuantizedPleTable(GGMLTensorInfo info) {
+        return "per_layer_token_embd.weight".equals(info.getName())
+                && options.isRuntimeQuantizedMatmul()
+                && info.getDataType().isQuantized()
+                && DequantizerFactory.supportsNativeDequantization(info.getDataType())
+                && hasRuntimePackedRowLayout(info)
+                && info.getDataSize() > Integer.MAX_VALUE;
+    }
+
+    private INDArray loadRawPacked2DStreaming(GGUFReader reader, GGMLTensorInfo info) throws IOException {
+        long[] shape = reverseShape(info.getShape());
+        long numRows = shape[0];
+        long rowElems = shape[1];
+        int blockSize = info.getDataType().getBlockSize();
+        long totalBytes = info.getDataSize();
+        long blocksPerRow = rowElems / blockSize;
+        long totalBlocks = Math.multiplyExact(numRows, blocksPerRow);
+        long bytesPerBlock = totalBytes / totalBlocks;
+        long rowBytes = Math.multiplyExact(blocksPerRow, bytesPerBlock);
+        if (bytesPerBlock <= 0 || Math.multiplyExact(numRows, rowBytes) != totalBytes) {
+            throw new IOException("Irregular packed row geometry for " + info.getName()
+                    + ": shape=" + Arrays.toString(shape) + " bytes=" + totalBytes);
+        }
+        log.info("Streaming packed 2D quantized table {} ({}, {}x{} -> [{}x{}] UINT8, {} MiB)",
+                info.getName(), info.getDataType(), numRows, rowElems, numRows, rowBytes,
+                totalBytes / (1024L * 1024L));
+        return streamRawBytesIntoArray(reader, info, new long[]{numRows, rowBytes});
+    }
+
+    private INDArray loadRawPacked1DStreaming(GGUFReader reader, GGMLTensorInfo info) throws IOException {
+        long totalBytes = info.getDataSize();
+        log.info("Streaming packed 1D quantized tensor {} ({}, {} MiB)",
+                info.getName(), info.getDataType(), totalBytes / (1024L * 1024L));
+        return streamRawBytesIntoArray(reader, info, new long[]{totalBytes});
+    }
+
+    private INDArray streamRawBytesIntoArray(GGUFReader reader, GGMLTensorInfo info, long[] arrayShape)
+            throws IOException {
+        long totalBytes = info.getDataSize();
+        INDArray packed = Nd4j.createUninitialized(DataType.UINT8, arrayShape, 'c');
+        try {
+            Pointer dstBase = packed.data().pointer();
+            int chunkCap = (int) Math.min(16L * 1024L * 1024L, totalBytes);
+            ByteBuffer direct = ByteBuffer.allocateDirect(chunkCap).order(ByteOrder.LITTLE_ENDIAN);
+            BytePointer srcPtr = new BytePointer(direct);
+            long offset = 0;
+            while (offset < totalBytes) {
+                int toRead = (int) Math.min(chunkCap, totalBytes - offset);
+                direct.clear();
+                direct.limit(toRead);
+                reader.readTensorDataRange(info, offset, direct);
+                BytePointer dstSlice = new BytePointer(dstBase);
+                dstSlice.position(offset);
+                Pointer.memcpy(dstSlice, srcPtr, toRead);
+                offset += toRead;
+            }
+            Nd4j.getAffinityManager().tagLocation(packed, AffinityManager.Location.HOST);
+            return packed;
+        } catch (IOException | RuntimeException | Error failure) {
+            packed.close();
+            throw failure;
+        }
     }
 
     private static boolean hasDedicatedOutputWeight(List<GGMLTensorInfo> tensorInfos) {
@@ -776,7 +857,7 @@ public class GGMLToSameDiffConverter {
         }
         long tensorBytes = info.getDataSize();
         if (numElements < 1 || numElements % blockSize != 0
-                || tensorBytes <= 0 || tensorBytes > Integer.MAX_VALUE) {
+                || tensorBytes <= 0) {
             return dequantizeRequired(reader.readTensorData(info), dataType, shape, targetType);
         }
         long totalBlocks = numElements / blockSize;

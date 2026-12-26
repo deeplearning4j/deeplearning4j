@@ -915,10 +915,9 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     constexpr int kMaxPrestageSteps = 8;
     __shared__ AccT expGateShared[kMaxPrestageSteps];
     __shared__ AccT betaShared[kMaxPrestageSteps];
-    __shared__ AccT kWarpSum[kMaxPrestageSteps][kDepthWarps];
-    __shared__ AccT qWarpSum[kMaxPrestageSteps][kDepthWarps];
+    __shared__ AccT kInvShared[kMaxPrestageSteps];
+    __shared__ AccT qInvShared[kMaxPrestageSteps];
     const unsigned int nWarps = (blockDim.x + 31u) >> 5;
-    const unsigned int activeWarps = (kDepthWarps < nWarps) ? kDepthWarps : nWarps;
     const unsigned int warpId = threadIdx.x >> 5;
     const unsigned int laneId = threadIdx.x & 31u;
 
@@ -979,9 +978,12 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     T* const oHeadBase = out + static_cast<LongType>(b) * oS0 + static_cast<LongType>(h) * oS2 +
                          static_cast<LongType>(dv) * oS3;
 
-    auto stageStepInputs = [&](LongType step, int slot) {
+    // Stage one step with a single warp (32 lanes) in exact 32-lane-chunk order,
+    // computing kInvShared/qInvShared once per step so the recurrence loop reads
+    // precomputed scalars (0 rsqrtf, 0 stack spills).
+    auto stageOneStepWarp = [&](LongType step, int slot) {
         const bool stepUpdates = step < effectiveLen;
-        if (threadIdx.x == 0) {
+        if (laneId == 0) {
             expGateShared[slot] = stepUpdates
                 ? reproducible::exp<AccT>(gatedDeltaLoadGate<T, AccT>(
                       gateArr, b * gS0 + step * gS1 + h * gS2, dtBias, dtBiasS0, ssmA, ssmAS0, h))
@@ -995,30 +997,57 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
         const T* const qStepPtr = qHeadBase + step * qS1;
         AccT* kDst = kStepSlot(slot);
         AccT* qDst = qStepSlot(slot);
-        AccT kSq = static_cast<AccT>(0);
-        AccT qSq = static_cast<AccT>(0);
-        for (int dk = static_cast<int>(threadIdx.x); dk < kDepth; dk += static_cast<int>(blockDim.x)) {
-            if (stepUpdates) {
-                const AccT kv = static_cast<AccT>(kStepPtr[dk * kS3]);
-                kDst[dk] = kv;
-                if constexpr (FusedQkNorm) kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv, kv));
+        AccT kTotal = static_cast<AccT>(0);
+        AccT qTotal = static_cast<AccT>(0);
+        #pragma unroll
+        for (unsigned int w = 0; w < kDepthWarps; ++w) {
+            const int dk = static_cast<int>((w << 5) | laneId);
+            AccT kSq = static_cast<AccT>(0);
+            AccT qSq = static_cast<AccT>(0);
+            if (dk < kDepth) {
+                if (stepUpdates) {
+                    const AccT kv = static_cast<AccT>(kStepPtr[dk * kS3]);
+                    kDst[dk] = kv;
+                    if constexpr (FusedQkNorm) kSq = reproducible::multiply<AccT>(kv, kv);
+                }
+                const AccT qv = static_cast<AccT>(qStepPtr[dk * qS3]);
+                qDst[dk] = qv;
+                if constexpr (FusedQkNorm) qSq = reproducible::multiply<AccT>(qv, qv);
             }
-            const AccT qv = static_cast<AccT>(qStepPtr[dk * qS3]);
-            qDst[dk] = qv;
-            if constexpr (FusedQkNorm) qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv, qv));
-        }
-        if constexpr (FusedQkNorm) {
-            if (warpId < activeWarps) {
+            if constexpr (FusedQkNorm) {
                 #pragma unroll
                 for (unsigned int offset = 16; offset > 0; offset >>= 1) {
                     kSq = reproducible::add<AccT>(kSq, __shfl_down_sync(0xffffffffu, kSq, offset));
                     qSq = reproducible::add<AccT>(qSq, __shfl_down_sync(0xffffffffu, qSq, offset));
                 }
                 if (laneId == 0) {
-                    kWarpSum[slot][warpId] = kSq;
-                    qWarpSum[slot][warpId] = qSq;
+                    kTotal = reproducible::add<AccT>(kTotal, kSq);
+                    qTotal = reproducible::add<AccT>(qTotal, qSq);
                 }
             }
+        }
+        if constexpr (FusedQkNorm) {
+            if (laneId == 0) {
+                constexpr AccT kInvDepth = static_cast<AccT>(1.0 / static_cast<double>(kDepth));
+                const AccT kMean = reproducible::add<AccT>(reproducible::multiply<AccT>(kTotal, kInvDepth), qkNormEps);
+                const AccT qMean = reproducible::add<AccT>(reproducible::multiply<AccT>(qTotal, kInvDepth), qkNormEps);
+                if constexpr (sizeof(AccT) == sizeof(float)) {
+                    kInvShared[slot] = reproducible::multiply<AccT>(
+                        kNormScale, static_cast<AccT>(rsqrtf(static_cast<float>(kMean))));
+                    qInvShared[slot] = reproducible::multiply<AccT>(
+                        qNormScale, static_cast<AccT>(rsqrtf(static_cast<float>(qMean))));
+                } else {
+                    kInvShared[slot] = reproducible::multiply<AccT>(
+                        kNormScale, reproducible::divide<AccT>(static_cast<AccT>(1), sd::math::sd_sqrt<AccT, AccT>(kMean)));
+                    qInvShared[slot] = reproducible::multiply<AccT>(
+                        qNormScale, reproducible::divide<AccT>(static_cast<AccT>(1), sd::math::sd_sqrt<AccT, AccT>(qMean)));
+                }
+            }
+        }
+    };
+    auto stageStepInputs = [&](LongType step, int slot) {
+        if (warpId == 0) {
+            stageOneStepWarp(step, slot);
         }
     };
 
@@ -1059,55 +1088,10 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     }
 
     if (prestageAllRank1) {
-        // Stage all L steps in parallel (kDepthWarps warps per step, bit-exact element-to-warp order).
-        const unsigned int stepGroups = (nWarps >= kDepthWarps) ? (nWarps / kDepthWarps) : 1u;
-        const unsigned int myGroup = (nWarps >= kDepthWarps) ? (warpId / kDepthWarps) : 0u;
-        const unsigned int subWarp = (nWarps >= kDepthWarps) ? (warpId & (kDepthWarps - 1u)) : warpId;
-        if (myGroup < stepGroups && subWarp < activeWarps) {
-            const int subTid = static_cast<int>((subWarp << 5) | laneId);
-            const int subStride = static_cast<int>(activeWarps << 5);
-            for (int step = static_cast<int>(myGroup); step < static_cast<int>(L);
-                 step += static_cast<int>(stepGroups)) {
-                const bool stepUpdates = static_cast<LongType>(step) < effectiveLen;
-                if (subTid == 0) {
-                    expGateShared[step] = stepUpdates
-                        ? reproducible::exp<AccT>(gatedDeltaLoadGate<T, AccT>(
-                              gateArr, b * gS0 + static_cast<LongType>(step) * gS1 + h * gS2,
-                              dtBias, dtBiasS0, ssmA, ssmAS0, h))
-                        : static_cast<AccT>(1);
-                    betaShared[step] = stepUpdates
-                        ? gatedDeltaLoadBeta<T, AccT>(
-                              betaArr, b * bS0 + static_cast<LongType>(step) * bS1 + h * bS2, ssmA != nullptr)
-                        : static_cast<AccT>(0);
-                }
-                const T* const kStepPtr = kHeadBase + static_cast<LongType>(step) * kS1;
-                const T* const qStepPtr = qHeadBase + static_cast<LongType>(step) * qS1;
-                AccT* kDst = kStepSlot(step);
-                AccT* qDst = qStepSlot(step);
-                AccT kSq = static_cast<AccT>(0);
-                AccT qSq = static_cast<AccT>(0);
-                for (int dk = subTid; dk < kDepth; dk += subStride) {
-                    if (stepUpdates) {
-                        const AccT kv = static_cast<AccT>(kStepPtr[dk * kS3]);
-                        kDst[dk] = kv;
-                        if constexpr (FusedQkNorm) kSq = reproducible::add<AccT>(kSq, reproducible::multiply<AccT>(kv, kv));
-                    }
-                    const AccT qv = static_cast<AccT>(qStepPtr[dk * qS3]);
-                    qDst[dk] = qv;
-                    if constexpr (FusedQkNorm) qSq = reproducible::add<AccT>(qSq, reproducible::multiply<AccT>(qv, qv));
-                }
-                if constexpr (FusedQkNorm) {
-                    #pragma unroll
-                    for (unsigned int offset = 16; offset > 0; offset >>= 1) {
-                        kSq = reproducible::add<AccT>(kSq, __shfl_down_sync(0xffffffffu, kSq, offset));
-                        qSq = reproducible::add<AccT>(qSq, __shfl_down_sync(0xffffffffu, qSq, offset));
-                    }
-                    if (laneId == 0) {
-                        kWarpSum[step][subWarp] = kSq;
-                        qWarpSum[step][subWarp] = qSq;
-                    }
-                }
-            }
+        // Stage all L steps in parallel (1 warp per step) while cp.async streams stateIn.
+        for (int step = static_cast<int>(warpId); step < static_cast<int>(L);
+             step += static_cast<int>(nWarps)) {
+            stageOneStepWarp(static_cast<LongType>(step), step);
         }
     } else if (L > 0) {
         stageStepInputs(0, 0);
@@ -1157,8 +1141,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
             AccT prediction = rawPred;
             AccT kInv = static_cast<AccT>(1);
             if constexpr (FusedQkNorm) {
-                kInv = gatedDeltaReduceWarpSumsAndInvFast<AccT, kDepth>(
-                    kWarpSum[curSlot], activeWarps, qkNormEps, kNormScale);
+                kInv = kInvShared[curSlot];
                 prediction = reproducible::multiply<AccT>(rawPred, kInv);
             }
             const AccT delta = reproducible::subtract<AccT>(
@@ -1193,9 +1176,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
             gatedDeltaCudaReproducibleDotStatic<AccT, PartRows>(regCol, qPart), part);
         AccT outputValue = rawOut;
         if constexpr (FusedQkNorm) {
-            const AccT qInv = gatedDeltaReduceWarpSumsAndInvFast<AccT, kDepth>(
-                qWarpSum[curSlot], activeWarps, qkNormEps, qNormScale);
-            outputValue = reproducible::multiply<AccT>(rawOut, qInv);
+            outputValue = reproducible::multiply<AccT>(rawOut, qInvShared[curSlot]);
         }
         if (part == 0) {
             oHeadBase[t * oS1] = static_cast<T>(outputValue);

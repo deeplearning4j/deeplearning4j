@@ -30,6 +30,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -793,14 +794,22 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         if (pleTable == null) {
             throw new IllegalStateException("Missing per_layer_token_embd.weight for PLE layers");
         }
-        long headDim = pleTable.size(1);
+        INDArray pleQMeta = weights.get("per_layer_token_embd.weight.__q__");
+        long headDim = pleQMeta != null ? pleQMeta.getLong(2) : pleTable.size(1);
         long pleEmbedDim = config.getPleEmbedDim() > 0 ? config.getPleEmbedDim() : headDim * totalHeads;
 
         SDVariable pleNgramIds = sd.placeHolder(PLE_NGRAM_IDS_INPUT, DataType.INT64, -1, -1, totalHeads);
         SDVariable pleTableVar = sd.var("model.per_layer_token_embd.weight", pleTable);
 
-        SDVariable gathered = sd.gather("ple_emb_gathered", pleTableVar, pleNgramIds, 0);
-        gathered = GGMLDTypePolicy.castTo(gathered, "ple_emb_cast", dtype);
+        SDVariable gathered;
+        if (pleQMeta != null) {
+            int quantType = (int) pleQMeta.getLong(0);
+            SDVariable gatheredRaw = sd.gather("ple_emb_gathered_raw", pleTableVar, pleNgramIds, 0);
+            gathered = new GGMLDequantize(sd, gatheredRaw, quantType, dtype).outputVariable();
+        } else {
+            gathered = sd.gather("ple_emb_gathered", pleTableVar, pleNgramIds, 0);
+            gathered = GGMLDTypePolicy.castTo(gathered, "ple_emb_cast", dtype);
+        }
 
         INDArray scaleArr = weights.get("per_layer_token_embd.scale");
         if (scaleArr != null) {

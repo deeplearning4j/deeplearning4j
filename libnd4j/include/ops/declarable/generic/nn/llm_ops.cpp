@@ -53,6 +53,7 @@
 #include <array/DataTypeUtils.h>
 #include <ops/declarable/helpers/kv_cache_quantize.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
+#include <graph/kernelspec/GgmlBlockDecodeTemplates.h>
 #include <ops/declarable/helpers/relative_position_bias.h>
 #include <algorithm>
 #include <cmath>
@@ -2014,20 +2015,40 @@ CUSTOM_OP_IMPL(ggml_dequantize, 1, 1, false, 0, 1) {
 }
 
 DECLARE_SHAPE_FN(ggml_dequantize) {
-    // iArgs[0] = quant type, iArgs[1] = output dtype, iArgs[2..N] = output shape dimensions
+    // iArgs[0] = quant type, iArgs[1] = output dtype, optional iArgs[2..N] = explicit output shape dims.
+    // When iArgs.size() == 2, dynamic row-wise mode infers the output shape from the dense C-order
+    // input shape [..., rowBytes] -> [..., (rowBytes / blockBytes) * blockElements].
     auto iArgs = block.getIArguments();
-    REQUIRE_TRUE(iArgs->size() >= 3, 0, "ggml_dequantize: need at least 3 iArgs (quantType, outputDtype, 1+ shape dims)");
+    REQUIRE_TRUE(iArgs->size() >= 2, 0, "ggml_dequantize: need at least 2 iArgs (quantType, outputDtype[, shape dims...])");
 
+    const int quantType = static_cast<int>(iArgs->at(0));
     const DataType outputDtype = helpers::ggmlOutputDataType(iArgs->at(1));
-    REQUIRE_TRUE(iArgs->at(0) >= 0 && iArgs->at(0) <= 22, 0,
+    REQUIRE_TRUE(quantType >= 0 && quantType <= 22, 0,
                  "ggml_dequantize: unknown quantType %lld", iArgs->at(0));
     REQUIRE_TRUE(outputDtype != DataType::UNKNOWN, 0,
                  "ggml_dequantize: invalid outputDtype %lld", iArgs->at(1));
 
     std::vector<LongType> outShape;
-    for (size_t i = 2; i < iArgs->size(); i++) {
-        REQUIRE_TRUE(iArgs->at(i) >= 0, 0, "ggml_dequantize: negative output extent");
-        outShape.push_back(iArgs->at(i));
+    if (iArgs->size() == 2) {
+        auto inShape = inputShape->at(0);
+        const int rank = shape::rank(inShape);
+        REQUIRE_TRUE(rank >= 1, 0, "ggml_dequantize: dynamic-shape mode requires rank >= 1");
+        const int packed = kernelspec::ggml::blockBytes(quantType);
+        const int elems = kernelspec::ggml::blockElements(quantType);
+        REQUIRE_TRUE(packed > 0 && elems > 0, 0, "ggml_dequantize: unsupported quantType %d", quantType);
+        const LongType rowBytes = shape::sizeAt(inShape, rank - 1);
+        REQUIRE_TRUE(rowBytes >= 0 && (rowBytes % packed) == 0, 0,
+                     "ggml_dequantize: last dim %lld must be divisible by blockBytes %d", rowBytes, packed);
+        outShape.reserve(static_cast<size_t>(rank));
+        for (int d = 0; d < rank - 1; ++d) {
+            outShape.push_back(shape::sizeAt(inShape, d));
+        }
+        outShape.push_back((rowBytes / packed) * elems);
+    } else {
+        for (size_t i = 2; i < iArgs->size(); i++) {
+            REQUIRE_TRUE(iArgs->at(i) >= 0, 0, "ggml_dequantize: negative output extent");
+            outShape.push_back(iArgs->at(i));
+        }
     }
 
     return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(

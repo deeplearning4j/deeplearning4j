@@ -21,6 +21,8 @@
 package org.nd4j.linalg.api.ops.impl.transforms.custom;
 
 import lombok.NoArgsConstructor;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
@@ -144,6 +146,19 @@ public class GGMLDequantize extends DynamicCustomOp {
         }
     }
 
+    /**
+     * Create a dynamic-shape SameDiff GGML row-wise dequantize op.
+     *
+     * <p>Infers output shape {@code [..., (rowBytes / blockBytes) * blockElements]} from the
+     * dense C-order {@code UINT8}/{@code INT8} input {@code [..., rowBytes]} at runtime.</p>
+     */
+    public GGMLDequantize(SameDiff sameDiff, SDVariable rawBytes, int ggmlQuantType, DataType targetType) {
+        super(sameDiff, new SDVariable[]{rawBytes});
+        this.outputDataType = targetType;
+        addIArgument(ggmlQuantType);
+        addIArgument(outputCode(targetType));
+    }
+
     @Override
     public String opName() {
         return "ggml_dequantize";
@@ -151,6 +166,9 @@ public class GGMLDequantize extends DynamicCustomOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
+        if (iArguments != null && iArguments.size() >= 2) {
+            return Collections.singletonList(outputDataType(iArguments.get(1).intValue()));
+        }
         return Collections.singletonList(outputDataType);
     }
 

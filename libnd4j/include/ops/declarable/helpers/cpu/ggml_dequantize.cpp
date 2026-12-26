@@ -521,10 +521,13 @@ static void dequantize(NDArray* input, NDArray* output, int format) {
   const LongType stride = input->strideAt(0);
   const int elements = ggml::blockElements(format), packed = ggml::blockBytes(format);
   const LongType blocks = length / elements + (length % elements != 0);
+  const bool inContig = (input->rankOf() == 1)
+                            ? (stride == 1)
+                            : (input->ordering() == 'c' && input->ews() == 1);
   const bool contiguousOut =
       output->ordering() == 'c' && shape::strideDescendingCAscendingF(const_cast<LongType*>(zShape));
 
-  if (contiguousOut && stride == 1) {
+  if (contiguousOut && inContig) {
 #if defined(SD_GGML_DEQUANT_X86_AVX2)
     const bool useAvx2 = dqHasAvx2_() &&
                          (format == 0 || format == 1 || format == 2 || format == 3 || format == 4 ||
@@ -592,8 +595,10 @@ void ggmlDequantize(LaunchContext* context, NDArray* input, NDArray* output, int
     const std::string message = "ggml_dequantize: unknown quantType " + std::to_string(quantType);
     THROW_EXCEPTION(message.c_str());
   }
-  if (input->rankOf() != 1 || (input->dataType() != DataType::INT8 && input->dataType() != DataType::UINT8))
-    THROW_EXCEPTION("ggml_dequantize: packed input must be a rank-one INT8/UINT8 byte array");
+  const bool inDenseC = (input->ordering() == 'c' && input->ews() == 1);
+  if (input->rankOf() < 1 || (input->rankOf() > 1 && !inDenseC) ||
+      (input->dataType() != DataType::INT8 && input->dataType() != DataType::UINT8))
+    THROW_EXCEPTION("ggml_dequantize: packed input must be a dense C-order INT8/UINT8 byte array");
   const LongType elements = ggml::blockElements(quantType);
   const LongType length = output->lengthOf();
   const LongType blocks = length / elements + (length % elements != 0);

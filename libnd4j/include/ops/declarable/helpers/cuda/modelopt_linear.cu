@@ -2949,6 +2949,49 @@ void modelOptFinalizePrecomputedAmax(LaunchContext* context, NDArray* out) {
   tl_modelOptPreAmax.readyDevAmaxPtr = tl_modelOptPreAmax.devAmaxPtr;
 }
 
+bool modelOptPrecomputedAmaxMatches(LaunchContext* context, NDArray* arr) {
+  if (!tl_modelOptPreAmax.ready || context == nullptr || arr == nullptr) return false;
+  auto* stream = context->getCudaStream();
+  DataBuffer* buf = arr->dataBuffer();
+  if (stream == nullptr || buf == nullptr || !buf->tracksContentWrites()) return false;
+  int deviceId = 0;
+  if (cudaGetDevice(&deviceId) != cudaSuccess) return false;
+  return tl_modelOptPreAmax.readyDeviceId == deviceId &&
+         tl_modelOptPreAmax.readyStream == *stream &&
+         tl_modelOptPreAmax.readyContentGen == buf->contentGeneration() &&
+         tl_modelOptPreAmax.readyWriteTick == static_cast<uint64_t>(buf->lastWriteTick()) &&
+         tl_modelOptPreAmax.readyOffset == arr->offset() &&
+         tl_modelOptPreAmax.readySpecialPtr == arr->specialBuffer() &&
+         tl_modelOptPreAmax.readyDtype == arr->dataType() &&
+         tl_modelOptPreAmax.readyTotalElems == arr->lengthOf();
+}
+
+void modelOptRefreshPrecomputedAmaxTick(LaunchContext* context, NDArray* viewOut) {
+  if (!tl_modelOptPreAmax.ready || context == nullptr || viewOut == nullptr) return;
+  auto* stream = context->getCudaStream();
+  DataBuffer* buf = viewOut->dataBuffer();
+  if (stream == nullptr || buf == nullptr || !buf->tracksContentWrites()) return;
+  int deviceId = 0;
+  if (cudaGetDevice(&deviceId) != cudaSuccess) return;
+  if (tl_modelOptPreAmax.readyDeviceId == deviceId &&
+      tl_modelOptPreAmax.readyStream == *stream &&
+      tl_modelOptPreAmax.readyOffset == viewOut->offset() &&
+      tl_modelOptPreAmax.readySpecialPtr == viewOut->specialBuffer() &&
+      tl_modelOptPreAmax.readyDtype == viewOut->dataType() &&
+      tl_modelOptPreAmax.readyTotalElems == viewOut->lengthOf()) {
+    tl_modelOptPreAmax.readyContentGen = buf->contentGeneration();
+    tl_modelOptPreAmax.readyWriteTick = static_cast<uint64_t>(buf->lastWriteTick());
+  }
+}
+
+static bool modelOptAmaxTraceEnabled_() {
+  static const bool enabled = []() -> bool {
+    const char* env = std::getenv("ND4J_MODELOPT_AMAX_TRACE");
+    return env != nullptr && env[0] == '1';
+  }();
+  return enabled;
+}
+
 static const uint32_t* modelOptConsumePrecomputedAmax_(NDArray* x, cudaStream_t stream, int deviceId,
                                                        LongType rows, LongType depth) {
   if (!tl_modelOptPreAmax.ready || x == nullptr) return nullptr;
@@ -2962,7 +3005,23 @@ static const uint32_t* modelOptConsumePrecomputedAmax_(NDArray* x, cudaStream_t 
       tl_modelOptPreAmax.readySpecialPtr != x->specialBuffer() ||
       tl_modelOptPreAmax.readyDtype != x->dataType() ||
       tl_modelOptPreAmax.readyTotalElems != rows * depth) {
+    if (modelOptAmaxTraceEnabled_()) {
+      std::fprintf(stderr,
+                   "[MODELOPT_AMAX_MISS] dev=%d/%d stream=%p/%p gen=%llu/%llu tick=%llu/%llu off=%lld/%lld sp=%p/%p dt=%d/%d elems=%lld/%lld\n",
+                   tl_modelOptPreAmax.readyDeviceId, deviceId,
+                   (void*)tl_modelOptPreAmax.readyStream, (void*)stream,
+                   (unsigned long long)tl_modelOptPreAmax.readyContentGen, (unsigned long long)buf->contentGeneration(),
+                   (unsigned long long)tl_modelOptPreAmax.readyWriteTick, (unsigned long long)buf->lastWriteTick(),
+                   (long long)tl_modelOptPreAmax.readyOffset, (long long)x->offset(),
+                   tl_modelOptPreAmax.readySpecialPtr, x->specialBuffer(),
+                   static_cast<int>(tl_modelOptPreAmax.readyDtype), static_cast<int>(x->dataType()),
+                   (long long)tl_modelOptPreAmax.readyTotalElems, (long long)(rows * depth));
+    }
     return nullptr;
+  }
+  if (modelOptAmaxTraceEnabled_()) {
+    std::fprintf(stderr, "[MODELOPT_AMAX_HIT] elems=%lld sp=%p\n",
+                 (long long)(rows * depth), x->specialBuffer());
   }
   tl_modelOptPreAmax.ready = false;
   return tl_modelOptPreAmax.readyDevAmaxPtr;

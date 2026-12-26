@@ -980,6 +980,66 @@ static inline void finishModelOptPreAmax_(Context& ctx, NDArray* armedOut, Statu
 #endif
 }
 
+// RAII companion declared IMMEDIATELY BEFORE SlotSyncGuard so C++ reverse destruction runs
+// ~SlotSyncGuard() (NDArray::registerSpecialUse -> bumps contentGeneration/lastWriteTick) FIRST,
+// and ~ModelOptPreAmaxGuard() SECOND — snapshotting the final post-registerSpecialUse tick so
+// downstream modelopt_nvfp4_linear sees an exact match on both direct producers and zero-copy views.
+struct ModelOptPreAmaxGuard {
+  Context* ctx = nullptr;
+  NDArray* armedOut = nullptr;
+  NDArray* viewIn = nullptr;
+  NDArray* viewOut = nullptr;
+  Status status = Status::KERNEL_FAILURE;
+
+  void arm(Context& c, NDArray* out) {
+    if (out != nullptr) {
+      ctx = &c;
+      armedOut = out;
+    }
+  }
+
+  void armViewPassthrough(Context& c, const NativeSlot& slot) {
+#if defined(SD_CUDA) && (NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear))
+    if (armedOut != nullptr || !isShapeOnlyViewOpForAmax_(slot.ident.opName)) return;
+    if (slot.wiring.numInputs < 1 || slot.wiring.numOutputs != 1) return;
+    NDArray* in0 = (c.isFastPath() && !c.fastpath_in().empty())
+                       ? c.fastpath_in()[0]
+                       : (c.width() > 0 ? c.array(0) : nullptr);
+    if (in0 != nullptr && ops::helpers::modelOptPrecomputedAmaxMatches(c.launchContext(), in0)) {
+      ctx = &c;
+      viewIn = in0;
+    }
+#else
+    (void)c; (void)slot;
+#endif
+  }
+
+  void finish(Status s) {
+    status = s;
+    if (viewIn != nullptr && ctx != nullptr && s == Status::OK) {
+      viewOut = (ctx->isFastPath() && !ctx->fastpath_out().empty())
+                    ? ctx->fastpath_out()[0]
+                    : (ctx->outputWidth() > 0 ? ctx->outputArray(0) : nullptr);
+    }
+  }
+
+  ~ModelOptPreAmaxGuard() {
+#if defined(SD_CUDA) && (NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear))
+    if (armedOut != nullptr && ctx != nullptr) {
+      finishModelOptPreAmax_(*ctx, armedOut, status);
+    } else if (viewIn != nullptr && viewOut != nullptr && ctx != nullptr && status == Status::OK) {
+      if (viewOut->dataBuffer() == viewIn->dataBuffer() &&
+          viewOut->specialBuffer() == viewIn->specialBuffer() &&
+          viewOut->offset() == viewIn->offset() &&
+          viewOut->dataType() == viewIn->dataType() &&
+          viewOut->lengthOf() == viewIn->lengthOf()) {
+        ops::helpers::modelOptRefreshPrecomputedAmaxTick(ctx->launchContext(), viewOut);
+      }
+    }
+#endif
+  }
+};
+
 // ── Deferred activation completion (EpiloguePlanRecord::activationPending) ──
 // FusionPass.cpp's resolveProducerEpilogue defers an activation member whose
 // tArg-bound tensor inputs (LeakyReLU's alpha, CLAMP's bounds) need the
@@ -5220,6 +5280,7 @@ Status NativeDynamicShapePlan::executeSlot(
                       gapSync ? "YES" : "NO", syncReason(),
                       executeCount_, syncOverrideDepth_);
       }
+      ModelOptPreAmaxGuard ffPreAmaxGuard;
       SlotSyncGuard gapSyncGuard(gapSync, ffCtx.fastpath_out(), ffCtx.fastpath_in(),
                                   stepIdx, slot.ident.opName.c_str(), executeCount_);
 
@@ -5350,11 +5411,13 @@ Status NativeDynamicShapePlan::executeSlot(
           ffStatus = Status::OK;
         } else {
           NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, stepIdx, slot, ffCtx);
+          ffPreAmaxGuard.arm(ffCtx, armedPreAmax);
+          ffPreAmaxGuard.armViewPassthrough(ffCtx, slot);
           if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ffCtx, ffStatus,
                                                   [&](Context& c) { return platformExecuteSlot(slot, c); })) {
             ffStatus = platformExecuteSlot(slot, ffCtx);
           }
-          finishModelOptPreAmax_(ffCtx, armedPreAmax, ffStatus);
+          ffPreAmaxGuard.finish(ffStatus);
         }
         flushPendingGgmlActMulAfterConsumer_(slot);
       }
@@ -6709,6 +6772,7 @@ Status NativeDynamicShapePlan::executeSlot(
                     (int)planLifecycle_.isShapesFrozen(), syncOverrideDepth_);
     }
     // SlotSyncGuard: prepareSpecialUse now, registerSpecialUse on scope exit.
+    ModelOptPreAmaxGuard frozenPreAmaxGuard;
     SlotSyncGuard frozenSyncGuard(syncNeeded, ctx.fastpath_out(), ctx.fastpath_in(),
                                    stepIdx, slot.ident.opName.c_str(), executeCount_);
     if (!syncNeeded) {
@@ -6848,11 +6912,13 @@ Status NativeDynamicShapePlan::executeSlot(
           status = Status::OK;
         } else {
           NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, stepIdx, slot, ctx);
+          frozenPreAmaxGuard.arm(ctx, armedPreAmax);
+          frozenPreAmaxGuard.armViewPassthrough(ctx, slot);
           if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
                                                   [&](Context& c) { return platformExecuteSlot(slot, c); })) {
             status = platformExecuteSlot(slot, ctx);
           }
-          finishModelOptPreAmax_(ctx, armedPreAmax, status);
+          frozenPreAmaxGuard.finish(status);
         }
         flushPendingGgmlActMulAfterConsumer_(slot);
       } catch (const std::exception& e) {
@@ -9624,6 +9690,7 @@ Status NativeDynamicShapePlan::executeSlot(
                   syncNeeded2 ? "YES" : "NO", syncReason(),
                   executeCount_, ModeContract::modeName(static_cast<int>(graphExecutionMode_)));
   }
+  ModelOptPreAmaxGuard warmupPreAmaxGuard;
   SlotSyncGuard warmupSyncGuard(syncNeeded2, ctx.fastpath_out(), ctx.fastpath_in(),
                                  stepIdx, slot.ident.opName.c_str(), executeCount_);
 
@@ -9720,11 +9787,13 @@ Status NativeDynamicShapePlan::executeSlot(
       status = Status::OK;
     } else {
       NDArray* armedPreAmax = tryArmModelOptPreAmax_(slots_, numSlots_, segments_, stepIdx, slot, ctx);
+      warmupPreAmaxGuard.arm(ctx, armedPreAmax);
+      warmupPreAmaxGuard.armViewPassthrough(ctx, slot);
       if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
                                               [&](Context& c) { return platformExecuteSlot(slot, c); })) {
         status = platformExecuteSlot(slot, ctx);
       }
-      finishModelOptPreAmax_(ctx, armedPreAmax, status);
+      warmupPreAmaxGuard.finish(status);
     }
     flushPendingGgmlActMulAfterConsumer_(slot);
     // Debug diagnostics inspect immediate launch errors without changing GPU

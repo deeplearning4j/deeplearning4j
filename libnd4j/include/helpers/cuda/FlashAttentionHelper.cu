@@ -9531,6 +9531,8 @@ void fusedGQADecodeImplLauncher(
                launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 2, 4, kRope>);
              } else if (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) {
                launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 4, 4, kRope>);
+             } else if (headsPerKvHead == 5 && headDim == 128 && valueDim == 128) {
+               launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 5, 4, kRope>);
              } else if (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) {
                launchGqaSplit(fusedGQADecodeGqaSplitKernel<T, KV, B, 8, 4, kRope>);
              } else if (headsPerKvHead == 2 && headDim == 256 && valueDim == 256) {
