@@ -768,8 +768,6 @@ public class GenerationPipeline implements AutoCloseable {
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.DRAFT) {
                 MtpDraftLmHeadQuantizer.maybeOptimize(decoder, MTP_LOGITS_NAME);
             }
-            MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHead(decoder,
-                    ioConfig != null ? ioConfig.getLogitsOutputName() : "logits");
             if (config.isDspEnabled()) {
                 declareNativeDecodeInputsMutable(decoder, ioConfig);
                 enableDspIfConfigured(decoder, "decoder");
