@@ -37,7 +37,10 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.ggml.convert.ConversionOptions;
+import org.nd4j.ggml.format.GGMLDataType;
 import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.format.GGMLTensorInfo;
+import org.nd4j.ggml.format.GGUFReader;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -728,6 +731,88 @@ public class NemoChonkArchitectureContractTest {
                 }
             }
         }
+    }
+
+    @Test
+    @DisplayName("GGUFReader trims GGML_MAX_DIMS=4 trailing unit dims and NemoChonkArchitecture accepts ssm_a.weight + exp_probs_b.bias")
+    void ggufMaxDimsPaddedAndAliasTensorNamesMatchCanonical() throws Exception {
+        // 1. Write a minimal GGUF v3 file whose tensors are all right-padded to 4D (Unsloth NemoChonk layout)
+        File ggufFile = tempDir.resolve("nemochonk-4d-padded.gguf").toFile();
+        try (FileOutputStream fos = new FileOutputStream(ggufFile)) {
+            ByteArrayOutputStream hdr = new ByteArrayOutputStream();
+            writeLeInt(hdr, 0x46554747); // "GGUF"
+            writeLeInt(hdr, 3);          // version 3
+            writeLeLong(hdr, 3L);        // 3 tensors
+            writeLeLong(hdr, 0L);        // 0 metadata KVs
+            // Tensor 0: 1D norm padded to [32, 1, 1, 1] F32 (128 bytes)
+            writeGgufTensorHeader(hdr, "blk.0.attn_norm.weight", new long[]{32, 1, 1, 1}, 0, 0L);
+            // Tensor 1: 2D linear padded to [32, 64, 1, 1] F32 (8192 bytes)
+            writeGgufTensorHeader(hdr, "blk.0.attn_q.weight", new long[]{32, 64, 1, 1}, 0, 128L);
+            // Tensor 2: 3D MXFP4 MoE stack padded to [32, 64, 4, 1] type 39 (MXFP4: 4*64*17 = 4352 bytes)
+            writeGgufTensorHeader(hdr, "blk.1.ffn_up_exps.weight", new long[]{32, 64, 4, 1}, 39, 8320L);
+            byte[] headerBytes = hdr.toByteArray();
+            fos.write(headerBytes);
+            int pad = (int) ((32 - (headerBytes.length % 32)) % 32);
+            if (pad > 0) fos.write(new byte[pad]);
+            fos.write(new byte[128 + 8192 + 4352]);
+        }
+
+        try (GGUFReader reader = new GGUFReader(ggufFile)) {
+            List<GGMLTensorInfo> infos = reader.readTensorInfos();
+            assertEquals(3, infos.size());
+            assertArrayEqualsLong(new long[]{32}, infos.get(0).getShape());
+            assertEquals(1, infos.get(0).getNumDimensions());
+            assertArrayEqualsLong(new long[]{32, 64}, infos.get(1).getShape());
+            assertEquals(2, infos.get(1).getNumDimensions());
+            assertArrayEqualsLong(new long[]{32, 64, 4}, infos.get(2).getShape());
+            assertEquals(3, infos.get(2).getNumDimensions());
+            assertEquals(GGMLDataType.GGML_TYPE_MXFP4, infos.get(2).getDataType());
+        }
+
+        // 2. Verify NemoChonkArchitecture accepts ssm_a.weight and exp_probs_b.bias aliases identically
+        FixtureData fixture = buildFixture("score", 0.0f, false, false);
+        Map<String, INDArray> aliased = new LinkedHashMap<>(fixture.ggufWeights);
+        INDArray ssmA = aliased.remove("blk.0.ssm_a");
+        assertNotNull(ssmA);
+        aliased.put("blk.0.ssm_a.weight", ssmA);
+        INDArray expBias = aliased.remove("blk.1.ffn_exp_probs_b.bias");
+        assertNotNull(expBias);
+        aliased.put("blk.1.exp_probs_b.bias", expBias);
+
+        GGMLMetadata meta = buildGgufMetadata("score", 0.0f, false);
+        ConversionOptions opts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        NemoChonkArchitecture arch = new NemoChonkArchitecture();
+        SameDiff canonicalGraph = arch.buildGraph(meta, fixture.ggufWeights, opts);
+        SameDiff aliasedGraph = arch.buildGraph(meta, aliased, opts);
+        assertTrue(aliasedGraph.hasVariable("blk.0.ssm_a.weight"));
+        assertTrue(aliasedGraph.hasVariable("blk.1.exp_probs_b.bias"));
+
+        Map<String, INDArray> feed = buildForwardInputs(1, 2, 6, false);
+        INDArray canonicalLogits = canonicalGraph.outputSingle(feed, "logits");
+        INDArray aliasedLogits = aliasedGraph.outputSingle(feed, "logits");
+        double diff = Transforms.abs(canonicalLogits.sub(aliasedLogits)).maxNumber().doubleValue();
+        assertTrue(diff < 1e-5, "Aliased NemoChonk GGUF names must match canonical logits, max diff=" + diff);
+    }
+
+    private static void writeLeInt(ByteArrayOutputStream out, int v) {
+        out.write(v & 0xff);
+        out.write((v >>> 8) & 0xff);
+        out.write((v >>> 16) & 0xff);
+        out.write((v >>> 24) & 0xff);
+    }
+
+    private static void writeLeLong(ByteArrayOutputStream out, long v) {
+        for (int i = 0; i < 8; i++) out.write((int) ((v >>> (8 * i)) & 0xff));
+    }
+
+    private static void writeGgufTensorHeader(ByteArrayOutputStream out, String name, long[] dims, int typeId, long offset) throws IOException {
+        byte[] nb = name.getBytes(StandardCharsets.UTF_8);
+        writeLeLong(out, nb.length);
+        out.write(nb);
+        writeLeInt(out, dims.length);
+        for (long d : dims) writeLeLong(out, d);
+        writeLeInt(out, typeId);
+        writeLeLong(out, offset);
     }
 
     // -------------------------------------------------------------------------

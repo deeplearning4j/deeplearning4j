@@ -32,6 +32,7 @@ import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -393,9 +394,69 @@ public class GGUFReader implements Closeable {
         long headerEnd = readPosition;
         dataOffset = alignOffset(headerEnd, alignment);
 
+        normalizeMaxDimsPadding(localInfos);
+
         log.debug("Data section starts at offset {} (aligned from {})", dataOffset, headerEnd);
 
         return localInfos;
+    }
+
+    /**
+     * Some GGUF exporters (e.g. Unsloth NemoChonk-Nano-95B) serialize every tensor with
+     * {@code numDimensions == 4} ({@code GGML_MAX_DIMS}) and trailing unit dimensions
+     * ({@code [D, 1, 1, 1]}, {@code [K, N, 1, 1]}, {@code [K, N, E, 1]}). When an entire
+     * shard is right-padded to 4D in this way, trim trailing unit dimensions back to canonical
+     * rank so 1D norms, 2D quantized linears, and 3D packed MoE stacks resolve properly.
+     */
+    private static void normalizeMaxDimsPadding(List<GGMLTensorInfo> infos) {
+        if (!isMaxDimsPadded(infos)) {
+            return;
+        }
+        int trimmedCount = 0;
+        for (int i = 0; i < infos.size(); i++) {
+            GGMLTensorInfo info = infos.get(i);
+            long[] trimmed = trimTrailingUnitDims(info.getShape());
+            if (trimmed.length != info.getShape().length) {
+                infos.set(i, GGMLTensorInfo.builder()
+                        .name(info.getName())
+                        .numDimensions(trimmed.length)
+                        .shape(trimmed)
+                        .dataType(info.getDataType())
+                        .dataOffset(info.getDataOffset())
+                        .build());
+                trimmedCount++;
+            }
+        }
+        log.info("Detected GGML_MAX_DIMS=4 trailing-unit-dim padded GGUF ({} tensors); trimmed {} tensor shapes to canonical rank",
+                infos.size(), trimmedCount);
+    }
+
+    private static boolean isMaxDimsPadded(List<GGMLTensorInfo> infos) {
+        if (infos == null || infos.isEmpty()) {
+            return false;
+        }
+        boolean has1dPadded = false;
+        for (GGMLTensorInfo info : infos) {
+            long[] shape = info.getShape();
+            if (shape == null || shape.length != 4 || shape[3] != 1L) {
+                return false;
+            }
+            if (shape[1] == 1L && shape[2] == 1L) {
+                has1dPadded = true;
+            }
+        }
+        return has1dPadded;
+    }
+
+    private static long[] trimTrailingUnitDims(long[] shape) {
+        if (shape == null || shape.length <= 1) {
+            return shape;
+        }
+        int end = shape.length;
+        while (end > 1 && shape[end - 1] == 1L) {
+            end--;
+        }
+        return end == shape.length ? shape : Arrays.copyOf(shape, end);
     }
 
     private GGUFReader resolveOwner(GGMLTensorInfo tensorInfo) throws IOException {

@@ -173,6 +173,7 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         patterns.put("blk.{layer}.ssm_alpha.weight", "blk.{layer}.ssm_alpha.weight");
         patterns.put("blk.{layer}.ssm_beta.weight", "blk.{layer}.ssm_beta.weight");
         patterns.put("blk.{layer}.ssm_a", "blk.{layer}.ssm_a");
+        patterns.put("blk.{layer}.ssm_a.weight", "blk.{layer}.ssm_a.weight");
         patterns.put("blk.{layer}.ssm_dt.bias", "blk.{layer}.ssm_dt.bias");
         patterns.put("blk.{layer}.ssm_norm.weight", "blk.{layer}.ssm_norm.weight");
         patterns.put("blk.{layer}.hc_attn_read.weight", "blk.{layer}.hc_attn_read.weight");
@@ -188,6 +189,7 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         patterns.put("blk.{layer}.ffn_pre_exp_norm.weight", "blk.{layer}.ffn_pre_exp_norm.weight");
         patterns.put("blk.{layer}.ffn_gate_inp.weight", "blk.{layer}.ffn_gate_inp.weight");
         patterns.put("blk.{layer}.ffn_exp_probs_b.bias", "blk.{layer}.ffn_exp_probs_b.bias");
+        patterns.put("blk.{layer}.exp_probs_b.bias", "blk.{layer}.exp_probs_b.bias");
         patterns.put("blk.{layer}.ffn_latent_down.weight", "blk.{layer}.ffn_latent_down.weight");
         patterns.put("blk.{layer}.ffn_routed_norm.weight", "blk.{layer}.ffn_routed_norm.weight");
         patterns.put("blk.{layer}.ffn_latent_up.weight", "blk.{layer}.ffn_latent_up.weight");
@@ -382,7 +384,8 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         SDVariable betaLin = linear(sd, weights, "gdp_beta_lin_" + layerIdx, x, p + "ssm_beta.weight", dtype);
         SDVariable alphaLin = linear(sd, weights, "gdp_alpha_lin_" + layerIdx, x, p + "ssm_alpha.weight", dtype);
         SDVariable dtBias = weight(sd, weights, p + "ssm_dt.bias");
-        SDVariable ssmA = weight(sd, weights, p + "ssm_a");
+        String ssmAKey = weights.containsKey(p + "ssm_a") ? p + "ssm_a" : p + "ssm_a.weight";
+        SDVariable ssmA = weight(sd, weights, ssmAKey);
         SDVariable[] prep = new GdpPrepareInputs(sd, convRes[0], betaLin, alphaLin, dtBias, ssmA,
                 h, d, v, r, L2_NORM_EPS, c.ssmDecayMin).outputVariables();
         SDVariable qFlat = sd.updateVariableNameAndReference(prep[0], "gdp_q_flat_" + layerIdx);
@@ -491,15 +494,17 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         // 1. Fused sigmoid top-K router (FP32): score-space (Nano) or logit-space (Flash) bias, unbiased weights
         SDVariable routerLogits = linearFloat(sd, weights, "moe_router_" + tag,
                 routedIn, p + "ffn_gate_inp.weight", dtype);
-        INDArray biasArr = weights.containsKey(p + "ffn_exp_probs_b.bias")
-                ? weights.get(p + "ffn_exp_probs_b.bias")
-                : weights.get(p + "ffn_exp_probs_b.weight");
-        SDVariable biasVar = null;
-        if (biasArr != null) {
-            String biasName = weights.containsKey(p + "ffn_exp_probs_b.bias")
-                    ? p + "ffn_exp_probs_b.bias" : p + "ffn_exp_probs_b.weight";
-            biasVar = cast(weight(sd, weights, biasName), DataType.FLOAT);
+        String biasName = null;
+        if (weights.containsKey(p + "ffn_exp_probs_b.bias")) {
+            biasName = p + "ffn_exp_probs_b.bias";
+        } else if (weights.containsKey(p + "exp_probs_b.bias")) {
+            biasName = p + "exp_probs_b.bias";
+        } else if (weights.containsKey(p + "ffn_exp_probs_b.weight")) {
+            biasName = p + "ffn_exp_probs_b.weight";
+        } else if (weights.containsKey(p + "exp_probs_b.weight")) {
+            biasName = p + "exp_probs_b.weight";
         }
+        SDVariable biasVar = biasName != null ? cast(weight(sd, weights, biasName), DataType.FLOAT) : null;
         int biasMode = biasVar == null
                 ? MoeTopkSigmoid.BIAS_MODE_LEGACY
                 : (c.routerBiasOnLogits ? MoeTopkSigmoid.BIAS_MODE_LOGIT_SPACE : MoeTopkSigmoid.BIAS_MODE_SCORE_SPACE);
