@@ -211,7 +211,16 @@ try {
           throw "CUDA 13.5.0 windows-arm64 package $($pkg.Path) SHA-256 mismatch: expected $($pkg.Sha256), got $actualSha256"
         }
         Remove-Item -LiteralPath $pkgDir -Recurse -Force -ErrorAction SilentlyContinue
-        Expand-Archive -LiteralPath $pkgZip -DestinationPath $pkgDir -Force
+        $sevenZip = (Get-Command 7z.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1)
+        if (-not $sevenZip -and (Test-Path -LiteralPath 'C:\Program Files\7-Zip\7z.exe')) {
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+        }
+        if ($sevenZip) {
+          & $sevenZip x -y "-o$pkgDir" $pkgZip | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed for $($pkg.Path) with exit code $LASTEXITCODE" }
+        } else {
+          Expand-Archive -LiteralPath $pkgZip -DestinationPath $pkgDir -Force
+        }
         $pkgRoot = Get-ChildItem -LiteralPath $pkgDir -Directory | Select-Object -First 1
         if ($null -eq $pkgRoot) { throw "CUDA 13.5.0 archive $($pkg.Path) did not contain a redistribution root" }
         Copy-Item "$($pkgRoot.FullName)\*" $CudaPath -Recurse -Force

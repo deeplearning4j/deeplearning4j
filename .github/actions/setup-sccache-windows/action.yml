@@ -102,7 +102,24 @@ runs:
           echo "WARNING: Patch file not found at $PATCH_FILE — building unpatched"
         fi
 
-        # Build with gha,azure,s3 features
+        # Build with gha,azure,s3 features.
+        # Git Bash prepends /usr/bin (GNU coreutils link.exe) ahead of MSVC's link.exe on PATH;
+        # pin the MSVC linker explicitly so rustc never invokes /usr/bin/link.exe.
+        if [ -n "${VCToolsInstallDir:-}" ]; then
+          _vc_tools_posix="$(cygpath -u "${VCToolsInstallDir}")"
+          for _msvc_bin in \
+            "${_vc_tools_posix}/bin/HostARM64/ARM64" \
+            "${_vc_tools_posix}/bin/Hostx64/x64" \
+            "${_vc_tools_posix}/bin/Hostx64/arm64"; do
+            if [ -x "${_msvc_bin}/link.exe" ]; then
+              export PATH="${_msvc_bin}:${PATH}"
+              _msvc_linker_win="$(cygpath -w "${_msvc_bin}/link.exe")"
+              export CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER="${_msvc_linker_win}"
+              export CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="${_msvc_linker_win}"
+              break
+            fi
+          done
+        fi
         cd /tmp/sccache-src
         cargo build --release --features gha,azure,s3 --no-default-features
 
