@@ -237,9 +237,9 @@ SD_DEVICE SD_INLINE OutT denseRowVecConvertOut(float sum) {
   return static_cast<OutT>(sum);
 }
 
-// 4-rows-per-warp (16 output rows/block) 128-bit streaming GEMV: reads activation a ONCE per 4
-// weight rows (4x lower L2 traffic and 4x fewer activation unpacks vs 1-row-per-warp, keeping 4
-// independent __ldcs streaming weight rows = 2 KB in flight per warp).
+// 1-row-per-warp (4 output rows/block) 4x-unrolled 128-bit streaming GEMV: keeps 2 KB of
+// contiguous __ldcs weight row in flight per warp for maximal DRAM row-buffer locality on GB10
+// (~250 GB/s on N<=8192 projections and float lm_head; N>8192 same-type BF16 routes to cuBLAS gemvx).
 template <typename InT, typename OutT>
 SD_KERNEL __launch_bounds__(128, 6) void denseRowVecGemv128Kernel(
     const InT* __restrict__ a,
@@ -250,73 +250,41 @@ SD_KERNEL __launch_bounds__(128, 6) void denseRowVecGemv128Kernel(
     LongType lda) {
   const int warpId = static_cast<int>(threadIdx.x) >> 5;
   const int laneId = static_cast<int>(threadIdx.x) & 31;
-  const LongType n0 = (static_cast<LongType>(blockIdx.x) * 4 + warpId) * 4;
-  if (n0 >= N) return;
+  const LongType n = static_cast<LongType>(blockIdx.x) * 4 + warpId;
+  if (n >= N) return;
 
   const uint4* aVec = reinterpret_cast<const uint4*>(a);
   const LongType kVec = K >> 3;
   const LongType ldaVec = lda >> 3;
-  const uint4* bVec0 = reinterpret_cast<const uint4*>(b) + n0 * ldaVec;
+  const uint4* bVec = reinterpret_cast<const uint4*>(b) + n * ldaVec;
 
-  if (n0 + 3 < N) {
-    const uint4* bVec1 = bVec0 + ldaVec;
-    const uint4* bVec2 = bVec1 + ldaVec;
-    const uint4* bVec3 = bVec2 + ldaVec;
-    float acc0 = 0.0f;
-    float acc1 = 0.0f;
-    float acc2 = 0.0f;
-    float acc3 = 0.0f;
-    for (LongType kv = laneId; kv < kVec; kv += 32) {
-      const uint4 av = __ldg(aVec + kv);
-      const uint4 bv0 = __ldcs(bVec0 + kv);
-      const uint4 bv1 = __ldcs(bVec1 + kv);
-      const uint4 bv2 = __ldcs(bVec2 + kv);
-      const uint4 bv3 = __ldcs(bVec3 + kv);
-      float af[8];
-      denseRowVecUnpack8<InT>(av, af);
-      acc0 = denseRowVecDot8Preunpacked<InT>(af, bv0, acc0);
-      acc1 = denseRowVecDot8Preunpacked<InT>(af, bv1, acc1);
-      acc2 = denseRowVecDot8Preunpacked<InT>(af, bv2, acc2);
-      acc3 = denseRowVecDot8Preunpacked<InT>(af, bv3, acc3);
-    }
-    const float sum0 = sd::device::warpReduceSum<float>(acc0);
-    const float sum1 = sd::device::warpReduceSum<float>(acc1);
-    const float sum2 = sd::device::warpReduceSum<float>(acc2);
-    const float sum3 = sd::device::warpReduceSum<float>(acc3);
-    if (laneId == 0) {
-      c[n0 + 0] = denseRowVecConvertOut<OutT>(sum0);
-      c[n0 + 1] = denseRowVecConvertOut<OutT>(sum1);
-      c[n0 + 2] = denseRowVecConvertOut<OutT>(sum2);
-      c[n0 + 3] = denseRowVecConvertOut<OutT>(sum3);
-    }
-    return;
-  }
-
-  // Tail warp (1..3 remaining output rows).
-  const int rem = static_cast<int>(N - n0);
-  const uint4* bVec1 = rem > 1 ? (bVec0 + ldaVec) : bVec0;
-  const uint4* bVec2 = rem > 2 ? (bVec1 + ldaVec) : bVec0;
   float acc0 = 0.0f;
   float acc1 = 0.0f;
   float acc2 = 0.0f;
-  for (LongType kv = laneId; kv < kVec; kv += 32) {
-    const uint4 av = __ldg(aVec + kv);
-    const uint4 bv0 = __ldcs(bVec0 + kv);
-    const uint4 bv1 = rem > 1 ? __ldcs(bVec1 + kv) : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 bv2 = rem > 2 ? __ldcs(bVec2 + kv) : make_uint4(0u, 0u, 0u, 0u);
-    float af[8];
-    denseRowVecUnpack8<InT>(av, af);
-    acc0 = denseRowVecDot8Preunpacked<InT>(af, bv0, acc0);
-    if (rem > 1) acc1 = denseRowVecDot8Preunpacked<InT>(af, bv1, acc1);
-    if (rem > 2) acc2 = denseRowVecDot8Preunpacked<InT>(af, bv2, acc2);
+  float acc3 = 0.0f;
+  LongType kv = laneId;
+  for (; kv + 96 < kVec; kv += 128) {
+    const uint4 a0 = __ldg(aVec + kv);
+    const uint4 b0 = __ldcs(bVec + kv);
+    const uint4 a1 = __ldg(aVec + kv + 32);
+    const uint4 b1 = __ldcs(bVec + kv + 32);
+    const uint4 a2 = __ldg(aVec + kv + 64);
+    const uint4 b2 = __ldcs(bVec + kv + 64);
+    const uint4 a3 = __ldg(aVec + kv + 96);
+    const uint4 b3 = __ldcs(bVec + kv + 96);
+    acc0 = denseRowVecDot8<InT>(a0, b0, acc0);
+    acc1 = denseRowVecDot8<InT>(a1, b1, acc1);
+    acc2 = denseRowVecDot8<InT>(a2, b2, acc2);
+    acc3 = denseRowVecDot8<InT>(a3, b3, acc3);
   }
-  const float sum0 = sd::device::warpReduceSum<float>(acc0);
-  const float sum1 = rem > 1 ? sd::device::warpReduceSum<float>(acc1) : 0.0f;
-  const float sum2 = rem > 2 ? sd::device::warpReduceSum<float>(acc2) : 0.0f;
+  for (; kv < kVec; kv += 32) {
+    const uint4 av = __ldg(aVec + kv);
+    const uint4 bv = __ldcs(bVec + kv);
+    acc0 = denseRowVecDot8<InT>(av, bv, acc0);
+  }
+  const float sum = sd::device::warpReduceSum<float>((acc0 + acc1) + (acc2 + acc3));
   if (laneId == 0) {
-    c[n0 + 0] = denseRowVecConvertOut<OutT>(sum0);
-    if (rem > 1) c[n0 + 1] = denseRowVecConvertOut<OutT>(sum1);
-    if (rem > 2) c[n0 + 2] = denseRowVecConvertOut<OutT>(sum2);
+    c[n] = denseRowVecConvertOut<OutT>(sum);
   }
 }
 
@@ -4516,7 +4484,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
      const bool useDenseGemv128 =
          bColFast && alpha == 1.0 && beta == 0.0 && alignedRowVec16 &&
          K >= 256 && (K & 7) == 0 && (ldaFast & 7) == 0 && N >= 2048 &&
-         (typeHalfFloat || typeBfloatFloat || typeHalf || typeBfloat);
+         (typeHalfFloat || typeBfloatFloat || ((typeHalf || typeBfloat) && N <= 8192));
 
      if (useDenseGemv128) {
        cudaStream_t gemvStream = *stream;
@@ -4525,7 +4493,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
        } else if (tl_cublasGapStreamReady) {
          cublasGetStream_v2(*handle, &gemvStream);
        }
-       const dim3 gemvGrid(static_cast<unsigned int>((N + 15) / 16), 1, 1);
+       const dim3 gemvGrid(static_cast<unsigned int>((N + 3) / 4), 1, 1);
        const dim3 gemvBlock(128, 1, 1);
 #if defined(HAS_FLOAT16)
        if (typeHalfFloat) {
