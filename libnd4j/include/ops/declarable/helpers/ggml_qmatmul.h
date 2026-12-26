@@ -69,6 +69,29 @@ SD_LIB_HIDDEN void ggmlQMatMul(sd::LaunchContext* context,
                                 sd::LongType N,
                                 sd::LongType K);
 
+enum class GgmlPendingActMulKind : int {
+    NONE = 0,
+    SILU_AND_MUL = 1,
+    GELU_TANH_AND_MUL = 2
+};
+
+// Thread-local fused activation-mul prologue offer for the immediately following ggml_qmatmul
+// Blackwell MXFP8 prefill call. When accepted, ggml_qmatmul computes act(gate)*up directly in
+// registers inside ggmlActMulQuantizeToMxfp8Kernel, eliminating both the DRAM write and DRAM
+// read of the intermediate [M, K] buffer. If not accepted (or if any other op runs first),
+// ggmlFlushPendingActMulPrologue() materializes deferredOutput so semantics remain bit-exact.
+SD_LIB_HIDDEN bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* context,
+                                                   sd::NDArray* gate,
+                                                   sd::NDArray* up,
+                                                   sd::NDArray* deferredOutput,
+                                                   GgmlPendingActMulKind kind);
+SD_LIB_HIDDEN void ggmlSetPendingActMulPrologue(sd::LaunchContext* context,
+                                                sd::NDArray* gate,
+                                                sd::NDArray* up,
+                                                sd::NDArray* deferredOutput,
+                                                GgmlPendingActMulKind kind);
+SD_LIB_HIDDEN void ggmlFlushPendingActMulPrologue();
+
 // The bytes of one packed block of GGML format `quantType`: GgmlBlockDecodeTemplates.h's one geometry table, the table
 // ggml_dequantize, the central block-decode program and both fused kernels read. -1 for a value that names no format.
 // Defined inline (not SD_LIB_HIDDEN) to avoid duplicate-symbol link errors between the CPU (.cpp) and CUDA (.cu)

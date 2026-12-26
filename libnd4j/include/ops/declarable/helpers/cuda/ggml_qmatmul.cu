@@ -41,6 +41,8 @@
 
 #include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
+#include <ops/declarable/helpers/activation_mul.h>
+#include <math/KernelMathConstants.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <graph/kernelspec/GgmlBlockDecodeTemplates.h>
 #include <array/NDArray.h>
@@ -1216,9 +1218,9 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMul
                         const uintptr_t raw = reinterpret_cast<uintptr_t>(wRow + bIdx * 210LL);
                         lead = static_cast<int>(raw & 15u);
                         const uint4* src = reinterpret_cast<const uint4*>(raw & ~static_cast<uintptr_t>(15u));
-                        v0 = __ldcs(src + laneId);
+                        v0 = __ldg(src + laneId);
                         if (laneId < 22) {
-                            v1 = __ldcs(src + 32 + laneId);
+                            v1 = __ldg(src + 32 + laneId);
                         }
                     };
                     uint4 curV0, curV1;
@@ -3993,6 +3995,235 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
     }
 }
 
+// Bit-exact storage-rounded activation-mul element for fused MXFP8 quantization:
+// rounds act(g) and (act(g) * u) to ActT via hardware cvt.rn.{f16,bf16}.f32 so the
+// quantized MXFP8 input is 0-ULP identical to running gelu_and_mul(tanh)/silu_and_mul
+// followed by ggmlQuantizeActToMxfp8Kernel.
+template <typename ActT, bool kIsGeluTanh>
+SD_DEVICE SD_INLINE float ggmlActMulStorageFloat(float g, float u) {
+    float actVal;
+    if constexpr (kIsGeluTanh) {
+        const float inner = static_cast<float>(math::kernel::kSqrtTwoOverPi) *
+                            (g + static_cast<float>(math::kernel::kTanhGeluCubic) * g * g * g);
+        actVal = 0.5f * g * (1.0f + sd::math::sd_tanh<float, float>(inner));
+    } else {
+        actVal = g * (1.0f / (1.0f + sd::math::sd_exp<float, float>(-g)));
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (std::is_same<ActT, float16>::value) {
+        uint16_t aRaw, oRaw;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(aRaw) : "f"(actVal));
+        const float aRound = __half2float(__ushort_as_half(aRaw));
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(oRaw) : "f"(aRound * u));
+        return __half2float(__ushort_as_half(oRaw));
+    } else {
+        uint16_t aRaw, oRaw;
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(aRaw) : "f"(actVal));
+        const float aRound = __uint_as_float(static_cast<uint32_t>(aRaw) << 16);
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(oRaw) : "f"(aRound * u));
+        return __uint_as_float(static_cast<uint32_t>(oRaw) << 16);
+    }
+#else
+    const ActT aRound = static_cast<ActT>(actVal);
+    const ActT oRound = static_cast<ActT>(static_cast<float>(aRound) * u);
+    return static_cast<float>(oRound);
+#endif
+}
+
+// Single-pass fused activation-mul + MXFP8 activation quantizer:
+// reads gate and up directly via 128-bit __ldcs, computes bit-exact act(gate)*up in registers,
+// and emits E4M3FN + swizzled UE8M0 scales directly to the MXFP8 slab — eliminating both the
+// DRAM write and DRAM read of the intermediate [M, K] activation tensor (-44% DRAM traffic).
+template <typename ActT, bool kIsGeluTanh>
+SD_KERNEL __launch_bounds__(256, 5) static void ggmlActMulQuantizeToMxfp8Kernel(
+    const ActT* __restrict__ gate,
+    const ActT* __restrict__ up,
+    uint8_t* __restrict__ actFp8Out,
+    uint8_t* __restrict__ xScaleSwizzledOut,
+    LongType M,
+    LongType paddedM,
+    LongType K,
+    LongType kBlocks,
+    LongType paddedKBlocks) {
+    static_assert(sizeof(ActT) == 2, "ggmlActMulQuantizeToMxfp8Kernel requires HALF or BFLOAT16");
+    __shared__ alignas(16) uint32_t sScale[128];  // 1 128x4 tile = 512 B
+    const int tid = static_cast<int>(threadIdx.x);
+    const int halfWarp = tid >> 4;    // 0..15 (16 rows per step)
+    const int lane16   = tid & 15;    // 0..15 (4 kBlocks x 4 subLanes)
+    const int kInTile  = lane16 >> 2; // 0..3
+    const bool quadLeader = (lane16 == 0);
+    const uint32_t numRowTiles = static_cast<uint32_t>(paddedM >> 7);
+    const uint32_t kTiles32 = static_cast<uint32_t>(paddedKBlocks >> 2);
+    const LongType kTiles = paddedKBlocks >> 2;
+    const bool multiTile = (gridDim.x < kTiles32) || (gridDim.y < numRowTiles);
+
+    auto absFinite = [](float v) -> float {
+        const float a = fabsf(v);
+        return (__float_as_uint(a) < 0x7F800000u) ? a : 0.0f;
+    };
+
+    auto evalPair = [](uint32_t gWord, uint32_t uWord, float& out0, float& out1) {
+        if constexpr (std::is_same<ActT, float16>::value) {
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&gWord));
+            const float2 u2 = __half22float2(*reinterpret_cast<const __half2*>(&uWord));
+            out0 = ggmlActMulStorageFloat<ActT, kIsGeluTanh>(g2.x, u2.x);
+            out1 = ggmlActMulStorageFloat<ActT, kIsGeluTanh>(g2.y, u2.y);
+        } else {
+            out0 = ggmlActMulStorageFloat<ActT, kIsGeluTanh>(
+                __uint_as_float((gWord & 0xFFFFu) << 16),
+                __uint_as_float((uWord & 0xFFFFu) << 16));
+            out1 = ggmlActMulStorageFloat<ActT, kIsGeluTanh>(
+                __uint_as_float(gWord & 0xFFFF0000u),
+                __uint_as_float(uWord & 0xFFFF0000u));
+        }
+    };
+
+    for (uint32_t rowTile = static_cast<uint32_t>(blockIdx.y); rowTile < numRowTiles; rowTile += static_cast<uint32_t>(gridDim.y)) {
+      for (uint32_t kTile = static_cast<uint32_t>(blockIdx.x); kTile < kTiles32; kTile += static_cast<uint32_t>(gridDim.x)) {
+        const LongType rowBase = static_cast<LongType>(rowTile) << 7;
+        const LongType kBlk = (static_cast<LongType>(kTile) << 2) + static_cast<LongType>(kInTile);
+        const LongType kColOff = (static_cast<LongType>(kTile) << 7) + (static_cast<LongType>(lane16) << 3);
+        const bool validK = (kBlk < kBlocks);
+        const bool fullTile = (rowBase + 128 <= M) && validK;
+
+        auto quantizePairRow = [&](LongType elemOff, int r, uint4 rawG, uint4 rawU) {
+            float f0, f1, f2, f3, f4, f5, f6, f7;
+            evalPair(rawG.x, rawU.x, f0, f1);
+            evalPair(rawG.y, rawU.y, f2, f3);
+            evalPair(rawG.z, rawU.z, f4, f5);
+            evalPair(rawG.w, rawU.w, f6, f7);
+            const float m01 = fmaxf(fabsf(f0), fabsf(f1));
+            const float m23 = fmaxf(fabsf(f2), fabsf(f3));
+            const float m45 = fmaxf(fabsf(f4), fabsf(f5));
+            const float m67 = fmaxf(fabsf(f6), fabsf(f7));
+            float localMax = fmaxf(fmaxf(m01, m23), fmaxf(m45, m67));
+            if (__builtin_expect(!(localMax < 3.4e38f), 0)) {
+                localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+            }
+            float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
+            bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
+            uint8_t ue8m0;
+            float invScale;
+            ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
+            const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
+            const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
+            const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
+            const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
+            __stcs(reinterpret_cast<uint2*>(actFp8Out + elemOff),
+                   make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                              static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16)));
+            const uint32_t u0 = static_cast<uint32_t>(ue8m0);
+            const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
+            const uint32_t pair = u0 | (u1 << 8);
+            const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
+            if (quadLeader) {
+                sScale[ggmlMxfp8SwizzleWordIdx(r)] = pair | (hiPair << 16);
+            }
+        };
+
+        if (fullTile) {
+            const LongType rowStride16 = K << 4;
+            LongType curOff = (rowBase + halfWarp) * K + kColOff;
+#pragma unroll 1
+            for (int step = 0; step < 8; ++step) {
+                const int r = (step << 4) + halfWarp;
+                const uint4 rawG = __ldcs(reinterpret_cast<const uint4*>(gate + curOff));
+                const uint4 rawU = __ldcs(reinterpret_cast<const uint4*>(up + curOff));
+                quantizePairRow(curOff, r, rawG, rawU);
+                curOff += rowStride16;
+            }
+        } else {
+            for (int step = 0; step < 8; ++step) {
+                const int r = (step << 4) + halfWarp;
+                const LongType m = rowBase + r;
+                const bool valid = (m < M) && validK;
+                float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+                float f4 = 0.0f, f5 = 0.0f, f6 = 0.0f, f7 = 0.0f;
+                float localMax = 0.0f;
+                LongType elemOff = 0;
+                if (valid) {
+                    elemOff = m * K + kColOff;
+                    const uint4 rawG = __ldcs(reinterpret_cast<const uint4*>(gate + elemOff));
+                    const uint4 rawU = __ldcs(reinterpret_cast<const uint4*>(up + elemOff));
+                    evalPair(rawG.x, rawU.x, f0, f1);
+                    evalPair(rawG.y, rawU.y, f2, f3);
+                    evalPair(rawG.z, rawU.z, f4, f5);
+                    evalPair(rawG.w, rawU.w, f6, f7);
+                    localMax = fmaxf(fmaxf(absFinite(f0), absFinite(f1)), fmaxf(absFinite(f2), absFinite(f3)));
+                    localMax = fmaxf(localMax, fmaxf(fmaxf(absFinite(f4), absFinite(f5)), fmaxf(absFinite(f6), absFinite(f7))));
+                }
+                float bMax = fmaxf(localMax, __shfl_xor_sync(0xFFFFFFFFu, localMax, 2));
+                bMax = fmaxf(bMax, __shfl_xor_sync(0xFFFFFFFFu, bMax, 1));
+                uint8_t ue8m0 = 127u;
+                if (valid) {
+                    float invScale;
+                    ggmlComputeUe8m0Scale(bMax, ue8m0, invScale);
+                    const uint16_t p0 = ggmlFloat2ToE4m3x2(f0 * invScale, f1 * invScale);
+                    const uint16_t p1 = ggmlFloat2ToE4m3x2(f2 * invScale, f3 * invScale);
+                    const uint16_t p2 = ggmlFloat2ToE4m3x2(f4 * invScale, f5 * invScale);
+                    const uint16_t p3 = ggmlFloat2ToE4m3x2(f6 * invScale, f7 * invScale);
+                    *reinterpret_cast<uint2*>(actFp8Out + elemOff) =
+                        make_uint2(static_cast<uint32_t>(p0) | (static_cast<uint32_t>(p1) << 16),
+                                   static_cast<uint32_t>(p2) | (static_cast<uint32_t>(p3) << 16));
+                }
+                const uint32_t u0 = static_cast<uint32_t>(ue8m0);
+                const uint32_t u1 = __shfl_down_sync(0xFFFFFFFFu, u0, 4);
+                const uint32_t pair = u0 | (u1 << 8);
+                const uint32_t hiPair = __shfl_down_sync(0xFFFFFFFFu, pair, 8);
+                if (quadLeader) {
+                    sScale[ggmlMxfp8SwizzleWordIdx(r)] = pair | (hiPair << 16);
+                }
+            }
+        }
+
+        __syncthreads();
+        if (tid < 32) {
+            const LongType tileIdx = static_cast<LongType>(rowTile) * kTiles + static_cast<LongType>(kTile);
+            reinterpret_cast<uint4*>(xScaleSwizzledOut + (tileIdx << 9))[tid] =
+                reinterpret_cast<const uint4*>(sScale)[tid];
+        }
+        if (multiTile) {
+            __syncthreads();
+        }
+      }
+    }
+}
+
+struct GgmlPendingActMulState {
+    bool active = false;
+    sd::LaunchContext* context = nullptr;
+    sd::NDArray* gate = nullptr;
+    sd::NDArray* up = nullptr;
+    sd::NDArray* deferredOutput = nullptr;
+    GgmlPendingActMulKind kind = GgmlPendingActMulKind::NONE;
+};
+
+static thread_local GgmlPendingActMulState tl_ggmlPendingActMul;
+
+static bool qmatmulFuseActMulEnabled() {
+    static const bool enabled = []() -> bool {
+        const char* env = std::getenv("ND4J_GGML_QMATMUL_FUSE_ACTMUL");
+        if (env == nullptr || env[0] == '\0') return true;
+        return !(env[0] == '0' || env[0] == 'f' || env[0] == 'F' || env[0] == 'n' || env[0] == 'N' ||
+                 (env[0] == 'o' && env[1] == 'f'));
+    }();
+    return enabled;
+}
+
+static void materializePendingActMul_(const GgmlPendingActMulState& st) {
+    if (!st.active || st.gate == nullptr || st.up == nullptr || st.deferredOutput == nullptr) return;
+    if (st.kind == GgmlPendingActMulKind::GELU_TANH_AND_MUL) {
+#if NOT_EXCLUDED(OP_gelu_and_mul)
+        geluTanhAndMul(st.context, st.gate, st.up, st.deferredOutput);
+#endif
+    } else if (st.kind == GgmlPendingActMulKind::SILU_AND_MUL) {
+#if NOT_EXCLUDED(OP_silu_and_mul) || NOT_EXCLUDED(OP_swish_mul)
+        siluAndMul(st.context, st.gate, st.up, st.deferredOutput);
+#endif
+    }
+}
+
 // Controlled by ND4J_GGML_QMATMUL_MXFP8:
 //   unset / auto : enabled on sm_100+ for M >= 512 (M=1024 prefill wins by eliminating
 //                  ggmlApplyOuterScaleKernel; M=256 warm chunks prefer Tier-2 FP8
@@ -4207,7 +4438,8 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
 
 static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act, NDArray* weights, const uint8_t* wDev,
                                            NDArray* result, long long M, long long N, long long K,
-                                           int quantType, cudaStream_t* stream, bool capturing) {
+                                           int quantType, cudaStream_t* stream, bool capturing,
+                                           const GgmlPendingActMulState* fusedActMul = nullptr) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
     const int mode = qmatmulMxfp8PrefillMode();
     if (mode == 0) return false;
@@ -4217,8 +4449,16 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     const long long minM = (mode == 1 || actType == DataType::FLOAT32) ? 16 : 512;
     if (M < 16) return false;
     if (MmulHelper::ltMatmulMxfp8KnownUnsupported(device, outType)) return false;
-    if ((reinterpret_cast<uintptr_t>(act->specialBuffer()) & 15u) != 0u) return false;
-    if (actType != DataType::BFLOAT16 && actType != DataType::HALF && actType != DataType::FLOAT32) return false;
+    if (fusedActMul != nullptr) {
+        if (actType != DataType::BFLOAT16 && actType != DataType::HALF) return false;
+        if ((reinterpret_cast<uintptr_t>(fusedActMul->gate->specialBuffer()) & 15u) != 0u ||
+            (reinterpret_cast<uintptr_t>(fusedActMul->up->specialBuffer()) & 15u) != 0u) {
+            return false;
+        }
+    } else {
+        if ((reinterpret_cast<uintptr_t>(act->specialBuffer()) & 15u) != 0u) return false;
+        if (actType != DataType::BFLOAT16 && actType != DataType::HALF && actType != DataType::FLOAT32) return false;
+    }
 
     // Check the persistent MXFP8 weight cache BEFORE enforcing the cold minM=512 gate:
     // once Chunk 1 (M>=512) has cached all Q4_K/Q6_K weights in MXFP8 format, tail chunks
@@ -4266,7 +4506,8 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
     const size_t ltWsBytes = rawWsBytes < kTargetLtWsBytes ? rawWsBytes : kTargetLtWsBytes;
 
     QMatMulSlabActTag actTag{};
-    const bool actTrackable = !capturing && buildQMatMulSlabActTag(act, *stream, M, K, /*mode=*/1, actTag);
+    const bool actTrackable = (fusedActMul == nullptr) && !capturing &&
+                              buildQMatMulSlabActTag(act, *stream, M, K, /*mode=*/1, actTag);
     const bool reuseQuantAct = actTrackable && matchQMatMulSlabActTag(scratchBuf, actTag);
     if (!reuseQuantAct) {
         invalidateQMatMulSlabActTag(scratchBuf);
@@ -4309,7 +4550,34 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
         const unsigned int gx = numKTiles > 65535LL ? 65535u : static_cast<unsigned int>(numKTiles > 0 ? numKTiles : 1);
         const unsigned int gy = numRowTiles > 65535LL ? 65535u : static_cast<unsigned int>(numRowTiles > 0 ? numRowTiles : 1);
         const dim3 actGrid(gx, gy, 1u);
-        if (actType == DataType::BFLOAT16) {
+        if (fusedActMul != nullptr) {
+            const bool isGeluTanh = (fusedActMul->kind == GgmlPendingActMulKind::GELU_TANH_AND_MUL);
+            if (actType == DataType::BFLOAT16) {
+                const auto* gPtr = static_cast<const bfloat16*>(fusedActMul->gate->specialBuffer());
+                const auto* uPtr = static_cast<const bfloat16*>(fusedActMul->up->specialBuffer());
+                if (isGeluTanh) {
+                    ggmlActMulQuantizeToMxfp8Kernel<bfloat16, true><<<actGrid, 256, 0, *stream>>>(
+                        gPtr, uPtr, xFp8Ptr, xScalePtr,
+                        static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+                } else {
+                    ggmlActMulQuantizeToMxfp8Kernel<bfloat16, false><<<actGrid, 256, 0, *stream>>>(
+                        gPtr, uPtr, xFp8Ptr, xScalePtr,
+                        static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+                }
+            } else {
+                const auto* gPtr = static_cast<const float16*>(fusedActMul->gate->specialBuffer());
+                const auto* uPtr = static_cast<const float16*>(fusedActMul->up->specialBuffer());
+                if (isGeluTanh) {
+                    ggmlActMulQuantizeToMxfp8Kernel<float16, true><<<actGrid, 256, 0, *stream>>>(
+                        gPtr, uPtr, xFp8Ptr, xScalePtr,
+                        static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+                } else {
+                    ggmlActMulQuantizeToMxfp8Kernel<float16, false><<<actGrid, 256, 0, *stream>>>(
+                        gPtr, uPtr, xFp8Ptr, xScalePtr,
+                        static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
+                }
+            }
+        } else if (actType == DataType::BFLOAT16) {
             ggmlQuantizeActToMxfp8Kernel<bfloat16><<<actGrid, 256, 0, *stream>>>(
                 static_cast<const bfloat16*>(act->specialBuffer()), xFp8Ptr, xScalePtr,
                 static_cast<LongType>(M), paddedM, static_cast<LongType>(K), kBlocks, paddedKBlocks);
@@ -4348,7 +4616,8 @@ static bool tryLaunchQMatMulMxfp8Blackwell(LaunchContext* context, NDArray* act,
 // in-place when outType == FLOAT32).
 static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, NDArray* weights, const uint8_t* wDev,
                                          NDArray* result, long long M, long long N, long long K,
-                                         int quantType, cudaStream_t* stream, bool capturing) {
+                                         int quantType, cudaStream_t* stream, bool capturing,
+                                         const GgmlPendingActMulState* fusedActMul = nullptr) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
     if (!qmatmulFp8PrefillEnabled()) return false;
     if (!sd::Environment::getInstance().cublasTf32Enabled()) return false;
@@ -4374,8 +4643,12 @@ static bool tryLaunchQMatMulFp8Blackwell(LaunchContext* context, NDArray* act, N
 
     // Tier 0 (sm_100+ Blackwell, incl. sm_120 RTX 5090 & sm_121 DGX Spark GB10):
     // 1-pass Q4_K/Q6_K -> MXFP8 (E4M3FN + VEC32_UE8M0) directly into result with zero epilogue.
-    if (tryLaunchQMatMulMxfp8Blackwell(context, act, weights, wDev, result, M, N, K, quantType, stream, capturing)) {
+    if (tryLaunchQMatMulMxfp8Blackwell(context, act, weights, wDev, result, M, N, K, quantType, stream, capturing,
+                                       fusedActMul)) {
         return true;
+    }
+    if (fusedActMul != nullptr) {
+        return false;
     }
     if (actType == DataType::FLOAT32) {
         return false;
@@ -4815,13 +5088,61 @@ void ggmlQMatMul(sd::LaunchContext* context,
     if (!capturing) {
         DebugHelper::checkGlobalErrorCode("ggml_qmatmul CUDA inherited error before preparation");
     }
+
+    // Check if the immediately preceding gelu_and_mul(tanh)/silu_and_mul deferred its
+    // materialization into this ggml_qmatmul call for single-pass MXFP8 prefill fusion.
+    GgmlPendingActMulState pendingActMul{};
+    if (tl_ggmlPendingActMul.active) {
+        if (tl_ggmlPendingActMul.deferredOutput == activations &&
+            !exactSerialOrder && !capturing &&
+            kernelspec::VendorTensorLayout::fromShapeInfo(activations->shapeInfo()).isDenseC()) {
+            pendingActMul = tl_ggmlPendingActMul;
+            tl_ggmlPendingActMul = GgmlPendingActMulState{};
+        } else {
+            ggmlFlushPendingActMulPrologue();
+        }
+    }
+
+    NDArray* weights = qmatmulDenseOperand(packedWeights);
+    NDArray* result = qmatmulDenseTarget(output);
+
+    if (pendingActMul.active) {
+        NDArray::prepareSpecialUse({result}, {pendingActMul.gate, pendingActMul.up, weights});
+        if (!capturing) {
+            DebugHelper::checkGlobalErrorCode("ggml_qmatmul CUDA fused act-mul buffer preparation failed");
+        }
+        const uint8_t* wDevFused = reinterpret_cast<const uint8_t*>(weights->specialBuffer());
+        NDArray* cacheableWeights = (weights == packedWeights) ? weights : nullptr;
+        const bool handledFused = tryLaunchQMatMulFp8Blackwell(
+            context, activations, cacheableWeights, wDevFused, result, M, N, K, quantType, stream, capturing,
+            &pendingActMul);
+        if (handledFused) {
+            const auto launchError = cudaGetLastError();
+            if (launchError != cudaSuccess) {
+                int device = -1;
+                cudaGetDevice(&device);
+                std::string detail = "ggml_qmatmul CUDA fused act-mul launch failed: device=" +
+                    std::to_string(device) + " error=" + cudaGetErrorString(launchError);
+                THROW_EXCEPTION(detail.c_str());
+            }
+            NDArray::registerSpecialUse({result}, {pendingActMul.gate, pendingActMul.up, weights});
+            if (result != output) {
+                output->assign(result);
+                MmulHelper::deleteTemporary(result);
+            }
+            if (weights != packedWeights) MmulHelper::deleteTemporary(weights);
+            return;
+        }
+        // Fallback: MXFP8 declined (e.g. cold small M, unsupported quant, scratch cap);
+        // materialize the deferred activation-mul before running the standard path.
+        materializePendingActMul_(pendingActMul);
+    }
+
     // The kernels read the activations as act[m * K + k] and the packed weights from their first byte, and write
     // out[m * N + n]: dense C-order buffers. Each operand is taken as its LOGICAL C-order stream whatever its layout (a
     // stepped, offset or permuted view, an F-order array) -- itself when dense, else its dense C-order copy -- and a
     // result that cannot be written directly is computed densely and assigned into the output.
     NDArray* act = qmatmulDenseOperand(activations);
-    NDArray* weights = qmatmulDenseOperand(packedWeights);
-    NDArray* result = qmatmulDenseTarget(output);
     NDArray::prepareSpecialUse({result}, {act, weights});
     if (!capturing) {
         DebugHelper::checkGlobalErrorCode("ggml_qmatmul CUDA buffer preparation failed");
@@ -4867,6 +5188,97 @@ void ggmlQMatMul(sd::LaunchContext* context,
     }
     if (act != activations) MmulHelper::deleteTemporary(act);
     if (weights != packedWeights) MmulHelper::deleteTemporary(weights);
+}
+
+bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* context,
+                                     sd::NDArray* gate,
+                                     sd::NDArray* up,
+                                     sd::NDArray* deferredOutput,
+                                     GgmlPendingActMulKind kind) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (kind == GgmlPendingActMulKind::NONE || context == nullptr ||
+        gate == nullptr || up == nullptr || deferredOutput == nullptr) {
+        return false;
+    }
+    if (!qmatmulFuseActMulEnabled() || !qmatmulFp8PrefillEnabled() || qmatmulMxfp8PrefillMode() == 0) {
+        return false;
+    }
+    if (!sd::Environment::getInstance().cublasTf32Enabled() ||
+        sd::blasDelegationOff() || !sd::Environment::getInstance().isEnableBlas() || !sd::env_helpersAllowed()) {
+        return false;
+    }
+    if (CublasHelper::inDeterministicWindow() || zluda::isZludaRuntimeAvailable()) {
+        return false;
+    }
+    const DataType dt = gate->dataType();
+    if ((dt != DataType::HALF && dt != DataType::BFLOAT16) ||
+        up->dataType() != dt || deferredOutput->dataType() != dt) {
+        return false;
+    }
+    const int device = context->getDeviceID();
+    if (!qmatmulDeviceSupportsFp8(device) || MmulHelper::ltMatmulMxfp8KnownUnsupported(device, dt)) {
+        return false;
+    }
+    if (gate->isEmpty() || up->isEmpty() || deferredOutput->isEmpty() ||
+        !gate->isSameShape(up) || !gate->isSameShape(deferredOutput) || gate->rankOf() < 2) {
+        return false;
+    }
+    if (gate->ordering() != 'c' || up->ordering() != 'c' || deferredOutput->ordering() != 'c' ||
+        gate->ews() != 1 || up->ews() != 1 || deferredOutput->ews() != 1) {
+        return false;
+    }
+    if (deferredOutput->dataBuffer() == nullptr ||
+        deferredOutput->dataBuffer() == gate->dataBuffer() ||
+        deferredOutput->dataBuffer() == up->dataBuffer()) {
+        return false;
+    }
+    const LongType K = gate->sizeAt(-1);
+    const LongType M = (K > 0) ? (gate->lengthOf() / K) : 0;
+    if (M < 16 || (K & 255) != 0) {
+        return false;
+    }
+    auto* stream = context->getCudaStream();
+    if (stream == nullptr || DebugHelper::streamIsBeingCaptured(stream)) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(gate->specialBuffer()) & 15u) != 0u ||
+        (reinterpret_cast<uintptr_t>(up->specialBuffer()) & 15u) != 0u) {
+        return false;
+    }
+    return true;
+#else
+    (void)context; (void)gate; (void)up; (void)deferredOutput; (void)kind;
+    return false;
+#endif
+}
+
+void ggmlSetPendingActMulPrologue(sd::LaunchContext* context,
+                                  sd::NDArray* gate,
+                                  sd::NDArray* up,
+                                  sd::NDArray* deferredOutput,
+                                  GgmlPendingActMulKind kind) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (tl_ggmlPendingActMul.active) {
+        ggmlFlushPendingActMulPrologue();
+    }
+    tl_ggmlPendingActMul.active = true;
+    tl_ggmlPendingActMul.context = context;
+    tl_ggmlPendingActMul.gate = gate;
+    tl_ggmlPendingActMul.up = up;
+    tl_ggmlPendingActMul.deferredOutput = deferredOutput;
+    tl_ggmlPendingActMul.kind = kind;
+#else
+    (void)context; (void)gate; (void)up; (void)deferredOutput; (void)kind;
+#endif
+}
+
+void ggmlFlushPendingActMulPrologue() {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    if (!tl_ggmlPendingActMul.active) return;
+    const GgmlPendingActMulState st = tl_ggmlPendingActMul;
+    tl_ggmlPendingActMul = GgmlPendingActMulState{};
+    materializePendingActMul_(st);
+#endif
 }
 
 // ggmlQMatMulBytesPerBlock and ggmlQMatMulElemsPerBlock are declared as

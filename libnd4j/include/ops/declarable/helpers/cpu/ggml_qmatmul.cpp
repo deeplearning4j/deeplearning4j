@@ -2807,6 +2807,22 @@ void ggmlQMatMul(sd::LaunchContext* /*context*/,
     if (weights != packedWeights) MmulHelper::deleteTemporary(weights);
 }
 
+bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* /*context*/,
+                                     sd::NDArray* /*gate*/,
+                                     sd::NDArray* /*up*/,
+                                     sd::NDArray* /*deferredOutput*/,
+                                     GgmlPendingActMulKind /*kind*/) {
+    return false;
+}
+
+void ggmlSetPendingActMulPrologue(sd::LaunchContext* /*context*/,
+                                  sd::NDArray* /*gate*/,
+                                  sd::NDArray* /*up*/,
+                                  sd::NDArray* /*deferredOutput*/,
+                                  GgmlPendingActMulKind /*kind*/) {}
+
+void ggmlFlushPendingActMulPrologue() {}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

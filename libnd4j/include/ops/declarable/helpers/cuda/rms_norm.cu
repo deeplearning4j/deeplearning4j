@@ -208,13 +208,13 @@ SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
 
         LongType v = tid;
         for (; v + bd < vecCols; v += bd2) {
-            const uint4 r0 = __ldcs(xVec + v);
-            const uint4 r1 = __ldcs(xVec + v + bd);
+            const uint4 r0 = xVec[v];
+            const uint4 r1 = xVec[v + bd];
             sVec[v]      = r0;
             sVec[v + bd] = r1;
         }
         if (v < vecCols) {
-            sVec[v] = __ldcs(xVec + v);
+            sVec[v] = xVec[v];
         }
         __syncthreads();
 
@@ -252,7 +252,7 @@ SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
                     af[k]     = af[k]     * invVal * g0[k];
                     af[k + 4] = af[k + 4] * invVal * g1[k];
                 }
-                __stcs(zVec + u, rmsPack8FromFloat<Z>(af));
+                zVec[u] = rmsPack8FromFloat<Z>(af);
             }
         } else {
             for (LongType u = tid; u < vecCols; u += bd) {
@@ -260,7 +260,7 @@ SD_KERNEL __launch_bounds__(256, 6) void rmsNormDenseVec8PureKernel(
                 rmsUnpack8ToFloat<T>(sVec[u], af);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) af[k] = af[k] * invVal;
-                __stcs(zVec + u, rmsPack8FromFloat<Z>(af));
+                zVec[u] = rmsPack8FromFloat<Z>(af);
             }
         }
         if (row + gridDim.x < rows) __syncthreads();
@@ -296,8 +296,8 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
         uint4* zVec = reinterpret_cast<uint4*>(z + off);
 
         for (LongType v = tid; v < vecCols; v += bd) {
-            const uint4 rx = streamLoad ? __ldcs(xVec + v) : xVec[v];
-            const uint4 rs = streamLoad ? __ldcs(sVec + v) : sVec[v];
+            const uint4 rx = xVec[v];
+            const uint4 rs = sVec[v];
             float xf[8], sf[8];
             rmsUnpack8ToFloat<T>(rx, xf);
             rmsUnpack8ToFloat<T>(rs, sf);
@@ -305,7 +305,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
             for (int k = 0; k < 8; ++k) xf[k] += sf[k];
             sAccVec[(v << 1) + 0] = make_float4(xf[0], xf[1], xf[2], xf[3]);
             sAccVec[(v << 1) + 1] = make_float4(xf[4], xf[5], xf[6], xf[7]);
-            if (hVec != nullptr) __stcs(hVec + v, rmsPack8FromFloat<T>(xf));
+            if (hVec != nullptr) hVec[v] = rmsPack8FromFloat<T>(xf);
         }
         __syncthreads();
 
@@ -345,7 +345,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
                     a1.x * invVal * g1[0], a1.y * invVal * g1[1],
                     a1.z * invVal * g1[2], a1.w * invVal * g1[3]
                 };
-                __stcs(zVec + u, rmsPack8FromFloat<Z>(outF));
+                zVec[u] = rmsPack8FromFloat<Z>(outF);
             }
         } else {
             for (LongType u = tid; u < vecCols; u += bd) {
@@ -355,7 +355,7 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseVec8SkipKernel(
                     a0.x * invVal, a0.y * invVal, a0.z * invVal, a0.w * invVal,
                     a1.x * invVal, a1.y * invVal, a1.z * invVal, a1.w * invVal
                 };
-                __stcs(zVec + u, rmsPack8FromFloat<Z>(outF));
+                zVec[u] = rmsPack8FromFloat<Z>(outF);
             }
         }
         if (row + gridDim.x < rows) __syncthreads();

@@ -51,6 +51,7 @@
 #include <legacy/NativeOps.h>
 #include <system/common.h>
 #include <ops/declarable/helpers/fusedElementwiseChain.h>
+#include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <helpers/DenseOutputShape.h>
 #include <helpers/ShapeBuilders.h>
@@ -821,6 +822,92 @@ static bool tryExecuteOutputAxis1SlicedMatmul_(const NativeSlot* slots, int numS
            stepIdx, outSi, (long long)sliceRow, (long long)M, (long long)K, (long long)N);
   outStatus = execFn(ctx);
   return true;
+}
+
+static bool slotRunsInCompiledProgram(const std::vector<GraphSegment>& segments, int slotIdx);
+
+static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
+                                          const std::vector<GraphSegment>& segments,
+                                          const int* requestedOutputSlotIndices, int numRequestedOutputs,
+                                          int stepIdx, const NativeSlot& slot, Context& ctx) {
+#if NOT_EXCLUDED(OP_ggml_qmatmul)
+  if (tl_graphExecutionActive) return false;
+  if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isDebugAndVerbose()) {
+    return false;
+  }
+  if (slots == nullptr || stepIdx < 0 || stepIdx + 1 >= numSlots) return false;
+  if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr || slot.flags.ltEpilogueType > 0) {
+    return false;
+  }
+  ops::helpers::GgmlPendingActMulKind kind = ops::helpers::GgmlPendingActMulKind::NONE;
+  if (slot.ident.opName == "silu_and_mul" || slot.ident.opName == "swish_mul") {
+    kind = ops::helpers::GgmlPendingActMulKind::SILU_AND_MUL;
+  } else if (slot.ident.opName == "gelu_and_mul") {
+    const auto* iArgs = ctx.getIArguments();
+    if (iArgs != nullptr && !iArgs->empty() && (*iArgs)[0] != 0) {
+      kind = ops::helpers::GgmlPendingActMulKind::GELU_TANH_AND_MUL;
+    }
+  }
+  if (kind == ops::helpers::GgmlPendingActMulKind::NONE) return false;
+
+  const int outSi = slot.wiring.outputSlotIndices[0];
+  if (outSi < 0) return false;
+  const NativeSlot& nextSlot = slots[stepIdx + 1];
+  if (nextSlot.ident.opName != "ggml_qmatmul" || nextSlot.wiring.numInputs < 2 ||
+      nextSlot.wiring.inputSourceIndices == nullptr || nextSlot.wiring.inputSourceIndices[0] != outSi) {
+    return false;
+  }
+  if (slotRunsInCompiledProgram(segments, stepIdx + 1)) return false;
+
+  if (requestedOutputSlotIndices != nullptr) {
+    for (int r = 0; r < numRequestedOutputs; ++r) {
+      if (requestedOutputSlotIndices[r] == outSi) return false;
+    }
+  }
+  for (int s = 0; s < numSlots; ++s) {
+    const int nIn = slots[s].wiring.numInputs;
+    const int* inSrc = slots[s].wiring.inputSourceIndices;
+    if (inSrc == nullptr) continue;
+    for (int i = 0; i < nIn; ++i) {
+      if (inSrc[i] == outSi && !(s == stepIdx + 1 && i == 0)) return false;
+    }
+  }
+  if (!ctx.isFastPath() || ctx.fastpath_in().size() != 2 || ctx.fastpath_out().size() != 1) {
+    return false;
+  }
+  NDArray* gate = ctx.fastpath_in()[0];
+  NDArray* up = ctx.fastpath_in()[1];
+  NDArray* out = ctx.fastpath_out()[0];
+  if (!ops::helpers::ggmlCanOfferActMulMxfp8Prologue(ctx.launchContext(), gate, up, out, kind)) {
+    return false;
+  }
+  ops::helpers::ggmlSetPendingActMulPrologue(ctx.launchContext(), gate, up, out, kind);
+  return true;
+#else
+  (void)slots; (void)numSlots; (void)segments; (void)requestedOutputSlotIndices; (void)numRequestedOutputs;
+  (void)stepIdx; (void)slot; (void)ctx;
+  return false;
+#endif
+}
+
+static inline void flushPendingGgmlActMulIfNeeded_(const NativeSlot& slot) {
+#if NOT_EXCLUDED(OP_ggml_qmatmul)
+  if (slot.ident.opName != "ggml_qmatmul") {
+    ops::helpers::ggmlFlushPendingActMulPrologue();
+  }
+#else
+  (void)slot;
+#endif
+}
+
+static inline void flushPendingGgmlActMulAfterConsumer_(const NativeSlot& slot) {
+#if NOT_EXCLUDED(OP_ggml_qmatmul)
+  if (slot.ident.opName == "ggml_qmatmul") {
+    ops::helpers::ggmlFlushPendingActMulPrologue();
+  }
+#else
+  (void)slot;
+#endif
 }
 
 // ── Deferred activation completion (EpiloguePlanRecord::activationPending) ──
@@ -5186,10 +5273,16 @@ Status NativeDynamicShapePlan::executeSlot(
           epilogueOffer.open(producer, offered, ffBias, ffEpilogueOutput, this, executeCount_, ffResidual);
         }
         prezeroThisSlot();
-        if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ffCtx, ffStatus,
+        flushPendingGgmlActMulIfNeeded_(slot);
+        if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
+                                          requestedOutputSlotIndices_, numRequestedOutputs_,
+                                          stepIdx, slot, ffCtx)) {
+          ffStatus = Status::OK;
+        } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ffCtx, ffStatus,
                                                 [&](Context& c) { return platformExecuteSlot(slot, c); })) {
           ffStatus = platformExecuteSlot(slot, ffCtx);
         }
+        flushPendingGgmlActMulAfterConsumer_(slot);
       }
 
       // Post-execute corruption scan: check this slot's outputs AFTER op runs.
@@ -6674,10 +6767,16 @@ Status NativeDynamicShapePlan::executeSlot(
       }
       prezeroThisSlot();
       try {
-        if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
+        flushPendingGgmlActMulIfNeeded_(slot);
+        if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
+                                          requestedOutputSlotIndices_, numRequestedOutputs_,
+                                          stepIdx, slot, ctx)) {
+          status = Status::OK;
+        } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
                                                 [&](Context& c) { return platformExecuteSlot(slot, c); })) {
           status = platformExecuteSlot(slot, ctx);
         }
+        flushPendingGgmlActMulAfterConsumer_(slot);
       } catch (const std::exception& e) {
         // POLICY (device-shift react, frozen-context path): input sync failed
         // because the consumer's device is full and the input lives elsewhere.
@@ -9536,10 +9635,16 @@ Status NativeDynamicShapePlan::executeSlot(
   }
 
   try {
-    if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
+    flushPendingGgmlActMulIfNeeded_(slot);
+    if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
+                                      requestedOutputSlotIndices_, numRequestedOutputs_,
+                                      stepIdx, slot, ctx)) {
+      status = Status::OK;
+    } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, stepIdx, slot, ctx, status,
                                             [&](Context& c) { return platformExecuteSlot(slot, c); })) {
       status = platformExecuteSlot(slot, ctx);
     }
+    flushPendingGgmlActMulAfterConsumer_(slot);
     // Debug diagnostics inspect immediate launch errors without changing GPU
     // scheduling. Deferred faults belong to the existing completion/readback
     // boundary, not a diagnostic-only wait after every slot on both streams.
@@ -10161,10 +10266,16 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
   // selection is a hash-set lookup for a native-only op
   // (KernelDispatchHelper::dispatchWithAutoTune).
   Status result = Status::OK;
-  if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, slotIdx, slot, ctx, result,
+  flushPendingGgmlActMulIfNeeded_(slot);
+  if (tryDeferActMulForGgmlQMatMul_(slots_, numSlots_, segments_,
+                                    requestedOutputSlotIndices_, numRequestedOutputs_,
+                                    slotIdx, slot, ctx)) {
+    result = Status::OK;
+  } else if (!tryExecuteOutputAxis1SlicedMatmul_(slots_, numSlots_, slotIdx, slot, ctx, result,
                                           [&](Context& c) { return platformExecuteSlot(slot, c); })) {
     result = platformExecuteSlot(slot, ctx);
   }
+  flushPendingGgmlActMulAfterConsumer_(slot);
 
   if (result != Status::OK) {
     if (DSP_DIAG_ENABLED(EXECUTE)) {
