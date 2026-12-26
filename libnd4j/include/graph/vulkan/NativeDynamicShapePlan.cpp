@@ -370,7 +370,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // into the stable, capture-owned staging buffers before any replay submission.
   // Vulkan command buffers bake descriptor addresses just as CUDA graphs bake
   // kernel arguments, so replaying without this refresh reuses capture-time data.
-  const bool diagBreakdown = dspDiagEnabled(DSP_DIAG_TIMING) && executeCount_ >= 2 && executeCount_ <= 6;
+  const bool diagBreakdown =
+      dspDiagEnabled(DSP_DIAG_TIMING) &&
+      ((executeCount_ >= 2 && executeCount_ <= 6) || executeCount_ == 25 || executeCount_ == 118);
   using HiClock = std::chrono::steady_clock;
   const auto t0 = diagBreakdown ? HiClock::now() : HiClock::time_point{};
   auto usBetween = [](HiClock::time_point a, HiClock::time_point b) -> double {
@@ -608,48 +610,112 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     return status;
   };
 
+  constexpr size_t kInlineDirectSegs = 16;
   bool directSurfaceMatches = false;
-  std::vector<uint8_t> directSegmentEligible;
-  std::vector<uint64_t> directSegmentRuntimeGen;
+  uint8_t inlineDirectEligible[kInlineDirectSegs] = {};
+  uint64_t inlineDirectRuntimeGen[kInlineDirectSegs] = {};
+  std::vector<uint8_t> heapDirectEligible;
+  std::vector<uint64_t> heapDirectRuntimeGen;
+  size_t directSegCount = 0;
+  const uint8_t* directEligiblePtr = nullptr;
+  const uint64_t* directRuntimeGenPtr = nullptr;
+
+  bool hasSegmentNeeded = false;
+  uint8_t inlineSegmentNeeded[kInlineDirectSegs] = {};
+  std::vector<uint8_t> heapSegmentNeeded;
+  size_t segmentNeededCount = 0;
+  const uint8_t* segmentNeededPtr = nullptr;
+
   const uint64_t currentDispatchFingerprint =
       (!spansDevices && planLifecycle_.isReplaying())
           ? sd::config::DispatchEpoch::getInstance().fingerprint()
           : 0;
-  if (!spansDevices && planLifecycle_.isReplaying() && externalInputs != nullptr) {
+
+  bool anyUndelivered = false;
+  if (deliverOutputs != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
+      !segments_.empty() && requestedOutputSlotIndices_ != nullptr &&
+      deliverOutputs->size() == static_cast<size_t>(numRequestedOutputs)) {
+    for (int i = 0; i < numRequestedOutputs; ++i) {
+      if (!(*deliverOutputs)[static_cast<size_t>(i)]) {
+        anyUndelivered = true;
+        break;
+      }
+    }
+  }
+
+  const bool checkDirectCache = !spansDevices && planLifecycle_.isReplaying() && externalInputs != nullptr;
+  if (checkDirectCache || anyUndelivered) {
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-    auto it = frozenDirectReplayMap().find(this);
-    if (it != frozenDirectReplayMap().end()) {
-      const FrozenDirectReplayCache& dc = it->second;
-      if (dc.valid && dc.numSlots == numSlots_ && dc.numExt == numExternalInputs &&
-          dc.totalOutputSlots == totalOutputSlots_ && dc.outputSlotsPtr == outputSlots_ &&
-          dc.numSegments == segments_.size()) {
-        bool ok = true;
-        for (int i = 0; i < numExternalInputs; ++i) {
-          NDArray* arr = externalInputs[i];
-          DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
-          const LongType off = arr != nullptr ? arr->offset() : 0;
-          const LongType* si = arr != nullptr ? arr->shapeInfo() : nullptr;
-          if (db != dc.effectiveDbs[static_cast<size_t>(i)] ||
-              off != dc.effectiveOffsets[static_cast<size_t>(i)] ||
-              si != dc.effectiveShapeInfos[static_cast<size_t>(i)]) {
-            ok = false;
-            break;
-          }
-        }
-        if (ok && outputSlots_ != nullptr) {
-          for (size_t vi = 0; vi < dc.extFedViewOutputSlots.size(); ++vi) {
-            const int outSi = dc.extFedViewOutputSlots[vi];
-            if (outSi < 0 || outSi >= totalOutputSlots_ ||
-                outputSlots_[outSi] != dc.extFedViewOutputPtrs[vi]) {
+    if (checkDirectCache) {
+      auto it = frozenDirectReplayMap().find(this);
+      if (it != frozenDirectReplayMap().end()) {
+        const FrozenDirectReplayCache& dc = it->second;
+        if (dc.valid && dc.numSlots == numSlots_ && dc.numExt == numExternalInputs &&
+            dc.totalOutputSlots == totalOutputSlots_ && dc.outputSlotsPtr == outputSlots_ &&
+            dc.numSegments == segments_.size()) {
+          bool ok = true;
+          for (int i = 0; i < numExternalInputs; ++i) {
+            NDArray* arr = externalInputs[i];
+            DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+            const LongType off = arr != nullptr ? arr->offset() : 0;
+            const LongType* si = arr != nullptr ? arr->shapeInfo() : nullptr;
+            if (db != dc.effectiveDbs[static_cast<size_t>(i)] ||
+                off != dc.effectiveOffsets[static_cast<size_t>(i)] ||
+                si != dc.effectiveShapeInfos[static_cast<size_t>(i)]) {
               ok = false;
               break;
             }
           }
+          if (ok && outputSlots_ != nullptr) {
+            for (size_t vi = 0; vi < dc.extFedViewOutputSlots.size(); ++vi) {
+              const int outSi = dc.extFedViewOutputSlots[vi];
+              if (outSi < 0 || outSi >= totalOutputSlots_ ||
+                  outputSlots_[outSi] != dc.extFedViewOutputPtrs[vi]) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (ok) {
+            directSurfaceMatches = true;
+            directSegCount = dc.segmentDirectEligible.size();
+            if (directSegCount <= kInlineDirectSegs) {
+              if (directSegCount > 0) {
+                std::memcpy(inlineDirectEligible, dc.segmentDirectEligible.data(), directSegCount);
+                std::memcpy(inlineDirectRuntimeGen, dc.segmentRuntimeValueGen.data(),
+                            directSegCount * sizeof(uint64_t));
+              }
+              directEligiblePtr = inlineDirectEligible;
+              directRuntimeGenPtr = inlineDirectRuntimeGen;
+            } else {
+              heapDirectEligible = dc.segmentDirectEligible;
+              heapDirectRuntimeGen = dc.segmentRuntimeValueGen;
+              directEligiblePtr = heapDirectEligible.data();
+              directRuntimeGenPtr = heapDirectRuntimeGen.data();
+            }
+          }
         }
-        if (ok) {
-          directSurfaceMatches = true;
-          directSegmentEligible = dc.segmentDirectEligible;
-          directSegmentRuntimeGen = dc.segmentRuntimeValueGen;
+      }
+    }
+    if (anyUndelivered) {
+      auto it = frozenSegmentNeededMap().find(this);
+      if (it != frozenSegmentNeededMap().end()) {
+        const FrozenSegmentNeededCache& sc = it->second;
+        if (sc.slotsPtr == slots_ && sc.numSlots == numSlots_ &&
+            sc.totalOutputSlots == totalOutputSlots_ &&
+            sc.numSegments == segments_.size() &&
+            sc.deliverMask == *deliverOutputs) {
+          hasSegmentNeeded = true;
+          segmentNeededCount = sc.segmentNeeded.size();
+          if (segmentNeededCount <= kInlineDirectSegs) {
+            if (segmentNeededCount > 0) {
+              std::memcpy(inlineSegmentNeeded, sc.segmentNeeded.data(), segmentNeededCount);
+            }
+            segmentNeededPtr = inlineSegmentNeeded;
+          } else {
+            heapSegmentNeeded = sc.segmentNeeded;
+            segmentNeededPtr = heapSegmentNeeded.data();
+          }
         }
       }
     }
@@ -658,34 +724,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // When the caller explicitly masks out outputs (for example, prefill steps that
   // do not consume lm_logits_last), skip pure tail segments that feed no delivered
   // output and perform no in-place/stateful mutation (mirrors CPU frozen fast path).
-  std::vector<uint8_t> segmentNeeded;
-  if (deliverOutputs != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
-      !segments_.empty() && requestedOutputSlotIndices_ != nullptr &&
-      deliverOutputs->size() == static_cast<size_t>(numRequestedOutputs)) {
-    bool anyUndelivered = false;
-    for (int i = 0; i < numRequestedOutputs; ++i) {
-      if (!(*deliverOutputs)[static_cast<size_t>(i)]) {
-        anyUndelivered = true;
-        break;
-      }
-    }
-    if (anyUndelivered) {
-      bool segNeededHit = false;
-      {
-        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-        auto it = frozenSegmentNeededMap().find(this);
-        if (it != frozenSegmentNeededMap().end()) {
-          const FrozenSegmentNeededCache& sc = it->second;
-          if (sc.slotsPtr == slots_ && sc.numSlots == numSlots_ &&
-              sc.totalOutputSlots == totalOutputSlots_ &&
-              sc.numSegments == segments_.size() &&
-              sc.deliverMask == *deliverOutputs) {
-            segmentNeeded = sc.segmentNeeded;
-            segNeededHit = true;
-          }
-        }
-      }
-      if (!segNeededHit) {
+  if (anyUndelivered && !hasSegmentNeeded) {
+      std::vector<uint8_t> segmentNeeded;
       auto slotHasSideEffect = [](const NativeSlot& slot) -> bool {
         if (slot.isInPlaceFused() ||
             slot.cf.controlFlowType != CF_NONE ||
@@ -772,12 +812,22 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
         frozenSegmentNeededMap()[this] = std::move(entry);
       }
+      hasSegmentNeeded = true;
+      segmentNeededCount = segmentNeeded.size();
+      if (segmentNeededCount <= kInlineDirectSegs) {
+        if (segmentNeededCount > 0) {
+          std::memcpy(inlineSegmentNeeded, segmentNeeded.data(), segmentNeededCount);
+        }
+        segmentNeededPtr = inlineSegmentNeeded;
+      } else {
+        heapSegmentNeeded = std::move(segmentNeeded);
+        segmentNeededPtr = heapSegmentNeeded.data();
       }
-    }
   }
 
   auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
   bool anyDirectReplay = false;
+  bool anyLateSealedNotDirect = false;
   bool allSegmentsUsedGraph = true;
   for (size_t segIdx = 0; segIdx < segments_.size(); ++segIdx) {
     auto& segment = segments_[segIdx];
@@ -785,7 +835,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       segment.exec.executionCount++;
       continue;
     }
-    if (!segmentNeeded.empty() && segmentNeeded[segIdx] == 0) {
+    if (hasSegmentNeeded && segIdx < segmentNeededCount && segmentNeededPtr[segIdx] == 0) {
       continue;
     }
     const SegmentRunProbe runProbe(segment, totalGraphReplays_);
@@ -852,7 +902,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     Status status = Status::OK;
     const bool tryDirectReplay =
         !spansDevices && directSurfaceMatches &&
-        segIdx < directSegmentEligible.size() && directSegmentEligible[segIdx] != 0 &&
+        segIdx < directSegCount && directEligiblePtr[segIdx] != 0 &&
         segment.exec.segPhase.isSealed() &&
         segment.resolvedGraphBackend != nullptr &&
         segment.resolvedGraphBackendPolicy.artifactKind ==
@@ -865,7 +915,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         currentDispatchFingerprint != 0 &&
         segment.resolvedDispatchFingerprint == currentDispatchFingerprint &&
         segment.resolvedExecutionMode == graphExecutionMode_ &&
-        segment.exec.runtimeValueGeneration == directSegmentRuntimeGen[segIdx] &&
+        segment.exec.runtimeValueGeneration == directRuntimeGenPtr[segIdx] &&
         segment.resolvedGraphBackend->isAvailable();
     if (tryDirectReplay) {
       const Status guardStatus = checkExternalInputRuntimeGuardsForReplay(
@@ -911,6 +961,16 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                    : platformExecuteSegmentWithBackends(
                          segment, externalInputs, numExternalInputs, stream,
                          usedGraph);
+      // If a tail segment (e.g. lm_head skipped during prefill by deliverOutputs)
+      // was unsealed when frozenDirectReplayMap() was first populated and is now
+      // sealed & ready after running here, trigger a one-time cache refresh so all
+      // subsequent decode steps execute it on the direct replay fast path too.
+      if (!spansDevices && directSurfaceMatches && status == Status::OK && usedGraph &&
+          segment.exec.segPhase.isSealed() && segment.exec.replayHandle != nullptr &&
+          segment.exec.replayHandle->isReady() &&
+          (segIdx >= directSegCount || directEligiblePtr[segIdx] == 0)) {
+        anyLateSealedNotDirect = true;
+      }
     }
     if (!usedGraph || segment.resolvedGraphBackend == nullptr) allSegmentsUsedGraph = false;
     runProbe.count(runAccounting, segment, totalGraphReplays_, status);
@@ -956,7 +1016,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   }
 
   if (!spansDevices && planLifecycle_.isReplaying() && allSegmentsUsedGraph &&
-      !directSurfaceMatches && externalInputs != nullptr && outputSlots_ != nullptr) {
+      (!directSurfaceMatches || anyLateSealedNotDirect) &&
+      externalInputs != nullptr && outputSlots_ != nullptr) {
     FrozenDirectReplayCache dc;
     dc.numSlots = numSlots_;
     dc.numExt = numExternalInputs;

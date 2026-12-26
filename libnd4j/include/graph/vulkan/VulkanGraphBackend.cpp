@@ -377,11 +377,24 @@ std::string resolveRecordingDevices(NativeSlot* slots, int start, int end, int d
                                     std::vector<kernelspec::DeviceProfile>& devices) {
   ensureVulkanKernelLaneMetadata();
   devices.assign(static_cast<size_t>(end - start + 1), kernelspec::DeviceProfile{});
+  bool hasCachedProfile = false;
+  int cachedTargetDeviceId = std::numeric_limits<int>::min();
+  kernelspec::DeviceProfile cachedProfile;
   for (int slotIndex = start; slotIndex <= end; ++slotIndex) {
     const NativeSlot& slot = slots[slotIndex];
     if (!slotRecordsDeviceWork(slot)) continue;
     kernelspec::DeviceProfile& device = devices[static_cast<size_t>(slotIndex - start)];
-    std::string reason = kernelspec::findDeviceProfile(kernelspec::kEngineVulkan, slot.targetDeviceId, device);
+    std::string reason;
+    if (hasCachedProfile && slot.targetDeviceId == cachedTargetDeviceId) {
+      device = cachedProfile;
+    } else {
+      reason = kernelspec::findDeviceProfile(kernelspec::kEngineVulkan, slot.targetDeviceId, device);
+      if (reason.empty()) {
+        hasCachedProfile = true;
+        cachedTargetDeviceId = slot.targetDeviceId;
+        cachedProfile = device;
+      }
+    }
     if (reason.empty() && device.ordinal != deviceId) {
       reason = "the slot is placed on Vulkan device " + std::to_string(device.ordinal) +
                " but its segment records on device " + std::to_string(deviceId);
@@ -397,11 +410,24 @@ std::string admitOnRecordingDevice(const GraphBackendRequest& request, NativeSlo
                                    int deviceId, std::vector<kernelspec::DeviceProfile>& devices) {
   ensureVulkanKernelLaneMetadata();
   devices.assign(static_cast<size_t>(end - start + 1), kernelspec::DeviceProfile{});
+  bool hasCachedProfile = false;
+  int cachedTargetDeviceId = std::numeric_limits<int>::min();
+  kernelspec::DeviceProfile cachedProfile;
   for (int slotIndex = start; slotIndex <= end; ++slotIndex) {
     const NativeSlot& slot = slots[slotIndex];
     if (!slotRecordsDeviceWork(slot)) continue;
     kernelspec::DeviceProfile& device = devices[static_cast<size_t>(slotIndex - start)];
-    std::string reason = kernelspec::findDeviceProfile(kernelspec::kEngineVulkan, slot.targetDeviceId, device);
+    std::string reason;
+    if (hasCachedProfile && slot.targetDeviceId == cachedTargetDeviceId) {
+      device = cachedProfile;
+    } else {
+      reason = kernelspec::findDeviceProfile(kernelspec::kEngineVulkan, slot.targetDeviceId, device);
+      if (reason.empty()) {
+        hasCachedProfile = true;
+        cachedTargetDeviceId = slot.targetDeviceId;
+        cachedProfile = device;
+      }
+    }
     if (reason.empty() && device.ordinal != deviceId) {
       reason = "the slot is placed on Vulkan device " + std::to_string(device.ordinal) +
                " but its segment records on device " + std::to_string(deviceId);
@@ -1158,19 +1184,31 @@ std::string VulkanGraphBackend::segmentRejection(const GraphBackendRequest& requ
   const int memoTotalSlots = request.totalSlots > 0 ? request.totalSlots : (end + 1);
   VulkanScopedAdmissionMemoGuard memoGuard(slots, memoTotalSlots, end > start);
   int recordingOrdinal = -1;
+  bool hasCachedOrdinal = false;
+  int cachedTargetDeviceId = std::numeric_limits<int>::min();
+  int cachedOrdinal = -1;
   for (int slotIndex = start; slotIndex <= end; ++slotIndex) {
     if (!slotRecordsDeviceWork(slots[slotIndex])) continue;
     const std::string reason = slotRejection(request, slots, slotIndex);
     if (!reason.empty()) {
       return "slot " + std::to_string(slotIndex) + " op '" + slots[slotIndex].ident.opName + "': " + reason;
     }
-    kernelspec::DeviceProfile device;
-    const std::string undescribed = slotDeviceProfile(request, slots, slotIndex, device);
-    if (!undescribed.empty()) return undescribed;
+    int slotOrdinal = -1;
+    if (hasCachedOrdinal && slots[slotIndex].targetDeviceId == cachedTargetDeviceId) {
+      slotOrdinal = cachedOrdinal;
+    } else {
+      kernelspec::DeviceProfile device;
+      const std::string undescribed = slotDeviceProfile(request, slots, slotIndex, device);
+      if (!undescribed.empty()) return undescribed;
+      slotOrdinal = device.ordinal;
+      hasCachedOrdinal = true;
+      cachedTargetDeviceId = slots[slotIndex].targetDeviceId;
+      cachedOrdinal = slotOrdinal;
+    }
     if (recordingOrdinal < 0) {
-      recordingOrdinal = device.ordinal;
-    } else if (device.ordinal != recordingOrdinal) {
-      return "slot " + std::to_string(slotIndex) + " is placed on Vulkan device " + std::to_string(device.ordinal) +
+      recordingOrdinal = slotOrdinal;
+    } else if (slotOrdinal != recordingOrdinal) {
+      return "slot " + std::to_string(slotIndex) + " is placed on Vulkan device " + std::to_string(slotOrdinal) +
              " but the range records on device " + std::to_string(recordingOrdinal);
     }
   }
