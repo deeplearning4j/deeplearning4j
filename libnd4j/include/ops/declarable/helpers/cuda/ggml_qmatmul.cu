@@ -3777,11 +3777,11 @@ SD_KERNEL __launch_bounds__(256, 6) static void ggmlQuantizeActToMxfp8Kernel(
     auto loadRaw = [](const ActT* ptr) -> RawVec {
         if constexpr (std::is_same<ActT, float>::value) {
             return ActFloat8{
-                __ldg(reinterpret_cast<const float4*>(ptr)),
-                __ldg(reinterpret_cast<const float4*>(ptr + 4))
+                __ldcs(reinterpret_cast<const float4*>(ptr)),
+                __ldcs(reinterpret_cast<const float4*>(ptr + 4))
             };
         } else {
-            return __ldg(reinterpret_cast<const uint4*>(ptr));
+            return __ldcs(reinterpret_cast<const uint4*>(ptr));
         }
     };
     __shared__ alignas(16) uint32_t sScale[128];  // 1 128x4 tile = 512 B

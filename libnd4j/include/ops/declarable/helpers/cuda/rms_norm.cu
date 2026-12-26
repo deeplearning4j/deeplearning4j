@@ -260,13 +260,13 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                     LongType v = tid;
                     if (xNoAliasZ) {
                         for (; v + bd < vecCols; v += bd2) {
-                            const uint4 r0 = __ldg(xVec + v);
-                            const uint4 r1 = __ldg(xVec + v + bd);
+                            const uint4 r0 = __ldcs(xVec + v);
+                            const uint4 r1 = __ldcs(xVec + v + bd);
                             sVec[v] = r0;
                             sVec[v + bd] = r1;
                         }
                         for (; v < vecCols; v += bd) {
-                            sVec[v] = __ldg(xVec + v);
+                            sVec[v] = __ldcs(xVec + v);
                         }
                     } else {
                         for (; v + bd < vecCols; v += bd2) {
@@ -365,16 +365,16 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                          ((reinterpret_cast<const void*>(x) != reinterpret_cast<const void*>(hidden)) &&
                           (reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(hidden))));
                     for (LongType v = tid; v < vec8Cols; v += bd) {
-                        const uint4 rx = skipNoAliasOut ? __ldg(xVec8 + v) : xVec8[v];
-                        const uint4 rs = skipNoAliasOut ? __ldg(sVec8 + v) : sVec8[v];
-                        float xf[8], sf[8], af[8];
+                        const uint4 rx = skipNoAliasOut ? __ldcs(xVec8 + v) : xVec8[v];
+                        const uint4 rs = skipNoAliasOut ? __ldcs(sVec8 + v) : sVec8[v];
+                        float xf[8], sf[8];
                         rmsUnpack8ToFloat<T>(rx, xf);
                         rmsUnpack8ToFloat<T>(rs, sf);
 #pragma unroll
-                        for (int k = 0; k < 8; ++k) af[k] = xf[k] + sf[k];
-                        sAccVec[(v << 1) + 0] = make_float4(af[0], af[1], af[2], af[3]);
-                        sAccVec[(v << 1) + 1] = make_float4(af[4], af[5], af[6], af[7]);
-                        if (hVec8 != nullptr) __stcs(hVec8 + v, rmsPack8FromFloat<T>(af));
+                        for (int k = 0; k < 8; ++k) xf[k] += sf[k];
+                        sAccVec[(v << 1) + 0] = make_float4(xf[0], xf[1], xf[2], xf[3]);
+                        sAccVec[(v << 1) + 1] = make_float4(xf[4], xf[5], xf[6], xf[7]);
+                        if (hVec8 != nullptr) __stcs(hVec8 + v, rmsPack8FromFloat<T>(xf));
                     }
                     __syncthreads();
                     LongType i = tid;
@@ -563,21 +563,20 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                             rmsUnpack8ToFloat<T>(sVec[v], af);
                             rmsLoadGamma4<G, float>(g + (v << 3) + 0, g0);
                             rmsLoadGamma4<G, float>(g + (v << 3) + 4, g1);
-                            float outF[8];
 #pragma unroll
                             for (int k = 0; k < 4; ++k) {
-                                outF[k]     = af[k]     * invVal * g0[k];
-                                outF[k + 4] = af[k + 4] * invVal * g1[k];
+                                af[k]     = af[k]     * invVal * g0[k];
+                                af[k + 4] = af[k + 4] * invVal * g1[k];
                             }
-                            __stcs(zVec + v, rmsPack8FromFloat<Z>(outF));
+                            __stcs(zVec + v, rmsPack8FromFloat<Z>(af));
                         }
                     } else {
                         for (LongType v = tid; v < vecCols; v += bd) {
-                            float af[8], outF[8];
+                            float af[8];
                             rmsUnpack8ToFloat<T>(sVec[v], af);
 #pragma unroll
-                            for (int k = 0; k < 8; ++k) outF[k] = af[k] * invVal;
-                            __stcs(zVec + v, rmsPack8FromFloat<Z>(outF));
+                            for (int k = 0; k < 8; ++k) af[k] = af[k] * invVal;
+                            __stcs(zVec + v, rmsPack8FromFloat<Z>(af));
                         }
                     }
                 } else {

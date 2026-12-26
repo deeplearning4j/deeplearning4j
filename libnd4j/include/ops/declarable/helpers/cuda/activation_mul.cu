@@ -242,16 +242,22 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
     const LongType rows, const LongType colsVec8,
     const LongType gateRowStride, const LongType upRowStride, const LongType outRowStride) {
     using AccT = typename simdOps::AggregateType<T>::type;
-    if (rows >= 192) {
-        // Zero-division row-persistent path for prefill: keep single-vector live registers
-        // (6+ CTAs/SM occupancy) while eliminating per-vector integer div/mod.
+    if (gridDim.y > 1 || rows >= 192) {
+        // Zero-division 2D-tiled row-persistent path for prefill: gridDim.x blocks cooperate
+        // across wide rows (e.g. Muse colsVec8=2048) while gridDim.y covers rows with zero empty blocks.
         const LongType tid = static_cast<LongType>(threadIdx.x);
         const LongType bd = static_cast<LongType>(blockDim.x);
-        for (LongType r = static_cast<LongType>(blockIdx.x); r < rows; r += static_cast<LongType>(gridDim.x)) {
+        const LongType colStart = static_cast<LongType>(blockIdx.x) * bd + tid;
+        const LongType colStep = static_cast<LongType>(gridDim.x) * bd;
+        const LongType rowStart = (gridDim.y > 1) ? static_cast<LongType>(blockIdx.y) : static_cast<LongType>(blockIdx.x);
+        const LongType rowStep = (gridDim.y > 1) ? static_cast<LongType>(gridDim.y) : static_cast<LongType>(gridDim.x);
+        const LongType cStart = (gridDim.y > 1) ? colStart : tid;
+        const LongType cStep = (gridDim.y > 1) ? colStep : bd;
+        for (LongType r = rowStart; r < rows; r += rowStep) {
             const T* gRow = gate + r * gateRowStride;
             const T* uRow = up + r * upRowStride;
             T* oRow = output + r * outRowStride;
-            for (LongType c = tid; c < colsVec8; c += bd) {
+            for (LongType c = cStart; c < colsVec8; c += cStep) {
                 const LongType b0 = c << 3;
                 T g8[8], u8[8];
                 actMulLoad8<T>(gRow + b0, g8);
@@ -471,8 +477,18 @@ static void siluAndMulLauncher(NDArray* gate, NDArray* up, NDArray* output, Laun
                             if (!DebugHelper::streamIsBeingCaptured(stream))
                                 DebugHelper::checkGlobalErrorCode("siluAndMulContigVec8Kernel failed");
                         } else {
-                            siluAndMulRowStridedVec8Kernel<X><<<grid, dims.y, 0, *stream>>>(
-                                gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                            if (rows >= 64 && colsVec8 >= dims.y) {
+                                const unsigned int blocksPerRow = static_cast<unsigned int>(
+                                    std::min<LongType>(8, (colsVec8 + dims.y - 1) / dims.y));
+                                const unsigned int rowGrid = static_cast<unsigned int>(
+                                    std::min<LongType>(rows, 4096));
+                                const dim3 grid2d(blocksPerRow, rowGrid, 1u);
+                                siluAndMulRowStridedVec8Kernel<X><<<grid2d, dims.y, 0, *stream>>>(
+                                    gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                            } else {
+                                siluAndMulRowStridedVec8Kernel<X><<<grid, dims.y, 0, *stream>>>(
+                                    gPtr, uPtr, zPtr, rows, colsVec8, gRowStride, uRowStride, zRowStride);
+                            }
                             if (!DebugHelper::streamIsBeingCaptured(stream))
                                 DebugHelper::checkGlobalErrorCode("siluAndMulRowStridedVec8Kernel failed");
                         }
