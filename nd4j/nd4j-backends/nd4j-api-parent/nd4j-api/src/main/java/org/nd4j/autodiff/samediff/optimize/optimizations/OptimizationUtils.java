@@ -252,12 +252,12 @@ public class OptimizationUtils {
             }
             if (!oldArr.wasClosed()) {
                 try {
+                    // Never clear constant flag on shapeInfoDataBuffer: libnd4j's global
+                    // ConstantShapeHelper shares shapeInfo buffers across every INDArray in the JVM.
+                    // Clearing only the payload data buffer's constant flag lets oldArr.close()
+                    // free 100% of weight memory and mark oldArr.wasClosed() == true safely.
                     if (data != null) {
                         data.setConstant(false);
-                    }
-                    DataBuffer shapeInfo = oldArr.shapeInfoDataBuffer();
-                    if (shapeInfo != null) {
-                        shapeInfo.setConstant(false);
                     }
                     oldArr.setCloseable(true);
                     if (oldArr.closeable()) {

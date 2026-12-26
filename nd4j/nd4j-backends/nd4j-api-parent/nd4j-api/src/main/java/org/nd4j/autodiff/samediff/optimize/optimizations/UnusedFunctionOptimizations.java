@@ -50,26 +50,45 @@ public class UnusedFunctionOptimizations extends BaseOptimizerSet {
                     if(inputFor == null || inputFor.isEmpty()){
                         //This constant isn't used...
 
-                        //TODO let's put these on disk instead of keeping them in memory...
-                        final INDArray arr = v.getVariable().getArr();
-                        helper.arrayRecoveryFunction(v.getName(), new Supplier<INDArray>() {
-                            @Override
-                            public INDArray get() {
-                                return arr;
-                            }
-                        });
-
                         // Skip constants that are registered graph outputs — removing
                         // them corrupts the graph output list.
                         List<String> graphOutputs = sd.outputs();
                         if (graphOutputs != null && graphOutputs.contains(v.getName())) {
                             continue;
                         }
-                        sd.getVariables().remove(v.getName());
-                        // Update the helper cache so subsequent optimizers don't see
-                        // the now-removed variable via helper.getVariable().
-                        helper.updateVariable(v.getName(), null);
-                        log.info("Removed unused constant: {}", v.getName());
+                        if (helper != null && helper.isInPlace()) {
+                            List<INDArray> removed = constantArrays != null
+                                    ? constantArrays.removeAllCopies(v.getName())
+                                    : null;
+                            sd.getVariables().remove(v.getName());
+                            helper.updateVariable(v.getName(), null);
+                            if (removed != null && !removed.isEmpty()) {
+                                // Only force-release large non-scalar weight buffers (>= 4096 elements);
+                                // small scalars/shape tensors may be backed by ND4J's global ConstantHandler cache.
+                                List<INDArray> largeOnly = new ArrayList<>();
+                                for (INDArray rem : removed) {
+                                    if (rem != null && !rem.isScalar() && rem.length() >= 4096L) {
+                                        largeOnly.add(rem);
+                                    }
+                                }
+                                if (!largeOnly.isEmpty()) {
+                                    OptimizationUtils.releaseIfUnreferenced(sd, largeOnly);
+                                }
+                            }
+                        } else {
+                            final INDArray arr = v.getVariable().getArr();
+                            helper.arrayRecoveryFunction(v.getName(), new Supplier<INDArray>() {
+                                @Override
+                                public INDArray get() {
+                                    return arr;
+                                }
+                            });
+                            sd.getVariables().remove(v.getName());
+                            // Update the helper cache so subsequent optimizers don't see
+                            // the now-removed variable via helper.getVariable().
+                            helper.updateVariable(v.getName(), null);
+                        }
+                        log.debug("Removed unused constant: {}", v.getName());
                         anyRemoved = true;
                     }
                 }

@@ -308,7 +308,7 @@ public class GraphOptimizer {
         ArrayHolder cArr = sd.getConstantArrays();
         ArrayHolder vArr = sd.getVariablesArrays();
 
-        OptimizationHelper h = new OptimizationHelper(sd, new OptimizationConfig());
+        OptimizationHelper h = new OptimizationHelper(sd, new OptimizationConfig(), inPlace);
         // Initialize fast HashMap caches for O(1) lookups instead of PatriciaTrie O(k)
         h.initializeCaches(sd);
 
@@ -410,6 +410,17 @@ public class GraphOptimizer {
             int appliedThisIteration = 0;
 
             for (Optimizer o : allOptimizers) {
+                if (o instanceof UnusedFunctionOptimizations.RemoveUnusedConstants) {
+                    // Graph-wide sweep: calling once per op is O(ops * vars) (~674M iterations on Kokoro).
+                    boolean applied = o.checkAndApply(sd, h, null, cArr, vArr);
+                    if (applied) {
+                        appliedThisIteration++;
+                        if (LOG_APPLIED_OPTS) {
+                            log.info("Applied {} (graph-wide)", o.getClass().getSimpleName());
+                        }
+                    }
+                    continue;
+                }
                 Set<Class<? extends DifferentialFunction>> filter = optimizerFilters.get(o);
 
                 // Get current ops snapshot once per optimizer

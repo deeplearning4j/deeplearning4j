@@ -220,8 +220,9 @@ public class ConstantFunctionOptimizations extends BaseOptimizerSet {
                 helper.getVariable(n).setOutputOfOp(null);
             }
 
-            //Remove the op with fast lookup
-            OptimizationUtils.removeOp(sd, helper, df.getOwnName());
+            //Remove the op with fast lookup using SameDiffOp's authoritative graph key
+            //(df.getOwnName() can diverge from op.getName() on freshly imported graphs without dup()).
+            OptimizationUtils.removeOp(sd, helper, op.getName());
 
             return true;
         }

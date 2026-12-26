@@ -42,6 +42,8 @@ public class OptimizationHelper {
     private final SameDiff originalGraph;
     @Getter
     private final Properties properties;
+    @Getter
+    private final boolean inPlace;
     private boolean setConstantHolder = false;
     private boolean setVariableHolder = false;
 
@@ -52,8 +54,13 @@ public class OptimizationHelper {
     private SameDiff liveSd;
 
     public OptimizationHelper(SameDiff originalGraph, Properties properties){
+        this(originalGraph, properties, false);
+    }
+
+    public OptimizationHelper(SameDiff originalGraph, Properties properties, boolean inPlace){
         this.originalGraph = originalGraph;
         this.properties = properties;
+        this.inPlace = inPlace;
     }
 
     /**
