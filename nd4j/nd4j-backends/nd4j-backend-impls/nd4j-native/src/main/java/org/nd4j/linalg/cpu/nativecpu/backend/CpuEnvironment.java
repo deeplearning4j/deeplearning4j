@@ -56,7 +56,24 @@ public class CpuEnvironment implements Environment {
     protected CpuEnvironment(Nd4jCpu.Environment environment) {
         this.e = environment;
         this.logNDArrayEvents = environment.isLogNDArrayEvents();
+        applyThreadSystemProperties();
         applyHelperSelectionSystemProperties();
+    }
+
+    private void applyThreadSystemProperties() {
+        String maxMaster = System.getProperty(ND4JSystemProperties.ENV_MAX_MASTER_THREADS);
+        if (maxMaster == null || maxMaster.trim().isEmpty()) {
+            maxMaster = System.getProperty(ND4JSystemProperties.ENV_OMP_NUM_THREADS);
+        }
+        if (maxMaster != null && !maxMaster.trim().isEmpty()) {
+            int threads = Integer.parseInt(maxMaster.trim());
+            if (threads >= 1) {
+                if (threads > maxThreads()) {
+                    setMaxThreads(threads);
+                }
+                setMaxMasterThreads(threads);
+            }
+        }
     }
 
     /**

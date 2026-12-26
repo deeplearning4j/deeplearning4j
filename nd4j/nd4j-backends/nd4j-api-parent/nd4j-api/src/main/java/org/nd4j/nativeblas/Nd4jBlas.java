@@ -36,9 +36,15 @@ public abstract class Nd4jBlas implements Blas {
         int numThreads;
         String skipper = System.getenv(ND4JEnvironmentVars.ND4J_SKIP_BLAS_THREADS);
         if (skipper == null || skipper.isEmpty()) {
-            String numThreadsString = System.getenv(ND4JEnvironmentVars.OMP_NUM_THREADS);
-            if (numThreadsString != null && !numThreadsString.isEmpty()) {
-                numThreads = Integer.parseInt(numThreadsString);
+            String numThreadsString = System.getProperty(ND4JSystemProperties.ENV_MAX_MASTER_THREADS);
+            if (numThreadsString == null || numThreadsString.trim().isEmpty()) {
+                numThreadsString = System.getProperty(ND4JSystemProperties.ENV_OMP_NUM_THREADS);
+            }
+            if (numThreadsString == null || numThreadsString.trim().isEmpty()) {
+                numThreadsString = System.getenv(ND4JEnvironmentVars.OMP_NUM_THREADS);
+            }
+            if (numThreadsString != null && !numThreadsString.trim().isEmpty()) {
+                numThreads = Math.max(1, Integer.parseInt(numThreadsString.trim()));
                 setMaxThreads(numThreads);
             } else {
                 int cores = Loader.totalCores();

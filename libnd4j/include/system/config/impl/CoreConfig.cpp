@@ -170,6 +170,15 @@ void CoreConfig::setMaxMasterThreads(int max) {
   if (max > maxThreads()) max = maxThreads();
   if (max < 1) return;
   _maxMasterThreads.store(max);
+#ifdef _OPENMP
+  omp_set_num_threads(max);
+#endif
+#if !defined(SD_VULKAN)
+  if (_openBlasThreads.load() == 0 && std::getenv("SD_OPENBLAS_THREADS") == nullptr &&
+      std::getenv("OPENBLAS_NUM_THREADS") == nullptr && std::getenv("MKL_NUM_THREADS") == nullptr) {
+    BlasHelper::getInstance().setOpenblasThreads(max);
+  }
+#endif
 }
 
 void CoreConfig::setDefaultFloatDataType(sd::DataType dtype) {

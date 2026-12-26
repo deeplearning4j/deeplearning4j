@@ -1023,11 +1023,19 @@ function(setup_onednn)
         return()
     endif()
 
-    # OneDNN only supports x86/x64 platforms in our build configuration.
-    # ARM64 builds with OneDNN fail because OneDNN's CMake adds x86-specific
-    # compiler flags (e.g. -msse4.1) that are invalid on AArch64.
-    if(NOT CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i686|i386")
-        message(STATUS "OneDNN helper requested but platform ${CMAKE_SYSTEM_PROCESSOR} is not x86 — skipping")
+    # OneDNN supports x86/x64 and Linux AArch64 (non-Android) builds.
+    # For AArch64 we explicitly pass CMAKE_SYSTEM_PROCESSOR and DNNL_TARGET_ARCH=AARCH64
+    # to ExternalProject_Add so oneDNN selects DNNL_AARCH64=1 with portable ARMv8-A
+    # (-O3 -mcpu=generic) instead of x86 -msse4.1 flags.
+    set(_onednn_platform_ok FALSE)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i686|i386")
+        set(_onednn_platform_ok TRUE)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT SD_ANDROID_BUILD
+           AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        set(_onednn_platform_ok TRUE)
+    endif()
+    if(NOT _onednn_platform_ok)
+        message(STATUS "OneDNN helper requested but platform ${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR} is unsupported — skipping")
         set(HAVE_ONEDNN OFF CACHE BOOL "OneDNN availability" FORCE)
         set(ONEDNN "" PARENT_SCOPE)
         return()
@@ -1166,6 +1174,11 @@ function(setup_onednn)
     endif()
     if(CMAKE_SYSTEM_NAME)
         list(APPEND ONEDNN_CMAKE_ARGS -DCMAKE_SYSTEM_NAME=${CMAKE_SYSTEM_NAME})
+    endif()
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        list(APPEND ONEDNN_CMAKE_ARGS
+            -DCMAKE_SYSTEM_PROCESSOR=${CMAKE_SYSTEM_PROCESSOR}
+            -DDNNL_TARGET_ARCH=AARCH64)
     endif()
     if(CMAKE_SYSTEM_VERSION AND NOT CMAKE_SYSTEM_NAME STREQUAL "Android")
         list(APPEND ONEDNN_CMAKE_ARGS -DCMAKE_SYSTEM_VERSION=${CMAKE_SYSTEM_VERSION})

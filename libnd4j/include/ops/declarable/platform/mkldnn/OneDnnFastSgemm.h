@@ -404,7 +404,7 @@ static bool sgemmSingleThreadF32(char transA, char transB, sd::LongType M, sd::L
 }  // namespace arm64_sgemm
 #endif  // defined(__aarch64__)
 
-#if HAVE_ONEDNN
+#if HAVE_ONEDNN || defined(__aarch64__)
 static SD_INLINE bool fastSingleThreadSgemmF32(char transA, char transB, sd::LongType M, sd::LongType N,
                                                sd::LongType K, float alpha, const float* A, sd::LongType lda,
                                                const float* B, sd::LongType ldb, float beta, float* C,

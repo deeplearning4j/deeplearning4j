@@ -76,10 +76,12 @@
 #include <dnnl.hpp>
 #if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
 #include <dnnl_threadpool.hpp>
-#include <ops/declarable/platform/mkldnn/OneDnnFastSgemm.h>
 #endif
 #include <graph/kernelspec/OneDnnNumerics.h>
 #include <ops/declarable/platform/mkldnn/mkldnnUtils.h>
+#endif
+#if defined(__aarch64__) || (HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL))
+#include <ops/declarable/platform/mkldnn/OneDnnFastSgemm.h>
 #endif
 
 #if defined(HAVE_MKL)
@@ -2605,8 +2607,8 @@ void MmulHelper::matmul(NDArray* x, NDArray* y, NDArray* z, const bool transX, c
 
   if (z->isEmpty()) return;
 
-#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
-  // Universal zero-futex spin-pool oneDNN SGEMM fast path for CPU FP32 rank >= 2 matmuls
+#if defined(__aarch64__) || (HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL))
+  // Universal zero-futex spin-pool oneDNN/NEON SGEMM fast path for CPU FP32 rank >= 2 matmuls
   // (2D, 3D, 4D+, broadcast batch dims, row-major OR col-major A/B, transX/transY, dense row-major C).
   // Eliminates batchedGemm's naive scalar/INDEX2COORDS fallback on 3D col-major B (e.g. Piper
   // permute(0,2,1)) and 4D broadcast attention/rel-pos matmuls (e.g. [1,2,256,511] x [1,1,511,96]),
@@ -3719,7 +3721,7 @@ static void mmulN1SmallKDotBiasNeonF32_(
 //   heap allocations and separate bias/activation passes (72x ALBERT + 73x AdaIN projections in Kokoro).
 SD_LIB_HIDDEN bool tryRunCpuSpinMatmulBiasActF32(
     NDArray* x, NDArray* w, NDArray* bias, NDArray* z, bool transB, int postAct) {
-#if HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL)
+#if defined(__aarch64__) || (HAVE_ONEDNN && (DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL))
   if (sd::graph::dspHasDeviceMemory() || !sd::env_helpersAllowed() || BlasHelper::getInstance().delegationOff()) {
     return false;
   }

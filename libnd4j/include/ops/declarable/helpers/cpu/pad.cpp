@@ -27,6 +27,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 #include <type_traits>
 #if NOT_EXCLUDED(OP_pad)
 namespace sd {
@@ -54,7 +55,14 @@ void padRunSpinOrParallel_(sd::LongType workItems, size_t totalBytes, Fn&& fn) {
     return;
   }
   const int envMax = std::max(1, sd::Environment::getInstance().maxMasterThreads());
+#if defined(__aarch64__)
+  // Small <=4-core ARM64 clusters (e.g. Raspberry Pi 4B Cortex-A72) saturate DRAM write bandwidth
+  // on pure copy/pad workloads at 2 threads; 4 threads thrash the shared 1 MB L2 (1.77x slower).
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  const int physMax = std::min(kSmallArmCluster ? 2 : 16, envMax);
+#else
   const int physMax = std::min(16, envMax);
+#endif
   using FnT = typename std::remove_reference<Fn>::type;
   struct SpinCtx {
     FnT* fn;

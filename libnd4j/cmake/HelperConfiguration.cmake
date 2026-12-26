@@ -20,12 +20,16 @@ function(sd_detect_available_helpers)
     message(STATUS "")
     message(STATUS "=== Detecting Available Helpers ===")
 
-    # OneDNN - Available on x86/x64 platforms
+    # OneDNN - Available on x86/x64 and Linux AArch64 (non-Android) platforms
     if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|i686|i386")
         message(STATUS "   OneDNN: Platform compatible (x86)")
         set(HELPER_ONEDNN_COMPATIBLE TRUE PARENT_SCOPE)
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND NOT SD_ANDROID_BUILD
+           AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
+        message(STATUS "   OneDNN: Platform compatible (Linux AArch64)")
+        set(HELPER_ONEDNN_COMPATIBLE TRUE PARENT_SCOPE)
     else()
-        message(STATUS "   OneDNN: Platform incompatible (requires x86)")
+        message(STATUS "   OneDNN: Platform incompatible (requires x86 or Linux AArch64)")
         set(HELPER_ONEDNN_COMPATIBLE FALSE PARENT_SCOPE)
     endif()
 

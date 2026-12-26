@@ -19,6 +19,7 @@
 #if NOT_EXCLUDED(OP_layer_norm) || NOT_EXCLUDED(OP_fused_layer_norm)
 #include <algorithm>
 #include <cstdint>
+#include <thread>
 #include <vector>
 #include <array/DataTypeUtils.h>
 #include <array/NDArray.h>
@@ -1068,11 +1069,22 @@ static void layerNorm_(NDArray* input, const double* g, const double* b, const f
   };
 
   const LongType totalElems = numRows * rowLen;
-  if (numRows <= 1 || totalElems < 4096) {
+#if defined(__aarch64__)
+  static const bool kSmallArmCluster = (std::thread::hardware_concurrency() <= 4);
+  const LongType kInlineElemLimit = kSmallArmCluster ? 16384 : 4096;
+#else
+  const LongType kInlineElemLimit = 4096;
+#endif
+  if (numRows <= 1 || totalElems < kInlineElemLimit) {
     runRange(0, numRows, 1);
   } else {
+#if defined(__aarch64__)
+    const LongType maxArchThreads = kSmallArmCluster ? 2 : 16;
+#else
+    const LongType maxArchThreads = 16;
+#endif
     const LongType physThreads = std::min<LongType>(
-        16, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
+        maxArchThreads, std::max<LongType>(1, static_cast<LongType>(sd::Environment::getInstance().maxMasterThreads())));
     const bool useDecodePool = (totalElems <= 32768);
     const LongType poolCap = std::min<LongType>(
         physThreads,
