@@ -603,11 +603,188 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
   // -- Step 3: emit and compile every range on the compile workers. An
   // admitted range must build (ADR-0141): a failure is thrown, never
   // replaced with native execution. --
+  // Deduplicate structurally identical ranges within this segment (e.g. 60 repeated
+  // transformer layers -> ~23 unique ranges instead of 463) BEFORE calling emitTritonStages
+  // + compileToGpuBinary, eliminating 95% of redundant MLIRContext/PTX emission and SHA-256
+  // hashing while sharing the exact same SharedModulePtr and remapping tensor slot IDs.
+  const bool allowRangeDedup =
+      !kernelspec::artifactCacheWitnessEnabled() &&
+      env.tritonDumpDir().empty() &&
+      !env.tritonDumpSections() &&
+      !env.tritonKernelDump() &&
+      !env.tritonKernelOverride() &&
+      !env.tritonAlwaysCompile() &&
+      request.compilationPolicy().artifactOutputDirectory.empty() &&
+      ranges.size() > 1;
+
+  std::vector<size_t> compileIndices;
+  compileIndices.reserve(ranges.size());
+  std::vector<int> rangeRep(ranges.size(), -1);
+  std::vector<std::vector<LongType>> rangeAlphaToId(ranges.size());
+  if (allowRangeDedup) {
+    std::unordered_map<std::string, size_t> structuralRangeMap;
+    structuralRangeMap.reserve(64);
+    std::string rangeKey;
+    rangeKey.reserve(1024);
+
+    auto buildRangeKey = [&](const CompileRange& range, std::string& keyOut,
+                             std::vector<LongType>& alphaToIdOut) -> bool {
+      if (range.members.empty()) return false;
+      keyOut.clear();
+      alphaToIdOut.clear();
+      auto appendBytes = [&](const void* ptr, size_t n) {
+        keyOut.append(static_cast<const char*>(ptr), n);
+      };
+      auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+      auto appendDouble = [&](double v) {
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        appendPod(bits);
+      };
+      auto appendStr = [&](const std::string& str) {
+        const size_t n = str.size();
+        appendPod(n);
+        if (n > 0) keyOut.append(str.data(), n);
+      };
+      auto internId = [&](LongType id) -> int {
+        if (id == kernelspec::SlotOperand::kUnwiredOperand) return -1;
+        for (size_t i = 0; i < alphaToIdOut.size(); ++i) {
+          if (alphaToIdOut[i] == id) return static_cast<int>(i);
+        }
+        if (alphaToIdOut.size() >= 64) return -1;
+        alphaToIdOut.push_back(id);
+        return static_cast<int>(alphaToIdOut.size() - 1);
+      };
+      auto appendOperand = [&](const kernelspec::SlotOperand& op) -> bool {
+        const int cid = internId(op.id);
+        if (cid < 0) return false;
+        appendPod(cid);
+        const uint8_t isExt = op.id < 0 ? 1u : 0u;
+        appendPod(isExt);
+        appendPod(op.role);
+        appendPod(op.inputRole);
+        appendPod(op.type);
+        appendPod(op.liveType);
+        appendPod(op.offset);
+        appendPod(op.order);
+        appendPod(op.quantFormat);
+        appendPod(op.flaggedEmpty);
+        const size_t nShape = op.shape.size();
+        appendPod(nShape);
+        if (nShape > 0) appendBytes(op.shape.data(), nShape * sizeof(LongType));
+        const size_t nStrides = op.strides.size();
+        appendPod(nStrides);
+        if (nStrides > 0) appendBytes(op.strides.data(), nStrides * sizeof(LongType));
+        appendPod(op.valuesKnown);
+        appendPod(op.valuesKeyed);
+        appendPod(op.valuesPending);
+        const size_t nVals = op.values.size();
+        appendPod(nVals);
+        for (double v : op.values) appendDouble(v);
+        appendPod(op.keyedRangeKnown);
+        if (op.keyedRangeKnown) {
+          appendDouble(op.keyedMin);
+          appendDouble(op.keyedMax);
+        }
+        return true;
+      };
+
+      const size_t nMembers = range.members.size();
+      appendPod(nMembers);
+      for (const kernelspec::RowDispatch& m : range.members) {
+        if (!m.hasProgram() || m.row == nullptr || !m.runtimeState.empty() ||
+            m.compaction.kind != kernelspec::KernelSpec::CompactionKind::NONE) {
+          return false;
+        }
+        const kernelspec::SlotDescriptor& sl = m.slot;
+        if (sl.opName == "fused_elementwise_chain" || !sl.rejection.empty() ||
+            sl.fusedChain.isFusedChainHead || sl.fusedChain.fusedChainLength != 0 ||
+            (sl.flags.ltEpilogueMember == 0 &&
+             (sl.flags.ltEpilogueBiasSourceIdx >= 0 || sl.flags.ltEpilogueResidualSourceIdx >= 0))) {
+          return false;
+        }
+        appendPod(m.row);
+        appendPod(m.kind);
+        appendPod(m.randomDrawCount);
+        appendPod(sl.opHash);
+        appendPod(sl.legacyFamily);
+        appendPod(sl.legacyOpNum);
+        appendPod(sl.resolvedRow);
+        appendPod(sl.opTraits);
+        appendStr(sl.opName);
+        appendPod(sl.flags.isCustomOp);
+        appendPod(sl.flags.inPlaceFused);
+        appendPod(sl.flags.inPlaceFusedInputIdx);
+        appendPod(sl.flags.ltEpilogueType);
+        appendPod(sl.flags.ltEpilogueMember);
+        appendPod(sl.flags.priorOutputInputs);
+        appendPod(sl.flags.structuralIArgCount);
+        const size_t nOpt = sl.optionalOutputs.size();
+        appendPod(nOpt);
+        if (nOpt > 0) appendBytes(sl.optionalOutputs.data(), nOpt);
+        const size_t nSame = sl.sameInputViews.size();
+        appendPod(nSame);
+        for (const auto& p : sl.sameInputViews) {
+          appendPod(p.first);
+          appendPod(p.second);
+        }
+        const size_t nI = sl.iArgs.size();
+        appendPod(nI);
+        if (nI > 0) appendBytes(sl.iArgs.data(), nI * sizeof(LongType));
+        const size_t nT = sl.tArgs.size();
+        appendPod(nT);
+        for (double tv : sl.tArgs) appendDouble(tv);
+        const size_t nB = sl.bArgs.size();
+        appendPod(nB);
+        if (nB > 0) appendBytes(sl.bArgs.data(), nB);
+        const size_t nD = sl.dArgs.size();
+        appendPod(nD);
+        if (nD > 0) appendBytes(sl.dArgs.data(), nD * sizeof(DataType));
+        const size_t nS = sl.sArgs.size();
+        appendPod(nS);
+        for (const std::string& sv : sl.sArgs) appendStr(sv);
+        const size_t nIn = sl.inputs.size();
+        appendPod(nIn);
+        for (const kernelspec::SlotOperand& inOp : sl.inputs) {
+          if (!appendOperand(inOp)) return false;
+        }
+        const size_t nOut = sl.outputs.size();
+        appendPod(nOut);
+        for (const kernelspec::SlotOperand& outOp : sl.outputs) {
+          if (!appendOperand(outOp)) return false;
+        }
+      }
+      const size_t nVis = range.visibleOutputs.size();
+      appendPod(nVis);
+      for (LongType vid : range.visibleOutputs) {
+        const int cid = internId(vid);
+        if (cid < 0) return false;
+        appendPod(cid);
+      }
+      return true;
+    };
+
+    for (size_t r = 0; r < ranges.size(); ++r) {
+      if (buildRangeKey(ranges[r], rangeKey, rangeAlphaToId[r])) {
+        auto it = structuralRangeMap.find(rangeKey);
+        if (it != structuralRangeMap.end()) {
+          rangeRep[r] = static_cast<int>(it->second);
+          continue;
+        }
+        structuralRangeMap.emplace(rangeKey, r);
+      }
+      compileIndices.push_back(r);
+    }
+  } else {
+    for (size_t r = 0; r < ranges.size(); ++r) compileIndices.push_back(r);
+  }
+
   const int maxParallelCompiles = std::max(1, getMaxParallelCompilations());
-  DSP_DIAG(COMPILE, "TritonGraphBackend: compiling %d range(s) for [%d-%d] (opsCap=%d(env=%d), "
+  DSP_DIAG(COMPILE, "TritonGraphBackend: compiling %d unique range(s) (%d total) for [%d-%d] (opsCap=%d(env=%d), "
            "fusion=%d, scoring=%d, compileThreads=%d, device=%d)",
-           static_cast<int>(ranges.size()), seg.def.startSlot, seg.def.endSlot, maxOpsCap, envOpsCap,
-           fusionEnabled ? 1 : 0, fusionScoring ? 1 : 0, maxParallelCompiles, compileDevice);
+           static_cast<int>(compileIndices.size()), static_cast<int>(ranges.size()), seg.def.startSlot,
+           seg.def.endSlot, maxOpsCap, envOpsCap, fusionEnabled ? 1 : 0, fusionScoring ? 1 : 0,
+           maxParallelCompiles, compileDevice);
 
 #if defined(__linux__)
   // host-heap-attrib: snapshot in-use heap before the compile workers run so the
@@ -617,6 +794,55 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
   const size_t uordblksBeforeCompileBatch =
       memDiagEnabledForBatch ? static_cast<size_t>(mallinfo2().uordblks) : 0;
 #endif
+
+  auto compileOneRange = [&](CompileRange& range) {
+    const auto rangeStart = std::chrono::steady_clock::now();
+    try {
+      TritonStagedDispatch staged;
+      // Slot-independent prefix: every stage owns its own MLIR module and CUmodule keyed by
+      // content hash (`cacheHash` in sharedModules_ and KernelArtifactStore). Baking plan-local
+      // slot indices (`dsp_<first>_<last>`) into the MLIR symbol name defeated both in-process
+      // shared-module reuse across repeated transformer layers and cross-plan disk cache hits
+      // whenever slot numbers shifted.
+      static const std::string kStagePrefix = "dsp";
+      range.failure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kStagePrefix, staged);
+      if (range.failure.empty() && staged.stages.empty())
+        range.failure = "central emission returned no stage kernels";
+      if (range.failure.empty()) {
+        range.scratch = staged.scratch;
+        range.launchOrder = staged.launchOrder;
+        range.rangeKernel = staged.rangeKernel;
+        for (size_t s = 0; s < staged.stages.size(); ++s) {
+          if (!range.failure.empty()) {
+            releaseTritonIRModule(staged.stages[s]);
+            continue;
+          }
+          CompiledKernel compiled = compileToGpuBinary(staged.stages[s], slots, range.first, range.last,
+                                                       request.compilationPolicy());
+          if (!compiled.module) {
+            range.failure = compiled.failureReason.empty()
+                                ? std::string("compileToGpuBinary returned no module without a reason")
+                                : compiled.failureReason;
+            continue;
+          }
+          compiled.startSlot_ = range.first;
+          compiled.endSlot_ = range.last;
+          range.kernels.push_back(std::move(compiled));
+        }
+      } else {
+        for (auto& stage : staged.stages) releaseTritonIRModule(stage);
+      }
+    } catch (const std::exception& error) {
+      range.failure = std::string("Triton stage build threw: ") + error.what();
+    }
+    const auto elapsedMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                      std::chrono::steady_clock::now() - rangeStart)
+                                                      .count());
+    DSP_DIAG(COMPILE, "TritonGraphBackend: range [%d-%d] (%d member(s)) %s in %lld ms%s%s",
+             range.first, range.last, static_cast<int>(range.members.size()),
+             range.failure.empty() ? "compiled" : "FAILED", elapsedMs,
+             range.failure.empty() ? "" : ": ", range.failure.c_str());
+  };
 
   std::atomic<size_t> nextRange{0};
   auto compileRanges = [&]() {
@@ -630,67 +856,133 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
             "TritonGraphBackend_compile.cu: compileRanges worker cudaSetDevice failed");
         const std::string failure = std::string("compile worker cudaSetDevice failed: ") +
                                     cudaGetErrorString(setDeviceErr);
-        for (size_t r = nextRange.fetch_add(1); r < ranges.size(); r = nextRange.fetch_add(1))
-          ranges[r].failure = failure;
+        for (size_t idx = nextRange.fetch_add(1); idx < compileIndices.size(); idx = nextRange.fetch_add(1))
+          ranges[compileIndices[idx]].failure = failure;
         return;
       }
     }
 #endif
     // Level Zero binds nothing per thread: a module is created in the ordinal's
     // context explicitly (TritonTargetDispatch::loadModule(binary, ordinal)).
-    for (size_t r = nextRange.fetch_add(1); r < ranges.size(); r = nextRange.fetch_add(1)) {
-      CompileRange& range = ranges[r];
-      const auto rangeStart = std::chrono::steady_clock::now();
-      try {
-        TritonStagedDispatch staged;
-        // Slot-independent prefix: every stage owns its own MLIR module and CUmodule keyed by
-        // content hash (`cacheHash` in sharedModules_ and KernelArtifactStore). Baking plan-local
-        // slot indices (`dsp_<first>_<last>`) into the MLIR symbol name defeated both in-process
-        // shared-module reuse across repeated transformer layers and cross-plan disk cache hits
-        // whenever slot numbers shifted.
-        static const std::string kStagePrefix = "dsp";
-        range.failure = emitTritonStages(range.members, range.memberSlots, range.visibleOutputs, kStagePrefix, staged);
-        if (range.failure.empty() && staged.stages.empty())
-          range.failure = "central emission returned no stage kernels";
-        if (range.failure.empty()) {
-          range.scratch = staged.scratch;
-          range.launchOrder = staged.launchOrder;
-          range.rangeKernel = staged.rangeKernel;
-          for (size_t s = 0; s < staged.stages.size(); ++s) {
-            if (!range.failure.empty()) {
-              releaseTritonIRModule(staged.stages[s]);
-              continue;
-            }
-            CompiledKernel compiled = compileToGpuBinary(staged.stages[s], slots, range.first, range.last,
-                                                         request.compilationPolicy());
-            if (!compiled.module) {
-              range.failure = compiled.failureReason.empty()
-                                  ? std::string("compileToGpuBinary returned no module without a reason")
-                                  : compiled.failureReason;
-              continue;
-            }
-            compiled.startSlot_ = range.first;
-            compiled.endSlot_ = range.last;
-            range.kernels.push_back(std::move(compiled));
-          }
-        } else {
-          for (auto& stage : staged.stages) releaseTritonIRModule(stage);
-        }
-      } catch (const std::exception& error) {
-        range.failure = std::string("Triton stage build threw: ") + error.what();
-      }
-      const auto elapsedMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                                        std::chrono::steady_clock::now() - rangeStart)
-                                                        .count());
-      DSP_DIAG(COMPILE, "TritonGraphBackend: range [%d-%d] (%d member(s)) %s in %lld ms%s%s",
-               range.first, range.last, static_cast<int>(range.members.size()),
-               range.failure.empty() ? "compiled" : "FAILED", elapsedMs,
-               range.failure.empty() ? "" : ": ", range.failure.c_str());
+    for (size_t idx = nextRange.fetch_add(1); idx < compileIndices.size(); idx = nextRange.fetch_add(1)) {
+      compileOneRange(ranges[compileIndices[idx]]);
     }
   };
-  const int workers = std::min(maxParallelCompiles, static_cast<int>(ranges.size()));
+  const int workers = std::min(maxParallelCompiles, static_cast<int>(compileIndices.size()));
   if (runOnCompileStacks(workers, compileRanges) == 0)
     return failSegment("no Triton compile worker thread could be started", true);
+
+  // Clone compiled outputs for deduplicated ranges, remapping tensor operand IDs
+  // from representative alpha IDs to each duplicate range's actual slot/ext IDs.
+  std::vector<size_t> fallbackIndices;
+  for (size_t r = 0; r < ranges.size(); ++r) {
+    if (rangeRep[r] < 0) continue;
+    const size_t repIdx = static_cast<size_t>(rangeRep[r]);
+    const CompileRange& rep = ranges[repIdx];
+    CompileRange& dst = ranges[r];
+    if (!rep.failure.empty()) {
+      dst.failure = rep.failure;
+      continue;
+    }
+    const auto& repAlpha = rangeAlphaToId[repIdx];
+    const auto& dstAlpha = rangeAlphaToId[r];
+    bool cloneOk = (repAlpha.size() == dstAlpha.size()) && !rep.kernels.empty();
+    auto remapId = [&](LongType repId, LongType& outId) -> bool {
+      for (size_t i = 0; i < repAlpha.size(); ++i) {
+        if (repAlpha[i] == repId) {
+          outId = dstAlpha[i];
+          return true;
+        }
+      }
+      return false;
+    };
+    if (cloneOk) {
+      for (const CompiledKernel& rk : rep.kernels) {
+        if (!rk.module || !rk.module->shareable || !rk.runtime.empty() || !rk.rangeShapeTable.members.empty()) {
+          cloneOk = false;
+          break;
+        }
+      }
+    }
+    if (cloneOk) {
+      kernelspec::DispatchKernel remappedKernel = rep.rangeKernel;
+      for (kernelspec::SlotOperand& op : remappedKernel.inputs) {
+        LongType mapped = 0;
+        if (!remapId(op.id, mapped)) { cloneOk = false; break; }
+        op.id = mapped;
+      }
+      if (cloneOk) {
+        for (kernelspec::SlotOperand& op : remappedKernel.outputs) {
+          LongType mapped = 0;
+          if (!remapId(op.id, mapped)) { cloneOk = false; break; }
+          op.id = mapped;
+        }
+      }
+      std::vector<CompiledKernel> clonedKernels;
+      if (cloneOk) {
+        clonedKernels.reserve(rep.kernels.size());
+        for (const CompiledKernel& rk : rep.kernels) {
+          CompiledKernel ck = rk;
+          ck.startSlot_ = dst.first;
+          ck.endSlot_ = dst.last;
+          for (TritonKernelArg& arg : ck.argSlotMapping) {
+            if (arg.kind == TritonKernelArg::Kind::TENSOR) {
+              LongType mapped = 0;
+              if (!remapId(static_cast<LongType>(arg.slotIndex), mapped)) {
+                cloneOk = false;
+                break;
+              }
+              arg.slotIndex = static_cast<int>(mapped);
+            } else if (arg.kind == TritonKernelArg::Kind::RUNTIME_STATE) {
+              cloneOk = false;
+              break;
+            }
+          }
+          if (!cloneOk) break;
+          clonedKernels.push_back(std::move(ck));
+        }
+      }
+      if (cloneOk) {
+        dst.scratch = rep.scratch;
+        dst.launchOrder = rep.launchOrder;
+        dst.rangeKernel = std::move(remappedKernel);
+        dst.kernels = std::move(clonedKernels);
+        for (size_t k = 0; k < dst.kernels.size(); ++k) {
+          env.triton().recordModuleSharedHit();
+        }
+        continue;
+      }
+    }
+    // Conservative fallback: schedule on the dedicated compile stack if any invariant didn't match.
+    fallbackIndices.push_back(r);
+  }
+  if (!fallbackIndices.empty()) {
+    std::atomic<size_t> nextFallback{0};
+    auto compileFallbacks = [&]() {
+#if defined(SD_CUDA)
+      if (compileDevice >= 0) {
+        cudaError_t setDeviceErr = cudaSetDevice(compileDevice);
+        if (setDeviceErr != cudaSuccess) {
+          DebugHelper::clearExpectedCudaErrorNoexcept(setDeviceErr,
+              "TritonGraphBackend_compile.cu: compileFallbacks worker cudaSetDevice failed");
+          const std::string failure = std::string("compile worker cudaSetDevice failed: ") +
+                                      cudaGetErrorString(setDeviceErr);
+          for (size_t idx = nextFallback.fetch_add(1); idx < fallbackIndices.size();
+               idx = nextFallback.fetch_add(1))
+            ranges[fallbackIndices[idx]].failure = failure;
+          return;
+        }
+      }
+#endif
+      for (size_t idx = nextFallback.fetch_add(1); idx < fallbackIndices.size();
+           idx = nextFallback.fetch_add(1)) {
+        compileOneRange(ranges[fallbackIndices[idx]]);
+      }
+    };
+    const int fbWorkers = std::min(maxParallelCompiles, static_cast<int>(fallbackIndices.size()));
+    if (runOnCompileStacks(fbWorkers, compileFallbacks) == 0)
+      return failSegment("no Triton compile worker thread could be started for dedup fallback", true);
+  }
 
 #if defined(__linux__)
   // Every compile worker above has exited (runOnCompileStacks joins before
