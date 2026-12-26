@@ -591,19 +591,23 @@ std::string dispatchAndAdmitSlots(const kernelspec::DeviceProfile& device, const
           slots[s].wiring.numInputs >= 8 && slots[s].wiring.inputSourceIndices != nullptr &&
           scopePolicy.includedTypes.count(kernelspec::KernelCategory::FUSED_ATTENTION) == 0 &&
           !tritonSlotLiftedByRoutingPolicy(slots[s], compileSlots, totalOutputSlots)) {
-        auto resolveInArr = [&](int idx) -> NDArray* {
+        auto resolveInDataType = [&](int idx) -> DataType {
           const int src = slots[s].wiring.inputSourceIndices[idx];
-          if (src >= 0 && src < totalOutputSlots && compileSlots != nullptr) return compileSlots[src];
-          if (src < 0 && externalInputs != nullptr) {
+          if (src >= 0 && src < totalOutputSlots && compileSlots != nullptr && compileSlots[src] != nullptr)
+            return compileSlots[src]->dataType();
+          if (src < 0) {
             const int extIdx = -(src + 1);
-            if (extIdx >= 0 && extIdx < numExternalInputs) return externalInputs[extIdx];
+            if (extIdx >= 0 && extIdx < numExternalInputs && externalInputs != nullptr &&
+                externalInputs[extIdx] != nullptr)
+              return externalInputs[extIdx]->dataType();
+            if (extIdx >= 0 && extIdx < request.numExternalInputShapeInfos &&
+                request.externalInputShapeInfos != nullptr &&
+                request.externalInputShapeInfos[extIdx] != nullptr)
+              return ArrayOptions::dataType(request.externalInputShapeInfos[extIdx]);
           }
-          return nullptr;
+          return DataType::UNKNOWN;
         };
-        NDArray* pastK = resolveInArr(5);
-        NDArray* pastV = resolveInArr(6);
-        if (pastK != nullptr && pastV != nullptr &&
-            pastK->dataType() == DataType::INT8 && pastV->dataType() == DataType::INT8) {
+        if (resolveInDataType(5) == DataType::INT8 && resolveInDataType(6) == DataType::INT8) {
           out.rejections[at] =
               "CUDA in-place quantized KV dot_product_attention_v2 stays native for fused FlashAttention";
           if (profTiming) {

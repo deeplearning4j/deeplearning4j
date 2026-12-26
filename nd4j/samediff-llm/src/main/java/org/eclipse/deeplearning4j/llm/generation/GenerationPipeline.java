@@ -3197,6 +3197,22 @@ public class GenerationPipeline implements AutoCloseable {
                             reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty(), useNativeMtp)
                     : InPlacePrefixReuse.NONE;
             int reusePrefixLen = inPlaceReuse.reusePrefixLen;
+            if (reuseState != null && reuseState.deferredPrefixCachePromptIds != null && prefixBlockPool != null) {
+                int blockSize = prefixBlockPool.getBlockSize();
+                int deferredAligned = blockSize > 0
+                        ? (reuseState.deferredPrefixCachePrefillLen / blockSize) * blockSize : 0;
+                if (reusePrefixLen < deferredAligned) {
+                    // Incoming prompt diverges before the prior conversation's block-aligned prefix end:
+                    // snapshot the prior KV prefix into prefixBlockPool + L3 disk store BEFORE overwriting
+                    // staticKvBuffers in place so cross-conversation prefix reuse is never lost.
+                    flushDeferredPrefixCacheStore(reuseState, kvInputNames);
+                } else {
+                    // Same-conversation continuation: [0..deferredAligned) stays intact in staticKvBuffers
+                    // and will be superseded by this turn's longer deferred snapshot after prefill.
+                    reuseState.deferredPrefixCachePromptIds = null;
+                    reuseState.deferredPrefixCachePrefillLen = 0;
+                }
+            }
             if (reuseState != null) {
                 reuseState.residentTokenIds = null;
                 reuseState.residentChunkCheckpointTokenIds = null;
@@ -3744,6 +3760,9 @@ public class GenerationPipeline implements AutoCloseable {
                 throw prefillFailure;
             }
         } else {
+            if (reuseState != null && reuseState.deferredPrefixCachePromptIds != null) {
+                flushDeferredPrefixCacheStore(reuseState, kvInputNames);
+            }
             if (reuseState != null && reuseState.prefillInputMap != null) {
                 // Reuse path: overwrite in place, keep every address stable.
                 prefillInputMap = reuseState.prefillInputMap;
@@ -6464,8 +6483,13 @@ public class GenerationPipeline implements AutoCloseable {
                 log.info("[Lifecycle] Fixed-buffer shape signature matches (prefillLen={}, maxKvLen={}) — reusing frozen prefill plan in place",
                         reuse.prefillSeqLen, reuse.maxKvLen);
             } else {
-                // Mismatch (or already-closed candidate): close and tear down so the
-                // fresh prefill below builds a replacement for the new signature.
+                // Mismatch (or already-closed candidate): flush any deferred prefix snapshot before
+                // closing and tearing down so the prior conversation's blocks persist for future reuse.
+                try {
+                    flushDeferredPrefixCacheStore(candidate, candidate.kvInputNames != null ? candidate.kvInputNames : kvInputNames);
+                } catch (Exception e) {
+                    log.warn("[KvPrefixBlockPool] deferred store on shape-mismatch teardown failed: {}", e.getMessage());
+                }
                 candidate.close();
                 // Best-effort teardown: resetSession and the plan-cache clear reclaim the
                 // previous generation's plan. A failure here (session buffers already
@@ -6520,7 +6544,6 @@ public class GenerationPipeline implements AutoCloseable {
                         state.close();
                         throw decodeFailure;
                     }
-                    flushDeferredPrefixCacheStore(state, kvInputNames);
                     cachedFixedBufferState = state;
                     SameDiffMemoryUtils.trimAllDevicePools();
                     return result;
@@ -6588,8 +6611,10 @@ public class GenerationPipeline implements AutoCloseable {
                 throw decodeFailure;
             }
             if (deferPrefixStore) {
-                storePrefillInPrefixCache(promptTokenIds, state.actualPrefillLen,
-                        state.staticKvBuffers, kvInputNames, state.recurrentStateBuffers, recurrentStatesForCache);
+                // Keep the deferred prefix snapshot attached to cachedFixedBufferState across
+                // same-conversation continuations (flushed automatically on divergence, eviction, or close()).
+                state.deferredPrefixCachePromptIds = Arrays.copyOf(promptTokenIds, state.actualPrefillLen);
+                state.deferredPrefixCachePrefillLen = state.actualPrefillLen;
             }
             // Retain for the next generate; do NOT close here — the buffers/plan are reused in place.
             cachedFixedBufferState = state;
@@ -7590,6 +7615,11 @@ public class GenerationPipeline implements AutoCloseable {
                     log.info("[GenerationSession] reusing fixed-buffer DSP state (maxKvLen={})",
                             expectedMaxKvLen);
                 } else {
+                    try {
+                        flushDeferredPrefixCacheStore(candidate, candidate.kvInputNames != null ? candidate.kvInputNames : kvInputNames);
+                    } catch (Exception e) {
+                        log.warn("[KvPrefixBlockPool] deferred store on session signature mismatch failed: {}", e.getMessage());
+                    }
                     candidate.close();
                 }
             }
@@ -7954,29 +7984,30 @@ public class GenerationPipeline implements AutoCloseable {
         clearActiveSession(session);
         int restoreDevice = switchToDecoderDevice("session-close");
         try {
-            if (prefixBlockPool != null && state.deferredPrefixCachePromptIds != null
-                    && !state.closed && state.terminalResult == null && state.staticKvBuffers != null) {
-                int[] deferredIds = state.deferredPrefixCachePromptIds;
-                int deferredLen = state.deferredPrefixCachePrefillLen;
-                state.deferredPrefixCachePromptIds = null;
-                state.deferredPrefixCachePrefillLen = 0;
-                try {
-                    storePrefillInPrefixCache(deferredIds, deferredLen,
-                            state.staticKvBuffers, state.kvInputNames,
-                            state.recurrentStateBuffers, Collections.emptyList());
-                } catch (Exception e) {
-                    log.warn("[KvPrefixBlockPool] deferred store on session close failed: {}", e.getMessage());
-                }
-            }
             if (config.getMaxPrefillLength() > 0
                     && !state.closed
                     && state.terminalResult == null) {
+                // Keep state.deferredPrefixCachePromptIds attached to the retained fixed-buffer state so
+                // consecutive same-conversation turns avoid multi-GB D2D + L3 disk D2H stalls between
+                // turns. Flushes automatically on prompt divergence, state replacement, or pipeline close().
                 InGraphKvState previous = cachedFixedBufferState;
                 cachedFixedBufferState = state;
-                if (previous != null && previous != state) previous.close();
+                if (previous != null && previous != state) {
+                    try {
+                        flushDeferredPrefixCacheStore(previous, previous.kvInputNames);
+                    } catch (Exception e) {
+                        log.warn("[KvPrefixBlockPool] deferred store on replaced session state failed: {}", e.getMessage());
+                    }
+                    previous.close();
+                }
                 log.info("[GenerationSession] returned fixed-buffer DSP state to pipeline cache (maxKvLen={})",
                         state.maxKvLen);
             } else {
+                try {
+                    flushDeferredPrefixCacheStore(state, state.kvInputNames);
+                } catch (Exception e) {
+                    log.warn("[KvPrefixBlockPool] deferred store on session close failed: {}", e.getMessage());
+                }
                 state.close();
             }
         } finally {
@@ -12722,6 +12753,11 @@ public class GenerationPipeline implements AutoCloseable {
         GenerationSession openSession = activeSession.getAndSet(null);
         if (openSession != null) {
             try {
+                flushDeferredPrefixCacheStore(openSession.state, openSession.state.kvInputNames);
+            } catch (Exception e) {
+                log.warn("[KvPrefixBlockPool] deferred store on pipeline close (active session) failed: {}", e.getMessage());
+            }
+            try {
                 openSession.state.close();
             } catch (Exception e) {
                 log.warn("Error closing active GenerationSession state: {}", e.getMessage());
@@ -12731,6 +12767,11 @@ public class GenerationPipeline implements AutoCloseable {
         InGraphKvState cachedOneShot = cachedFixedBufferState;
         cachedFixedBufferState = null;
         if (cachedOneShot != null) {
+            try {
+                flushDeferredPrefixCacheStore(cachedOneShot, cachedOneShot.kvInputNames);
+            } catch (Exception e) {
+                log.warn("[KvPrefixBlockPool] deferred store on pipeline close (cached state) failed: {}", e.getMessage());
+            }
             try {
                 cachedOneShot.close();
             } catch (Exception e) {

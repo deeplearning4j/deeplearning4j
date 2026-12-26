@@ -4130,12 +4130,12 @@ static uint8_t* allocCachedGgmlFp8WeightSlot(const GgmlFp8WeightKey& key, size_t
         if (cudaMemGetInfo(&freeMem, &totalMem) == cudaSuccess) {
             constexpr size_t kMinTotalMem = 48ULL << 30;  // 48 GiB+ GPUs only (zero alloc on 16-24 GB cards)
             constexpr size_t kMinFreeMem  = 24ULL << 30;  // require >= 24 GiB free at init
-            constexpr size_t kReserveHeadroom = 12ULL << 30;  // always leave >= 12 GiB free
+            constexpr size_t kReserveHeadroom = 16ULL << 30;  // always leave >= 16 GiB free for OS + KV + graphs
             constexpr size_t kMaxCacheBytes = 40ULL << 30;
             if (totalMem >= kMinTotalMem && freeMem >= kMinFreeMem && freeMem > kReserveHeadroom) {
-                const size_t halfFree = freeMem / 2ULL;
+                const size_t threeQuartersFree = (freeMem / 4ULL) * 3ULL;
                 const size_t safeFree = freeMem - kReserveHeadroom;
-                const size_t budget = halfFree < safeFree ? halfFree : safeFree;
+                const size_t budget = threeQuartersFree < safeFree ? threeQuartersFree : safeFree;
                 dc.capBytes = budget < kMaxCacheBytes ? budget : kMaxCacheBytes;
             } else {
                 dc.capBytes = 0;
