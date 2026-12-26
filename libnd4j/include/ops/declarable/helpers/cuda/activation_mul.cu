@@ -200,8 +200,35 @@ SD_DEVICE SD_INLINE void actMulStore8(Z* __restrict__ ptr, const Z (&vals)[8]) {
     __stcs(reinterpret_cast<uint4*>(ptr), packed);
 }
 
+// Bit-exact storage-rounded SiLU(g) returned in float: replaces 8-instruction branchy
+// software bfloat16::operator=(float) with single-instruction hardware cvt.rn.{bf16,f16}.f32.
+template <typename T>
+SD_DEVICE SD_INLINE float actMulSwishStorageFloat(T g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(HAS_BFLOAT16)
+    if constexpr (std::is_same<T, bfloat16>::value) {
+        const float x = static_cast<float>(g);
+        const float s = x * (1.0f / (1.0f + sd::math::sd_exp<float, float>(-x)));
+        uint16_t raw;
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(raw) : "f"(s));
+        return __uint_as_float(static_cast<uint32_t>(raw) << 16);
+    }
+#endif
+#if defined(HAS_FLOAT16)
+    if constexpr (std::is_same<T, float16>::value) {
+        const float x = static_cast<float>(g);
+        const float s = x * (1.0f / (1.0f + sd::math::sd_exp<float, float>(-x)));
+        uint16_t raw;
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(raw) : "f"(s));
+        return __half2float(__ushort_as_half(raw));
+    }
+#endif
+#endif
+    return static_cast<float>(simdOps::Swish<T>::op(g, nullptr));
+}
+
 // Flat 1D contiguous 128-bit vec8 kernel for 16-bit types (BF16/FP16): 8 elements per thread
-// per uint4 __ldcs load, SFU __expf/__frcp_rn SiLU, and PTX cvt.rn.{bf16x2,f16x2}.f32 __stcs store.
+// per uint4 __ldcs load, hardware cvt.rn.{bf16,f16}.f32 SiLU storage round, and PTX cvt.rn.{bf16x2,f16x2}.f32 __stcs store.
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
@@ -218,8 +245,7 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
             float o8[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
-                o8[k] = static_cast<float>(silu) * static_cast<float>(u8[k]);
+                o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
             }
             actMulStore8FromFloat<T>(output + base, o8);
         } else {
@@ -235,7 +261,7 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulContigVec8Kernel(
 }
 
 // Flat 1D row-strided 128-bit vec8 kernel for 16-bit fused [M, 2*N] gate/up half-slices:
-// 128-bit uint4 __ldcs/__stcs + SFU __expf/__frcp_rn SiLU + 32-bit div/mod index math.
+// 128-bit uint4 __ldcs/__stcs + hardware cvt.rn.{bf16,f16}.f32 SiLU + 32-bit div/mod index math.
 template <typename T>
 static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
     const T* __restrict__ gate, const T* __restrict__ up, T* __restrict__ output,
@@ -266,8 +292,7 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
                     float o8[8];
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
-                        const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
-                        o8[k] = static_cast<float>(silu) * static_cast<float>(u8[k]);
+                        o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
                     }
                     actMulStore8FromFloat<T>(oRow + b0, o8);
                 } else {
@@ -307,8 +332,7 @@ static SD_KERNEL __launch_bounds__(256, 6) void siluAndMulRowStridedVec8Kernel(
             float o8[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const T silu = simdOps::Swish<T>::op(g8[k], nullptr);
-                o8[k] = static_cast<float>(silu) * static_cast<float>(u8[k]);
+                o8[k] = actMulSwishStorageFloat<T>(g8[k]) * static_cast<float>(u8[k]);
             }
             actMulStore8FromFloat<T>(output + r * outRowStride + c, o8);
         } else {

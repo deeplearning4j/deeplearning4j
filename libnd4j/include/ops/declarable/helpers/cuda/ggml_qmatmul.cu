@@ -522,13 +522,13 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
                 const uint8_t* blk2 = blk0 + 288;
                 const uint8_t* blk3 = blk0 + 432;
                 const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
-                const uint32_t q4_0 = __ldg(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
+                const uint32_t q4_0 = __ldcs(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
                 const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
-                const uint32_t q4_1 = __ldg(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
+                const uint32_t q4_1 = __ldcs(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
                 const uint4 hdr2 = __ldg(reinterpret_cast<const uint4*>(blk2));
-                const uint32_t q4_2 = __ldg(reinterpret_cast<const uint32_t*>(blk2 + qsOff));
+                const uint32_t q4_2 = __ldcs(reinterpret_cast<const uint32_t*>(blk2 + qsOff));
                 const uint4 hdr3 = __ldg(reinterpret_cast<const uint4*>(blk3));
-                const uint32_t q4_3 = __ldg(reinterpret_cast<const uint32_t*>(blk3 + qsOff));
+                const uint32_t q4_3 = __ldcs(reinterpret_cast<const uint32_t*>(blk3 + qsOff));
 
                 const long long kBase = b * 256;
                 accumBlock(hdr0, q4_0, kBase,       acc0);
@@ -539,7 +539,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 6) static void ggmlQMatMul
             for (; b < numBlocks; ++b) {
                 const uint8_t* blk = wRow + b * 144;
                 const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
-                const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(blk + qsOff));
+                const uint32_t q4 = __ldcs(reinterpret_cast<const uint32_t*>(blk + qsOff));
                 accumBlock(hdr, q4, b * 256, acc0);
             }
             const AccT sum = sd::device::warpReduceSum<AccT>((acc0 + acc1) + (acc2 + acc3));
@@ -1216,9 +1216,9 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, 8) static void ggmlQMatMul
                         const uintptr_t raw = reinterpret_cast<uintptr_t>(wRow + bIdx * 210LL);
                         lead = static_cast<int>(raw & 15u);
                         const uint4* src = reinterpret_cast<const uint4*>(raw & ~static_cast<uintptr_t>(15u));
-                        v0 = __ldg(src + laneId);
+                        v0 = __ldcs(src + laneId);
                         if (laneId < 22) {
-                            v1 = __ldg(src + 32 + laneId);
+                            v1 = __ldcs(src + 32 + laneId);
                         }
                     };
                     uint4 curV0, curV1;

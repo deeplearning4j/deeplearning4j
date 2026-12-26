@@ -511,7 +511,11 @@ SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Kernel(
 
     auto loadX = [&](LongType off) -> AccT {
         if constexpr (std::is_same<X, float>::value || std::is_same<X, double>::value) {
-            return static_cast<AccT>(__ldg(x + off));
+            if constexpr (TILE_T >= 32) {
+                return static_cast<AccT>(__ldcs(x + off));
+            } else {
+                return static_cast<AccT>(__ldg(x + off));
+            }
         } else {
             return static_cast<AccT>(x[off]);
         }
@@ -567,7 +571,7 @@ SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Kernel(
 // Vectorized 4-channel float4 prefill specialization for K == 4, X == float, dense channel stride (xS2 == 1, oS2 == 1, D % 4 == 0).
 // Uses TILE_T = 32 (4x lower halo re-read overhead than TILE_T = 8: 9.4% vs 37.5%) and 128-bit coalesced float4 loads/stores.
 template <typename W, typename S, int TILE_T = 32>
-SD_KERNEL void causalConv1dPrefillTiledK4Vec4F32Kernel(
+SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Vec4F32Kernel(
     const float* __restrict__ x,
     const W* __restrict__ weight,
     const float* __restrict__ bias,
@@ -590,7 +594,22 @@ SD_KERNEL void causalConv1dPrefillTiledK4Vec4F32Kernel(
     LongType b = 0;
     LongType tileIdx = 0;
     LongType dv = 0;
-    if (B == 1) {
+    if (total <= 0xffffffffLL) {
+        const uint32_t idx32 = static_cast<uint32_t>(idx);
+        const uint32_t dv32 = static_cast<uint32_t>(dVecs);
+        if (B == 1) {
+            const uint32_t tq = idx32 / dv32;
+            tileIdx = static_cast<LongType>(tq);
+            dv = static_cast<LongType>(idx32 - tq * dv32);
+        } else {
+            const uint32_t td = idx32 / dv32;
+            dv = static_cast<LongType>(idx32 - td * dv32);
+            const uint32_t ntt32 = static_cast<uint32_t>(numTimeTiles);
+            const uint32_t bq = td / ntt32;
+            b = static_cast<LongType>(bq);
+            tileIdx = static_cast<LongType>(td - bq * ntt32);
+        }
+    } else if (B == 1) {
         tileIdx = idx / dVecs;
         dv = idx - tileIdx * dVecs;
     } else {
@@ -627,7 +646,7 @@ SD_KERNEL void causalConv1dPrefillTiledK4Vec4F32Kernel(
 
     auto loadHist4 = [&](LongType srcT) -> float4 {
         if (srcT >= 0) {
-            return __ldg(xVec + xBDv + srcT * xS1v);
+            return __ldcs(xVec + xBDv + srcT * xS1v);
         }
         if (stateIn != nullptr) {
             const LongType stateIdx = 3 + srcT;
@@ -663,17 +682,24 @@ SD_KERNEL void causalConv1dPrefillTiledK4Vec4F32Kernel(
         return sum;
     };
 
+    LongType xOffv = xBDv + tStart * xS1v;
+    LongType oOffv = oBDv + tStart * oS1v;
+    float4 h0 = (tStart < tEnd) ? __ldcs(xVec + xOffv) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (LongType t = tStart; t < tEnd; ++t) {
-        const float4 h0 = __ldg(xVec + xBDv + t * xS1v);
+        const LongType nextXOffv = xOffv + xS1v;
+        const float4 nextH0 = (t + 1 < tEnd) ? __ldcs(xVec + nextXOffv) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float4 res;
         res.x = convStep(h0.x, h1.x, h2.x, h3.x, 0);
         res.y = convStep(h0.y, h1.y, h2.y, h3.y, 1);
         res.z = convStep(h0.z, h1.z, h2.z, h3.z, 2);
         res.w = convStep(h0.w, h1.w, h2.w, h3.w, 3);
-        oVec[oBDv + t * oS1v] = res;
+        __stcs(oVec + oOffv, res);
+        xOffv = nextXOffv;
+        oOffv += oS1v;
         h3 = h2;
         h2 = h1;
         h1 = h0;
+        h0 = nextH0;
     }
 }
 
@@ -1050,7 +1076,28 @@ static void launchCausalConv1d(
     // 1 channel per thread keeps register usage low (~24 regs, 100% occupancy) and yields exact 128-byte coalesced
     // warp loads/stores; TILE_T=32 for L>=256 cuts halo re-reads to 9.4% while maintaining 320..1280+ CTAs.
     if (dilation == 1 && L > 1 && K >= 1 && K <= 8 && B * D > 0 && xOutDisjoint) {
-        if (K == 4 && L >= 512) {
+        bool vec4Dispatched = false;
+        if constexpr (std::is_same<X, float>::value) {
+            const bool canVec4F32 = (K == 4 && L >= 256 && outF32 == nullptr &&
+                                     xS2 == 1 && oS2 == 1 &&
+                                     (D & 3) == 0 && (xS0 & 3) == 0 && (xS1 & 3) == 0 &&
+                                     (oS0 & 3) == 0 && (oS1 & 3) == 0 &&
+                                     (reinterpret_cast<uintptr_t>(x) & 15u) == 0u &&
+                                     (reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+            if (canVec4F32) {
+                constexpr LongType kTile32 = 32;
+                const LongType numTimeTiles = (L + kTile32 - 1) / kTile32;
+                const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * (D >> 2));
+                causalConv1dPrefillTiledK4Vec4F32Kernel<W, S, static_cast<int>(kTile32)><<<convDims.x, convDims.y, convDims.z, stream>>>(
+                    x, weight, bias, stateIn, out, B, L, D, numTimeTiles, activation,
+                    xS0, xS1, wChanStride, wDimStride, biasStride, oS0, oS1, siS0, siS1, siS2);
+                DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledK4Vec4F32Kernel failed");
+                vec4Dispatched = true;
+            }
+        }
+        if (vec4Dispatched) {
+            // Already dispatched via 128-bit streaming Vec4 F32 K=4 prefill kernel.
+        } else if (K == 4 && L >= 512) {
             constexpr LongType kTile64 = 64;
             const LongType numTimeTiles = (L + kTile64 - 1) / kTile64;
             const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * D);
