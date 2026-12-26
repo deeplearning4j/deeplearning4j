@@ -846,9 +846,13 @@ template <typename AccT, int kDepth>
 static SD_DEVICE SD_INLINE AccT gatedDeltaReduceWarpSumsAndInvFast(
     const AccT* __restrict__ warpSums, unsigned int activeWarps,
     AccT eps, AccT scale) {
+    constexpr unsigned int kMaxWarps = static_cast<unsigned int>((kDepth + 31) >> 5);
     AccT total = static_cast<AccT>(0);
-    for (unsigned int w = 0; w < activeWarps; ++w) {
-        total = reproducible::add<AccT>(total, warpSums[w]);
+    #pragma unroll
+    for (unsigned int w = 0; w < kMaxWarps; ++w) {
+        if (w < activeWarps) {
+            total = reproducible::add<AccT>(total, warpSums[w]);
+        }
     }
     constexpr AccT invDepth = static_cast<AccT>(1.0 / static_cast<double>(kDepth));
     const AccT meanSqPlusEps = reproducible::add<AccT>(reproducible::multiply<AccT>(total, invDepth), eps);
@@ -894,20 +898,20 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     constexpr int kDepth = Parts * PartRows;
     constexpr unsigned int kDepthWarps = static_cast<unsigned int>((kDepth + 31) >> 5);
 
-    const LongType tiles = D_v / columnsPerBlock;
-    const LongType bh = blockIdx.x / tiles;
-    if (bh >= B * H) return;
-    const LongType dvBegin = (blockIdx.x % tiles) * columnsPerBlock;
-    const LongType b = bh / H;
-    const LongType h = bh % H;
-    const LongType partStride = PartRows * columnsPerBlock + kGdrRegTilePadElems<T>;
+    const int tiles = static_cast<int>(D_v / columnsPerBlock);
+    const int bh = static_cast<int>(blockIdx.x) / tiles;
+    if (bh >= static_cast<int>(B * H)) return;
+    const int dvBegin = (static_cast<int>(blockIdx.x) % tiles) * static_cast<int>(columnsPerBlock);
+    const int b = bh / static_cast<int>(H);
+    const int h = bh % static_cast<int>(H);
+    const int partStride = PartRows * static_cast<int>(columnsPerBlock) + static_cast<int>(kGdrRegTilePadElems<T>);
 
     extern __shared__ SD_ALIGN32 unsigned char gatedDeltaSharedStorage[];
     T* tileState = reinterpret_cast<T*>(gatedDeltaSharedStorage);
-    const LongType tilePlaneElems = static_cast<LongType>(Parts) * partStride;
+    const int tilePlaneElems = Parts * partStride;
     AccT* const sharedKVBase = reinterpret_cast<AccT*>(
         gatedDeltaSharedStorage + gdrSplitRegTileBytes<T>(Parts, PartRows, columnsPerBlock));
-    const LongType headOffset = (b * H + h) * kDepth * D_v;
+    const LongType headOffset = static_cast<LongType>(bh) * kDepth * D_v;
     constexpr int kMaxPrestageSteps = 8;
     __shared__ AccT expGateShared[kMaxPrestageSteps];
     __shared__ AccT betaShared[kMaxPrestageSteps];
@@ -919,11 +923,11 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     const unsigned int laneId = threadIdx.x & 31u;
 
     const int part = static_cast<int>(threadIdx.x % Parts);
-    const LongType c = threadIdx.x / Parts;
-    const LongType dv = dvBegin + c;
+    const int c = static_cast<int>(threadIdx.x / Parts);
+    const int dv = dvBegin + c;
     const int firstRow = part * PartRows;
     auto tilePlane = [&](int slot) -> T* {
-        return tileState + static_cast<LongType>(slot) * tilePlaneElems;
+        return tileState + slot * tilePlaneElems;
     };
     auto columnSlot = [&](int slot) -> T* {
         return tilePlane(slot) + part * partStride + c;
@@ -967,11 +971,13 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     auto qStepSlot = [&](int slot) -> AccT* {
         return kvBase + static_cast<LongType>(slot) * (2 * kDepth) + kDepth;
     };
-    const LongType qkHead = h / qkGroup;
-    const T* const qHeadBase = q + b * qS0 + qkHead * qS2;
-    const T* const kHeadBase = k + b * kS0 + qkHead * kS2;
-    const T* const vHeadBase = v + b * vS0 + h * vS2 + dv * vS3;
-    T* const oHeadBase = out + b * oS0 + h * oS2 + dv * oS3;
+    const int qkHead = h / static_cast<int>(qkGroup);
+    const T* const qHeadBase = q + static_cast<LongType>(b) * qS0 + static_cast<LongType>(qkHead) * qS2;
+    const T* const kHeadBase = k + static_cast<LongType>(b) * kS0 + static_cast<LongType>(qkHead) * kS2;
+    const T* const vHeadBase = v + static_cast<LongType>(b) * vS0 + static_cast<LongType>(h) * vS2 +
+                               static_cast<LongType>(dv) * vS3;
+    T* const oHeadBase = out + static_cast<LongType>(b) * oS0 + static_cast<LongType>(h) * oS2 +
+                         static_cast<LongType>(dv) * oS3;
 
     auto stageStepInputs = [&](LongType step, int slot) {
         const bool stepUpdates = step < effectiveLen;
@@ -1244,9 +1250,9 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
         }
         __syncthreads();
         for (int row = wordRow; row < kDepth; row += rowStep) {
-            *reinterpret_cast<uint4*>(
-                stateTarget + headOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn) =
-                *reinterpret_cast<const uint4*>(sharedRowSlot(tileSlot, row) + wordColumn);
+            gatedDeltaStreamStoreWord(
+                stateTarget + headOffset + static_cast<LongType>(row) * D_v + dvBegin + wordColumn,
+                *reinterpret_cast<const uint4*>(sharedRowSlot(tileSlot, row) + wordColumn));
         }
         return;
     }
