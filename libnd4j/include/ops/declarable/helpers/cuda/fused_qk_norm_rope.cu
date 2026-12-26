@@ -341,6 +341,33 @@ SD_KERNEL void fusedQkNormRopePairKernel(
 // elements/lane), folds sumSq in the exact device::blockReduceSum 8-warp tree order, pairs
 // (v[ps], v[ps + halfSlices]) directly in-register with zero shared memory and zero __syncthreads(),
 // and reuses sincosf(pos * invFreq) across up to 8 heads of the same token position during prefill.
+template <typename T, typename AccT>
+SD_DEVICE SD_INLINE T qkNormRoundToT(AccT v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same<AccT, float>::value) {
+#if defined(HAS_BFLOAT16)
+    if constexpr (std::is_same<T, bfloat16>::value) {
+      uint16_t raw;
+      asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(raw) : "f"(v));
+      T out;
+      memcpy(&out, &raw, sizeof(raw));
+      return out;
+    }
+#endif
+#if defined(HAS_FLOAT16)
+    if constexpr (std::is_same<T, float16>::value) {
+      uint16_t raw;
+      asm("cvt.rn.f16.f32 %0, %1;" : "=h"(raw) : "f"(v));
+      T out;
+      memcpy(&out, &raw, sizeof(raw));
+      return out;
+    }
+#endif
+  }
+#endif
+  return static_cast<T>(v);
+}
+
 template <typename T, typename G, typename P, int MAX_SLICES, bool SINGLE_WARP = false>
 SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fusedQkNormRopePairWarpKernel(
     const T* qIn, const G* __restrict__ gQ, T* qOut,
@@ -463,12 +490,14 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
       const bool useVec128 = kVecHalf2 && (headDim == MAX_SLICES * 32) &&
                              ((reinterpret_cast<uintptr_t>(xRow) & 15u) == 0u) &&
                              ((reinterpret_cast<uintptr_t>(zRow) & 15u) == 0u);
+      const bool streamPrefill = (!SINGLE_WARP) && (totalTokens >= 64);
       if constexpr (kVecHalf2) {
         if (useVec128) {
+          const uint4* xU4 = reinterpret_cast<const uint4*>(xRow + (lane << 3));
           if constexpr (MAX_SLICES == 8) {
-            sWarpU4[lane] = __ldg(reinterpret_cast<const uint4*>(xRow + (lane << 3)));
+            sWarpU4[lane] = streamPrefill ? __ldcs(xU4) : __ldg(xU4);
           } else {
-            if (lane < 16) sWarpU4[lane] = __ldg(reinterpret_cast<const uint4*>(xRow + (lane << 3)));
+            if (lane < 16) sWarpU4[lane] = streamPrefill ? __ldcs(xU4) : __ldg(xU4);
           }
           __syncwarp();
         }
@@ -508,13 +537,13 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
         if (ps < halfSlices) {
           const int cFirst = ps * 32 + lane;
           const int cSecond = (ps + halfSlices) * 32 + lane;
-          const T a = static_cast<T>(static_cast<NormAccT>(inSrc[cFirst]) * invVal * loadGamma(cFirst));
-          const T bVal = static_cast<T>(static_cast<NormAccT>(inSrc[cSecond]) * invVal * loadGamma(cSecond));
+          const T a = qkNormRoundToT<T>(static_cast<NormAccT>(inSrc[cFirst]) * invVal * loadGamma(cFirst));
+          const T bVal = qkNormRoundToT<T>(static_cast<NormAccT>(inSrc[cSecond]) * invVal * loadGamma(cSecond));
           RopeAccT outFirst, outSecond;
           ropeRotatePair<RopeAccT>(static_cast<RopeAccT>(a), static_cast<RopeAccT>(bVal),
                                    cosReg[ps], sinReg[ps], outFirst, outSecond);
-          outDst[cFirst] = static_cast<T>(outFirst);
-          outDst[cSecond] = static_cast<T>(outSecond);
+          outDst[cFirst] = qkNormRoundToT<T>(outFirst);
+          outDst[cSecond] = qkNormRoundToT<T>(outSecond);
         }
       }
       const int rotSlices = halfSlices * 2;
@@ -524,7 +553,7 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
           if (ts >= rotSlices) {
             const int c = ts * 32 + lane;
             if (useVec128 || c < headDim) {
-              outDst[c] = static_cast<T>(static_cast<NormAccT>(inSrc[c]) * invVal * loadGamma(c));
+              outDst[c] = qkNormRoundToT<T>(static_cast<NormAccT>(inSrc[c]) * invVal * loadGamma(c));
             }
           }
         }
@@ -532,10 +561,21 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
       if constexpr (kVecHalf2) {
         if (useVec128) {
           __syncwarp();
+          uint4* zU4 = reinterpret_cast<uint4*>(zRow + (lane << 3));
           if constexpr (MAX_SLICES == 8) {
-            *reinterpret_cast<uint4*>(zRow + (lane << 3)) = sWarpU4[lane];
+            if (streamPrefill) {
+              __stcs(zU4, sWarpU4[lane]);
+            } else {
+              *zU4 = sWarpU4[lane];
+            }
           } else {
-            if (lane < 16) *reinterpret_cast<uint4*>(zRow + (lane << 3)) = sWarpU4[lane];
+            if (lane < 16) {
+              if (streamPrefill) {
+                __stcs(zU4, sWarpU4[lane]);
+              } else {
+                *zU4 = sWarpU4[lane];
+              }
+            }
           }
           __syncwarp();
         }

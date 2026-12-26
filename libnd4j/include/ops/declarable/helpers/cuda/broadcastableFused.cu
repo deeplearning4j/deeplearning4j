@@ -53,8 +53,18 @@ SD_KERNEL __launch_bounds__(256, 6) static void addContiguousKernel(const void* 
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
+      const uintptr_t xAddr = reinterpret_cast<uintptr_t>(vx);
+      const uintptr_t yAddr = reinterpret_cast<uintptr_t>(vy);
+      const uintptr_t zAddr = reinterpret_cast<uintptr_t>(vz);
+      const size_t totalBytes = static_cast<size_t>(len) * sizeof(T);
+      auto exactOrDisjoint = [&](uintptr_t a, uintptr_t b) -> bool {
+        if (a == b) return true;
+        return (a > b) ? ((a - b) >= totalBytes) : ((b - a) >= totalBytes);
+      };
       const bool aliased = (vx == vz) || (vy == vz);
-      const bool streamLarge = !aliased && vecLen >= 8192;
+      // Exact in-place (vx == vz or vy == vz) is strictly read-before-write per thread at index i,
+      // so streaming __ldcs/__stcs is safe whenever buffers do not partially overlap at a non-zero offset.
+      const bool streamLarge = (vecLen >= 8192) && exactOrDisjoint(xAddr, zAddr) && exactOrDisjoint(yAddr, zAddr);
 #if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
       if constexpr (std::is_same<T, float16>::value) {
         if (streamLarge) {
@@ -275,8 +285,18 @@ SD_KERNEL __launch_bounds__(256, 6) static void multiplyContiguousKernel(const v
       const uint4* xVec = reinterpret_cast<const uint4*>(vx);
       const uint4* yVec = reinterpret_cast<const uint4*>(vy);
       uint4* zVec = reinterpret_cast<uint4*>(vz);
+      const uintptr_t xAddr = reinterpret_cast<uintptr_t>(vx);
+      const uintptr_t yAddr = reinterpret_cast<uintptr_t>(vy);
+      const uintptr_t zAddr = reinterpret_cast<uintptr_t>(vz);
+      const size_t totalBytes = static_cast<size_t>(len) * sizeof(T);
+      auto exactOrDisjoint = [&](uintptr_t a, uintptr_t b) -> bool {
+        if (a == b) return true;
+        return (a > b) ? ((a - b) >= totalBytes) : ((b - a) >= totalBytes);
+      };
       const bool aliased = (vx == vz) || (vy == vz);
-      const bool streamLarge = !aliased && vecLen >= 8192;
+      // Exact in-place (vx == vz or vy == vz) is strictly read-before-write per thread at index i,
+      // so streaming __ldcs/__stcs is safe whenever buffers do not partially overlap at a non-zero offset.
+      const bool streamLarge = (vecLen >= 8192) && exactOrDisjoint(xAddr, zAddr) && exactOrDisjoint(yAddr, zAddr);
 #if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
       if constexpr (std::is_same<T, float16>::value) {
         if (streamLarge) {
