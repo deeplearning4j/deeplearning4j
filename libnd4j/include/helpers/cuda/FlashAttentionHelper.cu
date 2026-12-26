@@ -7925,19 +7925,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   const int g1 = validQ1 ? (qIdx1 - qRow1 * G) : 0;
   const LongType qHead0 = h0 + static_cast<LongType>(g0);
   const LongType qHead1 = h0 + static_cast<LongType>(g1);
-  const LongType qPos0 = validQ0 ? cacheWindow.queryPosition(static_cast<LongType>(qRow0)) : 0;
-  const LongType qPos1 = validQ1 ? cacheWindow.queryPosition(static_cast<LongType>(qRow1)) : 0;
   const int hDim = static_cast<int>(headDim);
   const int vDim = static_cast<int>(valueDim);
 
   const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + static_cast<LongType>(qRow0) * qStride1 + qHead0 * qStride2) : nullptr;
   const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + static_cast<LongType>(qRow1) * qStride1 + qHead1 * qStride2) : nullptr;
-  const B* biasRow0 = (validQ0 && attnBias != nullptr)
-      ? (attnBias + batchIdx * biasStride0 + qHead0 * biasStride1 + static_cast<LongType>(qRow0) * biasStride2)
-      : nullptr;
-  const B* biasRow1 = (validQ1 && attnBias != nullptr)
-      ? (attnBias + batchIdx * biasStride0 + qHead1 * biasStride1 + static_cast<LongType>(qRow1) * biasStride2)
-      : nullptr;
 
   extern __shared__ char sharedMem[];
   uint16_t* sK = reinterpret_cast<uint16_t*>(sharedMem);
@@ -8127,6 +8119,14 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
         }
       }
     } else {
+      const LongType qPos0 = validQ0 ? cacheWindow.queryPosition(static_cast<LongType>(qRow0)) : 0;
+      const LongType qPos1 = validQ1 ? cacheWindow.queryPosition(static_cast<LongType>(qRow1)) : 0;
+      const B* biasRow0 = (validQ0 && attnBias != nullptr)
+          ? (attnBias + batchIdx * biasStride0 + qHead0 * biasStride1 + static_cast<LongType>(qRow0) * biasStride2)
+          : nullptr;
+      const B* biasRow1 = (validQ1 && attnBias != nullptr)
+          ? (attnBias + batchIdx * biasStride0 + qHead1 * biasStride1 + static_cast<LongType>(qRow1) * biasStride2)
+          : nullptr;
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; ++nt) {
         const int col0 = nt * 8 + tid * 2;
@@ -8511,19 +8511,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   const int g1 = validQ1 ? (qIdx1 - qRow1 * G) : 0;
   const LongType qHead0 = h0 + static_cast<LongType>(g0);
   const LongType qHead1 = h0 + static_cast<LongType>(g1);
-  const LongType qPos0 = validQ0 ? cacheWindow.queryPosition(static_cast<LongType>(qRow0)) : 0;
-  const LongType qPos1 = validQ1 ? cacheWindow.queryPosition(static_cast<LongType>(qRow1)) : 0;
   const int hDim = static_cast<int>(headDim);
   const int vDim = static_cast<int>(valueDim);
 
   const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + static_cast<LongType>(qRow0) * qStride1 + qHead0 * qStride2) : nullptr;
   const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + static_cast<LongType>(qRow1) * qStride1 + qHead1 * qStride2) : nullptr;
-  const B* biasRow0 = (validQ0 && attnBias != nullptr)
-      ? (attnBias + batchIdx * biasStride0 + qHead0 * biasStride1 + static_cast<LongType>(qRow0) * biasStride2)
-      : nullptr;
-  const B* biasRow1 = (validQ1 && attnBias != nullptr)
-      ? (attnBias + batchIdx * biasStride0 + qHead1 * biasStride1 + static_cast<LongType>(qRow1) * biasStride2)
-      : nullptr;
 
   const bool sameKV =
       (reinterpret_cast<uintptr_t>(Kbase) == reinterpret_cast<uintptr_t>(Vbase)) &&
@@ -8715,6 +8707,14 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
         }
       }
     } else {
+      const LongType qPos0 = validQ0 ? cacheWindow.queryPosition(static_cast<LongType>(qRow0)) : 0;
+      const LongType qPos1 = validQ1 ? cacheWindow.queryPosition(static_cast<LongType>(qRow1)) : 0;
+      const B* biasRow0 = (validQ0 && attnBias != nullptr)
+          ? (attnBias + batchIdx * biasStride0 + qHead0 * biasStride1 + static_cast<LongType>(qRow0) * biasStride2)
+          : nullptr;
+      const B* biasRow1 = (validQ1 && attnBias != nullptr)
+          ? (attnBias + batchIdx * biasStride0 + qHead1 * biasStride1 + static_cast<LongType>(qRow1) * biasStride2)
+          : nullptr;
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; ++nt) {
         const int col0 = nt * 8 + tid * 2;
