@@ -160,8 +160,88 @@ SD_DEVICE SD_INLINE float denseRowVecDot8(const uint4 a, const uint4 b, float ac
   return acc;
 }
 
+template <typename InT>
+SD_DEVICE SD_INLINE void denseRowVecUnpack8(const uint4 a, float (&af)[8]) {
+#if defined(HAS_FLOAT16)
+  if constexpr (std::is_same<InT, float16>::value) {
+    const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&a.x));
+    const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&a.y));
+    const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&a.z));
+    const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&a.w));
+    af[0] = a01.x; af[1] = a01.y; af[2] = a23.x; af[3] = a23.y;
+    af[4] = a45.x; af[5] = a45.y; af[6] = a67.x; af[7] = a67.y;
+    return;
+  }
+#endif
+#if defined(HAS_BFLOAT16)
+  if constexpr (std::is_same<InT, bfloat16>::value) {
+    af[0] = __uint_as_float((a.x & 0xFFFFu) << 16);
+    af[1] = __uint_as_float(a.x & 0xFFFF0000u);
+    af[2] = __uint_as_float((a.y & 0xFFFFu) << 16);
+    af[3] = __uint_as_float(a.y & 0xFFFF0000u);
+    af[4] = __uint_as_float((a.z & 0xFFFFu) << 16);
+    af[5] = __uint_as_float(a.z & 0xFFFF0000u);
+    af[6] = __uint_as_float((a.w & 0xFFFFu) << 16);
+    af[7] = __uint_as_float(a.w & 0xFFFF0000u);
+    return;
+  }
+#endif
+}
+
+template <typename InT>
+SD_DEVICE SD_INLINE float denseRowVecDot8Preunpacked(const float (&af)[8], const uint4 b, float acc) {
+#if defined(HAS_FLOAT16)
+  if constexpr (std::is_same<InT, float16>::value) {
+    const float2 b01 = __half22float2(*reinterpret_cast<const __half2*>(&b.x));
+    acc = fmaf(af[0], b01.x, acc);
+    acc = fmaf(af[1], b01.y, acc);
+    const float2 b23 = __half22float2(*reinterpret_cast<const __half2*>(&b.y));
+    acc = fmaf(af[2], b23.x, acc);
+    acc = fmaf(af[3], b23.y, acc);
+    const float2 b45 = __half22float2(*reinterpret_cast<const __half2*>(&b.z));
+    acc = fmaf(af[4], b45.x, acc);
+    acc = fmaf(af[5], b45.y, acc);
+    const float2 b67 = __half22float2(*reinterpret_cast<const __half2*>(&b.w));
+    acc = fmaf(af[6], b67.x, acc);
+    acc = fmaf(af[7], b67.y, acc);
+    return acc;
+  }
+#endif
+#if defined(HAS_BFLOAT16)
+  if constexpr (std::is_same<InT, bfloat16>::value) {
+    acc = fmaf(af[0], __uint_as_float((b.x & 0xFFFFu) << 16), acc);
+    acc = fmaf(af[1], __uint_as_float(b.x & 0xFFFF0000u),      acc);
+    acc = fmaf(af[2], __uint_as_float((b.y & 0xFFFFu) << 16), acc);
+    acc = fmaf(af[3], __uint_as_float(b.y & 0xFFFF0000u),      acc);
+    acc = fmaf(af[4], __uint_as_float((b.z & 0xFFFFu) << 16), acc);
+    acc = fmaf(af[5], __uint_as_float(b.z & 0xFFFF0000u),      acc);
+    acc = fmaf(af[6], __uint_as_float((b.w & 0xFFFFu) << 16), acc);
+    acc = fmaf(af[7], __uint_as_float(b.w & 0xFFFF0000u),      acc);
+    return acc;
+  }
+#endif
+  return acc;
+}
+
+template <typename OutT>
+SD_DEVICE SD_INLINE OutT denseRowVecConvertOut(float sum) {
+#if defined(HAS_BFLOAT16) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  if constexpr (std::is_same<OutT, bfloat16>::value) {
+    uint16_t bits;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(bits) : "f"(sum));
+    bfloat16 out;
+    out._data = bits;
+    return out;
+  }
+#endif
+  return static_cast<OutT>(sum);
+}
+
+// 4-rows-per-warp (16 output rows/block) 128-bit streaming GEMV: reads activation a ONCE per 4
+// weight rows (4x lower L2 traffic and 4x fewer activation unpacks vs 1-row-per-warp, keeping 4
+// independent __ldcs streaming weight rows = 2 KB in flight per warp).
 template <typename InT, typename OutT>
-SD_KERNEL __launch_bounds__(128, 4) void denseRowVecGemv128Kernel(
+SD_KERNEL __launch_bounds__(128, 6) void denseRowVecGemv128Kernel(
     const InT* __restrict__ a,
     const InT* __restrict__ b,
     OutT* __restrict__ c,
@@ -170,33 +250,73 @@ SD_KERNEL __launch_bounds__(128, 4) void denseRowVecGemv128Kernel(
     LongType lda) {
   const int warpId = static_cast<int>(threadIdx.x) >> 5;
   const int laneId = static_cast<int>(threadIdx.x) & 31;
-  const LongType n = static_cast<LongType>(blockIdx.x) * 4 + warpId;
-  if (n >= N) return;
+  const LongType n0 = (static_cast<LongType>(blockIdx.x) * 4 + warpId) * 4;
+  if (n0 >= N) return;
 
   const uint4* aVec = reinterpret_cast<const uint4*>(a);
-  const uint4* bVec = reinterpret_cast<const uint4*>(b + n * lda);
   const LongType kVec = K >> 3;
+  const LongType ldaVec = lda >> 3;
+  const uint4* bVec0 = reinterpret_cast<const uint4*>(b) + n0 * ldaVec;
 
+  if (n0 + 3 < N) {
+    const uint4* bVec1 = bVec0 + ldaVec;
+    const uint4* bVec2 = bVec1 + ldaVec;
+    const uint4* bVec3 = bVec2 + ldaVec;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    for (LongType kv = laneId; kv < kVec; kv += 32) {
+      const uint4 av = __ldg(aVec + kv);
+      const uint4 bv0 = __ldcs(bVec0 + kv);
+      const uint4 bv1 = __ldcs(bVec1 + kv);
+      const uint4 bv2 = __ldcs(bVec2 + kv);
+      const uint4 bv3 = __ldcs(bVec3 + kv);
+      float af[8];
+      denseRowVecUnpack8<InT>(av, af);
+      acc0 = denseRowVecDot8Preunpacked<InT>(af, bv0, acc0);
+      acc1 = denseRowVecDot8Preunpacked<InT>(af, bv1, acc1);
+      acc2 = denseRowVecDot8Preunpacked<InT>(af, bv2, acc2);
+      acc3 = denseRowVecDot8Preunpacked<InT>(af, bv3, acc3);
+    }
+    const float sum0 = sd::device::warpReduceSum<float>(acc0);
+    const float sum1 = sd::device::warpReduceSum<float>(acc1);
+    const float sum2 = sd::device::warpReduceSum<float>(acc2);
+    const float sum3 = sd::device::warpReduceSum<float>(acc3);
+    if (laneId == 0) {
+      c[n0 + 0] = denseRowVecConvertOut<OutT>(sum0);
+      c[n0 + 1] = denseRowVecConvertOut<OutT>(sum1);
+      c[n0 + 2] = denseRowVecConvertOut<OutT>(sum2);
+      c[n0 + 3] = denseRowVecConvertOut<OutT>(sum3);
+    }
+    return;
+  }
+
+  // Tail warp (1..3 remaining output rows).
+  const int rem = static_cast<int>(N - n0);
+  const uint4* bVec1 = rem > 1 ? (bVec0 + ldaVec) : bVec0;
+  const uint4* bVec2 = rem > 2 ? (bVec1 + ldaVec) : bVec0;
   float acc0 = 0.0f;
   float acc1 = 0.0f;
-  LongType kv = 0;
-  for (; kv + 64 <= kVec; kv += 64) {
-    const uint4 av0 = __ldg(aVec + kv + laneId);
-    const uint4 bv0 = __ldcs(bVec + kv + laneId);
-    const uint4 av1 = __ldg(aVec + kv + 32 + laneId);
-    const uint4 bv1 = __ldcs(bVec + kv + 32 + laneId);
-    acc0 = denseRowVecDot8<InT>(av0, bv0, acc0);
-    acc1 = denseRowVecDot8<InT>(av1, bv1, acc1);
+  float acc2 = 0.0f;
+  for (LongType kv = laneId; kv < kVec; kv += 32) {
+    const uint4 av = __ldg(aVec + kv);
+    const uint4 bv0 = __ldcs(bVec0 + kv);
+    const uint4 bv1 = rem > 1 ? __ldcs(bVec1 + kv) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 bv2 = rem > 2 ? __ldcs(bVec2 + kv) : make_uint4(0u, 0u, 0u, 0u);
+    float af[8];
+    denseRowVecUnpack8<InT>(av, af);
+    acc0 = denseRowVecDot8Preunpacked<InT>(af, bv0, acc0);
+    if (rem > 1) acc1 = denseRowVecDot8Preunpacked<InT>(af, bv1, acc1);
+    if (rem > 2) acc2 = denseRowVecDot8Preunpacked<InT>(af, bv2, acc2);
   }
-  for (; kv + laneId < kVec; kv += 32) {
-    const uint4 av = __ldg(aVec + kv + laneId);
-    const uint4 bv = __ldcs(bVec + kv + laneId);
-    acc0 = denseRowVecDot8<InT>(av, bv, acc0);
-  }
-
-  const float sum = sd::device::warpReduceSum<float>(acc0 + acc1);
+  const float sum0 = sd::device::warpReduceSum<float>(acc0);
+  const float sum1 = rem > 1 ? sd::device::warpReduceSum<float>(acc1) : 0.0f;
+  const float sum2 = rem > 2 ? sd::device::warpReduceSum<float>(acc2) : 0.0f;
   if (laneId == 0) {
-    c[n] = static_cast<OutT>(sum);
+    c[n0 + 0] = denseRowVecConvertOut<OutT>(sum0);
+    if (rem > 1) c[n0 + 1] = denseRowVecConvertOut<OutT>(sum1);
+    if (rem > 2) c[n0 + 2] = denseRowVecConvertOut<OutT>(sum2);
   }
 }
 
@@ -4405,7 +4525,7 @@ NDArray* MmulHelper::mmulMxM(NDArray* A, NDArray* B, NDArray* C, double alpha, d
        } else if (tl_cublasGapStreamReady) {
          cublasGetStream_v2(*handle, &gemvStream);
        }
-       const dim3 gemvGrid(static_cast<unsigned int>((N + 3) / 4), 1, 1);
+       const dim3 gemvGrid(static_cast<unsigned int>((N + 15) / 16), 1, 1);
        const dim3 gemvBlock(128, 1, 1);
 #if defined(HAS_FLOAT16)
        if (typeHalfFloat) {

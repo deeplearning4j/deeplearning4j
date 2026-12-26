@@ -10392,10 +10392,15 @@ void fusedGQADecodeCuda(
 //////////////////////////////////////////////////////////////////////////////
 // The row-inline scale of a cache row follows its codeBytes (headDim, or ceil(headDim / 2) for INT4).
 static SD_DEVICE SD_INLINE float int8KvRowScale(const int8_t* row, LongType codeBytes, const float* separateScale) {
-  if (separateScale != nullptr) return *separateScale;
-  // A row-inline scale sits at an arbitrary byte offset, so read it without assuming alignment.
+  if (separateScale != nullptr) return __ldg(separateScale);
+  // Row-inline scales at 4-byte-aligned offsets (all headDim % 4 == 0 for INT8/FP8) use a single 32-bit __ldg;
+  // unaligned offsets (e.g. odd INT4 byte widths) fall back to byte-safe memcpy.
+  const int8_t* ptr = row + codeBytes;
+  if ((reinterpret_cast<uintptr_t>(ptr) & 3u) == 0u) {
+    return __ldg(reinterpret_cast<const float*>(ptr));
+  }
   float rowScale;
-  memcpy(&rowScale, row + codeBytes, sizeof(float));
+  memcpy(&rowScale, ptr, sizeof(float));
   return rowScale;
 }
 
@@ -11428,8 +11433,15 @@ static SD_DEVICE SD_INLINE bool stageGqaMmaQuantRowsSwizzled(
           const float rowScale = int8KvRowScale(
               rowPtr, dim, scaleBase != nullptr ? (scaleBase + kvIdx * scaleRowStride) : nullptr);
           const int8_t* src = rowPtr + c * 8;
-          const uint32_t p0 = __ldcs(reinterpret_cast<const uint32_t*>(src));
-          const uint32_t p1 = __ldcs(reinterpret_cast<const uint32_t*>(src + 4));
+          uint32_t p0, p1;
+          if ((reinterpret_cast<uintptr_t>(src) & 7u) == 0u) {
+            const uint2 packed8 = __ldg(reinterpret_cast<const uint2*>(src));
+            p0 = packed8.x;
+            p1 = packed8.y;
+          } else {
+            p0 = __ldg(reinterpret_cast<const uint32_t*>(src));
+            p1 = __ldg(reinterpret_cast<const uint32_t*>(src + 4));
+          }
           float v0, v1, v2, v3, v4, v5, v6, v7;
           flashDecodeQuant4(p0, sLut, fp8Format, v0, v1, v2, v3);
           flashDecodeQuant4(p1, sLut, fp8Format, v4, v5, v6, v7);
@@ -11511,7 +11523,7 @@ static SD_DEVICE SD_INLINE bool stageGqaMmaQuantRowsSwizzled(
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
         const int col = colBase + i;
-        vals[i] = (col < dim) ? (flashDecodeQuant1(__ldcs(rowPtr + col), sLut, fp8Format) * rowScale) : 0.0f;
+        vals[i] = (col < dim) ? (flashDecodeQuant1(__ldg(rowPtr + col), sLut, fp8Format) * rowScale) : 0.0f;
       }
       *reinterpret_cast<uint4*>(dstChunk) = make_uint4(
           mmaPackPair<UseBf16>(vals[0], vals[1]), mmaPackPair<UseBf16>(vals[2], vals[3]),
@@ -12195,7 +12207,10 @@ static void fusedGQADecodeQuantisedLauncher(
             : seqKV;
         const LongType effectiveSeqKV = (maxActiveKV < seqKV) ? maxActiveKV : seqKV;
         const int maxSplitCap = (workUnits * 32 <= smCount) ? 128 : 64;
-        const int targetBlocks = smCount * 6 > 128 ? smCount * 6 : 128;
+        // Match actual SM residency (5 CTAs/SM for <=4 GQA heads at D<=128, 4 CTAs/SM otherwise)
+        // so long-context quantized decode executes in 1 full wave without a starved tail wave.
+        const int ctasPerSm = (headDim <= 128 && headsPerKvHead <= 4) ? 5 : 4;
+        const int targetBlocks = smCount * ctasPerSm > 128 ? smCount * ctasPerSm : 128;
         const int maxBySeq = static_cast<int>(effectiveSeqKV / 64 < maxSplitCap ? effectiveSeqKV / 64 : maxSplitCap);
         const int desired = static_cast<int>(targetBlocks / workUnits);
         int numSplits = desired < maxBySeq ? desired : maxBySeq;
