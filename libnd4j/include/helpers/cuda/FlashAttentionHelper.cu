@@ -6102,35 +6102,54 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       sAcc[nt][3] = 0.0f;
     }
 
-#pragma unroll
-    for (int kt = 0; kt < D_TILES; ++kt) {
-      uint32_t a0, a1, a2, a3;
-      if constexpr (kStageQInSmem) {
+    if constexpr (kStageQInSmem) {
+#pragma unroll 2
+      for (int kt = 0; kt < D_TILES; ++kt) {
+        uint32_t a0, a1, a2, a3;
         const int qRow = warpId * 16 + (ldMatIdx & 1) * 8 + ldRowInMat;
         const int qChunk = kt * 2 + (ldMatIdx >> 1);
         const uint16_t* qPtr = sQ + qRow * PADDED_DIM + mmaSwizzleChunk(qRow, qChunk) * 8;
         ldmatrixX4(a0, a1, a2, a3, qPtr);
-      } else {
-        a0 = qReg[kt][0];
-        a1 = qReg[kt][1];
-        a2 = qReg[kt][2];
-        a3 = qReg[kt][3];
-      }
-      const int kChunk = kt * 2 + (ldMatIdx & 1);
+        const int kChunk = kt * 2 + (ldMatIdx & 1);
 #pragma unroll
-      for (int nt = 0; nt < S_NTILES; nt += 2) {
-        const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
-        const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
-        uint32_t b0_0, b1_0, b0_1, b1_1;
-        ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
-        mmaM16N8K16<UseBf16>(
-            sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
-            a0, a1, a2, a3, b0_0, b1_0,
-            sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3]);
-        mmaM16N8K16<UseBf16>(
-            sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3],
-            a0, a1, a2, a3, b0_1, b1_1,
-            sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3]);
+        for (int nt = 0; nt < S_NTILES; nt += 2) {
+          const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
+          const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
+          uint32_t b0_0, b1_0, b0_1, b1_1;
+          ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
+              a0, a1, a2, a3, b0_0, b1_0,
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3]);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3],
+              a0, a1, a2, a3, b0_1, b1_1,
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int kt = 0; kt < D_TILES; ++kt) {
+        const uint32_t a0 = qReg[kt][0];
+        const uint32_t a1 = qReg[kt][1];
+        const uint32_t a2 = qReg[kt][2];
+        const uint32_t a3 = qReg[kt][3];
+        const int kChunk = kt * 2 + (ldMatIdx & 1);
+#pragma unroll
+        for (int nt = 0; nt < S_NTILES; nt += 2) {
+          const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
+          const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
+          uint32_t b0_0, b1_0, b0_1, b1_1;
+          ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
+              a0, a1, a2, a3, b0_0, b1_0,
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3]);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3],
+              a0, a1, a2, a3, b0_1, b1_1,
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3]);
+        }
       }
     }
 
@@ -6577,10 +6596,6 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
-  const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + q0 * qStride1 + qHead * qStride2) : nullptr;
-  const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + q1 * qStride1 + qHead * qStride2) : nullptr;
-  T* O0 = validQ0 ? (output + batchIdx * oStride0 + q0 * oStride1 + qHead * oStride2) : nullptr;
-  T* O1 = validQ1 ? (output + batchIdx * oStride0 + q1 * oStride1 + qHead * oStride2) : nullptr;
   const KV* Kbase = key + batchIdx * kStride0 + kvHead * kStride2;
   const KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
   const T* currentKBase = validCurrentWindow
@@ -6641,6 +6656,8 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     cpAsyncWaitGroup<0>();
     __syncthreads();
   } else {
+    const T* Q0 = validQ0 ? (query + batchIdx * qStride0 + q0 * qStride1 + qHead * qStride2) : nullptr;
+    const T* Q1 = validQ1 ? (query + batchIdx * qStride0 + q1 * qStride1 + qHead * qStride2) : nullptr;
 #pragma unroll
     for (int kt = 0; kt < D_HALF_TILES; ++kt) {
       const int cLo = dOffset + kt * 16 + tid * 2;
@@ -6739,35 +6756,54 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       sAcc[nt][3] = 0.0f;
     }
 
-#pragma unroll
-    for (int kt = 0; kt < D_HALF_TILES; ++kt) {
-      uint32_t a0, a1, a2, a3;
-      if constexpr (kStageQInSmem) {
+    if constexpr (kStageQInSmem) {
+#pragma unroll 2
+      for (int kt = 0; kt < D_HALF_TILES; ++kt) {
+        uint32_t a0, a1, a2, a3;
         const int qRow = qGroup * 16 + (ldMatIdx & 1) * 8 + ldRowInMat;
         const int qChunk = dChunkOffset + kt * 2 + (ldMatIdx >> 1);
         const uint16_t* qPtr = sQ + qRow * PADDED_DIM + mmaSwizzleChunk(qRow, qChunk) * 8;
         ldmatrixX4(a0, a1, a2, a3, qPtr);
-      } else {
-        a0 = qReg[kt][0];
-        a1 = qReg[kt][1];
-        a2 = qReg[kt][2];
-        a3 = qReg[kt][3];
-      }
-      const int kChunk = dChunkOffset + kt * 2 + (ldMatIdx & 1);
+        const int kChunk = dChunkOffset + kt * 2 + (ldMatIdx & 1);
 #pragma unroll
-      for (int nt = 0; nt < S_NTILES; nt += 2) {
-        const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
-        const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
-        uint32_t b0_0, b1_0, b0_1, b1_1;
-        ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
-        mmaM16N8K16<UseBf16>(
-            sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
-            a0, a1, a2, a3, b0_0, b1_0,
-            sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3]);
-        mmaM16N8K16<UseBf16>(
-            sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3],
-            a0, a1, a2, a3, b0_1, b1_1,
-            sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3]);
+        for (int nt = 0; nt < S_NTILES; nt += 2) {
+          const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
+          const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
+          uint32_t b0_0, b1_0, b0_1, b1_1;
+          ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
+              a0, a1, a2, a3, b0_0, b1_0,
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3]);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3],
+              a0, a1, a2, a3, b0_1, b1_1,
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3]);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int kt = 0; kt < D_HALF_TILES; ++kt) {
+        const uint32_t a0 = qReg[kt][0];
+        const uint32_t a1 = qReg[kt][1];
+        const uint32_t a2 = qReg[kt][2];
+        const uint32_t a3 = qReg[kt][3];
+        const int kChunk = dChunkOffset + kt * 2 + (ldMatIdx & 1);
+#pragma unroll
+        for (int nt = 0; nt < S_NTILES; nt += 2) {
+          const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
+          const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
+          uint32_t b0_0, b1_0, b0_1, b1_1;
+          ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
+              a0, a1, a2, a3, b0_0, b1_0,
+              sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3]);
+          mmaM16N8K16<UseBf16>(
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3],
+              a0, a1, a2, a3, b0_1, b1_1,
+              sAcc[nt + 1][0], sAcc[nt + 1][1], sAcc[nt + 1][2], sAcc[nt + 1][3]);
+        }
       }
     }
 
@@ -7034,6 +7070,8 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   }
 
   // Step 6: Finalize output scale and write this warp's 256-dim half to O directly from registers.
+  T* O0 = validQ0 ? (output + batchIdx * oStride0 + q0 * oStride1 + qHead * oStride2) : nullptr;
+  T* O1 = validQ1 ? (output + batchIdx * oStride0 + q1 * oStride1 + qHead * oStride2) : nullptr;
   const float outScale0 = validQ0 ? kernelspec::onlineSoftmaxOutputScale(softmax, rowSum0, normalizeBeforePv) : 0.0f;
   const float outScale1 = validQ1 ? kernelspec::onlineSoftmaxOutputScale(softmax, rowSum1, normalizeBeforePv) : 0.0f;
   const LongType gateRow0 = (outputGate.gateDtype != 0 && validQ0)
