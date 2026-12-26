@@ -12,10 +12,15 @@
 #include <array/ArrayOptions.h>
 #include <array/NDArray.h>
 #include <array/ScalarOperandTypes.h>
+#include <execution/vulkan/VulkanExecutionStream.h>
+#include <graph/vulkan/VulkanMemoryPool.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <legacy/NativeOpExecutioner.h>
 #include <legacy/vulkan/VulkanLegacyExecutor.h>
+#include <ops/ops.h>
 
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -84,6 +89,117 @@ void executeVulkanLegacyScalar(
   validateDerivedTadPair(tadShapeInfoZ, tadOffsetsZ, "output");
   if (dimensionLength < 0) {
     THROW_EXCEPTION("Vulkan legacy scalar received a negative dimension length");
+  }
+
+  // Fast eager fill path for dense scalar::CopyPws (e.g. NDArray::assign(0.0) /
+  // assign(-1e9) during session setup and KV/state resets): uses hardware
+  // vkCmdFillBuffer directly instead of recording & compiling a one-shot
+  // VulkanSegmentRecorder + VulkanReplayHandle per call.
+  if (family == LEGACY_SCALAR && opNum == sd::scalar::CopyPws && dimensionLength == 0 &&
+      z.hostShapeInfo != nullptr && scalars.hostShapeInfo != nullptr &&
+      !shape::isEmptyConst(z.hostShapeInfo) && !shape::isEmptyConst(scalars.hostShapeInfo) &&
+      shape::length(scalars.hostShapeInfo) == 1) {
+    const sd::DataType zDtype = sd::ArrayOptions::dataType(z.hostShapeInfo);
+    const sd::DataType sDtype = sd::ArrayOptions::dataType(scalars.hostShapeInfo);
+    const sd::LongType zLen = shape::length(z.hostShapeInfo);
+    auto isContiguousAnyOrder = [](const sd::LongType* shapeInfo) -> bool {
+      const int r = shape::rank(shapeInfo);
+      if (r <= 0) return true;
+      const sd::LongType* shp = shape::shapeOf(shapeInfo);
+      const sd::LongType* str = shape::stride(shapeInfo);
+      bool cOk = true;
+      sd::LongType expected = 1;
+      for (int d = r - 1; d >= 0; --d) {
+        if (shp[d] > 1 && str[d] != expected) {
+          cOk = false;
+          break;
+        }
+        expected *= shp[d];
+      }
+      if (cOk) return true;
+      expected = 1;
+      for (int d = 0; d < r; ++d) {
+        if (shp[d] > 1 && str[d] != expected) return false;
+        expected *= shp[d];
+      }
+      return true;
+    };
+    const size_t elemBytes = sd::DataTypeUtils::sizeOf(zDtype);
+    if (zDtype == sDtype && zLen > 0 && elemBytes > 0 && elemBytes <= 8 &&
+        isContiguousAnyOrder(z.hostShapeInfo)) {
+      const uint8_t* scalarBytes = nullptr;
+      if (scalars.array != nullptr) {
+        auto* sArr = const_cast<sd::NDArray*>(scalars.array);
+        auto* sDb = sArr->dataBuffer();
+        if (sDb != nullptr && sDb->isPrimaryActual() && sDb->primary() != nullptr) {
+          const sd::LongType sElemOff = sArr->offset() + scalars.relativeElementOffset;
+          if (sElemOff >= 0 &&
+              static_cast<size_t>(sElemOff + 1) * elemBytes <= static_cast<size_t>(sDb->getLenInBytes())) {
+            scalarBytes = static_cast<const uint8_t*>(sDb->primary()) + static_cast<size_t>(sElemOff) * elemBytes;
+          }
+        }
+      } else if (scalars.hostData != nullptr && scalars.relativeElementOffset == 0) {
+        scalarBytes = static_cast<const uint8_t*>(scalars.hostData);
+      }
+
+      if (scalarBytes != nullptr) {
+        bool havePattern = false;
+        uint32_t wordPattern = 0;
+        if (elemBytes == 1) {
+          wordPattern = static_cast<uint32_t>(scalarBytes[0]) * 0x01010101u;
+          havePattern = true;
+        } else if (elemBytes == 2) {
+          uint16_t v16 = 0;
+          std::memcpy(&v16, scalarBytes, 2);
+          wordPattern = static_cast<uint32_t>(v16) | (static_cast<uint32_t>(v16) << 16u);
+          havePattern = true;
+        } else if (elemBytes == 4) {
+          std::memcpy(&wordPattern, scalarBytes, 4);
+          havePattern = true;
+        } else if (elemBytes == 8) {
+          uint32_t lo = 0;
+          uint32_t hi = 0;
+          std::memcpy(&lo, scalarBytes, 4);
+          std::memcpy(&hi, scalarBytes + 4, 4);
+          if (lo == hi) {
+            wordPattern = lo;
+            havePattern = true;
+          }
+        }
+
+        if (havePattern) {
+          void* dstDevice = nullptr;
+          sd::LongType zElemOff = z.relativeElementOffset;
+          auto* zArr = const_cast<sd::NDArray*>(z.array);
+          if (zArr != nullptr) {
+            auto* zDb = zArr->dataBuffer();
+            if (zDb != nullptr) {
+              if (zDb->special() == nullptr) zDb->allocateSpecial();
+              dstDevice = zDb->special();
+              zElemOff += zArr->offset();
+            }
+          } else {
+            dstDevice = z.deviceData;
+          }
+          const VkDeviceSize dstByteOffset =
+              zElemOff >= 0 ? static_cast<VkDeviceSize>(zElemOff) * elemBytes : 0;
+          const VkDeviceSize fillBytes = static_cast<VkDeviceSize>(zLen) * elemBytes;
+          if (dstDevice != nullptr && zElemOff >= 0 && (dstByteOffset & 3u) == 0 && (fillBytes & 3u) == 0) {
+            VulkanAllocRecord dstRec{};
+            if (VulkanMemoryPool::getInstance().queryRecord(dstDevice, dstRec)) {
+              auto* stream = VulkanExecutionStream::currentOrDefault(dstRec.deviceId);
+              if (stream != nullptr && stream->isActive() &&
+                  stream->enqueueFillU32(dstDevice, wordPattern, fillBytes, dstByteOffset)) {
+                if (zArr != nullptr && zArr->dataBuffer() != nullptr) {
+                  zArr->dataBuffer()->writeSpecial();
+                }
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
   }
 
   // Along dimensions, scalars[r] applies to TAD r of x. The scalars are one

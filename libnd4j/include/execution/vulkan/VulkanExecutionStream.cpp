@@ -2204,6 +2204,87 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
   return submit(commandBuffer, true, std::move(staging), {}, {}) != 0;
 }
 
+bool VulkanExecutionStream::enqueueFillU32(void* dst, uint32_t wordPattern, VkDeviceSize bytes,
+                                           VkDeviceSize dstOffset) {
+  if (!isActive() || dst == nullptr) return false;
+  if (bytes == 0) return true;
+  if ((bytes & 3u) != 0) return false;
+  auto& pool = VulkanMemoryPool::getInstance();
+  VulkanAllocRecord record;
+  VkDeviceSize dstInterior = 0;
+  if (!pool.resolveRecord(dst, record, dstInterior)) {
+    vulkanEagerFlushBatchesForDevice(deviceId_);
+    return false;
+  }
+  {
+    void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dst) - static_cast<uintptr_t>(dstInterior));
+    vulkanEagerFlushBatchesReferencing(basePtr);
+    if (basePtr != dst) vulkanEagerFlushBatchesReferencing(dst);
+  }
+  if (record.deviceId != deviceId_ ||
+      dstOffset > record.logicalSize - dstInterior ||
+      bytes > (record.logicalSize - dstInterior) - dstOffset) {
+    return false;
+  }
+  const VkDeviceSize effectiveOffset = dstInterior + dstOffset;
+  if ((effectiveOffset & 3u) != 0) return false;
+  const bool wholeBuffer = effectiveOffset == 0 && bytes == record.logicalSize;
+  const VkDeviceSize fillSize = wholeBuffer ? VK_WHOLE_SIZE : bytes;
+
+  flushOtherTransferBatchesForDevice(deviceId_, this);
+  std::unique_lock<std::mutex> guard(mutex_);
+  if (context_ != nullptr && vulkanDeviceDeferredActiveOnThisThread(deviceId_)) {
+    OpenTransferBatch* batch = nullptr;
+    for (auto& b : tlOpenTransferBatches) {
+      if (b.stream == this) {
+        batch = &b;
+        break;
+      }
+    }
+    if (batch == nullptr) {
+      VkCommandBuffer batchCmd = beginOneShot();
+      if (batchCmd == VK_NULL_HANDLE) return false;
+      recordTransferBarriers(batchCmd, true);
+      OpenTransferBatch created;
+      created.stream = this;
+      created.deviceId = deviceId_;
+      created.cmd = batchCmd;
+      created.flushFn = [this](VkCommandBuffer cmd, bool lockMutex) -> bool {
+        std::unique_lock<std::mutex> lk(mutex_, std::defer_lock);
+        if (lockMutex) lk.lock();
+        recordCoalescedTransferPostBarrier(cmd);
+        if (!endOneShot(cmd)) {
+          vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+          return false;
+        }
+        return submit(cmd, true, {}, {}, {}) != 0;
+      };
+      tlOpenTransferBatches.emplace_back(std::move(created));
+      batch = &tlOpenTransferBatches.back();
+    } else if (bufferInList(batch->writtenBuffers, record.buffer) ||
+               bufferInList(batch->readBuffers, record.buffer)) {
+      recordIntraBatchTransferBarrier(batch->cmd);
+      batch->writtenBuffers.clear();
+      batch->readBuffers.clear();
+    }
+    vkCmdFillBuffer(batch->cmd, record.buffer, effectiveOffset, fillSize, wordPattern);
+    batch->writtenBuffers.push_back(record.buffer);
+    batch->opCount++;
+    return true;
+  }
+
+  VkCommandBuffer commandBuffer = beginOneShot();
+  if (commandBuffer == VK_NULL_HANDLE) return false;
+  recordTransferBarriers(commandBuffer, true);
+  vkCmdFillBuffer(commandBuffer, record.buffer, effectiveOffset, fillSize, wordPattern);
+  recordTransferBarriers(commandBuffer, false);
+  if (!endOneShot(commandBuffer)) {
+    vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
+    return false;
+  }
+  return submit(commandBuffer, true, {}, {}, {}) != 0;
+}
+
 uint64_t VulkanExecutionStream::submitExternal(VkCommandBuffer commandBuffer) {
   return submitExternal(commandBuffer, {});
 }

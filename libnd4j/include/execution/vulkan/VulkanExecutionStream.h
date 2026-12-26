@@ -136,6 +136,9 @@ class SD_LIB_EXPORT VulkanExecutionStream {
   /** Byte-wise device memset, preserving stream ordering for every byte count. */
   bool enqueueFill(void* dst, int value, VkDeviceSize bytes, VkDeviceSize dstOffset = 0);
 
+  /** 32-bit word device fill via vkCmdFillBuffer (requires 4-byte aligned offset and length). */
+  bool enqueueFillU32(void* dst, uint32_t wordPattern, VkDeviceSize bytes, VkDeviceSize dstOffset = 0);
+
   /** Cross-device staged transport. Enqueues both legs, with no calling-thread wait. */
   bool enqueueCopyThroughHost(void* dst, const void* src, VkDeviceSize bytes,
                               VkDeviceSize dstOffset = 0, VkDeviceSize srcOffset = 0);

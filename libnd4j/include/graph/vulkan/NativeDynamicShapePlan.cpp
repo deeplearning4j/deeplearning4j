@@ -238,10 +238,23 @@ std::unordered_map<const NativeDynamicShapePlan*, FrozenDeviceScanCache>& frozen
 struct PlanReadHereCache {
   int numSlots = -1;
   int numExt = -1;
-  std::vector<std::pair<int, std::vector<bool>>> byDevice;
+  std::vector<std::pair<int, std::shared_ptr<const std::vector<bool>>>> byDevice;
 };
 std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache>& planReadHereMap() {
   static std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache> map;
+  return map;
+}
+struct StagingHostMirrorEntry {
+  int deviceId = -1;
+  NDArray* stagingArr = nullptr;
+  DataBuffer* stagingDb = nullptr;
+  void* stagingSpecial = nullptr;
+  LongType writeTick = -1;
+  size_t bytes = 0;
+};
+std::unordered_map<const NativeDynamicShapePlan*, std::unordered_map<int, StagingHostMirrorEntry>>&
+stagingHostMirrorMap() {
+  static std::unordered_map<const NativeDynamicShapePlan*, std::unordered_map<int, StagingHostMirrorEntry>> map;
   return map;
 }
 struct FrozenDirectReplayCache {
@@ -293,9 +306,9 @@ struct ScopedPrecomputedReadHere {
   }
   ~ScopedPrecomputedReadHere() { tlPrecomputedReadHere = prev; }
 };
-std::vector<bool> cachedExternalsReadOnDevice(const NativeDynamicShapePlan* plan,
-                                              const NativeSlot* slots, int numSlots,
-                                              int numExt, int device) {
+std::shared_ptr<const std::vector<bool>> cachedExternalsReadOnDevice(
+    const NativeDynamicShapePlan* plan, const NativeSlot* slots, int numSlots,
+    int numExt, int device) {
   {
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
     auto it = planReadHereMap().find(plan);
@@ -306,7 +319,8 @@ std::vector<bool> cachedExternalsReadOnDevice(const NativeDynamicShapePlan* plan
       }
     }
   }
-  std::vector<bool> computed = externalsReadOnDevice(slots, numSlots, numExt, device);
+  auto computed = std::make_shared<const std::vector<bool>>(
+      externalsReadOnDevice(slots, numSlots, numExt, device));
   {
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
     auto& entry = planReadHereMap()[plan];
@@ -330,6 +344,7 @@ void invalidateFrozenDeviceScan(const NativeDynamicShapePlan* plan) {
   planReadHereMap().erase(plan);
   frozenDirectReplayMap().erase(plan);
   frozenSegmentNeededMap().erase(plan);
+  stagingHostMirrorMap().erase(plan);
 }
 }  // namespace
 
@@ -420,10 +435,12 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             for (int i = 0; i < numExternalInputs; ++i) {
               if (!c.readHere[static_cast<size_t>(i)]) continue;
               NDArray* input = externalInputs[i];
-              void* resident = (input != nullptr && !input->isEmpty() && input->dataBuffer() != nullptr)
-                                   ? input->dataBuffer()->special()
+              void* expectedSpecial = c.extSpecials[static_cast<size_t>(i)];
+              DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
+              void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
+                                   ? db->special()
                                    : nullptr;
-              if (resident != c.extSpecials[static_cast<size_t>(i)]) {
+              if (resident != expectedSpecial) {
                 specialsOk = false;
                 break;
               }
@@ -1610,16 +1627,20 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   if (activeStagingDevice_ != device) {
     // Address checks are per device; CUDA clears them on the same transition.
     prevStagingAddresses_.clear();
+    {
+      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+      stagingHostMirrorMap().erase(this);
+    }
     activeStagingDevice_ = device;
   }
   activeStagingBuffers_ = stagingTable;
   std::memcpy(effectiveExternals_, externalArrays,
               sizeof(NDArray*) * static_cast<size_t>(numExt));
-  std::vector<bool> ownedReadHere;
+  std::shared_ptr<const std::vector<bool>> ownedReadHere;
   const std::vector<bool>* readHerePtr = tlPrecomputedReadHere;
   if (readHerePtr == nullptr || static_cast<int>(readHerePtr->size()) < numExt) {
     ownedReadHere = cachedExternalsReadOnDevice(this, slots_, numSlots_, numExt, device);
-    readHerePtr = &ownedReadHere;
+    readHerePtr = ownedReadHere.get();
   }
   const std::vector<bool>& readHere = *readHerePtr;
 
@@ -1711,6 +1732,11 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       // bind; a source over different storage (an advancing offset, a dense dup
       // of a row view) is staged into it by logical elements, ordered on this
       // plan's stream -- CUDA's same restage.
+      {
+        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+        auto itMap = stagingHostMirrorMap().find(this);
+        if (itMap != stagingHostMirrorMap().end()) itMap->second.erase(index);
+      }
       const bool directWrite = index < static_cast<int>(deviceWritePending_.size()) &&
                                deviceWritePending_[index];
       const char* reason = nullptr;
@@ -1733,8 +1759,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     const bool directWrite =
         index < static_cast<int>(deviceWritePending_.size()) &&
         deviceWritePending_[index];
+    bool deltaHandled = false;
+    bool didDirectHostUpload = false;
     if (directWrite) {
       deviceWritePending_[index] = false;
+      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+      auto itMap = stagingHostMirrorMap().find(this);
+      if (itMap != stagingHostMirrorMap().end()) itMap->second.erase(index);
     } else {
       // Vulkan special pointers are allocation identities: copy the whole
       // backing storage, buffer start to buffer start. When the source is
@@ -1742,25 +1773,105 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       // from host primary into the staging device buffer in one H2D transfer
       // instead of H2D to source->special() followed by D2D to staging.
       auto* srcDb = source->dataBuffer();
+      auto* stgDb = staging->dataBuffer();
       const size_t bytes = static_cast<size_t>(srcDb->getLenInBytes());
       if (bytes > 0) {
         const bool directHostToStaging =
             srcDb->deviceId() == device && srcDb->isPrimaryActual() &&
             srcDb->primary() != nullptr &&
-            staging->dataBuffer()->special() != nullptr &&
+            stgDb != nullptr && stgDb->special() != nullptr &&
             (!srcDb->isSpecialActual() || (bytes <= 65536 && (bytes & 3) == 0));
-        const bool copied = directHostToStaging
-            ? executionStream->enqueueCopy(staging->dataBuffer()->special(),
-                                           srcDb->primary(), bytes, 1)
-            : executionStream->enqueueCopy(staging->dataBuffer()->special(),
-                                           srcDb->special(), bytes, 3);
-        if (!copied) {
-          return fail(DspStagingSyncStatus::TRANSFER_FAILED);
+        if (directHostToStaging && bytes <= 65536 && (bytes & 3) == 0 &&
+            stgDb->isPrimaryActual() && stgDb->primary() != nullptr &&
+            stgDb->isSpecialActual()) {
+          bool mirrorValid = false;
+          {
+            std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+            auto itPlan = stagingHostMirrorMap().find(this);
+            if (itPlan != stagingHostMirrorMap().end()) {
+              auto itIdx = itPlan->second.find(index);
+              if (itIdx != itPlan->second.end()) {
+                const StagingHostMirrorEntry& m = itIdx->second;
+                mirrorValid = (m.deviceId == device && m.stagingArr == staging &&
+                               m.stagingDb == stgDb && m.stagingSpecial == stgDb->special() &&
+                               m.writeTick == stgDb->lastWriteTick() && m.bytes == bytes);
+              }
+            }
+          }
+          if (mirrorValid) {
+            const auto* srcW = static_cast<const uint32_t*>(srcDb->primary());
+            auto* dstW = static_cast<uint32_t*>(stgDb->primary());
+            const size_t nWords = bytes >> 2;
+            size_t firstDiff = nWords;
+            for (size_t wi = 0; wi < nWords; ++wi) {
+              if (srcW[wi] != dstW[wi]) {
+                firstDiff = wi;
+                break;
+              }
+            }
+            if (firstDiff == nWords) {
+              // Exact byte match with both staging host mirror and staging device buffer.
+              deltaHandled = true;
+            } else {
+              size_t lastDiff = firstDiff;
+              for (size_t wi = nWords; wi-- > firstDiff + 1;) {
+                if (srcW[wi] != dstW[wi]) {
+                  lastDiff = wi;
+                  break;
+                }
+              }
+              const VkDeviceSize byteOff = static_cast<VkDeviceSize>(firstDiff) << 2;
+              const size_t diffBytes = (lastDiff - firstDiff + 1) << 2;
+              if (!executionStream->enqueueCopy(stgDb->special(), srcDb->primary(),
+                                                diffBytes, 1, byteOff, byteOff)) {
+                return fail(DspStagingSyncStatus::TRANSFER_FAILED);
+              }
+              std::memcpy(static_cast<uint8_t*>(stgDb->primary()) + byteOff,
+                          static_cast<const uint8_t*>(srcDb->primary()) + byteOff,
+                          diffBytes);
+              stgDb->writeSpecial();
+              stgDb->readPrimary();
+              {
+                std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+                stagingHostMirrorMap()[this][index] = {
+                    device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
+              }
+              deltaHandled = true;
+            }
+          }
+        }
+        if (!deltaHandled) {
+          didDirectHostUpload = directHostToStaging;
+          const bool copied = directHostToStaging
+              ? executionStream->enqueueCopy(stgDb->special(),
+                                             srcDb->primary(), bytes, 1)
+              : executionStream->enqueueCopy(stgDb->special(),
+                                             srcDb->special(), bytes, 3);
+          if (!copied) {
+            return fail(DspStagingSyncStatus::TRANSFER_FAILED);
+          }
         }
       }
     }
-    staging->dataBuffer()->writeSpecial();
-    if (!directWrite) refreshHostVisibleControl(staging, source);
+    if (!deltaHandled) {
+      auto* stgDb = staging->dataBuffer();
+      stgDb->writeSpecial();
+      if (!directWrite) refreshHostVisibleControl(staging, source);
+      if (didDirectHostUpload && !directWrite && stgDb != nullptr &&
+          stgDb->isPrimaryActual() && stgDb->primary() != nullptr &&
+          stgDb->isSpecialActual() && stgDb->special() != nullptr) {
+        const size_t bytes = static_cast<size_t>(source->dataBuffer()->getLenInBytes());
+        if (bytes > 0 && bytes <= 65536 && (bytes & 3) == 0) {
+          std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+          stagingHostMirrorMap()[this][index] = {
+              device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
+        }
+      } else {
+        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+        auto itMap = stagingHostMirrorMap().find(this);
+        if (itMap != stagingHostMirrorMap().end()) itMap->second.erase(index);
+      }
+    }
     effectiveExternals_[index] = staging;
   }
 
@@ -1892,8 +2003,9 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   // VIOLATION on frozen cross-device buffers (or moves caller ownership).
   // Host-dirty remote buffers are synced H2D on their own owning device without
   // migration; cross-device staging copies them into this device's replicas below.
-  const auto readHere = cachedExternalsReadOnDevice(
+  const auto readHerePtr = cachedExternalsReadOnDevice(
       this, slots_, numSlots_, numExt, currentDevice);
+  const std::vector<bool>& readHere = *readHerePtr;
   NDArray** existingStagingTable = nullptr;
   size_t existingStagingCap = 0;
   if (currentDevice == 0) {
@@ -2022,7 +2134,9 @@ void NativeDynamicShapePlan::verifyStagingNotStale(
     if (index < 0 || index >= numExt || stagingTable[index] == nullptr) {
       continue;
     }
-    void* address = stagingTable[index]->specialBuffer();
+    void* address = stagingTable[index]->dataBuffer() != nullptr
+                        ? stagingTable[index]->dataBuffer()->special()
+                        : nullptr;
     auto previous = prevStagingAddresses_.find(index);
     if (previous != prevStagingAddresses_.end() &&
         previous->second != address) {

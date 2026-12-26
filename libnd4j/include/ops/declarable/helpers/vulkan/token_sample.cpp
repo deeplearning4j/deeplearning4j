@@ -2302,10 +2302,6 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "      %isT0 = arith.cmpi eq, %tx, %c0 : index\n"
        << "      scf.if %hasWgAny {\n"
        << "        %histBase = arith.muli %tx, %c16_idx : index\n"
-       << "        %c8_idx_r = arith.constant 8 : index\n"
-       << "        %radBin = arith.divui %tx, %c8_idx_r : index\n"
-       << "        %radChunk = arith.remui %tx, %c8_idx_r : index\n"
-       << "        %radTStart = arith.muli %radChunk, %c16_idx : index\n"
        << "        %cRadPasses = arith.constant " << (f16Radix ? 4 : 8) << " : index\n"
        << "        %cRadTopShift = arith.constant " << (f16Radix ? 12 : 28) << " : i32\n"
        << "        %cIntMax = arith.constant 2147483647 : i32\n"
@@ -2344,22 +2340,12 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "            }\n"
        << "          }\n"
        << "          gpu.barrier\n"
-       << "          %pBinSum = scf.for %dt = %c0 to %c16_idx step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
-       << "            %tIdx = arith.addi %radTStart, %dt : index\n"
-       << "            %tOff = arith.muli %tIdx, %c16_idx : index\n"
-       << "            %hSlot = arith.addi %tOff, %radBin : index\n"
-       << "            %cVal = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
-       << "            %s2 = arith.addi %acc, %cVal : i32\n"
-       << "            scf.yield %s2 : i32\n"
-       << "          }\n"
-       << "          memref.store %pBinSum, %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
-       << "          gpu.barrier\n"
        << "          %isBinLane = arith.cmpi ult, %tx, %c16_idx : index\n"
        << "          scf.if %isBinLane {\n"
-       << "            %bOffBase = arith.muli %tx, %c8_idx_r : index\n"
-       << "            %binSum = scf.for %c = %c0 to %c8_idx_r step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
-       << "              %cSlot = arith.addi %bOffBase, %c : index\n"
-       << "              %cVal = memref.load %sSurvOff[%cSlot] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "            %binSum = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
+       << "              %tOff = arith.muli %t, %c16_idx : index\n"
+       << "              %hSlot = arith.addi %tOff, %tx : index\n"
+       << "              %cVal = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
        << "              %s2 = arith.addi %acc, %cVal : i32\n"
        << "              scf.yield %s2 : i32\n"
        << "            }\n"
@@ -3178,8 +3164,8 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
         if (useTwoStageSelect) {
           const std::string mlirPart = buildSampledSelectPartMlir(dtype, vocabSize, useF16Radix);
           const std::string mlirMerge = buildSampledSelectMergeMlir(vocabSize);
-          const char* partKey = useF16Radix ? "token_sample_fast_select_part_f16r4"
-                                            : "token_sample_fast_select_part_v2";
+          const char* partKey = useF16Radix ? "token_sample_fast_select_part_f16r4_v2"
+                                            : "token_sample_fast_select_part_v3";
           pipelinesOk =
               sampledHandle_->acquirePipeline(partKey, mlirPart, compilationPolicy_, 0, pPart) &&
               sampledHandle_->acquirePipeline("token_sample_fast_select_merge", mlirMerge, compilationPolicy_, 0, pMerge) &&
