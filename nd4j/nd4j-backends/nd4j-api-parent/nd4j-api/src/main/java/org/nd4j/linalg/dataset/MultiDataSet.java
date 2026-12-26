@@ -126,26 +126,34 @@ public class MultiDataSet implements org.nd4j.linalg.dataset.api.MultiDataSet {
     public void setCloseable(boolean closeable) {
         if(features != null) {
             for(INDArray arr : features) {
-                arr.setCloseable(closeable);
+                if (arr != null) {
+                    arr.setCloseable(closeable);
+                }
             }
         }
 
         if(labels != null) {
             for(INDArray label : labels) {
-                label.setCloseable(closeable);
+                if (label != null) {
+                    label.setCloseable(closeable);
+                }
             }
         }
 
 
         if(labelsMaskArrays != null) {
             for (INDArray arr : labelsMaskArrays) {
-                arr.setCloseable(closeable);
+                if (arr != null) {
+                    arr.setCloseable(closeable);
+                }
             }
         }
 
         if(featuresMaskArrays != null) {
             for(INDArray arr : featuresMaskArrays) {
-                arr.setCloseable(closeable);
+                if (arr != null) {
+                    arr.setCloseable(closeable);
+                }
             }
         }
 

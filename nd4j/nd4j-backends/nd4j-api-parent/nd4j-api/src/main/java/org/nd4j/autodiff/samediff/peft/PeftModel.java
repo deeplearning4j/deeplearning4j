@@ -244,6 +244,10 @@ public class PeftModel {
         // Freeze base model parameters
         freezeBaseModel();
 
+        // Mark all PEFT adapter variables mutable for DSP so pre-fit inference plans
+        // never constant-fold effective weight subgraphs (W + scaling * (B @ A)) across fit().
+        model.markDynamicShapePlanInputsMutable(peftVariables);
+
         // If the base model was trained (or had gradients computed) before PEFT wrapping,
         // the duplicated graph carries a backprop function that predates adapter injection
         // and does not contain the adapter variables. Drop it so the next fit() rebuilds
@@ -513,6 +517,16 @@ public class PeftModel {
      * This is necessary to make LoRA effective in the forward pass.
      */
     private void replaceVariableUsages(String originalVarName, SDVariable newVar) {
+        replaceVariableUsages(originalVarName, newVar, null);
+    }
+
+    /**
+     * Replace usages of originalVar with newVar in the computation graph, optionally
+     * restricting replacement to {@code allowedOpNames} so multi-op adapter subgraphs
+     * (such as DoRA's add -> norm -> div -> mul chain) never rewire their own internal
+     * consumers of the base weight into a cycle.
+     */
+    private void replaceVariableUsages(String originalVarName, SDVariable newVar, Set<String> allowedOpNames) {
         SDVariable originalVar = model.getVariable(originalVarName);
         if (originalVar == null) {
             log.warn("Original variable not found for replacement: {}", originalVarName);
@@ -532,6 +546,7 @@ public class PeftModel {
 
         for (SameDiffOp sdOp : ops) {
             if (sdOp.getName().equals(producerOfNewVar)) continue;
+            if (allowedOpNames != null && !allowedOpNames.contains(sdOp.getName())) continue;
             List<String> inputVarNames = sdOp.getInputsToOp();
             if (inputVarNames == null || inputVarNames.isEmpty()) continue;
 
@@ -571,22 +586,21 @@ public class PeftModel {
         }
     }
 
+    private static DataType adapterDataType(SDVariable weightVar) {
+        DataType dt = weightVar != null ? weightVar.dataType() : null;
+        if (dt != null && dt.isFPType()) {
+            return dt;
+        }
+        return DataType.FLOAT;
+    }
+
     /**
      * Apply DoRA (Weight-Decomposed Low-Rank Adaptation) to the model.
      *
-     * <p>DoRA uses the {@link DoraMatMul} fused op rather than plain LoRA injection.
-     * For each matching rank-2 weight variable it:
-     * <ol>
-     *   <li>Creates loraA [r, inF], loraB [outF, r], and magnitude [outF] vectors.</li>
-     *   <li>Rewires consumers of the weight variable to use a DoraMatMul op that takes
-     *       (input, weight, loraA, loraB, magnitude) — this requires knowing the
-     *       activation variable, which is found by scanning op inputs.</li>
-     * </ol>
-     *
-     * <p>Because {@link DoraMatMul} requires the activation as an explicit input (not
-     * just the weight), DoRA injection is activation-aware: we look for any op that
-     * consumes the weight as input(1) (the conventional weight slot), take input(0) as
-     * the activation, and replace the entire op with a DoraMatMul.
+     * <p>Decomposes each matching 2D weight {@code W} of shape {@code [rows, cols]} into
+     * magnitude {@code m} and normalized direction {@code (W + s * B @ A) / ||W + s * B @ A||_col},
+     * wiring {@code W_eff = m * direction} into pre-existing consumers so arbitrary rectangular
+     * weight layouts and rank-2/3/4 activations are supported.
      */
     private void applyDora(DoraConfig config) {
         List<String> targetModules = config.getTargetModules();
@@ -606,60 +620,46 @@ public class PeftModel {
                 continue;
             }
 
-            int outFeatures = (int) shape[0];
-            int inFeatures  = (int) shape[1];
+            int rows = (int) shape[0];
+            int cols = (int) shape[1];
+            DataType dtype = adapterDataType(var);
             String safeName = varName.replace("/", "_").replace(":", "_");
 
-            // Create adapter variables
-            double bound = Math.sqrt(6.0 / inFeatures);
-            INDArray aInit = Nd4j.rand(r, inFeatures).subi(0.5).muli(2 * bound);
-            INDArray bInit = Nd4j.zeros(outFeatures, r);
-            // Magnitude: init to column norms of W, or ones as fallback
+            // Create adapter variables matching weight shape [rows, cols] and dtype:
+            //   W_eff = m * (W + scaling * (B @ A)) / ||W + scaling * (B @ A)||_col
+            // Works for arbitrary weight aspect ratios and arbitrary activation ranks (2D, 3D, 4D).
+            double bound = Math.sqrt(6.0 / cols);
+            INDArray aInit = Nd4j.rand(dtype, r, cols).subi(0.5).muli(2 * bound);
+            INDArray bInit = Nd4j.zeros(dtype, rows, r);
+            // Column-wise L2 norm along axis 0: [rows, cols] -> [cols]
             INDArray wArr = var.getArr();
             INDArray magInit;
             if ("pretrained".equalsIgnoreCase(config.getMagnitudeInit()) && wArr != null) {
-                // Compute per-row L2 norm of W [outF, inF] -> [outF]
-                magInit = wArr.norm2(1);  // row norms
+                magInit = wArr.norm2(0).castTo(dtype);
             } else {
-                magInit = Nd4j.ones(outFeatures);
+                magInit = Nd4j.ones(dtype, cols);
             }
 
-            SDVariable loraA    = model.var(safeName + "_dora_A",   aInit);
-            SDVariable loraB    = model.var(safeName + "_dora_B",   bInit);
+            SDVariable loraA = model.var(safeName + "_dora_A", aInit);
+            SDVariable loraB = model.var(safeName + "_dora_B", bInit);
             SDVariable magnitude = model.var(safeName + "_dora_mag", magInit);
 
             peftVariables.add(safeName + "_dora_A");
             peftVariables.add(safeName + "_dora_B");
             peftVariables.add(safeName + "_dora_mag");
 
-            // Find ops that use this weight as an input and inject DoraMatMul
-            SameDiffOp[] opsSnapshot = model.getOps().values().toArray(new SameDiffOp[0]);
-            for (SameDiffOp sdOp : opsSnapshot) {
-                List<String> opInputs = sdOp.getInputsToOp();
-                if (opInputs == null || !opInputs.contains(varName)) continue;
-
-                int weightIdx = opInputs.indexOf(varName);
-                // Conventional slot: weight is index 1, activation is index 0
-                if (weightIdx != 1 || opInputs.size() < 2) continue;
-
-                SDVariable activation = model.getVariable(opInputs.get(0));
-                if (activation == null) continue;
-
-                // Build DoraMatMul and get its output
-                DoraMatMul doraOp = new DoraMatMul(model, activation, var, loraA, loraB,
-                    magnitude, scaling);
-                SDVariable doraOut = model.updateVariableNameAndReference(
-                    doraOp.outputVariables()[0], null);
-                doraOut.rename(safeName + "_dora_out");
-
-                // Replace the old op's output with the DoraMatMul output
-                List<String> oldOutputs = sdOp.getOutputsOfOp();
-                if (oldOutputs != null && !oldOutputs.isEmpty()) {
-                    replaceVariableUsages(oldOutputs.get(0), doraOut);
-                }
-                log.debug("Injected DoRA for '{}': activation={}", varName, opInputs.get(0));
-                break;  // one injection per weight var
+            Set<String> preExistingOps = new HashSet<>(model.getOps().keySet());
+            SDVariable loraDelta = model.mmul(loraB, loraA);
+            if (scaling != 1.0) {
+                loraDelta = loraDelta.mul(scaling);
             }
+            SDVariable wPlusDelta = var.add(loraDelta);
+            SDVariable colNorm = model.math().sqrt(wPlusDelta.mul(wPlusDelta).sum(true, 0).add(1e-8));
+            SDVariable direction = wPlusDelta.div(colNorm);
+            SDVariable effectiveWeight = direction.mul(magnitude);
+            effectiveWeight.rename(safeName + "_dora_effective_weight");
+            replaceVariableUsages(varName, effectiveWeight, preExistingOps);
+            log.debug("Injected DoRA for '{}': [{}, {}] -> rank {}", varName, rows, cols, r);
         }
     }
 
@@ -822,13 +822,19 @@ public class PeftModel {
                 long[] shape = var.getShape();
                 if (shape != null && shape.length >= 1) {
                     int dim = (int) shape[shape.length - 1];
-                    String ia3Name = varName.replace("/", "_") + "_ia3";
+                    DataType dtype = adapterDataType(var);
+                    String ia3Name = varName.replace("/", "_").replace(":", "_") + "_ia3";
 
-                    INDArray init = config.isInitToOne() ? Nd4j.ones(dim) : Nd4j.randn(dim).muli(0.02);
-                    model.var(ia3Name, init);
+                    INDArray init = config.isInitToOne() ? Nd4j.ones(dtype, dim) : Nd4j.randn(dtype, dim).muli(0.02);
+                    SDVariable ia3Vec = model.var(ia3Name, init);
                     peftVariables.add(ia3Name);
 
-                    log.debug("Created IA³ vector for '{}': dim={}", varName, dim);
+                    // Scale output channels along the trailing dimension: (x @ W) ⊙ l == x @ (W * l)
+                    SDVariable effectiveWeight = var.mul(ia3Vec);
+                    effectiveWeight.rename(ia3Name + "_effective_weight");
+                    replaceVariableUsages(varName, effectiveWeight);
+
+                    log.debug("Injected IA³ scaling vector for '{}': dim={}", varName, dim);
                 }
             }
         }
@@ -878,16 +884,19 @@ public class PeftModel {
         double scaling = alpha / dim;
 
         String lohaName = varName.replace("/", "_").replace(":", "_");
+        DataType dtype = adapterDataType(weightVar);
 
         // Create first decomposition: B₁ [outFeatures, dim] @ A₁ [dim, inFeatures]
-        INDArray a1Init = initializeLohaMatrix(dim, inFeatures);
-        INDArray b1Init = Nd4j.zeros(outFeatures, dim);
+        INDArray a1Init = initializeLohaMatrix(dtype, dim, inFeatures);
+        INDArray b1Init = Nd4j.zeros(dtype, outFeatures, dim);
         SDVariable lohaA1 = model.var(lohaName + "_loha_A1", a1Init);
         SDVariable lohaB1 = model.var(lohaName + "_loha_B1", b1Init);
 
         // Create second decomposition: B₂ [outFeatures, dim] @ A₂ [dim, inFeatures]
-        INDArray a2Init = initializeLohaMatrix(dim, inFeatures);
-        INDArray b2Init = Nd4j.zeros(outFeatures, dim);
+        // Only B₁ is zero-initialized (preserving ΔW = 0 at init) while B₂ is non-zero
+        // so ∂ΔW/∂B₁ = (B₂ @ A₂) ⊙ A₁ᵀ is non-zero from step 0 (avoiding the 0 ⊙ 0 saddle point).
+        INDArray a2Init = initializeLohaMatrix(dtype, dim, inFeatures);
+        INDArray b2Init = initializeLohaMatrix(dtype, outFeatures, dim);
         SDVariable lohaA2 = model.var(lohaName + "_loha_A2", a2Init);
         SDVariable lohaB2 = model.var(lohaName + "_loha_B2", b2Init);
 
@@ -920,9 +929,9 @@ public class PeftModel {
     /**
      * Initialize a LoHa matrix with Kaiming initialization.
      */
-    private INDArray initializeLohaMatrix(int rows, int cols) {
+    private INDArray initializeLohaMatrix(DataType dtype, int rows, int cols) {
         double bound = Math.sqrt(6.0 / cols);
-        return Nd4j.rand(rows, cols).subi(0.5).muli(2 * bound);
+        return Nd4j.rand(dtype, rows, cols).subi(0.5).muli(2 * bound);
     }
 
     /**
@@ -977,11 +986,12 @@ public class PeftModel {
         int d2 = inFeatures / f2;
 
         String lokrName = varName.replace("/", "_").replace(":", "_");
+        DataType dtype = adapterDataType(weightVar);
 
         // Create Kronecker factor C: [f1, f2]
-        INDArray cInit = Nd4j.eye(Math.min(f1, f2));
+        INDArray cInit = Nd4j.eye(Math.min(f1, f2)).castTo(dtype);
         if (f1 != f2) {
-            cInit = Nd4j.zeros(f1, f2);
+            cInit = Nd4j.zeros(dtype, f1, f2);
             for (int i = 0; i < Math.min(f1, f2); i++) {
                 cInit.putScalar(i, i, 1.0);
             }
@@ -989,8 +999,8 @@ public class PeftModel {
         SDVariable lokrC = model.var(lokrName + "_lokr_C", cInit);
 
         // Create low-rank decomposition: B [d1, dim] @ A [dim, d2]
-        INDArray aInit = initializeLohaMatrix(dim, d2);
-        INDArray bInit = Nd4j.zeros(d1, dim);
+        INDArray aInit = initializeLohaMatrix(dtype, dim, d2);
+        INDArray bInit = Nd4j.zeros(dtype, d1, dim);
         SDVariable lokrA = model.var(lokrName + "_lokr_A", aInit);
         SDVariable lokrB = model.var(lokrName + "_lokr_B", bInit);
 

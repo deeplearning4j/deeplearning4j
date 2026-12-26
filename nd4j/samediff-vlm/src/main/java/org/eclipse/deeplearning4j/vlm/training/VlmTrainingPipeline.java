@@ -375,7 +375,7 @@ public class VlmTrainingPipeline {
                 .updater(adam)
                 .dataSetFeatureMapping("image_features", "input_ids")
                 .dataSetLabelMapping("labels")
-                .dataSetFeatureMaskMapping("loss_mask")
+                .dataSetFeatureMaskMapping(null, "loss_mask")
                 .computeDataType(trainingConfig.getComputeDataType())
                 .masterWeightDataType(DataType.FLOAT)
                 .gradientAccumulationSteps(trainingConfig.getGradientAccumulationSteps());
@@ -465,7 +465,7 @@ public class VlmTrainingPipeline {
             datasets.add(new org.nd4j.linalg.dataset.MultiDataSet(
                     new INDArray[]{imageFeatures, inputIds},   // features
                     new INDArray[]{labels},                     // labels
-                    new INDArray[]{lossMaskArr},                // feature masks
+                    new INDArray[]{null, lossMaskArr},          // feature masks (slot 0 image unmasked, slot 1 token loss mask)
                     null                                        // label masks
             ));
         }

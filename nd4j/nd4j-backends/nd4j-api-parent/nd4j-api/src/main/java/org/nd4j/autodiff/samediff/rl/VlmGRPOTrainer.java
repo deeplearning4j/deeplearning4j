@@ -221,8 +221,9 @@ public class VlmGRPOTrainer extends GRPOTrainer {
                     DataType.FLOAT, totalCompletions,
                     imageArr.size(1), imageArr.size(2), imageArr.size(3));
             for (int b = 0; b < batchSize; b++) {
+                INDArray singleImage = imageArr.slice(b);
                 for (int g = 0; g < groupSize; g++) {
-                    expandedImages.putRow(b * groupSize + g, imageArr.getRow(b));
+                    expandedImages.putSlice(b * groupSize + g, singleImage);
                 }
             }
             placeholders.put(imageKey, expandedImages);
