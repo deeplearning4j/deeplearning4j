@@ -4077,12 +4077,17 @@ RegisteredLaneAdmitCache& registeredLaneAdmitCache() {
   return *cache;
 }
 
-bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDispatch& d, std::string& keyOut) {
+RegisteredLaneAdmitCache& registeredLaneRangeAdmitCache() {
+  static auto* cache = new RegisteredLaneAdmitCache();
+  return *cache;
+}
+
+template <typename InternId>
+bool appendRegisteredLaneMemberKey(const RowDispatch& d, InternId&& internId, std::string& keyOut) {
   const SlotDescriptor& sl = d.slot;
   if (sl.opName == "fused_elementwise_chain" || d.compaction.kind != KernelSpec::CompactionKind::NONE) {
     return false;
   }
-  keyOut.clear();
   auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
   auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
   auto appendDouble = [&](double v) {
@@ -4094,15 +4099,6 @@ bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDis
     const size_t n = str.size();
     appendPod(n);
     if (n > 0) keyOut.append(str.data(), n);
-  };
-  LongType seenIds[16];
-  int numSeen = 0;
-  auto internId = [&](LongType id) -> int {
-    for (int i = 0; i < numSeen; ++i)
-      if (seenIds[i] == id) return i;
-    if (numSeen >= 16) return -1;
-    seenIds[numSeen] = id;
-    return numSeen++;
   };
   auto appendOperand = [&](const SlotOperand& op) -> bool {
     const int cid = internId(op.id);
@@ -4134,9 +4130,6 @@ bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDis
     }
     return true;
   };
-  appendPod(entry.accessor);
-  const DeviceProfile* active = activeAdmissionDevice();
-  appendStr((active != nullptr ? *active : sl.device).profileKey());
   appendPod(d.row);
   appendPod(d.programSpec);
   appendPod(d.kind);
@@ -4225,6 +4218,111 @@ bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDis
   for (const SlotOperand& outOp : sl.outputs)
     if (!appendOperand(outOp)) return false;
   return true;
+}
+
+bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDispatch& d, std::string& keyOut) {
+  keyOut.clear();
+  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendStr = [&](const std::string& str) {
+    const size_t n = str.size();
+    appendPod(n);
+    if (n > 0) keyOut.append(str.data(), n);
+  };
+  appendPod(entry.accessor);
+  const DeviceProfile* active = activeAdmissionDevice();
+  appendStr((active != nullptr ? *active : d.slot.device).profileKey());
+  LongType seenIds[16];
+  int numSeen = 0;
+  auto internId = [&](LongType id) -> int {
+    for (int i = 0; i < numSeen; ++i)
+      if (seenIds[i] == id) return i;
+    if (numSeen >= 16) return -1;
+    seenIds[numSeen] = id;
+    return numSeen++;
+  };
+  return appendRegisteredLaneMemberKey(d, internId, keyOut);
+}
+
+bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const std::vector<RowDispatch>& members,
+                                      const std::vector<LongType>& segmentOutputs, std::string& keyOut) {
+  if (members.empty()) return false;
+  for (const RowDispatch& m : members) {
+    if (!m.slot.compilation.artifactOutputDirectory.empty()) return false;
+  }
+  keyOut.clear();
+  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendStr = [&](const std::string& str) {
+    const size_t n = str.size();
+    appendPod(n);
+    if (n > 0) keyOut.append(str.data(), n);
+  };
+  appendPod(entry.accessor);
+  const DeviceProfile* active = activeAdmissionDevice();
+  if (active != nullptr) {
+    const uint8_t hasActive = 1;
+    appendPod(hasActive);
+    appendStr(active->profileKey());
+  } else {
+    const uint8_t hasActive = 0;
+    appendPod(hasActive);
+  }
+  const size_t nMembers = members.size();
+  appendPod(nMembers);
+  LongType seenIds[64];
+  int numSeen = 0;
+  auto internId = [&](LongType id) -> int {
+    for (int i = 0; i < numSeen; ++i)
+      if (seenIds[i] == id) return i;
+    if (numSeen >= 64) return -1;
+    seenIds[numSeen] = id;
+    return numSeen++;
+  };
+  for (const RowDispatch& m : members) {
+    if (active == nullptr) appendStr(m.slot.device.profileKey());
+    if (!appendRegisteredLaneMemberKey(m, internId, keyOut)) return false;
+  }
+  const size_t nSegOut = segmentOutputs.size();
+  appendPod(nSegOut);
+  for (LongType outId : segmentOutputs) {
+    const int cid = internId(outId);
+    if (cid < 0) return false;
+    appendPod(cid);
+  }
+  return true;
+}
+
+RouteVerdict admitRangeCached(const RegisteredLaneTables& entry, const std::vector<RowDispatch>& members,
+                              const std::vector<LongType>& segmentOutputs) {
+  if (probeDepth() != 0 || kernelSpecCensusAbsorbsDefect() || boundEmissionOracleTape() != nullptr) {
+    return entry.admitRange(entry, members, segmentOutputs);
+  }
+  thread_local std::string rangeKeyBuf;
+  if (!buildRegisteredLaneRangeAdmitKey(entry, members, segmentOutputs, rangeKeyBuf)) {
+    return entry.admitRange(entry, members, segmentOutputs);
+  }
+  const uint64_t stamp = emissionOracleStamp();
+  auto& cache = registeredLaneRangeAdmitCache();
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp != stamp) {
+      cache.entries.clear();
+      cache.oracleStamp = stamp;
+    } else {
+      auto it = cache.entries.find(rangeKeyBuf);
+      if (it != cache.entries.end()) return it->second;
+    }
+  }
+  RouteVerdict verdict = entry.admitRange(entry, members, segmentOutputs);
+  if (verdict.cause() != RouteCause::EMISSION_DEFECT) {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    if (cache.oracleStamp == stamp) {
+      if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries) cache.entries.clear();
+      cache.entries.emplace(rangeKeyBuf, verdict);
+    }
+  }
+  return verdict;
 }
 
 RouteVerdict admitEntryCached(const RegisteredLaneTables& entry, const RowDispatch& dispatch) {
@@ -4334,7 +4432,7 @@ RouteVerdict admitRangeOnRegisteredLane(const std::string& engine, const std::ve
   // included.
   RegisteredLaneTables entry;
   if (!findLaneTables(engine, entry)) return "lane " + engine + " registered no KernelLane tables";
-  return entry.admitRange(entry, members, segmentOutputs);
+  return admitRangeCached(entry, members, segmentOutputs);
 }
 
 namespace {

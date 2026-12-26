@@ -281,10 +281,11 @@ void recordLaneBackendNameOnceInBuildSegments_(const GraphBackend* backend, cons
 
 uint32_t internBuildSegmentsPrefixId(const char* engine, const kernelspec::DeviceProfile& device,
                                      const GraphBackendRequest& request, int readableTotal,
-                                     const std::string** compactPrefixOut = nullptr) {
+                                     const std::string** compactPrefixOut = nullptr,
+                                     bool forceNoLiveOutputs = false) {
   const int execMode = static_cast<int>(request.executionMode);
   const bool runtimeAllowed = request.runtimeCompilationAllowed;
-  const bool hasLive = request.liveOutputSlots != nullptr;
+  const bool hasLive = !forceNoLiveOutputs && request.liveOutputSlots != nullptr;
   const bool explicitOv = request.explicitSegmentOverride;
   const char* eng = engine != nullptr ? engine : "";
   // Ultra-fast pointer-identity scan when `device` comes from gBuildSegmentsMemo.deviceProfiles.
@@ -629,12 +630,19 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
       src.kind == kernelspec::RowProgramKind::ARITHMETIC_SEQUENCE ||
       src.kind == kernelspec::RowProgramKind::SHAPE_METADATA ||
       src.kind == kernelspec::RowProgramKind::POSITION_BIAS ||
+      src.kind == kernelspec::RowProgramKind::CONVOLUTION ||
+      src.kind == kernelspec::RowProgramKind::DENSE_RECURRENCE ||
+      src.kind == kernelspec::RowProgramKind::RECURRENT_SCAN ||
+      src.kind == kernelspec::RowProgramKind::SCAN ||
+      src.kind == kernelspec::RowProgramKind::ORDER ||
+      src.kind == kernelspec::RowProgramKind::TOKEN_SAMPLER ||
+      src.kind == kernelspec::RowProgramKind::TOKEN_FILTER ||
+      src.kind == kernelspec::RowProgramKind::ROW_GRAPH ||
       (src.kind == kernelspec::RowProgramKind::MATMUL && !src.matmul.arguments.operandLists);
   const bool fastEligible =
       dst.row == nullptr && dst.kind == kernelspec::RowProgramKind::NATIVE && src.hasProgram() &&
-      src.declinedFamily == kernelspec::RowProgramKind::NATIVE && src.matmulParts.empty() &&
-      src.matmulCombines.empty() && src.matmulLoops.empty() && src.partMoreResultSinks.empty() &&
-      src.partInputRoles.empty() && src.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE && fastKind;
+      src.declinedFamily == kernelspec::RowProgramKind::NATIVE &&
+      src.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE && fastKind;
   if (!fastEligible) {
     dst = src;
     return;
@@ -644,19 +652,19 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
   dst.kind = src.kind;
   dst.movementOverride = src.movementOverride;
   dst.programSpec = src.programSpec;
-  dst.shiftedReads = src.shiftedReads;
-  dst.nativeReason = src.nativeReason;
+  if (!src.shiftedReads.empty()) dst.shiftedReads = src.shiftedReads;
+  if (!src.nativeReason.empty()) dst.nativeReason = src.nativeReason;
   dst.declinedFamily = src.declinedFamily;
   dst.compute = src.compute;
   dst.storage = src.storage;
-  dst.scalars = src.scalars;
-  dst.integralScalars = src.integralScalars;
-  dst.integralScalarSources = src.integralScalarSources;
-  dst.runtimeState = src.runtimeState;
-  dst.runtimeStateContents = src.runtimeStateContents;
+  if (!src.scalars.empty()) dst.scalars = src.scalars;
+  if (!src.integralScalars.empty()) dst.integralScalars = src.integralScalars;
+  if (!src.integralScalarSources.empty()) dst.integralScalarSources = src.integralScalarSources;
+  if (!src.runtimeState.empty()) dst.runtimeState = src.runtimeState;
+  if (!src.runtimeStateContents.empty()) dst.runtimeStateContents = src.runtimeStateContents;
   dst.kernelStatus = src.kernelStatus;
   dst.kernelStatusCode = src.kernelStatusCode;
-  dst.shapeTableIArgs = src.shapeTableIArgs;
+  if (!src.shapeTableIArgs.empty()) dst.shapeTableIArgs = src.shapeTableIArgs;
   dst.mapReadsShapeTableExtents = src.mapReadsShapeTableExtents;
   dst.randomDrawCount = src.randomDrawCount;
   dst.randomStateSource = src.randomStateSource;
@@ -664,7 +672,22 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
   dst.randomStreamSource = src.randomStreamSource;
   dst.randomSeedValue = src.randomSeedValue;
   dst.partOutputScratch = src.partOutputScratch;
+  if (!src.partMoreResultSinks.empty()) dst.partMoreResultSinks = src.partMoreResultSinks;
+  if (!src.partInputRoles.empty()) dst.partInputRoles = src.partInputRoles;
   dst.partArgumentBase = src.partArgumentBase;
+  auto copyStagedMatmulFields = [&]() {
+    if (!src.matmulParts.empty()) {
+      dst.matmulParts.resize(src.matmulParts.size());
+      for (size_t pi = 0; pi < src.matmulParts.size(); ++pi) {
+        copyActiveRowDispatchRuns_(src.matmulParts[pi], dst.matmulParts[pi]);
+      }
+    }
+    if (!src.matmulCombines.empty()) dst.matmulCombines = src.matmulCombines;
+    if (!src.matmulScratchElements.empty()) dst.matmulScratchElements = src.matmulScratchElements;
+    if (!src.matmulScratchTypes.empty()) dst.matmulScratchTypes = src.matmulScratchTypes;
+    if (!src.matmulSequence.empty()) dst.matmulSequence = src.matmulSequence;
+    if (!src.matmulLoops.empty()) dst.matmulLoops = src.matmulLoops;
+  };
   switch (src.kind) {
     case kernelspec::RowProgramKind::CAST:
       dst.castPairs = src.castPairs;
@@ -715,6 +738,30 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
     case kernelspec::RowProgramKind::POSITION_BIAS:
       dst.positionBias = src.positionBias;
       break;
+    case kernelspec::RowProgramKind::CONVOLUTION:
+      dst.convolution = src.convolution;
+      break;
+    case kernelspec::RowProgramKind::DENSE_RECURRENCE:
+      dst.denseRecurrence = src.denseRecurrence;
+      break;
+    case kernelspec::RowProgramKind::RECURRENT_SCAN:
+      dst.recurrentScan = src.recurrentScan;
+      break;
+    case kernelspec::RowProgramKind::SCAN:
+      dst.scan = src.scan;
+      break;
+    case kernelspec::RowProgramKind::ORDER:
+      dst.order = src.order;
+      break;
+    case kernelspec::RowProgramKind::TOKEN_SAMPLER:
+      dst.tokenSampler = src.tokenSampler;
+      break;
+    case kernelspec::RowProgramKind::TOKEN_FILTER:
+      dst.tokenFilter = src.tokenFilter;
+      break;
+    case kernelspec::RowProgramKind::ROW_GRAPH:
+      copyStagedMatmulFields();
+      break;
     case kernelspec::RowProgramKind::MATMUL:
       dst.matmul = src.matmul;
       dst.matmulProgram = src.matmulProgram;
@@ -722,9 +769,7 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
       dst.matmulMatrix = src.matmulMatrix;
       dst.matmulContraction = src.matmulContraction;
       dst.matmulAddressing = src.matmulAddressing;
-      dst.matmulScratchElements = src.matmulScratchElements;
-      dst.matmulScratchTypes = src.matmulScratchTypes;
-      dst.matmulSequence = src.matmulSequence;
+      copyStagedMatmulFields();
       break;
     default:
       dst = src;
@@ -1540,10 +1585,7 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
     }
     uint32_t noLivePrefixId = prefixId;
     if (useMemo && request.liveOutputSlots != nullptr) {
-      GraphBackendRequest noLiveReq = request;
-      noLiveReq.liveOutputSlots = nullptr;
-      noLiveReq.numLiveOutputSlots = 0;
-      noLivePrefixId = internBuildSegmentsPrefixId(engine, device, noLiveReq, readableTotal);
+      noLivePrefixId = internBuildSegmentsPrefixId(engine, device, request, readableTotal, nullptr, true);
     }
     auto makeSlotKey = [&](int s) -> uint64_t {
       const uint32_t slotPrefix =
@@ -2456,32 +2498,28 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
       }
       const bool slotHasLive = slotHasAnyLiveOutputSlot_(
           slots, slotIndex, total, request.liveOutputSlots, request.numLiveOutputSlots);
-      GraphBackendRequest normalizedReq = request;
-      if (!slotHasLive && normalizedReq.liveOutputSlots != nullptr) {
-        normalizedReq.liveOutputSlots = nullptr;
-        normalizedReq.numLiveOutputSlots = 0;
-      }
+      const bool forceNoLive = !slotHasLive && request.liveOutputSlots != nullptr;
       BuildSegmentsMissingShapeKey shapeMissKey;
       shapeMissKey.slotIndex = slotIndex;
       shapeMissKey.totalSlots = total;
       shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
-      shapeMissKey.liveOutputSlots = normalizedReq.liveOutputSlots;
-      shapeMissKey.numLiveOutputSlots = normalizedReq.numLiveOutputSlots;
-      shapeMissKey.externalInputShapeInfos = normalizedReq.externalInputShapeInfos;
-      shapeMissKey.numExternalInputShapeInfos = normalizedReq.numExternalInputShapeInfos;
+      shapeMissKey.liveOutputSlots = forceNoLive ? nullptr : request.liveOutputSlots;
+      shapeMissKey.numLiveOutputSlots = forceNoLive ? 0 : request.numLiveOutputSlots;
+      shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
+      shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
       {
         auto msIt = gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey);
         if (msIt != gBuildSegmentsMemo.missingShapeRejections.end()) return msIt->second;
       }
       const std::string* compactPrefix = nullptr;
-      const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, normalizedReq, total, &compactPrefix);
+      const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, total, &compactPrefix, forceNoLive);
       const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
       auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
       if (it == gBuildSegmentsMemo.slotEntries.end()) {
         BuildSegmentsSlotMemoEntry entry;
         std::string descKeyBuf;
         descKeyBuf.reserve(512);
-        entry.member = dispatchLaneSlotMemoized(device, normalizedReq, slots, slotIndex, total,
+        entry.member = dispatchLaneSlotMemoized(device, request, slots, slotIndex, total,
                                                 gBuildSegmentsMemo.dispatchStructuralEntries, descKeyBuf,
                                                 compactPrefix);
         kernelspec::RegisteredLaneTables slotTables;
@@ -2614,10 +2652,7 @@ std::string kernelLaneSegmentRejection(const char* engine, const kernelspec::Dev
           };
           uint32_t noLivePrefixId = prefixId;
           if (request.liveOutputSlots != nullptr) {
-            GraphBackendRequest noLiveReq = request;
-            noLiveReq.liveOutputSlots = nullptr;
-            noLiveReq.numLiveOutputSlots = 0;
-            noLivePrefixId = internBuildSegmentsPrefixId(engine, device, noLiveReq, readableTotal);
+            noLivePrefixId = internBuildSegmentsPrefixId(engine, device, request, readableTotal, nullptr, true);
           }
           auto makeSlotKey = [&](int s) -> uint64_t {
             const uint32_t slotPrefix =
@@ -2967,22 +3002,18 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
       if (useMemo) {
         const bool slotHasLive = slotHasAnyLiveOutputSlot_(
             slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots);
-        GraphBackendRequest normalizedReq = request;
-        if (!slotHasLive && normalizedReq.liveOutputSlots != nullptr) {
-          normalizedReq.liveOutputSlots = nullptr;
-          normalizedReq.numLiveOutputSlots = 0;
-        }
+        const bool forceNoLive = !slotHasLive && request.liveOutputSlots != nullptr;
         const std::string* compactPrefix = nullptr;
-        const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, normalizedReq, readableTotal, &compactPrefix);
+        const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, readableTotal, &compactPrefix, forceNoLive);
         const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, s);
         auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
         if (it != gBuildSegmentsMemo.slotEntries.end()) {
-          members[at] = it->second.member;
+          copyActiveRowDispatchRuns_(it->second.member, members[at]);
           rejections[at] = it->second.rejection;
           computes[at] = it->second.nativeRegion ? 0 : 1;
         } else {
           BuildSegmentsSlotMemoEntry entry;
-          entry.member = dispatchLaneSlotMemoized(device, normalizedReq, slots, s, readableTotal,
+          entry.member = dispatchLaneSlotMemoized(device, request, slots, s, readableTotal,
                                                   dispatchMemoRef, descKeyBuf, compactPrefix);
           if (haveLaneTables) {
             entry.rejection = admitSlotMemberOnLaneMemoized(
@@ -2991,7 +3022,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
             entry.rejection =
                 admitSlotMemberOnRegisteredLane(engine, entry.member, slots[s], &entry.nativeRegion).text();
           }
-          members[at] = entry.member;
+          copyActiveRowDispatchRuns_(entry.member, members[at]);
           rejections[at] = entry.rejection;
           computes[at] = entry.nativeRegion ? 0 : 1;
           gBuildSegmentsMemo.slotEntries.emplace(slotKey, std::move(entry));
@@ -3251,27 +3282,24 @@ bool lookupBuildSegmentsRawBufferCopy(const NativeSlot* slots, const char* engin
     return false;
   }
   const int readableTotal = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
-  GraphBackendRequest normalizedReq = request;
-  if (normalizedReq.liveOutputSlots != nullptr &&
-      !slotHasAnyLiveOutputSlot_(slots, slotIndex, readableTotal, normalizedReq.liveOutputSlots,
-                                 normalizedReq.numLiveOutputSlots)) {
-    normalizedReq.liveOutputSlots = nullptr;
-    normalizedReq.numLiveOutputSlots = 0;
-  }
+  const bool forceNoLive =
+      request.liveOutputSlots != nullptr &&
+      !slotHasAnyLiveOutputSlot_(slots, slotIndex, readableTotal, request.liveOutputSlots,
+                                 request.numLiveOutputSlots);
   BuildSegmentsMissingShapeKey shapeMissKey;
   shapeMissKey.slotIndex = slotIndex;
   shapeMissKey.totalSlots = readableTotal;
   shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
-  shapeMissKey.liveOutputSlots = normalizedReq.liveOutputSlots;
-  shapeMissKey.numLiveOutputSlots = normalizedReq.numLiveOutputSlots;
-  shapeMissKey.externalInputShapeInfos = normalizedReq.externalInputShapeInfos;
-  shapeMissKey.numExternalInputShapeInfos = normalizedReq.numExternalInputShapeInfos;
+  shapeMissKey.liveOutputSlots = forceNoLive ? nullptr : request.liveOutputSlots;
+  shapeMissKey.numLiveOutputSlots = forceNoLive ? 0 : request.numLiveOutputSlots;
+  shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
+  shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
   if (gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey) !=
       gBuildSegmentsMemo.missingShapeRejections.end()) {
     isRawOut = false;
     return true;
   }
-  const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, normalizedReq, readableTotal);
+  const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, readableTotal, nullptr, forceNoLive);
   const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
   auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
   if (it == gBuildSegmentsMemo.slotEntries.end()) return false;

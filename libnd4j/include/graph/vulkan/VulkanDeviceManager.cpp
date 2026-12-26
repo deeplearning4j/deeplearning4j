@@ -87,19 +87,22 @@ void VulkanDeviceManager::shutdown() {
   deviceGroupCreationEnabled_ = false;
   physicalDeviceFeatures2Fn_ = nullptr;
   physicalDeviceMemoryProperties2Fn_ = nullptr;
-  initialized_ = false;
+  initialized_.store(false, std::memory_order_release);
+  deviceCount_.store(0, std::memory_order_release);
   initFailed_ = false;
 }
 
 // ── Initialization ─────────────────────────────────────────────────────────
 
 bool VulkanDeviceManager::initialize() {
+  if (initialized_.load(std::memory_order_acquire)) return true;
   std::lock_guard<std::mutex> lk(mutex_);
-  if (initialized_) return true;
+  if (initialized_.load(std::memory_order_relaxed)) return true;
   if (initFailed_) return false;
   bool ok = doInitialize();
   if (ok) {
-    initialized_ = true;
+    deviceCount_.store(static_cast<int>(devices_.size()), std::memory_order_release);
+    initialized_.store(true, std::memory_order_release);
   } else {
     initFailed_ = true;
   }
@@ -107,8 +110,7 @@ bool VulkanDeviceManager::initialize() {
 }
 
 bool VulkanDeviceManager::isInitialized() const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  return initialized_;
+  return initialized_.load(std::memory_order_acquire);
 }
 
 bool VulkanDeviceManager::doInitialize() {
@@ -521,8 +523,7 @@ bool VulkanDeviceManager::doInitialize() {
 // ── Device enumeration accessors ─────────────────────────────────────────
 
 int VulkanDeviceManager::deviceCount() const {
-  std::lock_guard<std::mutex> lk(mutex_);
-  return static_cast<int>(devices_.size());
+  return deviceCount_.load(std::memory_order_acquire);
 }
 
 VkPhysicalDevice VulkanDeviceManager::getPhysicalDevice(int deviceId) const {

@@ -179,7 +179,8 @@ class SD_LIB_EXPORT VulkanDeviceManager {
   // ── State ───────────────────────────────────────────────────────────
 
   mutable std::mutex mutex_;
-  bool initialized_ = false;
+  std::atomic<bool> initialized_{false};
+  std::atomic<int> deviceCount_{0};
   bool initFailed_ = false;
 
   VkInstance instance_ = VK_NULL_HANDLE;
