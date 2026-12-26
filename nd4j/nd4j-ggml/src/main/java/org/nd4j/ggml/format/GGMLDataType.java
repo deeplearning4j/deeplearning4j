@@ -206,4 +206,15 @@ public enum GGMLDataType {
     public boolean isRuntimeQMatMulSupported() {
         return toGgmlQuantType() >= 0;
     }
+
+    /**
+     * Native quant code for 3D packed MoE expert stacks ({@code moe_indexed_ffn}):
+     * all 23 standard GGML formats (0..22) plus GGML MXFP4 (23).
+     */
+    public int toMoeGgmlQuantType() {
+        if (this == GGML_TYPE_MXFP4) {
+            return 23;
+        }
+        return toGgmlQuantType();
+    }
 }

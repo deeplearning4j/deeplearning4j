@@ -23,6 +23,7 @@
 
 #include <execution/Threads.h>
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
+#include <graph/kernelspec/GgmlBlockDecodeTemplates.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
 #include <system/Environment.h>
@@ -610,6 +611,183 @@ void moeIndexedFfn(LaunchContext* context,
 
     if (isMxfp4) {
         NDArray::registerPrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights, wUpScale, wDownScale});
+    } else {
+        NDArray::registerPrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights});
+    }
+}
+
+static inline float moeCpuGgmlMxfp4HalfScale_(uint8_t e) {
+    uint32_t bits = (e < 2u) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1u) << 23);
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(float));
+    return f;
+}
+
+static inline float moeCpuDotGgmlRow_(const float* x, const uint8_t* wRow, int quantType, LongType K) {
+    if (quantType == 23) {  // GGML_TYPE_MXFP4: 17 bytes per 32 elems (lo=0..15, hi=16..31)
+        static constexpr float kMxfp4[16] = {
+            0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+            0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+        };
+        const LongType nBlocks = K / 32;
+        float acc = 0.0f;
+        for (LongType b = 0; b < nBlocks; ++b) {
+            const uint8_t* blk = wRow + b * 17;
+            const float d = moeCpuGgmlMxfp4HalfScale_(blk[0]);
+            const float* xb = x + b * 32;
+            float bs = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t packed = blk[1 + j];
+                bs += xb[j] * kMxfp4[packed & 0x0Fu] + xb[j + 16] * kMxfp4[(packed >> 4) & 0x0Fu];
+            }
+            acc += bs * d;
+        }
+        return acc;
+    }
+    namespace ggml = kernelspec::ggml;
+    const int epb = ggml::blockElements(quantType);
+    const int bpb = ggml::blockBytes(quantType);
+    const LongType nBlocks = K / epb;
+    float acc = 0.0f;
+    for (LongType b = 0; b < nBlocks; ++b) {
+        ggml::ScalarAccess access{wRow + b * bpb};
+        const float* xb = x + b * epb;
+        for (int j = 0; j < epb; ++j) {
+            acc += xb[j] * static_cast<float>(ggml::decode(access, quantType, j));
+        }
+    }
+    return acc;
+}
+
+void moeIndexedFfnExtended(LaunchContext* context,
+                           NDArray* x,
+                           NDArray* wGate,
+                           NDArray* wUp,
+                           NDArray* wDown,
+                           NDArray* topkIdx,
+                           NDArray* topkWeights,
+                           NDArray* output,
+                           int actKind,
+                           float clampScale,
+                           int gateQuantType,
+                           int upQuantType,
+                           int downQuantType,
+                           LongType hExp) {
+    (void)context;
+    const LongType dIn = x->sizeAt(-1);
+    const LongType numTokens = dIn > 0 ? (x->lengthOf() / dIn) : 0;
+    const LongType numExperts = wUp->sizeAt(0);
+    const int topK = static_cast<int>(topkIdx->sizeAt(-1));
+    if (numTokens <= 0 || dIn <= 0 || hExp <= 0 || topK <= 0) return;
+
+    if (wGate != nullptr) {
+        NDArray::preparePrimaryUse({output}, {x, wGate, wUp, wDown, topkIdx, topkWeights});
+    } else {
+        NDArray::preparePrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights});
+    }
+
+    const bool isSwiGlu = (actKind == 3);
+    const bool fusedGateUp = (isSwiGlu && wGate == nullptr);
+    const DataType xType = x->dataType();
+    const DataType wGateType = wGate != nullptr ? wGate->dataType() : wUp->dataType();
+    const DataType wUpType = wUp->dataType();
+    const DataType wDownType = wDown->dataType();
+    const DataType idxType = topkIdx->dataType();
+    const DataType wgtType = topkWeights->dataType();
+    const DataType outType = output->dataType();
+
+    const void* xBuf = x->buffer();
+    const void* wGateBuf = wGate != nullptr ? wGate->buffer() : nullptr;
+    const void* wUpBuf = wUp->buffer();
+    const void* wDownBuf = wDown->buffer();
+    const void* idxBuf = topkIdx->buffer();
+    const void* wgtBuf = topkWeights->buffer();
+    void* outBuf = output->buffer();
+
+    const LongType gateRowStride = wGate != nullptr ? wGate->sizeAt(2) : wUp->sizeAt(2);
+    const LongType upRowStride = wUp->sizeAt(2);
+    const LongType downRowStride = wDown->sizeAt(2);
+
+    auto readFloat = [](const void* buf, DataType dt, LongType idx) -> float {
+        switch (dt) {
+            case DataType::FLOAT32: return static_cast<const float*>(buf)[idx];
+            case DataType::HALF: return static_cast<float>(static_cast<const float16*>(buf)[idx]);
+            case DataType::BFLOAT16: return static_cast<float>(static_cast<const bfloat16*>(buf)[idx]);
+            case DataType::DOUBLE: return static_cast<float>(static_cast<const double*>(buf)[idx]);
+            default: return 0.0f;
+        }
+    };
+    auto writeFloat = [](void* buf, DataType dt, LongType idx, float val) {
+        switch (dt) {
+            case DataType::FLOAT32: static_cast<float*>(buf)[idx] = val; break;
+            case DataType::HALF: static_cast<float16*>(buf)[idx] = static_cast<float16>(val); break;
+            case DataType::BFLOAT16: static_cast<bfloat16*>(buf)[idx] = static_cast<bfloat16>(val); break;
+            case DataType::DOUBLE: static_cast<double*>(buf)[idx] = static_cast<double>(val); break;
+            default: break;
+        }
+    };
+    auto readIdx = [](const void* buf, DataType dt, LongType idx) -> LongType {
+        return (dt == DataType::INT64) ? static_cast<const LongType*>(buf)[idx]
+                                       : static_cast<LongType>(static_cast<const int32_t*>(buf)[idx]);
+    };
+    auto dotRow = [](const float* vec, const void* wBase, DataType wDt, int qType, LongType rowOff, LongType K) -> float {
+        if (qType >= 0) {
+            return moeCpuDotGgmlRow_(vec, static_cast<const uint8_t*>(wBase) + rowOff, qType, K);
+        }
+        return moeCpuDotDense(vec, wBase, wDt, rowOff, K);
+    };
+
+    const LongType workOps = numTokens * static_cast<LongType>(topK) * hExp * dIn * (isSwiGlu ? 3 : 2);
+    moeRunSpinOrParallel_(numTokens, workOps, [&](LongType start, LongType stop) {
+        std::vector<float> xRow(static_cast<size_t>(dIn));
+        std::vector<float> inter(static_cast<size_t>(hExp));
+        std::vector<float> accOut(static_cast<size_t>(dIn));
+
+        for (LongType t = start; t < stop; ++t) {
+            for (LongType d = 0; d < dIn; ++d) {
+                xRow[static_cast<size_t>(d)] = readFloat(xBuf, xType, t * dIn + d);
+                accOut[static_cast<size_t>(d)] = 0.0f;
+            }
+            for (int k = 0; k < topK; ++k) {
+                const LongType slot = t * topK + k;
+                const LongType e = readIdx(idxBuf, idxType, slot);
+                if (e < 0 || e >= numExperts) continue;
+                const float rw = readFloat(wgtBuf, wgtType, slot);
+
+                if (isSwiGlu) {
+                    const void* gBase = fusedGateUp ? wUpBuf : wGateBuf;
+                    const DataType gDt = fusedGateUp ? wUpType : wGateType;
+                    const int gQ = fusedGateUp ? upQuantType : gateQuantType;
+                    const LongType gStr = fusedGateUp ? upRowStride : gateRowStride;
+                    const LongType gExpBase = fusedGateUp ? (e * (2 * hExp) * upRowStride) : (e * hExp * gStr);
+                    const LongType uExpBase = fusedGateUp ? ((e * (2 * hExp) + hExp) * upRowStride) : (e * hExp * upRowStride);
+                    for (LongType h = 0; h < hExp; ++h) {
+                        const float gv = dotRow(xRow.data(), gBase, gDt, gQ, gExpBase + h * gStr, dIn);
+                        const float uv = dotRow(xRow.data(), wUpBuf, wUpType, upQuantType, uExpBase + h * upRowStride, dIn);
+                        inter[static_cast<size_t>(h)] = (gv / (1.0f + std::exp(-gv))) * uv;
+                    }
+                } else {
+                    const LongType uExpBase = e * hExp * upRowStride;
+                    for (LongType h = 0; h < hExp; ++h) {
+                        const float uv = dotRow(xRow.data(), wUpBuf, wUpType, upQuantType, uExpBase + h * upRowStride, dIn);
+                        inter[static_cast<size_t>(h)] = moeCpuApplyAct(uv, actKind, clampScale);
+                    }
+                }
+
+                const LongType dExpBase = e * dIn * downRowStride;
+                for (LongType d = 0; d < dIn; ++d) {
+                    const float dv = dotRow(inter.data(), wDownBuf, wDownType, downQuantType, dExpBase + d * downRowStride, hExp);
+                    accOut[static_cast<size_t>(d)] += rw * dv;
+                }
+            }
+            for (LongType d = 0; d < dIn; ++d) {
+                writeFloat(outBuf, outType, t * dIn + d, accOut[static_cast<size_t>(d)]);
+            }
+        }
+    });
+
+    if (wGate != nullptr) {
+        NDArray::registerPrimaryUse({output}, {x, wGate, wUp, wDown, topkIdx, topkWeights});
     } else {
         NDArray::registerPrimaryUse({output}, {x, wUp, wDown, topkIdx, topkWeights});
     }

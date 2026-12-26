@@ -177,7 +177,8 @@ public class GGMLToSameDiffConverter {
                                 + "). Select the main model GGUF instead (mmproj/adapter/imatrix files are auxiliary).");
                     }
                     architecture = resolveArchitecture(metadata);
-                    weights = loadWeightsFromGGUF(reader, metadata.getTensors(), context);
+                    weights = loadWeightsFromGGUF(reader, metadata.getTensors(), context,
+                            supportsPacked3dMoeStacks(architecture));
                 }
             } else {
                 try (GGMLReader reader = new GGMLReader(ggmlFile)) {
@@ -389,6 +390,35 @@ public class GGMLToSameDiffConverter {
      */
     public Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
                                                        ModelLoadingContext context) throws IOException {
+        return loadWeightsFromGGUF(reader, tensorInfos, context, false);
+    }
+
+    private static boolean supportsPacked3dMoeStacks(ModelArchitecture architecture) {
+        if (architecture == null) {
+            return false;
+        }
+        String name = architecture.getName();
+        if (name == null) {
+            return false;
+        }
+        switch (name.toLowerCase(Locale.ROOT)) {
+            case "qwen4":
+            case "qwen4exp":
+            case "nemochonk":
+            case "deepseek2":
+            case "glm4moe":
+            case "qwen3moe":
+            case "qwen3next":
+            case "qwen35moe":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
+                                                       ModelLoadingContext context,
+                                                       boolean keepPacked3dMoe) throws IOException {
         Map<String, INDArray> weights = new LinkedHashMap<>();
         int totalTensors = tensorInfos.size();
         int loadedCount = 0;
@@ -407,11 +437,18 @@ public class GGMLToSameDiffConverter {
                     // or runtime-packed 2D row-gather storage (e.g. >2 GiB Qwen4 PLE tables).
                     boolean runtimePackedMatmul = shouldUseRuntimeQuantizedMatmul(info);
                     boolean runtimePackedPleTable = !runtimePackedMatmul && shouldUseRuntimeQuantizedPleTable(info);
+                    boolean runtimePackedMoeStack = !runtimePackedMatmul && !runtimePackedPleTable
+                            && shouldUseRuntimeQuantizedMoeStack(info, keepPacked3dMoe);
                     if (runtimePackedPleTable) {
                         array = loadRawPacked2DStreaming(reader, info);
                         long[] shape = reverseShape(info.getShape());
                         weights.put(info.getName() + ".__q__",
                                 Nd4j.createFromArray(new long[]{info.getDataType().toGgmlQuantType(), shape[0], shape[1]}));
+                    } else if (runtimePackedMoeStack) {
+                        array = loadRawPacked3DStreaming(reader, info);
+                        long[] shape = reverseShape(info.getShape()); // [E, N, K]
+                        weights.put(info.getName() + ".__q__",
+                                Nd4j.createFromArray(new long[]{info.getDataType().toMoeGgmlQuantType(), shape[1], shape[2]}));
                     } else if (runtimePackedMatmul || options.getQuantizationMode()
                             == ConversionOptions.QuantizationMode.PRESERVE_QUANTIZATION) {
                         if (info.getDataSize() > Integer.MAX_VALUE) {
@@ -533,6 +570,50 @@ public class GGMLToSameDiffConverter {
                 && DequantizerFactory.supportsNativeDequantization(info.getDataType())
                 && hasRuntimePackedRowLayout(info)
                 && info.getDataSize() > Integer.MAX_VALUE;
+    }
+
+    /**
+     * Keep 3D MoE expert stacks ({@code ffn_{gate,up,down,gate_up}_exps.weight}) packed as
+     * {@code [E, N, rowBytes]} UINT8 for architectures backed by sparse {@code moe_indexed_ffn}
+     * (Qwen4-35B-A3B, NemoChonk-Nano-95B, DeepSeek, GLM-4.5, Qwen3-MoE), preventing 60-180 GiB
+     * dense BF16 dequantization OOMs during GGUF staging.
+     */
+    private boolean shouldUseRuntimeQuantizedMoeStack(GGMLTensorInfo info, boolean keepPacked3dMoe) {
+        if (!keepPacked3dMoe || !options.isRuntimeQuantizedMatmul() || !info.getDataType().isQuantized()) {
+            return false;
+        }
+        String name = info.getName();
+        long[] shape = info.getShape();
+        if (name == null || shape == null || shape.length != 3) {
+            return false;
+        }
+        if (!name.endsWith(".ffn_gate_exps.weight")
+                && !name.endsWith(".ffn_up_exps.weight")
+                && !name.endsWith(".ffn_down_exps.weight")
+                && !name.endsWith(".ffn_gate_up_exps.weight")) {
+            return false;
+        }
+        int blockSize = info.getDataType().getBlockSize();
+        return info.getDataType().toMoeGgmlQuantType() >= 0
+                && shape[0] > 0 && blockSize > 0 && (shape[0] % blockSize) == 0;
+    }
+
+    private INDArray loadRawPacked3DStreaming(GGUFReader reader, GGMLTensorInfo info) throws IOException {
+        long[] shape = reverseShape(info.getShape()); // [E, N, K]
+        long numExperts = shape[0];
+        long numRows = shape[1];
+        long rowElems = shape[2];
+        int blockSize = info.getDataType().getBlockSize();
+        long totalBytes = info.getDataSize();
+        long blocksPerRow = rowElems / blockSize;
+        long totalBlocks = Math.multiplyExact(Math.multiplyExact(numExperts, numRows), blocksPerRow);
+        long bytesPerBlock = totalBytes / totalBlocks;
+        long rowBytes = Math.multiplyExact(blocksPerRow, bytesPerBlock);
+        if (bytesPerBlock <= 0 || Math.multiplyExact(Math.multiplyExact(numExperts, numRows), rowBytes) != totalBytes) {
+            throw new IOException("Irregular packed 3D MoE geometry for " + info.getName()
+                    + ": shape=" + Arrays.toString(shape) + " bytes=" + totalBytes);
+        }
+        return streamRawBytesIntoArray(reader, info, new long[]{numExperts, numRows, rowBytes});
     }
 
     private INDArray loadRawPacked2DStreaming(GGUFReader reader, GGMLTensorInfo info) throws IOException {

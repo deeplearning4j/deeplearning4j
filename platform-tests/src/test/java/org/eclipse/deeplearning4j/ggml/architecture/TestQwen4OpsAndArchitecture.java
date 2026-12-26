@@ -853,6 +853,116 @@ public class TestQwen4OpsAndArchitecture {
     }
 
     @Test
+    @DisplayName("Round 121: MoeIndexedFfn GGML-packed SwiGLU (Q8_0) and GGML MXFP4 (quant=23) decode + grouped prefill parity")
+    void testMoeIndexedFfnGgmlSwiGluAndMxfp4Parity() {
+        final int E = 6, D = 64, H = 32, K = 2;
+        final int q8Quant = org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize.QUANT_Q8_0; // 4, 34 bytes / 32 elems
+        final int mxfp4Quant = 23; // GGML_TYPE_MXFP4: 17 bytes / 32 elems
+        java.util.Random rng = new java.util.Random(121L);
+
+        // Build exact Q8_0 packed bytes [E, H, D/32*34] and dequantized dense reference via Q8_0Dequantizer
+        org.nd4j.ggml.quantization.Q8_0Dequantizer q8Deq = new org.nd4j.ggml.quantization.Q8_0Dequantizer();
+        int gateUpRowBytes = (D / 32) * 34;
+        int downRowBytes = (H / 32) * 34;
+        byte[] gatePacked = new byte[E * H * gateUpRowBytes];
+        byte[] upPacked = new byte[E * H * gateUpRowBytes];
+        byte[] downPacked = new byte[E * D * downRowBytes];
+        fillValidQ8_0Blocks(rng, gatePacked);
+        fillValidQ8_0Blocks(rng, upPacked);
+        fillValidQ8_0Blocks(rng, downPacked);
+
+        INDArray wGateU8 = unsignedByteArray(gatePacked, E, H, gateUpRowBytes);
+        INDArray wUpU8 = unsignedByteArray(upPacked, E, H, gateUpRowBytes);
+        INDArray wDownU8 = unsignedByteArray(downPacked, E, D, downRowBytes);
+        INDArray wGateF = Nd4j.createFromArray(q8Deq.dequantize(gatePacked, (long) E * H * D)).reshape('c', E, H, D);
+        INDArray wUpF = Nd4j.createFromArray(q8Deq.dequantize(upPacked, (long) E * H * D)).reshape('c', E, H, D);
+        INDArray wDownF = Nd4j.createFromArray(q8Deq.dequantize(downPacked, (long) E * D * H)).reshape('c', E, D, H);
+
+        // Build exact GGML MXFP4 packed bytes [E, H, D/32*17] and dense reference via MXFP4Dequantizer
+        org.nd4j.ggml.quantization.MXFP4Dequantizer mxfp4Deq = new org.nd4j.ggml.quantization.MXFP4Dequantizer();
+        int mxfp4UpRowBytes = (D / 32) * 17;
+        int mxfp4DnRowBytes = (H / 32) * 17;
+        byte[] mxUpPacked = new byte[E * H * mxfp4UpRowBytes];
+        byte[] mxDnPacked = new byte[E * D * mxfp4DnRowBytes];
+        fillValidMxfp4Blocks(rng, mxUpPacked);
+        fillValidMxfp4Blocks(rng, mxDnPacked);
+
+        INDArray mxUpU8 = unsignedByteArray(mxUpPacked, E, H, mxfp4UpRowBytes);
+        INDArray mxDnU8 = unsignedByteArray(mxDnPacked, E, D, mxfp4DnRowBytes);
+        INDArray mxUpF = Nd4j.createFromArray(mxfp4Deq.dequantize(mxUpPacked, (long) E * H * D)).reshape('c', E, H, D);
+        INDArray mxDnF = Nd4j.createFromArray(mxfp4Deq.dequantize(mxDnPacked, (long) E * D * H)).reshape('c', E, D, H);
+
+        for (int T : new int[]{1, 24}) { // T=1 decode kernel, T=24 (>16) grouped prefill kernel
+            INDArray x = Nd4j.rand(DataType.FLOAT, 1, T, D).sub(0.5f).mul(0.5f);
+            int[] idxFlat = new int[T * K];
+            float[] wgtFlat = new float[T * K];
+            for (int t = 0; t < T; t++) {
+                int e0 = t % E;
+                int e1 = (t + 2) % E;
+                idxFlat[t * K] = e0;
+                idxFlat[t * K + 1] = e1;
+                wgtFlat[t * K] = 0.65f;
+                wgtFlat[t * K + 1] = 0.35f;
+            }
+            INDArray topkIdx = Nd4j.createFromArray(idxFlat).reshape('c', 1, T, K);
+            INDArray topkWgt = Nd4j.createFromArray(wgtFlat).reshape('c', 1, T, K);
+
+            // 1. 6-input SwiGLU: GGML Q8_0 packed vs dense float SwiGLU
+            INDArray outSwiDense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    x, wGateF, wUpF, wDownF, topkIdx, topkWgt, false, -1, -1, -1))[0];
+            INDArray outSwiPacked = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    x, wGateU8, wUpU8, wDownU8, topkIdx, topkWgt, false, q8Quant, q8Quant, q8Quant))[0];
+            double swiMaxDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(outSwiDense.sub(outSwiPacked)).maxNumber().doubleValue();
+            assertFalse(outSwiPacked.isNaN().any(), "Packed SwiGLU produced NaN for T=" + T);
+            assertTrue(swiMaxDiff < 2e-3, "GGML Q8_0 SwiGLU maxDiff=" + swiMaxDiff + " for T=" + T);
+
+            // 2. 5-input 1-proj ClampedSquaredReLU: GGML MXFP4 (quant=23) vs dense MXFP4Dequantizer reference
+            INDArray outMxDense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    x, mxUpF, mxDnF, topkIdx, topkWgt, null, null,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+            INDArray outMxPacked = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                    x, mxUpU8, mxDnU8, topkIdx, topkWgt,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                    mxfp4Quant, mxfp4Quant))[0];
+            double mxMaxDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(outMxDense.sub(outMxPacked)).maxNumber().doubleValue();
+            assertFalse(outMxPacked.isNaN().any(), "Packed GGML MXFP4 produced NaN for T=" + T);
+            assertTrue(mxMaxDiff < 2e-3, "GGML MXFP4 maxDiff=" + mxMaxDiff + " for T=" + T);
+        }
+    }
+
+    private static INDArray unsignedByteArray(byte[] raw, long... shape) {
+        INDArray arr = Nd4j.createUninitialized(DataType.UINT8, shape, 'c');
+        for (int i = 0; i < raw.length; i++) {
+            arr.data().put(i, raw[i] & 0xFF);
+        }
+        return arr;
+    }
+
+    private static void fillValidQ8_0Blocks(java.util.Random rng, byte[] buf) {
+        int nBlocks = buf.length / 34;
+        for (int b = 0; b < nBlocks; b++) {
+            int off = b * 34;
+            // FP16 scale ~ 0.005 (0x1D1E is small positive fp16 ~0.005)
+            buf[off] = (byte) 0x1E;
+            buf[off + 1] = (byte) 0x1D;
+            for (int j = 0; j < 32; j++) {
+                buf[off + 2 + j] = (byte) (rng.nextInt(121) - 60);
+            }
+        }
+    }
+
+    private static void fillValidMxfp4Blocks(java.util.Random rng, byte[] buf) {
+        int nBlocks = buf.length / 17;
+        for (int b = 0; b < nBlocks; b++) {
+            int off = b * 17;
+            buf[off] = (byte) (122 + rng.nextInt(4)); // UE8M0 small scale ~2^-5 .. 2^-2
+            for (int j = 0; j < 16; j++) {
+                buf[off + 1 + j] = (byte) rng.nextInt(256);
+            }
+        }
+    }
+
+    @Test
     @DisplayName("Qwen4SafeTensorsBuilder: config detection, HF->GGUF weight translation, FP8 block scales, forward pass")
     void testQwen4SafeTensorsBuilderAndFp8() {
         Map<String, Object> textCfg = new HashMap<>();

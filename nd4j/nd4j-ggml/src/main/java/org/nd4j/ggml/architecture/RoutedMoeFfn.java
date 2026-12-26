@@ -26,6 +26,7 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.ExpertResidencyCache;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -364,9 +365,7 @@ public final class RoutedMoeFfn {
         int numExperts = stacks.numExperts;
         int expertsPerToken = config.getNumExpertsPerToken();
 
-        SDVariable routing = buildRouting(sd, input, layerIdx, config, weights, dtype, routerKey, routerWeight,
-                numExperts, expertsPerToken);
-
+        String fusedStackKey = prefix + ".ffn_gate_up_exps.weight";
         String gateStackKey = prefix + ".ffn_gate_exps.weight";
         String upStackKey = prefix + ".ffn_up_exps.weight";
         String downStackKey = prefix + ".ffn_down_exps.weight";
@@ -375,6 +374,45 @@ public final class RoutedMoeFfn {
         boolean downMlx = hasMlxAffineCompanions(weights, downStackKey);
 
         SDVariable combined = null;
+        if (!gateMlx && !upMlx && !downMlx) {
+            // Fast sparse top-K path via native moe_indexed_ffn (SwiGLU, dense or GGML-packed 3D stacks).
+            // Avoids unrolling 256+ per-expert matmuls and avoids >100 GiB dense BF16 .dup() OOMs.
+            SDVariable[] topkRouting = buildRoutingTopK(sd, input, layerIdx, config, weights, dtype,
+                    routerKey, routerWeight, numExperts, expertsPerToken);
+            SDVariable topkWeights = topkRouting[0];
+            SDVariable topkIdx = topkRouting[1];
+
+            int downQ = ggmlQuantCode(weights, downStackKey);
+            SDVariable wDown = sd.var(mlpPrefix + "down_exps.weight", stacks.downExperts);
+            if (stacks.fusedExperts != null) {
+                int fusedQ = ggmlQuantCode(weights, fusedStackKey);
+                SDVariable wGateUp = sd.var(mlpPrefix + "gate_up_exps.weight", stacks.fusedExperts);
+                combined = MoeIndexedFfn.ggmlPacked(
+                        sd, input, wGateUp, wDown, topkIdx, topkWeights,
+                        MoeIndexedFfn.ACT_SWIGLU, 0.0f, false, fusedQ, downQ).outputVariable();
+            } else {
+                int gateQ = ggmlQuantCode(weights, gateStackKey);
+                int upQ = ggmlQuantCode(weights, upStackKey);
+                SDVariable wGate = sd.var(mlpPrefix + "gate_exps.weight", stacks.gateExperts);
+                SDVariable wUp = sd.var(mlpPrefix + "up_exps.weight", stacks.upExperts);
+                combined = new MoeIndexedFfn(
+                        sd, input, wGate, wUp, wDown, topkIdx, topkWeights,
+                        false, gateQ, upQ, downQ).outputVariable();
+            }
+            combined = sd.updateVariableNameAndReference(combined, "moe_routed_" + layerIdx);
+            if (releaseConsumedWeights) {
+                // Graph variables now own the stacked INDArrays — remove from map without closing.
+                weights.remove(fusedStackKey);
+                weights.remove(gateStackKey);
+                weights.remove(upStackKey);
+                weights.remove(downStackKey);
+            }
+            return addOptionalSharedExperts(sd, input, combined, layerIdx, config, weights, dtype);
+        }
+
+        SDVariable routing = buildRouting(sd, input, layerIdx, config, weights, dtype, routerKey, routerWeight,
+                numExperts, expertsPerToken);
+
         for (int e = 0; e < numExperts; e++) {
             String suffix = "_" + layerIdx + "_e" + e;
             ExpertSlabs slabs = extractExpertSlabs(
@@ -478,12 +516,15 @@ public final class RoutedMoeFfn {
         }
 
         // ggml ne {ff, hidden, experts} is row-major [experts, hidden, ff] for the down stack.
-        // For MLX affine-packed expert stacks, axis 2 is packed UINT32 and logical ff comes from MLX_AFFINE_META[2].
+        // For MLX affine-packed or GGML-packed expert stacks, axis 2 is packed storage and logical ff comes from metadata.
         int numExperts = (int) downExperts.size(0);
         INDArray downMlxMeta = weights.get(downKey + QuantizedLinear.MLX_AFFINE_META);
+        INDArray downGgmlMeta = weights.get(downKey + ".__q__");
         int ffnWidth = (downMlxMeta != null && downMlxMeta.length() >= 3)
                 ? (int) downMlxMeta.getLong(2)
-                : (int) downExperts.size(2);
+                : (downGgmlMeta != null && downGgmlMeta.length() >= 3)
+                        ? (int) downGgmlMeta.getLong(2)
+                        : (int) downExperts.size(2);
         int hidden = config.getHiddenSize();
         if (downExperts.size(1) != hidden) {
             throw new IllegalStateException(downKey + " must be [experts, hidden=" + hidden + ", ff], got shape "
@@ -564,6 +605,73 @@ public final class RoutedMoeFfn {
             combined = combined.add("moe_shared_sum_" + layerIdx, shared);
         }
         return combined;
+    }
+
+    private static int ggmlQuantCode(Map<String, INDArray> weights, String key) {
+        if (weights == null || key == null) {
+            return -1;
+        }
+        INDArray meta = weights.get(key + ".__q__");
+        return (meta != null && meta.length() >= 1) ? (int) meta.getLong(0) : -1;
+    }
+
+    /**
+     * Sparse top-K routing returning {@code [topkWeights, topkIdx]} each of shape {@code [batch, seq, K]}.
+     */
+    private static SDVariable[] buildRoutingTopK(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
+            Map<String, INDArray> weights, DataType dtype, String routerKey, INDArray routerWeight,
+            int numExperts, int expertsPerToken) {
+        String mlpPrefix = "model.layers." + layerIdx + ".mlp.";
+        SDVariable router = sd.var(mlpPrefix + "gate.weight", routerWeight);
+        SDVariable logits = QuantizedLinear.matMulFloatOutput(sd, "router_logits_" + layerIdx, input, router,
+                weights, routerKey, dtype);
+
+        SDVariable probs;
+        int gating = config.getExpertGatingFunc();
+        if (gating == ArchitectureConfig.EXPERT_GATING_SOFTMAX) {
+            probs = sd.nn().softmax("router_probs_" + layerIdx, logits, -1);
+        } else if (gating == ArchitectureConfig.EXPERT_GATING_SIGMOID) {
+            probs = sd.nn().sigmoid("router_probs_" + layerIdx, logits);
+        } else {
+            throw new IllegalStateException("Unsupported expert gating function " + gating
+                    + " for layer " + layerIdx + " (expected softmax=1 or sigmoid=2)");
+        }
+
+        SDVariable selection = probs;
+        String biasKey = "blk." + layerIdx + ".exp_probs_b.bias";
+        INDArray correctionBias = weights.get(biasKey);
+        if (correctionBias != null) {
+            SDVariable bias = sd.var(mlpPrefix + "gate.e_score_correction_bias", correctionBias);
+            bias = GGMLDTypePolicy.castTo(bias, "router_bias_cast_" + layerIdx, probs.dataType());
+            selection = probs.add("router_selection_" + layerIdx, bias);
+        }
+
+        int groups = config.getExpertGroupCount();
+        if (groups > 1) {
+            selection = restrictToBestGroups(sd, input, layerIdx, selection, groups,
+                    config.getExpertGroupUsedCount(), numExperts);
+        }
+
+        SDVariable[] topK = sd.nn().topK(selection, (double) expertsPerToken, true);
+        SDVariable topkIdx = sd.updateVariableNameAndReference(topK[1], "router_topk_idx_" + layerIdx);
+        SDVariable topkWeights;
+        if (correctionBias == null && groups <= 1) {
+            topkWeights = sd.updateVariableNameAndReference(topK[0], "router_topk_probs_" + layerIdx);
+        } else {
+            // Gather unbiased probabilities for the selected indices: [B, S, K, E] * [B, S, 1, E] -> sum(-1) -> [B, S, K]
+            SDVariable oneHot = sd.oneHot(topkIdx, numExperts);
+            SDVariable probsExp = sd.expandDims(probs, 2);
+            topkWeights = sd.sum("router_topk_probs_" + layerIdx, oneHot.mul(probsExp), false, 3);
+        }
+        if (config.isExpertWeightsNorm()) {
+            SDVariable total = sd.sum(topkWeights, true, 2).add(WEIGHT_SUM_EPS);
+            topkWeights = topkWeights.div("router_weights_normed_" + layerIdx, total);
+        }
+        float scale = config.getExpertWeightsScale();
+        if (scale != 0.0f && scale != 1.0f) {
+            topkWeights = topkWeights.mul("router_weights_scaled_" + layerIdx, (double) scale);
+        }
+        return new SDVariable[]{topkWeights, topkIdx};
     }
 
     /**
@@ -660,7 +768,9 @@ public final class RoutedMoeFfn {
         SDVariable wDown = sd.var(mlpPrefix + "down_proj.weight", weights.get(downKey));
         SDVariable gate = QuantizedLinear.matMul(sd, "shexp_gate_" + layerIdx, input, wGate, weights, gateKey, dtype);
         SDVariable up = QuantizedLinear.matMul(sd, "shexp_up_" + layerIdx, input, wUp, weights, upKey, dtype);
-        SDVariable activated = sd.nn().swish(gate).mul("shexp_swiglu_" + layerIdx, up);
+        SDVariable activated = gate.dataType() == up.dataType()
+                ? sd.nn().swishMul("shexp_swiglu_" + layerIdx, gate, up)
+                : sd.nn().swish(gate).mul("shexp_swiglu_" + layerIdx, up);
         return QuantizedLinear.matMul(sd, "shexp_down_" + layerIdx, activated, wDown, weights, downKey, dtype);
     }
 
@@ -683,13 +793,9 @@ public final class RoutedMoeFfn {
         return tensor;
     }
 
-    /** A rank-3 dense expert stack; block-packed stacks cannot be sliced per expert. */
+    /** A rank-3 expert stack (dense float or GGML-packed UINT8 with {@code .__q__} companion). */
     private static INDArray requireDenseStack(Map<String, INDArray> weights, String key) {
         INDArray tensor = requireTensor(weights, key);
-        if (weights.containsKey(key + ".__q__")) {
-            throw new IllegalStateException("Routed MoE expert stack " + key + " is GGML block-packed; per-expert "
-                    + "slicing needs a dense stack, so load the model with dequantized expert tensors");
-        }
         if (tensor.rank() != 3) {
             throw new IllegalStateException("Routed MoE expert stack " + key + " must be rank 3 [experts, out, in], "
                     + "got shape " + Arrays.toString(tensor.shape()));

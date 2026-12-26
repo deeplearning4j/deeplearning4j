@@ -517,9 +517,20 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         SDVariable wDownExps = weight(sd, weights, p + "ffn_down_exps.weight");
         SDVariable wUpScale = optionalWeight(sd, weights, p + "ffn_up_exps.weight_scale");
         SDVariable wDownScale = optionalWeight(sd, weights, p + "ffn_down_exps.weight_scale");
-        SDVariable latentOut = new MoeIndexedFfn(
-                sd, latent, wUpExps, wDownExps, topkIdx, selW, wUpScale, wDownScale,
-                MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false).outputVariable();
+        INDArray upQMeta = weights.get(p + "ffn_up_exps.weight.__q__");
+        INDArray downQMeta = weights.get(p + "ffn_down_exps.weight.__q__");
+        SDVariable latentOut;
+        if ((upQMeta != null || downQMeta != null) && wUpScale == null && wDownScale == null) {
+            int upQ = upQMeta != null ? (int) upQMeta.getLong(0) : -1;
+            int downQ = downQMeta != null ? (int) downQMeta.getLong(0) : -1;
+            latentOut = MoeIndexedFfn.ggmlPacked(
+                    sd, latent, wUpExps, wDownExps, topkIdx, selW,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false, upQ, downQ).outputVariable();
+        } else {
+            latentOut = new MoeIndexedFfn(
+                    sd, latent, wUpExps, wDownExps, topkIdx, selW, wUpScale, wDownScale,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false).outputVariable();
+        }
         latentOut = sd.updateVariableNameAndReference(latentOut, "moe_lat_out_" + tag);
 
         if (weights.containsKey(p + "ffn_routed_norm.weight")) {

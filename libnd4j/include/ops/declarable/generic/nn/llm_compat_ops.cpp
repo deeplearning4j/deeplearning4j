@@ -371,30 +371,54 @@ DECLARE_SHAPE_FN(moe_topk_sigmoid) {
 
 //////////////////////////////////////////////////////////////////////////
 #if NOT_EXCLUDED(OP_moe_indexed_ffn)
-CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
-    REQUIRE_TRUE(block.width() == 5 || block.width() == 7, 0,
-                 "moe_indexed_ffn: expected 5 inputs (dense) or 7 inputs (packed MXFP4), got %d",
-                 block.width());
+static inline int moeGgmlBlockElems_(int q) {
+    if (q == 23) return 32;  // GGML_TYPE_MXFP4
+    return (q >= 0 && q <= 22) ? (q <= 5 || q == 16 ? 32 : 256) : -1;
+}
 
-    auto xIn = INPUT_VARIABLE(0);
-    auto wUpIn = INPUT_VARIABLE(1);
-    auto wDownIn = INPUT_VARIABLE(2);
-    auto idxIn = INPUT_VARIABLE(3);
-    auto wgtIn = INPUT_VARIABLE(4);
-    NDArray* wUpScaleIn = block.width() == 7 ? INPUT_VARIABLE(5) : nullptr;
-    NDArray* wDownScaleIn = block.width() == 7 ? INPUT_VARIABLE(6) : nullptr;
-    auto out = OUTPUT_VARIABLE(0);
+static inline int moeGgmlBlockBytes_(int q) {
+    switch (q) {
+        case 0: return 18; case 1: return 20; case 2: return 22; case 3: return 24;
+        case 4: return 34; case 5: return 36; case 6: return 84; case 7: return 110;
+        case 8: return 144; case 9: return 176; case 10: return 210; case 11: return 292;
+        case 12: return 66; case 13: return 74; case 14: return 98; case 15: return 50;
+        case 16: return 18; case 17: return 110; case 18: return 82; case 19: return 136;
+        case 20: return 56; case 21: return 54; case 22: return 66; case 23: return 17;
+        default: return -1;
+    }
+}
+
+CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
+    REQUIRE_TRUE(block.width() == 5 || block.width() == 6 || block.width() == 7, 0,
+                 "moe_indexed_ffn: expected 5 (1-proj/fused), 6 (SwiGLU), or 7 (split MXFP4) inputs, got %d",
+                 block.width());
 
     const int actKind = block.numI() > 0 ? INT_ARG(0) : 0;
     const int floatOut = block.numI() > 1 ? INT_ARG(1) : 0;
     const float clampScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 0.0f;
 
-    REQUIRE_TRUE(actKind >= 0 && actKind <= 2, 0, "moe_indexed_ffn: actKind must be 0, 1, or 2");
+    REQUIRE_TRUE(actKind >= 0 && actKind <= 3, 0, "moe_indexed_ffn: actKind must be 0, 1, 2, or 3 (SwiGLU)");
     REQUIRE_TRUE(floatOut == 0 || floatOut == 1, 0, "moe_indexed_ffn: floatOutput must be 0 or 1");
+
+    const bool isSeparateSwiGlu = (block.width() == 6);
+    auto xIn = INPUT_VARIABLE(0);
+    NDArray* wGateIn = isSeparateSwiGlu ? INPUT_VARIABLE(1) : nullptr;
+    auto wUpIn = isSeparateSwiGlu ? INPUT_VARIABLE(2) : INPUT_VARIABLE(1);
+    auto wDownIn = isSeparateSwiGlu ? INPUT_VARIABLE(3) : INPUT_VARIABLE(2);
+    auto idxIn = isSeparateSwiGlu ? INPUT_VARIABLE(4) : INPUT_VARIABLE(3);
+    auto wgtIn = isSeparateSwiGlu ? INPUT_VARIABLE(5) : INPUT_VARIABLE(4);
+    NDArray* wUpScaleIn = block.width() == 7 ? INPUT_VARIABLE(5) : nullptr;
+    NDArray* wDownScaleIn = block.width() == 7 ? INPUT_VARIABLE(6) : nullptr;
+    auto out = OUTPUT_VARIABLE(0);
+
     REQUIRE_TRUE(xIn->rankOf() >= 2 && xIn->isR(), 0,
                  "moe_indexed_ffn: x must be floating rank >= 2, got rank %i", xIn->rankOf());
     REQUIRE_TRUE(wUpIn->rankOf() == 3 && wDownIn->rankOf() == 3, 0,
                  "moe_indexed_ffn: wUp and wDown must be rank 3");
+    if (isSeparateSwiGlu) {
+        REQUIRE_TRUE(actKind == 3, 0, "moe_indexed_ffn: 6-input mode requires actKind=3 (SwiGLU)");
+        REQUIRE_TRUE(wGateIn->rankOf() == 3, 0, "moe_indexed_ffn: wGate must be rank 3");
+    }
     REQUIRE_TRUE(idxIn->rankOf() == xIn->rankOf() && wgtIn->rankOf() == xIn->rankOf(), 0,
                  "moe_indexed_ffn: topkIdx and topkWeights must match x rank (%i)", xIn->rankOf());
     REQUIRE_TRUE(idxIn->dataType() == DataType::INT32 || idxIn->dataType() == DataType::INT64, 0,
@@ -403,8 +427,11 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
 
     const LongType dIn = xIn->sizeAt(-1);
     const LongType numExperts = wUpIn->sizeAt(0);
-    const LongType hExp = wUpIn->sizeAt(1);
+    const bool isFusedSwiGlu = (!isSeparateSwiGlu && actKind == 3);
+    const LongType hExp = isFusedSwiGlu ? (wUpIn->sizeAt(1) / 2) : wUpIn->sizeAt(1);
     const LongType topK = idxIn->sizeAt(-1);
+    REQUIRE_TRUE(hExp > 0 && (!isFusedSwiGlu || (wUpIn->sizeAt(1) % 2) == 0), 0,
+                 "moe_indexed_ffn: invalid hExp=%lld (wUp dim1=%lld)", (long long)hExp, (long long)wUpIn->sizeAt(1));
     REQUIRE_TRUE(wgtIn->sizeAt(-1) == topK, 0, "moe_indexed_ffn: topkWeights K dim mismatch");
     for (int d = 0; d < xIn->rankOf() - 1; ++d) {
         REQUIRE_TRUE(idxIn->sizeAt(d) == xIn->sizeAt(d) && wgtIn->sizeAt(d) == xIn->sizeAt(d), 0,
@@ -413,13 +440,26 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
     REQUIRE_TRUE(wDownIn->sizeAt(0) == numExperts && wDownIn->sizeAt(1) == dIn, 0,
                  "moe_indexed_ffn: wDown shape must be [E=%lld, D_in=%lld, ...]",
                  (long long)numExperts, (long long)dIn);
+    if (isSeparateSwiGlu) {
+        REQUIRE_TRUE(wGateIn->sizeAt(0) == numExperts && wGateIn->sizeAt(1) == hExp, 0,
+                     "moe_indexed_ffn: wGate shape must be [E=%lld, H_exp=%lld, ...]",
+                     (long long)numExperts, (long long)hExp);
+    }
 
-    const bool isMxfp4 = (wUpIn->dataType() == DataType::UINT8);
-    if (isMxfp4) {
-        REQUIRE_TRUE(block.width() == 7 && wDownIn->dataType() == DataType::UINT8 &&
+    const bool isSplitMxfp4 = (block.width() == 7);
+    const bool isGgmlPacked = !isSplitMxfp4 && (wUpIn->dataType() == DataType::UINT8 ||
+                                                wDownIn->dataType() == DataType::UINT8 ||
+                                                (wGateIn != nullptr && wGateIn->dataType() == DataType::UINT8));
+    int gateQuant = -1;
+    int upQuant = -1;
+    int downQuant = -1;
+
+    if (isSplitMxfp4) {
+        REQUIRE_TRUE(actKind <= 2 && wUpIn->dataType() == DataType::UINT8 &&
+                         wDownIn->dataType() == DataType::UINT8 &&
                          wUpScaleIn->dataType() == DataType::UINT8 &&
                          wDownScaleIn->dataType() == DataType::UINT8,
-                     0, "moe_indexed_ffn: MXFP4 mode requires 7 inputs with UINT8 packed weights and UE8M0 scales");
+                     0, "moe_indexed_ffn: split MXFP4 mode requires 7 inputs with UINT8 packed weights and UE8M0 scales");
         REQUIRE_TRUE((dIn % 32) == 0 && (hExp % 32) == 0, 0,
                      "moe_indexed_ffn: MXFP4 requires D_in (%lld) and H_exp (%lld) divisible by 32",
                      (long long)dIn, (long long)hExp);
@@ -431,12 +471,56 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
         REQUIRE_TRUE(wDownScaleIn->rankOf() == 3 && wDownScaleIn->sizeAt(0) == numExperts &&
                          wDownScaleIn->sizeAt(1) == dIn && wDownScaleIn->sizeAt(2) == hExp / 32,
                      0, "moe_indexed_ffn: wDownScale shape mismatch");
+    } else if (isGgmlPacked) {
+        if (isSeparateSwiGlu) {
+            REQUIRE_TRUE(block.numI() >= 5, 0,
+                         "moe_indexed_ffn: GGML-packed SwiGLU requires iArgs [actKind, floatOut, gateQ, upQ, downQ]");
+            gateQuant = static_cast<int>(INT_ARG(2));
+            upQuant = static_cast<int>(INT_ARG(3));
+            downQuant = static_cast<int>(INT_ARG(4));
+        } else {
+            REQUIRE_TRUE(block.numI() >= 4, 0,
+                         "moe_indexed_ffn: GGML-packed 1-proj/fused requires iArgs [actKind, floatOut, upQ, downQ]");
+            upQuant = static_cast<int>(INT_ARG(2));
+            downQuant = static_cast<int>(INT_ARG(3));
+            gateQuant = isFusedSwiGlu ? upQuant : -1;
+        }
+        auto validatePackedOrDense = [&](NDArray* w, int q, LongType logicalK, const char* name) {
+            if (q >= 0) {
+                const int epb = moeGgmlBlockElems_(q);
+                const int bpb = moeGgmlBlockBytes_(q);
+                REQUIRE_TRUE(epb > 0 && bpb > 0, 0, "moe_indexed_ffn: unsupported GGML quantType %d for %s", q, name);
+                REQUIRE_TRUE(w->dataType() == DataType::UINT8, 0,
+                             "moe_indexed_ffn: GGML-packed %s must be UINT8", name);
+                REQUIRE_TRUE((logicalK % epb) == 0, 0,
+                             "moe_indexed_ffn: %s K=%lld not divisible by block size %d",
+                             name, (long long)logicalK, epb);
+                const LongType expectedBytes = (logicalK / epb) * bpb;
+                REQUIRE_TRUE(w->sizeAt(2) == expectedBytes, 0,
+                             "moe_indexed_ffn: %s rowBytes=%lld != expected %lld (q=%d, K=%lld)",
+                             name, (long long)w->sizeAt(2), (long long)expectedBytes, q, (long long)logicalK);
+            } else {
+                REQUIRE_TRUE(w->isR() && w->sizeAt(2) == logicalK, 0,
+                             "moe_indexed_ffn: dense %s inner dim mismatch (%lld != %lld)",
+                             name, (long long)w->sizeAt(2), (long long)logicalK);
+            }
+            return Status::OK;
+        };
+        if (isSeparateSwiGlu) {
+            auto st = validatePackedOrDense(wGateIn, gateQuant, dIn, "wGate");
+            if (st != Status::OK) return st;
+        }
+        auto stUp = validatePackedOrDense(wUpIn, upQuant, dIn, "wUp");
+        if (stUp != Status::OK) return stUp;
+        auto stDn = validatePackedOrDense(wDownIn, downQuant, hExp, "wDown");
+        if (stDn != Status::OK) return stDn;
     } else {
-        REQUIRE_TRUE(block.width() == 5 && wUpIn->isR() && wDownIn->isR() &&
-                         wUpIn->dataType() == wDownIn->dataType(),
-                     0, "moe_indexed_ffn: dense mode requires 5 inputs with matching floating wUp/wDown");
-        REQUIRE_TRUE(wUpIn->sizeAt(2) == dIn && wDownIn->sizeAt(2) == hExp, 0,
-                     "moe_indexed_ffn: dense wUp/wDown inner dim mismatch");
+        REQUIRE_TRUE(wUpIn->isR() && wDownIn->isR() &&
+                         (!isSeparateSwiGlu || wGateIn->isR()),
+                     0, "moe_indexed_ffn: dense mode requires floating expert weights");
+        REQUIRE_TRUE(wUpIn->sizeAt(2) == dIn && wDownIn->sizeAt(2) == hExp &&
+                         (!isSeparateSwiGlu || wGateIn->sizeAt(2) == dIn),
+                     0, "moe_indexed_ffn: dense wGate/wUp/wDown inner dim mismatch");
     }
 
     auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
@@ -452,9 +536,10 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
         return arr->dup('c');
     };
 
-    bool ownX = false, ownWUp = false, ownWDown = false, ownIdx = false, ownWgt = false;
+    bool ownX = false, ownWGate = false, ownWUp = false, ownWDown = false, ownIdx = false, ownWgt = false;
     bool ownWUpS = false, ownWDownS = false;
     NDArray* x = makeContig(xIn, ownX);
+    NDArray* wGate = makeContig(wGateIn, ownWGate);
     NDArray* wUp = makeContig(wUpIn, ownWUp);
     NDArray* wDown = makeContig(wDownIn, ownWDown);
     NDArray* idx = makeContig(idxIn, ownIdx);
@@ -462,8 +547,13 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
     NDArray* wUpScale = makeContig(wUpScaleIn, ownWUpS);
     NDArray* wDownScale = makeContig(wDownScaleIn, ownWDownS);
 
-    helpers::moeIndexedFfn(block.launchContext(), x, wUp, wDown, idx, wgt,
-                           wUpScale, wDownScale, out, actKind, clampScale);
+    if (isSplitMxfp4 || (!isGgmlPacked && actKind <= 2 && !isSeparateSwiGlu && wUp->dataType() == wDown->dataType())) {
+        helpers::moeIndexedFfn(block.launchContext(), x, wUp, wDown, idx, wgt,
+                               wUpScale, wDownScale, out, actKind, clampScale);
+    } else {
+        helpers::moeIndexedFfnExtended(block.launchContext(), x, wGate, wUp, wDown, idx, wgt,
+                                       out, actKind, clampScale, gateQuant, upQuant, downQuant, hExp);
+    }
 
     if (ownWDownS) MmulHelper::deleteTemporary(wDownScale);
     if (ownWUpS) MmulHelper::deleteTemporary(wUpScale);
@@ -471,6 +561,7 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
     if (ownIdx) MmulHelper::deleteTemporary(idx);
     if (ownWDown) MmulHelper::deleteTemporary(wDown);
     if (ownWUp) MmulHelper::deleteTemporary(wUp);
+    if (ownWGate) MmulHelper::deleteTemporary(wGate);
     if (ownX) MmulHelper::deleteTemporary(x);
     return Status::OK;
 }
@@ -480,9 +571,9 @@ DECLARE_TYPES(moe_indexed_ffn) {
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_FLOATS, UINT8})
         ->setAllowedInputTypes(2, {ALL_FLOATS, UINT8})
-        ->setAllowedInputTypes(3, {INT32, INT64})
-        ->setAllowedInputTypes(4, {ALL_FLOATS})
-        ->setAllowedInputTypes(5, {UINT8})
+        ->setAllowedInputTypes(3, {ALL_FLOATS, UINT8, INT32, INT64})
+        ->setAllowedInputTypes(4, {ALL_FLOATS, INT32, INT64})
+        ->setAllowedInputTypes(5, {ALL_FLOATS, UINT8})
         ->setAllowedInputTypes(6, {UINT8})
         ->setAllowedOutputTypes(0, {ALL_FLOATS})
         ->addTraits(OP_TRAIT_FULLY_WRITING);

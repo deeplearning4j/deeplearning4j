@@ -90,6 +90,27 @@ SD_LIB_HIDDEN void moeIndexedFfn(LaunchContext* context,
                                    int actKind,
                                    float clampScale);
 
+/**
+ * Extended sparse indexed / token-grouped routed MoE FFN supporting:
+ * - Dense or GGML-packed (0..22 + 23=GGML MXFP4) 1-projection (actKind 0..2)
+ * - Dense or GGML-packed SwiGLU (actKind 3), either separate wGate + wUp or fused wUp [E, 2*hExp, ...].
+ * Pass gateQuantType/upQuantType/downQuantType = -1 for dense float weights.
+ */
+SD_LIB_HIDDEN void moeIndexedFfnExtended(LaunchContext* context,
+                                         NDArray* x,
+                                         NDArray* wGate,
+                                         NDArray* wUp,
+                                         NDArray* wDown,
+                                         NDArray* topkIdx,
+                                         NDArray* topkWeights,
+                                         NDArray* output,
+                                         int actKind,
+                                         float clampScale,
+                                         int gateQuantType,
+                                         int upQuantType,
+                                         int downQuantType,
+                                         LongType hExp);
+
 SD_LIB_HIDDEN void clampedSquaredRelu(LaunchContext* context,
                                         NDArray* input,
                                         NDArray* output,

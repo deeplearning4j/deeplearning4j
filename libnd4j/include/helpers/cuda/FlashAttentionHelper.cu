@@ -9404,6 +9404,7 @@ void fusedGQADecodeImplLauncher(
          (headsPerKvHead == 4 && headDim == 64 && valueDim == 64) ||
          (headsPerKvHead == 2 && headDim == 128 && valueDim == 128) ||
          (headsPerKvHead == 4 && headDim == 128 && valueDim == 128) ||
+         (headsPerKvHead == 5 && headDim == 128 && valueDim == 128) ||
          (headsPerKvHead == 8 && headDim == 128 && valueDim == 128) ||
          (headsPerKvHead == 2 && headDim == 256 && valueDim == 256) ||
          (headsPerKvHead == 4 && headDim == 256 && valueDim == 256);
