@@ -8121,6 +8121,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     int count = 0;
     const ExternalInputRecord* recordsData = nullptr;
     std::vector<const LongType*> rawShapeInfos;
+    std::vector<const ConstantShapeBuffer*> rawShapeBufs;
     std::vector<int> refreshValueIndices;
   };
   static thread_local std::vector<RecordExtSnap> tl_recordExtSnaps;
@@ -8141,7 +8142,8 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       static_cast<int>(keyedExternalInputs_.size()) == count &&
       static_cast<int>(lastExternalInputValuePtrs_.size()) == count &&
       static_cast<int>(lastExternalInputValueCounts_.size()) == count &&
-      static_cast<int>(snap->rawShapeInfos.size()) == count) {
+      static_cast<int>(snap->rawShapeInfos.size()) == count &&
+      static_cast<int>(snap->rawShapeBufs.size()) == count) {
     bool allIdentical = true;
     for (int e = 0; e < count; e++) {
       NDArray* arr = externalInputs[e];
@@ -8159,11 +8161,21 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       void* addr = sp != nullptr ? sp : (db != nullptr ? db->primary() : nullptr);
       const LongType offset = arr != nullptr ? arr->offset() : 0;
       const LongType bufBytes = db != nullptr ? db->getLenInBytes() : 0;
-      const LongType* shapeInfo = arr != nullptr ? arr->shapeInfo() : nullptr;
       if (reinterpret_cast<long long>(addr) != lastExternalInputAddrs_[e] ||
           offset != record.offset ||
-          bufBytes != record.bufferBytes ||
-          shapeInfo != snap->rawShapeInfos[static_cast<size_t>(e)]) {
+          bufBytes != record.bufferBytes) {
+        allIdentical = false;
+        break;
+      }
+      const ConstantShapeBuffer* expectedBuf = snap->rawShapeBufs[static_cast<size_t>(e)];
+      if (arr != nullptr) {
+        if (expectedBuf == nullptr || arr->shapeInfoConstBuffer() != expectedBuf) {
+          if (arr->shapeInfo() != snap->rawShapeInfos[static_cast<size_t>(e)]) {
+            allIdentical = false;
+            break;
+          }
+        }
+      } else if (snap->rawShapeInfos[static_cast<size_t>(e)] != nullptr) {
         allIdentical = false;
         break;
       }
@@ -8353,10 +8365,12 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     }
     snap->recordsData = lastExternalInputRecords_.data();
     snap->rawShapeInfos.resize(static_cast<size_t>(count));
+    snap->rawShapeBufs.resize(static_cast<size_t>(count));
     snap->refreshValueIndices.clear();
     for (int e = 0; e < count; e++) {
       NDArray* arr = externalInputs[e];
       snap->rawShapeInfos[static_cast<size_t>(e)] = arr != nullptr ? arr->shapeInfo() : nullptr;
+      snap->rawShapeBufs[static_cast<size_t>(e)] = arr != nullptr ? arr->shapeInfoConstBuffer() : nullptr;
       if (keyedExternalInputs_[e] == 2 ||
           (keyedExternalInputs_[e] == 1 && !lastExternalInputRecords_[e].valuesRecorded)) {
         snap->refreshValueIndices.push_back(e);
@@ -15935,9 +15949,11 @@ bool NativeDynamicShapePlan::isDeviceManagedExternalInput(NDArray* input) const 
 void* NativeDynamicShapePlan::residentDeviceAddress(NDArray* array) {
   auto* db = array != nullptr ? array->dataBuffer() : nullptr;
   void* base = db != nullptr ? db->special() : nullptr;
-  return base != nullptr
-      ? static_cast<void*>(static_cast<int8_t*>(base) + array->offset() * array->sizeOfT())
-      : nullptr;
+  if (base == nullptr) return nullptr;
+  const LongType off = array->offset();
+  return off == 0
+      ? base
+      : static_cast<void*>(static_cast<int8_t*>(base) + off * array->sizeOfT());
 }
 
 // Records the ext-input addresses while the caller's arrays are guaranteed live (the

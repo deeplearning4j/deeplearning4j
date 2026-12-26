@@ -7751,18 +7751,18 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
       refreshableBindings_.clear();
       uniqueExtRefs_.clear();
       uniqueIntRefs_.clear();
-      std::unordered_set<int> seenExt;
-      std::unordered_set<int> seenInt;
+      std::unordered_map<int, size_t> seenExt;
+      std::unordered_map<int, size_t> seenInt;
       for (auto& binding : bindings_) {
         if (binding.externalInputIndex >= 0 || binding.internalSourceSlotIndex >= 0) {
           refreshableBindings_.push_back(&binding);
           if (binding.externalInputIndex >= 0) {
-            if (seenExt.insert(binding.externalInputIndex).second) {
-              uniqueExtRefs_.push_back({binding.externalInputIndex, nullptr, nullptr, 0});
+            if (seenExt.emplace(binding.externalInputIndex, uniqueExtRefs_.size()).second) {
+              uniqueExtRefs_.push_back({binding.externalInputIndex, nullptr, nullptr, 0, false});
             }
           } else if (binding.internalSourceSlotIndex >= 0) {
-            if (seenInt.insert(binding.internalSourceSlotIndex).second) {
-              uniqueIntRefs_.push_back({binding.internalSourceSlotIndex, nullptr, nullptr, 0});
+            if (seenInt.emplace(binding.internalSourceSlotIndex, uniqueIntRefs_.size()).second) {
+              uniqueIntRefs_.push_back({binding.internalSourceSlotIndex, nullptr, nullptr, 0, false});
             }
           }
         }
@@ -7770,12 +7770,20 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
       for (const OperandOffsetTable& table : offsetTables_) {
         for (const OperandOffsetSource& source : table.sources) {
           if (source.externalInputIndex >= 0) {
-            if (seenExt.insert(source.externalInputIndex).second) {
-              uniqueExtRefs_.push_back({source.externalInputIndex, nullptr, nullptr, 0});
+            auto [it, inserted] =
+                seenExt.emplace(source.externalInputIndex, uniqueExtRefs_.size());
+            if (inserted) {
+              uniqueExtRefs_.push_back({source.externalInputIndex, nullptr, nullptr, 0, true});
+            } else {
+              uniqueExtRefs_[it->second].tracksOffset = true;
             }
           } else if (source.internalSourceSlotIndex >= 0) {
-            if (seenInt.insert(source.internalSourceSlotIndex).second) {
-              uniqueIntRefs_.push_back({source.internalSourceSlotIndex, nullptr, nullptr, 0});
+            auto [it, inserted] =
+                seenInt.emplace(source.internalSourceSlotIndex, uniqueIntRefs_.size());
+            if (inserted) {
+              uniqueIntRefs_.push_back({source.internalSourceSlotIndex, nullptr, nullptr, 0, true});
+            } else {
+              uniqueIntRefs_[it->second].tracksOffset = true;
             }
           }
         }
@@ -7794,7 +7802,9 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
           if (ref.index >= numExternalInputs) continue;
           NDArray* arr = externalInputs[ref.index];
           if (arr != ref.arr ||
-              (arr != nullptr && (arr->dataBuffer() != ref.db || arr->offset() != ref.offset))) {
+              (arr != nullptr &&
+               (arr->dataBuffer() != ref.db ||
+                (ref.tracksOffset && arr->offset() != ref.offset)))) {
             allUnchanged = false;
             break;
           }
@@ -7805,7 +7815,9 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
           if (ref.index >= numInternalSlotOutputs) continue;
           NDArray* arr = internalSlotOutputs[ref.index];
           if (arr != ref.arr ||
-              (arr != nullptr && (arr->dataBuffer() != ref.db || arr->offset() != ref.offset))) {
+              (arr != nullptr &&
+               (arr->dataBuffer() != ref.db ||
+                (ref.tracksOffset && arr->offset() != ref.offset)))) {
             allUnchanged = false;
             break;
           }
@@ -7883,7 +7895,7 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
           NDArray* arr = externalInputs[ref.index];
           ref.arr = arr;
           ref.db = arr != nullptr ? arr->dataBuffer() : nullptr;
-          ref.offset = arr != nullptr ? arr->offset() : 0;
+          ref.offset = (arr != nullptr && ref.tracksOffset) ? arr->offset() : 0;
         } else {
           ref.arr = nullptr;
           ref.db = nullptr;
@@ -7897,7 +7909,7 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
           NDArray* arr = internalSlotOutputs[ref.index];
           ref.arr = arr;
           ref.db = arr != nullptr ? arr->dataBuffer() : nullptr;
-          ref.offset = arr != nullptr ? arr->offset() : 0;
+          ref.offset = (arr != nullptr && ref.tracksOffset) ? arr->offset() : 0;
         } else {
           ref.arr = nullptr;
           ref.db = nullptr;

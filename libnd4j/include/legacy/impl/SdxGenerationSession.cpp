@@ -2419,6 +2419,22 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
     }
     status = sdxMarkInputVariable(session->decodeContext, publicIndex);
     if (status != SDX_STATUS_OK) return status;
+    // Recurrent states (conv_state and gdn_state) live in permanent session-owned
+    // decodeOwned buffers updated between steps via D2D feedback copies (or in-place).
+    // Registering them as device-managed BEFORE warmup capture lets the plan bind
+    // directly to the live state buffers without allocating duplicate staging replicas
+    // or issuing redundant D2D copies of 18x72KiB conv_state on every prefill/decode token.
+    if (auto* plan = sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+        plan != nullptr) {
+      if (NDArray* ownedRec = findNamed(session->decodeOwned, state.input);
+          ownedRec != nullptr) {
+        const int planIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
+            session->decodeContext, state.input);
+        if (planIdx >= 0 && !plan->isDeviceManagedExternalInput(planIdx, ownedRec)) {
+          plan->registerDeviceManagedExternalInput(ownedRec);
+        }
+      }
+    }
   }
 
   DSP_DIAG(

@@ -265,6 +265,13 @@ stagingHostMirrorMap() {
   return map;
 }
 struct FrozenDirectReplayCache {
+  struct StagedExtCheck {
+    int index = -1;
+    DataBuffer* db = nullptr;
+    LongType offset = 0;
+    const ConstantShapeBuffer* shapeBuf = nullptr;
+    const LongType* shapeInfo = nullptr;
+  };
   int numSlots = -1;
   int numExt = -1;
   int totalOutputSlots = -1;
@@ -274,6 +281,9 @@ struct FrozenDirectReplayCache {
   std::vector<DataBuffer*> effectiveDbs;
   std::vector<LongType> effectiveOffsets;
   std::vector<const LongType*> effectiveShapeInfos;
+  std::vector<const ConstantShapeBuffer*> effectiveShapeBufs;
+  std::vector<uint8_t> isStagedExt;
+  std::vector<StagedExtCheck> stagedExtChecks;
   std::vector<int> extFedViewOutputSlots;
   std::vector<NDArray*> extFedViewOutputPtrs;
   std::vector<uint8_t> segmentDirectEligible;
@@ -296,11 +306,19 @@ std::unordered_map<const NativeDynamicShapePlan*, FrozenSegmentNeededCache>& fro
   return map;
 }
 bool stagingStorageMatches(NDArray* staging, NDArray* source) {
-  return staging != nullptr && source != nullptr && staging->dataBuffer() != nullptr &&
-      source->dataBuffer() != nullptr && staging->dataBuffer()->isValid() &&
-      source->dataBuffer()->isValid() &&
-      staging->dataBuffer()->getLenInBytes() == source->dataBuffer()->getLenInBytes() &&
-      staging->dataType() == source->dataType() && staging->offset() == source->offset() &&
+  if (staging == nullptr || source == nullptr) return false;
+  DataBuffer* stgDb = staging->dataBuffer();
+  DataBuffer* srcDb = source->dataBuffer();
+  if (stgDb == nullptr || srcDb == nullptr || !stgDb->isValid() || !srcDb->isValid() ||
+      stgDb->getLenInBytes() != srcDb->getLenInBytes() ||
+      staging->offset() != source->offset()) {
+    return false;
+  }
+  const ConstantShapeBuffer* stgBuf = staging->shapeInfoConstBuffer();
+  if (stgBuf != nullptr && stgBuf == source->shapeInfoConstBuffer()) {
+    return true;
+  }
+  return staging->dataType() == source->dataType() &&
       staging->ordering() == source->ordering() &&
       shape::shapeEquals(staging->shapeInfo(), source->shapeInfo()) &&
       shape::strideEquals(staging->shapeInfo(), source->shapeInfo());
@@ -417,6 +435,51 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       break;
     }
   }
+  constexpr size_t kInlineDirectSegs = 16;
+  bool directSurfaceMatches = false;
+  uint8_t inlineDirectEligible[kInlineDirectSegs] = {};
+  uint64_t inlineDirectRuntimeGen[kInlineDirectSegs] = {};
+  std::vector<uint8_t> heapDirectEligible;
+  std::vector<uint64_t> heapDirectRuntimeGen;
+  size_t directSegCount = 0;
+  const uint8_t* directEligiblePtr = nullptr;
+  const uint64_t* directRuntimeGenPtr = nullptr;
+
+  bool hasSegmentNeeded = false;
+  uint8_t inlineSegmentNeeded[kInlineDirectSegs] = {};
+  std::vector<uint8_t> heapSegmentNeeded;
+  size_t segmentNeededCount = 0;
+  const uint8_t* segmentNeededPtr = nullptr;
+
+  bool anyUndelivered = false;
+  if (deliverOutputs != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
+      !segments_.empty() && requestedOutputSlotIndices_ != nullptr &&
+      deliverOutputs->size() == static_cast<size_t>(numRequestedOutputs)) {
+    for (int i = 0; i < numRequestedOutputs; ++i) {
+      if (!(*deliverOutputs)[static_cast<size_t>(i)]) {
+        anyUndelivered = true;
+        break;
+      }
+    }
+  }
+
+  // Pre-stage fused check state: when FrozenDeviceScanCache hits and the plan is
+  // replaying on a single device, verify every non-staged caller input against
+  // FrozenDirectReplayCache in the SAME pass & mutex lock, then after stageInputs()
+  // verify only the ~5 staged placeholders + extFedViewOutputSlots.
+  bool preStageDirectOk = false;
+  FrozenDirectReplayCache::StagedExtCheck inlineStagedChecks[kInlineDirectSegs];
+  std::vector<FrozenDirectReplayCache::StagedExtCheck> heapStagedChecks;
+  size_t stagedCheckCount = 0;
+  const FrozenDirectReplayCache::StagedExtCheck* stagedChecksPtr = nullptr;
+  int inlineViewSlots[kInlineDirectSegs] = {};
+  NDArray* inlineViewPtrs[kInlineDirectSegs] = {};
+  std::vector<int> heapViewSlots;
+  std::vector<NDArray*> heapViewPtrs;
+  size_t viewCheckCount = 0;
+  const int* viewSlotsPtr = nullptr;
+  NDArray* const* viewPtrsPtr = nullptr;
+
   // A caller input resident on another device (e.g. retained KV state owned by
   // device 1 while every segment runs on device 0) needs the same per-segment
   // replica and write-back path: staging it on the caller device would move
@@ -440,23 +503,132 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             }
           }
           if (bandsOk) {
+            const FrozenDirectReplayCache* dcPtr = nullptr;
+            if (!c.spansDevices && planLifecycle_.isReplaying()) {
+              auto dit = frozenDirectReplayMap().find(this);
+              if (dit != frozenDirectReplayMap().end()) {
+                const FrozenDirectReplayCache& cand = dit->second;
+                if (cand.valid && cand.numSlots == numSlots_ &&
+                    cand.numExt == numExternalInputs &&
+                    cand.totalOutputSlots == totalOutputSlots_ &&
+                    cand.outputSlotsPtr == outputSlots_ &&
+                    cand.numSegments == segments_.size() &&
+                    cand.isStagedExt.size() == static_cast<size_t>(numExternalInputs) &&
+                    cand.effectiveShapeBufs.size() == static_cast<size_t>(numExternalInputs)) {
+                  dcPtr = &cand;
+                }
+              }
+            }
             bool specialsOk = true;
+            bool nonStagedDirectOk = (dcPtr != nullptr);
             for (int i = 0; i < numExternalInputs; ++i) {
-              if (!c.readHere[static_cast<size_t>(i)]) continue;
+              const bool checkScan = c.readHere[static_cast<size_t>(i)] != 0;
+              const bool checkDirect =
+                  nonStagedDirectOk && dcPtr->isStagedExt[static_cast<size_t>(i)] == 0;
+              if (!checkScan && !checkDirect) continue;
               NDArray* input = externalInputs[i];
-              void* expectedSpecial = c.extSpecials[static_cast<size_t>(i)];
               DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
-              void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
-                                   ? db->special()
-                                   : nullptr;
-              if (resident != expectedSpecial) {
-                specialsOk = false;
-                break;
+              if (checkScan) {
+                void* expectedSpecial = c.extSpecials[static_cast<size_t>(i)];
+                void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
+                                     ? db->special()
+                                     : nullptr;
+                if (resident != expectedSpecial) {
+                  specialsOk = false;
+                  break;
+                }
+              }
+              if (checkDirect) {
+                if (db != dcPtr->effectiveDbs[static_cast<size_t>(i)]) {
+                  nonStagedDirectOk = false;
+                } else if (input != nullptr) {
+                  if (input->offset() != dcPtr->effectiveOffsets[static_cast<size_t>(i)]) {
+                    nonStagedDirectOk = false;
+                  } else {
+                    const ConstantShapeBuffer* expBuf =
+                        dcPtr->effectiveShapeBufs[static_cast<size_t>(i)];
+                    if (expBuf == nullptr || input->shapeInfoConstBuffer() != expBuf) {
+                      if (input->shapeInfo() !=
+                          dcPtr->effectiveShapeInfos[static_cast<size_t>(i)]) {
+                        nonStagedDirectOk = false;
+                      }
+                    }
+                  }
+                } else if (dcPtr->effectiveShapeInfos[static_cast<size_t>(i)] != nullptr) {
+                  nonStagedDirectOk = false;
+                }
               }
             }
             if (specialsOk) {
               spansDevices = c.spansDevices;
               cacheHit = true;
+              if (!spansDevices && nonStagedDirectOk && dcPtr != nullptr) {
+                preStageDirectOk = true;
+                directSegCount = dcPtr->segmentDirectEligible.size();
+                if (directSegCount <= kInlineDirectSegs) {
+                  if (directSegCount > 0) {
+                    std::memcpy(inlineDirectEligible, dcPtr->segmentDirectEligible.data(),
+                                directSegCount);
+                    std::memcpy(inlineDirectRuntimeGen, dcPtr->segmentRuntimeValueGen.data(),
+                                directSegCount * sizeof(uint64_t));
+                  }
+                  directEligiblePtr = inlineDirectEligible;
+                  directRuntimeGenPtr = inlineDirectRuntimeGen;
+                } else {
+                  heapDirectEligible = dcPtr->segmentDirectEligible;
+                  heapDirectRuntimeGen = dcPtr->segmentRuntimeValueGen;
+                  directEligiblePtr = heapDirectEligible.data();
+                  directRuntimeGenPtr = heapDirectRuntimeGen.data();
+                }
+                stagedCheckCount = dcPtr->stagedExtChecks.size();
+                if (stagedCheckCount <= kInlineDirectSegs) {
+                  for (size_t si = 0; si < stagedCheckCount; ++si) {
+                    inlineStagedChecks[si] = dcPtr->stagedExtChecks[si];
+                  }
+                  stagedChecksPtr = inlineStagedChecks;
+                } else {
+                  heapStagedChecks = dcPtr->stagedExtChecks;
+                  stagedChecksPtr = heapStagedChecks.data();
+                }
+                viewCheckCount = dcPtr->extFedViewOutputSlots.size();
+                if (viewCheckCount <= kInlineDirectSegs) {
+                  if (viewCheckCount > 0) {
+                    std::memcpy(inlineViewSlots, dcPtr->extFedViewOutputSlots.data(),
+                                viewCheckCount * sizeof(int));
+                    std::memcpy(inlineViewPtrs, dcPtr->extFedViewOutputPtrs.data(),
+                                viewCheckCount * sizeof(NDArray*));
+                  }
+                  viewSlotsPtr = inlineViewSlots;
+                  viewPtrsPtr = inlineViewPtrs;
+                } else {
+                  heapViewSlots = dcPtr->extFedViewOutputSlots;
+                  heapViewPtrs = dcPtr->extFedViewOutputPtrs;
+                  viewSlotsPtr = heapViewSlots.data();
+                  viewPtrsPtr = heapViewPtrs.data();
+                }
+              }
+            }
+          }
+        }
+      }
+      if (anyUndelivered) {
+        auto sit = frozenSegmentNeededMap().find(this);
+        if (sit != frozenSegmentNeededMap().end()) {
+          const FrozenSegmentNeededCache& sc = sit->second;
+          if (sc.slotsPtr == slots_ && sc.numSlots == numSlots_ &&
+              sc.totalOutputSlots == totalOutputSlots_ &&
+              sc.numSegments == segments_.size() &&
+              sc.deliverMask == *deliverOutputs) {
+            hasSegmentNeeded = true;
+            segmentNeededCount = sc.segmentNeeded.size();
+            if (segmentNeededCount <= kInlineDirectSegs) {
+              if (segmentNeededCount > 0) {
+                std::memcpy(inlineSegmentNeeded, sc.segmentNeeded.data(), segmentNeededCount);
+              }
+              segmentNeededPtr = inlineSegmentNeeded;
+            } else {
+              heapSegmentNeeded = sc.segmentNeeded;
+              segmentNeededPtr = heapSegmentNeeded.data();
             }
           }
         }
@@ -610,41 +782,73 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     return status;
   };
 
-  constexpr size_t kInlineDirectSegs = 16;
-  bool directSurfaceMatches = false;
-  uint8_t inlineDirectEligible[kInlineDirectSegs] = {};
-  uint64_t inlineDirectRuntimeGen[kInlineDirectSegs] = {};
-  std::vector<uint8_t> heapDirectEligible;
-  std::vector<uint64_t> heapDirectRuntimeGen;
-  size_t directSegCount = 0;
-  const uint8_t* directEligiblePtr = nullptr;
-  const uint64_t* directRuntimeGenPtr = nullptr;
-
-  bool hasSegmentNeeded = false;
-  uint8_t inlineSegmentNeeded[kInlineDirectSegs] = {};
-  std::vector<uint8_t> heapSegmentNeeded;
-  size_t segmentNeededCount = 0;
-  const uint8_t* segmentNeededPtr = nullptr;
-
   const uint64_t currentDispatchFingerprint =
       (!spansDevices && planLifecycle_.isReplaying())
           ? sd::config::DispatchEpoch::getInstance().fingerprint()
           : 0;
 
-  bool anyUndelivered = false;
-  if (deliverOutputs != nullptr && totalOutputSlots_ > 0 && slots_ != nullptr &&
-      !segments_.empty() && requestedOutputSlotIndices_ != nullptr &&
-      deliverOutputs->size() == static_cast<size_t>(numRequestedOutputs)) {
-    for (int i = 0; i < numRequestedOutputs; ++i) {
-      if (!(*deliverOutputs)[static_cast<size_t>(i)]) {
-        anyUndelivered = true;
+  const bool checkDirectCache = !spansDevices && planLifecycle_.isReplaying() && externalInputs != nullptr;
+  if (checkDirectCache && preStageDirectOk) {
+    bool ok = true;
+    // Verify the ~5 staged placeholders (indices where effective != caller at cache build).
+    for (size_t si = 0; si < stagedCheckCount; ++si) {
+      const auto& sc = stagedChecksPtr[si];
+      if (sc.index < 0 || sc.index >= numExternalInputs) {
+        ok = false;
+        break;
+      }
+      NDArray* arr = externalInputs[sc.index];
+      DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+      if (db != sc.db) {
+        ok = false;
+        break;
+      }
+      if (arr != nullptr) {
+        if (arr->offset() != sc.offset) {
+          ok = false;
+          break;
+        }
+        if (sc.shapeBuf == nullptr || arr->shapeInfoConstBuffer() != sc.shapeBuf) {
+          if (arr->shapeInfo() != sc.shapeInfo) {
+            ok = false;
+            break;
+          }
+        }
+      } else if (sc.shapeInfo != nullptr) {
+        ok = false;
         break;
       }
     }
-  }
-
-  const bool checkDirectCache = !spansDevices && planLifecycle_.isReplaying() && externalInputs != nullptr;
-  if (checkDirectCache || anyUndelivered) {
+    // Verify no variable external input outside stagedChecksPtr transitioned to/from staging.
+    if (ok && externalInputs != callerInputs) {
+      for (int idx : cachedVariableExtIndices_) {
+        if (idx < 0 || idx >= numExternalInputs) continue;
+        if (externalInputs[idx] == callerInputs[idx]) continue;
+        bool inStaged = false;
+        for (size_t si = 0; si < stagedCheckCount; ++si) {
+          if (stagedChecksPtr[si].index == idx) {
+            inStaged = true;
+            break;
+          }
+        }
+        if (!inStaged) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    if (ok && outputSlots_ != nullptr) {
+      for (size_t vi = 0; vi < viewCheckCount; ++vi) {
+        const int outSi = viewSlotsPtr[vi];
+        if (outSi < 0 || outSi >= totalOutputSlots_ ||
+            outputSlots_[outSi] != viewPtrsPtr[vi]) {
+          ok = false;
+          break;
+        }
+      }
+    }
+    directSurfaceMatches = ok;
+  } else if (checkDirectCache || (anyUndelivered && !hasSegmentNeeded)) {
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
     if (checkDirectCache) {
       auto it = frozenDirectReplayMap().find(this);
@@ -652,16 +856,29 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         const FrozenDirectReplayCache& dc = it->second;
         if (dc.valid && dc.numSlots == numSlots_ && dc.numExt == numExternalInputs &&
             dc.totalOutputSlots == totalOutputSlots_ && dc.outputSlotsPtr == outputSlots_ &&
-            dc.numSegments == segments_.size()) {
+            dc.numSegments == segments_.size() &&
+            dc.effectiveShapeBufs.size() == static_cast<size_t>(numExternalInputs)) {
           bool ok = true;
           for (int i = 0; i < numExternalInputs; ++i) {
             NDArray* arr = externalInputs[i];
             DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
-            const LongType off = arr != nullptr ? arr->offset() : 0;
-            const LongType* si = arr != nullptr ? arr->shapeInfo() : nullptr;
-            if (db != dc.effectiveDbs[static_cast<size_t>(i)] ||
-                off != dc.effectiveOffsets[static_cast<size_t>(i)] ||
-                si != dc.effectiveShapeInfos[static_cast<size_t>(i)]) {
+            if (db != dc.effectiveDbs[static_cast<size_t>(i)]) {
+              ok = false;
+              break;
+            }
+            if (arr != nullptr) {
+              if (arr->offset() != dc.effectiveOffsets[static_cast<size_t>(i)]) {
+                ok = false;
+                break;
+              }
+              const ConstantShapeBuffer* expBuf = dc.effectiveShapeBufs[static_cast<size_t>(i)];
+              if (expBuf == nullptr || arr->shapeInfoConstBuffer() != expBuf) {
+                if (arr->shapeInfo() != dc.effectiveShapeInfos[static_cast<size_t>(i)]) {
+                  ok = false;
+                  break;
+                }
+              }
+            } else if (dc.effectiveShapeInfos[static_cast<size_t>(i)] != nullptr) {
               ok = false;
               break;
             }
@@ -697,7 +914,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         }
       }
     }
-    if (anyUndelivered) {
+    if (anyUndelivered && !hasSegmentNeeded) {
       auto it = frozenSegmentNeededMap().find(this);
       if (it != frozenSegmentNeededMap().end()) {
         const FrozenSegmentNeededCache& sc = it->second;
@@ -1027,12 +1244,23 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     dc.effectiveDbs.resize(static_cast<size_t>(numExternalInputs), nullptr);
     dc.effectiveOffsets.resize(static_cast<size_t>(numExternalInputs), 0);
     dc.effectiveShapeInfos.resize(static_cast<size_t>(numExternalInputs), nullptr);
+    dc.effectiveShapeBufs.resize(static_cast<size_t>(numExternalInputs), nullptr);
+    dc.isStagedExt.assign(static_cast<size_t>(numExternalInputs), 0);
+    dc.stagedExtChecks.clear();
     for (int i = 0; i < numExternalInputs; ++i) {
       NDArray* arr = externalInputs[i];
-      if (arr != nullptr) {
-        dc.effectiveDbs[static_cast<size_t>(i)] = arr->dataBuffer();
-        dc.effectiveOffsets[static_cast<size_t>(i)] = arr->offset();
-        dc.effectiveShapeInfos[static_cast<size_t>(i)] = arr->shapeInfo();
+      DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+      const LongType off = arr != nullptr ? arr->offset() : 0;
+      const ConstantShapeBuffer* sbuf = arr != nullptr ? arr->shapeInfoConstBuffer() : nullptr;
+      const LongType* si = arr != nullptr ? arr->shapeInfo() : nullptr;
+      dc.effectiveDbs[static_cast<size_t>(i)] = db;
+      dc.effectiveOffsets[static_cast<size_t>(i)] = off;
+      dc.effectiveShapeInfos[static_cast<size_t>(i)] = si;
+      dc.effectiveShapeBufs[static_cast<size_t>(i)] = sbuf;
+      if (callerInputs != nullptr && externalInputs != callerInputs &&
+          externalInputs[i] != callerInputs[i]) {
+        dc.isStagedExt[static_cast<size_t>(i)] = 1;
+        dc.stagedExtChecks.push_back({i, db, off, sbuf, si});
       }
     }
     dc.segmentDirectEligible.assign(segments_.size(), 0);

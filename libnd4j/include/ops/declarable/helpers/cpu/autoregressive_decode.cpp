@@ -1060,20 +1060,38 @@ void autoregressiveDecode(
     if (config->numGdnStatePairs > 0 && config->gdnStateExtIndices != nullptr) {
         for (int s = 0; s < config->numGdnStatePairs; s++) {
             int extIdx = config->gdnStateExtIndices[s];
-            if (extIdx >= 0) plan->markExternalInputVariable(extIdx);
+            if (extIdx >= 0) {
+                plan->markExternalInputVariable(extIdx);
+                if (extIdx < numExtInputs && extInputs[extIdx] != nullptr &&
+                    !plan->isDeviceManagedExternalInput(extIdx, extInputs[extIdx])) {
+                    plan->registerDeviceManagedExternalInput(extInputs[extIdx]);
+                }
+            }
         }
     }
     if (config->numConvStatePairs > 0 && config->convStateExtIndices != nullptr) {
         for (int s = 0; s < config->numConvStatePairs; s++) {
             int extIdx = config->convStateExtIndices[s];
-            if (extIdx >= 0) plan->markExternalInputVariable(extIdx);
+            if (extIdx >= 0) {
+                plan->markExternalInputVariable(extIdx);
+                if (extIdx < numExtInputs && extInputs[extIdx] != nullptr &&
+                    !plan->isDeviceManagedExternalInput(extIdx, extInputs[extIdx])) {
+                    plan->registerDeviceManagedExternalInput(extInputs[extIdx]);
+                }
+            }
         }
     }
     // KV cache: device-written by attention kernels — NOT placeholder
     if (config->kvInputExtIndices != nullptr) {
         for (int kv = 0; kv < 2 * numKvPairs; kv++) {
             int kvIdx = config->kvInputExtIndices[kv];
-            if (kvIdx >= 0) plan->markExternalInputVariable(kvIdx);
+            if (kvIdx >= 0) {
+                plan->markExternalInputVariable(kvIdx);
+                if (kvIdx < numExtInputs && extInputs[kvIdx] != nullptr &&
+                    !plan->isDeviceManagedExternalInput(kvIdx, extInputs[kvIdx])) {
+                    plan->registerDeviceManagedExternalInput(extInputs[kvIdx]);
+                }
+            }
         }
     }
 

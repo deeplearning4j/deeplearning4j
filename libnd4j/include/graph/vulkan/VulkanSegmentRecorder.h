@@ -668,6 +668,7 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
     NDArray* arr = nullptr;
     DataBuffer* db = nullptr;
     LongType offset = 0;
+    bool tracksOffset = false;
   };
   std::vector<RefreshRefSnap> uniqueExtRefs_;
   std::vector<RefreshRefSnap> uniqueIntRefs_;
