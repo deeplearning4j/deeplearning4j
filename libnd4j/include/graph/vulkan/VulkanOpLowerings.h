@@ -186,6 +186,8 @@ struct VulkanDirectGgmlQmatmulPlan {
   bool fusedRangeEpilogue = false;
   size_t matmulStageIdx = 0;
   int rangeOutScratchOrd = -1;
+  int quantType = -1;
+  int64_t k = 0;
   int64_t gridX = 0;
   int64_t blockSize = 0;
   int64_t colsPerWg = 1;

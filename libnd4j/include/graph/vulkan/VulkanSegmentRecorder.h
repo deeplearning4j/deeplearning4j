@@ -456,6 +456,11 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
     // resolves (a placeholder/scratch argument, or an eager-mode call that
     // replays exactly once and so is never refreshed).
     LongType currentElementOffset = 0;
+    // Element-offset alignment (> 1) required when this argument's carrier
+    // memref was retyped to a wider word/vector type (e.g. i32 for Q4_K bytes,
+    // vector<4xf16>/vector<4xf32> for coalesced GEMV). prepareReplayInputs()
+    // rejects replay and forces recapture if a moving view ever breaks it.
+    uint8_t requiredOffsetAlign = 1;
   };
 
   // One trailing per-argument element-offset table appended to a recorded

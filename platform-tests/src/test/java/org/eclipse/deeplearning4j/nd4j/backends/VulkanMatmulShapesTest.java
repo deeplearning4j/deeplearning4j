@@ -189,6 +189,13 @@ public class VulkanMatmulShapesTest {
         runMatmul("gemv 1x1024 * (4096x1024)^T f32", DataType.FLOAT,
                 new long[]{1, 1024}, new long[]{4096, 1024}, false, true, false, 1.0,
                 F32_ABS, F32_REL);
+        // Exercise kContigWarpGemv rowsPerSg=1 + 2x-unrolled vector<4xf16> & vector<4xf32> loads (Mali-G715 lm_head path).
+        runMatmul("gemv 1x1024 * (1024x1024)^T f16", DataType.HALF,
+                new long[]{1, 1024}, new long[]{1024, 1024}, false, true, false, 1.0,
+                F16_ABS, F16_REL);
+        runMatmul("gemv 1x1024 * (1024x1024)^T f32", DataType.FLOAT,
+                new long[]{1, 1024}, new long[]{1024, 1024}, false, true, false, 1.0,
+                F32_ABS, F32_REL);
     }
 
     @Test

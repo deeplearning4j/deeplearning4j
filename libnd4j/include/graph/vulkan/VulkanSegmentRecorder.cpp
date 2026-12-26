@@ -5961,6 +5961,43 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       ggmlTypes.push_back(offsetTableType);
       std::vector<uint8_t> ggmlWrites = argumentWrites;
       ggmlWrites.push_back(0);
+      if (ggmlCollapsedPlan.quantType == 8 && (ggmlCollapsedPlan.k % 4) == 0 &&
+          dispatch.slot.inputs.size() >= 2 && ggmlOperands.size() >= 2) {
+        OperandOffsetTable* activeOffsetTable =
+            (!vulkanIsEagerCaptureHint() && !offsetTables_.empty()) ? &offsetTables_.back() : nullptr;
+        auto curOff = [&](size_t idx) -> LongType {
+          if (activeOffsetTable != nullptr) {
+            return idx < activeOffsetTable->sources.size() ? activeOffsetTable->sources[idx].currentElementOffset : -1;
+          }
+          return idx < argumentOffsetSources.size() ? argumentOffsetSources[idx].currentElementOffset : -1;
+        };
+        auto tryRetypeGgmlArg = [&](size_t idx, int64_t alignElems, VkDeviceSize vecBytes, const char* vecElemStr) {
+          OperandBinding* op = ggmlOperands[idx];
+          const LongType off = curOff(idx);
+          if (op == nullptr || op->bytes < vecBytes || (op->bytes % vecBytes) != 0 ||
+              (op->exactLenBytes % vecBytes) != 0 || off < 0 || (off % alignElems) != 0) {
+            return false;
+          }
+          ggmlTypes[idx] = mlirContiguousMemrefBody({static_cast<LongType>(op->bytes / vecBytes)}, vecElemStr);
+          if (activeOffsetTable != nullptr && idx < activeOffsetTable->sources.size()) {
+            activeOffsetTable->sources[idx].requiredOffsetAlign =
+                std::max<uint8_t>(activeOffsetTable->sources[idx].requiredOffsetAlign,
+                                  static_cast<uint8_t>(alignElems));
+          }
+          return true;
+        };
+        // Retype aligned Q4_K weights (i8 -> i32) to bypass MLIR's 8-bit storage emulation
+        // (4x redundant 32-bit loads + shift/mask), and activations (f16/f32 -> vector<4x...>)
+        // for 4x fewer activation LSU loads.
+        if (tryRetypeGgmlArg(1, 4, 4, "i32")) {
+          const DataType actDt = dispatch.slot.inputs[0].type;
+          if (actDt == DataType::HALF && carried.device.fp16 && carried.device.storage16) {
+            tryRetypeGgmlArg(0, 4, 8, "vector<4xf16>");
+          } else if (actDt == DataType::FLOAT32) {
+            tryRetypeGgmlArg(0, 4, 16, "vector<4xf32>");
+          }
+        }
+      }
       const std::string ggmlMod =
           vulkanRowDispatchCarrier(ggmlTypes, carried, kVulkanGgmlQmatmulCollapsedStageCode);
       if (ggmlMod.empty()) return fail("collapsed ggml_qmatmul kernel has empty carrier");
@@ -6733,6 +6770,63 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
       }
     }
 
+    VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
+    VulkanCoalescedMatmulPlan coalescedPlan;
+    VulkanGatedDeltaRulePlan gdrPlan;
+    VulkanFusedRopePlan ropePlan;
+    int64_t tiledGemmGridX = 0;
+    int64_t tiledGemmBlockSize = 0;
+    const bool hasCoalescedMatmul = planVulkanCoalescedMatmul(dispatch, stages, s, device, coalescedPlan);
+    if (hasCoalescedMatmul && coalescedPlan.kContiguous && coalescedPlan.kLanes > 1 &&
+        coalescedPlan.rowsPerSg == 1 && coalescedPlan.aStrideK == 1 && coalescedPlan.bStrideK == 1 &&
+        (dispatch.matmulAddressing.k % (4 * coalescedPlan.kLanes)) == 0 &&
+        (coalescedPlan.bStrideN % 4) == 0 && (coalescedPlan.aStrideM % 4) == 0 &&
+        dispatch.matmulAddressing.leftInput >= 0 && !dispatch.matmulAddressing.rightInputs.empty() &&
+        dispatch.matmulAddressing.rightInputs[0] >= 0) {
+      const size_t aIdx = static_cast<size_t>(dispatch.matmulAddressing.leftInput);
+      const size_t bIdx = static_cast<size_t>(dispatch.matmulAddressing.rightInputs[0]);
+      if (aIdx != bIdx && aIdx < dispatch.slot.inputs.size() && bIdx < dispatch.slot.inputs.size() &&
+          aIdx < operands.size() && bIdx < operands.size()) {
+        OperandOffsetTable* activeOffsetTable =
+            (!vulkanIsEagerCaptureHint() && !offsetTables_.empty()) ? &offsetTables_.back() : nullptr;
+        auto curOff = [&](size_t idx) -> LongType {
+          if (activeOffsetTable != nullptr) {
+            return idx < activeOffsetTable->sources.size() ? activeOffsetTable->sources[idx].currentElementOffset : -1;
+          }
+          return idx < argumentOffsetSources.size() ? argumentOffsetSources[idx].currentElementOffset : -1;
+        };
+        auto tryRetypeMatmulVec4 = [&](size_t idx, DataType dt) {
+          const char* vecElemStr = nullptr;
+          VkDeviceSize vecBytes = 0;
+          if (dt == DataType::HALF && device.fp16 && device.storage16) {
+            vecElemStr = "vector<4xf16>";
+            vecBytes = 8;
+          } else if (dt == DataType::FLOAT32) {
+            vecElemStr = "vector<4xf32>";
+            vecBytes = 16;
+          } else {
+            return;
+          }
+          OperandBinding* op = operands[idx];
+          const LongType off = curOff(idx);
+          if (op == nullptr || op->bytes < vecBytes || (op->bytes % vecBytes) != 0 ||
+              (op->exactLenBytes % vecBytes) != 0 || off < 0 || (off % 4) != 0) {
+            return;
+          }
+          types[idx] = mlirContiguousMemrefBody({static_cast<LongType>(op->bytes / vecBytes)}, vecElemStr);
+          if (useCanonicalCarrier && idx < carrierTypes.size()) {
+            carrierTypes[idx] = mlirContiguousMemrefBody({1}, vecElemStr);
+          }
+          if (activeOffsetTable != nullptr && idx < activeOffsetTable->sources.size()) {
+            activeOffsetTable->sources[idx].requiredOffsetAlign =
+                std::max<uint8_t>(activeOffsetTable->sources[idx].requiredOffsetAlign, 4u);
+          }
+        };
+        tryRetypeMatmulVec4(aIdx, dispatch.slot.inputs[aIdx].type);
+        tryRetypeMatmulVec4(bIdx, dispatch.slot.inputs[bIdx].type);
+      }
+    }
+
     std::shared_ptr<const std::string> canonicalModulePtr;
     std::string canonicalModuleStorage;
     if (useCanonicalCarrier) {
@@ -6742,13 +6836,7 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
     }
     const std::string& module = useCanonicalCarrier ? *canonicalModulePtr : canonicalModuleStorage;
     if (module.empty()) return fail("stage " + std::to_string(s) + " has an argument with no memref type");
-    VulkanRowSchedule schedule = vulkanStageSchedule(stage.rows, stage.lanes, device, !stage.rowExtents.empty());
-    VulkanCoalescedMatmulPlan coalescedPlan;
-    VulkanGatedDeltaRulePlan gdrPlan;
-    VulkanFusedRopePlan ropePlan;
-    int64_t tiledGemmGridX = 0;
-    int64_t tiledGemmBlockSize = 0;
-    if (planVulkanCoalescedMatmul(dispatch, stages, s, device, coalescedPlan)) {
+    if (hasCoalescedMatmul) {
       schedule.gridX = coalescedPlan.gridX;
       schedule.blockSize = coalescedPlan.blockSize;
     } else if (planVulkanTiledGemm(describedDispatch, stages, s, device, tiledGemmGridX, tiledGemmBlockSize)) {
@@ -7371,6 +7459,51 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       std::vector<OperandBinding*> operands = arguments;
       std::vector<std::string> types = argumentTypes;
       std::vector<uint8_t> writes = argumentWrites;
+      if (ggmlRangePlan.quantType == 8 && (ggmlRangePlan.k % 4) == 0 &&
+          !plan.inputs.empty() && plan.inputs[0].size() >= 2 &&
+          members[0].slot.inputs.size() >= 2) {
+        const int aArgIdx = plan.inputs[0][0].argument;
+        const int wArgIdx = plan.inputs[0][1].argument;
+        auto isExclusiveToMember0 = [&](int argIdx) -> bool {
+          if (argIdx < 0 || static_cast<size_t>(argIdx) >= operands.size()) return false;
+          for (size_t mi = 1; mi < plan.inputs.size(); ++mi) {
+            for (const auto& inp : plan.inputs[mi]) {
+              if (inp.argument == argIdx) return false;
+            }
+          }
+          return true;
+        };
+        OperandOffsetTable* activeRangeOffsetTable = !offsetTables_.empty() ? &offsetTables_.back() : nullptr;
+        auto tryRetypeRangeGgmlArg = [&](int argIdx, int64_t alignElems, VkDeviceSize vecBytes,
+                                         const char* vecElemStr) -> bool {
+          if (!isExclusiveToMember0(argIdx)) return false;
+          const size_t idx = static_cast<size_t>(argIdx);
+          OperandBinding* op = operands[idx];
+          const LongType off = (activeRangeOffsetTable != nullptr && idx < activeRangeOffsetTable->sources.size())
+                                   ? activeRangeOffsetTable->sources[idx].currentElementOffset
+                                   : -1;
+          if (op == nullptr || op->bytes < vecBytes || (op->bytes % vecBytes) != 0 ||
+              (op->exactLenBytes % vecBytes) != 0 || off < 0 || (off % alignElems) != 0) {
+            return false;
+          }
+          types[idx] = mlirContiguousMemrefBody({static_cast<LongType>(op->bytes / vecBytes)}, vecElemStr);
+          if (activeRangeOffsetTable != nullptr && idx < activeRangeOffsetTable->sources.size()) {
+            activeRangeOffsetTable->sources[idx].requiredOffsetAlign =
+                std::max<uint8_t>(activeRangeOffsetTable->sources[idx].requiredOffsetAlign,
+                                  static_cast<uint8_t>(alignElems));
+          }
+          return true;
+        };
+        if (aArgIdx != wArgIdx && tryRetypeRangeGgmlArg(wArgIdx, 4, 4, "i32")) {
+          const DataType actDt = members[0].slot.inputs[0].type;
+          const auto& rangeDev = members.front().slot.device;
+          if (actDt == DataType::HALF && rangeDev.fp16 && rangeDev.storage16) {
+            tryRetypeRangeGgmlArg(aArgIdx, 4, 8, "vector<4xf16>");
+          } else if (actDt == DataType::FLOAT32) {
+            tryRetypeRangeGgmlArg(aArgIdx, 4, 16, "vector<4xf32>");
+          }
+        }
+      }
       if (!fusedGgmlRange) {
         const int outBuf = ggmlRangePlan.rangeOutScratchOrd;
         if (outBuf < 0 || static_cast<size_t>(outBuf) >= stages.scratch.size()) {
@@ -8320,6 +8453,15 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
           int64_t prev = 0;
           std::memcpy(&prev, bytes.data() + i * sizeof(int64_t), sizeof(int64_t));
           const int64_t cur = static_cast<int64_t>(table.sources[i].currentElementOffset);
+          if (table.sources[i].requiredOffsetAlign > 1 &&
+              (cur < 0 || (cur % static_cast<int64_t>(table.sources[i].requiredOffsetAlign)) != 0)) {
+            lastPrepareReplayInputsFailureReason_ =
+                "operand element offset broke vectorized alignment requirement";
+            DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s",
+                     lastPrepareReplayInputsFailureReason_.c_str());
+            clearRuntimePending();
+            return false;
+          }
           if (prev != cur) {
             std::memcpy(bytes.data() + i * sizeof(int64_t), &cur, sizeof(int64_t));
             changed = true;
@@ -8333,6 +8475,15 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
         bytes.resize(needed);
         for (size_t i = 0; i < table.sources.size(); ++i) {
           const int64_t value = static_cast<int64_t>(table.sources[i].currentElementOffset);
+          if (table.sources[i].requiredOffsetAlign > 1 &&
+              (value < 0 || (value % static_cast<int64_t>(table.sources[i].requiredOffsetAlign)) != 0)) {
+            lastPrepareReplayInputsFailureReason_ =
+                "operand element offset broke vectorized alignment requirement";
+            DSP_DIAG(GRAPH_REPLAY, "VulkanSegmentRecorder: %s",
+                     lastPrepareReplayInputsFailureReason_.c_str());
+            clearRuntimePending();
+            return false;
+          }
           std::memcpy(bytes.data() + i * sizeof(int64_t), &value, sizeof(int64_t));
         }
         staged.dirty = true;
