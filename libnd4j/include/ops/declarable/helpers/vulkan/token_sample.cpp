@@ -2154,8 +2154,10 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   // fitting in Mali-G715 L1 cache) and emits its exact local max + ascending-vocab top-K
   // survivors (<= 256 per WG; if a slice has >256 ties at kThr_g, emits strictly-greater
   // elems plus overflow flag/key so Stage 2b stays 100% bit-exact).
-  static std::string buildSampledSelectPartMlir(DataType dtype, LongType vocabSize) {
+  static std::string buildSampledSelectPartMlir(DataType dtype, LongType vocabSize,
+                                                bool useF16Radix = false) {
     const bool isF16 = dtype == DataType::HALF;
+    const bool f16Radix = isF16 && useF16Radix;
     const char* ty = isF16 ? "f16" : "f32";
     const char* vfName = isF16 ? "%vf" : "%raw";
     const char* vf0Name = isF16 ? "%vf0" : "%raw";
@@ -2163,6 +2165,25 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     const LongType subChunk = (partChunk + kSampledBlockThreads - 1) / kSampledBlockThreads;
     const uint32_t metaTotal = kSampledPartGroups * kSampledPartMetaStride;
     const uint32_t candTotal = kSampledPartGroups * kSampledSmemSurvCap;
+    auto emitOrderKey = [&](std::ostringstream& s, const char* ind) {
+      if (f16Radix) {
+        s << ind << "%rawBits16 = arith.bitcast %raw : f16 to i16\n"
+          << ind << "%isNeg16 = arith.cmpi slt, %rawBits16, %c0_i16 : i16\n"
+          << ind << "%xMask16 = arith.select %isNeg16, %neg1_i16, %sign_i16 : i16\n"
+          << ind << "%pk16 = arith.xori %rawBits16, %xMask16 : i16\n"
+          << ind << "%pk = arith.extui %pk16 : i16 to i32\n";
+      } else {
+        s << ind << "%tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
+          << ind << "%tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
+          << ind << "%tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
+          << ind << "%t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
+          << ind << "%tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
+          << ind << "%bits = arith.bitcast %tv : f32 to i32\n"
+          << ind << "%isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
+          << ind << "%xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
+          << ind << "%pk = arith.xori %bits, %xMask : i32\n";
+      }
+    };
     std::ostringstream os;
     os << "module {\n"
        << "  func.func @main(%scratch: memref<" << vocabSize << "x" << ty << ">, "
@@ -2206,6 +2227,12 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "      %negFltMax = arith.constant -3.4028234663852886e+38 : f32\n";
     if (isF16) {
       os << "      %sentF32 = arith.constant -65504.0 : f32\n";
+      if (f16Radix) {
+        os << "      %c0_i16 = arith.constant 0 : i16\n"
+           << "      %sign_i16 = arith.constant -32768 : i16\n"
+           << "      %neg1_i16 = arith.constant -1 : i16\n"
+           << "      %c32768_i32 = arith.constant 32768 : i32\n";
+      }
     } else {
       os << "      %negOne = arith.constant -1.0 : f32\n"
          << "      %sentF32 = arith.divf %negOne, %zeroF : f32\n";
@@ -2275,14 +2302,18 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "      %isT0 = arith.cmpi eq, %tx, %c0 : index\n"
        << "      scf.if %hasWgAny {\n"
        << "        %histBase = arith.muli %tx, %c16_idx : index\n"
-       << "        %c8_idx = arith.constant 8 : index\n"
-       << "        %c28_i32 = arith.constant 28 : i32\n"
+       << "        %c8_idx_r = arith.constant 8 : index\n"
+       << "        %radBin = arith.divui %tx, %c8_idx_r : index\n"
+       << "        %radChunk = arith.remui %tx, %c8_idx_r : index\n"
+       << "        %radTStart = arith.muli %radChunk, %c16_idx : index\n"
+       << "        %cRadPasses = arith.constant " << (f16Radix ? 4 : 8) << " : index\n"
+       << "        %cRadTopShift = arith.constant " << (f16Radix ? 12 : 28) << " : i32\n"
        << "        %cIntMax = arith.constant 2147483647 : i32\n"
-       << "        %radRes:3 = scf.for %pass = %c0 to %c8_idx step %c1_idx "
+       << "        %radRes:3 = scf.for %pass = %c0 to %cRadPasses step %c1_idx "
        << "iter_args(%kThr = %c0_i32, %rem = %topKI32, %pMask = %c0_i32) -> (i32, i32, i32) {\n"
        << "          %passI32 = arith.index_cast %pass : index to i32\n"
        << "          %pass4 = arith.muli %passI32, %c4_i32 : i32\n"
-       << "          %shift = arith.subi %c28_i32, %pass4 : i32\n"
+       << "          %shift = arith.subi %cRadTopShift, %pass4 : i32\n"
        << "          scf.for %b = %c0 to %c16_idx step %c1_idx {\n"
        << "            %hSlot = arith.addi %histBase, %b : index\n"
        << "            memref.store %c0_i32, %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
@@ -2297,17 +2328,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "            %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
        << "            %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
        << "            %isUnm = arith.andi %unm0, %passMin : i1\n"
-       << "            scf.if %isUnm {\n"
-       << "              %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
-       << "              %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
-       << "              %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
-       << "              %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
-       << "              %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
-       << "              %bits = arith.bitcast %tv : f32 to i32\n"
-       << "              %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
-       << "              %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
-       << "              %pk = arith.xori %bits, %xMask : i32\n"
-       << "              %pref = arith.andi %pk, %pMask : i32\n"
+       << "            scf.if %isUnm {\n";
+    emitOrderKey(os, "              ");
+    os << "              %pref = arith.andi %pk, %pMask : i32\n"
        << "              %pmatch = arith.cmpi eq, %pref, %kThr : i32\n"
        << "              scf.if %pmatch {\n"
        << "                %sh = arith.shrui %pk, %shift : i32\n"
@@ -2321,12 +2344,22 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "            }\n"
        << "          }\n"
        << "          gpu.barrier\n"
+       << "          %pBinSum = scf.for %dt = %c0 to %c16_idx step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
+       << "            %tIdx = arith.addi %radTStart, %dt : index\n"
+       << "            %tOff = arith.muli %tIdx, %c16_idx : index\n"
+       << "            %hSlot = arith.addi %tOff, %radBin : index\n"
+       << "            %cVal = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "            %s2 = arith.addi %acc, %cVal : i32\n"
+       << "            scf.yield %s2 : i32\n"
+       << "          }\n"
+       << "          memref.store %pBinSum, %sSurvOff[%tx] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
+       << "          gpu.barrier\n"
        << "          %isBinLane = arith.cmpi ult, %tx, %c16_idx : index\n"
        << "          scf.if %isBinLane {\n"
-       << "            %binSum = scf.for %t = %c0 to %blockSz step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
-       << "              %tOff = arith.muli %t, %c16_idx : index\n"
-       << "              %hSlot = arith.addi %tOff, %tx : index\n"
-       << "              %cVal = memref.load %sHist[%hSlot] : memref<" << (kSampledBlockThreads * 16) << "xi32, 3>\n"
+       << "            %bOffBase = arith.muli %tx, %c8_idx_r : index\n"
+       << "            %binSum = scf.for %c = %c0 to %c8_idx_r step %c1_idx iter_args(%acc = %c0_i32) -> (i32) {\n"
+       << "              %cSlot = arith.addi %bOffBase, %c : index\n"
+       << "              %cVal = memref.load %sSurvOff[%cSlot] : memref<" << kSampledBlockThreads << "xi32, 3>\n"
        << "              %s2 = arith.addi %acc, %cVal : i32\n"
        << "              scf.yield %s2 : i32\n"
        << "            }\n"
@@ -2381,17 +2414,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "          %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
        << "          %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
        << "          %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
-       << "          %isUnm = arith.andi %unm0, %passMin : i1\n"
-       << "          %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
-       << "          %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
-       << "          %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
-       << "          %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
-       << "          %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
-       << "          %bits = arith.bitcast %tv : f32 to i32\n"
-       << "          %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
-       << "          %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
-       << "          %pk = arith.xori %bits, %xMask : i32\n"
-       << "          %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
+       << "          %isUnm = arith.andi %unm0, %passMin : i1\n";
+    emitOrderKey(os, "          ");
+    os << "          %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
        << "          %surv = arith.andi %isUnm, %kOk : i1\n"
        << "          %cPlus = arith.addi %cnt, %c1_i32 : i32\n"
        << "          %nCnt = arith.select %surv, %cPlus, %cnt : i32\n"
@@ -2426,17 +2451,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "              %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
        << "              %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
        << "              %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
-       << "              %isUnm = arith.andi %unm0, %passMin : i1\n"
-       << "              %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
-       << "              %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
-       << "              %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
-       << "              %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
-       << "              %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
-       << "              %bits = arith.bitcast %tv : f32 to i32\n"
-       << "              %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
-       << "              %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
-       << "              %pk = arith.xori %bits, %xMask : i32\n"
-       << "              %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
+       << "              %isUnm = arith.andi %unm0, %passMin : i1\n";
+    emitOrderKey(os, "              ");
+    os << "              %kOk = arith.cmpi uge, %pk, %radRes#0 : i32\n"
        << "              %surv = arith.andi %isUnm, %kOk : i1\n"
        << "              %nDst = scf.if %surv -> (index) {\n"
        << "                %vI64 = arith.index_cast %v : index to i64\n"
@@ -2468,17 +2485,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "            %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
        << "            %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
        << "            %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
-       << "            %isUnm = arith.andi %unm0, %passMin : i1\n"
-       << "            %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
-       << "            %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
-       << "            %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
-       << "            %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
-       << "            %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
-       << "            %bits = arith.bitcast %tv : f32 to i32\n"
-       << "            %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
-       << "            %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
-       << "            %pk = arith.xori %bits, %xMask : i32\n"
-       << "            %kGt = arith.cmpi ugt, %pk, %radRes#0 : i32\n"
+       << "            %isUnm = arith.andi %unm0, %passMin : i1\n";
+    emitOrderKey(os, "            ");
+    os << "            %kGt = arith.cmpi ugt, %pk, %radRes#0 : i32\n"
        << "            %surv = arith.andi %isUnm, %kGt : i1\n"
        << "            %cPlus = arith.addi %cnt, %c1_i32 : i32\n"
        << "            %nCnt = arith.select %surv, %cPlus, %cnt : i32\n"
@@ -2510,17 +2519,9 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "              %diffMin = arith.subf " << vf0Name << ", %wgMax : f32\n"
        << "              %keepMin = arith.cmpf oge, %diffMin, %logMinP : f32\n"
        << "              %passMin = arith.select %minPAct, %keepMin, %unm0 : i1\n"
-       << "              %isUnm = arith.andi %unm0, %passMin : i1\n"
-       << "              %tv0 = arith.mulf " << vf0Name << ", %invTemp : f32\n"
-       << "              %tHi = arith.cmpf ogt, %tv0, %fltMax : f32\n"
-       << "              %tLo = arith.cmpf olt, %tv0, %negFltMax : f32\n"
-       << "              %t1 = arith.select %tHi, %fltMax, %tv0 : f32\n"
-       << "              %tv = arith.select %tLo, %negFltMax, %t1 : f32\n"
-       << "              %bits = arith.bitcast %tv : f32 to i32\n"
-       << "              %isNeg = arith.cmpi slt, %bits, %c0_i32 : i32\n"
-       << "              %xMask = arith.select %isNeg, %neg1I32, %signI32 : i32\n"
-       << "              %pk = arith.xori %bits, %xMask : i32\n"
-       << "              %kGt = arith.cmpi ugt, %pk, %radRes#0 : i32\n"
+       << "              %isUnm = arith.andi %unm0, %passMin : i1\n";
+    emitOrderKey(os, "              ");
+    os << "              %kGt = arith.cmpi ugt, %pk, %radRes#0 : i32\n"
        << "              %surv = arith.andi %isUnm, %kGt : i1\n"
        << "              %nDst = scf.if %surv -> (index) {\n"
        << "                %vI64 = arith.index_cast %v : index to i64\n"
@@ -2539,9 +2540,30 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
        << "            memref.store %c1_i32, %partMeta[%mBase] : memref<" << metaTotal << "xi32>\n"
        << "            memref.store %wgMaxBits, %partMeta[%mOff1] : memref<" << metaTotal << "xi32>\n"
        << "            memref.store %strictTot, %partMeta[%mOff2] : memref<" << metaTotal << "xi32>\n"
-       << "            memref.store %c1_i32, %partMeta[%mOff3] : memref<" << metaTotal << "xi32>\n"
-       << "            memref.store %radRes#0, %partMeta[%mOff4] : memref<" << metaTotal << "xi32>\n"
-       << "          }\n"
+       << "            memref.store %c1_i32, %partMeta[%mOff3] : memref<" << metaTotal << "xi32>\n";
+    if (f16Radix) {
+      os << "            %thrIsZero = arith.cmpi eq, %radRes#0, %c0_i32 : i32\n"
+         << "            %thr16 = arith.trunci %radRes#0 : i32 to i16\n"
+         << "            %thrPos = arith.cmpi uge, %radRes#0, %c32768_i32 : i32\n"
+         << "            %thrXor16 = arith.select %thrPos, %sign_i16, %neg1_i16 : i16\n"
+         << "            %thrF16Bits = arith.xori %thr16, %thrXor16 : i16\n"
+         << "            %thrF16 = arith.bitcast %thrF16Bits : i16 to f16\n"
+         << "            %thrVf = arith.extf %thrF16 : f16 to f32\n"
+         << "            %thrTv0 = arith.mulf %thrVf, %invTemp : f32\n"
+         << "            %thrHi = arith.cmpf ogt, %thrTv0, %fltMax : f32\n"
+         << "            %thrLo = arith.cmpf olt, %thrTv0, %negFltMax : f32\n"
+         << "            %thrT1 = arith.select %thrHi, %fltMax, %thrTv0 : f32\n"
+         << "            %thrTv = arith.select %thrLo, %negFltMax, %thrT1 : f32\n"
+         << "            %thrBits32 = arith.bitcast %thrTv : f32 to i32\n"
+         << "            %thrNeg32 = arith.cmpi slt, %thrBits32, %c0_i32 : i32\n"
+         << "            %thrMask32 = arith.select %thrNeg32, %neg1I32, %signI32 : i32\n"
+         << "            %thrKey32Raw = arith.xori %thrBits32, %thrMask32 : i32\n"
+         << "            %thrKey32 = arith.select %thrIsZero, %c0_i32, %thrKey32Raw : i32\n"
+         << "            memref.store %thrKey32, %partMeta[%mOff4] : memref<" << metaTotal << "xi32>\n";
+    } else {
+      os << "            memref.store %radRes#0, %partMeta[%mOff4] : memref<" << metaTotal << "xi32>\n";
+    }
+    os << "          }\n"
        << "        }\n"
        << "      } else {\n"
        << "        scf.if %isT0 {\n"
@@ -3046,10 +3068,13 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       return false;
     }
 
+    const bool useF16Radix =
+        dtype == DataType::HALF && config.temperature >= 1e-20 && config.temperature <= 1e20;
     const bool needsRebuild =
         sampledHandle_ == nullptr ||
         sampledDeviceId_ != deviceId || sampledDtype_ != dtype ||
-        sampledVocabSize_ != vocabSize || sampledLogitsBuf_ != logitsRec.buffer ||
+        sampledVocabSize_ != vocabSize || sampledF16Radix_ != useF16Radix ||
+        sampledLogitsBuf_ != logitsRec.buffer ||
         sampledTokenBuf_ != tokenRec.buffer || sampledPromptBuf_ != promptRec.buffer;
 
     if (needsRebuild) {
@@ -3151,10 +3176,12 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
           pCopy.descriptorBindings.size() == 2 && pPen.descriptorBindings.size() == 4;
       if (pipelinesOk) {
         if (useTwoStageSelect) {
-          const std::string mlirPart = buildSampledSelectPartMlir(dtype, vocabSize);
+          const std::string mlirPart = buildSampledSelectPartMlir(dtype, vocabSize, useF16Radix);
           const std::string mlirMerge = buildSampledSelectMergeMlir(vocabSize);
+          const char* partKey = useF16Radix ? "token_sample_fast_select_part_f16r4"
+                                            : "token_sample_fast_select_part_v2";
           pipelinesOk =
-              sampledHandle_->acquirePipeline("token_sample_fast_select_part", mlirPart, compilationPolicy_, 0, pPart) &&
+              sampledHandle_->acquirePipeline(partKey, mlirPart, compilationPolicy_, 0, pPart) &&
               sampledHandle_->acquirePipeline("token_sample_fast_select_merge", mlirMerge, compilationPolicy_, 0, pMerge) &&
               !pPart.bufferAddresses && !pMerge.bufferAddresses &&
               pPart.descriptorBindings.size() == 6 && pMerge.descriptorBindings.size() == 6;
@@ -3273,6 +3300,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       sampledDeviceId_ = deviceId;
       sampledDtype_ = dtype;
       sampledVocabSize_ = vocabSize;
+      sampledF16Radix_ = useF16Radix;
       sampledLogitsBuf_ = logitsRec.buffer;
       sampledTokenBuf_ = tokenRec.buffer;
       sampledPromptBuf_ = promptRec.buffer;
@@ -3477,6 +3505,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   int sampledDeviceId_ = -1;
   DataType sampledDtype_ = DataType::UNKNOWN;
   LongType sampledVocabSize_ = 0;
+  bool sampledF16Radix_ = false;
   VkBuffer sampledLogitsBuf_ = VK_NULL_HANDLE;
   VkBuffer sampledTokenBuf_ = VK_NULL_HANDLE;
   VkBuffer sampledPromptBuf_ = VK_NULL_HANDLE;

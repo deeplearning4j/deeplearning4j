@@ -208,6 +208,15 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
   };
   using RuntimeStateResolver = std::function<bool(int, bool, RuntimeStateValues&)>;
   bool refreshRuntimeStateBindings(const RuntimeStateResolver& resolve);
+  /**
+   * O(1) steady-state fast path: when this recorder has no RNG runtime
+   * consumers, all staged runtime-state buffers were already uploaded cleanly,
+   * and neither `slotsPtr` nor `runtimeValueGen` changed since the last full
+   * refresh, marks runtime state reused for the upcoming prepareReplayInputs()
+   * and returns true so the caller can skip scanning all runtime consumers.
+   */
+  bool reuseUnchangedRuntimeState(const void* slotsPtr, uint64_t runtimeValueGen);
+  void noteRuntimeStateSource(const void* slotsPtr, uint64_t runtimeValueGen);
 
   /**
    * True when the most recent recordOp() failed because Vulkan's lane tables
@@ -651,6 +660,36 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
   // scratch/constant bindings on every replay.
   std::vector<OperandBinding*> refreshableBindings_;
   size_t refreshableBindingsBuiltSize_ = 0;
+  // Deduplicated unique external/internal source refs touched by bindings_ and
+  // offsetTables_, snapshotting (NDArray*, DataBuffer*, offset) from the last
+  // refresh so unchanged steady-state replays skip all binding + offset-table walks.
+  struct RefreshRefSnap {
+    int index = -1;
+    NDArray* arr = nullptr;
+    DataBuffer* db = nullptr;
+    LongType offset = 0;
+  };
+  std::vector<RefreshRefSnap> uniqueExtRefs_;
+  std::vector<RefreshRefSnap> uniqueIntRefs_;
+  size_t refreshOffsetCount_ = 0;
+  bool refreshSnapValid_ = false;
+  bool snapHaveExt_ = false;
+  int snapNumExt_ = 0;
+  bool snapHaveInt_ = false;
+  int snapNumInt_ = 0;
+
+  // Lazy index of bindings_ entries with writtenBySegment == true so
+  // markReplayOutputs() does not scan read-only weight bindings every token.
+  std::vector<OperandBinding*> writtenBindings_;
+  size_t writtenBindingsBuiltSize_ = 0;
+
+  // O(1) steady-state runtime-state reuse gate (when no consumer uses an RNG
+  // generator and neither slotsPtr nor runtimeValueGeneration moved).
+  bool runtimeStateFastReady_ = false;
+  bool runtimeStateFastReused_ = false;
+  bool hasRuntimeGenerators_ = false;
+  const void* lastRuntimeSlotsPtr_ = nullptr;
+  uint64_t lastRuntimeValueGen_ = 0;
 
   // Recorder-owned staged buffers (RUNTIME_STATE words, buffer-address
   // tables). A deque keeps earlier operand addresses valid while later

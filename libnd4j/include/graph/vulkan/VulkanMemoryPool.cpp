@@ -3008,6 +3008,15 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
 bool VulkanMemoryPool::resolveRecordLocked(const void* ptr, VulkanAllocRecord& record,
                                            VkDeviceSize& byteOffset) const {
   if (ptr == nullptr) return false;
+  // O(1) exact base-pointer fast path: 99.9% of pool lookups (replay bindings,
+  // staging/enqueueCopy transfers, queryRecord) pass the allocation base token.
+  // Skip the O(log N) std::map red-black tree walk when the hash table hits.
+  auto exactIt = registry_.find(const_cast<void*>(ptr));
+  if (exactIt != registry_.end()) {
+    record = exactIt->second;
+    byteOffset = 0;
+    return true;
+  }
   const auto target = reinterpret_cast<uintptr_t>(ptr);
   // Same std::map + upper_bound() + decrement + bounds-check pattern
   // CudaMemoryPool uses to resolve an interior device pointer to its owning

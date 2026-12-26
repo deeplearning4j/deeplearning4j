@@ -7003,7 +7003,10 @@ bool VulkanSegmentRecorder::recordOp(const kernelspec::SlotDescriptor& described
   if (fusedStft || !stages.stages.empty())
     kernelspec::logEmittedWitness(kernelspec::kEngineVulkan, dispatch, kernelspec::kEmittedDispatchProgram,
                                   stageTiers.size(), stageTiers, reusedAnyStage);
-  if (trackRuntimeConsumer) runtimeConsumers_.push_back(std::move(consumer));
+  if (trackRuntimeConsumer) {
+    if (consumer.hasGenerator) hasRuntimeGenerators_ = true;
+    runtimeConsumers_.push_back(std::move(consumer));
+  }
   if (!vulkanIsEagerCaptureHint()) {
     // Any non-SHAPE_METADATA output write invalidates an earlier mirrored
     // metadata entry on the same binding; a SHAPE_METADATA op records its
@@ -7717,8 +7720,12 @@ bool VulkanSegmentRecorder::recordRange(const LaneSegmentAdmission& admission,
       kernelspec::logEmittedWitness(kernelspec::kEngineVulkan, member, program, stages.stages.size(), stageTiers,
                                     reusedAnyStage);
   }
-  for (RuntimeConsumer& consumer : rangeConsumers)
-    if (consumer.slotIndex >= 0) runtimeConsumers_.push_back(std::move(consumer));
+  for (RuntimeConsumer& consumer : rangeConsumers) {
+    if (consumer.slotIndex >= 0) {
+      if (consumer.hasGenerator) hasRuntimeGenerators_ = true;
+      runtimeConsumers_.push_back(std::move(consumer));
+    }
+  }
   for (RangeShapeTableConsumer& table : rangeTableConsumers)
     rangeShapeTables_.push_back(std::move(table));
 
@@ -7739,15 +7746,76 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
   const bool haveInternals =
       internalSlotOutputs != nullptr && numInternalSlotOutputs > 0;
   if (haveExternals || haveInternals) {
-    if (refreshableBindingsBuiltSize_ != bindings_.size()) {
+    if (refreshableBindingsBuiltSize_ != bindings_.size() ||
+        refreshOffsetCount_ != offsetTables_.size()) {
       refreshableBindings_.clear();
+      uniqueExtRefs_.clear();
+      uniqueIntRefs_.clear();
+      std::unordered_set<int> seenExt;
+      std::unordered_set<int> seenInt;
       for (auto& binding : bindings_) {
         if (binding.externalInputIndex >= 0 || binding.internalSourceSlotIndex >= 0) {
           refreshableBindings_.push_back(&binding);
+          if (binding.externalInputIndex >= 0) {
+            if (seenExt.insert(binding.externalInputIndex).second) {
+              uniqueExtRefs_.push_back({binding.externalInputIndex, nullptr, nullptr, 0});
+            }
+          } else if (binding.internalSourceSlotIndex >= 0) {
+            if (seenInt.insert(binding.internalSourceSlotIndex).second) {
+              uniqueIntRefs_.push_back({binding.internalSourceSlotIndex, nullptr, nullptr, 0});
+            }
+          }
+        }
+      }
+      for (const OperandOffsetTable& table : offsetTables_) {
+        for (const OperandOffsetSource& source : table.sources) {
+          if (source.externalInputIndex >= 0) {
+            if (seenExt.insert(source.externalInputIndex).second) {
+              uniqueExtRefs_.push_back({source.externalInputIndex, nullptr, nullptr, 0});
+            }
+          } else if (source.internalSourceSlotIndex >= 0) {
+            if (seenInt.insert(source.internalSourceSlotIndex).second) {
+              uniqueIntRefs_.push_back({source.internalSourceSlotIndex, nullptr, nullptr, 0});
+            }
+          }
         }
       }
       refreshableBindingsBuiltSize_ = bindings_.size();
+      refreshOffsetCount_ = offsetTables_.size();
+      refreshSnapValid_ = false;
     }
+
+    if (refreshSnapValid_ &&
+        snapHaveExt_ == haveExternals && snapNumExt_ == numExternalInputs &&
+        snapHaveInt_ == haveInternals && snapNumInt_ == numInternalSlotOutputs) {
+      bool allUnchanged = true;
+      if (haveExternals) {
+        for (const RefreshRefSnap& ref : uniqueExtRefs_) {
+          if (ref.index >= numExternalInputs) continue;
+          NDArray* arr = externalInputs[ref.index];
+          if (arr != ref.arr ||
+              (arr != nullptr && (arr->dataBuffer() != ref.db || arr->offset() != ref.offset))) {
+            allUnchanged = false;
+            break;
+          }
+        }
+      }
+      if (allUnchanged && haveInternals) {
+        for (const RefreshRefSnap& ref : uniqueIntRefs_) {
+          if (ref.index >= numInternalSlotOutputs) continue;
+          NDArray* arr = internalSlotOutputs[ref.index];
+          if (arr != ref.arr ||
+              (arr != nullptr && (arr->dataBuffer() != ref.db || arr->offset() != ref.offset))) {
+            allUnchanged = false;
+            break;
+          }
+        }
+      }
+      if (allUnchanged) {
+        return;
+      }
+    }
+
     for (OperandBinding* bindingPtr : refreshableBindings_) {
       auto& binding = *bindingPtr;
       NDArray* currentExt = nullptr;
@@ -7807,6 +7875,41 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
         }
       }
     }
+
+    // Record the deduplicated snapshot for the next steady-state replay.
+    if (haveExternals) {
+      for (RefreshRefSnap& ref : uniqueExtRefs_) {
+        if (ref.index < numExternalInputs) {
+          NDArray* arr = externalInputs[ref.index];
+          ref.arr = arr;
+          ref.db = arr != nullptr ? arr->dataBuffer() : nullptr;
+          ref.offset = arr != nullptr ? arr->offset() : 0;
+        } else {
+          ref.arr = nullptr;
+          ref.db = nullptr;
+          ref.offset = 0;
+        }
+      }
+    }
+    if (haveInternals) {
+      for (RefreshRefSnap& ref : uniqueIntRefs_) {
+        if (ref.index < numInternalSlotOutputs) {
+          NDArray* arr = internalSlotOutputs[ref.index];
+          ref.arr = arr;
+          ref.db = arr != nullptr ? arr->dataBuffer() : nullptr;
+          ref.offset = arr != nullptr ? arr->offset() : 0;
+        } else {
+          ref.arr = nullptr;
+          ref.db = nullptr;
+          ref.offset = 0;
+        }
+      }
+    }
+    snapHaveExt_ = haveExternals;
+    snapNumExt_ = numExternalInputs;
+    snapHaveInt_ = haveInternals;
+    snapNumInt_ = numInternalSlotOutputs;
+    refreshSnapValid_ = true;
   }
 }
 
@@ -7855,9 +7958,30 @@ std::string VulkanSegmentRecorder::bindingStaleReason(
   return std::string();
 }
 
+bool VulkanSegmentRecorder::reuseUnchangedRuntimeState(const void* slotsPtr,
+                                                       uint64_t runtimeValueGen) {
+  if (!runtimeStateFastReady_ || hasRuntimeGenerators_ || !allStagedClean_ ||
+      slotsPtr == nullptr || runtimeValueGen == 0 ||
+      lastRuntimeSlotsPtr_ != slotsPtr || lastRuntimeValueGen_ != runtimeValueGen) {
+    return false;
+  }
+  runtimeStateFastReused_ = true;
+  return true;
+}
+
+void VulkanSegmentRecorder::noteRuntimeStateSource(const void* slotsPtr,
+                                                   uint64_t runtimeValueGen) {
+  lastRuntimeSlotsPtr_ = slotsPtr;
+  lastRuntimeValueGen_ = runtimeValueGen;
+}
+
 bool VulkanSegmentRecorder::refreshRuntimeStateBindings(const RuntimeStateResolver& resolve) {
   lastPrepareReplayInputsNeedsRecapture_ = false;
   lastPrepareReplayInputsFailureReason_.clear();
+  runtimeStateFastReady_ = false;
+  runtimeStateFastReused_ = false;
+  lastRuntimeSlotsPtr_ = nullptr;
+  lastRuntimeValueGen_ = 0;
   // Invalidate first: a failed partial refresh must never permit replay with
   // a mixture of this invocation's values and another owner's values.
   const auto invalidate = [&]() {
@@ -7983,12 +8107,19 @@ bool VulkanSegmentRecorder::refreshRuntimeStateBindings(const RuntimeStateResolv
       allStagedClean_ = false;
     }
   }
-  for (auto& consumer : runtimeConsumers_) consumer.valuesCurrent = true;
+  bool anyGen = false;
+  for (auto& consumer : runtimeConsumers_) {
+    if (consumer.hasGenerator) anyGen = true;
+    consumer.valuesCurrent = true;
+  }
+  hasRuntimeGenerators_ = anyGen;
   for (auto& table : rangeShapeTables_) table.valuesCurrent = true;
   return true;
 }
 
 bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
+  const bool runtimeReusedThisReplay = runtimeStateFastReused_;
+  runtimeStateFastReused_ = false;
   lastPrepareReplayInputsFailureReason_.clear();
   lastPrepareReplayInputsNeedsRecapture_ = false;
   lastPrepareReboundCopyBytes_.clear();
@@ -8001,7 +8132,9 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     return false;
   }
 
-  for (auto& consumer : runtimeConsumers_) consumer.replayPending = false;
+  if (!runtimeReusedThisReplay) {
+    for (auto& consumer : runtimeConsumers_) consumer.replayPending = false;
+  }
 
   VulkanMemoryPool& pool = VulkanMemoryPool::getInstance();
 
@@ -8242,7 +8375,10 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
         binding.dataBuffer->special() == binding.specialToken &&
         binding.dataBuffer->getLenInBytes() == binding.exactLenBytes &&
         binding.dataBuffer->isSpecialActual()) {
-      if (binding.readBeforeWrite) binding.dataBuffer->readSpecial();
+      // isSpecialActual() is already true (_writeSpecial > _writePrimary ||
+      // _readSpecial > _writePrimary); skipping readSpecial() here avoids
+      // ~1,500 out-of-line atomic increments per replay on static weights and
+      // device-current internal bindings.
       continue;
     }
     const char* role = binding.readBeforeWrite ? "input" : "output";
@@ -8427,6 +8563,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
   // owns both payloads; no op is special-cased. The staged copies are kept
   // in pendingStaging_ until markReplayOutputs() commits them after a
   // successful enqueue (device upload below is this lane's own glue).
+  if (!runtimeReusedThisReplay) {
   pendingStaging_ = kernelspec::RuntimeStateStaging();
   kernelspec::RuntimeStateStaging& staging = pendingStaging_;
   for (RuntimeConsumer& consumer : runtimeConsumers_) {
@@ -8513,6 +8650,7 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     }
     if (table.startSlot >= 0) table.valuesCurrent = false;
   }
+  }  // if (!runtimeReusedThisReplay)
 
   // Every recorded dispatch's trailing element-offset table: rebuild its
   // staged bytes in-place (zero per-token heap allocations) from each
@@ -8816,6 +8954,11 @@ bool VulkanSegmentRecorder::prepareReplayInputs(VulkanExecutionStream* stream) {
     }
   }
 
+  if (!hasRuntimeGenerators_ && allStagedClean_ && poolValidationCached_ &&
+      lastRuntimeSlotsPtr_ != nullptr && lastRuntimeValueGen_ != 0) {
+    runtimeStateFastReady_ = true;
+  }
+
   return true;
 }
 
@@ -8835,9 +8978,16 @@ std::function<void()> VulkanSegmentRecorder::replaySuccessCallback() {
 
 void VulkanSegmentRecorder::markReplayOutputs() {
   commitPendingEagerWPackForRecorder(this);
-  for (auto& binding : bindings_) {
-    if (binding.writtenBySegment && binding.dataBuffer != nullptr) {
-      binding.dataBuffer->writeSpecial();
+  if (writtenBindingsBuiltSize_ != bindings_.size()) {
+    writtenBindings_.clear();
+    for (auto& binding : bindings_) {
+      if (binding.writtenBySegment) writtenBindings_.push_back(&binding);
+    }
+    writtenBindingsBuiltSize_ = bindings_.size();
+  }
+  for (OperandBinding* bindingPtr : writtenBindings_) {
+    if (bindingPtr->dataBuffer != nullptr) {
+      bindingPtr->dataBuffer->writeSpecial();
     }
   }
   if (!vulkanIsEagerCaptureHint() && g_mirroredShapeMetadataCount.load(std::memory_order_acquire) > 0) {
@@ -8874,12 +9024,14 @@ void VulkanSegmentRecorder::markReplayOutputs() {
   // record order, after successful enqueue. This mirrors CUDA's
   // successful-launch lifecycle; resetting the staging makes a duplicate
   // post-replay fixup publish nothing.
-  pendingStaging_.commit();
-  pendingStaging_ = kernelspec::RuntimeStateStaging();
-  for (RuntimeConsumer& consumer : runtimeConsumers_) {
-    if (!consumer.replayPending) continue;
-    consumer.generator = nullptr;
-    consumer.replayPending = false;
+  if (hasRuntimeGenerators_) {
+    pendingStaging_.commit();
+    pendingStaging_ = kernelspec::RuntimeStateStaging();
+    for (RuntimeConsumer& consumer : runtimeConsumers_) {
+      if (!consumer.replayPending) continue;
+      consumer.generator = nullptr;
+      consumer.replayPending = false;
+    }
   }
 }
 

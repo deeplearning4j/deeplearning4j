@@ -1419,24 +1419,32 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
                                         VkDeviceSize srcOffset) {
   if (!isActive() || dst == nullptr || src == nullptr || direction < 0 || direction > 3) return false;
   if (bytes == 0) return true;
+  VulkanAllocRecord cachedDstRecord{};
+  VulkanAllocRecord cachedSrcRecord{};
+  VkDeviceSize cachedDstInterior = 0;
+  VkDeviceSize cachedSrcInterior = 0;
+  bool hasCachedDstRecord = false;
+  bool hasCachedSrcRecord = false;
   {
     auto& pool = VulkanMemoryPool::getInstance();
-    auto flushTokenIfTracked = [&](const void* ptr) -> bool {
-      VulkanAllocRecord rec;
-      VkDeviceSize interior = 0;
-      if (!pool.resolveRecord(const_cast<void*>(ptr), rec, interior)) return false;
-      void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - static_cast<uintptr_t>(interior));
+    auto flushTokenIfTracked = [&](const void* ptr, VulkanAllocRecord& outRec,
+                                   VkDeviceSize& outInterior, bool& outCached) -> bool {
+      if (!pool.resolveRecord(const_cast<void*>(ptr), outRec, outInterior)) return false;
+      outCached = true;
+      void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - static_cast<uintptr_t>(outInterior));
       vulkanEagerFlushBatchesReferencing(basePtr);
       if (basePtr != ptr) vulkanEagerFlushBatchesReferencing(const_cast<void*>(ptr));
       return true;
     };
     if (direction == 1) {
-      if (!flushTokenIfTracked(dst)) vulkanEagerFlushBatchesForDevice(deviceId_);
+      if (!flushTokenIfTracked(dst, cachedDstRecord, cachedDstInterior, hasCachedDstRecord))
+        vulkanEagerFlushBatchesForDevice(deviceId_);
     } else if (direction == 2) {
-      if (!flushTokenIfTracked(src)) vulkanEagerFlushBatchesForDevice(deviceId_);
+      if (!flushTokenIfTracked(src, cachedSrcRecord, cachedSrcInterior, hasCachedSrcRecord))
+        vulkanEagerFlushBatchesForDevice(deviceId_);
     } else if (direction == 3) {
-      const bool sOk = flushTokenIfTracked(src);
-      const bool dOk = flushTokenIfTracked(dst);
+      const bool sOk = flushTokenIfTracked(src, cachedSrcRecord, cachedSrcInterior, hasCachedSrcRecord);
+      const bool dOk = flushTokenIfTracked(dst, cachedDstRecord, cachedDstInterior, hasCachedDstRecord);
       if (!sOk || !dOk) vulkanEagerFlushBatchesForDevice(deviceId_);
     } else {
       vulkanEagerFlushBatchesForDevice(deviceId_);
@@ -1446,7 +1454,12 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   if (direction == 3) {
     VulkanAllocRecord source;
     VkDeviceSize interior = 0;
-    if (!VulkanMemoryPool::getInstance().resolveRecord(const_cast<void*>(src), source, interior)) return false;
+    if (hasCachedSrcRecord) {
+      source = cachedSrcRecord;
+      interior = cachedSrcInterior;
+    } else if (!VulkanMemoryPool::getInstance().resolveRecord(const_cast<void*>(src), source, interior)) {
+      return false;
+    }
     if (source.deviceId != deviceId_ && !canReadDirectly(source, deviceId_))
       return enqueueCopyThroughHost(dst, src, bytes, dstOffset, srcOffset);
   }
@@ -1500,7 +1513,10 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   }
 
   if (direction == 1) {
-    if (!pool.resolveRecord(dst, dstRecord, dstInterior) ||
+    const bool resolvedDst = hasCachedDstRecord
+        ? ((dstRecord = cachedDstRecord), (dstInterior = cachedDstInterior), true)
+        : pool.resolveRecord(dst, dstRecord, dstInterior);
+    if (!resolvedDst ||
         dstRecord.deviceId != deviceId_ ||
         dstOffset > dstRecord.logicalSize - dstInterior ||
         bytes > (dstRecord.logicalSize - dstInterior) - dstOffset) {
@@ -1672,7 +1688,10 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     chunks.push_back({upload.buffer, dstRecord.buffer, region});
     staging.emplace_back(std::move(upload));
   } else if (direction == 2) {
-    if (!pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior) ||
+    const bool resolvedSrc = hasCachedSrcRecord
+        ? ((srcRecord = cachedSrcRecord), (srcInterior = cachedSrcInterior), true)
+        : pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior);
+    if (!resolvedSrc ||
         srcRecord.deviceId != deviceId_ ||
         srcOffset > srcRecord.logicalSize - srcInterior ||
         bytes > (srcRecord.logicalSize - srcInterior) - srcOffset) {
@@ -1698,8 +1717,13 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       done += count;
     }
   } else {
-    if (!pool.resolveRecord(dst, dstRecord, dstInterior) ||
-        !pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior) ||
+    const bool resolvedDst = hasCachedDstRecord
+        ? ((dstRecord = cachedDstRecord), (dstInterior = cachedDstInterior), true)
+        : pool.resolveRecord(dst, dstRecord, dstInterior);
+    const bool resolvedSrc = hasCachedSrcRecord
+        ? ((srcRecord = cachedSrcRecord), (srcInterior = cachedSrcInterior), true)
+        : pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior);
+    if (!resolvedDst || !resolvedSrc ||
         dstRecord.deviceId != deviceId_ ||
         dstOffset > dstRecord.logicalSize - dstInterior ||
         bytes > (dstRecord.logicalSize - dstInterior) - dstOffset ||

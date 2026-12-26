@@ -831,7 +831,7 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
                                           const std::vector<GraphSegment>& segments,
                                           const int* requestedOutputSlotIndices, int numRequestedOutputs,
                                           int stepIdx, const NativeSlot& slot, Context& ctx) {
-#if NOT_EXCLUDED(OP_ggml_qmatmul)
+#if defined(SD_CUDA) && NOT_EXCLUDED(OP_ggml_qmatmul)
   if (tl_graphExecutionActive) return false;
   if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isDebugAndVerbose()) {
     return false;
@@ -892,7 +892,7 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
 }
 
 static inline void flushPendingGgmlActMulIfNeeded_(const NativeSlot& slot) {
-#if NOT_EXCLUDED(OP_ggml_qmatmul)
+#if defined(SD_CUDA) && NOT_EXCLUDED(OP_ggml_qmatmul)
   if (slot.ident.opName != "ggml_qmatmul") {
     ops::helpers::ggmlFlushPendingActMulPrologue();
   }
@@ -902,7 +902,7 @@ static inline void flushPendingGgmlActMulIfNeeded_(const NativeSlot& slot) {
 }
 
 static inline void flushPendingGgmlActMulAfterConsumer_(const NativeSlot& slot) {
-#if NOT_EXCLUDED(OP_ggml_qmatmul)
+#if defined(SD_CUDA) && NOT_EXCLUDED(OP_ggml_qmatmul)
   if (slot.ident.opName == "ggml_qmatmul") {
     ops::helpers::ggmlFlushPendingActMulPrologue();
   }
@@ -919,7 +919,7 @@ static inline bool isShapeOnlyViewOpForAmax_(const std::string& name) {
 static NDArray* tryArmModelOptPreAmax_(const NativeSlot* slots, int numSlots,
                                        const std::vector<GraphSegment>& segments,
                                        int stepIdx, const NativeSlot& slot, Context& ctx) {
-#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+#if defined(SD_CUDA) && (NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear))
   if (tl_graphExecutionActive) return nullptr;
   if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isDebugAndVerbose()) {
     return nullptr;
@@ -967,7 +967,7 @@ static NDArray* tryArmModelOptPreAmax_(const NativeSlot* slots, int numSlots,
 }
 
 static inline void finishModelOptPreAmax_(Context& ctx, NDArray* armedOut, Status status) {
-#if NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear)
+#if defined(SD_CUDA) && (NOT_EXCLUDED(OP_modelopt_nvfp4_linear) || NOT_EXCLUDED(OP_modelopt_fp8_linear))
   if (armedOut == nullptr) return;
   if (status == Status::OK) {
     ops::helpers::modelOptFinalizePrecomputedAmax(ctx.launchContext(), armedOut);
