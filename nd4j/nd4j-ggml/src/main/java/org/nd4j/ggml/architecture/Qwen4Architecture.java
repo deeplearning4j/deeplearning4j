@@ -148,10 +148,16 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         if (!pleLayers.isEmpty()) {
             config.setPleLayerIds(new ArrayList<>(pleLayers));
         }
-        config.setPleEmbedDim(metadata.getArchInt("embedding_length_per_layer_input", 0));
+        int pleNgramSize = metadata.getArchInt("ple.ngram_size", 3);
+        int pleHeadsPerNgram = metadata.getArchInt("ple.heads_per_ngram", 8);
+        int pleHeadDim = metadata.getArchInt("embedding_length_per_layer_input", 0);
+        int pleTotalHeads = Math.max(1, (pleNgramSize - 1) * pleHeadsPerNgram);
+        // GGUF qwen4exp.embedding_length_per_layer_input stores per-head dim (ple_head_dim, e.g. 128);
+        // ArchitectureConfig.pleEmbedDim stores the concatenated projection input width (totalHeads * headDim, e.g. 2048).
+        config.setPleEmbedDim(pleHeadDim > 0 ? pleHeadDim * pleTotalHeads : 0);
         config.setPleConvKernelSize(metadata.getArchInt("ple.conv_kernel", 4));
-        config.setPleNgramSize(metadata.getArchInt("ple.ngram_size", 3));
-        config.setPleHeadsPerNgram(metadata.getArchInt("ple.heads_per_ngram", 8));
+        config.setPleNgramSize(pleNgramSize);
+        config.setPleHeadsPerNgram(pleHeadsPerNgram);
         config.setPleEosTokenId(metadata.getArchInt("ple.eos_token_id", 0));
         config.setPleImageTokenId(metadata.getArchInt("ple.image_token_id", 0));
         List<Long> mults = metadata.getArchLongList("ple.layer_multipliers");
@@ -796,7 +802,16 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         }
         INDArray pleQMeta = weights.get("per_layer_token_embd.weight.__q__");
         long headDim = pleQMeta != null ? pleQMeta.getLong(2) : pleTable.size(1);
-        long pleEmbedDim = config.getPleEmbedDim() > 0 ? config.getPleEmbedDim() : headDim * totalHeads;
+        long pleEmbedDim = headDim * totalHeads;
+
+        // Embed lightweight PLE hasher config constants inside the SameDiff graph so staged .sdz
+        // archives carry their exact n-gram hashing parameters without external sidecar files.
+        Qwen4PleHasher pleHasher = Qwen4PleHasher.fromConfig(config);
+        sd.constant("qwen4_ple_meta", Nd4j.createFromArray(new long[]{
+                pleHasher.getNgramSize(), pleHasher.getHeadsPerNgram(), pleHasher.getEosTokenId()}));
+        sd.constant("qwen4_ple_multipliers", Nd4j.createFromArray(pleHasher.getMultipliers()));
+        sd.constant("qwen4_ple_head_offsets", Nd4j.createFromArray(pleHasher.getHeadOffsets()));
+        sd.constant("qwen4_ple_head_vocab_sizes", Nd4j.createFromArray(pleHasher.getHeadVocabSizes()));
 
         SDVariable pleNgramIds = sd.placeHolder(PLE_NGRAM_IDS_INPUT, DataType.INT64, -1, -1, totalHeads);
         SDVariable pleTableVar = sd.var("model.per_layer_token_embd.weight", pleTable);
@@ -877,7 +892,11 @@ public class Qwen4Architecture extends LLaMAArchitecture {
                 sd.reshape("ple_conv_in_accum_" + layerIdx, normConv4d, sd.stack(0, batchSize, seqLen, hcDimConst)),
                 "ple_conv_in_" + layerIdx, dtype);
 
-        SDVariable wConv = sd.var(plePrefix + "conv1d.weight", weights.get(prefix + ".ple_conv1d.weight"));
+        INDArray wConvArr = weights.get(prefix + ".ple_conv1d.weight");
+        if (wConvArr != null && wConvArr.dataType() != dtype) {
+            wConvArr = wConvArr.castTo(dtype);
+        }
+        SDVariable wConv = sd.var(plePrefix + "conv1d.weight", wConvArr);
         SDVariable convOut;
         if (config.isExportRecurrentStatePrefixes()) {
             SDVariable[] res = new CausalConv1dWithPrefix(

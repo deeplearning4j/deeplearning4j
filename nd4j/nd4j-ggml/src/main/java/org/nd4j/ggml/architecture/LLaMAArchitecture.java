@@ -1531,36 +1531,49 @@ public class LLaMAArchitecture implements ModelArchitecture {
         //     concatenation, beta rows [0, n_v) and alpha rows [n_v, 2*n_v) in the stored
         //     value-head order.
         INDArray ssmBa = weights.get(prefix + ".ssm_ba.weight");
-        INDArray ssmBetaAlpha = weights.get(prefix + ".ssm_beta_alpha");
+        String ssmBetaAlphaKey = weights.containsKey(prefix + ".ssm_beta_alpha.weight")
+                ? prefix + ".ssm_beta_alpha.weight"
+                : prefix + ".ssm_beta_alpha";
+        INDArray ssmBetaAlpha = weights.get(ssmBetaAlphaKey);
         int fusedBetaSources = (betaWeight != null ? 1 : 0) + (ssmBa != null ? 1 : 0)
                 + (ssmBetaAlpha != null ? 1 : 0);
         if (fusedBetaSources > 1) {
             throw new IllegalStateException("Layer " + layerIdx + " GDN carries " + fusedBetaSources
-                    + " beta/alpha sources (ssm_beta.weight, ssm_ba.weight, ssm_beta_alpha)"
+                    + " beta/alpha sources (ssm_beta.weight, ssm_ba.weight, ssm_beta_alpha[.weight])"
                     + ": exactly one form is defined");
         }
         int[] betaRowGather;
-        if (betaWeight != null || ssmBetaAlpha != null) {
+        if (betaWeight != null) {
             betaRowGather = valueHeadGather;
+        } else if (ssmBetaAlpha != null) {
+            if (valueHeadGather != null) {
+                betaRowGather = valueHeadGather;
+            } else {
+                betaRowGather = new int[numGdnHeads];
+                for (int h = 0; h < numGdnHeads; h++) {
+                    betaRowGather[h] = h;
+                }
+            }
         } else {
             betaRowGather = ssmBaRowGather(numGdnHeads, numKeyHeads, false);
         }
+        SDVariable sharedBaProj = null;
         SDVariable beta;
         if (betaWeight != null) {
             SDVariable wBeta = weightVar(sd, attnPrefix + "beta.weight", betaWeight);
             beta = matMulAccumOutput(sd, "gdn_beta_proj_" + layerIdx, input, wBeta, weights, prefix + ".ssm_beta.weight", dtype);
         } else if (ssmBa != null) {
             SDVariable wBa = weightVar(sd, attnPrefix + "ba.weight", ssmBa);
-            // The fused tensor's row h names beta when h % 2g < g: the split gather selects
-            // the beta rows, and the projection reads them from one matmul of the whole
-            // tensor (the rows the alpha side selects are the complement).
-            beta = matMulAccumOutput(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, prefix + ".ssm_ba.weight", dtype);
+            // One matmul of the fused tensor supplies both beta and alpha rows via complementary gathers.
+            sharedBaProj = matMulAccumOutput(sd, "gdn_ba_proj_" + layerIdx, input, wBa, weights, prefix + ".ssm_ba.weight", dtype);
+            beta = sharedBaProj;
         } else if (ssmBetaAlpha != null) {
             SDVariable wBa = weightVar(sd, attnPrefix + "beta_alpha", ssmBetaAlpha);
-            beta = matMulAccumOutput(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, prefix + ".ssm_beta_alpha", dtype);
+            sharedBaProj = matMulAccumOutput(sd, "gdn_beta_alpha_proj_" + layerIdx, input, wBa, weights, ssmBetaAlphaKey, dtype);
+            beta = sharedBaProj;
         } else {
             throw new IllegalStateException("Layer " + layerIdx + " GDN has no beta source"
-                    + " (ssm_beta.weight, ssm_ba.weight or ssm_beta_alpha): the update gate"
+                    + " (ssm_beta.weight, ssm_ba.weight or ssm_beta_alpha[.weight]): the update gate"
                     + " would silently become the constant 1");
         }
         if (betaRowGather != null) {
@@ -1582,7 +1595,7 @@ public class LLaMAArchitecture implements ModelArchitecture {
         }
         if (fusedBetaSources == 0) {
             throw new IllegalStateException("Layer " + layerIdx + " GDN has no alpha source"
-                    + " (ssm_alpha.weight, ssm_ba.weight or ssm_beta_alpha): the decay would"
+                    + " (ssm_alpha.weight, ssm_ba.weight or ssm_beta_alpha[.weight]): the decay would"
                     + " lose its data-dependent part");
         }
         int[] alphaRowGather;
@@ -1592,8 +1605,14 @@ public class LLaMAArchitecture implements ModelArchitecture {
             alphaRowGather = ssmBaRowGather(numGdnHeads, numKeyHeads, true);
         } else {
             // ssm_beta_alpha: the alpha rows are the beta rows shifted down by n_v.
-            alphaRowGather = valueHeadGather == null ? null
-                    : shiftGather(valueHeadGather, numGdnHeads);
+            if (valueHeadGather != null) {
+                alphaRowGather = shiftGather(valueHeadGather, numGdnHeads);
+            } else {
+                alphaRowGather = new int[numGdnHeads];
+                for (int h = 0; h < numGdnHeads; h++) {
+                    alphaRowGather[h] = numGdnHeads + h;
+                }
+            }
         }
         SDVariable decayCoefficient = GGMLDTypePolicy.castForAccumulation(
                 weightVar(sd, attnPrefix + "a", ssmA), "gdn_decay_coefficient_" + layerIdx);
@@ -1610,18 +1629,9 @@ public class LLaMAArchitecture implements ModelArchitecture {
                             weights, prefix + ".ssm_alpha.weight", dtype),
                     "gdn_alpha_proj_accum_" + layerIdx); // [B,L,H]
         } else {
-            // One matmul of the fused tensor supplies the alpha rows (the complement of the
-            // beta side's gather on the same projection).
-            INDArray fusedAlpha = ssmBa != null ? ssmBa : ssmBetaAlpha;
-            SDVariable wBa = weightVar(sd, attnPrefix + (ssmBa != null ? "ba.alpha" : "beta_alpha.alpha"),
-                    fusedAlpha);
+            // Reuse the single fused projection computed above; alphaRowGather selects the alpha rows.
             aProj = GGMLDTypePolicy.castForAccumulation(
-                    matMulAccumOutput(sd,
-                            ssmBa != null ? "gdn_ba_alpha_proj_" + layerIdx : "gdn_beta_alpha_proj_" + layerIdx,
-                            input, wBa, weights,
-                            ssmBa != null ? prefix + ".ssm_ba.weight"
-                                          : prefix + ".ssm_beta_alpha", dtype),
-                    "gdn_alpha_proj_accum_" + layerIdx); // [B,L,H or 2H]
+                    sharedBaProj, "gdn_alpha_proj_accum_" + layerIdx); // [B,L,2H]
         }
         if (alphaRowGather != null) {
             aProj = gatherHeadRows(sd, "gdn_alpha_gather_" + layerIdx, aProj, alphaRowGather, 2);

@@ -125,6 +125,11 @@ public class ModelIOConfig {
         /** True if this is a conv (causal conv1d) state, including the prefix-capture companion. */
         public boolean isConv() { return "causal_conv1d".equals(opType) || "causal_conv1d_with_prefix".equals(opType); }
 
+        /** True if this is a QSA sparse-attention compressed-key cache ({@code past_qsa_k_cache.*}). */
+        public boolean isQsaKeyCache() {
+            return inputName != null && inputName.startsWith("past_qsa_k_cache.");
+        }
+
         /** True if the consuming op also emits accepted-prefix checkpoints (3-output companion). */
         public boolean hasPrefixCapture() {
             return "gated_delta_rule_with_prefix".equals(opType)
@@ -184,6 +189,8 @@ public class ModelIOConfig {
         // The in-place commit flag is a control input shared by every GDN layer, not a
         // recurrent state (its name contains "state").
         knownInputs.add(RECURRENT_STATE_COMMIT_NAME);
+        // Qwen4 Per-Layer Embedding n-gram hash indices are per-step token-derived inputs, not recurrent state.
+        knownInputs.add("ple_ngram_ids");
 
         for (String inputName : sd.inputs()) {
             if (knownInputs.contains(inputName)) continue;
@@ -221,6 +228,26 @@ public class ModelIOConfig {
             }
         }
 
+        return pairs;
+    }
+
+    /**
+     * Discover QSA sparse-attention compressed-key cache pairs ({@code past_qsa_k_cache.<L>}
+     * {@code ->} {@code qsa_k_cache_out_<L>}), kept separate from {@link #findRecurrentStatePairs}
+     * because their sequence dimension scales with {@code maxKvLen} rather than fixed recurrent weights.
+     */
+    public static List<RecurrentStatePair> findQsaKeyCachePairs(SameDiff sd) {
+        List<RecurrentStatePair> pairs = new ArrayList<>();
+        if (sd == null) return pairs;
+        Set<String> graphOutputs = new HashSet<>(sd.outputs());
+        for (String inputName : sd.inputs()) {
+            if (inputName == null || !inputName.startsWith("past_qsa_k_cache.")) continue;
+            String suffix = inputName.substring("past_qsa_k_cache.".length());
+            String outName = "qsa_k_cache_out_" + suffix;
+            if (graphOutputs.contains(outName)) {
+                pairs.add(new RecurrentStatePair(inputName, outName, "where"));
+            }
+        }
         return pairs;
     }
 

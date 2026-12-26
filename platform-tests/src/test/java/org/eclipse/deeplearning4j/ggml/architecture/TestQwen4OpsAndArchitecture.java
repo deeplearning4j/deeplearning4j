@@ -713,6 +713,146 @@ public class TestQwen4OpsAndArchitecture {
     }
 
     @Test
+    @DisplayName("Qwen4 GGUF: fused ssm_beta_alpha.weight + attn_qkv_gate.weight + embedded PLE constants + QSA recurrent discovery")
+    void testQwen4GgufFusedBetaAlphaAndPerHeadPle() {
+        int D = 16;
+        int hc = 2;
+        int hcD = hc * D;
+        int lo = 8;
+        int H = 2, Hkv = 1, headDim = 8;
+        int gdnKeyHeads = 1, gdnValHeads = 2, gdnHeadDim = 8, gdnConvK = 4;
+        int idxH = 2, idxD = 8;
+        int pleNgramSize = 3, pleHeadsPerNgram = 2;
+        int totalPleHeads = (pleNgramSize - 1) * pleHeadsPerNgram; // 4
+        int pleHeadDim = 8;
+        int pleEmbedDim = totalPleHeads * pleHeadDim; // 32
+        int vocab = 32;
+
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(0)
+                .hiddenSize(D)
+                .intermediateSize(16)
+                .numAttentionHeads(H)
+                .numKVHeads(Hkv)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(32)
+                .layerNormEpsilon(1e-6f)
+                .useRotaryEmbeddings(true)
+                .ropeFreqBase(10000.0f)
+                .ropeDimensionCount(8)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(lo)
+                .indexerNumHeads(idxH)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxD)
+                .indexerBudget(8)
+                .indexerCompressRatio(2)
+                .pleLayerIds(List.of(1))
+                .pleEmbedDim(pleEmbedDim)
+                .pleConvKernelSize(4)
+                .pleNgramSize(pleNgramSize)
+                .pleHeadsPerNgram(pleHeadsPerNgram)
+                .pleEosTokenId(0)
+                .build();
+
+        Map<String, INDArray> w = new LinkedHashMap<>();
+        w.put("token_embd.weight", rand(vocab, D));
+        w.put("output_hc_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+        w.put("output_hc_down.weight", rand(lo, hcD));
+        w.put("output_hc_up.weight", rand(hcD, lo));
+        w.put("output.weight", rand(vocab, D));
+        w.put("per_layer_token_embd.weight", rand(64, pleHeadDim));
+
+        for (int i = 0; i < 2; i++) {
+            String blk = "blk." + i + ".";
+            w.put(blk + "hc_attn_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+            w.put(blk + "hc_attn_down_inject.weight", rand(lo + hc, hcD));
+            w.put(blk + "hc_attn_up.weight", rand(hcD, lo));
+            w.put(blk + "hc_ffn_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+            w.put(blk + "hc_ffn_down_inject.weight", rand(lo + hc, hcD));
+            w.put(blk + "hc_ffn_up.weight", rand(hcD, lo));
+            w.put(blk + "ffn_gate.weight", rand(16, D));
+            w.put(blk + "ffn_up.weight", rand(16, D));
+            w.put(blk + "ffn_down.weight", rand(D, 16));
+            if (i == 0) {
+                int qkDim = gdnKeyHeads * gdnHeadDim;
+                int vDim = gdnValHeads * gdnHeadDim;
+                int qkvDim = 2 * qkDim + vDim;
+                w.put(blk + "attn_qkv_gate.weight", rand(qkvDim + vDim, D));
+                w.put(blk + "ssm_conv1d.weight", rand(qkvDim, gdnConvK));
+                w.put(blk + "ssm_a", Nd4j.valueArrayOf(new long[]{gdnValHeads}, -0.5f, DataType.FLOAT));
+                // GGUF fused ssm_beta_alpha.weight ([2 * n_v, hidden]) — must load & run single matmul
+                w.put(blk + "ssm_beta_alpha.weight", rand(2 * gdnValHeads, D));
+                w.put(blk + "ssm_dt.bias", Nd4j.zeros(DataType.FLOAT, gdnValHeads));
+                w.put(blk + "ssm_norm.weight", Nd4j.ones(DataType.FLOAT, gdnHeadDim));
+                w.put(blk + "ssm_out.weight", rand(D, vDim));
+            } else {
+                w.put(blk + "ple_key.weight", rand(hcD, pleEmbedDim));
+                w.put(blk + "ple_value.weight", rand(D, pleEmbedDim));
+                w.put(blk + "ple_norm_key.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(blk + "ple_norm_query.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(blk + "ple_norm_conv.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                w.put(blk + "ple_conv1d.weight", rand(hcD, 4));
+                w.put(blk + "attn_q.weight", rand(2 * H * headDim, D));
+                w.put(blk + "attn_k.weight", rand(Hkv * headDim, D));
+                w.put(blk + "attn_v.weight", rand(Hkv * headDim, D));
+                w.put(blk + "attn_output.weight", rand(D, H * headDim));
+                w.put(blk + "attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                w.put(blk + "attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                w.put(blk + "indexer.q_proj.weight", rand(idxH * idxD, D));
+                w.put(blk + "indexer.k_proj.weight", rand(idxD, D));
+                w.put(blk + "indexer.q_norm.weight", Nd4j.ones(DataType.FLOAT, idxD));
+                w.put(blk + "indexer.k_norm.weight", Nd4j.ones(DataType.FLOAT, idxD));
+            }
+        }
+
+        Qwen4Architecture arch = new Qwen4Architecture();
+        ConversionOptions opts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        SameDiff sd = arch.buildGraph(SameDiff.create(), cfg, w, opts);
+
+        assertTrue(sd.hasVariable("qwen4_ple_meta"), "Graph must embed qwen4_ple_meta constant");
+        assertTrue(sd.hasVariable("qwen4_ple_multipliers"), "Graph must embed qwen4_ple_multipliers constant");
+        assertTrue(sd.hasVariable("qwen4_ple_head_offsets"), "Graph must embed qwen4_ple_head_offsets constant");
+        assertTrue(sd.hasVariable("qwen4_ple_head_vocab_sizes"), "Graph must embed qwen4_ple_head_vocab_sizes constant");
+
+        org.eclipse.deeplearning4j.llm.generation.ModelIOConfig ioCfg =
+                org.eclipse.deeplearning4j.llm.generation.ModelIOConfig.discover(sd);
+        List<org.eclipse.deeplearning4j.llm.generation.ModelIOConfig.RecurrentStatePair> pairs =
+                org.eclipse.deeplearning4j.llm.generation.ModelIOConfig.findRecurrentStatePairs(sd, ioCfg);
+        assertTrue(pairs.stream().anyMatch(p -> "past_ple_conv_state.1".equals(p.inputName)),
+                "ModelIOConfig must discover past_ple_conv_state.1 recurrent pair, got: " + pairs);
+        List<org.eclipse.deeplearning4j.llm.generation.ModelIOConfig.RecurrentStatePair> qsaPairs =
+                org.eclipse.deeplearning4j.llm.generation.ModelIOConfig.findQsaKeyCachePairs(sd);
+        assertTrue(qsaPairs.stream().anyMatch(p -> "past_qsa_k_cache.1".equals(p.inputName)
+                        && "qsa_k_cache_out_1".equals(p.outputName) && p.isQsaKeyCache()),
+                "ModelIOConfig.findQsaKeyCachePairs must discover past_qsa_k_cache.1 -> qsa_k_cache_out_1, got: " + qsaPairs);
+
+        INDArray inputIds = Nd4j.createFromArray(new long[][]{{1, 5, 11, 2}});
+        Map<String, INDArray> scoringInputs =
+                org.eclipse.deeplearning4j.llm.generation.DecoderInputBuilder.buildScoringInputMap(
+                        sd, inputIds, D);
+        assertTrue(scoringInputs.containsKey(Qwen4Architecture.PLE_NGRAM_IDS_INPUT),
+                "buildScoringInputMap must populate ple_ngram_ids");
+        assertTrue(scoringInputs.containsKey("past_qsa_k_cache.1"),
+                "buildScoringInputMap must populate past_qsa_k_cache.1");
+        // Clamp scoring ple_ngram_ids to the small synthetic 64-row table
+        scoringInputs.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT,
+                Nd4j.zeros(DataType.INT64, 1, 4, totalPleHeads));
+
+        Map<String, INDArray> out = sd.output(scoringInputs, "lm_logits_last", "qsa_k_cache_out_1");
+        INDArray logits = out.get("lm_logits_last");
+        assertNotNull(logits);
+        assertArrayEquals(new long[]{1, 1, vocab}, logits.shape());
+        assertArrayEquals(new long[]{1, 4, idxD}, out.get("qsa_k_cache_out_1").shape());
+        assertFalse(logits.isNaN().any(), "Qwen4 fused ssm_beta_alpha.weight forward must produce finite logits");
+    }
+
+    @Test
     @DisplayName("Qwen4SafeTensorsBuilder: config detection, HF->GGUF weight translation, FP8 block scales, forward pass")
     void testQwen4SafeTensorsBuilderAndFp8() {
         Map<String, Object> textCfg = new HashMap<>();

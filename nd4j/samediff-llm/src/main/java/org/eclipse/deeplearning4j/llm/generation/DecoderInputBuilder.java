@@ -623,6 +623,14 @@ public class DecoderInputBuilder {
                 }
             }
         }
+        // Feed Qwen4 PLE n-gram hash indices when the graph declares ple_ngram_ids.
+        if (decoder.hasVariable(PleNgramHasher.PLE_NGRAM_IDS_INPUT)
+                && !inputs.containsKey(PleNgramHasher.PLE_NGRAM_IDS_INPUT)) {
+            PleNgramHasher pleHasher = PleNgramHasher.fromGraph(decoder);
+            if (pleHasher != null) {
+                inputs.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, pleHasher.computeHashIdsForBatch(inputIds));
+            }
+        }
 
         return inputs;
     }

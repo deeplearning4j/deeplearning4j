@@ -100,6 +100,10 @@ class InGraphKvState implements AutoCloseable {
      */
     boolean isQuantizedV2;
     INDArray decodeInputIds;       // [1,1] INT64 — current-token slot, overwritten each step
+    INDArray decodePleNgramIds;    // [1,decodeWidth,totalHeads] INT64 — Qwen4 PLE n-gram indices, nullable
+    PleNgramHasher pleHasher;      // non-null when graph declares ple_ngram_ids
+    long[] plePrevTokens;          // rolling predecessor token history [ngramSize-1] for decode/continuation
+    boolean hasQsaKeyCache;        // true when graph uses past_qsa_k_cache.* (per-step frozen decode)
     INDArray decodeCausalMask;     // [1,1,1,maxKvLen], nullable
     INDArray decodePositionOffset; // scalar INT64, nullable
     INDArray decodeCachePosition;  // scalar INT64, nullable
@@ -519,6 +523,7 @@ class InGraphKvState implements AutoCloseable {
                     + "— float KV was not freed after prefill. This is a live-memory leak.");
         }
         safeClose(decodeInputIds);
+        safeClose(decodePleNgramIds);
         safeClose(decodePositionOffset);
         safeClose(decodeCachePosition);
         safeClose(decodeActualSequenceLength);

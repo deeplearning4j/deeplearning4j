@@ -768,6 +768,8 @@ public class GenerationPipeline implements AutoCloseable {
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.DRAFT) {
                 MtpDraftLmHeadQuantizer.maybeOptimize(decoder, MTP_LOGITS_NAME);
             }
+            MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHead(decoder,
+                    ioConfig != null ? ioConfig.getLogitsOutputName() : "logits");
             if (config.isDspEnabled()) {
                 declareNativeDecodeInputsMutable(decoder, ioConfig);
                 enableDspIfConfigured(decoder, "decoder");
@@ -3092,9 +3094,10 @@ public class GenerationPipeline implements AutoCloseable {
             effectiveTokenIds = promptTokenIds;
         }
 
-        // Discover recurrent state input→output pairs from graph structure
-        List<ModelIOConfig.RecurrentStatePair> recurrentStates =
-                ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig);
+        // Discover recurrent state input→output pairs from graph structure (+ QSA compressed-key caches)
+        List<ModelIOConfig.RecurrentStatePair> recurrentStates = new ArrayList<>(
+                ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig));
+        recurrentStates.addAll(ModelIOConfig.findQsaKeyCachePairs(decoder));
         log.info("[GGUF-KV] Found {} recurrent state pairs: {} (fixedBuffers={} chunkedPrefill={} prefillSeqLen={} actualPrefillLen={} maxKvLen={})",
                 recurrentStates.size(), recurrentStates, fixedBuffers, chunkedPrefill, prefillSeqLen, actualPrefillLen, maxKvLen);
 
@@ -3153,8 +3156,13 @@ public class GenerationPipeline implements AutoCloseable {
                 prefillOutputNames.add("v_heads_" + layerIdx);
             }
         }
+        PleNgramHasher pleHasher = PleNgramHasher.fromGraph(decoder);
+        boolean hasQsaKeyCache = false;
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             prefillOutputNames.add(pair.outputName);
+            if (pair.isQsaKeyCache()) {
+                hasQsaKeyCache = true;
+            }
         }
 
         Map<String, INDArray> prefillInputMap;
@@ -3316,6 +3324,10 @@ public class GenerationPipeline implements AutoCloseable {
             for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
                 if (!decoder.hasVariable(pair.inputName)) continue;
                 INDArray existing = recurrentStateBuffers.get(pair.inputName);
+                if (existing != null && pair.isQsaKeyCache() && existing.size(1) != maxKvLen) {
+                    if (!existing.wasClosed()) existing.close();
+                    existing = null;
+                }
                 if (existing != null) {
                     if (reusePrefixLen == 0) {
                         existing.assign(0);
@@ -3338,7 +3350,7 @@ public class GenerationPipeline implements AutoCloseable {
                     }
                 } else {
                     DataType dt = decoder.getVariable(pair.inputName).dataType();
-                    long[] stateShape = requireRecurrentStateShape(decoder, pair);
+                    long[] stateShape = requireRecurrentStateShape(decoder, pair, maxKvLen);
                     recurrentStateBuffers.put(pair.inputName, Nd4j.zeros(dt, stateShape));
                 }
             }
@@ -3428,6 +3440,10 @@ public class GenerationPipeline implements AutoCloseable {
                         prefillInputIds = Nd4j.zeros(DataType.INT64, 1, activeChunkSeqLen);
                         prefillInputMap = new HashMap<>();
                         prefillInputMap.put(inputIdsName, prefillInputIds);
+                        if (pleHasher != null) {
+                            prefillInputMap.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT,
+                                    Nd4j.zeros(DataType.INT64, 1, activeChunkSeqLen, pleHasher.getTotalHeads()));
+                        }
                         if (posOffsetName != null && decoder.hasVariable(posOffsetName)) {
                             prefillInputMap.put(posOffsetName, Nd4j.scalar(DataType.INT64, 0L));
                         }
@@ -3506,6 +3522,14 @@ public class GenerationPipeline implements AutoCloseable {
                     Nd4j.getAffinityManager().tagLocation(chunkIdsScratch, AffinityManager.Location.HOST);
                     new LongPointer(chunkIdsScratch.data().addressPointer()).put(chunkTokenBuf, 0, activeChunkSeqLen);
                     prefillInputIds.assign(chunkIdsScratch);
+                    if (pleHasher != null && prefillInputMap.containsKey(PleNgramHasher.PLE_NGRAM_IDS_INPUT)) {
+                        INDArray pleChunk = pleHasher.computeHashIds(
+                                promptTokenIds, chunkOffset, actualChunkLen, activeChunkSeqLen,
+                                pleHasher.historyBefore(promptTokenIds, chunkOffset), false);
+                        prefillInputMap.get(PleNgramHasher.PLE_NGRAM_IDS_INPUT).assign(pleChunk);
+                        Nd4j.getExecutioner().commit();
+                        pleChunk.close();
+                    }
                     if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
                         prefillInputMap.get(posOffsetName).assign((long) chunkOffset);
                     }
@@ -3787,6 +3811,13 @@ public class GenerationPipeline implements AutoCloseable {
                         }
                     }
                     prefillInputIds.assign(freshIds);
+                    if (pleHasher != null && prefillInputMap.containsKey(PleNgramHasher.PLE_NGRAM_IDS_INPUT)) {
+                        INDArray plePrefill = pleHasher.computeHashIds(
+                                promptTokenIds, 0, actualPrefillLen, prefillSeqLen, null, false);
+                        prefillInputMap.get(PleNgramHasher.PLE_NGRAM_IDS_INPUT).assign(plePrefill);
+                        Nd4j.getExecutioner().commit();
+                        plePrefill.close();
+                    }
                     if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
                         prefillInputMap.get(posOffsetName).assign(0);
                     }
@@ -3840,6 +3871,10 @@ public class GenerationPipeline implements AutoCloseable {
 
                 prefillInputMap = new HashMap<>();
                 prefillInputMap.put(inputIdsName, prefillInputIds);
+                if (pleHasher != null) {
+                    prefillInputMap.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT,
+                            pleHasher.computeHashIds(promptTokenIds, 0, actualPrefillLen, prefillSeqLen, null, false));
+                }
 
                 if (posOffsetName != null && decoder.hasVariable(posOffsetName)) {
                     prefillInputMap.put(posOffsetName, Nd4j.scalar(DataType.INT64, 0));
@@ -3884,7 +3919,7 @@ public class GenerationPipeline implements AutoCloseable {
                 for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
                     if (decoder.hasVariable(pair.inputName)) {
                         DataType dt = decoder.getVariable(pair.inputName).dataType();
-                        long[] stateShape = requireRecurrentStateShape(decoder, pair);
+                        long[] stateShape = requireRecurrentStateShape(decoder, pair, maxKvLen);
                         prefillInputMap.put(pair.inputName, Nd4j.zeros(dt, stateShape));
                     }
                 }
@@ -3936,12 +3971,12 @@ public class GenerationPipeline implements AutoCloseable {
         final long targetVocabSize = prefillLogits.size(prefillLogits.rank() - 1);
         log.info("[GGUF-KV] Prefill logits shape: {} samplePos={} (actualPrefillLen={} lastPosOpt={})",
                 Arrays.toString(prefillLogits.shape()), logitsSamplePos, actualPrefillLen, usePrefillLastPos);
-        {
+        if (log.isDebugEnabled()) {
             INDArray lastPosLogits = prefillLogits.get(
                     NDArrayIndex.point(0),
                     NDArrayIndex.point(logitsSamplePos),
                     NDArrayIndex.all()).dup();
-            log.info("[GGUF-KV] Prefill last-pos logits: dtype={} min={} max={} mean={} hasNaN={}",
+            log.debug("[GGUF-KV] Prefill last-pos logits: dtype={} min={} max={} mean={} hasNaN={}",
                     lastPosLogits.dataType(), lastPosLogits.minNumber(), lastPosLogits.maxNumber(),
                     lastPosLogits.meanNumber(), Double.isNaN(lastPosLogits.meanNumber().doubleValue()));
             lastPosLogits.close();
@@ -4177,9 +4212,11 @@ public class GenerationPipeline implements AutoCloseable {
                         Math.round(compression * 100.0) / 100.0);
             }
 
-            log.info("[GGUF-KV] Layer {} KV: kRoped shape={} min={} max={}, keyBuf shape={} min={} max={}",
-                    layerIdx, Arrays.toString(kRoped.shape()), kRoped.minNumber(), kRoped.maxNumber(),
-                    Arrays.toString(keyBuf.shape()), keyBuf.minNumber(), keyBuf.maxNumber());
+            if (log.isDebugEnabled()) {
+                log.debug("[GGUF-KV] Layer {} KV: kRoped shape={} min={} max={}, keyBuf shape={} min={} max={}",
+                        layerIdx, Arrays.toString(kRoped.shape()), kRoped.minNumber(), kRoped.maxNumber(),
+                        Arrays.toString(keyBuf.shape()), keyBuf.minNumber(), keyBuf.maxNumber());
+            }
             kRoped.close();
             vHeads.close();
         }
@@ -4363,6 +4400,20 @@ public class GenerationPipeline implements AutoCloseable {
             decodeInputIds = Nd4j.zeros(DataType.INT64, 1, decodeWidth);
         }
         decodeInputIds.putScalar(new long[]{0, 0}, firstTokenId);
+        INDArray decodePleNgramIds = null;
+        long[] plePrevTokens = null;
+        if (pleHasher != null) {
+            if (reuseState != null && reuseState.decodePleNgramIds != null
+                    && !reuseState.decodePleNgramIds.wasClosed()
+                    && reuseState.decodePleNgramIds.size(1) == decodeWidth
+                    && reuseState.decodePleNgramIds.size(2) == pleHasher.getTotalHeads()) {
+                decodePleNgramIds = reuseState.decodePleNgramIds;
+            } else {
+                decodePleNgramIds = Nd4j.zeros(DataType.INT64, 1, decodeWidth, pleHasher.getTotalHeads());
+            }
+            plePrevTokens = pleHasher.historyBefore(promptTokenIds, actualPrefillLen);
+            pleHasher.writeSingleTokenInto(decodePleNgramIds, firstTokenId, plePrevTokens, true);
+        }
 
         INDArray decodeCausalMask = null;
         if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
@@ -4390,11 +4441,13 @@ public class GenerationPipeline implements AutoCloseable {
                 } else {
                     decodeCausalMask = freshMask;
                 }
-                log.info("[GGUF-KV] Decode mask shape={} dtype={} firstDecodePos={} min={} max={} hasNaN={}",
-                        Arrays.toString(decodeCausalMask.shape()), decodeCausalMask.dataType(),
-                        firstDecodePos,
-                        decodeCausalMask.minNumber(), decodeCausalMask.maxNumber(),
-                        Double.isNaN(decodeCausalMask.meanNumber().doubleValue()));
+                if (log.isDebugEnabled()) {
+                    log.debug("[GGUF-KV] Decode mask shape={} dtype={} firstDecodePos={} min={} max={} hasNaN={}",
+                            Arrays.toString(decodeCausalMask.shape()), decodeCausalMask.dataType(),
+                            firstDecodePos,
+                            decodeCausalMask.minNumber(), decodeCausalMask.maxNumber(),
+                            Double.isNaN(decodeCausalMask.meanNumber().doubleValue()));
+                }
             }
         }
         INDArray decodePositionOffset = null;
@@ -4427,6 +4480,9 @@ public class GenerationPipeline implements AutoCloseable {
 
         Map<String, INDArray> decodeInputMap = new HashMap<>();
         decodeInputMap.put(inputIdsName, decodeInputIds);
+        if (decodePleNgramIds != null) {
+            decodeInputMap.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, decodePleNgramIds);
+        }
         if (decodeCausalMask != null) decodeInputMap.put(causalMaskName, decodeCausalMask);
         if (decodePositionOffset != null) decodeInputMap.put(posOffsetName, decodePositionOffset);
         if (decodeCachePosition != null) decodeInputMap.put(cachePosName, decodeCachePosition);
@@ -4864,6 +4920,10 @@ public class GenerationPipeline implements AutoCloseable {
         state.kvQuantFormat = kvQuantFormat;
         state.isQuantizedV2 = isQuantizedV2;
         state.decodeInputIds = decodeInputIds;
+        state.decodePleNgramIds = decodePleNgramIds;
+        state.pleHasher = pleHasher;
+        state.plePrevTokens = plePrevTokens;
+        state.hasQsaKeyCache = hasQsaKeyCache;
         state.decodeCausalMask = decodeCausalMask;
         state.decodePositionOffset = decodePositionOffset;
         state.decodeCachePosition = decodeCachePosition;
@@ -6838,7 +6898,7 @@ public class GenerationPipeline implements AutoCloseable {
         }
         for (INDArray rsBuf : state.recurrentStateBuffers.values()) rsBuf.syncToDevice();
 
-        if (state.constraintMasker != null) {
+        if (state.constraintMasker != null || state.pleHasher != null || state.hasQsaKeyCache) {
             return runInGraphConstrainedDecode(
                     state, remainingTokens, isContinuation, startTime);
         }
@@ -7343,6 +7403,10 @@ public class GenerationPipeline implements AutoCloseable {
             state.decodeInputIds.assign(0);
             state.decodeInputIds.putScalar(
                     new long[]{0, 0}, state.lastGeneratedToken);
+            if (state.pleHasher != null && state.decodePleNgramIds != null) {
+                state.pleHasher.writeSingleTokenInto(
+                        state.decodePleNgramIds, state.lastGeneratedToken, state.plePrevTokens, true);
+            }
 
             if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
                 INDArray freshMask;
@@ -7385,6 +7449,9 @@ public class GenerationPipeline implements AutoCloseable {
 
             Nd4j.getExecutioner().commit();
             state.decodeInputIds.syncToDevice();
+            if (state.decodePleNgramIds != null) {
+                state.decodePleNgramIds.syncToDevice();
+            }
             if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
                 state.decodeCausalMask.syncToDevice();
             }
@@ -7410,6 +7477,9 @@ public class GenerationPipeline implements AutoCloseable {
 
             Map<String, INDArray> decodeInputs = new HashMap<>();
             decodeInputs.put(state.inputIdsName, state.decodeInputIds);
+            if (state.decodePleNgramIds != null) {
+                decodeInputs.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, state.decodePleNgramIds);
+            }
             if (state.causalMaskName != null && state.decodeCausalMask != null) {
                 decodeInputs.put(state.causalMaskName, state.decodeCausalMask);
             }
@@ -7496,10 +7566,16 @@ public class GenerationPipeline implements AutoCloseable {
 
         String text = decodeGeneratedText(tokenIds, state.stopTokenIds);
         long timeMs = System.currentTimeMillis() - startTime;
-        log.info("[Constraint] Constrained in-graph KV decode complete: "
-                        + "callTokens={} cachePosition={} eos={} emittedText={}",
-                callTokens.size(), state.cachePosition, hitEos,
-                state.constraintMasker.getEmittedText());
+        if (state.constraintMasker != null) {
+            log.info("[Constraint] Constrained in-graph KV decode complete: "
+                            + "callTokens={} cachePosition={} eos={} emittedText={}",
+                    callTokens.size(), state.cachePosition, hitEos,
+                    state.constraintMasker.getEmittedText());
+        } else {
+            log.info("[GGUF-KV] Per-step in-graph KV decode complete: "
+                            + "callTokens={} cachePosition={} eos={} ({} ms)",
+                    callTokens.size(), state.cachePosition, hitEos, timeMs);
+        }
 
         return GenerationResult.builder()
                 .text(text)
@@ -7886,6 +7962,10 @@ public class GenerationPipeline implements AutoCloseable {
                     break;
                 }
                 state.decodeInputIds.putScalar(new long[]{0, 0}, feed);
+                if (state.pleHasher != null && state.decodePleNgramIds != null) {
+                    state.pleHasher.writeSingleTokenInto(
+                            state.decodePleNgramIds, feed, state.plePrevTokens, true);
+                }
                 if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
                     if (state.rotatingSlotMap != null) {
                         float maskVal = (state.maskDtype == DataType.HALF || state.maskDtype == DataType.FLOAT16)
@@ -7917,6 +7997,7 @@ public class GenerationPipeline implements AutoCloseable {
                 if (state.decodeActualSequenceLength != null) state.decodeActualSequenceLength.putScalar(new long[]{}, 1L);
                 Nd4j.getExecutioner().commit();
                 state.decodeInputIds.syncToDevice();
+                if (state.decodePleNgramIds != null) state.decodePleNgramIds.syncToDevice();
                 if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
                     state.decodeCausalMask.syncToDevice();
                 }
@@ -7928,6 +8009,9 @@ public class GenerationPipeline implements AutoCloseable {
 
                 Map<String, INDArray> decodeInputMap = new HashMap<>();
                 decodeInputMap.put(state.inputIdsName, state.decodeInputIds);
+                if (state.decodePleNgramIds != null) {
+                    decodeInputMap.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, state.decodePleNgramIds);
+                }
                 if (state.causalMaskName != null && state.decodeCausalMask != null) decodeInputMap.put(state.causalMaskName, state.decodeCausalMask);
                 if (state.posOffsetName != null && state.decodePositionOffset != null) decodeInputMap.put(state.posOffsetName, state.decodePositionOffset);
                 if (state.cachePosName != null && state.decodeCachePosition != null) decodeInputMap.put(state.cachePosName, state.decodeCachePosition);
@@ -8395,7 +8479,21 @@ public class GenerationPipeline implements AutoCloseable {
      */
     private static long[] requireRecurrentStateShape(SameDiff decoder,
                                                      ModelIOConfig.RecurrentStatePair pair) {
-        long[] shape = deriveRecurrentStateShape(decoder, pair.inputName);
+        return requireRecurrentStateShape(decoder, pair, -1L);
+    }
+
+    private static long[] requireRecurrentStateShape(SameDiff decoder,
+                                                     ModelIOConfig.RecurrentStatePair pair,
+                                                     long maxKvLen) {
+        long[] shape;
+        if (pair.isQsaKeyCache() && maxKvLen > 0) {
+            long[] declared = decoder.hasVariable(pair.inputName)
+                    ? decoder.getVariable(pair.inputName).getShape() : null;
+            shape = (declared != null && declared.length == 3 && declared[2] > 0)
+                    ? new long[]{1, maxKvLen, declared[2]} : null;
+        } else {
+            shape = deriveRecurrentStateShape(decoder, pair.inputName);
+        }
         if (shape == null || shape.length == 0) {
             StringBuilder consumers = new StringBuilder();
             Variable var = decoder.getVariables().get(pair.inputName);
