@@ -1131,12 +1131,14 @@ static SD_DEVICE SD_INLINE AccT rmsGatedAct(AccT z, int gateAct) {
 // outer stride gateOuterStride (e.g. Qwen3.5 GDN post-norm [B, L, 16, 128] sliced from
 // [B, L, 2080] -> 1 float4/uint2 per lane, 5 warp shuffles, 0 __syncthreads, 0 shared memory,
 // 0 stack spills, single coalesced store).
-template <typename SrcT>
+template <typename SrcT, bool kStream = false>
 static SD_DEVICE SD_INLINE float4 rmsLoadVec4AsFloat(const SrcT* base, LongType v) {
     if constexpr (std::is_same<SrcT, float>::value) {
-        return __ldg(reinterpret_cast<const float4*>(base) + v);
+        const auto* ptr = reinterpret_cast<const float4*>(base) + v;
+        return kStream ? __ldcs(ptr) : __ldg(ptr);
     } else if constexpr (sizeof(SrcT) == 2) {
-        const uint2 u = __ldg(reinterpret_cast<const uint2*>(base) + v);
+        const auto* ptr = reinterpret_cast<const uint2*>(base) + v;
+        const uint2 u = kStream ? __ldcs(ptr) : __ldg(ptr);
         SrcT vals[4];
         memcpy(vals, &u, sizeof(uint2));
         return make_float4(static_cast<float>(vals[0]), static_cast<float>(vals[1]),
@@ -1149,7 +1151,7 @@ static SD_DEVICE SD_INLINE float4 rmsLoadVec4AsFloat(const SrcT* base, LongType 
 }
 
 template <typename T, typename G, typename OutT>
-static SD_KERNEL __launch_bounds__(256, 6) void rmsNormGatedWarpKernel(
+static SD_KERNEL __launch_bounds__(256, 4) void rmsNormGatedWarpKernel(
     const T* __restrict__ x, const G* __restrict__ gamma, const T* __restrict__ gate,
     OutT* __restrict__ out, LongType rows, LongType cols,
     LongType gateInnerRows, LongType gateOuterStride, bool gateDense,
@@ -1181,15 +1183,15 @@ static SD_KERNEL __launch_bounds__(256, 6) void rmsNormGatedWarpKernel(
             if (globalWarp < rows) {
                 LongType row = globalWarp;
                 LongType off = row << 7;
-                float4 xvCur = rmsLoadVec4AsFloat<T>(x + off, lane);
-                float4 zvCur = rmsLoadVec4AsFloat<T>(gate + off, lane);
+                float4 xvCur = rmsLoadVec4AsFloat<T, true>(x + off, lane);
+                float4 zvCur = rmsLoadVec4AsFloat<T, true>(gate + off, lane);
                 for (;;) {
                     const LongType nextRow = row + totalWarps;
                     float4 xvNext, zvNext;
                     if (nextRow < rows) {
                         const LongType nextOff = nextRow << 7;
-                        xvNext = rmsLoadVec4AsFloat<T>(x + nextOff, lane);
-                        zvNext = rmsLoadVec4AsFloat<T>(gate + nextOff, lane);
+                        xvNext = rmsLoadVec4AsFloat<T, true>(x + nextOff, lane);
+                        zvNext = rmsLoadVec4AsFloat<T, true>(gate + nextOff, lane);
                     }
                     float sumSq = xvCur.x * xvCur.x + xvCur.y * xvCur.y + xvCur.z * xvCur.z + xvCur.w * xvCur.w;
 #pragma unroll
@@ -1224,14 +1226,14 @@ static SD_KERNEL __launch_bounds__(256, 6) void rmsNormGatedWarpKernel(
             if (globalWarp < rows) {
                 LongType row = globalWarp;
                 LongType off = row << 7;
-                float4 xvCur = rmsLoadVec4AsFloat<T>(x + off, lane);
-                float4 zvCur = rmsLoadVec4AsFloat<T>(gate + calcGateOff(row), lane);
+                float4 xvCur = rmsLoadVec4AsFloat<T, true>(x + off, lane);
+                float4 zvCur = rmsLoadVec4AsFloat<T, true>(gate + calcGateOff(row), lane);
                 for (;;) {
                     const LongType nextRow = row + totalWarps;
                     float4 xvNext, zvNext;
                     if (nextRow < rows) {
-                        xvNext = rmsLoadVec4AsFloat<T>(x + (nextRow << 7), lane);
-                        zvNext = rmsLoadVec4AsFloat<T>(gate + calcGateOff(nextRow), lane);
+                        xvNext = rmsLoadVec4AsFloat<T, true>(x + (nextRow << 7), lane);
+                        zvNext = rmsLoadVec4AsFloat<T, true>(gate + calcGateOff(nextRow), lane);
                     }
                     float sumSq = xvCur.x * xvCur.x + xvCur.y * xvCur.y + xvCur.z * xvCur.z + xvCur.w * xvCur.w;
 #pragma unroll

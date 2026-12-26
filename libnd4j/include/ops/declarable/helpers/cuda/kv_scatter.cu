@@ -1259,18 +1259,34 @@ SD_KERNEL __launch_bounds__(256, 6) void kvInPlaceWriteBSHDPairContigKernel(
         uint4* __restrict__ dst4 = reinterpret_cast<uint4*>(dstPtr);
         LongType i = tid;
         const LongType stride4 = stride << 2;
-        for (; i + stride * 3 < vecCount; i += stride4) {
-            const uint4 v0 = __ldg(src4 + i);
-            const uint4 v1 = __ldg(src4 + i + stride);
-            const uint4 v2 = __ldg(src4 + i + (stride << 1));
-            const uint4 v3 = __ldg(src4 + i + stride * 3);
-            dst4[i] = v0;
-            dst4[i + stride] = v1;
-            dst4[i + (stride << 1)] = v2;
-            dst4[i + stride * 3] = v3;
-        }
-        for (; i < vecCount; i += stride) {
-            dst4[i] = __ldg(src4 + i);
+        if (vecCount >= 8192) {
+            for (; i + stride * 3 < vecCount; i += stride4) {
+                const uint4 v0 = __ldcs(src4 + i);
+                const uint4 v1 = __ldcs(src4 + i + stride);
+                const uint4 v2 = __ldcs(src4 + i + (stride << 1));
+                const uint4 v3 = __ldcs(src4 + i + stride * 3);
+                __stcs(dst4 + i, v0);
+                __stcs(dst4 + i + stride, v1);
+                __stcs(dst4 + i + (stride << 1), v2);
+                __stcs(dst4 + i + stride * 3, v3);
+            }
+            for (; i < vecCount; i += stride) {
+                __stcs(dst4 + i, __ldcs(src4 + i));
+            }
+        } else {
+            for (; i + stride * 3 < vecCount; i += stride4) {
+                const uint4 v0 = __ldg(src4 + i);
+                const uint4 v1 = __ldg(src4 + i + stride);
+                const uint4 v2 = __ldg(src4 + i + (stride << 1));
+                const uint4 v3 = __ldg(src4 + i + stride * 3);
+                dst4[i] = v0;
+                dst4[i + stride] = v1;
+                dst4[i + (stride << 1)] = v2;
+                dst4[i + stride * 3] = v3;
+            }
+            for (; i < vecCount; i += stride) {
+                dst4[i] = __ldg(src4 + i);
+            }
         }
         const LongType doneElems = (vecCount << 4) / static_cast<LongType>(sizeof(X));
         for (LongType j = doneElems + tid; j < totalElems; j += stride) {
