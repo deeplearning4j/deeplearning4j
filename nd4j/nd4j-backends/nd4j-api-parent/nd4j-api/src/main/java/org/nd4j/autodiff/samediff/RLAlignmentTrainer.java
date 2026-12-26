@@ -92,6 +92,18 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
         this.policyModel = policyModel;
         this.referenceModel = referenceModel;
         this.config = config;
+
+        // If EMA updates the reference model, mark its trainable parameters mutable BEFORE the
+        // first prepareInputs() forward pass seals referenceModel's DSP plan.
+        if (config.getReferenceModelEmaDecay() > 0 && referenceModel != null) {
+            List<String> emaRefParams = new ArrayList<>();
+            for (SDVariable v : policyModel.variables()) {
+                if (v.getVariableType() == VariableType.VARIABLE && referenceModel.hasVariable(v.name())) {
+                    emaRefParams.add(v.name());
+                }
+            }
+            referenceModel.markDynamicShapePlanInputsMutable(emaRefParams);
+        }
     }
 
     /**
@@ -126,6 +138,19 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
                     : Nd4j.empty(DataType.FLOAT);
             GradientUpdater gu = updaterConfig.instantiate(stateView, true);
             updaters.put(paramName, gu);
+        }
+
+        // Mark trainable parameters mutable on policyModel (propagating recursively to its gradFn)
+        // so DSP plans never constant-fold weight-derived subgraphs across trainStep() iterations.
+        policyModel.markDynamicShapePlanInputsMutable(trainableParams);
+        if (config.getReferenceModelEmaDecay() > 0 && referenceModel != null) {
+            List<String> emaRefParams = new ArrayList<>();
+            for (String paramName : trainableParams) {
+                if (referenceModel.hasVariable(paramName)) {
+                    emaRefParams.add(paramName);
+                }
+            }
+            referenceModel.markDynamicShapePlanInputsMutable(emaRefParams);
         }
 
         trainingInitialized = true;
@@ -186,19 +211,29 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
 
         double lossValue = oag.getOutputs().get(lossVariableName).meanNumber().doubleValue();
 
-        // Apply gradient updates
+        // Apply gradient updates (dup each gradient to avoid mutating DSP slot buffers in-place,
+        // and sync updated weights to device so GPU/CUDA DSP replay sees the new values).
         for (String paramName : trainableParams) {
-            INDArray grad = oag.getGradients().get(paramName);
-            if (grad == null) continue;
+            INDArray rawGrad = oag.getGradients().get(paramName);
+            if (rawGrad == null) continue;
 
-            // Gradient clipping
-            grad = clipGradients(grad);
+            INDArray grad = rawGrad.dup();
+            try {
+                // Gradient clipping
+                grad = clipGradients(grad);
 
-            // Apply updater (Adam, etc.)
-            updaters.get(paramName).applyUpdater(grad, totalSteps, totalEpochs);
+                // Apply updater (Adam, etc.)
+                updaters.get(paramName).applyUpdater(grad, totalSteps, totalEpochs);
 
-            // Update parameter: param -= processed_grad
-            policyModel.getVariable(paramName).getArr().subi(grad);
+                // Update parameter: param -= processed_grad
+                INDArray paramArr = policyModel.getVariable(paramName).getArr();
+                paramArr.subi(grad);
+                paramArr.syncToDevice();
+            } finally {
+                if (!grad.wasClosed()) {
+                    grad.close();
+                }
+            }
         }
 
         // EMA update of reference model
@@ -392,15 +427,21 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
         double decay = config.getReferenceModelEmaDecay();
         if (decay <= 0) return;
 
+        List<String> updatedRefVars = new ArrayList<>();
         for (SDVariable policyVar : policyModel.variables()) {
             if (policyVar.getVariableType() == VariableType.VARIABLE) {
                 SDVariable refVar = referenceModel.getVariable(policyVar.name());
                 if (refVar != null && refVar.getArr() != null && policyVar.getArr() != null) {
-                    INDArray refArr = refVar.getArr();
-                    INDArray policyArr = policyVar.getArr();
-                    refArr.muli(decay).addi(policyArr.mul(1.0 - decay));
+                    updatedRefVars.add(refVar.name());
                 }
             }
+        }
+        referenceModel.markDynamicShapePlanInputsMutable(updatedRefVars);
+        for (String varName : updatedRefVars) {
+            INDArray refArr = referenceModel.getVariable(varName).getArr();
+            INDArray policyArr = policyModel.getVariable(varName).getArr();
+            refArr.muli(decay).addi(policyArr.mul(1.0 - decay));
+            refArr.syncToDevice();
         }
     }
 

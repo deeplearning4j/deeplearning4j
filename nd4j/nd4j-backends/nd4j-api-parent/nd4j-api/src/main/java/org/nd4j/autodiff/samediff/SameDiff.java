@@ -77,6 +77,7 @@ import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.*;
+import org.nd4j.linalg.api.ops.contract.KernelSpecGraphRewriter;
 import org.nd4j.linalg.api.ops.custom.Invoke;
 import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.ops.executioner.KernelManager;
@@ -2765,11 +2766,18 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
 
 
         // TrainingSession is intentionally detached from the normal per-thread sessions map
-        // so its DSP state remains available for post-fit diagnostics. Close the previous
-        // detached owner before replacing it; otherwise repeated fit() leaks its native leases.
-        closeLastTrainingSession();
-        TrainingSession ts = new TrainingSession(gradInstance);
-        this.lastTrainingSession = ts;
+        // so its DSP state remains available for post-fit diagnostics and can be reused across
+        // consecutive fit() calls (e.g. outer validation / LR-schedule loops calling fit(iter, 1))
+        // without destroying and recompiling the native DSP plan on every call. Close and replace
+        // only when the gradient function instance has changed (e.g. after invalidateGradFunction).
+        TrainingSession ts;
+        if (this.lastTrainingSession != null && this.lastTrainingSession.getSessionSameDiff() == gradInstance) {
+            ts = this.lastTrainingSession;
+        } else {
+            closeLastTrainingSession();
+            ts = new TrainingSession(gradInstance);
+            this.lastTrainingSession = ts;
+        }
         gradInstance.setTrainingConfig(this.trainingConfig);     //In case any listeners want to use it
 
         for(Listener l : activeListeners) {
@@ -2782,6 +2790,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 paramsToTrain.add(v.getName());
             }
         }
+        // Mark trained parameters mutable on this graph (and recursively on gradInstance) so
+        // post-fit output() calls never reuse constant-folded weight subgraphs from pre-fit DSP plans.
+        markDynamicShapePlanInputsMutable(paramsToTrain);
 
         Loss lastLoss = null;
         for (int i = 0; i < numEpochs; i++) {
@@ -3970,6 +3981,18 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                             this, executionAt, null, null, variableName, placeholder);
                 }
             }
+        }
+
+        if (operation == Operation.INFERENCE && KernelSpecGraphRewriter.hasActiveRewrites()) {
+            Set<String> protectedOut = new LinkedHashSet<>(listenerRequiredActivations);
+            if (outputs != null) {
+                for (String o : outputs) {
+                    if (o != null) {
+                        protectedOut.add(o);
+                    }
+                }
+            }
+            KernelSpecGraphRewriter.apply(this, protectedOut);
         }
 
         ExecutionResult ret;
@@ -5195,7 +5218,8 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         // pointers are entries in nativePlanCache. The executor must release GPU
         // intermediates and unpin its handle before the owning native cache is cleared;
         // clearing the cache first leaves dangling executor handles and can corrupt the
-        // next DSP execution.
+        // next DSP execution. Close any detached TrainingSession first as well.
+        closeLastTrainingSession();
         closeAllSessions();
         clearDynamicShapePlanCache();
         // Also invalidate all sub-function instances (e.g., the grad function built by
@@ -7631,6 +7655,23 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             }
         }
 
+        // Mark any trainable VARIABLE inputs requested for differentiation as mutable on this
+        // graph and gradFn so DSP plans reused across custom training loops (RLAlignmentTrainer,
+        // DistillationTrainer, etc.) never constant-fold weight-derived subgraphs.
+        if (gradientVars != null && !gradientVars.isEmpty()) {
+            List<String> mutableGradParams = new ArrayList<>();
+            for (String s : gradientVars) {
+                Variable v = this.variables.get(s);
+                if (v != null && v.getVariable() != null
+                        && v.getVariable().getVariableType() == VariableType.VARIABLE) {
+                    mutableGradParams.add(s);
+                }
+            }
+            if (!mutableGradParams.isEmpty()) {
+                markDynamicShapePlanInputsMutable(mutableGradParams);
+            }
+        }
+
         //Key is gradient variable name
         SameDiff gradFn = getFunction(GRAD_FN_KEY);
         gradFn.setListeners(listeners);
@@ -7686,6 +7727,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         SameDiff oldGradFn = sameDiffFunctionInstances.remove(GRAD_FN_KEY);
         gradFunctionLossVariables = null;
         if (oldGradFn != null && oldGradFn != this) {
+            if (lastTrainingSession != null && lastTrainingSession.getSessionSameDiff() == oldGradFn) {
+                closeLastTrainingSession();
+            }
             // The discarded grad function is a separate SameDiff with its own
             // InferenceSession/DynamicShapePlanExecutor/native plan cache (see close()
             // and invalidateAllPlanCaches() above). Dropping the map entry alone leaves

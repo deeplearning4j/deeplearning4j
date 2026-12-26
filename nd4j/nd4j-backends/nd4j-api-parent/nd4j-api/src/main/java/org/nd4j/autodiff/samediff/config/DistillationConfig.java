@@ -153,6 +153,20 @@ public class DistillationConfig implements Serializable {
     private String teacherLogitVariable;
 
     /**
+     * Learning rate for the student Adam optimizer in {@code DistillationTrainer.trainStep()}.
+     * Default: 1e-3
+     */
+    @Builder.Default
+    private double learningRate = 1e-3;
+
+    /**
+     * Maximum L2 norm for per-parameter gradient clipping (0 or negative disables clipping).
+     * Default: 1.0
+     */
+    @Builder.Default
+    private double maxGradNorm = 1.0;
+
+    /**
      * Get the effective temperature at a given training progress fraction.
      *
      * @param progress Training progress from 0.0 (start) to 1.0 (end)
