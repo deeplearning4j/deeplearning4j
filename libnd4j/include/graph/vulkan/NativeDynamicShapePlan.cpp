@@ -263,6 +263,18 @@ std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache>& froz
   static std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache> map;
   return map;
 }
+struct FrozenSegmentNeededCache {
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = -1;
+  int totalOutputSlots = -1;
+  size_t numSegments = 0;
+  std::vector<bool> deliverMask;
+  std::vector<uint8_t> segmentNeeded;
+};
+std::unordered_map<const NativeDynamicShapePlan*, FrozenSegmentNeededCache>& frozenSegmentNeededMap() {
+  static std::unordered_map<const NativeDynamicShapePlan*, FrozenSegmentNeededCache> map;
+  return map;
+}
 bool stagingStorageMatches(NDArray* staging, NDArray* source) {
   return staging != nullptr && source != nullptr && staging->dataBuffer() != nullptr &&
       source->dataBuffer() != nullptr && staging->dataBuffer()->isValid() &&
@@ -310,12 +322,14 @@ std::vector<bool> cachedExternalsReadOnDevice(const NativeDynamicShapePlan* plan
 void invalidateFrozenDirectReplay(const NativeDynamicShapePlan* plan) {
   std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
   frozenDirectReplayMap().erase(plan);
+  frozenSegmentNeededMap().erase(plan);
 }
 void invalidateFrozenDeviceScan(const NativeDynamicShapePlan* plan) {
   std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
   frozenDeviceScanMap().erase(plan);
   planReadHereMap().erase(plan);
   frozenDirectReplayMap().erase(plan);
+  frozenSegmentNeededMap().erase(plan);
 }
 }  // namespace
 
@@ -632,6 +646,22 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       }
     }
     if (anyUndelivered) {
+      bool segNeededHit = false;
+      {
+        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+        auto it = frozenSegmentNeededMap().find(this);
+        if (it != frozenSegmentNeededMap().end()) {
+          const FrozenSegmentNeededCache& sc = it->second;
+          if (sc.slotsPtr == slots_ && sc.numSlots == numSlots_ &&
+              sc.totalOutputSlots == totalOutputSlots_ &&
+              sc.numSegments == segments_.size() &&
+              sc.deliverMask == *deliverOutputs) {
+            segmentNeeded = sc.segmentNeeded;
+            segNeededHit = true;
+          }
+        }
+      }
+      if (!segNeededHit) {
       auto slotHasSideEffect = [](const NativeSlot& slot) -> bool {
         if (slot.isInPlaceFused() ||
             slot.cf.controlFlowType != CF_NONE ||
@@ -706,6 +736,18 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             }
           }
         }
+      }
+      {
+        FrozenSegmentNeededCache entry;
+        entry.slotsPtr = slots_;
+        entry.numSlots = numSlots_;
+        entry.totalOutputSlots = totalOutputSlots_;
+        entry.numSegments = segments_.size();
+        entry.deliverMask = *deliverOutputs;
+        entry.segmentNeeded = segmentNeeded;
+        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+        frozenSegmentNeededMap()[this] = std::move(entry);
+      }
       }
     }
   }

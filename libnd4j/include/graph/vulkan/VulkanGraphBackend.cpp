@@ -882,8 +882,17 @@ Status replaySegment(const GraphBackendRequest& request, GraphSegment& seg, Nati
   const bool runtimeBound = handle->getRecorder()->refreshRuntimeStateBindings(
       [&](int slotIndex, bool needsGenerator, VulkanSegmentRecorder::RuntimeStateValues& values) {
         if (slotIndex < start || slotIndex > end) return false;
-        values.iArgs = slots[slotIndex].args.runtimeIArgs();
-        values.tArgs = slots[slotIndex].args.runtimeTArgs();
+        const auto& slotArgs = slots[slotIndex].args;
+        if (slotArgs.numIArgs < 0 || (slotArgs.numIArgs > 0 && slotArgs.iArgs == nullptr)) {
+          THROW_EXCEPTION("current native slot has invalid runtime IArgs");
+        }
+        if (slotArgs.numTArgs < 0 || (slotArgs.numTArgs > 0 && slotArgs.tArgs == nullptr)) {
+          THROW_EXCEPTION("current native slot has invalid runtime tArgs");
+        }
+        values.iArgsView = slotArgs.iArgs;
+        values.numIArgsView = slotArgs.numIArgs;
+        values.tArgsView = slotArgs.tArgs;
+        values.numTArgsView = slotArgs.numTArgs;
         if (needsGenerator) {
           if (slots[slotIndex].runtimeRandomGenerator == nullptr) return false;
           values.generator = slots[slotIndex].runtimeRandomGenerator;

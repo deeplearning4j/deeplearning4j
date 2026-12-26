@@ -190,13 +190,20 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
                    NDArray** outputSlots, int totalOutputSlots,
                    RandomGenerator* randomState);
 
-  // Current invocation values, copied by the resolver. Its boolean argument
+  // Current invocation values, supplied by the resolver. Its boolean argument
   // requests an actual generator ONLY for declared GENERATOR content. No
   // pointer to a slot, Context, IArgs array or callback survives the refresh.
+  // When iArgsView/tArgsView counts are >= 0, refreshRuntimeStateBindings()
+  // compares against the cached vectors directly with zero heap allocations
+  // and copies only when values actually changed.
   struct RuntimeStateValues {
     std::vector<LongType> iArgs;
     // The slot's CURRENT tArgs: a BOUND_WORDS operand's (ADR-0194) words.
     std::vector<double> tArgs;
+    const LongType* iArgsView = nullptr;
+    int numIArgsView = -1;
+    const double* tArgsView = nullptr;
+    int numTArgsView = -1;
     RandomGenerator* generator = nullptr;
   };
   using RuntimeStateResolver = std::function<bool(int, bool, RuntimeStateValues&)>;
@@ -639,6 +646,11 @@ class SD_LIB_EXPORT VulkanSegmentRecorder {
   // sources no longer retains OperandBinding* (see OperandOffsetSource):
   // offsets are per-argument values, not per-interned-buffer pointers.
   std::deque<OperandBinding> bindings_;
+  // Lazy index of only bindings_ entries tagged with externalInputIndex >= 0 or
+  // internalSourceSlotIndex >= 0 so refreshExternalInputBindings() skips internal
+  // scratch/constant bindings on every replay.
+  std::vector<OperandBinding*> refreshableBindings_;
+  size_t refreshableBindingsBuiltSize_ = 0;
 
   // Recorder-owned staged buffers (RUNTIME_STATE words, buffer-address
   // tables). A deque keeps earlier operand addresses valid while later

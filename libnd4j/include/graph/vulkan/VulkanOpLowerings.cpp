@@ -1546,52 +1546,115 @@ mlir::LogicalResult emitVulkanCoalescedMatmul(
               rewriter.create<mlir::arith::DivUIOp>(loc, bBase, idxConst(8));
           const int64_t bStrideNVec8 = bStrideN / 8;
           llvm::SmallVector<mlir::Value, 8> initAccs(static_cast<size_t>(rowsPerSg * 2), zeroF32);
-          auto kLoop8 = rewriter.create<mlir::scf::ForOp>(
-              loc, idxConst(0), idxConst(kVec8Total), idxConst(kLanes), initAccs);
-          {
-            mlir::OpBuilder::InsertionGuard g(rewriter);
-            rewriter.setInsertionPointToStart(kLoop8.getBody());
-            mlir::Value kv = rewriter.create<mlir::arith::AddIOp>(loc, kLoop8.getInductionVar(), kLane);
-            mlir::Value aVec = rewriter.create<mlir::memref::LoadOp>(
-                loc, aMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, aRowVec8Base, kv)});
-            llvm::SmallVector<mlir::Value, 4> bVecs;
-            bVecs.reserve(static_cast<size_t>(rowsPerSg));
-            for (int64_t r = 0; r < rowsPerSg; ++r) {
-              mlir::Value bRowV8 = r == 0 ? bVec8Base
-                                          : mlir::Value(rewriter.create<mlir::arith::AddIOp>(
-                                                loc, bVec8Base, idxConst(r * bStrideNVec8)));
-              bVecs.push_back(rewriter.create<mlir::memref::LoadOp>(
-                  loc, bMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, bRowV8, kv)}));
+          if (rowsPerSg == 2 && (kVec8Total % (2 * kLanes)) == 0) {
+            // 2x K-unrolled double-buffered 128-bit load schedule for Mali-G715 FP16 lm_head:
+            // issues 4 concurrent 128-bit B bursts (2 rows x 2 K-steps) up front to double DRAM
+            // memory-level parallelism, while unpacking aVec0/aVec1 one 32-bit word at a time
+            // (2 live a-floats instead of 8) to stay <=28 regs for full 64-warp occupancy.
+            const mlir::Value bRow1V8 =
+                rewriter.create<mlir::arith::AddIOp>(loc, bVec8Base, idxConst(bStrideNVec8));
+            auto kLoop8 = rewriter.create<mlir::scf::ForOp>(
+                loc, idxConst(0), idxConst(kVec8Total), idxConst(2 * kLanes), initAccs);
+            {
+              mlir::OpBuilder::InsertionGuard g(rewriter);
+              rewriter.setInsertionPointToStart(kLoop8.getBody());
+              mlir::Value kv0 =
+                  rewriter.create<mlir::arith::AddIOp>(loc, kLoop8.getInductionVar(), kLane);
+              mlir::Value kv1 = rewriter.create<mlir::arith::AddIOp>(loc, kv0, idxConst(kLanes));
+              mlir::Value aVec0 = rewriter.create<mlir::memref::LoadOp>(
+                  loc, aMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, aRowVec8Base, kv0)});
+              mlir::Value b00 = rewriter.create<mlir::memref::LoadOp>(
+                  loc, bMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, bVec8Base, kv0)});
+              mlir::Value b01 = rewriter.create<mlir::memref::LoadOp>(
+                  loc, bMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, bRow1V8, kv0)});
+              mlir::Value b10 = rewriter.create<mlir::memref::LoadOp>(
+                  loc, bMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, bVec8Base, kv1)});
+              mlir::Value b11 = rewriter.create<mlir::memref::LoadOp>(
+                  loc, bMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, bRow1V8, kv1)});
+              mlir::Value r0Acc0 = kLoop8.getRegionIterArg(0);
+              mlir::Value r0Acc1 = kLoop8.getRegionIterArg(1);
+              mlir::Value r1Acc0 = kLoop8.getRegionIterArg(2);
+              mlir::Value r1Acc1 = kLoop8.getRegionIterArg(3);
+              auto accumStep = [&](mlir::Value aVec, mlir::Value bRow0, mlir::Value bRow1) {
+                for (int u = 0; u < 4; ++u) {
+                  mlir::Value aw = rewriter.create<mlir::vector::ExtractOp>(loc, aVec, llvm::ArrayRef<int64_t>{u});
+                  mlir::Value af0, af1;
+                  unpackHalfPair(aw, af0, af1);
+                  mlir::Value bw0 = rewriter.create<mlir::vector::ExtractOp>(loc, bRow0, llvm::ArrayRef<int64_t>{u});
+                  mlir::Value b0f0, b0f1;
+                  unpackHalfPair(bw0, b0f0, b0f1);
+                  r0Acc0 = rewriter.create<mlir::arith::AddFOp>(
+                      exactLoc, r0Acc0, rewriter.create<mlir::arith::MulFOp>(exactLoc, af0, b0f0));
+                  r0Acc1 = rewriter.create<mlir::arith::AddFOp>(
+                      exactLoc, r0Acc1, rewriter.create<mlir::arith::MulFOp>(exactLoc, af1, b0f1));
+                  mlir::Value bw1 = rewriter.create<mlir::vector::ExtractOp>(loc, bRow1, llvm::ArrayRef<int64_t>{u});
+                  mlir::Value b1f0, b1f1;
+                  unpackHalfPair(bw1, b1f0, b1f1);
+                  r1Acc0 = rewriter.create<mlir::arith::AddFOp>(
+                      exactLoc, r1Acc0, rewriter.create<mlir::arith::MulFOp>(exactLoc, af0, b1f0));
+                  r1Acc1 = rewriter.create<mlir::arith::AddFOp>(
+                      exactLoc, r1Acc1, rewriter.create<mlir::arith::MulFOp>(exactLoc, af1, b1f1));
+                }
+              };
+              accumStep(aVec0, b00, b01);
+              mlir::Value aVec1 = rewriter.create<mlir::memref::LoadOp>(
+                  loc, aMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, aRowVec8Base, kv1)});
+              accumStep(aVec1, b10, b11);
+              rewriter.create<mlir::scf::YieldOp>(loc, mlir::ValueRange{r0Acc0, r0Acc1, r1Acc0, r1Acc1});
             }
-            mlir::Value aVals[8];
-            for (int u = 0; u < 4; ++u) {
-              mlir::Value aw = rewriter.create<mlir::vector::ExtractOp>(loc, aVec, llvm::ArrayRef<int64_t>{u});
-              unpackHalfPair(aw, aVals[2 * u], aVals[2 * u + 1]);
-            }
-            llvm::SmallVector<mlir::Value, 8> nextAccs;
-            nextAccs.reserve(static_cast<size_t>(rowsPerSg * 2));
             for (int64_t r = 0; r < rowsPerSg; ++r) {
-              mlir::Value acc0 = kLoop8.getRegionIterArg(static_cast<unsigned>(2 * r));
-              mlir::Value acc1 = kLoop8.getRegionIterArg(static_cast<unsigned>(2 * r + 1));
-              for (int u = 0; u < 4; ++u) {
-                mlir::Value bw = rewriter.create<mlir::vector::ExtractOp>(
-                    loc, bVecs[static_cast<size_t>(r)], llvm::ArrayRef<int64_t>{u});
-                mlir::Value bf0, bf1;
-                unpackHalfPair(bw, bf0, bf1);
-                acc0 = rewriter.create<mlir::arith::AddFOp>(
-                    exactLoc, acc0, rewriter.create<mlir::arith::MulFOp>(exactLoc, aVals[2 * u], bf0));
-                acc1 = rewriter.create<mlir::arith::AddFOp>(
-                    exactLoc, acc1, rewriter.create<mlir::arith::MulFOp>(exactLoc, aVals[2 * u + 1], bf1));
+              mlir::Value e0 = kLoop8.getResult(static_cast<unsigned>(2 * r));
+              mlir::Value e1 = kLoop8.getResult(static_cast<unsigned>(2 * r + 1));
+              accs[static_cast<size_t>(r)] = rewriter.create<mlir::arith::AddFOp>(exactLoc, e0, e1);
+            }
+          } else {
+            auto kLoop8 = rewriter.create<mlir::scf::ForOp>(
+                loc, idxConst(0), idxConst(kVec8Total), idxConst(kLanes), initAccs);
+            {
+              mlir::OpBuilder::InsertionGuard g(rewriter);
+              rewriter.setInsertionPointToStart(kLoop8.getBody());
+              mlir::Value kv = rewriter.create<mlir::arith::AddIOp>(loc, kLoop8.getInductionVar(), kLane);
+              mlir::Value aVec = rewriter.create<mlir::memref::LoadOp>(
+                  loc, aMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, aRowVec8Base, kv)});
+              llvm::SmallVector<mlir::Value, 4> bVecs;
+              bVecs.reserve(static_cast<size_t>(rowsPerSg));
+              for (int64_t r = 0; r < rowsPerSg; ++r) {
+                mlir::Value bRowV8 = r == 0 ? bVec8Base
+                                            : mlir::Value(rewriter.create<mlir::arith::AddIOp>(
+                                                  loc, bVec8Base, idxConst(r * bStrideNVec8)));
+                bVecs.push_back(rewriter.create<mlir::memref::LoadOp>(
+                    loc, bMem, mlir::ValueRange{rewriter.create<mlir::arith::AddIOp>(loc, bRowV8, kv)}));
               }
-              nextAccs.push_back(acc0);
-              nextAccs.push_back(acc1);
+              llvm::SmallVector<mlir::Value, 8> curAccs;
+              curAccs.reserve(static_cast<size_t>(rowsPerSg * 2));
+              for (int64_t r = 0; r < rowsPerSg; ++r) {
+                curAccs.push_back(kLoop8.getRegionIterArg(static_cast<unsigned>(2 * r)));
+                curAccs.push_back(kLoop8.getRegionIterArg(static_cast<unsigned>(2 * r + 1)));
+              }
+              for (int u = 0; u < 4; ++u) {
+                mlir::Value aw = rewriter.create<mlir::vector::ExtractOp>(loc, aVec, llvm::ArrayRef<int64_t>{u});
+                mlir::Value af0, af1;
+                unpackHalfPair(aw, af0, af1);
+                for (int64_t r = 0; r < rowsPerSg; ++r) {
+                  mlir::Value bw = rewriter.create<mlir::vector::ExtractOp>(
+                      loc, bVecs[static_cast<size_t>(r)], llvm::ArrayRef<int64_t>{u});
+                  mlir::Value bf0, bf1;
+                  unpackHalfPair(bw, bf0, bf1);
+                  curAccs[static_cast<size_t>(2 * r)] = rewriter.create<mlir::arith::AddFOp>(
+                      exactLoc, curAccs[static_cast<size_t>(2 * r)],
+                      rewriter.create<mlir::arith::MulFOp>(exactLoc, af0, bf0));
+                  curAccs[static_cast<size_t>(2 * r + 1)] = rewriter.create<mlir::arith::AddFOp>(
+                      exactLoc, curAccs[static_cast<size_t>(2 * r + 1)],
+                      rewriter.create<mlir::arith::MulFOp>(exactLoc, af1, bf1));
+                }
+              }
+              rewriter.create<mlir::scf::YieldOp>(loc, curAccs);
             }
-            rewriter.create<mlir::scf::YieldOp>(loc, nextAccs);
-          }
-          for (int64_t r = 0; r < rowsPerSg; ++r) {
-            mlir::Value e0 = kLoop8.getResult(static_cast<unsigned>(2 * r));
-            mlir::Value e1 = kLoop8.getResult(static_cast<unsigned>(2 * r + 1));
-            accs[static_cast<size_t>(r)] = rewriter.create<mlir::arith::AddFOp>(exactLoc, e0, e1);
+            for (int64_t r = 0; r < rowsPerSg; ++r) {
+              mlir::Value e0 = kLoop8.getResult(static_cast<unsigned>(2 * r));
+              mlir::Value e1 = kLoop8.getResult(static_cast<unsigned>(2 * r + 1));
+              accs[static_cast<size_t>(r)] = rewriter.create<mlir::arith::AddFOp>(exactLoc, e0, e1);
+            }
           }
         } else {
         if (kFull > 0) {
@@ -27121,7 +27184,9 @@ namespace {
 // v206: Q4_K ggml_qmatmul 64-bit vector<2xi32> contiguous 128B warp burst on Mali-G715 + split
 // a0/a1 lifetimes (net -3 regs) + static rms_norm/skip_rms_norm single-subgroup zero-barrier fast
 // path for cols <= 128 (0 sWarp, 0 barriers, 16x fewer threads on Qwen3.5's 54 head-wise norms/tok).
-constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v206";
+// v207: 2x K-unrolled double-buffered 128-bit load schedule + u-outer 2-reg aVec unpack for
+// Mali-G715 FP16 lm_head (doubles DRAM MLP to 4 concurrent 128-bit B bursts while staying <=28 regs).
+constexpr const char* kVulkanSlotDescriptorVersion = "nd4j-slot-v207";
 
 void clearCarriedOperandValues(kernelspec::SlotOperand& operand) {
   operand.values.clear();

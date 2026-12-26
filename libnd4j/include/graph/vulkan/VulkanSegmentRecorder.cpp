@@ -1920,6 +1920,8 @@ VulkanSegmentRecorder::~VulkanSegmentRecorder() {
   // NDArray operand VkBuffers belong to VulkanMemoryPool/DataBuffer. Descriptor
   // sets only borrow them, exactly like a CUDA graph borrows stable pointers.
   bindings_.clear();
+  refreshableBindings_.clear();
+  refreshableBindingsBuiltSize_ = 0;
   poolValidationCached_ = false;
   offsetTablesDirty_ = true;
   allStagedClean_ = false;
@@ -7737,7 +7739,17 @@ void VulkanSegmentRecorder::refreshExternalInputBindings(
   const bool haveInternals =
       internalSlotOutputs != nullptr && numInternalSlotOutputs > 0;
   if (haveExternals || haveInternals) {
-    for (auto& binding : bindings_) {
+    if (refreshableBindingsBuiltSize_ != bindings_.size()) {
+      refreshableBindings_.clear();
+      for (auto& binding : bindings_) {
+        if (binding.externalInputIndex >= 0 || binding.internalSourceSlotIndex >= 0) {
+          refreshableBindings_.push_back(&binding);
+        }
+      }
+      refreshableBindingsBuiltSize_ = bindings_.size();
+    }
+    for (OperandBinding* bindingPtr : refreshableBindings_) {
+      auto& binding = *bindingPtr;
       NDArray* currentExt = nullptr;
       if (haveExternals && binding.externalInputIndex >= 0 &&
           binding.externalInputIndex < numExternalInputs) {
@@ -7861,6 +7873,40 @@ bool VulkanSegmentRecorder::refreshRuntimeStateBindings(const RuntimeStateResolv
     return false;
   };
   invalidate();
+  auto iArgsMatch = [](const RuntimeStateValues& values, const std::vector<LongType>& cached) -> bool {
+    if (values.numIArgsView >= 0) {
+      const size_t n = static_cast<size_t>(values.numIArgsView);
+      if (cached.size() != n) return false;
+      return n == 0 || std::memcmp(cached.data(), values.iArgsView, n * sizeof(LongType)) == 0;
+    }
+    return values.iArgs == cached;
+  };
+  auto tArgsMatch = [](const RuntimeStateValues& values, const std::vector<double>& cached) -> bool {
+    if (values.numTArgsView >= 0) {
+      const size_t n = static_cast<size_t>(values.numTArgsView);
+      if (cached.size() != n) return false;
+      for (size_t i = 0; i < n; ++i) {
+        if (!(values.tArgsView[i] == cached[i])) return false;
+      }
+      return true;
+    }
+    return values.tArgs == cached;
+  };
+  auto tArgsEmpty = [](const RuntimeStateValues& values) -> bool {
+    return values.numTArgsView >= 0 ? (values.numTArgsView == 0) : values.tArgs.empty();
+  };
+  auto materializeValues = [](RuntimeStateValues& values) {
+    if (values.numIArgsView >= 0) {
+      values.iArgs.assign(values.iArgsView, values.iArgsView + values.numIArgsView);
+      values.numIArgsView = -1;
+      values.iArgsView = nullptr;
+    }
+    if (values.numTArgsView >= 0) {
+      values.tArgs.assign(values.tArgsView, values.tArgsView + values.numTArgsView);
+      values.numTArgsView = -1;
+      values.tArgsView = nullptr;
+    }
+  };
   for (auto& consumer : runtimeConsumers_) {
     RuntimeStateValues values;
     if (consumer.slotIndex < 0 || !resolve || !resolve(consumer.slotIndex, consumer.hasGenerator, values) ||
@@ -7870,11 +7916,12 @@ bool VulkanSegmentRecorder::refreshRuntimeStateBindings(const RuntimeStateResolv
       return invalidate();
     }
     if (!consumer.hasGenerator && consumer.everBound &&
-        values.iArgs == consumer.liveIArgs && values.tArgs == consumer.liveTArgs) {
+        iArgsMatch(values, consumer.liveIArgs) && tArgsMatch(values, consumer.liveTArgs)) {
       consumer.valuesUnchanged = true;
       consumer.generator = nullptr;
       continue;
     }
+    materializeValues(values);
     const std::string changed = kernelspec::runtimeStateBindingRejection(consumer.dispatch, values.iArgs, values.tArgs);
     if (!changed.empty()) {
       lastPrepareReplayInputsFailureReason_ = changed;
@@ -7915,10 +7962,11 @@ bool VulkanSegmentRecorder::refreshRuntimeStateBindings(const RuntimeStateResolv
             "no live runtime-state values for recorded range member slot " + std::to_string(slotIndex);
         return invalidate();
       }
-      if (allMembersUnchanged && values.tArgs.empty() && values.iArgs == table.memberIArgs[m]) {
+      if (allMembersUnchanged && tArgsEmpty(values) && iArgsMatch(values, table.memberIArgs[m])) {
         continue;
       }
       allMembersUnchanged = false;
+      materializeValues(values);
       const std::string changed =
           kernelspec::runtimeStateBindingRejection(table.members[m], values.iArgs, values.tArgs);
       if (!changed.empty()) {
