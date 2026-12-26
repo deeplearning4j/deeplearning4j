@@ -178,11 +178,11 @@ public final class SameDiffGraphCache {
         List<OptimizerSet> passes = isExplicitWeightQuantizationRequested()
                 ? GraphOptimizer.defaultOptimizations()
                 : GraphOptimizer.defaultCorrectnessOptimizations();
-        SameDiff optimized = GraphOptimizer.optimize(original, outputs, passes);
+        SameDiff optimized = GraphOptimizer.optimizeInPlace(original, outputs, passes);
+        int opsAfter = optimized.getOps().size();
+        log.info("GraphOptimizer ({}, weightPolicy={}, frozenVars={}, inPlace=true) finished: {} -> {} ops",
+                GraphOptimizer.SCHEMA_VERSION, effectiveWeightPolicyTag(), varsToFreeze.size(), opsBefore, opsAfter);
         if (optimized != original) {
-            int opsAfter = optimized.getOps().size();
-            log.info("GraphOptimizer ({}, weightPolicy={}, frozenVars={}) finished: {} -> {} ops",
-                    GraphOptimizer.SCHEMA_VERSION, effectiveWeightPolicyTag(), varsToFreeze.size(), opsBefore, opsAfter);
             original.close();
         }
         return optimized;

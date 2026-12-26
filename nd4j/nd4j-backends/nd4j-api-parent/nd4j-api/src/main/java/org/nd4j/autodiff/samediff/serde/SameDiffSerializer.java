@@ -3323,7 +3323,7 @@ public class SameDiffSerializer {
                     controlDepsOffset,
                     controlDepsForOpOffset,
                     controlDepsForVarOffset));
-            log.info("Added FlatVariable for '{}' (large={}, small={})", varName,
+            log.debug("Added FlatVariable for '{}' (large={}, small={})", varName,
                     largeArrayNamesToExcludeData.contains(varName),
                     smallArrayNamesToIncludeData.contains(varName));
         }
