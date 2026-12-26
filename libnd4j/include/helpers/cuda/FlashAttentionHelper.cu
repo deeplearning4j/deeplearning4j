@@ -2361,7 +2361,7 @@ SD_DEVICE SD_INLINE AccT flashSelectReg(const AccT (&arr)[kMaxG], int idx) {
 }
 
 template <typename T, typename KV, typename B, int kG = 0, int kDimCols = 0, bool kFusedRope = false>
-SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeGqaSplitKernel(
+SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kG * kDimCols >= 16) ? 3 : 4) void fusedGQADecodeGqaSplitKernel(
     const T* __restrict__ query,
     KV* __restrict__ key,
     KV* __restrict__ value,

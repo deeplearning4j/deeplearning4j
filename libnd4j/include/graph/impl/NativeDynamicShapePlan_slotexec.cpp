@@ -832,13 +832,28 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
                                           const int* requestedOutputSlotIndices, int numRequestedOutputs,
                                           int stepIdx, const NativeSlot& slot, Context& ctx) {
 #if defined(SD_CUDA) && NOT_EXCLUDED(OP_ggml_qmatmul)
-  if (tl_graphExecutionActive) return false;
+  static const bool kDiagActMul = []() {
+    const char* v = std::getenv("ND4J_GGML_ACTMUL_DIAG");
+    return v != nullptr && v[0] == '1';
+  }();
+  auto diagReject = [&](const char* reason) -> bool {
+    if (kDiagActMul && (slot.ident.opName == "silu_and_mul" || slot.ident.opName == "swish_mul" ||
+                        slot.ident.opName == "gelu_and_mul")) {
+      static int printed = 0;
+      if (printed < 16) {
+        ++printed;
+        fprintf(stderr, "[ACTMUL_DIAG] step=%d op=%s reject=%s\n", stepIdx, slot.ident.opName.c_str(), reason);
+      }
+    }
+    return false;
+  };
+  if (tl_graphExecutionActive) return diagReject("graph_active");
   if (sd::Environment::getInstance().isDebug() || sd::Environment::getInstance().isDebugAndVerbose()) {
-    return false;
+    return diagReject("env_debug");
   }
-  if (slots == nullptr || stepIdx < 0 || stepIdx + 1 >= numSlots) return false;
+  if (slots == nullptr || stepIdx < 0 || stepIdx + 1 >= numSlots) return diagReject("bounds");
   if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr || slot.flags.ltEpilogueType > 0) {
-    return false;
+    return diagReject("outputs_or_epilogue");
   }
   ops::helpers::GgmlPendingActMulKind kind = ops::helpers::GgmlPendingActMulKind::NONE;
   if (slot.ident.opName == "silu_and_mul" || slot.ident.opName == "swish_mul") {
@@ -852,7 +867,7 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
   if (kind == ops::helpers::GgmlPendingActMulKind::NONE) return false;
 
   const int outSi = slot.wiring.outputSlotIndices[0];
-  if (outSi < 0) return false;
+  if (outSi < 0) return diagReject("outSi<0");
   // Scan ahead up to 16 slots for the unique ggml_qmatmul consumer of outSi.
   // In SwiGLU architectures (EXAONE, LFM3, LLaMA), DSP topological scheduling
   // frequently places independent shape/metadata/next-layer prep slots between
@@ -874,15 +889,15 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
         cand.ident.opName == "silu_and_mul" ||
         cand.ident.opName == "swish_mul" ||
         cand.ident.opName == "gelu_and_mul") {
-      return false;
+      return diagReject("intervening_blocked");
     }
   }
-  if (consumerIdx < 0) return false;
-  if (slotRunsInCompiledProgram(segments, consumerIdx)) return false;
+  if (consumerIdx < 0) return diagReject("no_consumer");
+  if (slotRunsInCompiledProgram(segments, consumerIdx)) return diagReject("consumer_compiled");
 
   if (requestedOutputSlotIndices != nullptr) {
     for (int r = 0; r < numRequestedOutputs; ++r) {
-      if (requestedOutputSlotIndices[r] == outSi) return false;
+      if (requestedOutputSlotIndices[r] == outSi) return diagReject("requested_out");
     }
   }
   for (int s = 0; s < numSlots; ++s) {
@@ -890,25 +905,25 @@ static bool tryDeferActMulForGgmlQMatMul_(const NativeSlot* slots, int numSlots,
     const int* inSrc = slots[s].wiring.inputSourceIndices;
     if (inSrc == nullptr) continue;
     for (int i = 0; i < nIn; ++i) {
-      if (inSrc[i] == outSi && !(s == consumerIdx && i == 0)) return false;
+      if (inSrc[i] == outSi && !(s == consumerIdx && i == 0)) return diagReject("multi_consumer");
     }
   }
   NDArray* gate = nullptr;
   NDArray* up = nullptr;
   NDArray* out = nullptr;
   if (ctx.isFastPath()) {
-    if (ctx.fastpath_in().size() != 2 || ctx.fastpath_out().size() != 1) return false;
+    if (ctx.fastpath_in().size() != 2 || ctx.fastpath_out().size() != 1) return diagReject("fp_arity");
     gate = ctx.fastpath_in()[0];
     up = ctx.fastpath_in()[1];
     out = ctx.fastpath_out()[0];
   } else {
-    if (ctx.width() != 2 || ctx.outputWidth() != 1) return false;
+    if (ctx.width() != 2 || ctx.outputWidth() != 1) return diagReject("ctx_arity");
     gate = ctx.array(0);
     up = ctx.array(1);
     out = ctx.outputArray(0);
   }
   if (!ops::helpers::ggmlCanOfferActMulMxfp8Prologue(ctx.launchContext(), gate, up, out, kind)) {
-    return false;
+    return diagReject("can_offer_false");
   }
   ops::helpers::ggmlSetPendingActMulPrologue(ctx.launchContext(), gate, up, out, kind);
   return true;

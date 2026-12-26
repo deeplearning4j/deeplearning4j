@@ -1179,12 +1179,21 @@ SD_DEVICE SD_INLINE static void combineSplits(bool& lastArrival, unsigned int* _
 // shape, and two column tiles per warp, were both measured slower on GB10.)
 static constexpr int kMinBlocksPerSm = 4;
 
-// The bulk-staged kernel stages 18-48 KB of weights per block into shared memory
-// and explicitly targets 2 resident blocks per SM (see BulkSharedMemory). Bounding
-// it to 4 blocks/SM forced nvcc into a 64-register ceiling that spilled 32-64 bytes
-// of stack per thread on sm_121 for both ModelOptNvfp4Weights and
-// ModelOptFp8PrequantWeights without increasing achievable SMEM occupancy.
-static constexpr int kBulkMinBlocksPerSm = 2;
+// Dynamic shared memory for the bulk-staged kernel scales with weight bit-width:
+// FP8 (~36-48 KB/block) caps SMEM residency at 2 blocks/SM, so bounding to 4 blocks/SM
+// forced nvcc into a 64-register ceiling with STACK:64 spills and zero occupancy gain
+// (2 blocks/SM measured -3.8% bf16 / -1.5% f32 faster with STACK:0 on GB10 sm_121).
+// NVFP4 (~18-24 KB/block) fits 4 resident blocks/SM in SMEM and is latency-bound
+// (4 blocks/SM measured 213.5us vs 229.9us = -7.1% faster than 2 blocks/SM on GB10).
+template <typename Weights>
+struct BulkMinBlocksPolicy {
+  static constexpr int value = kMinBlocksPerSm;
+};
+
+template <>
+struct BulkMinBlocksPolicy<ModelOptFp8PrequantWeights> {
+  static constexpr int value = 2;
+};
 
 // Few-wave shapes (the long-K down projection) leave much of the last wave of
 // blocks idle. They split K across up to kSplitBlocks blocks per column group
@@ -1280,7 +1289,7 @@ SD_KERNEL static __launch_bounds__(kBlockThreads, kMinBlocksPerSm) void weightOn
 // unit's kColumnsPerBlock rows in one transaction group, and the block waits on
 // it once per unit. Needs geometry.bytes of dynamic shared memory.
 template <typename X, typename Z, typename Weights>
-SD_KERNEL static __launch_bounds__(kBlockThreads, kBulkMinBlocksPerSm) void weightOnlyGemmBulkKernel(
+SD_KERNEL static __launch_bounds__(kBlockThreads, BulkMinBlocksPolicy<Weights>::value) void weightOnlyGemmBulkKernel(
     const X* __restrict__ x, const Weights weights, Z* __restrict__ z, LongType rows, LongType columns,
     LongType depth, int splitBlocks, WeightOnlyAccumulator<X>* __restrict__ scratch,
     unsigned int* __restrict__ tickets, const typename Weights::Tile geometry) {

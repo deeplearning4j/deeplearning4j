@@ -5131,6 +5131,20 @@ void ggmlQMatMul(sd::LaunchContext* context,
             pendingActMul = tl_ggmlPendingActMul;
             tl_ggmlPendingActMul = GgmlPendingActMulState{};
         } else {
+            static const bool kDiagActMul = []() {
+                const char* v = std::getenv("ND4J_GGML_ACTMUL_DIAG");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (kDiagActMul) {
+                static int printed = 0;
+                if (printed < 16) {
+                    ++printed;
+                    fprintf(stderr, "[ACTMUL_CONSUME_DIAG] flushed_mismatch defOut=%p act=%p serial=%d cap=%d denseC=%d\n",
+                            (void*)tl_ggmlPendingActMul.deferredOutput, (void*)activations,
+                            exactSerialOrder ? 1 : 0, capturing ? 1 : 0,
+                            kernelspec::VendorTensorLayout::fromShapeInfo(activations->shapeInfo()).isDenseC() ? 1 : 0);
+                }
+            }
             ggmlFlushPendingActMulPrologue();
         }
     }
@@ -5228,39 +5242,54 @@ bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* context,
                                      sd::NDArray* deferredOutput,
                                      GgmlPendingActMulKind kind) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    static const bool kDiagActMul = []() {
+        const char* v = std::getenv("ND4J_GGML_ACTMUL_DIAG");
+        return v != nullptr && v[0] == '1';
+    }();
+    auto reject = [&](const char* why) -> bool {
+        if (kDiagActMul) {
+            static int printed = 0;
+            if (printed < 16) {
+                ++printed;
+                fprintf(stderr, "[ACTMUL_OFFER_DIAG] reject=%s g=%p u=%p o=%p\n",
+                        why, (void*)gate, (void*)up, (void*)deferredOutput);
+            }
+        }
+        return false;
+    };
     if (kind == GgmlPendingActMulKind::NONE || context == nullptr ||
         gate == nullptr || up == nullptr || deferredOutput == nullptr) {
-        return false;
+        return reject("null_or_none");
     }
     if (!qmatmulFuseActMulEnabled() || !qmatmulFp8PrefillEnabled() || qmatmulMxfp8PrefillMode() == 0) {
-        return false;
+        return reject("flags_disabled");
     }
     if (!sd::Environment::getInstance().cublasTf32Enabled() ||
         sd::blasDelegationOff() || !sd::Environment::getInstance().isEnableBlas() || !sd::env_helpersAllowed()) {
-        return false;
+        return reject("blas_env");
     }
     if (CublasHelper::inDeterministicWindow() || zluda::isZludaRuntimeAvailable()) {
-        return false;
+        return reject("det_or_zluda");
     }
     const DataType dt = gate->dataType();
     if ((dt != DataType::HALF && dt != DataType::BFLOAT16) ||
         up->dataType() != dt || deferredOutput->dataType() != dt) {
-        return false;
+        return reject("dtype");
     }
     const int device = context->getDeviceID();
     if (!qmatmulDeviceSupportsFp8(device) || MmulHelper::ltMatmulMxfp8KnownUnsupported(device, dt)) {
-        return false;
+        return reject("device_fp8");
     }
     if (gate->isEmpty() || up->isEmpty() || deferredOutput->isEmpty() ||
         !gate->isSameShape(up) || !gate->isSameShape(deferredOutput) || gate->rankOf() < 2) {
-        return false;
+        return reject("shape");
     }
     if (gate->ordering() != 'c' || up->ordering() != 'c' || deferredOutput->ordering() != 'c' ||
         gate->ews() != 1 || up->ews() != 1 || deferredOutput->ews() != 1) {
-        return false;
+        return reject("layout");
     }
     if (deferredOutput->dataBuffer() == nullptr) {
-        return false;
+        return reject("out_db_null");
     }
     const uintptr_t gateAddr = reinterpret_cast<uintptr_t>(gate->specialBuffer());
     const uintptr_t upAddr = reinterpret_cast<uintptr_t>(up->specialBuffer());
@@ -5271,20 +5300,20 @@ bool ggmlCanOfferActMulMxfp8Prologue(sd::LaunchContext* context,
         return (a > b) ? ((a - b) >= tensorBytes) : ((b - a) >= tensorBytes);
     };
     if (!safeAliasOrDisjoint(outAddr, gateAddr) || !safeAliasOrDisjoint(outAddr, upAddr)) {
-        return false;
+        return reject("overlap");
     }
     const LongType K = gate->sizeAt(-1);
     const LongType M = (K > 0) ? (gate->lengthOf() / K) : 0;
     if (M < 16 || (K & 255) != 0) {
-        return false;
+        return reject("mk_bounds");
     }
     auto* stream = context->getCudaStream();
     if (stream == nullptr || DebugHelper::streamIsBeingCaptured(stream)) {
-        return false;
+        return reject("stream_capture");
     }
     if ((reinterpret_cast<uintptr_t>(gate->specialBuffer()) & 15u) != 0u ||
         (reinterpret_cast<uintptr_t>(up->specialBuffer()) & 15u) != 0u) {
-        return false;
+        return reject("align16");
     }
     return true;
 #else
