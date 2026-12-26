@@ -9101,6 +9101,18 @@ public class GenerationPipeline implements AutoCloseable {
     static boolean hasBundledMtpGraph(SameDiff decoder) {
         if (!decoder.hasVariable(TARGET_HIDDEN_STATES_NAME)) return false;
 
+        // Architectures whose bundled MTP predictor requires QSA indexer cache
+        // (e.g. Qwen4-35B-A3B blk.40) or legacy unindexed KV cache names fall back
+        // cleanly to trunk-only decoding until QSA MTP drafting is wired.
+        if (decoder.hasVariable("mtp_past_qsa_k_cache")
+                || (!decoder.hasVariable(MTP_KEY_CACHE_NAME) && decoder.hasVariable("mtp_past_key_values.key"))) {
+            log.warn("Disabling bundled MTP predictor: graph requires unsupported MTP placeholder "
+                    + "(mtp_past_qsa_k_cache={} legacyKv={}); running trunk-only decoding.",
+                    decoder.hasVariable("mtp_past_qsa_k_cache"),
+                    decoder.hasVariable("mtp_past_key_values.key"));
+            return false;
+        }
+
         String[] required = {
                 MTP_INPUT_IDS_NAME,
                 MTP_TARGET_HIDDEN_NAME,

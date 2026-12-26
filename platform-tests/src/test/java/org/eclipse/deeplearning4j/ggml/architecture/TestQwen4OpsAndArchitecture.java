@@ -516,8 +516,8 @@ public class TestQwen4OpsAndArchitecture {
         mtpFeed.put("mtp_position_offset", Nd4j.scalar(DataType.INT64, (long) prefillLen));
         mtpFeed.put("mtp_cache_position", Nd4j.scalar(DataType.INT64, 0L));
         mtpFeed.put("mtp_causal_mask", DecoderInputBuilder.buildInGraphDecodeMask(0, maxKvLen, DataType.FLOAT));
-        mtpFeed.put("mtp_past_key_values.key", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
-        mtpFeed.put("mtp_past_key_values.value", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        mtpFeed.put("mtp_past_key_values.0.key", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
+        mtpFeed.put("mtp_past_key_values.0.value", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, numKvHeads, headDim));
         mtpFeed.put("mtp_past_qsa_k_cache", Nd4j.zeros(DataType.FLOAT, 1, maxKvLen, idxDim));
         Map<String, INDArray> mtpOut = sd.output(mtpFeed,
                 "mtp_logits", "mtp_hidden_states", "mtp_key_states", "mtp_value_states");

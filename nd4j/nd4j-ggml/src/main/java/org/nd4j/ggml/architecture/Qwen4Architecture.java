@@ -427,9 +427,9 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         SDVariable positionOffset = sd.placeHolder("mtp_position_offset", DataType.INT64);
         SDVariable cachePosition = sd.placeHolder("mtp_cache_position", DataType.INT64);
         SDVariable causalMask = sd.placeHolder("mtp_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
-        SDVariable keyCache = sd.placeHolder("mtp_past_key_values.key",
+        SDVariable keyCache = sd.placeHolder("mtp_past_key_values.0.key",
                 dtype, -1, -1, strategy.kvHeads(config), strategy.keyDim(config));
-        SDVariable valueCache = sd.placeHolder("mtp_past_key_values.value",
+        SDVariable valueCache = sd.placeHolder("mtp_past_key_values.0.value",
                 dtype, -1, -1, strategy.kvHeads(config), strategy.valueDim(config));
         SDVariable qsaKeyCache = null;
         if (hasQsaIndexer(config, weights, layerIdx)) {
