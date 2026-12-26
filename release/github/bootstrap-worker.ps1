@@ -8,11 +8,12 @@ Set-ExecutionPolicy Bypass -Scope Process -Force
 
 $isWindowsArm64 = $Shard -like 'windows-arm64-*'
 
-choco install -y --no-progress cmake git maven ninja temurin11 7zip
 if ($isWindowsArm64) {
+  choco install -y --no-progress cmake git maven ninja 7zip
   rustup toolchain install stable-aarch64-pc-windows-msvc
   rustup default stable-aarch64-pc-windows-msvc
 } else {
+  choco install -y --no-progress cmake git maven ninja temurin11 7zip
   rustup toolchain install stable-x86_64-pc-windows-gnu
   rustup default stable-x86_64-pc-windows-gnu
 }
