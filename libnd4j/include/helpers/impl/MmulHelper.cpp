@@ -1750,7 +1750,12 @@ class MmulM1SpinPool_ {
       if (!firstWait && curGen == myGen && !stop_.load(std::memory_order_acquire) &&
           !earlyPark_.load(std::memory_order_acquire)) {
 #if defined(__aarch64__)
-        constexpr auto kIdleSpinWindow = std::chrono::microseconds(500);
+        // Keep 500us idle spin on pinned big.LITTLE performance cores (e.g. Android Tensor G3
+        // where LITTLE cores absorb OS/JVM work), but restore 25us on unpinned <=4-core ARM64
+        // single-cluster hosts (e.g. Raspberry Pi 4B) so idle spin workers do not starve OS/JVM/
+        // OpenBLAS/single-threaded ops across the same 4 cores at 4T.
+        const auto kIdleSpinWindow =
+            (pinCpu < 0) ? std::chrono::microseconds(25) : std::chrono::microseconds(500);
 #else
         constexpr auto kIdleSpinWindow = std::chrono::microseconds(1500);
 #endif
@@ -1839,7 +1844,8 @@ class MmulM1SpinPool_ {
         --nOther;
       }
     }
-    const uint32_t rot = (!wideMode && need < nOther + nSame) ? workerRot_++ : 0u;
+    const bool unpinnedPool = !topo_.workerPhysCore.empty() && topo_.workerPhysCore[0] < 0;
+    const uint32_t rot = (!wideMode && !unpinnedPool && need < nOther + nSame) ? workerRot_++ : 0u;
     int count = 0;
     int io = 0;
     int is = 0;
@@ -1961,7 +1967,11 @@ class MmulM1SpinPool_ {
     uint32_t waitIters = 0;
     while (done_.load(std::memory_order_acquire) < need) {
       if (hasCollision) {
+#if defined(__aarch64__)
+        if (++waitIters >= 32768u && (waitIters & 4095u) == 0u) {
+#else
         if (++waitIters >= 8192u && (waitIters & 255u) == 0u) {
+#endif
           std::this_thread::yield();
         } else {
           mmulSpinPause_();
@@ -2033,7 +2043,11 @@ class MmulM1SpinPool_ {
     uint32_t waitIters = 0;
     while (done_.load(std::memory_order_acquire) < need) {
       if (hasCollision) {
+#if defined(__aarch64__)
+        if (++waitIters >= 32768u && (waitIters & 4095u) == 0u) {
+#else
         if (++waitIters >= 8192u && (waitIters & 255u) == 0u) {
+#endif
           std::this_thread::yield();
         } else {
           mmulSpinPause_();

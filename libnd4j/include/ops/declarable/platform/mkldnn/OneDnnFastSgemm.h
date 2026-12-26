@@ -51,9 +51,9 @@ namespace arm64_sgemm {
 
 constexpr sd::LongType kMR = 8;
 constexpr sd::LongType kNR = 12;
-constexpr sd::LongType kMC = 64;   // 8 * 8 rows -> 64 * 256 * 4 = 64 KB packed A
-constexpr sd::LongType kNC = 96;   // 8 * 12 cols -> 256 * 96 * 4 = 96 KB packed B (12 KB / micro-panel in L1D)
-constexpr sd::LongType kKC = 256;
+constexpr sd::LongType kMC = 64;   // 8 * 8 rows -> 64 * 192 * 4 = 48 KB packed A
+constexpr sd::LongType kNC = 60;   // 5 * 12 cols -> 192 * 60 * 4 = 45 KB packed B (9 KB / micro-panel in L1D)
+constexpr sd::LongType kKC = 192;  // 93 KB/thread -> 372 KB across 4T on Pi 4B 1 MB shared L2 (vs 640 KB)
 
 static SD_INLINE void packAMicro8(const float* A, sd::LongType lda, sd::LongType mr, sd::LongType kc,
                                   bool transA, float* dst) {

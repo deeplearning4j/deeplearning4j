@@ -4093,14 +4093,15 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
        (wBufDirect->isConstant ||
         sd::graph::isSealedFrozenConstantBuffer(wBufDirect, wBufDirect->contentGeneration())));
   const size_t llcBytesRoute = sd::detail::cpuLastLevelCacheBytes();
-  // Wave 125 CPU: Route constant-weight medium-width desktop stride-1 conv1ds (oW in [48, 1024),
+  // Wave 125 + Wave 139 CPU: Route constant-weight medium-width stride-1 conv1ds (oW in [48, 1024),
   // e.g. Piper Flow [192,457]->[384,457] k=5, Piper FFN [192,256]<->[768,256] k=3, Kokoro decoder
   // [1024/1090,63]->[1024,63] k=3 & [512/1090,126]->[512,126] k=3) through Path 2A's ic-blocked
-  // zero-im2col, zero-A/B-pack direct 4x24 AVX2+FMA / 4x16 NEON multi-tap kernel.
+  // zero-im2col, zero-A/B-pack direct 4x24 AVX2+FMA / 4x16 NEON multi-tap kernel (including ARM64
+  // small-LLC Pi 4B using shared-L2 oC-first tiling).
   const bool preferDirectMediumConv1d =
       !applyInputLeakyRelu && (sW == 1) && !xDenseNwcView && wIsConstDirect &&
-      (llcBytesRoute > 2ULL * 1024ULL * 1024ULL) &&
 #if !defined(__aarch64__)
+      (llcBytesRoute > 2ULL * 1024ULL * 1024ULL) &&
       oneDnnConvCpuHasAvx2Fma() &&
 #endif
       (kW >= 3 && kW <= 15) && (iC >= 16 && iC <= 1280) && (oC >= 64 && oC <= 1024) &&
@@ -4528,8 +4529,14 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 #if defined(__aarch64__) || ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)))
   const size_t llcBytesDirect = sd::detail::cpuLastLevelCacheBytes();
   const bool directSmallShape = (iC <= 64 && oC <= 64 && oW >= 2048);
+#if defined(__aarch64__)
+  // Wave 139 CPU (ARM64 Pi 4B): enable zero-im2col, zero-B-pack direct 4x16 NEON conv1d for
+  // 128/256-ch HiFi-GAN & Kokoro vocoder layers on small shared L2 using oC-first tiling below.
+  const bool directMediumShape = (iC <= 256 && oC <= 256 && oW >= 512);
+#else
   const bool directMediumShape =
       (llcBytesDirect > 2ULL * 1024ULL * 1024ULL) && (iC <= 256 && oC <= 256 && oW >= 1024);
+#endif
   if ((directSmallShape || directMediumShape || preferDirectMediumConv1d || preferDirectPointwiseConv1d) &&
       (kW == 1 || (kW >= 3 && kW <= 15)) && oC >= 16 && iC >= 16 &&
 #if !defined(__aarch64__)
@@ -4612,6 +4619,17 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
         nOcTiles = bestOc;
         nWTiles = bestW;
       }
+    } else if (llcBytes <= 2ULL * 1024ULL * 1024ULL && maxThreads >= 2 && nPanels >= 8 &&
+               (oC >= 128 || oW < static_cast<LongType>(maxThreads) * 64)) {
+      // Wave 131 + Wave 139 CPU (ARM64 Pi 4B 1 MB shared L2):
+      // For oC >= 128 (or narrow oW < maxThreads * 64), split across oC panels FIRST so every
+      // core owns a disjoint weight slice (zero redundant weight reads across cores, shared input
+      // slice in 1 MB L2, 1 single spin barrier per conv1d). Remaining threads split oW if needed.
+      const int maxOcByPanels = std::min(maxThreads, static_cast<int>(nPanels / 4));
+      nOcTiles = std::max(1, maxOcByPanels);
+      const int maxWByThreads = std::max(1, maxThreads / nOcTiles);
+      const int maxWByWidth = static_cast<int>(std::max<LongType>(1, oW / 64));
+      nWTiles = std::max(1, std::min(maxWByThreads, maxWByWidth));
     } else if (oW < static_cast<LongType>(maxThreads) * 64 && maxThreads >= 2 && nPanels >= 4) {
       // Wave 131 CPU (ARM64 Pi 4B small-LLC): when oW < maxThreads * 64 (e.g. Kokoro oW=63/126),
       // split across oC panels so all cores stay saturated instead of collapsing to nWTiles=1.
@@ -4638,6 +4656,15 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
                                 ? 24
                                 : 48;
 #endif
+    const bool smallSharedLlc = (llcBytes <= 2ULL * 1024ULL * 1024ULL);
+    const size_t perCoreWCapL2 =
+        smallSharedLlc
+            ? std::max<size_t>(64ULL * 1024ULL, ((llcBytes * 3u) / 8u) / static_cast<size_t>(std::max(1, totalTasks)))
+            : (256ULL * 1024ULL);
+    const size_t perCoreMaxIcL2Bytes =
+        smallSharedLlc
+            ? std::max<size_t>(72ULL * 1024ULL, (llcBytes / 2u) / static_cast<size_t>(std::max(1, totalTasks)))
+            : (288ULL * 1024ULL);
     LongType icBlock = iC;
     const size_t fullWBytes =
         static_cast<size_t>(ocPerTask) * static_cast<size_t>(iC) * static_cast<size_t>(kW) * sizeof(float);
@@ -4649,14 +4676,14 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       const size_t fullXBytes = static_cast<size_t>(iC) * xRowBytes;
       const size_t fullL1Bytes = static_cast<size_t>(iC) * l1RowBytes;
       const size_t l1CombinedCap = (dW >= 4) ? (30ULL * 1024ULL) : (28ULL * 1024ULL);
-      // Wave 124 + Wave 126 CPU: Keep 1-pass only when X_strip <= 24 KB, X_strip + wPanel <= 28 KB
+      // Wave 124 + Wave 126 + Wave 139 CPU: Keep 1-pass only when X_strip <= 24 KB, X_strip + wPanel <= 28 KB
       // (preventing wPanel from evicting X_strip out of 32 KB L1D on Piper Flow 192->384 k=5, Piper FFN
-      // 192->768 k=3, and Kokoro 128ch k=7), AND worker weights <= 256 KB (L2 fit).
-      if (fullXBytes > 24ULL * 1024ULL || fullL1Bytes > l1CombinedCap || fullWBytes > 256ULL * 1024ULL) {
+      // 192->768 k=3, and Kokoro 128ch k=7), AND worker weights <= perCoreWCapL2 (shared-LLC aware on Pi 4B).
+      if (fullXBytes > 24ULL * 1024ULL || fullL1Bytes > l1CombinedCap || fullWBytes > perCoreWCapL2) {
         const LongType maxIcL1X = static_cast<LongType>((24ULL * 1024ULL) / std::max<size_t>(1u, xRowBytes));
         const LongType maxIcL1XW = static_cast<LongType>(l1CombinedCap / std::max<size_t>(1u, l1RowBytes));
         const LongType maxIcL1 = std::min<LongType>(maxIcL1X, maxIcL1XW);
-        const LongType maxIcL2 = static_cast<LongType>((288ULL * 1024ULL) / std::max<size_t>(1u, wPerIcBytes));
+        const LongType maxIcL2 = static_cast<LongType>(perCoreMaxIcL2Bytes / std::max<size_t>(1u, wPerIcBytes));
         LongType lim = std::min<LongType>(iC, std::min<LongType>(maxIcL1, maxIcL2));
         if (lim >= iC) {
           icBlock = iC;
@@ -4674,26 +4701,32 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
           (fullWBytes < 416ULL * 1024ULL) ? std::min<size_t>(192ULL * 1024ULL, 416ULL * 1024ULL - fullWBytes)
                                           : (96ULL * 1024ULL);
       const size_t targetInBytes =
-          (llcBytes <= 2ULL * 1024ULL * 1024ULL)
+          smallSharedLlc
               ? std::max<size_t>(32ULL * 1024ULL, (llcBytes / 4u) / static_cast<size_t>(std::max(1, totalTasks)))
               : desktopInBudget;
       const LongType targetFloats = static_cast<LongType>(targetInBytes / sizeof(float));
       LongType rawSubW = (targetFloats / std::max<LongType>(1, iC)) - maxSpan;
       rawSubW = (rawSubW / jBlock) * jBlock;
 #if defined(__aarch64__)
-      const LongType capSubW = (llcBytes <= 2ULL * 1024ULL * 1024ULL) ? 192 : kMaxSubW;
+      const LongType capSubW = smallSharedLlc ? 192 : kMaxSubW;
 #else
       const LongType capSubW = kMaxSubW;
 #endif
       subW = std::max<LongType>(jBlock * 2, std::min<LongType>(capSubW, rawSubW));
     } else {
-      // Reserve private L2 for W_block + inTile(icBlock) + cSub(ocPerTask).
+      // Reserve private/shared L2 slice for W_block + inTile(icBlock) + cSub(ocPerTask).
+      const size_t perCoreTotalL2 =
+          smallSharedLlc
+              ? std::max<size_t>(128ULL * 1024ULL, ((llcBytes * 3u) / 4u) / static_cast<size_t>(std::max(1, totalTasks)))
+              : (416ULL * 1024ULL);
+      const size_t perCoreInMax =
+          smallSharedLlc ? std::max<size_t>(48ULL * 1024ULL, perCoreTotalL2 / 2u) : (192ULL * 1024ULL);
       auto computeMpSubW = [&](LongType icb) -> LongType {
         const size_t wBlockBytes =
             static_cast<size_t>(ocPerTask) * static_cast<size_t>(icb) * static_cast<size_t>(kW) * sizeof(float);
-        const size_t remL2Bytes = (wBlockBytes < 416ULL * 1024ULL)
-                                      ? std::min<size_t>(192ULL * 1024ULL, 416ULL * 1024ULL - wBlockBytes)
-                                      : (96ULL * 1024ULL);
+        const size_t remL2Bytes = (wBlockBytes < perCoreTotalL2)
+                                      ? std::min<size_t>(perCoreInMax, perCoreTotalL2 - wBlockBytes)
+                                      : std::min<size_t>(perCoreInMax, 96ULL * 1024ULL);
         const size_t perColBytes = static_cast<size_t>(icb + ocPerTask) * sizeof(float);
         const size_t spanOverhead = static_cast<size_t>(icb) * static_cast<size_t>(maxSpan) * sizeof(float);
         const size_t availColBytes = (remL2Bytes > spanOverhead) ? (remL2Bytes - spanOverhead) : (remL2Bytes / 2u);
@@ -5177,14 +5210,16 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
 
   if (useSmallLlcOcParallel) {
     // Small shared LLC (e.g. Raspberry Pi 4B 1 MB shared L2) with weights exceeding LLC/2 (e.g.
-    // Piper cori-high dilated HiFi-GAN resblocks iC=256, oC=256, kW=11, W=2.88 MB):
-    // Iterate width in 256-sample chunks and parallelize across oC so all cores share one L2-hot
-    // input slice, hold disjoint 64 KB weight + 64 KB cPanel tiles (~800 KB total < 1 MB L2),
-    // avoid 4T L2 thrashing, and cut weight DRAM traffic 4x + output DRAM traffic 11x.
+    // Piper cori-high 512-ch HiFi-GAN resblocks iC=512, oC=512, kW=11, W=11.5 MB):
+    // Wave 139: Hoist the oC-parallel spin dispatch OUTSIDE the t0 chunk loop whenever the
+    // leaky-activated input fits within 4 MB (or input leaky is unused), collapsing 2*ceil(oW/256)
+    // spin barriers down to 1 (or 2) while keeping each worker's cPanel L2-warm.
     const int nOcTasks = std::max(1, std::min(maxThreads, static_cast<int>(std::max<LongType>(1, oC / 32))));
     const LongType chunkW = (iC <= 128 && oC <= 128) ? 512 : 256;
     const LongType maxSpan = (kW - 1) * dW;
     static thread_local std::vector<float> s_sharedInLeaky;
+    const size_t fullInElems = static_cast<size_t>(iC) * static_cast<size_t>(iW);
+    const bool singleBarrierOcLoop = !applyInputLeakyRelu || (fullInElems <= 1048576u);
 
     for (LongType b = 0; b < bS; ++b) {
       const float* inBatch = inBase + b * inBatchStride;
@@ -5193,6 +5228,124 @@ bool tryRunOneDnnFast1dConvS1F32Core(NDArray* x, NDArray* w, NDArray* bias, NDAr
       const float* resBatch3 = resBase3 != nullptr ? (resBase3 + b * outBatchStride) : nullptr;
       float* outBatch = outBase + b * outBatchStride;
       std::atomic<bool> failed{false};
+
+      if (singleBarrierOcLoop) {
+        const float* effInBatch = inBatch;
+        if (applyInputLeakyRelu && fullInElems > 0) {
+          if (s_sharedInLeaky.size() < fullInElems) s_sharedInLeaky.resize(fullInElems);
+          float* dstFull = s_sharedInLeaky.data();
+          auto fillLeakyFull = [&](LongType icBegin, LongType icEnd) {
+            for (LongType ic = icBegin; ic < icEnd; ++ic) {
+              applyInputLeakyReluSliceF32(inBatch + ic * iW, dstFull + ic * iW, iW, inputLeakyAlpha);
+            }
+          };
+          bool leakyPar = false;
+          if (nOcTasks > 1 && fullInElems >= 32768u) {
+            struct LeakyFullCtx {
+              decltype(fillLeakyFull)* fn;
+              LongType iC;
+              int nTasks;
+            } lctx{&fillLeakyFull, iC, nOcTasks};
+            auto lfn = [](int tid, void* vctx) {
+              auto* c = static_cast<LeakyFullCtx*>(vctx);
+              const LongType ib = (static_cast<LongType>(tid) * c->iC) / c->nTasks;
+              const LongType ie = (static_cast<LongType>(tid + 1) * c->iC) / c->nTasks;
+              if (ib < ie) (*(c->fn))(ib, ie);
+            };
+            leakyPar = sd::detail::tryRunCpuWideSpinTasks(nOcTasks, lfn, &lctx);
+          }
+          if (!leakyPar) fillLeakyFull(0, iC);
+          effInBatch = dstFull;
+        }
+
+        auto runOcAllChunks = [&](LongType ocBegin, LongType ocEnd) {
+          const LongType ocLen = ocEnd - ocBegin;
+          static thread_local std::vector<float> s_ocCPanel;
+          const size_t cMaxNeed = static_cast<size_t>(ocLen) * static_cast<size_t>(std::min<LongType>(chunkW, oW));
+          if (s_ocCPanel.size() < cMaxNeed) s_ocCPanel.resize(cMaxNeed);
+          float* cPanel = s_ocCPanel.data();
+          const LongType shift0 = -pW;
+          for (LongType t0 = 0; t0 < oW; t0 += chunkW) {
+            const LongType tw = std::min<LongType>(chunkW, oW - t0);
+            const LongType k0Begin = std::max<LongType>(t0, -shift0);
+            const LongType k0End = std::min<LongType>(t0 + tw, iW - shift0);
+            const bool fullTap0 = (k0Begin == t0 && k0End == t0 + tw);
+            if (!fullTap0) {
+              std::memset(cPanel, 0, static_cast<size_t>(ocLen) * static_cast<size_t>(tw) * sizeof(float));
+            }
+            for (LongType k = 0; k < kW; ++k) {
+              const LongType shift = k * dW - pW;
+              const LongType cBegin = std::max<LongType>(t0, -shift);
+              const LongType cEnd = std::min<LongType>(t0 + tw, iW - shift);
+              const LongType len = cEnd - cBegin;
+              if (len <= 0) continue;
+              const float beta = (k == 0 && fullTap0) ? 0.0f : 1.0f;
+              const float* inSlice = effInBatch + (cBegin + shift);
+#if defined(__aarch64__)
+              if (usePackedMicroA) {
+                const float* wTapMicro = wMicroPtr + static_cast<size_t>(k) * microTapStride;
+                const LongType pStart = ocBegin / kConv1dMicroMR;
+                const LongType pCnt = (ocLen + kConv1dMicroMR - 1) / kConv1dMicroMR;
+                conv1dPackedASgemmNeon_(ocLen, len, iC, wTapMicro, pStart, pCnt, inSlice, iW, beta,
+                                        cPanel + (cBegin - t0), tw);
+              } else
+#endif
+              {
+                const float* wTap = wPtrA + k * tapStride;
+                const float* wSlice = (transA == 'N') ? (wTap + ocBegin * iC) : (wTap + ocBegin);
+                if (!sd::detail::fastSingleThreadSgemmF32(transA, 'N', ocLen, len, iC, 1.0f, wSlice, lda, inSlice,
+                                                          iW, beta, cPanel + (cBegin - t0), tw)) {
+                  failed.store(true, std::memory_order_relaxed);
+                  return;
+                }
+              }
+            }
+            scatterPanelWithBiasResidualLeakyF32(cPanel, outBatch, biasPtr, resBatch, oW, ocBegin, ocEnd, t0, tw,
+                                                 applyLeakyRelu, leakyAlpha, postScaleMode, postScaleVal, resBatch2,
+                                                 resBatch3);
+          }
+        };
+
+        bool ranPar = false;
+        if (nOcTasks > 1) {
+          struct OcAllCtx {
+            decltype(runOcAllChunks)* fn;
+            LongType oC;
+#if defined(__aarch64__)
+            LongType nPanels;
+            bool alignPanels;
+#endif
+            int nTasks;
+          } ctx{&runOcAllChunks, oC,
+#if defined(__aarch64__)
+                nMicroPanels, usePackedMicroA,
+#endif
+                nOcTasks};
+          auto taskFn = [](int tid, void* vctx) {
+            auto* c = static_cast<OcAllCtx*>(vctx);
+            LongType cb = 0, ce = 0;
+#if defined(__aarch64__)
+            if (c->alignPanels) {
+              const LongType p0 = (static_cast<LongType>(tid) * c->nPanels) / c->nTasks;
+              const LongType p1 = (static_cast<LongType>(tid + 1) * c->nPanels) / c->nTasks;
+              cb = std::min(c->oC, p0 * kConv1dMicroMR);
+              ce = std::min(c->oC, p1 * kConv1dMicroMR);
+            } else
+#endif
+            {
+              cb = (static_cast<LongType>(tid) * c->oC) / c->nTasks;
+              ce = (static_cast<LongType>(tid + 1) * c->oC) / c->nTasks;
+            }
+            if (cb < ce) (*(c->fn))(cb, ce);
+          };
+          ranPar = sd::detail::tryRunCpuWideSpinTasks(nOcTasks, taskFn, &ctx);
+        }
+        if (!ranPar) runOcAllChunks(0, oC);
+        if (failed.load(std::memory_order_relaxed)) {
+          throw dnnl::error(dnnl_runtime_error, "could not execute oneDNN 1D stride-1 LLC-blocked conv SGEMM");
+        }
+        continue;
+      }
 
       for (LongType t0 = 0; t0 < oW; t0 += chunkW) {
         const LongType tw = std::min<LongType>(chunkW, oW - t0);
