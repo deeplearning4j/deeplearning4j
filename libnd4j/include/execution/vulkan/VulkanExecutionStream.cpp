@@ -1485,6 +1485,23 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       return true;
     }
 
+    // Inline vkCmdUpdateBuffer fast path for small 4-byte-aligned H2D uploads (<= 64 KiB,
+    // e.g. per-token decode scalars & RoPE slices): eliminates staging VkBuffer allocation,
+    // stagingPool_ churn, and vkFlushMappedMemoryRanges on every token.
+    if (commandBytes <= 65536 && (commandBytes & 3) == 0 && ((dstInterior + dstOffset) & 3) == 0) {
+      VkCommandBuffer updateCmd = beginOneShot();
+      if (updateCmd == VK_NULL_HANDLE) return false;
+      recordTransferBarriers(updateCmd, true);
+      vkCmdUpdateBuffer(updateCmd, dstRecord.buffer, dstInterior + dstOffset, commandBytes,
+                        static_cast<const uint8_t*>(src) + srcOffset);
+      recordTransferBarriers(updateCmd, false);
+      if (!endOneShot(updateCmd)) {
+        vkFreeCommandBuffers(device_, commandPool_, 1, &updateCmd);
+        return false;
+      }
+      return submit(updateCmd, true, {}, {}, {}) != 0;
+    }
+
     if (!waitForStagingHeadroom(commandBytes)) return false;
     StagingAllocation upload;
     if (!createStaging(commandBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, upload)) {
