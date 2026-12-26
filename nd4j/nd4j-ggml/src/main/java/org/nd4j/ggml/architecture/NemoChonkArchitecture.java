@@ -31,6 +31,8 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ClampedSquaredRelu;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DsaLightningIndexer;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpGatedRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpPrepareInputs;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
@@ -372,106 +374,35 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         SDVariable[] convRes = sd.nn().causalConv1d(
                 new String[]{"gdp_conv_" + layerIdx, "conv_state_out_" + layerIdx},
                 qkv, convW, null, convStateIn, actualSequenceLength, 1, 0);
-        SDVariable mixed = cast(convRes[0], DataType.FLOAT);
         outputs.add("conv_state_out_" + layerIdx);
 
-        // 3. Slice into Q [B, L, 1, H, d], K [B, L, r, H, d], V [B, L, r, H, v]
-        SDVariable batch = sd.sizeAt("gdp_b_" + layerIdx, inputIds, 0);
-        SDVariable seqLen = sd.sizeAt("gdp_l_" + layerIdx, inputIds, 1);
-        SDVariable seqLenR = seqLen.mul("gdp_lr_" + layerIdx, (long) r);
-        SDVariable one64 = sd.constant(1L);
-        SDVariable rConst = sd.constant((long) r);
-        SDVariable hConst = sd.constant((long) h);
-        SDVariable dConst = sd.constant((long) d);
-        SDVariable vConst = sd.constant((long) v);
-
-        SDVariable qRaw = mixed.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(0, qDim));
-        SDVariable kRaw = mixed.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qDim, qDim + kDim));
-        SDVariable vRaw = mixed.get(SDIndex.all(), SDIndex.all(), SDIndex.interval(qDim + kDim, channels));
-
-        SDVariable q5d = sd.reshape("gdp_q_5d_" + layerIdx, qRaw,
-                sd.stack("gdp_q5s_" + layerIdx, 0, batch, seqLen, one64, hConst, dConst));
-        SDVariable k5d = sd.reshape("gdp_k_5d_" + layerIdx, kRaw,
-                sd.stack("gdp_k5s_" + layerIdx, 0, batch, seqLen, rConst, hConst, dConst));
-        SDVariable v5d = sd.reshape("gdp_v_5d_" + layerIdx, vRaw,
-                sd.stack("gdp_v5s_" + layerIdx, 0, batch, seqLen, rConst, hConst, vConst));
-
-        // 4. L2-normalize Q and K along last dim (eps = 1e-6), matching llama.cpp build_gdn_l2_norm
-        SDVariable qNorm = l2Norm(sd, "gdp_q_l2_" + layerIdx, q5d, d);
-        SDVariable kNorm = l2Norm(sd, "gdp_k_l2_" + layerIdx, k5d, d);
-
-        // 5. Beta [B, L, r, H] and log-decay g [B, L, 1, H]
-        SDVariable betaLin = linearFloat(sd, weights, "gdp_beta_lin_" + layerIdx, x, p + "ssm_beta.weight", dtype);
-        SDVariable beta = sd.nn().sigmoid("gdp_beta_sig_" + layerIdx, betaLin);
-        SDVariable beta4d = sd.reshape("gdp_beta_4d_" + layerIdx, beta,
-                sd.stack("gdp_b4s_" + layerIdx, 0, batch, seqLen, rConst, hConst));
-
-        SDVariable alphaLin = linearFloat(sd, weights, "gdp_alpha_lin_" + layerIdx, x, p + "ssm_alpha.weight", dtype);
-        SDVariable dtBias = cast(weight(sd, weights, p + "ssm_dt.bias"), DataType.FLOAT);
-        SDVariable ssmA = cast(weight(sd, weights, p + "ssm_a"), DataType.FLOAT);
-        SDVariable g = sd.nn().softplus("gdp_sp_" + layerIdx, alphaLin.add("gdp_ab_" + layerIdx, dtBias))
-                .mul("gdp_g_raw_" + layerIdx, ssmA);
-        if (c.ssmDecayMin < 0.0f) {
-            g = sd.math().min("gdp_g_hi_" + layerIdx,
-                    sd.math().max("gdp_g_lo_" + layerIdx, g, sd.constant(c.ssmDecayMin)),
-                    sd.constant(0.0f));
-        }
-
-        // 6. Householder step layout: decay on first update (g padded right with 0), read on last (q padded left with 0)
-        SDVariable qSteps;
-        SDVariable gSteps;
-        if (r > 1) {
-            SDVariable rMinus1 = sd.constant((long) (r - 1));
-            SDVariable qPad = sd.fill("gdp_q_pad_" + layerIdx,
-                    sd.stack("gdp_qps_" + layerIdx, 0, batch, seqLen, rMinus1, hConst, dConst),
-                    DataType.FLOAT, 0.0);
-            qSteps = sd.concat("gdp_q_steps_" + layerIdx, 2, qPad, qNorm);
-
-            SDVariable gExp = sd.expandDims("gdp_g_exp_" + layerIdx, g, 2);
-            SDVariable gPad = sd.fill("gdp_g_pad_" + layerIdx,
-                    sd.stack("gdp_gps_" + layerIdx, 0, batch, seqLen, rMinus1, hConst),
-                    DataType.FLOAT, 0.0);
-            gSteps = sd.concat("gdp_g_steps_" + layerIdx, 2, gExp, gPad);
-        } else {
-            qSteps = qNorm;
-            gSteps = sd.expandDims("gdp_g_steps_" + layerIdx, g, 2);
-        }
-
-        // Flatten (L, r) -> L*r for native GatedDeltaRule with non-square [B, H, D_k, D_v] state
-        SDVariable qFlat = sd.reshape("gdp_q_flat_" + layerIdx, qSteps,
-                sd.stack("gdp_qfs_" + layerIdx, 0, batch, seqLenR, hConst, dConst));
-        SDVariable kFlat = sd.reshape("gdp_k_flat_" + layerIdx, kNorm,
-                sd.stack("gdp_kfs_" + layerIdx, 0, batch, seqLenR, hConst, dConst));
-        SDVariable vFlat = sd.reshape("gdp_v_flat_" + layerIdx, v5d,
-                sd.stack("gdp_vfs_" + layerIdx, 0, batch, seqLenR, hConst, vConst));
-        SDVariable betaFlat = sd.reshape("gdp_beta_flat_" + layerIdx, beta4d,
-                sd.stack("gdp_bfs_" + layerIdx, 0, batch, seqLenR, hConst));
-        SDVariable gFlat = sd.reshape("gdp_g_flat_" + layerIdx, gSteps,
-                sd.stack("gdp_gfs_" + layerIdx, 0, batch, seqLenR, hConst));
+        // 3. Fused pre-recurrence preparation: slice Q/K/V, L2-norm Q/K, sigmoid(beta),
+        //    clamp(softplus(alpha + dt_bias) * ssm_a, decayMin, 0), and Householder r-step layout
+        //    in a single warp kernel (replaces 25+ unfused slice/reshape/l2Norm/fill/concat ops).
+        SDVariable betaLin = linear(sd, weights, "gdp_beta_lin_" + layerIdx, x, p + "ssm_beta.weight", dtype);
+        SDVariable alphaLin = linear(sd, weights, "gdp_alpha_lin_" + layerIdx, x, p + "ssm_alpha.weight", dtype);
+        SDVariable dtBias = weight(sd, weights, p + "ssm_dt.bias");
+        SDVariable ssmA = weight(sd, weights, p + "ssm_a");
+        SDVariable[] prep = new GdpPrepareInputs(sd, convRes[0], betaLin, alphaLin, dtBias, ssmA,
+                h, d, v, r, L2_NORM_EPS, c.ssmDecayMin).outputVariables();
+        SDVariable qFlat = sd.updateVariableNameAndReference(prep[0], "gdp_q_flat_" + layerIdx);
+        SDVariable kFlat = sd.updateVariableNameAndReference(prep[1], "gdp_k_flat_" + layerIdx);
+        SDVariable vFlat = sd.updateVariableNameAndReference(prep[2], "gdp_v_flat_" + layerIdx);
+        SDVariable betaFlat = sd.updateVariableNameAndReference(prep[3], "gdp_beta_flat_" + layerIdx);
+        SDVariable gFlat = sd.updateVariableNameAndReference(prep[4], "gdp_g_flat_" + layerIdx);
 
         SDVariable[] gdr = sd.nn().gatedDeltaRule(
                 new String[]{"gdp_gdr_out_" + layerIdx, "gdn_state_out_" + layerIdx},
                 qFlat, kFlat, vFlat, betaFlat, gFlat, gdnStateIn, actualLenGdp);
         outputs.add("gdn_state_out_" + layerIdx);
 
-        // Extract every r-th output at step (r - 1): [B, L, H, D_v]
-        SDVariable gdr5d = sd.reshape("gdp_gdr_5d_" + layerIdx, gdr[0],
-                sd.stack("gdp_g5s_" + layerIdx, 0, batch, seqLen, rConst, hConst, vConst));
-        SDVariable outHeads = gdr5d.get(SDIndex.all(), SDIndex.all(), SDIndex.point(r - 1),
-                SDIndex.all(), SDIndex.all()); // [B, L, H, v]
-
-        // 7. Mamba-2 gated RMSNorm (norm_before_gate = false): RMSNorm(out * SiLU(gate)) * ssm_norm
+        // 4. Fused step-(r-1) extract + Mamba-2 gated RMSNorm (norm_before_gate = false)
+        //    + per-channel ssm_norm scale + output cast (+ NVFP4 precomputedAmax) in one kernel.
         SDVariable gateLin = linear(sd, weights, "gdp_gate_lin_" + layerIdx, x, p + "attn_gate.weight", dtype);
-        SDVariable gateSilu = cast(sd.nn().silu("gdp_gate_silu_" + layerIdx, gateLin), DataType.FLOAT);
-        SDVariable gateHeads = sd.reshape("gdp_gate_4d_" + layerIdx, gateSilu,
-                sd.stack("gdp_gt4s_" + layerIdx, 0, batch, seqLen, hConst, vConst));
-        SDVariable gated = outHeads.mul("gdp_gated_" + layerIdx, gateHeads);
-        SDVariable normedHeads = rmsNorm(sd, "gdp_out_rms_" + layerIdx, gated, null, c.rmsNormEps);
-        SDVariable normedFlat = sd.reshape("gdp_out_flat_" + layerIdx, normedHeads,
-                sd.stack("gdp_ofs_" + layerIdx, 0, batch, seqLen, sd.constant((long) (h * v))));
-        SDVariable ssmNormW = cast(weight(sd, weights, p + "ssm_norm.weight"), DataType.FLOAT);
-        SDVariable scaled = GGMLDTypePolicy.castTo(
-                normedFlat.mul("gdp_ssm_norm_" + layerIdx, ssmNormW), "gdp_o_in_" + layerIdx, dtype);
+        SDVariable ssmNormW = weight(sd, weights, p + "ssm_norm.weight");
+        SDVariable scaled = sd.updateVariableNameAndReference(
+                new GdpGatedRmsNorm(sd, gdr[0], gateLin, ssmNormW, r, c.rmsNormEps, dtype).outputVariable(),
+                "gdp_o_in_" + layerIdx);
 
         return linear(sd, weights, "gdp_out_" + layerIdx, scaled, p + "attn_output.weight", dtype);
     }

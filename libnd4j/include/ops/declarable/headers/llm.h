@@ -2125,6 +2125,37 @@ DECLARE_CUSTOM_OP(wide_stream_mix_write, 4, 1, false, 0, 0);
 DECLARE_CUSTOM_OP(dsa_lightning_indexer, 6, 2, false, -2, -2);
 #endif
 
+/**
+ * gdp_prepare_inputs - Fused NemoChonk Gated Delta Product (GDP) pre-recurrence preparation
+ *
+ * Slices causalConv1d output [B, L, H*D_k + r*H*D_k + r*H*D_v], L2-normalizes Q and K,
+ * computes beta = sigmoid(betaLin) and g = clamp(softplus(alphaLin + dtBias) * ssmA, decayMin, 0),
+ * and expands to flattened Householder step layout [B, L*r, H, ...] in a single kernel.
+ *
+ * Inputs: 0 convOut [B, L, channels], 1 betaLin [B, L, r*H], 2 alphaLin [B, L, H],
+ *         3 dtBias [H], 4 ssmA [H].
+ * Outputs: 0 qFlat [B, L*r, H, D_k], 1 kFlat [B, L*r, H, D_k], 2 vFlat [B, L*r, H, D_v],
+ *          3 betaFlat [B, L*r, H], 4 gFlat [B, L*r, H] (all FLOAT32).
+ * I args: 0 H, 1 D_k, 2 D_v, 3 r (numHouseholder).
+ * T args: 0 l2Eps (default 1e-6), 1 ssmDecayMin (<0 enables clamp to [decayMin, 0], default 0).
+ */
+#if NOT_EXCLUDED(OP_gdp_prepare_inputs)
+DECLARE_CUSTOM_OP(gdp_prepare_inputs, 5, 5, false, -2, -2);
+#endif
+
+/**
+ * gdp_gated_rms_norm - Fused NemoChonk GDP post-recurrence step-(r-1) extract + norm_before_gate=false
+ *                      gated RMSNorm + per-channel ssm_norm scale + output cast (+ NVFP4 amax).
+ *
+ * Inputs: 0 gdrOut [B, L*r, H, D_v], 1 gateLin [B, L, H*D_v], 2 ssmNormW [H*D_v].
+ * Output: 0 out [B, L, H*D_v] in outDtype (0=gateLin dtype, 1=HALF, 2=BFLOAT16, 3=FLOAT32).
+ * I args: 0 r (numHouseholder, default 1), 1 outDtypeCode (default 0).
+ * T args: 0 eps (default 1e-5).
+ */
+#if NOT_EXCLUDED(OP_gdp_gated_rms_norm)
+DECLARE_CUSTOM_OP(gdp_gated_rms_norm, 3, 1, false, -2, -2);
+#endif
+
 // ── GLU-family gated activations: out = act(x[...,:D/2]) * x[...,D/2:] ──
 // (implementations in generic/nn/llm_composed_ops.cpp)
 #if NOT_EXCLUDED(OP_swiglu)

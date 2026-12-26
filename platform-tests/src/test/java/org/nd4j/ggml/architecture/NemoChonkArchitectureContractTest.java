@@ -32,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import java.util.Random;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
@@ -43,6 +44,8 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ClampedSquaredRelu;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DsaLightningIndexer;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpGatedRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpPrepareInputs;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
@@ -172,6 +175,7 @@ public class NemoChonkArchitectureContractTest {
                 "Routed MXFP4 w2 scale must remain packed UINT8 UE8M0");
         int moeIndexedCount = 0, moeRouterCount = 0, fusedLnCount = 0;
         int clampedSqReluCount = 0, wideReadCount = 0, wideWriteCount = 0, dsaIdxCount = 0;
+        int gdpPrepCount = 0, gdpGatedNormCount = 0;
         for (SameDiffOp op : stGraph.getOps().values()) {
             if (op.getOp() instanceof MoeIndexedFfn) moeIndexedCount++;
             if (op.getOp() instanceof MoeTopkSigmoid) moeRouterCount++;
@@ -180,6 +184,8 @@ public class NemoChonkArchitectureContractTest {
             if (op.getOp() instanceof WideStreamReadRmsNorm) wideReadCount++;
             if (op.getOp() instanceof WideStreamMixWrite) wideWriteCount++;
             if (op.getOp() instanceof DsaLightningIndexer) dsaIdxCount++;
+            if (op.getOp() instanceof GdpPrepareInputs) gdpPrepCount++;
+            if (op.getOp() instanceof GdpGatedRmsNorm) gdpGatedNormCount++;
         }
         assertTrue(moeIndexedCount >= 2, "Expected native MoeIndexedFfn ops (trunk + MTP), got " + moeIndexedCount);
         assertTrue(moeRouterCount >= 2, "Expected native MoeTopkSigmoid ops (trunk + MTP), got " + moeRouterCount);
@@ -188,6 +194,8 @@ public class NemoChonkArchitectureContractTest {
         assertTrue(wideReadCount >= 4, "Expected native WideStreamReadRmsNorm ops, got " + wideReadCount);
         assertTrue(wideWriteCount >= 4, "Expected native WideStreamMixWrite ops, got " + wideWriteCount);
         assertTrue(dsaIdxCount >= 2, "Expected native DsaLightningIndexer ops, got " + dsaIdxCount);
+        assertTrue(gdpPrepCount >= 1, "Expected native GdpPrepareInputs op, got " + gdpPrepCount);
+        assertTrue(gdpGatedNormCount >= 1, "Expected native GdpGatedRmsNorm op, got " + gdpGatedNormCount);
 
         // 2. Build the direct GGUF graph from the same underlying weights
         GGMLMetadata ggufMeta = buildGgufMetadata("score", 0.0f, true);
@@ -605,6 +613,119 @@ public class NemoChonkArchitectureContractTest {
                     if (expKeep) kept++;
                 }
                 assertTrue(kept >= topK, "Expected at least topK kept keys, got " + kept);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("GdpPrepareInputs and GdpGatedRmsNorm match reference across r=3 Householder steps and decay clamping")
+    void gdpPrepareAndGatedRmsNormExact() {
+        final int B = 2, L = 3, H = 4, Dk = 32, Dv = 64, r = 3;
+        final int qDim = H * Dk, kDim = r * H * Dk, vDim = r * H * Dv, C = qDim + kDim + vDim;
+        final float l2Eps = 1e-6f, decayMin = -3.0f, rmsEps = 1e-5f;
+        Random rng = new Random(20261226L);
+
+        float[] convData = new float[B * L * C];
+        float[] betaData = new float[B * L * r * H];
+        float[] alphaData = new float[B * L * H];
+        float[] dtData = new float[H];
+        float[] ssmAData = new float[H];
+        for (int i = 0; i < convData.length; i++) convData[i] = (rng.nextFloat() - 0.5f) * 2.0f;
+        for (int i = 0; i < betaData.length; i++) betaData[i] = (rng.nextFloat() - 0.5f) * 4.0f;
+        for (int i = 0; i < alphaData.length; i++) alphaData[i] = (rng.nextFloat() - 0.5f) * 4.0f;
+        for (int i = 0; i < H; i++) { dtData[i] = -0.2f * i; ssmAData[i] = -1.5f - 0.3f * i; }
+
+        INDArray[] prepOut = Nd4j.exec(new GdpPrepareInputs(
+                Nd4j.create(convData, new long[]{B, L, C}),
+                Nd4j.create(betaData, new long[]{B, L, r * H}),
+                Nd4j.create(alphaData, new long[]{B, L, H}),
+                Nd4j.create(dtData, new long[]{H}),
+                Nd4j.create(ssmAData, new long[]{H}),
+                H, Dk, Dv, r, l2Eps, decayMin));
+        float[] qArr = prepOut[0].data().asFloat();
+        float[] kArr = prepOut[1].data().asFloat();
+        float[] vArr = prepOut[2].data().asFloat();
+        float[] bArr = prepOut[3].data().asFloat();
+        float[] gArr = prepOut[4].data().asFloat();
+
+        int LR = L * r;
+        for (int b = 0; b < B; b++) {
+            for (int l = 0; l < L; l++) {
+                int cBase = (b * L + l) * C;
+                for (int h = 0; h < H; h++) {
+                    float qSq = 0.0f;
+                    for (int d = 0; d < Dk; d++) { float v = convData[cBase + h * Dk + d]; qSq += v * v; }
+                    float qInv = 1.0f / (float) Math.sqrt(qSq + l2Eps);
+                    float a = alphaData[(b * L + l) * H + h] + dtData[h];
+                    float sp = a > 20.0f ? a : (float) Math.log1p(Math.exp(a));
+                    float g0 = Math.min(0.0f, Math.max(decayMin, sp * ssmAData[h]));
+                    for (int s = 0; s < r; s++) {
+                        int t = l * r + s;
+                        for (int d = 0; d < Dk; d++) {
+                            float expQ = (s == r - 1) ? convData[cBase + h * Dk + d] * qInv : 0.0f;
+                            assertEquals(expQ, qArr[((b * LR + t) * H + h) * Dk + d], 1e-4f);
+                        }
+                        float kSq = 0.0f;
+                        int kBase = cBase + qDim + (s * H + h) * Dk;
+                        for (int d = 0; d < Dk; d++) { float kv = convData[kBase + d]; kSq += kv * kv; }
+                        float kInv = 1.0f / (float) Math.sqrt(kSq + l2Eps);
+                        for (int d = 0; d < Dk; d++) {
+                            assertEquals(convData[kBase + d] * kInv, kArr[((b * LR + t) * H + h) * Dk + d], 1e-4f);
+                        }
+                        int vBase = cBase + qDim + kDim + (s * H + h) * Dv;
+                        for (int d = 0; d < Dv; d++) {
+                            assertEquals(convData[vBase + d], vArr[((b * LR + t) * H + h) * Dv + d], 1e-5f);
+                        }
+                        float bv = betaData[(b * L + l) * (r * H) + s * H + h];
+                        assertEquals(1.0f / (1.0f + (float) Math.exp(-bv)), bArr[(b * LR + t) * H + h], 1e-5f);
+                        assertEquals(s == 0 ? g0 : 0.0f, gArr[(b * LR + t) * H + h], 1e-5f);
+                    }
+                }
+            }
+        }
+
+        // Now verify GdpGatedRmsNorm (step r-1 extract + norm_before_gate=false + per-channel ssm_norm + BF16 cast)
+        float[] gdrData = new float[B * LR * H * Dv];
+        float[] gateData = new float[B * L * H * Dv];
+        float[] normData = new float[H * Dv];
+        for (int i = 0; i < gdrData.length; i++) gdrData[i] = (rng.nextFloat() - 0.5f) * 2.0f;
+        for (int i = 0; i < gateData.length; i++) gateData[i] = (rng.nextFloat() - 0.5f) * 2.0f;
+        for (int i = 0; i < normData.length; i++) normData[i] = 0.5f + rng.nextFloat();
+
+        INDArray gatedF32 = Nd4j.exec(new GdpGatedRmsNorm(
+                Nd4j.create(gdrData, new long[]{B, LR, H, Dv}),
+                Nd4j.create(gateData, new long[]{B, L, H * Dv}),
+                Nd4j.create(normData, new long[]{H * Dv}),
+                r, rmsEps, DataType.FLOAT))[0];
+        INDArray gatedBf16 = Nd4j.exec(new GdpGatedRmsNorm(
+                Nd4j.create(gdrData, new long[]{B, LR, H, Dv}),
+                Nd4j.create(gateData, new long[]{B, L, H * Dv}).castTo(DataType.BFLOAT16),
+                Nd4j.create(normData, new long[]{H * Dv}),
+                r, rmsEps, DataType.BFLOAT16))[0];
+        assertEquals(DataType.BFLOAT16, gatedBf16.dataType());
+
+        float[] gotF32 = gatedF32.data().asFloat();
+        float[] gotBf16 = gatedBf16.castTo(DataType.FLOAT).data().asFloat();
+        for (int b = 0; b < B; b++) {
+            for (int l = 0; l < L; l++) {
+                int t = l * r + (r - 1);
+                for (int h = 0; h < H; h++) {
+                    float[] u = new float[Dv];
+                    float sumSq = 0.0f;
+                    int flatBase = (b * L + l) * (H * Dv) + h * Dv;
+                    int gdrBase = ((b * LR + t) * H + h) * Dv;
+                    for (int d = 0; d < Dv; d++) {
+                        float g = gateData[flatBase + d];
+                        u[d] = gdrData[gdrBase + d] * (g / (1.0f + (float) Math.exp(-g)));
+                        sumSq += u[d] * u[d];
+                    }
+                    float invRms = 1.0f / (float) Math.sqrt(sumSq / Dv + rmsEps);
+                    for (int d = 0; d < Dv; d++) {
+                        float exp = u[d] * invRms * normData[h * Dv + d];
+                        assertEquals(exp, gotF32[flatBase + d], 1e-4f);
+                        assertEquals(exp, gotBf16[flatBase + d], 3e-2f);
+                    }
+                }
             }
         }
     }

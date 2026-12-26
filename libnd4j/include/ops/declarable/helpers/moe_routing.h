@@ -122,6 +122,32 @@ SD_LIB_HIDDEN void dsaLightningIndexer(LaunchContext* context,
                                          float wScale,
                                          float maskFill);
 
+SD_LIB_HIDDEN void gdpPrepareInputs(LaunchContext* context,
+                                      NDArray* convOut,
+                                      NDArray* betaLin,
+                                      NDArray* alphaLin,
+                                      NDArray* dtBias,
+                                      NDArray* ssmA,
+                                      NDArray* qFlat,
+                                      NDArray* kFlat,
+                                      NDArray* vFlat,
+                                      NDArray* betaFlat,
+                                      NDArray* gFlat,
+                                      int H,
+                                      int Dk,
+                                      int Dv,
+                                      int r,
+                                      float l2Eps,
+                                      float ssmDecayMin);
+
+SD_LIB_HIDDEN void gdpGatedRmsNorm(LaunchContext* context,
+                                     NDArray* gdrOut,
+                                     NDArray* gateLin,
+                                     NDArray* ssmNormW,
+                                     NDArray* output,
+                                     int r,
+                                     float eps);
+
 /**
  * MoE top-K routing with softmax gating.
  *

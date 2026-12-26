@@ -861,6 +861,171 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Public: gdpPrepareInputs (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void gdpPrepareInputs(LaunchContext* context, NDArray* convOut, NDArray* betaLin,
+                      NDArray* alphaLin, NDArray* dtBias, NDArray* ssmA,
+                      NDArray* qFlat, NDArray* kFlat, NDArray* vFlat,
+                      NDArray* betaFlat, NDArray* gFlat,
+                      int H, int Dk, int Dv, int r, float l2Eps, float ssmDecayMin) {
+    (void)context;
+    const LongType B = convOut->sizeAt(0);
+    const LongType L = convOut->sizeAt(1);
+    const LongType C = convOut->sizeAt(2);
+    if (B <= 0 || L <= 0 || H <= 0) return;
+
+    NDArray::preparePrimaryUse({qFlat, kFlat, vFlat, betaFlat, gFlat},
+                               {convOut, betaLin, alphaLin, dtBias, ssmA});
+
+    const void* convBuf = convOut->buffer();
+    const void* betaBuf = betaLin->buffer();
+    const void* alphaBuf = alphaLin->buffer();
+    const void* dtBuf = dtBias->buffer();
+    const void* aBuf = ssmA->buffer();
+    const DataType convDt = convOut->dataType();
+    const DataType betaDt = betaLin->dataType();
+    const DataType alphaDt = alphaLin->dataType();
+    const DataType dtDt = dtBias->dataType();
+    const DataType aDt = ssmA->dataType();
+
+    float* qOut = static_cast<float*>(qFlat->buffer());
+    float* kOut = static_cast<float*>(kFlat->buffer());
+    float* vOut = static_cast<float*>(vFlat->buffer());
+    float* bOut = static_cast<float*>(betaFlat->buffer());
+    float* gOut = static_cast<float*>(gFlat->buffer());
+
+    const LongType qDim = static_cast<LongType>(H) * Dk;
+    const LongType kDim = static_cast<LongType>(r) * H * Dk;
+    const LongType LR = L * r;
+    const LongType totalBLH = B * L * H;
+
+    moeRunSpinOrParallel_(totalBLH, totalBLH * r * (Dk + Dv), [&](LongType start, LongType stop) {
+        for (LongType idx = start; idx < stop; ++idx) {
+            const LongType b = idx / (L * H);
+            const LongType rem = idx % (L * H);
+            const LongType l = rem / H;
+            const LongType h = rem % H;
+            const LongType convBase = (b * L + l) * C;
+
+            // Q: L2 norm into step r-1, zeros for steps 0..r-2
+            float qSumSq = 0.0f;
+            const LongType qSrcBase = convBase + h * Dk;
+            for (int d = 0; d < Dk; ++d) {
+                const float v = moeCpuReadF(convBuf, convDt, qSrcBase + d);
+                qSumSq += v * v;
+            }
+            const float qInv = 1.0f / std::sqrt(qSumSq + l2Eps);
+            for (int s = 0; s < r; ++s) {
+                const LongType t = l * r + s;
+                float* qDst = qOut + ((b * LR + t) * H + h) * Dk;
+                if (s == r - 1) {
+                    for (int d = 0; d < Dk; ++d) {
+                        qDst[d] = moeCpuReadF(convBuf, convDt, qSrcBase + d) * qInv;
+                    }
+                } else {
+                    std::memset(qDst, 0, static_cast<size_t>(Dk) * sizeof(float));
+                }
+            }
+
+            // K (L2 norm per step), V (copy), beta (sigmoid), g (step 0 only)
+            const float aVal = moeCpuReadF(alphaBuf, alphaDt, (b * L + l) * H + h)
+                             + moeCpuReadF(dtBuf, dtDt, h);
+            const float sp = (aVal > 20.0f) ? aVal : std::log1p(std::exp(aVal));
+            float g0 = sp * moeCpuReadF(aBuf, aDt, h);
+            if (ssmDecayMin < 0.0f) {
+                if (g0 < ssmDecayMin) g0 = ssmDecayMin;
+                if (g0 > 0.0f) g0 = 0.0f;
+            }
+
+            for (int s = 0; s < r; ++s) {
+                const LongType t = l * r + s;
+                const LongType kSrcBase = convBase + qDim + (static_cast<LongType>(s) * H + h) * Dk;
+                float kSumSq = 0.0f;
+                for (int d = 0; d < Dk; ++d) {
+                    const float kv = moeCpuReadF(convBuf, convDt, kSrcBase + d);
+                    kSumSq += kv * kv;
+                }
+                const float kInv = 1.0f / std::sqrt(kSumSq + l2Eps);
+                float* kDst = kOut + ((b * LR + t) * H + h) * Dk;
+                for (int d = 0; d < Dk; ++d) {
+                    kDst[d] = moeCpuReadF(convBuf, convDt, kSrcBase + d) * kInv;
+                }
+
+                const LongType vSrcBase = convBase + qDim + kDim + (static_cast<LongType>(s) * H + h) * Dv;
+                float* vDst = vOut + ((b * LR + t) * H + h) * Dv;
+                for (int d = 0; d < Dv; ++d) {
+                    vDst[d] = moeCpuReadF(convBuf, convDt, vSrcBase + d);
+                }
+
+                const float bv = moeCpuReadF(betaBuf, betaDt, (b * L + l) * (static_cast<LongType>(r) * H) + static_cast<LongType>(s) * H + h);
+                bOut[(b * LR + t) * H + h] = 1.0f / (1.0f + std::exp(-bv));
+                gOut[(b * LR + t) * H + h] = (s == 0) ? g0 : 0.0f;
+            }
+        }
+    });
+
+    NDArray::registerPrimaryUse({qFlat, kFlat, vFlat, betaFlat, gFlat},
+                                {convOut, betaLin, alphaLin, dtBias, ssmA});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: gdpGatedRmsNorm (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void gdpGatedRmsNorm(LaunchContext* context, NDArray* gdrOut, NDArray* gateLin,
+                     NDArray* ssmNormW, NDArray* output, int r, float eps) {
+    (void)context;
+    const LongType B = gateLin->sizeAt(0);
+    const LongType L = gateLin->sizeAt(1);
+    const LongType H = gdrOut->sizeAt(2);
+    const LongType Dv = gdrOut->sizeAt(3);
+    const LongType LR = L * r;
+    const LongType HDv = H * Dv;
+    if (B <= 0 || L <= 0 || H <= 0 || Dv <= 0) return;
+
+    NDArray::preparePrimaryUse({output}, {gdrOut, gateLin, ssmNormW});
+
+    const void* gdrBuf = gdrOut->buffer();
+    const void* gateBuf = gateLin->buffer();
+    const void* normBuf = ssmNormW->buffer();
+    void* outBuf = output->buffer();
+    const DataType gdrDt = gdrOut->dataType();
+    const DataType gateDt = gateLin->dataType();
+    const DataType normDt = ssmNormW->dataType();
+    const DataType outDt = output->dataType();
+
+    const LongType totalBLH = B * L * H;
+    moeRunSpinOrParallel_(totalBLH, totalBLH * Dv, [&](LongType start, LongType stop) {
+        std::vector<float> u(static_cast<size_t>(Dv));
+        for (LongType idx = start; idx < stop; ++idx) {
+            const LongType b = idx / (L * H);
+            const LongType rem = idx % (L * H);
+            const LongType l = rem / H;
+            const LongType h = rem % H;
+            const LongType t = l * r + (r - 1);
+            const LongType gdrBase = ((b * LR + t) * H + h) * Dv;
+            const LongType flatBase = (b * L + l) * HDv + h * Dv;
+
+            float sumSq = 0.0f;
+            for (LongType d = 0; d < Dv; ++d) {
+                const float x = moeCpuReadF(gdrBuf, gdrDt, gdrBase + d);
+                const float g = moeCpuReadF(gateBuf, gateDt, flatBase + d);
+                const float sg = g / (1.0f + std::exp(-g));
+                const float uv = x * sg;
+                u[static_cast<size_t>(d)] = uv;
+                sumSq += uv * uv;
+            }
+            const float invRms = 1.0f / std::sqrt(sumSq / static_cast<float>(Dv) + eps);
+            for (LongType d = 0; d < Dv; ++d) {
+                const float w = moeCpuReadF(normBuf, normDt, h * Dv + d);
+                moeCpuWriteF(outBuf, outDt, flatBase + d, u[static_cast<size_t>(d)] * invRms * w);
+            }
+        }
+    });
+
+    NDArray::registerPrimaryUse({output}, {gdrOut, gateLin, ssmNormW});
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Public: moeTopkSoftmax
 //////////////////////////////////////////////////////////////////////////////
 void moeTopkSoftmax(LaunchContext* context,

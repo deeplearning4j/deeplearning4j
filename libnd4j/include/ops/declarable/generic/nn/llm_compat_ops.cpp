@@ -725,5 +725,139 @@ DECLARE_SHAPE_FN(dsa_lightning_indexer) {
 }
 #endif
 
+#if NOT_EXCLUDED(OP_gdp_prepare_inputs)
+CUSTOM_OP_IMPL(gdp_prepare_inputs, 5, 5, false, -2, -2) {
+    auto convIn = INPUT_VARIABLE(0);
+    auto betaIn = INPUT_VARIABLE(1);
+    auto alphaIn = INPUT_VARIABLE(2);
+    auto dtBiasIn = INPUT_VARIABLE(3);
+    auto ssmAIn = INPUT_VARIABLE(4);
+    auto qOut = OUTPUT_VARIABLE(0);
+    auto kOut = OUTPUT_VARIABLE(1);
+    auto vOut = OUTPUT_VARIABLE(2);
+    auto betaOut = OUTPUT_VARIABLE(3);
+    auto gOut = OUTPUT_VARIABLE(4);
+
+    const int H = block.numI() > 0 ? static_cast<int>(INT_ARG(0)) : static_cast<int>(alphaIn->sizeAt(2));
+    const int Dk = block.numI() > 1 ? static_cast<int>(INT_ARG(1)) : 128;
+    const int Dv = block.numI() > 2 ? static_cast<int>(INT_ARG(2)) : Dk;
+    const int r = block.numI() > 3 ? static_cast<int>(INT_ARG(3)) : 1;
+    const float l2Eps = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1e-6f;
+    const float ssmDecayMin = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : 0.0f;
+
+    REQUIRE_TRUE(convIn->rankOf() == 3, 0, "gdp_prepare_inputs: convOut must be rank-3 [B, L, C]");
+    REQUIRE_TRUE(H > 0 && Dk > 0 && Dv > 0 && r > 0, 0, "gdp_prepare_inputs: H, Dk, Dv, r must be > 0");
+    const LongType expectedC = static_cast<LongType>(H) * Dk + static_cast<LongType>(r) * H * (Dk + Dv);
+    REQUIRE_TRUE(convIn->sizeAt(2) == expectedC, 0,
+                 "gdp_prepare_inputs: convOut last dim %lld != expected %lld",
+                 static_cast<long long>(convIn->sizeAt(2)), static_cast<long long>(expectedC));
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        owned = false;
+        if (arr->ordering() == 'c' && arr->ews() == 1 && !arr->isView()) return arr;
+        owned = true;
+        return arr->dup('c');
+    };
+    bool ownConv = false, ownBeta = false, ownAlpha = false, ownDt = false, ownA = false;
+    NDArray* conv = makeContig(convIn, ownConv);
+    NDArray* beta = makeContig(betaIn, ownBeta);
+    NDArray* alpha = makeContig(alphaIn, ownAlpha);
+    NDArray* dtBias = makeContig(dtBiasIn, ownDt);
+    NDArray* ssmA = makeContig(ssmAIn, ownA);
+
+    helpers::gdpPrepareInputs(block.launchContext(), conv, beta, alpha, dtBias, ssmA,
+                              qOut, kOut, vOut, betaOut, gOut, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+
+    if (ownA) MmulHelper::deleteTemporary(ssmA);
+    if (ownDt) MmulHelper::deleteTemporary(dtBias);
+    if (ownAlpha) MmulHelper::deleteTemporary(alpha);
+    if (ownBeta) MmulHelper::deleteTemporary(beta);
+    if (ownConv) MmulHelper::deleteTemporary(conv);
+    return Status::OK;
+}
+
+DECLARE_TYPES(gdp_prepare_inputs) {
+    getOpDescriptor()
+        ->setAllowedInputTypes({ALL_FLOATS})
+        ->setAllowedOutputTypes({FLOAT32})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(gdp_prepare_inputs) {
+    auto convShape = inputShape->at(0);
+    auto alphaShape = inputShape->at(2);
+    const LongType B = shape::sizeAt(convShape, 0);
+    const LongType L = shape::sizeAt(convShape, 1);
+    const LongType H = block.numI() > 0 ? INT_ARG(0) : shape::sizeAt(alphaShape, 2);
+    const LongType Dk = block.numI() > 1 ? INT_ARG(1) : 128;
+    const LongType Dv = block.numI() > 2 ? INT_ARG(2) : Dk;
+    const LongType r = block.numI() > 3 ? INT_ARG(3) : 1;
+    const LongType LR = L * r;
+    auto& csh = ConstantShapeHelper::getInstance();
+    return SHAPELIST(
+        csh.createShapeInfo(DataType::FLOAT32, 'c', {B, LR, H, Dk}),
+        csh.createShapeInfo(DataType::FLOAT32, 'c', {B, LR, H, Dk}),
+        csh.createShapeInfo(DataType::FLOAT32, 'c', {B, LR, H, Dv}),
+        csh.createShapeInfo(DataType::FLOAT32, 'c', {B, LR, H}),
+        csh.createShapeInfo(DataType::FLOAT32, 'c', {B, LR, H}));
+}
+#endif
+
+#if NOT_EXCLUDED(OP_gdp_gated_rms_norm)
+CUSTOM_OP_IMPL(gdp_gated_rms_norm, 3, 1, false, -2, -2) {
+    auto gdrIn = INPUT_VARIABLE(0);
+    auto gateIn = INPUT_VARIABLE(1);
+    auto normIn = INPUT_VARIABLE(2);
+    auto out = OUTPUT_VARIABLE(0);
+
+    const int r = block.numI() > 0 ? static_cast<int>(INT_ARG(0)) : 1;
+    const float eps = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1e-5f;
+
+    REQUIRE_TRUE(gdrIn->rankOf() == 4, 0, "gdp_gated_rms_norm: gdrOut must be rank-4 [B, L*r, H, Dv]");
+    REQUIRE_TRUE(gateIn->rankOf() == 3, 0, "gdp_gated_rms_norm: gateLin must be rank-3 [B, L, H*Dv]");
+    REQUIRE_TRUE(r > 0, 0, "gdp_gated_rms_norm: r must be > 0");
+    REQUIRE_TRUE(gdrIn->sizeAt(0) == gateIn->sizeAt(0) && gdrIn->sizeAt(1) == gateIn->sizeAt(1) * r, 0,
+                 "gdp_gated_rms_norm: gdrOut [B, L*r] mismatch with gateLin [B, L] and r=%d", r);
+    REQUIRE_TRUE(gdrIn->sizeAt(2) * gdrIn->sizeAt(3) == gateIn->sizeAt(2), 0,
+                 "gdp_gated_rms_norm: H*Dv mismatch");
+
+    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
+        owned = false;
+        if (arr->ordering() == 'c' && arr->ews() == 1 && !arr->isView()) return arr;
+        owned = true;
+        return arr->dup('c');
+    };
+    bool ownGdr = false, ownGate = false, ownNorm = false;
+    NDArray* gdr = makeContig(gdrIn, ownGdr);
+    NDArray* gate = makeContig(gateIn, ownGate);
+    NDArray* norm = makeContig(normIn, ownNorm);
+
+    helpers::gdpGatedRmsNorm(block.launchContext(), gdr, gate, norm, out, r, eps);
+
+    if (ownNorm) MmulHelper::deleteTemporary(norm);
+    if (ownGate) MmulHelper::deleteTemporary(gate);
+    if (ownGdr) MmulHelper::deleteTemporary(gdr);
+    return Status::OK;
+}
+
+DECLARE_TYPES(gdp_gated_rms_norm) {
+    getOpDescriptor()
+        ->setAllowedInputTypes({ALL_FLOATS})
+        ->setAllowedOutputTypes({ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(gdp_gated_rms_norm) {
+    auto gateShape = inputShape->at(1);
+    const LongType outDtypeCode = block.numI() > 1 ? INT_ARG(1) : 0;
+    DataType outDt = ArrayOptions::dataType(gateShape);
+    if (outDtypeCode == 1) outDt = DataType::HALF;
+    else if (outDtypeCode == 2) outDt = DataType::BFLOAT16;
+    else if (outDtypeCode == 3) outDt = DataType::FLOAT32;
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+        outDt, 'c', {shape::sizeAt(gateShape, 0), shape::sizeAt(gateShape, 1), shape::sizeAt(gateShape, 2)}));
+}
+#endif
+
 }  // namespace ops
 }  // namespace sd

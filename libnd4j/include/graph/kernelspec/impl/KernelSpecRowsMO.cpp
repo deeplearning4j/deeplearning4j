@@ -559,6 +559,34 @@ bool registerMORows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
+#if NOT_EXCLUDED(OP_gdp_prepare_inputs)
+  require(KernelSpecBuilder("gdp_prepare_inputs")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(5)
+              .iArgDefault("H", 0, 2)
+              .iArgDefault("Dk", 1, 4)
+              .iArgDefault("Dv", 2, 4)
+              .iArgDefault("r", 3, 2)
+              .sampleTArgs({1e-6, -5.0})
+              .sampleInputShapes({{1, 2, 40}, {1, 2, 4}, {1, 2, 2}, {2}, {2}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_gdp_gated_rms_norm)
+  require(KernelSpecBuilder("gdp_gated_rms_norm")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(3)
+              .iArgDefault("r", 0, 2)
+              .iArgDefault("outDtypeCode", 1, 0)
+              .sampleTArgs({1e-5})
+              .sampleInputShapes({{1, 4, 2, 4}, {1, 2, 8}, {8}})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_per_layer_embedding)
   // per_layer_embedding.cpp:50-111, helpers/cpu/per_layer_embedding.cpp:38-101, helpers/cuda/per_layer_embedding.cu:
   // hiddenStates [B, S, D], pleWeight [V, D] of hidden's dtype, tokenIds [B, S] INT32 / INT64, the output hidden's

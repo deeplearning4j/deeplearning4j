@@ -821,6 +821,14 @@ SD_DEVICE SD_INLINE float moeWarpReduceSum(float val) {
     return val;
 }
 
+SD_DEVICE SD_INLINE float moeWarpAllReduceSum(float val) {
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
 #if !(defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)
 SD_DEVICE SD_INLINE float moeE2m1Scalar(uint32_t q) {
     const uint32_t mag = q & 7u;
@@ -2096,6 +2104,193 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     }
 }
 
+// ── Phase 3: Fused GDP Prepare Inputs + Gated RMSNorm (norm_before_gate=false) ──
+
+SD_KERNEL __launch_bounds__(128, 4) void gdpPrepareInputsWarpKernel(
+    const void* __restrict__ convBuf, int convTypeCode,
+    const void* __restrict__ betaBuf, int betaTypeCode,
+    const void* __restrict__ alphaBuf, int alphaTypeCode,
+    const void* __restrict__ dtBuf, int dtTypeCode,
+    const void* __restrict__ aBuf, int aTypeCode,
+    float* __restrict__ qOut,
+    float* __restrict__ kOut,
+    float* __restrict__ vOut,
+    float* __restrict__ bOut,
+    float* __restrict__ gOut,
+    LongType B, LongType L, int H, int Dk, int Dv, int r,
+    float l2Eps, float ssmDecayMin) {
+    const LongType warpIdGlobal = (static_cast<LongType>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const LongType totalBLH = B * L * H;
+    if (warpIdGlobal >= totalBLH) return;
+
+    const LongType b = warpIdGlobal / (L * H);
+    const LongType rem = warpIdGlobal % (L * H);
+    const LongType l = rem / H;
+    const LongType h = rem % H;
+    const LongType qDim = static_cast<LongType>(H) * Dk;
+    const LongType kDim = static_cast<LongType>(r) * H * Dk;
+    const LongType C = qDim + kDim + static_cast<LongType>(r) * H * Dv;
+    const LongType LR = L * r;
+    const LongType convBase = (b * L + l) * C;
+
+    // 1. Q: L2-norm into step (r - 1), zero steps 0..r-2
+    const LongType qSrcBase = convBase + h * Dk;
+    float qSumSq = 0.0f;
+    for (int d = lane; d < Dk; d += 32) {
+        const float qv = moeLoadFloat(convBuf, convTypeCode, qSrcBase + d);
+        qSumSq = fmaf(qv, qv, qSumSq);
+    }
+    qSumSq = moeWarpAllReduceSum(qSumSq);
+    const float qInv = rsqrtf(qSumSq + l2Eps);
+    for (int s = 0; s < r; ++s) {
+        const LongType t = l * r + s;
+        float* qDst = qOut + ((b * LR + t) * H + h) * Dk;
+        if (s == r - 1) {
+            for (int d = lane; d < Dk; d += 32) {
+                qDst[d] = moeLoadFloat(convBuf, convTypeCode, qSrcBase + d) * qInv;
+            }
+        } else {
+            for (int d = lane; d < Dk; d += 32) {
+                qDst[d] = 0.0f;
+            }
+        }
+    }
+
+    // 2. Compute g0 once on lane 0
+    float g0 = 0.0f;
+    if (lane == 0) {
+        const float aVal = moeLoadFloat(alphaBuf, alphaTypeCode, (b * L + l) * H + h)
+                         + moeLoadFloat(dtBuf, dtTypeCode, h);
+        const float sp = (aVal > 20.0f) ? aVal : log1pf(expf(aVal));
+        g0 = sp * moeLoadFloat(aBuf, aTypeCode, h);
+        if (ssmDecayMin < 0.0f) {
+            g0 = fminf(0.0f, fmaxf(ssmDecayMin, g0));
+        }
+    }
+
+    // 3. Per-step K (L2-norm), V (copy), beta (sigmoid), g (step 0 only)
+    for (int s = 0; s < r; ++s) {
+        const LongType t = l * r + s;
+        const LongType kSrcBase = convBase + qDim + (static_cast<LongType>(s) * H + h) * Dk;
+        float kSumSq = 0.0f;
+        for (int d = lane; d < Dk; d += 32) {
+            const float kv = moeLoadFloat(convBuf, convTypeCode, kSrcBase + d);
+            kSumSq = fmaf(kv, kv, kSumSq);
+        }
+        kSumSq = moeWarpAllReduceSum(kSumSq);
+        const float kInv = rsqrtf(kSumSq + l2Eps);
+        float* kDst = kOut + ((b * LR + t) * H + h) * Dk;
+        for (int d = lane; d < Dk; d += 32) {
+            kDst[d] = moeLoadFloat(convBuf, convTypeCode, kSrcBase + d) * kInv;
+        }
+
+        const LongType vSrcBase = convBase + qDim + kDim + (static_cast<LongType>(s) * H + h) * Dv;
+        float* vDst = vOut + ((b * LR + t) * H + h) * Dv;
+        for (int d = lane; d < Dv; d += 32) {
+            vDst[d] = moeLoadFloat(convBuf, convTypeCode, vSrcBase + d);
+        }
+
+        if (lane == 0) {
+            const float bv = moeLoadFloat(betaBuf, betaTypeCode,
+                (b * L + l) * (static_cast<LongType>(r) * H) + static_cast<LongType>(s) * H + h);
+            bOut[(b * LR + t) * H + h] = 1.0f / (1.0f + expf(-bv));
+            gOut[(b * LR + t) * H + h] = (s == 0) ? g0 : 0.0f;
+        }
+    }
+}
+
+template <bool kEmitAmax>
+SD_KERNEL __launch_bounds__(128, 4) void gdpGatedRmsNormWarpKernel(
+    const void* __restrict__ gdrBuf, int gdrTypeCode,
+    const void* __restrict__ gateBuf, int gateTypeCode,
+    const void* __restrict__ normBuf, int normTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType B, LongType L, LongType H, LongType Dv, int r,
+    float eps, uint32_t* __restrict__ amaxOut) {
+    const LongType warpIdGlobal = (static_cast<LongType>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int warpId = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const LongType totalBLH = B * L * H;
+
+    float localMax = 0.0f;
+    if (warpIdGlobal < totalBLH) {
+        const LongType b = warpIdGlobal / (L * H);
+        const LongType rem = warpIdGlobal % (L * H);
+        const LongType l = rem / H;
+        const LongType h = rem % H;
+        const LongType LR = L * r;
+        const LongType HDv = H * Dv;
+        const LongType t = l * r + (r - 1);
+        const LongType gdrBase = ((b * LR + t) * H + h) * Dv;
+        const LongType flatBase = (b * L + l) * HDv + h * Dv;
+
+        if (Dv <= 128) {
+            // Single-pass register-cached path for standard Dv <= 128 (4 regs/lane, STACK:0!)
+            float uReg[4];
+            float sumSq = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const LongType d = lane + static_cast<LongType>(i) * 32;
+                if (d < Dv) {
+                    const float x = moeLoadFloat(gdrBuf, gdrTypeCode, gdrBase + d);
+                    const float g = moeLoadFloat(gateBuf, gateTypeCode, flatBase + d);
+                    const float uv = x * (g / (1.0f + expf(-g)));
+                    uReg[i] = uv;
+                    sumSq = fmaf(uv, uv, sumSq);
+                } else {
+                    uReg[i] = 0.0f;
+                }
+            }
+            sumSq = moeWarpAllReduceSum(sumSq);
+            const float invRms = rsqrtf(sumSq / static_cast<float>(Dv) + eps);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const LongType d = lane + static_cast<LongType>(i) * 32;
+                if (d < Dv) {
+                    const float w = moeLoadFloat(normBuf, normTypeCode, h * Dv + d);
+                    const float y = uReg[i] * invRms * w;
+                    moeStoreFloat(outBuf, outTypeCode, flatBase + d, y);
+                    if constexpr (kEmitAmax) localMax = fmaxf(localMax, fabsf(y));
+                }
+            }
+        } else {
+            // Two-pass fallback for Dv > 128
+            float sumSq = 0.0f;
+            for (LongType d = lane; d < Dv; d += 32) {
+                const float x = moeLoadFloat(gdrBuf, gdrTypeCode, gdrBase + d);
+                const float g = moeLoadFloat(gateBuf, gateTypeCode, flatBase + d);
+                const float uv = x * (g / (1.0f + expf(-g)));
+                sumSq = fmaf(uv, uv, sumSq);
+            }
+            sumSq = moeWarpAllReduceSum(sumSq);
+            const float invRms = rsqrtf(sumSq / static_cast<float>(Dv) + eps);
+            for (LongType d = lane; d < Dv; d += 32) {
+                const float x = moeLoadFloat(gdrBuf, gdrTypeCode, gdrBase + d);
+                const float g = moeLoadFloat(gateBuf, gateTypeCode, flatBase + d);
+                const float w = moeLoadFloat(normBuf, normTypeCode, h * Dv + d);
+                const float y = (x * (g / (1.0f + expf(-g)))) * invRms * w;
+                moeStoreFloat(outBuf, outTypeCode, flatBase + d, y);
+                if constexpr (kEmitAmax) localMax = fmaxf(localMax, fabsf(y));
+            }
+        }
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            localMax = fmaxf(localMax, __shfl_down_sync(0xffffffffu, localMax, offset));
+        }
+        __shared__ float sWarpMax[4];
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float bMax = fmaxf(fmaxf(sWarpMax[0], sWarpMax[1]), fmaxf(sWarpMax[2], sWarpMax[3]));
+            if (bMax > 0.0f) atomicMax(amaxOut, __float_as_uint(bMax));
+        }
+    }
+}
+
 }  // namespace
 
 void clampedSquaredRelu(LaunchContext* context, NDArray* input, NDArray* output, float clampScale) {
@@ -2117,7 +2312,6 @@ void clampedSquaredRelu(LaunchContext* context, NDArray* input, NDArray* output,
     if (amaxOut != nullptr) {
         clampedSquaredReluContigKernel<true><<<blocks, 256, 0, stream>>>(
             input->specialBuffer(), inTypeCode, output->specialBuffer(), outTypeCode, n, clampScale, amaxOut);
-        modelOptFinalizePrecomputedAmax(context, output);
     } else {
         clampedSquaredReluContigKernel<false><<<blocks, 256, 0, stream>>>(
             input->specialBuffer(), inTypeCode, output->specialBuffer(), outTypeCode, n, clampScale, nullptr);
@@ -2125,6 +2319,9 @@ void clampedSquaredRelu(LaunchContext* context, NDArray* input, NDArray* output,
 
     DebugHelper::checkGlobalErrorCode("clampedSquaredRelu failed");
     NDArray::registerSpecialUse({output}, {input});
+    if (amaxOut != nullptr) {
+        modelOptFinalizePrecomputedAmax(context, output);
+    }
 }
 
 void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* readW,
@@ -2156,7 +2353,6 @@ void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* re
             streams->specialBuffer(), sTypeCode, readW->specialBuffer(), rwTypeCode,
             normW->specialBuffer(), nwTypeCode, output->specialBuffer(), outTypeCode,
             numTokens, S, H, eps, useSmemCache, amaxOut);
-        modelOptFinalizePrecomputedAmax(context, output);
     } else {
         wideStreamReadRmsNormKernel<false><<<static_cast<unsigned int>(numTokens), 256, smemBytes, stream>>>(
             streams->specialBuffer(), sTypeCode, readW->specialBuffer(), rwTypeCode,
@@ -2166,6 +2362,9 @@ void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* re
 
     DebugHelper::checkGlobalErrorCode("wideStreamReadRmsNorm failed");
     NDArray::registerSpecialUse({output}, {streams, readW, normW});
+    if (amaxOut != nullptr) {
+        modelOptFinalizePrecomputedAmax(context, output);
+    }
 }
 
 void wideStreamMixWrite(LaunchContext* context, NDArray* streams, NDArray* mixW,
@@ -2244,6 +2443,81 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
     DebugHelper::checkGlobalErrorCode("dsaLightningIndexer failed");
     NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask},
                                 {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
+}
+
+void gdpPrepareInputs(LaunchContext* context, NDArray* convOut, NDArray* betaLin,
+                      NDArray* alphaLin, NDArray* dtBias, NDArray* ssmA,
+                      NDArray* qFlat, NDArray* kFlat, NDArray* vFlat,
+                      NDArray* betaFlat, NDArray* gFlat,
+                      int H, int Dk, int Dv, int r, float l2Eps, float ssmDecayMin) {
+    const LongType B = convOut->sizeAt(0);
+    const LongType L = convOut->sizeAt(1);
+    if (B <= 0 || L <= 0 || H <= 0) return;
+
+    NDArray::prepareSpecialUse({qFlat, kFlat, vFlat, betaFlat, gFlat},
+                               {convOut, betaLin, alphaLin, dtBias, ssmA});
+    cudaStream_t stream = *context->getCudaStream();
+
+    const LongType totalBLH = B * L * H;
+    const unsigned int blocks = static_cast<unsigned int>((totalBLH + 3) / 4);
+    gdpPrepareInputsWarpKernel<<<blocks, 128, 0, stream>>>(
+        convOut->specialBuffer(), moeFloatTypeCode(convOut->dataType()),
+        betaLin->specialBuffer(), moeFloatTypeCode(betaLin->dataType()),
+        alphaLin->specialBuffer(), moeFloatTypeCode(alphaLin->dataType()),
+        dtBias->specialBuffer(), moeFloatTypeCode(dtBias->dataType()),
+        ssmA->specialBuffer(), moeFloatTypeCode(ssmA->dataType()),
+        reinterpret_cast<float*>(qFlat->specialBuffer()),
+        reinterpret_cast<float*>(kFlat->specialBuffer()),
+        reinterpret_cast<float*>(vFlat->specialBuffer()),
+        reinterpret_cast<float*>(betaFlat->specialBuffer()),
+        reinterpret_cast<float*>(gFlat->specialBuffer()),
+        B, L, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+
+    DebugHelper::checkGlobalErrorCode("gdpPrepareInputs failed");
+    NDArray::registerSpecialUse({qFlat, kFlat, vFlat, betaFlat, gFlat},
+                                {convOut, betaLin, alphaLin, dtBias, ssmA});
+}
+
+void gdpGatedRmsNorm(LaunchContext* context, NDArray* gdrOut, NDArray* gateLin,
+                     NDArray* ssmNormW, NDArray* output, int r, float eps) {
+    const LongType B = gateLin->sizeAt(0);
+    const LongType L = gateLin->sizeAt(1);
+    const LongType H = gdrOut->sizeAt(2);
+    const LongType Dv = gdrOut->sizeAt(3);
+    if (B <= 0 || L <= 0 || H <= 0 || Dv <= 0) return;
+
+    NDArray::prepareSpecialUse({output}, {gdrOut, gateLin, ssmNormW});
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+    const LongType totalBLH = B * L * H;
+    const unsigned int blocks = static_cast<unsigned int>((totalBLH + 3) / 4);
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+
+    uint32_t* amaxOut = nullptr;
+    if ((outTypeCode == 1 || outTypeCode == 2) && modelOptArmPrecomputedAmax(context, output)) {
+        amaxOut = modelOptClaimPrecomputedAmaxWriter(output, static_cast<void*>(streamPtr));
+    }
+    if (amaxOut != nullptr) {
+        gdpGatedRmsNormWarpKernel<true><<<blocks, 128, 0, stream>>>(
+            gdrOut->specialBuffer(), moeFloatTypeCode(gdrOut->dataType()),
+            gateLin->specialBuffer(), moeFloatTypeCode(gateLin->dataType()),
+            ssmNormW->specialBuffer(), moeFloatTypeCode(ssmNormW->dataType()),
+            output->specialBuffer(), outTypeCode,
+            B, L, H, Dv, r, eps, amaxOut);
+    } else {
+        gdpGatedRmsNormWarpKernel<false><<<blocks, 128, 0, stream>>>(
+            gdrOut->specialBuffer(), moeFloatTypeCode(gdrOut->dataType()),
+            gateLin->specialBuffer(), moeFloatTypeCode(gateLin->dataType()),
+            ssmNormW->specialBuffer(), moeFloatTypeCode(ssmNormW->dataType()),
+            output->specialBuffer(), outTypeCode,
+            B, L, H, Dv, r, eps, nullptr);
+    }
+
+    DebugHelper::checkGlobalErrorCode("gdpGatedRmsNorm failed");
+    NDArray::registerSpecialUse({output}, {gdrOut, gateLin, ssmNormW});
+    if (amaxOut != nullptr) {
+        modelOptFinalizePrecomputedAmax(context, output);
+    }
 }
 
 }  // namespace helpers
