@@ -77,7 +77,6 @@ import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.memory.deallocation.DeallocatorService;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.*;
-import org.nd4j.linalg.api.ops.contract.KernelSpecGraphRewriter;
 import org.nd4j.linalg.api.ops.custom.Invoke;
 import org.nd4j.linalg.api.ops.executioner.DeviceAwareOpExecutioner;
 import org.nd4j.linalg.api.ops.executioner.KernelManager;
@@ -3981,18 +3980,6 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                             this, executionAt, null, null, variableName, placeholder);
                 }
             }
-        }
-
-        if (operation == Operation.INFERENCE && KernelSpecGraphRewriter.hasActiveRewrites()) {
-            Set<String> protectedOut = new LinkedHashSet<>(listenerRequiredActivations);
-            if (outputs != null) {
-                for (String o : outputs) {
-                    if (o != null) {
-                        protectedOut.add(o);
-                    }
-                }
-            }
-            KernelSpecGraphRewriter.apply(this, protectedOut);
         }
 
         ExecutionResult ret;
