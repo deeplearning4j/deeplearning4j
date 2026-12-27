@@ -295,17 +295,19 @@ SD_HOST static void gatherCudaLinear(cudaStream_t* stream, const void* vx, const
 }
 
 //////////////////////////////////////////////////////////////////////
-// Warp-per-row fast path for rank >= 2 dense C-contiguous gather where every
-// dim before `axis` has size 1 (e.g. axis==0 embedding/PLE tables, or [1, S, D]
-// axis==1 QSA K-cache gather). 8 warps/block, zero shared memory, zero
-// __syncthreads(), direct rowLen arithmetic (no TAD offset table reads).
+// Warp-per-row fast path for rank >= 2 dense C-contiguous gather along ANY axis
+// (input: [outerLen, dimSize, rowLen], output: [outerLen, numIndices, rowLen],
+// covering axis==0 embedding/PLE tables, [1, S, D] axis==1 QSA K-cache gather, AND
+// [B, L, H, D] axis==2 GDN/GQA gatherHeadRows). 8 warps/block, zero shared memory,
+// zero __syncthreads(), coalesced uint4 copies with direct arithmetic (no TAD tables).
 template <typename X, typename Y>
 SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseWarpKernel(
-    const LongType numOfSubArrs, const LongType numInputTads, const LongType rowLen,
+    const LongType outerLen, const LongType numIndices, const LongType numInputTads, const LongType rowLen,
     const void* vx, const void* vy, const LongType* yShapeInfo, void* vz, int32_t* status) {
   constexpr int kWarpsPerBlock = 8;
   const int warpId = static_cast<int>(threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x & 31);
+  const LongType totalRows = outerLen * numIndices;
   const LongType totalWarps = static_cast<LongType>(gridDim.x) * kWarpsPerBlock;
 
   const Y* y = reinterpret_cast<const Y*>(vy);
@@ -314,12 +316,17 @@ SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseWarpKernel(
   const LongType* yShapePtr = yDenseC ? nullptr : shape::shapeOf(yShapeInfo);
   const LongType* yStridePtr = yDenseC ? nullptr : shape::stride(yShapeInfo);
 
-  for (LongType subArrIndex = static_cast<LongType>(blockIdx.x) * kWarpsPerBlock + warpId;
-       subArrIndex < numOfSubArrs; subArrIndex += totalWarps) {
+  const LongType xOuterStride = numInputTads * rowLen;
+
+  for (LongType rowId = static_cast<LongType>(blockIdx.x) * kWarpsPerBlock + warpId;
+       rowId < totalRows; rowId += totalWarps) {
+    const LongType outerIdx = (outerLen == 1) ? 0 : (rowId / numIndices);
+    const LongType idxPos = (outerLen == 1) ? rowId : (rowId - outerIdx * numIndices);
+
     LongType gatherIndex = 0;
     int inRangeInt = 0;
     if (lane == 0) {
-      const LongType yOffset = yDenseC ? subArrIndex : gatherLinearOffset(subArrIndex, yRank, yShapePtr, yStridePtr);
+      const LongType yOffset = yDenseC ? idxPos : gatherLinearOffset(idxPos, yRank, yShapePtr, yStridePtr);
       const bool inRange = gatherIndexInRangeDevice<Y>(y[yOffset], numInputTads, gatherIndex);
       if (!inRange && status != nullptr) {
         recordKernelStatus(status, KERNEL_STATUS_GATHER_INDEX, gatherIndex, numInputTads);
@@ -329,9 +336,9 @@ SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseWarpKernel(
     inRangeInt = __shfl_sync(0xFFFFFFFFu, inRangeInt, 0);
     gatherIndex = __shfl_sync(0xFFFFFFFFu, gatherIndex, 0);
 
-    X* z = reinterpret_cast<X*>(vz) + subArrIndex * rowLen;
+    X* z = reinterpret_cast<X*>(vz) + rowId * rowLen;
     if (inRangeInt) {
-      const X* x = reinterpret_cast<const X*>(vx) + gatherIndex * rowLen;
+      const X* x = reinterpret_cast<const X*>(vx) + outerIdx * xOuterStride + gatherIndex * rowLen;
       if constexpr (sizeof(X) <= 16 && (16 % sizeof(X) == 0)) {
         constexpr LongType elemsPerVec = static_cast<LongType>(16 / sizeof(X));
         if (rowLen >= elemsPerVec &&
@@ -341,7 +348,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseWarpKernel(
           const uint4* x4 = reinterpret_cast<const uint4*>(x);
           uint4* z4 = reinterpret_cast<uint4*>(z);
           for (LongType vi = lane; vi < vecCount; vi += 32) {
-            z4[vi] = x4[vi];
+            z4[vi] = __ldg(x4 + vi);
           }
           for (LongType ei = vecCount * elemsPerVec + lane; ei < rowLen; ei += 32) {
             z[ei] = x[ei];
@@ -364,16 +371,66 @@ SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseWarpKernel(
   }
 }
 
+//////////////////////////////////////////////////////////////////////
+// Element-per-thread fast path for rank >= 2 dense C-contiguous gather with small
+// inner rowLen < 16 (e.g. [B, L, H] axis==2 GDN projection head gather where rowLen==1).
+// Eliminates 97% idle warp lanes and TAD overhead, STACK:0, zero shared memory.
 template <typename X, typename Y>
-SD_HOST static void gatherCudaDenseWarpLauncher(cudaStream_t* stream, const LongType numOfSubArrs,
-                                                const LongType numInputTads, const LongType rowLen,
-                                                const void* vx, const void* vy, const LongType* yShapeInfo,
-                                                void* vz, int32_t* status) {
-  if (numOfSubArrs <= 0 || rowLen <= 0) return;
+SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseElemKernel(
+    const LongType outerLen, const LongType numIndices, const LongType numInputTads, const LongType rowLen,
+    const void* vx, const void* vy, const LongType* yShapeInfo, void* vz, int32_t* status) {
+  const LongType totalElems = outerLen * numIndices * rowLen;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+  const X* x = reinterpret_cast<const X*>(vx);
+  const Y* y = reinterpret_cast<const Y*>(vy);
+  X* z = reinterpret_cast<X*>(vz);
+
+  const bool yDenseC = isDenseCShapeDevice(yShapeInfo);
+  const LongType yRank = yDenseC ? 0 : shape::rank(yShapeInfo);
+  const LongType* yShapePtr = yDenseC ? nullptr : shape::shapeOf(yShapeInfo);
+  const LongType* yStridePtr = yDenseC ? nullptr : shape::stride(yShapeInfo);
+
+  const LongType xOuterStride = numInputTads * rowLen;
+
+  for (LongType e = tid; e < totalElems; e += step) {
+    const LongType rowId = (rowLen == 1) ? e : (e / rowLen);
+    const LongType innerIdx = (rowLen == 1) ? 0 : (e - rowId * rowLen);
+    const LongType outerIdx = (outerLen == 1) ? 0 : (rowId / numIndices);
+    const LongType idxPos = (outerLen == 1) ? rowId : (rowId - outerIdx * numIndices);
+
+    const LongType yOffset = yDenseC ? idxPos : gatherLinearOffset(idxPos, yRank, yShapePtr, yStridePtr);
+    LongType gatherIndex = 0;
+    const bool inRange = gatherIndexInRangeDevice<Y>(y[yOffset], numInputTads, gatherIndex);
+    if (!inRange && status != nullptr) {
+      recordKernelStatus(status, KERNEL_STATUS_GATHER_INDEX, gatherIndex, numInputTads);
+    }
+    z[e] = inRange ? x[outerIdx * xOuterStride + gatherIndex * rowLen + innerIdx] : static_cast<X>(0);
+  }
+}
+
+template <typename X, typename Y>
+SD_HOST static void gatherCudaDenseWarpLauncher(cudaStream_t* stream, const LongType outerLen,
+                                                const LongType numIndices, const LongType numInputTads,
+                                                const LongType rowLen, const void* vx, const void* vy,
+                                                const LongType* yShapeInfo, void* vz, int32_t* status) {
+  const LongType totalRows = outerLen * numIndices;
+  if (totalRows <= 0 || rowLen <= 0) return;
+  if (rowLen < 16) {
+    const LongType totalElems = totalRows * rowLen;
+    const LongType blocks = std::min<LongType>((totalElems + 255) / 256, 65535);
+    gatherCudaDenseElemKernel<X, Y><<<static_cast<unsigned int>(blocks), 256u, 0, *stream>>>(
+        outerLen, numIndices, numInputTads, rowLen, vx, vy, yShapeInfo, vz, status);
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+      DebugHelper::checkGlobalErrorCode("gatherCudaDenseElemKernel failed");
+    }
+    return;
+  }
   constexpr LongType kWarpsPerBlock = 8;
-  const LongType blocks = std::min<LongType>((numOfSubArrs + kWarpsPerBlock - 1) / kWarpsPerBlock, 65535);
+  const LongType blocks = std::min<LongType>((totalRows + kWarpsPerBlock - 1) / kWarpsPerBlock, 65535);
   gatherCudaDenseWarpKernel<X, Y><<<static_cast<unsigned int>(blocks), 256u, 0, *stream>>>(
-      numOfSubArrs, numInputTads, rowLen, vx, vy, yShapeInfo, vz, status);
+      outerLen, numIndices, numInputTads, rowLen, vx, vy, yShapeInfo, vz, status);
   if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("gatherCudaDenseWarpKernel failed");
   }
@@ -534,28 +591,30 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
                            output->specialBuffer(), output->specialShapeInfo(), output->lengthOf(), status),
                           SD_COMMON_TYPES, SD_INDEXING_TYPES);
   } else {
-    // Fast path: warp-per-row dense gather when all dims before `axis` are 1, input & output
-    // are dense C-contiguous, and rowLen <= 512 with >= 32 sub-arrays (no LaunchDims env overrides).
-    bool outerBeforeAxisUnit = true;
+    // Fast path: direct dense C-contiguous gather along ANY axis (outerLen >= 1, rowLen >= 1).
+    // Routes [B, L, H] / [B, L, H, D] axis==2 GDN/GQA head gathers (outerLen = B*L > 1, previously
+    // starved to 32 non-contiguous TAD blocks taking 1,260ms on Qwen4!), [1, S, D] axis==1 QSA K-cache
+    // gathers, and axis==0 embedding/PLE tables to coalesced element-per-thread (rowLen < 16) or
+    // 8-warp/block uint4 vectorized (rowLen >= 16) kernels with zero TAD overhead and STACK:0.
+    LongType outerLen = 1;
     for (LongType d = 0; d < axis; ++d) {
-      if (input->sizeAt(d) != 1) {
-        outerBeforeAxisUnit = false;
-        break;
-      }
+      outerLen *= input->sizeAt(d);
     }
     LongType rowLen = 1;
     for (LongType d = axis + 1; d < inputRank; ++d) {
       rowLen *= input->sizeAt(d);
     }
-    const bool useDenseWarp = outerBeforeAxisUnit && rowLen > 0 && rowLen <= 512 && numIndices >= 32 &&
+    const LongType totalRows = outerLen * numIndices;
+    const bool useDenseWarp = outerLen > 0 && rowLen > 0 && numIndices > 0 &&
+                              (outerLen > 1 || (rowLen <= 4096 && totalRows >= 32)) &&
                               isDenseCShapeHost(input->shapeInfo()) && isDenseCShapeHost(output->shapeInfo()) &&
-                              output->lengthOf() == numIndices * rowLen &&
+                              output->lengthOf() == totalRows * rowLen &&
                               std::getenv("GRID_SIZE_GATHER") == nullptr &&
                               std::getenv("BLOCK_SIZE_GATHER") == nullptr &&
                               std::getenv("SHARED_MEM_SIZE_GATHER") == nullptr;
     if (useDenseWarp) {
       BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaDenseWarpLauncher,
-                            (stream, numIndices, dimSize, rowLen, input->specialBuffer(), yBuffer, yShapeInfo,
+                            (stream, outerLen, numIndices, dimSize, rowLen, input->specialBuffer(), yBuffer, yShapeInfo,
                              output->specialBuffer(), status),
                             SD_COMMON_TYPES, SD_INDEXING_TYPES);
     } else {
