@@ -45,7 +45,7 @@ namespace {
 // arr->buffer() / arr->specialBuffer() (both of which already add offset()).
 // Accepts arena-backed/sub-sliced views whose non-unit strides match packed
 // C-order, avoiding multi-megabyte dup('c') allocations during CUDA graph capture.
-static inline bool llmCompatIsDenseC(const NDArray* arr) {
+static inline bool llmCompatIsDenseC(NDArray* arr) {
     if (arr == nullptr) return false;
     const LongType* si = arr->shapeInfo();
     const int rank = shape::rank(si);
