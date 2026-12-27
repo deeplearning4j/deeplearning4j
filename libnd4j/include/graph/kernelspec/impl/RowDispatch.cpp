@@ -4082,6 +4082,11 @@ RegisteredLaneAdmitCache& registeredLaneRangeAdmitCache() {
   return *cache;
 }
 
+RegisteredLaneAdmitCache& admitDispatchTablesCache() {
+  static auto* cache = new RegisteredLaneAdmitCache();
+  return *cache;
+}
+
 template <typename InternId>
 bool appendRegisteredLaneMemberKey(const RowDispatch& d, InternId&& internId, std::string& keyOut) {
   const SlotDescriptor& sl = d.slot;
@@ -4220,7 +4225,7 @@ bool appendRegisteredLaneMemberKey(const RowDispatch& d, InternId&& internId, st
   return true;
 }
 
-bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDispatch& d, std::string& keyOut) {
+bool buildAdmitMemberKey(const void* tablesKey, const RowDispatch& d, std::string& keyOut) {
   keyOut.clear();
   auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
   auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
@@ -4229,19 +4234,23 @@ bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDis
     appendPod(n);
     if (n > 0) keyOut.append(str.data(), n);
   };
-  appendPod(entry.accessor);
+  appendPod(tablesKey);
   const DeviceProfile* active = activeAdmissionDevice();
   appendStr((active != nullptr ? *active : d.slot.device).profileKey());
-  LongType seenIds[16];
+  LongType seenIds[32];
   int numSeen = 0;
   auto internId = [&](LongType id) -> int {
     for (int i = 0; i < numSeen; ++i)
       if (seenIds[i] == id) return i;
-    if (numSeen >= 16) return -1;
+    if (numSeen >= 32) return -1;
     seenIds[numSeen] = id;
     return numSeen++;
   };
   return appendRegisteredLaneMemberKey(d, internId, keyOut);
+}
+
+bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDispatch& d, std::string& keyOut) {
+  return buildAdmitMemberKey(reinterpret_cast<const void*>(entry.accessor), d, keyOut);
 }
 
 bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const std::vector<RowDispatch>& members,
@@ -4272,12 +4281,23 @@ bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const s
   appendPod(nMembers);
   LongType seenIds[64];
   int numSeen = 0;
+  bool overflowActive = false;
+  thread_local std::unordered_map<LongType, int> seenOverflow;
   auto internId = [&](LongType id) -> int {
-    for (int i = 0; i < numSeen; ++i)
-      if (seenIds[i] == id) return i;
-    if (numSeen >= 64) return -1;
-    seenIds[numSeen] = id;
-    return numSeen++;
+    if (!overflowActive) {
+      for (int i = 0; i < numSeen; ++i)
+        if (seenIds[i] == id) return i;
+      if (numSeen < 64) {
+        seenIds[numSeen] = id;
+        return numSeen++;
+      }
+      seenOverflow.clear();
+      for (int i = 0; i < numSeen; ++i) seenOverflow.emplace(seenIds[i], i);
+      overflowActive = true;
+    }
+    auto [it, inserted] = seenOverflow.emplace(id, numSeen);
+    if (inserted) return numSeen++;
+    return it->second;
   };
   for (const RowDispatch& m : members) {
     if (active == nullptr) appendStr(m.slot.device.profileKey());
@@ -4433,6 +4453,40 @@ RouteVerdict admitRangeOnRegisteredLane(const std::string& engine, const std::ve
   RegisteredLaneTables entry;
   if (!findLaneTables(engine, entry)) return "lane " + engine + " registered no KernelLane tables";
   return admitRangeCached(entry, members, segmentOutputs);
+}
+
+bool lookupAdmitDispatchCache(const void* tablesKey, const RowDispatch& dispatch, RouteVerdict* out,
+                              std::string& keyBuf, uint64_t& stampOut, bool* cacheableOut) {
+  if (cacheableOut != nullptr) *cacheableOut = false;
+  if (tablesKey == nullptr || out == nullptr || probeDepth() != 0 || kernelSpecCensusAbsorbsDefect() ||
+      boundEmissionOracleTape() != nullptr || !dispatch.slot.compilation.artifactOutputDirectory.empty()) {
+    return false;
+  }
+  if (!buildAdmitMemberKey(tablesKey, dispatch, keyBuf)) {
+    return false;
+  }
+  stampOut = emissionOracleStamp();
+  if (cacheableOut != nullptr) *cacheableOut = true;
+  auto& cache = admitDispatchTablesCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  if (cache.oracleStamp != stampOut) {
+    cache.entries.clear();
+    cache.oracleStamp = stampOut;
+    return false;
+  }
+  auto it = cache.entries.find(keyBuf);
+  if (it == cache.entries.end()) return false;
+  *out = it->second;
+  return true;
+}
+
+void storeAdmitDispatchCache(const std::string& keyBuf, uint64_t stamp, const RouteVerdict& verdict) {
+  if (verdict.cause() == RouteCause::EMISSION_DEFECT || keyBuf.empty()) return;
+  auto& cache = admitDispatchTablesCache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  if (cache.oracleStamp != stamp) return;
+  if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries) cache.entries.clear();
+  cache.entries.emplace(keyBuf, verdict);
 }
 
 namespace {

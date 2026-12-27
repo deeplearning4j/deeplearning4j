@@ -14611,74 +14611,75 @@ void describeRuntimeState(RowDispatch& d) {
 // describer already recorded is kept.
 void markUndescribed(RowDispatch& d) {
   const RowProgramKind kind = d.kind;
-  const std::string why = kind == RowProgramKind::NATIVE
-                              ? std::string("the slot runs native: ") + d.nativeReason
-                              : std::string("the slot's program is ") + rowProgramKindName(kind);
-  const auto markIf = [&](std::string& reason, bool owned, const char* member) {
+  // Keep inactive contract reasons non-empty (so every contract's supported()
+  // / reason.empty() invariant holds identically) using an SSO-fitting literal
+  // (<= 15 bytes on both libstdc++ and libc++) so markUndescribed + ~RowDispatch
+  // perform zero heap allocations/deallocations for the ~42 inactive variants.
+  static constexpr const char kInactiveContractReason[] = "not active";
+  const auto markIf = [&](std::string& reason, bool owned) {
     if (owned || !reason.empty()) return;
-    reason = std::string(member) + " does not describe this slot: " + why;
+    reason.assign(kInactiveContractReason, sizeof(kInactiveContractReason) - 1);
   };
-  const auto mark = [&](std::string& reason, RowProgramKind owner, const char* member) {
-    markIf(reason, kind == owner, member);
+  const auto mark = [&](std::string& reason, RowProgramKind owner) {
+    markIf(reason, kind == owner);
   };
-  mark(d.map.rejection, RowProgramKind::MAP, "map");
-  mark(d.reduce.reason, RowProgramKind::REDUCE, "reduce");
-  mark(d.reduceProgram.error, RowProgramKind::REDUCE, "reduceProgram");
+  mark(d.map.rejection, RowProgramKind::MAP);
+  mark(d.reduce.reason, RowProgramKind::REDUCE);
+  mark(d.reduceProgram.error, RowProgramKind::REDUCE);
   if (kind != RowProgramKind::REDUCE) d.reduceOutputs.clear();
-  mark(d.norm.reason, RowProgramKind::NORM, "norm");
-  mark(d.normProgram.error, RowProgramKind::NORM, "normProgram");
-  mark(d.loss.reason, RowProgramKind::LOSS_REDUCTION, "loss");
-  mark(d.lossProgram.error, RowProgramKind::LOSS_REDUCTION, "lossProgram");
-  mark(d.matmul.reason, RowProgramKind::MATMUL, "matmul");
-  mark(d.matmulProgram.error, RowProgramKind::MATMUL, "matmulProgram");
-  mark(d.matmulStrides.reason, RowProgramKind::MATMUL, "matmulStrides");
-  mark(d.matmulMatrix.reason, RowProgramKind::MATMUL, "matmulMatrix");
-  mark(d.matmulContraction.reason, RowProgramKind::MATMUL, "matmulContraction");
-  mark(d.matmulAddressing.reason, RowProgramKind::MATMUL, "matmulAddressing");
+  mark(d.norm.reason, RowProgramKind::NORM);
+  mark(d.normProgram.error, RowProgramKind::NORM);
+  mark(d.loss.reason, RowProgramKind::LOSS_REDUCTION);
+  mark(d.lossProgram.error, RowProgramKind::LOSS_REDUCTION);
+  mark(d.matmul.reason, RowProgramKind::MATMUL);
+  mark(d.matmulProgram.error, RowProgramKind::MATMUL);
+  mark(d.matmulStrides.reason, RowProgramKind::MATMUL);
+  mark(d.matmulMatrix.reason, RowProgramKind::MATMUL);
+  mark(d.matmulContraction.reason, RowProgramKind::MATMUL);
+  mark(d.matmulAddressing.reason, RowProgramKind::MATMUL);
   if (!stagesAsMatmul(kind)) d.matmulParts.clear();
-  mark(d.order.reason, RowProgramKind::ORDER, "order");
-  mark(d.attention.reason, RowProgramKind::ATTENTION, "attention");
-  mark(d.recurrentScan.reason, RowProgramKind::RECURRENT_SCAN, "recurrentScan");
-  mark(d.scan.reason, RowProgramKind::SCAN, "scan");
-  mark(d.arithmeticSequence.reason, RowProgramKind::ARITHMETIC_SEQUENCE, "arithmeticSequence");
-  mark(d.rotation.reason, RowProgramKind::ROTATION, "rotation");
-  mark(d.positionBias.reason, RowProgramKind::POSITION_BIAS, "positionBias");
-  mark(d.layout.reason, RowProgramKind::LAYOUT, "layout");
-  mark(d.oneHot.reason, RowProgramKind::ONE_HOT, "oneHot");
-  mark(d.eye.reason, RowProgramKind::EYE, "eye");
-  mark(d.sequenceMask.reason, RowProgramKind::SEQUENCE_MASK, "sequenceMask");
-  mark(d.linspace.reason, RowProgramKind::LINSPACE, "linspace");
-  mark(d.shapeMetadata.reason, RowProgramKind::SHAPE_METADATA, "shapeMetadata");
-  mark(d.broadcastShape.reason, RowProgramKind::BROADCAST_SHAPE, "broadcastShape");
-  mark(d.reductionShape.reason, RowProgramKind::REDUCTION_SHAPE, "reductionShape");
-  mark(d.dtypeLimit.reason, RowProgramKind::DTYPE_LIMIT, "dtypeLimit");
-  mark(d.fill.reason, RowProgramKind::FILL, "fill");
-  mark(d.scalarFill.reason, RowProgramKind::SCALAR_FILL, "scalarFill");
-  mark(d.tokenFilter.reason, RowProgramKind::TOKEN_FILTER, "tokenFilter");
-  mark(d.tokenSampler.reason, RowProgramKind::TOKEN_SAMPLER, "tokenSampler");
-  mark(d.attentionBp.reason, RowProgramKind::ATTENTION_BP, "attentionBp");
-  mark(d.convolution.reason, RowProgramKind::CONVOLUTION, "convolution");
-  mark(d.window.rejection, RowProgramKind::WINDOW, "window");
-  mark(d.einsum.reason, RowProgramKind::EINSUM, "einsum");
-  mark(d.triangularSolve.reason, RowProgramKind::TRIANGULAR_SOLVE, "triangularSolve");
-  mark(d.denseRecurrence.reason, RowProgramKind::DENSE_RECURRENCE, "denseRecurrence");
-  mark(d.linalg.reason, RowProgramKind::LINALG, "linalg");
-  mark(d.ctc.reason, RowProgramKind::CTC, "ctc");
-  mark(d.spatialTransformer.reason, RowProgramKind::SPATIAL_TRANSFORM, "spatialTransformer");
-  mark(d.compaction.reason, RowProgramKind::COMPACTION, "compaction");
-  mark(d.scatterUpdate.reason, RowProgramKind::SCATTER_UPDATE, "scatterUpdate");
-  mark(d.kvCacheUpdate.reason, RowProgramKind::KV_CACHE_UPDATE, "kvCacheUpdate");
-  mark(d.kvScatter.reason, RowProgramKind::KV_SCATTER, "kvScatter");
+  mark(d.order.reason, RowProgramKind::ORDER);
+  mark(d.attention.reason, RowProgramKind::ATTENTION);
+  mark(d.recurrentScan.reason, RowProgramKind::RECURRENT_SCAN);
+  mark(d.scan.reason, RowProgramKind::SCAN);
+  mark(d.arithmeticSequence.reason, RowProgramKind::ARITHMETIC_SEQUENCE);
+  mark(d.rotation.reason, RowProgramKind::ROTATION);
+  mark(d.positionBias.reason, RowProgramKind::POSITION_BIAS);
+  mark(d.layout.reason, RowProgramKind::LAYOUT);
+  mark(d.oneHot.reason, RowProgramKind::ONE_HOT);
+  mark(d.eye.reason, RowProgramKind::EYE);
+  mark(d.sequenceMask.reason, RowProgramKind::SEQUENCE_MASK);
+  mark(d.linspace.reason, RowProgramKind::LINSPACE);
+  mark(d.shapeMetadata.reason, RowProgramKind::SHAPE_METADATA);
+  mark(d.broadcastShape.reason, RowProgramKind::BROADCAST_SHAPE);
+  mark(d.reductionShape.reason, RowProgramKind::REDUCTION_SHAPE);
+  mark(d.dtypeLimit.reason, RowProgramKind::DTYPE_LIMIT);
+  mark(d.fill.reason, RowProgramKind::FILL);
+  mark(d.scalarFill.reason, RowProgramKind::SCALAR_FILL);
+  mark(d.tokenFilter.reason, RowProgramKind::TOKEN_FILTER);
+  mark(d.tokenSampler.reason, RowProgramKind::TOKEN_SAMPLER);
+  mark(d.attentionBp.reason, RowProgramKind::ATTENTION_BP);
+  mark(d.convolution.reason, RowProgramKind::CONVOLUTION);
+  mark(d.window.rejection, RowProgramKind::WINDOW);
+  mark(d.einsum.reason, RowProgramKind::EINSUM);
+  mark(d.triangularSolve.reason, RowProgramKind::TRIANGULAR_SOLVE);
+  mark(d.denseRecurrence.reason, RowProgramKind::DENSE_RECURRENCE);
+  mark(d.linalg.reason, RowProgramKind::LINALG);
+  mark(d.ctc.reason, RowProgramKind::CTC);
+  mark(d.spatialTransformer.reason, RowProgramKind::SPATIAL_TRANSFORM);
+  mark(d.compaction.reason, RowProgramKind::COMPACTION);
+  mark(d.scatterUpdate.reason, RowProgramKind::SCATTER_UPDATE);
+  mark(d.kvCacheUpdate.reason, RowProgramKind::KV_CACHE_UPDATE);
+  mark(d.kvScatter.reason, RowProgramKind::KV_SCATTER);
   if (kind != RowProgramKind::OPTIMIZER_UPDATER) d.optimizerUpdater.operands = 0;
   // RANDOM_GENERATION owns exactly one of its three programs: the dropout
   // family's, the stochastic bias-sum's, or the CONSTANT_GENERATION draw's.
   const bool dropoutOwner = kind == RowProgramKind::RANDOM_GENERATION && d.row != nullptr && isDropoutFamilyRow(d.row);
   const bool biasSumOwner =
       kind == RowProgramKind::RANDOM_GENERATION && d.row != nullptr && !dropoutOwner && d.row->stochasticBiasSum;
-  markIf(d.dropout.reason, dropoutOwner, "dropout");
-  markIf(d.stochasticBiasSum.reason, biasSumOwner, "stochasticBiasSum");
-  markIf(d.randomGeneration.reason, kind == RowProgramKind::RANDOM_GENERATION && !dropoutOwner && !biasSumOwner,
-         "randomGeneration");
+  markIf(d.dropout.reason, dropoutOwner);
+  markIf(d.stochasticBiasSum.reason, biasSumOwner);
+  markIf(d.randomGeneration.reason, kind == RowProgramKind::RANDOM_GENERATION && !dropoutOwner && !biasSumOwner);
 }
 
 }  // namespace

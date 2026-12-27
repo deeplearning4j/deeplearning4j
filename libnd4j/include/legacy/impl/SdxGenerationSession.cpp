@@ -165,6 +165,54 @@ bool finite(double value) {
 }
 
 void assignScalar(NDArray* array, double value) {
+  if (array == nullptr || array->isEmpty()) return;
+  auto* db = array->getDataBuffer();
+  const size_t n = static_cast<size_t>(array->lengthOf());
+  if (!array->isView() && !array->isS() && db != nullptr && n == db->getNumElements()) {
+    if (value == 0.0) {
+      if (db->special() != nullptr) {
+        // Direct device fill (vkCmdFillBuffer / cudaMemsetAsync) — avoids
+        // allocating a temporary scalar NDArray and launching an eager assign op.
+        array->nullify();
+        return;
+      }
+      if (db->primary() != nullptr) {
+        std::memset(db->primary(), 0, n * array->sizeOfT());
+        array->tickWriteHost();
+        return;
+      }
+    } else if (array->ews() == 1 && array->offset() == 0) {
+      // Host-direct fill for contiguous non-zero buffers (e.g., causal masks),
+      // avoiding temporary scalar NDArray allocation, eager shader launch, and
+      // any subsequent D2H sync when callers unmask prefix positions on host.
+      const DataType dt = array->dataType();
+      if (dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 ||
+          dt == DataType::DOUBLE) {
+        if (db->primary() == nullptr) db->allocatePrimary();
+        void* hostPtr = db->primary();
+        if (hostPtr != nullptr) {
+          switch (dt) {
+            case DataType::FLOAT32:
+              std::fill_n(static_cast<float*>(hostPtr), n, static_cast<float>(value));
+              break;
+            case DataType::HALF:
+              std::fill_n(static_cast<float16*>(hostPtr), n, static_cast<float16>(value));
+              break;
+            case DataType::BFLOAT16:
+              std::fill_n(static_cast<bfloat16*>(hostPtr), n, static_cast<bfloat16>(value));
+              break;
+            case DataType::DOUBLE:
+              std::fill_n(static_cast<double*>(hostPtr), n, value);
+              break;
+            default:
+              break;
+          }
+          array->tickWriteHost();
+          return;
+        }
+      }
+    }
+  }
   array->assign(value);
 }
 
@@ -939,7 +987,6 @@ bool copyPrefillKv(
       {1, static_cast<LongType>(cacheCapacity), source->sizeAt(2),
        source->sizeAt(3)},
       expectedType);
-  assignScalar(destination.get(), 0.0);
 
   const size_t elementSize =
       sd::DataTypeUtils::sizeOfElement(expectedType);
@@ -950,7 +997,17 @@ bool copyPrefillKv(
     return false;
   }
   const size_t bytes = static_cast<size_t>(elements) * elementSize;
-  std::memcpy(destination->buffer(), copySource->buffer(), bytes);
+  const size_t totalBytes = static_cast<size_t>(destination->lengthOf()) * elementSize;
+  auto* dstDb = destination->getDataBuffer();
+  if (dstDb != nullptr && dstDb->primary() == nullptr) {
+    dstDb->allocatePrimary();
+  }
+  auto* dstHost = static_cast<char*>(
+      dstDb != nullptr && dstDb->primary() != nullptr ? dstDb->primary() : destination->buffer());
+  std::memcpy(dstHost, copySource->buffer(), bytes);
+  if (totalBytes > bytes) {
+    std::memset(dstHost + bytes, 0, totalBytes - bytes);
+  }
   destination->tickWriteHost();
   *out = std::move(destination);
   return true;
@@ -2120,7 +2177,6 @@ bool addDecodeInputs(
           static_cast<LongType>((*shapeTemplate)[2]),
           static_cast<LongType>((*shapeTemplate)[3])};
       auto array = createArray(shape, metadata.kvDataType);
-      assignScalar(array.get(), 0.0);
       if (!addNamed(&session->decodeOwned, names[index], std::move(array), error)) {
         return false;
       }
@@ -2146,7 +2202,6 @@ bool addDecodeInputs(
   }
   for (const auto& state : metadata.recurrentStates) {
     auto array = createRecurrentArray(state);
-    assignScalar(array.get(), 0.0);
     if (!addNamed(
             &session->decodeOwned, state.input, std::move(array), error)) {
       return false;
@@ -2604,8 +2659,6 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
       createArray({1, 1, 1}, DataType::FLOAT32);
   session->dummyEmbeddingTable =
       createArray({1, 1}, DataType::FLOAT32);
-  assignScalar(session->dummyEmbedding.get(), 0.0);
-  assignScalar(session->dummyEmbeddingTable.get(), 0.0);
 
   const int32_t loadExecutionCount =
       session->lastExecutionReport.execution_count;
@@ -2757,8 +2810,6 @@ sdx_status_t runNativeDecode(
       createArray({static_cast<LongType>(steps)}, DataType::INT64);
   auto tokenCount = createArray({1}, DataType::INT64);
   auto timing = createArray({10}, DataType::FLOAT32);
-  assignScalar(tokenCount.get(), 0.0);
-  assignScalar(timing.get(), 0.0);
 
   AutoregressiveDecodeConfig config{};
   config.planHandle =

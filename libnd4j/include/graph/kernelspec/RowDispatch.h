@@ -3023,6 +3023,13 @@ bool resolveMappedCallOnRegisteredLane(const std::string& engine, const RowDispa
 RouteVerdict admitRangeOnRegisteredLane(const std::string& engine, const std::vector<RowDispatch>& members,
                                         const std::vector<LongType>& segmentOutputs);
 
+// Shared structural admission cache keyed by `(tablesKey, device, dispatch)` and
+// versioned by `emissionOracleStamp()`, bridging per-slot admission (`erasedAdmit`)
+// and per-member range admission (`admitDispatchRange`) inside the lowering ABI closure.
+bool lookupAdmitDispatchCache(const void* tablesKey, const RowDispatch& dispatch, RouteVerdict* out,
+                              std::string& keyBuf, uint64_t& stampOut, bool* cacheableOut);
+void storeAdmitDispatchCache(const std::string& keyBuf, uint64_t stamp, const RouteVerdict& verdict);
+
 // ADR-0141 (EmissionProbe.h): defined HERE, not in EmissionProbe.h,
 // to break a real circular dependency -- EmissionProbe.h's probeRowEmission
 // needs RowDispatch's full definition (a non-dependent parameter type, so

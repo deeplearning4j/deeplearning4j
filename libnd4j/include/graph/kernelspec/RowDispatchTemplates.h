@@ -151,6 +151,9 @@ ContractOrder matmulStreamedContractOrder(const KernelLane<Lane>& tables, const 
 template <typename Lane>
 RouteVerdict admitDispatch(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& dispatch);
 
+template <typename Lane>
+RouteVerdict admitDispatchCached(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& dispatch);
+
 // Empty when the lane's tensor table holds every input storage of the
 // dispatch (holdsInput) and every output storage (holdsOutput, or
 // holdsRoundedOutput: a contraction's output held wide on a whole-space
@@ -779,7 +782,7 @@ RouteVerdict erasedAdmit(const RegisteredLaneTables& entry, const RowDispatch& d
   if (tables == nullptr) return rejection;
   const AdmissionLaneTraitsScope traitsScope(tables->traits);
   Lane lane{};
-  return admitDispatch(lane, *tables, dispatch);
+  return admitDispatchCached(lane, *tables, dispatch);
 }
 
 template <typename Lane>
@@ -5436,6 +5439,23 @@ RouteVerdict admitDispatch(Lane& lane, const KernelLane<Lane>& tables, const Row
   }
 }
 
+template <typename Lane>
+RouteVerdict admitDispatchCached(Lane& lane, const KernelLane<Lane>& tables, const RowDispatch& dispatch) {
+  thread_local std::string keyBuf;
+  RouteVerdict cached;
+  uint64_t stamp = 0;
+  bool cacheable = false;
+  if (lookupAdmitDispatchCache(static_cast<const void*>(&tables), dispatch, &cached, keyBuf, stamp, &cacheable)) {
+    if (probeDepth() == 0) ++emissionAdmissionCount();
+    return cached;
+  }
+  RouteVerdict verdict = admitDispatch(lane, tables, dispatch);
+  if (cacheable) {
+    storeAdmitDispatchCache(keyBuf, stamp, verdict);
+  }
+  return verdict;
+}
+
 // The extent of the output one stage of `kernel` writes: kernel.outputs[part]
 // for a stage that names an output (a position program's or a reduction's
 // output, a normalization's rows or parameter gradient), else the first
@@ -5631,7 +5651,7 @@ RouteVerdict admitDispatchRange(Lane& lane, const KernelLane<Lane>& tables, cons
     // a native supply on a lane with a registered native-region mechanism is one region of the segment (ADR-0141
     // §7.3), exactly as admitMemberOnLane admits it for the planner's per-slot ask.
     for (size_t m = 0; m < members.size(); ++m) {
-      const RouteVerdict admission = admitDispatch(lane, tables, members[m]);
+      const RouteVerdict admission = admitDispatchCached(lane, tables, members[m]);
       const RouteVerdict why = nativeRegionAdmission(members[m], admission,
                                                      row_dispatch::nativeSupplyOf(tables, members[m], admission),
                                                      tables.traits.nativeRegions != nullptr, tables.tensors.laneName(),
