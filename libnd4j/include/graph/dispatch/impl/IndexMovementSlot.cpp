@@ -1014,101 +1014,104 @@ IndexCheckGuard describeIndexCheckGuard(const graph::NativeSlot& slot) {
   return guard;
 }
 
-HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, int slotIdx, int totalSlots,
-                                              NDArray** outputSlots, int totalOutputSlots, NDArray** externalInputs,
-                                              int numExternalInputs) {
-  if (slots == nullptr || slotIdx < 0 || slotIdx >= totalSlots)
-    return HostGuardVerdict::violation("runtime guard check: slot " + std::to_string(slotIdx) + " is outside the plan");
-  const graph::NativeSlot& slot = slots[slotIdx];
-  // Cache the static row+wiring decode (indexGuard, positionGuard, isBandMask)
-  // per slot pointer, validated on every structural field that those decoders read.
-  // Eliminates 3x KernelSpec registry lookups + string uppercasing per guarded slot
-  // on every steady-state replay step.
-  struct CachedSlotGuardMeta {
-    LongType opHash = 0;
-    const void* opPtr = nullptr;
-    int numInputs = 0;
-    int numOutputs = 0;
-    const int* inputSourceIndices = nullptr;
-    const void* inputSourceTypes = nullptr;
-    const int* outputSlotIndices = nullptr;
-    const LongType* iArgs = nullptr;
-    int numIArgs = 0;
-    const bool* bArgs = nullptr;
-    int numBArgs = 0;
-    std::string opName;
-    IndexCheckGuard indexGuard;
-    bool extentDefinedByIds = false;
-    CachePositionGuard positionGuard;
-    bool isBandMask = false;
-    bool isPolygamma = false;
-    bool isInvertPermutation = false;
-    bool isConfusionMatrix = false;
-    bool isCompatSparseToDense = false;
-    bool isModelOptFp8 = false;
-    bool isModelOptNvfp4 = false;
-    bool isReproducibleMatmul = false;
-    // gru / gru_bp with sequence lengths: the operand that holds them, else -1
-    int gruLengthsOperand = -1;
-    bool gruLengthsBackprop = false;
-    bool isReverseSequence = false;
-    bool hasOnlyIndexGuard = false;
-    // Cached verified verdict for immutable/content-versioned index guards
-    // (e.g. 122x gather(shape_of(...), const_idx) in transformer decode graphs).
-    bool verifiedIndexHolds = false;
-    const NDArray* verifiedShapeRef = nullptr;
-    const LongType* verifiedRefShape = nullptr;
-    const NDArray* verifiedIndices = nullptr;
-    const DataBuffer* verifiedIndicesDb = nullptr;
-    uint64_t verifiedIndicesGen = 0;
-    LongType verifiedIndicesTick = 0;
-    const NDArray* verifiedAxis = nullptr;
-    const DataBuffer* verifiedAxisDb = nullptr;
-    uint64_t verifiedAxisGen = 0;
-    LongType verifiedAxisTick = 0;
-  };
-  struct CachedPlanGuardTable {
-    const graph::NativeSlot* slots = nullptr;
-    int totalSlots = 0;
-    std::vector<uint8_t> populated;
-    std::vector<CachedSlotGuardMeta> entries;
-  };
-  static thread_local std::vector<CachedPlanGuardTable> tl_guardTables;
-  static thread_local const graph::NativeSlot* tl_lastGuardSlots = nullptr;
-  static thread_local int tl_lastGuardTotalSlots = 0;
-  static thread_local size_t tl_lastGuardTableIdx = 0;
-  CachedPlanGuardTable* table = nullptr;
-  if (tl_lastGuardSlots == slots && tl_lastGuardTotalSlots == totalSlots &&
-      tl_lastGuardTableIdx < tl_guardTables.size() &&
-      tl_guardTables[tl_lastGuardTableIdx].slots == slots &&
-      tl_guardTables[tl_lastGuardTableIdx].totalSlots == totalSlots) {
-    table = &tl_guardTables[tl_lastGuardTableIdx];
-  } else {
-    for (size_t ti = 0; ti < tl_guardTables.size(); ++ti) {
-      if (tl_guardTables[ti].slots == slots && tl_guardTables[ti].totalSlots == totalSlots) {
-        table = &tl_guardTables[ti];
-        tl_lastGuardSlots = slots;
-        tl_lastGuardTotalSlots = totalSlots;
-        tl_lastGuardTableIdx = ti;
-        break;
-      }
+namespace {
+
+struct CachedSlotGuardMeta {
+  LongType opHash = 0;
+  const void* opPtr = nullptr;
+  int numInputs = 0;
+  int numOutputs = 0;
+  const int* inputSourceIndices = nullptr;
+  const void* inputSourceTypes = nullptr;
+  const int* outputSlotIndices = nullptr;
+  const LongType* iArgs = nullptr;
+  int numIArgs = 0;
+  const bool* bArgs = nullptr;
+  int numBArgs = 0;
+  std::string opName;
+  IndexCheckGuard indexGuard;
+  bool extentDefinedByIds = false;
+  CachePositionGuard positionGuard;
+  bool isBandMask = false;
+  bool isPolygamma = false;
+  bool isInvertPermutation = false;
+  bool isConfusionMatrix = false;
+  bool isCompatSparseToDense = false;
+  bool isModelOptFp8 = false;
+  bool isModelOptNvfp4 = false;
+  bool isReproducibleMatmul = false;
+  // gru / gru_bp with sequence lengths: the operand that holds them, else -1
+  int gruLengthsOperand = -1;
+  bool gruLengthsBackprop = false;
+  bool isReverseSequence = false;
+  bool hasOnlyIndexGuard = false;
+  // Cached verified verdict for immutable/content-versioned index guards
+  // (e.g. 122x gather(shape_of(...), const_idx) in transformer decode graphs).
+  bool verifiedIndexHolds = false;
+  bool verifiedIndicesEmpty = false;
+  const NDArray* verifiedShapeRef = nullptr;
+  const ConstantShapeBuffer* verifiedRefShapeBuf = nullptr;
+  const LongType* verifiedRefShape = nullptr;
+  const NDArray* verifiedIndices = nullptr;
+  const DataBuffer* verifiedIndicesDb = nullptr;
+  uint64_t verifiedIndicesGen = 0;
+  LongType verifiedIndicesTick = 0;
+  const NDArray* verifiedAxis = nullptr;
+  const DataBuffer* verifiedAxisDb = nullptr;
+  uint64_t verifiedAxisGen = 0;
+  LongType verifiedAxisTick = 0;
+};
+
+struct CachedPlanGuardTable {
+  const graph::NativeSlot* slots = nullptr;
+  int totalSlots = 0;
+  std::vector<uint8_t> populated;
+  std::vector<CachedSlotGuardMeta> entries;
+};
+
+struct GuardTlsState {
+  std::vector<CachedPlanGuardTable> guardTables;
+  const graph::NativeSlot* lastSlots = nullptr;
+  int lastTotalSlots = 0;
+  size_t lastTableIdx = 0;
+};
+
+inline CachedPlanGuardTable* getGuardTableForPlan(const graph::NativeSlot* slots, int totalSlots) {
+  static thread_local GuardTlsState tl_state;
+  if (tl_state.lastSlots == slots && tl_state.lastTotalSlots == totalSlots &&
+      tl_state.lastTableIdx < tl_state.guardTables.size() &&
+      tl_state.guardTables[tl_state.lastTableIdx].slots == slots &&
+      tl_state.guardTables[tl_state.lastTableIdx].totalSlots == totalSlots) {
+    return &tl_state.guardTables[tl_state.lastTableIdx];
+  }
+  for (size_t ti = 0; ti < tl_state.guardTables.size(); ++ti) {
+    if (tl_state.guardTables[ti].slots == slots && tl_state.guardTables[ti].totalSlots == totalSlots) {
+      tl_state.lastSlots = slots;
+      tl_state.lastTotalSlots = totalSlots;
+      tl_state.lastTableIdx = ti;
+      return &tl_state.guardTables[ti];
     }
   }
-  if (table == nullptr) {
-    if (tl_guardTables.size() >= 16) tl_guardTables.clear();
-    CachedPlanGuardTable fresh;
-    fresh.slots = slots;
-    fresh.totalSlots = totalSlots;
-    fresh.populated.assign(static_cast<size_t>(totalSlots), 0);
-    fresh.entries.resize(static_cast<size_t>(totalSlots));
-    tl_guardTables.push_back(std::move(fresh));
-    tl_lastGuardTableIdx = tl_guardTables.size() - 1;
-    tl_lastGuardSlots = slots;
-    tl_lastGuardTotalSlots = totalSlots;
-    table = &tl_guardTables.back();
-  }
-  CachedSlotGuardMeta& meta = table->entries[static_cast<size_t>(slotIdx)];
-  const bool hit = table->populated[static_cast<size_t>(slotIdx)] != 0 &&
+  if (tl_state.guardTables.size() >= 16) tl_state.guardTables.clear();
+  CachedPlanGuardTable fresh;
+  fresh.slots = slots;
+  fresh.totalSlots = totalSlots;
+  fresh.populated.assign(static_cast<size_t>(totalSlots), 0);
+  fresh.entries.resize(static_cast<size_t>(totalSlots));
+  tl_state.guardTables.push_back(std::move(fresh));
+  tl_state.lastTableIdx = tl_state.guardTables.size() - 1;
+  tl_state.lastSlots = slots;
+  tl_state.lastTotalSlots = totalSlots;
+  return &tl_state.guardTables.back();
+}
+
+HostGuardVerdict checkSlotRuntimeGuardsWithTable(CachedPlanGuardTable& table, const graph::NativeSlot* slots,
+                                                 int slotIdx, int totalSlots, NDArray** outputSlots,
+                                                 int totalOutputSlots, NDArray** externalInputs,
+                                                 int numExternalInputs) {
+  const graph::NativeSlot& slot = slots[slotIdx];
+  CachedSlotGuardMeta& meta = table.entries[static_cast<size_t>(slotIdx)];
+  const bool hit = table.populated[static_cast<size_t>(slotIdx)] != 0 &&
                    meta.opHash == slot.ident.opHash &&
                    meta.opPtr == static_cast<const void*>(slot.ident.op) &&
                    meta.numInputs == slot.wiring.numInputs &&
@@ -1168,7 +1171,7 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
         !freshMeta.isModelOptFp8 && !freshMeta.isModelOptNvfp4 &&
         freshMeta.gruLengthsOperand < 0 && !freshMeta.isReverseSequence;
     meta = std::move(freshMeta);
-    table->populated[static_cast<size_t>(slotIdx)] = 1;
+    table.populated[static_cast<size_t>(slotIdx)] = 1;
   }
 
   // A host-actual violation returns at once; otherwise a device-resident value
@@ -1219,38 +1222,39 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
       axisArr = meta.indexGuard.axisOperand >= 0 ? resolveSrc(meta.indexGuard.axisSrc) : nullptr;
       idxDb = indicesArr != nullptr ? indicesArr->dataBuffer() : nullptr;
       axisDb = axisArr != nullptr ? axisArr->dataBuffer() : nullptr;
-      const bool idxTrackable =
-          meta.indexGuard.literalIndicesPresent ||
-          (indicesArr != nullptr && indicesArr->isEmpty()) ||
-          (idxDb != nullptr &&
-#if defined(SD_CUDA) || defined(SD_VULKAN)
-           true
-#else
-           idxDb->tracksContentWrites()
-#endif
-           && indicesArr->isActualOnHostSide());
-      const bool axisTrackable =
-          axisArr == nullptr ||
-          (axisDb != nullptr &&
-#if defined(SD_CUDA) || defined(SD_VULKAN)
-           true
-#else
-           axisDb->tracksContentWrites()
-#endif
-           && axisArr->isActualOnHostSide());
-      if (meta.verifiedIndexHolds && idxTrackable && axisTrackable &&
+      if (meta.verifiedIndexHolds &&
           shapeRefArr != nullptr && shapeRefArr == meta.verifiedShapeRef &&
-          shapeRefArr->shapeInfo() == meta.verifiedRefShape &&
+          ((meta.verifiedRefShapeBuf != nullptr && shapeRefArr->shapeInfoConstBuffer() == meta.verifiedRefShapeBuf) ||
+           shapeRefArr->shapeInfo() == meta.verifiedRefShape) &&
           indicesArr == meta.verifiedIndices && idxDb == meta.verifiedIndicesDb &&
-          (idxDb == nullptr ||
-           (idxDb->contentGeneration() == meta.verifiedIndicesGen &&
-            idxDb->lastWriteTick() == meta.verifiedIndicesTick)) &&
-          axisArr == meta.verifiedAxis && axisDb == meta.verifiedAxisDb &&
-          (axisDb == nullptr ||
-           (axisDb->contentGeneration() == meta.verifiedAxisGen &&
-            axisDb->lastWriteTick() == meta.verifiedAxisTick))) {
-        if (meta.hasOnlyIndexGuard) return HostGuardVerdict::holds();
-        indexFastVerified = true;
+          axisArr == meta.verifiedAxis && axisDb == meta.verifiedAxisDb) {
+        const bool idxTrackable =
+            meta.indexGuard.literalIndicesPresent ||
+            (meta.verifiedIndicesEmpty && indicesArr != nullptr && indicesArr->isEmpty()) ||
+            (idxDb != nullptr &&
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+             true
+#else
+             idxDb->tracksContentWrites()
+#endif
+             && idxDb->isPrimaryActual() &&
+             idxDb->contentGeneration() == meta.verifiedIndicesGen &&
+             idxDb->lastWriteTick() == meta.verifiedIndicesTick);
+        const bool axisTrackable =
+            axisArr == nullptr ||
+            (axisDb != nullptr &&
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+             true
+#else
+             axisDb->tracksContentWrites()
+#endif
+             && axisDb->isPrimaryActual() &&
+             axisDb->contentGeneration() == meta.verifiedAxisGen &&
+             axisDb->lastWriteTick() == meta.verifiedAxisTick);
+        if (idxTrackable && axisTrackable) {
+          if (meta.hasOnlyIndexGuard) return HostGuardVerdict::holds();
+          indexFastVerified = true;
+        }
       }
     }
     if (!indexFastVerified) {
@@ -1263,18 +1267,21 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
       foldVerdict(verdict, idxVerdict);
       if (verdict.violated()) return verdict;
       if (canCacheIndexGuard && !idxVerdict.deviceResident() && shapeRefArr != nullptr) {
+        const bool idxEmpty = !meta.indexGuard.literalIndicesPresent &&
+                              indicesArr != nullptr && indicesArr->isEmpty();
         const bool idxTrackable =
-            meta.indexGuard.literalIndicesPresent ||
-            (indicesArr != nullptr && indicesArr->isEmpty()) ||
-            (idxDb != nullptr && idxDb->tracksContentWrites() && indicesArr->isActualOnHostSide());
+            meta.indexGuard.literalIndicesPresent || idxEmpty ||
+            (idxDb != nullptr && idxDb->tracksContentWrites() && idxDb->isPrimaryActual());
         const bool axisTrackable =
             axisArr == nullptr ||
-            (axisDb != nullptr && axisDb->tracksContentWrites() && axisArr->isActualOnHostSide());
+            (axisDb != nullptr && axisDb->tracksContentWrites() && axisDb->isPrimaryActual());
         if (idxTrackable && axisTrackable) {
           meta.verifiedShapeRef = shapeRefArr;
+          meta.verifiedRefShapeBuf = shapeRefArr->shapeInfoConstBuffer();
           meta.verifiedRefShape = shapeRefArr->shapeInfo();
           meta.verifiedIndices = indicesArr;
           meta.verifiedIndicesDb = idxDb;
+          meta.verifiedIndicesEmpty = idxEmpty;
           meta.verifiedIndicesGen = idxDb != nullptr ? idxDb->contentGeneration() : 0;
           meta.verifiedIndicesTick = idxDb != nullptr ? idxDb->lastWriteTick() : 0;
           meta.verifiedAxis = axisArr;
@@ -1350,6 +1357,41 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, in
   foldVerdict(verdict, checkLayoutRuntimeGuardsOnHost(layout, slot, outputSlots, totalOutputSlots, externalInputs,
                                                       numExternalInputs));
   return verdict;
+}
+
+}  // namespace
+
+HostGuardVerdict checkSlotRuntimeGuardsOnHost(const graph::NativeSlot* slots, int slotIdx, int totalSlots,
+                                              NDArray** outputSlots, int totalOutputSlots, NDArray** externalInputs,
+                                              int numExternalInputs) {
+  if (slots == nullptr || slotIdx < 0 || slotIdx >= totalSlots)
+    return HostGuardVerdict::violation("runtime guard check: slot " + std::to_string(slotIdx) + " is outside the plan");
+  CachedPlanGuardTable* table = getGuardTableForPlan(slots, totalSlots);
+  return checkSlotRuntimeGuardsWithTable(*table, slots, slotIdx, totalSlots, outputSlots, totalOutputSlots,
+                                         externalInputs, numExternalInputs);
+}
+
+HostGuardVerdict checkSlotRuntimeGuardsOnHostBatch(const graph::NativeSlot* slots, const int* slotIndices,
+                                                   int numSlotIndices, int totalSlots, NDArray** outputSlots,
+                                                   int totalOutputSlots, NDArray** externalInputs,
+                                                   int numExternalInputs) {
+  if (slotIndices == nullptr || numSlotIndices <= 0) return HostGuardVerdict::holds();
+  if (slots == nullptr || totalSlots <= 0) {
+    return HostGuardVerdict::violation("runtime guard check: slot " + std::to_string(slotIndices[0]) +
+                                       " is outside the plan");
+  }
+  CachedPlanGuardTable* table = getGuardTableForPlan(slots, totalSlots);
+  for (int i = 0; i < numSlotIndices; ++i) {
+    const int slotIdx = slotIndices[i];
+    if (slotIdx < 0 || slotIdx >= totalSlots) {
+      return HostGuardVerdict::violation("runtime guard check: slot " + std::to_string(slotIdx) +
+                                         " is outside the plan");
+    }
+    const HostGuardVerdict verdict = checkSlotRuntimeGuardsWithTable(
+        *table, slots, slotIdx, totalSlots, outputSlots, totalOutputSlots, externalInputs, numExternalInputs);
+    if (verdict.violated()) return verdict;
+  }
+  return HostGuardVerdict::holds();
 }
 
 }  // namespace kernelspec

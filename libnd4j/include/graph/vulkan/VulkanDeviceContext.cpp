@@ -67,6 +67,8 @@ std::vector<void (*)()> VulkanDeviceContext::releasers_;
 
 namespace {
 
+std::atomic<bool> g_anyFailedVulkanSubmission{false};
+
 std::string vulkanHexWord(uint32_t value) {
   std::ostringstream text;
   text << std::hex << value;
@@ -2352,16 +2354,19 @@ VkResult VulkanDeviceContext::flushDeferredLocked() {
            deferredCommandBuffers_.size(), static_cast<int>(result));
   deferredCommandBuffers_.clear();
   deferredBatchOpen_ = false;
-  deferredPending_.store(false, std::memory_order_release);
   if (result != VK_SUCCESS) {
     // The batch never reached the queue: its value must not be reported
     // complete when a later batch advances the counter past it.
     failedSubmissionValues_.push_back(value);
+    g_anyFailedVulkanSubmission.store(true, std::memory_order_release);
+    deferredPending_.store(false, std::memory_order_release);
     sd_printf("VulkanDeviceContext: deferred batch submit failed device=%d "
               "value=%llu res=%d\n",
               deviceId_, static_cast<unsigned long long>(value),
               static_cast<int>(result));
     if (result == VK_ERROR_DEVICE_LOST) markLost();
+  } else {
+    deferredPending_.store(false, std::memory_order_release);
   }
   return result;
 }
@@ -2378,7 +2383,11 @@ VkResult VulkanDeviceContext::flushDeferredSubmission() {
 VulkanDeviceContext::SubmissionStatus VulkanDeviceContext::submissionStatus(
     uint64_t value) {
   if (value == 0) return SubmissionStatus::COMPLETE;
-  {
+  const bool hasFailed = g_anyFailedVulkanSubmission.load(std::memory_order_acquire);
+  if (!hasFailed && value <= completedSubmissionValue_.load(std::memory_order_acquire)) {
+    return SubmissionStatus::COMPLETE;
+  }
+  if (hasFailed || deferredPending_.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> deferredLock(deferredMtx_);
     if (deferredBatchOpen_ && value == deferredBatchValue_) {
       return SubmissionStatus::PENDING;
@@ -2412,6 +2421,10 @@ VulkanDeviceContext::SubmissionStatus VulkanDeviceContext::submissionStatus(
 
 VkResult VulkanDeviceContext::waitSubmission(uint64_t value) {
   if (value == 0) return VK_SUCCESS;
+  const bool hasFailed = g_anyFailedVulkanSubmission.load(std::memory_order_acquire);
+  if (!hasFailed && value <= completedSubmissionValue_.load(std::memory_order_acquire)) {
+    return VK_SUCCESS;
+  }
   // Not counted here. The only caller is VulkanExecutionStream::waitPending,
   // and the stream counts one host wait per synchronization request
   // (VulkanExecutionStream::noteHostWaitRequest) whether or not this call is
@@ -2419,7 +2432,7 @@ VkResult VulkanDeviceContext::waitSubmission(uint64_t value) {
   // stream's own poll or status query resolves it and this function never
   // runs, which dropped host waits from a decode window at random
   // (VulkanReplaySubmitStructureTest#decodeStepIsOneSubmitAndOneHostWait).
-  {
+  if (hasFailed || deferredPending_.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> deferredLock(deferredMtx_);
     if (deferredBatchOpen_ && value == deferredBatchValue_) {
       // The host consumes this batch's results: it goes to the queue now.

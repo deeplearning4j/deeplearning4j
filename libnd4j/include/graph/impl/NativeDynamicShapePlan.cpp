@@ -10220,6 +10220,14 @@ static void computeGuardedSlotsForRange(NativeSlot* slots, int start, int end,
 // A violation is reported as BAD_PARAMS through the launch context's error
 // reference. It rejects this call's operand values. It does not reject the
 // compiled program.
+}  // namespace graph
+namespace kernelspec {
+HostGuardVerdict checkSlotRuntimeGuardsOnHostBatch(const graph::NativeSlot* slots, const int* slotIndices,
+                                                   int numSlotIndices, int totalSlots, NDArray** outputSlots,
+                                                   int totalOutputSlots, NDArray** externalInputs,
+                                                   int numExternalInputs);
+}  // namespace kernelspec
+namespace graph {
 Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
     GraphSegment& seg, NDArray** externalArrays, int numExt) {
   // The three lists were computed ONCE in buildSegments()
@@ -10246,6 +10254,17 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
   // it slot by slot; there the host check reads the same host-actual values
   // the op reads, and adds no sync.
   auto checkSlots = [&](const std::vector<int>& slotList, const char* family) -> Status {
+    if (slotList.empty()) return Status::OK;
+    if (!dspDiagEnabled(DSP_DIAG_EXECUTE)) {
+      const kernelspec::HostGuardVerdict verdict = kernelspec::checkSlotRuntimeGuardsOnHostBatch(
+          slots_, slotList.data(), static_cast<int>(slotList.size()), numSlots_, outputSlots_,
+          totalOutputSlots_, externalArrays, numExt);
+      if (!verdict.violated()) return Status::OK;
+      auto* errorRef = LaunchContext::defaultContext()->errorReference();
+      errorRef->setErrorCode(static_cast<int>(Status::BAD_PARAMS));
+      errorRef->setErrorMessage(verdict.message);
+      return Status::BAD_PARAMS;
+    }
     for (int slotIdx : slotList) {
       const kernelspec::HostGuardVerdict verdict = kernelspec::checkSlotRuntimeGuardsOnHost(
           slots_, slotIdx, numSlots_, outputSlots_, totalOutputSlots_, externalArrays, numExt);
