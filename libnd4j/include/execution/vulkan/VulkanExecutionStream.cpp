@@ -1753,7 +1753,7 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
           static_cast<uint8_t*>(dstRecord.mappedPtr) + dstInterior + dstOffset;
       const uint8_t* const srcBase =
           static_cast<const uint8_t*>(src) + srcOffset;
-      constexpr VkDeviceSize kUmaParallelCopyMinBytes = 4u * 1024u * 1024u;
+      constexpr VkDeviceSize kUmaParallelCopyMinBytes = 512u * 1024u;
       if (commandBytes >= kUmaParallelCopyMinBytes) {
         constexpr size_t kChunkGranularity = 64u * 1024u;
         const size_t totalBytes = static_cast<size_t>(commandBytes);

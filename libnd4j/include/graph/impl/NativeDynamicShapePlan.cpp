@@ -17092,6 +17092,84 @@ bool NativeDynamicShapePlan::resegmentForFreeze(bool allowCaptureMemoryBudget, b
   }
 
   if (keepCandidate) {
+    // Fast path: when the plan already has a single full-plan GraphBackend
+    // segment admitted on live sources (e.g. from resolveProvisionalAdmissionIfNeeded),
+    // verify in O(numSlots) that every live output matches its cached shape with
+    // zero offset, no slot has a dynamic output size, and the total output
+    // footprint still fits within captureBudget. In that case buildSegments()
+    // cannot merge further (1 segment) or split (within budget, identical
+    // descriptors), so skip the redundant full-plan re-description & re-admission.
+    if (segments_.size() == 1 && !segmentsAdmittedWithoutSources_ && shapePrePassDone_ &&
+        numSlots_ > 0) {
+      const GraphSegment& onlySeg = segments_[0];
+      if (onlySeg.def.startSlot == 0 && onlySeg.def.endSlot == numSlots_ - 1 &&
+          onlySeg.resolvedGraphBackend != nullptr) {
+        const size_t captureBudget =
+            useCaptureMemoryBudget ? platformEstimateCaptureBudget() : SIZE_MAX;
+        size_t totalOutputBytes = 0;
+        bool unchangedSingleSegment = true;
+        for (int s = 0; s < numSlots_; ++s) {
+          const NativeSlot& slot = slots_[s];
+          if (slot.hasDynamicOutputSize()) {
+            unchangedSingleSegment = false;
+            break;
+          }
+          for (int k = 0; k < slot.wiring.numOutputs; ++k) {
+            const int outIdx =
+                slot.wiring.outputSlotIndices != nullptr ? slot.wiring.outputSlotIndices[k] : -1;
+            if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
+            NDArray* liveOut = outputSlots_ != nullptr ? outputSlots_[outIdx] : nullptr;
+            if (liveOut == nullptr) continue;
+            if (liveOut->offset() != 0) {
+              unchangedSingleSegment = false;
+              break;
+            }
+            const LongType* liveInfo = liveOut->shapeInfo();
+            const LongType* cachedInfo =
+                static_cast<size_t>(k) < slot.shapeCache.cachedOutputShapes.size()
+                    ? slot.shapeCache.cachedOutputShapes[static_cast<size_t>(k)]
+                    : nullptr;
+            if (liveInfo == nullptr || cachedInfo == nullptr) {
+              unchangedSingleSegment = false;
+              break;
+            }
+            if (liveInfo != cachedInfo) {
+              const int liveLen = shape::shapeInfoLength(liveInfo);
+              if (liveLen != shape::shapeInfoLength(cachedInfo) ||
+                  std::memcmp(liveInfo, cachedInfo, static_cast<size_t>(liveLen) * sizeof(LongType)) != 0) {
+                unchangedSingleSegment = false;
+                break;
+              }
+            }
+            if (useCaptureMemoryBudget) {
+              const size_t outBytes =
+                  static_cast<size_t>(liveOut->lengthOf()) * liveOut->sizeOfT();
+              if (outBytes > captureBudget || totalOutputBytes > captureBudget - outBytes) {
+                unchangedSingleSegment = false;
+                break;
+              }
+              totalOutputBytes += outBytes;
+            }
+          }
+          if (!unchangedSingleSegment) break;
+        }
+        if (unchangedSingleSegment) {
+          refreshDynamicSegmentBoundaryAnalysis();
+          for (auto& seg : segments_) {
+            seg.exec.markArgsStale();
+          }
+          DSP_DIAG(SEGMENT,
+                   "RESEGMENT: %d -> %d segments unchanged (O(N) fast-path single full-plan segment "
+                   "within captureBudget); kept existing segments and their compiled state "
+                   "(captureMemoryBudget=%d)",
+                   oldSegCount, static_cast<int>(segments_.size()),
+                   useCaptureMemoryBudget ? 1 : 0);
+          *keptUnchangedSegments = true;
+          return false;
+        }
+      }
+    }
+
     // Build the candidate segmentation while the existing segments are parked.
     // Moving the vector keeps every parked GraphSegment at its address, so
     // backend runtime-cache entries keyed by that address stay valid whichever

@@ -621,7 +621,9 @@ bool sampleFromLogits(
     int generatedOffset,
     const sd::graph::GraphCompilationPolicy& compilationPolicy,
     LongType* outToken,
-    std::string* error) {
+    std::string* error,
+    std::unique_ptr<sd::ops::helpers::DecodeTokenSampler>* cachedSampler = nullptr,
+    sd::graph::GraphCompilationPolicy* cachedSamplerPolicy = nullptr) {
   if (logits == nullptr || outToken == nullptr) {
     if (error != nullptr) *error = "generation graph did not produce logits";
     return false;
@@ -689,7 +691,6 @@ bool sampleFromLogits(
   // buffer it owns (CPU host memory; CUDA and Vulkan sample on the device via
   // prepareSpecialUse), so the full [vocab] row never leaves the device. The
   // only per-step host transfer is readSampledTokenId's 8-byte readback.
-  auto sampled = createArray({1}, DataType::INT64);
   TokenSampleConfig config =
       sampleConfig(policy, metadata, generatedOffset);
   // Only sampling penalties read the history.
@@ -701,8 +702,43 @@ bool sampleFromLogits(
   sd::LaunchContext* launchContext = sd::LaunchContext::defaultContext();
   // One step submission, as in the native decode loop: the sampler stages and
   // the readback join one queue submit, flushed by the readback's single wait.
+  // Reuse the session's persistent DecodeTokenSampler when available (Vulkan /
+  // CUDA) so prefill, stepDecode, and sampler prewarm replay cached parallel
+  // GPU greedy/sampled handles instead of rebuilding eager RowDispatch graphs
+  // via VulkanEagerExecutor::execute on every prompt.
   LongType token = -1;
-  {
+  bool sampledViaCached = false;
+  if (cachedSampler != nullptr && cachedSamplerPolicy != nullptr) {
+    const bool policyChanged =
+        (*cachedSampler) == nullptr ||
+        cachedSamplerPolicy->runtimeCompilationAllowed != compilationPolicy.runtimeCompilationAllowed ||
+        cachedSamplerPolicy->runtimeArtifactDirectory != compilationPolicy.runtimeArtifactDirectory ||
+        cachedSamplerPolicy->artifactOutputDirectory != compilationPolicy.artifactOutputDirectory;
+    if (policyChanged) {
+      *cachedSampler = sd::ops::helpers::createDecodeTokenSampler(launchContext, compilationPolicy);
+      *cachedSamplerPolicy = compilationPolicy;
+    }
+    if (*cachedSampler != nullptr) {
+      try {
+        sd::ops::helpers::DecodeSubmissionScope submissionScope(launchContext);
+        token = (*cachedSampler)->sample(
+            logitsForSample,
+            prior.get(),
+            config,
+            static_cast<LongType>(generatedOffset),
+            &result);
+        sampledViaCached = true;
+      } catch (const std::exception&) {
+        // Fall back cleanly to tokenSamplePolicy (e.g. >kDecodeSamplerHistoryCapacity
+        // history or NO-CANDIDATE terminal so the rich diagnostic block below runs).
+        token = -1;
+        sampledViaCached = false;
+      }
+    }
+  }
+  std::unique_ptr<NDArray> sampled;
+  if (!sampledViaCached) {
+    sampled = createArray({1}, DataType::INT64);
     sd::ops::helpers::DecodeSubmissionScope submissionScope(launchContext);
     sd::ops::helpers::tokenSamplePolicy(
         logitsForSample,
@@ -786,7 +822,7 @@ bool sampleFromLogits(
           unsigned memFlags = 0;
           int memHostVis = -1;
           sd::graph::VulkanAllocRecord sRec;
-          if (sampled->specialBuffer() != nullptr &&
+          if (sampled != nullptr && sampled->specialBuffer() != nullptr &&
               sd::graph::VulkanMemoryPool::getInstance().queryRecord(sampled->specialBuffer(), sRec)) {
             memFlags = static_cast<unsigned>(sRec.memoryPropertyFlags);
             memHostVis = sRec.hostVisible ? 1 : 0;
@@ -1367,6 +1403,11 @@ struct sdx_generation_session {
   // threaded into every step's sampler. Fail-closed (precompiled-only, no
   // bundle) until then.
   sd::graph::GraphCompilationPolicy samplerCompilationPolicy{false, {}, {}};
+
+  // Session-scoped device token sampler reused across prewarm, prefill, and
+  // stepDecode so cached parallel GPU greedy/sampled handles are replayed.
+  std::unique_ptr<sd::ops::helpers::DecodeTokenSampler> sessionSampler;
+  sd::graph::GraphCompilationPolicy sessionSamplerPolicy{false, {}, {}};
 };
 
 namespace {
@@ -1392,6 +1433,8 @@ void captureExecutionReport(
 
 void destroyExecutionState(sdx_generation_session_t* session) {
   if (session == nullptr) return;
+  session->sessionSampler.reset();
+  session->sessionSamplerPolicy = {false, {}, {}};
   destroyContext(&session->decodeContext);
   session->samplerCompilationPolicy = {false, {}, {}};
   session->decodeKvPlanArrays.clear();
@@ -1896,7 +1939,8 @@ sdx_status_t executeFixedStep(
     if (!sampleFromLogits(
             logits, 0, session->history, *policy, session->metadata,
             session->totalGenerated, session->samplerCompilationPolicy,
-            sampledToken, error)) {
+            sampledToken, error, &session->sessionSampler,
+            &session->sessionSamplerPolicy)) {
       if (error != nullptr) {
         const auto* plan = sd::dsp::runtime::detail::contextPlan(session->decodeContext);
         if (plan != nullptr && plan->getSlots() != nullptr) {
@@ -2465,7 +2509,8 @@ bool tryRunPrefillDirectPlan(
         if (!sampleFromLogits(
                 logits, 0, session->history, policy, session->metadata,
                 session->totalGenerated, session->samplerCompilationPolicy,
-                firstTokenOut, error)) {
+                firstTokenOut, error, &session->sessionSampler,
+                &session->sessionSamplerPolicy)) {
           *statusOut = SDX_STATUS_EXECUTION_FAILED;
           return true;
         }
@@ -3188,7 +3233,8 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
     greedyPolicy.temperature = 0.0;
     if (!sampleFromLogits(
             warmupLogits, 0, dummyHistory, greedyPolicy, session->metadata, 0,
-            session->samplerCompilationPolicy, &dummyToken, &prewarmError)) {
+            session->samplerCompilationPolicy, &dummyToken, &prewarmError,
+            &session->sessionSampler, &session->sessionSamplerPolicy)) {
       DSP_DIAG(COMPILE, "SDX_SAMPLER_PREWARM greedy skipped: %s", prewarmError.c_str());
     }
     prewarmError.clear();
@@ -3200,7 +3246,8 @@ sdx_status_t initializeFixedPlan(sdx_generation_session_t* session) {
     sampledPolicy.seed = 42;
     if (!sampleFromLogits(
             warmupLogits, 0, dummyHistory, sampledPolicy, session->metadata, 0,
-            session->samplerCompilationPolicy, &dummyToken, &prewarmError)) {
+            session->samplerCompilationPolicy, &dummyToken, &prewarmError,
+            &session->sessionSampler, &session->sessionSamplerPolicy)) {
       DSP_DIAG(COMPILE, "SDX_SAMPLER_PREWARM sampled skipped: %s", prewarmError.c_str());
     }
   }
