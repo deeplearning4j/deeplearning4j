@@ -4615,7 +4615,7 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       ++bBCount;
     }
   }
-  if (bKCount != 1 || bNCount != 1 || bStrideK != 1 || bStrideN <= 1 || bBCount > 1) return false;
+  if (bKCount != 1 || bNCount != 1 || bStrideK != 1 || (a.n > 1 && bStrideN <= 1) || bBCount > 1) return false;
 
   // Validate C (storeOutOp): N-contiguous (stride(N)==1 when N>1), simple M and optional BATCH.
   int cMCount = 0, cNCount = 0, cBCount = 0;
@@ -5418,10 +5418,12 @@ TritonIRModule emitCudaSerialMatmulPtx(const CudaSerialMatmulSpec& spec,
   const int vecBytesB = (spec.tileK / 32) * bB;
   const bool vecFastA = kExactTile && (vecBytesA == 16 || vecBytesA == 8 || vecBytesA == 4);
   const bool vecFastB = kExactTile && (vecBytesB == 16 || vecBytesB == 8 || vecBytesB == 4);
-  const bool strideAAligned = (vecBytesA >= 4) && ((spec.aStrideM * aB) % vecBytesA == 0) &&
-                              ((spec.aStrideBatch * aB) % vecBytesA == 0);
-  const bool strideBAligned = (vecBytesB >= 4) && ((spec.bStrideN * bB) % vecBytesB == 0) &&
-                              ((spec.bStrideBatch * bB) % vecBytesB == 0);
+  const bool strideAAligned = (vecBytesA >= 4) &&
+                              (spec.m == 1 || (spec.aStrideM * aB) % vecBytesA == 0) &&
+                              (spec.batch == 1 || (spec.aStrideBatch * aB) % vecBytesA == 0);
+  const bool strideBAligned = (vecBytesB >= 4) &&
+                              (spec.n == 1 || (spec.bStrideN * bB) % vecBytesB == 0) &&
+                              (spec.batch == 1 || (spec.bStrideBatch * bB) % vecBytesB == 0);
   const std::string kName = kernelPrefix + (fusedCast ? "_s0_matmul_cast" : "_s0_matmul");
 
   std::ostringstream os;
