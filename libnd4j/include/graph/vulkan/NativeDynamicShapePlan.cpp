@@ -230,6 +230,7 @@ struct FrozenDeviceScanCache {
   bool spansDevices = false;
   uint64_t clearEpoch = 0;
   std::vector<uint8_t> readHere;
+  std::shared_ptr<const std::vector<bool>> readHereBoolMask;
   std::vector<void*> extSpecials;
   std::vector<size_t> bands;
   std::vector<uint64_t> bandEpochs;
@@ -484,6 +485,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // device 1 while every segment runs on device 0) needs the same per-segment
   // replica and write-back path: staging it on the caller device would move
   // the caller's allocation, which a frozen (plan-pinned) buffer must never do.
+  std::shared_ptr<const std::vector<bool>> cachedReadHereBoolMask;
   if (!spansDevices && externalInputs != nullptr) {
     auto& pool = VulkanMemoryPool::getInstance();
     bool cacheHit = false;
@@ -521,15 +523,55 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             }
             bool specialsOk = true;
             bool nonStagedDirectOk = (dcPtr != nullptr);
-            for (int i = 0; i < numExternalInputs; ++i) {
-              const bool checkScan = c.readHere[static_cast<size_t>(i)] != 0;
-              const bool checkDirect =
-                  nonStagedDirectOk && dcPtr->isStagedExt[static_cast<size_t>(i)] == 0;
-              if (!checkScan && !checkDirect) continue;
-              NDArray* input = externalInputs[i];
-              DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
-              if (checkScan) {
-                void* expectedSpecial = c.extSpecials[static_cast<size_t>(i)];
+            const uint8_t* readHereData = c.readHere.data();
+            void* const* extSpecialsData = c.extSpecials.data();
+            if (nonStagedDirectOk) {
+              const uint8_t* isStagedData = dcPtr->isStagedExt.data();
+              DataBuffer* const* effDbsData = dcPtr->effectiveDbs.data();
+              const LongType* effOffsetsData = dcPtr->effectiveOffsets.data();
+              const ConstantShapeBuffer* const* effShapeBufsData = dcPtr->effectiveShapeBufs.data();
+              const LongType* const* effShapeInfosData = dcPtr->effectiveShapeInfos.data();
+              for (int i = 0; i < numExternalInputs; ++i) {
+                const bool checkScan = readHereData[i] != 0;
+                const bool checkDirect = nonStagedDirectOk && isStagedData[i] == 0;
+                if (!checkScan && !checkDirect) continue;
+                NDArray* input = externalInputs[i];
+                DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
+                if (checkScan) {
+                  void* expectedSpecial = extSpecialsData[i];
+                  void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
+                                       ? db->special()
+                                       : nullptr;
+                  if (resident != expectedSpecial) {
+                    specialsOk = false;
+                    break;
+                  }
+                }
+                if (checkDirect) {
+                  if (db != effDbsData[i]) {
+                    nonStagedDirectOk = false;
+                  } else if (input != nullptr) {
+                    if (input->offset() != effOffsetsData[i]) {
+                      nonStagedDirectOk = false;
+                    } else {
+                      const ConstantShapeBuffer* expBuf = effShapeBufsData[i];
+                      if (expBuf == nullptr || input->shapeInfoConstBuffer() != expBuf) {
+                        if (input->shapeInfo() != effShapeInfosData[i]) {
+                          nonStagedDirectOk = false;
+                        }
+                      }
+                    }
+                  } else if (effShapeInfosData[i] != nullptr) {
+                    nonStagedDirectOk = false;
+                  }
+                }
+              }
+            } else {
+              for (int i = 0; i < numExternalInputs; ++i) {
+                if (readHereData[i] == 0) continue;
+                NDArray* input = externalInputs[i];
+                DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
+                void* expectedSpecial = extSpecialsData[i];
                 void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
                                      ? db->special()
                                      : nullptr;
@@ -538,29 +580,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                   break;
                 }
               }
-              if (checkDirect) {
-                if (db != dcPtr->effectiveDbs[static_cast<size_t>(i)]) {
-                  nonStagedDirectOk = false;
-                } else if (input != nullptr) {
-                  if (input->offset() != dcPtr->effectiveOffsets[static_cast<size_t>(i)]) {
-                    nonStagedDirectOk = false;
-                  } else {
-                    const ConstantShapeBuffer* expBuf =
-                        dcPtr->effectiveShapeBufs[static_cast<size_t>(i)];
-                    if (expBuf == nullptr || input->shapeInfoConstBuffer() != expBuf) {
-                      if (input->shapeInfo() !=
-                          dcPtr->effectiveShapeInfos[static_cast<size_t>(i)]) {
-                        nonStagedDirectOk = false;
-                      }
-                    }
-                  }
-                } else if (dcPtr->effectiveShapeInfos[static_cast<size_t>(i)] != nullptr) {
-                  nonStagedDirectOk = false;
-                }
-              }
             }
             if (specialsOk) {
               spansDevices = c.spansDevices;
+              cachedReadHereBoolMask = c.readHereBoolMask;
               cacheHit = true;
               if (!spansDevices && nonStagedDirectOk && dcPtr != nullptr) {
                 preStageDirectOk = true;
@@ -641,15 +664,18 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         startBandEpochs[b] = pool.generationBandEpoch(b);
       }
       bool bandPresent[VulkanMemoryPool::kGenerationBandCount] = {};
-      const auto readHere =
-          externalsReadOnDevice(slots_, numSlots_, numExternalInputs, callerDevice);
+      auto readHereMask = std::make_shared<const std::vector<bool>>(
+          externalsReadOnDevice(slots_, numSlots_, numExternalInputs, callerDevice));
+      const auto& readHere = *readHereMask;
       FrozenDeviceScanCache entry;
       entry.callerDevice = callerDevice;
       entry.numExternalInputs = numExternalInputs;
       entry.numSlots = numSlots_;
       entry.clearEpoch = startClearEpoch;
       entry.readHere.resize(static_cast<size_t>(numExternalInputs), 0);
+      entry.readHereBoolMask = readHereMask;
       entry.extSpecials.resize(static_cast<size_t>(numExternalInputs), nullptr);
+      cachedReadHereBoolMask = readHereMask;
       for (int i = 0; i < numExternalInputs; ++i) {
         if (!readHere[static_cast<size_t>(i)]) continue;
         entry.readHere[static_cast<size_t>(i)] = 1;
@@ -699,6 +725,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   auto tAfterStage = tAfterScan;
   auto tAfterView = tAfterScan;
   if (!spansDevices) {
+    ScopedPrecomputedReadHere precomputedReadHere(cachedReadHereBoolMask.get());
     const Status staging =
         stageInputs(externalInputs, "vulkan_frozen_fast_path", externalInputs);
     if (staging != Status::OK) return staging;
