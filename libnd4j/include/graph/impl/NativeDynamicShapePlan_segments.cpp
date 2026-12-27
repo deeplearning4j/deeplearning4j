@@ -11423,8 +11423,24 @@ bool isPureShapeArithmeticOpName(const std::string& op) {
 PureShapePlanState& getOrBuildPureShapePlanState(
     const NativeDynamicShapePlan* plan, const NativeSlot* slots, int numSlots, int totalOutputSlots) {
   auto& states = tlPureShapePlanStates();
-  if (states.size() > 64) states.clear();
+  struct PureShapeMru {
+    const NativeDynamicShapePlan* plan = nullptr;
+    PureShapePlanState* state = nullptr;
+  };
+  static thread_local PureShapeMru tl_mru;
+  if (tl_mru.plan == plan && tl_mru.state != nullptr &&
+      tl_mru.state->info.slotsPtr == slots &&
+      tl_mru.state->info.numSlots == numSlots &&
+      tl_mru.state->info.totalOutputSlots == totalOutputSlots) {
+    return *tl_mru.state;
+  }
+  if (states.size() > 64) {
+    states.clear();
+    tl_mru = {};
+  }
   PureShapePlanState& state = states[plan];
+  tl_mru.plan = plan;
+  tl_mru.state = &state;
   if (state.info.slotsPtr == slots && state.info.numSlots == numSlots &&
       state.info.totalOutputSlots == totalOutputSlots) {
     return state;
@@ -11641,20 +11657,36 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
     const NativeDynamicShapePlan* plan, const GraphSegment& seg,
     NativeSlot* slots, int numSlots, int totalOutputSlots,
     const int* reqSlots, int numReq) {
-  static thread_local std::unordered_map<
-      SegmentTopologyCacheKey, SegmentTopologyCacheEntry, SegmentTopologyCacheKeyHash>
-      tl_cache;
+  struct SegmentTopologyCacheTls {
+    std::unordered_map<SegmentTopologyCacheKey, SegmentTopologyCacheEntry, SegmentTopologyCacheKeyHash> map;
+    SegmentTopologyCacheKey mruKey{};
+    SegmentTopologyCacheEntry* mruEntry = nullptr;
+  };
+  static thread_local SegmentTopologyCacheTls tl;
   const SegmentTopologyCacheKey cacheKey{plan, seg.def.startSlot, seg.def.endSlot};
   const uint64_t sig = computeSegmentStructuralSig(
       slots, seg.def.startSlot, seg.def.endSlot, numSlots,
       totalOutputSlots, reqSlots, numReq, seg.def.isCapturable);
+  if (tl.mruEntry != nullptr && tl.mruKey == cacheKey &&
+      tl.mruEntry->slotsPtr == slots && tl.mruEntry->numSlots == numSlots &&
+      tl.mruEntry->totalOutputSlots == totalOutputSlots &&
+      tl.mruEntry->requestedOutputSlotIndicesPtr == reqSlots &&
+      tl.mruEntry->numRequestedOutputs == numReq &&
+      tl.mruEntry->isCapturable == seg.def.isCapturable &&
+      tl.mruEntry->structuralSig == sig) {
+    return *tl.mruEntry;
+  }
+  auto& tl_cache = tl.map;
   // Look up before applying the cap so a hit on an already-cached segment never
   // clears tl_cache and invalidates live references on the current call stack.
   auto it = tl_cache.find(cacheKey);
   if (it == tl_cache.end() && tl_cache.size() >= 4096) {
     tl_cache.clear();
+    tl.mruEntry = nullptr;
   }
   SegmentTopologyCacheEntry& entry = (it != tl_cache.end()) ? it->second : tl_cache[cacheKey];
+  tl.mruKey = cacheKey;
+  tl.mruEntry = &entry;
   if (entry.slotsPtr == slots && entry.numSlots == numSlots &&
       entry.totalOutputSlots == totalOutputSlots &&
       entry.requestedOutputSlotIndicesPtr == reqSlots &&

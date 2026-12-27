@@ -259,6 +259,7 @@ std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache>& planReadHe
   return map;
 }
 struct StagingHostMirrorEntry {
+  int index = -1;
   int deviceId = -1;
   NDArray* stagingArr = nullptr;
   DataBuffer* stagingDb = nullptr;
@@ -266,9 +267,9 @@ struct StagingHostMirrorEntry {
   LongType writeTick = -1;
   size_t bytes = 0;
 };
-std::unordered_map<const NativeDynamicShapePlan*, std::unordered_map<int, StagingHostMirrorEntry>>&
+std::unordered_map<const NativeDynamicShapePlan*, std::vector<StagingHostMirrorEntry>>&
 stagingHostMirrorMap() {
-  static std::unordered_map<const NativeDynamicShapePlan*, std::unordered_map<int, StagingHostMirrorEntry>> map;
+  static std::unordered_map<const NativeDynamicShapePlan*, std::vector<StagingHostMirrorEntry>> map;
   return map;
 }
 struct FrozenDirectReplayCache {
@@ -2104,20 +2105,95 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     }
   }
 
-  std::unordered_map<int, StagingHostMirrorEntry> localMirrors;
+  // Stack-inline mirror snapshot (typically 4-6 scalar inputs) eliminates per-token
+  // unordered_map node heap allocations/frees while keeping the single batched mutex lock.
+  struct LocalMirrorList {
+    enum : size_t { kInlineCap = 16 };
+    StagingHostMirrorEntry inlineItems[kInlineCap];
+    size_t inlineCount = 0;
+    std::vector<StagingHostMirrorEntry> overflow;
+
+    bool empty() const noexcept { return inlineCount == 0 && overflow.empty(); }
+
+    void loadFrom(const std::vector<StagingHostMirrorEntry>& src) {
+      inlineCount = 0;
+      overflow.clear();
+      const size_t n = src.size();
+      const size_t takeInline = std::min<size_t>(n, kInlineCap);
+      for (size_t i = 0; i < takeInline; ++i) inlineItems[i] = src[i];
+      inlineCount = takeInline;
+      if (n > kInlineCap) {
+        overflow.assign(src.begin() + static_cast<std::ptrdiff_t>(kInlineCap), src.end());
+      }
+    }
+
+    const StagingHostMirrorEntry* find(int idx) const noexcept {
+      for (size_t i = 0; i < inlineCount; ++i) {
+        if (inlineItems[i].index == idx) return &inlineItems[i];
+      }
+      for (const auto& e : overflow) {
+        if (e.index == idx) return &e;
+      }
+      return nullptr;
+    }
+
+    void upsert(const StagingHostMirrorEntry& entry) {
+      for (size_t i = 0; i < inlineCount; ++i) {
+        if (inlineItems[i].index == entry.index) {
+          inlineItems[i] = entry;
+          return;
+        }
+      }
+      for (auto& e : overflow) {
+        if (e.index == entry.index) {
+          e = entry;
+          return;
+        }
+      }
+      if (inlineCount < kInlineCap) {
+        inlineItems[inlineCount++] = entry;
+      } else {
+        overflow.push_back(entry);
+      }
+    }
+
+    bool erase(int idx) noexcept {
+      for (size_t i = 0; i < inlineCount; ++i) {
+        if (inlineItems[i].index == idx) {
+          inlineItems[i] = inlineItems[--inlineCount];
+          return true;
+        }
+      }
+      for (size_t i = 0; i < overflow.size(); ++i) {
+        if (overflow[i].index == idx) {
+          overflow[i] = overflow.back();
+          overflow.pop_back();
+          return true;
+        }
+      }
+      return false;
+    }
+
+    void writeTo(std::vector<StagingHostMirrorEntry>& dst) const {
+      dst.clear();
+      dst.reserve(inlineCount + overflow.size());
+      for (size_t i = 0; i < inlineCount; ++i) dst.push_back(inlineItems[i]);
+      dst.insert(dst.end(), overflow.begin(), overflow.end());
+    }
+  } localMirrors;
   bool hasLocalMirrors = false;
   bool localMirrorsDirty = false;
   {
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
     auto itPlan = stagingHostMirrorMap().find(this);
     if (itPlan != stagingHostMirrorMap().end() && !itPlan->second.empty()) {
-      localMirrors = itPlan->second;
+      localMirrors.loadFrom(itPlan->second);
       hasLocalMirrors = true;
     }
   }
   struct MirrorWritebackGuard {
     const NativeDynamicShapePlan* plan;
-    std::unordered_map<int, StagingHostMirrorEntry>& mirrors;
+    LocalMirrorList& mirrors;
     bool& dirty;
     ~MirrorWritebackGuard() {
       if (!dirty) return;
@@ -2125,7 +2201,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       if (mirrors.empty()) {
         stagingHostMirrorMap().erase(plan);
       } else {
-        stagingHostMirrorMap()[plan] = std::move(mirrors);
+        mirrors.writeTo(stagingHostMirrorMap()[plan]);
       }
     }
   } mirrorWritebackGuard{this, localMirrors, localMirrorsDirty};
@@ -2186,7 +2262,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       // bind; a source over different storage (an advancing offset, a dense dup
       // of a row view) is staged into it by logical elements, ordered on this
       // plan's stream -- CUDA's same restage.
-      if (hasLocalMirrors && localMirrors.erase(index) > 0) {
+      if (hasLocalMirrors && localMirrors.erase(index)) {
         localMirrorsDirty = true;
       }
       const bool directWrite = index < static_cast<int>(deviceWritePending_.size()) &&
@@ -2215,7 +2291,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     bool didDirectHostUpload = false;
     if (directWrite) {
       deviceWritePending_[index] = false;
-      if (hasLocalMirrors && localMirrors.erase(index) > 0) {
+      if (hasLocalMirrors && localMirrors.erase(index)) {
         localMirrorsDirty = true;
       }
     } else {
@@ -2238,9 +2314,9 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             stgDb->isSpecialActual()) {
           bool mirrorValid = false;
           if (hasLocalMirrors) {
-            auto itIdx = localMirrors.find(index);
-            if (itIdx != localMirrors.end()) {
-              const StagingHostMirrorEntry& m = itIdx->second;
+            const StagingHostMirrorEntry* foundMirror = localMirrors.find(index);
+            if (foundMirror != nullptr) {
+              const StagingHostMirrorEntry& m = *foundMirror;
               mirrorValid = (m.deviceId == device && m.stagingArr == staging &&
                              m.stagingDb == stgDb && m.stagingSpecial == stgDb->special() &&
                              m.writeTick == stgDb->lastWriteTick() && m.bytes == bytes);
@@ -2279,8 +2355,8 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
                           diffBytes);
               stgDb->writeSpecial();
               stgDb->readPrimary();
-              localMirrors[index] = {
-                  device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
+              localMirrors.upsert(
+                  {index, device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes});
               hasLocalMirrors = true;
               localMirrorsDirty = true;
               deltaHandled = true;
@@ -2309,13 +2385,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           stgDb->isSpecialActual() && stgDb->special() != nullptr) {
         const size_t bytes = static_cast<size_t>(source->dataBuffer()->getLenInBytes());
         if (bytes > 0 && bytes <= 65536 && (bytes & 3) == 0) {
-          localMirrors[index] = {
-              device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
+          localMirrors.upsert(
+              {index, device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes});
           hasLocalMirrors = true;
           localMirrorsDirty = true;
         }
       } else {
-        if (hasLocalMirrors && localMirrors.erase(index) > 0) {
+        if (hasLocalMirrors && localMirrors.erase(index)) {
           localMirrorsDirty = true;
         }
       }

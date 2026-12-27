@@ -517,6 +517,7 @@ struct alignas(64) ResolveCacheSlot {
   std::atomic<const VulkanMemoryPool*> pool{nullptr};
   std::atomic<const void*> ptr{nullptr};
   std::atomic<uint64_t> epoch{0};
+  std::atomic<int> deviceId{-1};
   std::atomic<uint64_t> words[kAllocRecordWords];
 };
 
@@ -531,12 +532,45 @@ inline size_t resolveCacheIndex(const void* ptr) {
   return static_cast<size_t>(x) & (kResolveCacheSlots - 1);
 }
 
-inline void registryInsertLocked(std::unordered_map<void*, VulkanAllocRecord>& registry,
+inline void resolveCachePublishLocked(const VulkanMemoryPool* pool, const void* ptr,
+                                      const VulkanAllocRecord& rec) {
+  if (ptr == nullptr) return;
+  const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_relaxed);
+  auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
+  const uint64_t s = slot.seq.load(std::memory_order_relaxed);
+  slot.seq.store(s + 1ULL, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  slot.pool.store(pool, std::memory_order_relaxed);
+  slot.ptr.store(ptr, std::memory_order_relaxed);
+  slot.epoch.store(curEpoch, std::memory_order_relaxed);
+  slot.deviceId.store(rec.deviceId, std::memory_order_relaxed);
+  uint64_t buf[kAllocRecordWords]{};
+  std::memcpy(buf, &rec, sizeof(VulkanAllocRecord));
+  for (size_t w = 0; w < kAllocRecordWords; ++w) {
+    slot.words[w].store(buf[w], std::memory_order_relaxed);
+  }
+  slot.seq.store(s + 2ULL, std::memory_order_release);
+}
+
+inline void resolveCacheInvalidateSlotLocked(const void* ptr) {
+  if (ptr == nullptr) return;
+  auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
+  if (slot.ptr.load(std::memory_order_relaxed) != ptr) return;
+  const uint64_t s = slot.seq.load(std::memory_order_relaxed);
+  slot.seq.store(s + 1ULL, std::memory_order_relaxed);
+  std::atomic_thread_fence(std::memory_order_release);
+  slot.ptr.store(nullptr, std::memory_order_relaxed);
+  slot.pool.store(nullptr, std::memory_order_relaxed);
+  slot.deviceId.store(-1, std::memory_order_relaxed);
+  slot.seq.store(s + 2ULL, std::memory_order_release);
+}
+
+inline void registryInsertLocked(const VulkanMemoryPool* pool,
+                                 std::unordered_map<void*, VulkanAllocRecord>& registry,
                                  std::map<uintptr_t, VkDeviceSize>& rangeIndex,
                                  void* ptr, const VulkanAllocRecord& rec) {
   auto [it, inserted] = registry.emplace(ptr, rec);
   if (!inserted) {
-    g_resolveCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
     const bool oldNonHost = (it->second.mappedPtr == nullptr);
     const bool newNonHost = (rec.mappedPtr == nullptr);
     it->second = rec;
@@ -548,12 +582,13 @@ inline void registryInsertLocked(std::unordered_map<void*, VulkanAllocRecord>& r
     g_nonHostMappedAllocCount.fetch_add(1, std::memory_order_release);
   }
   rangeIndex[reinterpret_cast<uintptr_t>(ptr)] = rec.logicalSize;
+  resolveCachePublishLocked(pool, ptr, rec);
 }
 
 inline void registryEraseLocked(std::unordered_map<void*, VulkanAllocRecord>& registry,
                                 std::map<uintptr_t, VkDeviceSize>& rangeIndex,
                                 std::unordered_map<void*, VulkanAllocRecord>::iterator it) {
-  g_resolveCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
+  resolveCacheInvalidateSlotLocked(it->first);
   if (it->second.mappedPtr == nullptr) {
     g_nonHostMappedAllocCount.fetch_sub(1, std::memory_order_release);
   }
@@ -683,7 +718,7 @@ void VulkanMemoryPool::shutdown() {
       // Quarantined placements (allocation identity invariant 1) are
       // pool-owned: reclaim them with everything else.
       for (const auto& entry : quarantine_) {
-        registryInsertLocked(registry_, rangeIndex_, entry.first, entry.second);
+        registryInsertLocked(this, registry_, rangeIndex_, entry.first, entry.second);
       }
       quarantine_.clear();
       releasedQuarantine_.clear();  // already back in registry_
@@ -1029,7 +1064,7 @@ bool VulkanMemoryPool::releaseInvalidatedLocked(void* ptr) {
         base < releasedBase + static_cast<uintptr_t>(releasedSpan) &&
         releasedBase < base + static_cast<uintptr_t>(span);
     if (overlappedReleased && !overlapsTombstoneLocked(base, span)) {
-      registryInsertLocked(registry_, rangeIndex_, quarantined->first, quarantined->second);
+      registryInsertLocked(this, registry_, rangeIndex_, quarantined->first, quarantined->second);
       releasedQuarantine_.push_back(quarantined->first);
       quarantined = quarantine_.erase(quarantined);
     } else {
@@ -1733,7 +1768,7 @@ void* VulkanMemoryPool::allocateDedicated(
     std::lock_guard<std::mutex> rlk(registryMtx_);
     // allocate()/allocateHostVisible() quarantine this placement if it
     // overlaps a tombstone (allocation identity invariant 1).
-    registryInsertLocked(registry_, rangeIndex_, retPtr, rec);
+    registryInsertLocked(this, registry_, rangeIndex_, retPtr, rec);
   }
 
   if (!failover) {
@@ -2059,7 +2094,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
 
             {
               std::lock_guard<std::mutex> rlk(registryMtx_);
-              registryInsertLocked(registry_, rangeIndex_, ptr, record);
+              registryInsertLocked(this, registry_, rangeIndex_, ptr, record);
             }
 
             state.trackedBytes.fetch_add(
@@ -2258,7 +2293,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
     // See allocateDedicated(): invariant 1 is enforced by the public entries.
-    registryInsertLocked(registry_, rangeIndex_, ptr, record);
+    registryInsertLocked(this, registry_, rangeIndex_, ptr, record);
   }
 
   state.trackedBytes.fetch_add(
@@ -3224,20 +3259,7 @@ bool VulkanMemoryPool::resolveRecord(void* ptr, VulkanAllocRecord& record,
   std::lock_guard<std::mutex> rlk(registryMtx_);
   const bool found = resolveRecordLocked(ptr, record, byteOffset);
   if (found && byteOffset == 0 && ptr != nullptr) {
-    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_relaxed);
-    auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
-    const uint64_t s = slot.seq.load(std::memory_order_relaxed);
-    slot.seq.store(s + 1ULL, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    slot.pool.store(this, std::memory_order_relaxed);
-    slot.ptr.store(ptr, std::memory_order_relaxed);
-    slot.epoch.store(curEpoch, std::memory_order_relaxed);
-    uint64_t buf[kAllocRecordWords]{};
-    std::memcpy(buf, &record, sizeof(VulkanAllocRecord));
-    for (size_t w = 0; w < kAllocRecordWords; ++w) {
-      slot.words[w].store(buf[w], std::memory_order_relaxed);
-    }
-    slot.seq.store(s + 2ULL, std::memory_order_release);
+    resolveCachePublishLocked(this, ptr, record);
   }
   return found;
 }
@@ -3856,6 +3878,22 @@ uint64_t VulkanMemoryPool::getFreeMemory(int deviceId) const {
 // ── getDeviceId ────────────────────────────────────────────────────────────
 
 int VulkanMemoryPool::getDeviceId(void* ptr) const {
+  if (ptr != nullptr) {
+    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_acquire);
+    const auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
+    const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+    if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
+        slot.epoch.load(std::memory_order_relaxed) == curEpoch &&
+        slot.pool.load(std::memory_order_relaxed) == this &&
+        slot.ptr.load(std::memory_order_relaxed) == ptr) {
+      const int dev = slot.deviceId.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (slot.seq.load(std::memory_order_relaxed) == s1 &&
+          g_resolveCacheEpoch.load(std::memory_order_relaxed) == curEpoch) {
+        return dev;
+      }
+    }
+  }
   VulkanAllocRecord record;
   VkDeviceSize byteOffset = 0;
   if (!resolveRecord(ptr, record, byteOffset)) return -1;
