@@ -835,9 +835,59 @@ PersistentRowDispatchCache& persistentRowDispatchCache() {
   return *cache;
 }
 
+bool deviceProfileEqual_(const kernelspec::DeviceProfile& a, const kernelspec::DeviceProfile& b) {
+  if (&a == &b) return true;
+  if (a.ordinal != b.ordinal ||
+      a.fp16 != b.fp16 || a.bf16 != b.bf16 || a.fp8 != b.fp8 || a.fp64 != b.fp64 ||
+      a.int64 != b.int64 || a.int8 != b.int8 || a.storage16 != b.storage16 ||
+      a.storage8 != b.storage8 || a.int8Dot != b.int8Dot || a.subgroups != b.subgroups ||
+      a.atomics != b.atomics || a.hostMemory != b.hostMemory ||
+      a.mapExtentsFromShapeTable != b.mapExtentsFromShapeTable ||
+      a.subgroupSize != b.subgroupSize || a.maxWorkgroupSize != b.maxWorkgroupSize ||
+      a.maxGroupCountX != b.maxGroupCountX || a.sharedMemoryBytes != b.sharedMemoryBytes ||
+      a.fusedWorkingSetBytes != b.fusedWorkingSetBytes || a.registerFileBytes != b.registerFileBytes ||
+      a.maxScanTileWidth != b.maxScanTileWidth ||
+      a.floatEnvironment.arithmeticPreservesSubnormals != b.floatEnvironment.arithmeticPreservesSubnormals ||
+      a.floatEnvironment.comparisonsPreserveSubnormals != b.floatEnvironment.comparisonsPreserveSubnormals ||
+      a.floatEnvironment.conversionsPreserveSubnormals != b.floatEnvironment.conversionsPreserveSubnormals ||
+      a.floatEnvironment.halfConversionsPreserveSubnormals != b.floatEnvironment.halfConversionsPreserveSubnormals ||
+      a.floatEnvironment.bfloat16ConversionsPreserveSubnormals != b.floatEnvironment.bfloat16ConversionsPreserveSubnormals ||
+      a.floatEnvironment.preservesSignedZero != b.floatEnvironment.preservesSignedZero ||
+      a.floatEnvironment.preservesInfNan != b.floatEnvironment.preservesInfNan ||
+      a.engine != b.engine || a.deviceId != b.deviceId || a.acceleratorName != b.acceleratorName ||
+      a.storageTypes != b.storageTypes || a.computeTypes != b.computeTypes ||
+      a.matrixUnitTypes != b.matrixUnitTypes || a.atomicTypes != b.atomicTypes ||
+      a.quantizedFormats != b.quantizedFormats || a.apis.size() != b.apis.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.apis.size(); ++i) {
+    if (a.apis[i].revision != b.apis[i].revision || a.apis[i].name != b.apis[i].name) return false;
+  }
+  return true;
+}
+
+const std::string& cachedDeviceProfileKey_(const kernelspec::DeviceProfile& dev) {
+  struct ThreadCachedProfileKey {
+    bool valid = false;
+    kernelspec::DeviceProfile profile;
+    std::string key;
+  };
+  thread_local ThreadCachedProfileKey cache;
+  if (!cache.valid || !deviceProfileEqual_(dev, cache.profile)) {
+    cache.profile = dev;
+    cache.key = dev.profileKey();
+    cache.valid = true;
+  }
+  return cache.key;
+}
+
+inline bool isDefaultFusedChainFast_(const FusedChain& c) {
+  return !c.isFusedChainHead && !c.isFusedChainTail && !c.fusedChainHasClip && c.fusedChainLength == 0;
+}
+
 void buildPersistentRowDispatchKeyInto(const kernelspec::DeviceProfile& dev, const char* rawData,
                                        size_t rawLen, std::string& out) {
-  const std::string devKey = dev.profileKey();
+  const std::string& devKey = cachedDeviceProfileKey_(dev);
   const uint8_t recStatus = kernelspec::dispatchRecordsKernelStatus(dev) ? 1 : 0;
   const size_t devLen = devKey.size();
   out.clear();
@@ -895,15 +945,81 @@ void remapCachedRowDispatchIds_(const kernelspec::SlotDescriptor& described,
       remapSlotIds(remapSlotIds, part);
     }
   }
-  dst.slot.fusedChain = described.fusedChain;
-  dst.slot.device = described.device;
+  if (!isDefaultFusedChainFast_(described.fusedChain) || !isDefaultFusedChainFast_(dst.slot.fusedChain)) {
+    dst.slot.fusedChain = described.fusedChain;
+  }
+  if (!deviceProfileEqual_(dst.slot.device, described.device)) {
+    dst.slot.device = described.device;
+  }
 }
 
 void dispatchDescribedSlotMemoizedInto(
     const kernelspec::SlotDescriptor& described,
     std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
-    kernelspec::RowDispatch& dst, bool populateLocalMemo = true) {
+    kernelspec::RowDispatch& dst, bool populateLocalMemo = true);
+
+// Zero-copy lookup returning a const pointer into `dispatchMemo` for single-slot
+// admission checks that do not depend on per-slot operand IDs (e.g. kernelLaneSlotRejection).
+// Falls back to `ownedOut` via dispatchDescribedSlotMemoizedInto when not eligible
+// or when fusedChain is non-default.
+const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
+    const kernelspec::SlotDescriptor& described,
+    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    std::string& keyBuf, bool eligible, const std::string* keyPrefix,
+    kernelspec::RowDispatch& ownedOut) {
+  if (eligible && isDefaultFusedChainFast_(described.fusedChain)) {
+    const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
+    if (prefixLen > 0) {
+      keyBuf.insert(0, *keyPrefix);
+    }
+    auto it = dispatchMemo.find(keyBuf);
+    if (it != dispatchMemo.end() && isDefaultFusedChainFast_(it->second.slot.fusedChain) &&
+        deviceProfileEqual_(it->second.slot.device, described.device)) {
+      return &it->second;
+    }
+    const bool usePersistent =
+        described.resolvedRow == nullptr && kernelspec::probeDepth() == 0 &&
+        !kernelspec::kernelSpecCensusAbsorbsDefect() &&
+        kernelspec::boundEmissionOracleTape() == nullptr &&
+        described.compilation.artifactOutputDirectory.empty();
+    thread_local std::string persistentDispatchKeyBuf;
+    uint64_t stamp = 0;
+    if (usePersistent) {
+      buildPersistentRowDispatchKeyInto(described.device, keyBuf.data() + prefixLen,
+                                        keyBuf.size() - prefixLen, persistentDispatchKeyBuf);
+      stamp = kernelspec::emissionOracleStamp();
+      auto& pcache = persistentRowDispatchCache();
+      std::lock_guard<std::mutex> lock(pcache.mutex);
+      if (pcache.oracleStamp != stamp) {
+        pcache.entries.clear();
+        pcache.totalKeyBytes = 0;
+        pcache.oracleStamp = stamp;
+      } else {
+        auto pit = pcache.entries.find(persistentDispatchKeyBuf);
+        if (pit != pcache.entries.end() && isDefaultFusedChainFast_(pit->second.slot.fusedChain) &&
+            deviceProfileEqual_(pit->second.slot.device, described.device)) {
+          auto [insIt, inserted] = dispatchMemo.emplace(std::piecewise_construct, std::forward_as_tuple(keyBuf),
+                                                        std::forward_as_tuple());
+          if (inserted) copyActiveRowDispatchRuns_(pit->second, insIt->second);
+          return &insIt->second;
+        }
+      }
+    }
+    // Strip prefix before delegating so dispatchDescribedSlotMemoizedInto does not double-insert it.
+    if (prefixLen > 0) {
+      keyBuf.erase(0, prefixLen);
+    }
+  }
+  dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, keyPrefix, ownedOut);
+  return &ownedOut;
+}
+
+void dispatchDescribedSlotMemoizedInto(
+    const kernelspec::SlotDescriptor& described,
+    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    std::string& keyBuf, bool eligible, const std::string* keyPrefix,
+    kernelspec::RowDispatch& dst, bool populateLocalMemo) {
   const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
   if (eligible) {
     if (prefixLen > 0) {
@@ -1546,7 +1662,7 @@ std::string admitSlotMemberOnLaneMemoized(
       uint64_t stamp = 0;
       if (usePersistent) {
         const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
-        const std::string devKey = (active != nullptr ? *active : member.slot.device).profileKey();
+        const std::string& devKey = cachedDeviceProfileKey_(active != nullptr ? *active : member.slot.device);
         buildPersistentKeyInto(reinterpret_cast<const void*>(entry.accessor), devKey,
                                keyBuf.data() + prefixLen, keyBuf.size() - prefixLen, persistentKeyBuf);
         stamp = kernelspec::emissionOracleStamp();
@@ -2903,7 +3019,7 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         uint64_t descStamp = 0;
         if (usePersistentDesc) {
           const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
-          const std::string devKey = (active != nullptr ? *active : described.device).profileKey();
+          const std::string& devKey = cachedDeviceProfileKey_(active != nullptr ? *active : described.device);
           buildPersistentKeyInto(reinterpret_cast<const void*>(slotTables.accessor), devKey,
                                  descKeyBuf.data(), descKeyBuf.size(), pDescKeyBuf);
           descStamp = kernelspec::emissionOracleStamp();
@@ -2933,9 +3049,9 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
             }
           }
         }
-        kernelspec::RowDispatch& dispatched = memo.scratchDispatch;
-        dispatchDescribedSlotMemoizedInto(
-            described, memo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix, dispatched);
+        const kernelspec::RowDispatch& dispatched = *dispatchDescribedSlotMemoizedConstPtr_(
+            described, memo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix,
+            memo.scratchDispatch);
         const bool isRaw = dispatched.hasProgram() && dispatched.kind == kernelspec::RowProgramKind::LAYOUT &&
                            dispatched.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
         bool nativeRegion = false;
@@ -3131,29 +3247,29 @@ std::string kernelLaneSegmentRejection(const char* engine, const kernelspec::Dev
                 continue;
               }
               const size_t idx = static_cast<size_t>(s - firstToCheck);
-              kernelspec::RowDispatch& scratch = gBuildSegmentsMemo.scratchDispatch;
+              preDispatched.emplace_back();
+              kernelspec::RowDispatch& dispatchedSlot = preDispatched.back();
               dispatchLaneSlotMemoizedInto(
                   device, request, slots, s, readableTotal, gBuildSegmentsMemo.dispatchStructuralEntries,
-                  pass1DescKeyBuf, compactPrefix, scratch);
+                  pass1DescKeyBuf, compactPrefix, dispatchedSlot);
               bool predNativeRegion = false;
               const std::string predWhy = admitSlotMemberOnLaneMemoized(
-                  tables, scratch, slots[s], &predNativeRegion, gBuildSegmentsMemo.pass1StructuralEntries,
+                  tables, dispatchedSlot, slots[s], &predNativeRegion, gBuildSegmentsMemo.pass1StructuralEntries,
                   pass1KeyBuf, compactPrefix);
               if (!predWhy.empty()) {
                 recordLastRejectWitness(slots, engine, s, false);
                 auto [insIt, inserted] = gBuildSegmentsMemo.slotEntries.try_emplace(slotKey);
                 if (inserted) {
-                  copyActiveRowDispatchRuns_(scratch, insIt->second.member);
+                  insIt->second.member = std::move(dispatchedSlot);
                   insIt->second.nativeRegion = predNativeRegion;
                   insIt->second.rejection = predWhy;
                 }
+                preDispatched.pop_back();
                 st.firstRejectEnd = s;
                 st.rejection = "slot " + std::to_string(s) + ": " + predWhy;
                 return st.rejection;
               }
-              preDispatchedPos[idx] = static_cast<int>(preDispatched.size());
-              preDispatched.emplace_back();
-              copyActiveRowDispatchRuns_(scratch, preDispatched.back());
+              preDispatchedPos[idx] = static_cast<int>(preDispatched.size() - 1u);
             }
           }
           const bool useProbeMemo = !kernelspec::kernelSpecCensusAbsorbsDefect();
