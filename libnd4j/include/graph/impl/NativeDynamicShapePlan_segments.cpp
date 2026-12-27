@@ -12835,6 +12835,14 @@ const std::vector<GraphBackend*>& NativeDynamicShapePlan::getGraphBackendCandida
   // execution mode at all (see below), since nothing can change it until
   // setGraphExecutionMode()/setBackendPriority() reset the memo.
   if (graphBackendCandidatesBuilt_) {
+    // Once the plan leaves SLOT_BY_SLOT, the setters that affect isResolvable()
+    // (executionMode, runtimeCompilationAllowed, runtimeArtifactDirectory,
+    // artifactOutputDirectory, backendPriority) are frozen and rejected by phase
+    // invariants. Skip makeGraphBackendRequest() (which copies heap std::strings)
+    // on every steady-state token step.
+    if (planLifecycle_.isInFrozenOrReplayState() && !graphBackendCandidates_.empty()) {
+      return graphBackendCandidates_;
+    }
     // setRuntimeCompilationAllowed() / setRuntimeArtifactDirectory() can be called
     // after an early getGraphBackendCandidates() memoized candidates (e.g. jitMode=off
     // toggling runtimeCompilationAllowed_ from true->false after plan construction).
@@ -13118,6 +13126,17 @@ NativeDynamicShapePlan::getResolvedGraphBackendPlanningPolicy() {
 
 GraphBackendExecutionPolicy
 NativeDynamicShapePlan::getResolvedGraphBackendExecutionPolicy() {
+  // Fast steady-state path: executionPolicy() depends only on backend runtime
+  // environment flags (not path strings or external shape tables), and once
+  // frozen the candidate list is immutable. Avoid copying heap std::strings in
+  // makeGraphBackendRequest() on every steadyStateFastPathReady()/executeSteadyState() step.
+  if (planLifecycle_.isInFrozenOrReplayState() && graphBackendCandidatesBuilt_ &&
+      !graphBackendCandidates_.empty()) {
+    GraphBackendRequest lightweightReq;
+    lightweightReq.executionMode = graphExecutionMode_;
+    lightweightReq.runtimeCompilationAllowed = runtimeCompilationAllowed_;
+    return GraphBackendResolver::aggregateExecutionPolicy(lightweightReq, graphBackendCandidates_);
+  }
   const GraphBackendRequest request = makeGraphBackendRequest();
   const auto& candidates = getGraphBackendCandidates();
   return GraphBackendResolver::aggregateExecutionPolicy(request, candidates);

@@ -470,14 +470,9 @@ public class Qwen4Architecture extends LLaMAArchitecture {
                     sd.reshape("mtp_enorm_1", eNorm, sd.stack(0, batchSize, seqLen, oneConst, dConst)),
                     1, 1, hc, 1);
             SDVariable ehIn = sd.concat("mtp_eh_concat", -1, e4d, h4d); // [B, S, hc, 2*D]
-            // ggml_qmatmul requires rank 2 or 3 activations; collapse [B, S, hc, 2*D] -> [B, S*hc, 2*D]
-            // (zero-copy C-order reshape) before the quantized projection, then restore [B, S, hc*D].
-            SDVariable twoDConst = sd.constant(Nd4j.scalar(DataType.INT64, 2L * hiddenSize));
-            SDVariable ehFlat = sd.reshape("mtp_eh_concat_3d", ehIn,
-                    sd.stack(0, batchSize, sd.math.mul("mtp_eh_seq_hc", seqLen, hcConst), twoDConst));
-            SDVariable projected3d = QuantizedLinear.matMul(
-                    sd, "mtp_eh_proj_3d", ehFlat, wEh, weights, ehKey, dtype); // [B, S*hc, D]
-            predictorInput = sd.reshape("mtp_eh_projected", projected3d,
+            SDVariable projected4d = QuantizedLinear.matMul(
+                    sd, "mtp_eh_proj_4d", ehIn, wEh, weights, ehKey, dtype); // [B, S, hc, D]
+            predictorInput = sd.reshape("mtp_eh_projected", projected4d,
                     sd.stack(0, batchSize, seqLen, hcDimConst));
         } else {
             SDVariable fused = sd.concat("mtp_embedding_hidden_concat", -1, eNorm, hNorm);
