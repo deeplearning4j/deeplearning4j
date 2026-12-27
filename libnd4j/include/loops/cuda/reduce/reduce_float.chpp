@@ -52,6 +52,67 @@ SD_KERNEL static void reduceFloatStoreStartingValue(T* dst, T value) {
 }
 
 ////////////////////////////////////////////////////////////////////////
+// Host-dispatched 128-bit float4 coalesced small-TAD reduction (0 SMEM, 0 __syncthreads()):
+// reduces 4 adjacent TADs per thread using LDG.128 + STG.128 while preserving 100% bit-exact
+// sequential fold order i = 0..tadLen-1 per TAD (e.g. Qwen4 QSA block pooling [1,512,16,128]).
+template <typename OpType>
+SD_KERNEL __launch_bounds__(256, 6) void simpleReduceSmallTadF32Vec4(
+    const float4* __restrict__ x4,
+    sd::LongType numTadsVec4,
+    sd::LongType cols2dVec4,
+    sd::LongType rowStrideVec4,
+    sd::LongType tadLen,
+    sd::LongType innerStrideVec4,
+    void* vextraParams,
+    float4* __restrict__ z4) {
+  using Y = typename OpType::InterType;
+  auto extraParams = reinterpret_cast<float*>(vextraParams);
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const bool is2d = (cols2dVec4 > 0);
+  const bool pow2Cols = is2d && ((cols2dVec4 & (cols2dVec4 - 1)) == 0);
+  const uint32_t colShift = pow2Cols ? static_cast<uint32_t>(__ffsll(cols2dVec4) - 1) : 0u;
+  const sd::LongType colMask = cols2dVec4 - 1;
+
+  for (sd::LongType r4 = tid; r4 < numTadsVec4; r4 += step) {
+    sd::LongType baseVec;
+    if (!is2d) {
+      baseVec = r4;
+    } else if (pow2Cols) {
+      const sd::LongType row = r4 >> colShift;
+      const sd::LongType col = r4 & colMask;
+      baseVec = row * rowStrideVec4 + col;
+    } else {
+      const sd::LongType row = r4 / cols2dVec4;
+      const sd::LongType col = r4 - row * cols2dVec4;
+      baseVec = row * rowStrideVec4 + col;
+    }
+    const float4* xTad = x4 + baseVec;
+    const float4 v0 = __ldg(xTad);
+    Y a0 = simdOps::reduceFloatIdentity<OpType>(&v0.x);
+    Y a1 = simdOps::reduceFloatIdentity<OpType>(&v0.y);
+    Y a2 = simdOps::reduceFloatIdentity<OpType>(&v0.z);
+    Y a3 = simdOps::reduceFloatIdentity<OpType>(&v0.w);
+    a0 = simdOps::reduceFloatFoldAt<OpType>(a0, v0.x, 0, extraParams);
+    a1 = simdOps::reduceFloatFoldAt<OpType>(a1, v0.y, 0, extraParams);
+    a2 = simdOps::reduceFloatFoldAt<OpType>(a2, v0.z, 0, extraParams);
+    a3 = simdOps::reduceFloatFoldAt<OpType>(a3, v0.w, 0, extraParams);
+    for (sd::LongType i = 1; i < tadLen; ++i) {
+      const float4 v = __ldg(xTad + i * innerStrideVec4);
+      a0 = simdOps::reduceFloatFoldAt<OpType>(a0, v.x, i, extraParams);
+      a1 = simdOps::reduceFloatFoldAt<OpType>(a1, v.y, i, extraParams);
+      a2 = simdOps::reduceFloatFoldAt<OpType>(a2, v.z, i, extraParams);
+      a3 = simdOps::reduceFloatFoldAt<OpType>(a3, v.w, i, extraParams);
+    }
+    z4[r4] = make_float4(
+        simdOps::reduceFloatFinish<OpType>(a0, tadLen, extraParams),
+        simdOps::reduceFloatFinish<OpType>(a1, tadLen, extraParams),
+        simdOps::reduceFloatFinish<OpType>(a2, tadLen, extraParams),
+        simdOps::reduceFloatFinish<OpType>(a3, tadLen, extraParams));
+  }
+}
+
+////////////////////////////////////////////////////////////////////////
 template <typename X, typename Z, typename OpType>
 SD_KERNEL __launch_bounds__(256, 4) void simpleReduceSmallTad(
     const void* vx,
@@ -651,17 +712,73 @@ SD_HOST void ReduceFloatFunction<X,Z>::intermediate(
     }
 
     if (hostInnerLinear) {
-      const unsigned int smallBlocks = static_cast<unsigned int>(
-          std::min<sd::LongType>((hostNumTads + 255) / 256, 65535));
-      simpleReduceSmallTad<X, Z, OpType>
-          <<<smallBlocks, 256u, 0, *stream>>>(
-              x,
-              reinterpret_cast<const sd::LongType*>(outerPack->special()),
-              hostTadLen,
-              hostInnerStride,
-              extraParams,
-              z,
-              dZShapeInfo);
+      bool launchedVec4 = false;
+      if constexpr (std::is_same<X, float>::value && std::is_same<Z, float>::value) {
+        if ((hostInnerStride & 3) == 0 && (hostNumTads & 3) == 0 &&
+            ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(z)) & 15u) == 0u) {
+          auto isHostContigC = [](const sd::LongType* si) -> bool {
+            const sd::LongType rk = shape::rank(si);
+            const sd::LongType* sh = shape::shapeOf(si);
+            const sd::LongType* st = shape::stride(si);
+            if (rk <= 0) return false;
+            if (rk == 1) return st[0] == 1;
+            if (st[rk - 1] != 1) return false;
+            sd::LongType expected = 1;
+            for (sd::LongType d = rk - 2; d >= 0; --d) {
+              expected *= sh[d + 1];
+              if (sh[d] > 1 && st[d] != expected) return false;
+            }
+            return true;
+          };
+          if (isHostContigC(hZShapeInfo)) {
+            const sd::LongType* oSi = outerPack->primary();
+            const sd::LongType numTadsVec4 = hostNumTads >> 2;
+            const sd::LongType innerStrideVec4 = hostInnerStride >> 2;
+            if (isHostContigC(oSi)) {
+              const unsigned int vBlocks = static_cast<unsigned int>(
+                  std::min<sd::LongType>((numTadsVec4 + 255) / 256, 65535));
+              simpleReduceSmallTadF32Vec4<OpType><<<vBlocks, 256u, 0, *stream>>>(
+                  reinterpret_cast<const float4*>(x), numTadsVec4, 0, 0, hostTadLen, innerStrideVec4,
+                  extraParams, reinterpret_cast<float4*>(z));
+              launchedVec4 = true;
+            } else {
+              const sd::LongType oRk = shape::rank(oSi);
+              const sd::LongType* oSh = shape::shapeOf(oSi);
+              const sd::LongType* oSt = shape::stride(oSi);
+              int nonUnit = 0;
+              sd::LongType d0 = -1, d1 = -1;
+              for (sd::LongType d = 0; d < oRk; ++d) {
+                if (oSh[d] > 1) {
+                  if (nonUnit == 0) d0 = d;
+                  else if (nonUnit == 1) d1 = d;
+                  ++nonUnit;
+                }
+              }
+              if (nonUnit == 2 && oSt[d1] == 1 && (oSh[d1] & 3) == 0 && (oSt[d0] & 3) == 0) {
+                const unsigned int vBlocks = static_cast<unsigned int>(
+                    std::min<sd::LongType>((numTadsVec4 + 255) / 256, 65535));
+                simpleReduceSmallTadF32Vec4<OpType><<<vBlocks, 256u, 0, *stream>>>(
+                    reinterpret_cast<const float4*>(x), numTadsVec4, oSh[d1] >> 2, oSt[d0] >> 2,
+                    hostTadLen, innerStrideVec4, extraParams, reinterpret_cast<float4*>(z));
+                launchedVec4 = true;
+              }
+            }
+          }
+        }
+      }
+      if (!launchedVec4) {
+        const unsigned int smallBlocks = static_cast<unsigned int>(
+            std::min<sd::LongType>((hostNumTads + 255) / 256, 65535));
+        simpleReduceSmallTad<X, Z, OpType>
+            <<<smallBlocks, 256u, 0, *stream>>>(
+                x,
+                reinterpret_cast<const sd::LongType*>(outerPack->special()),
+                hostTadLen,
+                hostInnerStride,
+                extraParams,
+                z,
+                dZShapeInfo);
+      }
     } else {
       simpleReduce<X, Z, OpType>
           <<<launchDims.x, launchDims.y, 0, *stream>>>(

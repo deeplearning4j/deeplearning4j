@@ -62,9 +62,10 @@ SD_KERNEL __launch_bounds__(256, 6) static void addContiguousKernel(const void* 
         return (a > b) ? ((a - b) >= totalBytes) : ((b - a) >= totalBytes);
       };
       const bool aliased = (vx == vz) || (vy == vz);
-      // Exact in-place (vx == vz or vy == vz) is strictly read-before-write per thread at index i,
-      // so streaming __ldcs/__stcs is safe whenever buffers do not partially overlap at a non-zero offset.
-      const bool streamLarge = (vecLen >= 8192) && exactOrDisjoint(xAddr, zAddr) && exactOrDisjoint(yAddr, zAddr);
+      // Only use streaming __ldcs/__stcs when each operand is >= 16 MiB (working set >= 48 MiB,
+      // exceeding GB10's 24 MiB L2). Smaller intermediates (128 KiB - 16 MiB) are immediately
+      // consumed by the next op and must stay write-allocated in L2 rather than evicted-first.
+      const bool streamLarge = (vecLen >= 1048576LL) && exactOrDisjoint(xAddr, zAddr) && exactOrDisjoint(yAddr, zAddr);
 #if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
       if constexpr (std::is_same<T, float16>::value) {
         if (streamLarge) {
@@ -139,6 +140,34 @@ SD_KERNEL __launch_bounds__(256, 6) static void addContiguousKernel(const void* 
         return;
       }
 #endif
+      if constexpr (std::is_same<T, float>::value) {
+        const float4* xf = reinterpret_cast<const float4*>(vx);
+        const float4* yf = reinterpret_cast<const float4*>(vy);
+        float4* zf = reinterpret_cast<float4*>(vz);
+        if (streamLarge) {
+          for (sd::LongType i = tid; i < vecLen; i += step) {
+            const float4 a = __ldcs(xf + i);
+            const float4 b = __ldcs(yf + i);
+            __stcs(zf + i, make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w));
+          }
+        } else if (vecLen <= 0x7fffffffLL) {
+          const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+          const uint32_t step32 = static_cast<uint32_t>(step);
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const float4 a = aliased ? xf[i] : __ldg(xf + i);
+            const float4 b = aliased ? yf[i] : __ldg(yf + i);
+            zf[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+          }
+        } else {
+          for (sd::LongType i = tid; i < vecLen; i += step) {
+            const float4 a = aliased ? xf[i] : __ldg(xf + i);
+            const float4 b = aliased ? yf[i] : __ldg(yf + i);
+            zf[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+          }
+        }
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] + y[j];
+        return;
+      }
       union Vec128 {
         uint4 u4;
         T v[kVec];
@@ -239,6 +268,28 @@ SD_KERNEL __launch_bounds__(256, 6) static void subtractContiguousKernel(const v
         return;
       }
 #endif
+      if constexpr (std::is_same<T, float>::value) {
+        const float4* xf = reinterpret_cast<const float4*>(vx);
+        const float4* yf = reinterpret_cast<const float4*>(vy);
+        float4* zf = reinterpret_cast<float4*>(vz);
+        if (vecLen <= 0x7fffffffLL) {
+          const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+          const uint32_t step32 = static_cast<uint32_t>(step);
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const float4 a = aliased ? xf[i] : __ldg(xf + i);
+            const float4 b = aliased ? yf[i] : __ldg(yf + i);
+            zf[i] = make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+          }
+        } else {
+          for (sd::LongType i = tid; i < vecLen; i += step) {
+            const float4 a = aliased ? xf[i] : __ldg(xf + i);
+            const float4 b = aliased ? yf[i] : __ldg(yf + i);
+            zf[i] = make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w);
+          }
+        }
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] - y[j];
+        return;
+      }
       union Vec128 {
         uint4 u4;
         T v[kVec];
@@ -294,9 +345,10 @@ SD_KERNEL __launch_bounds__(256, 6) static void multiplyContiguousKernel(const v
         return (a > b) ? ((a - b) >= totalBytes) : ((b - a) >= totalBytes);
       };
       const bool aliased = (vx == vz) || (vy == vz);
-      // Exact in-place (vx == vz or vy == vz) is strictly read-before-write per thread at index i,
-      // so streaming __ldcs/__stcs is safe whenever buffers do not partially overlap at a non-zero offset.
-      const bool streamLarge = (vecLen >= 8192) && exactOrDisjoint(xAddr, zAddr) && exactOrDisjoint(yAddr, zAddr);
+      // Only use streaming __ldcs/__stcs when each operand is >= 16 MiB (working set >= 48 MiB,
+      // exceeding GB10's 24 MiB L2). Smaller intermediates (128 KiB - 16 MiB) are immediately
+      // consumed by the next op and must stay write-allocated in L2 rather than evicted-first.
+      const bool streamLarge = (vecLen >= 1048576LL) && exactOrDisjoint(xAddr, zAddr) && exactOrDisjoint(yAddr, zAddr);
 #if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
       if constexpr (std::is_same<T, float16>::value) {
         if (streamLarge) {
@@ -371,6 +423,34 @@ SD_KERNEL __launch_bounds__(256, 6) static void multiplyContiguousKernel(const v
         return;
       }
 #endif
+      if constexpr (std::is_same<T, float>::value) {
+        const float4* xf = reinterpret_cast<const float4*>(vx);
+        const float4* yf = reinterpret_cast<const float4*>(vy);
+        float4* zf = reinterpret_cast<float4*>(vz);
+        if (streamLarge) {
+          for (sd::LongType i = tid; i < vecLen; i += step) {
+            const float4 a = __ldcs(xf + i);
+            const float4 b = __ldcs(yf + i);
+            __stcs(zf + i, make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w));
+          }
+        } else if (vecLen <= 0x7fffffffLL) {
+          const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+          const uint32_t step32 = static_cast<uint32_t>(step);
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const float4 a = aliased ? xf[i] : __ldg(xf + i);
+            const float4 b = aliased ? yf[i] : __ldg(yf + i);
+            zf[i] = make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+          }
+        } else {
+          for (sd::LongType i = tid; i < vecLen; i += step) {
+            const float4 a = aliased ? xf[i] : __ldg(xf + i);
+            const float4 b = aliased ? yf[i] : __ldg(yf + i);
+            zf[i] = make_float4(a.x * b.x, a.y * b.y, a.z * b.z, a.w * b.w);
+          }
+        }
+        for (sd::LongType j = vecLen * kVec + tid; j < len; j += step) z[j] = x[j] * y[j];
+        return;
+      }
       union Vec128 {
         uint4 u4;
         T v[kVec];
@@ -525,11 +605,21 @@ static SD_DEVICE SD_INLINE void bf1DLastBody(const void* vx, const void* vy, voi
         const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
         const uint32_t step32 = static_cast<uint32_t>(step);
         const uint32_t lvec32 = static_cast<uint32_t>(lastVec);
-        for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
-          const uint32_t col = i % lvec32;
-          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
-          const uint4 ry = aliased ? yVec[col] : __ldg(yVec + col);
-          zVec[i] = bfVecBinary128<T, OpKind>(rx, ry);
+        if ((lvec32 & (lvec32 - 1u)) == 0u) {
+          const uint32_t mask = lvec32 - 1u;
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const uint32_t col = i & mask;
+            const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+            const uint4 ry = aliased ? yVec[col] : __ldg(yVec + col);
+            zVec[i] = bfVecBinary128<T, OpKind>(rx, ry);
+          }
+        } else {
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const uint32_t col = i % lvec32;
+            const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+            const uint4 ry = aliased ? yVec[col] : __ldg(yVec + col);
+            zVec[i] = bfVecBinary128<T, OpKind>(rx, ry);
+          }
         }
       } else {
         for (sd::LongType i = tid; i < vecLen; i += step) {
@@ -584,10 +674,19 @@ static SD_DEVICE SD_INLINE void bfRowBroadcastBody(const void* vx, const void* v
         const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
         const uint32_t step32 = static_cast<uint32_t>(step);
         const uint32_t lvec32 = static_cast<uint32_t>(lastVec);
-        for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
-          const uint32_t row = i / lvec32;
-          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
-          zVec[i] = bfVecScalar128<T, OpKind>(rx, y[row]);
+        if ((lvec32 & (lvec32 - 1u)) == 0u) {
+          const uint32_t shift = static_cast<uint32_t>(__ffs(static_cast<int>(lvec32)) - 1);
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const uint32_t row = i >> shift;
+            const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+            zVec[i] = bfVecScalar128<T, OpKind>(rx, y[row]);
+          }
+        } else {
+          for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+            const uint32_t row = i / lvec32;
+            const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+            zVec[i] = bfVecScalar128<T, OpKind>(rx, y[row]);
+          }
         }
       } else {
         for (sd::LongType i = tid; i < vecLen; i += step) {

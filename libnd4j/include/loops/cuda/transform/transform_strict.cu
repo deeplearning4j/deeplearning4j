@@ -30,7 +30,7 @@
 using namespace simdOps;
 
 template <typename X, typename OpType>
-SD_KERNEL SD_INLINE void transformStrictSimple(const void *x, const sd::LongType *xShapeInfo, sd::LongType xRank, void *params, void *z,
+SD_KERNEL __launch_bounds__(256, 4) SD_INLINE void transformStrictSimple(const void *x, const sd::LongType *xShapeInfo, sd::LongType xRank, void *params, void *z,
                                     const sd::LongType *zShapeInfo, sd::LongType zRank,
                                     sd::LongType *allocationPointer,
                                     void *reductionPointer, const sd::LongType *tadShapeInfo,
@@ -200,16 +200,32 @@ SD_DEVICE void TransformStrict<X>::transformCuda(const void *vx, const sd::LongT
          const sd::LongType vecLen = length >> 2;
          const uint4* xVec = reinterpret_cast<const uint4*>(x);
          uint4* zVec = reinterpret_cast<uint4*>(z);
-         for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
-           const uint4 inRaw = __ldg(xVec + i);
-           const X* xv = reinterpret_cast<const X*>(&inRaw);
-           uint4 outRaw;
-           X* zv = reinterpret_cast<X*>(&outRaw);
-           zv[0] = OpType::op(xv[0], params);
-           zv[1] = OpType::op(xv[1], params);
-           zv[2] = OpType::op(xv[2], params);
-           zv[3] = OpType::op(xv[3], params);
-           zVec[i] = outRaw;
+         if (vecLen <= 0x7fffffffLL) {
+           const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+           const uint32_t step32 = static_cast<uint32_t>(totalThreads);
+           for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+             const uint4 inRaw = __ldg(xVec + i);
+             const X* xv = reinterpret_cast<const X*>(&inRaw);
+             uint4 outRaw;
+             X* zv = reinterpret_cast<X*>(&outRaw);
+             zv[0] = OpType::op(xv[0], params);
+             zv[1] = OpType::op(xv[1], params);
+             zv[2] = OpType::op(xv[2], params);
+             zv[3] = OpType::op(xv[3], params);
+             zVec[i] = outRaw;
+           }
+         } else {
+           for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+             const uint4 inRaw = __ldg(xVec + i);
+             const X* xv = reinterpret_cast<const X*>(&inRaw);
+             uint4 outRaw;
+             X* zv = reinterpret_cast<X*>(&outRaw);
+             zv[0] = OpType::op(xv[0], params);
+             zv[1] = OpType::op(xv[1], params);
+             zv[2] = OpType::op(xv[2], params);
+             zv[3] = OpType::op(xv[3], params);
+             zVec[i] = outRaw;
+           }
          }
          for (sd::LongType i = (vecLen << 2) + tid; i < length; i += totalThreads) {
            z[i] = OpType::op(x[i], params);
@@ -221,16 +237,32 @@ SD_DEVICE void TransformStrict<X>::transformCuda(const void *vx, const sd::LongT
          const sd::LongType vecLen = length >> 3;
          const uint4* xVec = reinterpret_cast<const uint4*>(x);
          uint4* zVec = reinterpret_cast<uint4*>(z);
-         for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
-           const uint4 inRaw = __ldg(xVec + i);
-           const X* xv = reinterpret_cast<const X*>(&inRaw);
-           uint4 outRaw;
-           X* zv = reinterpret_cast<X*>(&outRaw);
-           #pragma unroll
-           for (int k = 0; k < 8; ++k) {
-             zv[k] = OpType::op(xv[k], params);
+         if (vecLen <= 0x7fffffffLL) {
+           const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+           const uint32_t step32 = static_cast<uint32_t>(totalThreads);
+           for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+             const uint4 inRaw = __ldg(xVec + i);
+             const X* xv = reinterpret_cast<const X*>(&inRaw);
+             uint4 outRaw;
+             X* zv = reinterpret_cast<X*>(&outRaw);
+             #pragma unroll
+             for (int k = 0; k < 8; ++k) {
+               zv[k] = OpType::op(xv[k], params);
+             }
+             zVec[i] = outRaw;
            }
-           zVec[i] = outRaw;
+         } else {
+           for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+             const uint4 inRaw = __ldg(xVec + i);
+             const X* xv = reinterpret_cast<const X*>(&inRaw);
+             uint4 outRaw;
+             X* zv = reinterpret_cast<X*>(&outRaw);
+             #pragma unroll
+             for (int k = 0; k < 8; ++k) {
+               zv[k] = OpType::op(xv[k], params);
+             }
+             zVec[i] = outRaw;
+           }
          }
          for (sd::LongType i = (vecLen << 3) + tid; i < length; i += totalThreads) {
            z[i] = OpType::op(x[i], params);
