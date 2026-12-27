@@ -1093,6 +1093,7 @@ void VulkanExecutionStream::recycleStaging(StagingAllocation&& staging) {
 }
 
 void VulkanExecutionStream::trimStagingPool(VkDeviceSize retainBytes, int64_t minIdleNanos) {
+  if (stagingPool_.empty() || stagingPoolBytes_ <= retainBytes) return;
   const int64_t now = minIdleNanos > 0 ? steadyNowNanos() : 0;
   // Oldest returns first: they are the least likely to be reused.
   for (size_t i = 0; i < stagingPool_.size() && stagingPoolBytes_ > retainBytes;) {

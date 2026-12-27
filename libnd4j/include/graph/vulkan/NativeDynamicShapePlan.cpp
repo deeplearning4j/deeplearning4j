@@ -552,8 +552,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                 const auto* extChecksData = dcPtr->extChecks.data();
                 for (int i = 0; i < numExternalInputs; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-                  if (i + 4 < numExternalInputs && externalInputs[i + 4] != nullptr) {
-                    __builtin_prefetch(externalInputs[i + 4], 0, 0);
+                  if (i + 8 < numExternalInputs && externalInputs[i + 8] != nullptr) {
+                    __builtin_prefetch(externalInputs[i + 8], 0, 3);
                   }
 #endif
                   const bool checkScan = !scanTokenMatches && readHereData[i] != 0;
@@ -591,8 +591,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
               } else if (!scanTokenMatches) {
                 for (int i = 0; i < numExternalInputs; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-                  if (i + 4 < numExternalInputs && externalInputs[i + 4] != nullptr) {
-                    __builtin_prefetch(externalInputs[i + 4], 0, 0);
+                  if (i + 8 < numExternalInputs && externalInputs[i + 8] != nullptr) {
+                    __builtin_prefetch(externalInputs[i + 8], 0, 3);
                   }
 #endif
                   if (readHereData[i] == 0) continue;

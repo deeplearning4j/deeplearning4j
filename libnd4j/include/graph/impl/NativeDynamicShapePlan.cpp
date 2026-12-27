@@ -8193,6 +8193,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     const ExternalInputRecord* recordsData = nullptr;
     bool hasPinnedEntries = false;
     bool allShapeBufsNonNull = false;
+    bool allArrsNonNull = false;
     uint64_t frozenPinDestructions = 0;
     uint64_t frozenRefReleaseEpoch = 0;
     std::vector<ExtHotEntry> hot;
@@ -8269,13 +8270,58 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     const auto* hotData = snap->hot.data();
     const auto* coldData = snap->cold.data();
     if (pinsValid) {
-      if (snap->allShapeBufsNonNull) {
+      if (snap->allArrsNonNull && snap->allShapeBufsNonNull) {
+        const int n = count;
+        const int pfLimit = n - 8;
+        int e = 0;
+        for (; e < pfLimit; ++e) {
+#if defined(__GNUC__) || defined(__clang__)
+          // Locality 3 emits ARM64 pldl1keep (L1 cache); locality 1 emitted pldl3keep,
+          // causing L1 misses on both _buffer (offset +0) and _offset (offset +64).
+          const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 8]);
+          __builtin_prefetch(pfBase, 0, 3);
+          __builtin_prefetch(pfBase + 64, 0, 3);
+#endif
+          const auto& h = hotData[e];
+          NDArray* const arr = externalInputs[e];
+          if (arr != h.arr) {
+            allIdentical = false;
+            break;
+          }
+          const uintptr_t fieldDiff =
+              (reinterpret_cast<uintptr_t>(arr->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h.db)) |
+              (reinterpret_cast<uintptr_t>(arr->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h.shapeBuf)) |
+              static_cast<uintptr_t>(arr->offset() ^ h.offset);
+          if (fieldDiff != 0) {
+            allIdentical = false;
+            break;
+          }
+        }
+        if (allIdentical) {
+          for (; e < n; ++e) {
+            const auto& h = hotData[e];
+            NDArray* const arr = externalInputs[e];
+            if (arr != h.arr) {
+              allIdentical = false;
+              break;
+            }
+            const uintptr_t fieldDiff =
+                (reinterpret_cast<uintptr_t>(arr->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h.db)) |
+                (reinterpret_cast<uintptr_t>(arr->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h.shapeBuf)) |
+                static_cast<uintptr_t>(arr->offset() ^ h.offset);
+            if (fieldDiff != 0) {
+              allIdentical = false;
+              break;
+            }
+          }
+        }
+      } else if (snap->allShapeBufsNonNull) {
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
-          if (e + 4 < count && externalInputs[e + 4] != nullptr) {
-            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 4]);
-            __builtin_prefetch(pfBase, 0, 1);
-            __builtin_prefetch(pfBase + 64, 0, 1);
+          if (e + 8 < count && externalInputs[e + 8] != nullptr) {
+            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 8]);
+            __builtin_prefetch(pfBase, 0, 3);
+            __builtin_prefetch(pfBase + 64, 0, 3);
           }
 #endif
           const auto& h = hotData[e];
@@ -8285,9 +8331,9 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
             break;
           }
           if (arr != nullptr &&
-              (arr->dataBuffer() != h.db ||
-               arr->shapeInfoConstBuffer() != h.shapeBuf ||
-               arr->offset() != h.offset)) {
+              ((reinterpret_cast<uintptr_t>(arr->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h.db)) |
+               (reinterpret_cast<uintptr_t>(arr->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h.shapeBuf)) |
+               static_cast<uintptr_t>(arr->offset() ^ h.offset)) != 0) {
             allIdentical = false;
             break;
           }
@@ -8295,10 +8341,10 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       } else {
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
-          if (e + 4 < count && externalInputs[e + 4] != nullptr) {
-            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 4]);
-            __builtin_prefetch(pfBase, 0, 1);
-            __builtin_prefetch(pfBase + 64, 0, 1);
+          if (e + 8 < count && externalInputs[e + 8] != nullptr) {
+            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 8]);
+            __builtin_prefetch(pfBase, 0, 3);
+            __builtin_prefetch(pfBase + 64, 0, 3);
           }
 #endif
           const auto& h = hotData[e];
@@ -8586,8 +8632,10 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     snap->cold.resize(static_cast<size_t>(count));
     snap->refreshValueIndices.clear();
     bool allShapeBufs = true;
+    bool allArrs = true;
     for (int e = 0; e < count; e++) {
       NDArray* arr = externalInputs[e];
+      if (arr == nullptr) allArrs = false;
       DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
       void* sp = db != nullptr ? db->special() : nullptr;
       const ConstantShapeBuffer* sbuf = arr != nullptr ? arr->shapeInfoConstBuffer() : nullptr;
@@ -8606,6 +8654,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       }
     }
     snap->allShapeBufsNonNull = allShapeBufs;
+    snap->allArrsNonNull = allArrs;
     stampPinnedEntries(snap);
     tl_armedExternalSurface = {this, externalInputs, count, snap->surfaceToken, false};
   }
@@ -10330,6 +10379,11 @@ HostGuardVerdict checkSlotRuntimeGuardsOnHostBatch(const graph::NativeSlot* slot
 namespace graph {
 Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
     GraphSegment& seg, NDArray** externalArrays, int numExt) {
+  if (seg.def.externalInputIndexGuardSlots.empty() &&
+      seg.def.cachePositionGuardSlots.empty() &&
+      seg.def.bandBoundGuardCandidateSlots.empty()) {
+    return Status::OK;
+  }
   // The three lists were computed ONCE in buildSegments()
   // (computeGuardedSlotsForRange above) from row/op + wiring alone:
   //   - externalInputIndexGuardSlots: gather/scatter checkIndices and segment
@@ -10451,6 +10505,7 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
       std::unordered_map<CachePosListKey, CachedCachePosList, CachePosListKeyHash> map;
     };
     static thread_local CachePosListCacheTls tl_cachePosListCache;
+    CachePosListCacheTls& cacheTls = tl_cachePosListCache;
     const size_t nGuardSlots = seg.def.cachePositionGuardSlots.size();
     const int firstGuardSlot = seg.def.cachePositionGuardSlots.front();
     const int lastGuardSlot = seg.def.cachePositionGuardSlots.back();
@@ -10458,14 +10513,14 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         this, slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
         nGuardSlots, firstGuardSlot, lastGuardSlot};
     const CachedCachePosList* cachedList = nullptr;
-    if (tl_cachePosListCache.lastVal != nullptr && tl_cachePosListCache.lastKey == cachePosLookupKey) {
-      cachedList = tl_cachePosListCache.lastVal;
+    if (cacheTls.lastVal != nullptr && cacheTls.lastKey == cachePosLookupKey) {
+      cachedList = cacheTls.lastVal;
     } else {
-      auto cpIt = tl_cachePosListCache.map.find(cachePosLookupKey);
-      if (cpIt != tl_cachePosListCache.map.end()) {
+      auto cpIt = cacheTls.map.find(cachePosLookupKey);
+      if (cpIt != cacheTls.map.end()) {
         cachedList = &cpIt->second;
-        tl_cachePosListCache.lastKey = cachePosLookupKey;
-        tl_cachePosListCache.lastVal = cachedList;
+        cacheTls.lastKey = cachePosLookupKey;
+        cacheTls.lastVal = cachedList;
       }
     }
     if (cachedList == nullptr) {
@@ -10514,14 +10569,14 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         }
         fresh.items.push_back(item);
       }
-      if (tl_cachePosListCache.map.size() >= 512) {
-        tl_cachePosListCache.map.clear();
-        tl_cachePosListCache.lastVal = nullptr;
+      if (cacheTls.map.size() >= 512) {
+        cacheTls.map.clear();
+        cacheTls.lastVal = nullptr;
       }
-      auto inserted = tl_cachePosListCache.map.emplace(cachePosLookupKey, std::move(fresh));
+      auto inserted = cacheTls.map.emplace(cachePosLookupKey, std::move(fresh));
       cachedList = &inserted.first->second;
-      tl_cachePosListCache.lastKey = cachePosLookupKey;
-      tl_cachePosListCache.lastVal = cachedList;
+      cacheTls.lastKey = cachePosLookupKey;
+      cacheTls.lastVal = cachedList;
     }
 
     struct VerifiedCachePosSig {
