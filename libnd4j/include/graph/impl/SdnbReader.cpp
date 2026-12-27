@@ -49,6 +49,94 @@ namespace {
 
 constexpr size_t kLargeTensorBytes = 1024U * 1024U;
 
+#if defined(SD_VULKAN) && !defined(_WIN32)
+struct VulkanMadviseEvictBatch {
+  size_t pageSize = 4096u;
+  uintptr_t safeBase = 0;
+  uintptr_t safeLimit = 0;
+  uintptr_t pendingStart = 0;
+  uintptr_t pendingEnd = 0;
+  static constexpr size_t kFlushThresholdBytes = 32u * 1024u * 1024u;
+
+  void flush() {
+    if (pendingEnd > pendingStart) {
+      (void)::madvise(reinterpret_cast<void*>(pendingStart),
+                      static_cast<size_t>(pendingEnd - pendingStart),
+                      MADV_DONTNEED);
+    }
+    pendingStart = 0;
+    pendingEnd = 0;
+  }
+
+  void add(uintptr_t alignedStart, uintptr_t alignedEnd) {
+    if (alignedEnd <= alignedStart) return;
+    if (pendingEnd == 0) {
+      pendingStart = alignedStart;
+      pendingEnd = alignedEnd;
+    } else if (alignedStart >= pendingStart && alignedEnd <= pendingEnd) {
+      return;
+    } else if (alignedStart <= pendingEnd) {
+      if (alignedStart < pendingStart) pendingStart = alignedStart;
+      if (alignedEnd > pendingEnd) pendingEnd = alignedEnd;
+    } else if (safeLimit > safeBase && alignedStart >= safeBase && alignedEnd <= safeLimit &&
+               alignedStart - pendingEnd <= pageSize) {
+      // Adjacent weight tensors inside the appended payload region separated by at most
+      // one boundary page: coalesce to avoid per-tensor mmap_lock/TLB shootdowns.
+      pendingEnd = alignedEnd;
+    } else {
+      flush();
+      pendingStart = alignedStart;
+      pendingEnd = alignedEnd;
+    }
+    if (pendingEnd - pendingStart >= kFlushThresholdBytes) {
+      flush();
+    }
+  }
+};
+
+thread_local VulkanMadviseEvictBatch* gActiveVulkanEvictBatch = nullptr;
+
+struct ScopedVulkanMadviseEvictBatch {
+  VulkanMadviseEvictBatch batch;
+  VulkanMadviseEvictBatch* prev = nullptr;
+  uintptr_t seqStart = 0;
+  uintptr_t seqEnd = 0;
+
+  ScopedVulkanMadviseEvictBatch(const uint8_t* data, size_t size,
+                                bool hasAppendedBase, size_t appendedBase) {
+    const long sz = ::sysconf(_SC_PAGESIZE);
+    batch.pageSize = sz > 0 ? static_cast<size_t>(sz) : 4096u;
+    if (data != nullptr && size > 0) {
+      const uintptr_t base = reinterpret_cast<uintptr_t>(data);
+      const uintptr_t mask = ~(static_cast<uintptr_t>(batch.pageSize) - 1u);
+      if (hasAppendedBase && appendedBase < size) {
+        batch.safeBase = (base + appendedBase + batch.pageSize - 1u) & mask;
+        batch.safeLimit = (base + size) & mask;
+      }
+      seqStart = (base + batch.pageSize - 1u) & mask;
+      seqEnd = (base + size) & mask;
+      if (seqEnd > seqStart) {
+        (void)::madvise(reinterpret_cast<void*>(seqStart),
+                        static_cast<size_t>(seqEnd - seqStart),
+                        MADV_SEQUENTIAL);
+      }
+    }
+    prev = gActiveVulkanEvictBatch;
+    gActiveVulkanEvictBatch = &batch;
+  }
+
+  ~ScopedVulkanMadviseEvictBatch() {
+    batch.flush();
+    if (seqEnd > seqStart) {
+      (void)::madvise(reinterpret_cast<void*>(seqStart),
+                      static_cast<size_t>(seqEnd - seqStart),
+                      MADV_NORMAL);
+    }
+    gActiveVulkanEvictBatch = prev;
+  }
+};
+#endif
+
 uint8_t* prepareWritablePrimary(NDArray* array, size_t totalBytes, size_t populatedBytes = 0) {
   if (array == nullptr) return nullptr;
 
@@ -560,9 +648,13 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
       const uintptr_t alignedEnd =
           rawEnd & ~(static_cast<uintptr_t>(pageSize) - 1u);
       if (alignedEnd > alignedStart) {
-        (void)::madvise(reinterpret_cast<void*>(alignedStart),
-                        static_cast<size_t>(alignedEnd - alignedStart),
-                        MADV_DONTNEED);
+        if (VulkanMadviseEvictBatch* evictBatch = gActiveVulkanEvictBatch) {
+          evictBatch->add(alignedStart, alignedEnd);
+        } else {
+          (void)::madvise(reinterpret_cast<void*>(alignedStart),
+                          static_cast<size_t>(alignedEnd - alignedStart),
+                          MADV_DONTNEED);
+        }
       }
     }
 #endif
@@ -697,6 +789,14 @@ SdnbReader::LoadedModel SdnbReader::loadAllOwned(
   if (!flatGraph_ || !flatGraph_->variables()) return model;
 
   auto* vars = flatGraph_->variables();
+  model.variables.reserve(vars->size());
+#if defined(SD_VULKAN) && !defined(_WIN32)
+  std::unique_ptr<ScopedVulkanMadviseEvictBatch> madviseScope;
+  if (inferenceOnly && fileBacked_ && data_ != nullptr && size_ > 0) {
+    madviseScope = std::make_unique<ScopedVulkanMadviseEvictBatch>(
+        data_, size_, hasAppendedDataBaseOffset_, appendedDataBaseOffset_);
+  }
+#endif
   for (unsigned int i = 0; i < vars->size(); i++) {
     auto* fv = vars->Get(i);
     if (!fv || !fv->name()) continue;
@@ -705,7 +805,7 @@ SdnbReader::LoadedModel SdnbReader::loadAllOwned(
     auto vtype = fv->variabletype();
 
     if (vtype == VarType_PLACEHOLDER) {
-      model.placeholderNames.push_back(name);
+      model.placeholderNames.push_back(std::move(name));
     } else if (vtype == VarType_CONSTANT || vtype == VarType_VARIABLE) {
       auto* arr = toArrayLayout(
           loadFlatArray(fv->ndarray(), inferenceOnly, requireFileBacked,
@@ -713,7 +813,7 @@ SdnbReader::LoadedModel SdnbReader::loadAllOwned(
                         &model.largeHeapOwnedBytes),
           payloadLayout(flatGraph_, fv->ndarray()));
       if (arr) {
-        model.variables[name] = arr;
+        model.variables.emplace(std::move(name), arr);
       } else if (requireFileBacked && fv->ndarray() != nullptr) {
         DSP_DIAG(COMPILE,
                  "SdnbReader::loadAllOwned: strict loading rejected variable %s",
