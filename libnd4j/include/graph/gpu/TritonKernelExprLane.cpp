@@ -43,7 +43,10 @@
 #include <math/LogarithmCompositions.h>
 #include <graph/gpu/TritonTargetDispatch.h>
 #include <graph/gpu/TritonTargetTraits.h>
+#if __has_include(<graph/kernelspec/KernelTuningRegistry.h>)
 #include <graph/kernelspec/KernelTuningRegistry.h>
+#define SD_HAS_KERNEL_TUNING_REGISTRY 1
+#endif
 #ifdef SD_CUDA
 #include <graph/gpu/JitGraphBackendCommon.h>
 #include <graph/gpu/PtxLibmModule.h>
@@ -216,6 +219,7 @@ inline kernelspec::ScheduleLimits tritonDeviceScheduleLimits(const kernelspec::D
   // tt.dot's smallest block axis: a stage declaring a tiled space presents
   // one [outer, inner] tile per program (kernelspec::stageTileOf).
   limits.minTileAxis = kTritonMinDotAxis;
+#ifdef SD_HAS_KERNEL_TUNING_REGISTRY
   if (kernelspec::hasActiveKernelTunings()) {
     kernelspec::KernelTuningQuery tq;
     tq.backend = "triton";
@@ -236,6 +240,7 @@ inline kernelspec::ScheduleLimits tritonDeviceScheduleLimits(const kernelspec::D
       if (cfg.minTileAxis > 0) limits.minTileAxis = std::max<int64_t>(kTritonMinDotAxis, cfg.minTileAxis);
     }
   }
+#endif
   return limits;
 }
 
@@ -2430,6 +2435,7 @@ std::vector<mlir::Value> tokenLoop(TritonExprLane& lane, const TritonTokenArgs& 
   // pipelineStages at its default (0) for every LOOP this template builds
   // outside a CONTRACT program's K-loop, so this is a no-op for them.
   int effectiveStages = args.pipelineStages;
+#ifdef SD_HAS_KERNEL_TUNING_REGISTRY
   if (effectiveStages >= 2 && kernelspec::hasActiveKernelTunings()) {
     kernelspec::KernelTuningQuery tq;
     tq.backend = "triton";
@@ -2442,6 +2448,7 @@ std::vector<mlir::Value> tokenLoop(TritonExprLane& lane, const TritonTokenArgs& 
       effectiveStages = tr.config.numStages;
     }
   }
+#endif
   if (effectiveStages >= 2) loop->setAttr("tt.num_stages", lane.builder->getI32IntegerAttr(effectiveStages));
   if (args.operands.empty())
     lane.builder->setInsertionPoint(loop.getBody()->getTerminator());
@@ -4764,6 +4771,7 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       mParallel = true;
     }
   }
+#ifdef SD_HAS_KERNEL_TUNING_REGISTRY
   if (kernelspec::hasActiveKernelTunings()) {
     kernelspec::KernelTuningQuery tq;
     tq.backend = "triton";
@@ -4791,6 +4799,7 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       }
     }
   }
+#endif
   const int shStrideA = tileK + (aB == 2 ? 8 : 4);
   const int shStrideB = tileK + (bB == 2 ? 8 : 4);
   if (!tile2d) {
