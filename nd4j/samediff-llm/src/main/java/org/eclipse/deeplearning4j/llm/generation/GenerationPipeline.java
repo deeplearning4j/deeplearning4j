@@ -767,8 +767,9 @@ public class GenerationPipeline implements AutoCloseable {
                         || decoder.hasVariable("mtp_past_qsa_k_cache")
                         || decoder.hasVariable("mtp_past_key_values.key"));
         String mtpDisabledReason = null;
-        if (decoder != null && decoder.hasVariable("mtp_past_qsa_k_cache")) {
-            mtpDisabledReason = "QSA sparse-attention MTP cache (mtp_past_qsa_k_cache) requires native QSA decode loop";
+        if (decoder != null && decoder.hasVariable("mtp_past_qsa_k_cache")
+                && findMtpQsaKRawOutputName(decoder) == null) {
+            mtpDisabledReason = "QSA sparse-attention MTP cache (mtp_past_qsa_k_cache) missing qsa_k_raw output";
         } else if (decoder != null && !decoder.hasVariable(MTP_KEY_CACHE_NAME)
                 && decoder.hasVariable("mtp_past_key_values.key")) {
             mtpDisabledReason = "Legacy unindexed MTP KV cache layout (mtp_past_key_values.key)";
@@ -778,11 +779,7 @@ public class GenerationPipeline implements AutoCloseable {
         this.bundledMtpActive = decoder != null && hasBundledMtpGraph(decoder);
         String specDisabledReason = null;
         if (decoder != null) {
-            if (!ModelIOConfig.findQsaKeyCachePairs(decoder).isEmpty()) {
-                specDisabledReason = "QSA sparse-attention cache requires scalar per-step decode";
-            } else if (PleNgramHasher.fromGraph(decoder) != null) {
-                specDisabledReason = "PLE per-layer embeddings require scalar per-step decode";
-            } else if (config != null && config.isRotatingKvEnabled()) {
+            if (config != null && config.isRotatingKvEnabled()) {
                 specDisabledReason = "Rotating KV cache requires scalar per-step decode";
             }
         }
@@ -3628,6 +3625,7 @@ public class GenerationPipeline implements AutoCloseable {
                 }
                 chunkedMtp.kvBuffers = reuseState != null && reuseState.mtpKvBuffers != null
                         ? reuseState.mtpKvBuffers : new LinkedHashMap<>();
+                chunkedMtp.qsaKeyCache = reuseState != null ? reuseState.mtpQsaKeyCache : null;
             }
 
             Map<Integer, INDArray> chunkIdsScratchBySeqLen = new HashMap<>();
@@ -4748,6 +4746,9 @@ public class GenerationPipeline implements AutoCloseable {
         InGraphKvState.PrefixSelectMode requestedPrefixMode = effectivePrefixSelectMode(decoder, recurrentStates);
         if (requestedPrefixMode != InGraphKvState.PrefixSelectMode.OFF) {
             for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                if (pair.isQsaKeyCache()) {
+                    continue;
+                }
                 String prefixName = pair.prefixOutputName();
                 if (prefixName == null || !decoder.hasVariable(prefixName)) {
                     throw new IllegalStateException(
@@ -5184,6 +5185,7 @@ public class GenerationPipeline implements AutoCloseable {
             state.mtpCausalMask = preparedMtp.causalMask;
             state.mtpPositionOffset = preparedMtp.positionOffset;
             state.mtpCachePosition = preparedMtp.cachePosition;
+            state.mtpQsaKeyCache = preparedMtp.qsaKeyCache;
             state.mtpSession = preparedMtp.session;
             state.mtpExecutor = preparedMtp.executor;
             state.mtpPlanHandle = preparedMtp.planHandle;
@@ -5196,6 +5198,10 @@ public class GenerationPipeline implements AutoCloseable {
             state.mtpKvInputExtIndices = preparedMtp.kvInputExtIndices;
             state.mtpLogitsOutputIdx = preparedMtp.logitsOutputIdx;
             state.mtpHiddenOutputIdx = preparedMtp.hiddenOutputIdx;
+            state.mtpQsaKeyCacheExtIdx = preparedMtp.qsaKeyCacheExtIdx;
+            state.mtpQsaKRawOutputIdx = preparedMtp.qsaKRawOutputIdx;
+            state.mtpRepairQsaKRawOutputIdx = preparedMtp.repairQsaKRawOutputIdx;
+            state.mtpRepairBatchQsaKRawOutputIdx = preparedMtp.repairBatchQsaKRawOutputIdx;
             state.mtpNumPlanExternalInputs = preparedMtp.numPlanExternalInputs;
             state.mtpNumPlanOutputs = preparedMtp.numPlanOutputs;
             state.mtpRepairSession = preparedMtp.repairSession;
@@ -6373,6 +6379,9 @@ public class GenerationPipeline implements AutoCloseable {
         InGraphKvState.PrefixSelectMode requestedPrefixMode = effectivePrefixSelectMode(decoder, recurrentStates);
         if (requestedPrefixMode != InGraphKvState.PrefixSelectMode.OFF) {
             for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                if (pair.isQsaKeyCache()) {
+                    continue;
+                }
                 String prefixName = pair.prefixOutputName();
                 if (prefixName == null || !decoder.hasVariable(prefixName)) {
                     throw new IllegalStateException(
@@ -7476,14 +7485,20 @@ public class GenerationPipeline implements AutoCloseable {
                         int p = 0;
                         for (int gdnIdx : state.gdnPrefixOutputIndices) prefixOutIdx[p++] = gdnIdx;
                         for (int convIdx : state.convPrefixOutputIndices) prefixOutIdx[p++] = convIdx;
+                        int[] convPrefixExt = state.convPrefixInputExtIndices != null
+                                ? state.convPrefixInputExtIndices : state.convStateExtIndices;
+                        int[] convPrefixStateOut = state.convPrefixStateOutputIndices != null
+                                ? state.convPrefixStateOutputIndices : state.convStateOutputIndices;
                         op.withMtpPrefixSelect(mode,
                                 state.gdnStateExtIndices, state.gdnStateOutputIndices,
-                                state.convStateExtIndices, state.convStateOutputIndices,
+                                convPrefixExt, convPrefixStateOut,
                                 prefixOutIdx);
                     }
                 }
                 applyConfiguredStopSequences(op, state.generatedSoFar);
                 if (state.pleHasher != null && state.pleNgramExtIdx >= 0) {
+                    boolean pleWindow = state.decodePleNgramIds != null && state.decodePleNgramIds.size(1) > 1;
+                    long[] pleInitHist = (pleWindow && savedPlePrev != null) ? savedPlePrev : state.plePrevTokens;
                     op.withPleNgramHasher(
                             state.pleNgramExtIdx,
                             state.pleHasher.getNgramSize(),
@@ -7492,7 +7507,19 @@ public class GenerationPipeline implements AutoCloseable {
                             state.pleHasher.getMultipliers(),
                             state.pleHasher.getHeadVocabSizes(),
                             state.pleHasher.getHeadOffsets(),
-                            state.plePrevTokens);
+                            pleInitHist);
+                }
+                if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE && config != null
+                        && config.getMaxSpeculativeTokens() > 0
+                        && state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()
+                        && state.mtpQsaKeyCache != null
+                        && state.mtpQsaKeyCacheExtIdx >= 0 && state.mtpQsaKRawOutputIdx >= 0) {
+                    state.mtpQsaKeyCache.syncToDevice();
+                    op.withMtpQsaKeyCache(
+                            state.mtpQsaKeyCacheExtIdx,
+                            state.mtpQsaKRawOutputIdx,
+                            state.mtpRepairQsaKRawOutputIdx,
+                            state.mtpRepairBatchQsaKRawOutputIdx);
                 }
 
                 attachRecurrentCommitFlag(op, state);
@@ -9369,17 +9396,45 @@ public class GenerationPipeline implements AutoCloseable {
      * expose these names. A graph with the target export but only part of the predictor
      * is a construction defect and throws instead of silently disabling MTP.
      */
+    private static final String MTP_QSA_KEY_CACHE_NAME = "mtp_past_qsa_k_cache";
+
+    /**
+     * Resolve the pre-attention raw QSA indexer key variable ({@code qsa_k_raw_<layerIdx>}) paired
+     * with {@code mtp_past_qsa_k_cache} (e.g. Qwen4-35B-A3B blk.40), or {@code null} when absent.
+     */
+    static String findMtpQsaKRawOutputName(SameDiff decoder) {
+        if (decoder == null || !decoder.hasVariable(MTP_QSA_KEY_CACHE_NAME)) return null;
+        Variable v = decoder.getVariables().get(MTP_QSA_KEY_CACHE_NAME);
+        if (v != null && v.getInputsForOp() != null) {
+            for (String opId : v.getInputsForOp()) {
+                DifferentialFunction fn = decoder.getOpById(opId);
+                if (fn != null) {
+                    String[] outs = decoder.getOutputsForOp(fn);
+                    if (outs != null) {
+                        for (String outName : outs) {
+                            if (outName != null && outName.startsWith("qsa_k_cache_out_")) {
+                                String suffix = outName.substring("qsa_k_cache_out_".length());
+                                String kRaw = "qsa_k_raw_" + suffix;
+                                if (decoder.hasVariable(kRaw)) return kRaw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     static boolean hasBundledMtpGraph(SameDiff decoder) {
         if (!decoder.hasVariable(TARGET_HIDDEN_STATES_NAME)) return false;
 
-        // Architectures whose bundled MTP predictor requires QSA indexer cache
-        // (e.g. Qwen4-35B-A3B blk.40) or legacy unindexed KV cache names fall back
-        // cleanly to trunk-only decoding until QSA MTP drafting is wired.
-        if (decoder.hasVariable("mtp_past_qsa_k_cache")
+        boolean unsupportedQsaMtp = decoder.hasVariable(MTP_QSA_KEY_CACHE_NAME)
+                && findMtpQsaKRawOutputName(decoder) == null;
+        if (unsupportedQsaMtp
                 || (!decoder.hasVariable(MTP_KEY_CACHE_NAME) && decoder.hasVariable("mtp_past_key_values.key"))) {
             log.warn("Disabling bundled MTP predictor: graph requires unsupported MTP placeholder "
-                    + "(mtp_past_qsa_k_cache={} legacyKv={}); running trunk-only decoding.",
-                    decoder.hasVariable("mtp_past_qsa_k_cache"),
+                    + "(unsupportedQsaMtp={} legacyKv={}); running trunk-only decoding.",
+                    unsupportedQsaMtp,
                     decoder.hasVariable("mtp_past_key_values.key"));
             return false;
         }
@@ -9470,6 +9525,7 @@ public class GenerationPipeline implements AutoCloseable {
         INDArray causalMask;
         INDArray positionOffset;
         INDArray cachePosition;
+        INDArray qsaKeyCache;
         InferenceSession session;
         DynamicShapePlanExecutor executor;
         Pointer planHandle;
@@ -9482,6 +9538,10 @@ public class GenerationPipeline implements AutoCloseable {
         int[] kvInputExtIndices;
         int logitsOutputIdx;
         int hiddenOutputIdx;
+        int qsaKeyCacheExtIdx = -1;
+        int qsaKRawOutputIdx = -1;
+        int repairQsaKRawOutputIdx = -1;
+        int repairBatchQsaKRawOutputIdx = -1;
         int numPlanExternalInputs;
         int numPlanOutputs;
         NativeExecutionBinding repairBinding;
@@ -9705,15 +9765,25 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.prefillInputMap.put(MTP_VALUE_CACHE_NAME, Nd4j.empty(mtpDtype));
         }
 
-        List<String> prefillOutputsRequested = Arrays.asList(
-                MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
+        String mtpQsaKRawName = findMtpQsaKRawOutputName(decoder);
+        if (mtpQsaKRawName != null && !prepared.prefillInputMap.containsKey(MTP_QSA_KEY_CACHE_NAME)) {
+            prepared.prefillInputMap.put(MTP_QSA_KEY_CACHE_NAME, Nd4j.empty(mtpDtype));
+        }
+
+        List<String> prefillOutputsRequested = mtpQsaKRawName != null
+                ? Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME, mtpQsaKRawName)
+                : Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
         Map<String, INDArray> mtpPrefillOutputs = outputWithSession(
                 prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
         INDArray keyStates = mtpPrefillOutputs.get(MTP_KEY_STATES_NAME);
         INDArray valueStates = mtpPrefillOutputs.get(MTP_VALUE_STATES_NAME);
+        INDArray qsaKRawPrefill = mtpQsaKRawName != null ? mtpPrefillOutputs.get(mtpQsaKRawName) : null;
         if (keyStates == null || valueStates == null || keyStates.rank() != 4 || valueStates.rank() != 4) {
             throw new IllegalStateException("MTP prefill did not return rank-4 K/V states: "
                     + mtpPrefillOutputs.keySet());
+        }
+        if (mtpQsaKRawName != null && (qsaKRawPrefill == null || qsaKRawPrefill.rank() != 3)) {
+            throw new IllegalStateException("MTP prefill did not return rank-3 QSA k_raw '" + mtpQsaKRawName + "'");
         }
 
         long kvHeads = keyStates.size(2);
@@ -9731,6 +9801,21 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.kvBuffers.put(MTP_VALUE_CACHE_NAME, valueCache);
         } else {
             valueCache.assign(0);
+        }
+        if (qsaKRawPrefill != null) {
+            long idxDim = qsaKRawPrefill.size(2);
+            INDArray qsaCache = prepared.qsaKeyCache != null ? prepared.qsaKeyCache
+                    : (reuseState != null ? reuseState.mtpQsaKeyCache : null);
+            if (qsaCache == null || qsaCache.wasClosed()
+                    || qsaCache.size(1) != maxKvLen || qsaCache.size(2) != idxDim
+                    || qsaCache.dataType() != qsaKRawPrefill.dataType()) {
+                qsaCache = Nd4j.zeros(qsaKRawPrefill.dataType(), 1, maxKvLen, idxDim);
+            } else {
+                qsaCache.assign(0);
+            }
+            qsaCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualPrefillLen), NDArrayIndex.all())
+                    .assign(qsaKRawPrefill.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualPrefillLen), NDArrayIndex.all()));
+            prepared.qsaKeyCache = qsaCache;
         }
         keyCache.get(
                 NDArrayIndex.all(),
@@ -9760,6 +9845,7 @@ public class GenerationPipeline implements AutoCloseable {
         } finally {
             keyStates.close();
             valueStates.close();
+            if (qsaKRawPrefill != null) qsaKRawPrefill.close();
         }
     }
 
@@ -9852,14 +9938,25 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.prefillInputMap.put(MTP_VALUE_CACHE_NAME, Nd4j.empty(mtpDtype));
         }
 
-        List<String> prefillOutputsRequested = Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
+        String mtpQsaKRawName = findMtpQsaKRawOutputName(decoder);
+        if (mtpQsaKRawName != null && !prepared.prefillInputMap.containsKey(MTP_QSA_KEY_CACHE_NAME)) {
+            prepared.prefillInputMap.put(MTP_QSA_KEY_CACHE_NAME, Nd4j.empty(mtpDtype));
+        }
+
+        List<String> prefillOutputsRequested = mtpQsaKRawName != null
+                ? Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME, mtpQsaKRawName)
+                : Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
         Map<String, INDArray> mtpPrefillOutputs = outputWithSession(
                 prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
         INDArray keyStates = mtpPrefillOutputs.get(MTP_KEY_STATES_NAME);
         INDArray valueStates = mtpPrefillOutputs.get(MTP_VALUE_STATES_NAME);
+        INDArray qsaKRawChunk = mtpQsaKRawName != null ? mtpPrefillOutputs.get(mtpQsaKRawName) : null;
         if (keyStates == null || valueStates == null || keyStates.rank() != 4 || valueStates.rank() != 4) {
             throw new IllegalStateException("MTP chunked prefill did not return rank-4 K/V states: "
                     + mtpPrefillOutputs.keySet());
+        }
+        if (mtpQsaKRawName != null && (qsaKRawChunk == null || qsaKRawChunk.rank() != 3)) {
+            throw new IllegalStateException("MTP chunked prefill did not return rank-3 QSA k_raw '" + mtpQsaKRawName + "'");
         }
 
         long kvHeads = keyStates.size(2);
@@ -9877,6 +9974,20 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.kvBuffers.put(MTP_VALUE_CACHE_NAME, valueCache);
         } else if (clearExistingKv) {
             valueCache.assign(0);
+        }
+        if (qsaKRawChunk != null) {
+            long idxDim = qsaKRawChunk.size(2);
+            INDArray qsaCache = prepared.qsaKeyCache;
+            if (qsaCache == null || qsaCache.wasClosed()
+                    || qsaCache.size(1) != maxKvLen || qsaCache.size(2) != idxDim
+                    || qsaCache.dataType() != qsaKRawChunk.dataType()) {
+                qsaCache = Nd4j.zeros(qsaKRawChunk.dataType(), 1, maxKvLen, idxDim);
+                prepared.qsaKeyCache = qsaCache;
+            } else if (clearExistingKv) {
+                qsaCache.assign(0);
+            }
+            qsaCache.get(NDArrayIndex.all(), NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen), NDArrayIndex.all())
+                    .assign(qsaKRawChunk.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualChunkLen), NDArrayIndex.all()));
         }
         keyCache.get(
                 NDArrayIndex.all(),
@@ -9901,6 +10012,7 @@ public class GenerationPipeline implements AutoCloseable {
         Nd4j.getExecutioner().commit();
         keyStates.close();
         valueStates.close();
+        if (qsaKRawChunk != null) qsaKRawChunk.close();
     }
 
     private void prepareBundledMtpDecodeFromPrefilled(
@@ -9978,6 +10090,18 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.cachePosition.putScalar(new long[]{}, predictorTailRow);
         }
 
+        String mtpQsaKRawName = findMtpQsaKRawOutputName(decoder);
+        if (mtpQsaKRawName != null && prepared.qsaKeyCache == null) {
+            if (reuseState != null && reuseState.mtpQsaKeyCache != null && !reuseState.mtpQsaKeyCache.wasClosed()
+                    && reuseState.mtpQsaKeyCache.size(1) == maxKvLen) {
+                prepared.qsaKeyCache = reuseState.mtpQsaKeyCache;
+            } else {
+                long[] qsaDecl = decoder.getVariable(MTP_QSA_KEY_CACHE_NAME).getShape();
+                long idxDim = (qsaDecl != null && qsaDecl.length == 3 && qsaDecl[2] > 0) ? qsaDecl[2] : headDim;
+                prepared.qsaKeyCache = Nd4j.zeros(mtpDtype, 1, maxKvLen, idxDim);
+            }
+        }
+
         Map<String, INDArray> decodeInputs = new LinkedHashMap<>();
         decodeInputs.put(MTP_INPUT_IDS_NAME, prepared.inputIds);
         decodeInputs.put(MTP_TARGET_HIDDEN_NAME, prepared.targetHiddenStates);
@@ -9986,16 +10110,27 @@ public class GenerationPipeline implements AutoCloseable {
         decodeInputs.put(MTP_CAUSAL_MASK_NAME, prepared.causalMask);
         decodeInputs.put(MTP_KEY_CACHE_NAME, keyCache);
         decodeInputs.put(MTP_VALUE_CACHE_NAME, valueCache);
+        if (mtpQsaKRawName != null && prepared.qsaKeyCache != null) {
+            decodeInputs.put(MTP_QSA_KEY_CACHE_NAME, prepared.qsaKeyCache);
+        }
 
-        List<String> decodeOutputsRequested = Arrays.asList(
-                MTP_LOGITS_NAME, MTP_HIDDEN_STATES_NAME);
+        List<String> decodeOutputsRequested = mtpQsaKRawName != null
+                ? Arrays.asList(MTP_LOGITS_NAME, MTP_HIDDEN_STATES_NAME, mtpQsaKRawName)
+                : Arrays.asList(MTP_LOGITS_NAME, MTP_HIDDEN_STATES_NAME);
         Map<String, INDArray> mtpDecodeOutputs = outputWithSession(
                 prepared.session, decodeInputs, decodeOutputsRequested);
         INDArray mtpLogits = mtpDecodeOutputs.get(MTP_LOGITS_NAME);
         INDArray mtpHidden = mtpDecodeOutputs.get(MTP_HIDDEN_STATES_NAME);
+        INDArray mtpWarmupQsaKRaw = mtpQsaKRawName != null ? mtpDecodeOutputs.get(mtpQsaKRawName) : null;
         if (mtpLogits == null || mtpHidden == null) {
             throw new IllegalStateException("MTP scalar warmup did not return logits and hidden states: "
                     + mtpDecodeOutputs.keySet());
+        }
+        if (mtpWarmupQsaKRaw != null && prepared.qsaKeyCache != null) {
+            prepared.qsaKeyCache.get(
+                    NDArrayIndex.all(),
+                    NDArrayIndex.interval(predictorTailRow, predictorTailRow + 1),
+                    NDArrayIndex.all()).assign(mtpWarmupQsaKRaw);
         }
 
         // Reading one predictor logit is the natural host-visible completion boundary for all
@@ -10034,6 +10169,13 @@ public class GenerationPipeline implements AutoCloseable {
         };
         prepared.logitsOutputIdx = resolveOutputIdx(prepared.executor, MTP_LOGITS_NAME);
         prepared.hiddenOutputIdx = resolveOutputIdx(prepared.executor, MTP_HIDDEN_STATES_NAME);
+        if (mtpQsaKRawName != null && prepared.qsaKeyCache != null) {
+            prepared.qsaKeyCacheExtIdx = resolveExtInputIdx(prepared.executor, MTP_QSA_KEY_CACHE_NAME);
+            prepared.qsaKRawOutputIdx = resolveOutputIdx(prepared.executor, mtpQsaKRawName);
+        } else {
+            prepared.qsaKeyCacheExtIdx = -1;
+            prepared.qsaKRawOutputIdx = -1;
+        }
         prepared.numPlanExternalInputs = prepared.executor.getCurrentPlan() != null
                 ? prepared.executor.getCurrentPlan().getExternalInputKeys().length : 0;
         prepared.numPlanOutputs = decodeOutputsRequested.size();
@@ -10122,7 +10264,9 @@ public class GenerationPipeline implements AutoCloseable {
                     && reuseState.mtpCausalMask == prepared.causalMask
                     && reuseState.mtpPositionOffset == prepared.positionOffset
                     && reuseState.mtpCachePosition == prepared.cachePosition
-                    && reuseState.mtpKvBuffers == prepared.kvBuffers;
+                    && reuseState.mtpKvBuffers == prepared.kvBuffers
+                    && reuseState.mtpQsaKeyCache == prepared.qsaKeyCache
+                    && (mtpQsaKRawName == null || reuseState.mtpRepairQsaKRawOutputIdx >= 0);
             boolean repairSlotBySlot = decoder.getGraphExecutionMode() == GraphExecutionMode.SLOT_BY_SLOT
                     || Nd4j.getEnvironment().tritonSkipKernels();
             if (canReuseScalarRepair) {
@@ -10138,15 +10282,18 @@ public class GenerationPipeline implements AutoCloseable {
                 prepared.repairKvInputExtIndices = reuseState.mtpRepairKvInputExtIndices;
                 prepared.repairKeyOutputIdx = reuseState.mtpRepairKeyOutputIdx;
                 prepared.repairValueOutputIdx = reuseState.mtpRepairValueOutputIdx;
+                prepared.repairQsaKRawOutputIdx = reuseState.mtpRepairQsaKRawOutputIdx;
             } else {
             prepared.repairSession = reuseState != null && reuseState.mtpRepairSession != null
                     ? reuseState.mtpRepairSession : decoder.getInferenceFactory().create(decoder);
-        List<String> repairOutputsRequested = Arrays.asList(
-                MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
+        List<String> repairOutputsRequested = mtpQsaKRawName != null
+                ? Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME, mtpQsaKRawName)
+                : Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
         Map<String, INDArray> repairOutputs = outputWithSession(
                 prepared.repairSession, decodeInputs, repairOutputsRequested);
         INDArray repairKey = repairOutputs.get(MTP_KEY_STATES_NAME);
         INDArray repairValue = repairOutputs.get(MTP_VALUE_STATES_NAME);
+        INDArray repairQsaKRaw = mtpQsaKRawName != null ? repairOutputs.get(mtpQsaKRawName) : null;
         if (repairKey == null || repairValue == null || repairKey.rank() != 4 || repairValue.rank() != 4) {
             throw new IllegalStateException("MTP K/V repair plan did not return rank-4 states: "
                     + repairOutputs.keySet());
@@ -10198,6 +10345,7 @@ public class GenerationPipeline implements AutoCloseable {
                 findBoundInputIndex(prepared.repairBinding, prepared.kvBuffers.get(MTP_VALUE_CACHE_NAME))};
         prepared.repairKeyOutputIdx = repairOutputsRequested.indexOf(MTP_KEY_STATES_NAME);
         prepared.repairValueOutputIdx = repairOutputsRequested.indexOf(MTP_VALUE_STATES_NAME);
+        prepared.repairQsaKRawOutputIdx = mtpQsaKRawName != null ? repairOutputsRequested.indexOf(mtpQsaKRawName) : -1;
         if (prepared.repairInputIdsExtIdx < 0 || prepared.repairTargetHiddenExtIdx < 0
                 || prepared.repairPositionOffsetExtIdx < 0
                 || prepared.repairKeyOutputIdx < 0 || prepared.repairValueOutputIdx < 0) {
@@ -10221,6 +10369,7 @@ public class GenerationPipeline implements AutoCloseable {
                 prepared.repairTargetHiddenExtIdx);
             repairKey.close();
             repairValue.close();
+            if (repairQsaKRaw != null) repairQsaKRaw.close();
             }
 
             if (enableMtpBatchRepair) {
@@ -10233,7 +10382,9 @@ public class GenerationPipeline implements AutoCloseable {
                     && reuseState.mtpRepairBatchCausalMask == prepared.repairBatchCausalMask
                     && reuseState.mtpRepairBatchPositionOffset == prepared.repairBatchPositionOffset
                     && reuseState.mtpRepairBatchCachePosition == prepared.repairBatchCachePosition
-                    && reuseState.mtpKvBuffers == prepared.kvBuffers;
+                    && reuseState.mtpKvBuffers == prepared.kvBuffers
+                    && reuseState.mtpQsaKeyCache == prepared.qsaKeyCache
+                    && (mtpQsaKRawName == null || reuseState.mtpRepairBatchQsaKRawOutputIdx >= 0);
             if (canReuseBatchRepair) {
                 prepared.repairBatchSession = reuseState.mtpRepairBatchSession;
                 prepared.repairBatchBinding = reuseState.mtpRepairBatchBinding;
@@ -10247,6 +10398,7 @@ public class GenerationPipeline implements AutoCloseable {
                 prepared.repairBatchKvInputExtIndices = reuseState.mtpRepairBatchKvInputExtIndices;
                 prepared.repairBatchKeyOutputIdx = reuseState.mtpRepairBatchKeyOutputIdx;
                 prepared.repairBatchValueOutputIdx = reuseState.mtpRepairBatchValueOutputIdx;
+                prepared.repairBatchQsaKRawOutputIdx = reuseState.mtpRepairBatchQsaKRawOutputIdx;
             } else {
             // Capture a second, fixed-width K/V-only plan against the independent
             // B=1 repair arrays. The scalar plan above remains available whenever
@@ -10282,8 +10434,12 @@ public class GenerationPipeline implements AutoCloseable {
             batchRepairInputs.put(MTP_CAUSAL_MASK_NAME, prepared.repairBatchCausalMask);
             batchRepairInputs.put(MTP_KEY_CACHE_NAME, keyCache);
             batchRepairInputs.put(MTP_VALUE_CACHE_NAME, valueCache);
-            List<String> batchRepairOutputsRequested = Arrays.asList(
-                    MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
+            if (mtpQsaKRawName != null && prepared.qsaKeyCache != null) {
+                batchRepairInputs.put(MTP_QSA_KEY_CACHE_NAME, prepared.qsaKeyCache);
+            }
+            List<String> batchRepairOutputsRequested = mtpQsaKRawName != null
+                    ? Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME, mtpQsaKRawName)
+                    : Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
             Map<String, INDArray> batchRepairOutputs;
             try {
                 batchRepairOutputs = outputWithSession(
@@ -10350,6 +10506,8 @@ public class GenerationPipeline implements AutoCloseable {
                     findBoundInputIndex(prepared.repairBatchBinding, valueCache)};
             prepared.repairBatchKeyOutputIdx = batchRepairOutputsRequested.indexOf(MTP_KEY_STATES_NAME);
             prepared.repairBatchValueOutputIdx = batchRepairOutputsRequested.indexOf(MTP_VALUE_STATES_NAME);
+            prepared.repairBatchQsaKRawOutputIdx = mtpQsaKRawName != null
+                    ? batchRepairOutputsRequested.indexOf(mtpQsaKRawName) : -1;
             // Required: ids, target hidden, position offset, key/value outputs.
             // Optional (may be pruned from the K/V-only dependency set): attention
             // mask, cache position, past-K/V graph inputs. -1 marks an absent
@@ -12855,13 +13013,19 @@ public class GenerationPipeline implements AutoCloseable {
         if (decoder == null || recurrentStates == null || recurrentStates.isEmpty()) {
             return InGraphKvState.PrefixSelectMode.OFF;
         }
+        int nonQsaCount = 0;
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+            if (pair.isQsaKeyCache()) {
+                // QSA key caches are append-only with causal masking and never need prefix rollback.
+                continue;
+            }
+            nonQsaCount++;
             String prefixName = pair.hasPrefixCapture() ? pair.prefixOutputName() : null;
             if (prefixName == null || !decoder.hasVariable(prefixName)) {
                 return InGraphKvState.PrefixSelectMode.OFF;
             }
         }
-        return InGraphKvState.PrefixSelectMode.SELECT;
+        return nonQsaCount > 0 ? InGraphKvState.PrefixSelectMode.SELECT : InGraphKvState.PrefixSelectMode.OFF;
     }
 
     /**
@@ -12911,7 +13075,16 @@ public class GenerationPipeline implements AutoCloseable {
         // populated from the same recurrentStates iteration.
         List<Integer> gdnPrefix = new ArrayList<>();
         List<Integer> convPrefix = new ArrayList<>();
+        List<Integer> convPrefixExtList = new ArrayList<>();
+        List<Integer> convPrefixStateOutList = new ArrayList<>();
+        int qsaKeyCacheCount = 0;
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+            if (pair.isQsaKeyCache()) {
+                // QSA indexer key caches are strictly causally masked by qPos and never need
+                // prefix rollback; commitRecurrentState commits them directly from planOutputs.
+                qsaKeyCacheCount++;
+                continue;
+            }
             if (!pair.hasPrefixCapture()) {
                 if (!explicitRequest) return InGraphKvState.PrefixSelectMode.OFF;
                 throw new IllegalStateException(
@@ -12936,6 +13109,8 @@ public class GenerationPipeline implements AutoCloseable {
                 gdnPrefix.add(prefixIdx);
             } else if (pair.isConv()) {
                 convPrefix.add(prefixIdx);
+                convPrefixExtList.add(resolveExtInputIdx(executor, pair.inputName));
+                convPrefixStateOutList.add(resolveOutputIdx(executor, pair.outputName));
             } else {
                 throw new IllegalStateException(
                         "nd4j.mtp.prefixSelect=" + mode + " unrecognized recurrent kind for " + pair);
@@ -12944,18 +13119,23 @@ public class GenerationPipeline implements AutoCloseable {
         // Cross-check the pairing against the ordinary feedback arrays the caller
         // just built: same layer counts, same order, and the state-input indices
         // resolve against the same plan identity.
+        int expectedPrefixConvCount = state.convStateOutputIndices == null
+                ? -1 : (state.convStateOutputIndices.length - qsaKeyCacheCount);
         if (state.gdnStateOutputIndices == null || state.convStateOutputIndices == null
                 || gdnPrefix.size() != state.gdnStateOutputIndices.length
-                || convPrefix.size() != state.convStateOutputIndices.length) {
+                || convPrefix.size() != expectedPrefixConvCount) {
             throw new IllegalStateException(
                     "nd4j.mtp.prefixSelect=" + mode + " ordinary/prefix layer counts disagree: "
                     + "gdn ordinary=" + (state.gdnStateOutputIndices == null ? -1 : state.gdnStateOutputIndices.length)
                     + " gdn prefix=" + gdnPrefix.size()
                     + " conv ordinary=" + (state.convStateOutputIndices == null ? -1 : state.convStateOutputIndices.length)
+                    + " qsa=" + qsaKeyCacheCount
                     + " conv prefix=" + convPrefix.size());
         }
         state.gdnPrefixOutputIndices = gdnPrefix.stream().mapToInt(Integer::intValue).toArray();
         state.convPrefixOutputIndices = convPrefix.stream().mapToInt(Integer::intValue).toArray();
+        state.convPrefixInputExtIndices = convPrefixExtList.stream().mapToInt(Integer::intValue).toArray();
+        state.convPrefixStateOutputIndices = convPrefixStateOutList.stream().mapToInt(Integer::intValue).toArray();
         log.info("[MTP-PREFIX] mode={} gdnLayers={} convLayers={}", resolved,
                 state.gdnPrefixOutputIndices.length, state.convPrefixOutputIndices.length);
         return resolved;

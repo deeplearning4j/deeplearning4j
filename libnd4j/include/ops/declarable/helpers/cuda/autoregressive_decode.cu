@@ -723,6 +723,83 @@ static SD_KERNEL void updatePleNgramIdsFromHostTokenKernel(
     }
 }
 
+// Round 153: Multi-token [1, W, totalHeads] PLE n-gram hash fill for speculative verification.
+// Reads rolling history from pleParams READ-ONLY and hashes inputIds[0 .. activeWindow - 1]
+// (padding [activeWindow .. totalWindow - 1] with token 0, matching PleNgramHasher.computeHashIdsInto).
+// Uses __shared__ sHist[16] + sCtx[16] for zero local/stack spill on sm_89 and sm_121.
+static SD_KERNEL void updatePleNgramIdsWindowKernel(
+    const void* __restrict__ vInputIds,
+    int activeWindow,
+    int totalWindow,
+    const LongType* __restrict__ pleParams,
+    void* __restrict__ vPleOut,
+    int ngramSize,
+    int headsPerNgram,
+    LongType eosTokenId) {
+    __shared__ LongType sHist[16];
+    __shared__ LongType sCtx[16];
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int nPrev = ngramSize - 1;
+        const int totalHeads = nPrev * headsPerNgram;
+        const LongType* multipliers = pleParams + nPrev;
+        const LongType* headVocabSizes = multipliers + ngramSize;
+        const LongType* headOffsets = headVocabSizes + totalHeads;
+        const LongType* inIds = reinterpret_cast<const LongType*>(vInputIds);
+        LongType* pleOut = reinterpret_cast<LongType*>(vPleOut);
+        for (int i = 0; i < nPrev; ++i) {
+            sHist[i] = pleParams[i];
+        }
+        for (int w = 0; w < totalWindow; ++w) {
+            const LongType curTok = (w < activeWindow) ? inIds[w] : static_cast<LongType>(0);
+            sCtx[0] = curTok;
+            bool cut = false;
+            for (int s = 1; s < ngramSize; ++s) {
+                const LongType prevTok = cut ? static_cast<LongType>(-1) : sHist[nPrev - s];
+                cut = cut || prevTok < 0 || prevTok == eosTokenId;
+                sCtx[s] = cut ? eosTokenId : prevTok;
+            }
+            LongType* rowOut = pleOut + static_cast<LongType>(w) * static_cast<LongType>(totalHeads);
+            for (int n = 2; n <= ngramSize; ++n) {
+                uint64_t mixed = static_cast<uint64_t>(sCtx[0]) * static_cast<uint64_t>(multipliers[0]);
+                for (int j = 1; j < n; ++j) {
+                    mixed ^= static_cast<uint64_t>(sCtx[j]) * static_cast<uint64_t>(multipliers[j]);
+                }
+                const int headBase = (n - 2) * headsPerNgram;
+                for (int g = 0; g < headsPerNgram; ++g) {
+                    const int h = headBase + g;
+                    const uint64_t vocab = static_cast<uint64_t>(headVocabSizes[h]);
+                    rowOut[h] = static_cast<LongType>(mixed % vocab) + headOffsets[h];
+                }
+            }
+            for (int i = 0; i + 1 < nPrev; ++i) {
+                sHist[i] = sHist[i + 1];
+            }
+            if (nPrev > 0) {
+                sHist[nPrev - 1] = curTok;
+            }
+        }
+    }
+}
+
+// Round 153: Advance persistent PLE history in pleParams by the consumedCount tokens from inputIds[0..consumedCount-1].
+static SD_KERNEL void advancePleHistoryFromDeviceTokensKernel(
+    const void* __restrict__ vInputIds,
+    int consumedCount,
+    LongType* __restrict__ pleParams,
+    int ngramSize) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int nPrev = ngramSize - 1;
+        if (nPrev <= 0 || consumedCount <= 0) return;
+        const LongType* inIds = reinterpret_cast<const LongType*>(vInputIds);
+        for (int t = 0; t < consumedCount; ++t) {
+            for (int i = 0; i + 1 < nPrev; ++i) {
+                pleParams[i] = pleParams[i + 1];
+            }
+            pleParams[nPrev - 1] = inIds[t];
+        }
+    }
+}
+
 static SD_KERNEL void updateTwoPositionIdsKernel(void* vPos0, void* vPos1,
                                                    LongType newPosition) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -3377,6 +3454,48 @@ void autoregressiveDecode(
         // addresses and attention writes rows in place (no per-call copy needed).
     }
 
+    // Round 153: Optional QSA indexer key cache on the bundled MTP predictor (e.g. Qwen4 blk.40).
+    // Device-managed passthrough (like mtpKvBuffers): newly projected qsa_k_raw rows [1, S, idxDim]
+    // are scattered directly into mtpQsaKeyCache at predictorPos after each draft or repair forward.
+    NDArray* mtpQsaKeyCache = nullptr;
+    if (mtpPlan != nullptr && config->mtpQsaKeyCacheExtIdx >= 0
+        && config->mtpQsaKeyCacheExtIdx < mtpNumExtInputs) {
+        mtpQsaKeyCache = mtpExtInputsVec[config->mtpQsaKeyCacheExtIdx];
+        REQUIRE_TRUE(mtpQsaKeyCache != nullptr && mtpQsaKeyCache->rankOf() == 3
+                         && mtpQsaKeyCache->sizeAt(0) == 1
+                         && mtpQsaKeyCache->ordering() == 'c'
+                         && shape::strideDescendingCAscendingF(mtpQsaKeyCache->shapeInfo()),
+                     0, "autoregressive_decode: mtp_past_qsa_k_cache must be contiguous [1, maxKvLen, idxDim]");
+        mtpPlan->markExternalInputVariable(config->mtpQsaKeyCacheExtIdx);
+        mtpPlan->registerDeviceManagedExternalInput(mtpQsaKeyCache);
+    }
+    auto scatterMtpQsaKRaw = [&](NDArray* kRaw, LongType predictorBase, int activeRows) {
+        if (mtpQsaKeyCache == nullptr || kRaw == nullptr || activeRows <= 0) return;
+        REQUIRE_TRUE(kRaw->rankOf() == 3 && kRaw->sizeAt(0) == 1
+                         && kRaw->sizeAt(1) >= activeRows
+                         && kRaw->sizeAt(2) == mtpQsaKeyCache->sizeAt(2)
+                         && kRaw->dataType() == mtpQsaKeyCache->dataType()
+                         && kRaw->ordering() == 'c'
+                         && shape::strideDescendingCAscendingF(kRaw->shapeInfo())
+                         && predictorBase >= 0
+                         && predictorBase + activeRows <= mtpQsaKeyCache->sizeAt(1),
+                     0, "autoregressive_decode: MTP QSA k_raw scatter shape/bounds mismatch "
+                        "(base=%lld active=%d cacheLen=%lld)",
+                     static_cast<long long>(predictorBase), activeRows,
+                     static_cast<long long>(mtpQsaKeyCache->sizeAt(1)));
+        const size_t rowBytes = static_cast<size_t>(mtpQsaKeyCache->sizeAt(2)) * mtpQsaKeyCache->sizeOfT();
+        const size_t copyBytes = static_cast<size_t>(activeRows) * rowBytes;
+        NDArray::prepareSpecialUse({mtpQsaKeyCache}, {kRaw});
+        char* dstPtr = static_cast<char*>(mtpQsaKeyCache->specialBuffer())
+            + static_cast<size_t>(predictorBase) * rowBytes;
+        const cudaError_t qsaErr = sd::memory::CudaMemoryPool::memcpyAsync(
+            dstPtr, kRaw->specialBuffer(), copyBytes, cudaMemcpyDeviceToDevice, *stream);
+        REQUIRE_TRUE(qsaErr == cudaSuccess, 0,
+                     "autoregressive_decode: MTP QSA k_raw scatter failed: %s",
+                     cudaGetErrorString(qsaErr));
+        NDArray::registerSpecialUse({mtpQsaKeyCache}, {kRaw});
+    };
+
     // -- Draft-model drafter (speculatorType 3) -----------------------------------
     // A second full decoder with its own plan, ext-input context and KV caches. Every array it reads is registered in
     // its own context (nothing is an op input) and is rewritten on the decode stream before each forward, like the
@@ -3812,6 +3931,10 @@ void autoregressiveDecode(
                                              config->mtpKvBuffers[1], value,
                                              config->mtpCachePosition->specialBuffer(), context);
         NDArray::registerSpecialUse({config->mtpKvBuffers[0], config->mtpKvBuffers[1]}, {key, value});
+        if (mtpQsaKeyCache != nullptr && config->mtpRepairQsaKRawOutputIdx >= 0
+            && config->mtpRepairQsaKRawOutputIdx < config->mtpRepairNumPlanOutputs) {
+            scatterMtpQsaKRaw(mtpRepairPlanOutputs[config->mtpRepairQsaKRawOutputIdx], predictorRow, 1);
+        }
         // The scatter is queued on the caller stream, while the next predictor
         // replay may use the DSP execution stream. Publish the repaired cache
         // row across that boundary before returning to the decode loop.
@@ -3985,6 +4108,11 @@ void autoregressiveDecode(
                 delete keyPrefix;
                 delete valuePrefix;
             }
+        }
+        if (mtpQsaKeyCache != nullptr && config->mtpRepairBatchQsaKRawOutputIdx >= 0
+            && config->mtpRepairBatchQsaKRawOutputIdx < config->mtpRepairBatchNumPlanOutputs) {
+            scatterMtpQsaKRaw(mtpRepairBatchPlanOutputs[config->mtpRepairBatchQsaKRawOutputIdx],
+                              predictorBase, activeRows);
         }
         mtpCarryEvent.syncIfCrossStream(*stream);
         p0.predictorRepairForwards++;
@@ -4357,6 +4485,11 @@ void autoregressiveDecode(
 
         NDArray* mtpLogits = mtpPlanOutputs[config->mtpLogitsOutputIdx];
         NDArray* mtpHidden = mtpPlanOutputs[config->mtpHiddenOutputIdx];
+        if (mtpQsaKeyCache != nullptr && config->mtpQsaKRawOutputIdx >= 0
+            && config->mtpQsaKRawOutputIdx < mtpNumOutputs) {
+            scatterMtpQsaKRaw(mtpPlanOutputs[config->mtpQsaKRawOutputIdx], predictorRow, 1);
+            mtpCarryEvent.syncIfCrossStream(*stream);
+        }
         if (captureThisCall) {
             tensorDiagnostics.enqueueTensorSnapshot(mtpSnapshotCall, predictorRow,
                 reinterpret_cast<void*>(*stream),
@@ -5067,6 +5200,23 @@ void autoregressiveDecode(
             for (int i = 0; i < totalHeads; ++i) hostWords[w++] = config->pleHeadOffsets[i];
             pleDeviceParams->tickWriteHost();
             pleDeviceParams->syncToDevice();
+        }
+    }
+    const bool pleWindowMode = pleNgramArr != nullptr && pleDeviceParams != nullptr
+                               && pleNgramArr->rankOf() >= 2 && pleNgramArr->sizeAt(1) > 1;
+    // Track convState pairs not covered by mtpPrefixConvInputIndices (e.g. causal-masked
+    // QSA indexer key caches past_qsa_k_cache.*): these never need prefix rollback and must
+    // still be committed even when SPEC_STATE_SELECT handles GDN/conv pairs.
+    std::vector<int> nonPrefixConvPairs;
+    if (config->numConvStatePairs > 0 && config->convStateExtIndices != nullptr
+        && config->mtpPrefixSelectMode != 0) {
+        for (int s = 0; s < config->numConvStatePairs; ++s) {
+            const int extIdx = config->convStateExtIndices[s];
+            bool covered = false;
+            for (int p = 0; p < config->mtpPrefixConvLayerCount && !covered; ++p) {
+                covered = (config->mtpPrefixConvInputIndices[p] == extIdx);
+            }
+            if (!covered) nonPrefixConvPairs.push_back(s);
         }
     }
     // GDN/conv state: device-written via D2D copy on DSP stream each step.
@@ -5831,6 +5981,21 @@ void autoregressiveDecode(
             }
         }
         if (proposedCount > 0) p0.targetVerificationForwards++;
+        if (pleWindowMode) {
+            const int totalW = static_cast<int>(pleNgramArr->sizeAt(1));
+            const int activeW = std::max(1, std::min<int>(config->activeWindow, totalW));
+            NDArray::prepareSpecialUse({pleNgramArr}, {inputIds, pleDeviceParams.get()});
+            updatePleNgramIdsWindowKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                inputIds->specialBuffer(),
+                activeW,
+                totalW,
+                reinterpret_cast<const LongType*>(pleDeviceParams->specialBuffer()),
+                pleNgramArr->specialBuffer(),
+                config->pleNgramSize,
+                config->pleHeadsPerNgram,
+                config->pleEosTokenId);
+            NDArray::registerSpecialUse({pleNgramArr}, {inputIds, pleDeviceParams.get()});
+        }
         // A scalar step (or a speculative SELECT step whose partial accepts overwrite
         // stateIn from prefixOut[consumed-1]) whose replay applies each op exactly once
         // commits the GDN states in place (the ops write their state inputs); full-accept
@@ -6062,9 +6227,30 @@ void autoregressiveDecode(
                 // The selected-state commit already wrote the live
                 // recurrent ext inputs for exactly the consumed prefix. The plan
                 // outputs still hold the post-verification full-window state
-                // (including the rejected suffix), so copying them here would
-                // overwrite the selection. The copy cost was already accounted
-                // as checkpointSelectBytes.
+                // (including the rejected suffix), so copying GDN/conv here would
+                // overwrite the selection. Still commit any causal-masked non-prefix
+                // states (e.g. QSA indexer caches past_qsa_k_cache.*) that do not
+                // participate in prefix rollback.
+                if (!nonPrefixConvPairs.empty() && config->convStateExtIndices != nullptr
+                    && config->convStateOutputIndices != nullptr) {
+                    std::vector<NDArray*> qsaSrc;
+                    std::vector<NDArray*> qsaDst;
+                    qsaSrc.reserve(nonPrefixConvPairs.size());
+                    qsaDst.reserve(nonPrefixConvPairs.size());
+                    for (int s : nonPrefixConvPairs) {
+                        int outIdx = config->convStateOutputIndices[s];
+                        int extIdx = config->convStateExtIndices[s];
+                        REQUIRE_TRUE(outIdx >= 0 && outIdx < numPlanOutputs && planOutputs[outIdx] != nullptr,
+                                     0, "autoregressive_decode: non-prefix state commit (pair %d) has invalid output %d",
+                                     s, outIdx);
+                        REQUIRE_TRUE(extIdx >= 0 && extIdx < numExtInputs && extInputs[extIdx] != nullptr,
+                                     0, "autoregressive_decode: non-prefix state commit (pair %d) has invalid ext %d",
+                                     s, extIdx);
+                        qsaSrc.push_back(planOutputs[outIdx]);
+                        qsaDst.push_back(extInputs[extIdx]);
+                    }
+                    launchStateCommitCopies(qsaDst, qsaSrc);
+                }
                 return;
             }
             if (gdnRank1CommitActive) {
@@ -6841,6 +7027,21 @@ void autoregressiveDecode(
                 updatePositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
                     aslArr->specialBuffer(), static_cast<LongType>(consumedCount));
                 NDArray::registerSpecialUse({aslArr}, {});
+                if (pleWindowMode) {
+                    const int totalW = static_cast<int>(pleNgramArr->sizeAt(1));
+                    const int activeW = std::max(1, std::min<int>(rerunActiveWindow, totalW));
+                    NDArray::prepareSpecialUse({pleNgramArr}, {inputIds, pleDeviceParams.get()});
+                    updatePleNgramIdsWindowKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                        inputIds->specialBuffer(),
+                        activeW,
+                        totalW,
+                        reinterpret_cast<const LongType*>(pleDeviceParams->specialBuffer()),
+                        pleNgramArr->specialBuffer(),
+                        config->pleNgramSize,
+                        config->pleHeadsPerNgram,
+                        config->pleEosTokenId);
+                    NDArray::registerSpecialUse({pleNgramArr}, {inputIds, pleDeviceParams.get()});
+                }
                 DSP_DIAG(KV_CACHE,
                          "SPEC_STATE_RERUN step=%d proposed=%d accepted=%d "
                          "consumed=%d geometry=%s - re-executing for authoritative state advance",
@@ -7283,6 +7484,15 @@ void autoregressiveDecode(
             // transaction: no state commit before finalize, no token mutation
             // after state commit).
             commitRecurrentState();
+            if (pleWindowMode) {
+                NDArray::prepareSpecialUse({pleDeviceParams.get()}, {inputIds, pleDeviceParams.get()});
+                advancePleHistoryFromDeviceTokensKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                    inputIds->specialBuffer(),
+                    consumedCount,
+                    reinterpret_cast<LongType*>(pleDeviceParams->specialBuffer()),
+                    config->pleNgramSize);
+                NDArray::registerSpecialUse({pleDeviceParams.get()}, {inputIds, pleDeviceParams.get()});
+            }
             queueCommittedStateSamples(
                 step, basePosition + consumedCount, true);
 
@@ -8128,6 +8338,18 @@ void autoregressiveDecode(
             NDArray::registerSpecialUse({attentionMask}, {attentionMask});
         }
 
+        if (pleWindowMode) {
+            // Non-proposing step on a W-wide substrate: advance PLE history past inputIds[0]
+            // BEFORE fusedScalarPostSampleUpdateKernel overwrites inputIds[0] with sampledToken.
+            NDArray::prepareSpecialUse({pleDeviceParams.get()}, {inputIds, pleDeviceParams.get()});
+            advancePleHistoryFromDeviceTokensKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                inputIds->specialBuffer(),
+                1,
+                reinterpret_cast<LongType*>(pleDeviceParams->specialBuffer()),
+                config->pleNgramSize);
+            NDArray::registerSpecialUse({pleDeviceParams.get()}, {inputIds, pleDeviceParams.get()});
+        }
+
         const bool preSyncNextStepUpdated = (tokensGenerated < callStopTokens);
         bool preSyncEmbedUpdated = false;
         bool didCausalOrReformat = false;
@@ -8224,7 +8446,7 @@ void autoregressiveDecode(
             }
             NDArray::registerSpecialUse(fuseWrites, fuseReads);
 
-            if (preSyncNextStepUpdated && pleNgramArr != nullptr && pleDeviceParams != nullptr) {
+            if (preSyncNextStepUpdated && !pleWindowMode && pleNgramArr != nullptr && pleDeviceParams != nullptr) {
                 NDArray::prepareSpecialUse({pleNgramArr, pleDeviceParams.get()}, {sampledToken, pleDeviceParams.get()});
                 updatePleNgramIdsFromDeviceTokenKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
                     sampledToken->specialBuffer(),
@@ -8512,7 +8734,7 @@ void autoregressiveDecode(
                 nextTokenId);
             NDArray::registerSpecialUse({inputIds}, {inputIds});
 
-            if (pleNgramArr != nullptr && pleDeviceParams != nullptr) {
+            if (!pleWindowMode && pleNgramArr != nullptr && pleDeviceParams != nullptr) {
                 NDArray::prepareSpecialUse({pleNgramArr, pleDeviceParams.get()}, {pleDeviceParams.get()});
                 updatePleNgramIdsFromHostTokenKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
                     nextTokenId,

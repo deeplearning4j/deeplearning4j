@@ -94,6 +94,10 @@ public class TestQwen4OpsAndArchitecture {
     @BeforeEach
     void seed() {
         Nd4j.getRandom().setSeed(42);
+        // GenerationPipeline.create() defaults to BenchmarkConfig.optimal(), which enables global cuBLAS TF32
+        // on CUDA backends; reset to strict FP32 before each test so strict 1e-4 FP32 matmul parity tests
+        // are independent of JUnit method execution order.
+        Nd4j.getEnvironment().setCublasTf32Enabled(false);
     }
 
     @Test
@@ -1936,6 +1940,222 @@ public class TestQwen4OpsAndArchitecture {
                 System.arraycopy(part2.getTokenIds(), 0, combined, part1.getTokenIds().length, part2.getTokenIds().length);
                 assertArrayEquals(refTokens, combined,
                         "Round 152 multi-turn continueGeneration PLE tokens must match reference bit-for-bit");
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Round 153: Qwen4 bundled QSA+PLE MTP speculative decode matches scalar reference bit-for-bit on GPU")
+    void testRound153Qwen4BundledQsaPleMtpSpeculativeParity() throws IOException {
+        Nd4j.getRandom().setSeed(153L);
+        int hc = 2, D = 16, hcD = hc * D, lo = 8;
+        int H = 2, Hkv = 1, headDim = 8;
+        int vocab = 32, maxKv = 32;
+        int gdnKeyHeads = 2, gdnValHeads = 2, gdnHeadDim = 8, gdnConvK = 3;
+        int idxH = 2, idxD = 8;
+        int pleNgramSize = 3, pleHeadsPerNgram = 2, pleHeadDim = 4, pleEmbedDim = 16;
+
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(1)
+                .exportRecurrentStatePrefixes(true)
+                .hiddenSize(D)
+                .intermediateSize(16)
+                .numAttentionHeads(H)
+                .numKVHeads(Hkv)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(maxKv)
+                .layerNormEpsilon(1e-6f)
+                .useRotaryEmbeddings(true)
+                .ropeFreqBase(10000.0f)
+                .ropeDimensionCount(headDim)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(lo)
+                .indexerNumHeads(idxH)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxD)
+                .indexerBudget(4)
+                .indexerCompressRatio(2)
+                .pleLayerIds(List.of(1))
+                .pleEmbedDim(pleEmbedDim)
+                .pleConvKernelSize(4)
+                .pleNgramSize(pleNgramSize)
+                .pleHeadsPerNgram(pleHeadsPerNgram)
+                .pleEosTokenId(2)
+                .pleLayerMultipliers(List.of(1000000007L, 0x2545F4914F6CDD1DL, 0x517CC1B727220A95L))
+                .pleHeadOffsets(List.of(0L, 16L, 32L, 48L))
+                .pleHeadVocabSizes(List.of(13L, 13L, 13L, 13L))
+                .build();
+
+        Map<String, INDArray> baseWeights = buildSyntheticQwen4Weights(
+                cfg, gdnKeyHeads, gdnValHeads, gdnHeadDim, gdnConvK, 64, pleHeadDim, true);
+        // Zero row 31 (EOS) so logit[31] == 0.0 and greedy decoding exercises all 12 steps.
+        baseWeights.get("output.weight").putRow(31, Nd4j.zeros(DataType.FLOAT, D));
+        // Amplify PLE embeddings + value proj so any 1-row PLE window/history mismatch flips tokens.
+        baseWeights.get("per_layer_token_embd.weight").muli(4.0f);
+        baseWeights.get("blk.1.ple_value.weight").muli(2.0f);
+
+        Map<String, INDArray> nativeWeights = new LinkedHashMap<>();
+        Map<String, INDArray> refWeights = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : baseWeights.entrySet()) {
+            nativeWeights.put(e.getKey(), e.getValue().dup('c'));
+            refWeights.put(e.getKey(), e.getValue().dup('c'));
+        }
+
+        ConversionOptions convOpts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        Qwen4Architecture arch = new Qwen4Architecture();
+        SameDiff sdNative = arch.buildGraph(SameDiff.create(), cfg, nativeWeights, convOpts);
+        SameDiff sdRef = arch.buildGraph(SameDiff.create(), cfg, refWeights, convOpts);
+
+        assertTrue(sdNative.hasVariable("mtp_logits"), "Qwen4 MTP graph must export mtp_logits");
+        assertTrue(sdNative.hasVariable("mtp_past_qsa_k_cache"),
+                "Qwen4 MTP graph must include mtp_past_qsa_k_cache");
+        assertTrue(sdNative.hasVariable("qsa_k_raw_2"),
+                "Qwen4 MTP graph must export qsa_k_raw_2 for pre-attention QSA cache scatter");
+
+        Map<String, Integer> vocabMap = new HashMap<>();
+        for (int i = 0; i < vocab; i++) vocabMap.put("t" + i, i);
+        org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer tok = new org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer() {
+            @Override
+            public org.eclipse.deeplearning4j.llm.tokenizer.Encoding encode(String text, boolean addSpecialTokens) {
+                return org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder()
+                        .ids(new int[]{1, 5, 11, 7})
+                        .tokens(new String[]{"t1", "t5", "t11", "t7"})
+                        .attentionMask(new int[]{1, 1, 1, 1})
+                        .build();
+            }
+            @Override
+            public List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+                List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> out = new ArrayList<>();
+                for (String t : texts) out.add(encode(t, addSpecialTokens));
+                return out;
+            }
+            @Override public String decode(int[] ids, boolean skipSpecialTokens) { return Arrays.toString(ids); }
+            @Override
+            public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                List<String> out = new ArrayList<>();
+                for (int[] ids : idsBatch) out.add(decode(ids, skipSpecialTokens));
+                return out;
+            }
+            @Override public int getVocabSize() { return vocab; }
+            @Override public Integer getTokenId(String token) { return vocabMap.get(token); }
+            @Override public String getToken(int id) { return (id >= 0 && id < vocab) ? ("t" + id) : null; }
+            @Override public Map<String, Integer> getVocab() { return vocabMap; }
+            @Override public int getPadTokenId() { return 0; }
+            @Override public int getBosTokenId() { return 1; }
+            @Override public int getEosTokenId() { return 31; }
+            @Override public int getUnkTokenId() { return 0; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() {}
+        };
+
+        // 0. Independent Java scalar greedy reference using Qwen4PleHasher + sdRef.output(...)
+        int[] promptArr = new int[]{1, 5, 11, 7};
+        int prefillLen = promptArr.length;
+        int numSteps = 12;
+        int[] refTokens = new int[numSteps];
+        Qwen4PleHasher refHasher = Qwen4PleHasher.fromConfig(cfg);
+        long[][] refPleHist = new long[1][];
+        INDArray refPromptIds = Nd4j.createFromArray(new long[][]{{1, 5, 11, 7}});
+        INDArray refKvK = Nd4j.zeros(DataType.FLOAT, 1, maxKv, Hkv, headDim);
+        INDArray refKvV = Nd4j.zeros(DataType.FLOAT, 1, maxKv, Hkv, headDim);
+        Map<String, INDArray> refPrefillFeed = new HashMap<>();
+        refPrefillFeed.put("input_ids", refPromptIds);
+        refPrefillFeed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        refPrefillFeed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        refPrefillFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        refPrefillFeed.put("_causal_mask", DecoderInputBuilder.buildInGraphCausalMask(prefillLen, maxKv, DataType.FLOAT));
+        refPrefillFeed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, refHasher.computeHashIds(refPromptIds, refPleHist, true));
+        refPrefillFeed.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, 1, gdnValHeads, gdnHeadDim, gdnHeadDim));
+        refPrefillFeed.put("past_conv_state.0", Nd4j.zeros(DataType.FLOAT, 1, 2 * gdnKeyHeads * gdnHeadDim + gdnValHeads * gdnHeadDim, gdnConvK - 1));
+        refPrefillFeed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, hcD, 3 * pleNgramSize));
+        refPrefillFeed.put("past_key_values.1.key", refKvK);
+        refPrefillFeed.put("past_key_values.1.value", refKvV);
+        refPrefillFeed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, maxKv, idxD));
+
+        Map<String, INDArray> refOut = sdRef.output(refPrefillFeed,
+                "lm_logits", "gdn_state_out_0", "conv_state_out_0",
+                Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1, Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+        refTokens[0] = refOut.get("lm_logits").get(NDArrayIndex.point(0), NDArrayIndex.point(prefillLen - 1), NDArrayIndex.all())
+                .argMax(0).getInt(0);
+        INDArray curGdn = refOut.get("gdn_state_out_0");
+        INDArray curConv = refOut.get("conv_state_out_0");
+        INDArray curPleConv = refOut.get(Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1);
+        INDArray curQsaK = refOut.get(Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+
+        for (int step = 1; step < numSteps; step++) {
+            int pos = prefillLen + step - 1;
+            INDArray tokArr = Nd4j.createFromArray(new long[][]{{refTokens[step - 1]}});
+            Map<String, INDArray> stepFeed = new HashMap<>();
+            stepFeed.put("input_ids", tokArr);
+            stepFeed.put("position_offset", Nd4j.scalar(DataType.INT64, (long) pos));
+            stepFeed.put("cache_position", Nd4j.scalar(DataType.INT64, (long) pos));
+            stepFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 1L));
+            stepFeed.put("_causal_mask", DecoderInputBuilder.buildInGraphDecodeMask(pos, maxKv, DataType.FLOAT));
+            stepFeed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, refHasher.computeHashIds(tokArr, refPleHist, true));
+            stepFeed.put("past_gdn_state.0", curGdn);
+            stepFeed.put("past_conv_state.0", curConv);
+            stepFeed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 1, curPleConv);
+            stepFeed.put("past_key_values.1.key", refKvK);
+            stepFeed.put("past_key_values.1.value", refKvV);
+            stepFeed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, curQsaK);
+
+            Map<String, INDArray> stepOut = sdRef.output(stepFeed,
+                    "lm_logits", "gdn_state_out_0", "conv_state_out_0",
+                    Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1, Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+            refTokens[step] = stepOut.get("lm_logits").get(NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all())
+                    .argMax(0).getInt(0);
+            curGdn = stepOut.get("gdn_state_out_0");
+            curConv = stepOut.get("conv_state_out_0");
+            curPleConv = stepOut.get(Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1);
+            curQsaK = stepOut.get(Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+        }
+        for (int t = 0; t < numSteps; t++) {
+            assertTrue(refTokens[t] != 31, "Synthetic greedy test unexpectedly emitted EOS=31 at step " + t);
+        }
+
+        // 1. Native speculative MTP_AUTO decode on Qwen4 (GDN + QSA + PLE + bundled MTP QSA head)
+        sdNative.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig mtpCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                        .decoder(sdNative)
+                        .tokenizer(tok)
+                        .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                        .maxKvCacheLength(maxKv)
+                        .maxNewTokens(numSteps)
+                        .speculativeDrafter(org.eclipse.deeplearning4j.llm.generation.SpeculativeDrafter.MTP_AUTO)
+                        .maxSpeculativeTokens(3)
+                        .graphOptimizerEnabled(false)
+                        .dspEnabled(true)
+                        .build();
+
+        try (GenerationPipeline mtpPipeline = GenerationPipeline.create(mtpCfg)) {
+            org.eclipse.deeplearning4j.llm.generation.GenerationResult oneShot = mtpPipeline.generate("hi", numSteps);
+            Map<String, Object> diag = mtpPipeline.getDecodingDiagnostics();
+            assertEquals(Boolean.TRUE, diag.get("bundledMtpActive"),
+                    "Round 153 Qwen4 bundled QSA+PLE MTP must activate bundledMtpActive: " + diag);
+            long specSteps = ((Number) diag.getOrDefault("speculativeSteps", 0L)).longValue();
+            assertTrue(specSteps > 0,
+                    "Round 153 Qwen4 bundled QSA+PLE MTP must execute speculative verification steps: " + diag);
+            double nativeTps = ((Number) diag.get("lastDecodeTokensPerSecond")).doubleValue();
+            assertTrue(nativeTps > 0.0,
+                    "Round 153 Qwen4 bundled MTP must run in native AutoregressiveDecode: " + diag);
+            assertArrayEquals(refTokens, oneShot.getTokenIds(),
+                    "Round 153 Qwen4 bundled QSA+PLE MTP speculative tokens must match scalar reference bit-for-bit");
+
+            // 2. Multi-turn continuation (6 + 6 tokens) verifying PLE + MTP QSA cache carry-over
+            try (GenerationPipeline.GenerationSession session = mtpPipeline.startSession("hi", maxKv)) {
+                org.eclipse.deeplearning4j.llm.generation.GenerationResult part1 = session.generate(6);
+                org.eclipse.deeplearning4j.llm.generation.GenerationResult part2 = session.continueGeneration(6);
+                int[] combined = new int[part1.getTokenIds().length + part2.getTokenIds().length];
+                System.arraycopy(part1.getTokenIds(), 0, combined, 0, part1.getTokenIds().length);
+                System.arraycopy(part2.getTokenIds(), 0, combined, part1.getTokenIds().length, part2.getTokenIds().length);
+                assertArrayEquals(refTokens, combined,
+                        "Round 153 multi-turn continueGeneration Qwen4 bundled MTP tokens must match reference bit-for-bit");
             }
         }
     }

@@ -862,6 +862,30 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
 
   int iArgCount = block.getIArguments()->size();
 
+  // Optional MTP QSA indexer key-cache trailer (optionalMask bit 17 / 131072, e.g. Qwen4-35B-A3B).
+  // Placed at the very end of iArgs (after any PLEN and stop-sequence trailers) and peeled first.
+  const bool hasMtpQsaTrailer = (optionalMask & 131072) != 0;
+  int parsedMtpQsaExtIdx = -1;
+  int parsedMtpQsaKRawOutIdx = -1;
+  int parsedMtpRepairQsaKRawOutIdx = -1;
+  int parsedMtpRepairBatchQsaKRawOutIdx = -1;
+  if (hasMtpQsaTrailer) {
+    constexpr LongType kMtpQsaMagic = 0x4D515341LL;  // "MQSA"
+    REQUIRE_TRUE(iArgCount > 6, 0, "autoregressive_decode: missing MQSA trailer");
+    LongType mqsaLen = INT_ARG(iArgCount - 1);
+    REQUIRE_TRUE(mqsaLen == 6 && mqsaLen <= iArgCount - 5, 0,
+                 "autoregressive_decode: invalid MQSA trailer length %lld",
+                 static_cast<long long>(mqsaLen));
+    int mqsaStart = iArgCount - static_cast<int>(mqsaLen);
+    REQUIRE_TRUE(INT_ARG(mqsaStart) == kMtpQsaMagic, 0,
+                 "autoregressive_decode: MQSA trailer magic mismatch");
+    parsedMtpQsaExtIdx = static_cast<int>(INT_ARG(mqsaStart + 1));
+    parsedMtpQsaKRawOutIdx = static_cast<int>(INT_ARG(mqsaStart + 2));
+    parsedMtpRepairQsaKRawOutIdx = static_cast<int>(INT_ARG(mqsaStart + 3));
+    parsedMtpRepairBatchQsaKRawOutIdx = static_cast<int>(INT_ARG(mqsaStart + 4));
+    iArgCount = mqsaStart;
+  }
+
   // Optional native PLE n-gram hasher trailer (optionalMask bit 16 / 65536).
   // Placed at the very end of iArgs (after any stop-sequence trailer) so existing
   // stop-sequence and plan-config offsets remain 100% untouched.
@@ -1086,13 +1110,39 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
       decodeConfig.pleInitialHistory = pleInitialHistoryVec.data();
     }
 
+    if (hasMtpQsaTrailer) {
+      REQUIRE_TRUE(hasMtpPlan, 0,
+                   "autoregressive_decode: MQSA trailer requires bundled MTP plan");
+      REQUIRE_TRUE(parsedMtpQsaExtIdx >= 0 && parsedMtpQsaExtIdx < decodeConfig.mtpNumPlanExternalInputs, 0,
+                   "autoregressive_decode: mtpQsaKeyCacheExtIdx %d out of range [0, %d)",
+                   parsedMtpQsaExtIdx, decodeConfig.mtpNumPlanExternalInputs);
+      REQUIRE_TRUE(parsedMtpQsaKRawOutIdx >= 0 && parsedMtpQsaKRawOutIdx < decodeConfig.mtpNumPlanOutputs, 0,
+                   "autoregressive_decode: mtpQsaKRawOutputIdx %d out of range [0, %d)",
+                   parsedMtpQsaKRawOutIdx, decodeConfig.mtpNumPlanOutputs);
+      if (parsedMtpRepairQsaKRawOutIdx >= 0) {
+        REQUIRE_TRUE(parsedMtpRepairQsaKRawOutIdx < decodeConfig.mtpRepairNumPlanOutputs, 0,
+                     "autoregressive_decode: mtpRepairQsaKRawOutputIdx %d out of range [0, %d)",
+                     parsedMtpRepairQsaKRawOutIdx, decodeConfig.mtpRepairNumPlanOutputs);
+      }
+      if (parsedMtpRepairBatchQsaKRawOutIdx >= 0) {
+        REQUIRE_TRUE(parsedMtpRepairBatchQsaKRawOutIdx < decodeConfig.mtpRepairBatchNumPlanOutputs, 0,
+                     "autoregressive_decode: mtpRepairBatchQsaKRawOutputIdx %d out of range [0, %d)",
+                     parsedMtpRepairBatchQsaKRawOutIdx, decodeConfig.mtpRepairBatchNumPlanOutputs);
+      }
+      decodeConfig.mtpQsaKeyCacheExtIdx = parsedMtpQsaExtIdx;
+      decodeConfig.mtpQsaKRawOutputIdx = parsedMtpQsaKRawOutIdx;
+      decodeConfig.mtpRepairQsaKRawOutputIdx = parsedMtpRepairQsaKRawOutIdx;
+      decodeConfig.mtpRepairBatchQsaKRawOutputIdx = parsedMtpRepairBatchQsaKRawOutIdx;
+    }
+
     // Exact tuple coverage against the declared ordinary GDN/conv
     // feedback mappings - this runs only AFTER the ordinary arrays are parsed
-    // above. Counts must agree, no duplicate state tuples, no missing pair, no
-    // GDN/conv substitution. A merely in-range index is insufficient.
+    // above. Counts must agree for GDN; conv prefix count may be <= numConvStatePairs
+    // when causal-masked QSA indexer caches also reside in convStateExtIndices (those
+    // do not need prefix rollback and are committed directly from planOutputs).
     if (decodeConfig.mtpPrefixSelectMode != 0) {
       REQUIRE_TRUE(decodeConfig.mtpPrefixGdnLayerCount == decodeConfig.numGdnStatePairs
-                       && decodeConfig.mtpPrefixConvLayerCount == decodeConfig.numConvStatePairs,
+                       && decodeConfig.mtpPrefixConvLayerCount <= decodeConfig.numConvStatePairs,
                    0, "autoregressive_decode: prefix layer coverage disagrees with "
                       "ordinary recurrent mappings (gdn %d vs %d, conv %d vs %d)",
                    decodeConfig.mtpPrefixGdnLayerCount, decodeConfig.numGdnStatePairs,

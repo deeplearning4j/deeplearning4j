@@ -136,6 +136,9 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     /** optionalMask bit 16 (65536): native PLE n-gram hasher trailer at end of iArgs. */
     public static final long PLE_NGRAM_TRAILER_MASK = 65536L;
     private static final long PLE_NGRAM_TRAILER_MAGIC = 0x504C454EL; // "PLEN"
+    /** optionalMask bit 17 (131072): optional MTP QSA indexer key-cache trailer at end of iArgs. */
+    public static final long MTP_QSA_TRAILER_MASK = 131072L;
+    private static final long MTP_QSA_TRAILER_MAGIC = 0x4D515341L; // "MQSA"
 
     public static final int DECODE_STRATEGY_AUTO = 0;
     public static final int DECODE_STRATEGY_GREEDY = 1;
@@ -167,6 +170,7 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     private boolean hasPlanLayout;
     private boolean stopSequencesConfigured;
     private boolean pleTrailerAttached;
+    private boolean mtpQsaTrailerAttached;
     @Getter private int decodeStrategy = DECODE_STRATEGY_AUTO;
     @Getter private int batchMax = 1;
     @Getter private int windowMax = 1;
@@ -517,8 +521,8 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         if (stopSequencesConfigured) {
             throw new IllegalStateException("Stop sequences were already configured for this op");
         }
-        if (pleTrailerAttached) {
-            throw new IllegalStateException("withStopSequences must precede withPleNgramHasher");
+        if (pleTrailerAttached || mtpQsaTrailerAttached) {
+            throw new IllegalStateException("withStopSequences must precede withPleNgramHasher and withMtpQsaKeyCache");
         }
         if (iArguments.size() <= 4) {
             throw new IllegalStateException("autoregressive_decode iArgs are not initialized");
@@ -866,6 +870,9 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         if (pleTrailerAttached) {
             throw new IllegalStateException("PLE n-gram hasher already attached to this AutoregressiveDecode op");
         }
+        if (mtpQsaTrailerAttached) {
+            throw new IllegalStateException("withPleNgramHasher must precede withMtpQsaKeyCache");
+        }
         if (pleNgramExtIdx < 0 || ngramSize < 2 || headsPerNgram < 1) {
             throw new IllegalArgumentException("Invalid PLE config: extIdx=" + pleNgramExtIdx
                     + ", ngramSize=" + ngramSize + ", headsPerNgram=" + headsPerNgram);
@@ -897,6 +904,36 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         iArguments.set(4, newMask);
         this.optionalInputMask = (int) newMask;
         this.pleTrailerAttached = true;
+        return this;
+    }
+
+    /**
+     * Attach optional QSA indexer key-cache metadata for bundled MTP predictors carrying
+     * {@code mtp_past_qsa_k_cache} (e.g. Qwen4-35B-A3B blk.40). Must be called AFTER
+     * {@link #withStopSequences} and {@link #withPleNgramHasher} when present.
+     */
+    public AutoregressiveDecode withMtpQsaKeyCache(int mtpQsaKeyCacheExtIdx,
+                                                   int mtpQsaKRawOutputIdx,
+                                                   int mtpRepairQsaKRawOutputIdx,
+                                                   int mtpRepairBatchQsaKRawOutputIdx) {
+        if (mtpQsaTrailerAttached) {
+            throw new IllegalStateException("MTP QSA key cache already attached to this AutoregressiveDecode op");
+        }
+        if (mtpQsaKeyCacheExtIdx < 0 || mtpQsaKRawOutputIdx < 0) {
+            throw new IllegalArgumentException("Invalid MTP QSA indices: extIdx=" + mtpQsaKeyCacheExtIdx
+                    + ", kRawOutIdx=" + mtpQsaKRawOutputIdx);
+        }
+        iArguments.add(MTP_QSA_TRAILER_MAGIC);
+        iArguments.add((long) mtpQsaKeyCacheExtIdx);
+        iArguments.add((long) mtpQsaKRawOutputIdx);
+        iArguments.add((long) mtpRepairQsaKRawOutputIdx);
+        iArguments.add((long) mtpRepairBatchQsaKRawOutputIdx);
+        iArguments.add(6L);
+        long prevMask = iArguments.get(4);
+        long newMask = prevMask | MTP_QSA_TRAILER_MASK;
+        iArguments.set(4, newMask);
+        this.optionalInputMask = (int) newMask;
+        this.mtpQsaTrailerAttached = true;
         return this;
     }
 

@@ -1110,6 +1110,71 @@ void autoregressiveDecode(
             }
         }
     }
+    const bool pleWindowMode_cpu = pleNgramArr != nullptr && pleNgramArr->rankOf() >= 2 && pleNgramArr->sizeAt(1) > 1;
+    auto fillCpuPleWindow = [&](int activeW) {
+        if (!pleWindowMode_cpu || inputIds == nullptr) return;
+        const int ngramSize = config->pleNgramSize;
+        const int headsPerNgram = config->pleHeadsPerNgram;
+        const int nPrev = ngramSize - 1;
+        const int totalHeads = nPrev * headsPerNgram;
+        const int totalW = static_cast<int>(pleNgramArr->sizeAt(1));
+        const LongType eosTok = config->pleEosTokenId;
+        inputIds->syncToHost();
+        const auto* inIds = inputIds->bufferAsT<LongType>();
+        auto* pleOut = pleNgramArr->bufferAsT<LongType>();
+        std::vector<LongType> hist = cpuPleHistory;
+        LongType ctx[AutoregressiveDecodeConfig::PLE_MAX_NGRAM_SIZE];
+        for (int w = 0; w < totalW; ++w) {
+            const LongType curTok = (w < activeW) ? inIds[w] : static_cast<LongType>(0);
+            ctx[0] = curTok;
+            bool cut = false;
+            for (int s = 1; s < ngramSize; ++s) {
+                const LongType prevTok = cut ? static_cast<LongType>(-1) : hist[static_cast<size_t>(nPrev - s)];
+                cut = cut || prevTok < 0 || prevTok == eosTok;
+                ctx[s] = cut ? eosTok : prevTok;
+            }
+            LongType* rowOut = pleOut + static_cast<LongType>(w) * static_cast<LongType>(totalHeads);
+            for (int n = 2; n <= ngramSize; ++n) {
+                uint64_t mixed = static_cast<uint64_t>(ctx[0]) * static_cast<uint64_t>(config->pleMultipliers[0]);
+                for (int j = 1; j < n; ++j) {
+                    mixed ^= static_cast<uint64_t>(ctx[j]) * static_cast<uint64_t>(config->pleMultipliers[j]);
+                }
+                const int headBase = (n - 2) * headsPerNgram;
+                for (int g = 0; g < headsPerNgram; ++g) {
+                    const int h = headBase + g;
+                    const uint64_t vocab = static_cast<uint64_t>(config->pleHeadVocabSizes[h]);
+                    rowOut[h] = static_cast<LongType>(mixed % vocab) + config->pleHeadOffsets[h];
+                }
+            }
+            for (int i = 0; i + 1 < nPrev; ++i) hist[static_cast<size_t>(i)] = hist[static_cast<size_t>(i + 1)];
+            if (nPrev > 0) hist[static_cast<size_t>(nPrev - 1)] = curTok;
+        }
+        pleNgramArr->tickWriteHost();
+        pleNgramArr->syncToDevice();
+    };
+    auto advanceCpuPleHistory = [&](int consumedCount) {
+        if (!pleWindowMode_cpu || inputIds == nullptr || consumedCount <= 0) return;
+        const int nPrev = config->pleNgramSize - 1;
+        if (nPrev <= 0) return;
+        inputIds->syncToHost();
+        const auto* inIds = inputIds->bufferAsT<LongType>();
+        for (int t = 0; t < consumedCount; ++t) {
+            for (int i = 0; i + 1 < nPrev; ++i) cpuPleHistory[static_cast<size_t>(i)] = cpuPleHistory[static_cast<size_t>(i + 1)];
+            cpuPleHistory[static_cast<size_t>(nPrev - 1)] = inIds[t];
+        }
+    };
+    std::vector<int> nonPrefixConvPairs_cpu;
+    if (config->numConvStatePairs > 0 && config->convStateExtIndices != nullptr
+        && config->mtpPrefixSelectMode != 0) {
+        for (int s = 0; s < config->numConvStatePairs; ++s) {
+            const int extIdx = config->convStateExtIndices[s];
+            bool covered = false;
+            for (int p = 0; p < config->mtpPrefixConvLayerCount && !covered; ++p) {
+                covered = (config->mtpPrefixConvInputIndices[p] == extIdx);
+            }
+            if (!covered) nonPrefixConvPairs_cpu.push_back(s);
+        }
+    }
     // GDN/conv state: device-written via D2D copy on DSP stream — NOT placeholder
     if (config->numGdnStatePairs > 0 && config->gdnStateExtIndices != nullptr) {
         for (int s = 0; s < config->numGdnStatePairs; s++) {
@@ -1300,7 +1365,37 @@ void autoregressiveDecode(
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpCachePositionExtIdx);
         mtpPlan_cpu->markExternalInputVariable(config->mtpKvInputExtIndices[0]);
         mtpPlan_cpu->markExternalInputVariable(config->mtpKvInputExtIndices[1]);
+        if (config->mtpQsaKeyCacheExtIdx >= 0 && config->mtpQsaKeyCacheExtIdx < mtpNumExtInputs_cpu) {
+            mtpPlan_cpu->markExternalInputVariable(config->mtpQsaKeyCacheExtIdx);
+        }
     }
+
+    NDArray* mtpQsaKeyCache_cpu = nullptr;
+    if (mtpPlan_cpu != nullptr && config->mtpQsaKeyCacheExtIdx >= 0
+            && config->mtpQsaKeyCacheExtIdx < mtpNumExtInputs_cpu) {
+        mtpQsaKeyCache_cpu = mtpExtInputsVec_cpu[config->mtpQsaKeyCacheExtIdx];
+    }
+    auto scatterMtpQsaKRawCpu = [&](NDArray* kRaw, LongType predictorBase, int activeRows) {
+        if (mtpQsaKeyCache_cpu == nullptr || kRaw == nullptr || activeRows <= 0) return;
+        REQUIRE_TRUE(mtpQsaKeyCache_cpu->rankOf() == 3 && kRaw->rankOf() == 3
+                         && mtpQsaKeyCache_cpu->sizeAt(0) == 1 && kRaw->sizeAt(0) == 1
+                         && kRaw->sizeAt(1) >= activeRows
+                         && mtpQsaKeyCache_cpu->sizeAt(2) == kRaw->sizeAt(2)
+                         && mtpQsaKeyCache_cpu->dataType() == kRaw->dataType()
+                         && predictorBase >= 0
+                         && predictorBase + activeRows <= mtpQsaKeyCache_cpu->sizeAt(1),
+                     0, "autoregressive_decode: CPU MTP QSA key cache scatter contract violation");
+        kRaw->syncToHost();
+        mtpQsaKeyCache_cpu->syncToHost();
+        const size_t rowBytes = static_cast<size_t>(kRaw->sizeAt(2)) * static_cast<size_t>(kRaw->sizeOfT());
+        const size_t totalBytes = static_cast<size_t>(activeRows) * rowBytes;
+        auto* dstBytes = reinterpret_cast<char*>(mtpQsaKeyCache_cpu->buffer())
+            + static_cast<size_t>(predictorBase) * rowBytes;
+        const auto* srcBytes = reinterpret_cast<const char*>(kRaw->buffer());
+        std::memcpy(dstBytes, srcBytes, totalBytes);
+        mtpQsaKeyCache_cpu->tickWriteHost();
+        mtpQsaKeyCache_cpu->syncToDevice();
+    };
 
 #if !defined(SD_VULKAN)
     std::vector<NDArray*> mtpRepairExtInputsVec_cpu;
@@ -1558,6 +1653,10 @@ void autoregressiveDecode(
                          && config->mtpHiddenOutputIdx < mtpNumOutputs_cpu
                          && mtpPlanOutputs_cpu[config->mtpHiddenOutputIdx] != nullptr,
                      0, "autoregressive_decode: MTP CPU hidden output is unavailable");
+        if (mtpQsaKeyCache_cpu != nullptr && config->mtpQsaKRawOutputIdx >= 0
+                && config->mtpQsaKRawOutputIdx < mtpNumOutputs_cpu) {
+            scatterMtpQsaKRawCpu(mtpPlanOutputs_cpu[config->mtpQsaKRawOutputIdx], position, 1);
+        }
 
         NDArray* mtpLogits = mtpPlanOutputs_cpu[config->mtpLogitsOutputIdx];
         // The predictor's greedy pick under the verification scan's own
@@ -1655,6 +1754,10 @@ void autoregressiveDecode(
                      0, "autoregressive_decode: CPU KV-only repair outputs are invalid");
         ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[0], key, &predictorRow, context);
         ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[1], value, &predictorRow, context);
+        if (mtpQsaKeyCache_cpu != nullptr && config->mtpRepairQsaKRawOutputIdx >= 0
+                && config->mtpRepairQsaKRawOutputIdx < config->mtpRepairNumPlanOutputs) {
+            scatterMtpQsaKRawCpu(mtpRepairPlanOutputs_cpu[config->mtpRepairQsaKRawOutputIdx], predictorRow, 1);
+        }
         if (isMaintenance) {
             p0.predictorMaintenanceForwards++;
         } else {
@@ -1768,6 +1871,12 @@ void autoregressiveDecode(
         ops::helpers::kvInPlaceWriteBSHD(config->mtpKvBuffers[1], valuePrefix, &predictorBase, context);
         delete keyPrefix;
         delete valuePrefix;
+        if (mtpQsaKeyCache_cpu != nullptr && config->mtpRepairBatchQsaKRawOutputIdx >= 0
+                && config->mtpRepairBatchQsaKRawOutputIdx < config->mtpRepairBatchNumPlanOutputs) {
+            scatterMtpQsaKRawCpu(
+                mtpRepairBatchPlanOutputs_cpu[config->mtpRepairBatchQsaKRawOutputIdx],
+                predictorBase, activeRows);
+        }
         p0.predictorRepairForwards++;
     };
 #endif
@@ -2385,6 +2494,9 @@ void autoregressiveDecode(
         // token readback or at scalarStepBatch.finish() right after sampling).
         ScopedVulkanDeferredFeedbackBatch scalarStepBatch(
             !(useSpeculative_cpu && proposedCount_cpu > 0));
+        if (pleWindowMode_cpu) {
+            fillCpuPleWindow(useSpeculative_cpu && proposedCount_cpu > 0 ? (1 + proposedCount_cpu) : 1);
+        }
         Status planStatus = plan->executeSteadyState(
             extInputs, numExtInputs,
             planOutputs, numPlanOutputs,
@@ -2753,6 +2865,20 @@ void autoregressiveDecode(
                     p0.checkpointSelectBytes += copiedBytes_cpu;
                     config->activeWindow = specConsumed_cpu;
                     p0.checkpointSelectCommits++;
+                    for (int s : nonPrefixConvPairs_cpu) {
+                        int outIdx = config->convStateOutputIndices[s];
+                        int extIdx = config->convStateExtIndices[s];
+                        if (outIdx >= 0 && outIdx < numPlanOutputs && extIdx >= 0 && extIdx < numExtInputs) {
+                            NDArray* src = planOutputs[outIdx];
+                            NDArray* dst = extInputs[extIdx];
+                            if (src != nullptr && dst != nullptr) {
+                                REQUIRE_TRUE(copyRecurrentFeedback(src, dst), 0,
+                                             "autoregressive_decode: non-prefix conv/QSA state feedback copy failed at step %d pair %d",
+                                             step, s);
+                                p0.stateCommitBytes += static_cast<std::uint64_t>(src->lengthOf() * src->sizeOfT());
+                            }
+                        }
+                    }
                     selectStateCommittedThisStep_cpu = true;
                     DSP_DIAG(KV_CACHE,
                              "SPEC_STATE_SELECT step=%d proposed=%d accepted=%d consumed=%d "
@@ -2789,6 +2915,9 @@ void autoregressiveDecode(
                 // reads those live ext inputs directly for both a single-row and a
                 // multi-row rerun.
                 restorePreVerificationState_cpu();
+                if (pleWindowMode_cpu) {
+                    fillCpuPleWindow(specConsumed_cpu);
+                }
                 p0.acceptedPrefixReruns++;
                 const auto rerunSettledBefore = decode::SettledSteps::before(plan);
                 plan->bindRandomGenerator(planRandomGenerator);
@@ -3505,6 +3634,9 @@ void autoregressiveDecode(
             const int storedCount = decode::commitTokenPrefix(
                 config, rowArgmax, n, maxNewTokens, tokensGenerated,
                 [&](int outputIndex, int, LongType token) { generatedTokenIds->p(outputIndex, token); });
+            if (pleWindowMode_cpu) {
+                advanceCpuPleHistory(storedCount);
+            }
 
             // ── Advance currentPosition by storedCount ──────────────────────────
             {
@@ -3930,6 +4062,10 @@ void autoregressiveDecode(
             false;
 #endif
 
+        if (pleWindowMode_cpu) {
+            advanceCpuPleHistory(1);
+        }
+
         // Update position_ids
         writeHostInt64ElementNoSync(positionIds, 0, currentPosition);
 
@@ -3937,7 +4073,7 @@ void autoregressiveDecode(
         writeHostInt64ElementNoSync(inputIds, 0, nextTokenId);
 
         // Update PLE n-gram hash indices in lockstep with input_ids (matches PleNgramHasher.java)
-        if (pleNgramArr != nullptr) {
+        if (pleNgramArr != nullptr && !pleWindowMode_cpu) {
             const int ngramSize = config->pleNgramSize;
             const int headsPerNgram = config->pleHeadsPerNgram;
             const int nPrev = ngramSize - 1;

@@ -163,6 +163,8 @@ class InGraphKvState implements AutoCloseable {
     INDArray mtpCausalMask;
     INDArray mtpPositionOffset;
     INDArray mtpCachePosition;
+    /** Optional QSA indexer key cache ({@code mtp_past_qsa_k_cache}) retained for QSA MTP predictors. */
+    INDArray mtpQsaKeyCache;
 
     /**
      * MTP uses an isolated SameDiff inference session so its scalar plan can coexist with the
@@ -260,6 +262,10 @@ class InGraphKvState implements AutoCloseable {
     int[] mtpKvInputExtIndices;
     int mtpLogitsOutputIdx = -1;
     int mtpHiddenOutputIdx = -1;
+    int mtpQsaKeyCacheExtIdx = -1;
+    int mtpQsaKRawOutputIdx = -1;
+    int mtpRepairQsaKRawOutputIdx = -1;
+    int mtpRepairBatchQsaKRawOutputIdx = -1;
     int mtpNumPlanExternalInputs;
     int mtpNumPlanOutputs;
 
@@ -347,6 +353,8 @@ class InGraphKvState implements AutoCloseable {
      */
     int[] gdnPrefixOutputIndices;
     int[] convPrefixOutputIndices;
+    int[] convPrefixInputExtIndices;
+    int[] convPrefixStateOutputIndices;
 
     // ── Capacity / shape metadata ────────────────────────────────────────────────────────────────
     long maxKvLen;          // total KV buffer length (the hard capacity ceiling)
@@ -534,6 +542,7 @@ class InGraphKvState implements AutoCloseable {
         safeClose(mtpCausalMask);
         safeClose(mtpPositionOffset);
         safeClose(mtpCachePosition);
+        safeClose(mtpQsaKeyCache);
         safeClose(mtpRepairBatchInputIds);
         safeClose(mtpRepairBatchTargetHiddenStates);
         safeClose(mtpRepairBatchCausalMask);

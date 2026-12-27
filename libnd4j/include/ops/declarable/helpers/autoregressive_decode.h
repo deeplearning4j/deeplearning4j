@@ -260,6 +260,15 @@ struct AutoregressiveDecodeConfig {
     int mtpLogitsOutputIdx = -1;
     int mtpHiddenOutputIdx = -1;
     int targetHiddenOutputIdx = -1;  // pre-final-norm target hidden rows
+    // Optional QSA indexer key cache on the bundled MTP predictor (optionalMask bit 17 / 131072,
+    // e.g. Qwen4-35B-A3B blk.40). mtpQsaKeyCacheExtIdx locates mtp_past_qsa_k_cache in
+    // mtpExtInputContext; the three output indices locate qsa_k_raw_<N> ([1, S, idxDim]) on the
+    // draft, scalar-repair, and batched-repair plans so each step scatters newly computed rows
+    // into mtp_past_qsa_k_cache at predictorPos.
+    int mtpQsaKeyCacheExtIdx = -1;
+    int mtpQsaKRawOutputIdx = -1;
+    int mtpRepairQsaKRawOutputIdx = -1;
+    int mtpRepairBatchQsaKRawOutputIdx = -1;
 
     // Optional KV-only retained-row repair plan. The plan produces K/V states
     // without the predictor LM head; the decode helper scatters those states
