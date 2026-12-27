@@ -51,6 +51,14 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
   __shared__ const sd::LongType* yStride;
   __shared__ const sd::LongType* zShape;
   __shared__ const sd::LongType* zStride;
+  __shared__ bool sameDense;
+  __shared__ bool sameShapeAll;
+  __shared__ sd::LongType sXShape[8];
+  __shared__ sd::LongType sXStride[8];
+  __shared__ sd::LongType sYShape[8];
+  __shared__ sd::LongType sYStride[8];
+  __shared__ sd::LongType sZShape[8];
+  __shared__ sd::LongType sZStride[8];
 
   if (threadIdx.x == 0) {
     len     = shape::length(xShapeInfo);
@@ -66,26 +74,193 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
     zRank   = shape::rank(zShapeInfo);
     zShape  = shape::shapeOf(zShapeInfo);
     zStride = shape::stride(zShapeInfo);
+
+    const bool lenMatch = (len > 0) && (shape::length(yShapeInfo) == len) && (shape::length(zShapeInfo) == len);
+    auto isDenseC = [](sd::LongType r, const sd::LongType* shp, const sd::LongType* str, char ord) -> bool {
+      if (r <= 0 || ord != 'c') return false;
+      sd::LongType expected = 1;
+      for (sd::LongType d = r - 1; d >= 0; --d) {
+        if (shp[d] > 1) {
+          if (str[d] != expected) return false;
+          expected *= shp[d];
+        }
+      }
+      return true;
+    };
+    auto isDenseF = [](sd::LongType r, const sd::LongType* shp, const sd::LongType* str, char ord) -> bool {
+      if (r <= 0 || ord != 'f') return false;
+      sd::LongType expected = 1;
+      for (sd::LongType d = 0; d < r; ++d) {
+        if (shp[d] > 1) {
+          if (str[d] != expected) return false;
+          expected *= shp[d];
+        }
+      }
+      return true;
+    };
+    const char xOrd = shape::order(xShapeInfo);
+    const char yOrd = shape::order(yShapeInfo);
+    const char zOrd = shape::order(zShapeInfo);
+    sameDense = lenMatch && (
+        (isDenseC(xRank, xShape, xStride, xOrd) && isDenseC(yRank, yShape, yStride, yOrd) && isDenseC(zRank, zShape, zStride, zOrd)) ||
+        (isDenseF(xRank, xShape, xStride, xOrd) && isDenseF(yRank, yShape, yStride, yOrd) && isDenseF(zRank, zShape, zStride, zOrd)));
+
+    sameShapeAll = false;
+    if (!sameDense && lenMatch) {
+      if (xRank > 0 && xRank <= 8) {
+        for (sd::LongType d = 0; d < xRank; ++d) { sXShape[d] = xShape[d]; sXStride[d] = xStride[d]; }
+      }
+      if (yRank > 0 && yRank <= 8) {
+        for (sd::LongType d = 0; d < yRank; ++d) { sYShape[d] = yShape[d]; sYStride[d] = yStride[d]; }
+      }
+      if (zRank > 0 && zRank <= 8) {
+        for (sd::LongType d = 0; d < zRank; ++d) { sZShape[d] = zShape[d]; sZStride[d] = zStride[d]; }
+      }
+      if (xRank == yRank && xRank == zRank && xRank > 0 && xRank <= 8) {
+        bool eq = true;
+        for (sd::LongType d = 0; d < xRank; ++d) {
+          if (sXShape[d] != sYShape[d] || sXShape[d] != sZShape[d]) { eq = false; break; }
+        }
+        sameShapeAll = eq;
+      }
+    }
   }
   __syncthreads();
 
-  for (sd::LongType i = tid; i < len; i += (static_cast<sd::LongType>(gridDim.x) * blockDim.x)) {
-    sd::LongType xCoords[SD_MAX_RANK];
-    sd::LongType yCoords[SD_MAX_RANK];
-    sd::LongType zCoords[SD_MAX_RANK];
-    sd::LongType xOffset;
-    sd::LongType yOffset;
-    sd::LongType zOffset;
+  const sd::LongType totalThreads = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  if (sameDense) {
+    if constexpr (sizeof(X) == 4 && sizeof(Y) == 4 && sizeof(Z) == 4) {
+      const uintptr_t xAddr = reinterpret_cast<uintptr_t>(x);
+      const uintptr_t yAddr = reinterpret_cast<uintptr_t>(y);
+      const uintptr_t zAddr = reinterpret_cast<uintptr_t>(z);
+      if ((xAddr & 15u) == 0u && (yAddr & 15u) == 0u && (zAddr & 15u) == 0u && len >= 4) {
+        const sd::LongType vecLen = len >> 2;
+        const uint4* xVec = reinterpret_cast<const uint4*>(x);
+        const uint4* yVec = reinterpret_cast<const uint4*>(y);
+        uint4* zVec = reinterpret_cast<uint4*>(z);
+        for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+          const uint4 xRaw = __ldg(xVec + i);
+          const uint4 yRaw = __ldg(yVec + i);
+          const X* xv = reinterpret_cast<const X*>(&xRaw);
+          const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+          uint4 zRaw;
+          Z* zv = reinterpret_cast<Z*>(&zRaw);
+          zv[0] = OpType::op(xv[0], yv[0], extraParams);
+          zv[1] = OpType::op(xv[1], yv[1], extraParams);
+          zv[2] = OpType::op(xv[2], yv[2], extraParams);
+          zv[3] = OpType::op(xv[3], yv[3], extraParams);
+          zVec[i] = zRaw;
+        }
+        for (sd::LongType i = (vecLen << 2) + tid; i < len; i += totalThreads) {
+          z[i] = OpType::op(x[i], y[i], extraParams);
+        }
+        return;
+      }
+    } else if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+      const uintptr_t xAddr = reinterpret_cast<uintptr_t>(x);
+      const uintptr_t yAddr = reinterpret_cast<uintptr_t>(y);
+      const uintptr_t zAddr = reinterpret_cast<uintptr_t>(z);
+      if ((xAddr & 15u) == 0u && (yAddr & 15u) == 0u && (zAddr & 15u) == 0u && len >= 8) {
+        const sd::LongType vecLen = len >> 3;
+        const uint4* xVec = reinterpret_cast<const uint4*>(x);
+        const uint4* yVec = reinterpret_cast<const uint4*>(y);
+        uint4* zVec = reinterpret_cast<uint4*>(z);
+        for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
+          const uint4 xRaw = __ldg(xVec + i);
+          const uint4 yRaw = __ldg(yVec + i);
+          const X* xv = reinterpret_cast<const X*>(&xRaw);
+          const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+          uint4 zRaw;
+          Z* zv = reinterpret_cast<Z*>(&zRaw);
+          #pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            zv[k] = OpType::op(xv[k], yv[k], extraParams);
+          }
+          zVec[i] = zRaw;
+        }
+        for (sd::LongType i = (vecLen << 3) + tid; i < len; i += totalThreads) {
+          z[i] = OpType::op(x[i], y[i], extraParams);
+        }
+        return;
+      }
+    }
+    for (sd::LongType i = tid; i < len; i += totalThreads) {
+      z[i] = OpType::op(x[i], y[i], extraParams);
+    }
+    return;
+  }
 
-    INDEX2COORDS(i, xRank, xShape, xCoords);
-    COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+  if (sameShapeAll) {
+    const int rk = static_cast<int>(xRank);
+    if (len <= 0x7fffffffLL) {
+      const uint32_t len32 = static_cast<uint32_t>(len);
+      const uint32_t step32 = static_cast<uint32_t>(totalThreads);
+      for (uint32_t i = static_cast<uint32_t>(tid); i < len32; i += step32) {
+        uint32_t rem = i;
+        sd::LongType xOff = 0, yOff = 0, zOff = 0;
+        for (int d = rk - 1; d >= 0; --d) {
+          const uint32_t dim = static_cast<uint32_t>(sXShape[d]);
+          const uint32_t coord = (d > 0) ? (rem % dim) : rem;
+          if (d > 0) rem /= dim;
+          xOff += static_cast<sd::LongType>(coord) * sXStride[d];
+          yOff += static_cast<sd::LongType>(coord) * sYStride[d];
+          zOff += static_cast<sd::LongType>(coord) * sZStride[d];
+        }
+        z[zOff] = OpType::op(x[xOff], y[yOff], extraParams);
+      }
+    } else {
+      for (sd::LongType i = tid; i < len; i += totalThreads) {
+        sd::LongType rem = i;
+        sd::LongType xOff = 0, yOff = 0, zOff = 0;
+        for (int d = rk - 1; d >= 0; --d) {
+          const sd::LongType dim = sXShape[d];
+          const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+          if (d > 0) rem /= dim;
+          xOff += coord * sXStride[d];
+          yOff += coord * sYStride[d];
+          zOff += coord * sZStride[d];
+        }
+        z[zOff] = OpType::op(x[xOff], y[yOff], extraParams);
+      }
+    }
+    return;
+  }
 
-    INDEX2COORDS(i, yRank, yShape, yCoords);
-    COORDS2INDEX(yRank, yStride, yCoords, yOffset);
-
-    INDEX2COORDS(i, zRank, zShape, zCoords);
-    COORDS2INDEX(zRank, zStride, zCoords, zOffset);
-
+  const sd::LongType* xSh = (xRank > 0 && xRank <= 8) ? sXShape : xShape;
+  const sd::LongType* xSt = (xRank > 0 && xRank <= 8) ? sXStride : xStride;
+  const sd::LongType* ySh = (yRank > 0 && yRank <= 8) ? sYShape : yShape;
+  const sd::LongType* ySt = (yRank > 0 && yRank <= 8) ? sYStride : yStride;
+  const sd::LongType* zSh = (zRank > 0 && zRank <= 8) ? sZShape : zShape;
+  const sd::LongType* zSt = (zRank > 0 && zRank <= 8) ? sZStride : zStride;
+  for (sd::LongType i = tid; i < len; i += totalThreads) {
+    sd::LongType xOffset = 0, yOffset = 0, zOffset = 0;
+    {
+      sd::LongType rem = i;
+      for (sd::LongType d = xRank - 1; d >= 0; --d) {
+        const sd::LongType dim = xSh[d];
+        const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+        if (d > 0) rem /= dim;
+        xOffset += coord * xSt[d];
+      }
+    }
+    {
+      sd::LongType rem = i;
+      for (sd::LongType d = yRank - 1; d >= 0; --d) {
+        const sd::LongType dim = ySh[d];
+        const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+        if (d > 0) rem /= dim;
+        yOffset += coord * ySt[d];
+      }
+    }
+    {
+      sd::LongType rem = i;
+      for (sd::LongType d = zRank - 1; d >= 0; --d) {
+        const sd::LongType dim = zSh[d];
+        const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+        if (d > 0) rem /= dim;
+        zOffset += coord * zSt[d];
+      }
+    }
     z[zOffset] = OpType::op(x[xOffset], y[yOffset], extraParams);
   }
 }

@@ -52,6 +52,170 @@ SD_KERNEL static void reduceSameStoreStartingValue(T* dst, T value) {
 
 ////////////////////////////////////////////////////////////////////////
 template <typename X, typename OpType>
+SD_KERNEL __launch_bounds__(256, 4) void simpleReduceSameSmallTad(
+    const void* vx,
+    const sd::LongType* outerXTadShapeInfo,
+    sd::LongType tadLen,
+    sd::LongType innerStride,
+    void* vextraParams,
+    void* vz,
+    const sd::LongType* zShapeInfo) {
+  using Y = typename OpType::InterType;
+  auto x = reinterpret_cast<const X*>(vx);
+  auto z = reinterpret_cast<X*>(vz);
+  auto extraParams = reinterpret_cast<X*>(vextraParams);
+
+  __shared__ sd::LongType sNumTads;
+  __shared__ sd::LongType sOuterRank;
+  __shared__ const sd::LongType* sOuterShape;
+  __shared__ const sd::LongType* sOuterStride;
+  __shared__ sd::LongType sZRank;
+  __shared__ const sd::LongType* sZShape;
+  __shared__ const sd::LongType* sZStride;
+  __shared__ sd::LongType sOuterShapeCache[8];
+  __shared__ sd::LongType sOuterStrideCache[8];
+  __shared__ sd::LongType sZShapeCache[8];
+  __shared__ sd::LongType sZStrideCache[8];
+  __shared__ bool sSameOffsets;
+  __shared__ bool sOuterLinear;
+  __shared__ bool sZLinear;
+  __shared__ bool sOuter2dFast;
+  __shared__ sd::LongType sOuterLinStride;
+  __shared__ sd::LongType sZLinStride;
+  __shared__ sd::LongType sOuter2dCols;
+  __shared__ sd::LongType sOuter2dRowStride;
+  __shared__ sd::LongType sOuter2dColStride;
+
+  if (threadIdx.x == 0) {
+    sOuterRank = shape::rank(outerXTadShapeInfo);
+    sOuterShape = shape::shapeOf(outerXTadShapeInfo);
+    sOuterStride = shape::stride(outerXTadShapeInfo);
+    sZRank = shape::rank(zShapeInfo);
+    sZShape = shape::shapeOf(zShapeInfo);
+    sZStride = shape::stride(zShapeInfo);
+    sNumTads = shape::length(outerXTadShapeInfo);
+    sSameOffsets = shape::haveSameShapeAndStrides(zShapeInfo, outerXTadShapeInfo);
+
+    if (sOuterRank <= 8) {
+      for (sd::LongType d = 0; d < sOuterRank; ++d) {
+        sOuterShapeCache[d] = sOuterShape[d];
+        sOuterStrideCache[d] = sOuterStride[d];
+      }
+    }
+    if (sZRank <= 8) {
+      for (sd::LongType d = 0; d < sZRank; ++d) {
+        sZShapeCache[d] = sZShape[d];
+        sZStrideCache[d] = sZStride[d];
+      }
+    }
+
+    auto checkLinear = [](sd::LongType rank, const sd::LongType* sh, const sd::LongType* st, sd::LongType& outSt) -> bool {
+      if (rank <= 0) { outSt = 0; return true; }
+      if (rank == 1) { outSt = st[0]; return true; }
+      const sd::LongType base = st[rank - 1];
+      sd::LongType expected = base;
+      for (sd::LongType d = rank - 2; d >= 0; --d) {
+        expected *= sh[d + 1];
+        if (sh[d] > 1 && st[d] != expected) return false;
+      }
+      outSt = base;
+      return true;
+    };
+    sOuterLinear = checkLinear(sOuterRank, sOuterShape, sOuterStride, sOuterLinStride);
+    sZLinear = sSameOffsets ? sOuterLinear : checkLinear(sZRank, sZShape, sZStride, sZLinStride);
+
+    sOuter2dFast = false;
+    sOuter2dCols = 1;
+    sOuter2dRowStride = 0;
+    sOuter2dColStride = 1;
+    if (!sOuterLinear && sOuterRank >= 2) {
+      int nonUnit = 0;
+      sd::LongType d0 = -1, d1 = -1;
+      for (sd::LongType d = 0; d < sOuterRank; ++d) {
+        if (sOuterShape[d] > 1) {
+          if (nonUnit == 0) d0 = d;
+          else if (nonUnit == 1) d1 = d;
+          ++nonUnit;
+        }
+      }
+      if (nonUnit == 2) {
+        sOuter2dFast = true;
+        sOuter2dCols = sOuterShape[d1];
+        sOuter2dRowStride = sOuterStride[d0];
+        sOuter2dColStride = sOuterStride[d1];
+      }
+    }
+  }
+  __syncthreads();
+
+  const sd::LongType numTads = sNumTads;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const bool outerLinear = sOuterLinear;
+  const bool zLinear = sZLinear;
+  const bool sameOffsets = sSameOffsets;
+  const bool outer2dFast = sOuter2dFast;
+  const sd::LongType outerLinStride = sOuterLinStride;
+  const sd::LongType zLinStride = sZLinStride;
+  const sd::LongType cols2d = sOuter2dCols;
+  const sd::LongType rowSt2d = sOuter2dRowStride;
+  const sd::LongType colSt2d = sOuter2dColStride;
+  const sd::LongType outerRank = sOuterRank;
+  const sd::LongType zRank = sZRank;
+  const sd::LongType* outerSh = (outerRank <= 8) ? sOuterShapeCache : sOuterShape;
+  const sd::LongType* outerSt = (outerRank <= 8) ? sOuterStrideCache : sOuterStride;
+  const sd::LongType* zSh = (zRank <= 8) ? sZShapeCache : sZShape;
+  const sd::LongType* zSt = (zRank <= 8) ? sZStrideCache : sZStride;
+
+  for (sd::LongType r = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+       r < numTads; r += step) {
+    sd::LongType outerOffset;
+    if (outerLinear) {
+      outerOffset = r * outerLinStride;
+    } else if (outer2dFast) {
+      const sd::LongType row = r / cols2d;
+      const sd::LongType col = r - row * cols2d;
+      outerOffset = row * rowSt2d + col * colSt2d;
+    } else {
+      sd::LongType rem = r;
+      outerOffset = 0;
+      for (sd::LongType d = outerRank - 1; d >= 0; --d) {
+        const sd::LongType dim = outerSh[d];
+        const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+        if (d > 0) rem /= dim;
+        outerOffset += coord * outerSt[d];
+      }
+    }
+
+    sd::LongType zOffset;
+    if (sameOffsets) {
+      zOffset = outerOffset;
+    } else if (zLinear) {
+      zOffset = r * zLinStride;
+    } else {
+      sd::LongType rem = r;
+      zOffset = 0;
+      for (sd::LongType d = zRank - 1; d >= 0; --d) {
+        const sd::LongType dim = zSh[d];
+        const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+        if (d > 0) rem /= dim;
+        zOffset += coord * zSt[d];
+      }
+    }
+
+    const X* xTad = x + outerOffset;
+    Y acc = OpType::startingValueInter(xTad);
+    for (sd::LongType i = 0; i < tadLen; ++i) {
+      acc = OpType::updateInter(
+          acc,
+          simdOps::reduceOpInterAt<OpType>(xTad[i * innerStride], i, extraParams),
+          extraParams);
+    }
+    z[zOffset] = OpType::postProcessInter(acc, tadLen, extraParams);
+  }
+}
+
+////////////////////////////////////////////////////////////////////////
+template <typename X, typename OpType>
 SD_KERNEL SD_INLINE void simpleReduce(
     const void* x,
     const sd::LongType* outerXTadShapeInfo,
@@ -493,15 +657,58 @@ SD_HOST SD_INLINE void ReduceSameFunction<X>::intermediate(
         .createSubArrShapeInfo(
             const_cast<sd::LongType*>(hXShapeInfo), const_cast<sd::LongType*>(tail), tadRank);
 
-    simpleReduce<X, OpType>
-    <<<launchDims.x, launchDims.y, 0, *stream>>>(
-        x,
-        outerPack->special(),
-        innerPack->special(),
-        extraParams,
-        vreductionBuffer,
-        z,
-        dZShapeInfo);
+    const sd::LongType hostTadLen = shape::length(innerPack->primary());
+    const sd::LongType hostNumTads = shape::length(outerPack->primary());
+    bool hostInnerLinear = false;
+    sd::LongType hostInnerStride = 0;
+    if (hostTadLen > 0 && hostTadLen <= 32 && hostNumTads >= 256) {
+      const sd::LongType iRank = shape::rank(innerPack->primary());
+      const sd::LongType* iShape = shape::shapeOf(innerPack->primary());
+      const sd::LongType* iStride = shape::stride(innerPack->primary());
+      if (iRank <= 0) {
+        hostInnerStride = 0;
+        hostInnerLinear = true;
+      } else if (iRank == 1) {
+        hostInnerStride = iStride[0];
+        hostInnerLinear = true;
+      } else {
+        const sd::LongType base = iStride[iRank - 1];
+        sd::LongType expected = base;
+        hostInnerLinear = true;
+        for (sd::LongType d = iRank - 2; d >= 0; --d) {
+          expected *= iShape[d + 1];
+          if (iShape[d] > 1 && iStride[d] != expected) {
+            hostInnerLinear = false;
+            break;
+          }
+        }
+        hostInnerStride = base;
+      }
+    }
+
+    if (hostInnerLinear) {
+      const unsigned int smallBlocks = static_cast<unsigned int>(
+          std::min<sd::LongType>((hostNumTads + 255) / 256, 65535));
+      simpleReduceSameSmallTad<X, OpType>
+      <<<smallBlocks, 256u, 0, *stream>>>(
+          x,
+          outerPack->special(),
+          hostTadLen,
+          hostInnerStride,
+          extraParams,
+          z,
+          dZShapeInfo);
+    } else {
+      simpleReduce<X, OpType>
+      <<<launchDims.x, launchDims.y, 0, *stream>>>(
+          x,
+          outerPack->special(),
+          innerPack->special(),
+          extraParams,
+          vreductionBuffer,
+          z,
+          dZShapeInfo);
+    }
     sd::DebugHelper::checkErrorCode(stream, "ReduceSameFunction intermediate(...) failed");
   }
 }
