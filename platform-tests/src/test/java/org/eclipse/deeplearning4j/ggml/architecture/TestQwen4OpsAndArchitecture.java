@@ -1077,6 +1077,157 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 126: sm_80+ BF16 Tensor Core grouped MoE prefill (all 8 GGML formats + Dense) + topKSmallRowsCuda exact NaN/tie parity")
+    void testRound126Bf16TensorCoreMoePrefillAndSmallTopK() {
+        final int E = 4, D = 256, H = 256, K = 2, T = 40; // T=40 -> 80 slots across 4E (avg 20/E >= 4), spans BM=32 + partial tail 8!
+        java.util.Random rng = new java.util.Random(126L);
+
+        INDArray xF32 = Nd4j.rand(DataType.FLOAT, 1, T, D).sub(0.5f).mul(0.25f);
+        INDArray xBf16 = xF32.castTo(DataType.BFLOAT16);
+        int[] idxFlat = new int[T * K];
+        float[] wgtFlat = new float[T * K];
+        for (int t = 0; t < T; t++) {
+            idxFlat[t * K]     = t % E;
+            idxFlat[t * K + 1] = (t + 1) % E;
+            wgtFlat[t * K]     = 0.6f;
+            wgtFlat[t * K + 1] = 0.4f;
+        }
+        INDArray topkIdx = Nd4j.createFromArray(idxFlat).reshape('c', 1, T, K);
+        INDArray topkWgt = Nd4j.createFromArray(wgtFlat).reshape('c', 1, T, K);
+
+        // 1. All 6 super-block formats (Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ4_XS) on BF16 Tensor Core prefill
+        int[][] formats = new int[][]{
+                {8,  144, 0,   2},
+                {9,  176, 0,   2},
+                {10, 210, 208, -1},
+                {14, 98,  0,   -1},
+                {17, 110, 0,   -1},
+                {19, 136, 0,   -1},
+        };
+        for (int[] fmt : formats) {
+            int qType = fmt[0], bpb = fmt[1], hOff0 = fmt[2], hOff1 = fmt[3];
+            INDArray wGateU8 = unsignedByteArray(makeFiniteSuperBlocks(rng, E * H, bpb, hOff0, hOff1), E, H, bpb);
+            INDArray wUpU8   = unsignedByteArray(makeFiniteSuperBlocks(rng, E * H, bpb, hOff0, hOff1), E, H, bpb);
+            INDArray wDownU8 = unsignedByteArray(makeFiniteSuperBlocks(rng, E * D, bpb, hOff0, hOff1), E, D, bpb);
+
+            INDArray wGateF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wGateU8.reshape('c', (long) E * H * bpb), qType, DataType.FLOAT, new long[]{E, H, D}))[0];
+            INDArray wUpF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wUpU8.reshape('c', (long) E * H * bpb), qType, DataType.FLOAT, new long[]{E, H, D}))[0];
+            INDArray wDownF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wDownU8.reshape('c', (long) E * D * bpb), qType, DataType.FLOAT, new long[]{E, D, H}))[0];
+
+            // Reference: FP32 scalar prefill (xF32 -> non-TC path); swiTc output is BFLOAT16 (1 ULP = 0.78%!)
+            INDArray swiRef = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    xF32, wGateF, wUpF, wDownF, topkIdx, topkWgt, false, -1, -1, -1))[0];
+            INDArray swiTc = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    xBf16, wGateU8, wUpU8, wDownU8, topkIdx, topkWgt, false, qType, qType, qType))[0];
+            double swiMaxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                    swiRef.sub(swiTc.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+            double swiRefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(swiRef).maxNumber().doubleValue());
+            double swiRel = swiMaxAbs / swiRefMax;
+            assertFalse(swiTc.isNaN().any(), "BF16 TC SwiGLU NaN quant=" + qType);
+            assertTrue(swiRel < 2.5e-2, "BF16 TC SwiGLU quant=" + qType + " maxAbs=" + swiMaxAbs + " refMax=" + swiRefMax + " rel=" + swiRel);
+
+            INDArray r2Ref = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    xF32, wUpF, wDownF, topkIdx, topkWgt, null, null,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+            INDArray r2Tc = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                    xBf16, wUpU8, wDownU8, topkIdx, topkWgt,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                    qType, qType))[0];
+            double r2MaxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                    r2Ref.sub(r2Tc.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+            double r2RefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(r2Ref).maxNumber().doubleValue());
+            double r2Rel = r2MaxAbs / r2RefMax;
+            assertFalse(r2Tc.isNaN().any(), "BF16 TC ClampedRelu2 NaN quant=" + qType);
+            assertTrue(r2Rel < 2.5e-2, "BF16 TC ClampedRelu2 quant=" + qType + " maxAbs=" + r2MaxAbs + " refMax=" + r2RefMax + " rel=" + r2Rel);
+        }
+
+        // 2. MXFP4 (quant=23) + Dense BF16 (-1) on non-multiple-of-32 N-tail (H=48, D=64)
+        final int Dn = 64, Hn = 48, Hq = 64;
+        INDArray xSmallF = Nd4j.rand(DataType.FLOAT, 1, T, Dn).sub(0.5f).mul(0.25f);
+        INDArray xSmallBf = xSmallF.castTo(DataType.BFLOAT16);
+        org.nd4j.ggml.quantization.MXFP4Dequantizer mxDeq = new org.nd4j.ggml.quantization.MXFP4Dequantizer();
+        byte[] mxUpQ = new byte[E * Hq * (Dn / 32) * 17];
+        byte[] mxDnQ = new byte[E * Dn * (Hq / 32) * 17];
+        fillValidMxfp4Blocks(rng, mxUpQ);
+        fillValidMxfp4Blocks(rng, mxDnQ);
+        INDArray mxUpU8 = unsignedByteArray(mxUpQ, E, Hq, (Dn / 32) * 17);
+        INDArray mxDnU8 = unsignedByteArray(mxDnQ, E, Dn, (Hq / 32) * 17);
+        INDArray mxUpF = Nd4j.createFromArray(mxDeq.dequantize(mxUpQ, (long) E * Hq * Dn)).reshape('c', E, Hq, Dn);
+        INDArray mxDnF = Nd4j.createFromArray(mxDeq.dequantize(mxDnQ, (long) E * Dn * Hq)).reshape('c', E, Dn, Hq);
+        INDArray mxRef = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                xSmallF, mxUpF, mxDnF, topkIdx, topkWgt, null, null,
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+        INDArray mxTc = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                xSmallBf, mxUpU8, mxDnU8, topkIdx, topkWgt,
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                23, 23))[0];
+        double mxMaxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                mxRef.sub(mxTc.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+        double mxRefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(mxRef).maxNumber().doubleValue());
+        double mxRel = mxMaxAbs / mxRefMax;
+        assertTrue(mxRel < 2.5e-2, "BF16 TC MXFP4 maxAbs=" + mxMaxAbs + " refMax=" + mxRefMax + " rel=" + mxRel);
+
+        // Dense BF16 with non-32-aligned Hn=48 (tests partial BN=32 N-tail!)
+        INDArray dUpF = Nd4j.rand(DataType.FLOAT, E, Hn, Dn).sub(0.5f).mul(0.25f);
+        INDArray dDnF = Nd4j.rand(DataType.FLOAT, E, Dn, Hn).sub(0.5f).mul(0.25f);
+        INDArray dRef = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                xSmallF, dUpF, dDnF, topkIdx, topkWgt, null, null,
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+        INDArray dTc = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                xSmallBf, dUpF.castTo(DataType.BFLOAT16), dDnF.castTo(DataType.BFLOAT16), topkIdx, topkWgt, null, null,
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+        double dMaxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                dRef.sub(dTc.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+        double dRefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(dRef).maxNumber().doubleValue());
+        double dRel = dMaxAbs / dRefMax;
+        assertTrue(dRel < 2.5e-2, "BF16 TC Dense H=48 tail maxAbs=" + dMaxAbs + " refMax=" + dRefMax + " rel=" + dRel);
+
+        // 3. Round 126 topKSmallRowsCuda (tadLength <= 512, k <= 32, sorted=true) exact NaN / -0 / tie parity
+        int rows = 3, width = 256, kTop = 8;
+        float[] tkData = new float[rows * width];
+        for (int i = 0; i < width; i++) {
+            tkData[i] = (float) ((rng.nextDouble() - 0.5) * 10.0);
+            tkData[width + i] = 0.0f; // row 1: all zeros + ties + -0.0f + NaN + +Inf
+            tkData[2 * width + i] = (float) (i % 7); // row 2: heavy ties
+        }
+        tkData[width + 17] = -0.0f;
+        tkData[width + 42] = Float.POSITIVE_INFINITY;
+        tkData[width + 99] = Float.NaN;
+        tkData[width + 5] = Float.NaN; // lower index NaN must rank BEFORE index 99!
+        tkData[width + 200] = Float.NEGATIVE_INFINITY;
+        INDArray tkIn = Nd4j.createFromArray(tkData).reshape('c', rows, width);
+        INDArray[] tkOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.TopK(tkIn, kTop, true));
+        float[] tkVals = tkOut[0].data().asFloat();
+        int[] tkIdx = tkOut[1].castTo(DataType.INT32).data().asInt();
+        // Row 1 contract: idx 5 (NaN), idx 99 (NaN), idx 42 (+Inf), then 0,1,2,3,4 (lowest indices of 0.0f)
+        assertEquals(5, tkIdx[kTop + 0], "topKSmallRowsCuda NaN lowest-idx #0");
+        assertEquals(99, tkIdx[kTop + 1], "topKSmallRowsCuda NaN lowest-idx #1");
+        assertEquals(42, tkIdx[kTop + 2], "topKSmallRowsCuda +Inf #2");
+        assertTrue(Float.isNaN(tkVals[kTop + 0]) && Float.isNaN(tkVals[kTop + 1]));
+        assertEquals(Float.POSITIVE_INFINITY, tkVals[kTop + 2]);
+        for (int j = 0; j < 5; j++) {
+            assertEquals(j, tkIdx[kTop + 3 + j], "topKSmallRowsCuda zero tie-break #" + j);
+        }
+        // Row 0 & Row 2 exact match vs Java sort
+        for (int r : new int[]{0, 2}) {
+            Integer[] ord = new Integer[width];
+            for (int i = 0; i < width; i++) ord[i] = i;
+            final int rr = r;
+            java.util.Arrays.sort(ord, (a, b) -> {
+                int c = Float.compare(tkData[rr * width + b], tkData[rr * width + a]);
+                return c != 0 ? c : Integer.compare(a, b);
+            });
+            for (int j = 0; j < kTop; j++) {
+                assertEquals(ord[j].intValue(), tkIdx[r * kTop + j], "topKSmallRowsCuda idx row=" + r + " k=" + j);
+                assertEquals(tkData[r * width + ord[j]], tkVals[r * kTop + j], 0.0f, "topKSmallRowsCuda val row=" + r + " k=" + j);
+            }
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);

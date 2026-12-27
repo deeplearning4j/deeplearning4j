@@ -43,6 +43,7 @@
 #include <math/LogarithmCompositions.h>
 #include <graph/gpu/TritonTargetDispatch.h>
 #include <graph/gpu/TritonTargetTraits.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #ifdef SD_CUDA
 #include <graph/gpu/JitGraphBackendCommon.h>
 #include <graph/gpu/PtxLibmModule.h>
@@ -215,6 +216,26 @@ inline kernelspec::ScheduleLimits tritonDeviceScheduleLimits(const kernelspec::D
   // tt.dot's smallest block axis: a stage declaring a tiled space presents
   // one [outer, inner] tile per program (kernelspec::stageTileOf).
   limits.minTileAxis = kTritonMinDotAxis;
+  if (kernelspec::hasActiveKernelTunings()) {
+    kernelspec::KernelTuningQuery tq;
+    tq.backend = "triton";
+    tq.deviceName = !device.acceleratorName.empty() ? device.acceleratorName : device.deviceId;
+    const kernelspec::ResolvedKernelTuning tr = kernelspec::resolveKernelTuning(tq);
+    if (tr.matched) {
+      const auto& cfg = tr.config;
+      if (cfg.positionsPerProgram > 0) limits.positionsPerProgram = cfg.positionsPerProgram;
+      if (cfg.maxWorkgroupSize > 0) {
+        limits.maxWorkgroupSize = std::min<int64_t>(limits.maxWorkgroupSize, cfg.maxWorkgroupSize);
+      }
+      if (cfg.numWarps > 0) {
+        const int64_t warpThreads = static_cast<int64_t>(cfg.numWarps) * 32;
+        limits.preferredWorkgroupSize = std::min(warpThreads, limits.maxWorkgroupSize);
+      } else if (cfg.preferredWorkgroupSize > 0) {
+        limits.preferredWorkgroupSize = std::min(cfg.preferredWorkgroupSize, limits.maxWorkgroupSize);
+      }
+      if (cfg.minTileAxis > 0) limits.minTileAxis = std::max<int64_t>(kTritonMinDotAxis, cfg.minTileAxis);
+    }
+  }
   return limits;
 }
 
@@ -2408,7 +2429,20 @@ std::vector<mlir::Value> tokenLoop(TritonExprLane& lane, const TritonTokenArgs& 
   // stages (module default is 1, unpipelined). A caller leaves
   // pipelineStages at its default (0) for every LOOP this template builds
   // outside a CONTRACT program's K-loop, so this is a no-op for them.
-  if (args.pipelineStages >= 2) loop->setAttr("tt.num_stages", lane.builder->getI32IntegerAttr(args.pipelineStages));
+  int effectiveStages = args.pipelineStages;
+  if (effectiveStages >= 2 && kernelspec::hasActiveKernelTunings()) {
+    kernelspec::KernelTuningQuery tq;
+    tq.backend = "triton";
+    const kernelspec::DeviceProfile* activeDev = kernelspec::activeAdmissionDevice();
+    if (activeDev != nullptr) {
+      tq.deviceName = !activeDev->acceleratorName.empty() ? activeDev->acceleratorName : activeDev->deviceId;
+    }
+    const kernelspec::ResolvedKernelTuning tr = kernelspec::resolveKernelTuning(tq);
+    if (tr.matched && tr.config.numStages >= 1) {
+      effectiveStages = tr.config.numStages;
+    }
+  }
+  if (effectiveStages >= 2) loop->setAttr("tt.num_stages", lane.builder->getI32IntegerAttr(effectiveStages));
   if (args.operands.empty())
     lane.builder->setInsertionPoint(loop.getBody()->getTerminator());
   else
@@ -4617,13 +4651,14 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
   if (a.m == 1) {
     rowsM = 1;
     warps = 1;
-    // Keep >= 4-8 warps/SM on RTX-class GPUs (128 SMs) for small/medium N
-    // (1024..8192); with sm_80+ cp.async double-buffering hiding HBM latency per
-    // block, cols=2 at N=1024 (g=512 = 4 blocks/SM = 1 warp/SMSP) halves A-row
-    // reloads and warp FMA issue pressure while keeping cols=16 for huge N.
-    if (a.n <= 512) cols = 1;
-    else if (a.n <= 2048) cols = 2;
-    else if (a.n <= 8192) cols = 4;
+    // Scale active output lanes per warp with N while preserving enough blocks to saturate
+    // 48-SM (GB10) and 128-SM (RTX 4090) GPUs. With sm_80+ cp.async double-buffering hiding
+    // HBM latency, cols=4 at N=256..512 (64..128 blocks) and cols=8..16 at N=2048..8192 cut
+    // serial-K wave count and A-row reloads by 4x while keeping exact SERIAL_FMA K-order.
+    if (a.n <= 64) cols = 1;
+    else if (a.n <= 128) cols = 2;
+    else if (a.n <= 512) cols = 4;
+    else if (a.n <= 2048) cols = 8;
     else cols = 16;
   } else if (a.m >= 16) {
     if (a.n >= 64) {
@@ -4722,10 +4757,38 @@ bool planCudaSerialMatmulCore(const kernelspec::RowDispatch& d,
       cols = std::max(1, std::min<int>({2, 32 / rowsM, static_cast<int>(a.n)}));
       mParallel = true;
     } else {
-      // Small N (<= 512, e.g. 512 K/V, 16 alpha/beta): cols=1 maximizes SM count.
+      // Small N (<= 512, e.g. 96 alpha/beta, 512 K/V): cols=1, mParallel=true maximizes SM count
+      // (2 blocks/SM on 48-SM GB10; verified 2.67x faster than cols=2 mParallel=false in Round 91 nsys).
       warps = 1;
       cols = 1;
       mParallel = true;
+    }
+  }
+  if (kernelspec::hasActiveKernelTunings()) {
+    kernelspec::KernelTuningQuery tq;
+    tq.backend = "triton";
+    tq.deviceName = d.slot.device.acceleratorName;
+    tq.deviceId = d.slot.device.deviceId;
+    tq.subgroupSize = d.slot.device.subgroupSize;
+    tq.opName = d.slot.opName;
+    tq.category = "MATMUL";
+    tq.dtype = DataTypeUtils::asString(leftOp.type);
+    tq.rows = a.m;
+    tq.cols = a.n;
+    tq.numel = a.batch * a.m * a.n;
+    const kernelspec::ResolvedKernelTuning tuned = kernelspec::resolveKernelTuning(tq);
+    if (tuned.matched) {
+      const auto& tcfg = tuned.config;
+      if (tcfg.tileK >= 32 && tcfg.tileK <= 256) {
+        const int maxSafeK = tile2d ? (both2B ? 64 : 32) : (both2B ? 256 : 128);
+        const int candidateK = std::min(tcfg.tileK, maxSafeK);
+        if ((candidateK % 32) == 0) {
+          tileK = candidateK;
+        }
+      }
+      if (!tile2d && a.m == 1 && tcfg.tileN >= 1 && tcfg.tileN <= 16) {
+        cols = std::min<int>(tcfg.tileN, static_cast<int>(a.n));
+      }
     }
   }
   const int shStrideA = tileK + (aB == 2 ? 8 : 4);

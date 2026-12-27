@@ -497,6 +497,123 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
   }
 }
 
+// Fast warp-parallel register top-K for sorted small rows (tadLength <= 512, k <= 32).
+// Avoids 5-pass 256-bin 64-bit atomic radix histograms + serial thread-0 bucket scans + bitonic sort,
+// while preserving exact topKKey NaN/signed-zero ordering and lower-index tie-breaking.
+template <typename X, typename Y>
+SD_KERNEL __launch_bounds__(128, 4) static void topKSmallRowsCuda(
+    const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
+    void* vi, const LongType* iTadShapeInfo, const LongType* iTadOffsets,
+    void* vz, const LongType* zTadShapeInfo, const LongType* zTadOffsets,
+    const LongType tadLength, const LongType numTads, const LongType k) {
+  constexpr int kThreads = 128;
+  __shared__ int sHas[4];
+  __shared__ uint64_t sKey[4];
+  __shared__ LongType sIdx[4];
+  __shared__ LongType sBestIdx;
+
+  const LongType xRank = shape::rank(xTadShapeInfo);
+  const LongType iRank = shape::rank(iTadShapeInfo);
+  const LongType zRank = shape::rank(zTadShapeInfo);
+  const LongType* xShape = shape::shapeOf(xTadShapeInfo);
+  const LongType* iShape = shape::shapeOf(iTadShapeInfo);
+  const LongType* zShape = shape::shapeOf(zTadShapeInfo);
+  const LongType* xStride = shape::stride(xTadShapeInfo);
+  const LongType* iStride = shape::stride(iTadShapeInfo);
+  const LongType* zStride = shape::stride(zTadShapeInfo);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  for (LongType t = blockIdx.x; t < numTads; t += gridDim.x) {
+    const X* x = reinterpret_cast<const X*>(vx) + (xTadOffsets != nullptr ? xTadOffsets[t] : 0);
+    Y* outIndices = reinterpret_cast<Y*>(vi) + (iTadOffsets != nullptr ? iTadOffsets[t] : 0);
+    X* outValues = reinterpret_cast<X*>(vz) + (zTadOffsets != nullptr ? zTadOffsets[t] : 0);
+
+    X regVal[4];
+    uint64_t regKey[4];
+    bool regAlive[4];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      const LongType e = static_cast<LongType>(tid) + static_cast<LongType>(s) * kThreads;
+      if (e < tadLength) {
+        const X v = x[topKOffset(e, xRank, xShape, xStride)];
+        regVal[s] = v;
+        regKey[s] = topKKey(v);
+        regAlive[s] = true;
+      } else {
+        regVal[s] = static_cast<X>(0);
+        regKey[s] = 0ULL;
+        regAlive[s] = false;
+      }
+    }
+
+    for (LongType r = 0; r < k; ++r) {
+      int bestHas = 0;
+      uint64_t bestKey = 0ULL;
+      LongType bestIdx = 0;
+      #pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        if (regAlive[s]) {
+          const LongType e = static_cast<LongType>(tid) + static_cast<LongType>(s) * kThreads;
+          if (!bestHas || regKey[s] > bestKey || (regKey[s] == bestKey && e < bestIdx)) {
+            bestHas = 1;
+            bestKey = regKey[s];
+            bestIdx = e;
+          }
+        }
+      }
+
+      #pragma unroll
+      for (int offset = 16; offset > 0; offset >>= 1) {
+        const int oHas = __shfl_down_sync(0xffffffffu, bestHas, offset);
+        const uint64_t oKey = __shfl_down_sync(0xffffffffu, bestKey, offset);
+        const LongType oIdx = __shfl_down_sync(0xffffffffu, bestIdx, offset);
+        if (oHas && (!bestHas || oKey > bestKey || (oKey == bestKey && oIdx < bestIdx))) {
+          bestHas = 1;
+          bestKey = oKey;
+          bestIdx = oIdx;
+        }
+      }
+
+      if (lane == 0) {
+        sHas[warp] = bestHas;
+        sKey[warp] = bestKey;
+        sIdx[warp] = bestIdx;
+      }
+      __syncthreads();
+
+      if (tid == 0) {
+        int winHas = 0;
+        uint64_t winKey = 0ULL;
+        LongType winIdx = 0;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+          if (sHas[w] && (!winHas || sKey[w] > winKey || (sKey[w] == winKey && sIdx[w] < winIdx))) {
+            winHas = 1;
+            winKey = sKey[w];
+            winIdx = sIdx[w];
+          }
+        }
+        sBestIdx = winIdx;
+      }
+      __syncthreads();
+
+      const LongType winIdx = sBestIdx;
+      #pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        if (static_cast<LongType>(tid) + static_cast<LongType>(s) * kThreads == winIdx) {
+          outValues[topKOffset(r, zRank, zShape, zStride)] = regVal[s];
+          outIndices[topKOffset(r, iRank, iShape, iStride)] = static_cast<Y>(winIdx);
+          regAlive[s] = false;
+        }
+      }
+    }
+    __syncthreads();
+  }
+}
+
 template <typename X, typename Y>
 static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* values, NDArray* indices,
                            const LongType k, bool needSort) {
@@ -555,6 +672,19 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
   if (sharedBytes < 2 * pairBytes || sharedBytes > kMaxDynamicShared)
     THROW_EXCEPTION("top_k: top_k_indices launch config must provide between 2 * (8 + sizeof(T)) bytes and 44 KiB "
                     "of dynamic shared memory");
+
+  const LongType blocks = numTads < blockCap ? numTads : blockCap;
+  cudaStream_t* stream = context->getCudaStream();
+  if (needSort && tadLength <= 512 && k <= 32) {
+    topKSmallRowsCuda<X, Y><<<static_cast<unsigned int>(blocks), 128u, 0, *stream>>>(
+        input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
+        values->specialBuffer(), zTadShapeInfo, zTadOffsets, tadLength, numTads, k);
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+      DebugHelper::checkGlobalErrorCode("topKSmallRowsCuda failed");
+    }
+    return Status::OK;
+  }
+
   LongType tile = 2;
   while (tile * 2 * pairBytes <= sharedBytes) tile *= 2;
 
@@ -573,8 +703,6 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
     scratchIndicesB = reinterpret_cast<LongType*>(manager.allocateDevMem(pairs * sizeof(LongType)));
   }
 
-  const LongType blocks = numTads < blockCap ? numTads : blockCap;
-  cudaStream_t* stream = context->getCudaStream();
   topKRowsCuda<X, Y><<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(threads),
                        static_cast<size_t>(tile * pairBytes), *stream>>>(
       input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
