@@ -42,6 +42,18 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
                             int numExternalInputs, const LongType* const* externalInputShapeInfos = nullptr,
                             int numExternalInputShapeInfos = 0);
 
+// Zero-allocation fast-path key builder for persistent admission/dispatch cache
+// lookups when a slot has no live arrays, no keyed/dynamic/value-dependent inputs,
+// and no TAD same-input views. Produces the exact byte-for-byte key of
+// buildLaneSlotDescKey(describeSlot(...)) without copying DeviceProfile,
+// GraphCompilationPolicy strings, or per-operand shape/stride vectors. Returns
+// false to fall back to the full describeSlot() path for any complex or unshaped slot.
+bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* slots, int slotIdx,
+                          int totalSlots, const LongType* const* externalInputShapeInfos,
+                          int numExternalInputShapeInfos, bool runtimeCompilationAllowed,
+                          const std::string& runtimeArtifactDirectory,
+                          const std::string& artifactOutputDirectory, std::string& keyOut);
+
 // An eager slot with its operands already bound (VulkanEagerExecutor,
 // TpuEagerExecutor, record-time admission): inputs[i] is tensor input i,
 // outputs[k] output k. A null array is described as an unresolved operand.

@@ -45,6 +45,9 @@ const kernelspec::SlotDescriptor* describeLaneSlotConstPtr_(
 
 namespace {
 
+bool slotHasAnyLiveOutputSlot_(const NativeSlot* slots, int slotIndex, int totalSlots,
+                               NDArray* const* liveOutputSlots, int numLiveOutputSlots);
+
 // Scoped per-thread admission memo active ONLY for the duration of one
 // NativeDynamicShapePlan::buildSegments() call (immutable slots/shapes within
 // that call). Eliminates O(N^2) repeated slot dispatch + vendor probe calls
@@ -1094,6 +1097,54 @@ void dispatchLaneSlotSharedPtr_(
     uint32_t* savedOutCountOut = nullptr,
     const std::string* keyPrefix = nullptr) {
   outNeedsRemap = false;
+  // Zero-alloc persistentRowDispatchCache lookup before describeLaneSlotConstPtr_:
+  // skips SlotDescriptor + DeviceProfile + shape/stride vector heap copies for ~95%
+  // of repeated transformer layer slots on warm persistent cache hits.
+  if (slots != nullptr && slotIndex >= 0 && slotIndex < totalSlots &&
+      isDefaultFusedChainFast_(slots[slotIndex].fusedChain) &&
+      kernelspec::probeDepth() == 0 &&
+      !kernelspec::kernelSpecCensusAbsorbsDefect() &&
+      kernelspec::boundEmissionOracleTape() == nullptr &&
+      request.artifactOutputDirectory.empty() &&
+      !slotHasAnyLiveOutputSlot_(slots, slotIndex, totalSlots, request.liveOutputSlots,
+                                 request.numLiveOutputSlots) &&
+      kernelspec::buildSlotDescKeyFast(device, slots, slotIndex, totalSlots,
+                                       request.externalInputShapeInfos,
+                                       request.numExternalInputShapeInfos,
+                                       request.runtimeCompilationAllowed,
+                                       request.runtimeArtifactDirectory,
+                                       request.artifactOutputDirectory, keyBuf)) {
+    std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
+    buildPersistentRowDispatchKeyInto(device, keyBuf.data(), keyBuf.size(), persistentDispatchKeyBuf);
+    const uint64_t stamp = kernelspec::emissionOracleStamp();
+    auto& pcache = persistentRowDispatchCache();
+    std::lock_guard<std::mutex> lock(pcache.mutex);
+    if (pcache.oracleStamp == stamp) {
+      auto pit = pcache.entries.find(persistentDispatchKeyBuf);
+      if (pit != pcache.entries.end() && pit->second != nullptr &&
+          isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
+          deviceProfileEqual_(pit->second->slot.device, device)) {
+        outShared = pit->second;
+        outNeedsRemap = true;
+        const auto& w = slots[slotIndex].wiring;
+        if (savedIdsOut != nullptr && savedIdOffsetOut != nullptr &&
+            savedInCountOut != nullptr && savedOutCountOut != nullptr &&
+            pit->second->slot.inputs.size() == static_cast<size_t>(w.numInputs) &&
+            pit->second->slot.outputs.size() == static_cast<size_t>(w.numOutputs)) {
+          *savedIdOffsetOut = static_cast<uint32_t>(savedIdsOut->size());
+          *savedInCountOut = static_cast<uint32_t>(w.numInputs);
+          *savedOutCountOut = static_cast<uint32_t>(w.numOutputs);
+          for (int i = 0; i < w.numInputs; ++i) {
+            savedIdsOut->push_back(static_cast<LongType>(w.inputSourceIndices != nullptr ? w.inputSourceIndices[i] : 0));
+          }
+          for (int k = 0; k < w.numOutputs; ++k) {
+            savedIdsOut->push_back(static_cast<LongType>(w.outputSlotIndices != nullptr ? w.outputSlotIndices[k] : -1));
+          }
+        }
+        return;
+      }
+    }
+  }
   kernelspec::SlotDescriptor describedOwned;
   const kernelspec::SlotDescriptor& described =
       *describeLaneSlotConstPtr_(device, request, slots, slotIndex, totalSlots, describedOwned);
@@ -3153,6 +3204,50 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         }
         // Same contract as admitLaneRange: guard caller error context only when actually
         // running description/dispatch/admission (skipped on O(1) memo hits above).
+        // First probe persistentSlotDescAdmitCache via zero-alloc buildSlotDescKeyFast
+        // (avoids 700+ SlotDescriptor + DeviceProfile + vector heap copies per model).
+        kernelspec::RegisteredLaneTables slotTables;
+        const bool hasTables =
+            !kernelspec::kernelSpecCensusAbsorbsDefect() && kernelspec::findLaneTables(engine, slotTables);
+        std::string& descKeyBuf = memo.scratchDescKeyBuf;
+        std::string& pDescKeyBuf = memo.scratchPDescKeyBuf;
+        if (!slotHasLive && hasTables && kernelspec::probeDepth() == 0 &&
+            kernelspec::boundEmissionOracleTape() == nullptr &&
+            request.artifactOutputDirectory.empty() &&
+            kernelspec::buildSlotDescKeyFast(device, slots, slotIndex, total,
+                                             request.externalInputShapeInfos,
+                                             request.numExternalInputShapeInfos,
+                                             request.runtimeCompilationAllowed,
+                                             request.runtimeArtifactDirectory,
+                                             request.artifactOutputDirectory, descKeyBuf)) {
+          const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
+          const std::string& devKey = cachedDeviceProfileKey_(active != nullptr ? *active : device);
+          pDescKeyBuf.clear();
+          buildPersistentKeyInto(reinterpret_cast<const void*>(slotTables.accessor), devKey,
+                                 descKeyBuf.data(), descKeyBuf.size(), pDescKeyBuf);
+          const uint64_t descStamp = kernelspec::emissionOracleStamp();
+          auto& dcache = persistentSlotDescAdmitCache();
+          std::lock_guard<std::mutex> lock(dcache.mutex);
+          if (dcache.oracleStamp == descStamp) {
+            auto dit = dcache.entries.find(pDescKeyBuf);
+            if (dit != dcache.entries.end()) {
+              std::string finalWhy = dit->second.rejection;
+              bool finalRegion = dit->second.nativeRegion;
+              const bool isRaw = dit->second.isRawBufferCopy;
+              if (finalWhy.empty() && finalRegion) {
+                const std::string unbuildable = nativeSlotRegionRejection(
+                    slots[slotIndex], slotTables.traits(slotTables.accessor).bindsNativeRegionRandomGenerator);
+                if (!unbuildable.empty()) {
+                  finalWhy = unbuildable;
+                  finalRegion = false;
+                }
+              }
+              memo.slotRejectionEntries.emplace(
+                  slotKey, SlotDescAdmitValue{finalWhy, finalRegion, isRaw});
+              return finalWhy;
+            }
+          }
+        }
         const ErrorContextProbeGuard callerError;
         kernelspec::SlotDescriptor describedOwned;
         const kernelspec::SlotDescriptor& described =
@@ -3164,15 +3259,10 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
               slotKey, SlotDescAdmitValue{described.rejection, false, false});
           return described.rejection;
         }
-        std::string& descKeyBuf = memo.scratchDescKeyBuf;
         const bool descEligible = buildLaneSlotDescKey(described, descKeyBuf);
-        kernelspec::RegisteredLaneTables slotTables;
-        const bool hasTables =
-            !kernelspec::kernelSpecCensusAbsorbsDefect() && kernelspec::findLaneTables(engine, slotTables);
         const bool usePersistentDesc = descEligible && hasTables && kernelspec::probeDepth() == 0 &&
                                        kernelspec::boundEmissionOracleTape() == nullptr &&
                                        described.compilation.artifactOutputDirectory.empty();
-        std::string& pDescKeyBuf = memo.scratchPDescKeyBuf;
         pDescKeyBuf.clear();
         uint64_t descStamp = 0;
         if (usePersistentDesc) {

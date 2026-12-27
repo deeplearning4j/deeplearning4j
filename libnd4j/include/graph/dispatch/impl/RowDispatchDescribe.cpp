@@ -915,6 +915,191 @@ SlotDescriptor describeSlot(const DeviceProfile& device, const graph::NativeSlot
   return d;
 }
 
+bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* slots, int slotIdx,
+                          int totalSlots, const LongType* const* externalInputShapeInfos,
+                          int numExternalInputShapeInfos, bool runtimeCompilationAllowed,
+                          const std::string& runtimeArtifactDirectory,
+                          const std::string& artifactOutputDirectory, std::string& keyOut) {
+  if (slots == nullptr || slotIdx < 0 || slotIdx >= totalSlots) return false;
+  const graph::NativeSlot& slot = slots[slotIdx];
+  if (slot.ident.opName == "fused_elementwise_chain" || slot.flags.ltEpilogueType != 0 ||
+      slot.flags.ltEpilogueMember != 0) {
+    return false;
+  }
+  if (slot.hasDynamicOutputSize() || slot.hasValueDependentShape()) return false;
+  const int numIn = slot.wiring.numInputs;
+  const int numOut = slot.wiring.numOutputs;
+  if (numIn < 0 || numOut < 0 || numIn + numOut > 64) return false;
+  const KernelSpec* row = metaOpRow(slot);
+  if (row != nullptr && row->tadSlotMoves) return false;
+  if (!inPlanCheckOperandRejection(device, slots, slotIdx, row).empty()) return false;
+
+  QuantFormat input1QuantFormat = QuantFormat::NONE;
+  if (row != nullptr && row->matmulArgs.packedWeightFormatIArg >= 0 && numIn >= 2) {
+    const int formatIArg = row->matmulArgs.packedWeightFormatIArg;
+    if (slot.args.iArgs == nullptr || formatIArg >= slot.args.numIArgs) return false;
+    input1QuantFormat = quantFormatOfGgml(slot.args.iArgs[formatIArg]);
+    if (input1QuantFormat == QuantFormat::NONE) return false;
+  }
+
+  PlanShapeDescription shapes(slots, totalSlots, nullptr, 0, nullptr, 0,
+                              externalInputShapeInfos, numExternalInputShapeInfos);
+  int inSrc[64];
+  const LongType* inInfo[64];
+  sd::ops::InputRole inRole[64];
+  for (int i = 0; i < numIn; ++i) {
+    const int src = slot.wiring.inputSourceIndices != nullptr ? slot.wiring.inputSourceIndices[i] : 0;
+    const LongType* info = shapes.resolve(src);
+    if (info == nullptr) return false;
+    const sd::ops::InputRole role = declaredInputRole(slot, i, numIn);
+    const bool constantSource = isConstantSourceAdmitted(slots, slotIdx, i);
+    const bool runtimeInPlanSource = src >= 0 && !constantSource;
+    const bool runtimeSliceBegin =
+        runtimeInPlanSource && row != nullptr &&
+        row->layoutExpansion == LayoutExpansion::SLICE &&
+        row->layoutSliceArgs == LayoutSliceArgs::BEGIN_SIZE &&
+        row->layoutDataInput == 0;
+    const bool controlInput = !runtimeSliceBegin && role == sd::ops::InputRole::CONTROL;
+    if (constantSource || controlInput || graph::dsp::isExternalShapeControlInput(slot, i)) {
+      return false;
+    }
+    inSrc[i] = src;
+    inInfo[i] = info;
+    inRole[i] = role;
+  }
+  int outFlat[64];
+  const LongType* outInfo[64];
+  for (int k = 0; k < numOut; ++k) {
+    const int flat = slot.wiring.outputSlotIndices != nullptr ? slot.wiring.outputSlotIndices[k] : -1;
+    const LongType* info = flat >= 0 ? shapes.resolve(flat) : nullptr;
+    if (info == nullptr && static_cast<size_t>(k) < slot.shapeCache.cachedOutputShapes.size()) {
+      info = slot.shapeCache.cachedOutputShapes[static_cast<size_t>(k)];
+    }
+    if (info == nullptr) return false;
+    outFlat[k] = flat;
+    outInfo[k] = info;
+  }
+
+  // Exact byte-for-byte encoding matching RowDispatchBackend.cpp::buildLaneSlotDescKey.
+  keyOut.clear();
+  auto appendBytes = [&](const void* ptr, size_t n) {
+    keyOut.append(static_cast<const char*>(ptr), n);
+  };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  };
+  auto appendStr = [&](const std::string& str) {
+    const size_t n = str.size();
+    appendPod(n);
+    if (n > 0) keyOut.append(str.data(), n);
+  };
+  LongType seenIds[64];
+  int numSeen = 0;
+  auto internId = [&](LongType id) -> int {
+    for (int i = 0; i < numSeen; ++i)
+      if (seenIds[i] == id) return i;
+    if (numSeen >= 64) return -1;
+    seenIds[numSeen] = id;
+    return numSeen++;
+  };
+  auto appendOperand = [&](LongType id, sd::ops::InputRole inputRole, const LongType* info,
+                           QuantFormat quantFormat) -> bool {
+    const int cid = internId(id);
+    if (cid < 0) return false;
+    const OperandRole role = OperandRole::DATA;
+    const DataType type = ArrayOptions::dataType(info);
+    const DataType liveType = DataType::UNKNOWN;
+    const char order = shape::order(info);
+    const bool flaggedEmpty = shape::isEmptyConst(info);
+    const int rank = shape::rank(info);
+    const size_t nRank = rank > 0 ? static_cast<size_t>(rank) : 0;
+    const bool falseVal = false;
+    const size_t zeroSize = 0;
+    appendPod(cid);
+    appendPod(role);
+    appendPod(inputRole);
+    appendPod(type);
+    appendPod(liveType);
+    appendPod(order);
+    appendPod(quantFormat);
+    appendPod(flaggedEmpty);
+    appendPod(nRank);
+    if (nRank > 0) appendBytes(shape::shapeOf(info), nRank * sizeof(LongType));
+    appendPod(nRank);
+    if (nRank > 0) appendBytes(shape::stride(info), nRank * sizeof(LongType));
+    appendPod(falseVal);  // valuesKnown
+    appendPod(falseVal);  // valuesKeyed
+    appendPod(falseVal);  // valuesPending
+    appendPod(zeroSize);  // values.size()
+    appendPod(falseVal);  // keyedRangeKnown
+    return true;
+  };
+
+  const KernelSpec* resolvedRowNull = nullptr;
+  appendPod(slot.ident.opHash);
+  appendPod(slot.legacy.legacyOpType);
+  appendPod(slot.legacy.legacyOpNum);
+  appendPod(resolvedRowNull);
+  appendPod(slot.opTraits_);
+  appendStr(slot.ident.opName);
+  appendPod(slot.flags.isCustomOp);
+  appendPod(slot.flags.inPlaceFused);
+  appendPod(slot.flags.inPlaceFusedInputIdx);
+  appendPod(slot.flags.ltEpilogueType);
+  appendPod(slot.flags.ltEpilogueMember);
+  appendPod(slot.flags.priorOutputInputs);
+  appendPod(slot.flags.structuralIArgCount);
+  const size_t nOpt = slot.wiring.optionalOutputMask != nullptr ? static_cast<size_t>(numOut) : 0;
+  appendPod(nOpt);
+  for (size_t k = 0; k < nOpt; ++k) {
+    const uint8_t optByte = static_cast<uint8_t>(slot.wiring.optionalOutputMask[k]);
+    appendPod(optByte);
+  }
+  const size_t nSame = 0;
+  appendPod(nSame);
+  const size_t nI = slot.args.numIArgs > 0 ? static_cast<size_t>(slot.args.numIArgs) : 0;
+  appendPod(nI);
+  if (nI > 0) appendBytes(slot.args.iArgs, nI * sizeof(LongType));
+  const size_t nT = slot.args.numTArgs > 0 ? static_cast<size_t>(slot.args.numTArgs) : 0;
+  appendPod(nT);
+  for (size_t i = 0; i < nT; ++i) appendDouble(slot.args.tArgs[i]);
+  const size_t nB = slot.args.numBArgs > 0 ? static_cast<size_t>(slot.args.numBArgs) : 0;
+  appendPod(nB);
+  for (size_t i = 0; i < nB; ++i) {
+    const uint8_t b = slot.args.bArgs[i] ? 1 : 0;
+    appendPod(b);
+  }
+  const size_t nD = slot.args.numDArgs > 0 ? static_cast<size_t>(slot.args.numDArgs) : 0;
+  appendPod(nD);
+  if (nD > 0) appendBytes(slot.args.dArgs, nD * sizeof(DataType));
+  const size_t nS = slot.args.numSArgs > 0 ? static_cast<size_t>(slot.args.numSArgs) : 0;
+  appendPod(nS);
+  for (size_t i = 0; i < nS; ++i) appendStr(slot.args.sArgs[i]);
+  const size_t nInSize = static_cast<size_t>(numIn);
+  appendPod(nInSize);
+  for (int i = 0; i < numIn; ++i) {
+    if (!appendOperand(static_cast<LongType>(inSrc[i]), inRole[i], inInfo[i],
+                       i == 1 ? input1QuantFormat : QuantFormat::NONE)) {
+      return false;
+    }
+  }
+  const size_t nOutSize = static_cast<size_t>(numOut);
+  appendPod(nOutSize);
+  for (int k = 0; k < numOut; ++k) {
+    if (!appendOperand(static_cast<LongType>(outFlat[k]), sd::ops::InputRole::DATA, outInfo[k],
+                       QuantFormat::NONE)) {
+      return false;
+    }
+  }
+  appendPod(runtimeCompilationAllowed);
+  appendStr(runtimeArtifactDirectory);
+  appendStr(artifactOutputDirectory);
+  return true;
+}
+
 void beginBuildSegmentsShapeMemo(const graph::NativeSlot* slots) {
   if (gBuildSegmentsShapeMemo.depth == 0 || gBuildSegmentsShapeMemo.slots != slots) {
     gBuildSegmentsShapeMemo.clearAll();
