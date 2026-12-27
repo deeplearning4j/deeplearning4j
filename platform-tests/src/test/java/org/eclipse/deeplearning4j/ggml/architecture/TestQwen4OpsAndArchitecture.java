@@ -1228,6 +1228,149 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 127+127b: Multi-block fusedRoPE + simpleReduceSmallTad Mean + topKSharedBitonicRowsCuda (sorted/unsorted + ties) + dense-view wide_stream parity")
+    void testRound127FusedRoPEMultiBlockSmallTadMeanBitonicTopKAndDenseViewWideStream() {
+        java.util.Random rng = new java.util.Random(127L);
+
+        // 1. Multi-block fused_rope ([1, 128, 4, 64], rotaryDim=32, posOffset=7 -> exercises multi-block launchFusedRoPE!)
+        int B = 1, S = 128, H = 4, D = 64, rotDim = 32;
+        long posOff = 7L;
+        float[] xRopeArr = new float[B * S * H * D];
+        for (int i = 0; i < xRopeArr.length; i++) xRopeArr[i] = (float) ((rng.nextDouble() - 0.5) * 2.0);
+        int halfRot = rotDim / 2;
+        INDArray xRope = Nd4j.createFromArray(xRopeArr).reshape('c', B, S, H, D);
+        INDArray posScalar = Nd4j.scalar(DataType.INT64, posOff);
+        INDArray ropeOut = Nd4j.createUninitialized(DataType.FLOAT, new long[]{B, S, H, D}, 'c');
+        Nd4j.exec(DynamicCustomOp.builder("fused_rope")
+                .addInputs(xRope, posScalar)
+                .addOutputs(ropeOut)
+                .addIntegerArguments(0, 0, rotDim) // ropeType=0 (split-half), posOffset=0 (device scalar used), rotaryDims=32
+                .addFloatingPointArguments(10000.0, 1.0)
+                .build());
+        float[] ropeGot = ropeOut.data().asFloat();
+        float maxRopeErr = 0.0f;
+        for (int s = 0; s < S; s++) {
+            for (int h = 0; h < H; h++) {
+                int base = (s * H + h) * D;
+                for (int r = 0; r < halfRot; r++) {
+                    double theta = (s + posOff) * Math.pow(10000.0, -2.0 * r / rotDim);
+                    float c = (float) Math.cos(theta);
+                    float sn = (float) Math.sin(theta);
+                    float x0 = xRopeArr[base + r];
+                    float x1 = xRopeArr[base + r + halfRot];
+                    float e0 = x0 * c - x1 * sn;
+                    float e1 = x0 * sn + x1 * c;
+                    maxRopeErr = Math.max(maxRopeErr, Math.abs(ropeGot[base + r] - e0));
+                    maxRopeErr = Math.max(maxRopeErr, Math.abs(ropeGot[base + r + halfRot] - e1));
+                }
+                for (int r = rotDim; r < D; r++) {
+                    maxRopeErr = Math.max(maxRopeErr, Math.abs(ropeGot[base + r] - xRopeArr[base + r]));
+                }
+            }
+        }
+        assertTrue(maxRopeErr < 1e-5f, "Multi-block fused_rope maxErr=" + maxRopeErr);
+
+        // 2. simpleReduceSmallTad: Mean along axis 2 of [1, 64, 16, 128] (8192 TADs of len 16, inner stride 128)
+        int rS = 64, rG = 16, rD = 128;
+        float[] mData = new float[rS * rG * rD];
+        for (int i = 0; i < mData.length; i++) mData[i] = (float) ((rng.nextDouble() - 0.5) * 4.0);
+        INDArray mIn = Nd4j.createFromArray(mData).reshape('c', 1, rS, rG, rD);
+        INDArray mOut = mIn.mean(2);
+        assertArrayEquals(new long[]{1, rS, rD}, mOut.shape());
+        float[] mGot = mOut.data().asFloat();
+        float maxMeanErr = 0.0f;
+        for (int s = 0; s < rS; s++) {
+            for (int d = 0; d < rD; d++) {
+                double acc = 0.0;
+                for (int g = 0; g < rG; g++) acc += mData[(s * rG + g) * rD + d];
+                float exp = (float) (acc / rG);
+                maxMeanErr = Math.max(maxMeanErr, Math.abs(mGot[s * rD + d] - exp));
+            }
+        }
+        assertTrue(maxMeanErr < 1e-5f, "simpleReduceSmallTad Mean axis-2 maxErr=" + maxMeanErr);
+
+        // 3. topKSharedBitonicRowsCuda: N=512 k=128 (exact Qwen4 QSA geometry) & N=300 k=64, BOTH sorted=false & sorted=true
+        for (int[] cfg : new int[][]{{512, 128}, {300, 64}}) {
+            int width = cfg[0], kTop = cfg[1], rows = 4;
+            float[] tkData = new float[rows * width];
+            for (int i = 0; i < width; i++) {
+                tkData[i] = (float) ((rng.nextDouble() - 0.5) * 20.0);
+                tkData[width + i] = (float) (i % 9); // heavy ties across threshold!
+                tkData[2 * width + i] = (i == 17) ? -0.0f : 0.0f; // all-zero ties + -0.0f
+                tkData[3 * width + i] = (float) (width - i) * 0.01f;
+            }
+            tkData[2 * width + 5] = Float.NaN;
+            tkData[2 * width + 201] = Float.NaN;
+            tkData[2 * width + 42] = Float.POSITIVE_INFINITY;
+            INDArray tkIn = Nd4j.createFromArray(tkData).reshape('c', rows, width);
+
+            for (boolean sorted : new boolean[]{true, false}) {
+                INDArray[] out = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.TopK(tkIn, kTop, sorted));
+                float[] gotV = out[0].data().asFloat();
+                int[] gotI = out[1].castTo(DataType.INT32).data().asInt();
+                for (int r = 0; r < rows; r++) {
+                    Integer[] ord = new Integer[width];
+                    for (int i = 0; i < width; i++) ord[i] = i;
+                    final int rr = r;
+                    java.util.Arrays.sort(ord, (a, b) -> {
+                        float va = tkData[rr * width + a], vb = tkData[rr * width + b];
+                        boolean na = Float.isNaN(va), nb = Float.isNaN(vb);
+                        if (na != nb) return na ? -1 : 1;
+                        if (na) return Integer.compare(a, b);
+                        if (va == 0.0f && vb == 0.0f) {
+                            return Integer.compare(a, b);
+                        }
+                        int c = Float.compare(vb, va);
+                        return c != 0 ? c : Integer.compare(a, b);
+                    });
+                    Integer[] expIdx = java.util.Arrays.copyOf(ord, kTop);
+                    if (!sorted) {
+                        java.util.Arrays.sort(expIdx); // unsorted TopK preserves ascending original-index order
+                    }
+                    for (int j = 0; j < kTop; j++) {
+                        int gi = gotI[r * kTop + j];
+                        int ei = expIdx[j];
+                        assertEquals(ei, gi, "topKSharedBitonic idx N=" + width + " k=" + kTop + " sorted=" + sorted + " row=" + r + " j=" + j);
+                        float ev = tkData[r * width + ei];
+                        float gv = gotV[r * kTop + j];
+                        if (Float.isNaN(ev)) {
+                            assertTrue(Float.isNaN(gv), "Expected NaN at row=" + r + " j=" + j);
+                        } else {
+                            assertEquals(ev, gv, 0.0f, "topKSharedBitonic val N=" + width + " k=" + kTop + " sorted=" + sorted + " row=" + r + " j=" + j);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Round 127b: wide_stream_read_rms_norm & wide_stream_mix_write on an offset dense C-contiguous view (isView()==true, offset>0)
+        int wsT = 4, wsS = 3, wsH = 64;
+        INDArray backing = Nd4j.randn(DataType.FLOAT, 2, wsT, wsS, wsH);
+        INDArray viewSlice = backing.get(NDArrayIndex.interval(1, 2), NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.all());
+        assertTrue(viewSlice.isView(), "slice must be a view with non-zero offset");
+        INDArray contigCopy = viewSlice.dup('c');
+        INDArray rw = Nd4j.randn(DataType.FLOAT, wsS);
+        INDArray nw = Nd4j.ones(DataType.FLOAT, wsH);
+        INDArray mw = Nd4j.randn(DataType.FLOAT, wsS, wsS);
+        INDArray ww = Nd4j.randn(DataType.FLOAT, wsS);
+        INDArray upd = Nd4j.randn(DataType.FLOAT, 1, wsT, wsH);
+
+        INDArray outView = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, wsT, wsH}, 'c');
+        INDArray outCopy = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, wsT, wsH}, 'c');
+        Nd4j.exec(DynamicCustomOp.builder("wide_stream_read_rms_norm").addInputs(viewSlice, rw, nw).addOutputs(outView).addFloatingPointArguments(1e-5).build());
+        Nd4j.exec(DynamicCustomOp.builder("wide_stream_read_rms_norm").addInputs(contigCopy, rw, nw).addOutputs(outCopy).addFloatingPointArguments(1e-5).build());
+        double wsReadDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(outView.sub(outCopy)).maxNumber().doubleValue();
+        assertEquals(0.0, wsReadDiff, 1e-6, "wide_stream_read_rms_norm offset dense-view parity");
+
+        INDArray mixView = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, wsT, wsS, wsH}, 'c');
+        INDArray mixCopy = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, wsT, wsS, wsH}, 'c');
+        Nd4j.exec(DynamicCustomOp.builder("wide_stream_mix_write").addInputs(viewSlice, mw, ww, upd).addOutputs(mixView).build());
+        Nd4j.exec(DynamicCustomOp.builder("wide_stream_mix_write").addInputs(contigCopy, mw, ww, upd).addOutputs(mixCopy).build());
+        double wsMixDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(mixView.sub(mixCopy)).maxNumber().doubleValue();
+        assertEquals(0.0, wsMixDiff, 1e-6, "wide_stream_mix_write offset dense-view parity");
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);

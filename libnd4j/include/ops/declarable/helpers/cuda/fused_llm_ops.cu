@@ -798,8 +798,9 @@ void launchFusedRoPE(
 
   const dim3 ropeDims = fusedMapDims("fused_rope", totalWork);
   const int threadsPerBlock = static_cast<int>(ropeDims.y);
-  const int numBlocks = static_cast<int>(
-      std::min<LongType>(static_cast<LongType>(ropeDims.x), (totalWork + threadsPerBlock - 1) / threadsPerBlock));
+  // GRID_SIZE_FUSED_ROPE defaults to 1 ("GRID unused", matching biasAdd_ below);
+  // capping to ropeDims.x starved fusedRoPEKernel to 1 CUDA block (60-80x slowdown).
+  const int numBlocks = static_cast<int>(blocksFor(totalWork, threadsPerBlock));
 
   fusedRoPEKernel<T, P><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       input, output, batch, seqLen, numHeads, headDim,
@@ -843,8 +844,9 @@ void launchFusedRoPEBackward(
 
   const dim3 ropeDims = fusedMapDims("fused_rope", totalWork);
   const int threadsPerBlock = static_cast<int>(ropeDims.y);
-  const int numBlocks = static_cast<int>(
-      std::min<LongType>(static_cast<LongType>(ropeDims.x), (totalWork + threadsPerBlock - 1) / threadsPerBlock));
+  // GRID_SIZE_FUSED_ROPE defaults to 1 ("GRID unused", matching biasAdd_ below);
+  // capping to ropeDims.x starved fusedRoPEKernel to 1 CUDA block (60-80x slowdown).
+  const int numBlocks = static_cast<int>(blocksFor(totalWork, threadsPerBlock));
 
   fusedRoPEBackwardKernel<T><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       gradOut, gradIn, batch, seqLen, numHeads, headDim,

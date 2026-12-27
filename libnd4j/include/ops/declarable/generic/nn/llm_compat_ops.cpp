@@ -40,6 +40,43 @@
 namespace sd {
 namespace ops {
 
+namespace {
+// Check whether `arr` is densely packed in C (row-major) order starting at
+// arr->buffer() / arr->specialBuffer() (both of which already add offset()).
+// Accepts arena-backed/sub-sliced views whose non-unit strides match packed
+// C-order, avoiding multi-megabyte dup('c') allocations during CUDA graph capture.
+static inline bool llmCompatIsDenseC(const NDArray* arr) {
+    if (arr == nullptr) return false;
+    const LongType* si = arr->shapeInfo();
+    const int rank = shape::rank(si);
+    if (rank == 0) return true;
+    const LongType* dims = shape::shapeOf(si);
+    const LongType* strides = shape::stride(si);
+    LongType expected = 1;
+    for (int d = rank - 1; d >= 0; --d) {
+        if (dims[d] == 0) return true;
+        if (dims[d] > 1) {
+            if (strides[d] != expected) return false;
+            expected *= dims[d];
+        }
+    }
+    return true;
+}
+
+static inline NDArray* llmCompatMakeContig(NDArray* arr, bool& owned) {
+    if (arr == nullptr) {
+        owned = false;
+        return nullptr;
+    }
+    if (llmCompatIsDenseC(arr)) {
+        owned = false;
+        return arr;
+    }
+    owned = true;
+    return arr->dup('c');
+}
+}  // namespace
+
 //////////////////////////////////////////////////////////////////////////
 #if NOT_EXCLUDED(OP_scale)
 CUSTOM_OP_IMPL(scale, 1, 1, false, -2, 0) {
@@ -310,22 +347,9 @@ CUSTOM_OP_IMPL(moe_topk_sigmoid, 1, 2, false, -2, -2) {
                      "moe_topk_sigmoid: expertBias must be floating [numExperts=%lld]", (long long)numExperts);
     }
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        if (arr == nullptr) {
-            owned = false;
-            return nullptr;
-        }
-        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) {
-            owned = false;
-            return arr;
-        }
-        owned = true;
-        return arr->dup('c');
-    };
-
     bool ownLogits = false, ownBias = false;
-    NDArray* logits = makeContig(logitsIn, ownLogits);
-    NDArray* bias = makeContig(biasIn, ownBias);
+    NDArray* logits = llmCompatMakeContig(logitsIn, ownLogits);
+    NDArray* bias = llmCompatMakeContig(biasIn, ownBias);
     if (bias != nullptr && bias->dataType() != logits->dataType()) {
         NDArray* castBias = bias->cast(logits->dataType());
         if (ownBias) MmulHelper::deleteTemporary(bias);
@@ -523,29 +547,16 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
                      0, "moe_indexed_ffn: dense wGate/wUp/wDown inner dim mismatch");
     }
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        if (arr == nullptr) {
-            owned = false;
-            return nullptr;
-        }
-        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) {
-            owned = false;
-            return arr;
-        }
-        owned = true;
-        return arr->dup('c');
-    };
-
     bool ownX = false, ownWGate = false, ownWUp = false, ownWDown = false, ownIdx = false, ownWgt = false;
     bool ownWUpS = false, ownWDownS = false;
-    NDArray* x = makeContig(xIn, ownX);
-    NDArray* wGate = makeContig(wGateIn, ownWGate);
-    NDArray* wUp = makeContig(wUpIn, ownWUp);
-    NDArray* wDown = makeContig(wDownIn, ownWDown);
-    NDArray* idx = makeContig(idxIn, ownIdx);
-    NDArray* wgt = makeContig(wgtIn, ownWgt);
-    NDArray* wUpScale = makeContig(wUpScaleIn, ownWUpS);
-    NDArray* wDownScale = makeContig(wDownScaleIn, ownWDownS);
+    NDArray* x = llmCompatMakeContig(xIn, ownX);
+    NDArray* wGate = llmCompatMakeContig(wGateIn, ownWGate);
+    NDArray* wUp = llmCompatMakeContig(wUpIn, ownWUp);
+    NDArray* wDown = llmCompatMakeContig(wDownIn, ownWDown);
+    NDArray* idx = llmCompatMakeContig(idxIn, ownIdx);
+    NDArray* wgt = llmCompatMakeContig(wgtIn, ownWgt);
+    NDArray* wUpScale = llmCompatMakeContig(wUpScaleIn, ownWUpS);
+    NDArray* wDownScale = llmCompatMakeContig(wDownScaleIn, ownWDownS);
 
     if (isSplitMxfp4 || (!isGgmlPacked && actKind <= 2 && !isSeparateSwiGlu && wUp->dataType() == wDown->dataType())) {
         helpers::moeIndexedFfn(block.launchContext(), x, wUp, wDown, idx, wgt,
@@ -599,7 +610,7 @@ CUSTOM_OP_IMPL(clamped_squared_relu, 1, 1, true, -2, 0) {
     const float clampScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 16.0f;
     REQUIRE_TRUE(xIn->isR() && out->isR(), 0, "clamped_squared_relu: input and output must be floating");
     bool ownX = false;
-    NDArray* x = (xIn->ordering() == 'c' && !xIn->isView() && xIn->ews() == 1) ? xIn : (ownX = true, xIn->dup('c'));
+    NDArray* x = llmCompatMakeContig(xIn, ownX);
     helpers::clampedSquaredRelu(block.launchContext(), x, out, clampScale);
     if (ownX) MmulHelper::deleteTemporary(x);
     return Status::OK;
@@ -640,15 +651,10 @@ CUSTOM_OP_IMPL(wide_stream_read_rms_norm, 3, 1, false, -2, -2) {
     REQUIRE_TRUE(rwIn->lengthOf() == sIn->sizeAt(-2) && nwIn->lengthOf() == sIn->sizeAt(-1), 0,
                  "wide_stream_read_rms_norm: readW/normW length mismatch");
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) { owned = false; return arr; }
-        owned = true;
-        return arr->dup('c');
-    };
     bool ownS = false, ownRw = false, ownNw = false;
-    NDArray* s = makeContig(sIn, ownS);
-    NDArray* rw = makeContig(rwIn, ownRw);
-    NDArray* nw = makeContig(nwIn, ownNw);
+    NDArray* s = llmCompatMakeContig(sIn, ownS);
+    NDArray* rw = llmCompatMakeContig(rwIn, ownRw);
+    NDArray* nw = llmCompatMakeContig(nwIn, ownNw);
 
     helpers::wideStreamReadRmsNorm(block.launchContext(), s, rw, nw, out, eps);
 
@@ -698,16 +704,11 @@ CUSTOM_OP_IMPL(wide_stream_mix_write, 4, 1, false, 0, 0) {
                      wIn->lengthOf() == S && uIn->sizeAt(-1) == H,
                  0, "wide_stream_mix_write: shape mismatch");
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) { owned = false; return arr; }
-        owned = true;
-        return arr->dup('c');
-    };
     bool ownS = false, ownM = false, ownW = false, ownU = false;
-    NDArray* s = makeContig(sIn, ownS);
-    NDArray* m = makeContig(mIn, ownM);
-    NDArray* w = makeContig(wIn, ownW);
-    NDArray* u = makeContig(uIn, ownU);
+    NDArray* s = llmCompatMakeContig(sIn, ownS);
+    NDArray* m = llmCompatMakeContig(mIn, ownM);
+    NDArray* w = llmCompatMakeContig(wIn, ownW);
+    NDArray* u = llmCompatMakeContig(uIn, ownU);
 
     helpers::wideStreamMixWrite(block.launchContext(), s, m, w, u, out);
 
@@ -757,24 +758,19 @@ CUSTOM_OP_IMPL(dsa_lightning_indexer, 6, 2, false, -2, -2) {
     REQUIRE_TRUE(posIn->dataType() == DataType::INT32 || posIn->dataType() == DataType::INT64, 0,
                  "dsa_lightning_indexer: cachePosition must be INT32 or INT64");
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        if (arr->ordering() == 'c' && !arr->isView() && arr->ews() == 1) { owned = false; return arr; }
-        owned = true;
-        return arr->dup('c');
-    };
     bool ownQ = false, ownK = false, ownW = false, ownPast = false, ownMask = false, ownPos = false;
-    NDArray* q = makeContig(qIn, ownQ);
-    NDArray* k = makeContig(kIn, ownK);
-    NDArray* w = makeContig(wIn, ownW);
-    NDArray* past = makeContig(pastIn, ownPast);
-    NDArray* mask = makeContig(maskIn, ownMask);
+    NDArray* q = llmCompatMakeContig(qIn, ownQ);
+    NDArray* k = llmCompatMakeContig(kIn, ownK);
+    NDArray* w = llmCompatMakeContig(wIn, ownW);
+    NDArray* past = llmCompatMakeContig(pastIn, ownPast);
+    NDArray* mask = llmCompatMakeContig(maskIn, ownMask);
     if (mask->dataType() != DataType::FLOAT32) {
         NDArray* castMask = mask->cast(DataType::FLOAT32);
         if (ownMask) MmulHelper::deleteTemporary(mask);
         mask = castMask;
         ownMask = true;
     }
-    NDArray* pos = makeContig(posIn, ownPos);
+    NDArray* pos = llmCompatMakeContig(posIn, ownPos);
 
     helpers::dsaLightningIndexer(block.launchContext(), q, k, w, past, mask, pos,
                                  kOut, effOut, topK, wScale, maskFill);
@@ -843,18 +839,12 @@ CUSTOM_OP_IMPL(gdp_prepare_inputs, 5, 5, false, -2, -2) {
                  "gdp_prepare_inputs: convOut last dim %lld != expected %lld",
                  static_cast<long long>(convIn->sizeAt(2)), static_cast<long long>(expectedC));
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        owned = false;
-        if (arr->ordering() == 'c' && arr->ews() == 1 && !arr->isView()) return arr;
-        owned = true;
-        return arr->dup('c');
-    };
     bool ownConv = false, ownBeta = false, ownAlpha = false, ownDt = false, ownA = false;
-    NDArray* conv = makeContig(convIn, ownConv);
-    NDArray* beta = makeContig(betaIn, ownBeta);
-    NDArray* alpha = makeContig(alphaIn, ownAlpha);
-    NDArray* dtBias = makeContig(dtBiasIn, ownDt);
-    NDArray* ssmA = makeContig(ssmAIn, ownA);
+    NDArray* conv = llmCompatMakeContig(convIn, ownConv);
+    NDArray* beta = llmCompatMakeContig(betaIn, ownBeta);
+    NDArray* alpha = llmCompatMakeContig(alphaIn, ownAlpha);
+    NDArray* dtBias = llmCompatMakeContig(dtBiasIn, ownDt);
+    NDArray* ssmA = llmCompatMakeContig(ssmAIn, ownA);
 
     helpers::gdpPrepareInputs(block.launchContext(), conv, beta, alpha, dtBias, ssmA,
                               qOut, kOut, vOut, betaOut, gOut, H, Dk, Dv, r, l2Eps, ssmDecayMin);
@@ -912,16 +902,10 @@ CUSTOM_OP_IMPL(gdp_gated_rms_norm, 3, 1, false, -2, -2) {
     REQUIRE_TRUE(gdrIn->sizeAt(2) * gdrIn->sizeAt(3) == gateIn->sizeAt(2), 0,
                  "gdp_gated_rms_norm: H*Dv mismatch");
 
-    auto makeContig = [](NDArray* arr, bool& owned) -> NDArray* {
-        owned = false;
-        if (arr->ordering() == 'c' && arr->ews() == 1 && !arr->isView()) return arr;
-        owned = true;
-        return arr->dup('c');
-    };
     bool ownGdr = false, ownGate = false, ownNorm = false;
-    NDArray* gdr = makeContig(gdrIn, ownGdr);
-    NDArray* gate = makeContig(gateIn, ownGate);
-    NDArray* norm = makeContig(normIn, ownNorm);
+    NDArray* gdr = llmCompatMakeContig(gdrIn, ownGdr);
+    NDArray* gate = llmCompatMakeContig(gateIn, ownGate);
+    NDArray* norm = llmCompatMakeContig(normIn, ownNorm);
 
     helpers::gdpGatedRmsNorm(block.launchContext(), gdr, gate, norm, out, r, eps);
 
