@@ -124,4 +124,12 @@ class DecodePolicyResolutionTest {
         assertTrue(DraftModelState.canUseChunkedPrefill(sd, kvNames, "cache_position"));
         assertFalse(DraftModelState.canUseChunkedPrefill(sd, kvNames, null));
     }
+
+    @Test
+    void nonPleQsaModelsUseNativeDecodeLoopWhilePleAndConstrainedStayInJavaLoop() {
+        assertFalse(GenerationPipeline.requiresJavaConstrainedDecode(false, false));
+        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(true, false));
+        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(false, true));
+        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(true, true));
+    }
 }

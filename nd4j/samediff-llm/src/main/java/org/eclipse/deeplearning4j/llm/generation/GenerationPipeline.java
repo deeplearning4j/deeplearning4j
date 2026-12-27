@@ -7087,7 +7087,7 @@ public class GenerationPipeline implements AutoCloseable {
         }
         for (INDArray rsBuf : state.recurrentStateBuffers.values()) rsBuf.syncToDevice();
 
-        if (state.constraintMasker != null || state.pleHasher != null || state.hasQsaKeyCache) {
+        if (requiresJavaConstrainedDecode(state.constraintMasker != null, state.pleHasher != null)) {
             return runInGraphConstrainedDecode(
                     state, remainingTokens, isContinuation, startTime);
         }
@@ -7561,6 +7561,16 @@ public class GenerationPipeline implements AutoCloseable {
      * DSP plan and the same retained KV/recurrent buffers; only token selection stays in Java
      * so invalid tool names or envelopes are never sampled.</p>
      */
+    /**
+     * Whether a decode state must stay in the Java per-token loop rather than the native
+     * {@code autoregressive_decode} loop. Non-PLE QSA models (e.g. NemoChonk-Nano-95B) route their
+     * {@code past_qsa_k_cache.* -> qsa_k_cache_out_*} pairs through the native loop's batched
+     * state-commit path and no longer require the Java per-token fallback.
+     */
+    static boolean requiresJavaConstrainedDecode(boolean hasConstraintMasker, boolean hasPleHasher) {
+        return hasConstraintMasker || hasPleHasher;
+    }
+
     private GenerationResult runInGraphConstrainedDecode(
             InGraphKvState state,
             int remainingTokens,
@@ -7576,6 +7586,44 @@ public class GenerationPipeline implements AutoCloseable {
         Map<String, INDArray> liveKv =
                 state.isQuantizedV2 ? state.quantizedKvBuffers : state.staticKvBuffers;
         int steps = Math.max(0, remainingTokens);
+
+        // Build the address-stable decode input map and output array once for the whole call.
+        Map<String, INDArray> decodeInputs = new HashMap<>();
+        decodeInputs.put(state.inputIdsName, state.decodeInputIds);
+        if (state.decodePleNgramIds != null) {
+            decodeInputs.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, state.decodePleNgramIds);
+        }
+        if (state.causalMaskName != null && state.decodeCausalMask != null) {
+            decodeInputs.put(state.causalMaskName, state.decodeCausalMask);
+        }
+        if (state.posOffsetName != null && state.decodePositionOffset != null) {
+            decodeInputs.put(state.posOffsetName, state.decodePositionOffset);
+        }
+        if (state.cachePosName != null && state.decodeCachePosition != null) {
+            decodeInputs.put(state.cachePosName, state.decodeCachePosition);
+        }
+        if (state.actualSeqLenName != null
+                && state.decodeActualSequenceLength != null) {
+            state.decodeActualSequenceLength.putScalar(new long[]{}, 1L);
+            state.decodeActualSequenceLength.syncToDevice();
+            decodeInputs.put(
+                    state.actualSeqLenName, state.decodeActualSequenceLength);
+        }
+        if (liveKv != null) {
+            for (Map.Entry<String, INDArray> entry : liveKv.entrySet()) {
+                if (decoder.hasVariable(entry.getKey())) {
+                    decodeInputs.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        for (Map.Entry<String, INDArray> entry
+                : state.recurrentStateBuffers.entrySet()) {
+            if (decoder.hasVariable(entry.getKey())) {
+                decodeInputs.put(entry.getKey(), entry.getValue());
+            }
+        }
+        putRecurrentCommitFlag(decodeInputs);
+        String[] decodeOutputsArr = state.decodeOutputNames.toArray(new String[0]);
 
         log.info("[Constraint] Entering constrained in-graph KV decode loop: remainingTokens={}",
                 steps);
@@ -7600,7 +7648,6 @@ public class GenerationPipeline implements AutoCloseable {
                 break;
             }
 
-            state.decodeInputIds.assign(0);
             state.decodeInputIds.putScalar(
                     new long[]{0, 0}, state.lastGeneratedToken);
             if (state.pleHasher != null && state.decodePleNgramIds != null) {
@@ -7608,8 +7655,9 @@ public class GenerationPipeline implements AutoCloseable {
                         state.decodePleNgramIds, state.lastGeneratedToken, state.plePrevTokens, true);
             }
 
+            INDArray freshMask = null;
+            boolean maskUpdatedOnDevice = false;
             if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
-                INDArray freshMask;
                 if (state.rotatingSlotMap != null) {
                     float maskValue =
                             state.maskDtype == DataType.HALF
@@ -7624,14 +7672,22 @@ public class GenerationPipeline implements AutoCloseable {
                         freshMask.close();
                         freshMask = cast;
                     }
+                    state.decodeCausalMask.assign(freshMask);
+                } else if (step > 0 && state.decodeCausalMask.rank() == 4
+                        && state.cachePosition >= 0 && state.cachePosition < state.decodeCausalMask.size(3)) {
+                    // Monotonic KV: unmask only the newly written column in-place on device,
+                    // avoiding a 48KB CPU allocation + H2D upload on every decode token.
+                    state.decodeCausalMask.get(
+                            NDArrayIndex.point(0), NDArrayIndex.point(0),
+                            NDArrayIndex.point(0), NDArrayIndex.point(state.cachePosition)).assign(0.0f);
+                    maskUpdatedOnDevice = true;
                 } else {
                     // In-graph attention writes this token's KV before attending.
                     // Unlike external-scatter decode, self must already be visible.
                     freshMask = DecoderInputBuilder.buildInGraphDecodeMask(
                             state.cachePosition, state.maxKvLen, state.maskDtype);
+                    state.decodeCausalMask.assign(freshMask);
                 }
-                state.decodeCausalMask.assign(freshMask);
-                freshMask.close();
             }
             if (state.decodePositionOffset != null) {
                 state.decodePositionOffset.putScalar(
@@ -7643,16 +7699,16 @@ public class GenerationPipeline implements AutoCloseable {
                         : state.cachePosition;
                 state.decodeCachePosition.putScalar(new long[]{}, physicalSlot);
             }
-            if (state.decodeActualSequenceLength != null) {
-                state.decodeActualSequenceLength.putScalar(new long[]{}, 1L);
-            }
 
-            Nd4j.getExecutioner().commit();
+            if (freshMask != null) {
+                Nd4j.getExecutioner().commit();
+                freshMask.close();
+            }
             state.decodeInputIds.syncToDevice();
             if (state.decodePleNgramIds != null) {
                 state.decodePleNgramIds.syncToDevice();
             }
-            if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
+            if (!maskUpdatedOnDevice && state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
                 state.decodeCausalMask.syncToDevice();
             }
             if (state.decodePositionOffset != null) {
@@ -7661,56 +7717,9 @@ public class GenerationPipeline implements AutoCloseable {
             if (state.decodeCachePosition != null) {
                 state.decodeCachePosition.syncToDevice();
             }
-            if (state.decodeActualSequenceLength != null) {
-                state.decodeActualSequenceLength.syncToDevice();
-            }
-            if (liveKv != null) {
-                for (INDArray kvBuffer : liveKv.values()) {
-                    if (kvBuffer != null && !kvBuffer.wasClosed()) {
-                        kvBuffer.syncToDevice();
-                    }
-                }
-            }
-            for (INDArray recurrentBuffer : state.recurrentStateBuffers.values()) {
-                recurrentBuffer.syncToDevice();
-            }
 
-            Map<String, INDArray> decodeInputs = new HashMap<>();
-            decodeInputs.put(state.inputIdsName, state.decodeInputIds);
-            if (state.decodePleNgramIds != null) {
-                decodeInputs.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, state.decodePleNgramIds);
-            }
-            if (state.causalMaskName != null && state.decodeCausalMask != null) {
-                decodeInputs.put(state.causalMaskName, state.decodeCausalMask);
-            }
-            if (state.posOffsetName != null && state.decodePositionOffset != null) {
-                decodeInputs.put(state.posOffsetName, state.decodePositionOffset);
-            }
-            if (state.cachePosName != null && state.decodeCachePosition != null) {
-                decodeInputs.put(state.cachePosName, state.decodeCachePosition);
-            }
-            if (state.actualSeqLenName != null
-                    && state.decodeActualSequenceLength != null) {
-                decodeInputs.put(
-                        state.actualSeqLenName, state.decodeActualSequenceLength);
-            }
-            if (liveKv != null) {
-                for (Map.Entry<String, INDArray> entry : liveKv.entrySet()) {
-                    if (decoder.hasVariable(entry.getKey())) {
-                        decodeInputs.put(entry.getKey(), entry.getValue());
-                    }
-                }
-            }
-            for (Map.Entry<String, INDArray> entry
-                    : state.recurrentStateBuffers.entrySet()) {
-                if (decoder.hasVariable(entry.getKey())) {
-                    decodeInputs.put(entry.getKey(), entry.getValue());
-                }
-            }
-
-            putRecurrentCommitFlag(decodeInputs);
             Map<String, INDArray> outputs = decoder.outputDirect(
-                    decodeInputs, state.decodeOutputNames.toArray(new String[0]));
+                    decodeInputs, decodeOutputsArr);
             INDArray logits = outputs.get(state.logitsName);
             if (logits == null) {
                 throw new IllegalStateException(
