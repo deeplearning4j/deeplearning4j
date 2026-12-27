@@ -12168,12 +12168,12 @@ static void fusedGQADecodeQuantisedLauncher(
       if (cudaGetDevice(&dev) == cudaSuccess &&
           cudaDeviceGetAttribute(&smMajor, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
           smMajor >= 8) {
-        constexpr bool kUseBf16 = !std::is_same<T, float16>::value;
         const T* typedBias = nullptr;
         if constexpr (std::is_same<B, T>::value) {
           typedBias = reinterpret_cast<const T*>(vAttnBias);
         }
         auto launchMma = [&](auto tagD, auto tagBkv, auto tagMinBlk, auto tagWarps) {
+          constexpr bool kUseBf16 = !std::is_same<T, float16>::value;
           constexpr int D_TILES = decltype(tagD)::value;
           constexpr int BKV = decltype(tagBkv)::value;
           constexpr int MIN_BLK = decltype(tagMinBlk)::value;
