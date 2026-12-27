@@ -87,7 +87,7 @@ final class DraftModelState implements AutoCloseable {
     private static final String ACTUAL_SEQUENCE_LENGTH_NAME = "actual_sequence_length";
 
     private final SameDiff decoder;
-    private final InferenceSession session;
+    private InferenceSession session;
     private final String inputIdsName;
     private final String logitsName;
     private final String positionOffsetName;
@@ -687,7 +687,10 @@ final class DraftModelState implements AutoCloseable {
         log.info("[Draft] decode plan built: promptLen={} prefillSeqLen={} maxKvLen={} vocab={} layers={} probe={}",
                 actualLen, prefillSeqLen, maxKvLen, vocabSize, kvNames.keyNames.size(), completionProbe);
 
-        executor = session.getDynamicShapePlanExecutor();
+        // Re-fetch the decoder's live session: prefillChunked() may have enabled native causal
+        // masking on DotProductAttentionV2 and invalidated/replaced the pre-existing session.
+        session = decoder.getOrCreateSession();
+        executor = session != null ? session.getDynamicShapePlanExecutor() : null;
         planHandle = executor != null ? executor.getNativePlanHandle() : null;
         if (executor == null || planHandle == null || planHandle.isNull()) {
             throw new IllegalStateException("The native draft DSP plan handle is unavailable after the draft "
