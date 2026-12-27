@@ -720,6 +720,93 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                         }
                     }
                 }
+            } else if constexpr (std::is_same<T, float>::value && std::is_same<AccT, float>::value) {
+                const bool f4Ok = ((cols & 3) == 0) &&
+                    ((reinterpret_cast<uintptr_t>(x + xo) & 15u) == 0u) &&
+                    (skip == nullptr || ((reinterpret_cast<uintptr_t>(skip + so) & 15u) == 0u)) &&
+                    (hidden == nullptr || ((reinterpret_cast<uintptr_t>(hidden + ho) & 15u) == 0u));
+                if (f4Ok) {
+                    const float4* xVec4 = reinterpret_cast<const float4*>(x + xo);
+                    const float4* sVec4 = skip != nullptr ? reinterpret_cast<const float4*>(skip + so) : nullptr;
+                    float4* hVec4 = hidden != nullptr ? reinterpret_cast<float4*>(hidden + ho) : nullptr;
+                    float4* sAccVec = reinterpret_cast<float4*>(sRowAcc);
+                    const LongType vec4Cols = cols >> 2;
+                    const bool noAliasOut = xNoAliasZ &&
+                        (skip == nullptr || reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(z)) &&
+                        (hidden == nullptr ||
+                         (reinterpret_cast<const void*>(x) != reinterpret_cast<const void*>(hidden) &&
+                          (skip == nullptr || reinterpret_cast<const void*>(skip) != reinterpret_cast<const void*>(hidden))));
+                    if (sVec4 != nullptr) {
+                        for (LongType v = tid; v < vec4Cols; v += bd) {
+                            const float4 rx = noAliasOut ? __ldcs(xVec4 + v) : xVec4[v];
+                            const float4 rs = noAliasOut ? __ldcs(sVec4 + v) : sVec4[v];
+                            const float4 sum = make_float4(rx.x + rs.x, rx.y + rs.y, rx.z + rs.z, rx.w + rs.w);
+                            sAccVec[v] = sum;
+                            if (hVec4 != nullptr) __stcs(hVec4 + v, sum);
+                        }
+                    } else {
+                        for (LongType v = tid; v < vec4Cols; v += bd) {
+                            const float4 rx = noAliasOut ? __ldcs(xVec4 + v) : xVec4[v];
+                            sAccVec[v] = rx;
+                            if (hVec4 != nullptr) __stcs(hVec4 + v, rx);
+                        }
+                    }
+                    __syncthreads();
+                    LongType i = tid;
+                    for (; i + bd * 3 < cols; i += step4) {
+                        const float a0 = sRowAcc[i];
+                        const float a1 = sRowAcc[i + bd];
+                        const float a2 = sRowAcc[i + bd * 2];
+                        const float a3 = sRowAcc[i + bd * 3];
+                        sumSq += a0 * a0;
+                        sumSq += a1 * a1;
+                        sumSq += a2 * a2;
+                        sumSq += a3 * a3;
+                    }
+                    for (; i < cols; i += bd) {
+                        const float v = sRowAcc[i];
+                        sumSq += v * v;
+                    }
+                } else {
+                    LongType i = tid;
+                    if (skip != nullptr) {
+                        for (; i + bd * 3 < cols; i += step4) {
+                            const float a0 = x[xo + i] + skip[so + i];
+                            const float a1 = x[xo + i + bd] + skip[so + i + bd];
+                            const float a2 = x[xo + i + bd * 2] + skip[so + i + bd * 2];
+                            const float a3 = x[xo + i + bd * 3] + skip[so + i + bd * 3];
+                            sRowAcc[i] = a0; sRowAcc[i + bd] = a1; sRowAcc[i + bd * 2] = a2; sRowAcc[i + bd * 3] = a3;
+                            if (hidden != nullptr) {
+                                hidden[ho + i] = a0; hidden[ho + i + bd] = a1; hidden[ho + i + bd * 2] = a2; hidden[ho + i + bd * 3] = a3;
+                            }
+                            sumSq += a0 * a0; sumSq += a1 * a1; sumSq += a2 * a2; sumSq += a3 * a3;
+                        }
+                        for (; i < cols; i += bd) {
+                            const float v = x[xo + i] + skip[so + i];
+                            sRowAcc[i] = v;
+                            if (hidden != nullptr) hidden[ho + i] = v;
+                            sumSq += v * v;
+                        }
+                    } else {
+                        for (; i + bd * 3 < cols; i += step4) {
+                            const float a0 = x[xo + i];
+                            const float a1 = x[xo + i + bd];
+                            const float a2 = x[xo + i + bd * 2];
+                            const float a3 = x[xo + i + bd * 3];
+                            sRowAcc[i] = a0; sRowAcc[i + bd] = a1; sRowAcc[i + bd * 2] = a2; sRowAcc[i + bd * 3] = a3;
+                            if (hidden != nullptr) {
+                                hidden[ho + i] = a0; hidden[ho + i + bd] = a1; hidden[ho + i + bd * 2] = a2; hidden[ho + i + bd * 3] = a3;
+                            }
+                            sumSq += a0 * a0; sumSq += a1 * a1; sumSq += a2 * a2; sumSq += a3 * a3;
+                        }
+                        for (; i < cols; i += bd) {
+                            const float v = x[xo + i];
+                            sRowAcc[i] = v;
+                            if (hidden != nullptr) hidden[ho + i] = v;
+                            sumSq += v * v;
+                        }
+                    }
+                }
             } else {
                 LongType i = tid;
                 if (skip != nullptr) {
@@ -975,6 +1062,80 @@ SD_KERNEL __launch_bounds__(256, 4) void rmsNormDenseBitExactKernel(
                             z[zo + i + bd]     = static_cast<Z>(a1 * invVal);
                             z[zo + i + bd * 2] = static_cast<Z>(a2 * invVal);
                             z[zo + i + bd * 3] = static_cast<Z>(a3 * invVal);
+                        }
+                        for (; i < cols; i += bd) {
+                            z[zo + i] = static_cast<Z>(sRowAcc[i] * invVal);
+                        }
+                    }
+                }
+            } else if constexpr (std::is_same<T, float>::value && std::is_same<AccT, float>::value &&
+                                 (std::is_same<Z, float>::value || sizeof(Z) == 2)) {
+                const bool zVecOk = ((cols & 3) == 0) && gVec4 &&
+                    (std::is_same<Z, float>::value
+                         ? ((reinterpret_cast<uintptr_t>(z + zo) & 15u) == 0u)
+                         : ((reinterpret_cast<uintptr_t>(z + zo) & 7u) == 0u));
+                if (zVecOk) {
+                    const float4* sAccVec = reinterpret_cast<const float4*>(sRowAcc);
+                    const LongType vec4Cols = cols >> 2;
+                    auto storeOut4 = [&](LongType v, float o0, float o1, float o2, float o3) {
+                        if constexpr (std::is_same<Z, float>::value) {
+                            __stcs(reinterpret_cast<float4*>(z + zo) + v, make_float4(o0, o1, o2, o3));
+                        } else if constexpr (std::is_same<Z, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                            const __nv_bfloat162 b01 = __floats2bfloat162_rn(o0, o1);
+                            const __nv_bfloat162 b23 = __floats2bfloat162_rn(o2, o3);
+                            __stcs(reinterpret_cast<uint2*>(z + zo) + v,
+                                   make_uint2(*reinterpret_cast<const uint32_t*>(&b01),
+                                              *reinterpret_cast<const uint32_t*>(&b23)));
+#else
+                            Z* dst = z + zo + (v << 2);
+                            dst[0] = static_cast<Z>(o0); dst[1] = static_cast<Z>(o1);
+                            dst[2] = static_cast<Z>(o2); dst[3] = static_cast<Z>(o3);
+#endif
+                        } else if constexpr (std::is_same<Z, float16>::value) {
+                            const __half2 h01 = __floats2half2_rn(o0, o1);
+                            const __half2 h23 = __floats2half2_rn(o2, o3);
+                            __stcs(reinterpret_cast<uint2*>(z + zo) + v,
+                                   make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
+                                              *reinterpret_cast<const uint32_t*>(&h23)));
+                        } else {
+                            Z* dst = z + zo + (v << 2);
+                            dst[0] = static_cast<Z>(o0); dst[1] = static_cast<Z>(o1);
+                            dst[2] = static_cast<Z>(o2); dst[3] = static_cast<Z>(o3);
+                        }
+                    };
+                    if (g != nullptr) {
+                        for (LongType v = tid; v < vec4Cols; v += bd) {
+                            const float4 a = sAccVec[v];
+                            float g0[4];
+                            rmsLoadGamma4<G, float>(g + (v << 2), g0);
+                            storeOut4(v, a.x * invVal * g0[0], a.y * invVal * g0[1],
+                                         a.z * invVal * g0[2], a.w * invVal * g0[3]);
+                        }
+                    } else {
+                        for (LongType v = tid; v < vec4Cols; v += bd) {
+                            const float4 a = sAccVec[v];
+                            storeOut4(v, a.x * invVal, a.y * invVal, a.z * invVal, a.w * invVal);
+                        }
+                    }
+                } else {
+                    LongType i = tid;
+                    if (g != nullptr) {
+                        for (; i + bd * 3 < cols; i += step4) {
+                            z[zo + i]          = static_cast<Z>(sRowAcc[i] * invVal * rmsLoadGamma<G, float>(g + i));
+                            z[zo + i + bd]     = static_cast<Z>(sRowAcc[i + bd] * invVal * rmsLoadGamma<G, float>(g + i + bd));
+                            z[zo + i + bd * 2] = static_cast<Z>(sRowAcc[i + bd * 2] * invVal * rmsLoadGamma<G, float>(g + i + bd * 2));
+                            z[zo + i + bd * 3] = static_cast<Z>(sRowAcc[i + bd * 3] * invVal * rmsLoadGamma<G, float>(g + i + bd * 3));
+                        }
+                        for (; i < cols; i += bd) {
+                            z[zo + i] = static_cast<Z>(sRowAcc[i] * invVal * rmsLoadGamma<G, float>(g + i));
+                        }
+                    } else {
+                        for (; i + bd * 3 < cols; i += step4) {
+                            z[zo + i]          = static_cast<Z>(sRowAcc[i] * invVal);
+                            z[zo + i + bd]     = static_cast<Z>(sRowAcc[i + bd] * invVal);
+                            z[zo + i + bd * 2] = static_cast<Z>(sRowAcc[i + bd * 2] * invVal);
+                            z[zo + i + bd * 3] = static_cast<Z>(sRowAcc[i + bd * 3] * invVal);
                         }
                         for (; i < cols; i += bd) {
                             z[zo + i] = static_cast<Z>(sRowAcc[i] * invVal);

@@ -2285,90 +2285,162 @@ SD_KERNEL static void ggmlQMatMulDequantDenseKernel(
 // Lanes 0..7 decode the 8 sub-block (d*scale, dmin*min) pairs once per block and shuffle-broadcast
 // to all 32 lanes; each lane then reads 4 coalesced qs bytes and writes 8 coalesced output elements.
 // Uses kernelspec::ggml::Float rounding boundaries, matching GgmlBlockDecodeTemplates.h bit-for-bit.
+// Round 141: Helper for aligned 32-bit load and vectorized 4-element store (64-bit uint2 for
+// BF16/FP16, 128-bit float4 for FP32) shared across Q4_K / Q5_K / Q6_K dense block dequantizers.
+SD_DEVICE SD_INLINE uint32_t ggmlDequantReadU32(const uint8_t* __restrict__ p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return __ldg(reinterpret_cast<const uint32_t*>(p));
+    }
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        const uint16_t lo = __ldg(reinterpret_cast<const uint16_t*>(p));
+        const uint16_t hi = __ldg(reinterpret_cast<const uint16_t*>(p + 2));
+        return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    }
+    return static_cast<uint32_t>(__ldg(p))
+         | (static_cast<uint32_t>(__ldg(p + 1)) << 8)
+         | (static_cast<uint32_t>(__ldg(p + 2)) << 16)
+         | (static_cast<uint32_t>(__ldg(p + 3)) << 24);
+}
+
 template <typename W>
-SD_KERNEL static void ggmlQ4KDequantDenseBlockKernel(
+SD_DEVICE SD_INLINE void ggmlDequantStoreVec4(
+    W* __restrict__ dst, float v0, float v1, float v2, float v3, bool aligned8, bool aligned16) {
+    if constexpr (std::is_same<W, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        if (aligned8) {
+            const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
+            const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+            *reinterpret_cast<uint2*>(dst) = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&b01),
+                *reinterpret_cast<const uint32_t*>(&b23));
+            return;
+        }
+#endif
+    } else if constexpr (std::is_same<W, float16>::value) {
+        if (aligned8) {
+            const __half2 h01 = __floats2half2_rn(v0, v1);
+            const __half2 h23 = __floats2half2_rn(v2, v3);
+            *reinterpret_cast<uint2*>(dst) = make_uint2(
+                *reinterpret_cast<const uint32_t*>(&h01),
+                *reinterpret_cast<const uint32_t*>(&h23));
+            return;
+        }
+    } else if constexpr (std::is_same<W, float>::value) {
+        if (aligned16) {
+            *reinterpret_cast<float4*>(dst) = make_float4(v0, v1, v2, v3);
+            return;
+        }
+    }
+    dst[0] = static_cast<W>(v0);
+    dst[1] = static_cast<W>(v1);
+    dst[2] = static_cast<W>(v2);
+    dst[3] = static_cast<W>(v3);
+}
+
+// Round 141: Vectorized 4-elem/lane Q4_K dense dequantization (1 warp per 256-elem 144-byte block).
+// Eliminates all 16 __shfl_syncs, cuts scale decode 4x, uses 1 coalesced uint32_t qs load +
+// 2x 64-bit uint2 (BF16/FP16) or 2x 128-bit float4 (FP32) stores per lane.
+template <typename W>
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ4KDequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
     const int lane = static_cast<int>(threadIdx.x & 31);
+    const int p = lane >> 3;
+    const int g4 = lane & 7;
+    const int s0 = p * 2;
+    const int s1 = s0 + 1;
+    const int sh0 = (s0 & 3) * 8;
+    const int sh1 = (s1 & 3) * 8;
     const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
     for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
         const uint8_t* blk = wBytes + b * 144;
-        float myDScale = 0.0f;
-        float myDMin = 0.0f;
-        if (lane < 8) {
-            kernelspec::ggml::ScalarAccess access{blk};
-            const int s = lane;
-            const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
-            const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
-            const int packed   = static_cast<int>(blk[12 + (s & 3)]);
-            const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
-            const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
-            const auto dScale = access.half(0) * access.real(scale);
-            const auto dMin   = access.half(2) * access.real(minV);
-            myDScale = static_cast<float>(dScale);
-            myDMin   = static_cast<float>(dMin);
+        kernelspec::ggml::ScalarAccess access{blk};
+        const auto d = access.half(0);
+        const auto dmin = access.half(2);
+        const uint32_t scW0 = ggmlDequantReadU32(blk + 4);
+        const uint32_t scW1 = ggmlDequantReadU32(blk + 8);
+        const uint32_t ls0 = (scW0 >> sh0) & 255u;
+        const uint32_t lm0 = (scW1 >> sh0) & 255u;
+        const uint32_t ls1 = (scW0 >> sh1) & 255u;
+        const uint32_t lm1 = (scW1 >> sh1) & 255u;
+        int sc0, mn0, sc1, mn1;
+        if (p < 2) {
+            sc0 = static_cast<int>(ls0 & 63u); mn0 = static_cast<int>(lm0 & 63u);
+            sc1 = static_cast<int>(ls1 & 63u); mn1 = static_cast<int>(lm1 & 63u);
+        } else {
+            const uint32_t scW2 = ggmlDequantReadU32(blk + 12);
+            const uint32_t pk0 = (scW2 >> sh0) & 255u;
+            const uint32_t pk1 = (scW2 >> sh1) & 255u;
+            sc0 = static_cast<int>((pk0 & 15u) | ((ls0 >> 6) << 4));
+            mn0 = static_cast<int>((pk0 >> 4) | ((lm0 >> 6) << 4));
+            sc1 = static_cast<int>((pk1 & 15u) | ((ls1 >> 6) << 4));
+            mn1 = static_cast<int>((pk1 >> 4) | ((lm1 >> 6) << 4));
         }
-
-        W* dstBlk = out + (b << 8);
+        const kernelspec::ggml::Float ds0 = d * access.real(sc0);
+        const kernelspec::ggml::Float dm0 = dmin * access.real(mn0);
+        const kernelspec::ggml::Float ds1 = d * access.real(sc1);
+        const kernelspec::ggml::Float dm1 = dmin * access.real(mn1);
+        const uint32_t q4 = ggmlDequantReadU32(blk + 16 + p * 32 + (g4 << 2));
+        float v0[4], v1[4];
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const kernelspec::ggml::Float ds0(__shfl_sync(0xffffffffu, myDScale, 2 * p));
-            const kernelspec::ggml::Float dm0(__shfl_sync(0xffffffffu, myDMin,   2 * p));
-            const kernelspec::ggml::Float ds1(__shfl_sync(0xffffffffu, myDScale, 2 * p + 1));
-            const kernelspec::ggml::Float dm1(__shfl_sync(0xffffffffu, myDMin,   2 * p + 1));
-            const uint8_t qs = blk[16 + p * 32 + lane];
-            const kernelspec::ggml::Float q0(static_cast<float>(qs & 15));
-            const kernelspec::ggml::Float q1(static_cast<float>(qs >> 4));
-            dstBlk[(2 * p) * 32 + lane]     = static_cast<W>(static_cast<float>(ds0 * q0 - dm0));
-            dstBlk[(2 * p + 1) * 32 + lane] = static_cast<W>(static_cast<float>(ds1 * q1 - dm1));
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = (q4 >> (k * 8)) & 255u;
+            v0[k] = static_cast<float>(ds0 * kernelspec::ggml::Float(static_cast<float>(qb & 15u)) - dm0);
+            v1[k] = static_cast<float>(ds1 * kernelspec::ggml::Float(static_cast<float>(qb >> 4)) - dm1);
         }
+        W* dstBlk = out + (b << 8);
+        ggmlDequantStoreVec4<W>(dstBlk + (s0 << 5) + (g4 << 2), v0[0], v0[1], v0[2], v0[3], aligned8, aligned16);
+        ggmlDequantStoreVec4<W>(dstBlk + (s1 << 5) + (g4 << 2), v1[0], v1[1], v1[2], v1[3], aligned8, aligned16);
     }
 }
 
-// Warp-cooperative Q6_K dense dequantization: 1 warp (32 lanes) per 256-element (210-byte) block.
-// Eliminates the 256x redundant header/scale decode of the generic 1-thread-per-element kernel on
-// Q6_K layers (e.g. ~18% of Gemma-4-31B Q4_K_M weights).
+// Round 141: Vectorized 4-elem/lane Q6_K dense dequantization (1 warp per 256-elem 210-byte block).
+// Coalesced ql4/qh4 uint32_t loads + 2 scale bytes + 2x 64-bit uint2 (BF16/FP16) or 2x 128-bit float4 (FP32) stores.
 template <typename W>
-SD_KERNEL static void ggmlQ6KDequantDenseBlockKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int is = lane >> 4;
+    const int halfIdx = lane >> 4;
+    const int qPair = (lane >> 3) & 1;
+    const int g4 = lane & 7;
+    const int isQ = g4 >> 2;
+    const int scLoOff = 192 + halfIdx * 8 + qPair * 2 + isQ;
+    const int scHiOff = scLoOff + 4;
+    const int qhShiftLo = qPair * 2;
+    const int qhShiftHi = qhShiftLo + 4;
+    const int dstOffLo = halfIdx * 128 + qPair * 32 + (g4 << 2);
+    const int dstOffHi = dstOffLo + 64;
     const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
     for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
         const uint8_t* blk = wBytes + b * 210;
         kernelspec::ggml::ScalarAccess access{blk};
         const float d = static_cast<float>(access.half(208));
-        W* dstBlk = out + (b << 8);
-
+        const float scLo = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scLoOff)));
+        const float scHi = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scHiOff)));
+        const uint32_t ql4 = ggmlDequantReadU32(blk + halfIdx * 64 + qPair * 32 + (g4 << 2));
+        const uint32_t qh4 = ggmlDequantReadU32(blk + 128 + halfIdx * 32 + (g4 << 2));
+        float vLo[4], vHi[4];
         #pragma unroll
-        for (int halfIdx = 0; halfIdx < 2; ++halfIdx) {
-            const uint8_t ql0 = blk[halfIdx * 64 + lane];
-            const uint8_t ql1 = blk[halfIdx * 64 + 32 + lane];
-            const uint8_t qh  = blk[128 + halfIdx * 32 + lane];
-            const int scBase  = 192 + halfIdx * 8 + is;
-            const float sc0 = d * static_cast<float>(static_cast<int8_t>(blk[scBase]));
-            const float sc1 = d * static_cast<float>(static_cast<int8_t>(blk[scBase + 2]));
-            const float sc2 = d * static_cast<float>(static_cast<int8_t>(blk[scBase + 4]));
-            const float sc3 = d * static_cast<float>(static_cast<int8_t>(blk[scBase + 6]));
-
-            const float w0 = sc0 * static_cast<float>((static_cast<int>(ql0 & 0xF) | (static_cast<int>(qh & 3) << 4)) - 32);
-            const float w1 = sc1 * static_cast<float>((static_cast<int>(ql1 & 0xF) | (static_cast<int>((qh >> 2) & 3) << 4)) - 32);
-            const float w2 = sc2 * static_cast<float>((static_cast<int>(ql0 >> 4)  | (static_cast<int>((qh >> 4) & 3) << 4)) - 32);
-            const float w3 = sc3 * static_cast<float>((static_cast<int>(ql1 >> 4)  | (static_cast<int>((qh >> 6) & 3) << 4)) - 32);
-
-            W* hDst = dstBlk + halfIdx * 128 + lane;
-            hDst[0]  = static_cast<W>(w0);
-            hDst[32] = static_cast<W>(w1);
-            hDst[64] = static_cast<W>(w2);
-            hDst[96] = static_cast<W>(w3);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qlb = (ql4 >> (k * 8)) & 255u;
+            const uint32_t qhb = (qh4 >> (k * 8)) & 255u;
+            vLo[k] = scLo * static_cast<float>(static_cast<int>((qlb & 15u) | (((qhb >> qhShiftLo) & 3u) << 4)) - 32);
+            vHi[k] = scHi * static_cast<float>(static_cast<int>((qlb >> 4) | (((qhb >> qhShiftHi) & 3u) << 4)) - 32);
         }
+        W* dstBlk = out + (b << 8);
+        ggmlDequantStoreVec4<W>(dstBlk + dstOffLo, vLo[0], vLo[1], vLo[2], vLo[3], aligned8, aligned16);
+        ggmlDequantStoreVec4<W>(dstBlk + dstOffHi, vHi[0], vHi[1], vHi[2], vHi[3], aligned8, aligned16);
     }
 }
 
@@ -2450,47 +2522,69 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ8_0DequantDenseBlockKernel(
     }
 }
 
-// Warp-cooperative Q5_K dense dequantization: 1 warp (32 lanes) per 256-element (176-byte) block.
-// Lanes 0..7 decode the 8 (d*scale, dmin*min) pairs once; each lane loads qh once and 4 coalesced qs bytes.
+// Round 141: Vectorized 4-elem/lane Q5_K dense dequantization (1 warp per 256-elem 176-byte block).
+// Eliminates all 16 __shfl_syncs, cuts scale decode 4x, uses coalesced uint32_t qs/qh loads +
+// 2x 64-bit uint2 (BF16/FP16) or 2x 128-bit float4 (FP32) stores per lane.
 template <typename W>
-SD_KERNEL static void ggmlQ5KDequantDenseBlockKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ5KDequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
     const int lane = static_cast<int>(threadIdx.x & 31);
+    const int p = lane >> 3;
+    const int g4 = lane & 7;
+    const int s0 = p * 2;
+    const int s1 = s0 + 1;
+    const int sh0 = (s0 & 3) * 8;
+    const int sh1 = (s1 & 3) * 8;
     const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
     for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
         const uint8_t* blk = wBytes + b * 176;
-        float myDScale = 0.0f;
-        float myDMin = 0.0f;
-        if (lane < 8) {
-            kernelspec::ggml::ScalarAccess access{blk};
-            const int s = lane;
-            const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
-            const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
-            const int packed   = static_cast<int>(blk[12 + (s & 3)]);
-            const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
-            const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
-            myDScale = static_cast<float>(access.half(0) * access.real(scale));
-            myDMin   = static_cast<float>(access.half(2) * access.real(minV));
+        kernelspec::ggml::ScalarAccess access{blk};
+        const auto d = access.half(0);
+        const auto dmin = access.half(2);
+        const uint32_t scW0 = ggmlDequantReadU32(blk + 4);
+        const uint32_t scW1 = ggmlDequantReadU32(blk + 8);
+        const uint32_t ls0 = (scW0 >> sh0) & 255u;
+        const uint32_t lm0 = (scW1 >> sh0) & 255u;
+        const uint32_t ls1 = (scW0 >> sh1) & 255u;
+        const uint32_t lm1 = (scW1 >> sh1) & 255u;
+        int sc0, mn0, sc1, mn1;
+        if (p < 2) {
+            sc0 = static_cast<int>(ls0 & 63u); mn0 = static_cast<int>(lm0 & 63u);
+            sc1 = static_cast<int>(ls1 & 63u); mn1 = static_cast<int>(lm1 & 63u);
+        } else {
+            const uint32_t scW2 = ggmlDequantReadU32(blk + 12);
+            const uint32_t pk0 = (scW2 >> sh0) & 255u;
+            const uint32_t pk1 = (scW2 >> sh1) & 255u;
+            sc0 = static_cast<int>((pk0 & 15u) | ((ls0 >> 6) << 4));
+            mn0 = static_cast<int>((pk0 >> 4) | ((lm0 >> 6) << 4));
+            sc1 = static_cast<int>((pk1 & 15u) | ((ls1 >> 6) << 4));
+            mn1 = static_cast<int>((pk1 >> 4) | ((lm1 >> 6) << 4));
         }
-
-        const uint8_t qh = blk[16 + lane];
-        W* dstBlk = out + (b << 8);
+        const kernelspec::ggml::Float ds0 = d * access.real(sc0);
+        const kernelspec::ggml::Float dm0 = dmin * access.real(mn0);
+        const kernelspec::ggml::Float ds1 = d * access.real(sc1);
+        const kernelspec::ggml::Float dm1 = dmin * access.real(mn1);
+        const uint32_t qh4 = ggmlDequantReadU32(blk + 16 + (g4 << 2));
+        const uint32_t q4 = ggmlDequantReadU32(blk + 48 + p * 32 + (g4 << 2));
+        float v0[4], v1[4];
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const kernelspec::ggml::Float ds0(__shfl_sync(0xffffffffu, myDScale, 2 * p));
-            const kernelspec::ggml::Float dm0(__shfl_sync(0xffffffffu, myDMin,   2 * p));
-            const kernelspec::ggml::Float ds1(__shfl_sync(0xffffffffu, myDScale, 2 * p + 1));
-            const kernelspec::ggml::Float dm1(__shfl_sync(0xffffffffu, myDMin,   2 * p + 1));
-            const uint8_t qs = blk[48 + p * 32 + lane];
-            const int q0i = static_cast<int>(qs & 15) | (((static_cast<int>(qh) >> (2 * p)) & 1) << 4);
-            const int q1i = static_cast<int>(qs >> 4) | (((static_cast<int>(qh) >> (2 * p + 1)) & 1) << 4);
-            dstBlk[(2 * p) * 32 + lane]     = static_cast<W>(static_cast<float>(ds0 * kernelspec::ggml::Float(static_cast<float>(q0i)) - dm0));
-            dstBlk[(2 * p + 1) * 32 + lane] = static_cast<W>(static_cast<float>(ds1 * kernelspec::ggml::Float(static_cast<float>(q1i)) - dm1));
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = (q4 >> (k * 8)) & 255u;
+            const uint32_t qhb = (qh4 >> (k * 8)) & 255u;
+            const int q0i = static_cast<int>(qb & 15u) | static_cast<int>(((qhb >> s0) & 1u) << 4);
+            const int q1i = static_cast<int>(qb >> 4) | static_cast<int>(((qhb >> s1) & 1u) << 4);
+            v0[k] = static_cast<float>(ds0 * kernelspec::ggml::Float(static_cast<float>(q0i)) - dm0);
+            v1[k] = static_cast<float>(ds1 * kernelspec::ggml::Float(static_cast<float>(q1i)) - dm1);
         }
+        W* dstBlk = out + (b << 8);
+        ggmlDequantStoreVec4<W>(dstBlk + (s0 << 5) + (g4 << 2), v0[0], v0[1], v0[2], v0[3], aligned8, aligned16);
+        ggmlDequantStoreVec4<W>(dstBlk + (s1 << 5) + (g4 << 2), v1[0], v1[1], v1[2], v1[3], aligned8, aligned16);
     }
 }
 

@@ -313,14 +313,94 @@ void concat(LaunchContext* context, const std::vector<NDArray*>& inArrs, NDArray
     const LongType totalAxis = output.sizeAt(axis);
     const LongType zLen = output.lengthOf();
     const int numDense = static_cast<int>(hDenseBufs.size());
+    const size_t elemSize = output.sizeOfT();
+
+    // Round 141: Vectorized 16B (uint4) / 8B (uint2) / 4B (uint32_t) dense-C concat fast path.
+    // Cuts element loop iterations, integer divisions, and global memory transactions by 4x-16x!
+    uintptr_t alignMask = reinterpret_cast<uintptr_t>(output.specialBuffer());
+    for (const void* ptr : hDenseBufs) {
+      alignMask |= reinterpret_cast<uintptr_t>(ptr);
+    }
+    int vecBytes = 0;
+    bool vecScaleAxis = false;
+    const LongType innerBytes = innerSize * static_cast<LongType>(elemSize);
+    for (const int cand : {16, 8, 4}) {
+      if (static_cast<size_t>(cand) <= elemSize && cand != 16) continue;
+      if (static_cast<size_t>(cand) < elemSize) continue;
+      if ((alignMask & static_cast<uintptr_t>(cand - 1)) != 0u) continue;
+      if ((innerBytes % cand) == 0) {
+        vecBytes = cand;
+        vecScaleAxis = false;
+        break;
+      }
+      if (innerSize == 1) {
+        bool allAxisDiv = ((totalAxis * static_cast<LongType>(elemSize)) % cand) == 0;
+        if (allAxisDiv) {
+          for (LongType endVal : hAxisEnds) {
+            if (((endVal * static_cast<LongType>(elemSize)) % cand) != 0) {
+              allAxisDiv = false;
+              break;
+            }
+          }
+        }
+        if (allAxisDiv) {
+          vecBytes = cand;
+          vecScaleAxis = true;
+          break;
+        }
+      }
+    }
 
     PointersManager manager(context, "helpers::concat_dense_c");
     auto dDenseBufs = static_cast<const void* const*>(
         manager.replicatePointer(hDenseBufs.data(), hDenseBufs.size() * sizeof(const void*)));
+
+    if (vecBytes > 0) {
+      const LongType vecZLen = (zLen * static_cast<LongType>(elemSize)) / vecBytes;
+      const LongType vecInner = vecScaleAxis ? 1 : (innerBytes / vecBytes);
+      const LongType vecTotalAxis = vecScaleAxis ? ((totalAxis * static_cast<LongType>(elemSize)) / vecBytes) : totalAxis;
+      std::vector<LongType> hVecEnds;
+      const LongType* axisEndsHostPtr = hAxisEnds.data();
+      if (vecScaleAxis) {
+        hVecEnds.resize(hAxisEnds.size());
+        for (size_t k = 0; k < hAxisEnds.size(); ++k) {
+          hVecEnds[k] = (hAxisEnds[k] * static_cast<LongType>(elemSize)) / vecBytes;
+        }
+        axisEndsHostPtr = hVecEnds.data();
+      }
+      auto dAxisEnds = static_cast<const LongType*>(
+          manager.replicatePointer(axisEndsHostPtr, hAxisEnds.size() * sizeof(LongType)));
+      dim3 dims = getConcat(vecZLen);
+      if (vecZLen > 0 && dims.y > 0) {
+        const LongType needed = (vecZLen + static_cast<LongType>(dims.y) - 1) / static_cast<LongType>(dims.y);
+        if (needed < static_cast<LongType>(dims.x)) {
+          dims.x = static_cast<unsigned int>(needed > 0 ? needed : 1);
+        }
+      }
+      if (vecBytes == 16) {
+        concatDenseCCudaLauncher<uint4>(dims.x, dims.y, dims.z, context->getCudaStream(), dDenseBufs, dAxisEnds,
+                                        numDense, output.specialBuffer(), vecZLen, vecTotalAxis, vecInner);
+      } else if (vecBytes == 8) {
+        concatDenseCCudaLauncher<uint2>(dims.x, dims.y, dims.z, context->getCudaStream(), dDenseBufs, dAxisEnds,
+                                        numDense, output.specialBuffer(), vecZLen, vecTotalAxis, vecInner);
+      } else {
+        concatDenseCCudaLauncher<uint32_t>(dims.x, dims.y, dims.z, context->getCudaStream(), dDenseBufs, dAxisEnds,
+                                           numDense, output.specialBuffer(), vecZLen, vecTotalAxis, vecInner);
+      }
+      NDArray::registerSpecialUse({&output}, inArrs);
+      return;
+    }
+
     auto dAxisEnds = static_cast<const LongType*>(
         manager.replicatePointer(hAxisEnds.data(), hAxisEnds.size() * sizeof(LongType)));
 
     dim3 dims = getConcat(zLen);
+    if (zLen > 0 && dims.y > 0) {
+      const LongType needed = (zLen + static_cast<LongType>(dims.y) - 1) / static_cast<LongType>(dims.y);
+      if (needed < static_cast<LongType>(dims.x)) {
+        dims.x = static_cast<unsigned int>(needed > 0 ? needed : 1);
+      }
+    }
 #if defined(HAS_FLOAT8) && defined(HAS_UINT8)
     if (fp8Storage) {
       concatDenseCCudaLauncher<uint8_t>(dims.x, dims.y, dims.z, context->getCudaStream(), dDenseBufs, dAxisEnds,
