@@ -1615,6 +1615,62 @@ public class TestQwen4OpsAndArchitecture {
                 "small-tensor Assign grid clamp parity");
     }
 
+    @Test
+    @DisplayName("Round 150: Q3_K/Q2_K/IQ4_XS LDG.128 warp-staged WarpKernel (BM=1 & BM=3) and SplitKKernel (K=2560) parity")
+    void testRound150Q3KQ2KIQ4XSWarpAndSplitKParity() {
+        java.util.Random rng = new java.util.Random(150L);
+        int[][] formats = new int[][]{
+                {6,  84,  80,  82},  // Q2_K
+                {7,  110, 108, -1},  // Q3_K
+                {19, 136, 0,   -1},  // IQ4_XS
+        };
+        // Shapes covering all 3 Round 150 paths + 4-block/2-block chunks + tail remainders:
+        //  1) M=1, N=32,   K=2560 (numBlocks=10 >= 8, N<=2048 -> SplitKKernel + tail)
+        //  2) M=1, N=2056, K=1280 (numBlocks=5,  N>2048  -> WarpKernel<BM=1> 4-blk/2-blk + tail)
+        //  3) M=3, N=32,   K=1280 (numBlocks=5,  M=3     -> WarpKernel<BM=3>)
+        int[][] shapes = new int[][]{
+                {1, 32,   2560},
+                {1, 2056, 1280},
+                {3, 32,   1280},
+        };
+        DataType[] actTypes = new DataType[]{DataType.FLOAT, DataType.BFLOAT16};
+
+        for (int[] fmt : formats) {
+            int qType = fmt[0], bpb = fmt[1], hOff0 = fmt[2], hOff1 = fmt[3];
+            for (int[] sh : shapes) {
+                int M = sh[0], N = sh[1], K = sh[2];
+                int nBlocks = N * (K / 256);
+                byte[] packed = makeFiniteSuperBlocks(rng, nBlocks, bpb, hOff0, hOff1);
+                try (INDArray packedArr = Nd4j.createFromArray(packed);
+                     INDArray wF32 = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                             packedArr, qType, DataType.FLOAT, new long[]{N, K}))[0];
+                     INDArray xF32 = Nd4j.rand(DataType.FLOAT, M, K).sub(0.5f).mul(0.5f)) {
+                    for (DataType actDt : actTypes) {
+                        INDArray xIn = (actDt == DataType.FLOAT) ? xF32 : xF32.castTo(actDt);
+                        INDArray xRef = (actDt == DataType.FLOAT) ? xF32 : xIn.castTo(DataType.FLOAT);
+                        INDArray ref = xRef.mmul(wF32.transpose());
+                        INDArray got = org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul.exec(
+                                xIn, packedArr, qType, N, K,
+                                org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize.outputCode(actDt));
+                        INDArray gotF = (actDt == DataType.FLOAT) ? got : got.castTo(DataType.FLOAT);
+                        double maxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(ref.sub(gotF)).maxNumber().doubleValue();
+                        double refMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(ref).maxNumber().doubleValue());
+                        double tol = (actDt == DataType.FLOAT) ? 1e-4 : 1.5e-2;
+                        assertFalse(gotF.isNaN().any(), "Round 150 NaN qType=" + qType + " M=" + M + " N=" + N + " K=" + K + " dt=" + actDt);
+                        assertTrue(maxAbs / refMax < tol,
+                                "Round 150 parity qType=" + qType + " M=" + M + " N=" + N + " K=" + K + " dt=" + actDt
+                                        + " maxAbs=" + maxAbs + " refMax=" + refMax + " rel=" + (maxAbs / refMax));
+                        if (gotF != got) gotF.close();
+                        got.close();
+                        ref.close();
+                        if (xRef != xF32) xRef.close();
+                        if (xIn != xF32) xIn.close();
+                    }
+                }
+            }
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);
