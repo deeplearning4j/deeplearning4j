@@ -1031,6 +1031,10 @@ public class GenerationPipeline implements AutoCloseable {
             externalMtpResult = injectExternalMtpHead(decoder, config.getMtpHeadPath().trim());
         }
 
+        // 1a-bis. Zero-reimport compatibility repair for Qwen4 .sdz graphs imported prior to Round 154b
+        // whose mtp_eh_proj_4d emitted a rank-4 ggml_qmatmul directly on mtp_eh_concat [B, S, hc, 2*D].
+        repairLegacyRank4MtpEhProj(decoder);
+
         // 1b. Run the complete default graph optimizer pipeline. This includes automatic
         // FP16 weight pre-casting; nd4j.optimizer.fp16=false is the explicit opt-out.
         if (config.isGraphOptimizerEnabled()) {
@@ -9417,6 +9421,75 @@ public class GenerationPipeline implements AutoCloseable {
         throw new IOException(
                 "No ExternalMtpHeadProvider supports '" + headPath
                         + "' (expected a SafeTensors directory / .safetensors file or .gguf sidecar head)");
+    }
+
+    /**
+     * Backward-compatibility rewrite for Qwen4 {@code .sdz} models imported prior to Round 154b where
+     * {@code mtp_eh_proj_4d} invoked {@code ggml_qmatmul} directly on the rank-4 tensor
+     * {@code mtp_eh_concat [B, S, hc, 2*D]} before immediately reshaping to {@code [B, S, hc*D]}.
+     * Native {@code ggml_qmatmul} requires rank 2 or 3 activations; inserting a zero-copy C-order
+     * {@code reshape([-1, K])} before {@code mtp_eh_proj_4d} collapses the leading dimensions to
+     * rank 2 ({@code [B*S*hc, K] -> [B*S*hc, N]}) without altering any downstream shape.
+     */
+    static boolean repairLegacyRank4MtpEhProj(SameDiff sd) {
+        if (sd == null || !sd.hasVariable("mtp_eh_proj_4d") || !sd.hasVariable("mtp_eh_concat")) {
+            return false;
+        }
+        Variable projVar = sd.getVariables().get("mtp_eh_proj_4d");
+        if (projVar == null || projVar.getOutputOfOp() == null) {
+            return false;
+        }
+        SameDiffOp projOp = sd.getOps().get(projVar.getOutputOfOp());
+        if (projOp == null || projOp.getOp() == null || !"ggml_qmatmul".equals(projOp.getOp().opName())) {
+            return false;
+        }
+        if (!(projOp.getOp() instanceof CustomOp)) {
+            return false;
+        }
+        List<String> opInputs = projOp.getInputsToOp();
+        if (opInputs == null || opInputs.size() < 2 || !"mtp_eh_concat".equals(opInputs.get(0))) {
+            return false;
+        }
+        long[] iArgs = ((CustomOp) projOp.getOp()).iArgs();
+        if (iArgs == null || iArgs.length < 3 || iArgs[2] <= 0) {
+            return false;
+        }
+        List<String> consumers = projVar.getInputsForOp();
+        if (consumers == null || consumers.isEmpty()) {
+            return false;
+        }
+        for (String consumerName : consumers) {
+            SameDiffOp cOp = sd.getOps().get(consumerName);
+            if (cOp == null || cOp.getOp() == null || !"reshape".equals(cOp.getOp().opName())) {
+                return false;
+            }
+        }
+        long kDim = iArgs[2];
+        SDVariable ehIn = sd.getVariable("mtp_eh_concat");
+        SDVariable eh2d = sd.hasVariable("mtp_eh_concat_2d_compat")
+                ? sd.getVariable("mtp_eh_concat_2d_compat")
+                : sd.reshape("mtp_eh_concat_2d_compat", ehIn, new long[]{-1L, kDim});
+        List<String> newInputs = new ArrayList<>(opInputs);
+        newInputs.set(0, eh2d.name());
+        projOp.setInputsToOp(newInputs);
+        Variable ehInVar = sd.getVariables().get("mtp_eh_concat");
+        if (ehInVar != null && ehInVar.getInputsForOp() != null) {
+            ehInVar.getInputsForOp().remove(projOp.getName());
+        }
+        Variable eh2dVar = sd.getVariables().get(eh2d.name());
+        if (eh2dVar != null) {
+            List<String> eh2dConsumers = eh2dVar.getInputsForOp();
+            if (eh2dConsumers == null) {
+                eh2dConsumers = new ArrayList<>();
+                eh2dVar.setInputsForOp(eh2dConsumers);
+            }
+            if (!eh2dConsumers.contains(projOp.getName())) {
+                eh2dConsumers.add(projOp.getName());
+            }
+        }
+        log.info("[MTP-COMPAT] Rewrote legacy rank-4 ggml_qmatmul 'mtp_eh_proj_4d' input 'mtp_eh_concat' -> rank-2 '{}' [-1, {}]",
+                eh2d.name(), kDim);
+        return true;
     }
 
     /**

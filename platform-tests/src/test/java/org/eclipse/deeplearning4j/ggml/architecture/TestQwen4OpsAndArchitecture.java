@@ -2160,6 +2160,180 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 154b: Qwen4 Q8_0 quantized MTP eh_proj (new rank-3 builder + legacy rank-4 .sdz compat rewrite) matches scalar bit-for-bit on GPU")
+    void testRound154bQwen4QuantizedMtpEhProjAndLegacyRank4CompatParity() throws IOException {
+        Nd4j.getRandom().setSeed(1542L);
+        int hc = 2, D = 32, lo = 16;
+        int H = 2, Hkv = 1, headDim = 16;
+        int vocab = 32, maxKv = 32;
+        int gdnKeyHeads = 2, gdnValHeads = 2, gdnHeadDim = 16, gdnConvK = 3;
+        int idxH = 2, idxD = 16;
+        int pleNgramSize = 3, pleHeadsPerNgram = 2, pleHeadDim = 4, pleEmbedDim = 16;
+
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(1)
+                .exportRecurrentStatePrefixes(true)
+                .hiddenSize(D)
+                .intermediateSize(32)
+                .numAttentionHeads(H)
+                .numKVHeads(Hkv)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(maxKv)
+                .layerNormEpsilon(1e-6f)
+                .useRotaryEmbeddings(true)
+                .ropeFreqBase(10000.0f)
+                .ropeDimensionCount(headDim)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(lo)
+                .indexerNumHeads(idxH)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxD)
+                .indexerBudget(4)
+                .indexerCompressRatio(2)
+                .pleLayerIds(List.of(1))
+                .pleEmbedDim(pleEmbedDim)
+                .pleConvKernelSize(4)
+                .pleNgramSize(pleNgramSize)
+                .pleHeadsPerNgram(pleHeadsPerNgram)
+                .pleEosTokenId(2)
+                .pleLayerMultipliers(List.of(1000000007L, 0x2545F4914F6CDD1DL, 0x517CC1B727220A95L))
+                .pleHeadOffsets(List.of(0L, 16L, 32L, 48L))
+                .pleHeadVocabSizes(List.of(13L, 13L, 13L, 13L))
+                .build();
+
+        Map<String, INDArray> rawWeights = buildSyntheticQwen4Weights(
+                cfg, gdnKeyHeads, gdnValHeads, gdnHeadDim, gdnConvK, 64, pleHeadDim, true);
+        rawWeights.get("output.weight").putRow(31, Nd4j.zeros(DataType.FLOAT, D));
+        // Quantize blk.2.nextn.eh_proj.weight as Q8_0 so Qwen4Architecture emits ggml_qmatmul for MTP eh_proj
+        String ehKey = "blk.2.nextn.eh_proj.weight";
+        INDArray ehWeight = rawWeights.get(ehKey);
+        byte[] q8Bytes = QuantizerFactory.quantize(ehWeight, GGMLDataType.GGML_TYPE_Q8_0);
+        rawWeights.put(ehKey, Nd4j.createFromArray(q8Bytes));
+        rawWeights.put(ehKey + ".__q__", Nd4j.createFromArray(
+                (long) GGMLDataType.GGML_TYPE_Q8_0.toGgmlQuantType(), ehWeight.size(0), ehWeight.size(1)));
+
+        Map<String, INDArray> refWeights = new LinkedHashMap<>();
+        Map<String, INDArray> newWeights = new LinkedHashMap<>();
+        Map<String, INDArray> legacyWeights = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : rawWeights.entrySet()) {
+            refWeights.put(e.getKey(), e.getValue().dup('c'));
+            newWeights.put(e.getKey(), e.getValue().dup('c'));
+            legacyWeights.put(e.getKey(), e.getValue().dup('c'));
+        }
+
+        ConversionOptions convOpts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        Qwen4Architecture arch = new Qwen4Architecture();
+        SameDiff sdRef = arch.buildGraph(SameDiff.create(), cfg, refWeights, convOpts);
+        SameDiff sdNew = arch.buildGraph(SameDiff.create(), cfg, newWeights, convOpts);
+        SameDiff sdLegacy = arch.buildGraph(SameDiff.create(), cfg, legacyWeights, convOpts);
+
+        assertTrue(sdNew.hasVariable("mtp_eh_proj_3d"), "New Qwen4Architecture must emit rank-3 mtp_eh_proj_3d");
+
+        // Mutate sdLegacy to reproduce pre-Round-154b .sdz files where mtp_eh_proj_4d ran ggml_qmatmul directly on rank-4 mtp_eh_concat
+        sdLegacy.renameVariable("mtp_eh_proj_3d", "mtp_eh_proj_4d");
+        org.nd4j.autodiff.samediff.internal.Variable legacyProjVar = sdLegacy.getVariables().get("mtp_eh_proj_4d");
+        org.nd4j.autodiff.samediff.internal.SameDiffOp legacyProjOp = sdLegacy.getOps().get(legacyProjVar.getOutputOfOp());
+        List<String> legacyInputs = new ArrayList<>(legacyProjOp.getInputsToOp());
+        String old3dInput = legacyInputs.get(0);
+        legacyInputs.set(0, "mtp_eh_concat");
+        legacyProjOp.setInputsToOp(legacyInputs);
+        sdLegacy.getVariables().get(old3dInput).getInputsForOp().remove(legacyProjOp.getName());
+        sdLegacy.getVariables().get("mtp_eh_concat").getInputsForOp().add(legacyProjOp.getName());
+
+        Map<String, Integer> vocabMap = new HashMap<>();
+        for (int i = 0; i < vocab; i++) vocabMap.put("t" + i, i);
+        org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer tok = new org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer() {
+            @Override
+            public org.eclipse.deeplearning4j.llm.tokenizer.Encoding encode(String text, boolean addSpecialTokens) {
+                return org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder()
+                        .ids(new int[]{1, 5, 11, 7})
+                        .tokens(new String[]{"t1", "t5", "t11", "t7"})
+                        .attentionMask(new int[]{1, 1, 1, 1})
+                        .build();
+            }
+            @Override
+            public List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+                List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> out = new ArrayList<>();
+                for (String t : texts) out.add(encode(t, addSpecialTokens));
+                return out;
+            }
+            @Override public String decode(int[] ids, boolean skipSpecialTokens) { return Arrays.toString(ids); }
+            @Override
+            public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                List<String> out = new ArrayList<>();
+                for (int[] ids : idsBatch) out.add(decode(ids, skipSpecialTokens));
+                return out;
+            }
+            @Override public int getVocabSize() { return vocab; }
+            @Override public Integer getTokenId(String token) { return vocabMap.get(token); }
+            @Override public String getToken(int id) { return (id >= 0 && id < vocab) ? ("t" + id) : null; }
+            @Override public Map<String, Integer> getVocab() { return vocabMap; }
+            @Override public int getPadTokenId() { return 0; }
+            @Override public int getBosTokenId() { return 1; }
+            @Override public int getEosTokenId() { return 31; }
+            @Override public int getUnkTokenId() { return 0; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() {}
+        };
+
+        int numSteps = 10;
+        int[] refTokens;
+        sdRef.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig refCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                .decoder(sdRef).tokenizer(tok)
+                .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                .maxPrefillLength(16).maxKvCacheLength(maxKv).maxNewTokens(numSteps)
+                .maxSpeculativeTokens(0)
+                .graphOptimizerEnabled(true)
+                .dspEnabled(true).build();
+        try (GenerationPipeline refPipeline = GenerationPipeline.create(refCfg)) {
+            refTokens = refPipeline.generate("hi", numSteps).getTokenIds();
+        }
+
+        // 1. Newly imported rank-3 quantized Qwen4 MTP
+        sdNew.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig newCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                .decoder(sdNew).tokenizer(tok)
+                .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                .maxPrefillLength(16).maxKvCacheLength(maxKv).maxNewTokens(numSteps)
+                .speculativeDrafter(org.eclipse.deeplearning4j.llm.generation.SpeculativeDrafter.MTP_AUTO)
+                .maxSpeculativeTokens(3)
+                .graphOptimizerEnabled(true)
+                .dspEnabled(true).build();
+        try (GenerationPipeline pNew = GenerationPipeline.create(newCfg)) {
+            int[] newTokens = pNew.generate("hi", numSteps).getTokenIds();
+            Map<String, Object> diag = pNew.getDecodingDiagnostics();
+            assertEquals(Boolean.TRUE, diag.get("bundledMtpActive"), "New Q8_0 Qwen4 MTP must activate: " + diag);
+            assertArrayEquals(refTokens, newTokens, "New Q8_0 rank-3 Qwen4 MTP must match scalar bit-for-bit");
+        }
+
+        // 2. Legacy pre-Round-154b rank-4 mtp_eh_proj_4d .sdz auto-repaired by GenerationPipeline
+        sdLegacy.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig legacyCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                .decoder(sdLegacy).tokenizer(tok)
+                .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                .maxPrefillLength(16).maxKvCacheLength(maxKv).maxNewTokens(numSteps)
+                .speculativeDrafter(org.eclipse.deeplearning4j.llm.generation.SpeculativeDrafter.MTP_AUTO)
+                .maxSpeculativeTokens(3)
+                .graphOptimizerEnabled(true)
+                .dspEnabled(true).build();
+        try (GenerationPipeline pLegacy = GenerationPipeline.create(legacyCfg)) {
+            int[] legacyTokens = pLegacy.generate("hi", numSteps).getTokenIds();
+            Map<String, Object> diag = pLegacy.getDecodingDiagnostics();
+            assertEquals(Boolean.TRUE, diag.get("bundledMtpActive"), "Repaired legacy Q8_0 Qwen4 MTP must activate: " + diag);
+            assertArrayEquals(refTokens, legacyTokens, "Repaired legacy rank-4 Q8_0 Qwen4 MTP must match scalar bit-for-bit");
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);
