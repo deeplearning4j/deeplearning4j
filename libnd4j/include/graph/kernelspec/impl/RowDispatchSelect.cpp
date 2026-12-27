@@ -61,6 +61,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 
@@ -16154,7 +16155,7 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
   // splice its O(N log N) GPU RowGraph flat into this graph (back-to-front so earlier node indices stay
   // valid) and re-walk once.
   if (expandLargeIndexed) {
-    RowGraph expanded = graph;
+    std::optional<RowGraph> expanded;
     bool anyExpanded = false;
     for (size_t i = n; i-- > 0;) {
       const RowGraphNode& node = graph.nodes[i];
@@ -16180,13 +16181,16 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
                                                : matmulScratchOperand(rec.shape, rec.type);
             RowGraph sub;
             if (large_indexed::buildLargeSegmentRowGraph(rec.operands, outOp, km, rec.type, sub)) {
-              expanded = large_indexed::spliceSubgraphIntoRowGraph(expanded, i, sub);
+              if (!expanded) expanded = graph;
+              *expanded = large_indexed::spliceSubgraphIntoRowGraph(*expanded, i, sub);
               anyExpanded = true;
             }
           }
         }
       } else if (rec.family == RowGraphNodeFamily::ROW_CALL) {
-        const KernelSpec* nodeRow = KernelSpecRegistry::getInstance().find(node.rowName);
+        const KernelSpec* nodeRow =
+            nodeCalls[i].resolvedRow != nullptr ? nodeCalls[i].resolvedRow
+                                                : KernelSpecRegistry::getInstance().find(node.rowName);
         if (nodeRow != nullptr && isScatterIndexRow(nodeRow)) {
           RowDispatch probe;
           probe.row = nodeRow;
@@ -16204,7 +16208,8 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
           if (!prog.supported() && prog.reason.find("past its bound of ") != std::string::npos) {
             RowGraph sub;
             if (large_indexed::buildLargeScatterIndexRowGraph(probe.slot, nodeRow->indexMovement, sub)) {
-              expanded = large_indexed::spliceSubgraphIntoRowGraph(expanded, i, sub);
+              if (!expanded) expanded = graph;
+              *expanded = large_indexed::spliceSubgraphIntoRowGraph(*expanded, i, sub);
               anyExpanded = true;
             }
           }
@@ -16212,7 +16217,7 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
       }
     }
     if (anyExpanded) {
-      describeRowGraphNodes(d, row, expanded, /*expandLargeIndexed=*/false);
+      describeRowGraphNodes(d, row, *expanded, /*expandLargeIndexed=*/false);
       return;
     }
   }
@@ -16507,9 +16512,216 @@ void viewStorageCopyFp8Operands(SlotDescriptor& slot) {
   for (SlotOperand& output : slot.outputs)
     if (isFp8StorageType(operandLiveType(output))) viewAsBytes(output);
 }
+void appendDeviceProfileBinaryKey_(std::string& out, const DeviceProfile& dev) {
+  auto appendBytes = [&](const void* ptr, size_t n) { out.append(static_cast<const char*>(ptr), n); };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendStr = [&](const std::string& s) {
+    const uint32_t len = static_cast<uint32_t>(s.size());
+    appendPod(len);
+    if (len > 0) out.append(s.data(), len);
+  };
+  auto appendTypes = [&](const std::vector<DataType>& ts) {
+    const uint32_t n = static_cast<uint32_t>(ts.size());
+    appendPod(n);
+    if (n > 0) appendBytes(ts.data(), n * sizeof(DataType));
+  };
+  appendStr(dev.engine);
+  appendStr(dev.deviceId);
+  appendStr(dev.acceleratorName);
+  appendPod(dev.ordinal);
+  appendTypes(dev.storageTypes);
+  appendTypes(dev.computeTypes);
+  const uint32_t capBits =
+      (dev.fp16 ? (1u << 0) : 0u) | (dev.bf16 ? (1u << 1) : 0u) | (dev.fp8 ? (1u << 2) : 0u) |
+      (dev.fp64 ? (1u << 3) : 0u) | (dev.int64 ? (1u << 4) : 0u) | (dev.int8 ? (1u << 5) : 0u) |
+      (dev.storage16 ? (1u << 6) : 0u) | (dev.storage8 ? (1u << 7) : 0u) | (dev.int8Dot ? (1u << 8) : 0u) |
+      (dev.subgroups ? (1u << 9) : 0u) | (dev.atomics ? (1u << 10) : 0u) | (dev.hostMemory ? (1u << 11) : 0u) |
+      (dev.mapExtentsFromShapeTable ? (1u << 12) : 0u) |
+      (dev.floatEnvironment.arithmeticPreservesSubnormals ? (1u << 13) : 0u) |
+      (dev.floatEnvironment.comparisonsPreserveSubnormals ? (1u << 14) : 0u) |
+      (dev.floatEnvironment.conversionsPreserveSubnormals ? (1u << 15) : 0u) |
+      (dev.floatEnvironment.halfConversionsPreserveSubnormals ? (1u << 16) : 0u) |
+      (dev.floatEnvironment.bfloat16ConversionsPreserveSubnormals ? (1u << 17) : 0u) |
+      (dev.floatEnvironment.preservesSignedZero ? (1u << 18) : 0u) |
+      (dev.floatEnvironment.preservesInfNan ? (1u << 19) : 0u);
+  appendPod(capBits);
+  appendPod(dev.subgroupSize);
+  appendPod(dev.maxWorkgroupSize);
+  appendPod(dev.maxGroupCountX);
+  appendPod(dev.sharedMemoryBytes);
+  appendPod(dev.fusedWorkingSetBytes);
+  appendPod(dev.registerFileBytes);
+  appendPod(dev.maxScanTileWidth);
+  appendPod(dev.maxFusedOps);
+  appendPod(dev.positionsPerProgram);
+  appendTypes(dev.matrixUnitTypes);
+  appendTypes(dev.atomicTypes);
+  const uint32_t nQuant = static_cast<uint32_t>(dev.quantizedFormats.size());
+  appendPod(nQuant);
+  if (nQuant > 0) appendBytes(dev.quantizedFormats.data(), nQuant * sizeof(QuantFormat));
+  const uint32_t nApis = static_cast<uint32_t>(dev.apis.size());
+  appendPod(nApis);
+  for (const DeviceApi& api : dev.apis) {
+    appendStr(api.name);
+    appendPod(api.revision);
+  }
+}
+
+bool buildPureDispatchSlotKey_(const SlotDescriptor& sl, const KernelSpec* row, const DeviceProfile* activeDev,
+                               std::string& keyOut) {
+  if (row == nullptr || sl.resolvedRow != nullptr || !sl.rejection.empty() ||
+      sl.opName == "fused_elementwise_chain" || sl.flags.ltEpilogueType != 0 || sl.flags.ltEpilogueMember != 0 ||
+      sl.fusedChain.isFusedChainHead || sl.fusedChain.fusedChainLength != 0 || sl.fusedChain.isFusedChainTail) {
+    return false;
+  }
+  size_t totalVals = 0;
+  for (const SlotOperand& op : sl.inputs) {
+    totalVals += op.values.size();
+    if (totalVals > 64u) return false;
+  }
+  for (const SlotOperand& op : sl.outputs) {
+    totalVals += op.values.size();
+    if (totalVals > 64u) return false;
+  }
+  keyOut.clear();
+  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  };
+  auto appendStr = [&](const std::string& str) {
+    const uint32_t n = static_cast<uint32_t>(str.size());
+    appendPod(n);
+    if (n > 0) keyOut.append(str.data(), n);
+  };
+  // Canonicalize wired operand IDs into 1-based equivalence classes (0 for unwired) so
+  // repeated transformer layers share the exact same key while preserving in-place aliasing
+  // (e.g. x.id != kUnwiredOperand && x.id == z.id).
+  LongType seenIds[64];
+  int numSeen = 0;
+  auto canonicalId = [&](LongType id) -> int {
+    if (id == SlotOperand::kUnwiredOperand) return 0;
+    for (int i = 0; i < numSeen; ++i)
+      if (seenIds[i] == id) return i + 1;
+    if (numSeen >= 64) return -1;
+    seenIds[numSeen] = id;
+    return ++numSeen;
+  };
+  auto appendOperand = [&](const SlotOperand& op) -> bool {
+    const int cid = canonicalId(op.id);
+    if (cid < 0) return false;
+    appendPod(cid);
+    appendPod(op.role);
+    appendPod(op.inputRole);
+    appendPod(op.type);
+    appendPod(op.liveType);
+    appendPod(op.offset);
+    appendPod(op.order);
+    appendPod(op.quantFormat);
+    const uint8_t flags =
+        (op.flaggedEmpty ? 1u : 0u) | (op.valuesKnown ? 2u : 0u) | (op.valuesKeyed ? 4u : 0u) |
+        (op.valuesPending ? 8u : 0u) | (op.keyedRangeKnown ? 16u : 0u);
+    appendPod(flags);
+    const uint32_t nShape = static_cast<uint32_t>(op.shape.size());
+    appendPod(nShape);
+    if (nShape > 0) appendBytes(op.shape.data(), nShape * sizeof(LongType));
+    const uint32_t nStrides = static_cast<uint32_t>(op.strides.size());
+    appendPod(nStrides);
+    if (nStrides > 0) appendBytes(op.strides.data(), nStrides * sizeof(LongType));
+    const uint32_t nVals = static_cast<uint32_t>(op.values.size());
+    appendPod(nVals);
+    for (double v : op.values) appendDouble(v);
+    if (op.keyedRangeKnown) {
+      appendDouble(op.keyedMin);
+      appendDouble(op.keyedMax);
+    }
+    return true;
+  };
+  appendPod(row);
+  appendPod(sl.opHash);
+  appendPod(sl.legacyFamily);
+  appendPod(sl.legacyOpNum);
+  appendPod(sl.opTraits);
+  appendStr(sl.opName);
+  const uint8_t flagBits =
+      (sl.flags.outputShapeDependsOnInputValues ? 1u : 0u) | (sl.flags.needsIntLongSync ? 2u : 0u) |
+      (sl.flags.isCustomOp ? 4u : 0u) | (sl.flags.inPlaceFused ? 8u : 0u) | (sl.flags.isDynamicShape ? 16u : 0u);
+  appendPod(flagBits);
+  appendPod(sl.flags.inPlaceFusedInputIdx);
+  appendPod(sl.flags.structuralIArgCount);
+  appendPod(sl.flags.priorOutputInputs);
+  const uint32_t nOpt = static_cast<uint32_t>(sl.optionalOutputs.size());
+  appendPod(nOpt);
+  if (nOpt > 0) appendBytes(sl.optionalOutputs.data(), nOpt);
+  const uint32_t nSame = static_cast<uint32_t>(sl.sameInputViews.size());
+  appendPod(nSame);
+  for (const auto& p : sl.sameInputViews) {
+    appendPod(p.first);
+    appendPod(p.second);
+  }
+  const uint32_t nI = static_cast<uint32_t>(sl.iArgs.size());
+  appendPod(nI);
+  if (nI > 0) appendBytes(sl.iArgs.data(), nI * sizeof(LongType));
+  const uint32_t nT = static_cast<uint32_t>(sl.tArgs.size());
+  appendPod(nT);
+  for (double tv : sl.tArgs) appendDouble(tv);
+  const uint32_t nB = static_cast<uint32_t>(sl.bArgs.size());
+  appendPod(nB);
+  if (nB > 0) appendBytes(sl.bArgs.data(), nB);
+  const uint32_t nD = static_cast<uint32_t>(sl.dArgs.size());
+  appendPod(nD);
+  if (nD > 0) appendBytes(sl.dArgs.data(), nD * sizeof(DataType));
+  const uint32_t nS = static_cast<uint32_t>(sl.sArgs.size());
+  appendPod(nS);
+  for (const std::string& sv : sl.sArgs) appendStr(sv);
+  const uint32_t nIn = static_cast<uint32_t>(sl.inputs.size());
+  appendPod(nIn);
+  for (const SlotOperand& inOp : sl.inputs)
+    if (!appendOperand(inOp)) return false;
+  const uint32_t nOut = static_cast<uint32_t>(sl.outputs.size());
+  appendPod(nOut);
+  for (const SlotOperand& outOp : sl.outputs)
+    if (!appendOperand(outOp)) return false;
+  appendDeviceProfileBinaryKey_(keyOut, sl.device);
+  const uint8_t hasActiveDev = activeDev != nullptr ? 1u : 0u;
+  appendPod(hasActiveDev);
+  if (activeDev != nullptr) appendDeviceProfileBinaryKey_(keyOut, *activeDev);
+  return true;
+}
+
+struct PureDispatchSlotCache {
+  std::mutex mutex;
+  std::unordered_map<std::string, RowDispatch> entries;
+};
+
+PureDispatchSlotCache& pureDispatchSlotCache_() {
+  static auto* const instance = new PureDispatchSlotCache();
+  return *instance;
+}
+
 }  // namespace
 
 RowDispatch dispatchSlot(const SlotDescriptor& slot) {
+  const KernelSpec* resolvedRow = (slot.resolvedRow == nullptr && slot.rejection.empty()) ? slotRow(slot) : nullptr;
+  thread_local std::string tlsDispatchKey;
+  const bool cacheEligible =
+      resolvedRow != nullptr && buildPureDispatchSlotKey_(slot, resolvedRow, activeAdmissionDevice(), tlsDispatchKey);
+  if (cacheEligible) {
+    auto& cache = pureDispatchSlotCache_();
+    std::lock_guard<std::mutex> lk(cache.mutex);
+    auto it = cache.entries.find(tlsDispatchKey);
+    if (it != cache.entries.end()) {
+      RowDispatch out = it->second;
+      for (size_t i = 0; i < slot.inputs.size() && i < out.slot.inputs.size(); ++i)
+        out.slot.inputs[i].id = slot.inputs[i].id;
+      for (size_t i = 0; i < slot.outputs.size() && i < out.slot.outputs.size(); ++i)
+        out.slot.outputs[i].id = slot.outputs[i].id;
+      out.slot.compilation = slot.compilation;
+      return out;
+    }
+  }
   RowDispatch d;
   d.slot = slot;
   if (slotRefused(d)) return d;
@@ -16519,7 +16731,7 @@ RowDispatch dispatchSlot(const SlotDescriptor& slot) {
   // doc comment) -- never consulted when set, so a transient row's default
   // opHash==0/legacyFamily==LEGACY_NOT_SET identity never risks resolving to
   // (or colliding with) an unrelated registered row.
-  d.row = slotRow(slot);
+  d.row = resolvedRow != nullptr ? resolvedRow : slotRow(slot);
   if (d.row == nullptr) {
     d.nativeReason = "no KernelSpec row describes " + (slot.opName.empty() ? std::string("the op") : slot.opName);
     markUndescribed(d);
@@ -16528,7 +16740,14 @@ RowDispatch dispatchSlot(const SlotDescriptor& slot) {
   d.programSpec = d.row;
   selectProgram(d);
   applyRowTyping(d);
-  return finishDispatch(d);
+  RowDispatch result = finishDispatch(d);
+  if (cacheEligible) {
+    auto& cache = pureDispatchSlotCache_();
+    std::lock_guard<std::mutex> lk(cache.mutex);
+    if (cache.entries.size() >= 2048u) cache.entries.clear();
+    cache.entries.emplace(tlsDispatchKey, result);
+  }
+  return result;
 }
 
 RowDispatch dispatchRowGraph(const SlotDescriptor& slot, const KernelSpec& spec, const RowGraph& graph) {
