@@ -3182,6 +3182,7 @@ void autoregressiveDecode(
                          config->numConvStatePairs, step);
             for (int s = 0; s < config->numConvStatePairs; s++) {
                 int outIdx = config->convStateOutputIndices[s];
+                if (outIdx == -2) continue;  // Round 155B: in-place QSA cache updated directly inside op
                 int extIdx = config->convStateExtIndices[s];
                 if (s == 0 && step < 4) {
                     bool valid = outIdx >= 0 && outIdx < numPlanOutputs && planOutputs[outIdx] != nullptr
@@ -3457,6 +3458,7 @@ void autoregressiveDecode(
                                 && config->convStateOutputIndices != nullptr) {
                             for (int s = 0; s < config->numConvStatePairs; s++) {
                                 int outIdx = config->convStateOutputIndices[s];
+                                if (outIdx == -2) continue;  // Round 155B: in-place QSA cache updated directly inside op
                                 int extIdx = config->convStateExtIndices[s];
                                 REQUIRE_TRUE(outIdx >= 0 && outIdx < numPlanOutputs
                                                  && extIdx >= 0 && extIdx < numExtInputs,

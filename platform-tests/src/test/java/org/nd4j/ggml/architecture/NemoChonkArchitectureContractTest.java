@@ -119,6 +119,7 @@ public class NemoChonkArchitectureContractTest {
 
     @BeforeEach
     void seed() {
+        Nd4j.getEnvironment().setCublasTf32Enabled(false);
         Nd4j.getRandom().setSeed(20261225L);
     }
 
@@ -906,6 +907,226 @@ public class NemoChonkArchitectureContractTest {
         INDArray aliasedLogits = aliasedGraph.outputSingle(feed, "logits");
         double diff = Transforms.abs(canonicalLogits.sub(aliasedLogits)).maxNumber().doubleValue();
         assertTrue(diff < 1e-5, "Aliased NemoChonk GGUF names must match canonical logits, max diff=" + diff);
+    }
+
+    @Test
+    @DisplayName("Round 155: Zero-copy in-place dsa_lightning_indexer QSA cache in GenerationPipeline + Qwen4 topK(6144,1024) + Q8_0/Q6_K M=4,5 parity")
+    void testRound155InPlaceDsaQsaCacheAndTopK6144AndSpeculativeQMatMulParity() throws Exception {
+        // 1. Round 155B: End-to-end GenerationPipeline with in-place past_qsa_k_cache (iArg(1)=1, outIdx=-2)
+        FixtureData fixture = buildFixture("score", 0.0f, false, false);
+        GGMLMetadata meta = buildGgufMetadata("score", 0.0f, false);
+        ConversionOptions opts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        Map<String, INDArray> refW = new LinkedHashMap<>();
+        Map<String, INDArray> pipeW = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : fixture.ggufWeights.entrySet()) {
+            refW.put(e.getKey(), e.getValue().dup('c'));
+            pipeW.put(e.getKey(), e.getValue().dup('c'));
+        }
+        // Zero EOS row (VOCAB-1) so greedy decode exercises all 10 steps cleanly
+        refW.get("output.weight").putRow(VOCAB - 1, Nd4j.zeros(DataType.FLOAT, DIM));
+        pipeW.get("output.weight").putRow(VOCAB - 1, Nd4j.zeros(DataType.FLOAT, DIM));
+
+        NemoChonkArchitecture arch = new NemoChonkArchitecture();
+        SameDiff sdRef = arch.buildGraph(meta, refW, opts);
+        SameDiff sdPipe = arch.buildGraph(meta, pipeW, opts);
+
+        int maxKv = 24;
+        int numSteps = 10;
+        int[] promptIds = new int[]{1, 3, 7, 2};
+        Map<String, Integer> vocabMap = new java.util.HashMap<>();
+        for (int i = 0; i < VOCAB; i++) vocabMap.put("t" + i, i);
+        org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer tok = new org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer() {
+            @Override
+            public org.eclipse.deeplearning4j.llm.tokenizer.Encoding encode(String text, boolean addSpecialTokens) {
+                return org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder()
+                        .ids(promptIds).tokens(new String[]{"t1", "t3", "t7", "t2"})
+                        .attentionMask(new int[]{1, 1, 1, 1}).build();
+            }
+            @Override
+            public List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+                List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> out = new java.util.ArrayList<>();
+                for (String t : texts) out.add(encode(t, addSpecialTokens));
+                return out;
+            }
+            @Override public String decode(int[] ids, boolean skipSpecialTokens) { return Arrays.toString(ids); }
+            @Override
+            public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                List<String> out = new java.util.ArrayList<>();
+                for (int[] ids : idsBatch) out.add(decode(ids, skipSpecialTokens));
+                return out;
+            }
+            @Override public int getVocabSize() { return VOCAB; }
+            @Override public Integer getTokenId(String token) { return vocabMap.get(token); }
+            @Override public String getToken(int id) { return (id >= 0 && id < VOCAB) ? ("t" + id) : null; }
+            @Override public Map<String, Integer> getVocab() { return vocabMap; }
+            @Override public int getPadTokenId() { return 0; }
+            @Override public int getBosTokenId() { return 1; }
+            @Override public int getEosTokenId() { return VOCAB - 1; }
+            @Override public int getUnkTokenId() { return 0; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() {}
+        };
+
+        // Pure functional out-of-place step-by-step reference (iArg(1) NOT set on sdRef!)
+        int prefillLen = promptIds.length;
+        int[] refTokens = new int[numSteps];
+        INDArray kvK = Nd4j.zeros(DataType.FLOAT, 1, maxKv, 1, HEAD_DIM);
+        INDArray kvV = Nd4j.zeros(DataType.FLOAT, 1, maxKv, 1, HEAD_DIM);
+        INDArray gdnState = Nd4j.zeros(DataType.FLOAT, 1, GDP_HEADS, GDP_QK_DIM, GDP_V_DIM);
+        int convCh = GDP_HEADS * GDP_QK_DIM + HOUSEHOLDER * GDP_HEADS * GDP_QK_DIM + HOUSEHOLDER * GDP_HEADS * GDP_V_DIM;
+        INDArray convState = Nd4j.zeros(DataType.FLOAT, 1, convCh, GDP_CONV_K - 1);
+        INDArray qsaK = Nd4j.zeros(DataType.FLOAT, 1, maxKv, IDX_DIM);
+        Map<String, INDArray> preFeed = new java.util.HashMap<>();
+        preFeed.put("input_ids", Nd4j.createFromArray(new long[][]{{1, 3, 7, 2}}));
+        preFeed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        preFeed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        preFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        preFeed.put("_causal_mask", org.eclipse.deeplearning4j.llm.generation.DecoderInputBuilder
+                .buildInGraphCausalMask(prefillLen, maxKv, DataType.FLOAT));
+        preFeed.put("past_gdn_state.0", gdnState);
+        preFeed.put("past_conv_state.0", convState);
+        preFeed.put("past_key_values.1.key", kvK);
+        preFeed.put("past_key_values.1.value", kvV);
+        preFeed.put("past_qsa_k_cache.1", qsaK);
+        Map<String, INDArray> preOut = sdRef.output(preFeed, "logits", "gdn_state_out_0", "conv_state_out_0", "qsa_k_cache_out_1");
+        refTokens[0] = preOut.get("logits").get(
+                org.nd4j.linalg.indexing.NDArrayIndex.point(0),
+                org.nd4j.linalg.indexing.NDArrayIndex.point(prefillLen - 1),
+                org.nd4j.linalg.indexing.NDArrayIndex.all()).argMax(0).getInt(0);
+        INDArray curGdn = preOut.get("gdn_state_out_0");
+        INDArray curConv = preOut.get("conv_state_out_0");
+        INDArray curQsa = preOut.get("qsa_k_cache_out_1");
+        for (int t = 1; t < numSteps; t++) {
+            int pos = prefillLen + t - 1;
+            Map<String, INDArray> stepFeed = new java.util.HashMap<>();
+            stepFeed.put("input_ids", Nd4j.createFromArray(new long[][]{{refTokens[t - 1]}}));
+            stepFeed.put("position_offset", Nd4j.scalar(DataType.INT64, (long) pos));
+            stepFeed.put("cache_position", Nd4j.scalar(DataType.INT64, (long) pos));
+            stepFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 1L));
+            float[] mRow = new float[maxKv];
+            for (int k = 0; k < maxKv; k++) mRow[k] = (k <= pos) ? 0.0f : -1.0e9f;
+            stepFeed.put("_causal_mask", Nd4j.create(mRow, new long[]{1, 1, 1, maxKv}, 'c'));
+            stepFeed.put("past_gdn_state.0", curGdn);
+            stepFeed.put("past_conv_state.0", curConv);
+            stepFeed.put("past_key_values.1.key", kvK);
+            stepFeed.put("past_key_values.1.value", kvV);
+            stepFeed.put("past_qsa_k_cache.1", curQsa);
+            Map<String, INDArray> stepOut = sdRef.output(stepFeed, "logits", "gdn_state_out_0", "conv_state_out_0", "qsa_k_cache_out_1");
+            refTokens[t] = stepOut.get("logits").get(
+                    org.nd4j.linalg.indexing.NDArrayIndex.point(0),
+                    org.nd4j.linalg.indexing.NDArrayIndex.point(0),
+                    org.nd4j.linalg.indexing.NDArrayIndex.all()).argMax(0).getInt(0);
+            curGdn = stepOut.get("gdn_state_out_0");
+            curConv = stepOut.get("conv_state_out_0");
+            curQsa = stepOut.get("qsa_k_cache_out_1");
+        }
+
+        // Native GenerationPipeline with Round 155B in-place dsa_lightning_indexer QSA cache
+        sdPipe.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig pipeCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                        .decoder(sdPipe).tokenizer(tok)
+                        .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                        .maxPrefillLength(8).maxKvCacheLength(maxKv).maxNewTokens(numSteps)
+                        .maxSpeculativeTokens(0)
+                        .graphOptimizerEnabled(true)
+                        .dspEnabled(true).build();
+        try (org.eclipse.deeplearning4j.llm.generation.GenerationPipeline pipeline =
+                     org.eclipse.deeplearning4j.llm.generation.GenerationPipeline.create(pipeCfg)) {
+            int[] oneShot = pipeline.generate("hi", numSteps).getTokenIds();
+            org.junit.jupiter.api.Assertions.assertArrayEquals(refTokens, oneShot,
+                    "Round 155B in-place QSA cache one-shot tokens must match functional reference bit-for-bit");
+            try (org.eclipse.deeplearning4j.llm.generation.GenerationPipeline.GenerationSession sess =
+                         pipeline.startSession("hi", maxKv)) {
+                int[] p1 = sess.generate(5).getTokenIds();
+                int[] p2 = sess.continueGeneration(5).getTokenIds();
+                int[] combined = new int[p1.length + p2.length];
+                System.arraycopy(p1, 0, combined, 0, p1.length);
+                System.arraycopy(p2, 0, combined, p1.length, p2.length);
+                org.junit.jupiter.api.Assertions.assertArrayEquals(refTokens, combined,
+                        "Round 155B in-place QSA cache multi-turn tokens must match functional reference bit-for-bit");
+            }
+        }
+
+        // 2. Round 155C: topKRowsCuda warp-coalesced 32-bit histogram on Qwen4 QSA shape (5 x 6144, 98% -1e9 masked, k=1024)
+        Random rng = new Random(155L);
+        int rows = 5, width = 6144, kSel = 1024;
+        float[] tkRaw = new float[rows * width];
+        Arrays.fill(tkRaw, -1.0e9f);
+        for (int r = 0; r < rows; r++) {
+            for (int c = 0; c < 150 + r; c++) {
+                tkRaw[r * width + c] = (float) ((rng.nextDouble() - 0.5) * 10.0);
+            }
+        }
+        INDArray tkIn = Nd4j.createFromArray(tkRaw).reshape('c', rows, width);
+        for (boolean sorted : new boolean[]{false, true}) {
+            INDArray vals = Nd4j.createUninitialized(DataType.FLOAT, new long[]{rows, kSel}, 'c');
+            INDArray idxs = Nd4j.createUninitialized(DataType.INT64, new long[]{rows, kSel}, 'c');
+            Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("top_k")
+                    .addInputs(tkIn).addOutputs(vals, idxs)
+                    .addIntegerArguments(kSel).addBooleanArguments(sorted).build());
+            float[] gotV = vals.data().asFloat();
+            long[] gotI = idxs.data().asLong();
+            for (int r = 0; r < rows; r++) {
+                Integer[] ord = new Integer[width];
+                for (int c = 0; c < width; c++) ord[c] = c;
+                final int rr = r;
+                Arrays.sort(ord, (a, b) -> {
+                    int cmp = Float.compare(tkRaw[rr * width + b], tkRaw[rr * width + a]);
+                    return cmp != 0 ? cmp : Integer.compare(a, b);
+                });
+                if (sorted) {
+                    for (int j = 0; j < kSel; j++) {
+                        assertEquals(ord[j].longValue(), gotI[r * kSel + j], "top_k 6144 sorted idx r=" + r + " j=" + j);
+                        assertEquals(tkRaw[r * width + ord[j]], gotV[r * kSel + j], 0.0f);
+                    }
+                } else {
+                    int[] topSet = new int[kSel];
+                    for (int j = 0; j < kSel; j++) topSet[j] = ord[j];
+                    Arrays.sort(topSet);
+                    for (int j = 0; j < kSel; j++) {
+                        assertEquals((long) topSet[j], gotI[r * kSel + j], "top_k 6144 unsorted idx r=" + r + " j=" + j);
+                        assertEquals(tkRaw[r * width + topSet[j]], gotV[r * kSel + j], 0.0f);
+                    }
+                }
+            }
+        }
+
+        // 3. Round 155A: Q8_0 and Q6_K WarpKernel BM=4,5 (speculative verify M=K+1) BF16 -> FP32 & BF16 parity
+        int N = 64, K = 1024;
+        INDArray wDense = Nd4j.randn(DataType.FLOAT, N, K).mul(0.05f);
+        byte[] q8Bytes = org.nd4j.ggml.quantization.QuantizerFactory.quantize(wDense, GGMLDataType.GGML_TYPE_Q8_0);
+        byte[] q6Bytes = org.nd4j.ggml.quantization.QuantizerFactory.quantize(wDense, GGMLDataType.GGML_TYPE_Q6_K);
+        INDArray wQ8 = Nd4j.createFromArray(q8Bytes);
+        INDArray wQ6 = Nd4j.createFromArray(q6Bytes);
+        INDArray wQ8Ref = Nd4j.createFromArray(
+                new org.nd4j.ggml.quantization.Q8_0Dequantizer().dequantize(q8Bytes, (long) N * K)).reshape('c', N, K);
+        INDArray wQ6Ref = Nd4j.createFromArray(
+                new org.nd4j.ggml.quantization.Q6_KDequantizer().dequantize(q6Bytes, (long) N * K)).reshape('c', N, K);
+        for (int M : new int[]{4, 5}) {
+            INDArray actBf16 = Nd4j.randn(DataType.FLOAT, M, K).mul(0.2f).castTo(DataType.BFLOAT16);
+            INDArray actF = actBf16.castTo(DataType.FLOAT);
+            INDArray ref8 = actF.mmul(wQ8Ref.transpose());
+            INDArray ref6 = actF.mmul(wQ6Ref.transpose());
+            for (DataType outDt : new DataType[]{DataType.FLOAT, DataType.BFLOAT16}) {
+                int outCode = outDt == DataType.FLOAT ? 0 : 2;
+                INDArray out8 = Nd4j.createUninitialized(outDt, new long[]{M, N}, 'c');
+                Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("ggml_qmatmul")
+                        .addInputs(actBf16, wQ8).addOutputs(out8)
+                        .addIntegerArguments(GGMLDataType.GGML_TYPE_Q8_0.toGgmlQuantType(), N, K, outCode).build());
+                double maxDiff8 = Transforms.abs(out8.castTo(DataType.FLOAT).sub(ref8)).maxNumber().doubleValue();
+                assertTrue(maxDiff8 < (outDt == DataType.FLOAT ? 1e-3 : 2e-2),
+                        "Round 155A Q8_0 M=" + M + " out=" + outDt + " maxDiff=" + maxDiff8);
+
+                INDArray out6 = Nd4j.createUninitialized(outDt, new long[]{M, N}, 'c');
+                Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("ggml_qmatmul")
+                        .addInputs(actBf16, wQ6).addOutputs(out6)
+                        .addIntegerArguments(GGMLDataType.GGML_TYPE_Q6_K.toGgmlQuantType(), N, K, outCode).build());
+                double maxDiff6 = Transforms.abs(out6.castTo(DataType.FLOAT).sub(ref6)).maxNumber().doubleValue();
+                assertTrue(maxDiff6 < (outDt == DataType.FLOAT ? 1e-3 : 2e-2),
+                        "Round 155A Q6_K M=" + M + " out=" + outDt + " maxDiff=" + maxDiff6);
+            }
+        }
     }
 
     private static void writeLeInt(ByteArrayOutputStream out, int v) {

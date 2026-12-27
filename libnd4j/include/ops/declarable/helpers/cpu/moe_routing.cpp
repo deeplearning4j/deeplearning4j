@@ -965,14 +965,27 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
     const DataType kOutDt = qsaKCacheOut->dataType();
     const bool maskHasBatch = (causalMask->sizeAt(0) == B);
 
-    // 1. Update qsaKCacheOut
-    for (LongType b = 0; b < B; ++b) {
-        for (LongType k = 0; k < Tk; ++k) {
-            const bool isNew = (k >= cachePos && k < cachePos + Tq);
-            for (LongType d = 0; d < Didx; ++d) {
-                float val = isNew ? moeCpuReadF(kBuf, kDt, ((b * Tq + (k - cachePos)) * Didx) + d)
-                                  : moeCpuReadF(pastBuf, pastDt, ((b * Tk + k) * Didx) + d);
-                moeCpuWriteF(kOutBuf, kOutDt, ((b * Tk + k) * Didx) + d, val);
+    // 1. Update qsaKCacheOut (in-place fast path writes only [cachePos, cachePos + Tq))
+    if (pastBuf == kOutBuf && pastDt == kOutDt) {
+        const LongType kBegin = cachePos > 0 ? cachePos : 0;
+        const LongType kEnd = (cachePos + Tq) < Tk ? (cachePos + Tq) : Tk;
+        for (LongType b = 0; b < B; ++b) {
+            for (LongType k = kBegin; k < kEnd; ++k) {
+                for (LongType d = 0; d < Didx; ++d) {
+                    float val = moeCpuReadF(kBuf, kDt, ((b * Tq + (k - cachePos)) * Didx) + d);
+                    moeCpuWriteF(kOutBuf, kOutDt, ((b * Tk + k) * Didx) + d, val);
+                }
+            }
+        }
+    } else {
+        for (LongType b = 0; b < B; ++b) {
+            for (LongType k = 0; k < Tk; ++k) {
+                const bool isNew = (k >= cachePos && k < cachePos + Tq);
+                for (LongType d = 0; d < Didx; ++d) {
+                    float val = isNew ? moeCpuReadF(kBuf, kDt, ((b * Tq + (k - cachePos)) * Didx) + d)
+                                      : moeCpuReadF(pastBuf, pastDt, ((b * Tk + k) * Didx) + d);
+                    moeCpuWriteF(kOutBuf, kOutDt, ((b * Tk + k) * Didx) + d, val);
+                }
             }
         }
     }

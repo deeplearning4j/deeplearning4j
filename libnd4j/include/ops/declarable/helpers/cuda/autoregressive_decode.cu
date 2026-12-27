@@ -5211,6 +5211,9 @@ void autoregressiveDecode(
     if (config->numConvStatePairs > 0 && config->convStateExtIndices != nullptr
         && config->mtpPrefixSelectMode != 0) {
         for (int s = 0; s < config->numConvStatePairs; ++s) {
+            if (config->convStateOutputIndices != nullptr && config->convStateOutputIndices[s] == -2) {
+                continue;  // In-place caller-owned state (e.g. dsa_lightning_indexer iArg(1)=1): already updated on GPU
+            }
             const int extIdx = config->convStateExtIndices[s];
             bool covered = false;
             for (int p = 0; p < config->mtpPrefixConvLayerCount && !covered; ++p) {
@@ -6295,6 +6298,11 @@ void autoregressiveDecode(
                 && config->convStateOutputIndices != nullptr) {
                 for (int s = 0; s < config->numConvStatePairs; s++) {
                     int outIdx = config->convStateOutputIndices[s];
+                    if (outIdx == -2) {
+                        // Round 155B: In-place caller-owned QSA indexer K-cache updated directly
+                        // inside dsa_lightning_indexer (iArg(1) == 1); skip redundant D2D copy-back.
+                        continue;
+                    }
                     int extIdx = config->convStateExtIndices[s];
                     // Fail closed: same reasoning as the GDN loop above -- a silent skip
                     // would leave stale short-conv state live into the next decode step.

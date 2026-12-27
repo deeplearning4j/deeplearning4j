@@ -1035,6 +1035,10 @@ public class GenerationPipeline implements AutoCloseable {
         // whose mtp_eh_proj_4d emitted a rank-4 ggml_qmatmul directly on mtp_eh_concat [B, S, hc, 2*D].
         repairLegacyRank4MtpEhProj(decoder);
 
+        // 1a-ter. Round 155B: Zero-copy in-place past_qsa_k_cache updates on dsa_lightning_indexer
+        // layers (eliminates 2x full-cache 33.55 MB/layer D2D copies per token on 131K NemoChonk).
+        enableInPlaceDsaQsaKeyCache(decoder);
+
         // 1b. Run the complete default graph optimizer pipeline. This includes automatic
         // FP16 weight pre-casting; nd4j.optimizer.fp16=false is the explicit opt-out.
         if (config.isGraphOptimizerEnabled()) {
@@ -3397,7 +3401,9 @@ public class GenerationPipeline implements AutoCloseable {
         PleNgramHasher pleHasher = PleNgramHasher.fromGraph(decoder);
         boolean hasQsaKeyCache = false;
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-            prefillOutputNames.add(pair.outputName);
+            if (!isInPlaceQsaKeyCache(decoder, pair)) {
+                prefillOutputNames.add(pair.outputName);
+            }
             if (pair.isQsaKeyCache()) {
                 hasQsaKeyCache = true;
             }
@@ -3846,6 +3852,9 @@ public class GenerationPipeline implements AutoCloseable {
 
                     // Update recurrent state buffers in place for the next chunk / decode
                     for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+                        if (isInPlaceQsaKeyCache(decoder, pair)) {
+                            continue;  // Updated directly in place inside dsa_lightning_indexer
+                        }
                         INDArray stateOut = chunkOutputs.get(pair.outputName);
                         if (stateOut != null) {
                             INDArray existing = recurrentStateBuffers.get(pair.inputName);
@@ -4527,6 +4536,18 @@ public class GenerationPipeline implements AutoCloseable {
         recurrentStateBuffers = reuseState != null && reuseState.recurrentStateBuffers != null
                 ? reuseState.recurrentStateBuffers : new LinkedHashMap<>();
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+            if (isInPlaceQsaKeyCache(decoder, pair)) {
+                INDArray inPlaceBuf = prefillInputMap.get(pair.inputName);
+                if (inPlaceBuf != null) {
+                    INDArray existing = recurrentStateBuffers.get(pair.inputName);
+                    if (reuseState != null && existing != null && existing != inPlaceBuf) {
+                        existing.assign(inPlaceBuf);
+                    } else if (existing != inPlaceBuf) {
+                        recurrentStateBuffers.put(pair.inputName, inPlaceBuf.dup());
+                    }
+                }
+                continue;
+            }
             INDArray stateOut = prefillOutputs.get(pair.outputName);
             if (stateOut != null) {
                 INDArray existing = recurrentStateBuffers.get(pair.inputName);
@@ -4763,7 +4784,9 @@ public class GenerationPipeline implements AutoCloseable {
         decodeOutputNames.add(logitsName);
         if (includeTargetHidden) decodeOutputNames.add(TARGET_HIDDEN_STATES_NAME);
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-            decodeOutputNames.add(pair.outputName);
+            if (!isInPlaceQsaKeyCache(decoder, pair)) {
+                decodeOutputNames.add(pair.outputName);
+            }
         }
         // Packet 04: when shadow/select is explicitly requested, the checkpoint
         // outputs must be REQUESTED outputs of the verification plan the warmup
@@ -4862,6 +4885,9 @@ public class GenerationPipeline implements AutoCloseable {
         // alive until the native decode returns host-visible token/timing data.
         List<INDArray> warmupRecurrentCopyDonors = new ArrayList<>();
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
+            if (isInPlaceQsaKeyCache(decoder, pair)) {
+                continue;  // Updated directly in place inside dsa_lightning_indexer
+            }
             INDArray updated = decodeOutputs.get(pair.outputName);
             if (updated != null) {
                 INDArray buf = recurrentStateBuffers.get(pair.inputName);
@@ -5001,7 +5027,9 @@ public class GenerationPipeline implements AutoCloseable {
         List<Integer> convExtList = new ArrayList<>(), convOutList = new ArrayList<>();
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             int extIdx = resolveExtInputIdx(executor, pair.inputName);
-            int outIdx = resolveOutputIdx(executor, pair.outputName);
+            int outIdx = isInPlaceQsaKeyCache(decoder, pair)
+                    ? IN_PLACE_STATE_NO_COPY
+                    : resolveOutputIdx(executor, pair.outputName);
             if (pair.isGdn()) {
                 gdnExtList.add(extIdx);
                 gdnOutList.add(outIdx);
@@ -6200,7 +6228,9 @@ public class GenerationPipeline implements AutoCloseable {
             suffixOutputNames.add("v_heads_" + layerIdx);
         }
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-            suffixOutputNames.add(pair.outputName);
+            if (!isInPlaceQsaKeyCache(decoder, pair)) {
+                suffixOutputNames.add(pair.outputName);
+            }
         }
 
         log.info("[PrefixCache] Suffix prefill: suffixLen={} matchedLen={} maxKvLen={} inputs={}",
@@ -6400,7 +6430,9 @@ public class GenerationPipeline implements AutoCloseable {
         List<String> decodeOutputNames = new ArrayList<>();
         decodeOutputNames.add(logitsName);
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
-            decodeOutputNames.add(pair.outputName);
+            if (!isInPlaceQsaKeyCache(decoder, pair)) {
+                decodeOutputNames.add(pair.outputName);
+            }
         }
         // Packet 04: same checkpoint-request requirement as the main warmup path -
         // the suffix warmup freezes this plan, and attachPrefixSelect resolves the
@@ -6517,7 +6549,7 @@ public class GenerationPipeline implements AutoCloseable {
         // checkpoint outputs are excluded upstream by findRecurrentStatePairs
         // (isPrefixCaptureOutput); prefix resolution (attachPrefixSelect) is a
         // separate concern and never contributes to these lists.
-        resolveRecurrentFeedbackIndices(executor, recurrentStates,
+        resolveRecurrentFeedbackIndices(decoder, executor, recurrentStates,
                 gdnExtList, gdnOutList, convExtList, convOutList);
 
         Pointer contextHandle = executor.getCachedOpContext();
@@ -9490,6 +9522,86 @@ public class GenerationPipeline implements AutoCloseable {
         log.info("[MTP-COMPAT] Rewrote legacy rank-4 ggml_qmatmul 'mtp_eh_proj_4d' input 'mtp_eh_concat' -> rank-2 '{}' [-1, {}]",
                 eh2d.name(), kDim);
         return true;
+    }
+
+    /**
+     * Sentinel passed in {@code convStateOutputIndices} to native {@code autoregressive_decode} for
+     * caller-owned state inputs updated directly in place inside the graph (e.g., {@code dsa_lightning_indexer}
+     * with {@code iArg(1) == 1}): registers the input as device-managed passthrough while skipping
+     * {@code stateCommitCopyKernel} D2D copy-back. Distinct from {@code -1}, which remains fail-closed.
+     */
+    static final int IN_PLACE_STATE_NO_COPY = -2;
+
+    /**
+     * Round 155B: Enable zero-copy in-place {@code past_qsa_k_cache.*} updates on every
+     * {@code dsa_lightning_indexer} op whose output 0 ({@code qsa_k_cache_out_*}) has no in-graph
+     * consumers. Works on already-staged {@code .sdz} models without re-import: avoids both
+     * {@code dsaUpdateQsaKCacheVec128Kernel} full-cache copy and {@code stateCommitCopyKernel} copy-back
+     * (4.58 ms/token saved on 131K NemoChonk-95B) and shrinks dummy output 0 to shape {@code [1]}.
+     */
+    static int enableInPlaceDsaQsaKeyCache(SameDiff sd) {
+        if (sd == null || sd.getOps() == null) {
+            return 0;
+        }
+        int enabled = 0;
+        for (SameDiffOp op : sd.getOps().values()) {
+            if (op == null || op.getOp() == null || !"dsa_lightning_indexer".equals(op.getOp().opName())) {
+                continue;
+            }
+            if (!(op.getOp() instanceof CustomOp)) {
+                continue;
+            }
+            List<String> inputs = op.getInputsToOp();
+            List<String> outputs = op.getOutputsOfOp();
+            if (inputs == null || inputs.size() < 6 || outputs == null || outputs.isEmpty()) {
+                continue;
+            }
+            String pastName = inputs.get(3);
+            if (pastName == null || !pastName.startsWith("past_qsa_k_cache.")) {
+                continue;
+            }
+            String outName = outputs.get(0);
+            Variable outVar = sd.getVariables().get(outName);
+            if (outVar != null && outVar.getInputsForOp() != null && !outVar.getInputsForOp().isEmpty()) {
+                continue;
+            }
+            CustomOp cop = (CustomOp) op.getOp();
+            long[] iArgs = cop.iArgs();
+            if (iArgs != null && iArgs.length >= 2) {
+                if (iArgs[1] == 1L) {
+                    enabled++;
+                }
+                continue;
+            }
+            if (iArgs == null || iArgs.length == 0) {
+                cop.addIArgument(0L, 1L);
+            } else {
+                cop.addIArgument(1L);
+            }
+            enabled++;
+        }
+        if (enabled > 0) {
+            log.info("[QSA-INPLACE] Enabled zero-copy in-place past_qsa_k_cache on {} dsa_lightning_indexer layer(s)",
+                    enabled);
+        }
+        return enabled;
+    }
+
+    static boolean isInPlaceQsaKeyCache(SameDiff sd, ModelIOConfig.RecurrentStatePair pair) {
+        if (sd == null || pair == null || !pair.isQsaKeyCache() || pair.outputName == null) {
+            return false;
+        }
+        Variable outVar = sd.getVariables().get(pair.outputName);
+        if (outVar == null || outVar.getOutputOfOp() == null) {
+            return false;
+        }
+        SameDiffOp op = sd.getOps().get(outVar.getOutputOfOp());
+        if (op == null || op.getOp() == null || !"dsa_lightning_indexer".equals(op.getOp().opName())
+                || !(op.getOp() instanceof CustomOp)) {
+            return false;
+        }
+        long[] iArgs = ((CustomOp) op.getOp()).iArgs();
+        return iArgs != null && iArgs.length >= 2 && iArgs[1] == 1L;
     }
 
     /**
@@ -13068,15 +13180,26 @@ public class GenerationPipeline implements AutoCloseable {
             List<ModelIOConfig.RecurrentStatePair> recurrentStates,
             List<Integer> gdnExtList, List<Integer> gdnOutList,
             List<Integer> convExtList, List<Integer> convOutList) {
+        resolveRecurrentFeedbackIndices(null, executor, recurrentStates,
+                gdnExtList, gdnOutList, convExtList, convOutList);
+    }
+
+    static void resolveRecurrentFeedbackIndices(
+            SameDiff decoder,
+            DynamicShapePlanExecutor executor,
+            List<ModelIOConfig.RecurrentStatePair> recurrentStates,
+            List<Integer> gdnExtList, List<Integer> gdnOutList,
+            List<Integer> convExtList, List<Integer> convOutList) {
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             int extIdx = resolveExtInputIdx(executor, pair.inputName);
-            int outIdx = resolveOutputIdx(executor, pair.outputName);
+            boolean inPlaceQsa = isInPlaceQsaKeyCache(decoder, pair);
+            int outIdx = inPlaceQsa ? IN_PLACE_STATE_NO_COPY : resolveOutputIdx(executor, pair.outputName);
             if (extIdx < 0) {
                 throw new IllegalStateException(
                         "Missing recurrent input index for " + pair.inputName
                         + " against the prepared target plan");
             }
-            if (outIdx < 0) {
+            if (!inPlaceQsa && outIdx < 0) {
                 throw new IllegalStateException(
                         "Missing recurrent state output index for " + pair.outputName
                         + " against the prepared target plan");
@@ -13084,7 +13207,7 @@ public class GenerationPipeline implements AutoCloseable {
             if (pair.isGdn()) {
                 gdnExtList.add(extIdx);
                 gdnOutList.add(outIdx);
-            } else if (pair.isConv()) {
+            } else if (pair.isConv() || inPlaceQsa) {
                 convExtList.add(extIdx);
                 convOutList.add(outIdx);
             } else {

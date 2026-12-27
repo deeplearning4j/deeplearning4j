@@ -331,6 +331,7 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
   X* tileValues = reinterpret_cast<X*>(tileIndices + tile);
 
   __shared__ unsigned long long histogram[256];
+  __shared__ unsigned int hist32[256];
   __shared__ LongType warpTotals[33];
   __shared__ int selectedDigit;
   __shared__ LongType selectedRemaining;
@@ -344,6 +345,11 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
   const LongType* xStride = shape::stride(xTadShapeInfo);
   const LongType* iStride = shape::stride(iTadShapeInfo);
   const LongType* zStride = shape::stride(zTadShapeInfo);
+  const bool xContig = (xRank == 1 && xStride[0] == 1);
+  const bool iContig = (iRank == 1 && iStride[0] == 1);
+  const bool zContig = (zRank == 1 && zStride[0] == 1);
+  const bool useHist32 = (tadLength <= 0x7FFFFFFFLL);
+  const int laneId = static_cast<int>(threadIdx.x) & 31;
   const bool sharedSort = needSort && k <= tile;
   const bool globalSort = needSort && k > tile;
 
@@ -358,26 +364,75 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
     LongType remaining = k;
     for (int digit = TopKKeyBytes<X>::value - 1; digit >= 0; --digit) {
       const int shift = digit * 8;
-      for (int b = threadIdx.x; b < 256; b += blockDim.x) histogram[b] = 0ULL;
-      __syncthreads();
-      for (LongType e = threadIdx.x; e < tadLength; e += blockDim.x) {
-        const uint64_t key = topKKey(x[topKOffset(e, xRank, xShape, xStride)]);
-        if ((key & prefixMask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xFFULL], 1ULL);
-      }
-      __syncthreads();
-      if (threadIdx.x == 0) {
-        LongType above = 0;
-        int chosen = 0;
-        for (int b = 255; b >= 0; --b) {
-          const LongType count = static_cast<LongType>(histogram[b]);
-          if (above + count >= remaining) {
-            chosen = b;
-            break;
+      if (useHist32) {
+        for (int b = threadIdx.x; b < 256; b += blockDim.x) hist32[b] = 0u;
+        __syncthreads();
+        const LongType loopLimit = ((tadLength + blockDim.x - 1) / blockDim.x) * blockDim.x;
+        for (LongType e = threadIdx.x; e < loopLimit; e += blockDim.x) {
+          bool match = false;
+          unsigned int bucket = 0u;
+          if (e < tadLength) {
+            const X val = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
+            const uint64_t key = topKKey(val);
+            if ((key & prefixMask) == prefix) {
+              match = true;
+              bucket = static_cast<unsigned int>((key >> shift) & 0xFFULL);
+            }
           }
-          above += count;
+          // Round 155C: Warp-coalesced 32-bit SMEM histogram collapses 32 identical-bucket lanes
+          // (e.g. masked -1e9 QSA blocks on Qwen4) into 1 atomicAdd/warp instead of 32 serialized 64-bit atomics.
+          const unsigned activeMask = __ballot_sync(0xFFFFFFFFu, match);
+          if (activeMask != 0u) {
+            const int firstLane = __ffs(activeMask) - 1;
+            const unsigned int firstBucket = __shfl_sync(0xFFFFFFFFu, bucket, firstLane);
+            const unsigned sameMask = __ballot_sync(0xFFFFFFFFu, match && (bucket == firstBucket));
+            if (sameMask == activeMask) {
+              if (laneId == firstLane) {
+                atomicAdd(&hist32[firstBucket], static_cast<unsigned int>(__popc(activeMask)));
+              }
+            } else if (match) {
+              atomicAdd(&hist32[bucket], 1u);
+            }
+          }
         }
-        selectedDigit = chosen;
-        selectedRemaining = remaining - above;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          LongType above = 0;
+          int chosen = 0;
+          for (int b = 255; b >= 0; --b) {
+            const LongType count = static_cast<LongType>(hist32[b]);
+            if (above + count >= remaining) {
+              chosen = b;
+              break;
+            }
+            above += count;
+          }
+          selectedDigit = chosen;
+          selectedRemaining = remaining - above;
+        }
+      } else {
+        for (int b = threadIdx.x; b < 256; b += blockDim.x) histogram[b] = 0ULL;
+        __syncthreads();
+        for (LongType e = threadIdx.x; e < tadLength; e += blockDim.x) {
+          const X val = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
+          const uint64_t key = topKKey(val);
+          if ((key & prefixMask) == prefix) atomicAdd(&histogram[(key >> shift) & 0xFFULL], 1ULL);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          LongType above = 0;
+          int chosen = 0;
+          for (int b = 255; b >= 0; --b) {
+            const LongType count = static_cast<LongType>(histogram[b]);
+            if (above + count >= remaining) {
+              chosen = b;
+              break;
+            }
+            above += count;
+          }
+          selectedDigit = chosen;
+          selectedRemaining = remaining - above;
+        }
       }
       __syncthreads();
       prefix |= static_cast<uint64_t>(selectedDigit) << shift;
@@ -397,7 +452,7 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
       X value = static_cast<X>(0);
       uint64_t key = 0;
       if (present) {
-        value = x[topKOffset(e, xRank, xShape, xStride)];
+        value = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
         key = topKKey(value);
       }
       const bool greater = present && key > threshold;
@@ -416,8 +471,8 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
           scratchValuesA[rowBase + slot] = value;
           scratchIndicesA[rowBase + slot] = e;
         } else {
-          outValues[topKOffset(slot, zRank, zShape, zStride)] = value;
-          outIndices[topKOffset(slot, iRank, iShape, iStride)] = static_cast<Y>(e);
+          outValues[zContig ? slot : topKOffset(slot, zRank, zShape, zStride)] = value;
+          outIndices[iContig ? slot : topKOffset(slot, iRank, iShape, iStride)] = static_cast<Y>(e);
         }
       }
       equalBase += equalTotal;

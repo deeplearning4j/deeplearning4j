@@ -749,6 +749,7 @@ CUSTOM_OP_IMPL(dsa_lightning_indexer, 6, 2, false, -2, -2) {
     auto effOut = OUTPUT_VARIABLE(1);
 
     const int topK = block.numI() > 0 ? INT_ARG(0) : 0;
+    const bool inPlaceCache = block.numI() > 1 && INT_ARG(1) == 1;
     const float wScale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
     const float maskFill = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : -1.0e9f;
 
@@ -763,6 +764,8 @@ CUSTOM_OP_IMPL(dsa_lightning_indexer, 6, 2, false, -2, -2) {
     NDArray* k = llmCompatMakeContig(kIn, ownK);
     NDArray* w = llmCompatMakeContig(wIn, ownW);
     NDArray* past = llmCompatMakeContig(pastIn, ownPast);
+    REQUIRE_TRUE(!inPlaceCache || !ownPast, 0,
+                 "dsa_lightning_indexer: inPlaceCache=1 requires contiguous C-order pastQsaKCache");
     NDArray* mask = llmCompatMakeContig(maskIn, ownMask);
     if (mask->dataType() != DataType::FLOAT32) {
         NDArray* castMask = mask->cast(DataType::FLOAT32);
@@ -773,7 +776,7 @@ CUSTOM_OP_IMPL(dsa_lightning_indexer, 6, 2, false, -2, -2) {
     NDArray* pos = llmCompatMakeContig(posIn, ownPos);
 
     helpers::dsaLightningIndexer(block.launchContext(), q, k, w, past, mask, pos,
-                                 kOut, effOut, topK, wScale, maskFill);
+                                 inPlaceCache ? past : kOut, effOut, topK, wScale, maskFill);
 
     if (ownPos) MmulHelper::deleteTemporary(pos);
     if (ownMask) MmulHelper::deleteTemporary(mask);
@@ -795,6 +798,12 @@ DECLARE_TYPES(dsa_lightning_indexer) {
         ->setAllowedOutputTypes(0, {ALL_FLOATS})
         ->setAllowedOutputTypes(1, {FLOAT32})
         ->addTraits(OP_TRAIT_FULLY_WRITING);
+    // Round 155B: When iArg(1) == 1 (inPlaceCache), input 3 (past_qsa_k_cache [B, Tk, Didx]) is
+    // updated directly in place at [cachePos .. cachePos + Tq) — caller-owned state like KV caches,
+    // avoiding 2x full-cache (33.55 MB/layer at 131K) copies per decode token.
+    getOpDescriptor()->addInputWrites({3}, {{3, 3}, {5, 0}});
+    getOpDescriptor()->setInputWritesArgumentGate(1, 1);
+    getOpDescriptor()->addCallerOwnedStateWrite(6, {3});
 }
 
 DECLARE_SHAPE_FN(dsa_lightning_indexer) {
@@ -804,8 +813,12 @@ DECLARE_SHAPE_FN(dsa_lightning_indexer) {
     const LongType Tq = shape::sizeAt(qShape, 1);
     const LongType Tk = shape::sizeAt(pastShape, 1);
     const LongType Didx = shape::sizeAt(pastShape, 2);
-    auto kOutShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        ArrayOptions::dataType(pastShape), 'c', {B, Tk, Didx});
+    const bool inPlaceCache = block.numI() > 1 && INT_ARG(1) == 1;
+    auto kOutShape = inPlaceCache
+        ? ConstantShapeHelper::getInstance().createShapeInfo(
+            ArrayOptions::dataType(pastShape), 'c', {1})
+        : ConstantShapeHelper::getInstance().createShapeInfo(
+            ArrayOptions::dataType(pastShape), 'c', {B, Tk, Didx});
     auto effShape = ConstantShapeHelper::getInstance().createShapeInfo(
         DataType::FLOAT32, 'c', {B, 1, Tq, Tk});
     return SHAPELIST(kOutShape, effShape);
