@@ -368,6 +368,8 @@ bool dspShouldDeferDynamicBoundaryPrecompile(
 void dspMarkSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const GraphSegment& seg,
                                  NativeSlot* slots, int numSlots, int totalOutputSlots,
                                  const int* reqSlots, int numReq, LongType shapeKey);
+bool dspHasStabilizedDriftShapeKey(const GraphSegment& seg, LongType segShapeKey,
+                                   GraphExecutionMode mode, uint64_t dispatchFp);
 
 void NativeDynamicShapePlan::platformPrecompileSegments(
     NDArray** externalInputs, int numExternalInputs) {
@@ -475,12 +477,53 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
         }
         if (internalOutSlots.find(src) == internalOutSlots.end() &&
             (outputSlots_ == nullptr || src >= totalOutputSlots_ || outputSlots_[src] == nullptr)) {
-          return true;
+          // A live slot reclaimed during exec=0 into CpuSbsReusePool has outputSlots_[src]==nullptr
+          // while its producer's shapeCache.cachedOutputShapes holds its live shapeInfo.
+          bool hasCachedProducerShape = false;
+          for (int ps = 0; ps < candidate.def.startSlot; ++ps) {
+            const NativeSlot& pSlot = slots_[ps];
+            if (pSlot.wiring.outputSlotIndices == nullptr) continue;
+            for (int po = 0; po < pSlot.wiring.numOutputs; ++po) {
+              if (pSlot.wiring.outputSlotIndices[po] == src) {
+                if (static_cast<size_t>(po) < pSlot.shapeCache.cachedOutputShapes.size() &&
+                    pSlot.shapeCache.cachedOutputShapes[static_cast<size_t>(po)] != nullptr) {
+                  hasCachedProducerShape = true;
+                }
+                break;
+              }
+            }
+            if (hasCachedProducerShape) break;
+          }
+          if (!hasCachedProducerShape) return true;
         }
       }
     }
     return false;
   };
+  auto hasAllLiveSegmentSlots = [&](const GraphSegment& candidate) -> bool {
+    if (outputSlots_ == nullptr) return false;
+    for (int s = candidate.def.startSlot; s <= candidate.def.endSlot; ++s) {
+      const NativeSlot& slot = slots_[s];
+      if (slot.wiring.inputSourceIndices != nullptr) {
+        for (int i = 0; i < slot.wiring.numInputs; ++i) {
+          const int src = slot.wiring.inputSourceIndices[i];
+          if (src >= 0 && (src >= totalOutputSlots_ || outputSlots_[src] == nullptr)) {
+            return false;
+          }
+        }
+      }
+      if (slot.wiring.outputSlotIndices != nullptr) {
+        for (int o = 0; o < slot.wiring.numOutputs; ++o) {
+          const int outSi = slot.wiring.outputSlotIndices[o];
+          if (outSi >= 0 && (outSi >= totalOutputSlots_ || outputSlots_[outSi] == nullptr)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  const uint64_t currentDispatchFp = config::DispatchEpoch::getInstance().fingerprint();
   for (auto& seg : segments_) {
     // CPU precompilation is only valid for segments explicitly resolved to
     // GRAPH_BACKEND.
@@ -507,10 +550,15 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
       continue;
     }
     // Check dynamic-boundary drift deferral BEFORE hasDeadOrUnpopulatedInternalInput and
-    // executionCount==0: exec=0 dynamic segments reclaim intra-segment slots into CpuSbsReusePool
-    // (leaving intra-segment outputSlots_ null while keeping cross-segment boundary inputs pinned),
+    // executionCount==0: exec=0 dynamic segments reclaim intra-segment and cross-segment data
+    // slots into CpuSbsReusePool (while keeping shapeCache.cachedOutputShapes populated),
     // and resegmentForFreeze() can rebuild segments with executionCount==0 while executeCount_>=1.
+    // If a prior run already stabilized and cached this exact (seg, segShapeKey) on disk AND
+    // its live slots were retained through exec=0, load the cached artifact on init instead of
+    // deferring to Line 2.
     GraphBackendRequest segmentRequest = makeSegmentGraphBackendRequest(seg);
+    bool hasPrecomputedSegShapeKey = false;
+    LongType precomputedSegShapeKey = 0;
     if (dspShouldDeferDynamicBoundaryPrecompile(
             graphExecutionMode_, hasDynamicSegmentBoundaries_,
             segmentRequest, backendPriority_, seg, executeCount_) &&
@@ -523,16 +571,25 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
       if (profilePrecompile) {
         shapeKeyMsTotal += std::chrono::duration<double, std::milli>(segT1 - segT0).count();
       }
-      dspMarkSegmentDriftDeferred(this, seg, slots_, numSlots_, totalOutputSlots_,
-                                  requestedOutputSlotIndices_, numRequestedOutputs_, segShapeKey);
-      DSP_DIAG(COMPILE,
-               "DYNAMIC_DRIFT_PRECOMPILE_DEFERRED: seg[%d-%d] shapeKey=%lld — deferring JIT compile until shape repeats",
-               seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
-      skipped++;
-      continue;
+      if (hasAllLiveSegmentSlots(seg) &&
+          dspHasStabilizedDriftShapeKey(seg, segShapeKey, graphExecutionMode_, currentDispatchFp)) {
+        hasPrecomputedSegShapeKey = true;
+        precomputedSegShapeKey = segShapeKey;
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_PRECOMPILE_STABILIZED_HIT: seg[%d-%d] shapeKey=%lld — loading cached artifact on init",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+      } else {
+        dspMarkSegmentDriftDeferred(this, seg, slots_, numSlots_, totalOutputSlots_,
+                                    requestedOutputSlotIndices_, numRequestedOutputs_, segShapeKey);
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_PRECOMPILE_DEFERRED: seg[%d-%d] shapeKey=%lld — deferring JIT compile until shape repeats",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+        skipped++;
+        continue;
+      }
     }
     // Skip segments that haven't been warmed up (no shape info yet)
-    if (seg.exec.executionCount == 0) {
+    if (seg.exec.executionCount == 0 && !hasPrecomputedSegShapeKey) {
       skipped++;
       continue;
     }
@@ -547,9 +604,12 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     }
 
     const auto segT0 = profilePrecompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const LongType segShapeKey =
-        computeSegmentShapeKey(seg, externalInputs, numExternalInputs);
-    seg.def.shapeKeyState.recordComputed(segShapeKey);
+    const LongType segShapeKey = hasPrecomputedSegShapeKey
+        ? precomputedSegShapeKey
+        : computeSegmentShapeKey(seg, externalInputs, numExternalInputs);
+    if (!hasPrecomputedSegShapeKey) {
+      seg.def.shapeKeyState.recordComputed(segShapeKey);
+    }
     const auto segT1 = profilePrecompile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
       for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {

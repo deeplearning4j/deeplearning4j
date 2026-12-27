@@ -57,6 +57,8 @@
 #include <system/config/DispatchEpoch.h>
 #include <system/config/RoutingPolicy.h>
 #include <graph/DspStreamGuard.h>
+#include <graph/KernelArtifactStore.h>
+#include <graph/ReplayCacheManager.h>
 #include <execution/LaunchContext.h>
 #include <graph/cpu/FunctionalReplayHandle.h>
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
@@ -85,9 +87,14 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <mutex>
+#include <sstream>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -5185,6 +5192,38 @@ void retireCpuExpiredSlotsImpl(
     else delete arr;
   }
   DSP_DIAG(MEMORY, "%s: step=%d wrappers=%zu", diagTag, cappedStep, retiringVec.size());
+}
+
+void flushCpuPostSegmentExpiredSlotsImpl(
+    const NativeDynamicShapePlan* plan,
+    int executeCount,
+    int endSlot,
+    int totalOutputSlots,
+    const std::unordered_set<DataBuffer*>& protectedWeightBuffers,
+    const std::vector<NDArray*>& deferredSlotDeletes,
+    NDArray** outputSlots,
+    SlotBufferInfo* slotOwnership,
+    Context** contextPool,
+    std::unordered_set<NDArray*>& planOwnedArrays) {
+  if (!tlCpuExecReclaimState.initialized ||
+      tlCpuExecReclaimState.planPtr != plan ||
+      tlCpuExecReclaimState.execCount != executeCount ||
+      tlCpuReclaimPlanCache.planPtr != plan ||
+      tlCpuExecReclaimState.pendingPostSegmentExpire.empty()) {
+    return;
+  }
+  for (int psi : tlCpuExecReclaimState.pendingPostSegmentExpire) {
+    if (psi >= 0 && psi < totalOutputSlots && tlCpuExecReclaimState.slotDynState[psi] == 3) {
+      tlCpuExecReclaimState.markSlotExpired(psi);
+    }
+  }
+  tlCpuExecReclaimState.pendingPostSegmentExpire.clear();
+  retireCpuExpiredSlotsImpl(
+      endSlot, tlCpuReclaimPlanCache.cpuLastUse,
+      tlCpuReclaimPlanCache.slotCtxUserOffsets, tlCpuReclaimPlanCache.slotCtxUsers,
+      protectedWeightBuffers, deferredSlotDeletes, outputSlots, slotOwnership,
+      contextPool, planOwnedArrays, tlCpuExecReclaimState, tlCpuSbsReusePool,
+      "CPU_POST_SEG_RELEASE");
 }
 }  // namespace
 
@@ -11288,6 +11327,7 @@ struct SegmentTopologyCacheEntry {
 
   bool hasLiveHostControlSlots = false;
   std::vector<int> crossBoundarySources;  // negative => extIdx = -(src+1), >=0 => outputSlot
+  std::vector<std::pair<int, int>> crossBoundaryProducers;  // parallel: (prodSlot, outOrdinal) or (-1,-1)
   std::vector<SegmentShapeControlRef> shapeControlRefs;
   std::vector<SegmentLiveHostControlRef> liveHostControlRefs;
   std::vector<int> hostShapedSlots;
@@ -11306,6 +11346,7 @@ struct SegmentTopologyCacheEntry {
   // Dynamic-shape drift stabilization state (CPU GEM_AUTO/GEM_TRITON and Vulkan GEM_AUTO/GEM_VULKAN).
   int driftConsecutiveUnreplayed = 0;
   bool driftWaitingForRepeat = false;
+  bool driftJustStabilized = false;
   LongType driftPendingShapeKey = 0;
 
   // Fast boundary shapeInfo-pointer snapshot for frozen static DIRECT_COMPILED segments
@@ -11639,6 +11680,35 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
     }
   }
 
+  // Thread-local O(1) outputSlot -> (producerSlot, outOrdinal) map built once per plan layout,
+  // so computeSegmentShapeKey can fall back to producer cachedOutputShapes when exec=0
+  // CpuSbsReusePool has reclaimed a cross-segment data buffer.
+  struct OutSlotProducerLookup {
+    const NativeSlot* slotsPtr = nullptr;
+    int numSlots = 0;
+    int totalOutputSlots = 0;
+    std::vector<std::pair<int, int>> producers;
+  };
+  static thread_local OutSlotProducerLookup tlProducerLookup;
+  if (slots != nullptr && numSlots > 0 && totalOutputSlots > 0 &&
+      (tlProducerLookup.slotsPtr != slots || tlProducerLookup.numSlots != numSlots ||
+       tlProducerLookup.totalOutputSlots != totalOutputSlots)) {
+    tlProducerLookup.slotsPtr = slots;
+    tlProducerLookup.numSlots = numSlots;
+    tlProducerLookup.totalOutputSlots = totalOutputSlots;
+    tlProducerLookup.producers.assign(static_cast<size_t>(totalOutputSlots), {-1, -1});
+    for (int ps = 0; ps < numSlots; ++ps) {
+      const NativeSlot& pSlot = slots[ps];
+      if (pSlot.wiring.outputSlotIndices == nullptr) continue;
+      for (int po = 0; po < pSlot.wiring.numOutputs; ++po) {
+        const int osi = pSlot.wiring.outputSlotIndices[po];
+        if (osi >= 0 && osi < totalOutputSlots && tlProducerLookup.producers[static_cast<size_t>(osi)].first < 0) {
+          tlProducerLookup.producers[static_cast<size_t>(osi)] = {ps, po};
+        }
+      }
+    }
+  }
+
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
     NativeSlot& slot = slots[s];
     const bool isValueDep = slot.flags.outputShapeDependsOnInputValues;
@@ -11655,6 +11725,12 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
       const bool isCrossInternal = (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end());
       if (srcIdx < 0 || isCrossInternal) {
         entry.crossBoundarySources.push_back(srcIdx);
+        if (isCrossInternal && srcIdx < totalOutputSlots &&
+            static_cast<size_t>(srcIdx) < tlProducerLookup.producers.size()) {
+          entry.crossBoundaryProducers.push_back(tlProducerLookup.producers[static_cast<size_t>(srcIdx)]);
+        } else {
+          entry.crossBoundaryProducers.emplace_back(-1, -1);
+        }
       }
       if (seg.def.isCapturable) {
         if (srcIdx < 0) {
@@ -11749,6 +11825,233 @@ void dspMarkSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const Graph
   (void)reqSlots;
   (void)numReq;
   (void)shapeKey;
+#endif
+}
+
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+namespace {
+
+uint64_t computeExternalInputShapesHash(NDArray** externalInputs, int numExt) {
+  uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(numExt));
+  if (externalInputs != nullptr) {
+    for (int i = 0; i < numExt; ++i) {
+      NDArray* arr = externalInputs[i];
+      if (arr == nullptr || !arr->hasValidShapeInfo()) {
+        dsp::fnv1aMixValue(h, 0xFF00FF00ULL);
+        continue;
+      }
+      const LongType* si = arr->shapeInfo();
+      const LongType rank = shape::rank(si);
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(rank));
+      for (int d = 0; d < rank; ++d) {
+        dsp::fnv1aMixValue(h, static_cast<uint64_t>(si[d + 1]));
+      }
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(ArrayOptions::dataType(si)));
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(shape::order(si)));
+    }
+  }
+  return h;
+}
+
+uint64_t computeDriftStabilizedPlanKey(const NativeSlot* slots, int numSlots, GraphExecutionMode mode,
+                                       uint64_t dispatchFp, uint64_t extShapeHash) {
+  uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
+  dsp::fnv1aMixValue(h, 0x53544142504C4E31ULL);  // "STABPLN1"
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(numSlots));
+  if (slots != nullptr && numSlots > 0) {
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(slots[0].ident.opHash));
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(slots[numSlots / 2].ident.opHash));
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(slots[numSlots - 1].ident.opHash));
+  }
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(mode));
+  dsp::fnv1aMixValue(h, dispatchFp);
+  dsp::fnv1aMixValue(h, extShapeHash);
+  return h;
+}
+
+uint64_t computeDriftStabilizedExactKey(const GraphSegment& seg, LongType segShapeKey,
+                                        GraphExecutionMode mode, uint64_t dispatchFp) {
+  uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
+  dsp::fnv1aMixValue(h, 0x5354414253454731ULL);  // "STABSEG1"
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(seg.def.startSlot));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(seg.def.endSlot));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(segShapeKey));
+  dsp::fnv1aMixValue(h, static_cast<uint64_t>(mode));
+  dsp::fnv1aMixValue(h, dispatchFp);
+  return h;
+}
+
+// Persistent index of dynamic-boundary segments that already stabilized (repeated
+// shape + compiled cleanly) in a prior run. Lives under ReplayCacheManager's
+// cache root (<root>/drift_stabilized_v1.idx), so ADR-0093 enable/root controls
+// and DiskCacheInventory reporting/purging govern it automatically.
+class DriftStabilizedDiskIndex {
+ public:
+  static DriftStabilizedDiskIndex& getInstance() {
+    static DriftStabilizedDiskIndex instance;
+    return instance;
+  }
+
+  bool hasRangeOverlap(uint64_t planKey, int startSlot, int endSlot) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!ensureLoadedLocked()) return false;
+    auto it = rangesByPlanKey_.find(planKey);
+    if (it == rangesByPlanKey_.end()) return false;
+    for (const auto& iv : it->second) {
+      if (iv.first <= endSlot && startSlot <= iv.second) return true;
+    }
+    return false;
+  }
+
+  bool hasExactKey(uint64_t exactKey) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!ensureLoadedLocked()) return false;
+    return exactKeys_.find(exactKey) != exactKeys_.end();
+  }
+
+  void record(int startSlot, int endSlot, uint64_t planKey, uint64_t exactKey) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!ensureLoadedLocked()) return;
+    if (exactKeys_.find(exactKey) != exactKeys_.end()) return;
+    constexpr size_t kMaxEntries = 32768;
+    if (records_.size() >= kMaxEntries) return;
+    exactKeys_.insert(exactKey);
+    rangesByPlanKey_[planKey].emplace_back(startSlot, endSlot);
+    records_.push_back({startSlot, endSlot, planKey, exactKey});
+    flushLocked();
+  }
+
+ private:
+  struct Record {
+    int startSlot = 0;
+    int endSlot = 0;
+    uint64_t planKey = 0;
+    uint64_t exactKey = 0;
+  };
+
+  static constexpr const char* kIndexFileName = "drift_stabilized_v1.idx";
+
+  bool ensureLoadedLocked() {
+    auto& replay = ReplayCacheManager::getInstance();
+    if (!replay.isEnabled()) return false;
+    const std::string root = replay.getCacheDir();
+    if (root.empty()) return false;
+    const std::string idxPath = root + "/" + kIndexFileName;
+    if (loadedRoot_ == root) {
+      // If an external cache purge deleted the file in-process, clear our in-memory view.
+      if (!records_.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(idxPath, ec)) {
+          exactKeys_.clear();
+          rangesByPlanKey_.clear();
+          records_.clear();
+        }
+      }
+      return true;
+    }
+    loadedRoot_ = root;
+    exactKeys_.clear();
+    rangesByPlanKey_.clear();
+    records_.clear();
+    std::ifstream in(idxPath);
+    if (!in.good()) return true;
+    std::string line;
+    while (std::getline(in, line)) {
+      if (line.empty()) continue;
+      int s0 = 0;
+      int s1 = 0;
+      unsigned long long pKey = 0;
+      unsigned long long eKey = 0;
+      if (std::sscanf(line.c_str(), "%d %d %llx %llx", &s0, &s1, &pKey, &eKey) == 4 &&
+          s0 >= 0 && s1 >= s0) {
+        if (exactKeys_.insert(static_cast<uint64_t>(eKey)).second) {
+          rangesByPlanKey_[static_cast<uint64_t>(pKey)].emplace_back(s0, s1);
+          records_.push_back({s0, s1, static_cast<uint64_t>(pKey), static_cast<uint64_t>(eKey)});
+        }
+      }
+    }
+    return true;
+  }
+
+  void flushLocked() {
+    if (loadedRoot_.empty()) return;
+    if (!KernelArtifactStore::ensureDir(loadedRoot_)) return;
+    std::string out;
+    out.reserve(records_.size() * 48);
+    char lineBuf[96];
+    for (const auto& r : records_) {
+      const int n = std::snprintf(lineBuf, sizeof(lineBuf), "%d %d %016llx %016llx\n",
+                                  r.startSlot, r.endSlot,
+                                  static_cast<unsigned long long>(r.planKey),
+                                  static_cast<unsigned long long>(r.exactKey));
+      if (n > 0) out.append(lineBuf, static_cast<size_t>(n));
+    }
+    KernelArtifactStore::atomicWrite(loadedRoot_ + "/" + kIndexFileName, out.data(), out.size());
+  }
+
+  std::mutex mtx_;
+  std::string loadedRoot_;
+  std::unordered_set<uint64_t> exactKeys_;
+  std::unordered_map<uint64_t, std::vector<std::pair<int, int>>> rangesByPlanKey_;
+  std::vector<Record> records_;
+};
+
+}  // namespace
+#endif
+
+bool dspHasStabilizedDriftRange(const NativeSlot* slots, int numSlots, const GraphSegment& seg,
+                                GraphExecutionMode mode, uint64_t dispatchFp,
+                                NDArray** externalInputs, int numExt) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  const uint64_t extHash = computeExternalInputShapesHash(externalInputs, numExt);
+  const uint64_t planKey = computeDriftStabilizedPlanKey(slots, numSlots, mode, dispatchFp, extHash);
+  return DriftStabilizedDiskIndex::getInstance().hasRangeOverlap(planKey, seg.def.startSlot, seg.def.endSlot);
+#else
+  (void)slots;
+  (void)numSlots;
+  (void)seg;
+  (void)mode;
+  (void)dispatchFp;
+  (void)externalInputs;
+  (void)numExt;
+  return false;
+#endif
+}
+
+bool dspHasStabilizedDriftShapeKey(const GraphSegment& seg, LongType segShapeKey,
+                                   GraphExecutionMode mode, uint64_t dispatchFp) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  if (segShapeKey == 0) return false;
+  const uint64_t exactKey = computeDriftStabilizedExactKey(seg, segShapeKey, mode, dispatchFp);
+  return DriftStabilizedDiskIndex::getInstance().hasExactKey(exactKey);
+#else
+  (void)seg;
+  (void)segShapeKey;
+  (void)mode;
+  (void)dispatchFp;
+  return false;
+#endif
+}
+
+void dspRecordStabilizedDriftSegment(const NativeSlot* slots, int numSlots, const GraphSegment& seg,
+                                     LongType segShapeKey, GraphExecutionMode mode, uint64_t dispatchFp,
+                                     NDArray** externalInputs, int numExt) {
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  if (segShapeKey == 0) return;
+  const uint64_t extHash = computeExternalInputShapesHash(externalInputs, numExt);
+  const uint64_t planKey = computeDriftStabilizedPlanKey(slots, numSlots, mode, dispatchFp, extHash);
+  const uint64_t exactKey = computeDriftStabilizedExactKey(seg, segShapeKey, mode, dispatchFp);
+  DriftStabilizedDiskIndex::getInstance().record(seg.def.startSlot, seg.def.endSlot, planKey, exactKey);
+#else
+  (void)slots;
+  (void)numSlots;
+  (void)seg;
+  (void)segShapeKey;
+  (void)mode;
+  (void)dispatchFp;
+  (void)externalInputs;
+  (void)numExt;
 #endif
 }
 
@@ -12109,21 +12412,24 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   };
 
   // Hash the exact array layout contract used by compiled backends.
-  auto mixArraySignature = [&](NDArray* arr) {
-    if (arr == nullptr) return;
-
-    const LongType* si = arr->shapeInfo();
-    LongType rank = shape::rank(si);
+  auto mixShapeInfoSignature = [&](const LongType* si) {
+    if (si == nullptr) return;
+    const LongType rank = shape::rank(si);
     mix(rank);
+    const LongType* strides = shape::stride(si);
     for (int d = 0; d < rank; d++) {
       mix(si[d + 1]);
       // Singleton-dimension strides are semantically irrelevant and can be
       // canonicalized by staging without changing the tensor layout.
-      mix(si[d + 1] <= 1 ? 0 : arr->strideAt(d));
+      mix(si[d + 1] <= 1 ? 0 : strides[d]);
     }
-    mix(static_cast<LongType>(arr->lengthOf()));
-    mix(static_cast<LongType>(arr->dataType()));
-    mix(static_cast<LongType>(arr->ordering()));
+    mix(static_cast<LongType>(shape::length(si)));
+    mix(static_cast<LongType>(ArrayOptions::dataType(si)));
+    mix(static_cast<LongType>(shape::order(si)));
+  };
+  auto mixArraySignature = [&](NDArray* arr) {
+    if (arr == nullptr) return;
+    mixShapeInfoSignature(arr->shapeInfo());
   };
 
   if (topo.prefixHashValid && topo.prefixRuntimeValueGen == seg.exec.runtimeValueGeneration) {
@@ -12192,7 +12498,8 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
     }
   }
 
-  for (int srcIdx : topo.crossBoundarySources) {
+  for (size_t cbi = 0; cbi < topo.crossBoundarySources.size(); ++cbi) {
+    const int srcIdx = topo.crossBoundarySources[cbi];
     if (srcIdx < 0) {
       const int extIdx = -(srcIdx + 1);
       if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
@@ -12200,6 +12507,15 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       }
     } else if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
       mixArraySignature(outputSlots_[srcIdx]);
+    } else if (cbi < topo.crossBoundaryProducers.size()) {
+      const int prodSlot = topo.crossBoundaryProducers[cbi].first;
+      const int outOrd = topo.crossBoundaryProducers[cbi].second;
+      if (prodSlot >= 0 && prodSlot < numSlots_ && outOrd >= 0) {
+        const auto& cached = slots_[prodSlot].shapeCache.cachedOutputShapes;
+        if (static_cast<size_t>(outOrd) < cached.size() && cached[static_cast<size_t>(outOrd)] != nullptr) {
+          mixShapeInfoSignature(cached[static_cast<size_t>(outOrd)]);
+        }
+      }
     }
   }
 
@@ -13256,6 +13572,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
                  "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated — resuming compilation",
                  seg.def.startSlot, seg.def.endSlot, static_cast<long long>(liveShapeKey));
         driftTopo.driftWaitingForRepeat = false;
+        driftTopo.driftJustStabilized = true;
         driftTopo.driftConsecutiveUnreplayed = 0;
         driftTopo.driftPendingShapeKey = 0;
       } else {
@@ -13288,6 +13605,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         }
         resetBuildSegmentsLiveMemoEntries();
         const LongType pendingKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+        flushCpuPostSegmentExpiredSlotsImpl(
+            this, executeCount_, seg.def.endSlot, totalOutputSlots_,
+            protectedWeightBuffers_, deferredSlotDeletes_, outputSlots_, slotOwnership_,
+            contextPool_, planOwnedArrays_);
+#endif
         SegmentTopologyCacheEntry& postDriftTopo = getSegmentTopologyCacheEntry(
             this, seg, slots_, numSlots_, totalOutputSlots_,
             requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -14114,6 +14437,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                  "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated — resuming compilation",
                  seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
         segTopo.driftWaitingForRepeat = false;
+        segTopo.driftJustStabilized = true;
         segTopo.driftConsecutiveUnreplayed = 0;
         segTopo.driftPendingShapeKey = 0;
       } else {
@@ -14146,6 +14470,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         }
         resetBuildSegmentsLiveMemoEntries();
         const LongType pendingKey = computeSegmentShapeKey(seg, externalArrays, numExt);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+        flushCpuPostSegmentExpiredSlotsImpl(
+            this, executeCount_, seg.def.endSlot, totalOutputSlots_,
+            protectedWeightBuffers_, deferredSlotDeletes_, outputSlots_, slotOwnership_,
+            contextPool_, planOwnedArrays_);
+#endif
         SegmentTopologyCacheEntry& postDriftTopo = getSegmentTopologyCacheEntry(
             this, seg, slots_, numSlots_, totalOutputSlots_,
             requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -14287,6 +14617,12 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
                  seg.def.startSlot, seg.def.endSlot,
                  segTopo.driftConsecutiveUnreplayed,
                  static_cast<long long>(segShapeKey));
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
+        flushCpuPostSegmentExpiredSlotsImpl(
+            this, executeCount_, seg.def.endSlot, totalOutputSlots_,
+            protectedWeightBuffers_, deferredSlotDeletes_, outputSlots_, slotOwnership_,
+            contextPool_, planOwnedArrays_);
+#endif
         return DspExecutionResult(Status::OK, false, true);
       }
     }
@@ -14396,6 +14732,19 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
     // that already applied this invocation travels with the rejection.
     return DspExecutionResult(Status::BAD_GRAPH, false, invocationSatisfiedByWarmup);
   }
+#if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
+  if (needsCompile && seg.def.hasDynamicBoundaryInputs) {
+    SegmentTopologyCacheEntry& stabTopo = getSegmentTopologyCacheEntry(
+        this, seg, slots_, numSlots_, totalOutputSlots_,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
+    if (stabTopo.driftJustStabilized) {
+      stabTopo.driftJustStabilized = false;
+      dspRecordStabilizedDriftSegment(
+          slots_, numSlots_, seg, segShapeKey, graphExecutionMode_,
+          config::DispatchEpoch::getInstance().fingerprint(), externalArrays, numExt);
+    }
+  }
+#endif
 
   // A warmup already produced this invocation's stateful output — either the
   // caller's first-call slot-by-slot warmup (executeSegmentWithGraphBackend,
@@ -15890,26 +16239,41 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   const bool pinEmulatedCrossSegForReplay =
       (runtimeCompilationAllowed_ || hasActiveGraphBackends) &&
       planTargetsReplay && planLifecycle_.isInFrozenOrReplayState();
-  const bool isDriftDeferredGraphSeg =
-      inShapeChangeWarmup_ &&
-      seg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND &&
-      getSegmentTopologyCacheEntry(this, seg, slots_, numSlots_, totalOutputSlots_,
-                                   requestedOutputSlotIndices_, numRequestedOutputs_)
-          .driftWaitingForRepeat;
 #if !defined(SD_TPU)
-  const bool isDeferredDynamicGraphSegAtExec0 =
+  const bool canExec0Defer =
       executeCount_ == 0 && !tl_inExplicitPrecompilePlan &&
-      hasDynamicSegmentBoundaries_ && seg.def.hasDynamicBoundaryInputs &&
-      !seg.def.allFrozenConstants &&
-      seg.def.backendOverride.empty() && backendPriority_.empty() &&
+      hasDynamicSegmentBoundaries_ &&
+      backendPriority_.empty() &&
       canStabilizeDynamicShapeDriftMode(graphExecutionMode_) &&
       !sd::coverage::ledgerEnabled() &&
       !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE) &&
       !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_LANE_ROUTE);
+  const uint64_t exec0DispatchFp = canExec0Defer ? config::DispatchEpoch::getInstance().fingerprint() : 0ULL;
 #else
-  const bool isDeferredDynamicGraphSegAtExec0 = false;
+  const bool canExec0Defer = false;
+  const uint64_t exec0DispatchFp = 0ULL;
 #endif
-  const bool isCurrentSegDriftDeferred = isDriftDeferredGraphSeg || isDeferredDynamicGraphSegAtExec0;
+  auto isSegDriftDeferred = [&](const GraphSegment& sObj) -> bool {
+    if (sObj.def.selectedBackend != SelectedBackend::GRAPH_BACKEND) return false;
+    if (sObj.exec.compilationFailed) return true;
+    if (sObj.resolvedGraphBackend == nullptr &&
+        canExec0Defer &&
+        sObj.def.hasDynamicBoundaryInputs &&
+        !sObj.def.allFrozenConstants &&
+        sObj.def.backendOverride.empty() &&
+        !dspHasStabilizedDriftRange(slots_, numSlots_, sObj, graphExecutionMode_, exec0DispatchFp,
+                                    externalArrays, numExt)) {
+      return true;
+    }
+    if (sObj.def.hasDynamicBoundaryInputs &&
+        getSegmentTopologyCacheEntry(this, sObj, slots_, numSlots_, totalOutputSlots_,
+                                     requestedOutputSlotIndices_, numRequestedOutputs_)
+            .driftWaitingForRepeat) {
+      return true;
+    }
+    return false;
+  };
+  const bool isCurrentSegDriftDeferred = isSegDriftDeferred(seg);
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
@@ -15931,11 +16295,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       segSig *= 1099511628211ULL;
       segSig ^= static_cast<uint64_t>(sObj.def.endSlot);
       segSig *= 1099511628211ULL;
-      segSig ^= static_cast<uint64_t>(sObj.def.selectedBackend);
+      segSig ^= static_cast<uint64_t>(sObj.def.selectedBackend) |
+                (isSegDriftDeferred(sObj) ? 0x100ULL : 0ULL);
       segSig *= 1099511628211ULL;
     }
-    segSig ^= static_cast<uint64_t>(isCurrentSegDriftDeferred ? (seg.def.startSlot + 1) : 0);
-    segSig *= 1099511628211ULL;
     const int planPhaseVal = static_cast<int>(planLifecycle_.phase);
     const int execModeKey =
         (static_cast<int>(graphExecutionMode_) << 2) |
@@ -15980,16 +16343,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       // When runtime compilation / replay is enabled (non-SLOT_BY_SLOT modes), keep fused-chain
       // head/tail outputs in capturable segments pinned across warmup so REPLAYING introspection
       // never observes null outputs on slots bypassed by executeFusedChain. For non-capturable
-      // dynamic segments (e.g. Piper vocoder) or GEM_SLOT_BY_SLOT, recycle dead fused-chain
-      // outputs into CpuSbsReusePool to avoid 160+ MB of mmap page-fault churn.
+      // dynamic segments (e.g. Piper vocoder), drift-deferred segments, or GEM_SLOT_BY_SLOT,
+      // recycle dead fused-chain outputs into CpuSbsReusePool to avoid 160+ MB of mmap churn.
       std::vector<uint8_t> slotInCapturableSeg(static_cast<size_t>(numSlots_), 0);
       for (const auto& otherSeg : segments_) {
         if (!otherSeg.def.isCapturable) continue;
-        if (isCurrentSegDriftDeferred &&
-            otherSeg.def.startSlot == seg.def.startSlot &&
-            otherSeg.def.endSlot == seg.def.endSlot) {
-          continue;
-        }
+        if (isSegDriftDeferred(otherSeg)) continue;
         const int sEnd = std::min(otherSeg.def.endSlot, numSlots_ - 1);
         for (int s = std::max(0, otherSeg.def.startSlot); s <= sEnd; ++s) {
           slotInCapturableSeg[static_cast<size_t>(s)] = 1;
@@ -16023,35 +16382,17 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           }
         }
       }
-      // Preserve inputs and outputs of compiled GRAPH_BACKEND segments (OpenVINO/oneDNN).
+      // Preserve inputs and outputs of active compiled GRAPH_BACKEND segments (Triton/oneDNN/OV).
+      // Drift-deferred dynamic-boundary GRAPH_BACKEND segments execute slot-by-slot without a
+      // compiled artifact, so only their tiny host-shaped and live shape-control inputs are pinned;
+      // their internal and cross-segment data activations reclaim via global cpuLastUse into
+      // CpuSbsReusePool (eliminating +200-457 MB of permanently pinned vocoder buffers).
       // Once a replay-capable plan freezes shapes (SHAPES_FROZEN / REPLAYING), also pin
       // cross-segment inputs and cross-segment outputs of capturable EMULATED_REPLAY segments
       // so computeSegmentInputAddrKeyPortable and pointer snapshots stay fixed and converge
       // cleanly to REPLAYING without blocking strictly-internal or dynamic-segment reclamation.
       for (const auto& otherSeg : segments_) {
-        const bool isCurrentDriftDeferred =
-            isCurrentSegDriftDeferred &&
-            otherSeg.def.startSlot == seg.def.startSlot &&
-            otherSeg.def.endSlot == seg.def.endSlot;
-        if (isCurrentDriftDeferred) {
-          for (int s = otherSeg.def.startSlot; s <= otherSeg.def.endSlot && s < numSlots_; ++s) {
-            const auto& c = slots_[s];
-            for (int o = 0; o < c.wiring.numOutputs; ++o) {
-              const int si = c.wiring.outputSlotIndices[o];
-              if (si >= 0 && si < totalOutputSlots_ && cache.cpuLastUse[si] > otherSeg.def.endSlot) {
-                cache.cpuLastUse[si] = numSlots_;
-              }
-            }
-            for (int i = 0; i < c.wiring.numInputs; ++i) {
-              const int si = c.wiring.inputSourceIndices[i];
-              if (si >= 0 && si < totalOutputSlots_) {
-                const int prod = cache.slotProducer[si];
-                if (prod < otherSeg.def.startSlot || prod > otherSeg.def.endSlot) {
-                  cache.cpuLastUse[si] = numSlots_;
-                }
-              }
-            }
-          }
+        if (isSegDriftDeferred(otherSeg)) {
           const auto& driftTopo = getSegmentTopologyCacheEntry(
               this, otherSeg, slots_, numSlots_, totalOutputSlots_,
               requestedOutputSlotIndices_, numRequestedOutputs_);
@@ -16061,6 +16402,11 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
             for (int i = 0; i < c.wiring.numInputs; ++i) {
               const int si = c.wiring.inputSourceIndices[i];
               if (si >= 0 && si < totalOutputSlots_) cache.cpuLastUse[si] = numSlots_;
+            }
+          }
+          for (const SegmentLiveHostControlRef& ref : driftTopo.liveHostControlRefs) {
+            if (ref.srcIdx >= 0 && ref.srcIdx < totalOutputSlots_) {
+              cache.cpuLastUse[ref.srcIdx] = numSlots_;
             }
           }
         } else if (otherSeg.def.selectedBackend == SelectedBackend::GRAPH_BACKEND) {
@@ -17628,7 +17974,8 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
   // expiring inside this segment defer to pendingPostSegmentExpire until after
   // publishPointerSnapshot/commitPointerSnapshot completes.
   const bool deferCrossSegToPostCommit =
-      (seg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY);
+      (seg.def.selectedBackend == SelectedBackend::EMULATED_REPLAY) ||
+      isCurrentSegDriftDeferred;
   auto reclaimCpuIntermediatesAfterStep = [&](int completedStepIdx) {
     if (!reclaimCpuIntermediates || planCachePtr == nullptr || execStatePtr == nullptr) return;
     const auto& cache = *planCachePtr;
@@ -17661,10 +18008,24 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     };
     for (int ps = execState.lastReclaimSyncedStep + 1; ps <= cappedStep; ++ps) {
-      auto trackOutputSlot = [&](int si) {
+      auto trackOutputSlot = [&](int si, int prodSlotIdx, int outOrd) {
         if (si < 0 || si >= totalOutputSlots_) return;
         NDArray* arr = outputSlots_[si];
         if (arr == nullptr) return;
+        if (executeCount_ == 0 && prodSlotIdx >= 0 && prodSlotIdx < numSlots_ && outOrd >= 0 &&
+            arr->hasValidShapeInfo()) {
+          auto& cachedShapes = slots_[prodSlotIdx].shapeCache.cachedOutputShapes;
+          if (static_cast<size_t>(outOrd) >= cachedShapes.size()) {
+            cachedShapes.resize(static_cast<size_t>(outOrd) + 1, nullptr);
+          }
+          if (cachedShapes[static_cast<size_t>(outOrd)] == nullptr) {
+            auto& shapeHelper = ConstantShapeHelper::getInstance();
+            cachedShapes[static_cast<size_t>(outOrd)] =
+                (outOrd == 0 && slots_[prodSlotIdx].isViewCapableOp())
+                    ? shapeHelper.bufferForShapeInfoWithView(arr->shapeInfo())->primary()
+                    : shapeHelper.createFromExisting(arr->shapeInfo());
+          }
+        }
         const int lu = cache.cpuLastUse[si];
         if (lu < 0 || lu >= numSlots_) {
           if (execState.slotTrackedBuf[si] != nullptr) {
@@ -17688,7 +18049,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       };
       const auto& psSlot = slots_[ps];
       for (int o = 0; o < psSlot.wiring.numOutputs; ++o) {
-        trackOutputSlot(psSlot.wiring.outputSlotIndices[o]);
+        trackOutputSlot(psSlot.wiring.outputSlotIndices[o], ps, o);
       }
       if (psSlot.fusedChain.isFusedChainHead && psSlot.fusedChain.fusedChainLength > 0) {
         const int chainLen = std::min(psSlot.fusedChain.fusedChainLength, MAX_FUSED_CHAIN);
@@ -17697,7 +18058,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           if (memberStep < 0 || memberStep >= numSlots_) continue;
           const auto& memberSlot = slots_[memberStep];
           for (int o = 0; o < memberSlot.wiring.numOutputs; ++o) {
-            trackOutputSlot(memberSlot.wiring.outputSlotIndices[o]);
+            trackOutputSlot(memberSlot.wiring.outputSlotIndices[o], memberStep, o);
           }
         }
       }
@@ -24099,25 +24460,12 @@ Status NativeDynamicShapePlan::executeSegmentEmulatedReplay(
   // CROSS_SEGMENT_INPUT and SEGMENT_OUTPUT bindings for this EMULATED_REPLAY segment,
   // retire any cross-segment inputs whose global last use fell within this segment
   // straight into the plan-wide CpuSbsReusePool for immediate reuse by the next segment.
-  if (((!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
-       !planLifecycle_.isInFrozenOrReplayState() || !seg.def.isCapturable) &&
-      tlCpuExecReclaimState.initialized &&
-      tlCpuExecReclaimState.planPtr == this &&
-      tlCpuExecReclaimState.execCount == executeCount_ &&
-      tlCpuReclaimPlanCache.planPtr == this &&
-      !tlCpuExecReclaimState.pendingPostSegmentExpire.empty()) {
-    for (int psi : tlCpuExecReclaimState.pendingPostSegmentExpire) {
-      if (psi >= 0 && psi < totalOutputSlots_ && tlCpuExecReclaimState.slotDynState[psi] == 3) {
-        tlCpuExecReclaimState.markSlotExpired(psi);
-      }
-    }
-    tlCpuExecReclaimState.pendingPostSegmentExpire.clear();
-    retireCpuExpiredSlotsImpl(
-        seg.def.endSlot, tlCpuReclaimPlanCache.cpuLastUse,
-        tlCpuReclaimPlanCache.slotCtxUserOffsets, tlCpuReclaimPlanCache.slotCtxUsers,
+  if ((!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
+      !planLifecycle_.isInFrozenOrReplayState() || !seg.def.isCapturable) {
+    flushCpuPostSegmentExpiredSlotsImpl(
+        this, executeCount_, seg.def.endSlot, totalOutputSlots_,
         protectedWeightBuffers_, deferredSlotDeletes_, outputSlots_, slotOwnership_,
-        contextPool_, planOwnedArrays_, tlCpuExecReclaimState, tlCpuSbsReusePool,
-        "CPU_POST_SEG_RELEASE");
+        contextPool_, planOwnedArrays_);
   }
 #endif
 
