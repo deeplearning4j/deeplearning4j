@@ -430,52 +430,208 @@ SD_KERNEL static void divideContiguousKernel(const void* vx, const void* vy, voi
 //////////////////////////////////////////////////////////////////////////
 // CUDA kernel implementations for 1D broadcast along last dimension
 
-template <typename T>
-SD_KERNEL static void add1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+// Vectorized 128-bit helpers (OpKind: 0=Add, 1=Sub, 2=Mul) matching contiguous kernels bit-for-bit.
+template <typename T, int OpKind>
+static SD_DEVICE SD_INLINE uint4 bfVecBinary128(const uint4 rx, const uint4 ry) {
+#if defined(HAS_FLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+  if constexpr (std::is_same<T, float16>::value) {
+    auto apply2 = [](uint32_t a, uint32_t b) -> uint32_t {
+      const __half2 ha = *reinterpret_cast<const __half2*>(&a);
+      const __half2 hb = *reinterpret_cast<const __half2*>(&b);
+      __half2 hr;
+      if constexpr (OpKind == 0) hr = __hadd2(ha, hb);
+      else if constexpr (OpKind == 1) hr = __hsub2(ha, hb);
+      else hr = __hmul2(ha, hb);
+      return *reinterpret_cast<const uint32_t*>(&hr);
+    };
+    uint4 out;
+    out.x = apply2(rx.x, ry.x);
+    out.y = apply2(rx.y, ry.y);
+    out.z = apply2(rx.z, ry.z);
+    out.w = apply2(rx.w, ry.w);
+    return out;
+  }
+#endif
+#if defined(HAS_BFLOAT16) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same<T, bfloat16>::value) {
+    auto apply2 = [](uint32_t a, uint32_t b) -> uint32_t {
+      const __nv_bfloat162 ha = *reinterpret_cast<const __nv_bfloat162*>(&a);
+      const __nv_bfloat162 hb = *reinterpret_cast<const __nv_bfloat162*>(&b);
+      __nv_bfloat162 hr;
+      if constexpr (OpKind == 0) hr = __hadd2(ha, hb);
+      else if constexpr (OpKind == 1) hr = __hsub2(ha, hb);
+      else hr = __hmul2(ha, hb);
+      return *reinterpret_cast<const uint32_t*>(&hr);
+    };
+    uint4 out;
+    out.x = apply2(rx.x, ry.x);
+    out.y = apply2(rx.y, ry.y);
+    out.z = apply2(rx.z, ry.z);
+    out.w = apply2(rx.w, ry.w);
+    return out;
+  }
+#endif
+  constexpr int kN = static_cast<int>(16 / sizeof(T));
+  const T* xa = reinterpret_cast<const T*>(&rx);
+  const T* ya = reinterpret_cast<const T*>(&ry);
+  uint4 out;
+  T* za = reinterpret_cast<T*>(&out);
+  #pragma unroll
+  for (int k = 0; k < kN; ++k) {
+    if constexpr (OpKind == 0) za[k] = xa[k] + ya[k];
+    else if constexpr (OpKind == 1) za[k] = xa[k] - ya[k];
+    else za[k] = xa[k] * ya[k];
+  }
+  return out;
+}
+
+template <typename T, int OpKind>
+static SD_DEVICE SD_INLINE uint4 bfVecScalar128(const uint4 rx, const T s) {
+  uint4 sy;
+  if constexpr (sizeof(T) == 2) {
+    uint16_t raw;
+    memcpy(&raw, &s, 2);
+    const uint32_t pair = static_cast<uint32_t>(raw) | (static_cast<uint32_t>(raw) << 16);
+    sy.x = pair; sy.y = pair; sy.z = pair; sy.w = pair;
+  } else {
+    uint32_t raw;
+    memcpy(&raw, &s, 4);
+    sy.x = raw; sy.y = raw; sy.z = raw; sy.w = raw;
+  }
+  return bfVecBinary128<T, OpKind>(rx, sy);
+}
+
+template <typename T, int OpKind>
+static SD_DEVICE SD_INLINE void bf1DLastBody(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
   const T* x = reinterpret_cast<const T*>(vx);
   const T* y = reinterpret_cast<const T*>(vy);
   T* z = reinterpret_cast<T*>(vz);
-
   const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
   const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType totalLen = numRows * lastDim;
 
-  sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    sd::LongType col = i % lastDim;
-    z[i] = x[i] + y[col];
+  if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
+    constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+    if (lastDim >= kVec && (lastDim % kVec) == 0 &&
+        ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) |
+          reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
+      const sd::LongType vecLen = totalLen / kVec;
+      const sd::LongType lastVec = lastDim / kVec;
+      const uint4* xVec = reinterpret_cast<const uint4*>(vx);
+      const uint4* yVec = reinterpret_cast<const uint4*>(vy);
+      uint4* zVec = reinterpret_cast<uint4*>(vz);
+      const bool aliased = (vx == vz) || (vy == vz);
+      if (vecLen <= 0x7fffffffLL) {
+        const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+        const uint32_t step32 = static_cast<uint32_t>(step);
+        const uint32_t lvec32 = static_cast<uint32_t>(lastVec);
+        for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+          const uint32_t col = i % lvec32;
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[col] : __ldg(yVec + col);
+          zVec[i] = bfVecBinary128<T, OpKind>(rx, ry);
+        }
+      } else {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const sd::LongType col = i % lastVec;
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          const uint4 ry = aliased ? yVec[col] : __ldg(yVec + col);
+          zVec[i] = bfVecBinary128<T, OpKind>(rx, ry);
+        }
+      }
+      return;
+    }
+  }
+  if (totalLen <= 0x7fffffffLL) {
+    const uint32_t len32 = static_cast<uint32_t>(totalLen);
+    const uint32_t step32 = static_cast<uint32_t>(step);
+    const uint32_t ldim32 = static_cast<uint32_t>(lastDim);
+    for (uint32_t i = static_cast<uint32_t>(tid); i < len32; i += step32) {
+      const uint32_t col = i % ldim32;
+      if constexpr (OpKind == 0) z[i] = x[i] + y[col];
+      else if constexpr (OpKind == 1) z[i] = x[i] - y[col];
+      else z[i] = x[i] * y[col];
+    }
+  } else {
+    for (sd::LongType i = tid; i < totalLen; i += step) {
+      const sd::LongType col = i % lastDim;
+      if constexpr (OpKind == 0) z[i] = x[i] + y[col];
+      else if constexpr (OpKind == 1) z[i] = x[i] - y[col];
+      else z[i] = x[i] * y[col];
+    }
+  }
+}
+
+template <typename T, int OpKind>
+static SD_DEVICE SD_INLINE void bfRowBroadcastBody(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  const T* x = reinterpret_cast<const T*>(vx);
+  const T* y = reinterpret_cast<const T*>(vy);
+  T* z = reinterpret_cast<T*>(vz);
+  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
+  const sd::LongType totalLen = numRows * lastDim;
+
+  if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
+    constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+    if (lastDim >= kVec && (lastDim % kVec) == 0 &&
+        ((reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vz)) & 15u) == 0u) {
+      const sd::LongType vecLen = totalLen / kVec;
+      const sd::LongType lastVec = lastDim / kVec;
+      const uint4* xVec = reinterpret_cast<const uint4*>(vx);
+      uint4* zVec = reinterpret_cast<uint4*>(vz);
+      const bool aliased = (vx == vz) || (vy == vz);
+      if (vecLen <= 0x7fffffffLL) {
+        const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+        const uint32_t step32 = static_cast<uint32_t>(step);
+        const uint32_t lvec32 = static_cast<uint32_t>(lastVec);
+        for (uint32_t i = static_cast<uint32_t>(tid); i < vlen32; i += step32) {
+          const uint32_t row = i / lvec32;
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          zVec[i] = bfVecScalar128<T, OpKind>(rx, y[row]);
+        }
+      } else {
+        for (sd::LongType i = tid; i < vecLen; i += step) {
+          const sd::LongType row = i / lastVec;
+          const uint4 rx = aliased ? xVec[i] : __ldg(xVec + i);
+          zVec[i] = bfVecScalar128<T, OpKind>(rx, y[row]);
+        }
+      }
+      return;
+    }
+  }
+  if (totalLen <= 0x7fffffffLL) {
+    const uint32_t len32 = static_cast<uint32_t>(totalLen);
+    const uint32_t step32 = static_cast<uint32_t>(step);
+    const uint32_t ldim32 = static_cast<uint32_t>(lastDim);
+    for (uint32_t i = static_cast<uint32_t>(tid); i < len32; i += step32) {
+      const uint32_t row = i / ldim32;
+      if constexpr (OpKind == 0) z[i] = x[i] + y[row];
+      else if constexpr (OpKind == 1) z[i] = x[i] - y[row];
+      else z[i] = x[i] * y[row];
+    }
+  } else {
+    for (sd::LongType i = tid; i < totalLen; i += step) {
+      const sd::LongType row = i / lastDim;
+      if constexpr (OpKind == 0) z[i] = x[i] + y[row];
+      else if constexpr (OpKind == 1) z[i] = x[i] - y[row];
+      else z[i] = x[i] * y[row];
+    }
   }
 }
 
 template <typename T>
-SD_KERNEL static void subtract1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
-  const T* x = reinterpret_cast<const T*>(vx);
-  const T* y = reinterpret_cast<const T*>(vy);
-  T* z = reinterpret_cast<T*>(vz);
-
-  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
-
-  sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    sd::LongType col = i % lastDim;
-    z[i] = x[i] - y[col];
-  }
+SD_KERNEL __launch_bounds__(256, 6) static void add1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  bf1DLastBody<T, 0>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
-SD_KERNEL static void multiply1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
-  const T* x = reinterpret_cast<const T*>(vx);
-  const T* y = reinterpret_cast<const T*>(vy);
-  T* z = reinterpret_cast<T*>(vz);
+SD_KERNEL __launch_bounds__(256, 6) static void subtract1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  bf1DLastBody<T, 1>(vx, vy, vz, numRows, lastDim);
+}
 
-  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
-
-  sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    sd::LongType col = i % lastDim;
-    z[i] = x[i] * y[col];
-  }
+template <typename T>
+SD_KERNEL __launch_bounds__(256, 6) static void multiply1DLastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  bf1DLastBody<T, 2>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
@@ -488,49 +644,34 @@ SD_KERNEL static void divide1DLastKernel(const void* vx, const void* vy, void* v
   const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
 
   sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    sd::LongType col = i % lastDim;
-    z[i] = sd::math::sd_quotient<T>(x[i], y[col]);
+  if (totalLen <= 0x7fffffffLL) {
+    const uint32_t len32 = static_cast<uint32_t>(totalLen);
+    const uint32_t step32 = static_cast<uint32_t>(step);
+    const uint32_t ldim32 = static_cast<uint32_t>(lastDim);
+    for (uint32_t i = static_cast<uint32_t>(tid); i < len32; i += step32) {
+      z[i] = sd::math::sd_quotient<T>(x[i], y[i % ldim32]);
+    }
+  } else {
+    for (sd::LongType i = tid; i < totalLen; i += step) {
+      sd::LongType col = i % lastDim;
+      z[i] = sd::math::sd_quotient<T>(x[i], y[col]);
+    }
   }
 }
 
 template <typename T>
-SD_KERNEL static void addRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
-  const T* x = reinterpret_cast<const T*>(vx);
-  const T* y = reinterpret_cast<const T*>(vy);
-  T* z = reinterpret_cast<T*>(vz);
-  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
-  const sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    z[i] = x[i] + y[i / lastDim];
-  }
+SD_KERNEL __launch_bounds__(256, 6) static void addRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  bfRowBroadcastBody<T, 0>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
-SD_KERNEL static void subtractRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
-  const T* x = reinterpret_cast<const T*>(vx);
-  const T* y = reinterpret_cast<const T*>(vy);
-  T* z = reinterpret_cast<T*>(vz);
-  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
-  const sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    z[i] = x[i] - y[i / lastDim];
-  }
+SD_KERNEL __launch_bounds__(256, 6) static void subtractRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  bfRowBroadcastBody<T, 1>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
-SD_KERNEL static void multiplyRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
-  const T* x = reinterpret_cast<const T*>(vx);
-  const T* y = reinterpret_cast<const T*>(vy);
-  T* z = reinterpret_cast<T*>(vz);
-  const sd::LongType tid = static_cast<sd::LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const sd::LongType step = static_cast<sd::LongType>(gridDim.x) * blockDim.x;
-  const sd::LongType totalLen = numRows * lastDim;
-  for (sd::LongType i = tid; i < totalLen; i += step) {
-    z[i] = x[i] * y[i / lastDim];
-  }
+SD_KERNEL __launch_bounds__(256, 6) static void multiplyRowBroadcastKernel(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim) {
+  bfRowBroadcastBody<T, 2>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
@@ -590,20 +731,35 @@ static void divideContiguousLauncher(const void* vx, const void* vy, void* vz, s
 }
 
 template <typename T>
+static dim3 vec1DLastLaunchDims(const void* vx, const void* vy, const void* vz, sd::LongType numRows, sd::LongType lastDim, bool checkY) {
+  sd::LongType workItems = numRows * lastDim;
+  if constexpr (sizeof(T) == 2 || sizeof(T) == 4) {
+    constexpr sd::LongType kVec = static_cast<sd::LongType>(16 / sizeof(T));
+    const uintptr_t mask = checkY
+        ? (reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vy) | reinterpret_cast<uintptr_t>(vz))
+        : (reinterpret_cast<uintptr_t>(vx) | reinterpret_cast<uintptr_t>(vz));
+    if (lastDim >= kVec && (lastDim % kVec) == 0 && (mask & 15u) == 0u) {
+      workItems = workItems / kVec;
+    }
+  }
+  return getGridStrideLaunchDims("broadcastable_fused", workItems);
+}
+
+template <typename T>
 static void add1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  const dim3 dims = vec1DLastLaunchDims<T>(vx, vy, vz, numRows, lastDim, true);
   add1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
 static void subtract1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  const dim3 dims = vec1DLastLaunchDims<T>(vx, vy, vz, numRows, lastDim, true);
   subtract1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
 static void multiply1DLastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  const dim3 dims = vec1DLastLaunchDims<T>(vx, vy, vz, numRows, lastDim, true);
   multiply1DLastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
@@ -615,19 +771,19 @@ static void divide1DLastLauncher(const void* vx, const void* vy, void* vz, sd::L
 
 template <typename T>
 static void addRowBroadcastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  const dim3 dims = vec1DLastLaunchDims<T>(vx, vy, vz, numRows, lastDim, false);
   addRowBroadcastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
 static void subtractRowBroadcastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  const dim3 dims = vec1DLastLaunchDims<T>(vx, vy, vz, numRows, lastDim, false);
   subtractRowBroadcastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
 template <typename T>
 static void multiplyRowBroadcastLauncher(const void* vx, const void* vy, void* vz, sd::LongType numRows, sd::LongType lastDim, cudaStream_t* stream) {
-  const dim3 dims = getGridStrideLaunchDims("broadcastable_fused", numRows * lastDim);
+  const dim3 dims = vec1DLastLaunchDims<T>(vx, vy, vz, numRows, lastDim, false);
   multiplyRowBroadcastKernel<T><<<dims.x, dims.y, dims.z, *stream>>>(vx, vy, vz, numRows, lastDim);
 }
 
