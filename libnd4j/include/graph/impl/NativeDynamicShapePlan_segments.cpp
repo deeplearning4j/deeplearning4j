@@ -5227,8 +5227,11 @@ void flushCpuPostSegmentExpiredSlotsImpl(
 }
 }  // namespace
 
+thread_local uint64_t tlCpuPlanExecutionSeq = 0;
+
 void beginCpuPlanExecutionReusePool() {
   if (tlCpuPlanPoolDepth++ == 0) {
+    ++tlCpuPlanExecutionSeq;
     // Keep warm physical pages pooled across consecutive plan executions on this thread
     // (bounded by CpuSbsReusePool::kMaxBytes = 64 MB) to eliminate ~15k mmap/munmap
     // zero-page faults per dynamic-length TTS sentence. Cleared on plan teardown via
@@ -11939,7 +11942,7 @@ class DriftStabilizedDiskIndex {
     uint64_t exactKey = 0;
   };
 
-  static constexpr const char* kIndexFileName = "drift_stabilized_v2.idx";
+  static constexpr const char* kIndexFileName = "drift_stabilized_v3.idx";
 
   bool ensureLoadedLocked() {
     auto& replay = ReplayCacheManager::getInstance();
@@ -14778,9 +14781,18 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         requestedOutputSlotIndices_, numRequestedOutputs_);
     if (stabTopo.driftJustStabilized) {
       stabTopo.driftJustStabilized = false;
-      // Only record backends that persist compiled artifacts on disk; MLIR CPU JIT
-      // has no disk cache, so preloading it on Line 1 triggers a fresh cold LLVM compile.
-      const bool hasDiskCache = (backendName != nullptr && std::strcmp(backendName, "MLIR CPU JIT") != 0);
+      // Only record backends that actually persist compiled artifacts on disk;
+      // in-memory-only backends (MLIR CPU JIT, OneDNN Graph, ARM MLIR CPU, ARM ACL,
+      // MLX Apple Silicon, Android NNAPI) have no disk cache, so preloading them on
+      // Line 1 triggers a fresh cold compile on every JVM startup.
+      const bool hasDiskCache =
+          backendName != nullptr &&
+          (std::strcmp(backendName, "Triton CPU") == 0 ||
+           std::strcmp(backendName, "Triton GPU") == 0 ||
+           std::strcmp(backendName, "OpenVINO") == 0 ||
+           std::strcmp(backendName, "Vulkan") == 0 ||
+           std::strcmp(backendName, "NVRTC") == 0 ||
+           std::strcmp(backendName, "PTX Template") == 0);
       if (hasDiskCache) {
         dspRecordStabilizedDriftSegment(
             slots_, numSlots_, seg, segShapeKey, graphExecutionMode_,
@@ -16293,11 +16305,41 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE) &&
       !sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_LANE_ROUTE);
   const uint64_t exec0DispatchFp = canExec0Defer ? config::DispatchEpoch::getInstance().fingerprint() : 0ULL;
-  std::vector<std::pair<int, int>> stabilizedDriftRanges;
+  struct Exec0StabilizedRangesMemo {
+    uint64_t execSeq = 0ULL;
+    const NativeDynamicShapePlan* plan = nullptr;
+    int execCount = -1;
+    GraphExecutionMode mode = GraphExecutionMode::GEM_AUTO;
+    uint64_t dispatchFp = 0ULL;
+    std::vector<std::pair<int, int>> ranges;
+  };
+  thread_local Exec0StabilizedRangesMemo tlExec0StabilizedRanges;
+  static const std::vector<std::pair<int, int>> kEmptyStabilizedRanges;
+  std::vector<std::pair<int, int>> uncachedStabilizedDriftRanges;
+  const std::vector<std::pair<int, int>>* stabilizedDriftRangesPtr = &kEmptyStabilizedRanges;
   if (canExec0Defer) {
-    dspCollectStabilizedDriftRanges(slots_, numSlots_, graphExecutionMode_, exec0DispatchFp,
-                                    externalArrays, numExt, stabilizedDriftRanges);
+    if (tlCpuPlanPoolDepth > 0) {
+      if (tlExec0StabilizedRanges.execSeq != tlCpuPlanExecutionSeq ||
+          tlExec0StabilizedRanges.plan != this ||
+          tlExec0StabilizedRanges.execCount != executeCount_ ||
+          tlExec0StabilizedRanges.mode != graphExecutionMode_ ||
+          tlExec0StabilizedRanges.dispatchFp != exec0DispatchFp) {
+        dspCollectStabilizedDriftRanges(slots_, numSlots_, graphExecutionMode_, exec0DispatchFp,
+                                        externalArrays, numExt, tlExec0StabilizedRanges.ranges);
+        tlExec0StabilizedRanges.execSeq = tlCpuPlanExecutionSeq;
+        tlExec0StabilizedRanges.plan = this;
+        tlExec0StabilizedRanges.execCount = executeCount_;
+        tlExec0StabilizedRanges.mode = graphExecutionMode_;
+        tlExec0StabilizedRanges.dispatchFp = exec0DispatchFp;
+      }
+      stabilizedDriftRangesPtr = &tlExec0StabilizedRanges.ranges;
+    } else {
+      dspCollectStabilizedDriftRanges(slots_, numSlots_, graphExecutionMode_, exec0DispatchFp,
+                                      externalArrays, numExt, uncachedStabilizedDriftRanges);
+      stabilizedDriftRangesPtr = &uncachedStabilizedDriftRanges;
+    }
   }
+  const std::vector<std::pair<int, int>>& stabilizedDriftRanges = *stabilizedDriftRangesPtr;
 #else
   const bool canExec0Defer = false;
   const uint64_t exec0DispatchFp = 0ULL;
@@ -16333,6 +16375,13 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     return false;
   };
   const bool isCurrentSegDriftDeferred = isSegDriftDeferred(seg);
+  // Keep dynamic intermediate reclamation active across BOTH SHAPES_FROZEN and REPLAYING
+  // for CPU EMULATED_REPLAY (and compilationFailed) segments: pinEmulatedCrossSegForReplay
+  // already pins all cross-segment inputs/outputs, pinFusedChainForReplay pins fused-chain
+  // head/tail outputs, buildFunctionalReplayPointerSnapshot inspects only true boundary
+  // bindings, and FunctionalReplay already invokes reclaimCpuIntermediatesAfterStep.
+  // Disabling reclamation on entry to REPLAYING caused +160-177 MB of dead internal buffers
+  // to be permanently allocated on top of CpuSbsReusePool on OneDNN/CPU Piper models.
   const bool cpuAllowsDynamicReclaim =
       numLoopRegions_ == 0 &&
       ((graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT && planLifecycle_.isSlotBySlot()) ||
@@ -16340,7 +16389,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
        (executeCount_ == 0 && !hasActiveGraphBackends) ||
        (!planLifecycle_.isSlotBySlot() && !seg.def.isCapturable) ||
        isCurrentSegDriftDeferred ||
-       (!planLifecycle_.isReplaying() && !planLifecycle_.isSlotBySlot() &&
+       (!planLifecycle_.isSlotBySlot() &&
         (seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
          seg.exec.compilationFailed)));
   bool reclaimCpuIntermediates = cpuAllowsDynamicReclaim;
@@ -16508,7 +16557,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
       // On cached warm startups (exec=0), pin ONLY the exact slot intervals recorded in
-      // drift_stabilized_v2.idx (covering both provisional GRAPH_BACKEND and provisional
+      // drift_stabilized_v3.idx (covering both provisional GRAPH_BACKEND and provisional
       // EMULATED_REPLAY slots that resegmentForFreeze() promotes) so platformPrecompileSegments()
       // loads their disk-cached artifacts on Line 1 without pinning any unstabilized vocoder
       // slots that happened to share a coarse provisional segment.
