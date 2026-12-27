@@ -3616,6 +3616,207 @@ SD_DEVICE SD_INLINE uint4 moePackFloatToVec128(const float* in, uint32_t& localM
     return res;
 }
 
+template <typename Out16T, bool kEmitAmax = false>
+SD_DEVICE SD_INLINE uint2 moePackFloat4ToVec64(const float* in, uint32_t& localMax) {
+    uint2 res;
+    if constexpr (std::is_same<Out16T, float16>::value) {
+        const __half2 h01 = __floats2half2_rn(in[0], in[1]);
+        const __half2 h23 = __floats2half2_rn(in[2], in[3]);
+        res.x = *reinterpret_cast<const uint32_t*>(&h01);
+        res.y = *reinterpret_cast<const uint32_t*>(&h23);
+        if constexpr (kEmitAmax) {
+            const uint32_t m0 = moeFiniteAbs16(static_cast<uint16_t>(res.x & 0xFFFFu), false);
+            const uint32_t m1 = moeFiniteAbs16(static_cast<uint16_t>(res.x >> 16), false);
+            const uint32_t m2 = moeFiniteAbs16(static_cast<uint16_t>(res.y & 0xFFFFu), false);
+            const uint32_t m3 = moeFiniteAbs16(static_cast<uint16_t>(res.y >> 16), false);
+            if (m0 > localMax) localMax = m0;
+            if (m1 > localMax) localMax = m1;
+            if (m2 > localMax) localMax = m2;
+            if (m3 > localMax) localMax = m3;
+        }
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(in[0], in[1]);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(in[2], in[3]);
+        res.x = *reinterpret_cast<const uint32_t*>(&b01);
+        res.y = *reinterpret_cast<const uint32_t*>(&b23);
+#else
+        uint16_t b[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bfloat16 bv = static_cast<bfloat16>(in[j]);
+            memcpy(&b[j], &bv, sizeof(uint16_t));
+        }
+        res.x = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 16);
+        res.y = static_cast<uint32_t>(b[2]) | (static_cast<uint32_t>(b[3]) << 16);
+#endif
+        if constexpr (kEmitAmax) {
+            const uint32_t m0 = moeFiniteAbs16(static_cast<uint16_t>(res.x & 0xFFFFu), true);
+            const uint32_t m1 = moeFiniteAbs16(static_cast<uint16_t>(res.x >> 16), true);
+            const uint32_t m2 = moeFiniteAbs16(static_cast<uint16_t>(res.y & 0xFFFFu), true);
+            const uint32_t m3 = moeFiniteAbs16(static_cast<uint16_t>(res.y >> 16), true);
+            if (m0 > localMax) localMax = m0;
+            if (m1 > localMax) localMax = m1;
+            if (m2 > localMax) localMax = m2;
+            if (m3 > localMax) localMax = m3;
+        }
+    }
+    return res;
+}
+
+template <typename Out16T, bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 4) void wideStreamReadRmsNormF32To16VecKernel(
+    const float4* __restrict__ sVec,
+    const void* __restrict__ rwBuf, int rwTypeCode,
+    const void* __restrict__ nwBuf, int nwTypeCode,
+    uint2* __restrict__ outVec,
+    LongType numTokens, int S, LongType vecH, float eps,
+    uint32_t* __restrict__ amaxOut) {
+    constexpr int kMaxChunks = 4;  // 4 * 256 * 4 = 4096 FP32 elements per token in registers (0 B dynamic SMEM)
+    __shared__ float sReadW[16];
+    __shared__ float sWarpSum[8];
+    __shared__ float sInvRms;
+
+    const LongType tok = static_cast<LongType>(blockIdx.x);
+    if (tok >= numTokens) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < S && tid < 16) {
+        sReadW[tid] = moeLoadFloat(rwBuf, rwTypeCode, tid);
+    }
+    __syncthreads();
+
+    const LongType baseVec = tok * static_cast<LongType>(S) * vecH;
+    float vReg[kMaxChunks][4];
+    float localSumSq = 0.0f;
+
+    if (S == 3) {
+        const float w0 = sReadW[0], w1 = sReadW[1], w2 = sReadW[2];
+        #pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+            const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+            if (hv < vecH) {
+                const float4 x0 = __ldg(sVec + baseVec + hv);
+                const float4 x1 = __ldg(sVec + baseVec + vecH + hv);
+                const float4 x2 = __ldg(sVec + baseVec + 2 * vecH + hv);
+                const float v0 = fmaf(x2.x, w2, fmaf(x1.x, w1, x0.x * w0));
+                const float v1 = fmaf(x2.y, w2, fmaf(x1.y, w1, x0.y * w0));
+                const float v2 = fmaf(x2.z, w2, fmaf(x1.z, w1, x0.z * w0));
+                const float v3 = fmaf(x2.w, w2, fmaf(x1.w, w1, x0.w * w0));
+                vReg[c][0] = v0; vReg[c][1] = v1; vReg[c][2] = v2; vReg[c][3] = v3;
+                localSumSq = fmaf(v0, v0, localSumSq);
+                localSumSq = fmaf(v1, v1, localSumSq);
+                localSumSq = fmaf(v2, v2, localSumSq);
+                localSumSq = fmaf(v3, v3, localSumSq);
+            }
+        }
+    } else if (S == 4) {
+        const float w0 = sReadW[0], w1 = sReadW[1], w2 = sReadW[2], w3 = sReadW[3];
+        #pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+            const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+            if (hv < vecH) {
+                const float4 x0 = __ldg(sVec + baseVec + hv);
+                const float4 x1 = __ldg(sVec + baseVec + vecH + hv);
+                const float4 x2 = __ldg(sVec + baseVec + 2 * vecH + hv);
+                const float4 x3 = __ldg(sVec + baseVec + 3 * vecH + hv);
+                const float v0 = fmaf(x3.x, w3, fmaf(x2.x, w2, fmaf(x1.x, w1, x0.x * w0)));
+                const float v1 = fmaf(x3.y, w3, fmaf(x2.y, w2, fmaf(x1.y, w1, x0.y * w0)));
+                const float v2 = fmaf(x3.z, w3, fmaf(x2.z, w2, fmaf(x1.z, w1, x0.z * w0)));
+                const float v3 = fmaf(x3.w, w3, fmaf(x2.w, w2, fmaf(x1.w, w1, x0.w * w0)));
+                vReg[c][0] = v0; vReg[c][1] = v1; vReg[c][2] = v2; vReg[c][3] = v3;
+                localSumSq = fmaf(v0, v0, localSumSq);
+                localSumSq = fmaf(v1, v1, localSumSq);
+                localSumSq = fmaf(v2, v2, localSumSq);
+                localSumSq = fmaf(v3, v3, localSumSq);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+            const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+            if (hv < vecH) {
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int s = 0; s < S; ++s) {
+                    const float ws = (s < 16) ? sReadW[s] : moeLoadFloat(rwBuf, rwTypeCode, s);
+                    const float4 xs = __ldg(sVec + baseVec + static_cast<LongType>(s) * vecH + hv);
+                    a0 = fmaf(xs.x, ws, a0);
+                    a1 = fmaf(xs.y, ws, a1);
+                    a2 = fmaf(xs.z, ws, a2);
+                    a3 = fmaf(xs.w, ws, a3);
+                }
+                vReg[c][0] = a0; vReg[c][1] = a1; vReg[c][2] = a2; vReg[c][3] = a3;
+                localSumSq = fmaf(a0, a0, localSumSq);
+                localSumSq = fmaf(a1, a1, localSumSq);
+                localSumSq = fmaf(a2, a2, localSumSq);
+                localSumSq = fmaf(a3, a3, localSumSq);
+            }
+        }
+    }
+
+    localSumSq = moeWarpReduceSum(localSumSq);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) sWarpSum[warpId] = localSumSq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += sWarpSum[w];
+        sInvRms = rsqrtf(total / static_cast<float>(vecH * 4) + eps);
+    }
+    __syncthreads();
+
+    const float invRms = sInvRms;
+    const bool nwFloatAligned = (nwTypeCode == 0) && ((reinterpret_cast<uintptr_t>(nwBuf) & 15u) == 0u);
+    const bool nw16Aligned = ((std::is_same<Out16T, float16>::value && nwTypeCode == 1) ||
+                              (std::is_same<Out16T, bfloat16>::value && nwTypeCode == 2)) &&
+                             ((reinterpret_cast<uintptr_t>(nwBuf) & 7u) == 0u);
+    uint32_t localMax = 0u;
+    const LongType outBase = tok * vecH;
+
+    #pragma unroll
+    for (int c = 0; c < kMaxChunks; ++c) {
+        const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+        if (hv < vecH) {
+            float nw[4];
+            if (nwFloatAligned) {
+                const float4 n0 = __ldg(reinterpret_cast<const float4*>(nwBuf) + hv);
+                nw[0] = n0.x; nw[1] = n0.y; nw[2] = n0.z; nw[3] = n0.w;
+            } else if (nw16Aligned) {
+                moeUnpackVec64ToFloat4<Out16T>(__ldg(reinterpret_cast<const uint2*>(nwBuf) + hv), nw);
+            } else {
+                const LongType hBase = hv * 4;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) nw[j] = moeLoadFloat(nwBuf, nwTypeCode, hBase + j);
+            }
+            float y[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) y[j] = vReg[c][j] * invRms * nw[j];
+            outVec[outBase + hv] = moePackFloat4ToVec64<Out16T, kEmitAmax>(y, localMax);
+        }
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
 template <typename T, bool kEmitAmax>
 SD_KERNEL __launch_bounds__(256, 4) void wideStreamReadRmsNormVecKernel(
     const uint4* __restrict__ sVec,
@@ -3892,6 +4093,85 @@ SD_KERNEL __launch_bounds__(256, 2) void wideStreamReadRmsNormKernel(
                 if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
             }
             if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <typename Upd16T>
+SD_KERNEL __launch_bounds__(256, 4) void wideStreamMixWriteF32With16UpdateVecKernel(
+    const float4* __restrict__ sVec,
+    const void* __restrict__ mBuf, int mTypeCode,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const uint2* __restrict__ uVec,
+    float4* __restrict__ outVec,
+    LongType numTokens, int S, LongType vecH, bool aliased) {
+    __shared__ float sMix[64];
+    __shared__ float sWrite[8];
+    if (threadIdx.x < static_cast<unsigned int>(S * S)) {
+        sMix[threadIdx.x] = moeLoadFloat(mBuf, mTypeCode, threadIdx.x);
+    }
+    if (threadIdx.x < static_cast<unsigned int>(S)) {
+        sWrite[threadIdx.x] = moeLoadFloat(wBuf, wTypeCode, threadIdx.x);
+    }
+    __syncthreads();
+
+    const LongType hv = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (hv >= vecH) return;
+
+    if (S == 3) {
+        const float m00 = sMix[0], m01 = sMix[1], m02 = sMix[2];
+        const float m10 = sMix[3], m11 = sMix[4], m12 = sMix[5];
+        const float m20 = sMix[6], m21 = sMix[7], m22 = sMix[8];
+        const float w0 = sWrite[0], w1 = sWrite[1], w2 = sWrite[2];
+        for (LongType tok = blockIdx.y; tok < numTokens; tok += gridDim.y) {
+            const LongType base = tok * 3 * vecH + hv;
+            const float4 x0 = aliased ? sVec[base] : __ldg(sVec + base);
+            const float4 x1 = aliased ? sVec[base + vecH] : __ldg(sVec + base + vecH);
+            const float4 x2 = aliased ? sVec[base + 2 * vecH] : __ldg(sVec + base + 2 * vecH);
+            float u[4];
+            moeUnpackVec64ToFloat4<Upd16T>(__ldg(uVec + tok * vecH + hv), u);
+            float4 y0, y1, y2;
+            y0.x = fmaf(m00, x0.x, fmaf(m01, x1.x, fmaf(m02, x2.x, w0 * u[0])));
+            y0.y = fmaf(m00, x0.y, fmaf(m01, x1.y, fmaf(m02, x2.y, w0 * u[1])));
+            y0.z = fmaf(m00, x0.z, fmaf(m01, x1.z, fmaf(m02, x2.z, w0 * u[2])));
+            y0.w = fmaf(m00, x0.w, fmaf(m01, x1.w, fmaf(m02, x2.w, w0 * u[3])));
+            outVec[base] = y0;
+            y1.x = fmaf(m10, x0.x, fmaf(m11, x1.x, fmaf(m12, x2.x, w1 * u[0])));
+            y1.y = fmaf(m10, x0.y, fmaf(m11, x1.y, fmaf(m12, x2.y, w1 * u[1])));
+            y1.z = fmaf(m10, x0.z, fmaf(m11, x1.z, fmaf(m12, x2.z, w1 * u[2])));
+            y1.w = fmaf(m10, x0.w, fmaf(m11, x1.w, fmaf(m12, x2.w, w1 * u[3])));
+            outVec[base + vecH] = y1;
+            y2.x = fmaf(m20, x0.x, fmaf(m21, x1.x, fmaf(m22, x2.x, w2 * u[0])));
+            y2.y = fmaf(m20, x0.y, fmaf(m21, x1.y, fmaf(m22, x2.y, w2 * u[1])));
+            y2.z = fmaf(m20, x0.z, fmaf(m21, x1.z, fmaf(m22, x2.z, w2 * u[2])));
+            y2.w = fmaf(m20, x0.w, fmaf(m21, x1.w, fmaf(m22, x2.w, w2 * u[3])));
+            outVec[base + 2 * vecH] = y2;
+        }
+    } else {
+        const float w0 = sWrite[0], w1 = sWrite[1], w2 = sWrite[2], w3 = sWrite[3];
+        for (LongType tok = blockIdx.y; tok < numTokens; tok += gridDim.y) {
+            const LongType base = tok * 4 * vecH + hv;
+            const float4 x0 = aliased ? sVec[base] : __ldg(sVec + base);
+            const float4 x1 = aliased ? sVec[base + vecH] : __ldg(sVec + base + vecH);
+            const float4 x2 = aliased ? sVec[base + 2 * vecH] : __ldg(sVec + base + 2 * vecH);
+            const float4 x3 = aliased ? sVec[base + 3 * vecH] : __ldg(sVec + base + 3 * vecH);
+            float u[4];
+            moeUnpackVec64ToFloat4<Upd16T>(__ldg(uVec + tok * vecH + hv), u);
+            const float ws[4] = {w0, w1, w2, w3};
+            #pragma unroll
+            for (int so = 0; so < 4; ++so) {
+                const float m0 = sMix[so * 4 + 0];
+                const float m1 = sMix[so * 4 + 1];
+                const float m2 = sMix[so * 4 + 2];
+                const float m3 = sMix[so * 4 + 3];
+                const float wso = ws[so];
+                float4 y;
+                y.x = fmaf(m3, x3.x, fmaf(m2, x2.x, fmaf(m1, x1.x, fmaf(m0, x0.x, wso * u[0]))));
+                y.y = fmaf(m3, x3.y, fmaf(m2, x2.y, fmaf(m1, x1.y, fmaf(m0, x0.y, wso * u[1]))));
+                y.z = fmaf(m3, x3.z, fmaf(m2, x2.z, fmaf(m1, x1.z, fmaf(m0, x0.z, wso * u[2]))));
+                y.w = fmaf(m3, x3.w, fmaf(m2, x2.w, fmaf(m1, x1.w, fmaf(m0, x0.w, wso * u[3]))));
+                outVec[base + static_cast<LongType>(so) * vecH] = y;
+            }
         }
     }
 }
@@ -4834,6 +5114,12 @@ void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* re
         ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u) &&
         ((sTypeCode == 0) ? ((H & 3) == 0) : ((H & 7) == 0));
 
+    const bool mixedF32To16Eligible =
+        !vecEligible &&
+        (sTypeCode == 0) && (outTypeCode == 1 || outTypeCode == 2) && (H <= 4096) && ((H & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(streams->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 7u) == 0u);
+
     if (vecEligible) {
         const LongType vecH = (sTypeCode == 0) ? (H >> 2) : (H >> 3);
         const auto* sVec = reinterpret_cast<const uint4*>(streams->specialBuffer());
@@ -4859,6 +5145,31 @@ void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* re
                     outVec, numTokens, S, vecH, eps, nullptr);
             } else {
                 wideStreamReadRmsNormVecKernel<bfloat16, false><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, nullptr);
+            }
+        }
+    } else if (mixedF32To16Eligible) {
+        const LongType vecH = H >> 2;
+        const auto* sVec = reinterpret_cast<const float4*>(streams->specialBuffer());
+        auto* outVec = reinterpret_cast<uint2*>(output->specialBuffer());
+        if (amaxOut != nullptr) {
+            if (outTypeCode == 1) {
+                wideStreamReadRmsNormF32To16VecKernel<float16, true><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, amaxOut);
+            } else {
+                wideStreamReadRmsNormF32To16VecKernel<bfloat16, true><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, amaxOut);
+            }
+        } else {
+            if (outTypeCode == 1) {
+                wideStreamReadRmsNormF32To16VecKernel<float16, false><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, nullptr);
+            } else {
+                wideStreamReadRmsNormF32To16VecKernel<bfloat16, false><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
                     sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
                     outVec, numTokens, S, vecH, eps, nullptr);
             }
@@ -4907,6 +5218,15 @@ void wideStreamMixWrite(LaunchContext* context, NDArray* streams, NDArray* mixW,
         ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u) &&
         ((sTypeCode == 0) ? ((H & 3) == 0) : ((H & 7) == 0));
 
+    const bool mixedF32Upd16Eligible =
+        !vecEligible &&
+        (S == 3 || S == 4) &&
+        (sTypeCode == 0) && (outTypeCode == 0) && (uTypeCode == 1 || uTypeCode == 2) &&
+        ((H & 3) == 0) &&
+        ((reinterpret_cast<uintptr_t>(streams->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(update->specialBuffer()) & 7u) == 0u);
+
     if (vecEligible) {
         const LongType vecH = (sTypeCode == 0) ? (H >> 2) : (H >> 3);
         const unsigned int gridX = static_cast<unsigned int>((vecH + 255) / 256);
@@ -4926,6 +5246,24 @@ void wideStreamMixWrite(LaunchContext* context, NDArray* streams, NDArray* mixW,
                 uVec, outVec, numTokens, S, vecH, aliased);
         } else {
             wideStreamMixWriteVecKernel<bfloat16><<<grid, 256, 0, stream>>>(
+                sVec, mixW->specialBuffer(), mTypeCode, writeW->specialBuffer(), wTypeCode,
+                uVec, outVec, numTokens, S, vecH, aliased);
+        }
+    } else if (mixedF32Upd16Eligible) {
+        const LongType vecH = H >> 2;
+        const unsigned int gridX = static_cast<unsigned int>((vecH + 255) / 256);
+        const unsigned int gridY = static_cast<unsigned int>(std::min<LongType>(numTokens, 65535));
+        const dim3 grid(gridX, gridY, 1);
+        const bool aliased = (streams->specialBuffer() == output->specialBuffer());
+        const auto* sVec = reinterpret_cast<const float4*>(streams->specialBuffer());
+        const auto* uVec = reinterpret_cast<const uint2*>(update->specialBuffer());
+        auto* outVec = reinterpret_cast<float4*>(output->specialBuffer());
+        if (uTypeCode == 1) {
+            wideStreamMixWriteF32With16UpdateVecKernel<float16><<<grid, 256, 0, stream>>>(
+                sVec, mixW->specialBuffer(), mTypeCode, writeW->specialBuffer(), wTypeCode,
+                uVec, outVec, numTokens, S, vecH, aliased);
+        } else {
+            wideStreamMixWriteF32With16UpdateVecKernel<bfloat16><<<grid, 256, 0, stream>>>(
                 sVec, mixW->specialBuffer(), mTypeCode, writeW->specialBuffer(), wTypeCode,
                 uVec, outVec, numTokens, S, vecH, aliased);
         }

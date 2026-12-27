@@ -1125,6 +1125,222 @@ mod tests {
     }
 
     #[test]
+    fn renders_all_shipped_model_family_chat_templates_across_variants_and_controls() {
+        struct FamilyCase<'a> {
+            name: &'a str,
+            template: &'a str,
+            bos_token: Option<&'a str>,
+            eos_token: Option<&'a str>,
+            expected_default_suffix: &'a str,
+            valid_arg_variants: &'a [(&'a str, &'a str)],
+            invalid_arg_variants: &'a [&'a str],
+        }
+
+        let cases = [
+            FamilyCase {
+                name: "qwen4",
+                template: include_str!("../tests/fixtures/qwen4_chat_template.jinja"),
+                bos_token: None,
+                eos_token: Some("<|im_end|>"),
+                expected_default_suffix: "<|im_start|>assistant\n<think>",
+                valid_arg_variants: &[
+                    (r#"{"enable_thinking":true,"reasoning_effort":"xhigh"}"#, "Reasoning effort is set to xhigh."),
+                    (r#"{"enable_thinking":true,"reasoning_effort":"high"}"#, "Reasoning effort is set to high."),
+                    (r#"{"enable_thinking":true,"reasoning_effort":"low"}"#, "Reasoning effort is set to low."),
+                    (r#"{"enable_thinking":false,"reasoning_effort":"off"}"#, "<|im_start|>assistant\n<think></think>"),
+                    (r#"{"enable_thinking":false}"#, "<|im_start|>assistant\n<think></think>"),
+                ],
+                invalid_arg_variants: &[
+                    r#"{"enable_thinking":true,"reasoning_effort":"off"}"#,
+                    r#"{"reasoning_effort":"medium"}"#,
+                ],
+            },
+            FamilyCase {
+                name: "qwen38_flash_next",
+                template: include_str!("../tests/fixtures/qwen38_flash_next_chat_template.jinja"),
+                bos_token: None,
+                eos_token: Some("<|im_end|>"),
+                expected_default_suffix: "<|im_start|>assistant\n<think>\n",
+                valid_arg_variants: &[
+                    (r#"{"enable_thinking":true,"reasoning_effort":"xhigh"}"#, "Reasoning effort is set to xhigh."),
+                    (r#"{"enable_thinking":true,"reasoning_effort":"medium"}"#, "<|im_start|>assistant\n<think>\n"),
+                    (r#"{"enable_thinking":true,"reasoning_effort":"low"}"#, "Reasoning effort is set to low."),
+                    (r#"{"enable_thinking":false}"#, "<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+                ],
+                invalid_arg_variants: &[
+                    r#"{"enable_thinking":true,"reasoning_effort":"ultra"}"#,
+                ],
+            },
+            FamilyCase {
+                name: "qwen36",
+                template: include_str!("../tests/fixtures/qwen36_chat_template.jinja"),
+                bos_token: None,
+                eos_token: Some("<|im_end|>"),
+                expected_default_suffix: "<|im_start|>assistant\n<think>\n",
+                valid_arg_variants: &[
+                    (r#"{"enable_thinking":true}"#, "<|im_start|>assistant\n<think>\n"),
+                    (r#"{"enable_thinking":false}"#, "<|im_start|>assistant\n<think>\n\n</think>\n\n"),
+                ],
+                invalid_arg_variants: &[],
+            },
+            FamilyCase {
+                name: "nemochonk",
+                template: include_str!("../tests/fixtures/nemochonk_chat_template.jinja"),
+                bos_token: Some("<s>"),
+                eos_token: Some("</s>"),
+                expected_default_suffix: "[/INST]",
+                valid_arg_variants: &[
+                    (r#"{"reasoning_effort":"low"}"#, r#""reasoning_effort":"low""#),
+                    (r#"{"reasoning_effort":"high"}"#, r#""reasoning_effort":"high""#),
+                    (r#"{"reasoning_effort":"max"}"#, r#""reasoning_effort":"max""#),
+                ],
+                invalid_arg_variants: &[
+                    r#"{"reasoning_effort":"medium"}"#,
+                ],
+            },
+            FamilyCase {
+                name: "lfm3",
+                template: include_str!("../tests/fixtures/lfm3_chat_template.jinja"),
+                bos_token: Some("<|startoftext|>"),
+                eos_token: Some("<|im_end|>"),
+                expected_default_suffix: "<|im_start|>assistant\n<think>",
+                valid_arg_variants: &[
+                    (r#"{"enable_thinking":true}"#, "<|im_start|>assistant\n<think>"),
+                    (r#"{"enable_thinking":false}"#, "<|im_start|>assistant\n<think></think>"),
+                ],
+                invalid_arg_variants: &[],
+            },
+            FamilyCase {
+                name: "gemma4",
+                template: include_str!("../tests/fixtures/gemma4_chat_template.jinja"),
+                bos_token: Some("<bos>"),
+                eos_token: Some("<eos>"),
+                expected_default_suffix: "<|turn>model\n<|channel>thought\n<channel|>",
+                valid_arg_variants: &[
+                    (r#"{"enable_thinking":true}"#, "<|turn>model\n"),
+                    (r#"{"enable_thinking":false}"#, "<|turn>model\n<|channel>thought\n<channel|>"),
+                ],
+                invalid_arg_variants: &[],
+            },
+            FamilyCase {
+                name: "exaone35",
+                template: include_str!("../tests/fixtures/exaone35_chat_template.jinja"),
+                bos_token: Some("[BOS]"),
+                eos_token: Some("[|endofturn|]"),
+                expected_default_suffix: "[|assistant|]",
+                valid_arg_variants: &[],
+                invalid_arg_variants: &[],
+            },
+            FamilyCase {
+                name: "muse_glimmer_1_5",
+                template: include_str!("../tests/fixtures/muse_glimmer_1_5_chat_template.jinja"),
+                bos_token: Some("<|begin_of_text|>"),
+                eos_token: Some("<|end_of_text|>"),
+                expected_default_suffix: "<|start|>assistant",
+                valid_arg_variants: &[
+                    (r#"{"reasoning_effort":"low"}"#, "<|start|>assistant"),
+                    (r#"{"reasoning_effort":"medium"}"#, "<|start|>assistant"),
+                    (r#"{"reasoning_effort":"high"}"#, "<|start|>assistant"),
+                    (r#"{"reasoning_effort":"xhigh"}"#, "<|start|>assistant"),
+                ],
+                invalid_arg_variants: &[
+                    r#"{"reasoning_effort":"off"}"#,
+                ],
+            },
+        ];
+
+        for case in &cases {
+            let mut cfg = serde_json::Map::new();
+            cfg.insert("chat_template".to_string(), serde_json::Value::String(case.template.to_string()));
+            if let Some(bos) = case.bos_token {
+                cfg.insert("bos_token".to_string(), serde_json::Value::String(bos.to_string()));
+            }
+            if let Some(eos) = case.eos_token {
+                cfg.insert("eos_token".to_string(), serde_json::Value::String(eos.to_string()));
+            }
+            let cfg_json = serde_json::Value::Object(cfg).to_string();
+
+            // 1. Multi-turn with add_generation_prompt=true and false
+            let multi_turn = serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "What is 2+2?"},
+                    {"role": "assistant", "content": "4"},
+                    {"role": "user", "content": "And 3+3?"}
+                ],
+                "add_generation_prompt": true
+            })
+            .to_string();
+            let rendered = render_chat_template_context(&multi_turn, &cfg_json, "2026-12-27")
+                .unwrap_or_else(|e| panic!("{} default multi-turn render failed: {}", case.name, e));
+            assert!(
+                rendered.ends_with(case.expected_default_suffix),
+                "{}: expected suffix {:?}, got tail {:?}",
+                case.name,
+                case.expected_default_suffix,
+                &rendered[rendered.len().saturating_sub(80)..]
+            );
+
+            let no_gen = serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "Probe"},
+                    {"role": "assistant", "content": "BOUNDARY_TOKEN"}
+                ],
+                "add_generation_prompt": false
+            })
+            .to_string();
+            let rendered_no_gen = render_chat_template_context(&no_gen, &cfg_json, "2026-12-27")
+                .unwrap_or_else(|e| panic!("{} no-gen render failed: {}", case.name, e));
+            assert!(
+                rendered_no_gen.contains("BOUNDARY_TOKEN"),
+                "{}: assistant boundary missing in no-gen render",
+                case.name
+            );
+
+            // 2. Every valid thinking/effort control variant must render cleanly
+            for (extra_json, expected_substr) in case.valid_arg_variants {
+                let mut ctx = serde_json::json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "add_generation_prompt": true
+                });
+                let extra: serde_json::Value = serde_json::from_str(extra_json).unwrap();
+                for (k, v) in extra.as_object().unwrap() {
+                    ctx.as_object_mut().unwrap().insert(k.clone(), v.clone());
+                }
+                let out = render_chat_template_context(&ctx.to_string(), &cfg_json, "2026-12-27")
+                    .unwrap_or_else(|e| panic!("{} variant {} failed: {}", case.name, extra_json, e));
+                assert!(
+                    out.contains(expected_substr),
+                    "{}: variant {} expected {:?} in {:?}",
+                    case.name,
+                    extra_json,
+                    expected_substr,
+                    out
+                );
+            }
+
+            // 3. Conflicting/unsupported control variants must be rejected loudly
+            for extra_json in case.invalid_arg_variants {
+                let mut ctx = serde_json::json!({
+                    "messages": [{"role": "user", "content": "Hello"}],
+                    "add_generation_prompt": true
+                });
+                let extra: serde_json::Value = serde_json::from_str(extra_json).unwrap();
+                for (k, v) in extra.as_object().unwrap() {
+                    ctx.as_object_mut().unwrap().insert(k.clone(), v.clone());
+                }
+                let res = render_chat_template_context(&ctx.to_string(), &cfg_json, "2026-12-27");
+                assert!(
+                    res.is_err(),
+                    "{}: expected invalid variant {} to be rejected, but got {:?}",
+                    case.name,
+                    extra_json,
+                    res
+                );
+            }
+        }
+    }
+
+    #[test]
     fn propagates_template_rejections() {
         let error = render_chat_template(
             r#"[{"role":"tool","content":"result"}]"#,
