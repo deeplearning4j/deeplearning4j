@@ -1851,11 +1851,10 @@ SD_DEVICE SD_INLINE float moeGgmlMxfp4HalfScale(uint8_t e) {
 }
 
 SD_DEVICE SD_INLINE float moeGgmlMxfp4Lut(int nib) {
-    static constexpr float kMxfp4[16] = {
-        0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-        0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
-    };
-    return kMxfp4[nib & 15];
+    // Round 147: register-only bit-exact MXFP4 decode ({0,1,2,3,4,6,8,12} packed in 0xC8643210u).
+    // Eliminates up to 16-way divergent constant-cache LDC replay across warp lanes.
+    const int mag = static_cast<int>((0xC8643210u >> ((nib & 7) << 2)) & 0xFu);
+    return static_cast<float>((nib & 8) ? -mag : mag);
 }
 
 __device__ __noinline__ float moeDecodeGgmlElem(const uint8_t* __restrict__ blkPtr, int quantType, int inBlk) {
@@ -2724,9 +2723,65 @@ SD_DEVICE SD_INLINE void moeLdMatrixX2(
 }
 
 SD_DEVICE SD_INLINE uint32_t moePack2Bf16Bits(float f0, float f1) {
-    const uint32_t lo = static_cast<uint32_t>(moeFloatToBf16Bits(f0));
-    const uint32_t hi = static_cast<uint32_t>(moeFloatToBf16Bits(f1));
-    return lo | (hi << 16);
+    // Round 147: single hardware cvt.rn.bf16x2.f32 instruction (100% bit-exact IEEE RN-even).
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f0, f1);
+    return *reinterpret_cast<const uint32_t*>(&b);
+}
+
+// Round 147: Zero-extra-SMEM, strictly-in-bounds 128-bit LDG.128 warp staging into dstRow (528 B).
+// Stages nBytes <= 272 contiguous weight bytes with 1 warp-wave of coalesced LDG.128 + head/tail
+// bytes (zero OOB reads), eliminating per-lane unaligned byte/u32 global loads across all 8 formats.
+SD_DEVICE SD_INLINE const uint8_t* moeStageRawBytesInPlace(
+    uint16_t* __restrict__ dstRow, const uint8_t* __restrict__ srcBytes, int nBytes, int lane) {
+    uint8_t* dstBytes = reinterpret_cast<uint8_t*>(dstRow);
+    uint4* dstU4 = reinterpret_cast<uint4*>(dstRow);
+    const uintptr_t sAddr = reinterpret_cast<uintptr_t>(srcBytes);
+    const uintptr_t first16 = (sAddr + 15u) & ~static_cast<uintptr_t>(15u);
+    const int head = (first16 <= sAddr + static_cast<uintptr_t>(nBytes))
+        ? static_cast<int>(first16 - sAddr) : nBytes;
+    const int nVec16 = (nBytes - head) >> 4;
+    const int tailOff = head + (nVec16 << 4);
+    const int tailLen = nBytes - tailOff;
+    if (lane < nVec16) {
+        dstU4[1 + lane] = __ldg(reinterpret_cast<const uint4*>(first16) + lane);
+    }
+    if (lane < head) {
+        dstBytes[(16 - head) + lane] = __ldg(srcBytes + lane);
+    }
+    if (lane < tailLen) {
+        dstBytes[16 + (nVec16 << 4) + lane] = __ldg(srcBytes + tailOff + lane);
+    }
+    __syncwarp();
+    return dstBytes + (16 - head);
+}
+
+SD_DEVICE SD_INLINE uint16_t moeReadSmemU16(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        return *reinterpret_cast<const uint16_t*>(p);
+    }
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+SD_DEVICE SD_INLINE float moeReadSmemHalf(const uint8_t* p) {
+    const uint16_t bits = moeReadSmemU16(p);
+    __half h;
+    memcpy(&h, &bits, sizeof(uint16_t));
+    return __half2float(h);
+}
+
+SD_DEVICE SD_INLINE uint32_t moeReadSmemU32(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        const uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
+        const uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
+        return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    }
+    return static_cast<uint32_t>(p[0])
+         | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16)
+         | (static_cast<uint32_t>(p[3]) << 24);
 }
 
 template <int kQuant>
@@ -2749,74 +2804,70 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
             }
         }
     } else if constexpr (kQuant == 23) {
-        // Round 132: single-shot 32-lane coalesced MXFP4 dequant (4 lanes per 32-elem block across
-        // all 8 blocks = 136 contiguous bytes, 1 scale decode per lane, packed 32-bit BF16 SMEM stores).
+        // Round 147: In-place 128-bit LDG.128 warp staging (160 LDG.U8 -> 8 LDG.128), zero-replay
+        // ALU MXFP4 LUT, hardware bf16x2 conversion, and 2x uint2 STS.64 stores (0 extra SMEM).
         const int nBlocksChunk = chunkLen >> 5;
+        const uint8_t* raw = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 5) * 17, nBlocksChunk * 17, lane);
         const int bLocal = lane >> 2;   // 0..7
-        const int j0 = (lane & 3) << 2; // 0, 4, 8, 12
-        const int kOff = bLocal << 5;
-        uint32_t* dstU32 = reinterpret_cast<uint32_t*>(dstRow);
+        const int sub = lane & 3;       // 0..3
+        const int j0 = sub << 2;        // 0, 4, 8, 12
+        uint2 pLo = make_uint2(0u, 0u);
+        uint2 pHi = make_uint2(0u, 0u);
         if (bLocal < nBlocksChunk) {
-            const uint8_t* blk = wRow + ((kBase >> 5) + bLocal) * 17;
-            const float d = moeGgmlMxfp4HalfScale(__ldg(blk));
-            const uint8_t p0 = __ldg(blk + 1 + j0);
-            const uint8_t p1 = __ldg(blk + 2 + j0);
-            const uint8_t p2 = __ldg(blk + 3 + j0);
-            const uint8_t p3 = __ldg(blk + 4 + j0);
-            dstU32[(kOff + j0) >> 1] =
-                moePack2Bf16Bits(moeGgmlMxfp4Lut(p0 & 0x0F) * d, moeGgmlMxfp4Lut(p1 & 0x0F) * d);
-            dstU32[(kOff + j0 + 2) >> 1] =
-                moePack2Bf16Bits(moeGgmlMxfp4Lut(p2 & 0x0F) * d, moeGgmlMxfp4Lut(p3 & 0x0F) * d);
-            dstU32[(kOff + 16 + j0) >> 1] =
-                moePack2Bf16Bits(moeGgmlMxfp4Lut(p0 >> 4) * d, moeGgmlMxfp4Lut(p1 >> 4) * d);
-            dstU32[(kOff + 16 + j0 + 2) >> 1] =
-                moePack2Bf16Bits(moeGgmlMxfp4Lut(p2 >> 4) * d, moeGgmlMxfp4Lut(p3 >> 4) * d);
-        } else {
-            dstU32[(kOff + j0) >> 1] = 0u;
-            dstU32[(kOff + j0 + 2) >> 1] = 0u;
-            dstU32[(kOff + 16 + j0) >> 1] = 0u;
-            dstU32[(kOff + 16 + j0 + 2) >> 1] = 0u;
+            const uint8_t* blk = raw + bLocal * 17;
+            const float d = moeGgmlMxfp4HalfScale(blk[0]);
+            const uint8_t p0 = blk[1 + j0];
+            const uint8_t p1 = blk[2 + j0];
+            const uint8_t p2 = blk[3 + j0];
+            const uint8_t p3 = blk[4 + j0];
+            pLo = make_uint2(
+                moePack2Bf16Bits(moeGgmlMxfp4Lut(p0 & 0x0F) * d, moeGgmlMxfp4Lut(p1 & 0x0F) * d),
+                moePack2Bf16Bits(moeGgmlMxfp4Lut(p2 & 0x0F) * d, moeGgmlMxfp4Lut(p3 & 0x0F) * d));
+            pHi = make_uint2(
+                moePack2Bf16Bits(moeGgmlMxfp4Lut(p0 >> 4) * d, moeGgmlMxfp4Lut(p1 >> 4) * d),
+                moePack2Bf16Bits(moeGgmlMxfp4Lut(p2 >> 4) * d, moeGgmlMxfp4Lut(p3 >> 4) * d));
         }
+        __syncwarp();
+        uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
+        const int u2Base = bLocal << 3;
+        dstU2[u2Base + sub] = pLo;
+        dstU2[u2Base + 4 + sub] = pHi;
     } else if constexpr (kQuant == 4) {
-        // Round 138: 4 lanes per 32-elem Q8_0 block across all 8 blocks in one shot,
-        // 1 scale decode per 4 lanes + 1 single 128-bit uint4 SMEM store per lane (8x fewer STS).
+        // Round 147: In-place 128-bit LDG.128 warp staging (256 LDG.S8 -> 17 LDG.128, 0 __shfl_sync)
+        // + hardware bf16x2 + 128-bit uint4 STS.128 store.
         const int nBlocksChunk = chunkLen >> 5;
+        const uint8_t* raw = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 5) * 34, nBlocksChunk * 34, lane);
         const int bLocal = lane >> 2;
         const int sub = lane & 3;
-        const int groupLeader = lane & ~3;
-        uint4* dstU4 = reinterpret_cast<uint4*>(dstRow);
-        float dVal = 0.0f;
-        if (bLocal < nBlocksChunk && sub == 0) {
-            dVal = moeReadHalf(wRow + ((kBase >> 5) + bLocal) * 34);
-        }
-        const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
+        uint4 packed = make_uint4(0u, 0u, 0u, 0u);
         if (bLocal < nBlocksChunk) {
-            const uint8_t* blk = wRow + ((kBase >> 5) + bLocal) * 34;
+            const uint8_t* blk = raw + bLocal * 34;
+            const float d = moeReadSmemHalf(blk);
             const uint8_t* qPtr = blk + 2 + (sub << 3);
-            uint4 packed;
-            packed.x = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 0))),
-                                        d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 1))));
-            packed.y = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 2))),
-                                        d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 3))));
-            packed.z = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 4))),
-                                        d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 5))));
-            packed.w = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 6))),
-                                        d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 7))));
-            dstU4[lane] = packed;
-        } else {
-            dstU4[lane] = make_uint4(0u, 0u, 0u, 0u);
+            const uint32_t qLo = moeReadSmemU32(qPtr);
+            const uint32_t qHi = moeReadSmemU32(qPtr + 4);
+            packed.x = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(qLo & 255u)),
+                                        d * static_cast<float>(static_cast<int8_t>((qLo >> 8) & 255u)));
+            packed.y = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>((qLo >> 16) & 255u)),
+                                        d * static_cast<float>(static_cast<int8_t>(qLo >> 24)));
+            packed.z = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(qHi & 255u)),
+                                        d * static_cast<float>(static_cast<int8_t>((qHi >> 8) & 255u)));
+            packed.w = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>((qHi >> 16) & 255u)),
+                                        d * static_cast<float>(static_cast<int8_t>(qHi >> 24)));
         }
+        __syncwarp();
+        reinterpret_cast<uint4*>(dstRow)[lane] = packed;
     } else if constexpr (kQuant == 8 || kQuant == 9) {
-        // Round 140: 4-elem/lane vectorized Q4_K/Q5_K dequant (1 uint32_t load + 1 scale pair + 2x uint2 STS.64).
-        // 4x fewer global loads, 4x less scale bit-unpacking, 4x fewer bank-conflict-free SMEM stores!
+        // Round 147: In-place 128-bit LDG.128 warp staging of 144B/176B Q4_K/Q5_K super-block +
+        // 4-elem/lane vectorized SMEM decode + hardware bf16x2 + 2x uint2 STS.64.
         constexpr int kBlockBytes = (kQuant == 8) ? 144 : 176;
         constexpr int kQsOff = (kQuant == 8) ? 16 : 48;
-        const uint8_t* blk = wRow + (kBase >> 8) * kBlockBytes;
-        const float d = moeReadHalf(blk);
-        const float dmin = moeReadHalf(blk + 2);
-        const uint32_t scW0 = moeReadU32(blk + 4);
-        const uint32_t scW1 = moeReadU32(blk + 8);
-        const uint32_t scW2 = moeReadU32(blk + 12);
+        const uint8_t* blk = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 8) * kBlockBytes, kBlockBytes, lane);
+        const float d = moeReadSmemHalf(blk);
+        const float dmin = moeReadSmemHalf(blk + 2);
+        const uint32_t scW0 = moeReadSmemU32(blk + 4);
+        const uint32_t scW1 = moeReadSmemU32(blk + 8);
+        const uint32_t scW2 = moeReadSmemU32(blk + 12);
         const int p = lane >> 3;
         const int g4 = lane & 7;
         const int s0 = p * 2;
@@ -2843,8 +2894,8 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
         const float dmn0 = dmin * static_cast<float>(mn0);
         const float dsc1 = d * static_cast<float>(sc1);
         const float dmn1 = dmin * static_cast<float>(mn1);
-        const uint32_t q4 = moeReadU32(blk + kQsOff + p * 32 + (g4 << 2));
-        const uint32_t qh4 = (kQuant == 9) ? moeReadU32(blk + 16 + (g4 << 2)) : 0u;
+        const uint32_t q4 = moeReadSmemU32(blk + kQsOff + p * 32 + (g4 << 2));
+        const uint32_t qh4 = (kQuant == 9) ? moeReadSmemU32(blk + 16 + (g4 << 2)) : 0u;
         float v0[4], v1[4];
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -2859,26 +2910,30 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
             v0[k] = fmaf(dsc0, static_cast<float>(q0), -dmn0);
             v1[k] = fmaf(dsc1, static_cast<float>(q1), -dmn1);
         }
-        uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
         const int u2Idx0 = (s0 << 3) + g4;
         const int u2Idx1 = (s1 << 3) + g4;
+        uint2 pk0, pk1;
         if (chunkLen >= 256) {
-            dstU2[u2Idx0] = make_uint2(moePack2Bf16Bits(v0[0], v0[1]), moePack2Bf16Bits(v0[2], v0[3]));
-            dstU2[u2Idx1] = make_uint2(moePack2Bf16Bits(v1[0], v1[1]), moePack2Bf16Bits(v1[2], v1[3]));
+            pk0 = make_uint2(moePack2Bf16Bits(v0[0], v0[1]), moePack2Bf16Bits(v0[2], v0[3]));
+            pk1 = make_uint2(moePack2Bf16Bits(v1[0], v1[1]), moePack2Bf16Bits(v1[2], v1[3]));
         } else {
             const int base0 = u2Idx0 << 2;
             const int base1 = u2Idx1 << 2;
-            dstU2[u2Idx0] = make_uint2(
+            pk0 = make_uint2(
                 moePack2Bf16Bits((base0 + 0 < chunkLen) ? v0[0] : 0.0f, (base0 + 1 < chunkLen) ? v0[1] : 0.0f),
                 moePack2Bf16Bits((base0 + 2 < chunkLen) ? v0[2] : 0.0f, (base0 + 3 < chunkLen) ? v0[3] : 0.0f));
-            dstU2[u2Idx1] = make_uint2(
+            pk1 = make_uint2(
                 moePack2Bf16Bits((base1 + 0 < chunkLen) ? v1[0] : 0.0f, (base1 + 1 < chunkLen) ? v1[1] : 0.0f),
                 moePack2Bf16Bits((base1 + 2 < chunkLen) ? v1[2] : 0.0f, (base1 + 3 < chunkLen) ? v1[3] : 0.0f));
         }
+        __syncwarp();
+        uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
+        dstU2[u2Idx0] = pk0;
+        dstU2[u2Idx1] = pk1;
     } else if constexpr (kQuant == 10) {
-        // Round 140: 4-elem/lane vectorized Q6_K dequant (2 uint32_t loads + 2 scale bytes + 2x uint2 STS.64).
-        const uint8_t* blk = wRow + (kBase >> 8) * 210;
-        const float d = moeReadHalf(blk + 208);
+        // Round 147: In-place 128-bit LDG.128 warp staging of 210B Q6_K super-block + 4-elem/lane decode.
+        const uint8_t* blk = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 8) * 210, 210, lane);
+        const float d = moeReadSmemHalf(blk + 208);
         const int half = lane >> 4;
         const int qPair = (lane >> 3) & 1;
         const int g4 = lane & 7;
@@ -2887,10 +2942,10 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
         const int scHiIdx = scLoIdx + 4;
         const int qhShiftLo = qPair * 2;
         const int qhShiftHi = qhShiftLo + 4;
-        const uint32_t ql4 = moeReadU32(blk + half * 64 + qPair * 32 + (g4 << 2));
-        const uint32_t qh4 = moeReadU32(blk + 128 + half * 32 + (g4 << 2));
-        const float dsLo = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scLoIdx)));
-        const float dsHi = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scHiIdx)));
+        const uint32_t ql4 = moeReadSmemU32(blk + half * 64 + qPair * 32 + (g4 << 2));
+        const uint32_t qh4 = moeReadSmemU32(blk + 128 + half * 32 + (g4 << 2));
+        const float dsLo = d * static_cast<float>(static_cast<int8_t>(blk[scLoIdx]));
+        const float dsHi = d * static_cast<float>(static_cast<int8_t>(blk[scHiIdx]));
         float vLo[4], vHi[4];
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -2899,45 +2954,72 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
             vLo[k] = dsLo * static_cast<float>(static_cast<int>((qlb & 15u) | (((qhb >> qhShiftLo) & 3u) << 4)) - 32);
             vHi[k] = dsHi * static_cast<float>(static_cast<int>((qlb >> 4) | (((qhb >> qhShiftHi) & 3u) << 4)) - 32);
         }
-        uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
         const int u2Lo = half * 32 + qPair * 8 + g4;
         const int u2Hi = u2Lo + 16;
+        uint2 pkLo, pkHi;
         if (chunkLen >= 256) {
-            dstU2[u2Lo] = make_uint2(moePack2Bf16Bits(vLo[0], vLo[1]), moePack2Bf16Bits(vLo[2], vLo[3]));
-            dstU2[u2Hi] = make_uint2(moePack2Bf16Bits(vHi[0], vHi[1]), moePack2Bf16Bits(vHi[2], vHi[3]));
+            pkLo = make_uint2(moePack2Bf16Bits(vLo[0], vLo[1]), moePack2Bf16Bits(vLo[2], vLo[3]));
+            pkHi = make_uint2(moePack2Bf16Bits(vHi[0], vHi[1]), moePack2Bf16Bits(vHi[2], vHi[3]));
         } else {
             const int baseLo = u2Lo << 2;
             const int baseHi = u2Hi << 2;
-            dstU2[u2Lo] = make_uint2(
+            pkLo = make_uint2(
                 moePack2Bf16Bits((baseLo + 0 < chunkLen) ? vLo[0] : 0.0f, (baseLo + 1 < chunkLen) ? vLo[1] : 0.0f),
                 moePack2Bf16Bits((baseLo + 2 < chunkLen) ? vLo[2] : 0.0f, (baseLo + 3 < chunkLen) ? vLo[3] : 0.0f));
-            dstU2[u2Hi] = make_uint2(
+            pkHi = make_uint2(
                 moePack2Bf16Bits((baseHi + 0 < chunkLen) ? vHi[0] : 0.0f, (baseHi + 1 < chunkLen) ? vHi[1] : 0.0f),
                 moePack2Bf16Bits((baseHi + 2 < chunkLen) ? vHi[2] : 0.0f, (baseHi + 3 < chunkLen) ? vHi[3] : 0.0f));
         }
-    } else if constexpr (kQuant == 19) {
-        const uint8_t* blk = wRow + (kBase >> 8) * 136;
-        const float d0 = moeReadHalf(blk);
-        const uint16_t scalesH = moeReadU16(blk + 2);
-        const int lane15 = lane & 15;
-        const int hiShift = (lane >= 16) ? 4 : 0;
-        #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int sc = ((__ldg(blk + 4 + (g >> 1)) >> (4 * (g & 1))) & 15)
-                         | (((scalesH >> (2 * g)) & 3) << 4);
-            const float dg = d0 * static_cast<float>(sc - 32);
-            const uint8_t qByte = __ldg(blk + 8 + g * 16 + lane15);
-            const int q = (qByte >> hiShift) & 15;
-            const int idx = (g << 5) + lane;
-            dstRow[idx] = (idx < chunkLen)
-                ? moeFloatToBf16Bits(dg * static_cast<float>(kernelspec::ggml::device_tables::kvalues_iq4nl[q])) : 0u;
-        }
-    } else if constexpr (kQuant == 17) {
-        // Round 138: 4-element-per-entry IQ3_S dequant (2 entries/lane across 64 entries = 256 elems):
-        // 4x fewer iq3s_grid LUT lookups & global byte loads + bank-conflict-free 64-bit uint2 SMEM stores!
-        const uint8_t* blk = wRow + (kBase >> 8) * 110;
-        const float d0 = moeReadHalf(blk);
+        __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
+        dstU2[u2Lo] = pkLo;
+        dstU2[u2Hi] = pkHi;
+    } else if constexpr (kQuant == 19) {
+        // Round 147: Upgraded IQ4_XS from 8-iter scalar LDG.U8 + STS.16 loop to 1-shot 4-elem/lane
+        // vectorized with in-place 128-bit LDG.128 staging (136B -> 8 LDG.128) + 2x uint2 STS.64!
+        const uint8_t* blk = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 8) * 136, 136, lane);
+        const float d0 = moeReadSmemHalf(blk);
+        const uint16_t scalesH = moeReadSmemU16(blk + 2);
+        const int g = lane >> 2;        // 0..7
+        const int sub = lane & 3;       // 0..3
+        const int j0 = sub << 2;        // 0, 4, 8, 12
+        const int sc = ((blk[4 + (g >> 1)] >> (4 * (g & 1))) & 15)
+                     | (((scalesH >> (2 * g)) & 3) << 4);
+        const float dg = d0 * static_cast<float>(sc - 32);
+        const uint32_t q4 = moeReadSmemU32(blk + 8 + g * 16 + j0);
+        float vLo[4], vHi[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = (q4 >> (k * 8)) & 255u;
+            vLo[k] = dg * static_cast<float>(kernelspec::ggml::device_tables::kvalues_iq4nl[qb & 15u]);
+            vHi[k] = dg * static_cast<float>(kernelspec::ggml::device_tables::kvalues_iq4nl[qb >> 4]);
+        }
+        const int u2Lo = (g << 3) + sub;
+        const int u2Hi = u2Lo + 4;
+        uint2 pkLo, pkHi;
+        if (chunkLen >= 256) {
+            pkLo = make_uint2(moePack2Bf16Bits(vLo[0], vLo[1]), moePack2Bf16Bits(vLo[2], vLo[3]));
+            pkHi = make_uint2(moePack2Bf16Bits(vHi[0], vHi[1]), moePack2Bf16Bits(vHi[2], vHi[3]));
+        } else {
+            const int baseLo = u2Lo << 2;
+            const int baseHi = u2Hi << 2;
+            pkLo = make_uint2(
+                moePack2Bf16Bits((baseLo + 0 < chunkLen) ? vLo[0] : 0.0f, (baseLo + 1 < chunkLen) ? vLo[1] : 0.0f),
+                moePack2Bf16Bits((baseLo + 2 < chunkLen) ? vLo[2] : 0.0f, (baseLo + 3 < chunkLen) ? vLo[3] : 0.0f));
+            pkHi = make_uint2(
+                moePack2Bf16Bits((baseHi + 0 < chunkLen) ? vHi[0] : 0.0f, (baseHi + 1 < chunkLen) ? vHi[1] : 0.0f),
+                moePack2Bf16Bits((baseHi + 2 < chunkLen) ? vHi[2] : 0.0f, (baseHi + 3 < chunkLen) ? vHi[3] : 0.0f));
+        }
+        __syncwarp();
+        uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
+        dstU2[u2Lo] = pkLo;
+        dstU2[u2Hi] = pkHi;
+    } else if constexpr (kQuant == 17) {
+        // Round 147: In-place 128-bit LDG.128 warp staging of 110B IQ3_S block (256 LDG.U8 -> 6-7 LDG.128)
+        // + 4-elem/entry vectorized decode + hardware bf16x2 + 2x uint2 STS.64.
+        const uint8_t* blk = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 8) * 110, 110, lane);
+        const float d0 = moeReadSmemHalf(blk);
+        uint2 pk[2];
         #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
             const int entry = lane + pass * 32;
@@ -2947,27 +3029,31 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
                 const int q4 = entry & 7;
                 const int l = q4 >> 1;
                 const int baseComp = (q4 & 1) << 2;
-                const int sc = (__ldg(blk + 106 + (g >> 1)) >> (4 * (g & 1))) & 15;
+                const int sc = (blk[106 + (g >> 1)] >> (4 * (g & 1))) & 15;
                 const float dg = d0 * static_cast<float>(1 + 2 * sc);
-                const uint8_t qh = __ldg(blk + 66 + g);
-                const int idx9 = static_cast<int>(__ldg(blk + 2 + entry)) | (((qh >> q4) & 1) << 8);
-                const uint8_t sg = __ldg(blk + 74 + g * 4 + l);
+                const uint8_t qh = blk[66 + g];
+                const int idx9 = static_cast<int>(blk[2 + entry]) | (((qh >> q4) & 1) << 8);
+                const uint8_t sg = blk[74 + g * 4 + l];
                 const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[idx9]);
                 const float v0 = (dg * static_cast<float>(gWord & 255u)) * (((sg >> (baseComp + 0)) & 1) ? -1.0f : 1.0f);
                 const float v1 = (dg * static_cast<float>((gWord >> 8) & 255u)) * (((sg >> (baseComp + 1)) & 1) ? -1.0f : 1.0f);
                 const float v2 = (dg * static_cast<float>((gWord >> 16) & 255u)) * (((sg >> (baseComp + 2)) & 1) ? -1.0f : 1.0f);
                 const float v3 = (dg * static_cast<float>((gWord >> 24) & 255u)) * (((sg >> (baseComp + 3)) & 1) ? -1.0f : 1.0f);
-                dstU2[entry] = make_uint2(moePack2Bf16Bits(v0, v1), moePack2Bf16Bits(v2, v3));
+                pk[pass] = make_uint2(moePack2Bf16Bits(v0, v1), moePack2Bf16Bits(v2, v3));
             } else {
-                dstU2[entry] = make_uint2(0u, 0u);
+                pk[pass] = make_uint2(0u, 0u);
             }
         }
-    } else if constexpr (kQuant == 14) {
-        // Round 138: 4-element-per-entry IQ3_XXS dequant (2 entries/lane across 64 entries = 256 elems):
-        // 4x fewer iq3xxs_grid LUT lookups & aux loads + bank-conflict-free 64-bit uint2 SMEM stores!
-        const uint8_t* blk = wRow + (kBase >> 8) * 98;
-        const float d0 = moeReadHalf(blk);
+        __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
+        dstU2[lane] = pk[0];
+        dstU2[lane + 32] = pk[1];
+    } else if constexpr (kQuant == 14) {
+        // Round 147: In-place 128-bit LDG.128 warp staging of 98B IQ3_XXS block (128 LDG -> 5-6 LDG.128)
+        // + 4-elem/entry vectorized decode + hardware bf16x2 + 2x uint2 STS.64.
+        const uint8_t* blk = moeStageRawBytesInPlace(dstRow, wRow + (kBase >> 8) * 98, 98, lane);
+        const float d0 = moeReadSmemHalf(blk);
+        uint2 pk[2];
         #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
             const int entry = lane + pass * 32;
@@ -2977,10 +3063,10 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
                 const int q4 = entry & 7;
                 const int l = q4 >> 1;
                 const int baseComp = (q4 & 1) << 2;
-                const uint32_t aux = moeReadU32(blk + 66 + g * 4);
+                const uint32_t aux = moeReadSmemU32(blk + 66 + g * 4);
                 const int sc = static_cast<int>((aux >> 28) & 15u);
                 const float dg = (d0 * (static_cast<float>(sc) + 0.5f)) * 0.5f;
-                const int idx8 = static_cast<int>(__ldg(blk + 2 + entry));
+                const int idx8 = static_cast<int>(blk[2 + entry]);
                 const uint32_t signs7 = (aux >> (7 * l)) & 127u;
                 const uint32_t signs = signs7 | ((static_cast<uint32_t>(__popc(signs7)) & 1u) << 7);
                 const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[idx8]);
@@ -2988,11 +3074,15 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
                 const float v1 = (dg * static_cast<float>((gWord >> 8) & 255u)) * (((signs >> (baseComp + 1)) & 1u) ? -1.0f : 1.0f);
                 const float v2 = (dg * static_cast<float>((gWord >> 16) & 255u)) * (((signs >> (baseComp + 2)) & 1u) ? -1.0f : 1.0f);
                 const float v3 = (dg * static_cast<float>((gWord >> 24) & 255u)) * (((signs >> (baseComp + 3)) & 1u) ? -1.0f : 1.0f);
-                dstU2[entry] = make_uint2(moePack2Bf16Bits(v0, v1), moePack2Bf16Bits(v2, v3));
+                pk[pass] = make_uint2(moePack2Bf16Bits(v0, v1), moePack2Bf16Bits(v2, v3));
             } else {
-                dstU2[entry] = make_uint2(0u, 0u);
+                pk[pass] = make_uint2(0u, 0u);
             }
         }
+        __syncwarp();
+        uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
+        dstU2[lane] = pk[0];
+        dstU2[lane + 32] = pk[1];
     }
 }
 #endif

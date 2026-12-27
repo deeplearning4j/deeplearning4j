@@ -2457,38 +2457,29 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ6KDequantDenseBlockKernel(
 
 // Vectorized Q8_0 dense dequantization: 4 threads per 32-element (34-byte) block (8 blocks/warp,
 // 64 blocks = 2048 elements per 256-thread CTA). Lane (lane & 3) == 0 decodes fp16 scale d once and
-// broadcasts across its 4-thread group; each thread converts 8 contiguous int8s and issues 128-bit
-// coalesced uint4 (BF16/FP16) or dual float4 (FP32) stores.
+// Round 147: Warp-cooperative 128-bit LDG.128 Q8_0 dense block dequantization:
+// 1 warp stages 8 consecutive 34-byte Q8_0 blocks (272 bytes) into a 304B per-warp SMEM buffer
+// using <=17 coalesced LDG.128 (replacing 256 LDG.S8 + 8 LDG.U16 + 32 __shfl_sync per warp = 15x
+// fewer global loads), then each lane converts 8 contiguous int8s via hardware bf16x2/f16x2 and
+// writes coalesced 128-bit uint4 (BF16/FP16) or dual float4 (FP32) stores.
 template <typename W>
 SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ8_0DequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
+    __shared__ __align__(16) uint4 sQ8Warp[8][19];
+    const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
+    const int bLocal = lane >> 2;
     const int sub = lane & 3;
     const int groupLeader = lane & ~3;
-    const LongType blkGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 2;
-    const LongType totalBlkGroups = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 2;
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const LongType numFullGroups = numBlocks >> 3;
     const bool outAligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
-    for (LongType b = blkGlobal; b < numBlocks; b += totalBlkGroups) {
-        const uint8_t* blk = wBytes + b * 34;
-        float dVal = 0.0f;
-        if (sub == 0) {
-            kernelspec::ggml::ScalarAccess access{blk};
-            dVal = static_cast<float>(access.half(0));
-        }
-        const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
-        const uint8_t* qPtr = blk + 2 + sub * 8;
-        const float v0 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 0)));
-        const float v1 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 1)));
-        const float v2 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 2)));
-        const float v3 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 3)));
-        const float v4 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 4)));
-        const float v5 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 5)));
-        const float v6 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 6)));
-        const float v7 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 7)));
-        W* dst = out + (b << 5) + (sub << 3);
+    auto store8 = [&](W* dst, float v0, float v1, float v2, float v3,
+                      float v4, float v5, float v6, float v7) {
         if constexpr (std::is_same<W, bfloat16>::value) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
             if (outAligned16) {
@@ -2502,7 +2493,7 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ8_0DequantDenseBlockKernel(
                 packed.z = *reinterpret_cast<const uint32_t*>(&b45);
                 packed.w = *reinterpret_cast<const uint32_t*>(&b67);
                 *reinterpret_cast<uint4*>(dst) = packed;
-                continue;
+                return;
             }
 #endif
         } else if constexpr (std::is_same<W, float16>::value) {
@@ -2517,19 +2508,82 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ8_0DequantDenseBlockKernel(
                 packed.z = *reinterpret_cast<const uint32_t*>(&h45);
                 packed.w = *reinterpret_cast<const uint32_t*>(&h67);
                 *reinterpret_cast<uint4*>(dst) = packed;
-                continue;
+                return;
             }
         } else if constexpr (std::is_same<W, float>::value) {
             if (outAligned16) {
                 reinterpret_cast<float4*>(dst)[0] = make_float4(v0, v1, v2, v3);
                 reinterpret_cast<float4*>(dst)[1] = make_float4(v4, v5, v6, v7);
-                continue;
+                return;
             }
         }
         dst[0] = ggmlDequantCastScalar<W>(v0); dst[1] = ggmlDequantCastScalar<W>(v1);
         dst[2] = ggmlDequantCastScalar<W>(v2); dst[3] = ggmlDequantCastScalar<W>(v3);
         dst[4] = ggmlDequantCastScalar<W>(v4); dst[5] = ggmlDequantCastScalar<W>(v5);
         dst[6] = ggmlDequantCastScalar<W>(v6); dst[7] = ggmlDequantCastScalar<W>(v7);
+    };
+
+    uint4* sU4 = sQ8Warp[warp];
+    uint8_t* sBytes = reinterpret_cast<uint8_t*>(sU4);
+    for (LongType g = warpGlobal; g < numFullGroups; g += totalWarps) {
+        const LongType bBase = g << 3;
+        const uint8_t* srcBytes = wBytes + bBase * 34;
+        const uintptr_t sAddr = reinterpret_cast<uintptr_t>(srcBytes);
+        const uintptr_t first16 = (sAddr + 15u) & ~static_cast<uintptr_t>(15u);
+        const int head = static_cast<int>(first16 - sAddr);
+        const int nVec16 = (272 - head) >> 4;
+        const int tailOff = head + (nVec16 << 4);
+        const int tailLen = 272 - tailOff;
+        if (lane < nVec16) {
+            sU4[1 + lane] = __ldg(reinterpret_cast<const uint4*>(first16) + lane);
+        }
+        if (lane < head) {
+            sBytes[(16 - head) + lane] = __ldg(srcBytes + lane);
+        }
+        if (lane < tailLen) {
+            sBytes[16 + (nVec16 << 4) + lane] = __ldg(srcBytes + tailOff + lane);
+        }
+        __syncwarp();
+
+        const uint8_t* blk = sBytes + (16 - head) + bLocal * 34;
+        const uint16_t dBits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+        __half dHalf;
+        memcpy(&dHalf, &dBits, sizeof(uint16_t));
+        const float d = __half2float(dHalf);
+        const uint8_t* qPtr = blk + 2 + (sub << 3);
+        const float v0 = d * static_cast<float>(static_cast<int8_t>(qPtr[0]));
+        const float v1 = d * static_cast<float>(static_cast<int8_t>(qPtr[1]));
+        const float v2 = d * static_cast<float>(static_cast<int8_t>(qPtr[2]));
+        const float v3 = d * static_cast<float>(static_cast<int8_t>(qPtr[3]));
+        const float v4 = d * static_cast<float>(static_cast<int8_t>(qPtr[4]));
+        const float v5 = d * static_cast<float>(static_cast<int8_t>(qPtr[5]));
+        const float v6 = d * static_cast<float>(static_cast<int8_t>(qPtr[6]));
+        const float v7 = d * static_cast<float>(static_cast<int8_t>(qPtr[7]));
+        store8(out + ((bBase + bLocal) << 5) + (sub << 3), v0, v1, v2, v3, v4, v5, v6, v7);
+        __syncwarp();
+    }
+
+    if (warpGlobal == 0) {
+        const LongType b = (numFullGroups << 3) + bLocal;
+        float dVal = 0.0f;
+        if (b < numBlocks && sub == 0) {
+            kernelspec::ggml::ScalarAccess access{wBytes + b * 34};
+            dVal = static_cast<float>(access.half(0));
+        }
+        const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
+        if (b < numBlocks) {
+            const uint8_t* blk = wBytes + b * 34;
+            const uint8_t* qPtr = blk + 2 + (sub << 3);
+            const float v0 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 0)));
+            const float v1 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 1)));
+            const float v2 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 2)));
+            const float v3 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 3)));
+            const float v4 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 4)));
+            const float v5 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 5)));
+            const float v6 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 6)));
+            const float v7 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 7)));
+            store8(out + (b << 5) + (sub << 3), v0, v1, v2, v3, v4, v5, v6, v7);
+        }
     }
 }
 
