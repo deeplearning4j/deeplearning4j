@@ -2372,27 +2372,81 @@ SD_KERNEL static void ggmlQ6KDequantDenseBlockKernel(
     }
 }
 
-// Warp-cooperative Q8_0 dense dequantization: 1 warp (32 lanes) per 32-element (34-byte) block.
-// Lane 0 decodes fp16 scale d once and shuffle-broadcasts across all 32 lanes.
+// Vectorized Q8_0 dense dequantization: 4 threads per 32-element (34-byte) block (8 blocks/warp,
+// 64 blocks = 2048 elements per 256-thread CTA). Lane (lane & 3) == 0 decodes fp16 scale d once and
+// broadcasts across its 4-thread group; each thread converts 8 contiguous int8s and issues 128-bit
+// coalesced uint4 (BF16/FP16) or dual float4 (FP32) stores.
 template <typename W>
-SD_KERNEL static void ggmlQ8_0DequantDenseBlockKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ8_0DequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
-    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const int sub = lane & 3;
+    const int groupLeader = lane & ~3;
+    const LongType blkGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 2;
+    const LongType totalBlkGroups = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 2;
+    const bool outAligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
-    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+    for (LongType b = blkGlobal; b < numBlocks; b += totalBlkGroups) {
         const uint8_t* blk = wBytes + b * 34;
         float dVal = 0.0f;
-        if (lane == 0) {
+        if (sub == 0) {
             kernelspec::ggml::ScalarAccess access{blk};
             dVal = static_cast<float>(access.half(0));
         }
-        const kernelspec::ggml::Float d(__shfl_sync(0xffffffffu, dVal, 0));
-        const kernelspec::ggml::Float q(static_cast<float>(static_cast<int8_t>(blk[2 + lane])));
-        out[(b << 5) + lane] = static_cast<W>(static_cast<float>(d * q));
+        const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
+        const uint8_t* qPtr = blk + 2 + sub * 8;
+        const float v0 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 0)));
+        const float v1 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 1)));
+        const float v2 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 2)));
+        const float v3 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 3)));
+        const float v4 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 4)));
+        const float v5 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 5)));
+        const float v6 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 6)));
+        const float v7 = d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 7)));
+        W* dst = out + (b << 5) + (sub << 3);
+        if constexpr (std::is_same<W, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if (outAligned16) {
+                const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
+                const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+                const __nv_bfloat162 b45 = __floats2bfloat162_rn(v4, v5);
+                const __nv_bfloat162 b67 = __floats2bfloat162_rn(v6, v7);
+                uint4 packed;
+                packed.x = *reinterpret_cast<const uint32_t*>(&b01);
+                packed.y = *reinterpret_cast<const uint32_t*>(&b23);
+                packed.z = *reinterpret_cast<const uint32_t*>(&b45);
+                packed.w = *reinterpret_cast<const uint32_t*>(&b67);
+                *reinterpret_cast<uint4*>(dst) = packed;
+                continue;
+            }
+#endif
+        } else if constexpr (std::is_same<W, float16>::value) {
+            if (outAligned16) {
+                const __half2 h01 = __floats2half2_rn(v0, v1);
+                const __half2 h23 = __floats2half2_rn(v2, v3);
+                const __half2 h45 = __floats2half2_rn(v4, v5);
+                const __half2 h67 = __floats2half2_rn(v6, v7);
+                uint4 packed;
+                packed.x = *reinterpret_cast<const uint32_t*>(&h01);
+                packed.y = *reinterpret_cast<const uint32_t*>(&h23);
+                packed.z = *reinterpret_cast<const uint32_t*>(&h45);
+                packed.w = *reinterpret_cast<const uint32_t*>(&h67);
+                *reinterpret_cast<uint4*>(dst) = packed;
+                continue;
+            }
+        } else if constexpr (std::is_same<W, float>::value) {
+            if (outAligned16) {
+                reinterpret_cast<float4*>(dst)[0] = make_float4(v0, v1, v2, v3);
+                reinterpret_cast<float4*>(dst)[1] = make_float4(v4, v5, v6, v7);
+                continue;
+            }
+        }
+        dst[0] = static_cast<W>(v0); dst[1] = static_cast<W>(v1);
+        dst[2] = static_cast<W>(v2); dst[3] = static_cast<W>(v3);
+        dst[4] = static_cast<W>(v4); dst[5] = static_cast<W>(v5);
+        dst[6] = static_cast<W>(v6); dst[7] = static_cast<W>(v7);
     }
 }
 
@@ -3355,11 +3409,12 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
     } else if (quantType == GGML_QUANT_Q8_0) {
         if ((totalElems & 31) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
             const long long numBlocks = totalElems >> 5;
-            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
-            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
-            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+            const long long blocksPerCta = static_cast<long long>(dims.y >> 2);
+            const long long neededBlocks = (numBlocks + blocksPerCta - 1) / blocksPerCta;
+            const long long maxGrid = static_cast<long long>(std::max<unsigned int>(dims.x, 2048u));
+            const unsigned int gridX = neededBlocks < maxGrid
                 ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-                : dims.x;
+                : static_cast<unsigned int>(maxGrid);
             ggmlQ8_0DequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
                 wBytes, dst, numBlocks);
         } else {
@@ -3383,9 +3438,10 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
             const long long numBlocks = totalElems >> 8;
             const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
             const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
-            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+            const long long maxGrid = static_cast<long long>(std::max<unsigned int>(dims.x, 2048u));
+            const unsigned int gridX = neededBlocks < maxGrid
                 ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-                : dims.x;
+                : static_cast<unsigned int>(maxGrid);
             ggmlQ2KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
                 wBytes, dst, numBlocks);
         } else {
@@ -3397,9 +3453,10 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
             const long long numBlocks = totalElems >> 8;
             const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
             const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
-            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+            const long long maxGrid = static_cast<long long>(std::max<unsigned int>(dims.x, 2048u));
+            const unsigned int gridX = neededBlocks < maxGrid
                 ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-                : dims.x;
+                : static_cast<unsigned int>(maxGrid);
             ggmlQ3KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
                 wBytes, dst, numBlocks);
         } else {
@@ -3411,9 +3468,10 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
             const long long numBlocks = totalElems >> 8;
             const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
             const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
-            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+            const long long maxGrid = static_cast<long long>(std::max<unsigned int>(dims.x, 2048u));
+            const unsigned int gridX = neededBlocks < maxGrid
                 ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-                : dims.x;
+                : static_cast<unsigned int>(maxGrid);
             ggmlQ5KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
                 wBytes, dst, numBlocks);
         } else {
@@ -3425,9 +3483,10 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
             const long long numBlocks = totalElems >> 8;
             const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
             const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
-            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+            const long long maxGrid = static_cast<long long>(std::max<unsigned int>(dims.x, 2048u));
+            const unsigned int gridX = neededBlocks < maxGrid
                 ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
-                : dims.x;
+                : static_cast<unsigned int>(maxGrid);
             ggmlQ6KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
                 wBytes, dst, numBlocks);
         } else {
