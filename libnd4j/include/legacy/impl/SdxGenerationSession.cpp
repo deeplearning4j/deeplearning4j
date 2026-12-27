@@ -216,6 +216,77 @@ void assignScalar(NDArray* array, double value) {
   array->assign(value);
 }
 
+// Host-direct element write without forcing an immediate syncToDevice()
+// round-trip on Vulkan. The subsequent plan->executeSteadyState() /
+// performPreReplaySync() uploads host-dirty scalars directly from primary()
+// into the plan's staging replica (inside the step's single deferred batch)
+// or syncs via prepareSpecialUse() on non-staged/warmup paths.
+void writeHostInt64ElementNoSync(NDArray* array, LongType index, LongType value) {
+  if (array == nullptr || array->isEmpty()) return;
+  auto* db = array->getDataBuffer();
+  const LongType len = array->lengthOf();
+  if (!array->isView() && db != nullptr && array->offset() == 0 && array->ews() == 1 &&
+      index >= 0 && index < len) {
+    const DataType dt = array->dataType();
+    if (dt == DataType::INT64 || dt == DataType::INT32) {
+      if (len > 1 && !db->isPrimaryActual() && db->isSpecialActual()) {
+        array->syncToHost();
+      }
+      if (db->primary() == nullptr) db->allocatePrimary();
+      void* hostPtr = db->primary();
+      if (hostPtr != nullptr) {
+        if (dt == DataType::INT64) {
+          static_cast<LongType*>(hostPtr)[index] = value;
+        } else {
+          static_cast<int32_t*>(hostPtr)[index] = static_cast<int32_t>(value);
+        }
+        array->tickWriteHost();
+        return;
+      }
+    }
+  }
+  array->p(index, value);
+}
+
+void writeHostZeroElementNoSync(NDArray* array, LongType index) {
+  if (array == nullptr || array->isEmpty()) return;
+  auto* db = array->getDataBuffer();
+  const LongType len = array->lengthOf();
+  if (!array->isView() && db != nullptr && array->offset() == 0 && array->ews() == 1 &&
+      index >= 0 && index < len) {
+    const DataType dt = array->dataType();
+    if (dt == DataType::FLOAT32 || dt == DataType::HALF || dt == DataType::BFLOAT16 ||
+        dt == DataType::DOUBLE) {
+      if (len > 1 && !db->isPrimaryActual() && db->isSpecialActual()) {
+        array->syncToHost();
+      }
+      if (db->primary() == nullptr) db->allocatePrimary();
+      void* hostPtr = db->primary();
+      if (hostPtr != nullptr) {
+        switch (dt) {
+          case DataType::FLOAT32:
+            static_cast<float*>(hostPtr)[index] = 0.0f;
+            break;
+          case DataType::HALF:
+            static_cast<uint16_t*>(hostPtr)[index] = 0;
+            break;
+          case DataType::BFLOAT16:
+            static_cast<uint16_t*>(hostPtr)[index] = 0;
+            break;
+          case DataType::DOUBLE:
+            static_cast<double*>(hostPtr)[index] = 0.0;
+            break;
+          default:
+            break;
+        }
+        array->tickWriteHost();
+        return;
+      }
+    }
+  }
+  array->p(index, 0.0);
+}
+
 std::unique_ptr<NDArray> createArray(
     const std::vector<LongType>& shape,
     DataType dataType) {
@@ -1773,11 +1844,19 @@ bool tryRunPrefillDirectPlan(
   // mask [startIndex..activeContextCapacity-1] before stepping the suffix.
   assignScalar(mask, maskFillValue(session->metadata.maskDataType));
   for (int32_t i = 0; i < startIndex; ++i) {
-    mask->p(static_cast<LongType>(i), 0.0);
+    writeHostZeroElementNoSync(mask, static_cast<LongType>(i));
   }
-  mask->syncToDevice();
-  actualLength->p(0, static_cast<LongType>(1));
-  actualLength->syncToDevice();
+  writeHostInt64ElementNoSync(actualLength, 0, static_cast<LongType>(1));
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  const bool deferPrefillScalarSyncToStaging =
+      (plan->getPlanPhase() == sd::graph::PlanPhase::REPLAYING);
+#else
+  const bool deferPrefillScalarSyncToStaging = false;
+#endif
+  if (!deferPrefillScalarSyncToStaging) {
+    mask->syncToDevice();
+    actualLength->syncToDevice();
+  }
   if (inPlaceGdnCommit) {
     commitFlagGuard.enable();
   }
@@ -1852,14 +1931,17 @@ bool tryRunPrefillDirectPlan(
       // active), and (on the last prompt token) sampler kernels into a single
       // vkQueueSubmit with zero intermediate GPU->CPU stalls.
       ScopedVulkanDeferredStepBatch deferredBatch;
-      inputIds->p(0, static_cast<LongType>(prompt[index]));
-      mask->p(static_cast<LongType>(index), 0.0);
-      positionOffset->p(0, static_cast<LongType>(index));
-      cachePosition->p(0, static_cast<LongType>(index));
-      inputIds->syncToDevice();
-      mask->syncToDevice();
-      positionOffset->syncToDevice();
-      cachePosition->syncToDevice();
+      writeHostInt64ElementNoSync(inputIds, 0, static_cast<LongType>(prompt[index]));
+      writeHostZeroElementNoSync(mask, static_cast<LongType>(index));
+      writeHostInt64ElementNoSync(positionOffset, 0, static_cast<LongType>(index));
+      writeHostInt64ElementNoSync(cachePosition, 0, static_cast<LongType>(index));
+      if (!deferPrefillScalarSyncToStaging ||
+          plan->getPlanPhase() != sd::graph::PlanPhase::REPLAYING) {
+        inputIds->syncToDevice();
+        mask->syncToDevice();
+        positionOffset->syncToDevice();
+        cachePosition->syncToDevice();
+      }
 
       deliverOutputs[static_cast<size_t>(session->decodeLogitsOutputIndex)] = isLastToken;
       sd::Status planStatus = plan->executeSteadyState(
@@ -2060,7 +2142,7 @@ sdx_status_t runPrefill(
     if (NDArray* ownedMask = findNamed(session->decodeOwned, session->metadata.causalMask)) {
       assignScalar(ownedMask, maskFillValue(session->metadata.maskDataType));
       for (int32_t i = 0; i < startIndex; ++i) {
-        ownedMask->p(static_cast<LongType>(i), 0.0);
+        writeHostZeroElementNoSync(ownedMask, static_cast<LongType>(i));
       }
       ownedMask->syncToDevice();
     }
@@ -2351,11 +2433,11 @@ bool resetFixedExecutionState(
     }
     return false;
   }
-  inputIds->p(0, session->metadata.padId);
+  writeHostInt64ElementNoSync(inputIds, 0, session->metadata.padId);
   assignScalar(mask, maskFillValue(session->metadata.maskDataType));
-  positionOffset->p(0, 0);
-  cachePosition->p(0, 0);
-  actualLength->p(0, 1);
+  writeHostInt64ElementNoSync(positionOffset, 0, 0);
+  writeHostInt64ElementNoSync(cachePosition, 0, 0);
+  writeHostInt64ElementNoSync(actualLength, 0, 1);
 
   auto resetPlanInput = [&](const std::string& name) -> bool {
     const int index = sd::dsp::runtime::detail::contextPlanInputIndex(
@@ -2797,14 +2879,24 @@ sdx_status_t runNativeDecode(
         "decode plan lost a mutable input binding");
   }
 
-  inputIds->p(0, session->lastToken);
-  positionOffset->p(0, static_cast<LongType>(session->cachePosition));
-  cachePosition->p(0, static_cast<LongType>(session->cachePosition));
-  actualLength->p(0, static_cast<LongType>(1));
-  inputIds->syncToDevice();
-  positionOffset->syncToDevice();
-  cachePosition->syncToDevice();
-  actualLength->syncToDevice();
+  writeHostInt64ElementNoSync(inputIds, 0, session->lastToken);
+  writeHostInt64ElementNoSync(positionOffset, 0, static_cast<LongType>(session->cachePosition));
+  writeHostInt64ElementNoSync(cachePosition, 0, static_cast<LongType>(session->cachePosition));
+  writeHostInt64ElementNoSync(actualLength, 0, static_cast<LongType>(1));
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  auto* decodePlanForSync = sd::dsp::runtime::detail::contextPlan(session->decodeContext);
+  const bool deferNativeDecodeSyncToStaging =
+      (decodePlanForSync != nullptr &&
+       decodePlanForSync->getPlanPhase() == sd::graph::PlanPhase::REPLAYING);
+#else
+  const bool deferNativeDecodeSyncToStaging = false;
+#endif
+  if (!deferNativeDecodeSyncToStaging) {
+    inputIds->syncToDevice();
+    positionOffset->syncToDevice();
+    cachePosition->syncToDevice();
+    actualLength->syncToDevice();
+  }
 
   auto generated =
       createArray({static_cast<LongType>(steps)}, DataType::INT64);

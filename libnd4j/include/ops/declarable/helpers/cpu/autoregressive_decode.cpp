@@ -746,6 +746,37 @@ void verificationRowScan(NDArray* logits, LongType rows, LongType* argmaxOut,
     NDArray::registerPrimaryUse({}, {logits});
 }
 
+// Host-direct scalar write without forcing an immediate syncToDevice()
+// round-trip on Vulkan; steady-state replay uploads host-dirty inputs
+// directly from primary() into staging replicas inside the step's single
+// deferred vkQueueSubmit.
+static inline void writeHostInt64ElementNoSync(NDArray* array, LongType index, LongType value) {
+    if (array == nullptr || array->isEmpty()) return;
+    auto* db = array->getDataBuffer();
+    const LongType len = array->lengthOf();
+    if (!array->isView() && db != nullptr && array->offset() == 0 && array->ews() == 1 &&
+        index >= 0 && index < len) {
+        const DataType dt = array->dataType();
+        if (dt == DataType::INT64 || dt == DataType::INT32) {
+            if (len > 1 && !db->isPrimaryActual() && db->isSpecialActual()) {
+                array->syncToHost();
+            }
+            if (db->primary() == nullptr) db->allocatePrimary();
+            void* hostPtr = db->primary();
+            if (hostPtr != nullptr) {
+                if (dt == DataType::INT64) {
+                    static_cast<LongType*>(hostPtr)[index] = value;
+                } else {
+                    static_cast<int32_t*>(hostPtr)[index] = static_cast<int32_t>(value);
+                }
+                array->tickWriteHost();
+                return;
+            }
+        }
+    }
+    array->p(index, value);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Main CPU Implementation — equivalent logic to autoregressiveDecode (CUDA impl)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -3850,19 +3881,33 @@ void autoregressiveDecode(
         if (budgetTerminal) publishCommittedWindowPrefixCpu(config->windowGridMask, currentPosition);
         NDArray::registerPrimaryUse(hostMaskWrites, {});
 
+        // On Vulkan steady-state replay, performPreReplaySync / ensureAndSyncStagingBuffers
+        // uploads host-dirty scalars and causalMask deltas directly from primary() into the
+        // plan's staging buffers inside the next step's single ScopedVulkanDeferredStepBatch.
+        // Avoiding eager per-scalar syncToDevice() here eliminates 4-5 redundant vkQueueSubmits
+        // and full 8KB causalMask H2D copies between decode steps.
+        const bool deferVulkanSyncToStaging =
+#if defined(SD_VULKAN)
+            (!useWindowSubstrate && plan != nullptr && plan->getPlanPhase() == graph::PlanPhase::REPLAYING);
+#else
+            false;
+#endif
+
         // Update position_ids
-        positionIds->p(0, currentPosition);
+        writeHostInt64ElementNoSync(positionIds, 0, currentPosition);
 
         // Update input_ids
-        inputIds->p(0, nextTokenId);
+        writeHostInt64ElementNoSync(inputIds, 0, nextTokenId);
 
         // ── Update in-graph KV cache scalars (GGUF pattern) ──
         // position_offset and cache_position are scalar ext inputs that the
         // attention op reads for RoPE position and KV write position.
         decode::publishPositionScalars(config, extInputs, numExtInputs, currentPosition,
-            [](NDArray* scalar, LongType value) {
-                scalar->p(0, value);
-                scalar->syncToDevice();
+            [deferVulkanSyncToStaging](NDArray* scalar, LongType value) {
+                writeHostInt64ElementNoSync(scalar, 0, value);
+                if (!deferVulkanSyncToStaging) {
+                    scalar->syncToDevice();
+                }
             });
 
         // ── Sync mutable inputs to device ──────────────────────────────────
@@ -3870,7 +3915,9 @@ void autoregressiveDecode(
         // GPU device buffers. Without graph capture (e.g. TRITON_NO_GC), there is
         // no captured H2D memcpy node, so we must sync explicitly. On CPU this is
         // a no-op.
-        decodeEmbedding->syncToDevice();
+        if (config->embeddingsExtIdx >= 0) {
+            decodeEmbedding->syncToDevice();
+        }
         if (useWindowSubstrate) {
             // Sync the window tensors — on CUDA they must be device-authoritative
             // before the next plan execution. On CPU this is a no-op.
@@ -3879,16 +3926,18 @@ void autoregressiveDecode(
             if (config->windowPositionGrid != nullptr) {
                 config->windowPositionGrid->syncToDevice();
             }
-        } else {
+        } else if (!deferVulkanSyncToStaging) {
             attentionMask->syncToDevice();
             positionIds->syncToDevice();
         }
-        inputIds->syncToDevice();
-        if (causalMask != nullptr) {
-            causalMask->syncToDevice();
-        }
-        if (attnMaskReformat != nullptr) {
-            attnMaskReformat->syncToDevice();
+        if (!deferVulkanSyncToStaging) {
+            inputIds->syncToDevice();
+            if (causalMask != nullptr) {
+                causalMask->syncToDevice();
+            }
+            if (attnMaskReformat != nullptr) {
+                attnMaskReformat->syncToDevice();
+            }
         }
         for (int kv = 0; kv < 2 * numKvPairs; kv++) {
             if (staticKvBuffers != nullptr && staticKvBuffers[kv] != nullptr) {
