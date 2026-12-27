@@ -81,7 +81,9 @@ static void adjustWeights_(LaunchContext* context, NDArray* input, NDArray* weig
 
   dim3 launchDims = getLaunchDims("adjustWeights");
   auto stream = context->getCudaStream();
-  NDArray::prepareSpecialUse({&sums}, {input, weights});
+  std::vector<NDArray*> writeList{&sums};
+  std::vector<NDArray*> readList{input, weights};
+  NDArray::prepareSpecialUse(writeList, readList);
   bincountKernel<T, AccT><<<launchDims.x, launchDims.y, 0, *stream>>>(
       reinterpret_cast<const LongType*>(input->specialBuffer()), input->specialShapeInfo(),
       weights != nullptr ? reinterpret_cast<const T*>(weights->specialBuffer()) : nullptr,
@@ -89,7 +91,7 @@ static void adjustWeights_(LaunchContext* context, NDArray* input, NDArray* weig
   if (!DebugHelper::streamIsBeingCaptured(stream)) {
     DebugHelper::checkGlobalErrorCode("bincountKernel failed");
   }
-  NDArray::registerSpecialUse({&sums}, {input, weights});
+  NDArray::registerSpecialUse(writeList, readList);
 
   output->assign(&sums);
 
