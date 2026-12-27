@@ -2372,6 +2372,152 @@ SD_KERNEL static void ggmlQ6KDequantDenseBlockKernel(
     }
 }
 
+// Warp-cooperative Q8_0 dense dequantization: 1 warp (32 lanes) per 32-element (34-byte) block.
+// Lane 0 decodes fp16 scale d once and shuffle-broadcasts across all 32 lanes.
+template <typename W>
+SD_KERNEL static void ggmlQ8_0DequantDenseBlockKernel(
+    const uint8_t* __restrict__ wBytes,
+    W* __restrict__ out,
+    LongType numBlocks) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+
+    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+        const uint8_t* blk = wBytes + b * 34;
+        float dVal = 0.0f;
+        if (lane == 0) {
+            kernelspec::ggml::ScalarAccess access{blk};
+            dVal = static_cast<float>(access.half(0));
+        }
+        const kernelspec::ggml::Float d(__shfl_sync(0xffffffffu, dVal, 0));
+        const kernelspec::ggml::Float q(static_cast<float>(static_cast<int8_t>(blk[2 + lane])));
+        out[(b << 5) + lane] = static_cast<W>(static_cast<float>(d * q));
+    }
+}
+
+// Warp-cooperative Q5_K dense dequantization: 1 warp (32 lanes) per 256-element (176-byte) block.
+// Lanes 0..7 decode the 8 (d*scale, dmin*min) pairs once; each lane loads qh once and 4 coalesced qs bytes.
+template <typename W>
+SD_KERNEL static void ggmlQ5KDequantDenseBlockKernel(
+    const uint8_t* __restrict__ wBytes,
+    W* __restrict__ out,
+    LongType numBlocks) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+
+    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+        const uint8_t* blk = wBytes + b * 176;
+        float myDScale = 0.0f;
+        float myDMin = 0.0f;
+        if (lane < 8) {
+            kernelspec::ggml::ScalarAccess access{blk};
+            const int s = lane;
+            const int lowScale = static_cast<int>(blk[4 + (s & 3)]);
+            const int lowMin   = static_cast<int>(blk[8 + (s & 3)]);
+            const int packed   = static_cast<int>(blk[12 + (s & 3)]);
+            const int scale = (s < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
+            const int minV  = (s < 4) ? (lowMin & 63)   : ((packed >> 4) | ((lowMin >> 6) << 4));
+            myDScale = static_cast<float>(access.half(0) * access.real(scale));
+            myDMin   = static_cast<float>(access.half(2) * access.real(minV));
+        }
+
+        const uint8_t qh = blk[16 + lane];
+        W* dstBlk = out + (b << 8);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const kernelspec::ggml::Float ds0(__shfl_sync(0xffffffffu, myDScale, 2 * p));
+            const kernelspec::ggml::Float dm0(__shfl_sync(0xffffffffu, myDMin,   2 * p));
+            const kernelspec::ggml::Float ds1(__shfl_sync(0xffffffffu, myDScale, 2 * p + 1));
+            const kernelspec::ggml::Float dm1(__shfl_sync(0xffffffffu, myDMin,   2 * p + 1));
+            const uint8_t qs = blk[48 + p * 32 + lane];
+            const int q0i = static_cast<int>(qs & 15) | (((static_cast<int>(qh) >> (2 * p)) & 1) << 4);
+            const int q1i = static_cast<int>(qs >> 4) | (((static_cast<int>(qh) >> (2 * p + 1)) & 1) << 4);
+            dstBlk[(2 * p) * 32 + lane]     = static_cast<W>(static_cast<float>(ds0 * kernelspec::ggml::Float(static_cast<float>(q0i)) - dm0));
+            dstBlk[(2 * p + 1) * 32 + lane] = static_cast<W>(static_cast<float>(ds1 * kernelspec::ggml::Float(static_cast<float>(q1i)) - dm1));
+        }
+    }
+}
+
+// Warp-cooperative Q3_K dense dequantization: 1 warp (32 lanes) per 256-element (110-byte) block.
+// Lanes 0..15 decode the 16 sub-block scales once; each lane loads hm once and 2 coalesced qs bytes.
+template <typename W>
+SD_KERNEL static void ggmlQ3KDequantDenseBlockKernel(
+    const uint8_t* __restrict__ wBytes,
+    W* __restrict__ out,
+    LongType numBlocks) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int is = lane >> 4;
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+
+    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+        const uint8_t* blk = wBytes + b * 110;
+        float myScale = 0.0f;
+        if (lane < 16) {
+            kernelspec::ggml::ScalarAccess access{blk};
+            const int s = lane;
+            const int low  = (static_cast<int>(blk[96 + (s & 7)]) >> (4 * (s >> 3))) & 15;
+            const int high = (static_cast<int>(blk[104 + (s & 3)]) >> (2 * (s >> 2))) & 3;
+            myScale = static_cast<float>(access.half(108) * access.real((low | (high << 4)) - 32));
+        }
+
+        const uint8_t hm = blk[lane];
+        W* dstBlk = out + (b << 8);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t qs = blk[32 + h * 32 + lane];
+            #pragma unroll
+            for (int qIdx = 0; qIdx < 4; ++qIdx) {
+                const int g = h * 4 + qIdx;
+                const kernelspec::ggml::Float sc(__shfl_sync(0xffffffffu, myScale, 2 * g + is));
+                const int q2 = (static_cast<int>(qs) >> (2 * qIdx)) & 3;
+                const int q = q2 - (((static_cast<int>(hm) >> g) & 1) != 0 ? 0 : 4);
+                dstBlk[g * 32 + lane] = static_cast<W>(static_cast<float>(sc * kernelspec::ggml::Float(static_cast<float>(q))));
+            }
+        }
+    }
+}
+
+// Warp-cooperative Q2_K dense dequantization: 1 warp (32 lanes) per 256-element (84-byte) block.
+template <typename W>
+SD_KERNEL static void ggmlQ2KDequantDenseBlockKernel(
+    const uint8_t* __restrict__ wBytes,
+    W* __restrict__ out,
+    LongType numBlocks) {
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int is = lane >> 4;
+    const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+    const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+
+    for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
+        const uint8_t* blk = wBytes + b * 84;
+        float myDScale = 0.0f;
+        float myDMin = 0.0f;
+        if (lane < 16) {
+            kernelspec::ggml::ScalarAccess access{blk};
+            const int sc = static_cast<int>(blk[lane]);
+            myDScale = static_cast<float>(access.half(80) * access.real(sc & 15));
+            myDMin   = static_cast<float>(access.half(82) * access.real(sc >> 4));
+        }
+
+        W* dstBlk = out + (b << 8);
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t qs = blk[16 + h * 32 + lane];
+            #pragma unroll
+            for (int qIdx = 0; qIdx < 4; ++qIdx) {
+                const int g = h * 4 + qIdx;
+                const kernelspec::ggml::Float ds(__shfl_sync(0xffffffffu, myDScale, 2 * g + is));
+                const kernelspec::ggml::Float dm(__shfl_sync(0xffffffffu, myDMin,   2 * g + is));
+                const int q = (static_cast<int>(qs) >> (2 * qIdx)) & 3;
+                dstBlk[g * 32 + lane] = static_cast<W>(static_cast<float>(ds * kernelspec::ggml::Float(static_cast<float>(q)) - dm));
+            }
+        }
+    }
+}
+
 // ─── Blackwell (sm_100+) FP8 W8A8 prefill helpers ────────────────────────────
 // On Blackwell (e.g. DGX Spark GB10 sm_121), FP8 E4M3 Tensor Cores deliver 2x
 // the TFLOPS of BF16 and half the dequantized weight-scratch DRAM bandwidth
@@ -3207,8 +3353,19 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
                 wBytes, dst, totalElems, quantType, 256, 144);
         }
     } else if (quantType == GGML_QUANT_Q8_0) {
-        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q8_0, 32, 34><<<dims.x, dims.y, dims.z, stream>>>(
-            wBytes, dst, totalElems, quantType, 32, 34);
+        if ((totalElems & 31) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
+            const long long numBlocks = totalElems >> 5;
+            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
+            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
+            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+                ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+                : dims.x;
+            ggmlQ8_0DequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
+                wBytes, dst, numBlocks);
+        } else {
+            ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q8_0, 32, 34><<<dims.x, dims.y, dims.z, stream>>>(
+                wBytes, dst, totalElems, quantType, 32, 34);
+        }
     } else if (quantType == GGML_QUANT_Q4_0) {
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q4_0, 32, 18><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 32, 18);
@@ -3222,14 +3379,47 @@ static void launchDequantDense(const uint8_t* wBytes, void* scratchBuf, long lon
         ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q5_1, 32, 24><<<dims.x, dims.y, dims.z, stream>>>(
             wBytes, dst, totalElems, quantType, 32, 24);
     } else if (quantType == GGML_QUANT_Q2_K) {
-        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q2_K, 256, 84><<<dims.x, dims.y, dims.z, stream>>>(
-            wBytes, dst, totalElems, quantType, 256, 84);
+        if ((totalElems & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
+            const long long numBlocks = totalElems >> 8;
+            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
+            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
+            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+                ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+                : dims.x;
+            ggmlQ2KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
+                wBytes, dst, numBlocks);
+        } else {
+            ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q2_K, 256, 84><<<dims.x, dims.y, dims.z, stream>>>(
+                wBytes, dst, totalElems, quantType, 256, 84);
+        }
     } else if (quantType == GGML_QUANT_Q3_K) {
-        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q3_K, 256, 110><<<dims.x, dims.y, dims.z, stream>>>(
-            wBytes, dst, totalElems, quantType, 256, 110);
+        if ((totalElems & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
+            const long long numBlocks = totalElems >> 8;
+            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
+            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
+            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+                ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+                : dims.x;
+            ggmlQ3KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
+                wBytes, dst, numBlocks);
+        } else {
+            ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q3_K, 256, 110><<<dims.x, dims.y, dims.z, stream>>>(
+                wBytes, dst, totalElems, quantType, 256, 110);
+        }
     } else if (quantType == GGML_QUANT_Q5_K) {
-        ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q5_K, 256, 176><<<dims.x, dims.y, dims.z, stream>>>(
-            wBytes, dst, totalElems, quantType, 256, 176);
+        if ((totalElems & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
+            const long long numBlocks = totalElems >> 8;
+            const long long warpsPerBlock = static_cast<long long>(dims.y >> 5);
+            const long long neededBlocks = (numBlocks + warpsPerBlock - 1) / warpsPerBlock;
+            const unsigned int gridX = neededBlocks < static_cast<long long>(dims.x)
+                ? static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1)
+                : dims.x;
+            ggmlQ5KDequantDenseBlockKernel<W><<<gridX, dims.y, dims.z, stream>>>(
+                wBytes, dst, numBlocks);
+        } else {
+            ggmlQMatMulDequantDenseKernel<W, GGML_QUANT_Q5_K, 256, 176><<<dims.x, dims.y, dims.z, stream>>>(
+                wBytes, dst, totalElems, quantType, 256, 176);
+        }
     } else if (quantType == GGML_QUANT_Q6_K) {
         if ((totalElems & 255) == 0 && dims.y >= 32 && (dims.y & 31) == 0) {
             const long long numBlocks = totalElems >> 8;
