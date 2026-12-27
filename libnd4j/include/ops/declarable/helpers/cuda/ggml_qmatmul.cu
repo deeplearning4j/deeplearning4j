@@ -2714,81 +2714,106 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ5KDequantDenseBlockKernel(
     }
 }
 
-// Warp-cooperative Q3_K dense dequantization: 1 warp (32 lanes) per 256-element (110-byte) block.
-// Lanes 0..15 decode the 16 sub-block scales once; each lane loads hm once and 2 coalesced qs bytes.
+// Round 149: LDG.128 warp-staged + 4-elem/lane vectorized Q3_K dense dequantization
+// (110 B -> <=7 coalesced LDG.128/warp into 1,152 B SMEM, 0 __shfl_sync, 2x uint2/float4 stores).
 template <typename W>
-SD_KERNEL static void ggmlQ3KDequantDenseBlockKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ3KDequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
+    __shared__ __align__(16) uint4 sQ3Warp[8][9];
+    const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int is = lane >> 4;
+    const int g0 = lane >> 3;        // 0..3 (qIdx)
+    const int g1 = g0 + 4;           // 4..7
+    const int sub = lane & 7;        // 0..7
+    const int is = sub >> 2;         // 0..1
+    const int s0 = 2 * g0 + is;
+    const int s1 = 2 * g1 + is;
+    const int qShift = 2 * g0;
     const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
     for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
-        const uint8_t* blk = wBytes + b * 110;
-        float myScale = 0.0f;
-        if (lane < 16) {
-            kernelspec::ggml::ScalarAccess access{blk};
-            const int s = lane;
-            const int low  = (static_cast<int>(blk[96 + (s & 7)]) >> (4 * (s >> 3))) & 15;
-            const int high = (static_cast<int>(blk[104 + (s & 3)]) >> (2 * (s >> 2))) & 3;
-            myScale = static_cast<float>(access.half(108) * access.real((low | (high << 4)) - 32));
-        }
+        const uint8_t* blk = qmmStageRawBytes(sQ3Warp[warp], wBytes + b * 110, 110, lane);
+        const float d = qmmReadSmemHalf(blk + 108);
+        const int low0  = (static_cast<int>(blk[96 + (s0 & 7)]) >> (4 * (s0 >> 3))) & 15;
+        const int high0 = (static_cast<int>(blk[104 + (s0 & 3)]) >> (2 * (s0 >> 2))) & 3;
+        const float sc0 = d * static_cast<float>((low0 | (high0 << 4)) - 32);
+        const int low1  = (static_cast<int>(blk[96 + (s1 & 7)]) >> (4 * (s1 >> 3))) & 15;
+        const int high1 = (static_cast<int>(blk[104 + (s1 & 3)]) >> (2 * (s1 >> 2))) & 3;
+        const float sc1 = d * static_cast<float>((low1 | (high1 << 4)) - 32);
 
-        const uint8_t hm = blk[lane];
-        W* dstBlk = out + (b << 8);
-        #pragma unroll 1
-        for (int h = 0; h < 2; ++h) {
-            const uint8_t qs = blk[32 + h * 32 + lane];
-            #pragma unroll
-            for (int qIdx = 0; qIdx < 4; ++qIdx) {
-                const int g = h * 4 + qIdx;
-                const kernelspec::ggml::Float sc(__shfl_sync(0xffffffffu, myScale, 2 * g + is));
-                const int q2 = (static_cast<int>(qs) >> (2 * qIdx)) & 3;
-                const int q = q2 - ((((~static_cast<int>(hm)) >> g) & 1) << 2);
-                dstBlk[g * 32 + lane] = ggmlDequantCastScalar<W>(static_cast<float>(sc * kernelspec::ggml::Float(static_cast<float>(q))));
-            }
+        const uint32_t hm4  = qmmReadSmemU32(blk + (sub << 2));
+        const uint32_t qs40 = qmmReadSmemU32(blk + 32 + (sub << 2));
+        const uint32_t qs41 = qmmReadSmemU32(blk + 64 + (sub << 2));
+        float v0[4], v1[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int hm = static_cast<int>((hm4 >> (k * 8)) & 255u);
+            const int q20 = static_cast<int>((qs40 >> (k * 8 + qShift)) & 3u);
+            const int q0 = q20 - ((((~hm) >> g0) & 1) << 2);
+            const int q21 = static_cast<int>((qs41 >> (k * 8 + qShift)) & 3u);
+            const int q1 = q21 - ((((~hm) >> g1) & 1) << 2);
+            v0[k] = sc0 * static_cast<float>(q0);
+            v1[k] = sc1 * static_cast<float>(q1);
         }
+        W* dstBlk = out + (b << 8);
+        ggmlDequantStoreVec4<W>(dstBlk + (g0 << 5) + (sub << 2), v0[0], v0[1], v0[2], v0[3], aligned8, aligned16);
+        ggmlDequantStoreVec4<W>(dstBlk + (g1 << 5) + (sub << 2), v1[0], v1[1], v1[2], v1[3], aligned8, aligned16);
+        __syncwarp();
     }
 }
 
-// Warp-cooperative Q2_K dense dequantization: 1 warp (32 lanes) per 256-element (84-byte) block.
+// Round 149: LDG.128 warp-staged + 4-elem/lane vectorized Q2_K dense dequantization
+// (84 B -> <=5 coalesced LDG.128/warp into 896 B SMEM, 0 __shfl_sync, 2x uint2/float4 stores).
 template <typename W>
-SD_KERNEL static void ggmlQ2KDequantDenseBlockKernel(
+SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ2KDequantDenseBlockKernel(
     const uint8_t* __restrict__ wBytes,
     W* __restrict__ out,
     LongType numBlocks) {
+    __shared__ __align__(16) uint4 sQ2Warp[8][7];
+    const int warp = static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31);
-    const int is = lane >> 4;
+    const int g0 = lane >> 3;
+    const int g1 = g0 + 4;
+    const int sub = lane & 7;
+    const int is = sub >> 2;
+    const int s0 = 2 * g0 + is;
+    const int s1 = 2 * g1 + is;
+    const int qShift = 2 * g0;
     const LongType warpGlobal = (static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
     const LongType totalWarps = (static_cast<LongType>(gridDim.x) * blockDim.x) >> 5;
+    const bool aligned8 = ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
 
     for (LongType b = warpGlobal; b < numBlocks; b += totalWarps) {
-        const uint8_t* blk = wBytes + b * 84;
-        float myDScale = 0.0f;
-        float myDMin = 0.0f;
-        if (lane < 16) {
-            kernelspec::ggml::ScalarAccess access{blk};
-            const int sc = static_cast<int>(blk[lane]);
-            myDScale = static_cast<float>(access.half(80) * access.real(sc & 15));
-            myDMin   = static_cast<float>(access.half(82) * access.real(sc >> 4));
-        }
+        const uint8_t* blk = qmmStageRawBytes(sQ2Warp[warp], wBytes + b * 84, 84, lane);
+        const float d = qmmReadSmemHalf(blk + 80);
+        const float dmin = qmmReadSmemHalf(blk + 82);
+        const int sc0Byte = static_cast<int>(blk[s0]);
+        const int sc1Byte = static_cast<int>(blk[s1]);
+        const float ds0 = d * static_cast<float>(sc0Byte & 15);
+        const float dm0 = dmin * static_cast<float>(sc0Byte >> 4);
+        const float ds1 = d * static_cast<float>(sc1Byte & 15);
+        const float dm1 = dmin * static_cast<float>(sc1Byte >> 4);
 
-        W* dstBlk = out + (b << 8);
-        #pragma unroll 1
-        for (int h = 0; h < 2; ++h) {
-            const uint8_t qs = blk[16 + h * 32 + lane];
-            #pragma unroll
-            for (int qIdx = 0; qIdx < 4; ++qIdx) {
-                const int g = h * 4 + qIdx;
-                const kernelspec::ggml::Float ds(__shfl_sync(0xffffffffu, myDScale, 2 * g + is));
-                const kernelspec::ggml::Float dm(__shfl_sync(0xffffffffu, myDMin,   2 * g + is));
-                const int q = (static_cast<int>(qs) >> (2 * qIdx)) & 3;
-                dstBlk[g * 32 + lane] = ggmlDequantCastScalar<W>(static_cast<float>(ds * kernelspec::ggml::Float(static_cast<float>(q)) - dm));
-            }
+        const uint32_t qs40 = qmmReadSmemU32(blk + 16 + (sub << 2));
+        const uint32_t qs41 = qmmReadSmemU32(blk + 48 + (sub << 2));
+        float v0[4], v1[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int q0 = static_cast<int>((qs40 >> (k * 8 + qShift)) & 3u);
+            const int q1 = static_cast<int>((qs41 >> (k * 8 + qShift)) & 3u);
+            v0[k] = fmaf(ds0, static_cast<float>(q0), -dm0);
+            v1[k] = fmaf(ds1, static_cast<float>(q1), -dm1);
         }
+        W* dstBlk = out + (b << 8);
+        ggmlDequantStoreVec4<W>(dstBlk + (g0 << 5) + (sub << 2), v0[0], v0[1], v0[2], v0[3], aligned8, aligned16);
+        ggmlDequantStoreVec4<W>(dstBlk + (g1 << 5) + (sub << 2), v1[0], v1[1], v1[2], v1[3], aligned8, aligned16);
+        __syncwarp();
     }
 }
 

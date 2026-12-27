@@ -23,7 +23,10 @@
 #include <array/NDArray.h>
 #include <math/templatemath.h>
 #include <ops/op_types.h>
+#include <types/bfloat16.h>
 #include <types/float16.h>
+#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <ops/declarable/helpers/causal_conv1d.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
 #include <ops/declarable/helpers/reproducible_math.h>
@@ -693,7 +696,186 @@ SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Vec4F32Kernel
         res.y = convStep(h0.y, h1.y, h2.y, h3.y, 1);
         res.z = convStep(h0.z, h1.z, h2.z, h3.z, 2);
         res.w = convStep(h0.w, h1.w, h2.w, h3.w, 3);
-        __stcs(oVec + oOffv, res);
+        oVec[oOffv] = res;
+        xOffv = nextXOffv;
+        oOffv += oS1v;
+        h3 = h2;
+        h2 = h1;
+        h1 = h0;
+        h0 = nextH0;
+    }
+}
+
+// Round 149: Vectorized 4-channel-per-thread BF16/FP16 K=4 prefill kernel:
+// 64-bit uint2 LDG.64 + STG.64 (256 B/warp = 2 full 128B cache lines per transaction), hardware
+// bf16x2/f16x2 conversion, L2-resident writes for immediate gdpPrepareInputs/gdnChunk consumption,
+// 4x fewer threads & memory instructions, and 100% bit-exact reproducible::add/multiply/divide/fastExp.
+template <typename X16>
+SD_DEVICE SD_INLINE float4 causalConvUnpack4T16(uint2 raw) {
+    if constexpr (std::is_same<X16, float16>::value) {
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        return make_float4(f0.x, f0.y, f1.x, f1.y);
+    } else {
+        return make_float4(
+            __uint_as_float((raw.x & 0xFFFFu) << 16),
+            __uint_as_float(raw.x & 0xFFFF0000u),
+            __uint_as_float((raw.y & 0xFFFFu) << 16),
+            __uint_as_float(raw.y & 0xFFFF0000u));
+    }
+}
+
+template <typename X16>
+SD_DEVICE SD_INLINE uint2 causalConvPack4T16(float a, float b, float c, float d) {
+    if constexpr (std::is_same<X16, float16>::value) {
+        const __half2 h0 = __floats2half2_rn(a, b);
+        const __half2 h1 = __floats2half2_rn(c, d);
+        return make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const __nv_bfloat162 b0 = __floats2bfloat162_rn(a, b);
+        const __nv_bfloat162 b1 = __floats2bfloat162_rn(c, d);
+        return make_uint2(*reinterpret_cast<const uint32_t*>(&b0), *reinterpret_cast<const uint32_t*>(&b1));
+#else
+        const bfloat16 vals[4] = {static_cast<bfloat16>(a), static_cast<bfloat16>(b),
+                                  static_cast<bfloat16>(c), static_cast<bfloat16>(d)};
+        uint2 out;
+        memcpy(&out, vals, sizeof(uint2));
+        return out;
+#endif
+    }
+}
+
+template <typename X16, typename W, typename S, int TILE_T = 64>
+SD_KERNEL __launch_bounds__(256, 4) void causalConv1dPrefillTiledK4Vec4T16Kernel(
+    const X16* __restrict__ x,
+    const W* __restrict__ weight,
+    const X16* __restrict__ bias,
+    const S* __restrict__ stateIn,
+    X16* __restrict__ out,
+    float* __restrict__ outF32,
+    const LongType B, const LongType L, const LongType D,
+    const LongType numTimeTiles,
+    const int activation,
+    const LongType xS0, const LongType xS1,
+    const LongType wChanStride, const LongType wDimStride,
+    const LongType biasStride,
+    const LongType oS0, const LongType oS1,
+    const LongType siS0, const LongType siS1, const LongType siS2) {
+
+    const LongType dVecs = D >> 2;
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType total = B * numTimeTiles * dVecs;
+    if (idx >= total) return;
+
+    LongType b = 0;
+    LongType tileIdx = 0;
+    LongType dv = 0;
+    if (total <= 0xffffffffLL) {
+        const uint32_t idx32 = static_cast<uint32_t>(idx);
+        const uint32_t dv32 = static_cast<uint32_t>(dVecs);
+        if (B == 1) {
+            const uint32_t tq = idx32 / dv32;
+            tileIdx = static_cast<LongType>(tq);
+            dv = static_cast<LongType>(idx32 - tq * dv32);
+        } else {
+            const uint32_t td = idx32 / dv32;
+            dv = static_cast<LongType>(idx32 - td * dv32);
+            const uint32_t ntt32 = static_cast<uint32_t>(numTimeTiles);
+            const uint32_t bq = td / ntt32;
+            b = static_cast<LongType>(bq);
+            tileIdx = static_cast<LongType>(td - bq * ntt32);
+        }
+    } else if (B == 1) {
+        tileIdx = idx / dVecs;
+        dv = idx - tileIdx * dVecs;
+    } else {
+        const LongType td = idx / dVecs;
+        dv = idx - td * dVecs;
+        b = td / numTimeTiles;
+        tileIdx = td - b * numTimeTiles;
+    }
+    const LongType d0 = dv << 2;
+    const LongType tStart = tileIdx * TILE_T;
+    const LongType tEnd = (tStart + TILE_T < L) ? (tStart + TILE_T) : L;
+
+    float w0[4], w1[4], w2[4], w3[4], bVal[4];
+    const bool hasBias = (bias != nullptr);
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const LongType wb = (d0 + c) * wChanStride;
+        w0[c] = static_cast<float>(weight[wb + 3 * wDimStride]);
+        w1[c] = static_cast<float>(weight[wb + 2 * wDimStride]);
+        w2[c] = static_cast<float>(weight[wb + 1 * wDimStride]);
+        w3[c] = static_cast<float>(weight[wb]);
+        bVal[c] = hasBias ? static_cast<float>(bias[(d0 + c) * biasStride]) : 0.0f;
+    }
+
+    const uint2* xVec = reinterpret_cast<const uint2*>(x);
+    uint2* oVec16 = reinterpret_cast<uint2*>(out);
+    float4* oVecF32 = reinterpret_cast<float4*>(outF32);
+    const LongType xS0v = xS0 >> 2;
+    const LongType xS1v = xS1 >> 2;
+    const LongType oS0v = oS0 >> 2;
+    const LongType oS1v = oS1 >> 2;
+    const LongType xBDv = b * xS0v + dv;
+    const LongType oBDv = b * oS0v + dv;
+    const LongType siB = b * siS0;
+
+    auto loadHist4 = [&](LongType srcT) -> float4 {
+        if (srcT >= 0) {
+            return causalConvUnpack4T16<X16>(__ldg(xVec + xBDv + srcT * xS1v));
+        }
+        if (stateIn != nullptr) {
+            const LongType stateIdx = 3 + srcT;
+            if (stateIdx >= 0) {
+                return make_float4(
+                    static_cast<float>(stateIn[siB + (d0 + 0) * siS1 + stateIdx * siS2]),
+                    static_cast<float>(stateIn[siB + (d0 + 1) * siS1 + stateIdx * siS2]),
+                    static_cast<float>(stateIn[siB + (d0 + 2) * siS1 + stateIdx * siS2]),
+                    static_cast<float>(stateIn[siB + (d0 + 3) * siS1 + stateIdx * siS2]));
+            }
+        }
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    };
+
+    float4 h1 = loadHist4(tStart - 1);
+    float4 h2 = loadHist4(tStart - 2);
+    float4 h3 = loadHist4(tStart - 3);
+
+    auto convStep = [&](float x0, float x1, float x2, float x3, int c) -> float {
+        float sum = 0.0f;
+        sum = reproducible::add<float>(sum, reproducible::multiply<float>(w0[c], x0));
+        sum = reproducible::add<float>(sum, reproducible::multiply<float>(w1[c], x1));
+        sum = reproducible::add<float>(sum, reproducible::multiply<float>(w2[c], x2));
+        sum = reproducible::add<float>(sum, reproducible::multiply<float>(w3[c], x3));
+        if (hasBias) {
+            sum = reproducible::add<float>(sum, bVal[c]);
+        }
+        if (activation == 1) {
+            const float sigmoid = reproducible::divide<float>(
+                1.0f, reproducible::add<float>(1.0f, reproducible::fastExp<float>(-sum)));
+            sum = reproducible::multiply<float>(sum, sigmoid);
+        }
+        return sum;
+    };
+
+    LongType xOffv = xBDv + tStart * xS1v;
+    LongType oOffv = oBDv + tStart * oS1v;
+    float4 h0 = (tStart < tEnd) ? causalConvUnpack4T16<X16>(__ldg(xVec + xOffv)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (LongType t = tStart; t < tEnd; ++t) {
+        const LongType nextXOffv = xOffv + xS1v;
+        const float4 nextH0 = (t + 1 < tEnd) ? causalConvUnpack4T16<X16>(__ldg(xVec + nextXOffv)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float r0 = convStep(h0.x, h1.x, h2.x, h3.x, 0);
+        const float r1 = convStep(h0.y, h1.y, h2.y, h3.y, 1);
+        const float r2 = convStep(h0.z, h1.z, h2.z, h3.z, 2);
+        const float r3 = convStep(h0.w, h1.w, h2.w, h3.w, 3);
+        const uint2 packed = causalConvPack4T16<X16>(r0, r1, r2, r3);
+        if (oVecF32 != nullptr) {
+            oVecF32[oOffv] = causalConvUnpack4T16<X16>(packed);
+        } else {
+            oVec16[oOffv] = packed;
+        }
         xOffv = nextXOffv;
         oOffv += oS1v;
         h3 = h2;
@@ -1092,6 +1274,35 @@ static void launchCausalConv1d(
                     x, weight, bias, stateIn, out, B, L, D, numTimeTiles, activation,
                     xS0, xS1, wChanStride, wDimStride, biasStride, oS0, oS1, siS0, siS1, siS2);
                 DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledK4Vec4F32Kernel failed");
+                vec4Dispatched = true;
+            }
+        } else if constexpr (std::is_same<X, bfloat16>::value || std::is_same<X, float16>::value) {
+            const bool outAlignedOk = (outF32 != nullptr)
+                ? ((reinterpret_cast<uintptr_t>(outF32) & 15u) == 0u)
+                : ((reinterpret_cast<uintptr_t>(out) & 7u) == 0u);
+            const bool canVec4T16 = (K == 4 && L >= 128 &&
+                                     xS2 == 1 && oS2 == 1 &&
+                                     (D & 3) == 0 && (xS0 & 3) == 0 && (xS1 & 3) == 0 &&
+                                     (oS0 & 3) == 0 && (oS1 & 3) == 0 &&
+                                     (reinterpret_cast<uintptr_t>(x) & 7u) == 0u &&
+                                     outAlignedOk);
+            if (canVec4T16) {
+                if (L >= 512) {
+                    constexpr LongType kTile64 = 64;
+                    const LongType numTimeTiles = (L + kTile64 - 1) / kTile64;
+                    const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * (D >> 2));
+                    causalConv1dPrefillTiledK4Vec4T16Kernel<X, W, S, static_cast<int>(kTile64)><<<convDims.x, convDims.y, convDims.z, stream>>>(
+                        x, weight, bias, stateIn, out, outF32, B, L, D, numTimeTiles, activation,
+                        xS0, xS1, wChanStride, wDimStride, biasStride, oS0, oS1, siS0, siS1, siS2);
+                } else {
+                    constexpr LongType kTile32 = 32;
+                    const LongType numTimeTiles = (L + kTile32 - 1) / kTile32;
+                    const dim3 convDims = causalConvItemDims("causal_conv1d", B * numTimeTiles * (D >> 2));
+                    causalConv1dPrefillTiledK4Vec4T16Kernel<X, W, S, static_cast<int>(kTile32)><<<convDims.x, convDims.y, convDims.z, stream>>>(
+                        x, weight, bias, stateIn, out, outF32, B, L, D, numTimeTiles, activation,
+                        xS0, xS1, wChanStride, wDimStride, biasStride, oS0, oS1, siS0, siS1, siS2);
+                }
+                DebugHelper::checkGlobalErrorCode("causalConv1dPrefillTiledK4Vec4T16Kernel failed");
                 vec4Dispatched = true;
             }
         }
