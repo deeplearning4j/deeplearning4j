@@ -1094,6 +1094,22 @@ void autoregressiveDecode(
     if (config->actualSequenceLengthExtIdx >= 0) {
         plan->markExternalInputPlaceholder(config->actualSequenceLengthExtIdx);
     }
+    NDArray* pleNgramArr = nullptr;
+    std::vector<LongType> cpuPleHistory;
+    if (config->pleNgramExtIdx >= 0 && config->pleNgramExtIdx < numExtInputs &&
+        config->pleNgramSize >= 2 && config->pleHeadsPerNgram >= 1 &&
+        config->pleMultipliers != nullptr && config->pleHeadVocabSizes != nullptr &&
+        config->pleHeadOffsets != nullptr) {
+        pleNgramArr = extInputs[config->pleNgramExtIdx];
+        if (pleNgramArr != nullptr) {
+            plan->markExternalInputPlaceholder(config->pleNgramExtIdx);
+            const int nPrev = config->pleNgramSize - 1;
+            cpuPleHistory.assign(static_cast<size_t>(nPrev), static_cast<LongType>(-1));
+            if (config->pleInitialHistory != nullptr) {
+                for (int i = 0; i < nPrev; ++i) cpuPleHistory[i] = config->pleInitialHistory[i];
+            }
+        }
+    }
     // GDN/conv state: device-written via D2D copy on DSP stream — NOT placeholder
     if (config->numGdnStatePairs > 0 && config->gdnStateExtIndices != nullptr) {
         for (int s = 0; s < config->numGdnStatePairs; s++) {
@@ -3919,6 +3935,45 @@ void autoregressiveDecode(
 
         // Update input_ids
         writeHostInt64ElementNoSync(inputIds, 0, nextTokenId);
+
+        // Update PLE n-gram hash indices in lockstep with input_ids (matches PleNgramHasher.java)
+        if (pleNgramArr != nullptr) {
+            const int ngramSize = config->pleNgramSize;
+            const int headsPerNgram = config->pleHeadsPerNgram;
+            const int nPrev = ngramSize - 1;
+            const LongType eosTok = config->pleEosTokenId;
+            LongType ctx[AutoregressiveDecodeConfig::PLE_MAX_NGRAM_SIZE];
+            ctx[0] = nextTokenId;
+            bool cut = false;
+            for (int s = 1; s < ngramSize; ++s) {
+                const LongType prevTok = cut ? static_cast<LongType>(-1) : cpuPleHistory[static_cast<size_t>(nPrev - s)];
+                cut = cut || prevTok < 0 || prevTok == eosTok;
+                ctx[s] = cut ? eosTok : prevTok;
+            }
+            auto* pleOut = pleNgramArr->bufferAsT<LongType>();
+            for (int n = 2; n <= ngramSize; ++n) {
+                uint64_t mixed = static_cast<uint64_t>(ctx[0]) * static_cast<uint64_t>(config->pleMultipliers[0]);
+                for (int j = 1; j < n; ++j) {
+                    mixed ^= static_cast<uint64_t>(ctx[j]) * static_cast<uint64_t>(config->pleMultipliers[j]);
+                }
+                const int headBase = (n - 2) * headsPerNgram;
+                for (int g = 0; g < headsPerNgram; ++g) {
+                    const int h = headBase + g;
+                    const uint64_t vocab = static_cast<uint64_t>(config->pleHeadVocabSizes[h]);
+                    pleOut[h] = static_cast<LongType>(mixed % vocab) + config->pleHeadOffsets[h];
+                }
+            }
+            for (int i = 0; i + 1 < nPrev; ++i) {
+                cpuPleHistory[static_cast<size_t>(i)] = cpuPleHistory[static_cast<size_t>(i + 1)];
+            }
+            if (nPrev > 0) {
+                cpuPleHistory[static_cast<size_t>(nPrev - 1)] = nextTokenId;
+            }
+            pleNgramArr->tickWriteHost();
+            if (!deferVulkanSyncToStaging) {
+                pleNgramArr->syncToDevice();
+            }
+        }
 
         // ── Update in-graph KV cache scalars (GGUF pattern) ──
         // position_offset and cache_position are scalar ext inputs that the

@@ -100,12 +100,51 @@ final class PleNgramHasher {
         return ngramSize;
     }
 
+    int getHeadsPerNgram() {
+        return headsPerNgram;
+    }
+
     int getTotalHeads() {
         return totalHeads;
     }
 
+    long getEosTokenId() {
+        return eosTokenId;
+    }
+
+    long[] getMultipliers() {
+        return multipliers;
+    }
+
+    long[] getHeadVocabSizes() {
+        return headVocabSizes;
+    }
+
+    long[] getHeadOffsets() {
+        return headOffsets;
+    }
+
     int getHistoryLength() {
         return Math.max(0, ngramSize - 1);
+    }
+
+    /**
+     * Advance {@code prevHistory} in place across {@code tokens[0 .. count - 1]} (oldest-first).
+     * Used after native {@code AutoregressiveDecode} returns so multi-turn continuations resume
+     * with the exact predecessor window immediately before the unwritten {@code lastGeneratedToken}.
+     */
+    void advanceHistory(long[] prevHistory, java.util.List<Integer> tokens, int count) {
+        int nPrev = getHistoryLength();
+        if (prevHistory == null || tokens == null || nPrev <= 0 || count <= 0) {
+            return;
+        }
+        int n = Math.min(count, tokens.size());
+        for (int t = 0; t < n; t++) {
+            if (nPrev > 1) {
+                System.arraycopy(prevHistory, 1, prevHistory, 0, nPrev - 1);
+            }
+            prevHistory[nPrev - 1] = tokens.get(t);
+        }
     }
 
     /**

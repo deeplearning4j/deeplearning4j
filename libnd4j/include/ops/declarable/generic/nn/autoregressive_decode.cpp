@@ -861,6 +861,70 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   }
 
   int iArgCount = block.getIArguments()->size();
+
+  // Optional native PLE n-gram hasher trailer (optionalMask bit 16 / 65536).
+  // Placed at the very end of iArgs (after any stop-sequence trailer) so existing
+  // stop-sequence and plan-config offsets remain 100% untouched.
+  const bool hasPleTrailer = (optionalMask & 65536) != 0;
+  std::vector<LongType> pleMultipliersVec;
+  std::vector<LongType> pleHeadVocabSizesVec;
+  std::vector<LongType> pleHeadOffsetsVec;
+  std::vector<LongType> pleInitialHistoryVec;
+  int parsedPleExtIdx = -1;
+  int parsedPleNgramSize = 0;
+  int parsedPleHeadsPerNgram = 0;
+  LongType parsedPleEosTokenId = 0;
+  if (hasPleTrailer) {
+    constexpr LongType kPleMagic = 0x504C454ELL;  // "PLEN"
+    REQUIRE_TRUE(iArgCount > 6, 0, "autoregressive_decode: missing PLE trailer length");
+    LongType pleLenArg = INT_ARG(iArgCount - 1);
+    REQUIRE_TRUE(pleLenArg >= 6 && pleLenArg <= iArgCount - 5, 0,
+                 "autoregressive_decode: invalid PLE trailer length %lld",
+                 static_cast<long long>(pleLenArg));
+    int pleStart = iArgCount - static_cast<int>(pleLenArg);
+    REQUIRE_TRUE(INT_ARG(pleStart) == kPleMagic, 0,
+                 "autoregressive_decode: PLE trailer magic mismatch");
+    LongType extIdxArg = INT_ARG(pleStart + 1);
+    LongType ngramSizeArg = INT_ARG(pleStart + 2);
+    LongType headsPerNgramArg = INT_ARG(pleStart + 3);
+    LongType pleEosArg = INT_ARG(pleStart + 4);
+    REQUIRE_TRUE(extIdxArg >= 0 && extIdxArg <= std::numeric_limits<int>::max(), 0,
+                 "autoregressive_decode: invalid PLE ext index %lld", static_cast<long long>(extIdxArg));
+    REQUIRE_TRUE(ngramSizeArg >= 2 && ngramSizeArg <= helpers::AutoregressiveDecodeConfig::PLE_MAX_NGRAM_SIZE, 0,
+                 "autoregressive_decode: invalid PLE ngramSize %lld", static_cast<long long>(ngramSizeArg));
+    REQUIRE_TRUE(headsPerNgramArg >= 1 && headsPerNgramArg <= helpers::AutoregressiveDecodeConfig::PLE_MAX_TOTAL_HEADS, 0,
+                 "autoregressive_decode: invalid PLE headsPerNgram %lld", static_cast<long long>(headsPerNgramArg));
+    const int ngramSize = static_cast<int>(ngramSizeArg);
+    const int headsPerNgram = static_cast<int>(headsPerNgramArg);
+    const int nPrev = ngramSize - 1;
+    const int totalHeads = nPrev * headsPerNgram;
+    REQUIRE_TRUE(totalHeads >= 1 && totalHeads <= helpers::AutoregressiveDecodeConfig::PLE_MAX_TOTAL_HEADS, 0,
+                 "autoregressive_decode: invalid PLE totalHeads %d", totalHeads);
+    const LongType expectedPleLen = 5LL + ngramSize + 2LL * totalHeads + nPrev + 1LL;
+    REQUIRE_TRUE(pleLenArg == expectedPleLen, 0,
+                 "autoregressive_decode: PLE trailer length mismatch (got %lld, expected %lld)",
+                 static_cast<long long>(pleLenArg), static_cast<long long>(expectedPleLen));
+    int cur = pleStart + 5;
+    pleMultipliersVec.resize(static_cast<size_t>(ngramSize));
+    for (int i = 0; i < ngramSize; ++i) pleMultipliersVec[i] = INT_ARG(cur++);
+    pleHeadVocabSizesVec.resize(static_cast<size_t>(totalHeads));
+    for (int i = 0; i < totalHeads; ++i) {
+      LongType v = INT_ARG(cur++);
+      REQUIRE_TRUE(v > 0, 0, "autoregressive_decode: PLE head vocab size must be > 0");
+      pleHeadVocabSizesVec[i] = v;
+    }
+    pleHeadOffsetsVec.resize(static_cast<size_t>(totalHeads));
+    for (int i = 0; i < totalHeads; ++i) pleHeadOffsetsVec[i] = INT_ARG(cur++);
+    pleInitialHistoryVec.resize(static_cast<size_t>(nPrev));
+    for (int i = 0; i < nPrev; ++i) pleInitialHistoryVec[i] = INT_ARG(cur++);
+    parsedPleExtIdx = static_cast<int>(extIdxArg);
+    parsedPleNgramSize = ngramSize;
+    parsedPleHeadsPerNgram = headsPerNgram;
+    parsedPleEosTokenId = pleEosArg;
+    // Peel PLE trailer off iArgCount so downstream stop-sequence & plan-config parsers stay unchanged.
+    iArgCount = pleStart;
+  }
+
   bool hasStopSequenceTrailer = (optionalMask & 512) != 0;
   int declaredTrailerStart = -1;
   if (hasStopSequenceTrailer) {
@@ -1007,6 +1071,20 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
     REQUIRE_TRUE(recurrentCommitFlag == nullptr || decodeConfig.numGdnStatePairs > 0, 0,
                  "autoregressive_decode: the recurrent commit flag requires GDN state pairs");
     decodeConfig.recurrentCommitFlag = recurrentCommitFlag;
+
+    if (hasPleTrailer) {
+      REQUIRE_TRUE(parsedPleExtIdx >= 0 && parsedPleExtIdx < decodeConfig.numPlanExternalInputs, 0,
+                   "autoregressive_decode: PLE ext input index %d out of range [0, %d)",
+                   parsedPleExtIdx, decodeConfig.numPlanExternalInputs);
+      decodeConfig.pleNgramExtIdx = parsedPleExtIdx;
+      decodeConfig.pleNgramSize = parsedPleNgramSize;
+      decodeConfig.pleHeadsPerNgram = parsedPleHeadsPerNgram;
+      decodeConfig.pleEosTokenId = parsedPleEosTokenId;
+      decodeConfig.pleMultipliers = pleMultipliersVec.data();
+      decodeConfig.pleHeadVocabSizes = pleHeadVocabSizesVec.data();
+      decodeConfig.pleHeadOffsets = pleHeadOffsetsVec.data();
+      decodeConfig.pleInitialHistory = pleInitialHistoryVec.data();
+    }
 
     // Exact tuple coverage against the declared ordinary GDN/conv
     // feedback mappings - this runs only AFTER the ordinary arrays are parsed

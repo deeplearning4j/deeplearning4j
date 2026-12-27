@@ -4944,6 +4944,8 @@ public class GenerationPipeline implements AutoCloseable {
         int cachePosExtIdx = cachePosName != null ? resolveExtInputIdx(executor, cachePosName) : -1;
         int actualSeqLenExtIdx = decoder.hasVariable(ACTUAL_SEQUENCE_LENGTH_NAME)
                 ? resolveExtInputIdx(executor, ACTUAL_SEQUENCE_LENGTH_NAME) : -1;
+        int pleNgramExtIdx = (pleHasher != null && decoder.hasVariable(PleNgramHasher.PLE_NGRAM_IDS_INPUT))
+                ? resolveExtInputIdx(executor, PleNgramHasher.PLE_NGRAM_IDS_INPUT) : -1;
         int logitsOutputIdx = resolveOutputIdx(executor, logitsName);
         int targetHiddenOutputIdx = useNativeMtp
                 ? resolveOutputIdx(executor, TARGET_HIDDEN_STATES_NAME) : -1;
@@ -5136,6 +5138,7 @@ public class GenerationPipeline implements AutoCloseable {
         state.decodePleNgramIds = decodePleNgramIds;
         state.pleHasher = pleHasher;
         state.plePrevTokens = plePrevTokens;
+        state.pleNgramExtIdx = pleNgramExtIdx;
         state.hasQsaKeyCache = hasQsaKeyCache;
         state.decodeCausalMask = decodeCausalMask;
         state.decodePositionOffset = decodePositionOffset;
@@ -6539,6 +6542,8 @@ public class GenerationPipeline implements AutoCloseable {
         state.posOffsetExtIdx = posOffsetExtIdx;
         state.cachePosExtIdx = cachePosExtIdx;
         state.actualSeqLenExtIdx = actualSeqLenExtIdx;
+        state.pleNgramExtIdx = decoder.hasVariable(PleNgramHasher.PLE_NGRAM_IDS_INPUT)
+                ? resolveExtInputIdx(executor, PleNgramHasher.PLE_NGRAM_IDS_INPUT) : -1;
         state.logitsOutputIdx = logitsOutputIdx;
         state.embeddingsExtIdx = -1;
         state.maskExtIdx = -1;
@@ -7111,7 +7116,7 @@ public class GenerationPipeline implements AutoCloseable {
         }
         for (INDArray rsBuf : state.recurrentStateBuffers.values()) rsBuf.syncToDevice();
 
-        if (requiresJavaConstrainedDecode(state.constraintMasker != null, state.pleHasher != null)) {
+        if (requiresJavaConstrainedDecode(state.constraintMasker != null, state.pleHasher != null, state.pleNgramExtIdx)) {
             return runInGraphConstrainedDecode(
                     state, remainingTokens, isContinuation, startTime);
         }
@@ -7183,6 +7188,11 @@ public class GenerationPipeline implements AutoCloseable {
                                     step, reservedNow, jumped > 0 ? "  <<< JUMP +" + jumped + "MB" : "");
                             traceLastReserved = reservedNow;
                         }
+                    }
+                    if (state.pleHasher != null && state.decodePleNgramIds != null) {
+                        state.pleHasher.writeSingleTokenInto(
+                                state.decodePleNgramIds, state.lastGeneratedToken, state.plePrevTokens, true);
+                        state.decodePleNgramIds.syncToDevice();
                     }
                     INDArray dummyEmbeddings = Nd4j.zeros(DataType.FLOAT, 1, 1, 1);
                     INDArray dummyEmbTable = Nd4j.zeros(DataType.FLOAT, 1, 1);
@@ -7327,6 +7337,14 @@ public class GenerationPipeline implements AutoCloseable {
                             + currentOutputs.size());
                 }
 
+                long[] savedPlePrev = (state.pleHasher != null && state.plePrevTokens != null)
+                        ? Arrays.copyOf(state.plePrevTokens, state.plePrevTokens.length) : null;
+                if (state.pleHasher != null && state.decodePleNgramIds != null) {
+                    state.pleHasher.writeSingleTokenInto(
+                            state.decodePleNgramIds, state.lastGeneratedToken, state.plePrevTokens, true);
+                    state.decodePleNgramIds.syncToDevice();
+                }
+
                 AutoregressiveDecode op = new AutoregressiveDecode(
                         dummyEmbeddings, dummyEmbTable, state.decodeInputIds,
                         nativeDecodeAttentionMask(state.decodeCausalMask), null, staticKvArray,
@@ -7465,6 +7483,17 @@ public class GenerationPipeline implements AutoCloseable {
                     }
                 }
                 applyConfiguredStopSequences(op, state.generatedSoFar);
+                if (state.pleHasher != null && state.pleNgramExtIdx >= 0) {
+                    op.withPleNgramHasher(
+                            state.pleNgramExtIdx,
+                            state.pleHasher.getNgramSize(),
+                            state.pleHasher.getHeadsPerNgram(),
+                            state.pleHasher.getEosTokenId(),
+                            state.pleHasher.getMultipliers(),
+                            state.pleHasher.getHeadVocabSizes(),
+                            state.pleHasher.getHeadOffsets(),
+                            state.plePrevTokens);
+                }
 
                 attachRecurrentCommitFlag(op, state);
                 attachKvQuantFormat(op, state);
@@ -7491,6 +7520,13 @@ public class GenerationPipeline implements AutoCloseable {
                     speculativeSteps = nativeTimingInfo.getInt(9);
                 }
 
+                if (state.pleHasher != null && state.plePrevTokens != null) {
+                    if (nativeTokens.isEmpty() && savedPlePrev != null) {
+                        System.arraycopy(savedPlePrev, 0, state.plePrevTokens, 0, savedPlePrev.length);
+                    } else if (nativeTokens.size() > 1) {
+                        state.pleHasher.advanceHistory(state.plePrevTokens, nativeTokens, nativeTokens.size() - 1);
+                    }
+                }
                 closeOutputs(results);
                 dummyEmbeddings.close();
                 dummyEmbTable.close();
@@ -7587,12 +7623,13 @@ public class GenerationPipeline implements AutoCloseable {
      */
     /**
      * Whether a decode state must stay in the Java per-token loop rather than the native
-     * {@code autoregressive_decode} loop. Non-PLE QSA models (e.g. NemoChonk-Nano-95B) route their
-     * {@code past_qsa_k_cache.* -> qsa_k_cache_out_*} pairs through the native loop's batched
-     * state-commit path and no longer require the Java per-token fallback.
+     * {@code autoregressive_decode} loop. Both non-PLE QSA models (NemoChonk-Nano-95B) and
+     * PLE models with a resolved {@code ple_ngram_ids} external input (Qwen4-35B-A3B) run
+     * directly in native C++ {@code autoregressive_decode}; only grammar-constrained decoding
+     * or synthetic PLE graphs lacking a resolved plan input remain in the Java loop.
      */
-    static boolean requiresJavaConstrainedDecode(boolean hasConstraintMasker, boolean hasPleHasher) {
-        return hasConstraintMasker || hasPleHasher;
+    static boolean requiresJavaConstrainedDecode(boolean hasConstraintMasker, boolean hasPleHasher, int pleNgramExtIdx) {
+        return hasConstraintMasker || (hasPleHasher && pleNgramExtIdx < 0);
     }
 
     private GenerationResult runInGraphConstrainedDecode(

@@ -160,6 +160,21 @@ struct AutoregressiveDecodeConfig {
     // the graph has no flag; the loop commits by copy.
     NDArray* recurrentCommitFlag = nullptr;
 
+    // Native Per-Layer Embedding (PLE / Engram) n-gram hasher configuration (optionalMask
+    // bit 16 / 65536, e.g. Qwen4-35B-A3B). When pleNgramExtIdx >= 0, the scalar decode
+    // loop updates extInputs[pleNgramExtIdx] ([1, 1, totalHeads] INT64) after each sampled
+    // token in lockstep with input_ids, matching PleNgramHasher.java bit-for-bit.
+    static constexpr int PLE_MAX_NGRAM_SIZE = 16;
+    static constexpr int PLE_MAX_TOTAL_HEADS = 256;
+    int pleNgramExtIdx = -1;
+    int pleNgramSize = 0;
+    int pleHeadsPerNgram = 0;
+    LongType pleEosTokenId = 0;
+    const LongType* pleMultipliers = nullptr;     // [pleNgramSize]
+    const LongType* pleHeadVocabSizes = nullptr;  // [totalHeads]
+    const LongType* pleHeadOffsets = nullptr;     // [totalHeads]
+    const LongType* pleInitialHistory = nullptr;  // [pleNgramSize - 1], oldest-first (-1 when absent)
+
     // ─── ADR 0106 Phase 1: fixed W_max window substrate ──────────────────────
     //
     // When activeWindow > 1, the per-step forward runs over a fixed [1,1,W_max,past+W_max]

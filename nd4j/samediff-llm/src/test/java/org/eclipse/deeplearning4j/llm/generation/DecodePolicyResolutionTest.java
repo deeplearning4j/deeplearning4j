@@ -126,10 +126,11 @@ class DecodePolicyResolutionTest {
     }
 
     @Test
-    void nonPleQsaModelsUseNativeDecodeLoopWhilePleAndConstrainedStayInJavaLoop() {
-        assertFalse(GenerationPipeline.requiresJavaConstrainedDecode(false, false));
-        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(true, false));
-        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(false, true));
-        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(true, true));
+    void nonPleQsaAndNativePleModelsUseNativeDecodeLoopWhileConstrainedOrUnresolvedPleStayInJavaLoop() {
+        assertFalse(GenerationPipeline.requiresJavaConstrainedDecode(false, false, -1));
+        assertFalse(GenerationPipeline.requiresJavaConstrainedDecode(false, true, 4));
+        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(false, true, -1));
+        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(true, false, -1));
+        assertTrue(GenerationPipeline.requiresJavaConstrainedDecode(true, true, 4));
     }
 }

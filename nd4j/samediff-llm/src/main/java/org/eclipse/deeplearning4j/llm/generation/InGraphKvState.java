@@ -103,6 +103,7 @@ class InGraphKvState implements AutoCloseable {
     INDArray decodePleNgramIds;    // [1,decodeWidth,totalHeads] INT64 — Qwen4 PLE n-gram indices, nullable
     PleNgramHasher pleHasher;      // non-null when graph declares ple_ngram_ids
     long[] plePrevTokens;          // rolling predecessor token history [ngramSize-1] for decode/continuation
+    int pleNgramExtIdx = -1;       // plan external input index for ple_ngram_ids (-1 if absent)
     boolean hasQsaKeyCache;        // true when graph uses past_qsa_k_cache.* (per-step frozen decode)
     INDArray decodeCausalMask;     // [1,1,1,maxKvLen], nullable
     INDArray decodePositionOffset; // scalar INT64, nullable

@@ -1671,6 +1671,275 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 152: Native C++ AutoregressiveDecode PLE n-gram hashing (64-bit multipliers) matches Java PLE decode bit-for-bit including multi-turn continueGeneration")
+    void testRound152NativePleAutoregressiveDecodeParity() throws IOException {
+        Nd4j.getRandom().setSeed(152L);
+        int D = 16;
+        int hc = 2;
+        int hcD = hc * D;
+        int lo = 8;
+        int H = 2, Hkv = 1, headDim = 8;
+        int gdnKeyHeads = 1, gdnValHeads = 2, gdnHeadDim = 8, gdnConvK = 4;
+        int idxH = 2, idxD = 8;
+        int pleNgramSize = 3, pleHeadsPerNgram = 2;
+        int totalPleHeads = (pleNgramSize - 1) * pleHeadsPerNgram; // 4
+        int pleHeadDim = 8;
+        int pleEmbedDim = totalPleHeads * pleHeadDim; // 32
+        int vocab = 32;
+        int maxKv = 48;
+
+        // Include >53-bit 64-bit multipliers to prove PLEN iArgs trailer preserves exact int64 arithmetic.
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(0)
+                .hiddenSize(D)
+                .intermediateSize(16)
+                .numAttentionHeads(H)
+                .numKVHeads(Hkv)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(maxKv)
+                .layerNormEpsilon(1e-6f)
+                .useRotaryEmbeddings(true)
+                .ropeFreqBase(10000.0f)
+                .ropeDimensionCount(8)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(lo)
+                .indexerNumHeads(idxH)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxD)
+                .indexerBudget(8)
+                .indexerCompressRatio(2)
+                .pleLayerIds(List.of(1))
+                .pleEmbedDim(pleEmbedDim)
+                .pleConvKernelSize(4)
+                .pleNgramSize(pleNgramSize)
+                .pleHeadsPerNgram(pleHeadsPerNgram)
+                .pleEosTokenId(2)
+                .pleLayerMultipliers(List.of(1000000007L, 0x2545F4914F6CDD1DL, 0x517CC1B727220A95L))
+                .pleHeadOffsets(List.of(0L, 16L, 32L, 48L))
+                .pleHeadVocabSizes(List.of(13L, 13L, 13L, 13L))
+                .build();
+
+        Map<String, INDArray> baseWeights = new LinkedHashMap<>();
+        baseWeights.put("token_embd.weight", rand(vocab, D));
+        baseWeights.put("output_hc_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+        baseWeights.put("output_hc_down.weight", rand(lo, hcD));
+        baseWeights.put("output_hc_up.weight", rand(hcD, lo));
+        INDArray lmHead = rand(vocab, D);
+        // Zero row 31 (EOS) so logit[31] == 0.0 and greedy decoding exercises all 10 decode steps.
+        lmHead.putRow(31, Nd4j.zeros(DataType.FLOAT, D));
+        baseWeights.put("output.weight", lmHead);
+        // Amplify PLE embeddings so any 1-row hash mismatch directly perturbs argmax token selection.
+        baseWeights.put("per_layer_token_embd.weight", rand(64, pleHeadDim).mul(4.0f));
+
+        for (int i = 0; i < 2; i++) {
+            String blk = "blk." + i + ".";
+            baseWeights.put(blk + "hc_attn_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+            baseWeights.put(blk + "hc_attn_down_inject.weight", rand(lo + hc, hcD));
+            baseWeights.put(blk + "hc_attn_up.weight", rand(hcD, lo));
+            baseWeights.put(blk + "hc_ffn_norm.weight", Nd4j.ones(DataType.FLOAT, hcD));
+            baseWeights.put(blk + "hc_ffn_down_inject.weight", rand(lo + hc, hcD));
+            baseWeights.put(blk + "hc_ffn_up.weight", rand(hcD, lo));
+            baseWeights.put(blk + "ffn_gate.weight", rand(16, D));
+            baseWeights.put(blk + "ffn_up.weight", rand(16, D));
+            baseWeights.put(blk + "ffn_down.weight", rand(D, 16));
+            if (i == 0) {
+                int qkDim = gdnKeyHeads * gdnHeadDim;
+                int vDim = gdnValHeads * gdnHeadDim;
+                int qkvDim = 2 * qkDim + vDim;
+                baseWeights.put(blk + "attn_qkv_gate.weight", rand(qkvDim + vDim, D));
+                baseWeights.put(blk + "ssm_conv1d.weight", rand(qkvDim, gdnConvK));
+                baseWeights.put(blk + "ssm_a", Nd4j.valueArrayOf(new long[]{gdnValHeads}, -0.5f, DataType.FLOAT));
+                baseWeights.put(blk + "ssm_beta_alpha.weight", rand(2 * gdnValHeads, D));
+                baseWeights.put(blk + "ssm_dt.bias", Nd4j.zeros(DataType.FLOAT, gdnValHeads));
+                baseWeights.put(blk + "ssm_norm.weight", Nd4j.ones(DataType.FLOAT, gdnHeadDim));
+                baseWeights.put(blk + "ssm_out.weight", rand(D, vDim));
+            } else {
+                baseWeights.put(blk + "ple_key.weight", rand(hcD, pleEmbedDim));
+                baseWeights.put(blk + "ple_value.weight", rand(D, pleEmbedDim).mul(2.0f));
+                baseWeights.put(blk + "ple_norm_key.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                baseWeights.put(blk + "ple_norm_query.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                baseWeights.put(blk + "ple_norm_conv.weight", Nd4j.ones(DataType.FLOAT, hcD));
+                baseWeights.put(blk + "ple_conv1d.weight", rand(hcD, 4));
+                baseWeights.put(blk + "attn_q.weight", rand(2 * H * headDim, D));
+                baseWeights.put(blk + "attn_k.weight", rand(Hkv * headDim, D));
+                baseWeights.put(blk + "attn_v.weight", rand(Hkv * headDim, D));
+                baseWeights.put(blk + "attn_output.weight", rand(D, H * headDim));
+                baseWeights.put(blk + "attn_q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                baseWeights.put(blk + "attn_k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+                baseWeights.put(blk + "indexer.q_proj.weight", rand(idxH * idxD, D));
+                baseWeights.put(blk + "indexer.k_proj.weight", rand(idxD, D));
+                baseWeights.put(blk + "indexer.q_norm.weight", Nd4j.ones(DataType.FLOAT, idxD));
+                baseWeights.put(blk + "indexer.k_norm.weight", Nd4j.ones(DataType.FLOAT, idxD));
+            }
+        }
+
+        Map<String, INDArray> nativeWeights = new LinkedHashMap<>();
+        Map<String, INDArray> refWeights = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : baseWeights.entrySet()) {
+            nativeWeights.put(e.getKey(), e.getValue().dup('c'));
+            refWeights.put(e.getKey(), e.getValue().dup('c'));
+        }
+
+        ConversionOptions convOpts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        Qwen4Architecture arch = new Qwen4Architecture();
+        SameDiff sdNative = arch.buildGraph(SameDiff.create(), cfg, nativeWeights, convOpts);
+        SameDiff sdRef = arch.buildGraph(SameDiff.create(), cfg, refWeights, convOpts);
+
+        Map<String, Integer> vocabMap = new HashMap<>();
+        for (int i = 0; i < vocab; i++) vocabMap.put("t" + i, i);
+
+        // Minimal tokenizer with EOS=31 (suppressed in lmHead) so all 10 greedy steps always execute.
+        org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer tok = new org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer() {
+            @Override
+            public org.eclipse.deeplearning4j.llm.tokenizer.Encoding encode(String text, boolean addSpecialTokens) {
+                return org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder()
+                        .ids(new int[]{1, 5, 11, 7})
+                        .tokens(new String[]{"t1", "t5", "t11", "t7"})
+                        .attentionMask(new int[]{1, 1, 1, 1})
+                        .build();
+            }
+
+            @Override
+            public List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+                List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> out = new ArrayList<>();
+                for (String t : texts) out.add(encode(t, addSpecialTokens));
+                return out;
+            }
+
+            @Override
+            public String decode(int[] ids, boolean skipSpecialTokens) {
+                return Arrays.toString(ids);
+            }
+
+            @Override
+            public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                List<String> out = new ArrayList<>();
+                for (int[] ids : idsBatch) out.add(decode(ids, skipSpecialTokens));
+                return out;
+            }
+
+            @Override public int getVocabSize() { return vocab; }
+            @Override public Integer getTokenId(String token) { return vocabMap.get(token); }
+            @Override public String getToken(int id) { return (id >= 0 && id < vocab) ? ("t" + id) : null; }
+            @Override public Map<String, Integer> getVocab() { return vocabMap; }
+            @Override public int getPadTokenId() { return 0; }
+            @Override public int getBosTokenId() { return 1; }
+            @Override public int getEosTokenId() { return 31; }
+            @Override public int getUnkTokenId() { return 0; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() {}
+        };
+
+        org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig greedy =
+                org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy();
+
+        // 0. Independent Java eager reference using Qwen4PleHasher + step-by-step sdRef.output(...)
+        int[] promptArr = new int[]{1, 5, 11, 7};
+        int prefillLen = promptArr.length;
+        int numSteps = 10;
+        int[] refTokens = new int[numSteps];
+        Qwen4PleHasher refHasher = Qwen4PleHasher.fromConfig(cfg);
+        long[][] refPleHist = new long[1][];
+        INDArray refPromptIds = Nd4j.createFromArray(new long[][]{{1, 5, 11, 7}});
+        INDArray refKvK = Nd4j.zeros(DataType.FLOAT, 1, maxKv, Hkv, headDim);
+        INDArray refKvV = Nd4j.zeros(DataType.FLOAT, 1, maxKv, Hkv, headDim);
+        Map<String, INDArray> refPrefillFeed = new HashMap<>();
+        refPrefillFeed.put("input_ids", refPromptIds);
+        refPrefillFeed.put("position_offset", Nd4j.scalar(DataType.INT64, 0L));
+        refPrefillFeed.put("cache_position", Nd4j.scalar(DataType.INT64, 0L));
+        refPrefillFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, (long) prefillLen));
+        refPrefillFeed.put("_causal_mask", DecoderInputBuilder.buildInGraphCausalMask(prefillLen, maxKv, DataType.FLOAT));
+        refPrefillFeed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, refHasher.computeHashIds(refPromptIds, refPleHist, true));
+        refPrefillFeed.put("past_gdn_state.0", Nd4j.zeros(DataType.FLOAT, 1, gdnValHeads, gdnHeadDim, gdnHeadDim));
+        refPrefillFeed.put("past_conv_state.0", Nd4j.zeros(DataType.FLOAT, 1, 2 * gdnKeyHeads * gdnHeadDim + gdnValHeads * gdnHeadDim, gdnConvK - 1));
+        refPrefillFeed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, hcD, 3 * pleNgramSize));
+        refPrefillFeed.put("past_key_values.1.key", refKvK);
+        refPrefillFeed.put("past_key_values.1.value", refKvV);
+        refPrefillFeed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, maxKv, idxD));
+
+        Map<String, INDArray> refOut = sdRef.output(refPrefillFeed,
+                "lm_logits", "gdn_state_out_0", "conv_state_out_0",
+                Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1, Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+        INDArray lastPreLogits = refOut.get("lm_logits").get(NDArrayIndex.point(0), NDArrayIndex.point(prefillLen - 1), NDArrayIndex.all());
+        refTokens[0] = lastPreLogits.argMax(0).getInt(0);
+        INDArray curGdn = refOut.get("gdn_state_out_0");
+        INDArray curConv = refOut.get("conv_state_out_0");
+        INDArray curPleConv = refOut.get(Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1);
+        INDArray curQsaK = refOut.get(Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+
+        for (int step = 1; step < numSteps; step++) {
+            int pos = prefillLen + step - 1;
+            INDArray tokArr = Nd4j.createFromArray(new long[][]{{refTokens[step - 1]}});
+            Map<String, INDArray> stepFeed = new HashMap<>();
+            stepFeed.put("input_ids", tokArr);
+            stepFeed.put("position_offset", Nd4j.scalar(DataType.INT64, (long) pos));
+            stepFeed.put("cache_position", Nd4j.scalar(DataType.INT64, (long) pos));
+            stepFeed.put("actual_sequence_length", Nd4j.scalar(DataType.INT64, 1L));
+            stepFeed.put("_causal_mask", DecoderInputBuilder.buildInGraphDecodeMask(pos, maxKv, DataType.FLOAT));
+            stepFeed.put(Qwen4Architecture.PLE_NGRAM_IDS_INPUT, refHasher.computeHashIds(tokArr, refPleHist, true));
+            stepFeed.put("past_gdn_state.0", curGdn);
+            stepFeed.put("past_conv_state.0", curConv);
+            stepFeed.put(Qwen4Architecture.PLE_CONV_STATE_PREFIX + 1, curPleConv);
+            stepFeed.put("past_key_values.1.key", refKvK);
+            stepFeed.put("past_key_values.1.value", refKvV);
+            stepFeed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, curQsaK);
+
+            Map<String, INDArray> stepOut = sdRef.output(stepFeed,
+                    "lm_logits", "gdn_state_out_0", "conv_state_out_0",
+                    Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1, Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+            refTokens[step] = stepOut.get("lm_logits").get(NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all())
+                    .argMax(0).getInt(0);
+            curGdn = stepOut.get("gdn_state_out_0");
+            curConv = stepOut.get("conv_state_out_0");
+            curPleConv = stepOut.get(Qwen4Architecture.PLE_CONV_STATE_OUT_PREFIX + 1);
+            curQsaK = stepOut.get(Qwen4Architecture.QSA_K_CACHE_OUT_PREFIX + 1);
+        }
+        for (int t = 0; t < numSteps; t++) {
+            assertTrue(refTokens[t] != 31, "Synthetic greedy test unexpectedly emitted EOS=31 at step " + t);
+        }
+
+        // Enable native DSP plan compilation on sdNative so GenerationPipeline executes native AutoregressiveDecode
+        sdNative.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig nativeCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                        .decoder(sdNative)
+                        .tokenizer(tok)
+                        .samplingConfig(greedy)
+                        .maxKvCacheLength(maxKv)
+                        .maxNewTokens(numSteps)
+                        .graphOptimizerEnabled(false)
+                        .dspEnabled(true)
+                        .build();
+
+        try (GenerationPipeline nativePipeline = GenerationPipeline.create(nativeCfg)) {
+            // 1. One-shot native C++ AutoregressiveDecode with PLEN trailer
+            org.eclipse.deeplearning4j.llm.generation.GenerationResult oneShot = nativePipeline.generate("hi", numSteps);
+            double nativeTps = ((Number) nativePipeline.getDecodingDiagnostics().get("lastDecodeTokensPerSecond")).doubleValue();
+            assertTrue(nativeTps > 0.0,
+                    "Round 152 native PLE decode must execute inside native C++ AutoregressiveDecode (lastDecodeTokensPerSecond="
+                            + nativeTps + ")");
+            assertArrayEquals(refTokens, oneShot.getTokenIds(),
+                    "Round 152 native C++ PLE AutoregressiveDecode tokens must match Java Qwen4PleHasher reference bit-for-bit");
+
+            // 2. Multi-turn continuation (5 + 5 tokens) verifying plePrevTokens history carry-over
+            try (GenerationPipeline.GenerationSession session = nativePipeline.startSession("hi", 24)) {
+                org.eclipse.deeplearning4j.llm.generation.GenerationResult part1 = session.generate(5);
+                org.eclipse.deeplearning4j.llm.generation.GenerationResult part2 = session.continueGeneration(5);
+                int[] combined = new int[part1.getTokenIds().length + part2.getTokenIds().length];
+                System.arraycopy(part1.getTokenIds(), 0, combined, 0, part1.getTokenIds().length);
+                System.arraycopy(part2.getTokenIds(), 0, combined, part1.getTokenIds().length, part2.getTokenIds().length);
+                assertArrayEquals(refTokens, combined,
+                        "Round 152 multi-turn continueGeneration PLE tokens must match reference bit-for-bit");
+            }
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);

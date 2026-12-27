@@ -133,6 +133,9 @@ public class AutoregressiveDecode extends DynamicCustomOp {
      * speculative step in the chunk runs at full depth {@code speculativeK} without tail-clamping.
      */
     public static final long SOFT_CHUNK_STOP_MASK = 32768L;
+    /** optionalMask bit 16 (65536): native PLE n-gram hasher trailer at end of iArgs. */
+    public static final long PLE_NGRAM_TRAILER_MASK = 65536L;
+    private static final long PLE_NGRAM_TRAILER_MAGIC = 0x504C454EL; // "PLEN"
 
     public static final int DECODE_STRATEGY_AUTO = 0;
     public static final int DECODE_STRATEGY_GREEDY = 1;
@@ -163,6 +166,7 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     @Getter private int kvQuantFormat = KVCacheQuantize.FORMAT_INT8;
     private boolean hasPlanLayout;
     private boolean stopSequencesConfigured;
+    private boolean pleTrailerAttached;
     @Getter private int decodeStrategy = DECODE_STRATEGY_AUTO;
     @Getter private int batchMax = 1;
     @Getter private int windowMax = 1;
@@ -513,6 +517,9 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         if (stopSequencesConfigured) {
             throw new IllegalStateException("Stop sequences were already configured for this op");
         }
+        if (pleTrailerAttached) {
+            throw new IllegalStateException("withStopSequences must precede withPleNgramHasher");
+        }
         if (iArguments.size() <= 4) {
             throw new IllegalStateException("autoregressive_decode iArgs are not initialized");
         }
@@ -843,6 +850,53 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         long newMask = enabled ? (prevMask | SOFT_CHUNK_STOP_MASK) : (prevMask & ~SOFT_CHUNK_STOP_MASK);
         iArguments.set(4, newMask);
         this.optionalInputMask = (int) newMask;
+        return this;
+    }
+
+    /**
+     * Attach native Per-Layer Embedding (PLE / Engram) n-gram hashing metadata (optionalMask bit 16 / 65536).
+     * Appends an exact 64-bit {@code PLEN} trailer to {@code iArguments} (must be called AFTER
+     * {@link #withStopSequences} when both are used) so the native decode loop updates
+     * {@code extInputs[pleNgramExtIdx]} in lockstep with {@code input_ids}.
+     */
+    public AutoregressiveDecode withPleNgramHasher(int pleNgramExtIdx, int ngramSize, int headsPerNgram,
+                                                   long eosTokenId, long[] multipliers,
+                                                   long[] headVocabSizes, long[] headOffsets,
+                                                   long[] initialHistory) {
+        if (pleTrailerAttached) {
+            throw new IllegalStateException("PLE n-gram hasher already attached to this AutoregressiveDecode op");
+        }
+        if (pleNgramExtIdx < 0 || ngramSize < 2 || headsPerNgram < 1) {
+            throw new IllegalArgumentException("Invalid PLE config: extIdx=" + pleNgramExtIdx
+                    + ", ngramSize=" + ngramSize + ", headsPerNgram=" + headsPerNgram);
+        }
+        int nPrev = ngramSize - 1;
+        int totalHeads = nPrev * headsPerNgram;
+        if (multipliers == null || multipliers.length != ngramSize
+                || headVocabSizes == null || headVocabSizes.length != totalHeads
+                || headOffsets == null || headOffsets.length != totalHeads) {
+            throw new IllegalArgumentException("PLE table lengths do not match ngramSize=" + ngramSize
+                    + ", totalHeads=" + totalHeads);
+        }
+        long trailerLen = 5L + ngramSize + 2L * totalHeads + nPrev + 1L;
+        iArguments.add(PLE_NGRAM_TRAILER_MAGIC);
+        iArguments.add((long) pleNgramExtIdx);
+        iArguments.add((long) ngramSize);
+        iArguments.add((long) headsPerNgram);
+        iArguments.add(eosTokenId);
+        for (long m : multipliers) iArguments.add(m);
+        for (long v : headVocabSizes) iArguments.add(v);
+        for (long o : headOffsets) iArguments.add(o);
+        for (int i = 0; i < nPrev; i++) {
+            long h = (initialHistory != null && i < initialHistory.length) ? initialHistory[i] : -1L;
+            iArguments.add(h);
+        }
+        iArguments.add(trailerLen);
+        long prevMask = iArguments.get(4);
+        long newMask = prevMask | PLE_NGRAM_TRAILER_MASK;
+        iArguments.set(4, newMask);
+        this.optionalInputMask = (int) newMask;
+        this.pleTrailerAttached = true;
         return this;
     }
 

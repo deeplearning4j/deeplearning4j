@@ -643,6 +643,86 @@ static SD_KERNEL void updatePositionIdsKernel(void* vPositionIds,
     }
 }
 
+// Round 152: Native Per-Layer Embedding (PLE / Engram) n-gram hash update on GPU.
+// Uses shared memory for ctx[16] so STACK:0 LOCAL:0 is guaranteed on sm_89 and sm_121.
+// Matches PleNgramHasher.java bit-for-bit in stream order with zero host sync.
+static SD_DEVICE SD_INLINE void updatePleNgramIdsDeviceImpl(
+    LongType curTok,
+    LongType* __restrict__ pleParams,
+    LongType* __restrict__ pleOut,
+    int ngramSize,
+    int headsPerNgram,
+    LongType eosTokenId,
+    LongType* __restrict__ sCtx) {
+    const int nPrev = ngramSize - 1;
+    const int totalHeads = nPrev * headsPerNgram;
+    LongType* history = pleParams;
+    const LongType* multipliers = pleParams + nPrev;
+    const LongType* headVocabSizes = multipliers + ngramSize;
+    const LongType* headOffsets = headVocabSizes + totalHeads;
+    sCtx[0] = curTok;
+    bool cut = false;
+    for (int s = 1; s < ngramSize; ++s) {
+        const LongType prevTok = cut ? static_cast<LongType>(-1) : history[nPrev - s];
+        cut = cut || prevTok < 0 || prevTok == eosTokenId;
+        sCtx[s] = cut ? eosTokenId : prevTok;
+    }
+    for (int n = 2; n <= ngramSize; ++n) {
+        uint64_t mixed = static_cast<uint64_t>(sCtx[0]) * static_cast<uint64_t>(multipliers[0]);
+        for (int j = 1; j < n; ++j) {
+            mixed ^= static_cast<uint64_t>(sCtx[j]) * static_cast<uint64_t>(multipliers[j]);
+        }
+        const int headBase = (n - 2) * headsPerNgram;
+        for (int g = 0; g < headsPerNgram; ++g) {
+            const int h = headBase + g;
+            const uint64_t vocab = static_cast<uint64_t>(headVocabSizes[h]);
+            pleOut[h] = static_cast<LongType>(mixed % vocab) + headOffsets[h];
+        }
+    }
+    for (int i = 0; i + 1 < nPrev; ++i) {
+        history[i] = history[i + 1];
+    }
+    if (nPrev > 0) {
+        history[nPrev - 1] = curTok;
+    }
+}
+
+static SD_KERNEL void updatePleNgramIdsFromDeviceTokenKernel(
+    const void* __restrict__ vSampledToken,
+    LongType logitsVocab,
+    LongType* __restrict__ pleParams,
+    void* __restrict__ vPleOut,
+    int ngramSize,
+    int headsPerNgram,
+    LongType eosTokenId) {
+    __shared__ LongType sCtx[16];
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        LongType tok = *reinterpret_cast<const LongType*>(vSampledToken);
+        if (logitsVocab > 0) {
+            if (tok < 0) tok = 0;
+            else if (tok >= logitsVocab) tok = logitsVocab - 1;
+        }
+        updatePleNgramIdsDeviceImpl(
+            tok, pleParams, reinterpret_cast<LongType*>(vPleOut),
+            ngramSize, headsPerNgram, eosTokenId, sCtx);
+    }
+}
+
+static SD_KERNEL void updatePleNgramIdsFromHostTokenKernel(
+    LongType nextTokenId,
+    LongType* __restrict__ pleParams,
+    void* __restrict__ vPleOut,
+    int ngramSize,
+    int headsPerNgram,
+    LongType eosTokenId) {
+    __shared__ LongType sCtx[16];
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        updatePleNgramIdsDeviceImpl(
+            nextTokenId, pleParams, reinterpret_cast<LongType*>(vPleOut),
+            ngramSize, headsPerNgram, eosTokenId, sCtx);
+    }
+}
+
 static SD_KERNEL void updateTwoPositionIdsKernel(void* vPos0, void* vPos1,
                                                    LongType newPosition) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
@@ -4957,6 +5037,38 @@ void autoregressiveDecode(
         config->actualSequenceLengthExtIdx,
         (config->actualSequenceLengthExtIdx >= 0 && config->actualSequenceLengthExtIdx < numExtInputs)
             ? extInputs[config->actualSequenceLengthExtIdx] : nullptr);
+    // Native PLE (Per-Layer Embedding) n-gram input: device-written on DSP stream each step.
+    NDArray* pleNgramArr = nullptr;
+    std::unique_ptr<NDArray> pleDeviceParams;
+    if (config->pleNgramExtIdx >= 0 && config->pleNgramExtIdx < numExtInputs &&
+        config->pleNgramSize >= 2 && config->pleHeadsPerNgram >= 1 &&
+        config->pleMultipliers != nullptr && config->pleHeadVocabSizes != nullptr &&
+        config->pleHeadOffsets != nullptr) {
+        pleNgramArr = extInputs[config->pleNgramExtIdx];
+        if (pleNgramArr != nullptr) {
+            REQUIRE_TRUE(pleNgramArr->dataType() == DataType::INT64, 0,
+                         "autoregressive_decode: ple_ngram_ids must be INT64, got %s",
+                         DataTypeUtils::asString(pleNgramArr->dataType()).c_str());
+            const int nPrev = config->pleNgramSize - 1;
+            const int totalHeads = nPrev * config->pleHeadsPerNgram;
+            REQUIRE_TRUE(pleNgramArr->lengthOf() >= static_cast<LongType>(totalHeads), 0,
+                         "autoregressive_decode: ple_ngram_ids length %lld < totalHeads %d",
+                         static_cast<long long>(pleNgramArr->lengthOf()), totalHeads);
+            registerPersistentDecodeExt(config->pleNgramExtIdx, pleNgramArr);
+            const LongType totalWords = static_cast<LongType>(nPrev + config->pleNgramSize + 2 * totalHeads);
+            pleDeviceParams = std::make_unique<NDArray>(NDArrayFactory::create<LongType>('c', {totalWords}, context));
+            auto* hostWords = pleDeviceParams->bufferAsT<LongType>();
+            int w = 0;
+            for (int i = 0; i < nPrev; ++i) {
+                hostWords[w++] = (config->pleInitialHistory != nullptr) ? config->pleInitialHistory[i] : static_cast<LongType>(-1);
+            }
+            for (int i = 0; i < config->pleNgramSize; ++i) hostWords[w++] = config->pleMultipliers[i];
+            for (int i = 0; i < totalHeads; ++i) hostWords[w++] = config->pleHeadVocabSizes[i];
+            for (int i = 0; i < totalHeads; ++i) hostWords[w++] = config->pleHeadOffsets[i];
+            pleDeviceParams->tickWriteHost();
+            pleDeviceParams->syncToDevice();
+        }
+    }
     // GDN/conv state: device-written via D2D copy on DSP stream each step.
     // Mark as variable (participates in dependency tracking) but NOT placeholder
     // (must NOT H2D - device buffer is authoritative, host buffer is stale).
@@ -8112,6 +8224,19 @@ void autoregressiveDecode(
             }
             NDArray::registerSpecialUse(fuseWrites, fuseReads);
 
+            if (preSyncNextStepUpdated && pleNgramArr != nullptr && pleDeviceParams != nullptr) {
+                NDArray::prepareSpecialUse({pleNgramArr, pleDeviceParams.get()}, {sampledToken, pleDeviceParams.get()});
+                updatePleNgramIdsFromDeviceTokenKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                    sampledToken->specialBuffer(),
+                    logitsVocab,
+                    reinterpret_cast<LongType*>(pleDeviceParams->specialBuffer()),
+                    pleNgramArr->specialBuffer(),
+                    config->pleNgramSize,
+                    config->pleHeadsPerNgram,
+                    config->pleEosTokenId);
+                NDArray::registerSpecialUse({pleNgramArr, pleDeviceParams.get()}, {sampledToken, pleDeviceParams.get()});
+            }
+
             if (doAttnReformat && !fuseAttnReformat) {
                 NDArray::prepareSpecialUse({attnMaskReformat}, {attnMaskReformat});
                 BUILD_SINGLE_SELECTOR(attnMaskReformat->dataType(), updateCausalMaskLauncher,
@@ -8386,6 +8511,18 @@ void autoregressiveDecode(
                 inputIds->specialBuffer(),
                 nextTokenId);
             NDArray::registerSpecialUse({inputIds}, {inputIds});
+
+            if (pleNgramArr != nullptr && pleDeviceParams != nullptr) {
+                NDArray::prepareSpecialUse({pleNgramArr, pleDeviceParams.get()}, {pleDeviceParams.get()});
+                updatePleNgramIdsFromHostTokenKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                    nextTokenId,
+                    reinterpret_cast<LongType*>(pleDeviceParams->specialBuffer()),
+                    pleNgramArr->specialBuffer(),
+                    config->pleNgramSize,
+                    config->pleHeadsPerNgram,
+                    config->pleEosTokenId);
+                NDArray::registerSpecialUse({pleNgramArr, pleDeviceParams.get()}, {pleDeviceParams.get()});
+            }
 
             // -- Update in-graph KV cache scalars (GGUF pattern) --
             // position_offset and cache_position are scalar ext inputs that the
