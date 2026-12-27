@@ -46,16 +46,22 @@ void ContentDigest::update(const void* data, size_t bytes) {
   if (finalized_) throw std::logic_error("ContentDigest::update after hexDigest");
   const auto* in = static_cast<const uint8_t*>(data);
   totalBytes_ += bytes;
-  while (bytes > 0) {
-    const size_t take = std::min(bytes, sizeof(buffer_) - buffered_);
+  if (buffered_ > 0 && buffered_ + bytes >= sizeof(buffer_)) {
+    const size_t take = sizeof(buffer_) - buffered_;
     std::memcpy(buffer_ + buffered_, in, take);
-    buffered_ += take;
+    compress(buffer_);
+    buffered_ = 0;
     in += take;
     bytes -= take;
-    if (buffered_ == sizeof(buffer_)) {
-      compress(buffer_);
-      buffered_ = 0;
-    }
+  }
+  while (bytes >= sizeof(buffer_)) {
+    compress(in);
+    in += sizeof(buffer_);
+    bytes -= sizeof(buffer_);
+  }
+  if (bytes > 0) {
+    std::memcpy(buffer_ + buffered_, in, bytes);
+    buffered_ += bytes;
   }
 }
 
@@ -64,17 +70,36 @@ std::string ContentDigest::hexDigest() {
   // FIPS 180-4 5.1.1: a 1 bit, zeros to 448 mod 512 bits, then the message
   // length in bits as a big-endian 64-bit integer.
   const uint64_t bits = totalBytes_ * 8u;
-  const uint8_t one = 0x80u;
-  const uint8_t zero = 0u;
-  update(&one, 1);
-  while (buffered_ != 56) update(&zero, 1);
-  uint8_t length[8];
-  for (int i = 0; i < 8; ++i) length[i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
-  update(length, sizeof(length));
+  buffer_[buffered_++] = 0x80u;
+  if (buffered_ > 56) {
+    std::memset(buffer_ + buffered_, 0, sizeof(buffer_) - buffered_);
+    compress(buffer_);
+    buffered_ = 0;
+  }
+  if (buffered_ < 56) {
+    std::memset(buffer_ + buffered_, 0, 56 - buffered_);
+  }
+  for (int i = 0; i < 8; ++i) {
+    buffer_[56 + i] = static_cast<uint8_t>(bits >> (56 - 8 * i));
+  }
+  compress(buffer_);
+  buffered_ = 0;
   finalized_ = true;
-  std::ostringstream hex;
-  for (uint32_t word : state_) hex << std::hex << std::setw(8) << std::setfill('0') << word;
-  return hex.str();
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex(64, '\0');
+  for (size_t i = 0; i < 8; ++i) {
+    const uint32_t word = state_[i];
+    char* dst = &hex[i * 8];
+    dst[0] = kHex[(word >> 28) & 0xFu];
+    dst[1] = kHex[(word >> 24) & 0xFu];
+    dst[2] = kHex[(word >> 20) & 0xFu];
+    dst[3] = kHex[(word >> 16) & 0xFu];
+    dst[4] = kHex[(word >> 12) & 0xFu];
+    dst[5] = kHex[(word >> 8) & 0xFu];
+    dst[6] = kHex[(word >> 4) & 0xFu];
+    dst[7] = kHex[word & 0xFu];
+  }
+  return hex;
 }
 
 void ContentDigest::compress(const uint8_t* block) {

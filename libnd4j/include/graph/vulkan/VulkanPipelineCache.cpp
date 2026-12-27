@@ -76,42 +76,97 @@ bool vulkanArtifactInterfaceMatches(const std::vector<uint32_t>& words,
                                     const std::vector<uint32_t>& logicalBindings,
                                     bool physical) {
   if (words.size() < 5 || words[0] != 0x07230203u) return false;
-  std::unordered_map<uint32_t, uint32_t> binding, descriptorSet;
+  struct SmallIdMap {
+    struct Entry { uint32_t key; uint32_t val; };
+    enum : size_t { kInlineCap = 16 };
+    Entry inlineEntries[kInlineCap];
+    size_t inlineCount = 0;
+    std::vector<Entry> overflow;
+
+    bool insertUnique(uint32_t key, uint32_t val) {
+      for (size_t i = 0; i < inlineCount; ++i) {
+        if (inlineEntries[i].key == key) return false;
+      }
+      for (const auto& e : overflow) {
+        if (e.key == key) return false;
+      }
+      if (inlineCount < kInlineCap) {
+        inlineEntries[inlineCount++] = {key, val};
+      } else {
+        overflow.push_back({key, val});
+      }
+      return true;
+    }
+
+    const uint32_t* find(uint32_t key) const noexcept {
+      for (size_t i = 0; i < inlineCount; ++i) {
+        if (inlineEntries[i].key == key) return &inlineEntries[i].val;
+      }
+      for (const auto& e : overflow) {
+        if (e.key == key) return &e.val;
+      }
+      return nullptr;
+    }
+
+    size_t size() const noexcept { return inlineCount + overflow.size(); }
+  };
+  SmallIdMap binding, descriptorSet;
   bool memoryModelSeen = false;
   bool physicalAddresses = false;
-  for (size_t cursor = 5; cursor < words.size();) {
-    const uint32_t length = words[cursor] >> 16;
-    const uint32_t opcode = words[cursor] & 0xffffu;
-    if (length == 0 || length > words.size() - cursor) return false;
+  const uint32_t* const wordData = words.data();
+  const size_t wordCount = words.size();
+  for (size_t cursor = 5; cursor < wordCount;) {
+    const uint32_t header = wordData[cursor];
+    const uint32_t length = header >> 16;
+    const uint32_t opcode = header & 0xffffu;
+    if (length == 0 || length > wordCount - cursor) return false;
     if (opcode == 14u) {  // OpMemoryModel
       if (length != 3 || memoryModelSeen) return false;
       memoryModelSeen = true;
-      physicalAddresses = words[cursor + 1] == 5348u;  // PhysicalStorageBuffer64
+      physicalAddresses = wordData[cursor + 1] == 5348u;  // PhysicalStorageBuffer64
     } else if (opcode == 71u && length == 4) {  // OpDecorate
-      const uint32_t target = words[cursor + 1];
-      const uint32_t decoration = words[cursor + 2];
+      const uint32_t target = wordData[cursor + 1];
+      const uint32_t decoration = wordData[cursor + 2];
       if (decoration == 33u) {  // Binding
-        if (!binding.emplace(target, words[cursor + 3]).second) return false;
+        if (!binding.insertUnique(target, wordData[cursor + 3])) return false;
       } else if (decoration == 34u) {  // DescriptorSet
-        if (!descriptorSet.emplace(target, words[cursor + 3]).second) return false;
+        if (!descriptorSet.insertUnique(target, wordData[cursor + 3])) return false;
       }
     }
     cursor += length;
   }
   if (!memoryModelSeen || physicalAddresses != physical ||
       binding.size() != descriptorSet.size()) return false;
-  std::vector<uint32_t> actual;
-  for (const auto& entry : binding) {
-    auto set = descriptorSet.find(entry.first);
-    if (set == descriptorSet.end() || set->second != 0) return false;
-    actual.push_back(entry.second);
+  const size_t expectedCount = (physical && !logicalBindings.empty()) ? 1u : logicalBindings.size();
+  if (binding.size() != expectedCount) return false;
+  uint32_t actualInline[SmallIdMap::kInlineCap];
+  std::vector<uint32_t> actualOverflow;
+  uint32_t* actualPtr = actualInline;
+  if (expectedCount > SmallIdMap::kInlineCap) {
+    actualOverflow.resize(expectedCount);
+    actualPtr = actualOverflow.data();
   }
-  std::sort(actual.begin(), actual.end());
+  size_t outIdx = 0;
+  for (size_t i = 0; i < binding.inlineCount; ++i) {
+    const uint32_t* setVal = descriptorSet.find(binding.inlineEntries[i].key);
+    if (setVal == nullptr || *setVal != 0) return false;
+    actualPtr[outIdx++] = binding.inlineEntries[i].val;
+  }
+  for (const auto& entry : binding.overflow) {
+    const uint32_t* setVal = descriptorSet.find(entry.key);
+    if (setVal == nullptr || *setVal != 0) return false;
+    actualPtr[outIdx++] = entry.val;
+  }
+  std::sort(actualPtr, actualPtr + expectedCount);
   // Empty metadata is valid only for bytecode with no buffer decorations;
   // it cannot hide an ordinary shader's actual descriptor interface.
-  const std::vector<uint32_t> expected = physical && !logicalBindings.empty()
-      ? std::vector<uint32_t>{0u} : logicalBindings;
-  return actual == expected;
+  if (physical && !logicalBindings.empty()) {
+    return expectedCount == 1u && actualPtr[0] == 0u;
+  }
+  for (size_t i = 0; i < expectedCount; ++i) {
+    if (actualPtr[i] != logicalBindings[i]) return false;
+  }
+  return true;
 }
 
 // opName is NOT part of the key: VulkanSpirvDiskCache.cpp's own identity rule
@@ -138,8 +193,11 @@ std::string pipelineCacheKey(const std::string& mlirModuleStr,
     digest.update(removed.data(), removed.size());
     digest.update("|", 1);
   }
-  const std::string pushPrefix = "push=" + std::to_string(pushConstantBytes) + "|";
-  digest.update(pushPrefix.data(), pushPrefix.size());
+  char pushBuf[32];
+  const int pushLen = std::snprintf(pushBuf, sizeof(pushBuf), "push=%u|", pushConstantBytes);
+  if (pushLen > 0) {
+    digest.update(pushBuf, static_cast<size_t>(pushLen));
+  }
   digest.update(mlirModuleStr.data(), mlirModuleStr.size());
   return digest.hexDigest();
 }
@@ -404,9 +462,37 @@ std::string pipelineBinaryDeviceTag(const VkPhysicalDeviceProperties& props) {
   dsp::fnv1aMix(hash, &props.deviceID, sizeof(props.deviceID));
   dsp::fnv1aMix(hash, &props.driverVersion, sizeof(props.driverVersion));
   dsp::fnv1aMix(hash, props.pipelineCacheUUID, VK_UUID_SIZE);
-  std::ostringstream tag;
-  tag << std::hex << std::setw(16) << std::setfill('0') << hash;
-  return tag.str();
+  static constexpr char kHex[] = "0123456789abcdef";
+  char buf[16];
+  for (int i = 15; i >= 0; --i) {
+    buf[i] = kHex[hash & 0xFu];
+    hash >>= 4;
+  }
+  return std::string(buf, 16);
+}
+
+struct CachedPhysicalDeviceIdentity {
+  VkPhysicalDeviceProperties props{};
+  std::string deviceTag;
+};
+
+CachedPhysicalDeviceIdentity cachedPhysicalDeviceIdentity(VkPhysicalDevice physicalDevice) {
+  static std::mutex cacheMtx;
+  static std::unordered_map<VkPhysicalDevice, CachedPhysicalDeviceIdentity> cache;
+  {
+    std::lock_guard<std::mutex> lk(cacheMtx);
+    auto it = cache.find(physicalDevice);
+    if (it != cache.end()) return it->second;
+  }
+  CachedPhysicalDeviceIdentity id;
+  vkGetPhysicalDeviceProperties(physicalDevice, &id.props);
+  id.deviceTag = pipelineBinaryDeviceTag(id.props);
+  {
+    std::lock_guard<std::mutex> lk(cacheMtx);
+    auto& slot = cache[physicalDevice];
+    slot = id;
+  }
+  return id;
 }
 
 // Validate the driver header against the current device before handing the
@@ -545,9 +631,7 @@ namespace {
 }  // namespace
 
 std::string VulkanPipelineCache::deviceTagOf(VkPhysicalDevice physicalDevice) {
-  VkPhysicalDeviceProperties props{};
-  vkGetPhysicalDeviceProperties(physicalDevice, &props);
-  return pipelineBinaryDeviceTag(props);
+  return cachedPhysicalDeviceIdentity(physicalDevice).deviceTag;
 }
 
 // ── Constructor / Destructor ─────────────────────────────────────────────────
@@ -1855,8 +1939,8 @@ VkPipeline VulkanPipelineCache::createComputePipeline(
     return VK_NULL_HANDLE;
   }
 
-  VkPhysicalDeviceProperties properties{};
-  vkGetPhysicalDeviceProperties(physDevice_, &properties);
+  const CachedPhysicalDeviceIdentity deviceIdentity = cachedPhysicalDeviceIdentity(physDevice_);
+  const VkPhysicalDeviceProperties& properties = deviceIdentity.props;
   if (pushConstantBytes > properties.limits.maxPushConstantsSize) {
     vulkanRecordCompileFailure("push-constant interface exceeds device "
               "limit (requested=%u limit=%u)",
@@ -1974,7 +2058,7 @@ VkPipeline VulkanPipelineCache::createComputePipeline(
   size_t seededBytes = 0;
   VkPipelineCache entryCache = VK_NULL_HANDLE;
   if (persistBinary) {
-    deviceTag = pipelineBinaryDeviceTag(properties);
+    deviceTag = deviceIdentity.deviceTag;
     dsp::fnv1aMix(pipelineInputHash, spirvBytecode.data(), spirvBytecode.size() * sizeof(uint32_t));
     if (!descriptorBindings.empty()) {
       dsp::fnv1aMix(pipelineInputHash, descriptorBindings.data(),

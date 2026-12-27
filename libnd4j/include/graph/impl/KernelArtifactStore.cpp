@@ -72,9 +72,14 @@ constexpr size_t kMinKeyChars = 16;
 constexpr const char* kPayloadDigestField = "payloadFnv64";
 
 std::string payloadDigest(const void* data, size_t bytes) {
-  std::ostringstream oss;
-  oss << std::hex << std::setw(16) << std::setfill('0') << dsp::fnv1a64(data, bytes);
-  return oss.str();
+  uint64_t hash = dsp::fnv1a64(data, bytes);
+  static constexpr char kHex[] = "0123456789abcdef";
+  char buf[16];
+  for (int i = 15; i >= 0; --i) {
+    buf[i] = kHex[hash & 0xFu];
+    hash >>= 4;
+  }
+  return std::string(buf, 16);
 }
 
 // Flush a finished file's data to stable storage before it is renamed into place: without it a crash after the
@@ -553,6 +558,61 @@ std::string KernelArtifactStore::basePath(const KernelArtifactLayout& layout, co
 
 KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath) {
   KernelArtifactFields fields;
+#ifndef _WIN32
+  const int fd = ::open(metaPath.c_str(), O_RDONLY);
+  if (fd < 0) return fields;
+  char stackBuf[4096];
+  std::string heapBuf;
+  const char* data = stackBuf;
+  size_t len = 0;
+  for (;;) {
+    if (heapBuf.empty()) {
+      const ssize_t n = ::read(fd, stackBuf + len, sizeof(stackBuf) - len);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        ::close(fd);
+        return fields;
+      }
+      if (n == 0) break;
+      len += static_cast<size_t>(n);
+      if (len == sizeof(stackBuf)) {
+        heapBuf.assign(stackBuf, len);
+      }
+    } else {
+      const size_t cur = heapBuf.size();
+      heapBuf.resize(cur + 4096);
+      const ssize_t n = ::read(fd, &heapBuf[cur], 4096);
+      if (n < 0) {
+        if (errno == EINTR) {
+          heapBuf.resize(cur);
+          continue;
+        }
+        ::close(fd);
+        return fields;
+      }
+      heapBuf.resize(cur + static_cast<size_t>(n));
+      if (n == 0) break;
+    }
+  }
+  ::close(fd);
+  if (!heapBuf.empty()) {
+    data = heapBuf.data();
+    len = heapBuf.size();
+  }
+  const char* p = data;
+  const char* const end = data + len;
+  while (p < end) {
+    const char* nl = static_cast<const char*>(std::memchr(p, '\n', static_cast<size_t>(end - p)));
+    const char* lineEnd = (nl != nullptr) ? nl : end;
+    const char* eq = static_cast<const char*>(std::memchr(p, '=', static_cast<size_t>(lineEnd - p)));
+    if (eq != nullptr) {
+      fields[std::string(p, static_cast<size_t>(eq - p))] =
+          std::string(eq + 1, static_cast<size_t>(lineEnd - (eq + 1)));
+    }
+    p = (nl != nullptr) ? (nl + 1) : end;
+  }
+  return fields;
+#else
   std::ifstream in(metaPath);
   std::string line;
   while (std::getline(in, line)) {
@@ -561,6 +621,7 @@ KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath
     fields[line.substr(0, eq)] = line.substr(eq + 1);
   }
   return fields;
+#endif
 }
 
 std::string KernelArtifactStore::staleReason(const KernelArtifactLayout& layout, const KernelArtifactFields& fields) {
@@ -629,6 +690,41 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
 
   // Read the payload only after metadata/ABI gates pass, using a single exact-sized bulk read
   // instead of byte-by-byte std::istreambuf_iterator reallocations.
+#ifndef _WIN32
+  const int pfd = ::open(payloadPath.c_str(), O_RDONLY);
+  if (pfd < 0) return miss("absent");
+  payload.resize(payloadSize);
+  size_t totalGot = 0;
+  while (totalGot < payloadSize) {
+    const ssize_t n = ::read(pfd, &payload[totalGot], payloadSize - totalGot);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(pfd);
+      return miss("absent");
+    }
+    if (n == 0) break;
+    totalGot += static_cast<size_t>(n);
+  }
+  if (totalGot == 0) {
+    ::close(pfd);
+    return miss("empty");
+  }
+  if (totalGot < payloadSize) {
+    payload.resize(totalGot);
+  } else {
+    char extra[4096];
+    for (;;) {
+      const ssize_t n = ::read(pfd, extra, sizeof(extra));
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (n == 0) break;
+      payload.append(extra, static_cast<size_t>(n));
+    }
+  }
+  ::close(pfd);
+#else
   std::ifstream in(payloadPath, std::ios::binary);
   if (!in.good()) return miss("absent");
   payload.resize(payloadSize);
@@ -640,6 +736,7 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
   } else if (in.peek() != std::char_traits<char>::eof()) {
     payload.append(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
   }
+#endif
   // Entries written before the digest existed carry no field and are served on the ABI gates alone.
   const auto digest = fields.find(kPayloadDigestField);
   if (digest != fields.end() && digest->second != payloadDigest(payload.data(), payload.size())) {

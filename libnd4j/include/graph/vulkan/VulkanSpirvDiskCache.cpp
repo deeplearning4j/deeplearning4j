@@ -131,24 +131,30 @@ int capabilityCount(uint32_t mask) {
 }
 
 std::string hashToHex(uint64_t hash) {
-  std::ostringstream oss;
-  oss << std::hex << std::setw(16) << std::setfill('0') << hash;
-  return oss.str();
+  static constexpr char kHex[] = "0123456789abcdef";
+  char buf[16];
+  for (int i = 15; i >= 0; --i) {
+    buf[i] = kHex[hash & 0xFu];
+    hash >>= 4;
+  }
+  return std::string(buf, 16);
 }
 
 bool parseUIntList(const std::string& text, std::vector<uint32_t>& out) {
   out.clear();
-  size_t start = 0;
-  while (start <= text.size()) {
-    size_t sep = text.find(';', start);
-    std::string token = (sep == std::string::npos) ? text.substr(start)
-                                                   : text.substr(start, sep - start);
-    start = (sep == std::string::npos) ? (text.size() + 1) : (sep + 1);
-    if (token.empty()) continue;
-    char* endPtr = nullptr;
-    unsigned long parsed = std::strtoul(token.c_str(), &endPtr, 10);
-    if (endPtr == token.c_str()) return false;
-    out.push_back(static_cast<uint32_t>(parsed));
+  const char* ptr = text.c_str();
+  const char* end = ptr + text.size();
+  while (ptr <= end) {
+    const char* sep = static_cast<const char*>(std::memchr(ptr, ';', static_cast<size_t>(end - ptr)));
+    const char* tokEnd = (sep != nullptr) ? sep : end;
+    if (tokEnd > ptr) {
+      char* parsedEnd = nullptr;
+      unsigned long parsed = std::strtoul(ptr, &parsedEnd, 10);
+      if (parsedEnd == ptr || parsedEnd > tokEnd) return false;
+      out.push_back(static_cast<uint32_t>(parsed));
+    }
+    if (sep == nullptr) break;
+    ptr = sep + 1;
   }
   return true;
 }
