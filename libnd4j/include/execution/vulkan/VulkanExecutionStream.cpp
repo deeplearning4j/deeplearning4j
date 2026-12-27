@@ -1753,9 +1753,12 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
           static_cast<uint8_t*>(dstRecord.mappedPtr) + dstInterior + dstOffset;
       const uint8_t* const srcBase =
           static_cast<const uint8_t*>(src) + srcOffset;
-      constexpr VkDeviceSize kUmaParallelCopyMinBytes = 512u * 1024u;
+      // Only parallelize very large buffers (>= 4 MiB, e.g. embedding / lm_head):
+      // below 4 MiB on Android UMA, 4-thread parallel_for triggers mmap_lock page-fault
+      // contention and OpenMP wakeup overhead across hundreds of medium tensors.
+      constexpr VkDeviceSize kUmaParallelCopyMinBytes = 4u * 1024u * 1024u;
       if (commandBytes >= kUmaParallelCopyMinBytes) {
-        constexpr size_t kChunkGranularity = 64u * 1024u;
+        constexpr size_t kChunkGranularity = 256u * 1024u;
         const size_t totalBytes = static_cast<size_t>(commandBytes);
         const sd::LongType numChunks = static_cast<sd::LongType>(
             (totalBytes + kChunkGranularity - 1u) / kChunkGranularity);
