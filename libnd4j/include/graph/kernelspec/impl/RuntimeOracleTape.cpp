@@ -188,6 +188,7 @@ bool EmissionOracleTape::decode(const std::string& text, std::vector<EmissionOra
     return false;
   }
   const size_t count = in.count();
+  if (!in.failed()) records.reserve(count);
   for (size_t i = 0; i < count && !in.failed(); ++i) {
     EmissionOracleRecord record;
     record.oracle = in.text();
@@ -225,7 +226,9 @@ std::string EmissionOracleTape::digest() const {
     sorted = _records;
   }
   const size_t snapshotCount = sorted.size();
-  std::sort(sorted.begin(), sorted.end(), recordLess);
+  if (!std::is_sorted(sorted.begin(), sorted.end(), recordLess)) {
+    std::sort(sorted.begin(), sorted.end(), recordLess);
+  }
   const std::string text = encodeRecords(sorted);
   std::string result = sha256Hex(text.data(), text.size());
   if (isCatalog) {

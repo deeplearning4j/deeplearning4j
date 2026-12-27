@@ -2328,25 +2328,22 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
                                         VkDeviceSize dstOffset) {
   if (!isActive() || dst == nullptr) return false;
   if (bytes == 0) return true;
-  {
-    auto& pool = VulkanMemoryPool::getInstance();
-    VulkanAllocRecord rec;
-    VkDeviceSize interior = 0;
-    if (pool.resolveRecord(dst, rec, interior)) {
-      void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dst) - static_cast<uintptr_t>(interior));
-      vulkanEagerFlushBatchesReferencing(basePtr);
-      if (basePtr != dst) vulkanEagerFlushBatchesReferencing(dst);
-    } else {
-      vulkanEagerFlushBatchesForDevice(deviceId_);
-    }
-  }
   auto& pool = VulkanMemoryPool::getInstance();
   VulkanAllocRecord record;
   // dst may be an interior (view) pointer; fold its offset into every
   // dstOffset-derived value below so the fill lands on the caller's real
   // byte range within record's VkBuffer.
   VkDeviceSize dstInterior = 0;
-  if (!pool.resolveRecord(dst, record, dstInterior) || record.deviceId != deviceId_ ||
+  if (!pool.resolveRecord(dst, record, dstInterior)) {
+    vulkanEagerFlushBatchesForDevice(deviceId_);
+    return false;
+  }
+  {
+    void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dst) - static_cast<uintptr_t>(dstInterior));
+    vulkanEagerFlushBatchesReferencing(basePtr);
+    if (basePtr != dst) vulkanEagerFlushBatchesReferencing(dst);
+  }
+  if (record.deviceId != deviceId_ ||
       dstOffset > record.logicalSize - dstInterior ||
       bytes > (record.logicalSize - dstInterior) - dstOffset) {
     return false;
@@ -2368,6 +2365,63 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
   const VkDeviceSize suffixBytes =
       wholeBuffer ? 0 : endOffset - alignedBegin - middleBytes;
   const VkDeviceSize edgeBytes = prefixBytes + suffixBytes;
+  const uint32_t byteValue =
+      static_cast<uint32_t>(static_cast<uint8_t>(value));
+  const uint32_t pattern =
+      byteValue | (byteValue << 8u) | (byteValue << 16u) |
+      (byteValue << 24u);
+
+  // Coalesce 4-byte-aligned / whole-buffer fills into the thread-local deferred
+  // OpenTransferBatch when inside a deferred scope (e.g. resetFixedExecutionState
+  // nullifying dozens of KV/recurrent buffers), collapsing N one-shot command
+  // buffers + 2N full pipeline barriers into a single submission.
+  if ((wholeBuffer || (edgeBytes == 0 && middleBytes != 0)) && context_ != nullptr &&
+      vulkanDeviceDeferredActiveOnThisThread(deviceId_)) {
+    flushOtherTransferBatchesForDevice(deviceId_, this);
+    std::unique_lock<std::mutex> guard(mutex_);
+    auto& openBatches = g_transferBatchesTls.batches;
+    OpenTransferBatch* batch = nullptr;
+    for (auto& b : openBatches) {
+      if (b.stream == this) {
+        batch = &b;
+        break;
+      }
+    }
+    const VkDeviceSize fillOffset = wholeBuffer ? 0 : alignedBegin;
+    const VkDeviceSize fillSize = wholeBuffer ? VK_WHOLE_SIZE : middleBytes;
+    const VkDeviceSize fillRangeBegin = fillOffset;
+    const VkDeviceSize fillRangeEnd = wholeBuffer ? VK_WHOLE_SIZE : (fillOffset + middleBytes);
+    if (batch == nullptr) {
+      VkCommandBuffer batchCmd = beginOneShot();
+      if (batchCmd == VK_NULL_HANDLE) return false;
+      recordTransferBarriers(batchCmd, true);
+      OpenTransferBatch created;
+      created.stream = this;
+      created.deviceId = deviceId_;
+      created.cmd = batchCmd;
+      created.flushFn = [this](VkCommandBuffer cmd, bool lockMutex) -> bool {
+        std::unique_lock<std::mutex> lk(mutex_, std::defer_lock);
+        if (lockMutex) lk.lock();
+        recordCoalescedTransferPostBarrier(cmd);
+        if (!endOneShot(cmd)) {
+          vkFreeCommandBuffers(device_, commandPool_, 1, &cmd);
+          return false;
+        }
+        return submit(cmd, true, {}, {}, {}) != 0;
+      };
+      pushOpenTransferBatch(std::move(created));
+      batch = &openBatches.back();
+    } else if (rangeOverlapsList(batch->writtenRanges, record.buffer, fillRangeBegin, fillRangeEnd) ||
+               rangeOverlapsList(batch->readRanges, record.buffer, fillRangeBegin, fillRangeEnd)) {
+      recordIntraBatchTransferBarrier(batch->cmd);
+      batch->writtenRanges.clear();
+      batch->readRanges.clear();
+    }
+    vkCmdFillBuffer(batch->cmd, record.buffer, fillOffset, fillSize, pattern);
+    batch->writtenRanges.push(record.buffer, fillRangeBegin, fillRangeEnd);
+    batch->opCount++;
+    return true;
+  }
 
   vulkanFlushTransferBatchesForDevice(deviceId_);
   std::lock_guard<std::mutex> guard(mutex_);
@@ -2393,11 +2447,6 @@ bool VulkanExecutionStream::enqueueFill(void* dst, int value, VkDeviceSize bytes
     for (auto& allocation : staging) destroyStaging(allocation);
     return false;
   }
-  const uint32_t byteValue =
-      static_cast<uint32_t>(static_cast<uint8_t>(value));
-  const uint32_t pattern =
-      byteValue | (byteValue << 8u) | (byteValue << 16u) |
-      (byteValue << 24u);
   recordTransferBarriers(commandBuffer, true);
   if (wholeBuffer) {
     vkCmdFillBuffer(commandBuffer, record.buffer, 0, VK_WHOLE_SIZE, pattern);

@@ -31,6 +31,37 @@ namespace kernelspec {
 namespace {
 const char* const kHexDigits = "0123456789abcdef";
 
+constexpr int8_t kHexDecodeLut[256] = {
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     0,  1,  2,  3,  4,  5,  6,  7,  8,  9, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+};
+
+inline void advanceTokenSpan(const std::string& src, size_t& at, const char*& tokPtr, size_t& tokLen) {
+  const size_t n = src.size();
+  const char* const base = src.data();
+  const char* const start = base + at;
+  const char* const end = base + n;
+  const char* p = start;
+  while (p < end && *p != ' ') ++p;
+  tokPtr = start;
+  tokLen = static_cast<size_t>(p - start);
+  at = (p == end) ? n : (static_cast<size_t>(p - base) + 1u);
+}
+
 inline bool sameDoubleBits(double a, double b) {
   uint64_t ba = 0;
   uint64_t bb = 0;
@@ -389,9 +420,7 @@ std::string ValueTextWriter::str() const {
 // ── ValueTextReader ─────────────────────────────────────────────────────────
 
 int ValueTextReader::hexDigit(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  return -1;
+  return static_cast<int>(kHexDecodeLut[static_cast<unsigned char>(c)]);
 }
 
 std::string ValueTextReader::token() {
@@ -400,16 +429,45 @@ std::string ValueTextReader::token() {
     fail("ends early at byte " + std::to_string(_at));
     return {};
   }
-  const size_t end = _text.find(' ', _at);
-  const size_t stop = end == std::string::npos ? _text.size() : end;
-  std::string value = _text.substr(_at, stop - _at);
-  _at = stop == _text.size() ? stop : stop + 1;
-  return value;
+  const char* tokPtr = nullptr;
+  size_t tokLen = 0;
+  advanceTokenSpan(_text, _at, tokPtr, tokLen);
+  return std::string(tokPtr, tokLen);
 }
 
 long long ValueTextReader::integer() {
-  const std::string value = token();
   if (failed()) return 0;
+  if (_at >= _text.size()) {
+    fail("ends early at byte " + std::to_string(_at));
+    return 0;
+  }
+  const char* tokPtr = nullptr;
+  size_t tokLen = 0;
+  advanceTokenSpan(_text, _at, tokPtr, tokLen);
+  if (tokLen == 1) {
+    const unsigned d = static_cast<unsigned>(static_cast<unsigned char>(tokPtr[0])) - '0';
+    if (d <= 9u) return static_cast<long long>(d);
+  } else if (tokLen > 1) {
+    const bool neg = (tokPtr[0] == '-');
+    size_t i = neg ? 1u : 0u;
+    const size_t digits = tokLen - i;
+    if (digits > 0u && digits <= 18u) {
+      uint64_t acc = 0;
+      bool ok = true;
+      for (; i < tokLen; ++i) {
+        const unsigned d = static_cast<unsigned>(static_cast<unsigned char>(tokPtr[i])) - '0';
+        if (d > 9u) {
+          ok = false;
+          break;
+        }
+        acc = acc * 10ULL + static_cast<uint64_t>(d);
+      }
+      if (ok) {
+        return neg ? -static_cast<long long>(acc) : static_cast<long long>(acc);
+      }
+    }
+  }
+  std::string value(tokPtr, tokLen);
   char* end = nullptr;
   const long long parsed = std::strtoll(value.c_str(), &end, 10);
   if (value.empty() || end == nullptr || *end != '\0') fail("token '" + value + "' is not an integer");
@@ -424,17 +482,23 @@ size_t ValueTextReader::count() {
 }
 
 double ValueTextReader::real() {
-  const std::string value = token();
   if (failed()) return 0.0;
-  if (value.size() != 16) {
-    fail("token '" + value + "' is not a 64-bit pattern");
+  if (_at >= _text.size()) {
+    fail("ends early at byte " + std::to_string(_at));
+    return 0.0;
+  }
+  const char* tokPtr = nullptr;
+  size_t tokLen = 0;
+  advanceTokenSpan(_text, _at, tokPtr, tokLen);
+  if (tokLen != 16) {
+    fail("token '" + std::string(tokPtr, tokLen) + "' is not a 64-bit pattern");
     return 0.0;
   }
   uint64_t bits = 0;
-  for (char c : value) {
-    const int digit = hexDigit(c);
+  for (size_t i = 0; i < 16; ++i) {
+    const int digit = static_cast<int>(kHexDecodeLut[static_cast<unsigned char>(tokPtr[i])]);
     if (digit < 0) {
-      fail("token '" + value + "' is not hexadecimal");
+      fail("token '" + std::string(tokPtr, tokLen) + "' is not hexadecimal");
       return 0.0;
     }
     bits = (bits << 4) | static_cast<uint64_t>(digit);
@@ -445,21 +509,31 @@ double ValueTextReader::real() {
 }
 
 std::string ValueTextReader::text() {
-  const std::string value = token();
   if (failed()) return {};
-  if (value.empty() || value[0] != 's' || (value.size() - 1) % 2 != 0) {
-    fail("token '" + value + "' is not an encoded string");
+  if (_at >= _text.size()) {
+    fail("ends early at byte " + std::to_string(_at));
     return {};
   }
-  std::string result;
-  for (size_t i = 1; i < value.size(); i += 2) {
-    const int high = hexDigit(value[i]);
-    const int low = hexDigit(value[i + 1]);
-    if (high < 0 || low < 0) {
-      fail("token '" + value + "' is not an encoded string");
+  const char* tokPtr = nullptr;
+  size_t tokLen = 0;
+  advanceTokenSpan(_text, _at, tokPtr, tokLen);
+  if (tokLen == 0 || tokPtr[0] != 's' || ((tokLen - 1u) & 1u) != 0u) {
+    fail("token '" + std::string(tokPtr, tokLen) + "' is not an encoded string");
+    return {};
+  }
+  const size_t outLen = (tokLen - 1u) >> 1u;
+  std::string result(outLen, '\0');
+  if (outLen == 0) return result;
+  char* dst = &result[0];
+  const char* src = tokPtr + 1;
+  for (size_t i = 0; i < outLen; ++i) {
+    const int high = static_cast<int>(kHexDecodeLut[static_cast<unsigned char>(src[i << 1])]);
+    const int low = static_cast<int>(kHexDecodeLut[static_cast<unsigned char>(src[(i << 1) | 1u])]);
+    if ((high | low) < 0) {
+      fail("token '" + std::string(tokPtr, tokLen) + "' is not an encoded string");
       return {};
     }
-    result += static_cast<char>((high << 4) | low);
+    dst[i] = static_cast<char>((high << 4) | low);
   }
   return result;
 }
