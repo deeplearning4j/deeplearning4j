@@ -981,7 +981,12 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       }
     }
   }
-  const kernelspec::DeviceProfile device = kernelspec::restrictDeviceProfile(deviceContext.profile());
+  const kernelspec::DeviceProfile& baseProfile = deviceContext.profile();
+  kernelspec::DeviceProfile restrictedProfile;
+  const kernelspec::DeviceProfile& device =
+      kernelspec::deviceProfileOverrideActive()
+          ? (restrictedProfile = kernelspec::restrictDeviceProfile(baseProfile))
+          : baseProfile;
   const kernelspec::SlotDescriptor described = kernelspec::describeEager(device, call);
 
   try {

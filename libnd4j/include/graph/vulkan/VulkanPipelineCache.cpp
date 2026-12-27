@@ -129,7 +129,9 @@ bool vulkanArtifactInterfaceMatches(const std::vector<uint32_t>& words,
 // carries what it removes. With no override it is exactly what it always was.
 std::string pipelineCacheKey(const std::string& mlirModuleStr,
                              uint32_t pushConstantBytes) {
-  const std::string removed = kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan);
+  const std::string removed = kernelspec::deviceProfileOverrideActive()
+                                  ? kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan)
+                                  : std::string();
   sd::ContentDigest digest;
   if (!removed.empty()) {
     digest.update("override=", 9);
@@ -180,9 +182,20 @@ void trackEvictedRemove(const VulkanPipelineCache* cache, const std::string& key
 }
 
 struct SourceKeyMemoEntry {
+  std::shared_ptr<const std::string> source;
+  uint32_t pushConstantBytes = 0;
   std::string cacheKey;
   bool physicalInterface = false;
 };
+
+uint64_t hashSourceKeyMemo(const std::string& source, uint32_t pushConstantBytes) {
+  uint64_t h = static_cast<uint64_t>(std::hash<std::string>{}(source));
+  h ^= static_cast<uint64_t>(pushConstantBytes) * 0x9e3779b97f4a7c15ULL;
+  h ^= (h >> 30);
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= (h >> 27);
+  return h;
+}
 
 #if defined(__ANDROID__)
 constexpr size_t kMaxSourceKeyMemoEntries = 512u;
@@ -192,7 +205,7 @@ constexpr size_t kMaxSourceKeyMemoEntries = 4096u;
 
 struct SourceKeyMemoBucket {
   std::string overrideKey;
-  std::unordered_map<std::string, SourceKeyMemoEntry> entries;
+  std::unordered_map<uint64_t, SourceKeyMemoEntry> entries;
 };
 
 struct SourceKeyMemoRegistry {
@@ -211,14 +224,15 @@ struct TlsSourceKeyMemo {
   const VulkanPipelineCache* cache = nullptr;
   uint64_t epoch = 0;
   std::string overrideKey;
-  std::unordered_map<std::string, SourceKeyMemoEntry> entries;
+  std::unordered_map<uint64_t, SourceKeyMemoEntry> entries;
 };
 
 thread_local TlsSourceKeyMemo tlsSourceKeyMemo;
 
 bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
-                         const std::string& source,
-                         std::string& outKey, bool& outPhysical) {
+                         const std::string& source, uint32_t pushConstantBytes,
+                         uint64_t& outHash, std::string& outKey, bool& outPhysical) {
+  outHash = hashSourceKeyMemo(source, pushConstantBytes);
   const uint64_t epoch = gSourceKeyMemoEpoch.load(std::memory_order_acquire);
   if (tlsSourceKeyMemo.cache != cache || tlsSourceKeyMemo.epoch != epoch ||
       tlsSourceKeyMemo.overrideKey != overrideKey) {
@@ -227,8 +241,10 @@ bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& ov
     tlsSourceKeyMemo.epoch = epoch;
     tlsSourceKeyMemo.overrideKey = overrideKey;
   } else {
-    auto tlsIt = tlsSourceKeyMemo.entries.find(source);
-    if (tlsIt != tlsSourceKeyMemo.entries.end()) {
+    auto tlsIt = tlsSourceKeyMemo.entries.find(outHash);
+    if (tlsIt != tlsSourceKeyMemo.entries.end() &&
+        tlsIt->second.pushConstantBytes == pushConstantBytes &&
+        tlsIt->second.source != nullptr && *tlsIt->second.source == source) {
       outKey = tlsIt->second.cacheKey;
       outPhysical = tlsIt->second.physicalInterface;
       return true;
@@ -238,19 +254,25 @@ bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& ov
   std::lock_guard<std::mutex> lock(reg.mutex);
   auto cit = reg.byCache.find(cache);
   if (cit == reg.byCache.end() || cit->second.overrideKey != overrideKey) return false;
-  auto it = cit->second.entries.find(source);
-  if (it == cit->second.entries.end()) return false;
+  auto it = cit->second.entries.find(outHash);
+  if (it == cit->second.entries.end() ||
+      it->second.pushConstantBytes != pushConstantBytes ||
+      it->second.source == nullptr || *it->second.source != source) {
+    return false;
+  }
   outKey = it->second.cacheKey;
   outPhysical = it->second.physicalInterface;
   if (tlsSourceKeyMemo.entries.size() >= kMaxSourceKeyMemoEntries) tlsSourceKeyMemo.entries.clear();
-  tlsSourceKeyMemo.entries.emplace(source, it->second);
+  tlsSourceKeyMemo.entries[outHash] = it->second;
   return true;
 }
 
 void storeSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
-                        const std::string& source,
+                        const std::string& source, uint32_t pushConstantBytes, uint64_t sourceHash,
                         const std::string& cacheKey, bool physicalInterface) {
   const uint64_t epoch = gSourceKeyMemoEpoch.load(std::memory_order_acquire);
+  SourceKeyMemoEntry entry{std::make_shared<const std::string>(source), pushConstantBytes, cacheKey,
+                           physicalInterface};
   {
     auto& reg = sourceKeyMemos();
     std::lock_guard<std::mutex> lock(reg.mutex);
@@ -260,12 +282,12 @@ void storeSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& ove
       bucket.overrideKey = overrideKey;
     }
     if (bucket.entries.size() >= kMaxSourceKeyMemoEntries) bucket.entries.clear();
-    bucket.entries.emplace(source, SourceKeyMemoEntry{cacheKey, physicalInterface});
+    bucket.entries[sourceHash] = entry;
   }
   if (tlsSourceKeyMemo.cache == cache && tlsSourceKeyMemo.epoch == epoch &&
       tlsSourceKeyMemo.overrideKey == overrideKey) {
     if (tlsSourceKeyMemo.entries.size() >= kMaxSourceKeyMemoEntries) tlsSourceKeyMemo.entries.clear();
-    tlsSourceKeyMemo.entries.emplace(source, SourceKeyMemoEntry{cacheKey, physicalInterface});
+    tlsSourceKeyMemo.entries[sourceHash] = std::move(entry);
   }
 }
 
@@ -952,15 +974,15 @@ bool VulkanPipelineCache::acquire(
     return mlirModuleStrStorage;
   };
 
-  const bool memoEligible = (pushConstantBytes == 0);
   const std::string overrideKey =
-      memoEligible && kernelspec::deviceProfileOverrideActive()
+      kernelspec::deviceProfileOverrideActive()
           ? kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan)
           : std::string();
   std::string cacheKey;
   bool physicalInterface = false;
-  const bool memoHit = memoEligible &&
-      lookupSourceKeyMemo(this, overrideKey, source, cacheKey, physicalInterface);
+  uint64_t sourceHash = 0;
+  const bool memoHit =
+      lookupSourceKeyMemo(this, overrideKey, source, pushConstantBytes, sourceHash, cacheKey, physicalInterface);
   if (!memoHit) {
     const std::string& full = ensureMlirModuleStr();
     physicalInterface = full.find("nd4j.buffer_device_address") != std::string::npos;
@@ -969,9 +991,7 @@ bool VulkanPipelineCache::acquire(
     // (pipelineCacheKey no longer folds opName into the identity -- see its own
     // comment).
     cacheKey = pipelineCacheKey(full, pushConstantBytes);
-    if (memoEligible) {
-      storeSourceKeyMemo(this, overrideKey, source, cacheKey, physicalInterface);
-    }
+    storeSourceKeyMemo(this, overrideKey, source, pushConstantBytes, sourceHash, cacheKey, physicalInterface);
   }
   if (physicalInterface && !bufferDeviceAddress_) {
     vulkanRecordCompileFailure("buffer-address kernel requested on a logical device without enabled bufferDeviceAddress");
