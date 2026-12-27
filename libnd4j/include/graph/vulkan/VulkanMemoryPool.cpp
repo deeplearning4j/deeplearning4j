@@ -3717,8 +3717,25 @@ bool VulkanMemoryPool::copyHostToDevice(void* dstDevice, const void* srcHost,
 bool VulkanMemoryPool::copyDeviceToHost(void* dstHost, void* srcDevice,
                                         VkDeviceSize bytes) {
   if (bytes == 0) return true;
+  if (dstHost == nullptr || srcDevice == nullptr) return false;
   VulkanAllocRecord record;
-  if (!queryRecord(srcDevice, record)) return false;
+  VkDeviceSize srcInterior = 0;
+  if (!resolveRecord(srcDevice, record, srcInterior)) return false;
+  if (srcInterior > record.logicalSize || bytes > record.logicalSize - srcInterior) return false;
+  // UMA direct-read fast path: on unified-memory GPUs (Android Mali/Adreno) whose
+  // DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT allocation is persistently mapped, flushing
+  // pending device work and waiting for queue completion guarantees host visibility
+  // (Vulkan §7.1/§7.4) so we read directly without allocating a staging VkBuffer,
+  // recording a vkCmdCopyBuffer command buffer, or issuing an extra transfer barrier.
+  auto* ctx = VulkanDeviceContext::existingContext(record.deviceId);
+  if (ctx != nullptr && ctx->caps().uma && record.hostVisible && record.mappedPtr != nullptr &&
+      (record.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
+      isHostAddressable(dstHost)) {
+    if (ctx->waitComputeIdle() != VK_SUCCESS) return false;
+    std::memcpy(dstHost, static_cast<const uint8_t*>(record.mappedPtr) + srcInterior,
+                static_cast<size_t>(bytes));
+    return true;
+  }
   auto* stream = VulkanExecutionStream::defaultCopy(record.deviceId);
   constexpr VkDeviceSize kMaxSyncChunkBytes = 16ull << 20;
   if (bytes <= kMaxSyncChunkBytes) {

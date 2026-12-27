@@ -1061,6 +1061,14 @@ uint64_t VulkanExecutionStream::lastSequence() const {
   return nextSequence_ - 1;
 }
 
+bool VulkanExecutionStream::latestSequenceCoversQueueOrder(uint64_t queueOrder, uint64_t& outSequence) const {
+  if (queueOrder == 0) return false;
+  std::lock_guard<std::mutex> guard(mutex_);
+  if (nextSequence_ <= 1 || lastQueueOrder_ < queueOrder) return false;
+  outSequence = nextSequence_ - 1;
+  return true;
+}
+
 bool VulkanExecutionStream::acquireStagingFromPool(VkDeviceSize bytes, StagingAllocation& staging) {
   if (bytes == 0 || bytes > kMaxPoolableStagingBytes) return false;
   // Smallest pooled buffer that already covers the request wins; a request
@@ -1347,6 +1355,7 @@ uint64_t VulkanExecutionStream::submit(
     pending.sequence = nextSequence_++;
     pending.timelineValue = deferredValue;
     pending.queueOrder = queueOrder;
+    lastQueueOrder_ = queueOrder;
     pending.commandBuffer = commandBuffer;
     pending.ownsCommandBuffer = ownsCommandBuffer;
     pending.staging = std::move(staging);
@@ -1394,6 +1403,7 @@ uint64_t VulkanExecutionStream::submit(
   pending.sequence = nextSequence_++;
   pending.fence = fence;
   pending.queueOrder = queueOrder;
+  lastQueueOrder_ = queueOrder;
   pending.commandBuffer = commandBuffer;
   pending.ownsCommandBuffer = ownsCommandBuffer;
   pending.staging = std::move(staging);

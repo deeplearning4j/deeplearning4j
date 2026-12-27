@@ -3259,11 +3259,10 @@ RowDispatch stagedRowCallPart(const SlotDescriptor& parent, const RowGraphNode& 
   outputs.insert(outputs.end(), moreOutputs.begin(), moreOutputs.end());
   // Nested parts inside a ROW_GRAPH share the composite kernel's operands and
   // never carry their own SHAPE_TABLE extent records (rowCallPartStateRejection).
-  DeviceProfile partDevice = parent.device;
-  partDevice.mapExtentsFromShapeTable = false;
   SlotDescriptor slot;
-  if (!rowCallDescriptor(partDevice, node, iArgs, tArgs, bArgs, operands, outputs, slot, reason))
+  if (!rowCallDescriptor(parent.device, node, iArgs, tArgs, bArgs, operands, outputs, slot, reason))
     return RowDispatch{};
+  slot.device.mapExtentsFromShapeTable = false;
   // The part's slot is the called row's own call: an operand holds the quantized storage THAT row declares
   // (MatmulArgSpec::packedWeightFormatIArg, input 1, from the node's own iArgs -- RowDispatchDescribe.cpp's
   // applyDeclaredQuantFormats rule), never the parent's tag. The parent tags its packed operand with the format a
@@ -16450,7 +16449,8 @@ std::string programIdentityName(const KernelSpec* program) {
 // The graph rowGraphForCall returns is a local the walk only reads during this
 // call (describeRowGraphNodes keeps no pointer to it).
 void describeRowGraph(RowDispatch& d, const KernelSpec* row, const RowGraph& graph) {
-  describeRowGraphNodes(d, row, rowGraphForCall(graph, d.slot, inputTypesOf(d.slot), outputTypeOf(d.slot)));
+  RowGraph owned;
+  describeRowGraphNodes(d, row, rowGraphForCallRef(graph, d.slot, inputTypesOf(d.slot), outputTypeOf(d.slot), owned));
 }
 
 // dispatchSlot/dispatchRowGraph's shared tail, once `d.kind`/`d.nativeReason`

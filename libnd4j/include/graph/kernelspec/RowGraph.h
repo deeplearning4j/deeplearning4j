@@ -1099,6 +1099,11 @@ std::string rowGraphOperandRejection(const RowGraph& graph, const SlotDescriptor
 
 RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, const std::vector<DataType>& inputTypes,
                          DataType outputType);
+// Zero-copy variant: returns `graph` directly when no DTYPE binding or type cast rewrites it,
+// otherwise populates `ownedStorage` and returns a reference to it.
+const RowGraph& rowGraphForCallRef(const RowGraph& graph, const SlotDescriptor& call,
+                                   const std::vector<DataType>& inputTypes, DataType outputType,
+                                   RowGraph& ownedStorage);
 
 // The ONE generic materializer: lowers any RowGraph onto RowDispatch::
 // matmulParts (a GEMM node, a REDUCE-identical node, or any other

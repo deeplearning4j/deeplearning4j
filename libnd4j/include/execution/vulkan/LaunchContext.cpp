@@ -10,11 +10,13 @@
 #include <execution/LaunchContext.h>
 #include <execution/vulkan/VulkanExecutionStream.h>
 #include <execution/vulkan/VulkanLaunchContext.h>
+#include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
 #include <graph/vulkan/VulkanMemoryPool.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -253,10 +255,12 @@ void* LaunchContext::engine() { return _engine; }
 class KernelStatusRecord {
  public:
   void* words = nullptr;                          // pool token; null before the first bind and after a suspend
+  const int32_t* directMappedWords = nullptr;     // UMA HOST_COHERENT mapped view of `words`, or null
   int32_t mirror[KERNEL_STATUS_WORDS] = {};       // the last publication's destination
   graph::VulkanExecutionStream* owner = nullptr;  // the stream the outstanding publication was queued on
   uint64_t ownerId = 0;
   uint64_t published = 0;                         // that publication's sequence; 0 when none is outstanding
+  bool directRead = false;                        // true when publication observes `directMappedWords` directly
   std::mutex mutex;
 };
 
@@ -309,6 +313,7 @@ void forgetPublication(KernelStatusRecord& record) {
   record.owner = nullptr;
   record.ownerId = 0;
   record.published = 0;
+  record.directRead = false;
   std::fill(std::begin(record.mirror), std::end(record.mirror), KERNEL_STATUS_OK);
 }
 
@@ -329,6 +334,17 @@ void* vulkanKernelStatusWords(int deviceId) {
     THROW_EXCEPTION("Vulkan kernel status record: allocating or clearing the device words failed");
   }
   record->words = words;
+  record->directMappedWords = nullptr;
+  VulkanAllocRecord allocRec;
+  VkDeviceSize interior = 0;
+  auto* ctx = VulkanDeviceContext::existingContext(deviceId);
+  if (ctx != nullptr && ctx->caps().uma && pool.resolveRecord(words, allocRec, interior) &&
+      allocRec.hostVisible && allocRec.mappedPtr != nullptr &&
+      (allocRec.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0 &&
+      interior <= allocRec.logicalSize && kKernelStatusBytes <= allocRec.logicalSize - interior) {
+    record->directMappedWords = reinterpret_cast<const int32_t*>(
+        static_cast<const uint8_t*>(allocRec.mappedPtr) + interior);
+  }
   forgetPublication(*record);
   return words;
 }
@@ -340,7 +356,12 @@ bool consumeVulkanKernelStatus(int deviceId, void* stream, KernelStatusReport& r
   if (record->words == nullptr || record->published == 0) return false;
   auto* owner = liveOwner(*record);
   if (owner != nullptr && !owner->isComplete(record->published)) return false;
+  const bool directRead = record->directRead && record->directMappedWords != nullptr;
   record->published = 0;
+  record->directRead = false;
+  if (directRead) {
+    std::memcpy(record->mirror, record->directMappedWords, kKernelStatusBytes);
+  }
   if (record->mirror[0] == KERNEL_STATUS_OK) return false;
   const KernelStatusReport landed = decodeKernelStatus(record->mirror);
   auto* clearing = kernelStatusStream(stream, deviceId);
@@ -363,11 +384,29 @@ void publishVulkanKernelStatus(int deviceId, void* stream) {
     if (owner != nullptr && !owner->isComplete(record->published)) return;
   }
   auto* publishing = kernelStatusStream(stream, deviceId);
-  if (publishing == nullptr || !publishing->enqueueCopy(record->mirror, record->words, kKernelStatusBytes, 2))
+  if (publishing == nullptr)
+    THROW_EXCEPTION("Vulkan kernel status record: queueing its publication failed");
+  // UMA HOST_COHERENT fast path: when `publishing` already covers the device's latest queue order,
+  // its fence/timeline completion guarantees host visibility of `directMappedWords` (Vulkan 1.2 §7.4),
+  // eliminating a per-step vkCmdCopyBuffer + staging allocation + GPU transfer barrier.
+  if (record->directMappedWords != nullptr) {
+    auto* ctx = VulkanDeviceContext::existingContext(deviceId);
+    uint64_t coveredSeq = 0;
+    if (ctx != nullptr && !ctx->isLost() &&
+        publishing->latestSequenceCoversQueueOrder(ctx->latestQueueOrder(), coveredSeq)) {
+      record->owner = publishing;
+      record->ownerId = publishing->uniqueId();
+      record->published = coveredSeq;
+      record->directRead = true;
+      return;
+    }
+  }
+  if (!publishing->enqueueCopy(record->mirror, record->words, kKernelStatusBytes, 2))
     THROW_EXCEPTION("Vulkan kernel status record: queueing its publication failed");
   record->owner = publishing;
   record->ownerId = publishing->uniqueId();
   record->published = publishing->lastSequence();
+  record->directRead = false;
 }
 
 void resetAllVulkanKernelStatusRecords() {
@@ -376,6 +415,7 @@ void resetAllVulkanKernelStatusRecords() {
     if (record == nullptr) continue;
     std::lock_guard<std::mutex> recordLock(record->mutex);
     record->words = nullptr;
+    record->directMappedWords = nullptr;
     forgetPublication(*record);
   }
 }

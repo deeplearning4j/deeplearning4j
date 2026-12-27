@@ -25948,10 +25948,24 @@ bool bindDtypeBindings(std::vector<ArgBinding>& bindings, const std::vector<Data
   }
   return held;
 }
+bool graphHasDtypeBindings(const RowGraph& body) {
+  auto hasDtype = [](const std::vector<ArgBinding>& bindings) {
+    for (const ArgBinding& b : bindings)
+      if (b.kind == ArgBinding::Kind::DTYPE) return true;
+    return false;
+  };
+  for (const RowGraphNode& node : body.nodes) {
+    if (hasDtype(node.iArgs) || hasDtype(node.tArgs) || hasDtype(node.bArgs)) return true;
+    for (const RowGraph& nested : node.loopBodies)
+      if (graphHasDtypeBindings(nested)) return true;
+  }
+  return false;
+}
 }  // namespace
 
 bool rowGraphBindOperandTypes(const RowGraph& graph, const std::vector<DataType>& inputTypes,
                               const std::vector<DataType>& outputTypes, RowGraph& bound) {
+  if (!graphHasDtypeBindings(graph)) return false;
   RowGraph result = graph;
   bool held = false;
   // LOOP bodies are OWNED by their node (RowGraph.h) and their bindings are
@@ -25973,8 +25987,9 @@ bool rowGraphBindOperandTypes(const RowGraph& graph, const std::vector<DataType>
   return true;
 }
 
-RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, const std::vector<DataType>& inputTypes,
-                         DataType outputType) {
+const RowGraph& rowGraphForCallRef(const RowGraph& graph, const SlotDescriptor& call,
+                                   const std::vector<DataType>& inputTypes, DataType outputType,
+                                   RowGraph& ownedStorage) {
   // The DTYPE bindings first, so the cast nodes below are inserted into the graph the call actually runs. Every output's
   // type binds: the call carries each one (fused_norm_quantize casts its scale to typeOfOutput(1)), and output 0 is the
   // type the caller resolved. An output the call leaves UNKNOWN keeps its bindings DTYPE and the walk declines on them.
@@ -26018,7 +26033,8 @@ RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, cons
           RowGraph bound;
           const RowGraph& typed =
               rowGraphBindOperandTypes(graph, carriedInputs, carriedOutputs, bound) ? bound : graph;
-          return rowGraphWithTypeCasts(typed, call, inputCastTargets, outputCastTargets);
+          ownedStorage = rowGraphWithTypeCasts(typed, call, inputCastTargets, outputCastTargets);
+          return ownedStorage;
         }
       }
     }
@@ -26058,7 +26074,8 @@ RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, cons
       RowGraph stagedBound;
       const RowGraph& stagedTyped =
           rowGraphBindOperandTypes(graph, carriedInputs, carriedOutputs, stagedBound) ? stagedBound : graph;
-      return rowGraphWithTypeCasts(stagedTyped, call, inputCastTargets, outputCastTargets);
+      ownedStorage = rowGraphWithTypeCasts(stagedTyped, call, inputCastTargets, outputCastTargets);
+      return ownedStorage;
     }
   }
   bool anyConverted = false;
@@ -26071,10 +26088,22 @@ RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, cons
     }
   }
   if (!anyConverted) {
-    if (isBound) return bound;
+    if (isBound) {
+      ownedStorage = std::move(bound);
+      return ownedStorage;
+    }
     return graph;
   }
-  return rowGraphWithInputCasts(typed, call, conversion.converted, conversion.type);
+  ownedStorage = rowGraphWithInputCasts(typed, call, conversion.converted, conversion.type);
+  return ownedStorage;
+}
+
+RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, const std::vector<DataType>& inputTypes,
+                         DataType outputType) {
+  RowGraph owned;
+  const RowGraph& ref = rowGraphForCallRef(graph, call, inputTypes, outputType, owned);
+  if (&ref == &owned) return owned;
+  return ref;
 }
 
 namespace {

@@ -115,6 +115,8 @@ class SD_LIB_EXPORT VulkanExecutionStream {
   int deviceId() const { return deviceId_; }
   bool isActive() const;
   uint64_t lastSequence() const;
+  /** True when this stream holds a submission at or after `queueOrder`; writes its sequence. */
+  bool latestSequenceCoversQueueOrder(uint64_t queueOrder, uint64_t& outSequence) const;
 
   /** NativeOps copy flags: 0 H2H, 1 H2D, 2 D2H, 3 D2D. */
   bool enqueueCopy(void* dst, const void* src, VkDeviceSize bytes, int direction,
@@ -316,6 +318,7 @@ class SD_LIB_EXPORT VulkanExecutionStream {
   mutable std::mutex mutex_;
   uint64_t nextSequence_ = 1;
   uint64_t completedSequence_ = 0;
+  uint64_t lastQueueOrder_ = 0;
   // Highest sequence a synchronize()/waitThrough() request has asked for.
   // completedSequence_ also advances through non-blocking polls, so it cannot
   // tell whether the host synchronized with an entry. Guarded by mutex_.
