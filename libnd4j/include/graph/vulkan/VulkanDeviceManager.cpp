@@ -44,6 +44,7 @@
 // Thread-local current device  (matches cudaSetDevice / AffinityManager)
 // ---------------------------------------------------------------------------
 namespace {
+std::atomic<bool> g_anyNonZeroVulkanDeviceSet{false};
 thread_local int tl_currentVulkanDevice = 0;
 }
 
@@ -550,6 +551,9 @@ bool VulkanDeviceManager::isUnifiedMemoryDevice(int deviceId) const {
 // ── Thread-local current device ───────────────────────────────────────────
 
 int VulkanDeviceManager::currentDeviceId() {
+  if (!g_anyNonZeroVulkanDeviceSet.load(std::memory_order_relaxed)) {
+    return 0;
+  }
   return tl_currentVulkanDevice;
 }
 
@@ -562,7 +566,12 @@ bool VulkanDeviceManager::setCurrentDevice(int deviceId) {
         return false;
     }
   }
-  tl_currentVulkanDevice = deviceId;
+  if (deviceId != 0) {
+    g_anyNonZeroVulkanDeviceSet.store(true, std::memory_order_relaxed);
+    tl_currentVulkanDevice = deviceId;
+  } else if (g_anyNonZeroVulkanDeviceSet.load(std::memory_order_relaxed)) {
+    tl_currentVulkanDevice = 0;
+  }
   return true;
 }
 

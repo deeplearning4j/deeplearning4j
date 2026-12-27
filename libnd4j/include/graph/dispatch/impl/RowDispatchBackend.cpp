@@ -20,6 +20,7 @@
 #include <array/ArrayByteOverlap.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -263,8 +264,16 @@ struct BuildSegmentsAdmissionMemo {
   bool fastRuntimeCompileAllowed = false;
   std::string fastRuntimeArtifactDir;
   std::vector<int8_t> fastSlotAdmitted;
+  // Reusable scratch buffers + RowDispatch owned by the memo so hot
+  // kernelLaneSlotRejection() avoids separate emutls lookups and per-slot
+  // RowDispatch construction/destruction on Android API-28.
+  std::string scratchDescKeyBuf;
+  std::string scratchPDescKeyBuf;
+  std::string scratchProbeKeyBuf;
+  kernelspec::RowDispatch scratchDispatch;
 };
 
+std::atomic<int> g_activeBuildSegmentsMemoDepth{0};
 thread_local BuildSegmentsAdmissionMemo gBuildSegmentsMemo;
 
 inline uint64_t packBuildSegmentsIntKey(uint32_t prefixId, int slotIndex) {
@@ -273,7 +282,11 @@ inline uint64_t packBuildSegmentsIntKey(uint32_t prefixId, int slotIndex) {
 
 const BuildSegmentsDeviceProfileEntry* resolveBuildSegmentsDeviceProfileEntry_(const NativeSlot* slots,
                                                                                const char* engine, int slotDeviceId) {
-  if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots || engine == nullptr || *engine == '\0') {
+  if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) == 0 ||
+      engine == nullptr || *engine == '\0') {
+    return nullptr;
+  }
+  if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots) {
     return nullptr;
   }
   for (const auto& entry : gBuildSegmentsMemo.deviceProfiles) {
@@ -295,7 +308,8 @@ const BuildSegmentsDeviceProfileEntry* resolveBuildSegmentsDeviceProfileEntry_(c
 
 void recordLaneBackendNameOnceInBuildSegments_(const GraphBackend* backend, const char* engine) {
   if (backend == nullptr || engine == nullptr || *engine == '\0') return;
-  if (gBuildSegmentsMemo.depth > 0) {
+  if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0 &&
+      gBuildSegmentsMemo.depth > 0) {
     for (const GraphBackend* seen : gBuildSegmentsMemo.recordedBackendNames) {
       if (seen == backend) return;
     }
@@ -2712,142 +2726,145 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
   if (!why.empty()) return why;
   try {
     const int total = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
-    BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
-    if (memo.depth > 0 && memo.slots == slots &&
+    if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0 &&
         request.artifactOutputDirectory.empty()) {
-      if (!request.explicitSegmentOverride && !kernelspec::kernelSpecCensusAbsorbsDefect()) {
-        const BuildSegmentsInputShapeReachability* reach =
-            ensureBuildSegmentsInputShapeReachability_(slots, total, request);
-        if (reach != nullptr && static_cast<size_t>(slotIndex) < reach->slotInputsShaped.size() &&
-            !reach->slotInputsShaped[static_cast<size_t>(slotIndex)]) {
-          const auto bad = reach->slotFirstUnshapedInput[static_cast<size_t>(slotIndex)];
-          return "input " + std::to_string(bad.first) + " (source " + std::to_string(bad.second) +
-                 ") has no recorded shape";
-        }
-      }
-      const bool slotHasLive = slotHasAnyLiveOutputSlot_(
-          slots, slotIndex, total, request.liveOutputSlots, request.numLiveOutputSlots);
-      const bool forceNoLive = !slotHasLive && request.liveOutputSlots != nullptr;
-      BuildSegmentsMissingShapeKey shapeMissKey;
-      shapeMissKey.slotIndex = slotIndex;
-      shapeMissKey.totalSlots = total;
-      shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
-      shapeMissKey.liveOutputSlots = forceNoLive ? nullptr : request.liveOutputSlots;
-      shapeMissKey.numLiveOutputSlots = forceNoLive ? 0 : request.numLiveOutputSlots;
-      shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
-      shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
-      {
-        auto msIt = memo.missingShapeRejections.find(shapeMissKey);
-        if (msIt != memo.missingShapeRejections.end()) return msIt->second;
-      }
-      const std::string* compactPrefix = nullptr;
-      const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, total, &compactPrefix, forceNoLive);
-      const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
-      if (auto rIt = memo.slotRejectionEntries.find(slotKey);
-          rIt != memo.slotRejectionEntries.end()) {
-        return rIt->second.rejection;
-      }
-      auto it = memo.slotEntries.find(slotKey);
-      if (it != memo.slotEntries.end()) {
-        return it->second.rejection;
-      }
-      // Same contract as admitLaneRange: guard caller error context only when actually
-      // running description/dispatch/admission (skipped on O(1) memo hits above).
-      const ErrorContextProbeGuard callerError;
-      kernelspec::SlotDescriptor describedOwned;
-      const kernelspec::SlotDescriptor& described =
-          *describeLaneSlotConstPtr_(device, request, slots, slotIndex, total, describedOwned);
-      if (!described.rejection.empty() &&
-          described.rejection.find("has no recorded shape") != std::string::npos) {
-        memo.missingShapeRejections.emplace(shapeMissKey, described.rejection);
-        memo.slotRejectionEntries.emplace(
-            slotKey, SlotDescAdmitValue{described.rejection, false, false});
-        return described.rejection;
-      }
-      thread_local std::string descKeyBuf;
-      const bool descEligible = buildLaneSlotDescKey(described, descKeyBuf);
-      kernelspec::RegisteredLaneTables slotTables;
-      const bool hasTables =
-          !kernelspec::kernelSpecCensusAbsorbsDefect() && kernelspec::findLaneTables(engine, slotTables);
-      const bool usePersistentDesc = descEligible && hasTables && kernelspec::probeDepth() == 0 &&
-                                     kernelspec::boundEmissionOracleTape() == nullptr &&
-                                     described.compilation.artifactOutputDirectory.empty();
-      thread_local std::string pDescKeyBuf;
-      uint64_t descStamp = 0;
-      if (usePersistentDesc) {
-        const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
-        const std::string devKey = (active != nullptr ? *active : described.device).profileKey();
-        buildPersistentKeyInto(reinterpret_cast<const void*>(slotTables.accessor), devKey,
-                               descKeyBuf.data(), descKeyBuf.size(), pDescKeyBuf);
-        descStamp = kernelspec::emissionOracleStamp();
-        auto& dcache = persistentSlotDescAdmitCache();
-        std::lock_guard<std::mutex> lock(dcache.mutex);
-        if (dcache.oracleStamp != descStamp) {
-          dcache.entries.clear();
-          dcache.totalKeyBytes = 0;
-          dcache.oracleStamp = descStamp;
-        } else {
-          auto dit = dcache.entries.find(pDescKeyBuf);
-          if (dit != dcache.entries.end()) {
-            std::string finalWhy = dit->second.rejection;
-            bool finalRegion = dit->second.nativeRegion;
-            const bool isRaw = dit->second.isRawBufferCopy;
-            if (finalWhy.empty() && finalRegion) {
-              const std::string unbuildable = nativeSlotRegionRejection(
-                  slots[slotIndex], slotTables.traits(slotTables.accessor).bindsNativeRegionRandomGenerator);
-              if (!unbuildable.empty()) {
-                finalWhy = unbuildable;
-                finalRegion = false;
-              }
-            }
-            memo.slotRejectionEntries.emplace(
-                slotKey, SlotDescAdmitValue{finalWhy, finalRegion, isRaw});
-            return finalWhy;
+      BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
+      if (memo.depth > 0 && memo.slots == slots) {
+        if (!request.explicitSegmentOverride && !kernelspec::kernelSpecCensusAbsorbsDefect()) {
+          const BuildSegmentsInputShapeReachability* reach =
+              ensureBuildSegmentsInputShapeReachability_(slots, total, request);
+          if (reach != nullptr && static_cast<size_t>(slotIndex) < reach->slotInputsShaped.size() &&
+              !reach->slotInputsShaped[static_cast<size_t>(slotIndex)]) {
+            const auto bad = reach->slotFirstUnshapedInput[static_cast<size_t>(slotIndex)];
+            return "input " + std::to_string(bad.first) + " (source " + std::to_string(bad.second) +
+                   ") has no recorded shape";
           }
         }
-      }
-      kernelspec::RowDispatch dispatched = dispatchDescribedSlotMemoized(
-          described, memo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix);
-      const bool isRaw = dispatched.hasProgram() && dispatched.kind == kernelspec::RowProgramKind::LAYOUT &&
-                         dispatched.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
-      bool nativeRegion = false;
-      bool slotSpecificRejection = false;
-      std::string rejection;
-      if (hasTables) {
-        thread_local std::string keyBuf;
-        rejection = admitSlotMemberOnLaneMemoized(
-            slotTables, dispatched, slots[slotIndex], &nativeRegion,
-            memo.probeStructuralEntries, keyBuf, compactPrefix, &slotSpecificRejection);
-      } else {
-        rejection =
-            admitSlotMemberOnRegisteredLane(engine, dispatched, slots[slotIndex], &nativeRegion).text();
-      }
-      if (!dispatched.slot.rejection.empty() &&
-          dispatched.slot.rejection.find("has no recorded shape") != std::string::npos) {
-        memo.missingShapeRejections.emplace(shapeMissKey, rejection);
-      }
-      if (usePersistentDesc && !pDescKeyBuf.empty()) {
-        const SlotDescAdmitValue cachedVal =
-            slotSpecificRejection ? SlotDescAdmitValue{"", true, isRaw}
-                                  : SlotDescAdmitValue{rejection, nativeRegion, isRaw};
-        auto& dcache = persistentSlotDescAdmitCache();
-        std::lock_guard<std::mutex> lock(dcache.mutex);
-        if (dcache.oracleStamp == descStamp) {
-          if (dcache.entries.size() >= kMaxPersistentLaneAdmitCacheEntries ||
-              dcache.totalKeyBytes + pDescKeyBuf.size() > kMaxPersistentLaneAdmitCacheBytes) {
+        const bool slotHasLive = slotHasAnyLiveOutputSlot_(
+            slots, slotIndex, total, request.liveOutputSlots, request.numLiveOutputSlots);
+        const bool forceNoLive = !slotHasLive && request.liveOutputSlots != nullptr;
+        BuildSegmentsMissingShapeKey shapeMissKey;
+        shapeMissKey.slotIndex = slotIndex;
+        shapeMissKey.totalSlots = total;
+        shapeMissKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
+        shapeMissKey.liveOutputSlots = forceNoLive ? nullptr : request.liveOutputSlots;
+        shapeMissKey.numLiveOutputSlots = forceNoLive ? 0 : request.numLiveOutputSlots;
+        shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
+        shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+        {
+          auto msIt = memo.missingShapeRejections.find(shapeMissKey);
+          if (msIt != memo.missingShapeRejections.end()) return msIt->second;
+        }
+        const std::string* compactPrefix = nullptr;
+        const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, total, &compactPrefix, forceNoLive);
+        const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
+        if (auto rIt = memo.slotRejectionEntries.find(slotKey);
+            rIt != memo.slotRejectionEntries.end()) {
+          return rIt->second.rejection;
+        }
+        auto it = memo.slotEntries.find(slotKey);
+        if (it != memo.slotEntries.end()) {
+          return it->second.rejection;
+        }
+        // Same contract as admitLaneRange: guard caller error context only when actually
+        // running description/dispatch/admission (skipped on O(1) memo hits above).
+        const ErrorContextProbeGuard callerError;
+        kernelspec::SlotDescriptor describedOwned;
+        const kernelspec::SlotDescriptor& described =
+            *describeLaneSlotConstPtr_(device, request, slots, slotIndex, total, describedOwned);
+        if (!described.rejection.empty() &&
+            described.rejection.find("has no recorded shape") != std::string::npos) {
+          memo.missingShapeRejections.emplace(shapeMissKey, described.rejection);
+          memo.slotRejectionEntries.emplace(
+              slotKey, SlotDescAdmitValue{described.rejection, false, false});
+          return described.rejection;
+        }
+        std::string& descKeyBuf = memo.scratchDescKeyBuf;
+        const bool descEligible = buildLaneSlotDescKey(described, descKeyBuf);
+        kernelspec::RegisteredLaneTables slotTables;
+        const bool hasTables =
+            !kernelspec::kernelSpecCensusAbsorbsDefect() && kernelspec::findLaneTables(engine, slotTables);
+        const bool usePersistentDesc = descEligible && hasTables && kernelspec::probeDepth() == 0 &&
+                                       kernelspec::boundEmissionOracleTape() == nullptr &&
+                                       described.compilation.artifactOutputDirectory.empty();
+        std::string& pDescKeyBuf = memo.scratchPDescKeyBuf;
+        pDescKeyBuf.clear();
+        uint64_t descStamp = 0;
+        if (usePersistentDesc) {
+          const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
+          const std::string devKey = (active != nullptr ? *active : described.device).profileKey();
+          buildPersistentKeyInto(reinterpret_cast<const void*>(slotTables.accessor), devKey,
+                                 descKeyBuf.data(), descKeyBuf.size(), pDescKeyBuf);
+          descStamp = kernelspec::emissionOracleStamp();
+          auto& dcache = persistentSlotDescAdmitCache();
+          std::lock_guard<std::mutex> lock(dcache.mutex);
+          if (dcache.oracleStamp != descStamp) {
             dcache.entries.clear();
             dcache.totalKeyBytes = 0;
-          }
-          if (pDescKeyBuf.size() <= kMaxPersistentLaneAdmitCacheBytes) {
-            if (dcache.entries.emplace(pDescKeyBuf, cachedVal).second) {
-              dcache.totalKeyBytes += pDescKeyBuf.size();
+            dcache.oracleStamp = descStamp;
+          } else {
+            auto dit = dcache.entries.find(pDescKeyBuf);
+            if (dit != dcache.entries.end()) {
+              std::string finalWhy = dit->second.rejection;
+              bool finalRegion = dit->second.nativeRegion;
+              const bool isRaw = dit->second.isRawBufferCopy;
+              if (finalWhy.empty() && finalRegion) {
+                const std::string unbuildable = nativeSlotRegionRejection(
+                    slots[slotIndex], slotTables.traits(slotTables.accessor).bindsNativeRegionRandomGenerator);
+                if (!unbuildable.empty()) {
+                  finalWhy = unbuildable;
+                  finalRegion = false;
+                }
+              }
+              memo.slotRejectionEntries.emplace(
+                  slotKey, SlotDescAdmitValue{finalWhy, finalRegion, isRaw});
+              return finalWhy;
             }
           }
         }
+        kernelspec::RowDispatch& dispatched = memo.scratchDispatch;
+        dispatchDescribedSlotMemoizedInto(
+            described, memo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix, dispatched);
+        const bool isRaw = dispatched.hasProgram() && dispatched.kind == kernelspec::RowProgramKind::LAYOUT &&
+                           dispatched.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
+        bool nativeRegion = false;
+        bool slotSpecificRejection = false;
+        std::string rejection;
+        if (hasTables) {
+          rejection = admitSlotMemberOnLaneMemoized(
+              slotTables, dispatched, slots[slotIndex], &nativeRegion,
+              memo.probeStructuralEntries, memo.scratchProbeKeyBuf, compactPrefix, &slotSpecificRejection);
+        } else {
+          rejection =
+              admitSlotMemberOnRegisteredLane(engine, dispatched, slots[slotIndex], &nativeRegion).text();
+        }
+        if (!dispatched.slot.rejection.empty() &&
+            dispatched.slot.rejection.find("has no recorded shape") != std::string::npos) {
+          memo.missingShapeRejections.emplace(shapeMissKey, rejection);
+        }
+        if (usePersistentDesc && !pDescKeyBuf.empty()) {
+          const SlotDescAdmitValue cachedVal =
+              slotSpecificRejection ? SlotDescAdmitValue{"", true, isRaw}
+                                    : SlotDescAdmitValue{rejection, nativeRegion, isRaw};
+          auto& dcache = persistentSlotDescAdmitCache();
+          std::lock_guard<std::mutex> lock(dcache.mutex);
+          if (dcache.oracleStamp == descStamp) {
+            if (dcache.entries.size() >= kMaxPersistentLaneAdmitCacheEntries ||
+                dcache.totalKeyBytes + pDescKeyBuf.size() > kMaxPersistentLaneAdmitCacheBytes) {
+              dcache.entries.clear();
+              dcache.totalKeyBytes = 0;
+            }
+            if (pDescKeyBuf.size() <= kMaxPersistentLaneAdmitCacheBytes) {
+              if (dcache.entries.emplace(pDescKeyBuf, cachedVal).second) {
+                dcache.totalKeyBytes += pDescKeyBuf.size();
+              }
+            }
+          }
+        }
+        memo.slotRejectionEntries.emplace(
+            slotKey, SlotDescAdmitValue{rejection, nativeRegion, isRaw});
+        return rejection;
       }
-      memo.slotRejectionEntries.emplace(
-          slotKey, SlotDescAdmitValue{rejection, nativeRegion, isRaw});
-      return rejection;
     }
     const ErrorContextProbeGuard callerError;
     kernelspec::RowDispatch dispatched = dispatchLaneSlot(device, request, slots, slotIndex, total);
@@ -3198,7 +3215,8 @@ std::string GraphBackend::slotDeviceProfile(const GraphBackendRequest& request, 
 
 std::string GraphBackend::laneSlotRejection(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) const {
   const char* engine = kernelLaneEngine();
-  if (engine != nullptr && *engine != '\0') {
+  if (engine != nullptr && *engine != '\0' &&
+      g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0) {
     BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
     if (memo.depth > 0 && memo.slots == slots && slots != nullptr && slotIndex >= 0 &&
         (request.totalSlots <= 0 || slotIndex < request.totalSlots)) {
@@ -3582,6 +3600,7 @@ void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots) {
     ++gBuildSegmentsMemo.epoch;
   }
   ++gBuildSegmentsMemo.depth;
+  g_activeBuildSegmentsMemoDepth.fetch_add(1, std::memory_order_relaxed);
   kernelspec::beginBuildSegmentsShapeMemo(slots);
 }
 
@@ -3589,6 +3608,7 @@ void endBuildSegmentsAdmissionMemo() {
   kernelspec::endBuildSegmentsShapeMemo();
   if (gBuildSegmentsMemo.depth > 0) {
     --gBuildSegmentsMemo.depth;
+    g_activeBuildSegmentsMemoDepth.fetch_sub(1, std::memory_order_relaxed);
     if (gBuildSegmentsMemo.depth == 0) {
       gBuildSegmentsMemo.slotEntries.clear();
       gBuildSegmentsMemo.slotRejectionEntries.clear();

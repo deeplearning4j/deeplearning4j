@@ -14,6 +14,7 @@
 #include <graph/vulkan/VulkanMemoryPool.h>
 
 #include <algorithm>
+#include <atomic>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -24,7 +25,13 @@
 
 namespace {
 
-thread_local std::map<int, sd::ContextBuffers> contextBuffersByDevice;
+struct ContextBuffersTls {
+  sd::ContextBuffers dev0;
+  std::map<int, sd::ContextBuffers> others;
+};
+
+thread_local ContextBuffersTls g_contextBuffersTls;
+std::atomic<sd::LaunchContext*> g_defaultContext0{nullptr};
 
 std::mutex& streamBindingsMutex() {
   static auto* mutex = new std::mutex();
@@ -37,14 +44,18 @@ std::map<const sd::LaunchContext*, sd::Pointer>& streamBindings() {
   return *bindings;
 }
 
+sd::ContextBuffers& contextBuffersForDevice(int deviceId) {
+  if (deviceId == 0) return g_contextBuffersTls.dev0;
+  return g_contextBuffersTls.others[deviceId];
+}
+
 sd::ContextBuffers& contextBuffersForCurrentDevice() {
-  const int deviceId = sd::graph::VulkanDeviceManager::currentDeviceId();
-  return contextBuffersByDevice[deviceId];
+  return contextBuffersForDevice(sd::graph::VulkanDeviceManager::currentDeviceId());
 }
 
 sd::ContextBuffers& initializedContextBuffers() {
-  auto& buffers = contextBuffersForCurrentDevice();
   const int deviceId = sd::graph::VulkanDeviceManager::currentDeviceId();
+  auto& buffers = contextBuffersForDevice(deviceId);
   if (!buffers.isInitialized() || buffers.deviceId() != deviceId) {
     buffers.initialize();
   }
@@ -159,7 +170,14 @@ std::mutex* LaunchContext::deviceMutex() {
 
 LaunchContext* LaunchContext::defaultContext() {
   auto& manager = graph::VulkanDeviceManager::getInstance();
-  if (!manager.initialize()) {
+  if (manager.isInitialized()) {
+    const int fastDev = graph::VulkanDeviceManager::currentDeviceId();
+    if (fastDev == 0) {
+      if (LaunchContext* cached = g_defaultContext0.load(std::memory_order_acquire)) {
+        return cached;
+      }
+    }
+  } else if (!manager.initialize()) {
     THROW_EXCEPTION("Vulkan device initialization failed");
   }
 
@@ -179,7 +197,11 @@ LaunchContext* LaunchContext::defaultContext() {
   if (contexts()[deviceId] == nullptr) {
     contexts()[deviceId] = new LaunchContext();
   }
-  return contexts()[deviceId];
+  LaunchContext* ctx = contexts()[deviceId];
+  if (deviceId == 0 && ctx != nullptr) {
+    g_defaultContext0.store(ctx, std::memory_order_release);
+  }
+  return ctx;
 }
 
 bool LaunchContext::isInitialized() {
@@ -194,9 +216,13 @@ bool LaunchContext::isInitialized() {
 }
 
 void LaunchContext::releaseBuffers() {
-  auto it = contextBuffersByDevice.find(
-      graph::VulkanDeviceManager::currentDeviceId());
-  if (it != contextBuffersByDevice.end()) it->second.release();
+  const int deviceId = graph::VulkanDeviceManager::currentDeviceId();
+  if (deviceId == 0) {
+    g_contextBuffersTls.dev0.release();
+    return;
+  }
+  auto it = g_contextBuffersTls.others.find(deviceId);
+  if (it != g_contextBuffersTls.others.end()) it->second.release();
 }
 
 void LaunchContext::swapContextBuffers(ContextBuffers& buffers) {
@@ -208,8 +234,11 @@ ErrorReference* LaunchContext::errorReference() {
 }
 
 ErrorReference* LaunchContext::currentErrorReference() {
-  return isInitialized() ? contextBuffersForCurrentDevice().errorReference()
-                         : nullptr;
+  auto& manager = graph::VulkanDeviceManager::getInstance();
+  if (!manager.isInitialized()) return nullptr;
+  const int deviceId = graph::VulkanDeviceManager::currentDeviceId();
+  if (deviceId < 0 || deviceId >= manager.deviceCount()) return nullptr;
+  return contextBuffersForDevice(deviceId).errorReference();
 }
 
 void* LaunchContext::engine() { return _engine; }

@@ -2137,12 +2137,72 @@ extern void vulkanEagerFlushBatchesForDevice(int deviceId);
 extern void vulkanFlushTransferBatchesForDevice(int deviceId);
 
 namespace {
-thread_local std::unordered_map<int, int> tlsDeferredDepthByDevice;
+std::atomic<int> g_totalDeferredDepth{0};
+
+struct DeferredDepthTls {
+  int depthDev0 = 0;
+  std::unordered_map<int, int> extra;
+
+  ~DeferredDepthTls() {
+    int total = depthDev0;
+    for (const auto& kv : extra) {
+      if (kv.second > 0) total += kv.second;
+    }
+    if (total > 0) {
+      g_totalDeferredDepth.fetch_sub(total, std::memory_order_relaxed);
+    }
+  }
+};
+
+thread_local DeferredDepthTls g_deferredDepthTls;
+
+inline void incrementDeferredDepthTls(int deviceId) {
+  if (deviceId == 0) {
+    ++g_deferredDepthTls.depthDev0;
+  } else {
+    ++g_deferredDepthTls.extra[deviceId];
+  }
+  g_totalDeferredDepth.fetch_add(1, std::memory_order_relaxed);
 }
 
+inline void decrementDeferredDepthTls(int deviceId) {
+  if (deviceId == 0) {
+    if (g_deferredDepthTls.depthDev0 > 0) {
+      --g_deferredDepthTls.depthDev0;
+      g_totalDeferredDepth.fetch_sub(1, std::memory_order_relaxed);
+    }
+    return;
+  }
+  auto it = g_deferredDepthTls.extra.find(deviceId);
+  if (it != g_deferredDepthTls.extra.end() && it->second > 0) {
+    --it->second;
+    g_totalDeferredDepth.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+inline void clearDeferredDepthTls(int deviceId) {
+  if (deviceId == 0) {
+    const int prev = g_deferredDepthTls.depthDev0;
+    if (prev > 0) {
+      g_deferredDepthTls.depthDev0 = 0;
+      g_totalDeferredDepth.fetch_sub(prev, std::memory_order_relaxed);
+    }
+    return;
+  }
+  auto it = g_deferredDepthTls.extra.find(deviceId);
+  if (it != g_deferredDepthTls.extra.end() && it->second > 0) {
+    const int prev = it->second;
+    it->second = 0;
+    g_totalDeferredDepth.fetch_sub(prev, std::memory_order_relaxed);
+  }
+}
+}  // namespace
+
 bool vulkanDeviceDeferredActiveOnThisThread(int deviceId) {
-  auto it = tlsDeferredDepthByDevice.find(deviceId);
-  return it != tlsDeferredDepthByDevice.end() && it->second > 0;
+  if (g_totalDeferredDepth.load(std::memory_order_relaxed) == 0) return false;
+  if (deviceId == 0) return g_deferredDepthTls.depthDev0 > 0;
+  auto it = g_deferredDepthTls.extra.find(deviceId);
+  return it != g_deferredDepthTls.extra.end() && it->second > 0;
 }
 
 // ── Canonical queue synchronization ────────────────────────────────────────
@@ -2225,12 +2285,12 @@ bool VulkanDeviceContext::beginDeferredSubmission() {
     deferredOwner_ = self;
     deferredDepth_ = 1;
     deferredWindowActive_.store(true, std::memory_order_release);
-    ++tlsDeferredDepthByDevice[deviceId_];
+    incrementDeferredDepthTls(deviceId_);
     return true;
   }
   if (deferredOwner_ != self) return false;
   ++deferredDepth_;
-  ++tlsDeferredDepthByDevice[deviceId_];
+  incrementDeferredDepthTls(deviceId_);
   return true;
 }
 
@@ -2253,8 +2313,7 @@ VkResult VulkanDeviceContext::endDeferredSubmission() {
     if (deferredDepth_ <= 0 || deferredOwner_ != self) return VK_SUCCESS;
     if (deferredDepth_ > 1) {
       --deferredDepth_;
-      auto it = tlsDeferredDepthByDevice.find(deviceId_);
-      if (it != tlsDeferredDepthByDevice.end() && it->second > 0) --it->second;
+      decrementDeferredDepthTls(deviceId_);
       return VK_SUCCESS;
     }
     willClose = true;
@@ -2267,12 +2326,10 @@ VkResult VulkanDeviceContext::endDeferredSubmission() {
   std::lock_guard<std::mutex> deferredLock(deferredMtx_);
   if (deferredDepth_ <= 0 || deferredOwner_ != self) return VK_SUCCESS;
   if (--deferredDepth_ > 0) {
-    auto it = tlsDeferredDepthByDevice.find(deviceId_);
-    if (it != tlsDeferredDepthByDevice.end() && it->second > 0) --it->second;
+    decrementDeferredDepthTls(deviceId_);
     return VK_SUCCESS;
   }
-  auto it = tlsDeferredDepthByDevice.find(deviceId_);
-  if (it != tlsDeferredDepthByDevice.end()) it->second = 0;
+  clearDeferredDepthTls(deviceId_);
   deferredOwner_ = std::thread::id();
   deferredWindowActive_.store(false, std::memory_order_release);
   const VkResult result = flushDeferredLocked();

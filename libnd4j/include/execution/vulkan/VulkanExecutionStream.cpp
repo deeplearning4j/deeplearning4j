@@ -90,8 +90,34 @@ struct OpenTransferBatch {
   std::function<bool(VkCommandBuffer, bool)> flushFn;
 };
 
-thread_local std::vector<OpenTransferBatch> tlOpenTransferBatches;
-thread_local VulkanExecutionStream* tlFlushingTransferStream = nullptr;
+std::atomic<int> g_totalOpenTransferBatches{0};
+
+struct OpenTransferBatchesTls {
+  std::vector<OpenTransferBatch> batches;
+  VulkanExecutionStream* flushingStream = nullptr;
+
+  ~OpenTransferBatchesTls() {
+    if (!batches.empty()) {
+      g_totalOpenTransferBatches.fetch_sub(static_cast<int>(batches.size()),
+                                           std::memory_order_relaxed);
+    }
+  }
+};
+
+thread_local OpenTransferBatchesTls g_transferBatchesTls;
+
+inline void pushOpenTransferBatch(OpenTransferBatch&& created) {
+  g_transferBatchesTls.batches.emplace_back(std::move(created));
+  g_totalOpenTransferBatches.fetch_add(1, std::memory_order_relaxed);
+}
+
+inline OpenTransferBatch eraseOpenTransferBatchAt(size_t index) {
+  auto& batches = g_transferBatchesTls.batches;
+  OpenTransferBatch batch = std::move(batches[index]);
+  batches.erase(batches.begin() + static_cast<std::ptrdiff_t>(index));
+  g_totalOpenTransferBatches.fetch_sub(1, std::memory_order_relaxed);
+  return batch;
+}
 
 bool bufferInList(const std::vector<VkBuffer>& list, VkBuffer buf) {
   for (VkBuffer b : list) {
@@ -122,39 +148,43 @@ void recordCoalescedTransferPostBarrier(VkCommandBuffer cmd) {
 }
 
 bool flushOpenTransferBatchForStream(VulkanExecutionStream* stream, bool lockMutex) {
-  if (tlOpenTransferBatches.empty() || stream == nullptr || tlFlushingTransferStream == stream) {
+  if (g_totalOpenTransferBatches.load(std::memory_order_relaxed) == 0 || stream == nullptr) {
     return true;
   }
-  for (size_t i = 0; i < tlOpenTransferBatches.size(); ++i) {
-    if (tlOpenTransferBatches[i].stream != stream) continue;
-    OpenTransferBatch batch = std::move(tlOpenTransferBatches[i]);
-    tlOpenTransferBatches.erase(tlOpenTransferBatches.begin() + static_cast<std::ptrdiff_t>(i));
+  auto& tls = g_transferBatchesTls;
+  if (tls.batches.empty() || tls.flushingStream == stream) {
+    return true;
+  }
+  for (size_t i = 0; i < tls.batches.size(); ++i) {
+    if (tls.batches[i].stream != stream) continue;
+    OpenTransferBatch batch = eraseOpenTransferBatchAt(i);
     if (batch.cmd == VK_NULL_HANDLE || !batch.flushFn) return true;
-    VulkanExecutionStream* prevFlushing = tlFlushingTransferStream;
-    tlFlushingTransferStream = stream;
+    VulkanExecutionStream* prevFlushing = tls.flushingStream;
+    tls.flushingStream = stream;
     const bool ok = batch.flushFn(batch.cmd, lockMutex);
-    tlFlushingTransferStream = prevFlushing;
+    tls.flushingStream = prevFlushing;
     return ok;
   }
   return true;
 }
 
 void flushOtherTransferBatchesForDevice(int deviceId, VulkanExecutionStream* keepStream) {
-  if (tlOpenTransferBatches.empty()) return;
-  for (size_t i = 0; i < tlOpenTransferBatches.size();) {
-    if (tlOpenTransferBatches[i].deviceId != deviceId ||
-        tlOpenTransferBatches[i].stream == keepStream ||
-        tlOpenTransferBatches[i].stream == tlFlushingTransferStream) {
+  if (g_totalOpenTransferBatches.load(std::memory_order_relaxed) == 0) return;
+  auto& tls = g_transferBatchesTls;
+  if (tls.batches.empty()) return;
+  for (size_t i = 0; i < tls.batches.size();) {
+    if (tls.batches[i].deviceId != deviceId ||
+        tls.batches[i].stream == keepStream ||
+        tls.batches[i].stream == tls.flushingStream) {
       ++i;
       continue;
     }
-    OpenTransferBatch batch = std::move(tlOpenTransferBatches[i]);
-    tlOpenTransferBatches.erase(tlOpenTransferBatches.begin() + static_cast<std::ptrdiff_t>(i));
+    OpenTransferBatch batch = eraseOpenTransferBatchAt(i);
     if (batch.cmd != VK_NULL_HANDLE && batch.flushFn) {
-      VulkanExecutionStream* prevFlushing = tlFlushingTransferStream;
-      tlFlushingTransferStream = batch.stream;
+      VulkanExecutionStream* prevFlushing = tls.flushingStream;
+      tls.flushingStream = batch.stream;
       (void)batch.flushFn(batch.cmd, /*lockMutex=*/true);
-      tlFlushingTransferStream = prevFlushing;
+      tls.flushingStream = prevFlushing;
     }
   }
 }
@@ -1186,7 +1216,9 @@ uint64_t VulkanExecutionStream::submit(
     std::vector<std::function<void()>>&& callbacks,
     VkSemaphore waitSemaphore, VkPipelineStageFlags waitStage,
     std::vector<std::function<void()>>&& cleanupCallbacks) {
-  if (tlFlushingTransferStream != this && !flushOpenTransferBatchForStream(this, /*lockMutex=*/false)) {
+  if (g_totalOpenTransferBatches.load(std::memory_order_relaxed) != 0 &&
+      g_transferBatchesTls.flushingStream != this &&
+      !flushOpenTransferBatchForStream(this, /*lockMutex=*/false)) {
     for (auto& allocation : staging) destroyStaging(allocation);
     if (ownsCommandBuffer && commandBuffer != VK_NULL_HANDLE) {
       vkFreeCommandBuffers(device_, commandPool_, 1, &commandBuffer);
@@ -1568,8 +1600,11 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     // this path for large uploads (>= 1 MiB) to avoid doubling peak RAM; also take it
     // for medium uploads (> 64 KiB, above vkCmdUpdateBuffer) whenever this stream is
     // idle and outside a deferred submission batch (e.g. initial model weight loading).
+    const bool noOpenTransferBatches =
+        g_totalOpenTransferBatches.load(std::memory_order_relaxed) == 0 ||
+        g_transferBatchesTls.batches.empty();
     const bool idleUmaMediumUpload =
-        commandBytes > 65536 && pending_.empty() && tlOpenTransferBatches.empty() &&
+        commandBytes > 65536 && pending_.empty() && noOpenTransferBatches &&
         !vulkanDeviceDeferredActiveOnThisThread(deviceId_);
     if ((commandBytes >= kUmaDirectUploadThreshold || idleUmaMediumUpload) &&
         context_ != nullptr && context_->caps().uma &&
@@ -1661,8 +1696,9 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     // deferred submission window, coalesce into this stream's open transfer command buffer.
     if (commandBytes <= 65536 && (commandBytes & 3) == 0 && ((dstInterior + dstOffset) & 3) == 0) {
       if (context_ != nullptr && vulkanDeviceDeferredActiveOnThisThread(deviceId_)) {
+        auto& openBatches = g_transferBatchesTls.batches;
         OpenTransferBatch* batch = nullptr;
-        for (auto& b : tlOpenTransferBatches) {
+        for (auto& b : openBatches) {
           if (b.stream == this) {
             batch = &b;
             break;
@@ -1686,8 +1722,8 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
             }
             return submit(cmd, true, {}, {}, {}) != 0;
           };
-          tlOpenTransferBatches.emplace_back(std::move(created));
-          batch = &tlOpenTransferBatches.back();
+          pushOpenTransferBatch(std::move(created));
+          batch = &openBatches.back();
         } else if (bufferInList(batch->writtenBuffers, dstRecord.buffer) ||
                    bufferInList(batch->readBuffers, dstRecord.buffer)) {
           recordIntraBatchTransferBarrier(batch->cmd);
@@ -1776,8 +1812,9 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       region.dstOffset = dstInterior + dstOffset;
       region.size = commandBytes;
       if (context_ != nullptr && vulkanDeviceDeferredActiveOnThisThread(deviceId_)) {
+        auto& openBatches = g_transferBatchesTls.batches;
         OpenTransferBatch* batch = nullptr;
-        for (auto& b : tlOpenTransferBatches) {
+        for (auto& b : openBatches) {
           if (b.stream == this) {
             batch = &b;
             break;
@@ -1801,8 +1838,8 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
             }
             return submit(cmd, true, {}, {}, {}) != 0;
           };
-          tlOpenTransferBatches.emplace_back(std::move(created));
-          batch = &tlOpenTransferBatches.back();
+          pushOpenTransferBatch(std::move(created));
+          batch = &openBatches.back();
         } else if (bufferInList(batch->writtenBuffers, srcRecord.buffer) ||
                    bufferInList(batch->writtenBuffers, dstRecord.buffer) ||
                    bufferInList(batch->readBuffers, dstRecord.buffer)) {
@@ -2272,8 +2309,9 @@ bool VulkanExecutionStream::enqueueFillU32(void* dst, uint32_t wordPattern, VkDe
   flushOtherTransferBatchesForDevice(deviceId_, this);
   std::unique_lock<std::mutex> guard(mutex_);
   if (context_ != nullptr && vulkanDeviceDeferredActiveOnThisThread(deviceId_)) {
+    auto& openBatches = g_transferBatchesTls.batches;
     OpenTransferBatch* batch = nullptr;
-    for (auto& b : tlOpenTransferBatches) {
+    for (auto& b : openBatches) {
       if (b.stream == this) {
         batch = &b;
         break;
@@ -2297,8 +2335,8 @@ bool VulkanExecutionStream::enqueueFillU32(void* dst, uint32_t wordPattern, VkDe
         }
         return submit(cmd, true, {}, {}, {}) != 0;
       };
-      tlOpenTransferBatches.emplace_back(std::move(created));
-      batch = &tlOpenTransferBatches.back();
+      pushOpenTransferBatch(std::move(created));
+      batch = &openBatches.back();
     } else if (bufferInList(batch->writtenBuffers, record.buffer) ||
                bufferInList(batch->readBuffers, record.buffer)) {
       recordIntraBatchTransferBarrier(batch->cmd);

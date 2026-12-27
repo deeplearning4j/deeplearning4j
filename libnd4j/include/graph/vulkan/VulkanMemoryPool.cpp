@@ -570,35 +570,63 @@ struct PreResolvedCopyRecordsState {
   VulkanAllocRecord recB{};
   VkDeviceSize offB = 0;
 };
-thread_local PreResolvedCopyRecordsState tl_preResolvedCopyRecords;
+std::atomic<int> g_activePreResolvedCopyScopes{0};
+
+struct PreResolvedCopyRecordsTls {
+  PreResolvedCopyRecordsState state;
+
+  ~PreResolvedCopyRecordsTls() {
+    if (state.ptrA != nullptr || state.ptrB != nullptr) {
+      g_activePreResolvedCopyScopes.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+};
+
+thread_local PreResolvedCopyRecordsTls g_preResolvedCopyRecordsTls;
 }  // namespace
 
 void vulkanSaveAndSetPreResolvedCopyRecords(
     void* savedOut, uint64_t clearEpoch,
     const void* ptrA, const VulkanAllocRecord* recA, VkDeviceSize offA,
     const void* ptrB, const VulkanAllocRecord* recB, VkDeviceSize offB) {
+  auto& cur = g_preResolvedCopyRecordsTls.state;
+  const bool wasActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
   if (savedOut != nullptr) {
-    *static_cast<PreResolvedCopyRecordsState*>(savedOut) = tl_preResolvedCopyRecords;
+    *static_cast<PreResolvedCopyRecordsState*>(savedOut) = cur;
   }
-  tl_preResolvedCopyRecords.clearEpoch = clearEpoch;
-  tl_preResolvedCopyRecords.ptrA = (recA != nullptr) ? ptrA : nullptr;
+  cur.clearEpoch = clearEpoch;
+  cur.ptrA = (recA != nullptr) ? ptrA : nullptr;
   if (recA != nullptr) {
-    tl_preResolvedCopyRecords.recA = *recA;
-    tl_preResolvedCopyRecords.offA = offA;
+    cur.recA = *recA;
+    cur.offA = offA;
   }
-  tl_preResolvedCopyRecords.ptrB = (recB != nullptr) ? ptrB : nullptr;
+  cur.ptrB = (recB != nullptr) ? ptrB : nullptr;
   if (recB != nullptr) {
-    tl_preResolvedCopyRecords.recB = *recB;
-    tl_preResolvedCopyRecords.offB = offB;
+    cur.recB = *recB;
+    cur.offB = offB;
+  }
+  const bool nowActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
+  if (!wasActive && nowActive) {
+    g_activePreResolvedCopyScopes.fetch_add(1, std::memory_order_relaxed);
+  } else if (wasActive && !nowActive) {
+    g_activePreResolvedCopyScopes.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
 void vulkanRestorePreResolvedCopyRecords(const void* savedIn) {
+  auto& cur = g_preResolvedCopyRecordsTls.state;
+  const bool wasActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
   if (savedIn != nullptr) {
-    tl_preResolvedCopyRecords = *static_cast<const PreResolvedCopyRecordsState*>(savedIn);
+    cur = *static_cast<const PreResolvedCopyRecordsState*>(savedIn);
   } else {
-    tl_preResolvedCopyRecords.ptrA = nullptr;
-    tl_preResolvedCopyRecords.ptrB = nullptr;
+    cur.ptrA = nullptr;
+    cur.ptrB = nullptr;
+  }
+  const bool nowActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
+  if (!wasActive && nowActive) {
+    g_activePreResolvedCopyScopes.fetch_add(1, std::memory_order_relaxed);
+  } else if (wasActive && !nowActive) {
+    g_activePreResolvedCopyScopes.fetch_sub(1, std::memory_order_relaxed);
   }
 }
 
@@ -610,14 +638,22 @@ void vulkanPushPreResolvedCopyRecords(
 }
 
 void vulkanClearPreResolvedCopyRecords() {
-  tl_preResolvedCopyRecords.ptrA = nullptr;
-  tl_preResolvedCopyRecords.ptrB = nullptr;
+  if (g_activePreResolvedCopyScopes.load(std::memory_order_relaxed) == 0) return;
+  auto& cur = g_preResolvedCopyRecordsTls.state;
+  const bool wasActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
+  cur.ptrA = nullptr;
+  cur.ptrB = nullptr;
+  if (wasActive) {
+    g_activePreResolvedCopyScopes.fetch_sub(1, std::memory_order_relaxed);
+  }
 }
 
 bool vulkanTryLookupPreResolvedCopyRecord(const VulkanMemoryPool& pool, const void* ptr,
                                           VulkanAllocRecord& outRec, VkDeviceSize& outOff) {
-  if (ptr == nullptr) return false;
-  const auto& cur = tl_preResolvedCopyRecords;
+  if (ptr == nullptr || g_activePreResolvedCopyScopes.load(std::memory_order_relaxed) == 0) {
+    return false;
+  }
+  const auto& cur = g_preResolvedCopyRecordsTls.state;
   if (cur.ptrA == nullptr && cur.ptrB == nullptr) return false;
   if (cur.clearEpoch != pool.registryClearEpoch()) return false;
   if (cur.ptrA == ptr) {
