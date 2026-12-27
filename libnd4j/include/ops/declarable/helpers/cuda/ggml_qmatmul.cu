@@ -2303,6 +2303,17 @@ SD_DEVICE SD_INLINE uint32_t ggmlDequantReadU32(const uint8_t* __restrict__ p) {
 }
 
 template <typename W>
+SD_DEVICE SD_INLINE W ggmlDequantCastScalar(float v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (std::is_same<W, bfloat16>::value) {
+        const __nv_bfloat16 bf = __float2bfloat16_rn(v);
+        return bfloat16::fromBits(*reinterpret_cast<const uint16_t*>(&bf));
+    }
+#endif
+    return static_cast<W>(v);
+}
+
+template <typename W>
 SD_DEVICE SD_INLINE void ggmlDequantStoreVec4(
     W* __restrict__ dst, float v0, float v1, float v2, float v3, bool aligned8, bool aligned16) {
     if constexpr (std::is_same<W, bfloat16>::value) {
@@ -2331,10 +2342,10 @@ SD_DEVICE SD_INLINE void ggmlDequantStoreVec4(
             return;
         }
     }
-    dst[0] = static_cast<W>(v0);
-    dst[1] = static_cast<W>(v1);
-    dst[2] = static_cast<W>(v2);
-    dst[3] = static_cast<W>(v3);
+    dst[0] = ggmlDequantCastScalar<W>(v0);
+    dst[1] = ggmlDequantCastScalar<W>(v1);
+    dst[2] = ggmlDequantCastScalar<W>(v2);
+    dst[3] = ggmlDequantCastScalar<W>(v3);
 }
 
 // Round 141: Vectorized 4-elem/lane Q4_K dense dequantization (1 warp per 256-elem 144-byte block).
@@ -2515,10 +2526,10 @@ SD_KERNEL __launch_bounds__(256, 4) static void ggmlQ8_0DequantDenseBlockKernel(
                 continue;
             }
         }
-        dst[0] = static_cast<W>(v0); dst[1] = static_cast<W>(v1);
-        dst[2] = static_cast<W>(v2); dst[3] = static_cast<W>(v3);
-        dst[4] = static_cast<W>(v4); dst[5] = static_cast<W>(v5);
-        dst[6] = static_cast<W>(v6); dst[7] = static_cast<W>(v7);
+        dst[0] = ggmlDequantCastScalar<W>(v0); dst[1] = ggmlDequantCastScalar<W>(v1);
+        dst[2] = ggmlDequantCastScalar<W>(v2); dst[3] = ggmlDequantCastScalar<W>(v3);
+        dst[4] = ggmlDequantCastScalar<W>(v4); dst[5] = ggmlDequantCastScalar<W>(v5);
+        dst[6] = ggmlDequantCastScalar<W>(v6); dst[7] = ggmlDequantCastScalar<W>(v7);
     }
 }
 
@@ -2613,7 +2624,7 @@ SD_KERNEL static void ggmlQ3KDequantDenseBlockKernel(
 
         const uint8_t hm = blk[lane];
         W* dstBlk = out + (b << 8);
-        #pragma unroll
+        #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
             const uint8_t qs = blk[32 + h * 32 + lane];
             #pragma unroll
@@ -2621,8 +2632,8 @@ SD_KERNEL static void ggmlQ3KDequantDenseBlockKernel(
                 const int g = h * 4 + qIdx;
                 const kernelspec::ggml::Float sc(__shfl_sync(0xffffffffu, myScale, 2 * g + is));
                 const int q2 = (static_cast<int>(qs) >> (2 * qIdx)) & 3;
-                const int q = q2 - (((static_cast<int>(hm) >> g) & 1) != 0 ? 0 : 4);
-                dstBlk[g * 32 + lane] = static_cast<W>(static_cast<float>(sc * kernelspec::ggml::Float(static_cast<float>(q))));
+                const int q = q2 - ((((~static_cast<int>(hm)) >> g) & 1) << 2);
+                dstBlk[g * 32 + lane] = ggmlDequantCastScalar<W>(static_cast<float>(sc * kernelspec::ggml::Float(static_cast<float>(q))));
             }
         }
     }
@@ -2651,7 +2662,7 @@ SD_KERNEL static void ggmlQ2KDequantDenseBlockKernel(
         }
 
         W* dstBlk = out + (b << 8);
-        #pragma unroll
+        #pragma unroll 1
         for (int h = 0; h < 2; ++h) {
             const uint8_t qs = blk[16 + h * 32 + lane];
             #pragma unroll
@@ -2660,7 +2671,7 @@ SD_KERNEL static void ggmlQ2KDequantDenseBlockKernel(
                 const kernelspec::ggml::Float ds(__shfl_sync(0xffffffffu, myDScale, 2 * g + is));
                 const kernelspec::ggml::Float dm(__shfl_sync(0xffffffffu, myDMin,   2 * g + is));
                 const int q = (static_cast<int>(qs) >> (2 * qIdx)) & 3;
-                dstBlk[g * 32 + lane] = static_cast<W>(static_cast<float>(ds * kernelspec::ggml::Float(static_cast<float>(q)) - dm));
+                dstBlk[g * 32 + lane] = ggmlDequantCastScalar<W>(static_cast<float>(ds * kernelspec::ggml::Float(static_cast<float>(q)) - dm));
             }
         }
     }
