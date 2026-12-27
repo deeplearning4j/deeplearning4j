@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -380,9 +381,9 @@ inline uint32_t aclFloatBits(float v) {
   return u;
 }
 
-template <typename T, typename Vendor>
+template <typename T>
 void aclClampFixup(NDArray& x, NDArray& z, T lo, T hi, T cLo, T cHi, kernelspec::EpilogueClampNaN nan,
-                   Vendor vendor) {
+                   const std::function<void()>& vendor) {
   const bool zeroUntrusted = lo == T(0) || hi == T(0);
   auto nativeFn = [lo, hi, cLo, cHi, nan](T v) -> T {
     if (std::isnan(v)) {
@@ -418,8 +419,8 @@ void aclClampFixup(NDArray& x, NDArray& z, T lo, T hi, T cLo, T cHi, kernelspec:
 }
 
 // MIN/MAX. Native sd_max<T>/sd_min<T,T,T> return the second operand on a NaN or a tie (ops.h:301-311).
-template <typename T, typename Vendor>
-void aclBinaryMinMaxFixup(NDArray& x, NDArray& y, NDArray& z, bool isMax, Vendor vendor) {
+template <typename T>
+void aclBinaryMinMaxFixup(NDArray& x, NDArray& y, NDArray& z, bool isMax, const std::function<void()>& vendor) {
   if (isMax) {
     vendorfixup::fixupEdgesBinaryAliasSafe<T>(x, y, z, [](T a, T b) { return aclPairTrusted<T>(a, b); },
                                               [](T a, T b) -> T { return sd::math::sd_max<T>(a, b); }, vendor);
@@ -432,8 +433,8 @@ void aclBinaryMinMaxFixup(NDArray& x, NDArray& y, NDArray& z, bool isMax, Vendor
 // PRELU. Native (helpers/cpu/activations.cpp:158-163): x < 0 ? x * alpha : x. ACL NEPReluLayer computes
 // x > 0 ? x : alpha * x. Both agree on normal nonzero x, so the untrusted +-0 edges are recomputed natively.
 // Supports both identically shaped alpha and right-aligned trailing-broadcast alpha (both C-order packed).
-template <typename T, typename Vendor>
-void aclPreluFixup(NDArray& x, NDArray& alpha, NDArray& z, Vendor vendor) {
+template <typename T>
+void aclPreluFixup(NDArray& x, NDArray& alpha, NDArray& z, const std::function<void()>& vendor) {
   if (x.isSameShape(&alpha)) {
     vendorfixup::fixupEdgesBinaryAliasSafe<T>(x, alpha, z, [](T v, T a) { return aclPreluTrusted<T>(v, a); },
                                               [](T v, T a) -> T { return v < T(0) ? v * a : v; }, vendor);
@@ -616,8 +617,9 @@ bool aclLrnTensorTrusted(NDArray& x, const kernelspec::NormRegion& region) {
 // UNTESTED on the dev host, no NEON evaluator bound declared in TranscendentalUlpBounds.h); only their structural
 // edges (the bands above) are recomputed by native's functor through vendorfixup::fixupActivation. Called with the
 // vendor's whole-tensor call as `vendor`, by AclActivationPrimitive and by the GEMM epilogue.
-template <typename T, typename Vendor>
-void aclActivationFixup(const kernelspec::EpilogueDescriptor& d, NDArray& x, NDArray& z, Vendor vendor) {
+template <typename T>
+void aclActivationFixup(const kernelspec::EpilogueDescriptor& d, NDArray& x, NDArray& z,
+                        const std::function<void()>& vendor) {
   switch (d.activation) {
     case EpilogueActivation::RELU:
       // Native RELU is x < cutoff ? cutoff : x (ops.h:1181-1203) with no upper bound: high bound is +inf.
@@ -683,47 +685,77 @@ void aclActivationFixup(const kernelspec::EpilogueDescriptor& d, NDArray& x, NDA
     }
     // TANH, EXP, ELU, SIGMOID, SOFTPLUS, SILU, GELU_SIGMOID, SWISH: the NEON interior is delegated to ACL by user
     // ruling 2026-11-25 (accuracy UNTESTED on the dev host, no NEON evaluator bound declared in
-    // TranscendentalUlpBounds.h). An element at a structural edge is recomputed by native's functor
-    // (dispatchNativeActivation's table, VendorNativeFixup.h).
+    // TranscendentalUlpBounds.h). An element at a structural edge is recomputed by native's exact scalar functor
+    // directly via fixupEdgesAliasSafe (matching visitNativeActivation in VendorNativeFixup.h) instead of
+    // re-switching through fixupActivation's 18-way template dispatch on every branch.
     case EpilogueActivation::EXP:
-      vendorfixup::fixupActivation<T>(d, x, z, [](T v) { return aclExpArgumentTrusted<T>(v); }, vendor);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z, [](T v) { return aclExpArgumentTrusted<T>(v); },
+          [](T v) -> T { return simdOps::Exp<T>::op(v, nullptr); }, vendor);
       return;
     case EpilogueActivation::SOFTPLUS:
       // SOFT_RELU is log(1 + exp(x)): the same exp argument band.
-      vendorfixup::fixupActivation<T>(d, x, z, [](T v) { return aclExpArgumentTrusted<T>(v); }, vendor);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z, [](T v) { return aclExpArgumentTrusted<T>(v); },
+          [](T v) -> T { return simdOps::SoftPlus<T>::op(v, nullptr); }, vendor);
       return;
     case EpilogueActivation::SIGMOID:
       // LOGISTIC is 1 / (1 + exp(-x)): exp(-x) overflows to +inf (result 0) where native clamps to exp(88). Where
       // exp(-x) flushes to 0 both give exactly 1.
-      vendorfixup::fixupActivation<T>(
-          d, x, z, [](T v) { return std::isfinite(v) && -v <= static_cast<T>(-kAclExpArgumentLow); }, vendor);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z, [](T v) { return std::isfinite(v) && -v <= static_cast<T>(-kAclExpArgumentLow); },
+          [](T v) -> T { return simdOps::Sigmoid<T>::op(v, nullptr); }, vendor);
       return;
     case EpilogueActivation::TANH:
       // vtanhq_f32 clamps to [-10, 10], where tanh is 1.0f either way; a subnormal or non-finite argument is native's.
-      vendorfixup::fixupActivation<T>(d, x, z, [](T v) { return aclFiniteNotSubnormal<T>(v); }, vendor);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z, [](T v) { return aclFiniteNotSubnormal<T>(v); },
+          [](T v) -> T { return simdOps::Tanh<T>::op(v, nullptr); }, vendor);
       return;
-    case EpilogueActivation::ELU:
+    case EpilogueActivation::ELU: {
       // Below the exp flush both give -alpha (native's expm1 clamps at -88 to -1); negative zero (-0.0, which NEON
       // ELU flushes to +0.0), -FLT_MIN, negative subnormals, and non-finite arguments are native's.
-      vendorfixup::fixupActivation<T>(
-          d, x, z,
+      const T alpha = static_cast<T>(d.activationAlpha);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z,
           [](T v) {
             return std::isfinite(v) && !(v == T(0) && std::signbit(v)) &&
                    !(v < T(0) && v >= -std::numeric_limits<T>::min());
           },
-          vendor);
+          [alpha](T v) -> T { return sd::math::sd_elu<T, T>(v, alpha); }, vendor);
       return;
+    }
     case EpilogueActivation::SILU:
-      vendorfixup::fixupActivation<T>(d, x, z, [](T v) { return aclSwishTrusted<T>(v, T(1)); }, vendor);
+      if ((d.activationNumerics & kernelspec::EPILOGUE_STORAGE_ROUNDS) != 0) {
+        vendorfixup::fixupEdgesAliasSafe<T>(
+            x, z, [](T v) { return aclSwishTrusted<T>(v, T(1)); },
+            [](T v) -> T {
+              const T s = simdOps::Sigmoid<T>::op(v, nullptr);
+              return simdOps::Multiply<T, T, T>::op(v, s);
+            },
+            vendor);
+      } else {
+        vendorfixup::fixupEdgesAliasSafe<T>(
+            x, z, [](T v) { return aclSwishTrusted<T>(v, T(1)); },
+            [](T v) -> T { return simdOps::Swish<T>::op(v, nullptr); }, vendor);
+      }
       return;
     case EpilogueActivation::GELU_SIGMOID: {
       const T a = static_cast<T>(math::kernel::kFastGeluScaleF32);
-      vendorfixup::fixupActivation<T>(d, x, z, [a](T v) { return aclSwishTrusted<T>(v, a); }, vendor);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z, [a](T v) { return aclSwishTrusted<T>(v, a); },
+          [](T v) -> T { return simdOps::GELU<T>::op(v, nullptr); }, vendor);
       return;
     }
     case EpilogueActivation::SWISH: {
       const T a = static_cast<T>(d.activationAlpha);
-      vendorfixup::fixupActivation<T>(d, x, z, [a](T v) { return aclSwishTrusted<T>(v, a); }, vendor);
+      vendorfixup::fixupEdgesAliasSafe<T>(
+          x, z, [a](T v) { return aclSwishTrusted<T>(v, a); },
+          [a](T v) -> T {
+            T params[1] = {a};
+            return simdOps::Swish<T>::op(v, params);
+          },
+          vendor);
       return;
     }
     default:
