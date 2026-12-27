@@ -275,6 +275,7 @@ struct BuildSegmentsAdmissionMemo {
   std::string scratchDescKeyBuf;
   std::string scratchPDescKeyBuf;
   std::string scratchProbeKeyBuf;
+  std::string scratchPersistentDispatchKeyBuf;
   kernelspec::RowDispatch scratchDispatch;
 };
 
@@ -986,7 +987,7 @@ const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
         !kernelspec::kernelSpecCensusAbsorbsDefect() &&
         kernelspec::boundEmissionOracleTape() == nullptr &&
         described.compilation.artifactOutputDirectory.empty();
-    thread_local std::string persistentDispatchKeyBuf;
+    std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
     uint64_t stamp = 0;
     if (usePersistent) {
       buildPersistentRowDispatchKeyInto(described.device, keyBuf.data() + prefixLen,
@@ -1048,7 +1049,7 @@ void dispatchLaneSlotSharedPtr_(
       !kernelspec::kernelSpecCensusAbsorbsDefect() &&
       kernelspec::boundEmissionOracleTape() == nullptr &&
       described.compilation.artifactOutputDirectory.empty();
-  thread_local std::string persistentDispatchKeyBuf;
+  std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
   uint64_t stamp = 0;
   if (usePersistent) {
     buildPersistentRowDispatchKeyInto(described.device, keyBuf.data(), keyBuf.size(),
@@ -1125,7 +1126,7 @@ void dispatchDescribedSlotMemoizedInto(
       !kernelspec::kernelSpecCensusAbsorbsDefect() &&
       kernelspec::boundEmissionOracleTape() == nullptr &&
       described.compilation.artifactOutputDirectory.empty();
-  thread_local std::string persistentDispatchKeyBuf;
+  std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
   uint64_t stamp = 0;
   if (usePersistent) {
     buildPersistentRowDispatchKeyInto(described.device, keyBuf.data() + prefixLen,
@@ -2544,6 +2545,18 @@ kernelspec::RowDispatch dispatchLaneSlot(const kernelspec::DeviceProfile& device
     kernelspec::SlotDescriptor ownedSlot;
     const kernelspec::SlotDescriptor* slotPtr =
         describeLaneSlotConstPtr_(device, request, slots, slotIndex, totalSlots, ownedSlot);
+    if (request.artifactOutputDirectory.empty()) {
+      BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
+      const bool memoActive =
+          g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0 &&
+          memo.depth > 0 && memo.slots == slots;
+      std::string& keyBuf = memo.scratchDescKeyBuf;
+      const bool eligible = buildLaneSlotDescKey(*slotPtr, keyBuf);
+      kernelspec::RowDispatch out;
+      dispatchDescribedSlotMemoizedInto(*slotPtr, memo.dispatchStructuralEntries, keyBuf, eligible, nullptr, out,
+                                        memoActive);
+      return out;
+    }
     return kernelspec::dispatchSlot(*slotPtr);
   }
   return kernelspec::dispatchSlot(describeLaneSlot(device, request, slots, slotIndex, totalSlots, outputSlots,
