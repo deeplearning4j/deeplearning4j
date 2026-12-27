@@ -1085,14 +1085,15 @@ void gdpPrepareInputs(LaunchContext* context, NDArray* convOut, NDArray* betaLin
             const LongType h = rem % H;
             const LongType convBase = (b * L + l) * C;
 
-            // Q: L2 norm into step r-1, zeros for steps 0..r-2
+            // Q: L2 norm * (1 / sqrt(Dk)) into step r-1, zeros for steps 0..r-2
+            // Matches upstream llama.cpp ggml_gated_delta_net's 1/sqrt(Dk) query scaling.
             float qSumSq = 0.0f;
             const LongType qSrcBase = convBase + h * Dk;
             for (int d = 0; d < Dk; ++d) {
                 const float v = moeCpuReadF(convBuf, convDt, qSrcBase + d);
                 qSumSq += v * v;
             }
-            const float qInv = 1.0f / std::sqrt(qSumSq + l2Eps);
+            const float qInv = 1.0f / (std::sqrt(qSumSq + l2Eps) * std::sqrt(static_cast<float>(Dk)));
             for (int s = 0; s < r; ++s) {
                 const LongType t = l * r + s;
                 float* qDst = qOut + ((b * LR + t) * H + h) * Dk;

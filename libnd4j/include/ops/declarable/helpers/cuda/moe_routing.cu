@@ -3730,7 +3730,9 @@ SD_KERNEL __launch_bounds__(128, 4) void gdpPrepareInputsWarpKernel(
     const LongType LR = L * r;
     const LongType convBase = (b * L + l) * C;
 
-    // 1. Q: L2-norm into step (r - 1), zero steps 0..r-2
+    // 1. Q: L2-norm * (1 / sqrt(Dk)) into step (r - 1), zero steps 0..r-2
+    // Upstream llama.cpp ggml_gated_delta_net multiplies output by 1/sqrt(Dk); DL4J gatedDeltaRule
+    // expects that factor folded into Q (matching LLaMAArchitecture Qwen3.5/Qwen4 GDN).
     const LongType qSrcBase = convBase + h * Dk;
     float qSumSq = 0.0f;
     for (int d = lane; d < Dk; d += 32) {
@@ -3738,7 +3740,7 @@ SD_KERNEL __launch_bounds__(128, 4) void gdpPrepareInputsWarpKernel(
         qSumSq = fmaf(qv, qv, qSumSq);
     }
     qSumSq = moeWarpAllReduceSum(qSumSq);
-    const float qInv = rsqrtf(qSumSq + l2Eps);
+    const float qInv = rsqrtf(qSumSq + l2Eps) * rsqrtf(static_cast<float>(Dk));
     for (int s = 0; s < r; ++s) {
         const LongType t = l * r + s;
         float* qDst = qOut + ((b * LR + t) * H + h) * Dk;

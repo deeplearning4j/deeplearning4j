@@ -658,7 +658,7 @@ public class NemoChonkArchitectureContractTest {
                 for (int h = 0; h < H; h++) {
                     float qSq = 0.0f;
                     for (int d = 0; d < Dk; d++) { float v = convData[cBase + h * Dk + d]; qSq += v * v; }
-                    float qInv = 1.0f / (float) Math.sqrt(qSq + l2Eps);
+                    float qInv = 1.0f / ((float) Math.sqrt(qSq + l2Eps) * (float) Math.sqrt(Dk));
                     float a = alphaData[(b * L + l) * H + h] + dtData[h];
                     float sp = a > 20.0f ? a : (float) Math.log1p(Math.exp(a));
                     float g0 = Math.min(0.0f, Math.max(decayMin, sp * ssmAData[h]));
