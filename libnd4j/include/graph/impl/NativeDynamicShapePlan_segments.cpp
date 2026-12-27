@@ -11384,23 +11384,30 @@ struct PureShapeHostOutputRecord {
   DataBuffer* db = nullptr;
   void* primaryPtr = nullptr;
   LongType lenInBytes = 0;
+  const LongType* shapeInfo = nullptr;
+  LongType offset = -1;
   uint64_t coneHash = 0;
   bool valid = false;
   DataBuffer* pendingDb = nullptr;
   void* pendingPrimaryPtr = nullptr;
   LongType pendingLenInBytes = 0;
+  const LongType* pendingShapeInfo = nullptr;
+  LongType pendingOffset = -1;
   uint64_t pendingConeHash = 0;
 };
 
 struct PureShapePlanState {
   PureShapePlanInfo info;
   std::unordered_map<int, PureShapeHostOutputRecord> outputRecords;
+  std::vector<PureShapeHostOutputRecord*> outputRecordPtrs;
 };
 
 std::unordered_map<const NativeDynamicShapePlan*, PureShapePlanState>& tlPureShapePlanStates() {
   static thread_local std::unordered_map<const NativeDynamicShapePlan*, PureShapePlanState> states;
   return states;
 }
+
+thread_local uint64_t tl_pureShapeTopologyEpoch = 1;
 
 bool isPureShapeMetadataOpName(const std::string& op) {
   return op == "shape_of" || op == "rank" || op == "size" || op == "size_at";
@@ -11437,6 +11444,7 @@ PureShapePlanState& getOrBuildPureShapePlanState(
   if (states.size() > 64) {
     states.clear();
     tl_mru = {};
+    ++tl_pureShapeTopologyEpoch;
   }
   PureShapePlanState& state = states[plan];
   tl_mru.plan = plan;
@@ -11445,6 +11453,7 @@ PureShapePlanState& getOrBuildPureShapePlanState(
       state.info.totalOutputSlots == totalOutputSlots) {
     return state;
   }
+  ++tl_pureShapeTopologyEpoch;
   state = PureShapePlanState{};
   state.info.slotsPtr = slots;
   state.info.numSlots = numSlots;
@@ -11683,6 +11692,9 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
   if (it == tl_cache.end() && tl_cache.size() >= 4096) {
     tl_cache.clear();
     tl.mruEntry = nullptr;
+#if defined(SD_VULKAN)
+    ++tl_pureShapeTopologyEpoch;
+#endif
   }
   SegmentTopologyCacheEntry& entry = (it != tl_cache.end()) ? it->second : tl_cache[cacheKey];
   tl.mruKey = cacheKey;
@@ -11696,6 +11708,9 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
     return entry;
   }
 
+#if defined(SD_VULKAN)
+  ++tl_pureShapeTopologyEpoch;
+#endif
   entry = SegmentTopologyCacheEntry{};
   entry.slotsPtr = slots;
   entry.numSlots = numSlots;
@@ -13249,6 +13264,19 @@ std::string NativeDynamicShapePlan::describeEmptyGraphBackendChain(
 #if defined(SD_VULKAN)
 static constexpr uint64_t kVulkanNoPureShapeExports = ~uint64_t{0};
 
+struct LastPureShapeReplayHandoff {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slotsPtr = nullptr;
+  int startSlot = -1;
+  int endSlot = -1;
+  uint64_t compiledShapeKey = 0;
+  uint64_t epoch = 0;
+  SegmentTopologyCacheEntry* segTopo = nullptr;
+  PureShapePlanState* pureState = nullptr;
+};
+
+thread_local LastPureShapeReplayHandoff tl_lastPureShapeHandoff;
+
 uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
     const GraphSegment& seg, NDArray** externalArrays, int numExt) {
   if (seg.def.rangeHasDataDependentExtent) return kVulkanNoPureShapeExports;
@@ -13258,6 +13286,13 @@ uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
       requestedOutputSlotIndices_, numRequestedOutputs_);
   ensureSegmentPureShapeCone(entry, this, seg, slots_, numSlots_, totalOutputSlots_);
   if (entry.pureShapeExportOutputs.empty()) return kVulkanNoPureShapeExports;
+
+  auto& pureState = getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
+  tl_lastPureShapeHandoff = {
+      this, slots_, seg.def.startSlot, seg.def.endSlot,
+      static_cast<uint64_t>(seg.def.shapeKeyState.compiledShapeKey),
+      tl_pureShapeTopologyEpoch,
+      &entry, &pureState};
 
   uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
   dsp::fnv1aMixValue(h, static_cast<uint64_t>(seg.def.shapeKeyState.compiledShapeKey));
@@ -13269,23 +13304,31 @@ uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
     }
     return (outputSlots_ != nullptr && src < totalOutputSlots_) ? outputSlots_[src] : nullptr;
   };
-  auto mixShape = [&](NDArray* arr) -> bool {
-    if (arr == nullptr || !arr->hasValidShapeInfo()) return false;
-    dsp::fnv1aMixValue(h, static_cast<uint64_t>(arr->dataType()));
-    const int rank = arr->rankOf();
+  auto mixShapeFast = [&](NDArray* arr, const LongType*& outSi, DataType& outDtype) -> bool {
+    if (arr == nullptr) return false;
+    const LongType* si = arr->shapeInfo();
+    if (si == nullptr) return false;
+    const int rank = static_cast<int>(shape::rank(si));
+    if (rank < 0 || rank > SD_MAX_RANK) return false;
+    outSi = si;
+    outDtype = ArrayOptions::dataType(si);
+    dsp::fnv1aMixValue(h, static_cast<uint64_t>(outDtype));
     dsp::fnv1aMixValue(h, static_cast<uint64_t>(rank));
+    const LongType* dims = shape::shapeOf(si);
     for (int d = 0; d < rank; ++d) {
-      dsp::fnv1aMixValue(h, static_cast<uint64_t>(arr->sizeAt(d)));
+      dsp::fnv1aMixValue(h, static_cast<uint64_t>(dims[d]));
     }
     return true;
   };
-  auto mixSmallHostBytes = [&](NDArray* arr, DataBuffer* db) -> bool {
-    if (arr->isEmpty() || arr->isView() || arr->offset() != 0 || arr->lengthOf() > 64 ||
+  auto mixSmallHostBytes = [&](NDArray* arr, const LongType* si, DataType dtype, DataBuffer* db) -> bool {
+    if (ArrayOptions::arrayType(si) == ArrayType::EMPTY || arr->isView() || arr->offset() != 0 ||
         !db->isPrimaryActual() || db->primary() == nullptr) {
       return false;
     }
-    const size_t elemBytes = DataTypeUtils::sizeOfElement(arr->dataType());
-    const size_t byteLen = static_cast<size_t>(arr->lengthOf()) * elemBytes;
+    const LongType len = shape::length(si);
+    if (len > 64) return false;
+    const size_t elemBytes = DataTypeUtils::sizeOfElement(dtype);
+    const size_t byteLen = static_cast<size_t>(len) * elemBytes;
     if (elemBytes == 0 || static_cast<size_t>(db->getLenInBytes()) < byteLen) return false;
     const auto* bytes = static_cast<const uint8_t*>(db->primary());
     for (size_t b = 0; b < byteLen; ++b) {
@@ -13295,11 +13338,15 @@ uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
     return true;
   };
   for (int src : entry.pureShapeConeShapeInputs) {
-    if (!mixShape(resolveArr(src))) return 0;
+    const LongType* si = nullptr;
+    DataType dt = DataType::UNKNOWN;
+    if (!mixShapeFast(resolveArr(src), si, dt)) return 0;
   }
   for (const auto& [src, srcType] : entry.pureShapeConeValueInputs) {
     NDArray* arr = resolveArr(src);
-    if (!mixShape(arr)) return 0;
+    const LongType* si = nullptr;
+    DataType dt = DataType::UNKNOWN;
+    if (!mixShapeFast(arr, si, dt)) return 0;
     DataBuffer* db = arr->dataBuffer();
     if (db == nullptr || db->isClosed()) return 0;
     if (src < 0) {
@@ -13310,14 +13357,14 @@ uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
       } else if (srcType == SOURCE_PLACEHOLDER) {
         const int extIdx = -(src + 1);
         if (isExternalInputWrittenInPlace(extIdx) || isDeviceManagedExternalInput(extIdx, arr) ||
-            !mixSmallHostBytes(arr, db)) {
+            !mixSmallHostBytes(arr, si, dt, db)) {
           return 0;
         }
       } else {
         return 0;
       }
     } else {
-      if (!mixSmallHostBytes(arr, db)) return 0;
+      if (!mixSmallHostBytes(arr, si, dt, db)) return 0;
     }
   }
   return (h == 0ULL || h == kVulkanNoPureShapeExports) ? 1ULL : h;
@@ -13326,38 +13373,85 @@ uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
 void NativeDynamicShapePlan::vulkanPostReplayPureShapeConeUpdate(
     const GraphSegment& seg, uint64_t pureShapePreReplayConeHash) {
   if (pureShapePreReplayConeHash == kVulkanNoPureShapeExports) return;
-  SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
-      this, seg, slots_, numSlots_, totalOutputSlots_,
-      requestedOutputSlotIndices_, numRequestedOutputs_);
-  ensureSegmentPureShapeCone(segTopo, this, seg, slots_, numSlots_, totalOutputSlots_);
-  if (segTopo.pureShapeExportOutputs.empty()) return;
-  auto& pureState = getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
-  for (int outIdx : segTopo.pureShapeExportOutputs) {
+  SegmentTopologyCacheEntry* segTopoPtr = nullptr;
+  PureShapePlanState* pureStatePtr = nullptr;
+  const auto& handoff = tl_lastPureShapeHandoff;
+  if (handoff.epoch == tl_pureShapeTopologyEpoch &&
+      handoff.plan == this && handoff.slotsPtr == slots_ &&
+      handoff.startSlot == seg.def.startSlot && handoff.endSlot == seg.def.endSlot &&
+      handoff.compiledShapeKey == static_cast<uint64_t>(seg.def.shapeKeyState.compiledShapeKey) &&
+      handoff.segTopo != nullptr && handoff.pureState != nullptr &&
+      handoff.segTopo->pureShapeConeBuilt &&
+      handoff.pureState->info.slotsPtr == slots_ &&
+      handoff.pureState->info.numSlots == numSlots_ &&
+      handoff.pureState->info.totalOutputSlots == totalOutputSlots_) {
+    segTopoPtr = handoff.segTopo;
+    pureStatePtr = handoff.pureState;
+  } else {
+    SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
+        this, seg, slots_, numSlots_, totalOutputSlots_,
+        requestedOutputSlotIndices_, numRequestedOutputs_);
+    ensureSegmentPureShapeCone(segTopo, this, seg, slots_, numSlots_, totalOutputSlots_);
+    segTopoPtr = &segTopo;
+    if (segTopoPtr->pureShapeExportOutputs.empty()) return;
+    pureStatePtr = &getOrBuildPureShapePlanState(this, slots_, numSlots_, totalOutputSlots_);
+  }
+  if (segTopoPtr->pureShapeExportOutputs.empty()) return;
+  auto& pureState = *pureStatePtr;
+  if (pureState.outputRecordPtrs.size() < static_cast<size_t>(std::max(0, totalOutputSlots_))) {
+    pureState.outputRecordPtrs.resize(static_cast<size_t>(std::max(0, totalOutputSlots_)), nullptr);
+  }
+  for (int outIdx : segTopoPtr->pureShapeExportOutputs) {
     if (outIdx < 0 || outIdx >= totalOutputSlots_ || outputSlots_ == nullptr) continue;
     NDArray* outArr = outputSlots_[outIdx];
     DataBuffer* outBuf = outArr != nullptr ? outArr->dataBuffer() : nullptr;
-    auto& rec = pureState.outputRecords[outIdx];
-    if (pureShapePreReplayConeHash != 0 && outArr != nullptr && !outArr->isEmpty() &&
-        !outArr->isView() && outArr->offset() == 0 && outArr->lengthOf() <= 64 &&
+    PureShapeHostOutputRecord* recPtr = pureState.outputRecordPtrs[static_cast<size_t>(outIdx)];
+    if (recPtr == nullptr) {
+      recPtr = &pureState.outputRecords[outIdx];
+      pureState.outputRecordPtrs[static_cast<size_t>(outIdx)] = recPtr;
+    }
+    auto& rec = *recPtr;
+    if (pureShapePreReplayConeHash != 0 && outArr != nullptr &&
         outBuf != nullptr && !outBuf->isClosed() && outBuf->isSpecialActual()) {
-      if (rec.valid && rec.coneHash == pureShapePreReplayConeHash &&
+      const LongType* outSi = outArr->shapeInfo();
+      const LongType outOff = outArr->offset();
+      const bool fastValidHit =
+          rec.valid && rec.coneHash == pureShapePreReplayConeHash &&
           rec.db == outBuf && rec.primaryPtr != nullptr &&
           rec.primaryPtr == outBuf->primary() &&
-          rec.lenInBytes == outBuf->getLenInBytes()) {
+          rec.lenInBytes == outBuf->getLenInBytes() &&
+          rec.shapeInfo == outSi && rec.offset == outOff;
+      if (fastValidHit) {
         if (!outBuf->isPrimaryActual()) {
           outBuf->readPrimary();
         }
-      } else {
-        rec.pendingConeHash = pureShapePreReplayConeHash;
-        rec.pendingDb = outBuf;
-        rec.pendingPrimaryPtr = outBuf->primary();
-        rec.pendingLenInBytes = outBuf->getLenInBytes();
-        rec.valid = false;
+        continue;
       }
-    } else {
-      rec.valid = false;
-      rec.pendingConeHash = 0;
+      if (outSi != nullptr && ArrayOptions::arrayType(outSi) != ArrayType::EMPTY &&
+          !outArr->isView() && outOff == 0 && shape::length(outSi) <= 64) {
+        if (rec.valid && rec.coneHash == pureShapePreReplayConeHash &&
+            rec.db == outBuf && rec.primaryPtr != nullptr &&
+            rec.primaryPtr == outBuf->primary() &&
+            rec.lenInBytes == outBuf->getLenInBytes()) {
+          rec.shapeInfo = outSi;
+          rec.offset = outOff;
+          if (!outBuf->isPrimaryActual()) {
+            outBuf->readPrimary();
+          }
+        } else {
+          rec.pendingConeHash = pureShapePreReplayConeHash;
+          rec.pendingDb = outBuf;
+          rec.pendingPrimaryPtr = outBuf->primary();
+          rec.pendingLenInBytes = outBuf->getLenInBytes();
+          rec.pendingShapeInfo = outSi;
+          rec.pendingOffset = outOff;
+          rec.valid = false;
+        }
+        continue;
+      }
     }
+    rec.valid = false;
+    rec.pendingConeHash = 0;
   }
 }
 #endif
@@ -13467,6 +13561,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
             rec.db = syncedBuf;
             rec.primaryPtr = syncedBuf->primary();
             rec.lenInBytes = syncedBuf->getLenInBytes();
+            rec.shapeInfo = rec.pendingShapeInfo;
+            rec.offset = rec.pendingOffset;
             rec.coneHash = rec.pendingConeHash;
             rec.valid = true;
           }

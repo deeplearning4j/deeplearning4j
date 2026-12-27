@@ -38,6 +38,10 @@ void clearBuildSegmentsShapeMemoResolved();
 }  // namespace kernelspec
 
 namespace graph {
+const kernelspec::SlotDescriptor* describeLaneSlotConstPtr_(
+    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
+    int slotIndex, int totalSlots, kernelspec::SlotDescriptor& ownedOut);
+
 namespace {
 
 // Scoped per-thread admission memo active ONLY for the duration of one
@@ -816,67 +820,132 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
   }
 }
 
+constexpr size_t kMaxPersistentRowDispatchCacheEntries = 512;
+constexpr size_t kMaxPersistentRowDispatchCacheBytes = 4 * 1024 * 1024;
+
+struct PersistentRowDispatchCache {
+  std::mutex mutex;
+  uint64_t oracleStamp = 0;
+  size_t totalKeyBytes = 0;
+  std::unordered_map<std::string, kernelspec::RowDispatch> entries;
+};
+
+PersistentRowDispatchCache& persistentRowDispatchCache() {
+  static auto* cache = new PersistentRowDispatchCache();
+  return *cache;
+}
+
+void buildPersistentRowDispatchKeyInto(const kernelspec::DeviceProfile& dev, const char* rawData,
+                                       size_t rawLen, std::string& out) {
+  const std::string devKey = dev.profileKey();
+  const uint8_t recStatus = kernelspec::dispatchRecordsKernelStatus(dev) ? 1 : 0;
+  const size_t devLen = devKey.size();
+  out.clear();
+  out.reserve(sizeof(devLen) + devLen + sizeof(recStatus) + rawLen);
+  out.append(reinterpret_cast<const char*>(&devLen), sizeof(devLen));
+  out.append(devKey.data(), devLen);
+  out.append(reinterpret_cast<const char*>(&recStatus), sizeof(recStatus));
+  out.append(rawData, rawLen);
+}
+
+void remapCachedRowDispatchIds_(const kernelspec::SlotDescriptor& described,
+                                kernelspec::RowDispatch& dst) {
+  std::pair<LongType, LongType> idMap[32];
+  size_t idMapCount = 0;
+  auto recordIdMap = [&](LongType oldId, LongType newId) {
+    if (oldId == newId) return;
+    for (size_t k = 0; k < idMapCount; ++k) {
+      if (idMap[k].first == oldId) return;
+    }
+    if (idMapCount < 32) {
+      idMap[idMapCount++] = {oldId, newId};
+    }
+  };
+  for (size_t i = 0; i < described.inputs.size(); ++i) {
+    recordIdMap(dst.slot.inputs[i].id, described.inputs[i].id);
+    dst.slot.inputs[i].id = described.inputs[i].id;
+  }
+  for (size_t o = 0; o < described.outputs.size(); ++o) {
+    recordIdMap(dst.slot.outputs[o].id, described.outputs[o].id);
+    dst.slot.outputs[o].id = described.outputs[o].id;
+  }
+  if (idMapCount > 0 && !dst.matmulParts.empty()) {
+    auto remapSlotIds = [&](auto&& self, kernelspec::RowDispatch& part) -> void {
+      for (kernelspec::SlotOperand& inOp : part.slot.inputs) {
+        for (size_t k = 0; k < idMapCount; ++k) {
+          if (inOp.id == idMap[k].first) {
+            inOp.id = idMap[k].second;
+            break;
+          }
+        }
+      }
+      for (kernelspec::SlotOperand& outOp : part.slot.outputs) {
+        for (size_t k = 0; k < idMapCount; ++k) {
+          if (outOp.id == idMap[k].first) {
+            outOp.id = idMap[k].second;
+            break;
+          }
+        }
+      }
+      for (kernelspec::RowDispatch& sub : part.matmulParts) {
+        self(self, sub);
+      }
+    };
+    for (kernelspec::RowDispatch& part : dst.matmulParts) {
+      remapSlotIds(remapSlotIds, part);
+    }
+  }
+  dst.slot.fusedChain = described.fusedChain;
+  dst.slot.device = described.device;
+}
+
 void dispatchDescribedSlotMemoizedInto(
     const kernelspec::SlotDescriptor& described,
     std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
-    kernelspec::RowDispatch& dst) {
+    kernelspec::RowDispatch& dst, bool populateLocalMemo = true) {
+  const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
   if (eligible) {
-    if (keyPrefix != nullptr && !keyPrefix->empty()) {
+    if (prefixLen > 0) {
       keyBuf.insert(0, *keyPrefix);
     }
-    auto it = dispatchMemo.find(keyBuf);
-    if (it != dispatchMemo.end()) {
-      copyActiveRowDispatchRuns_(it->second, dst);
-      std::pair<LongType, LongType> idMap[32];
-      size_t idMapCount = 0;
-      auto recordIdMap = [&](LongType oldId, LongType newId) {
-        if (oldId == newId) return;
-        for (size_t k = 0; k < idMapCount; ++k) {
-          if (idMap[k].first == oldId) return;
-        }
-        if (idMapCount < 32) {
-          idMap[idMapCount++] = {oldId, newId};
-        }
-      };
-      for (size_t i = 0; i < described.inputs.size(); ++i) {
-        recordIdMap(dst.slot.inputs[i].id, described.inputs[i].id);
-        dst.slot.inputs[i].id = described.inputs[i].id;
+    if (populateLocalMemo || !dispatchMemo.empty()) {
+      auto it = dispatchMemo.find(keyBuf);
+      if (it != dispatchMemo.end()) {
+        copyActiveRowDispatchRuns_(it->second, dst);
+        remapCachedRowDispatchIds_(described, dst);
+        return;
       }
-      for (size_t o = 0; o < described.outputs.size(); ++o) {
-        recordIdMap(dst.slot.outputs[o].id, described.outputs[o].id);
-        dst.slot.outputs[o].id = described.outputs[o].id;
-      }
-      if (idMapCount > 0 && !dst.matmulParts.empty()) {
-        auto remapSlotIds = [&](auto&& self, kernelspec::RowDispatch& part) -> void {
-          for (kernelspec::SlotOperand& inOp : part.slot.inputs) {
-            for (size_t k = 0; k < idMapCount; ++k) {
-              if (inOp.id == idMap[k].first) {
-                inOp.id = idMap[k].second;
-                break;
-              }
-            }
-          }
-          for (kernelspec::SlotOperand& outOp : part.slot.outputs) {
-            for (size_t k = 0; k < idMapCount; ++k) {
-              if (outOp.id == idMap[k].first) {
-                outOp.id = idMap[k].second;
-                break;
-              }
-            }
-          }
-          for (kernelspec::RowDispatch& sub : part.matmulParts) {
-            self(self, sub);
-          }
-        };
-        for (kernelspec::RowDispatch& part : dst.matmulParts) {
-          remapSlotIds(remapSlotIds, part);
-        }
-      }
-      dst.slot.fusedChain = described.fusedChain;
-      return;
     }
   }
+
+  const bool usePersistent =
+      eligible && described.resolvedRow == nullptr && kernelspec::probeDepth() == 0 &&
+      !kernelspec::kernelSpecCensusAbsorbsDefect() &&
+      kernelspec::boundEmissionOracleTape() == nullptr &&
+      described.compilation.artifactOutputDirectory.empty();
+  thread_local std::string persistentDispatchKeyBuf;
+  uint64_t stamp = 0;
+  if (usePersistent) {
+    buildPersistentRowDispatchKeyInto(described.device, keyBuf.data() + prefixLen,
+                                      keyBuf.size() - prefixLen, persistentDispatchKeyBuf);
+    stamp = kernelspec::emissionOracleStamp();
+    auto& pcache = persistentRowDispatchCache();
+    std::lock_guard<std::mutex> lock(pcache.mutex);
+    if (pcache.oracleStamp != stamp) {
+      pcache.entries.clear();
+      pcache.totalKeyBytes = 0;
+      pcache.oracleStamp = stamp;
+    } else {
+      auto pit = pcache.entries.find(persistentDispatchKeyBuf);
+      if (pit != pcache.entries.end()) {
+        copyActiveRowDispatchRuns_(pit->second, dst);
+        remapCachedRowDispatchIds_(described, dst);
+        return;
+      }
+    }
+  }
+
   dst = kernelspec::dispatchSlot(described);
   if (eligible && dst.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE &&
       dst.slot.inputs.size() == described.inputs.size() &&
@@ -895,9 +964,31 @@ void dispatchDescribedSlotMemoizedInto(
       return true;
     };
     if (hasPureRuntimeState(hasPureRuntimeState, dst)) {
-      auto [insIt, inserted] = dispatchMemo.emplace(std::piecewise_construct, std::forward_as_tuple(keyBuf),
-                                                    std::forward_as_tuple());
-      if (inserted) copyActiveRowDispatchRuns_(dst, insIt->second);
+      if (usePersistent && !persistentDispatchKeyBuf.empty()) {
+        auto& pcache = persistentRowDispatchCache();
+        std::lock_guard<std::mutex> lock(pcache.mutex);
+        if (pcache.oracleStamp == stamp) {
+          if (pcache.entries.size() >= kMaxPersistentRowDispatchCacheEntries ||
+              pcache.totalKeyBytes + persistentDispatchKeyBuf.size() > kMaxPersistentRowDispatchCacheBytes) {
+            pcache.entries.clear();
+            pcache.totalKeyBytes = 0;
+          }
+          if (persistentDispatchKeyBuf.size() <= kMaxPersistentRowDispatchCacheBytes) {
+            auto [pins, pinserted] = pcache.entries.emplace(
+                std::piecewise_construct, std::forward_as_tuple(persistentDispatchKeyBuf),
+                std::forward_as_tuple());
+            if (pinserted) {
+              copyActiveRowDispatchRuns_(dst, pins->second);
+              pcache.totalKeyBytes += persistentDispatchKeyBuf.size();
+            }
+          }
+        }
+      }
+      if (populateLocalMemo) {
+        auto [insIt, inserted] = dispatchMemo.emplace(std::piecewise_construct, std::forward_as_tuple(keyBuf),
+                                                      std::forward_as_tuple());
+        if (inserted) copyActiveRowDispatchRuns_(dst, insIt->second);
+      }
     }
   }
 }
@@ -914,10 +1005,14 @@ kernelspec::RowDispatch dispatchDescribedSlotMemoized(
 void dispatchLaneSlotMemoizedInto(
     const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
     int slotIndex, int totalSlots, std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
-    std::string& keyBuf, const std::string* keyPrefix, kernelspec::RowDispatch& dst) {
-  kernelspec::SlotDescriptor described = describeLaneSlot(device, request, slots, slotIndex, totalSlots);
+    std::string& keyBuf, const std::string* keyPrefix, kernelspec::RowDispatch& dst,
+    bool populateLocalMemo = true) {
+  kernelspec::SlotDescriptor describedOwned;
+  const kernelspec::SlotDescriptor& described =
+      *describeLaneSlotConstPtr_(device, request, slots, slotIndex, totalSlots, describedOwned);
   const bool eligible = buildLaneSlotDescKey(described, keyBuf);
-  dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, keyPrefix, dst);
+  dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, keyPrefix, dst,
+                                    populateLocalMemo);
 }
 
 kernelspec::RowDispatch dispatchLaneSlotMemoized(
@@ -3447,8 +3542,12 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
           computes[at] = entry.nativeRegion ? 0 : 1;
         }
       } else if (useStructuralMemo && haveLaneTables) {
+        const bool populateLocalDispatch =
+            !(kernelspec::probeDepth() == 0 && !censusMode &&
+              kernelspec::boundEmissionOracleTape() == nullptr &&
+              request.artifactOutputDirectory.empty());
         dispatchLaneSlotMemoizedInto(device, request, slots, s, readableTotal, dispatchMemoRef, descKeyBuf, nullptr,
-                                     members[at]);
+                                     members[at], populateLocalDispatch);
         bool nativeRegion = false;
         rejections[at] = admitSlotMemberOnLaneMemoized(
             laneTables, members[at], slots[s], &nativeRegion, probeMemoRef, probeKeyBuf, nullptr);
