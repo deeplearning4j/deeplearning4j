@@ -5674,20 +5674,54 @@ bool kernelCoverageProbeOutputIsBool(const KernelSpec* row) {
 }
 
 namespace {
-// The wrapper op a LEGACY row's (family, opNum) tuple runs: graph::newLegacySlotOp, the same resolution slot-by-slot
-// execution, the native reference and rowCallOutputs use. Null for a row that is not LEGACY and for a family with no
-// wrapper (the typed integer families). Owns the wrapper for the scope that builds it.
-struct LegacyWrapperHandle {
-  sd::ops::DeclarableOp* op;
-  explicit LegacyWrapperHandle(const KernelSpec* row)
-      : op(row != nullptr && row->identity == KernelIdentityKind::LEGACY && row->legacyFamily != graph::LEGACY_NOT_SET &&
-                   row->legacyOpNum >= 0
-               ? graph::newLegacySlotOp(row->legacyFamily, row->legacyOpNum)
-               : nullptr) {}
-  ~LegacyWrapperHandle() { delete op; }
-  LegacyWrapperHandle(const LegacyWrapperHandle&) = delete;
-  LegacyWrapperHandle& operator=(const LegacyWrapperHandle&) = delete;
-};
+// Cached immutable legacy wrapper op per (family, opNum) so startup signature synthesis
+// and dtype-mask sweeps do not construct/destroy hundreds of LegacyTransformStrictOp +
+// OpDescriptor + std::mutex instances per op.
+sd::ops::OpDescriptor* cachedLegacyWrapperDescriptor(const KernelSpec* row) {
+  if (row == nullptr || row->identity != KernelIdentityKind::LEGACY ||
+      row->legacyFamily == graph::LEGACY_NOT_SET || row->legacyOpNum < 0) {
+    return nullptr;
+  }
+  const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(row->legacyFamily)) << 32) |
+                       static_cast<uint32_t>(row->legacyOpNum);
+  static std::mutex cacheMutex;
+  // Intentionally heap-allocated and immortal to avoid static-teardown ordering issues.
+  static auto* cache = new std::unordered_map<uint64_t, sd::ops::DeclarableOp*>();
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    const auto it = cache->find(key);
+    if (it != cache->end()) {
+      return it->second != nullptr ? it->second->getOpDescriptor() : nullptr;
+    }
+  }
+  sd::ops::DeclarableOp* created = graph::newLegacySlotOp(row->legacyFamily, row->legacyOpNum);
+  sd::ops::DeclarableOp* canonical = created;
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    auto [it, inserted] = cache->emplace(key, created);
+    if (!inserted) {
+      canonical = it->second;
+    } else {
+      created = nullptr;
+    }
+  }
+  delete created;
+  return canonical != nullptr ? canonical->getOpDescriptor() : nullptr;
+}
+
+DataType legacyConvertedOutputTypeWithDescriptor(sd::ops::OpDescriptor* descriptor,
+                                                 const std::vector<DataType>& inputs) {
+  if (inputs.empty() || descriptor == nullptr || !descriptor->hasValueInputs()) return DataType::UNKNOWN;
+  for (size_t i = 0; i < inputs.size(); ++i)
+    if (!descriptor->checkInputMatch(static_cast<int>(i), inputs[i])) return DataType::UNKNOWN;
+  static const std::vector<bool> noBArgs;
+  const DataType output = sd::ops::pickOutputDataType(*descriptor, 0, inputs[0], inputs, noBArgs);
+  if (output == inputs[0] || !DataTypeUtils::isR(output)) return DataType::UNKNOWN;
+  return sd::ops::admitOutputDataType(*descriptor, 0, output, inputs[0], inputs) ==
+                 sd::ops::OutputDataTypeAdmission::ADMITTED
+             ? output
+             : DataType::UNKNOWN;
+}
 
 // The floating type a LEGACY wrapper that declares VALUE inputs allocates for a call whose input dtypes are
 // `inputs`, and converts its input to. UNKNOWN when the wrapper is no such conversion: no wrapper, no VALUE
@@ -5699,19 +5733,7 @@ struct LegacyWrapperHandle {
 // every input and admitOutputDataType at output 0. Nothing here names a family or an opNum.
 DataType legacyConvertedOutputType(const KernelSpec* row, const std::vector<DataType>& inputs) {
   if (inputs.empty()) return DataType::UNKNOWN;
-  LegacyWrapperHandle wrapper(row);
-  if (wrapper.op == nullptr) return DataType::UNKNOWN;
-  sd::ops::OpDescriptor* descriptor = wrapper.op->getOpDescriptor();
-  if (descriptor == nullptr || !descriptor->hasValueInputs()) return DataType::UNKNOWN;
-  for (size_t i = 0; i < inputs.size(); ++i)
-    if (!descriptor->checkInputMatch(static_cast<int>(i), inputs[i])) return DataType::UNKNOWN;
-  const std::vector<bool> noBArgs;
-  const DataType output = sd::ops::pickOutputDataType(*descriptor, 0, inputs[0], inputs, noBArgs);
-  if (output == inputs[0] || !DataTypeUtils::isR(output)) return DataType::UNKNOWN;
-  return sd::ops::admitOutputDataType(*descriptor, 0, output, inputs[0], inputs) ==
-                 sd::ops::OutputDataTypeAdmission::ADMITTED
-             ? output
-             : DataType::UNKNOWN;
+  return legacyConvertedOutputTypeWithDescriptor(cachedLegacyWrapperDescriptor(row), inputs);
 }
 
 // The dtype bits a LEGACY row's wrapper converts to a floating output (legacyConvertedOutputType at every
@@ -5728,10 +5750,16 @@ uint32_t legacyConvertedInputDtypeMask(const KernelSpec* row) {
     if (found != cache.end()) return found->second;
   }
   uint32_t mask = 0;
-  for (const auto& bit : kernelDTypeBitNames()) {
-    const DataType dt = kernelDTypeBitToDataType(bit.first);
-    if (dt != DataType::UNKNOWN && legacyConvertedOutputType(row, std::vector<DataType>{dt}) != DataType::UNKNOWN)
-      mask |= bit.first;
+  sd::ops::OpDescriptor* descriptor = cachedLegacyWrapperDescriptor(row);
+  if (descriptor != nullptr && descriptor->hasValueInputs()) {
+    std::vector<DataType> singleInput(1, DataType::UNKNOWN);
+    for (const auto& bit : kernelDTypeBitNames()) {
+      const DataType dt = kernelDTypeBitToDataType(bit.first);
+      if (dt == DataType::UNKNOWN) continue;
+      singleInput[0] = dt;
+      if (legacyConvertedOutputTypeWithDescriptor(descriptor, singleInput) != DataType::UNKNOWN)
+        mask |= bit.first;
+    }
   }
   std::lock_guard<std::mutex> lock(cacheMutex);
   cache.emplace(key, mask);
@@ -5821,8 +5849,20 @@ DataType resolveProbeOutputType(const KernelSpec* row, const std::vector<DataTyp
     }
     // Check native FP8-legalized signatures in the exact order kernelSpecContractReport()
     // appends them, so FP8 calls (e.g. Log1p on FLOAT8) resolve identically to Java.
-    for (const auto& sig : nativeLegalizedContractSignatures(effective)) {
-      if (resolveFromSignature(sig, resolved)) return resolved;
+    // Every derived signature from nativeLegalizedContractSignatures() either pins at least
+    // one input to KDT_FP8_TYPES or leaves inputs identical to an own signature already checked
+    // above, so non-FP8 calls can never match and skip the FP8 legalization oracle completely.
+    bool anyFp8Input = false;
+    for (const DataType dt : inputs) {
+      if ((kernelDTypeBit(dt) & static_cast<uint32_t>(KDT_FP8_TYPES)) != 0) {
+        anyFp8Input = true;
+        break;
+      }
+    }
+    if (anyFp8Input) {
+      for (const auto& sig : nativeLegalizedContractSignatures(effective)) {
+        if (resolveFromSignature(sig, resolved)) return resolved;
+      }
     }
   }
   // No signature covers this call -- most often a body-less structural row

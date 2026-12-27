@@ -25790,6 +25790,14 @@ RowGraph rowGraphWithTypeCasts(const RowGraph& graph, const SlotDescriptor& call
 
 RowGraph rowGraphWithInputCasts(const RowGraph& graph, const SlotDescriptor& call, const std::vector<bool>& converted,
                                 DataType type) {
+  bool anyConverted = false;
+  for (bool c : converted) {
+    if (c) {
+      anyConverted = true;
+      break;
+    }
+  }
+  if (!anyConverted || type == DataType::UNKNOWN) return graph;
   std::vector<DataType> inputTargets(converted.size(), DataType::UNKNOWN);
   for (size_t i = 0; i < converted.size(); ++i)
     if (converted[i]) inputTargets[i] = type;
@@ -26017,7 +26025,8 @@ RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, cons
   }
 
   RowGraph bound;
-  const RowGraph& typed = rowGraphBindOperandTypes(graph, inputTypes, outputTypes, bound) ? bound : graph;
+  const bool isBound = rowGraphBindOperandTypes(graph, inputTypes, outputTypes, bound);
+  const RowGraph& typed = isBound ? bound : graph;
   const ValueInputConversion conversion = rowGraphValueInputConversion(typed, call, inputTypes, outputType);
   // Mirror DeclarableOp.cpp ValueInputDtypeGuard: when VALUE inputs widen to a floating compute type
   // `conversion.type`, any strictly narrower floating output is staged at `conversion.type` and rounded
@@ -26051,6 +26060,19 @@ RowGraph rowGraphForCall(const RowGraph& graph, const SlotDescriptor& call, cons
           rowGraphBindOperandTypes(graph, carriedInputs, carriedOutputs, stagedBound) ? stagedBound : graph;
       return rowGraphWithTypeCasts(stagedTyped, call, inputCastTargets, outputCastTargets);
     }
+  }
+  bool anyConverted = false;
+  if (conversion.type != DataType::UNKNOWN) {
+    for (bool c : conversion.converted) {
+      if (c) {
+        anyConverted = true;
+        break;
+      }
+    }
+  }
+  if (!anyConverted) {
+    if (isBound) return bound;
+    return graph;
   }
   return rowGraphWithInputCasts(typed, call, conversion.converted, conversion.type);
 }
