@@ -8271,6 +8271,11 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     if (pinsValid) {
       if (snap->allShapeBufsNonNull) {
         for (int e = 0; e < count; e++) {
+#if defined(__GNUC__) || defined(__clang__)
+          if (e + 4 < count && externalInputs[e + 4] != nullptr) {
+            __builtin_prefetch(externalInputs[e + 4], 0, 0);
+          }
+#endif
           const auto& h = hotData[e];
           NDArray* arr = externalInputs[e];
           if (arr != h.arr) {
@@ -8287,6 +8292,11 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         }
       } else {
         for (int e = 0; e < count; e++) {
+#if defined(__GNUC__) || defined(__clang__)
+          if (e + 4 < count && externalInputs[e + 4] != nullptr) {
+            __builtin_prefetch(externalInputs[e + 4], 0, 0);
+          }
+#endif
           const auto& h = hotData[e];
           NDArray* arr = externalInputs[e];
           if (arr != h.arr) {

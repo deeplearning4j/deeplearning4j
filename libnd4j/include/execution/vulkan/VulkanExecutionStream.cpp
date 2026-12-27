@@ -197,6 +197,9 @@ void vulkanFlushTransferBatchesForDevice(int deviceId) {
 
 namespace {
 
+std::atomic<bool> g_anyCurrentStreamSet{false};
+std::atomic<VulkanExecutionStream*> g_defaultExecution0{nullptr};
+std::atomic<VulkanExecutionStream*> g_defaultCopy0{nullptr};
 thread_local VulkanExecutionStream* currentExecutionStream = nullptr;
 
 std::mutex transportErrorsMutex;
@@ -723,6 +726,25 @@ VulkanExecutionStream* VulkanExecutionStream::claimRetired(int deviceId) {
 VulkanExecutionStream* VulkanExecutionStream::lookup(void* opaque, bool includeDestroyed) {
   if (opaque == nullptr) return nullptr;
   auto* candidate = reinterpret_cast<VulkanExecutionStream*>(opaque);
+  if (!includeDestroyed) {
+    const uint64_t seq1 = g_activeStreamSeq.load(std::memory_order_acquire);
+    if ((seq1 & 1ULL) == 0ULL) {
+      const int count = g_fastActiveStreamCount.load(std::memory_order_relaxed);
+      if (count >= 0 && count <= kFastActiveStreamCap) {
+        bool found = false;
+        for (int i = 0; i < count; ++i) {
+          if (g_fastActiveStreams[i].load(std::memory_order_relaxed) == candidate) {
+            found = true;
+            break;
+          }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_activeStreamSeq.load(std::memory_order_relaxed) == seq1) {
+          return found ? candidate : nullptr;
+        }
+      }
+    }
+  }
   std::lock_guard<std::mutex> guard(registryMutex_);
   const auto& registry = includeDestroyed ? allStreams_ : activeStreams_;
   return registry.find(candidate) == registry.end() ? nullptr : candidate;
@@ -736,9 +758,12 @@ VulkanExecutionStream* VulkanExecutionStream::fromOpaque(void* opaque, bool allo
 }
 
 VulkanExecutionStream* VulkanExecutionStream::currentOrDefault(int deviceId) {
-  if (currentExecutionStream != nullptr && currentExecutionStream->isActive() &&
-      (deviceId < 0 || currentExecutionStream->deviceId() == deviceId)) {
-    return currentExecutionStream;
+  if (g_anyCurrentStreamSet.load(std::memory_order_relaxed)) {
+    VulkanExecutionStream* cur = currentExecutionStream;
+    if (cur != nullptr && cur->isActive() &&
+        (deviceId < 0 || cur->deviceId() == deviceId)) {
+      return cur;
+    }
   }
   const int resolvedDevice =
       deviceId >= 0 ? deviceId : VulkanDeviceManager::currentDeviceId();
@@ -746,9 +771,20 @@ VulkanExecutionStream* VulkanExecutionStream::currentOrDefault(int deviceId) {
 }
 
 VulkanExecutionStream* VulkanExecutionStream::setCurrent(VulkanExecutionStream* stream) {
-  if (stream != nullptr && !stream->isActive()) return currentExecutionStream;
+  if (stream != nullptr) {
+    if (!stream->isActive()) {
+      return g_anyCurrentStreamSet.load(std::memory_order_relaxed) ? currentExecutionStream : nullptr;
+    }
+    g_anyCurrentStreamSet.store(true, std::memory_order_relaxed);
+    VulkanExecutionStream* previous = currentExecutionStream;
+    currentExecutionStream = stream;
+    return previous;
+  }
+  if (!g_anyCurrentStreamSet.load(std::memory_order_relaxed)) {
+    return nullptr;
+  }
   VulkanExecutionStream* previous = currentExecutionStream;
-  currentExecutionStream = stream;
+  currentExecutionStream = nullptr;
   return previous;
 }
 
@@ -831,9 +867,19 @@ bool VulkanExecutionStream::canReadDirectly(const VulkanAllocRecord& source, int
 }
 
 VulkanExecutionStream* VulkanExecutionStream::defaultExecution(int deviceId) {
+  if (deviceId == 0) {
+    if (auto* cached = g_defaultExecution0.load(std::memory_order_acquire)) {
+      return cached;
+    }
+  }
   std::lock_guard<std::mutex> guard(registryMutex_);
   auto it = defaultExecutionStreams_.find(deviceId);
-  if (it != defaultExecutionStreams_.end()) return it->second;
+  if (it != defaultExecutionStreams_.end()) {
+    if (deviceId == 0 && it->second != nullptr) {
+      g_defaultExecution0.store(it->second, std::memory_order_release);
+    }
+    return it->second;
+  }
 
   auto* created = new VulkanExecutionStream(deviceId, true);
   if (!created->initialize()) {
@@ -845,13 +891,26 @@ VulkanExecutionStream* VulkanExecutionStream::defaultExecution(int deviceId) {
   publishActiveStreamSnapshotLocked(activeStreams_);
   ownedStreams_.push_back(created);
   defaultExecutionStreams_[deviceId] = created;
+  if (deviceId == 0) {
+    g_defaultExecution0.store(created, std::memory_order_release);
+  }
   return created;
 }
 
 VulkanExecutionStream* VulkanExecutionStream::defaultCopy(int deviceId) {
+  if (deviceId == 0) {
+    if (auto* cached = g_defaultCopy0.load(std::memory_order_acquire)) {
+      return cached;
+    }
+  }
   std::lock_guard<std::mutex> guard(registryMutex_);
   auto it = defaultCopyStreams_.find(deviceId);
-  if (it != defaultCopyStreams_.end()) return it->second;
+  if (it != defaultCopyStreams_.end()) {
+    if (deviceId == 0 && it->second != nullptr) {
+      g_defaultCopy0.store(it->second, std::memory_order_release);
+    }
+    return it->second;
+  }
 
   auto* created = new VulkanExecutionStream(deviceId, true);
   if (!created->initialize()) {
@@ -863,6 +922,9 @@ VulkanExecutionStream* VulkanExecutionStream::defaultCopy(int deviceId) {
   publishActiveStreamSnapshotLocked(activeStreams_);
   ownedStreams_.push_back(created);
   defaultCopyStreams_[deviceId] = created;
+  if (deviceId == 0) {
+    g_defaultCopy0.store(created, std::memory_order_release);
+  }
   return created;
 }
 
@@ -916,6 +978,8 @@ void VulkanExecutionStream::destroyAll() {
     retiredStreams_.clear();
     defaultExecutionStreams_.clear();
     defaultCopyStreams_.clear();
+    g_defaultExecution0.store(nullptr, std::memory_order_release);
+    g_defaultCopy0.store(nullptr, std::memory_order_release);
     owned.swap(ownedStreams_);
   }
   currentExecutionStream = nullptr;
@@ -2607,7 +2671,8 @@ bool VulkanExecutionStream::retireAllocation(void* ptr, uint64_t generation) {
   // settled here without touching any live allocation.
   if (generation != 0 && pool.consumeStaleOrInvalidated(ptr, generation)) return true;
   VulkanAllocRecord record;
-  if (!pool.queryRecord(ptr, record) || record.deviceId != deviceId_) return false;
+  VkDeviceSize interior = 0;
+  if (!pool.resolveRecord(ptr, record, interior) || interior != 0 || record.deviceId != deviceId_) return false;
   // Bind the deferred free to this identity: by the time it runs, the
   // address can only belong to this allocation or to nothing.
   const uint64_t identity = record.generation;

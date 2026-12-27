@@ -3600,11 +3600,32 @@ int32_t deadSelectBranchInRange(const ExprGraph& body, const ExprNode& select, d
 std::vector<uint8_t> rangeFoldedReachability(const ExprGraph& body, const std::vector<uint8_t>& baseReachable,
                                              double lo, double hiExclusive) {
   const size_t n = body.nodes().size();
+  const auto& nodes = body.nodes();
+  // Fast path: most expression bodies have no reachable SELECT whose branch folds
+  // in [lo, hiExclusive). Scan before allocating refs/children/toRemove so the common
+  // case does zero extra heap allocations.
+  bool anyFoldedSelect = false;
+  for (size_t i = 0; i < n; ++i) {
+    if (!baseReachable[i]) continue;
+    const ExprNode& node = nodes[i];
+    if (node.op != ExprOp::SELECT) continue;
+    const int32_t deadChild = deadSelectBranchInRange(body, node, lo, hiExclusive);
+    if (deadChild >= 0 && static_cast<size_t>(deadChild) < n && baseReachable[static_cast<size_t>(deadChild)]) {
+      anyFoldedSelect = true;
+      break;
+    }
+  }
+  if (!anyFoldedSelect) {
+    return baseReachable;
+  }
+
   std::vector<uint8_t> reachable = baseReachable;
   std::vector<int32_t> refs(n, 0);
+  std::vector<int32_t> children;
+  children.reserve(4);
   for (size_t i = 0; i < n; ++i) {
     if (!reachable[i]) continue;
-    std::vector<int32_t> children;
+    children.clear();
     appendBodyChildren(body, static_cast<int32_t>(i), children);
     for (int32_t c : children)
       if (static_cast<size_t>(c) < n) refs[static_cast<size_t>(c)]++;
@@ -3616,7 +3637,7 @@ std::vector<uint8_t> rangeFoldedReachability(const ExprGraph& body, const std::v
   std::vector<int32_t> toRemove;
   for (size_t i = 0; i < n; ++i) {
     if (!reachable[i]) continue;
-    const ExprNode& node = body.nodes()[i];
+    const ExprNode& node = nodes[i];
     if (node.op != ExprOp::SELECT) continue;
     const int32_t deadChild = deadSelectBranchInRange(body, node, lo, hiExclusive);
     if (deadChild < 0 || static_cast<size_t>(deadChild) >= n || !reachable[static_cast<size_t>(deadChild)]) continue;
@@ -3630,7 +3651,7 @@ std::vector<uint8_t> rangeFoldedReachability(const ExprGraph& body, const std::v
     toRemove.pop_back();
     if (idx < 0 || static_cast<size_t>(idx) >= n || !reachable[static_cast<size_t>(idx)]) continue;
     reachable[static_cast<size_t>(idx)] = 0;
-    std::vector<int32_t> children;
+    children.clear();
     appendBodyChildren(body, idx, children);
     for (int32_t c : children) {
       if (static_cast<size_t>(c) >= n) continue;

@@ -54,6 +54,7 @@
 #include <system/Environment.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -549,6 +550,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
               if (nonStagedDirectOk) {
                 const auto* extChecksData = dcPtr->extChecks.data();
                 for (int i = 0; i < numExternalInputs; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+                  if (i + 4 < numExternalInputs && externalInputs[i + 4] != nullptr) {
+                    __builtin_prefetch(externalInputs[i + 4], 0, 0);
+                  }
+#endif
                   const bool checkScan = !scanTokenMatches && readHereData[i] != 0;
                   const auto& ec = extChecksData[i];
                   const bool checkDirect = !directTokenMatches && nonStagedDirectOk && ec.isStaged == 0;
@@ -583,6 +589,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                 }
               } else if (!scanTokenMatches) {
                 for (int i = 0; i < numExternalInputs; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+                  if (i + 4 < numExternalInputs && externalInputs[i + 4] != nullptr) {
+                    __builtin_prefetch(externalInputs[i + 4], 0, 0);
+                  }
+#endif
                   if (readHereData[i] == 0) continue;
                   NDArray* input = externalInputs[i];
                   DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
@@ -714,7 +725,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         void* resident = input->dataBuffer()->special();
         entry.extSpecials[static_cast<size_t>(i)] = resident;
         VulkanAllocRecord record;
-        if (resident != nullptr && pool.queryRecord(resident, record)) {
+        VkDeviceSize interior = 0;
+        if (resident != nullptr && pool.resolveRecord(resident, record, interior)) {
           bandPresent[VulkanMemoryPool::generationBand(record.generation)] = true;
           if (record.deviceId != callerDevice) {
             spansDevices = true;
@@ -2092,6 +2104,32 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     }
   }
 
+  std::unordered_map<int, StagingHostMirrorEntry> localMirrors;
+  bool hasLocalMirrors = false;
+  bool localMirrorsDirty = false;
+  {
+    std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+    auto itPlan = stagingHostMirrorMap().find(this);
+    if (itPlan != stagingHostMirrorMap().end() && !itPlan->second.empty()) {
+      localMirrors = itPlan->second;
+      hasLocalMirrors = true;
+    }
+  }
+  struct MirrorWritebackGuard {
+    const NativeDynamicShapePlan* plan;
+    std::unordered_map<int, StagingHostMirrorEntry>& mirrors;
+    bool& dirty;
+    ~MirrorWritebackGuard() {
+      if (!dirty) return;
+      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+      if (mirrors.empty()) {
+        stagingHostMirrorMap().erase(plan);
+      } else {
+        stagingHostMirrorMap()[plan] = std::move(mirrors);
+      }
+    }
+  } mirrorWritebackGuard{this, localMirrors, localMirrorsDirty};
+
   for (int index : cachedVariableExtIndices_) {
     if (index < 0 || index >= numExt) continue;
     // No slot on this device reads the input; its consumer device stages it
@@ -2148,10 +2186,8 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       // bind; a source over different storage (an advancing offset, a dense dup
       // of a row view) is staged into it by logical elements, ordered on this
       // plan's stream -- CUDA's same restage.
-      {
-        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-        auto itMap = stagingHostMirrorMap().find(this);
-        if (itMap != stagingHostMirrorMap().end()) itMap->second.erase(index);
+      if (hasLocalMirrors && localMirrors.erase(index) > 0) {
+        localMirrorsDirty = true;
       }
       const bool directWrite = index < static_cast<int>(deviceWritePending_.size()) &&
                                deviceWritePending_[index];
@@ -2179,9 +2215,9 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     bool didDirectHostUpload = false;
     if (directWrite) {
       deviceWritePending_[index] = false;
-      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-      auto itMap = stagingHostMirrorMap().find(this);
-      if (itMap != stagingHostMirrorMap().end()) itMap->second.erase(index);
+      if (hasLocalMirrors && localMirrors.erase(index) > 0) {
+        localMirrorsDirty = true;
+      }
     } else {
       // Vulkan special pointers are allocation identities: copy the whole
       // backing storage, buffer start to buffer start. When the source is
@@ -2201,17 +2237,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
             stgDb->isPrimaryActual() && stgDb->primary() != nullptr &&
             stgDb->isSpecialActual()) {
           bool mirrorValid = false;
-          {
-            std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-            auto itPlan = stagingHostMirrorMap().find(this);
-            if (itPlan != stagingHostMirrorMap().end()) {
-              auto itIdx = itPlan->second.find(index);
-              if (itIdx != itPlan->second.end()) {
-                const StagingHostMirrorEntry& m = itIdx->second;
-                mirrorValid = (m.deviceId == device && m.stagingArr == staging &&
-                               m.stagingDb == stgDb && m.stagingSpecial == stgDb->special() &&
-                               m.writeTick == stgDb->lastWriteTick() && m.bytes == bytes);
-              }
+          if (hasLocalMirrors) {
+            auto itIdx = localMirrors.find(index);
+            if (itIdx != localMirrors.end()) {
+              const StagingHostMirrorEntry& m = itIdx->second;
+              mirrorValid = (m.deviceId == device && m.stagingArr == staging &&
+                             m.stagingDb == stgDb && m.stagingSpecial == stgDb->special() &&
+                             m.writeTick == stgDb->lastWriteTick() && m.bytes == bytes);
             }
           }
           if (mirrorValid) {
@@ -2247,11 +2279,10 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
                           diffBytes);
               stgDb->writeSpecial();
               stgDb->readPrimary();
-              {
-                std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-                stagingHostMirrorMap()[this][index] = {
-                    device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
-              }
+              localMirrors[index] = {
+                  device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
+              hasLocalMirrors = true;
+              localMirrorsDirty = true;
               deltaHandled = true;
             }
           }
@@ -2278,14 +2309,15 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           stgDb->isSpecialActual() && stgDb->special() != nullptr) {
         const size_t bytes = static_cast<size_t>(source->dataBuffer()->getLenInBytes());
         if (bytes > 0 && bytes <= 65536 && (bytes & 3) == 0) {
-          std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-          stagingHostMirrorMap()[this][index] = {
+          localMirrors[index] = {
               device, staging, stgDb, stgDb->special(), stgDb->lastWriteTick(), bytes};
+          hasLocalMirrors = true;
+          localMirrorsDirty = true;
         }
       } else {
-        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-        auto itMap = stagingHostMirrorMap().find(this);
-        if (itMap != stagingHostMirrorMap().end()) itMap->second.erase(index);
+        if (hasLocalMirrors && localMirrors.erase(index) > 0) {
+          localMirrorsDirty = true;
+        }
       }
     }
     effectiveExternals_[index] = staging;
@@ -2321,6 +2353,8 @@ struct VulkanExecStagingStamp {
   std::vector<VulkanExecStagingVarStamp> vars;
 };
 
+std::atomic<bool> g_anyExecStagingStampSet{false};
+
 VulkanExecStagingStamp& tlVulkanExecStagingStamp() {
   static thread_local VulkanExecStagingStamp stamp;
   return stamp;
@@ -2352,7 +2386,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   // whenever the caller's external table and every variable input's
   // content/staging lineage are unchanged. Applies in both SHAPES_FROZEN (plans
   // with dynamic segment boundaries like Piper) and REPLAYING.
-  if (stagingMaintainedThisExec_ &&
+  if (g_anyExecStagingStampSet.load(std::memory_order_relaxed) &&
+      stagingMaintainedThisExec_ &&
       effectiveExternals_ != nullptr &&
       activeStagingBuffers_ != nullptr &&
       activeStagingDevice_ == currentDevice &&
@@ -2509,12 +2544,15 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   const bool skipIntraExecStamp =
       diagTag != nullptr && std::strcmp(diagTag, "vulkan_frozen_fast_path") == 0;
   if (skipIntraExecStamp) {
-    tlVulkanExecStagingStamp().plan = nullptr;
+    if (g_anyExecStagingStampSet.load(std::memory_order_relaxed)) {
+      tlVulkanExecStagingStamp().plan = nullptr;
+    }
   } else if (stagingMaintainedThisExec_ &&
       effectiveExternals_ != nullptr &&
       activeStagingBuffers_ != nullptr &&
       activeStagingDevice_ == currentDevice &&
       !cachedVariableExtIndices_.empty()) {
+    g_anyExecStagingStampSet.store(true, std::memory_order_relaxed);
     auto& stamp = tlVulkanExecStagingStamp();
     stamp.plan = this;
     stamp.executeCount = executeCount_;
