@@ -14283,6 +14283,33 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
     }
   }
 
+#if defined(SD_VULKAN)
+  // On Vulkan, executeCount_ == 0 (planLifecycle_.isSlotBySlot()) is immediately
+  // followed in the same execute() call by AUTO_SEAL -> detectFrozenConstants() ->
+  // phaseCompile(). Compiling a BACKEND_REPLAY_HANDLE segment during warmup (after
+  // executeSegmentSlotBySlot has already satisfied this invocation) records a
+  // throwaway pre-seal command buffer that dropSegmentsCompiledBeforeFrozenConstants()
+  // immediately discards for any segment containing a frozen constant (e.g. Qwen3.5
+  // seg[0-726]), only for phaseCompile() to re-record it milliseconds later. Defer
+  // initial lowering straight to post-AUTO_SEAL phaseCompile().
+  if (warmedUpThisCall && planLifecycle_.isSlotBySlot() &&
+      !planLifecycle_.compilationDone && executeCount_ == 0 &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_SLOT_BY_SLOT &&
+      graphExecutionMode_ != GraphExecutionMode::GEM_SHAPE_INFERENCE_ONLY &&
+      !getResolvedGraphBackendExecutionPolicy().bypassCompiledExecution &&
+      seg.resolvedGraphBackend == nullptr && !seg.def.rangeHasDataDependentExtent &&
+      !admitted.empty() &&
+      admitted[0]->planningPolicy(request).artifactKind ==
+          GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE) {
+    DSP_DIAG(COMPILE,
+             "executeSegmentWithGraphBackend: deferred initial Vulkan replay compile of "
+             "seg[%d-%d] to post-AUTO_SEAL phaseCompile (warmedUpThisCall=1)",
+             seg.def.startSlot, seg.def.endSlot);
+    return DspExecutionResult(Status::OK, /*usedGraph=*/false,
+                              /*invocationSatisfiedByWarmup=*/true);
+  }
+#endif
+
   // Try each admitted backend in shared resolver order.
   for (size_t i = 0; i < admitted.size(); i++) {
     GraphBackend* backend = admitted[i];

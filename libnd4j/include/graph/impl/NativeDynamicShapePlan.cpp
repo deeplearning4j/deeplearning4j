@@ -17080,11 +17080,14 @@ bool NativeDynamicShapePlan::resegmentForFreeze(bool allowCaptureMemoryBudget, b
 
   // Only a graph-backend artifact survives the seal. A segment that already
   // failed keeps no state worth preserving (the rebuild gives it the retry a
-  // fresh segment gets), and a warmup capture is invalid once shapes freeze
-  // (see above), so either forces the rebuild.
+  // fresh segment gets), and a raw stream warmup capture (replayHandle without
+  // a resolved GraphBackend) is invalid once shapes freeze (see above), so
+  // either forces the rebuild.
   bool keepCandidate = keptUnchangedSegments != nullptr && !forceRebuild && !segments_.empty();
   for (const auto& seg : segments_) {
-    if (seg.exec.compilationFailed || seg.exec.replayHandle != nullptr ||
+    const bool hasRawWarmupCapture =
+        seg.exec.replayHandle != nullptr && seg.resolvedGraphBackend == nullptr;
+    if (seg.exec.compilationFailed || hasRawWarmupCapture ||
         !seg.exec.compositeReplaySchedule.mergedReplayHandles.empty() ||
         !seg.exec.compositeReplaySchedule.compositeReplayHandles.empty()) {
       keepCandidate = false;
@@ -17092,74 +17095,91 @@ bool NativeDynamicShapePlan::resegmentForFreeze(bool allowCaptureMemoryBudget, b
   }
 
   if (keepCandidate) {
-    // Fast path: when the plan already has a single full-plan GraphBackend
-    // segment admitted on live sources (e.g. from resolveProvisionalAdmissionIfNeeded),
-    // verify in O(numSlots) that every live output matches its cached shape with
-    // zero offset, no slot has a dynamic output size, and the total output
-    // footprint still fits within captureBudget. In that case buildSegments()
-    // cannot merge further (1 segment) or split (within budget, identical
-    // descriptors), so skip the redundant full-plan re-description & re-admission.
-    if (segments_.size() == 1 && !segmentsAdmittedWithoutSources_ && shapePrePassDone_ &&
-        numSlots_ > 0) {
-      const GraphSegment& onlySeg = segments_[0];
-      if (onlySeg.def.startSlot == 0 && onlySeg.def.endSlot == numSlots_ - 1 &&
-          onlySeg.resolvedGraphBackend != nullptr) {
+    // Fast path: when the plan already has a contiguous full-plan capturable
+    // segmentation admitted on live sources (e.g. from resolveProvisionalAdmissionIfNeeded,
+    // which already ran buildSegments(true) with shapePrePassDone_ == true and live
+    // lastExternalInputRecords_, or any 1-segment full-plan cover), verify in O(numSlots)
+    // that every live output matches its cached shape with zero offset, no slot has a
+    // dynamic output size, and every segment's live output footprint still fits within
+    // captureBudget. In that case re-running buildSegments() produces identical boundaries
+    // only to discard the duplicate rebuild, so skip the full-plan re-description & admission.
+    if (!segments_.empty() && (segments_.size() == 1 || numExternalInputs_ > 0) &&
+        !segmentsAdmittedWithoutSources_ && shapePrePassDone_ && numSlots_ > 0) {
+      bool contiguousResolvedCover =
+          segments_.front().def.startSlot == 0 &&
+          segments_.back().def.endSlot == numSlots_ - 1;
+      for (size_t idx = 0; contiguousResolvedCover && idx < segments_.size(); ++idx) {
+        const GraphSegment& seg = segments_[idx];
+        if (!seg.def.isCapturable || seg.def.endSlot < seg.def.startSlot) {
+          contiguousResolvedCover = false;
+          break;
+        }
+        if (idx > 0 && segments_[idx - 1].def.endSlot + 1 != seg.def.startSlot) {
+          contiguousResolvedCover = false;
+          break;
+        }
+      }
+      if (contiguousResolvedCover) {
         const size_t captureBudget =
             useCaptureMemoryBudget ? platformEstimateCaptureBudget() : SIZE_MAX;
-        size_t totalOutputBytes = 0;
-        bool unchangedSingleSegment = true;
-        for (int s = 0; s < numSlots_; ++s) {
-          const NativeSlot& slot = slots_[s];
-          if (slot.hasDynamicOutputSize()) {
-            unchangedSingleSegment = false;
-            break;
-          }
-          for (int k = 0; k < slot.wiring.numOutputs; ++k) {
-            const int outIdx =
-                slot.wiring.outputSlotIndices != nullptr ? slot.wiring.outputSlotIndices[k] : -1;
-            if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
-            NDArray* liveOut = outputSlots_ != nullptr ? outputSlots_[outIdx] : nullptr;
-            if (liveOut == nullptr) continue;
-            if (liveOut->offset() != 0) {
-              unchangedSingleSegment = false;
+        bool unchangedSegmentation = true;
+        for (const GraphSegment& seg : segments_) {
+          size_t segOutputBytes = 0;
+          for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
+            const NativeSlot& slot = slots_[s];
+            if (slot.hasDynamicOutputSize()) {
+              unchangedSegmentation = false;
               break;
             }
-            const LongType* liveInfo = liveOut->shapeInfo();
-            const LongType* cachedInfo =
-                static_cast<size_t>(k) < slot.shapeCache.cachedOutputShapes.size()
-                    ? slot.shapeCache.cachedOutputShapes[static_cast<size_t>(k)]
-                    : nullptr;
-            if (liveInfo == nullptr || cachedInfo == nullptr) {
-              unchangedSingleSegment = false;
-              break;
-            }
-            if (liveInfo != cachedInfo) {
-              const int liveLen = shape::shapeInfoLength(liveInfo);
-              if (liveLen != shape::shapeInfoLength(cachedInfo) ||
-                  std::memcmp(liveInfo, cachedInfo, static_cast<size_t>(liveLen) * sizeof(LongType)) != 0) {
-                unchangedSingleSegment = false;
+            for (int k = 0; k < slot.wiring.numOutputs; ++k) {
+              const int outIdx =
+                  slot.wiring.outputSlotIndices != nullptr ? slot.wiring.outputSlotIndices[k] : -1;
+              if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
+              NDArray* liveOut = outputSlots_ != nullptr ? outputSlots_[outIdx] : nullptr;
+              if (liveOut == nullptr) continue;
+              if (liveOut->offset() != 0) {
+                unchangedSegmentation = false;
                 break;
               }
-            }
-            if (useCaptureMemoryBudget) {
-              const size_t outBytes =
-                  static_cast<size_t>(liveOut->lengthOf()) * liveOut->sizeOfT();
-              if (outBytes > captureBudget || totalOutputBytes > captureBudget - outBytes) {
-                unchangedSingleSegment = false;
+              const LongType* liveInfo = liveOut->shapeInfo();
+              const LongType* cachedInfo =
+                  static_cast<size_t>(k) < slot.shapeCache.cachedOutputShapes.size()
+                      ? slot.shapeCache.cachedOutputShapes[static_cast<size_t>(k)]
+                      : nullptr;
+              if (liveInfo == nullptr || cachedInfo == nullptr) {
+                unchangedSegmentation = false;
                 break;
               }
-              totalOutputBytes += outBytes;
+              if (liveInfo != cachedInfo) {
+                if (ArrayOptions::dataType(liveInfo) != ArrayOptions::dataType(cachedInfo) ||
+                    shape::order(liveInfo) != shape::order(cachedInfo) ||
+                    !shape::shapeEquals(liveInfo, cachedInfo) ||
+                    !shape::strideEquals(liveInfo, cachedInfo)) {
+                  unchangedSegmentation = false;
+                  break;
+                }
+              }
+              if (useCaptureMemoryBudget) {
+                const size_t outBytes =
+                    static_cast<size_t>(liveOut->lengthOf()) * liveOut->sizeOfT();
+                if (outBytes > captureBudget || segOutputBytes > captureBudget - outBytes) {
+                  unchangedSegmentation = false;
+                  break;
+                }
+                segOutputBytes += outBytes;
+              }
             }
+            if (!unchangedSegmentation) break;
           }
-          if (!unchangedSingleSegment) break;
+          if (!unchangedSegmentation) break;
         }
-        if (unchangedSingleSegment) {
+        if (unchangedSegmentation) {
           refreshDynamicSegmentBoundaryAnalysis();
           for (auto& seg : segments_) {
             seg.exec.markArgsStale();
           }
           DSP_DIAG(SEGMENT,
-                   "RESEGMENT: %d -> %d segments unchanged (O(N) fast-path single full-plan segment "
+                   "RESEGMENT: %d -> %d segments unchanged (O(N) fast-path resolved full-plan cover "
                    "within captureBudget); kept existing segments and their compiled state "
                    "(captureMemoryBudget=%d)",
                    oldSegCount, static_cast<int>(segments_.size()),
