@@ -1447,6 +1447,8 @@ bool dspShouldDeferDynamicBoundaryPrecompile(
 void dspMarkSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const GraphSegment& seg,
                                  NativeSlot* slots, int numSlots, int totalOutputSlots,
                                  const int* reqSlots, int numReq, LongType shapeKey);
+bool dspHasStabilizedDriftShapeKey(const GraphSegment& seg, LongType segShapeKey,
+                                   GraphExecutionMode mode, uint64_t dispatchFp);
 
 void NativeDynamicShapePlan::platformPrecompileSegments(
     NDArray** externalInputs, int numExternalInputs) {
@@ -1490,6 +1492,7 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     }
     return false;
   };
+  const uint64_t currentDispatchFp = sd::config::DispatchEpoch::getInstance().fingerprint();
   for (auto& seg : segments_) {
     const GraphBackendRequest deferPreCheckRequest = makeSegmentGraphBackendRequest(seg);
     const bool deferDynamicPrecompile = dspShouldDeferDynamicBoundaryPrecompile(
@@ -1582,12 +1585,18 @@ void NativeDynamicShapePlan::platformPrecompileSegments(
     seg.def.shapeKeyState.recordComputed(segShapeKey);
 
     if (deferDynamicPrecompile) {
-      dspMarkSegmentDriftDeferred(this, seg, slots_, numSlots_, totalOutputSlots_,
-                                  requestedOutputSlotIndices_, numRequestedOutputs_, segShapeKey);
-      DSP_DIAG(COMPILE,
-               "DYNAMIC_DRIFT_PRECOMPILE_DEFERRED: seg[%d-%d] shapeKey=%lld — deferring Vulkan precompile until shape repeats",
-               seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
-      continue;
+      if (dspHasStabilizedDriftShapeKey(seg, segShapeKey, graphExecutionMode_, currentDispatchFp)) {
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_PRECOMPILE_STABILIZED_HIT: seg[%d-%d] shapeKey=%lld — loading cached Vulkan pipeline on init",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+      } else {
+        dspMarkSegmentDriftDeferred(this, seg, slots_, numSlots_, totalOutputSlots_,
+                                    requestedOutputSlotIndices_, numRequestedOutputs_, segShapeKey);
+        DSP_DIAG(COMPILE,
+                 "DYNAMIC_DRIFT_PRECOMPILE_DEFERRED: seg[%d-%d] shapeKey=%lld — deferring Vulkan precompile until shape repeats",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+        continue;
+      }
     }
 
     // Pre-grow data-dependent output buffers (e.g. Where/NonZero compaction)

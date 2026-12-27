@@ -19,6 +19,7 @@
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/kernelspec/RowDispatchTemplates.h>
 #include <graph/DspDiagnostics.h>
+#include <helpers/ContentDigest.h>
 #include <execution/OpIdentityKey.h>
 #include <system/config/RoutingPolicy.h>
 #include <graph/kernelspec/AttentionRegionMapping.h>
@@ -4065,12 +4066,30 @@ std::vector<std::string> routeVerdictTextFallbacks() {
 namespace {
 
 constexpr size_t kMaxRegisteredLaneAdmitCacheEntries = 4096;
+constexpr size_t kMaxRegisteredLaneAdmitCacheBytes = 8 * 1024 * 1024;
+constexpr size_t kMaxInlineRegisteredLaneAdmitKeyBytes = 1024;
+constexpr size_t kMaxThreadLocalRangeKeyCapacity = 1024 * 1024;
 
 struct RegisteredLaneAdmitCache {
   std::mutex mutex;
   uint64_t oracleStamp = 0;
+  size_t totalKeyBytes = 0;
   std::unordered_map<std::string, RouteVerdict> entries;
 };
+
+const std::string& makeBoundedRegisteredLaneCacheKey(const std::string& rawKey, std::string& digestBuf) {
+  if (rawKey.size() <= kMaxInlineRegisteredLaneAdmitKeyBytes) {
+    return rawKey;
+  }
+  digestBuf.clear();
+  digestBuf.reserve(88);
+  digestBuf.push_back('\x01');
+  digestBuf.append("S256:");
+  digestBuf.append(sd::sha256Hex(rawKey.data(), rawKey.size()));
+  digestBuf.push_back(':');
+  digestBuf.append(std::to_string(rawKey.size()));
+  return digestBuf;
+}
 
 RegisteredLaneAdmitCache& registeredLaneAdmitCache() {
   static auto* cache = new RegisteredLaneAdmitCache();
@@ -4320,7 +4339,16 @@ RouteVerdict admitRangeCached(const RegisteredLaneTables& entry, const std::vect
   }
   thread_local std::string rangeKeyBuf;
   if (!buildRegisteredLaneRangeAdmitKey(entry, members, segmentOutputs, rangeKeyBuf)) {
+    if (rangeKeyBuf.capacity() > kMaxThreadLocalRangeKeyCapacity) std::string().swap(rangeKeyBuf);
     return entry.admitRange(entry, members, segmentOutputs);
+  }
+  thread_local std::string boundedRangeKeyBuf;
+  const std::string& cacheKey = makeBoundedRegisteredLaneCacheKey(rangeKeyBuf, boundedRangeKeyBuf);
+  if (rangeKeyBuf.capacity() > kMaxThreadLocalRangeKeyCapacity) {
+    // Release multi-MB raw serialization scratch after hashing into the compact 80-byte key.
+    if (&cacheKey == &boundedRangeKeyBuf) {
+      std::string().swap(rangeKeyBuf);
+    }
   }
   const uint64_t stamp = emissionOracleStamp();
   auto& cache = registeredLaneRangeAdmitCache();
@@ -4328,9 +4356,10 @@ RouteVerdict admitRangeCached(const RegisteredLaneTables& entry, const std::vect
     std::lock_guard<std::mutex> lock(cache.mutex);
     if (cache.oracleStamp != stamp) {
       cache.entries.clear();
+      cache.totalKeyBytes = 0;
       cache.oracleStamp = stamp;
     } else {
-      auto it = cache.entries.find(rangeKeyBuf);
+      auto it = cache.entries.find(cacheKey);
       if (it != cache.entries.end()) return it->second;
     }
   }
@@ -4338,8 +4367,16 @@ RouteVerdict admitRangeCached(const RegisteredLaneTables& entry, const std::vect
   if (verdict.cause() != RouteCause::EMISSION_DEFECT) {
     std::lock_guard<std::mutex> lock(cache.mutex);
     if (cache.oracleStamp == stamp) {
-      if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries) cache.entries.clear();
-      cache.entries.emplace(rangeKeyBuf, verdict);
+      if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries ||
+          cache.totalKeyBytes + cacheKey.size() > kMaxRegisteredLaneAdmitCacheBytes) {
+        cache.entries.clear();
+        cache.totalKeyBytes = 0;
+      }
+      if (cacheKey.size() <= kMaxRegisteredLaneAdmitCacheBytes) {
+        if (cache.entries.emplace(cacheKey, verdict).second) {
+          cache.totalKeyBytes += cacheKey.size();
+        }
+      }
     }
   }
   return verdict;
@@ -4354,15 +4391,18 @@ RouteVerdict admitEntryCached(const RegisteredLaneTables& entry, const RowDispat
   if (!buildRegisteredLaneAdmitKey(entry, dispatch, keyBuf)) {
     return entry.admit(entry, dispatch);
   }
+  thread_local std::string boundedKeyBuf;
+  const std::string& cacheKey = makeBoundedRegisteredLaneCacheKey(keyBuf, boundedKeyBuf);
   const uint64_t stamp = emissionOracleStamp();
   auto& cache = registeredLaneAdmitCache();
   {
     std::lock_guard<std::mutex> lock(cache.mutex);
     if (cache.oracleStamp != stamp) {
       cache.entries.clear();
+      cache.totalKeyBytes = 0;
       cache.oracleStamp = stamp;
     } else {
-      auto it = cache.entries.find(keyBuf);
+      auto it = cache.entries.find(cacheKey);
       if (it != cache.entries.end()) return it->second;
     }
   }
@@ -4370,8 +4410,16 @@ RouteVerdict admitEntryCached(const RegisteredLaneTables& entry, const RowDispat
   if (verdict.cause() != RouteCause::EMISSION_DEFECT) {
     std::lock_guard<std::mutex> lock(cache.mutex);
     if (cache.oracleStamp == stamp) {
-      if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries) cache.entries.clear();
-      cache.entries.emplace(keyBuf, verdict);
+      if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries ||
+          cache.totalKeyBytes + cacheKey.size() > kMaxRegisteredLaneAdmitCacheBytes) {
+        cache.entries.clear();
+        cache.totalKeyBytes = 0;
+      }
+      if (cacheKey.size() <= kMaxRegisteredLaneAdmitCacheBytes) {
+        if (cache.entries.emplace(cacheKey, verdict).second) {
+          cache.totalKeyBytes += cacheKey.size();
+        }
+      }
     }
   }
   return verdict;
@@ -4465,12 +4513,18 @@ bool lookupAdmitDispatchCache(const void* tablesKey, const RowDispatch& dispatch
   if (!buildAdmitMemberKey(tablesKey, dispatch, keyBuf)) {
     return false;
   }
+  if (keyBuf.size() > kMaxInlineRegisteredLaneAdmitKeyBytes) {
+    thread_local std::string digestBuf;
+    const std::string& bounded = makeBoundedRegisteredLaneCacheKey(keyBuf, digestBuf);
+    keyBuf = bounded;
+  }
   stampOut = emissionOracleStamp();
   if (cacheableOut != nullptr) *cacheableOut = true;
   auto& cache = admitDispatchTablesCache();
   std::lock_guard<std::mutex> lock(cache.mutex);
   if (cache.oracleStamp != stampOut) {
     cache.entries.clear();
+    cache.totalKeyBytes = 0;
     cache.oracleStamp = stampOut;
     return false;
   }
@@ -4485,8 +4539,16 @@ void storeAdmitDispatchCache(const std::string& keyBuf, uint64_t stamp, const Ro
   auto& cache = admitDispatchTablesCache();
   std::lock_guard<std::mutex> lock(cache.mutex);
   if (cache.oracleStamp != stamp) return;
-  if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries) cache.entries.clear();
-  cache.entries.emplace(keyBuf, verdict);
+  if (cache.entries.size() >= kMaxRegisteredLaneAdmitCacheEntries ||
+      cache.totalKeyBytes + keyBuf.size() > kMaxRegisteredLaneAdmitCacheBytes) {
+    cache.entries.clear();
+    cache.totalKeyBytes = 0;
+  }
+  if (keyBuf.size() <= kMaxRegisteredLaneAdmitCacheBytes) {
+    if (cache.entries.emplace(keyBuf, verdict).second) {
+      cache.totalKeyBytes += keyBuf.size();
+    }
+  }
 }
 
 namespace {

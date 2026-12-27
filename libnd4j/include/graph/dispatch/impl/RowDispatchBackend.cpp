@@ -1354,10 +1354,12 @@ std::string firstUnrecordedExternalInputRejection(const GraphBackendRequest& req
 }
 
 constexpr size_t kMaxPersistentLaneAdmitCacheEntries = 4096;
+constexpr size_t kMaxPersistentLaneAdmitCacheBytes = 8 * 1024 * 1024;
 
 struct PersistentLaneAdmitCache {
   std::mutex mutex;
   uint64_t oracleStamp = 0;
+  size_t totalKeyBytes = 0;
   std::unordered_map<std::string, LaneMemberMemoValue> entries;
 };
 
@@ -1369,6 +1371,7 @@ PersistentLaneAdmitCache& persistentLaneAdmitCache() {
 struct PersistentSlotDescAdmitCache {
   std::mutex mutex;
   uint64_t oracleStamp = 0;
+  size_t totalKeyBytes = 0;
   std::unordered_map<std::string, SlotDescAdmitValue> entries;
 };
 
@@ -1423,6 +1426,7 @@ std::string admitSlotMemberOnLaneMemoized(
         std::lock_guard<std::mutex> lock(pcache.mutex);
         if (pcache.oracleStamp != stamp) {
           pcache.entries.clear();
+          pcache.totalKeyBytes = 0;
           pcache.oracleStamp = stamp;
         } else {
           auto pit = pcache.entries.find(persistentKeyBuf);
@@ -1440,8 +1444,16 @@ std::string admitSlotMemberOnLaneMemoized(
           auto& pcache = persistentLaneAdmitCache();
           std::lock_guard<std::mutex> lock(pcache.mutex);
           if (pcache.oracleStamp == stamp) {
-            if (pcache.entries.size() >= kMaxPersistentLaneAdmitCacheEntries) pcache.entries.clear();
-            pcache.entries.emplace(persistentKeyBuf, LaneMemberMemoValue{admWhy, region});
+            if (pcache.entries.size() >= kMaxPersistentLaneAdmitCacheEntries ||
+                pcache.totalKeyBytes + persistentKeyBuf.size() > kMaxPersistentLaneAdmitCacheBytes) {
+              pcache.entries.clear();
+              pcache.totalKeyBytes = 0;
+            }
+            if (persistentKeyBuf.size() <= kMaxPersistentLaneAdmitCacheBytes) {
+              if (pcache.entries.emplace(persistentKeyBuf, LaneMemberMemoValue{admWhy, region}).second) {
+                pcache.totalKeyBytes += persistentKeyBuf.size();
+              }
+            }
           }
         }
       }
@@ -2704,6 +2716,7 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         std::lock_guard<std::mutex> lock(dcache.mutex);
         if (dcache.oracleStamp != descStamp) {
           dcache.entries.clear();
+          dcache.totalKeyBytes = 0;
           dcache.oracleStamp = descStamp;
         } else {
           auto dit = dcache.entries.find(pDescKeyBuf);
@@ -2752,8 +2765,16 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         auto& dcache = persistentSlotDescAdmitCache();
         std::lock_guard<std::mutex> lock(dcache.mutex);
         if (dcache.oracleStamp == descStamp) {
-          if (dcache.entries.size() >= kMaxPersistentLaneAdmitCacheEntries) dcache.entries.clear();
-          dcache.entries.emplace(pDescKeyBuf, cachedVal);
+          if (dcache.entries.size() >= kMaxPersistentLaneAdmitCacheEntries ||
+              dcache.totalKeyBytes + pDescKeyBuf.size() > kMaxPersistentLaneAdmitCacheBytes) {
+            dcache.entries.clear();
+            dcache.totalKeyBytes = 0;
+          }
+          if (pDescKeyBuf.size() <= kMaxPersistentLaneAdmitCacheBytes) {
+            if (dcache.entries.emplace(pDescKeyBuf, cachedVal).second) {
+              dcache.totalKeyBytes += pDescKeyBuf.size();
+            }
+          }
         }
       }
       memo.slotRejectionEntries.emplace(
