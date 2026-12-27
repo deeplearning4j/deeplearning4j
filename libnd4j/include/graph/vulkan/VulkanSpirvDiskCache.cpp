@@ -44,6 +44,11 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <unordered_set>
+#ifndef _WIN32
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace sd {
 namespace graph {
@@ -331,6 +336,80 @@ uint64_t sliceHashLocked(CachedDeviceBase& entry, uint64_t offset, uint64_t leng
   return h;
 }
 
+#ifndef _WIN32
+bool readEntireFilePosix(const std::string& path, std::vector<char>& out) {
+  out.clear();
+  const int fd = ::open(path.c_str(), O_RDONLY);
+  if (fd < 0) return false;
+  struct stat st {};
+  if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    ::close(fd);
+    return false;
+  }
+  const size_t total = static_cast<size_t>(st.st_size);
+  out.resize(total);
+  size_t done = 0;
+  while (done < total) {
+    const ssize_t n = ::read(fd, out.data() + done, total - done);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      ::close(fd);
+      out.clear();
+      return false;
+    }
+    if (n == 0) {
+      ::close(fd);
+      out.clear();
+      return false;
+    }
+    done += static_cast<size_t>(n);
+  }
+  ::close(fd);
+  return true;
+}
+
+bool parsePipelineBinaryHeaderFromBytes(const char* data, size_t size,
+                                        PipelineBinaryHeader& header, size_t& payloadOffset) {
+  size_t pos = 0;
+  auto readBytes = [&](void* dst, size_t n) -> bool {
+    if (n > size - pos) return false;
+    if (n > 0) std::memcpy(dst, data + pos, n);
+    pos += n;
+    return true;
+  };
+  char magic[8] = {};
+  if (!readBytes(magic, sizeof(magic))) return false;
+  if (std::memcmp(magic, kPipelineBinaryMagicV1, sizeof(magic)) == 0) {
+    header.version = 1;
+  } else if (std::memcmp(magic, kPipelineBinaryMagicV2, sizeof(magic)) == 0) {
+    header.version = 2;
+  } else {
+    return false;
+  }
+  if (!readBytes(&header.pipelineInputHash, sizeof(header.pipelineInputHash))) return false;
+  uint32_t opNameBytes = 0;
+  if (!readBytes(&opNameBytes, sizeof(opNameBytes))) return false;
+  if (opNameBytes > 4096u || opNameBytes > size - pos) return false;
+  header.opName.assign(data + pos, opNameBytes);
+  pos += opNameBytes;
+  if (!readBytes(&header.driverBytes, sizeof(header.driverBytes))) return false;
+  if (header.version == 2) {
+    if (!readBytes(&header.baseSliceHash64, sizeof(header.baseSliceHash64))) return false;
+    if (!readBytes(&header.baseOffset, sizeof(header.baseOffset))) return false;
+    if (!readBytes(&header.baseLength, sizeof(header.baseLength))) return false;
+    if (!readBytes(&header.prefixBytes, sizeof(header.prefixBytes))) return false;
+    if (!readBytes(&header.suffixBytes, sizeof(header.suffixBytes))) return false;
+    if (header.prefixBytes > header.driverBytes || header.baseLength > header.driverBytes ||
+        header.suffixBytes > header.driverBytes ||
+        header.prefixBytes + header.baseLength + header.suffixBytes != header.driverBytes) {
+      return false;
+    }
+  }
+  payloadOffset = pos;
+  return true;
+}
+#endif
+
 CachedDeviceBase* loadOrRefreshDeviceBaseLocked(const std::string& dir, const std::string& deviceTag) {
   const std::string path = pipelineBasePath(dir, deviceTag);
   uint64_t diskSize = 0;
@@ -344,11 +423,17 @@ CachedDeviceBase* loadOrRefreshDeviceBaseLocked(const std::string& dir, const st
   if (it != cache.end() && it->second.size == diskSize && it->second.mtimeSec == diskMtime) {
     return &it->second;
   }
+  CachedDeviceBase loaded;
+#ifndef _WIN32
+  if (!readEntireFilePosix(path, loaded.bytes) || loaded.bytes.size() != static_cast<size_t>(diskSize)) {
+    return nullptr;
+  }
+#else
   std::ifstream in(path, std::ios::binary);
   if (!in.good()) return nullptr;
-  CachedDeviceBase loaded;
   loaded.bytes.resize(static_cast<size_t>(diskSize));
   if (!in.read(loaded.bytes.data(), static_cast<std::streamsize>(diskSize))) return nullptr;
+#endif
   loaded.size = diskSize;
   loaded.mtimeSec = diskMtime;
   return &(cache[path] = std::move(loaded));
@@ -468,9 +553,49 @@ bool VulkanSpirvDiskCache::loadPipelineBinary(const std::string& key, const std:
   driverData.clear();
   const std::string dir = pipelineBinaryDir();
   const std::string path = dir + "/" + key + "." + deviceTag + ".vkpc";
+  PipelineBinaryHeader header;
+#ifndef _WIN32
+  std::vector<char> rawFile;
+  if (!readEntireFilePosix(path, rawFile)) return false;
+  size_t payloadOffset = 0;
+  if (!parsePipelineBinaryHeaderFromBytes(rawFile.data(), rawFile.size(), header, payloadOffset)) {
+    DSP_DIAG(BACKEND, "VulkanSpirvDiskCache: pipeline binary %s is malformed - recompiling", path.c_str());
+    return false;
+  }
+  if (header.pipelineInputHash != pipelineInputHash) {
+    DSP_DIAG(BACKEND, "VulkanSpirvDiskCache: pipeline binary %s was built from other SPIR-V - recompiling",
+             path.c_str());
+    return false;
+  }
+  if (header.driverBytes == 0) return false;
+  const size_t remaining = rawFile.size() - payloadOffset;
+  if (header.version == 1) {
+    if (remaining < static_cast<size_t>(header.driverBytes)) {
+      DSP_DIAG(BACKEND, "VulkanSpirvDiskCache: pipeline binary %s is truncated - recompiling", path.c_str());
+      return false;
+    }
+    driverData.resize(static_cast<size_t>(header.driverBytes));
+    std::memcpy(driverData.data(), rawFile.data() + payloadOffset, static_cast<size_t>(header.driverBytes));
+    KernelArtifactStore::touchCacheEntry(pipelineBinaryLayout(), dir, path);
+    return true;
+  }
+  if (remaining < static_cast<size_t>(header.prefixBytes + header.suffixBytes)) {
+    DSP_DIAG(BACKEND, "VulkanSpirvDiskCache: pipeline binary %s delta payload is truncated - recompiling",
+             path.c_str());
+    return false;
+  }
+  driverData.resize(static_cast<size_t>(header.driverBytes));
+  if (header.prefixBytes > 0) {
+    std::memcpy(driverData.data(), rawFile.data() + payloadOffset, static_cast<size_t>(header.prefixBytes));
+  }
+  if (header.suffixBytes > 0) {
+    std::memcpy(driverData.data() + static_cast<size_t>(header.prefixBytes + header.baseLength),
+                rawFile.data() + payloadOffset + static_cast<size_t>(header.prefixBytes),
+                static_cast<size_t>(header.suffixBytes));
+  }
+#else
   std::ifstream in(path, std::ios::binary);
   if (!in.good()) return false;
-  PipelineBinaryHeader header;
   if (!readPipelineBinaryHeader(in, header)) {
     DSP_DIAG(BACKEND, "VulkanSpirvDiskCache: pipeline binary %s is malformed - recompiling", path.c_str());
     return false;
@@ -507,6 +632,7 @@ bool VulkanSpirvDiskCache::loadPipelineBinary(const std::string& key, const std:
     driverData.clear();
     return false;
   }
+#endif
   {
     std::lock_guard<std::mutex> lock(deviceBaseMutex());
     CachedDeviceBase* base = loadOrRefreshDeviceBaseLocked(dir, deviceTag);
@@ -740,6 +866,47 @@ bool loadFromDirImpl(const KernelArtifactLayout& layout,
   return true;
 }
 
+std::string cachedVulkanEmissionOracleStaleReason(const KernelArtifactFields& fields) {
+  const auto tape = fields.find("emissionOracles");
+  if (tape == fields.end()) return "emission-oracles";
+  const auto catalog = fields.find("catalogOracles");
+  if (catalog == fields.end()) return "catalog-oracles";
+  // catalogOracleDigest() hashes the process's catalog-initialization tape plus any
+  // side-loaded catalog digest; cache it per emissionOracleStamp() so loading 61 cached
+  // SPIR-V pipelines does not re-sort and re-hash the catalog tape 61 times.
+  // Disk-tier emissionOraclesCurrent() replay still runs on every load (ADR-0192 section 4).
+  const uint64_t stamp = kernelspec::emissionOracleStamp();
+  struct CatalogDigestCache {
+    std::mutex mutex;
+    uint64_t stamp = 0;
+    bool valid = false;
+    std::string digest;
+  };
+  static auto* const cache = new CatalogDigestCache();
+  std::string currentCatalog;
+  {
+    std::lock_guard<std::mutex> lk(cache->mutex);
+    if (cache->valid && cache->stamp == stamp) {
+      currentCatalog = cache->digest;
+    }
+  }
+  if (currentCatalog.empty()) {
+    currentCatalog = kernelspec::catalogOracleDigest();
+    const uint64_t postStamp = kernelspec::emissionOracleStamp();
+    std::lock_guard<std::mutex> lk(cache->mutex);
+    cache->stamp = postStamp;
+    cache->digest = currentCatalog;
+    cache->valid = true;
+  }
+  if (catalog->second != currentCatalog) return "catalog-oracles";
+  std::string why;
+  if (!kernelspec::emissionOraclesCurrent(tape->second, why)) {
+    DSP_DIAG(JIT, "emission-oracle replay: %s", why.c_str());
+    return "emission-oracles";
+  }
+  return "";
+}
+
 }  // namespace
 
 bool VulkanSpirvDiskCache::loadFromDir(const std::string& dir,
@@ -772,7 +939,7 @@ KernelArtifactLayout VulkanSpirvDiskCache::layout() {
   layout.overrideDir = overrideDir();
   // The key is the pre-lowering module text, which does not hold what lowering reads from op definitions and the
   // process configuration; each entry records those answers, and the store replays them (ADR-0192 section 4).
-  layout.oracleStaleReason = &kernelspec::emissionOracleStaleReason;
+  layout.oracleStaleReason = &cachedVulkanEmissionOracleStaleReason;
   return layout;
 }
 

@@ -33,6 +33,7 @@
 #include <graph/kernelspec/IndexReadProgram.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/dispatch/RuntimeOracleLive.h>
+#include <graph/dispatch/RuntimeOracleReplay.h>
 #include <graph/dispatch/SlotBinding.h>
 #include <graph/kernelspec/IArgVariants.h>
 #include <graph/kernelspec/KernelSpecFusedMembers.h>
@@ -2174,10 +2175,117 @@ void bindSlotArguments(graph::Context& ctx, const SlotDescriptor& slot) {
   if (graph::legacyOpReadsAxisFromIArgs(slot.legacyFamily)) ctx.getAxis()->assign(slot.iArgs.begin(), slot.iArgs.end());
 }
 
+namespace {
+
+struct EvalRowCallMemoEntry {
+  bool ok = false;
+  std::vector<SlotOperand> outputs;
+  std::string reason;
+};
+
+struct EvalRowCallMemoCache {
+  std::mutex mutex;
+  std::unordered_map<std::string, EvalRowCallMemoEntry> entries;
+};
+
+EvalRowCallMemoCache& evalRowCallMemoCache_() {
+  static auto* const instance = new EvalRowCallMemoCache();
+  return *instance;
+}
+
+bool buildEvalRowCallKey_(uint64_t stamp, const SlotDescriptor& call,
+                          const std::vector<SlotOperand>& operands,
+                          std::string& keyOut) {
+  size_t totalVals = 0;
+  for (const SlotOperand& op : operands) {
+    if (op.valuesKnown) {
+      totalVals += op.values.size();
+      if (totalVals > 64u) return false;
+    }
+  }
+  keyOut.clear();
+  keyOut.reserve(160u + operands.size() * 48u);
+  auto appendBytes = [&](const void* ptr, size_t n) {
+    keyOut.append(static_cast<const char*>(ptr), n);
+  };
+  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
+  auto appendDouble = [&](double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  };
+  appendPod(stamp);
+  appendPod(call.opHash);
+  appendPod(call.legacyFamily);
+  appendPod(call.legacyOpNum);
+  const uint8_t valueDep = slotHasValueDependentShape(call) ? 1u : 0u;
+  appendPod(valueDep);
+  const uint32_t nI = static_cast<uint32_t>(call.iArgs.size());
+  appendPod(nI);
+  if (nI > 0) appendBytes(call.iArgs.data(), nI * sizeof(LongType));
+  const uint32_t nT = static_cast<uint32_t>(call.tArgs.size());
+  appendPod(nT);
+  for (double tv : call.tArgs) appendDouble(tv);
+  const uint32_t nB = static_cast<uint32_t>(call.bArgs.size());
+  appendPod(nB);
+  if (nB > 0) appendBytes(call.bArgs.data(), nB);
+  const uint32_t nD = static_cast<uint32_t>(call.dArgs.size());
+  appendPod(nD);
+  if (nD > 0) appendBytes(call.dArgs.data(), nD * sizeof(DataType));
+  const uint32_t nS = static_cast<uint32_t>(call.sArgs.size());
+  appendPod(nS);
+  for (const std::string& sv : call.sArgs) {
+    const uint32_t len = static_cast<uint32_t>(sv.size());
+    appendPod(len);
+    if (len > 0) appendBytes(sv.data(), len);
+  }
+  const uint32_t nOps = static_cast<uint32_t>(operands.size());
+  appendPod(nOps);
+  for (const SlotOperand& op : operands) {
+    appendPod(op.type);
+    const uint32_t nShape = static_cast<uint32_t>(op.shape.size());
+    appendPod(nShape);
+    if (nShape > 0) appendBytes(op.shape.data(), nShape * sizeof(LongType));
+    const bool hasVals = op.valuesKnown && static_cast<LongType>(op.values.size()) == op.elements();
+    const uint8_t valFlag = hasVals ? 1u : 0u;
+    appendPod(valFlag);
+    if (hasVals) {
+      for (double v : op.values) appendDouble(v);
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 // The live answer of the rowCallOutputs oracle (RuntimeOracleLive.h).
 bool evaluateRowCallOutputs(const SlotDescriptor& call, const std::vector<SlotOperand>& operands,
                             std::vector<SlotOperand>& outputs, std::string& reason) {
   outputs.clear();
+  const uint64_t stamp = emissionOracleStamp();
+  std::string cacheKey;
+  const bool cacheEligible = buildEvalRowCallKey_(stamp, call, operands, cacheKey);
+  if (cacheEligible) {
+    auto& cache = evalRowCallMemoCache_();
+    std::lock_guard<std::mutex> lk(cache.mutex);
+    auto it = cache.entries.find(cacheKey);
+    if (it != cache.entries.end()) {
+      outputs = it->second.outputs;
+      if (!it->second.ok) reason = it->second.reason;
+      return it->second.ok;
+    }
+  }
+  auto storeMemo = [&](bool ok) {
+    if (!cacheEligible || emissionOracleStamp() != stamp) return;
+    auto& cache = evalRowCallMemoCache_();
+    std::lock_guard<std::mutex> lk(cache.mutex);
+    if (cache.entries.size() >= 4096u) cache.entries.clear();
+    EvalRowCallMemoEntry entry;
+    entry.ok = ok;
+    entry.outputs = outputs;
+    if (!ok) entry.reason = reason;
+    cache.entries.emplace(std::move(cacheKey), std::move(entry));
+  };
   // A legacy row's shape function is the plan's own legacy wrapper
   // (newLegacySlotOp), the same op resolution slot-by-slot execution and the
   // native reference use; a registered declarable resolves by its hash.
@@ -2187,11 +2295,13 @@ bool evaluateRowCallOutputs(const SlotDescriptor& call, const std::vector<SlotOp
       legacyCall ? legacyOp : (call.opHash != 0 ? ops::OpRegistrator::getInstance().getOperation(call.opHash) : nullptr);
   if (op == nullptr) {
     reason = "the called row has neither a declarable op nor a legacy wrapper whose shape function gives its result";
+    storeMemo(false);
     return false;
   }
   if (slotHasValueDependentShape(call)) {
     delete legacyOp;
     reason = "the called row's result shape depends on operand values";
+    storeMemo(false);
     return false;
   }
   // Shape-only operands (no buffers), exactly as PlanShapeDescription infers
@@ -2233,11 +2343,13 @@ bool evaluateRowCallOutputs(const SlotDescriptor& call, const std::vector<SlotOp
     inferred = op->calculateOutputShape(&shapes, ctx);
   } catch (const std::exception& e) {
     reason = std::string("the called row's shape function rejects the node's operands: ") + e.what();
+    storeMemo(false);
     return false;
   }
   if (inferred == nullptr || inferred->size() == 0) {
     delete inferred;
     reason = "the called row's shape function returned no result";
+    storeMemo(false);
     return false;
   }
   for (int k = 0; k < inferred->size(); ++k) {
@@ -2245,11 +2357,13 @@ bool evaluateRowCallOutputs(const SlotDescriptor& call, const std::vector<SlotOp
       delete inferred;
       outputs.clear();
       reason = "the called row's shape function returned a null result";
+      storeMemo(false);
       return false;
     }
     outputs.push_back(operandOfShapeInfo(denseOutputShapeInfo(inferred->at(k))));
   }
   delete inferred;
+  storeMemo(true);
   return true;
 }
 
