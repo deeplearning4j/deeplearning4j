@@ -25,8 +25,70 @@
 #include <system/env_functions.h>
 #include <system/op_boilerplate.h>
 #include <types/types.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 using namespace simdOps;
+
+namespace {
+template <typename X, typename Z, typename OpType>
+SD_DEVICE __forceinline__ uint2 assignCast4To2(const uint4 inRaw, void* params) {
+  uint2 outRaw;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value &&
+                std::is_same<X, float>::value && std::is_same<Z, bfloat16>::value) {
+    const float4 fv = *reinterpret_cast<const float4*>(&inRaw);
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(fv.x, fv.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(fv.z, fv.w);
+    outRaw.x = *reinterpret_cast<const uint32_t*>(&lo);
+    outRaw.y = *reinterpret_cast<const uint32_t*>(&hi);
+    return outRaw;
+  } else if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value &&
+                       std::is_same<X, float>::value && std::is_same<Z, float16>::value) {
+    const float4 fv = *reinterpret_cast<const float4*>(&inRaw);
+    const __half2 lo = __floats2half2_rn(fv.x, fv.y);
+    const __half2 hi = __floats2half2_rn(fv.z, fv.w);
+    outRaw.x = *reinterpret_cast<const uint32_t*>(&lo);
+    outRaw.y = *reinterpret_cast<const uint32_t*>(&hi);
+    return outRaw;
+  }
+#endif
+  const X* xv = reinterpret_cast<const X*>(&inRaw);
+  Z* zv = reinterpret_cast<Z*>(&outRaw);
+  zv[0] = OpType::op(xv[0], static_cast<X*>(params));
+  zv[1] = OpType::op(xv[1], static_cast<X*>(params));
+  zv[2] = OpType::op(xv[2], static_cast<X*>(params));
+  zv[3] = OpType::op(xv[3], static_cast<X*>(params));
+  return outRaw;
+}
+
+template <typename X, typename Z, typename OpType>
+SD_DEVICE __forceinline__ uint4 assignCast2To4(const uint2 inRaw, void* params) {
+  uint4 outRaw;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value &&
+                std::is_same<X, bfloat16>::value && std::is_same<Z, float>::value) {
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&inRaw.x));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&inRaw.y));
+    const float4 fv = make_float4(lo.x, lo.y, hi.x, hi.y);
+    return *reinterpret_cast<const uint4*>(&fv);
+  } else if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value &&
+                       std::is_same<X, float16>::value && std::is_same<Z, float>::value) {
+    const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&inRaw.x));
+    const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&inRaw.y));
+    const float4 fv = make_float4(lo.x, lo.y, hi.x, hi.y);
+    return *reinterpret_cast<const uint4*>(&fv);
+  }
+#endif
+  const X* xv = reinterpret_cast<const X*>(&inRaw);
+  Z* zv = reinterpret_cast<Z*>(&outRaw);
+  zv[0] = OpType::op(xv[0], static_cast<X*>(params));
+  zv[1] = OpType::op(xv[1], static_cast<X*>(params));
+  zv[2] = OpType::op(xv[2], static_cast<X*>(params));
+  zv[3] = OpType::op(xv[3], static_cast<X*>(params));
+  return outRaw;
+}
+} // namespace
 
 ////////////////////////////////////////////////////////////////////////////////
 // The kernel that calls the transform CUDA method,
@@ -254,20 +316,28 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
       const uintptr_t xAddr = reinterpret_cast<uintptr_t>(x);
       const uintptr_t zAddr = reinterpret_cast<uintptr_t>(z);
       if constexpr (sizeof(X) == 4 && sizeof(Z) == 2) {
+        if ((xAddr & 15u) == 0u && (zAddr & 15u) == 0u && length >= 8) {
+          const sd::LongType vec8Len = length >> 3;
+          const uint4* xVec = reinterpret_cast<const uint4*>(x);
+          uint4* zVec = reinterpret_cast<uint4*>(z);
+          for (sd::LongType i = tid; i < vec8Len; i += totalThreads) {
+            const uint4 in0 = __ldg(xVec + (i << 1));
+            const uint4 in1 = __ldg(xVec + (i << 1) + 1);
+            const uint2 o0 = assignCast4To2<X, Z, OpType>(in0, params);
+            const uint2 o1 = assignCast4To2<X, Z, OpType>(in1, params);
+            zVec[i] = make_uint4(o0.x, o0.y, o1.x, o1.y);
+          }
+          for (sd::LongType i = (vec8Len << 3) + tid; i < length; i += totalThreads) {
+            z[i] = OpType::op(x[i], params);
+          }
+          return;
+        }
         if ((xAddr & 15u) == 0u && (zAddr & 7u) == 0u && length >= 4) {
           const sd::LongType vecLen = length >> 2;
           const uint4* xVec = reinterpret_cast<const uint4*>(x);
           uint2* zVec = reinterpret_cast<uint2*>(z);
           for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
-            const uint4 inRaw = __ldg(xVec + i);
-            const X* xv = reinterpret_cast<const X*>(&inRaw);
-            uint2 outRaw;
-            Z* zv = reinterpret_cast<Z*>(&outRaw);
-            zv[0] = OpType::op(xv[0], params);
-            zv[1] = OpType::op(xv[1], params);
-            zv[2] = OpType::op(xv[2], params);
-            zv[3] = OpType::op(xv[3], params);
-            zVec[i] = outRaw;
+            zVec[i] = assignCast4To2<X, Z, OpType>(__ldg(xVec + i), params);
           }
           for (sd::LongType i = (vecLen << 2) + tid; i < length; i += totalThreads) {
             z[i] = OpType::op(x[i], params);
@@ -275,20 +345,26 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
           return;
         }
       } else if constexpr (sizeof(X) == 2 && sizeof(Z) == 4) {
+        if ((xAddr & 15u) == 0u && (zAddr & 15u) == 0u && length >= 8) {
+          const sd::LongType vec8Len = length >> 3;
+          const uint4* xVec = reinterpret_cast<const uint4*>(x);
+          uint4* zVec = reinterpret_cast<uint4*>(z);
+          for (sd::LongType i = tid; i < vec8Len; i += totalThreads) {
+            const uint4 inRaw = __ldg(xVec + i);
+            zVec[i << 1]       = assignCast2To4<X, Z, OpType>(make_uint2(inRaw.x, inRaw.y), params);
+            zVec[(i << 1) + 1] = assignCast2To4<X, Z, OpType>(make_uint2(inRaw.z, inRaw.w), params);
+          }
+          for (sd::LongType i = (vec8Len << 3) + tid; i < length; i += totalThreads) {
+            z[i] = OpType::op(x[i], params);
+          }
+          return;
+        }
         if ((xAddr & 7u) == 0u && (zAddr & 15u) == 0u && length >= 4) {
           const sd::LongType vecLen = length >> 2;
           const uint2* xVec = reinterpret_cast<const uint2*>(x);
           uint4* zVec = reinterpret_cast<uint4*>(z);
           for (sd::LongType i = tid; i < vecLen; i += totalThreads) {
-            const uint2 inRaw = __ldg(xVec + i);
-            const X* xv = reinterpret_cast<const X*>(&inRaw);
-            uint4 outRaw;
-            Z* zv = reinterpret_cast<Z*>(&outRaw);
-            zv[0] = OpType::op(xv[0], params);
-            zv[1] = OpType::op(xv[1], params);
-            zv[2] = OpType::op(xv[2], params);
-            zv[3] = OpType::op(xv[3], params);
-            zVec[i] = outRaw;
+            zVec[i] = assignCast2To4<X, Z, OpType>(__ldg(xVec + i), params);
           }
           for (sd::LongType i = (vecLen << 2) + tid; i < length; i += totalThreads) {
             z[i] = OpType::op(x[i], params);
@@ -476,14 +552,7 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
             baseZ += static_cast<sd::LongType>(coord) * sZStride[d];
           }
           const uint4 inRaw = __ldg(reinterpret_cast<const uint4*>(x + baseX) + colVec);
-          const X* xv = reinterpret_cast<const X*>(&inRaw);
-          uint2 outRaw;
-          Z* zv = reinterpret_cast<Z*>(&outRaw);
-          zv[0] = OpType::op(xv[0], params);
-          zv[1] = OpType::op(xv[1], params);
-          zv[2] = OpType::op(xv[2], params);
-          zv[3] = OpType::op(xv[3], params);
-          reinterpret_cast<uint2*>(z + baseZ)[colVec] = outRaw;
+          reinterpret_cast<uint2*>(z + baseZ)[colVec] = assignCast4To2<X, Z, OpType>(inRaw, params);
         }
       } else {
         for (sd::LongType vi = tid; vi < vecLen; vi += totalThreads) {
@@ -498,14 +567,7 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
             baseZ += coord * sZStride[d];
           }
           const uint4 inRaw = __ldg(reinterpret_cast<const uint4*>(x + baseX) + colVec);
-          const X* xv = reinterpret_cast<const X*>(&inRaw);
-          uint2 outRaw;
-          Z* zv = reinterpret_cast<Z*>(&outRaw);
-          zv[0] = OpType::op(xv[0], params);
-          zv[1] = OpType::op(xv[1], params);
-          zv[2] = OpType::op(xv[2], params);
-          zv[3] = OpType::op(xv[3], params);
-          reinterpret_cast<uint2*>(z + baseZ)[colVec] = outRaw;
+          reinterpret_cast<uint2*>(z + baseZ)[colVec] = assignCast4To2<X, Z, OpType>(inRaw, params);
         }
       }
       return;
@@ -531,14 +593,7 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
             baseZ += static_cast<sd::LongType>(coord) * sZStride[d];
           }
           const uint2 inRaw = __ldg(reinterpret_cast<const uint2*>(x + baseX) + colVec);
-          const X* xv = reinterpret_cast<const X*>(&inRaw);
-          uint4 outRaw;
-          Z* zv = reinterpret_cast<Z*>(&outRaw);
-          zv[0] = OpType::op(xv[0], params);
-          zv[1] = OpType::op(xv[1], params);
-          zv[2] = OpType::op(xv[2], params);
-          zv[3] = OpType::op(xv[3], params);
-          reinterpret_cast<uint4*>(z + baseZ)[colVec] = outRaw;
+          reinterpret_cast<uint4*>(z + baseZ)[colVec] = assignCast2To4<X, Z, OpType>(inRaw, params);
         }
       } else {
         for (sd::LongType vi = tid; vi < vecLen; vi += totalThreads) {
