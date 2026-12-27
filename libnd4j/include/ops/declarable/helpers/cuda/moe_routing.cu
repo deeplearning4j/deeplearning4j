@@ -3450,6 +3450,267 @@ SD_KERNEL __launch_bounds__(256, 4) void clampedSquaredReluContigKernel(
     }
 }
 
+template <typename T>
+SD_DEVICE SD_INLINE void moeUnpackVec128ToFloat(const uint4 raw, float* out) {
+    if constexpr (std::is_same<T, float>::value) {
+        out[0] = __uint_as_float(raw.x);
+        out[1] = __uint_as_float(raw.y);
+        out[2] = __uint_as_float(raw.z);
+        out[3] = __uint_as_float(raw.w);
+    } else if constexpr (std::is_same<T, float16>::value) {
+        const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        const float2 a45 = __half22float2(*reinterpret_cast<const __half2*>(&raw.z));
+        const float2 a67 = __half22float2(*reinterpret_cast<const __half2*>(&raw.w));
+        out[0] = a01.x; out[1] = a01.y; out[2] = a23.x; out[3] = a23.y;
+        out[4] = a45.x; out[5] = a45.y; out[6] = a67.x; out[7] = a67.y;
+    } else {
+        out[0] = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        out[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+        out[2] = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        out[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+        out[4] = __uint_as_float((raw.z & 0xFFFFu) << 16);
+        out[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+        out[6] = __uint_as_float((raw.w & 0xFFFFu) << 16);
+        out[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+    }
+}
+
+template <typename T>
+SD_DEVICE SD_INLINE void moeUnpackVec64ToFloat4(const uint2 raw, float out[4]) {
+    if constexpr (std::is_same<T, float16>::value) {
+        const float2 a01 = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+        const float2 a23 = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+        out[0] = a01.x; out[1] = a01.y; out[2] = a23.x; out[3] = a23.y;
+    } else {
+        out[0] = __uint_as_float((raw.x & 0xFFFFu) << 16);
+        out[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+        out[2] = __uint_as_float((raw.y & 0xFFFFu) << 16);
+        out[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+    }
+}
+
+template <typename T, bool kEmitAmax = false>
+SD_DEVICE SD_INLINE uint4 moePackFloatToVec128(const float* in, uint32_t& localMax) {
+    uint4 res;
+    if constexpr (std::is_same<T, float>::value) {
+        res.x = __float_as_uint(in[0]);
+        res.y = __float_as_uint(in[1]);
+        res.z = __float_as_uint(in[2]);
+        res.w = __float_as_uint(in[3]);
+    } else if constexpr (std::is_same<T, float16>::value) {
+        const __half2 h01 = __floats2half2_rn(in[0], in[1]);
+        const __half2 h23 = __floats2half2_rn(in[2], in[3]);
+        const __half2 h45 = __floats2half2_rn(in[4], in[5]);
+        const __half2 h67 = __floats2half2_rn(in[6], in[7]);
+        res.x = *reinterpret_cast<const uint32_t*>(&h01);
+        res.y = *reinterpret_cast<const uint32_t*>(&h23);
+        res.z = *reinterpret_cast<const uint32_t*>(&h45);
+        res.w = *reinterpret_cast<const uint32_t*>(&h67);
+        if constexpr (kEmitAmax) {
+            const uint32_t words[4] = {res.x, res.y, res.z, res.w};
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t m0 = moeFiniteAbs16(static_cast<uint16_t>(words[w] & 0xFFFFu), false);
+                const uint32_t m1 = moeFiniteAbs16(static_cast<uint16_t>(words[w] >> 16), false);
+                if (m0 > localMax) localMax = m0;
+                if (m1 > localMax) localMax = m1;
+            }
+        }
+    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        const __nv_bfloat162 b01 = __floats2bfloat162_rn(in[0], in[1]);
+        const __nv_bfloat162 b23 = __floats2bfloat162_rn(in[2], in[3]);
+        const __nv_bfloat162 b45 = __floats2bfloat162_rn(in[4], in[5]);
+        const __nv_bfloat162 b67 = __floats2bfloat162_rn(in[6], in[7]);
+        res.x = *reinterpret_cast<const uint32_t*>(&b01);
+        res.y = *reinterpret_cast<const uint32_t*>(&b23);
+        res.z = *reinterpret_cast<const uint32_t*>(&b45);
+        res.w = *reinterpret_cast<const uint32_t*>(&b67);
+#else
+        uint16_t b[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bfloat16 bv = static_cast<bfloat16>(in[j]);
+            memcpy(&b[j], &bv, sizeof(uint16_t));
+        }
+        res.x = static_cast<uint32_t>(b[0]) | (static_cast<uint32_t>(b[1]) << 16);
+        res.y = static_cast<uint32_t>(b[2]) | (static_cast<uint32_t>(b[3]) << 16);
+        res.z = static_cast<uint32_t>(b[4]) | (static_cast<uint32_t>(b[5]) << 16);
+        res.w = static_cast<uint32_t>(b[6]) | (static_cast<uint32_t>(b[7]) << 16);
+#endif
+        if constexpr (kEmitAmax) {
+            const uint32_t words[4] = {res.x, res.y, res.z, res.w};
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t m0 = moeFiniteAbs16(static_cast<uint16_t>(words[w] & 0xFFFFu), true);
+                const uint32_t m1 = moeFiniteAbs16(static_cast<uint16_t>(words[w] >> 16), true);
+                if (m0 > localMax) localMax = m0;
+                if (m1 > localMax) localMax = m1;
+            }
+        }
+    }
+    return res;
+}
+
+template <typename T, bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 4) void wideStreamReadRmsNormVecKernel(
+    const uint4* __restrict__ sVec,
+    const void* __restrict__ rwBuf, int rwTypeCode,
+    const void* __restrict__ nwBuf, int nwTypeCode,
+    uint4* __restrict__ outVec,
+    LongType numTokens, int S, LongType vecH, float eps,
+    uint32_t* __restrict__ amaxOut) {
+    constexpr int kVec = static_cast<int>(16 / sizeof(T));
+    constexpr int kMaxChunks = (sizeof(T) == 2) ? 2 : 4;  // up to 4096 elements per token in registers (0 B dynamic SMEM)
+    __shared__ float sReadW[16];
+    __shared__ float sWarpSum[8];
+    __shared__ float sInvRms;
+
+    const LongType tok = static_cast<LongType>(blockIdx.x);
+    if (tok >= numTokens) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < S && tid < 16) {
+        sReadW[tid] = moeLoadFloat(rwBuf, rwTypeCode, tid);
+    }
+    __syncthreads();
+
+    const LongType baseVec = tok * static_cast<LongType>(S) * vecH;
+    float vReg[kMaxChunks][kVec];
+    float localSumSq = 0.0f;
+
+    if (S == 3) {
+        const float w0 = sReadW[0], w1 = sReadW[1], w2 = sReadW[2];
+        #pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+            const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+            if (hv < vecH) {
+                float x0[kVec], x1[kVec], x2[kVec];
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + hv), x0);
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + vecH + hv), x1);
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + 2 * vecH + hv), x2);
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    const float v = x0[j] * w0 + x1[j] * w1 + x2[j] * w2;
+                    vReg[c][j] = v;
+                    localSumSq = fmaf(v, v, localSumSq);
+                }
+            }
+        }
+    } else if (S == 4) {
+        const float w0 = sReadW[0], w1 = sReadW[1], w2 = sReadW[2], w3 = sReadW[3];
+        #pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+            const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+            if (hv < vecH) {
+                float x0[kVec], x1[kVec], x2[kVec], x3[kVec];
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + hv), x0);
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + vecH + hv), x1);
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + 2 * vecH + hv), x2);
+                moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + 3 * vecH + hv), x3);
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    const float v = fmaf(x3[j], w3, fmaf(x2[j], w2, fmaf(x1[j], w1, x0[j] * w0)));
+                    vReg[c][j] = v;
+                    localSumSq = fmaf(v, v, localSumSq);
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int c = 0; c < kMaxChunks; ++c) {
+            const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+            if (hv < vecH) {
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) vReg[c][j] = 0.0f;
+                for (int s = 0; s < S; ++s) {
+                    const float ws = (s < 16) ? sReadW[s] : moeLoadFloat(rwBuf, rwTypeCode, s);
+                    float xs[kVec];
+                    moeUnpackVec128ToFloat<T>(__ldg(sVec + baseVec + static_cast<LongType>(s) * vecH + hv), xs);
+                    #pragma unroll
+                    for (int j = 0; j < kVec; ++j) vReg[c][j] = fmaf(xs[j], ws, vReg[c][j]);
+                }
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) localSumSq = fmaf(vReg[c][j], vReg[c][j], localSumSq);
+            }
+        }
+    }
+
+    localSumSq = moeWarpReduceSum(localSumSq);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) sWarpSum[warpId] = localSumSq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += sWarpSum[w];
+        sInvRms = rsqrtf(total / static_cast<float>(vecH * kVec) + eps);
+    }
+    __syncthreads();
+
+    const float invRms = sInvRms;
+    const bool nwSameTypeAligned =
+        ((std::is_same<T, float>::value && nwTypeCode == 0) ||
+         (std::is_same<T, float16>::value && nwTypeCode == 1) ||
+         (std::is_same<T, bfloat16>::value && nwTypeCode == 2)) &&
+        ((reinterpret_cast<uintptr_t>(nwBuf) & 15u) == 0u);
+    const bool nwFloatAligned = (!std::is_same<T, float>::value) && (nwTypeCode == 0) &&
+                                ((reinterpret_cast<uintptr_t>(nwBuf) & 15u) == 0u);
+    const uint4* nwVec = reinterpret_cast<const uint4*>(nwBuf);
+    uint32_t localMax = 0u;
+    const LongType outBase = tok * vecH;
+
+    #pragma unroll
+    for (int c = 0; c < kMaxChunks; ++c) {
+        const LongType hv = static_cast<LongType>(tid) + static_cast<LongType>(c) * 256;
+        if (hv < vecH) {
+            float nw[kVec];
+            if (nwSameTypeAligned) {
+                moeUnpackVec128ToFloat<T>(__ldg(nwVec + hv), nw);
+            } else if (nwFloatAligned) {
+                if constexpr (kVec == 8) {
+                    const float4 n0 = __ldg(reinterpret_cast<const float4*>(nwBuf) + (hv << 1));
+                    const float4 n1 = __ldg(reinterpret_cast<const float4*>(nwBuf) + (hv << 1) + 1);
+                    nw[0] = n0.x; nw[1] = n0.y; nw[2] = n0.z; nw[3] = n0.w;
+                    nw[4] = n1.x; nw[5] = n1.y; nw[6] = n1.z; nw[7] = n1.w;
+                } else {
+                    const float4 n0 = __ldg(reinterpret_cast<const float4*>(nwBuf) + hv);
+                    nw[0] = n0.x; nw[1] = n0.y; nw[2] = n0.z; nw[3] = n0.w;
+                }
+            } else {
+                const LongType hBase = hv * kVec;
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) nw[j] = moeLoadFloat(nwBuf, nwTypeCode, hBase + j);
+            }
+            float y[kVec];
+            #pragma unroll
+            for (int j = 0; j < kVec; ++j) y[j] = vReg[c][j] * invRms * nw[j];
+            outVec[outBase + hv] = moePackFloatToVec128<T, kEmitAmax>(y, localMax);
+        }
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
 template <bool kEmitAmax>
 SD_KERNEL __launch_bounds__(256, 2) void wideStreamReadRmsNormKernel(
     const void* __restrict__ sBuf, int sTypeCode,
@@ -3568,6 +3829,90 @@ SD_KERNEL __launch_bounds__(256, 2) void wideStreamReadRmsNormKernel(
                 if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
             }
             if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <typename T>
+SD_KERNEL __launch_bounds__(256, 4) void wideStreamMixWriteVecKernel(
+    const uint4* __restrict__ sVec,
+    const void* __restrict__ mBuf, int mTypeCode,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const uint4* __restrict__ uVec,
+    uint4* __restrict__ outVec,
+    LongType numTokens, int S, LongType vecH, bool aliased) {
+    constexpr int kVec = static_cast<int>(16 / sizeof(T));
+    __shared__ float sMix[64];
+    __shared__ float sWrite[8];
+    if (threadIdx.x < static_cast<unsigned int>(S * S)) {
+        sMix[threadIdx.x] = moeLoadFloat(mBuf, mTypeCode, threadIdx.x);
+    }
+    if (threadIdx.x < static_cast<unsigned int>(S)) {
+        sWrite[threadIdx.x] = moeLoadFloat(wBuf, wTypeCode, threadIdx.x);
+    }
+    __syncthreads();
+
+    const LongType hv = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (hv >= vecH) return;
+    uint32_t dummyMax = 0u;
+
+    if (S == 3) {
+        const float m00 = sMix[0], m01 = sMix[1], m02 = sMix[2];
+        const float m10 = sMix[3], m11 = sMix[4], m12 = sMix[5];
+        const float m20 = sMix[6], m21 = sMix[7], m22 = sMix[8];
+        const float w0 = sWrite[0], w1 = sWrite[1], w2 = sWrite[2];
+        for (LongType tok = blockIdx.y; tok < numTokens; tok += gridDim.y) {
+            const LongType base = tok * 3 * vecH + hv;
+            float x0[kVec], x1[kVec], x2[kVec], u[kVec], y[kVec];
+            moeUnpackVec128ToFloat<T>(aliased ? sVec[base] : __ldg(sVec + base), x0);
+            moeUnpackVec128ToFloat<T>(aliased ? sVec[base + vecH] : __ldg(sVec + base + vecH), x1);
+            moeUnpackVec128ToFloat<T>(aliased ? sVec[base + 2 * vecH] : __ldg(sVec + base + 2 * vecH), x2);
+            moeUnpackVec128ToFloat<T>(__ldg(uVec + tok * vecH + hv), u);
+            #pragma unroll
+            for (int j = 0; j < kVec; ++j) y[j] = fmaf(m00, x0[j], fmaf(m01, x1[j], fmaf(m02, x2[j], w0 * u[j])));
+            outVec[base] = moePackFloatToVec128<T, false>(y, dummyMax);
+            #pragma unroll
+            for (int j = 0; j < kVec; ++j) y[j] = fmaf(m10, x0[j], fmaf(m11, x1[j], fmaf(m12, x2[j], w1 * u[j])));
+            outVec[base + vecH] = moePackFloatToVec128<T, false>(y, dummyMax);
+            #pragma unroll
+            for (int j = 0; j < kVec; ++j) y[j] = fmaf(m20, x0[j], fmaf(m21, x1[j], fmaf(m22, x2[j], w2 * u[j])));
+            outVec[base + 2 * vecH] = moePackFloatToVec128<T, false>(y, dummyMax);
+        }
+    } else {
+        // S == 4 (NemoChonk / Hyper-Connections 4-stream): keep all 4 uint4 streams in registers (0 stack!)
+        const float w0 = sWrite[0], w1 = sWrite[1], w2 = sWrite[2], w3 = sWrite[3];
+        for (LongType tok = blockIdx.y; tok < numTokens; tok += gridDim.y) {
+            const LongType base = tok * 4 * vecH + hv;
+            const uint4 r0 = aliased ? sVec[base] : __ldg(sVec + base);
+            const uint4 r1 = aliased ? sVec[base + vecH] : __ldg(sVec + base + vecH);
+            const uint4 r2 = aliased ? sVec[base + 2 * vecH] : __ldg(sVec + base + 2 * vecH);
+            const uint4 r3 = aliased ? sVec[base + 3 * vecH] : __ldg(sVec + base + 3 * vecH);
+            float u[kVec];
+            moeUnpackVec128ToFloat<T>(__ldg(uVec + tok * vecH + hv), u);
+            float x0[kVec], x1[kVec], x2[kVec], x3[kVec], y[kVec];
+            moeUnpackVec128ToFloat<T>(r0, x0);
+            moeUnpackVec128ToFloat<T>(r1, x1);
+            moeUnpackVec128ToFloat<T>(r2, x2);
+            moeUnpackVec128ToFloat<T>(r3, x3);
+            const float ws[4] = {w0, w1, w2, w3};
+            #pragma unroll
+            for (int so = 0; so < 4; ++so) {
+                const float m0 = sMix[so * 4 + 0];
+                const float m1 = sMix[so * 4 + 1];
+                const float m2 = sMix[so * 4 + 2];
+                const float m3 = sMix[so * 4 + 3];
+                const float wso = ws[so];
+                #pragma unroll
+                for (int j = 0; j < kVec; ++j) {
+                    float acc = wso * u[j];
+                    acc = fmaf(m0, x0[j], acc);
+                    acc = fmaf(m1, x1[j], acc);
+                    acc = fmaf(m2, x2[j], acc);
+                    acc = fmaf(m3, x3[j], acc);
+                    y[j] = acc;
+                }
+                outVec[base + static_cast<LongType>(so) * vecH] = moePackFloatToVec128<T, false>(y, dummyMax);
+            }
         }
     }
 }
@@ -4003,6 +4348,179 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
 
 // ── Phase 3: Fused GDP Prepare Inputs + Gated RMSNorm (norm_before_gate=false) ──
 
+template <typename ConvT>
+SD_KERNEL __launch_bounds__(128, 4) void gdpPrepareInputsVecWarpKernel(
+    const ConvT* __restrict__ convBuf,
+    const void* __restrict__ betaBuf, int betaTypeCode,
+    const void* __restrict__ alphaBuf, int alphaTypeCode,
+    const void* __restrict__ dtBuf, int dtTypeCode,
+    const void* __restrict__ aBuf, int aTypeCode,
+    float* __restrict__ qOut,
+    float* __restrict__ kOut,
+    float* __restrict__ vOut,
+    float* __restrict__ bOut,
+    float* __restrict__ gOut,
+    LongType B, LongType L, int H, int Dk, int Dv, int r,
+    float l2Eps, float ssmDecayMin) {
+    const LongType warpIdGlobal = (static_cast<LongType>(blockIdx.x) * (blockDim.x >> 5)) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const LongType totalBLH = B * L * H;
+    if (warpIdGlobal >= totalBLH) return;
+
+    LongType b, l, h;
+    if (totalBLH <= 0x7FFFFFFFLL) {
+        const uint32_t w32 = static_cast<uint32_t>(warpIdGlobal);
+        const uint32_t LH32 = static_cast<uint32_t>(L) * static_cast<uint32_t>(H);
+        const uint32_t H32 = static_cast<uint32_t>(H);
+        b = static_cast<LongType>(w32 / LH32);
+        const uint32_t rem = w32 - static_cast<uint32_t>(b) * LH32;
+        l = static_cast<LongType>(rem / H32);
+        h = static_cast<LongType>(rem - static_cast<uint32_t>(l) * H32);
+    } else {
+        b = warpIdGlobal / (L * H);
+        const LongType rem = warpIdGlobal % (L * H);
+        l = rem / H;
+        h = rem % H;
+    }
+
+    const LongType qDim = static_cast<LongType>(H) * Dk;
+    const LongType kDim = static_cast<LongType>(r) * H * Dk;
+    const LongType C = qDim + kDim + static_cast<LongType>(r) * H * Dv;
+    const LongType LR = L * r;
+    const LongType convBase = (b * L + l) * C;
+
+    auto load4Conv = [](const ConvT* ptr, float out[4]) {
+        if constexpr (std::is_same<ConvT, float>::value) {
+            if ((reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u) {
+                const float4 fv = __ldg(reinterpret_cast<const float4*>(ptr));
+                out[0] = fv.x; out[1] = fv.y; out[2] = fv.z; out[3] = fv.w;
+                return;
+            }
+        } else {
+            if ((reinterpret_cast<uintptr_t>(ptr) & 7u) == 0u) {
+                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(ptr));
+                moeUnpackVec64ToFloat4<ConvT>(raw, out);
+                return;
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) out[j] = moeLoadDenseW<ConvT>(ptr + j);
+    };
+
+    // 1. Q: single-pass register-cached L2-norm * (1 / sqrt(Dk)) into step (r - 1), zero steps 0..r-2
+    const ConvT* qSrc = convBuf + convBase + h * Dk;
+    if (Dk == 128) {
+        float qv[4];
+        load4Conv(qSrc + lane * 4, qv);
+        float qSumSq = fmaf(qv[3], qv[3], fmaf(qv[2], qv[2], fmaf(qv[1], qv[1], qv[0] * qv[0])));
+        qSumSq = moeWarpAllReduceSum(qSumSq);
+        const float qInv = rsqrtf(qSumSq + l2Eps) * rsqrtf(128.0f);
+        const float4 qScaled = make_float4(qv[0] * qInv, qv[1] * qInv, qv[2] * qInv, qv[3] * qInv);
+        const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int s = 0; s < r; ++s) {
+            const LongType t = l * r + s;
+            float4* qDst4 = reinterpret_cast<float4*>(qOut + ((b * LR + t) * H + h) * 128);
+            qDst4[lane] = (s == r - 1) ? qScaled : zero4;
+        }
+    } else {
+        float qReg[8];
+        float qSumSq = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const int d = lane + c * 32;
+            if (d < Dk) {
+                const float qv = moeLoadDenseW<ConvT>(qSrc + d);
+                qReg[c] = qv;
+                qSumSq = fmaf(qv, qv, qSumSq);
+            }
+        }
+        qSumSq = moeWarpAllReduceSum(qSumSq);
+        const float qInv = rsqrtf(qSumSq + l2Eps) * rsqrtf(static_cast<float>(Dk));
+        for (int s = 0; s < r; ++s) {
+            const LongType t = l * r + s;
+            float* qDst = qOut + ((b * LR + t) * H + h) * Dk;
+            if (s == r - 1) {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int d = lane + c * 32;
+                    if (d < Dk) qDst[d] = qReg[c] * qInv;
+                }
+            } else {
+                #pragma unroll
+                for (int c = 0; c < 8; ++c) {
+                    const int d = lane + c * 32;
+                    if (d < Dk) qDst[d] = 0.0f;
+                }
+            }
+        }
+    }
+
+    // 2. Compute g0 once on lane 0
+    float g0 = 0.0f;
+    if (lane == 0) {
+        const float aVal = moeLoadFloat(alphaBuf, alphaTypeCode, (b * L + l) * H + h)
+                         + moeLoadFloat(dtBuf, dtTypeCode, h);
+        const float sp = (aVal > 20.0f) ? aVal : log1pf(expf(aVal));
+        g0 = sp * moeLoadFloat(aBuf, aTypeCode, h);
+        if (ssmDecayMin < 0.0f) {
+            g0 = fminf(0.0f, fmaxf(ssmDecayMin, g0));
+        }
+    }
+
+    // 3. Per-step K (single-pass L2-norm), V (vectorized copy), beta (sigmoid), g (step 0 only)
+    for (int s = 0; s < r; ++s) {
+        const LongType t = l * r + s;
+        const ConvT* kSrc = convBuf + convBase + qDim + (static_cast<LongType>(s) * H + h) * Dk;
+        float* kDst = kOut + ((b * LR + t) * H + h) * Dk;
+        if (Dk == 128) {
+            float kv[4];
+            load4Conv(kSrc + lane * 4, kv);
+            float kSumSq = fmaf(kv[3], kv[3], fmaf(kv[2], kv[2], fmaf(kv[1], kv[1], kv[0] * kv[0])));
+            kSumSq = moeWarpAllReduceSum(kSumSq);
+            const float kInv = rsqrtf(kSumSq + l2Eps);
+            reinterpret_cast<float4*>(kDst)[lane] = make_float4(kv[0] * kInv, kv[1] * kInv, kv[2] * kInv, kv[3] * kInv);
+        } else {
+            float kReg[8];
+            float kSumSq = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int d = lane + c * 32;
+                if (d < Dk) {
+                    const float kv = moeLoadDenseW<ConvT>(kSrc + d);
+                    kReg[c] = kv;
+                    kSumSq = fmaf(kv, kv, kSumSq);
+                }
+            }
+            kSumSq = moeWarpAllReduceSum(kSumSq);
+            const float kInv = rsqrtf(kSumSq + l2Eps);
+            #pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const int d = lane + c * 32;
+                if (d < Dk) kDst[d] = kReg[c] * kInv;
+            }
+        }
+
+        const ConvT* vSrc = convBuf + convBase + qDim + kDim + (static_cast<LongType>(s) * H + h) * Dv;
+        float* vDst = vOut + ((b * LR + t) * H + h) * Dv;
+        if (Dv == 128) {
+            float vv[4];
+            load4Conv(vSrc + lane * 4, vv);
+            reinterpret_cast<float4*>(vDst)[lane] = make_float4(vv[0], vv[1], vv[2], vv[3]);
+        } else {
+            for (int d = lane; d < Dv; d += 32) {
+                vDst[d] = moeLoadDenseW<ConvT>(vSrc + d);
+            }
+        }
+
+        if (lane == 0) {
+            const float bv = moeLoadFloat(betaBuf, betaTypeCode,
+                (b * L + l) * (static_cast<LongType>(r) * H) + static_cast<LongType>(s) * H + h);
+            bOut[(b * LR + t) * H + h] = 1.0f / (1.0f + expf(-bv));
+            gOut[(b * LR + t) * H + h] = (s == 0) ? g0 : 0.0f;
+        }
+    }
+}
+
 SD_KERNEL __launch_bounds__(128, 4) void gdpPrepareInputsWarpKernel(
     const void* __restrict__ convBuf, int convTypeCode,
     const void* __restrict__ betaBuf, int betaTypeCode,
@@ -4247,7 +4765,42 @@ void wideStreamReadRmsNorm(LaunchContext* context, NDArray* streams, NDArray* re
         amaxOut = modelOptClaimPrecomputedAmaxWriter(output, static_cast<void*>(streamPtr));
     }
 
-    if (amaxOut != nullptr) {
+    const bool vecEligible =
+        (sTypeCode == outTypeCode) && (sTypeCode >= 0 && sTypeCode <= 2) && (H <= 4096) &&
+        ((reinterpret_cast<uintptr_t>(streams->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u) &&
+        ((sTypeCode == 0) ? ((H & 3) == 0) : ((H & 7) == 0));
+
+    if (vecEligible) {
+        const LongType vecH = (sTypeCode == 0) ? (H >> 2) : (H >> 3);
+        const auto* sVec = reinterpret_cast<const uint4*>(streams->specialBuffer());
+        auto* outVec = reinterpret_cast<uint4*>(output->specialBuffer());
+        if (amaxOut != nullptr) {
+            if (sTypeCode == 1) {
+                wideStreamReadRmsNormVecKernel<float16, true><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, amaxOut);
+            } else {
+                wideStreamReadRmsNormVecKernel<bfloat16, true><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, amaxOut);
+            }
+        } else {
+            if (sTypeCode == 0) {
+                wideStreamReadRmsNormVecKernel<float, false><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, nullptr);
+            } else if (sTypeCode == 1) {
+                wideStreamReadRmsNormVecKernel<float16, false><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, nullptr);
+            } else {
+                wideStreamReadRmsNormVecKernel<bfloat16, false><<<static_cast<unsigned int>(numTokens), 256, 0, stream>>>(
+                    sVec, readW->specialBuffer(), rwTypeCode, normW->specialBuffer(), nwTypeCode,
+                    outVec, numTokens, S, vecH, eps, nullptr);
+            }
+        }
+    } else if (amaxOut != nullptr) {
         wideStreamReadRmsNormKernel<true><<<static_cast<unsigned int>(numTokens), 256, smemBytes, stream>>>(
             streams->specialBuffer(), sTypeCode, readW->specialBuffer(), rwTypeCode,
             normW->specialBuffer(), nwTypeCode, output->specialBuffer(), outTypeCode,
@@ -4277,15 +4830,53 @@ void wideStreamMixWrite(LaunchContext* context, NDArray* streams, NDArray* mixW,
     auto* streamPtr = context->getCudaStream();
     cudaStream_t stream = *streamPtr;
 
-    const LongType total = numTokens * H;
-    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((total + 255) / 256, 4096));
-    wideStreamMixWriteKernel<<<blocks, 256, 0, stream>>>(
-        streams->specialBuffer(), moeFloatTypeCode(streams->dataType()),
-        mixW->specialBuffer(), moeFloatTypeCode(mixW->dataType()),
-        writeW->specialBuffer(), moeFloatTypeCode(writeW->dataType()),
-        update->specialBuffer(), moeFloatTypeCode(update->dataType()),
-        output->specialBuffer(), moeFloatTypeCode(output->dataType()),
-        numTokens, S, H);
+    const int sTypeCode = moeFloatTypeCode(streams->dataType());
+    const int mTypeCode = moeFloatTypeCode(mixW->dataType());
+    const int wTypeCode = moeFloatTypeCode(writeW->dataType());
+    const int uTypeCode = moeFloatTypeCode(update->dataType());
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+    const bool vecEligible =
+        (S == 3 || S == 4) &&
+        (sTypeCode == uTypeCode) && (sTypeCode == outTypeCode) &&
+        (sTypeCode >= 0 && sTypeCode <= 2) &&
+        ((reinterpret_cast<uintptr_t>(streams->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(update->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u) &&
+        ((sTypeCode == 0) ? ((H & 3) == 0) : ((H & 7) == 0));
+
+    if (vecEligible) {
+        const LongType vecH = (sTypeCode == 0) ? (H >> 2) : (H >> 3);
+        const unsigned int gridX = static_cast<unsigned int>((vecH + 255) / 256);
+        const unsigned int gridY = static_cast<unsigned int>(std::min<LongType>(numTokens, 65535));
+        const dim3 grid(gridX, gridY, 1);
+        const bool aliased = (streams->specialBuffer() == output->specialBuffer());
+        const auto* sVec = reinterpret_cast<const uint4*>(streams->specialBuffer());
+        const auto* uVec = reinterpret_cast<const uint4*>(update->specialBuffer());
+        auto* outVec = reinterpret_cast<uint4*>(output->specialBuffer());
+        if (sTypeCode == 0) {
+            wideStreamMixWriteVecKernel<float><<<grid, 256, 0, stream>>>(
+                sVec, mixW->specialBuffer(), mTypeCode, writeW->specialBuffer(), wTypeCode,
+                uVec, outVec, numTokens, S, vecH, aliased);
+        } else if (sTypeCode == 1) {
+            wideStreamMixWriteVecKernel<float16><<<grid, 256, 0, stream>>>(
+                sVec, mixW->specialBuffer(), mTypeCode, writeW->specialBuffer(), wTypeCode,
+                uVec, outVec, numTokens, S, vecH, aliased);
+        } else {
+            wideStreamMixWriteVecKernel<bfloat16><<<grid, 256, 0, stream>>>(
+                sVec, mixW->specialBuffer(), mTypeCode, writeW->specialBuffer(), wTypeCode,
+                uVec, outVec, numTokens, S, vecH, aliased);
+        }
+    } else {
+        const LongType total = numTokens * H;
+        const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((total + 255) / 256, 4096));
+        wideStreamMixWriteKernel<<<blocks, 256, 0, stream>>>(
+            streams->specialBuffer(), sTypeCode,
+            mixW->specialBuffer(), mTypeCode,
+            writeW->specialBuffer(), wTypeCode,
+            update->specialBuffer(), uTypeCode,
+            output->specialBuffer(), outTypeCode,
+            numTokens, S, H);
+    }
 
     DebugHelper::checkGlobalErrorCode("wideStreamMixWrite failed");
     NDArray::registerSpecialUse({output}, {streams, mixW, writeW, update});
@@ -4379,18 +4970,51 @@ void gdpPrepareInputs(LaunchContext* context, NDArray* convOut, NDArray* betaLin
 
     const LongType totalBLH = B * L * H;
     const unsigned int blocks = static_cast<unsigned int>((totalBLH + 3) / 4);
-    gdpPrepareInputsWarpKernel<<<blocks, 128, 0, stream>>>(
-        convOut->specialBuffer(), moeFloatTypeCode(convOut->dataType()),
-        betaLin->specialBuffer(), moeFloatTypeCode(betaLin->dataType()),
-        alphaLin->specialBuffer(), moeFloatTypeCode(alphaLin->dataType()),
-        dtBias->specialBuffer(), moeFloatTypeCode(dtBias->dataType()),
-        ssmA->specialBuffer(), moeFloatTypeCode(ssmA->dataType()),
-        reinterpret_cast<float*>(qFlat->specialBuffer()),
-        reinterpret_cast<float*>(kFlat->specialBuffer()),
-        reinterpret_cast<float*>(vFlat->specialBuffer()),
-        reinterpret_cast<float*>(betaFlat->specialBuffer()),
-        reinterpret_cast<float*>(gFlat->specialBuffer()),
-        B, L, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+    const int convTypeCode = moeFloatTypeCode(convOut->dataType());
+    const int betaTypeCode = moeFloatTypeCode(betaLin->dataType());
+    const int alphaTypeCode = moeFloatTypeCode(alphaLin->dataType());
+    const int dtTypeCode = moeFloatTypeCode(dtBias->dataType());
+    const int aTypeCode = moeFloatTypeCode(ssmA->dataType());
+    auto* qOutPtr = reinterpret_cast<float*>(qFlat->specialBuffer());
+    auto* kOutPtr = reinterpret_cast<float*>(kFlat->specialBuffer());
+    auto* vOutPtr = reinterpret_cast<float*>(vFlat->specialBuffer());
+    auto* bOutPtr = reinterpret_cast<float*>(betaFlat->specialBuffer());
+    auto* gOutPtr = reinterpret_cast<float*>(gFlat->specialBuffer());
+
+    const bool fastVecOk =
+        (convTypeCode >= 0 && convTypeCode <= 2) &&
+        (Dk <= 256) && (Dv <= 256) &&
+        (Dk != 128 || (((reinterpret_cast<uintptr_t>(qOutPtr) | reinterpret_cast<uintptr_t>(kOutPtr)) & 15u) == 0u)) &&
+        (Dv != 128 || ((reinterpret_cast<uintptr_t>(vOutPtr) & 15u) == 0u));
+
+    if (fastVecOk && convTypeCode == 0) {
+        gdpPrepareInputsVecWarpKernel<float><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const float*>(convOut->specialBuffer()),
+            betaLin->specialBuffer(), betaTypeCode, alphaLin->specialBuffer(), alphaTypeCode,
+            dtBias->specialBuffer(), dtTypeCode, ssmA->specialBuffer(), aTypeCode,
+            qOutPtr, kOutPtr, vOutPtr, bOutPtr, gOutPtr, B, L, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+    } else if (fastVecOk && convTypeCode == 1) {
+        gdpPrepareInputsVecWarpKernel<float16><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const float16*>(convOut->specialBuffer()),
+            betaLin->specialBuffer(), betaTypeCode, alphaLin->specialBuffer(), alphaTypeCode,
+            dtBias->specialBuffer(), dtTypeCode, ssmA->specialBuffer(), aTypeCode,
+            qOutPtr, kOutPtr, vOutPtr, bOutPtr, gOutPtr, B, L, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+    } else if (fastVecOk && convTypeCode == 2) {
+        gdpPrepareInputsVecWarpKernel<bfloat16><<<blocks, 128, 0, stream>>>(
+            reinterpret_cast<const bfloat16*>(convOut->specialBuffer()),
+            betaLin->specialBuffer(), betaTypeCode, alphaLin->specialBuffer(), alphaTypeCode,
+            dtBias->specialBuffer(), dtTypeCode, ssmA->specialBuffer(), aTypeCode,
+            qOutPtr, kOutPtr, vOutPtr, bOutPtr, gOutPtr, B, L, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+    } else {
+        gdpPrepareInputsWarpKernel<<<blocks, 128, 0, stream>>>(
+            convOut->specialBuffer(), convTypeCode,
+            betaLin->specialBuffer(), betaTypeCode,
+            alphaLin->specialBuffer(), alphaTypeCode,
+            dtBias->specialBuffer(), dtTypeCode,
+            ssmA->specialBuffer(), aTypeCode,
+            qOutPtr, kOutPtr, vOutPtr, bOutPtr, gOutPtr,
+            B, L, H, Dk, Dv, r, l2Eps, ssmDecayMin);
+    }
 
     DebugHelper::checkGlobalErrorCode("gdpPrepareInputs failed");
     NDArray::registerSpecialUse({qFlat, kFlat, vFlat, betaFlat, gFlat},

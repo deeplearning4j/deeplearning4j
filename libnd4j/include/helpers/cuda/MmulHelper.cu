@@ -483,6 +483,39 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
                 ? static_cast<float>(x[(firstRow + r) * layout.aRow + firstK + k]) : 0.0f;
           }
         }
+      } else if constexpr (std::is_same<X, float>::value && std::is_same<AccT, float>::value) {
+        if (activeK == serialTile2DK) {
+          const int f4K0 = (tid & 7) << 2;
+          const int f4RowBase = tid >> 3;
+          #pragma unroll
+          for (int pass = 0; pass < TileM; pass += 32) {
+            const int r = f4RowBase + pass;
+            if (r < TileM) {
+              if (firstRow + r < layout.m) {
+                const float* xPtr = x + (firstRow + r) * layout.aRow + firstK + f4K0;
+                if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
+                  const float4 fv = __ldg(reinterpret_cast<const float4*>(xPtr));
+                  aTile[(f4K0 + 0) * aStride + r] = fv.x;
+                  aTile[(f4K0 + 1) * aStride + r] = fv.y;
+                  aTile[(f4K0 + 2) * aStride + r] = fv.z;
+                  aTile[(f4K0 + 3) * aStride + r] = fv.w;
+                } else {
+                  #pragma unroll
+                  for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * aStride + r] = __ldg(xPtr + j);
+                }
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * aStride + r] = 0.0f;
+              }
+            }
+          }
+        } else {
+          for (int i = tid; i < TileM * activeK; i += blockDim.x) {
+            const int r = i / activeK, k = i % activeK;
+            aTile[k * aStride + r] = (firstRow + r < layout.m)
+                ? __ldg(x + (firstRow + r) * layout.aRow + firstK + k) : 0.0f;
+          }
+        }
       } else {
         for (int i = tid; i < TileM * activeK; i += blockDim.x) {
           const int r = i / activeK, k = i % activeK;
@@ -515,6 +548,37 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
             const int n = i / activeK, k = i % activeK;
             bTile[k * bStride + n] = (firstCol + n < layout.n)
                 ? static_cast<float>(y[(firstCol + n) * layout.k + firstK + k]) : 0.0f;
+          }
+        }
+      } else if constexpr (std::is_same<Y, float>::value && std::is_same<AccT, float>::value) {
+        if (activeK == serialTile2DK) {
+          const int f4K0 = (tid & 7) << 2;
+          const int f4ColBase = tid >> 3;
+          #pragma unroll
+          for (int pass = 0; pass < static_cast<int>(serialTile2DN); pass += 32) {
+            const int n = f4ColBase + pass;
+            if (firstCol + n < layout.n) {
+              const float* yPtr = y + (firstCol + n) * layout.k + firstK + f4K0;
+              if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
+                const float4 fv = __ldg(reinterpret_cast<const float4*>(yPtr));
+                bTile[(f4K0 + 0) * bStride + n] = fv.x;
+                bTile[(f4K0 + 1) * bStride + n] = fv.y;
+                bTile[(f4K0 + 2) * bStride + n] = fv.z;
+                bTile[(f4K0 + 3) * bStride + n] = fv.w;
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * bStride + n] = __ldg(yPtr + j);
+              }
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * bStride + n] = 0.0f;
+            }
+          }
+        } else {
+          for (int i = tid; i < serialTile2DN * activeK; i += blockDim.x) {
+            const int n = i / activeK, k = i % activeK;
+            bTile[k * bStride + n] = (firstCol + n < layout.n)
+                ? __ldg(y + (firstCol + n) * layout.k + firstK + k) : 0.0f;
           }
         }
       } else {
@@ -957,6 +1021,281 @@ static void launchSerialGemmTiled(dim3 dims, cudaStream_t* stream, NDArray* x, N
     serialGemmTiledKernel<X, Y, Z, serialTileRows><<<blocks, dims.y, dims.z, *stream>>>(a, b, c, layout, alpha, beta);
 }
 
+struct SerialGeneralTileLayout {
+  LongType batch = 1;
+  LongType m = 0, n = 0, k = 0;
+  LongType aBatchStride = 0, aRow = 0, aK = 0;
+  LongType bBatchStride = 0, bK = 0, bCol = 0;
+  LongType cBatchStride = 0, cRow = 0, cCol = 0;
+};
+
+static bool cudaSerialGeneralTileLayout(NDArray* x, NDArray* y, NDArray* z, bool tx, bool ty,
+                                        SerialGeneralTileLayout& layout) {
+  if (z->dataType() != DataType::FLOAT32 && z->dataType() != DataType::HALF &&
+      z->dataType() != DataType::BFLOAT16) return false;
+  const int xr = x->rankOf(), yr = y->rankOf(), zr = z->rankOf();
+  if (xr < 2 || yr < 2 || zr != std::max(xr, yr) || zr > 4) return false;
+  const LongType* xs = shape::stride(x->shapeInfo());
+  const LongType* ys = shape::stride(y->shapeInfo());
+  const LongType* zs = shape::stride(z->shapeInfo());
+  const int xm = xr - (tx ? 1 : 2), xk = xr - (tx ? 2 : 1);
+  const int yk = yr - (ty ? 1 : 2), yn = yr - (ty ? 2 : 1);
+  layout = {};
+  layout.m = x->sizeAt(xm);
+  layout.n = y->sizeAt(yn);
+  layout.k = x->sizeAt(xk);
+  if (layout.m <= 0 || layout.n <= 0 || layout.k <= 0 || y->sizeAt(yk) != layout.k ||
+      z->sizeAt(zr - 2) != layout.m || z->sizeAt(zr - 1) != layout.n) return false;
+  layout.aRow = xs[xm];
+  layout.aK = xs[xk];
+  layout.bK = ys[yk];
+  layout.bCol = ys[yn];
+  layout.cRow = zs[zr - 2];
+  layout.cCol = zs[zr - 1];
+  if (zr == 2) {
+    layout.batch = 1;
+    return true;
+  }
+  if (zr == 3) {
+    const LongType b = z->sizeAt(0);
+    if (b <= 0) return false;
+    const LongType xb = (xr == 3) ? x->sizeAt(0) : 1;
+    const LongType yb = (yr == 3) ? y->sizeAt(0) : 1;
+    if ((xb != b && xb != 1) || (yb != b && yb != 1)) return false;
+    layout.batch = b;
+    layout.aBatchStride = (xr == 3 && xb == b) ? xs[0] : 0;
+    layout.bBatchStride = (yr == 3 && yb == b) ? ys[0] : 0;
+    layout.cBatchStride = zs[0];
+    return true;
+  }
+  // zr == 4: handle singleton dim-0 batch (e.g. [1, H, M, K]) cleanly without 64-bit coord decoding.
+  if (z->sizeAt(0) != 1) return false;
+  if ((xr == 4 && x->sizeAt(0) != 1) || (yr == 4 && y->sizeAt(0) != 1)) return false;
+  const LongType b = z->sizeAt(1);
+  if (b <= 0) return false;
+  const LongType xb = (xr >= 3) ? x->sizeAt(xr - 3) : 1;
+  const LongType yb = (yr >= 3) ? y->sizeAt(yr - 3) : 1;
+  if ((xb != b && xb != 1) || (yb != b && yb != 1)) return false;
+  layout.batch = b;
+  layout.aBatchStride = (xr >= 3 && xb == b) ? xs[xr - 3] : 0;
+  layout.bBatchStride = (yr >= 3 && yb == b) ? ys[yr - 3] : 0;
+  layout.cBatchStride = zs[1];
+  return true;
+}
+
+template <typename X, typename Y, typename Z>
+static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DGeneralKernel(
+    const X* __restrict__ x, const Y* __restrict__ y, Z* __restrict__ z,
+    SerialGeneralTileLayout layout, double alpha, double beta) {
+  constexpr int TileM = static_cast<int>(serialTile2DM);
+  constexpr int TileN = static_cast<int>(serialTile2DN);
+  constexpr int TileK = static_cast<int>(serialTile2DK);
+  constexpr int RegM = TileM / 16;
+  constexpr int RegN = static_cast<int>(serialTile2DRegN);
+  constexpr int aStride = TileM + 1;
+  constexpr int bStride = TileN + 1;
+  extern __shared__ unsigned char sharedStorage[];
+  float* aTile = reinterpret_cast<float*>(sharedStorage);
+  float* bTile = aTile + TileK * aStride;
+
+  const LongType nTiles = (layout.n - 1) / TileN + 1;
+  const LongType mTiles = (layout.m - 1) / TileM + 1;
+  const LongType tilesPerBatch = mTiles * nTiles;
+  const LongType totalTiles = layout.batch * tilesPerBatch;
+  const int tid = threadIdx.x;
+  const int ty = tid >> 4;
+  const int tx = tid & 15;
+  const int row64 = tid >> 2;
+  const int k8 = (tid & 3) << 3;
+
+  for (LongType tile = blockIdx.x; tile < totalTiles; tile += gridDim.x) {
+    const LongType bIdx = tile / tilesPerBatch;
+    const LongType remTile = tile - bIdx * tilesPerBatch;
+    const LongType firstRow = (remTile / nTiles) * TileM;
+    const LongType firstCol = (remTile % nTiles) * TileN;
+    const X* xB = x + bIdx * layout.aBatchStride;
+    const Y* yB = y + bIdx * layout.bBatchStride;
+    Z* zB = z + bIdx * layout.cBatchStride;
+
+    float sums[RegM][RegN] = {};
+    for (LongType firstK = 0; firstK < layout.k;) {
+      const int activeK = static_cast<int>(layout.k - firstK < TileK ? (layout.k - firstK) : TileK);
+      // Stage A[k][r]
+      if (activeK == TileK && layout.aK == 1) {
+        if constexpr (std::is_same<X, float16>::value || std::is_same<X, bfloat16>::value) {
+          if (firstRow + row64 < layout.m) {
+            const X* xPtr = xB + (firstRow + row64) * layout.aRow + firstK + k8;
+            if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
+              float xv[8];
+              serialUnpack8ToFloat<X>(__ldg(reinterpret_cast<const uint4*>(xPtr)), xv);
+              #pragma unroll
+              for (int j = 0; j < 8; ++j) aTile[(k8 + j) * aStride + row64] = xv[j];
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 8; ++j) aTile[(k8 + j) * aStride + row64] = static_cast<float>(xPtr[j]);
+            }
+          } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) aTile[(k8 + j) * aStride + row64] = 0.0f;
+          }
+        } else if constexpr (std::is_same<X, float>::value) {
+          const int f4K0 = (tid & 7) << 2;
+          const int f4RowBase = tid >> 3;
+          #pragma unroll
+          for (int pass = 0; pass < TileM; pass += 32) {
+            const int r = f4RowBase + pass;
+            if (firstRow + r < layout.m) {
+              const float* xPtr = xB + (firstRow + r) * layout.aRow + firstK + f4K0;
+              if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
+                const float4 fv = __ldg(reinterpret_cast<const float4*>(xPtr));
+                aTile[(f4K0 + 0) * aStride + r] = fv.x;
+                aTile[(f4K0 + 1) * aStride + r] = fv.y;
+                aTile[(f4K0 + 2) * aStride + r] = fv.z;
+                aTile[(f4K0 + 3) * aStride + r] = fv.w;
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * aStride + r] = __ldg(xPtr + j);
+              }
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * aStride + r] = 0.0f;
+            }
+          }
+        } else {
+          for (int i = tid; i < TileM * activeK; i += blockDim.x) {
+            const int r = i >> 5, k = i & 31;
+            aTile[k * aStride + r] = (firstRow + r < layout.m)
+                ? static_cast<float>(xB[(firstRow + r) * layout.aRow + (firstK + k) * layout.aK]) : 0.0f;
+          }
+        }
+      } else {
+        for (int i = tid; i < TileM * activeK; i += blockDim.x) {
+          const int r = i / activeK, k = i - r * activeK;
+          aTile[k * aStride + r] = (firstRow + r < layout.m)
+              ? static_cast<float>(xB[(firstRow + r) * layout.aRow + (firstK + k) * layout.aK]) : 0.0f;
+        }
+      }
+
+      // Stage B[k][n] (supports both bCol == 1 [K,N] coalesced non-transposed and bK == 1 [N,K]^T!)
+      if (activeK == TileK && layout.bK == 1) {
+        if constexpr (std::is_same<Y, float16>::value || std::is_same<Y, bfloat16>::value) {
+          if (firstCol + row64 < layout.n) {
+            const Y* yPtr = yB + (firstCol + row64) * layout.bCol + firstK + k8;
+            if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
+              float yv[8];
+              serialUnpack8ToFloat<Y>(__ldg(reinterpret_cast<const uint4*>(yPtr)), yv);
+              #pragma unroll
+              for (int j = 0; j < 8; ++j) bTile[(k8 + j) * bStride + row64] = yv[j];
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 8; ++j) bTile[(k8 + j) * bStride + row64] = static_cast<float>(yPtr[j]);
+            }
+          } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) bTile[(k8 + j) * bStride + row64] = 0.0f;
+          }
+        } else if constexpr (std::is_same<Y, float>::value) {
+          const int f4K0 = (tid & 7) << 2;
+          const int f4ColBase = tid >> 3;
+          #pragma unroll
+          for (int pass = 0; pass < TileN; pass += 32) {
+            const int n = f4ColBase + pass;
+            if (firstCol + n < layout.n) {
+              const float* yPtr = yB + (firstCol + n) * layout.bCol + firstK + f4K0;
+              if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
+                const float4 fv = __ldg(reinterpret_cast<const float4*>(yPtr));
+                bTile[(f4K0 + 0) * bStride + n] = fv.x;
+                bTile[(f4K0 + 1) * bStride + n] = fv.y;
+                bTile[(f4K0 + 2) * bStride + n] = fv.z;
+                bTile[(f4K0 + 3) * bStride + n] = fv.w;
+              } else {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * bStride + n] = __ldg(yPtr + j);
+              }
+            } else {
+              #pragma unroll
+              for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * bStride + n] = 0.0f;
+            }
+          }
+        } else {
+          for (int i = tid; i < TileN * activeK; i += blockDim.x) {
+            const int n = i >> 5, k = i & 31;
+            bTile[k * bStride + n] = (firstCol + n < layout.n)
+                ? static_cast<float>(yB[(firstK + k) * layout.bK + (firstCol + n) * layout.bCol]) : 0.0f;
+          }
+        }
+      } else if (layout.bCol == 1) {
+        // Direct coalesced loads along N (n = i & 63, k = i >> 6) — zero bank conflicts!
+        for (int i = tid; i < activeK * TileN; i += blockDim.x) {
+          const int k = i >> 6;
+          const int n = i & 63;
+          bTile[k * bStride + n] = (firstCol + n < layout.n)
+              ? static_cast<float>(yB[(firstK + k) * layout.bK + firstCol + n]) : 0.0f;
+        }
+      } else {
+        for (int i = tid; i < activeK * TileN; i += blockDim.x) {
+          const int k = i >> 6;
+          const int n = i & 63;
+          bTile[k * bStride + n] = (firstCol + n < layout.n)
+              ? static_cast<float>(yB[(firstK + k) * layout.bK + (firstCol + n) * layout.bCol]) : 0.0f;
+        }
+      }
+      __syncthreads();
+
+      #pragma unroll 4
+      for (int k = 0; k < activeK; ++k) {
+        const float* aRowK = aTile + k * aStride + ty * RegM;
+        const float* bRowK = bTile + k * bStride + tx;
+        float aVals[RegM];
+        float bVals[RegN];
+        #pragma unroll
+        for (int rm = 0; rm < RegM; ++rm) aVals[rm] = aRowK[rm];
+        #pragma unroll
+        for (int rn = 0; rn < RegN; ++rn) bVals[rn] = bRowK[rn * 16];
+        #pragma unroll
+        for (int rm = 0; rm < RegM; ++rm) {
+          #pragma unroll
+          for (int rn = 0; rn < RegN; ++rn) {
+            sums[rm][rn] = ops::helpers::matmulFma(aVals[rm], bVals[rn], sums[rm][rn]);
+          }
+        }
+      }
+      __syncthreads();
+      firstK += activeK;
+    }
+
+    #pragma unroll
+    for (int rm = 0; rm < RegM; ++rm) {
+      const LongType row = firstRow + ty * RegM + rm;
+      if (row < layout.m) {
+        #pragma unroll
+        for (int rn = 0; rn < RegN; ++rn) {
+          const LongType col = firstCol + tx + rn * 16;
+          if (col < layout.n) {
+            const LongType offset = row * layout.cRow + col * layout.cCol;
+            float result = ops::helpers::matmulMultiply(static_cast<float>(alpha), sums[rm][rn]);
+            if (beta != 0.0)
+              result = ops::helpers::matmulFma(static_cast<float>(beta), static_cast<float>(zB[offset]), result);
+            zB[offset] = static_cast<Z>(result);
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename X, typename Y, typename Z>
+static void launchSerialGemmTiled2DGeneral(dim3 dims, cudaStream_t* stream, NDArray* x, NDArray* y, NDArray* z,
+                                           SerialGeneralTileLayout layout, double alpha, double beta) {
+  const LongType nTiles = (layout.n - 1) / serialTile2DN + 1;
+  const LongType mTiles = (layout.m - 1) / serialTile2DM + 1;
+  const LongType totalTiles = layout.batch * mTiles * nTiles;
+  const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, totalTiles));
+  serialGemmTiled2DGeneralKernel<X, Y, Z><<<blocks, dims.y, dims.z, *stream>>>(
+      static_cast<const X*>(x->specialBuffer()), static_cast<const Y*>(y->specialBuffer()),
+      static_cast<Z*>(z->specialBuffer()), layout, alpha, beta);
+}
+
 template <typename X, typename Y = X, typename Z = X>
 static void launchSerialGemm(dim3 dims, cudaStream_t* stream, NDArray* x, NDArray* y, NDArray* z,
                             bool tx, bool ty, double alpha, double beta) {
@@ -1010,15 +1349,19 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
   const bool tiled = serialTileLayout(x, y, z, tx, ty, layout);
   const size_t accBytes = (z->dataType() == DataType::DOUBLE) ? sizeof(double) : sizeof(float);
   const bool tiled2d = tiled && layout.m >= 16 && layout.n >= 16 && accBytes == sizeof(float);
-  const auto dims = getLaunchDims(tiled2d ? "matmul_serial_fma_tiled_2d"
-                                          : (tiled ? "matmul_serial_fma_tiled" : "matmul_serial_fma"));
+  SerialGeneralTileLayout generalLayout{};
+  const bool generalTiled2d = (!tiled) && accBytes == sizeof(float) &&
+                              cudaSerialGeneralTileLayout(x, y, z, tx, ty, generalLayout) &&
+                              (generalLayout.m * generalLayout.n >= 256);
+  const auto dims = getLaunchDims((tiled2d || generalTiled2d) ? "matmul_serial_fma_tiled_2d"
+                                                              : (tiled ? "matmul_serial_fma_tiled" : "matmul_serial_fma"));
   // All paths use only existing device buffers and the supplied stream.
   const SerialMmulDeviceLimits limits = serialMmulDeviceLimits(context->getDeviceID());
   if (dims.x == 0 || dims.x > static_cast<unsigned int>(limits.maxGridX) ||
       dims.y == 0 || dims.y > static_cast<unsigned int>(limits.maxThreadsPerBlock) ||
       dims.y > static_cast<unsigned int>(limits.maxThreadsDimX))
     THROW_EXCEPTION("MATMUL SERIAL_FMA: invalid named launch dimensions");
-  if (tiled2d) {
+  if (tiled2d || generalTiled2d) {
     if (dims.y != serialTile2DThreads || dims.z != serialTile2DSharedElements * accBytes ||
         dims.z > static_cast<unsigned int>(limits.sharedMemPerBlock))
       THROW_EXCEPTION("MATMUL SERIAL_FMA 2D: tiled launch requires 256 threads and 16896 shared bytes");
@@ -1035,6 +1378,10 @@ void MmulHelper::matmulSerial(LaunchContext* context, NDArray* x, NDArray* y, ND
   if (tiled2d) {
     BUILD_TRIPLE_SELECTOR(x->dataType(), y->dataType(), z->dataType(), launchSerialGemmTiled2D,
                           (dims, stream, x, y, z, layout, alpha, beta),
+                          SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+  } else if (generalTiled2d) {
+    BUILD_TRIPLE_SELECTOR(x->dataType(), y->dataType(), z->dataType(), launchSerialGemmTiled2DGeneral,
+                          (dims, stream, x, y, z, generalLayout, alpha, beta),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   } else if (tiled) {
     BUILD_TRIPLE_SELECTOR(x->dataType(), y->dataType(), z->dataType(), launchSerialGemmTiled,
