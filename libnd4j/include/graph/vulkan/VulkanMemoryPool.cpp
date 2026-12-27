@@ -502,6 +502,109 @@ VulkanMemoryPool::VulkanMemoryPool(VkDeviceSize blockSize,
   }
 }
 
+namespace {
+std::atomic<size_t> g_nonHostMappedAllocCount{0};
+
+inline void registryInsertLocked(std::unordered_map<void*, VulkanAllocRecord>& registry,
+                                 std::map<uintptr_t, VkDeviceSize>& rangeIndex,
+                                 void* ptr, const VulkanAllocRecord& rec) {
+  auto [it, inserted] = registry.emplace(ptr, rec);
+  if (!inserted) {
+    const bool oldNonHost = (it->second.mappedPtr == nullptr);
+    const bool newNonHost = (rec.mappedPtr == nullptr);
+    it->second = rec;
+    if (oldNonHost != newNonHost) {
+      if (newNonHost) g_nonHostMappedAllocCount.fetch_add(1, std::memory_order_release);
+      else g_nonHostMappedAllocCount.fetch_sub(1, std::memory_order_release);
+    }
+  } else if (rec.mappedPtr == nullptr) {
+    g_nonHostMappedAllocCount.fetch_add(1, std::memory_order_release);
+  }
+  rangeIndex[reinterpret_cast<uintptr_t>(ptr)] = rec.logicalSize;
+}
+
+inline void registryEraseLocked(std::unordered_map<void*, VulkanAllocRecord>& registry,
+                                std::map<uintptr_t, VkDeviceSize>& rangeIndex,
+                                std::unordered_map<void*, VulkanAllocRecord>::iterator it) {
+  if (it->second.mappedPtr == nullptr) {
+    g_nonHostMappedAllocCount.fetch_sub(1, std::memory_order_release);
+  }
+  rangeIndex.erase(reinterpret_cast<uintptr_t>(it->first));
+  registry.erase(it);
+}
+
+struct PreResolvedCopyRecordsState {
+  uint64_t clearEpoch = 0;
+  const void* ptrA = nullptr;
+  VulkanAllocRecord recA{};
+  VkDeviceSize offA = 0;
+  const void* ptrB = nullptr;
+  VulkanAllocRecord recB{};
+  VkDeviceSize offB = 0;
+};
+thread_local PreResolvedCopyRecordsState tl_preResolvedCopyRecords;
+}  // namespace
+
+void vulkanSaveAndSetPreResolvedCopyRecords(
+    void* savedOut, uint64_t clearEpoch,
+    const void* ptrA, const VulkanAllocRecord* recA, VkDeviceSize offA,
+    const void* ptrB, const VulkanAllocRecord* recB, VkDeviceSize offB) {
+  if (savedOut != nullptr) {
+    *static_cast<PreResolvedCopyRecordsState*>(savedOut) = tl_preResolvedCopyRecords;
+  }
+  tl_preResolvedCopyRecords.clearEpoch = clearEpoch;
+  tl_preResolvedCopyRecords.ptrA = (recA != nullptr) ? ptrA : nullptr;
+  if (recA != nullptr) {
+    tl_preResolvedCopyRecords.recA = *recA;
+    tl_preResolvedCopyRecords.offA = offA;
+  }
+  tl_preResolvedCopyRecords.ptrB = (recB != nullptr) ? ptrB : nullptr;
+  if (recB != nullptr) {
+    tl_preResolvedCopyRecords.recB = *recB;
+    tl_preResolvedCopyRecords.offB = offB;
+  }
+}
+
+void vulkanRestorePreResolvedCopyRecords(const void* savedIn) {
+  if (savedIn != nullptr) {
+    tl_preResolvedCopyRecords = *static_cast<const PreResolvedCopyRecordsState*>(savedIn);
+  } else {
+    tl_preResolvedCopyRecords.ptrA = nullptr;
+    tl_preResolvedCopyRecords.ptrB = nullptr;
+  }
+}
+
+void vulkanPushPreResolvedCopyRecords(
+    uint64_t clearEpoch,
+    const void* ptrA, const VulkanAllocRecord* recA, VkDeviceSize offA,
+    const void* ptrB, const VulkanAllocRecord* recB, VkDeviceSize offB) {
+  vulkanSaveAndSetPreResolvedCopyRecords(nullptr, clearEpoch, ptrA, recA, offA, ptrB, recB, offB);
+}
+
+void vulkanClearPreResolvedCopyRecords() {
+  tl_preResolvedCopyRecords.ptrA = nullptr;
+  tl_preResolvedCopyRecords.ptrB = nullptr;
+}
+
+bool vulkanTryLookupPreResolvedCopyRecord(const VulkanMemoryPool& pool, const void* ptr,
+                                          VulkanAllocRecord& outRec, VkDeviceSize& outOff) {
+  if (ptr == nullptr) return false;
+  const auto& cur = tl_preResolvedCopyRecords;
+  if (cur.ptrA == nullptr && cur.ptrB == nullptr) return false;
+  if (cur.clearEpoch != pool.registryClearEpoch()) return false;
+  if (cur.ptrA == ptr) {
+    outRec = cur.recA;
+    outOff = cur.offA;
+    return true;
+  }
+  if (cur.ptrB == ptr) {
+    outRec = cur.recB;
+    outOff = cur.offB;
+    return true;
+  }
+  return false;
+}
+
 VulkanMemoryPool::~VulkanMemoryPool() { shutdown(); }
 
 void VulkanMemoryPool::shutdown() {
@@ -516,8 +619,7 @@ void VulkanMemoryPool::shutdown() {
       // Quarantined placements (allocation identity invariant 1) are
       // pool-owned: reclaim them with everything else.
       for (const auto& entry : quarantine_) {
-        registry_[entry.first] = entry.second;
-        rangeIndex_[reinterpret_cast<uintptr_t>(entry.first)] = entry.second.logicalSize;
+        registryInsertLocked(registry_, rangeIndex_, entry.first, entry.second);
       }
       quarantine_.clear();
       releasedQuarantine_.clear();  // already back in registry_
@@ -686,6 +788,7 @@ uint64_t VulkanMemoryPool::suspendRelease() {
     live.insert(live.end(), quarantine_.begin(), quarantine_.end());
     registry_.clear();
     rangeIndex_.clear();
+    g_nonHostMappedAllocCount.store(0, std::memory_order_release);
     quarantine_.clear();
     registryClearEpoch_.fetch_add(1, std::memory_order_release);
   }
@@ -861,8 +964,7 @@ bool VulkanMemoryPool::releaseInvalidatedLocked(void* ptr) {
         base < releasedBase + static_cast<uintptr_t>(releasedSpan) &&
         releasedBase < base + static_cast<uintptr_t>(span);
     if (overlappedReleased && !overlapsTombstoneLocked(base, span)) {
-      registry_[quarantined->first] = quarantined->second;
-      rangeIndex_[base] = quarantined->second.logicalSize;
+      registryInsertLocked(registry_, rangeIndex_, quarantined->first, quarantined->second);
       releasedQuarantine_.push_back(quarantined->first);
       quarantined = quarantine_.erase(quarantined);
     } else {
@@ -914,8 +1016,7 @@ bool VulkanMemoryPool::quarantineIfOverlapsTombstone(void* ptr) {
   if (!overlapsTombstoneLocked(base, it->second.logicalSize)) return false;
   const uint64_t quarantinedGen = it->second.generation;
   quarantine_[ptr] = it->second;
-  registry_.erase(it);
-  rangeIndex_.erase(base);
+  registryEraseLocked(registry_, rangeIndex_, it);
   generationBandEpochs_[generationBand(quarantinedGen)].fetch_add(1, std::memory_order_release);
   tombstoneCollisions_.fetch_add(1, std::memory_order_relaxed);
   DSP_DIAG(MEMORY,
@@ -1567,8 +1668,7 @@ void* VulkanMemoryPool::allocateDedicated(
     std::lock_guard<std::mutex> rlk(registryMtx_);
     // allocate()/allocateHostVisible() quarantine this placement if it
     // overlaps a tombstone (allocation identity invariant 1).
-    registry_[retPtr] = rec;
-    rangeIndex_[reinterpret_cast<uintptr_t>(retPtr)] = logicalSize;
+    registryInsertLocked(registry_, rangeIndex_, retPtr, rec);
   }
 
   if (!failover) {
@@ -1894,8 +1994,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
 
             {
               std::lock_guard<std::mutex> rlk(registryMtx_);
-              registry_[ptr] = record;
-              rangeIndex_[reinterpret_cast<uintptr_t>(ptr)] = logicalSize;
+              registryInsertLocked(registry_, rangeIndex_, ptr, record);
             }
 
             state.trackedBytes.fetch_add(
@@ -2094,8 +2193,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   {
     std::lock_guard<std::mutex> rlk(registryMtx_);
     // See allocateDedicated(): invariant 1 is enforced by the public entries.
-    registry_[ptr] = record;
-    rangeIndex_[reinterpret_cast<uintptr_t>(ptr)] = logicalSize;
+    registryInsertLocked(registry_, rangeIndex_, ptr, record);
   }
 
   state.trackedBytes.fetch_add(
@@ -2859,8 +2957,7 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
       return false;
     }
     rec = it->second;
-    registry_.erase(it);
-    rangeIndex_.erase(reinterpret_cast<uintptr_t>(ptr));
+    registryEraseLocked(registry_, rangeIndex_, it);
     generationBandEpochs_[generationBand(rec.generation)].fetch_add(1, std::memory_order_release);
   }
 
@@ -3048,6 +3145,7 @@ bool VulkanMemoryPool::queryRecord(void* ptr, VulkanAllocRecord& record) const {
 }
 
 bool VulkanMemoryPool::isHostAddressable(const void* ptr) const {
+  if (g_nonHostMappedAllocCount.load(std::memory_order_acquire) == 0) return true;
   std::lock_guard<std::mutex> rlk(registryMtx_);
   VulkanAllocRecord record;
   VkDeviceSize byteOffset = 0;
@@ -3301,17 +3399,30 @@ bool VulkanMemoryPool::copyHostToDeviceAsync(
     VulkanExecutionStream* stream, VkDeviceSize dstOffset,
     VkDeviceSize srcOffset) {
   if (bytes == 0) return true;
+  if (dstDevice == nullptr || srcHost == nullptr || stream == nullptr) return false;
   VulkanAllocRecord record;
   VkDeviceSize dstInterior = 0;
   // dstDevice may itself be an interior pointer; bound-check dstOffset against
   // the space remaining after dstDevice's own offset into its allocation, and
   // let enqueueCopy fold both offsets into the actual VkBufferCopy region.
-  return dstDevice != nullptr && srcHost != nullptr && stream != nullptr &&
-         resolveRecord(dstDevice, record, dstInterior) &&
-         dstOffset <= record.logicalSize - dstInterior &&
-         bytes <= (record.logicalSize - dstInterior) - dstOffset &&
-         stream->deviceId() == record.deviceId &&
-         stream->enqueueCopy(dstDevice, srcHost, bytes, 1, dstOffset, srcOffset);
+  const bool resolved =
+      vulkanTryLookupPreResolvedCopyRecord(*this, dstDevice, record, dstInterior) ||
+      resolveRecord(dstDevice, record, dstInterior);
+  if (!resolved ||
+      dstOffset > record.logicalSize - dstInterior ||
+      bytes > (record.logicalSize - dstInterior) - dstOffset ||
+      stream->deviceId() != record.deviceId) {
+    return false;
+  }
+  PreResolvedCopyRecordsState saved{};
+  vulkanSaveAndSetPreResolvedCopyRecords(&saved, registryClearEpoch(),
+                                         dstDevice, &record, dstInterior,
+                                         nullptr, nullptr, 0);
+  struct RestoreGuard {
+    const PreResolvedCopyRecordsState& s;
+    ~RestoreGuard() { vulkanRestorePreResolvedCopyRecords(&s); }
+  } restoreGuard{saved};
+  return stream->enqueueCopy(dstDevice, srcHost, bytes, 1, dstOffset, srcOffset);
 }
 
 bool VulkanMemoryPool::copyDeviceToHostAsync(
@@ -3319,14 +3430,27 @@ bool VulkanMemoryPool::copyDeviceToHostAsync(
     VulkanExecutionStream* stream, VkDeviceSize dstOffset,
     VkDeviceSize srcOffset) {
   if (bytes == 0) return true;
+  if (dstHost == nullptr || srcDevice == nullptr || stream == nullptr) return false;
   VulkanAllocRecord record;
   VkDeviceSize srcInterior = 0;
-  return dstHost != nullptr && srcDevice != nullptr && stream != nullptr &&
-         resolveRecord(srcDevice, record, srcInterior) &&
-         srcOffset <= record.logicalSize - srcInterior &&
-         bytes <= (record.logicalSize - srcInterior) - srcOffset &&
-         stream->deviceId() == record.deviceId &&
-         stream->enqueueCopy(dstHost, srcDevice, bytes, 2, dstOffset, srcOffset);
+  const bool resolved =
+      vulkanTryLookupPreResolvedCopyRecord(*this, srcDevice, record, srcInterior) ||
+      resolveRecord(srcDevice, record, srcInterior);
+  if (!resolved ||
+      srcOffset > record.logicalSize - srcInterior ||
+      bytes > (record.logicalSize - srcInterior) - srcOffset ||
+      stream->deviceId() != record.deviceId) {
+    return false;
+  }
+  PreResolvedCopyRecordsState saved{};
+  vulkanSaveAndSetPreResolvedCopyRecords(&saved, registryClearEpoch(),
+                                         srcDevice, &record, srcInterior,
+                                         nullptr, nullptr, 0);
+  struct RestoreGuard {
+    const PreResolvedCopyRecordsState& s;
+    ~RestoreGuard() { vulkanRestorePreResolvedCopyRecords(&s); }
+  } restoreGuard{saved};
+  return stream->enqueueCopy(dstHost, srcDevice, bytes, 2, dstOffset, srcOffset);
 }
 
 bool VulkanMemoryPool::copyDeviceToDeviceAsync(
@@ -3340,8 +3464,14 @@ bool VulkanMemoryPool::copyDeviceToDeviceAsync(
   VulkanAllocRecord srcRecord;
   VkDeviceSize dstInterior = 0;
   VkDeviceSize srcInterior = 0;
-  if (!resolveRecord(dstDevice, dstRecord, dstInterior) ||
-      !resolveRecord(srcDevice, srcRecord, srcInterior) ||
+  bool dstOk = vulkanTryLookupPreResolvedCopyRecord(*this, dstDevice, dstRecord, dstInterior);
+  bool srcOk = vulkanTryLookupPreResolvedCopyRecord(*this, srcDevice, srcRecord, srcInterior);
+  if (!dstOk || !srcOk) {
+    std::lock_guard<std::mutex> rlk(registryMtx_);
+    if (!dstOk) dstOk = resolveRecordLocked(dstDevice, dstRecord, dstInterior);
+    if (dstOk && !srcOk) srcOk = resolveRecordLocked(srcDevice, srcRecord, srcInterior);
+  }
+  if (!dstOk || !srcOk ||
       dstOffset > dstRecord.logicalSize - dstInterior ||
       bytes > (dstRecord.logicalSize - dstInterior) - dstOffset ||
       srcOffset > srcRecord.logicalSize - srcInterior ||
@@ -3357,6 +3487,15 @@ bool VulkanMemoryPool::copyDeviceToDeviceAsync(
     return copyDeviceToDeviceThroughHost(dstDevice, srcDevice, bytes, stream,
                                          dstOffset, srcOffset);
   }
+
+  PreResolvedCopyRecordsState saved{};
+  vulkanSaveAndSetPreResolvedCopyRecords(&saved, registryClearEpoch(),
+                                         dstDevice, &dstRecord, dstInterior,
+                                         srcDevice, &srcRecord, srcInterior);
+  struct RestoreGuard {
+    const PreResolvedCopyRecordsState& s;
+    ~RestoreGuard() { vulkanRestorePreResolvedCopyRecords(&s); }
+  } restoreGuard{saved};
 
   // Detect "same underlying allocation" by VkBuffer identity rather than raw
   // pointer equality: dstDevice/srcDevice may be an interior pointer into the

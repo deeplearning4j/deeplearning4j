@@ -2096,17 +2096,14 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // already holds externalArrays[index] from the memcpy above.
     if (isExternalInputWrittenInPlace(index)) continue;
     NDArray* source = externalArrays[index];
-    if (source == nullptr || source->isEmpty() ||
-        source->dataBuffer() == nullptr) {
-      continue;
-    }
-
-    // Device-managed state (a KV cache the attention kernel writes in place) is
-    // never staged, matching CUDA's staging passthrough: a staging copy would
-    // receive the kernel's write while the caller's buffer kept the old bytes,
-    // and the next execute would re-stage those old bytes over the update.
+    if (source == nullptr) continue;
+    // Device-managed state (KV/conv caches written in place) is never staged;
+    // check before source->isEmpty() to avoid ~18 NDArray::shapeInfo() @plt calls/token.
     if (isDeviceManagedExternalInput(index, source)) {
       effectiveExternals_[index] = source;
+      continue;
+    }
+    if (source->dataBuffer() == nullptr || source->isEmpty()) {
       continue;
     }
 
@@ -2443,18 +2440,22 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       (getPlanPhase() == PlanPhase::REPLAYING && !cachedVariableExtIndices_.empty());
   auto visitExternal = [&](int i) {
     if (i < 0 || i >= numExt || !readHere[static_cast<size_t>(i)] ||
-        externalArrays[i] == nullptr || externalArrays[i]->isEmpty()) {
+        externalArrays[i] == nullptr) {
       return;
     }
     auto* db = externalArrays[i]->dataBuffer();
+    if (db != nullptr && db->deviceId() == currentDevice &&
+        db->isSpecialActual() && db->special() != nullptr) {
+      db->readSpecial();
+      return;
+    }
+    if (externalArrays[i]->isEmpty()) {
+      return;
+    }
     if (db != nullptr && db->deviceId() != currentDevice) {
       if (db->isPrimaryActual() && !db->isSpecialActual()) {
         db->syncToSpecial(false);
       }
-      return;
-    }
-    if (db != nullptr && db->isSpecialActual() && db->special() != nullptr) {
-      db->readSpecial();
       return;
     }
     // If this variable input is host-dirty on this device and already has a
@@ -2497,7 +2498,14 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   NDArray** effective = stagingResult.effectiveExternals;
   verifyStagingNotStale(externalArrays, effective, numExt, executionStream,
                         diagTag);
-  if (stagingMaintainedThisExec_ &&
+  // platformTryFrozenFastPath calls performPreReplaySync() once per executeCount_;
+  // skip building the ~50-var intra-execute staging stamp (~300 @plt calls/token)
+  // when invoked from the single-shot frozen fast path.
+  const bool skipIntraExecStamp =
+      diagTag != nullptr && std::strcmp(diagTag, "vulkan_frozen_fast_path") == 0;
+  if (skipIntraExecStamp) {
+    tlVulkanExecStagingStamp().plan = nullptr;
+  } else if (stagingMaintainedThisExec_ &&
       effectiveExternals_ != nullptr &&
       activeStagingBuffers_ != nullptr &&
       activeStagingDevice_ == currentDevice &&

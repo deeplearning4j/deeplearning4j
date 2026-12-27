@@ -80,6 +80,11 @@ namespace graph {
 extern thread_local LongType tl_cappedAllocationCharge;
 extern void vulkanEagerFlushBatchesReferencing(void* ptr);
 extern void vulkanEagerFlushBatchesReferencingBuffer(const DataBuffer* buf);
+extern void vulkanPushPreResolvedCopyRecords(
+    uint64_t clearEpoch,
+    const void* ptrA, const VulkanAllocRecord* recA, VkDeviceSize offA,
+    const void* ptrB, const VulkanAllocRecord* recB, VkDeviceSize offB);
+extern void vulkanClearPreResolvedCopyRecords();
 }  // namespace graph
 
 // ─── Thread-local state (required by DataBuffer.h macros) ──────────────────────
@@ -1215,9 +1220,25 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
 
   if (_specialBuffer == nullptr) allocateSpecial();
   auto& pool = sd::graph::VulkanMemoryPool::getInstance();
-  const int dstDevice = resolveVulkanAllocationDevice(
-      _specialBuffer, _specialDeviceId, _deviceId,
-      "DataBuffer::copyBufferFrom: invalid destination Vulkan allocation identity");
+  sd::graph::VulkanAllocRecord dstRecord{};
+  VkDeviceSize dstInterior = 0;
+  if (_specialBuffer == nullptr || !pool.resolveRecord(_specialBuffer, dstRecord, dstInterior) ||
+      dstRecord.deviceId < 0) {
+    THROW_EXCEPTION(
+        "DataBuffer::copyBufferFrom: invalid destination Vulkan allocation identity");
+  }
+  const int dstDevice = dstRecord.deviceId;
+  {
+    int expectedDevice = -1;
+    if (!_specialDeviceId.compare_exchange_strong(
+            expectedDevice, dstDevice, std::memory_order_acq_rel,
+            std::memory_order_acquire) &&
+        expectedDevice != dstDevice) {
+      THROW_EXCEPTION(
+          "DataBuffer::copyBufferFrom: invalid destination Vulkan allocation identity");
+    }
+    _deviceId.store(dstDevice, std::memory_order_release);
+  }
 
   auto* copyStream =
       sd::graph::VulkanExecutionStream::currentOrDefault(dstDevice);
@@ -1227,10 +1248,22 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
   }
   waitForSpecialWriteEvent(copyStream);
 
+  struct ScopedCopyRecords {
+    ScopedCopyRecords(uint64_t epoch,
+                      const void* ptrA, const sd::graph::VulkanAllocRecord* recA, VkDeviceSize offA,
+                      const void* ptrB, const sd::graph::VulkanAllocRecord* recB, VkDeviceSize offB) {
+      sd::graph::vulkanPushPreResolvedCopyRecords(epoch, ptrA, recA, offA, ptrB, recB, offB);
+    }
+    ~ScopedCopyRecords() { sd::graph::vulkanClearPreResolvedCopyRecords(); }
+  };
+
   // A partial write must preserve the untouched primary-actual destination
   // bytes.
   if (copyBytes < static_cast<VkDeviceSize>(getLenInBytes()) &&
       !isSpecialActual() && isPrimaryActual() && _primaryBuffer != nullptr) {
+    ScopedCopyRecords copyRecs(pool.registryClearEpoch(),
+                               _specialBuffer, &dstRecord, dstInterior,
+                               nullptr, nullptr, 0);
     if (!pool.copyHostToDeviceAsync(
             _specialBuffer, _primaryBuffer,
             static_cast<VkDeviceSize>(getLenInBytes()), copyStream, 0, 0)) {
@@ -1248,6 +1281,9 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
       (other._specialBuffer == nullptr ||
        (!other.isSpecialActual() && other.isPrimaryActual()));
   if (primarySource) {
+    ScopedCopyRecords copyRecs(pool.registryClearEpoch(),
+                               _specialBuffer, &dstRecord, dstInterior,
+                               nullptr, nullptr, 0);
     if (!pool.copyHostToDeviceAsync(
             _specialBuffer, other._primaryBuffer, copyBytes, copyStream,
             dstOffset, srcOffset)) {
@@ -1260,18 +1296,24 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
       THROW_EXCEPTION(
           "DataBuffer::copyBufferFrom: source has no authoritative Vulkan storage");
     }
-    const int srcDevice = validateVulkanAllocationDevice(
-        other._specialBuffer, other._specialDeviceId,
-        "DataBuffer::copyBufferFrom: invalid source Vulkan allocation identity");
+    sd::graph::VulkanAllocRecord sourceRecord{};
+    VkDeviceSize srcInterior = 0;
+    const int trackedSrcDevice =
+        other._specialDeviceId.load(std::memory_order_acquire);
+    if (!pool.resolveRecord(other._specialBuffer, sourceRecord, srcInterior) ||
+        sourceRecord.deviceId < 0 ||
+        (trackedSrcDevice >= 0 && trackedSrcDevice != sourceRecord.deviceId)) {
+      THROW_EXCEPTION(
+          "DataBuffer::copyBufferFrom: invalid source Vulkan allocation identity");
+    }
+    const int srcDevice = sourceRecord.deviceId;
 
     // A device with no direct path to the source's memory reads it through
     // host memory on defaultCopy(srcDevice). Order that stream after the last
     // recorded write on srcDevice (mirroring DataBuffer::migrate()).
-    sd::graph::VulkanAllocRecord sourceRecord;
     const bool direct =
         srcDevice == dstDevice ||
-        (pool.queryRecord(other._specialBuffer, sourceRecord) &&
-         sd::graph::VulkanExecutionStream::canReadDirectly(sourceRecord, dstDevice));
+        sd::graph::VulkanExecutionStream::canReadDirectly(sourceRecord, dstDevice);
     auto* sourceStream = direct
         ? sd::graph::VulkanExecutionStream::currentOrDefault(srcDevice)
         : sd::graph::VulkanExecutionStream::defaultCopy(srcDevice);
@@ -1281,6 +1323,9 @@ void DataBuffer::copyBufferFrom(const DataBuffer& other,
     }
     other.waitForSpecialWriteEvent(sourceStream);
 
+    ScopedCopyRecords copyRecs(pool.registryClearEpoch(),
+                               _specialBuffer, &dstRecord, dstInterior,
+                               other._specialBuffer, &sourceRecord, srcInterior);
     const bool copied =
         direct ? pool.copyDeviceToDeviceAsync(
                      _specialBuffer, other._specialBuffer, copyBytes,

@@ -1426,10 +1426,15 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   bool hasCachedDstRecord = false;
   bool hasCachedSrcRecord = false;
   {
+    extern bool vulkanTryLookupPreResolvedCopyRecord(const VulkanMemoryPool& pool, const void* ptr,
+                                                     VulkanAllocRecord& outRec, VkDeviceSize& outOff);
     auto& pool = VulkanMemoryPool::getInstance();
     auto flushTokenIfTracked = [&](const void* ptr, VulkanAllocRecord& outRec,
                                    VkDeviceSize& outInterior, bool& outCached) -> bool {
-      if (!pool.resolveRecord(const_cast<void*>(ptr), outRec, outInterior)) return false;
+      if (!vulkanTryLookupPreResolvedCopyRecord(pool, ptr, outRec, outInterior) &&
+          !pool.resolveRecord(const_cast<void*>(ptr), outRec, outInterior)) {
+        return false;
+      }
       outCached = true;
       void* basePtr = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(ptr) - static_cast<uintptr_t>(outInterior));
       vulkanEagerFlushBatchesReferencing(basePtr);

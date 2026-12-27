@@ -2041,6 +2041,60 @@ bool slotHasAnyLiveOutputSlot_(const NativeSlot* slots, int slotIndex, int total
   return false;
 }
 
+kernelspec::SlotDescriptor buildLaneSlotDescriptorRaw_(
+    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
+    int slotIndex, int totalSlots, NDArray** resolvedOutputSlots, int resolvedTotalOutputSlots,
+    NDArray** externalInputs, int numExternalInputs) {
+  kernelspec::SlotDescriptor described =
+      kernelspec::describeSlot(device, slots, slotIndex, totalSlots, resolvedOutputSlots, resolvedTotalOutputSlots,
+                               externalInputs, numExternalInputs,
+                               request.externalInputShapeInfos, request.numExternalInputShapeInfos);
+  // The plan's artifact policy reaches every admission described here, the emission probe included.
+  described.compilation = request.compilationPolicy();
+  if (request.externalInputOffsets != nullptr) {
+    for (kernelspec::SlotOperand& operand : described.inputs) {
+      if (operand.id < 0) {
+        const LongType ext = -(operand.id + 1);
+        if (ext < request.numExternalInputShapeInfos) operand.offset = request.externalInputOffsets[ext];
+      }
+    }
+  }
+  if (request.externalInputValues == nullptr || request.externalInputValueCounts == nullptr) {
+    return described;
+  }
+  // A keyed external operand takes the plan's record of the call before any array
+  // describeSlot read. The record was taken at execute entry, while the caller's host
+  // copy was current (for an external shape control it is also what the segment's
+  // identity hashes, NativeDynamicShapePlan::computeSegmentShapeKey); an array handed to
+  // a compile after the freeze has staged the call's inputs may no longer hold a
+  // current host copy, so the array alone describes the operand differently than
+  // admission did. A record whose element count is not the operand's does not describe
+  // it, and the description describeSlot built stands.
+  for (kernelspec::SlotOperand& operand : described.inputs) {
+    if (!operand.valuesKeyed || operand.id >= 0) continue;
+    const LongType ext = -(operand.id + 1);
+    if (ext >= request.numExternalInputShapeInfos) continue;
+    const double* values = request.externalInputValues[ext];
+    const LongType count = request.externalInputValueCounts[ext];
+    const LongType expected = operand.empty() ? 0 : operand.elements();
+    if (count < 0 || count != expected || (count > 0 && values == nullptr)) continue;
+    if (count > 0)
+      operand.values.assign(values, values + count);
+    else
+      operand.values.clear();
+    operand.valuesKnown = true;
+    operand.valuesPending = false;
+    if (DataTypeUtils::isZ(operand.type)) {
+      operand.keyedRangeKnown = true;
+      if (count > 0) {
+        operand.keyedMin = *std::min_element(values, values + count);
+        operand.keyedMax = *std::max_element(values, values + count);
+      }
+    }
+  }
+  return described;
+}
+
 }  // namespace
 
 kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& device,
@@ -2085,54 +2139,9 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
       return cached;
     }
   }
-  kernelspec::SlotDescriptor described =
-      kernelspec::describeSlot(device, slots, slotIndex, totalSlots, resolvedOutputSlots, resolvedTotalOutputSlots,
-                               externalInputs, numExternalInputs,
-                               request.externalInputShapeInfos, request.numExternalInputShapeInfos);
-  // The plan's artifact policy reaches every admission described here, the emission probe included.
-  described.compilation = request.compilationPolicy();
-  if (request.externalInputOffsets != nullptr) {
-    for (kernelspec::SlotOperand& operand : described.inputs) {
-      if (operand.id < 0) {
-        const LongType ext = -(operand.id + 1);
-        if (ext < request.numExternalInputShapeInfos) operand.offset = request.externalInputOffsets[ext];
-      }
-    }
-  }
-  if (request.externalInputValues == nullptr || request.externalInputValueCounts == nullptr) {
-    if (useDescribedMemo) gBuildSegmentsMemo.describedSlots.emplace(descKey, described);
-    return described;
-  }
-  // A keyed external operand takes the plan's record of the call before any array
-  // describeSlot read. The record was taken at execute entry, while the caller's host
-  // copy was current (for an external shape control it is also what the segment's
-  // identity hashes, NativeDynamicShapePlan::computeSegmentShapeKey); an array handed to
-  // a compile after the freeze has staged the call's inputs may no longer hold a
-  // current host copy, so the array alone describes the operand differently than
-  // admission did. A record whose element count is not the operand's does not describe
-  // it, and the description describeSlot built stands.
-  for (kernelspec::SlotOperand& operand : described.inputs) {
-    if (!operand.valuesKeyed || operand.id >= 0) continue;
-    const LongType ext = -(operand.id + 1);
-    if (ext >= request.numExternalInputShapeInfos) continue;
-    const double* values = request.externalInputValues[ext];
-    const LongType count = request.externalInputValueCounts[ext];
-    const LongType expected = operand.empty() ? 0 : operand.elements();
-    if (count < 0 || count != expected || (count > 0 && values == nullptr)) continue;
-    if (count > 0)
-      operand.values.assign(values, values + count);
-    else
-      operand.values.clear();
-    operand.valuesKnown = true;
-    operand.valuesPending = false;
-    if (DataTypeUtils::isZ(operand.type)) {
-      operand.keyedRangeKnown = true;
-      if (count > 0) {
-        operand.keyedMin = *std::min_element(values, values + count);
-        operand.keyedMax = *std::max_element(values, values + count);
-      }
-    }
-  }
+  kernelspec::SlotDescriptor described = buildLaneSlotDescriptorRaw_(
+      device, request, slots, slotIndex, totalSlots, resolvedOutputSlots, resolvedTotalOutputSlots,
+      externalInputs, numExternalInputs);
   if (useDescribedMemo) {
     auto [insIt, _] = gBuildSegmentsMemo.describedSlots.emplace(descKey, std::move(described));
     return insIt->second;
@@ -2177,16 +2186,14 @@ const kernelspec::SlotDescriptor* describeLaneSlotConstPtr_(
       ownedOut.device = device;
       return &ownedOut;
     }
-    ownedOut = describeLaneSlot(device, request, slots, slotIndex, totalSlots);
-    auto itAfter = memo.describedSlots.find(descKey);
-    if (itAfter != memo.describedSlots.end() &&
-        itAfter->second.device.ordinal == device.ordinal &&
-        itAfter->second.device.profileKey() == device.profileKey()) {
-      return &itAfter->second;
-    }
-    return &ownedOut;
+    auto [insIt, _] = memo.describedSlots.emplace(
+        std::move(descKey),
+        buildLaneSlotDescriptorRaw_(device, request, slots, slotIndex, totalSlots,
+                                    resolvedOutputSlots, resolvedTotalOutputSlots, nullptr, 0));
+    return &insIt->second;
   }
-  ownedOut = describeLaneSlot(device, request, slots, slotIndex, totalSlots);
+  ownedOut = buildLaneSlotDescriptorRaw_(device, request, slots, slotIndex, totalSlots,
+                                         resolvedOutputSlots, resolvedTotalOutputSlots, nullptr, 0);
   return &ownedOut;
 }
 
