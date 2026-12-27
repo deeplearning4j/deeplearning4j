@@ -8273,7 +8273,9 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
           if (e + 4 < count && externalInputs[e + 4] != nullptr) {
-            __builtin_prefetch(externalInputs[e + 4], 0, 0);
+            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 4]);
+            __builtin_prefetch(pfBase, 0, 1);
+            __builtin_prefetch(pfBase + 64, 0, 1);
           }
 #endif
           const auto& h = hotData[e];
@@ -8284,8 +8286,8 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           }
           if (arr != nullptr &&
               (arr->dataBuffer() != h.db ||
-               arr->offset() != h.offset ||
-               arr->shapeInfoConstBuffer() != h.shapeBuf)) {
+               arr->shapeInfoConstBuffer() != h.shapeBuf ||
+               arr->offset() != h.offset)) {
             allIdentical = false;
             break;
           }
@@ -8294,7 +8296,9 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
           if (e + 4 < count && externalInputs[e + 4] != nullptr) {
-            __builtin_prefetch(externalInputs[e + 4], 0, 0);
+            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 4]);
+            __builtin_prefetch(pfBase, 0, 1);
+            __builtin_prefetch(pfBase + 64, 0, 1);
           }
 #endif
           const auto& h = hotData[e];
@@ -8305,8 +8309,8 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           }
           if (arr != nullptr &&
               (arr->dataBuffer() != h.db ||
-               arr->offset() != h.offset ||
-               (h.shapeBuf != nullptr && arr->shapeInfoConstBuffer() != h.shapeBuf))) {
+               (h.shapeBuf != nullptr && arr->shapeInfoConstBuffer() != h.shapeBuf) ||
+               arr->offset() != h.offset)) {
             allIdentical = false;
             break;
           }
