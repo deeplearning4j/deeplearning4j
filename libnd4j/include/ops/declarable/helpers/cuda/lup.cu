@@ -561,14 +561,17 @@ static Status determinantFromLu_(LaunchContext *context, NDArray *input, NDArray
   auto pivots = reinterpret_cast<int *>(pivotsWs.data());
   auto infos = reinterpret_cast<int *>(infosWs.data());
 
-  NDArray::prepareSpecialUse({&factors}, {});
+  std::vector<NDArray *> factorsList{&factors};
+  std::vector<NDArray *> outputList{output};
+
+  NDArray::prepareSpecialUse(factorsList, {});
   if (workType == DOUBLE)
     luBatch_<double>(context, reinterpret_cast<double *>(factors.specialBuffer()), pivots, infos, n, batch);
   else
     luBatch_<float>(context, reinterpret_cast<float *>(factors.specialBuffer()), pivots, infos, n, batch);
-  NDArray::registerSpecialUse({&factors}, {});
+  NDArray::registerSpecialUse(factorsList, {});
 
-  NDArray::prepareSpecialUse({output}, {&factors});
+  NDArray::prepareSpecialUse(outputList, factorsList);
   dim3 launchDims = getLaunchDims("logAbsDeterminant");
   auto outputBuf = reinterpret_cast<T *>(output->specialBuffer());
   if (workType == DOUBLE)
@@ -580,7 +583,7 @@ static Status determinantFromLu_(LaunchContext *context, NDArray *input, NDArray
         reinterpret_cast<const float *>(factors.specialBuffer()), pivots, n, batch, logAbs, outputBuf,
         output->specialShapeInfo());
   sd::DebugHelper::checkErrorCode(stream, "determinantFromLuKernel failed");
-  NDArray::registerSpecialUse({output}, {&factors});
+  NDArray::registerSpecialUse(outputList, factorsList);
 
   // pivotsWs/infosWs release here (scope exit): stream-ordered frees on every path including an
   // exception unwind.
