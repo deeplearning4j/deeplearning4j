@@ -116,6 +116,72 @@ bool sameCompilationPolicy(const GraphCompilationPolicy& a, const GraphCompilati
          a.artifactOutputDirectory == b.artifactOutputDirectory;
 }
 
+// Open-addressed power-of-2 pointer hash set (0 = empty). Replaces std::unordered_set
+// in ActiveEagerBatch so appending 512 ops performs ~1 bulk allocation instead of
+// ~2,000 per-node malloc/free pairs per warmup batch.
+template <typename PtrT>
+class FlatPointerSet {
+ public:
+  void insert(PtrT ptr) {
+    const uintptr_t key = reinterpret_cast<uintptr_t>(ptr);
+    if (key == 0u) return;
+    if (slots_.empty()) {
+      slots_.assign(128u, 0u);
+    } else if ((count_ + 1u) * 8u >= slots_.size() * 5u) {
+      rehash(slots_.size() * 2u);
+    }
+    const size_t mask = slots_.size() - 1u;
+    size_t pos = hashPtr(key) & mask;
+    while (true) {
+      const uintptr_t cur = slots_[pos];
+      if (cur == key) return;
+      if (cur == 0u) {
+        slots_[pos] = key;
+        ++count_;
+        return;
+      }
+      pos = (pos + 1u) & mask;
+    }
+  }
+
+  bool contains(PtrT ptr) const {
+    if (count_ == 0u) return false;
+    const uintptr_t key = reinterpret_cast<uintptr_t>(ptr);
+    if (key == 0u) return false;
+    const size_t mask = slots_.size() - 1u;
+    size_t pos = hashPtr(key) & mask;
+    while (true) {
+      const uintptr_t cur = slots_[pos];
+      if (cur == key) return true;
+      if (cur == 0u) return false;
+      pos = (pos + 1u) & mask;
+    }
+  }
+
+ private:
+  static size_t hashPtr(uintptr_t x) {
+    x ^= (x >> 16);
+    x *= static_cast<uintptr_t>(0x9e3779b97f4a7c15ULL);
+    x ^= (x >> 16);
+    return static_cast<size_t>(x);
+  }
+
+  void rehash(size_t newCap) {
+    std::vector<uintptr_t> next(newCap, 0u);
+    const size_t mask = newCap - 1u;
+    for (uintptr_t k : slots_) {
+      if (k == 0u) continue;
+      size_t pos = hashPtr(k) & mask;
+      while (next[pos] != 0u) pos = (pos + 1u) & mask;
+      next[pos] = k;
+    }
+    slots_.swap(next);
+  }
+
+  std::vector<uintptr_t> slots_;
+  size_t count_ = 0;
+};
+
 struct ActiveEagerBatch {
   std::thread::id ownerThread;
   int deviceId = -1;
@@ -123,9 +189,9 @@ struct ActiveEagerBatch {
   GraphCompilationPolicy policy = GraphCompilationPolicy::standaloneEagerOp();
   std::shared_ptr<VulkanReplayHandle> handle;
   std::unique_ptr<VulkanSegmentRecorder> recorder;
-  std::unordered_set<void*> referencedTokens;
-  std::unordered_set<const DataBuffer*> referencedBuffers;
-  std::unordered_set<const DataBuffer*> hostMirroredBuffers;
+  FlatPointerSet<void*> referencedTokens;
+  FlatPointerSet<const DataBuffer*> referencedBuffers;
+  std::vector<const DataBuffer*> hostMirroredBuffers;
   int opCount = 0;
 };
 
@@ -235,11 +301,18 @@ struct InFlightBatchRecord {
 struct OpenEagerBatchRegistry {
   std::mutex mutex;
   std::condition_variable cv;
+  int cvWaiters = 0;
   std::vector<ActiveEagerBatch> batches;
   std::vector<InFlightBatchRecord> inFlight;
   std::atomic<int> openCount{0};
   std::atomic<int> inFlightCount{0};
   uint64_t nextInFlightId = 1;
+};
+
+struct ScopedCvWaiter {
+  int& count;
+  explicit ScopedCvWaiter(int& c) : count(c) { ++count; }
+  ~ScopedCvWaiter() { --count; }
 };
 
 // Namespace-scope counter equal to openCount + inFlightCount (and >= it during
@@ -255,7 +328,7 @@ OpenEagerBatchRegistry& openEagerBatches() {
 void releaseInFlightEagerBatchById(uint64_t id) {
   if (id == 0) return;
   auto& reg = openEagerBatches();
-  bool removed = false;
+  bool notify = false;
   {
     std::lock_guard<std::mutex> lock(reg.mutex);
     for (auto it = reg.inFlight.begin(); it != reg.inFlight.end(); ++it) {
@@ -263,20 +336,21 @@ void releaseInFlightEagerBatchById(uint64_t id) {
         reg.inFlight.erase(it);
         reg.inFlightCount.fetch_sub(1, std::memory_order_acq_rel);
         g_totalActiveEagerBatches.fetch_sub(1, std::memory_order_acq_rel);
-        removed = true;
+        notify = (reg.cvWaiters > 0);
         break;
       }
     }
   }
-  if (removed) reg.cv.notify_all();
+  if (notify) reg.cv.notify_all();
 }
 
 void releaseInFlightEagerBatchesByIds(const std::vector<uint64_t>& ids) {
   if (ids.empty()) return;
   auto& reg = openEagerBatches();
-  int removed = 0;
+  bool notify = false;
   {
     std::lock_guard<std::mutex> lock(reg.mutex);
+    int removed = 0;
     for (uint64_t id : ids) {
       for (auto it = reg.inFlight.begin(); it != reg.inFlight.end(); ++it) {
         if (it->id == id) {
@@ -289,9 +363,10 @@ void releaseInFlightEagerBatchesByIds(const std::vector<uint64_t>& ids) {
     if (removed > 0) {
       reg.inFlightCount.fetch_sub(removed, std::memory_order_acq_rel);
       g_totalActiveEagerBatches.fetch_sub(removed, std::memory_order_acq_rel);
+      notify = (reg.cvWaiters > 0);
     }
   }
-  if (removed > 0) reg.cv.notify_all();
+  if (notify) reg.cv.notify_all();
 }
 
 void markInFlightEagerBatchFlushing(uint64_t id) {
@@ -418,6 +493,7 @@ void flushMatchingEagerBatches(Pred&& pred, InFlightPred&& inFlightPred, const c
   {
     std::unique_lock<std::mutex> lock(reg.mutex);
     if (!reg.inFlight.empty()) {
+      ScopedCvWaiter waiterGuard(reg.cvWaiters);
       reg.cv.wait(lock, [&]() {
         for (const auto& f : reg.inFlight) {
           if (f.holderThread == self) continue;
@@ -467,6 +543,7 @@ bool checkoutEagerBatch(std::thread::id self, int deviceId, VulkanExecutionStrea
     // stream or belonging to this ownerThread so a new batch can never race
     // ahead of an in-flight cross-thread flush on the same Vulkan stream.
     if (!reg.inFlight.empty()) {
+      ScopedCvWaiter waiterGuard(reg.cvWaiters);
       reg.cv.wait(lock, [&]() {
         for (const auto& f : reg.inFlight) {
           if (f.holderThread != self &&
@@ -550,7 +627,7 @@ void parkOpenEagerBatch(ActiveEagerBatch&& batch, uint64_t inFlightId) {
           reg.inFlight.erase(it);
           reg.inFlightCount.fetch_sub(1, std::memory_order_acq_rel);
           g_totalActiveEagerBatches.fetch_sub(1, std::memory_order_acq_rel);
-          notify = true;
+          notify = (reg.cvWaiters > 0);
           break;
         }
       }
@@ -598,7 +675,7 @@ void vulkanEagerFlushBatchesReferencing(void* ptr) {
     return;
   }
   flushMatchingEagerBatches(
-      [ptr](const ActiveEagerBatch& b) { return b.referencedTokens.find(ptr) != b.referencedTokens.end(); },
+      [ptr](const ActiveEagerBatch& b) { return b.referencedTokens.contains(ptr); },
       [](const InFlightBatchRecord&) { return true; },
       "token_ref");
 }
@@ -613,7 +690,7 @@ void vulkanEagerFlushBatchesReferencingBuffer(const DataBuffer* buf) {
     return;
   }
   flushMatchingEagerBatches(
-      [buf](const ActiveEagerBatch& b) { return b.referencedBuffers.find(buf) != b.referencedBuffers.end(); },
+      [buf](const ActiveEagerBatch& b) { return b.referencedBuffers.contains(buf); },
       [](const InFlightBatchRecord&) { return true; },
       "buffer_ref");
 }
@@ -751,8 +828,8 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
   const int numOutputs = call.numOutputs();
 
   // Every message names the op so a failure is attributable from the surefire
-  // output alone.
-  const std::string opLabel = slotLabel(slot);
+  // output alone. Built lazily so happy-path eager dispatches allocate nothing.
+  auto opLabel = [&]() -> std::string { return slotLabel(slot); };
 
   // Permanent diagnostic for the "LAYOUT: raw layout copy requires bound
   // DataBuffers" family (describeLayoutBufferCopy / Vulkan eager admission):
@@ -766,12 +843,13 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
   // getters -- so this is safe to leave permanently enabled behind the normal
   // DSP_DIAG gate.
   if (DSP_DIAG_ENABLED(EXECUTE)) {
+    const std::string diagLabel = opLabel();
     for (int i = 0; i < numInputs; i++) {
       NDArray* in = inputData != nullptr ? inputData[i] : nullptr;
       DataBuffer* buf = in != nullptr ? in->dataBuffer() : nullptr;
       DSP_DIAG(EXECUTE,
                "eager dispatch %s input[%d]: array=%p dataBuffer=%p primary=%p special=%p",
-               opLabel.c_str(), i, static_cast<void*>(in), static_cast<void*>(buf),
+               diagLabel.c_str(), i, static_cast<void*>(in), static_cast<void*>(buf),
                buf != nullptr ? buf->primary() : nullptr, buf != nullptr ? buf->special() : nullptr);
     }
     for (int o = 0; o < numOutputs; o++) {
@@ -779,7 +857,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       DataBuffer* buf = out != nullptr ? out->dataBuffer() : nullptr;
       DSP_DIAG(EXECUTE,
                "eager dispatch %s output[%d]: array=%p dataBuffer=%p primary=%p special=%p",
-               opLabel.c_str(), o, static_cast<void*>(out), static_cast<void*>(buf),
+               diagLabel.c_str(), o, static_cast<void*>(out), static_cast<void*>(buf),
                buf != nullptr ? buf->primary() : nullptr, buf != nullptr ? buf->special() : nullptr);
     }
   }
@@ -792,7 +870,8 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
   // For eager calls whose host-side admission/guard reads a CONTROL axes tensor
   // (e.g. 3-input reduce_sum_bp/reduce_mean_bp) or polygamma domain operands
   // (n >= 0, x > 0), materialize device-newest values to host before describe/guard.
-  if (const kernelspec::KernelSpec* eagerSpec = kernelspec::eagerRow(call); eagerSpec != nullptr && inputData != nullptr) {
+  const kernelspec::KernelSpec* const eagerSpec = kernelspec::eagerRow(call);
+  if (eagerSpec != nullptr && inputData != nullptr) {
     // Reject overlapping output destinations for multi-output extremum gradients:
     // stage 0 writes gradX while stage 1 still reads x and y, so aliasing an output
     // with any input or with the other output corrupts gradY.
@@ -895,7 +974,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
           return Status::OK;
         } catch (const std::exception& err) {
           cleanupStaged();
-          setError(errorMessage, "Vulkan eager alias staging failed for " + opLabel + ": " + err.what());
+          setError(errorMessage, "Vulkan eager alias staging failed for " + opLabel() + ": " + err.what());
           return Status::KERNEL_FAILURE;
         }
       }
@@ -1012,7 +1091,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     VulkanExecutionStreamGuard streamGuard(&stream);
     ScopedEagerCaptureHint eagerCaptureHint;
     const int replayDeviceId = stream.deviceId();
-    const kernelspec::KernelSpec* postSpec = kernelspec::eagerRow(call);
+    const kernelspec::KernelSpec* const postSpec = eagerSpec;
     const bool isNmsCompaction =
         postSpec != nullptr &&
         postSpec->compactionKind == kernelspec::KernelSpec::CompactionKind::NON_MAX_SUPPRESSION;
@@ -1078,7 +1157,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         batch.handle = acquireEagerReplayHandle(replayDeviceId);
         if (!batch.handle->beginCapture(&stream)) {
           setError(errorMessage, "Vulkan eager command capture could not begin for " +
-                                     opLabel + ": " +
+                                     opLabel() + ": " +
                                      batch.handle->lastReplayFailureReason());
           return Status::KERNEL_FAILURE;
         }
@@ -1114,11 +1193,11 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         }
         if (admissionRejected) {
           setError(errorMessage, "Vulkan eager execution does not support " +
-                                     (reason.empty() ? opLabel : reason));
+                                     (reason.empty() ? opLabel() : reason));
           return Status::VALIDATION;
         }
         setError(errorMessage, "Vulkan eager recording failed: recordOp failed: " +
-                                   (reason.empty() ? opLabel : reason));
+                                   (reason.empty() ? opLabel() : reason));
         return Status::KERNEL_FAILURE;
       }
       const int newDispatches = batch.handle->getNumDispatches();
@@ -1141,7 +1220,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         }
         setError(errorMessage,
                  "Vulkan eager recording or finalization failed: recordOp "
-                 "produced zero dispatches for " + opLabel);
+                 "produced zero dispatches for " + opLabel());
         return Status::KERNEL_FAILURE;
       }
       if (inputData != nullptr) {
@@ -1168,17 +1247,28 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
            postSpec->kvCacheExpansion != kernelspec::KvCacheExpansion::NONE ||
            postSpec->tadSlotMoves || postSpec->sliceWindowScatter);
       if (!batch.hostMirroredBuffers.empty()) {
+        auto eraseMirrored = [&](const DataBuffer* target) {
+          auto& hm = batch.hostMirroredBuffers;
+          for (size_t idx = 0; idx < hm.size();) {
+            if (hm[idx] == target) {
+              hm[idx] = hm.back();
+              hm.pop_back();
+            } else {
+              ++idx;
+            }
+          }
+        };
         if (outputData != nullptr) {
           for (int o = 0; o < numOutputs; ++o) {
             if (outputData[o] != nullptr && outputData[o]->dataBuffer() != nullptr) {
-              batch.hostMirroredBuffers.erase(outputData[o]->dataBuffer());
+              eraseMirrored(outputData[o]->dataBuffer());
             }
           }
         }
         if (mayMutateInputs) {
           for (int i = 0; i < numInputs; ++i) {
             if (inputData[i] != nullptr && inputData[i]->dataBuffer() != nullptr) {
-              batch.hostMirroredBuffers.erase(inputData[i]->dataBuffer());
+              eraseMirrored(inputData[i]->dataBuffer());
             }
           }
         }
@@ -1202,7 +1292,10 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         }
       }
       if (const DataBuffer* mirrored = mirrorShapeMetadataOutputToHost(postSpec, described, outputData, numOutputs)) {
-        batch.hostMirroredBuffers.insert(mirrored);
+        auto& hm = batch.hostMirroredBuffers;
+        if (std::find(hm.begin(), hm.end(), mirrored) == hm.end()) {
+          hm.push_back(mirrored);
+        }
       }
       ++tlsEagerReplayCount;
       ++batch.opCount;
@@ -1214,7 +1307,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         const char* flushWhy = batch.opCount >= kMaxFusedEagerBatchOps ? "max_ops" : "generator";
         markInFlightEagerBatchFlushing(inFlightId);
         if (!flushDetachedEagerBatch(std::move(batch), flushWhy)) {
-          setError(errorMessage, "Vulkan eager fused batch submission failed for " + opLabel);
+          setError(errorMessage, "Vulkan eager fused batch submission failed for " + opLabel());
           return Status::KERNEL_FAILURE;
         }
       } else {
@@ -1233,7 +1326,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     auto handle = acquireEagerReplayHandle(replayDeviceId);
     if (!handle->beginCapture(&stream)) {
       setError(errorMessage, "Vulkan eager command capture could not begin for " +
-                                 opLabel + ": " +
+                                 opLabel() + ": " +
                                  handle->lastReplayFailureReason());
       return Status::KERNEL_FAILURE;
     }
@@ -1257,11 +1350,11 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       }
       if (recorder->lastRecordAdmissionRejected()) {
         setError(errorMessage, "Vulkan eager execution does not support " +
-                                   (reason.empty() ? opLabel : reason));
+                                   (reason.empty() ? opLabel() : reason));
         return Status::VALIDATION;
       }
       setError(errorMessage, "Vulkan eager recording failed: recordOp failed: " +
-                                 (reason.empty() ? opLabel : reason));
+                                 (reason.empty() ? opLabel() : reason));
       return Status::KERNEL_FAILURE;
     }
     if (handle->getNumDispatches() <= 0) {
@@ -1270,27 +1363,27 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
       if (recorder->deliberateNoOpCount() > 0) return Status::OK;
       setError(errorMessage,
                "Vulkan eager recording or finalization failed: recordOp "
-               "produced zero dispatches for " + opLabel);
+               "produced zero dispatches for " + opLabel());
       return Status::KERNEL_FAILURE;
     }
     if (!handle->endCapture(&stream)) {
       setError(errorMessage,
                "Vulkan eager recording or finalization failed: endCapture "
-               "failed for " + opLabel + ": " +
+               "failed for " + opLabel() + ": " +
                    handle->lastReplayFailureReason());
       return Status::KERNEL_FAILURE;
     }
     if (!handle->finalize()) {
       setError(errorMessage,
                "Vulkan eager recording or finalization failed: finalize "
-               "failed for " + opLabel + ": " +
+               "failed for " + opLabel() + ": " +
                    handle->lastReplayFailureReason());
       return Status::KERNEL_FAILURE;
     }
     if (!recorder->prepareReplayInputs(&stream)) {
       setError(errorMessage,
                "Vulkan eager recording or finalization failed: "
-               "prepareReplayInputs failed for " + opLabel + ": " +
+               "prepareReplayInputs failed for " + opLabel() + ": " +
                    recorder->lastPrepareReplayInputsFailureReason());
       return Status::KERNEL_FAILURE;
     }
@@ -1298,7 +1391,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     handle->setRecorder(std::move(recorder));
     if (!handle->replay(&stream)) {
       setError(errorMessage, "Vulkan eager command submission failed for " +
-                                 opLabel + ": " +
+                                 opLabel() + ": " +
                                  handle->lastReplayFailureReason());
       return Status::KERNEL_FAILURE;
     }
@@ -1308,8 +1401,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     ++tlsEagerReplayCount;
     // Non-max suppression sizes its eager output to capacity [min(maxOut, N)] before launch and narrows
     // the view to the selected count written in compactionTotalScratch (matching nonMaxSuppressionOp).
-    if (const kernelspec::KernelSpec* postSpec = kernelspec::eagerRow(call);
-        postSpec != nullptr &&
+    if (postSpec != nullptr &&
         postSpec->compactionKind == kernelspec::KernelSpec::CompactionKind::NON_MAX_SUPPRESSION &&
         numOutputs >= 1 && outputData != nullptr && outputData[0] != nullptr && !outputData[0]->isEmpty()) {
       int scratchIdx = -1;
@@ -1319,18 +1411,18 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
         size_t scratchBytes = 0;
         if (!handle->getRecorder()->scratchBindingAt(static_cast<size_t>(scratchIdx), deviceToken, scratchBytes) ||
             deviceToken == nullptr || byteOffset + sizeof(LongType) > scratchBytes) {
-          setError(errorMessage, "Vulkan eager NMS count scratch binding invalid for " + opLabel);
+          setError(errorMessage, "Vulkan eager NMS count scratch binding invalid for " + opLabel());
           return Status::KERNEL_FAILURE;
         }
         const VkResult waitResult = handle->waitForReplayIdle();
         if (waitResult != VK_SUCCESS) {
-          setError(errorMessage, "Vulkan eager NMS waitForReplayIdle failed for " + opLabel);
+          setError(errorMessage, "Vulkan eager NMS waitForReplayIdle failed for " + opLabel());
           return Status::KERNEL_FAILURE;
         }
         LongType trueCount = 0;
         if (!VulkanMemoryPool::getInstance().copyDeviceToHost(
                 &trueCount, static_cast<uint8_t*>(deviceToken) + byteOffset, sizeof(LongType))) {
-          setError(errorMessage, "Vulkan eager NMS count readback failed for " + opLabel);
+          setError(errorMessage, "Vulkan eager NMS count readback failed for " + opLabel());
           return Status::KERNEL_FAILURE;
         }
         const LongType capacity = outputData[0]->lengthOf();
@@ -1367,7 +1459,7 @@ Status recordAndExecuteSlot(kernelspec::EagerInvocation& call,
     // consuming kernel, whose refusal reaches the kernel status record the
     // replay published above. Nothing reads a status word back with a wait.
   } catch (const std::exception& error) {
-    setError(errorMessage, "Vulkan eager execution threw for " + opLabel +
+    setError(errorMessage, "Vulkan eager execution threw for " + opLabel() +
                                ": " + error.what());
     return Status::KERNEL_FAILURE;
   }
@@ -1458,7 +1550,9 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
     }
 
     auto& inputs = context.fastpath_in();
-    std::vector<NDArray*> resolvedOutputs = context.fastpath_out();
+    auto& contextOutputs = context.fastpath_out();
+    std::vector<NDArray*> inplaceOutputs;
+    bool useInplaceOutputs = false;
     // On CPU/CUDA, in-place OpContext calls with no caller-bound outputs resolve
     // their outputs lazily inside the op body via DeclarableOp::getZ(block, o)
     // (returning inputs[o] when dtypes match, or allocating and publishing a fresh
@@ -1469,7 +1563,7 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
       for (NDArray* arr : inputs) {
         if (arr != nullptr && arr->isS()) return true;
       }
-      for (NDArray* arr : resolvedOutputs) {
+      for (NDArray* arr : contextOutputs) {
         if (arr != nullptr && arr->isS()) return true;
       }
       return false;
@@ -1480,16 +1574,18 @@ Status VulkanEagerExecutor::execute(LongType descriptorHash, Context& context,
         !op->getOpDescriptor()->hasAnyTrait(sd::ops::OP_TRAIT_NATIVE_HOST_LOOP)) {
       const int declaredOut = op->getOpDescriptor()->getNumberOfOutputs();
       const int targetOutCount =
-          !resolvedOutputs.empty()
-              ? static_cast<int>(resolvedOutputs.size())
+          !contextOutputs.empty()
+              ? static_cast<int>(contextOutputs.size())
               : (declaredOut > 0 ? declaredOut : (inputs.empty() ? 0 : 1));
       if (targetOutCount > 0 && static_cast<size_t>(targetOutCount) <= inputs.size()) {
-        resolvedOutputs.resize(static_cast<size_t>(targetOutCount), nullptr);
+        inplaceOutputs.resize(static_cast<size_t>(targetOutCount), nullptr);
         for (int o = 0; o < targetOutCount; ++o) {
-          resolvedOutputs[static_cast<size_t>(o)] = op->getZ(context, o);
+          inplaceOutputs[static_cast<size_t>(o)] = op->getZ(context, o);
         }
+        useInplaceOutputs = true;
       }
     }
+    auto& resolvedOutputs = useInplaceOutputs ? inplaceOutputs : contextOutputs;
 
     // View and identity operations are metadata-only when the framework has
     // installed outputs that share their source buffers. Dispatching a writing
