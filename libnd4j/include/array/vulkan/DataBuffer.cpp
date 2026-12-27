@@ -642,7 +642,10 @@ void DataBuffer::syncToPrimary(const LaunchContext* /*context*/, const bool forc
   }
   waitForSpecialWriteEvent(copyStream);
 
-  auto startTime = std::chrono::high_resolution_clock::now();
+  const bool diagMemory = DSP_DIAG_ENABLED(MEMORY);
+  const auto startTime = diagMemory
+      ? std::chrono::high_resolution_clock::now()
+      : std::chrono::high_resolution_clock::time_point{};
   if (!sd::graph::VulkanMemoryPool::getInstance().copyDeviceToHost(
           _primaryBuffer, _specialBuffer,
           static_cast<VkDeviceSize>(getLenInBytes()))) {
@@ -651,10 +654,12 @@ void DataBuffer::syncToPrimary(const LaunchContext* /*context*/, const bool forc
   // The single backend-neutral host-read counter (DataBuffer::hostReadCount).
   DataBuffer::recordHostRead(getLenInBytes(), getNumElements());
 
-  auto durationNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::high_resolution_clock::now() - startTime).count();
-  DSP_DIAG(MEMORY, "Vulkan::syncToPrimary: %lld bytes dev=%d dt=%.2f us",
-           (long long)getLenInBytes(), deviceId, durationNs / 1000.0);
+  if (diagMemory) {
+    auto durationNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::high_resolution_clock::now() - startTime).count();
+    DSP_DIAG(MEMORY, "Vulkan::syncToPrimary: %lld bytes dev=%d dt=%.2f us",
+             (long long)getLenInBytes(), deviceId, durationNs / 1000.0);
+  }
   readPrimary();
 }
 
@@ -689,7 +694,10 @@ void DataBuffer::syncToSpecial(const bool forceSync) {
   }
   waitForSpecialWriteEvent(copyStream);
 
-  auto startTime = std::chrono::high_resolution_clock::now();
+  const bool diagMemory = DSP_DIAG_ENABLED(MEMORY);
+  const auto startTime = diagMemory
+      ? std::chrono::high_resolution_clock::now()
+      : std::chrono::high_resolution_clock::time_point{};
   if (!sd::graph::VulkanMemoryPool::getInstance().copyHostToDeviceAsync(
           _specialBuffer, _primaryBuffer,
           static_cast<VkDeviceSize>(getLenInBytes()), copyStream)) {
@@ -697,10 +705,12 @@ void DataBuffer::syncToSpecial(const bool forceSync) {
   }
   recordSpecialWriteEvent(copyStream);
 
-  auto durationNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      std::chrono::high_resolution_clock::now() - startTime).count();
-  DSP_DIAG(MEMORY, "Vulkan::syncToSpecial: %lld bytes dev=%d enqueue=%.2f us",
-           (long long)getLenInBytes(), deviceId, durationNs / 1000.0);
+  if (diagMemory) {
+    auto durationNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::high_resolution_clock::now() - startTime).count();
+    DSP_DIAG(MEMORY, "Vulkan::syncToSpecial: %lld bytes dev=%d enqueue=%.2f us",
+             (long long)getLenInBytes(), deviceId, durationNs / 1000.0);
+  }
   // Match CUDA's dual-buffer state machine: H2D synchronization copies the
   // authoritative host value; it is not a device-side mutation.
   readSpecial();

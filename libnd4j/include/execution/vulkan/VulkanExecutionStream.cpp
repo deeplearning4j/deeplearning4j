@@ -80,12 +80,42 @@ void publishActiveStreamSnapshotLocked(
 // submission window. Collapses ~52 one-shot transfer VkCommandBuffers + ~156
 // global ALL_COMMANDS/HOST barriers per LLM decode token into 2 command buffers
 // (one pre-replay, one post-replay) with 4 barriers.
+struct SmallVkBufferList {
+  static constexpr uint32_t kInlineCap = 64;
+  VkBuffer inlineBuf[kInlineCap];
+  uint32_t inlineCount = 0;
+  std::vector<VkBuffer> overflow;
+
+  bool contains(VkBuffer buf) const noexcept {
+    for (uint32_t i = 0; i < inlineCount; ++i) {
+      if (inlineBuf[i] == buf) return true;
+    }
+    for (VkBuffer b : overflow) {
+      if (b == buf) return true;
+    }
+    return false;
+  }
+
+  void push(VkBuffer buf) {
+    if (inlineCount < kInlineCap) {
+      inlineBuf[inlineCount++] = buf;
+    } else {
+      overflow.push_back(buf);
+    }
+  }
+
+  void clear() noexcept {
+    inlineCount = 0;
+    overflow.clear();
+  }
+};
+
 struct OpenTransferBatch {
   VulkanExecutionStream* stream = nullptr;
   int deviceId = -1;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
-  std::vector<VkBuffer> writtenBuffers;
-  std::vector<VkBuffer> readBuffers;
+  SmallVkBufferList writtenBuffers;
+  SmallVkBufferList readBuffers;
   uint32_t opCount = 0;
   std::function<bool(VkCommandBuffer, bool)> flushFn;
 };
@@ -107,7 +137,11 @@ struct OpenTransferBatchesTls {
 thread_local OpenTransferBatchesTls g_transferBatchesTls;
 
 inline void pushOpenTransferBatch(OpenTransferBatch&& created) {
-  g_transferBatchesTls.batches.emplace_back(std::move(created));
+  auto& batches = g_transferBatchesTls.batches;
+  if (batches.capacity() < 4) {
+    batches.reserve(4);
+  }
+  batches.emplace_back(std::move(created));
   g_totalOpenTransferBatches.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -119,11 +153,8 @@ inline OpenTransferBatch eraseOpenTransferBatchAt(size_t index) {
   return batch;
 }
 
-bool bufferInList(const std::vector<VkBuffer>& list, VkBuffer buf) {
-  for (VkBuffer b : list) {
-    if (b == buf) return true;
-  }
-  return false;
+inline bool bufferInList(const SmallVkBufferList& list, VkBuffer buf) noexcept {
+  return list.contains(buf);
 }
 
 void recordIntraBatchTransferBarrier(VkCommandBuffer cmd) {
@@ -1796,7 +1827,7 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
         }
         vkCmdUpdateBuffer(batch->cmd, dstRecord.buffer, dstInterior + dstOffset, commandBytes,
                           static_cast<const uint8_t*>(src) + srcOffset);
-        batch->writtenBuffers.push_back(dstRecord.buffer);
+        batch->writtenBuffers.push(dstRecord.buffer);
         batch->opCount++;
         return true;
       }
@@ -1912,8 +1943,8 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
           batch->readBuffers.clear();
         }
         vkCmdCopyBuffer(batch->cmd, srcRecord.buffer, dstRecord.buffer, 1, &region);
-        batch->readBuffers.push_back(srcRecord.buffer);
-        batch->writtenBuffers.push_back(dstRecord.buffer);
+        batch->readBuffers.push(srcRecord.buffer);
+        batch->writtenBuffers.push(dstRecord.buffer);
         batch->opCount++;
         return true;
       }
@@ -2408,7 +2439,7 @@ bool VulkanExecutionStream::enqueueFillU32(void* dst, uint32_t wordPattern, VkDe
       batch->readBuffers.clear();
     }
     vkCmdFillBuffer(batch->cmd, record.buffer, effectiveOffset, fillSize, wordPattern);
-    batch->writtenBuffers.push_back(record.buffer);
+    batch->writtenBuffers.push(record.buffer);
     batch->opCount++;
     return true;
   }

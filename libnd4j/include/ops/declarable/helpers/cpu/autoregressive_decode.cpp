@@ -277,7 +277,8 @@ static void argmaxCpu(const void* vLogits, void* vOutput, LongType vocabSize) {
 struct ScopedVulkanDeferredFeedbackBatch {
     sd::graph::VulkanDeviceContext* ctx = nullptr;
     bool active = false;
-    ScopedVulkanDeferredFeedbackBatch() {
+    explicit ScopedVulkanDeferredFeedbackBatch(bool enable = true) {
+        if (!enable) return;
         auto* candidate = sd::graph::VulkanDeviceContext::getContext(
             sd::graph::VulkanDeviceManager::currentDeviceId());
         if (candidate != nullptr && candidate->beginDeferredSubmission()) {
@@ -285,15 +286,21 @@ struct ScopedVulkanDeferredFeedbackBatch {
             active = true;
         }
     }
-    ~ScopedVulkanDeferredFeedbackBatch() {
+    void finish() {
         if (active && ctx != nullptr) {
             active = false;
             (void)ctx->endDeferredSubmission();
         }
     }
+    ~ScopedVulkanDeferredFeedbackBatch() {
+        finish();
+    }
 };
 #else
-struct ScopedVulkanDeferredFeedbackBatch {};
+struct ScopedVulkanDeferredFeedbackBatch {
+    explicit ScopedVulkanDeferredFeedbackBatch(bool /*enable*/ = true) {}
+    void finish() {}
+};
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -2029,6 +2036,9 @@ void autoregressiveDecode(
     };
 
     const int callStopTokens = decode::effectiveStopTokens(config, maxNewTokens);
+    std::vector<NDArray*> hostMaskWrites;
+    hostMaskWrites.reserve(3);
+    LongType lastActualSeqLenWritten = -1;
     decode::runDecodeLoop(config, maxNewTokens, tokensGenerated, [&](const decode::Step& loopStep) {
         const int step = loopStep.index;
         // A commit belongs to one step; the next step's admission decides fresh.
@@ -2244,7 +2254,11 @@ void autoregressiveDecode(
                 && config->actualSequenceLengthExtIdx < numExtInputs) {
             NDArray* actualSeqLen = extInputs[config->actualSequenceLengthExtIdx];
             if (actualSeqLen != nullptr) {
-                actualSeqLen->p(0, static_cast<LongType>(config->activeWindow));
+                const LongType desiredWindow = static_cast<LongType>(config->activeWindow);
+                if (useSpeculative_cpu || desiredWindow != lastActualSeqLenWritten) {
+                    actualSeqLen->p(0, desiredWindow);
+                    lastActualSeqLenWritten = desiredWindow;
+                }
             }
         }
 
@@ -2262,7 +2276,7 @@ void autoregressiveDecode(
             // Host writes through buffer(): bracket them with the primary-use
             // contract so device backends see the host copy as authoritative
             // and upload it (stream-ordered, no wait) at the plan's input prepare.
-            std::vector<NDArray*> hostMaskWrites;
+            hostMaskWrites.clear();
             if (causalMask != nullptr && currentPosition >= 0 && currentPosition < causalMaskLen)
                 hostMaskWrites.push_back(causalMask);
             if (attnMaskReformat != nullptr && currentPosition >= 0 && currentPosition < attnMaskReformatLen)
@@ -2349,6 +2363,12 @@ void autoregressiveDecode(
             && !(useSpeculative_cpu && proposedCount_cpu > 0)
             && plan->steadyStateFastPathReady();
         recurrentCommitGuard.set(inPlaceRecurrentCommit ? 1 : 0);
+        // Coalesce scalar non-speculative step staging, recorded forward pass,
+        // recurrent feedback D2D copies, and GPU sampler into a single Vulkan
+        // queue submission (flushed automatically by the sampler's 16-byte D2H
+        // token readback or at scalarStepBatch.finish() right after sampling).
+        ScopedVulkanDeferredFeedbackBatch scalarStepBatch(
+            !(useSpeculative_cpu && proposedCount_cpu > 0));
         Status planStatus = plan->executeSteadyState(
             extInputs, numExtInputs,
             planOutputs, numPlanOutputs,
@@ -3610,6 +3630,7 @@ void autoregressiveDecode(
         }
 
         if (!decodeSampler) nextTokenId = readSampledTokenId(sampledToken, context);
+        scalarStepBatch.finish();
         const auto tAfterSample = diagTiming ? decode::Clock::now() : decode::Clock::time_point{};
         if (diagTiming && step < 12) {
             const auto ms = [](decode::Clock::time_point a, decode::Clock::time_point b) {

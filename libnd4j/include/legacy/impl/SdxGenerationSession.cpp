@@ -1664,6 +1664,7 @@ sdx_status_t executeFixedStep(
     const GenerationPolicy* policy,
     LongType* sampledToken,
     std::string* error) {
+  ScopedVulkanDeferredStepBatch deferredBatch;
   if (!updateFixedStepInputs(session, token, position, error)) {
     return SDX_STATUS_INVALID_ARGUMENT;
   }
@@ -2472,6 +2473,10 @@ bool resetFixedExecutionState(
   writeHostInt64ElementNoSync(cachePosition, 0, 0);
   writeHostInt64ElementNoSync(actualLength, 0, 1);
 
+  {
+  // Coalesce all KV cache and recurrent state vkCmdFillBuffer clears into one
+  // Vulkan command buffer + single vkQueueSubmit instead of ~48 one-shot submits.
+  ScopedVulkanDeferredStepBatch resetDeferredBatch;
   auto resetPlanInputByIndexOrName = [&](int cachedIndex, const std::string& name) -> bool {
     const int index = cachedIndex >= 0
                           ? cachedIndex
@@ -2517,6 +2522,7 @@ bool resetFixedExecutionState(
     if (!resetPlanInputByIndexOrName(cachedIdx, session->metadata.recurrentStates[i].input)) {
       return false;
     }
+  }
   }
 
   session->hasPrompt = false;
