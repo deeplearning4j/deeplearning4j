@@ -583,15 +583,66 @@ const char* nativeCoverageKindName(const NativeCoverageIdentity& identity) {
 // dtype rendering, without a second hand-maintained op-number catalog.
 #define SD_COVERAGE_TEXT_IMPL(...) #__VA_ARGS__
 #define SD_COVERAGE_TEXT(...) SD_COVERAGE_TEXT_IMPL(__VA_ARGS__)
-std::vector<std::pair<DataType, std::string>> legacyCoverageDtypes(const std::string& nativeTypes) {
+const std::vector<std::pair<DataType, std::string>>& legacyCoverageDtypesCached(const std::string& nativeTypes) {
+  static std::mutex cacheMutex;
+  static std::unordered_map<std::string, std::vector<std::pair<DataType, std::string>>> cache;
+  {
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    auto found = cache.find(nativeTypes);
+    if (found != cache.end()) return found->second;
+  }
+  std::string compact;
+  compact.reserve(nativeTypes.size());
+  for (char c : nativeTypes) {
+    if (!std::isspace(static_cast<unsigned char>(c))) compact.push_back(c);
+  }
   std::vector<std::pair<DataType, std::string>> result;
   for (const auto& type : nativeCoverageDtypes()) {
-    const std::string token = "(" + (type.first == DataType::FLOAT32 ? "FLOAT32" : DataTypeUtils::asString(type.first)) + ",";
-    std::string compact;
-    for (char c : nativeTypes) if (!std::isspace(static_cast<unsigned char>(c))) compact += c;
+    const std::string token =
+        "(" + (type.first == DataType::FLOAT32 ? "FLOAT32" : DataTypeUtils::asString(type.first)) + ",";
     if (compact.find(token) != std::string::npos) result.push_back(type);
   }
-  return result;
+  std::lock_guard<std::mutex> lock(cacheMutex);
+  return cache.emplace(nativeTypes, std::move(result)).first->second;
+}
+
+std::vector<std::pair<DataType, std::string>> legacyCoverageDtypes(const std::string& nativeTypes) {
+  return legacyCoverageDtypesCached(nativeTypes);
+}
+
+// Single-source macro table of legacy op families (ADR-0151). Drives
+// nativeCoverageIdentities(), nativeCoverageLegacyKeyIndex(), and
+// legacyFamilyNativeDtypeMask() so all three enumerate the exact same table
+// while the two index builders skip declarable-op enumeration and redundant parsing.
+template <typename Fn>
+void forEachNativeLegacyFamily(Fn&& fn) {
+#define SD_COVERAGE_LEGACY(family, code, list, ...) \
+  fn(#family, graph::code, SD_COVERAGE_TEXT(list), SD_COVERAGE_TEXT(__VA_ARGS__))
+  SD_COVERAGE_LEGACY(TRANSFORM_SAME, LEGACY_TRANSFORM_SAME, TRANSFORM_SAME_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(TRANSFORM_STRICT, LEGACY_TRANSFORM_STRICT, TRANSFORM_STRICT_OPS, SD_FLOAT_TYPES);
+  SD_COVERAGE_LEGACY(TRANSFORM_FLOAT, LEGACY_TRANSFORM_FLOAT, TRANSFORM_FLOAT_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(TRANSFORM_BOOL, LEGACY_TRANSFORM_BOOL, TRANSFORM_BOOL_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(TRANSFORM_ANY, LEGACY_TRANSFORM_ANY, TRANSFORM_ANY_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(SCALAR, LEGACY_SCALAR, SCALAR_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(SCALAR_BOOL, LEGACY_SCALAR_BOOL, SCALAR_BOOL_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(SCALAR_INT, LEGACY_SCALAR_INT, SCALAR_INT_OPS, SD_INTEGER_TYPES);
+  SD_COVERAGE_LEGACY(PAIRWISE, LEGACY_PAIRWISE_TRANSFORM, PAIRWISE_TRANSFORM_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(PAIRWISE_BOOL, LEGACY_PAIRWISE_BOOL, PAIRWISE_BOOL_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(PAIRWISE_INT, LEGACY_PAIRWISE_INT, PAIRWISE_INT_OPS, SD_INTEGER_TYPES);
+  SD_COVERAGE_LEGACY(BROADCAST, LEGACY_BROADCAST, BROADCAST_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(BROADCAST_BOOL, LEGACY_BROADCAST_BOOL, BROADCAST_BOOL_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(BROADCAST_INT, LEGACY_BROADCAST_INT, BROADCAST_INT_OPS, SD_INTEGER_TYPES);
+  SD_COVERAGE_LEGACY(REDUCE_SAME, LEGACY_REDUCE_SAME, REDUCE_SAME_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(REDUCE_FLOAT, LEGACY_REDUCE_FLOAT, REDUCE_FLOAT_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(REDUCE_BOOL, LEGACY_REDUCE_BOOL, REDUCE_BOOL_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(REDUCE_LONG, LEGACY_REDUCE_LONG, REDUCE_LONG_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(REDUCE3, LEGACY_REDUCE3, REDUCE3_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(INDEX_REDUCE, LEGACY_INDEX_REDUCE, INDEX_REDUCE_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(STATS, LEGACY_STATS, SUMMARY_STATS_OPS, SD_COMMON_TYPES);
+  SD_COVERAGE_LEGACY(RANDOM, LEGACY_RANDOM, RANDOM_OPS, SD_FLOAT_TYPES);
+#undef SD_COVERAGE_LEGACY
+#undef SD_COVERAGE_TEXT
+#undef SD_COVERAGE_TEXT_IMPL
 }
 
 std::vector<NativeCoverageIdentity> nativeCoverageIdentities(size_t& primaryCount, size_t& legacyCount) {
@@ -627,8 +678,9 @@ std::vector<NativeCoverageIdentity> nativeCoverageIdentities(size_t& primaryCoun
     identities.emplace(key, std::move(identity));
   }
   primaryCount = identities.size();
-  auto addLegacy = [&](const char* family, int code, const char* list, const char* nativeTypes) {
+  forEachNativeLegacyFamily([&](const char* family, int code, const char* list, const char* nativeTypes) {
     const std::string text(list);
+    const auto& familyDtypes = legacyCoverageDtypesCached(nativeTypes);
     size_t cursor = 0;
     while ((cursor = text.find('(', cursor)) != std::string::npos) {
       const size_t comma = text.find(',', cursor);
@@ -644,41 +696,15 @@ std::vector<NativeCoverageIdentity> nativeCoverageIdentities(size_t& primaryCoun
       identity.primary.erase(std::remove_if(identity.primary.begin(), identity.primary.end(),
           [](unsigned char c) { return std::isspace(c); }), identity.primary.end());
       identity.key = nativeCoverageLegacyKey(identity.family, identity.opNumber);
-      identity.dtypes = legacyCoverageDtypes(nativeTypes);
+      identity.dtypes = familyDtypes;
       identity.row = specs.findLegacy(code, identity.opNumber);
       identities.emplace(identity.key, std::move(identity));
       cursor = end + 1;
     }
-  };
-#define SD_COVERAGE_LEGACY(family, code, list, ...) \
-  addLegacy(#family, graph::code, SD_COVERAGE_TEXT(list), SD_COVERAGE_TEXT(__VA_ARGS__))
-  SD_COVERAGE_LEGACY(TRANSFORM_SAME, LEGACY_TRANSFORM_SAME, TRANSFORM_SAME_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(TRANSFORM_STRICT, LEGACY_TRANSFORM_STRICT, TRANSFORM_STRICT_OPS, SD_FLOAT_TYPES);
-  SD_COVERAGE_LEGACY(TRANSFORM_FLOAT, LEGACY_TRANSFORM_FLOAT, TRANSFORM_FLOAT_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(TRANSFORM_BOOL, LEGACY_TRANSFORM_BOOL, TRANSFORM_BOOL_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(TRANSFORM_ANY, LEGACY_TRANSFORM_ANY, TRANSFORM_ANY_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(SCALAR, LEGACY_SCALAR, SCALAR_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(SCALAR_BOOL, LEGACY_SCALAR_BOOL, SCALAR_BOOL_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(SCALAR_INT, LEGACY_SCALAR_INT, SCALAR_INT_OPS, SD_INTEGER_TYPES);
-  SD_COVERAGE_LEGACY(PAIRWISE, LEGACY_PAIRWISE_TRANSFORM, PAIRWISE_TRANSFORM_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(PAIRWISE_BOOL, LEGACY_PAIRWISE_BOOL, PAIRWISE_BOOL_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(PAIRWISE_INT, LEGACY_PAIRWISE_INT, PAIRWISE_INT_OPS, SD_INTEGER_TYPES);
-  SD_COVERAGE_LEGACY(BROADCAST, LEGACY_BROADCAST, BROADCAST_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(BROADCAST_BOOL, LEGACY_BROADCAST_BOOL, BROADCAST_BOOL_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(BROADCAST_INT, LEGACY_BROADCAST_INT, BROADCAST_INT_OPS, SD_INTEGER_TYPES);
-  SD_COVERAGE_LEGACY(REDUCE_SAME, LEGACY_REDUCE_SAME, REDUCE_SAME_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(REDUCE_FLOAT, LEGACY_REDUCE_FLOAT, REDUCE_FLOAT_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(REDUCE_BOOL, LEGACY_REDUCE_BOOL, REDUCE_BOOL_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(REDUCE_LONG, LEGACY_REDUCE_LONG, REDUCE_LONG_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(REDUCE3, LEGACY_REDUCE3, REDUCE3_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(INDEX_REDUCE, LEGACY_INDEX_REDUCE, INDEX_REDUCE_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(STATS, LEGACY_STATS, SUMMARY_STATS_OPS, SD_COMMON_TYPES);
-  SD_COVERAGE_LEGACY(RANDOM, LEGACY_RANDOM, RANDOM_OPS, SD_FLOAT_TYPES);
-#undef SD_COVERAGE_LEGACY
-#undef SD_COVERAGE_TEXT
-#undef SD_COVERAGE_TEXT_IMPL
+  });
   legacyCount = identities.size() - primaryCount;
   std::vector<NativeCoverageIdentity> result;
+  result.reserve(identities.size());
   for (auto& entry : identities) result.push_back(std::move(entry.second));
   return result;
 }
@@ -712,11 +738,20 @@ std::string coverageJson(const std::string& value) {
 const std::map<std::pair<int, int>, std::string>& nativeCoverageLegacyKeyIndex() {
   static const std::map<std::pair<int, int>, std::string> index = [] {
     std::map<std::pair<int, int>, std::string> result;
-    size_t primaryCount = 0;
-    size_t legacyCount = 0;
-    for (const auto& identity : nativeCoverageIdentities(primaryCount, legacyCount)) {
-      if (identity.legacy) result.emplace(std::make_pair(identity.familyCode, identity.opNumber), identity.key);
-    }
+    forEachNativeLegacyFamily([&](const char* family, int code, const char* list, const char*) {
+      const std::string text(list);
+      const std::string familyStr(family);
+      size_t cursor = 0;
+      while ((cursor = text.find('(', cursor)) != std::string::npos) {
+        const size_t comma = text.find(',', cursor);
+        const size_t end = text.find(')', cursor);
+        if (comma == std::string::npos || end == std::string::npos || comma > end)
+          throw std::runtime_error("malformed native legacy identity list");
+        const int opNumber = std::stoi(text.substr(cursor + 1, comma - cursor - 1));
+        result.emplace(std::make_pair(code, opNumber), nativeCoverageLegacyKey(familyStr, opNumber));
+        cursor = end + 1;
+      }
+    });
     return result;
   }();
   return index;
@@ -6051,15 +6086,14 @@ std::vector<DataType> kernelCoverageProbeInputTypes(const KernelSpec* row, DataT
 static uint32_t legacyFamilyNativeDtypeMask(int legacyFamily) {
   static const std::map<int, uint32_t> table = [] {
     std::map<int, uint32_t> result;
-    size_t primaryCount = 0, legacyCount = 0;
-    for (const auto& identity : nativeCoverageIdentities(primaryCount, legacyCount)) {
-      if (!identity.legacy || identity.familyCode == graph::LEGACY_NOT_SET) continue;
+    forEachNativeLegacyFamily([&](const char*, int code, const char*, const char* nativeTypes) {
+      if (code == graph::LEGACY_NOT_SET) return;
       uint32_t mask = 0;
-      for (const auto& dtypeEntry : identity.dtypes)
+      for (const auto& dtypeEntry : legacyCoverageDtypesCached(nativeTypes))
         for (const auto& bit : kernelDTypeBitNames())
           if (kernelDTypeBitToDataType(bit.first) == dtypeEntry.first) mask |= bit.first;
-      result[identity.familyCode] = mask;
-    }
+      result[code] = mask;
+    });
     return result;
   }();
   const auto found = table.find(legacyFamily);

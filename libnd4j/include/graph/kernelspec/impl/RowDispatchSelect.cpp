@@ -16691,6 +16691,117 @@ bool buildPureDispatchSlotKey_(const SlotDescriptor& sl, const KernelSpec* row, 
   return true;
 }
 
+void copyActivePureDispatch_(const RowDispatch& src, RowDispatch& dst) {
+  const bool fastKind =
+      src.kind == RowProgramKind::CAST || src.kind == RowProgramKind::MAP ||
+      src.kind == RowProgramKind::REDUCE || src.kind == RowProgramKind::NORM ||
+      src.kind == RowProgramKind::LAYOUT || src.kind == RowProgramKind::ROTATION ||
+      src.kind == RowProgramKind::ATTENTION || src.kind == RowProgramKind::KV_CACHE_UPDATE ||
+      src.kind == RowProgramKind::KV_SCATTER || src.kind == RowProgramKind::KV_SCATTER_DYNAMIC ||
+      src.kind == RowProgramKind::FILL || src.kind == RowProgramKind::SCALAR_FILL ||
+      src.kind == RowProgramKind::ARITHMETIC_SEQUENCE || src.kind == RowProgramKind::SHAPE_METADATA ||
+      src.kind == RowProgramKind::POSITION_BIAS || src.kind == RowProgramKind::CONVOLUTION ||
+      src.kind == RowProgramKind::DENSE_RECURRENCE || src.kind == RowProgramKind::RECURRENT_SCAN ||
+      src.kind == RowProgramKind::SCAN || src.kind == RowProgramKind::ORDER ||
+      src.kind == RowProgramKind::TOKEN_SAMPLER || src.kind == RowProgramKind::TOKEN_FILTER ||
+      src.kind == RowProgramKind::ROW_GRAPH ||
+      (src.kind == RowProgramKind::MATMUL && !src.matmul.arguments.operandLists);
+  const bool fastEligible =
+      dst.row == nullptr && dst.kind == RowProgramKind::NATIVE && src.hasProgram() &&
+      src.declinedFamily == RowProgramKind::NATIVE &&
+      src.compaction.kind == KernelSpec::CompactionKind::NONE && fastKind;
+  if (!fastEligible) {
+    dst = src;
+    return;
+  }
+  dst.slot = src.slot;
+  dst.row = src.row;
+  dst.kind = src.kind;
+  dst.movementOverride = src.movementOverride;
+  dst.programSpec = src.programSpec;
+  if (!src.shiftedReads.empty()) dst.shiftedReads = src.shiftedReads;
+  if (!src.nativeReason.empty()) dst.nativeReason = src.nativeReason;
+  dst.declinedFamily = src.declinedFamily;
+  dst.compute = src.compute;
+  dst.storage = src.storage;
+  if (!src.scalars.empty()) dst.scalars = src.scalars;
+  if (!src.integralScalars.empty()) dst.integralScalars = src.integralScalars;
+  if (!src.integralScalarSources.empty()) dst.integralScalarSources = src.integralScalarSources;
+  if (!src.runtimeState.empty()) dst.runtimeState = src.runtimeState;
+  if (!src.runtimeStateContents.empty()) dst.runtimeStateContents = src.runtimeStateContents;
+  dst.kernelStatus = src.kernelStatus;
+  dst.kernelStatusCode = src.kernelStatusCode;
+  if (!src.shapeTableIArgs.empty()) dst.shapeTableIArgs = src.shapeTableIArgs;
+  dst.mapReadsShapeTableExtents = src.mapReadsShapeTableExtents;
+  dst.randomDrawCount = src.randomDrawCount;
+  dst.randomStateSource = src.randomStateSource;
+  dst.randomSeedArgument = src.randomSeedArgument;
+  dst.randomStreamSource = src.randomStreamSource;
+  dst.randomSeedValue = src.randomSeedValue;
+  dst.partOutputScratch = src.partOutputScratch;
+  if (!src.partMoreResultSinks.empty()) dst.partMoreResultSinks = src.partMoreResultSinks;
+  if (!src.partInputRoles.empty()) dst.partInputRoles = src.partInputRoles;
+  dst.partArgumentBase = src.partArgumentBase;
+  auto copyStagedMatmulFields = [&]() {
+    if (!src.matmulParts.empty()) {
+      dst.matmulParts.resize(src.matmulParts.size());
+      for (size_t pi = 0; pi < src.matmulParts.size(); ++pi) {
+        copyActivePureDispatch_(src.matmulParts[pi], dst.matmulParts[pi]);
+      }
+    }
+    if (!src.matmulCombines.empty()) dst.matmulCombines = src.matmulCombines;
+    if (!src.matmulScratchElements.empty()) dst.matmulScratchElements = src.matmulScratchElements;
+    if (!src.matmulScratchTypes.empty()) dst.matmulScratchTypes = src.matmulScratchTypes;
+    if (!src.matmulSequence.empty()) dst.matmulSequence = src.matmulSequence;
+    if (!src.matmulLoops.empty()) dst.matmulLoops = src.matmulLoops;
+  };
+  switch (src.kind) {
+    case RowProgramKind::CAST:
+      dst.castPairs = src.castPairs;
+      dst.layout = src.layout;
+      break;
+    case RowProgramKind::MAP: dst.map = src.map; break;
+    case RowProgramKind::REDUCE:
+      dst.reduce = src.reduce;
+      dst.reduceOutputs = src.reduceOutputs;
+      dst.reduceProgram = src.reduceProgram;
+      break;
+    case RowProgramKind::NORM:
+      dst.norm = src.norm;
+      dst.normProgram = src.normProgram;
+      break;
+    case RowProgramKind::LAYOUT: dst.layout = src.layout; break;
+    case RowProgramKind::ROTATION: dst.rotation = src.rotation; break;
+    case RowProgramKind::ATTENTION: dst.attention = src.attention; break;
+    case RowProgramKind::KV_CACHE_UPDATE: dst.kvCacheUpdate = src.kvCacheUpdate; break;
+    case RowProgramKind::KV_SCATTER: dst.kvScatter = src.kvScatter; break;
+    case RowProgramKind::KV_SCATTER_DYNAMIC: dst.kvScatterDynamic = src.kvScatterDynamic; break;
+    case RowProgramKind::FILL: dst.fill = src.fill; break;
+    case RowProgramKind::SCALAR_FILL: dst.scalarFill = src.scalarFill; break;
+    case RowProgramKind::ARITHMETIC_SEQUENCE: dst.arithmeticSequence = src.arithmeticSequence; break;
+    case RowProgramKind::SHAPE_METADATA: dst.shapeMetadata = src.shapeMetadata; break;
+    case RowProgramKind::POSITION_BIAS: dst.positionBias = src.positionBias; break;
+    case RowProgramKind::CONVOLUTION: dst.convolution = src.convolution; break;
+    case RowProgramKind::DENSE_RECURRENCE: dst.denseRecurrence = src.denseRecurrence; break;
+    case RowProgramKind::RECURRENT_SCAN: dst.recurrentScan = src.recurrentScan; break;
+    case RowProgramKind::SCAN: dst.scan = src.scan; break;
+    case RowProgramKind::ORDER: dst.order = src.order; break;
+    case RowProgramKind::TOKEN_SAMPLER: dst.tokenSampler = src.tokenSampler; break;
+    case RowProgramKind::TOKEN_FILTER: dst.tokenFilter = src.tokenFilter; break;
+    case RowProgramKind::ROW_GRAPH: copyStagedMatmulFields(); break;
+    case RowProgramKind::MATMUL:
+      dst.matmul = src.matmul;
+      dst.matmulProgram = src.matmulProgram;
+      dst.matmulStrides = src.matmulStrides;
+      dst.matmulMatrix = src.matmulMatrix;
+      dst.matmulContraction = src.matmulContraction;
+      dst.matmulAddressing = src.matmulAddressing;
+      copyStagedMatmulFields();
+      break;
+    default: dst = src; break;
+  }
+}
+
 struct PureDispatchSlotCache {
   std::mutex mutex;
   std::unordered_map<std::string, RowDispatch> entries;
@@ -16713,7 +16824,8 @@ RowDispatch dispatchSlot(const SlotDescriptor& slot) {
     std::lock_guard<std::mutex> lk(cache.mutex);
     auto it = cache.entries.find(tlsDispatchKey);
     if (it != cache.entries.end()) {
-      RowDispatch out = it->second;
+      RowDispatch out;
+      copyActivePureDispatch_(it->second, out);
       for (size_t i = 0; i < slot.inputs.size() && i < out.slot.inputs.size(); ++i)
         out.slot.inputs[i].id = slot.inputs[i].id;
       for (size_t i = 0; i < slot.outputs.size() && i < out.slot.outputs.size(); ++i)
@@ -16745,7 +16857,9 @@ RowDispatch dispatchSlot(const SlotDescriptor& slot) {
     auto& cache = pureDispatchSlotCache_();
     std::lock_guard<std::mutex> lk(cache.mutex);
     if (cache.entries.size() >= 2048u) cache.entries.clear();
-    cache.entries.emplace(tlsDispatchKey, result);
+    auto [insIt, inserted] = cache.entries.emplace(std::piecewise_construct, std::forward_as_tuple(tlsDispatchKey),
+                                                   std::forward_as_tuple());
+    if (inserted) copyActivePureDispatch_(result, insIt->second);
   }
   return result;
 }
