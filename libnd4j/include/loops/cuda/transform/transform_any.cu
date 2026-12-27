@@ -119,6 +119,8 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
   __shared__ bool innerContigSame;
   __shared__ bool innerVec4Same;
   __shared__ bool innerVec8Same;
+  __shared__ bool innerVec4To2Same;
+  __shared__ bool innerVec2To4Same;
   __shared__ sd::LongType sXShape[8];
   __shared__ sd::LongType sXStride[8];
   __shared__ sd::LongType sZShape[8];
@@ -168,6 +170,8 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
     innerContigSame = false;
     innerVec4Same = false;
     innerVec8Same = false;
+    innerVec4To2Same = false;
+    innerVec2To4Same = false;
     if (!sameDense && lenMatch) {
       if (xRank > 0 && xRank <= 8) {
         for (int d = 0; d < xRank; ++d) {
@@ -212,6 +216,26 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
                   }
                 }
                 innerVec8Same = ok;
+              }
+            } else if constexpr (sizeof(X) == 4 && sizeof(Z) == 2) {
+              if ((xAddr & 15u) == 0u && (zAddr & 7u) == 0u && (innerLen & 3) == 0) {
+                bool ok = true;
+                for (int d = 0; d < xRank - 1; ++d) {
+                  if (sXShape[d] > 1 && (((sXStride[d] & 3) != 0) || ((sZStride[d] & 3) != 0))) {
+                    ok = false; break;
+                  }
+                }
+                innerVec4To2Same = ok;
+              }
+            } else if constexpr (sizeof(X) == 2 && sizeof(Z) == 4) {
+              if ((xAddr & 7u) == 0u && (zAddr & 15u) == 0u && (innerLen & 3) == 0) {
+                bool ok = true;
+                for (int d = 0; d < xRank - 1; ++d) {
+                  if (sXShape[d] > 1 && (((sXStride[d] & 3) != 0) || ((sZStride[d] & 3) != 0))) {
+                    ok = false; break;
+                  }
+                }
+                innerVec2To4Same = ok;
               }
             }
           }
@@ -426,6 +450,116 @@ SD_DEVICE void TransformAny<X, Z>::transformCuda(
           for (int k = 0; k < 8; ++k) {
             zv[k] = OpType::op(xv[k], params);
           }
+          reinterpret_cast<uint4*>(z + baseZ)[colVec] = outRaw;
+        }
+      }
+      return;
+    }
+  } else if (innerVec4To2Same) {
+    if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value && sizeof(X) == 4 && sizeof(Z) == 2) {
+      const sd::LongType vecLen = length >> 2;
+      const sd::LongType innerVec = sXShape[xRank - 1] >> 2;
+      const int rk = xRank;
+      if (vecLen <= 0x7fffffffLL) {
+        const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+        const uint32_t step32 = static_cast<uint32_t>(totalThreads);
+        const uint32_t ivec32 = static_cast<uint32_t>(innerVec);
+        for (uint32_t vi = static_cast<uint32_t>(tid); vi < vlen32; vi += step32) {
+          uint32_t row = vi / ivec32;
+          const uint32_t colVec = vi - row * ivec32;
+          sd::LongType baseX = 0, baseZ = 0;
+          for (int d = rk - 2; d >= 0; --d) {
+            const uint32_t dim = static_cast<uint32_t>(sXShape[d]);
+            const uint32_t coord = (d > 0) ? (row % dim) : row;
+            if (d > 0) row /= dim;
+            baseX += static_cast<sd::LongType>(coord) * sXStride[d];
+            baseZ += static_cast<sd::LongType>(coord) * sZStride[d];
+          }
+          const uint4 inRaw = __ldg(reinterpret_cast<const uint4*>(x + baseX) + colVec);
+          const X* xv = reinterpret_cast<const X*>(&inRaw);
+          uint2 outRaw;
+          Z* zv = reinterpret_cast<Z*>(&outRaw);
+          zv[0] = OpType::op(xv[0], params);
+          zv[1] = OpType::op(xv[1], params);
+          zv[2] = OpType::op(xv[2], params);
+          zv[3] = OpType::op(xv[3], params);
+          reinterpret_cast<uint2*>(z + baseZ)[colVec] = outRaw;
+        }
+      } else {
+        for (sd::LongType vi = tid; vi < vecLen; vi += totalThreads) {
+          sd::LongType row = vi / innerVec;
+          const sd::LongType colVec = vi - row * innerVec;
+          sd::LongType baseX = 0, baseZ = 0;
+          for (int d = rk - 2; d >= 0; --d) {
+            const sd::LongType dim = sXShape[d];
+            const sd::LongType coord = (d > 0) ? (row % dim) : row;
+            if (d > 0) row /= dim;
+            baseX += coord * sXStride[d];
+            baseZ += coord * sZStride[d];
+          }
+          const uint4 inRaw = __ldg(reinterpret_cast<const uint4*>(x + baseX) + colVec);
+          const X* xv = reinterpret_cast<const X*>(&inRaw);
+          uint2 outRaw;
+          Z* zv = reinterpret_cast<Z*>(&outRaw);
+          zv[0] = OpType::op(xv[0], params);
+          zv[1] = OpType::op(xv[1], params);
+          zv[2] = OpType::op(xv[2], params);
+          zv[3] = OpType::op(xv[3], params);
+          reinterpret_cast<uint2*>(z + baseZ)[colVec] = outRaw;
+        }
+      }
+      return;
+    }
+  } else if (innerVec2To4Same) {
+    if constexpr (std::is_same<OpType, simdOps::Assign<X, Z>>::value && sizeof(X) == 2 && sizeof(Z) == 4) {
+      const sd::LongType vecLen = length >> 2;
+      const sd::LongType innerVec = sXShape[xRank - 1] >> 2;
+      const int rk = xRank;
+      if (vecLen <= 0x7fffffffLL) {
+        const uint32_t vlen32 = static_cast<uint32_t>(vecLen);
+        const uint32_t step32 = static_cast<uint32_t>(totalThreads);
+        const uint32_t ivec32 = static_cast<uint32_t>(innerVec);
+        for (uint32_t vi = static_cast<uint32_t>(tid); vi < vlen32; vi += step32) {
+          uint32_t row = vi / ivec32;
+          const uint32_t colVec = vi - row * ivec32;
+          sd::LongType baseX = 0, baseZ = 0;
+          for (int d = rk - 2; d >= 0; --d) {
+            const uint32_t dim = static_cast<uint32_t>(sXShape[d]);
+            const uint32_t coord = (d > 0) ? (row % dim) : row;
+            if (d > 0) row /= dim;
+            baseX += static_cast<sd::LongType>(coord) * sXStride[d];
+            baseZ += static_cast<sd::LongType>(coord) * sZStride[d];
+          }
+          const uint2 inRaw = __ldg(reinterpret_cast<const uint2*>(x + baseX) + colVec);
+          const X* xv = reinterpret_cast<const X*>(&inRaw);
+          uint4 outRaw;
+          Z* zv = reinterpret_cast<Z*>(&outRaw);
+          zv[0] = OpType::op(xv[0], params);
+          zv[1] = OpType::op(xv[1], params);
+          zv[2] = OpType::op(xv[2], params);
+          zv[3] = OpType::op(xv[3], params);
+          reinterpret_cast<uint4*>(z + baseZ)[colVec] = outRaw;
+        }
+      } else {
+        for (sd::LongType vi = tid; vi < vecLen; vi += totalThreads) {
+          sd::LongType row = vi / innerVec;
+          const sd::LongType colVec = vi - row * innerVec;
+          sd::LongType baseX = 0, baseZ = 0;
+          for (int d = rk - 2; d >= 0; --d) {
+            const sd::LongType dim = sXShape[d];
+            const sd::LongType coord = (d > 0) ? (row % dim) : row;
+            if (d > 0) row /= dim;
+            baseX += coord * sXStride[d];
+            baseZ += coord * sZStride[d];
+          }
+          const uint2 inRaw = __ldg(reinterpret_cast<const uint2*>(x + baseX) + colVec);
+          const X* xv = reinterpret_cast<const X*>(&inRaw);
+          uint4 outRaw;
+          Z* zv = reinterpret_cast<Z*>(&outRaw);
+          zv[0] = OpType::op(xv[0], params);
+          zv[1] = OpType::op(xv[1], params);
+          zv[2] = OpType::op(xv[2], params);
+          zv[3] = OpType::op(xv[3], params);
           reinterpret_cast<uint4*>(z + baseZ)[colVec] = outRaw;
         }
       }

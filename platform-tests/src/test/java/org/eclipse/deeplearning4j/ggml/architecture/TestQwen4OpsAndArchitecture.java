@@ -1524,6 +1524,97 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 140: Multi-M-tile (140/78/48/14 tok/expert) sB weight reuse + vec Q4_K/Q5_K/Q6_K MoE TC + strided 4B<->2B Assign parity")
+    void testRound140MultiMTileMoePrefillAndStridedCastAssignParity() {
+        final int E = 4, D = 256, H = 256, K = 2, T = 140;
+        java.util.Random rng = new java.util.Random(140L);
+
+        INDArray xF32 = Nd4j.rand(DataType.FLOAT, 1, T, D).sub(0.5f).mul(0.25f);
+        INDArray xBf16 = xF32.castTo(DataType.BFLOAT16);
+        int[] idxFlat = new int[T * K];
+        float[] wgtFlat = new float[T * K];
+        for (int t = 0; t < T; t++) {
+            idxFlat[t * K] = 0; // Expert 0: 140 slots (4-tile 128 + halfM 12; SwiGLU 64 + 64 + 12)
+            idxFlat[t * K + 1] = (t < 78) ? 1 : (t < 126 ? 2 : 3); // E1=78 (has3=false), E2=48 (2-tile), E3=14 (halfM)
+            wgtFlat[t * K] = 0.65f;
+            wgtFlat[t * K + 1] = 0.35f;
+        }
+        INDArray topkIdx = Nd4j.createFromArray(idxFlat).reshape('c', 1, T, K);
+        INDArray topkWgt = Nd4j.createFromArray(wgtFlat).reshape('c', 1, T, K);
+
+        // Vectorized Q4_K (8), Q5_K (9), Q6_K (10) + IQ3_S (17) across both SwiGLU (2-M-tile snake) and ClampedReLU^2 (4-M-tile)
+        int[][] formats = new int[][]{
+                {8,  144, 0,   2},
+                {9,  176, 0,   2},
+                {10, 210, 208, -1},
+                {17, 110, 0,   -1},
+        };
+        for (int[] fmt : formats) {
+            int qType = fmt[0], bpb = fmt[1], hOff0 = fmt[2], hOff1 = fmt[3];
+            INDArray wGateU8 = unsignedByteArray(makeFiniteSuperBlocks(rng, E * H, bpb, hOff0, hOff1), E, H, bpb);
+            INDArray wUpU8   = unsignedByteArray(makeFiniteSuperBlocks(rng, E * H, bpb, hOff0, hOff1), E, H, bpb);
+            INDArray wDownU8 = unsignedByteArray(makeFiniteSuperBlocks(rng, E * D, bpb, hOff0, hOff1), E, D, bpb);
+
+            INDArray wGateF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wGateU8.reshape('c', (long) E * H * bpb), qType, DataType.FLOAT, new long[]{E, H, D}))[0];
+            INDArray wUpF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wUpU8.reshape('c', (long) E * H * bpb), qType, DataType.FLOAT, new long[]{E, H, D}))[0];
+            INDArray wDownF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    wDownU8.reshape('c', (long) E * D * bpb), qType, DataType.FLOAT, new long[]{E, D, H}))[0];
+
+            INDArray swiRef = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    xF32, wGateF, wUpF, wDownF, topkIdx, topkWgt, false, -1, -1, -1))[0];
+            INDArray swiTc = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    xBf16, wGateU8, wUpU8, wDownU8, topkIdx, topkWgt, false, qType, qType, qType))[0];
+            double swiMaxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                    swiRef.sub(swiTc.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+            double swiRefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(swiRef).maxNumber().doubleValue());
+            assertFalse(swiTc.isNaN().any(), "Round 140 SwiGLU NaN quant=" + qType);
+            assertTrue(swiMaxAbs / swiRefMax < 2.5e-2,
+                    "Round 140 SwiGLU multi-M-tile quant=" + qType + " rel=" + (swiMaxAbs / swiRefMax));
+
+            INDArray r2Ref = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    xF32, wUpF, wDownF, topkIdx, topkWgt, null, null,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+            INDArray r2Tc = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                    xBf16, wUpU8, wDownU8, topkIdx, topkWgt,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                    qType, qType))[0];
+            double r2MaxAbs = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                    r2Ref.sub(r2Tc.castTo(DataType.FLOAT))).maxNumber().doubleValue();
+            double r2RefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(r2Ref).maxNumber().doubleValue());
+            assertFalse(r2Tc.isNaN().any(), "Round 140 ClampedRelu2 NaN quant=" + qType);
+            assertTrue(r2MaxAbs / r2RefMax < 2.5e-2,
+                    "Round 140 ClampedRelu2 4-M-tile quant=" + qType + " rel=" + (r2MaxAbs / r2RefMax));
+        }
+
+        // Strided 4B->2B (FP32->BF16) and 2B->4B (BF16->FP32) Assign views + small-tensor Assign grid clamp
+        INDArray f32Back = Nd4j.randn(DataType.FLOAT, 6, 32, 64);
+        INDArray f32View = f32Back.get(NDArrayIndex.all(), NDArrayIndex.interval(4, 20), NDArrayIndex.all());
+        INDArray bf16OutBack = Nd4j.zeros(DataType.BFLOAT16, 6, 32, 64);
+        INDArray bf16OutView = bf16OutBack.get(NDArrayIndex.all(), NDArrayIndex.interval(8, 24), NDArrayIndex.all());
+        bf16OutView.assign(f32View);
+        INDArray bf16Ref = f32View.dup('c').castTo(DataType.BFLOAT16);
+        assertEquals(0.0, org.nd4j.linalg.ops.transforms.Transforms.abs(
+                bf16OutView.dup('c').castTo(DataType.FLOAT).sub(bf16Ref.castTo(DataType.FLOAT))).maxNumber().doubleValue(), 0.0,
+                "strided 4B->2B FP32->BF16 Assign view parity");
+
+        INDArray f32OutBack = Nd4j.zeros(DataType.FLOAT, 6, 32, 64);
+        INDArray f32OutView = f32OutBack.get(NDArrayIndex.all(), NDArrayIndex.interval(12, 28), NDArrayIndex.all());
+        f32OutView.assign(bf16OutView);
+        assertEquals(0.0, org.nd4j.linalg.ops.transforms.Transforms.abs(
+                f32OutView.dup('c').sub(bf16Ref.castTo(DataType.FLOAT))).maxNumber().doubleValue(), 0.0,
+                "strided 2B->4B BF16->FP32 Assign view parity");
+
+        INDArray tinyF = Nd4j.randn(DataType.FLOAT, 4, 16);
+        INDArray tinyBf = Nd4j.createUninitialized(DataType.BFLOAT16, new long[]{4, 16}, 'c');
+        tinyBf.assign(tinyF);
+        assertEquals(0.0, org.nd4j.linalg.ops.transforms.Transforms.abs(
+                tinyBf.castTo(DataType.FLOAT).sub(tinyF.castTo(DataType.BFLOAT16).castTo(DataType.FLOAT))).maxNumber().doubleValue(), 0.0,
+                "small-tensor Assign grid clamp parity");
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);

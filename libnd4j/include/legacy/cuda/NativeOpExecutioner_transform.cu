@@ -347,6 +347,16 @@ void NativeOpExecutioner::execTransformAny(sd::LaunchContext *lc, int opNum, con
     return;
   }
   dim3 launchDims = getLaunchDims("transformScan");
+  if (opNum == sd::transform::Assign && hXShapeInfo != nullptr && launchDims.y > 0) {
+    const sd::LongType assignLen = shape::length(hXShapeInfo);
+    if (assignLen > 0) {
+      const sd::LongType neededBlocks =
+          (assignLen + static_cast<sd::LongType>(launchDims.y) - 1) / static_cast<sd::LongType>(launchDims.y);
+      if (neededBlocks < static_cast<sd::LongType>(launchDims.x)) {
+        launchDims.x = static_cast<unsigned int>(neededBlocks > 0 ? neededBlocks : 1);
+      }
+    }
+  }
 #if defined(HAS_FLOAT8)
   // FP8 is deliberately excluded from the arithmetic SD_COMMON_TYPES matrix.
   // A copy into or out of an FP8 storage type fixes that side and dispatches
