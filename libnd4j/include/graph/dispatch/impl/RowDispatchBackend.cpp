@@ -2538,6 +2538,14 @@ const kernelspec::SlotDescriptor* describeLaneSlotConstPtr_(
 kernelspec::RowDispatch dispatchLaneSlot(const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
                                          NativeSlot* slots, int slotIndex, int totalSlots, NDArray** outputSlots,
                                          int totalOutputSlots, NDArray** externalInputs, int numExternalInputs) {
+  if (externalInputs == nullptr && numExternalInputs == 0 &&
+      (outputSlots == nullptr ||
+       (outputSlots == request.liveOutputSlots && totalOutputSlots == request.numLiveOutputSlots))) {
+    kernelspec::SlotDescriptor ownedSlot;
+    const kernelspec::SlotDescriptor* slotPtr =
+        describeLaneSlotConstPtr_(device, request, slots, slotIndex, totalSlots, ownedSlot);
+    return kernelspec::dispatchSlot(*slotPtr);
+  }
   return kernelspec::dispatchSlot(describeLaneSlot(device, request, slots, slotIndex, totalSlots, outputSlots,
                                                    totalOutputSlots, externalInputs, numExternalInputs));
 }

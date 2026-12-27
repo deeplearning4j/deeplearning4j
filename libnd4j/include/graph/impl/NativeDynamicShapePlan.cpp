@@ -17567,6 +17567,18 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   capabilityRequest.capabilityOnly = true;
   std::vector<GraphBackend*> availSlotCandidates;
   std::vector<GraphBackend*> availCapCandidates;
+  // Backends whose segment admission is strictly per-slot + same-device (currently
+  // BACKEND_REPLAY_HANDLE lanes with lowersEverySlotOnDevice && requiresCapabilityPartitioning,
+  // e.g. VulkanGraphBackend) can extend [start..end] incrementally in O(1) per slot instead of
+  // re-scanning [start..end] in O(N^2) across hundreds of slots (e.g. 264k scans for 730 slots).
+  struct CapPerSlotCache {
+    bool conjunctive = false;
+    std::vector<int8_t> slotAdmitted;  // 0 = unknown, 1 = admitted, -1 = rejected
+    int prefixStart = -1;
+    int prefixEnd = -1;
+    bool prefixOk = false;
+  };
+  std::vector<CapPerSlotCache> availCapPerSlot;
   if (noOverridesOrPolicyRules) {
     availSlotCandidates.reserve(segmentBackendCandidates.size());
     availCapCandidates.reserve(segmentBackendCandidates.size());
@@ -17574,6 +17586,14 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
       if (backend == nullptr || !backend->isAvailable()) continue;
       if (backend->isResolvable(segmentBackendRequest)) availSlotCandidates.push_back(backend);
       if (backend->isResolvable(capabilityRequest)) availCapCandidates.push_back(backend);
+    }
+    availCapPerSlot.resize(availCapCandidates.size());
+    for (size_t b = 0; b < availCapCandidates.size(); ++b) {
+      const GraphBackendPlanningPolicy bp = availCapCandidates[b]->planningPolicy(capabilityRequest);
+      if (bp.artifactKind == GraphBackendArtifactKind::BACKEND_REPLAY_HANDLE &&
+          bp.lowersEverySlotOnDevice && bp.requiresCapabilityPartitioning) {
+        availCapPerSlot[b].conjunctive = true;
+      }
     }
   }
   // A pinned slot (a rule that excludes `native`) is admitted on capability alone, like a segment
@@ -17697,7 +17717,59 @@ void NativeDynamicShapePlan::buildSegments(bool captureMemoryBudgetReady) {
   // chained and merged -- by a backend its rule excludes.
   auto resolveRangeLead = [&](int start, int end) -> GraphBackend* {
     if (noOverridesOrPolicyRules) {
-      for (GraphBackend* backend : availCapCandidates) {
+      for (size_t b = 0; b < availCapCandidates.size(); ++b) {
+        GraphBackend* backend = availCapCandidates[b];
+        auto& cache = availCapPerSlot[b];
+        if (cache.conjunctive && start >= 0 && end >= start && end < numSlots_) {
+          auto evalSlot = [&](int slotIdx) -> bool {
+            if (cache.slotAdmitted.empty()) {
+              cache.slotAdmitted.assign(static_cast<size_t>(numSlots_), 0);
+            }
+            int8_t& cell = cache.slotAdmitted[static_cast<size_t>(slotIdx)];
+            if (cell != 0) return cell > 0;
+            const bool ok = backend->canResolveSlot(capabilityRequest, slots_, slotIdx);
+            cell = ok ? 1 : -1;
+            return ok;
+          };
+          if (start == end) {
+            const bool ok = evalSlot(start);
+            cache.prefixStart = start;
+            cache.prefixEnd = start;
+            cache.prefixOk = ok;
+            if (ok) return backend;
+            continue;
+          }
+          const int startDev = slots_[start].targetDeviceId;
+          if (start == cache.prefixStart && end == cache.prefixEnd + 1 &&
+              slots_[end].targetDeviceId == startDev) {
+            const bool ok = cache.prefixOk && evalSlot(end);
+            cache.prefixEnd = end;
+            cache.prefixOk = ok;
+            if (ok) return backend;
+            continue;
+          }
+          bool sameDevice = true;
+          for (int s = start + 1; s <= end; ++s) {
+            if (slots_[s].targetDeviceId != startDev) {
+              sameDevice = false;
+              break;
+            }
+          }
+          if (sameDevice) {
+            bool ok = true;
+            for (int s = start; s <= end; ++s) {
+              if (!evalSlot(s)) {
+                ok = false;
+                break;
+              }
+            }
+            cache.prefixStart = start;
+            cache.prefixEnd = end;
+            cache.prefixOk = ok;
+            if (ok) return backend;
+            continue;
+          }
+        }
         if (backend->canResolveSegment(capabilityRequest, slots_, start, end)) {
           return backend;
         }

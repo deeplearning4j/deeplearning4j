@@ -49,7 +49,7 @@ namespace {
 
 constexpr size_t kLargeTensorBytes = 1024U * 1024U;
 
-uint8_t* prepareWritablePrimary(NDArray* array, size_t bytes) {
+uint8_t* prepareWritablePrimary(NDArray* array, size_t totalBytes, size_t populatedBytes = 0) {
   if (array == nullptr) return nullptr;
 
   auto* dataBuffer = array->getDataBuffer();
@@ -61,7 +61,9 @@ uint8_t* prepareWritablePrimary(NDArray* array, size_t bytes) {
   auto* primary = static_cast<uint8_t*>(dataBuffer->primary());
   if (primary == nullptr) return nullptr;
 
-  if (bytes > 0) std::memset(primary, 0, bytes);
+  if (totalBytes > populatedBytes) {
+    std::memset(primary + populatedBytes, 0, totalBytes - populatedBytes);
+  }
   return primary;
 }
 
@@ -78,12 +80,12 @@ bool storesOrderingInByteOrder(const ::graph::FlatGraph* graph) {
   const auto* values = graph->metadataValues();
   for (unsigned int i = 0; i < keys->size(); i++) {
     const auto* key = keys->Get(i);
-    if (key == nullptr || key->str() != kFormatVersionKey) continue;
+    if (key == nullptr || std::strcmp(key->c_str(), kFormatVersionKey) != 0) continue;
     const auto* value = values != nullptr && i < values->size() ? values->Get(i) : nullptr;
-    const std::string text = value == nullptr ? std::string() : value->str();
+    const char* text = value == nullptr ? "" : value->c_str();
     char* end = nullptr;
-    const long version = std::strtol(text.c_str(), &end, 10);
-    if (text.empty() || end == nullptr || *end != '\0') {
+    const long version = std::strtol(text, &end, 10);
+    if (*text == '\0' || end == nullptr || *end != '\0') {
       std::string message = "SdnbReader: unreadable ";
       message += kFormatVersionKey;
       message += " '";
@@ -580,7 +582,7 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     auto* arr = new NDArray('c', shape, dtype);
     size_t bytesAvailable = buffer->size();
     size_t bytesToCopy = std::min(bytesNeeded, bytesAvailable);
-    auto* destination = prepareWritablePrimary(arr, bytesNeeded);
+    auto* destination = prepareWritablePrimary(arr, bytesNeeded, bytesToCopy);
     if (destination == nullptr) {
       delete arr;
       return nullptr;
@@ -596,7 +598,7 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
   if (chunks && chunks->size() > 0) {
     if (strictCopyRejected()) return nullptr;
     auto* arr = new NDArray('c', shape, dtype);
-    auto* destination = prepareWritablePrimary(arr, bytesNeeded);
+    auto* destination = prepareWritablePrimary(arr, bytesNeeded, bytesNeeded);
     if (destination == nullptr) {
       delete arr;
       return nullptr;
@@ -613,6 +615,9 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
         }
       }
     }
+    if (offset < bytesNeeded) {
+      std::memset(destination + offset, 0, bytesNeeded - offset);
+    }
     arr->tickWriteHost();
     recordHeapCopy(bytesNeeded);
     return arr;
@@ -626,7 +631,7 @@ NDArray* SdnbReader::loadFlatArray(const ::graph::FlatArray* fa,
     if (strictCopyRejected()) return nullptr;
     auto* arr = new NDArray('c', shape, dtype);
     const size_t bytesToCopy = std::min(bytesNeeded, appendedLength);
-    auto* destination = prepareWritablePrimary(arr, bytesNeeded);
+    auto* destination = prepareWritablePrimary(arr, bytesNeeded, bytesToCopy);
     if (destination == nullptr) {
       delete arr;
       return nullptr;
