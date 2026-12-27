@@ -2222,7 +2222,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       effectiveExternals_[index] = source;
       continue;
     }
-    if (source->dataBuffer() == nullptr || source->isEmpty()) {
+    if (source->dataBuffer() == nullptr) {
       continue;
     }
 
@@ -2231,6 +2231,15 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // (migrateWritableExternalVariable) and was refreshed by migration.
     if (source == staging) {
       effectiveExternals_[index] = staging;
+      continue;
+    }
+    // Every existing staging replica was allocated from a non-empty source; when
+    // source shares the same canonical ConstantShapeBuffer pointer, it is guaranteed
+    // non-empty without calling source->isEmpty() -> shapeInfo() -> primary().
+    const ConstantShapeBuffer* stgShapeBuf =
+        staging != nullptr ? staging->shapeInfoConstBuffer() : nullptr;
+    if ((stgShapeBuf == nullptr || stgShapeBuf != source->shapeInfoConstBuffer()) &&
+        source->isEmpty()) {
       continue;
     }
     if (staging == nullptr) {

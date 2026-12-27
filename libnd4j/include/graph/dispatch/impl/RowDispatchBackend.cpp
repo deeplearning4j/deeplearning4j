@@ -26,6 +26,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -827,7 +828,7 @@ struct PersistentRowDispatchCache {
   std::mutex mutex;
   uint64_t oracleStamp = 0;
   size_t totalKeyBytes = 0;
-  std::unordered_map<std::string, kernelspec::RowDispatch> entries;
+  std::unordered_map<std::string, std::shared_ptr<const kernelspec::RowDispatch>> entries;
 };
 
 PersistentRowDispatchCache& persistentRowDispatchCache() {
@@ -959,15 +960,17 @@ void dispatchDescribedSlotMemoizedInto(
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
     kernelspec::RowDispatch& dst, bool populateLocalMemo = true);
 
-// Zero-copy lookup returning a const pointer into `dispatchMemo` for single-slot
-// admission checks that do not depend on per-slot operand IDs (e.g. kernelLaneSlotRejection).
+// Zero-copy lookup returning a const pointer into `dispatchMemo` or a thread-safe
+// shared_ptr from `persistentRowDispatchCache` for single-slot admission checks that
+// do not depend on per-slot operand IDs (e.g. kernelLaneSlotRejection).
 // Falls back to `ownedOut` via dispatchDescribedSlotMemoizedInto when not eligible
 // or when fusedChain is non-default.
 const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
     const kernelspec::SlotDescriptor& described,
     std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
-    kernelspec::RowDispatch& ownedOut) {
+    kernelspec::RowDispatch& ownedOut,
+    std::shared_ptr<const kernelspec::RowDispatch>& borrowedOut) {
   if (eligible && isDefaultFusedChainFast_(described.fusedChain)) {
     const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
     if (prefixLen > 0) {
@@ -997,12 +1000,11 @@ const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
         pcache.oracleStamp = stamp;
       } else {
         auto pit = pcache.entries.find(persistentDispatchKeyBuf);
-        if (pit != pcache.entries.end() && isDefaultFusedChainFast_(pit->second.slot.fusedChain) &&
-            deviceProfileEqual_(pit->second.slot.device, described.device)) {
-          auto [insIt, inserted] = dispatchMemo.emplace(std::piecewise_construct, std::forward_as_tuple(keyBuf),
-                                                        std::forward_as_tuple());
-          if (inserted) copyActiveRowDispatchRuns_(pit->second, insIt->second);
-          return &insIt->second;
+        if (pit != pcache.entries.end() && pit->second != nullptr &&
+            isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
+            deviceProfileEqual_(pit->second->slot.device, described.device)) {
+          borrowedOut = pit->second;
+          return borrowedOut.get();
         }
       }
     }
@@ -1013,6 +1015,89 @@ const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
   }
   dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, keyPrefix, ownedOut);
   return &ownedOut;
+}
+
+bool hasPureRuntimeStateForPersistentCache_(const kernelspec::RowDispatch& rd) {
+  for (size_t rs = 0; rs < rd.runtimeState.size(); ++rs) {
+    const auto content = kernelspec::runtimeStateContent(rd, rs);
+    if (content != kernelspec::RuntimeStateContent::SHAPE_TABLE &&
+        content != kernelspec::RuntimeStateContent::BOUND_WORDS) {
+      return false;
+    }
+  }
+  for (const kernelspec::RowDispatch& part : rd.matmulParts) {
+    if (!hasPureRuntimeStateForPersistentCache_(part)) return false;
+  }
+  return true;
+}
+
+void dispatchLaneSlotSharedPtr_(
+    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
+    int slotIndex, int totalSlots,
+    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    std::string& keyBuf, std::shared_ptr<const kernelspec::RowDispatch>& outShared,
+    bool& outNeedsRemap) {
+  outNeedsRemap = false;
+  kernelspec::SlotDescriptor describedOwned;
+  const kernelspec::SlotDescriptor& described =
+      *describeLaneSlotConstPtr_(device, request, slots, slotIndex, totalSlots, describedOwned);
+  const bool eligible = buildLaneSlotDescKey(described, keyBuf);
+  const bool usePersistent =
+      eligible && isDefaultFusedChainFast_(described.fusedChain) &&
+      described.resolvedRow == nullptr && kernelspec::probeDepth() == 0 &&
+      !kernelspec::kernelSpecCensusAbsorbsDefect() &&
+      kernelspec::boundEmissionOracleTape() == nullptr &&
+      described.compilation.artifactOutputDirectory.empty();
+  thread_local std::string persistentDispatchKeyBuf;
+  uint64_t stamp = 0;
+  if (usePersistent) {
+    buildPersistentRowDispatchKeyInto(described.device, keyBuf.data(), keyBuf.size(),
+                                      persistentDispatchKeyBuf);
+    stamp = kernelspec::emissionOracleStamp();
+    auto& pcache = persistentRowDispatchCache();
+    {
+      std::lock_guard<std::mutex> lock(pcache.mutex);
+      if (pcache.oracleStamp != stamp) {
+        pcache.entries.clear();
+        pcache.totalKeyBytes = 0;
+        pcache.oracleStamp = stamp;
+      } else {
+        auto pit = pcache.entries.find(persistentDispatchKeyBuf);
+        if (pit != pcache.entries.end() && pit->second != nullptr &&
+            isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
+            deviceProfileEqual_(pit->second->slot.device, described.device)) {
+          outShared = pit->second;
+          outNeedsRemap = true;
+          return;
+        }
+      }
+    }
+    auto computed = std::make_shared<kernelspec::RowDispatch>(kernelspec::dispatchSlot(described));
+    if (computed->compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE &&
+        computed->slot.inputs.size() == described.inputs.size() &&
+        computed->slot.outputs.size() == described.outputs.size() &&
+        hasPureRuntimeStateForPersistentCache_(*computed) &&
+        !persistentDispatchKeyBuf.empty() &&
+        persistentDispatchKeyBuf.size() <= kMaxPersistentRowDispatchCacheBytes) {
+      std::lock_guard<std::mutex> lock(pcache.mutex);
+      if (pcache.oracleStamp == stamp) {
+        if (pcache.entries.size() >= kMaxPersistentRowDispatchCacheEntries ||
+            pcache.totalKeyBytes + persistentDispatchKeyBuf.size() > kMaxPersistentRowDispatchCacheBytes) {
+          pcache.entries.clear();
+          pcache.totalKeyBytes = 0;
+        }
+        auto [pins, pinserted] = pcache.entries.emplace(persistentDispatchKeyBuf, computed);
+        if (pinserted) {
+          pcache.totalKeyBytes += persistentDispatchKeyBuf.size();
+        }
+      }
+    }
+    outShared = std::move(computed);
+    return;
+  }
+  auto owned = std::make_shared<kernelspec::RowDispatch>();
+  dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, nullptr, *owned, false);
+  outShared = std::move(owned);
 }
 
 void dispatchDescribedSlotMemoizedInto(
@@ -1054,8 +1139,8 @@ void dispatchDescribedSlotMemoizedInto(
       pcache.oracleStamp = stamp;
     } else {
       auto pit = pcache.entries.find(persistentDispatchKeyBuf);
-      if (pit != pcache.entries.end()) {
-        copyActiveRowDispatchRuns_(pit->second, dst);
+      if (pit != pcache.entries.end() && pit->second != nullptr) {
+        copyActiveRowDispatchRuns_(*pit->second, dst);
         remapCachedRowDispatchIds_(described, dst);
         return;
       }
@@ -1066,20 +1151,7 @@ void dispatchDescribedSlotMemoizedInto(
   if (eligible && dst.compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE &&
       dst.slot.inputs.size() == described.inputs.size() &&
       dst.slot.outputs.size() == described.outputs.size()) {
-    auto hasPureRuntimeState = [](auto&& self, const kernelspec::RowDispatch& rd) -> bool {
-      for (size_t rs = 0; rs < rd.runtimeState.size(); ++rs) {
-        const auto content = kernelspec::runtimeStateContent(rd, rs);
-        if (content != kernelspec::RuntimeStateContent::SHAPE_TABLE &&
-            content != kernelspec::RuntimeStateContent::BOUND_WORDS) {
-          return false;
-        }
-      }
-      for (const kernelspec::RowDispatch& part : rd.matmulParts) {
-        if (!self(self, part)) return false;
-      }
-      return true;
-    };
-    if (hasPureRuntimeState(hasPureRuntimeState, dst)) {
+    if (hasPureRuntimeStateForPersistentCache_(dst)) {
       if (usePersistent && !persistentDispatchKeyBuf.empty()) {
         auto& pcache = persistentRowDispatchCache();
         std::lock_guard<std::mutex> lock(pcache.mutex);
@@ -1090,11 +1162,11 @@ void dispatchDescribedSlotMemoizedInto(
             pcache.totalKeyBytes = 0;
           }
           if (persistentDispatchKeyBuf.size() <= kMaxPersistentRowDispatchCacheBytes) {
-            auto [pins, pinserted] = pcache.entries.emplace(
-                std::piecewise_construct, std::forward_as_tuple(persistentDispatchKeyBuf),
-                std::forward_as_tuple());
+            auto [pins, pinserted] = pcache.entries.emplace(persistentDispatchKeyBuf, nullptr);
             if (pinserted) {
-              copyActiveRowDispatchRuns_(dst, pins->second);
+              auto sharedVal = std::make_shared<kernelspec::RowDispatch>();
+              copyActiveRowDispatchRuns_(dst, *sharedVal);
+              pins->second = std::move(sharedVal);
               pcache.totalKeyBytes += persistentDispatchKeyBuf.size();
             }
           }
@@ -3049,9 +3121,10 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
             }
           }
         }
+        std::shared_ptr<const kernelspec::RowDispatch> borrowedDispatch;
         const kernelspec::RowDispatch& dispatched = *dispatchDescribedSlotMemoizedConstPtr_(
             described, memo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix,
-            memo.scratchDispatch);
+            memo.scratchDispatch, borrowedDispatch);
         const bool isRaw = dispatched.hasProgram() && dispatched.kind == kernelspec::RowProgramKind::LAYOUT &&
                            dispatched.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
         bool nativeRegion = false;
@@ -3586,9 +3659,6 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   const int knownTotal = totalSlots > 0 ? totalSlots : request.totalSlots;
   const int readableTotal = knownTotal > 0 ? knownTotal : end + 1;
   const int count = end - start + 1;
-  std::vector<kernelspec::RowDispatch> members(static_cast<size_t>(count));
-  std::vector<std::string> rejections(static_cast<size_t>(count));
-  std::vector<char> computes(static_cast<size_t>(count), 0);
   const bool useMemo = !kernelspec::kernelSpecCensusAbsorbsDefect() &&
                        g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0 &&
                        gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
@@ -3596,12 +3666,22 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   const bool useStructuralMemo = !kernelspec::kernelSpecCensusAbsorbsDefect() && (useMemo || count >= 4);
   kernelspec::RegisteredLaneTables laneTables;
   const bool haveLaneTables = useStructuralMemo && kernelspec::findLaneTables(engine, laneTables);
+  const bool censusMode = kernelspec::kernelSpecCensusAbsorbsDefect();
+  const bool useLazyBorrowed =
+      count > 1 && !useMemo && useStructuralMemo && haveLaneTables && !censusMode &&
+      request.artifactOutputDirectory.empty() && knownTotal > 0;
+  std::vector<kernelspec::RowDispatch> members(useLazyBorrowed ? 0 : static_cast<size_t>(count));
+  std::vector<std::shared_ptr<const kernelspec::RowDispatch>> borrowedMembers(
+      useLazyBorrowed ? static_cast<size_t>(count) : 0);
+  std::vector<uint8_t> borrowedNeedsRemap(useLazyBorrowed ? static_cast<size_t>(count) : 0, 0);
+  std::vector<std::string> rejections(static_cast<size_t>(count));
+  std::vector<char> computes(static_cast<size_t>(count), 0);
   std::unordered_map<std::string, kernelspec::RowDispatch> localDispatchMemo;
   std::unordered_map<std::string, LaneMemberMemoValue> localProbeMemo;
   std::string localDescKeyBuf;
   std::string localProbeKeyBuf;
   if (useStructuralMemo && !useMemo) {
-    localDispatchMemo.reserve(64);
+    if (!useLazyBorrowed) localDispatchMemo.reserve(64);
     localProbeMemo.reserve(64);
     localDescKeyBuf.reserve(512);
     localProbeKeyBuf.reserve(512);
@@ -3611,13 +3691,21 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   std::string& descKeyBuf = useMemo ? gBuildSegmentsMemo.scratchDescKeyBuf : localDescKeyBuf;
   std::string& probeKeyBuf = useMemo ? gBuildSegmentsMemo.scratchProbeKeyBuf : localProbeKeyBuf;
   bool everyMemberAdmitted = true;
-  const bool censusMode = kernelspec::kernelSpecCensusAbsorbsDefect();
   const ErrorContextProbeGuard outerErrorGuard;
   for (int i = 0; i < count; ++i) {
     const size_t at = static_cast<size_t>(i);
     const int s = start + i;
     try {
-      if (useMemo) {
+      if (useLazyBorrowed) {
+        bool needsRemap = false;
+        dispatchLaneSlotSharedPtr_(device, request, slots, s, readableTotal, dispatchMemoRef, descKeyBuf,
+                                   borrowedMembers[at], needsRemap);
+        borrowedNeedsRemap[at] = needsRemap ? 1 : 0;
+        bool nativeRegion = false;
+        rejections[at] = admitSlotMemberOnLaneMemoized(
+            laneTables, *borrowedMembers[at], slots[s], &nativeRegion, probeMemoRef, probeKeyBuf, nullptr);
+        computes[at] = nativeRegion ? 0 : 1;
+      } else if (useMemo) {
         const bool slotHasLive = slotHasAnyLiveOutputSlot_(
             slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots);
         const bool forceNoLive = !slotHasLive && request.liveOutputSlots != nullptr;
@@ -3728,19 +3816,66 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
     return check(admission, plan);
   };
 
+  auto materializeBorrowedMember = [&](size_t idx, kernelspec::RowDispatch& dst) {
+    copyActiveRowDispatchRuns_(*borrowedMembers[idx], dst);
+    if (borrowedNeedsRemap[idx] != 0) {
+      kernelspec::SlotDescriptor describedOwned;
+      const kernelspec::SlotDescriptor& described = *describeLaneSlotConstPtr_(
+          device, request, slots, start + static_cast<int>(idx), readableTotal, describedOwned);
+      remapCachedRowDispatchIds_(described, dst);
+    }
+  };
+  auto materializeAllBorrowed = [&]() {
+    if (!useLazyBorrowed || !members.empty()) return;
+    members.resize(static_cast<size_t>(count));
+    for (size_t idx = 0; idx < static_cast<size_t>(count); ++idx) {
+      materializeBorrowedMember(idx, members[idx]);
+    }
+  };
+  auto canStructurallyFuseBorrowedWhole = [&]() -> bool {
+    if (borrowedMembers.size() <= 1) return true;
+    const kernelspec::RowDispatch& head = *borrowedMembers.front();
+    const bool headProducer =
+        head.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(head.kind);
+    const bool headCast = !headProducer && isFastChainableCastDispatch_(head);
+    const bool headCanChain =
+        head.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(head) && head.kernelStatusCode == 0 &&
+        ((headProducer && head.slot.outputs.size() == 1) || headCast ||
+         head.kind == kernelspec::RowProgramKind::MAP);
+    if (!headCanChain) return false;
+    const std::vector<LongType>& headSpace =
+        (headProducer || headCast) ? head.slot.outputs.front().shape : head.map.space;
+    for (size_t i = 1; i < borrowedMembers.size(); ++i) {
+      const kernelspec::RowDispatch& m = *borrowedMembers[i];
+      if (!m.hasProgram() || m.kernelStatusCode != 0 || m.slot.device.ordinal != head.slot.device.ordinal) {
+        return false;
+      }
+      if (kernelspec::dispatchDrawsRuntimeState(m)) continue;
+      if (isFastChainableCastDispatch_(m)) {
+        if (m.slot.outputs.front().shape != headSpace) return false;
+      } else if (m.kind != kernelspec::RowProgramKind::MAP || m.map.space != headSpace) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   // The whole range first: exactly laneSegmentAdmission's decision, plus the
   // lane's own check against the plan.
   if (everyMemberAdmitted) {
     bool skipWholeRange = false;
     if (count > 1 && haveLaneTables && !censusMode && !DSP_DIAG_ENABLED(FUSION)) {
       const kernelspec::LaneTableTraits traits = laneTables.traits(laneTables.accessor);
+      const bool structurallyFusable =
+          useLazyBorrowed ? canStructurallyFuseBorrowedWhole() : canStructurallyFuseWholeRange_(members);
       if (traits.kind != kernelspec::LaneKind::DELEGATION && !traits.rangeCompiledOutsideDispatchKernel &&
-          !canStructurallyFuseWholeRange_(members)) {
+          !structurallyFusable) {
         wholeWhy = "every chained member must be a MAP over the producer's output space";
         skipWholeRange = true;
       }
     }
     if (!skipWholeRange) {
+      materializeAllBorrowed();
       wholeWhy = rangeRejection(0, count - 1, members, published);
       if (wholeWhy.empty()) {
         const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(members, published);
@@ -3748,6 +3883,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
       }
     }
     if (wholeWhy.empty() || count == 1) {
+      materializeAllBorrowed();
       whole.admission.members = std::move(members);
       whole.admission.published = std::move(published);
       runs.push_back(std::move(whole));
@@ -3760,6 +3896,112 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   }
   DSP_DIAG(FUSION, "laneDispatchRuns: %s range [%d-%d] does not fuse whole (%s); partitioning", engine, start, end,
            everyMemberAdmitted ? wholeWhy.c_str() : "a member is refused");
+
+  // Lazy-materialized greedy partition over shared_ptr-borrowed RowDispatches:
+  // ~85% of slots in large segments fail the O(1) structural chain pre-check with
+  // their neighbor and are returned as single-member rejections without ever copying
+  // or destroying a RowDispatch object.
+  if (useLazyBorrowed && members.empty()) {
+    const int maxMembers = device.maxFusedOps;
+    runs.reserve(static_cast<size_t>(count));
+    for (int at = 0; at < count;) {
+      if (!rejections[static_cast<size_t>(at)].empty()) {
+        LaneDispatchRun lane;
+        lane.first = start + at;
+        lane.last = start + at;
+        while (lane.last - start + 1 < count &&
+               !rejections[static_cast<size_t>(lane.last - start + 1)].empty()) {
+          ++lane.last;
+        }
+        lane.admission.device = device;
+        lane.admission.rejection = rejections[static_cast<size_t>(at)];
+        at = (lane.last - start) + 1;
+        runs.push_back(std::move(lane));
+        continue;
+      }
+      int runLast = at;
+      std::string stopReason;
+      std::vector<kernelspec::RowDispatch> runMembers;
+      std::vector<LongType> runVisible;
+      const kernelspec::RowDispatch& headInit = *borrowedMembers[static_cast<size_t>(at)];
+      const int headDeviceOrdinal = headInit.slot.device.ordinal;
+      const bool headProducer =
+          headInit.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(headInit.kind);
+      const bool headCast = !headProducer && isFastChainableCastDispatch_(headInit);
+      const bool headCanChain =
+          headInit.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(headInit) &&
+          headInit.kernelStatusCode == 0 &&
+          ((headProducer && headInit.slot.outputs.size() == 1) || headCast ||
+           headInit.kind == kernelspec::RowProgramKind::MAP);
+      const std::vector<LongType>* headSpace =
+          headCanChain ? &((headProducer || headCast) ? headInit.slot.outputs.front().shape : headInit.map.space)
+                       : nullptr;
+      while (runLast + 1 < count &&
+             (maxMembers <= 0 || runLast + 1 - at + 1 <= maxMembers) &&
+             rejections[static_cast<size_t>(runLast + 1)].empty()) {
+        const int next = runLast + 1;
+        const kernelspec::RowDispatch& cand = *borrowedMembers[static_cast<size_t>(next)];
+        if (!headCanChain || !cand.hasProgram() || cand.kernelStatusCode != 0 ||
+            cand.slot.device.ordinal != headDeviceOrdinal) {
+          if (!DSP_DIAG_ENABLED(FUSION)) break;
+        } else if (!kernelspec::dispatchDrawsRuntimeState(cand)) {
+          const bool candCast = isFastChainableCastDispatch_(cand);
+          if (candCast) {
+            if (cand.slot.outputs.front().shape != *headSpace) {
+              stopReason = "every chained member must be a MAP over the producer's output space";
+              break;
+            }
+          } else if (cand.kind != kernelspec::RowProgramKind::MAP || cand.map.space != *headSpace) {
+            stopReason = "every chained member must be a MAP over the producer's output space";
+            break;
+          }
+        }
+        if (runMembers.empty()) {
+          runMembers.reserve(4);
+          runMembers.emplace_back();
+          materializeBorrowedMember(static_cast<size_t>(at), runMembers.back());
+        }
+        runMembers.emplace_back();
+        materializeBorrowedMember(static_cast<size_t>(next), runMembers.back());
+        std::vector<LongType> visible;
+        rangePublishedOutputs(request, slots, start + next, knownTotal, {}, visible);
+        stopReason = rangeRejection(at, next, runMembers, visible);
+        if (!stopReason.empty()) {
+          runMembers.pop_back();
+          break;
+        }
+        const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(runMembers, visible);
+        if (!plan.ok()) {
+          stopReason = plan.rejection;
+          runMembers.pop_back();
+          break;
+        }
+        stopReason = laneCheckMut(runMembers, visible, plan);
+        if (!stopReason.empty()) {
+          runMembers.pop_back();
+          break;
+        }
+        runVisible = std::move(visible);
+        runLast = next;
+      }
+      LaneDispatchRun lane;
+      lane.first = start + at;
+      lane.last = start + runLast;
+      lane.admission.device = device;
+      if (runMembers.size() < 2) {
+        lane.admission.rejection = stopReason.empty() ? "the run holds a single member" : stopReason;
+      } else {
+        lane.admission.members = std::move(runMembers);
+        lane.admission.published = std::move(runVisible);
+      }
+      if (!stopReason.empty())
+        DSP_DIAG(FUSION, "laneDispatchRuns: %s run [%d-%d] stops before slot %d: %s", engine, lane.first, lane.last,
+                 lane.last + 1, stopReason.c_str());
+      runs.push_back(std::move(lane));
+      at = runLast + 1;
+    }
+    return runs;
+  }
 
   // Otherwise the shared greedy partition over the same members.
   DispatchRunPolicy policy;

@@ -22,6 +22,7 @@
 #include <graph/kernelspec/IndexWidth.h>
 #include <graph/kernelspec/RuntimeShapeTable.h>
 #include <graph/kernelspec/SlotDescriptor.h>
+#include <helpers/ShapeUtils.h>
 #include <helpers/shape.h>
 
 #include <limits>
@@ -250,20 +251,56 @@ IndexWidthClass runtimeShapeTableIndexWidth(const RuntimeShapeTableLayout& layou
   for (const int64_t word : words) wide = wide || indexValueNeeds64Bit(static_cast<LongType>(word));
   auto operand = [&](const ShapeTableOperandRef& ref) {
     const int rank = layout.rank(ref);
-    std::vector<LongType> extents(static_cast<size_t>(rank));
-    std::vector<LongType> strides(static_cast<size_t>(rank));
+    constexpr int kInlineRank = 16;
+    LongType inlineExtents[kInlineRank];
+    LongType inlineStrides[kInlineRank];
+    std::vector<LongType> heapExtents;
+    std::vector<LongType> heapStrides;
+    LongType* extPtr = inlineExtents;
+    LongType* strPtr = inlineStrides;
+    if (rank > kInlineRank) {
+      heapExtents.resize(static_cast<size_t>(rank));
+      heapStrides.resize(static_cast<size_t>(rank));
+      extPtr = heapExtents.data();
+      strPtr = heapStrides.data();
+    }
     for (int axis = 0; axis < rank; ++axis) {
-      extents[static_cast<size_t>(axis)] = static_cast<LongType>(words[static_cast<size_t>(layout.extentWord(ref, axis))]);
-      strides[static_cast<size_t>(axis)] = static_cast<LongType>(words[static_cast<size_t>(layout.strideWord(ref, axis))]);
+      extPtr[axis] = static_cast<LongType>(words[static_cast<size_t>(layout.extentWord(ref, axis))]);
+      strPtr[axis] = static_cast<LongType>(words[static_cast<size_t>(layout.strideWord(ref, axis))]);
     }
     const LongType offset = static_cast<LongType>(words[static_cast<size_t>(layout.offsetWord(ref))]);
-    if (!stridedSpanOf(extents, strides).valid) {
+    // Single stridedReach pass (replaces separate stridedSpanOf + stridedLayoutNeeds64BitIndex
+    // calls that previously heap-allocated two vectors and computed stridedReach twice).
+    LongType low = 0;
+    LongType high = 0;
+    const bool valid = (rank == 0) || ShapeUtils::stridedReach(rank, extPtr, strPtr, low, high);
+    if (!valid) {
       if (unrepresentable.empty())
         unrepresentable = "an operand's strided reach overflows a 64-bit index, so no index width addresses it";
       wide = true;
       return;
     }
-    wide = wide || stridedLayoutNeeds64BitIndex(extents, strides, offset);
+    if (!wide) {
+      bool empty = false;
+      LongType count = 1;
+      for (int axis = 0; axis < rank; ++axis) {
+        const LongType extent = extPtr[axis];
+        if (extent == 0) {
+          empty = true;
+          break;
+        }
+        if (extent < 0 || count > kNarrowIndexLimit / extent) {
+          wide = true;
+          break;
+        }
+        count *= extent;
+      }
+      if (!empty && !wide) {
+        const LongType top = std::max<LongType>(0, offset);
+        const LongType bottom = std::min<LongType>(0, offset);
+        wide = high > kNarrowIndexLimit - top || low < -kNarrowIndexLimit - bottom;
+      }
+    }
   };
   for (size_t i = 0; i < layout.inputs(); ++i)
     operand(ShapeTableOperandRef{ShapeTableOperandKind::INPUT, static_cast<int32_t>(i)});

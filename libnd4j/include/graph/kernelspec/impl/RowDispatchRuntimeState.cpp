@@ -261,36 +261,81 @@ bool carriesShapeTable(const RowDispatch& dispatch) {
   return false;
 }
 
+// Direct write of range shape-table words from DispatchKernel's tensor operands without
+// constructing a temporary SlotDescriptor copy.
+template <typename GetIArgs>
+std::vector<int64_t> rangeShapeTableWordsDirect_(const std::vector<RowDispatch>& members,
+                                                 const DispatchKernel& kernel,
+                                                 const RuntimeShapeTableLayout& layout,
+                                                 GetIArgs&& iArgsForMember) {
+  if (kernel.memberArguments.size() != members.size())
+    THROW_EXCEPTION("rangeShapeTableBytes: one iArg list and one argument-word span per range member are required");
+  if (layout.inputs() > kernel.inputs.size() || layout.outputs() != kernel.outputs.size())
+    THROW_EXCEPTION("rangeShapeTableBytes: the table's records do not name the range kernel's operands");
+  std::vector<int64_t> words(static_cast<size_t>(layout.words()), 0);
+  size_t argPos = 0;
+  for (size_t m = 0; m < members.size(); ++m) {
+    const DispatchKernel::MemberArgumentWords& span = kernel.memberArguments[m];
+    if (span.start != argPos)
+      THROW_EXCEPTION("rangeShapeTableBytes: the members' argument words are not consecutive");
+    if (span.end == span.start) continue;
+    const RowDispatch& member = members[m];
+    const std::vector<LongType>& memberIArgs = iArgsForMember(m);
+    for (const int ordinal : member.shapeTableIArgs) {
+      if (argPos >= layout.arguments())
+        THROW_EXCEPTION("writeRuntimeShapeTable: the size-argument ordinals and trailing words do not match the layout");
+      words[static_cast<size_t>(layout.argumentWord(argPos++))] =
+          static_cast<int64_t>(iArgAt(memberIArgs, ordinal, "SHAPE_TABLE size IArg"));
+    }
+    const std::vector<LongType> scalars = integralScalarValues(member, memberIArgs);
+    for (const LongType s : scalars) {
+      if (argPos >= layout.arguments())
+        THROW_EXCEPTION("writeRuntimeShapeTable: the size-argument ordinals and trailing words do not match the layout");
+      words[static_cast<size_t>(layout.argumentWord(argPos++))] = static_cast<int64_t>(s);
+    }
+    if (argPos != span.end || span.integralScalars != span.start + member.shapeTableIArgs.size())
+      THROW_EXCEPTION("rangeShapeTableBytes: a member's argument words differ from its span");
+  }
+  if (argPos != layout.arguments())
+    THROW_EXCEPTION("writeRuntimeShapeTable: the size-argument ordinals and trailing words do not match the layout");
+  auto writeOp = [&](ShapeTableOperandKind kind, size_t ordinal, const SlotOperand& operand) {
+    const ShapeTableOperandRef ref{kind, static_cast<int32_t>(ordinal)};
+    if (operand.strides.size() != operand.shape.size()) {
+      THROW_EXCEPTION(("writeRuntimeShapeTable: " +
+                       std::string(kind == ShapeTableOperandKind::INPUT ? "input" : "output") + " " +
+                       std::to_string(ordinal) + " is described with " + std::to_string(operand.shape.size()) +
+                       " extents and " + std::to_string(operand.strides.size()) + " strides")
+                          .c_str());
+    }
+    const int rank = static_cast<int>(operand.shape.size());
+    if (rank != layout.rank(ref)) {
+      THROW_EXCEPTION(("writeRuntimeShapeTable: " +
+                       std::string(kind == ShapeTableOperandKind::INPUT ? "input" : "output") + " " +
+                       std::to_string(ordinal) + " has rank " + std::to_string(rank) +
+                       ", the artifact was compiled for rank " + std::to_string(layout.rank(ref)))
+                          .c_str());
+    }
+    words[static_cast<size_t>(layout.offsetWord(ref))] = 0;
+    for (int axis = 0; axis < rank; ++axis) {
+      words[static_cast<size_t>(layout.extentWord(ref, axis))] = static_cast<int64_t>(operand.shape[static_cast<size_t>(axis)]);
+      words[static_cast<size_t>(layout.strideWord(ref, axis))] = static_cast<int64_t>(operand.strides[static_cast<size_t>(axis)]);
+    }
+  };
+  for (size_t i = 0; i < layout.inputs(); ++i) writeOp(ShapeTableOperandKind::INPUT, i, kernel.inputs[i]);
+  for (size_t k = 0; k < layout.outputs(); ++k) writeOp(ShapeTableOperandKind::OUTPUT, k, kernel.outputs[k]);
+  return words;
+}
+
 // The range table's words (ADR-0194 R5): each record from the kernel's described tensor operand (offset 0: every
 // lane binds view-shifted pointers, as shapeTableBytes), then each member's argument words -- its shapeTableIArgs
 // sizes, then its SCALAR_INTEGRAL values -- from that member's own `iArgs`.
 std::vector<int64_t> rangeShapeTableWords(const std::vector<RowDispatch>& members, const DispatchKernel& kernel,
                                           const RuntimeShapeTableLayout& layout,
                                           const std::vector<std::vector<LongType>>& iArgs) {
-  if (iArgs.size() != members.size() || kernel.memberArguments.size() != members.size())
+  if (iArgs.size() != members.size())
     THROW_EXCEPTION("rangeShapeTableBytes: one iArg list and one argument-word span per range member are required");
-  if (layout.inputs() > kernel.inputs.size() || layout.outputs() != kernel.outputs.size())
-    THROW_EXCEPTION("rangeShapeTableBytes: the table's records do not name the range kernel's operands");
-  SlotDescriptor operands;
-  operands.inputs.assign(kernel.inputs.begin(), kernel.inputs.begin() + static_cast<std::ptrdiff_t>(layout.inputs()));
-  operands.outputs = kernel.outputs;
-  std::vector<LongType> arguments;
-  for (size_t m = 0; m < members.size(); ++m) {
-    const DispatchKernel::MemberArgumentWords& span = kernel.memberArguments[m];
-    if (span.start != arguments.size())
-      THROW_EXCEPTION("rangeShapeTableBytes: the members' argument words are not consecutive");
-    if (span.end == span.start) continue;
-    const RowDispatch& member = members[m];
-    for (const int ordinal : member.shapeTableIArgs)
-      arguments.push_back(iArgAt(iArgs[m], ordinal, "SHAPE_TABLE size IArg"));
-    const std::vector<LongType> scalars = integralScalarValues(member, iArgs[m]);
-    arguments.insert(arguments.end(), scalars.begin(), scalars.end());
-    if (arguments.size() != span.end || span.integralScalars != span.start + member.shapeTableIArgs.size())
-      THROW_EXCEPTION("rangeShapeTableBytes: a member's argument words differ from its span");
-  }
-  std::vector<int64_t> words;
-  writeRuntimeShapeTable(layout, operands, {}, {}, arguments, words);
-  return words;
+  return rangeShapeTableWordsDirect_(members, kernel, layout,
+                                     [&](size_t m) -> const std::vector<LongType>& { return iArgs[m]; });
 }
 
 }  // namespace
@@ -301,6 +346,7 @@ void appendRangeShapeTable(const std::vector<RowDispatch>& members, DispatchRang
     THROW_EXCEPTION("appendRangeShapeTable: the plan wires no inputs for some member");
   if (kernel.shapeTableInput >= 0) THROW_EXCEPTION("appendRangeShapeTable: the range already carries its SHAPE_TABLE");
   std::vector<DispatchKernel::MemberArgumentWords> spans;
+  spans.reserve(members.size());
   bool any = false;
   size_t arguments = 0;
   for (const RowDispatch& member : members) {
@@ -325,16 +371,17 @@ void appendRangeShapeTable(const std::vector<RowDispatch>& members, DispatchRang
       THROW_EXCEPTION("appendRangeShapeTable: a tensor input follows the range's runtime operands");
   std::vector<int> inputRanks;
   std::vector<int> outputRanks;
+  inputRanks.reserve(tensorInputs);
+  outputRanks.reserve(kernel.outputs.size());
   for (size_t i = 0; i < tensorInputs; ++i) inputRanks.push_back(static_cast<int>(kernel.inputs[i].shape.size()));
   for (const SlotOperand& output : kernel.outputs) outputRanks.push_back(static_cast<int>(output.shape.size()));
   const RuntimeShapeTableLayout layout(std::move(inputRanks), std::move(outputRanks), arguments);
-  kernel.memberArguments = spans;
+  kernel.memberArguments = std::move(spans);
   // Classified at the members' described iArgs, as appendRuntimeShapeTable classifies one dispatch's (ruling
   // 4551550c condition 2: one word past the narrow range makes the table WIDE).
-  std::vector<std::vector<LongType>> described;
-  described.reserve(members.size());
-  for (const RowDispatch& member : members) described.push_back(member.slot.iArgs);
-  const std::vector<int64_t> words = rangeShapeTableWords(members, kernel, layout, described);
+  const std::vector<int64_t> words = rangeShapeTableWordsDirect_(
+      members, kernel, layout,
+      [&](size_t m) -> const std::vector<LongType>& { return members[m].slot.iArgs; });
   std::string unrepresentable;
   IndexWidthClass width = runtimeShapeTableIndexWidth(layout, words, {}, unrepresentable);
   if (!unrepresentable.empty()) THROW_EXCEPTION(("appendRangeShapeTable: " + unrepresentable).c_str());

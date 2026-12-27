@@ -16282,10 +16282,19 @@ bool NativeDynamicShapePlan::isDeviceManagedExternalInput(int extIdx, NDArray* i
       externalInputIsVariable_[extIdx] && !externalInputIsPlaceholder_[extIdx]) {
     return true;
   }
-  if (input == nullptr || input->isEmpty() || input->dataBuffer() == nullptr) return false;
+  if (input == nullptr) return false;
+  if (deviceManagedExternalInputAddrs_.empty() &&
+      (!kvScatterConfigured_ || kvScatterEntries_.empty())) {
+    return false;
+  }
+  DataBuffer* db = input->dataBuffer();
+  if (db == nullptr || db->special() == nullptr) return false;
   // Classification must inspect resident addresses without synchronizing or
-  // migrating inputs belonging to another segment's device.
-  return isDeviceManagedExternalAddress(-1, residentDeviceAddress(input));
+  // migrating inputs belonging to another segment's device. Check address match
+  // before input->isEmpty() so non-managed placeholder inputs skip NDArray::shapeInfo()
+  // -> ConstantShapeBuffer::primary() on every step.
+  if (!isDeviceManagedExternalAddress(-1, residentDeviceAddress(input))) return false;
+  return !input->isEmpty();
 }
 
 bool NativeDynamicShapePlan::isDeviceManagedExternalAddress(int extIdx, void* devAddr) const {
