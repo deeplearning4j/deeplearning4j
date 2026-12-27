@@ -291,6 +291,7 @@ struct FrozenDirectReplayCache {
   std::vector<int> extFedViewOutputSlots;
   std::vector<NDArray*> extFedViewOutputPtrs;
   std::vector<uint8_t> segmentDirectEligible;
+  std::vector<uint8_t> segmentHasPureShapeExports;
   std::vector<uint64_t> segmentRuntimeValueGen;
 };
 std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache>& frozenDirectReplayMap() {
@@ -442,11 +443,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   constexpr size_t kInlineDirectSegs = 16;
   bool directSurfaceMatches = false;
   uint8_t inlineDirectEligible[kInlineDirectSegs] = {};
+  uint8_t inlineDirectPureShape[kInlineDirectSegs] = {};
   uint64_t inlineDirectRuntimeGen[kInlineDirectSegs] = {};
   std::vector<uint8_t> heapDirectEligible;
+  std::vector<uint8_t> heapDirectPureShape;
   std::vector<uint64_t> heapDirectRuntimeGen;
   size_t directSegCount = 0;
   const uint8_t* directEligiblePtr = nullptr;
+  const uint8_t* directPureShapePtr = nullptr;
   const uint64_t* directRuntimeGenPtr = nullptr;
 
   bool hasSegmentNeeded = false;
@@ -588,15 +592,20 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                   if (directSegCount > 0) {
                     std::memcpy(inlineDirectEligible, dcPtr->segmentDirectEligible.data(),
                                 directSegCount);
+                    std::memcpy(inlineDirectPureShape, dcPtr->segmentHasPureShapeExports.data(),
+                                directSegCount);
                     std::memcpy(inlineDirectRuntimeGen, dcPtr->segmentRuntimeValueGen.data(),
                                 directSegCount * sizeof(uint64_t));
                   }
                   directEligiblePtr = inlineDirectEligible;
+                  directPureShapePtr = inlineDirectPureShape;
                   directRuntimeGenPtr = inlineDirectRuntimeGen;
                 } else {
                   heapDirectEligible = dcPtr->segmentDirectEligible;
+                  heapDirectPureShape = dcPtr->segmentHasPureShapeExports;
                   heapDirectRuntimeGen = dcPtr->segmentRuntimeValueGen;
                   directEligiblePtr = heapDirectEligible.data();
+                  directPureShapePtr = heapDirectPureShape.data();
                   directRuntimeGenPtr = heapDirectRuntimeGen.data();
                 }
                 stagedCheckCount = dcPtr->stagedExtChecks.size();
@@ -923,15 +932,19 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             if (directSegCount <= kInlineDirectSegs) {
               if (directSegCount > 0) {
                 std::memcpy(inlineDirectEligible, dc.segmentDirectEligible.data(), directSegCount);
+                std::memcpy(inlineDirectPureShape, dc.segmentHasPureShapeExports.data(), directSegCount);
                 std::memcpy(inlineDirectRuntimeGen, dc.segmentRuntimeValueGen.data(),
                             directSegCount * sizeof(uint64_t));
               }
               directEligiblePtr = inlineDirectEligible;
+              directPureShapePtr = inlineDirectPureShape;
               directRuntimeGenPtr = inlineDirectRuntimeGen;
             } else {
               heapDirectEligible = dc.segmentDirectEligible;
+              heapDirectPureShape = dc.segmentHasPureShapeExports;
               heapDirectRuntimeGen = dc.segmentRuntimeValueGen;
               directEligiblePtr = heapDirectEligible.data();
+              directPureShapePtr = heapDirectPureShape.data();
               directRuntimeGenPtr = heapDirectRuntimeGen.data();
             }
           }
@@ -1169,13 +1182,19 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           req.liveOutputSlots = outputSlots_;
           req.numLiveOutputSlots = totalOutputSlots_;
         }
-        const uint64_t pureShapePreReplayConeHash =
-            vulkanPreReplayPureShapeConeHash(segment, externalInputs, numExternalInputs);
+        const bool hasPureShapeExports =
+            (directPureShapePtr == nullptr || segIdx >= directSegCount ||
+             directPureShapePtr[segIdx] != 0);
+        const uint64_t pureShapePreReplayConeHash = hasPureShapeExports
+            ? vulkanPreReplayPureShapeConeHash(segment, externalInputs, numExternalInputs)
+            : ~uint64_t{0};
         status = segment.resolvedGraphBackend->executeSegment(
             req, segment, slots_, externalInputs, numExternalInputs,
             outputSlots_, totalOutputSlots_, stream);
         if (status == Status::OK) {
-          vulkanPostReplayPureShapeConeUpdate(segment, pureShapePreReplayConeHash);
+          if (hasPureShapeExports) {
+            vulkanPostReplayPureShapeConeUpdate(segment, pureShapePreReplayConeHash);
+          }
           recordBackendExecution(segment);
           segment.exec.executionCount++;
           totalGraphReplays_++;
@@ -1281,8 +1300,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       }
     }
     dc.segmentDirectEligible.assign(segments_.size(), 0);
+    dc.segmentHasPureShapeExports.assign(segments_.size(), 1);
     dc.segmentRuntimeValueGen.assign(segments_.size(), 0);
     const bool multiSeg = segments_.size() > 1;
+    std::vector<uint32_t> segOutputStamp;
+    if (multiSeg && totalOutputSlots_ > 0) {
+      segOutputStamp.assign(static_cast<size_t>(totalOutputSlots_), 0);
+    }
+    uint32_t curSegStamp = 0;
     for (size_t si = 0; si < segments_.size(); ++si) {
       const GraphSegment& seg = segments_[si];
       dc.segmentRuntimeValueGen[si] = seg.exec.runtimeValueGeneration;
@@ -1297,13 +1322,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           seg.exec.replayHandle == nullptr || !seg.exec.replayHandle->isReady()) {
         continue;
       }
-      std::unordered_set<int> segOutputSlots;
-      if (multiSeg) {
-        segOutputSlots.reserve(static_cast<size_t>(std::max(0, seg.def.endSlot - seg.def.startSlot + 1)) * 2);
+      if (multiSeg && !segOutputStamp.empty()) {
+        ++curSegStamp;
         for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; ++s) {
           for (int o = 0; o < slots_[s].wiring.numOutputs; ++o) {
             const int outIdx = slots_[s].wiring.outputSlotIndices[o];
-            if (outIdx >= 0) segOutputSlots.insert(outIdx);
+            if (outIdx >= 0 && outIdx < totalOutputSlots_) {
+              segOutputStamp[static_cast<size_t>(outIdx)] = curSegStamp;
+            }
           }
         }
       }
@@ -1324,7 +1350,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
               break;
             }
           } else if (multiSeg && (isValueDep || isHostReadback) &&
-                     segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
+                     (srcIdx >= totalOutputSlots_ || segOutputStamp.empty() ||
+                      segOutputStamp[static_cast<size_t>(srcIdx)] != curSegStamp)) {
             eligible = false;
             break;
           }
@@ -1342,6 +1369,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         }
       }
       dc.segmentDirectEligible[si] = eligible ? 1 : 0;
+      if (eligible) {
+        const uint64_t probeCone =
+            vulkanPreReplayPureShapeConeHash(seg, externalInputs, numExternalInputs);
+        dc.segmentHasPureShapeExports[si] = (probeCone == ~uint64_t{0}) ? 0 : 1;
+      }
     }
     dc.valid = true;
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
@@ -2026,6 +2058,9 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // No slot on this device reads the input; its consumer device stages it
     // when that device's segment is bound.
     if (!readHere[static_cast<size_t>(index)]) continue;
+    // Written-in-place state (KV/GDN caches) is never staged; effectiveExternals_
+    // already holds externalArrays[index] from the memcpy above.
+    if (isExternalInputWrittenInPlace(index)) continue;
     NDArray* source = externalArrays[index];
     if (source == nullptr || source->isEmpty() ||
         source->dataBuffer() == nullptr) {
@@ -2036,7 +2071,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // never staged, matching CUDA's staging passthrough: a staging copy would
     // receive the kernel's write while the caller's buffer kept the old bytes,
     // and the next execute would re-stage those old bytes over the update.
-    if (isDeviceManagedExternalInput(index, source) || isExternalInputWrittenInPlace(index)) {
+    if (isDeviceManagedExternalInput(index, source)) {
       effectiveExternals_[index] = source;
       continue;
     }
@@ -2395,8 +2430,8 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
         db->primary() != nullptr &&
         i < static_cast<int>(externalInputIsVariable_.size()) &&
         externalInputIsVariable_[static_cast<size_t>(i)] &&
-        !isDeviceManagedExternalInput(i, externalArrays[i]) &&
         !isExternalInputWrittenInPlace(i) &&
+        !isDeviceManagedExternalInput(i, externalArrays[i]) &&
         !(i < static_cast<int>(deviceWritePending_.size()) && deviceWritePending_[i]) &&
         existingStagingTable != nullptr && static_cast<size_t>(i) < existingStagingCap) {
       NDArray* stg = existingStagingTable[i];

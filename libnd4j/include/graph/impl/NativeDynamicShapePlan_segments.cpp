@@ -13185,14 +13185,17 @@ std::string NativeDynamicShapePlan::describeEmptyGraphBackendChain(
 }
 
 #if defined(SD_VULKAN)
+static constexpr uint64_t kVulkanNoPureShapeExports = ~uint64_t{0};
+
 uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
     const GraphSegment& seg, NDArray** externalArrays, int numExt) {
-  if (!seg.exec.segPhase.isSealed() || seg.def.rangeHasDataDependentExtent) return 0;
+  if (seg.def.rangeHasDataDependentExtent) return kVulkanNoPureShapeExports;
+  if (!seg.exec.segPhase.isSealed()) return 0;
   SegmentTopologyCacheEntry& entry = getSegmentTopologyCacheEntry(
       this, seg, slots_, numSlots_, totalOutputSlots_,
       requestedOutputSlotIndices_, numRequestedOutputs_);
   ensureSegmentPureShapeCone(entry, this, seg, slots_, numSlots_, totalOutputSlots_);
-  if (entry.pureShapeExportOutputs.empty()) return 0;
+  if (entry.pureShapeExportOutputs.empty()) return kVulkanNoPureShapeExports;
 
   uint64_t h = dsp::FNV1A64_OFFSET_BASIS;
   dsp::fnv1aMixValue(h, static_cast<uint64_t>(seg.def.shapeKeyState.compiledShapeKey));
@@ -13255,11 +13258,12 @@ uint64_t NativeDynamicShapePlan::vulkanPreReplayPureShapeConeHash(
       if (!mixSmallHostBytes(arr, db)) return 0;
     }
   }
-  return h == 0ULL ? 1ULL : h;
+  return (h == 0ULL || h == kVulkanNoPureShapeExports) ? 1ULL : h;
 }
 
 void NativeDynamicShapePlan::vulkanPostReplayPureShapeConeUpdate(
     const GraphSegment& seg, uint64_t pureShapePreReplayConeHash) {
+  if (pureShapePreReplayConeHash == kVulkanNoPureShapeExports) return;
   SegmentTopologyCacheEntry& segTopo = getSegmentTopologyCacheEntry(
       this, seg, slots_, numSlots_, totalOutputSlots_,
       requestedOutputSlotIndices_, numRequestedOutputs_);

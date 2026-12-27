@@ -62,13 +62,41 @@ constexpr int kComponentWiseAxis = std::numeric_limits<int>::min();
 // (DEVICE_RESIDENT): the gather/scatter kernels record them.
 template <typename T>
 static sd::LongType countBadIndexMovementElements(NDArray* indices, NDArray* shapeRef, int axis) {
-  std::atomic<int64_t> numOfBadIndx{0};
+  const sd::LongType len = indices->lengthOf();
+  if (len <= 0) return 0;
   const auto x = indices->bufferAsT<T>();
   const auto xShapeInfo = indices->shapeInfo();
   const auto zShapeInfo = shapeRef->shapeInfo();
   const auto xRank = shape::rank(xShapeInfo);
   const auto* xShape = shape::shapeOf(xShapeInfo);
   const auto* xStride = shape::stride(xShapeInfo);
+  const sd::LongType fixedAxisSize =
+      axis == kComponentWiseAxis ? 0 : shape::sizeAt(zShapeInfo, axis);
+  // Avoid std::function heap allocation + thread-pool dispatch for small index
+  // tensors (e.g. 1-element decode input_ids / gather indices).
+  constexpr sd::LongType kSerialThreshold = 4096;
+  if (len <= kSerialThreshold) {
+    sd::LongType bad = 0;
+    if (axis != kComponentWiseAxis && (xRank == 0 || (xRank == 1 && xStride[0] == 1))) {
+      for (sd::LongType i = 0; i < len; ++i) {
+        const sd::LongType currentInd = static_cast<sd::LongType>(x[i]);
+        if (currentInd < 0 || currentInd >= fixedAxisSize) ++bad;
+      }
+      return bad;
+    }
+    sd::LongType xCoords[SD_MAX_RANK];
+    for (sd::LongType i = 0; i < len; ++i) {
+      INDEX2COORDS(i, xRank, xShape, xCoords);
+      sd::LongType xOffset;
+      COORDS2INDEX(xRank, xStride, xCoords, xOffset);
+      const sd::LongType currentInd = static_cast<sd::LongType>(x[xOffset]);
+      const sd::LongType limit =
+          axis == kComponentWiseAxis ? shape::sizeAt(zShapeInfo, xCoords[xRank - 1]) : fixedAxisSize;
+      if (currentInd < 0 || currentInd >= limit) ++bad;
+    }
+    return bad;
+  }
+  std::atomic<int64_t> numOfBadIndx{0};
   auto func = PRAGMA_THREADS_FOR {
     sd::LongType xCoords[SD_MAX_RANK];
     for (auto i = start; i < stop; i++) {
@@ -76,13 +104,14 @@ static sd::LongType countBadIndexMovementElements(NDArray* indices, NDArray* sha
       sd::LongType xOffset;
       COORDS2INDEX(xRank, xStride, xCoords, xOffset);
       const sd::LongType currentInd = static_cast<sd::LongType>(x[xOffset]);
-      if (currentInd < 0 ||
-          currentInd >= shape::sizeAt(zShapeInfo, axis == kComponentWiseAxis ? xCoords[xRank - 1] : axis)) {
+      const sd::LongType limit =
+          axis == kComponentWiseAxis ? shape::sizeAt(zShapeInfo, xCoords[xRank - 1]) : fixedAxisSize;
+      if (currentInd < 0 || currentInd >= limit) {
         ++numOfBadIndx;
       }
     }
   };
-  samediff::Threads::parallel_for(func, 0, indices->lengthOf());
+  samediff::Threads::parallel_for(func, 0, len);
   return numOfBadIndx;
 }
 

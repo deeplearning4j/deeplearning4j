@@ -3475,13 +3475,13 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   // (srcIdx >= 0, SOURCE_VARIABLE) and mapped to output slots that no plan op
   // writes to. Without this, KV concat ops appeared to have only internal inputs
   // and were incorrectly frozen, leaving the KV cache unupdated.
-  std::vector<bool> producedByPlanOp(totalOutputSlots_, false);
+  std::vector<int> outputProducerSlot(static_cast<size_t>(totalOutputSlots_), -1);
   for (int s = 0; s < numSlots_; s++) {
     auto& sl = slots_[s];
     for (int o = 0; o < sl.wiring.numOutputs; o++) {
       int si = sl.wiring.outputSlotIndices[o];
       if (si >= 0 && si < totalOutputSlots_) {
-        producedByPlanOp[si] = true;
+        outputProducerSlot[static_cast<size_t>(si)] = s;
       }
     }
   }
@@ -3493,10 +3493,21 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   // op writes. If these slots are treated as constants, downstream update ops are
   // frozen and generation reuses stale state after the freeze transition.
   for (int si = 0; si < totalOutputSlots_; si++) {
-    if (!producedByPlanOp[si]) {
+    if (outputProducerSlot[static_cast<size_t>(si)] < 0) {
       dependsOnExternal[si] = true;
     }
   }
+
+  // Precompute once whether externalInputIsVariable_ has any true entry so the
+  // per-slot/per-input loop below does not rescan the entire vector O(slots * ext).
+  bool hasAnyVariableExternal = false;
+  for (bool v : externalInputIsVariable_) {
+    if (v) {
+      hasAnyVariableExternal = true;
+      break;
+    }
+  }
+  bool warnedNoVariableExternal = false;
 
   // Propagate runtime dependency through the graph (topological order).
   // Tensor-external dependencies and implicit mutable execution state both make
@@ -3587,19 +3598,16 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
         // before detectFrozenConstants() runs. Without this guard, every external-input
         // slot is treated as a constant and ALL 2419 slots get sealed as FROZEN_CONSTANT,
         // causing CUDA graph capture to see 0 nodes.
-        {
-          bool hasAnyVariable = false;
-          for (bool v : externalInputIsVariable_) {
-            if (v) { hasAnyVariable = true; break; }
-          }
-          if (!hasAnyVariable) {
+        if (!hasAnyVariableExternal) {
+          if (!warnedNoVariableExternal) {
+            warnedNoVariableExternal = true;
             sd_debug("DSP WARN: detectFrozenConstants: externalInputIsVariable_ has %d entries but NONE are true. "
                       "markExternalInputVariable() likely not called for decode inputs. "
                       "Falling back to conservative (all externals variable) to prevent incorrect freezing.\n",
                       (int)externalInputIsVariable_.size());
-            anyInputDependsOnExternal = true;
-            break;
           }
+          anyInputDependsOnExternal = true;
+          break;
         }
         continue;
       }
@@ -3624,6 +3632,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   // would make earlier consumers read that value on replay (e.g. layer QKV casts).
   // Count materializing outputs, not metadata-only views of an input buffer.
   std::unordered_map<sd::DataBuffer*, int> firstWriter;
+  firstWriter.reserve(static_cast<size_t>(totalOutputSlots_));
   std::unordered_set<sd::DataBuffer*> reusedBuffers;
   for (int s = 0; s < numSlots_; s++) {
     const auto& sl = slots_[s];
@@ -3724,7 +3733,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
 
   int frozenConstCount = 0;
   int valueIndepCount = 0;
-  std::unordered_set<int> frozenOutputSlots;
+  std::vector<uint8_t> frozenOutputMask(static_cast<size_t>(totalOutputSlots_), 0);
 
   // Fused elementwise chain warmup (FUSED_CHAIN_DISPATCH) writes ONLY the final
   // tail slot's output buffer and bypasses every intermediate chain member's own
@@ -3834,7 +3843,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       for (int o = 0; o < sl.wiring.numOutputs; o++) {
         int si = sl.wiring.outputSlotIndices[o];
         if (si >= 0 && si < totalOutputSlots_) {
-          frozenOutputSlots.insert(si);
+          frozenOutputMask[static_cast<size_t>(si)] = 1;
           NDArray* arr = outputSlots_[si];
           if (arr != nullptr && arr->dataBuffer() != nullptr) {
             sl.frozenOutputPtrs[o] = arr->dataBuffer()->primary();
@@ -3860,8 +3869,9 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   {
     // Collect DataBuffers from all non-frozen output slots
     std::unordered_set<void*> liveBuffers;
+    liveBuffers.reserve(static_cast<size_t>(totalOutputSlots_));
     for (int si = 0; si < totalOutputSlots_; si++) {
-      if (frozenOutputSlots.count(si)) continue;
+      if (frozenOutputMask[static_cast<size_t>(si)] != 0) continue;
       NDArray* arr = outputSlots_[si];
       if (arr != nullptr && arr->dataBuffer() != nullptr) {
         liveBuffers.insert(static_cast<void*>(arr->dataBuffer()));
@@ -3893,7 +3903,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
         for (int o = 0; o < sl.wiring.numOutputs; o++) {
           int si = sl.wiring.outputSlotIndices[o];
           if (si >= 0 && si < totalOutputSlots_) {
-            frozenOutputSlots.erase(si);
+            frozenOutputMask[static_cast<size_t>(si)] = 0;
           }
         }
         DSP_DIAG(SHAPE,
@@ -3919,7 +3929,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     for (int i = 0; i < sl.wiring.numInputs; i++) {
       int srcIdx = sl.wiring.inputSourceIndices[i];
       if (srcIdx < 0 || srcIdx >= totalOutputSlots_) continue;
-      if (!frozenOutputSlots.count(srcIdx)) continue;
+      if (frozenOutputMask[static_cast<size_t>(srcIdx)] == 0) continue;
 
       // Only unfreeze when the cached shape-tensor output is missing, closed,
       // untyped, or not yet host-actual. A valid, typed, host-actual frozen
@@ -3939,30 +3949,24 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
         }
       }
 
-      // Find the producing slot and unfreeze it
-      for (int ps = 0; ps < numSlots_; ps++) {
+      // Unfreeze the producing slot directly in O(1) via outputProducerSlot.
+      const int ps = outputProducerSlot[static_cast<size_t>(srcIdx)];
+      if (ps >= 0 && ps < numSlots_ && slots_[ps].frozenConstantSlot()) {
         auto& psl = slots_[ps];
-        if (!psl.frozenConstantSlot()) continue;
-        for (int o = 0; o < psl.wiring.numOutputs; o++) {
-          if (psl.wiring.outputSlotIndices[o] == srcIdx) {
-            psl.slotPhase.unseal();
-            psl.frozenOutputPtrs.clear();  // No longer frozen — clear stale snapshot
-            frozenConstCount--;
-            valueDepUnfrozen++;
-            for (int o2 = 0; o2 < psl.wiring.numOutputs; o2++) {
-              int si2 = psl.wiring.outputSlotIndices[o2];
-              if (si2 >= 0 && si2 < totalOutputSlots_) {
-                frozenOutputSlots.erase(si2);
-              }
-            }
-            DSP_DIAG(SHAPE,
-                "VALUE_DEP_UNFREEZE: slot %d (%s) feeds value-dep slot %d (%s) — unfrozen",
-                ps, psl.ident.opName.c_str(), s, sl.ident.opName.c_str());
-            goto next_input;
+        psl.slotPhase.unseal();
+        psl.frozenOutputPtrs.clear();  // No longer frozen — clear stale snapshot
+        frozenConstCount--;
+        valueDepUnfrozen++;
+        for (int o2 = 0; o2 < psl.wiring.numOutputs; o2++) {
+          int si2 = psl.wiring.outputSlotIndices[o2];
+          if (si2 >= 0 && si2 < totalOutputSlots_) {
+            frozenOutputMask[static_cast<size_t>(si2)] = 0;
           }
         }
+        DSP_DIAG(SHAPE,
+            "VALUE_DEP_UNFREEZE: slot %d (%s) feeds value-dep slot %d (%s) — unfrozen",
+            ps, psl.ident.opName.c_str(), s, sl.ident.opName.c_str());
       }
-      next_input:;
     }
   }
 
@@ -3978,9 +3982,9 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   // These three checks are computed inline. No separate "protected slots" set
   // needed — each check directly inspects the source slot's state.
 
-  // Pre-compute: consumer count per output slot and value-dep input set
+  // Pre-compute: consumer count per output slot and value-dep input mask
   std::vector<int> slotConsumerCount(totalOutputSlots_, 0);
-  std::unordered_set<int> valueDepInputSlots;
+  std::vector<uint8_t> valueDepInputMask(static_cast<size_t>(totalOutputSlots_), 0);
   for (int s = 0; s < numSlots_; s++) {
     auto& sl = slots_[s];
     for (int i = 0; i < sl.wiring.numInputs; i++) {
@@ -3988,20 +3992,20 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
       if (srcIdx >= 0 && srcIdx < totalOutputSlots_) {
         slotConsumerCount[srcIdx]++;
         if (sl.flags.outputShapeDependsOnInputValues) {
-          valueDepInputSlots.insert(srcIdx);
+          valueDepInputMask[static_cast<size_t>(srcIdx)] = 1;
         }
       }
     }
   }
 
-  // Build requested output set — in-place fusion must not overwrite a slot
+  // Build requested output mask — in-place fusion must not overwrite a slot
   // whose value the caller explicitly asked for (e.g. sd.outputAll()).
-  std::unordered_set<int> requestedOutputSlotSet;
+  std::vector<uint8_t> requestedOutputMask(static_cast<size_t>(totalOutputSlots_), 0);
   if (requestedOutputSlotIndices_ != nullptr) {
     for (int i = 0; i < numRequestedOutputs_; i++) {
       int si = requestedOutputSlotIndices_[i];
       if (si >= 0 && si < totalOutputSlots_) {
-        requestedOutputSlotSet.insert(si);
+        requestedOutputMask[static_cast<size_t>(si)] = 1;
       }
     }
   }
@@ -4010,13 +4014,13 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   for (int s = 0; s < numSlots_; s++) {
     auto& sl = slots_[s];
     int srcSlot = sl.inPlaceSourceSlot();
-    if (srcSlot < 0) continue;
+    if (srcSlot < 0 || srcSlot >= totalOutputSlots_) continue;
 
     bool mustDisable =
-        frozenOutputSlots.count(srcSlot) ||        // frozen buffer: read-only
-        valueDepInputSlots.count(srcSlot) ||        // value-dep input: must survive
-        slotConsumerCount[srcSlot] > 1 ||           // multi-consumer: others need it
-        requestedOutputSlotSet.count(srcSlot);      // user-requested output: must preserve
+        frozenOutputMask[static_cast<size_t>(srcSlot)] != 0 ||   // frozen buffer: read-only
+        valueDepInputMask[static_cast<size_t>(srcSlot)] != 0 ||  // value-dep input: must survive
+        slotConsumerCount[srcSlot] > 1 ||                        // multi-consumer: others need it
+        requestedOutputMask[static_cast<size_t>(srcSlot)] != 0;  // user-requested output: must preserve
 
     if (mustDisable) {
       sl.disableInPlaceFusion();
@@ -4049,6 +4053,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     // Count how many distinct output slots / externals reference each DataBuffer
     // so we never delete storage aliased by a view, live slot, or external input.
     std::unordered_map<DataBuffer*, int> dbRefCount;
+    dbRefCount.reserve(static_cast<size_t>(totalOutputSlots_) + lastExternalInputsCopy_.size());
     for (int si = 0; si < totalOutputSlots_; si++) {
       NDArray* arr = outputSlots_[si];
       if (arr != nullptr && arr->dataBuffer() != nullptr) {
@@ -4074,8 +4079,8 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
           break;
         }
         if (consumedByLive[static_cast<size_t>(si)] ||
-            requestedOutputSlotSet.count(si) > 0 ||
-            valueDepInputSlots.count(si) > 0 ||
+            requestedOutputMask[static_cast<size_t>(si)] != 0 ||
+            valueDepInputMask[static_cast<size_t>(si)] != 0 ||
             slotConsumerCount[si] <= 0) {
           allOutputsDeadAndReleasable = false;
           break;
@@ -4539,7 +4544,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
   // ── Diagnostics ──────────────────────────────────────────────────────────
   int javaManagedCount = 0;
   for (int si = 0; si < totalOutputSlots_; si++) {
-    if (!producedByPlanOp[si]) javaManagedCount++;
+    if (outputProducerSlot[static_cast<size_t>(si)] < 0) javaManagedCount++;
   }
 
   DSP_DIAG(SHAPE, "frozen constant detection: %d/%d slots frozen "
