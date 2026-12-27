@@ -107,6 +107,26 @@ bool tryRunCpuDecodeSpinTasks(int numTasks, void (*fn)(int, void*), void* ctx);
 #if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
 namespace graph {
 SD_LIB_HIDDEN void vulkanSegmentRecorderTrimCompileCaches();
+
+struct VulkanBatchedD2DCopyItem {
+  void* dstSpecial = nullptr;
+  void* srcSpecial = nullptr;
+  uint64_t bytes = 0;
+  uint64_t dstOffset = 0;
+  uint64_t srcOffset = 0;
+  uint64_t cachedEpoch = 0;
+  uint64_t cachedDstVkBuf = 0;
+  uint64_t cachedDstBaseOff = 0;
+  uint64_t cachedDstLogicalSize = 0;
+  uint64_t cachedSrcVkBuf = 0;
+  uint64_t cachedSrcBaseOff = 0;
+  uint64_t cachedSrcLogicalSize = 0;
+  int cachedDeviceId = -1;
+};
+
+extern bool vulkanEnqueueSameDeviceD2DBatch(VulkanExecutionStream* stream,
+                                            VulkanBatchedD2DCopyItem* items,
+                                            size_t count);
 }  // namespace graph
 #endif
 }  // namespace sd
@@ -1286,6 +1306,24 @@ struct sdx_generation_session {
   std::vector<int> decodeConvStateOutputIndices;
   std::vector<int> decodeRecurrentStatePlanIndices;
   std::vector<int32_t> decodeRecurrentStateOutputIndices;
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  struct CachedRecurrentD2DEntry {
+    NDArray* source = nullptr;
+    NDArray* destination = nullptr;
+    sd::DataBuffer* sourceData = nullptr;
+    sd::DataBuffer* destData = nullptr;
+    const LongType* sourceShapeInfo = nullptr;
+    const LongType* destShapeInfo = nullptr;
+    LongType sourceOffset = -1;
+    LongType destOffset = -1;
+    size_t bytes = 0;
+    size_t srcByteOff = 0;
+    size_t dstByteOff = 0;
+    sd::graph::VulkanBatchedD2DCopyItem batchItem{};
+    bool valid = false;
+  };
+  std::vector<CachedRecurrentD2DEntry> decodeRecurrentD2DCache;
+#endif
   int decodeInputIdsPlanIndex = -1;
   int decodeCausalMaskPlanIndex = -1;
   int decodePositionOffsetPlanIndex = -1;
@@ -1364,6 +1402,9 @@ void destroyExecutionState(sdx_generation_session_t* session) {
   session->decodeConvStateOutputIndices.clear();
   session->decodeRecurrentStatePlanIndices.clear();
   session->decodeRecurrentStateOutputIndices.clear();
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  session->decodeRecurrentD2DCache.clear();
+#endif
   session->decodePublic.clear();
   session->decodeOwned.clear();
   session->dummyEmbedding.reset();
@@ -1543,6 +1584,163 @@ bool feedbackRecurrentState(
       (&recurrentStates == &session->metadata.recurrentStates) &&
       session->decodeRecurrentStatePlanIndices.size() == recurrentStates.size() &&
       session->decodeRecurrentStateOutputIndices.size() == recurrentStates.size();
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  if (useCachedRecurrentIndices) {
+    if (session->decodeRecurrentD2DCache.size() != recurrentStates.size()) {
+      session->decodeRecurrentD2DCache.assign(recurrentStates.size(), {});
+    }
+    struct FastPair {
+      sd::DataBuffer* srcData = nullptr;
+      sd::DataBuffer* dstData = nullptr;
+      size_t cacheIdx = 0;
+    };
+    std::vector<FastPair> activePairs;
+    std::vector<sd::graph::VulkanBatchedD2DCopyItem> batchItems;
+    activePairs.reserve(recurrentStates.size());
+    batchItems.reserve(recurrentStates.size());
+    int sharedDevice = -1;
+    bool canBatch = true;
+
+    for (size_t i = 0; i < recurrentStates.size(); ++i) {
+      const int inputIndex = session->decodeRecurrentStatePlanIndices[i];
+      const int32_t outputIndex = session->decodeRecurrentStateOutputIndices[i];
+      if (inputIndex < 0 || outputIndex < 0) {
+        canBatch = false;
+        break;
+      }
+      NDArray* source = sd::dsp::runtime::detail::contextOutputArray(
+          session->decodeContext, outputIndex);
+      NDArray* destination = sd::dsp::runtime::detail::contextPlanInputArray(
+          session->decodeContext, inputIndex);
+      if (source == nullptr || destination == nullptr) {
+        canBatch = false;
+        break;
+      }
+      auto* sourceData = source->dataBuffer();
+      auto* destData = destination->dataBuffer();
+      if (sourceData == nullptr || destData == nullptr) {
+        canBatch = false;
+        break;
+      }
+      if (sourceData == destData && source->offset() == destination->offset()) {
+        continue;
+      }
+      void* srcSpecial = sourceData->special();
+      void* dstSpecial = destData->special();
+      if (srcSpecial == nullptr || dstSpecial == nullptr ||
+          !sourceData->isSpecialActual()) {
+        canBatch = false;
+        break;
+      }
+
+      auto& entry = session->decodeRecurrentD2DCache[i];
+      const LongType* srcShape = source->shapeInfo();
+      const LongType* dstShape = destination->shapeInfo();
+      const LongType srcOff = source->offset();
+      const LongType dstOff = destination->offset();
+      const bool entryMatch =
+          entry.valid &&
+          entry.source == source && entry.destination == destination &&
+          entry.sourceData == sourceData && entry.destData == destData &&
+          entry.sourceShapeInfo == srcShape && entry.destShapeInfo == dstShape &&
+          entry.sourceOffset == srcOff && entry.destOffset == dstOff &&
+          entry.batchItem.srcSpecial == srcSpecial &&
+          entry.batchItem.dstSpecial == dstSpecial;
+      if (!entryMatch) {
+        const auto& state = recurrentStates[i];
+        if (!validateRecurrentArray(source, state, error) ||
+            !validateRecurrentArray(destination, state, error)) {
+          return false;
+        }
+        const size_t elementSize = sd::DataTypeUtils::sizeOfElement(state.dataType);
+        const uint64_t elements = static_cast<uint64_t>(source->lengthOf());
+        if (elementSize == 0 ||
+            elements > std::numeric_limits<size_t>::max() / elementSize) {
+          canBatch = false;
+          break;
+        }
+        const size_t bytes = static_cast<size_t>(elements) * elementSize;
+        if (bytes == 0) continue;
+        if (source->ordering() != destination->ordering() ||
+            !shape::strideDescendingCAscendingF(const_cast<LongType*>(srcShape)) ||
+            !shape::strideDescendingCAscendingF(const_cast<LongType*>(dstShape)) ||
+            srcOff < 0 || dstOff < 0 ||
+            static_cast<uint64_t>(srcOff + source->lengthOf()) * elementSize >
+                static_cast<uint64_t>(sourceData->getLenInBytes()) ||
+            static_cast<uint64_t>(dstOff + source->lengthOf()) * elementSize >
+                static_cast<uint64_t>(destData->getLenInBytes())) {
+          canBatch = false;
+          break;
+        }
+        entry = {};
+        entry.source = source;
+        entry.destination = destination;
+        entry.sourceData = sourceData;
+        entry.destData = destData;
+        entry.sourceShapeInfo = srcShape;
+        entry.destShapeInfo = dstShape;
+        entry.sourceOffset = srcOff;
+        entry.destOffset = dstOff;
+        entry.bytes = bytes;
+        entry.srcByteOff = static_cast<size_t>(srcOff) * elementSize;
+        entry.dstByteOff = static_cast<size_t>(dstOff) * elementSize;
+        entry.batchItem.dstSpecial = dstSpecial;
+        entry.batchItem.srcSpecial = srcSpecial;
+        entry.batchItem.bytes = static_cast<uint64_t>(bytes);
+        entry.batchItem.dstOffset = static_cast<uint64_t>(entry.dstByteOff);
+        entry.batchItem.srcOffset = static_cast<uint64_t>(entry.srcByteOff);
+        entry.valid = true;
+      }
+
+      if (entry.bytes == 0) continue;
+      if (entry.bytes < static_cast<size_t>(destData->getLenInBytes()) &&
+          !destData->isSpecialActual() && destData->isPrimaryActual()) {
+        canBatch = false;
+        break;
+      }
+      const int srcDev = sourceData->deviceId();
+      const int dstDev = destData->deviceId();
+      if (srcDev < 0 || dstDev < 0 || srcDev != dstDev) {
+        canBatch = false;
+        break;
+      }
+      if (sharedDevice < 0) {
+        sharedDevice = dstDev;
+      } else if (sharedDevice != dstDev) {
+        canBatch = false;
+        break;
+      }
+      activePairs.push_back({sourceData, destData, i});
+      batchItems.push_back(entry.batchItem);
+    }
+
+    if (canBatch) {
+      if (activePairs.empty()) {
+        return true;
+      }
+      auto* copyStream =
+          sd::graph::VulkanExecutionStream::currentOrDefault(sharedDevice);
+      if (copyStream != nullptr && copyStream->isActive() &&
+          copyStream->deviceId() == sharedDevice) {
+        for (const auto& pair : activePairs) {
+          pair.dstData->waitForSpecialWriteEvent(copyStream);
+          pair.srcData->waitForSpecialWriteEvent(copyStream);
+        }
+        if (sd::graph::vulkanEnqueueSameDeviceD2DBatch(
+                copyStream, batchItems.data(), batchItems.size())) {
+          for (size_t k = 0; k < activePairs.size(); ++k) {
+            const auto& pair = activePairs[k];
+            session->decodeRecurrentD2DCache[pair.cacheIdx].batchItem = batchItems[k];
+            pair.srcData->readSpecial();
+            pair.dstData->recordSpecialWriteEvent(copyStream);
+            pair.dstData->writeSpecial();
+          }
+          return true;
+        }
+      }
+    }
+  }
+#endif
   for (size_t i = 0; i < recurrentStates.size(); ++i) {
     const auto& state = recurrentStates[i];
     int inputIndex = -1;
@@ -2409,6 +2607,9 @@ bool resolveDecodePlanBindings(
   session->decodeConvStateOutputIndices.clear();
   session->decodeRecurrentStatePlanIndices.clear();
   session->decodeRecurrentStateOutputIndices.clear();
+#if defined(SD_VULKAN) && defined(HAVE_VULKAN) && HAVE_VULKAN
+  session->decodeRecurrentD2DCache.clear();
+#endif
   session->decodeRecurrentStatePlanIndices.reserve(session->metadata.recurrentStates.size());
   session->decodeRecurrentStateOutputIndices.reserve(session->metadata.recurrentStates.size());
   for (const auto& state : session->metadata.recurrentStates) {

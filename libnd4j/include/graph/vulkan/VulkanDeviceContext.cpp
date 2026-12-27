@@ -62,10 +62,63 @@ std::atomic<bool> VulkanDeviceContext::suspended_{false};
 namespace {
 constexpr int kMaxTrackedIdleDevices = 64;
 std::atomic<uint64_t> g_lastIdleQueueOrder[kMaxTrackedIdleDevices]{};
+std::atomic<bool> g_deferredPendingByDevice[kMaxTrackedIdleDevices]{};
+
+struct DeferredFlushStamp {
+  std::atomic<uint64_t> seq{0};
+  uint64_t subValue = 0;
+  uint64_t queueOrder = 0;
+};
+DeferredFlushStamp g_lastDeferredFlush[kMaxTrackedIdleDevices]{};
 
 inline void resetTrackedIdleQueueOrder(int deviceId) {
   if (deviceId >= 0 && deviceId < kMaxTrackedIdleDevices) {
     g_lastIdleQueueOrder[deviceId].store(0, std::memory_order_release);
+    g_deferredPendingByDevice[deviceId].store(false, std::memory_order_release);
+    auto& st = g_lastDeferredFlush[deviceId];
+    const uint64_t s = st.seq.load(std::memory_order_relaxed);
+    st.seq.store(s + 1ULL, std::memory_order_release);
+    st.subValue = 0;
+    st.queueOrder = 0;
+    st.seq.store(s + 2ULL, std::memory_order_release);
+  }
+}
+
+// Called while holding computeQueueMtx_ right after a deferred batch vkQueueSubmit succeeds.
+inline void recordDeferredFlushStamp(int deviceId, uint64_t subValue, uint64_t queueOrder) {
+  if (deviceId < 0 || deviceId >= kMaxTrackedIdleDevices || subValue == 0) return;
+  auto& st = g_lastDeferredFlush[deviceId];
+  const uint64_t s = st.seq.load(std::memory_order_relaxed);
+  st.seq.store(s + 1ULL, std::memory_order_release);
+  st.subValue = subValue;
+  st.queueOrder = queueOrder;
+  st.seq.store(s + 2ULL, std::memory_order_release);
+}
+
+inline void advanceTrackedIdleQueueOrder(int deviceId, uint64_t completedOrder) {
+  if (deviceId < 0 || deviceId >= kMaxTrackedIdleDevices || completedOrder == 0) return;
+  uint64_t cur = g_lastIdleQueueOrder[deviceId].load(std::memory_order_relaxed);
+  while (completedOrder > cur &&
+         !g_lastIdleQueueOrder[deviceId].compare_exchange_weak(
+             cur, completedOrder, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+  }
+}
+
+inline void noteCompletedSubmissionValue(int deviceId, uint64_t completedSubVal) {
+  if (deviceId < 0 || deviceId >= kMaxTrackedIdleDevices || completedSubVal == 0) return;
+  const auto& st = g_lastDeferredFlush[deviceId];
+  for (int tries = 0; tries < 4; ++tries) {
+    const uint64_t s1 = st.seq.load(std::memory_order_acquire);
+    if ((s1 & 1ULL) != 0ULL) continue;
+    const uint64_t subVal = st.subValue;
+    const uint64_t qOrder = st.queueOrder;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (st.seq.load(std::memory_order_relaxed) == s1) {
+      if (subVal != 0 && completedSubVal >= subVal) {
+        advanceTrackedIdleQueueOrder(deviceId, qOrder);
+      }
+      return;
+    }
   }
 }
 }  // namespace
@@ -2223,6 +2276,11 @@ bool vulkanDeviceComputeKnownIdle(int deviceId, uint64_t latestOrder) {
          latestOrder == g_lastIdleQueueOrder[deviceId].load(std::memory_order_acquire);
 }
 
+bool vulkanDeviceHasDeferredPending(int deviceId) {
+  return deviceId >= 0 && deviceId < kMaxTrackedIdleDevices &&
+         g_deferredPendingByDevice[deviceId].load(std::memory_order_acquire);
+}
+
 // ── Canonical queue synchronization ────────────────────────────────────────
 
 VkResult VulkanDeviceContext::submitCompute(
@@ -2390,6 +2448,9 @@ bool VulkanDeviceContext::deferSubmission(VkCommandBuffer commandBuffer,
         queueOrderTicket_.fetch_add(1, std::memory_order_acq_rel) + 1;
     if (queueOrder != nullptr) *queueOrder = ticket;
     deferredPending_.store(true, std::memory_order_release);
+    if (deviceId_ >= 0 && deviceId_ < kMaxTrackedIdleDevices) {
+      g_deferredPendingByDevice[deviceId_].store(true, std::memory_order_release);
+    }
   }
   return true;
 }
@@ -2430,6 +2491,10 @@ VkResult VulkanDeviceContext::flushDeferredLocked() {
     } else {
       queueSubmitCount_.fetch_add(1, std::memory_order_relaxed);
       result = vkQueueSubmit(computeQueue_, 1, &submitInfo, VK_NULL_HANDLE);
+      if (result == VK_SUCCESS) {
+        recordDeferredFlushStamp(
+            deviceId_, value, queueOrderTicket_.load(std::memory_order_relaxed));
+      }
     }
   }
   deferredSubmitTestFailure_ = VK_SUCCESS;
@@ -2446,6 +2511,9 @@ VkResult VulkanDeviceContext::flushDeferredLocked() {
     failedSubmissionValues_.push_back(value);
     g_anyFailedVulkanSubmission.store(true, std::memory_order_release);
     deferredPending_.store(false, std::memory_order_release);
+    if (deviceId_ >= 0 && deviceId_ < kMaxTrackedIdleDevices) {
+      g_deferredPendingByDevice[deviceId_].store(false, std::memory_order_release);
+    }
     sd_printf("VulkanDeviceContext: deferred batch submit failed device=%d "
               "value=%llu res=%d\n",
               deviceId_, static_cast<unsigned long long>(value),
@@ -2453,6 +2521,9 @@ VkResult VulkanDeviceContext::flushDeferredLocked() {
     if (result == VK_ERROR_DEVICE_LOST) markLost();
   } else {
     deferredPending_.store(false, std::memory_order_release);
+    if (deviceId_ >= 0 && deviceId_ < kMaxTrackedIdleDevices) {
+      g_deferredPendingByDevice[deviceId_].store(false, std::memory_order_release);
+    }
   }
   return result;
 }
@@ -2502,6 +2573,7 @@ VulkanDeviceContext::SubmissionStatus VulkanDeviceContext::submissionStatus(
          !completedSubmissionValue_.compare_exchange_weak(
              observed, counter, std::memory_order_acq_rel)) {
   }
+  noteCompletedSubmissionValue(deviceId_, std::max(counter, observed));
   return counter >= value ? SubmissionStatus::COMPLETE : SubmissionStatus::PENDING;
 }
 
@@ -2553,6 +2625,7 @@ VkResult VulkanDeviceContext::waitSubmission(uint64_t value) {
          !completedSubmissionValue_.compare_exchange_weak(
              observed, value, std::memory_order_acq_rel)) {
   }
+  noteCompletedSubmissionValue(deviceId_, std::max(value, observed));
   return VK_SUCCESS;
 }
 

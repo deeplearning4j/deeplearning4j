@@ -51,6 +51,7 @@ extern void vulkanEagerFlushBatchesReferencing(void* ptr);
 extern void vulkanEagerFlushAllBatches();
 extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
 extern bool vulkanDeviceComputeKnownIdle(int deviceId, uint64_t latestOrder);
+extern bool vulkanDeviceHasDeferredPending(int deviceId);
 
 namespace {
 
@@ -82,27 +83,36 @@ void publishActiveStreamSnapshotLocked(
 // submission window. Collapses ~52 one-shot transfer VkCommandBuffers + ~156
 // global ALL_COMMANDS/HOST barriers per LLM decode token into 2 command buffers
 // (one pre-replay, one post-replay) with 4 barriers.
-struct SmallVkBufferList {
-  static constexpr uint32_t kInlineCap = 64;
-  VkBuffer inlineBuf[kInlineCap];
-  uint32_t inlineCount = 0;
-  std::vector<VkBuffer> overflow;
+struct BufferByteRange {
+  VkBuffer buffer = VK_NULL_HANDLE;
+  VkDeviceSize begin = 0;
+  VkDeviceSize end = 0;
+};
 
-  bool contains(VkBuffer buf) const noexcept {
+struct SmallBufferRangeList {
+  static constexpr uint32_t kInlineCap = 64;
+  BufferByteRange inlineRanges[kInlineCap];
+  uint32_t inlineCount = 0;
+  std::vector<BufferByteRange> overflow;
+
+  bool overlaps(VkBuffer buf, VkDeviceSize begin, VkDeviceSize end) const noexcept {
+    if (begin >= end) return false;
     for (uint32_t i = 0; i < inlineCount; ++i) {
-      if (inlineBuf[i] == buf) return true;
+      const auto& r = inlineRanges[i];
+      if (r.buffer == buf && r.begin < end && begin < r.end) return true;
     }
-    for (VkBuffer b : overflow) {
-      if (b == buf) return true;
+    for (const auto& r : overflow) {
+      if (r.buffer == buf && r.begin < end && begin < r.end) return true;
     }
     return false;
   }
 
-  void push(VkBuffer buf) {
+  void push(VkBuffer buf, VkDeviceSize begin, VkDeviceSize end) {
+    if (begin >= end) return;
     if (inlineCount < kInlineCap) {
-      inlineBuf[inlineCount++] = buf;
+      inlineRanges[inlineCount++] = {buf, begin, end};
     } else {
-      overflow.push_back(buf);
+      overflow.push_back({buf, begin, end});
     }
   }
 
@@ -116,8 +126,8 @@ struct OpenTransferBatch {
   VulkanExecutionStream* stream = nullptr;
   int deviceId = -1;
   VkCommandBuffer cmd = VK_NULL_HANDLE;
-  SmallVkBufferList writtenBuffers;
-  SmallVkBufferList readBuffers;
+  SmallBufferRangeList writtenRanges;
+  SmallBufferRangeList readRanges;
   uint32_t opCount = 0;
   std::function<bool(VkCommandBuffer, bool)> flushFn;
 };
@@ -155,8 +165,9 @@ inline OpenTransferBatch eraseOpenTransferBatchAt(size_t index) {
   return batch;
 }
 
-inline bool bufferInList(const SmallVkBufferList& list, VkBuffer buf) noexcept {
-  return list.contains(buf);
+inline bool rangeOverlapsList(const SmallBufferRangeList& list, VkBuffer buf,
+                              VkDeviceSize begin, VkDeviceSize end) noexcept {
+  return list.overlaps(buf, begin, end);
 }
 
 void recordIntraBatchTransferBarrier(VkCommandBuffer cmd) {
@@ -1702,14 +1713,19 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     const bool noOpenTransferBatches =
         g_totalOpenTransferBatches.load(std::memory_order_relaxed) == 0 ||
         g_transferBatchesTls.batches.empty();
-    const bool streamAndThreadIdle =
-        pending_.empty() && noOpenTransferBatches &&
-        !vulkanDeviceDeferredActiveOnThisThread(deviceId_);
     const bool deviceKnownIdle =
         context_ != nullptr &&
         vulkanDeviceComputeKnownIdle(deviceId_, context_->latestQueueOrder());
+    if (deviceKnownIdle && !pending_.empty()) {
+      collectCompleted(false, 0);
+    }
+    const bool streamAndThreadIdle =
+        pending_.empty() && noOpenTransferBatches &&
+        !vulkanDeviceHasDeferredPending(deviceId_);
     const bool idleUmaDirectUpload =
-        streamAndThreadIdle && (commandBytes > 65536 || deviceKnownIdle);
+        streamAndThreadIdle &&
+        ((commandBytes > 65536 && !vulkanDeviceDeferredActiveOnThisThread(deviceId_)) ||
+         deviceKnownIdle);
     if ((commandBytes >= kUmaDirectUploadThreshold || idleUmaDirectUpload) &&
         context_ != nullptr && context_->caps().uma &&
         dstRecord.hostVisible && dstRecord.mappedPtr != nullptr &&
@@ -1833,6 +1849,8 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
             break;
           }
         }
+        const VkDeviceSize dstRangeBegin = dstInterior + dstOffset;
+        const VkDeviceSize dstRangeEnd = dstRangeBegin + commandBytes;
         if (batch == nullptr) {
           VkCommandBuffer batchCmd = beginOneShot();
           if (batchCmd == VK_NULL_HANDLE) return false;
@@ -1853,15 +1871,15 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
           };
           pushOpenTransferBatch(std::move(created));
           batch = &openBatches.back();
-        } else if (bufferInList(batch->writtenBuffers, dstRecord.buffer) ||
-                   bufferInList(batch->readBuffers, dstRecord.buffer)) {
+        } else if (rangeOverlapsList(batch->writtenRanges, dstRecord.buffer, dstRangeBegin, dstRangeEnd) ||
+                   rangeOverlapsList(batch->readRanges, dstRecord.buffer, dstRangeBegin, dstRangeEnd)) {
           recordIntraBatchTransferBarrier(batch->cmd);
-          batch->writtenBuffers.clear();
-          batch->readBuffers.clear();
+          batch->writtenRanges.clear();
+          batch->readRanges.clear();
         }
-        vkCmdUpdateBuffer(batch->cmd, dstRecord.buffer, dstInterior + dstOffset, commandBytes,
+        vkCmdUpdateBuffer(batch->cmd, dstRecord.buffer, dstRangeBegin, commandBytes,
                           static_cast<const uint8_t*>(src) + srcOffset);
-        batch->writtenBuffers.push(dstRecord.buffer);
+        batch->writtenRanges.push(dstRecord.buffer, dstRangeBegin, dstRangeEnd);
         batch->opCount++;
         return true;
       }
@@ -1949,6 +1967,10 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
             break;
           }
         }
+        const VkDeviceSize srcRangeBegin = region.srcOffset;
+        const VkDeviceSize srcRangeEnd = srcRangeBegin + commandBytes;
+        const VkDeviceSize dstRangeBegin = region.dstOffset;
+        const VkDeviceSize dstRangeEnd = dstRangeBegin + commandBytes;
         if (batch == nullptr) {
           VkCommandBuffer batchCmd = beginOneShot();
           if (batchCmd == VK_NULL_HANDLE) return false;
@@ -1969,16 +1991,16 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
           };
           pushOpenTransferBatch(std::move(created));
           batch = &openBatches.back();
-        } else if (bufferInList(batch->writtenBuffers, srcRecord.buffer) ||
-                   bufferInList(batch->writtenBuffers, dstRecord.buffer) ||
-                   bufferInList(batch->readBuffers, dstRecord.buffer)) {
+        } else if (rangeOverlapsList(batch->writtenRanges, srcRecord.buffer, srcRangeBegin, srcRangeEnd) ||
+                   rangeOverlapsList(batch->writtenRanges, dstRecord.buffer, dstRangeBegin, dstRangeEnd) ||
+                   rangeOverlapsList(batch->readRanges, dstRecord.buffer, dstRangeBegin, dstRangeEnd)) {
           recordIntraBatchTransferBarrier(batch->cmd);
-          batch->writtenBuffers.clear();
-          batch->readBuffers.clear();
+          batch->writtenRanges.clear();
+          batch->readRanges.clear();
         }
         vkCmdCopyBuffer(batch->cmd, srcRecord.buffer, dstRecord.buffer, 1, &region);
-        batch->readBuffers.push(srcRecord.buffer);
-        batch->writtenBuffers.push(dstRecord.buffer);
+        batch->readRanges.push(srcRecord.buffer, srcRangeBegin, srcRangeEnd);
+        batch->writtenRanges.push(dstRecord.buffer, dstRangeBegin, dstRangeEnd);
         batch->opCount++;
         return true;
       }
@@ -2446,6 +2468,8 @@ bool VulkanExecutionStream::enqueueFillU32(void* dst, uint32_t wordPattern, VkDe
         break;
       }
     }
+    const VkDeviceSize fillRangeBegin = effectiveOffset;
+    const VkDeviceSize fillRangeEnd = effectiveOffset + fillSize;
     if (batch == nullptr) {
       VkCommandBuffer batchCmd = beginOneShot();
       if (batchCmd == VK_NULL_HANDLE) return false;
@@ -2466,14 +2490,14 @@ bool VulkanExecutionStream::enqueueFillU32(void* dst, uint32_t wordPattern, VkDe
       };
       pushOpenTransferBatch(std::move(created));
       batch = &openBatches.back();
-    } else if (bufferInList(batch->writtenBuffers, record.buffer) ||
-               bufferInList(batch->readBuffers, record.buffer)) {
+    } else if (rangeOverlapsList(batch->writtenRanges, record.buffer, fillRangeBegin, fillRangeEnd) ||
+               rangeOverlapsList(batch->readRanges, record.buffer, fillRangeBegin, fillRangeEnd)) {
       recordIntraBatchTransferBarrier(batch->cmd);
-      batch->writtenBuffers.clear();
-      batch->readBuffers.clear();
+      batch->writtenRanges.clear();
+      batch->readRanges.clear();
     }
     vkCmdFillBuffer(batch->cmd, record.buffer, effectiveOffset, fillSize, wordPattern);
-    batch->writtenBuffers.push(record.buffer);
+    batch->writtenRanges.push(record.buffer, fillRangeBegin, fillRangeEnd);
     batch->opCount++;
     return true;
   }
@@ -2891,6 +2915,117 @@ bool VulkanExecutionEvent::synchronize() {
     if (completed_) return true;
   }
   return stream != nullptr && stream->waitThrough(sequence);
+}
+
+struct VulkanBatchedD2DCopyItem {
+  void* dstSpecial = nullptr;
+  void* srcSpecial = nullptr;
+  uint64_t bytes = 0;
+  uint64_t dstOffset = 0;
+  uint64_t srcOffset = 0;
+  uint64_t cachedEpoch = 0;
+  uint64_t cachedDstVkBuf = 0;
+  uint64_t cachedDstBaseOff = 0;
+  uint64_t cachedDstLogicalSize = 0;
+  uint64_t cachedSrcVkBuf = 0;
+  uint64_t cachedSrcBaseOff = 0;
+  uint64_t cachedSrcLogicalSize = 0;
+  int cachedDeviceId = -1;
+};
+
+bool vulkanEnqueueSameDeviceD2DBatch(VulkanExecutionStream* stream,
+                                     VulkanBatchedD2DCopyItem* items,
+                                     size_t count) {
+  static_assert(sizeof(VkBuffer) <= sizeof(uint64_t),
+                "VkBuffer must fit inside uint64_t cache slot");
+  if (stream == nullptr || !stream->isActive() || items == nullptr || count == 0) {
+    return false;
+  }
+  const int dev = stream->deviceId();
+  if (dev < 0) return false;
+
+  // Single-atomic fast check when no eager batches are open; otherwise flushes
+  // any open eager batches on this device before recording the D2D copy batch.
+  vulkanEagerFlushBatchesForDevice(dev);
+
+  auto& pool = VulkanMemoryPool::getInstance();
+  const uint64_t poolEpoch = pool.registryClearEpoch();
+
+  // Resolve and bounds-check every item before opening the command buffer so
+  // any fallback leaves the stream completely untouched.
+  for (size_t i = 0; i < count; ++i) {
+    auto& item = items[i];
+    if (item.dstSpecial == nullptr || item.srcSpecial == nullptr || item.bytes == 0) {
+      return false;
+    }
+    const bool cacheHit =
+        item.cachedEpoch == poolEpoch && item.cachedDeviceId == dev &&
+        item.cachedDstVkBuf != 0 && item.cachedSrcVkBuf != 0;
+    if (!cacheHit) {
+      VulkanAllocRecord dstRecord{};
+      VulkanAllocRecord srcRecord{};
+      VkDeviceSize dstInterior = 0;
+      VkDeviceSize srcInterior = 0;
+      if (!pool.resolveRecord(item.dstSpecial, dstRecord, dstInterior) ||
+          !pool.resolveRecord(item.srcSpecial, srcRecord, srcInterior) ||
+          dstRecord.deviceId != dev || srcRecord.deviceId != dev ||
+          dstRecord.buffer == VK_NULL_HANDLE || srcRecord.buffer == VK_NULL_HANDLE) {
+        return false;
+      }
+      uint64_t dstBufBits = 0;
+      uint64_t srcBufBits = 0;
+      std::memcpy(&dstBufBits, &dstRecord.buffer, sizeof(VkBuffer));
+      std::memcpy(&srcBufBits, &srcRecord.buffer, sizeof(VkBuffer));
+      item.cachedEpoch = poolEpoch;
+      item.cachedDstVkBuf = dstBufBits;
+      item.cachedDstBaseOff = static_cast<uint64_t>(dstInterior);
+      item.cachedDstLogicalSize = static_cast<uint64_t>(dstRecord.logicalSize);
+      item.cachedSrcVkBuf = srcBufBits;
+      item.cachedSrcBaseOff = static_cast<uint64_t>(srcInterior);
+      item.cachedSrcLogicalSize = static_cast<uint64_t>(srcRecord.logicalSize);
+      item.cachedDeviceId = dev;
+    }
+    if (item.cachedDstBaseOff > item.cachedDstLogicalSize ||
+        item.dstOffset > item.cachedDstLogicalSize - item.cachedDstBaseOff ||
+        item.bytes > (item.cachedDstLogicalSize - item.cachedDstBaseOff) - item.dstOffset ||
+        item.cachedSrcBaseOff > item.cachedSrcLogicalSize ||
+        item.srcOffset > item.cachedSrcLogicalSize - item.cachedSrcBaseOff ||
+        item.bytes > (item.cachedSrcLogicalSize - item.cachedSrcBaseOff) - item.srcOffset) {
+      return false;
+    }
+  }
+
+  const uint64_t seq = stream->enqueueCommands([items, count](VkCommandBuffer cmd) -> bool {
+    recordTransferBarriers(cmd, true);
+    SmallBufferRangeList writtenRanges;
+    SmallBufferRangeList readRanges;
+    for (size_t i = 0; i < count; ++i) {
+      const auto& item = items[i];
+      VkBuffer dstBuf = VK_NULL_HANDLE;
+      VkBuffer srcBuf = VK_NULL_HANDLE;
+      std::memcpy(&dstBuf, &item.cachedDstVkBuf, sizeof(VkBuffer));
+      std::memcpy(&srcBuf, &item.cachedSrcVkBuf, sizeof(VkBuffer));
+      VkBufferCopy region{};
+      region.srcOffset = static_cast<VkDeviceSize>(item.cachedSrcBaseOff + item.srcOffset);
+      region.dstOffset = static_cast<VkDeviceSize>(item.cachedDstBaseOff + item.dstOffset);
+      region.size = static_cast<VkDeviceSize>(item.bytes);
+      const VkDeviceSize srcEnd = region.srcOffset + region.size;
+      const VkDeviceSize dstEnd = region.dstOffset + region.size;
+      if (rangeOverlapsList(writtenRanges, srcBuf, region.srcOffset, srcEnd) ||
+          rangeOverlapsList(writtenRanges, dstBuf, region.dstOffset, dstEnd) ||
+          rangeOverlapsList(readRanges, dstBuf, region.dstOffset, dstEnd)) {
+        recordIntraBatchTransferBarrier(cmd);
+        writtenRanges.clear();
+        readRanges.clear();
+      }
+      vkCmdCopyBuffer(cmd, srcBuf, dstBuf, 1, &region);
+      readRanges.push(srcBuf, region.srcOffset, srcEnd);
+      writtenRanges.push(dstBuf, region.dstOffset, dstEnd);
+    }
+    recordCoalescedTransferPostBarrier(cmd);
+    return true;
+  });
+  return seq != 0;
 }
 
 }  // namespace graph
