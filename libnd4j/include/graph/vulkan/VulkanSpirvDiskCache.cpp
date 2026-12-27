@@ -576,7 +576,7 @@ bool VulkanSpirvDiskCache::loadPipelineBinary(const std::string& key, const std:
     }
     driverData.resize(static_cast<size_t>(header.driverBytes));
     std::memcpy(driverData.data(), rawFile.data() + payloadOffset, static_cast<size_t>(header.driverBytes));
-    KernelArtifactStore::touchCacheEntry(pipelineBinaryLayout(), dir, path);
+    (void)::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
     return true;
   }
   if (remaining < static_cast<size_t>(header.prefixBytes + header.suffixBytes)) {
@@ -652,7 +652,11 @@ bool VulkanSpirvDiskCache::loadPipelineBinary(const std::string& key, const std:
                 base->bytes.data() + static_cast<size_t>(header.baseOffset),
                 static_cast<size_t>(header.baseLength));
   }
+#ifndef _WIN32
+  (void)::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+#else
   KernelArtifactStore::touchCacheEntry(pipelineBinaryLayout(), dir, path);
+#endif
   return true;
 }
 

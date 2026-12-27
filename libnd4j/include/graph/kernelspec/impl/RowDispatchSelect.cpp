@@ -16232,11 +16232,12 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
   RowGraphMaterializer materializer{d, s, row, realInputs, static_cast<size_t>(nextScratch), {}, {}, {}};
   materializer.scratchElements.assign(static_cast<size_t>(nextScratch), 0);
   materializer.scratchTypes.assign(static_cast<size_t>(nextScratch), DataType::UNKNOWN);
+  d.matmulParts.reserve(n);
   const std::string unmaterialized =
       materializer.nodes(graph, records, nodeCalls, scratchOrdinal, moreScratch, loopPlans, row->name + " ");
   if (!unmaterialized.empty()) return decline(d, unmaterialized);
-  d.matmulScratchElements = materializer.scratchElements;
-  d.matmulScratchTypes = materializer.scratchTypes;
+  d.matmulScratchElements = std::move(materializer.scratchElements);
+  d.matmulScratchTypes = std::move(materializer.scratchTypes);
   // ADR-0194, ruling a6ef380a: each row-call part's SCALAR_INTEGRAL sources (rowCallPartStateRejection admitted only
   // plan-fixed ones) become the composite's own, in part order, so the composite carries them in its one SHAPE_TABLE
   // (describeRuntimeState). That is the table every lane already stages for a dispatch. A part reads its words at its
@@ -16313,13 +16314,14 @@ static void describeRowGraphNodes(RowDispatch& d, const KernelSpec* row, const R
   }
 
   std::vector<int> sequence;
+  sequence.reserve(materializer.steps.size());
   bool isDefault = true;
   for (const std::pair<bool, int>& step : materializer.steps) {
     const int index = step.first ? static_cast<int>(d.matmulParts.size()) + step.second : step.second;
     if (index != static_cast<int>(sequence.size())) isDefault = false;
     sequence.push_back(index);
   }
-  if (!isDefault) d.matmulSequence = sequence;
+  if (!isDefault) d.matmulSequence = std::move(sequence);
 
   if (d.matmulParts.empty())
     return decline(d, row->name + ": a RowGraph lowers to at least one part");

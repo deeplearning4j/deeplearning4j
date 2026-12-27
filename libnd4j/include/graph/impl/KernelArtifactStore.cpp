@@ -182,7 +182,9 @@ int64_t removeFile(const std::string& path) {
 // The store manages only a layout's own cache directory: an override, export or bundle directory is never
 // recency-stamped or trimmed.
 bool isCacheDirectory(const KernelArtifactLayout& layout, const std::string& dir) {
-  return !layout.cacheDir.empty() && !dir.empty() && normalizedDir(dir) == normalizedDir(layout.cacheDir);
+  if (layout.cacheDir.empty() || dir.empty()) return false;
+  if (dir == layout.cacheDir) return true;
+  return normalizedDir(dir) == normalizedDir(layout.cacheDir);
 }
 
 // Keep one tier's cache directory within `budget` bytes: remove whole entries, least recently used first (an entry's
@@ -531,8 +533,12 @@ bool KernelArtifactStore::atomicWrite(const std::string& finalPath, const void* 
 void KernelArtifactStore::touchCacheEntry(const KernelArtifactLayout& layout, const std::string& dir,
                                           const std::string& path) {
   if (!isCacheDirectory(layout, dir) || path.empty()) return;
+#ifndef _WIN32
+  (void)::utimensat(AT_FDCWD, path.c_str(), nullptr, 0);
+#else
   std::error_code touchEc;
   fs::last_write_time(path, fs::file_time_type::clock::now(), touchEc);
+#endif
 }
 
 bool KernelArtifactStore::writeCachePayloadAndTrim(const KernelArtifactLayout& layout, const std::string& dir,
@@ -556,11 +562,12 @@ std::string KernelArtifactStore::basePath(const KernelArtifactLayout& layout, co
   return normalizedDir(dir) + "/" + layout.filePrefix + key;
 }
 
-KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath) {
-  KernelArtifactFields fields;
 #ifndef _WIN32
+namespace {
+bool readFieldsIfExistsPosix(const std::string& metaPath, KernelArtifactFields& fields) {
+  fields.clear();
   const int fd = ::open(metaPath.c_str(), O_RDONLY);
-  if (fd < 0) return fields;
+  if (fd < 0) return false;
   char stackBuf[4096];
   std::string heapBuf;
   const char* data = stackBuf;
@@ -571,7 +578,7 @@ KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath
       if (n < 0) {
         if (errno == EINTR) continue;
         ::close(fd);
-        return fields;
+        return true;
       }
       if (n == 0) break;
       len += static_cast<size_t>(n);
@@ -588,7 +595,7 @@ KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath
           continue;
         }
         ::close(fd);
-        return fields;
+        return true;
       }
       heapBuf.resize(cur + static_cast<size_t>(n));
       if (n == 0) break;
@@ -606,11 +613,20 @@ KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath
     const char* lineEnd = (nl != nullptr) ? nl : end;
     const char* eq = static_cast<const char*>(std::memchr(p, '=', static_cast<size_t>(lineEnd - p)));
     if (eq != nullptr) {
-      fields[std::string(p, static_cast<size_t>(eq - p))] =
-          std::string(eq + 1, static_cast<size_t>(lineEnd - (eq + 1)));
+      fields.emplace(std::string(p, static_cast<size_t>(eq - p)),
+                     std::string(eq + 1, static_cast<size_t>(lineEnd - (eq + 1))));
     }
     p = (nl != nullptr) ? (nl + 1) : end;
   }
+  return true;
+}
+}  // namespace
+#endif
+
+KernelArtifactFields KernelArtifactStore::readFields(const std::string& metaPath) {
+  KernelArtifactFields fields;
+#ifndef _WIN32
+  (void)readFieldsIfExistsPosix(metaPath, fields);
   return fields;
 #else
   std::ifstream in(metaPath);
@@ -668,6 +684,23 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
 #endif
 
   const std::string metaPath = base + ".meta";
+#ifndef _WIN32
+  const bool hasMeta = readFieldsIfExistsPosix(metaPath, fields);
+  if (gate == KernelArtifactGate::CACHED) {
+    if (!hasMeta) return miss("no-meta");
+    const std::string stale = staleReason(layout, fields);
+    if (!stale.empty()) {
+      DSP_DIAG(JIT, "KernelArtifactStore: %s entry %s in %s is %s stale (entry cacheAbi '%s' loweringAbi '%s')",
+               layout.tier.c_str(), key.c_str(), dir.c_str(), stale.c_str(),
+               fields.count("cacheAbi") ? fields["cacheAbi"].c_str() : "<missing>",
+               fields.count("loweringAbi") ? fields["loweringAbi"].c_str() : "<missing>");
+      if (reason != nullptr) *reason = stale;
+      payload.clear();
+      fields.clear();
+      return false;
+    }
+  }
+#else
   std::error_code ec;
   const bool hasMeta = fs::exists(metaPath, ec);
   if (gate == KernelArtifactGate::CACHED) {
@@ -687,6 +720,7 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
   } else if (hasMeta) {
     fields = readFields(metaPath);
   }
+#endif
 
   // Read the payload only after metadata/ABI gates pass, using a single exact-sized bulk read
   // instead of byte-by-byte std::istreambuf_iterator reallocations.
