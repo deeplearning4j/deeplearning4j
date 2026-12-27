@@ -1091,7 +1091,8 @@ void dispatchLaneSlotSharedPtr_(
     std::vector<LongType>* savedIdsOut = nullptr,
     uint32_t* savedIdOffsetOut = nullptr,
     uint32_t* savedInCountOut = nullptr,
-    uint32_t* savedOutCountOut = nullptr) {
+    uint32_t* savedOutCountOut = nullptr,
+    const std::string* keyPrefix = nullptr) {
   outNeedsRemap = false;
   kernelspec::SlotDescriptor describedOwned;
   const kernelspec::SlotDescriptor& described =
@@ -1161,7 +1162,7 @@ void dispatchLaneSlotSharedPtr_(
     return;
   }
   auto owned = std::make_shared<kernelspec::RowDispatch>();
-  dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, nullptr, *owned, false);
+  dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, keyPrefix, *owned, false);
   outShared = std::move(owned);
 }
 
@@ -3753,8 +3754,19 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   const bool haveLaneTables = useStructuralMemo && kernelspec::findLaneTables(engine, laneTables);
   const bool censusMode = kernelspec::kernelSpecCensusAbsorbsDefect();
   const bool useLazyBorrowed =
-      count > 1 && !useMemo && useStructuralMemo && haveLaneTables && !censusMode &&
+      count > 1 && useStructuralMemo && haveLaneTables && !censusMode &&
       request.artifactOutputDirectory.empty() && knownTotal > 0;
+  const std::string* lazyPrefixNoLive = nullptr;
+  const std::string* lazyPrefixWithLive = nullptr;
+  if (useLazyBorrowed && useMemo) {
+    internBuildSegmentsPrefixId(engine, device, request, readableTotal, &lazyPrefixNoLive,
+                                request.liveOutputSlots != nullptr);
+    if (request.liveOutputSlots != nullptr) {
+      internBuildSegmentsPrefixId(engine, device, request, readableTotal, &lazyPrefixWithLive, false);
+    } else {
+      lazyPrefixWithLive = lazyPrefixNoLive;
+    }
+  }
   std::vector<kernelspec::RowDispatch> members(useLazyBorrowed ? 0 : static_cast<size_t>(count));
   std::vector<std::shared_ptr<const kernelspec::RowDispatch>> borrowedMembers(
       useLazyBorrowed ? static_cast<size_t>(count) : 0);
@@ -3791,11 +3803,18 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
     const int s = start + i;
     try {
       if (useLazyBorrowed) {
+        const std::string* lazyCompactPrefix = nullptr;
+        if (useMemo) {
+          const bool slotHasLive =
+              request.liveOutputSlots != nullptr &&
+              slotHasAnyLiveOutputSlot_(slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots);
+          lazyCompactPrefix = slotHasLive ? lazyPrefixWithLive : lazyPrefixNoLive;
+        }
         bool needsRemap = false;
         BorrowedIdRange idRange;
         dispatchLaneSlotSharedPtr_(device, request, slots, s, readableTotal, dispatchMemoRef, descKeyBuf,
                                    borrowedMembers[at], needsRemap, &borrowedSlotIds,
-                                   &idRange.offset, &idRange.inCount, &idRange.outCount);
+                                   &idRange.offset, &idRange.inCount, &idRange.outCount, lazyCompactPrefix);
         borrowedNeedsRemap[at] = needsRemap ? 1 : 0;
         if (needsRemap && (idRange.inCount > 0 || idRange.outCount > 0)) {
           idRange.valid = 1;
@@ -3803,7 +3822,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
         }
         bool nativeRegion = false;
         rejections[at] = admitSlotMemberOnLaneMemoized(
-            laneTables, *borrowedMembers[at], slots[s], &nativeRegion, probeMemoRef, probeKeyBuf, nullptr);
+            laneTables, *borrowedMembers[at], slots[s], &nativeRegion, probeMemoRef, probeKeyBuf, lazyCompactPrefix);
         computes[at] = nativeRegion ? 0 : 1;
       } else if (useMemo) {
         const bool slotHasLive = slotHasAnyLiveOutputSlot_(
