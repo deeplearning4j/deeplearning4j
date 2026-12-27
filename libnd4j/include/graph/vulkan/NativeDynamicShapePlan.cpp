@@ -222,6 +222,10 @@ void* NativeDynamicShapePlan::platformGetExecutionStream() const {
   return ownedVulkanStream_;
 }
 
+extern uint64_t consumeArmedSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
+                                                            NDArray* const* externalInputs,
+                                                            int numExternalInputs);
+
 namespace {
 struct FrozenDeviceScanCache {
   int callerDevice = -1;
@@ -229,6 +233,7 @@ struct FrozenDeviceScanCache {
   int numSlots = -1;
   bool spansDevices = false;
   uint64_t clearEpoch = 0;
+  uint64_t verifiedSurfaceToken = 0;
   std::vector<uint8_t> readHere;
   std::shared_ptr<const std::vector<bool>> readHereBoolMask;
   std::vector<void*> extSpecials;
@@ -286,6 +291,7 @@ struct FrozenDirectReplayCache {
   NDArray** outputSlotsPtr = nullptr;
   size_t numSegments = 0;
   bool valid = false;
+  uint64_t verifiedSurfaceToken = 0;
   std::vector<ExtCheckEntry> extChecks;
   std::vector<StagedExtCheck> stagedExtChecks;
   std::vector<int> extFedViewOutputSlots;
@@ -382,6 +388,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     NDArray** externalInputs, int numExternalInputs,
     NDArray** requestedOutputs, int numRequestedOutputs, void* stream,
     const std::vector<bool>* deliverOutputs) {
+  const uint64_t verifiedSurfaceToken =
+      consumeArmedSteadyStateExternalSurfaceToken(this, externalInputs, numExternalInputs);
   const auto& contract = ModeContract::forMode(graphExecutionMode_);
   if (contract.isSlotBySlot || !contract.allowsFrozenFastPath ||
       !planLifecycle_.isInFrozenOrReplayState() || !allSegmentsReplayReady() ||
@@ -501,7 +509,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       auto& cacheMap = frozenDeviceScanMap();
       auto it = cacheMap.find(this);
       if (it != cacheMap.end()) {
-        const FrozenDeviceScanCache& c = it->second;
+        FrozenDeviceScanCache& c = it->second;
         if (c.callerDevice == callerDevice && c.numExternalInputs == numExternalInputs &&
             c.numSlots == numSlots_ && c.clearEpoch == pool.registryClearEpoch()) {
           bool bandsOk = true;
@@ -512,11 +520,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             }
           }
           if (bandsOk) {
-            const FrozenDirectReplayCache* dcPtr = nullptr;
+            FrozenDirectReplayCache* dcPtr = nullptr;
             if (!c.spansDevices && planLifecycle_.isReplaying()) {
               auto dit = frozenDirectReplayMap().find(this);
               if (dit != frozenDirectReplayMap().end()) {
-                const FrozenDirectReplayCache& cand = dit->second;
+                FrozenDirectReplayCache& cand = dit->second;
                 if (cand.valid && cand.numSlots == numSlots_ &&
                     cand.numExt == numExternalInputs &&
                     cand.totalOutputSlots == totalOutputSlots_ &&
@@ -529,18 +537,54 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             }
             bool specialsOk = true;
             bool nonStagedDirectOk = (dcPtr != nullptr);
-            const uint8_t* readHereData = c.readHere.data();
-            void* const* extSpecialsData = c.extSpecials.data();
-            if (nonStagedDirectOk) {
-              const auto* extChecksData = dcPtr->extChecks.data();
-              for (int i = 0; i < numExternalInputs; ++i) {
-                const bool checkScan = readHereData[i] != 0;
-                const auto& ec = extChecksData[i];
-                const bool checkDirect = nonStagedDirectOk && ec.isStaged == 0;
-                if (!checkScan && !checkDirect) continue;
-                NDArray* input = externalInputs[i];
-                DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
-                if (checkScan) {
+            const bool scanTokenMatches =
+                verifiedSurfaceToken != 0 && c.verifiedSurfaceToken == verifiedSurfaceToken;
+            const bool directTokenMatches =
+                dcPtr != nullptr && verifiedSurfaceToken != 0 &&
+                dcPtr->verifiedSurfaceToken == verifiedSurfaceToken;
+            if (!(scanTokenMatches && (dcPtr == nullptr || directTokenMatches))) {
+              const uint8_t* readHereData = c.readHere.data();
+              void* const* extSpecialsData = c.extSpecials.data();
+              if (nonStagedDirectOk) {
+                const auto* extChecksData = dcPtr->extChecks.data();
+                for (int i = 0; i < numExternalInputs; ++i) {
+                  const bool checkScan = !scanTokenMatches && readHereData[i] != 0;
+                  const auto& ec = extChecksData[i];
+                  const bool checkDirect = !directTokenMatches && nonStagedDirectOk && ec.isStaged == 0;
+                  if (!checkScan && !checkDirect) continue;
+                  NDArray* input = externalInputs[i];
+                  DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
+                  if (checkScan) {
+                    void* expectedSpecial = extSpecialsData[i];
+                    void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
+                                         ? db->special()
+                                         : nullptr;
+                    if (resident != expectedSpecial) {
+                      specialsOk = false;
+                      break;
+                    }
+                  }
+                  if (checkDirect) {
+                    if (db != ec.db) {
+                      nonStagedDirectOk = false;
+                    } else if (input != nullptr) {
+                      if (input->offset() != ec.offset) {
+                        nonStagedDirectOk = false;
+                      } else if (ec.shapeBuf == nullptr || input->shapeInfoConstBuffer() != ec.shapeBuf) {
+                        if (input->shapeInfo() != ec.shapeInfo) {
+                          nonStagedDirectOk = false;
+                        }
+                      }
+                    } else if (ec.shapeInfo != nullptr) {
+                      nonStagedDirectOk = false;
+                    }
+                  }
+                }
+              } else if (!scanTokenMatches) {
+                for (int i = 0; i < numExternalInputs; ++i) {
+                  if (readHereData[i] == 0) continue;
+                  NDArray* input = externalInputs[i];
+                  DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
                   void* expectedSpecial = extSpecialsData[i];
                   void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
                                        ? db->special()
@@ -550,38 +594,15 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                     break;
                   }
                 }
-                if (checkDirect) {
-                  if (db != ec.db) {
-                    nonStagedDirectOk = false;
-                  } else if (input != nullptr) {
-                    if (input->offset() != ec.offset) {
-                      nonStagedDirectOk = false;
-                    } else if (ec.shapeBuf == nullptr || input->shapeInfoConstBuffer() != ec.shapeBuf) {
-                      if (input->shapeInfo() != ec.shapeInfo) {
-                        nonStagedDirectOk = false;
-                      }
-                    }
-                  } else if (ec.shapeInfo != nullptr) {
-                    nonStagedDirectOk = false;
-                  }
-                }
-              }
-            } else {
-              for (int i = 0; i < numExternalInputs; ++i) {
-                if (readHereData[i] == 0) continue;
-                NDArray* input = externalInputs[i];
-                DataBuffer* db = input != nullptr ? input->dataBuffer() : nullptr;
-                void* expectedSpecial = extSpecialsData[i];
-                void* resident = (db != nullptr && (expectedSpecial != nullptr || !input->isEmpty()))
-                                     ? db->special()
-                                     : nullptr;
-                if (resident != expectedSpecial) {
-                  specialsOk = false;
-                  break;
-                }
               }
             }
             if (specialsOk) {
+              if (verifiedSurfaceToken != 0) {
+                c.verifiedSurfaceToken = verifiedSurfaceToken;
+                if (nonStagedDirectOk && dcPtr != nullptr) {
+                  dcPtr->verifiedSurfaceToken = verifiedSurfaceToken;
+                }
+              }
               spansDevices = c.spansDevices;
               cachedReadHereBoolMask = c.readHereBoolMask;
               cacheHit = true;
@@ -677,6 +698,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       entry.numExternalInputs = numExternalInputs;
       entry.numSlots = numSlots_;
       entry.clearEpoch = startClearEpoch;
+      entry.verifiedSurfaceToken = verifiedSurfaceToken;
       entry.readHere.resize(static_cast<size_t>(numExternalInputs), 0);
       entry.readHereBoolMask = readHereMask;
       entry.extSpecials.resize(static_cast<size_t>(numExternalInputs), nullptr);
@@ -1156,7 +1178,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     Status status = Status::OK;
     const bool tryDirectReplay =
         !spansDevices && directSurfaceMatches &&
-        segIdx < directSegCount && directEligiblePtr[segIdx] != 0 &&
+        segIdx < directSegCount && directEligiblePtr[segIdx] == 1 &&
         segment.exec.segPhase.isSealed() &&
         segment.resolvedGraphBackend != nullptr &&
         segment.resolvedGraphBackendPolicy.artifactKind ==
@@ -1284,6 +1306,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     dc.totalOutputSlots = totalOutputSlots_;
     dc.outputSlotsPtr = outputSlots_;
     dc.numSegments = segments_.size();
+    dc.verifiedSurfaceToken = verifiedSurfaceToken;
     dc.extChecks.resize(static_cast<size_t>(numExternalInputs));
     dc.stagedExtChecks.clear();
     for (int i = 0; i < numExternalInputs; ++i) {
@@ -1368,7 +1391,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           }
         }
       }
-      dc.segmentDirectEligible[si] = eligible ? 1 : 0;
+      // 0 = unsealed when cache was built, 1 = inspected sealed & direct-eligible,
+      // 2 = inspected sealed & permanently ineligible (avoids rebuilding dc every step).
+      dc.segmentDirectEligible[si] = eligible ? 1 : 2;
       if (eligible) {
         const uint64_t probeCone =
             vulkanPreReplayPureShapeConeHash(seg, externalInputs, numExternalInputs);

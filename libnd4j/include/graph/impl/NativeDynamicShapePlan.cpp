@@ -6882,6 +6882,7 @@ Status NativeDynamicShapePlan::executeSteadyState(
   // because a rebind may unseal the plan.
   recordExternalInputs(externalInputs, numExternalInputs);
 
+  const bool hadPendingExternalViewReacquire = externalViewReacquirePending_;
   processPendingExternalViewReacquire(externalInputs, numExternalInputs);
 
   // Precondition check: fall back to full execute() if not in steady state.
@@ -7000,7 +7001,9 @@ Status NativeDynamicShapePlan::executeSteadyState(
   //   - executeCount_ >= 1 (at least one warmup has run, slot outputs are populated)
   //   - frozenConstantDetectionDone_ is false (cleared by markExternalInputVariable)
   // So this call is a fast no-op (single branch check) when re-detection is not needed.
+  bool ranDetectFrozen = false;
   if (!frozenConstantDetectionDone_ && !planLifecycle_.isSlotBySlot() && executeCount_ >= 1) {
+    ranDetectFrozen = true;
     detectFrozenConstants();
     // After re-detection, update allFrozenConstants on each segment to reflect
     // the corrected slot classifications.
@@ -7026,9 +7029,15 @@ Status NativeDynamicShapePlan::executeSteadyState(
   if (!hasControlFlow_) refreshFrozenRuntimeValues(stream, false);
   const auto replayCountBeforeFastPath = totalGraphReplays_;
 #endif
+  extern void armSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
+                                                 NDArray* const* externalInputs,
+                                                 int numExternalInputs, bool allow);
+  armSteadyStateExternalSurfaceToken(this, externalInputs, numExternalInputs,
+                                     !hasControlFlow_ && !hadPendingExternalViewReacquire && !ranDetectFrozen);
   auto result = hasControlFlow_ ? Status::MAYBE : platformTryFrozenFastPath(
       externalInputs, numExternalInputs, requestedOutputs, numRequestedOutputs, stream,
       deliverOutputs);
+  armSteadyStateExternalSurfaceToken(nullptr, nullptr, 0, false);
 #ifdef SD_CUDA
   if (result == Status::OK && totalGraphReplays_ > replayCountBeforeFastPath)
     refreshFrozenRuntimeValues(stream, true);
@@ -8106,11 +8115,51 @@ static void copyExternalValuesAsDouble_(NDArray* arr, std::vector<double>& out, 
   for (LongType j = 0; j < length; ++j) dst[j] = arr->e<double>(j);
 }
 
+namespace {
+struct ArmedSteadyStateExternalSurface {
+  const NativeDynamicShapePlan* plan = nullptr;
+  NDArray* const* externalInputs = nullptr;
+  int numExternalInputs = 0;
+  uint64_t token = 0;
+  bool armed = false;
+};
+thread_local ArmedSteadyStateExternalSurface tl_armedExternalSurface;
+std::atomic<uint64_t> g_nextExternalSurfaceToken{1};
+}  // namespace
+
+void armSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
+                                        NDArray* const* externalInputs,
+                                        int numExternalInputs, bool allow) {
+  if (!allow || plan == nullptr || externalInputs == nullptr || numExternalInputs <= 0 ||
+      tl_armedExternalSurface.plan != plan ||
+      tl_armedExternalSurface.externalInputs != externalInputs ||
+      tl_armedExternalSurface.numExternalInputs != numExternalInputs ||
+      tl_armedExternalSurface.token == 0) {
+    tl_armedExternalSurface.armed = false;
+    return;
+  }
+  tl_armedExternalSurface.armed = true;
+}
+
+uint64_t consumeArmedSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
+                                                     NDArray* const* externalInputs,
+                                                     int numExternalInputs) {
+  const ArmedSteadyStateExternalSurface cur = tl_armedExternalSurface;
+  tl_armedExternalSurface.armed = false;
+  if (!cur.armed || cur.token == 0 || plan == nullptr || externalInputs == nullptr ||
+      numExternalInputs <= 0 || cur.plan != plan || cur.externalInputs != externalInputs ||
+      cur.numExternalInputs != numExternalInputs) {
+    return 0;
+  }
+  return cur.token;
+}
+
 void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int numExternalInputs) {
   const int count = (externalInputs != nullptr && numExternalInputs > 0) ? numExternalInputs : 0;
+  tl_armedExternalSurface = {};
 
   // Fast steady-state path: when every external input has the exact same
-  // (NDArray*, DataBuffer*, device/host addr, offset, bufferBytes, shapeInfo*)
+  // (NDArray*, DataBuffer*, special/primary addr, offset, bufferBytes, shapeInfo*)
   // as the previous call on this plan, rebindExternalInputAliases has zero
   // changes and all record/shapeInfo/address tables are already identical.
   // Refresh only keyed control/unrecorded-constant values (0..few entries)
@@ -8118,6 +8167,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
   struct ExtSnapEntry {
     NDArray* arr = nullptr;
     DataBuffer* db = nullptr;
+    void* special = nullptr;
     long long addr = 0;
     LongType offset = 0;
     size_t bufBytes = 0;
@@ -8128,6 +8178,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     const NativeDynamicShapePlan* plan = nullptr;
     const NativeSlot* slotsPtr = nullptr;
     int count = 0;
+    uint64_t surfaceToken = 0;
     const ExternalInputRecord* recordsData = nullptr;
     std::vector<ExtSnapEntry> entries;
     std::vector<int> refreshValueIndices;
@@ -8168,13 +8219,13 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         }
         if (db != nullptr) {
           void* sp = db->special();
-          void* addr = sp != nullptr ? sp : db->primary();
-          if (reinterpret_cast<long long>(addr) != es.addr ||
+          if (sp != es.special ||
+              (sp == nullptr && reinterpret_cast<long long>(db->primary()) != es.addr) ||
               static_cast<size_t>(db->getLenInBytes()) != es.bufBytes) {
             allIdentical = false;
             break;
           }
-        } else if (es.addr != 0 || es.bufBytes != 0) {
+        } else if (es.special != nullptr || es.addr != 0 || es.bufBytes != 0) {
           allIdentical = false;
           break;
         }
@@ -8188,7 +8239,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
             break;
           }
         }
-      } else if (es.db != nullptr || es.addr != 0 || es.offset != 0 ||
+      } else if (es.db != nullptr || es.special != nullptr || es.addr != 0 || es.offset != 0 ||
                  es.bufBytes != 0 || es.shapeInfo != nullptr) {
         allIdentical = false;
         break;
@@ -8236,6 +8287,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           lastExternalInputValueCounts_[e] = -1;
         }
       }
+      tl_armedExternalSurface = {this, externalInputs, count, snap->surfaceToken, false};
       return;
     }
   }
@@ -8377,15 +8429,19 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       snap->slotsPtr = slots_;
       snap->count = count;
     }
+    snap->surfaceToken = g_nextExternalSurfaceToken.fetch_add(1, std::memory_order_relaxed);
     snap->recordsData = lastExternalInputRecords_.data();
     snap->entries.resize(static_cast<size_t>(count));
     snap->refreshValueIndices.clear();
     for (int e = 0; e < count; e++) {
       NDArray* arr = externalInputs[e];
+      DataBuffer* db = arr != nullptr ? arr->dataBuffer() : nullptr;
+      void* sp = db != nullptr ? db->special() : nullptr;
       const ExternalInputRecord& rec = lastExternalInputRecords_[e];
       snap->entries[static_cast<size_t>(e)] = {
           arr,
-          rec.buffer,
+          db,
+          sp,
           lastExternalInputAddrs_[e],
           rec.offset,
           rec.bufferBytes,
@@ -8396,6 +8452,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         snap->refreshValueIndices.push_back(e);
       }
     }
+    tl_armedExternalSurface = {this, externalInputs, count, snap->surfaceToken, false};
   }
 }
 
@@ -8507,12 +8564,13 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
                  ? externalInputNames_[extIdx].c_str() : "?");
   }
 
-  // ── Staging buffer cleanup (only if staging existed before) ────────────────
+  // ── Staging buffer cleanup (only when variable status actually changed) ───
   // If staging buffers exist, the CUDA graph was captured reading from staging
   // addresses. The staging buffer for the newly-variable input may not exist
   // yet (it was a weight before). Pre-allocate it so ensureAndSyncStagingBuffers
   // can D2D-copy into it before the next replay.
-  if (effectiveExternals_ != nullptr || placeholderStagingBuffers_ != nullptr) {
+  if (!wasAlreadyVariable &&
+      (effectiveExternals_ != nullptr || placeholderStagingBuffers_ != nullptr)) {
     // Clear stale staging address records so frozenFastPath CHECK 3 doesn't
     // compare new staging addresses against old (potentially freed) ones.
     prevStagingAddresses_.clear();
@@ -8539,14 +8597,16 @@ void NativeDynamicShapePlan::markExternalInputVariable(int extIdx) {
     ensurePlaceholderStagingFromRecord(extIdx);
   }
 
-  // Re-detect frozen constants since the variable set changed — ops that
-  // were frozen because their transitive inputs appeared constant may now
-  // depend on a variable external.
-  frozenConstantDetectionDone_ = false;
-  clearSealedFrozenConstantBuffers(this);
-  if (invalidatePlanPureConstantsIfExtUsed(this, extIdx, slots_, numSlots_, outputSlots_,
-                                           totalOutputSlots_, slotOwnership_, planOwnedArrays_)) {
-    shapePrePassDone_ = false;
+  // Re-detect frozen constants ONLY when the variable set actually changed —
+  // redundant marks (wasAlreadyVariable == true) from per-prompt prefill/decode
+  // entry must not wipe frozenConstantDetectionDone_ and trigger full re-scans.
+  if (!wasAlreadyVariable) {
+    frozenConstantDetectionDone_ = false;
+    clearSealedFrozenConstantBuffers(this);
+    if (invalidatePlanPureConstantsIfExtUsed(this, extIdx, slots_, numSlots_, outputSlots_,
+                                             totalOutputSlots_, slotOwnership_, planOwnedArrays_)) {
+      shapePrePassDone_ = false;
+    }
   }
 
   const char* name = (extIdx < static_cast<int>(externalInputNames_.size()))

@@ -2277,9 +2277,12 @@ bool exprGraphHasIArgParam(const ExprGraph& graph) {
 // is mathematically guaranteed to return an empty CompilationIArgRule for every call of `row`.
 // Covers all four sources of non-empty rules (RowDispatchRuntimeState.cpp):
 //   1. TOKEN_SAMPLER / TOKEN_FILTER (seedIArg, generatedOffsetIArg)
-//   2. SCATTER_INDEX row-shaped segment programs (shapeTableIArgs)
-//   3. sliceWindowScatter or ExprOp::ARG_PARAM(IARG) in body/argumentBody/variants/composite/variadicFold (valueIArgs)
+//   2. SCATTER_INDEX / CONVOLUTION row-shaped segment programs (shapeTableIArgs)
+//   3. sliceWindowScatter or ExprOp::ARG_PARAM(IARG) in body/argumentBody/variants/variadicFold (valueIArgs)
 //   4. scalarBoundCompareInputs (BOUND_WORDS -> boundTArgs)
+// Composite ROW_GRAPH dispatches never produce a non-empty CompilationIArgRule (hoisted.valueOnly=false,
+// BOUND_WORDS rejected, and no TOKEN_SAMPLER/TOKEN_FILTER/SCATTER/CONVOLUTION shapeTableIArgs), while any
+// non-composite fallback on the same row is already covered by the remaining branches below.
 bool rowMayHaveNonEmptyCompilationRule(const KernelSpec* row) {
   if (row == nullptr) return false;
   thread_local std::unordered_map<const KernelSpec*, bool> cache;
@@ -2289,8 +2292,7 @@ bool rowMayHaveNonEmptyCompilationRule(const KernelSpec* row) {
   if (row->tokenSamplerExpansion != TokenSamplerExpansion::NONE ||
       row->sliceWindowScatter ||
       !row->scalarBoundCompareInputs.empty() ||
-      row->composite != nullptr ||
-      !row->compositeAlternatives.empty() ||
+      row->category == KernelCategory::CONVOLUTION ||
       row->variadicFold ||
       isFusedElementwiseChainRow(row) ||
       iArgVariantsDeclared(row)) {

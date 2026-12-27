@@ -2497,10 +2497,16 @@ bool canStructurallyFuseWholeRange_(const std::vector<kernelspec::RowDispatch>& 
   return true;
 }
 
+using AfterPlanMutFn = std::function<std::string(
+    std::vector<kernelspec::RowDispatch>&, std::vector<LongType>&,
+    const kernelspec::DispatchRangePlan&, int, int, int)>;
+
 std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::RowDispatch>& dispatches,
                                                const std::vector<std::string>& rejections,
                                                const DispatchRunPolicy& policy,
-                                               bool populateSingleMemberDispatches) {
+                                               bool populateSingleMemberDispatches,
+                                               std::vector<kernelspec::RowDispatch>* movableDispatches = nullptr,
+                                               const AfterPlanMutFn* afterPlanMut = nullptr) {
   std::vector<DispatchRun> runs;
   const int count = static_cast<int>(dispatches.size());
   runs.reserve(static_cast<size_t>(count));
@@ -2527,18 +2533,23 @@ std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::Row
     run.first = at;
     run.last = at;
     run.compiled = true;
-    // Borrow head from the immutable dispatches vector (NEVER run.members.front(), which
-    // reallocates when run.members.push_back grows the vector!).
-    const kernelspec::RowDispatch& head = dispatches[static_cast<size_t>(at)];
+    // Borrow head from the immutable dispatches vector before any move into run.members.
+    const kernelspec::RowDispatch& headInit = dispatches[static_cast<size_t>(at)];
+    const int headDeviceOrdinal = headInit.slot.device.ordinal;
     const bool headProducer =
-        head.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(head.kind);
-    const bool headCast = !headProducer && isFastChainableCastDispatch_(head);
+        headInit.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(headInit.kind);
+    const bool headCast = !headProducer && isFastChainableCastDispatch_(headInit);
     const bool headCanChain =
-        head.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(head) && head.kernelStatusCode == 0 &&
-        ((headProducer && head.slot.outputs.size() == 1) || headCast ||
-         head.kind == kernelspec::RowProgramKind::MAP);
-    const std::vector<LongType>* headSpace =
-        headCanChain ? &((headProducer || headCast) ? head.slot.outputs.front().shape : head.map.space) : nullptr;
+        headInit.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(headInit) && headInit.kernelStatusCode == 0 &&
+        ((headProducer && headInit.slot.outputs.size() == 1) || headCast ||
+         headInit.kind == kernelspec::RowProgramKind::MAP);
+    auto currentHeadSpace = [&]() -> const std::vector<LongType>* {
+      if (!headCanChain) return nullptr;
+      const kernelspec::RowDispatch& h =
+          run.members.empty() ? dispatches[static_cast<size_t>(at)] : run.members.front();
+      return &((headProducer || headCast) ? h.slot.outputs.front().shape : h.map.space);
+    };
+    const std::vector<LongType>* headSpaceInit = currentHeadSpace();
     size_t reserveCount = 1;
     if (policy.fuse && headCanChain) {
       const int maxCap = (policy.maxMembers > 0) ? policy.maxMembers : 16;
@@ -2546,14 +2557,14 @@ std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::Row
       while (static_cast<int>(reserveCount) < maxLook &&
              rejections[static_cast<size_t>(at + static_cast<int>(reserveCount))].empty()) {
         const kernelspec::RowDispatch& look = dispatches[static_cast<size_t>(at + static_cast<int>(reserveCount))];
-        if (!look.hasProgram() || look.kernelStatusCode != 0 || look.slot.device.ordinal != head.slot.device.ordinal) {
+        if (!look.hasProgram() || look.kernelStatusCode != 0 || look.slot.device.ordinal != headDeviceOrdinal) {
           break;
         }
         if (!kernelspec::dispatchDrawsRuntimeState(look)) {
           const bool lookCast = isFastChainableCastDispatch_(look);
           if (lookCast) {
-            if (look.slot.outputs.front().shape != *headSpace) break;
-          } else if (look.kind != kernelspec::RowProgramKind::MAP || look.map.space != *headSpace) {
+            if (look.slot.outputs.front().shape != *headSpaceInit) break;
+          } else if (look.kind != kernelspec::RowProgramKind::MAP || look.map.space != *headSpaceInit) {
             break;
           }
         }
@@ -2562,8 +2573,12 @@ std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::Row
     }
     if (populateSingleMemberDispatches) {
       run.members.reserve(reserveCount);
-      run.members.emplace_back();
-      copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
+      if (movableDispatches != nullptr) {
+        run.members.push_back(std::move((*movableDispatches)[static_cast<size_t>(at)]));
+      } else {
+        run.members.emplace_back();
+        copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
+      }
     }
     bool hasVisible = false;
     while (policy.fuse && run.last + 1 < count &&
@@ -2572,11 +2587,12 @@ std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::Row
       const int next = run.last + 1;
       const kernelspec::RowDispatch& cand = dispatches[static_cast<size_t>(next)];
       // O(1) structural pre-filter mirroring planDispatchRange's head/member checks BEFORE
-      // deep-copying RowDispatch into run.members or computing visibleFor(run.first, next).
+      // moving/copying RowDispatch into run.members or computing visibleFor(run.first, next).
       if (!headCanChain || !cand.hasProgram() || cand.kernelStatusCode != 0 ||
-          cand.slot.device.ordinal != head.slot.device.ordinal) {
+          cand.slot.device.ordinal != headDeviceOrdinal) {
         if (!policy.beforePlan || !DSP_DIAG_ENABLED(FUSION)) break;
       } else if (!kernelspec::dispatchDrawsRuntimeState(cand)) {
+        const std::vector<LongType>* headSpace = currentHeadSpace();
         const bool candCast = isFastChainableCastDispatch_(cand);
         if (candCast) {
           if (cand.slot.outputs.front().shape != *headSpace) {
@@ -2590,29 +2606,49 @@ std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::Row
       }
       if (run.members.empty()) {
         run.members.reserve(std::max<size_t>(reserveCount, 2));
-        run.members.emplace_back();
-        copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
+        if (movableDispatches != nullptr) {
+          run.members.push_back(std::move((*movableDispatches)[static_cast<size_t>(at)]));
+        } else {
+          run.members.emplace_back();
+          copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
+        }
       }
-      run.members.emplace_back();
-      copyActiveRowDispatchRuns_(cand, run.members.back());
+      if (movableDispatches != nullptr) {
+        run.members.push_back(std::move((*movableDispatches)[static_cast<size_t>(next)]));
+      } else {
+        run.members.emplace_back();
+        copyActiveRowDispatchRuns_(cand, run.members.back());
+      }
+      auto rejectNext = [&]() {
+        if (movableDispatches != nullptr) {
+          (*movableDispatches)[static_cast<size_t>(next)] = std::move(run.members.back());
+        }
+        run.members.pop_back();
+      };
       std::vector<LongType> visible = visibleFor(run.first, next);
       if (policy.beforePlan) {
         run.stopReason = policy.beforePlan(run.members, visible, run.first, run.last, next);
         if (!run.stopReason.empty()) {
-          run.members.pop_back();
+          rejectNext();
           break;
         }
       }
       const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(run.members, visible);
       if (!plan.ok()) {
         run.stopReason = plan.rejection;
-        run.members.pop_back();
+        rejectNext();
         break;
       }
-      if (policy.afterPlan) {
+      if (afterPlanMut != nullptr && *afterPlanMut) {
+        run.stopReason = (*afterPlanMut)(run.members, visible, plan, run.first, run.last, next);
+        if (!run.stopReason.empty()) {
+          rejectNext();
+          break;
+        }
+      } else if (policy.afterPlan) {
         run.stopReason = policy.afterPlan(run.members, visible, plan, run.first, run.last, next);
         if (!run.stopReason.empty()) {
-          run.members.pop_back();
+          rejectNext();
           break;
         }
       }
@@ -3353,13 +3389,27 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
       return std::string(engine) + " range admission failed: " + e.what();
     }
   };
-  auto laneCheck = [&](const std::vector<kernelspec::RowDispatch>& candidate, const std::vector<LongType>& visible,
-                       const kernelspec::DispatchRangePlan& plan) -> std::string {
+  auto laneCheckMut = [&](std::vector<kernelspec::RowDispatch>& candidate, std::vector<LongType>& visible,
+                          const kernelspec::DispatchRangePlan& plan) -> std::string {
     if (!check) return "";
     LaneSegmentAdmission admission;
     admission.device = device;
-    admission.members = candidate;
-    admission.published = visible;
+    struct ScopedAdmissionSwap {
+      std::vector<kernelspec::RowDispatch>& dstM;
+      std::vector<kernelspec::RowDispatch>& srcM;
+      std::vector<LongType>& dstV;
+      std::vector<LongType>& srcV;
+      ScopedAdmissionSwap(std::vector<kernelspec::RowDispatch>& dm, std::vector<kernelspec::RowDispatch>& sm,
+                          std::vector<LongType>& dv, std::vector<LongType>& sv)
+          : dstM(dm), srcM(sm), dstV(dv), srcV(sv) {
+        dstM.swap(srcM);
+        dstV.swap(srcV);
+      }
+      ~ScopedAdmissionSwap() {
+        dstM.swap(srcM);
+        dstV.swap(srcV);
+      }
+    } swapGuard(admission.members, candidate, admission.published, visible);
     return check(admission, plan);
   };
 
@@ -3379,7 +3429,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
       wholeWhy = rangeRejection(0, count - 1, members, published);
       if (wholeWhy.empty()) {
         const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(members, published);
-        wholeWhy = plan.ok() ? laneCheck(members, published, plan) : plan.rejection;
+        wholeWhy = plan.ok() ? laneCheckMut(members, published, plan) : plan.rejection;
       }
     }
     if (wholeWhy.empty() || count == 1) {
@@ -3408,11 +3458,13 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   };
   policy.beforePlan = [&](const std::vector<kernelspec::RowDispatch>& candidate, const std::vector<LongType>& visible,
                           int first, int, int next) { return rangeRejection(first, next, candidate, visible); };
-  policy.afterPlan = [&](const std::vector<kernelspec::RowDispatch>& candidate, const std::vector<LongType>& visible,
-                         const kernelspec::DispatchRangePlan& plan, int, int, int) {
-    return laneCheck(candidate, visible, plan);
+  AfterPlanMutFn afterPlanMut = [&](std::vector<kernelspec::RowDispatch>& candidate, std::vector<LongType>& visible,
+                                    const kernelspec::DispatchRangePlan& plan, int, int, int) {
+    return laneCheckMut(candidate, visible, plan);
   };
-  for (DispatchRun& run : planDispatchRunsImpl_(members, rejections, policy, /*populateSingleMemberDispatches=*/false)) {
+  std::vector<kernelspec::RowDispatch>* movableMembers = knownTotal > 0 ? &members : nullptr;
+  for (DispatchRun& run : planDispatchRunsImpl_(members, rejections, policy, /*populateSingleMemberDispatches=*/false,
+                                                movableMembers, &afterPlanMut)) {
     LaneDispatchRun lane;
     lane.first = start + run.first;
     lane.last = start + run.last;
