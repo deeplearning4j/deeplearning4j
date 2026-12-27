@@ -242,6 +242,11 @@ struct OpenEagerBatchRegistry {
   uint64_t nextInFlightId = 1;
 };
 
+// Namespace-scope counter equal to openCount + inFlightCount (and >= it during
+// open<->inFlight transitions under reg.mutex) so hot sync/copy paths can skip
+// openEagerBatches()'s static-init guard + two atomic loads in a single load.
+std::atomic<int> g_totalActiveEagerBatches{0};
+
 OpenEagerBatchRegistry& openEagerBatches() {
   static auto* reg = new OpenEagerBatchRegistry();
   return *reg;
@@ -257,6 +262,7 @@ void releaseInFlightEagerBatchById(uint64_t id) {
       if (it->id == id) {
         reg.inFlight.erase(it);
         reg.inFlightCount.fetch_sub(1, std::memory_order_acq_rel);
+        g_totalActiveEagerBatches.fetch_sub(1, std::memory_order_acq_rel);
         removed = true;
         break;
       }
@@ -282,6 +288,7 @@ void releaseInFlightEagerBatchesByIds(const std::vector<uint64_t>& ids) {
     }
     if (removed > 0) {
       reg.inFlightCount.fetch_sub(removed, std::memory_order_acq_rel);
+      g_totalActiveEagerBatches.fetch_sub(removed, std::memory_order_acq_rel);
     }
   }
   if (removed > 0) reg.cv.notify_all();
@@ -397,6 +404,7 @@ bool flushDetachedEagerBatch(ActiveEagerBatch&& batch, const char* reason = "uns
 
 template <typename Pred, typename InFlightPred>
 void flushMatchingEagerBatches(Pred&& pred, InFlightPred&& inFlightPred, const char* reason) {
+  if (g_totalActiveEagerBatches.load(std::memory_order_acquire) == 0) return;
   auto& reg = openEagerBatches();
   if ((reg.openCount.load(std::memory_order_acquire) == 0 &&
        reg.inFlightCount.load(std::memory_order_acquire) == 0) ||
@@ -502,6 +510,12 @@ bool checkoutEagerBatch(std::thread::id self, int deviceId, VulkanExecutionStrea
     // Always register an in-flight record (including for op #1 / !found) so any
     // concurrent DeallocatorService dbClose / retireAllocation / synchronize
     // waits until this op either parks or flushes before touching its buffers.
+    // Increment g_totalActiveEagerBatches before releasing any matched open slot
+    // so it never transiently hits 0 across an open->inFlight transition.
+    g_totalActiveEagerBatches.fetch_add(1, std::memory_order_release);
+    if (found) {
+      g_totalActiveEagerBatches.fetch_sub(1, std::memory_order_acq_rel);
+    }
     InFlightBatchRecord rec;
     rec.id = reg.nextInFlightId++;
     rec.holderThread = self;
@@ -529,11 +543,13 @@ void parkOpenEagerBatch(ActiveEagerBatch&& batch, uint64_t inFlightId) {
     std::lock_guard<std::mutex> lock(reg.mutex);
     reg.batches.push_back(std::move(batch));
     reg.openCount.fetch_add(1, std::memory_order_release);
+    g_totalActiveEagerBatches.fetch_add(1, std::memory_order_release);
     if (inFlightId != 0) {
       for (auto it = reg.inFlight.begin(); it != reg.inFlight.end(); ++it) {
         if (it->id == inFlightId) {
           reg.inFlight.erase(it);
           reg.inFlightCount.fetch_sub(1, std::memory_order_acq_rel);
+          g_totalActiveEagerBatches.fetch_sub(1, std::memory_order_acq_rel);
           notify = true;
           break;
         }
@@ -546,6 +562,7 @@ void parkOpenEagerBatch(ActiveEagerBatch&& batch, uint64_t inFlightId) {
 }  // namespace
 
 bool vulkanEagerHasOpenBatchOnThisThread() {
+  if (g_totalActiveEagerBatches.load(std::memory_order_relaxed) == 0) return false;
   return openEagerBatches().openCount.load(std::memory_order_relaxed) > 0 && !tlsFlushingEagerBatch;
 }
 
@@ -573,6 +590,7 @@ void vulkanEagerFlushCurrentThreadBatches() {
 
 void vulkanEagerFlushBatchesReferencing(void* ptr) {
   if (ptr == nullptr) return;
+  if (g_totalActiveEagerBatches.load(std::memory_order_acquire) == 0) return;
   auto& reg = openEagerBatches();
   if ((reg.openCount.load(std::memory_order_acquire) == 0 &&
        reg.inFlightCount.load(std::memory_order_acquire) == 0) ||
@@ -587,6 +605,7 @@ void vulkanEagerFlushBatchesReferencing(void* ptr) {
 
 void vulkanEagerFlushBatchesReferencingBuffer(const DataBuffer* buf) {
   if (buf == nullptr) return;
+  if (g_totalActiveEagerBatches.load(std::memory_order_acquire) == 0) return;
   auto& reg = openEagerBatches();
   if ((reg.openCount.load(std::memory_order_acquire) == 0 &&
        reg.inFlightCount.load(std::memory_order_acquire) == 0) ||

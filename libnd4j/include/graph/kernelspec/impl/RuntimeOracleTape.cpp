@@ -23,6 +23,8 @@
 #include <helpers/ContentDigest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <tuple>
 
 namespace sd {
@@ -38,6 +40,81 @@ namespace {
 // eot5: an FP8 call of an op with a per-call legalization policy is admitted on the mode op.fp8CallMode answers for
 // the native call (Fp8LegalizedCall.h slotFp8CallMode); an eot4 tape never asked it, so its admission is stale.
 constexpr const char* kTapeVersion = "eot5";
+
+// Count of threads currently holding a non-null EmissionOracleScope. When zero,
+// boundEmissionOracleTape() and recordEmissionOracle() avoid touching thread-local
+// storage (__emutls_get_address on Android).
+std::atomic<int> g_activeOracleScopeCount{0};
+
+inline uint64_t hashOracleQuery(const std::string& oracle, const std::string& query) {
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : oracle) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  h ^= 0xffULL;
+  h *= 1099511628211ULL;
+  for (unsigned char c : query) {
+    h ^= static_cast<uint64_t>(c);
+    h *= 1099511628211ULL;
+  }
+  h ^= (h >> 33);
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= (h >> 33);
+  return h;
+}
+
+// Open-addressed O(1) index for the process-wide catalogEmissionOracleTape(),
+// guarded by catalogEmissionOracleTape()'s own _mutex inside record().
+// Avoids O(N^2) linear scans over _records without changing EmissionOracleTape's ABI/header.
+struct CatalogOracleHashIndex {
+  std::vector<uint32_t> slots;  // 0 = empty, else (recordIdx + 1)
+  size_t count = 0;
+
+  void rehash(const std::vector<EmissionOracleRecord>& records, size_t existingCount, size_t newCap) {
+    slots.assign(newCap, 0u);
+    const size_t mask = newCap - 1u;
+    for (size_t i = 0; i < existingCount; ++i) {
+      size_t pos = static_cast<size_t>(hashOracleQuery(records[i].oracle, records[i].query)) & mask;
+      while (slots[pos] != 0u) pos = (pos + 1u) & mask;
+      slots[pos] = static_cast<uint32_t>(i + 1u);
+    }
+    count = existingCount;
+  }
+
+  // Returns index into records if found, else SIZE_MAX.
+  size_t find(const std::vector<EmissionOracleRecord>& records, const std::string& oracle,
+              const std::string& query) const {
+    if (slots.empty()) return static_cast<size_t>(-1);
+    const size_t mask = slots.size() - 1u;
+    size_t pos = static_cast<size_t>(hashOracleQuery(oracle, query)) & mask;
+    while (true) {
+      const uint32_t entry = slots[pos];
+      if (entry == 0u) return static_cast<size_t>(-1);
+      const size_t idx = static_cast<size_t>(entry - 1u);
+      if (records[idx].oracle == oracle && records[idx].query == query) return idx;
+      pos = (pos + 1u) & mask;
+    }
+  }
+
+  void insert(const std::vector<EmissionOracleRecord>& records, size_t newIdx) {
+    if (slots.empty()) {
+      rehash(records, newIdx, 1024u);
+    } else if ((count + 1u) * 2u > slots.size()) {
+      rehash(records, newIdx, slots.size() * 2u);
+    }
+    const size_t mask = slots.size() - 1u;
+    size_t pos = static_cast<size_t>(hashOracleQuery(records[newIdx].oracle, records[newIdx].query)) & mask;
+    while (slots[pos] != 0u) pos = (pos + 1u) & mask;
+    slots[pos] = static_cast<uint32_t>(newIdx + 1u);
+    ++count;
+  }
+};
+
+CatalogOracleHashIndex& catalogOracleIndex() {
+  static CatalogOracleHashIndex index;
+  return index;
+}
 
 EmissionOracleTape*& threadTape() {
   static thread_local EmissionOracleTape* tape = nullptr;
@@ -63,6 +140,21 @@ std::string encodeRecords(const std::vector<EmissionOracleRecord>& records) {
 
 void EmissionOracleTape::record(const std::string& oracle, const std::string& query, const std::string& answer) {
   std::lock_guard<std::mutex> lock(_mutex);
+  if (this == &catalogEmissionOracleTape()) {
+    CatalogOracleHashIndex& idx = catalogOracleIndex();
+    const size_t existingIdx = idx.find(_records, oracle, query);
+    if (existingIdx != static_cast<size_t>(-1)) {
+      const EmissionOracleRecord& existing = _records[existingIdx];
+      if (existing.answer == answer) return;
+      const std::string message = "emission-oracle tape: oracle '" + oracle + "' answered query '" + query +
+                                  "' with '" + existing.answer + "', then with '" + answer + "'";
+      THROW_EXCEPTION(message.c_str());
+    }
+    const size_t newIdx = _records.size();
+    _records.push_back(EmissionOracleRecord{oracle, query, answer});
+    idx.insert(_records, newIdx);
+    return;
+  }
   for (const EmissionOracleRecord& existing : _records) {
     if (existing.oracle != oracle || existing.query != query) continue;
     if (existing.answer == answer) return;
@@ -146,13 +238,23 @@ std::string EmissionOracleTape::digest() const {
   return result;
 }
 
-EmissionOracleScope::EmissionOracleScope(EmissionOracleTape* tape) : _previous(threadTape()) { threadTape() = tape; }
+EmissionOracleScope::EmissionOracleScope(EmissionOracleTape* tape) : _previous(threadTape()) {
+  if (tape != nullptr) g_activeOracleScopeCount.fetch_add(1, std::memory_order_release);
+  threadTape() = tape;
+}
 
-EmissionOracleScope::~EmissionOracleScope() { threadTape() = _previous; }
+EmissionOracleScope::~EmissionOracleScope() {
+  if (threadTape() != nullptr) g_activeOracleScopeCount.fetch_sub(1, std::memory_order_acq_rel);
+  threadTape() = _previous;
+}
 
-EmissionOracleTape* boundEmissionOracleTape() { return threadTape(); }
+EmissionOracleTape* boundEmissionOracleTape() {
+  if (g_activeOracleScopeCount.load(std::memory_order_acquire) == 0) return nullptr;
+  return threadTape();
+}
 
 void recordEmissionOracle(const char* oracle, const std::string& query, const std::string& answer) {
+  if (g_activeOracleScopeCount.load(std::memory_order_acquire) == 0) return;
   EmissionOracleTape* tape = threadTape();
   if (tape != nullptr) tape->record(oracle, query, answer);
 }

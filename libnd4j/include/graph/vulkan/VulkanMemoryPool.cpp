@@ -508,7 +508,7 @@ std::atomic<size_t> g_nonHostMappedAllocCount{0};
 
 static_assert(std::is_trivially_copyable<VulkanAllocRecord>::value,
               "VulkanAllocRecord must remain trivially copyable for seqlock resolve cache");
-constexpr size_t kResolveCacheSlots = 512;
+constexpr size_t kResolveCacheSlots = 4096;
 constexpr size_t kAllocRecordWords =
     (sizeof(VulkanAllocRecord) + sizeof(uint64_t) - 1) / sizeof(uint64_t);
 
@@ -3178,7 +3178,7 @@ bool VulkanMemoryPool::resolveRecord(void* ptr, VulkanAllocRecord& record,
       }
       std::atomic_thread_fence(std::memory_order_acquire);
       if (slot.seq.load(std::memory_order_relaxed) == s1 &&
-          g_resolveCacheEpoch.load(std::memory_order_acquire) == curEpoch) {
+          g_resolveCacheEpoch.load(std::memory_order_relaxed) == curEpoch) {
         std::memcpy(&record, buf, sizeof(VulkanAllocRecord));
         byteOffset = 0;
         return true;
@@ -3531,13 +3531,11 @@ bool VulkanMemoryPool::copyDeviceToDeviceAsync(
   VulkanAllocRecord srcRecord;
   VkDeviceSize dstInterior = 0;
   VkDeviceSize srcInterior = 0;
-  bool dstOk = vulkanTryLookupPreResolvedCopyRecord(*this, dstDevice, dstRecord, dstInterior);
-  bool srcOk = vulkanTryLookupPreResolvedCopyRecord(*this, srcDevice, srcRecord, srcInterior);
-  if (!dstOk || !srcOk) {
-    std::lock_guard<std::mutex> rlk(registryMtx_);
-    if (!dstOk) dstOk = resolveRecordLocked(dstDevice, dstRecord, dstInterior);
-    if (dstOk && !srcOk) srcOk = resolveRecordLocked(srcDevice, srcRecord, srcInterior);
-  }
+  bool dstOk = vulkanTryLookupPreResolvedCopyRecord(*this, dstDevice, dstRecord, dstInterior) ||
+               resolveRecord(dstDevice, dstRecord, dstInterior);
+  bool srcOk = dstOk &&
+               (vulkanTryLookupPreResolvedCopyRecord(*this, srcDevice, srcRecord, srcInterior) ||
+                resolveRecord(srcDevice, srcRecord, srcInterior));
   if (!dstOk || !srcOk ||
       dstOffset > dstRecord.logicalSize - dstInterior ||
       bytes > (dstRecord.logicalSize - dstInterior) - dstOffset ||

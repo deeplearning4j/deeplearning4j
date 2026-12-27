@@ -39,6 +39,21 @@ inline bool sameDoubleBits(double a, double b) {
   return ba == bb;
 }
 
+inline bool isDefaultEpilogue(const EpiloguePlanRecord& e) {
+  static const EpiloguePlanRecord kDef{};
+  return e.producer == kDef.producer && e.bias == kDef.bias && e.activation == kDef.activation &&
+         e.residual == kDef.residual && e.clampNan == kDef.clampNan && e.hasBetaTerm == kDef.hasBetaTerm &&
+         e.numerics == kDef.numerics && e.activationNumerics == kDef.activationNumerics &&
+         e.residualNumerics == kDef.residualNumerics && e.pickHazards == kDef.pickHazards &&
+         e.pickNanWinner == kDef.pickNanWinner && e.pickTieWinner == kDef.pickTieWinner &&
+         sameDoubleBits(e.alpha, kDef.alpha) && sameDoubleBits(e.betaTerm, kDef.betaTerm) &&
+         sameDoubleBits(e.activationScale, kDef.activationScale) &&
+         sameDoubleBits(e.activationAlpha, kDef.activationAlpha) &&
+         sameDoubleBits(e.clampLow, kDef.clampLow) && sameDoubleBits(e.clampHigh, kDef.clampHigh) &&
+         sameDoubleBits(e.clampLowCompare, kDef.clampLowCompare) &&
+         sameDoubleBits(e.clampHighCompare, kDef.clampHighCompare);
+}
+
 inline bool isDefaultFusedChain(const graph::FusedChain& chain) {
   static const graph::FusedChain kDef{};
   if (chain.isFusedChainHead != kDef.isFusedChainHead ||
@@ -192,16 +207,37 @@ void ValueTextWriter::flags(const graph::SlotFlags& flags) {
   integer(flags.ltEpilogueResidualSourceIdx);
   integer(flags.ltEpilogueMember);
   const EpiloguePlanRecord& e = flags.ltEpilogue;
-  for (long long value : {static_cast<long long>(e.producer), static_cast<long long>(e.bias),
-                          static_cast<long long>(e.activation), static_cast<long long>(e.residual),
-                          static_cast<long long>(e.clampNan), static_cast<long long>(e.hasBetaTerm),
-                          static_cast<long long>(e.numerics), static_cast<long long>(e.activationNumerics),
-                          static_cast<long long>(e.residualNumerics), static_cast<long long>(e.pickHazards),
-                          static_cast<long long>(e.pickNanWinner), static_cast<long long>(e.pickTieWinner)})
-    integer(value);
-  for (double value : {e.alpha, e.betaTerm, e.activationScale, e.activationAlpha, e.clampLow, e.clampHigh,
-                       e.clampLowCompare, e.clampHighCompare})
-    real(value);
+  if (isDefaultEpilogue(e)) {
+    static const std::string kDefaultEpilogueText = []() {
+      ValueTextWriter w;
+      const EpiloguePlanRecord def{};
+      for (long long value : {static_cast<long long>(def.producer), static_cast<long long>(def.bias),
+                              static_cast<long long>(def.activation), static_cast<long long>(def.residual),
+                              static_cast<long long>(def.clampNan), static_cast<long long>(def.hasBetaTerm),
+                              static_cast<long long>(def.numerics), static_cast<long long>(def.activationNumerics),
+                              static_cast<long long>(def.residualNumerics), static_cast<long long>(def.pickHazards),
+                              static_cast<long long>(def.pickNanWinner), static_cast<long long>(def.pickTieWinner)})
+        w.integer(value);
+      for (double value : {def.alpha, def.betaTerm, def.activationScale, def.activationAlpha, def.clampLow,
+                           def.clampHigh, def.clampLowCompare, def.clampHighCompare})
+        w.real(value);
+      std::string out = w.str();
+      out.push_back(' ');
+      return out;
+    }();
+    _out.append(kDefaultEpilogueText);
+  } else {
+    for (long long value : {static_cast<long long>(e.producer), static_cast<long long>(e.bias),
+                            static_cast<long long>(e.activation), static_cast<long long>(e.residual),
+                            static_cast<long long>(e.clampNan), static_cast<long long>(e.hasBetaTerm),
+                            static_cast<long long>(e.numerics), static_cast<long long>(e.activationNumerics),
+                            static_cast<long long>(e.residualNumerics), static_cast<long long>(e.pickHazards),
+                            static_cast<long long>(e.pickNanWinner), static_cast<long long>(e.pickTieWinner)})
+      integer(value);
+    for (double value : {e.alpha, e.betaTerm, e.activationScale, e.activationAlpha, e.clampLow, e.clampHigh,
+                         e.clampLowCompare, e.clampHighCompare})
+      real(value);
+  }
   integer(e.activationPending);
   integer(e.activationPendingSlot);
   integer(e.residualPendingSlot);
@@ -251,11 +287,21 @@ void ValueTextWriter::device(const DeviceProfile& device) {
     DeviceProfile profile;
     std::string encoded;
   };
-  thread_local CachedDeviceText cache[4];
-  thread_local size_t nextSlot = 0;
+  struct DeviceTextCacheTls {
+    CachedDeviceText cache[4];
+    size_t nextSlot = 0;
+    size_t lastHit = 0;
+  };
+  thread_local DeviceTextCacheTls tls;
+  if (tls.cache[tls.lastHit].valid && deviceProfileTextEqual(tls.cache[tls.lastHit].profile, device)) {
+    _out.append(tls.cache[tls.lastHit].encoded);
+    return;
+  }
   for (size_t i = 0; i < 4; ++i) {
-    if (cache[i].valid && deviceProfileTextEqual(cache[i].profile, device)) {
-      _out.append(cache[i].encoded);
+    if (i == tls.lastHit) continue;
+    if (tls.cache[i].valid && deviceProfileTextEqual(tls.cache[i].profile, device)) {
+      tls.lastHit = i;
+      _out.append(tls.cache[i].encoded);
       return;
     }
   }
@@ -292,15 +338,17 @@ void ValueTextWriter::device(const DeviceProfile& device) {
     text(api.name);
     integer(api.revision);
   }
-  CachedDeviceText& dst = cache[nextSlot & 3u];
-  ++nextSlot;
+  const size_t slotIdx = tls.nextSlot & 3u;
+  ++tls.nextSlot;
+  CachedDeviceText& dst = tls.cache[slotIdx];
   dst.profile = device;
   dst.encoded.assign(_out.data() + startPos, _out.size() - startPos);
   dst.valid = true;
+  tls.lastHit = slotIdx;
 }
 
 void ValueTextWriter::slot(const SlotDescriptor& slot) {
-  if (_out.capacity() < _out.size() + 1024u) _out.reserve(_out.size() + 1024u);
+  if (_out.capacity() < _out.size() + 2048u) _out.reserve(_out.size() + 2048u);
   integer(slot.opHash);
   integer(slot.legacyFamily);
   integer(slot.legacyOpNum);
