@@ -17137,7 +17137,7 @@ bool NativeDynamicShapePlan::resegmentForFreeze(bool allowCaptureMemoryBudget, b
               if (outIdx < 0 || outIdx >= totalOutputSlots_) continue;
               NDArray* liveOut = outputSlots_ != nullptr ? outputSlots_[outIdx] : nullptr;
               if (liveOut == nullptr) continue;
-              if (liveOut->offset() != 0) {
+              if (liveOut->offset() < 0) {
                 unchangedSegmentation = false;
                 break;
               }
