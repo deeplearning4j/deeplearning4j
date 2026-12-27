@@ -3565,9 +3565,238 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheKernel(
     }
 }
 
+// 4-pass 256-bin radix topK threshold finder in shared memory (replaces 32-pass global binary search:
+// 8x fewer passes, zero maskRow reads during selection, 100% bit-identical to 32-step binary search).
+SD_DEVICE SD_INLINE uint32_t dsaRadixTopKThreshold(
+    const uint32_t* __restrict__ ordRow, LongType Tk, int topK,
+    uint32_t* __restrict__ sHist, uint32_t& sPrefix, int& sRemK) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        sPrefix = 0u;
+        sRemK = topK;
+    }
+    __syncthreads();
+    uint32_t prefixMask = 0u;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        sHist[tid] = 0u;
+        sHist[tid + 128] = 0u;
+        __syncthreads();
+        const uint32_t curPrefix = sPrefix;
+        for (LongType k = tid; k < Tk; k += 128) {
+            const uint32_t ord = ordRow[k];
+            if (ord != 0u && (ord & prefixMask) == curPrefix) {
+                atomicAdd(&sHist[(ord >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int running = 0;
+            const int rem = sRemK;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int c = static_cast<int>(sHist[b]);
+                if (running + c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    sRemK = rem - running;
+                    break;
+                }
+                running += c;
+            }
+            sPrefix = curPrefix | (chosen << shift);
+        }
+        __syncthreads();
+        prefixMask |= (0xFFu << shift);
+    }
+    return sPrefix;
+}
+
+// Round 131: sm_80+ BF16 Tensor Core (mma.sync.aligned.m16n8k16) + 4-pass 256-bin Radix Select
+// for DSA lightning indexer (BFLOAT16 Q & K, Hidx <= 64, Didx <= 128).
+// Loads each 32-key K tile ONCE coalesced into SMEM (64x fewer K DRAM loads), skips fully-masked
+// causal tiles, computes Q[Hidx,Didx] @ K[32,Didx]^T via Tensor Cores with FP32 accumulation,
+// warp-reduces weighted ReLU scores across heads, and finds exact topK threshold in 4 radix passes.
+SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
+    const void* __restrict__ qBuf,
+    const void* __restrict__ kCacheBuf,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const float* __restrict__ causalMask, bool maskHasBatch,
+    float* __restrict__ scoresScratch,
+    float* __restrict__ effOutBuf,
+    LongType B, LongType Tq, LongType Hidx, LongType Didx, LongType Tk,
+    int topK, float wScale, float maskFill) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    extern __shared__ uint32_t sRaw[];
+    __shared__ int sAnyValid;
+    __shared__ int sBlockCount;
+    __shared__ uint32_t sPrefix;
+    __shared__ int sRemK;
+
+    const LongType bq = static_cast<LongType>(blockIdx.x);
+    if (bq >= B * Tq) return;
+    const LongType b = bq / Tq;
+    const LongType q = bq % Tq;
+    const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
+    const float* maskRow = causalMask + mBase;
+    uint32_t* ordRow = reinterpret_cast<uint32_t*>(scoresScratch + bq * Tk);
+    float* outRow = effOutBuf + bq * Tk;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    if (topK <= 0) {
+        for (LongType k = tid; k < Tk; k += 128) {
+            outRow[k] = maskRow[k];
+        }
+        return;
+    }
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group = lane >> 2;
+    const int member = lane & 3;
+    const int hPad = static_cast<int>(((Hidx + 15) / 16) * 16);
+    const int dPad = static_cast<int>(((Didx + 15) / 16) * 16);
+    const int dStride = dPad + 8;
+
+    float* sW = reinterpret_cast<float*>(sRaw);
+    float* sMask = sW + 64;
+    uint16_t* sQ = reinterpret_cast<uint16_t*>(sMask + 32);
+    uint16_t* sK = sQ + hPad * dStride;
+
+    if (tid < 64) {
+        sW[tid] = (tid < Hidx) ? (moeLoadFloat(wBuf, wTypeCode, bq * Hidx + tid) * wScale) : 0.0f;
+    }
+    const uint16_t* qPtr = reinterpret_cast<const uint16_t*>(qBuf) + bq * Hidx * Didx;
+    for (int h = warp; h < hPad; h += 4) {
+        uint16_t* dst = sQ + h * dStride;
+        if (h < Hidx) {
+            const uint16_t* src = qPtr + static_cast<LongType>(h) * Didx;
+            for (int d = lane; d < dPad; d += 32) {
+                dst[d] = (d < Didx) ? __ldg(src + d) : 0u;
+            }
+        } else {
+            for (int d = lane; d < dPad; d += 32) dst[d] = 0u;
+        }
+    }
+    __syncthreads();
+
+    int localValid = 0;
+    const int kLocalBase = warp * 8;
+    const uint16_t* kCacheBatch = reinterpret_cast<const uint16_t*>(kCacheBuf) + b * Tk * Didx;
+
+    for (LongType kBase = 0; kBase < Tk; kBase += 32) {
+        if (tid < 32) {
+            const LongType k = kBase + tid;
+            const float cm = (k < Tk) ? maskRow[k] : maskFill;
+            sMask[tid] = cm;
+            const bool isValid = (k < Tk) && (cm > -1.0e4f);
+            if (isValid) ++localValid;
+            const unsigned maskBits = __ballot_sync(0xffffffffu, isValid);
+            if (tid == 0) sAnyValid = (maskBits != 0u) ? 1 : 0;
+        }
+        __syncthreads();
+
+        if (!sAnyValid) {
+            if (tid < 32 && kBase + tid < Tk) {
+                ordRow[kBase + tid] = 0u;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        for (int kr = warp; kr < 32; kr += 4) {
+            uint16_t* dst = sK + kr * dStride;
+            if (kBase + kr < Tk && sMask[kr] > -1.0e4f) {
+                const uint16_t* src = kCacheBatch + (kBase + kr) * Didx;
+                for (int d = lane; d < dPad; d += 32) {
+                    dst[d] = (d < Didx) ? __ldg(src + d) : 0u;
+                }
+            } else {
+                for (int d = lane; d < dPad; d += 32) dst[d] = 0u;
+            }
+        }
+        __syncthreads();
+
+        float s0 = 0.0f;
+        float s1 = 0.0f;
+        for (int hBase = 0; hBase < hPad; hBase += 16) {
+            float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            for (int d16 = 0; d16 < dPad; d16 += 16) {
+                const int kOff0 = d16 + member * 2;
+                const int kOff1 = kOff0 + 8;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(sQ + (hBase + group) * dStride + kOff0);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(sQ + (hBase + group + 8) * dStride + kOff0);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(sQ + (hBase + group) * dStride + kOff1);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(sQ + (hBase + group + 8) * dStride + kOff1);
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(sK + (kLocalBase + group) * dStride + kOff0);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sK + (kLocalBase + group) * dStride + kOff1);
+                moeMmaM16N8K16Bf16(acc, a0, a1, a2, a3, b0, b1);
+            }
+            const float w0 = sW[hBase + group];
+            const float w1 = sW[hBase + group + 8];
+            if (acc[0] > 0.0f) s0 = fmaf(w0, acc[0], s0);
+            if (acc[2] > 0.0f) s0 = fmaf(w1, acc[2], s0);
+            if (acc[1] > 0.0f) s1 = fmaf(w0, acc[1], s1);
+            if (acc[3] > 0.0f) s1 = fmaf(w1, acc[3], s1);
+        }
+
+        s0 += __shfl_down_sync(0xffffffffu, s0, 16);
+        s1 += __shfl_down_sync(0xffffffffu, s1, 16);
+        s0 += __shfl_down_sync(0xffffffffu, s0, 8);
+        s1 += __shfl_down_sync(0xffffffffu, s1, 8);
+        s0 += __shfl_down_sync(0xffffffffu, s0, 4);
+        s1 += __shfl_down_sync(0xffffffffu, s1, 4);
+
+        if (group == 0) {
+            const int kl0 = kLocalBase + member * 2;
+            const int kl1 = kl0 + 1;
+            if (kBase + kl0 < Tk) {
+                const float cm0 = sMask[kl0];
+                if (cm0 > -1.0e4f) {
+                    const uint32_t o0 = dsaFloatToOrdered(cm0 + s0);
+                    ordRow[kBase + kl0] = o0 ? o0 : 1u;
+                } else {
+                    ordRow[kBase + kl0] = 0u;
+                }
+            }
+            if (kBase + kl1 < Tk) {
+                const float cm1 = sMask[kl1];
+                if (cm1 > -1.0e4f) {
+                    const uint32_t o1 = dsaFloatToOrdered(cm1 + s1);
+                    ordRow[kBase + kl1] = o1 ? o1 : 1u;
+                } else {
+                    ordRow[kBase + kl1] = 0u;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp == 0) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
+        }
+        if (lane == 0) sBlockCount = localValid;
+    }
+    __syncthreads();
+
+    if (sBlockCount <= topK) {
+        for (LongType k = tid; k < Tk; k += 128) {
+            const float cm = maskRow[k];
+            outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
+        }
+        return;
+    }
+
+    const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, Tk, topK, sRaw, sPrefix, sRemK);
+    for (LongType k = tid; k < Tk; k += 128) {
+        const uint32_t ord = ordRow[k];
+        outRow[k] = (ord != 0u && ord >= kthOrd) ? maskRow[k] : maskFill;
+    }
+#endif
+}
+
 // One 128-thread block per (b, q): computes score[k] = causalMask[k] + sum_h w[h]*ReLU(Q[h].K[k])
-// into scoresScratch[bq * Tk + k], then finds exact kthVal via 32-step bit-exact floatToOrdered
-// parallel binary search (zero sorting buffer, arbitrary topK up to 131072+, STACK:0!).
+// into ordRow[k] (ordered uint32, 0u for masked), then finds exact kthOrd via 4-pass 256-bin radix select.
 SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     const void* __restrict__ qBuf, int qTypeCode,
     const void* __restrict__ kCacheBuf, int kTypeCode,
@@ -3580,6 +3809,9 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     extern __shared__ float sDyn[];
     __shared__ int sWarpCount[4];
     __shared__ int sBlockCount;
+    __shared__ uint32_t sHist[256];
+    __shared__ uint32_t sPrefix;
+    __shared__ int sRemK;
 
     const LongType bq = static_cast<LongType>(blockIdx.x);
     if (bq >= B * Tq) return;
@@ -3587,7 +3819,7 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     const LongType q = bq % Tq;
     const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
     const float* maskRow = causalMask + mBase;
-    float* scoreRow = scoresScratch + bq * Tk;
+    uint32_t* ordRow = reinterpret_cast<uint32_t*>(scoresScratch + bq * Tk);
     float* outRow = effOutBuf + bq * Tk;
 
     if (topK <= 0) {
@@ -3617,7 +3849,7 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
         const float cm = maskRow[k];
         if (cm <= -1.0e4f) {
-            scoreRow[k] = maskFill;
+            ordRow[k] = 0u;
             continue;
         }
         ++localValid;
@@ -3639,7 +3871,8 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
             }
             if (dot > 0.0f) s = fmaf(sW[h], dot, s);
         }
-        scoreRow[k] = s;
+        const uint32_t o = dsaFloatToOrdered(s);
+        ordRow[k] = o ? o : 1u;
     }
 
     // Block sum of valid count
@@ -3664,39 +3897,10 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
         return;
     }
 
-    // Pass 2: 32-step bit-exact binary search on floatToOrdered(score) for the topK-th largest valid score
-    uint32_t lo = 0u;
-    uint32_t hi = 0xFFFFFFFFu;
-    for (int iter = 0; iter < 32; ++iter) {
-        const uint32_t diff = hi - lo;
-        const uint32_t mid = lo + (diff >> 1) + (diff & 1u);
-        int localGe = 0;
-        for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
-            if (maskRow[k] > -1.0e4f && dsaFloatToOrdered(scoreRow[k]) >= mid) {
-                ++localGe;
-            }
-        }
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            localGe += __shfl_down_sync(0xffffffffu, localGe, offset);
-        }
-        if (lane == 0) sWarpCount[warpId] = localGe;
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            sBlockCount = sWarpCount[0] + sWarpCount[1] + sWarpCount[2] + sWarpCount[3];
-        }
-        __syncthreads();
-        if (sBlockCount >= topK) {
-            lo = mid;
-        } else {
-            hi = mid - 1u;
-        }
-    }
-
-    const float kthVal = dsaOrderedToFloat(lo);
+    const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, Tk, topK, sHist, sPrefix, sRemK);
     for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
-        const float cm = maskRow[k];
-        outRow[k] = (cm > -1.0e4f && scoreRow[k] >= kthVal) ? cm : maskFill;
+        const uint32_t ord = ordRow[k];
+        outRow[k] = (ord != 0u && ord >= kthOrd) ? maskRow[k] : maskFill;
     }
 }
 
@@ -4025,18 +4229,38 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
         THROW_EXCEPTION("dsaLightningIndexer CUDA: failed to allocate scores scratch slab");
     }
 
-    const bool useSmemQ = (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) <= 8192);
-    const size_t smemBytes = (static_cast<size_t>(Hidx) + (useSmemQ ? static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) : 0)) * sizeof(float);
+    const int qTypeCode = moeFloatTypeCode(idxQ->dataType());
+    const int kTypeCode = moeFloatTypeCode(qsaKCacheOut->dataType());
+    const int wTypeCode = moeFloatTypeCode(idxW->dataType());
     const bool maskHasBatch = (causalMask->sizeAt(0) == B);
 
-    dsaScoreAndTopkMaskKernel<<<static_cast<unsigned int>(B * Tq), 128, smemBytes, stream>>>(
-        idxQ->specialBuffer(), moeFloatTypeCode(idxQ->dataType()),
-        qsaKCacheOut->specialBuffer(), moeFloatTypeCode(qsaKCacheOut->dataType()),
-        idxW->specialBuffer(), moeFloatTypeCode(idxW->dataType()),
-        reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
-        scoresScratch,
-        reinterpret_cast<float*>(effectiveMask->specialBuffer()),
-        B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, useSmemQ);
+    if (moeDeviceHasAmpereOrNewer(deviceId) && qTypeCode == 2 && kTypeCode == 2 &&
+        Hidx > 0 && Hidx <= 64 && Didx > 0 && Didx <= 128) {
+        const size_t hPad = static_cast<size_t>(((Hidx + 15) / 16) * 16);
+        const size_t dPad = static_cast<size_t>(((Didx + 15) / 16) * 16);
+        const size_t dStride = dPad + 8;
+        const size_t tcSmemBytes = std::max<size_t>(
+            1024u, (64u + 32u) * sizeof(float) + (hPad + 32u) * dStride * sizeof(uint16_t));
+        dsaScoreAndTopkMaskTcKernel<<<static_cast<unsigned int>(B * Tq), 128, tcSmemBytes, stream>>>(
+            idxQ->specialBuffer(),
+            qsaKCacheOut->specialBuffer(),
+            idxW->specialBuffer(), wTypeCode,
+            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+            scoresScratch,
+            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill);
+    } else {
+        const bool useSmemQ = (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) <= 8192);
+        const size_t smemBytes = (static_cast<size_t>(Hidx) + (useSmemQ ? static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) : 0)) * sizeof(float);
+        dsaScoreAndTopkMaskKernel<<<static_cast<unsigned int>(B * Tq), 128, smemBytes, stream>>>(
+            idxQ->specialBuffer(), qTypeCode,
+            qsaKCacheOut->specialBuffer(), kTypeCode,
+            idxW->specialBuffer(), wTypeCode,
+            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+            scoresScratch,
+            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, useSmemQ);
+    }
 
     DebugHelper::checkGlobalErrorCode("dsaLightningIndexer failed");
     NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask},

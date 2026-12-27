@@ -794,7 +794,7 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
     }
     return Status::OK;
   }
-  if (tadLength <= 1024) {
+  if (tadLength <= 2048) {
     const int sortSize = static_cast<int>(topKNextPow2(tadLength));
     const size_t bitonicSmem = static_cast<size_t>(sortSize) * (sizeof(uint64_t) + sizeof(int32_t));
     topKSharedBitonicRowsCuda<X, Y><<<static_cast<unsigned int>(blocks), 256u, bitonicSmem, *stream>>>(

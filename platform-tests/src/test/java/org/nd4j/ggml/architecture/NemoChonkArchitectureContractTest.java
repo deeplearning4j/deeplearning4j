@@ -621,6 +621,120 @@ public class NemoChonkArchitectureContractTest {
     }
 
     @Test
+    @DisplayName("Round 131: DsaLightningIndexer BF16 Tensor Core + 4-pass 256-bin radix topK & top_k<=2048 bitonic parity")
+    void testRound131DsaBf16TcRadixAndTopK2048Parity() {
+        java.util.Random rng = new java.util.Random(131L);
+        int B = 1, Tq = 48, Hidx = 32, Didx = 128, Tk = 256, cachePos = 128, topK = 64;
+        float wScale = (float) (1.0 / Math.sqrt((double) Hidx * Didx));
+        float maskFill = -1.0e9f;
+
+        float[] qRaw = new float[B * Tq * Hidx * Didx];
+        float[] kRaw = new float[B * Tq * Didx];
+        float[] wRaw = new float[B * Tq * Hidx];
+        float[] pRaw = new float[B * Tk * Didx];
+        for (int i = 0; i < qRaw.length; i++) qRaw[i] = (float) ((rng.nextDouble() - 0.5) * 1.5);
+        for (int i = 0; i < kRaw.length; i++) kRaw[i] = (float) ((rng.nextDouble() - 0.5) * 1.5);
+        for (int i = 0; i < wRaw.length; i++) wRaw[i] = (float) (rng.nextDouble() * 0.5 + 0.1);
+        for (int i = 0; i < pRaw.length; i++) pRaw[i] = (float) ((rng.nextDouble() - 0.5) * 1.5);
+
+        INDArray idxQ = Nd4j.createFromArray(qRaw).reshape('c', B, Tq, Hidx, Didx).castTo(DataType.BFLOAT16);
+        INDArray idxK = Nd4j.createFromArray(kRaw).reshape('c', B, Tq, Didx).castTo(DataType.BFLOAT16);
+        INDArray idxW = Nd4j.createFromArray(wRaw).reshape('c', B, Tq, Hidx).castTo(DataType.BFLOAT16);
+        INDArray pastK = Nd4j.createFromArray(pRaw).reshape('c', B, Tk, Didx).castTo(DataType.BFLOAT16);
+        float[] cmData = new float[Tq * Tk];
+        for (int q = 0; q < Tq; q++) {
+            for (int k = 0; k < Tk; k++) {
+                cmData[q * Tk + k] = (k <= cachePos + q) ? 0.0f : maskFill;
+            }
+        }
+        INDArray causalMask = Nd4j.create(cmData, new long[]{1, 1, Tq, Tk}, 'c');
+        INDArray posScalar = Nd4j.scalar(DataType.INT64, cachePos);
+
+        INDArray[] outs = Nd4j.exec(new DsaLightningIndexer(
+                idxQ, idxK, idxW, pastK, causalMask, posScalar, topK, wScale, maskFill));
+        float[] qBf = idxQ.castTo(DataType.FLOAT).dup('c').data().asFloat();
+        float[] wBf = idxW.castTo(DataType.FLOAT).dup('c').data().asFloat();
+        float[] kOutArr = outs[0].castTo(DataType.FLOAT).dup('c').data().asFloat();
+        float[] maskOutArr = outs[1].dup('c').data().asFloat();
+
+        for (int q = 0; q < Tq; q++) {
+            float[] sc = new float[Tk];
+            float[] valid = new float[cachePos + q + 1];
+            int nValid = 0;
+            for (int k = 0; k < Tk; k++) {
+                float cm = cmData[q * Tk + k];
+                if (cm <= -1.0e4f) {
+                    sc[k] = maskFill;
+                    continue;
+                }
+                float s = cm;
+                for (int h = 0; h < Hidx; h++) {
+                    float dot = 0.0f;
+                    int qOff = (q * Hidx + h) * Didx;
+                    int kOff = k * Didx;
+                    for (int d = 0; d < Didx; d++) dot += qBf[qOff + d] * kOutArr[kOff + d];
+                    if (dot > 0.0f) s += (wBf[q * Hidx + h] * wScale) * dot;
+                }
+                sc[k] = s;
+                valid[nValid++] = s;
+            }
+            Arrays.sort(valid, 0, nValid);
+            float kthVal = valid[nValid - topK];
+            int kept = 0;
+            int mismatches = 0;
+            for (int k = 0; k < Tk; k++) {
+                boolean expKeep = (cmData[q * Tk + k] > -1.0e4f) && (sc[k] >= kthVal);
+                boolean gotKeep = maskOutArr[q * Tk + k] > -1.0e4f;
+                if (gotKeep) kept++;
+                if (expKeep != gotKeep && Math.abs(sc[k] - kthVal) > 1e-3f) mismatches++;
+            }
+            assertEquals(0, mismatches, "BF16 TC DSA mask mismatches at q=" + q);
+            assertEquals(topK, kept, "BF16 TC DSA kept count at q=" + q);
+        }
+
+        // 2. Verify top_k <= 2048 (n=1536, k=128, both unsorted and sorted — Qwen4 QSA kvLen=6144!)
+        int rows = 16, width = 1536, kSel = 128;
+        float[] tkRaw = new float[rows * width];
+        for (int i = 0; i < tkRaw.length; i++) tkRaw[i] = (float) ((rng.nextDouble() - 0.5) * 10.0);
+        INDArray tkIn = Nd4j.createFromArray(tkRaw).reshape('c', rows, width);
+        for (boolean sorted : new boolean[]{false, true}) {
+            INDArray vals = Nd4j.createUninitialized(DataType.FLOAT, new long[]{rows, kSel}, 'c');
+            INDArray idxs = Nd4j.createUninitialized(DataType.INT64, new long[]{rows, kSel}, 'c');
+            Nd4j.exec(org.nd4j.linalg.api.ops.DynamicCustomOp.builder("top_k")
+                    .addInputs(tkIn)
+                    .addOutputs(vals, idxs)
+                    .addIntegerArguments(kSel)
+                    .addBooleanArguments(sorted)
+                    .build());
+            float[] gotV = vals.data().asFloat();
+            long[] gotI = idxs.data().asLong();
+            for (int r = 0; r < rows; r++) {
+                Integer[] ord = new Integer[width];
+                for (int c = 0; c < width; c++) ord[c] = c;
+                final int rr = r;
+                Arrays.sort(ord, (a, b) -> {
+                    int cmp = Float.compare(tkRaw[rr * width + b], tkRaw[rr * width + a]);
+                    return cmp != 0 ? cmp : Integer.compare(a, b);
+                });
+                if (sorted) {
+                    for (int j = 0; j < kSel; j++) {
+                        assertEquals(ord[j].longValue(), gotI[r * kSel + j], "top_k 1536 sorted idx r=" + r + " j=" + j);
+                        assertEquals(tkRaw[r * width + ord[j]], gotV[r * kSel + j], 0.0f);
+                    }
+                } else {
+                    int[] topSet = new int[kSel];
+                    for (int j = 0; j < kSel; j++) topSet[j] = ord[j];
+                    Arrays.sort(topSet);
+                    for (int j = 0; j < kSel; j++) {
+                        assertEquals((long) topSet[j], gotI[r * kSel + j], "top_k 1536 unsorted idx r=" + r + " j=" + j);
+                        assertEquals(tkRaw[r * width + topSet[j]], gotV[r * kSel + j], 0.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     @DisplayName("GdpPrepareInputs and GdpGatedRmsNorm match reference across r=3 Householder steps and decay clamping")
     void gdpPrepareAndGatedRmsNormExact() {
         final int B = 2, L = 3, H = 4, Dk = 32, Dv = 64, r = 3;
