@@ -104,6 +104,7 @@ static inline const char* lastErrorMessage() {
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -151,6 +152,7 @@ struct sdx_context {
   // Public context input index -> full plan input index and inverse mapping.
   std::vector<int> public_to_plan_input;
   std::vector<int> plan_to_public_input;
+  std::unordered_map<std::string, int32_t> plan_input_index_by_name;
   // Borrowed model-owned NDArrays, indexed in full plan input order. The model
   // is required to outlive this context.
   std::vector<sd::NDArray*> bound_model_inputs;
@@ -1418,10 +1420,14 @@ static sdx_status_t createContextInternal(
   context->bound_model_inputs.resize(planInputCount, nullptr);
   context->plan_to_public_input.resize(planInputCount, -1);
   context->public_to_plan_input.reserve(planInputCount);
+  context->plan_input_index_by_name.reserve(planInputCount);
 
   for (int planIndex = 0; planIndex < context->plan_num_inputs; ++planIndex) {
     sd::NDArray* bound = nullptr;
     const char* inputName = getPlanExternalInputName(planHandle, planIndex);
+    if (inputName != nullptr && inputName[0] != '\0') {
+      context->plan_input_index_by_name.emplace(inputName, static_cast<int32_t>(planIndex));
+    }
     if (bind_model_parameters && inputName != nullptr) {
       bound = getLoadedModelVariable(model->model_handle, inputName);
     }
@@ -2554,6 +2560,10 @@ int32_t contextPlanInputIndex(
   if (context == nullptr || context->plan_handle == nullptr ||
       inputName.empty()) {
     return -1;
+  }
+  if (!context->plan_input_index_by_name.empty()) {
+    const auto it = context->plan_input_index_by_name.find(inputName);
+    return it != context->plan_input_index_by_name.end() ? it->second : -1;
   }
   for (int32_t i = 0; i < context->plan_num_inputs; ++i) {
     const char* candidate = getPlanExternalInputName(context->plan_handle, i);

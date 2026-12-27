@@ -96,6 +96,14 @@ function(setup_vulkan_build)
         ${CMAKE_DL_LIBS}
     )
 
+    if((ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux") AND NOT SD_SANITIZE)
+        # Bind intra-DSO function calls inside libnd4jvulkan.so directly at link
+        # time instead of routing ~28k internal calls through .plt/.got.plt.
+        # Keeps data/RTTI/vtable semantics untouched while removing ~8% PLT
+        # trampoline overhead and tens of thousands of BIND_NOW relocations.
+        target_link_options(${MAIN_LIB_NAME} PRIVATE "LINKER:-Bsymbolic-functions")
+    endif()
+
     # Shared compiler packages are staged beside the backend. MinGW Vulkan uses
     # the upstream static MLIR-to-SPIR-V graph, so it has no compiler DLLs to
     # stage and no runtime dependency on MLIRExecutionEngineShared.

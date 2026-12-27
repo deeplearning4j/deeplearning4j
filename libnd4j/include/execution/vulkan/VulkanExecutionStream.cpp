@@ -52,6 +52,29 @@ extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
 
 namespace {
 
+constexpr int kFastActiveStreamCap = 8;
+std::atomic<uint64_t> g_activeStreamSeq{0};
+std::atomic<int> g_fastActiveStreamCount{0};
+std::atomic<const VulkanExecutionStream*> g_fastActiveStreams[kFastActiveStreamCap];
+
+// Must be called while holding VulkanExecutionStream::registryMutex_.
+void publishActiveStreamSnapshotLocked(
+    const std::unordered_set<VulkanExecutionStream*>& active) {
+  const uint64_t seq = g_activeStreamSeq.load(std::memory_order_relaxed);
+  g_activeStreamSeq.store(seq + 1ULL, std::memory_order_release);
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+  if (active.size() <= static_cast<size_t>(kFastActiveStreamCap)) {
+    int i = 0;
+    for (const VulkanExecutionStream* s : active) {
+      g_fastActiveStreams[i++].store(s, std::memory_order_relaxed);
+    }
+    g_fastActiveStreamCount.store(i, std::memory_order_relaxed);
+  } else {
+    g_fastActiveStreamCount.store(-1, std::memory_order_relaxed);
+  }
+  g_activeStreamSeq.store(seq + 2ULL, std::memory_order_release);
+}
+
 // Coalesced transfer batch for consecutive deferrable H2D (vkCmdUpdateBuffer) and
 // same-device D2D (vkCmdCopyBuffer) operations inside a thread's active deferred
 // submission window. Collapses ~52 one-shot transfer VkCommandBuffers + ~156
@@ -545,6 +568,7 @@ VulkanExecutionStream* VulkanExecutionStream::create(int deviceId) {
   std::lock_guard<std::mutex> guard(registryMutex_);
   allStreams_.insert(result);
   activeStreams_.insert(result);
+  publishActiveStreamSnapshotLocked(activeStreams_);
   ownedStreams_.push_back(result);
   return result;
 }
@@ -558,6 +582,7 @@ VulkanExecutionStream* VulkanExecutionStream::createBackendOwned(int deviceId) {
   std::lock_guard<std::mutex> guard(registryMutex_);
   allStreams_.insert(result);
   activeStreams_.insert(result);
+  publishActiveStreamSnapshotLocked(activeStreams_);
   ownedStreams_.push_back(result);
   return result;
 }
@@ -588,6 +613,7 @@ bool VulkanExecutionStream::destroy(VulkanExecutionStream* stream) {
     std::lock_guard<std::mutex> guard(registryMutex_);
     stream->active_ = false;
     activeStreams_.erase(stream);
+    publishActiveStreamSnapshotLocked(activeStreams_);
     allStreams_.erase(stream);
     retiredStreams_.erase(
         std::remove(retiredStreams_.begin(), retiredStreams_.end(), stream),
@@ -786,6 +812,7 @@ VulkanExecutionStream* VulkanExecutionStream::defaultExecution(int deviceId) {
   }
   allStreams_.insert(created);
   activeStreams_.insert(created);
+  publishActiveStreamSnapshotLocked(activeStreams_);
   ownedStreams_.push_back(created);
   defaultExecutionStreams_[deviceId] = created;
   return created;
@@ -803,6 +830,7 @@ VulkanExecutionStream* VulkanExecutionStream::defaultCopy(int deviceId) {
   }
   allStreams_.insert(created);
   activeStreams_.insert(created);
+  publishActiveStreamSnapshotLocked(activeStreams_);
   ownedStreams_.push_back(created);
   defaultCopyStreams_[deviceId] = created;
   return created;
@@ -853,6 +881,7 @@ void VulkanExecutionStream::destroyAll() {
     std::lock_guard<std::mutex> guard(registryMutex_);
     for (auto* stream : allStreams_) stream->active_ = false;
     activeStreams_.clear();
+    publishActiveStreamSnapshotLocked(activeStreams_);
     allStreams_.clear();
     retiredStreams_.clear();
     defaultExecutionStreams_.clear();
@@ -868,6 +897,23 @@ void VulkanExecutionStream::destroyAll() {
 }
 
 bool VulkanExecutionStream::isActive() const {
+  const uint64_t seq1 = g_activeStreamSeq.load(std::memory_order_acquire);
+  if ((seq1 & 1ULL) == 0ULL) {
+    const int count = g_fastActiveStreamCount.load(std::memory_order_relaxed);
+    if (count >= 0 && count <= kFastActiveStreamCap) {
+      bool found = false;
+      for (int i = 0; i < count; ++i) {
+        if (g_fastActiveStreams[i].load(std::memory_order_relaxed) == this) {
+          found = true;
+          break;
+        }
+      }
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (g_activeStreamSeq.load(std::memory_order_relaxed) == seq1) {
+        return found;
+      }
+    }
+  }
   std::lock_guard<std::mutex> guard(registryMutex_);
   return activeStreams_.find(const_cast<VulkanExecutionStream*>(this)) != activeStreams_.end();
 }
