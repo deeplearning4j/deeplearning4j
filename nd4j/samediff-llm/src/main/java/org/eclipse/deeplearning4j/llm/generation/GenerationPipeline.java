@@ -3309,7 +3309,7 @@ public class GenerationPipeline implements AutoCloseable {
         boolean elideCausalMask = canElideMaterializedCausalMask(
                 decoder, causalMaskName, config, useNativeDraft, useNativeMtp, decodeWidth);
         boolean elidePrefillCausalMask = elideCausalMask
-                || (chunkedPrefill && useNativeMtp
+                || (chunkedPrefill && (useNativeMtp || useNativeDraft)
                         && canElideMaterializedCausalMask(decoder, causalMaskName, config, false, false, 1));
         if (elidePrefillCausalMask) {
             int updated = enableNativeCausalMaskOnDecoder(decoder, causalMaskName);
@@ -5070,7 +5070,8 @@ public class GenerationPipeline implements AutoCloseable {
             ownedState.draftModel = DraftModelState.prepare(
                     draftDecoder,
                     reuseState != null ? reuseState.draftModel : null,
-                    promptTokenIds, prefillSeqLen, maxKvLen, firstTokenId, targetVocabSize);
+                    promptTokenIds, prefillSeqLen, maxKvLen, firstTokenId, targetVocabSize,
+                    chunkedPrefill ? configuredChunkSize : 0);
         }
 
         // ══════════════════════════════════════════════════════════════════════
@@ -9217,8 +9218,7 @@ public class GenerationPipeline implements AutoCloseable {
                 && config.getKvQuantFormat() > 0;
         if (config.getPrefillChunkSize() <= 0
                 || (config.getKvCacheStrategy() != KvCacheStrategy.STATIC && !quantizedChunked)
-                || config.isRotatingKvEnabled()
-                || useNativeDraft) {
+                || config.isRotatingKvEnabled()) {
             return false;
         }
         if (quantizedChunked

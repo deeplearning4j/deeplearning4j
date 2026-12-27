@@ -4,8 +4,13 @@
  */
 package org.eclipse.deeplearning4j.llm.generation;
 
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.junit.jupiter.api.Test;
+import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.linalg.api.buffer.DataType;
+
+import java.util.Collections;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -98,5 +103,25 @@ class DecodePolicyResolutionTest {
                 explicitSpec, cfg, true, false);
         assertEquals(GenerationPipeline.DecodePolicyKind.GREEDY, specFallback.kind);
         assertEquals(1, specFallback.windowMax);
+    }
+
+    @Test
+    void chunkedPrefillIsAdmittedForNativeDraftModels() {
+        SameDiff sd = SameDiff.create();
+        sd.placeHolder("past_key_values.0.key", DataType.HALF, 1, -1, 8, 128);
+        sd.placeHolder("past_key_values.0.value", DataType.HALF, 1, -1, 8, 128);
+        ModelIOConfig.KVCacheNames kvNames = new ModelIOConfig.KVCacheNames(
+                Collections.singletonList("past_key_values.0.key"),
+                Collections.singletonList("past_key_values.0.value"));
+        GenerationPipelineConfig cfg = GenerationPipelineConfig.builder()
+                .kvCacheStrategy(KvCacheStrategy.STATIC)
+                .prefillChunkSize(1024)
+                .speculativeDrafter(SpeculativeDrafter.DRAFT)
+                .maxSpeculativeTokens(4)
+                .build();
+
+        assertTrue(GenerationPipeline.canUseChunkedPrefill(cfg, sd, kvNames, "cache_position", true, false));
+        assertTrue(DraftModelState.canUseChunkedPrefill(sd, kvNames, "cache_position"));
+        assertFalse(DraftModelState.canUseChunkedPrefill(sd, kvNames, null));
     }
 }

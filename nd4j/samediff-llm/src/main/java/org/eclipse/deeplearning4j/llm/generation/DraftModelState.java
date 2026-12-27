@@ -20,13 +20,16 @@
 package org.eclipse.deeplearning4j.llm.generation;
 
 import lombok.extern.slf4j.Slf4j;
+import org.bytedeco.javacpp.LongPointer;
 import org.bytedeco.javacpp.Pointer;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlan;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.execution.GraphExecutionMode;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.AutoregressiveDecode;
 import org.nd4j.linalg.factory.Nd4j;
@@ -34,6 +37,7 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -101,6 +105,8 @@ final class DraftModelState implements AutoCloseable {
 
     // ── Retained arrays: stable addresses for the frozen draft plan ──────────────────────────────
     private final Map<String, INDArray> prefillInputs = new LinkedHashMap<>();
+    private final Map<Integer, Map<String, INDArray>> chunkedPrefillInputsBySeqLen = new HashMap<>();
+    private final Map<Integer, INDArray> chunkIdsScratchBySeqLen = new HashMap<>();
     private final Map<String, INDArray> kvBuffers = new LinkedHashMap<>();
     private INDArray decodeInputIds;
     private INDArray decodePositionOffset;
@@ -235,13 +241,51 @@ final class DraftModelState implements AutoCloseable {
      * @param targetVocabSize the target logits' vocabulary, which the draft vocabulary must equal
      * @return the prepared state ({@code retained} when one was passed)
      */
+    static boolean canUseChunkedPrefill(
+            SameDiff decoder,
+            ModelIOConfig.KVCacheNames kvNames,
+            String cachePositionName) {
+        if (decoder == null || kvNames == null || cachePositionName == null
+                || kvNames.keyNames == null || kvNames.keyNames.isEmpty()
+                || kvNames.valueNames == null
+                || kvNames.keyNames.size() != kvNames.valueNames.size()) {
+            return false;
+        }
+        for (int i = 0; i < kvNames.keyNames.size(); i++) {
+            SDVariable kVar = decoder.getVariable(kvNames.keyNames.get(i));
+            SDVariable vVar = decoder.getVariable(kvNames.valueNames.get(i));
+            if (kVar == null || vVar == null) {
+                return false;
+            }
+            long[] ks = kVar.getShape();
+            long[] vs = vVar.getShape();
+            if (ks == null || ks.length < 4 || ks[2] <= 0 || ks[3] <= 0
+                    || vs == null || vs.length < 4 || vs[2] <= 0 || vs[3] <= 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static DraftModelState prepare(SameDiff draftDecoder, DraftModelState retained, int[] promptTokenIds,
                                    int prefillSeqLen, long maxKvLen, int firstTokenId, long targetVocabSize) {
+        return prepare(draftDecoder, retained, promptTokenIds, prefillSeqLen, maxKvLen, firstTokenId,
+                targetVocabSize, 0);
+    }
+
+    static DraftModelState prepare(SameDiff draftDecoder, DraftModelState retained, int[] promptTokenIds,
+                                   int prefillSeqLen, long maxKvLen, int firstTokenId, long targetVocabSize,
+                                   int prefillChunkSize) {
         Objects.requireNonNull(promptTokenIds, "promptTokenIds");
         final int actualLen = promptTokenIds.length;
-        if (actualLen < 1 || prefillSeqLen < actualLen || maxKvLen <= actualLen) {
+        final boolean chunkedRequested = prefillChunkSize > 0
+                && prefillChunkSize < maxKvLen
+                && (((long) Math.max(0, actualLen - 1) / prefillChunkSize) * prefillChunkSize
+                        + prefillChunkSize <= maxKvLen);
+        if (actualLen < 1 || (!chunkedRequested && prefillSeqLen < actualLen) || maxKvLen <= actualLen) {
             throw new IllegalArgumentException("Invalid draft geometry: promptLen=" + actualLen
-                    + " prefillSeqLen=" + prefillSeqLen + " maxKvLen=" + maxKvLen);
+                    + " prefillSeqLen=" + prefillSeqLen + " maxKvLen=" + maxKvLen
+                    + " prefillChunkSize=" + prefillChunkSize);
         }
         final boolean fresh = retained == null;
         DraftModelState state;
@@ -259,7 +303,15 @@ final class DraftModelState implements AutoCloseable {
         }
         try {
             state.promptTokenIds = promptTokenIds.clone();
-            state.prefill(actualLen);
+            if (chunkedRequested && canUseChunkedPrefill(state.decoder, state.kvNames, state.cachePositionName)) {
+                state.prefillChunked(actualLen, prefillChunkSize);
+            } else {
+                if (state.prefillSeqLen < actualLen) {
+                    throw new IllegalArgumentException("Draft decoder does not support chunked prefill for promptLen="
+                            + actualLen + " > prefillSeqLen=" + state.prefillSeqLen);
+                }
+                state.prefill(actualLen);
+            }
             state.warmupDecode(firstTokenId, actualLen, fresh);
             if (state.vocabSize != targetVocabSize) {
                 throw new IllegalStateException("The draft decoder's vocabulary (" + state.vocabSize
@@ -271,6 +323,185 @@ final class DraftModelState implements AutoCloseable {
             throw failure;
         }
         return state;
+    }
+
+    private void prefillChunked(int actualLen, int chunkSize) {
+        boolean skipKvReadback = GenerationPipeline.canSkipChunkedKvReadback(decoder, kvNames, cachePositionName);
+        boolean skipKvZeroInit = skipKvReadback && Nd4j.getBackendDeviceType().isGpu();
+        boolean elidePrefillCausalMask = causalMaskName != null
+                && GenerationPipeline.canElideMaterializedCausalMask(
+                        decoder, causalMaskName, GenerationPipelineConfig.builder().build(), false, false, 1);
+        if (elidePrefillCausalMask) {
+            GenerationPipeline.enableNativeCausalMaskOnDecoder(decoder, causalMaskName);
+        }
+
+        for (int i = 0; i < kvNames.keyNames.size(); i++) {
+            String keyName = kvNames.keyNames.get(i);
+            String valueName = kvNames.valueNames.get(i);
+            SDVariable kVar = decoder.getVariable(keyName);
+            SDVariable vVar = decoder.getVariable(valueName);
+            long[] ks = kVar.getShape();
+            long[] vs = vVar.getShape();
+            DataType kDtype = kVar.dataType() != null && kVar.dataType() != DataType.UNKNOWN
+                    ? kVar.dataType() : DataType.FLOAT;
+            DataType vDtype = vVar.dataType() != null && vVar.dataType() != DataType.UNKNOWN
+                    ? vVar.dataType() : DataType.FLOAT;
+            kvBufferChunked(keyName, kDtype, ks[2], ks[3], skipKvZeroInit);
+            kvBufferChunked(valueName, vDtype, vs[2], vs[3], skipKvZeroInit);
+        }
+
+        Nd4j.getExecutioner().commit();
+        for (INDArray buf : kvBuffers.values()) {
+            if (buf != null && !buf.wasClosed() && buf.length() > 0) {
+                buf.syncToDevice();
+            }
+        }
+
+        String[] chunkOutputNames;
+        if (skipKvReadback) {
+            String lastPos = "lm_logits_last";
+            String chunkOut = (decoder.hasVariable(lastPos) && decoder.outputs().contains(lastPos))
+                    ? lastPos : logitsName;
+            chunkOutputNames = new String[]{chunkOut};
+        } else {
+            List<String> kvOuts = new ArrayList<>(kvNames.keyNames.size() * 2);
+            for (String keyName : kvNames.keyNames) {
+                int layer = GenerationPipeline.extractLayerIndex(keyName);
+                kvOuts.add("k_rope_" + layer);
+                kvOuts.add("v_heads_" + layer);
+            }
+            chunkOutputNames = kvOuts.toArray(new String[0]);
+        }
+
+        int totalChunks = 0;
+        for (int chunkOffset = 0; chunkOffset < actualLen; ) {
+            totalChunks++;
+            int remaining = actualLen - chunkOffset;
+            int activeChunkSeqLen = GenerationPipeline.resolveChunkedPrefillBucket(
+                    chunkSize, remaining, chunkOffset, maxKvLen);
+            int actualChunkLen = Math.min(activeChunkSeqLen, remaining);
+
+            Map<String, INDArray> bucketMap = chunkedPrefillInputsBySeqLen.get(activeChunkSeqLen);
+            if (bucketMap == null) {
+                bucketMap = new LinkedHashMap<>();
+                bucketMap.put(inputIdsName, Nd4j.zeros(DataType.INT64, 1, activeChunkSeqLen));
+                if (positionOffsetName != null) {
+                    bucketMap.put(positionOffsetName, Nd4j.scalar(DataType.INT64, 0L));
+                }
+                if (cachePositionName != null) {
+                    bucketMap.put(cachePositionName, Nd4j.scalar(DataType.INT64, 0L));
+                }
+                if (hasActualSequenceLength) {
+                    bucketMap.put(ACTUAL_SEQUENCE_LENGTH_NAME, Nd4j.scalar(DataType.INT64, 0L));
+                }
+                if (causalMaskName != null) {
+                    bucketMap.put(causalMaskName, elidePrefillCausalMask
+                            ? Nd4j.empty(maskDtype)
+                            : Nd4j.zeros(maskDtype, 1, 1, activeChunkSeqLen, maxKvLen));
+                }
+                for (Map.Entry<String, INDArray> kv : kvBuffers.entrySet()) {
+                    if (decoder.hasVariable(kv.getKey())) {
+                        bucketMap.put(kv.getKey(), kv.getValue());
+                    }
+                }
+                chunkedPrefillInputsBySeqLen.put(activeChunkSeqLen, bucketMap);
+            }
+
+            INDArray chunkIdsScratch = chunkIdsScratchBySeqLen.get(activeChunkSeqLen);
+            if (chunkIdsScratch == null) {
+                chunkIdsScratch = Nd4j.zeros(DataType.INT64, 1, activeChunkSeqLen);
+                chunkIdsScratchBySeqLen.put(activeChunkSeqLen, chunkIdsScratch);
+            }
+            long[] chunkTokenBuf = new long[activeChunkSeqLen];
+            for (int i = 0; i < actualChunkLen; i++) {
+                chunkTokenBuf[i] = promptTokenIds[chunkOffset + i];
+            }
+            Nd4j.getAffinityManager().tagLocation(chunkIdsScratch, AffinityManager.Location.HOST);
+            new LongPointer(chunkIdsScratch.data().addressPointer()).put(chunkTokenBuf, 0, activeChunkSeqLen);
+            INDArray bucketInputIds = bucketMap.get(inputIdsName);
+            bucketInputIds.assign(chunkIdsScratch);
+            if (positionOffsetName != null) {
+                bucketMap.get(positionOffsetName).assign((long) chunkOffset);
+            }
+            if (cachePositionName != null) {
+                bucketMap.get(cachePositionName).assign((long) chunkOffset);
+            }
+            if (hasActualSequenceLength) {
+                bucketMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign((long) actualChunkLen);
+            }
+            INDArray builtMask = null;
+            if (!elidePrefillCausalMask && causalMaskName != null) {
+                builtMask = GenerationPipeline.buildChunkedPrefillCausalMask(
+                        chunkOffset, actualChunkLen, activeChunkSeqLen, maxKvLen, maskDtype);
+                bucketMap.get(causalMaskName).assign(builtMask);
+            }
+            Nd4j.getExecutioner().commit();
+            if (builtMask != null && !builtMask.wasClosed()) {
+                builtMask.close();
+            }
+            bucketInputIds.syncToDevice();
+            if (positionOffsetName != null) bucketMap.get(positionOffsetName).syncToDevice();
+            if (cachePositionName != null) bucketMap.get(cachePositionName).syncToDevice();
+            if (hasActualSequenceLength) bucketMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).syncToDevice();
+            if (!elidePrefillCausalMask && causalMaskName != null) bucketMap.get(causalMaskName).syncToDevice();
+
+            Map<String, INDArray> outputs = decoder.output(bucketMap, chunkOutputNames);
+            if (!skipKvReadback) {
+                for (int i = 0; i < kvNames.keyNames.size(); i++) {
+                    String keyName = kvNames.keyNames.get(i);
+                    String valueName = kvNames.valueNames.get(i);
+                    int layer = GenerationPipeline.extractLayerIndex(keyName);
+                    INDArray keys = outputs.get("k_rope_" + layer);
+                    INDArray values = outputs.get("v_heads_" + layer);
+                    if (keys == null || values == null) {
+                        throw new IllegalStateException("The draft chunked prefill did not return k_rope_" + layer
+                                + "/v_heads_" + layer + " (returned " + outputs.keySet() + ")");
+                    }
+                    INDArray keyBuf = kvBuffers.get(keyName);
+                    INDArray valBuf = kvBuffers.get(valueName);
+                    INDArray k4d = keys.rank() == 4
+                            ? keys : keys.reshape(1, activeChunkSeqLen, keyBuf.size(2), keyBuf.size(3));
+                    INDArray v4d = values.rank() == 4
+                            ? values : values.reshape(1, activeChunkSeqLen, valBuf.size(2), valBuf.size(3));
+                    keyBuf.get(NDArrayIndex.all(), NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
+                                    NDArrayIndex.all(), NDArrayIndex.all())
+                            .assign(k4d.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualChunkLen),
+                                    NDArrayIndex.all(), NDArrayIndex.all()));
+                    valBuf.get(NDArrayIndex.all(), NDArrayIndex.interval(chunkOffset, chunkOffset + actualChunkLen),
+                                    NDArrayIndex.all(), NDArrayIndex.all())
+                            .assign(v4d.get(NDArrayIndex.all(), NDArrayIndex.interval(0, actualChunkLen),
+                                    NDArrayIndex.all(), NDArrayIndex.all()));
+                }
+                Nd4j.getExecutioner().commit();
+            }
+            for (INDArray out : outputs.values()) {
+                safeClose(out);
+            }
+            chunkOffset += actualChunkLen;
+        }
+        this.validRows = actualLen;
+        log.info("[Draft] chunked prefill done: actualLen={} chunkSize={} chunks={} maxKvLen={} skipKvReadback={} elideMask={}",
+                actualLen, chunkSize, totalChunks, maxKvLen, skipKvReadback, elidePrefillCausalMask);
+    }
+
+    private INDArray kvBufferChunked(String name, DataType dtype, long kvHeads, long headDim, boolean skipZeroInit) {
+        INDArray buffer = kvBuffers.get(name);
+        if (buffer == null) {
+            buffer = skipZeroInit
+                    ? Nd4j.createUninitialized(dtype, 1, maxKvLen, kvHeads, headDim)
+                    : Nd4j.zeros(dtype, 1, maxKvLen, kvHeads, headDim);
+            kvBuffers.put(name, buffer);
+            return buffer;
+        }
+        if (buffer.dataType() != dtype || buffer.size(2) != kvHeads || buffer.size(3) != headDim) {
+            throw new IllegalStateException("The retained draft KV buffer " + name + " changed geometry: "
+                    + buffer.dataType() + Arrays.toString(buffer.shape()) + " vs " + dtype
+                    + "[1, " + maxKvLen + ", " + kvHeads + ", " + headDim + "]");
+        }
+        if (!skipZeroInit) {
+            buffer.assign(0);
+        }
+        return buffer;
     }
 
     // ───────────────────────────────── prefill ─────────────────────────────────
@@ -642,6 +873,19 @@ final class DraftModelState implements AutoCloseable {
         planHandle = null;
         contextHandle = null;
         closeAll(prefillInputs);
+        for (Map<String, INDArray> bucketMap : chunkedPrefillInputsBySeqLen.values()) {
+            for (Map.Entry<String, INDArray> entry : bucketMap.entrySet()) {
+                if (!kvBuffers.containsKey(entry.getKey())) {
+                    safeClose(entry.getValue());
+                }
+            }
+            bucketMap.clear();
+        }
+        chunkedPrefillInputsBySeqLen.clear();
+        for (INDArray scratch : chunkIdsScratchBySeqLen.values()) {
+            safeClose(scratch);
+        }
+        chunkIdsScratchBySeqLen.clear();
         closeAll(kvBuffers);
         safeClose(decodeInputIds);
         safeClose(decodePositionOffset);
