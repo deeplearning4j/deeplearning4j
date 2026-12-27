@@ -260,6 +260,11 @@ std::unordered_map<DataBuffer*, std::unordered_map<const void*, int>> g_frozenPi
 // its own dead pins only when this moved since it last looked, so an execute
 // that follows no destruction pays one atomic load.
 std::atomic<uint64_t> g_frozenPinDestructions{0};
+// Advances whenever any plan drops/releases tracked frozen refs. Combined with
+// g_frozenPinDestructions, guarantees that a plan's frozenProtectedRefBuffers_
+// entries still hold this plan's own addFrozenRef() pin (making their special
+// buffer pointer and byte length immutable via DataBuffer::throwIfFrozen()).
+std::atomic<uint64_t> g_frozenRefReleaseEpoch{1};
 // Buffers whose OWNER released them (DataBuffer::releaseForOwner() deferred
 // the real free because a frozen plan still pinned them — see DataBuffer.h/
 // DataBuffer.cpp) while still tracked here. Unlike a destroyed buffer, the
@@ -545,6 +550,7 @@ static void releasePlanFrozenRefsForTeardown(
     std::unordered_set<DataBuffer*>* protectedWeightBuffers = nullptr,
     std::unordered_set<DataBuffer*>* pinProvenProtectedBuffers = nullptr) {
   if (!shouldRelease) return;
+  g_frozenRefReleaseEpoch.fetch_add(1, std::memory_order_acq_rel);
 
   int protectedRemoved = 0;
   int protectedDead = 0;
@@ -5079,6 +5085,9 @@ Status NativeDynamicShapePlan::execute(
       // Outside g_frozenPinMtx (dropDestroyedFrozenPins already released it):
       // draining to zero here may run performRelease()+`delete this`, which
       // must never happen while that mutex is held (see dropDestroyedFrozenPins).
+      if (!needRemoveFrozenRef.empty()) {
+        g_frozenRefReleaseEpoch.fetch_add(1, std::memory_order_acq_rel);
+      }
       for (auto* db : needRemoveFrozenRef) {
         db->removeFrozenRef();  // may delete db -- never touch it again after this
       }
@@ -5204,6 +5213,7 @@ Status NativeDynamicShapePlan::execute(
           if (it != frozenProtectedRefBuffers_.end()) {
             // Liveness-gated: a replaced external may already have been
             // destroyed by Java (weight close between replays).
+            g_frozenRefReleaseEpoch.fetch_add(1, std::memory_order_acq_rel);
             if (untrackFrozenPin(this, db)) {
               db->removeFrozenRef();
             }
@@ -8173,6 +8183,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     size_t bufBytes = 0;
     const ConstantShapeBuffer* shapeBuf = nullptr;
     const LongType* shapeInfo = nullptr;
+    bool pinnedSpecialImmutable = false;
   };
   struct RecordExtSnap {
     const NativeDynamicShapePlan* plan = nullptr;
@@ -8180,6 +8191,9 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     int count = 0;
     uint64_t surfaceToken = 0;
     const ExternalInputRecord* recordsData = nullptr;
+    bool hasPinnedEntries = false;
+    uint64_t frozenPinDestructions = 0;
+    uint64_t frozenRefReleaseEpoch = 0;
     std::vector<ExtSnapEntry> entries;
     std::vector<int> refreshValueIndices;
   };
@@ -8191,6 +8205,35 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       break;
     }
   }
+  auto stampPinnedEntries = [&](RecordExtSnap* target) {
+    target->hasPinnedEntries = false;
+    if (!planLifecycle_.isInFrozenOrReplayState() || frozenProtectedRefBuffers_.empty()) {
+      return;
+    }
+    const uint64_t destr = g_frozenPinDestructions.load(std::memory_order_acquire);
+    const uint64_t rel = g_frozenRefReleaseEpoch.load(std::memory_order_acquire);
+    std::unordered_set<const DataBuffer*> pinnedSet;
+    pinnedSet.reserve(frozenProtectedRefBuffers_.size() * 2);
+    for (const DataBuffer* pdb : frozenProtectedRefBuffers_) {
+      if (pdb != nullptr) pinnedSet.insert(pdb);
+    }
+    bool anyPinned = false;
+    for (auto& es : target->entries) {
+      const bool pinned =
+          es.db != nullptr && es.special != nullptr && pinnedSet.count(es.db) != 0;
+      es.pinnedSpecialImmutable = pinned;
+      if (pinned) anyPinned = true;
+    }
+    if (anyPinned &&
+        g_frozenPinDestructions.load(std::memory_order_acquire) == destr &&
+        g_frozenRefReleaseEpoch.load(std::memory_order_acquire) == rel) {
+      target->frozenPinDestructions = destr;
+      target->frozenRefReleaseEpoch = rel;
+      target->hasPinnedEntries = true;
+    } else {
+      for (auto& es : target->entries) es.pinnedSpecialImmutable = false;
+    }
+  };
   if (count > 0 && snap != nullptr &&
       snap->recordsData == lastExternalInputRecords_.data() &&
       static_cast<int>(lastExternalInputsCopy_.size()) == count &&
@@ -8203,6 +8246,10 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       static_cast<int>(lastExternalInputValueCounts_.size()) == count &&
       static_cast<int>(snap->entries.size()) == count) {
     bool allIdentical = true;
+    const bool pinsValid =
+        snap->hasPinnedEntries &&
+        g_frozenPinDestructions.load(std::memory_order_acquire) == snap->frozenPinDestructions &&
+        g_frozenRefReleaseEpoch.load(std::memory_order_acquire) == snap->frozenRefReleaseEpoch;
     const auto* entriesData = snap->entries.data();
     for (int e = 0; e < count; e++) {
       const auto& es = entriesData[e];
@@ -8218,12 +8265,14 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           break;
         }
         if (db != nullptr) {
-          void* sp = db->special();
-          if (sp != es.special ||
-              (sp == nullptr && reinterpret_cast<long long>(db->primary()) != es.addr) ||
-              static_cast<size_t>(db->getLenInBytes()) != es.bufBytes) {
-            allIdentical = false;
-            break;
+          if (!(pinsValid && es.pinnedSpecialImmutable)) {
+            void* sp = db->special();
+            if (sp != es.special ||
+                (sp == nullptr && reinterpret_cast<long long>(db->primary()) != es.addr) ||
+                static_cast<size_t>(db->getLenInBytes()) != es.bufBytes) {
+              allIdentical = false;
+              break;
+            }
           }
         } else if (es.special != nullptr || es.addr != 0 || es.bufBytes != 0) {
           allIdentical = false;
@@ -8246,6 +8295,10 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       }
     }
     if (allIdentical) {
+      if (!pinsValid && planLifecycle_.isInFrozenOrReplayState() &&
+          !frozenProtectedRefBuffers_.empty()) {
+        stampPinnedEntries(snap);
+      }
       lastExternalInputs_ = lastExternalInputsCopy_.data();
       lastNumExternalInputs_ = count;
       const bool noGraphCompile = graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
@@ -8446,12 +8499,14 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           rec.offset,
           rec.bufferBytes,
           arr != nullptr ? arr->shapeInfoConstBuffer() : nullptr,
-          arr != nullptr ? arr->shapeInfo() : nullptr};
+          arr != nullptr ? arr->shapeInfo() : nullptr,
+          false};
       if (keyedExternalInputs_[e] == 2 ||
           (keyedExternalInputs_[e] == 1 && !rec.valuesRecorded)) {
         snap->refreshValueIndices.push_back(e);
       }
     }
+    stampPinnedEntries(snap);
     tl_armedExternalSurface = {this, externalInputs, count, snap->surfaceToken, false};
   }
 }

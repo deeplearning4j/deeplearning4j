@@ -36,6 +36,7 @@
 #include <memory>
 #include <new>
 #include <string>
+#include <type_traits>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -505,11 +506,37 @@ VulkanMemoryPool::VulkanMemoryPool(VkDeviceSize blockSize,
 namespace {
 std::atomic<size_t> g_nonHostMappedAllocCount{0};
 
+static_assert(std::is_trivially_copyable<VulkanAllocRecord>::value,
+              "VulkanAllocRecord must remain trivially copyable for seqlock resolve cache");
+constexpr size_t kResolveCacheSlots = 512;
+constexpr size_t kAllocRecordWords =
+    (sizeof(VulkanAllocRecord) + sizeof(uint64_t) - 1) / sizeof(uint64_t);
+
+struct alignas(64) ResolveCacheSlot {
+  std::atomic<uint64_t> seq{0};
+  std::atomic<const VulkanMemoryPool*> pool{nullptr};
+  std::atomic<const void*> ptr{nullptr};
+  std::atomic<uint64_t> epoch{0};
+  std::atomic<uint64_t> words[kAllocRecordWords];
+};
+
+std::atomic<uint64_t> g_resolveCacheEpoch{1};
+ResolveCacheSlot g_resolveCache[kResolveCacheSlots];
+
+inline size_t resolveCacheIndex(const void* ptr) {
+  uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
+  x ^= (x >> 16);
+  x *= 0x9e3779b97f4a7c15ULL;
+  x ^= (x >> 32);
+  return static_cast<size_t>(x) & (kResolveCacheSlots - 1);
+}
+
 inline void registryInsertLocked(std::unordered_map<void*, VulkanAllocRecord>& registry,
                                  std::map<uintptr_t, VkDeviceSize>& rangeIndex,
                                  void* ptr, const VulkanAllocRecord& rec) {
   auto [it, inserted] = registry.emplace(ptr, rec);
   if (!inserted) {
+    g_resolveCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
     const bool oldNonHost = (it->second.mappedPtr == nullptr);
     const bool newNonHost = (rec.mappedPtr == nullptr);
     it->second = rec;
@@ -526,6 +553,7 @@ inline void registryInsertLocked(std::unordered_map<void*, VulkanAllocRecord>& r
 inline void registryEraseLocked(std::unordered_map<void*, VulkanAllocRecord>& registry,
                                 std::map<uintptr_t, VkDeviceSize>& rangeIndex,
                                 std::unordered_map<void*, VulkanAllocRecord>::iterator it) {
+  g_resolveCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
   if (it->second.mappedPtr == nullptr) {
     g_nonHostMappedAllocCount.fetch_sub(1, std::memory_order_release);
   }
@@ -788,6 +816,7 @@ uint64_t VulkanMemoryPool::suspendRelease() {
     live.insert(live.end(), quarantine_.begin(), quarantine_.end());
     registry_.clear();
     rangeIndex_.clear();
+    g_resolveCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
     g_nonHostMappedAllocCount.store(0, std::memory_order_release);
     quarantine_.clear();
     registryClearEpoch_.fetch_add(1, std::memory_order_release);
@@ -3135,8 +3164,46 @@ bool VulkanMemoryPool::resolveRecordLocked(const void* ptr, VulkanAllocRecord& r
 
 bool VulkanMemoryPool::resolveRecord(void* ptr, VulkanAllocRecord& record,
                                      VkDeviceSize& byteOffset) const {
+  if (ptr != nullptr) {
+    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_acquire);
+    const auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
+    const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+    if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
+        slot.epoch.load(std::memory_order_relaxed) == curEpoch &&
+        slot.pool.load(std::memory_order_relaxed) == this &&
+        slot.ptr.load(std::memory_order_relaxed) == ptr) {
+      uint64_t buf[kAllocRecordWords];
+      for (size_t w = 0; w < kAllocRecordWords; ++w) {
+        buf[w] = slot.words[w].load(std::memory_order_relaxed);
+      }
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (slot.seq.load(std::memory_order_relaxed) == s1 &&
+          g_resolveCacheEpoch.load(std::memory_order_acquire) == curEpoch) {
+        std::memcpy(&record, buf, sizeof(VulkanAllocRecord));
+        byteOffset = 0;
+        return true;
+      }
+    }
+  }
   std::lock_guard<std::mutex> rlk(registryMtx_);
-  return resolveRecordLocked(ptr, record, byteOffset);
+  const bool found = resolveRecordLocked(ptr, record, byteOffset);
+  if (found && byteOffset == 0 && ptr != nullptr) {
+    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_relaxed);
+    auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
+    const uint64_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1ULL, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    slot.pool.store(this, std::memory_order_relaxed);
+    slot.ptr.store(ptr, std::memory_order_relaxed);
+    slot.epoch.store(curEpoch, std::memory_order_relaxed);
+    uint64_t buf[kAllocRecordWords]{};
+    std::memcpy(buf, &record, sizeof(VulkanAllocRecord));
+    for (size_t w = 0; w < kAllocRecordWords; ++w) {
+      slot.words[w].store(buf[w], std::memory_order_relaxed);
+    }
+    slot.seq.store(s + 2ULL, std::memory_order_release);
+  }
+  return found;
 }
 
 bool VulkanMemoryPool::queryRecord(void* ptr, VulkanAllocRecord& record) const {
