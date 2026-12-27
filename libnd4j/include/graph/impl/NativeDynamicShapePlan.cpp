@@ -10441,8 +10441,12 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         return h;
       }
     };
-    static thread_local std::unordered_map<CachePosListKey, CachedCachePosList, CachePosListKeyHash>
-        tl_cachePosListCache;
+    struct CachePosListCacheTls {
+      CachePosListKey lastKey{};
+      const CachedCachePosList* lastVal = nullptr;
+      std::unordered_map<CachePosListKey, CachedCachePosList, CachePosListKeyHash> map;
+    };
+    static thread_local CachePosListCacheTls tl_cachePosListCache;
     const size_t nGuardSlots = seg.def.cachePositionGuardSlots.size();
     const int firstGuardSlot = seg.def.cachePositionGuardSlots.front();
     const int lastGuardSlot = seg.def.cachePositionGuardSlots.back();
@@ -10450,9 +10454,15 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         this, slots_, numSlots_, seg.def.startSlot, seg.def.endSlot,
         nGuardSlots, firstGuardSlot, lastGuardSlot};
     const CachedCachePosList* cachedList = nullptr;
-    auto cpIt = tl_cachePosListCache.find(cachePosLookupKey);
-    if (cpIt != tl_cachePosListCache.end()) {
-      cachedList = &cpIt->second;
+    if (tl_cachePosListCache.lastVal != nullptr && tl_cachePosListCache.lastKey == cachePosLookupKey) {
+      cachedList = tl_cachePosListCache.lastVal;
+    } else {
+      auto cpIt = tl_cachePosListCache.map.find(cachePosLookupKey);
+      if (cpIt != tl_cachePosListCache.map.end()) {
+        cachedList = &cpIt->second;
+        tl_cachePosListCache.lastKey = cachePosLookupKey;
+        tl_cachePosListCache.lastVal = cachedList;
+      }
     }
     if (cachedList == nullptr) {
       CachedCachePosList fresh;
@@ -10500,25 +10510,34 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
         }
         fresh.items.push_back(item);
       }
-      if (tl_cachePosListCache.size() >= 512) tl_cachePosListCache.clear();
-      auto inserted = tl_cachePosListCache.emplace(cachePosLookupKey, std::move(fresh));
+      if (tl_cachePosListCache.map.size() >= 512) {
+        tl_cachePosListCache.map.clear();
+        tl_cachePosListCache.lastVal = nullptr;
+      }
+      auto inserted = tl_cachePosListCache.map.emplace(cachePosLookupKey, std::move(fresh));
       cachedList = &inserted.first->second;
+      tl_cachePosListCache.lastKey = cachePosLookupKey;
+      tl_cachePosListCache.lastVal = cachedList;
     }
 
     struct VerifiedCachePosSig {
       LongType opHash = 0;
       const NDArray* position = nullptr;
       LongType kvQuantFormat = 0;
-      int queryRank = -1;
-      const LongType* keyShape = nullptr;
-      const LongType* valShape = nullptr;
-      const LongType* kCacheShape = nullptr;
-      const LongType* vCacheShape = nullptr;
+      const void* queryShapeId = nullptr;
+      const void* keyShapeId = nullptr;
+      const void* valShapeId = nullptr;
+      const void* kCacheShapeId = nullptr;
+      const void* vCacheShapeId = nullptr;
       bool operator==(const VerifiedCachePosSig& o) const {
         return opHash == o.opHash && position == o.position && kvQuantFormat == o.kvQuantFormat &&
-               queryRank == o.queryRank && keyShape == o.keyShape && valShape == o.valShape &&
-               kCacheShape == o.kCacheShape && vCacheShape == o.vCacheShape;
+               queryShapeId == o.queryShapeId && keyShapeId == o.keyShapeId && valShapeId == o.valShapeId &&
+               kCacheShapeId == o.kCacheShapeId && vCacheShapeId == o.vCacheShapeId;
       }
+    };
+    auto fastShapeId = [](NDArray* arr) -> const void* {
+      const ConstantShapeBuffer* csb = arr->shapeInfoConstBuffer();
+      return csb != nullptr ? static_cast<const void*>(csb) : static_cast<const void*>(arr->shapeInfo());
     };
     VerifiedCachePosSig verifiedSigs[8];
     int numVerifiedSigs = 0;
@@ -10544,11 +10563,11 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
           sig.opHash = item.opHash;
           sig.position = pos;
           sig.kvQuantFormat = item.kvQuantFormat;
-          sig.queryRank = q->rankOf();
-          sig.keyShape = k->shapeInfo();
-          sig.valShape = v->shapeInfo();
-          sig.kCacheShape = kc->shapeInfo();
-          sig.vCacheShape = vc->shapeInfo();
+          sig.queryShapeId = fastShapeId(q);
+          sig.keyShapeId = fastShapeId(k);
+          sig.valShapeId = fastShapeId(v);
+          sig.kCacheShapeId = fastShapeId(kc);
+          sig.vCacheShapeId = fastShapeId(vc);
           canDedup = true;
         }
       } else if (item.kind == CachePosOpKind::ONNX_MHA) {
@@ -10561,11 +10580,11 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
           sig.opHash = item.opHash;
           sig.position = pos;
           sig.kvQuantFormat = -1;
-          sig.queryRank = 4;
-          sig.keyShape = k->shapeInfo();
-          sig.valShape = v->shapeInfo();
-          sig.kCacheShape = pk->shapeInfo();
-          sig.vCacheShape = pv->shapeInfo();
+          sig.queryShapeId = nullptr;
+          sig.keyShapeId = fastShapeId(k);
+          sig.valShapeId = fastShapeId(v);
+          sig.kCacheShapeId = fastShapeId(pk);
+          sig.vCacheShapeId = fastShapeId(pv);
           canDedup = true;
         }
       }
