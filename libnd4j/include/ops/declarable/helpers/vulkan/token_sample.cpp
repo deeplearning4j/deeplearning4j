@@ -1143,6 +1143,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     greedyDtype_ = DataType::UNKNOWN;
     greedyVocabSize_ = 0;
     greedyLogitsBuf_ = VK_NULL_HANDLE;
+    greedyLogitsOffset_ = 0;
     greedyTokenBuf_ = VK_NULL_HANDLE;
   }
 
@@ -1335,7 +1336,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
                         config.activeBatch == 1 && config.activeWindow == 1;
     if (!scalar) return false;
     if (row == nullptr || token == nullptr || row->rankOf() != 2 || row->sizeAt(0) != 1 ||
-        row->offset() != 0 || token->offset() != 0 || token->dataType() != DataType::INT64) {
+        row->offset() < 0 || token->offset() != 0 || token->dataType() != DataType::INT64) {
       return false;
     }
     const LongType vocabSize = row->sizeAt(1);
@@ -1360,13 +1361,31 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     auto& pool = graph::VulkanMemoryPool::getInstance();
     graph::VulkanAllocRecord logitsRec;
     graph::VulkanAllocRecord tokenRec;
-    if (!pool.queryRecord(sd::graph::dspBuffer(row), logitsRec) ||
+    VkDeviceSize logitsInterior = 0;
+    if (!pool.resolveRecord(sd::graph::dspBuffer(row), logitsRec, logitsInterior) ||
         !pool.queryRecord(sd::graph::dspBuffer(token), tokenRec) ||
         logitsRec.buffer == VK_NULL_HANDLE || tokenRec.buffer == VK_NULL_HANDLE) {
       return false;
     }
+    const VkDeviceSize elemBytes = static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(dtype));
+    const VkDeviceSize rowByteOffset = static_cast<VkDeviceSize>(row->offset()) * elemBytes;
+    const VkDeviceSize totalLogitsOffset = logitsInterior + rowByteOffset;
+    const VkDeviceSize rowByteSpan = static_cast<VkDeviceSize>(vocabSize) * elemBytes;
+    const VkDeviceSize minAlign =
+        caps.minStorageBufferOffsetAlignment > 0u
+            ? std::max<VkDeviceSize>(4u, caps.minStorageBufferOffsetAlignment)
+            : 256u;
+    if ((totalLogitsOffset % minAlign) != 0) return false;
+    const VkDeviceSize logitsBufTotal =
+        logitsRec.bufferSize > 0 ? logitsRec.bufferSize
+                                 : ((logitsRec.logicalSize + 3u) & ~static_cast<VkDeviceSize>(3u));
+    if (totalLogitsOffset > logitsBufTotal || rowByteSpan > logitsBufTotal - totalLogitsOffset) {
+      return false;
+    }
+    const VkDeviceSize alignedRowSpan = (rowByteSpan + 3u) & ~static_cast<VkDeviceSize>(3u);
+    const VkDeviceSize logitsRange = std::min(logitsBufTotal - totalLogitsOffset, alignedRowSpan);
     if (caps.maxStorageBufferRange != 0 &&
-        (logitsRec.bufferSize > caps.maxStorageBufferRange ||
+        (logitsRange > caps.maxStorageBufferRange ||
          tokenRec.bufferSize > caps.maxStorageBufferRange)) {
       return false;
     }
@@ -1374,6 +1393,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     const bool cacheHit = greedyHandle_ != nullptr && greedyDeviceId_ == deviceId &&
                           greedyDtype_ == dtype && greedyVocabSize_ == vocabSize &&
                           greedyLogitsBuf_ == logitsRec.buffer &&
+                          greedyLogitsOffset_ == totalLogitsOffset &&
                           greedyTokenBuf_ == tokenRec.buffer;
 
     if (!cacheHit) {
@@ -1471,7 +1491,11 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
         info.range = rec.bufferSize > 0 ? rec.bufferSize : ((rec.logicalSize + 3u) & ~static_cast<VkDeviceSize>(3u));
         return info;
       };
-      VkDescriptorBufferInfo b1[3] = {makeBufInfo(logitsRec), makeBufInfo(partValRec), makeBufInfo(partIdxRec)};
+      VkDescriptorBufferInfo logitsBufInfo = {};
+      logitsBufInfo.buffer = logitsRec.buffer;
+      logitsBufInfo.offset = totalLogitsOffset;
+      logitsBufInfo.range = logitsRange;
+      VkDescriptorBufferInfo b1[3] = {logitsBufInfo, makeBufInfo(partValRec), makeBufInfo(partIdxRec)};
       VkDescriptorBufferInfo b2[3] = {makeBufInfo(partValRec), makeBufInfo(partIdxRec), makeBufInfo(tokenRec)};
       VkWriteDescriptorSet writes[6] = {};
       for (int i = 0; i < 3; ++i) {
@@ -1505,6 +1529,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       greedyDtype_ = dtype;
       greedyVocabSize_ = vocabSize;
       greedyLogitsBuf_ = logitsRec.buffer;
+      greedyLogitsOffset_ = totalLogitsOffset;
       greedyTokenBuf_ = tokenRec.buffer;
     }
 
@@ -1560,6 +1585,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     sampledDtype_ = DataType::UNKNOWN;
     sampledVocabSize_ = 0;
     sampledLogitsBuf_ = VK_NULL_HANDLE;
+    sampledLogitsOffset_ = 0;
     sampledTokenBuf_ = VK_NULL_HANDLE;
     sampledPromptBuf_ = VK_NULL_HANDLE;
   }
@@ -3023,7 +3049,10 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       return false;
     }
     if ((config.typicalP > 0.0 && config.typicalP < 1.0) || config.xtcProbability > 0.0) return false;
-    if (!isDenseCOrder(row) || row->offset() != 0) return false;
+    if (!isDenseCOrder(row) || row->offset() < 0) return false;
+    auto* devCtx = graph::VulkanDeviceContext::getContext(deviceId);
+    if (devCtx == nullptr || devCtx->isLost()) return false;
+    const auto& caps = devCtx->caps();
 
     const std::vector<LongType> stops = activeStopIds(config, vocabSize);
     if (stops.size() > kSampledMaxStops) return false;
@@ -3046,11 +3075,32 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
     graph::VulkanAllocRecord logitsRec;
     graph::VulkanAllocRecord tokenRec;
     graph::VulkanAllocRecord promptRec;
-    if (!pool.queryRecord(sd::graph::dspBuffer(row), logitsRec) ||
+    VkDeviceSize logitsInterior = 0;
+    if (!pool.resolveRecord(sd::graph::dspBuffer(row), logitsRec, logitsInterior) ||
         !pool.queryRecord(sd::graph::dspBuffer(token), tokenRec) ||
         !pool.queryRecord(sd::graph::dspBuffer(promptIds_), promptRec) ||
         logitsRec.buffer == VK_NULL_HANDLE || tokenRec.buffer == VK_NULL_HANDLE ||
         promptRec.buffer == VK_NULL_HANDLE) {
+      return false;
+    }
+    const VkDeviceSize elemBytes = static_cast<VkDeviceSize>(DataTypeUtils::sizeOfElement(dtype));
+    const VkDeviceSize rowByteOffset = static_cast<VkDeviceSize>(row->offset()) * elemBytes;
+    const VkDeviceSize totalLogitsOffset = logitsInterior + rowByteOffset;
+    const VkDeviceSize rowByteSpan = static_cast<VkDeviceSize>(vocabSize) * elemBytes;
+    const VkDeviceSize minAlign =
+        caps.minStorageBufferOffsetAlignment > 0u
+            ? std::max<VkDeviceSize>(4u, caps.minStorageBufferOffsetAlignment)
+            : 256u;
+    if ((totalLogitsOffset % minAlign) != 0) return false;
+    const VkDeviceSize logitsBufTotal =
+        logitsRec.bufferSize > 0 ? logitsRec.bufferSize
+                                 : ((logitsRec.logicalSize + 3u) & ~static_cast<VkDeviceSize>(3u));
+    if (totalLogitsOffset > logitsBufTotal || rowByteSpan > logitsBufTotal - totalLogitsOffset) {
+      return false;
+    }
+    const VkDeviceSize alignedRowSpan = (rowByteSpan + 3u) & ~static_cast<VkDeviceSize>(3u);
+    const VkDeviceSize logitsRange = std::min(logitsBufTotal - totalLogitsOffset, alignedRowSpan);
+    if (caps.maxStorageBufferRange != 0 && logitsRange > caps.maxStorageBufferRange) {
       return false;
     }
 
@@ -3061,6 +3111,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
         sampledDeviceId_ != deviceId || sampledDtype_ != dtype ||
         sampledVocabSize_ != vocabSize || sampledF16Radix_ != useF16Radix ||
         sampledLogitsBuf_ != logitsRec.buffer ||
+        sampledLogitsOffset_ != totalLogitsOffset ||
         sampledTokenBuf_ != tokenRec.buffer || sampledPromptBuf_ != promptRec.buffer;
 
     if (needsRebuild) {
@@ -3227,7 +3278,11 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
         info.range = rec.bufferSize > 0 ? rec.bufferSize : ((rec.logicalSize + 3u) & ~static_cast<VkDeviceSize>(3u));
         return info;
       };
-      VkDescriptorBufferInfo bCopy[2] = {makeBufInfo(logitsRec), makeBufInfo(scratchRec)};
+      VkDescriptorBufferInfo logitsBufInfo = {};
+      logitsBufInfo.buffer = logitsRec.buffer;
+      logitsBufInfo.offset = totalLogitsOffset;
+      logitsBufInfo.range = logitsRange;
+      VkDescriptorBufferInfo bCopy[2] = {logitsBufInfo, makeBufInfo(scratchRec)};
       VkDescriptorBufferInfo bPen[4] = {
           makeBufInfo(scratchRec), makeBufInfo(promptRec), makeBufInfo(fParamsRec), makeBufInfo(iParamsRec)};
       VkDescriptorBufferInfo bSel[4] = {
@@ -3288,6 +3343,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
       sampledVocabSize_ = vocabSize;
       sampledF16Radix_ = useF16Radix;
       sampledLogitsBuf_ = logitsRec.buffer;
+      sampledLogitsOffset_ = totalLogitsOffset;
       sampledTokenBuf_ = tokenRec.buffer;
       sampledPromptBuf_ = promptRec.buffer;
     }
@@ -3472,6 +3528,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   DataType greedyDtype_ = DataType::UNKNOWN;
   LongType greedyVocabSize_ = 0;
   VkBuffer greedyLogitsBuf_ = VK_NULL_HANDLE;
+  VkDeviceSize greedyLogitsOffset_ = 0;
   VkBuffer greedyTokenBuf_ = VK_NULL_HANDLE;
   bool greedyCompileFailed_ = false;
   int greedyFailedDeviceId_ = -1;
@@ -3493,6 +3550,7 @@ class VulkanDecodeTokenSampler final : public DecodeTokenSampler {
   LongType sampledVocabSize_ = 0;
   bool sampledF16Radix_ = false;
   VkBuffer sampledLogitsBuf_ = VK_NULL_HANDLE;
+  VkDeviceSize sampledLogitsOffset_ = 0;
   VkBuffer sampledTokenBuf_ = VK_NULL_HANDLE;
   VkBuffer sampledPromptBuf_ = VK_NULL_HANDLE;
   bool sampledCompileFailed_ = false;
