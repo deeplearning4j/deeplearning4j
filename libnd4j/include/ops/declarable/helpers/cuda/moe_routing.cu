@@ -1928,85 +1928,160 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
             }
         }
     } else if constexpr (kQuant == 4) {
-        // GGML Q8_0: 34 bytes per 32 elements
+        // Round 142: 4 lanes per 32-elem Q8_0 block (all 8 blocks in one shot, 8x fewer scale decodes,
+        // 128-bit float4 SMEM loads, factored scale multiply!).
         const int nBlocksChunk = chunkLen >> 5;
-        const LongType baseBlk = kBase >> 5;
-        for (int b = 0; b < nBlocksChunk; ++b) {
-            const uint8_t* blk = wRow + (baseBlk + b) * 34;
-            const float d = moeReadHalf(blk);
-            const float w = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + 2 + lane)));
-            moeFmaTile<kTileT>(sX, (b << 5) + lane, validT, w, acc);
+        const int bLocal = lane >> 2;
+        const int sub = lane & 3;
+        const int groupLeader = lane & ~3;
+        float dVal = 0.0f;
+        if (bLocal < nBlocksChunk && sub == 0) {
+            dVal = moeReadHalf(wRow + ((kBase >> 5) + bLocal) * 34);
+        }
+        const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
+        if (bLocal < nBlocksChunk) {
+            const uint8_t* blk = wRow + ((kBase >> 5) + bLocal) * 34;
+            const uint8_t* qPtr = blk + 2 + (sub << 3);
+            const float q0 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 0)));
+            const float q1 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 1)));
+            const float q2 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 2)));
+            const float q3 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 3)));
+            const float q4 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 4)));
+            const float q5 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 5)));
+            const float q6 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 6)));
+            const float q7 = static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 7)));
+            const int base = (bLocal << 5) + (sub << 3);
+            #pragma unroll
+            for (int ti = 0; ti < kTileT; ++ti) {
+                if (kTileT == 1 || ti < validT) {
+                    const float4 x0 = *reinterpret_cast<const float4*>(sX[ti] + base);
+                    const float4 x1 = *reinterpret_cast<const float4*>(sX[ti] + base + 4);
+                    const float dot = fmaf(x0.x, q0, fmaf(x0.y, q1, fmaf(x0.z, q2, fmaf(x0.w, q3,
+                                      fmaf(x1.x, q4, fmaf(x1.y, q5, fmaf(x1.z, q6, x1.w * q7)))))));
+                    acc[ti] = fmaf(d, dot, acc[ti]);
+                }
+            }
         }
     } else if constexpr (kQuant == 8 || kQuant == 9) {
-        // GGML Q4_K (144B/256) and Q5_K (176B/256)
+        // Round 142: 4-elem/lane vectorized Q4_K (144B/256) and Q5_K (176B/256) decode dot product:
+        // 3 uint32_t scale header loads, 1 scale pair/lane (4x less math), 1 coalesced uint32_t qs load
+        // (+ qh4 for Q5_K), 2x 128-bit float4 SMEM loads, factored dsc/dmn!
         constexpr int kBlockBytes = (kQuant == 8) ? 144 : 176;
         constexpr int kQsOff = (kQuant == 8) ? 16 : 48;
         const uint8_t* blk = wRow + (kBase >> 8) * kBlockBytes;
         const float d = moeReadHalf(blk);
         const float dmin = moeReadHalf(blk + 2);
-        const uint8_t qhByte = (kQuant == 9) ? __ldg(blk + 16 + lane) : 0u;
+        const uint32_t scW0 = moeReadU32(blk + 4);
+        const uint32_t scW1 = moeReadU32(blk + 8);
+        const int p = lane >> 3;
+        const int g4 = lane & 7;
+        const int s0 = p * 2;
+        const int s1 = s0 + 1;
+        const int sh0 = (s0 & 3) * 8;
+        const int sh1 = (s1 & 3) * 8;
+        const uint32_t ls0 = (scW0 >> sh0) & 255u;
+        const uint32_t lm0 = (scW1 >> sh0) & 255u;
+        const uint32_t ls1 = (scW0 >> sh1) & 255u;
+        const uint32_t lm1 = (scW1 >> sh1) & 255u;
+        int sc0, mn0, sc1, mn1;
+        if (p < 2) {
+            sc0 = static_cast<int>(ls0 & 63u); mn0 = static_cast<int>(lm0 & 63u);
+            sc1 = static_cast<int>(ls1 & 63u); mn1 = static_cast<int>(lm1 & 63u);
+        } else {
+            const uint32_t scW2 = moeReadU32(blk + 12);
+            const uint32_t pk0 = (scW2 >> sh0) & 255u;
+            const uint32_t pk1 = (scW2 >> sh1) & 255u;
+            sc0 = static_cast<int>((pk0 & 15u) | ((ls0 >> 6) << 4));
+            mn0 = static_cast<int>((pk0 >> 4) | ((lm0 >> 6) << 4));
+            sc1 = static_cast<int>((pk1 & 15u) | ((ls1 >> 6) << 4));
+            mn1 = static_cast<int>((pk1 >> 4) | ((lm1 >> 6) << 4));
+        }
+        const float dsc0 = d * static_cast<float>(sc0);
+        const float dmn0 = dmin * static_cast<float>(mn0);
+        const float dsc1 = d * static_cast<float>(sc1);
+        const float dmn1 = dmin * static_cast<float>(mn1);
+        const uint32_t q4 = moeReadU32(blk + kQsOff + p * 32 + (g4 << 2));
+        const uint32_t qh4 = (kQuant == 9) ? moeReadU32(blk + 16 + (g4 << 2)) : 0u;
+        float q0f[4], q1f[4];
         #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int s0 = p * 2;
-            const int s1 = s0 + 1;
-            const uint8_t ls0 = __ldg(blk + 4 + (s0 & 3));
-            const uint8_t lm0 = __ldg(blk + 8 + (s0 & 3));
-            const uint8_t ls1 = __ldg(blk + 4 + (s1 & 3));
-            const uint8_t lm1 = __ldg(blk + 8 + (s1 & 3));
-            int sc0, mn0, sc1, mn1;
-            if (p < 2) {
-                sc0 = ls0 & 63; mn0 = lm0 & 63;
-                sc1 = ls1 & 63; mn1 = lm1 & 63;
-            } else {
-                const uint8_t pk0 = __ldg(blk + 12 + (s0 & 3));
-                const uint8_t pk1 = __ldg(blk + 12 + (s1 & 3));
-                sc0 = (pk0 & 15) | ((ls0 >> 6) << 4);
-                mn0 = (pk0 >> 4) | ((lm0 >> 6) << 4);
-                sc1 = (pk1 & 15) | ((ls1 >> 6) << 4);
-                mn1 = (pk1 >> 4) | ((lm1 >> 6) << 4);
-            }
-            const float dsc0 = d * static_cast<float>(sc0);
-            const float dmn0 = dmin * static_cast<float>(mn0);
-            const float dsc1 = d * static_cast<float>(sc1);
-            const float dmn1 = dmin * static_cast<float>(mn1);
-            const uint8_t qByte = __ldg(blk + kQsOff + p * 32 + lane);
-            int q0 = qByte & 15;
-            int q1 = qByte >> 4;
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = (q4 >> (k * 8)) & 255u;
+            int q0i = static_cast<int>(qb & 15u);
+            int q1i = static_cast<int>(qb >> 4);
             if constexpr (kQuant == 9) {
-                q0 |= (((qhByte >> s0) & 1) << 4);
-                q1 |= (((qhByte >> s1) & 1) << 4);
+                const uint32_t qhb = (qh4 >> (k * 8)) & 255u;
+                q0i |= static_cast<int>(((qhb >> s0) & 1u) << 4);
+                q1i |= static_cast<int>(((qhb >> s1) & 1u) << 4);
             }
-            const int idx0 = (s0 << 5) + lane;
-            const int idx1 = (s1 << 5) + lane;
-            if (idx0 < chunkLen) moeFmaTile<kTileT>(sX, idx0, validT, dsc0 * static_cast<float>(q0) - dmn0, acc);
-            if (idx1 < chunkLen) moeFmaTile<kTileT>(sX, idx1, validT, dsc1 * static_cast<float>(q1) - dmn1, acc);
+            q0f[k] = static_cast<float>(q0i);
+            q1f[k] = static_cast<float>(q1i);
+        }
+        const int base0 = (s0 << 5) + (g4 << 2);
+        const int base1 = (s1 << 5) + (g4 << 2);
+        if (chunkLen >= 256) {
+            #pragma unroll
+            for (int ti = 0; ti < kTileT; ++ti) {
+                if (kTileT == 1 || ti < validT) {
+                    const float4 x0 = *reinterpret_cast<const float4*>(sX[ti] + base0);
+                    const float4 x1 = *reinterpret_cast<const float4*>(sX[ti] + base1);
+                    const float dot0 = fmaf(x0.x, q0f[0], fmaf(x0.y, q0f[1], fmaf(x0.z, q0f[2], x0.w * q0f[3])));
+                    const float sum0 = (x0.x + x0.y) + (x0.z + x0.w);
+                    const float dot1 = fmaf(x1.x, q1f[0], fmaf(x1.y, q1f[1], fmaf(x1.z, q1f[2], x1.w * q1f[3])));
+                    const float sum1 = (x1.x + x1.y) + (x1.z + x1.w);
+                    acc[ti] = fmaf(dsc0, dot0, fmaf(-dmn0, sum0, fmaf(dsc1, dot1, fmaf(-dmn1, sum1, acc[ti]))));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (base0 + k < chunkLen) moeFmaTile<kTileT>(sX, base0 + k, validT, fmaf(dsc0, q0f[k], -dmn0), acc);
+                if (base1 + k < chunkLen) moeFmaTile<kTileT>(sX, base1 + k, validT, fmaf(dsc1, q1f[k], -dmn1), acc);
+            }
         }
     } else if constexpr (kQuant == 10) {
-        // GGML Q6_K (210B/256)
+        // Round 142: 4-elem/lane vectorized Q6_K (210B/256) decode dot product:
+        // 2 uint32_t loads (ql4/qh4) + 2 scale bytes + 2x 128-bit float4 SMEM loads + factored scales!
         const uint8_t* blk = wRow + (kBase >> 8) * 210;
         const float d = moeReadHalf(blk + 208);
-        const int half16 = lane >> 4;
+        const int half = lane >> 4;
+        const int qPair = (lane >> 3) & 1;
+        const int g4 = lane & 7;
+        const int half16 = g4 >> 2;
+        const int scLoIdx = 192 + half * 8 + qPair * 2 + half16;
+        const int scHiIdx = scLoIdx + 4;
+        const int qhShiftLo = qPair * 2;
+        const int qhShiftHi = qhShiftLo + 4;
+        const uint32_t ql4 = moeReadU32(blk + half * 64 + qPair * 32 + (g4 << 2));
+        const uint32_t qh4 = moeReadU32(blk + 128 + half * 32 + (g4 << 2));
+        const float dsLo = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scLoIdx)));
+        const float dsHi = d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scHiIdx)));
+        float qLo[4], qHi[4];
         #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const uint8_t qh = __ldg(blk + 128 + half * 32 + lane);
-            const uint8_t ql0 = __ldg(blk + half * 64 + lane);
-            const uint8_t ql1 = __ldg(blk + half * 64 + 32 + lane);
-            const int scBase = 192 + half * 8 + half16;
-            const int eBase = half * 128 + lane;
-
-            const float w0 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase))))
-                           * static_cast<float>(((ql0 & 15) | ((qh & 3) << 4)) - 32);
-            const float w1 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase + 2))))
-                           * static_cast<float>(((ql1 & 15) | (((qh >> 2) & 3) << 4)) - 32);
-            const float w2 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase + 4))))
-                           * static_cast<float>(((ql0 >> 4) | (((qh >> 4) & 3) << 4)) - 32);
-            const float w3 = (d * static_cast<float>(static_cast<int8_t>(__ldg(blk + scBase + 6))))
-                           * static_cast<float>(((ql1 >> 4) | (((qh >> 6) & 3) << 4)) - 32);
-
-            if (eBase      < chunkLen) moeFmaTile<kTileT>(sX, eBase,      validT, w0, acc);
-            if (eBase + 32 < chunkLen) moeFmaTile<kTileT>(sX, eBase + 32, validT, w1, acc);
-            if (eBase + 64 < chunkLen) moeFmaTile<kTileT>(sX, eBase + 64, validT, w2, acc);
-            if (eBase + 96 < chunkLen) moeFmaTile<kTileT>(sX, eBase + 96, validT, w3, acc);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qlb = (ql4 >> (k * 8)) & 255u;
+            const uint32_t qhb = (qh4 >> (k * 8)) & 255u;
+            qLo[k] = static_cast<float>(static_cast<int>((qlb & 15u) | (((qhb >> qhShiftLo) & 3u) << 4)) - 32);
+            qHi[k] = static_cast<float>(static_cast<int>((qlb >> 4) | (((qhb >> qhShiftHi) & 3u) << 4)) - 32);
+        }
+        const int baseLo = half * 128 + qPair * 32 + (g4 << 2);
+        const int baseHi = baseLo + 64;
+        if (chunkLen >= 256) {
+            #pragma unroll
+            for (int ti = 0; ti < kTileT; ++ti) {
+                if (kTileT == 1 || ti < validT) {
+                    const float4 xLo = *reinterpret_cast<const float4*>(sX[ti] + baseLo);
+                    const float4 xHi = *reinterpret_cast<const float4*>(sX[ti] + baseHi);
+                    const float dLo = fmaf(xLo.x, qLo[0], fmaf(xLo.y, qLo[1], fmaf(xLo.z, qLo[2], xLo.w * qLo[3])));
+                    const float dHi = fmaf(xHi.x, qHi[0], fmaf(xHi.y, qHi[1], fmaf(xHi.z, qHi[2], xHi.w * qHi[3])));
+                    acc[ti] = fmaf(dsLo, dLo, fmaf(dsHi, dHi, acc[ti]));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (baseLo + k < chunkLen) moeFmaTile<kTileT>(sX, baseLo + k, validT, dsLo * qLo[k], acc);
+                if (baseHi + k < chunkLen) moeFmaTile<kTileT>(sX, baseHi + k, validT, dsHi * qHi[k], acc);
+            }
         }
     } else if constexpr (kQuant == 19) {
         // GGML IQ4_XS (136B/256)
@@ -2027,47 +2102,87 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
             if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, w, acc);
         }
     } else if constexpr (kQuant == 17) {
-        // GGML IQ3_S (110B/256)
+        // Round 142: 4-elem-per-entry IQ3_S (110B/256) decode dot product (2 entries/lane across 64 entries):
+        // 4x fewer iq3s_grid LUT lookups & global header/sign loads + 128-bit float4 SMEM loads + factored dg!
         const uint8_t* blk = wRow + (kBase >> 8) * 110;
         const float d0 = moeReadHalf(blk);
-        const int l = lane >> 3;
-        const int comp = lane & 7;
-        const int q4 = lane >> 2;
-        const int c4Shift = (comp & 3) * 8;
         #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int sc = (__ldg(blk + 106 + (g >> 1)) >> (4 * (g & 1))) & 15;
-            const float dg = d0 * static_cast<float>(1 + 2 * sc);
-            const uint8_t qh = __ldg(blk + 66 + g);
-            const int idx9 = static_cast<int>(__ldg(blk + 2 + g * 8 + q4)) | (((qh >> q4) & 1) << 8);
-            const uint8_t sg = __ldg(blk + 74 + g * 4 + l);
-            const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[idx9]);
-            const float gVal = static_cast<float>((gWord >> c4Shift) & 255u);
-            const float sign = ((sg >> comp) & 1) ? -1.0f : 1.0f;
-            const int idx = (g << 5) + lane;
-            if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, (dg * gVal) * sign, acc);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int entry = lane + pass * 32;
+            const int elemBase = entry << 2;
+            if (elemBase < chunkLen) {
+                const int g = entry >> 3;
+                const int q4 = entry & 7;
+                const int l = q4 >> 1;
+                const int baseComp = (q4 & 1) << 2;
+                const int sc = (__ldg(blk + 106 + (g >> 1)) >> (4 * (g & 1))) & 15;
+                const float dg = d0 * static_cast<float>(1 + 2 * sc);
+                const uint8_t qh = __ldg(blk + 66 + g);
+                const int idx9 = static_cast<int>(__ldg(blk + 2 + entry)) | (((qh >> q4) & 1) << 8);
+                const uint8_t sg = __ldg(blk + 74 + g * 4 + l);
+                const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[idx9]);
+                const float w0 = static_cast<float>(gWord & 255u) * (((sg >> (baseComp + 0)) & 1) ? -1.0f : 1.0f);
+                const float w1 = static_cast<float>((gWord >> 8) & 255u) * (((sg >> (baseComp + 1)) & 1) ? -1.0f : 1.0f);
+                const float w2 = static_cast<float>((gWord >> 16) & 255u) * (((sg >> (baseComp + 2)) & 1) ? -1.0f : 1.0f);
+                const float w3 = static_cast<float>((gWord >> 24) & 255u) * (((sg >> (baseComp + 3)) & 1) ? -1.0f : 1.0f);
+                if (elemBase + 4 <= chunkLen) {
+                    #pragma unroll
+                    for (int ti = 0; ti < kTileT; ++ti) {
+                        if (kTileT == 1 || ti < validT) {
+                            const float4 xv = *reinterpret_cast<const float4*>(sX[ti] + elemBase);
+                            const float dot = fmaf(xv.x, w0, fmaf(xv.y, w1, fmaf(xv.z, w2, xv.w * w3)));
+                            acc[ti] = fmaf(dg, dot, acc[ti]);
+                        }
+                    }
+                } else {
+                    if (elemBase + 0 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 0, validT, dg * w0, acc);
+                    if (elemBase + 1 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 1, validT, dg * w1, acc);
+                    if (elemBase + 2 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 2, validT, dg * w2, acc);
+                    if (elemBase + 3 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 3, validT, dg * w3, acc);
+                }
+            }
         }
     } else if constexpr (kQuant == 14) {
-        // GGML IQ3_XXS (98B/256)
+        // Round 142: 4-elem-per-entry IQ3_XXS (98B/256) decode dot product (2 entries/lane across 64 entries):
+        // 4x fewer iq3xxs_grid LUT lookups & aux loads + 128-bit float4 SMEM loads + factored dg!
         const uint8_t* blk = wRow + (kBase >> 8) * 98;
         const float d0 = moeReadHalf(blk);
-        const int l = lane >> 3;
-        const int comp = lane & 7;
-        const int q4 = lane >> 2;
-        const int c4Shift = (comp & 3) * 8;
         #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const uint32_t aux = moeReadU32(blk + 66 + g * 4);
-            const int sc = static_cast<int>((aux >> 28) & 15u);
-            const float dg = (d0 * (static_cast<float>(sc) + 0.5f)) * 0.5f;
-            const int idx8 = static_cast<int>(__ldg(blk + 2 + g * 8 + q4));
-            const uint32_t signs7 = (aux >> (7 * l)) & 127u;
-            const uint32_t signs = signs7 | ((static_cast<uint32_t>(__popc(signs7)) & 1u) << 7);
-            const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[idx8]);
-            const float gVal = static_cast<float>((gWord >> c4Shift) & 255u);
-            const float sign = ((signs >> comp) & 1u) ? -1.0f : 1.0f;
-            const int idx = (g << 5) + lane;
-            if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, (dg * gVal) * sign, acc);
+        for (int pass = 0; pass < 2; ++pass) {
+            const int entry = lane + pass * 32;
+            const int elemBase = entry << 2;
+            if (elemBase < chunkLen) {
+                const int g = entry >> 3;
+                const int q4 = entry & 7;
+                const int l = q4 >> 1;
+                const int baseComp = (q4 & 1) << 2;
+                const uint32_t aux = moeReadU32(blk + 66 + g * 4);
+                const int sc = static_cast<int>((aux >> 28) & 15u);
+                const float dg = (d0 * (static_cast<float>(sc) + 0.5f)) * 0.5f;
+                const int idx8 = static_cast<int>(__ldg(blk + 2 + entry));
+                const uint32_t signs7 = (aux >> (7 * l)) & 127u;
+                const uint32_t signs = signs7 | ((static_cast<uint32_t>(__popc(signs7)) & 1u) << 7);
+                const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[idx8]);
+                const float w0 = static_cast<float>(gWord & 255u) * (((signs >> (baseComp + 0)) & 1u) ? -1.0f : 1.0f);
+                const float w1 = static_cast<float>((gWord >> 8) & 255u) * (((signs >> (baseComp + 1)) & 1u) ? -1.0f : 1.0f);
+                const float w2 = static_cast<float>((gWord >> 16) & 255u) * (((signs >> (baseComp + 2)) & 1u) ? -1.0f : 1.0f);
+                const float w3 = static_cast<float>((gWord >> 24) & 255u) * (((signs >> (baseComp + 3)) & 1u) ? -1.0f : 1.0f);
+                if (elemBase + 4 <= chunkLen) {
+                    #pragma unroll
+                    for (int ti = 0; ti < kTileT; ++ti) {
+                        if (kTileT == 1 || ti < validT) {
+                            const float4 xv = *reinterpret_cast<const float4*>(sX[ti] + elemBase);
+                            const float dot = fmaf(xv.x, w0, fmaf(xv.y, w1, fmaf(xv.z, w2, xv.w * w3)));
+                            acc[ti] = fmaf(dg, dot, acc[ti]);
+                        }
+                    }
+                } else {
+                    if (elemBase + 0 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 0, validT, dg * w0, acc);
+                    if (elemBase + 1 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 1, validT, dg * w1, acc);
+                    if (elemBase + 2 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 2, validT, dg * w2, acc);
+                    if (elemBase + 3 < chunkLen) moeFmaTile<kTileT>(sX, elemBase + 3, validT, dg * w3, acc);
+                }
+            }
         }
     } else {
         // Generic runtime fallback (uncommon GGML types or mixed gate/up quant)
@@ -2139,7 +2254,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
     float* __restrict__ inter,
     LongType numExperts, LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
-    __shared__ float sX[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
+    __shared__ __align__(16) float sX[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
     __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
     __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
 
@@ -2226,7 +2341,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
     const void* __restrict__ topkWeights, int wgtTypeCode,
     void* __restrict__ outBuf, int outTypeCode,
     LongType numExperts, LongType dIn, LongType hExp, int topK) {
-    __shared__ float sInter[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
+    __shared__ __align__(16) float sInter[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
     __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
     __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
 
@@ -2296,7 +2411,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
     LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
     constexpr int kTileT = kIsSwiGlu ? 8 : 16;
-    __shared__ float sX[kTileT][MOE_FFN_EXT_CHUNK_K];
+    __shared__ __align__(16) float sX[kTileT][MOE_FFN_EXT_CHUNK_K];
     __shared__ int32_t sSlots[kTileT];
     __shared__ LongType sToks[kTileT];
 
@@ -2387,7 +2502,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKer
     float* __restrict__ outF32,
     LongType dIn, LongType hExp, int topK) {
     constexpr int kTileT = 16;
-    __shared__ float sInter[kTileT][MOE_FFN_EXT_CHUNK_K];
+    __shared__ __align__(16) float sInter[kTileT][MOE_FFN_EXT_CHUNK_K];
     __shared__ int32_t sSlots[kTileT];
     __shared__ LongType sToks[kTileT];
     __shared__ float sWgts[kTileT];
@@ -2670,11 +2785,13 @@ SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
         const int sub = lane & 3;
         const int groupLeader = lane & ~3;
         uint4* dstU4 = reinterpret_cast<uint4*>(dstRow);
+        float dVal = 0.0f;
+        if (bLocal < nBlocksChunk && sub == 0) {
+            dVal = moeReadHalf(wRow + ((kBase >> 5) + bLocal) * 34);
+        }
+        const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
         if (bLocal < nBlocksChunk) {
             const uint8_t* blk = wRow + ((kBase >> 5) + bLocal) * 34;
-            float dVal = 0.0f;
-            if (sub == 0) dVal = moeReadHalf(blk);
-            const float d = __shfl_sync(0xffffffffu, dVal, groupLeader);
             const uint8_t* qPtr = blk + 2 + (sub << 3);
             uint4 packed;
             packed.x = moePack2Bf16Bits(d * static_cast<float>(static_cast<int8_t>(__ldg(qPtr + 0))),
