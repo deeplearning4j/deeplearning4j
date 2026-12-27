@@ -246,6 +246,23 @@ struct BuildSegmentsAdmissionMemo {
   std::unordered_map<std::string, LaneMemberMemoValue> pass1StructuralEntries;
   std::unordered_map<std::string, LaneMemberMemoValue> probeStructuralEntries;
   std::unordered_map<std::string, kernelspec::RowDispatch> dispatchStructuralEntries;
+  // O(1) flat slot-admitted fast table for GraphBackend::laneSlotRejection during
+  // O(N^2) segment extension scans (e.g. Vulkan canResolveSegment calling slotRejection
+  // 264k+ times across a 727-slot segment). Populated when kernelLaneSlotRejection
+  // returns "" for a clean (no artifactOutputDirectory, no override) slot.
+  bool fastSlotActive = false;
+  const GraphBackend* fastBackend = nullptr;
+  const char* fastEngine = nullptr;
+  int fastDeviceOrdinal = -1;
+  int fastSlotCount = 0;
+  int fastTotalSlots = 0;
+  const LongType* const* fastExtShapeInfos = nullptr;
+  int fastNumExtShapeInfos = 0;
+  NDArray* const* fastLiveOutputSlots = nullptr;
+  int fastNumLiveOutputSlots = 0;
+  bool fastRuntimeCompileAllowed = false;
+  std::string fastRuntimeArtifactDir;
+  std::vector<int8_t> fastSlotAdmitted;
 };
 
 thread_local BuildSegmentsAdmissionMemo gBuildSegmentsMemo;
@@ -786,7 +803,7 @@ void copyActiveRowDispatchRuns_(const kernelspec::RowDispatch& src, kernelspec::
 }
 
 kernelspec::RowDispatch dispatchDescribedSlotMemoized(
-    kernelspec::SlotDescriptor& described,
+    const kernelspec::SlotDescriptor& described,
     std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix = nullptr) {
   if (eligible) {
@@ -842,7 +859,7 @@ kernelspec::RowDispatch dispatchDescribedSlotMemoized(
           remapSlotIds(remapSlotIds, part);
         }
       }
-      out.slot.fusedChain = std::move(described.fusedChain);
+      out.slot.fusedChain = described.fusedChain;
       return out;
     }
   }
@@ -2104,8 +2121,61 @@ kernelspec::SlotDescriptor describeLaneSlot(const kernelspec::DeviceProfile& dev
       }
     }
   }
-  if (useDescribedMemo) gBuildSegmentsMemo.describedSlots.emplace(descKey, described);
+  if (useDescribedMemo) {
+    auto [insIt, _] = gBuildSegmentsMemo.describedSlots.emplace(descKey, std::move(described));
+    return insIt->second;
+  }
   return described;
+}
+
+const kernelspec::SlotDescriptor* describeLaneSlotConstPtr_(
+    const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
+    int slotIndex, int totalSlots, kernelspec::SlotDescriptor& ownedOut) {
+  NDArray** resolvedOutputSlots = const_cast<NDArray**>(request.liveOutputSlots);
+  int resolvedTotalOutputSlots = request.numLiveOutputSlots;
+  if (resolvedOutputSlots != nullptr &&
+      !slotHasAnyLiveOutputSlot_(slots, slotIndex, totalSlots, resolvedOutputSlots, resolvedTotalOutputSlots)) {
+    resolvedOutputSlots = nullptr;
+    resolvedTotalOutputSlots = 0;
+  }
+  BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
+  const bool useDescribedMemo =
+      memo.depth > 0 && memo.slots == slots && request.artifactOutputDirectory.empty();
+  if (useDescribedMemo) {
+    BuildSegmentsDescribedSlotKey descKey;
+    descKey.slotIndex = slotIndex;
+    descKey.totalSlots = totalSlots;
+    descKey.recordsKernelStatus = kernelspec::dispatchRecordsKernelStatus(device);
+    descKey.runtimeCompilationAllowed = request.runtimeCompilationAllowed;
+    descKey.runtimeArtifactDirectory = request.runtimeArtifactDirectory;
+    descKey.liveOutputSlots = resolvedOutputSlots;
+    descKey.numLiveOutputSlots = resolvedTotalOutputSlots;
+    descKey.externalInputShapeInfos = request.externalInputShapeInfos;
+    descKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
+    descKey.externalInputOffsets = request.externalInputOffsets;
+    descKey.externalInputValues = request.externalInputValues;
+    descKey.externalInputValueCounts = request.externalInputValueCounts;
+    auto it = memo.describedSlots.find(descKey);
+    if (it != memo.describedSlots.end()) {
+      if (it->second.device.ordinal == device.ordinal &&
+          it->second.device.profileKey() == device.profileKey()) {
+        return &it->second;
+      }
+      ownedOut = it->second;
+      ownedOut.device = device;
+      return &ownedOut;
+    }
+    ownedOut = describeLaneSlot(device, request, slots, slotIndex, totalSlots);
+    auto itAfter = memo.describedSlots.find(descKey);
+    if (itAfter != memo.describedSlots.end() &&
+        itAfter->second.device.ordinal == device.ordinal &&
+        itAfter->second.device.profileKey() == device.profileKey()) {
+      return &itAfter->second;
+    }
+    return &ownedOut;
+  }
+  ownedOut = describeLaneSlot(device, request, slots, slotIndex, totalSlots);
+  return &ownedOut;
 }
 
 kernelspec::RowDispatch dispatchLaneSlot(const kernelspec::DeviceProfile& device, const GraphBackendRequest& request,
@@ -2378,9 +2448,47 @@ std::string resolvedViewRangeStorageHazard(const kernelspec::DispatchRangePlan& 
   return rangeStorageHazard(readChecked, externalInputs, numExternalInputs, outputSlots, totalOutputSlots, originOf, members);
 }
 
-std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispatch>& dispatches,
-                                          const std::vector<std::string>& rejections,
-                                          const DispatchRunPolicy& policy) {
+namespace {
+bool isFastChainableCastDispatch_(const kernelspec::RowDispatch& d) {
+  return d.kind == kernelspec::RowProgramKind::CAST &&
+         d.layout.storageAction == kernelspec::LayoutStorageAction::LOGICAL &&
+         d.castPairs.size() == 1 && d.slot.inputs.size() == 1 && d.slot.outputs.size() == 1 &&
+         d.castPairs[0].source == 0 && d.slot.inputs[0].shape == d.slot.outputs[0].shape &&
+         d.slot.outputs[0].elements() > 0;
+}
+
+bool canStructurallyFuseWholeRange_(const std::vector<kernelspec::RowDispatch>& members) {
+  if (members.size() <= 1) return true;
+  const kernelspec::RowDispatch& head = members.front();
+  const bool headProducer =
+      head.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(head.kind);
+  const bool headCast = !headProducer && isFastChainableCastDispatch_(head);
+  const bool headCanChain =
+      head.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(head) && head.kernelStatusCode == 0 &&
+      ((headProducer && head.slot.outputs.size() == 1) || headCast ||
+       head.kind == kernelspec::RowProgramKind::MAP);
+  if (!headCanChain) return false;
+  const std::vector<LongType>& headSpace =
+      (headProducer || headCast) ? head.slot.outputs.front().shape : head.map.space;
+  for (size_t i = 1; i < members.size(); ++i) {
+    const kernelspec::RowDispatch& m = members[i];
+    if (!m.hasProgram() || m.kernelStatusCode != 0 || m.slot.device.ordinal != head.slot.device.ordinal) {
+      return false;
+    }
+    if (kernelspec::dispatchDrawsRuntimeState(m)) continue;
+    if (isFastChainableCastDispatch_(m)) {
+      if (m.slot.outputs.front().shape != headSpace) return false;
+    } else if (m.kind != kernelspec::RowProgramKind::MAP || m.map.space != headSpace) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::vector<DispatchRun> planDispatchRunsImpl_(const std::vector<kernelspec::RowDispatch>& dispatches,
+                                               const std::vector<std::string>& rejections,
+                                               const DispatchRunPolicy& policy,
+                                               bool populateSingleMemberDispatches) {
   std::vector<DispatchRun> runs;
   const int count = static_cast<int>(dispatches.size());
   runs.reserve(static_cast<size_t>(count));
@@ -2407,28 +2515,18 @@ std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispa
     run.first = at;
     run.last = at;
     run.compiled = true;
-    auto isFastChainableCast = [](const kernelspec::RowDispatch& d) -> bool {
-      return d.kind == kernelspec::RowProgramKind::CAST &&
-             d.layout.storageAction == kernelspec::LayoutStorageAction::LOGICAL &&
-             d.castPairs.size() == 1 && d.slot.inputs.size() == 1 && d.slot.outputs.size() == 1 &&
-             d.castPairs[0].source == 0 && d.slot.inputs[0].shape == d.slot.outputs[0].shape &&
-             d.slot.outputs[0].elements() > 0;
-    };
     // Borrow head from the immutable dispatches vector (NEVER run.members.front(), which
     // reallocates when run.members.push_back grows the vector!).
     const kernelspec::RowDispatch& head = dispatches[static_cast<size_t>(at)];
     const bool headProducer =
         head.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(head.kind);
-    const bool headCast = !headProducer && isFastChainableCast(head);
+    const bool headCast = !headProducer && isFastChainableCastDispatch_(head);
     const bool headCanChain =
         head.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(head) && head.kernelStatusCode == 0 &&
         ((headProducer && head.slot.outputs.size() == 1) || headCast ||
          head.kind == kernelspec::RowProgramKind::MAP);
     const std::vector<LongType>* headSpace =
         headCanChain ? &((headProducer || headCast) ? head.slot.outputs.front().shape : head.map.space) : nullptr;
-    // RowDispatch is ~20 KB; over-reserving 8-64 entries for a 1-member run triggers glibc mmap/munmap
-    // + minor page faults. Pre-count only candidates that pass the O(1) kind/space pre-filter and cap
-    // initial reservation at 4 so single-member runs allocate 1x20 KB from tcache instead of 320 KB+ mmap.
     size_t reserveCount = 1;
     if (policy.fuse && headCanChain) {
       const int maxCap = (policy.maxMembers > 0) ? policy.maxMembers : 16;
@@ -2440,7 +2538,7 @@ std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispa
           break;
         }
         if (!kernelspec::dispatchDrawsRuntimeState(look)) {
-          const bool lookCast = isFastChainableCast(look);
+          const bool lookCast = isFastChainableCastDispatch_(look);
           if (lookCast) {
             if (look.slot.outputs.front().shape != *headSpace) break;
           } else if (look.kind != kernelspec::RowProgramKind::MAP || look.map.space != *headSpace) {
@@ -2450,9 +2548,11 @@ std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispa
         ++reserveCount;
       }
     }
-    run.members.reserve(reserveCount);
-    run.members.emplace_back();
-    copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
+    if (populateSingleMemberDispatches) {
+      run.members.reserve(reserveCount);
+      run.members.emplace_back();
+      copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
+    }
     bool hasVisible = false;
     while (policy.fuse && run.last + 1 < count &&
            (policy.maxMembers <= 0 || run.last + 1 - run.first + 1 <= policy.maxMembers) &&
@@ -2465,7 +2565,7 @@ std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispa
           cand.slot.device.ordinal != head.slot.device.ordinal) {
         if (!policy.beforePlan || !DSP_DIAG_ENABLED(FUSION)) break;
       } else if (!kernelspec::dispatchDrawsRuntimeState(cand)) {
-        const bool candCast = isFastChainableCast(cand);
+        const bool candCast = isFastChainableCastDispatch_(cand);
         if (candCast) {
           if (cand.slot.outputs.front().shape != *headSpace) {
             run.stopReason = "every chained member must be a MAP over the producer's output space";
@@ -2475,6 +2575,11 @@ std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispa
           run.stopReason = "every chained member must be a MAP over the producer's output space";
           break;
         }
+      }
+      if (run.members.empty()) {
+        run.members.reserve(std::max<size_t>(reserveCount, 2));
+        run.members.emplace_back();
+        copyActiveRowDispatchRuns_(dispatches[static_cast<size_t>(at)], run.members.back());
       }
       run.members.emplace_back();
       copyActiveRowDispatchRuns_(cand, run.members.back());
@@ -2503,11 +2608,20 @@ std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispa
       hasVisible = true;
       run.last = next;
     }
-    if (!hasVisible) run.visible = visibleFor(run.first, run.last);
+    if (!hasVisible && (populateSingleMemberDispatches || run.last > run.first)) {
+      run.visible = visibleFor(run.first, run.last);
+    }
     at = run.last + 1;
     finish(std::move(run));
   }
   return runs;
+}
+}  // namespace
+
+std::vector<DispatchRun> planDispatchRuns(const std::vector<kernelspec::RowDispatch>& dispatches,
+                                          const std::vector<std::string>& rejections,
+                                          const DispatchRunPolicy& policy) {
+  return planDispatchRunsImpl_(dispatches, rejections, policy, /*populateSingleMemberDispatches=*/true);
 }
 
 std::string kernelLaneSlotRejection(const char* engine, const kernelspec::DeviceProfile& device,
@@ -2517,11 +2631,9 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
   why = placementRejection(engine, device, slots, slotIndex, slotIndex);
   if (!why.empty()) return why;
   try {
-    // Same contract as admitLaneRange: a lane exception is rethrown in production and is the census's answer
-    // only inside a KernelSpecCensusProbeScope.
-    const ErrorContextProbeGuard callerError;
     const int total = request.totalSlots > 0 ? request.totalSlots : slotIndex + 1;
-    if (gBuildSegmentsMemo.depth > 0 && gBuildSegmentsMemo.slots == slots &&
+    BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
+    if (memo.depth > 0 && memo.slots == slots &&
         request.artifactOutputDirectory.empty()) {
       if (!request.explicitSegmentOverride && !kernelspec::kernelSpecCensusAbsorbsDefect()) {
         const BuildSegmentsInputShapeReachability* reach =
@@ -2545,25 +2657,30 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
       shapeMissKey.externalInputShapeInfos = request.externalInputShapeInfos;
       shapeMissKey.numExternalInputShapeInfos = request.numExternalInputShapeInfos;
       {
-        auto msIt = gBuildSegmentsMemo.missingShapeRejections.find(shapeMissKey);
-        if (msIt != gBuildSegmentsMemo.missingShapeRejections.end()) return msIt->second;
+        auto msIt = memo.missingShapeRejections.find(shapeMissKey);
+        if (msIt != memo.missingShapeRejections.end()) return msIt->second;
       }
       const std::string* compactPrefix = nullptr;
       const uint32_t prefixId = internBuildSegmentsPrefixId(engine, device, request, total, &compactPrefix, forceNoLive);
       const uint64_t slotKey = packBuildSegmentsIntKey(prefixId, slotIndex);
-      if (auto rIt = gBuildSegmentsMemo.slotRejectionEntries.find(slotKey);
-          rIt != gBuildSegmentsMemo.slotRejectionEntries.end()) {
+      if (auto rIt = memo.slotRejectionEntries.find(slotKey);
+          rIt != memo.slotRejectionEntries.end()) {
         return rIt->second.rejection;
       }
-      auto it = gBuildSegmentsMemo.slotEntries.find(slotKey);
-      if (it != gBuildSegmentsMemo.slotEntries.end()) {
+      auto it = memo.slotEntries.find(slotKey);
+      if (it != memo.slotEntries.end()) {
         return it->second.rejection;
       }
-      kernelspec::SlotDescriptor described = describeLaneSlot(device, request, slots, slotIndex, total);
+      // Same contract as admitLaneRange: guard caller error context only when actually
+      // running description/dispatch/admission (skipped on O(1) memo hits above).
+      const ErrorContextProbeGuard callerError;
+      kernelspec::SlotDescriptor describedOwned;
+      const kernelspec::SlotDescriptor& described =
+          *describeLaneSlotConstPtr_(device, request, slots, slotIndex, total, describedOwned);
       if (!described.rejection.empty() &&
           described.rejection.find("has no recorded shape") != std::string::npos) {
-        gBuildSegmentsMemo.missingShapeRejections.emplace(shapeMissKey, described.rejection);
-        gBuildSegmentsMemo.slotRejectionEntries.emplace(
+        memo.missingShapeRejections.emplace(shapeMissKey, described.rejection);
+        memo.slotRejectionEntries.emplace(
             slotKey, SlotDescAdmitValue{described.rejection, false, false});
         return described.rejection;
       }
@@ -2602,14 +2719,14 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
                 finalRegion = false;
               }
             }
-            gBuildSegmentsMemo.slotRejectionEntries.emplace(
+            memo.slotRejectionEntries.emplace(
                 slotKey, SlotDescAdmitValue{finalWhy, finalRegion, isRaw});
             return finalWhy;
           }
         }
       }
       kernelspec::RowDispatch dispatched = dispatchDescribedSlotMemoized(
-          described, gBuildSegmentsMemo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix);
+          described, memo.dispatchStructuralEntries, descKeyBuf, descEligible, compactPrefix);
       const bool isRaw = dispatched.hasProgram() && dispatched.kind == kernelspec::RowProgramKind::LAYOUT &&
                          dispatched.layout.storageAction == kernelspec::LayoutStorageAction::BUFFER_BYTES;
       bool nativeRegion = false;
@@ -2619,14 +2736,14 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         thread_local std::string keyBuf;
         rejection = admitSlotMemberOnLaneMemoized(
             slotTables, dispatched, slots[slotIndex], &nativeRegion,
-            gBuildSegmentsMemo.probeStructuralEntries, keyBuf, compactPrefix, &slotSpecificRejection);
+            memo.probeStructuralEntries, keyBuf, compactPrefix, &slotSpecificRejection);
       } else {
         rejection =
             admitSlotMemberOnRegisteredLane(engine, dispatched, slots[slotIndex], &nativeRegion).text();
       }
       if (!dispatched.slot.rejection.empty() &&
           dispatched.slot.rejection.find("has no recorded shape") != std::string::npos) {
-        gBuildSegmentsMemo.missingShapeRejections.emplace(shapeMissKey, rejection);
+        memo.missingShapeRejections.emplace(shapeMissKey, rejection);
       }
       if (usePersistentDesc && !pDescKeyBuf.empty()) {
         const SlotDescAdmitValue cachedVal =
@@ -2639,10 +2756,11 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
           dcache.entries.emplace(pDescKeyBuf, cachedVal);
         }
       }
-      gBuildSegmentsMemo.slotRejectionEntries.emplace(
+      memo.slotRejectionEntries.emplace(
           slotKey, SlotDescAdmitValue{rejection, nativeRegion, isRaw});
       return rejection;
     }
+    const ErrorContextProbeGuard callerError;
     kernelspec::RowDispatch dispatched = dispatchLaneSlot(device, request, slots, slotIndex, total);
     kernelspec::RegisteredLaneTables slotTables;
     if (!kernelspec::kernelSpecCensusAbsorbsDefect() && request.artifactOutputDirectory.empty() &&
@@ -2991,17 +3109,63 @@ std::string GraphBackend::slotDeviceProfile(const GraphBackendRequest& request, 
 std::string GraphBackend::laneSlotRejection(const GraphBackendRequest& request, NativeSlot* slots, int slotIndex) const {
   const char* engine = kernelLaneEngine();
   if (engine != nullptr && *engine != '\0') {
-    if (const BuildSegmentsDeviceProfileEntry* cached =
-            resolveBuildSegmentsDeviceProfileEntry_(slots, engine,
-                                                    (slots != nullptr && slotIndex >= 0 &&
-                                                     (request.totalSlots <= 0 || slotIndex < request.totalSlots))
-                                                        ? slots[slotIndex].targetDeviceId
-                                                        : -1)) {
-      const std::string boundsWhy = rangeBounds(request, slots, slotIndex, slotIndex, request.totalSlots);
-      recordLaneBackendNameOnceInBuildSegments_(this, engine);
-      if (!boundsWhy.empty()) return boundsWhy;
-      if (!cached->found) return cached->error;
-      return kernelLaneSlotRejection(engine, cached->profile, request, slots, slotIndex);
+    BuildSegmentsAdmissionMemo& memo = gBuildSegmentsMemo;
+    if (memo.depth > 0 && memo.slots == slots && slots != nullptr && slotIndex >= 0 &&
+        (request.totalSlots <= 0 || slotIndex < request.totalSlots)) {
+      if (memo.fastSlotActive && memo.fastBackend == this && memo.fastEngine == engine &&
+          slotIndex < memo.fastSlotCount &&
+          slots[slotIndex].targetDeviceId == memo.fastDeviceOrdinal &&
+          request.totalSlots == memo.fastTotalSlots &&
+          request.externalInputShapeInfos == memo.fastExtShapeInfos &&
+          request.numExternalInputShapeInfos == memo.fastNumExtShapeInfos &&
+          request.liveOutputSlots == memo.fastLiveOutputSlots &&
+          request.numLiveOutputSlots == memo.fastNumLiveOutputSlots &&
+          request.runtimeCompilationAllowed == memo.fastRuntimeCompileAllowed &&
+          request.artifactOutputDirectory.empty() && !request.explicitSegmentOverride &&
+          request.runtimeArtifactDirectory == memo.fastRuntimeArtifactDir &&
+          memo.fastSlotAdmitted[static_cast<size_t>(slotIndex)] == 1) {
+        return std::string();
+      }
+      if (const BuildSegmentsDeviceProfileEntry* cached =
+              resolveBuildSegmentsDeviceProfileEntry_(slots, engine, slots[slotIndex].targetDeviceId)) {
+        const std::string boundsWhy = rangeBounds(request, slots, slotIndex, slotIndex, request.totalSlots);
+        recordLaneBackendNameOnceInBuildSegments_(this, engine);
+        if (!boundsWhy.empty()) return boundsWhy;
+        if (!cached->found) return cached->error;
+        std::string rej = kernelLaneSlotRejection(engine, cached->profile, request, slots, slotIndex);
+        if (rej.empty() && request.artifactOutputDirectory.empty() && !request.explicitSegmentOverride &&
+            request.totalSlots > 0 && !kernelspec::kernelSpecCensusAbsorbsDefect()) {
+          const int targetDev = slots[slotIndex].targetDeviceId;
+          const bool sameFastTable =
+              memo.fastSlotActive && memo.fastBackend == this && memo.fastEngine == engine &&
+              memo.fastDeviceOrdinal == targetDev && memo.fastTotalSlots == request.totalSlots &&
+              memo.fastExtShapeInfos == request.externalInputShapeInfos &&
+              memo.fastNumExtShapeInfos == request.numExternalInputShapeInfos &&
+              memo.fastLiveOutputSlots == request.liveOutputSlots &&
+              memo.fastNumLiveOutputSlots == request.numLiveOutputSlots &&
+              memo.fastRuntimeCompileAllowed == request.runtimeCompilationAllowed &&
+              memo.fastRuntimeArtifactDir == request.runtimeArtifactDirectory;
+          if (!sameFastTable) {
+            memo.fastSlotActive = true;
+            memo.fastBackend = this;
+            memo.fastEngine = engine;
+            memo.fastDeviceOrdinal = targetDev;
+            memo.fastSlotCount = request.totalSlots;
+            memo.fastTotalSlots = request.totalSlots;
+            memo.fastExtShapeInfos = request.externalInputShapeInfos;
+            memo.fastNumExtShapeInfos = request.numExternalInputShapeInfos;
+            memo.fastLiveOutputSlots = request.liveOutputSlots;
+            memo.fastNumLiveOutputSlots = request.numLiveOutputSlots;
+            memo.fastRuntimeCompileAllowed = request.runtimeCompilationAllowed;
+            memo.fastRuntimeArtifactDir = request.runtimeArtifactDirectory;
+            memo.fastSlotAdmitted.assign(static_cast<size_t>(request.totalSlots), 0);
+          }
+          if (slotIndex < memo.fastSlotCount) {
+            memo.fastSlotAdmitted[static_cast<size_t>(slotIndex)] = 1;
+          }
+        }
+        return rej;
+      }
     }
   }
   kernelspec::DeviceProfile profile;
@@ -3082,24 +3246,21 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   const bool haveLaneTables = useStructuralMemo && kernelspec::findLaneTables(engine, laneTables);
   std::unordered_map<std::string, kernelspec::RowDispatch> localDispatchMemo;
   std::unordered_map<std::string, LaneMemberMemoValue> localProbeMemo;
-  std::string descKeyBuf;
-  std::string probeKeyBuf;
-  if (useStructuralMemo) {
-    if (!useMemo) {
-      localDispatchMemo.reserve(64);
-      localProbeMemo.reserve(64);
-    }
-    descKeyBuf.reserve(512);
-    probeKeyBuf.reserve(512);
+  thread_local std::string descKeyBuf;
+  thread_local std::string probeKeyBuf;
+  if (useStructuralMemo && !useMemo) {
+    localDispatchMemo.reserve(64);
+    localProbeMemo.reserve(64);
   }
   auto& dispatchMemoRef = useMemo ? gBuildSegmentsMemo.dispatchStructuralEntries : localDispatchMemo;
   auto& probeMemoRef = useMemo ? gBuildSegmentsMemo.probeStructuralEntries : localProbeMemo;
   bool everyMemberAdmitted = true;
+  const bool censusMode = kernelspec::kernelSpecCensusAbsorbsDefect();
+  const ErrorContextProbeGuard outerErrorGuard;
   for (int i = 0; i < count; ++i) {
     const size_t at = static_cast<size_t>(i);
     const int s = start + i;
     try {
-      const ErrorContextProbeGuard callerError;
       if (useMemo) {
         const bool slotHasLive = slotHasAnyLiveOutputSlot_(
             slots, s, readableTotal, request.liveOutputSlots, request.numLiveOutputSlots);
@@ -3142,7 +3303,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
         computes[at] = nativeRegion ? 0 : 1;
       }
     } catch (const std::exception& e) {
-      if (!kernelspec::kernelSpecCensusAbsorbsDefect()) throw;
+      if (!censusMode) throw;
       rejections[at] = std::string(engine) + " slot admission failed: " + e.what();
     }
     if (!rejections[at].empty()) {
@@ -3184,13 +3345,24 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   // The whole range first: exactly laneSegmentAdmission's decision, plus the
   // lane's own check against the plan.
   if (everyMemberAdmitted) {
-    wholeWhy = rangeRejection(0, count - 1, members, published);
-    if (wholeWhy.empty()) {
-      const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(members, published);
-      wholeWhy = plan.ok() ? laneCheck(members, published, plan) : plan.rejection;
+    bool skipWholeRange = false;
+    if (count > 1 && haveLaneTables && !censusMode && !DSP_DIAG_ENABLED(FUSION)) {
+      const kernelspec::LaneTableTraits traits = laneTables.traits(laneTables.accessor);
+      if (traits.kind != kernelspec::LaneKind::DELEGATION && !traits.rangeCompiledOutsideDispatchKernel &&
+          !canStructurallyFuseWholeRange_(members)) {
+        wholeWhy = "every chained member must be a MAP over the producer's output space";
+        skipWholeRange = true;
+      }
+    }
+    if (!skipWholeRange) {
+      wholeWhy = rangeRejection(0, count - 1, members, published);
+      if (wholeWhy.empty()) {
+        const kernelspec::DispatchRangePlan plan = kernelspec::planDispatchRange(members, published);
+        wholeWhy = plan.ok() ? laneCheck(members, published, plan) : plan.rejection;
+      }
     }
     if (wholeWhy.empty() || count == 1) {
-      whole.admission.members = members;
+      whole.admission.members = std::move(members);
       whole.admission.published = std::move(published);
       runs.push_back(std::move(whole));
       return runs;
@@ -3219,7 +3391,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
                          const kernelspec::DispatchRangePlan& plan, int, int, int) {
     return laneCheck(candidate, visible, plan);
   };
-  for (DispatchRun& run : planDispatchRuns(members, rejections, policy)) {
+  for (DispatchRun& run : planDispatchRunsImpl_(members, rejections, policy, /*populateSingleMemberDispatches=*/false)) {
     LaneDispatchRun lane;
     lane.first = start + run.first;
     lane.last = start + run.last;
@@ -3227,10 +3399,12 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
     if (!run.compiled) {
       lane.admission.rejection = rejections[static_cast<size_t>(run.first)];
     } else {
-      if (run.members.size() < 2)
+      if (run.members.size() < 2) {
         lane.admission.rejection = run.stopReason.empty() ? "the run holds a single member" : run.stopReason;
-      lane.admission.members = std::move(run.members);
-      lane.admission.published = std::move(run.visible);
+      } else {
+        lane.admission.members = std::move(run.members);
+        lane.admission.published = std::move(run.visible);
+      }
     }
     if (!run.stopReason.empty())
       DSP_DIAG(FUSION, "laneDispatchRuns: %s run [%d-%d] stops before slot %d: %s", engine, lane.first, lane.last,
@@ -3284,6 +3458,8 @@ void beginBuildSegmentsAdmissionMemo(const NativeSlot* slots) {
   if (gBuildSegmentsMemo.depth == 0 || gBuildSegmentsMemo.slots != slots) {
     gBuildSegmentsMemo.slotEntries.clear();
     gBuildSegmentsMemo.slotRejectionEntries.clear();
+    gBuildSegmentsMemo.fastSlotActive = false;
+    gBuildSegmentsMemo.fastSlotAdmitted.clear();
     gBuildSegmentsMemo.prefixFails.clear();
     gBuildSegmentsMemo.prefixStates.clear();
     gBuildSegmentsMemo.mixedRanges.clear();
@@ -3310,6 +3486,8 @@ void endBuildSegmentsAdmissionMemo() {
     if (gBuildSegmentsMemo.depth == 0) {
       gBuildSegmentsMemo.slotEntries.clear();
       gBuildSegmentsMemo.slotRejectionEntries.clear();
+      gBuildSegmentsMemo.fastSlotActive = false;
+      gBuildSegmentsMemo.fastSlotAdmitted.clear();
       gBuildSegmentsMemo.prefixFails.clear();
       gBuildSegmentsMemo.prefixStates.clear();
       gBuildSegmentsMemo.mixedRanges.clear();
@@ -3332,6 +3510,8 @@ void resetBuildSegmentsLiveMemoEntries() {
   if (gBuildSegmentsMemo.depth > 0) {
     gBuildSegmentsMemo.slotEntries.clear();
     gBuildSegmentsMemo.slotRejectionEntries.clear();
+    gBuildSegmentsMemo.fastSlotActive = false;
+    gBuildSegmentsMemo.fastSlotAdmitted.clear();
     gBuildSegmentsMemo.prefixFails.clear();
     gBuildSegmentsMemo.prefixStates.clear();
     gBuildSegmentsMemo.mixedRanges.clear();
