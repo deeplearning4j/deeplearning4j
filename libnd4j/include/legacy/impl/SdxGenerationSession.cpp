@@ -1284,6 +1284,8 @@ struct sdx_generation_session {
   std::vector<int> decodeGdnStateOutputIndices;
   std::vector<int> decodeConvStatePlanIndices;
   std::vector<int> decodeConvStateOutputIndices;
+  std::vector<int> decodeRecurrentStatePlanIndices;
+  std::vector<int32_t> decodeRecurrentStateOutputIndices;
   int decodeInputIdsPlanIndex = -1;
   int decodeCausalMaskPlanIndex = -1;
   int decodePositionOffsetPlanIndex = -1;
@@ -1360,6 +1362,8 @@ void destroyExecutionState(sdx_generation_session_t* session) {
   session->decodeGdnStateOutputIndices.clear();
   session->decodeConvStatePlanIndices.clear();
   session->decodeConvStateOutputIndices.clear();
+  session->decodeRecurrentStatePlanIndices.clear();
+  session->decodeRecurrentStateOutputIndices.clear();
   session->decodePublic.clear();
   session->decodeOwned.clear();
   session->dummyEmbedding.reset();
@@ -1535,13 +1539,26 @@ bool feedbackRecurrentState(
   jobs.reserve(recurrentStates.size());
   size_t totalBytes = 0;
 
-  for (const auto& state : recurrentStates) {
-    const int inputIndex =
-        sd::dsp::runtime::detail::contextPlanInputIndex(
-            session->decodeContext, state.input);
+  const bool useCachedRecurrentIndices =
+      (&recurrentStates == &session->metadata.recurrentStates) &&
+      session->decodeRecurrentStatePlanIndices.size() == recurrentStates.size() &&
+      session->decodeRecurrentStateOutputIndices.size() == recurrentStates.size();
+  for (size_t i = 0; i < recurrentStates.size(); ++i) {
+    const auto& state = recurrentStates[i];
+    int inputIndex = -1;
     int32_t outputIndex = -1;
-    if (inputIndex < 0 ||
-        !outputIndexByName(session->decodeContext, state.output, &outputIndex)) {
+    if (useCachedRecurrentIndices) {
+      inputIndex = session->decodeRecurrentStatePlanIndices[i];
+      outputIndex = session->decodeRecurrentStateOutputIndices[i];
+    } else {
+      inputIndex = sd::dsp::runtime::detail::contextPlanInputIndex(
+          session->decodeContext, state.input);
+      if (inputIndex >= 0 &&
+          !outputIndexByName(session->decodeContext, state.output, &outputIndex)) {
+        outputIndex = -1;
+      }
+    }
+    if (inputIndex < 0 || outputIndex < 0) {
       if (error != nullptr) {
         *error = "failed to resolve recurrent state feedback: " + state.input;
       }
@@ -1823,16 +1840,26 @@ bool tryRunPrefillDirectPlan(
   std::vector<RecurrentPair> recurrentPairs;
   recurrentPairs.reserve(session->metadata.recurrentStates.size());
   std::vector<bool> deliverOutputs(static_cast<size_t>(numOutputs), false);
-  for (const auto& state : session->metadata.recurrentStates) {
+  const bool useCachedRecurrentIndices =
+      session->decodeRecurrentStatePlanIndices.size() == session->metadata.recurrentStates.size() &&
+      session->decodeRecurrentStateOutputIndices.size() == session->metadata.recurrentStates.size();
+  for (size_t i = 0; i < session->metadata.recurrentStates.size(); ++i) {
+    const auto& state = session->metadata.recurrentStates[i];
     if (inPlaceGdnCommit && state.kind == TextGenerationRecurrentStateKind::GDN) {
       continue;
     }
-    const int32_t inIdx =
-        sd::dsp::runtime::detail::contextPlanInputIndex(session->decodeContext, state.input);
+    int32_t inIdx = -1;
     int32_t outIdx = -1;
-    if (inIdx < 0 || inIdx >= numInputs ||
-        !outputIndexByName(session->decodeContext, state.output, &outIdx) ||
-        outIdx < 0 || outIdx >= numOutputs) {
+    if (useCachedRecurrentIndices) {
+      inIdx = session->decodeRecurrentStatePlanIndices[i];
+      outIdx = session->decodeRecurrentStateOutputIndices[i];
+    } else {
+      inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(session->decodeContext, state.input);
+      if (inIdx >= 0 && !outputIndexByName(session->decodeContext, state.output, &outIdx)) {
+        outIdx = -1;
+      }
+    }
+    if (inIdx < 0 || inIdx >= numInputs || outIdx < 0 || outIdx >= numOutputs) {
       return false;
     }
     recurrentPairs.push_back(RecurrentPair{
@@ -2379,6 +2406,10 @@ bool resolveDecodePlanBindings(
   session->decodeGdnStateOutputIndices.clear();
   session->decodeConvStatePlanIndices.clear();
   session->decodeConvStateOutputIndices.clear();
+  session->decodeRecurrentStatePlanIndices.clear();
+  session->decodeRecurrentStateOutputIndices.clear();
+  session->decodeRecurrentStatePlanIndices.reserve(session->metadata.recurrentStates.size());
+  session->decodeRecurrentStateOutputIndices.reserve(session->metadata.recurrentStates.size());
   for (const auto& state : session->metadata.recurrentStates) {
     int inputIndex = -1;
     int32_t outputIndex = -1;
@@ -2391,6 +2422,8 @@ bool resolveDecodePlanBindings(
       }
       return false;
     }
+    session->decodeRecurrentStatePlanIndices.push_back(inputIndex);
+    session->decodeRecurrentStateOutputIndices.push_back(outputIndex);
     if (state.kind == TextGenerationRecurrentStateKind::GDN) {
       session->decodeGdnStatePlanIndices.push_back(inputIndex);
       session->decodeGdnStateOutputIndices.push_back(outputIndex);
@@ -2439,9 +2472,11 @@ bool resetFixedExecutionState(
   writeHostInt64ElementNoSync(cachePosition, 0, 0);
   writeHostInt64ElementNoSync(actualLength, 0, 1);
 
-  auto resetPlanInput = [&](const std::string& name) -> bool {
-    const int index = sd::dsp::runtime::detail::contextPlanInputIndex(
-        session->decodeContext, name);
+  auto resetPlanInputByIndexOrName = [&](int cachedIndex, const std::string& name) -> bool {
+    const int index = cachedIndex >= 0
+                          ? cachedIndex
+                          : sd::dsp::runtime::detail::contextPlanInputIndex(
+                                session->decodeContext, name);
     NDArray* array = index >= 0
                          ? sd::dsp::runtime::detail::contextPlanInputArray(
                                session->decodeContext, index)
@@ -2457,14 +2492,31 @@ bool resetFixedExecutionState(
     return true;
   };
 
-  for (const auto& name : session->metadata.kvKeyInputs) {
-    if (!resetPlanInput(name)) return false;
+  const size_t expectedKvCount =
+      session->metadata.kvKeyInputs.size() + session->metadata.kvValueInputs.size();
+  if (session->decodeKvPlanArrays.size() == expectedKvCount) {
+    for (NDArray* kvArr : session->decodeKvPlanArrays) {
+      if (kvArr == nullptr) {
+        if (error != nullptr) *error = "fixed execution reset encountered null KV input";
+        return false;
+      }
+      assignScalar(kvArr, 0.0);
+    }
+  } else {
+    for (const auto& name : session->metadata.kvKeyInputs) {
+      if (!resetPlanInputByIndexOrName(-1, name)) return false;
+    }
+    for (const auto& name : session->metadata.kvValueInputs) {
+      if (!resetPlanInputByIndexOrName(-1, name)) return false;
+    }
   }
-  for (const auto& name : session->metadata.kvValueInputs) {
-    if (!resetPlanInput(name)) return false;
-  }
-  for (const auto& state : session->metadata.recurrentStates) {
-    if (!resetPlanInput(state.input)) return false;
+  const bool hasCachedRec =
+      session->decodeRecurrentStatePlanIndices.size() == session->metadata.recurrentStates.size();
+  for (size_t i = 0; i < session->metadata.recurrentStates.size(); ++i) {
+    const int cachedIdx = hasCachedRec ? session->decodeRecurrentStatePlanIndices[i] : -1;
+    if (!resetPlanInputByIndexOrName(cachedIdx, session->metadata.recurrentStates[i].input)) {
+      return false;
+    }
   }
 
   session->hasPrompt = false;
@@ -3648,8 +3700,10 @@ bool savePrefixSnapshotToDisk(
 
   for (size_t i = 0; ok && i < session->metadata.recurrentStates.size(); ++i) {
     const auto& state = session->metadata.recurrentStates[i];
-    const int inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
-        session->decodeContext, state.input);
+    const int inIdx = (i < session->decodeRecurrentStatePlanIndices.size())
+                          ? session->decodeRecurrentStatePlanIndices[i]
+                          : sd::dsp::runtime::detail::contextPlanInputIndex(
+                                session->decodeContext, state.input);
     NDArray* recArr = inIdx >= 0
                           ? sd::dsp::runtime::detail::contextPlanInputArray(
                                 session->decodeContext, inIdx)
@@ -3813,8 +3867,10 @@ int32_t tryRestorePrefixFromDisk(
       recPayloads.resize(header.numRecurrentTensors);
       for (size_t i = 0; valid && i < header.numRecurrentTensors; ++i) {
         const auto& state = session->metadata.recurrentStates[i];
-        const int inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
-            session->decodeContext, state.input);
+        const int inIdx = (i < session->decodeRecurrentStatePlanIndices.size())
+                              ? session->decodeRecurrentStatePlanIndices[i]
+                              : sd::dsp::runtime::detail::contextPlanInputIndex(
+                                    session->decodeContext, state.input);
         NDArray* recArr = inIdx >= 0
                               ? sd::dsp::runtime::detail::contextPlanInputArray(
                                     session->decodeContext, inIdx)
@@ -3892,8 +3948,10 @@ int32_t tryRestorePrefixFromDisk(
 
     for (size_t i = 0; i < session->metadata.recurrentStates.size(); ++i) {
       const auto& state = session->metadata.recurrentStates[i];
-      const int inIdx = sd::dsp::runtime::detail::contextPlanInputIndex(
-          session->decodeContext, state.input);
+      const int inIdx = (i < session->decodeRecurrentStatePlanIndices.size())
+                            ? session->decodeRecurrentStatePlanIndices[i]
+                            : sd::dsp::runtime::detail::contextPlanInputIndex(
+                                  session->decodeContext, state.input);
       NDArray* planRec = inIdx >= 0
                              ? sd::dsp::runtime::detail::contextPlanInputArray(
                                    session->decodeContext, inIdx)

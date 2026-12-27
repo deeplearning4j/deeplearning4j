@@ -103,13 +103,19 @@ static const char* const sCategoryNames[DSP_DIAG_NUM_CATEGORIES] = {
 
 // ─── Singleton ───────────────────────────────────────────────────────────────
 
+namespace {
+std::atomic<DspDiagnostics*> gDspDiagInstance{nullptr};
+}  // namespace
+
 DspDiagnostics& DspDiagnostics::getInstance() {
-  static DspDiagnostics* instance = nullptr;
+  if (DspDiagnostics* cached = gDspDiagInstance.load(std::memory_order_acquire)) {
+    return *cached;
+  }
   static std::once_flag initFlag;
   std::call_once(initFlag, []() {
-    instance = new DspDiagnostics();
+    gDspDiagInstance.store(new DspDiagnostics(), std::memory_order_release);
   });
-  return *instance;
+  return *gDspDiagInstance.load(std::memory_order_acquire);
 }
 
 DspDiagnostics::DspDiagnostics()
@@ -519,9 +525,19 @@ void DspDiagnostics::recordEvent(uint32_t category, int slotId, int segmentId,
 
 // ─── The event channel of graph/DspDiagnosticsCore.h ────────────────────────
 
-bool dspDiagEnabled(uint32_t category) { return DspDiagnostics::getInstance().isEnabled(category); }
+bool dspDiagEnabled(uint32_t category) {
+  if (DspDiagnostics* cached = gDspDiagInstance.load(std::memory_order_acquire)) {
+    return cached->isEnabled(category);
+  }
+  return DspDiagnostics::getInstance().isEnabled(category);
+}
 
-DspDiagLevel dspDiagLevel() { return DspDiagnostics::getInstance().getLevel(); }
+DspDiagLevel dspDiagLevel() {
+  if (DspDiagnostics* cached = gDspDiagInstance.load(std::memory_order_acquire)) {
+    return cached->getLevel();
+  }
+  return DspDiagnostics::getInstance().getLevel();
+}
 
 void dspDiagRecord(uint32_t category, int slotId, int segmentId, int deviceId, const char* opName,
                    int64_t timingUs, const char* fmt, ...) {
