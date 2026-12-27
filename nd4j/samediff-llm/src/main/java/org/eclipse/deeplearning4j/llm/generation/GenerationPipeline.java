@@ -683,6 +683,19 @@ public class GenerationPipeline implements AutoCloseable {
     @Getter
     private final KvPrefixBlockPool prefixBlockPool;
 
+    /** Static decoding/speculation capabilities resolved once from the loaded decoder graph. */
+    private final boolean nativeSpeculationSupported;
+    private final String nativeSpeculationDisabledReason;
+    private final boolean bundledMtpDetected;
+    private final boolean bundledMtpActive;
+    private final String bundledMtpDisabledReason;
+    /** Cumulative speculative decoding telemetry across generations on this pipeline. */
+    private final AtomicLong cumulativeSpeculativeProposed = new AtomicLong(0L);
+    private final AtomicLong cumulativeSpeculativeAccepted = new AtomicLong(0L);
+    private final AtomicLong cumulativeSpeculativeSteps = new AtomicLong(0L);
+    private volatile double lastDecodeTokensPerSecond = 0.0;
+    private volatile double lastSpeculativeAcceptanceRate = 0.0;
+
     private GenerationPipeline(
             SameDiff decoder, boolean ownsDecoder,
             SameDiff embedTokens, boolean ownsEmbedTokens,
@@ -748,6 +761,33 @@ public class GenerationPipeline implements AutoCloseable {
         // Sampling is pure logits post-processing (never touches graph shapes / the DSP plan), so the
         // active sampling config is runtime-mutable — one model load can serve many sampling strategies.
         this.activeSamplingConfig = config.getSamplingConfig();
+        boolean mtpDetected = decoder != null
+                && decoder.hasVariable(TARGET_HIDDEN_STATES_NAME)
+                && (decoder.hasVariable(MTP_INPUT_IDS_NAME)
+                        || decoder.hasVariable("mtp_past_qsa_k_cache")
+                        || decoder.hasVariable("mtp_past_key_values.key"));
+        String mtpDisabledReason = null;
+        if (decoder != null && decoder.hasVariable("mtp_past_qsa_k_cache")) {
+            mtpDisabledReason = "QSA sparse-attention MTP cache (mtp_past_qsa_k_cache) requires native QSA decode loop";
+        } else if (decoder != null && !decoder.hasVariable(MTP_KEY_CACHE_NAME)
+                && decoder.hasVariable("mtp_past_key_values.key")) {
+            mtpDisabledReason = "Legacy unindexed MTP KV cache layout (mtp_past_key_values.key)";
+        }
+        this.bundledMtpDetected = mtpDetected;
+        this.bundledMtpDisabledReason = mtpDisabledReason;
+        this.bundledMtpActive = decoder != null && hasBundledMtpGraph(decoder);
+        String specDisabledReason = null;
+        if (decoder != null) {
+            if (!ModelIOConfig.findQsaKeyCachePairs(decoder).isEmpty()) {
+                specDisabledReason = "QSA sparse-attention cache requires scalar per-step decode";
+            } else if (PleNgramHasher.fromGraph(decoder) != null) {
+                specDisabledReason = "PLE per-layer embeddings require scalar per-step decode";
+            } else if (config != null && config.isRotatingKvEnabled()) {
+                specDisabledReason = "Rotating KV cache requires scalar per-step decode";
+            }
+        }
+        this.nativeSpeculationDisabledReason = specDisabledReason;
+        this.nativeSpeculationSupported = (specDisabledReason == null);
 
         // Enable DSP auto-compile on models if requested. Declare every input the native
         // decode loop mutates before any shape-specific plan is compiled; marking one after
@@ -1821,7 +1861,7 @@ public class GenerationPipeline implements AutoCloseable {
         if (state == null || state.terminalResult != null || config == null) {
             return 0;
         }
-        DecodePolicy policy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
+        DecodePolicy policy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
         if (policy.kind != DecodePolicyKind.SPECULATIVE) {
             return 0;
         }
@@ -2438,18 +2478,150 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Resolve the ADR 0106 decode policy for the current call. */
     private DecodePolicy activeDecodePolicy() {
-        return resolveDecodePolicy(effectiveSampling(), config, hasBundledMtpGraph());
+        return resolveDecodePolicy(effectiveSampling(), config, hasBundledMtpGraph(), nativeSpeculationSupported);
+    }
+
+    /** Whether this pipeline's loaded decoder exposes a usable bundled NextN/MTP predictor. */
+    public boolean hasBundledMtpPredictor() {
+        return bundledMtpActive;
+    }
+
+    /** Whether the loaded decoder graph contains any bundled MTP branch (even if disabled). */
+    public boolean isBundledMtpDetected() {
+        return bundledMtpDetected;
+    }
+
+    /** Human-readable reason a detected bundled MTP branch was disabled, or {@code null}. */
+    public String getBundledMtpDisabledReason() {
+        return bundledMtpDisabledReason;
+    }
+
+    /** Whether the native speculative decode substrate supports this loaded decoder graph. */
+    public boolean isNativeSpeculationSupported() {
+        return nativeSpeculationSupported;
+    }
+
+    /** Reason native speculative decoding is unavailable for this loaded decoder graph, or {@code null}. */
+    public String getNativeSpeculationDisabledReason() {
+        return nativeSpeculationDisabledReason;
+    }
+
+    /** Whether a separate draft decoder is attached to this pipeline. */
+    public boolean hasDraftDecoder() {
+        return draftDecoder != null;
+    }
+
+    /** Effective speculative drafter name ("MTP", "DRAFT", "NGRAM", or "NONE"). */
+    public String getActiveSpeculativeDrafterName() {
+        if (config == null || config.getMaxSpeculativeTokens() <= 0 || !nativeSpeculationSupported) {
+            return "NONE";
+        }
+        SamplingConfig sampling = activeSamplingConfig != null ? activeSamplingConfig : SamplingConfig.defaultConfig();
+        DecodePolicy policy;
+        try {
+            policy = resolveDecodePolicy(sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+        } catch (IllegalArgumentException ignored) {
+            return "NONE";
+        }
+        if (policy.kind != DecodePolicyKind.SPECULATIVE) {
+            return "NONE";
+        }
+        SpeculativeDrafter drafter = config.getSpeculativeDrafter() == null
+                ? SpeculativeDrafter.AUTO : config.getSpeculativeDrafter();
+        switch (drafter) {
+            case DRAFT:
+                return draftDecoder != null ? "DRAFT" : "NONE";
+            case MTP:
+            case MTP_AUTO:
+                return bundledMtpActive ? "MTP" : "NONE";
+            case NGRAM:
+                return "NGRAM";
+            case AUTO:
+            default:
+                if (draftDecoder != null) return "DRAFT";
+                if (bundledMtpActive) return "MTP";
+                return "NGRAM";
+        }
+    }
+
+    /** Effective high-level decode mode ("SPECULATIVE_MTP", "SPECULATIVE_DRAFT", "SPECULATIVE_NGRAM", "BEAM", "CONTRASTIVE", "SCALAR_GREEDY", "SCALAR_SAMPLE"). */
+    public String getActiveDecodeMode() {
+        String drafterName = getActiveSpeculativeDrafterName();
+        if (!"NONE".equals(drafterName)) {
+            return "SPECULATIVE_" + drafterName;
+        }
+        SamplingConfig sampling = activeSamplingConfig != null ? activeSamplingConfig : SamplingConfig.defaultConfig();
+        try {
+            DecodePolicy policy = resolveDecodePolicy(sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+            switch (policy.kind) {
+                case BEAM:
+                    return "BEAM";
+                case CONTRASTIVE:
+                    return "CONTRASTIVE";
+                case GREEDY:
+                    return "SCALAR_GREEDY";
+                case SAMPLE:
+                default:
+                    return "SCALAR_SAMPLE";
+            }
+        } catch (IllegalArgumentException ignored) {
+            return sampling.isGreedy() ? "SCALAR_GREEDY" : "SCALAR_SAMPLE";
+        }
+    }
+
+    /** Structured snapshot of active decoding strategy, MTP/draft capability, and cumulative speculative stats. */
+    public Map<String, Object> getDecodingDiagnostics() {
+        Map<String, Object> diag = new LinkedHashMap<>();
+        String activeDrafter = getActiveSpeculativeDrafterName();
+        SpeculativeDrafter configuredDrafter = config != null && config.getSpeculativeDrafter() != null
+                ? config.getSpeculativeDrafter() : SpeculativeDrafter.AUTO;
+        SamplingConfig sampling = activeSamplingConfig != null ? activeSamplingConfig : SamplingConfig.defaultConfig();
+        SamplingConfig.DecodeStrategy decodeStrategy = sampling.getDecodeStrategy() != null
+                ? sampling.getDecodeStrategy() : SamplingConfig.DecodeStrategy.AUTO;
+        diag.put("activeDecodeMode", getActiveDecodeMode());
+        diag.put("activeSpeculativeDrafter", activeDrafter);
+        diag.put("configuredSpeculativeDrafter", configuredDrafter.name());
+        diag.put("configuredDecodeStrategy", decodeStrategy.name());
+        diag.put("maxSpeculativeTokens", config != null ? config.getMaxSpeculativeTokens() : 0);
+        diag.put("draftModelLoaded", draftDecoder != null);
+        if (config != null && config.getDraftModelPath() != null && !config.getDraftModelPath().isBlank()) {
+            diag.put("draftModelPath", config.getDraftModelPath());
+        }
+        diag.put("bundledMtpDetected", bundledMtpDetected);
+        diag.put("bundledMtpActive", bundledMtpActive && "MTP".equals(activeDrafter));
+        if (bundledMtpDisabledReason != null) {
+            diag.put("bundledMtpDisabledReason", bundledMtpDisabledReason);
+        }
+        diag.put("speculativeSupported", nativeSpeculationSupported);
+        if (nativeSpeculationDisabledReason != null) {
+            diag.put("speculativeDisabledReason", nativeSpeculationDisabledReason);
+        }
+        long proposed = cumulativeSpeculativeProposed.get();
+        long accepted = cumulativeSpeculativeAccepted.get();
+        long steps = cumulativeSpeculativeSteps.get();
+        diag.put("speculativeProposedTokens", proposed);
+        diag.put("speculativeAcceptedTokens", accepted);
+        diag.put("speculativeSteps", steps);
+        diag.put("speculativeAcceptanceRate", proposed > 0L ? (double) accepted / (double) proposed : lastSpeculativeAcceptanceRate);
+        diag.put("meanTokensPerStep", steps > 0L ? (double) (accepted + steps) / (double) steps : 1.0);
+        diag.put("lastDecodeTokensPerSecond", lastDecodeTokensPerSecond);
+        return diag;
     }
 
     static DecodePolicy resolveDecodePolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig,
                                             boolean hasBundledMtp) {
+        return resolveDecodePolicy(sampling, pipelineConfig, hasBundledMtp, true);
+    }
+
+    static DecodePolicy resolveDecodePolicy(SamplingConfig sampling, GenerationPipelineConfig pipelineConfig,
+                                            boolean hasBundledMtp, boolean nativeSpeculationSupported) {
         if (sampling == null) sampling = SamplingConfig.defaultConfig();
         SamplingConfig.DecodeStrategy strategy = sampling.getDecodeStrategy();
         if (strategy == null) strategy = SamplingConfig.DecodeStrategy.AUTO;
         boolean mtpAuto = pipelineConfig != null
                 && pipelineConfig.getSpeculativeDrafter() == SpeculativeDrafter.MTP_AUTO;
         int effectiveSpecWidth = pipelineConfig != null ? pipelineConfig.getMaxSpeculativeTokens() : 0;
-        if (mtpAuto && !hasBundledMtp) {
+        if (!nativeSpeculationSupported || (mtpAuto && !hasBundledMtp)) {
             effectiveSpecWidth = 0;
         }
 
@@ -2469,7 +2641,7 @@ public class GenerationPipeline implements AutoCloseable {
                 return sampledPolicy(sampling, effectiveSpecWidth);
             case SPECULATIVE: {
                 if (effectiveSpecWidth <= 0) {
-                    if (mtpAuto && !hasBundledMtp) {
+                    if (!nativeSpeculationSupported || (mtpAuto && !hasBundledMtp)) {
                         return sampling.isGreedy()
                                 ? new DecodePolicy(DecodePolicyKind.GREEDY, 1, 1, false)
                                 : sampledPolicy(sampling, 0);
@@ -2504,7 +2676,7 @@ public class GenerationPipeline implements AutoCloseable {
             case AUTO:
             default:
                 if (sampling.isGreedy()) {
-                    if (mtpAuto && hasBundledMtp && effectiveSpecWidth > 0
+                    if (effectiveSpecWidth > 0
                             && !sampling.hasConstraint()
                             && sampling.getXtcProbability() <= 0.0
                             && sampling.getNativeRepetitionLoopMaxPeriod() <= 0) {
@@ -3043,7 +3215,7 @@ public class GenerationPipeline implements AutoCloseable {
         // selected at runtime after a speculative freeze) runs as activeWindow=1 on
         // the SAME W-wide plan — greedy is the 1x1 special case of the substrate
         // (ADR 0106). Only widening beyond the frozen envelope forces a re-freeze.
-        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config, hasBundledMtpGraph()), reuseState);
+        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported), reuseState);
         if (decodeWidth > 1 && config.isRotatingKvEnabled()) {
             throw new IllegalStateException("Rotating KV decodes one token per native call (its physical "
                     + "write slot wraps per token), so it cannot run the W=" + decodeWidth
@@ -6763,7 +6935,7 @@ public class GenerationPipeline implements AutoCloseable {
         // Gated behind DEBUG because counting visible mask columns and reading decodeActualSequenceLength
         // issue synchronous GPU reductions/D2H readbacks on every streaming chunk boundary.
         if (log.isDebugEnabled()) {
-            DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
+            DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
             int recConfiguredK = config != null ? config.getMaxSpeculativeTokens() : 0;
             int recAdaptive = adaptiveSpecK < 0 ? recConfiguredK : adaptiveSpecK;
             int recResolved = state.forcedSpecDepth != null ? state.forcedSpecDepth : recAdaptive;
@@ -6963,7 +7135,7 @@ public class GenerationPipeline implements AutoCloseable {
                 // from Java, recalculating the physical slot and rotating mask before each step.
                 // CUDA-graph safety: each single-step exec is a replay of the same frozen graph (the
                 // plan shape is fixed: 1 input token, 1 output token). No shape change occurs.
-                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
+                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
                 if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE
                         && state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()) {
                     throw new IllegalStateException(
@@ -7151,7 +7323,7 @@ public class GenerationPipeline implements AutoCloseable {
                         state.sampling.getRepetitionPenalty(),
                         state.stopTokenIds);
                 int generatedTokenOffset = state.generatedSoFar != null ? state.generatedSoFar.size() : 0;
-                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph());
+                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
                 applyNativePolicy(op, decodePolicy, state.sampling, generatedTokenOffset,
                         (int) state.decodeInputIds.size(1));
                 if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE && config != null
@@ -7345,6 +7517,17 @@ public class GenerationPipeline implements AutoCloseable {
         // reads them via adjustAdaptiveSpecK().
         lastGenProposed += totalSpeculative;
         lastGenAccepted += totalAccepted;
+        if (totalSpeculative > 0) {
+            cumulativeSpeculativeProposed.addAndGet(totalSpeculative);
+            cumulativeSpeculativeAccepted.addAndGet(totalAccepted);
+            lastSpeculativeAcceptanceRate = (double) totalAccepted / (double) totalSpeculative;
+        }
+        if (speculativeSteps > 0) {
+            cumulativeSpeculativeSteps.addAndGet(speculativeSteps);
+        }
+        if (tokPerSec > 0f) {
+            lastDecodeTokensPerSecond = tokPerSec;
+        }
 
         if (nativeCount > 0) log.info("[Perf] Native decode {}", decodeTiming);
         return decodeTiming.applyTo(GenerationResult.builder())
