@@ -10,6 +10,7 @@
 
 #if defined(HAVE_VULKAN) && HAVE_VULKAN
 
+#include <execution/Threads.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/vulkan/VulkanDeviceContext.h>
 #include <graph/vulkan/VulkanDeviceManager.h>
@@ -49,6 +50,7 @@ extern void vulkanEagerFlushBatchesForDevice(int deviceId);
 extern void vulkanEagerFlushBatchesReferencing(void* ptr);
 extern void vulkanEagerFlushAllBatches();
 extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
+extern bool vulkanDeviceComputeKnownIdle(int deviceId, uint64_t latestOrder);
 
 namespace {
 
@@ -1693,37 +1695,69 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     // DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT allocation is already mapped, copying
     // directly avoids temporary staging VkDeviceMemory + GPU copy pass. Always take
     // this path for large uploads (>= 1 MiB) to avoid doubling peak RAM; also take it
-    // for medium uploads (> 64 KiB, above vkCmdUpdateBuffer) whenever this stream is
-    // idle and outside a deferred submission batch (e.g. initial model weight loading).
+    // whenever this stream is idle and outside a deferred submission batch for medium
+    // uploads (> 64 KiB) or ANY size when the compute queue is already known idle (e.g.
+    // initial model weight loading of ~200 small norm/bias tensors without stalling or
+    // polluting pending_ with one-shot vkCmdUpdateBuffer submits).
     const bool noOpenTransferBatches =
         g_totalOpenTransferBatches.load(std::memory_order_relaxed) == 0 ||
         g_transferBatchesTls.batches.empty();
-    const bool idleUmaMediumUpload =
-        commandBytes > 65536 && pending_.empty() && noOpenTransferBatches &&
+    const bool streamAndThreadIdle =
+        pending_.empty() && noOpenTransferBatches &&
         !vulkanDeviceDeferredActiveOnThisThread(deviceId_);
-    if ((commandBytes >= kUmaDirectUploadThreshold || idleUmaMediumUpload) &&
+    const bool deviceKnownIdle =
+        context_ != nullptr &&
+        vulkanDeviceComputeKnownIdle(deviceId_, context_->latestQueueOrder());
+    const bool idleUmaDirectUpload =
+        streamAndThreadIdle && (commandBytes > 65536 || deviceKnownIdle);
+    if ((commandBytes >= kUmaDirectUploadThreshold || idleUmaDirectUpload) &&
         context_ != nullptr && context_->caps().uma &&
         dstRecord.hostVisible && dstRecord.mappedPtr != nullptr &&
         (dstRecord.memoryPropertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
-      if (!flushOpenTransferBatchForStream(this, /*lockMutex=*/false)) {
-        return false;
+      if (!streamAndThreadIdle || !deviceKnownIdle) {
+        if (!flushOpenTransferBatchForStream(this, /*lockMutex=*/false)) {
+          return false;
+        }
+        if (!pending_.empty() && !collectCompleted(true, nextSequence_ - 1)) {
+          return false;
+        }
+        const VkResult flushRes = context_->flushDeferredSubmission();
+        if (flushRes != VK_SUCCESS) {
+          if (flushRes == VK_ERROR_DEVICE_LOST) context_->markLost();
+          return false;
+        }
+        const VkResult idleRes = context_->waitComputeIdle();
+        if (idleRes != VK_SUCCESS) {
+          if (idleRes == VK_ERROR_DEVICE_LOST) context_->markLost();
+          return false;
+        }
       }
-      if (!pending_.empty() && !collectCompleted(true, nextSequence_ - 1)) {
-        return false;
+      uint8_t* const dstBase =
+          static_cast<uint8_t*>(dstRecord.mappedPtr) + dstInterior + dstOffset;
+      const uint8_t* const srcBase =
+          static_cast<const uint8_t*>(src) + srcOffset;
+      constexpr VkDeviceSize kUmaParallelCopyMinBytes = 4u * 1024u * 1024u;
+      if (commandBytes >= kUmaParallelCopyMinBytes) {
+        constexpr size_t kChunkGranularity = 64u * 1024u;
+        const size_t totalBytes = static_cast<size_t>(commandBytes);
+        const sd::LongType numChunks = static_cast<sd::LongType>(
+            (totalBytes + kChunkGranularity - 1u) / kChunkGranularity);
+        samediff::Threads::parallel_for(
+            [dstBase, srcBase, totalBytes](sd::LongType /*thread_id*/,
+                                           sd::LongType start, sd::LongType stop,
+                                           sd::LongType /*inc*/) {
+              const size_t beginOff = static_cast<size_t>(start) * kChunkGranularity;
+              if (beginOff >= totalBytes) return;
+              const size_t endOff =
+                  std::min(static_cast<size_t>(stop) * kChunkGranularity, totalBytes);
+              if (endOff > beginOff) {
+                std::memcpy(dstBase + beginOff, srcBase + beginOff, endOff - beginOff);
+              }
+            },
+            0, numChunks, 1, 4);
+      } else {
+        std::memcpy(dstBase, srcBase, static_cast<size_t>(commandBytes));
       }
-      const VkResult flushRes = context_->flushDeferredSubmission();
-      if (flushRes != VK_SUCCESS) {
-        if (flushRes == VK_ERROR_DEVICE_LOST) context_->markLost();
-        return false;
-      }
-      const VkResult idleRes = context_->waitComputeIdle();
-      if (idleRes != VK_SUCCESS) {
-        if (idleRes == VK_ERROR_DEVICE_LOST) context_->markLost();
-        return false;
-      }
-      std::memcpy(static_cast<uint8_t*>(dstRecord.mappedPtr) + dstInterior + dstOffset,
-                  static_cast<const uint8_t*>(src) + srcOffset,
-                  static_cast<size_t>(commandBytes));
       return true;
     }
 

@@ -58,6 +58,17 @@ std::mutex VulkanDeviceContext::contextsMtx_;
 std::vector<std::unique_ptr<VulkanDeviceContext>> VulkanDeviceContext::contexts_;
 std::atomic<uint64_t> VulkanDeviceContext::generation_{0};
 std::atomic<bool> VulkanDeviceContext::suspended_{false};
+
+namespace {
+constexpr int kMaxTrackedIdleDevices = 64;
+std::atomic<uint64_t> g_lastIdleQueueOrder[kMaxTrackedIdleDevices]{};
+
+inline void resetTrackedIdleQueueOrder(int deviceId) {
+  if (deviceId >= 0 && deviceId < kMaxTrackedIdleDevices) {
+    g_lastIdleQueueOrder[deviceId].store(0, std::memory_order_release);
+  }
+}
+}  // namespace
 std::atomic<uint64_t> VulkanDeviceContext::processHostWaitCount_{0};
 std::atomic<uint64_t> VulkanDeviceContext::processTeardownHostWaitCount_{0};
 std::mutex VulkanDeviceContext::releasersMtx_;
@@ -1240,6 +1251,7 @@ module {
 // ── initialize ─────────────────────────────────────────────────────────────
 
 bool VulkanDeviceContext::initialize() {
+  resetTrackedIdleQueueOrder(deviceId_);
   VulkanDeviceManager& mgr = VulkanDeviceManager::getInstance();
   physicalDevice_ = mgr.getPhysicalDevice(deviceId_);
   if (physicalDevice_ == VK_NULL_HANDLE) return false;
@@ -2057,6 +2069,7 @@ void VulkanDeviceContext::destroy() {
                 deviceId_, static_cast<int>(idleResult));
     }
   }
+  resetTrackedIdleQueueOrder(deviceId_);
 
   // Free all per-thread command pools.
   {
@@ -2205,6 +2218,11 @@ bool vulkanDeviceDeferredActiveOnThisThread(int deviceId) {
   return it != g_deferredDepthTls.extra.end() && it->second > 0;
 }
 
+bool vulkanDeviceComputeKnownIdle(int deviceId, uint64_t latestOrder) {
+  return deviceId >= 0 && deviceId < kMaxTrackedIdleDevices &&
+         latestOrder == g_lastIdleQueueOrder[deviceId].load(std::memory_order_acquire);
+}
+
 // ── Canonical queue synchronization ────────────────────────────────────────
 
 VkResult VulkanDeviceContext::submitCompute(
@@ -2253,9 +2271,20 @@ VkResult VulkanDeviceContext::waitComputeIdle() {
   // "Idle" must include deferred work the queue has not seen yet.
   const VkResult flushed = flushDeferredSubmission();
   if (flushed != VK_SUCCESS) return flushed;
-  noteHostWait();
   std::lock_guard<std::mutex> queueLock(computeQueueMtx_);
-  return vkQueueWaitIdle(computeQueue_);
+  const uint64_t latest = queueOrderTicket_.load(std::memory_order_acquire);
+  if (deviceId_ >= 0 && deviceId_ < kMaxTrackedIdleDevices &&
+      !deferredPending_.load(std::memory_order_acquire) &&
+      latest == g_lastIdleQueueOrder[deviceId_].load(std::memory_order_acquire)) {
+    return VK_SUCCESS;
+  }
+  noteHostWait();
+  const VkResult result = vkQueueWaitIdle(computeQueue_);
+  if (result == VK_SUCCESS && deviceId_ >= 0 && deviceId_ < kMaxTrackedIdleDevices &&
+      !deferredPending_.load(std::memory_order_acquire)) {
+    g_lastIdleQueueOrder[deviceId_].store(latest, std::memory_order_release);
+  }
+  return result;
 }
 
 VkResult VulkanDeviceContext::waitDeviceIdleForTeardown() {

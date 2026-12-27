@@ -84,6 +84,102 @@ inline void computeStripeAndSignature(const LongType* shapeInfo, int deviceId, i
   outSignature = static_cast<int>(signature == 0 ? 1u : signature);
 }
 
+// Lock-free direct-mapped seqlock fast cache for DirectShapeTrie lookups.
+// Avoids stripe rwlock acquisition + multi-level trie traversal on repeated
+// shape descriptors while staying 100% safe against concurrent clearCache()
+// via the active-reader drain protocol.
+constexpr size_t kShapeFastCacheSize = 1024;
+constexpr size_t kShapeFastCacheMask = kShapeFastCacheSize - 1;
+
+struct alignas(64) ShapeFastCacheSlot {
+  std::atomic<uint64_t> seq{0};
+  const DirectShapeTrie* owner{nullptr};
+  uint64_t epoch{0};
+  int deviceId{0};
+  int shapeSignature{0};
+  int descriptorLength{0};
+  ConstantShapeBuffer* buffer{nullptr};
+};
+
+ShapeFastCacheSlot g_shapeFastCache[kShapeFastCacheSize];
+std::atomic<bool> g_shapeTrieClearing{false};
+std::atomic<uint32_t> g_shapeTrieFastReaders{0};
+std::atomic<uint64_t> g_shapeTrieClearEpoch{1};
+
+inline size_t shapeFastSlotIndex(const DirectShapeTrie* owner, int deviceId,
+                                 int shapeSignature, int descriptorLength) {
+  uint64_t h = static_cast<uint64_t>(static_cast<uint32_t>(shapeSignature));
+  h ^= static_cast<uint64_t>(static_cast<uint32_t>(deviceId)) * 0x9e3779b97f4a7c15ULL;
+  h ^= static_cast<uint64_t>(static_cast<uint32_t>(descriptorLength)) * 0xbf58476d1ce4e5b9ULL;
+  h ^= reinterpret_cast<uintptr_t>(owner) >> 4;
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ULL;
+  h ^= h >> 27;
+  return static_cast<size_t>(h) & kShapeFastCacheMask;
+}
+
+inline ConstantShapeBuffer* lookupShapeFastCache(const DirectShapeTrie* owner,
+                                                 const LongType* shapeInfo,
+                                                 int deviceId,
+                                                 int descriptorLength,
+                                                 int shapeSignature,
+                                                 bool addReference) {
+  if (g_shapeTrieClearing.load(std::memory_order_acquire)) return nullptr;
+  g_shapeTrieFastReaders.fetch_add(1, std::memory_order_acq_rel);
+  struct ReaderGuard {
+    ~ReaderGuard() { g_shapeTrieFastReaders.fetch_sub(1, std::memory_order_release); }
+  } readerGuard;
+  if (g_shapeTrieClearing.load(std::memory_order_acquire)) return nullptr;
+  const uint64_t epoch = g_shapeTrieClearEpoch.load(std::memory_order_acquire);
+  const ShapeFastCacheSlot& slot =
+      g_shapeFastCache[shapeFastSlotIndex(owner, deviceId, shapeSignature, descriptorLength)];
+  const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+  if ((s1 & 1ULL) != 0) return nullptr;
+  const DirectShapeTrie* slOwner = slot.owner;
+  const uint64_t slEpoch = slot.epoch;
+  const int slDev = slot.deviceId;
+  const int slSig = slot.shapeSignature;
+  const int slLen = slot.descriptorLength;
+  ConstantShapeBuffer* slBuf = slot.buffer;
+  std::atomic_thread_fence(std::memory_order_acquire);
+  if (slot.seq.load(std::memory_order_relaxed) != s1) return nullptr;
+  if (slOwner != owner || slEpoch != epoch || slDev != deviceId ||
+      slSig != shapeSignature || slLen != descriptorLength || slBuf == nullptr) {
+    return nullptr;
+  }
+  const LongType* prim = slBuf->primary();
+  if (prim == nullptr ||
+      std::memcmp(prim, shapeInfo, static_cast<size_t>(descriptorLength) * sizeof(LongType)) != 0) {
+    return nullptr;
+  }
+  if (addReference) slBuf->addRef();
+  return slBuf;
+}
+
+inline void publishShapeFastCache(const DirectShapeTrie* owner,
+                                  int deviceId,
+                                  int descriptorLength,
+                                  int shapeSignature,
+                                  ConstantShapeBuffer* buffer) {
+  if (buffer == nullptr || g_shapeTrieClearing.load(std::memory_order_acquire)) return;
+  const uint64_t epoch = g_shapeTrieClearEpoch.load(std::memory_order_acquire);
+  ShapeFastCacheSlot& slot =
+      g_shapeFastCache[shapeFastSlotIndex(owner, deviceId, shapeSignature, descriptorLength)];
+  uint64_t s = slot.seq.load(std::memory_order_relaxed);
+  if ((s & 1ULL) != 0) return;
+  if (!slot.seq.compare_exchange_strong(s, s + 1ULL, std::memory_order_acq_rel,
+                                        std::memory_order_relaxed)) {
+    return;
+  }
+  slot.owner = owner;
+  slot.epoch = epoch;
+  slot.deviceId = deviceId;
+  slot.shapeSignature = shapeSignature;
+  slot.descriptorLength = descriptorLength;
+  slot.buffer = buffer;
+  slot.seq.store(s + 2ULL, std::memory_order_release);
+}
+
 }  // namespace
 
 void DirectShapeTrie::waitForInitialization() const {
@@ -331,6 +427,11 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
   if (_roots == nullptr) {
     return createFallbackBuffer(shapeInfo, rank);
   }
+  if (ConstantShapeBuffer* fastHit =
+          lookupShapeFastCache(this, shapeInfo, deviceId, descriptorLength, shapeSignature,
+                               /*addReference=*/true)) {
+    return fastHit;
+  }
   const auto& rootsRef = *_roots;
 
   // First try a read-only lookup without obtaining a write lock
@@ -343,6 +444,7 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
         THROW_EXCEPTION("DirectShapeTrie: read lookup returned a shape buffer whose full descriptor does not match the key");
       }
       existing->addRef();  // Increment refcount before returning cached buffer
+      publishShapeFastCache(this, deviceId, descriptorLength, shapeSignature, existing);
       return existing;
     }
   }
@@ -358,6 +460,7 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
       THROW_EXCEPTION("DirectShapeTrie: write lookup returned a shape buffer whose full descriptor does not match the key");
     }
     existing->addRef();  // Increment refcount before returning cached buffer
+    publishShapeFastCache(this, deviceId, descriptorLength, shapeSignature, existing);
     return existing;
   }
 
@@ -422,6 +525,7 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
     // the initial refCount=1 from construction). Bump refCount for the
     // caller so the buffer survives even if the trie is cleared.
     buffer->addRef();
+    publishShapeFastCache(this, deviceId, descriptorLength, shapeSignature, buffer);
     return buffer;
   }
 
@@ -432,6 +536,7 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
 
   if (resultBuffer != nullptr) {
     resultBuffer->addRef();
+    publishShapeFastCache(this, deviceId, descriptorLength, shapeSignature, resultBuffer);
   }
   return resultBuffer;
 }
@@ -458,10 +563,19 @@ bool DirectShapeTrie::exists(const LongType* shapeInfo) const {
     return false;
   }
 
+  if (lookupShapeFastCache(this, shapeInfo, deviceId, descriptorLength, shapeSignature,
+                           /*addReference=*/false) != nullptr) {
+    return true;
+  }
+
   SHARED_LOCK_TYPE<MUTEX_TYPE> lock(*(*_mutexes)[stripeIdx]);
   ConstantShapeBuffer* found =
       searchFromRoot((*_roots)[stripeIdx], shapeInfo, deviceId, descriptorLength, shapeSignature);
-  return found != nullptr && shapeInfoEqual(found->primary(), shapeInfo);
+  if (found != nullptr && shapeInfoEqual(found->primary(), shapeInfo)) {
+    publishShapeFastCache(this, deviceId, descriptorLength, shapeSignature, found);
+    return true;
+  }
+  return false;
 }
 
 // Original insert method kept for compatibility, but getOrCreate should be used instead
@@ -540,6 +654,16 @@ void DirectShapeTrie::clearCache() {
 
   if (_roots == nullptr || _mutexes == nullptr) {
     return;
+  }
+
+  // Fence out lock-free fast-cache readers before deleting any ConstantShapeBuffer.
+  g_shapeTrieClearing.store(true, std::memory_order_seq_cst);
+  struct ClearingResetGuard {
+    ~ClearingResetGuard() { g_shapeTrieClearing.store(false, std::memory_order_release); }
+  } clearingResetGuard;
+  g_shapeTrieClearEpoch.fetch_add(1, std::memory_order_acq_rel);
+  while (g_shapeTrieFastReaders.load(std::memory_order_acquire) != 0) {
+    std::this_thread::yield();
   }
 
   // Clear each stripe
