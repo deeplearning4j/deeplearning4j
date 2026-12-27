@@ -298,6 +298,14 @@ public class GenerationPipelineConfig {
      */
     private final SameDiff draftDecoder;
 
+    /**
+     * Optional path to an external sidecar MTP / EAGLE-1/2 / EAGLE-3 predictor head (SafeTensors directory,
+     * single {@code .safetensors} file, or {@code .gguf} head file). When set, {@link GenerationPipeline#create}
+     * lazily taps {@code target_hidden_states} on the base decoder (without re-importing the base model) and
+     * injects the sidecar predictor onto the native {@code mtp_*} speculative decode ABI.
+     */
+    private final String mtpHeadPath;
+
     /** Whether the GraphOptimizer runs during pipeline construction (fuses rms_norm, swish_mul, xw_plus_b, etc.).
      *  Defaults to true — models from any import path (GGUF, ONNX, etc.) benefit from
      *  graph-level fusion and simplification. The optimizer is idempotent. */

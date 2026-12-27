@@ -62,6 +62,7 @@ import org.eclipse.deeplearning4j.llm.generation.kvcache.KvChunkDiskStore;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
 import org.nd4j.autodiff.functions.DifferentialFunction;
+import org.nd4j.autodiff.samediff.ExternalMtpHeadProvider;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
@@ -689,6 +690,9 @@ public class GenerationPipeline implements AutoCloseable {
     private final boolean bundledMtpDetected;
     private final boolean bundledMtpActive;
     private final String bundledMtpDisabledReason;
+    private volatile String mtpHeadSource;
+    private volatile String mtpHeadFormat;
+    private volatile String mtpHeadPath;
     /** Cumulative speculative decoding telemetry across generations on this pipeline. */
     private final AtomicLong cumulativeSpeculativeProposed = new AtomicLong(0L);
     private final AtomicLong cumulativeSpeculativeAccepted = new AtomicLong(0L);
@@ -777,6 +781,9 @@ public class GenerationPipeline implements AutoCloseable {
         this.bundledMtpDetected = mtpDetected;
         this.bundledMtpDisabledReason = mtpDisabledReason;
         this.bundledMtpActive = decoder != null && hasBundledMtpGraph(decoder);
+        this.mtpHeadSource = this.bundledMtpActive ? "BUNDLED" : "NONE";
+        this.mtpHeadFormat = this.bundledMtpActive ? "BUNDLED" : null;
+        this.mtpHeadPath = null;
         String specDisabledReason = null;
         if (decoder != null) {
             if (config != null && config.isRotatingKvEnabled()) {
@@ -1016,6 +1023,12 @@ public class GenerationPipeline implements AutoCloseable {
         // caller left empty.
         if (config.getModelMetadata() != null && !isEmptyMetadata(config.getModelMetadata())) {
             modelMetadata = mergeMetadata(modelMetadata, config.getModelMetadata());
+        }
+
+        // 1a. Optional external sidecar MTP / EAGLE-1/2/3 head injection (before GraphOptimizer & ioConfig discovery)
+        ExternalMtpHeadProvider.InjectionResult externalMtpResult = null;
+        if (config.getMtpHeadPath() != null && !config.getMtpHeadPath().isBlank()) {
+            externalMtpResult = injectExternalMtpHead(decoder, config.getMtpHeadPath().trim());
         }
 
         // 1b. Run the complete default graph optimizer pipeline. This includes automatic
@@ -1273,6 +1286,11 @@ public class GenerationPipeline implements AutoCloseable {
                 effectiveConfig,
                 prefixBlockPool,
                 runtimeEnvelope);
+        if (externalMtpResult != null) {
+            pipeline.mtpHeadSource = "EXTERNAL";
+            pipeline.mtpHeadFormat = externalMtpResult.getFormat();
+            pipeline.mtpHeadPath = config.getMtpHeadPath().trim();
+        }
 
         BenchmarkConfig benchmarkConfig = config.getBenchmarkConfig();
         if (benchmarkConfig == null) {
@@ -2610,6 +2628,13 @@ public class GenerationPipeline implements AutoCloseable {
         }
         diag.put("bundledMtpDetected", bundledMtpDetected);
         diag.put("bundledMtpActive", bundledMtpActive && "MTP".equals(activeDrafter));
+        diag.put("mtpHeadSource", mtpHeadSource != null ? mtpHeadSource : "NONE");
+        if (mtpHeadFormat != null && !mtpHeadFormat.isBlank()) {
+            diag.put("mtpHeadFormat", mtpHeadFormat);
+        }
+        if (mtpHeadPath != null && !mtpHeadPath.isBlank()) {
+            diag.put("mtpHeadPath", mtpHeadPath);
+        }
         if (bundledMtpDisabledReason != null) {
             diag.put("bundledMtpDisabledReason", bundledMtpDisabledReason);
         }
@@ -9371,6 +9396,27 @@ public class GenerationPipeline implements AutoCloseable {
 
     private boolean hasBundledMtpGraph() {
         return hasBundledMtpGraph(decoder);
+    }
+
+    private static ExternalMtpHeadProvider.InjectionResult injectExternalMtpHead(
+            SameDiff decoder, String rawHeadPath) throws IOException {
+        java.nio.file.Path headPath = java.nio.file.Path.of(rawHeadPath);
+        if (!Files.exists(headPath)) {
+            throw new IOException("Configured external MTP head path does not exist: " + headPath);
+        }
+        java.util.ServiceLoader<ExternalMtpHeadProvider> loader =
+                java.util.ServiceLoader.load(ExternalMtpHeadProvider.class);
+        for (ExternalMtpHeadProvider provider : loader) {
+            if (provider.supports(headPath)) {
+                ExternalMtpHeadProvider.InjectionResult result = provider.inject(decoder, headPath);
+                log.info("[EXT-MTP] Injected external MTP head from '{}' via {}: {}",
+                        headPath, provider.getClass().getSimpleName(), result);
+                return result;
+            }
+        }
+        throw new IOException(
+                "No ExternalMtpHeadProvider supports '" + headPath
+                        + "' (expected a SafeTensors directory / .safetensors file or .gguf sidecar head)");
     }
 
     /**
