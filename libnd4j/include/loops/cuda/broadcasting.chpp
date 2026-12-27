@@ -283,6 +283,55 @@ SD_DEVICE void Broadcast<X,Y,Z>::transformCuda(
     for (sd::LongType r = blockIdx.x; r < numTads; r += gridDim.x) {
       auto rX = x + tadOffsets[r];
       auto rZ = z + tadOffsetsZ[r];
+      if constexpr (sizeof(X) == 4 && sizeof(Y) == 4 && sizeof(Z) == 4) {
+        if (((reinterpret_cast<uintptr_t>(rX) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(rZ)) & 15u) == 0u && tadLength >= 4) {
+          const sd::LongType vecLen = tadLength >> 2;
+          const uint4* xVec = reinterpret_cast<const uint4*>(rX);
+          const uint4* yVec = reinterpret_cast<const uint4*>(y);
+          uint4* zVec = reinterpret_cast<uint4*>(rZ);
+          for (sd::LongType i = threadIdx.x; i < vecLen; i += blockDim.x) {
+            const uint4 xRaw = __ldg(xVec + i);
+            const uint4 yRaw = __ldg(yVec + i);
+            const X* xv = reinterpret_cast<const X*>(&xRaw);
+            const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+            uint4 zRaw;
+            Z* zv = reinterpret_cast<Z*>(&zRaw);
+            zv[0] = OpType::op(xv[0], yv[0]);
+            zv[1] = OpType::op(xv[1], yv[1]);
+            zv[2] = OpType::op(xv[2], yv[2]);
+            zv[3] = OpType::op(xv[3], yv[3]);
+            zVec[i] = zRaw;
+          }
+          for (sd::LongType i = (vecLen << 2) + threadIdx.x; i < tadLength; i += blockDim.x) {
+            rZ[i] = OpType::op(rX[i], y[i]);
+          }
+          continue;
+        }
+      } else if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+        if (((reinterpret_cast<uintptr_t>(rX) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(rZ)) & 15u) == 0u && tadLength >= 8) {
+          const sd::LongType vecLen = tadLength >> 3;
+          const uint4* xVec = reinterpret_cast<const uint4*>(rX);
+          const uint4* yVec = reinterpret_cast<const uint4*>(y);
+          uint4* zVec = reinterpret_cast<uint4*>(rZ);
+          for (sd::LongType i = threadIdx.x; i < vecLen; i += blockDim.x) {
+            const uint4 xRaw = __ldg(xVec + i);
+            const uint4 yRaw = __ldg(yVec + i);
+            const X* xv = reinterpret_cast<const X*>(&xRaw);
+            const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+            uint4 zRaw;
+            Z* zv = reinterpret_cast<Z*>(&zRaw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+              zv[k] = OpType::op(xv[k], yv[k]);
+            }
+            zVec[i] = zRaw;
+          }
+          for (sd::LongType i = (vecLen << 3) + threadIdx.x; i < tadLength; i += blockDim.x) {
+            rZ[i] = OpType::op(rX[i], y[i]);
+          }
+          continue;
+        }
+      }
       for (sd::LongType i = threadIdx.x; i < tadLength; i += blockDim.x) {
         rZ[i] = OpType::op(rX[i], y[i]);
       }
@@ -455,11 +504,142 @@ SD_DEVICE void Broadcast<X,Y,Z>::transformCuda(
     const sd::LongType xColSt = fast2dXColSt;
     const sd::LongType yRowSt = fast2dYRowSt;
     const sd::LongType yColSt = fast2dYColSt;
+    const uintptr_t xAddr = reinterpret_cast<uintptr_t>(x);
+    const uintptr_t yAddr = reinterpret_cast<uintptr_t>(y);
+    const uintptr_t zAddr = reinterpret_cast<uintptr_t>(z);
     if (xRowSt == 0 && yRowSt == 0) {
+      if (xColSt == 1 && yColSt == 1) {
+        if constexpr (sizeof(X) == 4 && sizeof(Y) == 4 && sizeof(Z) == 4) {
+          if (((xAddr | yAddr | zAddr) & 15u) == 0u && zLen >= 4) {
+            const sd::LongType vecLen = zLen >> 2;
+            const uint4* xVec = reinterpret_cast<const uint4*>(x);
+            const uint4* yVec = reinterpret_cast<const uint4*>(y);
+            uint4* zVec = reinterpret_cast<uint4*>(z);
+            for (sd::LongType i = tid; i < vecLen; i += step) {
+              const uint4 xRaw = __ldg(xVec + i);
+              const uint4 yRaw = __ldg(yVec + i);
+              const X* xv = reinterpret_cast<const X*>(&xRaw);
+              const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+              uint4 zRaw;
+              Z* zv = reinterpret_cast<Z*>(&zRaw);
+              zv[0] = OpType::op(xv[0], yv[0]);
+              zv[1] = OpType::op(xv[1], yv[1]);
+              zv[2] = OpType::op(xv[2], yv[2]);
+              zv[3] = OpType::op(xv[3], yv[3]);
+              zVec[i] = zRaw;
+            }
+            for (sd::LongType i = (vecLen << 2) + tid; i < zLen; i += step) {
+              z[i] = OpType::op(x[i], y[i]);
+            }
+            return;
+          }
+        } else if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+          if (((xAddr | yAddr | zAddr) & 15u) == 0u && zLen >= 8) {
+            const sd::LongType vecLen = zLen >> 3;
+            const uint4* xVec = reinterpret_cast<const uint4*>(x);
+            const uint4* yVec = reinterpret_cast<const uint4*>(y);
+            uint4* zVec = reinterpret_cast<uint4*>(z);
+            for (sd::LongType i = tid; i < vecLen; i += step) {
+              const uint4 xRaw = __ldg(xVec + i);
+              const uint4 yRaw = __ldg(yVec + i);
+              const X* xv = reinterpret_cast<const X*>(&xRaw);
+              const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+              uint4 zRaw;
+              Z* zv = reinterpret_cast<Z*>(&zRaw);
+              #pragma unroll
+              for (int k = 0; k < 8; ++k) {
+                zv[k] = OpType::op(xv[k], yv[k]);
+              }
+              zVec[i] = zRaw;
+            }
+            for (sd::LongType i = (vecLen << 3) + tid; i < zLen; i += step) {
+              z[i] = OpType::op(x[i], y[i]);
+            }
+            return;
+          }
+        }
+      }
       for (sd::LongType i = tid; i < zLen; i += step) {
         z[i] = OpType::op(x[i * xColSt], y[i * yColSt]);
       }
       return;
+    }
+    if constexpr (sizeof(X) == 4 && sizeof(Y) == 4 && sizeof(Z) == 4) {
+      const bool xVecOk = (xColSt == 0) || (xColSt == 1 && (xAddr & 15u) == 0u && (xRowSt & 3) == 0);
+      const bool yVecOk = (yColSt == 0) || (yColSt == 1 && (yAddr & 15u) == 0u && (yRowSt & 3) == 0);
+      if ((zAddr & 15u) == 0u && (cols & 3) == 0 && cols >= 4 && xVecOk && yVecOk && (zLen >> 2) <= 0x7fffffffLL) {
+        const uint32_t vecLen = static_cast<uint32_t>(zLen >> 2);
+        const uint32_t step32 = static_cast<uint32_t>(step);
+        const uint32_t colsVec = static_cast<uint32_t>(cols >> 2);
+        uint4* zVec = reinterpret_cast<uint4*>(z);
+        for (uint32_t vi = static_cast<uint32_t>(tid); vi < vecLen; vi += step32) {
+          const uint32_t row = vi / colsVec;
+          const uint32_t colVec = vi - row * colsVec;
+          uint4 xRaw, yRaw, zRaw;
+          const X* xv = reinterpret_cast<const X*>(&xRaw);
+          const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+          Z* zv = reinterpret_cast<Z*>(&zRaw);
+          if (xColSt == 1) {
+            xRaw = __ldg(reinterpret_cast<const uint4*>(x + static_cast<sd::LongType>(row) * xRowSt) + colVec);
+          } else {
+            const X xs = x[static_cast<sd::LongType>(row) * xRowSt];
+            X* xw = reinterpret_cast<X*>(&xRaw);
+            xw[0] = xs; xw[1] = xs; xw[2] = xs; xw[3] = xs;
+          }
+          if (yColSt == 1) {
+            yRaw = __ldg(reinterpret_cast<const uint4*>(y + static_cast<sd::LongType>(row) * yRowSt) + colVec);
+          } else {
+            const Y ys = y[static_cast<sd::LongType>(row) * yRowSt];
+            Y* yw = reinterpret_cast<Y*>(&yRaw);
+            yw[0] = ys; yw[1] = ys; yw[2] = ys; yw[3] = ys;
+          }
+          zv[0] = OpType::op(xv[0], yv[0]);
+          zv[1] = OpType::op(xv[1], yv[1]);
+          zv[2] = OpType::op(xv[2], yv[2]);
+          zv[3] = OpType::op(xv[3], yv[3]);
+          zVec[vi] = zRaw;
+        }
+        return;
+      }
+    } else if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+      const bool xVecOk = (xColSt == 0) || (xColSt == 1 && (xAddr & 15u) == 0u && (xRowSt & 7) == 0);
+      const bool yVecOk = (yColSt == 0) || (yColSt == 1 && (yAddr & 15u) == 0u && (yRowSt & 7) == 0);
+      if ((zAddr & 15u) == 0u && (cols & 7) == 0 && cols >= 8 && xVecOk && yVecOk && (zLen >> 3) <= 0x7fffffffLL) {
+        const uint32_t vecLen = static_cast<uint32_t>(zLen >> 3);
+        const uint32_t step32 = static_cast<uint32_t>(step);
+        const uint32_t colsVec = static_cast<uint32_t>(cols >> 3);
+        uint4* zVec = reinterpret_cast<uint4*>(z);
+        for (uint32_t vi = static_cast<uint32_t>(tid); vi < vecLen; vi += step32) {
+          const uint32_t row = vi / colsVec;
+          const uint32_t colVec = vi - row * colsVec;
+          uint4 xRaw, yRaw, zRaw;
+          const X* xv = reinterpret_cast<const X*>(&xRaw);
+          const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+          Z* zv = reinterpret_cast<Z*>(&zRaw);
+          if (xColSt == 1) {
+            xRaw = __ldg(reinterpret_cast<const uint4*>(x + static_cast<sd::LongType>(row) * xRowSt) + colVec);
+          } else {
+            const X xs = x[static_cast<sd::LongType>(row) * xRowSt];
+            X* xw = reinterpret_cast<X*>(&xRaw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) xw[k] = xs;
+          }
+          if (yColSt == 1) {
+            yRaw = __ldg(reinterpret_cast<const uint4*>(y + static_cast<sd::LongType>(row) * yRowSt) + colVec);
+          } else {
+            const Y ys = y[static_cast<sd::LongType>(row) * yRowSt];
+            Y* yw = reinterpret_cast<Y*>(&yRaw);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) yw[k] = ys;
+          }
+          #pragma unroll
+          for (int k = 0; k < 8; ++k) {
+            zv[k] = OpType::op(xv[k], yv[k]);
+          }
+          zVec[vi] = zRaw;
+        }
+        return;
+      }
     }
     if (zLen <= 0x7fffffffLL) {
       const uint32_t len32 = static_cast<uint32_t>(zLen);

@@ -53,6 +53,8 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
   __shared__ const sd::LongType* zStride;
   __shared__ bool sameDense;
   __shared__ bool sameShapeAll;
+  __shared__ bool innerVec4Same;
+  __shared__ bool innerVec8Same;
   __shared__ sd::LongType sXShape[8];
   __shared__ sd::LongType sXStride[8];
   __shared__ sd::LongType sYShape[8];
@@ -106,6 +108,8 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
         (isDenseF(xRank, xShape, xStride, xOrd) && isDenseF(yRank, yShape, yStride, yOrd) && isDenseF(zRank, zShape, zStride, zOrd)));
 
     sameShapeAll = false;
+    innerVec4Same = false;
+    innerVec8Same = false;
     if (!sameDense && lenMatch) {
       if (xRank > 0 && xRank <= 8) {
         for (sd::LongType d = 0; d < xRank; ++d) { sXShape[d] = xShape[d]; sXStride[d] = xStride[d]; }
@@ -122,6 +126,31 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
           if (sXShape[d] != sYShape[d] || sXShape[d] != sZShape[d]) { eq = false; break; }
         }
         sameShapeAll = eq;
+        if (eq && sXShape[xRank - 1] > 1 && sXStride[xRank - 1] == 1 && sYStride[xRank - 1] == 1 && sZStride[xRank - 1] == 1) {
+          const uintptr_t addrOr = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(y) | reinterpret_cast<uintptr_t>(z);
+          const sd::LongType innerLen = sXShape[xRank - 1];
+          if constexpr (sizeof(X) == 4 && sizeof(Y) == 4 && sizeof(Z) == 4) {
+            if ((addrOr & 15u) == 0u && (innerLen & 3) == 0) {
+              bool ok = true;
+              for (sd::LongType d = 0; d < xRank - 1; ++d) {
+                if (sXShape[d] > 1 && (((sXStride[d] & 3) != 0) || ((sYStride[d] & 3) != 0) || ((sZStride[d] & 3) != 0))) {
+                  ok = false; break;
+                }
+              }
+              innerVec4Same = ok;
+            }
+          } else if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+            if ((addrOr & 15u) == 0u && (innerLen & 7) == 0) {
+              bool ok = true;
+              for (sd::LongType d = 0; d < xRank - 1; ++d) {
+                if (sXShape[d] > 1 && (((sXStride[d] & 7) != 0) || ((sYStride[d] & 7) != 0) || ((sZStride[d] & 7) != 0))) {
+                  ok = false; break;
+                }
+              }
+              innerVec8Same = ok;
+            }
+          }
+        }
       }
     }
   }
@@ -188,6 +217,74 @@ SD_KERNEL void pairwiseSimpleShaped(void const* vx, sd::LongType const* xShapeIn
       z[i] = OpType::op(x[i], y[i], extraParams);
     }
     return;
+  }
+
+  if (innerVec4Same) {
+    if constexpr (sizeof(X) == 4 && sizeof(Y) == 4 && sizeof(Z) == 4) {
+      const sd::LongType vecLen = len >> 2;
+      const sd::LongType innerVec = sXShape[xRank - 1] >> 2;
+      const int rk = static_cast<int>(xRank);
+      for (sd::LongType vi = tid; vi < vecLen; vi += totalThreads) {
+        sd::LongType rem = vi;
+        const sd::LongType cLast = (rk > 1) ? (rem % innerVec) : rem;
+        if (rk > 1) rem /= innerVec;
+        sd::LongType xOff = cLast << 2, yOff = cLast << 2, zOff = cLast << 2;
+        for (int d = rk - 2; d >= 0; --d) {
+          const sd::LongType dim = sXShape[d];
+          const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+          if (d > 0) rem /= dim;
+          xOff += coord * sXStride[d];
+          yOff += coord * sYStride[d];
+          zOff += coord * sZStride[d];
+        }
+        const uint4 xRaw = __ldg(reinterpret_cast<const uint4*>(x + xOff));
+        const uint4 yRaw = __ldg(reinterpret_cast<const uint4*>(y + yOff));
+        const X* xv = reinterpret_cast<const X*>(&xRaw);
+        const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+        uint4 zRaw;
+        Z* zv = reinterpret_cast<Z*>(&zRaw);
+        zv[0] = OpType::op(xv[0], yv[0], extraParams);
+        zv[1] = OpType::op(xv[1], yv[1], extraParams);
+        zv[2] = OpType::op(xv[2], yv[2], extraParams);
+        zv[3] = OpType::op(xv[3], yv[3], extraParams);
+        *reinterpret_cast<uint4*>(z + zOff) = zRaw;
+      }
+      return;
+    }
+  }
+
+  if (innerVec8Same) {
+    if constexpr (sizeof(X) == 2 && sizeof(Y) == 2 && sizeof(Z) == 2) {
+      const sd::LongType vecLen = len >> 3;
+      const sd::LongType innerVec = sXShape[xRank - 1] >> 3;
+      const int rk = static_cast<int>(xRank);
+      for (sd::LongType vi = tid; vi < vecLen; vi += totalThreads) {
+        sd::LongType rem = vi;
+        const sd::LongType cLast = (rk > 1) ? (rem % innerVec) : rem;
+        if (rk > 1) rem /= innerVec;
+        sd::LongType xOff = cLast << 3, yOff = cLast << 3, zOff = cLast << 3;
+        for (int d = rk - 2; d >= 0; --d) {
+          const sd::LongType dim = sXShape[d];
+          const sd::LongType coord = (d > 0) ? (rem % dim) : rem;
+          if (d > 0) rem /= dim;
+          xOff += coord * sXStride[d];
+          yOff += coord * sYStride[d];
+          zOff += coord * sZStride[d];
+        }
+        const uint4 xRaw = __ldg(reinterpret_cast<const uint4*>(x + xOff));
+        const uint4 yRaw = __ldg(reinterpret_cast<const uint4*>(y + yOff));
+        const X* xv = reinterpret_cast<const X*>(&xRaw);
+        const Y* yv = reinterpret_cast<const Y*>(&yRaw);
+        uint4 zRaw;
+        Z* zv = reinterpret_cast<Z*>(&zRaw);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+          zv[k] = OpType::op(xv[k], yv[k], extraParams);
+        }
+        *reinterpret_cast<uint4*>(z + zOff) = zRaw;
+      }
+      return;
+    }
   }
 
   if (sameShapeAll) {

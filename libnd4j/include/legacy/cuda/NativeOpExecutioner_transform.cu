@@ -137,6 +137,13 @@ void NativeOpExecutioner::execTransformStrict(sd::LaunchContext *lc, int opNum, 
   }
 
   dim3 launchDims = getLaunchDims("transformScan");
+  if (hXShapeInfo != nullptr) {
+    const sd::LongType nElems = shape::length(hXShapeInfo);
+    if (nElems > 0 && launchDims.y > 0) {
+      const unsigned int needed = static_cast<unsigned int>((nElems + launchDims.y - 1) / launchDims.y);
+      if (needed < launchDims.x) launchDims.x = (needed > 0u) ? needed : 1u;
+    }
+  }
   BUILD_SINGLE_SELECTOR(xType, functions::transform::TransformStrict,
                         ::executeTransformShaped(launchDims, stream, opNum, dX, dXShapeInfo, shape::rank(hXShapeInfo), extraParams, dZ, dZShapeInfo, shape::rank(hZShapeInfo), nullptr, nullptr, nullptr, nullptr),
                         SD_FLOAT_TYPES);

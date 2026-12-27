@@ -94,6 +94,13 @@ void NativeOpExecutioner::execPairwiseTransform(sd::LaunchContext* lc, int opNum
     THROW_EXCEPTION(errorMessage.c_str());
   }
   dim3 launchDims = getLaunchDims("pairwiseTransforms");
+  if (hXShapeInfo != nullptr) {
+    const sd::LongType nElems = shape::length(hXShapeInfo);
+    if (nElems > 0 && launchDims.y > 0) {
+      const unsigned int needed = static_cast<unsigned int>((nElems + launchDims.y - 1) / launchDims.y);
+      if (needed < launchDims.x) launchDims.x = (needed > 0u) ? needed : 1u;
+    }
+  }
 
 
   BUILD_SINGLE_SELECTOR_THRICE(
@@ -148,6 +155,13 @@ void NativeOpExecutioner::execPairwiseBoolTransform(sd::LaunchContext* lc, int o
     THROW_EXCEPTION(errorMessage.c_str());
   }
   dim3 launchDims = getLaunchDims("pairwiseTransforms");
+  if (hXShapeInfo != nullptr) {
+    const sd::LongType nElems = shape::length(hXShapeInfo);
+    if (nElems > 0 && launchDims.y > 0) {
+      const unsigned int needed = static_cast<unsigned int>((nElems + launchDims.y - 1) / launchDims.y);
+      if (needed < launchDims.x) launchDims.x = (needed > 0u) ? needed : 1u;
+    }
+  }
   BUILD_DOUBLE_SELECTOR(
       xType, zType, functions::pairwise_transforms::PairWiseBoolTransform,
       ::executeCudaShaped(launchDims, stream, opNum, dX, dXShapeInfo, dY, dYShapeInfo, dZ, dZShapeInfo, extraParams),
@@ -201,6 +215,13 @@ void NativeOpExecutioner::execPairwiseIntTransform(sd::LaunchContext* lc, int op
     THROW_EXCEPTION(errorMessage.c_str());
   }
   dim3 launchDims = getLaunchDims("pairwiseTransforms");
+  if (hXShapeInfo != nullptr) {
+    const sd::LongType nElems = shape::length(hXShapeInfo);
+    if (nElems > 0 && launchDims.y > 0) {
+      const unsigned int needed = static_cast<unsigned int>((nElems + launchDims.y - 1) / launchDims.y);
+      if (needed < launchDims.x) launchDims.x = (needed > 0u) ? needed : 1u;
+    }
+  }
 
   BUILD_SINGLE_SELECTOR(
       xType, functions::pairwise_transforms::PairWiseIntTransform,

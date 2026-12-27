@@ -187,6 +187,17 @@ void NativeOpExecutioner::execBroadcast(sd::LaunchContext* lc, int opNum, void c
     }
 
   dim3 launchDims = getLaunchDims("broadcast");
+  if (hXShapeInfo != nullptr && hYShapeInfo != nullptr) {
+    const sd::LongType totalElems = shape::length(hXShapeInfo);
+    const sd::LongType yElems = shape::length(hYShapeInfo);
+    if (totalElems > 0 && yElems > 0 && launchDims.y > 0) {
+      const sd::LongType work = (yElems >= 128) ? ((totalElems + yElems - 1) / yElems)
+                                                : ((totalElems + launchDims.y - 1) / launchDims.y);
+      if (work > 0 && work < static_cast<sd::LongType>(launchDims.x)) {
+        launchDims.x = static_cast<unsigned int>(work);
+      }
+    }
+  }
 
   BUILD_SINGLE_SELECTOR_THRICE(
       xType, functions::broadcast::Broadcast,
@@ -223,6 +234,13 @@ void NativeOpExecutioner::execBroadcast(sd::LaunchContext* lc, const int opNum, 
     }
 
   dim3 launchDims = getLaunchDims("broadcast");
+  if (hZShapeInfo != nullptr) {
+    const sd::LongType zElems = shape::length(hZShapeInfo);
+    if (zElems > 0 && launchDims.y > 0) {
+      const unsigned int needed = static_cast<unsigned int>((zElems + launchDims.y - 1) / launchDims.y);
+      if (needed < launchDims.x) launchDims.x = (needed > 0u) ? needed : 1u;
+    }
+  }
 
   BUILD_SINGLE_SELECTOR_THRICE(
       xType, functions::broadcast::Broadcast,
