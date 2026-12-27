@@ -1700,11 +1700,22 @@ public class GenerationPipeline implements AutoCloseable {
                         session, promptTokenIds.length, 0L, startedAt,
                         GenerationResult.FinishReason.CANCELLED);
             }
+            if (session.state.terminalResult != null || session.state.closed) {
+                GenerationResult terminal = session.state.terminalResult != null
+                        ? session.state.terminalResult
+                        : buildStreamSessionResult(
+                                session, promptTokenIds.length, 0L, startedAt,
+                                session.state.eosReached
+                                        ? GenerationResult.FinishReason.EOS
+                                        : GenerationResult.FinishReason.MAX_TOKENS);
+                if (tokenCallback != null && terminal.getText() != null && !terminal.getText().isEmpty()) {
+                    tokenCallback.accept(terminal.getText());
+                }
+                return terminal;
+            }
             // Tokens #0 and #1 are already sampled during startSessionFromTokenIds; emit them
             // immediately instead of buffering behind the first steady-state decode chunk.
-            if (maxNewTokens >= 2
-                    && session.state.terminalResult == null
-                    && !session.state.closed) {
+            if (maxNewTokens >= 2) {
                 previousDecoded = emitIncrementalDelta(session, previousDecoded, tokenCallback);
             }
             int activeSpecK = effectiveStreamSpeculativeK(session.state);
@@ -1750,6 +1761,13 @@ public class GenerationPipeline implements AutoCloseable {
         return session != null && session.state != null && session.state.cancelRequested;
     }
 
+    private static int[] allSessionTokens(GenerationSession session) {
+        if (session == null || session.state == null || session.state.generatedSoFar == null) {
+            return new int[0];
+        }
+        return session.state.generatedSoFar.stream().mapToInt(Integer::intValue).toArray();
+    }
+
     private String emitIncrementalDelta(
             GenerationSession session,
             String previousDecoded,
@@ -1757,7 +1775,7 @@ public class GenerationPipeline implements AutoCloseable {
         if (tokenCallback == null) {
             return previousDecoded;
         }
-        int[] allTokens = session.getAllTokens();
+        int[] allTokens = allSessionTokens(session);
         if (allTokens.length == 0) {
             return previousDecoded;
         }
@@ -1781,7 +1799,7 @@ public class GenerationPipeline implements AutoCloseable {
             long firstTokenLatencyMs,
             long startedAt,
             GenerationResult.FinishReason finishReason) {
-        int[] allTokens = session.getAllTokens();
+        int[] allTokens = allSessionTokens(session);
         String fullText = decodeGeneratedText(allTokens, session.state.stopTokenIds);
         long elapsedMs = System.currentTimeMillis() - startedAt;
         int promptCount = Math.max(0, promptTokenCount);

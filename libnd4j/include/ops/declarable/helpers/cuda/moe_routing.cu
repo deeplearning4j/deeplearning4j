@@ -2082,6 +2082,43 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
     }
 }
 
+// Coalesced-SMEM, bank-conflict-free MXFP4 dot product over up to 1024 elements (32 blocks = 544B).
+// - sPad has layout [32 blocks][33 floats] (stride-33 eliminates 32-way SMEM bank conflicts).
+// - sW32Warp is a warp-private 140-word (560B) staging buffer populated via 5 coalesced 128B __ldg loads.
+// - Each lane l owns block l (32 elements), multiplies scale d once per block, and hits bank (l + j) % 32.
+SD_DEVICE SD_INLINE void moeDotMxfp4Chunk1024(
+    const float* __restrict__ sPad,
+    uint32_t* __restrict__ sW32Warp,
+    const uint8_t* __restrict__ wRow,
+    LongType kBase, int chunkLen, int lane, float& acc) {
+    const int nBlocksChunk = chunkLen >> 5;
+    if (nBlocksChunk <= 0) return;
+    const uint8_t* rowPtr = wRow + (kBase >> 5) * 17;
+    const int nBytes = nBlocksChunk * 17;
+    const int align = static_cast<int>(reinterpret_cast<uintptr_t>(rowPtr) & 3u);
+    const uint32_t* alignedPtr = reinterpret_cast<const uint32_t*>(rowPtr - align);
+    const int nWords = (align + nBytes + 3) >> 2;
+    for (int w = lane; w < nWords; w += 32) {
+        sW32Warp[w] = __ldg(alignedPtr + w);
+    }
+    __syncwarp();
+
+    if (lane < nBlocksChunk) {
+        const uint8_t* blk = reinterpret_cast<const uint8_t*>(sW32Warp) + align + lane * 17;
+        const float d = moeGgmlMxfp4HalfScale(blk[0]);
+        const float* xBlk = sPad + lane * 33;
+        float bs = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t packed = blk[1 + j];
+            bs = fmaf(xBlk[j], moeGgmlMxfp4Lut(packed & 0x0F), bs);
+            bs = fmaf(xBlk[j + 16], moeGgmlMxfp4Lut(packed >> 4), bs);
+        }
+        acc = fmaf(bs, d, acc);
+    }
+    __syncwarp();
+}
+
 template <int kQuant, bool kIsSwiGlu>
 SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernelT(
     const void* __restrict__ xBuf, int xTypeCode,
@@ -2091,7 +2128,9 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
     float* __restrict__ inter,
     LongType numExperts, LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
-    __shared__ float sX[1][MOE_FFN_EXT_CHUNK_K];
+    __shared__ float sX[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
+    __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
+    __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2119,21 +2158,40 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
 
     float upAcc[1] = {0.0f};
     float gateAcc[1] = {0.0f};
-    for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_EXT_CHUNK_K) {
-        const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_EXT_CHUNK_K) ? (dIn - kBase) : MOE_FFN_EXT_CHUNK_K);
-        for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-            sX[0][i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
-        }
-        __syncthreads();
-
-        if (h < hExp) {
-            moeDotExtChunkT<kQuant, 1>(sX, 1, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane, upAcc);
-            if constexpr (kIsSwiGlu) {
-                moeDotExtChunkT<kQuant, 1>(sX, 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
-                                           fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane, gateAcc);
+    if constexpr (kQuant == 23) {
+        constexpr int kChunk = 1024;
+        for (LongType kBase = 0; kBase < dIn; kBase += kChunk) {
+            const int chunkLen = static_cast<int>((dIn - kBase < kChunk) ? (dIn - kBase) : kChunk);
+            for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
+                sPad[(i >> 5) * 33 + (i & 31)] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
             }
+            __syncthreads();
+
+            if (h < hExp) {
+                moeDotMxfp4Chunk1024(sPad, sW32[warpId], wUpRow, kBase, chunkLen, lane, upAcc[0]);
+                if constexpr (kIsSwiGlu) {
+                    moeDotMxfp4Chunk1024(sPad, sW32[warpId], wGateRow, kBase, chunkLen, lane, gateAcc[0]);
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
+    } else {
+        for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_EXT_CHUNK_K) {
+            const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_EXT_CHUNK_K) ? (dIn - kBase) : MOE_FFN_EXT_CHUNK_K);
+            for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
+                sX[0][i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
+            }
+            __syncthreads();
+
+            if (h < hExp) {
+                moeDotExtChunkT<kQuant, 1>(sX, 1, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane, upAcc);
+                if constexpr (kIsSwiGlu) {
+                    moeDotExtChunkT<kQuant, 1>(sX, 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
+                                               fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane, gateAcc);
+                }
+            }
+            __syncthreads();
+        }
     }
 
     if (h < hExp) {
@@ -2157,7 +2215,9 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
     const void* __restrict__ topkWeights, int wgtTypeCode,
     void* __restrict__ outBuf, int outTypeCode,
     LongType numExperts, LongType dIn, LongType hExp, int topK) {
-    __shared__ float sInter[1][MOE_FFN_EXT_CHUNK_K];
+    __shared__ float sInter[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
+    __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
+    __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2174,17 +2234,33 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
         const uint8_t* wRow = (d < dIn) ? (wDown + (e * dIn + d) * downRowBytes) : nullptr;
 
         float expertAcc[1] = {0.0f};
-        for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_EXT_CHUNK_K) {
-            const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_EXT_CHUNK_K) ? (hExp - hBase) : MOE_FFN_EXT_CHUNK_K);
-            for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-                sInter[0][i] = __ldg(inter + slot * hExp + hBase + i);
-            }
-            __syncthreads();
+        if constexpr (kQuant == 23) {
+            constexpr int kChunk = 1024;
+            for (LongType hBase = 0; hBase < hExp; hBase += kChunk) {
+                const int chunkLen = static_cast<int>((hExp - hBase < kChunk) ? (hExp - hBase) : kChunk);
+                for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
+                    sPad[(i >> 5) * 33 + (i & 31)] = __ldg(inter + slot * hExp + hBase + i);
+                }
+                __syncthreads();
 
-            if (d < dIn) {
-                moeDotExtChunkT<kQuant, 1>(sInter, 1, wRow, downTypeCode, downQuant, hBase, chunkLen, lane, expertAcc);
+                if (d < dIn) {
+                    moeDotMxfp4Chunk1024(sPad, sW32[warpId], wRow, hBase, chunkLen, lane, expertAcc[0]);
+                }
+                __syncthreads();
             }
-            __syncthreads();
+        } else {
+            for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_EXT_CHUNK_K) {
+                const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_EXT_CHUNK_K) ? (hExp - hBase) : MOE_FFN_EXT_CHUNK_K);
+                for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
+                    sInter[0][i] = __ldg(inter + slot * hExp + hBase + i);
+                }
+                __syncthreads();
+
+                if (d < dIn) {
+                    moeDotExtChunkT<kQuant, 1>(sInter, 1, wRow, downTypeCode, downQuant, hBase, chunkLen, lane, expertAcc);
+                }
+                __syncthreads();
+            }
         }
 
         if (d < dIn) {
