@@ -4259,10 +4259,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
 
       // Pass 2 (reverse): exact maximal sound skippable prefix — any required boundary
       // output that is not snapshot-valid unmarks its producer and propagates upward.
-      std::vector<uint8_t> neededByUnskipped(static_cast<size_t>(totalOutputSlots_), 0);
-      for (int reqSi : requestedOutputSlotSet) {
-        if (reqSi >= 0 && reqSi < totalOutputSlots_) neededByUnskipped[static_cast<size_t>(reqSi)] = 1;
-      }
+      std::vector<uint8_t> neededByUnskipped = requestedOutputMask;
       auto isBoundaryOutputSnapshotValid = [&](const NativeSlot& sl, int si) -> bool {
         if (!sl.frozenConstantSlot() || sl.deadFrozenIntermediate) return false;
         if (si < 0 || si >= totalOutputSlots_) return false;
@@ -4279,7 +4276,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
             (colorMap_.isApplied() && si < colorMap_.totalSlots() && colorMap_.colorOf(si) >= 0)) {
           return false;
         }
-        if (requestedOutputSlotSet.count(si) > 0) {
+        if (requestedOutputMask[static_cast<size_t>(si)] != 0) {
           // Keep user-requested outputs under normal plan ownership.
           return false;
         }
