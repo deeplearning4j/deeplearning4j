@@ -1371,6 +1371,63 @@ public class TestQwen4OpsAndArchitecture {
         assertEquals(0.0, wsMixDiff, 1e-6, "wide_stream_mix_write offset dense-view parity");
     }
 
+    @Test
+    @DisplayName("Round 128: gatherCudaDenseWarpKernel (8-warp/block, zero-SMEM) parity for axis=0 & axis=1, INT32/INT64, FP32/BF16, out-of-range zero-fill")
+    void testRound128GatherDenseWarpParity() {
+        java.util.Random rng = new java.util.Random(128L);
+
+        // 1. Qwen4 QSA K-cache shape: [1, 16, 128] gathered along axis=1 with 256 INT32 & INT64 indices (incl. OOB -1 and 16)
+        int S = 16, D = 128, N = 256;
+        float[] src = new float[S * D];
+        for (int i = 0; i < src.length; i++) src[i] = (float) ((rng.nextDouble() - 0.5) * 4.0);
+        INDArray x3d = Nd4j.createFromArray(src).reshape('c', 1, S, D);
+        int[] idxInt = new int[N];
+        long[] idxLong = new long[N];
+        for (int i = 0; i < N; i++) {
+            int v = (i == 7) ? -1 : (i == 199 ? S : rng.nextInt(S));
+            idxInt[i] = v;
+            idxLong[i] = v;
+        }
+        for (INDArray idxArr : new INDArray[]{Nd4j.createFromArray(idxInt), Nd4j.createFromArray(idxLong)}) {
+            INDArray out = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, N, D}, 'c');
+            Nd4j.exec(DynamicCustomOp.builder("gather")
+                    .addInputs(x3d, idxArr)
+                    .addOutputs(out)
+                    .addIntegerArguments(1)
+                    .addBooleanArguments(false) // checkIndices=false for ADR-0128 out-of-range zero-fill
+                    .build());
+            float[] got = out.data().asFloat();
+            for (int i = 0; i < N; i++) {
+                int gi = idxInt[i];
+                for (int d = 0; d < D; d++) {
+                    float exp = (gi >= 0 && gi < S) ? src[gi * D + d] : 0.0f;
+                    assertEquals(exp, got[i * D + d], 0.0f, "gather axis=1 idxType=" + idxArr.dataType() + " i=" + i + " d=" + d);
+                }
+            }
+        }
+
+        // 2. Axis=0 BF16 table [64, 130] (non-16-byte-multiple rowLen -> exercises uint4 tail) with 2D indices [4, 32]
+        int V = 64, D2 = 130;
+        INDArray tblBf16 = Nd4j.randn(DataType.FLOAT, V, D2).castTo(DataType.BFLOAT16);
+        float[] tblF = tblBf16.castTo(DataType.FLOAT).data().asFloat();
+        long[] idx2dRaw = new long[128];
+        for (int i = 0; i < 128; i++) idx2dRaw[i] = rng.nextInt(V);
+        INDArray idx2d = Nd4j.createFromArray(idx2dRaw).reshape('c', 4, 32);
+        INDArray outBf16 = Nd4j.createUninitialized(DataType.BFLOAT16, new long[]{4, 32, D2}, 'c');
+        Nd4j.exec(DynamicCustomOp.builder("gather")
+                .addInputs(tblBf16, idx2d)
+                .addOutputs(outBf16)
+                .addIntegerArguments(0)
+                .build());
+        float[] gotBf16 = outBf16.castTo(DataType.FLOAT).data().asFloat();
+        for (int i = 0; i < 128; i++) {
+            int gi = (int) idx2dRaw[i];
+            for (int d = 0; d < D2; d++) {
+                assertEquals(tblF[gi * D2 + d], gotBf16[i * D2 + d], 0.0f, "gather axis=0 BF16 tail i=" + i + " d=" + d);
+            }
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);

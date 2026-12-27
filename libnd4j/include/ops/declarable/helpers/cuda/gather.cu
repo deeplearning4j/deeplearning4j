@@ -29,6 +29,7 @@
 #include <execution/KernelStatusRecord.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 #include "execution/cuda/LaunchDims.h"
@@ -43,6 +44,22 @@ bool cudaWriteSmallHostMirrorAsync(DataBuffer* db, const void* srcBytes, size_t 
 namespace sd {
 namespace ops {
 namespace helpers {
+
+static inline bool isDenseCShapeHost(const LongType* shapeInfo) {
+  const int r = shape::rank(shapeInfo);
+  if (r == 0) return true;
+  const LongType* shp = shape::shapeOf(shapeInfo);
+  const LongType* str = shape::stride(shapeInfo);
+  LongType expected = 1;
+  for (int d = r - 1; d >= 0; --d) {
+    if (shp[d] == 0) return true;
+    if (shp[d] > 1) {
+      if (str[d] != expected) return false;
+      expected *= shp[d];
+    }
+  }
+  return true;
+}
 
 static SD_DEVICE SD_INLINE bool isDenseCShapeDevice(const LongType* shapeInfo) {
   const int r = shape::rank(shapeInfo);
@@ -278,6 +295,91 @@ SD_HOST static void gatherCudaLinear(cudaStream_t* stream, const void* vx, const
 }
 
 //////////////////////////////////////////////////////////////////////
+// Warp-per-row fast path for rank >= 2 dense C-contiguous gather where every
+// dim before `axis` has size 1 (e.g. axis==0 embedding/PLE tables, or [1, S, D]
+// axis==1 QSA K-cache gather). 8 warps/block, zero shared memory, zero
+// __syncthreads(), direct rowLen arithmetic (no TAD offset table reads).
+template <typename X, typename Y>
+SD_KERNEL __launch_bounds__(256, 4) static void gatherCudaDenseWarpKernel(
+    const LongType numOfSubArrs, const LongType numInputTads, const LongType rowLen,
+    const void* vx, const void* vy, const LongType* yShapeInfo, void* vz, int32_t* status) {
+  constexpr int kWarpsPerBlock = 8;
+  const int warpId = static_cast<int>(threadIdx.x >> 5);
+  const int lane = static_cast<int>(threadIdx.x & 31);
+  const LongType totalWarps = static_cast<LongType>(gridDim.x) * kWarpsPerBlock;
+
+  const Y* y = reinterpret_cast<const Y*>(vy);
+  const bool yDenseC = isDenseCShapeDevice(yShapeInfo);
+  const LongType yRank = yDenseC ? 0 : shape::rank(yShapeInfo);
+  const LongType* yShapePtr = yDenseC ? nullptr : shape::shapeOf(yShapeInfo);
+  const LongType* yStridePtr = yDenseC ? nullptr : shape::stride(yShapeInfo);
+
+  for (LongType subArrIndex = static_cast<LongType>(blockIdx.x) * kWarpsPerBlock + warpId;
+       subArrIndex < numOfSubArrs; subArrIndex += totalWarps) {
+    LongType gatherIndex = 0;
+    int inRangeInt = 0;
+    if (lane == 0) {
+      const LongType yOffset = yDenseC ? subArrIndex : gatherLinearOffset(subArrIndex, yRank, yShapePtr, yStridePtr);
+      const bool inRange = gatherIndexInRangeDevice<Y>(y[yOffset], numInputTads, gatherIndex);
+      if (!inRange && status != nullptr) {
+        recordKernelStatus(status, KERNEL_STATUS_GATHER_INDEX, gatherIndex, numInputTads);
+      }
+      inRangeInt = inRange ? 1 : 0;
+    }
+    inRangeInt = __shfl_sync(0xFFFFFFFFu, inRangeInt, 0);
+    gatherIndex = __shfl_sync(0xFFFFFFFFu, gatherIndex, 0);
+
+    X* z = reinterpret_cast<X*>(vz) + subArrIndex * rowLen;
+    if (inRangeInt) {
+      const X* x = reinterpret_cast<const X*>(vx) + gatherIndex * rowLen;
+      if constexpr (sizeof(X) <= 16 && (16 % sizeof(X) == 0)) {
+        constexpr LongType elemsPerVec = static_cast<LongType>(16 / sizeof(X));
+        if (rowLen >= elemsPerVec &&
+            ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(z) & 15u) == 0u)) {
+          const LongType vecCount = rowLen / elemsPerVec;
+          const uint4* x4 = reinterpret_cast<const uint4*>(x);
+          uint4* z4 = reinterpret_cast<uint4*>(z);
+          for (LongType vi = lane; vi < vecCount; vi += 32) {
+            z4[vi] = x4[vi];
+          }
+          for (LongType ei = vecCount * elemsPerVec + lane; ei < rowLen; ei += 32) {
+            z[ei] = x[ei];
+          }
+        } else {
+          for (LongType ei = lane; ei < rowLen; ei += 32) {
+            z[ei] = x[ei];
+          }
+        }
+      } else {
+        for (LongType ei = lane; ei < rowLen; ei += 32) {
+          z[ei] = x[ei];
+        }
+      }
+    } else {
+      for (LongType ei = lane; ei < rowLen; ei += 32) {
+        z[ei] = static_cast<X>(0);
+      }
+    }
+  }
+}
+
+template <typename X, typename Y>
+SD_HOST static void gatherCudaDenseWarpLauncher(cudaStream_t* stream, const LongType numOfSubArrs,
+                                                const LongType numInputTads, const LongType rowLen,
+                                                const void* vx, const void* vy, const LongType* yShapeInfo,
+                                                void* vz, int32_t* status) {
+  if (numOfSubArrs <= 0 || rowLen <= 0) return;
+  constexpr LongType kWarpsPerBlock = 8;
+  const LongType blocks = std::min<LongType>((numOfSubArrs + kWarpsPerBlock - 1) / kWarpsPerBlock, 65535);
+  gatherCudaDenseWarpKernel<X, Y><<<static_cast<unsigned int>(blocks), 256u, 0, *stream>>>(
+      numOfSubArrs, numInputTads, rowLen, vx, vy, yShapeInfo, vz, status);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
+    DebugHelper::checkGlobalErrorCode("gatherCudaDenseWarpKernel failed");
+  }
+}
+
+//////////////////////////////////////////////////////////////////////
 template <typename X, typename Y>
 SD_HOST static void gatherCudaLauncher(cudaStream_t* stream, const LongType numOfSubArrs,
                                        const LongType numInputTads, const void* vx, const LongType* xShapeInfo,
@@ -432,60 +534,86 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
                            output->specialBuffer(), output->specialShapeInfo(), output->lengthOf(), status),
                           SD_COMMON_TYPES, SD_INDEXING_TYPES);
   } else {
-    // Rank >= 2 input. Input sub-arrays: TADs over every dim except the axis (sizeAt(axis) of
-    // them). Output sub-arrays: TADs over every dim except [axis, axis + indicesRank) (one per
-    // index; scalar indices -> the whole output is a single TAD). Constant TAD packs carry
-    // device-resident shapes/offsets built with the same sub-array algorithm as
-    // getSubArrShapeAndOffsets, so no host tables are replicated and nothing host-side must
-    // outlive the launch.
-    std::vector<LongType> inTadDims;
-    inTadDims.reserve(static_cast<size_t>(inputRank - 1));
-    for (LongType d = 0; d < inputRank; d++) {
-      if (d != axis) inTadDims.push_back(d);
+    // Fast path: warp-per-row dense gather when all dims before `axis` are 1, input & output
+    // are dense C-contiguous, and rowLen <= 512 with >= 32 sub-arrays (no LaunchDims env overrides).
+    bool outerBeforeAxisUnit = true;
+    for (LongType d = 0; d < axis; ++d) {
+      if (input->sizeAt(d) != 1) {
+        outerBeforeAxisUnit = false;
+        break;
+      }
     }
-    const LongType outputRank = output->rankOf();
-    std::vector<LongType> outTadDims;
-    outTadDims.reserve(static_cast<size_t>(outputRank));
-    for (LongType d = 0; d < outputRank; d++) {
-      if (d < axis || d >= axis + indicesRank) outTadDims.push_back(d);
+    LongType rowLen = 1;
+    for (LongType d = axis + 1; d < inputRank; ++d) {
+      rowLen *= input->sizeAt(d);
     }
+    const bool useDenseWarp = outerBeforeAxisUnit && rowLen > 0 && rowLen <= 512 && numIndices >= 32 &&
+                              isDenseCShapeHost(input->shapeInfo()) && isDenseCShapeHost(output->shapeInfo()) &&
+                              output->lengthOf() == numIndices * rowLen &&
+                              std::getenv("GRID_SIZE_GATHER") == nullptr &&
+                              std::getenv("BLOCK_SIZE_GATHER") == nullptr &&
+                              std::getenv("SHARED_MEM_SIZE_GATHER") == nullptr;
+    if (useDenseWarp) {
+      BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaDenseWarpLauncher,
+                            (stream, numIndices, dimSize, rowLen, input->specialBuffer(), yBuffer, yShapeInfo,
+                             output->specialBuffer(), status),
+                            SD_COMMON_TYPES, SD_INDEXING_TYPES);
+    } else {
+      // Rank >= 2 input. Input sub-arrays: TADs over every dim except the axis (sizeAt(axis) of
+      // them). Output sub-arrays: TADs over every dim except [axis, axis + indicesRank) (one per
+      // index; scalar indices -> the whole output is a single TAD). Constant TAD packs carry
+      // device-resident shapes/offsets built with the same sub-array algorithm as
+      // getSubArrShapeAndOffsets, so no host tables are replicated and nothing host-side must
+      // outlive the launch.
+      std::vector<LongType> inTadDims;
+      inTadDims.reserve(static_cast<size_t>(inputRank - 1));
+      for (LongType d = 0; d < inputRank; d++) {
+        if (d != axis) inTadDims.push_back(d);
+      }
+      const LongType outputRank = output->rankOf();
+      std::vector<LongType> outTadDims;
+      outTadDims.reserve(static_cast<size_t>(outputRank));
+      for (LongType d = 0; d < outputRank; d++) {
+        if (d < axis || d >= axis + indicesRank) outTadDims.push_back(d);
+      }
 
-    auto inPack = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), &inTadDims);
-    auto outPack = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &outTadDims);
+      auto inPack = ConstantTadHelper::getInstance().tadForDimensions(input->shapeInfo(), &inTadDims);
+      auto outPack = ConstantTadHelper::getInstance().tadForDimensions(output->shapeInfo(), &outTadDims);
 
-    const LongType inTadLen = shape::length(inPack->primaryShapeInfo());
-    const LongType outTadLen = shape::length(outPack->primaryShapeInfo());
-    if (inTadLen != outTadLen || inPack->numberOfTads() != dimSize || outPack->numberOfTads() != numIndices) {
-      std::string error = "gather: sub-array mismatch - input TAD length ";
-      error += std::to_string(inTadLen);
-      error += " x ";
-      error += std::to_string(inPack->numberOfTads());
-      error += " (axis size ";
-      error += std::to_string(dimSize);
-      error += "), output TAD length ";
-      error += std::to_string(outTadLen);
-      error += " x ";
-      error += std::to_string(outPack->numberOfTads());
-      error += " (indices ";
-      error += std::to_string(numIndices);
-      error += "). Input shape: ";
-      error += ShapeUtils::shapeAsString(input->shapeInfo());
-      error += ", Output shape: ";
-      error += ShapeUtils::shapeAsString(output->shapeInfo());
-      error += ", axis: ";
-      error += std::to_string(axis);
-      THROW_EXCEPTION(error.c_str());
+      const LongType inTadLen = shape::length(inPack->primaryShapeInfo());
+      const LongType outTadLen = shape::length(outPack->primaryShapeInfo());
+      if (inTadLen != outTadLen || inPack->numberOfTads() != dimSize || outPack->numberOfTads() != numIndices) {
+        std::string error = "gather: sub-array mismatch - input TAD length ";
+        error += std::to_string(inTadLen);
+        error += " x ";
+        error += std::to_string(inPack->numberOfTads());
+        error += " (axis size ";
+        error += std::to_string(dimSize);
+        error += "), output TAD length ";
+        error += std::to_string(outTadLen);
+        error += " x ";
+        error += std::to_string(outPack->numberOfTads());
+        error += " (indices ";
+        error += std::to_string(numIndices);
+        error += "). Input shape: ";
+        error += ShapeUtils::shapeAsString(input->shapeInfo());
+        error += ", Output shape: ";
+        error += ShapeUtils::shapeAsString(output->shapeInfo());
+        error += ", axis: ";
+        error += std::to_string(axis);
+        THROW_EXCEPTION(error.c_str());
+      }
+
+      const LongType* xTadShapeInfo = inPack->specialShapeInfo();
+      const LongType* xTadOffsets = inPack->specialOffsets();
+      const LongType* zTadShapeInfo = outPack->specialShapeInfo();
+      const LongType* zTadOffsets = outPack->specialOffsets();
+
+      BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLauncher,
+                            (stream, numIndices, dimSize, input->specialBuffer(), xTadShapeInfo, xTadOffsets, yBuffer,
+                             yShapeInfo, output->specialBuffer(), zTadShapeInfo, zTadOffsets, status),
+                            SD_COMMON_TYPES, SD_INDEXING_TYPES);
     }
-
-    const LongType* xTadShapeInfo = inPack->specialShapeInfo();
-    const LongType* xTadOffsets = inPack->specialOffsets();
-    const LongType* zTadShapeInfo = outPack->specialShapeInfo();
-    const LongType* zTadOffsets = outPack->specialOffsets();
-
-    BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLauncher,
-                          (stream, numIndices, dimSize, input->specialBuffer(), xTadShapeInfo, xTadOffsets, yBuffer,
-                           yShapeInfo, output->specialBuffer(), zTadShapeInfo, zTadOffsets, status),
-                          SD_COMMON_TYPES, SD_INDEXING_TYPES);
   }
 
   NDArray::registerSpecialUse({output}, {input, indices});
