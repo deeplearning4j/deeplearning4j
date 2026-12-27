@@ -261,4 +261,24 @@ class GenerationRuntimeBudgetTest {
                 "QUANTIZED FP8 KV estimate must be strictly smaller than STATIC: "
                         + fp8Env.getSummary() + " vs " + staticEnv.getSummary());
     }
+
+    @Test
+    void unfusedQsaAutoMaxKvCapBoundsPureAutoWithoutBlockingExplicitOverride() {
+        // Qwen4-35B-A3B class hybrid QSA model (262K declared ctx, 40 layers, 10 attention layers, 22 GiB weights)
+        GenerationPipeline.ModelMetadata qwen4 = modelMeta(262144, 40, 10, 2048, 2, 256, 22L * GIB)
+                .withAutoMaxKvCap(12288);
+
+        // Pure AUTO on 128 GB Spark stays at the fast 12288 KV cap instead of ballooning to 131072.
+        GenerationRuntimeBudget.RuntimeEnvelope autoEnv = GenerationRuntimeBudget.plan(
+                qwen4, KvCacheStrategy.STATIC, 0, 3, 72L * GIB, false, 0, 0, 0, true);
+        assertEquals(GenerationRuntimeBudget.SizingMode.AUTO, autoEnv.getSizingMode());
+        assertEquals(12288, autoEnv.getMaxKvCacheLength(), autoEnv.getSummary());
+        assertTrue(autoEnv.getMaxPrefillLength() >= 8192, autoEnv.getSummary());
+
+        // Explicit --max-kv-cache still honors caller intent above the auto cap.
+        GenerationRuntimeBudget.RuntimeEnvelope explicitEnv = GenerationRuntimeBudget.plan(
+                qwen4, KvCacheStrategy.STATIC, 0, 3, 72L * GIB, false, 0, 65536, 0, true);
+        assertEquals(GenerationRuntimeBudget.SizingMode.MANUAL, explicitEnv.getSizingMode());
+        assertEquals(65536, explicitEnv.getMaxKvCacheLength(), explicitEnv.getSummary());
+    }
 }

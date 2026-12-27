@@ -395,19 +395,21 @@ public final class GenerationRuntimeBudget {
 
         // Pure AUTO mode (optionally with an explicit prefillChunkSize override).
         SizingMode mode = reqChunk > 0 ? SizingMode.MANUAL : SizingMode.AUTO;
+        int autoUpperCap = (meta.getAutoMaxKvCap() > 0)
+                ? Math.min(upperCap, meta.getAutoMaxKvCap()) : upperCap;
         int chosenKv = 0;
         int chosenPrefill = 0;
         int chosenChunk = 0;
         long chosenKvBytes = 0L;
         long chosenActBytes = 0L;
 
-        int[] candidates = candidateBucketsForCap(upperCap);
+        int[] candidates = candidateBucketsForCap(autoUpperCap);
         if (reqChunk == 0 && supportsChunkedPrefill(strategy)) {
             // Prefer the largest prefill chunk that still admits a full multi-10k KV window;
             // on deep / wide-head models (e.g. 60-layer 31B with headDim=512), automatically step
             // prefillChunkSize down (2048 -> 1024 -> 512 -> 256) so per-layer DSP prefill slot
             // allocations stay well inside device memory instead of OOMing mid-prefill.
-            int minPreferredKv = Math.min(upperCap, PREFERRED_LARGE_CHUNK_MIN_KV);
+            int minPreferredKv = Math.min(autoUpperCap, PREFERRED_LARGE_CHUNK_MIN_KV);
             for (int chunkCandidate : AUTO_CHUNK_CANDIDATES) {
                 for (int i = candidates.length - 1; i >= 0; i--) {
                     int kv = candidates[i];

@@ -4812,10 +4812,213 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheKernel(
     }
 }
 
+// Round 151: In-place QSA K-cache scatter when pastBuf == outBuf (same dtype):
+// updates ONLY the B * Tq * Didx newly written rows at [cachePos .. cachePos + Tq).
+SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheInPlaceKernel(
+    const void* __restrict__ idxKBuf, int kTypeCode,
+    const void* __restrict__ cachePosBuf, bool posIsInt64,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType B, LongType Tq, LongType Tk, LongType Didx) {
+    const LongType cachePos = moeLoadIndex(cachePosBuf, posIsInt64, 0);
+    const LongType totalNew = B * Tq * Didx;
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (B == 1 && Tq == 1) {
+        if (cachePos < 0 || cachePos >= Tk) return;
+        const LongType baseOut = cachePos * Didx;
+        for (LongType d = start; d < Didx; d += step) {
+            moeStoreFloat(outBuf, outTypeCode, baseOut + d, moeLoadFloat(idxKBuf, kTypeCode, d));
+        }
+        return;
+    }
+    for (LongType i = start; i < totalNew; i += step) {
+        const LongType d = i % Didx;
+        const LongType bt = i / Didx;
+        const LongType t = bt % Tq;
+        const LongType b = bt / Tq;
+        const LongType k = cachePos + t;
+        if (k >= 0 && k < Tk) {
+            moeStoreFloat(outBuf, outTypeCode, ((b * Tk + k) * Didx) + d, moeLoadFloat(idxKBuf, kTypeCode, i));
+        }
+    }
+}
+
+// Round 151: 128-bit vectorized (uint4) out-of-place QSA K-cache update for same-dtype 16B-aligned rows.
+// Eliminates scalar 16-bit traffic and 64-bit integer div/mod on power-of-2 dVec (e.g. Didx=128 BF16 -> dVec=16).
+SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheVec128Kernel(
+    const uint4* __restrict__ pastVec,
+    const uint4* __restrict__ idxKVec,
+    const void* __restrict__ cachePosBuf, bool posIsInt64,
+    uint4* __restrict__ outVec,
+    LongType B, LongType Tq, LongType Tk, LongType dVec, int dShift) {
+    const LongType cachePos = moeLoadIndex(cachePosBuf, posIsInt64, 0);
+    const LongType totalVec = B * Tk * dVec;
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    if (B == 1 && dShift >= 0) {
+        const LongType dMask = (1LL << dShift) - 1LL;
+        for (LongType i = start; i < totalVec; i += step) {
+            const LongType k = i >> dShift;
+            if (k >= cachePos && k < cachePos + Tq) {
+                const LongType d = i & dMask;
+                outVec[i] = __ldg(idxKVec + ((k - cachePos) << dShift) + d);
+            } else {
+                outVec[i] = __ldg(pastVec + i);
+            }
+        }
+        return;
+    }
+    const LongType dMask = (dShift >= 0) ? ((1LL << dShift) - 1LL) : 0LL;
+    for (LongType i = start; i < totalVec; i += step) {
+        const LongType d = (dShift >= 0) ? (i & dMask) : (i % dVec);
+        const LongType bk = (dShift >= 0) ? (i >> dShift) : (i / dVec);
+        const LongType k = (B == 1) ? bk : (bk % Tk);
+        const LongType b = (B == 1) ? 0LL : (bk / Tk);
+        if (k >= cachePos && k < cachePos + Tq) {
+            outVec[i] = __ldg(idxKVec + (((b * Tq + (k - cachePos)) * dVec) + d));
+        } else {
+            outVec[i] = __ldg(pastVec + i);
+        }
+    }
+}
+
+// Round 151: Fast float4 (LDG.128) causal mask validity pre-scan (128 threads, ZERO barriers inside loop).
+// Computes totalValid and exact [minValidK, maxValidK] across [0, Tk) so short contexts (<= topK)
+// short-circuit completely and long contexts restrict Q@K^T + radix-select strictly to active keys.
+SD_DEVICE SD_INLINE void dsaScanMaskValidRange(
+    const float* __restrict__ maskRow, LongType Tk, int tid,
+    int* __restrict__ sWarpCount, LongType* __restrict__ sWarpMin, LongType* __restrict__ sWarpMax,
+    int& sBlockCount, LongType& sMinValidK, LongType& sMaxValidK) {
+    int localValid = 0;
+    LongType localMin = Tk;
+    LongType localMax = -1LL;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(maskRow) & 15u) == 0u);
+    if (aligned4) {
+        const LongType n4 = Tk >> 2;
+        const float4* m4 = reinterpret_cast<const float4*>(maskRow);
+        for (LongType v = tid; v < n4; v += 128) {
+            const float4 vals = __ldg(m4 + v);
+            const LongType base = v << 2;
+            if (vals.x > -1.0e4f) { ++localValid; if (base < localMin) localMin = base; if (base > localMax) localMax = base; }
+            if (vals.y > -1.0e4f) { ++localValid; if (base + 1 < localMin) localMin = base + 1; if (base + 1 > localMax) localMax = base + 1; }
+            if (vals.z > -1.0e4f) { ++localValid; if (base + 2 < localMin) localMin = base + 2; if (base + 2 > localMax) localMax = base + 2; }
+            if (vals.w > -1.0e4f) { ++localValid; if (base + 3 < localMin) localMin = base + 3; if (base + 3 > localMax) localMax = base + 3; }
+        }
+        for (LongType k = (n4 << 2) + tid; k < Tk; k += 128) {
+            if (__ldg(maskRow + k) > -1.0e4f) {
+                ++localValid;
+                if (k < localMin) localMin = k;
+                if (k > localMax) localMax = k;
+            }
+        }
+    } else {
+        for (LongType k = tid; k < Tk; k += 128) {
+            if (__ldg(maskRow + k) > -1.0e4f) {
+                ++localValid;
+                if (k < localMin) localMin = k;
+                if (k > localMax) localMax = k;
+            }
+        }
+    }
+
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
+        const LongType oMin = __shfl_down_sync(0xffffffffu, localMin, offset);
+        const LongType oMax = __shfl_down_sync(0xffffffffu, localMax, offset);
+        if (oMin < localMin) localMin = oMin;
+        if (oMax > localMax) localMax = oMax;
+    }
+    if (lane == 0) {
+        sWarpCount[warpId] = localValid;
+        sWarpMin[warpId] = localMin;
+        sWarpMax[warpId] = localMax;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+        LongType bMin = Tk;
+        LongType bMax = -1LL;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            tot += sWarpCount[w];
+            if (sWarpMin[w] < bMin) bMin = sWarpMin[w];
+            if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+        }
+        sBlockCount = tot;
+        sMinValidK = bMin;
+        sMaxValidK = bMax;
+    }
+    __syncthreads();
+}
+
+SD_DEVICE SD_INLINE void dsaCopyMaskRowRaw(
+    const float* __restrict__ maskRow, float* __restrict__ outRow, LongType Tk, int tid) {
+    const bool aligned4 = (((reinterpret_cast<uintptr_t>(maskRow) | reinterpret_cast<uintptr_t>(outRow)) & 15u) == 0u);
+    if (aligned4) {
+        const LongType n4 = Tk >> 2;
+        const float4* m4 = reinterpret_cast<const float4*>(maskRow);
+        float4* o4 = reinterpret_cast<float4*>(outRow);
+        for (LongType v = tid; v < n4; v += 128) o4[v] = __ldg(m4 + v);
+        for (LongType k = (n4 << 2) + tid; k < Tk; k += 128) outRow[k] = __ldg(maskRow + k);
+    } else {
+        for (LongType k = tid; k < Tk; k += 128) outRow[k] = __ldg(maskRow + k);
+    }
+}
+
+SD_DEVICE SD_INLINE void dsaCopyMaskRowClamped(
+    const float* __restrict__ maskRow, float* __restrict__ outRow, LongType Tk, float maskFill, int tid) {
+    const bool aligned4 = (((reinterpret_cast<uintptr_t>(maskRow) | reinterpret_cast<uintptr_t>(outRow)) & 15u) == 0u);
+    if (aligned4) {
+        const LongType n4 = Tk >> 2;
+        const float4* m4 = reinterpret_cast<const float4*>(maskRow);
+        float4* o4 = reinterpret_cast<float4*>(outRow);
+        for (LongType v = tid; v < n4; v += 128) {
+            float4 vals = __ldg(m4 + v);
+            vals.x = (vals.x > -1.0e4f) ? vals.x : maskFill;
+            vals.y = (vals.y > -1.0e4f) ? vals.y : maskFill;
+            vals.z = (vals.z > -1.0e4f) ? vals.z : maskFill;
+            vals.w = (vals.w > -1.0e4f) ? vals.w : maskFill;
+            o4[v] = vals;
+        }
+        for (LongType k = (n4 << 2) + tid; k < Tk; k += 128) {
+            const float cm = __ldg(maskRow + k);
+            outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
+        }
+    } else {
+        for (LongType k = tid; k < Tk; k += 128) {
+            const float cm = __ldg(maskRow + k);
+            outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
+        }
+    }
+}
+
+SD_DEVICE SD_INLINE void dsaFillMaskRange(
+    float* __restrict__ outRow, LongType beginK, LongType endK, float maskFill, int tid) {
+    if (beginK >= endK) return;
+    LongType k0 = beginK;
+    if (((reinterpret_cast<uintptr_t>(outRow) & 15u) == 0u)) {
+        const LongType alignedStart = (beginK + 3LL) & ~3LL;
+        const LongType alignedEnd = endK & ~3LL;
+        if (alignedStart < alignedEnd) {
+            for (LongType k = beginK + tid; k < alignedStart; k += 128) outRow[k] = maskFill;
+            float4* o4 = reinterpret_cast<float4*>(outRow);
+            const float4 fv = make_float4(maskFill, maskFill, maskFill, maskFill);
+            const LongType vStart = alignedStart >> 2;
+            const LongType vEnd = alignedEnd >> 2;
+            for (LongType v = vStart + tid; v < vEnd; v += 128) o4[v] = fv;
+            k0 = alignedEnd;
+        }
+    }
+    for (LongType k = k0 + tid; k < endK; k += 128) outRow[k] = maskFill;
+}
+
 // 4-pass 256-bin radix topK threshold finder in shared memory (replaces 32-pass global binary search:
 // 8x fewer passes, zero maskRow reads during selection, 100% bit-identical to 32-step binary search).
 SD_DEVICE SD_INLINE uint32_t dsaRadixTopKThreshold(
-    const uint32_t* __restrict__ ordRow, LongType Tk, int topK,
+    const uint32_t* __restrict__ ordRow, LongType kStart, LongType kEnd, int topK,
     uint32_t* __restrict__ sHist, uint32_t& sPrefix, int& sRemK) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
@@ -4829,7 +5032,7 @@ SD_DEVICE SD_INLINE uint32_t dsaRadixTopKThreshold(
         sHist[tid + 128] = 0u;
         __syncthreads();
         const uint32_t curPrefix = sPrefix;
-        for (LongType k = tid; k < Tk; k += 128) {
+        for (LongType k = kStart + tid; k < kEnd; k += 128) {
             const uint32_t ord = ordRow[k];
             if (ord != 0u && (ord & prefixMask) == curPrefix) {
                 atomicAdd(&sHist[(ord >> shift) & 255u], 1u);
@@ -4857,11 +5060,8 @@ SD_DEVICE SD_INLINE uint32_t dsaRadixTopKThreshold(
     return sPrefix;
 }
 
-// Round 131: sm_80+ BF16 Tensor Core (mma.sync.aligned.m16n8k16) + 4-pass 256-bin Radix Select
-// for DSA lightning indexer (BFLOAT16 Q & K, Hidx <= 64, Didx <= 128).
-// Loads each 32-key K tile ONCE coalesced into SMEM (64x fewer K DRAM loads), skips fully-masked
-// causal tiles, computes Q[Hidx,Didx] @ K[32,Didx]^T via Tensor Cores with FP32 accumulation,
-// warp-reduces weighted ReLU scores across heads, and finds exact topK threshold in 4 radix passes.
+// Round 131 + Round 151: sm_80+ BF16 Tensor Core (mma.sync.aligned.m16n8k16) + 4-pass 256-bin Radix Select
+// + float4 validity pre-scan with <=topK early exit & active [kStart, kEnd) range clamping.
 SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
     const void* __restrict__ qBuf,
     const void* __restrict__ kCacheBuf,
@@ -4874,7 +5074,12 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint32_t sRaw[];
     __shared__ int sAnyValid;
+    __shared__ int sWarpCount[4];
+    __shared__ LongType sWarpMin[4];
+    __shared__ LongType sWarpMax[4];
     __shared__ int sBlockCount;
+    __shared__ LongType sMinValidK;
+    __shared__ LongType sMaxValidK;
     __shared__ uint32_t sPrefix;
     __shared__ int sRemK;
 
@@ -4889,11 +5094,20 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     if (topK <= 0) {
-        for (LongType k = tid; k < Tk; k += 128) {
-            outRow[k] = maskRow[k];
-        }
+        dsaCopyMaskRowRaw(maskRow, outRow, Tk, tid);
         return;
     }
+
+    // Fast float4 pre-scan (ZERO barriers inside loop): short-circuit <= topK without touching Q, K, or ordRow.
+    dsaScanMaskValidRange(maskRow, Tk, tid, sWarpCount, sWarpMin, sWarpMax, sBlockCount, sMinValidK, sMaxValidK);
+    if (sBlockCount <= topK) {
+        dsaCopyMaskRowClamped(maskRow, outRow, Tk, maskFill, tid);
+        return;
+    }
+
+    const LongType kStart = sMinValidK & ~static_cast<LongType>(31);
+    const LongType kEndRaw = (sMaxValidK + static_cast<LongType>(32)) & ~static_cast<LongType>(31);
+    const LongType kEnd = (kEndRaw < Tk) ? kEndRaw : Tk;
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -4925,17 +5139,15 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
     }
     __syncthreads();
 
-    int localValid = 0;
     const int kLocalBase = warp * 8;
     const uint16_t* kCacheBatch = reinterpret_cast<const uint16_t*>(kCacheBuf) + b * Tk * Didx;
 
-    for (LongType kBase = 0; kBase < Tk; kBase += 32) {
+    for (LongType kBase = kStart; kBase < kEnd; kBase += 32) {
         if (tid < 32) {
             const LongType k = kBase + tid;
             const float cm = (k < Tk) ? maskRow[k] : maskFill;
             sMask[tid] = cm;
             const bool isValid = (k < Tk) && (cm > -1.0e4f);
-            if (isValid) ++localValid;
             const unsigned maskBits = __ballot_sync(0xffffffffu, isValid);
             if (tid == 0) sAnyValid = (maskBits != 0u) ? 1 : 0;
         }
@@ -5017,28 +5229,13 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
         __syncthreads();
     }
 
-    if (warp == 0) {
-        #pragma unroll
-        for (int offset = 16; offset > 0; offset >>= 1) {
-            localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
-        }
-        if (lane == 0) sBlockCount = localValid;
-    }
-    __syncthreads();
-
-    if (sBlockCount <= topK) {
-        for (LongType k = tid; k < Tk; k += 128) {
-            const float cm = maskRow[k];
-            outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
-        }
-        return;
-    }
-
-    const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, Tk, topK, sRaw, sPrefix, sRemK);
-    for (LongType k = tid; k < Tk; k += 128) {
+    const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, kStart, kEnd, topK, sRaw, sPrefix, sRemK);
+    dsaFillMaskRange(outRow, 0LL, kStart, maskFill, tid);
+    for (LongType k = kStart + tid; k < kEnd; k += 128) {
         const uint32_t ord = ordRow[k];
         outRow[k] = (ord != 0u && ord >= kthOrd) ? maskRow[k] : maskFill;
     }
+    dsaFillMaskRange(outRow, kEnd, Tk, maskFill, tid);
 #endif
 }
 
@@ -5055,7 +5252,11 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     int topK, float wScale, float maskFill, bool useSmemQ) {
     extern __shared__ float sDyn[];
     __shared__ int sWarpCount[4];
+    __shared__ LongType sWarpMin[4];
+    __shared__ LongType sWarpMax[4];
     __shared__ int sBlockCount;
+    __shared__ LongType sMinValidK;
+    __shared__ LongType sMaxValidK;
     __shared__ uint32_t sHist[256];
     __shared__ uint32_t sPrefix;
     __shared__ int sRemK;
@@ -5068,38 +5269,44 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
     const float* maskRow = causalMask + mBase;
     uint32_t* ordRow = reinterpret_cast<uint32_t*>(scoresScratch + bq * Tk);
     float* outRow = effOutBuf + bq * Tk;
+    const int tid = static_cast<int>(threadIdx.x);
 
     if (topK <= 0) {
-        for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
-            outRow[k] = maskRow[k];
-        }
+        dsaCopyMaskRowRaw(maskRow, outRow, Tk, tid);
         return;
     }
 
+    dsaScanMaskValidRange(maskRow, Tk, tid, sWarpCount, sWarpMin, sWarpMax, sBlockCount, sMinValidK, sMaxValidK);
+    if (sBlockCount <= topK) {
+        dsaCopyMaskRowClamped(maskRow, outRow, Tk, maskFill, tid);
+        return;
+    }
+
+    const LongType kStart = sMinValidK;
+    const LongType kEnd = sMaxValidK + 1LL;
+
     float* sW = sDyn;
     float* sQ = sDyn + Hidx;
-    for (LongType h = threadIdx.x; h < Hidx; h += blockDim.x) {
+    for (LongType h = tid; h < Hidx; h += 128) {
         sW[h] = moeLoadFloat(wBuf, wTypeCode, bq * Hidx + h) * wScale;
     }
     if (useSmemQ) {
         const LongType qBase = bq * Hidx * Didx;
         const LongType qLen = Hidx * Didx;
-        for (LongType i = threadIdx.x; i < qLen; i += blockDim.x) {
+        for (LongType i = tid; i < qLen; i += 128) {
             sQ[i] = moeLoadFloat(qBuf, qTypeCode, qBase + i);
         }
     }
     __syncthreads();
 
-    // Pass 1: compute scores for all causally valid keys and count valid keys
-    int localValid = 0;
+    // Pass 1: compute scores only across active [kStart, kEnd) keys
     const LongType qGlobalBase = bq * Hidx * Didx;
-    for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+    for (LongType k = kStart + tid; k < kEnd; k += 128) {
         const float cm = maskRow[k];
         if (cm <= -1.0e4f) {
             ordRow[k] = 0u;
             continue;
         }
-        ++localValid;
         float s = cm;
         const LongType kOff = (b * Tk + k) * Didx;
         for (LongType h = 0; h < Hidx; ++h) {
@@ -5121,34 +5328,15 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
         const uint32_t o = dsaFloatToOrdered(s);
         ordRow[k] = o ? o : 1u;
     }
-
-    // Block sum of valid count
-    const int warpId = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
-    }
-    if (lane == 0) sWarpCount[warpId] = localValid;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        sBlockCount = sWarpCount[0] + sWarpCount[1] + sWarpCount[2] + sWarpCount[3];
-    }
     __syncthreads();
 
-    if (sBlockCount <= topK) {
-        for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
-            const float cm = maskRow[k];
-            outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
-        }
-        return;
-    }
-
-    const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, Tk, topK, sHist, sPrefix, sRemK);
-    for (LongType k = threadIdx.x; k < Tk; k += blockDim.x) {
+    const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, kStart, kEnd, topK, sHist, sPrefix, sRemK);
+    dsaFillMaskRange(outRow, 0LL, kStart, maskFill, tid);
+    for (LongType k = kStart + tid; k < kEnd; k += 128) {
         const uint32_t ord = ordRow[k];
         outRow[k] = (ord != 0u && ord >= kthOrd) ? maskRow[k] : maskFill;
     }
+    dsaFillMaskRange(outRow, kEnd, Tk, maskFill, tid);
 }
 
 // ── Phase 3: Fused GDP Prepare Inputs + Gated RMSNorm (norm_before_gate=false) ──
@@ -5764,14 +5952,52 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
     const int deviceId = context->getDeviceID();
 
     const bool posIsInt64 = (cachePosition->dataType() == DataType::INT64);
-    const LongType cacheElems = B * Tk * Didx;
-    const unsigned int cacheBlocks = static_cast<unsigned int>(std::min<LongType>((cacheElems + 255) / 256, 4096));
-    dsaUpdateQsaKCacheKernel<<<cacheBlocks, 256, 0, stream>>>(
-        pastQsaKCache->specialBuffer(), moeFloatTypeCode(pastQsaKCache->dataType()),
-        idxK->specialBuffer(), moeFloatTypeCode(idxK->dataType()),
-        cachePosition->specialBuffer(), posIsInt64,
-        qsaKCacheOut->specialBuffer(), moeFloatTypeCode(qsaKCacheOut->dataType()),
-        B, Tq, Tk, Didx);
+    const int pastTypeCode = moeFloatTypeCode(pastQsaKCache->dataType());
+    const int idxKTypeCode = moeFloatTypeCode(idxK->dataType());
+    const int outTypeCode = moeFloatTypeCode(qsaKCacheOut->dataType());
+    const void* pastPtr = pastQsaKCache->specialBuffer();
+    const void* idxKPtr = idxK->specialBuffer();
+    void* outPtr = qsaKCacheOut->specialBuffer();
+    const size_t elemBytes = pastQsaKCache->sizeOfT();
+    const LongType rowBytes = Didx * static_cast<LongType>(elemBytes);
+    const bool aligned16 = (((reinterpret_cast<uintptr_t>(pastPtr) |
+                              reinterpret_cast<uintptr_t>(idxKPtr) |
+                              reinterpret_cast<uintptr_t>(outPtr)) & 15u) == 0u);
+    if (pastPtr == outPtr && pastTypeCode == outTypeCode) {
+        const LongType newElems = B * Tq * Didx;
+        const unsigned int newBlocks = static_cast<unsigned int>(std::min<LongType>((newElems + 255) / 256, 4096));
+        dsaUpdateQsaKCacheInPlaceKernel<<<newBlocks, 256, 0, stream>>>(
+            idxKPtr, idxKTypeCode,
+            cachePosition->specialBuffer(), posIsInt64,
+            outPtr, outTypeCode,
+            B, Tq, Tk, Didx);
+    } else if (pastTypeCode == outTypeCode && idxKTypeCode == outTypeCode &&
+               aligned16 && rowBytes > 0 && (rowBytes & 15LL) == 0LL) {
+        const LongType dVec = rowBytes >> 4;
+        int dShift = -1;
+        if (dVec > 0 && (dVec & (dVec - 1)) == 0) {
+            dShift = 0;
+            LongType tmp = dVec;
+            while (tmp > 1) { tmp >>= 1; ++dShift; }
+        }
+        const LongType totalVec = B * Tk * dVec;
+        const unsigned int vecBlocks = static_cast<unsigned int>(std::min<LongType>((totalVec + 255) / 256, 4096));
+        dsaUpdateQsaKCacheVec128Kernel<<<vecBlocks, 256, 0, stream>>>(
+            reinterpret_cast<const uint4*>(pastPtr),
+            reinterpret_cast<const uint4*>(idxKPtr),
+            cachePosition->specialBuffer(), posIsInt64,
+            reinterpret_cast<uint4*>(outPtr),
+            B, Tq, Tk, dVec, dShift);
+    } else {
+        const LongType cacheElems = B * Tk * Didx;
+        const unsigned int cacheBlocks = static_cast<unsigned int>(std::min<LongType>((cacheElems + 255) / 256, 4096));
+        dsaUpdateQsaKCacheKernel<<<cacheBlocks, 256, 0, stream>>>(
+            pastPtr, pastTypeCode,
+            idxKPtr, idxKTypeCode,
+            cachePosition->specialBuffer(), posIsInt64,
+            outPtr, outTypeCode,
+            B, Tq, Tk, Didx);
+    }
 
     const size_t scoresBytes = moeAlign256(static_cast<size_t>(B) * static_cast<size_t>(Tq) * static_cast<size_t>(Tk) * sizeof(float));
     float* scoresScratch = reinterpret_cast<float*>(

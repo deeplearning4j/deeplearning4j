@@ -2157,7 +2157,9 @@ public class GenerationPipeline implements AutoCloseable {
                         overlay.getModelBytes() > 0 ? overlay.getModelBytes() : base.getModelBytes(),
                         overlay.getKvElementBytes() > 0 ? overlay.getKvElementBytes() : base.getKvElementBytes())
                 .withTotalKvChannels(
-                        overlay.getTotalKvChannels() > 0 ? overlay.getTotalKvChannels() : base.getTotalKvChannels());
+                        overlay.getTotalKvChannels() > 0 ? overlay.getTotalKvChannels() : base.getTotalKvChannels())
+                .withAutoMaxKvCap(
+                        overlay.getAutoMaxKvCap() > 0 ? overlay.getAutoMaxKvCap() : base.getAutoMaxKvCap());
     }
 
     private static ModelMetadata enrichModelMetadata(
@@ -2173,6 +2175,7 @@ public class GenerationPipeline implements AutoCloseable {
         int headDim = current.getHeadDim();
         int kvElementBytes = current.getKvElementBytes();
         long totalKvChannels = current.getTotalKvChannels();
+        int autoMaxKvCap = current.getAutoMaxKvCap();
         long hiddenSize = current.getHiddenSize() > 0 ? current.getHiddenSize() : resolvedHiddenSize;
         long modelBytes = current.getModelBytes();
 
@@ -2218,6 +2221,26 @@ public class GenerationPipeline implements AutoCloseable {
                     int recurrentLayerEst = recurrentPairs != null ? (recurrentPairs.size() + 1) / 2 : 0;
                     numLayers = Math.max(attentionLayers, attentionLayers + recurrentLayerEst);
                 }
+                if (autoMaxKvCap <= 0) {
+                    List<ModelIOConfig.RecurrentStatePair> qsaPairs =
+                            ModelIOConfig.findQsaKeyCachePairs(decoder);
+                    if (qsaPairs != null && !qsaPairs.isEmpty()) {
+                        boolean hasFusedDsaIndexer = false;
+                        for (DifferentialFunction fn : decoder.ops()) {
+                            if (fn != null && "dsa_lightning_indexer".equals(fn.opName())) {
+                                hasFusedDsaIndexer = true;
+                                break;
+                            }
+                        }
+                        if (!hasFusedDsaIndexer) {
+                            // Unfused graph-level QSA sparse-attention indexers (e.g. Qwen4-35B-A3B)
+                            // materialize full [1, maxKvLen, idxDim] buffers across dozens of ops per
+                            // QSA layer on every decode step. Keep pure AUTO at the 12K sweet spot
+                            // unless the caller explicitly configures --max-kv-cache / --max-prefill.
+                            autoMaxKvCap = 12288;
+                        }
+                    }
+                }
             } catch (Exception e) {
                 log.debug("Could not inspect decoder KV placeholders for ModelMetadata geometry: {}", e.getMessage());
             }
@@ -2241,7 +2264,8 @@ public class GenerationPipeline implements AutoCloseable {
                 headDim,
                 modelBytes,
                 kvElementBytes)
-                .withTotalKvChannels(totalKvChannels);
+                .withTotalKvChannels(totalKvChannels)
+                .withAutoMaxKvCap(autoMaxKvCap);
     }
 
     private ChatTemplate activeChatTemplate() {
@@ -13470,7 +13494,7 @@ public class GenerationPipeline implements AutoCloseable {
     public static final class ModelMetadata {
         private static final ModelMetadata EMPTY = new ModelMetadata(
                 -1, -1, -1, null, null, Collections.emptySet(), Collections.emptySet(),
-                0, 0, 0, 0L, 0, 0, 0L, 0, 0L);
+                0, 0, 0, 0L, 0, 0, 0L, 0, 0L, 0);
 
         private final int bosTokenId;
         private final int eosTokenId;
@@ -13495,6 +13519,8 @@ public class GenerationPipeline implements AutoCloseable {
         private final int kvElementBytes;
         /** Exact sum of {@code kvHeads * headDim} across all attention layers (0 = use uniform product). */
         private final long totalKvChannels;
+        /** Optional pure-AUTO maxKvCacheLength cap (0 = uncapped up to declared context). */
+        private final int autoMaxKvCap;
 
         private ModelMetadata(
                 int bosTokenId,
@@ -13512,7 +13538,8 @@ public class GenerationPipeline implements AutoCloseable {
                 int headDim,
                 long modelBytes,
                 int kvElementBytes,
-                long totalKvChannels) {
+                long totalKvChannels,
+                int autoMaxKvCap) {
             this.bosTokenId = bosTokenId;
             this.eosTokenId = eosTokenId;
             this.padTokenId = padTokenId;
@@ -13529,6 +13556,7 @@ public class GenerationPipeline implements AutoCloseable {
             this.modelBytes = Math.max(0L, modelBytes);
             this.kvElementBytes = Math.max(0, kvElementBytes);
             this.totalKvChannels = Math.max(0L, totalKvChannels);
+            this.autoMaxKvCap = Math.max(0, autoMaxKvCap);
         }
 
         public static ModelMetadata empty() {
@@ -13561,7 +13589,7 @@ public class GenerationPipeline implements AutoCloseable {
                 Set<Integer> specialTokenIds) {
             return new ModelMetadata(bosTokenId, eosTokenId, padTokenId, addBosToken,
                     chatTemplate, stopTokenIds, specialTokenIds,
-                    0, 0, 0, 0L, 0, 0, 0L, 0, 0L);
+                    0, 0, 0, 0L, 0, 0, 0L, 0, 0L, 0);
         }
 
         /**
@@ -13581,7 +13609,8 @@ public class GenerationPipeline implements AutoCloseable {
                     bosTokenId, eosTokenId, padTokenId, addBosToken,
                     chatTemplate, stopTokenIds, specialTokenIds,
                     contextLength, numLayers, attentionLayers,
-                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes, totalKvChannels);
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes,
+                    totalKvChannels, autoMaxKvCap);
         }
 
         /**
@@ -13594,7 +13623,21 @@ public class GenerationPipeline implements AutoCloseable {
                     bosTokenId, eosTokenId, padTokenId, addBosToken,
                     chatTemplate, stopTokenIds, specialTokenIds,
                     contextLength, numLayers, attentionLayers,
-                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes, totalKvChannels);
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes,
+                    totalKvChannels, autoMaxKvCap);
+        }
+
+        /**
+         * Return a copy carrying an optional pure-AUTO {@code maxKvCacheLength} cap (0 = uncapped).
+         * Explicit caller overrides ({@code --max-kv-cache} / {@code --max-prefill}) bypass this cap.
+         */
+        public ModelMetadata withAutoMaxKvCap(int autoMaxKvCap) {
+            return new ModelMetadata(
+                    bosTokenId, eosTokenId, padTokenId, addBosToken,
+                    chatTemplate, stopTokenIds, specialTokenIds,
+                    contextLength, numLayers, attentionLayers,
+                    hiddenSize, numKvHeads, headDim, modelBytes, kvElementBytes,
+                    totalKvChannels, autoMaxKvCap);
         }
 
         /** Convenience overload defaulting {@code kvElementBytes} to 0 (inferred from graph / FP16). */
@@ -13690,6 +13733,11 @@ public class GenerationPipeline implements AutoCloseable {
         /** Exact sum of {@code kvHeads * headDim} across attention layers, or 0 when uniform. */
         public long getTotalKvChannels() {
             return totalKvChannels;
+        }
+
+        /** Optional pure-AUTO maxKvCacheLength cap (0 = uncapped). */
+        public int getAutoMaxKvCap() {
+            return autoMaxKvCap;
         }
     }
 
