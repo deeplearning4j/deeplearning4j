@@ -1465,16 +1465,16 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
                                         VkDeviceSize srcOffset) {
   if (!isActive() || dst == nullptr || src == nullptr || direction < 0 || direction > 3) return false;
   if (bytes == 0) return true;
-  VulkanAllocRecord cachedDstRecord{};
-  VulkanAllocRecord cachedSrcRecord{};
-  VkDeviceSize cachedDstInterior = 0;
-  VkDeviceSize cachedSrcInterior = 0;
-  bool hasCachedDstRecord = false;
-  bool hasCachedSrcRecord = false;
+  auto& pool = VulkanMemoryPool::getInstance();
+  VulkanAllocRecord dstRecord;
+  VulkanAllocRecord srcRecord;
+  VkDeviceSize dstInterior = 0;
+  VkDeviceSize srcInterior = 0;
+  bool hasDstRecord = false;
+  bool hasSrcRecord = false;
   {
     extern bool vulkanTryLookupPreResolvedCopyRecord(const VulkanMemoryPool& pool, const void* ptr,
                                                      VulkanAllocRecord& outRec, VkDeviceSize& outOff);
-    auto& pool = VulkanMemoryPool::getInstance();
     auto flushTokenIfTracked = [&](const void* ptr, VulkanAllocRecord& outRec,
                                    VkDeviceSize& outInterior, bool& outCached) -> bool {
       if (!vulkanTryLookupPreResolvedCopyRecord(pool, ptr, outRec, outInterior) &&
@@ -1488,14 +1488,14 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       return true;
     };
     if (direction == 1) {
-      if (!flushTokenIfTracked(dst, cachedDstRecord, cachedDstInterior, hasCachedDstRecord))
+      if (!flushTokenIfTracked(dst, dstRecord, dstInterior, hasDstRecord))
         vulkanEagerFlushBatchesForDevice(deviceId_);
     } else if (direction == 2) {
-      if (!flushTokenIfTracked(src, cachedSrcRecord, cachedSrcInterior, hasCachedSrcRecord))
+      if (!flushTokenIfTracked(src, srcRecord, srcInterior, hasSrcRecord))
         vulkanEagerFlushBatchesForDevice(deviceId_);
     } else if (direction == 3) {
-      const bool sOk = flushTokenIfTracked(src, cachedSrcRecord, cachedSrcInterior, hasCachedSrcRecord);
-      const bool dOk = flushTokenIfTracked(dst, cachedDstRecord, cachedDstInterior, hasCachedDstRecord);
+      const bool sOk = flushTokenIfTracked(src, srcRecord, srcInterior, hasSrcRecord);
+      const bool dOk = flushTokenIfTracked(dst, dstRecord, dstInterior, hasDstRecord);
       if (!sOk || !dOk) vulkanEagerFlushBatchesForDevice(deviceId_);
     } else {
       vulkanEagerFlushBatchesForDevice(deviceId_);
@@ -1503,15 +1503,11 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   }
 
   if (direction == 3) {
-    VulkanAllocRecord source;
-    VkDeviceSize interior = 0;
-    if (hasCachedSrcRecord) {
-      source = cachedSrcRecord;
-      interior = cachedSrcInterior;
-    } else if (!VulkanMemoryPool::getInstance().resolveRecord(const_cast<void*>(src), source, interior)) {
+    if (!hasSrcRecord && !pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior)) {
       return false;
     }
-    if (source.deviceId != deviceId_ && !canReadDirectly(source, deviceId_))
+    hasSrcRecord = true;
+    if (srcRecord.deviceId != deviceId_ && !canReadDirectly(srcRecord, deviceId_))
       return enqueueCopyThroughHost(dst, src, bytes, dstOffset, srcOffset);
   }
 
@@ -1521,9 +1517,6 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   // padding a request would overwrite adjacent logical array data.
   const VkDeviceSize commandBytes = bytes;
 
-  auto& pool = VulkanMemoryPool::getInstance();
-  VulkanAllocRecord dstRecord;
-  VulkanAllocRecord srcRecord;
   std::vector<StagingAllocation> staging;
   std::vector<HostCopy> hostCopies;
   std::vector<std::function<void()>> callbacks;
@@ -1540,8 +1533,6 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   // offset into each chunk's srcOffset/dstOffset so every VkBufferCopy
   // region lands on the caller's real byte range, the same way a real CUDA
   // device address already encodes it.
-  VkDeviceSize dstInterior = 0;
-  VkDeviceSize srcInterior = 0;
 
   // The host side of a copy is read or written through its pointer, and a
   // device-local allocation's pointer is a registry token, not memory.
@@ -1564,9 +1555,7 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
   }
 
   if (direction == 1) {
-    const bool resolvedDst = hasCachedDstRecord
-        ? ((dstRecord = cachedDstRecord), (dstInterior = cachedDstInterior), true)
-        : pool.resolveRecord(dst, dstRecord, dstInterior);
+    const bool resolvedDst = hasDstRecord || pool.resolveRecord(dst, dstRecord, dstInterior);
     if (!resolvedDst ||
         dstRecord.deviceId != deviceId_ ||
         dstOffset > dstRecord.logicalSize - dstInterior ||
@@ -1743,9 +1732,7 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     chunks.push_back({upload.buffer, dstRecord.buffer, region});
     staging.emplace_back(std::move(upload));
   } else if (direction == 2) {
-    const bool resolvedSrc = hasCachedSrcRecord
-        ? ((srcRecord = cachedSrcRecord), (srcInterior = cachedSrcInterior), true)
-        : pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior);
+    const bool resolvedSrc = hasSrcRecord || pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior);
     if (!resolvedSrc ||
         srcRecord.deviceId != deviceId_ ||
         srcOffset > srcRecord.logicalSize - srcInterior ||
@@ -1772,12 +1759,8 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
       done += count;
     }
   } else {
-    const bool resolvedDst = hasCachedDstRecord
-        ? ((dstRecord = cachedDstRecord), (dstInterior = cachedDstInterior), true)
-        : pool.resolveRecord(dst, dstRecord, dstInterior);
-    const bool resolvedSrc = hasCachedSrcRecord
-        ? ((srcRecord = cachedSrcRecord), (srcInterior = cachedSrcInterior), true)
-        : pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior);
+    const bool resolvedDst = hasDstRecord || pool.resolveRecord(dst, dstRecord, dstInterior);
+    const bool resolvedSrc = hasSrcRecord || pool.resolveRecord(const_cast<void*>(src), srcRecord, srcInterior);
     if (!resolvedDst || !resolvedSrc ||
         dstRecord.deviceId != deviceId_ ||
         dstOffset > dstRecord.logicalSize - dstInterior ||

@@ -136,7 +136,7 @@ VulkanExecutionStream* resolveExecutionStream(void* stream, int deviceId = -1) {
 }
 
 int targetDeviceFor(const GraphSegment& segment, const NativeSlot* slots,
-                    int numSlots) {
+                    int numSlots, int fallbackDevice = -1) {
   if (segment.def.startSlot >= 0 && segment.def.startSlot < numSlots) {
     const int target = slots[segment.def.startSlot].targetDeviceId;
     if (target >= 0) return target;
@@ -157,7 +157,7 @@ int targetDeviceFor(const GraphSegment& segment, const NativeSlot* slots,
   // the plan's life -- even though nothing ever asked for multi-device
   // placement. Always following the caller's current device for an unplaced
   // segment avoids that false divergence and matches CUDA's contract.
-  return VulkanDeviceManager::currentDeviceId();
+  return fallbackDevice >= 0 ? fallbackDevice : VulkanDeviceManager::currentDeviceId();
 }
 
 // External inputs the slots placed on device read (an unplaced slot may run
@@ -443,16 +443,16 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   bool spansDevices = false;
   for (const auto& segment : segments_) {
     if (!segment.def.allFrozenConstants &&
-        targetDeviceFor(segment, slots_, numSlots_) != callerDevice) {
+        targetDeviceFor(segment, slots_, numSlots_, callerDevice) != callerDevice) {
       spansDevices = true;
       break;
     }
   }
   constexpr size_t kInlineDirectSegs = 16;
   bool directSurfaceMatches = false;
-  uint8_t inlineDirectEligible[kInlineDirectSegs] = {};
-  uint8_t inlineDirectPureShape[kInlineDirectSegs] = {};
-  uint64_t inlineDirectRuntimeGen[kInlineDirectSegs] = {};
+  uint8_t inlineDirectEligible[kInlineDirectSegs];
+  uint8_t inlineDirectPureShape[kInlineDirectSegs];
+  uint64_t inlineDirectRuntimeGen[kInlineDirectSegs];
   std::vector<uint8_t> heapDirectEligible;
   std::vector<uint8_t> heapDirectPureShape;
   std::vector<uint64_t> heapDirectRuntimeGen;
@@ -462,7 +462,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   const uint64_t* directRuntimeGenPtr = nullptr;
 
   bool hasSegmentNeeded = false;
-  uint8_t inlineSegmentNeeded[kInlineDirectSegs] = {};
+  uint8_t inlineSegmentNeeded[kInlineDirectSegs];
   std::vector<uint8_t> heapSegmentNeeded;
   size_t segmentNeededCount = 0;
   const uint8_t* segmentNeededPtr = nullptr;
@@ -484,12 +484,13 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // FrozenDirectReplayCache in the SAME pass & mutex lock, then after stageInputs()
   // verify only the ~5 staged placeholders + extFedViewOutputSlots.
   bool preStageDirectOk = false;
-  FrozenDirectReplayCache::StagedExtCheck inlineStagedChecks[kInlineDirectSegs];
+  constexpr size_t kInlineStagedChecks = 8;
+  FrozenDirectReplayCache::StagedExtCheck inlineStagedChecks[kInlineStagedChecks];
   std::vector<FrozenDirectReplayCache::StagedExtCheck> heapStagedChecks;
   size_t stagedCheckCount = 0;
   const FrozenDirectReplayCache::StagedExtCheck* stagedChecksPtr = nullptr;
-  int inlineViewSlots[kInlineDirectSegs] = {};
-  NDArray* inlineViewPtrs[kInlineDirectSegs] = {};
+  int inlineViewSlots[kInlineDirectSegs];
+  NDArray* inlineViewPtrs[kInlineDirectSegs];
   std::vector<int> heapViewSlots;
   std::vector<NDArray*> heapViewPtrs;
   size_t viewCheckCount = 0;
@@ -630,7 +631,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                   directRuntimeGenPtr = heapDirectRuntimeGen.data();
                 }
                 stagedCheckCount = dcPtr->stagedExtChecks.size();
-                if (stagedCheckCount <= kInlineDirectSegs) {
+                if (stagedCheckCount <= kInlineStagedChecks) {
                   for (size_t si = 0; si < stagedCheckCount; ++si) {
                     inlineStagedChecks[si] = dcPtr->stagedExtChecks[si];
                   }
@@ -1223,7 +1224,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           segment.exec.lastReplayExecCount = executeCount_;
           usedGraph = true;
           anyDirectReplay = true;
-          auto* handle = dynamic_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get());
+          auto* handle = (segment.resolvedGraphBackend != nullptr &&
+                          segment.resolvedGraphBackend->name() != nullptr &&
+                          std::strcmp(segment.resolvedGraphBackend->name(), "Vulkan") == 0)
+                             ? static_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get())
+                             : dynamic_cast<VulkanReplayHandle*>(segment.exec.replayHandle.get());
           if (handle != nullptr && handle->getRecorder() != nullptr) {
             for (const uint64_t reboundBytes :
                  handle->getRecorder()->lastPrepareReboundCopyBytes()) {

@@ -39,6 +39,53 @@
 
 namespace sd {
 
+namespace {
+
+inline const ShapeTrieNode* findChildDirect(const ShapeTrieNode* node, LongType value,
+                                            int level, bool isShape, int shapeHash) {
+  if (!node) return nullptr;
+  for (const auto& child : node->children()) {
+    if (child->value() == value &&
+        child->level() == level &&
+        child->isShape() == isShape &&
+        (shapeHash == 0 || child->shapeHash() == shapeHash)) {
+      return child;
+    }
+  }
+  return nullptr;
+}
+
+inline ConstantShapeBuffer* searchFromRoot(const ShapeTrieNode* root, const LongType* shapeInfo,
+                                           int deviceId, int descriptorLength, int shapeSignature) {
+  if (root == nullptr) return nullptr;
+  const ShapeTrieNode* current = findChildDirect(root, deviceId, 0, false, shapeSignature);
+  if (!current) return nullptr;
+  for (int i = 0; i < descriptorLength; ++i) {
+    current = findChildDirect(current, shapeInfo[i], 1 + i, false, shapeSignature);
+    if (!current) return nullptr;
+  }
+  return current->buffer();
+}
+
+inline void computeStripeAndSignature(const LongType* shapeInfo, int deviceId, int descriptorLength,
+                                      size_t numStripes, size_t& outStripeIdx, int& outSignature) {
+  size_t hash = 17;
+  hash = hash * 53 + static_cast<size_t>(deviceId) * 59;
+  hash = hash * 31 + static_cast<size_t>(descriptorLength);
+  uint32_t signature = 2166136261u;
+  signature = (signature ^ static_cast<uint32_t>(deviceId)) * 16777619u;
+  for (int i = 0; i < descriptorLength; ++i) {
+    const uint64_t word = static_cast<uint64_t>(shapeInfo[i]);
+    hash = hash * 131 + static_cast<size_t>(shapeInfo[i]);
+    signature = (signature ^ static_cast<uint32_t>(word)) * 16777619u;
+    signature = (signature ^ static_cast<uint32_t>(word >> 32)) * 16777619u;
+  }
+  outStripeIdx = hash % numStripes;
+  outSignature = static_cast<int>(signature == 0 ? 1u : signature);
+}
+
+}  // namespace
+
 void DirectShapeTrie::waitForInitialization() const {
   if (_initialization_complete.load(std::memory_order_acquire)) {
     return;
@@ -202,8 +249,7 @@ ConstantShapeBuffer* DirectShapeTrie::search(const LongType* shapeInfo, size_t s
     std::string msg = "Root nodes array is null";
     THROW_EXCEPTION(msg.c_str());
   }
-  auto rootsRef = *_roots;
-
+  const auto& rootsRef = *_roots;
 
   // No locks here - caller handles locking
   const ShapeTrieNode* current = rootsRef[stripeIdx];
@@ -213,21 +259,14 @@ ConstantShapeBuffer* DirectShapeTrie::search(const LongType* shapeInfo, size_t s
     return nullptr;
   }
 
-  const int shapeSignature = calculateShapeSignature(shapeInfo);
-
-  current = findChild(current, AffinityManager::currentDeviceId(), 0, false,
-                      shapeSignature);
-  if (!current) {
-    return nullptr;  // Not found for this device
-  }
+  const int deviceId = AffinityManager::currentDeviceId();
   const int descriptorLength =
       static_cast<int>(shape::shapeInfoLength(shape::rank(shapeInfo)));
-  for (int i = 0; i < descriptorLength; ++i) {
-    current = findChild(current, shapeInfo[i], 1 + i, false, shapeSignature);
-    if (!current) return nullptr;
-  }
-
-  return current->buffer();
+  size_t unusedStripe = 0;
+  int shapeSignature = 0;
+  computeStripeAndSignature(shapeInfo, deviceId, descriptorLength, NUM_STRIPES, unusedStripe,
+                            shapeSignature);
+  return searchFromRoot(current, shapeInfo, deviceId, descriptorLength, shapeSignature);
 }
 
 
@@ -272,25 +311,33 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
 
   validateShapeInfo(shapeInfo);
 
-  size_t stripeIdx = getStripeIndex(shapeInfo);
-  int rank = shape::rank(shapeInfo);
+  const int rank = shape::rank(shapeInfo);
+  const int descriptorLength = static_cast<int>(shape::shapeInfoLength(rank));
+  const int deviceId = AffinityManager::currentDeviceId();
+  size_t stripeIdx = 0;
+  int shapeSignature = 0;
+  computeStripeAndSignature(shapeInfo, deviceId, descriptorLength, NUM_STRIPES, stripeIdx,
+                            shapeSignature);
 
   // Validate stripe index
   if (stripeIdx >= NUM_STRIPES) {
     stripeIdx = NUM_STRIPES - 1;
   }
 
-  int shapeSignature = calculateShapeSignature(shapeInfo);
-
   // Check if mutex pointer is valid
   if (_mutexes == nullptr || (*_mutexes)[stripeIdx] == nullptr) {
     return createFallbackBuffer(shapeInfo, rank);
   }
+  if (_roots == nullptr) {
+    return createFallbackBuffer(shapeInfo, rank);
+  }
+  const auto& rootsRef = *_roots;
 
   // First try a read-only lookup without obtaining a write lock
   {
     SHARED_LOCK_TYPE<MUTEX_TYPE> readLock(*(*_mutexes)[stripeIdx]);
-    ConstantShapeBuffer* existing = search(shapeInfo, stripeIdx);
+    ConstantShapeBuffer* existing =
+        searchFromRoot(rootsRef[stripeIdx], shapeInfo, deviceId, descriptorLength, shapeSignature);
     if (existing != nullptr) {
       if (!shapeInfoEqual(existing->primary(), shapeInfo)) {
         THROW_EXCEPTION("DirectShapeTrie: read lookup returned a shape buffer whose full descriptor does not match the key");
@@ -304,7 +351,8 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
   EXCLUSIVE_LOCK_TYPE<MUTEX_TYPE> writeLock(*(*_mutexes)[stripeIdx]);
 
   // Check again under the write lock
-  ConstantShapeBuffer* existing = search(shapeInfo, stripeIdx);
+  ConstantShapeBuffer* existing =
+      searchFromRoot(rootsRef[stripeIdx], shapeInfo, deviceId, descriptorLength, shapeSignature);
   if (existing != nullptr) {
     if (!shapeInfoEqual(existing->primary(), shapeInfo)) {
       THROW_EXCEPTION("DirectShapeTrie: write lookup returned a shape buffer whose full descriptor does not match the key");
@@ -317,9 +365,6 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
     return createFallbackBuffer(shapeInfo, rank);
   }
   // Not found, create a new entry
-  auto rootsRef = *_roots;
-
-
   ShapeTrieNode* current = rootsRef[stripeIdx];
   if (current == nullptr) {
     return createFallbackBuffer(shapeInfo, rank);
@@ -333,13 +378,11 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
   ShapeTrieNode* safeNodePtr = nullptr;
 
   safeNodePtr = current->findOrCreateChild(
-      AffinityManager::currentDeviceId(), 0, false, shapeSignature);
+      deviceId, 0, false, shapeSignature);
   if (safeNodePtr == nullptr) {
     return createFallbackBuffer(shapeInfo, rank);
   }
   current = safeNodePtr;
-  const int descriptorLength =
-      static_cast<int>(shape::shapeInfoLength(rank));
   for (int i = 0; i < descriptorLength; ++i) {
     safeNodePtr = current->findOrCreateChild(
         shapeInfo[i], 1 + i, false, shapeSignature);
@@ -397,7 +440,13 @@ bool DirectShapeTrie::exists(const LongType* shapeInfo) const {
   waitForInitialization();
 
   validateShapeInfo(shapeInfo);
-  size_t stripeIdx = getStripeIndex(shapeInfo);
+  const int descriptorLength =
+      static_cast<int>(shape::shapeInfoLength(shape::rank(shapeInfo)));
+  const int deviceId = AffinityManager::currentDeviceId();
+  size_t stripeIdx = 0;
+  int shapeSignature = 0;
+  computeStripeAndSignature(shapeInfo, deviceId, descriptorLength, NUM_STRIPES, stripeIdx,
+                            shapeSignature);
 
   // Validate stripe index
   if (stripeIdx >= NUM_STRIPES) {
@@ -405,20 +454,19 @@ bool DirectShapeTrie::exists(const LongType* shapeInfo) const {
   }
 
   // Check if mutex pointer is valid
-  if (_mutexes == nullptr || (*_mutexes)[stripeIdx] == nullptr) {
+  if (_mutexes == nullptr || (*_mutexes)[stripeIdx] == nullptr || _roots == nullptr) {
     return false;
   }
 
-  int shapeSignature = calculateShapeSignature(shapeInfo);
-
   SHARED_LOCK_TYPE<MUTEX_TYPE> lock(*(*_mutexes)[stripeIdx]);
-  ConstantShapeBuffer* found = search(shapeInfo, stripeIdx);
+  ConstantShapeBuffer* found =
+      searchFromRoot((*_roots)[stripeIdx], shapeInfo, deviceId, descriptorLength, shapeSignature);
   return found != nullptr && shapeInfoEqual(found->primary(), shapeInfo);
 }
 
 // Original insert method kept for compatibility, but getOrCreate should be used instead
 ConstantShapeBuffer* DirectShapeTrie::insert(const LongType* shapeInfo, size_t stripeIdx) {
-  auto rootsRef = *_roots;
+  const auto& rootsRef = *_roots;
 
   ShapeTrieNode* current = rootsRef[stripeIdx];
   const int rank = shape::rank(shapeInfo);
