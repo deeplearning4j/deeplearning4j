@@ -46,6 +46,18 @@ public class ArchitectureConfig {
     private int numMtpLayers;
 
     /**
+     * Optional architecture identifier (e.g. GGUF {@code general.architecture} or HF {@code model_type})
+     * used by {@link MtpStrategyRegistry} and diagnostics to select family-specific strategies.
+     */
+    private String architectureName;
+
+    /**
+     * Optional declarative {@link MtpSpec} overriding the default NextN predictor behavior
+     * (concatenation order, split vs fused projection, position-0 masking, cache geometry).
+     */
+    private MtpSpec mtpSpec;
+
+    /**
      * Hidden size / embedding dimension
      */
     private int hiddenSize;

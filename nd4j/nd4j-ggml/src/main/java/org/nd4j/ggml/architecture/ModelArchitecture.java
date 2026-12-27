@@ -164,9 +164,32 @@ public interface ModelArchitecture {
                     + " does not contain a target trunk after subtracting " + numMtpLayers
                     + " MTP predictor layer(s)");
         }
+        MtpSpec mtpSpec = null;
+        if (numMtpLayers > 0 && metadata.getRawMetadata() != null && metadata.getArchitecture() != null) {
+            String archPrefix = metadata.getArchitecture();
+            boolean hasHiddenFirst = metadata.getRawMetadata().containsKey(archPrefix + ".mtp.hidden_states_first");
+            boolean hasMaskPos0 = metadata.getRawMetadata().containsKey(archPrefix + ".mtp.mask_position_zero");
+            boolean hasProjMode = metadata.getRawMetadata().containsKey(archPrefix + ".mtp.projection_mode");
+            if (hasHiddenFirst || hasMaskPos0 || hasProjMode) {
+                MtpSpec.MtpSpecBuilder specBuilder = MtpSpec.builder();
+                if (metadata.getArchBoolean("mtp.hidden_states_first", false)) {
+                    specBuilder.concatOrder(MtpSpec.ConcatOrder.HIDDEN_FIRST);
+                }
+                if (metadata.getArchBoolean("mtp.mask_position_zero", false)) {
+                    specBuilder.maskPositionZero(true);
+                }
+                String projMode = metadata.getArchString("mtp.projection_mode");
+                if (projMode != null && !projMode.isBlank()) {
+                    specBuilder.projectionMode(MtpSpec.ProjectionMode.valueOf(projMode.trim().toUpperCase()));
+                }
+                mtpSpec = specBuilder.build();
+            }
+        }
         return ArchitectureConfig.builder()
+                .architectureName(metadata.getArchitecture())
                 .numLayers(numTargetLayers)
                 .numMtpLayers(numMtpLayers)
+                .mtpSpec(mtpSpec)
                 .hiddenSize(metadata.getHiddenSize())
                 .intermediateSize(metadata.getIntermediateSize())
                 .numAttentionHeads(metadata.getNumAttentionHeads())

@@ -56,6 +56,15 @@ public interface MtpPredictorStrategy {
     String family();
 
     /**
+     * Declarative behavior specification for the NextN/MTP glue around the predictor block
+     * (concatenation order, fused vs split projection, optional position-0 embedding mask).
+     * Existing strategies default to {@link MtpSpec#standard()}.
+     */
+    default MtpSpec spec() {
+        return MtpSpec.standard();
+    }
+
+    /**
      * Throw when the weight map lacks any tensor the predictor needs. The failure is an
      * {@link IllegalStateException} whose message names the missing GGUF tensor; a predictor must never
      * be built from a partial payload.

@@ -31,6 +31,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.ServiceConfigurationError;
+import java.util.ServiceLoader;
 import java.util.Set;
 
 /**
@@ -48,7 +50,8 @@ import java.util.Set;
 public class ArchitectureRegistry {
 
     /** Insertion order matters: the fallback scan walks the handlers in registration order, Generic last. */
-    private static final Map<String, ModelArchitecture> architectures = new LinkedHashMap<>();
+    private static final Map<String, ModelArchitecture> architectures =
+            Collections.synchronizedMap(new LinkedHashMap<>());
 
     /** Name fragments of the families whose unregistered members are refused instead of guessed. */
     private static final List<String> REFUSED_FAMILY_FRAGMENTS = List.of(
@@ -169,23 +172,92 @@ public class ArchitectureRegistry {
         // Mistral 5 / NemoChonk (GGUF "nemochonk"): 3-stream wide residual + GDP (Householder r=3) + NoPE MQA + DSA indexer + clamped ReLU^2 + Shortcut Latent MoE + MTP
         register(new NemoChonkArchitecture());
         register(new GenericArchitecture());
+        loadServiceProviders();
     }
 
     private ArchitectureRegistry() {
         // Utility class
     }
 
+    private static void loadServiceProviders() {
+        ServiceLoader<ModelArchitecture> loader = ServiceLoader.load(ModelArchitecture.class);
+        for (ModelArchitecture plugin : loader) {
+            try {
+                if (plugin != null && !(plugin instanceof GenericArchitecture)) {
+                    register(plugin, true);
+                    log.info("Loaded ModelArchitecture plugin via ServiceLoader: {} ({})",
+                            plugin.getName(), plugin.getClass().getName());
+                }
+            } catch (Exception | ServiceConfigurationError e) {
+                log.warn("Failed to load ModelArchitecture plugin via ServiceLoader: {}", e.getMessage(), e);
+            }
+        }
+    }
+
     /**
-     * Register an architecture handler.
+     * Re-scan {@link ServiceLoader} for {@link ModelArchitecture} plugins declared under
+     * {@code META-INF/services/org.nd4j.ggml.architecture.ModelArchitecture}.
+     */
+    public static void reloadPlugins() {
+        loadServiceProviders();
+    }
+
+    /**
+     * Register an architecture handler, overwriting any prior registration under the same name(s).
      * Registers both the primary name and all variant names.
      */
     public static void register(ModelArchitecture architecture) {
-        architectures.put(normalize(architecture.getName()), architecture);
-        for (String variant : architecture.getSupportedVariants()) {
-            architectures.put(normalize(variant), architecture);
+        register(architecture, true);
+    }
+
+    /**
+     * Register an architecture handler.
+     *
+     * @param architecture handler to register
+     * @param overwrite    when {@code false}, throws {@link IllegalStateException} if the primary name
+     *                     or any variant is already registered
+     */
+    public static void register(ModelArchitecture architecture, boolean overwrite) {
+        if (architecture == null || architecture.getName() == null || architecture.getName().isBlank()) {
+            throw new IllegalArgumentException("ModelArchitecture and its primary name must be non-null");
+        }
+        synchronized (architectures) {
+            if (!overwrite) {
+                String primaryKey = normalize(architecture.getName());
+                if (architectures.containsKey(primaryKey)) {
+                    throw new IllegalStateException("Architecture already registered: " + architecture.getName());
+                }
+                if (architecture.getSupportedVariants() != null) {
+                    for (String variant : architecture.getSupportedVariants()) {
+                        if (variant != null && architectures.containsKey(normalize(variant))) {
+                            throw new IllegalStateException("Architecture variant already registered: " + variant);
+                        }
+                    }
+                }
+            }
+            architectures.put(normalize(architecture.getName()), architecture);
+            if (architecture.getSupportedVariants() != null) {
+                for (String variant : architecture.getSupportedVariants()) {
+                    if (variant != null && !variant.isBlank()) {
+                        architectures.put(normalize(variant), architecture);
+                    }
+                }
+            }
         }
         log.debug("Registered architecture: {} with variants: {}",
                 architecture.getName(), architecture.getSupportedVariants());
+    }
+
+    /**
+     * Remove a registered architecture by name or variant key.
+     *
+     * @return the removed handler, or {@code null} if not registered
+     */
+    public static ModelArchitecture unregister(String name) {
+        if (name == null) {
+            return null;
+        }
+        return architectures.remove(normalize(name));
     }
 
     /**
@@ -216,7 +288,11 @@ public class ArchitectureRegistry {
         }
 
         // Try all registered non-generic architectures (e.g. CLIP mmproj vision projectors)
-        for (ModelArchitecture arch : architectures.values()) {
+        List<ModelArchitecture> snapshot;
+        synchronized (architectures) {
+            snapshot = new ArrayList<>(architectures.values());
+        }
+        for (ModelArchitecture arch : snapshot) {
             if (!(arch instanceof GenericArchitecture) && arch.canHandle(metadata)) {
                 return arch;
             }
@@ -454,9 +530,11 @@ public class ArchitectureRegistry {
 
     private static List<String> registeredNamesContaining(String fragment) {
         List<String> names = new ArrayList<>();
-        for (String registered : architectures.keySet()) {
-            if (registered.contains(fragment)) {
-                names.add(registered);
+        synchronized (architectures) {
+            for (String registered : architectures.keySet()) {
+                if (registered.contains(fragment)) {
+                    names.add(registered);
+                }
             }
         }
         Collections.sort(names);

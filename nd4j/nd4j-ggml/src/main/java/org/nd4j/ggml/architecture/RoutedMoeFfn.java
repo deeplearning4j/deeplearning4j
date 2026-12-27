@@ -798,12 +798,19 @@ public final class RoutedMoeFfn {
         return tensor;
     }
 
-    /** A rank-3 expert stack (dense float or GGML-packed UINT8 with {@code .__q__} companion). */
+    /** A rank-3 expert stack (dense float or GGML-packed UINT8/BYTE with {@code .__q__} companion). */
     private static INDArray requireDenseStack(Map<String, INDArray> weights, String key) {
         INDArray tensor = requireTensor(weights, key);
         if (tensor.rank() != 3) {
             throw new IllegalStateException("Routed MoE expert stack " + key + " must be rank 3 [experts, out, in], "
                     + "got shape " + Arrays.toString(tensor.shape()));
+        }
+        if (weights.containsKey(key + ".__q__")
+                && tensor.dataType() != DataType.BYTE
+                && tensor.dataType() != DataType.UBYTE) {
+            throw new IllegalStateException("Routed MoE expert stack " + key
+                    + " carries a GGML block-packed .__q__ header but tensor dtype is " + tensor.dataType()
+                    + " (expected BYTE/UBYTE)");
         }
         return tensor;
     }

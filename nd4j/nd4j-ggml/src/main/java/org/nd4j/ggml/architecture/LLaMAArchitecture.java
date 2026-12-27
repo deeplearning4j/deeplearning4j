@@ -64,14 +64,15 @@ import java.util.Set;
  * </ul>
  */
 @Slf4j
-public class LLaMAArchitecture implements ModelArchitecture {
+public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
 
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
             "llama", "llama2", "llama3", "codellama",
             "yi", "deepseek",
             "qwen", "qwen2", "qwen3", "qwen3.5", "qwen35",
             "internlm", "internlm2",
-            "exaone"
+            "exaone",
+            "mimo", "mimo2"
     );
 
     @Override
@@ -634,12 +635,38 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 tokenEmbed, lmHead, outputNames);
     }
 
+    @Override
+    public SDVariable buildMtpNorm(SameDiff sd, SDVariable input, String name, String weightPrefix,
+                                   Map<String, INDArray> weights, ArchitectureConfig config, DataType dtype) {
+        return buildRMSNorm(sd, input, name, weightPrefix, weights, config, dtype);
+    }
+
+    @Override
+    public SDVariable buildMtpDecoderBlock(SameDiff sd, SDVariable input, int layerIdx,
+                                           ArchitectureConfig config, Map<String, INDArray> weights,
+                                           DataType dtype, SDVariable positionOffset,
+                                           SDVariable cachePosition, SDVariable causalMask,
+                                           SDVariable keyCache, SDVariable valueCache) {
+        return buildTransformerBlock(sd, input, layerIdx, config, weights, dtype,
+                positionOffset, cachePosition, null, causalMask, keyCache, valueCache, null, null);
+    }
+
     /**
-     * Family-specific half of the bundled NextN predictor. The default is the Qwen3.5 predictor
-     * (gated full-attention block + dense SwiGLU FFN); architectures with another predictor block
-     * (DeepSeek-V3 latent attention + routed MoE, GLM-4.5 GQA + routed MoE) override it.
+     * Family-specific half of the bundled NextN predictor. Honors an explicit {@link MtpSpec} on
+     * {@code config} first, then consults {@link MtpStrategyRegistry} by {@code architectureName},
+     * falling back to {@link Qwen35MtpStrategy} for Qwen3.5 and unnamed configs.
      */
     protected MtpPredictorStrategy mtpStrategy(ArchitectureConfig config) {
+        if (config != null && config.getMtpSpec() != null) {
+            String label = config.getArchitectureName() != null ? config.getArchitectureName() : getName();
+            return new GenericNextNMtpStrategy(label, this, config.getMtpSpec());
+        }
+        if (config != null && config.getArchitectureName() != null) {
+            MtpPredictorStrategy registered = MtpStrategyRegistry.resolve(config.getArchitectureName(), this, config);
+            if (registered != null) {
+                return registered;
+            }
+        }
         return new Qwen35MtpStrategy(this);
     }
 
@@ -737,7 +764,25 @@ public class LLaMAArchitecture implements ModelArchitecture {
                 return buildGDNAttention(sd, normed, layerIdx, config, weights, dtype,
                         gdnStateIn, convStateIn, actualSequenceLength);
             case "full_attention":
-                // Full attention with QK norms and output gating (Qwen3.5)
+                // Full attention with QK norms and output gating (Qwen3.5). When a non-gated
+                // architecture (e.g. LLaMA, Qwen2/3, MiMo, EXAONE) runs a NextN/MTP layer, its
+                // attn_q projection has standard width (numHeads * headDim) instead of gated 2x width.
+                if (layerIdx >= config.getNumLayers()) {
+                    String mtpPrefix = "blk." + physicalWeightLayer(layerIdx);
+                    if (weights.containsKey(mtpPrefix + ".attn_qkv.weight")
+                            && !weights.containsKey(mtpPrefix + ".attn_q.weight")) {
+                        return buildFusedQKVAttention(sd, normed, layerIdx, config, weights, dtype);
+                    }
+                    String qKey = mtpPrefix + ".attn_q.weight";
+                    if (weights.containsKey(qKey)) {
+                        long qOutDim = QuantizedLinear.logicalOutputDim(weights, qKey, weights.get(qKey));
+                        long expectedGated = 2L * config.getNumAttentionHeads() * config.getHeadDimension();
+                        if (qOutDim != expectedGated) {
+                            return buildSeparateQKVAttention(sd, normed, layerIdx, config, weights, dtype,
+                                    positionOffset, cachePosition, causalMask, keyCache, valueCache);
+                        }
+                    }
+                }
                 return buildGatedAttention(sd, normed, layerIdx, config, weights, dtype,
                         positionOffset, cachePosition, causalMask, keyCache, valueCache);
             default:

@@ -130,7 +130,7 @@ public class Qwen3NextArchitecture extends LLaMAArchitecture {
         config.setGdnValueHeadOrder(ArchitectureConfig.GDN_V_HEADS_GROUPED);
         // The per-layer recurrent-attention override, when the GGUF ships the array.
         List<Integer> recurrent = metadata.getAttentionRecurrentLayers();
-        if (!recurrent.isEmpty()) {
+        if (recurrent != null && !recurrent.isEmpty()) {
             config.setRecurrentAttentionLayers(new ArrayList<>(recurrent));
         }
         return config;

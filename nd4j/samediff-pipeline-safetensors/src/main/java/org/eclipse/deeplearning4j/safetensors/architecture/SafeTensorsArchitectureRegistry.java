@@ -22,10 +22,21 @@ package org.eclipse.deeplearning4j.safetensors.architecture;
 
 import lombok.extern.slf4j.Slf4j;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.ServiceConfigurationError;
+import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -45,12 +56,22 @@ import java.util.concurrent.ConcurrentHashMap;
 @Slf4j
 public class SafeTensorsArchitectureRegistry {
 
+    /**
+     * Classpath index listing relative resource paths (one per line) of JSON
+     * {@link SafeTensorsMappingSpec} descriptors to auto-register.
+     */
+    public static final String CLASSPATH_SPEC_INDEX = "META-INF/dl4j/safetensors-architectures.index";
+
     private static final Map<String, SafeTensorsArchitecture> architectures = new ConcurrentHashMap<>();
 
     static {
         register(new Qwen3VLSafeTensorsBuilder());
         register(new Qwen35SafeTensorsBuilder());
         register(new Qwen4SafeTensorsBuilder());
+        register(new Qwen3NextSafeTensorsBuilder());
+        register(new DeepSeekSafeTensorsBuilder());
+        register(new Glm4MoeSafeTensorsBuilder());
+        register(new StandardDecoderSafeTensorsBuilder());
         register(new MuseGlimmerSafeTensorsBuilder());
         register(new SmolVLM2SafeTensorsBuilder());
         register(new Lfm3SafeTensorsBuilder());
@@ -60,21 +81,154 @@ public class SafeTensorsArchitectureRegistry {
         register(new Inkling2SafeTensorsBuilder());
         register(new GlmLoopSafeTensorsBuilder());
         register(new NemoChonkSafeTensorsBuilder());
+        loadServiceProviders();
+        loadClasspathSpecs();
     }
 
     private SafeTensorsArchitectureRegistry() {
     }
 
+    private static void loadServiceProviders() {
+        ServiceLoader<SafeTensorsArchitecture> loader = ServiceLoader.load(SafeTensorsArchitecture.class);
+        for (SafeTensorsArchitecture plugin : loader) {
+            try {
+                if (plugin != null) {
+                    register(plugin, true);
+                    log.info("Loaded SafeTensorsArchitecture plugin via ServiceLoader: {} ({})",
+                            plugin.getName(), plugin.getClass().getName());
+                }
+            } catch (Exception | ServiceConfigurationError e) {
+                log.warn("Failed to load SafeTensorsArchitecture plugin via ServiceLoader: {}",
+                        e.getMessage(), e);
+            }
+        }
+    }
+
+    private static void loadClasspathSpecs() {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        if (cl == null) {
+            cl = SafeTensorsArchitectureRegistry.class.getClassLoader();
+        }
+        if (cl == null) {
+            return;
+        }
+        try {
+            Enumeration<URL> indexes = cl.getResources(CLASSPATH_SPEC_INDEX);
+            while (indexes.hasMoreElements()) {
+                URL indexUrl = indexes.nextElement();
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(indexUrl.openStream(), StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) {
+                        String trimmed = line.trim();
+                        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                            continue;
+                        }
+                        try (InputStream specStream = cl.getResourceAsStream(trimmed)) {
+                            if (specStream == null) {
+                                log.warn("Declarative SafeTensors spec resource not found: {}", trimmed);
+                                continue;
+                            }
+                            SafeTensorsMappingSpec spec = SafeTensorsMappingSpec.fromStream(specStream);
+                            registerSpec(spec);
+                            log.info("Registered declarative SafeTensors architecture '{}' from {}",
+                                    spec.getName(), trimmed);
+                        } catch (Exception e) {
+                            log.warn("Failed to load declarative SafeTensors spec '{}': {}",
+                                    trimmed, e.getMessage(), e);
+                        }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            log.warn("Failed to scan {} for declarative SafeTensors specs: {}",
+                    CLASSPATH_SPEC_INDEX, e.getMessage(), e);
+        }
+    }
+
     /**
-     * Register an architecture builder.
+     * Re-scan {@link ServiceLoader} and {@link #CLASSPATH_SPEC_INDEX} for custom SafeTensors
+     * architecture plugins and declarative JSON specs.
+     */
+    public static void reloadPlugins() {
+        loadServiceProviders();
+        loadClasspathSpecs();
+    }
+
+    /**
+     * Register an architecture builder, overwriting any prior entry under the same name(s).
      */
     public static void register(SafeTensorsArchitecture architecture) {
-        architectures.put(architecture.getName().toLowerCase(), architecture);
-        for (String arch : architecture.getSupportedArchitectures()) {
-            architectures.put(arch.toLowerCase(), architecture);
+        register(architecture, true);
+    }
+
+    /**
+     * Register an architecture builder.
+     *
+     * @param architecture builder to register
+     * @param overwrite    when {@code false}, throws {@link IllegalStateException} if the name or
+     *                     any supported architecture key is already registered
+     */
+    public static void register(SafeTensorsArchitecture architecture, boolean overwrite) {
+        if (architecture == null || architecture.getName() == null || architecture.getName().isBlank()) {
+            throw new IllegalArgumentException("SafeTensorsArchitecture and its name must be non-null");
+        }
+        String primaryKey = architecture.getName().toLowerCase(Locale.ROOT);
+        if (!overwrite) {
+            if (architectures.containsKey(primaryKey)) {
+                throw new IllegalStateException("SafeTensors architecture already registered: " + architecture.getName());
+            }
+            if (architecture.getSupportedArchitectures() != null) {
+                for (String arch : architecture.getSupportedArchitectures()) {
+                    if (arch != null && architectures.containsKey(arch.toLowerCase(Locale.ROOT))) {
+                        throw new IllegalStateException("SafeTensors architecture key already registered: " + arch);
+                    }
+                }
+            }
+        }
+        architectures.put(primaryKey, architecture);
+        if (architecture.getSupportedArchitectures() != null) {
+            for (String arch : architecture.getSupportedArchitectures()) {
+                if (arch != null && !arch.isBlank()) {
+                    architectures.put(arch.toLowerCase(Locale.ROOT), architecture);
+                }
+            }
         }
         log.debug("Registered SafeTensors architecture: {} with variants: {}",
                 architecture.getName(), architecture.getSupportedArchitectures());
+    }
+
+    /**
+     * Remove a registered SafeTensors architecture by name or variant key.
+     */
+    public static SafeTensorsArchitecture unregister(String name) {
+        if (name == null) {
+            return null;
+        }
+        return architectures.remove(name.toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * Register a zero-code declarative SafeTensors architecture from a {@link SafeTensorsMappingSpec}.
+     */
+    public static DeclarativeSafeTensorsArchitecture registerSpec(SafeTensorsMappingSpec spec) {
+        DeclarativeSafeTensorsArchitecture arch = new DeclarativeSafeTensorsArchitecture(spec);
+        register(arch, true);
+        return arch;
+    }
+
+    /**
+     * Parse and register a declarative SafeTensors architecture from a JSON string.
+     */
+    public static DeclarativeSafeTensorsArchitecture registerSpecFromJson(String json) {
+        return registerSpec(SafeTensorsMappingSpec.fromJson(json));
+    }
+
+    /**
+     * Load and register a declarative SafeTensors architecture from a JSON file on disk.
+     */
+    public static DeclarativeSafeTensorsArchitecture registerSpecFromFile(File jsonFile) throws IOException {
+        return registerSpec(SafeTensorsMappingSpec.fromFile(jsonFile));
     }
 
     /**
@@ -266,6 +420,19 @@ public class SafeTensorsArchitectureRegistry {
         if (h.contains("smolvlm") || h.contains("idefics3")) {
             return "smolvlm2";
         }
+        if (h.contains("deepseek-v3") || h.contains("deepseek_v3") || h.contains("deepseek-r1")
+                || h.contains("deepseek-v2") || h.contains("deepseek_v2")) {
+            return "deepseek_v3";
+        }
+        if (h.contains("glm-4.5") || h.contains("glm-4.6") || h.contains("glm4_moe") || h.contains("glm4-moe")) {
+            return "glm4_moe";
+        }
+        if (h.contains("qwen3-next") || h.contains("qwen3_next") || h.contains("qwen3next")) {
+            return "qwen3_next";
+        }
+        if (h.contains("mimo-7b") || h.contains("mimo-v2") || h.contains("mimo_v2")) {
+            return "mimo";
+        }
         return null;
     }
 
@@ -287,6 +454,6 @@ public class SafeTensorsArchitectureRegistry {
      * Get all registered architecture names.
      */
     public static Set<String> getRegisteredNames() {
-        return architectures.keySet();
+        return Collections.unmodifiableSet(architectures.keySet());
     }
 }

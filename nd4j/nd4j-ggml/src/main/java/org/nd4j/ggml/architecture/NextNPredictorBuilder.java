@@ -20,6 +20,7 @@
 
 package org.nd4j.ggml.architecture;
 
+import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -42,25 +43,34 @@ import java.util.Map;
  * {@code h_r} at RoPE position {@code r} (vLLM {@code deepseek_mtp.py}, {@code glm4_moe_mtp.py}).</p>
  *
  * <p>This class owns everything that is the same for every family; the per-family differences are
- * expressed by an {@link MtpPredictorStrategy}.</p>
- *
- * <p>The token embedding feeds {@code enorm} unmasked at every position, as in the llama.cpp NextN graphs
- * ({@code graph_mtp}). vLLM's {@code deepseek_mtp.py} and {@code glm4_moe_mtp.py} additionally zero it where
- * the position is 0; that changes only the first cached predictor row, so only the acceptance rate and never
- * the verified output.</p>
+ * expressed by an {@link MtpPredictorStrategy} and its declarative {@link MtpSpec} (concatenation
+ * order {@code [e, h]} vs {@code [h, e]}, fused {@code eh_proj} vs split {@code e_proj}/{@code h_proj},
+ * optional position-0 embedding masking, and optional dedicated embed/head weights).</p>
  */
+@Slf4j
 public final class NextNPredictorBuilder {
 
     private NextNPredictorBuilder() {
     }
 
     /**
-     * Build the predictor branch.
+     * Build the predictor branch for a {@link LLaMAArchitecture} trunk.
+     */
+    public static void build(LLaMAArchitecture architecture, MtpPredictorStrategy strategy, SameDiff sd,
+            ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
+            SDVariable tokenEmbed, SDVariable lmHead, List<String> outputNames) {
+        build((MtpBlockHost) architecture, strategy, sd, config, weights, dtype,
+                tokenEmbed, lmHead, outputNames);
+    }
+
+    /**
+     * Build the predictor branch for any {@link MtpBlockHost} trunk.
      *
-     * @param architecture trunk architecture that owns RMSNorm construction
+     * @param host         trunk architecture that owns normalization and decoder-block construction
      * @param strategy     family-specific predictor definition
      * @param sd           graph that already contains the trunk
-     * @param config       trunk configuration; exactly one predictor layer is supported
+     * @param config       trunk configuration; when {@code numMtpLayers > 1}, predictor layer 0 is wired
+     *                     onto the single-layer recursive drafting ABI
      * @param weights      logical weight map keyed by GGUF tensor name
      * @param dtype        model working dtype
      * @param tokenEmbed   trunk token-embedding variable (shared with the predictor unless the strategy
@@ -70,20 +80,25 @@ public final class NextNPredictorBuilder {
      * @param outputNames  graph output names to extend with {@code mtp_key_states}, {@code mtp_value_states},
      *                     {@code mtp_hidden_states} and {@code mtp_logits}
      */
-    public static void build(LLaMAArchitecture architecture, MtpPredictorStrategy strategy, SameDiff sd,
+    public static void build(MtpBlockHost host, MtpPredictorStrategy strategy, SameDiff sd,
             ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype,
             SDVariable tokenEmbed, SDVariable lmHead, List<String> outputNames) {
 
-        if (config.getNumMtpLayers() != 1) {
+        if (config.getNumMtpLayers() < 1) {
             throw new IllegalStateException(strategy.family()
-                    + " native MTP currently requires exactly one predictor layer, found "
+                    + " native MTP requires at least one predictor layer, found "
                     + config.getNumMtpLayers());
+        }
+        if (config.getNumMtpLayers() > 1) {
+            log.info("{} declares {} MTP predictor layers; binding layer 0 (blk.{}) to the single-layer "
+                    + "recursive drafting ABI", strategy.family(), config.getNumMtpLayers(), config.getNumLayers());
         }
 
         int layerIdx = config.getNumLayers();
         String prefix = "blk." + layerIdx;
         String nextnPrefix = prefix + ".nextn";
         strategy.validateWeights(config, weights, layerIdx);
+        MtpSpec spec = strategy.spec() != null ? strategy.spec() : MtpSpec.standard();
 
         SDVariable inputIds = sd.placeHolder("mtp_input_ids", DataType.INT64, -1, -1);
         SDVariable targetHidden = sd.placeHolder("mtp_target_hidden_states", dtype, -1, -1, config.getHiddenSize());
@@ -102,17 +117,23 @@ public final class NextNPredictorBuilder {
         }
         SDVariable tokenHidden = sd.gather("mtp_embedded_storage", embeddingTable, inputIds, 0);
         tokenHidden = GGMLDTypePolicy.castTo(tokenHidden, "mtp_embedded", dtype);
-        SDVariable normalizedToken = architecture.buildRMSNorm(sd, tokenHidden, "mtp.enorm",
-                nextnPrefix + ".enorm", weights, config, dtype);
-        SDVariable normalizedTarget = architecture.buildRMSNorm(sd, targetHidden, "mtp.hnorm",
-                nextnPrefix + ".hnorm", weights, config, dtype);
-        SDVariable fusedInput = sd.concat("mtp_embedding_hidden_concat", -1,
-                normalizedToken, normalizedTarget);
 
-        String projectionKey = nextnPrefix + ".eh_proj.weight";
-        SDVariable projection = sd.var("mtp.eh_proj.weight", weights.get(projectionKey));
-        SDVariable predictorInput = QuantizedLinear.matMul(sd, "mtp_eh_projected",
-                fusedInput, projection, weights, projectionKey, dtype);
+        if (spec.isMaskPositionZero()) {
+            SDVariable seqLen = sd.sizeAt(inputIds, 1);
+            SDVariable posRange = sd.range(sd.constant(0L), seqLen, sd.constant(1L), DataType.INT64);
+            SDVariable absPos = posRange.add("mtp_abs_pos", positionOffset);
+            SDVariable posMask = absPos.gt(0L).castTo("mtp_pos0_mask_1d", dtype)
+                    .reshape(1, -1, 1);
+            tokenHidden = tokenHidden.mul("mtp_embedded_pos0_masked", posMask);
+        }
+
+        SDVariable normalizedToken = host.buildMtpNorm(sd, tokenHidden, "mtp.enorm",
+                nextnPrefix + ".enorm", weights, config, dtype);
+        SDVariable normalizedTarget = host.buildMtpNorm(sd, targetHidden, "mtp.hnorm",
+                nextnPrefix + ".hnorm", weights, config, dtype);
+
+        SDVariable predictorInput = projectEmbeddingsAndHidden(
+                sd, normalizedToken, normalizedTarget, nextnPrefix, spec, weights, dtype);
 
         SDVariable predictorHidden = strategy.buildBlock(sd, predictorInput, layerIdx, config, weights, dtype,
                 positionOffset, cachePosition, causalMask, keyCache, valueCache);
@@ -128,7 +149,7 @@ public final class NextNPredictorBuilder {
             throw new IllegalStateException("Bundled MTP payload is missing required tensor: "
                     + nextnPrefix + ".shared_head_norm.weight (or output_norm.weight)");
         }
-        predictorHidden = architecture.buildRMSNorm(sd, predictorHidden,
+        predictorHidden = host.buildMtpNorm(sd, predictorHidden,
                 "mtp.shared_head.norm", headNormKey, weights, config, dtype);
         predictorHidden = sd.identity("mtp_hidden_states", predictorHidden);
 
@@ -202,5 +223,52 @@ public final class NextNPredictorBuilder {
         SDVariable subsetHead = sd.constant(subsetName, subsetWeights.get(subsetName));
         QuantizedLinear.matMulFloatOutput(sd, "mtp_logits", predictorHidden,
                 subsetHead, subsetWeights, subsetName, dtype);
+    }
+
+    /**
+     * Combine {@code enorm(embed)} and {@code hnorm(target_hidden)} into the predictor decoder input
+     * according to {@link MtpSpec}: either fused {@code eh_proj} (with {@code [e, h]} or {@code [h, e]}
+     * concatenation) or split {@code e_proj(enorm(e)) + h_proj(hnorm(h))}. Every 2-D linear routes
+     * through {@link QuantizedLinear#matMul}.
+     */
+    private static SDVariable projectEmbeddingsAndHidden(SameDiff sd, SDVariable normalizedToken,
+            SDVariable normalizedTarget, String nextnPrefix, MtpSpec spec,
+            Map<String, INDArray> weights, DataType dtype) {
+        String ehKey = nextnPrefix + ".eh_proj.weight";
+        String eProjKey = nextnPrefix + ".e_proj.weight";
+        String hProjKey = nextnPrefix + ".h_proj.weight";
+
+        boolean useSplit;
+        switch (spec.getProjectionMode()) {
+            case SPLIT_E_H:
+                useSplit = true;
+                break;
+            case FUSED_EH:
+                useSplit = false;
+                break;
+            case AUTO:
+            default:
+                useSplit = !weights.containsKey(ehKey)
+                        && weights.containsKey(eProjKey)
+                        && weights.containsKey(hProjKey);
+                break;
+        }
+
+        if (useSplit) {
+            SDVariable eProjW = sd.var("mtp.e_proj.weight", weights.get(eProjKey));
+            SDVariable hProjW = sd.var("mtp.h_proj.weight", weights.get(hProjKey));
+            SDVariable eOut = QuantizedLinear.matMul(sd, "mtp_e_projected",
+                    normalizedToken, eProjW, weights, eProjKey, dtype);
+            SDVariable hOut = QuantizedLinear.matMul(sd, "mtp_h_projected",
+                    normalizedTarget, hProjW, weights, hProjKey, dtype);
+            return eOut.add("mtp_eh_projected", hOut);
+        }
+
+        SDVariable fusedInput = spec.getConcatOrder() == MtpSpec.ConcatOrder.HIDDEN_FIRST
+                ? sd.concat("mtp_embedding_hidden_concat", -1, normalizedTarget, normalizedToken)
+                : sd.concat("mtp_embedding_hidden_concat", -1, normalizedToken, normalizedTarget);
+        SDVariable projection = sd.var("mtp.eh_proj.weight", weights.get(ehKey));
+        return QuantizedLinear.matMul(sd, "mtp_eh_projected",
+                fusedInput, projection, weights, ehKey, dtype);
     }
 }
