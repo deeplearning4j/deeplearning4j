@@ -955,6 +955,56 @@ void remapCachedRowDispatchIds_(const kernelspec::SlotDescriptor& described,
   }
 }
 
+void remapCachedRowDispatchFromIdLists_(const LongType* inIds, size_t inCount,
+                                        const LongType* outIds, size_t outCount,
+                                        kernelspec::RowDispatch& dst) {
+  std::pair<LongType, LongType> idMap[32];
+  size_t idMapCount = 0;
+  auto recordIdMap = [&](LongType oldId, LongType newId) {
+    if (oldId == newId) return;
+    for (size_t k = 0; k < idMapCount; ++k) {
+      if (idMap[k].first == oldId) return;
+    }
+    if (idMapCount < 32) {
+      idMap[idMapCount++] = {oldId, newId};
+    }
+  };
+  for (size_t i = 0; i < inCount; ++i) {
+    recordIdMap(dst.slot.inputs[i].id, inIds[i]);
+    dst.slot.inputs[i].id = inIds[i];
+  }
+  for (size_t o = 0; o < outCount; ++o) {
+    recordIdMap(dst.slot.outputs[o].id, outIds[o]);
+    dst.slot.outputs[o].id = outIds[o];
+  }
+  if (idMapCount > 0 && !dst.matmulParts.empty()) {
+    auto remapSlotIds = [&](auto&& self, kernelspec::RowDispatch& part) -> void {
+      for (kernelspec::SlotOperand& inOp : part.slot.inputs) {
+        for (size_t k = 0; k < idMapCount; ++k) {
+          if (inOp.id == idMap[k].first) {
+            inOp.id = idMap[k].second;
+            break;
+          }
+        }
+      }
+      for (kernelspec::SlotOperand& outOp : part.slot.outputs) {
+        for (size_t k = 0; k < idMapCount; ++k) {
+          if (outOp.id == idMap[k].first) {
+            outOp.id = idMap[k].second;
+            break;
+          }
+        }
+      }
+      for (kernelspec::RowDispatch& sub : part.matmulParts) {
+        self(self, sub);
+      }
+    };
+    for (kernelspec::RowDispatch& part : dst.matmulParts) {
+      remapSlotIds(remapSlotIds, part);
+    }
+  }
+}
+
 void dispatchDescribedSlotMemoizedInto(
     const kernelspec::SlotDescriptor& described,
     std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
@@ -1037,7 +1087,11 @@ void dispatchLaneSlotSharedPtr_(
     int slotIndex, int totalSlots,
     std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
     std::string& keyBuf, std::shared_ptr<const kernelspec::RowDispatch>& outShared,
-    bool& outNeedsRemap) {
+    bool& outNeedsRemap,
+    std::vector<LongType>* savedIdsOut = nullptr,
+    uint32_t* savedIdOffsetOut = nullptr,
+    uint32_t* savedInCountOut = nullptr,
+    uint32_t* savedOutCountOut = nullptr) {
   outNeedsRemap = false;
   kernelspec::SlotDescriptor describedOwned;
   const kernelspec::SlotDescriptor& described =
@@ -1069,6 +1123,16 @@ void dispatchLaneSlotSharedPtr_(
             deviceProfileEqual_(pit->second->slot.device, described.device)) {
           outShared = pit->second;
           outNeedsRemap = true;
+          if (savedIdsOut != nullptr && savedIdOffsetOut != nullptr &&
+              savedInCountOut != nullptr && savedOutCountOut != nullptr &&
+              pit->second->slot.inputs.size() == described.inputs.size() &&
+              pit->second->slot.outputs.size() == described.outputs.size()) {
+            *savedIdOffsetOut = static_cast<uint32_t>(savedIdsOut->size());
+            *savedInCountOut = static_cast<uint32_t>(described.inputs.size());
+            *savedOutCountOut = static_cast<uint32_t>(described.outputs.size());
+            for (const auto& inOp : described.inputs) savedIdsOut->push_back(inOp.id);
+            for (const auto& outOp : described.outputs) savedIdsOut->push_back(outOp.id);
+          }
           return;
         }
       }
@@ -3695,6 +3759,15 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   std::vector<std::shared_ptr<const kernelspec::RowDispatch>> borrowedMembers(
       useLazyBorrowed ? static_cast<size_t>(count) : 0);
   std::vector<uint8_t> borrowedNeedsRemap(useLazyBorrowed ? static_cast<size_t>(count) : 0, 0);
+  struct BorrowedIdRange {
+    uint32_t offset = 0;
+    uint32_t inCount = 0;
+    uint32_t outCount = 0;
+    uint8_t valid = 0;
+  };
+  std::vector<BorrowedIdRange> borrowedIdRanges(useLazyBorrowed ? static_cast<size_t>(count) : 0);
+  std::vector<LongType> borrowedSlotIds;
+  if (useLazyBorrowed) borrowedSlotIds.reserve(static_cast<size_t>(count) * 4);
   std::vector<std::string> rejections(static_cast<size_t>(count));
   std::vector<char> computes(static_cast<size_t>(count), 0);
   std::unordered_map<std::string, kernelspec::RowDispatch> localDispatchMemo;
@@ -3719,9 +3792,15 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
     try {
       if (useLazyBorrowed) {
         bool needsRemap = false;
+        BorrowedIdRange idRange;
         dispatchLaneSlotSharedPtr_(device, request, slots, s, readableTotal, dispatchMemoRef, descKeyBuf,
-                                   borrowedMembers[at], needsRemap);
+                                   borrowedMembers[at], needsRemap, &borrowedSlotIds,
+                                   &idRange.offset, &idRange.inCount, &idRange.outCount);
         borrowedNeedsRemap[at] = needsRemap ? 1 : 0;
+        if (needsRemap && (idRange.inCount > 0 || idRange.outCount > 0)) {
+          idRange.valid = 1;
+          borrowedIdRanges[at] = idRange;
+        }
         bool nativeRegion = false;
         rejections[at] = admitSlotMemberOnLaneMemoized(
             laneTables, *borrowedMembers[at], slots[s], &nativeRegion, probeMemoRef, probeKeyBuf, nullptr);
@@ -3840,10 +3919,18 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   auto materializeBorrowedMember = [&](size_t idx, kernelspec::RowDispatch& dst) {
     copyActiveRowDispatchRuns_(*borrowedMembers[idx], dst);
     if (borrowedNeedsRemap[idx] != 0) {
-      kernelspec::SlotDescriptor describedOwned;
-      const kernelspec::SlotDescriptor& described = *describeLaneSlotConstPtr_(
-          device, request, slots, start + static_cast<int>(idx), readableTotal, describedOwned);
-      remapCachedRowDispatchIds_(described, dst);
+      const BorrowedIdRange& idRange = borrowedIdRanges[idx];
+      if (idRange.valid != 0 &&
+          idRange.inCount == dst.slot.inputs.size() &&
+          idRange.outCount == dst.slot.outputs.size()) {
+        const LongType* base = borrowedSlotIds.data() + idRange.offset;
+        remapCachedRowDispatchFromIdLists_(base, idRange.inCount, base + idRange.inCount, idRange.outCount, dst);
+      } else {
+        kernelspec::SlotDescriptor describedOwned;
+        const kernelspec::SlotDescriptor& described = *describeLaneSlotConstPtr_(
+            device, request, slots, start + static_cast<int>(idx), readableTotal, describedOwned);
+        remapCachedRowDispatchIds_(described, dst);
+      }
     }
   };
   auto materializeAllBorrowed = [&]() {
@@ -3924,6 +4011,56 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   // or destroying a RowDispatch object.
   if (useLazyBorrowed && members.empty()) {
     const int maxMembers = device.maxFusedOps;
+    // Precompute O(1) max consumer slot per output id so each candidate range
+    // publishes only its own escaping member outputs (typically 1-3 ids instead
+    // of re-scanning every remaining slot in the graph on every candidate pair).
+    LongType maxPublishedId = -1;
+    bool fastVisibleWiringOk =
+        request.numRequestedOutputs >= 0 &&
+        (request.numRequestedOutputs == 0 || request.requestedOutputSlotIndices != nullptr);
+    if (fastVisibleWiringOk) {
+      for (int i = 0; i < request.numRequestedOutputs; ++i) {
+        if (request.requestedOutputSlotIndices[i] > maxPublishedId) {
+          maxPublishedId = request.requestedOutputSlotIndices[i];
+        }
+      }
+      for (int s = start + 1; s < knownTotal; ++s) {
+        const SlotWiring& wiring = slots[s].wiring;
+        if (wiring.numInputs > 0) {
+          if (wiring.inputSourceIndices == nullptr) {
+            fastVisibleWiringOk = false;
+            break;
+          }
+          for (int i = 0; i < wiring.numInputs; ++i) {
+            if (wiring.inputSourceIndices[i] > maxPublishedId) {
+              maxPublishedId = wiring.inputSourceIndices[i];
+            }
+          }
+        }
+      }
+    }
+    std::vector<int> maxConsumerSlot;
+    const bool useFastVisible = fastVisibleWiringOk && maxPublishedId >= 0 && maxPublishedId <= 262144;
+    if (useFastVisible) {
+      maxConsumerSlot.assign(static_cast<size_t>(maxPublishedId) + 1, -1);
+      for (int s = start + 1; s < knownTotal; ++s) {
+        const SlotWiring& wiring = slots[s].wiring;
+        for (int i = 0; i < wiring.numInputs; ++i) {
+          const LongType srcId = wiring.inputSourceIndices[i];
+          if (srcId >= 0 && srcId <= maxPublishedId) {
+            maxConsumerSlot[static_cast<size_t>(srcId)] = s;
+          }
+        }
+      }
+      for (int i = 0; i < request.numRequestedOutputs; ++i) {
+        const LongType reqId = request.requestedOutputSlotIndices[i];
+        if (reqId >= 0 && reqId <= maxPublishedId) {
+          maxConsumerSlot[static_cast<size_t>(reqId)] = knownTotal;
+        }
+      }
+    }
+    std::vector<LongType> visible;
+    visible.reserve(8);
     runs.reserve(static_cast<size_t>(count));
     for (int at = 0; at < count;) {
       if (!rejections[static_cast<size_t>(at)].empty()) {
@@ -3984,8 +4121,20 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
         }
         runMembers.emplace_back();
         materializeBorrowedMember(static_cast<size_t>(next), runMembers.back());
-        std::vector<LongType> visible;
-        rangePublishedOutputs(request, slots, start + next, knownTotal, {}, visible);
+        visible.clear();
+        if (useFastVisible) {
+          const int rangeEndSlot = start + next;
+          for (const kernelspec::RowDispatch& rm : runMembers) {
+            for (const kernelspec::SlotOperand& out : rm.slot.outputs) {
+              if (out.id >= 0 && out.id <= maxPublishedId &&
+                  maxConsumerSlot[static_cast<size_t>(out.id)] > rangeEndSlot) {
+                visible.push_back(out.id);
+              }
+            }
+          }
+        } else {
+          rangePublishedOutputs(request, slots, start + next, knownTotal, {}, visible);
+        }
         stopReason = rangeRejection(at, next, runMembers, visible);
         if (!stopReason.empty()) {
           runMembers.pop_back();
@@ -4002,7 +4151,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
           runMembers.pop_back();
           break;
         }
-        runVisible = std::move(visible);
+        runVisible = visible;
         runLast = next;
       }
       LaneDispatchRun lane;

@@ -4322,12 +4322,33 @@ bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const s
     if (active == nullptr) appendStr(m.slot.device.profileKey());
     if (!appendRegisteredLaneMemberKey(m, internId, keyOut)) return false;
   }
-  const size_t nSegOut = segmentOutputs.size();
-  appendPod(nSegOut);
-  for (LongType outId : segmentOutputs) {
-    const int cid = internId(outId);
-    if (cid < 0) return false;
-    appendPod(cid);
+  // planDispatchRange() only queries whether a member's own output id appears in
+  // segmentOutputs (RowDispatchRange.cpp); unrelated downstream ids do not affect
+  // the range plan or admission verdict, so key only on each member output's
+  // published bit so identical layer patterns share one range-admit cache entry.
+  size_t totalMemberOutputs = 0;
+  for (const RowDispatch& m : members) totalMemberOutputs += m.slot.outputs.size();
+  appendPod(totalMemberOutputs);
+  if (segmentOutputs.empty()) {
+    const uint8_t zero = 0;
+    for (size_t k = 0; k < totalMemberOutputs; ++k) appendPod(zero);
+  } else if (totalMemberOutputs * segmentOutputs.size() <= 1024) {
+    for (const RowDispatch& m : members) {
+      for (const SlotOperand& out : m.slot.outputs) {
+        const uint8_t pub =
+            (std::find(segmentOutputs.begin(), segmentOutputs.end(), out.id) != segmentOutputs.end()) ? 1 : 0;
+        appendPod(pub);
+      }
+    }
+  } else {
+    std::vector<LongType> sortedSegOut(segmentOutputs.begin(), segmentOutputs.end());
+    std::sort(sortedSegOut.begin(), sortedSegOut.end());
+    for (const RowDispatch& m : members) {
+      for (const SlotOperand& out : m.slot.outputs) {
+        const uint8_t pub = std::binary_search(sortedSegOut.begin(), sortedSegOut.end(), out.id) ? 1 : 0;
+        appendPod(pub);
+      }
+    }
   }
   return true;
 }
