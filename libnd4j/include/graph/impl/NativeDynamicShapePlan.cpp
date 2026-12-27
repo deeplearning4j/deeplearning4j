@@ -2978,7 +2978,12 @@ Status NativeDynamicShapePlan::executeListSlot(NativeSlot& slot, Context& contex
   return status;
 }
 
+namespace {
+std::atomic<uint64_t> g_deviceManagedExternalEpoch{1};
+}  // namespace
+
 NativeDynamicShapePlan::~NativeDynamicShapePlan() {
+  g_deviceManagedExternalEpoch.fetch_add(1, std::memory_order_release);
   clearSealedFrozenConstantBuffers(this);
   // Double-destruction canary: a second entry means an owner deleted an
   // already-torn-down plan (glibc "double free or corruption (out)" source).
@@ -8271,14 +8276,15 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     const auto* coldData = snap->cold.data();
     if (pinsValid) {
       if (snap->allArrsNonNull && snap->allShapeBufsNonNull) {
+        constexpr int kPfDist = 20;
         const int n = count;
-        const int pfLimit = n - 8;
+        const int pfLimit = n > kPfDist ? (n - kPfDist) : 0;
         int e = 0;
         for (; e < pfLimit; ++e) {
 #if defined(__GNUC__) || defined(__clang__)
-          // Locality 3 emits ARM64 pldl1keep (L1 cache); locality 1 emitted pldl3keep,
-          // causing L1 misses on both _buffer (offset +0) and _offset (offset +64).
-          const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 8]);
+          // Locality 3 emits ARM64 pldl1keep (L1 cache); lookahead 20 covers full L2/L3/DRAM
+          // miss latency across scattered NDArray objects for both _buffer (+0) and _offset (+64).
+          const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + kPfDist]);
           __builtin_prefetch(pfBase, 0, 3);
           __builtin_prefetch(pfBase + 64, 0, 3);
 #endif
@@ -16343,7 +16349,53 @@ bool NativeDynamicShapePlan::isDeviceManagedExternalInput(int extIdx, NDArray* i
     return false;
   }
   DataBuffer* db = input->dataBuffer();
-  if (db == nullptr || db->special() == nullptr) return false;
+  void* const sp = db != nullptr ? db->special() : nullptr;
+  if (sp == nullptr) return false;
+  // O(1) steady-state memo when only deviceManagedExternalInputAddrs_ is active
+  // (no kvScatterEntries_): avoids O(N) linear scans of ~48 KV addresses and 48
+  // NDArray::isEmpty() -> ConstantShapeBuffer::primary() @plt calls per token step.
+  const size_t kvCount = kvScatterConfigured_ ? kvScatterEntries_.size() : 0;
+  const ConstantShapeBuffer* const sbuf = (extIdx >= 0 && kvCount == 0) ? input->shapeInfoConstBuffer() : nullptr;
+  if (sbuf != nullptr) {
+    struct DeviceManagedMemoEntry {
+      const NDArray* arr = nullptr;
+      const DataBuffer* db = nullptr;
+      void* special = nullptr;
+      LongType offset = 0;
+      const ConstantShapeBuffer* shapeBuf = nullptr;
+      uint8_t state = 0;  // 0 = unset, 1 = false, 2 = true
+    };
+    struct DeviceManagedPlanMemo {
+      const NativeDynamicShapePlan* plan = nullptr;
+      uint64_t epoch = 0;
+      size_t addrCount = 0;
+      std::vector<DeviceManagedMemoEntry> entries;
+    };
+    static thread_local DeviceManagedPlanMemo tl_dmMemo;
+    const uint64_t epoch = g_deviceManagedExternalEpoch.load(std::memory_order_acquire);
+    const size_t addrCount = deviceManagedExternalInputAddrs_.size();
+    const LongType off = input->offset();
+    if (tl_dmMemo.plan != this || tl_dmMemo.epoch != epoch || tl_dmMemo.addrCount != addrCount) {
+      tl_dmMemo.plan = this;
+      tl_dmMemo.epoch = epoch;
+      tl_dmMemo.addrCount = addrCount;
+      tl_dmMemo.entries.clear();
+    }
+    const size_t idx = static_cast<size_t>(extIdx);
+    if (idx < tl_dmMemo.entries.size()) {
+      const auto& e = tl_dmMemo.entries[idx];
+      if (e.state != 0 && e.arr == input && e.db == db && e.special == sp &&
+          e.offset == off && e.shapeBuf == sbuf) {
+        return e.state == 2;
+      }
+    }
+    const bool managed = isDeviceManagedExternalAddress(-1, residentDeviceAddress(input)) && !input->isEmpty();
+    if (idx >= tl_dmMemo.entries.size()) {
+      tl_dmMemo.entries.resize(idx + 1);
+    }
+    tl_dmMemo.entries[idx] = {input, db, sp, off, sbuf, static_cast<uint8_t>(managed ? 2 : 1)};
+    return managed;
+  }
   // Classification must inspect resident addresses without synchronizing or
   // migrating inputs belonging to another segment's device. Check address match
   // before input->isEmpty() so non-managed placeholder inputs skip NDArray::shapeInfo()
@@ -16769,6 +16821,7 @@ void NativeDynamicShapePlan::releaseKvScatterResources() {
   kvScatterRuntime_ = nullptr;
   kvScatterEntries_.clear();
   deviceManagedExternalInputAddrs_.clear();
+  g_deviceManagedExternalEpoch.fetch_add(1, std::memory_order_release);
   kvPositionDevice_ = nullptr;
   kvScatterConfigured_ = false;
 }

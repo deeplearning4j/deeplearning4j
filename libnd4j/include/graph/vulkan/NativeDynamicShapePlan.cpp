@@ -301,6 +301,9 @@ struct FrozenDirectReplayCache {
   std::vector<uint8_t> segmentDirectEligible;
   std::vector<uint8_t> segmentHasPureShapeExports;
   std::vector<uint64_t> segmentRuntimeValueGen;
+  uint64_t dispatchFingerprint = 0;
+  GraphExecutionMode executionMode = GraphExecutionMode::GEM_AUTO;
+  std::shared_ptr<const std::vector<GraphBackendRequest>> segmentRequests;
 };
 std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache>& frozenDirectReplayMap() {
   static std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache> map;
@@ -462,6 +465,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   const uint8_t* directEligiblePtr = nullptr;
   const uint8_t* directPureShapePtr = nullptr;
   const uint64_t* directRuntimeGenPtr = nullptr;
+  std::shared_ptr<const std::vector<GraphBackendRequest>> directRequests;
+  uint64_t directReqDispatchFp = 0;
+  GraphExecutionMode directReqExecMode = GraphExecutionMode::GEM_AUTO;
 
   bool hasSegmentNeeded = false;
   uint8_t inlineSegmentNeeded[kInlineDirectSegs];
@@ -621,6 +627,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
               cacheHit = true;
               if (!spansDevices && nonStagedDirectOk && dcPtr != nullptr) {
                 preStageDirectOk = true;
+                directRequests = dcPtr->segmentRequests;
+                directReqDispatchFp = dcPtr->dispatchFingerprint;
+                directReqExecMode = dcPtr->executionMode;
                 directSegCount = dcPtr->segmentDirectEligible.size();
                 if (directSegCount <= kInlineDirectSegs) {
                   if (directSegCount > 0) {
@@ -1213,11 +1222,43 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       if (guardStatus != Status::OK) {
         status = guardStatus;
       } else {
-        GraphBackendRequest req = makeSegmentGraphBackendRequest(segment);
-        if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
-          req.liveOutputSlots = outputSlots_;
-          req.numLiveOutputSlots = totalOutputSlots_;
+        const GraphBackendRequest* cachedReq = nullptr;
+        if (directRequests != nullptr && segIdx < directRequests->size() &&
+            directReqDispatchFp == currentDispatchFingerprint &&
+            directReqExecMode == graphExecutionMode_) {
+          const GraphBackendRequest& candReq = (*directRequests)[segIdx];
+          const size_t numRec = lastExternalInputShapeInfoPtrs_.size();
+          const LongType* const* curShapeInfos = numRec > 0 ? lastExternalInputShapeInfoPtrs_.data() : nullptr;
+          const bool curValuesRec = lastExternalInputValuePtrs_.size() == numRec &&
+                                    lastExternalInputValueCounts_.size() == numRec && numRec > 0;
+          const double* const* curValues = curValuesRec ? lastExternalInputValuePtrs_.data() : nullptr;
+          const LongType* curValueCounts = curValuesRec ? lastExternalInputValueCounts_.data() : nullptr;
+          const LongType* curOffsets =
+              (numRec > 0 && lastExternalInputOffsets_.size() == numRec) ? lastExternalInputOffsets_.data() : nullptr;
+          NDArray** curLiveOutputs = (outputSlots_ != nullptr && totalOutputSlots_ > 0) ? outputSlots_ : nullptr;
+          const int curNumLiveOutputs = (outputSlots_ != nullptr && totalOutputSlots_ > 0) ? totalOutputSlots_ : 0;
+          if (candReq.totalSlots == numSlots_ &&
+              candReq.runtimeCompilationAllowed == runtimeCompilationAllowed_ &&
+              candReq.externalInputShapeInfos == curShapeInfos &&
+              candReq.numExternalInputShapeInfos == static_cast<int>(numRec) &&
+              candReq.externalInputOffsets == curOffsets &&
+              candReq.externalInputValues == curValues &&
+              candReq.externalInputValueCounts == curValueCounts &&
+              candReq.liveOutputSlots == curLiveOutputs &&
+              candReq.numLiveOutputSlots == curNumLiveOutputs) {
+            cachedReq = &candReq;
+          }
         }
+        GraphBackendRequest fallbackReq;
+        const GraphBackendRequest& req = [&]() -> const GraphBackendRequest& {
+          if (cachedReq != nullptr) return *cachedReq;
+          fallbackReq = makeSegmentGraphBackendRequest(segment);
+          if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+            fallbackReq.liveOutputSlots = outputSlots_;
+            fallbackReq.numLiveOutputSlots = totalOutputSlots_;
+          }
+          return fallbackReq;
+        }();
         const bool hasPureShapeExports =
             (directPureShapePtr == nullptr || segIdx >= directSegCount ||
              directPureShapePtr[segIdx] != 0);
@@ -1342,6 +1383,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     }
     dc.segmentDirectEligible.assign(segments_.size(), 0);
     dc.segmentHasPureShapeExports.assign(segments_.size(), 1);
+    dc.dispatchFingerprint = currentDispatchFingerprint;
+    dc.executionMode = graphExecutionMode_;
+    auto reqVec = std::make_shared<std::vector<GraphBackendRequest>>(segments_.size());
     dc.segmentRuntimeValueGen.assign(segments_.size(), 0);
     const bool multiSeg = segments_.size() > 1;
     std::vector<uint32_t> segOutputStamp;
@@ -1416,8 +1460,15 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         const uint64_t probeCone =
             vulkanPreReplayPureShapeConeHash(seg, externalInputs, numExternalInputs);
         dc.segmentHasPureShapeExports[si] = (probeCone == ~uint64_t{0}) ? 0 : 1;
+        GraphBackendRequest segReq = makeSegmentGraphBackendRequest(seg);
+        if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
+          segReq.liveOutputSlots = outputSlots_;
+          segReq.numLiveOutputSlots = totalOutputSlots_;
+        }
+        (*reqVec)[si] = std::move(segReq);
       }
     }
+    dc.segmentRequests = std::move(reqVec);
     dc.valid = true;
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
     frozenDirectReplayMap()[this] = std::move(dc);
@@ -1434,6 +1485,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   auto delivered = [deliverOutputs](int i) {
     return deliverOutputs == nullptr || (*deliverOutputs)[i];
   };
+  const int deliveryDevice =
+      segmentDeviceBinding.active ? segmentDeviceBinding.previousDevice : callerDevice;
   for (int i = 0; i < numRequestedOutputs; ++i) {
     if (!delivered(i)) continue;
     const int slot = requestedOutputSlotIndices_[i];
@@ -1443,7 +1496,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                i, slot);
       return Status::BAD_OUTPUT;
     }
-    requestedOutputs[i] = platformGetOutputForDevice0(outputSlots_[slot], slot, i);
+    NDArray* outArr = outputSlots_[slot];
+    DataBuffer* outBuf = outArr->dataBuffer();
+    if (deliveryDevice >= 0 && outBuf != nullptr && outBuf->isValid() &&
+        outBuf->deviceId() == deliveryDevice && !outArr->isView()) {
+      requestedOutputs[i] = outArr;
+    } else {
+      requestedOutputs[i] = platformGetOutputForDevice0(outArr, slot, i);
+    }
     if (requestedOutputs[i] == nullptr) {
       sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
           "DSP frozen output migration returned null");
