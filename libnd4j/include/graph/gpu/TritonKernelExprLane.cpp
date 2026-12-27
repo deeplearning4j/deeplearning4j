@@ -62,6 +62,7 @@
 #include <graph/kernelspec/LaneDtypeDomain.h>
 #include <graph/kernelspec/MapTemplates.h>
 #include <graph/kernelspec/MlirValueHolding.h>
+#include <graph/kernelspec/ProgramIdioms.h>
 #include <graph/kernelspec/ReduceContract.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/kernelspec/RowDispatchTemplates.h>
@@ -11365,6 +11366,330 @@ TritonIRModule emitCudaDirectCastPtx(const CudaDirectCastSpec& spec,
   return out;
 }
 
+struct CudaSmallReduceMeanSpec {
+  int smVersion = 0;
+  const char* ptxIsa = nullptr;
+  DataType xType = DataType::UNKNOWN;
+  DataType reduceOutType = DataType::UNKNOWN;
+  DataType storeOutType = DataType::UNKNOWN;
+  int xArgIndex = -1;
+  int outArgIndex = -1;
+  CudaStridedTensorLayout xOuterLayout;
+  CudaStridedTensorLayout outLayout;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  int64_t xRedStepBytes = 0;
+  int blockX = 256;
+  int64_t gridX = 1;
+  bool useWideIndex = false;
+};
+
+bool planCudaSmallReduceMeanCore(const kernelspec::RowDispatch& d,
+                                 const kernelspec::SlotOperand& finalOut,
+                                 const kernelspec::DispatchKernel& kernel,
+                                 const kernelspec::KernelStages& stages,
+                                 int dataArgIdx,
+                                 int outArgIdx,
+                                 CudaSmallReduceMeanSpec& spec) {
+  spec = CudaSmallReduceMeanSpec{};
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  const char* ptxIsa = jitPtxIsaForSm(smVersion);
+  if (smVersion < 70 || ptxIsa == nullptr) return false;
+
+  if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::REDUCE || !kernelspec::reduceIsMean(d) ||
+      !d.runtimeState.empty() || d.kernelStatusCode != 0 || d.reduceOutputs.size() > 1) {
+    return false;
+  }
+  if (!stages.ok() || stages.stages.size() != 1 ||
+      (stages.stages[0].part != -1 && stages.stages[0].part != 0) ||
+      !stages.scratch.empty() || !stages.stages[0].scratch.empty()) {
+    return false;
+  }
+  if (!kernel.runtimeStateSources.empty() || dataArgIdx < 0 ||
+      static_cast<size_t>(dataArgIdx) >= kernel.inputs.size() ||
+      outArgIdx < static_cast<int>(kernel.inputs.size()) ||
+      static_cast<size_t>(outArgIdx - static_cast<int>(kernel.inputs.size())) >= kernel.outputs.size()) {
+    return false;
+  }
+  if (kernel.inputs[static_cast<size_t>(dataArgIdx)].role == kernelspec::OperandRole::RUNTIME_STATE ||
+      kernel.inputs[static_cast<size_t>(dataArgIdx)].role == kernelspec::OperandRole::STATUS_RECORD) {
+    return false;
+  }
+
+  const kernelspec::ReduceContract& c = d.reduce;
+  if (!c.supported() || c.identity || c.outputScratch != -1 || c.dataSrcs.size() != 1 ||
+      c.inputViaOutput || !c.scalars.empty() || c.accumulatorType != DataType::FLOAT32 ||
+      c.axes.size() != 1 || c.inputShapes.size() != 1) {
+    return false;
+  }
+  const std::vector<LongType>& inShape = c.inputShapes[0];
+  const int rank = static_cast<int>(inShape.size());
+  const int redAxis = c.axes[0];
+  if (rank < 2 || redAxis < 0 || redAxis >= rank) return false;
+  const int64_t cols = c.count;
+  if (cols < 2 || cols > 32 || cols != inShape[static_cast<size_t>(redAxis)]) return false;
+
+  const int dataIn = kernelspec::dispatchInputOf(d, c.dataSrcs[0]);
+  const int outOut = kernelspec::dispatchOutputOf(d, c.outSlot);
+  if (dataIn < 0 || outOut < 0) return false;
+  const kernelspec::SlotOperand& xOp = d.slot.inputs[static_cast<size_t>(dataIn)];
+  const kernelspec::SlotOperand& redOutOp = d.slot.outputs[static_cast<size_t>(outOut)];
+  if (kernel.inputs[static_cast<size_t>(dataArgIdx)].id != xOp.id ||
+      kernel.outputs[static_cast<size_t>(outArgIdx - static_cast<int>(kernel.inputs.size()))].id != finalOut.id) {
+    return false;
+  }
+  if (xOp.liveType != DataType::UNKNOWN || redOutOp.liveType != DataType::UNKNOWN ||
+      finalOut.liveType != DataType::UNKNOWN) {
+    return false;
+  }
+  auto supportedStorage = [&](DataType dt) {
+    if (dt == DataType::FLOAT32 || dt == DataType::HALF) return true;
+    if (dt == DataType::BFLOAT16) return smVersion >= 80;
+    return false;
+  };
+  if (!supportedStorage(xOp.type) || !supportedStorage(redOutOp.type) || !supportedStorage(finalOut.type)) {
+    return false;
+  }
+  if (xOp.shape != inShape || xOp.strides.size() != static_cast<size_t>(rank)) return false;
+  const int64_t xRedStride = xOp.strides[static_cast<size_t>(redAxis)];
+  if (xRedStride <= 0) return false;
+
+  std::vector<LongType> outerShape;
+  std::vector<LongType> xOuterStrides;
+  outerShape.reserve(static_cast<size_t>(rank - 1));
+  xOuterStrides.reserve(static_cast<size_t>(rank - 1));
+  int64_t rows = 1;
+  for (int i = 0; i < rank; ++i) {
+    if (i == redAxis) continue;
+    const LongType dim = inShape[static_cast<size_t>(i)];
+    if (dim <= 0 || rows > 2147483647LL / dim) return false;
+    rows *= dim;
+    outerShape.push_back(dim);
+    xOuterStrides.push_back(xOp.strides[static_cast<size_t>(i)]);
+  }
+  // Match native CUDA simpleReduceSmallTad threshold (hostNumTads >= 256, hostTadLen <= 32)
+  // so sequential fold order is 100% bit-exact with native CUDA across all row counts.
+  if (rows < 256 || rows > 2147483647LL) return false;
+
+  std::vector<LongType> outOuterStrides;
+  if (c.keepDims) {
+    if (finalOut.shape.size() != static_cast<size_t>(rank) ||
+        finalOut.strides.size() != static_cast<size_t>(rank) ||
+        finalOut.shape[static_cast<size_t>(redAxis)] != 1) {
+      return false;
+    }
+    outOuterStrides.reserve(static_cast<size_t>(rank - 1));
+    for (int i = 0; i < rank; ++i) {
+      if (i == redAxis) continue;
+      if (finalOut.shape[static_cast<size_t>(i)] != inShape[static_cast<size_t>(i)]) return false;
+      outOuterStrides.push_back(finalOut.strides[static_cast<size_t>(i)]);
+    }
+  } else {
+    if (finalOut.shape != outerShape || finalOut.strides.size() != outerShape.size()) return false;
+    outOuterStrides = finalOut.strides;
+  }
+
+  kernelspec::SlotOperand xOuterView = xOp;
+  xOuterView.shape = outerShape;
+  xOuterView.strides = xOuterStrides;
+  kernelspec::SlotOperand outOuterView = finalOut;
+  outOuterView.shape = outerShape;
+  outOuterView.strides = outOuterStrides;
+
+  CudaStridedTensorLayout xOuterLayout;
+  CudaStridedTensorLayout outLayout;
+  if (!extractCudaStridedLayout(xOuterView, outerShape, false, xOuterLayout)) return false;
+  if (!extractCudaStridedLayout(outOuterView, outerShape, false, outLayout)) return false;
+
+  const int xB = cudaDirectElemBytes(xOp.type);
+  const int64_t xRedStepBytes = xRedStride * static_cast<int64_t>(xB);
+  const int blockX = (rows >= 256) ? 256 : ((rows >= 128) ? 128 : 64);
+  const int64_t gridX = (rows + blockX - 1) / blockX;
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  spec.smVersion = smVersion;
+  spec.ptxIsa = ptxIsa;
+  spec.xType = xOp.type;
+  spec.reduceOutType = redOutOp.type;
+  spec.storeOutType = finalOut.type;
+  spec.xArgIndex = dataArgIdx;
+  spec.outArgIndex = outArgIdx;
+  spec.xOuterLayout = xOuterLayout;
+  spec.outLayout = outLayout;
+  spec.rows = rows;
+  spec.cols = cols;
+  spec.xRedStepBytes = xRedStepBytes;
+  spec.blockX = blockX;
+  spec.gridX = gridX;
+  spec.useWideIndex = false;
+  return true;
+}
+
+bool planCudaSmallReduceMeanSingle(const kernelspec::RowDispatch& d,
+                                   const kernelspec::DispatchKernel& kernel,
+                                   const kernelspec::KernelStages& stages,
+                                   CudaSmallReduceMeanSpec& spec) {
+  if (d.kind != kernelspec::RowProgramKind::REDUCE || !d.reduce.supported() || d.reduce.dataSrcs.size() != 1) {
+    return false;
+  }
+  const int dataIn = kernelspec::dispatchInputOf(d, d.reduce.dataSrcs[0]);
+  const int outOut = kernelspec::dispatchOutputOf(d, d.reduce.outSlot);
+  if (dataIn < 0 || outOut < 0) return false;
+  const LongType xId = d.slot.inputs[static_cast<size_t>(dataIn)].id;
+  const LongType outId = d.slot.outputs[static_cast<size_t>(outOut)].id;
+  int dataArgIdx = -1;
+  for (size_t i = 0; i < kernel.inputs.size(); ++i) {
+    if (kernel.inputs[i].id == xId) {
+      dataArgIdx = static_cast<int>(i);
+      break;
+    }
+  }
+  int outArgIdx = -1;
+  for (size_t i = 0; i < kernel.outputs.size(); ++i) {
+    if (kernel.outputs[i].id == outId) {
+      outArgIdx = static_cast<int>(kernel.inputs.size() + i);
+      break;
+    }
+  }
+  if (dataArgIdx < 0 || outArgIdx < 0) return false;
+  return planCudaSmallReduceMeanCore(d, d.slot.outputs[static_cast<size_t>(outOut)], kernel, stages,
+                                     dataArgIdx, outArgIdx, spec);
+}
+
+bool planCudaSmallReduceMeanRange(const std::vector<kernelspec::RowDispatch>& members,
+                                  const kernelspec::DispatchRangePlan& rangePlan,
+                                  const kernelspec::KernelStages& stages,
+                                  CudaSmallReduceMeanSpec& spec) {
+  if (members.size() != 2 || !rangePlan.ok()) return false;
+  const kernelspec::RowDispatch& red = members[0];
+  const kernelspec::RowDispatch& ep = members[1];
+  if (red.kind != kernelspec::RowProgramKind::REDUCE || !kernelspec::reduceIsMean(red) ||
+      !red.reduce.supported() || red.reduce.dataSrcs.size() != 1) {
+    return false;
+  }
+  if (ep.kind != kernelspec::RowProgramKind::CAST || ep.slot.opName != "cast" ||
+      ep.layout.storageAction != kernelspec::LayoutStorageAction::LOGICAL ||
+      ep.castPairs.size() != 1 || ep.castPairs[0].source != 0 || !ep.runtimeState.empty()) {
+    return false;
+  }
+  if (red.slot.outputs.size() != 1 || ep.slot.inputs.size() != 1 || ep.slot.outputs.size() != 1) {
+    return false;
+  }
+  if (rangePlan.kernel.outputs.size() != 1 || !rangePlan.kernel.runtimeStateSources.empty() ||
+      rangePlan.inputs.size() != 2 || rangePlan.outputs.size() != 2 ||
+      rangePlan.outputs[0].size() != 1 || rangePlan.outputs[0][0] != -1 ||
+      rangePlan.outputs[1].size() != 1 || rangePlan.outputs[1][0] != 0 ||
+      rangePlan.inputs[1].size() != 1 || rangePlan.inputs[1][0].argument >= 0 ||
+      rangePlan.inputs[1][0].member != 0 || rangePlan.inputs[1][0].output != 0) {
+    return false;
+  }
+  const int dataIn = kernelspec::dispatchInputOf(red, red.reduce.dataSrcs[0]);
+  if (dataIn < 0 || static_cast<size_t>(dataIn) >= rangePlan.inputs[0].size()) return false;
+  const int dataArgIdx = rangePlan.inputs[0][static_cast<size_t>(dataIn)].argument;
+  const int outArgIdx = static_cast<int>(rangePlan.kernel.inputs.size());
+  return planCudaSmallReduceMeanCore(red, ep.slot.outputs[0], rangePlan.kernel, stages,
+                                     dataArgIdx, outArgIdx, spec);
+}
+
+// Direct PTX for small single-axis reduce_mean (cols in [2, 32], rows >= 64) and fused [reduce_mean, cast].
+// Packs 64/128/256 output elements per block (1 thread per output element, zero shared memory, zero barriers)
+// instead of launching one 32-thread warp per output element with 87.5%+ idle lanes.
+TritonIRModule emitCudaSmallReduceMeanPtx(const CudaSmallReduceMeanSpec& spec,
+                                          const kernelspec::DispatchKernel& kernel,
+                                          const kernelspec::KernelStages& stages,
+                                          const std::vector<int>& memberSlots,
+                                          const std::string& kernelPrefix,
+                                          bool fusedCast) {
+  const std::string kName =
+      kernelPrefix + (fusedCast ? "_s0_ptx_small_reduce_mean_cast" : "_s0_ptx_small_reduce_mean");
+  const int xB = cudaDirectElemBytes(spec.xType);
+  const int outB = cudaDirectElemBytes(spec.storeOutType);
+  const bool unrollDirect =
+      spec.cols <= 16 && spec.xRedStepBytes >= 0 && (spec.xRedStepBytes * (spec.cols - 1)) <= 32767LL;
+
+  std::ostringstream os;
+  os << ".version " << spec.ptxIsa << "\n"
+     << ".target sm_" << spec.smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 argTable,\n"
+     << "  .param ." << (spec.useWideIndex ? "u64" : "u32") << " nElements,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << spec.blockX << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_oob, %p_loop;\n"
+     << "  .reg .b16 %h_tmp, %h_out;\n"
+     << "  .reg .u32 %r_tid, %r_ctaid, %r_bf, %r_k;\n"
+     << "  .reg .u64 %rd_argTable, %rd_src, %rd_dst, %rd_idx, %rd_s, %rd_d, %rd_q, %rd_dc, %rd_off;\n"
+     << "  .reg .f32 %f_acc, %f_v, %fa;\n"
+     << "  ld.param.u64 %rd_argTable, [argTable];\n"
+     << "  ld.global.u64 %rd_src, [%rd_argTable + " << (spec.xArgIndex * 8) << "];\n"
+     << "  ld.global.u64 %rd_dst, [%rd_argTable + " << (spec.outArgIndex * 8) << "];\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  mov.u32 %r_ctaid, %ctaid.x;\n"
+     << "  cvt.u64.u32 %rd_idx, %r_tid;\n"
+     << "  mad.wide.u32 %rd_idx, %r_ctaid, " << spec.blockX << ", %rd_idx;\n"
+     << "  setp.ge.u64 %p_oob, %rd_idx, " << spec.rows << ";\n"
+     << "  @%p_oob bra EXIT;\n";
+
+  emitPtxLayoutAddr(os, "%rd_idx", spec.xOuterLayout, "%rd_src", xB, "%rd_s");
+  emitPtxLayoutAddr(os, "%rd_idx", spec.outLayout, "%rd_dst", outB, "%rd_d");
+
+  os << "  mov.f32 %f_acc, 0f00000000;\n";
+  if (unrollDirect) {
+    for (int64_t k = 0; k < spec.cols; ++k) {
+      emitPtxLoadGlobalToF32(os, spec.xType, "%f_v", "%rd_s", static_cast<int>(k * spec.xRedStepBytes));
+      os << "  add.rn.f32 %f_acc, %f_acc, %f_v;\n";
+    }
+  } else {
+    os << "  mov.u32 %r_k, 0;\n"
+       << "RED_LOOP:\n";
+    emitPtxLoadGlobalToF32(os, spec.xType, "%f_v", "%rd_s", 0);
+    os << "  add.rn.f32 %f_acc, %f_acc, %f_v;\n"
+       << "  add.u64 %rd_s, %rd_s, " << spec.xRedStepBytes << ";\n"
+       << "  add.u32 %r_k, %r_k, 1;\n"
+       << "  setp.lt.u32 %p_loop, %r_k, " << spec.cols << ";\n"
+       << "  @%p_loop bra RED_LOOP;\n";
+  }
+
+  int pow2Shift = 0;
+  if (isPowerOfTwoPositive(spec.cols, pow2Shift)) {
+    const std::string invColsHex = formatPtxF32Hex(1.0f / static_cast<float>(spec.cols));
+    os << "  mul.rn.f32 %f_acc, %f_acc, " << invColsHex << ";\n";
+  } else {
+    const std::string colsHex = formatPtxF32Hex(static_cast<float>(spec.cols));
+    os << "  div.rn.f32 %f_acc, %f_acc, " << colsHex << ";\n";
+  }
+
+  emitPtxCastAndStoreGlobalFromF32(os, spec.reduceOutType, spec.storeOutType, "%rd_d", "%f_acc");
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  TritonIRModule out{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = tritonStageArguments(kernel, stages.stages[0], stages.scratch, memberSlots);
+  out.numWarps = spec.blockX / 32;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(spec.blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = spec.useWideIndex;
+  out.sharedMemBytes = 0;
+  return out;
+}
+
 struct CudaDirectElemwiseSpec {
   int smVersion = 0;
   const char* ptxIsa = nullptr;
@@ -12583,6 +12908,13 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
         return "";
       }
 #ifdef SD_CUDA
+      CudaSmallReduceMeanSpec cudaRedMeanSpec;
+      if (planCudaSmallReduceMeanSingle(members.front(), kernel, stages, cudaRedMeanSpec)) {
+        out.stages.push_back(
+            emitCudaSmallReduceMeanPtx(cudaRedMeanSpec, kernel, stages, memberSlots, kernelPrefix, false));
+        logDirectGenerated();
+        return "";
+      }
       CudaDirectCastSpec cudaCastSpec;
       if (planCudaDirectCastSingle(members.front(), kernel, stages, cudaCastSpec)) {
         out.stages.push_back(emitCudaDirectCastPtx(cudaCastSpec, kernel, stages, memberSlots, kernelPrefix));
@@ -12598,6 +12930,13 @@ std::string emitTritonStages(const std::vector<kernelspec::RowDispatch>& members
 #endif
     } else {
 #ifdef SD_CUDA
+      CudaSmallReduceMeanSpec cudaRedMeanRangeSpec;
+      if (planCudaSmallReduceMeanRange(members, rangePlan, stages, cudaRedMeanRangeSpec)) {
+        out.stages.push_back(
+            emitCudaSmallReduceMeanPtx(cudaRedMeanRangeSpec, kernel, stages, memberSlots, kernelPrefix, true));
+        logDirectGenerated();
+        return "";
+      }
       CudaDirectElemwiseChainSpec cudaChainSpec;
       if (planCudaDirectElemwiseChain(members, rangePlan, stages, cudaChainSpec)) {
         out.stages.push_back(emitCudaDirectElemwiseChainPtx(cudaChainSpec, kernel, stages, memberSlots, kernelPrefix));

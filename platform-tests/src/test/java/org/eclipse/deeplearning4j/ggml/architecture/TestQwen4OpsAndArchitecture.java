@@ -1428,6 +1428,102 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 130: emitCudaSmallReduceMeanPtx (256-row/block direct PTX) bit-exact parity for standalone reduce_mean & fused [reduce_mean, cast]")
+    void testRound130SmallReduceMeanAndFusedCastDirectPtxBitExactParity() {
+        org.junit.jupiter.api.Assumptions.assumeTrue(
+                Nd4j.backends().isCudaAvailable() && Nd4j.getNativeOps().isTritonAvailable(),
+                "Requires CUDA + Triton");
+        boolean dspBefore = org.nd4j.autodiff.samediff.internal.InferenceSession.isDynamicShapePlanEnabled();
+        String dspPropBefore = System.getProperty(org.nd4j.common.config.ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED);
+        org.nd4j.linalg.factory.Environment env = Nd4j.getEnvironment();
+        boolean compileAllBefore = env.tritonCompileAll();
+        boolean alwaysCompileBefore = env.tritonAlwaysCompile();
+        String includeBefore = env.tritonIncludeTypes();
+        try {
+            System.setProperty(org.nd4j.common.config.ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, "true");
+            org.nd4j.autodiff.samediff.internal.InferenceSession.setDynamicShapePlanEnabled(true);
+            java.util.Random rng = new java.util.Random(130L);
+
+            Object[][] cases = new Object[][]{
+                    // label, shape, axis, keepDims, inDtype, castDtype (null = standalone reduce_mean)
+                    {"qwen4_hc_fused_bf16", new long[]{1, 32, 4, 512}, 2L, false, DataType.FLOAT, DataType.BFLOAT16},
+                    {"qwen4_hc_fused_fp16", new long[]{1, 16, 4, 256}, 2L, false, DataType.FLOAT, DataType.HALF},
+                    {"qwen4_qsa_kpool_nonpow2_blocks", new long[]{1, 37, 4, 128}, 2L, false, DataType.FLOAT, null},
+                    {"nonpow2_cols6_last_axis_keepdims", new long[]{1, 16, 32, 6}, 3L, true, DataType.FLOAT, null},
+                    {"loop_cols20_bf16_inout", new long[]{1, 8, 20, 64}, 2L, false, DataType.BFLOAT16, null},
+            };
+
+            for (Object[] tc : cases) {
+                String label = (String) tc[0];
+                long[] shape = (long[]) tc[1];
+                long axis = (Long) tc[2];
+                boolean keepDims = (Boolean) tc[3];
+                DataType inDt = (DataType) tc[4];
+                DataType castDt = (DataType) tc[5];
+
+                long total = 1;
+                for (long d : shape) total *= d;
+                float[] raw = new float[(int) total];
+                for (int i = 0; i < raw.length; i++) raw[i] = (float) ((rng.nextDouble() - 0.5) * 4.0);
+                INDArray xArr = Nd4j.createFromArray(raw).reshape('c', shape);
+                if (inDt != DataType.FLOAT) {
+                    INDArray castX = xArr.castTo(inDt);
+                    xArr.close();
+                    xArr = castX;
+                }
+
+                java.util.function.Supplier<SameDiff> factory = () -> {
+                    SameDiff sd = SameDiff.create();
+                    SDVariable x = sd.placeHolder("x", inDt, shape);
+                    SDVariable m = x.mean(castDt == null ? "out" : "mean_tmp", keepDims, axis);
+                    if (castDt != null) {
+                        sd.castTo("out", m, castDt);
+                    }
+                    return sd;
+                };
+
+                Map<String, INDArray> ph = java.util.Collections.singletonMap("x", xArr);
+                float[] ref;
+                try (SameDiff nativeSd = factory.get()) {
+                    nativeSd.setGraphExecutionMode(org.nd4j.autodiff.samediff.execution.GraphExecutionMode.SLOT_BY_SLOT);
+                    INDArray r = nativeSd.output(ph, "out").get("out").castTo(DataType.FLOAT).dup();
+                    ref = r.data().asFloat();
+                    r.close();
+                }
+
+                env.setTritonCompileAll(true);
+                env.setTritonAlwaysCompile(true);
+                env.setTritonIncludeTypes("REDUCTION,ELEMENTWISE");
+                try (SameDiff tritonSd = factory.get()) {
+                    tritonSd.setGraphExecutionMode(org.nd4j.autodiff.samediff.execution.GraphExecutionMode.TRITON);
+                    for (int step = 0; step < 3; step++) {
+                        INDArray a = tritonSd.output(ph, "out").get("out").castTo(DataType.FLOAT).dup();
+                        float[] act = a.data().asFloat();
+                        a.close();
+                        assertEquals(ref.length, act.length, label + " len mismatch");
+                        for (int i = 0; i < ref.length; i++) {
+                            assertEquals(Float.floatToRawIntBits(ref[i]), Float.floatToRawIntBits(act[i]),
+                                    label + " step=" + step + " idx=" + i + " expected=" + ref[i] + " actual=" + act[i]);
+                        }
+                    }
+                } finally {
+                    xArr.close();
+                }
+            }
+        } finally {
+            env.setTritonCompileAll(compileAllBefore);
+            env.setTritonAlwaysCompile(alwaysCompileBefore);
+            env.setTritonIncludeTypes(includeBefore);
+            org.nd4j.autodiff.samediff.internal.InferenceSession.setDynamicShapePlanEnabled(dspBefore);
+            if (dspPropBefore == null) {
+                System.clearProperty(org.nd4j.common.config.ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED);
+            } else {
+                System.setProperty(org.nd4j.common.config.ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, dspPropBefore);
+            }
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);
