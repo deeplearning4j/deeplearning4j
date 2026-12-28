@@ -572,33 +572,63 @@ bool readFieldsIfExistsPosix(const std::string& metaPath, KernelArtifactFields& 
   std::string heapBuf;
   const char* data = stackBuf;
   size_t len = 0;
-  for (;;) {
-    if (heapBuf.empty()) {
-      const ssize_t n = ::read(fd, stackBuf + len, sizeof(stackBuf) - len);
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        ::close(fd);
-        return true;
-      }
-      if (n == 0) break;
-      len += static_cast<size_t>(n);
-      if (len == sizeof(stackBuf)) {
-        heapBuf.assign(stackBuf, len);
+  struct stat st {};
+  if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+    const size_t expected = static_cast<size_t>(st.st_size);
+    if (expected <= sizeof(stackBuf)) {
+      while (len < expected) {
+        const ssize_t n = ::read(fd, stackBuf + len, expected - len);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          ::close(fd);
+          return true;
+        }
+        if (n == 0) break;
+        len += static_cast<size_t>(n);
       }
     } else {
-      const size_t cur = heapBuf.size();
-      heapBuf.resize(cur + 4096);
-      const ssize_t n = ::read(fd, &heapBuf[cur], 4096);
-      if (n < 0) {
-        if (errno == EINTR) {
-          heapBuf.resize(cur);
-          continue;
+      heapBuf.resize(expected);
+      while (len < expected) {
+        const ssize_t n = ::read(fd, &heapBuf[len], expected - len);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          ::close(fd);
+          return true;
         }
-        ::close(fd);
-        return true;
+        if (n == 0) break;
+        len += static_cast<size_t>(n);
       }
-      heapBuf.resize(cur + static_cast<size_t>(n));
-      if (n == 0) break;
+      heapBuf.resize(len);
+    }
+  } else {
+    for (;;) {
+      if (heapBuf.empty()) {
+        const ssize_t n = ::read(fd, stackBuf + len, sizeof(stackBuf) - len);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          ::close(fd);
+          return true;
+        }
+        if (n == 0) break;
+        len += static_cast<size_t>(n);
+        if (len == sizeof(stackBuf)) {
+          heapBuf.assign(stackBuf, len);
+        }
+      } else {
+        const size_t cur = heapBuf.size();
+        heapBuf.resize(cur + 4096);
+        const ssize_t n = ::read(fd, &heapBuf[cur], 4096);
+        if (n < 0) {
+          if (errno == EINTR) {
+            heapBuf.resize(cur);
+            continue;
+          }
+          ::close(fd);
+          return true;
+        }
+        heapBuf.resize(cur + static_cast<size_t>(n));
+        if (n == 0) break;
+      }
     }
   }
   ::close(fd);
@@ -675,9 +705,18 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
     payloadSize = static_cast<size_t>(sz);
   }
 #else
+  struct ScopedFd {
+    int fd = -1;
+    ~ScopedFd() {
+      if (fd >= 0) ::close(fd);
+    }
+  };
+  ScopedFd payloadFd;
   {
+    payloadFd.fd = ::open(payloadPath.c_str(), O_RDONLY);
+    if (payloadFd.fd < 0) return miss("absent");
     struct stat st {};
-    if (::stat(payloadPath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return miss("absent");
+    if (::fstat(payloadFd.fd, &st) != 0 || !S_ISREG(st.st_mode)) return miss("absent");
     if (st.st_size <= 0) return miss("empty");
     payloadSize = static_cast<size_t>(st.st_size);
   }
@@ -723,41 +762,27 @@ bool KernelArtifactStore::loadFromDirectory(const KernelArtifactLayout& layout, 
 #endif
 
   // Read the payload only after metadata/ABI gates pass, using a single exact-sized bulk read
-  // instead of byte-by-byte std::istreambuf_iterator reallocations.
+  // from the already-opened descriptor (avoids a duplicate stat+open path walk and EOF probe).
 #ifndef _WIN32
-  const int pfd = ::open(payloadPath.c_str(), O_RDONLY);
-  if (pfd < 0) return miss("absent");
   payload.resize(payloadSize);
   size_t totalGot = 0;
   while (totalGot < payloadSize) {
-    const ssize_t n = ::read(pfd, &payload[totalGot], payloadSize - totalGot);
+    const ssize_t n = ::read(payloadFd.fd, &payload[totalGot], payloadSize - totalGot);
     if (n < 0) {
       if (errno == EINTR) continue;
-      ::close(pfd);
       return miss("absent");
     }
     if (n == 0) break;
     totalGot += static_cast<size_t>(n);
   }
   if (totalGot == 0) {
-    ::close(pfd);
     return miss("empty");
   }
   if (totalGot < payloadSize) {
     payload.resize(totalGot);
-  } else {
-    char extra[4096];
-    for (;;) {
-      const ssize_t n = ::read(pfd, extra, sizeof(extra));
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        break;
-      }
-      if (n == 0) break;
-      payload.append(extra, static_cast<size_t>(n));
-    }
   }
-  ::close(pfd);
+  ::close(payloadFd.fd);
+  payloadFd.fd = -1;
 #else
   std::ifstream in(payloadPath, std::ios::binary);
   if (!in.good()) return miss("absent");

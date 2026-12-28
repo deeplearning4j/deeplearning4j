@@ -98,11 +98,53 @@ int legacyOpTypeForFlatOp(::graph::OpType opType, int numInputs) noexcept {
 }
 
 namespace {
-std::string normalizeOpName(const std::string& opName) {
-  std::string normalized = opName;
-  std::transform(normalized.begin(), normalized.end(), normalized.begin(),
-                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return normalized;
+bool asciiEqIgnoreCase(const char* a, const char* lowerB) noexcept {
+  if (a == nullptr || lowerB == nullptr) return false;
+  while (*a != '\0' && *lowerB != '\0') {
+    unsigned char ca = static_cast<unsigned char>(*a++);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+    if (static_cast<char>(ca) != *lowerB++) return false;
+  }
+  return *a == '\0' && *lowerB == '\0';
+}
+
+bool asciiStartsWithIgnoreCase(const char* a, const char* lowerPrefix) noexcept {
+  if (a == nullptr || lowerPrefix == nullptr) return false;
+  while (*lowerPrefix != '\0') {
+    if (*a == '\0') return false;
+    unsigned char ca = static_cast<unsigned char>(*a++);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+    if (static_cast<char>(ca) != *lowerPrefix++) return false;
+  }
+  return true;
+}
+
+int classifyControlFlowOpName(const char* name) noexcept {
+  if (name == nullptr || name[0] == '\0') return CF_NONE;
+  const char c0 = (name[0] >= 'A' && name[0] <= 'Z') ? static_cast<char>(name[0] + ('a' - 'A')) : name[0];
+  switch (c0) {
+    case 's': return asciiEqIgnoreCase(name, "switch") ? CF_SWITCH : CF_NONE;
+    case 'm': return asciiEqIgnoreCase(name, "merge") ? CF_MERGE : CF_NONE;
+    case 'e':
+      if (asciiEqIgnoreCase(name, "enter")) return CF_ENTER;
+      if (asciiEqIgnoreCase(name, "exit")) return CF_EXIT;
+      return CF_NONE;
+    case 'n': return asciiEqIgnoreCase(name, "next_iteration") ? CF_NEXT_ITERATION : CF_NONE;
+    case 'l': return asciiEqIgnoreCase(name, "loop_cond") ? CF_LOOP_COND : CF_NONE;
+    default: return CF_NONE;
+  }
+}
+
+bool isTensorArrayOpName(const char* name) noexcept {
+  if (name == nullptr || (name[0] != 't' && name[0] != 'T')) return false;
+  return asciiStartsWithIgnoreCase(name, "tensorarray") ||
+         asciiStartsWithIgnoreCase(name, "tensor_array");
+}
+
+inline const char* rawNodeOpNameCStr(const FlatNode* node) noexcept {
+  if (node->opName() != nullptr) return node->opName()->c_str();
+  if (node->name() != nullptr) return node->name()->c_str();
+  return "";
 }
 
 bool flatScalarAsDouble(const ::graph::FlatArray* flatScalar, double* value,
@@ -185,6 +227,11 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   std::unordered_map<uint64_t, const ::graph::FlatVariable*> variableByPair;
 
   if (flatVars) {
+    const size_t nVars = flatVars->size();
+    variableByPair.reserve(nVars * 2 + 16);
+    constants.reserve(nVars / 2 + 16);
+    placeholders.reserve(64);
+    variableNames.reserve(nVars / 2 + 16);
     for (unsigned int i = 0; i < flatVars->size(); i++) {
       auto* fv = flatVars->Get(i);
       if (!fv || !fv->name()) continue;
@@ -194,18 +241,22 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       }
       auto vtype = fv->variabletype();
       switch (vtype) {
-        case VarType_CONSTANT: constants.insert(name); break;
-        case VarType_PLACEHOLDER: placeholders.insert(name); break;
-        case VarType_VARIABLE: variableNames.insert(name); break;
+        case VarType_CONSTANT: constants.insert(std::move(name)); break;
+        case VarType_PLACEHOLDER: placeholders.insert(std::move(name)); break;
+        case VarType_VARIABLE: variableNames.insert(std::move(name)); break;
         default: break;
       }
     }
   }
 
   // ── Step 2: Index executable nodes and their exact outputs ────────────────
+  const size_t rawNodeCount = nodes->size();
   std::vector<const FlatNode*> serializedOpNodes;
+  serializedOpNodes.reserve(rawNodeCount);
   std::unordered_map<int, const FlatNode*> nodeById;
+  nodeById.reserve(rawNodeCount * 2 + 16);
   std::unordered_map<const FlatNode*, int> serializedIndex;
+  serializedIndex.reserve(rawNodeCount * 2 + 16);
   for (unsigned int i = 0; i < nodes->size(); i++) {
     auto* node = nodes->Get(i);
     if (!node) continue;
@@ -247,31 +298,35 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     return name;
   };
 
-  std::unordered_map<uint64_t, const FlatNode*> producerByPair;
-  std::unordered_map<std::string, const FlatNode*> producerByOutputName;
-  std::unordered_map<const FlatNode*, std::vector<std::string>> nodeOutputNames;
-  for (const auto* node : serializedOpNodes) {
-    auto& outputNames = nodeOutputNames[node];
+  const size_t numSerialized = serializedOpNodes.size();
+  std::unordered_map<uint64_t, int> producerIdxByPair;
+  producerIdxByPair.reserve(numSerialized * 2 + 16);
+  std::unordered_map<std::string, int> producerIdxByOutputName;
+  producerIdxByOutputName.reserve(numSerialized * 2 + 16);
+  std::vector<std::vector<std::string>> nodeOutputNamesByIdx(numSerialized);
+  for (size_t serIdx = 0; serIdx < numSerialized; ++serIdx) {
+    const auto* node = serializedOpNodes[serIdx];
+    auto& outputNames = nodeOutputNamesByIdx[serIdx];
     const int outputCount = outputCountFor(node);
     outputNames.reserve(outputCount);
     for (int outputIndex = 0; outputIndex < outputCount; outputIndex++) {
-      const auto name = outputNameFor(node, outputIndex);
+      auto name = outputNameFor(node, outputIndex);
       if (name.empty()) {
         return fail("empty output variable name for node id " +
                     std::to_string(node->id()));
       }
-      if (producerByOutputName.find(name) != producerByOutputName.end()) {
+      if (producerIdxByOutputName.find(name) != producerIdxByOutputName.end()) {
         return fail("duplicate output variable name: " + name);
       }
       const auto key = pairKey(node->id(), outputIndex);
-      if (producerByPair.find(key) != producerByPair.end()) {
+      if (producerIdxByPair.find(key) != producerIdxByPair.end()) {
         return fail("duplicate executable output identity (" +
                     std::to_string(node->id()) + "," +
                     std::to_string(outputIndex) + ")");
       }
-      outputNames.push_back(name);
-      producerByOutputName[name] = node;
-      producerByPair[key] = node;
+      producerIdxByOutputName.emplace(name, static_cast<int>(serIdx));
+      producerIdxByPair.emplace(key, static_cast<int>(serIdx));
+      outputNames.push_back(std::move(name));
     }
   }
 
@@ -291,6 +346,52 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     }
     auto* legacy = node->input();
     return legacy != nullptr ? static_cast<int>(legacy->size()) : 0;
+  };
+
+  // Zero-alloc input resolution used by reachability DFS and Kahn topological sort.
+  auto resolveInputProducerIdx = [&](const FlatNode* node, int inputIndex, int& outProducerIdx) -> bool {
+    outProducerIdx = -1;
+    int sourceId = 0;
+    int outputIndex = 0;
+    auto* paired = node->inputPaired();
+    if (paired != nullptr && paired->size() > 0) {
+      if (inputIndex < 0 || inputIndex >= static_cast<int>(paired->size()) ||
+          paired->Get(inputIndex) == nullptr) {
+        return false;
+      }
+      sourceId = paired->Get(inputIndex)->first();
+      outputIndex = paired->Get(inputIndex)->second();
+    } else {
+      auto* legacy = node->input();
+      if (legacy == nullptr || inputIndex < 0 ||
+          inputIndex >= static_cast<int>(legacy->size())) {
+        return false;
+      }
+      sourceId = legacy->Get(inputIndex);
+      outputIndex = 0;
+    }
+
+    const auto key = pairKey(sourceId, outputIndex);
+    const ::graph::FlatVariable* variable = nullptr;
+    auto variableIt = variableByPair.find(key);
+    if (variableIt != variableByPair.end()) {
+      variable = variableIt->second;
+      if (variable->variabletype() != VarType_ARRAY) {
+        return variable->name() != nullptr && variable->name()->size() > 0;
+      }
+    }
+
+    auto producerIt = producerIdxByPair.find(key);
+    if (producerIt != producerIdxByPair.end()) {
+      const int prodIdx = producerIt->second;
+      const auto& names = nodeOutputNamesByIdx[prodIdx];
+      if (outputIndex >= 0 && outputIndex < static_cast<int>(names.size())) {
+        outProducerIdx = prodIdx;
+        return true;
+      }
+    }
+
+    return variable != nullptr && variable->name() != nullptr && variable->name()->size() > 0;
   };
 
   auto resolveInput = [&](const FlatNode* node, int inputIndex) -> InputBinding {
@@ -327,10 +428,11 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       }
     }
 
-    auto producerIt = producerByPair.find(key);
-    if (producerIt != producerByPair.end()) {
-      binding.producer = producerIt->second;
-      const auto& names = nodeOutputNames.at(binding.producer);
+    auto producerIt = producerIdxByPair.find(key);
+    if (producerIt != producerIdxByPair.end()) {
+      const int prodIdx = producerIt->second;
+      binding.producer = serializedOpNodes[prodIdx];
+      const auto& names = nodeOutputNamesByIdx[prodIdx];
       if (binding.outputIndex >= 0 &&
           binding.outputIndex < static_cast<int>(names.size())) {
         binding.name = names[binding.outputIndex];
@@ -347,54 +449,81 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   };
 
   // ── Step 3: Retain only operations needed by the requested outputs ────────
-  std::unordered_set<const FlatNode*> reachable;
-  std::vector<const FlatNode*> pending;
+  std::vector<uint8_t> reachableFlags(numSerialized, 0);
+  size_t reachableCount = 0;
+  std::vector<int> pending;
   if (requestedOutputs.empty()) {
-    pending = serializedOpNodes;
+    pending.resize(numSerialized);
+    for (size_t i = 0; i < numSerialized; ++i) pending[i] = static_cast<int>(i);
   } else {
-    pending.reserve(requestedOutputs.size());
+    pending.reserve(requestedOutputs.size() * 4);
     for (const auto& output : requestedOutputs) {
-      auto producerIt = producerByOutputName.find(output);
-      if (producerIt == producerByOutputName.end()) {
+      auto producerIt = producerIdxByOutputName.find(output);
+      if (producerIt == producerIdxByOutputName.end()) {
         return fail("requested output is not produced by the graph: " + output);
       }
       pending.push_back(producerIt->second);
     }
   }
   while (!pending.empty()) {
-    const FlatNode* node = pending.back();
+    const int nodeIdx = pending.back();
     pending.pop_back();
-    if (!reachable.insert(node).second) continue;
+    if (reachableFlags[nodeIdx]) continue;
+    reachableFlags[nodeIdx] = 1;
+    ++reachableCount;
+    const FlatNode* node = serializedOpNodes[nodeIdx];
     const int inputCount = inputCountFor(node);
     for (int inputIndex = 0; inputIndex < inputCount; inputIndex++) {
-      const auto binding = resolveInput(node, inputIndex);
-      if (!binding.valid) {
+      int producerIdx = -1;
+      if (!resolveInputProducerIdx(node, inputIndex, producerIdx)) {
         return fail("cannot resolve input " + std::to_string(inputIndex) +
                     " of node id " + std::to_string(node->id()));
       }
-      if (binding.producer != nullptr && binding.producer != node) {
-        pending.push_back(binding.producer);
+      if (producerIdx >= 0 && producerIdx != nodeIdx && !reachableFlags[producerIdx]) {
+        pending.push_back(producerIdx);
       }
     }
   }
 
   // Stable Kahn ordering preserves serialized order for independent operations
   // while guaranteeing that every ordinary producer precedes its consumers.
-  std::vector<int> indegree(serializedOpNodes.size(), 0);
-  std::vector<std::vector<int>> consumers(serializedOpNodes.size());
-  for (const auto* node : serializedOpNodes) {
-    if (!reachable.count(node)) continue;
-    const int consumerIndex = serializedIndex.at(node);
-    std::unordered_set<int> uniqueProducers;
+  std::vector<int> indegree(numSerialized, 0);
+  std::vector<std::vector<int>> consumers(numSerialized);
+  for (int consumerIndex = 0; consumerIndex < static_cast<int>(numSerialized); ++consumerIndex) {
+    if (!reachableFlags[consumerIndex]) continue;
+    const FlatNode* node = serializedOpNodes[consumerIndex];
+    int seenInline[8];
+    int seenInlineCount = 0;
+    std::vector<int> seenOverflow;
     const int inputCount = inputCountFor(node);
     for (int inputIndex = 0; inputIndex < inputCount; inputIndex++) {
-      const auto binding = resolveInput(node, inputIndex);
-      if (binding.producer == nullptr || binding.producer == node ||
-          !reachable.count(binding.producer)) {
+      int producerIndex = -1;
+      if (!resolveInputProducerIdx(node, inputIndex, producerIndex) ||
+          producerIndex < 0 || producerIndex == consumerIndex ||
+          !reachableFlags[producerIndex]) {
         continue;
       }
-      const int producerIndex = serializedIndex.at(binding.producer);
-      if (uniqueProducers.insert(producerIndex).second) {
+      bool dup = false;
+      for (int k = 0; k < seenInlineCount; ++k) {
+        if (seenInline[k] == producerIndex) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup && !seenOverflow.empty()) {
+        for (int prev : seenOverflow) {
+          if (prev == producerIndex) {
+            dup = true;
+            break;
+          }
+        }
+      }
+      if (!dup) {
+        if (seenInlineCount < 8) {
+          seenInline[seenInlineCount++] = producerIndex;
+        } else {
+          seenOverflow.push_back(producerIndex);
+        }
         indegree[consumerIndex]++;
         consumers[producerIndex].push_back(consumerIndex);
       }
@@ -402,13 +531,13 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   }
 
   std::priority_queue<int, std::vector<int>, std::greater<int>> ready;
-  for (int index = 0; index < static_cast<int>(serializedOpNodes.size()); index++) {
-    if (reachable.count(serializedOpNodes[index]) && indegree[index] == 0) {
+  for (int index = 0; index < static_cast<int>(numSerialized); index++) {
+    if (reachableFlags[index] && indegree[index] == 0) {
       ready.push(index);
     }
   }
   std::vector<const FlatNode*> opNodes;
-  opNodes.reserve(reachable.size());
+  opNodes.reserve(reachableCount);
   while (!ready.empty()) {
     const int index = ready.top();
     ready.pop();
@@ -417,16 +546,12 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       if (--indegree[consumer] == 0) ready.push(consumer);
     }
   }
-  if (opNodes.size() != reachable.size()) {
+  if (opNodes.size() != reachableCount) {
     bool hasControlFlowCycle = false;
-    for (int index = 0; index < static_cast<int>(serializedOpNodes.size()); index++) {
-      if (!reachable.count(serializedOpNodes[index]) || indegree[index] == 0) continue;
+    for (int index = 0; index < static_cast<int>(numSerialized); index++) {
+      if (!reachableFlags[index] || indegree[index] == 0) continue;
       const auto* node = serializedOpNodes[index];
-      const auto name = normalizeOpName(
-          node->opName() ? node->opName()->str()
-                         : (node->name() ? node->name()->str() : ""));
-      if (name == "switch" || name == "merge" || name == "enter" ||
-          name == "exit" || name == "next_iteration" || name == "loop_cond") {
+      if (classifyControlFlowOpName(rawNodeOpNameCStr(node)) != CF_NONE) {
         hasControlFlowCycle = true;
         break;
       }
@@ -436,11 +561,17 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     }
     // Control-flow loop backedges are intentionally cyclic. Keep the acyclic
     // prefix and append the remaining loop operations in serialized order.
-    std::unordered_set<const FlatNode*> alreadyOrdered(opNodes.begin(), opNodes.end());
-    for (const auto* node : serializedOpNodes) {
-      if (reachable.count(node) && !alreadyOrdered.count(node)) opNodes.push_back(node);
+    std::vector<uint8_t> alreadyOrdered(numSerialized, 0);
+    for (const auto* node : opNodes) alreadyOrdered[serializedIndex.at(node)] = 1;
+    for (size_t index = 0; index < numSerialized; ++index) {
+      if (reachableFlags[index] && !alreadyOrdered[index]) opNodes.push_back(serializedOpNodes[index]);
     }
   }
+
+  // Cache custom DeclarableOp* resolved during Step 3b so Step 6 avoids a second
+  // OpRegistrator mutex + map lookup for every custom op in the graph.
+  std::vector<sd::ops::DeclarableOp*> resolvedCustomOpBySerIdx(numSerialized, nullptr);
+  std::vector<uint8_t> resolvedCustomOpDoneBySerIdx(numSerialized, 0);
 
   // Capturability-aware two-wave hysteresis Kahn scheduler (mirrors Java
   // DynamicShapePlanCompiler::coalesceCapturableSchedule). Groups independent
@@ -449,7 +580,7 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   // fragmentation while strictly preserving all RAW and stateful/RNG/in-place
   // alias ordering constraints. Fast-exits untouched when there are <= 2
   // capturable/non-capturable transitions or any control-flow / tensor-array ops.
-  if (opNodes.size() == reachable.size() && opNodes.size() > 3) {
+  if (opNodes.size() == reachableCount && opNodes.size() > 3) {
     const size_t nNodes = opNodes.size();
     std::vector<uint8_t> nodeCapturable(nNodes, 1);
     std::vector<uint8_t> nodeBarrier(nNodes, 0);
@@ -457,12 +588,8 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     bool canCoalesce = true;
     for (size_t i = 0; i < nNodes; ++i) {
       const FlatNode* node = opNodes[i];
-      const auto normName = normalizeOpName(
-          node->opName() ? node->opName()->str()
-                         : (node->name() ? node->name()->str() : ""));
-      if (normName == "switch" || normName == "merge" || normName == "enter" ||
-          normName == "exit" || normName == "next_iteration" || normName == "loop_cond" ||
-          normName.rfind("tensorarray", 0) == 0 || normName.rfind("tensor_array", 0) == 0) {
+      const char* rawName = rawNodeOpNameCStr(node);
+      if (classifyControlFlowOpName(rawName) != CF_NONE || isTensorArrayOpName(rawName)) {
         canCoalesce = false;
         break;
       }
@@ -470,14 +597,15 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       uint64_t opTraits = 0;
       bool customWritesInput = false;
       if (node->opType() == OpType_CUSTOM) {
-        const std::string opNameStr = node->opName() ? node->opName()->str()
-            : (node->name() ? node->name()->str() : "");
-        auto* declOp = !opNameStr.empty()
-            ? sd::ops::OpRegistrator::getInstance().getOperation(opNameStr.c_str())
+        auto* declOp = (rawName[0] != '\0')
+            ? sd::ops::OpRegistrator::getInstance().getOperation(rawName)
             : nullptr;
         if (!declOp) {
           declOp = sd::ops::OpRegistrator::getInstance().getOperation(node->opNum());
         }
+        const int serIdx = serializedIndex.at(node);
+        resolvedCustomOpBySerIdx[serIdx] = declOp;
+        resolvedCustomOpDoneBySerIdx[serIdx] = 1;
         if (declOp != nullptr && declOp->getOpDescriptor() != nullptr) {
           const auto* desc = declOp->getOpDescriptor();
           opTraits = desc->getTraits64();
@@ -532,9 +660,11 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
         const FlatNode* node = opNodes[v];
         const int inputCount = inputCountFor(node);
         for (int inputIndex = 0; inputIndex < inputCount; ++inputIndex) {
-          const auto binding = resolveInput(node, inputIndex);
-          if (binding.producer == nullptr || binding.producer == node) continue;
-          auto pit = posMap.find(binding.producer);
+          int producerSerIdx = -1;
+          if (!resolveInputProducerIdx(node, inputIndex, producerSerIdx) || producerSerIdx < 0) continue;
+          const FlatNode* prodNode = serializedOpNodes[producerSerIdx];
+          if (prodNode == node) continue;
+          auto pit = posMap.find(prodNode);
           if (pit != posMap.end()) addEdge(pit->second, v);
         }
       }
@@ -557,7 +687,7 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
             if (inputIndex == 0) in0Key = key;
             varTouchers[key].push_back(i);
           }
-          const auto& outs = nodeOutputNames.at(node);
+          const auto& outs = nodeOutputNamesByIdx[serializedIndex.at(node)];
           for (size_t oi = 0; oi < outs.size(); ++oi) {
             const std::string outKey = "n:" + std::to_string(node->id()) + ":" + std::to_string(oi);
             varTouchers[outKey].push_back(i);
@@ -645,25 +775,28 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
 
   // ── Step 4: Build external input index map on first reachable use ─────────
   std::vector<std::string> externalInputKeys;
+  externalInputKeys.reserve(static_cast<size_t>(numSteps / 2 + 32));
   std::unordered_map<std::string, int> externalIndexMap;
+  externalIndexMap.reserve(static_cast<size_t>(numSteps + 64));
 
   auto addExternal = [&](const std::string& name) -> int {
     auto it = externalIndexMap.find(name);
     if (it != externalIndexMap.end()) return it->second;
     int idx = static_cast<int>(externalInputKeys.size());
     externalInputKeys.push_back(name);
-    externalIndexMap[name] = idx;
+    externalIndexMap.emplace(name, idx);
     return idx;
   };
 
   // ── Step 5: Assign output slot indices ────────────────────────────────────
   std::unordered_map<std::string, int> varToOutputSlot;
+  varToOutputSlot.reserve(static_cast<size_t>(numSteps) * 2 + 16);
   int totalOutputSlots = 0;
 
   for (int stepIdx = 0; stepIdx < numSteps; stepIdx++) {
     auto* node = opNodes[stepIdx];
-    for (const auto& name : nodeOutputNames.at(node)) {
-      varToOutputSlot[name] = totalOutputSlots;
+    for (const auto& name : nodeOutputNamesByIdx[serializedIndex.at(node)]) {
+      varToOutputSlot.emplace(name, totalOutputSlots);
       totalOutputSlots++;
     }
   }
@@ -707,23 +840,9 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     // Early control flow detection — CF ops are not registered as declarable ops
     // in OpRegistrator, so we must identify them before op resolution.
     {
-      auto normalized = normalizeOpName(slot.ident.opName);
-      slot.cf.controlFlowType = CF_NONE;
+      slot.cf.controlFlowType = classifyControlFlowOpName(slot.ident.opName.c_str());
       slot.cf.loopBackTarget = -1;
       slot.cf.loopRegionIndex = -1;
-      if (normalized == "switch") {
-        slot.cf.controlFlowType = CF_SWITCH;
-      } else if (normalized == "merge") {
-        slot.cf.controlFlowType = CF_MERGE;
-      } else if (normalized == "enter") {
-        slot.cf.controlFlowType = CF_ENTER;
-      } else if (normalized == "exit") {
-        slot.cf.controlFlowType = CF_EXIT;
-      } else if (normalized == "next_iteration") {
-        slot.cf.controlFlowType = CF_NEXT_ITERATION;
-      } else if (normalized == "loop_cond") {
-        slot.cf.controlFlowType = CF_LOOP_COND;
-      }
     }
 
     // Resolve op — legacy FlatGraph families carry an enum op number, not a
@@ -757,12 +876,17 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
           legacyOpIdentityHash(slot.legacy.legacyOpType, slot.legacy.legacyOpNum));
       slot.ident.opHash = slot.ident.op->getOpDescriptor()->getHash();
     } else if (slot.cf.controlFlowType == CF_NONE) {
-      if (!slot.ident.opName.empty()) {
-        slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(slot.ident.opName.c_str());
-      }
-      // Fallback to serialized hash for graphs that carry native hashes already.
-      if (!slot.ident.op) {
-        slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(serializedOpHash);
+      const int serIdx = serializedIndex.at(node);
+      if (slot.flags.isCustomOp && resolvedCustomOpDoneBySerIdx[serIdx]) {
+        slot.ident.op = resolvedCustomOpBySerIdx[serIdx];
+      } else {
+        if (!slot.ident.opName.empty()) {
+          slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(slot.ident.opName.c_str());
+        }
+        // Fallback to serialized hash for graphs that carry native hashes already.
+        if (!slot.ident.op) {
+          slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(serializedOpHash);
+        }
       }
       if (!slot.ident.op) {
         DSP_DIAG(COMPILE, "NativePlanCompiler: cannot resolve op hash=%lld name=%s",
@@ -858,7 +982,7 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
         slot.hasOpTrait(sd::ops::OP_TRAIT_VALUE_DEPENDENT_SHAPE);
 
     // Build output wiring from the same exact names used for dependency binding.
-    const auto& outputNames = nodeOutputNames.at(node);
+    const auto& outputNames = nodeOutputNamesByIdx[serializedIndex.at(node)];
     int numOutputs = static_cast<int>(outputNames.size());
     slot.wiring.numOutputs = numOutputs;
     slot.wiring.outputSlotIndices = new int[numOutputs];
@@ -1125,14 +1249,14 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       }
     }
 
-    // Build requested output slot set so we never mark in-place when the source
+    // Build dense requested output slot flags so we never mark in-place when the source
     // slot is a user-requested output. Without this, chains like mmul→add→sigmoid
     // all share the same buffer and the final op's values overwrite intermediates.
-    std::unordered_set<int> requestedOutputSlotSet;
+    std::vector<uint8_t> isRequestedOutputSlot(totalOutputSlots, 0);
     for (size_t ri = 0; ri < requestedOutputs.size(); ri++) {
       auto it = varToOutputSlot.find(requestedOutputs[ri]);
-      if (it != varToOutputSlot.end()) {
-        requestedOutputSlotSet.insert(it->second);
+      if (it != varToOutputSlot.end() && it->second >= 0 && it->second < totalOutputSlots) {
+        isRequestedOutputSlot[it->second] = 1;
       }
     }
 
@@ -1174,7 +1298,7 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       // Skip if this slot is already marked (e.g., from fusion pass)
       if (sl.isInPlaceFused()) continue;
       // Source slot is a user-requested output — must preserve its value
-      if (requestedOutputSlotSet.count(srcSlot)) continue;
+      if (isRequestedOutputSlot[srcSlot]) continue;
       // Skip ops that change dtype. The runtime in-place path validates dtype
       // match (line ~4130), but skipping at compile time avoids wasted attempts.
       // CAST, COMPARISON, and LOGICAL ops all produce a different dtype than input.
@@ -1210,8 +1334,8 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     for (int s = 0; s < numSteps; s++) {
       auto& sl = plan->slots_[s];
       int srcSlot = sl.inPlaceSourceSlot();
-      if (srcSlot < 0) continue;
-      if (requestedOutputSlotSet.count(srcSlot)) {
+      if (srcSlot < 0 || srcSlot >= totalOutputSlots) continue;
+      if (isRequestedOutputSlot[srcSlot]) {
         sl.disableInPlaceFusion();
         disabledForOutput++;
       }
@@ -1223,14 +1347,16 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
 
   // ── Step 6: Build release schedule ────────────────────────────────────────
   // Identify requested output slots
-  std::unordered_set<int> finalOutputSlots;
+  std::vector<uint8_t> isFinalOutputSlot(totalOutputSlots, 0);
   plan->numRequestedOutputs_ = static_cast<int>(requestedOutputs.size());
   plan->requestedOutputSlotIndices_ = new int[plan->numRequestedOutputs_];
   for (int i = 0; i < plan->numRequestedOutputs_; i++) {
     auto it = varToOutputSlot.find(requestedOutputs[i]);
     if (it != varToOutputSlot.end()) {
       plan->requestedOutputSlotIndices_[i] = it->second;
-      finalOutputSlots.insert(it->second);
+      if (it->second >= 0 && it->second < totalOutputSlots) {
+        isFinalOutputSlot[it->second] = 1;
+      }
       slotLastConsumerStep[it->second] = INT32_MAX;
     } else {
       delete plan;
@@ -1364,21 +1490,25 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   plan->computeSlotVariableDependency();
 
   plan->releaseAtStep_ = new int*[numSteps];
-  plan->releaseAtStepCounts_ = new int[numSteps];
+  plan->releaseAtStepCounts_ = new int[numSteps]();
 
-  for (int step = 0; step < numSteps; step++) {
-    std::vector<int> toRelease;
-    for (int slotIdx = 0; slotIdx < totalOutputSlots; slotIdx++) {
-      if (slotLastConsumerStep[slotIdx] == step && !finalOutputSlots.count(slotIdx)) {
-        toRelease.push_back(slotIdx);
-      }
+  // Two-pass O(numSteps + totalOutputSlots) scatter preserves exact ascending slotIdx
+  // order per step without the O(numSteps * totalOutputSlots) nested scan or per-step vectors.
+  for (int slotIdx = 0; slotIdx < totalOutputSlots; slotIdx++) {
+    const int step = slotLastConsumerStep[slotIdx];
+    if (step >= 0 && step < numSteps && !isFinalOutputSlot[slotIdx]) {
+      plan->releaseAtStepCounts_[step]++;
     }
-    plan->releaseAtStepCounts_[step] = static_cast<int>(toRelease.size());
-    if (!toRelease.empty()) {
-      plan->releaseAtStep_[step] = new int[toRelease.size()];
-      std::copy(toRelease.begin(), toRelease.end(), plan->releaseAtStep_[step]);
-    } else {
-      plan->releaseAtStep_[step] = nullptr;
+  }
+  std::vector<int> releaseWritePos(numSteps, 0);
+  for (int step = 0; step < numSteps; step++) {
+    const int count = plan->releaseAtStepCounts_[step];
+    plan->releaseAtStep_[step] = count > 0 ? new int[count] : nullptr;
+  }
+  for (int slotIdx = 0; slotIdx < totalOutputSlots; slotIdx++) {
+    const int step = slotLastConsumerStep[slotIdx];
+    if (step >= 0 && step < numSteps && !isFinalOutputSlot[slotIdx]) {
+      plan->releaseAtStep_[step][releaseWritePos[step]++] = slotIdx;
     }
   }
 

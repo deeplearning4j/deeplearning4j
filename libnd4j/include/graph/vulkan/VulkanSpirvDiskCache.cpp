@@ -814,11 +814,12 @@ bool loadFromDirImpl(const KernelArtifactLayout& layout,
     const auto found = fields.find(name);
     return found == fields.end() ? nullptr : &found->second;
   };
+  static const std::string kEmptyString;
   const std::string* digestField = field("contentDigest");
-  const std::string metaContentDigest = digestField != nullptr ? *digestField : std::string();
+  const std::string& metaContentDigest = digestField != nullptr ? *digestField : kEmptyString;
   const std::string* bindingsField = field("descriptorBindings");
   const bool bindingsPresent = bindingsField != nullptr;
-  const std::string metaBindings = bindingsPresent ? *bindingsField : std::string();
+  const std::string& metaBindings = bindingsPresent ? *bindingsField : kEmptyString;
   const bool denormMaskPresent = field("capsDenormPreserveMask") != nullptr;
   const bool signedZeroMaskPresent = field("capsSignedZeroInfNanPreserveMask") != nullptr;
   long long metaWords = -1;
