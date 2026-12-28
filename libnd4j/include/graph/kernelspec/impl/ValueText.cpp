@@ -136,44 +136,63 @@ inline bool deviceProfileTextEqual(const DeviceProfile& a, const DeviceProfile& 
   }
   return true;
 }
+inline char* appendIntBuf(char* dst, long long value) noexcept {
+  if (value >= 0 && value < 10) {
+    *dst++ = static_cast<char>('0' + value);
+    *dst++ = ' ';
+    return dst;
+  }
+  if (value >= 10 && value < 100) {
+    *dst++ = static_cast<char>('0' + (value / 10));
+    *dst++ = static_cast<char>('0' + (value % 10));
+    *dst++ = ' ';
+    return dst;
+  }
+  uint64_t mag = 0;
+  if (value < 0) {
+    *dst++ = '-';
+    mag = static_cast<uint64_t>(-(value + 1)) + 1ULL;
+  } else {
+    mag = static_cast<uint64_t>(value);
+  }
+  char tmp[20];
+  char* p = tmp + sizeof(tmp);
+  do {
+    *--p = static_cast<char>('0' + (mag % 10ULL));
+    mag /= 10ULL;
+  } while (mag != 0ULL);
+  const size_t digits = static_cast<size_t>((tmp + sizeof(tmp)) - p);
+  std::memcpy(dst, p, digits);
+  dst += digits;
+  *dst++ = ' ';
+  return dst;
+}
+
+inline char* appendRealBuf(char* dst, double value) noexcept {
+  uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  for (int i = 0; i < 16; ++i) {
+    *dst++ = kHexDigits[(bits >> ((15 - i) * 4)) & 0xF];
+  }
+  *dst++ = ' ';
+  return dst;
+}
 }  // namespace
 
 // ── ValueTextWriter ─────────────────────────────────────────────────────────
 
 void ValueTextWriter::integer(long long value) {
-  if (value >= 0 && value < 10) {
-    char buf[2] = {static_cast<char>('0' + value), ' '};
-    _out.append(buf, 2);
-    return;
-  }
+  if (_out.empty() && _out.capacity() < 256u) _out.reserve(256u);
   char buf[24];
-  char* end = buf + sizeof(buf);
-  char* p = end;
-  *--p = ' ';
-  uint64_t mag = 0;
-  const bool neg = value < 0;
-  if (neg) {
-    mag = static_cast<uint64_t>(-(value + 1)) + 1ULL;
-  } else {
-    mag = static_cast<uint64_t>(value);
-  }
-  do {
-    *--p = static_cast<char>('0' + (mag % 10ULL));
-    mag /= 10ULL;
-  } while (mag != 0ULL);
-  if (neg) *--p = '-';
-  _out.append(p, static_cast<size_t>(end - p));
+  char* end = appendIntBuf(buf, value);
+  _out.append(buf, static_cast<size_t>(end - buf));
 }
 
 void ValueTextWriter::real(double value) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &value, sizeof(bits));
+  if (_out.empty() && _out.capacity() < 256u) _out.reserve(256u);
   char buf[17];
-  for (int i = 0; i < 16; ++i) {
-    buf[i] = kHexDigits[(bits >> ((15 - i) * 4)) & 0xF];
-  }
-  buf[16] = ' ';
-  _out.append(buf, 17);
+  char* end = appendRealBuf(buf, value);
+  _out.append(buf, static_cast<size_t>(end - buf));
 }
 
 void ValueTextWriter::text(const std::string& value) {
@@ -191,33 +210,71 @@ void ValueTextWriter::text(const std::string& value) {
 }
 
 void ValueTextWriter::types(const std::vector<DataType>& values) {
-  integer(static_cast<long long>(values.size()));
-  for (DataType type : values) integer(static_cast<long long>(type));
+  if (_out.empty() && _out.capacity() < 256u) _out.reserve(256u);
+  char buf[256];
+  char* p = appendIntBuf(buf, static_cast<long long>(values.size()));
+  for (DataType type : values) {
+    if (static_cast<size_t>(p - buf) > sizeof(buf) - 24u) {
+      _out.append(buf, static_cast<size_t>(p - buf));
+      p = buf;
+    }
+    p = appendIntBuf(p, static_cast<long long>(type));
+  }
+  _out.append(buf, static_cast<size_t>(p - buf));
 }
 
 void ValueTextWriter::operand(const SlotOperand& operand) {
-  integer(static_cast<long long>(operand.role));
-  integer(static_cast<long long>(operand.type));
+  if (_out.empty() && _out.capacity() < 256u) _out.reserve(256u);
+  // Batch all fixed scalar/shape/stride fields into one stack buffer append
+  // (eliminates ~20 out-of-line basic_string::append calls per operand).
+  char buf[512];
+  char* p = buf;
+  auto flushIfNeeded = [&](size_t need) {
+    if (static_cast<size_t>(p - buf) + need > sizeof(buf)) {
+      _out.append(buf, static_cast<size_t>(p - buf));
+      p = buf;
+    }
+  };
+  p = appendIntBuf(p, static_cast<long long>(operand.role));
+  p = appendIntBuf(p, static_cast<long long>(operand.type));
   // A storage view's real array dtype; type is then the equal-width integer view (SlotOperand::liveType).
-  integer(static_cast<long long>(operand.liveType));
-  integer(static_cast<long long>(operand.shape.size()));
-  for (LongType extent : operand.shape) integer(extent);
-  integer(static_cast<long long>(operand.strides.size()));
-  for (LongType stride : operand.strides) integer(stride);
-  integer(static_cast<long long>(operand.order));
-  integer(static_cast<long long>(operand.quantFormat));
-  flag(operand.flaggedEmpty);
-  flag(operand.valuesKnown);
-  flag(operand.valuesKeyed);
-  flag(operand.valuesPending);
-  flag(operand.keyedRangeKnown);
-  real(operand.keyedMin);
-  real(operand.keyedMax);
-  integer(static_cast<long long>(operand.values.size()));
-  for (double value : operand.values) real(value);
+  p = appendIntBuf(p, static_cast<long long>(operand.liveType));
+  p = appendIntBuf(p, static_cast<long long>(operand.shape.size()));
+  for (LongType extent : operand.shape) {
+    flushIfNeeded(24u);
+    p = appendIntBuf(p, extent);
+  }
+  flushIfNeeded(24u);
+  p = appendIntBuf(p, static_cast<long long>(operand.strides.size()));
+  for (LongType stride : operand.strides) {
+    flushIfNeeded(24u);
+    p = appendIntBuf(p, stride);
+  }
+  flushIfNeeded(136u);
+  p = appendIntBuf(p, static_cast<long long>(operand.order));
+  p = appendIntBuf(p, static_cast<long long>(operand.quantFormat));
+  *p++ = operand.flaggedEmpty ? '1' : '0';
+  *p++ = ' ';
+  *p++ = operand.valuesKnown ? '1' : '0';
+  *p++ = ' ';
+  *p++ = operand.valuesKeyed ? '1' : '0';
+  *p++ = ' ';
+  *p++ = operand.valuesPending ? '1' : '0';
+  *p++ = ' ';
+  *p++ = operand.keyedRangeKnown ? '1' : '0';
+  *p++ = ' ';
+  p = appendRealBuf(p, operand.keyedMin);
+  p = appendRealBuf(p, operand.keyedMax);
+  p = appendIntBuf(p, static_cast<long long>(operand.values.size()));
+  for (double value : operand.values) {
+    flushIfNeeded(17u);
+    p = appendRealBuf(p, value);
+  }
   // The plan wiring identity (SlotOperand::id): >= 0 a producing slot's flat output index, < 0 external input
   // -(id + 1), SlotOperand::kUnwiredOperand when none.
-  integer(static_cast<long long>(operand.id));
+  flushIfNeeded(24u);
+  p = appendIntBuf(p, static_cast<long long>(operand.id));
+  _out.append(buf, static_cast<size_t>(p - buf));
 }
 
 void ValueTextWriter::operands(const std::vector<SlotOperand>& operands) {
@@ -226,17 +283,27 @@ void ValueTextWriter::operands(const std::vector<SlotOperand>& operands) {
 }
 
 void ValueTextWriter::flags(const graph::SlotFlags& flags) {
-  for (bool value : {flags.outputShapeDependsOnInputValues, flags.needsIntLongSync, flags.isCustomOp,
-                     flags.inPlaceFused, flags.isDynamicShape})
-    flag(value);
-  integer(flags.inPlaceFusedInputIdx);
-  integer(flags.priorOutputInputs);
-  integer(flags.ltEpilogueType);
-  integer(flags.ltEpilogueBiasSourceIdx);
-  integer(flags.structuralIArgCount);
+  char buf[224];
+  char* p = buf;
+  *p++ = flags.outputShapeDependsOnInputValues ? '1' : '0';
+  *p++ = ' ';
+  *p++ = flags.needsIntLongSync ? '1' : '0';
+  *p++ = ' ';
+  *p++ = flags.isCustomOp ? '1' : '0';
+  *p++ = ' ';
+  *p++ = flags.inPlaceFused ? '1' : '0';
+  *p++ = ' ';
+  *p++ = flags.isDynamicShape ? '1' : '0';
+  *p++ = ' ';
+  p = appendIntBuf(p, flags.inPlaceFusedInputIdx);
+  p = appendIntBuf(p, flags.priorOutputInputs);
+  p = appendIntBuf(p, flags.ltEpilogueType);
+  p = appendIntBuf(p, flags.ltEpilogueBiasSourceIdx);
+  p = appendIntBuf(p, flags.structuralIArgCount);
   // The chain's full epilogue (EpiloguePlanRecord), every field.
-  integer(flags.ltEpilogueResidualSourceIdx);
-  integer(flags.ltEpilogueMember);
+  p = appendIntBuf(p, flags.ltEpilogueResidualSourceIdx);
+  p = appendIntBuf(p, flags.ltEpilogueMember);
+  _out.append(buf, static_cast<size_t>(p - buf));
   const EpiloguePlanRecord& e = flags.ltEpilogue;
   if (isDefaultEpilogue(e)) {
     static const std::string kDefaultEpilogueText = []() {
@@ -380,28 +447,64 @@ void ValueTextWriter::device(const DeviceProfile& device) {
 
 void ValueTextWriter::slot(const SlotDescriptor& slot) {
   if (_out.capacity() < _out.size() + 2048u) _out.reserve(_out.size() + 2048u);
-  integer(slot.opHash);
-  integer(slot.legacyFamily);
-  integer(slot.legacyOpNum);
+  {
+    char hdr[80];
+    char* p = appendIntBuf(hdr, slot.opHash);
+    p = appendIntBuf(p, slot.legacyFamily);
+    p = appendIntBuf(p, slot.legacyOpNum);
+    _out.append(hdr, static_cast<size_t>(p - hdr));
+  }
   text(slot.opName);
   // A caller-resolved row has no (opHash, legacy) identity to re-derive it from, so the text names it;
   // resolvedRowByName restores the pointer.
-  text(slot.resolvedRow != nullptr ? slot.resolvedRow->name : std::string());
+  if (slot.resolvedRow != nullptr) {
+    text(slot.resolvedRow->name);
+  } else {
+    _out.append("s ", 2u);
+  }
   operands(slot.inputs);
   operands(slot.outputs);
-  integer(static_cast<long long>(slot.optionalOutputs.size()));
-  for (uint8_t value : slot.optionalOutputs) integer(value);
-  integer(static_cast<long long>(slot.sameInputViews.size()));
-  for (const auto& views : slot.sameInputViews) {
-    integer(views.first);
-    integer(views.second);
+  {
+    char buf[256];
+    char* p = buf;
+    auto flushIfNeeded = [&](size_t need) {
+      if (static_cast<size_t>(p - buf) + need > sizeof(buf)) {
+        _out.append(buf, static_cast<size_t>(p - buf));
+        p = buf;
+      }
+    };
+    p = appendIntBuf(p, static_cast<long long>(slot.optionalOutputs.size()));
+    for (uint8_t value : slot.optionalOutputs) {
+      flushIfNeeded(8u);
+      p = appendIntBuf(p, value);
+    }
+    flushIfNeeded(24u);
+    p = appendIntBuf(p, static_cast<long long>(slot.sameInputViews.size()));
+    for (const auto& views : slot.sameInputViews) {
+      flushIfNeeded(48u);
+      p = appendIntBuf(p, views.first);
+      p = appendIntBuf(p, views.second);
+    }
+    flushIfNeeded(24u);
+    p = appendIntBuf(p, static_cast<long long>(slot.iArgs.size()));
+    for (LongType value : slot.iArgs) {
+      flushIfNeeded(24u);
+      p = appendIntBuf(p, value);
+    }
+    flushIfNeeded(24u);
+    p = appendIntBuf(p, static_cast<long long>(slot.tArgs.size()));
+    for (double value : slot.tArgs) {
+      flushIfNeeded(17u);
+      p = appendRealBuf(p, value);
+    }
+    flushIfNeeded(24u);
+    p = appendIntBuf(p, static_cast<long long>(slot.bArgs.size()));
+    for (uint8_t value : slot.bArgs) {
+      flushIfNeeded(8u);
+      p = appendIntBuf(p, value);
+    }
+    _out.append(buf, static_cast<size_t>(p - buf));
   }
-  integer(static_cast<long long>(slot.iArgs.size()));
-  for (LongType value : slot.iArgs) integer(value);
-  integer(static_cast<long long>(slot.tArgs.size()));
-  for (double value : slot.tArgs) real(value);
-  integer(static_cast<long long>(slot.bArgs.size()));
-  for (uint8_t value : slot.bArgs) integer(value);
   types(slot.dArgs);
   integer(static_cast<long long>(slot.sArgs.size()));
   for (const std::string& value : slot.sArgs) text(value);
@@ -409,7 +512,11 @@ void ValueTextWriter::slot(const SlotDescriptor& slot) {
   fusedChain(slot.fusedChain);
   integer(static_cast<long long>(slot.opTraits));
   device(slot.device);
-  text(slot.rejection);
+  if (!slot.rejection.empty()) {
+    text(slot.rejection);
+  } else {
+    _out.append("s ", 2u);
+  }
 }
 
 std::string ValueTextWriter::str() const {

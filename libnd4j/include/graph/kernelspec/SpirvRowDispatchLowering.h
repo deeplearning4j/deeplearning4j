@@ -25,18 +25,60 @@ constexpr const char* kSpirvRowDispatchStageAttr = "nd4j.row_dispatch_stage";
 inline std::string spirvRowDispatchCarrier(
     const std::vector<std::string>& argumentTypes,
     const std::string& encodedDispatch, size_t stage) {
-  std::string module = "module {\n  func.func @main(";
+  auto formatUint = [](size_t v, char* end) noexcept -> char* {
+    char* p = end;
+    do {
+      *--p = static_cast<char>('0' + (v % 10u));
+      v /= 10u;
+    } while (v != 0u);
+    return p;
+  };
+  static constexpr char kPrefix[] = "module {\n  func.func @main(";
+  static constexpr char kMid[] =
+      ") {\n    \"scf.execute_region\"() ({\n      \"scf.yield\"() : () -> ()\n    }) {";
+  static constexpr char kAttrEq[] = " = \"";
+  static constexpr char kAttrSep[] = "\", ";
+  static constexpr char kStageEq[] = " = ";
+  static constexpr char kSuffix[] = " : i64} : () -> ()\n    return\n  }\n}\n";
+  // Exact byte lengths of the constant attribute names (matches kSpirvRowDispatchAttr / kSpirvRowDispatchStageAttr).
+  static constexpr size_t kAttrLen = sizeof("nd4j.row_dispatch") - 1u;
+  static constexpr size_t kStageAttrLen = sizeof("nd4j.row_dispatch_stage") - 1u;
+
+  size_t totalBytes = (sizeof(kPrefix) - 1u) + (sizeof(kMid) - 1u) +
+                      kAttrLen + (sizeof(kAttrEq) - 1u) + encodedDispatch.size() +
+                      (sizeof(kAttrSep) - 1u) + kStageAttrLen +
+                      (sizeof(kStageEq) - 1u) + 20u + (sizeof(kSuffix) - 1u);
   for (size_t i = 0; i < argumentTypes.size(); ++i) {
     if (argumentTypes[i].empty()) return {};
-    module += (i > 0 ? ", %arg" : "%arg") + std::to_string(i) +
-              ": memref<" + argumentTypes[i] + ">";
+    totalBytes += 18u + argumentTypes[i].size();
   }
-  module += ") {\n    \"scf.execute_region\"() ({\n      \"scf.yield\"() : () -> ()\n    }) {";
-  module += std::string(kSpirvRowDispatchAttr) + " = \"" +
-            encodedDispatch + "\", ";
-  module += std::string(kSpirvRowDispatchStageAttr) + " = " +
-            std::to_string(stage) + " : i64} : () -> ()\n";
-  module += "    return\n  }\n}\n";
+
+  std::string module;
+  module.reserve(totalBytes);
+  module.append(kPrefix, sizeof(kPrefix) - 1u);
+  char numBuf[24];
+  for (size_t i = 0; i < argumentTypes.size(); ++i) {
+    if (i > 0) {
+      module.append(", %arg", 6u);
+    } else {
+      module.append("%arg", 4u);
+    }
+    char* p = formatUint(i, numBuf + sizeof(numBuf));
+    module.append(p, static_cast<size_t>((numBuf + sizeof(numBuf)) - p));
+    module.append(": memref<", 9u);
+    module.append(argumentTypes[i]);
+    module.push_back('>');
+  }
+  module.append(kMid, sizeof(kMid) - 1u);
+  module.append(kSpirvRowDispatchAttr, kAttrLen);
+  module.append(kAttrEq, sizeof(kAttrEq) - 1u);
+  module.append(encodedDispatch);
+  module.append(kAttrSep, sizeof(kAttrSep) - 1u);
+  module.append(kSpirvRowDispatchStageAttr, kStageAttrLen);
+  module.append(kStageEq, sizeof(kStageEq) - 1u);
+  char* sp = formatUint(stage, numBuf + sizeof(numBuf));
+  module.append(sp, static_cast<size_t>((numBuf + sizeof(numBuf)) - sp));
+  module.append(kSuffix, sizeof(kSuffix) - 1u);
   return module;
 }
 
