@@ -340,13 +340,192 @@ bool stagingStorageMatches(NDArray* staging, NDArray* source) {
       shape::shapeEquals(staging->shapeInfo(), source->shapeInfo()) &&
       shape::strideEquals(staging->shapeInfo(), source->shapeInfo());
 }
-thread_local const std::vector<bool>* tlPrecomputedReadHere = nullptr;
-struct ScopedPrecomputedReadHere {
-  const std::vector<bool>* prev = nullptr;
-  explicit ScopedPrecomputedReadHere(const std::vector<bool>* mask) : prev(tlPrecomputedReadHere) {
-    tlPrecomputedReadHere = mask;
+struct LocalMirrorList {
+  enum : size_t { kInlineCap = 16 };
+  StagingHostMirrorEntry inlineItems[kInlineCap];
+  size_t inlineCount = 0;
+  std::vector<StagingHostMirrorEntry> overflow;
+
+  bool empty() const noexcept { return inlineCount == 0 && overflow.empty(); }
+
+  void loadFrom(const std::vector<StagingHostMirrorEntry>& src) {
+    inlineCount = 0;
+    overflow.clear();
+    const size_t n = src.size();
+    const size_t takeInline = std::min<size_t>(n, kInlineCap);
+    for (size_t i = 0; i < takeInline; ++i) inlineItems[i] = src[i];
+    inlineCount = takeInline;
+    if (n > kInlineCap) {
+      overflow.assign(src.begin() + static_cast<std::ptrdiff_t>(kInlineCap), src.end());
+    }
   }
-  ~ScopedPrecomputedReadHere() { tlPrecomputedReadHere = prev; }
+
+  const StagingHostMirrorEntry* find(int idx) const noexcept {
+    for (size_t i = 0; i < inlineCount; ++i) {
+      if (inlineItems[i].index == idx) return &inlineItems[i];
+    }
+    for (const auto& e : overflow) {
+      if (e.index == idx) return &e;
+    }
+    return nullptr;
+  }
+
+  void upsert(const StagingHostMirrorEntry& entry) {
+    for (size_t i = 0; i < inlineCount; ++i) {
+      if (inlineItems[i].index == entry.index) {
+        inlineItems[i] = entry;
+        return;
+      }
+    }
+    for (auto& e : overflow) {
+      if (e.index == entry.index) {
+        e = entry;
+        return;
+      }
+    }
+    if (inlineCount < kInlineCap) {
+      inlineItems[inlineCount++] = entry;
+    } else {
+      overflow.push_back(entry);
+    }
+  }
+
+  bool erase(int idx) noexcept {
+    for (size_t i = 0; i < inlineCount; ++i) {
+      if (inlineItems[i].index == idx) {
+        inlineItems[i] = inlineItems[--inlineCount];
+        return true;
+      }
+    }
+    for (size_t i = 0; i < overflow.size(); ++i) {
+      if (overflow[i].index == idx) {
+        overflow[i] = overflow.back();
+        overflow.pop_back();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void clear() noexcept {
+    inlineCount = 0;
+    overflow.clear();
+  }
+};
+
+struct VerifiedStagingAddrEntry {
+  int index = -1;
+  void* address = nullptr;
+};
+
+struct VerifiedStagingAddrList {
+  enum : size_t { kInlineCap = 16 };
+  VerifiedStagingAddrEntry inlineItems[kInlineCap];
+  size_t inlineCount = 0;
+  std::vector<VerifiedStagingAddrEntry> overflow;
+
+  const VerifiedStagingAddrEntry* find(int idx) const noexcept {
+    for (size_t i = 0; i < inlineCount; ++i) {
+      if (inlineItems[i].index == idx) return &inlineItems[i];
+    }
+    for (const auto& e : overflow) {
+      if (e.index == idx) return &e;
+    }
+    return nullptr;
+  }
+
+  void insertUnique(int idx, void* addr) {
+    if (inlineCount < kInlineCap) {
+      inlineItems[inlineCount++] = {idx, addr};
+    } else {
+      overflow.push_back({idx, addr});
+    }
+  }
+
+  void clear() noexcept {
+    inlineCount = 0;
+    overflow.clear();
+  }
+};
+
+struct VulkanExecStagingVarStamp {
+  int index = -1;
+  NDArray* rawArr = nullptr;
+  DataBuffer* rawDb = nullptr;
+  void* rawSpecial = nullptr;
+  uint64_t rawContentGen = 0;
+  LongType rawWriteTick = 0;
+  bool rawPrimaryActual = false;
+  bool rawSpecialActual = false;
+  NDArray* stagingArr = nullptr;
+  DataBuffer* stagingDb = nullptr;
+  void* stagingSpecial = nullptr;
+  LongType stagingWriteTick = 0;
+};
+
+struct VulkanExecStagingStamp {
+  const NativeDynamicShapePlan* plan = nullptr;
+  int executeCount = -1;
+  int deviceId = -1;
+  const VulkanExecutionStream* stream = nullptr;
+  const NDArray* const* rawExternals = nullptr;
+  int numExt = 0;
+  std::vector<VulkanExecStagingVarStamp> vars;
+};
+
+// Single consolidated TLS block for pre-replay staging on Android emutls
+// (replaces 3 separate thread_local globals with 1 __emutls_get_address lookup per token).
+struct VulkanPreReplayTls {
+  const std::vector<bool>* precomputedReadHere = nullptr;
+  VulkanExecutionStream* preResolvedStream = nullptr;
+  int preResolvedDevice = -1;
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slots = nullptr;
+  int numSlots = 0;
+  int numExt = 0;
+  int device = -1;
+  size_t varCount = 0;
+  bool frozen = false;
+  uint64_t resetEpoch = 0;
+  std::shared_ptr<const std::vector<bool>> ownedReadHere;
+  std::vector<int> readHereVarIndices;
+  std::vector<int> stageableIndices;
+  LocalMirrorList mirrors;
+  VerifiedStagingAddrList verifiedStaging;
+  size_t verifiedPrevMapSize = 0;
+  VulkanExecStagingStamp execStamp;
+};
+
+VulkanPreReplayTls& tlVulkanPreReplay() {
+  static thread_local VulkanPreReplayTls state;
+  return state;
+}
+
+std::atomic<bool> g_anyExecStagingStampSet{false};
+
+struct ScopedPrecomputedReadHere {
+  VulkanPreReplayTls& tls;
+  const std::vector<bool>* prev = nullptr;
+  explicit ScopedPrecomputedReadHere(const std::vector<bool>* mask)
+      : tls(tlVulkanPreReplay()), prev(tls.precomputedReadHere) {
+    tls.precomputedReadHere = mask;
+  }
+  ~ScopedPrecomputedReadHere() { tls.precomputedReadHere = prev; }
+};
+
+struct ScopedPreResolvedExecContext {
+  VulkanPreReplayTls& tls;
+  VulkanExecutionStream* prevStream;
+  int prevDevice;
+  ScopedPreResolvedExecContext(VulkanPreReplayTls& t, VulkanExecutionStream* s, int d)
+      : tls(t), prevStream(t.preResolvedStream), prevDevice(t.preResolvedDevice) {
+    tls.preResolvedStream = s;
+    tls.preResolvedDevice = d;
+  }
+  ~ScopedPreResolvedExecContext() {
+    tls.preResolvedStream = prevStream;
+    tls.preResolvedDevice = prevDevice;
+  }
 };
 std::shared_ptr<const std::vector<bool>> cachedExternalsReadOnDevice(
     const NativeDynamicShapePlan* plan, const NativeSlot* slots, int numSlots,
@@ -2091,6 +2270,61 @@ std::string NativeDynamicShapePlan::platformRetireAfterStream(const DataBuffer* 
   return {};
 }
 
+namespace {
+void refreshPreReplayTlsCache(
+    VulkanPreReplayTls& tls,
+    const NativeDynamicShapePlan* plan,
+    const NativeSlot* slots,
+    int numSlots,
+    int numExt,
+    int device,
+    const std::vector<int>& cachedVarIndices,
+    bool planFrozen,
+    uint64_t curResetEpoch,
+    const std::vector<bool>* precomputedReadHere,
+    const std::function<bool(int)>& isWrittenInPlace) {
+  if (tls.plan == plan && tls.slots == slots && tls.numSlots == numSlots &&
+      tls.numExt == numExt && tls.device == device &&
+      tls.varCount == cachedVarIndices.size() &&
+      tls.frozen == planFrozen && tls.resetEpoch == curResetEpoch &&
+      ((precomputedReadHere != nullptr && static_cast<int>(precomputedReadHere->size()) >= numExt) ||
+       tls.ownedReadHere != nullptr)) {
+    return;
+  }
+  tls.plan = plan;
+  tls.slots = slots;
+  tls.numSlots = numSlots;
+  tls.numExt = numExt;
+  tls.device = device;
+  tls.varCount = cachedVarIndices.size();
+  tls.frozen = planFrozen;
+  tls.resetEpoch = curResetEpoch;
+  tls.mirrors.clear();
+  tls.verifiedStaging.clear();
+  tls.verifiedPrevMapSize = 0;
+  if (precomputedReadHere != nullptr && static_cast<int>(precomputedReadHere->size()) >= numExt) {
+    tls.ownedReadHere.reset();
+  } else {
+    tls.ownedReadHere = cachedExternalsReadOnDevice(plan, slots, numSlots, numExt, device);
+  }
+  const std::vector<bool>& readHere =
+      (precomputedReadHere != nullptr && static_cast<int>(precomputedReadHere->size()) >= numExt)
+          ? *precomputedReadHere
+          : *tls.ownedReadHere;
+  tls.readHereVarIndices.clear();
+  tls.readHereVarIndices.reserve(cachedVarIndices.size());
+  tls.stageableIndices.clear();
+  tls.stageableIndices.reserve(cachedVarIndices.size());
+  for (int index : cachedVarIndices) {
+    if (index < 0 || index >= numExt) continue;
+    if (!readHere[static_cast<size_t>(index)]) continue;
+    tls.readHereVarIndices.push_back(index);
+    if (planFrozen && isWrittenInPlace(index)) continue;
+    tls.stageableIndices.push_back(index);
+  }
+}
+}  // namespace
+
 DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     NDArray** externalArrays, int numExt, void* stream) {
   if (externalArrays == nullptr || numExt <= 0 ||
@@ -2102,10 +2336,17 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     stagingMaintainedThisExec_ = false;
     return {nullptr, status, 0, false};
   };
-  auto* executionStream = resolveExecutionStream(stream);
+  VulkanPreReplayTls& tlsStaging = tlVulkanPreReplay();
+  auto* executionStream =
+      (tlsStaging.preResolvedStream != nullptr &&
+       static_cast<void*>(tlsStaging.preResolvedStream) == stream)
+          ? tlsStaging.preResolvedStream
+          : resolveExecutionStream(stream);
   if (executionStream == nullptr) return fail(DspStagingSyncStatus::SYNCHRONIZATION_FAILED);
 
-  const int device = VulkanDeviceManager::currentDeviceId();
+  const int device = (tlsStaging.preResolvedDevice >= 0)
+                         ? tlsStaging.preResolvedDevice
+                         : VulkanDeviceManager::currentDeviceId();
   NDArray** stagingTable = nullptr;
   try {
     stagingTable = stagingTableFor(device, std::max(numExt, numExternalInputs_),
@@ -2128,13 +2369,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   activeStagingBuffers_ = stagingTable;
   std::memcpy(effectiveExternals_, externalArrays,
               sizeof(NDArray*) * static_cast<size_t>(numExt));
-  std::shared_ptr<const std::vector<bool>> ownedReadHere;
-  const std::vector<bool>* readHerePtr = tlPrecomputedReadHere;
-  if (readHerePtr == nullptr || static_cast<int>(readHerePtr->size()) < numExt) {
-    ownedReadHere = cachedExternalsReadOnDevice(this, slots_, numSlots_, numExt, device);
-    readHerePtr = ownedReadHere.get();
-  }
-  const std::vector<bool>& readHere = *readHerePtr;
 
   // The staging copy refreshes only the device side, and syncToPrimary skips
   // D2H while replay is active, so a host reader of the replica (an op that
@@ -2168,117 +2402,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     }
   }
 
-  // Stack-inline mirror snapshot (typically 4-6 scalar inputs) eliminates per-token
-  // unordered_map node heap allocations/frees while keeping the single batched mutex lock.
-  struct LocalMirrorList {
-    enum : size_t { kInlineCap = 16 };
-    StagingHostMirrorEntry inlineItems[kInlineCap];
-    size_t inlineCount = 0;
-    std::vector<StagingHostMirrorEntry> overflow;
-
-    bool empty() const noexcept { return inlineCount == 0 && overflow.empty(); }
-
-    void loadFrom(const std::vector<StagingHostMirrorEntry>& src) {
-      inlineCount = 0;
-      overflow.clear();
-      const size_t n = src.size();
-      const size_t takeInline = std::min<size_t>(n, kInlineCap);
-      for (size_t i = 0; i < takeInline; ++i) inlineItems[i] = src[i];
-      inlineCount = takeInline;
-      if (n > kInlineCap) {
-        overflow.assign(src.begin() + static_cast<std::ptrdiff_t>(kInlineCap), src.end());
-      }
-    }
-
-    const StagingHostMirrorEntry* find(int idx) const noexcept {
-      for (size_t i = 0; i < inlineCount; ++i) {
-        if (inlineItems[i].index == idx) return &inlineItems[i];
-      }
-      for (const auto& e : overflow) {
-        if (e.index == idx) return &e;
-      }
-      return nullptr;
-    }
-
-    void upsert(const StagingHostMirrorEntry& entry) {
-      for (size_t i = 0; i < inlineCount; ++i) {
-        if (inlineItems[i].index == entry.index) {
-          inlineItems[i] = entry;
-          return;
-        }
-      }
-      for (auto& e : overflow) {
-        if (e.index == entry.index) {
-          e = entry;
-          return;
-        }
-      }
-      if (inlineCount < kInlineCap) {
-        inlineItems[inlineCount++] = entry;
-      } else {
-        overflow.push_back(entry);
-      }
-    }
-
-    bool erase(int idx) noexcept {
-      for (size_t i = 0; i < inlineCount; ++i) {
-        if (inlineItems[i].index == idx) {
-          inlineItems[i] = inlineItems[--inlineCount];
-          return true;
-        }
-      }
-      for (size_t i = 0; i < overflow.size(); ++i) {
-        if (overflow[i].index == idx) {
-          overflow[i] = overflow.back();
-          overflow.pop_back();
-          return true;
-        }
-      }
-      return false;
-    }
-
-    void clear() noexcept {
-      inlineCount = 0;
-      overflow.clear();
-    }
-  };
-  struct TlsStagingState {
-    const NativeDynamicShapePlan* plan = nullptr;
-    const NativeSlot* slots = nullptr;
-    int numSlots = 0;
-    int numExt = 0;
-    int device = -1;
-    size_t varCount = 0;
-    bool frozen = false;
-    uint64_t resetEpoch = 0;
-    std::vector<int> stageableIndices;
-    LocalMirrorList mirrors;
-  };
-  static thread_local TlsStagingState tlsStaging;
   const uint64_t curResetEpoch = g_stagingMirrorResetEpoch.load(std::memory_order_acquire);
   const bool planFrozen = planLifecycle_.isInFrozenOrReplayState();
-  if (tlsStaging.plan != this || tlsStaging.slots != slots_ || tlsStaging.numSlots != numSlots_ ||
-      tlsStaging.numExt != numExt || tlsStaging.device != device ||
-      tlsStaging.varCount != cachedVariableExtIndices_.size() ||
-      tlsStaging.frozen != planFrozen || tlsStaging.resetEpoch != curResetEpoch) {
-    tlsStaging.plan = this;
-    tlsStaging.slots = slots_;
-    tlsStaging.numSlots = numSlots_;
-    tlsStaging.numExt = numExt;
-    tlsStaging.device = device;
-    tlsStaging.varCount = cachedVariableExtIndices_.size();
-    tlsStaging.frozen = planFrozen;
-    tlsStaging.resetEpoch = curResetEpoch;
-    tlsStaging.mirrors.clear();
-    tlsStaging.stageableIndices.clear();
-    tlsStaging.stageableIndices.reserve(cachedVariableExtIndices_.size());
-    for (int index : cachedVariableExtIndices_) {
-      if (index < 0 || index >= numExt) continue;
-      if (!readHere[static_cast<size_t>(index)]) continue;
-      if (planFrozen && isExternalInputWrittenInPlace(index)) continue;
-      tlsStaging.stageableIndices.push_back(index);
-    }
-  }
+  refreshPreReplayTlsCache(
+      tlsStaging, this, slots_, numSlots_, numExt, device,
+      cachedVariableExtIndices_, planFrozen, curResetEpoch,
+      tlsStaging.precomputedReadHere,
+      [this](int idx) { return isExternalInputWrittenInPlace(idx); });
   LocalMirrorList& localMirrors = tlsStaging.mirrors;
   bool hasLocalMirrors = !localMirrors.empty();
   bool localMirrorsDirty = false;
@@ -2486,40 +2616,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   return {effectiveExternals_, DspStagingSyncStatus::SUCCESS, 0, true};
 }
 
-namespace {
-struct VulkanExecStagingVarStamp {
-  int index = -1;
-  NDArray* rawArr = nullptr;
-  DataBuffer* rawDb = nullptr;
-  void* rawSpecial = nullptr;
-  uint64_t rawContentGen = 0;
-  LongType rawWriteTick = 0;
-  bool rawPrimaryActual = false;
-  bool rawSpecialActual = false;
-  NDArray* stagingArr = nullptr;
-  DataBuffer* stagingDb = nullptr;
-  void* stagingSpecial = nullptr;
-  LongType stagingWriteTick = 0;
-};
-
-struct VulkanExecStagingStamp {
-  const NativeDynamicShapePlan* plan = nullptr;
-  int executeCount = -1;
-  int deviceId = -1;
-  const VulkanExecutionStream* stream = nullptr;
-  const NDArray* const* rawExternals = nullptr;
-  int numExt = 0;
-  std::vector<VulkanExecStagingVarStamp> vars;
-};
-
-std::atomic<bool> g_anyExecStagingStampSet{false};
-
-VulkanExecStagingStamp& tlVulkanExecStagingStamp() {
-  static thread_local VulkanExecStagingStamp stamp;
-  return stamp;
-}
-}  // namespace
-
 DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     NDArray** externalArrays, int numExt, void* stream, const char* diagTag) {
   if (numExt <= 0) return {externalArrays, DspStagingSyncStatus::NOT_REQUIRED, 0, false};
@@ -2534,6 +2630,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   VulkanExecutionStreamGuard guard(executionStream);
 
   const int currentDevice = VulkanDeviceManager::currentDeviceId();
+  VulkanPreReplayTls& tls = tlVulkanPreReplay();
 
   // Intra-execute() fast path: dispatchSegment() calls performPreReplaySync()
   // before every segment (e.g. ~284 times per Piper sentence). Once Segment 0
@@ -2551,7 +2648,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       activeStagingBuffers_ != nullptr &&
       activeStagingDevice_ == currentDevice &&
       !cachedVariableExtIndices_.empty()) {
-    const auto& stamp = tlVulkanExecStagingStamp();
+    const auto& stamp = tls.execStamp;
     const bool extTableMatch =
         (externalArrays == stamp.rawExternals) || (externalArrays == effectiveExternals_);
     if (stamp.plan == this && stamp.executeCount == executeCount_ &&
@@ -2613,13 +2710,17 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   // VIOLATION on frozen cross-device buffers (or moves caller ownership).
   // Host-dirty remote buffers are synced H2D on their own owning device without
   // migration; cross-device staging copies them into this device's replicas below.
-  std::shared_ptr<const std::vector<bool>> ownedReadHere;
-  const std::vector<bool>* readHereRawPtr = tlPrecomputedReadHere;
-  if (readHereRawPtr == nullptr || static_cast<int>(readHereRawPtr->size()) < numExt) {
-    ownedReadHere = cachedExternalsReadOnDevice(this, slots_, numSlots_, numExt, currentDevice);
-    readHereRawPtr = ownedReadHere.get();
-  }
-  const std::vector<bool>& readHere = *readHereRawPtr;
+  const uint64_t curResetEpoch = g_stagingMirrorResetEpoch.load(std::memory_order_acquire);
+  const bool planFrozen = planLifecycle_.isInFrozenOrReplayState();
+  refreshPreReplayTlsCache(
+      tls, this, slots_, numSlots_, numExt, currentDevice,
+      cachedVariableExtIndices_, planFrozen, curResetEpoch,
+      tls.precomputedReadHere,
+      [this](int idx) { return isExternalInputWrittenInPlace(idx); });
+  const std::vector<bool>& readHere =
+      (tls.precomputedReadHere != nullptr && static_cast<int>(tls.precomputedReadHere->size()) >= numExt)
+          ? *tls.precomputedReadHere
+          : *tls.ownedReadHere;
   NDArray** existingStagingTable = nullptr;
   size_t existingStagingCap = 0;
   if (currentDevice == 0) {
@@ -2637,15 +2738,17 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
   std::vector<NDArray*> reads;
   const bool useVarFilter =
       (getPlanPhase() == PlanPhase::REPLAYING && !cachedVariableExtIndices_.empty());
-  auto visitExternal = [&](int i) {
-    if (i < 0 || i >= numExt || !readHere[static_cast<size_t>(i)] ||
+  auto visitExternal = [&](int i, bool knownReadHere) {
+    if (i < 0 || i >= numExt || (!knownReadHere && !readHere[static_cast<size_t>(i)]) ||
         externalArrays[i] == nullptr) {
       return;
     }
     auto* db = externalArrays[i]->dataBuffer();
     if (db != nullptr && db->deviceId() == currentDevice &&
         db->isSpecialActual() && db->special() != nullptr) {
-      db->readSpecial();
+      // On Vulkan, DataBuffer::readSpecial() only advances _readSpecial = ++_counter.
+      // When isSpecialActual() is already true, _writeSpecial > _writePrimary or
+      // _readSpecial > _writePrimary already holds, so advancing _readSpecial is a no-op.
       return;
     }
     if (externalArrays[i]->isEmpty()) {
@@ -2678,33 +2781,72 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
     reads.push_back(externalArrays[i]);
   };
   if (useVarFilter) {
-    for (int i : cachedVariableExtIndices_) visitExternal(i);
+    for (int i : tls.readHereVarIndices) visitExternal(i, true);
   } else {
-    for (int i = 0; i < numExt; ++i) visitExternal(i);
+    for (int i = 0; i < numExt; ++i) visitExternal(i, false);
   }
   if (!reads.empty()) {
     NDArray::prepareSpecialUse({}, reads);
     NDArray::registerSpecialUse({}, reads);
   }
 
-  ScopedPrecomputedReadHere readHereScope(&readHere);
-  DspStagingSyncResult stagingResult =
-      ensureAndSyncStagingBuffers(externalArrays, numExt, executionStream);
+  DspStagingSyncResult stagingResult;
+  {
+    ScopedPreResolvedExecContext preResolved(tls, executionStream, currentDevice);
+    stagingResult = ensureAndSyncStagingBuffers(externalArrays, numExt, executionStream);
+  }
   if (!stagingResult.ok() || (numExt > 0 && stagingResult.effectiveExternals == nullptr)) {
     DSP_DIAG(EXECUTE, "%s: Vulkan pre-replay staging failed", diagTag);
     return stagingResult;
   }
   NDArray** effective = stagingResult.effectiveExternals;
-  verifyStagingNotStale(externalArrays, effective, numExt, executionStream,
-                        diagTag);
+  (void)effective;
+  // O(stageableIndices) zero-hash staging address verification backed by
+  // prevStagingAddresses_ on first insert or map-size change.
+  {
+    NDArray** stagingTable = activeStagingBuffers_ != nullptr
+        ? activeStagingBuffers_ : placeholderStagingBuffers_;
+    if (stagingTable != nullptr) {
+      if (tls.verifiedPrevMapSize != prevStagingAddresses_.size()) {
+        tls.verifiedStaging.clear();
+        tls.verifiedPrevMapSize = prevStagingAddresses_.size();
+      }
+      const auto& indicesToCheck = planFrozen ? tls.stageableIndices : cachedVariableExtIndices_;
+      for (int index : indicesToCheck) {
+        if (index < 0 || index >= numExt || stagingTable[index] == nullptr) continue;
+        void* address = stagingTable[index]->dataBuffer() != nullptr
+                            ? stagingTable[index]->dataBuffer()->special()
+                            : nullptr;
+        const VerifiedStagingAddrEntry* cached = tls.verifiedStaging.find(index);
+        if (cached != nullptr) {
+          if (cached->address != address) {
+            DSP_DIAG(VERIFY,
+                     "%s: Vulkan staging address changed for external input %d",
+                     diagTag, index);
+            THROW_EXCEPTION("Vulkan replay staging address changed after capture");
+          }
+          continue;
+        }
+        auto [it, inserted] = prevStagingAddresses_.emplace(index, address);
+        if (!inserted && it->second != address) {
+          DSP_DIAG(VERIFY,
+                   "%s: Vulkan staging address changed for external input %d",
+                   diagTag, index);
+          THROW_EXCEPTION("Vulkan replay staging address changed after capture");
+        }
+        tls.verifiedStaging.insertUnique(index, address);
+        tls.verifiedPrevMapSize = prevStagingAddresses_.size();
+      }
+    }
+  }
   // platformTryFrozenFastPath calls performPreReplaySync() once per executeCount_;
   // skip building the ~50-var intra-execute staging stamp (~300 @plt calls/token)
   // when invoked from the single-shot frozen fast path.
   const bool skipIntraExecStamp =
-      diagTag != nullptr && std::strcmp(diagTag, "vulkan_frozen_fast_path") == 0;
+      diagTag != nullptr && diagTag[0] == 'v' && std::strcmp(diagTag, "vulkan_frozen_fast_path") == 0;
   if (skipIntraExecStamp) {
     if (g_anyExecStagingStampSet.load(std::memory_order_relaxed)) {
-      tlVulkanExecStagingStamp().plan = nullptr;
+      tls.execStamp.plan = nullptr;
     }
   } else if (stagingMaintainedThisExec_ &&
       effectiveExternals_ != nullptr &&
@@ -2712,7 +2854,7 @@ DspStagingSyncResult NativeDynamicShapePlan::performPreReplaySync(
       activeStagingDevice_ == currentDevice &&
       !cachedVariableExtIndices_.empty()) {
     g_anyExecStagingStampSet.store(true, std::memory_order_relaxed);
-    auto& stamp = tlVulkanExecStagingStamp();
+    auto& stamp = tls.execStamp;
     stamp.plan = this;
     stamp.executeCount = executeCount_;
     stamp.deviceId = currentDevice;

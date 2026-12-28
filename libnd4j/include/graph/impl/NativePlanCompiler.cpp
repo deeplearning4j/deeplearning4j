@@ -119,7 +119,7 @@ bool asciiStartsWithIgnoreCase(const char* a, const char* lowerPrefix) noexcept 
   return true;
 }
 
-int classifyControlFlowOpName(const char* name) noexcept {
+ControlFlowType classifyControlFlowOpName(const char* name) noexcept {
   if (name == nullptr || name[0] == '\0') return CF_NONE;
   const char c0 = (name[0] >= 'A' && name[0] <= 'Z') ? static_cast<char>(name[0] + ('a' - 'A')) : name[0];
   switch (c0) {
