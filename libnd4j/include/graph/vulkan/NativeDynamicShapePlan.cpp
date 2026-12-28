@@ -113,9 +113,6 @@ struct SegmentDeviceBinding {
   VulkanDeviceContext* deferredContext = nullptr;
 };
 
-thread_local std::vector<ExecutionBinding> executionBindings;
-thread_local SegmentDeviceBinding segmentDeviceBinding;
-
 VulkanExecutionStream* resolveExecutionStream(void* stream, int deviceId = -1) {
   if (stream != nullptr) {
     auto* resolved = VulkanExecutionStream::fromOpaque(stream, false);
@@ -539,6 +536,8 @@ struct VulkanPreReplayTls {
   size_t verifiedPrevMapSize = 0;
   VulkanExecStagingStamp execStamp;
   FrozenFastHitTls frozenFast;
+  std::vector<ExecutionBinding> executionBindings;
+  SegmentDeviceBinding segmentDeviceBinding;
 };
 
 std::atomic<uint64_t> g_frozenDirectScanEpoch{1};
@@ -1785,8 +1784,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   auto delivered = [deliverOutputs](int i) {
     return deliverOutputs == nullptr || (*deliverOutputs)[i];
   };
+  const auto& segBinding = tlVulkanPreReplay().segmentDeviceBinding;
   const int deliveryDevice =
-      segmentDeviceBinding.active ? segmentDeviceBinding.previousDevice : callerDevice;
+      segBinding.active ? segBinding.previousDevice : callerDevice;
   for (int i = 0; i < numRequestedOutputs; ++i) {
     if (!delivered(i)) continue;
     const int slot = requestedOutputSlotIndices_[i];
@@ -2157,20 +2157,21 @@ bool bindPlanDevice(int target) {
   const int previous = VulkanDeviceManager::currentDeviceId();
   if (target < 0 || target >= manager.deviceCount()) return false;
   if (target == previous) return true;
-  if (segmentDeviceBinding.active) return false;
+  auto& segBinding = tlVulkanPreReplay().segmentDeviceBinding;
+  if (segBinding.active) return false;
 
-  segmentDeviceBinding.active = true;
-  segmentDeviceBinding.previousDevice = previous;
-  segmentDeviceBinding.previousDspStream = dspGetExecutionStream();
+  segBinding.active = true;
+  segBinding.previousDevice = previous;
+  segBinding.previousDspStream = dspGetExecutionStream();
   if (!manager.setCurrentDevice(target)) {
-    segmentDeviceBinding = {};
+    segBinding = {};
     return false;
   }
 
   auto* targetStream = VulkanExecutionStream::currentOrDefault(target);
   if (targetStream == nullptr) {
     manager.setCurrentDevice(previous);
-    segmentDeviceBinding = {};
+    segBinding = {};
     return false;
   }
   dspSetExecutionStream(targetStream);
@@ -2180,7 +2181,7 @@ bool bindPlanDevice(int target) {
   // this segment's outputs.
   VulkanDeviceContext* deferredContext = VulkanDeviceContext::getContext(target);
   if (deferredContext != nullptr && deferredContext->beginDeferredSubmission()) {
-    segmentDeviceBinding.deferredContext = deferredContext;
+    segBinding.deferredContext = deferredContext;
   }
   return true;
 }
@@ -2221,9 +2222,10 @@ bool NativeDynamicShapePlan::platformBindSegmentDevice(
 }
 
 void NativeDynamicShapePlan::platformRestoreSegmentDevice() {
-  if (!segmentDeviceBinding.active) return;
-  auto saved = segmentDeviceBinding;
-  segmentDeviceBinding = {};
+  auto& segBinding = tlVulkanPreReplay().segmentDeviceBinding;
+  if (!segBinding.active) return;
+  auto saved = segBinding;
+  segBinding = {};
   // Close the bound device's window while this thread is still on that device:
   // the segment's batch reaches its queue here, and a rejected submit is
   // recorded on the error reference carried to the caller below. The batch's
@@ -2301,9 +2303,10 @@ NativeDynamicShapePlan::DspResidency NativeDynamicShapePlan::platformResidency(c
 
 NativeDynamicShapePlan::DspProducerStreams NativeDynamicShapePlan::platformPrimaryProducers() const {
   DspProducerStreams producers;
-  if (segmentDeviceBinding.active) {
-    producers.device = segmentDeviceBinding.previousDevice;
-    producers.execution = segmentDeviceBinding.previousDspStream;
+  const auto& segBinding = tlVulkanPreReplay().segmentDeviceBinding;
+  if (segBinding.active) {
+    producers.device = segBinding.previousDevice;
+    producers.execution = segBinding.previousDspStream;
   } else {
     producers.device = dspGetCurrentDevice();
     producers.execution = dspGetExecutionStream();
@@ -3291,7 +3294,7 @@ void* NativeDynamicShapePlan::platformBeginExecution(
   if (deferredContext != nullptr && !deferredContext->beginDeferredSubmission()) {
     deferredContext = nullptr;
   }
-  executionBindings.push_back(
+  tlVulkanPreReplay().executionBindings.push_back(
       {context, dspGetExecutionStream(), callerDevice, deferredContext});
   dspSetExecutionStream(executionStream);
   return context;
@@ -3318,13 +3321,14 @@ void NativeDynamicShapePlan::platformEndExecution(
       std::string(dspCudaErrorString(completionError));
 
   VkResult deferredFlush = VK_SUCCESS;
-  for (auto it = executionBindings.rbegin();
-       it != executionBindings.rend(); ++it) {
+  auto& execBindings = tlVulkanPreReplay().executionBindings;
+  for (auto it = execBindings.rbegin();
+       it != execBindings.rend(); ++it) {
     if (it->context != context) continue;
     const void* previous = it->previousDspStream;
     const int previousDevice = it->previousDevice;
     VulkanDeviceContext* deferredContext = it->deferredContext;
-    executionBindings.erase(std::next(it).base());
+    execBindings.erase(std::next(it).base());
     // Closing the outermost window hands the execution's batch (including
     // the completion event published above) to the queue as one submit; no
     // host wait -- consumers wait where they read results.

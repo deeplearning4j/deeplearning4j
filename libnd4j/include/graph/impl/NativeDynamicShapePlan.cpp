@@ -8388,23 +8388,67 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
 #endif
         const int pfLimit = n > kPfDist ? (n - kPfDist) : 0;
         int e = 0;
-        for (; e < pfLimit; ++e) {
+        for (; e + 4 <= pfLimit; e += 4) {
 #if defined(__GNUC__) || defined(__clang__)
           __builtin_prefetch(externalInputs[e + kPfDist], 0, 0);
+          __builtin_prefetch(externalInputs[e + kPfDist + 1], 0, 0);
+          __builtin_prefetch(externalInputs[e + kPfDist + 2], 0, 0);
+          __builtin_prefetch(externalInputs[e + kPfDist + 3], 0, 0);
 #endif
-          const auto& h = hotData[e];
-          NDArray* const arr = externalInputs[e];
-          if (arr != h.arr) {
+          const auto& h0 = hotData[e];
+          const auto& h1 = hotData[e + 1];
+          const auto& h2 = hotData[e + 2];
+          const auto& h3 = hotData[e + 3];
+          NDArray* const arr0 = externalInputs[e];
+          NDArray* const arr1 = externalInputs[e + 1];
+          NDArray* const arr2 = externalInputs[e + 2];
+          NDArray* const arr3 = externalInputs[e + 3];
+          const uintptr_t ptrDiff =
+              (reinterpret_cast<uintptr_t>(arr0) ^ reinterpret_cast<uintptr_t>(h0.arr)) |
+              (reinterpret_cast<uintptr_t>(arr1) ^ reinterpret_cast<uintptr_t>(h1.arr)) |
+              (reinterpret_cast<uintptr_t>(arr2) ^ reinterpret_cast<uintptr_t>(h2.arr)) |
+              (reinterpret_cast<uintptr_t>(arr3) ^ reinterpret_cast<uintptr_t>(h3.arr));
+          if (ptrDiff != 0) {
             allIdentical = false;
             break;
           }
           const uintptr_t fieldDiff =
-              (reinterpret_cast<uintptr_t>(arr->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h.db)) |
-              (reinterpret_cast<uintptr_t>(arr->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h.shapeBuf)) |
-              static_cast<uintptr_t>(arr->offset() ^ h.offset);
+              (reinterpret_cast<uintptr_t>(arr0->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h0.db)) |
+              (reinterpret_cast<uintptr_t>(arr0->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h0.shapeBuf)) |
+              static_cast<uintptr_t>(arr0->offset() ^ h0.offset) |
+              (reinterpret_cast<uintptr_t>(arr1->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h1.db)) |
+              (reinterpret_cast<uintptr_t>(arr1->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h1.shapeBuf)) |
+              static_cast<uintptr_t>(arr1->offset() ^ h1.offset) |
+              (reinterpret_cast<uintptr_t>(arr2->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h2.db)) |
+              (reinterpret_cast<uintptr_t>(arr2->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h2.shapeBuf)) |
+              static_cast<uintptr_t>(arr2->offset() ^ h2.offset) |
+              (reinterpret_cast<uintptr_t>(arr3->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h3.db)) |
+              (reinterpret_cast<uintptr_t>(arr3->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h3.shapeBuf)) |
+              static_cast<uintptr_t>(arr3->offset() ^ h3.offset);
           if (fieldDiff != 0) {
             allIdentical = false;
             break;
+          }
+        }
+        if (allIdentical) {
+          for (; e < pfLimit; ++e) {
+#if defined(__GNUC__) || defined(__clang__)
+            __builtin_prefetch(externalInputs[e + kPfDist], 0, 0);
+#endif
+            const auto& h = hotData[e];
+            NDArray* const arr = externalInputs[e];
+            if (arr != h.arr) {
+              allIdentical = false;
+              break;
+            }
+            const uintptr_t fieldDiff =
+                (reinterpret_cast<uintptr_t>(arr->dataBuffer()) ^ reinterpret_cast<uintptr_t>(h.db)) |
+                (reinterpret_cast<uintptr_t>(arr->shapeInfoConstBuffer()) ^ reinterpret_cast<uintptr_t>(h.shapeBuf)) |
+                static_cast<uintptr_t>(arr->offset() ^ h.offset);
+            if (fieldDiff != 0) {
+              allIdentical = false;
+              break;
+            }
           }
         }
         if (allIdentical) {

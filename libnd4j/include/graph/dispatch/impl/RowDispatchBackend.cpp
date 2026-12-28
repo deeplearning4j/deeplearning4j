@@ -272,14 +272,24 @@ struct BuildSegmentsAdmissionMemo {
   bool fastRuntimeCompileAllowed = false;
   std::string fastRuntimeArtifactDir;
   std::vector<int8_t> fastSlotAdmitted;
-  // Reusable scratch buffers + RowDispatch owned by the memo so hot
-  // kernelLaneSlotRejection() avoids separate emutls lookups and per-slot
-  // RowDispatch construction/destruction on Android API-28.
+  // Reusable scratch buffers + RowDispatch + persistent TLS caches owned by the
+  // single file-level TLS block so Android API-28 emutls pays 1 TLS key instead
+  // of 12 separate __emutls_get_address globals.
   std::string scratchDescKeyBuf;
   std::string scratchPDescKeyBuf;
   std::string scratchProbeKeyBuf;
   std::string scratchPersistentDispatchKeyBuf;
+  std::string scratchPersistentKeyBuf;
+  std::string scratchNonMemoDescKeyBuf;
+  std::string scratchNonMemoPDescKeyBuf;
+  std::string scratchLocalKeyBuf;
   kernelspec::RowDispatch scratchDispatch;
+  struct ThreadCachedProfileKey {
+    bool valid = false;
+    kernelspec::DeviceProfile profile;
+    std::string key;
+  };
+  ThreadCachedProfileKey profileKeyCache;
 };
 
 std::atomic<int> g_activeBuildSegmentsMemoDepth{0};
@@ -289,22 +299,18 @@ inline uint64_t packBuildSegmentsIntKey(uint32_t prefixId, int slotIndex) {
   return (static_cast<uint64_t>(prefixId) << 32) | static_cast<uint32_t>(slotIndex);
 }
 
-const BuildSegmentsDeviceProfileEntry* resolveBuildSegmentsDeviceProfileEntry_(const NativeSlot* slots,
-                                                                               const char* engine, int slotDeviceId) {
-  if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) == 0 ||
-      engine == nullptr || *engine == '\0') {
+const BuildSegmentsDeviceProfileEntry* resolveBuildSegmentsDeviceProfileEntryFromMemo_(
+    BuildSegmentsAdmissionMemo& memo, const NativeSlot* slots, const char* engine, int slotDeviceId) {
+  if (memo.depth <= 0 || memo.slots != slots) {
     return nullptr;
   }
-  if (gBuildSegmentsMemo.depth <= 0 || gBuildSegmentsMemo.slots != slots) {
-    return nullptr;
-  }
-  for (const auto& entry : gBuildSegmentsMemo.deviceProfiles) {
+  for (const auto& entry : memo.deviceProfiles) {
     if (entry.slotDeviceId == slotDeviceId && entry.engine == engine) {
       return &entry;
     }
   }
-  gBuildSegmentsMemo.deviceProfiles.emplace_back();
-  BuildSegmentsDeviceProfileEntry& added = gBuildSegmentsMemo.deviceProfiles.back();
+  memo.deviceProfiles.emplace_back();
+  BuildSegmentsDeviceProfileEntry& added = memo.deviceProfiles.back();
   added.engine = engine;
   added.slotDeviceId = slotDeviceId;
   added.error = kernelspec::findDeviceProfile(engine, slotDeviceId, added.profile);
@@ -315,14 +321,32 @@ const BuildSegmentsDeviceProfileEntry* resolveBuildSegmentsDeviceProfileEntry_(c
   return &added;
 }
 
-void recordLaneBackendNameOnceInBuildSegments_(const GraphBackend* backend, const char* engine) {
+const BuildSegmentsDeviceProfileEntry* resolveBuildSegmentsDeviceProfileEntry_(const NativeSlot* slots,
+                                                                               const char* engine, int slotDeviceId) {
+  if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) == 0 ||
+      engine == nullptr || *engine == '\0') {
+    return nullptr;
+  }
+  return resolveBuildSegmentsDeviceProfileEntryFromMemo_(gBuildSegmentsMemo, slots, engine, slotDeviceId);
+}
+
+void recordLaneBackendNameOnceFromMemo_(BuildSegmentsAdmissionMemo& memo, const GraphBackend* backend,
+                                        const char* engine) {
   if (backend == nullptr || engine == nullptr || *engine == '\0') return;
-  if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0 &&
-      gBuildSegmentsMemo.depth > 0) {
-    for (const GraphBackend* seen : gBuildSegmentsMemo.recordedBackendNames) {
+  if (memo.depth > 0) {
+    for (const GraphBackend* seen : memo.recordedBackendNames) {
       if (seen == backend) return;
     }
-    gBuildSegmentsMemo.recordedBackendNames.push_back(backend);
+    memo.recordedBackendNames.push_back(backend);
+  }
+  kernelspec::recordLaneBackendName(backend->name(), engine);
+}
+
+void recordLaneBackendNameOnceInBuildSegments_(const GraphBackend* backend, const char* engine) {
+  if (backend == nullptr || engine == nullptr || *engine == '\0') return;
+  if (g_activeBuildSegmentsMemoDepth.load(std::memory_order_relaxed) > 0) {
+    recordLaneBackendNameOnceFromMemo_(gBuildSegmentsMemo, backend, engine);
+    return;
   }
   kernelspec::recordLaneBackendName(backend->name(), engine);
 }
@@ -872,12 +896,7 @@ bool deviceProfileEqual_(const kernelspec::DeviceProfile& a, const kernelspec::D
 }
 
 const std::string& cachedDeviceProfileKey_(const kernelspec::DeviceProfile& dev) {
-  struct ThreadCachedProfileKey {
-    bool valid = false;
-    kernelspec::DeviceProfile profile;
-    std::string key;
-  };
-  thread_local ThreadCachedProfileKey cache;
+  auto& cache = gBuildSegmentsMemo.profileKeyCache;
   if (!cache.valid || !deviceProfileEqual_(dev, cache.profile)) {
     cache.profile = dev;
     cache.key = dev.profileKey();
@@ -1345,8 +1364,6 @@ struct LastRejectWitnessEntry {
   bool needsProbe = false;
 };
 constexpr size_t kLastRejectWitnessCap = 8;
-thread_local LastRejectWitnessEntry gLastRejectWitness[kLastRejectWitnessCap];
-thread_local size_t gLastRejectWitnessCursor = 0;
 
 // Per-range reject witness ring so multi-segment plans (e.g. 100+ segments in a
 // vision encoder) do not clobber each other's single (slots, engine) slot.
@@ -1362,8 +1379,6 @@ struct LastRangeRejectWitnessEntry {
   bool rangeChainOnly = false;
 };
 constexpr size_t kLastRangeRejectWitnessCap = 64;
-thread_local LastRangeRejectWitnessEntry gLastRangeRejectWitness[kLastRangeRejectWitnessCap];
-thread_local size_t gLastRangeRejectWitnessCursor = 0;
 
 struct LastRejectOpHintEntry {
   std::string engine;
@@ -1372,15 +1387,24 @@ struct LastRejectOpHintEntry {
   bool needsProbe = false;
 };
 constexpr size_t kLastRejectOpHintCap = 8;
-thread_local LastRejectOpHintEntry gLastRejectOpHints[kLastRejectOpHintCap];
-thread_local size_t gLastRejectOpHintCursor = 0;
+
+struct RejectWitnessTls {
+  LastRejectWitnessEntry lastRejectWitness[kLastRejectWitnessCap];
+  size_t lastRejectWitnessCursor = 0;
+  LastRangeRejectWitnessEntry lastRangeRejectWitness[kLastRangeRejectWitnessCap];
+  size_t lastRangeRejectWitnessCursor = 0;
+  LastRejectOpHintEntry lastRejectOpHints[kLastRejectOpHintCap];
+  size_t lastRejectOpHintCursor = 0;
+};
+thread_local RejectWitnessTls gRejectWitnessTls;
 
 int lookupLastRangeRejectWitness(const NativeSlot* slots, const char* engine, int start, int end,
                                  bool allowRangeChainOnly, bool& needsProbeOut) {
   needsProbeOut = false;
   if (slots == nullptr || engine == nullptr || start < 0 || end < start) return -1;
+  const auto& ring = gRejectWitnessTls.lastRangeRejectWitness;
   for (size_t i = 0; i < kLastRangeRejectWitnessCap; ++i) {
-    const auto& e = gLastRangeRejectWitness[i];
+    const auto& e = ring[i];
     if (e.slots == slots && e.start == start && e.end == end && e.engine == engine) {
       if (e.rangeChainOnly && !allowRangeChainOnly) return -1;
       needsProbeOut = e.needsProbe;
@@ -1393,8 +1417,9 @@ int lookupLastRangeRejectWitness(const NativeSlot* slots, const char* engine, in
 void recordLastRangeRejectWitness(const NativeSlot* slots, const char* engine, int start, int end, int slot,
                                   bool needsProbe, bool rangeChainOnly) {
   if (slots == nullptr || engine == nullptr || start < 0 || end < start || slot < start || slot > end) return;
+  auto& wt = gRejectWitnessTls;
   for (size_t i = 0; i < kLastRangeRejectWitnessCap; ++i) {
-    auto& e = gLastRangeRejectWitness[i];
+    auto& e = wt.lastRangeRejectWitness[i];
     if (e.slots == slots && e.start == start && e.end == end && e.engine == engine) {
       e.slot = slot;
       e.needsProbe = needsProbe;
@@ -1402,8 +1427,8 @@ void recordLastRangeRejectWitness(const NativeSlot* slots, const char* engine, i
       return;
     }
   }
-  auto& e = gLastRangeRejectWitness[gLastRangeRejectWitnessCursor % kLastRangeRejectWitnessCap];
-  ++gLastRangeRejectWitnessCursor;
+  auto& e = wt.lastRangeRejectWitness[wt.lastRangeRejectWitnessCursor % kLastRangeRejectWitnessCap];
+  ++wt.lastRangeRejectWitnessCursor;
   e.slots = slots;
   e.engine = engine;
   e.start = start;
@@ -1416,10 +1441,11 @@ void recordLastRangeRejectWitness(const NativeSlot* slots, const char* engine, i
 int lookupLastRejectWitness(const NativeSlot* slots, const char* engine, bool& needsProbeOut) {
   needsProbeOut = false;
   if (slots == nullptr || engine == nullptr) return -1;
+  const auto& ring = gRejectWitnessTls.lastRejectWitness;
   for (size_t i = 0; i < kLastRejectWitnessCap; ++i) {
-    if (gLastRejectWitness[i].slots == slots && gLastRejectWitness[i].engine == engine) {
-      needsProbeOut = gLastRejectWitness[i].needsProbe;
-      return gLastRejectWitness[i].slot;
+    if (ring[i].slots == slots && ring[i].engine == engine) {
+      needsProbeOut = ring[i].needsProbe;
+      return ring[i].slot;
     }
   }
   return -1;
@@ -1427,11 +1453,12 @@ int lookupLastRejectWitness(const NativeSlot* slots, const char* engine, bool& n
 
 bool lookupLastRejectOpHint(const char* engine, LongType& opHashOut, std::string& opNameOut, bool& needsProbeOut) {
   if (engine == nullptr) return false;
+  const auto& hints = gRejectWitnessTls.lastRejectOpHints;
   for (size_t i = 0; i < kLastRejectOpHintCap; ++i) {
-    if (gLastRejectOpHints[i].engine == engine && !gLastRejectOpHints[i].opName.empty()) {
-      opHashOut = gLastRejectOpHints[i].opHash;
-      opNameOut = gLastRejectOpHints[i].opName;
-      needsProbeOut = gLastRejectOpHints[i].needsProbe;
+    if (hints[i].engine == engine && !hints[i].opName.empty()) {
+      opHashOut = hints[i].opHash;
+      opNameOut = hints[i].opName;
+      needsProbeOut = hints[i].needsProbe;
       return true;
     }
   }
@@ -1444,18 +1471,19 @@ void recordLastRejectWitness(const NativeSlot* slots, const char* engine, int sl
   if (rangeStart >= 0 && rangeEnd >= rangeStart) {
     recordLastRangeRejectWitness(slots, engine, rangeStart, rangeEnd, slot, needsProbe, false);
   }
+  auto& wt = gRejectWitnessTls;
   bool updated = false;
   for (size_t i = 0; i < kLastRejectWitnessCap; ++i) {
-    if (gLastRejectWitness[i].slots == slots && gLastRejectWitness[i].engine == engine) {
-      gLastRejectWitness[i].slot = slot;
-      gLastRejectWitness[i].needsProbe = needsProbe;
+    if (wt.lastRejectWitness[i].slots == slots && wt.lastRejectWitness[i].engine == engine) {
+      wt.lastRejectWitness[i].slot = slot;
+      wt.lastRejectWitness[i].needsProbe = needsProbe;
       updated = true;
       break;
     }
   }
   if (!updated) {
-    auto& e = gLastRejectWitness[gLastRejectWitnessCursor % kLastRejectWitnessCap];
-    ++gLastRejectWitnessCursor;
+    auto& e = wt.lastRejectWitness[wt.lastRejectWitnessCursor % kLastRejectWitnessCap];
+    ++wt.lastRejectWitnessCursor;
     e.slots = slots;
     e.engine = engine;
     e.slot = slot;
@@ -1465,15 +1493,15 @@ void recordLastRejectWitness(const NativeSlot* slots, const char* engine, int sl
   if (!opName.empty()) {
     const LongType opHash = slots[slot].ident.opHash;
     for (size_t i = 0; i < kLastRejectOpHintCap; ++i) {
-      if (gLastRejectOpHints[i].engine == engine) {
-        gLastRejectOpHints[i].opHash = opHash;
-        gLastRejectOpHints[i].opName = opName;
-        gLastRejectOpHints[i].needsProbe = needsProbe;
+      if (wt.lastRejectOpHints[i].engine == engine) {
+        wt.lastRejectOpHints[i].opHash = opHash;
+        wt.lastRejectOpHints[i].opName = opName;
+        wt.lastRejectOpHints[i].needsProbe = needsProbe;
         return;
       }
     }
-    auto& h = gLastRejectOpHints[gLastRejectOpHintCursor % kLastRejectOpHintCap];
-    ++gLastRejectOpHintCursor;
+    auto& h = wt.lastRejectOpHints[wt.lastRejectOpHintCursor % kLastRejectOpHintCap];
+    ++wt.lastRejectOpHintCursor;
     h.engine = engine;
     h.opHash = opHash;
     h.opName = opName;
@@ -1848,7 +1876,7 @@ std::string admitSlotMemberOnLaneMemoized(
                                  kernelspec::boundEmissionOracleTape() == nullptr &&
                                  member.slot.compilation.artifactOutputDirectory.empty();
       bool persistentHit = false;
-      thread_local std::string persistentKeyBuf;
+      std::string& persistentKeyBuf = gBuildSegmentsMemo.scratchPersistentKeyBuf;
       uint64_t stamp = 0;
       if (usePersistent) {
         const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
@@ -3352,8 +3380,9 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         kernelspec::findLaneTables(engine, slotTables);
     if (hasTables && kernelspec::probeDepth() == 0 &&
         kernelspec::boundEmissionOracleTape() == nullptr) {
-      thread_local std::string nonMemoDescKeyBuf;
-      thread_local std::string nonMemoPDescKeyBuf;
+      auto& memoScratch = gBuildSegmentsMemo;
+      std::string& nonMemoDescKeyBuf = memoScratch.scratchNonMemoDescKeyBuf;
+      std::string& nonMemoPDescKeyBuf = memoScratch.scratchNonMemoPDescKeyBuf;
       if (kernelspec::buildSlotDescKeyFast(device, slots, slotIndex, total,
                                            request.externalInputShapeInfos,
                                            request.numExternalInputShapeInfos,
@@ -3389,7 +3418,7 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
     kernelspec::RowDispatch dispatched = dispatchLaneSlot(device, request, slots, slotIndex, total);
     if (hasTables) {
       std::unordered_map<std::string, LaneMemberMemoValue> localMemo;
-      thread_local std::string keyBuf;
+      std::string& keyBuf = gBuildSegmentsMemo.scratchLocalKeyBuf;
       return admitSlotMemberOnLaneMemoized(slotTables, dispatched, slots[slotIndex], nullptr, localMemo, keyBuf);
     }
     return admitSlotMemberOnRegisteredLane(engine, dispatched, slots[slotIndex]).text();
@@ -3768,9 +3797,9 @@ std::string GraphBackend::laneSlotRejection(const GraphBackendRequest& request, 
         return std::string();
       }
       if (const BuildSegmentsDeviceProfileEntry* cached =
-              resolveBuildSegmentsDeviceProfileEntry_(slots, engine, slots[slotIndex].targetDeviceId)) {
+              resolveBuildSegmentsDeviceProfileEntryFromMemo_(memo, slots, engine, slots[slotIndex].targetDeviceId)) {
         const std::string boundsWhy = rangeBounds(request, slots, slotIndex, slotIndex, request.totalSlots);
-        recordLaneBackendNameOnceInBuildSegments_(this, engine);
+        recordLaneBackendNameOnceFromMemo_(memo, this, engine);
         if (!boundsWhy.empty()) return boundsWhy;
         if (!cached->found) return cached->error;
         std::string rej = kernelLaneSlotRejection(engine, cached->profile, request, slots, slotIndex);
