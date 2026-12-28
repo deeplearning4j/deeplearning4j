@@ -396,10 +396,16 @@ struct DeviceRecycledBufferCache {
   uint64_t totalReservedBytes = 0;
 };
 
+struct RecycledBufferMeta {
+  VkDeviceSize createdSize = 0;
+  bool uma = false;
+};
+
 struct GlobalRecycledBufferCache {
   std::unordered_map<int, DeviceRecycledBufferCache> byDevice;
-  std::unordered_map<VkBuffer, VkDeviceSize> createdSizeByBuffer;
-  std::unordered_map<VkBuffer, bool> umaByBuffer;
+  std::unordered_map<VkBuffer, RecycledBufferMeta> metaByBuffer;
+
+  GlobalRecycledBufferCache() { metaByBuffer.reserve(1024); }
 };
 
 GlobalRecycledBufferCache& recycledBufferCache() {
@@ -423,8 +429,7 @@ size_t drainRecycledBuffersForDeviceLocked(int deviceId, const uint32_t* filterM
         continue;
       }
       if (eit->buffer != VK_NULL_HANDLE && eit->logicalDevice != VK_NULL_HANDLE) {
-        global.createdSizeByBuffer.erase(eit->buffer);
-        global.umaByBuffer.erase(eit->buffer);
+        global.metaByBuffer.erase(eit->buffer);
         vkDestroyBuffer(eit->logicalDevice, eit->buffer, nullptr);
       }
       if (eit->blockKey != nullptr) {
@@ -458,8 +463,7 @@ void drainAllRecycledBuffersLocked(ReclaimFn&& reclaimBlock) {
   for (int devId : devIds) {
     drainRecycledBuffersForDeviceLocked(devId, nullptr, reclaimBlock);
   }
-  global.createdSizeByBuffer.clear();
-  global.umaByBuffer.clear();
+  global.metaByBuffer.clear();
 }
 
 }  // namespace
@@ -1624,6 +1628,7 @@ VulkanMemoryPool::findOrCreateBlock(DeviceState& state, int deviceId,
   Block* rawBlk = newBlk.get();
   VkDeviceSize off = rawBlk->tryAllocate(size, alignment);
   mtp.blocks.push_back(std::move(newBlk));
+  state.blockIds.emplace(static_cast<void*>(rawBlk), state.nextBlockId++);
   state.reservedBytes.fetch_add(
       static_cast<uint64_t>(newBlockSize), std::memory_order_relaxed);
 
@@ -2246,6 +2251,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   DeviceState& state = *statePtr;
   std::lock_guard<std::mutex> slk(state.mtx);
 
+  const int blockIdBefore = state.nextBlockId;
   auto [block, offset] = findOrCreateBlock(
       state, deviceId, memTypeIdx, reservedSize, alignment);
   if (block == nullptr) {
@@ -2275,11 +2281,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   }
 
   void* blockKey = static_cast<void*>(block);
-  const bool reusedExistingBlock =
-      state.blockIds.find(blockKey) != state.blockIds.end();
-  if (!reusedExistingBlock) {
-    state.blockIds[blockKey] = state.nextBlockId++;
-  }
+  const bool reusedExistingBlock = (state.nextBlockId == blockIdBefore);
 
   void* ptr = nullptr;
   if (hostVisible && block->mappedBase != nullptr) {
@@ -2323,8 +2325,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
 
   if (useRecycleBucket && !block->externalShareable) {
     auto& global = recycledBufferCache();
-    global.createdSizeByBuffer[buffer] = candidateBucketSize;
-    global.umaByBuffer[buffer] = uma;
+    global.metaByBuffer[buffer] = RecycledBufferMeta{candidateBucketSize, uma};
   }
 
   {
@@ -3104,16 +3105,16 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
   bool recycledVkBuffer = false;
   if (rec.buffer != VK_NULL_HANDLE && rec.logicalDevice != VK_NULL_HANDLE) {
     auto& global = recycledBufferCache();
-    auto sizeIt = global.createdSizeByBuffer.find(rec.buffer);
-    if (updateManagerAccounting && sizeIt != global.createdSizeByBuffer.end() &&
+    auto metaIt = global.metaByBuffer.find(rec.buffer);
+    if (updateManagerAccounting && metaIt != global.metaByBuffer.end() &&
         !rec.dedicated && !rec.externalShareable && !rec.hostAllocation &&
         rec.failoverPlacement == VulkanFailoverPlacement::NONE && !rec.spanRecycled &&
         rec.blockKey != nullptr && rec.deviceId >= 0 &&
         static_cast<size_t>(rec.deviceId) < deviceStates_.size() &&
         deviceStates_[static_cast<size_t>(rec.deviceId)] != nullptr &&
-        sizeIt->second <= kMaxRecycledBufferBytes) {
+        metaIt->second.createdSize <= kMaxRecycledBufferBytes) {
       DeviceRecycledBufferCache& devCache = global.byDevice[rec.deviceId];
-      auto& vec = devCache.buckets[sizeIt->second];
+      auto& vec = devCache.buckets[metaIt->second.createdSize];
       if (vec.size() < kMaxRecycledPerBucket &&
           devCache.totalCount < kMaxRecycledCountPerDevice &&
           devCache.totalReservedBytes + rec.reservedSize <= kMaxRecycledTotalBytesPerDevice) {
@@ -3126,12 +3127,11 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
         entry.bufferUsage = rec.bufferUsage;
         entry.allocationFlags = rec.allocationFlags;
         entry.hostVisible = rec.hostVisible;
-        auto umaIt = global.umaByBuffer.find(rec.buffer);
-        entry.uma = umaIt != global.umaByBuffer.end() ? umaIt->second : false;
+        entry.uma = metaIt->second.uma;
         entry.blockKey = rec.blockKey;
         entry.offsetInBlock = rec.offsetInBlock;
         entry.reservedSize = rec.reservedSize;
-        entry.createdBufferSize = sizeIt->second;
+        entry.createdBufferSize = metaIt->second.createdSize;
         vec.push_back(entry);
         ++devCache.totalCount;
         devCache.totalReservedBytes += rec.reservedSize;
@@ -3139,8 +3139,7 @@ bool VulkanMemoryPool::doReclaim(void* ptr, bool updateManagerAccounting,
       }
     }
     if (!recycledVkBuffer) {
-      if (sizeIt != global.createdSizeByBuffer.end()) global.createdSizeByBuffer.erase(sizeIt);
-      global.umaByBuffer.erase(rec.buffer);
+      if (metaIt != global.metaByBuffer.end()) global.metaByBuffer.erase(metaIt);
       vkDestroyBuffer(rec.logicalDevice, rec.buffer, nullptr);
     }
   }

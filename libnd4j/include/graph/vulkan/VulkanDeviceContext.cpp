@@ -2573,11 +2573,13 @@ VulkanDeviceContext::SubmissionStatus VulkanDeviceContext::submissionStatus(
     return SubmissionStatus::FAILED;
   }
   uint64_t observed = completedSubmissionValue_.load(std::memory_order_relaxed);
-  while (counter > observed &&
-         !completedSubmissionValue_.compare_exchange_weak(
-             observed, counter, std::memory_order_acq_rel)) {
+  if (counter > observed) {
+    while (counter > observed &&
+           !completedSubmissionValue_.compare_exchange_weak(
+               observed, counter, std::memory_order_acq_rel)) {
+    }
+    noteCompletedSubmissionValue(deviceId_, std::max(counter, observed));
   }
-  noteCompletedSubmissionValue(deviceId_, std::max(counter, observed));
   return counter >= value ? SubmissionStatus::COMPLETE : SubmissionStatus::PENDING;
 }
 

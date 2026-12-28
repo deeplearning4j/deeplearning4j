@@ -2680,7 +2680,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     // non-empty without calling source->isEmpty() -> shapeInfo() -> primary().
     const ConstantShapeBuffer* stgShapeBuf =
         staging != nullptr ? staging->shapeInfoConstBuffer() : nullptr;
-    if ((stgShapeBuf == nullptr || stgShapeBuf != source->shapeInfoConstBuffer()) &&
+    if ((stgShapeBuf == nullptr || stgShapeBuf != srcSbufForDm) &&
         source->isEmpty()) {
       effectiveExternals_[index] = source;
       continue;
@@ -2691,13 +2691,14 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       // strided, e.g. a KV-cache slice -- keeps its exact addressing over the
       // replica and is staged by the same storage copy as a dense input.
       try {
-        auto* storage = new DataBuffer(source->dataBuffer()->getLenInBytes(), source->dataType(),
+        auto* storage = new DataBuffer(srcDbForDm->getLenInBytes(), source->dataType(),
                                        nullptr, false);
         try {
           // Built with the source's real descriptor and offset (the constructor checks that
           // span, not a dense stand-in's); the replica owns the storage.
           staging = new NDArray(storage, source->shapeInfo(), LaunchContext::defaultContext(),
-                                source->offset(), /*ownsBuffer=*/true);
+                                srcOffForDm, /*ownsBuffer=*/true);
+          stgShapeBuf = staging->shapeInfoConstBuffer();
         } catch (...) {
           if (staging != nullptr) delete staging;
           else delete storage;
@@ -2709,7 +2710,13 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         return fail(DspStagingSyncStatus::ALLOCATION_FAILED);
       }
     }
-    if (!stagingStorageMatches(staging, source)) {
+    DataBuffer* stgDb = staging->dataBuffer();
+    const bool fastStorageMatches =
+        stgDb != nullptr && stgShapeBuf != nullptr && stgShapeBuf == srcSbufForDm &&
+        stgDb->isValid() && srcDbForDm->isValid() &&
+        stgDb->getLenInBytes() == srcDbForDm->getLenInBytes() &&
+        staging->offset() == srcOffForDm;
+    if (!fastStorageMatches && !stagingStorageMatches(staging, source)) {
       // The replica keeps the storage contract compiled and recorded arguments
       // bind; a source over different storage (an advancing offset, a dense dup
       // of a row view) is staged into it by logical elements, ordered on this
@@ -2752,8 +2759,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       // host-current on this device and not yet device-actual, upload directly
       // from host primary into the staging device buffer in one H2D transfer
       // instead of H2D to source->special() followed by D2D to staging.
-      auto* srcDb = source->dataBuffer();
-      auto* stgDb = staging->dataBuffer();
+      auto* srcDb = srcDbForDm;
       const size_t bytes = static_cast<size_t>(srcDb->getLenInBytes());
       if (bytes > 0) {
         const bool directHostToStaging =
@@ -2777,18 +2783,16 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
           if (mirrorValid) {
             const auto* srcW = static_cast<const uint32_t*>(srcDb->primary());
             auto* dstW = static_cast<uint32_t*>(stgDb->primary());
-            const size_t nWords = bytes >> 2;
-            size_t firstDiff = nWords;
-            for (size_t wi = 0; wi < nWords; ++wi) {
-              if (srcW[wi] != dstW[wi]) {
-                firstDiff = wi;
-                break;
-              }
-            }
-            if (firstDiff == nWords) {
-              // Exact byte match with both staging host mirror and staging device buffer.
+            if (std::memcmp(srcW, dstW, bytes) == 0) {
+              // Exact byte match with both staging host mirror and staging device buffer
+              // (uses ARM64 NEON / x86 AVX2 SIMD libc memcmp fast path).
               deltaHandled = true;
             } else {
+              const size_t nWords = bytes >> 2;
+              size_t firstDiff = 0;
+              while (firstDiff < nWords && srcW[firstDiff] == dstW[firstDiff]) {
+                ++firstDiff;
+              }
               size_t lastDiff = firstDiff;
               for (size_t wi = nWords; wi-- > firstDiff + 1;) {
                 if (srcW[wi] != dstW[wi]) {
