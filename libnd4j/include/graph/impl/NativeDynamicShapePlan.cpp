@@ -518,6 +518,9 @@ extern void dspBumpPlacementEpoch();
 #ifdef SD_CUDA
 extern void dspBumpManagedExtAddrMapEpoch();
 #endif
+void armSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
+                                        NDArray* const* externalInputs,
+                                        int numExternalInputs, bool allow);
 
 void NativeDynamicShapePlan::recordPlanFailureIfMissing(
     Status status, const std::string& detail) {
@@ -7044,9 +7047,6 @@ Status NativeDynamicShapePlan::executeSteadyState(
   if (!hasControlFlow_) refreshFrozenRuntimeValues(stream, false);
   const auto replayCountBeforeFastPath = totalGraphReplays_;
 #endif
-  extern void armSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
-                                                 NDArray* const* externalInputs,
-                                                 int numExternalInputs, bool allow);
   armSteadyStateExternalSurfaceToken(this, externalInputs, numExternalInputs,
                                      !hasControlFlow_ && !hadPendingExternalViewReacquire && !ranDetectFrozen);
   auto result = hasControlFlow_ ? Status::MAYBE : platformTryFrozenFastPath(
