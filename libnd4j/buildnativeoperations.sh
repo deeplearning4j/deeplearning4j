@@ -4139,6 +4139,60 @@ else
         fi
     fi
 
+    # Optional parallel compiler-cache warming shard: DL4J_NINJA_SHARD=k/N (1-indexed).
+    # Compiles only the k-th round-robin slice of CUDA object targets (in reverse order so
+    # trailing instantiation TUs warm first) into the shared compiler cache (sccache/ccache),
+    # without linking the final library. No-op when unset or empty.
+    if [[ -n "${DL4J_NINJA_SHARD:-}" ]]; then
+        if [[ ! "${DL4J_NINJA_SHARD}" =~ ^([0-9]+)/([0-9]+)$ ]]; then
+            print_colored "red" "❌ ERROR: Invalid DL4J_NINJA_SHARD='${DL4J_NINJA_SHARD}' (expected 1-indexed k/N, e.g. 1/6)"
+            exit 1
+        fi
+        SHARD_INDEX="${BASH_REMATCH[1]}"
+        SHARD_TOTAL="${BASH_REMATCH[2]}"
+        if (( SHARD_TOTAL < 1 || SHARD_INDEX < 1 || SHARD_INDEX > SHARD_TOTAL )); then
+            print_colored "red" "❌ ERROR: Invalid DL4J_NINJA_SHARD='${DL4J_NINJA_SHARD}' (require 1 <= k <= N)"
+            exit 1
+        fi
+        if [ ! -f "build.ninja" ]; then
+            print_colored "red" "❌ ERROR: DL4J_NINJA_SHARD requires Ninja generator (build.ninja not found)"
+            exit 1
+        fi
+        SHARD_SELECTED=$(awk -v k="${SHARD_INDEX}" -v n="${SHARD_TOTAL}" -v out="build.ninja.shard" '
+            {
+                sub(/\r$/, "")
+                if ($0 ~ /^build .*:[[:space:]]*CUDA_COMPILER__/) {
+                    target = $2
+                    sub(/:$/, "", target)
+                    if (target ~ /\.cu\.(obj|o)$/) {
+                        all[total++] = target
+                    }
+                }
+            }
+            END {
+                printf "\nbuild dl4j_ninja_shard: phony" > out
+                selected = 0
+                for (i = total - 1; i >= 0; i--) {
+                    if ((i % n) == (k - 1)) {
+                        printf " $\n  %s", all[i] > out
+                        selected++
+                    }
+                }
+                printf "\n" > out
+                close(out)
+                print selected
+            }
+        ' build.ninja)
+        cat build.ninja.shard >> build.ninja
+        rm -f build.ninja.shard
+        if [ -z "${SHARD_SELECTED}" ] || [ "${SHARD_SELECTED}" -eq 0 ]; then
+            print_colored "red" "❌ ERROR: DL4J_NINJA_SHARD='${DL4J_NINJA_SHARD}' matched 0 CUDA object targets in build.ninja"
+            exit 1
+        fi
+        print_colored "cyan" "🧩 Ninja cache-warm shard ${SHARD_INDEX}/${SHARD_TOTAL}: selected ${SHARD_SELECTED} CUDA object targets (reverse round-robin)"
+        MAKE_ARGUMENTS="dl4j_ninja_shard"
+    fi
+
     # Auto-disable OOM monitor on Windows/MSYS2: powershell.exe startup is 500ms-2s,
     # and the 1-second polling loop stacks PowerShell processes faster than they exit,
     # deadlocking the build. Linux uses /proc/meminfo (~0ms), macOS uses vm_stat (~1ms).

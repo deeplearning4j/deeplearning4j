@@ -96,6 +96,7 @@
         <libnd4j.compute.profile>dev</libnd4j.compute.profile>
         <libnd4j.classifier>${libnd4j.platform}</libnd4j.classifier>
         <libnd4j.buildthreads></libnd4j.buildthreads>
+        <libnd4j.ninja.shard></libnd4j.ninja.shard>
         <!-- Single helper (legacy, still supported) -->
         <libnd4j.helper></libnd4j.helper>
         <!-- Multi-helper support: comma-separated list of helpers to enable -->
@@ -647,6 +648,7 @@
                                     <skip>${libnd4j.cuda.compile.skip}</skip>
                                     <environmentVariables>
                                         <BUILD_WITH_JAVA>${libnd4j.build.with.java}</BUILD_WITH_JAVA>
+                                        <DL4J_NINJA_SHARD>${libnd4j.ninja.shard}</DL4J_NINJA_SHARD>
                                     </environmentVariables>
                                     <buildCommand>
                                         <program>${libnd4j.buildprogram}</program>
@@ -1447,6 +1449,7 @@
                                     <skip>${libnd4j.native.compile.skip}</skip>
                                     <environmentVariables>
                                         <BUILD_WITH_JAVA>${libnd4j.build.with.java}</BUILD_WITH_JAVA>
+                                        <DL4J_NINJA_SHARD>${libnd4j.ninja.shard}</DL4J_NINJA_SHARD>
                                     </environmentVariables>
                                     <buildCommand>
                                         <program>${libnd4j.buildprogram}</program>
