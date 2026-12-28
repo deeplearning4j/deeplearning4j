@@ -338,7 +338,73 @@ public class TestGgmlQMatMul {
         runQ8_0Test(4, 256, 64, false, DataType.HALF);
     }
 
+    @Test
+    void testQ8_0_Round156_SplitKMultiRowAndTail() {
+        // Exercises ggmlQMatMulQ8_0SplitKKernel<ActT, OutT, BM> for BM=4,5,8 (M<=8, N<=2048, numBlocks>=32)
+        // including non-multiple-of-8 block tail (K=2336 -> 73 blocks = 9*8 + 1) and partial M=7 tile (BM=8),
+        // plus wide N>2048 low-reg ggmlQMatMulQ8_0WarpKernel<BM=5> checked with standard atol+rtol.
+        runQ8_0Test(4, 2048, 260, false, DataType.FLOAT);
+        runQ8_0Test(5, 2048, 260, false, DataType.BFLOAT16);
+        runQ8_0Test(7, 2336, 130, false, DataType.FLOAT);
+
+        // Wide N=2112 (> 2048 SplitK cutoff) exercises low-reg ggmlQMatMulQ8_0WarpKernel<BF16, FP32, BM=5>.
+        int M = 5, K = 2048, N = 2112;
+        int numBlocksPerRow = K / ELEMS_Q8_0;
+        byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q8_0];
+        float[][] W = new float[N][K];
+        Random rng = new Random(156_2112L);
+        int[] qs = new int[ELEMS_Q8_0];
+        float[] wDst = new float[ELEMS_Q8_0];
+        for (int n = 0; n < N; n++) {
+            for (int b = 0; b < numBlocksPerRow; b++) {
+                float d = (rng.nextFloat() * 0.04f) + 0.005f;
+                for (int i = 0; i < ELEMS_Q8_0; i++) qs[i] = rng.nextInt(255) - 127;
+                int blockOffset = (n * numBlocksPerRow + b) * BLOCK_Q8_0;
+                buildQ8_0Block(packed, blockOffset, d, qs);
+                dequantQ8_0Block(packed, blockOffset, wDst);
+                System.arraycopy(wDst, 0, W[n], b * ELEMS_Q8_0, ELEMS_Q8_0);
+            }
+        }
+        float[] flatA = new float[M * K];
+        for (int i = 0; i < flatA.length; i++) flatA[i] = (rng.nextFloat() - 0.5f) * 2.0f;
+        try (INDArray actF32 = Nd4j.create(flatA, new long[]{M, K}, DataType.FLOAT);
+             INDArray actBf16 = actF32.castTo(DataType.BFLOAT16);
+             INDArray actBf16F32 = actBf16.castTo(DataType.FLOAT);
+             INDArray packedArr = Nd4j.create(DataType.BYTE, packed.length)) {
+            for (int i = 0; i < packed.length; i++) packedArr.putScalar(i, packed[i]);
+            float[] aActual = actBf16F32.data().asFloat();
+            try (INDArray out = GgmlQMatMul.exec(actBf16, packedArr, QUANT_Q8_0, N, K, GgmlQMatMul.OUTPUT_FLOAT32)) {
+                Assertions.assertArrayEquals(new long[]{M, N}, out.shape());
+                float[] actual = out.data().asFloat();
+                float maxAbs = 0f;
+                for (int m = 0; m < M; m++) {
+                    for (int n = 0; n < N; n++) {
+                        double ref = 0.0;
+                        int aBase = m * K;
+                        float[] wRow = W[n];
+                        for (int k = 0; k < K; k++) ref += (double) aActual[aBase + k] * (double) wRow[k];
+                        float absErr = Math.abs(actual[m * N + n] - (float) ref);
+                        maxAbs = Math.max(maxAbs, absErr);
+                        float bound = 1e-3f + 1e-3f * Math.abs((float) ref);
+                        Assertions.assertTrue(absErr <= bound,
+                            String.format("Q8_0 WarpKernel BM=5 mismatch at (%d,%d): actual=%.6f ref=%.6f absErr=%.6f bound=%.6f",
+                                m, n, actual[m * N + n], (float) ref, absErr, bound));
+                    }
+                }
+                log.info("Round 156 Q8_0 WarpKernel BF16->FP32 [5x2048]x[2112x2048] maxAbsErr={}", maxAbs);
+            }
+        }
+    }
+
     // ─── Q4_K tests ──────────────────────────────────────────────────────────
+
+    @Test
+    void testQ4K_Round156_SplitKMultiRowAndTail() {
+        // Exercises ggmlQMatMulQ4KSplitKKernel<ActT, OutT, BM> for BM=4,5,8 (M<=8, N<=2048, numBlocks>=8).
+        runQ4KTest(4, 2048, 260, false, DataType.FLOAT);
+        runQ4KTest(5, 2048, 260, false, DataType.BFLOAT16);
+        runQ4KTest(7, 2304, 130, false, DataType.FLOAT);
+    }
 
     @Test
     void testQ4K_M1_K256_N7_FP32() {
@@ -615,7 +681,9 @@ public class TestGgmlQMatMul {
             actArr = Nd4j.create(flat, new long[]{M, K}, DataType.FLOAT);
         }
 
-        int outputDtype = (outDtype == DataType.HALF) ? GgmlQMatMul.OUTPUT_FLOAT16 : GgmlQMatMul.OUTPUT_FLOAT32;
+        int outputDtype = (outDtype == DataType.HALF)
+            ? GgmlQMatMul.OUTPUT_FLOAT16
+            : (outDtype == DataType.BFLOAT16 ? GgmlQMatMul.OUTPUT_BFLOAT16 : GgmlQMatMul.OUTPUT_FLOAT32);
 
         // Execute ggml_qmatmul
         INDArray result = GgmlQMatMul.exec(actArr, packedArr, quantType, N, K, outputDtype);
@@ -651,7 +719,7 @@ public class TestGgmlQMatMul {
             }
         }
 
-        float effectiveTol = (outDtype == DataType.HALF) ? tolRel * 100f : tolRel;
+        float effectiveTol = (outDtype == DataType.HALF || outDtype == DataType.BFLOAT16) ? tolRel * 100f : tolRel;
         log.debug("quantType={} M={} K={} N={} rank3={} outDtype={}: maxRelErr={} maxAbsErr={}",
             quantType, M, K, N, rank3Act, outDtype, maxRelErr, maxAbsErr);
 

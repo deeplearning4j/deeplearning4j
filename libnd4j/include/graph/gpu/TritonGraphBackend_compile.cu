@@ -1155,17 +1155,19 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
             [](const CompilationAuditEntry& a, const CompilationAuditEntry& b) { return a.slotIndex < b.slotIndex; });
 
   // Identify pure shape-metadata slots inside this segment whose outputs are
-  // never consumed by any requested output, external segment, compute op, or
-  // view op with a ViewOffsetFn (e.g. shape_of/size_at/gather/stack feeding
-  // only input[1+] of sealed zero-dispatch reshape view aliases). During CUDA
-  // graph capture, these slots are skipped so zero dead kernel nodes are baked.
+  // never consumed by any requested output, external compute op, or view op
+  // with a ViewOffsetFn (e.g. shape_of/size_at/gather/stack feeding only
+  // input[1+] of sealed zero-dispatch reshape view aliases, even across
+  // segment boundaries). During CUDA graph capture, these slots are skipped so
+  // zero dead kernel nodes are baked.
   {
     const int segStart = seg.def.startSlot;
     const int segEnd = seg.def.endSlot;
-    if (!seg.def.allFrozenConstants && segEnd > segStart && totalOutputSlots > 0 && totalSlots > 0 &&
+    if (!seg.def.allFrozenConstants && segEnd >= segStart && totalOutputSlots > 0 && totalSlots > 0 &&
         requestedOutputSlotIndices != nullptr && numRequestedOutputs > 0 &&
         compiledSeg.audit.size() == static_cast<size_t>(segEnd - segStart + 1)) {
       auto isZeroDispatchInput0OnlyAlias = [](const NativeSlot& s) -> bool {
+        if (s.flags.inPlaceFused || s.hasValueDependentShape()) return false;
         const bool resolvedIdentityAlias = s.isIdentityOp() && !s.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD);
         if (resolvedIdentityAlias) return true;
         if (!s.slotPhase.isViewProducer || !s.shapeCacheValid() || s.shapeCache.cachedOutputShapes.empty()) {
@@ -1204,57 +1206,77 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
         const int outIdx = requestedOutputSlotIndices[ri];
         if (outIdx >= 0 && outIdx < totalOutputSlots) outputLive[static_cast<size_t>(outIdx)] = 1;
       }
-      for (int sIdx = 0; sIdx < totalSlots; ++sIdx) {
-        if (sIdx >= segStart && sIdx <= segEnd) continue;
-        const NativeSlot& extSlot = slots[sIdx];
-        if (extSlot.wiring.inputSourceIndices == nullptr) continue;
-        for (int ii = 0; ii < extSlot.wiring.numInputs; ++ii) {
-          const int src = extSlot.wiring.inputSourceIndices[ii];
-          if (src >= 0 && src < totalOutputSlots) outputLive[static_cast<size_t>(src)] = 1;
-        }
-      }
-      std::vector<uint8_t> deadMetadataSlot(static_cast<size_t>(segEnd - segStart + 1), 0);
-      for (int slotIndex = segEnd; slotIndex >= segStart; --slotIndex) {
-        const NativeSlot& s = slots[slotIndex];
-        if (isZeroDispatchInput0OnlyAlias(s)) {
-          bool anyOutLive = false;
-          if (s.wiring.outputSlotIndices != nullptr) {
+      // Whole-graph backward liveness across all slots (including cross-segment
+      // shape_of/size_at -> stack -> reshape chains): non-elidable compute ops
+      // mark all inputs live; zero-dispatch input0-only aliases mark only
+      // input[0] live when their output is live; elidable shape-metadata ops
+      // propagate liveness to their inputs only when an output is live.
+      for (int pass = 0; pass < 4; ++pass) {
+        bool changed = false;
+        for (int slotIndex = totalSlots - 1; slotIndex >= 0; --slotIndex) {
+          const NativeSlot& s = slots[slotIndex];
+          if (isZeroDispatchInput0OnlyAlias(s)) {
+            bool anyOutLive = false;
+            if (s.wiring.outputSlotIndices != nullptr) {
+              for (int o = 0; o < s.wiring.numOutputs; ++o) {
+                const int outIdx = s.wiring.outputSlotIndices[o];
+                if (outIdx >= 0 && outIdx < totalOutputSlots && outputLive[static_cast<size_t>(outIdx)]) {
+                  anyOutLive = true;
+                  break;
+                }
+              }
+            }
+            if (anyOutLive && s.wiring.numInputs > 0 && s.wiring.inputSourceIndices != nullptr) {
+              const int dataSrc = s.wiring.inputSourceIndices[0];
+              if (dataSrc >= 0 && dataSrc < totalOutputSlots && !outputLive[static_cast<size_t>(dataSrc)]) {
+                outputLive[static_cast<size_t>(dataSrc)] = 1;
+                changed = true;
+              }
+            }
+            continue;
+          }
+          if (s.frozenConstantSlot()) {
+            continue;
+          }
+          if (isElidableShapeMetadataOp(s)) {
+            bool anyOutLive = false;
             for (int o = 0; o < s.wiring.numOutputs; ++o) {
               const int outIdx = s.wiring.outputSlotIndices[o];
-              if (outIdx >= 0 && outIdx < totalOutputSlots && outputLive[static_cast<size_t>(outIdx)]) {
+              if (outIdx < 0 || outIdx >= totalOutputSlots || outputLive[static_cast<size_t>(outIdx)]) {
                 anyOutLive = true;
                 break;
               }
             }
-          }
-          if (anyOutLive && s.wiring.numInputs > 0 && s.wiring.inputSourceIndices != nullptr) {
-            const int dataSrc = s.wiring.inputSourceIndices[0];
-            if (dataSrc >= 0 && dataSrc < totalOutputSlots) outputLive[static_cast<size_t>(dataSrc)] = 1;
-          }
-          continue;
-        }
-        if (s.frozenConstantSlot()) {
-          continue;
-        }
-        if (isElidableShapeMetadataOp(s)) {
-          bool anyOutLive = false;
-          for (int o = 0; o < s.wiring.numOutputs; ++o) {
-            const int outIdx = s.wiring.outputSlotIndices[o];
-            if (outIdx < 0 || outIdx >= totalOutputSlots || outputLive[static_cast<size_t>(outIdx)]) {
-              anyOutLive = true;
-              break;
+            if (!anyOutLive) {
+              continue;
             }
           }
-          if (!anyOutLive) {
-            deadMetadataSlot[static_cast<size_t>(slotIndex - segStart)] = 1;
-            continue;
+          if (s.wiring.inputSourceIndices != nullptr) {
+            for (int ii = 0; ii < s.wiring.numInputs; ++ii) {
+              const int src = s.wiring.inputSourceIndices[ii];
+              if (src >= 0 && src < totalOutputSlots && !outputLive[static_cast<size_t>(src)]) {
+                outputLive[static_cast<size_t>(src)] = 1;
+                changed = true;
+              }
+            }
           }
         }
-        if (s.wiring.inputSourceIndices != nullptr) {
-          for (int ii = 0; ii < s.wiring.numInputs; ++ii) {
-            const int src = s.wiring.inputSourceIndices[ii];
-            if (src >= 0 && src < totalOutputSlots) outputLive[static_cast<size_t>(src)] = 1;
+        if (!changed) break;
+      }
+      std::vector<uint8_t> deadMetadataSlot(static_cast<size_t>(segEnd - segStart + 1), 0);
+      for (int slotIndex = segStart; slotIndex <= segEnd; ++slotIndex) {
+        const NativeSlot& s = slots[slotIndex];
+        if (!isElidableShapeMetadataOp(s)) continue;
+        bool anyOutLive = false;
+        for (int o = 0; o < s.wiring.numOutputs; ++o) {
+          const int outIdx = s.wiring.outputSlotIndices[o];
+          if (outIdx < 0 || outIdx >= totalOutputSlots || outputLive[static_cast<size_t>(outIdx)]) {
+            anyOutLive = true;
+            break;
           }
+        }
+        if (!anyOutLive) {
+          deadMetadataSlot[static_cast<size_t>(slotIndex - segStart)] = 1;
         }
       }
       int elidedSubKernels = 0;
