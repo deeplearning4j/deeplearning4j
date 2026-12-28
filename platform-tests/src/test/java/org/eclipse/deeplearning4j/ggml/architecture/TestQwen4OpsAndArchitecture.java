@@ -971,21 +971,23 @@ public class TestQwen4OpsAndArchitecture {
             INDArray wDownF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
                     wDownU8.reshape('c', (long) E * D * bpb), qType, DataType.FLOAT, new long[]{E, D, H}))[0];
 
-            // T=1 (decode), T=40 (>16: exercises multiple TILE_T=16 and TILE_T=8 tiles + partial tail!)
-            for (int T : new int[]{1, 40}) {
+            // T=1 (decode), T=5 (Round 157 compact unique-expert grouped decode M=2..16),
+            // T=40 (>16: exercises multiple TILE_T=16 and TILE_T=8 tiles + partial tail!)
+            for (int T : new int[]{1, 5, 40}) {
                 INDArray x = Nd4j.rand(DataType.FLOAT, 1, T, D).sub(0.5f).mul(0.25f);
                 int[] idxFlat = new int[T * K];
                 float[] wgtFlat = new float[T * K];
                 for (int t = 0; t < T; t++) {
-                    idxFlat[t * K]     = t % E;
-                    idxFlat[t * K + 1] = (t + 1) % E;
+                    // For T=5, force heavy cross-token expert sharing (multiple tokens hitting expert 0 & 1)
+                    idxFlat[t * K]     = (T == 5) ? (t % 2) : (t % E);
+                    idxFlat[t * K + 1] = (T == 5) ? ((t % 3) + 1) % E : ((t + 1) % E);
                     wgtFlat[t * K]     = 0.6f;
                     wgtFlat[t * K + 1] = 0.4f;
                 }
                 INDArray topkIdx = Nd4j.createFromArray(idxFlat).reshape('c', 1, T, K);
                 INDArray topkWgt = Nd4j.createFromArray(wgtFlat).reshape('c', 1, T, K);
 
-                // A. SwiGLU 6-input (Qwen4 path, TILE_T=8 on prefill)
+                // A. SwiGLU 6-input (Qwen4 path, TILE_T=8 on compact-grouped & prefill)
                 INDArray swiDense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
                         x, wGateF, wUpF, wDownF, topkIdx, topkWgt, false, -1, -1, -1))[0];
                 INDArray swiPacked = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
@@ -993,6 +995,45 @@ public class TestQwen4OpsAndArchitecture {
                 double swiDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(swiDense.sub(swiPacked)).maxNumber().doubleValue();
                 assertFalse(swiPacked.isNaN().any(), "SwiGLU NaN for quant=" + qType + " T=" + T);
                 assertTrue(swiDiff < 5e-3, "SwiGLU quant=" + qType + " T=" + T + " maxDiff=" + swiDiff);
+
+                // A2. Round 157: BF16 activation/output parity for compact unique-expert grouped T=5
+                // Compare against T=1 BF16 decode per token (independent code path, exact same BF16 inputs/outputs)
+                // AND against dense FP32 reference within BF16 relative precision (7-bit mantissa ~0.78%).
+                if (T == 5) {
+                    INDArray xBf16 = x.castTo(DataType.BFLOAT16);
+                    INDArray swiBf16 = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                            xBf16, wGateU8, wUpU8, wDownU8, topkIdx, topkWgt, false, qType, qType, qType))[0];
+                    assertEquals(DataType.BFLOAT16, swiBf16.dataType());
+                    INDArray swiBf16F = swiBf16.castTo(DataType.FLOAT);
+                    assertFalse(swiBf16F.isNaN().any(), "BF16 SwiGLU NaN for quant=" + qType);
+                    double refMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(swiDense).maxNumber().doubleValue());
+                    double bf16DenseDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(
+                            swiDense.sub(swiBf16F)).maxNumber().doubleValue();
+                    assertTrue(bf16DenseDiff <= Math.max(2e-2, 2.5e-2 * refMax),
+                            "BF16 SwiGLU vs FP32 dense quant=" + qType + " T=5 maxDiff=" + bf16DenseDiff + " refMax=" + refMax);
+                    // Exact per-token parity against T=1 BF16 decode kernel
+                    for (int t = 0; t < T; t++) {
+                        INDArray xt = xBf16.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                org.nd4j.linalg.indexing.NDArrayIndex.interval(t, t + 1),
+                                org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c');
+                        INDArray it = topkIdx.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                org.nd4j.linalg.indexing.NDArrayIndex.interval(t, t + 1),
+                                org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c');
+                        INDArray wt = topkWgt.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                org.nd4j.linalg.indexing.NDArrayIndex.interval(t, t + 1),
+                                org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c');
+                        INDArray refTok = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                                xt, wGateU8, wUpU8, wDownU8, it, wt, false, qType, qType, qType))[0].castTo(DataType.FLOAT);
+                        INDArray gotTok = swiBf16F.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                org.nd4j.linalg.indexing.NDArrayIndex.interval(t, t + 1),
+                                org.nd4j.linalg.indexing.NDArrayIndex.all());
+                        double tokMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(refTok).maxNumber().doubleValue());
+                        double tokDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(refTok.sub(gotTok)).maxNumber().doubleValue();
+                        assertTrue(tokDiff <= Math.max(1e-2, 1e-2 * tokMax),
+                                "BF16 T=5 compact-grouped vs T=1 decode quant=" + qType + " tok=" + t
+                                        + " maxDiff=" + tokDiff + " tokMax=" + tokMax);
+                    }
+                }
 
                 // B. 1-proj ClampedSquaredReLU (NemoChonk path, TILE_T=16 on prefill)
                 INDArray r2Dense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(

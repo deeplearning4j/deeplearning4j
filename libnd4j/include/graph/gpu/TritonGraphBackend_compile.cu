@@ -1166,15 +1166,38 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
     if (!seg.def.allFrozenConstants && segEnd >= segStart && totalOutputSlots > 0 && totalSlots > 0 &&
         requestedOutputSlotIndices != nullptr && numRequestedOutputs > 0 &&
         compiledSeg.audit.size() == static_cast<size_t>(segEnd - segStart + 1)) {
-      auto isZeroDispatchInput0OnlyAlias = [](const NativeSlot& s) -> bool {
-        if (s.flags.inPlaceFused || s.hasValueDependentShape()) return false;
-        const bool resolvedIdentityAlias = s.isIdentityOp() && !s.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD);
+      auto isZeroDispatchInput0OnlyAlias = [&](const NativeSlot& s) -> bool {
+        if (s.flags.inPlaceFused) return false;
+        const bool resolvedIdentityAlias =
+            !s.hasValueDependentShape() && s.isIdentityOp() && !s.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD);
         if (resolvedIdentityAlias) return true;
-        if (!s.slotPhase.isViewProducer || !s.shapeCacheValid() || s.shapeCache.cachedOutputShapes.empty()) {
+        if (!s.slotPhase.isViewProducer || !s.shapeCacheValid() || s.shapeCache.cachedOutputShapes.empty() ||
+            s.shapeCache.cachedOutputShapes[0] == nullptr) {
           return false;
         }
         auto* opDesc = s.ident.op != nullptr ? s.ident.op->getOpDescriptor() : nullptr;
-        return opDesc == nullptr || opDesc->getViewOffsetFn() == nullptr;
+        if (opDesc != nullptr && opDesc->getViewOffsetFn() != nullptr) return false;
+        if (!s.hasValueDependentShape()) return true;
+        // Sealed value-dependent view (e.g. reshape(x, stack_of_dims)): matches
+        // NativeDynamicShapePlan's valueDepGapSlotFastEligible tick-only contract.
+        // During CUDA graph capture, a fixed-extent same-buffer view alias executes
+        // as VIEW_TICK (zero kernels, never reads input[1+]). Slices and dynamic/live-host
+        // ops are strictly excluded so runtime control tensors remain live.
+        if (s.flags.isDynamicShape || s.hasDynamicOutputSize() || s.requiresLiveHostExecution() ||
+            s.hasOpTrait(sd::ops::OP_TRAIT_SLICE) || !s.aliasesInput() ||
+            s.wiring.numOutputs != 1 || s.wiring.numInputs < 1 ||
+            s.wiring.outputSlotIndices == nullptr || s.wiring.inputSourceIndices == nullptr) {
+          return false;
+        }
+        const int outIdx = s.wiring.outputSlotIndices[0];
+        const int inSrc = s.wiring.inputSourceIndices[0];
+        NDArray* outArr = (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots != nullptr)
+                              ? outputSlots[outIdx]
+                              : nullptr;
+        NDArray* inArr = planSourceArray(inSrc, externalInputs, numExternalInputs, outputSlots, totalOutputSlots);
+        return outArr != nullptr && inArr != nullptr &&
+               outArr->dataBuffer() != nullptr && inArr->dataBuffer() != nullptr &&
+               outArr->dataBuffer() == inArr->dataBuffer();
       };
       auto isElidableShapeMetadataOp = [&](const NativeSlot& s) -> bool {
         if (s.flags.inPlaceFused || s.flags.priorOutputInputs > 0 || s.runtimeRandomGenerator != nullptr ||
@@ -1185,17 +1208,28 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
         if (op == "shape_of" || op == "size_at" || op == "rank" || op == "stack" || op == "concat") {
           return true;
         }
-        if (op == "gather") {
+        const bool isGather = (op == "gather");
+        const bool isSmallIntShapeMath =
+            (op == "cast" || op == "add" || op == "subtract" || op == "multiply" ||
+             op == "floordiv" || op == "realdiv" || op == "mod" ||
+             op == "add_scalar" || op == "subtract_scalar" || op == "multiply_scalar" ||
+             op == "floordiv_scalar" || op == "expand_dims" || op == "squeeze" || op == "reshape");
+        if (isGather || isSmallIntShapeMath) {
           for (int o = 0; o < s.wiring.numOutputs; ++o) {
             const int outIdx = s.wiring.outputSlotIndices[o];
             DataType dt = DataType::UNKNOWN;
+            LongType elemLen = -1;
             if (outIdx >= 0 && outIdx < totalOutputSlots && outputSlots != nullptr && outputSlots[outIdx] != nullptr) {
               dt = outputSlots[outIdx]->dataType();
+              elemLen = outputSlots[outIdx]->lengthOf();
             } else if (s.shapeCacheValid() && o < static_cast<int>(s.shapeCache.cachedOutputShapes.size()) &&
                        s.shapeCache.cachedOutputShapes[static_cast<size_t>(o)] != nullptr) {
-              dt = ArrayOptions::dataType(s.shapeCache.cachedOutputShapes[static_cast<size_t>(o)]);
+              const LongType* cachedShape = s.shapeCache.cachedOutputShapes[static_cast<size_t>(o)];
+              dt = ArrayOptions::dataType(cachedShape);
+              elemLen = shape::length(cachedShape);
             }
             if (dt != DataType::INT32 && dt != DataType::INT64) return false;
+            if (isSmallIntShapeMath && (elemLen < 0 || elemLen > 16)) return false;
           }
           return true;
         }
