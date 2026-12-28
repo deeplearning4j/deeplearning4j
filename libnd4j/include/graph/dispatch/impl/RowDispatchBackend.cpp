@@ -2980,6 +2980,13 @@ bool isFastChainableCastDispatch_(const kernelspec::RowDispatch& d) {
          d.slot.outputs[0].elements() > 0;
 }
 
+bool mapHasFoldOrMismatchedOutput_(const kernelspec::RowDispatch& d, const std::vector<LongType>& space) {
+  for (const auto& output : d.map.outputs) {
+    if (!output.sumAxes.empty() || output.shape != space) return true;
+  }
+  return false;
+}
+
 bool canStructurallyFuseWholeRange_(const std::vector<kernelspec::RowDispatch>& members) {
   if (members.size() <= 1) return true;
   const kernelspec::RowDispatch& head = members.front();
@@ -2989,19 +2996,25 @@ bool canStructurallyFuseWholeRange_(const std::vector<kernelspec::RowDispatch>& 
   const bool headCanChain =
       head.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(head) && head.kernelStatusCode == 0 &&
       ((headProducer && head.slot.outputs.size() == 1) || headCast ||
-       head.kind == kernelspec::RowProgramKind::MAP);
+       (head.kind == kernelspec::RowProgramKind::MAP &&
+        (head.map.invocation.spec == nullptr ||
+         !exprGraphAddressesMemberInputsDirectly_(head.map.invocation.spec->body)) &&
+        !mapHasFoldOrMismatchedOutput_(head, head.map.space)));
   if (!headCanChain) return false;
   const std::vector<LongType>& headSpace =
       (headProducer || headCast) ? head.slot.outputs.front().shape : head.map.space;
   for (size_t i = 1; i < members.size(); ++i) {
     const kernelspec::RowDispatch& m = members[i];
-    if (!m.hasProgram() || m.kernelStatusCode != 0 || m.slot.device.ordinal != head.slot.device.ordinal) {
+    if (!m.hasProgram() || m.kernelStatusCode != 0 || m.slot.device.ordinal != head.slot.device.ordinal ||
+        kernelspec::dispatchDrawsRuntimeState(m)) {
       return false;
     }
-    if (kernelspec::dispatchDrawsRuntimeState(m)) continue;
     if (isFastChainableCastDispatch_(m)) {
       if (m.slot.outputs.front().shape != headSpace) return false;
-    } else if (m.kind != kernelspec::RowProgramKind::MAP || m.map.space != headSpace) {
+    } else if (m.kind != kernelspec::RowProgramKind::MAP || m.map.space != headSpace ||
+               (m.map.invocation.spec != nullptr &&
+                exprGraphAddressesMemberInputsDirectly_(m.map.invocation.spec->body)) ||
+               mapHasFoldOrMismatchedOutput_(m, headSpace)) {
       return false;
     }
   }
@@ -4128,19 +4141,25 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
     const bool headCanChain =
         head.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(head) && head.kernelStatusCode == 0 &&
         ((headProducer && head.slot.outputs.size() == 1) || headCast ||
-         head.kind == kernelspec::RowProgramKind::MAP);
+         (head.kind == kernelspec::RowProgramKind::MAP &&
+          (head.map.invocation.spec == nullptr ||
+           !exprGraphAddressesMemberInputsDirectly_(head.map.invocation.spec->body)) &&
+          !mapHasFoldOrMismatchedOutput_(head, head.map.space)));
     if (!headCanChain) return false;
     const std::vector<LongType>& headSpace =
         (headProducer || headCast) ? head.slot.outputs.front().shape : head.map.space;
     for (size_t i = 1; i < borrowedMembers.size(); ++i) {
       const kernelspec::RowDispatch& m = *borrowedMembers[i];
-      if (!m.hasProgram() || m.kernelStatusCode != 0 || m.slot.device.ordinal != head.slot.device.ordinal) {
+      if (!m.hasProgram() || m.kernelStatusCode != 0 || m.slot.device.ordinal != head.slot.device.ordinal ||
+          kernelspec::dispatchDrawsRuntimeState(m)) {
         return false;
       }
-      if (kernelspec::dispatchDrawsRuntimeState(m)) continue;
       if (isFastChainableCastDispatch_(m)) {
         if (m.slot.outputs.front().shape != headSpace) return false;
-      } else if (m.kind != kernelspec::RowProgramKind::MAP || m.map.space != headSpace) {
+      } else if (m.kind != kernelspec::RowProgramKind::MAP || m.map.space != headSpace ||
+                 (m.map.invocation.spec != nullptr &&
+                  exprGraphAddressesMemberInputsDirectly_(m.map.invocation.spec->body)) ||
+                 mapHasFoldOrMismatchedOutput_(m, headSpace)) {
         return false;
       }
     }
@@ -4240,6 +4259,14 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
     }
     std::vector<LongType> visible;
     visible.reserve(8);
+    // Hoist runMembers/runVisible across iterations so rejected single-member pairs
+    // retain their heap capacity instead of malloc/free'ing ~80-160 KB per slot,
+    // and pre-reserve up to 8 slots to avoid RowDispatch move-reallocation on chains.
+    std::vector<kernelspec::RowDispatch> runMembers;
+    std::vector<LongType> runVisible;
+    runVisible.reserve(8);
+    const size_t runReserveCap =
+        maxMembers > 0 ? std::min<size_t>(static_cast<size_t>(maxMembers), 8u) : 8u;
     runs.reserve(static_cast<size_t>(count));
     for (int at = 0; at < count;) {
       if (!rejections[static_cast<size_t>(at)].empty()) {
@@ -4258,18 +4285,24 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
       }
       int runLast = at;
       std::string stopReason;
-      std::vector<kernelspec::RowDispatch> runMembers;
-      std::vector<LongType> runVisible;
+      runMembers.clear();
+      runVisible.clear();
       const kernelspec::RowDispatch& headInit = *borrowedMembers[static_cast<size_t>(at)];
       const int headDeviceOrdinal = headInit.slot.device.ordinal;
       const bool headProducer =
           headInit.kind == kernelspec::RowProgramKind::REDUCE || kernelspec::stagesAsMatmul(headInit.kind);
       const bool headCast = !headProducer && isFastChainableCastDispatch_(headInit);
+      const bool headDirectInputMap =
+          headInit.kind == kernelspec::RowProgramKind::MAP && headInit.map.invocation.spec != nullptr &&
+          exprGraphAddressesMemberInputsDirectly_(headInit.map.invocation.spec->body);
+      const bool headFoldMap =
+          headInit.kind == kernelspec::RowProgramKind::MAP &&
+          mapHasFoldOrMismatchedOutput_(headInit, headInit.map.space);
       const bool headCanChain =
           headInit.hasProgram() && !kernelspec::dispatchDrawsRuntimeState(headInit) &&
           headInit.kernelStatusCode == 0 &&
           ((headProducer && headInit.slot.outputs.size() == 1) || headCast ||
-           headInit.kind == kernelspec::RowProgramKind::MAP);
+           (headInit.kind == kernelspec::RowProgramKind::MAP && !headDirectInputMap && !headFoldMap));
       const std::vector<LongType>* headSpace =
           headCanChain ? &((headProducer || headCast) ? headInit.slot.outputs.front().shape : headInit.map.space)
                        : nullptr;
@@ -4280,8 +4313,19 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
         const kernelspec::RowDispatch& cand = *borrowedMembers[static_cast<size_t>(next)];
         if (!headCanChain || !cand.hasProgram() || cand.kernelStatusCode != 0 ||
             cand.slot.device.ordinal != headDeviceOrdinal) {
+          if (headDirectInputMap) {
+            stopReason = "a MAP reading member-local inputs via INPUT_GATHER/INPUT_EXTENT runs as its own dispatch";
+            break;
+          }
+          if (headFoldMap) {
+            stopReason = "a chained MAP must write its whole index space without a fold";
+            break;
+          }
           if (!DSP_DIAG_ENABLED(FUSION)) break;
-        } else if (!kernelspec::dispatchDrawsRuntimeState(cand)) {
+        } else if (kernelspec::dispatchDrawsRuntimeState(cand)) {
+          stopReason = "a stateful draw needs its own ordered dispatch";
+          break;
+        } else {
           const bool candCast = isFastChainableCastDispatch_(cand);
           if (candCast) {
             if (cand.slot.outputs.front().shape != *headSpace) {
@@ -4291,10 +4335,17 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
           } else if (cand.kind != kernelspec::RowProgramKind::MAP || cand.map.space != *headSpace) {
             stopReason = "every chained member must be a MAP over the producer's output space";
             break;
+          } else if (cand.map.invocation.spec != nullptr &&
+                     exprGraphAddressesMemberInputsDirectly_(cand.map.invocation.spec->body)) {
+            stopReason = "a MAP reading member-local inputs via INPUT_GATHER/INPUT_EXTENT runs as its own dispatch";
+            break;
+          } else if (mapHasFoldOrMismatchedOutput_(cand, *headSpace)) {
+            stopReason = "a chained MAP must write its whole index space without a fold";
+            break;
           }
         }
         if (runMembers.empty()) {
-          runMembers.reserve(4);
+          if (runMembers.capacity() < runReserveCap) runMembers.reserve(runReserveCap);
           runMembers.emplace_back();
           materializeBorrowedMember(static_cast<size_t>(at), runMembers.back());
         }

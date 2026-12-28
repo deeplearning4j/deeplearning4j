@@ -74,20 +74,12 @@ enum class VulkanFailoverPlacement : uint8_t {
 };
 
 struct VulkanAllocRecord {
-  int            deviceId    = -1;
-  uint32_t       memTypeIdx  = UINT32_MAX;   // VkDeviceMemory type index
-  VkMemoryPropertyFlags memoryPropertyFlags = 0;
-  bool           dedicated   = false;        // standalone vkAllocateMemory
-  bool           hostVisible = false;        // can be host-mapped
   void*          mappedPtr   = nullptr;      // non-null when host-visible
   // Block-suballocation fields (used when !dedicated)
   void*          blockKey    = nullptr;      // ptr to the Block this belongs to
   VkDeviceSize   offsetInBlock = 0;
   // Every allocation owns one transfer/storage-capable VkBuffer.
   VkBuffer       buffer        = VK_NULL_HANDLE;
-  // Preserve the exact creation/allocation contract for dedicated OPAQUE_FD imports.
-  VkBufferUsageFlags bufferUsage = 0;
-  VkMemoryAllocateFlags allocationFlags = 0;
   VkDevice       logicalDevice = VK_NULL_HANDLE;
   VkDeviceSize   logicalSize   = 0;  // bytes requested by the caller
   // VkBuffer extent: logicalSize padded to whole 32-bit words. Shaders
@@ -98,15 +90,6 @@ struct VulkanAllocRecord {
   // Backing allocation metadata required by Vulkan external-memory import.
   VkDeviceMemory backingMemory = VK_NULL_HANDLE;
   VkDeviceSize   backingSize   = 0;
-  bool           externalShareable = false;
-  // allocateHostVisible's pinned host memory. It is host memory even when its
-  // memory type is also DEVICE_LOCAL, as on a device with a single memory type.
-  bool           hostAllocation = false;
-  // Set when allocate() could not place the request on the device's own
-  // memory and the failover policy placed it in host memory instead. Such an
-  // allocation is not charged to the device's pool/manager accounting;
-  // PINNED_HOST is charged to the pinned-host byte count until freed.
-  VulkanFailoverPlacement failoverPlacement = VulkanFailoverPlacement::NONE;
   // Monotonically increasing, process-wide counter stamped by
   // VulkanMemoryPool at every allocation registration (allocateDedicated()
   // and the block suballocator's allocate()). Exists because neither of our
@@ -123,6 +106,23 @@ struct VulkanAllocRecord {
   // coincidentally reused the same address/handle" (ABA) by comparing
   // generations instead of relying on token/handle equality alone.
   uint64_t       generation  = 0;
+  int            deviceId    = -1;
+  uint32_t       memTypeIdx  = UINT32_MAX;   // VkDeviceMemory type index
+  VkMemoryPropertyFlags memoryPropertyFlags = 0;
+  // Preserve the exact creation/allocation contract for dedicated OPAQUE_FD imports.
+  VkBufferUsageFlags bufferUsage = 0;
+  VkMemoryAllocateFlags allocationFlags = 0;
+  bool           dedicated   = false;        // standalone vkAllocateMemory
+  bool           hostVisible = false;        // can be host-mapped
+  bool           externalShareable = false;
+  // allocateHostVisible's pinned host memory. It is host memory even when its
+  // memory type is also DEVICE_LOCAL, as on a device with a single memory type.
+  bool           hostAllocation = false;
+  // Set when allocate() could not place the request on the device's own
+  // memory and the failover policy placed it in host memory instead. Such an
+  // allocation is not charged to the device's pool/manager accounting;
+  // PINNED_HOST is charged to the pinned-host byte count until freed.
+  VulkanFailoverPlacement failoverPlacement = VulkanFailoverPlacement::NONE;
   // Set by recycleSpanInQueueOrder(): the block span behind this allocation
   // was already returned to the free list (and its bytes to the device
   // accounting) at free time, in queue order. The record, its VkBuffer and its

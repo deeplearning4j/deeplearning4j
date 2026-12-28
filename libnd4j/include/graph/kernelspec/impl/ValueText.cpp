@@ -137,16 +137,23 @@ inline bool deviceProfileTextEqual(const DeviceProfile& a, const DeviceProfile& 
   return true;
 }
 inline char* appendIntBuf(char* dst, long long value) noexcept {
-  if (value >= 0 && value < 10) {
+  static constexpr char kDigits100[201] =
+      "0001020304050607080910111213141516171819"
+      "2021222324252627282930313233343536373839"
+      "4041424344454647484950515253545556575859"
+      "6061626364656667686970717273747576777879"
+      "8081828384858687888990919293949596979899";
+  if (static_cast<unsigned long long>(value) < 10ULL) {
     *dst++ = static_cast<char>('0' + value);
     *dst++ = ' ';
     return dst;
   }
-  if (value >= 10 && value < 100) {
-    *dst++ = static_cast<char>('0' + (value / 10));
-    *dst++ = static_cast<char>('0' + (value % 10));
-    *dst++ = ' ';
-    return dst;
+  if (static_cast<unsigned long long>(value) < 100ULL) {
+    const size_t idx = static_cast<size_t>(value) * 2u;
+    dst[0] = kDigits100[idx];
+    dst[1] = kDigits100[idx + 1u];
+    dst[2] = ' ';
+    return dst + 3;
   }
   uint64_t mag = 0;
   if (value < 0) {
@@ -157,10 +164,20 @@ inline char* appendIntBuf(char* dst, long long value) noexcept {
   }
   char tmp[20];
   char* p = tmp + sizeof(tmp);
-  do {
-    *--p = static_cast<char>('0' + (mag % 10ULL));
-    mag /= 10ULL;
-  } while (mag != 0ULL);
+  while (mag >= 100ULL) {
+    const uint64_t q = mag / 100ULL;
+    const size_t r = static_cast<size_t>(mag - q * 100ULL) * 2u;
+    mag = q;
+    *--p = kDigits100[r + 1u];
+    *--p = kDigits100[r];
+  }
+  if (mag >= 10ULL) {
+    const size_t r = static_cast<size_t>(mag) * 2u;
+    *--p = kDigits100[r + 1u];
+    *--p = kDigits100[r];
+  } else {
+    *--p = static_cast<char>('0' + mag);
+  }
   const size_t digits = static_cast<size_t>((tmp + sizeof(tmp)) - p);
   std::memcpy(dst, p, digits);
   dst += digits;
@@ -183,6 +200,24 @@ inline char* appendRealBuf(char* dst, double value) noexcept {
 
 void ValueTextWriter::integer(long long value) {
   if (_out.empty() && _out.capacity() < 256u) _out.reserve(256u);
+  if (static_cast<unsigned long long>(value) < 10ULL) {
+    _out.push_back(static_cast<char>('0' + value));
+    _out.push_back(' ');
+    return;
+  }
+  if (static_cast<unsigned long long>(value) < 100ULL) {
+    static constexpr char kDigits100[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    const size_t idx = static_cast<size_t>(value) * 2u;
+    _out.push_back(kDigits100[idx]);
+    _out.push_back(kDigits100[idx + 1u]);
+    _out.push_back(' ');
+    return;
+  }
   char buf[24];
   char* end = appendIntBuf(buf, value);
   _out.append(buf, static_cast<size_t>(end - buf));

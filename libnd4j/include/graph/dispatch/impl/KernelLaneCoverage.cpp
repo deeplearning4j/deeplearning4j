@@ -1122,20 +1122,27 @@ void recordCentralLaneEvidence(const std::string& engine, const RowDispatch& dis
       return h;
     }
   };
-  FastEvidenceKey fastKey;
-  fastKey.engine = engine;
+  struct EvidenceTls {
+    std::unordered_map<FastEvidenceKey, uint8_t, FastEvidenceKeyHash> seen;
+    FastEvidenceKey scratchKey;
+  };
+  thread_local EvidenceTls tlsEvidence;
+  FastEvidenceKey& fastKey = tlsEvidence.scratchKey;
+  fastKey.engine.assign(engine);
   fastKey.rowPtr = rowPtr;
   fastKey.opHash = legacySlot ? 0 : dispatch.slot.opHash;
   fastKey.legacyFamily = legacySlot ? dispatch.slot.legacyFamily : 0;
   fastKey.legacyOpNum = legacySlot ? dispatch.slot.legacyOpNum : -1;
   fastKey.compute = dispatch.compute;
-  fastKey.artifact = artifact;
+  fastKey.artifact.assign(artifact);
+  fastKey.inputs.clear();
   fastKey.inputs.reserve(dispatch.slot.inputs.size());
   for (const auto& input : dispatch.slot.inputs) fastKey.inputs.push_back(operandLiveType(input));
+  fastKey.outputs.clear();
   fastKey.outputs.reserve(dispatch.slot.outputs.size());
   for (const auto& output : dispatch.slot.outputs) fastKey.outputs.push_back(operandLiveType(output));
   if (fastKey.inputs.empty() && fastKey.outputs.empty()) return;
-  thread_local std::unordered_map<FastEvidenceKey, uint8_t, FastEvidenceKeyHash> tlsEvidenceSeen;
+  auto& tlsEvidenceSeen = tlsEvidence.seen;
   auto seenIt = tlsEvidenceSeen.find(fastKey);
   if (seenIt != tlsEvidenceSeen.end() && (seenIt->second & stageBit) == stageBit) {
     return;
@@ -1180,7 +1187,7 @@ void recordCentralLaneEvidence(const std::string& engine, const RowDispatch& dis
     seenIt->second |= stageBit;
   } else {
     if (tlsEvidenceSeen.size() >= 2048u) tlsEvidenceSeen.clear();
-    tlsEvidenceSeen.emplace(std::move(fastKey), stageBit);
+    tlsEvidenceSeen.emplace(fastKey, stageBit);
   }
 }
 

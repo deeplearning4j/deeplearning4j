@@ -536,7 +536,8 @@ std::atomic<size_t> g_nonHostMappedAllocCount{0};
 
 static_assert(std::is_trivially_copyable<VulkanAllocRecord>::value,
               "VulkanAllocRecord must remain trivially copyable for seqlock resolve cache");
-constexpr size_t kResolveCacheSlots = 4096;
+constexpr size_t kResolveCacheSets = 2048;
+constexpr size_t kResolveCacheWays = 2;
 constexpr size_t kAllocRecordWords =
     (sizeof(VulkanAllocRecord) + sizeof(uint64_t) - 1) / sizeof(uint64_t);
 
@@ -549,22 +550,49 @@ struct alignas(64) ResolveCacheSlot {
   std::atomic<uint64_t> words[kAllocRecordWords];
 };
 
-std::atomic<uint64_t> g_resolveCacheEpoch{1};
-ResolveCacheSlot g_resolveCache[kResolveCacheSlots];
+struct ResolveCacheSet {
+  ResolveCacheSlot ways[kResolveCacheWays];
+  uint8_t nextVictim = 0;  // mutated only under registryMtx_
+};
 
-inline size_t resolveCacheIndex(const void* ptr) {
+std::atomic<uint64_t> g_resolveCacheEpoch{1};
+ResolveCacheSet g_resolveCache[kResolveCacheSets];
+
+inline size_t resolveCacheSetIndex(const void* ptr) {
   uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr));
   x ^= (x >> 16);
   x *= 0x9e3779b97f4a7c15ULL;
   x ^= (x >> 32);
-  return static_cast<size_t>(x) & (kResolveCacheSlots - 1);
+  return static_cast<size_t>(x) & (kResolveCacheSets - 1);
 }
 
 inline void resolveCachePublishLocked(const VulkanMemoryPool* pool, const void* ptr,
                                       const VulkanAllocRecord& rec) {
   if (ptr == nullptr) return;
   const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_relaxed);
-  auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
+  auto& set = g_resolveCache[resolveCacheSetIndex(ptr)];
+  size_t way = kResolveCacheWays;
+  for (size_t i = 0; i < kResolveCacheWays; ++i) {
+    if (set.ways[i].ptr.load(std::memory_order_relaxed) == ptr &&
+        set.ways[i].pool.load(std::memory_order_relaxed) == pool) {
+      way = i;
+      break;
+    }
+  }
+  if (way == kResolveCacheWays) {
+    for (size_t i = 0; i < kResolveCacheWays; ++i) {
+      if (set.ways[i].ptr.load(std::memory_order_relaxed) == nullptr ||
+          set.ways[i].epoch.load(std::memory_order_relaxed) != curEpoch) {
+        way = i;
+        break;
+      }
+    }
+  }
+  if (way == kResolveCacheWays) {
+    way = static_cast<size_t>(set.nextVictim & 1u);
+    set.nextVictim ^= 1u;
+  }
+  auto& slot = set.ways[way];
   const uint64_t s = slot.seq.load(std::memory_order_relaxed);
   slot.seq.store(s + 1ULL, std::memory_order_relaxed);
   std::atomic_thread_fence(std::memory_order_release);
@@ -582,15 +610,18 @@ inline void resolveCachePublishLocked(const VulkanMemoryPool* pool, const void* 
 
 inline void resolveCacheInvalidateSlotLocked(const void* ptr) {
   if (ptr == nullptr) return;
-  auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
-  if (slot.ptr.load(std::memory_order_relaxed) != ptr) return;
-  const uint64_t s = slot.seq.load(std::memory_order_relaxed);
-  slot.seq.store(s + 1ULL, std::memory_order_relaxed);
-  std::atomic_thread_fence(std::memory_order_release);
-  slot.ptr.store(nullptr, std::memory_order_relaxed);
-  slot.pool.store(nullptr, std::memory_order_relaxed);
-  slot.deviceId.store(-1, std::memory_order_relaxed);
-  slot.seq.store(s + 2ULL, std::memory_order_release);
+  auto& set = g_resolveCache[resolveCacheSetIndex(ptr)];
+  for (size_t i = 0; i < kResolveCacheWays; ++i) {
+    auto& slot = set.ways[i];
+    if (slot.ptr.load(std::memory_order_relaxed) != ptr) continue;
+    const uint64_t s = slot.seq.load(std::memory_order_relaxed);
+    slot.seq.store(s + 1ULL, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    slot.ptr.store(nullptr, std::memory_order_relaxed);
+    slot.pool.store(nullptr, std::memory_order_relaxed);
+    slot.deviceId.store(-1, std::memory_order_relaxed);
+    slot.seq.store(s + 2ULL, std::memory_order_release);
+  }
 }
 
 inline void registryInsertLocked(const VulkanMemoryPool* pool,
@@ -3242,23 +3273,27 @@ bool VulkanMemoryPool::resolveRecordLocked(const void* ptr, VulkanAllocRecord& r
 bool VulkanMemoryPool::resolveRecord(void* ptr, VulkanAllocRecord& record,
                                      VkDeviceSize& byteOffset) const {
   if (ptr != nullptr) {
-    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_acquire);
-    const auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
-    const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
-    if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
-        slot.epoch.load(std::memory_order_relaxed) == curEpoch &&
-        slot.pool.load(std::memory_order_relaxed) == this &&
-        slot.ptr.load(std::memory_order_relaxed) == ptr) {
-      uint64_t buf[kAllocRecordWords];
-      for (size_t w = 0; w < kAllocRecordWords; ++w) {
-        buf[w] = slot.words[w].load(std::memory_order_relaxed);
-      }
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (slot.seq.load(std::memory_order_relaxed) == s1 &&
-          g_resolveCacheEpoch.load(std::memory_order_relaxed) == curEpoch) {
-        std::memcpy(&record, buf, sizeof(VulkanAllocRecord));
-        byteOffset = 0;
-        return true;
+    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_relaxed);
+    const auto& set = g_resolveCache[resolveCacheSetIndex(ptr)];
+    for (size_t way = 0; way < kResolveCacheWays; ++way) {
+      const auto& slot = set.ways[way];
+      const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+      if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
+          slot.ptr.load(std::memory_order_relaxed) == ptr &&
+          slot.pool.load(std::memory_order_relaxed) == this &&
+          slot.epoch.load(std::memory_order_relaxed) == curEpoch) {
+        uint64_t buf[kAllocRecordWords];
+        for (size_t w = 0; w < kAllocRecordWords; ++w) {
+          buf[w] = slot.words[w].load(std::memory_order_relaxed);
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == s1 &&
+            g_resolveCacheEpoch.load(std::memory_order_relaxed) == curEpoch) {
+          std::memcpy(&record, buf, sizeof(VulkanAllocRecord));
+          byteOffset = 0;
+          return true;
+        }
+        break;
       }
     }
   }
@@ -3902,18 +3937,22 @@ uint64_t VulkanMemoryPool::getFreeMemory(int deviceId) const {
 
 int VulkanMemoryPool::getDeviceId(void* ptr) const {
   if (ptr != nullptr) {
-    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_acquire);
-    const auto& slot = g_resolveCache[resolveCacheIndex(ptr)];
-    const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
-    if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
-        slot.epoch.load(std::memory_order_relaxed) == curEpoch &&
-        slot.pool.load(std::memory_order_relaxed) == this &&
-        slot.ptr.load(std::memory_order_relaxed) == ptr) {
-      const int dev = slot.deviceId.load(std::memory_order_relaxed);
-      std::atomic_thread_fence(std::memory_order_acquire);
-      if (slot.seq.load(std::memory_order_relaxed) == s1 &&
-          g_resolveCacheEpoch.load(std::memory_order_relaxed) == curEpoch) {
-        return dev;
+    const uint64_t curEpoch = g_resolveCacheEpoch.load(std::memory_order_relaxed);
+    const auto& set = g_resolveCache[resolveCacheSetIndex(ptr)];
+    for (size_t way = 0; way < kResolveCacheWays; ++way) {
+      const auto& slot = set.ways[way];
+      const uint64_t s1 = slot.seq.load(std::memory_order_acquire);
+      if ((s1 & 1ULL) == 0ULL && s1 != 0ULL &&
+          slot.ptr.load(std::memory_order_relaxed) == ptr &&
+          slot.pool.load(std::memory_order_relaxed) == this &&
+          slot.epoch.load(std::memory_order_relaxed) == curEpoch) {
+        const int dev = slot.deviceId.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) == s1 &&
+            g_resolveCacheEpoch.load(std::memory_order_relaxed) == curEpoch) {
+          return dev;
+        }
+        break;
       }
     }
   }

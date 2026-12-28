@@ -46,7 +46,10 @@ class SD_LIB_EXPORT ValueTextWriter {
   void integer(long long value);
   void real(double value);
   void text(const std::string& value);
-  void flag(bool value) { integer(value ? 1 : 0); }
+  void flag(bool value) {
+    _out.push_back(value ? '1' : '0');
+    _out.push_back(' ');
+  }
   void types(const std::vector<DataType>& values);
   void operand(const SlotOperand& operand);
   void operands(const std::vector<SlotOperand>& operands);
