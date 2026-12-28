@@ -2276,6 +2276,10 @@ bool vulkanDeviceComputeKnownIdle(int deviceId, uint64_t latestOrder) {
          latestOrder == g_lastIdleQueueOrder[deviceId].load(std::memory_order_acquire);
 }
 
+void vulkanDeviceNoteQueueOrderCompleted(int deviceId, uint64_t completedOrder) {
+  advanceTrackedIdleQueueOrder(deviceId, completedOrder);
+}
+
 bool vulkanDeviceHasDeferredPending(int deviceId) {
   return deviceId >= 0 && deviceId < kMaxTrackedIdleDevices &&
          g_deferredPendingByDevice[deviceId].load(std::memory_order_acquire);

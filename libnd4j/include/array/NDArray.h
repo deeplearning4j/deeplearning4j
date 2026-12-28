@@ -1673,19 +1673,10 @@ LongType *NDArray::shapeOf()  { return shape::shapeOf(shapeInfo()); }
 LongType *NDArray::stridesOf()  { return shape::stride(shapeInfo()); }
 
 //////////////////////////////////////////////////////////////////////////
-int NDArray::rankOf()  {
-  // shapeInfo() has recovery logic and fail-fast checks - use it instead of direct _shapeInfo access
-  const sd::LongType* shInfo = this->shapeInfo();
-
-  // Previous crashes show that in rare cases (exception handling issues, compiler optimization,
-  // or JNI boundary conditions), nullptr can still get through. This provides defense-in-depth
-  // to prevent SIGSEGV in shape::rank() which directly dereferences the pointer.
-  if (shInfo == nullptr) {
-    THROW_EXCEPTION("NDArray::rankOf() - shapeInfo() returned nullptr. "
-                    "This indicates a critical error in NDArray state.");
-  }
-
-  return shape::rank(shInfo);
+SD_INLINE int NDArray::rankOf()  {
+  // shapeInfo() already validates non-null and 0 <= rank <= SD_MAX_RANK via
+  // out-of-line sd::detail::throwInvalidShapeInfo, keeping rankOf() tiny and inlineable.
+  return shape::rank(this->shapeInfo());
 }
 
 //////////////////////////////////////////////////////////////////////////
@@ -1868,34 +1859,26 @@ bool NDArray::isSameShapeStrict(NDArray &other)  {
 }
 
 //////////////////////////////////////////////////////////////////////////
-bool NDArray::isEmpty()  {
-  // Use shapeInfo() accessor which has recovery logic and fail-fast validation
+SD_INLINE bool NDArray::isEmpty()  {
+  // shapeInfo() already validates non-null and 0 <= rank <= SD_MAX_RANK via
+  // out-of-line sd::detail::throwInvalidShapeInfo; keeping std::string/THROW out
+  // of this body allows Clang to inline isEmpty() into hot replay/binding loops.
   const sd::LongType* shInfo = this->shapeInfo();
-
-  if(shInfo[0] > SD_MAX_RANK || shInfo[0] < 0) {
-    std::string errorMessage;
-    errorMessage += "NDArray::isEmpty() - rank of array is out of range! Shape info could have been deallocated. ";
-    errorMessage += "Rank: ";
-    errorMessage += std::to_string(shInfo[0]);
-    errorMessage += " Max rank: ";
-    errorMessage += std::to_string(SD_MAX_RANK);
-    errorMessage += " Min rank: ";
-    errorMessage += std::to_string(0);
-    THROW_EXCEPTION(errorMessage.c_str());
-  }
-  bool baseEmpty =  ArrayOptions::hasPropertyBitSet(shInfo, ARRAY_EMPTY);
-  // Also treat arrays with zero length as empty (e.g., shape [0] without ARRAY_EMPTY flag)
-  // This handles rank-1 arrays that don't automatically get the ARRAY_EMPTY flag set
-  if (!baseEmpty && shape::length(shInfo) == 0) {
+  if (ArrayOptions::hasPropertyBitSet(shInfo, ARRAY_EMPTY)) {
     return true;
   }
-  // NOTE: Do NOT check "_buffer == nullptr" as a proxy for emptiness.
-  // A rank-0 (scalar) NDArray has a valid primary buffer after construction.
-  // During construction, _buffer starts as nullptr before allocation — checking it
-  // here would mis-classify every scalar being constructed as empty and skip buffer
-  // allocation, causing null-deref crashes in reduceNumber/execScalar (e.g. IsFinite).
-  // The ARRAY_EMPTY flag and zero-length check above are the correct emptiness tests.
-  return baseEmpty;
+  // Also treat arrays with any zero dimension as empty (e.g., shape [0] without
+  // ARRAY_EMPTY flag). Equivalent to shape::length(shInfo) == 0 when ARRAY_EMPTY
+  // is unset (rank == 0 returns 1), without multiplying dimensions.
+  // NOTE: Do NOT check "_buffer == nullptr" as a proxy for emptiness — a rank-0
+  // scalar NDArray has _buffer == nullptr during construction before allocation.
+  const sd::LongType rank = shInfo[0];
+  for (sd::LongType i = 0; i < rank; ++i) {
+    if (shInfo[1 + i] == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 //////////////////////////////////////////////////////////////////////////

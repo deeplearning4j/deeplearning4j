@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <tuple>
 
 namespace sd {
@@ -46,18 +47,31 @@ constexpr const char* kTapeVersion = "eot5";
 // storage (__emutls_get_address on Android).
 std::atomic<int> g_activeOracleScopeCount{0};
 
+inline uint64_t hashBytesMix(uint64_t h, const char* data, size_t len) {
+  constexpr uint64_t kMul = 0x9e3779b97f4a7c15ULL;
+  size_t i = 0;
+  for (; i + 8u <= len; i += 8u) {
+    uint64_t word = 0;
+    std::memcpy(&word, data + i, sizeof(word));
+    h ^= word;
+    h *= kMul;
+    h ^= (h >> 29);
+  }
+  if (i < len) {
+    uint64_t tail = 0;
+    std::memcpy(&tail, data + i, len - i);
+    h ^= tail ^ (static_cast<uint64_t>(len - i) << 56);
+    h *= kMul;
+  }
+  return h;
+}
+
 inline uint64_t hashOracleQuery(const std::string& oracle, const std::string& query) {
-  uint64_t h = 14695981039346656037ULL;
-  for (unsigned char c : oracle) {
-    h ^= static_cast<uint64_t>(c);
-    h *= 1099511628211ULL;
-  }
-  h ^= 0xffULL;
-  h *= 1099511628211ULL;
-  for (unsigned char c : query) {
-    h ^= static_cast<uint64_t>(c);
-    h *= 1099511628211ULL;
-  }
+  uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(oracle.size()) << 32) ^
+               static_cast<uint64_t>(query.size());
+  h = hashBytesMix(h, oracle.data(), oracle.size());
+  h ^= 0xff51afd7ed558ccdULL;
+  h = hashBytesMix(h, query.data(), query.size());
   h ^= (h >> 33);
   h *= 0xff51afd7ed558ccdULL;
   h ^= (h >> 33);
@@ -66,47 +80,59 @@ inline uint64_t hashOracleQuery(const std::string& oracle, const std::string& qu
 
 // Open-addressed O(1) index for the process-wide catalogEmissionOracleTape(),
 // guarded by catalogEmissionOracleTape()'s own _mutex inside record().
-// Avoids O(N^2) linear scans over _records without changing EmissionOracleTape's ABI/header.
+// Stores a 32-bit hash tag alongside each record index so rehashes avoid
+// re-hashing strings and probes reject mismatches without chasing cold string
+// buffers. Avoids O(N^2) linear scans without changing EmissionOracleTape's ABI.
 struct CatalogOracleHashIndex {
-  std::vector<uint32_t> slots;  // 0 = empty, else (recordIdx + 1)
+  struct Slot {
+    uint32_t hash32 = 0u;
+    uint32_t idxPlus1 = 0u;  // 0 = empty, else (recordIdx + 1)
+  };
+  std::vector<Slot> slots;
   size_t count = 0;
 
-  void rehash(const std::vector<EmissionOracleRecord>& records, size_t existingCount, size_t newCap) {
-    slots.assign(newCap, 0u);
+  void rehash(size_t newCap) {
+    std::vector<Slot> next(newCap);
     const size_t mask = newCap - 1u;
-    for (size_t i = 0; i < existingCount; ++i) {
-      size_t pos = static_cast<size_t>(hashOracleQuery(records[i].oracle, records[i].query)) & mask;
-      while (slots[pos] != 0u) pos = (pos + 1u) & mask;
-      slots[pos] = static_cast<uint32_t>(i + 1u);
+    for (const Slot& s : slots) {
+      if (s.idxPlus1 == 0u) continue;
+      size_t pos = static_cast<size_t>(s.hash32) & mask;
+      while (next[pos].idxPlus1 != 0u) pos = (pos + 1u) & mask;
+      next[pos] = s;
     }
-    count = existingCount;
+    slots.swap(next);
   }
 
   // Returns index into records if found, else SIZE_MAX.
-  size_t find(const std::vector<EmissionOracleRecord>& records, const std::string& oracle,
+  size_t find(const std::vector<EmissionOracleRecord>& records, uint64_t hash, const std::string& oracle,
               const std::string& query) const {
     if (slots.empty()) return static_cast<size_t>(-1);
+    const uint32_t h32 = static_cast<uint32_t>(hash);
     const size_t mask = slots.size() - 1u;
-    size_t pos = static_cast<size_t>(hashOracleQuery(oracle, query)) & mask;
+    size_t pos = static_cast<size_t>(h32) & mask;
     while (true) {
-      const uint32_t entry = slots[pos];
-      if (entry == 0u) return static_cast<size_t>(-1);
-      const size_t idx = static_cast<size_t>(entry - 1u);
-      if (records[idx].oracle == oracle && records[idx].query == query) return idx;
+      const Slot entry = slots[pos];
+      if (entry.idxPlus1 == 0u) return static_cast<size_t>(-1);
+      if (entry.hash32 == h32) {
+        const size_t idx = static_cast<size_t>(entry.idxPlus1 - 1u);
+        const EmissionOracleRecord& rec = records[idx];
+        if (rec.oracle == oracle && rec.query == query) return idx;
+      }
       pos = (pos + 1u) & mask;
     }
   }
 
-  void insert(const std::vector<EmissionOracleRecord>& records, size_t newIdx) {
+  void insert(uint64_t hash, size_t newIdx) {
     if (slots.empty()) {
-      rehash(records, newIdx, 1024u);
+      slots.resize(8192u);
     } else if ((count + 1u) * 2u > slots.size()) {
-      rehash(records, newIdx, slots.size() * 2u);
+      rehash(slots.size() * 2u);
     }
+    const uint32_t h32 = static_cast<uint32_t>(hash);
     const size_t mask = slots.size() - 1u;
-    size_t pos = static_cast<size_t>(hashOracleQuery(records[newIdx].oracle, records[newIdx].query)) & mask;
-    while (slots[pos] != 0u) pos = (pos + 1u) & mask;
-    slots[pos] = static_cast<uint32_t>(newIdx + 1u);
+    size_t pos = static_cast<size_t>(h32) & mask;
+    while (slots[pos].idxPlus1 != 0u) pos = (pos + 1u) & mask;
+    slots[pos] = Slot{h32, static_cast<uint32_t>(newIdx + 1u)};
     ++count;
   }
 };
@@ -142,7 +168,8 @@ void EmissionOracleTape::record(const std::string& oracle, const std::string& qu
   std::lock_guard<std::mutex> lock(_mutex);
   if (this == &catalogEmissionOracleTape()) {
     CatalogOracleHashIndex& idx = catalogOracleIndex();
-    const size_t existingIdx = idx.find(_records, oracle, query);
+    const uint64_t hash = hashOracleQuery(oracle, query);
+    const size_t existingIdx = idx.find(_records, hash, oracle, query);
     if (existingIdx != static_cast<size_t>(-1)) {
       const EmissionOracleRecord& existing = _records[existingIdx];
       if (existing.answer == answer) return;
@@ -150,9 +177,12 @@ void EmissionOracleTape::record(const std::string& oracle, const std::string& qu
                                   "' with '" + existing.answer + "', then with '" + answer + "'";
       THROW_EXCEPTION(message.c_str());
     }
+    if (_records.empty() && _records.capacity() < 4096u) {
+      _records.reserve(4096u);
+    }
     const size_t newIdx = _records.size();
     _records.push_back(EmissionOracleRecord{oracle, query, answer});
-    idx.insert(_records, newIdx);
+    idx.insert(hash, newIdx);
     return;
   }
   for (const EmissionOracleRecord& existing : _records) {

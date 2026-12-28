@@ -51,6 +51,7 @@ extern void vulkanEagerFlushBatchesReferencing(void* ptr);
 extern void vulkanEagerFlushAllBatches();
 extern bool vulkanDeviceDeferredActiveOnThisThread(int deviceId);
 extern bool vulkanDeviceComputeKnownIdle(int deviceId, uint64_t latestOrder);
+extern void vulkanDeviceNoteQueueOrderCompleted(int deviceId, uint64_t completedOrder);
 extern bool vulkanDeviceHasDeferredPending(int deviceId);
 
 namespace {
@@ -771,6 +772,13 @@ VulkanExecutionStream* VulkanExecutionStream::lookup(void* opaque, bool includeD
   if (opaque == nullptr) return nullptr;
   auto* candidate = reinterpret_cast<VulkanExecutionStream*>(opaque);
   if (!includeDestroyed) {
+    // Fast path for the persistent device-0 default streams (cleared only in
+    // destroyAll() before teardown): avoids seqlock + acquire fence on every
+    // steady-state decode token.
+    if (candidate == g_defaultExecution0.load(std::memory_order_acquire) ||
+        candidate == g_defaultCopy0.load(std::memory_order_acquire)) {
+      return candidate;
+    }
     const uint64_t seq1 = g_activeStreamSeq.load(std::memory_order_acquire);
     if ((seq1 & 1ULL) == 0ULL) {
       const int count = g_fastActiveStreamCount.load(std::memory_order_relaxed);
@@ -1015,6 +1023,8 @@ void VulkanExecutionStream::destroyAll() {
   std::vector<VulkanExecutionStream*> owned;
   {
     std::lock_guard<std::mutex> guard(registryMutex_);
+    g_defaultExecution0.store(nullptr, std::memory_order_release);
+    g_defaultCopy0.store(nullptr, std::memory_order_release);
     for (auto* stream : allStreams_) stream->active_ = false;
     activeStreams_.clear();
     publishActiveStreamSnapshotLocked(activeStreams_);
@@ -1022,8 +1032,6 @@ void VulkanExecutionStream::destroyAll() {
     retiredStreams_.clear();
     defaultExecutionStreams_.clear();
     defaultCopyStreams_.clear();
-    g_defaultExecution0.store(nullptr, std::memory_order_release);
-    g_defaultCopy0.store(nullptr, std::memory_order_release);
     owned.swap(ownedStreams_);
   }
   currentExecutionStream = nullptr;
@@ -1035,6 +1043,10 @@ void VulkanExecutionStream::destroyAll() {
 }
 
 bool VulkanExecutionStream::isActive() const {
+  if (this == g_defaultExecution0.load(std::memory_order_acquire) ||
+      this == g_defaultCopy0.load(std::memory_order_acquire)) {
+    return true;
+  }
   const uint64_t seq1 = g_activeStreamSeq.load(std::memory_order_acquire);
   if ((seq1 & 1ULL) == 0ULL) {
     const int count = g_fastActiveStreamCount.load(std::memory_order_relaxed);
@@ -1724,12 +1736,14 @@ bool VulkanExecutionStream::enqueueCopy(void* dst, const void* src, VkDeviceSize
     const bool noOpenTransferBatches =
         g_totalOpenTransferBatches.load(std::memory_order_relaxed) == 0 ||
         g_transferBatchesTls.batches.empty();
+    // Poll completed submissions first so finished fence-tracked work advances
+    // g_lastIdleQueueOrder and empties pending_ before checking deviceKnownIdle.
+    if (!pending_.empty()) {
+      collectCompleted(false, 0);
+    }
     const bool deviceKnownIdle =
         context_ != nullptr &&
         vulkanDeviceComputeKnownIdle(deviceId_, context_->latestQueueOrder());
-    if (deviceKnownIdle && !pending_.empty()) {
-      collectCompleted(false, 0);
-    }
     const bool streamAndThreadIdle =
         pending_.empty() && noOpenTransferBatches &&
         !vulkanDeviceHasDeferredPending(deviceId_);
@@ -2627,6 +2641,9 @@ void VulkanExecutionStream::completeAndDestroy(PendingSubmission& pending) {
     pending.fence = VK_NULL_HANDLE;
   }
   for (auto& cleanup : pending.cleanupCallbacks) cleanup();
+  if (pending.queueOrder != 0) {
+    vulkanDeviceNoteQueueOrderCompleted(deviceId_, pending.queueOrder);
+  }
   completedSequence_ = std::max(completedSequence_, pending.sequence);
 }
 
