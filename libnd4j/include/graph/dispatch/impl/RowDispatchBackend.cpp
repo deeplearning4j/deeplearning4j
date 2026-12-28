@@ -1106,14 +1106,15 @@ void dispatchLaneSlotSharedPtr_(
       !kernelspec::kernelSpecCensusAbsorbsDefect() &&
       kernelspec::boundEmissionOracleTape() == nullptr &&
       request.artifactOutputDirectory.empty() &&
-      !slotHasAnyLiveOutputSlot_(slots, slotIndex, totalSlots, request.liveOutputSlots,
-                                 request.numLiveOutputSlots) &&
       kernelspec::buildSlotDescKeyFast(device, slots, slotIndex, totalSlots,
                                        request.externalInputShapeInfos,
                                        request.numExternalInputShapeInfos,
                                        request.runtimeCompilationAllowed,
                                        request.runtimeArtifactDirectory,
-                                       request.artifactOutputDirectory, keyBuf)) {
+                                       request.artifactOutputDirectory, keyBuf,
+                                       request.liveOutputSlots,
+                                       request.numLiveOutputSlots,
+                                       request.externalInputOffsets)) {
     std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
     buildPersistentRowDispatchKeyInto(device, keyBuf.data(), keyBuf.size(), persistentDispatchKeyBuf);
     const uint64_t stamp = kernelspec::emissionOracleStamp();
@@ -3211,7 +3212,7 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
             !kernelspec::kernelSpecCensusAbsorbsDefect() && kernelspec::findLaneTables(engine, slotTables);
         std::string& descKeyBuf = memo.scratchDescKeyBuf;
         std::string& pDescKeyBuf = memo.scratchPDescKeyBuf;
-        if (!slotHasLive && hasTables && kernelspec::probeDepth() == 0 &&
+        if (hasTables && kernelspec::probeDepth() == 0 &&
             kernelspec::boundEmissionOracleTape() == nullptr &&
             request.artifactOutputDirectory.empty() &&
             kernelspec::buildSlotDescKeyFast(device, slots, slotIndex, total,
@@ -3219,7 +3220,10 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
                                              request.numExternalInputShapeInfos,
                                              request.runtimeCompilationAllowed,
                                              request.runtimeArtifactDirectory,
-                                             request.artifactOutputDirectory, descKeyBuf)) {
+                                             request.artifactOutputDirectory, descKeyBuf,
+                                             forceNoLive ? nullptr : request.liveOutputSlots,
+                                             forceNoLive ? 0 : request.numLiveOutputSlots,
+                                             request.externalInputOffsets)) {
           const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
           const std::string& devKey = cachedDeviceProfileKey_(active != nullptr ? *active : device);
           pDescKeyBuf.clear();
@@ -3342,11 +3346,48 @@ std::string kernelLaneSlotRejection(const char* engine, const kernelspec::Device
         return rejection;
       }
     }
+    kernelspec::RegisteredLaneTables slotTables;
+    const bool hasTables =
+        !kernelspec::kernelSpecCensusAbsorbsDefect() && request.artifactOutputDirectory.empty() &&
+        kernelspec::findLaneTables(engine, slotTables);
+    if (hasTables && kernelspec::probeDepth() == 0 &&
+        kernelspec::boundEmissionOracleTape() == nullptr) {
+      thread_local std::string nonMemoDescKeyBuf;
+      thread_local std::string nonMemoPDescKeyBuf;
+      if (kernelspec::buildSlotDescKeyFast(device, slots, slotIndex, total,
+                                           request.externalInputShapeInfos,
+                                           request.numExternalInputShapeInfos,
+                                           request.runtimeCompilationAllowed,
+                                           request.runtimeArtifactDirectory,
+                                           request.artifactOutputDirectory, nonMemoDescKeyBuf,
+                                           request.liveOutputSlots,
+                                           request.numLiveOutputSlots,
+                                           request.externalInputOffsets)) {
+        const kernelspec::DeviceProfile* active = kernelspec::activeAdmissionDevice();
+        const std::string& devKey = cachedDeviceProfileKey_(active != nullptr ? *active : device);
+        nonMemoPDescKeyBuf.clear();
+        buildPersistentKeyInto(reinterpret_cast<const void*>(slotTables.accessor), devKey,
+                               nonMemoDescKeyBuf.data(), nonMemoDescKeyBuf.size(), nonMemoPDescKeyBuf);
+        const uint64_t descStamp = kernelspec::emissionOracleStamp();
+        auto& dcache = persistentSlotDescAdmitCache();
+        std::lock_guard<std::mutex> lock(dcache.mutex);
+        if (dcache.oracleStamp == descStamp) {
+          auto dit = dcache.entries.find(nonMemoPDescKeyBuf);
+          if (dit != dcache.entries.end()) {
+            std::string finalWhy = dit->second.rejection;
+            if (finalWhy.empty() && dit->second.nativeRegion) {
+              const std::string unbuildable = nativeSlotRegionRejection(
+                  slots[slotIndex], slotTables.traits(slotTables.accessor).bindsNativeRegionRandomGenerator);
+              if (!unbuildable.empty()) finalWhy = unbuildable;
+            }
+            return finalWhy;
+          }
+        }
+      }
+    }
     const ErrorContextProbeGuard callerError;
     kernelspec::RowDispatch dispatched = dispatchLaneSlot(device, request, slots, slotIndex, total);
-    kernelspec::RegisteredLaneTables slotTables;
-    if (!kernelspec::kernelSpecCensusAbsorbsDefect() && request.artifactOutputDirectory.empty() &&
-        kernelspec::findLaneTables(engine, slotTables)) {
+    if (hasTables) {
       std::unordered_map<std::string, LaneMemberMemoValue> localMemo;
       thread_local std::string keyBuf;
       return admitSlotMemberOnLaneMemoized(slotTables, dispatched, slots[slotIndex], nullptr, localMemo, keyBuf);

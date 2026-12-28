@@ -919,7 +919,9 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
                           int totalSlots, const LongType* const* externalInputShapeInfos,
                           int numExternalInputShapeInfos, bool runtimeCompilationAllowed,
                           const std::string& runtimeArtifactDirectory,
-                          const std::string& artifactOutputDirectory, std::string& keyOut) {
+                          const std::string& artifactOutputDirectory, std::string& keyOut,
+                          NDArray* const* liveOutputSlots, int numLiveOutputSlots,
+                          const LongType* externalInputOffsets) {
   if (slots == nullptr || slotIdx < 0 || slotIdx >= totalSlots) return false;
   const graph::NativeSlot& slot = slots[slotIdx];
   if (slot.ident.opName == "fused_elementwise_chain" || slot.flags.ltEpilogueType != 0 ||
@@ -942,13 +944,22 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
     if (input1QuantFormat == QuantFormat::NONE) return false;
   }
 
-  PlanShapeDescription shapes(slots, totalSlots, nullptr, 0, nullptr, 0,
+  PlanShapeDescription shapes(slots, totalSlots, const_cast<NDArray**>(liveOutputSlots),
+                              numLiveOutputSlots, nullptr, 0,
                               externalInputShapeInfos, numExternalInputShapeInfos);
   int inSrc[64];
   const LongType* inInfo[64];
   sd::ops::InputRole inRole[64];
   for (int i = 0; i < numIn; ++i) {
     const int src = slot.wiring.inputSourceIndices != nullptr ? slot.wiring.inputSourceIndices[i] : 0;
+    if (src >= 0 && liveOutputSlots != nullptr && src < numLiveOutputSlots &&
+        liveOutputSlots[src] != nullptr && liveOutputSlots[src]->offset() != 0) {
+      return false;
+    }
+    if (src < 0 && externalInputOffsets != nullptr && -(src + 1) < numExternalInputShapeInfos &&
+        externalInputOffsets[-(src + 1)] != 0) {
+      return false;
+    }
     const LongType* info = shapes.resolve(src);
     if (info == nullptr) return false;
     const sd::ops::InputRole role = declaredInputRole(slot, i, numIn);
@@ -971,6 +982,10 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
   const LongType* outInfo[64];
   for (int k = 0; k < numOut; ++k) {
     const int flat = slot.wiring.outputSlotIndices != nullptr ? slot.wiring.outputSlotIndices[k] : -1;
+    if (flat >= 0 && liveOutputSlots != nullptr && flat < numLiveOutputSlots &&
+        liveOutputSlots[flat] != nullptr && liveOutputSlots[flat]->offset() != 0) {
+      return false;
+    }
     const LongType* info = flat >= 0 ? shapes.resolve(flat) : nullptr;
     if (info == nullptr && static_cast<size_t>(k) < slot.shapeCache.cachedOutputShapes.size()) {
       info = slot.shapeCache.cachedOutputShapes[static_cast<size_t>(k)];
