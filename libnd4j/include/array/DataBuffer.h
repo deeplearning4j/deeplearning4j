@@ -534,10 +534,37 @@ class SD_LIB_EXPORT DataBuffer {
   void allocatePrimary();
   void allocateSpecial();
 
+#if !defined(__JAVACPP_HACK__) && !defined(SD_CUDA)
+  void writePrimary() const {
+    if constexpr (DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {
+      const LongType tick = _counter.fetch_add(1, std::memory_order_acq_rel) + 1;
+      _writePrimary.store(tick, std::memory_order_release);
+    }
+  }
+  void writeSpecial() const {
+    if constexpr (DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {
+      const LongType tick = _counter.fetch_add(1, std::memory_order_acq_rel) + 1;
+      _writeSpecial.store(tick, std::memory_order_release);
+    }
+  }
+  void readPrimary() const {
+    if constexpr (DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {
+      const LongType tick = _counter.fetch_add(1, std::memory_order_acq_rel) + 1;
+      _readPrimary.store(tick, std::memory_order_release);
+    }
+  }
+  void readSpecial() const {
+    if constexpr (DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {
+      const LongType tick = _counter.fetch_add(1, std::memory_order_acq_rel) + 1;
+      _readSpecial.store(tick, std::memory_order_release);
+    }
+  }
+#else
   void writePrimary() const;
   void writeSpecial() const;
   void readPrimary() const;
   void readSpecial() const;
+#endif
 #ifndef __JAVACPP_HACK__
   bool isPrimaryActual() const {
     if constexpr (DEFAULT_ENGINE == samediff::ENGINE_CUDA || DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {

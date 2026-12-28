@@ -296,16 +296,9 @@ void DataBuffer::copyCounters(const DataBuffer& other) {
   _readSpecial.store(other._writePrimary);
 }
 
-void DataBuffer::writePrimary() const { _writePrimary = ++_counter; }
-
-void DataBuffer::writeSpecial() const { _writeSpecial = ++_counter; }
+// writePrimary(), writeSpecial(), readPrimary(), readSpecial(),
+// isPrimaryActual(), and isSpecialActual() are inlined in DataBuffer.h.
 bool DataBuffer::tracksContentWrites() const { return true; }
-
-void DataBuffer::readPrimary() const { _readPrimary = ++_counter; }
-
-void DataBuffer::readSpecial() const { _readSpecial = ++_counter; }
-
-// isPrimaryActual() and isSpecialActual() are inlined in DataBuffer.h.
 
 // ─── Per-buffer stream ordering ───────────────────────────────────────────────
 

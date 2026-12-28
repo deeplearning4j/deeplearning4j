@@ -203,29 +203,65 @@ SD_HOST  SD_INLINE bool ArrayOptions::isUnsigned(sd::LongType *shapeInfo) {
 
 
 SD_HOST_DEVICE SD_INLINE sd::DataType ArrayOptions::dataTypeValue(sd::LongType property) {
-  const sd::LongType dataTypeFlags[] = DATA_TYPE_FLAGS;
-  const sd::DataType dataTypes[] = DATA_TYPES;
-  const size_t numTypes = sizeof(dataTypeFlags) / sizeof(sd::LongType);
-
-
-  if (hasPropertyBitSetForFlags(property, ARRAY_UNSIGNED)) {
-    const sd::LongType unsignedTypeFlags[] = ARRAY_UNSIGNED_TYPES;
-    const sd::DataType unsignedDataTypes[] = UNSIGNED_DATA_TYPES;
-    const size_t numUnsignedTypes = sizeof(unsignedTypeFlags) / sizeof(sd::LongType);
-
-    for (size_t i = 0; i < numUnsignedTypes; ++i) {
-      if (hasPropertyBitSetForFlags(property, unsignedTypeFlags[i])) {
-        return unsignedDataTypes[i];
-      }
+  if ((property & ARRAY_UNSIGNED) == 0) {
+    constexpr sd::LongType kSignedMask =
+        ARRAY_FLOAT | ARRAY_DOUBLE | ARRAY_HALF | ARRAY_BHALF | ARRAY_FLOAT8 | ARRAY_BOOL |
+        ARRAY_CHAR | ARRAY_SHORT | ARRAY_INT | ARRAY_LONG | ARRAY_UTF8 | ARRAY_UTF16 | ARRAY_UTF32;
+    switch (property & kSignedMask) {
+      case ARRAY_FLOAT:  return sd::DataType::FLOAT32;
+      case ARRAY_HALF:   return sd::DataType::HALF;
+      case ARRAY_LONG:   return sd::DataType::INT64;
+      case ARRAY_INT:    return sd::DataType::INT32;
+      case ARRAY_CHAR:   return sd::DataType::INT8;
+      case ARRAY_BHALF:  return sd::DataType::BFLOAT16;
+      case ARRAY_DOUBLE: return sd::DataType::DOUBLE;
+      case ARRAY_BOOL:   return sd::DataType::BOOL;
+      case ARRAY_SHORT:  return sd::DataType::INT16;
+      case ARRAY_FLOAT8: return sd::DataType::FLOAT8;
+      case ARRAY_UTF8:   return sd::DataType::UTF8;
+      case ARRAY_UTF16:  return sd::DataType::UTF16;
+      case ARRAY_UTF32:  return sd::DataType::UTF32;
+      case 0:            return sd::DataType::UNKNOWN;
+      default: break;
     }
-  } else {
-    for (size_t i = 0; i < numTypes; ++i) {
-      if (hasPropertyBitSetForFlags(property, dataTypeFlags[i])) {
-        return dataTypes[i];
-      }
-    }
+    if (property & ARRAY_FLOAT)  return sd::DataType::FLOAT32;
+    if (property & ARRAY_DOUBLE) return sd::DataType::DOUBLE;
+    if (property & ARRAY_HALF)   return sd::DataType::HALF;
+    if (property & ARRAY_BHALF)  return sd::DataType::BFLOAT16;
+    if (property & ARRAY_FLOAT8) return sd::DataType::FLOAT8;
+    if (property & ARRAY_BOOL)   return sd::DataType::BOOL;
+    if (property & ARRAY_CHAR)   return sd::DataType::INT8;
+    if (property & ARRAY_SHORT)  return sd::DataType::INT16;
+    if (property & ARRAY_INT)    return sd::DataType::INT32;
+    if (property & ARRAY_LONG)   return sd::DataType::INT64;
+    if (property & ARRAY_UTF8)   return sd::DataType::UTF8;
+    if (property & ARRAY_UTF16)  return sd::DataType::UTF16;
+    if (property & ARRAY_UTF32)  return sd::DataType::UTF32;
+    return sd::DataType::UNKNOWN;
   }
-
+  constexpr sd::LongType kUnsignedMask =
+      ARRAY_CHAR | ARRAY_SHORT | ARRAY_INT | ARRAY_LONG | ARRAY_FLOAT8 |
+      ARRAY_UTF8 | ARRAY_UTF16 | ARRAY_UTF32;
+  switch (property & kUnsignedMask) {
+    case ARRAY_CHAR:   return sd::DataType::UINT8;
+    case ARRAY_SHORT:  return sd::DataType::UINT16;
+    case ARRAY_INT:    return sd::DataType::UINT32;
+    case ARRAY_LONG:   return sd::DataType::UINT64;
+    case ARRAY_FLOAT8: return sd::DataType::FLOAT8_E5M2;
+    case ARRAY_UTF8:   return sd::DataType::UTF8;
+    case ARRAY_UTF16:  return sd::DataType::UTF16;
+    case ARRAY_UTF32:  return sd::DataType::UTF32;
+    case 0:            return sd::DataType::UNKNOWN;
+    default: break;
+  }
+  if (property & ARRAY_CHAR)   return sd::DataType::UINT8;
+  if (property & ARRAY_SHORT)  return sd::DataType::UINT16;
+  if (property & ARRAY_INT)    return sd::DataType::UINT32;
+  if (property & ARRAY_LONG)   return sd::DataType::UINT64;
+  if (property & ARRAY_FLOAT8) return sd::DataType::FLOAT8_E5M2;
+  if (property & ARRAY_UTF8)   return sd::DataType::UTF8;
+  if (property & ARRAY_UTF16)  return sd::DataType::UTF16;
+  if (property & ARRAY_UTF32)  return sd::DataType::UTF32;
   return sd::DataType::UNKNOWN;
 }
 

@@ -28,6 +28,9 @@
 
 #include <system/common.h>
 
+#if !defined(__CUDA_ARCH__) && !defined(__JAVACPP_HACK__)
+#include <atomic>
+#endif
 #include <cstdint>
 
 namespace sd {
@@ -75,6 +78,26 @@ enum DspDiagLevel : int {
 
 // DspDiagnostics::getInstance().isEnabled(category): debug+verbose enables every category.
 SD_LIB_EXPORT bool dspDiagEnabled(uint32_t category);
+#if !defined(__CUDA_ARCH__) && !defined(__JAVACPP_HACK__)
+// Lock-free inline fast state for DSP_DIAG* macros:
+//   bit 31 = initialized (0 triggers one-time slow initialization)
+//   bit 30 = Environment debug && verbose enabled
+//   bits 0..20 = DspDiagnostics enabledMask_
+SD_LIB_EXPORT extern std::atomic<uint32_t> g_dspDiagFastState;
+constexpr uint32_t kDspDiagFastInitBit = 0x80000000u;
+constexpr uint32_t kDspDiagFastDebugVerboseBit = 0x40000000u;
+constexpr uint32_t kDspDiagFastCategoryMask = 0x3FFFFFFFu;
+SD_LIB_EXPORT void dspDiagSyncDebugVerbose(bool debugAndVerbose);
+SD_LIB_EXPORT bool dspDiagEnabledSlow(uint32_t category);
+
+inline bool dspDiagEnabledFast(uint32_t category) {
+  const uint32_t state = g_dspDiagFastState.load(std::memory_order_relaxed);
+  if ((state & kDspDiagFastInitBit) == 0u) {
+    return dspDiagEnabledSlow(category);
+  }
+  return ((state & (kDspDiagFastDebugVerboseBit | category)) != 0u);
+}
+#endif
 // DspDiagnostics::getInstance().getLevel().
 SD_LIB_EXPORT DspDiagLevel dspDiagLevel();
 // DspDiagnostics::getInstance().recordEvent(...): callers test dspDiagEnabled first, as the macros do.
@@ -91,50 +114,56 @@ SD_LIB_EXPORT void dspDiagRecord(uint32_t category, int slotId, int segmentId, i
 // ─── Message macros ──────────────────────────────────────────────────────────
 //
 // All macros compile to nothing under __CUDA_ARCH__ (device code).
-// When disabled: one call to dspDiagEnabled and a predicted-not-taken branch.
+// When disabled: one relaxed atomic load + bit test and a predicted-not-taken branch.
 
 #ifndef __CUDA_ARCH__
 
-#define DSP_DIAG_ENABLED(CAT) (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT))
+#ifndef __JAVACPP_HACK__
+#define DSP_DIAG_CHECK_(CAT) (sd::graph::dspDiagEnabledFast(sd::graph::DSP_DIAG_##CAT))
+#else
+#define DSP_DIAG_CHECK_(CAT) (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT))
+#endif
+
+#define DSP_DIAG_ENABLED(CAT) DSP_DIAG_CHECK_(CAT)
 
 #define DSP_DIAG(CAT, FMT, ...) \
   do { \
-    if (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT)) { \
+    if (DSP_DIAG_CHECK_(CAT)) { \
       sd::graph::dspDiagRecord(sd::graph::DSP_DIAG_##CAT, -1, -1, -1, nullptr, 0, FMT, ##__VA_ARGS__); \
     } \
   } while (0)
 
 #define DSP_DIAG_SLOT(CAT, SLOT, FMT, ...) \
   do { \
-    if (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT)) { \
+    if (DSP_DIAG_CHECK_(CAT)) { \
       sd::graph::dspDiagRecord(sd::graph::DSP_DIAG_##CAT, (SLOT), -1, -1, nullptr, 0, FMT, ##__VA_ARGS__); \
     } \
   } while (0)
 
 #define DSP_DIAG_SEG(CAT, SEG, FMT, ...) \
   do { \
-    if (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT)) { \
+    if (DSP_DIAG_CHECK_(CAT)) { \
       sd::graph::dspDiagRecord(sd::graph::DSP_DIAG_##CAT, -1, (SEG), -1, nullptr, 0, FMT, ##__VA_ARGS__); \
     } \
   } while (0)
 
 #define DSP_DIAG_TIMED(CAT, SEG, SLOT, OP, US, FMT, ...) \
   do { \
-    if (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT)) { \
+    if (DSP_DIAG_CHECK_(CAT)) { \
       sd::graph::dspDiagRecord(sd::graph::DSP_DIAG_##CAT, (SLOT), (SEG), -1, (OP), (US), FMT, ##__VA_ARGS__); \
     } \
   } while (0)
 
 #define DSP_DIAG_DEV(CAT, DEV, FMT, ...) \
   do { \
-    if (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT)) { \
+    if (DSP_DIAG_CHECK_(CAT)) { \
       sd::graph::dspDiagRecord(sd::graph::DSP_DIAG_##CAT, -1, -1, (DEV), nullptr, 0, FMT, ##__VA_ARGS__); \
     } \
   } while (0)
 
 #define DSP_DIAG_BANNER(CAT, TITLE, FMT, ...) \
   do { \
-    if (sd::graph::dspDiagEnabled(sd::graph::DSP_DIAG_##CAT)) { \
+    if (DSP_DIAG_CHECK_(CAT)) { \
       sd::graph::dspDiagRecord(sd::graph::DSP_DIAG_##CAT, -1, -1, -1, nullptr, 0, "=== %s === " FMT, (TITLE), \
                                ##__VA_ARGS__); \
     } \

@@ -90,15 +90,22 @@ class SD_LIB_EXPORT CoreConfig {
   // report the current VALUE of the helper configuration this class owns.
   // Called from the setters and at the end of initFromEnvironment(); never from a read path.
   void publishHelperConfig();
+  void publishDebugVerboseState();
 
  public:
   CoreConfig();
 
   // --- Verbose / Debug / Profile ---
   bool isVerbose() { return _verbose.load(); }
-  void setVerbose(bool v) { _verbose.store(v); }
+  void setVerbose(bool v) {
+    _verbose.store(v);
+    publishDebugVerboseState();
+  }
   bool isDebug() { return _debug.load(); }
-  void setDebug(bool v) { _debug.store(v); }
+  void setDebug(bool v) {
+    _debug.store(v);
+    publishDebugVerboseState();
+  }
   bool isDebugAndVerbose() { return isDebug() && isVerbose(); }
   bool isProfiling() { return _profile.load(); }
   void setProfiling(bool v) { _profile.store(v); }

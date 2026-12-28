@@ -1732,6 +1732,57 @@ bool NDArray::nonNull()  {
   return getDataBuffer()->primary() != nullptr && shapeInfo() != nullptr;
 }
 
+#ifndef __JAVACPP_HACK__
+//////////////////////////////////////////////////////////////////////////
+SD_INLINE void NDArray::tickWriteHost() {
+  if constexpr (DEFAULT_ENGINE != samediff::ENGINE_CPU) {
+    if (_buffer != nullptr) _buffer->writePrimary();
+  }
+}
+
+SD_INLINE void NDArray::tickWriteDevice() {
+  if constexpr (DEFAULT_ENGINE != samediff::ENGINE_CPU) {
+    if (_buffer != nullptr) _buffer->writeSpecial();
+  }
+}
+
+SD_INLINE void NDArray::tickReadHost() {
+  if constexpr (DEFAULT_ENGINE != samediff::ENGINE_CPU) {
+    if (_buffer != nullptr) _buffer->readPrimary();
+  }
+}
+
+SD_INLINE void NDArray::tickReadDevice() {
+  if constexpr (DEFAULT_ENGINE != samediff::ENGINE_CPU) {
+    if (_buffer != nullptr) _buffer->readSpecial();
+  }
+}
+
+SD_INLINE void NDArray::tickBothActual() {
+  if constexpr (DEFAULT_ENGINE != samediff::ENGINE_CPU) {
+    if (_buffer == nullptr) return;
+    _buffer->writePrimary();
+    _buffer->readSpecial();
+  }
+}
+
+SD_INLINE bool NDArray::isActualOnHostSide() {
+  if constexpr (DEFAULT_ENGINE == samediff::ENGINE_CPU) {
+    return true;
+  } else {
+    return _buffer == nullptr ? true : _buffer->isPrimaryActual();
+  }
+}
+
+SD_INLINE bool NDArray::isActualOnDeviceSide() {
+  if constexpr (DEFAULT_ENGINE == samediff::ENGINE_CPU) {
+    return true;
+  } else {
+    return _buffer == nullptr ? true : _buffer->isSpecialActual();
+  }
+}
+#endif
+
 //////////////////////////////////////////////////////////////////////////
 bool NDArray::isMatrix()  {
   if (isEmpty()) return false;

@@ -449,13 +449,10 @@ void DataBuffer::setCountersToZero() {}
 ////////////////////////////////////////////////////////////////////////
 void DataBuffer::copyCounters(const DataBuffer& other) {}
 
-void DataBuffer::writePrimary() const {}
-void DataBuffer::writeSpecial() const {}
-void DataBuffer::readPrimary() const {}
-void DataBuffer::readSpecial() const {}
+// writePrimary(), writeSpecial(), readPrimary(), readSpecial(),
+// isPrimaryActual(), and isSpecialActual() are inlined in DataBuffer.h.
 // Host writes are not recorded on this backend, so no content stamp is ever trusted.
 bool DataBuffer::tracksContentWrites() const { return false; }
-// isPrimaryActual() and isSpecialActual() are inlined in DataBuffer.h.
 void DataBuffer::showBufferLimited() {}
 
 

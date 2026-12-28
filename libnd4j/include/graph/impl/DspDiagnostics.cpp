@@ -105,7 +105,36 @@ static const char* const sCategoryNames[DSP_DIAG_NUM_CATEGORIES] = {
 
 namespace {
 std::atomic<DspDiagnostics*> gDspDiagInstance{nullptr};
+
+void syncDspDiagFastCategories(uint32_t mask, bool markInitialized, bool syncDebugVerbose, bool debugAndVerbose) {
+  const uint32_t cleanMask = mask & kDspDiagFastCategoryMask;
+  uint32_t cur = g_dspDiagFastState.load(std::memory_order_relaxed);
+  for (;;) {
+    uint32_t next = (cur & ~kDspDiagFastCategoryMask) | cleanMask;
+    if (markInitialized) next |= kDspDiagFastInitBit;
+    if (syncDebugVerbose) {
+      if (debugAndVerbose) {
+        next |= kDspDiagFastDebugVerboseBit;
+      } else {
+        next &= ~kDspDiagFastDebugVerboseBit;
+      }
+    }
+    if (g_dspDiagFastState.compare_exchange_weak(cur, next, std::memory_order_release, std::memory_order_relaxed)) {
+      return;
+    }
+  }
+}
 }  // namespace
+
+std::atomic<uint32_t> g_dspDiagFastState{0u};
+
+void dspDiagSyncDebugVerbose(bool debugAndVerbose) {
+  if (debugAndVerbose) {
+    g_dspDiagFastState.fetch_or(kDspDiagFastDebugVerboseBit, std::memory_order_release);
+  } else {
+    g_dspDiagFastState.fetch_and(~kDspDiagFastDebugVerboseBit, std::memory_order_release);
+  }
+}
 
 DspDiagnostics& DspDiagnostics::getInstance() {
   if (DspDiagnostics* cached = gDspDiagInstance.load(std::memory_order_acquire)) {
@@ -113,7 +142,9 @@ DspDiagnostics& DspDiagnostics::getInstance() {
   }
   static std::once_flag initFlag;
   std::call_once(initFlag, []() {
-    gDspDiagInstance.store(new DspDiagnostics(), std::memory_order_release);
+    auto* inst = new DspDiagnostics();
+    gDspDiagInstance.store(inst, std::memory_order_release);
+    syncDspDiagFastCategories(inst->getEnabledMask(), true, true, sd::env_isDebugAndVerbose());
   });
   return *gDspDiagInstance.load(std::memory_order_acquire);
 }
@@ -430,15 +461,20 @@ bool registrationProbeDiagnosticsActive() { return gRegistrationProbeDepth > 0; 
 
 // The setters clamp to the operator's floor (gOperatorFloorMask / gOperatorFloorLevel above).
 void DspDiagnostics::setCategories(uint32_t mask) {
-  enabledMask_.store(mask | gOperatorFloorMask.load(std::memory_order_relaxed), std::memory_order_relaxed);
+  const uint32_t next = mask | gOperatorFloorMask.load(std::memory_order_relaxed);
+  enabledMask_.store(next, std::memory_order_relaxed);
+  syncDspDiagFastCategories(next, false, false, false);
 }
 
 void DspDiagnostics::enableCategories(uint32_t mask) {
-  enabledMask_.fetch_or(mask, std::memory_order_relaxed);
+  const uint32_t prev = enabledMask_.fetch_or(mask, std::memory_order_relaxed);
+  syncDspDiagFastCategories(prev | mask, false, false, false);
 }
 
 void DspDiagnostics::disableCategories(uint32_t mask) {
-  enabledMask_.fetch_and(~(mask & ~gOperatorFloorMask.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+  const uint32_t clearBits = mask & ~gOperatorFloorMask.load(std::memory_order_relaxed);
+  const uint32_t prev = enabledMask_.fetch_and(~clearBits, std::memory_order_relaxed);
+  syncDspDiagFastCategories(prev & ~clearBits, false, false, false);
 }
 
 uint32_t DspDiagnostics::getEnabledMask() const {
@@ -525,11 +561,12 @@ void DspDiagnostics::recordEvent(uint32_t category, int slotId, int segmentId,
 
 // ─── The event channel of graph/DspDiagnosticsCore.h ────────────────────────
 
-bool dspDiagEnabled(uint32_t category) {
-  if (DspDiagnostics* cached = gDspDiagInstance.load(std::memory_order_acquire)) {
-    return cached->isEnabled(category);
-  }
+bool dspDiagEnabledSlow(uint32_t category) {
   return DspDiagnostics::getInstance().isEnabled(category);
+}
+
+bool dspDiagEnabled(uint32_t category) {
+  return dspDiagEnabledFast(category);
 }
 
 DspDiagLevel dspDiagLevel() {
@@ -796,6 +833,7 @@ void DspDiagnostics::applyDspConfig() {
       gOperatorFloorMask.store(mask, std::memory_order_relaxed);
     }
     enabledMask_.store(mask, std::memory_order_relaxed);
+    syncDspDiagFastCategories(mask, false, false, false);
   }
 
   // Level. An operator-configured level also becomes the floor; an unresolved placeholder still selects SUMMARY,

@@ -88,35 +88,8 @@ void NDArray::forceSyncToHost() {
   if (_buffer != nullptr) _buffer->syncToPrimary(getContext(), true);
 }
 
-void NDArray::tickWriteHost() {
-  if (_buffer != nullptr) _buffer->writePrimary();
-}
-
-void NDArray::tickWriteDevice() {
-  if (_buffer != nullptr) _buffer->writeSpecial();
-}
-
-void NDArray::tickReadHost() {
-  if (_buffer != nullptr) _buffer->readPrimary();
-}
-
-void NDArray::tickReadDevice() {
-  if (_buffer != nullptr) _buffer->readSpecial();
-}
-
-void NDArray::tickBothActual() {
-  if (_buffer == nullptr) return;
-  _buffer->writePrimary();
-  _buffer->readSpecial();
-}
-
-bool NDArray::isActualOnHostSide() {
-  return _buffer == nullptr ? true : _buffer->isPrimaryActual();
-}
-
-bool NDArray::isActualOnDeviceSide() {
-  return _buffer == nullptr ? true : _buffer->isSpecialActual();
-}
+// tickWriteHost(), tickWriteDevice(), tickReadHost(), tickReadDevice(),
+// tickBothActual(), isActualOnHostSide(), and isActualOnDeviceSide() are inlined in NDArray.h.
 
 void NDArray::makeBothBuffersActual() {
   if (!isActualOnHostSide()) syncToHost();

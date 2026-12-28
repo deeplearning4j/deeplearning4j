@@ -18,6 +18,7 @@
 #include <array/DataTypeUtils.h>
 #include <config.h>
 #include <execution/EngineNames.h>
+#include <graph/DspDiagnosticsCore.h>
 #include <graph/GraphBackendNames.h>
 #include <system/config/CoreConfig.h>
 #include <system/config/DispatchEpoch.h>
@@ -257,6 +258,11 @@ void CoreConfig::setHelperEnginePriority(const std::string& commaSeparatedNames)
   publishHelperConfig();
 }
 
+void CoreConfig::publishDebugVerboseState() {
+  sd::graph::dspDiagSyncDebugVerbose(
+      _debug.load(std::memory_order_relaxed) && _verbose.load(std::memory_order_relaxed));
+}
+
 // --- ADR-0168 DispatchEpoch owner reports. Each takes a process-wide mutex around "compute the canonical
 // value, then report it", so two concurrent setters cannot report in the opposite order of their
 // stores and leave a stale value as the final one. Setters are rare; the read paths never come here. ---
@@ -460,6 +466,7 @@ void CoreConfig::initFromEnvironment() {
   if (readBoolEnv("ND4J_VERBOSE", false)) {
     _verbose.store(true);
   }
+  publishDebugVerboseState();
 
   {
     int v = readIntEnv("SD_CPU_SOFT_LIMIT_PERCENT", -1);

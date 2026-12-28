@@ -149,6 +149,12 @@ class SD_LIB_EXPORT DspDiagnostics {
   // When Environment debug+verbose is ON, ALL DSP diagnostics are enabled
   // so that DSP_DIAG macros produce output alongside standard op debug logging.
   bool isEnabled(uint32_t category) const {
+#if !defined(__CUDA_ARCH__) && !defined(__JAVACPP_HACK__)
+    const uint32_t state = g_dspDiagFastState.load(std::memory_order_relaxed);
+    if ((state & kDspDiagFastInitBit) != 0u) {
+      return ((state & (kDspDiagFastDebugVerboseBit | category)) != 0u);
+    }
+#endif
     if (sd::env_isDebugAndVerbose()) return true;
     return (enabledMask_.load(std::memory_order_relaxed) & category) != 0;
   }
