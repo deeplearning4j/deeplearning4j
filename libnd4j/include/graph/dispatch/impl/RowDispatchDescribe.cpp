@@ -61,6 +61,7 @@
 #include <ops/declarable/helpers/einsum_shape.h>
 #include <types/float8.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -307,7 +308,18 @@ struct BuildSegmentsShapeMemo {
   }
 };
 
-thread_local BuildSegmentsShapeMemo gBuildSegmentsShapeMemo;
+// Single TLS block for RowDispatchDescribe: collapses separate thread_local
+// variables into one __emutls_get_address anchor, and relaxed atomic depth
+// bypasses TLS altogether outside buildSegments scopes.
+struct RowDispatchDescribeTls {
+  BuildSegmentsShapeMemo shapeMemo;
+  std::unordered_map<const KernelSpec*, bool> compilationRuleCache;
+};
+std::atomic<int> g_activeBuildSegmentsShapeMemoCount{0};
+RowDispatchDescribeTls& rowDispatchDescribeTls() {
+  static thread_local RowDispatchDescribeTls tls;
+  return tls;
+}
 
 class PlanShapeDescription {
  public:
@@ -317,8 +329,9 @@ class PlanShapeDescription {
       : slots_(slots), totalSlots_(totalSlots), outputs_(outputs), numOutputs_(numOutputs),
         externalInputs_(externalInputs), numExternalInputs_(numExternalInputs), externalShapes_(externalShapes),
         numExternalShapes_(numExternalShapes) {
-    if (slots != nullptr && totalSlots > 0) {
-      BuildSegmentsShapeMemo& m = gBuildSegmentsShapeMemo;
+    if (slots != nullptr && totalSlots > 0 &&
+        g_activeBuildSegmentsShapeMemoCount.load(std::memory_order_relaxed) > 0) {
+      BuildSegmentsShapeMemo& m = rowDispatchDescribeTls().shapeMemo;
       if (m.depth > 0 && m.slots == slots) {
         memo_ = &m;
         m.ensureFor(slots, totalSlots, outputs, numOutputs, externalInputs, numExternalInputs,
@@ -336,15 +349,15 @@ class PlanShapeDescription {
       const LongType* cached = nullptr;
       if (memo_->activeResolvedShapes->find(source, cached)) return cached;
     } else {
-      auto known = shapes_.find(source);
-      if (known != shapes_.end()) return known->second;
+      const LongType* cached = nullptr;
+      if (findLocal(source, cached)) return cached;
     }
 
     auto storeResolved = [&](int key, const LongType* val) {
       if (memo_ != nullptr) {
         memo_->activeResolvedShapes->store(key, val);
       } else {
-        shapes_[key] = val;
+        storeLocal(key, val);
       }
     };
 
@@ -498,11 +511,43 @@ class PlanShapeDescription {
       const LongType* cached = nullptr;
       return memo_->activeResolvedShapes->find(source, cached) ? cached : nullptr;
     }
-    auto known = shapes_.find(source);
-    return known == shapes_.end() ? nullptr : known->second;
+    const LongType* cached = nullptr;
+    return findLocal(source, cached) ? cached : nullptr;
   }
 
  private:
+  static constexpr int kSmallLocalCap = 16;
+
+  bool findLocal(int key, const LongType*& out) const {
+    for (int i = 0; i < smallCount_; ++i) {
+      if (smallKeys_[i] == key) {
+        out = smallVals_[i];
+        return true;
+      }
+    }
+    if (shapes_.empty()) return false;
+    auto known = shapes_.find(key);
+    if (known == shapes_.end()) return false;
+    out = known->second;
+    return true;
+  }
+
+  void storeLocal(int key, const LongType* val) {
+    for (int i = 0; i < smallCount_; ++i) {
+      if (smallKeys_[i] == key) {
+        smallVals_[i] = val;
+        return;
+      }
+    }
+    if (smallCount_ < kSmallLocalCap) {
+      smallKeys_[smallCount_] = key;
+      smallVals_[smallCount_] = val;
+      ++smallCount_;
+      return;
+    }
+    shapes_[key] = val;
+  }
+
   const graph::NativeSlot* slots_;
   int totalSlots_;
   NDArray** outputs_;
@@ -512,6 +557,9 @@ class PlanShapeDescription {
   const LongType* const* externalShapes_;
   int numExternalShapes_;
   BuildSegmentsShapeMemo* memo_ = nullptr;
+  int smallKeys_[kSmallLocalCap];
+  const LongType* smallVals_[kSmallLocalCap];
+  int smallCount_ = 0;
   std::vector<uint8_t> visited_;
   std::unordered_map<int, const LongType*> shapes_;
   std::vector<NDArray*> ownedInputs_;
@@ -1021,7 +1069,12 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
   if (numIn < 0 || numOut < 0 || numIn + numOut > 64) return false;
   const KernelSpec* row = metaOpRow(slot);
   if (row != nullptr && row->tadSlotMoves) return false;
-  if (!inPlanCheckOperandRejection(device, slots, slotIdx, row).empty()) return false;
+  if ((row == nullptr || row->category == KernelCategory::DATA_MOVEMENT ||
+       row->category == KernelCategory::FUSED_ATTENTION ||
+       metaLayoutExpansion(row) == LayoutExpansion::BAND_MASK) &&
+      !inPlanCheckOperandRejection(device, slots, slotIdx, row).empty()) {
+    return false;
+  }
 
   QuantFormat input1QuantFormat = QuantFormat::NONE;
   if (row != nullptr && row->matmulArgs.packedWeightFormatIArg >= 0 && numIn >= 2) {
@@ -1235,26 +1288,33 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
 }
 
 void beginBuildSegmentsShapeMemo(const graph::NativeSlot* slots) {
-  if (gBuildSegmentsShapeMemo.depth == 0 || gBuildSegmentsShapeMemo.slots != slots) {
-    gBuildSegmentsShapeMemo.clearAll();
-    gBuildSegmentsShapeMemo.slots = slots;
+  BuildSegmentsShapeMemo& memo = rowDispatchDescribeTls().shapeMemo;
+  if (memo.depth == 0 || memo.slots != slots) {
+    memo.clearAll();
+    memo.slots = slots;
   }
-  ++gBuildSegmentsShapeMemo.depth;
+  ++memo.depth;
+  g_activeBuildSegmentsShapeMemoCount.fetch_add(1, std::memory_order_relaxed);
 }
 
 void endBuildSegmentsShapeMemo() {
-  if (gBuildSegmentsShapeMemo.depth > 0) {
-    --gBuildSegmentsShapeMemo.depth;
-    if (gBuildSegmentsShapeMemo.depth == 0) {
-      gBuildSegmentsShapeMemo.clearAll();
+  if (g_activeBuildSegmentsShapeMemoCount.load(std::memory_order_relaxed) <= 0) return;
+  BuildSegmentsShapeMemo& memo = rowDispatchDescribeTls().shapeMemo;
+  if (memo.depth > 0) {
+    --memo.depth;
+    g_activeBuildSegmentsShapeMemoCount.fetch_sub(1, std::memory_order_relaxed);
+    if (memo.depth == 0) {
+      memo.clearAll();
     }
   }
 }
 
 void clearBuildSegmentsShapeMemoResolved() {
-  if (gBuildSegmentsShapeMemo.depth > 0) {
-    gBuildSegmentsShapeMemo.resolvedShapesNoLive.clear();
-    gBuildSegmentsShapeMemo.resolvedShapesWithLive.clear();
+  if (g_activeBuildSegmentsShapeMemoCount.load(std::memory_order_relaxed) <= 0) return;
+  BuildSegmentsShapeMemo& memo = rowDispatchDescribeTls().shapeMemo;
+  if (memo.depth > 0) {
+    memo.resolvedShapesNoLive.clear();
+    memo.resolvedShapesWithLive.clear();
   }
 }
 
@@ -2718,7 +2778,7 @@ bool exprGraphHasIArgParam(const ExprGraph& graph) {
 // non-composite fallback on the same row is already covered by the remaining branches below.
 bool rowMayHaveNonEmptyCompilationRule(const KernelSpec* row) {
   if (row == nullptr) return false;
-  thread_local std::unordered_map<const KernelSpec*, bool> cache;
+  auto& cache = rowDispatchDescribeTls().compilationRuleCache;
   auto it = cache.find(row);
   if (it != cache.end()) return it->second;
   bool mayHave = false;

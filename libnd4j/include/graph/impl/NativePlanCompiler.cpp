@@ -38,8 +38,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <queue>
+#include <string_view>
 #include <unordered_set>
 
 // Bring in FlatBuffer-generated types from the ::graph namespace
@@ -263,11 +265,10 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     auto opType = node->opType();
     // Skip VARIABLE and LOGIC types
     if (opType == OpType_VARIABLE || opType == OpType_LOGIC) continue;
-    if (nodeById.find(node->id()) != nodeById.end()) {
+    if (!nodeById.emplace(node->id(), node).second) {
       return fail("duplicate executable node id: " + std::to_string(node->id()));
     }
-    serializedIndex[node] = static_cast<int>(serializedOpNodes.size());
-    nodeById[node->id()] = node;
+    serializedIndex.emplace(node, static_cast<int>(serializedOpNodes.size()));
     serializedOpNodes.push_back(node);
   }
 
@@ -315,17 +316,15 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
         return fail("empty output variable name for node id " +
                     std::to_string(node->id()));
       }
-      if (producerIdxByOutputName.find(name) != producerIdxByOutputName.end()) {
+      if (!producerIdxByOutputName.emplace(name, static_cast<int>(serIdx)).second) {
         return fail("duplicate output variable name: " + name);
       }
       const auto key = pairKey(node->id(), outputIndex);
-      if (producerIdxByPair.find(key) != producerIdxByPair.end()) {
+      if (!producerIdxByPair.emplace(key, static_cast<int>(serIdx)).second) {
         return fail("duplicate executable output identity (" +
                     std::to_string(node->id()) + "," +
                     std::to_string(outputIndex) + ")");
       }
-      producerIdxByOutputName.emplace(name, static_cast<int>(serIdx));
-      producerIdxByPair.emplace(key, static_cast<int>(serIdx));
       outputNames.push_back(std::move(name));
     }
   }
@@ -568,8 +567,31 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
     }
   }
 
-  // Cache custom DeclarableOp* resolved during Step 3b so Step 6 avoids a second
-  // OpRegistrator mutex + map lookup for every custom op in the graph.
+  // Cache custom DeclarableOp* resolved during Step 3b/Step 6 so repeated op
+  // names across hundreds of graph nodes resolve in O(1) without constructing
+  // temporary std::strings or acquiring OpRegistrator's mutex per node.
+  std::deque<std::string> cachedOpNameStorage;
+  std::unordered_map<std::string_view, sd::ops::DeclarableOp*> cachedOpByName;
+  cachedOpByName.reserve(128);
+  std::unordered_map<LongType, sd::ops::DeclarableOp*> cachedOpByHash;
+  cachedOpByHash.reserve(64);
+  auto resolveDeclarableOpByName = [&](const char* nameCStr) -> sd::ops::DeclarableOp* {
+    if (nameCStr == nullptr || nameCStr[0] == '\0') return nullptr;
+    const std::string_view sv(nameCStr);
+    auto it = cachedOpByName.find(sv);
+    if (it != cachedOpByName.end()) return it->second;
+    sd::ops::DeclarableOp* op = sd::ops::OpRegistrator::getInstance().getOperation(nameCStr);
+    cachedOpNameStorage.emplace_back(sv.data(), sv.size());
+    cachedOpByName.emplace(std::string_view(cachedOpNameStorage.back()), op);
+    return op;
+  };
+  auto resolveDeclarableOpByHash = [&](LongType opHash) -> sd::ops::DeclarableOp* {
+    auto it = cachedOpByHash.find(opHash);
+    if (it != cachedOpByHash.end()) return it->second;
+    sd::ops::DeclarableOp* op = sd::ops::OpRegistrator::getInstance().getOperation(opHash);
+    cachedOpByHash.emplace(opHash, op);
+    return op;
+  };
   std::vector<sd::ops::DeclarableOp*> resolvedCustomOpBySerIdx(numSerialized, nullptr);
   std::vector<uint8_t> resolvedCustomOpDoneBySerIdx(numSerialized, 0);
 
@@ -597,11 +619,9 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       uint64_t opTraits = 0;
       bool customWritesInput = false;
       if (node->opType() == OpType_CUSTOM) {
-        auto* declOp = (rawName[0] != '\0')
-            ? sd::ops::OpRegistrator::getInstance().getOperation(rawName)
-            : nullptr;
+        auto* declOp = resolveDeclarableOpByName(rawName);
         if (!declOp) {
-          declOp = sd::ops::OpRegistrator::getInstance().getOperation(node->opNum());
+          declOp = resolveDeclarableOpByHash(node->opNum());
         }
         const int serIdx = serializedIndex.at(node);
         resolvedCustomOpBySerIdx[serIdx] = declOp;
@@ -780,12 +800,11 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
   externalIndexMap.reserve(static_cast<size_t>(numSteps + 64));
 
   auto addExternal = [&](const std::string& name) -> int {
-    auto it = externalIndexMap.find(name);
-    if (it != externalIndexMap.end()) return it->second;
-    int idx = static_cast<int>(externalInputKeys.size());
+    const int nextIdx = static_cast<int>(externalInputKeys.size());
+    auto [it, inserted] = externalIndexMap.emplace(name, nextIdx);
+    if (!inserted) return it->second;
     externalInputKeys.push_back(name);
-    externalIndexMap.emplace(name, idx);
-    return idx;
+    return nextIdx;
   };
 
   // ── Step 5: Assign output slot indices ────────────────────────────────────
@@ -881,11 +900,11 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
         slot.ident.op = resolvedCustomOpBySerIdx[serIdx];
       } else {
         if (!slot.ident.opName.empty()) {
-          slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(slot.ident.opName.c_str());
+          slot.ident.op = resolveDeclarableOpByName(slot.ident.opName.c_str());
         }
         // Fallback to serialized hash for graphs that carry native hashes already.
         if (!slot.ident.op) {
-          slot.ident.op = sd::ops::OpRegistrator::getInstance().getOperation(serializedOpHash);
+          slot.ident.op = resolveDeclarableOpByHash(serializedOpHash);
         }
       }
       if (!slot.ident.op) {
