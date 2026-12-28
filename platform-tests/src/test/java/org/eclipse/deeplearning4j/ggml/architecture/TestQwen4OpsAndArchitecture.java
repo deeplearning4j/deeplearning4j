@@ -1335,8 +1335,8 @@ public class TestQwen4OpsAndArchitecture {
         }
         assertTrue(maxMeanErr < 1e-5f, "simpleReduceSmallTad Mean axis-2 maxErr=" + maxMeanErr);
 
-        // 3. topKSharedBitonicRowsCuda: N=512 k=128 (exact Qwen4 QSA geometry) & N=300 k=64, BOTH sorted=false & sorted=true
-        for (int[] cfg : new int[][]{{512, 128}, {300, 64}}) {
+        // 3. topKSharedBitonicRowsCuda + Round 160 topKRadixF32UnsortedCuda (N=3072 k=512 exact Qwen4 QSA + N=10000 streaming)
+        for (int[] cfg : new int[][]{{512, 128}, {300, 64}, {3072, 512}, {10000, 512}}) {
             int width = cfg[0], kTop = cfg[1], rows = 4;
             float[] tkData = new float[rows * width];
             for (int i = 0; i < width; i++) {
@@ -2923,6 +2923,94 @@ public class TestQwen4OpsAndArchitecture {
         Map<String, INDArray> out = reloaded.output(ph, "lm_logits_last", "target_hidden_states");
         assertAllFinite(out.get("lm_logits_last"), "reloaded sharded Qwen4Exp lm_logits_last");
         assertAllFinite(out.get("target_hidden_states"), "reloaded sharded Qwen4Exp target_hidden_states");
+    }
+
+    @Test
+    @DisplayName("Round 160: BF16 packed-u32 dsp_s0_qsa_k_update_pool_rms_norm (D=64, C=4, kvLen=16) DSP REPLAYING parity")
+    void testRound160Bf16QsaPackedPoolRmsNormParity() {
+        final int B = 1, kvLen = 16, sq = 4, C = 4, D = 64, nBlocks = kvLen / C;
+        final float eps = 1e-6f;
+        SameDiff sd = SameDiff.create();
+        SDVariable kRaw = sd.placeHolder("k_raw", DataType.BFLOAT16, B, sq, D);
+        SDVariable qsaCache = sd.placeHolder("past_qsa_k_cache", DataType.BFLOAT16, B, kvLen, D);
+        SDVariable cachePos = sd.placeHolder("cache_position", DataType.INT64);
+        SDVariable gamma = sd.var("k_norm_w", Nd4j.randn(DataType.FLOAT, D).muli(0.25f).addi(1.0f));
+
+        SDVariable zero64 = sd.constant(Nd4j.scalar(DataType.INT64, 0L));
+        SDVariable one64 = sd.constant(Nd4j.scalar(DataType.INT64, 1L));
+        SDVariable cConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) C));
+        SDVariable dConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) D));
+        SDVariable batchSize = sd.sizeAt(kRaw, 0);
+        SDVariable seqLen = sd.sizeAt(kRaw, 1);
+        SDVariable kvLenV = sd.sizeAt(qsaCache, 1);
+
+        SDVariable kvRange = sd.range(zero64, kvLenV, one64, DataType.INT64);
+        SDVariable relPos = kvRange.sub(cachePos);
+        SDVariable isNew = sd.math.and(kvRange.gte(cachePos), kvRange.lt(cachePos.add(seqLen)));
+        SDVariable maxRel = sd.math.max(seqLen.sub(one64), zero64);
+        SDVariable clampedRel = sd.math.min(sd.math.max(relPos, zero64), maxRel);
+        SDVariable gathered = sd.gather("qsa_k_gathered_0", kRaw, clampedRel, 1);
+        SDVariable isNew3d = sd.reshape("qsa_k_isnew_0", isNew, sd.stack(0, one64, kvLenV, one64));
+        SDVariable fullKRaw = sd.where("qsa_k_cache_out_0", gathered, qsaCache, isNew3d);
+
+        SDVariable nBlocksV = sd.math.floorDiv(kvLenV.add(cConst.sub(one64)), cConst);
+        SDVariable paddedLen = nBlocksV.mul(cConst);
+        SDVariable zerosTail = sd.fill(sd.stack(0, batchSize, cConst, dConst), DataType.BFLOAT16, 0.0);
+        SDVariable kPaddedFull = sd.concat("qsa_k_pad_cat_0", 1, fullKRaw, zerosTail);
+        SDVariable kPadded = sd.slice("qsa_k_pad_slice_0", kPaddedFull,
+                sd.stack(0, zero64, zero64, zero64),
+                sd.stack(0, batchSize, paddedLen, dConst));
+        SDVariable kBlocks = sd.reshape("qsa_k_blocks_0", kPadded, sd.stack(0, batchSize, nBlocksV, cConst, dConst));
+        SDVariable kBlocksF = kBlocks.castTo("qsa_k_blocks_f_0", DataType.FLOAT);
+        SDVariable kMean = kBlocksF.mean("qsa_k_mean_0", false, 2);
+        SDVariable kPool4d = sd.reshape("qsa_k_pool_4d_0", kMean, sd.stack(0, batchSize, nBlocksV, one64, dConst));
+        sd.nn().rmsNorm("qsa_k_norm_0", kPool4d, gamma, eps);
+
+        INDArray cacheIn = Nd4j.randn(DataType.FLOAT, B, kvLen, D).muli(0.5f).castTo(DataType.BFLOAT16);
+        INDArray kRawIn = Nd4j.randn(DataType.FLOAT, B, sq, D).muli(0.5f).castTo(DataType.BFLOAT16);
+        long posVal = 5L; // crosses block boundary [4..7] and [8..11]!
+        Map<String, INDArray> ph = new HashMap<>();
+        ph.put("k_raw", kRawIn);
+        ph.put("past_qsa_k_cache", cacheIn);
+        ph.put("cache_position", Nd4j.scalar(DataType.INT64, posVal));
+
+        // Run 6 iterations so DSP transitions through SHAPES_FROZEN -> REPLAYING (CUDA graph capture + replay)
+        Map<String, INDArray> lastOut = null;
+        for (int iter = 0; iter < 6; iter++) {
+            lastOut = sd.output(ph, "qsa_k_cache_out_0", "qsa_k_norm_0");
+        }
+        float[] gotCache = lastOut.get("qsa_k_cache_out_0").castTo(DataType.FLOAT).data().asFloat();
+        float[] gotNorm = lastOut.get("qsa_k_norm_0").castTo(DataType.FLOAT).data().asFloat();
+        float[] refCacheIn = cacheIn.castTo(DataType.FLOAT).data().asFloat();
+        float[] refKRaw = kRawIn.castTo(DataType.FLOAT).data().asFloat();
+        float[] refGamma = gamma.getArr().data().asFloat();
+
+        float[] expCache = new float[kvLen * D];
+        for (int p = 0; p < kvLen; p++) {
+            boolean upd = (p >= posVal && p < posVal + sq);
+            for (int d = 0; d < D; d++) {
+                expCache[p * D + d] = upd ? refKRaw[(int) (p - posVal) * D + d] : refCacheIn[p * D + d];
+                assertEquals(expCache[p * D + d], gotCache[p * D + d], 0.0f,
+                        "BF16 qsa_k_cache_out bit-exact mismatch at pos=" + p + " d=" + d);
+            }
+        }
+        double maxNormErr = 0.0;
+        for (int blk = 0; blk < nBlocks; blk++) {
+            float[] m = new float[D];
+            float sqSum = 0.0f;
+            for (int d = 0; d < D; d++) {
+                float s = 0.0f;
+                for (int r = 0; r < C; r++) s += expCache[(blk * C + r) * D + d];
+                m[d] = s / (float) C;
+                sqSum += m[d] * m[d];
+            }
+            float inv = 1.0f / (float) Math.sqrt(sqSum / (float) D + eps);
+            for (int d = 0; d < D; d++) {
+                float exp = m[d] * inv * refGamma[d];
+                maxNormErr = Math.max(maxNormErr, Math.abs(gotNorm[blk * D + d] - exp));
+            }
+        }
+        assertTrue(maxNormErr < 1e-5, "BF16 packed-u32 qsa_k_norm maxErr=" + maxNormErr);
     }
 
     private static INDArray randBf16(long... shape) {

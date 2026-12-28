@@ -131,6 +131,27 @@ struct CudaHcCombineSpec {
   int64_t innerD = 0;
 };
 
+// CUDA-only direct-PTX super-kernel for QSA compressed-key block pooling + RMSNorm,
+// optionally fused with the preceding raw key-cache scatter update (gather + [cast] + where).
+struct CudaQsaPoolRmsNormSpec {
+  bool hasCacheUpdate = false;
+  TritonKernelArg cacheInArg;   // [B, kvLen, cols] (BF16/FP16/FP32)
+  TritonKernelArg kRawArg;      // [B, sq, cols] (BF16/FP16/FP32), used when hasCacheUpdate
+  TritonKernelArg relIdxArg;    // [kvLen] (INT64/INT32), used when hasCacheUpdate
+  TritonKernelArg isNewArg;     // [kvLen] or [1, kvLen, 1] (BOOL), used when hasCacheUpdate
+  TritonKernelArg cacheOutArg;  // [B, kvLen, cols] (same dtype as cacheInArg), used when hasCacheUpdate
+  bool hasGamma = false;
+  TritonKernelArg gammaArg;     // [cols] (BF16/FP16/FP32)
+  TritonKernelArg outArg;       // [B, nBlocks, 1, cols] (BF16/FP16/FP32)
+  int64_t batch = 1;
+  int64_t kvLen = 0;
+  int64_t sq = 0;
+  int64_t nBlocks = 0;
+  int64_t compressRatio = 1;
+  int64_t cols = 0;
+  float epsilon = 1e-6f;
+};
+
 SD_LIB_HIDDEN bool emitCudaGroupedRmsNormFusedPtx(const CudaGroupedRmsNormFusedSpec& spec,
                                                   const std::string& kernelPrefix,
                                                   TritonIRModule& out);
@@ -140,6 +161,9 @@ SD_LIB_HIDDEN bool emitCudaHcMixReduceMeanPtx(const CudaHcMixReduceMeanSpec& spe
 SD_LIB_HIDDEN bool emitCudaHcCombinePtx(const CudaHcCombineSpec& spec,
                                         const std::string& kernelPrefix,
                                         TritonIRModule& out);
+SD_LIB_HIDDEN bool emitCudaQsaPoolRmsNormPtx(const CudaQsaPoolRmsNormSpec& spec,
+                                             const std::string& kernelPrefix,
+                                             TritonIRModule& out);
 #endif
 
 }  // namespace graph

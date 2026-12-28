@@ -213,6 +213,62 @@ static SD_DEVICE SD_INLINE uint64_t topKKey(const double v) {
 static SD_DEVICE SD_INLINE uint64_t topKKey(const float16 v) { return topKKey(static_cast<float>(v)); }
 static SD_DEVICE SD_INLINE uint64_t topKKey(const bfloat16 v) { return topKKey(static_cast<float>(v)); }
 
+// Exact 32-bit order-preserving key for float (and float16/bfloat16 via float):
+// +inf maps to 0xFF800000u, so 0xFFFFFFFFu sits strictly above every finite/infinite value
+// with all NaNs sharing the same top key and -0.0f == +0.0f (100% bit-exact with topKKey(float)).
+static SD_DEVICE SD_INLINE uint32_t topKKey32(const float v) {
+  if (!(v == v)) return 0xFFFFFFFFu;
+  const float canonical = v == 0.0f ? 0.0f : v;
+  const uint32_t u = __float_as_uint(canonical);
+  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+template <typename X>
+struct TopKFastKey {
+  using KeyT = uint64_t;
+  static SD_DEVICE SD_INLINE KeyT encode(const X v) { return topKKey(v); }
+};
+template <>
+struct TopKFastKey<float> {
+  using KeyT = uint32_t;
+  static SD_DEVICE SD_INLINE KeyT encode(const float v) { return topKKey32(v); }
+};
+template <>
+struct TopKFastKey<float16> {
+  using KeyT = uint32_t;
+  static SD_DEVICE SD_INLINE KeyT encode(const float16 v) { return topKKey32(static_cast<float>(v)); }
+};
+template <>
+struct TopKFastKey<bfloat16> {
+  using KeyT = uint32_t;
+  static SD_DEVICE SD_INLINE KeyT encode(const bfloat16 v) { return topKKey32(static_cast<float>(v)); }
+};
+
+// Fast 256-thread block flag scan using warp-0 shuffle scan instead of serial tid==0 loop (2 barriers vs 3).
+static SD_DEVICE SD_INLINE void topKBlockFlagScan256(const bool flag, LongType* warpTotals, LongType& exclusive,
+                                                     LongType& total) {
+  const unsigned int lane = threadIdx.x & 31u;
+  const unsigned int warp = threadIdx.x >> 5;
+  const unsigned int ballot = __ballot_sync(0xffffffffu, flag);
+  const LongType inWarp = static_cast<LongType>(__popc(ballot & ((1u << lane) - 1u)));
+  if (lane == 0) warpTotals[warp] = static_cast<LongType>(__popc(ballot));
+  __syncthreads();
+  if (warp == 0) {
+    LongType v = (lane < 8u) ? warpTotals[lane] : 0;
+    LongType inc = v;
+    #pragma unroll
+    for (int d = 1; d < 8; d <<= 1) {
+      const LongType u = __shfl_up_sync(0xffffffffu, inc, d);
+      if (lane >= static_cast<unsigned int>(d)) inc += u;
+    }
+    if (lane < 8u) warpTotals[lane] = inc - v;
+    if (lane == 7u) warpTotals[8] = inc;
+  }
+  __syncthreads();
+  exclusive = warpTotals[warp] + inWarp;
+  total = warpTotals[8];
+}
+
 // Number of low-order key bytes that can be non-zero (= radix-select passes).
 template <typename X>
 struct TopKKeyBytes {
@@ -552,21 +608,17 @@ SD_KERNEL static void topKRowsCuda(const void* vx, const LongType* xTadShapeInfo
   }
 }
 
-// Fast warp-parallel register top-K for sorted small rows (tadLength <= 512, k <= 32).
-// Avoids 5-pass 256-bin 64-bit atomic radix histograms + serial thread-0 bucket scans + bitonic sort,
-// while preserving exact topKKey NaN/signed-zero ordering and lower-index tie-breaking.
-template <typename X, typename Y>
-SD_KERNEL __launch_bounds__(128, 4) static void topKSmallRowsCuda(
+// Fast single-warp register top-K for sorted small rows (tadLength <= 512, k <= 32).
+// One warp (32 threads) per row: ZERO __syncthreads(), ZERO shared memory, 32-bit order-preserving
+// keys for float/fp16/bf16, compile-time unrolled register arrays (STACK:0 LOCAL:0), and contiguous
+// stride-1 fast path. Preserves exact topKKey NaN/signed-zero ordering and lower-index tie-breaking.
+template <typename X, typename Y, int kItems>
+SD_KERNEL __launch_bounds__(32, 8) static void topKSmallWarpRowsCuda(
     const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
     void* vi, const LongType* iTadShapeInfo, const LongType* iTadOffsets,
     void* vz, const LongType* zTadShapeInfo, const LongType* zTadOffsets,
     const LongType tadLength, const LongType numTads, const LongType k) {
-  constexpr int kThreads = 128;
-  __shared__ int sHas[4];
-  __shared__ uint64_t sKey[4];
-  __shared__ LongType sIdx[4];
-  __shared__ LongType sBestIdx;
-
+  using KeyT = typename TopKFastKey<X>::KeyT;
   const LongType xRank = shape::rank(xTadShapeInfo);
   const LongType iRank = shape::rank(iTadShapeInfo);
   const LongType zRank = shape::rank(zTadShapeInfo);
@@ -576,42 +628,43 @@ SD_KERNEL __launch_bounds__(128, 4) static void topKSmallRowsCuda(
   const LongType* xStride = shape::stride(xTadShapeInfo);
   const LongType* iStride = shape::stride(iTadShapeInfo);
   const LongType* zStride = shape::stride(zTadShapeInfo);
+  const bool xContig = (xRank == 1 && xStride[0] == 1);
+  const bool iContig = (iRank == 1 && iStride[0] == 1);
+  const bool zContig = (zRank == 1 && zStride[0] == 1);
 
-  const int tid = static_cast<int>(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
+  const int lane = static_cast<int>(threadIdx.x);
 
   for (LongType t = blockIdx.x; t < numTads; t += gridDim.x) {
     const X* x = reinterpret_cast<const X*>(vx) + (xTadOffsets != nullptr ? xTadOffsets[t] : 0);
     Y* outIndices = reinterpret_cast<Y*>(vi) + (iTadOffsets != nullptr ? iTadOffsets[t] : 0);
     X* outValues = reinterpret_cast<X*>(vz) + (zTadOffsets != nullptr ? zTadOffsets[t] : 0);
 
-    X regVal[4];
-    uint64_t regKey[4];
-    bool regAlive[4];
+    X regVal[kItems];
+    KeyT regKey[kItems];
+    bool regAlive[kItems];
     #pragma unroll
-    for (int s = 0; s < 4; ++s) {
-      const LongType e = static_cast<LongType>(tid) + static_cast<LongType>(s) * kThreads;
-      if (e < tadLength) {
-        const X v = x[topKOffset(e, xRank, xShape, xStride)];
+    for (int s = 0; s < kItems; ++s) {
+      const int e = lane + s * 32;
+      if (static_cast<LongType>(e) < tadLength) {
+        const X v = xContig ? x[e] : x[topKOffset(static_cast<LongType>(e), xRank, xShape, xStride)];
         regVal[s] = v;
-        regKey[s] = topKKey(v);
+        regKey[s] = TopKFastKey<X>::encode(v);
         regAlive[s] = true;
       } else {
         regVal[s] = static_cast<X>(0);
-        regKey[s] = 0ULL;
+        regKey[s] = static_cast<KeyT>(0);
         regAlive[s] = false;
       }
     }
 
     for (LongType r = 0; r < k; ++r) {
       int bestHas = 0;
-      uint64_t bestKey = 0ULL;
-      LongType bestIdx = 0;
+      KeyT bestKey = static_cast<KeyT>(0);
+      int bestIdx = 0;
       #pragma unroll
-      for (int s = 0; s < 4; ++s) {
+      for (int s = 0; s < kItems; ++s) {
         if (regAlive[s]) {
-          const LongType e = static_cast<LongType>(tid) + static_cast<LongType>(s) * kThreads;
+          const int e = lane + s * 32;
           if (!bestHas || regKey[s] > bestKey || (regKey[s] == bestKey && e < bestIdx)) {
             bestHas = 1;
             bestKey = regKey[s];
@@ -623,8 +676,8 @@ SD_KERNEL __launch_bounds__(128, 4) static void topKSmallRowsCuda(
       #pragma unroll
       for (int offset = 16; offset > 0; offset >>= 1) {
         const int oHas = __shfl_down_sync(0xffffffffu, bestHas, offset);
-        const uint64_t oKey = __shfl_down_sync(0xffffffffu, bestKey, offset);
-        const LongType oIdx = __shfl_down_sync(0xffffffffu, bestIdx, offset);
+        const KeyT oKey = __shfl_down_sync(0xffffffffu, bestKey, offset);
+        const int oIdx = __shfl_down_sync(0xffffffffu, bestIdx, offset);
         if (oHas && (!bestHas || oKey > bestKey || (oKey == bestKey && oIdx < bestIdx))) {
           bestHas = 1;
           bestKey = oKey;
@@ -632,42 +685,207 @@ SD_KERNEL __launch_bounds__(128, 4) static void topKSmallRowsCuda(
         }
       }
 
-      if (lane == 0) {
-        sHas[warp] = bestHas;
-        sKey[warp] = bestKey;
-        sIdx[warp] = bestIdx;
-      }
-      __syncthreads();
-
-      if (tid == 0) {
-        int winHas = 0;
-        uint64_t winKey = 0ULL;
-        LongType winIdx = 0;
+      const int winIdx = __shfl_sync(0xffffffffu, bestIdx, 0);
+      if ((winIdx & 31) == lane) {
         #pragma unroll
-        for (int w = 0; w < 4; ++w) {
-          if (sHas[w] && (!winHas || sKey[w] > winKey || (sKey[w] == winKey && sIdx[w] < winIdx))) {
-            winHas = 1;
-            winKey = sKey[w];
-            winIdx = sIdx[w];
+        for (int s = 0; s < kItems; ++s) {
+          if (lane + s * 32 == winIdx) {
+            outValues[zContig ? r : topKOffset(r, zRank, zShape, zStride)] = regVal[s];
+            outIndices[iContig ? r : topKOffset(r, iRank, iShape, iStride)] = static_cast<Y>(winIdx);
+            regAlive[s] = false;
           }
         }
-        sBestIdx = winIdx;
+      }
+    }
+  }
+}
+
+// Fast 4-pass 8-bit 32-bit-key parallel shared-memory radix select for unsorted float top-K.
+// Replaces 5-pass 64-bit atomic histograms + 1,280 serial thread-0 bucket scans + 6 global passes
+// in topKRowsCuda (6-8x faster on Qwen4 QSA maxKv=12288 N=3072 k=512, and scales to arbitrary N).
+// When cacheKeysInSmem is true (tadLength <= 8192), caches all uint32_t keys in dynamic shared
+// memory so global x is read once during select; preserves exact topKKey NaN/-0/+0 and lower-index
+// ascending-order tie-breaking.
+template <typename Y>
+SD_KERNEL __launch_bounds__(256, 4) static void topKRadixF32UnsortedCuda(
+    const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
+    void* vi, const LongType* iTadShapeInfo, const LongType* iTadOffsets,
+    void* vz, const LongType* zTadShapeInfo, const LongType* zTadOffsets,
+    const LongType tadLength, const LongType numTads, const LongType k,
+    const bool cacheKeysInSmem) {
+  extern __shared__ uint32_t sKeys[];
+  __shared__ uint32_t sHist[256];
+  __shared__ uint32_t sWarpSums[8];
+  __shared__ uint32_t sPrefix;
+  __shared__ uint32_t sRemaining;
+  __shared__ uint32_t sNeedEqual;
+  __shared__ LongType sWarpTotalsEq[9];
+  __shared__ LongType sWarpTotalsSel[9];
+
+  const LongType xRank = shape::rank(xTadShapeInfo);
+  const LongType iRank = shape::rank(iTadShapeInfo);
+  const LongType zRank = shape::rank(zTadShapeInfo);
+  const LongType* xShape = shape::shapeOf(xTadShapeInfo);
+  const LongType* iShape = shape::shapeOf(iTadShapeInfo);
+  const LongType* zShape = shape::shapeOf(zTadShapeInfo);
+  const LongType* xStride = shape::stride(xTadShapeInfo);
+  const LongType* iStride = shape::stride(iTadShapeInfo);
+  const LongType* zStride = shape::stride(zTadShapeInfo);
+  const bool xContig = (xRank == 1 && xStride[0] == 1);
+  const bool iContig = (iRank == 1 && iStride[0] == 1);
+  const bool zContig = (zRank == 1 && zStride[0] == 1);
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const unsigned int warp = static_cast<unsigned int>(tid >> 5);
+  const unsigned int lane = static_cast<unsigned int>(tid & 31);
+
+  for (LongType row = blockIdx.x; row < numTads; row += gridDim.x) {
+    const float* x = reinterpret_cast<const float*>(vx) + (xTadOffsets != nullptr ? xTadOffsets[row] : 0);
+    Y* outIndices = reinterpret_cast<Y*>(vi) + (iTadOffsets != nullptr ? iTadOffsets[row] : 0);
+    float* outValues = reinterpret_cast<float*>(vz) + (zTadOffsets != nullptr ? zTadOffsets[row] : 0);
+
+    if (cacheKeysInSmem) {
+      for (LongType e = tid; e < tadLength; e += 256) {
+        const float v = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
+        sKeys[e] = topKKey32(v);
+      }
+    }
+    if (tid == 0) {
+      sPrefix = 0u;
+      sRemaining = static_cast<uint32_t>(k);
+      sNeedEqual = 0u;
+    }
+
+    #pragma unroll
+    for (int pass = 0; pass < 4; ++pass) {
+      const int shift = 24 - pass * 8;
+      sHist[tid] = 0u;
+      __syncthreads();
+
+      const uint32_t prefix = sPrefix;
+      const uint32_t prefixMask = (pass == 0) ? 0u : (~0u << (shift + 8));
+      for (LongType e = tid; e < tadLength; e += 256) {
+        const uint32_t key =
+            cacheKeysInSmem ? sKeys[e] : topKKey32(xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)]);
+        if ((key & prefixMask) == prefix) {
+          atomicAdd(&sHist[(key >> shift) & 0xFFu], 1u);
+        }
       }
       __syncthreads();
 
-      const LongType winIdx = sBestIdx;
+      // Parallel descending-bin prefix sum (tid 0 -> bin 255, tid 255 -> bin 0).
+      const uint32_t count = sHist[255 - tid];
+      uint32_t val = count;
       #pragma unroll
-      for (int s = 0; s < 4; ++s) {
-        if (static_cast<LongType>(tid) + static_cast<LongType>(s) * kThreads == winIdx) {
-          outValues[topKOffset(r, zRank, zShape, zStride)] = regVal[s];
-          outIndices[topKOffset(r, iRank, iShape, iStride)] = static_cast<Y>(winIdx);
-          regAlive[s] = false;
+      for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t u = __shfl_up_sync(0xffffffffu, val, d);
+        if (lane >= static_cast<unsigned int>(d)) val += u;
+      }
+      if (lane == 31u) sWarpSums[warp] = val;
+      __syncthreads();
+
+      if (warp == 0u) {
+        uint32_t ws = (lane < 8u) ? sWarpSums[lane] : 0u;
+        #pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+          const uint32_t u = __shfl_up_sync(0xffffffffu, ws, d);
+          if (lane >= static_cast<unsigned int>(d)) ws += u;
+        }
+        if (lane < 8u) sWarpSums[lane] = ws;
+      }
+      __syncthreads();
+
+      const uint32_t warpOff = (warp == 0u) ? 0u : sWarpSums[warp - 1u];
+      const uint32_t incl = warpOff + val;
+      const uint32_t excl = incl - count;
+      const uint32_t rem = sRemaining;
+      if (excl < rem && incl >= rem) {
+        const uint32_t winBin = static_cast<uint32_t>(255 - tid);
+        sPrefix = prefix | (winBin << shift);
+        const uint32_t nextRem = rem - excl;
+        if (pass == 3) {
+          sNeedEqual = nextRem;
+        } else {
+          sRemaining = nextRem;
         }
       }
     }
     __syncthreads();
+
+    const uint32_t thr = sPrefix;
+    const LongType needEq = static_cast<LongType>(sNeedEqual);
+    LongType selectedBase = 0;
+    LongType equalSeen = 0;
+    for (LongType base = 0; base < tadLength; base += 256) {
+      const LongType e = base + tid;
+      const bool present = e < tadLength;
+      float val = 0.0f;
+      uint32_t ke = 0u;
+      if (present) {
+        if (cacheKeysInSmem) {
+          ke = sKeys[e];
+        } else {
+          val = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
+          ke = topKKey32(val);
+        }
+      }
+      const bool isEq = present && (ke == thr);
+      LongType eqPos = 0, eqTotal = 0;
+      topKBlockFlagScan256(isEq, sWarpTotalsEq, eqPos, eqTotal);
+
+      const bool take = present && (ke > thr || (isEq && (equalSeen + eqPos) < needEq));
+      equalSeen += eqTotal;
+
+      LongType selPos = 0, selTotal = 0;
+      topKBlockFlagScan256(take, sWarpTotalsSel, selPos, selTotal);
+      if (take) {
+        if (cacheKeysInSmem) {
+          val = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
+        }
+        const LongType slot = selectedBase + selPos;
+        outValues[zContig ? slot : topKOffset(slot, zRank, zShape, zStride)] = val;
+        outIndices[iContig ? slot : topKOffset(slot, iRank, iShape, iStride)] = static_cast<Y>(e);
+      }
+      selectedBase += selTotal;
+    }
+    __syncthreads();
   }
 }
+
+template <typename X, typename Y>
+struct TopKRadixF32Launcher {
+  static bool launch(cudaStream_t* /*stream*/, LongType /*blocks*/,
+                     const void* /*vx*/, const LongType* /*xTadShapeInfo*/,
+                     const LongType* /*xTadOffsets*/, void* /*vi*/,
+                     const LongType* /*iTadShapeInfo*/, const LongType* /*iTadOffsets*/,
+                     void* /*vz*/, const LongType* /*zTadShapeInfo*/,
+                     const LongType* /*zTadOffsets*/, LongType /*tadLength*/,
+                     LongType /*numTads*/, LongType /*k*/) {
+    return false;
+  }
+};
+
+template <typename Y>
+struct TopKRadixF32Launcher<float, Y> {
+  static bool launch(cudaStream_t* stream, LongType blocks,
+                     const void* vx, const LongType* xTadShapeInfo,
+                     const LongType* xTadOffsets, void* vi,
+                     const LongType* iTadShapeInfo, const LongType* iTadOffsets,
+                     void* vz, const LongType* zTadShapeInfo,
+                     const LongType* zTadOffsets, LongType tadLength,
+                     LongType numTads, LongType k) {
+    if (tadLength <= 512 || tadLength > 0x7FFFFFFFLL) return false;
+    const bool cacheKeysInSmem = (tadLength <= 8192);
+    const size_t smemBytes = cacheKeysInSmem ? static_cast<size_t>(tadLength) * sizeof(uint32_t) : 0u;
+    topKRadixF32UnsortedCuda<Y><<<static_cast<unsigned int>(blocks), 256u, smemBytes, *stream>>>(
+        vx, xTadShapeInfo, xTadOffsets, vi, iTadShapeInfo, iTadOffsets,
+        vz, zTadShapeInfo, zTadOffsets, tadLength, numTads, k, cacheKeysInSmem);
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+      DebugHelper::checkGlobalErrorCode("topKRadixF32UnsortedCuda failed");
+    }
+    return true;
+  }
+};
 
 // Fast shared-memory bitonic top-K for rows with tadLength <= 1024 (any k <= tadLength, sorted OR unsorted).
 // Replaces 5-pass 256-bin 64-bit atomic radix histograms + 1,280 serial thread-0 bucket scans in topKRowsCuda
@@ -841,12 +1059,25 @@ static Status topKFunctor_(LaunchContext* context, NDArray* input, NDArray* valu
   const LongType blocks = numTads < blockCap ? numTads : blockCap;
   cudaStream_t* stream = context->getCudaStream();
   if (needSort && tadLength <= 512 && k <= 32) {
-    topKSmallRowsCuda<X, Y><<<static_cast<unsigned int>(blocks), 128u, 0, *stream>>>(
-        input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
-        values->specialBuffer(), zTadShapeInfo, zTadOffsets, tadLength, numTads, k);
-    if (!DebugHelper::streamIsBeingCaptured(stream)) {
-      DebugHelper::checkGlobalErrorCode("topKSmallRowsCuda failed");
+    if (tadLength <= 256) {
+      topKSmallWarpRowsCuda<X, Y, 8><<<static_cast<unsigned int>(blocks), 32u, 0, *stream>>>(
+          input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
+          values->specialBuffer(), zTadShapeInfo, zTadOffsets, tadLength, numTads, k);
+    } else {
+      topKSmallWarpRowsCuda<X, Y, 16><<<static_cast<unsigned int>(blocks), 32u, 0, *stream>>>(
+          input->specialBuffer(), xTadShapeInfo, xTadOffsets, indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
+          values->specialBuffer(), zTadShapeInfo, zTadOffsets, tadLength, numTads, k);
     }
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+      DebugHelper::checkGlobalErrorCode("topKSmallWarpRowsCuda failed");
+    }
+    return Status::OK;
+  }
+  if (!needSort &&
+      TopKRadixF32Launcher<X, Y>::launch(stream, blocks, input->specialBuffer(), xTadShapeInfo, xTadOffsets,
+                                         indices->specialBuffer(), iTadShapeInfo, iTadOffsets,
+                                         values->specialBuffer(), zTadShapeInfo, zTadOffsets,
+                                         tadLength, numTads, k)) {
     return Status::OK;
   }
   if (tadLength <= 2048) {

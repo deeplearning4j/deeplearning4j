@@ -13651,6 +13651,504 @@ bool emitCudaHcCombinePtx(const CudaHcCombineSpec& spec,
   out.sharedMemBytes = 0;
   return true;
 }
+
+bool emitCudaQsaPoolRmsNormPtx(const CudaQsaPoolRmsNormSpec& spec,
+                               const std::string& kernelPrefix,
+                               TritonIRModule& out) {
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  if (smVersion < 70) return false;
+  const char* ptxIsa = cudaSerialMatmulPtxIsa(smVersion);
+  if (ptxIsa == nullptr) return false;
+  if (spec.batch < 1 || spec.kvLen < 1 || spec.nBlocks < 1 ||
+      spec.compressRatio < 1 || spec.compressRatio > 16 ||
+      spec.cols < 1 || spec.cols > 512) {
+    return false;
+  }
+  const int64_t totalBlocks = spec.batch * spec.nBlocks;
+  if (totalBlocks < 1 || totalBlocks > 2147483647LL) return false;
+  if (!cudaFusedSupportedStorage(spec.cacheInArg.dtype, smVersion)) return false;
+  if (!cudaFusedSupportedStorage(spec.outArg.dtype, smVersion)) return false;
+  if (spec.hasGamma && !cudaFusedSupportedStorage(spec.gammaArg.dtype, smVersion)) return false;
+  if (spec.hasCacheUpdate) {
+    if (spec.sq < 1) return false;
+    if (!cudaFusedSupportedStorage(spec.kRawArg.dtype, smVersion)) return false;
+    if (spec.cacheOutArg.dtype != spec.cacheInArg.dtype) return false;
+    if (spec.relIdxArg.dtype != DataType::INT64 && spec.relIdxArg.dtype != DataType::INT32) return false;
+    if (spec.isNewArg.dtype != DataType::BOOL) return false;
+  }
+
+  std::vector<TritonKernelArg> args;
+  const int cacheInIdx = static_cast<int>(args.size());
+  args.push_back(spec.cacheInArg);
+  int kRawIdx = -1, relIdx = -1, isNewIdx = -1, cacheOutIdx = -1;
+  if (spec.hasCacheUpdate) {
+    kRawIdx = static_cast<int>(args.size());
+    args.push_back(spec.kRawArg);
+    relIdx = static_cast<int>(args.size());
+    args.push_back(spec.relIdxArg);
+    isNewIdx = static_cast<int>(args.size());
+    args.push_back(spec.isNewArg);
+    cacheOutIdx = static_cast<int>(args.size());
+    args.push_back(spec.cacheOutArg);
+  }
+  int gammaIdx = -1;
+  if (spec.hasGamma) {
+    gammaIdx = static_cast<int>(args.size());
+    args.push_back(spec.gammaArg);
+  }
+  const int outIdx = static_cast<int>(args.size());
+  args.push_back(spec.outArg);
+
+  const int cB = cudaSerialMatmulElemBytes(spec.cacheInArg.dtype);
+  const int kB = spec.hasCacheUpdate ? cudaSerialMatmulElemBytes(spec.kRawArg.dtype) : cB;
+  const int gB = spec.hasGamma ? cudaSerialMatmulElemBytes(spec.gammaArg.dtype) : 4;
+  const int oB = cudaSerialMatmulElemBytes(spec.outArg.dtype);
+  const int warpsPerCta = (totalBlocks >= 4) ? 4 : 1;
+  const int blockThreads = warpsPerCta * 32;
+  const int64_t gridX = (totalBlocks + warpsPerCta - 1) / warpsPerCta;
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  const bool useVec2Bf16 =
+      (spec.cacheInArg.dtype == DataType::BFLOAT16) &&
+      (!spec.hasCacheUpdate || spec.kRawArg.dtype == DataType::BFLOAT16) &&
+      ((spec.cols % 2) == 0);
+  const int laneCols = useVec2Bf16 ? static_cast<int>(spec.cols / 2) : static_cast<int>(spec.cols);
+  const int iters = (laneCols + 31) / 32;
+  const int fullIters = laneCols / 32;
+  const std::string kName =
+      kernelPrefix + (spec.hasCacheUpdate ? "_s0_qsa_k_update_pool_rms_norm" : "_s0_qsa_pool_rms_norm");
+  const std::string cHex = formatPtxF32Hex(static_cast<float>(spec.compressRatio));
+  const std::string colsHex = formatPtxF32Hex(static_cast<float>(spec.cols));
+  const std::string epsHex = formatPtxF32Hex(spec.epsilon);
+
+  std::ostringstream os;
+  os << ".version " << ptxIsa << "\n"
+     << ".target sm_" << smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 param_argTable,\n"
+     << "  .param .u32 param_nElem,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << blockThreads << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_ok, %p_pos, %p_new, %p_col, %p_neg, %p_hi;\n"
+     << "  .reg .b16 %h_tmp, %h_out, %h_raw;\n"
+     << "  .reg .b32 %r_cta, %r_tid, %r_warp, %r_lane, %r_gblk, %r_b, %r_blk, %r_pos, %r_col, %r_new, %r_bf, %r_pair, %r_t0, %r_t1;\n"
+     << "  .reg .s64 %rd_idx;\n"
+     << "  .reg .u64 %rd_tbl, %rd_CI, %rd_CO, %rd_KR, %rd_RI, %rd_IN, %rd_G, %rd_O;\n"
+     << "  .reg .u64 %rd_ciBatch, %rd_coBatch, %rd_krBatch, %rd_srcRow, %rd_dstRow, %rd_oRow, %rd_tmp, %rd_laneOff;\n"
+     << "  .reg .f32 %f_sq, %f_shfl, %f_tot, %f_tmp, %f_inv, %f_v0, %f_v1, %f_g0, %f_g1;\n";
+  if (useVec2Bf16) {
+    os << "  .reg .f32 %sLo<" << iters << ">;\n"
+       << "  .reg .f32 %sHi<" << iters << ">;\n";
+  } else {
+    os << "  .reg .f32 %sVal<" << iters << ">;\n";
+  }
+
+  os << "\n"
+     << "  mov.u32 %r_cta, %ctaid.x;\n"
+     << "  mov.u32 %r_tid, %tid.x;\n";
+  if (warpsPerCta == 1) {
+    os << "  mov.u32 %r_gblk, %r_cta;\n"
+       << "  mov.u32 %r_lane, %r_tid;\n";
+  } else {
+    os << "  shr.u32 %r_warp, %r_tid, 5;\n"
+       << "  and.b32 %r_lane, %r_tid, 31;\n"
+       << "  mad.lo.u32 %r_gblk, %r_cta, " << warpsPerCta << ", %r_warp;\n";
+  }
+  os << "  setp.ge.u32 %p_ok, %r_gblk, " << totalBlocks << ";\n"
+     << "  @%p_ok bra L_QSA_EXIT;\n";
+
+  if (spec.batch == 1) {
+    os << "  mov.u32 %r_b, 0;\n"
+       << "  mov.u32 %r_blk, %r_gblk;\n";
+  } else {
+    os << "  div.u32 %r_b, %r_gblk, " << spec.nBlocks << ";\n"
+       << "  rem.u32 %r_blk, %r_gblk, " << spec.nBlocks << ";\n";
+  }
+
+  os << "  ld.param.u64 %rd_tbl, [param_argTable];\n"
+     << "  ld.global.u64 %rd_CI, [%rd_tbl + " << (cacheInIdx * 8) << "];\n";
+  if (spec.hasCacheUpdate) {
+    os << "  ld.global.u64 %rd_KR, [%rd_tbl + " << (kRawIdx * 8) << "];\n"
+       << "  ld.global.u64 %rd_RI, [%rd_tbl + " << (relIdx * 8) << "];\n"
+       << "  ld.global.u64 %rd_IN, [%rd_tbl + " << (isNewIdx * 8) << "];\n"
+       << "  ld.global.u64 %rd_CO, [%rd_tbl + " << (cacheOutIdx * 8) << "];\n";
+  }
+  if (spec.hasGamma) {
+    os << "  ld.global.u64 %rd_G, [%rd_tbl + " << (gammaIdx * 8) << "];\n";
+  }
+  os << "  ld.global.u64 %rd_O, [%rd_tbl + " << (outIdx * 8) << "];\n";
+
+  // Batch base pointers + output row pointer
+  if (spec.batch == 1) {
+    os << "  mov.u64 %rd_ciBatch, %rd_CI;\n";
+    if (spec.hasCacheUpdate) {
+      os << "  mov.u64 %rd_coBatch, %rd_CO;\n"
+         << "  mov.u64 %rd_krBatch, %rd_KR;\n";
+    }
+  } else {
+    os << "  cvt.u64.u32 %rd_tmp, %r_b;\n"
+       << "  mad.lo.u64 %rd_ciBatch, %rd_tmp, " << (spec.kvLen * spec.cols * cB) << ", %rd_CI;\n";
+    if (spec.hasCacheUpdate) {
+      os << "  mad.lo.u64 %rd_coBatch, %rd_tmp, " << (spec.kvLen * spec.cols * cB) << ", %rd_CO;\n"
+         << "  mad.lo.u64 %rd_krBatch, %rd_tmp, " << (spec.sq * spec.cols * kB) << ", %rd_KR;\n";
+    }
+  }
+  os << "  cvt.u64.u32 %rd_tmp, %r_gblk;\n"
+     << "  mad.lo.u64 %rd_oRow, %rd_tmp, " << (spec.cols * oB) << ", %rd_O;\n";
+
+  // Zero accumulators
+  for (int k = 0; k < iters; ++k) {
+    if (useVec2Bf16) {
+      os << "  mov.f32 %sLo" << k << ", 0f00000000;\n"
+         << "  mov.f32 %sHi" << k << ", 0f00000000;\n";
+    } else {
+      os << "  mov.f32 %sVal" << k << ", 0f00000000;\n";
+    }
+  }
+
+  const int rowStrideC = static_cast<int>(spec.cols * cB);
+  const int rowStrideK = static_cast<int>(spec.cols * kB);
+
+  // Pool compressRatio consecutive rows [blk * C .. blk * C + C - 1]
+  for (int r = 0; r < static_cast<int>(spec.compressRatio); ++r) {
+    os << "  mad.lo.u32 %r_pos, %r_blk, " << spec.compressRatio << ", " << r << ";\n"
+       << "  setp.ge.u32 %p_pos, %r_pos, " << spec.kvLen << ";\n"
+       << "  @%p_pos bra L_ROW_DONE_" << r << ";\n"
+       << "  cvt.u64.u32 %rd_tmp, %r_pos;\n";
+
+    if (spec.hasCacheUpdate) {
+      os << "  mad.lo.u64 %rd_dstRow, %rd_tmp, " << rowStrideC << ", %rd_coBatch;\n"
+         << "  add.u64 %rd_srcRow, %rd_IN, %rd_tmp;\n"
+         << "  ld.global.nc.u8 %r_new, [%rd_srcRow];\n"
+         << "  setp.ne.u32 %p_new, %r_new, 0;\n"
+         << "  @%p_new bra L_ROW_NEW_" << r << ";\n"
+         << "  mad.lo.u64 %rd_srcRow, %rd_tmp, " << rowStrideC << ", %rd_ciBatch;\n";
+      // Hot path (!isNew): exact raw copy cacheIn -> cacheOut and accumulate
+      for (int k = 0; k < iters; ++k) {
+        const int kBase = k * 32;
+        const bool isTail = (k >= fullIters);
+        if (isTail) {
+          os << "  add.u32 %r_col, %r_lane, " << kBase << ";\n"
+             << "  setp.ge.u32 %p_col, %r_col, " << laneCols << ";\n"
+             << "  @%p_col bra L_OLD_SKIP_" << r << "_" << k << ";\n";
+        }
+        if (useVec2Bf16) {
+          os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+             << "  shl.b64 %rd_laneOff, %rd_laneOff, 2;\n"
+             << "  add.u64 %rd_tmp, %rd_srcRow, %rd_laneOff;\n"
+             << "  ld.global.nc.u32 %r_pair, [%rd_tmp + " << (kBase * 4) << "];\n"
+             << "  add.u64 %rd_tmp, %rd_dstRow, %rd_laneOff;\n"
+             << "  st.global.u32 [%rd_tmp + " << (kBase * 4) << "], %r_pair;\n"
+             << "  shl.b32 %r_t0, %r_pair, 16;\n"
+             << "  mov.b32 %f_v0, %r_t0;\n"
+             << "  and.b32 %r_t1, %r_pair, 0xFFFF0000;\n"
+             << "  mov.b32 %f_v1, %r_t1;\n"
+             << "  add.rn.f32 %sLo" << k << ", %sLo" << k << ", %f_v0;\n"
+             << "  add.rn.f32 %sHi" << k << ", %sHi" << k << ", %f_v1;\n";
+        } else {
+          os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+             << "  mul.lo.u64 %rd_laneOff, %rd_laneOff, " << cB << ";\n"
+             << "  add.u64 %rd_tmp, %rd_srcRow, %rd_laneOff;\n";
+          if (spec.cacheInArg.dtype == DataType::FLOAT32) {
+            os << "  ld.global.nc.f32 %f_v0, [%rd_tmp + " << (kBase * 4) << "];\n"
+               << "  add.u64 %rd_tmp, %rd_dstRow, %rd_laneOff;\n"
+               << "  st.global.f32 [%rd_tmp + " << (kBase * 4) << "], %f_v0;\n";
+          } else {
+            os << "  ld.global.nc.b16 %h_raw, [%rd_tmp + " << (kBase * 2) << "];\n"
+               << "  add.u64 %rd_tmp, %rd_dstRow, %rd_laneOff;\n"
+               << "  st.global.b16 [%rd_tmp + " << (kBase * 2) << "], %h_raw;\n";
+            if (spec.cacheInArg.dtype == DataType::HALF) {
+              os << "  cvt.f32.f16 %f_v0, %h_raw;\n";
+            } else {
+              os << "  cvt.u32.u16 %r_bf, %h_raw;\n"
+                 << "  shl.b32 %r_bf, %r_bf, 16;\n"
+                 << "  mov.b32 %f_v0, %r_bf;\n";
+            }
+          }
+          os << "  add.rn.f32 %sVal" << k << ", %sVal" << k << ", %f_v0;\n";
+        }
+        if (isTail) os << "L_OLD_SKIP_" << r << "_" << k << ":\n";
+      }
+      os << "  bra L_ROW_DONE_" << r << ";\n"
+         << "L_ROW_NEW_" << r << ":\n";
+      // New-token path (isNew): gather from kRaw[b, clamp/wrap(relIdx[pos]), d], cast to cacheOut dtype, store, accumulate
+      if (spec.relIdxArg.dtype == DataType::INT64) {
+        os << "  mad.lo.u64 %rd_srcRow, %rd_tmp, 8, %rd_RI;\n"
+           << "  ld.global.nc.s64 %rd_idx, [%rd_srcRow];\n";
+      } else {
+        os << "  mad.lo.u64 %rd_srcRow, %rd_tmp, 4, %rd_RI;\n"
+           << "  ld.global.nc.s32 %r_t0, [%rd_srcRow];\n"
+           << "  cvt.s64.s32 %rd_idx, %r_t0;\n";
+      }
+      os << "  setp.lt.s64 %p_neg, %rd_idx, 0;\n"
+         << "  @%p_neg add.s64 %rd_idx, %rd_idx, " << spec.sq << ";\n"
+         << "  setp.lt.s64 %p_neg, %rd_idx, 0;\n"
+         << "  @%p_neg mov.s64 %rd_idx, 0;\n"
+         << "  setp.ge.s64 %p_hi, %rd_idx, " << spec.sq << ";\n"
+         << "  @%p_hi mov.s64 %rd_idx, " << (spec.sq - 1) << ";\n"
+         << "  mad.lo.u64 %rd_srcRow, %rd_idx, " << rowStrideK << ", %rd_krBatch;\n";
+      for (int k = 0; k < iters; ++k) {
+        const int kBase = k * 32;
+        const bool isTail = (k >= fullIters);
+        if (isTail) {
+          os << "  add.u32 %r_col, %r_lane, " << kBase << ";\n"
+             << "  setp.ge.u32 %p_col, %r_col, " << laneCols << ";\n"
+             << "  @%p_col bra L_NEW_SKIP_" << r << "_" << k << ";\n";
+        }
+        if (useVec2Bf16) {
+          os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+             << "  shl.b64 %rd_laneOff, %rd_laneOff, 2;\n"
+             << "  add.u64 %rd_tmp, %rd_srcRow, %rd_laneOff;\n"
+             << "  ld.global.nc.u32 %r_pair, [%rd_tmp + " << (kBase * 4) << "];\n"
+             << "  add.u64 %rd_tmp, %rd_dstRow, %rd_laneOff;\n"
+             << "  st.global.u32 [%rd_tmp + " << (kBase * 4) << "], %r_pair;\n"
+             << "  shl.b32 %r_t0, %r_pair, 16;\n"
+             << "  mov.b32 %f_v0, %r_t0;\n"
+             << "  and.b32 %r_t1, %r_pair, 0xFFFF0000;\n"
+             << "  mov.b32 %f_v1, %r_t1;\n"
+             << "  add.rn.f32 %sLo" << k << ", %sLo" << k << ", %f_v0;\n"
+             << "  add.rn.f32 %sHi" << k << ", %sHi" << k << ", %f_v1;\n";
+        } else {
+          os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+             << "  mul.lo.u64 %rd_tmp, %rd_laneOff, " << kB << ";\n"
+             << "  add.u64 %rd_tmp, %rd_srcRow, %rd_tmp;\n";
+          if (spec.kRawArg.dtype == spec.cacheOutArg.dtype) {
+            if (spec.cacheOutArg.dtype == DataType::FLOAT32) {
+              os << "  ld.global.nc.f32 %f_v0, [%rd_tmp + " << (kBase * 4) << "];\n"
+                 << "  mul.lo.u64 %rd_tmp, %rd_laneOff, 4;\n"
+                 << "  add.u64 %rd_tmp, %rd_dstRow, %rd_tmp;\n"
+                 << "  st.global.f32 [%rd_tmp + " << (kBase * 4) << "], %f_v0;\n";
+            } else {
+              os << "  ld.global.nc.b16 %h_raw, [%rd_tmp + " << (kBase * 2) << "];\n"
+                 << "  mul.lo.u64 %rd_tmp, %rd_laneOff, 2;\n"
+                 << "  add.u64 %rd_tmp, %rd_dstRow, %rd_tmp;\n"
+                 << "  st.global.b16 [%rd_tmp + " << (kBase * 2) << "], %h_raw;\n";
+              if (spec.cacheOutArg.dtype == DataType::HALF) {
+                os << "  cvt.f32.f16 %f_v0, %h_raw;\n";
+              } else {
+                os << "  cvt.u32.u16 %r_bf, %h_raw;\n"
+                   << "  shl.b32 %r_bf, %r_bf, 16;\n"
+                   << "  mov.b32 %f_v0, %r_bf;\n";
+              }
+            }
+          } else {
+            // Load kRaw -> FP32, convert to cacheOutArg.dtype, store, and unpack stored value for exact parity
+            if (spec.kRawArg.dtype == DataType::FLOAT32) {
+              os << "  ld.global.nc.f32 %f_v0, [%rd_tmp + " << (kBase * 4) << "];\n";
+            } else if (spec.kRawArg.dtype == DataType::HALF) {
+              os << "  ld.global.nc.b16 %h_tmp, [%rd_tmp + " << (kBase * 2) << "];\n"
+                 << "  cvt.f32.f16 %f_v0, %h_tmp;\n";
+            } else {
+              os << "  ld.global.nc.b16 %h_tmp, [%rd_tmp + " << (kBase * 2) << "];\n"
+                 << "  cvt.u32.u16 %r_bf, %h_tmp;\n"
+                 << "  shl.b32 %r_bf, %r_bf, 16;\n"
+                 << "  mov.b32 %f_v0, %r_bf;\n";
+            }
+            os << "  mul.lo.u64 %rd_tmp, %rd_laneOff, " << cB << ";\n"
+               << "  add.u64 %rd_tmp, %rd_dstRow, %rd_tmp;\n";
+            if (spec.cacheOutArg.dtype == DataType::FLOAT32) {
+              os << "  st.global.f32 [%rd_tmp + " << (kBase * 4) << "], %f_v0;\n";
+            } else if (spec.cacheOutArg.dtype == DataType::HALF) {
+              os << "  cvt.rn.f16.f32 %h_raw, %f_v0;\n"
+                 << "  st.global.b16 [%rd_tmp + " << (kBase * 2) << "], %h_raw;\n"
+                 << "  cvt.f32.f16 %f_v0, %h_raw;\n";
+            } else {
+              os << "  cvt.rn.bf16.f32 %h_raw, %f_v0;\n"
+                 << "  st.global.b16 [%rd_tmp + " << (kBase * 2) << "], %h_raw;\n"
+                 << "  cvt.u32.u16 %r_bf, %h_raw;\n"
+                 << "  shl.b32 %r_bf, %r_bf, 16;\n"
+                 << "  mov.b32 %f_v0, %r_bf;\n";
+            }
+          }
+          os << "  add.rn.f32 %sVal" << k << ", %sVal" << k << ", %f_v0;\n";
+        }
+        if (isTail) os << "L_NEW_SKIP_" << r << "_" << k << ":\n";
+      }
+    } else {
+      // Standalone pool + rms_norm (reads cacheIn only)
+      os << "  mad.lo.u64 %rd_srcRow, %rd_tmp, " << rowStrideC << ", %rd_ciBatch;\n";
+      for (int k = 0; k < iters; ++k) {
+        const int kBase = k * 32;
+        const bool isTail = (k >= fullIters);
+        if (isTail) {
+          os << "  add.u32 %r_col, %r_lane, " << kBase << ";\n"
+             << "  setp.ge.u32 %p_col, %r_col, " << laneCols << ";\n"
+             << "  @%p_col bra L_POOL_SKIP_" << r << "_" << k << ";\n";
+        }
+        if (useVec2Bf16) {
+          os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+             << "  shl.b64 %rd_laneOff, %rd_laneOff, 2;\n"
+             << "  add.u64 %rd_tmp, %rd_srcRow, %rd_laneOff;\n"
+             << "  ld.global.nc.u32 %r_pair, [%rd_tmp + " << (kBase * 4) << "];\n"
+             << "  shl.b32 %r_t0, %r_pair, 16;\n"
+             << "  mov.b32 %f_v0, %r_t0;\n"
+             << "  and.b32 %r_t1, %r_pair, 0xFFFF0000;\n"
+             << "  mov.b32 %f_v1, %r_t1;\n"
+             << "  add.rn.f32 %sLo" << k << ", %sLo" << k << ", %f_v0;\n"
+             << "  add.rn.f32 %sHi" << k << ", %sHi" << k << ", %f_v1;\n";
+        } else {
+          os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+             << "  mul.lo.u64 %rd_laneOff, %rd_laneOff, " << cB << ";\n"
+             << "  add.u64 %rd_tmp, %rd_srcRow, %rd_laneOff;\n";
+          if (spec.cacheInArg.dtype == DataType::FLOAT32) {
+            os << "  ld.global.nc.f32 %f_v0, [%rd_tmp + " << (kBase * 4) << "];\n";
+          } else if (spec.cacheInArg.dtype == DataType::HALF) {
+            os << "  ld.global.nc.b16 %h_raw, [%rd_tmp + " << (kBase * 2) << "];\n"
+               << "  cvt.f32.f16 %f_v0, %h_raw;\n";
+          } else {
+            os << "  ld.global.nc.b16 %h_raw, [%rd_tmp + " << (kBase * 2) << "];\n"
+               << "  cvt.u32.u16 %r_bf, %h_raw;\n"
+               << "  shl.b32 %r_bf, %r_bf, 16;\n"
+               << "  mov.b32 %f_v0, %r_bf;\n";
+          }
+          os << "  add.rn.f32 %sVal" << k << ", %sVal" << k << ", %f_v0;\n";
+        }
+        if (isTail) os << "L_POOL_SKIP_" << r << "_" << k << ":\n";
+      }
+    }
+    os << "L_ROW_DONE_" << r << ":\n";
+  }
+
+  // Divide by compressRatio (mean) and accumulate sum-of-squares across warp
+  os << "  mov.f32 %f_sq, 0f00000000;\n";
+  for (int k = 0; k < iters; ++k) {
+    if (useVec2Bf16) {
+      if (spec.compressRatio > 1) {
+        os << "  div.rn.f32 %sLo" << k << ", %sLo" << k << ", " << cHex << ";\n"
+           << "  div.rn.f32 %sHi" << k << ", %sHi" << k << ", " << cHex << ";\n";
+      }
+      os << "  fma.rn.f32 %f_sq, %sLo" << k << ", %sLo" << k << ", %f_sq;\n"
+         << "  fma.rn.f32 %f_sq, %sHi" << k << ", %sHi" << k << ", %f_sq;\n";
+    } else {
+      if (spec.compressRatio > 1) {
+        os << "  div.rn.f32 %sVal" << k << ", %sVal" << k << ", " << cHex << ";\n";
+      }
+      os << "  fma.rn.f32 %f_sq, %sVal" << k << ", %sVal" << k << ", %f_sq;\n";
+    }
+  }
+  for (int off = 16; off >= 1; off >>= 1) {
+    os << "  shfl.sync.down.b32 %f_shfl, %f_sq, " << off << ", 31, 0xffffffff;\n"
+       << "  add.rn.f32 %f_sq, %f_sq, %f_shfl;\n";
+  }
+  os << "  shfl.sync.idx.b32 %f_tot, %f_sq, 0, 31, 0xffffffff;\n"
+     << "  div.rn.f32 %f_tmp, %f_tot, " << colsHex << ";\n"
+     << "  add.rn.f32 %f_tmp, %f_tmp, " << epsHex << ";\n"
+     << "  sqrt.rn.f32 %f_tmp, %f_tmp;\n"
+     << "  div.rn.f32 %f_inv, 0f3F800000, %f_tmp;\n";
+
+  // Normalize, multiply by optional gamma, and store to outArg
+  for (int k = 0; k < iters; ++k) {
+    const int kBase = k * 32;
+    const bool isTail = (k >= fullIters);
+    if (isTail) {
+      os << "  add.u32 %r_col, %r_lane, " << kBase << ";\n"
+         << "  setp.ge.u32 %p_col, %r_col, " << laneCols << ";\n"
+         << "  @%p_col bra L_OUT_SKIP_" << k << ";\n";
+    }
+    if (useVec2Bf16) {
+      os << "  mul.rn.f32 %f_v0, %sLo" << k << ", %f_inv;\n"
+         << "  mul.rn.f32 %f_v1, %sHi" << k << ", %f_inv;\n";
+      if (spec.hasGamma) {
+        os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+           << "  mul.lo.u64 %rd_tmp, %rd_laneOff, " << (2 * gB) << ";\n"
+           << "  add.u64 %rd_tmp, %rd_G, %rd_tmp;\n";
+        if (spec.gammaArg.dtype == DataType::FLOAT32) {
+          os << "  ld.global.nc.v2.f32 {%f_g0, %f_g1}, [%rd_tmp + " << (kBase * 8) << "];\n";
+        } else if (spec.gammaArg.dtype == DataType::HALF) {
+          os << "  ld.global.nc.b16 %h_tmp, [%rd_tmp + " << (kBase * 4) << "];\n"
+             << "  cvt.f32.f16 %f_g0, %h_tmp;\n"
+             << "  ld.global.nc.b16 %h_tmp, [%rd_tmp + " << (kBase * 4 + 2) << "];\n"
+             << "  cvt.f32.f16 %f_g1, %h_tmp;\n";
+        } else {
+          os << "  ld.global.nc.u32 %r_pair, [%rd_tmp + " << (kBase * 4) << "];\n"
+             << "  shl.b32 %r_t0, %r_pair, 16;\n"
+             << "  mov.b32 %f_g0, %r_t0;\n"
+             << "  and.b32 %r_t1, %r_pair, 0xFFFF0000;\n"
+             << "  mov.b32 %f_g1, %r_t1;\n";
+        }
+        os << "  mul.rn.f32 %f_v0, %f_v0, %f_g0;\n"
+           << "  mul.rn.f32 %f_v1, %f_v1, %f_g1;\n";
+      }
+      os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+         << "  mul.lo.u64 %rd_tmp, %rd_laneOff, " << (2 * oB) << ";\n"
+         << "  add.u64 %rd_tmp, %rd_oRow, %rd_tmp;\n";
+      if (spec.outArg.dtype == DataType::FLOAT32) {
+        os << "  st.global.v2.f32 [%rd_tmp + " << (kBase * 8) << "], {%f_v0, %f_v1};\n";
+      } else if (spec.outArg.dtype == DataType::HALF) {
+        os << "  cvt.rn.f16.f32 %h_out, %f_v0;\n"
+           << "  st.global.b16 [%rd_tmp + " << (kBase * 4) << "], %h_out;\n"
+           << "  cvt.rn.f16.f32 %h_out, %f_v1;\n"
+           << "  st.global.b16 [%rd_tmp + " << (kBase * 4 + 2) << "], %h_out;\n";
+      } else {
+        os << "  cvt.rn.bf16.f32 %h_out, %f_v0;\n"
+           << "  st.global.b16 [%rd_tmp + " << (kBase * 4) << "], %h_out;\n"
+           << "  cvt.rn.bf16.f32 %h_out, %f_v1;\n"
+           << "  st.global.b16 [%rd_tmp + " << (kBase * 4 + 2) << "], %h_out;\n";
+      }
+    } else {
+      os << "  mul.rn.f32 %f_v0, %sVal" << k << ", %f_inv;\n";
+      if (spec.hasGamma) {
+        os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+           << "  mul.lo.u64 %rd_tmp, %rd_laneOff, " << gB << ";\n"
+           << "  add.u64 %rd_tmp, %rd_G, %rd_tmp;\n";
+        if (spec.gammaArg.dtype == DataType::FLOAT32) {
+          os << "  ld.global.nc.f32 %f_g0, [%rd_tmp + " << (kBase * 4) << "];\n";
+        } else if (spec.gammaArg.dtype == DataType::HALF) {
+          os << "  ld.global.nc.b16 %h_tmp, [%rd_tmp + " << (kBase * 2) << "];\n"
+             << "  cvt.f32.f16 %f_g0, %h_tmp;\n";
+        } else {
+          os << "  ld.global.nc.b16 %h_tmp, [%rd_tmp + " << (kBase * 2) << "];\n"
+             << "  cvt.u32.u16 %r_bf, %h_tmp;\n"
+             << "  shl.b32 %r_bf, %r_bf, 16;\n"
+             << "  mov.b32 %f_g0, %r_bf;\n";
+        }
+        os << "  mul.rn.f32 %f_v0, %f_v0, %f_g0;\n";
+      }
+      os << "  cvt.u64.u32 %rd_laneOff, %r_lane;\n"
+         << "  mul.lo.u64 %rd_tmp, %rd_laneOff, " << oB << ";\n"
+         << "  add.u64 %rd_tmp, %rd_oRow, %rd_tmp;\n";
+      if (spec.outArg.dtype == DataType::FLOAT32) {
+        os << "  st.global.f32 [%rd_tmp + " << (kBase * 4) << "], %f_v0;\n";
+      } else if (spec.outArg.dtype == DataType::HALF) {
+        os << "  cvt.rn.f16.f32 %h_out, %f_v0;\n"
+           << "  st.global.b16 [%rd_tmp + " << (kBase * 2) << "], %h_out;\n";
+      } else {
+        os << "  cvt.rn.bf16.f32 %h_out, %f_v0;\n"
+           << "  st.global.b16 [%rd_tmp + " << (kBase * 2) << "], %h_out;\n";
+      }
+    }
+    if (isTail) os << "L_OUT_SKIP_" << k << ":\n";
+  }
+
+  os << "L_QSA_EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  out = TritonIRModule{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = std::move(args);
+  out.numWarps = warpsPerCta;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(blockThreads);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = false;
+  out.sharedMemBytes = 0;
+  return true;
+}
 #endif
 
 }  // namespace graph

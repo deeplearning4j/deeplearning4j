@@ -876,7 +876,7 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
       return p;
     };
 
-    int fusedCountA = 0, fusedCountB = 0, fusedCountC = 0;
+    int fusedCountA = 0, fusedCountB = 0, fusedCountC = 0, fusedCountD = 0;
     for (size_t i = 0; i < steps.size(); ) {
       if (steps[i].native) { ++i; continue; }
 
@@ -1836,13 +1836,387 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
         }
       }
 
+      // ── Pattern D (Round 160): QSA compressed-key block pooling + RMSNorm, optionally fused with
+      //    preceding raw key-cache update:
+      //      D0: gather(kRaw, clampedRel, axis=1) + [cast] + [reshape(isNew)] + Where(isNew, gathered, cacheIn)
+      //          + concat(fullKRaw, zerosTail, axis=1) + slice([0,0,0], [B, nBlocks*C, D])
+      //          + [reshape] + [cast(->FP32)] + reduce_mean(axis=2) + [reshape] + rms_norm(gamma)
+      //      D2: concat(fullKRaw, zerosTail, axis=1) + slice([0,0,0], [B, nBlocks*C, D])
+      //          + [reshape] + [cast(->FP32)] + reduce_mean(axis=2) + [reshape] + rms_norm(gamma)
+      {
+        auto matchQsaPoolRmsNormTail =
+            [&](size_t pCatStart, int expectedFullKId, const kernelspec::SlotOperand& expectedFullKOp,
+                bool hasCacheUpdate, const TritonKernelArg& cacheInArg, const TritonKernelArg& kRawArg,
+                const TritonKernelArg& relIdxArg, const TritonKernelArg& isNewArg,
+                const TritonKernelArg& cacheOutArg, int64_t sq,
+                std::vector<size_t> passive, std::unordered_map<int, int> aliases,
+                std::vector<size_t> computeSteps, std::vector<int> internalDead,
+                size_t& outLastComputeIdx, CompileRange& outCr) -> bool {
+          if (pCatStart >= steps.size() || steps[pCatStart].native || steps[pCatStart].range.members.size() != 1) {
+            return false;
+          }
+          const kernelspec::RowDispatch& catD = steps[pCatStart].range.members[0];
+          if (catD.slot.opName != "concat" || !catD.runtimeState.empty() || catD.slot.outputs.size() != 1) {
+            return false;
+          }
+          const bool axisInLast = (!catD.slot.bArgs.empty() && catD.slot.bArgs[0]);
+          const size_t numCatIn = axisInLast ? (catD.slot.inputs.size() > 0 ? catD.slot.inputs.size() - 1 : 0)
+                                             : catD.slot.inputs.size();
+          if (numCatIn != 2) return false;
+          if (!isContigCOperand(catD.slot.inputs[0]) || !isContigCOperand(catD.slot.outputs[0])) return false;
+          const auto& in0Op = catD.slot.inputs[0];
+          const auto& in1Op = catD.slot.inputs[1];
+          const auto& catOutOp = catD.slot.outputs[0];
+          if (in0Op.shape.size() != 3 || in1Op.shape.size() != 3 || catOutOp.shape.size() != 3) return false;
+          LongType catAxis = 0;
+          if (axisInLast) {
+            const int axId = static_cast<int>(catD.slot.inputs[numCatIn].id);
+            NDArray* axArr = planSourceArray(axId, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+            if (axArr == nullptr || axArr->lengthOf() != 1) return false;
+            if (!axArr->isActualOnHostSide()) axArr->syncToHost();
+            catAxis = axArr->e<LongType>(0);
+          } else {
+            if (catD.slot.iArgs.empty()) return false;
+            catAxis = catD.slot.iArgs[0];
+          }
+          if (catAxis < 0) catAxis += 3;
+          if (catAxis != 1) return false;
+
+          const int catIn0Id = resolveAlias(static_cast<int>(in0Op.id), aliases);
+          if (hasCacheUpdate) {
+            if (catIn0Id != expectedFullKId) return false;
+          } else {
+            if (in0Op.type != DataType::BFLOAT16 && in0Op.type != DataType::HALF && in0Op.type != DataType::FLOAT32) {
+              return false;
+            }
+          }
+          const int64_t batch = static_cast<int64_t>(in0Op.shape[0]);
+          const int64_t kvLen = static_cast<int64_t>(in0Op.shape[1]);
+          const int64_t cols = static_cast<int64_t>(in0Op.shape[2]);
+          const int64_t padC = static_cast<int64_t>(in1Op.shape[1]);
+          if (batch < 1 || kvLen < 1 || cols < 1 || cols > 512 || padC < 1) return false;
+          if (static_cast<int64_t>(in1Op.shape[0]) != batch || static_cast<int64_t>(in1Op.shape[2]) != cols) {
+            return false;
+          }
+          if (static_cast<int64_t>(catOutOp.shape[1]) != kvLen + padC) return false;
+
+          const int catOutId = static_cast<int>(catOutOp.id);
+          computeSteps.push_back(pCatStart);
+          internalDead.push_back(catOutId);
+
+          // Step 2: slice(kPaddedFull, begin=[0,0,0], size=[B, paddedLen, D])
+          size_t pSlice = advancePassive(pCatStart + 1, 12, passive, aliases);
+          if (pSlice >= steps.size() || steps[pSlice].native || steps[pSlice].range.members.size() != 1) return false;
+          const kernelspec::RowDispatch& slD = steps[pSlice].range.members[0];
+          if (slD.slot.opName != "slice" || !slD.runtimeState.empty() || slD.slot.inputs.empty() ||
+              slD.slot.outputs.size() != 1) {
+            return false;
+          }
+          if (resolveAlias(static_cast<int>(slD.slot.inputs[0].id), aliases) != catOutId) return false;
+          if (!isContigCOperand(slD.slot.outputs[0]) || slD.slot.outputs[0].shape.size() != 3) return false;
+          const auto& slOutOp = slD.slot.outputs[0];
+          const int64_t paddedLen = static_cast<int64_t>(slOutOp.shape[1]);
+          if (static_cast<int64_t>(slOutOp.shape[0]) != batch || static_cast<int64_t>(slOutOp.shape[2]) != cols ||
+              paddedLen < kvLen || paddedLen > kvLen + padC) {
+            return false;
+          }
+          // Verify slice begin == [0, 0, 0] from constant input[1] or iArgs
+          bool beginIsZero = false;
+          if (slD.slot.inputs.size() >= 3) {
+            const int bId = resolveAlias(static_cast<int>(slD.slot.inputs[1].id), aliases);
+            const bool bConst =
+                (bId < 0) ||
+                (bId < totalOutputSlots && outProducer[static_cast<size_t>(bId)] >= 0 &&
+                 slots[outProducer[static_cast<size_t>(bId)]].frozenConstantSlot());
+            if (bConst) {
+              NDArray* bArr = planSourceArray(bId, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+              if (bArr != nullptr && bArr->lengthOf() == 3) {
+                if (!bArr->isActualOnHostSide()) bArr->syncToHost();
+                beginIsZero = (bArr->e<LongType>(0) == 0 && bArr->e<LongType>(1) == 0 && bArr->e<LongType>(2) == 0);
+              }
+            }
+          } else if (slD.slot.iArgs.size() >= 6) {
+            beginIsZero = (slD.slot.iArgs[0] == 0 && slD.slot.iArgs[1] == 0 && slD.slot.iArgs[2] == 0);
+          }
+          if (!beginIsZero) return false;
+
+          // If paddedLen > kvLen, verify zerosTail is mathematically all-zeros (fill 0.0 or frozen zeros)
+          if (paddedLen > kvLen) {
+            const int zId = resolveAlias(static_cast<int>(in1Op.id), aliases);
+            bool tailIsZero = false;
+            if (zId >= 0 && zId < totalOutputSlots && outProducer[static_cast<size_t>(zId)] >= 0) {
+              const NativeSlot& zProd = slots[outProducer[static_cast<size_t>(zId)]];
+              if (zProd.ident.opName == "fill") {
+                if (zProd.args.numTArgs > 0 && zProd.args.tArgs != nullptr && zProd.args.tArgs[0] == 0.0) {
+                  tailIsZero = true;
+                } else if (zProd.wiring.numInputs >= 2 && zProd.wiring.inputSourceIndices != nullptr) {
+                  const int valId = zProd.wiring.inputSourceIndices[1];
+                  const bool valConst =
+                      (valId < 0) ||
+                      (valId < totalOutputSlots && outProducer[static_cast<size_t>(valId)] >= 0 &&
+                       slots[outProducer[static_cast<size_t>(valId)]].frozenConstantSlot());
+                  if (valConst) {
+                    NDArray* vArr =
+                        planSourceArray(valId, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+                    if (vArr != nullptr && vArr->lengthOf() == 1) {
+                      if (!vArr->isActualOnHostSide()) vArr->syncToHost();
+                      tailIsZero = (vArr->e<double>(0) == 0.0);
+                    }
+                  }
+                }
+              }
+            }
+            if (!tailIsZero) return false;
+          }
+
+          const int slOutId = static_cast<int>(slOutOp.id);
+          computeSteps.push_back(pSlice);
+          internalDead.push_back(slOutId);
+
+          // Step 3: optional [reshape] + [cast(BF16/FP16->FP32)]
+          size_t pAfterSlice = advancePassive(pSlice + 1, 12, passive, aliases);
+          int meanInExpectedId = slOutId;
+          {
+            DataType cInDt = DataType::UNKNOWN, cOutDt = DataType::UNKNOWN;
+            int cInId = -1, cOutId = -1;
+            kernelspec::SlotOperand cInOp{}, cOutOp{};
+            if (isSingleCast(pAfterSlice, cInDt, cOutDt, cInId, cOutId, cInOp, cOutOp) &&
+                cOutDt == DataType::FLOAT32 &&
+                resolveAlias(cInId, aliases) == slOutId &&
+                shapeProduct(cOutOp.shape) == batch * paddedLen * cols) {
+              computeSteps.push_back(pAfterSlice);
+              internalDead.push_back(cOutId);
+              meanInExpectedId = cOutId;
+              pAfterSlice = advancePassive(pAfterSlice + 1, 12, passive, aliases);
+            }
+          }
+
+          // Step 4: reduce_mean(axis=2, keepDims=false) on [B, nBlocks, C, D] -> [B, nBlocks, D] FP32
+          size_t pMean = pAfterSlice;
+          if (pMean >= steps.size() || steps[pMean].native || steps[pMean].range.members.size() != 1) return false;
+          const kernelspec::RowDispatch& meanD = steps[pMean].range.members[0];
+          if (!meanD.hasProgram() || meanD.kind != kernelspec::RowProgramKind::REDUCE ||
+              !meanD.runtimeState.empty() || meanD.row == nullptr ||
+              !kernelspec::reduceIsMean(meanD) || meanD.slot.inputs.size() != 1 ||
+              meanD.slot.outputs.size() != 1) {
+            return false;
+          }
+          const kernelspec::ReduceContract& rc = meanD.reduce;
+          if (rc.axes.size() != 1 || rc.axes[0] != 2 || rc.keepDims ||
+              rc.inputShapes.empty() || rc.inputShapes[0].size() != 4) {
+            return false;
+          }
+          if (!isContigCOperand(meanD.slot.inputs[0]) || !isContigCOperand(meanD.slot.outputs[0])) return false;
+          if (resolveAlias(static_cast<int>(meanD.slot.inputs[0].id), aliases) != meanInExpectedId) return false;
+          if (meanD.slot.outputs[0].type != DataType::FLOAT32) return false;
+          const auto& mInSh = rc.inputShapes[0];
+          const int64_t nBlocks = static_cast<int64_t>(mInSh[1]);
+          const int64_t compressRatio = static_cast<int64_t>(mInSh[2]);
+          if (static_cast<int64_t>(mInSh[0]) != batch || static_cast<int64_t>(mInSh[3]) != cols ||
+              nBlocks < 1 || compressRatio < 1 || compressRatio > 16 || nBlocks * compressRatio != paddedLen) {
+            return false;
+          }
+          const int meanOutId = static_cast<int>(meanD.slot.outputs[0].id);
+          computeSteps.push_back(pMean);
+          internalDead.push_back(meanOutId);
+
+          // Step 5: optional [reshape([B, nBlocks, 1, D])] + rms_norm(gamma)
+          size_t pRms = advancePassive(pMean + 1, 12, passive, aliases);
+          if (!isSingleRmsNorm(pRms)) return false;
+          const kernelspec::RowDispatch& rmsD = steps[pRms].range.members[0];
+          const kernelspec::NormContract& nc = rmsD.norm;
+          if (rmsD.slot.inputs.empty() || rmsD.slot.outputs.size() != 1) return false;
+          if (!isContigCOperand(rmsD.slot.inputs[0]) || !isContigCOperand(rmsD.slot.outputs[0])) return false;
+          if (resolveAlias(static_cast<int>(rmsD.slot.inputs[0].id), aliases) != meanOutId) return false;
+          if (static_cast<int64_t>(nc.count) != cols ||
+              shapeProduct(rmsD.slot.outputs[0].shape) != batch * nBlocks * cols) {
+            return false;
+          }
+          bool hasGamma = false;
+          TritonKernelArg gammaArg{};
+          if (nc.params.size() == 1) {
+            const int gSlot = kernelspec::dispatchInputOf(rmsD, nc.params[0].src);
+            if (gSlot < 0 || static_cast<size_t>(gSlot) >= rmsD.slot.inputs.size()) return false;
+            const auto& gOp = rmsD.slot.inputs[static_cast<size_t>(gSlot)];
+            if (shapeProduct(gOp.shape) != cols || !makeArgFromOperand(gOp, false, gammaArg)) return false;
+            hasGamma = true;
+          }
+          TritonKernelArg outArg{};
+          if (!makeArgFromOperand(rmsD.slot.outputs[0], true, outArg)) return false;
+          TritonKernelArg effCacheInArg = cacheInArg;
+          if (!hasCacheUpdate) {
+            if (!makeArgFromId(catIn0Id, false, effCacheInArg)) return false;
+          }
+
+          computeSteps.push_back(pRms);
+          const int spanFirst = steps[i].first;
+          const int spanLast = steps[pRms].last;
+          if (!verifyPassiveStepsInSpan(passive, spanFirst, spanLast)) return false;
+          for (int deadId : internalDead) {
+            if (!allConsumersInSpan(deadId, spanFirst, spanLast)) return false;
+          }
+          if (!isProducerBeforeSpan(effCacheInArg.slotIndex, spanFirst)) return false;
+          if (hasGamma && !isProducerBeforeSpan(gammaArg.slotIndex, spanFirst)) return false;
+          if (hasCacheUpdate) {
+            if (!isProducerBeforeSpan(kRawArg.slotIndex, spanFirst) ||
+                !isProducerBeforeSpan(relIdxArg.slotIndex, spanFirst) ||
+                !isProducerBeforeSpan(isNewArg.slotIndex, spanFirst)) {
+              return false;
+            }
+          }
+
+          CudaQsaPoolRmsNormSpec spec{};
+          spec.hasCacheUpdate = hasCacheUpdate;
+          spec.cacheInArg = effCacheInArg;
+          spec.kRawArg = kRawArg;
+          spec.relIdxArg = relIdxArg;
+          spec.isNewArg = isNewArg;
+          spec.cacheOutArg = cacheOutArg;
+          spec.hasGamma = hasGamma;
+          spec.gammaArg = gammaArg;
+          spec.outArg = outArg;
+          spec.batch = batch;
+          spec.kvLen = kvLen;
+          spec.sq = sq;
+          spec.nBlocks = nBlocks;
+          spec.compressRatio = compressRatio;
+          spec.cols = cols;
+          spec.epsilon = static_cast<float>(nc.scalars[0]);
+          TritonIRModule mod{};
+          if (!emitCudaQsaPoolRmsNormPtx(spec, "dsp", mod) || !noBufferAliasHazard(mod.args)) return false;
+
+          outCr = CompileRange{};
+          outCr.first = spanFirst;
+          outCr.last = spanLast;
+          for (size_t ci : computeSteps) {
+            for (const auto& m : steps[ci].range.members) outCr.members.push_back(m);
+            for (int ms : steps[ci].range.memberSlots) outCr.memberSlots.push_back(ms);
+          }
+          outCr.hasCustomStage = true;
+          outCr.customStage = std::move(mod);
+          outLastComputeIdx = pRms;
+          return true;
+        };
+
+        bool matchedD = false;
+        // Pattern D0: starts at gather(kRaw, clampedRel, axis=1) + [cast] + Where + concat + slice + mean + rms_norm
+        if (steps[i].range.members.size() == 1 && steps[i].range.members[0].slot.opName == "gather" &&
+            steps[i].range.members[0].runtimeState.empty()) {
+          const kernelspec::RowDispatch& gD = steps[i].range.members[0];
+          if (gD.slot.inputs.size() == 2 && gD.slot.outputs.size() == 1 &&
+              isContigCOperand(gD.slot.inputs[0]) && isContigCOperand(gD.slot.inputs[1]) &&
+              isContigCOperand(gD.slot.outputs[0]) && gD.slot.inputs[0].shape.size() == 3 &&
+              gD.slot.inputs[1].shape.size() == 1) {
+            LongType gAxis = gD.slot.iArgs.empty() ? 0 : gD.slot.iArgs[0];
+            if (gAxis < 0) gAxis += 3;
+            TritonKernelArg kRawArg{}, relIdxArg{};
+            if (gAxis == 1 &&
+                makeArgFromOperand(gD.slot.inputs[0], false, kRawArg) &&
+                makeArgFromOperand(gD.slot.inputs[1], false, relIdxArg)) {
+              const int64_t sq = static_cast<int64_t>(gD.slot.inputs[0].shape[1]);
+              const int64_t gKvLen = static_cast<int64_t>(gD.slot.inputs[1].shape[0]);
+              std::unordered_map<int, int> aliases;
+              std::vector<size_t> passive;
+              std::vector<size_t> computeSteps{i};
+              std::vector<int> internalDead{static_cast<int>(gD.slot.outputs[0].id)};
+              int curGathId = static_cast<int>(gD.slot.outputs[0].id);
+
+              size_t pAfterG = advancePassive(i + 1, 12, passive, aliases);
+              {
+                DataType cInDt = DataType::UNKNOWN, cOutDt = DataType::UNKNOWN;
+                int cInId = -1, cOutId = -1;
+                kernelspec::SlotOperand cInOp{}, cOutOp{};
+                if (isSingleCast(pAfterG, cInDt, cOutDt, cInId, cOutId, cInOp, cOutOp) &&
+                    resolveAlias(cInId, aliases) == curGathId) {
+                  computeSteps.push_back(pAfterG);
+                  internalDead.push_back(cOutId);
+                  curGathId = cOutId;
+                  pAfterG = advancePassive(pAfterG + 1, 12, passive, aliases);
+                }
+              }
+
+              // Next compute step: Where(isNew, gatheredNew, cacheIn)
+              if (pAfterG < steps.size() && !steps[pAfterG].native && steps[pAfterG].range.members.size() == 1 &&
+                  steps[pAfterG].range.members[0].slot.opName == "Where" &&
+                  steps[pAfterG].range.members[0].runtimeState.empty()) {
+                const kernelspec::RowDispatch& wD = steps[pAfterG].range.members[0];
+                if (wD.slot.inputs.size() == 3 && wD.slot.outputs.size() == 1 &&
+                    isContigCOperand(wD.slot.inputs[0]) && isContigCOperand(wD.slot.inputs[1]) &&
+                    isContigCOperand(wD.slot.inputs[2]) && isContigCOperand(wD.slot.outputs[0]) &&
+                    wD.slot.inputs[0].type == DataType::BOOL &&
+                    shapeProduct(wD.slot.inputs[0].shape) == gKvLen &&
+                    wD.slot.inputs[2].shape == wD.slot.outputs[0].shape &&
+                    wD.slot.inputs[2].shape.size() == 3 &&
+                    static_cast<int64_t>(wD.slot.inputs[2].shape[1]) == gKvLen &&
+                    resolveAlias(static_cast<int>(wD.slot.inputs[1].id), aliases) == curGathId) {
+                  // Verify condition broadcasts strictly along dim 1 ([1, kvLen, 1] or [kvLen, 1] or [kvLen])
+                  const auto& condSh = wD.slot.inputs[0].shape;
+                  const bool condBroadcastOk =
+                      (condSh.size() == 3 && condSh[0] == 1 && static_cast<int64_t>(condSh[1]) == gKvLen &&
+                       condSh[2] == 1);
+                  const int isNewResolvedId = resolveAlias(static_cast<int>(wD.slot.inputs[0].id), aliases);
+                  const int cacheInResolvedId = resolveAlias(static_cast<int>(wD.slot.inputs[2].id), aliases);
+                  TritonKernelArg isNewArg{}, cacheInArg{}, cacheOutArg{};
+                  if (condBroadcastOk &&
+                      makeArgFromId(isNewResolvedId, false, isNewArg) &&
+                      makeArgFromId(cacheInResolvedId, false, cacheInArg) &&
+                      makeArgFromOperand(wD.slot.outputs[0], true, cacheOutArg)) {
+                    computeSteps.push_back(pAfterG);
+                    const int fullKId = static_cast<int>(wD.slot.outputs[0].id);
+                    size_t pCat = advancePassive(pAfterG + 1, 12, passive, aliases);
+                    size_t lastComputeIdx = pAfterG;
+                    CompileRange cr;
+                    if (matchQsaPoolRmsNormTail(pCat, fullKId, wD.slot.outputs[0], true,
+                                                cacheInArg, kRawArg, relIdxArg, isNewArg, cacheOutArg, sq,
+                                                passive, aliases, computeSteps, internalDead,
+                                                lastComputeIdx, cr)) {
+                      fusedStepNext[i] = lastComputeIdx + 1;
+                      fusedStepRange[i] = std::move(cr);
+                      for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+                      fusedCountD++;
+                      i = lastComputeIdx + 1;
+                      matchedD = true;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (matchedD) continue;
+
+        // Pattern D2: standalone concat + slice + [reshape] + [cast] + reduce_mean + [reshape] + rms_norm
+        if (steps[i].range.members.size() == 1 && steps[i].range.members[0].slot.opName == "concat" &&
+            steps[i].range.members[0].runtimeState.empty()) {
+          TritonKernelArg dummyArg{};
+          kernelspec::SlotOperand dummyOp{};
+          std::vector<size_t> passive;
+          std::unordered_map<int, int> aliases;
+          std::vector<size_t> computeSteps;
+          std::vector<int> internalDead;
+          size_t lastComputeIdx = i;
+          CompileRange cr;
+          if (matchQsaPoolRmsNormTail(i, -1, dummyOp, false,
+                                      dummyArg, dummyArg, dummyArg, dummyArg, dummyArg, 0,
+                                      passive, aliases, computeSteps, internalDead,
+                                      lastComputeIdx, cr)) {
+            fusedStepNext[i] = lastComputeIdx + 1;
+            fusedStepRange[i] = std::move(cr);
+            for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+            fusedCountD++;
+            i = lastComputeIdx + 1;
+            continue;
+          }
+        }
+      }
+
       ++i;
     }
-    if (fusedCountA + fusedCountB + fusedCountC > 0) {
+    if (fusedCountA + fusedCountB + fusedCountC + fusedCountD > 0) {
       DSP_DIAG(FUSION,
                "TritonGraphBackend: seg[%d-%d] CUDA cross-VIEW_TICK PTX fusion matched "
-               "groupedRmsNorm=%d hcMixMean=%d hcCombine=%d",
-               seg.def.startSlot, seg.def.endSlot, fusedCountA, fusedCountB, fusedCountC);
+               "groupedRmsNorm=%d hcMixMean=%d hcCombine=%d qsaPoolRmsNorm=%d",
+               seg.def.startSlot, seg.def.endSlot, fusedCountA, fusedCountB, fusedCountC, fusedCountD);
     }
   }
 #endif
