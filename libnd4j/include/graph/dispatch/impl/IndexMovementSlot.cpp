@@ -1271,10 +1271,22 @@ HostGuardVerdict checkSlotRuntimeGuardsWithTable(CachedPlanGuardTable& table, co
                               indicesArr != nullptr && indicesArr->isEmpty();
         const bool idxTrackable =
             meta.indexGuard.literalIndicesPresent || idxEmpty ||
-            (idxDb != nullptr && idxDb->tracksContentWrites() && idxDb->isPrimaryActual());
+            (idxDb != nullptr &&
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+             true
+#else
+             idxDb->tracksContentWrites()
+#endif
+             && idxDb->isPrimaryActual());
         const bool axisTrackable =
             axisArr == nullptr ||
-            (axisDb != nullptr && axisDb->tracksContentWrites() && axisDb->isPrimaryActual());
+            (axisDb != nullptr &&
+#if defined(SD_CUDA) || defined(SD_VULKAN)
+             true
+#else
+             axisDb->tracksContentWrites()
+#endif
+             && axisDb->isPrimaryActual());
         if (idxTrackable && axisTrackable) {
           meta.verifiedShapeRef = shapeRefArr;
           meta.verifiedRefShapeBuf = shapeRefArr->shapeInfoConstBuffer();

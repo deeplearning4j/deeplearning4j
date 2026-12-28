@@ -67,6 +67,28 @@ inline ConstantShapeBuffer* searchFromRoot(const ShapeTrieNode* root, const Long
   return current->buffer();
 }
 
+inline int computeShapeSignatureOnly(const LongType* shapeInfo, int deviceId, int descriptorLength) {
+  uint32_t signature = 2166136261u;
+  signature = (signature ^ static_cast<uint32_t>(deviceId)) * 16777619u;
+  for (int i = 0; i < descriptorLength; ++i) {
+    const uint64_t word = static_cast<uint64_t>(shapeInfo[i]);
+    signature = (signature ^ static_cast<uint32_t>(word)) * 16777619u;
+    signature = (signature ^ static_cast<uint32_t>(word >> 32)) * 16777619u;
+  }
+  return static_cast<int>(signature == 0 ? 1u : signature);
+}
+
+inline size_t computeStripeIndex(const LongType* shapeInfo, int deviceId, int descriptorLength,
+                                 size_t numStripes) {
+  size_t hash = 17;
+  hash = hash * 53 + static_cast<size_t>(deviceId) * 59;
+  hash = hash * 31 + static_cast<size_t>(descriptorLength);
+  for (int i = 0; i < descriptorLength; ++i) {
+    hash = hash * 131 + static_cast<size_t>(shapeInfo[i]);
+  }
+  return hash % numStripes;
+}
+
 inline void computeStripeAndSignature(const LongType* shapeInfo, int deviceId, int descriptorLength,
                                       size_t numStripes, size_t& outStripeIdx, int& outSignature) {
   size_t hash = 17;
@@ -124,7 +146,7 @@ inline ConstantShapeBuffer* lookupShapeFastCache(const DirectShapeTrie* owner,
                                                  int descriptorLength,
                                                  int shapeSignature,
                                                  bool addReference) {
-  if (g_shapeTrieClearing.load(std::memory_order_acquire)) return nullptr;
+  if (g_shapeTrieClearing.load(std::memory_order_relaxed)) return nullptr;
   g_shapeTrieFastReaders.fetch_add(1, std::memory_order_acq_rel);
   struct ReaderGuard {
     ~ReaderGuard() { g_shapeTrieFastReaders.fetch_sub(1, std::memory_order_release); }
@@ -148,9 +170,9 @@ inline ConstantShapeBuffer* lookupShapeFastCache(const DirectShapeTrie* owner,
     return nullptr;
   }
   const LongType* prim = slBuf->primary();
-  if (prim == nullptr ||
-      std::memcmp(prim, shapeInfo, static_cast<size_t>(descriptorLength) * sizeof(LongType)) != 0) {
-    return nullptr;
+  if (prim == nullptr) return nullptr;
+  for (int i = 0; i < descriptorLength; ++i) {
+    if (prim[i] != shapeInfo[i]) return nullptr;
   }
   if (addReference) slBuf->addRef();
   return slBuf;
@@ -410,27 +432,26 @@ ConstantShapeBuffer* DirectShapeTrie::getOrCreate(const LongType* shapeInfo) {
   const int rank = shape::rank(shapeInfo);
   const int descriptorLength = static_cast<int>(shape::shapeInfoLength(rank));
   const int deviceId = AffinityManager::currentDeviceId();
-  size_t stripeIdx = 0;
-  int shapeSignature = 0;
-  computeStripeAndSignature(shapeInfo, deviceId, descriptorLength, NUM_STRIPES, stripeIdx,
-                            shapeSignature);
+  const int shapeSignature = computeShapeSignatureOnly(shapeInfo, deviceId, descriptorLength);
 
-  // Validate stripe index
-  if (stripeIdx >= NUM_STRIPES) {
-    stripeIdx = NUM_STRIPES - 1;
-  }
-
-  // Check if mutex pointer is valid
-  if (_mutexes == nullptr || (*_mutexes)[stripeIdx] == nullptr) {
-    return createFallbackBuffer(shapeInfo, rank);
-  }
-  if (_roots == nullptr) {
+  if (_mutexes == nullptr || _roots == nullptr) {
     return createFallbackBuffer(shapeInfo, rank);
   }
   if (ConstantShapeBuffer* fastHit =
           lookupShapeFastCache(this, shapeInfo, deviceId, descriptorLength, shapeSignature,
                                /*addReference=*/true)) {
     return fastHit;
+  }
+
+  size_t stripeIdx = computeStripeIndex(shapeInfo, deviceId, descriptorLength, NUM_STRIPES);
+  // Validate stripe index
+  if (stripeIdx >= NUM_STRIPES) {
+    stripeIdx = NUM_STRIPES - 1;
+  }
+
+  // Check if mutex pointer is valid
+  if ((*_mutexes)[stripeIdx] == nullptr) {
+    return createFallbackBuffer(shapeInfo, rank);
   }
   const auto& rootsRef = *_roots;
 
@@ -548,24 +569,21 @@ bool DirectShapeTrie::exists(const LongType* shapeInfo) const {
   const int descriptorLength =
       static_cast<int>(shape::shapeInfoLength(shape::rank(shapeInfo)));
   const int deviceId = AffinityManager::currentDeviceId();
-  size_t stripeIdx = 0;
-  int shapeSignature = 0;
-  computeStripeAndSignature(shapeInfo, deviceId, descriptorLength, NUM_STRIPES, stripeIdx,
-                            shapeSignature);
+  const int shapeSignature = computeShapeSignatureOnly(shapeInfo, deviceId, descriptorLength);
 
-  // Validate stripe index
-  if (stripeIdx >= NUM_STRIPES) {
-    return false;
-  }
-
-  // Check if mutex pointer is valid
-  if (_mutexes == nullptr || (*_mutexes)[stripeIdx] == nullptr || _roots == nullptr) {
+  if (_mutexes == nullptr || _roots == nullptr) {
     return false;
   }
 
   if (lookupShapeFastCache(this, shapeInfo, deviceId, descriptorLength, shapeSignature,
                            /*addReference=*/false) != nullptr) {
     return true;
+  }
+
+  const size_t stripeIdx = computeStripeIndex(shapeInfo, deviceId, descriptorLength, NUM_STRIPES);
+  // Validate stripe index
+  if (stripeIdx >= NUM_STRIPES || (*_mutexes)[stripeIdx] == nullptr) {
+    return false;
   }
 
   SHARED_LOCK_TYPE<MUTEX_TYPE> lock(*(*_mutexes)[stripeIdx]);

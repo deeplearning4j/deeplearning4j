@@ -8181,14 +8181,73 @@ struct DeviceManagedPlanMemo {
   size_t addrCount = 0;
   std::vector<DeviceManagedMemoEntry> entries;
 };
+enum class CachePosOpKind : uint8_t { OTHER = 0, DPA_V2 = 1, ONNX_MHA = 2 };
+struct CachedCachePosSlot {
+  int slotIdx = -1;
+  CachePosOpKind kind = CachePosOpKind::OTHER;
+  LongType opHash = 0;
+  LongType kvQuantFormat = 0;
+  int qSrc = 0;
+  int kSrc = 0;
+  int vSrc = 0;
+  int kcSrc = 0;
+  int vcSrc = 0;
+  int posSrc = 0;
+};
+struct CachedCachePosList {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = 0;
+  int startSlot = 0;
+  int endSlot = 0;
+  size_t count = 0;
+  int firstSlot = -1;
+  int lastSlot = -1;
+  std::vector<CachedCachePosSlot> items;
+};
+struct CachePosListKey {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slotsPtr = nullptr;
+  int numSlots = 0;
+  int startSlot = 0;
+  int endSlot = 0;
+  size_t count = 0;
+  int firstSlot = -1;
+  int lastSlot = -1;
+  bool operator==(const CachePosListKey& o) const {
+    return plan == o.plan && slotsPtr == o.slotsPtr && numSlots == o.numSlots &&
+           startSlot == o.startSlot && endSlot == o.endSlot && count == o.count &&
+           firstSlot == o.firstSlot && lastSlot == o.lastSlot;
+  }
+};
+struct CachePosListKeyHash {
+  size_t operator()(const CachePosListKey& k) const noexcept {
+    size_t h = reinterpret_cast<uintptr_t>(k.plan);
+    h ^= (reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    h ^= (static_cast<size_t>(k.numSlots) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.startSlot)) << 32) |
+          static_cast<size_t>(static_cast<uint32_t>(k.endSlot)));
+    h ^= (k.count + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.firstSlot)) << 32) |
+          static_cast<size_t>(static_cast<uint32_t>(k.lastSlot)));
+    return h;
+  }
+};
+struct CachePosListCacheTls {
+  CachePosListKey lastKey{};
+  const CachedCachePosList* lastVal = nullptr;
+  std::unordered_map<CachePosListKey, CachedCachePosList, CachePosListKeyHash> map;
+};
+
 // Single TLS block for recordExternalInputs + armed surface token + device-managed
-// external input memo: one __emutls_get_address lookup per call on Android
-// (minSdk=28) instead of separate TLS lookups, plus O(1) MRU snapshot lookup.
+// external input memo + cache-position replay guard cache: one __emutls_get_address
+// lookup per call on Android (minSdk=28) instead of separate TLS lookups, plus O(1) MRU.
 struct RecordExtTls {
   ArmedSteadyStateExternalSurface armedSurface;
   std::vector<RecordExtSnap> snaps;
   size_t lastSnapIdx = 0;
   DeviceManagedPlanMemo dmMemo;
+  CachePosListCacheTls cachePosListCache;
 };
 thread_local RecordExtTls tl_recordExt;
 std::atomic<uint64_t> g_nextExternalSurfaceToken{1};
@@ -10495,65 +10554,7 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
   // comparisons, and deduplicate identical (op, position, kvQuantFormat, queryRank,
   // key/value/cache shapeInfos) within a single replay check.
   if (seg.def.cachePositionGuardSlots.size() > 1) {
-    enum class CachePosOpKind : uint8_t { OTHER = 0, DPA_V2 = 1, ONNX_MHA = 2 };
-    struct CachedCachePosSlot {
-      int slotIdx = -1;
-      CachePosOpKind kind = CachePosOpKind::OTHER;
-      LongType opHash = 0;
-      LongType kvQuantFormat = 0;
-      int qSrc = 0;
-      int kSrc = 0;
-      int vSrc = 0;
-      int kcSrc = 0;
-      int vcSrc = 0;
-      int posSrc = 0;
-    };
-    struct CachedCachePosList {
-      const NativeDynamicShapePlan* plan = nullptr;
-      const NativeSlot* slotsPtr = nullptr;
-      int numSlots = 0;
-      int startSlot = 0;
-      int endSlot = 0;
-      size_t count = 0;
-      int firstSlot = -1;
-      int lastSlot = -1;
-      std::vector<CachedCachePosSlot> items;
-    };
-    struct CachePosListKey {
-      const NativeDynamicShapePlan* plan = nullptr;
-      const NativeSlot* slotsPtr = nullptr;
-      int numSlots = 0;
-      int startSlot = 0;
-      int endSlot = 0;
-      size_t count = 0;
-      int firstSlot = -1;
-      int lastSlot = -1;
-      bool operator==(const CachePosListKey& o) const {
-        return plan == o.plan && slotsPtr == o.slotsPtr && numSlots == o.numSlots &&
-               startSlot == o.startSlot && endSlot == o.endSlot && count == o.count &&
-               firstSlot == o.firstSlot && lastSlot == o.lastSlot;
-      }
-    };
-    struct CachePosListKeyHash {
-      size_t operator()(const CachePosListKey& k) const noexcept {
-        size_t h = reinterpret_cast<uintptr_t>(k.plan);
-        h ^= (reinterpret_cast<uintptr_t>(k.slotsPtr) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
-        h ^= (static_cast<size_t>(k.numSlots) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
-        h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.startSlot)) << 32) |
-              static_cast<size_t>(static_cast<uint32_t>(k.endSlot)));
-        h ^= (k.count + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
-        h ^= ((static_cast<size_t>(static_cast<uint32_t>(k.firstSlot)) << 32) |
-              static_cast<size_t>(static_cast<uint32_t>(k.lastSlot)));
-        return h;
-      }
-    };
-    struct CachePosListCacheTls {
-      CachePosListKey lastKey{};
-      const CachedCachePosList* lastVal = nullptr;
-      std::unordered_map<CachePosListKey, CachedCachePosList, CachePosListKeyHash> map;
-    };
-    static thread_local CachePosListCacheTls tl_cachePosListCache;
-    CachePosListCacheTls& cacheTls = tl_cachePosListCache;
+    CachePosListCacheTls& cacheTls = tl_recordExt.cachePosListCache;
     const size_t nGuardSlots = seg.def.cachePositionGuardSlots.size();
     const int firstGuardSlot = seg.def.cachePositionGuardSlots.front();
     const int lastGuardSlot = seg.def.cachePositionGuardSlots.back();
@@ -10695,9 +10696,10 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
           canDedup = true;
         }
       }
-      if (canDedup) {
+      if (canDedup && numVerifiedSigs > 0) {
+        if (verifiedSigs[0] == sig) continue;
         bool alreadyVerified = false;
-        for (int vi = 0; vi < numVerifiedSigs; ++vi) {
+        for (int vi = 1; vi < numVerifiedSigs; ++vi) {
           if (verifiedSigs[vi] == sig) {
             alreadyVerified = true;
             break;

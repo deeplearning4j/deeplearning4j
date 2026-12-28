@@ -11327,6 +11327,10 @@ struct SegmentTopologyCacheEntry {
   bool prefixHashValid = false;
   uint64_t prefixRuntimeValueGen = 0;
   uint64_t staticPrefixHash = 0;
+  std::vector<int> requestedOutputSlots;
+  bool rangeOpMixValid = false;
+  uint64_t rangeOpMixRuntimeGen = 0;
+  std::vector<uint64_t> rangeOpMixWords;
 
   bool hasLiveHostControlSlots = false;
   std::vector<int> crossBoundarySources;  // negative => extIdx = -(src+1), >=0 => outputSlot
@@ -11577,7 +11581,15 @@ void ensureSegmentPureShapeCone(
     }
   }
   std::vector<int> worklist;
-  std::unordered_set<int> visitedSlots;
+  const int segSlotSpan = std::max(0, seg.def.endSlot - seg.def.startSlot + 1);
+  std::vector<uint8_t> visitedSlot(static_cast<size_t>(segSlotSpan), 0);
+  auto markVisitedSlot = [&](int slotId) -> bool {
+    if (slotId < seg.def.startSlot || slotId > seg.def.endSlot) return false;
+    uint8_t& flag = visitedSlot[static_cast<size_t>(slotId - seg.def.startSlot)];
+    if (flag != 0) return false;
+    flag = 1;
+    return true;
+  };
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
     const NativeSlot& slot = slots[s];
     if (slot.wiring.numOutputs != 1 || slot.wiring.outputSlotIndices == nullptr) continue;
@@ -11586,7 +11598,7 @@ void ensureSegmentPureShapeCone(
     if (planState.info.isPureShapeOut[static_cast<size_t>(outIdx)] != 0 &&
         planState.info.consumedAsLiveControl[static_cast<size_t>(outIdx)] != 0) {
       entry.pureShapeExportOutputs.push_back(outIdx);
-      if (visitedSlots.insert(s).second) worklist.push_back(s);
+      if (markVisitedSlot(s)) worklist.push_back(s);
     }
   }
   if (entry.pureShapeExportOutputs.empty()) return;
@@ -11612,7 +11624,7 @@ void ensureSegmentPureShapeCone(
       }
       auto localIt = outSlotToLocalSlot.find(src);
       if (localIt != outSlotToLocalSlot.end()) {
-        if (visitedSlots.insert(localIt->second).second) worklist.push_back(localIt->second);
+        if (markVisitedSlot(localIt->second)) worklist.push_back(localIt->second);
       } else {
         const int srcType = (src < 0 && slot.wiring.inputSourceTypes != nullptr)
                                 ? slot.wiring.inputSourceTypes[i]
@@ -11741,15 +11753,55 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
   entry.isCapturable = seg.def.isCapturable;
   entry.structuralSig = sig;
 
-  std::unordered_set<int> segOutputSlots;
-  segOutputSlots.reserve(static_cast<size_t>(std::max(0, seg.def.endSlot - seg.def.startSlot + 1)) * 2);
+  if (reqSlots != nullptr && numReq > 0) {
+    entry.requestedOutputSlots.reserve(static_cast<size_t>(numReq));
+    for (int i = 0; i < numReq; ++i) {
+      const int reqSlot = reqSlots[i];
+      if (reqSlot >= 0) entry.requestedOutputSlots.push_back(reqSlot);
+    }
+    std::sort(entry.requestedOutputSlots.begin(), entry.requestedOutputSlots.end());
+    entry.requestedOutputSlots.erase(
+        std::unique(entry.requestedOutputSlots.begin(), entry.requestedOutputSlots.end()),
+        entry.requestedOutputSlots.end());
+  }
+
+  // O(1) generation-stamped flat table for segment output-slot membership
+  // (avoids per-segment std::unordered_set<int> heap node allocations).
+  struct SegOutStampTls {
+    std::vector<uint32_t> stamps;
+    uint32_t gen = 0;
+  };
+  static thread_local SegOutStampTls tlSegOutStamp;
+  const size_t stampCap = static_cast<size_t>(std::max(0, totalOutputSlots));
+  if (tlSegOutStamp.stamps.size() < stampCap) {
+    tlSegOutStamp.stamps.resize(stampCap, 0);
+  }
+  uint32_t stampGen = ++tlSegOutStamp.gen;
+  if (stampGen == 0) {
+    std::fill(tlSegOutStamp.stamps.begin(), tlSegOutStamp.stamps.end(), 0);
+    stampGen = ++tlSegOutStamp.gen;
+  }
+  uint32_t* const stampData = tlSegOutStamp.stamps.data();
+  std::unordered_set<int> segOutputSlotsOverflow;
   for (int s = seg.def.startSlot; s <= seg.def.endSlot; ++s) {
     const NativeSlot& slot = slots[s];
     for (int o = 0; o < slot.wiring.numOutputs; ++o) {
       const int outIdx = slot.wiring.outputSlotIndices[o];
-      if (outIdx >= 0) segOutputSlots.insert(outIdx);
+      if (outIdx >= 0) {
+        if (static_cast<size_t>(outIdx) < stampCap) {
+          stampData[outIdx] = stampGen;
+        } else {
+          segOutputSlotsOverflow.insert(outIdx);
+        }
+      }
     }
   }
+  auto isSegOutputSlot = [&](int idx) -> bool {
+    if (idx < 0) return false;
+    if (static_cast<size_t>(idx) < stampCap) return stampData[idx] == stampGen;
+    return !segOutputSlotsOverflow.empty() &&
+           segOutputSlotsOverflow.find(idx) != segOutputSlotsOverflow.end();
+  };
 
   // Thread-local O(1) outputSlot -> (producerSlot, outOrdinal) map built once per plan layout,
   // so computeSegmentShapeKey can fall back to producer cachedOutputShapes when exec=0
@@ -11793,7 +11845,7 @@ SegmentTopologyCacheEntry& getSegmentTopologyCacheEntry(
     }
     for (int i = 0; i < slot.wiring.numInputs; ++i) {
       const int srcIdx = slot.wiring.inputSourceIndices[i];
-      const bool isCrossInternal = (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end());
+      const bool isCrossInternal = (srcIdx >= 0 && !isSegOutputSlot(srcIdx));
       if (srcIdx < 0 || isCrossInternal) {
         entry.crossBoundarySources.push_back(srcIdx);
         if (isCrossInternal && srcIdx < totalOutputSlots &&
@@ -12244,21 +12296,10 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
   // asks for it. Mix the sorted unique slot set into every shape-key variant so
   // process-wide backend caches cannot reuse a final-only kernel for a plan that
   // also requests a fused intermediate.
-  auto mixRequestedOutputSet = [this](uint64_t& hash) {
-    std::vector<int> requestedSlots;
-    if (requestedOutputSlotIndices_ != nullptr && numRequestedOutputs_ > 0) {
-      requestedSlots.reserve(static_cast<size_t>(numRequestedOutputs_));
-      for (int i = 0; i < numRequestedOutputs_; i++) {
-        int slot = requestedOutputSlotIndices_[i];
-        if (slot >= 0) requestedSlots.push_back(slot);
-      }
-    }
-    std::sort(requestedSlots.begin(), requestedSlots.end());
-    requestedSlots.erase(std::unique(requestedSlots.begin(), requestedSlots.end()),
-                         requestedSlots.end());
+  auto mixRequestedOutputSet = [&topo](uint64_t& hash) {
     dsp::fnv1aMixValue(hash, uint64_t{0x52514f5554505554ULL});  // "RQOUTPUT"
-    dsp::fnv1aMixValue(hash, static_cast<uint64_t>(requestedSlots.size()));
-    for (int slot : requestedSlots) {
+    dsp::fnv1aMixValue(hash, static_cast<uint64_t>(topo.requestedOutputSlots.size()));
+    for (int slot : topo.requestedOutputSlots) {
       dsp::fnv1aMixValue(hash, static_cast<uint64_t>(slot));
     }
   };
@@ -12338,36 +12379,25 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
                "keeping the standard shape key",
                seg.def.startSlot, seg.def.endSlot);
     } else {
-      // Collect cross-segment input arrays (same logic as standard path below)
-      std::unordered_set<int> segOutputSlots;
-      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-        NativeSlot& slot = slots_[s];
-        for (int i = 0; i < slot.wiring.numOutputs; i++) {
-          segOutputSlots.insert(slot.wiring.outputSlotIndices[i]);
-        }
-      }
-
+      // Collect cross-segment input arrays directly from cached topo.crossBoundarySources
+      // (identical slot/input traversal order, zero std::unordered_set<int> allocations).
       std::vector<NDArray*> crossInputs;
       // crossInputBindings[i] is crossInputs[i]'s plan binding id (ArgMapping::sourceIndex encoding:
       // an external input -(index + 1), an output slot its index), which a backend's baked-extent
       // record is mapped onto (GraphBackend::bakedExtents).
       std::vector<int> crossInputBindings;
-      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-        NativeSlot& slot = slots_[s];
-        for (int i = 0; i < slot.wiring.numInputs; i++) {
-          int srcIdx = slot.wiring.inputSourceIndices[i];
-          if (srcIdx < 0) {
-            int extIdx = -(srcIdx + 1);
-            if (extIdx < numExt && externalInputs[extIdx] != nullptr) {
-              crossInputs.push_back(externalInputs[extIdx]);
-              crossInputBindings.push_back(srcIdx);
-            }
-          } else if (srcIdx >= 0 && segOutputSlots.find(srcIdx) == segOutputSlots.end()) {
-            if (srcIdx < totalOutputSlots_ && outputSlots_[srcIdx] != nullptr) {
-              crossInputs.push_back(outputSlots_[srcIdx]);
-              crossInputBindings.push_back(srcIdx);
-            }
+      crossInputs.reserve(topo.crossBoundarySources.size());
+      crossInputBindings.reserve(topo.crossBoundarySources.size());
+      for (int srcIdx : topo.crossBoundarySources) {
+        if (srcIdx < 0) {
+          const int extIdx = -(srcIdx + 1);
+          if (extIdx < numExt && externalInputs != nullptr && externalInputs[extIdx] != nullptr) {
+            crossInputs.push_back(externalInputs[extIdx]);
+            crossInputBindings.push_back(srcIdx);
           }
+        } else if (srcIdx < totalOutputSlots_ && outputSlots_ != nullptr && outputSlots_[srcIdx] != nullptr) {
+          crossInputs.push_back(outputSlots_[srcIdx]);
+          crossInputBindings.push_back(srcIdx);
         }
       }
 
@@ -12431,49 +12461,81 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       auto mixRange = [&rangeKeyU64](LongType val) {
         dsp::fnv1aMixValue(rangeKeyU64, static_cast<uint64_t>(val));
       };
-      for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
-        NativeSlot& slot = slots_[s];
-        mixRange(slot.ident.opHash);
-        // Wiring, as in the standard path below: operand order is semantics.
-        mixRange(static_cast<LongType>(slot.wiring.numInputs));
-        for (int i = 0; i < slot.wiring.numInputs; ++i) {
-          mixRange(static_cast<LongType>(slot.wiring.inputSourceIndices[i]));
+      if (topo.rangeOpMixValid && topo.rangeOpMixRuntimeGen == seg.exec.runtimeValueGeneration) {
+        for (uint64_t w : topo.rangeOpMixWords) {
+          dsp::fnv1aMixValue(rangeKeyU64, w);
         }
-        mixRange(static_cast<LongType>(slot.wiring.numOutputs));
-        for (int i = 0; i < slot.wiring.numOutputs; ++i) {
-          mixRange(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
-        }
-        // ADR-0194: the IArgs' compilation classes, never their runtime values -- the same
-        // projection every backend's binding check applies (kernelspec::slotCompilationIArgs).
-        const std::vector<LongType> compilationIArgs = kernelspec::slotCompilationIArgs(
-            slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
-        mixRange(static_cast<LongType>(compilationIArgs.size()));
-        for (const LongType value : compilationIArgs) mixRange(value);
-        // ADR-0194 BOUND_WORDS: the tArgs through the same projection (kernelspec::slotCompilationTArgs).
-        const std::vector<double> compilationTArgs = kernelspec::slotCompilationTArgs(
-            slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
-        mixRange(static_cast<LongType>(compilationTArgs.size()));
-        for (const double value : compilationTArgs) {
-          LongType bits = 0;
-          static_assert(sizeof(bits) == sizeof(double),
-                        "LongType must preserve a double argument bit pattern");
-          std::memcpy(&bits, &value, sizeof(bits));
-          mixRange(bits);
-        }
-        mixRange(static_cast<LongType>(slot.args.numBArgs));
-        for (int a = 0; a < slot.args.numBArgs; ++a) {
-          mixRange(slot.args.bArgs[a] ? 1 : 0);
-        }
-        mixRange(static_cast<LongType>(slot.args.numDArgs));
-        for (int a = 0; a < slot.args.numDArgs; ++a) {
-          mixRange(static_cast<LongType>(slot.args.dArgs[a]));
-        }
-        mixRange(static_cast<LongType>(slot.args.numSArgs));
-        for (int a = 0; a < slot.args.numSArgs; ++a) {
-          for (char character : slot.args.sArgs[a]) {
-            mixRange(static_cast<unsigned char>(character));
+      } else {
+        std::vector<uint64_t> words;
+        const size_t segSlotsCount = static_cast<size_t>(std::max(0, seg.def.endSlot - seg.def.startSlot + 1));
+        words.reserve(segSlotsCount * 10);
+        auto emitRangeWord = [&](LongType val) {
+          const uint64_t u = static_cast<uint64_t>(val);
+          words.push_back(u);
+          dsp::fnv1aMixValue(rangeKeyU64, u);
+        };
+        bool allRangeRulesValid = true;
+        for (int s = seg.def.startSlot; s <= seg.def.endSlot; s++) {
+          NativeSlot& slot = slots_[s];
+          emitRangeWord(slot.ident.opHash);
+          // Wiring, as in the standard path below: operand order is semantics.
+          emitRangeWord(static_cast<LongType>(slot.wiring.numInputs));
+          for (int i = 0; i < slot.wiring.numInputs; ++i) {
+            emitRangeWord(static_cast<LongType>(slot.wiring.inputSourceIndices[i]));
           }
-          mixRange(0xFF);
+          emitRangeWord(static_cast<LongType>(slot.wiring.numOutputs));
+          for (int i = 0; i < slot.wiring.numOutputs; ++i) {
+            emitRangeWord(static_cast<LongType>(slot.wiring.outputSlotIndices[i]));
+          }
+          // ADR-0194: the IArgs' compilation classes, never their runtime values -- the same
+          // projection every backend's binding check applies (kernelspec::slotCompilationIArgs).
+          if (slot.args.numIArgs == 0) {
+            emitRangeWord(0);
+          } else {
+            const std::vector<LongType> compilationIArgs = kernelspec::slotCompilationIArgs(
+                slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+            emitRangeWord(static_cast<LongType>(compilationIArgs.size()));
+            for (const LongType value : compilationIArgs) emitRangeWord(value);
+          }
+          // ADR-0194 BOUND_WORDS: the tArgs through the same projection (kernelspec::slotCompilationTArgs).
+          if (slot.args.numTArgs == 0) {
+            emitRangeWord(0);
+          } else {
+            const std::vector<double> compilationTArgs = kernelspec::slotCompilationTArgs(
+                slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+            emitRangeWord(static_cast<LongType>(compilationTArgs.size()));
+            for (const double value : compilationTArgs) {
+              LongType bits = 0;
+              static_assert(sizeof(bits) == sizeof(double),
+                            "LongType must preserve a double argument bit pattern");
+              std::memcpy(&bits, &value, sizeof(bits));
+              emitRangeWord(bits);
+            }
+          }
+          if ((slot.args.numIArgs != 0 || slot.args.numTArgs != 0) &&
+              !slot.slotPhase.compilationIArgRuleValid) {
+            allRangeRulesValid = false;
+          }
+          emitRangeWord(static_cast<LongType>(slot.args.numBArgs));
+          for (int a = 0; a < slot.args.numBArgs; ++a) {
+            emitRangeWord(slot.args.bArgs[a] ? 1 : 0);
+          }
+          emitRangeWord(static_cast<LongType>(slot.args.numDArgs));
+          for (int a = 0; a < slot.args.numDArgs; ++a) {
+            emitRangeWord(static_cast<LongType>(slot.args.dArgs[a]));
+          }
+          emitRangeWord(static_cast<LongType>(slot.args.numSArgs));
+          for (int a = 0; a < slot.args.numSArgs; ++a) {
+            for (char character : slot.args.sArgs[a]) {
+              emitRangeWord(static_cast<unsigned char>(character));
+            }
+            emitRangeWord(0xFF);
+          }
+        }
+        if (allRangeRulesValid) {
+          topo.rangeOpMixWords = std::move(words);
+          topo.rangeOpMixRuntimeGen = seg.exec.runtimeValueGeneration;
+          topo.rangeOpMixValid = true;
         }
       }
       for (NDArray* input : crossInputs) {
@@ -12557,22 +12619,33 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
       // runtime-value IArg (sampling seed, generated offset, SHAPE_TABLE size -- ADR-0126/ADR-0194)
       // enters as its compilation class only: the projection every backend's binding check applies
       // (kernelspec::slotCompilationIArgs). Its value reaches the kernel as a runtime operand.
-      const std::vector<LongType> compilationIArgs = kernelspec::slotCompilationIArgs(
-          slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
-      mix(static_cast<LongType>(compilationIArgs.size()));
-      for (const LongType value : compilationIArgs) mix(value);
-      // ADR-0194 BOUND_WORDS: a bound tArg read as a runtime word enters as its ordinal (slotCompilationTArgs).
-      const std::vector<double> compilationTArgs = kernelspec::slotCompilationTArgs(
-          slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
-      mix(static_cast<LongType>(compilationTArgs.size()));
-      for (const double value : compilationTArgs) {
-        LongType bits = 0;
-        static_assert(sizeof(bits) == sizeof(double),
-                      "LongType must preserve a double argument bit pattern");
-        std::memcpy(&bits, &value, sizeof(bits));
-        mix(bits);
+      if (slot.args.numIArgs == 0) {
+        mix(0);
+      } else {
+        const std::vector<LongType> compilationIArgs = kernelspec::slotCompilationIArgs(
+            slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+        mix(static_cast<LongType>(compilationIArgs.size()));
+        for (const LongType value : compilationIArgs) mix(value);
       }
-      if (!slot.slotPhase.compilationIArgRuleValid) allRulesValid = false;
+      // ADR-0194 BOUND_WORDS: a bound tArg read as a runtime word enters as its ordinal (slotCompilationTArgs).
+      if (slot.args.numTArgs == 0) {
+        mix(0);
+      } else {
+        const std::vector<double> compilationTArgs = kernelspec::slotCompilationTArgs(
+            slots_, s, numSlots_, outputSlots_, totalOutputSlots_, externalInputs, numExt);
+        mix(static_cast<LongType>(compilationTArgs.size()));
+        for (const double value : compilationTArgs) {
+          LongType bits = 0;
+          static_assert(sizeof(bits) == sizeof(double),
+                        "LongType must preserve a double argument bit pattern");
+          std::memcpy(&bits, &value, sizeof(bits));
+          mix(bits);
+        }
+      }
+      if ((slot.args.numIArgs != 0 || slot.args.numTArgs != 0) &&
+          !slot.slotPhase.compilationIArgRuleValid) {
+        allRulesValid = false;
+      }
       mix(static_cast<LongType>(slot.args.numBArgs));
       for (int a = 0; a < slot.args.numBArgs; ++a) {
         mix(slot.args.bArgs[a] ? 1 : 0);
@@ -12651,23 +12724,56 @@ LongType NativeDynamicShapePlan::computeSegmentShapeKey(
     NDArray* produced = srcIdx < totalOutputSlots_ ? outputSlots_[srcIdx] : nullptr;
     if (!dsp::isShapeValueControlInput(slot, i, produced)) continue;
     const LongType length = produced->lengthOf();
-    std::vector<NDArray*> hostReads{produced};
-    NDArray::preparePrimaryUse({}, hostReads);
+    DataBuffer* prodDb = produced->dataBuffer();
+    if (prodDb == nullptr || !prodDb->isPrimaryActual()) {
+      produced->syncToHost();
+      prodDb = produced->dataBuffer();
+    }
     mix(static_cast<LongType>(srcIdx));
     mix(static_cast<LongType>(length));
-    for (LongType j = 0; j < length; j++) {
-      LongType bits = 0;
-      if (produced->dataType() == BOOL) {
-        bits = static_cast<LongType>(produced->e<bool>(j));
-      } else if (DataTypeUtils::isR(produced->dataType())) {
-        const double floatVal = produced->e<double>(j);
+    const DataType prodDtype = produced->dataType();
+    const void* rawPrimary = (prodDb != nullptr && produced->ews() == 1 && produced->offset() == 0)
+                                 ? prodDb->primary()
+                                 : nullptr;
+    if (rawPrimary != nullptr && prodDtype == INT64) {
+      const auto* p = static_cast<const int64_t*>(rawPrimary);
+      for (LongType j = 0; j < length; j++) mix(static_cast<LongType>(p[j]));
+    } else if (rawPrimary != nullptr && prodDtype == INT32) {
+      const auto* p = static_cast<const int32_t*>(rawPrimary);
+      for (LongType j = 0; j < length; j++) mix(static_cast<LongType>(p[j]));
+    } else if (rawPrimary != nullptr && prodDtype == BOOL) {
+      const auto* p = static_cast<const bool*>(rawPrimary);
+      for (LongType j = 0; j < length; j++) mix(static_cast<LongType>(p[j]));
+    } else if (rawPrimary != nullptr && prodDtype == FLOAT32) {
+      const auto* p = static_cast<const float*>(rawPrimary);
+      for (LongType j = 0; j < length; j++) {
+        const double floatVal = static_cast<double>(p[j]);
+        LongType bits = 0;
         std::memcpy(&bits, &floatVal, sizeof(bits));
-      } else {
-        bits = produced->e<LongType>(j);
+        mix(bits);
       }
-      mix(bits);
+    } else if (rawPrimary != nullptr && prodDtype == DOUBLE) {
+      const auto* p = static_cast<const double*>(rawPrimary);
+      for (LongType j = 0; j < length; j++) {
+        LongType bits = 0;
+        std::memcpy(&bits, &p[j], sizeof(bits));
+        mix(bits);
+      }
+    } else {
+      for (LongType j = 0; j < length; j++) {
+        LongType bits = 0;
+        if (prodDtype == BOOL) {
+          bits = static_cast<LongType>(produced->e<bool>(j));
+        } else if (DataTypeUtils::isR(prodDtype)) {
+          const double floatVal = produced->e<double>(j);
+          std::memcpy(&bits, &floatVal, sizeof(bits));
+        } else {
+          bits = produced->e<LongType>(j);
+        }
+        mix(bits);
+      }
     }
-    NDArray::registerPrimaryUse({}, hostReads);
+    produced->tickReadHost();
   }
 
   // ADR-0144: the extent a host-shaped data-dependent output is sized to (see
