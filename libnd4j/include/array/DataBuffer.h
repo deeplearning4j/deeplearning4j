@@ -194,26 +194,42 @@ class SD_LIB_EXPORT DataBuffer {
   // The padding region is filled with canary values (0xDEADBEEFCAFEBABE) so that
   // deletePrimary() can detect overruns before calling free().
   static constexpr sd::LongType HOST_ALLOC_PADDING = 65536;
+  // Cache Line 0 (bytes 0..63, zero padding on 64-bit): pack every hot replay
+  // field (_magicNumber, closed, ownership flags, _dataType, _deviceId,
+  // _primaryBuffer, _specialBuffer, _lenInBytes, _writePrimary, _writeSpecial,
+  // _readSpecial) into ONE 64-byte cache line instead of 5 separate lines.
   uint32_t _magicNumber = MAGIC_NUMBER;
+  bool closed = false;
 
+ public:
+  bool _isOwnerPrimary;
+  bool _isOwnerSpecial;
+  bool isConstant = false;
+  DataType _dataType;
+
+ private:
+  std::atomic<int> _deviceId;
   void *_primaryBuffer = nullptr;
   void *_specialBuffer = nullptr;
-  std::atomic<int> _specialDeviceId{-1};  // Device ID where _specialBuffer was allocated (for multi-GPU)
   LongType _lenInBytes = 0;
+#ifndef __JAVACPP_HACK__
+  mutable std::atomic<LongType> _writePrimary;
+  mutable std::atomic<LongType> _writeSpecial;
+  mutable std::atomic<LongType> _readSpecial;
+#endif
+
+  // Cold allocation / lifecycle / synchronization metadata (Cache Line 1+):
+  std::atomic<int> _specialDeviceId{-1};  // Device ID where _specialBuffer was allocated (for multi-GPU)
   // Track actual allocated sizes independently to prevent overrun when
   // setPrimaryBuffer/setSpecialBuffer are called with different sizes.
   LongType _primaryAllocBytes = 0;
   LongType _specialAllocBytes = 0;
   memory::Workspace *_workspace = nullptr;
 
-  std::atomic<int> _deviceId;
   std::mutex _deleteMutex;
 #ifndef __JAVACPP_HACK__
   mutable std::atomic<LongType> _counter;
-  mutable std::atomic<LongType> _writePrimary;
-  mutable std::atomic<LongType> _writeSpecial;
   mutable std::atomic<LongType> _readPrimary;
-  mutable std::atomic<LongType> _readSpecial;
 
   // Process-unique id of the contents lineage this object holds. Every object
   // draws a fresh value, and it is redrawn whenever storage is attached or the
@@ -294,8 +310,6 @@ class SD_LIB_EXPORT DataBuffer {
 
 
 #endif
-
-  bool closed = false;
 
   /**
    * Frozen plan reference count. When > 0, this DataBuffer's _specialBuffer is
@@ -399,11 +413,6 @@ class SD_LIB_EXPORT DataBuffer {
    * @param stream CUDA stream for cudaFreeAsync (nullptr = default stream)
    */
   void freeGpuOnStream(void* stream);
-
-  bool _isOwnerPrimary;
-  bool _isOwnerSpecial;
-  bool isConstant = false;
-  DataType _dataType;
 
   DataBuffer(void *primary, void *special, const size_t lenInBytes, const DataType dataType,
              const bool isOwnerPrimary = false, const bool isOwnerSpecial = false,

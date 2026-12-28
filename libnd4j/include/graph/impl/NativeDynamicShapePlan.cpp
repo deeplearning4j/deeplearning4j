@@ -8138,29 +8138,69 @@ struct ArmedSteadyStateExternalSurface {
   uint64_t token = 0;
   bool armed = false;
 };
-thread_local ArmedSteadyStateExternalSurface tl_armedExternalSurface;
+struct ExtHotEntry {
+  NDArray* arr = nullptr;
+  DataBuffer* db = nullptr;
+  LongType offset = 0;
+  const ConstantShapeBuffer* shapeBuf = nullptr;
+};
+struct ExtColdEntry {
+  void* special = nullptr;
+  long long addr = 0;
+  size_t bufBytes = 0;
+  const LongType* shapeInfo = nullptr;
+  bool pinnedSpecialImmutable = false;
+};
+struct RecordExtSnap {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slotsPtr = nullptr;
+  int count = 0;
+  uint64_t surfaceToken = 0;
+  const void* recordsData = nullptr;
+  bool hasPinnedEntries = false;
+  bool allShapeBufsNonNull = false;
+  bool allArrsNonNull = false;
+  uint64_t frozenPinDestructions = 0;
+  uint64_t frozenRefReleaseEpoch = 0;
+  std::vector<ExtHotEntry> hot;
+  std::vector<ExtColdEntry> cold;
+  std::vector<int> unpinnedIndices;
+  std::vector<int> refreshValueIndices;
+};
+// Single TLS block for recordExternalInputs + armed surface token: one
+// __emutls_get_address lookup per call on Android (minSdk=28) instead of
+// separate TLS lookups for tl_armedExternalSurface and tl_recordExtSnaps,
+// plus O(1) MRU snapshot lookup via lastSnapIdx.
+struct RecordExtTls {
+  ArmedSteadyStateExternalSurface armedSurface;
+  std::vector<RecordExtSnap> snaps;
+  size_t lastSnapIdx = 0;
+};
+thread_local RecordExtTls tl_recordExt;
 std::atomic<uint64_t> g_nextExternalSurfaceToken{1};
 }  // namespace
 
 void armSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
                                         NDArray* const* externalInputs,
                                         int numExternalInputs, bool allow) {
+  auto& armedSurface = tl_recordExt.armedSurface;
   if (!allow || plan == nullptr || externalInputs == nullptr || numExternalInputs <= 0 ||
-      tl_armedExternalSurface.plan != plan ||
-      tl_armedExternalSurface.externalInputs != externalInputs ||
-      tl_armedExternalSurface.numExternalInputs != numExternalInputs ||
-      tl_armedExternalSurface.token == 0) {
-    tl_armedExternalSurface.armed = false;
+      armedSurface.plan != plan ||
+      armedSurface.externalInputs != externalInputs ||
+      armedSurface.numExternalInputs != numExternalInputs ||
+      armedSurface.token == 0) {
+    armedSurface.armed = false;
     return;
   }
-  tl_armedExternalSurface.armed = true;
+  armedSurface.armed = true;
 }
 
 uint64_t consumeArmedSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
                                                      NDArray* const* externalInputs,
                                                      int numExternalInputs) {
-  const ArmedSteadyStateExternalSurface cur = tl_armedExternalSurface;
-  tl_armedExternalSurface.armed = false;
+  auto& armedSurface = tl_recordExt.armedSurface;
+  const ArmedSteadyStateExternalSurface cur = armedSurface;
+  armedSurface.armed = false;
   if (!cur.armed || cur.token == 0 || plan == nullptr || externalInputs == nullptr ||
       numExternalInputs <= 0 || cur.plan != plan || cur.externalInputs != externalInputs ||
       cur.numExternalInputs != numExternalInputs) {
@@ -8171,47 +8211,28 @@ uint64_t consumeArmedSteadyStateExternalSurfaceToken(const NativeDynamicShapePla
 
 void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int numExternalInputs) {
   const int count = (externalInputs != nullptr && numExternalInputs > 0) ? numExternalInputs : 0;
-  tl_armedExternalSurface = {};
+  auto& tls = tl_recordExt;
+  tls.armedSurface = {};
 
   // Fast steady-state path: split snapshot into an L1-resident 32-byte hot array
   // (2 entries per 64B cache line -> ~28 KB for 870 externals vs ~63 KB previously)
   // plus cold fields checked only for the ~10-30 unpinned dynamic inputs when
   // frozen pins are valid.
-  struct ExtHotEntry {
-    NDArray* arr = nullptr;
-    DataBuffer* db = nullptr;
-    LongType offset = 0;
-    const ConstantShapeBuffer* shapeBuf = nullptr;
-  };
-  struct ExtColdEntry {
-    void* special = nullptr;
-    long long addr = 0;
-    size_t bufBytes = 0;
-    const LongType* shapeInfo = nullptr;
-    bool pinnedSpecialImmutable = false;
-  };
-  struct RecordExtSnap {
-    const NativeDynamicShapePlan* plan = nullptr;
-    const NativeSlot* slotsPtr = nullptr;
-    int count = 0;
-    uint64_t surfaceToken = 0;
-    const ExternalInputRecord* recordsData = nullptr;
-    bool hasPinnedEntries = false;
-    bool allShapeBufsNonNull = false;
-    bool allArrsNonNull = false;
-    uint64_t frozenPinDestructions = 0;
-    uint64_t frozenRefReleaseEpoch = 0;
-    std::vector<ExtHotEntry> hot;
-    std::vector<ExtColdEntry> cold;
-    std::vector<int> unpinnedIndices;
-    std::vector<int> refreshValueIndices;
-  };
-  static thread_local std::vector<RecordExtSnap> tl_recordExtSnaps;
   RecordExtSnap* snap = nullptr;
-  for (auto& entry : tl_recordExtSnaps) {
-    if (entry.plan == this && entry.slotsPtr == slots_ && entry.count == count) {
-      snap = &entry;
-      break;
+  if (tls.lastSnapIdx < tls.snaps.size()) {
+    auto& mru = tls.snaps[tls.lastSnapIdx];
+    if (mru.plan == this && mru.slotsPtr == slots_ && mru.count == count) {
+      snap = &mru;
+    }
+  }
+  if (snap == nullptr) {
+    for (size_t i = 0; i < tls.snaps.size(); ++i) {
+      auto& entry = tls.snaps[i];
+      if (entry.plan == this && entry.slotsPtr == slots_ && entry.count == count) {
+        snap = &entry;
+        tls.lastSnapIdx = i;
+        break;
+      }
     }
   }
   auto stampPinnedEntries = [&](RecordExtSnap* target) {
@@ -8276,26 +8297,23 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     const auto* coldData = snap->cold.data();
     if (pinsValid) {
       if (snap->allArrsNonNull && snap->allShapeBufsNonNull) {
-        // Lookahead 8 x 2 cache lines = 16 in-flight lines (fits Cortex-X3/A715 LFB without
-        // stalling), with locality 0 (ARM64 prfm pldl1strm) so 870 cold weight NDArray structs
-        // do not evict hot replay state from L1D.
-        constexpr int kPfDist = 8;
+        // NDArray hot fields (_buffer, _shapeInfoBuffer, _offset) all reside in
+        // Cache Line 0 (sizeof(NDArray) == 64), so a single streaming prefetch
+        // (ARM64 prfm pldl1strm) per NDArray covers all 3 fields; lookahead 16
+        // keeps 16 LFB slots full without polluting L1D with 870 cold weights.
+        constexpr int kPfDist = 16;
         const int n = count;
         const int primeEnd = n < kPfDist ? n : kPfDist;
 #if defined(__GNUC__) || defined(__clang__)
         for (int p = 0; p < primeEnd; ++p) {
-          const char* pfBase = reinterpret_cast<const char*>(externalInputs[p]);
-          __builtin_prefetch(pfBase, 0, 0);
-          __builtin_prefetch(pfBase + 64, 0, 0);
+          __builtin_prefetch(externalInputs[p], 0, 0);
         }
 #endif
         const int pfLimit = n > kPfDist ? (n - kPfDist) : 0;
         int e = 0;
         for (; e < pfLimit; ++e) {
 #if defined(__GNUC__) || defined(__clang__)
-          const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + kPfDist]);
-          __builtin_prefetch(pfBase, 0, 0);
-          __builtin_prefetch(pfBase + 64, 0, 0);
+          __builtin_prefetch(externalInputs[e + kPfDist], 0, 0);
 #endif
           const auto& h = hotData[e];
           NDArray* const arr = externalInputs[e];
@@ -8333,10 +8351,8 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       } else if (snap->allShapeBufsNonNull) {
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
-          if (e + 8 < count && externalInputs[e + 8] != nullptr) {
-            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 8]);
-            __builtin_prefetch(pfBase, 0, 3);
-            __builtin_prefetch(pfBase + 64, 0, 3);
+          if (e + 16 < count && externalInputs[e + 16] != nullptr) {
+            __builtin_prefetch(externalInputs[e + 16], 0, 0);
           }
 #endif
           const auto& h = hotData[e];
@@ -8356,10 +8372,8 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       } else {
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
-          if (e + 8 < count && externalInputs[e + 8] != nullptr) {
-            const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + 8]);
-            __builtin_prefetch(pfBase, 0, 3);
-            __builtin_prefetch(pfBase + 64, 0, 3);
+          if (e + 16 < count && externalInputs[e + 16] != nullptr) {
+            __builtin_prefetch(externalInputs[e + 16], 0, 0);
           }
 #endif
           const auto& h = hotData[e];
@@ -8499,7 +8513,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
           lastExternalInputValueCounts_[e] = -1;
         }
       }
-      tl_armedExternalSurface = {this, externalInputs, count, snap->surfaceToken, false};
+      tls.armedSurface = {this, externalInputs, count, snap->surfaceToken, false};
       return;
     }
   }
@@ -8634,9 +8648,10 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
   recordLastExternalInputAddresses(externalInputs, count);
   if (count > 0) {
     if (snap == nullptr) {
-      if (tl_recordExtSnaps.size() >= 16) tl_recordExtSnaps.clear();
-      tl_recordExtSnaps.push_back(RecordExtSnap{});
-      snap = &tl_recordExtSnaps.back();
+      if (tls.snaps.size() >= 16) tls.snaps.clear();
+      tls.snaps.push_back(RecordExtSnap{});
+      tls.lastSnapIdx = tls.snaps.size() - 1;
+      snap = &tls.snaps.back();
       snap->plan = this;
       snap->slotsPtr = slots_;
       snap->count = count;
@@ -8671,7 +8686,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     snap->allShapeBufsNonNull = allShapeBufs;
     snap->allArrsNonNull = allArrs;
     stampPinnedEntries(snap);
-    tl_armedExternalSurface = {this, externalInputs, count, snap->surfaceToken, false};
+    tls.armedSurface = {this, externalInputs, count, snap->surfaceToken, false};
   }
 }
 

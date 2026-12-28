@@ -173,47 +173,22 @@ class SD_LIB_EXPORT NDArray {
 #endif
 
   /**
-   *  NDArray's DataBuffer pointer - ownership tracked by _ownsBuffer flag
-   *  Shape info is managed by the cache (ConstantShapeHelper)
+   *  Hot replay layout (64 bytes total on 64-bit, single cache line):
+   *  All hot per-token replay fields (_buffer, _shapeInfoBuffer, _shapeInfo,
+   *  _offset, _length) live in the first 40 bytes of Cache Line 0 so
+   *  recordExternalInputs / refreshExternalInputBindings / prepareReplayInputs
+   *  load 1 cache line per NDArray instead of 2.
    */
   DataBuffer* _buffer = nullptr;
-
-  /**
-   *  Tracks whether this NDArray owns its DataBuffer and should delete it
-   *  - true: NDArray created the buffer, will delete it in destructor
-   *  - false: NDArray is a view/wrapper, won't delete (e.g., Java-owned buffers)
-   */
-  bool _ownsBuffer = false;
-
-  /**
-   *  contains shape info:  matrix rank, numbers of elements per each dimension, dimensions strides,
-   * element-wise-stride, c-like or fortran-like order
-   */
-
   ConstantShapeBuffer *_shapeInfoBuffer = nullptr;
-
   LongType *_shapeInfo = nullptr;
-  LongType *_shapeInfoD = nullptr;
-  /**
-   *  pointer on device launch context (with all data needed there).
-   */
-  LaunchContext *_context = LaunchContext::defaultContext();
-
-  // indicates if array's buffer is within workspace
-  bool _isAttached = false;
-
-  /**
-   * Field to store cached length
-   */
-  LongType _length = -1L;
-
   LongType _offset = 0L;
-
-
-  /**
-   * deviceID where this NDArray belongs to
-   */
+  LongType _length = -1L;
+  LongType *_shapeInfoD = nullptr;
+  LaunchContext *_context = LaunchContext::defaultContext();
   int _deviceId = AffinityManager::currentDeviceId();
+  bool _ownsBuffer = false;
+  bool _isAttached = false;
 
   template <typename T>
   std::string*  toStringValue(T value);
@@ -1619,6 +1594,10 @@ class SD_LIB_EXPORT NDArray {
   LongType* validateAndGetPrimary(ConstantShapeBuffer* buffer, const char* context);
 #endif
 };
+
+#if !defined(__JAVACPP_HACK__) && !defined(SD_GCC_FUNCTRACE)
+static_assert(sizeof(NDArray) <= 64, "NDArray hot replay layout must fit in one 64-byte cache line");
+#endif
 
 //////////////////////////////////////////////////////////////////////////
 ///// IMPLEMENTATION OF INLINE METHODS /////
