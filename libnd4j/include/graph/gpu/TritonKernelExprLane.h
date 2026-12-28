@@ -88,6 +88,60 @@ SD_LIB_HIDDEN std::string emitTritonStages(const std::vector<kernelspec::RowDisp
 // Erases a stage's module and frees the MLIRContext that owns it.
 SD_LIB_HIDDEN void releaseTritonIRModule(TritonIRModule& module);
 
+#ifdef SD_CUDA
+// CUDA-only direct-PTX super-kernel specs for cross-VIEW_TICK segment fusions
+// (Hyper-Connections grouped RMSNorm + scale + dual FP32/BF16 output, HC mix
+// sigmoid-mul-mean-cast, and HC residual combine).
+struct CudaGroupedRmsNormFusedSpec {
+  TritonKernelArg xArg;
+  bool hasGamma = false;
+  TritonKernelArg gammaArg;
+  bool hasScale = false;
+  TritonKernelArg scaleArg;
+  int64_t scaleRows = 1;
+  bool writeFp32Out = true;
+  TritonKernelArg fp32OutArg;
+  bool writeCastOut = false;
+  TritonKernelArg castOutArg;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  int blockThreads = 256;
+  float epsilon = 1e-6f;
+};
+
+struct CudaHcMixReduceMeanSpec {
+  TritonKernelArg xArg;
+  TritonKernelArg gateArg;
+  TritonKernelArg outArg;
+  int64_t outerN = 0;
+  int64_t redCols = 0;
+  int64_t innerStride = 1;
+};
+
+struct CudaHcCombineSpec {
+  TritonKernelArg resArg;
+  TritonKernelArg blkArg;
+  bool hasInject = false;
+  bool injectPreScaled = false;
+  TritonKernelArg injArg;
+  float injScale = 2.0f;
+  TritonKernelArg outArg;
+  int64_t outerN = 0;
+  int64_t hc = 0;
+  int64_t innerD = 0;
+};
+
+SD_LIB_HIDDEN bool emitCudaGroupedRmsNormFusedPtx(const CudaGroupedRmsNormFusedSpec& spec,
+                                                  const std::string& kernelPrefix,
+                                                  TritonIRModule& out);
+SD_LIB_HIDDEN bool emitCudaHcMixReduceMeanPtx(const CudaHcMixReduceMeanSpec& spec,
+                                              const std::string& kernelPrefix,
+                                              TritonIRModule& out);
+SD_LIB_HIDDEN bool emitCudaHcCombinePtx(const CudaHcCombineSpec& spec,
+                                        const std::string& kernelPrefix,
+                                        TritonIRModule& out);
+#endif
+
 }  // namespace graph
 }  // namespace sd
 

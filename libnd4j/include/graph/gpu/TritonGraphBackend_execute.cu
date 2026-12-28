@@ -1384,6 +1384,64 @@ Status TritonGraphBackend::executeSegment(GraphSegment& seg, NativeSlot* slots,
       }
     }
 
+    // Skip sub-kernels where every slot is a sealed frozenConstantSlot() whose device
+    // outputs are already populated, pointer-stable, and device-actual (mirrors
+    // TritonCpuGraphBackend's frozen-step fast skip). During CUDA graph capture, gate
+    // on compile-time audit tagging ("capture-elided frozen constant slot") so
+    // NativeDynamicShapePlan's island scheduler and capture audit agree 100%.
+    if ((!seg.def.allFrozenConstants || seg.exec.executionCount >= 1) &&
+        !tritonSkipKernels && tritonMaxSubKernelIndex < 0 && slots != nullptr &&
+        !subKernel.useDynamicGrid && subKernel.compactionTotalScratch < 0 && subKernel.runtime.empty() &&
+        subKernel.startSlot_ >= seg.def.startSlot && subKernel.endSlot_ <= seg.def.endSlot &&
+        subKernel.startSlot_ <= subKernel.endSlot_) {
+      const bool auditReady =
+          compiledSeg->audit.size() == static_cast<size_t>(seg.def.endSlot - seg.def.startSlot + 1);
+      bool allFrozenValid = !streamCaptureActive || auditReady;
+      for (int s = subKernel.startSlot_; s <= subKernel.endSlot_ && allFrozenValid; ++s) {
+        if (streamCaptureActive &&
+            compiledSeg->audit[static_cast<size_t>(s - seg.def.startSlot)].reason !=
+                "capture-elided frozen constant slot") {
+          allFrozenValid = false;
+          break;
+        }
+        const NativeSlot& sl = slots[s];
+        if (!sl.frozenConstantSlot() || sl.hasDynamicOutputSize()) {
+          allFrozenValid = false;
+          break;
+        }
+        if (sl.deadFrozenIntermediate) continue;
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int si = sl.wiring.outputSlotIndices[o];
+          if (si < 0 || si >= totalOutputSlots || outputSlots == nullptr || outputSlots[si] == nullptr) {
+            allFrozenValid = false;
+            break;
+          }
+          NDArray* outArr = outputSlots[si];
+          DataBuffer* db = outArr->dataBuffer();
+          if (db == nullptr || db->isClosed()) {
+            allFrozenValid = false;
+            break;
+          }
+          if (o < static_cast<int>(sl.frozenOutputPtrs.size()) && sl.frozenOutputPtrs[o] != nullptr &&
+              db->primary() != sl.frozenOutputPtrs[o]) {
+            allFrozenValid = false;
+            break;
+          }
+          if (!outArr->isEmpty() && (db->special() == nullptr || !db->isSpecialActual())) {
+            allFrozenValid = false;
+            break;
+          }
+        }
+      }
+      if (allFrozenValid) {
+        if (streamCaptureActive) captureElidedCount++;
+        if (subKernel.endSlot_ + 1 > nextSlotToRun) {
+          nextSlotToRun = subKernel.endSlot_ + 1;
+        }
+        continue;
+      }
+    }
+
     // Decide whether to skip this sub-kernel: global skip OR per-index cutoff
     bool skipThisKernel = tritonSkipKernels ||
         (tritonMaxSubKernelIndex >= 0 && i > tritonMaxSubKernelIndex);

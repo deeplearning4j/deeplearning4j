@@ -13029,6 +13029,630 @@ void releaseTritonIRModule(TritonIRModule& module) {
   }
 }
 
+#ifdef SD_CUDA
+namespace {
+
+bool cudaFusedSupportedStorage(DataType dt, int smVersion) {
+  if (dt == DataType::FLOAT32 || dt == DataType::HALF) return true;
+  if (dt == DataType::BFLOAT16) return smVersion >= 80;
+  return false;
+}
+
+}  // namespace
+
+bool emitCudaGroupedRmsNormFusedPtx(const CudaGroupedRmsNormFusedSpec& spec,
+                                    const std::string& kernelPrefix,
+                                    TritonIRModule& out) {
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  if (smVersion < 70) return false;
+  const char* ptxIsa = cudaSerialMatmulPtxIsa(smVersion);
+  if (ptxIsa == nullptr) return false;
+  if (spec.rows < 1 || spec.rows > 2147483647LL || spec.cols < 1 || spec.cols > 8192) return false;
+  if (spec.blockThreads < 32 || spec.blockThreads > 256 || (spec.blockThreads & (spec.blockThreads - 1)) != 0) {
+    return false;
+  }
+  if (!spec.writeFp32Out && !spec.writeCastOut) return false;
+  if (!cudaFusedSupportedStorage(spec.xArg.dtype, smVersion)) return false;
+  if (spec.hasGamma && !cudaFusedSupportedStorage(spec.gammaArg.dtype, smVersion)) return false;
+  if (spec.hasScale && (spec.scaleRows < 1 || (spec.rows % spec.scaleRows) != 0 ||
+                        !cudaFusedSupportedStorage(spec.scaleArg.dtype, smVersion))) {
+    return false;
+  }
+  if (spec.writeFp32Out && spec.fp32OutArg.dtype != DataType::FLOAT32) return false;
+  if (spec.writeCastOut && !cudaFusedSupportedStorage(spec.castOutArg.dtype, smVersion)) return false;
+
+  std::vector<TritonKernelArg> args;
+  const int xIdx = static_cast<int>(args.size());
+  args.push_back(spec.xArg);
+  int gIdx = -1;
+  if (spec.hasGamma) {
+    gIdx = static_cast<int>(args.size());
+    args.push_back(spec.gammaArg);
+  }
+  int scIdx = -1;
+  if (spec.hasScale) {
+    scIdx = static_cast<int>(args.size());
+    args.push_back(spec.scaleArg);
+  }
+  int oFp32Idx = -1;
+  if (spec.writeFp32Out) {
+    oFp32Idx = static_cast<int>(args.size());
+    args.push_back(spec.fp32OutArg);
+  }
+  int oCastIdx = -1;
+  if (spec.writeCastOut) {
+    oCastIdx = static_cast<int>(args.size());
+    args.push_back(spec.castOutArg);
+  }
+
+  const int xB = cudaSerialMatmulElemBytes(spec.xArg.dtype);
+  const int gB = spec.hasGamma ? cudaSerialMatmulElemBytes(spec.gammaArg.dtype) : 4;
+  const int scB = spec.hasScale ? cudaSerialMatmulElemBytes(spec.scaleArg.dtype) : 4;
+  const int cB = spec.writeCastOut ? cudaSerialMatmulElemBytes(spec.castOutArg.dtype) : 4;
+  const int numWarps = spec.blockThreads / 32;
+  const int iters = static_cast<int>((spec.cols + spec.blockThreads - 1) / spec.blockThreads);
+  const int fullIters = static_cast<int>(spec.cols / spec.blockThreads);
+  const bool useWideIndex = (spec.rows * spec.cols) > 2147483647LL;
+  const std::string kName = kernelPrefix + "_s0_hc_rms_norm";
+  const std::string colsHex = formatPtxF32Hex(static_cast<float>(spec.cols));
+  const std::string epsHex = formatPtxF32Hex(spec.epsilon);
+
+  const auto emitLoadRaw = [](std::ostringstream& s, DataType dt, const char* dstRaw, const char* gAddr64, int immOff) {
+    if (dt == DataType::FLOAT32) {
+      s << "  ld.global.nc.f32 " << dstRaw << ", [" << gAddr64 << " + " << immOff << "];\n";
+    } else {
+      s << "  ld.global.nc.b16 " << dstRaw << ", [" << gAddr64 << " + " << immOff << "];\n";
+    }
+  };
+  const auto emitUnpackRawToF32 = [](std::ostringstream& s, DataType dt, const char* dstF, const char* srcRaw) {
+    if (dt == DataType::FLOAT32) {
+      if (std::string(dstF) != std::string(srcRaw)) s << "  mov.f32 " << dstF << ", " << srcRaw << ";\n";
+    } else if (dt == DataType::HALF) {
+      s << "  cvt.f32.f16 " << dstF << ", " << srcRaw << ";\n";
+    } else {
+      s << "  cvt.u32.u16 %r_bf, " << srcRaw << ";\n"
+        << "  shl.b32 %r_bf, %r_bf, 16;\n"
+        << "  mov.b32 " << dstF << ", %r_bf;\n";
+    }
+  };
+  const auto emitStoreOff = [](std::ostringstream& s, DataType dt, const char* gAddr64, int immOff, const char* srcF) {
+    if (dt == DataType::HALF) {
+      s << "  cvt.rn.f16.f32 %h_out, " << srcF << ";\n"
+        << "  st.global.b16 [" << gAddr64 << " + " << immOff << "], %h_out;\n";
+    } else if (dt == DataType::BFLOAT16) {
+      s << "  cvt.rn.bf16.f32 %h_out, " << srcF << ";\n"
+        << "  st.global.b16 [" << gAddr64 << " + " << immOff << "], %h_out;\n";
+    } else {
+      s << "  st.global.f32 [" << gAddr64 << " + " << immOff << "], " << srcF << ";\n";
+    }
+  };
+
+  std::ostringstream os;
+  os << ".version " << ptxIsa << "\n"
+     << ".target sm_" << smVersion << "\n"
+     << ".address_size 64\n\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 param_argTable,\n"
+     << "  .param ." << (useWideIndex ? "u64" : "u32") << " param_nElem,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << spec.blockThreads << ", 1, 1\n"
+     << "{\n";
+  if (numWarps > 1) {
+    os << "  .shared .align 16 .f32 sWarp[" << numWarps << "];\n";
+  }
+  os << "  .reg .pred %p_in, %p_l0;\n"
+     << "  .reg .b16 %h_tmp, %h_out;\n"
+     << "  .reg .b32 %r_tid, %r_row, %r_warp, %r_lane, %r_col, %r_bf, %r_s, %r_scRow;\n"
+     << "  .reg .u64 %rd_tbl, %rd_X, %rd_xRow, %rd_tmp;\n";
+  if (spec.hasGamma) os << "  .reg .u64 %rd_G;\n";
+  if (spec.hasScale) os << "  .reg .u64 %rd_SC, %rd_scRow;\n";
+  if (spec.writeFp32Out) os << "  .reg .u64 %rd_OF, %rd_ofRow;\n";
+  if (spec.writeCastOut) os << "  .reg .u64 %rd_OC, %rd_ocRow;\n";
+  os << "  .reg .f32 %f_sum, %f_sq, %f_shfl, %f_tot, %f_inv, %f_tmp, %f_mul;\n"
+     << "  .reg .f32 %v<" << iters << ">;\n";
+  if (fullIters > 0 && spec.xArg.dtype != DataType::FLOAT32) {
+    os << "  .reg .b16 %hx<" << fullIters << ">;\n";
+  }
+  if (numWarps > 1) {
+    os << "  .reg .f32 %w<" << numWarps << ">;\n";
+  }
+
+  os << "\n"
+     << "  mov.u32 %r_row, %ctaid.x;\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  ld.param.u64 %rd_tbl, [param_argTable];\n"
+     << "  ld.global.u64 %rd_X, [%rd_tbl + " << (xIdx * 8) << "];\n";
+  if (spec.hasGamma) os << "  ld.global.u64 %rd_G, [%rd_tbl + " << (gIdx * 8) << "];\n";
+  if (spec.hasScale) os << "  ld.global.u64 %rd_SC, [%rd_tbl + " << (scIdx * 8) << "];\n";
+  if (spec.writeFp32Out) os << "  ld.global.u64 %rd_OF, [%rd_tbl + " << (oFp32Idx * 8) << "];\n";
+  if (spec.writeCastOut) os << "  ld.global.u64 %rd_OC, [%rd_tbl + " << (oCastIdx * 8) << "];\n";
+
+  os << "  cvt.u64.u32 %rd_tmp, %r_row;\n"
+     << "  mad.lo.u64 %rd_xRow, %rd_tmp, " << (spec.cols * xB) << ", %rd_X;\n";
+  if (spec.writeFp32Out) {
+    os << "  mad.lo.u64 %rd_ofRow, %rd_tmp, " << (spec.cols * 4) << ", %rd_OF;\n";
+  }
+  if (spec.writeCastOut) {
+    os << "  mad.lo.u64 %rd_ocRow, %rd_tmp, " << (spec.cols * cB) << ", %rd_OC;\n";
+  }
+  if (spec.hasScale) {
+    int pow2Shift = 0;
+    if (spec.scaleRows == 1) {
+      os << "  mov.u64 %rd_scRow, %rd_SC;\n";
+    } else if (isPowerOfTwoPositive(spec.scaleRows, pow2Shift)) {
+      os << "  and.b32 %r_scRow, %r_row, " << (spec.scaleRows - 1) << ";\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_scRow;\n"
+         << "  mad.lo.u64 %rd_scRow, %rd_tmp, " << (spec.cols * scB) << ", %rd_SC;\n";
+    } else {
+      os << "  rem.u32 %r_scRow, %r_row, " << spec.scaleRows << ";\n"
+         << "  cvt.u64.u32 %rd_tmp, %r_scRow;\n"
+         << "  mad.lo.u64 %rd_scRow, %rd_tmp, " << (spec.cols * scB) << ", %rd_SC;\n";
+    }
+  }
+
+  os << "  cvt.u64.u32 %rd_tmp, %r_tid;\n"
+     << "  mad.lo.u64 %rd_xRow, %rd_tmp, " << xB << ", %rd_xRow;\n";
+  if (spec.hasGamma) os << "  mad.lo.u64 %rd_G, %rd_tmp, " << gB << ", %rd_G;\n";
+  if (spec.hasScale) os << "  mad.lo.u64 %rd_scRow, %rd_tmp, " << scB << ", %rd_scRow;\n";
+  if (spec.writeFp32Out) os << "  mad.lo.u64 %rd_ofRow, %rd_tmp, 4, %rd_ofRow;\n";
+  if (spec.writeCastOut) os << "  mad.lo.u64 %rd_ocRow, %rd_tmp, " << cB << ", %rd_ocRow;\n";
+
+  os << "  mov.f32 %f_sum, 0f00000000;\n";
+  for (int k = 0; k < fullIters; ++k) {
+    const int kBase = k * spec.blockThreads;
+    const std::string xDst = (spec.xArg.dtype == DataType::FLOAT32) ? ("%v" + std::to_string(k)) : ("%hx" + std::to_string(k));
+    emitLoadRaw(os, spec.xArg.dtype, xDst.c_str(), "%rd_xRow", kBase * xB);
+  }
+  for (int k = 0; k < fullIters; ++k) {
+    const std::string vReg = "%v" + std::to_string(k);
+    if (spec.xArg.dtype != DataType::FLOAT32) {
+      const std::string xSrc = "%hx" + std::to_string(k);
+      emitUnpackRawToF32(os, spec.xArg.dtype, vReg.c_str(), xSrc.c_str());
+    }
+    os << "  mul.rn.f32 %f_sq, " << vReg << ", " << vReg << ";\n"
+       << "  add.rn.f32 %f_sum, %f_sum, %f_sq;\n";
+  }
+  for (int k = fullIters; k < iters; ++k) {
+    const std::string vReg = "%v" + std::to_string(k);
+    const int kBase = k * spec.blockThreads;
+    os << "  add.u32 %r_col, %r_tid, " << kBase << ";\n"
+       << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
+       << "  mov.f32 " << vReg << ", 0f00000000;\n"
+       << "  @!%p_in bra L_HC_LOAD_END_" << k << ";\n";
+    emitPtxLoadGlobalToF32(os, spec.xArg.dtype, vReg.c_str(), "%rd_xRow", kBase * xB);
+    os << "  mul.rn.f32 %f_sq, " << vReg << ", " << vReg << ";\n"
+       << "  add.rn.f32 %f_sum, %f_sum, %f_sq;\n"
+       << "L_HC_LOAD_END_" << k << ":\n";
+  }
+
+  for (int off = 16; off >= 1; off >>= 1) {
+    os << "  shfl.sync.down.b32 %f_shfl, %f_sum, " << off << ", 31, 0xffffffff;\n"
+       << "  add.rn.f32 %f_sum, %f_sum, %f_shfl;\n";
+  }
+  if (numWarps == 1) {
+    os << "  shfl.sync.idx.b32 %f_tot, %f_sum, 0, 31, 0xffffffff;\n";
+  } else {
+    os << "  shr.u32 %r_warp, %r_tid, 5;\n"
+       << "  and.b32 %r_lane, %r_tid, 31;\n"
+       << "  setp.eq.u32 %p_l0, %r_lane, 0;\n"
+       << "  mov.u32 %r_s, sWarp;\n"
+       << "  @!%p_l0 bra L_HC_SKIP_STORE;\n"
+       << "  mad.lo.u32 %r_col, %r_warp, 4, %r_s;\n"
+       << "  st.shared.f32 [%r_col], %f_sum;\n"
+       << "L_HC_SKIP_STORE:\n"
+       << "  bar.sync 0;\n";
+    for (int w = 0; w < numWarps; ++w) {
+      os << "  ld.shared.f32 %w" << w << ", [%r_s + " << (w * 4) << "];\n";
+    }
+    for (int off = numWarps / 2; off >= 1; off >>= 1) {
+      for (int w = 0; w < off; ++w) {
+        os << "  add.rn.f32 %w" << w << ", %w" << w << ", %w" << (w + off) << ";\n";
+      }
+    }
+    os << "  mov.f32 %f_tot, %w0;\n";
+  }
+
+  os << "  div.rn.f32 %f_tmp, %f_tot, " << colsHex << ";\n"
+     << "  add.rn.f32 %f_tmp, %f_tmp, " << epsHex << ";\n"
+     << "  sqrt.rn.f32 %f_tmp, %f_tmp;\n"
+     << "  div.rn.f32 %f_inv, 0f3F800000, %f_tmp;\n";
+
+  for (int k = 0; k < iters; ++k) {
+    const std::string vReg = "%v" + std::to_string(k);
+    const int kBase = k * spec.blockThreads;
+    const bool isTail = (k >= fullIters);
+    if (isTail) {
+      os << "  add.u32 %r_col, %r_tid, " << kBase << ";\n"
+         << "  setp.lt.u32 %p_in, %r_col, " << spec.cols << ";\n"
+         << "  @!%p_in bra L_HC_STORE_END_" << k << ";\n";
+    }
+    os << "  mul.rn.f32 %f_tmp, " << vReg << ", %f_inv;\n";
+    if (spec.hasGamma) {
+      emitPtxLoadGlobalToF32(os, spec.gammaArg.dtype, "%f_mul", "%rd_G", kBase * gB);
+      os << "  mul.rn.f32 %f_tmp, %f_tmp, %f_mul;\n";
+    }
+    if (spec.hasScale) {
+      emitPtxLoadGlobalToF32(os, spec.scaleArg.dtype, "%f_mul", "%rd_scRow", kBase * scB);
+      os << "  mul.rn.f32 %f_tmp, %f_tmp, %f_mul;\n";
+    }
+    if (spec.writeFp32Out) {
+      emitStoreOff(os, DataType::FLOAT32, "%rd_ofRow", kBase * 4, "%f_tmp");
+    }
+    if (spec.writeCastOut) {
+      emitStoreOff(os, spec.castOutArg.dtype, "%rd_ocRow", kBase * cB, "%f_tmp");
+    }
+    if (isTail) {
+      os << "L_HC_STORE_END_" << k << ":\n";
+    }
+  }
+  os << "  ret;\n"
+     << "}\n";
+
+  out = TritonIRModule{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = std::move(args);
+  out.numWarps = numWarps;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(spec.rows);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(spec.blockThreads);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = useWideIndex;
+  out.sharedMemBytes = 0;
+  return true;
+}
+
+bool emitCudaHcMixReduceMeanPtx(const CudaHcMixReduceMeanSpec& spec,
+                                const std::string& kernelPrefix,
+                                TritonIRModule& out) {
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  const char* ptxIsa = jitPtxIsaForSm(smVersion);
+  if (smVersion < 70 || ptxIsa == nullptr) return false;
+  if (spec.outerN < 1 || spec.redCols < 2 || spec.redCols > 32 || spec.innerStride < 1) return false;
+  const int64_t rows = spec.outerN * spec.innerStride;
+  if (rows < 1 || rows > 2147483647LL) return false;
+  if (!cudaFusedSupportedStorage(spec.xArg.dtype, smVersion) ||
+      !cudaFusedSupportedStorage(spec.gateArg.dtype, smVersion) ||
+      !cudaFusedSupportedStorage(spec.outArg.dtype, smVersion)) {
+    return false;
+  }
+
+  const int xB = cudaDirectElemBytes(spec.xArg.dtype);
+  const int gB = cudaDirectElemBytes(spec.gateArg.dtype);
+  const int oB = cudaDirectElemBytes(spec.outArg.dtype);
+  const int blockX = (rows >= 256) ? 256 : ((rows >= 128) ? 128 : 64);
+  const int64_t gridX = (rows + blockX - 1) / blockX;
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  const int64_t xRedStepBytes = spec.innerStride * xB;
+  const int64_t gRedStepBytes = spec.innerStride * gB;
+  const bool unrollDirect = spec.redCols <= 16 &&
+                            (xRedStepBytes * (spec.redCols - 1)) <= 32767LL &&
+                            (gRedStepBytes * (spec.redCols - 1)) <= 32767LL;
+
+  std::vector<const PtxLibmFunction*> libmFns;
+  libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::EXP, false));
+  const std::string libmPtx = ptxLibmBundleOrThrow(smVersion, ptxIsa, libmFns);
+  const std::string kName = kernelPrefix + "_s0_hc_mix_mean";
+
+  std::ostringstream os;
+  os << ".version " << ptxIsa << "\n"
+     << ".target sm_" << smVersion << "\n"
+     << ".address_size 64\n\n"
+     << libmPtx << "\n"
+     << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 argTable,\n"
+     << "  .param .u32 nElements,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << blockX << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_oob, %p_loop, %p_c;\n"
+     << "  .reg .b16 %h_tmp, %h_out;\n"
+     << "  .reg .u32 %r_tid, %r_ctaid, %r_bf, %r_k;\n"
+     << "  .reg .u64 %rd_tbl, %rd_X, %rd_G, %rd_O, %rd_idx, %rd_outer, %rd_inner, %rd_base, %rd_xp, %rd_gp, %rd_op, %rd_tmp;\n"
+     << "  .reg .f32 %f_acc, %f_x, %f_g, %f_t0, %f_t1, %f_sig, %f_prod;\n"
+     << "  ld.param.u64 %rd_tbl, [argTable];\n"
+     << "  ld.global.u64 %rd_X, [%rd_tbl + 0];\n"
+     << "  ld.global.u64 %rd_G, [%rd_tbl + 8];\n"
+     << "  ld.global.u64 %rd_O, [%rd_tbl + 16];\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  mov.u32 %r_ctaid, %ctaid.x;\n"
+     << "  cvt.u64.u32 %rd_idx, %r_tid;\n"
+     << "  mad.wide.u32 %rd_idx, %r_ctaid, " << blockX << ", %rd_idx;\n"
+     << "  setp.ge.u64 %p_oob, %rd_idx, " << rows << ";\n"
+     << "  @%p_oob bra EXIT;\n";
+
+  int innerShift = 0;
+  if (spec.innerStride == 1) {
+    os << "  mul.lo.u64 %rd_base, %rd_idx, " << spec.redCols << ";\n";
+  } else if (isPowerOfTwoPositive(spec.innerStride, innerShift)) {
+    os << "  shr.u64 %rd_outer, %rd_idx, " << innerShift << ";\n"
+       << "  and.b64 %rd_inner, %rd_idx, " << (spec.innerStride - 1) << ";\n"
+       << "  mad.lo.u64 %rd_base, %rd_outer, " << (spec.redCols * spec.innerStride) << ", %rd_inner;\n";
+  } else {
+    os << "  div.u64 %rd_outer, %rd_idx, " << spec.innerStride << ";\n"
+       << "  rem.u64 %rd_inner, %rd_idx, " << spec.innerStride << ";\n"
+       << "  mad.lo.u64 %rd_base, %rd_outer, " << (spec.redCols * spec.innerStride) << ", %rd_inner;\n";
+  }
+  os << "  mad.lo.u64 %rd_xp, %rd_base, " << xB << ", %rd_X;\n"
+     << "  mad.lo.u64 %rd_gp, %rd_base, " << gB << ", %rd_G;\n"
+     << "  mad.lo.u64 %rd_op, %rd_idx, " << oB << ", %rd_O;\n"
+     << "  mov.f32 %f_acc, 0f00000000;\n";
+
+  auto emitStep = [&](int xOff, int gOff) {
+    emitPtxLoadGlobalToF32(os, spec.xArg.dtype, "%f_x", "%rd_xp", xOff);
+    emitPtxLoadGlobalToF32(os, spec.gateArg.dtype, "%f_g", "%rd_gp", gOff);
+    os << "  neg.f32 %f_t0, %f_g;\n";
+    emitPtxClampNeg88Pos88(os, false, "%f_t0", "%f_t0");
+    emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::EXP, false, "%f_t0", "%f_t1");
+    os << "  add.rn.f32 %f_t1, 0f3f800000, %f_t1;\n"
+       << "  div.rn.f32 %f_sig, 0f3f800000, %f_t1;\n"
+       << "  mul.rn.f32 %f_prod, %f_x, %f_sig;\n"
+       << "  add.rn.f32 %f_acc, %f_acc, %f_prod;\n";
+  };
+
+  if (unrollDirect) {
+    for (int64_t k = 0; k < spec.redCols; ++k) {
+      emitStep(static_cast<int>(k * xRedStepBytes), static_cast<int>(k * gRedStepBytes));
+    }
+  } else {
+    os << "  mov.u32 %r_k, 0;\n"
+       << "RED_LOOP:\n";
+    emitStep(0, 0);
+    os << "  add.u64 %rd_xp, %rd_xp, " << xRedStepBytes << ";\n"
+       << "  add.u64 %rd_gp, %rd_gp, " << gRedStepBytes << ";\n"
+       << "  add.u32 %r_k, %r_k, 1;\n"
+       << "  setp.lt.u32 %p_loop, %r_k, " << spec.redCols << ";\n"
+       << "  @%p_loop bra RED_LOOP;\n";
+  }
+
+  int pow2Shift = 0;
+  if (isPowerOfTwoPositive(spec.redCols, pow2Shift)) {
+    os << "  mul.rn.f32 %f_acc, %f_acc, " << formatPtxF32Hex(1.0f / static_cast<float>(spec.redCols)) << ";\n";
+  } else {
+    os << "  div.rn.f32 %f_acc, %f_acc, " << formatPtxF32Hex(static_cast<float>(spec.redCols)) << ";\n";
+  }
+  emitPtxStoreGlobalFromF32(os, spec.outArg.dtype, "%rd_op", "%f_acc");
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  out = TritonIRModule{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = {spec.xArg, spec.gateArg, spec.outArg};
+  out.numWarps = blockX / 32;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = false;
+  out.sharedMemBytes = 0;
+  return true;
+}
+
+bool emitCudaHcCombinePtx(const CudaHcCombineSpec& spec,
+                          const std::string& kernelPrefix,
+                          TritonIRModule& out) {
+  if (TritonTargetTraits::currentTarget() != TritonGpuTarget::NVIDIA) return false;
+  const int smVersion = parseCudaSmVersion(TritonTargetTraits::currentArch());
+  const char* ptxIsa = jitPtxIsaForSm(smVersion);
+  if (smVersion < 70 || ptxIsa == nullptr) return false;
+  if (spec.outerN < 1 || spec.hc < 1 || spec.innerD < 1) return false;
+  const int64_t totalElems = spec.outerN * spec.hc * spec.innerD;
+  if (totalElems < 1 || totalElems > 2147483647LL) return false;
+  if (!cudaFusedSupportedStorage(spec.resArg.dtype, smVersion) ||
+      !cudaFusedSupportedStorage(spec.blkArg.dtype, smVersion) ||
+      !cudaFusedSupportedStorage(spec.outArg.dtype, smVersion)) {
+    return false;
+  }
+  if (spec.hasInject && !cudaFusedSupportedStorage(spec.injArg.dtype, smVersion)) return false;
+
+  const int rB = cudaDirectElemBytes(spec.resArg.dtype);
+  const int bB = cudaDirectElemBytes(spec.blkArg.dtype);
+  const int iB = spec.hasInject ? cudaDirectElemBytes(spec.injArg.dtype) : 4;
+  const int oB = cudaDirectElemBytes(spec.outArg.dtype);
+
+  const bool useVec4 = ((spec.innerD % 4) == 0);
+  const int64_t dUnits = useVec4 ? (spec.innerD / 4) : spec.innerD;
+  const int64_t totalUnits = spec.outerN * spec.hc * dUnits;
+  const int blockX = (totalUnits >= 128) ? 64 : 32;
+  const int64_t gridX = (totalUnits + blockX - 1) / blockX;
+  if (gridX < 1 || gridX > 2147483647LL) return false;
+
+  std::vector<TritonKernelArg> args;
+  args.push_back(spec.resArg);
+  args.push_back(spec.blkArg);
+  int injIdx = -1;
+  if (spec.hasInject) {
+    injIdx = static_cast<int>(args.size());
+    args.push_back(spec.injArg);
+  }
+  const int outIdx = static_cast<int>(args.size());
+  args.push_back(spec.outArg);
+
+  std::string libmPtx;
+  if (spec.hasInject && !spec.injectPreScaled) {
+    std::vector<const PtxLibmFunction*> libmFns;
+    libmFns.push_back(&ptxLibmFunctionFor(sd::kernelspec::ExprOp::EXP, false));
+    libmPtx = ptxLibmBundleOrThrow(smVersion, ptxIsa, libmFns);
+  }
+  const std::string kName = kernelPrefix + "_s0_hc_combine";
+
+  std::ostringstream os;
+  os << ".version " << ptxIsa << "\n"
+     << ".target sm_" << smVersion << "\n"
+     << ".address_size 64\n\n";
+  if (!libmPtx.empty()) {
+    os << libmPtx << "\n";
+  }
+  os << ".visible .entry " << kName << "(\n"
+     << "  .param .u64 argTable,\n"
+     << "  .param .u32 nElements,\n"
+     << "  .param .u64 param_scratch,\n"
+     << "  .param .u64 param_profile\n"
+     << ")\n"
+     << ".reqntid " << blockX << ", 1, 1\n"
+     << "{\n"
+     << "  .reg .pred %p_oob, %p_vec, %p_c;\n"
+     << "  .reg .b16 %h_tmp, %h_out, %h_lo, %h_hi;\n"
+     << "  .reg .u32 %r_tid, %r_ctaid, %r_bf, %vu0, %vu1;\n"
+     << "  .reg .u64 %rd_tbl, %rd_R, %rd_B, %rd_O, %rd_idx, %rd_row, %rd_d, %rd_outer, %rd_blkIdx, %rd_rp, %rd_bp, %rd_op, %rd_tmp;\n";
+  if (spec.hasInject) {
+    os << "  .reg .u64 %rd_I, %rd_ip;\n";
+  }
+  os << "  .reg .f32 %fr0, %fr1, %fr2, %fr3, %fb0, %fb1, %fb2, %fb3, %fo0, %fo1, %fo2, %fo3, %f_w, %f_t0, %f_t1;\n"
+     << "  ld.param.u64 %rd_tbl, [argTable];\n"
+     << "  ld.global.u64 %rd_R, [%rd_tbl + 0];\n"
+     << "  ld.global.u64 %rd_B, [%rd_tbl + 8];\n";
+  if (spec.hasInject) {
+    os << "  ld.global.u64 %rd_I, [%rd_tbl + " << (injIdx * 8) << "];\n";
+  }
+  os << "  ld.global.u64 %rd_O, [%rd_tbl + " << (outIdx * 8) << "];\n"
+     << "  mov.u32 %r_tid, %tid.x;\n"
+     << "  mov.u32 %r_ctaid, %ctaid.x;\n"
+     << "  cvt.u64.u32 %rd_idx, %r_tid;\n"
+     << "  mad.wide.u32 %rd_idx, %r_ctaid, " << blockX << ", %rd_idx;\n"
+     << "  setp.ge.u64 %p_oob, %rd_idx, " << totalUnits << ";\n"
+     << "  @%p_oob bra EXIT;\n";
+
+  int dShift = 0;
+  if (dUnits == 1) {
+    os << "  mov.u64 %rd_row, %rd_idx;\n"
+       << "  mov.u64 %rd_d, 0;\n";
+  } else if (isPowerOfTwoPositive(dUnits, dShift)) {
+    os << "  shr.u64 %rd_row, %rd_idx, " << dShift << ";\n"
+       << "  and.b64 %rd_d, %rd_idx, " << (dUnits - 1) << ";\n";
+  } else {
+    os << "  div.u64 %rd_row, %rd_idx, " << dUnits << ";\n"
+       << "  rem.u64 %rd_d, %rd_idx, " << dUnits << ";\n";
+  }
+
+  int hcShift = 0;
+  if (spec.hc == 1) {
+    os << "  mov.u64 %rd_outer, %rd_row;\n";
+  } else if (isPowerOfTwoPositive(spec.hc, hcShift)) {
+    os << "  shr.u64 %rd_outer, %rd_row, " << hcShift << ";\n";
+  } else {
+    os << "  div.u64 %rd_outer, %rd_row, " << spec.hc << ";\n";
+  }
+  os << "  mad.lo.u64 %rd_blkIdx, %rd_outer, " << dUnits << ", %rd_d;\n";
+
+  if (spec.hasInject) {
+    os << "  mad.lo.u64 %rd_ip, %rd_row, " << iB << ", %rd_I;\n";
+    emitPtxLoadGlobalToF32(os, spec.injArg.dtype, "%f_w", "%rd_ip", 0);
+    if (!spec.injectPreScaled) {
+      os << "  neg.f32 %f_t0, %f_w;\n";
+      emitPtxClampNeg88Pos88(os, false, "%f_t0", "%f_t0");
+      emitPtxLibmUnaryCall(os, sd::kernelspec::ExprOp::EXP, false, "%f_t0", "%f_t1");
+      os << "  add.rn.f32 %f_t1, 0f3f800000, %f_t1;\n"
+         << "  div.rn.f32 %f_w, 0f3f800000, %f_t1;\n";
+      if (spec.injScale != 1.0f) {
+        os << "  mul.rn.f32 %f_w, %f_w, " << ptxHexF32(spec.injScale) << ";\n";
+      }
+    }
+  }
+
+  if (useVec4) {
+    os << "  mad.lo.u64 %rd_rp, %rd_idx, " << (4 * rB) << ", %rd_R;\n"
+       << "  mad.lo.u64 %rd_bp, %rd_blkIdx, " << (4 * bB) << ", %rd_B;\n"
+       << "  mad.lo.u64 %rd_op, %rd_idx, " << (4 * oB) << ", %rd_O;\n"
+       << "  and.b64 %rd_tmp, %rd_rp, " << (4 * rB - 1) << ";\n"
+       << "  setp.eq.u64 %p_vec, %rd_tmp, 0;\n"
+       << "  and.b64 %rd_tmp, %rd_bp, " << (4 * bB - 1) << ";\n"
+       << "  setp.eq.and.u64 %p_vec, %rd_tmp, 0, %p_vec;\n"
+       << "  and.b64 %rd_tmp, %rd_op, " << (4 * oB - 1) << ";\n"
+       << "  setp.eq.and.u64 %p_vec, %rd_tmp, 0, %p_vec;\n"
+       << "  @!%p_vec bra SCALAR_VEC4;\n";
+    emitPtxElemLoadVec4F32(os, spec.resArg.dtype, "%rd_rp", "%fr0", "%fr1", "%fr2", "%fr3");
+    emitPtxElemLoadVec4F32(os, spec.blkArg.dtype, "%rd_bp", "%fb0", "%fb1", "%fb2", "%fb3");
+    for (int j = 0; j < 4; ++j) {
+      if (spec.hasInject) {
+        os << "  mul.rn.f32 %f_t0, %fb" << j << ", %f_w;\n"
+           << "  add.rn.f32 %fo" << j << ", %fr" << j << ", %f_t0;\n";
+      } else {
+        os << "  add.rn.f32 %fo" << j << ", %fr" << j << ", %fb" << j << ";\n";
+      }
+    }
+    emitPtxElemStoreVec4F32(os, spec.outArg.dtype, "%rd_op", "%fo0", "%fo1", "%fo2", "%fo3");
+    os << "  bra EXIT;\n"
+       << "SCALAR_VEC4:\n";
+    for (int j = 0; j < 4; ++j) {
+      emitPtxLoadGlobalToF32(os, spec.resArg.dtype, "%fr0", "%rd_rp", j * rB);
+      emitPtxLoadGlobalToF32(os, spec.blkArg.dtype, "%fb0", "%rd_bp", j * bB);
+      if (spec.hasInject) {
+        os << "  mul.rn.f32 %f_t0, %fb0, %f_w;\n"
+           << "  add.rn.f32 %fo0, %fr0, %f_t0;\n";
+      } else {
+        os << "  add.rn.f32 %fo0, %fr0, %fb0;\n";
+      }
+      if (j > 0) {
+        os << "  add.u64 %rd_tmp, %rd_op, " << (j * oB) << ";\n";
+        emitPtxStoreGlobalFromF32(os, spec.outArg.dtype, "%rd_tmp", "%fo0");
+      } else {
+        emitPtxStoreGlobalFromF32(os, spec.outArg.dtype, "%rd_op", "%fo0");
+      }
+    }
+  } else {
+    os << "  mad.lo.u64 %rd_rp, %rd_idx, " << rB << ", %rd_R;\n"
+       << "  mad.lo.u64 %rd_bp, %rd_blkIdx, " << bB << ", %rd_B;\n"
+       << "  mad.lo.u64 %rd_op, %rd_idx, " << oB << ", %rd_O;\n";
+    emitPtxLoadGlobalToF32(os, spec.resArg.dtype, "%fr0", "%rd_rp", 0);
+    emitPtxLoadGlobalToF32(os, spec.blkArg.dtype, "%fb0", "%rd_bp", 0);
+    if (spec.hasInject) {
+      os << "  mul.rn.f32 %f_t0, %fb0, %f_w;\n"
+         << "  add.rn.f32 %fo0, %fr0, %f_t0;\n";
+    } else {
+      os << "  add.rn.f32 %fo0, %fr0, %fb0;\n";
+    }
+    emitPtxStoreGlobalFromF32(os, spec.outArg.dtype, "%rd_op", "%fo0");
+  }
+  os << "EXIT:\n"
+     << "  ret;\n"
+     << "}\n";
+
+  out = TritonIRModule{};
+  out.mlirModule = nullptr;
+  out.mlirContext = nullptr;
+  out.directPtx = os.str();
+  out.kernelName = kName;
+  out.args = std::move(args);
+  out.numWarps = blockX / 32;
+  out.numStages = 1;
+  out.gridX = static_cast<unsigned int>(gridX);
+  out.gridY = 1;
+  out.gridZ = 1;
+  out.blockX = static_cast<unsigned int>(blockX);
+  out.blockY = 1;
+  out.blockZ = 1;
+  out.valid = true;
+  out.useIndirectArgs = true;
+  out.useWideIndex = false;
+  out.sharedMemBytes = 0;
+  return true;
+}
+#endif
+
 }  // namespace graph
 }  // namespace sd
 

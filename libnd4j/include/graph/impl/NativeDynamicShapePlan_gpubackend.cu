@@ -2438,20 +2438,23 @@ static ReplaySchedule buildCompositeReplaySchedule(const GraphSegment& seg,
  // group whenever it is flanked by live gaps, causing COMPOSITE_CAPTURE_FAILED.
  auto isAllCaptureElidedIsland = [&](int startSlot, int endSlot) -> bool {
    if (seg.compilationAudit.empty() || startSlot > endSlot) return false;
-   bool sawElidedMetadata = false;
+   bool sawElided = false;
    for (int s = startSlot; s <= endSlot; ++s) {
-     if (slots[s].frozenConstantSlot()) continue;
      const int auditOff = s - seg.def.startSlot;
-     if (auditOff < 0 ||
-         static_cast<size_t>(auditOff) >= seg.compilationAudit.size() ||
-         seg.compilationAudit[static_cast<size_t>(auditOff)].slotIndex != s ||
-         seg.compilationAudit[static_cast<size_t>(auditOff)].reason !=
-             "capture-elided dead shape-metadata slot") {
-       return false;
+     if (auditOff >= 0 &&
+         static_cast<size_t>(auditOff) < seg.compilationAudit.size() &&
+         seg.compilationAudit[static_cast<size_t>(auditOff)].slotIndex == s &&
+         (seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
+              "capture-elided dead shape-metadata slot" ||
+          seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
+              "capture-elided frozen constant slot")) {
+       sawElided = true;
+       continue;
      }
-     sawElidedMetadata = true;
+     if (slots[s].frozenConstantSlot()) continue;
+     return false;
    }
-   return sawElidedMetadata;
+   return sawElided;
  };
 
  for (int slot = seg.def.startSlot; slot <= seg.def.endSlot + 1; slot++) {
@@ -7206,8 +7209,10 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                        auditOff >= 0 &&
                        static_cast<size_t>(auditOff) < seg.compilationAudit.size() &&
                        seg.compilationAudit[static_cast<size_t>(auditOff)].slotIndex == s &&
-                       seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
-                           "capture-elided dead shape-metadata slot";
+                       (seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
+                            "capture-elided dead shape-metadata slot" ||
+                        seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
+                            "capture-elided frozen constant slot");
                    if (isCaptureElidedMetadata) {
                      ::sd::cuda::CaptureAuditEntry elidedEntry;
                      elidedEntry.slotIndex = s;
@@ -7927,8 +7932,10 @@ Status NativeDynamicShapePlan::segDispatchCaptureOrDirect(
                   auditOff >= 0 &&
                   static_cast<size_t>(auditOff) < seg.compilationAudit.size() &&
                   seg.compilationAudit[static_cast<size_t>(auditOff)].slotIndex == s &&
-                  seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
-                      "capture-elided dead shape-metadata slot";
+                  (seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
+                       "capture-elided dead shape-metadata slot" ||
+                   seg.compilationAudit[static_cast<size_t>(auditOff)].reason ==
+                       "capture-elided frozen constant slot");
               if (isCaptureElidedMetadata) {
                 ::sd::cuda::CaptureAuditEntry elidedEntry;
                 elidedEntry.slotIndex = s;

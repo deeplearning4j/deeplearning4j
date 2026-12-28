@@ -41,6 +41,7 @@
 #include <graph/gpu/TritonSegmentPlanner.h>
 #include <graph/kernelspec/CompactionTemplates.h>
 #include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/ProgramIdioms.h>
 #include <graph/dispatch/ArtifactCacheWitness.h>
 #include <graph/kernelspec/RowDispatch.h>
 #include <graph/kernelspec/VendorTensorLayout.h>
@@ -321,6 +322,8 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
     // repeated in place.
     std::vector<size_t> launchOrder;
     kernelspec::DispatchKernel rangeKernel;
+    bool hasCustomStage = false;
+    TritonIRModule customStage;
     std::string failure;
   };
 
@@ -544,7 +547,1316 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
       planCompileSegment(slots, seg.def.startSlot, seg.def.endSlot, totalSlots, requestedOutputSlotIndices,
                         numRequestedOutputs, externalInputs, numExternalInputs, compileSlots, totalOutputSlots,
                         admission, limits, target);
-  for (TritonPlannedStep& step : steps) {
+
+#if defined(SD_CUDA)
+  // CUDA-only cross-VIEW_TICK direct-PTX super-kernel fusion pass:
+  // Collapses Hyper-Connections / FP32-accum patterns that RowDispatchRange cannot
+  // chain solely because zero-copy VIEW_TICK reshapes or shape-metadata slots sit
+  // between them (or because NORM + MAP/CAST has no cross-range staged producer):
+  //   A) [cast(BF16/FP16->FP32)] + rms_norm + [mul(scale)] + [reshape + cast(FP32->BF16/FP16)]
+  //   B) sigmoid(gate) + [reshape] + mul(x, gate) + reduce_mean(axis) + [cast]
+  //   C) cast(res) + [reshape] + cast(blk) + [sigmoid(inj)*s + reshape] + [mul +] add + [reshape] + cast(out)
+  // Every absorbed intermediate/view is verified against whole-graph use counts so
+  // nothing escaping [spanFirst..spanLast] is ever dropped, and input/output buffers
+  // are verified alias-free.
+  std::vector<size_t> fusedStepNext(steps.size(), 0);
+  std::vector<CompileRange> fusedStepRange(steps.size());
+  std::vector<uint8_t> stepConsumedByFusion(steps.size(), 0);
+  if (fusionEnabled && !seg.def.allFrozenConstants && totalSlots > 0 && totalOutputSlots > 0 &&
+      compileSlots != nullptr && requestedOutputSlotIndices != nullptr && numRequestedOutputs > 0 &&
+      !env.tritonKernelOverride() && steps.size() >= 2) {
+    std::vector<uint8_t> isReqOut(static_cast<size_t>(totalOutputSlots), 0);
+    for (int ri = 0; ri < numRequestedOutputs; ++ri) {
+      const int oi = requestedOutputSlotIndices[ri];
+      if (oi >= 0 && oi < totalOutputSlots) isReqOut[static_cast<size_t>(oi)] = 1;
+    }
+    std::vector<int> outProducer(static_cast<size_t>(totalOutputSlots), -1);
+    std::vector<int> outMinUse(static_cast<size_t>(totalOutputSlots), totalSlots);
+    std::vector<int> outMaxUse(static_cast<size_t>(totalOutputSlots), -1);
+    std::vector<int> outUseCount(static_cast<size_t>(totalOutputSlots), 0);
+    for (int s = 0; s < totalSlots; ++s) {
+      const NativeSlot& sl = slots[s];
+      if (sl.wiring.outputSlotIndices != nullptr) {
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int oi = sl.wiring.outputSlotIndices[o];
+          if (oi >= 0 && oi < totalOutputSlots) outProducer[static_cast<size_t>(oi)] = s;
+        }
+      }
+      if (sl.wiring.inputSourceIndices != nullptr) {
+        for (int ii = 0; ii < sl.wiring.numInputs; ++ii) {
+          const int src = sl.wiring.inputSourceIndices[ii];
+          if (src >= 0 && src < totalOutputSlots) {
+            auto idx = static_cast<size_t>(src);
+            if (s < outMinUse[idx]) outMinUse[idx] = s;
+            if (s > outMaxUse[idx]) outMaxUse[idx] = s;
+            outUseCount[idx]++;
+          }
+        }
+      }
+    }
+
+    auto allConsumersInSpan = [&](int outSlot, int spanFirst, int spanLast) -> bool {
+      if (outSlot < 0 || outSlot >= totalOutputSlots) return false;
+      const auto idx = static_cast<size_t>(outSlot);
+      if (isReqOut[idx]) return false;
+      if (outUseCount[idx] == 0) return true;
+      return outMinUse[idx] >= spanFirst && outMaxUse[idx] <= spanLast;
+    };
+
+    auto isProducerBeforeSpan = [&](int id, int spanFirst) -> bool {
+      if (id < 0) return true;  // external input / weight
+      if (id >= totalOutputSlots) return false;
+      const int prod = outProducer[static_cast<size_t>(id)];
+      return prod < spanFirst;
+    };
+
+    auto isContigCOperand = [](const kernelspec::SlotOperand& op) -> bool {
+      if (op.liveType != DataType::UNKNOWN || op.shape.empty() || op.shape.size() != op.strides.size()) return false;
+      LongType expected = 1;
+      for (int d = static_cast<int>(op.shape.size()) - 1; d >= 0; --d) {
+        const LongType dim = op.shape[static_cast<size_t>(d)];
+        if (dim < 1) return false;
+        if (dim > 1 && op.strides[static_cast<size_t>(d)] != expected) return false;
+        expected *= dim;
+      }
+      return true;
+    };
+
+    auto shapeProduct = [](const std::vector<LongType>& sh) -> int64_t {
+      if (sh.empty()) return -1;
+      int64_t p = 1;
+      for (LongType d : sh) {
+        if (d < 1) return -1;
+        p *= static_cast<int64_t>(d);
+      }
+      return p;
+    };
+
+    auto makeArgFromOperand = [&](const kernelspec::SlotOperand& op, bool isOut, TritonKernelArg& dst) -> bool {
+      if (!isContigCOperand(op) || op.id == kernelspec::SlotOperand::kUnwiredOperand) return false;
+      dst = TritonKernelArg{};
+      dst.kind = TritonKernelArg::Kind::TENSOR;
+      dst.slotIndex = static_cast<int>(op.id);
+      dst.isOutput = isOut;
+      dst.dtype = op.type;
+      dst.liveType = DataType::UNKNOWN;
+      dst.shapeKnown = true;
+      dst.shape = op.shape;
+      dst.strides = op.strides;
+      dst.requiredAlignment = 1;
+      return true;
+    };
+
+    auto isArrContigC = [](const NDArray* arr) -> bool {
+      if (arr == nullptr || !arr->hasValidShapeInfo() || arr->rankOf() < 1) return false;
+      const int r = arr->rankOf();
+      const LongType* sh = arr->shapeOf();
+      const LongType* st = arr->stridesOf();
+      LongType expected = 1;
+      for (int d = r - 1; d >= 0; --d) {
+        if (sh[d] < 1) return false;
+        if (sh[d] > 1 && st[d] != expected) return false;
+        expected *= sh[d];
+      }
+      return true;
+    };
+
+    auto makeArgFromId = [&](int id, bool isOut, TritonKernelArg& dst) -> bool {
+      NDArray* arr = planSourceArray(id, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+      if (!isArrContigC(arr)) {
+        return false;
+      }
+      dst = TritonKernelArg{};
+      dst.kind = TritonKernelArg::Kind::TENSOR;
+      dst.slotIndex = id;
+      dst.isOutput = isOut;
+      dst.dtype = arr->dataType();
+      dst.liveType = DataType::UNKNOWN;
+      dst.shapeKnown = true;
+      const int rank = arr->rankOf();
+      dst.shape.resize(static_cast<size_t>(rank));
+      for (int d = 0; d < rank; ++d) {
+        dst.shape[static_cast<size_t>(d)] = arr->sizeAt(d);
+      }
+      dst.strides.resize(dst.shape.size(), 1);
+      LongType stride = 1;
+      for (int d = static_cast<int>(dst.shape.size()) - 1; d >= 0; --d) {
+        dst.strides[static_cast<size_t>(d)] = stride;
+        stride *= dst.shape[static_cast<size_t>(d)];
+      }
+      dst.requiredAlignment = 1;
+      return true;
+    };
+
+    auto isPureContigViewSlot = [&](int slotIdx, int& inSrcOut, int& outSlotOut) -> bool {
+      const NativeSlot& s = slots[slotIdx];
+      if (s.flags.inPlaceFused || s.flags.isDynamicShape || s.hasDynamicOutputSize() ||
+          s.requiresLiveHostExecution() || s.hasOpTrait(sd::ops::OP_TRAIT_SLICE) ||
+          s.hasOpTrait(sd::ops::OP_TRAIT_BACKWARD) ||
+          s.wiring.numOutputs != 1 || s.wiring.numInputs < 1 ||
+          s.wiring.outputSlotIndices == nullptr || s.wiring.inputSourceIndices == nullptr) {
+        return false;
+      }
+      const bool isIdentityAlias = !s.hasValueDependentShape() && s.isIdentityOp();
+      if (!isIdentityAlias) {
+        if (!s.slotPhase.isViewProducer || !s.aliasesInput() || !s.shapeCacheValid() ||
+            s.shapeCache.cachedOutputShapes.empty() || s.shapeCache.cachedOutputShapes[0] == nullptr) {
+          return false;
+        }
+        auto* opDesc = s.ident.op != nullptr ? s.ident.op->getOpDescriptor() : nullptr;
+        if (opDesc != nullptr && opDesc->getViewOffsetFn() != nullptr) return false;
+      }
+      const int outIdx = s.wiring.outputSlotIndices[0];
+      const int inSrc = s.wiring.inputSourceIndices[0];
+      if (outIdx < 0 || outIdx >= totalOutputSlots) return false;
+      NDArray* outArr = compileSlots[outIdx];
+      NDArray* inArr = planSourceArray(inSrc, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+      if (outArr == nullptr || inArr == nullptr ||
+          outArr->dataBuffer() == nullptr || inArr->dataBuffer() == nullptr ||
+          outArr->dataBuffer() != inArr->dataBuffer() ||
+          outArr->offset() != inArr->offset() ||
+          outArr->dataType() != inArr->dataType() ||
+          outArr->lengthOf() != inArr->lengthOf() ||
+          !isArrContigC(outArr) || !isArrContigC(inArr)) {
+        return false;
+      }
+      inSrcOut = inSrc;
+      outSlotOut = outIdx;
+      return true;
+    };
+
+    auto isFrozenSlotValidHere = [&](int slotIdx) -> bool {
+      const NativeSlot& sl = slots[slotIdx];
+      if (!sl.frozenConstantSlot() || sl.hasDynamicOutputSize()) return false;
+      if (sl.deadFrozenIntermediate) return true;
+      for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+        const int si = sl.wiring.outputSlotIndices[o];
+        if (si < 0 || si >= totalOutputSlots || compileSlots[si] == nullptr) return false;
+        NDArray* arr = compileSlots[si];
+        DataBuffer* db = arr->dataBuffer();
+        if (db == nullptr || db->isClosed()) return false;
+        if (!arr->isEmpty() && (db->special() == nullptr || !db->isSpecialActual())) return false;
+      }
+      return true;
+    };
+
+    auto isElidableMetaSlot = [&](int slotIdx) -> bool {
+      const NativeSlot& s = slots[slotIdx];
+      if (s.flags.inPlaceFused || s.flags.priorOutputInputs > 0 || s.runtimeRandomGenerator != nullptr ||
+          s.wiring.numOutputs <= 0 || s.wiring.outputSlotIndices == nullptr) {
+        return false;
+      }
+      const std::string& op = s.ident.opName;
+      if (op == "shape_of" || op == "size_at" || op == "rank" || op == "stack") return true;
+      if (op == "concat") {
+        for (int o = 0; o < s.wiring.numOutputs; ++o) {
+          const int oi = s.wiring.outputSlotIndices[o];
+          if (oi < 0 || oi >= totalOutputSlots || compileSlots[oi] == nullptr) return false;
+          const DataType dt = compileSlots[oi]->dataType();
+          if ((dt != DataType::INT32 && dt != DataType::INT64) || compileSlots[oi]->lengthOf() > 16) return false;
+        }
+        return true;
+      }
+      return false;
+    };
+
+    auto isTentativelyPassiveStep = [&](size_t stepIdx, std::unordered_map<int, int>& viewAliases) -> bool {
+      const TritonPlannedStep& st = steps[stepIdx];
+      for (int s = st.first; s <= st.last; ++s) {
+        int inSrc = 0, outSlot = 0;
+        if (isPureContigViewSlot(s, inSrc, outSlot)) {
+          viewAliases[outSlot] = inSrc;
+          continue;
+        }
+        if (isFrozenSlotValidHere(s)) continue;
+        if (isElidableMetaSlot(s)) continue;
+        return false;
+      }
+      return true;
+    };
+
+    auto resolveAlias = [](int id, const std::unordered_map<int, int>& viewAliases) -> int {
+      int cur = id;
+      for (int hops = 0; hops < 8; ++hops) {
+        auto it = viewAliases.find(cur);
+        if (it == viewAliases.end()) break;
+        cur = it->second;
+      }
+      return cur;
+    };
+
+    auto verifyPassiveStepsInSpan = [&](const std::vector<size_t>& passiveSteps, int spanFirst, int spanLast) -> bool {
+      for (size_t pi : passiveSteps) {
+        const TritonPlannedStep& st = steps[pi];
+        for (int s = st.first; s <= st.last; ++s) {
+          int inSrc = 0, outSlot = 0;
+          if (isPureContigViewSlot(s, inSrc, outSlot)) {
+            if (!allConsumersInSpan(outSlot, spanFirst, spanLast)) return false;
+            continue;
+          }
+          if (isFrozenSlotValidHere(s)) continue;
+          if (isElidableMetaSlot(s)) {
+            const NativeSlot& sl = slots[s];
+            for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+              if (!allConsumersInSpan(sl.wiring.outputSlotIndices[o], spanFirst, spanLast)) return false;
+            }
+            continue;
+          }
+          return false;
+        }
+      }
+      return true;
+    };
+
+    auto noBufferAliasHazard = [&](const std::vector<TritonKernelArg>& args) -> bool {
+      for (const auto& a : args) {
+        if (!a.isTensor() || a.isOutput) continue;
+        NDArray* inArr = planSourceArray(a.slotIndex, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+        if (inArr == nullptr || inArr->dataBuffer() == nullptr) return false;
+        for (const auto& b : args) {
+          if (!b.isTensor() || !b.isOutput) continue;
+          NDArray* outArr = planSourceArray(b.slotIndex, externalInputs, numExternalInputs, compileSlots, totalOutputSlots);
+          if (outArr == nullptr || outArr->dataBuffer() == nullptr) return false;
+          if (inArr->dataBuffer() == outArr->dataBuffer()) return false;
+        }
+      }
+      return true;
+    };
+
+    auto isSingleCast = [&](size_t idx, DataType& inDt, DataType& outDt, int& inId, int& outId,
+                            kernelspec::SlotOperand& inOpOut, kernelspec::SlotOperand& outOpOut) -> bool {
+      if (idx >= steps.size() || steps[idx].native || steps[idx].range.members.size() != 1) return false;
+      const kernelspec::RowDispatch& d = steps[idx].range.members[0];
+      if (d.kind != kernelspec::RowProgramKind::CAST || d.slot.opName != "cast" ||
+          d.layout.storageAction != kernelspec::LayoutStorageAction::LOGICAL ||
+          d.castPairs.size() != 1 || d.castPairs[0].source != 0 || !d.runtimeState.empty() ||
+          d.slot.inputs.size() != 1 || d.slot.outputs.size() != 1) {
+        return false;
+      }
+      if (!isContigCOperand(d.slot.inputs[0]) || !isContigCOperand(d.slot.outputs[0])) return false;
+      inDt = d.slot.inputs[0].type;
+      outDt = d.slot.outputs[0].type;
+      inId = static_cast<int>(d.slot.inputs[0].id);
+      outId = static_cast<int>(d.slot.outputs[0].id);
+      inOpOut = d.slot.inputs[0];
+      outOpOut = d.slot.outputs[0];
+      return true;
+    };
+
+    auto isSingleRmsNorm = [&](size_t idx) -> bool {
+      if (idx >= steps.size() || steps[idx].native || steps[idx].range.members.size() != 1) return false;
+      const kernelspec::RowDispatch& d = steps[idx].range.members[0];
+      if (!d.hasProgram() || d.kind != kernelspec::RowProgramKind::NORM || !d.runtimeState.empty() ||
+          d.row == nullptr || d.row->normExpansion != kernelspec::NormExpansion::RMS_NORM) {
+        return false;
+      }
+      const kernelspec::NormContract& c = d.norm;
+      if (!c.supported() || c.accumulatorType != DataType::FLOAT32 || c.convertsOperand() ||
+          !c.paramOutSlots.empty() || !c.outputShape.empty() || c.inputShape.empty() ||
+          c.scalars.empty() || c.params.size() > 1) {
+        return false;
+      }
+      const int rank = static_cast<int>(c.inputShape.size());
+      if (c.axes.size() != 1 || c.axes[0] != rank - 1 || c.count < 1 || c.count > 8192) return false;
+      return kernelspec::reduceBlockDefect(d.row->reduceBlock).empty();
+    };
+
+    auto advancePassive = [&](size_t cur, size_t maxSkips, std::vector<size_t>& passiveList,
+                              std::unordered_map<int, int>& viewAliases) -> size_t {
+      size_t p = cur;
+      size_t skipped = 0;
+      while (p < steps.size() && skipped < maxSkips) {
+        std::unordered_map<int, int> tmpAliases = viewAliases;
+        if (!isTentativelyPassiveStep(p, tmpAliases)) break;
+        viewAliases = std::move(tmpAliases);
+        passiveList.push_back(p);
+        ++p;
+        ++skipped;
+      }
+      return p;
+    };
+
+    int fusedCountA = 0, fusedCountB = 0, fusedCountC = 0;
+    for (size_t i = 0; i < steps.size(); ) {
+      if (steps[i].native) { ++i; continue; }
+
+      // ── Pattern A: [cast(BF16/FP16->FP32)] + rms_norm + [mul(scale)] + [reshape + cast(FP32->BF16/FP16)] ──
+      {
+        std::unordered_map<int, int> aliases;
+        std::vector<size_t> passive;
+        std::vector<size_t> computeSteps;
+        std::vector<int> internalDead;
+        size_t cur = i;
+        bool hasLeadCast = false;
+        int leadCastOutId = -1;
+        TritonKernelArg xArg{};
+        DataType cInDt = DataType::UNKNOWN, cOutDt = DataType::UNKNOWN;
+        int cInId = -1, cOutId = -1;
+        kernelspec::SlotOperand cInOp{}, cOutOp{};
+        if (isSingleCast(cur, cInDt, cOutDt, cInId, cOutId, cInOp, cOutOp) &&
+            (cInDt == DataType::BFLOAT16 || cInDt == DataType::HALF) && cOutDt == DataType::FLOAT32 &&
+            makeArgFromOperand(cInOp, false, xArg)) {
+          hasLeadCast = true;
+          leadCastOutId = cOutId;
+          computeSteps.push_back(cur);
+          cur = advancePassive(cur + 1, 8, passive, aliases);
+        }
+        if (isSingleRmsNorm(cur)) {
+          const kernelspec::RowDispatch& rmsD = steps[cur].range.members[0];
+          const kernelspec::NormContract& c = rmsD.norm;
+          const int xIn = kernelspec::dispatchInputOf(rmsD, c.dataSrc);
+          const int outOut = kernelspec::dispatchOutputOf(rmsD, c.outSlot);
+          bool rmsOk = (xIn >= 0 && outOut >= 0);
+          kernelspec::SlotOperand rmsXOp{}, rmsOutOp{};
+          if (rmsOk) {
+            rmsXOp = rmsD.slot.inputs[static_cast<size_t>(xIn)];
+            rmsOutOp = rmsD.slot.outputs[static_cast<size_t>(outOut)];
+            rmsOk = isContigCOperand(rmsXOp) && isContigCOperand(rmsOutOp) && rmsOutOp.type == DataType::FLOAT32;
+          }
+          if (rmsOk && hasLeadCast) {
+            const int resolved = resolveAlias(static_cast<int>(rmsXOp.id), aliases);
+            if (resolved != leadCastOutId || shapeProduct(rmsXOp.shape) != shapeProduct(cInOp.shape)) {
+              rmsOk = false;
+            } else {
+              internalDead.push_back(leadCastOutId);
+            }
+          } else if (rmsOk && !hasLeadCast) {
+            rmsOk = makeArgFromOperand(rmsXOp, false, xArg);
+          }
+
+          bool hasGamma = false;
+          TritonKernelArg gammaArg{};
+          if (rmsOk && c.params.size() == 1) {
+            const int gIn = kernelspec::dispatchInputOf(rmsD, c.params[0].src);
+            if (gIn < 0) {
+              rmsOk = false;
+            } else {
+              const auto& gOp = rmsD.slot.inputs[static_cast<size_t>(gIn)];
+              if (gOp.strides.size() != 1 || gOp.strides[0] != 1 || !makeArgFromOperand(gOp, false, gammaArg)) {
+                rmsOk = false;
+              } else {
+                hasGamma = true;
+              }
+            }
+          }
+
+          if (rmsOk) {
+            const int64_t cols = static_cast<int64_t>(c.count);
+            const int64_t totalE = shapeProduct(rmsOutOp.shape);
+            const int64_t rows = (cols > 0 && totalE > 0 && (totalE % cols) == 0) ? (totalE / cols) : -1;
+            const kernelspec::ReduceBlock rb = kernelspec::resolveReduceBlock(rmsD.row->reduceBlock, cols);
+            int blockThreads = rb.threads;
+            if (cols <= 32) blockThreads = 32;
+            else if (cols <= 64 && rb.threads >= 64) blockThreads = 64;
+            else if (cols <= 128 && rb.threads >= 128) blockThreads = 128;
+
+            if (rows >= 1 && rb.group == 32 && rb.blocks == 1 && blockThreads >= 32 && blockThreads <= 256 &&
+                (blockThreads & (blockThreads - 1)) == 0) {
+              computeSteps.push_back(cur);
+              size_t lastComputeIdx = cur;
+              int curFp32OutId = static_cast<int>(rmsOutOp.id);
+              kernelspec::SlotOperand curFp32OutOp = rmsOutOp;
+
+              // Optional mul(normed, wScale)
+              std::vector<size_t> passiveAfterRms = passive;
+              std::unordered_map<int, int> aliasesAfterRms = aliases;
+              size_t pMul = advancePassive(cur + 1, 8, passiveAfterRms, aliasesAfterRms);
+              bool hasScale = false;
+              TritonKernelArg scaleArg{};
+              int64_t scaleRows = 1;
+              if (pMul < steps.size() && !steps[pMul].native && steps[pMul].range.members.size() == 1) {
+                const kernelspec::RowDispatch& mulD = steps[pMul].range.members[0];
+                if (mulD.kind == kernelspec::RowProgramKind::MAP && mulD.slot.opName == "multiply" &&
+                    mulD.runtimeState.empty() && mulD.slot.inputs.size() == 2 && mulD.slot.outputs.size() == 1 &&
+                    mulD.compute == DataType::FLOAT32 && isContigCOperand(mulD.slot.outputs[0]) &&
+                    mulD.slot.outputs[0].type == DataType::FLOAT32 &&
+                    shapeProduct(mulD.slot.outputs[0].shape) == totalE) {
+                  const int in0 = resolveAlias(static_cast<int>(mulD.slot.inputs[0].id), aliasesAfterRms);
+                  const int in1 = resolveAlias(static_cast<int>(mulD.slot.inputs[1].id), aliasesAfterRms);
+                  int scOpIdx = -1;
+                  if (in0 == curFp32OutId && in1 != curFp32OutId) scOpIdx = 1;
+                  else if (in1 == curFp32OutId && in0 != curFp32OutId) scOpIdx = 0;
+                  if (scOpIdx >= 0) {
+                    const auto& scOp = mulD.slot.inputs[static_cast<size_t>(scOpIdx)];
+                    const int64_t scElems = shapeProduct(scOp.shape);
+                    if (isContigCOperand(scOp) && scElems >= cols && (scElems % cols) == 0) {
+                      const int64_t candScaleRows = scElems / cols;
+                      // Verify scale broadcasts cleanly across leading dims: last dim == cols,
+                      // and outer dims equal [1, ..., 1, candScaleRows] with rows % candScaleRows == 0.
+                      bool bcastOk = (scOp.shape.back() == cols) && (rows % candScaleRows == 0);
+                      if (bcastOk && scOp.shape.size() == rmsOutOp.shape.size()) {
+                        int64_t trail = 1;
+                        bool sawOne = false;
+                        for (int d = static_cast<int>(scOp.shape.size()) - 2; d >= 0; --d) {
+                          const int64_t sdDim = scOp.shape[static_cast<size_t>(d)];
+                          const int64_t outDim = rmsOutOp.shape[static_cast<size_t>(d)];
+                          if (!sawOne && sdDim == outDim) {
+                            trail *= sdDim;
+                          } else if (sdDim == 1) {
+                            sawOne = true;
+                          } else {
+                            bcastOk = false;
+                            break;
+                          }
+                        }
+                        if (trail != candScaleRows) bcastOk = false;
+                      } else if (scOp.shape.size() != 1 && scOp.shape.size() != 2) {
+                        bcastOk = false;
+                      }
+                      const int scResolvedId = resolveAlias(static_cast<int>(scOp.id), aliasesAfterRms);
+                      if (bcastOk && makeArgFromId(scResolvedId, false, scaleArg)) {
+                        hasScale = true;
+                        scaleRows = candScaleRows;
+                        internalDead.push_back(curFp32OutId);
+                        curFp32OutId = static_cast<int>(mulD.slot.outputs[0].id);
+                        curFp32OutOp = mulD.slot.outputs[0];
+                        passive = std::move(passiveAfterRms);
+                        aliases = std::move(aliasesAfterRms);
+                        computeSteps.push_back(pMul);
+                        lastComputeIdx = pMul;
+                      }
+                    }
+                  }
+                }
+              }
+
+              // Optional trailing [reshape +] cast(FP32 -> BF16/FP16)
+              std::vector<size_t> passiveAfterMul = passive;
+              std::unordered_map<int, int> aliasesAfterMul = aliases;
+              size_t pCast = advancePassive(lastComputeIdx + 1, 12, passiveAfterMul, aliasesAfterMul);
+              bool hasTrailCast = false;
+              TritonKernelArg castOutArg{};
+              DataType tcInDt = DataType::UNKNOWN, tcOutDt = DataType::UNKNOWN;
+              int tcInId = -1, tcOutId = -1;
+              kernelspec::SlotOperand tcInOp{}, tcOutOp{};
+              if (isSingleCast(pCast, tcInDt, tcOutDt, tcInId, tcOutId, tcInOp, tcOutOp) &&
+                  tcInDt == DataType::FLOAT32 && (tcOutDt == DataType::BFLOAT16 || tcOutDt == DataType::HALF) &&
+                  shapeProduct(tcOutOp.shape) == totalE &&
+                  resolveAlias(tcInId, aliasesAfterMul) == curFp32OutId &&
+                  makeArgFromOperand(tcOutOp, true, castOutArg)) {
+                hasTrailCast = true;
+                passive = std::move(passiveAfterMul);
+                aliases = std::move(aliasesAfterMul);
+                computeSteps.push_back(pCast);
+                lastComputeIdx = pCast;
+              }
+
+              if (computeSteps.size() >= 2) {
+                const int spanFirst = steps[i].first;
+                const int spanLast = steps[lastComputeIdx].last;
+                bool spanOk = verifyPassiveStepsInSpan(passive, spanFirst, spanLast);
+                for (int deadId : internalDead) {
+                  if (!allConsumersInSpan(deadId, spanFirst, spanLast)) { spanOk = false; break; }
+                }
+                if (spanOk) {
+                  if (!isProducerBeforeSpan(xArg.slotIndex, spanFirst)) spanOk = false;
+                  if (hasGamma && !isProducerBeforeSpan(gammaArg.slotIndex, spanFirst)) spanOk = false;
+                  if (hasScale && !isProducerBeforeSpan(scaleArg.slotIndex, spanFirst)) spanOk = false;
+                }
+                TritonKernelArg fp32OutArg{};
+                const bool needFp32Out = !hasTrailCast || !allConsumersInSpan(curFp32OutId, spanFirst, spanLast);
+                if (spanOk && needFp32Out && !makeArgFromOperand(curFp32OutOp, true, fp32OutArg)) {
+                  spanOk = false;
+                }
+                if (spanOk) {
+                  CudaGroupedRmsNormFusedSpec spec{};
+                  spec.xArg = xArg;
+                  spec.hasGamma = hasGamma;
+                  spec.gammaArg = gammaArg;
+                  spec.hasScale = hasScale;
+                  spec.scaleArg = scaleArg;
+                  spec.scaleRows = scaleRows;
+                  spec.writeFp32Out = needFp32Out;
+                  spec.fp32OutArg = fp32OutArg;
+                  spec.writeCastOut = hasTrailCast;
+                  spec.castOutArg = castOutArg;
+                  spec.rows = rows;
+                  spec.cols = cols;
+                  spec.blockThreads = blockThreads;
+                  spec.epsilon = static_cast<float>(c.scalars[0]);
+                  TritonIRModule mod{};
+                  if (emitCudaGroupedRmsNormFusedPtx(spec, "dsp", mod) && noBufferAliasHazard(mod.args)) {
+                    CompileRange cr;
+                    cr.first = spanFirst;
+                    cr.last = spanLast;
+                    for (size_t ci : computeSteps) {
+                      for (const auto& m : steps[ci].range.members) cr.members.push_back(m);
+                      for (int ms : steps[ci].range.memberSlots) cr.memberSlots.push_back(ms);
+                    }
+                    cr.hasCustomStage = true;
+                    cr.customStage = std::move(mod);
+                    fusedStepNext[i] = lastComputeIdx + 1;
+                    fusedStepRange[i] = std::move(cr);
+                    for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+                    fusedCountA++;
+                    i = lastComputeIdx + 1;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // ── Pattern B: sigmoid(gate) + [reshape] + mul(x, gate) + reduce_mean(axis) + [cast] ──
+      if (steps[i].range.members.size() == 1 &&
+          steps[i].range.members[0].kind == kernelspec::RowProgramKind::MAP &&
+          steps[i].range.members[0].slot.opName == "sigmoid" &&
+          steps[i].range.members[0].runtimeState.empty() &&
+          steps[i].range.members[0].slot.inputs.size() == 1 &&
+          steps[i].range.members[0].slot.outputs.size() == 1 &&
+          steps[i].range.members[0].compute == DataType::FLOAT32) {
+        const auto& sigInOp = steps[i].range.members[0].slot.inputs[0];
+        const auto& sigOutOp = steps[i].range.members[0].slot.outputs[0];
+        const int64_t totalE = shapeProduct(sigOutOp.shape);
+        TritonKernelArg gateArg{};
+        if (totalE > 0 && isContigCOperand(sigInOp) && isContigCOperand(sigOutOp) &&
+            makeArgFromOperand(sigInOp, false, gateArg)) {
+          std::unordered_map<int, int> aliases;
+          std::vector<size_t> passive;
+          size_t pMul = advancePassive(i + 1, 12, passive, aliases);
+          if (pMul < steps.size() && !steps[pMul].native && steps[pMul].range.members.size() == 1 &&
+              steps[pMul].range.members[0].kind == kernelspec::RowProgramKind::MAP &&
+              steps[pMul].range.members[0].slot.opName == "multiply" &&
+              steps[pMul].range.members[0].runtimeState.empty() &&
+              steps[pMul].range.members[0].slot.inputs.size() == 2 &&
+              steps[pMul].range.members[0].slot.outputs.size() == 1 &&
+              steps[pMul].range.members[0].compute == DataType::FLOAT32) {
+            const auto& mulD = steps[pMul].range.members[0];
+            const int in0 = resolveAlias(static_cast<int>(mulD.slot.inputs[0].id), aliases);
+            const int in1 = resolveAlias(static_cast<int>(mulD.slot.inputs[1].id), aliases);
+            const int sigOutId = static_cast<int>(sigOutOp.id);
+            int xOpIdx = -1;
+            if (in0 == sigOutId && in1 != sigOutId) xOpIdx = 1;
+            else if (in1 == sigOutId && in0 != sigOutId) xOpIdx = 0;
+            TritonKernelArg xArg{};
+            if (xOpIdx >= 0 && isContigCOperand(mulD.slot.outputs[0]) &&
+                shapeProduct(mulD.slot.outputs[0].shape) == totalE &&
+                shapeProduct(mulD.slot.inputs[static_cast<size_t>(xOpIdx)].shape) == totalE &&
+                makeArgFromId(resolveAlias(static_cast<int>(mulD.slot.inputs[static_cast<size_t>(xOpIdx)].id), aliases),
+                              false, xArg)) {
+              const int mulOutId = static_cast<int>(mulD.slot.outputs[0].id);
+              size_t pRed = advancePassive(pMul + 1, 8, passive, aliases);
+              if (pRed < steps.size() && !steps[pRed].native &&
+                  (steps[pRed].range.members.size() == 1 || steps[pRed].range.members.size() == 2) &&
+                  steps[pRed].range.members[0].kind == kernelspec::RowProgramKind::REDUCE &&
+                  kernelspec::reduceIsMean(steps[pRed].range.members[0]) &&
+                  steps[pRed].range.members[0].reduce.supported() &&
+                  steps[pRed].range.members[0].reduce.dataSrcs.size() == 1 &&
+                  steps[pRed].range.members[0].runtimeState.empty()) {
+                const auto& redD = steps[pRed].range.members[0];
+                const int redDataIn = kernelspec::dispatchInputOf(redD, redD.reduce.dataSrcs[0]);
+                const int redOutOut = kernelspec::dispatchOutputOf(redD, redD.reduce.outSlot);
+                bool redOk = (redDataIn >= 0 && redOutOut >= 0 && redD.reduce.axes.size() == 1 &&
+                              redD.reduce.accumulatorType == DataType::FLOAT32 &&
+                              !redD.reduce.inputShapes.empty() && redD.reduce.inputShapes[0].size() >= 2);
+                const std::vector<LongType> emptyShape;
+                const std::vector<LongType>& redInShape =
+                    redOk ? redD.reduce.inputShapes[0] : emptyShape;
+                int redAxis = redOk ? redD.reduce.axes[0] : -1;
+                if (redOk && redAxis < 0) redAxis += static_cast<int>(redInShape.size());
+                if (redOk && (redAxis < 0 || redAxis >= static_cast<int>(redInShape.size()))) redOk = false;
+                if (redOk) {
+                  const auto& redInOp = redD.slot.inputs[static_cast<size_t>(redDataIn)];
+                  if (!isContigCOperand(redInOp) || resolveAlias(static_cast<int>(redInOp.id), aliases) != mulOutId ||
+                      shapeProduct(redInOp.shape) != totalE) {
+                    redOk = false;
+                  }
+                }
+                if (redOk) {
+                  int64_t outerN = 1, innerStride = 1;
+                  const int64_t redCols = static_cast<int64_t>(redInShape[static_cast<size_t>(redAxis)]);
+                  for (int d = 0; d < redAxis; ++d) outerN *= static_cast<int64_t>(redInShape[static_cast<size_t>(d)]);
+                  for (size_t d = static_cast<size_t>(redAxis) + 1; d < redInShape.size(); ++d) {
+                    innerStride *= static_cast<int64_t>(redInShape[d]);
+                  }
+                  size_t lastComputeIdx = pRed;
+                  std::vector<size_t> computeSteps = {i, pMul, pRed};
+                  std::vector<int> internalDead = {sigOutId, mulOutId};
+                  TritonKernelArg outArg{};
+                  bool outOk = false;
+                  if (steps[pRed].range.members.size() == 2) {
+                    const auto& ep = steps[pRed].range.members[1];
+                    if (ep.kind == kernelspec::RowProgramKind::CAST && ep.slot.opName == "cast" &&
+                        ep.slot.inputs.size() == 1 && ep.slot.outputs.size() == 1 &&
+                        ep.slot.inputs[0].id == redD.slot.outputs[static_cast<size_t>(redOutOut)].id &&
+                        makeArgFromOperand(ep.slot.outputs[0], true, outArg)) {
+                      internalDead.push_back(static_cast<int>(redD.slot.outputs[static_cast<size_t>(redOutOut)].id));
+                      outOk = true;
+                    }
+                  } else {
+                    const auto& redOutOp = redD.slot.outputs[static_cast<size_t>(redOutOut)];
+                    // Check for separate trailing cast step
+                    std::vector<size_t> passive2 = passive;
+                    std::unordered_map<int, int> aliases2 = aliases;
+                    size_t pCast = advancePassive(pRed + 1, 8, passive2, aliases2);
+                    DataType tcInDt = DataType::UNKNOWN, tcOutDt = DataType::UNKNOWN;
+                    int tcInId = -1, tcOutId = -1;
+                    kernelspec::SlotOperand tcInOp{}, tcOutOp{};
+                    if (isSingleCast(pCast, tcInDt, tcOutDt, tcInId, tcOutId, tcInOp, tcOutOp) &&
+                        resolveAlias(tcInId, aliases2) == static_cast<int>(redOutOp.id) &&
+                        makeArgFromOperand(tcOutOp, true, outArg)) {
+                      internalDead.push_back(static_cast<int>(redOutOp.id));
+                      passive = std::move(passive2);
+                      aliases = std::move(aliases2);
+                      computeSteps.push_back(pCast);
+                      lastComputeIdx = pCast;
+                      outOk = true;
+                    } else if (makeArgFromOperand(redOutOp, true, outArg)) {
+                      outOk = true;
+                    }
+                  }
+                  if (outOk && redCols >= 2 && redCols <= 32) {
+                    const int spanFirst = steps[i].first;
+                    const int spanLast = steps[lastComputeIdx].last;
+                    bool spanOk = verifyPassiveStepsInSpan(passive, spanFirst, spanLast) &&
+                                  isProducerBeforeSpan(xArg.slotIndex, spanFirst) &&
+                                  isProducerBeforeSpan(gateArg.slotIndex, spanFirst);
+                    for (int deadId : internalDead) {
+                      if (!allConsumersInSpan(deadId, spanFirst, spanLast)) { spanOk = false; break; }
+                    }
+                    if (!spanOk) {
+                      DSP_DIAG(FUSION, "hcMixMean miss [%d-%d]: spanOk=0 passive=%zu xProdOk=%d gProdOk=%d",
+                               spanFirst, spanLast, passive.size(),
+                               isProducerBeforeSpan(xArg.slotIndex, spanFirst) ? 1 : 0,
+                               isProducerBeforeSpan(gateArg.slotIndex, spanFirst) ? 1 : 0);
+                    }
+                    if (spanOk) {
+                      CudaHcMixReduceMeanSpec spec{};
+                      spec.xArg = xArg;
+                      spec.gateArg = gateArg;
+                      spec.outArg = outArg;
+                      spec.outerN = outerN;
+                      spec.redCols = redCols;
+                      spec.innerStride = innerStride;
+                      TritonIRModule mod{};
+                      if (emitCudaHcMixReduceMeanPtx(spec, "dsp", mod) && noBufferAliasHazard(mod.args)) {
+                        CompileRange cr;
+                        cr.first = spanFirst;
+                        cr.last = spanLast;
+                        for (size_t ci : computeSteps) {
+                          for (const auto& m : steps[ci].range.members) cr.members.push_back(m);
+                          for (int ms : steps[ci].range.memberSlots) cr.memberSlots.push_back(ms);
+                        }
+                        cr.hasCustomStage = true;
+                        cr.customStage = std::move(mod);
+                        fusedStepNext[i] = lastComputeIdx + 1;
+                        fusedStepRange[i] = std::move(cr);
+                        for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+                        fusedCountB++;
+                        i = lastComputeIdx + 1;
+                        continue;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else if (pMul < steps.size()) {
+            DSP_DIAG(FUSION, "hcMixMean miss at slot %d: next step [%d-%d] native=%d op=%s",
+                     steps[i].first, steps[pMul].first, steps[pMul].last,
+                     steps[pMul].native ? 1 : 0, slots[steps[pMul].first].ident.opName.c_str());
+          }
+        }
+      }
+
+      // ── Pattern C: cast(res4d) + [reshape] + cast(blk4d) + [sigmoid(inj)*s + reshape] + [mul +] add + [reshape] + cast(out) ──
+      {
+        DataType rInDt = DataType::UNKNOWN, rOutDt = DataType::UNKNOWN;
+        int rInId = -1, rOutId = -1;
+        kernelspec::SlotOperand rInOp{}, rOutOp{};
+        if (isSingleCast(i, rInDt, rOutDt, rInId, rOutId, rInOp, rOutOp) &&
+            rOutDt == DataType::FLOAT32 && rOutOp.shape.size() == 4) {
+          const int64_t outerN = static_cast<int64_t>(rOutOp.shape[0]) * static_cast<int64_t>(rOutOp.shape[1]);
+          const int64_t hc = static_cast<int64_t>(rOutOp.shape[2]);
+          const int64_t innerD = static_cast<int64_t>(rOutOp.shape[3]);
+          TritonKernelArg resArg{};
+          if (outerN >= 1 && hc >= 1 && innerD >= 1 && makeArgFromOperand(rInOp, false, resArg)) {
+            std::unordered_map<int, int> aliases;
+            std::vector<size_t> passive;
+            std::vector<size_t> computeSteps = {i};
+            std::vector<int> internalDead = {rOutId};
+            size_t pBlk = advancePassive(i + 1, 12, passive, aliases);
+            DataType bInDt = DataType::UNKNOWN, bOutDt = DataType::UNKNOWN;
+            int bInId = -1, bOutId = -1;
+            kernelspec::SlotOperand bInOp{}, bOutOp{};
+            TritonKernelArg blkArg{};
+            if (isSingleCast(pBlk, bInDt, bOutDt, bInId, bOutId, bInOp, bOutOp) &&
+                bOutDt == DataType::FLOAT32 && bOutOp.shape.size() == 4 &&
+                static_cast<int64_t>(bOutOp.shape[0]) * static_cast<int64_t>(bOutOp.shape[1]) == outerN &&
+                bOutOp.shape[2] == 1 && bOutOp.shape[3] == innerD &&
+                makeArgFromId(resolveAlias(bInId, aliases), false, blkArg)) {
+              computeSteps.push_back(pBlk);
+              internalDead.push_back(bOutId);
+
+              // Optional inject gate: [sigmoid, mul_scalar] (1 chained step or 2 single steps)
+              size_t cur = advancePassive(pBlk + 1, 12, passive, aliases);
+              bool hasInject = false;
+              int injOutId = -1;
+              float injScale = 1.0f;
+              TritonKernelArg injArg{};
+
+              auto extractMulScalar = [&](const kernelspec::RowDispatch& md, int expectedInId,
+                                          float& scaleOut, int& outIdOut) -> bool {
+                if (md.kind != kernelspec::RowProgramKind::MAP || md.compute != DataType::FLOAT32 ||
+                    !md.runtimeState.empty() || md.slot.outputs.size() != 1 ||
+                    !isContigCOperand(md.slot.outputs[0])) {
+                  return false;
+                }
+                const std::string& nm = md.slot.opName;
+                if ((nm == "multiply_scalar" || nm == "mul_scalar") &&
+                    md.slot.inputs.size() >= 1 && md.map.inputs.size() == 2 &&
+                    resolveAlias(static_cast<int>(md.slot.inputs[0].id), aliases) == expectedInId &&
+                    md.map.inputs[1].bound && md.map.inputs[1].boundWord < 0) {
+                  scaleOut = static_cast<float>(md.map.inputs[1].constant);
+                  outIdOut = static_cast<int>(md.slot.outputs[0].id);
+                  return true;
+                }
+                return false;
+              };
+
+              if (cur < steps.size() && !steps[cur].native) {
+                const auto& m0 = steps[cur].range.members;
+                if (m0.size() == 2 &&
+                    m0[0].kind == kernelspec::RowProgramKind::MAP && m0[0].slot.opName == "sigmoid" &&
+                    m0[0].compute == DataType::FLOAT32 && m0[0].runtimeState.empty() &&
+                    m0[0].slot.inputs.size() == 1 && m0[0].slot.outputs.size() == 1 &&
+                    shapeProduct(m0[0].slot.inputs[0].shape) == outerN * hc) {
+                  const int sigOutId = static_cast<int>(m0[0].slot.outputs[0].id);
+                  float sc = 1.0f;
+                  int wId = -1;
+                  if (extractMulScalar(m0[1], sigOutId, sc, wId) &&
+                      makeArgFromId(resolveAlias(static_cast<int>(m0[0].slot.inputs[0].id), aliases), false, injArg)) {
+                    hasInject = true;
+                    injScale = sc;
+                    injOutId = wId;
+                    internalDead.push_back(sigOutId);
+                    internalDead.push_back(wId);
+                    computeSteps.push_back(cur);
+                    cur = advancePassive(cur + 1, 12, passive, aliases);
+                  }
+                } else if (m0.size() == 1 &&
+                           m0[0].kind == kernelspec::RowProgramKind::MAP && m0[0].slot.opName == "sigmoid" &&
+                           m0[0].compute == DataType::FLOAT32 && m0[0].runtimeState.empty() &&
+                           m0[0].slot.inputs.size() == 1 && m0[0].slot.outputs.size() == 1 &&
+                           shapeProduct(m0[0].slot.inputs[0].shape) == outerN * hc) {
+                  const int sigOutId = static_cast<int>(m0[0].slot.outputs[0].id);
+                  std::vector<size_t> pTmp = passive;
+                  std::unordered_map<int, int> aTmp = aliases;
+                  size_t pMs = advancePassive(cur + 1, 4, pTmp, aTmp);
+                  float sc = 1.0f;
+                  int wId = -1;
+                  if (pMs < steps.size() && !steps[pMs].native && steps[pMs].range.members.size() == 1 &&
+                      extractMulScalar(steps[pMs].range.members[0], sigOutId, sc, wId) &&
+                      makeArgFromId(resolveAlias(static_cast<int>(m0[0].slot.inputs[0].id), aliases), false, injArg)) {
+                    hasInject = true;
+                    injScale = sc;
+                    injOutId = wId;
+                    passive = std::move(pTmp);
+                    aliases = std::move(aTmp);
+                    internalDead.push_back(sigOutId);
+                    internalDead.push_back(wId);
+                    computeSteps.push_back(cur);
+                    computeSteps.push_back(pMs);
+                    cur = advancePassive(pMs + 1, 12, passive, aliases);
+                  }
+                }
+              }
+
+              // Combine: if hasInject -> [mul(blk, w), add(res, delta)] (1 or 2 steps); else add(res, blk)
+              bool combineOk = false;
+              int combOutId = -1;
+              if (cur < steps.size() && !steps[cur].native) {
+                const auto& mc = steps[cur].range.members;
+                auto checkMul = [&](const kernelspec::RowDispatch& md, int& deltaOutId) -> bool {
+                  if (md.kind != kernelspec::RowProgramKind::MAP || md.slot.opName != "multiply" ||
+                      md.compute != DataType::FLOAT32 || !md.runtimeState.empty() ||
+                      md.slot.inputs.size() != 2 || md.slot.outputs.size() != 1 ||
+                      shapeProduct(md.slot.outputs[0].shape) != outerN * hc * innerD) {
+                    return false;
+                  }
+                  const int a = resolveAlias(static_cast<int>(md.slot.inputs[0].id), aliases);
+                  const int b = resolveAlias(static_cast<int>(md.slot.inputs[1].id), aliases);
+                  if ((a == bOutId && b == injOutId) || (b == bOutId && a == injOutId)) {
+                    deltaOutId = static_cast<int>(md.slot.outputs[0].id);
+                    return true;
+                  }
+                  return false;
+                };
+                auto checkAdd = [&](const kernelspec::RowDispatch& ad, int expectedOtherId, int& addOutId) -> bool {
+                  if (ad.kind != kernelspec::RowProgramKind::MAP || ad.slot.opName != "add" ||
+                      ad.compute != DataType::FLOAT32 || !ad.runtimeState.empty() ||
+                      ad.slot.inputs.size() != 2 || ad.slot.outputs.size() != 1 ||
+                      !isContigCOperand(ad.slot.outputs[0]) ||
+                      shapeProduct(ad.slot.outputs[0].shape) != outerN * hc * innerD) {
+                    return false;
+                  }
+                  const int a = resolveAlias(static_cast<int>(ad.slot.inputs[0].id), aliases);
+                  const int b = resolveAlias(static_cast<int>(ad.slot.inputs[1].id), aliases);
+                  if ((a == rOutId && b == expectedOtherId) || (b == rOutId && a == expectedOtherId)) {
+                    addOutId = static_cast<int>(ad.slot.outputs[0].id);
+                    return true;
+                  }
+                  return false;
+                };
+                if (hasInject) {
+                  int deltaId = -1;
+                  if (mc.size() == 2 && checkMul(mc[0], deltaId) && checkAdd(mc[1], deltaId, combOutId)) {
+                    internalDead.push_back(deltaId);
+                    internalDead.push_back(combOutId);
+                    computeSteps.push_back(cur);
+                    cur = advancePassive(cur + 1, 12, passive, aliases);
+                    combineOk = true;
+                  } else if (mc.size() == 1 && checkMul(mc[0], deltaId)) {
+                    std::vector<size_t> pTmp = passive;
+                    std::unordered_map<int, int> aTmp = aliases;
+                    size_t pAdd = advancePassive(cur + 1, 4, pTmp, aTmp);
+                    if (pAdd < steps.size() && !steps[pAdd].native && steps[pAdd].range.members.size() == 1 &&
+                        checkAdd(steps[pAdd].range.members[0], deltaId, combOutId)) {
+                      passive = std::move(pTmp);
+                      aliases = std::move(aTmp);
+                      internalDead.push_back(deltaId);
+                      internalDead.push_back(combOutId);
+                      computeSteps.push_back(cur);
+                      computeSteps.push_back(pAdd);
+                      cur = advancePassive(pAdd + 1, 12, passive, aliases);
+                      combineOk = true;
+                    }
+                  }
+                } else {
+                  if (mc.size() == 1 && checkAdd(mc[0], bOutId, combOutId)) {
+                    internalDead.push_back(combOutId);
+                    computeSteps.push_back(cur);
+                    cur = advancePassive(cur + 1, 12, passive, aliases);
+                    combineOk = true;
+                  }
+                }
+              }
+
+              // Trailing cast(combinedFlat FP32 -> out BF16/HALF)
+              DataType oInDt = DataType::UNKNOWN, oOutDt = DataType::UNKNOWN;
+              int oInId = -1, oOutId = -1;
+              kernelspec::SlotOperand oInOp{}, oOutOp{};
+              TritonKernelArg outArg{};
+              if (combineOk && isSingleCast(cur, oInDt, oOutDt, oInId, oOutId, oInOp, oOutOp) &&
+                  oInDt == DataType::FLOAT32 && (oOutDt == DataType::BFLOAT16 || oOutDt == DataType::HALF) &&
+                  shapeProduct(oOutOp.shape) == outerN * hc * innerD &&
+                  resolveAlias(oInId, aliases) == combOutId &&
+                  makeArgFromOperand(oOutOp, true, outArg)) {
+                computeSteps.push_back(cur);
+                const size_t lastComputeIdx = cur;
+                const int spanFirst = steps[i].first;
+                const int spanLast = steps[lastComputeIdx].last;
+                bool spanOk = verifyPassiveStepsInSpan(passive, spanFirst, spanLast) &&
+                              isProducerBeforeSpan(resArg.slotIndex, spanFirst) &&
+                              isProducerBeforeSpan(blkArg.slotIndex, spanFirst) &&
+                              (!hasInject || isProducerBeforeSpan(injArg.slotIndex, spanFirst));
+                for (int deadId : internalDead) {
+                  if (!allConsumersInSpan(deadId, spanFirst, spanLast)) { spanOk = false; break; }
+                }
+                if (spanOk) {
+                  CudaHcCombineSpec spec{};
+                  spec.resArg = resArg;
+                  spec.blkArg = blkArg;
+                  spec.hasInject = hasInject;
+                  spec.injArg = injArg;
+                  spec.injScale = injScale;
+                  spec.outArg = outArg;
+                  spec.outerN = outerN;
+                  spec.hc = hc;
+                  spec.innerD = innerD;
+                  TritonIRModule mod{};
+                  if (emitCudaHcCombinePtx(spec, "dsp", mod) && noBufferAliasHazard(mod.args)) {
+                    CompileRange cr;
+                    cr.first = spanFirst;
+                    cr.last = spanLast;
+                    for (size_t ci : computeSteps) {
+                      for (const auto& m : steps[ci].range.members) cr.members.push_back(m);
+                      for (int ms : steps[ci].range.memberSlots) cr.memberSlots.push_back(ms);
+                    }
+                    cr.hasCustomStage = true;
+                    cr.customStage = std::move(mod);
+                    fusedStepNext[i] = lastComputeIdx + 1;
+                    fusedStepRange[i] = std::move(cr);
+                    for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+                    fusedCountC++;
+                    i = lastComputeIdx + 1;
+                    continue;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // ── Pattern C2 (FP32 / no-lead-cast): [sigmoid(inj), mul_scalar] + [reshape] + [mul(blk, w), add(res, delta)] [+ cast] ──
+      if (!steps[i].native &&
+          (steps[i].range.members.size() == 2 || steps[i].range.members.size() == 1) &&
+          steps[i].range.members[0].kind == kernelspec::RowProgramKind::MAP &&
+          steps[i].range.members[0].slot.opName == "sigmoid" &&
+          steps[i].range.members[0].compute == DataType::FLOAT32 &&
+          steps[i].range.members[0].runtimeState.empty() &&
+          steps[i].range.members[0].slot.inputs.size() == 1 &&
+          steps[i].range.members[0].slot.outputs.size() == 1) {
+        std::unordered_map<int, int> aliases;
+        std::vector<size_t> passive;
+        std::vector<size_t> computeSteps;
+        std::vector<int> internalDead;
+        const auto& sigD = steps[i].range.members[0];
+        const int sigOutId = static_cast<int>(sigD.slot.outputs[0].id);
+        TritonKernelArg injArg{};
+        float injScale = 1.0f;
+        int wId = -1;
+        size_t cur = i;
+        bool injOk = makeArgFromOperand(sigD.slot.inputs[0], false, injArg);
+        auto matchMulSc = [&](const kernelspec::RowDispatch& md) -> bool {
+          if (md.kind != kernelspec::RowProgramKind::MAP || md.compute != DataType::FLOAT32 ||
+              !md.runtimeState.empty() || md.slot.outputs.size() != 1 ||
+              !isContigCOperand(md.slot.outputs[0])) {
+            return false;
+          }
+          const std::string& nm = md.slot.opName;
+          if ((nm == "multiply_scalar" || nm == "mul_scalar") &&
+              md.slot.inputs.size() >= 1 && md.map.inputs.size() == 2 &&
+              resolveAlias(static_cast<int>(md.slot.inputs[0].id), aliases) == sigOutId &&
+              md.map.inputs[1].bound && md.map.inputs[1].boundWord < 0) {
+            injScale = static_cast<float>(md.map.inputs[1].constant);
+            wId = static_cast<int>(md.slot.outputs[0].id);
+            return true;
+          }
+          return false;
+        };
+        if (injOk) {
+          if (steps[i].range.members.size() == 2 && matchMulSc(steps[i].range.members[1])) {
+            internalDead.push_back(sigOutId);
+            internalDead.push_back(wId);
+            computeSteps.push_back(i);
+            cur = advancePassive(i + 1, 12, passive, aliases);
+          } else if (steps[i].range.members.size() == 1) {
+            size_t pMs = advancePassive(i + 1, 4, passive, aliases);
+            if (pMs < steps.size() && !steps[pMs].native && steps[pMs].range.members.size() == 1 &&
+                matchMulSc(steps[pMs].range.members[0])) {
+              internalDead.push_back(sigOutId);
+              internalDead.push_back(wId);
+              computeSteps.push_back(i);
+              computeSteps.push_back(pMs);
+              cur = advancePassive(pMs + 1, 12, passive, aliases);
+            } else {
+              injOk = false;
+            }
+          } else {
+            injOk = false;
+          }
+        }
+        if (injOk && cur < steps.size() && !steps[cur].native) {
+          const auto& mc = steps[cur].range.members;
+          const kernelspec::RowDispatch* mulPtr = nullptr;
+          const kernelspec::RowDispatch* addPtr = nullptr;
+          size_t lastCombIdx = cur;
+          if (mc.size() == 2 && mc[0].kind == kernelspec::RowProgramKind::MAP && mc[0].slot.opName == "multiply" &&
+              mc[1].kind == kernelspec::RowProgramKind::MAP && mc[1].slot.opName == "add") {
+            mulPtr = &mc[0];
+            addPtr = &mc[1];
+            computeSteps.push_back(cur);
+          } else if (mc.size() == 1 && mc[0].kind == kernelspec::RowProgramKind::MAP &&
+                     mc[0].slot.opName == "multiply") {
+            size_t pAdd = advancePassive(cur + 1, 4, passive, aliases);
+            if (pAdd < steps.size() && !steps[pAdd].native && steps[pAdd].range.members.size() == 1 &&
+                steps[pAdd].range.members[0].kind == kernelspec::RowProgramKind::MAP &&
+                steps[pAdd].range.members[0].slot.opName == "add") {
+              mulPtr = &mc[0];
+              addPtr = &steps[pAdd].range.members[0];
+              computeSteps.push_back(cur);
+              computeSteps.push_back(pAdd);
+              lastCombIdx = pAdd;
+            }
+          }
+          if (mulPtr != nullptr && addPtr != nullptr &&
+              mulPtr->compute == DataType::FLOAT32 && addPtr->compute == DataType::FLOAT32 &&
+              mulPtr->runtimeState.empty() && addPtr->runtimeState.empty() &&
+              mulPtr->slot.inputs.size() == 2 && mulPtr->slot.outputs.size() == 1 &&
+              addPtr->slot.inputs.size() == 2 && addPtr->slot.outputs.size() == 1 &&
+              isContigCOperand(addPtr->slot.outputs[0]) && addPtr->slot.outputs[0].shape.size() == 4) {
+            const auto& outSh = addPtr->slot.outputs[0].shape;
+            const int64_t outerN = static_cast<int64_t>(outSh[0]) * static_cast<int64_t>(outSh[1]);
+            const int64_t hc = static_cast<int64_t>(outSh[2]);
+            const int64_t innerD = static_cast<int64_t>(outSh[3]);
+            const int ma = resolveAlias(static_cast<int>(mulPtr->slot.inputs[0].id), aliases);
+            const int mb = resolveAlias(static_cast<int>(mulPtr->slot.inputs[1].id), aliases);
+            int blkOpIdx = (ma == wId && mb != wId) ? 1 : ((mb == wId && ma != wId) ? 0 : -1);
+            const int deltaId = static_cast<int>(mulPtr->slot.outputs[0].id);
+            const int aa = resolveAlias(static_cast<int>(addPtr->slot.inputs[0].id), aliases);
+            const int ab = resolveAlias(static_cast<int>(addPtr->slot.inputs[1].id), aliases);
+            int resOpIdx = (aa == deltaId && ab != deltaId) ? 1 : ((ab == deltaId && aa != deltaId) ? 0 : -1);
+            if (blkOpIdx >= 0 && resOpIdx >= 0 && shapeProduct(sigD.slot.inputs[0].shape) == outerN * hc) {
+              const auto& blkOp = mulPtr->slot.inputs[static_cast<size_t>(blkOpIdx)];
+              const auto& resOp = addPtr->slot.inputs[static_cast<size_t>(resOpIdx)];
+              TritonKernelArg blkArg{}, resArg{}, outArg{};
+              if (blkOp.shape.size() == 4 &&
+                  static_cast<int64_t>(blkOp.shape[0]) * static_cast<int64_t>(blkOp.shape[1]) == outerN &&
+                  blkOp.shape[2] == 1 && blkOp.shape[3] == innerD &&
+                  resOp.shape == outSh &&
+                  makeArgFromId(resolveAlias(static_cast<int>(blkOp.id), aliases), false, blkArg) &&
+                  makeArgFromId(resolveAlias(static_cast<int>(resOp.id), aliases), false, resArg)) {
+                internalDead.push_back(deltaId);
+                size_t lastComputeIdx = lastCombIdx;
+                const int combOutId = static_cast<int>(addPtr->slot.outputs[0].id);
+                std::vector<size_t> pTmp = passive;
+                std::unordered_map<int, int> aTmp = aliases;
+                size_t pCast = advancePassive(lastCombIdx + 1, 12, pTmp, aTmp);
+                DataType oInDt = DataType::UNKNOWN, oOutDt = DataType::UNKNOWN;
+                int oInId = -1, oOutId = -1;
+                kernelspec::SlotOperand oInOp{}, oOutOp{};
+                bool outOk = false;
+                if (isSingleCast(pCast, oInDt, oOutDt, oInId, oOutId, oInOp, oOutOp) &&
+                    oInDt == DataType::FLOAT32 && (oOutDt == DataType::BFLOAT16 || oOutDt == DataType::HALF) &&
+                    shapeProduct(oOutOp.shape) == outerN * hc * innerD &&
+                    resolveAlias(oInId, aTmp) == combOutId &&
+                    makeArgFromOperand(oOutOp, true, outArg)) {
+                  internalDead.push_back(combOutId);
+                  passive = std::move(pTmp);
+                  aliases = std::move(aTmp);
+                  computeSteps.push_back(pCast);
+                  lastComputeIdx = pCast;
+                  outOk = true;
+                } else if (makeArgFromOperand(addPtr->slot.outputs[0], true, outArg)) {
+                  outOk = true;
+                }
+                if (outOk) {
+                  const int spanFirst = steps[i].first;
+                  const int spanLast = steps[lastComputeIdx].last;
+                  bool spanOk = verifyPassiveStepsInSpan(passive, spanFirst, spanLast) &&
+                                isProducerBeforeSpan(resArg.slotIndex, spanFirst) &&
+                                isProducerBeforeSpan(blkArg.slotIndex, spanFirst) &&
+                                isProducerBeforeSpan(injArg.slotIndex, spanFirst);
+                  for (int deadId : internalDead) {
+                    if (!allConsumersInSpan(deadId, spanFirst, spanLast)) { spanOk = false; break; }
+                  }
+                  if (spanOk) {
+                    CudaHcCombineSpec spec{};
+                    spec.resArg = resArg;
+                    spec.blkArg = blkArg;
+                    spec.hasInject = true;
+                    spec.injArg = injArg;
+                    spec.injScale = injScale;
+                    spec.outArg = outArg;
+                    spec.outerN = outerN;
+                    spec.hc = hc;
+                    spec.innerD = innerD;
+                    TritonIRModule mod{};
+                    if (emitCudaHcCombinePtx(spec, "dsp", mod) && noBufferAliasHazard(mod.args)) {
+                      CompileRange cr;
+                      cr.first = spanFirst;
+                      cr.last = spanLast;
+                      for (size_t ci : computeSteps) {
+                        for (const auto& m : steps[ci].range.members) cr.members.push_back(m);
+                        for (int ms : steps[ci].range.memberSlots) cr.memberSlots.push_back(ms);
+                      }
+                      cr.hasCustomStage = true;
+                      cr.customStage = std::move(mod);
+                      fusedStepNext[i] = lastComputeIdx + 1;
+                      fusedStepRange[i] = std::move(cr);
+                      for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+                      fusedCountC++;
+                      i = lastComputeIdx + 1;
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // ── Pattern C3 (pre-computed w4d): [cast(blk4d)] + [mul(blk4d, w4d), add(res4d, delta)] + [reshape + cast(out)] ──
+      // Handles SameDiff schedules where sigmoid(inject)*2 (and optionally cast(res4d))
+      // were topologically hoisted ahead of the attention/MoE block.
+      {
+        std::unordered_map<int, int> aliases;
+        std::vector<size_t> passive;
+        std::vector<size_t> computeSteps;
+        std::vector<int> internalDead;
+        size_t cur = i;
+        bool hasBlkCast = false;
+        int blkCastOutId = -1;
+        TritonKernelArg blkCastInArg{};
+        {
+          DataType bInDt = DataType::UNKNOWN, bOutDt = DataType::UNKNOWN;
+          int bInId = -1, bOutId = -1;
+          kernelspec::SlotOperand bInOp{}, bOutOp{};
+          if (isSingleCast(cur, bInDt, bOutDt, bInId, bOutId, bInOp, bOutOp) &&
+              (bInDt == DataType::BFLOAT16 || bInDt == DataType::HALF) && bOutDt == DataType::FLOAT32 &&
+              bOutOp.shape.size() == 4 && bOutOp.shape[2] == 1 &&
+              makeArgFromOperand(bInOp, false, blkCastInArg)) {
+            hasBlkCast = true;
+            blkCastOutId = bOutId;
+            internalDead.push_back(bOutId);
+            computeSteps.push_back(cur);
+            cur = advancePassive(cur + 1, 12, passive, aliases);
+          }
+        }
+        if (cur < steps.size() && !steps[cur].native) {
+          const auto& mc = steps[cur].range.members;
+          const kernelspec::RowDispatch* mulPtr = nullptr;
+          const kernelspec::RowDispatch* addPtr = nullptr;
+          size_t lastCombIdx = cur;
+          if (mc.size() == 2 && mc[0].kind == kernelspec::RowProgramKind::MAP && mc[0].slot.opName == "multiply" &&
+              mc[1].kind == kernelspec::RowProgramKind::MAP && mc[1].slot.opName == "add") {
+            mulPtr = &mc[0];
+            addPtr = &mc[1];
+            computeSteps.push_back(cur);
+          } else if (mc.size() == 1 && mc[0].kind == kernelspec::RowProgramKind::MAP &&
+                     mc[0].slot.opName == "multiply") {
+            std::vector<size_t> pTmp = passive;
+            std::unordered_map<int, int> aTmp = aliases;
+            size_t pAdd = advancePassive(cur + 1, 4, pTmp, aTmp);
+            if (pAdd < steps.size() && !steps[pAdd].native && steps[pAdd].range.members.size() == 1 &&
+                steps[pAdd].range.members[0].kind == kernelspec::RowProgramKind::MAP &&
+                steps[pAdd].range.members[0].slot.opName == "add") {
+              passive = std::move(pTmp);
+              aliases = std::move(aTmp);
+              mulPtr = &mc[0];
+              addPtr = &steps[pAdd].range.members[0];
+              computeSteps.push_back(cur);
+              computeSteps.push_back(pAdd);
+              lastCombIdx = pAdd;
+            }
+          }
+          if (mulPtr != nullptr && addPtr != nullptr &&
+              mulPtr->compute == DataType::FLOAT32 && addPtr->compute == DataType::FLOAT32 &&
+              mulPtr->runtimeState.empty() && addPtr->runtimeState.empty() &&
+              mulPtr->slot.inputs.size() == 2 && mulPtr->slot.outputs.size() == 1 &&
+              addPtr->slot.inputs.size() == 2 && addPtr->slot.outputs.size() == 1 &&
+              isContigCOperand(addPtr->slot.outputs[0]) && addPtr->slot.outputs[0].shape.size() == 4) {
+            const auto& outSh = addPtr->slot.outputs[0].shape;
+            const int64_t outerN = static_cast<int64_t>(outSh[0]) * static_cast<int64_t>(outSh[1]);
+            const int64_t hc = static_cast<int64_t>(outSh[2]);
+            const int64_t innerD = static_cast<int64_t>(outSh[3]);
+            const auto& m0 = mulPtr->slot.inputs[0];
+            const auto& m1 = mulPtr->slot.inputs[1];
+            auto isBlkShape = [&](const kernelspec::SlotOperand& op) {
+              return op.shape.size() == 4 &&
+                     static_cast<int64_t>(op.shape[0]) * static_cast<int64_t>(op.shape[1]) == outerN &&
+                     op.shape[2] == 1 && op.shape[3] == innerD;
+            };
+            auto isW4dShape = [&](const kernelspec::SlotOperand& op) {
+              return op.shape.size() == 4 &&
+                     static_cast<int64_t>(op.shape[0]) * static_cast<int64_t>(op.shape[1]) == outerN &&
+                     op.shape[2] == hc && op.shape[3] == 1;
+            };
+            int blkIdx = -1, wIdx = -1;
+            if (isBlkShape(m0) && isW4dShape(m1)) { blkIdx = 0; wIdx = 1; }
+            else if (isBlkShape(m1) && isW4dShape(m0)) { blkIdx = 1; wIdx = 0; }
+            const int deltaId = static_cast<int>(mulPtr->slot.outputs[0].id);
+            const int aa = resolveAlias(static_cast<int>(addPtr->slot.inputs[0].id), aliases);
+            const int ab = resolveAlias(static_cast<int>(addPtr->slot.inputs[1].id), aliases);
+            int resIdx = (aa == deltaId && ab != deltaId) ? 1 : ((ab == deltaId && aa != deltaId) ? 0 : -1);
+            if (blkIdx >= 0 && wIdx >= 0 && resIdx >= 0 && hc >= 2 && innerD >= 2) {
+              const auto& blkOp = mulPtr->slot.inputs[static_cast<size_t>(blkIdx)];
+              const auto& wOp = mulPtr->slot.inputs[static_cast<size_t>(wIdx)];
+              const auto& resOp = addPtr->slot.inputs[static_cast<size_t>(resIdx)];
+              bool blkMatched = !hasBlkCast || (resolveAlias(static_cast<int>(blkOp.id), aliases) == blkCastOutId);
+              TritonKernelArg blkArg{}, wArg{}, resArg{}, outArg{};
+              if (blkMatched && resOp.shape == outSh &&
+                  (hasBlkCast ? (blkArg = blkCastInArg, true)
+                              : makeArgFromId(resolveAlias(static_cast<int>(blkOp.id), aliases), false, blkArg)) &&
+                  makeArgFromId(resolveAlias(static_cast<int>(wOp.id), aliases), false, wArg) &&
+                  makeArgFromId(resolveAlias(static_cast<int>(resOp.id), aliases), false, resArg)) {
+                internalDead.push_back(deltaId);
+                const int combOutId = static_cast<int>(addPtr->slot.outputs[0].id);
+                size_t lastComputeIdx = lastCombIdx;
+                bool hasTrailCast = false;
+                std::vector<size_t> pTmp = passive;
+                std::unordered_map<int, int> aTmp = aliases;
+                size_t pCast = advancePassive(lastCombIdx + 1, 12, pTmp, aTmp);
+                DataType oInDt = DataType::UNKNOWN, oOutDt = DataType::UNKNOWN;
+                int oInId = -1, oOutId = -1;
+                kernelspec::SlotOperand oInOp{}, oOutOp{};
+                if (isSingleCast(pCast, oInDt, oOutDt, oInId, oOutId, oInOp, oOutOp) &&
+                    oInDt == DataType::FLOAT32 && (oOutDt == DataType::BFLOAT16 || oOutDt == DataType::HALF) &&
+                    shapeProduct(oOutOp.shape) == outerN * hc * innerD &&
+                    resolveAlias(oInId, aTmp) == combOutId &&
+                    makeArgFromOperand(oOutOp, true, outArg)) {
+                  internalDead.push_back(combOutId);
+                  passive = std::move(pTmp);
+                  aliases = std::move(aTmp);
+                  computeSteps.push_back(pCast);
+                  lastComputeIdx = pCast;
+                  hasTrailCast = true;
+                }
+                if ((hasBlkCast || hasTrailCast) &&
+                    (hasTrailCast || makeArgFromOperand(addPtr->slot.outputs[0], true, outArg))) {
+                  const int spanFirst = steps[i].first;
+                  const int spanLast = steps[lastComputeIdx].last;
+                  bool spanOk = verifyPassiveStepsInSpan(passive, spanFirst, spanLast) &&
+                                isProducerBeforeSpan(resArg.slotIndex, spanFirst) &&
+                                isProducerBeforeSpan(blkArg.slotIndex, spanFirst) &&
+                                isProducerBeforeSpan(wArg.slotIndex, spanFirst);
+                  for (int deadId : internalDead) {
+                    if (!allConsumersInSpan(deadId, spanFirst, spanLast)) { spanOk = false; break; }
+                  }
+                  if (spanOk) {
+                    CudaHcCombineSpec spec{};
+                    spec.resArg = resArg;
+                    spec.blkArg = blkArg;
+                    spec.hasInject = true;
+                    spec.injectPreScaled = true;
+                    spec.injArg = wArg;
+                    spec.injScale = 1.0f;
+                    spec.outArg = outArg;
+                    spec.outerN = outerN;
+                    spec.hc = hc;
+                    spec.innerD = innerD;
+                    TritonIRModule mod{};
+                    if (emitCudaHcCombinePtx(spec, "dsp", mod) && noBufferAliasHazard(mod.args)) {
+                      CompileRange cr;
+                      cr.first = spanFirst;
+                      cr.last = spanLast;
+                      for (size_t ci : computeSteps) {
+                        for (const auto& m : steps[ci].range.members) cr.members.push_back(m);
+                        for (int ms : steps[ci].range.memberSlots) cr.memberSlots.push_back(ms);
+                      }
+                      cr.hasCustomStage = true;
+                      cr.customStage = std::move(mod);
+                      fusedStepNext[i] = lastComputeIdx + 1;
+                      fusedStepRange[i] = std::move(cr);
+                      for (size_t k = i; k <= lastComputeIdx; ++k) stepConsumedByFusion[k] = 1;
+                      fusedCountC++;
+                      i = lastComputeIdx + 1;
+                      continue;
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      ++i;
+    }
+    if (fusedCountA + fusedCountB + fusedCountC > 0) {
+      DSP_DIAG(FUSION,
+               "TritonGraphBackend: seg[%d-%d] CUDA cross-VIEW_TICK PTX fusion matched "
+               "groupedRmsNorm=%d hcMixMean=%d hcCombine=%d",
+               seg.def.startSlot, seg.def.endSlot, fusedCountA, fusedCountB, fusedCountC);
+    }
+  }
+#endif
+
+  for (size_t si = 0; si < steps.size(); ++si) {
+#if defined(SD_CUDA)
+    if (si < stepConsumedByFusion.size() && stepConsumedByFusion[si]) {
+      if (fusedStepNext[si] > si) {
+        ranges.push_back(std::move(fusedStepRange[si]));
+      }
+      continue;
+    }
+#endif
+    TritonPlannedStep& step = steps[si];
     if (step.native) {
       compiledSeg.orderedRanges.push_back(SlotRange{step.first, step.last});
       nativeAudit.insert(nativeAudit.end(), step.nativeAudit.begin(), step.nativeAudit.end());
@@ -629,7 +1941,7 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
 
     auto buildRangeKey = [&](const CompileRange& range, std::string& keyOut,
                              std::vector<LongType>& alphaToIdOut) -> bool {
-      if (range.members.empty()) return false;
+      if (range.hasCustomStage || range.members.empty()) return false;
       keyOut.clear();
       alphaToIdOut.clear();
       auto appendBytes = [&](const void* ptr, size_t n) {
@@ -798,6 +2110,28 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
   auto compileOneRange = [&](CompileRange& range) {
     const auto rangeStart = std::chrono::steady_clock::now();
     try {
+      if (range.hasCustomStage) {
+        range.launchOrder = {0};
+        CompiledKernel compiled = compileToGpuBinary(range.customStage, slots, range.first, range.last,
+                                                     request.compilationPolicy());
+        if (!compiled.module) {
+          range.failure = compiled.failureReason.empty()
+                              ? std::string("compileToGpuBinary returned no module without a reason")
+                              : compiled.failureReason;
+        } else {
+          compiled.startSlot_ = range.first;
+          compiled.endSlot_ = range.last;
+          range.kernels.push_back(std::move(compiled));
+        }
+        const auto elapsedMs = static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                          std::chrono::steady_clock::now() - rangeStart)
+                                                          .count());
+        DSP_DIAG(COMPILE, "TritonGraphBackend: custom fused range [%d-%d] (%d member(s)) %s in %lld ms%s%s",
+                 range.first, range.last, static_cast<int>(range.members.size()),
+                 range.failure.empty() ? "compiled" : "FAILED", elapsedMs,
+                 range.failure.empty() ? "" : ": ", range.failure.c_str());
+        return;
+      }
       TritonStagedDispatch staged;
       // Slot-independent prefix: every stage owns its own MLIR module and CUmodule keyed by
       // content hash (`cacheHash` in sharedModules_ and KernelArtifactStore). Baking plan-local
@@ -1314,16 +2648,36 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
         }
       }
       int elidedSubKernels = 0;
+      int elidedFrozenSubKernels = 0;
       for (const auto& sk : compiledSeg.subKernels) {
         if (sk.useDynamicGrid || sk.compactionTotalScratch >= 0 || !sk.runtime.empty() ||
             sk.startSlot_ < segStart || sk.endSlot_ > segEnd || sk.startSlot_ > sk.endSlot_) {
           continue;
         }
         bool allDead = true;
+        bool allFrozenValid = true;
         for (int s = sk.startSlot_; s <= sk.endSlot_; ++s) {
           if (!deadMetadataSlot[static_cast<size_t>(s - segStart)]) {
             allDead = false;
-            break;
+          }
+          const NativeSlot& sl = slots[s];
+          if (!sl.frozenConstantSlot() || sl.hasDynamicOutputSize()) {
+            allFrozenValid = false;
+          } else if (!sl.deadFrozenIntermediate) {
+            for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+              const int si = sl.wiring.outputSlotIndices[o];
+              if (si < 0 || si >= totalOutputSlots || outputSlots == nullptr || outputSlots[si] == nullptr) {
+                allFrozenValid = false;
+                break;
+              }
+              NDArray* outArr = outputSlots[si];
+              DataBuffer* db = outArr->dataBuffer();
+              if (db == nullptr || db->isClosed() ||
+                  (!outArr->isEmpty() && (db->special() == nullptr || !db->isSpecialActual()))) {
+                allFrozenValid = false;
+                break;
+              }
+            }
           }
         }
         if (allDead) {
@@ -1332,12 +2686,18 @@ bool TritonGraphBackend::compileSegmentRanges(const GraphBackendRequest& request
                 "capture-elided dead shape-metadata slot";
           }
           elidedSubKernels++;
+        } else if (allFrozenValid) {
+          for (int s = sk.startSlot_; s <= sk.endSlot_; ++s) {
+            compiledSeg.audit[static_cast<size_t>(s - segStart)].reason =
+                "capture-elided frozen constant slot";
+          }
+          elidedFrozenSubKernels++;
         }
       }
-      if (elidedSubKernels > 0) {
+      if (elidedSubKernels > 0 || elidedFrozenSubKernels > 0) {
         DSP_DIAG(COMPILE,
-                 "TritonGraphBackend: segment [%d-%d] marked %d/%zu sub-kernel(s) as capture-elided dead shape metadata",
-                 segStart, segEnd, elidedSubKernels, compiledSeg.subKernels.size());
+                 "TritonGraphBackend: segment [%d-%d] marked %d dead-metadata + %d frozen-constant sub-kernel(s) (of %zu) as capture-elided",
+                 segStart, segEnd, elidedSubKernels, elidedFrozenSubKernels, compiledSeg.subKernels.size());
       }
     }
   }
