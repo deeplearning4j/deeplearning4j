@@ -142,9 +142,14 @@ CatalogOracleHashIndex& catalogOracleIndex() {
   return index;
 }
 
-EmissionOracleTape*& threadTape() {
-  static thread_local EmissionOracleTape* tape = nullptr;
-  return tape;
+struct OracleTapeTls {
+  EmissionOracleTape* tape = nullptr;
+  std::string oracleScratch;
+};
+
+OracleTapeTls& oracleTapeTls() {
+  static thread_local OracleTapeTls tls;
+  return tls;
 }
 
 bool recordLess(const EmissionOracleRecord& a, const EmissionOracleRecord& b) {
@@ -165,10 +170,11 @@ std::string encodeRecords(const std::vector<EmissionOracleRecord>& records) {
 }  // namespace
 
 void EmissionOracleTape::record(const std::string& oracle, const std::string& query, const std::string& answer) {
+  const bool isCatalog = (this == &catalogEmissionOracleTape());
+  const uint64_t hash = isCatalog ? hashOracleQuery(oracle, query) : 0ULL;
   std::lock_guard<std::mutex> lock(_mutex);
-  if (this == &catalogEmissionOracleTape()) {
+  if (isCatalog) {
     CatalogOracleHashIndex& idx = catalogOracleIndex();
-    const uint64_t hash = hashOracleQuery(oracle, query);
     const size_t existingIdx = idx.find(_records, hash, oracle, query);
     if (existingIdx != static_cast<size_t>(-1)) {
       const EmissionOracleRecord& existing = _records[existingIdx];
@@ -271,25 +277,29 @@ std::string EmissionOracleTape::digest() const {
   return result;
 }
 
-EmissionOracleScope::EmissionOracleScope(EmissionOracleTape* tape) : _previous(threadTape()) {
+EmissionOracleScope::EmissionOracleScope(EmissionOracleTape* tape) : _previous(oracleTapeTls().tape) {
   if (tape != nullptr) g_activeOracleScopeCount.fetch_add(1, std::memory_order_release);
-  threadTape() = tape;
+  oracleTapeTls().tape = tape;
 }
 
 EmissionOracleScope::~EmissionOracleScope() {
-  if (threadTape() != nullptr) g_activeOracleScopeCount.fetch_sub(1, std::memory_order_acq_rel);
-  threadTape() = _previous;
+  auto& tls = oracleTapeTls();
+  if (tls.tape != nullptr) g_activeOracleScopeCount.fetch_sub(1, std::memory_order_acq_rel);
+  tls.tape = _previous;
 }
 
 EmissionOracleTape* boundEmissionOracleTape() {
   if (g_activeOracleScopeCount.load(std::memory_order_acquire) == 0) return nullptr;
-  return threadTape();
+  return oracleTapeTls().tape;
 }
 
 void recordEmissionOracle(const char* oracle, const std::string& query, const std::string& answer) {
   if (g_activeOracleScopeCount.load(std::memory_order_acquire) == 0) return;
-  EmissionOracleTape* tape = threadTape();
-  if (tape != nullptr) tape->record(oracle, query, answer);
+  auto& tls = oracleTapeTls();
+  if (tls.tape != nullptr) {
+    tls.oracleScratch.assign(oracle);
+    tls.tape->record(tls.oracleScratch, query, answer);
+  }
 }
 
 EmissionOracleTape& catalogEmissionOracleTape() {

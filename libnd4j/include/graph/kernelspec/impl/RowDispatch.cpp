@@ -51,6 +51,8 @@
 #include <ops/declarable/helpers/matmul.h>
 #include <ops/declarable/helpers/resize_nearest_index.h>
 
+#include <atomic>
+#include <cstdio>
 #include <mutex>
 #include <algorithm>
 #include <cctype>
@@ -1967,8 +1969,22 @@ RegionVocabularyStore& regionVocabularyStore() {
   static RegionVocabularyStore store;
   return store;
 }
-// > 0 while a RegionVocabularyRecordingScope is alive on this thread.
-thread_local int tl_regionVocabularyRecording = 0;
+// Consolidated TLS for RowDispatch admission & vocabulary recording: collapses 7
+// separate __emutls_get_address lookups on Android (minSdk=28) into one anchor.
+struct RowDispatchTls {
+  int regionVocabularyRecording = 0;
+  std::unordered_map<LongType, int> seenOverflow;
+  std::string rangeKeyBuf;
+  std::string boundedRangeKeyBuf;
+  std::string keyBuf;
+  std::string boundedKeyBuf;
+  std::string digestBuf;
+};
+std::atomic<int> g_activeRegionVocabRecording{0};
+RowDispatchTls& rowDispatchTls() {
+  static thread_local RowDispatchTls tls;
+  return tls;
+}
 
 void recordRegionVocabulary(const DispatchProgramMetadata& region) {
   RegionVocabularyStore& store = regionVocabularyStore();
@@ -1979,8 +1995,14 @@ void recordRegionVocabulary(const DispatchProgramMetadata& region) {
 }
 }  // namespace
 
-RegionVocabularyRecordingScope::RegionVocabularyRecordingScope() { ++tl_regionVocabularyRecording; }
-RegionVocabularyRecordingScope::~RegionVocabularyRecordingScope() { --tl_regionVocabularyRecording; }
+RegionVocabularyRecordingScope::RegionVocabularyRecordingScope() {
+  g_activeRegionVocabRecording.fetch_add(1, std::memory_order_relaxed);
+  ++rowDispatchTls().regionVocabularyRecording;
+}
+RegionVocabularyRecordingScope::~RegionVocabularyRecordingScope() {
+  --rowDispatchTls().regionVocabularyRecording;
+  g_activeRegionVocabRecording.fetch_sub(1, std::memory_order_relaxed);
+}
 
 RegionVocabulary regionVocabularySnapshot() {
   RegionVocabularyStore& store = regionVocabularyStore();
@@ -1996,9 +2018,11 @@ static bool resolveProgramRegionMappingExact(const DispatchProgramMetadata& regi
     ResolvedProgramCall& call, std::string& rejection) {
   call = {};
   // A registration sample's region is what the central projection really produces for that region
-  // key: recorded (only inside a RegionVocabularyRecordingScope; one thread-local read otherwise) so
+  // key: recorded (only inside a RegionVocabularyRecordingScope; one relaxed atomic load otherwise) so
   // the mapping tables can be checked against the attribute names and kinds that exist.
-  if (tl_regionVocabularyRecording > 0 && !region.semantic.empty()) recordRegionVocabulary(region);
+  if (g_activeRegionVocabRecording.load(std::memory_order_relaxed) > 0 &&
+      rowDispatchTls().regionVocabularyRecording > 0 && !region.semantic.empty())
+    recordRegionVocabulary(region);
   rejection = "the lane declares no matching API mapping";
   if (mappings.empty()) return false;
   if (region.semantic.empty()) { rejection = region.reason; return false; }
@@ -4084,10 +4108,12 @@ const std::string& makeBoundedRegisteredLaneCacheKey(const std::string& rawKey, 
   digestBuf.clear();
   digestBuf.reserve(88);
   digestBuf.push_back('\x01');
-  digestBuf.append("S256:");
+  digestBuf.append("S256:", 5);
   digestBuf.append(sd::sha256Hex(rawKey.data(), rawKey.size()));
   digestBuf.push_back(':');
-  digestBuf.append(std::to_string(rawKey.size()));
+  char lenBuf[24];
+  const int lenN = std::snprintf(lenBuf, sizeof(lenBuf), "%zu", rawKey.size());
+  if (lenN > 0) digestBuf.append(lenBuf, static_cast<size_t>(lenN));
   return digestBuf;
 }
 
@@ -4106,24 +4132,64 @@ RegisteredLaneAdmitCache& admitDispatchTablesCache() {
   return *cache;
 }
 
+struct AdmitKeyWriter {
+  std::string& out;
+  char buf[4096];
+  size_t pos = 0;
+
+  explicit AdmitKeyWriter(std::string& target) : out(target) { out.clear(); }
+
+  void flush() {
+    if (pos > 0) {
+      out.append(buf, pos);
+      pos = 0;
+    }
+  }
+
+  void appendBytes(const void* ptr, size_t n) {
+    if (n == 0) return;
+    if (pos + n <= sizeof(buf)) {
+      std::memcpy(buf + pos, ptr, n);
+      pos += n;
+      return;
+    }
+    flush();
+    if (n <= sizeof(buf)) {
+      std::memcpy(buf, ptr, n);
+      pos = n;
+    } else {
+      out.append(static_cast<const char*>(ptr), n);
+    }
+  }
+
+  template <typename T>
+  void appendPod(const T& v) {
+    appendBytes(&v, sizeof(T));
+  }
+
+  void appendDouble(double v) {
+    uint64_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    appendPod(bits);
+  }
+
+  void appendStr(const std::string& str) {
+    const size_t n = str.size();
+    appendPod(n);
+    if (n > 0) appendBytes(str.data(), n);
+  }
+};
+
 template <typename InternId>
-bool appendRegisteredLaneMemberKey(const RowDispatch& d, InternId&& internId, std::string& keyOut) {
+bool appendRegisteredLaneMemberKey(const RowDispatch& d, InternId&& internId, AdmitKeyWriter& w) {
   const SlotDescriptor& sl = d.slot;
   if (sl.opName == "fused_elementwise_chain" || d.compaction.kind != KernelSpec::CompactionKind::NONE) {
     return false;
   }
-  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
-  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
-  auto appendDouble = [&](double v) {
-    uint64_t bits = 0;
-    std::memcpy(&bits, &v, sizeof(bits));
-    appendPod(bits);
-  };
-  auto appendStr = [&](const std::string& str) {
-    const size_t n = str.size();
-    appendPod(n);
-    if (n > 0) keyOut.append(str.data(), n);
-  };
+  auto appendBytes = [&](const void* ptr, size_t n) { w.appendBytes(ptr, n); };
+  auto appendPod = [&](const auto& v) { w.appendPod(v); };
+  auto appendDouble = [&](double v) { w.appendDouble(v); };
+  auto appendStr = [&](const std::string& str) { w.appendStr(str); };
   auto appendOperand = [&](const SlotOperand& op) -> bool {
     const int cid = internId(op.id);
     if (cid < 0) return false;
@@ -4245,17 +4311,10 @@ bool appendRegisteredLaneMemberKey(const RowDispatch& d, InternId&& internId, st
 }
 
 bool buildAdmitMemberKey(const void* tablesKey, const RowDispatch& d, std::string& keyOut) {
-  keyOut.clear();
-  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
-  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
-  auto appendStr = [&](const std::string& str) {
-    const size_t n = str.size();
-    appendPod(n);
-    if (n > 0) keyOut.append(str.data(), n);
-  };
-  appendPod(tablesKey);
+  AdmitKeyWriter w(keyOut);
+  w.appendPod(tablesKey);
   const DeviceProfile* active = activeAdmissionDevice();
-  appendStr((active != nullptr ? *active : d.slot.device).profileKey());
+  w.appendStr((active != nullptr ? *active : d.slot.device).profileKey());
   LongType seenIds[32];
   int numSeen = 0;
   auto internId = [&](LongType id) -> int {
@@ -4265,7 +4324,9 @@ bool buildAdmitMemberKey(const void* tablesKey, const RowDispatch& d, std::strin
     seenIds[numSeen] = id;
     return numSeen++;
   };
-  return appendRegisteredLaneMemberKey(d, internId, keyOut);
+  if (!appendRegisteredLaneMemberKey(d, internId, w)) return false;
+  w.flush();
+  return true;
 }
 
 bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDispatch& d, std::string& keyOut) {
@@ -4273,35 +4334,28 @@ bool buildRegisteredLaneAdmitKey(const RegisteredLaneTables& entry, const RowDis
 }
 
 bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const std::vector<RowDispatch>& members,
-                                      const std::vector<LongType>& segmentOutputs, std::string& keyOut) {
+                                      const std::vector<LongType>& segmentOutputs, std::string& keyOut,
+                                      std::unordered_map<LongType, int>& seenOverflow) {
   if (members.empty()) return false;
   for (const RowDispatch& m : members) {
     if (!m.slot.compilation.artifactOutputDirectory.empty()) return false;
   }
-  keyOut.clear();
-  auto appendBytes = [&](const void* ptr, size_t n) { keyOut.append(static_cast<const char*>(ptr), n); };
-  auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
-  auto appendStr = [&](const std::string& str) {
-    const size_t n = str.size();
-    appendPod(n);
-    if (n > 0) keyOut.append(str.data(), n);
-  };
-  appendPod(entry.accessor);
+  AdmitKeyWriter w(keyOut);
+  w.appendPod(entry.accessor);
   const DeviceProfile* active = activeAdmissionDevice();
   if (active != nullptr) {
     const uint8_t hasActive = 1;
-    appendPod(hasActive);
-    appendStr(active->profileKey());
+    w.appendPod(hasActive);
+    w.appendStr(active->profileKey());
   } else {
     const uint8_t hasActive = 0;
-    appendPod(hasActive);
+    w.appendPod(hasActive);
   }
   const size_t nMembers = members.size();
-  appendPod(nMembers);
+  w.appendPod(nMembers);
   LongType seenIds[64];
   int numSeen = 0;
   bool overflowActive = false;
-  thread_local std::unordered_map<LongType, int> seenOverflow;
   auto internId = [&](LongType id) -> int {
     if (!overflowActive) {
       for (int i = 0; i < numSeen; ++i)
@@ -4319,8 +4373,8 @@ bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const s
     return it->second;
   };
   for (const RowDispatch& m : members) {
-    if (active == nullptr) appendStr(m.slot.device.profileKey());
-    if (!appendRegisteredLaneMemberKey(m, internId, keyOut)) return false;
+    if (active == nullptr) w.appendStr(m.slot.device.profileKey());
+    if (!appendRegisteredLaneMemberKey(m, internId, w)) return false;
   }
   // planDispatchRange() only queries whether a member's own output id appears in
   // segmentOutputs (RowDispatchRange.cpp); unrelated downstream ids do not affect
@@ -4328,16 +4382,16 @@ bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const s
   // published bit so identical layer patterns share one range-admit cache entry.
   size_t totalMemberOutputs = 0;
   for (const RowDispatch& m : members) totalMemberOutputs += m.slot.outputs.size();
-  appendPod(totalMemberOutputs);
+  w.appendPod(totalMemberOutputs);
   if (segmentOutputs.empty()) {
     const uint8_t zero = 0;
-    for (size_t k = 0; k < totalMemberOutputs; ++k) appendPod(zero);
+    for (size_t k = 0; k < totalMemberOutputs; ++k) w.appendPod(zero);
   } else if (totalMemberOutputs * segmentOutputs.size() <= 1024) {
     for (const RowDispatch& m : members) {
       for (const SlotOperand& out : m.slot.outputs) {
         const uint8_t pub =
             (std::find(segmentOutputs.begin(), segmentOutputs.end(), out.id) != segmentOutputs.end()) ? 1 : 0;
-        appendPod(pub);
+        w.appendPod(pub);
       }
     }
   } else {
@@ -4346,10 +4400,11 @@ bool buildRegisteredLaneRangeAdmitKey(const RegisteredLaneTables& entry, const s
     for (const RowDispatch& m : members) {
       for (const SlotOperand& out : m.slot.outputs) {
         const uint8_t pub = std::binary_search(sortedSegOut.begin(), sortedSegOut.end(), out.id) ? 1 : 0;
-        appendPod(pub);
+        w.appendPod(pub);
       }
     }
   }
+  w.flush();
   return true;
 }
 
@@ -4358,17 +4413,16 @@ RouteVerdict admitRangeCached(const RegisteredLaneTables& entry, const std::vect
   if (probeDepth() != 0 || kernelSpecCensusAbsorbsDefect() || boundEmissionOracleTape() != nullptr) {
     return entry.admitRange(entry, members, segmentOutputs);
   }
-  thread_local std::string rangeKeyBuf;
-  if (!buildRegisteredLaneRangeAdmitKey(entry, members, segmentOutputs, rangeKeyBuf)) {
-    if (rangeKeyBuf.capacity() > kMaxThreadLocalRangeKeyCapacity) std::string().swap(rangeKeyBuf);
+  RowDispatchTls& tls = rowDispatchTls();
+  if (!buildRegisteredLaneRangeAdmitKey(entry, members, segmentOutputs, tls.rangeKeyBuf, tls.seenOverflow)) {
+    if (tls.rangeKeyBuf.capacity() > kMaxThreadLocalRangeKeyCapacity) std::string().swap(tls.rangeKeyBuf);
     return entry.admitRange(entry, members, segmentOutputs);
   }
-  thread_local std::string boundedRangeKeyBuf;
-  const std::string& cacheKey = makeBoundedRegisteredLaneCacheKey(rangeKeyBuf, boundedRangeKeyBuf);
-  if (rangeKeyBuf.capacity() > kMaxThreadLocalRangeKeyCapacity) {
+  const std::string& cacheKey = makeBoundedRegisteredLaneCacheKey(tls.rangeKeyBuf, tls.boundedRangeKeyBuf);
+  if (tls.rangeKeyBuf.capacity() > kMaxThreadLocalRangeKeyCapacity) {
     // Release multi-MB raw serialization scratch after hashing into the compact 80-byte key.
-    if (&cacheKey == &boundedRangeKeyBuf) {
-      std::string().swap(rangeKeyBuf);
+    if (&cacheKey == &tls.boundedRangeKeyBuf) {
+      std::string().swap(tls.rangeKeyBuf);
     }
   }
   const uint64_t stamp = emissionOracleStamp();
@@ -4408,12 +4462,11 @@ RouteVerdict admitEntryCached(const RegisteredLaneTables& entry, const RowDispat
       !dispatch.slot.compilation.artifactOutputDirectory.empty()) {
     return entry.admit(entry, dispatch);
   }
-  thread_local std::string keyBuf;
-  if (!buildRegisteredLaneAdmitKey(entry, dispatch, keyBuf)) {
+  RowDispatchTls& tls = rowDispatchTls();
+  if (!buildRegisteredLaneAdmitKey(entry, dispatch, tls.keyBuf)) {
     return entry.admit(entry, dispatch);
   }
-  thread_local std::string boundedKeyBuf;
-  const std::string& cacheKey = makeBoundedRegisteredLaneCacheKey(keyBuf, boundedKeyBuf);
+  const std::string& cacheKey = makeBoundedRegisteredLaneCacheKey(tls.keyBuf, tls.boundedKeyBuf);
   const uint64_t stamp = emissionOracleStamp();
   auto& cache = registeredLaneAdmitCache();
   {
@@ -4535,8 +4588,7 @@ bool lookupAdmitDispatchCache(const void* tablesKey, const RowDispatch& dispatch
     return false;
   }
   if (keyBuf.size() > kMaxInlineRegisteredLaneAdmitKeyBytes) {
-    thread_local std::string digestBuf;
-    const std::string& bounded = makeBoundedRegisteredLaneCacheKey(keyBuf, digestBuf);
+    const std::string& bounded = makeBoundedRegisteredLaneCacheKey(keyBuf, rowDispatchTls().digestBuf);
     keyBuf = bounded;
   }
   stampOut = emissionOracleStamp();

@@ -23,6 +23,7 @@
 #include <system/common.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <exception>
 #include <map>
@@ -183,12 +184,23 @@ struct EmissionFailurePrimitive {
   std::string text;
   bool unwinding = false;
 };
-thread_local EmissionFailurePrimitive tlEmissionFailure;
-
-// formatPrimitiveBindingReport's record. The engine is the probing lane's own
-// name, a string with static storage; null outside a probe.
-thread_local const char* tlEmittingEngine = nullptr;
-thread_local bool tlOperandCensusPhase = false;
+// Single TLS block for KernelExpr emission scopes: collapses 3 separate
+// __emutls_get_address lookups on Android (minSdk=28) into one anchor, and
+// relaxed atomic counters bypass TLS altogether on the hot non-throwing,
+// non-census EmittingPrimitiveScope path.
+struct KernelExprTls {
+  EmissionFailurePrimitive failure;
+  // formatPrimitiveBindingReport's record. The engine is the probing lane's own
+  // name, a string with static storage; null outside a probe.
+  const char* emittingEngine = nullptr;
+  bool operandCensusPhase = false;
+};
+std::atomic<int> g_activeEmittingEngineCount{0};
+std::atomic<int> g_unwindingFailureCount{0};
+KernelExprTls& kernelExprTls() {
+  static thread_local KernelExprTls tls;
+  return tls;
+}
 struct PrimitiveBindingCount {
   uint64_t operandCensus = 0;
   uint64_t elsewhere = 0;
@@ -204,12 +216,13 @@ PrimitiveBindings& primitiveBindings() {
   return *bindings;
 }
 
-void countPrimitiveBinding(const char* family, const char* name, DataType compute) {
+void countPrimitiveBinding(const char* emittingEngine, bool operandCensusPhase, const char* family, const char* name,
+                           DataType compute) {
   PrimitiveBindings& bindings = primitiveBindings();
-  PrimitiveBindingKey key(tlEmittingEngine, family, name, static_cast<int>(compute));
+  PrimitiveBindingKey key(emittingEngine, family, name, static_cast<int>(compute));
   std::lock_guard<std::mutex> lock(bindings.mutex);
   PrimitiveBindingCount& count = bindings.counts[std::move(key)];
-  if (tlOperandCensusPhase) ++count.operandCensus;
+  if (operandCensusPhase) ++count.operandCensus;
   else ++count.elsewhere;
 }
 }  // namespace
@@ -221,24 +234,46 @@ EmittingPrimitiveScope::EmittingPrimitiveScope(const char* family, const char* n
       compute_(compute),
       integerWidth_(integerWidth),
       uncaught_(std::uncaught_exceptions()) {
-  tlEmissionFailure.unwinding = false;
-  if (tlEmittingEngine == nullptr) return;
+  if (g_unwindingFailureCount.load(std::memory_order_relaxed) == 0 &&
+      g_activeEmittingEngineCount.load(std::memory_order_relaxed) == 0) {
+    return;
+  }
+  auto& tls = kernelExprTls();
+  if (tls.failure.unwinding) {
+    tls.failure.unwinding = false;
+    g_unwindingFailureCount.fetch_sub(1, std::memory_order_relaxed);
+  }
+  if (tls.emittingEngine == nullptr) return;
   // A count is a diagnostic: failing to record one never fails the emission.
   try {
-    countPrimitiveBinding(family, name, compute);
+    countPrimitiveBinding(tls.emittingEngine, tls.operandCensusPhase, family, name, compute);
   } catch (...) {
   }
 }
 
-EmittingEngineScope::EmittingEngineScope(const char* engine) noexcept : previous_(tlEmittingEngine) {
-  tlEmittingEngine = engine;
+EmittingEngineScope::EmittingEngineScope(const char* engine) noexcept : previous_(kernelExprTls().emittingEngine) {
+  if (previous_ == nullptr && engine != nullptr) {
+    g_activeEmittingEngineCount.fetch_add(1, std::memory_order_relaxed);
+  } else if (previous_ != nullptr && engine == nullptr) {
+    g_activeEmittingEngineCount.fetch_sub(1, std::memory_order_relaxed);
+  }
+  kernelExprTls().emittingEngine = engine;
 }
-EmittingEngineScope::~EmittingEngineScope() { tlEmittingEngine = previous_; }
+EmittingEngineScope::~EmittingEngineScope() {
+  auto& tls = kernelExprTls();
+  const char* cur = tls.emittingEngine;
+  if (cur != nullptr && previous_ == nullptr) {
+    g_activeEmittingEngineCount.fetch_sub(1, std::memory_order_relaxed);
+  } else if (cur == nullptr && previous_ != nullptr) {
+    g_activeEmittingEngineCount.fetch_add(1, std::memory_order_relaxed);
+  }
+  tls.emittingEngine = previous_;
+}
 
-OperandCensusPhaseScope::OperandCensusPhaseScope() noexcept : previous_(tlOperandCensusPhase) {
-  tlOperandCensusPhase = true;
+OperandCensusPhaseScope::OperandCensusPhaseScope() noexcept : previous_(kernelExprTls().operandCensusPhase) {
+  kernelExprTls().operandCensusPhase = true;
 }
-OperandCensusPhaseScope::~OperandCensusPhaseScope() { tlOperandCensusPhase = previous_; }
+OperandCensusPhaseScope::~OperandCensusPhaseScope() { kernelExprTls().operandCensusPhase = previous_; }
 
 std::string formatPrimitiveBindingReport() {
   PrimitiveBindings& bindings = primitiveBindings();
@@ -262,21 +297,29 @@ std::string formatPrimitiveBindingReport() {
 }
 
 EmittingPrimitiveScope::~EmittingPrimitiveScope() {
-  if (std::uncaught_exceptions() <= uncaught_ || tlEmissionFailure.unwinding) return;
-  tlEmissionFailure.unwinding = true;
+  if (std::uncaught_exceptions() <= uncaught_) return;
+  auto& tls = kernelExprTls();
+  if (tls.failure.unwinding) return;
+  tls.failure.unwinding = true;
+  g_unwindingFailureCount.fetch_add(1, std::memory_order_relaxed);
   // The record is a diagnostic: an allocation failure while building it is
   // dropped, never thrown from a destructor during unwinding.
   try {
     std::string text = std::string(family_) + " " + name_ + " compute=" + DataTypeUtils::asString(compute_);
     if (integerWidth_ != 0) text += " integral";
-    tlEmissionFailure.text = std::move(text);
+    tls.failure.text = std::move(text);
   } catch (...) {
   }
 }
 
 std::string takeEmissionFailurePrimitive() {
-  std::string text = std::move(tlEmissionFailure.text);
-  tlEmissionFailure = EmissionFailurePrimitive();
+  auto& tls = kernelExprTls();
+  std::string text = std::move(tls.failure.text);
+  if (tls.failure.unwinding) {
+    tls.failure.unwinding = false;
+    g_unwindingFailureCount.fetch_sub(1, std::memory_order_relaxed);
+  }
+  tls.failure.text.clear();
   return text;
 }
 

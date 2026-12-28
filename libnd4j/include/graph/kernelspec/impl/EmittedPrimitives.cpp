@@ -28,12 +28,14 @@
 #include <graph/kernelspec/RuntimeOracles.h>
 #include <system/common.h>
 
+#include <array>
+#include <atomic>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -57,16 +59,28 @@ struct EmittedTensorRecord {
 };
 struct EmittedPrimitives {
   // Per ExprOp: bit 0 emitted by the lane's own statement, bit 1 reached
-  // through a shared composition.
-  std::vector<uint8_t> expr = std::vector<uint8_t>(static_cast<size_t>(kExprOpCount), 0);
+  // through a shared composition. Fixed inline arrays avoid per-clear/suspend
+  // heap allocations.
+  std::array<uint8_t, static_cast<size_t>(kExprOpCount)> expr{};
   // Per ExprOp: how many times it was reached (INC-831c17766a23 / INC-18b184531d33 node-count witness).
-  std::vector<uint64_t> exprCount = std::vector<uint64_t>(static_cast<size_t>(kExprOpCount), 0);
+  std::array<uint64_t, static_cast<size_t>(kExprOpCount)> exprCount{};
   // TensorOp name -> the same two bits and the application count, in first-reached order.
   std::vector<EmittedTensorRecord> tensor;
 };
-thread_local EmittedPrimitives tlEmittedPrimitives;
-// The records of the emissions a nested one interrupted on this thread, innermost last.
-thread_local std::vector<EmittedPrimitives> tlSuspendedEmittedPrimitives;
+// Single TLS block for EmittedPrimitives recording + witness depth: collapses 3
+// separate __emutls_get_address lookups on Android (minSdk=28) into one anchor.
+struct EmittedPrimitivesTls {
+  EmittedPrimitives current;
+  // The records of the emissions a nested one interrupted on this thread, innermost last.
+  std::vector<EmittedPrimitives> suspended;
+  // LaneEmittedWitnessScopes open on this thread.
+  int laneWitnessDepth = 0;
+};
+std::atomic<int> g_activeLaneWitnessCount{0};
+EmittedPrimitivesTls& emittedPrimitivesTls() {
+  static thread_local EmittedPrimitivesTls tls;
+  return tls;
+}
 
 void appendEmitted(std::string& text, const char* name, uint8_t how) {
   if (!text.empty() && text.back() != '[') text += ",";
@@ -162,16 +176,18 @@ void mergeStage(EmittedPrimitives& into, const EmittedStageRecord& stage) {
 
 void noteEmittedExprOp(ExprOp op, bool expanded) {
   const size_t at = static_cast<size_t>(op);
-  if (at >= tlEmittedPrimitives.expr.size()) return;
-  tlEmittedPrimitives.expr[at] |= expanded ? 2 : 1;
-  ++tlEmittedPrimitives.exprCount[at];
+  auto& cur = emittedPrimitivesTls().current;
+  if (at >= cur.expr.size()) return;
+  cur.expr[at] |= expanded ? 2 : 1;
+  ++cur.exprCount[at];
 }
 
 // Every application counts: TensorLaneTable::apply notes each token it dispatches, and every central expansion notes
 // the token it composes, so one hook counts every lane's emission alike.
 void noteEmittedTensorOp(const char* name, bool expanded) {
   const uint8_t how = expanded ? 2 : 1;
-  for (auto& entry : tlEmittedPrimitives.tensor) {
+  auto& cur = emittedPrimitivesTls().current;
+  for (auto& entry : cur.tensor) {
     if (entry.name != name) continue;
     entry.how |= how;
     ++entry.count;
@@ -181,45 +197,73 @@ void noteEmittedTensorOp(const char* name, bool expanded) {
   record.name = name;
   record.how = how;
   record.count = 1;
-  tlEmittedPrimitives.tensor.push_back(std::move(record));
+  cur.tensor.push_back(std::move(record));
 }
 
-void clearEmittedPrimitives() { tlEmittedPrimitives = EmittedPrimitives(); }
+void clearEmittedPrimitives() {
+  auto& cur = emittedPrimitivesTls().current;
+  cur.expr.fill(0);
+  cur.exprCount.fill(0);
+  cur.tensor.clear();
+}
 
 void suspendEmittedPrimitives() {
-  tlSuspendedEmittedPrimitives.push_back(std::move(tlEmittedPrimitives));
-  tlEmittedPrimitives = EmittedPrimitives();
+  auto& tls = emittedPrimitivesTls();
+  tls.suspended.push_back(std::move(tls.current));
+  tls.current.expr.fill(0);
+  tls.current.exprCount.fill(0);
+  tls.current.tensor.clear();
 }
 
 void resumeEmittedPrimitives() {
-  if (tlSuspendedEmittedPrimitives.empty()) return;
-  tlEmittedPrimitives = std::move(tlSuspendedEmittedPrimitives.back());
-  tlSuspendedEmittedPrimitives.pop_back();
+  auto& tls = emittedPrimitivesTls();
+  if (tls.suspended.empty()) return;
+  tls.current = std::move(tls.suspended.back());
+  tls.suspended.pop_back();
 }
 
 // The emitting thread's record of the stage being emitted (since its entry), in the proof line's text form.
-std::string emittedPrimitivesText() { return primitivesTextOf(tlEmittedPrimitives); }
+std::string emittedPrimitivesText() { return primitivesTextOf(emittedPrimitivesTls().current); }
 
-std::string emittedCountsText() { return countsTextOf(tlEmittedPrimitives); }
+std::string emittedCountsText() { return countsTextOf(emittedPrimitivesTls().current); }
 
 namespace {
+inline void appendI64Dec(std::string& dst, long long v) {
+  char buf[24];
+  const int n = std::snprintf(buf, sizeof(buf), "%lld", v);
+  if (n > 0) dst.append(buf, static_cast<size_t>(n));
+}
+
 // A dispatch's identity in the slot store: the same native identity and bound storage signature on every path that
 // emits or reuses its stages, so a reuse finds the slots its emission filed.
 std::string emittedPrimitivesKey(const std::string& engine, const RowDispatch& dispatch) {
-  std::ostringstream key;
   const KernelSpec* spec = dispatch.programSpec != nullptr ? dispatch.programSpec : dispatch.row;
-  key << engine << '|' << (spec != nullptr ? spec->name : std::string()) << '|' << dispatch.slot.opHash << '|'
-      << static_cast<int>(dispatch.slot.legacyFamily) << ':' << dispatch.slot.legacyOpNum << '|'
-      << static_cast<int>(dispatch.compute);
+  std::string key;
+  key.reserve(192);
+  key.append(engine);
+  key.push_back('|');
+  if (spec != nullptr) key.append(spec->name);
+  key.push_back('|');
+  appendI64Dec(key, static_cast<long long>(dispatch.slot.opHash));
+  key.push_back('|');
+  appendI64Dec(key, static_cast<long long>(static_cast<int>(dispatch.slot.legacyFamily)));
+  key.push_back(':');
+  appendI64Dec(key, static_cast<long long>(dispatch.slot.legacyOpNum));
+  key.push_back('|');
+  appendI64Dec(key, static_cast<long long>(static_cast<int>(dispatch.compute)));
   for (const auto* operands : {&dispatch.slot.inputs, &dispatch.slot.outputs}) {
-    key << '|';
+    key.push_back('|');
     for (const auto& operand : *operands) {
-      key << static_cast<int>(operand.type) << '[';
-      for (LongType dim : operand.shape) key << dim << ',';
-      key << ']';
+      appendI64Dec(key, static_cast<long long>(static_cast<int>(operand.type)));
+      key.push_back('[');
+      for (LongType dim : operand.shape) {
+        appendI64Dec(key, static_cast<long long>(dim));
+        key.push_back(',');
+      }
+      key.push_back(']');
     }
   }
-  return key.str();
+  return key;
 }
 
 // RowDispatchTemplates.h's row_dispatch::memberName, the op naming every proof line uses.
@@ -242,9 +286,6 @@ RememberedPrimitives& rememberedPrimitives() {
   static RememberedPrimitives store;
   return store;
 }
-
-// LaneEmittedWitnessScopes open on this thread.
-thread_local int tlLaneEmittedWitnessDepth = 0;
 }  // namespace
 
 std::string emittedRangeProgram(const std::string& engine, const std::vector<RowDispatch>& members) {
@@ -259,7 +300,7 @@ std::string emittedRangeProgram(const std::string& engine, const std::vector<Row
 void rememberEmittedStage(const std::string& engine, const RowDispatch& dispatch, const std::string& program,
                           size_t stage, size_t stageCount) {
   if (stage >= stageCount) THROW_EXCEPTION("rememberEmittedStage: the stage is not one of the program's");
-  EmittedStageRecord record = stageRecordOf(tlEmittedPrimitives);
+  EmittedStageRecord record = stageRecordOf(emittedPrimitivesTls().current);
   // The restated-leaf witness (ruling 0795b8ba): every INPUT_EXTENT / ARG_PARAM of the dispatch's row reaches the lanes
   // as SCALAR_INTEGRAL (RowDispatchSelect.cpp's resolveCallScalars; RowDispatch::integralScalarSources is the restated
   // list, one source per slot). A stage that read a SCALAR_INTEGRAL therefore reached each restated leaf through that
@@ -370,14 +411,24 @@ void forgetEmittedPrimitiveSlots() {
   store.byDispatch.clear();
 }
 
-void beginLaneEmittedWitness() { ++tlLaneEmittedWitnessDepth; }
+void beginLaneEmittedWitness() {
+  g_activeLaneWitnessCount.fetch_add(1, std::memory_order_relaxed);
+  ++emittedPrimitivesTls().laneWitnessDepth;
+}
 
 void endLaneEmittedWitness() {
-  if (tlLaneEmittedWitnessDepth > 0) --tlLaneEmittedWitnessDepth;
+  auto& depth = emittedPrimitivesTls().laneWitnessDepth;
+  if (depth > 0) {
+    --depth;
+    g_activeLaneWitnessCount.fetch_sub(1, std::memory_order_relaxed);
+  }
 }
 
 // A dry-run probe nested inside the scope (EmissionProbe.h's probeDepth) publishes its own lines, as everywhere else.
-bool laneEmittedWitnessOpen() { return tlLaneEmittedWitnessDepth > 0 && probeDepth() == 0; }
+bool laneEmittedWitnessOpen() {
+  return g_activeLaneWitnessCount.load(std::memory_order_relaxed) > 0 &&
+         emittedPrimitivesTls().laneWitnessDepth > 0 && probeDepth() == 0;
+}
 
 namespace {
 
