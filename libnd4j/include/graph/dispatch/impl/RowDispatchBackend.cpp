@@ -585,9 +585,39 @@ bool buildLaneSlotDescKey(const kernelspec::SlotDescriptor& sl, std::string& key
       sl.flags.ltEpilogueMember != 0 || !sl.rejection.empty()) {
     return false;
   }
-  keyOut.clear();
+  // Stage all ~60-100 small POD/shape/stride appends into a stack buffer so typical slots
+  // perform ONE keyOut.assign() instead of ~90 out-of-line std::string::append calls.
+  char stackBuf[2048];
+  size_t stackPos = 0;
+  bool flushed = false;
+  auto flushBuf = [&]() {
+    if (stackPos > 0) {
+      if (!flushed) {
+        keyOut.assign(stackBuf, stackPos);
+        flushed = true;
+      } else {
+        keyOut.append(stackBuf, stackPos);
+      }
+      stackPos = 0;
+    }
+  };
   auto appendBytes = [&](const void* ptr, size_t n) {
-    keyOut.append(static_cast<const char*>(ptr), n);
+    if (n == 0) return;
+    if (stackPos + n <= sizeof(stackBuf)) {
+      std::memcpy(stackBuf + stackPos, ptr, n);
+      stackPos += n;
+      return;
+    }
+    flushBuf();
+    if (n <= sizeof(stackBuf)) {
+      std::memcpy(stackBuf, ptr, n);
+      stackPos = n;
+    } else if (!flushed) {
+      keyOut.assign(static_cast<const char*>(ptr), n);
+      flushed = true;
+    } else {
+      keyOut.append(static_cast<const char*>(ptr), n);
+    }
   };
   auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
   auto appendDouble = [&](double v) {
@@ -598,7 +628,7 @@ bool buildLaneSlotDescKey(const kernelspec::SlotDescriptor& sl, std::string& key
   auto appendStr = [&](const std::string& str) {
     const size_t n = str.size();
     appendPod(n);
-    if (n > 0) keyOut.append(str.data(), n);
+    if (n > 0) appendBytes(str.data(), n);
   };
   LongType seenIds[64];
   int numSeen = 0;
@@ -687,6 +717,8 @@ bool buildLaneSlotDescKey(const kernelspec::SlotDescriptor& sl, std::string& key
   appendPod(sl.compilation.runtimeCompilationAllowed);
   appendStr(sl.compilation.runtimeArtifactDirectory);
   appendStr(sl.compilation.artifactOutputDirectory);
+  flushBuf();
+  if (!flushed) keyOut.clear();
   return true;
 }
 

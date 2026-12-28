@@ -539,6 +539,15 @@ struct VulkanPreReplayTls {
   VerifiedStagingAddrList verifiedStaging;
   size_t verifiedPrevMapSize = 0;
   VulkanExecStagingStamp execStamp;
+  uint64_t preReplaySurfaceToken = 0;
+  const NativeDynamicShapePlan* effectiveExtPlan = nullptr;
+  const NativeSlot* effectiveExtSlots = nullptr;
+  NDArray** effectiveExtPtr = nullptr;
+  NDArray** effectiveExtRawPtr = nullptr;
+  int effectiveExtNum = 0;
+  int effectiveExtDevice = -1;
+  uint64_t effectiveExtToken = 0;
+  uint64_t effectiveExtResetEpoch = 0;
   FrozenFastHitTls frozenFast;
   std::vector<ExecutionBinding> executionBindings;
   SegmentDeviceBinding segmentDeviceBinding;
@@ -556,11 +565,17 @@ std::atomic<bool> g_anyExecStagingStampSet{false};
 struct ScopedPrecomputedReadHere {
   VulkanPreReplayTls& tls;
   const std::vector<bool>* prev = nullptr;
-  explicit ScopedPrecomputedReadHere(const std::vector<bool>* mask)
-      : tls(tlVulkanPreReplay()), prev(tls.precomputedReadHere) {
+  uint64_t prevSurfaceToken = 0;
+  explicit ScopedPrecomputedReadHere(const std::vector<bool>* mask, uint64_t surfaceToken = 0)
+      : tls(tlVulkanPreReplay()), prev(tls.precomputedReadHere),
+        prevSurfaceToken(tls.preReplaySurfaceToken) {
     tls.precomputedReadHere = mask;
+    tls.preReplaySurfaceToken = surfaceToken;
   }
-  ~ScopedPrecomputedReadHere() { tls.precomputedReadHere = prev; }
+  ~ScopedPrecomputedReadHere() {
+    tls.precomputedReadHere = prev;
+    tls.preReplaySurfaceToken = prevSurfaceToken;
+  }
 };
 
 struct ScopedPreResolvedExecContext {
@@ -1091,7 +1106,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   auto tAfterStage = tAfterScan;
   auto tAfterView = tAfterScan;
   if (!spansDevices) {
-    ScopedPrecomputedReadHere precomputedReadHere(cachedReadHereMaskPtr);
+    ScopedPrecomputedReadHere precomputedReadHere(cachedReadHereMaskPtr, verifiedSurfaceToken);
     const Status staging =
         stageInputs(externalInputs, "vulkan_frozen_fast_path", externalInputs);
     if (staging != Status::OK) return staging;
@@ -2488,6 +2503,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
 
   auto fail = [&](DspStagingSyncStatus status) -> DspStagingSyncResult {
     stagingMaintainedThisExec_ = false;
+    tlVulkanPreReplay().effectiveExtPlan = nullptr;
     return {nullptr, status, 0, false};
   };
   VulkanPreReplayTls& tlsStaging = tlVulkanPreReplay();
@@ -2518,11 +2534,37 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       stagingHostMirrorMap().erase(this);
     }
     g_stagingMirrorResetEpoch.fetch_add(1, std::memory_order_acq_rel);
+    tlsStaging.effectiveExtPlan = nullptr;
     activeStagingDevice_ = device;
   }
   activeStagingBuffers_ = stagingTable;
-  std::memcpy(effectiveExternals_, externalArrays,
-              sizeof(NDArray*) * static_cast<size_t>(numExt));
+  const uint64_t curResetEpoch = g_stagingMirrorResetEpoch.load(std::memory_order_acquire);
+  const bool planFrozen = planLifecycle_.isInFrozenOrReplayState();
+  const bool skipEffectiveMemcpy =
+      (externalArrays == effectiveExternals_) ||
+      (tlsStaging.preReplaySurfaceToken != 0 && planLifecycle_.isReplaying() &&
+       tlsStaging.effectiveExtPlan == this && tlsStaging.effectiveExtSlots == slots_ &&
+       tlsStaging.effectiveExtPtr == effectiveExternals_ &&
+       tlsStaging.effectiveExtRawPtr == externalArrays &&
+       tlsStaging.effectiveExtNum == numExt && tlsStaging.effectiveExtDevice == device &&
+       tlsStaging.effectiveExtToken == tlsStaging.preReplaySurfaceToken &&
+       tlsStaging.effectiveExtResetEpoch == curResetEpoch);
+  if (!skipEffectiveMemcpy) {
+    std::memcpy(effectiveExternals_, externalArrays,
+                sizeof(NDArray*) * static_cast<size_t>(numExt));
+    if (tlsStaging.preReplaySurfaceToken != 0 && planLifecycle_.isReplaying()) {
+      tlsStaging.effectiveExtPlan = this;
+      tlsStaging.effectiveExtSlots = slots_;
+      tlsStaging.effectiveExtPtr = effectiveExternals_;
+      tlsStaging.effectiveExtRawPtr = externalArrays;
+      tlsStaging.effectiveExtNum = numExt;
+      tlsStaging.effectiveExtDevice = device;
+      tlsStaging.effectiveExtToken = tlsStaging.preReplaySurfaceToken;
+      tlsStaging.effectiveExtResetEpoch = curResetEpoch;
+    } else {
+      tlsStaging.effectiveExtPlan = nullptr;
+    }
+  }
 
   // The staging copy refreshes only the device side, and syncToPrimary skips
   // D2H while replay is active, so a host reader of the replica (an op that
@@ -2556,8 +2598,6 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
     }
   }
 
-  const uint64_t curResetEpoch = g_stagingMirrorResetEpoch.load(std::memory_order_acquire);
-  const bool planFrozen = planLifecycle_.isInFrozenOrReplayState();
   refreshPreReplayTlsCache(
       tlsStaging, this, slots_, numSlots_, numExt, device,
       cachedVariableExtIndices_, planFrozen, curResetEpoch,
@@ -2586,11 +2626,17 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   const size_t numStageable = tlsStaging.stageableIndices.size();
   for (size_t si = 0; si < numStageable; ++si) {
     const int index = tlsStaging.stageableIndices[si];
-    // Written-in-place state (KV/GDN caches) is never staged; effectiveExternals_
-    // already holds externalArrays[index] from the memcpy above.
-    if (!planFrozen && isExternalInputWrittenInPlace(index)) continue;
     NDArray* source = externalArrays[index];
-    if (source == nullptr) continue;
+    // Written-in-place state (KV/GDN caches) is never staged; keep effectiveExternals_
+    // aligned with externalArrays[index] even when steady-state full-table memcpy is skipped.
+    if (!planFrozen && isExternalInputWrittenInPlace(index)) {
+      effectiveExternals_[index] = source;
+      continue;
+    }
+    if (source == nullptr) {
+      effectiveExternals_[index] = nullptr;
+      continue;
+    }
     // Device-managed state (KV/conv caches written in place) is never staged;
     // check inline TLS cache before cross-TU isDeviceManagedExternalInput() call
     // (~42 KV/GDN caches hit in O(1) with 0 cross-TU calls and 0 TLS lookups/token).
@@ -2618,6 +2664,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       continue;
     }
     if (srcDbForDm == nullptr) {
+      effectiveExternals_[index] = source;
       continue;
     }
 
@@ -2635,6 +2682,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
         staging != nullptr ? staging->shapeInfoConstBuffer() : nullptr;
     if ((stgShapeBuf == nullptr || stgShapeBuf != source->shapeInfoConstBuffer()) &&
         source->isEmpty()) {
+      effectiveExternals_[index] = source;
       continue;
     }
     if (staging == nullptr) {
