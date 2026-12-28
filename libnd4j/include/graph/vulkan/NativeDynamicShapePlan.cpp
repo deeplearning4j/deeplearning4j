@@ -309,12 +309,32 @@ std::unordered_map<const NativeDynamicShapePlan*, FrozenDirectReplayCache>& froz
   return map;
 }
 struct FrozenSegmentNeededCache {
+  static constexpr size_t kMaxMaskEntries = 8;
   const NativeSlot* slotsPtr = nullptr;
   int numSlots = -1;
   int totalOutputSlots = -1;
   size_t numSegments = 0;
-  std::vector<bool> deliverMask;
-  std::vector<uint8_t> segmentNeeded;
+  std::vector<std::pair<std::vector<bool>, std::vector<uint8_t>>> maskEntries;
+
+  const std::vector<uint8_t>* findMask(const std::vector<bool>& mask) const {
+    for (const auto& kv : maskEntries) {
+      if (kv.first == mask) return &kv.second;
+    }
+    return nullptr;
+  }
+
+  void upsertMask(const std::vector<bool>& mask, const std::vector<uint8_t>& needed) {
+    for (auto& kv : maskEntries) {
+      if (kv.first == mask) {
+        kv.second = needed;
+        return;
+      }
+    }
+    if (maskEntries.size() >= kMaxMaskEntries) {
+      maskEntries.erase(maskEntries.begin());
+    }
+    maskEntries.emplace_back(mask, needed);
+  }
 };
 std::unordered_map<const NativeDynamicShapePlan*, FrozenSegmentNeededCache>& frozenSegmentNeededMap() {
   static std::unordered_map<const NativeDynamicShapePlan*, FrozenSegmentNeededCache> map;
@@ -973,6 +993,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                 }
                 if (verifiedSurfaceToken != 0) {
                   auto& ff = fastTls.frozenFast;
+                  const bool sameTopology =
+                      ff.plan == this && ff.slots == slots_ && ff.numSlots == numSlots_ &&
+                      ff.totalOutputSlots == totalOutputSlots_ && ff.numSegments == segments_.size();
                   ff.plan = this;
                   ff.slots = slots_;
                   ff.numSlots = numSlots_;
@@ -996,9 +1019,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                   ff.stagedExtChecks = dcPtr->stagedExtChecks;
                   ff.extFedViewOutputSlots = dcPtr->extFedViewOutputSlots;
                   ff.extFedViewOutputPtrs = dcPtr->extFedViewOutputPtrs;
-                  ff.hasSegmentNeeded = false;
-                  ff.deliverMask.clear();
-                  ff.segmentNeeded.clear();
+                  if (!sameTopology) {
+                    ff.hasSegmentNeeded = false;
+                    ff.deliverMask.clear();
+                    ff.segmentNeeded.clear();
+                  }
                 }
               }
             }
@@ -1011,24 +1036,25 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           const FrozenSegmentNeededCache& sc = sit->second;
           if (sc.slotsPtr == slots_ && sc.numSlots == numSlots_ &&
               sc.totalOutputSlots == totalOutputSlots_ &&
-              sc.numSegments == segments_.size() &&
-              sc.deliverMask == *deliverOutputs) {
-            hasSegmentNeeded = true;
-            segmentNeededCount = sc.segmentNeeded.size();
-            if (segmentNeededCount <= kInlineDirectSegs) {
-              if (segmentNeededCount > 0) {
-                std::memcpy(inlineSegmentNeeded, sc.segmentNeeded.data(), segmentNeededCount);
+              sc.numSegments == segments_.size()) {
+            if (const auto* matched = sc.findMask(*deliverOutputs); matched != nullptr) {
+              hasSegmentNeeded = true;
+              segmentNeededCount = matched->size();
+              if (segmentNeededCount <= kInlineDirectSegs) {
+                if (segmentNeededCount > 0) {
+                  std::memcpy(inlineSegmentNeeded, matched->data(), segmentNeededCount);
+                }
+                segmentNeededPtr = inlineSegmentNeeded;
+              } else {
+                heapSegmentNeeded = *matched;
+                segmentNeededPtr = heapSegmentNeeded.data();
               }
-              segmentNeededPtr = inlineSegmentNeeded;
-            } else {
-              heapSegmentNeeded = sc.segmentNeeded;
-              segmentNeededPtr = heapSegmentNeeded.data();
-            }
-            auto& ff = fastTls.frozenFast;
-            if (ff.plan == this && ff.slots == slots_ && ff.numSegments == segments_.size()) {
-              ff.hasSegmentNeeded = true;
-              ff.deliverMask = sc.deliverMask;
-              ff.segmentNeeded = sc.segmentNeeded;
+              auto& ff = fastTls.frozenFast;
+              if (ff.plan == this && ff.slots == slots_ && ff.numSegments == segments_.size()) {
+                ff.hasSegmentNeeded = true;
+                ff.deliverMask = *deliverOutputs;
+                ff.segmentNeeded = *matched;
+              }
             }
           }
         }
@@ -1333,18 +1359,19 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         const FrozenSegmentNeededCache& sc = it->second;
         if (sc.slotsPtr == slots_ && sc.numSlots == numSlots_ &&
             sc.totalOutputSlots == totalOutputSlots_ &&
-            sc.numSegments == segments_.size() &&
-            sc.deliverMask == *deliverOutputs) {
-          hasSegmentNeeded = true;
-          segmentNeededCount = sc.segmentNeeded.size();
-          if (segmentNeededCount <= kInlineDirectSegs) {
-            if (segmentNeededCount > 0) {
-              std::memcpy(inlineSegmentNeeded, sc.segmentNeeded.data(), segmentNeededCount);
+            sc.numSegments == segments_.size()) {
+          if (const auto* matched = sc.findMask(*deliverOutputs); matched != nullptr) {
+            hasSegmentNeeded = true;
+            segmentNeededCount = matched->size();
+            if (segmentNeededCount <= kInlineDirectSegs) {
+              if (segmentNeededCount > 0) {
+                std::memcpy(inlineSegmentNeeded, matched->data(), segmentNeededCount);
+              }
+              segmentNeededPtr = inlineSegmentNeeded;
+            } else {
+              heapSegmentNeeded = *matched;
+              segmentNeededPtr = heapSegmentNeeded.data();
             }
-            segmentNeededPtr = inlineSegmentNeeded;
-          } else {
-            heapSegmentNeeded = sc.segmentNeeded;
-            segmentNeededPtr = heapSegmentNeeded.data();
           }
         }
       }
@@ -1432,25 +1459,25 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         }
       }
       {
-        FrozenSegmentNeededCache entry;
-        entry.slotsPtr = slots_;
-        entry.numSlots = numSlots_;
-        entry.totalOutputSlots = totalOutputSlots_;
-        entry.numSegments = segments_.size();
-        entry.deliverMask = *deliverOutputs;
-        entry.segmentNeeded = segmentNeeded;
-        uint64_t newEpoch = 0;
         {
           std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-          frozenSegmentNeededMap()[this] = std::move(entry);
-          newEpoch = g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+          FrozenSegmentNeededCache& cache = frozenSegmentNeededMap()[this];
+          if (cache.slotsPtr != slots_ || cache.numSlots != numSlots_ ||
+              cache.totalOutputSlots != totalOutputSlots_ ||
+              cache.numSegments != segments_.size()) {
+            cache.slotsPtr = slots_;
+            cache.numSlots = numSlots_;
+            cache.totalOutputSlots = totalOutputSlots_;
+            cache.numSegments = segments_.size();
+            cache.maskEntries.clear();
+          }
+          cache.upsertMask(*deliverOutputs, segmentNeeded);
         }
         auto& ff = tlVulkanPreReplay().frozenFast;
         if (ff.plan == this && ff.slots == slots_ && ff.numSegments == segments_.size()) {
           ff.hasSegmentNeeded = true;
           ff.deliverMask = *deliverOutputs;
           ff.segmentNeeded = segmentNeeded;
-          ff.frozenEpoch = newEpoch;
         }
       }
       hasSegmentNeeded = true;

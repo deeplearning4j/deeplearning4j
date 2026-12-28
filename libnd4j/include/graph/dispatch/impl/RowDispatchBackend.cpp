@@ -254,7 +254,7 @@ struct BuildSegmentsAdmissionMemo {
   // Keyed by (4-byte compactPrefix + content descriptor key).
   std::unordered_map<std::string, LaneMemberMemoValue> pass1StructuralEntries;
   std::unordered_map<std::string, LaneMemberMemoValue> probeStructuralEntries;
-  std::unordered_map<std::string, kernelspec::RowDispatch> dispatchStructuralEntries;
+  std::unordered_map<std::string, std::shared_ptr<const kernelspec::RowDispatch>> dispatchStructuralEntries;
   // O(1) flat slot-admitted fast table for GraphBackend::laneSlotRejection during
   // O(N^2) segment extension scans (e.g. Vulkan canResolveSegment calling slotRejection
   // 264k+ times across a 727-slot segment). Populated when kernelLaneSlotRejection
@@ -1059,9 +1059,11 @@ void remapCachedRowDispatchFromIdLists_(const LongType* inIds, size_t inCount,
   }
 }
 
+using RowDispatchMemoMap = std::unordered_map<std::string, std::shared_ptr<const kernelspec::RowDispatch>>;
+
 void dispatchDescribedSlotMemoizedInto(
     const kernelspec::SlotDescriptor& described,
-    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
     kernelspec::RowDispatch& dst, bool populateLocalMemo = true);
 
@@ -1072,7 +1074,7 @@ void dispatchDescribedSlotMemoizedInto(
 // or when fusedChain is non-default.
 const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
     const kernelspec::SlotDescriptor& described,
-    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
     kernelspec::RowDispatch& ownedOut,
     std::shared_ptr<const kernelspec::RowDispatch>& borrowedOut) {
@@ -1082,9 +1084,11 @@ const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
       keyBuf.insert(0, *keyPrefix);
     }
     auto it = dispatchMemo.find(keyBuf);
-    if (it != dispatchMemo.end() && isDefaultFusedChainFast_(it->second.slot.fusedChain) &&
-        deviceProfileEqual_(it->second.slot.device, described.device)) {
-      return &it->second;
+    if (it != dispatchMemo.end() && it->second != nullptr &&
+        isDefaultFusedChainFast_(it->second->slot.fusedChain) &&
+        deviceProfileEqual_(it->second->slot.device, described.device)) {
+      borrowedOut = it->second;
+      return borrowedOut.get();
     }
     const bool usePersistent =
         described.resolvedRow == nullptr && kernelspec::probeDepth() == 0 &&
@@ -1109,6 +1113,7 @@ const kernelspec::RowDispatch* dispatchDescribedSlotMemoizedConstPtr_(
             isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
             deviceProfileEqual_(pit->second->slot.device, described.device)) {
           borrowedOut = pit->second;
+          dispatchMemo.emplace(keyBuf, borrowedOut);
           return borrowedOut.get();
         }
       }
@@ -1139,7 +1144,7 @@ bool hasPureRuntimeStateForPersistentCache_(const kernelspec::RowDispatch& rd) {
 void dispatchLaneSlotSharedPtr_(
     const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
     int slotIndex, int totalSlots,
-    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, std::shared_ptr<const kernelspec::RowDispatch>& outShared,
     bool& outNeedsRemap,
     std::vector<LongType>* savedIdsOut = nullptr,
@@ -1148,9 +1153,10 @@ void dispatchLaneSlotSharedPtr_(
     uint32_t* savedOutCountOut = nullptr,
     const std::string* keyPrefix = nullptr) {
   outNeedsRemap = false;
-  // Zero-alloc persistentRowDispatchCache lookup before describeLaneSlotConstPtr_:
-  // skips SlotDescriptor + DeviceProfile + shape/stride vector heap copies for ~95%
-  // of repeated transformer layer slots on warm persistent cache hits.
+  // Zero-alloc TLS dispatchMemo + persistentRowDispatchCache lookup before
+  // describeLaneSlotConstPtr_: skips SlotDescriptor + DeviceProfile + shape/stride
+  // vector heap copies (and avoids pcache.mutex on TLS hits) for ~95% of repeated
+  // transformer layer slots.
   if (slots != nullptr && slotIndex >= 0 && slotIndex < totalSlots &&
       isDefaultFusedChainFast_(slots[slotIndex].fusedChain) &&
       kernelspec::probeDepth() == 0 &&
@@ -1166,35 +1172,68 @@ void dispatchLaneSlotSharedPtr_(
                                        request.liveOutputSlots,
                                        request.numLiveOutputSlots,
                                        request.externalInputOffsets)) {
+    auto finishFastHit = [&](const std::shared_ptr<const kernelspec::RowDispatch>& hitPtr) {
+      outShared = hitPtr;
+      outNeedsRemap = true;
+      const auto& w = slots[slotIndex].wiring;
+      if (savedIdsOut != nullptr && savedIdOffsetOut != nullptr &&
+          savedInCountOut != nullptr && savedOutCountOut != nullptr &&
+          hitPtr->slot.inputs.size() == static_cast<size_t>(w.numInputs) &&
+          hitPtr->slot.outputs.size() == static_cast<size_t>(w.numOutputs)) {
+        *savedIdOffsetOut = static_cast<uint32_t>(savedIdsOut->size());
+        *savedInCountOut = static_cast<uint32_t>(w.numInputs);
+        *savedOutCountOut = static_cast<uint32_t>(w.numOutputs);
+        for (int i = 0; i < w.numInputs; ++i) {
+          savedIdsOut->push_back(static_cast<LongType>(w.inputSourceIndices != nullptr ? w.inputSourceIndices[i] : 0));
+        }
+        for (int k = 0; k < w.numOutputs; ++k) {
+          savedIdsOut->push_back(static_cast<LongType>(w.outputSlotIndices != nullptr ? w.outputSlotIndices[k] : -1));
+        }
+      }
+    };
+    const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
+    std::string* tlsLookupKey = nullptr;
+    if (prefixLen > 0) {
+      std::string& prefixedKey = gBuildSegmentsMemo.scratchLocalKeyBuf;
+      prefixedKey.clear();
+      prefixedKey.reserve(prefixLen + keyBuf.size());
+      prefixedKey.append(*keyPrefix);
+      prefixedKey.append(keyBuf);
+      tlsLookupKey = &prefixedKey;
+    } else {
+      tlsLookupKey = &keyBuf;
+    }
+    if (!dispatchMemo.empty()) {
+      auto dit = dispatchMemo.find(*tlsLookupKey);
+      if (dit != dispatchMemo.end() && dit->second != nullptr &&
+          isDefaultFusedChainFast_(dit->second->slot.fusedChain) &&
+          deviceProfileEqual_(dit->second->slot.device, device)) {
+        finishFastHit(dit->second);
+        return;
+      }
+    }
     std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
     buildPersistentRowDispatchKeyInto(device, keyBuf.data(), keyBuf.size(), persistentDispatchKeyBuf);
     const uint64_t stamp = kernelspec::emissionOracleStamp();
     auto& pcache = persistentRowDispatchCache();
-    std::lock_guard<std::mutex> lock(pcache.mutex);
-    if (pcache.oracleStamp == stamp) {
-      auto pit = pcache.entries.find(persistentDispatchKeyBuf);
-      if (pit != pcache.entries.end() && pit->second != nullptr &&
-          isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
-          deviceProfileEqual_(pit->second->slot.device, device)) {
-        outShared = pit->second;
-        outNeedsRemap = true;
-        const auto& w = slots[slotIndex].wiring;
-        if (savedIdsOut != nullptr && savedIdOffsetOut != nullptr &&
-            savedInCountOut != nullptr && savedOutCountOut != nullptr &&
-            pit->second->slot.inputs.size() == static_cast<size_t>(w.numInputs) &&
-            pit->second->slot.outputs.size() == static_cast<size_t>(w.numOutputs)) {
-          *savedIdOffsetOut = static_cast<uint32_t>(savedIdsOut->size());
-          *savedInCountOut = static_cast<uint32_t>(w.numInputs);
-          *savedOutCountOut = static_cast<uint32_t>(w.numOutputs);
-          for (int i = 0; i < w.numInputs; ++i) {
-            savedIdsOut->push_back(static_cast<LongType>(w.inputSourceIndices != nullptr ? w.inputSourceIndices[i] : 0));
-          }
-          for (int k = 0; k < w.numOutputs; ++k) {
-            savedIdsOut->push_back(static_cast<LongType>(w.outputSlotIndices != nullptr ? w.outputSlotIndices[k] : -1));
-          }
+    std::shared_ptr<const kernelspec::RowDispatch> pcacheHit;
+    {
+      std::lock_guard<std::mutex> lock(pcache.mutex);
+      if (pcache.oracleStamp == stamp) {
+        auto pit = pcache.entries.find(persistentDispatchKeyBuf);
+        if (pit != pcache.entries.end() && pit->second != nullptr &&
+            isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
+            deviceProfileEqual_(pit->second->slot.device, device)) {
+          pcacheHit = pit->second;
         }
-        return;
       }
+    }
+    if (pcacheHit != nullptr) {
+      if (prefixLen > 0) {
+        dispatchMemo.emplace(*tlsLookupKey, pcacheHit);
+      }
+      finishFastHit(pcacheHit);
+      return;
     }
   }
   kernelspec::SlotDescriptor describedOwned;
@@ -1210,10 +1249,46 @@ void dispatchLaneSlotSharedPtr_(
   std::string& persistentDispatchKeyBuf = gBuildSegmentsMemo.scratchPersistentDispatchKeyBuf;
   uint64_t stamp = 0;
   if (usePersistent) {
+    const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
+    std::string* tlsLookupKey = nullptr;
+    if (prefixLen > 0) {
+      std::string& prefixedKey = gBuildSegmentsMemo.scratchLocalKeyBuf;
+      prefixedKey.clear();
+      prefixedKey.reserve(prefixLen + keyBuf.size());
+      prefixedKey.append(*keyPrefix);
+      prefixedKey.append(keyBuf);
+      tlsLookupKey = &prefixedKey;
+    } else {
+      tlsLookupKey = &keyBuf;
+    }
+    auto finishDescribedHit = [&](const std::shared_ptr<const kernelspec::RowDispatch>& hitPtr) {
+      outShared = hitPtr;
+      outNeedsRemap = true;
+      if (savedIdsOut != nullptr && savedIdOffsetOut != nullptr &&
+          savedInCountOut != nullptr && savedOutCountOut != nullptr &&
+          hitPtr->slot.inputs.size() == described.inputs.size() &&
+          hitPtr->slot.outputs.size() == described.outputs.size()) {
+        *savedIdOffsetOut = static_cast<uint32_t>(savedIdsOut->size());
+        *savedInCountOut = static_cast<uint32_t>(described.inputs.size());
+        *savedOutCountOut = static_cast<uint32_t>(described.outputs.size());
+        for (const auto& inOp : described.inputs) savedIdsOut->push_back(inOp.id);
+        for (const auto& outOp : described.outputs) savedIdsOut->push_back(outOp.id);
+      }
+    };
+    if (!dispatchMemo.empty()) {
+      auto dit = dispatchMemo.find(*tlsLookupKey);
+      if (dit != dispatchMemo.end() && dit->second != nullptr &&
+          isDefaultFusedChainFast_(dit->second->slot.fusedChain) &&
+          deviceProfileEqual_(dit->second->slot.device, described.device)) {
+        finishDescribedHit(dit->second);
+        return;
+      }
+    }
     buildPersistentRowDispatchKeyInto(described.device, keyBuf.data(), keyBuf.size(),
                                       persistentDispatchKeyBuf);
     stamp = kernelspec::emissionOracleStamp();
     auto& pcache = persistentRowDispatchCache();
+    std::shared_ptr<const kernelspec::RowDispatch> pcacheHit;
     {
       std::lock_guard<std::mutex> lock(pcache.mutex);
       if (pcache.oracleStamp != stamp) {
@@ -1225,21 +1300,16 @@ void dispatchLaneSlotSharedPtr_(
         if (pit != pcache.entries.end() && pit->second != nullptr &&
             isDefaultFusedChainFast_(pit->second->slot.fusedChain) &&
             deviceProfileEqual_(pit->second->slot.device, described.device)) {
-          outShared = pit->second;
-          outNeedsRemap = true;
-          if (savedIdsOut != nullptr && savedIdOffsetOut != nullptr &&
-              savedInCountOut != nullptr && savedOutCountOut != nullptr &&
-              pit->second->slot.inputs.size() == described.inputs.size() &&
-              pit->second->slot.outputs.size() == described.outputs.size()) {
-            *savedIdOffsetOut = static_cast<uint32_t>(savedIdsOut->size());
-            *savedInCountOut = static_cast<uint32_t>(described.inputs.size());
-            *savedOutCountOut = static_cast<uint32_t>(described.outputs.size());
-            for (const auto& inOp : described.inputs) savedIdsOut->push_back(inOp.id);
-            for (const auto& outOp : described.outputs) savedIdsOut->push_back(outOp.id);
-          }
-          return;
+          pcacheHit = pit->second;
         }
       }
+    }
+    if (pcacheHit != nullptr) {
+      if (prefixLen > 0) {
+        dispatchMemo.emplace(*tlsLookupKey, pcacheHit);
+      }
+      finishDescribedHit(pcacheHit);
+      return;
     }
     auto computed = std::make_shared<kernelspec::RowDispatch>(kernelspec::dispatchSlot(described));
     if (computed->compaction.kind == kernelspec::KernelSpec::CompactionKind::NONE &&
@@ -1248,17 +1318,22 @@ void dispatchLaneSlotSharedPtr_(
         hasPureRuntimeStateForPersistentCache_(*computed) &&
         !persistentDispatchKeyBuf.empty() &&
         persistentDispatchKeyBuf.size() <= kMaxPersistentRowDispatchCacheBytes) {
-      std::lock_guard<std::mutex> lock(pcache.mutex);
-      if (pcache.oracleStamp == stamp) {
-        if (pcache.entries.size() >= kMaxPersistentRowDispatchCacheEntries ||
-            pcache.totalKeyBytes + persistentDispatchKeyBuf.size() > kMaxPersistentRowDispatchCacheBytes) {
-          pcache.entries.clear();
-          pcache.totalKeyBytes = 0;
+      {
+        std::lock_guard<std::mutex> lock(pcache.mutex);
+        if (pcache.oracleStamp == stamp) {
+          if (pcache.entries.size() >= kMaxPersistentRowDispatchCacheEntries ||
+              pcache.totalKeyBytes + persistentDispatchKeyBuf.size() > kMaxPersistentRowDispatchCacheBytes) {
+            pcache.entries.clear();
+            pcache.totalKeyBytes = 0;
+          }
+          auto [pins, pinserted] = pcache.entries.emplace(persistentDispatchKeyBuf, computed);
+          if (pinserted) {
+            pcache.totalKeyBytes += persistentDispatchKeyBuf.size();
+          }
         }
-        auto [pins, pinserted] = pcache.entries.emplace(persistentDispatchKeyBuf, computed);
-        if (pinserted) {
-          pcache.totalKeyBytes += persistentDispatchKeyBuf.size();
-        }
+      }
+      if (prefixLen > 0) {
+        dispatchMemo.emplace(*tlsLookupKey, computed);
       }
     }
     outShared = std::move(computed);
@@ -1271,7 +1346,7 @@ void dispatchLaneSlotSharedPtr_(
 
 void dispatchDescribedSlotMemoizedInto(
     const kernelspec::SlotDescriptor& described,
-    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix,
     kernelspec::RowDispatch& dst, bool populateLocalMemo) {
   const size_t prefixLen = (keyPrefix != nullptr) ? keyPrefix->size() : 0;
@@ -1281,8 +1356,8 @@ void dispatchDescribedSlotMemoizedInto(
     }
     if (populateLocalMemo || !dispatchMemo.empty()) {
       auto it = dispatchMemo.find(keyBuf);
-      if (it != dispatchMemo.end()) {
-        copyActiveRowDispatchRuns_(it->second, dst);
+      if (it != dispatchMemo.end() && it->second != nullptr) {
+        copyActiveRowDispatchRuns_(*it->second, dst);
         remapCachedRowDispatchIds_(described, dst);
         return;
       }
@@ -1301,18 +1376,27 @@ void dispatchDescribedSlotMemoizedInto(
                                       keyBuf.size() - prefixLen, persistentDispatchKeyBuf);
     stamp = kernelspec::emissionOracleStamp();
     auto& pcache = persistentRowDispatchCache();
-    std::lock_guard<std::mutex> lock(pcache.mutex);
-    if (pcache.oracleStamp != stamp) {
-      pcache.entries.clear();
-      pcache.totalKeyBytes = 0;
-      pcache.oracleStamp = stamp;
-    } else {
-      auto pit = pcache.entries.find(persistentDispatchKeyBuf);
-      if (pit != pcache.entries.end() && pit->second != nullptr) {
-        copyActiveRowDispatchRuns_(*pit->second, dst);
-        remapCachedRowDispatchIds_(described, dst);
-        return;
+    std::shared_ptr<const kernelspec::RowDispatch> pcacheHit;
+    {
+      std::lock_guard<std::mutex> lock(pcache.mutex);
+      if (pcache.oracleStamp != stamp) {
+        pcache.entries.clear();
+        pcache.totalKeyBytes = 0;
+        pcache.oracleStamp = stamp;
+      } else {
+        auto pit = pcache.entries.find(persistentDispatchKeyBuf);
+        if (pit != pcache.entries.end() && pit->second != nullptr) {
+          pcacheHit = pit->second;
+        }
       }
+    }
+    if (pcacheHit != nullptr) {
+      if (populateLocalMemo) {
+        dispatchMemo.emplace(keyBuf, pcacheHit);
+      }
+      copyActiveRowDispatchRuns_(*pcacheHit, dst);
+      remapCachedRowDispatchIds_(described, dst);
+      return;
     }
   }
 
@@ -1321,6 +1405,15 @@ void dispatchDescribedSlotMemoizedInto(
       dst.slot.inputs.size() == described.inputs.size() &&
       dst.slot.outputs.size() == described.outputs.size()) {
     if (hasPureRuntimeStateForPersistentCache_(dst)) {
+      std::shared_ptr<const kernelspec::RowDispatch> sharedVal;
+      auto ensureSharedVal = [&]() -> const std::shared_ptr<const kernelspec::RowDispatch>& {
+        if (sharedVal == nullptr) {
+          auto ownedVal = std::make_shared<kernelspec::RowDispatch>();
+          copyActiveRowDispatchRuns_(dst, *ownedVal);
+          sharedVal = std::move(ownedVal);
+        }
+        return sharedVal;
+      };
       if (usePersistent && !persistentDispatchKeyBuf.empty()) {
         auto& pcache = persistentRowDispatchCache();
         std::lock_guard<std::mutex> lock(pcache.mutex);
@@ -1333,18 +1426,16 @@ void dispatchDescribedSlotMemoizedInto(
           if (persistentDispatchKeyBuf.size() <= kMaxPersistentRowDispatchCacheBytes) {
             auto [pins, pinserted] = pcache.entries.emplace(persistentDispatchKeyBuf, nullptr);
             if (pinserted) {
-              auto sharedVal = std::make_shared<kernelspec::RowDispatch>();
-              copyActiveRowDispatchRuns_(dst, *sharedVal);
-              pins->second = std::move(sharedVal);
+              pins->second = ensureSharedVal();
               pcache.totalKeyBytes += persistentDispatchKeyBuf.size();
+            } else if (pins->second != nullptr) {
+              sharedVal = pins->second;
             }
           }
         }
       }
       if (populateLocalMemo) {
-        auto [insIt, inserted] = dispatchMemo.emplace(std::piecewise_construct, std::forward_as_tuple(keyBuf),
-                                                      std::forward_as_tuple());
-        if (inserted) copyActiveRowDispatchRuns_(dst, insIt->second);
+        dispatchMemo.emplace(keyBuf, ensureSharedVal());
       }
     }
   }
@@ -1352,7 +1443,7 @@ void dispatchDescribedSlotMemoizedInto(
 
 kernelspec::RowDispatch dispatchDescribedSlotMemoized(
     const kernelspec::SlotDescriptor& described,
-    std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, bool eligible, const std::string* keyPrefix = nullptr) {
   kernelspec::RowDispatch out;
   dispatchDescribedSlotMemoizedInto(described, dispatchMemo, keyBuf, eligible, keyPrefix, out);
@@ -1361,7 +1452,7 @@ kernelspec::RowDispatch dispatchDescribedSlotMemoized(
 
 void dispatchLaneSlotMemoizedInto(
     const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
-    int slotIndex, int totalSlots, std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    int slotIndex, int totalSlots, RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, const std::string* keyPrefix, kernelspec::RowDispatch& dst,
     bool populateLocalMemo = true) {
   kernelspec::SlotDescriptor describedOwned;
@@ -1374,7 +1465,7 @@ void dispatchLaneSlotMemoizedInto(
 
 kernelspec::RowDispatch dispatchLaneSlotMemoized(
     const kernelspec::DeviceProfile& device, const GraphBackendRequest& request, NativeSlot* slots,
-    int slotIndex, int totalSlots, std::unordered_map<std::string, kernelspec::RowDispatch>& dispatchMemo,
+    int slotIndex, int totalSlots, RowDispatchMemoMap& dispatchMemo,
     std::string& keyBuf, const std::string* keyPrefix = nullptr) {
   kernelspec::RowDispatch out;
   dispatchLaneSlotMemoizedInto(device, request, slots, slotIndex, totalSlots, dispatchMemo, keyBuf, keyPrefix, out);
@@ -2168,7 +2259,7 @@ void admitLaneRange(const char* engine, const kernelspec::DeviceProfile& device,
         const kernelspec::ProbeDepthScope skipProbe;
         const bool useStructuralMemo = useMemo || rangeCount >= 8;
         std::unordered_map<std::string, LaneMemberMemoValue> localPass1Memo;
-        std::unordered_map<std::string, kernelspec::RowDispatch> localPass1DispatchMemo;
+        RowDispatchMemoMap localPass1DispatchMemo;
         std::string pass1KeyBuf;
         std::string pass1DescKeyBuf;
         if (useStructuralMemo) {
@@ -3987,7 +4078,7 @@ std::vector<LaneDispatchRun> laneDispatchRuns(const char* engine, const kernelsp
   if (useLazyBorrowed) borrowedSlotIds.reserve(static_cast<size_t>(count) * 4);
   std::vector<std::string> rejections(static_cast<size_t>(count));
   std::vector<char> computes(static_cast<size_t>(count), 0);
-  std::unordered_map<std::string, kernelspec::RowDispatch> localDispatchMemo;
+  RowDispatchMemoMap localDispatchMemo;
   std::unordered_map<std::string, LaneMemberMemoValue> localProbeMemo;
   std::string localDescKeyBuf;
   std::string localProbeKeyBuf;
