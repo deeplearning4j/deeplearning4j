@@ -943,10 +943,10 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
         }
     }
 
-    // Round 161: 2x software-pipelined BM > 1 fast path (speculative verify M=K+1, e.g. EXAONE-32B BM=4).
-    // Overlaps next super-block's uint4 header + qs load with the current super-block's BM-row FMA loop,
-    // eliminates validRow[] / aRows[] register arrays and per-iteration alignment checks, and splits low/high
-    // nibble passes to hold REG<=64 (STACK:0, 6-8 CTAs/SM) while driving DRAM bandwidth toward BM==1 (~240 GB/s).
+    // Round 162: 4-block-in-flight (2x unrolled double-buffered) fullTile fast path for BM > 1
+    // (speculative verify M=K+1, e.g. EXAONE-32B BM=4). Keeps 576B in flight per warp (matching BM==1's
+    // 239 GB/s LPDDR5X pipeline), eliminates per-row bounds predicates and mi*K address multiplies in
+    // the hot loop, and holds REG<=80 (STACK:0, 6 CTAs/SM).
     if (alignedBlock && alignedAct && numBlocks > 0) {
         const bool rowsAligned16 = (((K * static_cast<long long>(sizeof(ActT))) & 15LL) == 0LL);
         if (rowsAligned16) {
@@ -961,68 +961,115 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
                     acc[mi] = static_cast<AccT>(0);
                 }
 
-                uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(wRow));
-                uint32_t curQ4 = __ldcs(reinterpret_cast<const uint32_t*>(wRow + qsOff));
+                if (fullTile) {
+                    auto accumBlockFull = [&](uint4 hdr, uint32_t q4, long long kBase) {
+                        AccT dSc0, dMin0, dSc1, dMin1;
+                        qmmDecodeQ4KHeaderUint4<AccT>(hdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
+                        const ActT* pLo = aBase0 + kBase + elem0;
+                        const ActT* pHi = aBase0 + kBase + elem1;
+                        {
+                            const AccT qLo0 = static_cast<AccT>(q4 & 0x0Fu);
+                            const AccT qLo1 = static_cast<AccT>((q4 >> 8) & 0x0Fu);
+                            const AccT qLo2 = static_cast<AccT>((q4 >> 16) & 0x0Fu);
+                            const AccT qLo3 = static_cast<AccT>((q4 >> 24) & 0x0Fu);
+#pragma unroll
+                            for (int mi = 0; mi < BM; ++mi) {
+                                AccT a0, a1, a2, a3;
+                                qmmLoad4<ActT, AccT>(pLo, true, a0, a1, a2, a3);
+                                const AccT dot0 = a0 * qLo0 + a1 * qLo1 + a2 * qLo2 + a3 * qLo3;
+                                const AccT sum0 = (a0 + a1) + (a2 + a3);
+                                acc[mi] += dSc0 * dot0 - dMin0 * sum0;
+                                pLo += K;
+                            }
+                        }
+                        {
+                            const AccT qHi0 = static_cast<AccT>((q4 >> 4) & 0x0Fu);
+                            const AccT qHi1 = static_cast<AccT>((q4 >> 12) & 0x0Fu);
+                            const AccT qHi2 = static_cast<AccT>((q4 >> 20) & 0x0Fu);
+                            const AccT qHi3 = static_cast<AccT>(q4 >> 28);
+#pragma unroll
+                            for (int mi = 0; mi < BM; ++mi) {
+                                AccT b0, b1, b2, b3;
+                                qmmLoad4<ActT, AccT>(pHi, true, b0, b1, b2, b3);
+                                const AccT dot1 = b0 * qHi0 + b1 * qHi1 + b2 * qHi2 + b3 * qHi3;
+                                const AccT sum1 = (b0 + b1) + (b2 + b3);
+                                acc[mi] += dSc1 * dot1 - dMin1 * sum1;
+                                pHi += K;
+                            }
+                        }
+                    };
 
-                for (long long b = 0; b < numBlocks; ++b) {
-                    uint4 nextHdr;
-                    uint32_t nextQ4;
-                    if (b + 1 < numBlocks) {
-                        const uint8_t* nextBlk = wRow + (b + 1) * 144;
-                        nextHdr = __ldg(reinterpret_cast<const uint4*>(nextBlk));
-                        nextQ4 = __ldcs(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
+                    long long b = 0;
+                    for (; b + 1 < numBlocks; b += 2) {
+                        const uint8_t* blk0 = wRow + b * 144;
+                        const uint8_t* blk1 = blk0 + 144;
+                        const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
+                        const uint32_t q4_0 = __ldcs(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
+                        const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
+                        const uint32_t q4_1 = __ldcs(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
+                        accumBlockFull(hdr0, q4_0, b * 256);
+                        accumBlockFull(hdr1, q4_1, (b + 1) * 256);
                     }
-
-                    AccT dSc0, dMin0, dSc1, dMin1;
-                    qmmDecodeQ4KHeaderUint4<AccT>(curHdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
-
-                    const long long kBase = b * 256;
-                    const long long k0 = kBase + elem0;
-                    const long long k1 = kBase + elem1;
-
-                    {
+                    if (b < numBlocks) {
+                        const uint8_t* blk = wRow + b * 144;
+                        const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
+                        const uint32_t q4 = __ldcs(reinterpret_cast<const uint32_t*>(blk + qsOff));
+                        accumBlockFull(hdr, q4, b * 256);
+                    }
+#pragma unroll
+                    for (int mi = 0; mi < BM; ++mi) {
+                        const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                        if (laneId == 0) {
+                            out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                        }
+                    }
+                } else {
+                    uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(wRow));
+                    uint32_t curQ4 = __ldcs(reinterpret_cast<const uint32_t*>(wRow + qsOff));
+                    for (long long b = 0; b < numBlocks; ++b) {
+                        uint4 nextHdr;
+                        uint32_t nextQ4;
+                        if (b + 1 < numBlocks) {
+                            const uint8_t* nextBlk = wRow + (b + 1) * 144;
+                            nextHdr = __ldg(reinterpret_cast<const uint4*>(nextBlk));
+                            nextQ4 = __ldcs(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
+                        }
+                        AccT dSc0, dMin0, dSc1, dMin1;
+                        qmmDecodeQ4KHeaderUint4<AccT>(curHdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
+                        const long long kBase = b * 256;
+                        const long long k0 = kBase + elem0;
+                        const long long k1 = kBase + elem1;
                         const AccT qLo0 = static_cast<AccT>(curQ4 & 0x0Fu);
                         const AccT qLo1 = static_cast<AccT>((curQ4 >> 8) & 0x0Fu);
                         const AccT qLo2 = static_cast<AccT>((curQ4 >> 16) & 0x0Fu);
                         const AccT qLo3 = static_cast<AccT>((curQ4 >> 24) & 0x0Fu);
-#pragma unroll
-                        for (int mi = 0; mi < BM; ++mi) {
-                            if (fullTile || (mBase + mi < M)) {
-                                AccT a0, a1, a2, a3;
-                                qmmLoad4<ActT, AccT>(aBase0 + mi * K + k0, true, a0, a1, a2, a3);
-                                const AccT dot0 = a0 * qLo0 + a1 * qLo1 + a2 * qLo2 + a3 * qLo3;
-                                const AccT sum0 = a0 + a1 + a2 + a3;
-                                acc[mi] += dSc0 * dot0 - dMin0 * sum0;
-                            }
-                        }
-                    }
-                    {
                         const AccT qHi0 = static_cast<AccT>((curQ4 >> 4) & 0x0Fu);
                         const AccT qHi1 = static_cast<AccT>((curQ4 >> 12) & 0x0Fu);
                         const AccT qHi2 = static_cast<AccT>((curQ4 >> 20) & 0x0Fu);
                         const AccT qHi3 = static_cast<AccT>(curQ4 >> 28);
 #pragma unroll
                         for (int mi = 0; mi < BM; ++mi) {
-                            if (fullTile || (mBase + mi < M)) {
-                                AccT b0, b1, b2, b3;
+                            if (mBase + mi < M) {
+                                AccT a0, a1, a2, a3, b0, b1, b2, b3;
+                                qmmLoad4<ActT, AccT>(aBase0 + mi * K + k0, true, a0, a1, a2, a3);
                                 qmmLoad4<ActT, AccT>(aBase0 + mi * K + k1, true, b0, b1, b2, b3);
+                                const AccT dot0 = a0 * qLo0 + a1 * qLo1 + a2 * qLo2 + a3 * qLo3;
+                                const AccT sum0 = (a0 + a1) + (a2 + a3);
                                 const AccT dot1 = b0 * qHi0 + b1 * qHi1 + b2 * qHi2 + b3 * qHi3;
-                                const AccT sum1 = b0 + b1 + b2 + b3;
-                                acc[mi] += dSc1 * dot1 - dMin1 * sum1;
+                                const AccT sum1 = (b0 + b1) + (b2 + b3);
+                                acc[mi] += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
                             }
                         }
+                        curHdr = nextHdr;
+                        curQ4 = nextQ4;
                     }
-
-                    curHdr = nextHdr;
-                    curQ4 = nextQ4;
-                }
-
 #pragma unroll
-                for (int mi = 0; mi < BM; ++mi) {
-                    if (fullTile || (mBase + mi < M)) {
-                        const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
-                        if (laneId == 0) {
-                            out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                    for (int mi = 0; mi < BM; ++mi) {
+                        if (mBase + mi < M) {
+                            const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                            if (laneId == 0) {
+                                out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                            }
                         }
                     }
                 }

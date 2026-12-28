@@ -2375,6 +2375,71 @@ public class TestQwen4OpsAndArchitecture {
         }
     }
 
+    @Test
+    @DisplayName("Round 162: 2-warp/row split-K Down MoE (dIn<=1024, hExp>=2048) + LDG.128 MXFP4/IQ3_S/IQ3_XXS parity")
+    void testRound162Split2WarpDownMxfp4Iq3Parity() {
+        // Exact NemoChonk latent-MoE geometry (dIn=768 <= 1024, hExp=4096 >= 2048, T=1) triggering
+        // splitDown2 (moeIndexedDownExtDecodeKernelT<Q, 2>) and LDG.128 MXFP4 decode!
+        final int E = 4, D = 768, H = 4096, K = 3, T = 1;
+        java.util.Random rng = new java.util.Random(162L);
+
+        INDArray x = Nd4j.rand(DataType.FLOAT, 1, T, D).sub(0.5f).mul(0.25f);
+        INDArray topkIdx = Nd4j.createFromArray(new int[]{0, 2, 3}).reshape('c', 1, T, K);
+        INDArray topkWgt = Nd4j.createFromArray(new float[]{0.5f, 0.3f, 0.2f}).reshape('c', 1, T, K);
+
+        // 1. MXFP4 (quant=23) Up + Down (both LDG.128 + splitDown2)
+        org.nd4j.ggml.quantization.MXFP4Dequantizer mxfp4Deq = new org.nd4j.ggml.quantization.MXFP4Dequantizer();
+        int mxUpRowBytes = (D / 32) * 17;
+        int mxDnRowBytes = (H / 32) * 17;
+        byte[] mxUpPacked = new byte[E * H * mxUpRowBytes];
+        byte[] mxDnPacked = new byte[E * D * mxDnRowBytes];
+        fillValidMxfp4Blocks(rng, mxUpPacked);
+        fillValidMxfp4Blocks(rng, mxDnPacked);
+        INDArray mxUpU8 = unsignedByteArray(mxUpPacked, E, H, mxUpRowBytes);
+        INDArray mxDnU8 = unsignedByteArray(mxDnPacked, E, D, mxDnRowBytes);
+        INDArray mxUpF = Nd4j.createFromArray(mxfp4Deq.dequantize(mxUpPacked, (long) E * H * D)).reshape('c', E, H, D);
+        INDArray mxDnF = Nd4j.createFromArray(mxfp4Deq.dequantize(mxDnPacked, (long) E * D * H)).reshape('c', E, D, H);
+
+        INDArray mxDense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                x, mxUpF, mxDnF, topkIdx, topkWgt, null, null,
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+        INDArray mxPacked = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                x, mxUpU8, mxDnU8, topkIdx, topkWgt,
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                23, 23))[0];
+        double mxDiff = org.nd4j.linalg.ops.transforms.Transforms.abs(mxDense.sub(mxPacked)).maxNumber().doubleValue();
+        double mxRefMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(mxDense).maxNumber().doubleValue());
+        assertFalse(mxPacked.isNaN().any(), "Round 162 MXFP4 splitDown2 NaN");
+        assertTrue(mxDiff <= 2e-3 * mxRefMax, "Round 162 MXFP4 splitDown2 maxDiff=" + mxDiff + " refMax=" + mxRefMax);
+
+        // 2. Mixed MXFP4 Up (23) + IQ3_S (17) & IQ3_XXS (14) Down (exact NemoChonk layers!)
+        int[][] downFmts = new int[][]{
+                {17, 110}, // IQ3_S
+                {14, 98},  // IQ3_XXS
+        };
+        for (int[] fmt : downFmts) {
+            int dnQ = fmt[0];
+            int bpb = fmt[1];
+            int dnBlocksPerRow = H / 256;
+            byte[] dnPacked = makeFiniteSuperBlocks(rng, E * D * dnBlocksPerRow, bpb, 0, -1);
+            INDArray dnU8 = unsignedByteArray(dnPacked, E, D, dnBlocksPerRow * bpb);
+            INDArray dnF = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize(
+                    dnU8.reshape('c', (long) E * D * dnBlocksPerRow * bpb), dnQ, DataType.FLOAT, new long[]{E, D, H}))[0];
+
+            INDArray dense = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn(
+                    x, mxUpF, dnF, topkIdx, topkWgt, null, null,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false))[0];
+            INDArray packed = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ggmlPacked(
+                    x, mxUpU8, dnU8, topkIdx, topkWgt,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, 16.0f, false,
+                    23, dnQ))[0];
+            double diff = org.nd4j.linalg.ops.transforms.Transforms.abs(dense.sub(packed)).maxNumber().doubleValue();
+            double refMax = Math.max(1.0, org.nd4j.linalg.ops.transforms.Transforms.abs(dense).maxNumber().doubleValue());
+            assertFalse(packed.isNaN().any(), "Round 162 splitDown2 NaN for downQuant=" + dnQ);
+            assertTrue(diff <= 2e-3 * refMax, "Round 162 splitDown2 downQuant=" + dnQ + " maxDiff=" + diff + " refMax=" + refMax);
+        }
+    }
+
     private static byte[] makeFiniteSuperBlocks(java.util.Random rng, int nBlocks, int bpb, int hOff0, int hOff1) {
         byte[] buf = new byte[nBlocks * bpb];
         rng.nextBytes(buf);
