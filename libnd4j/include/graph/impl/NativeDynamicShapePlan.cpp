@@ -8141,8 +8141,8 @@ struct ArmedSteadyStateExternalSurface {
 struct ExtHotEntry {
   NDArray* arr = nullptr;
   DataBuffer* db = nullptr;
-  LongType offset = 0;
   const ConstantShapeBuffer* shapeBuf = nullptr;
+  LongType offset = 0;
 };
 struct ExtColdEntry {
   void* special = nullptr;
@@ -8150,6 +8150,16 @@ struct ExtColdEntry {
   size_t bufBytes = 0;
   const LongType* shapeInfo = nullptr;
   bool pinnedSpecialImmutable = false;
+};
+struct UnpinnedExtCheck {
+  int extIdx = 0;
+  DataBuffer* db = nullptr;
+  void* special = nullptr;
+  long long addr = 0;
+  size_t bufBytes = 0;
+  const ConstantShapeBuffer* shapeBuf = nullptr;
+  const LongType* shapeInfo = nullptr;
+  bool checkSpecial = false;
 };
 struct RecordExtSnap {
   const NativeDynamicShapePlan* plan = nullptr;
@@ -8164,7 +8174,7 @@ struct RecordExtSnap {
   uint64_t frozenRefReleaseEpoch = 0;
   std::vector<ExtHotEntry> hot;
   std::vector<ExtColdEntry> cold;
-  std::vector<int> unpinnedIndices;
+  std::vector<UnpinnedExtCheck> unpinnedChecks;
   std::vector<int> refreshValueIndices;
 };
 struct DeviceManagedMemoEntry {
@@ -8314,7 +8324,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
   }
   auto stampPinnedEntries = [&](RecordExtSnap* target) {
     target->hasPinnedEntries = false;
-    target->unpinnedIndices.clear();
+    target->unpinnedChecks.clear();
     if (!planLifecycle_.isInFrozenOrReplayState() || frozenProtectedRefBuffers_.empty()) {
       return;
     }
@@ -8336,10 +8346,12 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       if (pinned) {
         anyPinned = true;
         if (h.shapeBuf == nullptr) {
-          target->unpinnedIndices.push_back(static_cast<int>(i));
+          target->unpinnedChecks.push_back(
+              {static_cast<int>(i), h.db, c.special, c.addr, c.bufBytes, h.shapeBuf, c.shapeInfo, false});
         }
       } else {
-        target->unpinnedIndices.push_back(static_cast<int>(i));
+        target->unpinnedChecks.push_back(
+            {static_cast<int>(i), h.db, c.special, c.addr, c.bufBytes, h.shapeBuf, c.shapeInfo, true});
       }
     }
     if (anyPinned &&
@@ -8349,7 +8361,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       target->frozenRefReleaseEpoch = rel;
       target->hasPinnedEntries = true;
     } else {
-      target->unpinnedIndices.clear();
+      target->unpinnedChecks.clear();
       for (auto& c : target->cold) c.pinnedSpecialImmutable = false;
     }
   };
@@ -8375,25 +8387,26 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     if (pinsValid) {
       if (snap->allArrsNonNull && snap->allShapeBufsNonNull) {
         // NDArray hot fields (_buffer, _shapeInfoBuffer, _offset) all reside in
-        // Cache Line 0 (sizeof(NDArray) == 64), so a single streaming prefetch
-        // (ARM64 prfm pldl1strm) per NDArray covers all 3 fields; lookahead 16
-        // keeps 16 LFB slots full without polluting L1D with 870 cold weights.
+        // Cache Line 0 (sizeof(NDArray) == 64), and 870 NDArray headers = ~55 KB
+        // which fits cleanly in L2 cache across consecutive decode tokens. Use
+        // temporal prefetch (locality=3 -> ARM64 prfm pldl1keep) rather than
+        // non-temporal streaming (pldl1strm), which evicts headers between tokens.
         constexpr int kPfDist = 16;
         const int n = count;
         const int primeEnd = n < kPfDist ? n : kPfDist;
 #if defined(__GNUC__) || defined(__clang__)
         for (int p = 0; p < primeEnd; ++p) {
-          __builtin_prefetch(externalInputs[p], 0, 0);
+          __builtin_prefetch(externalInputs[p], 0, 3);
         }
 #endif
         const int pfLimit = n > kPfDist ? (n - kPfDist) : 0;
         int e = 0;
         for (; e + 4 <= pfLimit; e += 4) {
 #if defined(__GNUC__) || defined(__clang__)
-          __builtin_prefetch(externalInputs[e + kPfDist], 0, 0);
-          __builtin_prefetch(externalInputs[e + kPfDist + 1], 0, 0);
-          __builtin_prefetch(externalInputs[e + kPfDist + 2], 0, 0);
-          __builtin_prefetch(externalInputs[e + kPfDist + 3], 0, 0);
+          __builtin_prefetch(externalInputs[e + kPfDist], 0, 3);
+          __builtin_prefetch(externalInputs[e + kPfDist + 1], 0, 3);
+          __builtin_prefetch(externalInputs[e + kPfDist + 2], 0, 3);
+          __builtin_prefetch(externalInputs[e + kPfDist + 3], 0, 3);
 #endif
           const auto& h0 = hotData[e];
           const auto& h1 = hotData[e + 1];
@@ -8433,7 +8446,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         if (allIdentical) {
           for (; e < pfLimit; ++e) {
 #if defined(__GNUC__) || defined(__clang__)
-            __builtin_prefetch(externalInputs[e + kPfDist], 0, 0);
+            __builtin_prefetch(externalInputs[e + kPfDist], 0, 3);
 #endif
             const auto& h = hotData[e];
             NDArray* const arr = externalInputs[e];
@@ -8473,7 +8486,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
           if (e + 16 < count && externalInputs[e + 16] != nullptr) {
-            __builtin_prefetch(externalInputs[e + 16], 0, 0);
+            __builtin_prefetch(externalInputs[e + 16], 0, 3);
           }
 #endif
           const auto& h = hotData[e];
@@ -8494,7 +8507,7 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         for (int e = 0; e < count; e++) {
 #if defined(__GNUC__) || defined(__clang__)
           if (e + 16 < count && externalInputs[e + 16] != nullptr) {
-            __builtin_prefetch(externalInputs[e + 16], 0, 0);
+            __builtin_prefetch(externalInputs[e + 16], 0, 3);
           }
 #endif
           const auto& h = hotData[e];
@@ -8513,32 +8526,30 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
         }
       }
       if (allIdentical) {
-        for (int e : snap->unpinnedIndices) {
-          const auto& h = hotData[e];
-          const auto& c = coldData[e];
-          NDArray* arr = externalInputs[e];
+        for (const UnpinnedExtCheck& u : snap->unpinnedChecks) {
+          NDArray* arr = externalInputs[u.extIdx];
           if (arr != nullptr) {
-            DataBuffer* db = h.db;
+            DataBuffer* db = u.db;
             if (db != nullptr) {
-              if (!c.pinnedSpecialImmutable) {
+              if (u.checkSpecial) {
                 void* sp = db->special();
-                if (sp != c.special ||
-                    (sp == nullptr && reinterpret_cast<long long>(db->primary()) != c.addr) ||
-                    static_cast<size_t>(db->getLenInBytes()) != c.bufBytes) {
+                if (sp != u.special ||
+                    (sp == nullptr && reinterpret_cast<long long>(db->primary()) != u.addr) ||
+                    static_cast<size_t>(db->getLenInBytes()) != u.bufBytes) {
                   allIdentical = false;
                   break;
                 }
               }
-            } else if (c.special != nullptr || c.addr != 0 || c.bufBytes != 0) {
+            } else if (u.special != nullptr || u.addr != 0 || u.bufBytes != 0) {
               allIdentical = false;
               break;
             }
-            if (h.shapeBuf == nullptr && arr->shapeInfo() != c.shapeInfo) {
+            if (u.shapeBuf == nullptr && arr->shapeInfo() != u.shapeInfo) {
               allIdentical = false;
               break;
             }
-          } else if (h.db != nullptr || c.special != nullptr || c.addr != 0 || h.offset != 0 ||
-                     c.bufBytes != 0 || c.shapeInfo != nullptr) {
+          } else if (u.db != nullptr || u.special != nullptr || u.addr != 0 || hotData[u.extIdx].offset != 0 ||
+                     u.bufBytes != 0 || u.shapeInfo != nullptr) {
             allIdentical = false;
             break;
           }
@@ -8792,16 +8803,26 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
       const ConstantShapeBuffer* sbuf = arr != nullptr ? arr->shapeInfoConstBuffer() : nullptr;
       if (arr != nullptr && sbuf == nullptr) allShapeBufs = false;
       const ExternalInputRecord& rec = lastExternalInputRecords_[e];
-      snap->hot[static_cast<size_t>(e)] = {arr, db, rec.offset, sbuf};
+      snap->hot[static_cast<size_t>(e)] = {arr, db, sbuf, rec.offset};
       snap->cold[static_cast<size_t>(e)] = {
           sp,
           lastExternalInputAddrs_[e],
           rec.bufferBytes,
           arr != nullptr ? arr->shapeInfo() : nullptr,
           false};
-      if (keyedExternalInputs_[e] == 2 ||
-          (keyedExternalInputs_[e] == 1 && !rec.valuesRecorded)) {
+      const char keyedKind = keyedExternalInputs_[e];
+      if (keyedKind == 2) {
         snap->refreshValueIndices.push_back(e);
+      } else if (keyedKind == 1 && !rec.valuesRecorded && arr != nullptr) {
+        // Large constant weights (> kMaxKeyedExternalValues) and string constants
+        // remain permanently unkeyable while allIdentical holds, so exclude them
+        // from per-token refreshValueIndices scanning.
+        const bool isEmptyArr = arr->isEmpty() || arr->lengthOf() == 0;
+        if ((isEmptyArr || db != nullptr) &&
+            arr->lengthOf() <= kMaxKeyedExternalValues &&
+            !DataTypeUtils::isS(arr->dataType())) {
+          snap->refreshValueIndices.push_back(e);
+        }
       }
     }
     snap->allShapeBufsNonNull = allShapeBufs;
