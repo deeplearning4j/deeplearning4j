@@ -4258,15 +4258,6 @@ void DataBuffer::readSpecial() const {
   noteSpecialUse();
 }
 bool DataBuffer::tracksContentWrites() const { return true; }
-bool DataBuffer::isPrimaryActual() const {
-  const LongType ws = _writeSpecial.load(std::memory_order_acquire);
-  return (_writePrimary.load(std::memory_order_acquire) > ws ||
-          _readPrimary.load(std::memory_order_acquire) > ws);
-}
-bool DataBuffer::isSpecialActual() const {
-  const LongType wp = _writePrimary.load(std::memory_order_acquire);
-  return (_writeSpecial.load(std::memory_order_acquire) > wp ||
-          _readSpecial.load(std::memory_order_acquire) > wp);
-}
+// isPrimaryActual() and isSpecialActual() are inlined in DataBuffer.h.
 
 }  // namespace sd

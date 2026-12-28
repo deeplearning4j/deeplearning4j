@@ -2143,13 +2143,16 @@ SD_INLINE LongType *NDArray::shapeInfo()  {
   // This keeps _shapeInfo in sync with the descriptor and prevents use-after-free
   // in cases where _shapeInfo was invalidated (e.g., constructor set it to nullptr).
   ConstantShapeBuffer* buffer = _shapeInfoBuffer;
+  LongType* info = _shapeInfo;
   if (buffer != nullptr) {
     LongType* refreshed = buffer->primary();
     if (refreshed == nullptr) {
-      const char* msg = "NDArray::shapeInfo() - _shapeInfoBuffer->primary() returned nullptr";
-      THROW_EXCEPTION(msg);
+      sd::detail::throwInvalidShapeInfo(0, 0);
     }
-    _shapeInfo = refreshed;
+    if (info != refreshed) {
+      _shapeInfo = refreshed;
+      info = refreshed;
+    }
     // NOTE: We intentionally DO NOT update _shapeInfoD here.
     // shapeInfo() is for HOST memory only. The _shapeInfoBuffer was cached
     // at construction time for the device at that time. If the device has
@@ -2158,26 +2161,17 @@ SD_INLINE LongType *NDArray::shapeInfo()  {
     // which has proper device checking and re-queries the cache if needed.
   }
 
-  if (_shapeInfo == nullptr) {
-    const char* msg = "NDArray::shapeInfo() - _shapeInfo is nullptr (uninitialized NDArray)";
-    THROW_EXCEPTION(msg);
+  if (info == nullptr) {
+    sd::detail::throwInvalidShapeInfo(1, 0);
   }
 
   // Validate rank to detect corrupted shape info
-  sd::LongType rank = _shapeInfo[0];
+  const sd::LongType rank = info[0];
   if (rank < 0 || rank > SD_MAX_RANK) {
-    std::string errorMessage;
-    errorMessage += "NDArray::shapeInfo() - invalid rank: ";
-    errorMessage += std::to_string(rank);
-    errorMessage += " (expected 0-";
-    errorMessage += std::to_string(SD_MAX_RANK);
-    errorMessage += "). ";
-    errorMessage += "This indicates memory corruption, use-after-free, or uninitialized shapeInfo buffer.";
-
-    THROW_EXCEPTION(errorMessage.c_str());
+    sd::detail::throwInvalidShapeInfo(2, rank);
   }
 
-  return _shapeInfo;
+  return info;
 }
 
 

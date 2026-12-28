@@ -132,7 +132,7 @@ ConstantShapeBuffer::ConstantShapeBuffer( PointerWrapper* primary,
 #endif
 }
 
-LongType *ConstantShapeBuffer::primary()  {
+LongType *ConstantShapeBuffer::primarySlow_()  {
   SD_VALIDATE_THIS("ConstantShapeBuffer::primary()");
   SD_VALIDATE_ALIGNED(this, alignof(ConstantShapeBuffer), "ConstantShapeBuffer::primary()");
   SD_VALIDATE_MAGIC(_magic, MAGIC_VALID, "ConstantShapeBuffer::primary()");
@@ -143,6 +143,25 @@ LongType *ConstantShapeBuffer::primary()  {
 
   return nullptr;
 }
+
+namespace detail {
+[[noreturn]] void throwInvalidShapeInfo(int kind, LongType rank) {
+  if (kind == 0) {
+    THROW_EXCEPTION("NDArray::shapeInfo() - _shapeInfoBuffer->primary() returned nullptr");
+  }
+  if (kind == 1) {
+    THROW_EXCEPTION("NDArray::shapeInfo() - _shapeInfo is nullptr (uninitialized NDArray)");
+  }
+  std::string errorMessage;
+  errorMessage += "NDArray::shapeInfo() - invalid rank: ";
+  errorMessage += std::to_string(rank);
+  errorMessage += " (expected 0-";
+  errorMessage += std::to_string(SD_MAX_RANK);
+  errorMessage += "). ";
+  errorMessage += "This indicates memory corruption, use-after-free, or uninitialized shapeInfo buffer.";
+  THROW_EXCEPTION(errorMessage.c_str());
+}
+}  // namespace detail
 
 LongType *ConstantShapeBuffer::special()  {
   SD_VALIDATE_THIS("ConstantShapeBuffer::special()");

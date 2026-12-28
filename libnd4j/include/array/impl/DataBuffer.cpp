@@ -816,32 +816,11 @@ void DataBuffer::validateIntegrity() const {
 }
 
 ////////////////////////////////////////////////////////////////////////
-void* DataBuffer::primary() {
-  return _primaryBuffer;
-}
-
-////////////////////////////////////////////////////////////////////////
-void* DataBuffer::special() {
-  return _specialBuffer;
-}
-
-////////////////////////////////////////////////////////////////////////
-DataType DataBuffer::getDataType() { return _dataType; }
-
-////////////////////////////////////////////////////////////////////////
-size_t DataBuffer::getLenInBytes() const {
-  // Check if buffer has been closed/freed
-  if(closed) {
-    return 0;
+size_t DataBuffer::getLenInBytesZeroFallback_() const {
+  if (_dataType == DataType::UNKNOWN) {
+    THROW_EXCEPTION("DataBuffer getLenInBytes: dataType is UNKNOWN !");
   }
-  //we need minimum 1 for scalars
-  if(_lenInBytes == 0) {
-   if(_dataType == DataType::UNKNOWN) {
-     THROW_EXCEPTION("DataBuffer getLenInBytes: dataType is UNKNOWN !");
-   }
-    return DataTypeUtils::sizeOfElement(_dataType);
-  }
-  return _lenInBytes;
+  return DataTypeUtils::sizeOfElement(_dataType);
 }
 size_t DataBuffer::getNumElements()   {
   return _lenInBytes / DataTypeUtils::sizeOfElement(getDataType());

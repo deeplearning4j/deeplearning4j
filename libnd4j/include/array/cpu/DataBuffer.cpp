@@ -455,8 +455,7 @@ void DataBuffer::readPrimary() const {}
 void DataBuffer::readSpecial() const {}
 // Host writes are not recorded on this backend, so no content stamp is ever trusted.
 bool DataBuffer::tracksContentWrites() const { return false; }
-bool DataBuffer::isPrimaryActual() const { return true; }
-bool DataBuffer::isSpecialActual() const { return false; }
+// isPrimaryActual() and isSpecialActual() are inlined in DataBuffer.h.
 void DataBuffer::showBufferLimited() {}
 
 

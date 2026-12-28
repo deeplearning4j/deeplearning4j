@@ -305,15 +305,7 @@ void DataBuffer::readPrimary() const { _readPrimary = ++_counter; }
 
 void DataBuffer::readSpecial() const { _readSpecial = ++_counter; }
 
-bool DataBuffer::isPrimaryActual() const {
-  return (_writePrimary.load(std::memory_order_acquire) > _writeSpecial.load(std::memory_order_acquire) ||
-          _readPrimary.load(std::memory_order_acquire) > _writeSpecial.load(std::memory_order_acquire));
-}
-
-bool DataBuffer::isSpecialActual() const {
-  return (_writeSpecial.load(std::memory_order_acquire) > _writePrimary.load(std::memory_order_acquire) ||
-          _readSpecial.load(std::memory_order_acquire) > _writePrimary.load(std::memory_order_acquire));
-}
+// isPrimaryActual() and isSpecialActual() are inlined in DataBuffer.h.
 
 // ─── Per-buffer stream ordering ───────────────────────────────────────────────
 

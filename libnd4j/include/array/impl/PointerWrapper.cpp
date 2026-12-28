@@ -33,6 +33,4 @@ PointerWrapper::~PointerWrapper() {
   if (_deallocator.get() != nullptr) _deallocator->release(_pointer);
 }
 
-void *PointerWrapper::pointer() const { return _pointer; }
-
 }  // namespace sd

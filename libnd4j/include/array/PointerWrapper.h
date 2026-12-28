@@ -44,7 +44,11 @@ class SD_LIB_EXPORT PointerWrapper {
 
   SD_PADDED_NEW_DELETE
 
+#ifndef __JAVACPP_HACK__
+  void *pointer() const { return _pointer; }
+#else
   void *pointer() const;
+#endif
 
   template <typename T>
   T *pointerAsT() const {

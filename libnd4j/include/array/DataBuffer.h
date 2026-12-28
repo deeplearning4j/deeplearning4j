@@ -25,6 +25,12 @@
 #define DEV_TESTS_DATABUFFER_H
 
 #include <array/DataType.h>
+#ifndef __JAVACPP_HACK__
+#include <execution/Engine.h>
+#if !defined(DEFAULT_ENGINE)
+#include <config.h>
+#endif
+#endif
 #include <execution/LaunchContext.h>
 #include <memory/Workspace.h>
 #include <system/common.h>
@@ -217,6 +223,7 @@ class SD_LIB_EXPORT DataBuffer {
   std::atomic<uint64_t> _contentGeneration{nextContentGeneration()};
   static uint64_t nextContentGeneration();
   void renewContentGeneration();
+  size_t getLenInBytesZeroFallback_() const;
 
   // Backend event tracking the last write to the special (device) buffer.
   // CUDA stores cudaEvent_t; Vulkan stores VulkanExecutionEvent. The opaque
@@ -424,9 +431,19 @@ class SD_LIB_EXPORT DataBuffer {
   DataBuffer &operator=(const DataBuffer &other) = delete;
   DataBuffer &operator=(DataBuffer &&other) = delete;
 
+#ifndef __JAVACPP_HACK__
+  DataType getDataType() { return _dataType; }
+  void setDataType(DataType dataType);
+  size_t getLenInBytes() const {
+    if (closed) return 0;
+    if (_lenInBytes != 0) return static_cast<size_t>(_lenInBytes);
+    return getLenInBytesZeroFallback_();
+  }
+#else
   DataType getDataType();
   void setDataType(DataType dataType);
   size_t getLenInBytes() const;
+#endif
 
   size_t getNumElements();
 
@@ -435,8 +452,13 @@ class SD_LIB_EXPORT DataBuffer {
   template <typename T>
   void *specialAtOffset(const LongType offset);
 
+#ifndef __JAVACPP_HACK__
+  void *primary() { return _primaryBuffer; }
+  void *special() { return _specialBuffer; }
+#else
   void *primary();
   void *special();
+#endif
   void printAllocationTrace();
 
   /**
@@ -507,8 +529,29 @@ class SD_LIB_EXPORT DataBuffer {
   void writeSpecial() const;
   void readPrimary() const;
   void readSpecial() const;
+#ifndef __JAVACPP_HACK__
+  bool isPrimaryActual() const {
+    if constexpr (DEFAULT_ENGINE == samediff::ENGINE_CUDA || DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {
+      const LongType ws = _writeSpecial.load(std::memory_order_acquire);
+      return (_writePrimary.load(std::memory_order_acquire) > ws ||
+              _readPrimary.load(std::memory_order_acquire) > ws);
+    } else {
+      return true;
+    }
+  }
+  bool isSpecialActual() const {
+    if constexpr (DEFAULT_ENGINE == samediff::ENGINE_CUDA || DEFAULT_ENGINE == samediff::ENGINE_VULKAN) {
+      const LongType wp = _writePrimary.load(std::memory_order_acquire);
+      return (_writeSpecial.load(std::memory_order_acquire) > wp ||
+              _readSpecial.load(std::memory_order_acquire) > wp);
+    } else {
+      return false;
+    }
+  }
+#else
   bool isPrimaryActual() const;
   bool isSpecialActual() const;
+#endif
 
 #ifndef __JAVACPP_HACK__
   /**

@@ -48,6 +48,9 @@ class SD_LIB_EXPORT ConstantShapeBuffer {
   std::atomic<int> _refCount;
   bool _isOwner;
   std::atomic<bool> _neverDelete;  // If true, release() will never delete this buffer
+#ifndef __JAVACPP_HACK__
+  LongType *primarySlow_();
+#endif
 
 
  public:
@@ -108,7 +111,20 @@ class SD_LIB_EXPORT ConstantShapeBuffer {
   backward::StackTrace st;
 #endif
 #endif
+#ifndef __JAVACPP_HACK__
+  LongType *primary() {
+    if (isValidPointer(this) &&
+        isAlignedPointer(this, alignof(ConstantShapeBuffer)) &&
+        _magic == MAGIC_VALID &&
+        _primaryShapeInfo != nullptr &&
+        isValidPointer(_primaryShapeInfo)) {
+      return reinterpret_cast<LongType *>(_primaryShapeInfo->pointer());
+    }
+    return primarySlow_();
+  }
+#else
   LongType *primary() ;
+#endif
   LongType *special() ;
   LongType *platform() ;
 
@@ -144,6 +160,11 @@ class SD_LIB_EXPORT ConstantShapeBuffer {
    int getRefCount() const;
  };
 
+#ifndef __JAVACPP_HACK__
+namespace detail {
+[[noreturn]] SD_LIB_EXPORT void throwInvalidShapeInfo(int kind, LongType rank);
+}  // namespace detail
+#endif
 
 }  // namespace sd
 
