@@ -1857,6 +1857,15 @@ SD_DEVICE SD_INLINE float moeGgmlMxfp4Lut(int nib) {
     return static_cast<float>((nib & 8) ? -mag : mag);
 }
 
+SD_DEVICE SD_INLINE float moeIq4nlLut(int q) {
+    // Round 158: bit-exact register-only kvalues_iq4nl decode:
+    // {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+    const uint32_t wLo = (q & 4) ? 0xF6EADDCFu : 0xBFAD9881u;
+    const uint32_t wHi = (q & 4) ? 0x71594535u : 0x26190D01u;
+    const uint32_t w = (q & 8) ? wHi : wLo;
+    return static_cast<float>(static_cast<int8_t>((w >> ((q & 3) << 3)) & 0xFFu));
+}
+
 __device__ __noinline__ float moeDecodeGgmlElem(const uint8_t* __restrict__ blkPtr, int quantType, int inBlk) {
     kernelspec::ggml::ScalarAccess access{blkPtr};
     return static_cast<float>(kernelspec::ggml::decode(access, quantType, inBlk));
@@ -2083,22 +2092,44 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
             }
         }
     } else if constexpr (kQuant == 19) {
-        // GGML IQ4_XS (136B/256)
+        // Round 158: 4-elem/lane vectorized GGML IQ4_XS (136B/256) decode dot product:
+        // 4 lanes per 32-elem group (g = lane >> 2, sub4 = lane & 3), 1 coalesced 128B-line uint32_t qs load,
+        // 1 scale decode per lane (8x fewer), register-only moeIq4nlLut (0 LDC replay), 2x 128-bit float4 SMEM loads!
         const uint8_t* blk = wRow + (kBase >> 8) * 136;
         const float d0 = moeReadHalf(blk);
         const uint16_t scalesH = moeReadU16(blk + 2);
-        const int lane15 = lane & 15;
-        const int hiShift = (lane >= 16) ? 4 : 0;
+        const uint32_t scalesL = moeReadU32(blk + 4);
+        const int g = lane >> 2;
+        const int sub4 = lane & 3;
+        const int sc = static_cast<int>(((scalesL >> (g * 4)) & 15u) | (((scalesH >> (2 * g)) & 3u) << 4));
+        const float dg = d0 * static_cast<float>(sc - 32);
+        const uint32_t q4 = moeReadU32(blk + 8 + (lane << 2));
+        float wLo[4], wHi[4];
         #pragma unroll
-        for (int g = 0; g < 8; ++g) {
-            const int sc = ((__ldg(blk + 4 + (g >> 1)) >> (4 * (g & 1))) & 15)
-                         | (((scalesH >> (2 * g)) & 3) << 4);
-            const float dg = d0 * static_cast<float>(sc - 32);
-            const uint8_t qByte = __ldg(blk + 8 + g * 16 + lane15);
-            const int q = (qByte >> hiShift) & 15;
-            const float w = dg * static_cast<float>(kernelspec::ggml::device_tables::kvalues_iq4nl[q]);
-            const int idx = (g << 5) + lane;
-            if (idx < chunkLen) moeFmaTile<kTileT>(sX, idx, validT, w, acc);
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t qb = (q4 >> (k * 8)) & 255u;
+            wLo[k] = moeIq4nlLut(static_cast<int>(qb & 15u));
+            wHi[k] = moeIq4nlLut(static_cast<int>(qb >> 4));
+        }
+        const int baseLo = (g << 5) + (sub4 << 2);
+        const int baseHi = baseLo + 16;
+        if (chunkLen >= 256) {
+            #pragma unroll
+            for (int ti = 0; ti < kTileT; ++ti) {
+                if (kTileT == 1 || ti < validT) {
+                    const float4 xLo = *reinterpret_cast<const float4*>(sX[ti] + baseLo);
+                    const float4 xHi = *reinterpret_cast<const float4*>(sX[ti] + baseHi);
+                    const float dLo = fmaf(xLo.x, wLo[0], fmaf(xLo.y, wLo[1], fmaf(xLo.z, wLo[2], xLo.w * wLo[3])));
+                    const float dHi = fmaf(xHi.x, wHi[0], fmaf(xHi.y, wHi[1], fmaf(xHi.z, wHi[2], xHi.w * wHi[3])));
+                    acc[ti] = fmaf(dg, dLo + dHi, acc[ti]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                if (baseLo + k < chunkLen) moeFmaTile<kTileT>(sX, baseLo + k, validT, dg * wLo[k], acc);
+                if (baseHi + k < chunkLen) moeFmaTile<kTileT>(sX, baseHi + k, validT, dg * wHi[k], acc);
+            }
         }
     } else if constexpr (kQuant == 17) {
         // Round 142: 4-elem-per-entry IQ3_S (110B/256) decode dot product (2 entries/lane across 64 entries):
@@ -2253,7 +2284,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
     float* __restrict__ inter,
     LongType numExperts, LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
-    __shared__ __align__(16) float sX[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
+    constexpr int kDecChunks = (kQuant == 23) ? 1 : 8; // 8 * 256 = 2048 floats (8 KB SMEM)
+    __shared__ __align__(16) float sX[kDecChunks][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
     __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
     __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
 
@@ -2301,21 +2333,30 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
             __syncthreads();
         }
     } else {
-        for (LongType kBase = 0; kBase < dIn; kBase += MOE_FFN_EXT_CHUNK_K) {
-            const int chunkLen = static_cast<int>((dIn - kBase < MOE_FFN_EXT_CHUNK_K) ? (dIn - kBase) : MOE_FFN_EXT_CHUNK_K);
-            for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-                sX[0][i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
+        // Round 158: stage up to 8 super-blocks (2048 elems, 8 KB) per barrier so Qwen4 dIn=2048
+        // executes with 1 __syncthreads() instead of 16, unlocking continuous warp DRAM streaming.
+        constexpr LongType kBigChunk = static_cast<LongType>(kDecChunks) * MOE_FFN_EXT_CHUNK_K;
+        float* sXFlat = &sX[0][0];
+        for (LongType kBase = 0; kBase < dIn; kBase += kBigChunk) {
+            const int bigLen = static_cast<int>((dIn - kBase < kBigChunk) ? (dIn - kBase) : kBigChunk);
+            for (int i = threadIdx.x; i < bigLen; i += MOE_FFN_THREADS) {
+                sXFlat[i] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + kBase + i);
             }
             __syncthreads();
 
             if (h < hExp) {
-                moeDotExtChunkT<kQuant, 1>(sX, 1, wUpRow, upTypeCode, upQuant, kBase, chunkLen, lane, upAcc);
-                if constexpr (kIsSwiGlu) {
-                    moeDotExtChunkT<kQuant, 1>(sX, 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
-                                               fusedGateUp ? upQuant : gateQuant, kBase, chunkLen, lane, gateAcc);
+                for (int sbOff = 0, sb = 0; sbOff < bigLen; sbOff += MOE_FFN_EXT_CHUNK_K, ++sb) {
+                    const int chunkLen = (bigLen - sbOff < MOE_FFN_EXT_CHUNK_K) ? (bigLen - sbOff) : MOE_FFN_EXT_CHUNK_K;
+                    moeDotExtChunkT<kQuant, 1>(&sX[sb], 1, wUpRow, upTypeCode, upQuant, kBase + sbOff, chunkLen, lane, upAcc);
+                    if constexpr (kIsSwiGlu) {
+                        moeDotExtChunkT<kQuant, 1>(&sX[sb], 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
+                                                   fusedGateUp ? upQuant : gateQuant, kBase + sbOff, chunkLen, lane, gateAcc);
+                    }
                 }
             }
-            __syncthreads();
+            if (kBase + kBigChunk < dIn) {
+                __syncthreads();
+            }
         }
     }
 
@@ -2340,7 +2381,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
     const void* __restrict__ topkWeights, int wgtTypeCode,
     void* __restrict__ outBuf, int outTypeCode,
     LongType numExperts, LongType dIn, LongType hExp, int topK) {
-    __shared__ __align__(16) float sInter[1][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
+    constexpr int kDecChunks = (kQuant == 23) ? 1 : 8; // 8 * 256 = 2048 floats (8 KB SMEM)
+    __shared__ __align__(16) float sInter[kDecChunks][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
     __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
     __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
 
@@ -2350,16 +2392,16 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
     const LongType d = static_cast<LongType>(blockIdx.x) * MOE_FFN_WARPS + warpId;
 
     float totalAcc = 0.0f;
-    for (int k = 0; k < topK; ++k) {
-        const LongType slot = tok * topK + k;
-        const LongType e = moeLoadIndex(topkIdx, idxIsInt64, slot);
-        if (e < 0 || e >= numExperts) continue;
+    if constexpr (kQuant == 23) {
+        for (int k = 0; k < topK; ++k) {
+            const LongType slot = tok * topK + k;
+            const LongType e = moeLoadIndex(topkIdx, idxIsInt64, slot);
+            if (e < 0 || e >= numExperts) continue;
 
-        const float rw = moeLoadFloat(topkWeights, wgtTypeCode, slot);
-        const uint8_t* wRow = (d < dIn) ? (wDown + (e * dIn + d) * downRowBytes) : nullptr;
+            const float rw = moeLoadFloat(topkWeights, wgtTypeCode, slot);
+            const uint8_t* wRow = (d < dIn) ? (wDown + (e * dIn + d) * downRowBytes) : nullptr;
 
-        float expertAcc[1] = {0.0f};
-        if constexpr (kQuant == 23) {
+            float expertAcc[1] = {0.0f};
             constexpr int kChunk = 1024;
             for (LongType hBase = 0; hBase < hExp; hBase += kChunk) {
                 const int chunkLen = static_cast<int>((hExp - hBase < kChunk) ? (hExp - hBase) : kChunk);
@@ -2373,24 +2415,80 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
                 }
                 __syncthreads();
             }
-        } else {
-            for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_EXT_CHUNK_K) {
-                const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_EXT_CHUNK_K) ? (hExp - hBase) : MOE_FFN_EXT_CHUNK_K);
-                for (int i = threadIdx.x; i < chunkLen; i += MOE_FFN_THREADS) {
-                    sInter[0][i] = __ldg(inter + slot * hExp + hBase + i);
+
+            if (d < dIn) {
+                const float ev = moeWarpReduceSum(expertAcc[0]);
+                if (lane == 0) totalAcc = fmaf(rw, ev, totalAcc);
+            }
+        }
+    } else {
+        // Round 158: batch up to kDecChunks * 256 (2048 floats, 8 KB) of contiguous inter[] across
+        // multiple experts per barrier (e.g. Qwen4 hExp=512 -> 4 experts/batch -> 3 barriers total
+        // instead of 32 for topK=8!), preserving bit-exact FP32 expert/super-block accumulation order.
+        constexpr LongType kBigChunk = static_cast<LongType>(kDecChunks) * MOE_FFN_EXT_CHUNK_K;
+        float* sInterFlat = &sInter[0][0];
+        if (hExp > 0 && hExp <= kBigChunk && (hExp % MOE_FFN_EXT_CHUNK_K) == 0) {
+            const int blocksPerExp = static_cast<int>(hExp / MOE_FFN_EXT_CHUNK_K);
+            const int expPerBatch = kDecChunks / blocksPerExp;
+            for (int k0 = 0; k0 < topK; k0 += expPerBatch) {
+                const int batchK = (topK - k0 < expPerBatch) ? (topK - k0) : expPerBatch;
+                const int totalLoad = batchK * static_cast<int>(hExp);
+                const float* interBase = inter + (tok * topK + k0) * hExp;
+                for (int i = threadIdx.x; i < totalLoad; i += MOE_FFN_THREADS) {
+                    sInterFlat[i] = __ldg(interBase + i);
                 }
                 __syncthreads();
 
                 if (d < dIn) {
-                    moeDotExtChunkT<kQuant, 1>(sInter, 1, wRow, downTypeCode, downQuant, hBase, chunkLen, lane, expertAcc);
+                    for (int bk = 0; bk < batchK; ++bk) {
+                        const LongType slot = tok * topK + k0 + bk;
+                        const LongType e = moeLoadIndex(topkIdx, idxIsInt64, slot);
+                        if (e < 0 || e >= numExperts) continue;
+                        const float rw = moeLoadFloat(topkWeights, wgtTypeCode, slot);
+                        const uint8_t* wRow = wDown + (e * dIn + d) * downRowBytes;
+                        float expertAcc[1] = {0.0f};
+                        for (int sb = 0; sb < blocksPerExp; ++sb) {
+                            moeDotExtChunkT<kQuant, 1>(
+                                &sInter[bk * blocksPerExp + sb], 1, wRow, downTypeCode, downQuant,
+                                static_cast<LongType>(sb) * MOE_FFN_EXT_CHUNK_K, MOE_FFN_EXT_CHUNK_K, lane, expertAcc);
+                        }
+                        const float ev = moeWarpReduceSum(expertAcc[0]);
+                        if (lane == 0) totalAcc = fmaf(rw, ev, totalAcc);
+                    }
                 }
-                __syncthreads();
+                if (k0 + expPerBatch < topK) {
+                    __syncthreads();
+                }
             }
-        }
+        } else {
+            for (int k = 0; k < topK; ++k) {
+                const LongType slot = tok * topK + k;
+                const LongType e = moeLoadIndex(topkIdx, idxIsInt64, slot);
+                if (e < 0 || e >= numExperts) continue;
 
-        if (d < dIn) {
-            const float ev = moeWarpReduceSum(expertAcc[0]);
-            if (lane == 0) totalAcc = fmaf(rw, ev, totalAcc);
+                const float rw = moeLoadFloat(topkWeights, wgtTypeCode, slot);
+                const uint8_t* wRow = (d < dIn) ? (wDown + (e * dIn + d) * downRowBytes) : nullptr;
+                float expertAcc[1] = {0.0f};
+                for (LongType hBase = 0; hBase < hExp; hBase += kBigChunk) {
+                    const int bigLen = static_cast<int>((hExp - hBase < kBigChunk) ? (hExp - hBase) : kBigChunk);
+                    for (int i = threadIdx.x; i < bigLen; i += MOE_FFN_THREADS) {
+                        sInterFlat[i] = __ldg(inter + slot * hExp + hBase + i);
+                    }
+                    __syncthreads();
+
+                    if (d < dIn) {
+                        for (int sbOff = 0, sb = 0; sbOff < bigLen; sbOff += MOE_FFN_EXT_CHUNK_K, ++sb) {
+                            const int chunkLen = (bigLen - sbOff < MOE_FFN_EXT_CHUNK_K) ? (bigLen - sbOff) : MOE_FFN_EXT_CHUNK_K;
+                            moeDotExtChunkT<kQuant, 1>(&sInter[sb], 1, wRow, downTypeCode, downQuant, hBase + sbOff, chunkLen, lane, expertAcc);
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (d < dIn) {
+                    const float ev = moeWarpReduceSum(expertAcc[0]);
+                    if (lane == 0) totalAcc = fmaf(rw, ev, totalAcc);
+                }
+            }
         }
     }
 
@@ -2408,19 +2506,15 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillKerne
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ inter,
     LongType dIn, LongType hExp, int topK,
-    int actKind, float clampScale, bool fusedGateUp,
-    const int32_t* __restrict__ activeExperts = nullptr,
-    const int32_t* __restrict__ numActiveExpertsPtr = nullptr) {
+    int actKind, float clampScale, bool fusedGateUp) {
     constexpr int kTileT = kIsSwiGlu ? 8 : 16;
     __shared__ __align__(16) float sX[kTileT][MOE_FFN_EXT_CHUNK_K];
     __shared__ int32_t sSlots[kTileT];
     __shared__ LongType sToks[kTileT];
 
-    const int u = static_cast<int>(blockIdx.y);
-    if (numActiveExpertsPtr != nullptr && u >= *numActiveExpertsPtr) return;
-    const int e = (activeExperts != nullptr) ? activeExperts[u] : u;
-    const int start = expertOffsets[u];
-    const int end = expertOffsets[u + 1];
+    const int e = static_cast<int>(blockIdx.y);
+    const int start = expertOffsets[e];
+    const int end = expertOffsets[e + 1];
     if (start >= end) return;
 
     const int warpId = threadIdx.x >> 5;
@@ -2503,20 +2597,16 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillKer
     const int32_t* __restrict__ expertOffsets,
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ outF32,
-    LongType dIn, LongType hExp, int topK,
-    const int32_t* __restrict__ activeExperts = nullptr,
-    const int32_t* __restrict__ numActiveExpertsPtr = nullptr) {
+    LongType dIn, LongType hExp, int topK) {
     constexpr int kTileT = 16;
     __shared__ __align__(16) float sInter[kTileT][MOE_FFN_EXT_CHUNK_K];
     __shared__ int32_t sSlots[kTileT];
     __shared__ LongType sToks[kTileT];
     __shared__ float sWgts[kTileT];
 
-    const int u = static_cast<int>(blockIdx.y);
-    if (numActiveExpertsPtr != nullptr && u >= *numActiveExpertsPtr) return;
-    const int e = (activeExperts != nullptr) ? activeExperts[u] : u;
-    const int start = expertOffsets[u];
-    const int end = expertOffsets[u + 1];
+    const int e = static_cast<int>(blockIdx.y);
+    const int start = expertOffsets[e];
+    const int end = expertOffsets[e + 1];
     if (start >= end) return;
 
     const int warpId = threadIdx.x >> 5;
@@ -2633,92 +2723,6 @@ static void launchMoeIndexedDownExtDecode_(
     #undef MOE_LAUNCH_DN_DEC
 }
 
-// Round 157: Single-block compact unique-expert grouping + output zeroing for small-batch /
-// speculative decode (M = 2..16, totalSlots <= 256). Eliminates duplicate DRAM reads of shared
-// active experts across speculative verify tokens with zero expertCounts memset and full CUDA
-// Graph capture safety (grid.y = totalSlots, excess blocks return immediately via numActiveExperts).
-SD_KERNEL __launch_bounds__(256, 2) void moeCompactGroupSmallKernel(
-    const void* __restrict__ topkIdx, bool idxIsInt64,
-    int totalSlots, LongType numExperts,
-    int32_t* __restrict__ activeExperts,
-    int32_t* __restrict__ expertOffsets,
-    int32_t* __restrict__ sortedSlots,
-    int32_t* __restrict__ numActiveExpertsOut,
-    float* __restrict__ outF32, LongType nOut) {
-    __shared__ int32_t sExp[256];
-    __shared__ int32_t sUnique[256];
-    __shared__ int32_t sCount[256];
-    __shared__ int32_t sOff[257];
-    __shared__ int32_t sSorted[256];
-    __shared__ int32_t sNumUnique;
-
-    const int tid = static_cast<int>(threadIdx.x);
-    if (outF32 != nullptr) {
-        for (LongType i = static_cast<LongType>(tid); i < nOut; i += static_cast<LongType>(blockDim.x)) {
-            outF32[i] = 0.0f;
-        }
-    }
-    if (tid < totalSlots) {
-        const LongType e = moeLoadIndex(topkIdx, idxIsInt64, static_cast<LongType>(tid));
-        sExp[tid] = (e >= 0 && e < numExperts) ? static_cast<int32_t>(e) : -1;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        int nu = 0;
-        for (int s = 0; s < totalSlots; ++s) {
-            const int32_t e = sExp[s];
-            if (e < 0) continue;
-            int found = -1;
-            for (int u = 0; u < nu; ++u) {
-                if (sUnique[u] == e) {
-                    found = u;
-                    break;
-                }
-            }
-            if (found < 0) {
-                sUnique[nu] = e;
-                sCount[nu] = 1;
-                nu++;
-            } else {
-                sCount[found]++;
-            }
-        }
-        int running = 0;
-        for (int u = 0; u < nu; ++u) {
-            sOff[u] = running;
-            running += sCount[u];
-            sCount[u] = sOff[u];
-        }
-        sOff[nu] = running;
-        for (int s = 0; s < totalSlots; ++s) {
-            const int32_t e = sExp[s];
-            if (e < 0) continue;
-            for (int u = 0; u < nu; ++u) {
-                if (sUnique[u] == e) {
-                    sSorted[sCount[u]++] = s;
-                    break;
-                }
-            }
-        }
-        sNumUnique = nu;
-    }
-    __syncthreads();
-
-    const int nu = sNumUnique;
-    if (tid == 0) {
-        *numActiveExpertsOut = nu;
-        expertOffsets[nu] = sOff[nu];
-    }
-    if (tid < nu) {
-        activeExperts[tid] = sUnique[tid];
-        expertOffsets[tid] = sOff[tid];
-    }
-    if (tid < sOff[nu]) {
-        sortedSlots[tid] = sSorted[tid];
-    }
-}
-
 template <bool kIsSwiGlu>
 static void launchMoeGroupedUpExtPrefill_(
     int dispatchKey, dim3 grid, cudaStream_t stream,
@@ -2726,13 +2730,12 @@ static void launchMoeGroupedUpExtPrefill_(
     const uint8_t* wGateBuf, int gateTypeCode, int gateQuant, LongType gateRowBytes,
     const uint8_t* wUpBuf, int upTypeCode, int upQuant, LongType upRowBytes,
     const int32_t* expertOffsets, const int32_t* sortedSlots, float* inter,
-    LongType dIn, LongType hExp, int topK, int actKind, float clampScale, bool fusedGateUp,
-    const int32_t* activeExperts = nullptr, const int32_t* numActiveExpertsPtr = nullptr) {
+    LongType dIn, LongType hExp, int topK, int actKind, float clampScale, bool fusedGateUp) {
     #define MOE_LAUNCH_UP_PRE(Q) \
         moeGroupedUpExtPrefillKernelT<Q, kIsSwiGlu><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
             xBuf, xTypeCode, wGateBuf, gateTypeCode, gateQuant, gateRowBytes, \
             wUpBuf, upTypeCode, upQuant, upRowBytes, expertOffsets, sortedSlots, inter, \
-            dIn, hExp, topK, actKind, clampScale, fusedGateUp, activeExperts, numActiveExpertsPtr)
+            dIn, hExp, topK, actKind, clampScale, fusedGateUp)
     switch (dispatchKey) {
         case 23: MOE_LAUNCH_UP_PRE(23); break;
         case 8:  MOE_LAUNCH_UP_PRE(8);  break;
@@ -2752,13 +2755,11 @@ static void launchMoeGroupedDownExtPrefill_(
     int dispatchKey, dim3 grid, cudaStream_t stream,
     const float* inter, const uint8_t* wDownBuf, int downTypeCode, int downQuant, LongType downRowBytes,
     const void* wgtBuf, int wgtTypeCode, const int32_t* expertOffsets, const int32_t* sortedSlots,
-    float* outF32, LongType dIn, LongType hExp, int topK,
-    const int32_t* activeExperts = nullptr, const int32_t* numActiveExpertsPtr = nullptr) {
+    float* outF32, LongType dIn, LongType hExp, int topK) {
     #define MOE_LAUNCH_DN_PRE(Q) \
         moeGroupedDownExtPrefillKernelT<Q><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
             inter, wDownBuf, downTypeCode, downQuant, downRowBytes, \
-            wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK, \
-            activeExperts, numActiveExpertsPtr)
+            wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK)
     switch (dispatchKey) {
         case 23: MOE_LAUNCH_DN_PRE(23); break;
         case 8:  MOE_LAUNCH_DN_PRE(8);  break;
@@ -3867,8 +3868,7 @@ void moeIndexedFfnExtended(LaunchContext* context,
 
     const LongType totalSlots = numTokens * static_cast<LongType>(topK);
     const bool usePrefill = (numTokens > MOE_FFN_PREFILL_THRESHOLD);
-    const bool useCompactGrouped = !usePrefill && (numTokens >= 2) && (totalSlots <= 256);
-    const bool outNeedsF32Temp = (usePrefill || useCompactGrouped) && (outTypeCode != 0);
+    const bool outNeedsF32Temp = usePrefill && (outTypeCode != 0);
     const bool useTcPrefill = usePrefill
         && moeDeviceHasAmpereOrNewer(deviceId)
         && (xTypeCode == 1 || xTypeCode == 2)
@@ -3877,17 +3877,10 @@ void moeIndexedFfnExtended(LaunchContext* context,
 
     size_t interBytes = moeAlign256(static_cast<size_t>(totalSlots) * static_cast<size_t>(hExp)
                                     * (tcInterBf16 ? sizeof(uint16_t) : sizeof(float)));
-    size_t countsBytes = usePrefill
-        ? moeAlign256(static_cast<size_t>(numExperts) * sizeof(int32_t))
-        : (useCompactGrouped ? moeAlign256(static_cast<size_t>(totalSlots) * sizeof(int32_t)) : 0);
-    size_t offsetsBytes = usePrefill
-        ? moeAlign256(static_cast<size_t>(numExperts + 1) * sizeof(int32_t))
-        : (useCompactGrouped ? moeAlign256(static_cast<size_t>(totalSlots + 1) * sizeof(int32_t)) : 0);
-    size_t cursorsBytes = usePrefill
-        ? moeAlign256(static_cast<size_t>(numExperts) * sizeof(int32_t))
-        : (useCompactGrouped ? moeAlign256(sizeof(int32_t)) : 0);
-    size_t sortedBytes = (usePrefill || useCompactGrouped)
-        ? moeAlign256(static_cast<size_t>(totalSlots) * sizeof(int32_t)) : 0;
+    size_t countsBytes = usePrefill ? moeAlign256(static_cast<size_t>(numExperts) * sizeof(int32_t)) : 0;
+    size_t offsetsBytes = usePrefill ? moeAlign256(static_cast<size_t>(numExperts + 1) * sizeof(int32_t)) : 0;
+    size_t cursorsBytes = usePrefill ? moeAlign256(static_cast<size_t>(numExperts) * sizeof(int32_t)) : 0;
+    size_t sortedBytes = usePrefill ? moeAlign256(static_cast<size_t>(totalSlots) * sizeof(int32_t)) : 0;
     size_t outF32Bytes = outNeedsF32Temp
         ? moeAlign256(static_cast<size_t>(numTokens) * static_cast<size_t>(dIn) * sizeof(float)) : 0;
 
@@ -3909,7 +3902,7 @@ void moeIndexedFfnExtended(LaunchContext* context,
     const void* wgtBuf = topkWeights->specialBuffer();
     void* outBuf = output->specialBuffer();
 
-    if (!usePrefill && !useCompactGrouped) {
+    if (!usePrefill) {
         const dim3 upGrid(static_cast<unsigned int>((hExp + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
                           static_cast<unsigned int>(totalSlots));
         if (isSwiGlu) {
@@ -3930,48 +3923,6 @@ void moeIndexedFfnExtended(LaunchContext* context,
         launchMoeIndexedDownExtDecode_(
             downDispatchKey, dnGrid, stream, inter, wDownBuf, downTypeCode, downQuantType, downRowBytes,
             idxBuf, idxIsInt64, wgtBuf, wgtTypeCode, outBuf, outTypeCode, numExperts, dIn, hExp, topK);
-    } else if (useCompactGrouped) {
-        int32_t* activeExperts = reinterpret_cast<int32_t*>(cursor); cursor += countsBytes;
-        int32_t* expertOffsets = reinterpret_cast<int32_t*>(cursor); cursor += offsetsBytes;
-        int32_t* numActiveExperts = reinterpret_cast<int32_t*>(cursor); cursor += cursorsBytes;
-        int32_t* sortedSlots = reinterpret_cast<int32_t*>(cursor); cursor += sortedBytes;
-        float* outF32 = outNeedsF32Temp ? reinterpret_cast<float*>(cursor) : reinterpret_cast<float*>(outBuf);
-        const LongType nOut = numTokens * dIn;
-
-        moeCompactGroupSmallKernel<<<1, 256, 0, stream>>>(
-            idxBuf, idxIsInt64, static_cast<int>(totalSlots), numExperts,
-            activeExperts, expertOffsets, sortedSlots, numActiveExperts,
-            outF32, nOut);
-
-        const dim3 upGrid(static_cast<unsigned int>((hExp + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
-                          static_cast<unsigned int>(totalSlots));
-        if (isSwiGlu) {
-            launchMoeGroupedUpExtPrefill_<true>(
-                upDispatchKey, upGrid, stream, xBuf, xTypeCode,
-                wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
-                wUpBuf, upTypeCode, upQuantType, upRowBytes,
-                expertOffsets, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale, fusedGateUp,
-                activeExperts, numActiveExperts);
-        } else {
-            launchMoeGroupedUpExtPrefill_<false>(
-                upDispatchKey, upGrid, stream, xBuf, xTypeCode,
-                wGateBuf, gateTypeCode, gateQuantType, gateRowBytes,
-                wUpBuf, upTypeCode, upQuantType, upRowBytes,
-                expertOffsets, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale, fusedGateUp,
-                activeExperts, numActiveExperts);
-        }
-
-        const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
-                          static_cast<unsigned int>(totalSlots));
-        launchMoeGroupedDownExtPrefill_(
-            downDispatchKey, dnGrid, stream, inter, wDownBuf, downTypeCode, downQuantType, downRowBytes,
-            wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK,
-            activeExperts, numActiveExperts);
-
-        if (outNeedsF32Temp) {
-            const unsigned int castBlocks = static_cast<unsigned int>((nOut + 255) / 256);
-            moeCastF32ToOutKernel<<<castBlocks, 256, 0, stream>>>(outF32, outBuf, outTypeCode, nOut);
-        }
     } else {
         int32_t* expertCounts = reinterpret_cast<int32_t*>(cursor); cursor += countsBytes;
         int32_t* expertOffsets = reinterpret_cast<int32_t*>(cursor); cursor += offsetsBytes;
