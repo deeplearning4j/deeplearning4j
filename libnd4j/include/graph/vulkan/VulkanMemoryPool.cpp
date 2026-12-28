@@ -104,18 +104,46 @@ void clearVulkanGraphBakedPins() {
   g_vulkanGraphBakedPins.clear();
 }
 
-// The charge of the allocate() call in progress on this thread, held across
-// every placement attempt of that call.
-thread_local LongType tl_activeCappedCharge = -1;
+struct PreResolvedCopyRecordsState {
+  uint64_t clearEpoch = 0;
+  const void* ptrA = nullptr;
+  VulkanAllocRecord recA{};
+  VkDeviceSize offA = 0;
+  const void* ptrB = nullptr;
+  VulkanAllocRecord recB{};
+  VkDeviceSize offB = 0;
+};
+std::atomic<int> g_activePreResolvedCopyScopes{0};
 
-thread_local std::string tl_lastAllocationError;
-// Set when the calling thread's most recent failure was heap exhaustion (the
-// only failure allocate()'s failover policy handles), cleared per attempt.
-thread_local bool tl_lastAllocationOutOfMemory = false;
-// Set when the calling thread's last failover hit failover Step 3's host or
-// pinned-host limit. Those are hard limits (CudaMemoryPool throws there): the
-// allocation fails instead of falling through to a local attempt.
-thread_local bool tl_failoverHardLimitExceeded = false;
+struct PreResolvedCopyRecordsTls {
+  PreResolvedCopyRecordsState state;
+
+  ~PreResolvedCopyRecordsTls() {
+    if (state.ptrA != nullptr || state.ptrB != nullptr) {
+      g_activePreResolvedCopyScopes.fetch_sub(1, std::memory_order_relaxed);
+    }
+  }
+};
+
+// Single TLS block for VulkanMemoryPool allocation state & pre-resolved copy
+// records: collapses 5 separate __emutls_get_address lookups on Android (minSdk=28)
+// into one shared TLS anchor.
+struct VulkanMemoryPoolTls {
+  // The charge of the allocate() call in progress on this thread, held across
+  // every placement attempt of that call.
+  LongType activeCappedCharge = -1;
+  std::string lastAllocationError;
+  // Set when the calling thread's most recent failure was heap exhaustion (the
+  // only failure allocate()'s failover policy handles), cleared per attempt.
+  bool lastAllocationOutOfMemory = false;
+  // Set when the calling thread's last failover hit failover Step 3's host or
+  // pinned-host limit. Those are hard limits (CudaMemoryPool throws there): the
+  // allocation fails instead of falling through to a local attempt.
+  bool failoverHardLimitExceeded = false;
+  PreResolvedCopyRecordsTls preResolvedCopy;
+};
+
+thread_local VulkanMemoryPoolTls g_vulkanPoolTls;
 
 bool isOutOfMemoryResult(VkResult result) {
   return result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
@@ -183,8 +211,8 @@ std::string describeMemoryType(int deviceId, VkPhysicalDevice phys,
 void reportAllocationFailure(const std::string& message) {
   // The latest reported failure decides whether failover applies;
   // reportOutOfMemory() re-marks heap exhaustion after this call.
-  tl_lastAllocationOutOfMemory = false;
-  tl_lastAllocationError = message;
+  g_vulkanPoolTls.lastAllocationOutOfMemory = false;
+  g_vulkanPoolTls.lastAllocationError = message;
   sd_printf("%s\n", message.c_str());
 }
 
@@ -198,7 +226,7 @@ void reportOutOfMemory(const char* where, int deviceId, VkPhysicalDevice phys,
       ") device=" + std::to_string(deviceId) + " " +
       describeMemoryType(deviceId, phys, memTypeIdx) +
       " requested=" + std::to_string(static_cast<unsigned long long>(requestBytes)));
-  tl_lastAllocationOutOfMemory = true;
+  g_vulkanPoolTls.lastAllocationOutOfMemory = true;
 }
 
 // Driver-reported availability on the heap a memory type draws from (its
@@ -437,7 +465,7 @@ void drainAllRecycledBuffersLocked(ReclaimFn&& reclaimBlock) {
 }  // namespace
 
 std::string VulkanMemoryPool::lastAllocationError() {
-  return tl_lastAllocationError;
+  return g_vulkanPoolTls.lastAllocationError;
 }
 
 // ── Singleton ──────────────────────────────────────────────────────────────
@@ -596,35 +624,13 @@ inline void registryEraseLocked(std::unordered_map<void*, VulkanAllocRecord>& re
   registry.erase(it);
 }
 
-struct PreResolvedCopyRecordsState {
-  uint64_t clearEpoch = 0;
-  const void* ptrA = nullptr;
-  VulkanAllocRecord recA{};
-  VkDeviceSize offA = 0;
-  const void* ptrB = nullptr;
-  VulkanAllocRecord recB{};
-  VkDeviceSize offB = 0;
-};
-std::atomic<int> g_activePreResolvedCopyScopes{0};
-
-struct PreResolvedCopyRecordsTls {
-  PreResolvedCopyRecordsState state;
-
-  ~PreResolvedCopyRecordsTls() {
-    if (state.ptrA != nullptr || state.ptrB != nullptr) {
-      g_activePreResolvedCopyScopes.fetch_sub(1, std::memory_order_relaxed);
-    }
-  }
-};
-
-thread_local PreResolvedCopyRecordsTls g_preResolvedCopyRecordsTls;
 }  // namespace
 
 void vulkanSaveAndSetPreResolvedCopyRecords(
     void* savedOut, uint64_t clearEpoch,
     const void* ptrA, const VulkanAllocRecord* recA, VkDeviceSize offA,
     const void* ptrB, const VulkanAllocRecord* recB, VkDeviceSize offB) {
-  auto& cur = g_preResolvedCopyRecordsTls.state;
+  auto& cur = g_vulkanPoolTls.preResolvedCopy.state;
   const bool wasActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
   if (savedOut != nullptr) {
     *static_cast<PreResolvedCopyRecordsState*>(savedOut) = cur;
@@ -649,7 +655,7 @@ void vulkanSaveAndSetPreResolvedCopyRecords(
 }
 
 void vulkanRestorePreResolvedCopyRecords(const void* savedIn) {
-  auto& cur = g_preResolvedCopyRecordsTls.state;
+  auto& cur = g_vulkanPoolTls.preResolvedCopy.state;
   const bool wasActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
   if (savedIn != nullptr) {
     cur = *static_cast<const PreResolvedCopyRecordsState*>(savedIn);
@@ -674,7 +680,7 @@ void vulkanPushPreResolvedCopyRecords(
 
 void vulkanClearPreResolvedCopyRecords() {
   if (g_activePreResolvedCopyScopes.load(std::memory_order_relaxed) == 0) return;
-  auto& cur = g_preResolvedCopyRecordsTls.state;
+  auto& cur = g_vulkanPoolTls.preResolvedCopy.state;
   const bool wasActive = (cur.ptrA != nullptr || cur.ptrB != nullptr);
   cur.ptrA = nullptr;
   cur.ptrB = nullptr;
@@ -688,7 +694,7 @@ bool vulkanTryLookupPreResolvedCopyRecord(const VulkanMemoryPool& pool, const vo
   if (ptr == nullptr || g_activePreResolvedCopyScopes.load(std::memory_order_relaxed) == 0) {
     return false;
   }
-  const auto& cur = g_preResolvedCopyRecordsTls.state;
+  const auto& cur = g_vulkanPoolTls.preResolvedCopy.state;
   if (cur.ptrA == nullptr && cur.ptrB == nullptr) return false;
   if (cur.clearEpoch != pool.registryClearEpoch()) return false;
   if (cur.ptrA == ptr) {
@@ -1799,14 +1805,14 @@ void* VulkanMemoryPool::placeAvoidingTombstones(Place&& place, int deviceId,
     void* ptr = place();
     if (ptr == nullptr || !quarantineIfOverlapsTombstone(ptr)) return ptr;
   }
-  tl_lastAllocationError =
+  g_vulkanPoolTls.lastAllocationError =
       std::string(entryPoint) + ": TOMBSTONE_COLLISION device=" + std::to_string(deviceId) +
       " requested=" + std::to_string(static_cast<unsigned long long>(bytes)) + ": " +
       std::to_string(kMaxPlacements) +
       " consecutive placements overlapped allocations invalidated by vulkanSuspend whose "
       "owners have not released them (" + std::to_string(invalidatedAllocationCount()) +
       " outstanding); release them (free/releaseInvalidated) before allocating";
-  tl_lastAllocationOutOfMemory = false;
+  g_vulkanPoolTls.lastAllocationOutOfMemory = false;
   return nullptr;
 }
 
@@ -1815,10 +1821,10 @@ void* VulkanMemoryPool::allocate(int deviceId, VkDeviceSize bytes, VkDeviceSize 
   // hold it for every placement attempt of this call.
   struct ActiveChargeScope {
     LongType saved;
-    explicit ActiveChargeScope(LongType charge) : saved(tl_activeCappedCharge) {
-      tl_activeCappedCharge = charge;
+    explicit ActiveChargeScope(LongType charge) : saved(g_vulkanPoolTls.activeCappedCharge) {
+      g_vulkanPoolTls.activeCappedCharge = charge;
     }
-    ~ActiveChargeScope() { tl_activeCappedCharge = saved; }
+    ~ActiveChargeScope() { g_vulkanPoolTls.activeCappedCharge = saved; }
   } activeChargeScope(tl_cappedAllocationCharge);
   tl_cappedAllocationCharge = -1;
   return placeAvoidingTombstones(
@@ -1834,8 +1840,8 @@ void* VulkanMemoryPool::allocateHostVisible(int deviceId, VkDeviceSize bytes) {
 
 void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
                                           VkDeviceSize alignment) {
-  tl_lastAllocationError.clear();
-  tl_lastAllocationOutOfMemory = false;
+  g_vulkanPoolTls.lastAllocationError.clear();
+  g_vulkanPoolTls.lastAllocationOutOfMemory = false;
   const VkDeviceSize requestBytes = bytes == 0 ? 1 : bytes;
   // What a proactive route (soft limit, budget) recorded when its failover
   // found no placement; the local attempt's outcome is reported after it.
@@ -1869,12 +1875,12 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
                       "VulkanMemoryPool::allocate: SOFT_LIMIT_REACHED device=%d "
                       "usage=%.1f%% softLimit=%d%% requested=%llu",
                       deviceId, usagePercent, softLimit, (unsigned long long)requestBytes);
-        tl_lastAllocationError = trigger;
+        g_vulkanPoolTls.lastAllocationError = trigger;
         void* routed = allocateFailover(deviceId, bytes, alignment,
                                         /*skipSameDeviceRetry=*/true,
                                         /*allowHostFallback=*/false);
-        if (routed != nullptr || tl_failoverHardLimitExceeded) return routed;
-        appendRouted(tl_lastAllocationError);
+        if (routed != nullptr || g_vulkanPoolTls.failoverHardLimitExceeded) return routed;
+        appendRouted(g_vulkanPoolTls.lastAllocationError);
         if (sd::Environment::getInstance().isVerbose()) {
           sd_printf("VulkanMemoryPool::allocate: Proactive failover found no alternative, "
                     "attempting local allocation on device %d\n", deviceId);
@@ -1890,7 +1896,7 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
   // buffers past it goes through the failover policy (other devices, then host
   // memory); when nothing can take it the request fails as out of memory instead
   // of falling through to local device memory.
-  const LongType cappedCharge = tl_activeCappedCharge;
+  const LongType cappedCharge = g_vulkanPoolTls.activeCappedCharge;
   if (cappedCharge > 0 &&
       !sd::memory::MemoryCounter::getInstance().validateDevice(deviceId, cappedCharge)) {
     auto& counter = sd::memory::MemoryCounter::getInstance();
@@ -1898,7 +1904,7 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
     const long long chargedBytes = static_cast<long long>(counter.allocatedDevice(deviceId));
     DSP_DIAG(MEMORY, "DEVICE_CAP_EXCEEDED: dev=%d charged=%lld + charge=%lld > cap=%lld — failover",
              deviceId, chargedBytes, static_cast<long long>(cappedCharge), capBytes);
-    tl_lastAllocationError =
+    g_vulkanPoolTls.lastAllocationError =
         "VulkanMemoryPool::allocate: DEVICE_CAP_EXCEEDED device=" + std::to_string(deviceId) +
         " charged=" + std::to_string(chargedBytes) + " requested=" +
         std::to_string(static_cast<long long>(cappedCharge)) + " cap=" +
@@ -1906,8 +1912,8 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
     void* routed = allocateFailover(deviceId, bytes, alignment,
                                     /*skipSameDeviceRetry=*/true);
     if (routed == nullptr) {
-      if (!routedReport.empty()) tl_lastAllocationError = routedReport + "; " + tl_lastAllocationError;
-      tl_lastAllocationOutOfMemory = true;
+      if (!routedReport.empty()) g_vulkanPoolTls.lastAllocationError = routedReport + "; " + g_vulkanPoolTls.lastAllocationError;
+      g_vulkanPoolTls.lastAllocationOutOfMemory = true;
     }
     return routed;
   }
@@ -1931,7 +1937,7 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
                "DEVICE_BUDGET_EXCEEDED: dev=%d poolUsed=%llu + req=%llu > budget=%lld — failover to host/peer",
                deviceId, (unsigned long long)poolUsed, (unsigned long long)requestBytes,
                (long long)deviceBudget);
-      tl_lastAllocationError =
+      g_vulkanPoolTls.lastAllocationError =
           "VulkanMemoryPool::allocate: DEVICE_BUDGET_EXCEEDED device=" +
           std::to_string(deviceId) + " poolUsed=" +
           std::to_string(static_cast<unsigned long long>(poolUsed)) + " requested=" +
@@ -1940,8 +1946,8 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
       void* routed = allocateFailover(deviceId, bytes, alignment,
                                       /*skipSameDeviceRetry=*/true);
       // Step 3's host/pinned limits are hard (CUDA throws): no local attempt.
-      if (routed != nullptr || tl_failoverHardLimitExceeded) return routed;
-      appendRouted(tl_lastAllocationError);
+      if (routed != nullptr || g_vulkanPoolTls.failoverHardLimitExceeded) return routed;
+      appendRouted(g_vulkanPoolTls.lastAllocationError);
       DSP_DIAG(MEMORY, "DEVICE_BUDGET_EXCEEDED: failover found no home — attempting local (device %d)",
                deviceId);
     }
@@ -1953,7 +1959,7 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
     // A proactive route that found no placement ends on the device's own
     // memory: report that placement after the route's findings.
     if (!routedReport.empty()) {
-      tl_lastAllocationError =
+      g_vulkanPoolTls.lastAllocationError =
           routedReport + "; VulkanMemoryPool::allocate: CHOSEN kind=device-local requestedDevice=" +
           std::to_string(deviceId) + " actualDeviceId=" + std::to_string(deviceId) +
           " bytes=" + std::to_string(static_cast<unsigned long long>(requestBytes));
@@ -1961,7 +1967,7 @@ void* VulkanMemoryPool::allocatePlacement(int deviceId, VkDeviceSize bytes,
     return ptr;
   }
   if (!routedReport.empty()) {
-    tl_lastAllocationError = routedReport + "; " + tl_lastAllocationError;
+    g_vulkanPoolTls.lastAllocationError = routedReport + "; " + g_vulkanPoolTls.lastAllocationError;
   }
   if (!outOfMemory) return nullptr;
   // The device's own memory is exhausted even after Step 1's trim-and-retry.
@@ -1975,10 +1981,10 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   // Every return reports whether the failure was heap exhaustion.
   struct OutOfMemoryResult {
     bool& out;
-    ~OutOfMemoryResult() { out = tl_lastAllocationOutOfMemory; }
+    ~OutOfMemoryResult() { out = g_vulkanPoolTls.lastAllocationOutOfMemory; }
   } outOfMemoryResult{outOfMemory};
-  tl_lastAllocationError.clear();
-  tl_lastAllocationOutOfMemory = false;
+  g_vulkanPoolTls.lastAllocationError.clear();
+  g_vulkanPoolTls.lastAllocationOutOfMemory = false;
   VulkanDeviceManager& mgr = VulkanDeviceManager::getInstance();
   if (!mgr.initialize()) {
     reportAllocationFailure(
@@ -2136,7 +2142,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
         std::to_string(deviceId) + " bytes=" +
         std::to_string(static_cast<unsigned long long>(logicalSize)) + " res=" +
         vkResultName(result));
-    tl_lastAllocationOutOfMemory = bufferOutOfMemory;
+    g_vulkanPoolTls.lastAllocationOutOfMemory = bufferOutOfMemory;
     return nullptr;
   }
 
@@ -2214,7 +2220,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
   if (block == nullptr) {
     // findOrCreateBlock/makeBlock recorded the specific cause (out of memory
     // with heap figures, or Vulkan error).
-    if (tl_lastAllocationError.empty()) {
+    if (g_vulkanPoolTls.lastAllocationError.empty()) {
       reportAllocationFailure(
           "VulkanMemoryPool::allocate: DEVICE_LOCAL block allocation failed device=" +
           std::to_string(deviceId) + " " +
@@ -2309,7 +2315,7 @@ void* VulkanMemoryPool::allocateOnDevice(int deviceId, VkDeviceSize bytes,
 }
 
 void* VulkanMemoryPool::allocateHostVisiblePlacement(int deviceId, VkDeviceSize bytes) {
-  tl_lastAllocationError.clear();
+  g_vulkanPoolTls.lastAllocationError.clear();
   VulkanDeviceManager& manager = VulkanDeviceManager::getInstance();
   if (!manager.initialize() || deviceId < 0 ||
       deviceId >= manager.deviceCount() || bytes == 0) {
@@ -2534,7 +2540,7 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
   const char* failoverReason = sd::memory::failoverReasonName(skipSameDeviceRetry);
   // The device-memory failure that triggered failover (empty on the
   // proactive soft-limit route).
-  const std::string primaryFailure = tl_lastAllocationError;
+  const std::string primaryFailure = g_vulkanPoolTls.lastAllocationError;
   std::vector<std::string> notes;
   auto composeError = [&](const std::string& outcome) {
     std::string text = primaryFailure;
@@ -2546,13 +2552,13 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
     return text + outcome;
   };
   auto fail = [&](const std::string& outcome) -> void* {
-    tl_lastAllocationError = composeError(outcome);
-    tl_lastAllocationOutOfMemory = true;
-    sd_debug("%s: %s\n", kWho, tl_lastAllocationError.c_str());
+    g_vulkanPoolTls.lastAllocationError = composeError(outcome);
+    g_vulkanPoolTls.lastAllocationOutOfMemory = true;
+    sd_debug("%s: %s\n", kWho, g_vulkanPoolTls.lastAllocationError.c_str());
     return nullptr;
   };
 
-  tl_failoverHardLimitExceeded = false;
+  g_vulkanPoolTls.failoverHardLimitExceeded = false;
   sd::memory::logFailoverBegin(kWho, failoverReason, deviceId, size,
                                skipSameDeviceRetry, nullptr);
 
@@ -2612,7 +2618,7 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
             isPeer = false;
             // Honor a configured per-device MemoryCounter cap on failover candidates
             // (matching CudaMemoryPool). Uncapped devices (deviceLimit(d) == 0) pass.
-            const LongType charge = tl_activeCappedCharge > 0 ? tl_activeCappedCharge
+            const LongType charge = g_vulkanPoolTls.activeCappedCharge > 0 ? g_vulkanPoolTls.activeCappedCharge
                                                                : static_cast<LongType>(size);
             auto& counter = sd::memory::MemoryCounter::getInstance();
             if (counter.deviceLimit(d) > 0 && !counter.validateDevice(d, charge)) {
@@ -2661,7 +2667,7 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
       sd::memory::logFailoverChosenHostResident(kWho, failoverReason, "host-resident",
                                                 deviceId, candidate.id, deviceId, size,
                                                 candidate.freeMem);
-      tl_lastAllocationError = composeError(
+      g_vulkanPoolTls.lastAllocationError = composeError(
           std::string(kWho) + ": CHOSEN kind=host-resident requestedDevice=" +
           std::to_string(deviceId) + " candidateDevice=" + std::to_string(candidate.id) +
           " actualDeviceId=" + std::to_string(deviceId) + " bytes=" + std::to_string(size));
@@ -2669,9 +2675,9 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
     }
     DSP_DIAG(MEMORY,
              "ALLOCATE_FAILOVER_CANDIDATE_FAILED: device=%d kind=host-resident message=%s bytes=%zu",
-             candidate.id, tl_lastAllocationError.c_str(), size);
+             candidate.id, g_vulkanPoolTls.lastAllocationError.c_str(), size);
     notes.push_back("host-resident (candidate device " + std::to_string(candidate.id) +
-                    ") failed: " + tl_lastAllocationError);
+                    ") failed: " + g_vulkanPoolTls.lastAllocationError);
     // Every non-peer candidate yields the same placement (host memory for this
     // device), so the remaining candidates would fail identically.
     break;
@@ -2705,7 +2711,7 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
       kWho, deviceId, size, static_cast<size_t>(currentUsage),
       static_cast<size_t>(limit), &hostGroupUsed);
   if (verdict != sd::memory::HostFallbackVerdict::ALLOWED) {
-    tl_failoverHardLimitExceeded = true;
+    g_vulkanPoolTls.failoverHardLimitExceeded = true;
   }
   if (verdict == sd::memory::HostFallbackVerdict::HOST_LIMIT_EXCEEDED) {
     return fail(std::string(kWho) +
@@ -2727,7 +2733,7 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
     sd::memory::logFailoverChosenPinnedHost(kWho, failoverReason, deviceId, size,
                                             static_cast<size_t>(pinnedHostBytesUsed_.load()),
                                             hostGroupUsed);
-    tl_lastAllocationError = composeError(
+    g_vulkanPoolTls.lastAllocationError = composeError(
         std::string(kWho) + ": CHOSEN kind=pinned-host requestedDevice=" +
         std::to_string(deviceId) + " actualDeviceId=" + std::to_string(deviceId) +
         " bytes=" + std::to_string(size) + " pinnedUsed=" +
@@ -2736,11 +2742,11 @@ void* VulkanMemoryPool::allocateFailover(int deviceId, VkDeviceSize bytes,
     return ptr;
   }
   pinnedHostBytesUsed_.fetch_sub(static_cast<uint64_t>(logicalSize));
-  notes.push_back("pinned-host failed: " + tl_lastAllocationError);
+  notes.push_back("pinned-host failed: " + g_vulkanPoolTls.lastAllocationError);
 
   DSP_DIAG(MEMORY,
            "ALLOCATE_FAILOVER_FAILED: reason=%s currentDevice=%d requestedBytes=%zu message=%s",
-           failoverReason, deviceId, size, tl_lastAllocationError.c_str());
+           failoverReason, deviceId, size, g_vulkanPoolTls.lastAllocationError.c_str());
   return fail(std::string(kWho) + ": all allocation attempts failed for " +
               std::to_string(size) + " bytes on device " + std::to_string(deviceId));
 }

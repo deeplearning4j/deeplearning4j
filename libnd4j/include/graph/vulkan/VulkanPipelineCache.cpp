@@ -182,11 +182,10 @@ bool vulkanArtifactInterfaceMatches(const std::vector<uint32_t>& words,
 // A device-profile override that removes capabilities (kernelspec/DeviceProfileOverride.h) changes the passes the
 // module is lowered through -- the soft binary64, the word-pair integers, the packed 16-bit storage -- so the key
 // carries what it removes. With no override it is exactly what it always was.
-std::string pipelineCacheKey(const std::string& mlirModuleStr,
-                             uint32_t pushConstantBytes) {
-  const std::string removed = kernelspec::deviceProfileOverrideActive()
-                                  ? kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan)
-                                  : std::string();
+std::string pipelineCacheKeyParts(const std::string& source,
+                                  const char* suffix, size_t suffixLen,
+                                  const std::string& removed,
+                                  uint32_t pushConstantBytes) {
   sd::ContentDigest digest;
   if (!removed.empty()) {
     digest.update("override=", 9);
@@ -198,8 +197,19 @@ std::string pipelineCacheKey(const std::string& mlirModuleStr,
   if (pushLen > 0) {
     digest.update(pushBuf, static_cast<size_t>(pushLen));
   }
-  digest.update(mlirModuleStr.data(), mlirModuleStr.size());
+  digest.update(source.data(), source.size());
+  if (suffix != nullptr && suffixLen > 0) {
+    digest.update(suffix, suffixLen);
+  }
   return digest.hexDigest();
+}
+
+std::string pipelineCacheKey(const std::string& mlirModuleStr,
+                             uint32_t pushConstantBytes) {
+  const std::string removed = kernelspec::deviceProfileOverrideActive()
+                                  ? kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan)
+                                  : std::string();
+  return pipelineCacheKeyParts(mlirModuleStr, nullptr, 0, removed, pushConstantBytes);
 }
 
 // Bound the retained SPIR-V table for evicted pipelines so long parity sweeps
@@ -287,42 +297,41 @@ struct TlsSourceKeyMemo {
 
 thread_local TlsSourceKeyMemo tlsSourceKeyMemo;
 
-bool lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
-                         const std::string& source, uint32_t pushConstantBytes,
-                         uint64_t& outHash, std::string& outKey, bool& outPhysical) {
+const std::string* lookupSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
+                                       const std::string& source, uint32_t pushConstantBytes,
+                                       uint64_t& outHash, bool& outPhysical) {
   outHash = hashSourceKeyMemo(source, pushConstantBytes);
   const uint64_t epoch = gSourceKeyMemoEpoch.load(std::memory_order_acquire);
-  if (tlsSourceKeyMemo.cache != cache || tlsSourceKeyMemo.epoch != epoch ||
-      tlsSourceKeyMemo.overrideKey != overrideKey) {
-    tlsSourceKeyMemo.entries.clear();
-    tlsSourceKeyMemo.cache = cache;
-    tlsSourceKeyMemo.epoch = epoch;
-    tlsSourceKeyMemo.overrideKey = overrideKey;
+  auto& tlsMemo = tlsSourceKeyMemo;
+  if (tlsMemo.cache != cache || tlsMemo.epoch != epoch ||
+      tlsMemo.overrideKey != overrideKey) {
+    tlsMemo.entries.clear();
+    tlsMemo.cache = cache;
+    tlsMemo.epoch = epoch;
+    tlsMemo.overrideKey = overrideKey;
   } else {
-    auto tlsIt = tlsSourceKeyMemo.entries.find(outHash);
-    if (tlsIt != tlsSourceKeyMemo.entries.end() &&
+    auto tlsIt = tlsMemo.entries.find(outHash);
+    if (tlsIt != tlsMemo.entries.end() &&
         tlsIt->second.pushConstantBytes == pushConstantBytes &&
         tlsIt->second.source != nullptr && *tlsIt->second.source == source) {
-      outKey = tlsIt->second.cacheKey;
       outPhysical = tlsIt->second.physicalInterface;
-      return true;
+      return &tlsIt->second.cacheKey;
     }
   }
   auto& reg = sourceKeyMemos();
   std::lock_guard<std::mutex> lock(reg.mutex);
   auto cit = reg.byCache.find(cache);
-  if (cit == reg.byCache.end() || cit->second.overrideKey != overrideKey) return false;
+  if (cit == reg.byCache.end() || cit->second.overrideKey != overrideKey) return nullptr;
   auto it = cit->second.entries.find(outHash);
   if (it == cit->second.entries.end() ||
       it->second.pushConstantBytes != pushConstantBytes ||
       it->second.source == nullptr || *it->second.source != source) {
-    return false;
+    return nullptr;
   }
-  outKey = it->second.cacheKey;
   outPhysical = it->second.physicalInterface;
-  if (tlsSourceKeyMemo.entries.size() >= kMaxSourceKeyMemoEntries) tlsSourceKeyMemo.entries.clear();
-  tlsSourceKeyMemo.entries[outHash] = it->second;
-  return true;
+  if (tlsMemo.entries.size() >= kMaxSourceKeyMemoEntries) tlsMemo.entries.clear();
+  auto [insertedIt, _] = tlsMemo.entries.insert_or_assign(outHash, it->second);
+  return &insertedIt->second.cacheKey;
 }
 
 void storeSourceKeyMemo(const VulkanPipelineCache* cache, const std::string& overrideKey,
@@ -1040,20 +1049,50 @@ bool VulkanPipelineCache::acquire(
   std::unique_lock<std::mutex> guard(mutex_);
   vulkanCompileFailureReason().clear();
 
+  char floatControlsBuf[96];
+  size_t floatControlsLen = 0;
+  auto ensureFloatControlsSuffix = [&]() -> size_t {
+    if (floatControlsLen == 0) {
+      int n = std::snprintf(floatControlsBuf, sizeof(floatControlsBuf),
+                            "\n// nd4j.float_controls=%u/%u",
+                            static_cast<unsigned>(denormPreserveMask_),
+                            static_cast<unsigned>(signedZeroInfNanPreserveMask_));
+      if (n > 0 && static_cast<size_t>(n) < sizeof(floatControlsBuf)) {
+        floatControlsLen = static_cast<size_t>(n);
+        if (hardwareDenormPreserveMask_ != 0) {
+          const int m = std::snprintf(floatControlsBuf + floatControlsLen,
+                                      sizeof(floatControlsBuf) - floatControlsLen,
+                                      "/%u", static_cast<unsigned>(hardwareDenormPreserveMask_));
+          if (m > 0 && floatControlsLen + static_cast<size_t>(m) < sizeof(floatControlsBuf)) {
+            floatControlsLen += static_cast<size_t>(m);
+          }
+        }
+        if (hardwareDenormPreserveOps_ != 0) {
+          const int m = std::snprintf(floatControlsBuf + floatControlsLen,
+                                      sizeof(floatControlsBuf) - floatControlsLen,
+                                      "/op%u", static_cast<unsigned>(hardwareDenormPreserveOps_));
+          if (m > 0 && floatControlsLen + static_cast<size_t>(m) < sizeof(floatControlsBuf)) {
+            floatControlsLen += static_cast<size_t>(m);
+          }
+        }
+        if (floatControlsLen + 1 < sizeof(floatControlsBuf)) {
+          floatControlsBuf[floatControlsLen++] = '\n';
+          floatControlsBuf[floatControlsLen] = '\0';
+        }
+      }
+    }
+    return floatControlsLen;
+  };
+
   std::string mlirModuleStrStorage;
   auto ensureMlirModuleStr = [&]() -> const std::string& {
     if (mlirModuleStrStorage.empty()) {
       // Modes affect the serialized program, so both in-memory and deployed
       // artifact identities include the actually queried per-width contract.
-      mlirModuleStrStorage = source + "\n// nd4j.float_controls=" +
-          std::to_string(denormPreserveMask_) + "/" +
-          std::to_string(signedZeroInfNanPreserveMask_) +
-          (hardwareDenormPreserveMask_ != 0
-               ? "/" + std::to_string(hardwareDenormPreserveMask_)
-               : std::string()) +
-          (hardwareDenormPreserveOps_ != 0
-               ? "/op" + std::to_string(hardwareDenormPreserveOps_)
-               : std::string()) + "\n";
+      const size_t sufLen = ensureFloatControlsSuffix();
+      mlirModuleStrStorage.reserve(source.size() + sufLen);
+      mlirModuleStrStorage.append(source);
+      mlirModuleStrStorage.append(floatControlsBuf, sufLen);
     }
     return mlirModuleStrStorage;
   };
@@ -1062,21 +1101,22 @@ bool VulkanPipelineCache::acquire(
       kernelspec::deviceProfileOverrideActive()
           ? kernelspec::deviceProfileOverrideKey(kernelspec::kEngineVulkan)
           : std::string();
-  std::string cacheKey;
+  std::string cacheKeyStorage;
   bool physicalInterface = false;
   uint64_t sourceHash = 0;
-  const bool memoHit =
-      lookupSourceKeyMemo(this, overrideKey, source, pushConstantBytes, sourceHash, cacheKey, physicalInterface);
-  if (!memoHit) {
-    const std::string& full = ensureMlirModuleStr();
-    physicalInterface = full.find("nd4j.buffer_device_address") != std::string::npos;
-    // The Vulkan pipeline layout is part of pipeline identity. Keep the
-    // push-constant interface in the key without special-casing operation names
-    // (pipelineCacheKey no longer folds opName into the identity -- see its own
-    // comment).
-    cacheKey = pipelineCacheKey(full, pushConstantBytes);
-    storeSourceKeyMemo(this, overrideKey, source, pushConstantBytes, sourceHash, cacheKey, physicalInterface);
+  const std::string* memoKeyPtr =
+      lookupSourceKeyMemo(this, overrideKey, source, pushConstantBytes, sourceHash, physicalInterface);
+  if (memoKeyPtr == nullptr) {
+    physicalInterface = source.find("nd4j.buffer_device_address") != std::string::npos;
+    // The Vulkan pipeline layout is part of pipeline identity. Stream source +
+    // float-controls suffix directly into ContentDigest to avoid copying the
+    // full multi-KB MLIR carrier string on memory/bundle hits.
+    const size_t sufLen = ensureFloatControlsSuffix();
+    cacheKeyStorage = pipelineCacheKeyParts(source, floatControlsBuf, sufLen, overrideKey, pushConstantBytes);
+    storeSourceKeyMemo(this, overrideKey, source, pushConstantBytes, sourceHash, cacheKeyStorage, physicalInterface);
+    memoKeyPtr = &cacheKeyStorage;
   }
+  const std::string& cacheKey = *memoKeyPtr;
   if (physicalInterface && !bufferDeviceAddress_) {
     vulkanRecordCompileFailure("buffer-address kernel requested on a logical device without enabled bufferDeviceAddress");
     return false;
