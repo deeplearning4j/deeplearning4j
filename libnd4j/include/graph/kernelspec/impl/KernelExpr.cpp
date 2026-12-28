@@ -874,7 +874,15 @@ std::string ExprGraph::validate() const {
 
   // A node's value is boolean when its op produces one, or when it is a select
   // between two boolean branches (the type the emitter plan gives it).
-  std::vector<uint8_t> boolean(nodes_.size(), 0);
+  // Stack-allocate for graphs <= 64 nodes (99.9% of built-in KernelSpec bodies)
+  // to avoid heap malloc/free on every ExprGraph::validate() call.
+  constexpr size_t kInlineBooleanNodes = 64;
+  uint8_t inlineBoolean[kInlineBooleanNodes]{};
+  std::vector<uint8_t> heapBoolean;
+  uint8_t* const boolean =
+      nodes_.size() <= kInlineBooleanNodes
+          ? inlineBoolean
+          : (heapBoolean.assign(nodes_.size(), 0), heapBoolean.data());
   for (size_t i = 0; i < nodes_.size(); i++) {
     const auto& n = nodes_[i];
     const int arity = exprOpArity(n.op);
@@ -893,111 +901,132 @@ std::string ExprGraph::validate() const {
       }
     }
 
-    // An OUTPUT_COORD or OUTPUT_EXTENT index is an axis, and a negative one counts from the end of the output
-    // (exprOutputCoordAxis), so those are the only leaves here whose index may be negative; the rest name an
-    // ordinal.
-    if ((n.op == ExprOp::INPUT || n.op == ExprOp::SCALAR_PARAM || n.op == ExprOp::INPUT_SHIFTED ||
-         n.op == ExprOp::INPUT_LAST_AXIS_AT || n.op == ExprOp::INPUT_EXTENT || n.op == ExprOp::ARG_PARAM ||
-         n.op == ExprOp::SCALAR_INTEGRAL) &&
-        n.index < 0)
-      return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
-
-    // INPUT_EXTENT's selector is an axis or one of the two named selectors, held exactly in ExprNode::f; ARG_PARAM's
-    // is its argument list; SCALAR_INTEGRAL carries its slot only.
-    if (n.op == ExprOp::INPUT_EXTENT &&
-        (std::isnan(n.f) || n.f != std::floor(n.f) || n.f < static_cast<double>(INT32_MIN) ||
-         n.f > static_cast<double>(INT32_MAX)))
-      return "node " + std::to_string(i) + ": input_extent selector must be an axis, numel or rank";
-    if (n.op == ExprOp::ARG_PARAM && n.f != static_cast<double>(static_cast<int32_t>(ExprArgSource::IARG)) &&
-        n.f != static_cast<double>(static_cast<int32_t>(ExprArgSource::BARG)) &&
-        !(n.f == std::floor(n.f) && exprArgSourceIsSliceWindow(static_cast<int32_t>(n.f))))
-      return "node " + std::to_string(i) + ": arg_param source must be IARG, BARG or a SLICE_WINDOW value";
-    if (n.op == ExprOp::SCALAR_INTEGRAL && n.f != 0.0)
-      return "node " + std::to_string(i) + ": scalar_integral carries no payload beyond its slot";
-
-    // The last-axis coordinate an INPUT_LAST_AXIS_AT reads at is a number (an INT64 value; the row's resolution into
-    // INPUT_GATHER checks the width), never a truth value.
-    if (n.op == ExprOp::INPUT_LAST_AXIS_AT && boolean[static_cast<size_t>(n.a)])
-      return "node " + std::to_string(i) + ": input_last_axis_at coordinate must be numeric";
-
-    if (n.op == ExprOp::POSITION_WORD && (n.index < 0 || n.index > 1))
-      return "node " + std::to_string(i) + ": position_word index must be 0 (low) or 1 (high)";
-
-    if (n.op == ExprOp::CONST_F && std::isnan(n.f))
-      return "node " + std::to_string(i) + ": NaN constant";
-
-    if (n.op == ExprOp::INPUT_SHIFTED && std::isnan(n.f))
-      return "node " + std::to_string(i) + ": NaN input_shifted offset";
-
-    if (n.op == ExprOp::STORAGE_ROUND && boolean[n.a])
-      return "storage_round requires a numeric operand";
-
-    // Boolean-typed positions must be fed by boolean values.
-    if (n.op == ExprOp::AND || n.op == ExprOp::OR) {
-      if (!boolean[n.a] || !boolean[n.b])
-        return "node " + std::to_string(i) + " (" + exprOpName(n.op) + "): operands must be boolean";
+    switch (n.op) {
+      case ExprOp::INPUT:
+      case ExprOp::SCALAR_PARAM:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
+        break;
+      case ExprOp::INPUT_SHIFTED:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
+        if (std::isnan(n.f))
+          return "node " + std::to_string(i) + ": NaN input_shifted offset";
+        break;
+      case ExprOp::INPUT_LAST_AXIS_AT:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
+        if (boolean[static_cast<size_t>(n.a)])
+          return "node " + std::to_string(i) + ": input_last_axis_at coordinate must be numeric";
+        break;
+      case ExprOp::INPUT_EXTENT:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
+        if (std::isnan(n.f) || n.f != std::floor(n.f) || n.f < static_cast<double>(INT32_MIN) ||
+            n.f > static_cast<double>(INT32_MAX))
+          return "node " + std::to_string(i) + ": input_extent selector must be an axis, numel or rank";
+        break;
+      case ExprOp::ARG_PARAM:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
+        if (n.f != static_cast<double>(static_cast<int32_t>(ExprArgSource::IARG)) &&
+            n.f != static_cast<double>(static_cast<int32_t>(ExprArgSource::BARG)) &&
+            !(n.f == std::floor(n.f) && exprArgSourceIsSliceWindow(static_cast<int32_t>(n.f))))
+          return "node " + std::to_string(i) + ": arg_param source must be IARG, BARG or a SLICE_WINDOW value";
+        break;
+      case ExprOp::SCALAR_INTEGRAL:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative " + std::string(exprOpName(n.op)) + " ordinal";
+        if (n.f != 0.0)
+          return "node " + std::to_string(i) + ": scalar_integral carries no payload beyond its slot";
+        break;
+      case ExprOp::POSITION_WORD:
+        if (n.index < 0 || n.index > 1)
+          return "node " + std::to_string(i) + ": position_word index must be 0 (low) or 1 (high)";
+        break;
+      case ExprOp::CONST_F:
+        if (std::isnan(n.f))
+          return "node " + std::to_string(i) + ": NaN constant";
+        break;
+      case ExprOp::STORAGE_ROUND:
+        if (boolean[n.a])
+          return "storage_round requires a numeric operand";
+        break;
+      case ExprOp::AND:
+      case ExprOp::OR:
+        if (!boolean[n.a] || !boolean[n.b])
+          return "node " + std::to_string(i) + " (" + exprOpName(n.op) + "): operands must be boolean";
+        break;
+      case ExprOp::NOT:
+        if (!boolean[n.a])
+          return "node " + std::to_string(i) + " (not): operand must be boolean";
+        break;
+      case ExprOp::TRUTH:
+        if (boolean[n.a])
+          return "node " + std::to_string(i) + " (truth): operand must be numeric";
+        break;
+      case ExprOp::SELECT:
+        if (!boolean[n.a]) return "node " + std::to_string(i) + " (select): condition must be boolean";
+        if (boolean[n.b] != boolean[n.c])
+          return "node " + std::to_string(i) + " (select): one boolean and one numeric branch";
+        break;
+      case ExprOp::BOUNDED_LOOP: {
+        if (n.index < 0 || static_cast<size_t>(n.index) >= loops_.size())
+          return "node " + std::to_string(i) + ": bounded_loop index is out of range";
+        const ExprLoopBody& loop = *loops_[static_cast<size_t>(n.index)];
+        if (loop.cap <= 0) return "node " + std::to_string(i) + ": bounded_loop cap must be positive";
+        const int32_t carried = static_cast<int32_t>(loop.initialValues.size());
+        if (loop.body.outputCount() != carried + 1)
+          return "node " + std::to_string(i) +
+                 ": bounded_loop body must produce one output per carried value plus a trailing "
+                 "boolean continue flag";
+        for (int32_t v : loop.initialValues)
+          if (v < 0 || v >= static_cast<int32_t>(i))
+            return "node " + std::to_string(i) + ": bounded_loop initial value is unset or a forward reference";
+        for (const ExprNode& bn : loop.body.nodes())
+          if (bn.op == ExprOp::LOOP_CARRIED && (bn.index < 0 || bn.index >= carried))
+            return "node " + std::to_string(i) + ": bounded_loop body loop_carried slot is out of range";
+        const std::string bodyError = loop.body.validate();
+        if (!bodyError.empty()) return "node " + std::to_string(i) + ": bounded_loop body: " + bodyError;
+        break;
+      }
+      case ExprOp::LOOP_RESULT: {
+        const ExprNode& loopNode = nodes_[static_cast<size_t>(n.a)];
+        if (loopNode.op != ExprOp::BOUNDED_LOOP)
+          return "node " + std::to_string(i) + ": loop_result's operand must be a bounded_loop node";
+        const ExprLoopBody& loop = *loops_[static_cast<size_t>(loopNode.index)];
+        if (n.index < 0 || static_cast<size_t>(n.index) >= loop.initialValues.size())
+          return "node " + std::to_string(i) + ": loop_result slot is out of range";
+        break;
+      }
+      case ExprOp::INPUT_GATHER: {
+        if (n.index < 0 || static_cast<size_t>(n.index) >= gathers_.size())
+          return "node " + std::to_string(i) + ": input_gather index is out of range";
+        const ExprGather& gather = gathers_[static_cast<size_t>(n.index)];
+        if (gather.inputOrdinal < 0)
+          return "node " + std::to_string(i) + ": input_gather has a negative input ordinal";
+        for (int32_t v : gather.axisValues) {
+          if (v < 0 || v >= static_cast<int32_t>(i))
+            return "node " + std::to_string(i) + ": input_gather axis coordinate is unset or a forward reference";
+          if (boolean[static_cast<size_t>(v)])
+            return "node " + std::to_string(i) + ": input_gather axis coordinate must be numeric";
+        }
+        break;
+      }
+      case ExprOp::LOOP_CARRIED:
+        if (n.index < 0)
+          return "node " + std::to_string(i) + ": negative loop_carried slot";
+        break;
+      default:
+        break;
     }
-    if (n.op == ExprOp::NOT && !boolean[n.a])
-      return "node " + std::to_string(i) + " (not): operand must be boolean";
-    if (n.op == ExprOp::TRUTH && boolean[n.a])
-      return "node " + std::to_string(i) + " (truth): operand must be numeric";
-    if (n.op == ExprOp::SELECT) {
-      if (!boolean[n.a]) return "node " + std::to_string(i) + " (select): condition must be boolean";
-      if (boolean[n.b] != boolean[n.c])
-        return "node " + std::to_string(i) + " (select): one boolean and one numeric branch";
-    }
+
     if (exprOpIsIntegralOnly(n.op)) {
       for (int k = 0; k < arity; k++) {
         if (boolean[children[k]])
           return "node " + std::to_string(i) + " (" + exprOpName(n.op) + "): operands must be integers";
       }
     }
-
-    if (n.op == ExprOp::BOUNDED_LOOP) {
-      if (n.index < 0 || static_cast<size_t>(n.index) >= loops_.size())
-        return "node " + std::to_string(i) + ": bounded_loop index is out of range";
-      const ExprLoopBody& loop = *loops_[static_cast<size_t>(n.index)];
-      if (loop.cap <= 0) return "node " + std::to_string(i) + ": bounded_loop cap must be positive";
-      const int32_t carried = static_cast<int32_t>(loop.initialValues.size());
-      if (loop.body.outputCount() != carried + 1)
-        return "node " + std::to_string(i) +
-               ": bounded_loop body must produce one output per carried value plus a trailing "
-               "boolean continue flag";
-      for (int32_t v : loop.initialValues)
-        if (v < 0 || v >= static_cast<int32_t>(i))
-          return "node " + std::to_string(i) + ": bounded_loop initial value is unset or a forward reference";
-      for (const ExprNode& bn : loop.body.nodes())
-        if (bn.op == ExprOp::LOOP_CARRIED && (bn.index < 0 || bn.index >= carried))
-          return "node " + std::to_string(i) + ": bounded_loop body loop_carried slot is out of range";
-      const std::string bodyError = loop.body.validate();
-      if (!bodyError.empty()) return "node " + std::to_string(i) + ": bounded_loop body: " + bodyError;
-    }
-    if (n.op == ExprOp::LOOP_RESULT) {
-      const ExprNode& loopNode = nodes_[static_cast<size_t>(n.a)];
-      if (loopNode.op != ExprOp::BOUNDED_LOOP)
-        return "node " + std::to_string(i) + ": loop_result's operand must be a bounded_loop node";
-      const ExprLoopBody& loop = *loops_[static_cast<size_t>(loopNode.index)];
-      if (n.index < 0 || static_cast<size_t>(n.index) >= loop.initialValues.size())
-        return "node " + std::to_string(i) + ": loop_result slot is out of range";
-    }
-    if (n.op == ExprOp::INPUT_GATHER) {
-      if (n.index < 0 || static_cast<size_t>(n.index) >= gathers_.size())
-        return "node " + std::to_string(i) + ": input_gather index is out of range";
-      const ExprGather& gather = gathers_[static_cast<size_t>(n.index)];
-      if (gather.inputOrdinal < 0)
-        return "node " + std::to_string(i) + ": input_gather has a negative input ordinal";
-      // One coordinate per axis of the gathered operand: none for a rank-0 operand (a scalar
-      // cache position, kv_scatter_dynamic's position), which every lane's loadTensor reads at
-      // its single element. The lane checks the count against the operand's real rank.
-      for (int32_t v : gather.axisValues) {
-        if (v < 0 || v >= static_cast<int32_t>(i))
-          return "node " + std::to_string(i) + ": input_gather axis coordinate is unset or a forward reference";
-        if (boolean[static_cast<size_t>(v)])
-          return "node " + std::to_string(i) + ": input_gather axis coordinate must be numeric";
-      }
-    }
-    if (n.op == ExprOp::LOOP_CARRIED && n.index < 0)
-      return "node " + std::to_string(i) + ": negative loop_carried slot";
 
     // A carried slot (and the loop result read from it) has the type its
     // loopCarried(slot, isBoolean) declaration gave it, exactly as the
@@ -1008,12 +1037,6 @@ std::string ExprGraph::validate() const {
       boolean[i] = loops_[static_cast<size_t>(nodes_[static_cast<size_t>(n.a)].index)]->body.loopCarriedIsBoolean(n.index)
                        ? 1 : 0;
     } else {
-      // exprOpIsBooleanProducing(ExprOp) cannot answer for CONVERT: whether a
-      // CONVERT node is boolean-producing depends on its own target dtype
-      // (exprConvertTarget(n)), not on the op alone -- unlike every other
-      // entry that function covers. Special-case it here, the same way
-      // SELECT already is, rather than widening exprOpIsBooleanProducing's
-      // op-only contract.
       boolean[i] = n.op == ExprOp::SELECT
                        ? boolean[n.b]
                        : n.op == ExprOp::CONVERT

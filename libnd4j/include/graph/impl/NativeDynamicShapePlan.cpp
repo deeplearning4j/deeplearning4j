@@ -10560,7 +10560,7 @@ Status NativeDynamicShapePlan::checkExternalInputRuntimeGuardsForReplay(
   // the op reads, and adds no sync.
   auto checkSlots = [&](const std::vector<int>& slotList, const char* family) -> Status {
     if (slotList.empty()) return Status::OK;
-    if (!dspDiagEnabled(DSP_DIAG_EXECUTE)) {
+    if (!DSP_DIAG_ENABLED(EXECUTE)) {
       const kernelspec::HostGuardVerdict verdict = kernelspec::checkSlotRuntimeGuardsOnHostBatch(
           slots_, slotList.data(), static_cast<int>(slotList.size()), numSlots_, outputSlots_,
           totalOutputSlots_, externalArrays, numExt);
@@ -12156,7 +12156,24 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
   // This provenance prevents downstream shape functions from reading fabricated
   // zero-filled placeholders while still allowing real shape-control subgraphs.
   std::vector<uint8_t> materializedControlOutputs(totalOutputSlots_, 0);
-  std::vector<std::string> incompleteReasons(numSlots_);
+  // Lazy allocation: 100% of successful shape pre-passes record zero incomplete
+  // slots, so avoid default-constructing/destroying numSlots_ (~1,700) std::strings.
+  struct LazyReasons {
+    int count;
+    std::vector<std::string> items;
+    explicit LazyReasons(int n) : count(n) {}
+    std::string& operator[](int idx) {
+      if (items.empty()) items.resize(static_cast<size_t>(count));
+      return items[static_cast<size_t>(idx)];
+    }
+    bool emptyAt(int idx) const {
+      return items.empty() || items[static_cast<size_t>(idx)].empty();
+    }
+    const char* cstrAt(int idx) const {
+      return items.empty() ? "" : items[static_cast<size_t>(idx)].c_str();
+    }
+  };
+  LazyReasons incompleteReasons(numSlots_);
   // Which outputs a consumer's shape function reads (isSmallBoundedControlArray's REAL gate).
   const std::vector<uint8_t> controlFeeds = shapeValueControlFeeds(slots_, numSlots_, totalOutputSlots_);
 
@@ -13337,7 +13354,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
         }
       }
       if (materializeStatus != Status::OK) {
-        if (incompleteReasons[stepIdx].empty()) {
+        if (incompleteReasons.emptyAt(stepIdx)) {
           incompleteReasons[stepIdx] =
               "bounded control materialization failed with " +
               std::string(dsp::dspStatusName(materializeStatus)) + " (" +
@@ -13348,7 +13365,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
                  stepIdx, slot.ident.opName.c_str(),
                  dsp::dspStatusName(materializeStatus),
                  static_cast<int>(materializeStatus),
-                 incompleteReasons[stepIdx].c_str());
+                 incompleteReasons.cstrAt(stepIdx));
         // The failure is handled: execution resolves this control. ErrorReference is
         // per device, so clear the bound device's before the scope restores the primary.
         clearHandledShapePrePassError("phaseShapeInferenceOnly: bounded control materialization");
@@ -13390,7 +13407,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
         DSP_DIAG(SHAPE,
                  "SHAPE_CONTROL_MATERIALIZE_UNSTABLE: slot=%d op=%s reason=%s",
                  stepIdx, slot.ident.opName.c_str(),
-                 incompleteReasons[stepIdx].c_str());
+                 incompleteReasons.cstrAt(stepIdx));
         continue;
       }
       DSP_DIAG(SHAPE,
@@ -13407,7 +13424,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
     if (slot.fusedChain.isFusedChainTail && !slot.fusedChain.isFusedChainHead) {
       continue;
     }
-    if (!incompleteReasons[stepIdx].empty()) {
+    if (!incompleteReasons.emptyAt(stepIdx)) {
       complete = false;
       firstIncompleteSlot = stepIdx;
       break;
@@ -13437,7 +13454,7 @@ Status NativeDynamicShapePlan::phaseShapeInferenceOnly(
   if (firstIncompleteSlot >= 0) {
     const NativeSlot& incompleteSlot = slots_[firstIncompleteSlot];
     shapePrePassIncompleteReason_ =
-        incompleteReasons[firstIncompleteSlot].empty()
+        incompleteReasons.emptyAt(firstIncompleteSlot)
             ? "shape cache or output allocation was not resolved"
             : incompleteReasons[firstIncompleteSlot];
     DSP_DIAG(SHAPE,
@@ -14569,7 +14586,7 @@ Status NativeDynamicShapePlan::phaseReplay(NDArray** externalInputs, int numExte
   using Clock = std::chrono::high_resolution_clock;
   auto* runAccounting = static_cast<PlanExecutionContext*>(activeExecCtx_);
   const bool profileReplaySegs =
-      dspDiagEnabled(DSP_DIAG_TIMING) && dspDiagLevel() == DSP_LEVEL_FULL &&
+      DSP_DIAG_ENABLED(TIMING) && dspDiagLevel() == DSP_LEVEL_FULL &&
       (executeCount_ == 1 || executeCount_ == 4);
   struct ReplaySegSample {
     int startSlot = 0;

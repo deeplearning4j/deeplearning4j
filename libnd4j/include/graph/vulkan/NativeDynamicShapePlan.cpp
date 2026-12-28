@@ -655,7 +655,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // Vulkan command buffers bake descriptor addresses just as CUDA graphs bake
   // kernel arguments, so replaying without this refresh reuses capture-time data.
   const bool diagBreakdown =
-      dspDiagEnabled(DSP_DIAG_TIMING) &&
+      DSP_DIAG_ENABLED(TIMING) &&
       ((executeCount_ >= 2 && executeCount_ <= 6) || executeCount_ == 25 || executeCount_ == 118);
   using HiClock = std::chrono::steady_clock;
   const auto t0 = diagBreakdown ? HiClock::now() : HiClock::time_point{};
