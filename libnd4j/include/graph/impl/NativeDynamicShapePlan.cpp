@@ -17548,12 +17548,85 @@ void NativeDynamicShapePlan::resolveProvisionalAdmissionIfNeeded() {
 
 void NativeDynamicShapePlan::refreshDynamicSegmentBoundaryAnalysis() {
   hasDynamicSegmentBoundaries_ = false;
-  for (auto& segment : segments_) {
+  if (segments_.empty()) return;
+
+  // Build O(1) outputSlot -> first-producing-step and per-step dynamic-producer flags once
+  // across the plan instead of calling O(N^2) segmentHasDynamicCrossSegmentInput (which
+  // allocates an unreserved std::unordered_set<int> per segment and linearly scans all
+  // numSlots_ via findProducingStepForOutputSlot for every cross-segment input).
+  std::vector<int> firstProducerByOutSlot;
+  std::vector<int> internalStampByOutSlot;
+  std::vector<uint8_t> stepIsDynamicProducer;
+  const bool useFlatLookup = slots_ != nullptr && numSlots_ > 0 && totalOutputSlots_ > 0;
+  if (useFlatLookup) {
+    firstProducerByOutSlot.assign(static_cast<size_t>(totalOutputSlots_), -1);
+    internalStampByOutSlot.assign(static_cast<size_t>(totalOutputSlots_), -1);
+    stepIsDynamicProducer.assign(static_cast<size_t>(numSlots_), 0);
+    for (int step = 0; step < numSlots_; ++step) {
+      const auto& sl = slots_[step];
+      stepIsDynamicProducer[static_cast<size_t>(step)] =
+          (sl.flags.isDynamicShape || sl.hasDynamicOutputSize() ||
+           sl.flags.outputShapeDependsOnInputValues)
+              ? 1
+              : 0;
+      if (sl.wiring.outputSlotIndices == nullptr) continue;
+      for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+        const int outIdx = sl.wiring.outputSlotIndices[o];
+        if (outIdx >= 0 && outIdx < totalOutputSlots_ &&
+            firstProducerByOutSlot[static_cast<size_t>(outIdx)] < 0) {
+          firstProducerByOutSlot[static_cast<size_t>(outIdx)] = step;
+        }
+      }
+    }
+  }
+
+  for (size_t segIdx = 0; segIdx < segments_.size(); ++segIdx) {
+    auto& segment = segments_[segIdx];
+    bool hasDynCross = false;
+    if (useFlatLookup) {
+      const int stamp = static_cast<int>(segIdx);
+      const int segStart = segment.def.startSlot;
+      const int segEnd = std::min(segment.def.endSlot, numSlots_ - 1);
+      for (int step = segStart; step <= segEnd; ++step) {
+        const auto& sl = slots_[step];
+        if (sl.wiring.outputSlotIndices == nullptr) continue;
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int outIdx = sl.wiring.outputSlotIndices[o];
+          if (outIdx >= 0 && outIdx < totalOutputSlots_) {
+            internalStampByOutSlot[static_cast<size_t>(outIdx)] = stamp;
+          }
+        }
+      }
+      for (int step = segStart; step <= segEnd && !hasDynCross; ++step) {
+        const auto& sl = slots_[step];
+        if (sl.wiring.inputSourceIndices == nullptr) continue;
+        for (int input = 0; input < sl.wiring.numInputs; ++input) {
+          const int sourceSlot = sl.wiring.inputSourceIndices[input];
+          if (sourceSlot < 0) continue;
+          if (sourceSlot < totalOutputSlots_ &&
+              internalStampByOutSlot[static_cast<size_t>(sourceSlot)] == stamp) {
+            continue;
+          }
+          const int producerStep = (sourceSlot < totalOutputSlots_)
+                                       ? firstProducerByOutSlot[static_cast<size_t>(sourceSlot)]
+                                       : dsp::findProducingStepForOutputSlot(slots_, numSlots_, sourceSlot);
+          if (producerStep < 0 || producerStep >= numSlots_ ||
+              (producerStep >= segStart && producerStep <= segment.def.endSlot)) {
+            continue;
+          }
+          if (stepIsDynamicProducer[static_cast<size_t>(producerStep)] != 0) {
+            hasDynCross = true;
+            break;
+          }
+        }
+      }
+    } else {
+      hasDynCross = dsp::segmentHasDynamicCrossSegmentInput(segment, slots_, numSlots_);
+    }
     // An external shape control is a boundary input too: its value, not a
     // plan-internal producer, sets an extent inside the segment.
     segment.def.hasDynamicBoundaryInputs =
-        dsp::segmentHasDynamicCrossSegmentInput(segment, slots_, numSlots_) ||
-        dsp::segmentHasExternalShapeControl(segment, slots_, numSlots_);
+        hasDynCross || dsp::segmentHasExternalShapeControl(segment, slots_, numSlots_);
     hasDynamicSegmentBoundaries_ =
         hasDynamicSegmentBoundaries_ || segment.def.hasDynamicBoundaryInputs;
     if (segment.def.hasDynamicBoundaryInputs) {

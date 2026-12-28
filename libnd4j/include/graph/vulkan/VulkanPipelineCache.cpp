@@ -1592,12 +1592,13 @@ bool VulkanPipelineCache::buildCachedPipeline(
   }
 
   CachedPipeline cp;
-  cp.descriptorBindings = spirv.descriptorBindings;
+  cp.descriptorBindings = std::move(spirv.descriptorBindings);
   cp.pushConstantBytes = pushConstantBytes;
   cp.opName = opName;
   cp.bufferAddresses = physicalInterface && !cp.descriptorBindings.empty();
-  const std::vector<uint32_t> deviceBindings = cp.bufferAddresses
-      ? std::vector<uint32_t>{0u} : cp.descriptorBindings;
+  static const std::vector<uint32_t> kPhysicalDeviceBindings{0u};
+  const std::vector<uint32_t>& deviceBindings =
+      cp.bufferAddresses ? kPhysicalDeviceBindings : cp.descriptorBindings;
   cp.pipeline = createComputePipeline(
       opName, artifactKey, spirv.bytecode, deviceBindings, device,
       pushConstantBytes, cp.layout, cp.descSetLayout);
@@ -1609,8 +1610,18 @@ bool VulkanPipelineCache::buildCachedPipeline(
     return false;
   }
   cp.spirvHash = spirvWordsHash(spirv.bytecode);
-  cp.evidenceIdentity = "vulkan-spirv:" + sd::sha256Hex(spirv.bytecode.data(),
-      spirv.bytecode.size() * sizeof(uint32_t)) + ":push=" + std::to_string(pushConstantBytes);
+  {
+    const std::string shaHex =
+        sd::sha256Hex(spirv.bytecode.data(), spirv.bytecode.size() * sizeof(uint32_t));
+    char pushSuffix[32];
+    const int suffixLen = std::snprintf(pushSuffix, sizeof(pushSuffix), ":push=%u", pushConstantBytes);
+    cp.evidenceIdentity.reserve(13u + shaHex.size() + (suffixLen > 0 ? static_cast<size_t>(suffixLen) : 0u));
+    cp.evidenceIdentity.append("vulkan-spirv:", 13u);
+    cp.evidenceIdentity.append(shaHex);
+    if (suffixLen > 0) {
+      cp.evidenceIdentity.append(pushSuffix, static_cast<size_t>(suffixLen));
+    }
+  }
   // Account for both the retained SPIR-V bytecode and the driver's host-resident compiled VkPipeline/ISA overhead
   // (~256 KiB per live VkPipeline on NVIDIA); counting only SPIR-V (~4 KiB) lets tens of thousands of unpinned
   // pipelines accumulate multi-GB RSS before reaching the default 512 MiB residency budget.

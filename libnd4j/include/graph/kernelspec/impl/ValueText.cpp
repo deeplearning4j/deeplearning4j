@@ -231,17 +231,40 @@ void ValueTextWriter::real(double value) {
 }
 
 void ValueTextWriter::text(const std::string& value) {
+  if (_out.empty() && _out.capacity() < 256u) _out.reserve(256u);
   const size_t n = value.size();
-  const size_t base = _out.size();
-  _out.resize(base + n * 2 + 2);
-  char* dst = &_out[base];
-  *dst++ = 's';
-  for (size_t i = 0; i < n; ++i) {
-    const unsigned char c = static_cast<unsigned char>(value[i]);
-    *dst++ = kHexDigits[c >> 4];
-    *dst++ = kHexDigits[c & 0xF];
+  const size_t total = n * 2 + 2;
+  if (total <= 256u) {
+    char buf[256];
+    char* dst = buf;
+    *dst++ = 's';
+    const unsigned char* src = reinterpret_cast<const unsigned char*>(value.data());
+    for (size_t i = 0; i < n; ++i) {
+      const unsigned char c = src[i];
+      *dst++ = kHexDigits[c >> 4];
+      *dst++ = kHexDigits[c & 0xF];
+    }
+    *dst++ = ' ';
+    _out.append(buf, total);
+    return;
   }
-  *dst++ = ' ';
+  _out.reserve(_out.size() + total);
+  _out.push_back('s');
+  const unsigned char* src = reinterpret_cast<const unsigned char*>(value.data());
+  size_t pos = 0;
+  char buf[256];
+  while (pos < n) {
+    const size_t chunk = std::min<size_t>(n - pos, 128u);
+    char* dst = buf;
+    for (size_t i = 0; i < chunk; ++i) {
+      const unsigned char c = src[pos + i];
+      *dst++ = kHexDigits[c >> 4];
+      *dst++ = kHexDigits[c & 0xF];
+    }
+    _out.append(buf, chunk * 2);
+    pos += chunk;
+  }
+  _out.push_back(' ');
 }
 
 void ValueTextWriter::types(const std::vector<DataType>& values) {
