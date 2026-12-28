@@ -155,7 +155,10 @@ case "${DL4J_FAMILY}" in
     else
       platform=${DL4J_PLATFORM:-windows-x86_64}
       case "${platform}" in
-        windows-x86_64|windows-arm64) ;;
+        windows-x86_64) ;;
+        windows-arm64)
+          cuda_profiles+=(-Posx-aarch64-protoc)
+          ;;
         *)
           printf 'Unsupported Windows CUDA platform: %s\n' "${platform}" >&2
           exit 2

@@ -91,6 +91,31 @@ $flatcPath = $flatc.FullName.Replace('\', '/')
 Add-Content -Path $env:GITHUB_ENV -Value "DL4J_FLATC_EXECUTABLE=$flatcPath"
 Write-Host "[dl4j-bootstrap] flatc=$flatcVersion path=$flatcPath"
 
+if ($isWindowsArm64) {
+  # nd4j-api's protoc-provided-binaries profile activates only on os.arch=amd64,
+  # so windows-arm64 activates -Posx-aarch64-protoc and expects protoc on PATH.
+  # Windows 11 ARM64 executes the official win64 protoc.exe cleanly under Prism.
+  $protocVersion = '21.7'
+  $protocZip = Join-Path $env:RUNNER_TEMP "protoc-$protocVersion-win64.zip"
+  $protocDir = Join-Path $env:RUNNER_TEMP "protoc-$protocVersion"
+  Invoke-WebRequest "https://github.com/protocolbuffers/protobuf/releases/download/v$protocVersion/protoc-$protocVersion-win64.zip" -OutFile $protocZip -UseBasicParsing
+  Remove-Item -LiteralPath $protocDir -Recurse -Force -ErrorAction SilentlyContinue
+  Expand-Archive -LiteralPath $protocZip -DestinationPath $protocDir -Force
+  $protoc = Get-ChildItem -LiteralPath $protocDir -Filter protoc.exe -File -Recurse | Select-Object -First 1
+  if ($null -eq $protoc) {
+    throw "Protobuf $protocVersion archive did not contain protoc.exe"
+  }
+  $protocActualVersion = (& $protoc.FullName --version | Out-String).Trim()
+  if ($protocActualVersion -notmatch '3\.21\.7') {
+    throw "Expected protoc 3.21.7, got '$protocActualVersion'"
+  }
+  $protocBinDir = Split-Path -Parent $protoc.FullName
+  $protocPath = $protoc.FullName.Replace('\', '/')
+  Add-Content -Path $env:GITHUB_PATH -Value $protocBinDir
+  Add-Content -Path $env:GITHUB_ENV -Value "DL4J_PROTOC_COMMAND=$protocPath"
+  Write-Host "[dl4j-bootstrap] protoc=$protocActualVersion path=$protocPath"
+}
+
 # JavaCPP's Windows SDX builder uses MSVC's cl.exe. GitHub-hosted Windows
 # runners have Visual Studio installed, but its compiler environment is not
 # active in a normal PowerShell/Git Bash step, so materialize vcvars64 for this
