@@ -58,6 +58,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <new>
 #include <set>
 #include <stdexcept>
@@ -507,6 +508,9 @@ struct FrozenFastHitTls {
   std::vector<FrozenDirectReplayCache::StagedExtCheck> stagedExtChecks;
   std::vector<int> extFedViewOutputSlots;
   std::vector<NDArray*> extFedViewOutputPtrs;
+  bool hasSegmentNeeded = false;
+  std::vector<bool> deliverMask;
+  std::vector<uint8_t> segmentNeeded;
 };
 
 // Single consolidated TLS block for pre-replay staging & frozen fast-path on Android emutls
@@ -746,13 +750,14 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     bool cacheHit = false;
     VulkanPreReplayTls& fastTls = tlVulkanPreReplay();
     const uint64_t curFrozenEpoch = g_frozenDirectScanEpoch.load(std::memory_order_acquire);
-    if (!anyUndelivered && verifiedSurfaceToken != 0 && planLifecycle_.isReplaying()) {
+    if (verifiedSurfaceToken != 0 && planLifecycle_.isReplaying()) {
       const auto& ff = fastTls.frozenFast;
       if (ff.plan == this && ff.slots == slots_ && ff.numSlots == numSlots_ &&
           ff.numExt == numExternalInputs && ff.totalOutputSlots == totalOutputSlots_ &&
           ff.outputSlotsPtr == outputSlots_ && ff.numSegments == segments_.size() &&
           ff.callerDevice == callerDevice && ff.verifiedSurfaceToken == verifiedSurfaceToken &&
-          ff.frozenEpoch == curFrozenEpoch && ff.clearEpoch == pool.registryClearEpoch()) {
+          ff.frozenEpoch == curFrozenEpoch && ff.clearEpoch == pool.registryClearEpoch() &&
+          (!anyUndelivered || (ff.hasSegmentNeeded && ff.deliverMask == *deliverOutputs))) {
         bool bandsOk = true;
         for (size_t bi = 0; bi < ff.bands.size(); ++bi) {
           if (pool.generationBandEpoch(ff.bands[bi]) != ff.bandEpochs[bi]) {
@@ -777,6 +782,11 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
           viewCheckCount = ff.extFedViewOutputSlots.size();
           viewSlotsPtr = ff.extFedViewOutputSlots.data();
           viewPtrsPtr = ff.extFedViewOutputPtrs.data();
+          if (anyUndelivered) {
+            hasSegmentNeeded = true;
+            segmentNeededCount = ff.segmentNeeded.size();
+            segmentNeededPtr = ff.segmentNeeded.data();
+          }
         }
       }
     }
@@ -971,6 +981,9 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                   ff.stagedExtChecks = dcPtr->stagedExtChecks;
                   ff.extFedViewOutputSlots = dcPtr->extFedViewOutputSlots;
                   ff.extFedViewOutputPtrs = dcPtr->extFedViewOutputPtrs;
+                  ff.hasSegmentNeeded = false;
+                  ff.deliverMask.clear();
+                  ff.segmentNeeded.clear();
                 }
               }
             }
@@ -995,6 +1008,12 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             } else {
               heapSegmentNeeded = sc.segmentNeeded;
               segmentNeededPtr = heapSegmentNeeded.data();
+            }
+            auto& ff = fastTls.frozenFast;
+            if (ff.plan == this && ff.slots == slots_ && ff.numSegments == segments_.size()) {
+              ff.hasSegmentNeeded = true;
+              ff.deliverMask = sc.deliverMask;
+              ff.segmentNeeded = sc.segmentNeeded;
             }
           }
         }
@@ -1405,9 +1424,19 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         entry.numSegments = segments_.size();
         entry.deliverMask = *deliverOutputs;
         entry.segmentNeeded = segmentNeeded;
-        std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-        frozenSegmentNeededMap()[this] = std::move(entry);
-        g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel);
+        uint64_t newEpoch = 0;
+        {
+          std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
+          frozenSegmentNeededMap()[this] = std::move(entry);
+          newEpoch = g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel) + 1ULL;
+        }
+        auto& ff = tlVulkanPreReplay().frozenFast;
+        if (ff.plan == this && ff.slots == slots_ && ff.numSegments == segments_.size()) {
+          ff.hasSegmentNeeded = true;
+          ff.deliverMask = *deliverOutputs;
+          ff.segmentNeeded = segmentNeeded;
+          ff.frozenEpoch = newEpoch;
+        }
       }
       hasSegmentNeeded = true;
       segmentNeededCount = segmentNeeded.size();
@@ -1547,16 +1576,17 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
             cachedReq = &candReq;
           }
         }
-        GraphBackendRequest fallbackReq;
-        const GraphBackendRequest& req = [&]() -> const GraphBackendRequest& {
-          if (cachedReq != nullptr) return *cachedReq;
-          fallbackReq = makeSegmentGraphBackendRequest(segment);
+        std::optional<GraphBackendRequest> fallbackReq;
+        const GraphBackendRequest* reqPtr = cachedReq;
+        if (reqPtr == nullptr) {
+          fallbackReq.emplace(makeSegmentGraphBackendRequest(segment));
           if (outputSlots_ != nullptr && totalOutputSlots_ > 0) {
-            fallbackReq.liveOutputSlots = outputSlots_;
-            fallbackReq.numLiveOutputSlots = totalOutputSlots_;
+            fallbackReq->liveOutputSlots = outputSlots_;
+            fallbackReq->numLiveOutputSlots = totalOutputSlots_;
           }
-          return fallbackReq;
-        }();
+          reqPtr = &*fallbackReq;
+        }
+        const GraphBackendRequest& req = *reqPtr;
         const bool hasPureShapeExports =
             (directPureShapePtr == nullptr || segIdx >= directSegCount ||
              directPureShapePtr[segIdx] != 0);

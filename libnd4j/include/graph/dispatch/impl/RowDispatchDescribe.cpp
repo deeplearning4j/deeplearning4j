@@ -116,6 +116,86 @@ SlotOperand operandOfShapeInfo(const LongType* info) {
 // entries therefore require shape inference, not a capability decline. This
 // description owns only metadata wrappers; it neither runs kernels nor changes
 // plan caches, array ownership, or the execution lifecycle.
+struct FlatResolvedShapeCache {
+  std::vector<const LongType*> outVals;
+  std::vector<uint8_t> outHas;
+  std::vector<const LongType*> extVals;
+  std::vector<uint8_t> extHas;
+  std::unordered_map<int, const LongType*> overflow;
+
+  void clear() {
+    if (!outHas.empty()) std::memset(outHas.data(), 0, outHas.size());
+    if (!extHas.empty()) std::memset(extHas.data(), 0, extHas.size());
+    overflow.clear();
+  }
+
+  void resetAll() {
+    outVals.clear();
+    outHas.clear();
+    extVals.clear();
+    extHas.clear();
+    overflow.clear();
+  }
+
+  void ensureSizes(size_t outCap, size_t extCap) {
+    if (outCap > outHas.size()) {
+      outVals.resize(outCap, nullptr);
+      outHas.resize(outCap, 0);
+    }
+    if (extCap > extHas.size()) {
+      extVals.resize(extCap, nullptr);
+      extHas.resize(extCap, 0);
+    }
+  }
+
+  bool find(int source, const LongType*& outVal) const {
+    if (source >= 0) {
+      const size_t idx = static_cast<size_t>(source);
+      if (idx < outHas.size()) {
+        if (outHas[idx]) {
+          outVal = outVals[idx];
+          return true;
+        }
+        return false;
+      }
+    } else {
+      const size_t extIdx = static_cast<size_t>(-(source + 1));
+      if (extIdx < extHas.size()) {
+        if (extHas[extIdx]) {
+          outVal = extVals[extIdx];
+          return true;
+        }
+        return false;
+      }
+    }
+    auto it = overflow.find(source);
+    if (it != overflow.end()) {
+      outVal = it->second;
+      return true;
+    }
+    return false;
+  }
+
+  void store(int source, const LongType* val) {
+    if (source >= 0) {
+      const size_t idx = static_cast<size_t>(source);
+      if (idx < outHas.size()) {
+        outVals[idx] = val;
+        outHas[idx] = 1;
+        return;
+      }
+    } else {
+      const size_t extIdx = static_cast<size_t>(-(source + 1));
+      if (extIdx < extHas.size()) {
+        extVals[extIdx] = val;
+        extHas[extIdx] = 1;
+        return;
+      }
+    }
+    overflow[source] = val;
+  }
+};
+
 struct BuildSegmentsShapeMemo {
   const graph::NativeSlot* slots = nullptr;
   int totalSlots = 0;
@@ -134,9 +214,9 @@ struct BuildSegmentsShapeMemo {
   int numExternalInputs = 0;
   const LongType* const* externalShapes = nullptr;
   int numExternalShapes = 0;
-  std::unordered_map<int, const LongType*> resolvedShapesNoLive;
-  std::unordered_map<int, const LongType*> resolvedShapesWithLive;
-  std::unordered_map<int, const LongType*>* activeResolvedShapes = &resolvedShapesNoLive;
+  FlatResolvedShapeCache resolvedShapesNoLive;
+  FlatResolvedShapeCache resolvedShapesWithLive;
+  FlatResolvedShapeCache* activeResolvedShapes = &resolvedShapesNoLive;
 
   void clearAll() {
     slots = nullptr;
@@ -150,19 +230,19 @@ struct BuildSegmentsShapeMemo {
     numExternalInputs = 0;
     externalShapes = nullptr;
     numExternalShapes = 0;
-    resolvedShapesNoLive.clear();
-    resolvedShapesWithLive.clear();
+    resolvedShapesNoLive.resetAll();
+    resolvedShapesWithLive.resetAll();
     activeResolvedShapes = &resolvedShapesNoLive;
   }
 
   void ensureFor(const graph::NativeSlot* s, int nSlots, NDArray** out, int nOut, NDArray** extIn, int nExtIn,
                  const LongType* const* extSh, int nExtSh) {
+    const int denseCap = std::max(nSlots * 4, 65536);
     if (!producerIndexBuilt || totalSlots != nSlots) {
       totalSlots = nSlots;
       producerByOutSlot.clear();
       producerByOutSlotOverflow.clear();
       int maxDense = 0;
-      const int denseCap = std::max(nSlots * 4, 65536);
       for (int step = 0; step < nSlots; ++step) {
         const auto& w = s[step].wiring;
         if (w.outputSlotIndices == nullptr) continue;
@@ -199,14 +279,21 @@ struct BuildSegmentsShapeMemo {
       resolvedShapesNoLive.clear();
       resolvedShapesWithLive.clear();
     }
+    const size_t outCap = std::min<size_t>(
+        std::max<size_t>(producerByOutSlot.size(), nOut > 0 ? static_cast<size_t>(nOut) : 0u),
+        static_cast<size_t>(denseCap));
+    const size_t extCap = std::min<size_t>(
+        static_cast<size_t>(std::max(std::max(nExtIn, nExtSh), 0)), 65536u);
     if (out != nullptr && nOut > 0) {
       if (liveOutputs != out || liveNumOutputs != nOut) {
         liveOutputs = out;
         liveNumOutputs = nOut;
         resolvedShapesWithLive.clear();
       }
+      resolvedShapesWithLive.ensureSizes(outCap, extCap);
       activeResolvedShapes = &resolvedShapesWithLive;
     } else {
+      resolvedShapesNoLive.ensureSizes(outCap, extCap);
       activeResolvedShapes = &resolvedShapesNoLive;
     }
   }
@@ -229,12 +316,14 @@ class PlanShapeDescription {
                        int numExternalShapes)
       : slots_(slots), totalSlots_(totalSlots), outputs_(outputs), numOutputs_(numOutputs),
         externalInputs_(externalInputs), numExternalInputs_(numExternalInputs), externalShapes_(externalShapes),
-        numExternalShapes_(numExternalShapes),
-        useMemo_(gBuildSegmentsShapeMemo.depth > 0 && gBuildSegmentsShapeMemo.slots == slots && slots != nullptr &&
-                 totalSlots > 0) {
-    if (useMemo_) {
-      gBuildSegmentsShapeMemo.ensureFor(slots, totalSlots, outputs, numOutputs, externalInputs, numExternalInputs,
-                                        externalShapes, numExternalShapes);
+        numExternalShapes_(numExternalShapes) {
+    if (slots != nullptr && totalSlots > 0) {
+      BuildSegmentsShapeMemo& m = gBuildSegmentsShapeMemo;
+      if (m.depth > 0 && m.slots == slots) {
+        memo_ = &m;
+        m.ensureFor(slots, totalSlots, outputs, numOutputs, externalInputs, numExternalInputs,
+                    externalShapes, numExternalShapes);
+      }
     }
   }
 
@@ -243,18 +332,17 @@ class PlanShapeDescription {
   }
 
   const LongType* resolve(int source) {
-    if (useMemo_) {
-      auto& resolvedMap = *gBuildSegmentsShapeMemo.activeResolvedShapes;
-      auto mIt = resolvedMap.find(source);
-      if (mIt != resolvedMap.end()) return mIt->second;
+    if (memo_ != nullptr) {
+      const LongType* cached = nullptr;
+      if (memo_->activeResolvedShapes->find(source, cached)) return cached;
     } else {
       auto known = shapes_.find(source);
       if (known != shapes_.end()) return known->second;
     }
 
     auto storeResolved = [&](int key, const LongType* val) {
-      if (useMemo_) {
-        (*gBuildSegmentsShapeMemo.activeResolvedShapes)[key] = val;
+      if (memo_ != nullptr) {
+        memo_->activeResolvedShapes->store(key, val);
       } else {
         shapes_[key] = val;
       }
@@ -285,8 +373,8 @@ class PlanShapeDescription {
 
     int producer = -1;
     int producerOutOrd = -1;
-    if (useMemo_) {
-      const auto p = gBuildSegmentsShapeMemo.findProducer(source);
+    if (memo_ != nullptr) {
+      const auto p = memo_->findProducer(source);
       producer = p.first;
       producerOutOrd = p.second;
     } else if (slots_ != nullptr) {
@@ -406,10 +494,9 @@ class PlanShapeDescription {
                slot.wiring.numOutputs);
     }
     visited_[producer] = 2;
-    if (useMemo_) {
-      auto& resolvedMap = *gBuildSegmentsShapeMemo.activeResolvedShapes;
-      auto mIt = resolvedMap.find(source);
-      return mIt == resolvedMap.end() ? nullptr : mIt->second;
+    if (memo_ != nullptr) {
+      const LongType* cached = nullptr;
+      return memo_->activeResolvedShapes->find(source, cached) ? cached : nullptr;
     }
     auto known = shapes_.find(source);
     return known == shapes_.end() ? nullptr : known->second;
@@ -424,7 +511,7 @@ class PlanShapeDescription {
   int numExternalInputs_;
   const LongType* const* externalShapes_;
   int numExternalShapes_;
-  bool useMemo_ = false;
+  BuildSegmentsShapeMemo* memo_ = nullptr;
   std::vector<uint8_t> visited_;
   std::unordered_map<int, const LongType*> shapes_;
   std::vector<NDArray*> ownedInputs_;
@@ -996,9 +1083,39 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
   }
 
   // Exact byte-for-byte encoding matching RowDispatchBackend.cpp::buildLaneSlotDescKey.
-  keyOut.clear();
+  // Stage all ~60-100 small POD/shape/stride appends into a stack buffer so typical slots
+  // perform ONE keyOut.assign() instead of ~90 out-of-line std::string::append calls.
+  char stackBuf[2048];
+  size_t stackPos = 0;
+  bool flushed = false;
+  auto flushBuf = [&]() {
+    if (stackPos > 0) {
+      if (!flushed) {
+        keyOut.assign(stackBuf, stackPos);
+        flushed = true;
+      } else {
+        keyOut.append(stackBuf, stackPos);
+      }
+      stackPos = 0;
+    }
+  };
   auto appendBytes = [&](const void* ptr, size_t n) {
-    keyOut.append(static_cast<const char*>(ptr), n);
+    if (n == 0) return;
+    if (stackPos + n <= sizeof(stackBuf)) {
+      std::memcpy(stackBuf + stackPos, ptr, n);
+      stackPos += n;
+      return;
+    }
+    flushBuf();
+    if (n <= sizeof(stackBuf)) {
+      std::memcpy(stackBuf, ptr, n);
+      stackPos = n;
+    } else if (!flushed) {
+      keyOut.assign(static_cast<const char*>(ptr), n);
+      flushed = true;
+    } else {
+      keyOut.append(static_cast<const char*>(ptr), n);
+    }
   };
   auto appendPod = [&](const auto& v) { appendBytes(&v, sizeof(v)); };
   auto appendDouble = [&](double v) {
@@ -1009,7 +1126,7 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
   auto appendStr = [&](const std::string& str) {
     const size_t n = str.size();
     appendPod(n);
-    if (n > 0) keyOut.append(str.data(), n);
+    if (n > 0) appendBytes(str.data(), n);
   };
   LongType seenIds[64];
   int numSeen = 0;
@@ -1112,6 +1229,8 @@ bool buildSlotDescKeyFast(const DeviceProfile& device, const graph::NativeSlot* 
   appendPod(runtimeCompilationAllowed);
   appendStr(runtimeArtifactDirectory);
   appendStr(artifactOutputDirectory);
+  flushBuf();
+  if (!flushed) keyOut.clear();
   return true;
 }
 
