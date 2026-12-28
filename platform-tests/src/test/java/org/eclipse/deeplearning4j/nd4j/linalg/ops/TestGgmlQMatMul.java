@@ -468,6 +468,67 @@ public class TestGgmlQMatMul {
         runQ6KTest(4, 256, 64, false, DataType.HALF);
     }
 
+    @Test
+    void testRound161_Q6KSplitKAndMultiRowQ4KQ6K() {
+        // Exercises Round 161 LDG.128 SMEM-staged ggmlQMatMulQ6KSplitKKernel (M==1, N<=2048, numBlocks>=8):
+        // - K=2048 (numBlocks=8, 2 blocks/warp -> 1-block uint4 SMEM staging + last-row tail)
+        // - K=4352 (numBlocks=17, odd split across 4 warps -> 4-block quad + 1-block tail)
+        // - K=7680 (numBlocks=30, LFM3 shape -> software-pipelined 4-block quads + tail, FP32 & BF16)
+        runQ6KTest(1, 2048, 128, false, DataType.FLOAT);
+        runQ6KTest(1, 2048, 128, false, DataType.BFLOAT16);
+        runQ6KTest(1, 4352, 64, false, DataType.BFLOAT16);
+        runQ6KTest(1, 7680, 128, false, DataType.FLOAT);
+        runQ6KTest(1, 7680, 128, false, DataType.BFLOAT16);
+
+        // Exercises Round 161 2x-pipelined Q4_K BM=4 & low-reg Q6_K BM=4 WarpKernel (N>2048 bypasses SplitK).
+        runQ4KTest(4, 2048, 2112, false, DataType.BFLOAT16);
+        runQ4KTest(3, 2048, 2112, false, DataType.BFLOAT16);
+        runQ6KTest(4, 2048, 2112, false, DataType.BFLOAT16);
+
+        // Wide N=2112 FP32 Q6_K BM=4 checked with standard atol+rtol (avoiding pure-relErr false alarms on near-zero sums).
+        {
+            int M = 4, K = 2048, N = 2112;
+            Random rng = new Random(161L);
+            int numBlocksPerRow = K / ELEMS_Q6_K;
+            byte[] packed = new byte[N * numBlocksPerRow * BLOCK_Q6_K];
+            float[][] W = new float[N][K];
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocksPerRow; b++) {
+                    float d = rng.nextFloat() * 0.2f + 0.05f;
+                    int[] scales = new int[16];
+                    for (int i = 0; i < 16; i++) scales[i] = rng.nextInt(9) - 4;
+                    int[] vals = new int[256];
+                    for (int i = 0; i < 256; i++) vals[i] = rng.nextInt(64);
+                    int blockOffset = (n * numBlocksPerRow + b) * BLOCK_Q6_K;
+                    buildQ6_KBlock(packed, blockOffset, d, scales, vals);
+                    float[] wDst = new float[256];
+                    dequantQ6_KBlock(packed, blockOffset, wDst);
+                    System.arraycopy(wDst, 0, W[n], b * 256, 256);
+                }
+            }
+            float[][] A = makeRandomActivations(M, K, rng);
+            float[][] refOut = referenceMatMul(A, W);
+            try (INDArray act = Nd4j.create(A);
+                 INDArray packedArr = Nd4j.create(DataType.BYTE, packed.length);
+                 INDArray out = GgmlQMatMul.exec(act, packedArr.assign(Nd4j.createFromArray(packed)),
+                         QUANT_Q6_K, N, K, GgmlQMatMul.OUTPUT_FLOAT32)) {
+                float maxAbs = 0f;
+                for (int m = 0; m < M; m++) {
+                    for (int n = 0; n < N; n++) {
+                        float expected = refOut[m][n];
+                        float actual = out.getFloat(m, n);
+                        float err = Math.abs(actual - expected);
+                        maxAbs = Math.max(maxAbs, err);
+                        Assertions.assertTrue(err <= 5e-4f + 1e-3f * Math.abs(expected),
+                                String.format("Q6_K BM=4 FP32 mismatch at [%d,%d]: actual=%.6f expected=%.6f err=%.6f",
+                                        m, n, actual, expected, err));
+                    }
+                }
+                log.info("Round 161 Q6_K WarpKernel FP32 [4x2048]x[2112x2048] maxAbsErr={}", maxAbs);
+            }
+        }
+    }
+
     // ─── Validation error cases ───────────────────────────────────────────────
 
     @Test

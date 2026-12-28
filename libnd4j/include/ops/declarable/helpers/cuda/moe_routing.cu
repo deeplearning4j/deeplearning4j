@@ -1892,14 +1892,70 @@ SD_DEVICE SD_INLINE void moeFmaTile(const float sX[kTileT][MOE_FFN_EXT_CHUNK_K],
 //   14 = GGML IQ3_XXS (256 elems, 98B)
 //   17 = GGML IQ3_S (256 elems, 110B)
 //   19 = GGML IQ4_XS (256 elems, 136B)
+// Round 147 / Round 161: Zero-OOB 128-bit LDG.128 warp staging into per-warp SMEM (nBytes <= 272).
+SD_DEVICE SD_INLINE const uint8_t* moeStageRawBytesInPlace(
+    uint16_t* __restrict__ dstRow, const uint8_t* __restrict__ srcBytes, int nBytes, int lane) {
+    uint8_t* dstBytes = reinterpret_cast<uint8_t*>(dstRow);
+    uint4* dstU4 = reinterpret_cast<uint4*>(dstRow);
+    const uintptr_t sAddr = reinterpret_cast<uintptr_t>(srcBytes);
+    const uintptr_t first16 = (sAddr + 15u) & ~static_cast<uintptr_t>(15u);
+    const int head = (first16 <= sAddr + static_cast<uintptr_t>(nBytes))
+        ? static_cast<int>(first16 - sAddr) : nBytes;
+    const int nVec16 = (nBytes - head) >> 4;
+    const int tailOff = head + (nVec16 << 4);
+    const int tailLen = nBytes - tailOff;
+    if (lane < nVec16) {
+        dstU4[1 + lane] = __ldg(reinterpret_cast<const uint4*>(first16) + lane);
+    }
+    if (lane < head) {
+        dstBytes[(16 - head) + lane] = __ldg(srcBytes + lane);
+    }
+    if (lane < tailLen) {
+        dstBytes[16 + (nVec16 << 4) + lane] = __ldg(srcBytes + tailOff + lane);
+    }
+    __syncwarp();
+    return dstBytes + (16 - head);
+}
+
+SD_DEVICE SD_INLINE uint16_t moeReadSmemU16(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        return *reinterpret_cast<const uint16_t*>(p);
+    }
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+SD_DEVICE SD_INLINE float moeReadSmemHalf(const uint8_t* p) {
+    const uint16_t bits = moeReadSmemU16(p);
+    __half h;
+    memcpy(&h, &bits, sizeof(uint16_t));
+    return __half2float(h);
+}
+
+SD_DEVICE SD_INLINE uint32_t moeReadSmemU32(const uint8_t* p) {
+    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
+        return *reinterpret_cast<const uint32_t*>(p);
+    }
+    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
+        const uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
+        const uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
+        return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+    }
+    return static_cast<uint32_t>(p[0])
+         | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16)
+         | (static_cast<uint32_t>(p[3]) << 24);
+}
+
 //   -1 = Dense float/fp16/bf16/f64
 //   -2 = Generic runtime fallback (other GGML formats or mixed gate/up quant)
-template <int kQuant, int kTileT>
+template <int kQuant, int kTileT, bool kStaged = false>
 SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUNK_K], int validT,
                                          const uint8_t* __restrict__ wRow,
                                          int wTypeCode, int runtimeQuant,
                                          LongType kBase, int chunkLen, int lane,
-                                         float acc[kTileT]) {
+                                         float acc[kTileT],
+                                         const uint32_t* __restrict__ sIq3Grid = nullptr,
+                                         uint16_t* __restrict__ sWStage = nullptr) {
     if constexpr (kQuant == -1) {
         for (int i = lane; i < chunkLen; i += 32) {
             const float w = moeLoadFloat(wRow, wTypeCode, kBase + i);
@@ -2132,11 +2188,11 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
             }
         }
     } else if constexpr (kQuant == 17) {
-        // Round 142: 4-elem-per-entry IQ3_S (110B/256) decode dot product (2 entries/lane across 64 entries):
-        // 4x fewer iq3s_grid LUT lookups & global header/sign loads + 128-bit float4 SMEM loads + factored dg!
-        const uint8_t* blk = wRow + (kBase >> 8) * 110;
-        const float d0 = moeReadHalf(blk);
-        #pragma unroll
+        // Round 161: Compile-time kStaged LDG.128 warp-SMEM staging (110B IQ3_S block -> 1 wave of LDG.128)
+        // + 2 KB SMEM-cached iq3s_grid (eliminates 32-way constant-cache serialization on random idx9).
+        const uint8_t* gBlk = wRow + (kBase >> 8) * 110;
+        const uint8_t* blk = kStaged ? moeStageRawBytesInPlace(sWStage, gBlk, 110, lane) : gBlk;
+        const float d0 = kStaged ? moeReadSmemHalf(blk) : moeReadHalf(blk);
         for (int pass = 0; pass < 2; ++pass) {
             const int entry = lane + pass * 32;
             const int elemBase = entry << 2;
@@ -2145,12 +2201,16 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
                 const int q4 = entry & 7;
                 const int l = q4 >> 1;
                 const int baseComp = (q4 & 1) << 2;
-                const int sc = (__ldg(blk + 106 + (g >> 1)) >> (4 * (g & 1))) & 15;
+                const uint8_t scByte = kStaged ? blk[106 + (g >> 1)] : __ldg(blk + 106 + (g >> 1));
+                const int sc = (scByte >> (4 * (g & 1))) & 15;
                 const float dg = d0 * static_cast<float>(1 + 2 * sc);
-                const uint8_t qh = __ldg(blk + 66 + g);
-                const int idx9 = static_cast<int>(__ldg(blk + 2 + entry)) | (((qh >> q4) & 1) << 8);
-                const uint8_t sg = __ldg(blk + 74 + g * 4 + l);
-                const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[idx9]);
+                const uint8_t qh = kStaged ? blk[66 + g] : __ldg(blk + 66 + g);
+                const uint8_t qLow = kStaged ? blk[2 + entry] : __ldg(blk + 2 + entry);
+                const int idx9 = static_cast<int>(qLow) | (((qh >> q4) & 1) << 8);
+                const uint8_t sg = kStaged ? blk[74 + g * 4 + l] : __ldg(blk + 74 + g * 4 + l);
+                const uint32_t gWord = kStaged
+                    ? sIq3Grid[idx9]
+                    : static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[idx9]);
                 const float w0 = static_cast<float>(gWord & 255u) * (((sg >> (baseComp + 0)) & 1) ? -1.0f : 1.0f);
                 const float w1 = static_cast<float>((gWord >> 8) & 255u) * (((sg >> (baseComp + 1)) & 1) ? -1.0f : 1.0f);
                 const float w2 = static_cast<float>((gWord >> 16) & 255u) * (((sg >> (baseComp + 2)) & 1) ? -1.0f : 1.0f);
@@ -2172,12 +2232,13 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
                 }
             }
         }
+        if constexpr (kStaged) __syncwarp();
     } else if constexpr (kQuant == 14) {
-        // Round 142: 4-elem-per-entry IQ3_XXS (98B/256) decode dot product (2 entries/lane across 64 entries):
-        // 4x fewer iq3xxs_grid LUT lookups & aux loads + 128-bit float4 SMEM loads + factored dg!
-        const uint8_t* blk = wRow + (kBase >> 8) * 98;
-        const float d0 = moeReadHalf(blk);
-        #pragma unroll
+        // Round 161: Compile-time kStaged LDG.128 warp-SMEM staging (98B IQ3_XXS block -> 1 wave of LDG.128,
+        // eliminating 4x byte loads per aux word) + 1 KB SMEM-cached iq3xxs_grid (zero constant-cache serialization).
+        const uint8_t* gBlk = wRow + (kBase >> 8) * 98;
+        const uint8_t* blk = kStaged ? moeStageRawBytesInPlace(sWStage, gBlk, 98, lane) : gBlk;
+        const float d0 = kStaged ? moeReadSmemHalf(blk) : moeReadHalf(blk);
         for (int pass = 0; pass < 2; ++pass) {
             const int entry = lane + pass * 32;
             const int elemBase = entry << 2;
@@ -2186,13 +2247,15 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
                 const int q4 = entry & 7;
                 const int l = q4 >> 1;
                 const int baseComp = (q4 & 1) << 2;
-                const uint32_t aux = moeReadU32(blk + 66 + g * 4);
+                const uint32_t aux = kStaged ? moeReadSmemU32(blk + 66 + g * 4) : moeReadU32(blk + 66 + g * 4);
                 const int sc = static_cast<int>((aux >> 28) & 15u);
                 const float dg = (d0 * (static_cast<float>(sc) + 0.5f)) * 0.5f;
-                const int idx8 = static_cast<int>(__ldg(blk + 2 + entry));
+                const int idx8 = static_cast<int>(kStaged ? blk[2 + entry] : __ldg(blk + 2 + entry));
                 const uint32_t signs7 = (aux >> (7 * l)) & 127u;
                 const uint32_t signs = signs7 | ((static_cast<uint32_t>(__popc(signs7)) & 1u) << 7);
-                const uint32_t gWord = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[idx8]);
+                const uint32_t gWord = kStaged
+                    ? sIq3Grid[idx8]
+                    : static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[idx8]);
                 const float w0 = static_cast<float>(gWord & 255u) * (((signs >> (baseComp + 0)) & 1u) ? -1.0f : 1.0f);
                 const float w1 = static_cast<float>((gWord >> 8) & 255u) * (((signs >> (baseComp + 1)) & 1u) ? -1.0f : 1.0f);
                 const float w2 = static_cast<float>((gWord >> 16) & 255u) * (((signs >> (baseComp + 2)) & 1u) ? -1.0f : 1.0f);
@@ -2214,6 +2277,7 @@ SD_DEVICE SD_INLINE void moeDotExtChunkT(const float sX[kTileT][MOE_FFN_EXT_CHUN
                 }
             }
         }
+        if constexpr (kStaged) __syncwarp();
     } else {
         // Generic runtime fallback (uncommon GGML types or mixed gate/up quant)
         if (runtimeQuant < 0) {
@@ -2285,9 +2349,23 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
     LongType numExperts, LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp) {
     constexpr int kDecChunks = (kQuant == 23) ? 1 : 8; // 8 * 256 = 2048 floats (8 KB SMEM)
+    constexpr int kIq3GridWords = (kQuant == 17) ? 512 : ((kQuant == 14) ? 256 : 1);
+    constexpr bool kUseIq3Smem = (kQuant == 17 || kQuant == 14);
     __shared__ __align__(16) float sX[kDecChunks][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
     __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
     __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
+    __shared__ uint32_t sIq3Grid[kIq3GridWords];
+    __shared__ __align__(16) uint16_t sWStage[MOE_FFN_WARPS][kUseIq3Smem ? 72 : 1];
+
+    if constexpr (kQuant == 17) {
+        for (int i = threadIdx.x; i < 512; i += MOE_FFN_THREADS) {
+            sIq3Grid[i] = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[i]);
+        }
+    } else if constexpr (kQuant == 14) {
+        for (int i = threadIdx.x; i < 256; i += MOE_FFN_THREADS) {
+            sIq3Grid[i] = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[i]);
+        }
+    }
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2347,10 +2425,12 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
             if (h < hExp) {
                 for (int sbOff = 0, sb = 0; sbOff < bigLen; sbOff += MOE_FFN_EXT_CHUNK_K, ++sb) {
                     const int chunkLen = (bigLen - sbOff < MOE_FFN_EXT_CHUNK_K) ? (bigLen - sbOff) : MOE_FFN_EXT_CHUNK_K;
-                    moeDotExtChunkT<kQuant, 1>(&sX[sb], 1, wUpRow, upTypeCode, upQuant, kBase + sbOff, chunkLen, lane, upAcc);
+                    moeDotExtChunkT<kQuant, 1, kUseIq3Smem>(&sX[sb], 1, wUpRow, upTypeCode, upQuant, kBase + sbOff, chunkLen, lane, upAcc,
+                                                            sIq3Grid, sWStage[warpId]);
                     if constexpr (kIsSwiGlu) {
-                        moeDotExtChunkT<kQuant, 1>(&sX[sb], 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
-                                                   fusedGateUp ? upQuant : gateQuant, kBase + sbOff, chunkLen, lane, gateAcc);
+                        moeDotExtChunkT<kQuant, 1, kUseIq3Smem>(&sX[sb], 1, wGateRow, fusedGateUp ? upTypeCode : gateTypeCode,
+                                                                fusedGateUp ? upQuant : gateQuant, kBase + sbOff, chunkLen, lane, gateAcc,
+                                                                sIq3Grid, sWStage[warpId]);
                     }
                 }
             }
@@ -2374,7 +2454,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedUpExtDecodeKernel
 }
 
 template <int kQuant>
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKernelT(
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, (kQuant == 17 || kQuant == 14) ? 6 : 4) void moeIndexedDownExtDecodeKernelT(
     const float* __restrict__ inter,
     const uint8_t* __restrict__ wDown, int downTypeCode, int downQuant, LongType downRowBytes,
     const void* __restrict__ topkIdx, bool idxIsInt64,
@@ -2382,9 +2462,23 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
     void* __restrict__ outBuf, int outTypeCode,
     LongType numExperts, LongType dIn, LongType hExp, int topK) {
     constexpr int kDecChunks = (kQuant == 23) ? 1 : 8; // 8 * 256 = 2048 floats (8 KB SMEM)
+    constexpr int kIq3GridWords = (kQuant == 17) ? 512 : ((kQuant == 14) ? 256 : 1);
+    constexpr bool kUseIq3Smem = (kQuant == 17 || kQuant == 14);
     __shared__ __align__(16) float sInter[kDecChunks][(kQuant == 23) ? 1 : MOE_FFN_EXT_CHUNK_K];
     __shared__ float sPad[(kQuant == 23) ? (32 * 33) : 1];
     __shared__ uint32_t sW32[MOE_FFN_WARPS][(kQuant == 23) ? 140 : 1];
+    __shared__ uint32_t sIq3Grid[kIq3GridWords];
+    __shared__ __align__(16) uint16_t sWStage[MOE_FFN_WARPS][kUseIq3Smem ? 72 : 1];
+
+    if constexpr (kQuant == 17) {
+        for (int i = threadIdx.x; i < 512; i += MOE_FFN_THREADS) {
+            sIq3Grid[i] = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3s_grid[i]);
+        }
+    } else if constexpr (kQuant == 14) {
+        for (int i = threadIdx.x; i < 256; i += MOE_FFN_THREADS) {
+            sIq3Grid[i] = static_cast<uint32_t>(kernelspec::ggml::device_tables::iq3xxs_grid[i]);
+        }
+    }
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2448,9 +2542,10 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
                         const uint8_t* wRow = wDown + (e * dIn + d) * downRowBytes;
                         float expertAcc[1] = {0.0f};
                         for (int sb = 0; sb < blocksPerExp; ++sb) {
-                            moeDotExtChunkT<kQuant, 1>(
+                            moeDotExtChunkT<kQuant, 1, kUseIq3Smem>(
                                 &sInter[bk * blocksPerExp + sb], 1, wRow, downTypeCode, downQuant,
-                                static_cast<LongType>(sb) * MOE_FFN_EXT_CHUNK_K, MOE_FFN_EXT_CHUNK_K, lane, expertAcc);
+                                static_cast<LongType>(sb) * MOE_FFN_EXT_CHUNK_K, MOE_FFN_EXT_CHUNK_K, lane, expertAcc,
+                                sIq3Grid, sWStage[warpId]);
                         }
                         const float ev = moeWarpReduceSum(expertAcc[0]);
                         if (lane == 0) totalAcc = fmaf(rw, ev, totalAcc);
@@ -2479,7 +2574,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownExtDecodeKern
                     if (d < dIn) {
                         for (int sbOff = 0, sb = 0; sbOff < bigLen; sbOff += MOE_FFN_EXT_CHUNK_K, ++sb) {
                             const int chunkLen = (bigLen - sbOff < MOE_FFN_EXT_CHUNK_K) ? (bigLen - sbOff) : MOE_FFN_EXT_CHUNK_K;
-                            moeDotExtChunkT<kQuant, 1>(&sInter[sb], 1, wRow, downTypeCode, downQuant, hBase + sbOff, chunkLen, lane, expertAcc);
+                            moeDotExtChunkT<kQuant, 1, kUseIq3Smem>(&sInter[sb], 1, wRow, downTypeCode, downQuant, hBase + sbOff, chunkLen, lane, expertAcc,
+                                                                    sIq3Grid, sWStage[warpId]);
                         }
                     }
                     __syncthreads();
@@ -2824,62 +2920,6 @@ SD_DEVICE SD_INLINE uint32_t moePack2Bf16Bits(float f0, float f1) {
     // Round 147: single hardware cvt.rn.bf16x2.f32 instruction (100% bit-exact IEEE RN-even).
     const __nv_bfloat162 b = __floats2bfloat162_rn(f0, f1);
     return *reinterpret_cast<const uint32_t*>(&b);
-}
-
-// Round 147: Zero-extra-SMEM, strictly-in-bounds 128-bit LDG.128 warp staging into dstRow (528 B).
-// Stages nBytes <= 272 contiguous weight bytes with 1 warp-wave of coalesced LDG.128 + head/tail
-// bytes (zero OOB reads), eliminating per-lane unaligned byte/u32 global loads across all 8 formats.
-SD_DEVICE SD_INLINE const uint8_t* moeStageRawBytesInPlace(
-    uint16_t* __restrict__ dstRow, const uint8_t* __restrict__ srcBytes, int nBytes, int lane) {
-    uint8_t* dstBytes = reinterpret_cast<uint8_t*>(dstRow);
-    uint4* dstU4 = reinterpret_cast<uint4*>(dstRow);
-    const uintptr_t sAddr = reinterpret_cast<uintptr_t>(srcBytes);
-    const uintptr_t first16 = (sAddr + 15u) & ~static_cast<uintptr_t>(15u);
-    const int head = (first16 <= sAddr + static_cast<uintptr_t>(nBytes))
-        ? static_cast<int>(first16 - sAddr) : nBytes;
-    const int nVec16 = (nBytes - head) >> 4;
-    const int tailOff = head + (nVec16 << 4);
-    const int tailLen = nBytes - tailOff;
-    if (lane < nVec16) {
-        dstU4[1 + lane] = __ldg(reinterpret_cast<const uint4*>(first16) + lane);
-    }
-    if (lane < head) {
-        dstBytes[(16 - head) + lane] = __ldg(srcBytes + lane);
-    }
-    if (lane < tailLen) {
-        dstBytes[16 + (nVec16 << 4) + lane] = __ldg(srcBytes + tailOff + lane);
-    }
-    __syncwarp();
-    return dstBytes + (16 - head);
-}
-
-SD_DEVICE SD_INLINE uint16_t moeReadSmemU16(const uint8_t* p) {
-    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
-        return *reinterpret_cast<const uint16_t*>(p);
-    }
-    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
-}
-
-SD_DEVICE SD_INLINE float moeReadSmemHalf(const uint8_t* p) {
-    const uint16_t bits = moeReadSmemU16(p);
-    __half h;
-    memcpy(&h, &bits, sizeof(uint16_t));
-    return __half2float(h);
-}
-
-SD_DEVICE SD_INLINE uint32_t moeReadSmemU32(const uint8_t* p) {
-    if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-        return *reinterpret_cast<const uint32_t*>(p);
-    }
-    if ((reinterpret_cast<uintptr_t>(p) & 1u) == 0u) {
-        const uint16_t lo = *reinterpret_cast<const uint16_t*>(p);
-        const uint16_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
-        return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
-    }
-    return static_cast<uint32_t>(p[0])
-         | (static_cast<uint32_t>(p[1]) << 8)
-         | (static_cast<uint32_t>(p[2]) << 16)
-         | (static_cast<uint32_t>(p[3]) << 24);
 }
 
 template <int kQuant>
