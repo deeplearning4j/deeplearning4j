@@ -473,8 +473,47 @@ struct VulkanExecStagingStamp {
   std::vector<VulkanExecStagingVarStamp> vars;
 };
 
-// Single consolidated TLS block for pre-replay staging on Android emutls
-// (replaces 3 separate thread_local globals with 1 __emutls_get_address lookup per token).
+struct StageableDmEntry {
+  const NDArray* arr = nullptr;
+  const DataBuffer* db = nullptr;
+  void* special = nullptr;
+  LongType offset = 0;
+  const ConstantShapeBuffer* shapeBuf = nullptr;
+  uint8_t state = 0;  // 0 = unset, 1 = false, 2 = true
+};
+
+// Lock-free TLS snapshot of the verified single-device direct-replay surface so
+// steady-state platformTryFrozenFastPath() skips frozenDeviceScanMutex(), two
+// unordered_map::find() lookups, shared_ptr refcount atomics, and per-token
+// vector copies whenever g_frozenDirectScanEpoch and verifiedSurfaceToken match.
+struct FrozenFastHitTls {
+  const NativeDynamicShapePlan* plan = nullptr;
+  const NativeSlot* slots = nullptr;
+  int numSlots = 0;
+  int numExt = 0;
+  int totalOutputSlots = 0;
+  NDArray** outputSlotsPtr = nullptr;
+  size_t numSegments = 0;
+  int callerDevice = -1;
+  uint64_t verifiedSurfaceToken = 0;
+  uint64_t clearEpoch = 0;
+  uint64_t frozenEpoch = 0;
+  std::vector<uint64_t> bands;
+  std::vector<uint64_t> bandEpochs;
+  std::shared_ptr<const std::vector<bool>> readHereBoolMask;
+  std::shared_ptr<const std::vector<GraphBackendRequest>> segmentRequests;
+  uint64_t dispatchFingerprint = 0;
+  GraphExecutionMode executionMode = GraphExecutionMode::GEM_AUTO;
+  std::vector<uint8_t> segmentDirectEligible;
+  std::vector<uint8_t> segmentHasPureShapeExports;
+  std::vector<uint64_t> segmentRuntimeValueGen;
+  std::vector<FrozenDirectReplayCache::StagedExtCheck> stagedExtChecks;
+  std::vector<int> extFedViewOutputSlots;
+  std::vector<NDArray*> extFedViewOutputPtrs;
+};
+
+// Single consolidated TLS block for pre-replay staging & frozen fast-path on Android emutls
+// (replaces separate thread_local globals with 1 __emutls_get_address lookup per token).
 struct VulkanPreReplayTls {
   const std::vector<bool>* precomputedReadHere = nullptr;
   VulkanExecutionStream* preResolvedStream = nullptr;
@@ -490,11 +529,19 @@ struct VulkanPreReplayTls {
   std::shared_ptr<const std::vector<bool>> ownedReadHere;
   std::vector<int> readHereVarIndices;
   std::vector<int> stageableIndices;
+  uint64_t dmEpoch = 0;
+  size_t dmAddrCount = 0;
+  bool dmKvConfigured = false;
+  size_t dmKvCount = 0;
+  std::vector<StageableDmEntry> dmEntries;
   LocalMirrorList mirrors;
   VerifiedStagingAddrList verifiedStaging;
   size_t verifiedPrevMapSize = 0;
   VulkanExecStagingStamp execStamp;
+  FrozenFastHitTls frozenFast;
 };
+
+std::atomic<uint64_t> g_frozenDirectScanEpoch{1};
 
 VulkanPreReplayTls& tlVulkanPreReplay() {
   static thread_local VulkanPreReplayTls state;
@@ -558,6 +605,7 @@ void invalidateFrozenDirectReplay(const NativeDynamicShapePlan* plan) {
   std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
   frozenDirectReplayMap().erase(plan);
   frozenSegmentNeededMap().erase(plan);
+  g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
 void invalidateFrozenDeviceScan(const NativeDynamicShapePlan* plan) {
   std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
@@ -567,6 +615,7 @@ void invalidateFrozenDeviceScan(const NativeDynamicShapePlan* plan) {
   frozenSegmentNeededMap().erase(plan);
   stagingHostMirrorMap().erase(plan);
   g_stagingMirrorResetEpoch.fetch_add(1, std::memory_order_acq_rel);
+  g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
 }  // namespace
 
@@ -691,10 +740,48 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   // replica and write-back path: staging it on the caller device would move
   // the caller's allocation, which a frozen (plan-pinned) buffer must never do.
   std::shared_ptr<const std::vector<bool>> cachedReadHereBoolMask;
+  const std::vector<bool>* cachedReadHereMaskPtr = nullptr;
+  const std::vector<GraphBackendRequest>* directRequestsPtr = nullptr;
   if (!spansDevices && externalInputs != nullptr) {
     auto& pool = VulkanMemoryPool::getInstance();
     bool cacheHit = false;
-    {
+    VulkanPreReplayTls& fastTls = tlVulkanPreReplay();
+    const uint64_t curFrozenEpoch = g_frozenDirectScanEpoch.load(std::memory_order_acquire);
+    if (!anyUndelivered && verifiedSurfaceToken != 0 && planLifecycle_.isReplaying()) {
+      const auto& ff = fastTls.frozenFast;
+      if (ff.plan == this && ff.slots == slots_ && ff.numSlots == numSlots_ &&
+          ff.numExt == numExternalInputs && ff.totalOutputSlots == totalOutputSlots_ &&
+          ff.outputSlotsPtr == outputSlots_ && ff.numSegments == segments_.size() &&
+          ff.callerDevice == callerDevice && ff.verifiedSurfaceToken == verifiedSurfaceToken &&
+          ff.frozenEpoch == curFrozenEpoch && ff.clearEpoch == pool.registryClearEpoch()) {
+        bool bandsOk = true;
+        for (size_t bi = 0; bi < ff.bands.size(); ++bi) {
+          if (pool.generationBandEpoch(ff.bands[bi]) != ff.bandEpochs[bi]) {
+            bandsOk = false;
+            break;
+          }
+        }
+        if (bandsOk) {
+          spansDevices = false;
+          cachedReadHereMaskPtr = ff.readHereBoolMask.get();
+          cacheHit = true;
+          preStageDirectOk = true;
+          directRequestsPtr = ff.segmentRequests.get();
+          directReqDispatchFp = ff.dispatchFingerprint;
+          directReqExecMode = ff.executionMode;
+          directSegCount = ff.segmentDirectEligible.size();
+          directEligiblePtr = ff.segmentDirectEligible.data();
+          directPureShapePtr = ff.segmentHasPureShapeExports.data();
+          directRuntimeGenPtr = ff.segmentRuntimeValueGen.data();
+          stagedCheckCount = ff.stagedExtChecks.size();
+          stagedChecksPtr = ff.stagedExtChecks.data();
+          viewCheckCount = ff.extFedViewOutputSlots.size();
+          viewSlotsPtr = ff.extFedViewOutputSlots.data();
+          viewPtrsPtr = ff.extFedViewOutputPtrs.data();
+        }
+      }
+    }
+    if (!cacheHit) {
       std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
       auto& cacheMap = frozenDeviceScanMap();
       auto it = cacheMap.find(this);
@@ -739,8 +826,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                 const auto* extChecksData = dcPtr->extChecks.data();
                 for (int i = 0; i < numExternalInputs; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-                  if (i + 8 < numExternalInputs && externalInputs[i + 8] != nullptr) {
-                    __builtin_prefetch(externalInputs[i + 8], 0, 3);
+                  if (i + 16 < numExternalInputs && externalInputs[i + 16] != nullptr) {
+                    __builtin_prefetch(externalInputs[i + 16], 0, 0);
                   }
 #endif
                   const bool checkScan = !scanTokenMatches && readHereData[i] != 0;
@@ -778,8 +865,8 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
               } else if (!scanTokenMatches) {
                 for (int i = 0; i < numExternalInputs; ++i) {
 #if defined(__GNUC__) || defined(__clang__)
-                  if (i + 8 < numExternalInputs && externalInputs[i + 8] != nullptr) {
-                    __builtin_prefetch(externalInputs[i + 8], 0, 3);
+                  if (i + 16 < numExternalInputs && externalInputs[i + 16] != nullptr) {
+                    __builtin_prefetch(externalInputs[i + 16], 0, 0);
                   }
 #endif
                   if (readHereData[i] == 0) continue;
@@ -805,10 +892,12 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
               }
               spansDevices = c.spansDevices;
               cachedReadHereBoolMask = c.readHereBoolMask;
+              cachedReadHereMaskPtr = cachedReadHereBoolMask.get();
               cacheHit = true;
               if (!spansDevices && nonStagedDirectOk && dcPtr != nullptr) {
                 preStageDirectOk = true;
                 directRequests = dcPtr->segmentRequests;
+                directRequestsPtr = directRequests.get();
                 directReqDispatchFp = dcPtr->dispatchFingerprint;
                 directReqExecMode = dcPtr->executionMode;
                 directSegCount = dcPtr->segmentDirectEligible.size();
@@ -858,6 +947,32 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
                   viewSlotsPtr = heapViewSlots.data();
                   viewPtrsPtr = heapViewPtrs.data();
                 }
+                if (verifiedSurfaceToken != 0) {
+                  auto& ff = fastTls.frozenFast;
+                  ff.plan = this;
+                  ff.slots = slots_;
+                  ff.numSlots = numSlots_;
+                  ff.numExt = numExternalInputs;
+                  ff.totalOutputSlots = totalOutputSlots_;
+                  ff.outputSlotsPtr = outputSlots_;
+                  ff.numSegments = segments_.size();
+                  ff.callerDevice = callerDevice;
+                  ff.verifiedSurfaceToken = verifiedSurfaceToken;
+                  ff.clearEpoch = c.clearEpoch;
+                  ff.frozenEpoch = g_frozenDirectScanEpoch.load(std::memory_order_acquire);
+                  ff.bands = c.bands;
+                  ff.bandEpochs = c.bandEpochs;
+                  ff.readHereBoolMask = c.readHereBoolMask;
+                  ff.segmentRequests = dcPtr->segmentRequests;
+                  ff.dispatchFingerprint = dcPtr->dispatchFingerprint;
+                  ff.executionMode = dcPtr->executionMode;
+                  ff.segmentDirectEligible = dcPtr->segmentDirectEligible;
+                  ff.segmentHasPureShapeExports = dcPtr->segmentHasPureShapeExports;
+                  ff.segmentRuntimeValueGen = dcPtr->segmentRuntimeValueGen;
+                  ff.stagedExtChecks = dcPtr->stagedExtChecks;
+                  ff.extFedViewOutputSlots = dcPtr->extFedViewOutputSlots;
+                  ff.extFedViewOutputPtrs = dcPtr->extFedViewOutputPtrs;
+                }
               }
             }
           }
@@ -906,6 +1021,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       entry.readHereBoolMask = readHereMask;
       entry.extSpecials.resize(static_cast<size_t>(numExternalInputs), nullptr);
       cachedReadHereBoolMask = readHereMask;
+      cachedReadHereMaskPtr = cachedReadHereBoolMask.get();
       for (int i = 0; i < numExternalInputs; ++i) {
         if (!readHere[static_cast<size_t>(i)]) continue;
         entry.readHere[static_cast<size_t>(i)] = 1;
@@ -933,6 +1049,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
       }
       std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
       frozenDeviceScanMap()[this] = std::move(entry);
+      g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel);
     }
   }
   NDArray** callerInputs = externalInputs;
@@ -956,7 +1073,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   auto tAfterStage = tAfterScan;
   auto tAfterView = tAfterScan;
   if (!spansDevices) {
-    ScopedPrecomputedReadHere precomputedReadHere(cachedReadHereBoolMask.get());
+    ScopedPrecomputedReadHere precomputedReadHere(cachedReadHereMaskPtr);
     const Status staging =
         stageInputs(externalInputs, "vulkan_frozen_fast_path", externalInputs);
     if (staging != Status::OK) return staging;
@@ -1291,6 +1408,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         entry.segmentNeeded = segmentNeeded;
         std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
         frozenSegmentNeededMap()[this] = std::move(entry);
+        g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel);
       }
       hasSegmentNeeded = true;
       segmentNeededCount = segmentNeeded.size();
@@ -1404,10 +1522,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
         status = guardStatus;
       } else {
         const GraphBackendRequest* cachedReq = nullptr;
-        if (directRequests != nullptr && segIdx < directRequests->size() &&
+        if (directRequestsPtr != nullptr && segIdx < directRequestsPtr->size() &&
             directReqDispatchFp == currentDispatchFingerprint &&
             directReqExecMode == graphExecutionMode_) {
-          const GraphBackendRequest& candReq = (*directRequests)[segIdx];
+          const GraphBackendRequest& candReq = (*directRequestsPtr)[segIdx];
           const size_t numRec = lastExternalInputShapeInfoPtrs_.size();
           const LongType* const* curShapeInfos = numRec > 0 ? lastExternalInputShapeInfoPtrs_.data() : nullptr;
           const bool curValuesRec = lastExternalInputValuePtrs_.size() == numRec &&
@@ -1653,6 +1771,7 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     dc.valid = true;
     std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
     frozenDirectReplayMap()[this] = std::move(dc);
+    g_frozenDirectScanEpoch.fetch_add(1, std::memory_order_acq_rel);
   }
 
   const auto tAfterSegs = diagBreakdown ? HiClock::now() : HiClock::time_point{};
@@ -2302,6 +2421,8 @@ void refreshPreReplayTlsCache(
   tls.mirrors.clear();
   tls.verifiedStaging.clear();
   tls.verifiedPrevMapSize = 0;
+  tls.dmEpoch = 0;
+  tls.dmEntries.clear();
   if (precomputedReadHere != nullptr && static_cast<int>(precomputedReadHere->size()) >= numExt) {
     tls.ownedReadHere.reset();
   } else {
@@ -2414,19 +2535,56 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
   bool localMirrorsDirty = false;
   (void)localMirrorsDirty;
 
-  for (int index : tlsStaging.stageableIndices) {
+  extern uint64_t dspDeviceManagedExternalEpoch() noexcept;
+  const uint64_t curDmEpoch = dspDeviceManagedExternalEpoch();
+  const size_t curDmAddrCount = deviceManagedExternalInputAddrs_.size();
+  const size_t curDmKvCount = kvScatterConfigured_ ? kvScatterEntries_.size() : 0;
+  const bool dmFastCacheEligible = (curDmKvCount == 0);
+  if (tlsStaging.dmEpoch != curDmEpoch || tlsStaging.dmAddrCount != curDmAddrCount ||
+      tlsStaging.dmKvConfigured != kvScatterConfigured_ || tlsStaging.dmKvCount != curDmKvCount ||
+      tlsStaging.dmEntries.size() != tlsStaging.stageableIndices.size()) {
+    tlsStaging.dmEpoch = curDmEpoch;
+    tlsStaging.dmAddrCount = curDmAddrCount;
+    tlsStaging.dmKvConfigured = kvScatterConfigured_;
+    tlsStaging.dmKvCount = curDmKvCount;
+    tlsStaging.dmEntries.assign(tlsStaging.stageableIndices.size(), StageableDmEntry{});
+  }
+
+  const size_t numStageable = tlsStaging.stageableIndices.size();
+  for (size_t si = 0; si < numStageable; ++si) {
+    const int index = tlsStaging.stageableIndices[si];
     // Written-in-place state (KV/GDN caches) is never staged; effectiveExternals_
     // already holds externalArrays[index] from the memcpy above.
     if (!planFrozen && isExternalInputWrittenInPlace(index)) continue;
     NDArray* source = externalArrays[index];
     if (source == nullptr) continue;
     // Device-managed state (KV/conv caches written in place) is never staged;
-    // check before source->isEmpty() to avoid ~18 NDArray::shapeInfo() @plt calls/token.
-    if (isDeviceManagedExternalInput(index, source)) {
+    // check inline TLS cache before cross-TU isDeviceManagedExternalInput() call
+    // (~42 KV/GDN caches hit in O(1) with 0 cross-TU calls and 0 TLS lookups/token).
+    DataBuffer* const srcDbForDm = source->dataBuffer();
+    void* const srcSpForDm = srcDbForDm != nullptr ? srcDbForDm->special() : nullptr;
+    const ConstantShapeBuffer* const srcSbufForDm = source->shapeInfoConstBuffer();
+    const LongType srcOffForDm = source->offset();
+    bool isDeviceManaged = false;
+    if (dmFastCacheEligible && srcSpForDm != nullptr && srcSbufForDm != nullptr) {
+      auto& dm = tlsStaging.dmEntries[si];
+      if (dm.state != 0 && dm.arr == source && dm.db == srcDbForDm &&
+          dm.special == srcSpForDm && dm.offset == srcOffForDm &&
+          dm.shapeBuf == srcSbufForDm) {
+        isDeviceManaged = (dm.state == 2);
+      } else {
+        isDeviceManaged = isDeviceManagedExternalInput(index, source);
+        dm = {source, srcDbForDm, srcSpForDm, srcOffForDm, srcSbufForDm,
+              static_cast<uint8_t>(isDeviceManaged ? 2 : 1)};
+      }
+    } else {
+      isDeviceManaged = isDeviceManagedExternalInput(index, source);
+    }
+    if (isDeviceManaged) {
       effectiveExternals_[index] = source;
       continue;
     }
-    if (source->dataBuffer() == nullptr) {
+    if (srcDbForDm == nullptr) {
       continue;
     }
 

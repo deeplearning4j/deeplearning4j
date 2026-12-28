@@ -8167,18 +8167,36 @@ struct RecordExtSnap {
   std::vector<int> unpinnedIndices;
   std::vector<int> refreshValueIndices;
 };
-// Single TLS block for recordExternalInputs + armed surface token: one
-// __emutls_get_address lookup per call on Android (minSdk=28) instead of
-// separate TLS lookups for tl_armedExternalSurface and tl_recordExtSnaps,
-// plus O(1) MRU snapshot lookup via lastSnapIdx.
+struct DeviceManagedMemoEntry {
+  const NDArray* arr = nullptr;
+  const DataBuffer* db = nullptr;
+  void* special = nullptr;
+  LongType offset = 0;
+  const ConstantShapeBuffer* shapeBuf = nullptr;
+  uint8_t state = 0;  // 0 = unset, 1 = false, 2 = true
+};
+struct DeviceManagedPlanMemo {
+  const NativeDynamicShapePlan* plan = nullptr;
+  uint64_t epoch = 0;
+  size_t addrCount = 0;
+  std::vector<DeviceManagedMemoEntry> entries;
+};
+// Single TLS block for recordExternalInputs + armed surface token + device-managed
+// external input memo: one __emutls_get_address lookup per call on Android
+// (minSdk=28) instead of separate TLS lookups, plus O(1) MRU snapshot lookup.
 struct RecordExtTls {
   ArmedSteadyStateExternalSurface armedSurface;
   std::vector<RecordExtSnap> snaps;
   size_t lastSnapIdx = 0;
+  DeviceManagedPlanMemo dmMemo;
 };
 thread_local RecordExtTls tl_recordExt;
 std::atomic<uint64_t> g_nextExternalSurfaceToken{1};
 }  // namespace
+
+uint64_t dspDeviceManagedExternalEpoch() noexcept {
+  return g_deviceManagedExternalEpoch.load(std::memory_order_acquire);
+}
 
 void armSteadyStateExternalSurfaceToken(const NativeDynamicShapePlan* plan,
                                         NDArray* const* externalInputs,
@@ -16381,43 +16399,29 @@ bool NativeDynamicShapePlan::isDeviceManagedExternalInput(int extIdx, NDArray* i
   const size_t kvCount = kvScatterConfigured_ ? kvScatterEntries_.size() : 0;
   const ConstantShapeBuffer* const sbuf = (extIdx >= 0 && kvCount == 0) ? input->shapeInfoConstBuffer() : nullptr;
   if (sbuf != nullptr) {
-    struct DeviceManagedMemoEntry {
-      const NDArray* arr = nullptr;
-      const DataBuffer* db = nullptr;
-      void* special = nullptr;
-      LongType offset = 0;
-      const ConstantShapeBuffer* shapeBuf = nullptr;
-      uint8_t state = 0;  // 0 = unset, 1 = false, 2 = true
-    };
-    struct DeviceManagedPlanMemo {
-      const NativeDynamicShapePlan* plan = nullptr;
-      uint64_t epoch = 0;
-      size_t addrCount = 0;
-      std::vector<DeviceManagedMemoEntry> entries;
-    };
-    static thread_local DeviceManagedPlanMemo tl_dmMemo;
+    auto& dmMemo = tl_recordExt.dmMemo;
     const uint64_t epoch = g_deviceManagedExternalEpoch.load(std::memory_order_acquire);
     const size_t addrCount = deviceManagedExternalInputAddrs_.size();
     const LongType off = input->offset();
-    if (tl_dmMemo.plan != this || tl_dmMemo.epoch != epoch || tl_dmMemo.addrCount != addrCount) {
-      tl_dmMemo.plan = this;
-      tl_dmMemo.epoch = epoch;
-      tl_dmMemo.addrCount = addrCount;
-      tl_dmMemo.entries.clear();
+    if (dmMemo.plan != this || dmMemo.epoch != epoch || dmMemo.addrCount != addrCount) {
+      dmMemo.plan = this;
+      dmMemo.epoch = epoch;
+      dmMemo.addrCount = addrCount;
+      dmMemo.entries.clear();
     }
     const size_t idx = static_cast<size_t>(extIdx);
-    if (idx < tl_dmMemo.entries.size()) {
-      const auto& e = tl_dmMemo.entries[idx];
+    if (idx < dmMemo.entries.size()) {
+      const auto& e = dmMemo.entries[idx];
       if (e.state != 0 && e.arr == input && e.db == db && e.special == sp &&
           e.offset == off && e.shapeBuf == sbuf) {
         return e.state == 2;
       }
     }
     const bool managed = isDeviceManagedExternalAddress(-1, residentDeviceAddress(input)) && !input->isEmpty();
-    if (idx >= tl_dmMemo.entries.size()) {
-      tl_dmMemo.entries.resize(idx + 1);
+    if (idx >= dmMemo.entries.size()) {
+      dmMemo.entries.resize(idx + 1);
     }
-    tl_dmMemo.entries[idx] = {input, db, sp, off, sbuf, static_cast<uint8_t>(managed ? 2 : 1)};
+    dmMemo.entries[idx] = {input, db, sp, off, sbuf, static_cast<uint8_t>(managed ? 2 : 1)};
     return managed;
   }
   // Classification must inspect resident addresses without synchronizing or
