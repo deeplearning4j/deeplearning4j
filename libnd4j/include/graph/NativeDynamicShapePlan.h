@@ -2463,9 +2463,17 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
     randomPublishTarget_ = nullptr;
     if (rng == nullptr || contextPool_ == nullptr) return;
     RandomGenerator* target = &planRandomState_;
-    bool stateful = false;
+    if (randomSlotsBound_) {
+      if (!hasStatefulSlots_) return;  // nothing draws: no state to move, nothing to publish
+#if !defined(SD_CUDA)
+      randomStateAssign(target, rng);
+      randomPublishTarget_ = rng;
+      return;
+#endif
+    }
     uint64_t devices = 0;
     bool currentDevice = false;
+    bool stateful = false;
     for (int i = 0; i < numSlots_; ++i) {
       Context* context = contextPool_[i];
       if (context != nullptr && context->boundRandomGenerator() != target) context->bindRandomGenerator(target);
@@ -2477,6 +2485,7 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
       else currentDevice = true;
     }
     hasStatefulSlots_ = stateful;
+    randomSlotsBound_ = true;
     if (!stateful) return;  // nothing draws: no state to move, nothing to publish
 #if defined(SD_CUDA)
     // Segments bind their first slot's device (platformBindSegmentDevice) and their
@@ -4110,8 +4119,11 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   // The thread whose execute()/executeSteadyState() is in flight (default id = none);
   // ExecutionOwnerScope claims and releases it.
   std::atomic<std::thread::id> executingThread_{};
-  // Whether any slot is OP_TRAIT_STATEFUL (computed by bindRandomGenerator).
+  // Whether any slot is OP_TRAIT_STATEFUL (computed once by bindRandomGenerator).
   bool hasStatefulSlots_ = false;
+  // True once bindRandomGenerator has bound every contextPool_[i] and stateful slot
+  // to &planRandomState_; contextPool_ and slots_ are immutable for plan lifetime.
+  bool randomSlotsBound_ = false;
   // First non-frozen OP_TRAIT_STATEFUL slot (-1 = none, -2 = not scanned yet), for
   // requireRandomBindingForExecution.
   int firstLiveRandomSlot_ = -2;

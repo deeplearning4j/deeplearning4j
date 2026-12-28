@@ -3809,21 +3809,42 @@ struct SdxkHeader {
 };
 
 uint32_t sdxkCrc32Update(uint32_t crc, const void* data, size_t len) {
-  static const std::array<uint32_t, 256> table = []() {
-    std::array<uint32_t, 256> t{};
+  static const std::array<std::array<uint32_t, 256>, 8> tables = []() {
+    std::array<std::array<uint32_t, 256>, 8> t{};
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t c = i;
       for (int bit = 0; bit < 8; ++bit) {
         c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
       }
-      t[i] = c;
+      t[0][i] = c;
+    }
+    for (size_t k = 1; k < 8; ++k) {
+      for (uint32_t i = 0; i < 256; ++i) {
+        const uint32_t prev = t[k - 1][i];
+        t[k][i] = (prev >> 8) ^ t[0][prev & 0xFFu];
+      }
     }
     return t;
   }();
   const auto* bytes = static_cast<const uint8_t*>(data);
   uint32_t c = ~crc;
-  for (size_t i = 0; i < len; ++i) {
-    c = table[(c ^ bytes[i]) & 0xFFu] ^ (c >> 8);
+  size_t i = 0;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  while (i + 8 <= len) {
+    uint32_t lo = 0;
+    uint32_t hi = 0;
+    std::memcpy(&lo, bytes + i, sizeof(lo));
+    std::memcpy(&hi, bytes + i + 4, sizeof(hi));
+    c ^= lo;
+    c = tables[7][c & 0xFFu] ^ tables[6][(c >> 8) & 0xFFu] ^
+        tables[5][(c >> 16) & 0xFFu] ^ tables[4][(c >> 24) & 0xFFu] ^
+        tables[3][hi & 0xFFu] ^ tables[2][(hi >> 8) & 0xFFu] ^
+        tables[1][(hi >> 16) & 0xFFu] ^ tables[0][(hi >> 24) & 0xFFu];
+    i += 8;
+  }
+#endif
+  for (; i < len; ++i) {
+    c = tables[0][(c ^ bytes[i]) & 0xFFu] ^ (c >> 8);
   }
   return ~c;
 }

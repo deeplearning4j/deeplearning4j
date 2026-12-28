@@ -1187,13 +1187,23 @@ ArrayInvalidReason validateArrayForExecution(const NDArray* arr) {
   if (!validShapeInfo)
     return ArrayInvalidReason::NULL_SHAPE_INFO;
 
+  // Fast path: 99.9% of live arrays carry a valid, non-closed DataBuffer with
+  // device storage already allocated. Checking the DataBuffer header first avoids
+  // calling a->isEmpty() -> shapeInfo() -> shape::shapeInfoLength() on every
+  // external input and slot validation while preserving identical semantics for
+  // empty arrays (which fall through below when db or db->special() is null).
+  DataBuffer* db = a->dataBuffer();
+  if (db != nullptr && !db->isDestroyed() && !db->isClosed() && db->isValid() &&
+      (!sd::graph::dspHasDeviceMemory() || db->special() != nullptr)) {
+    return ArrayInvalidReason::VALID;
+  }
+
   // Empty arrays (scalar-empty, rank-0-empty, etc.) have no DataBuffer by design.
   // Nd4j.empty() creates arrays with null data — always valid.
   // Safe to call now because hasValidShapeInfo() passed.
   if (a->isEmpty())
     return ArrayInvalidReason::VALID;
 
-  DataBuffer* db = a->dataBuffer();
   if (db == nullptr)
     return ArrayInvalidReason::NULL_DATABUFFER;
 
