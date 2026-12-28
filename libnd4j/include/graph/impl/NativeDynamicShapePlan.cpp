@@ -8276,17 +8276,26 @@ void NativeDynamicShapePlan::recordExternalInputs(NDArray** externalInputs, int 
     const auto* coldData = snap->cold.data();
     if (pinsValid) {
       if (snap->allArrsNonNull && snap->allShapeBufsNonNull) {
-        constexpr int kPfDist = 20;
+        // Lookahead 8 x 2 cache lines = 16 in-flight lines (fits Cortex-X3/A715 LFB without
+        // stalling), with locality 0 (ARM64 prfm pldl1strm) so 870 cold weight NDArray structs
+        // do not evict hot replay state from L1D.
+        constexpr int kPfDist = 8;
         const int n = count;
+        const int primeEnd = n < kPfDist ? n : kPfDist;
+#if defined(__GNUC__) || defined(__clang__)
+        for (int p = 0; p < primeEnd; ++p) {
+          const char* pfBase = reinterpret_cast<const char*>(externalInputs[p]);
+          __builtin_prefetch(pfBase, 0, 0);
+          __builtin_prefetch(pfBase + 64, 0, 0);
+        }
+#endif
         const int pfLimit = n > kPfDist ? (n - kPfDist) : 0;
         int e = 0;
         for (; e < pfLimit; ++e) {
 #if defined(__GNUC__) || defined(__clang__)
-          // Locality 3 emits ARM64 pldl1keep (L1 cache); lookahead 20 covers full L2/L3/DRAM
-          // miss latency across scattered NDArray objects for both _buffer (+0) and _offset (+64).
           const char* pfBase = reinterpret_cast<const char*>(externalInputs[e + kPfDist]);
-          __builtin_prefetch(pfBase, 0, 3);
-          __builtin_prefetch(pfBase + 64, 0, 3);
+          __builtin_prefetch(pfBase, 0, 0);
+          __builtin_prefetch(pfBase + 64, 0, 0);
 #endif
           const auto& h = hotData[e];
           NDArray* const arr = externalInputs[e];

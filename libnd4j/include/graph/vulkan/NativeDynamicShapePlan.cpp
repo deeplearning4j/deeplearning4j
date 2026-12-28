@@ -258,6 +258,7 @@ std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache>& planReadHe
   static std::unordered_map<const NativeDynamicShapePlan*, PlanReadHereCache> map;
   return map;
 }
+std::atomic<uint64_t> g_stagingMirrorResetEpoch{1};
 struct StagingHostMirrorEntry {
   int index = -1;
   int deviceId = -1;
@@ -386,6 +387,7 @@ void invalidateFrozenDeviceScan(const NativeDynamicShapePlan* plan) {
   frozenDirectReplayMap().erase(plan);
   frozenSegmentNeededMap().erase(plan);
   stagingHostMirrorMap().erase(plan);
+  g_stagingMirrorResetEpoch.fetch_add(1, std::memory_order_acq_rel);
 }
 }  // namespace
 
@@ -2120,6 +2122,7 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
       stagingHostMirrorMap().erase(this);
     }
+    g_stagingMirrorResetEpoch.fetch_add(1, std::memory_order_acq_rel);
     activeStagingDevice_ = device;
   }
   activeStagingBuffers_ = stagingTable;
@@ -2234,46 +2237,57 @@ DspStagingSyncResult NativeDynamicShapePlan::ensureAndSyncStagingBuffers(
       return false;
     }
 
-    void writeTo(std::vector<StagingHostMirrorEntry>& dst) const {
-      dst.clear();
-      dst.reserve(inlineCount + overflow.size());
-      for (size_t i = 0; i < inlineCount; ++i) dst.push_back(inlineItems[i]);
-      dst.insert(dst.end(), overflow.begin(), overflow.end());
+    void clear() noexcept {
+      inlineCount = 0;
+      overflow.clear();
     }
-  } localMirrors;
-  bool hasLocalMirrors = false;
-  bool localMirrorsDirty = false;
-  {
-    std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-    auto itPlan = stagingHostMirrorMap().find(this);
-    if (itPlan != stagingHostMirrorMap().end() && !itPlan->second.empty()) {
-      localMirrors.loadFrom(itPlan->second);
-      hasLocalMirrors = true;
+  };
+  struct TlsStagingState {
+    const NativeDynamicShapePlan* plan = nullptr;
+    const NativeSlot* slots = nullptr;
+    int numSlots = 0;
+    int numExt = 0;
+    int device = -1;
+    size_t varCount = 0;
+    bool frozen = false;
+    uint64_t resetEpoch = 0;
+    std::vector<int> stageableIndices;
+    LocalMirrorList mirrors;
+  };
+  static thread_local TlsStagingState tlsStaging;
+  const uint64_t curResetEpoch = g_stagingMirrorResetEpoch.load(std::memory_order_acquire);
+  const bool planFrozen = planLifecycle_.isInFrozenOrReplayState();
+  if (tlsStaging.plan != this || tlsStaging.slots != slots_ || tlsStaging.numSlots != numSlots_ ||
+      tlsStaging.numExt != numExt || tlsStaging.device != device ||
+      tlsStaging.varCount != cachedVariableExtIndices_.size() ||
+      tlsStaging.frozen != planFrozen || tlsStaging.resetEpoch != curResetEpoch) {
+    tlsStaging.plan = this;
+    tlsStaging.slots = slots_;
+    tlsStaging.numSlots = numSlots_;
+    tlsStaging.numExt = numExt;
+    tlsStaging.device = device;
+    tlsStaging.varCount = cachedVariableExtIndices_.size();
+    tlsStaging.frozen = planFrozen;
+    tlsStaging.resetEpoch = curResetEpoch;
+    tlsStaging.mirrors.clear();
+    tlsStaging.stageableIndices.clear();
+    tlsStaging.stageableIndices.reserve(cachedVariableExtIndices_.size());
+    for (int index : cachedVariableExtIndices_) {
+      if (index < 0 || index >= numExt) continue;
+      if (!readHere[static_cast<size_t>(index)]) continue;
+      if (planFrozen && isExternalInputWrittenInPlace(index)) continue;
+      tlsStaging.stageableIndices.push_back(index);
     }
   }
-  struct MirrorWritebackGuard {
-    const NativeDynamicShapePlan* plan;
-    LocalMirrorList& mirrors;
-    bool& dirty;
-    ~MirrorWritebackGuard() {
-      if (!dirty) return;
-      std::lock_guard<std::mutex> lk(frozenDeviceScanMutex());
-      if (mirrors.empty()) {
-        stagingHostMirrorMap().erase(plan);
-      } else {
-        mirrors.writeTo(stagingHostMirrorMap()[plan]);
-      }
-    }
-  } mirrorWritebackGuard{this, localMirrors, localMirrorsDirty};
+  LocalMirrorList& localMirrors = tlsStaging.mirrors;
+  bool hasLocalMirrors = !localMirrors.empty();
+  bool localMirrorsDirty = false;
+  (void)localMirrorsDirty;
 
-  for (int index : cachedVariableExtIndices_) {
-    if (index < 0 || index >= numExt) continue;
-    // No slot on this device reads the input; its consumer device stages it
-    // when that device's segment is bound.
-    if (!readHere[static_cast<size_t>(index)]) continue;
+  for (int index : tlsStaging.stageableIndices) {
     // Written-in-place state (KV/GDN caches) is never staged; effectiveExternals_
     // already holds externalArrays[index] from the memcpy above.
-    if (isExternalInputWrittenInPlace(index)) continue;
+    if (!planFrozen && isExternalInputWrittenInPlace(index)) continue;
     NDArray* source = externalArrays[index];
     if (source == nullptr) continue;
     // Device-managed state (KV/conv caches written in place) is never staged;
