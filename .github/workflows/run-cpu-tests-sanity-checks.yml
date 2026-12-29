@@ -155,7 +155,6 @@ jobs:
           mvn -f nd4j/nd4j-common-tests/pom.xml install -DskipTests -Dmaven.javadoc.skip=true --no-transfer-progress --batch-mode
           mvn -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
             -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true \
-            -Djavacpp.platform.none=true \
             --no-transfer-progress --batch-mode
           mvn -f nd4j/sdx-aot/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
             -Djavacpp.platform.none=true \
