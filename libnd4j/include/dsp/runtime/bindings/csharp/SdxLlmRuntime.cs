@@ -32,7 +32,7 @@ namespace Nd4j.Dsp.Runtime.Llm
 public static class SdxLlmConstants
 {
     /// <summary>ABI version this wrapper was written against.</summary>
-    public const int SDX_LLM_ABI_VERSION = 1;
+    public const int SDX_LLM_ABI_VERSION = 2;
 
     /// <summary>Successful completion.</summary>
     public const int SDX_LLM_STATUS_OK = 0;
@@ -85,6 +85,12 @@ internal static class SdxLlmNative
 {
     internal const string LIB = "sdx_llm";
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate void ChunkCallback(IntPtr chunkUtf8);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int CancelCallback();
+
     [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
     internal static extern IntPtr sdxLlmCreateRuntime();
 
@@ -92,13 +98,48 @@ internal static class SdxLlmNative
     internal static extern int sdxLlmDestroyRuntime(IntPtr runtime);
 
     [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr sdxLlmGetIsolate(IntPtr runtime);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern IntPtr sdxLlmAttachThread(IntPtr isolate);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int sdxLlmDetachThread(IntPtr runtime);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int sdxLlmAbiVersion(IntPtr runtime);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern int sdxLlmPrepareGguf(
+        IntPtr runtime,
+        string source_gguf,
+        [MarshalAs(UnmanagedType.LPStr)] string? tokenizer_path,
+        string target_profile,
+        string cache_directory,
+        [MarshalAs(UnmanagedType.LPStr)] string? options_json,
+        out IntPtr out_json);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern int sdxLlmResolveModelBundle(
+        IntPtr runtime,
+        string source_sdz,
+        string target_profile,
+        string cache_directory,
+        out IntPtr out_json);
 
     [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     internal static extern IntPtr sdxLlmLoadModel(
         IntPtr runtime,
         string model_path,
         [MarshalAs(UnmanagedType.LPStr)] string? tokenizer_path,
+        [MarshalAs(UnmanagedType.LPStr)] string? options_json);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern IntPtr sdxLlmLoadCompiledModel(
+        IntPtr runtime,
+        string bundle_path,
+        [MarshalAs(UnmanagedType.LPStr)] string? tokenizer_path,
+        string target_profile,
         [MarshalAs(UnmanagedType.LPStr)] string? options_json);
 
     [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
@@ -111,6 +152,40 @@ internal static class SdxLlmNative
         string prompt,
         [MarshalAs(UnmanagedType.LPStr)] string? options_json,
         out IntPtr out_text);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern int sdxLlmGenerateStreaming(
+        IntPtr runtime,
+        IntPtr model,
+        string prompt,
+        [MarshalAs(UnmanagedType.LPStr)] string? options_json,
+        ChunkCallback? on_chunk,
+        CancelCallback? should_cancel,
+        out IntPtr out_text);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern int sdxLlmGenerateChat(
+        IntPtr runtime,
+        IntPtr model,
+        string request_json,
+        [MarshalAs(UnmanagedType.LPStr)] string? options_json,
+        out IntPtr out_json);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern int sdxLlmParseChatResult(
+        IntPtr runtime,
+        IntPtr model,
+        string request_json,
+        string raw_text,
+        out IntPtr out_json);
+
+    [DllImport(LIB, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
+    internal static extern int sdxLlmRenderChatPrompt(
+        IntPtr runtime,
+        IntPtr model,
+        string messages_or_context_json,
+        int add_generation_prompt,
+        out IntPtr out_prompt);
 
     [DllImport(LIB, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int sdxLlmLastResultJson(
@@ -296,6 +371,46 @@ public sealed class SdxLlmRuntime : IDisposable
         return new SdxLlmModel(this, handle);
     }
 
+    public string PrepareGguf(
+        string sourceGguf,
+        string targetProfile,
+        string cacheDirectory,
+        string? tokenizerPath = null,
+        string? optionsJson = null)
+    {
+        CheckNotDisposed();
+        int status = SdxLlmNative.sdxLlmPrepareGguf(
+            _runtime, sourceGguf, tokenizerPath, targetProfile, cacheDirectory, optionsJson, out IntPtr outJson);
+        if (status != SdxLlmConstants.SDX_LLM_STATUS_OK)
+            throw new InvalidOperationException($"sdxLlmPrepareGguf failed (status={status}): {LastError()}");
+        return ReadAndFree(outJson);
+    }
+
+    public string ResolveModelBundle(string sourceSdz, string targetProfile, string cacheDirectory)
+    {
+        CheckNotDisposed();
+        int status = SdxLlmNative.sdxLlmResolveModelBundle(
+            _runtime, sourceSdz, targetProfile, cacheDirectory, out IntPtr outJson);
+        if (status != SdxLlmConstants.SDX_LLM_STATUS_OK)
+            throw new InvalidOperationException($"sdxLlmResolveModelBundle failed (status={status}): {LastError()}");
+        return ReadAndFree(outJson);
+    }
+
+    public SdxLlmModel LoadCompiledModel(
+        string bundlePath,
+        string targetProfile,
+        string? tokenizerPath = null,
+        string? optionsJson = null)
+    {
+        CheckNotDisposed();
+        var handle = SdxLlmNative.sdxLlmLoadCompiledModel(
+            _runtime, bundlePath, tokenizerPath, targetProfile, optionsJson);
+        if (handle == IntPtr.Zero)
+            throw new InvalidOperationException(
+                $"sdxLlmLoadCompiledModel failed: {LastError()}\n  bundle_path={bundlePath}");
+        return new SdxLlmModel(this, handle);
+    }
+
     /// <summary>Returns the last error message from the native runtime, or an empty string.</summary>
     public string LastError()
     {
@@ -472,6 +587,62 @@ public sealed class SdxLlmModel : IDisposable
             throw new InvalidOperationException(
                 $"sdxLlmGenerate failed (status={status}): {_rt.LastError()}");
         return _rt.ReadAndFree(outText);
+    }
+
+    public string GenerateStreaming(
+        string prompt,
+        string? optionsJson = null,
+        Action<string>? onChunk = null,
+        Func<bool>? shouldCancel = null)
+    {
+        CheckNotDisposed();
+        SdxLlmNative.ChunkCallback? chunkCb = onChunk == null ? null : ptr =>
+        {
+            var chunk = Marshal.PtrToStringUTF8(ptr);
+            if (!string.IsNullOrEmpty(chunk)) onChunk(chunk);
+        };
+        SdxLlmNative.CancelCallback? cancelCb = shouldCancel == null ? null : () => shouldCancel() ? 1 : 0;
+        int status = SdxLlmNative.sdxLlmGenerateStreaming(
+            _rt.RuntimeHandle, _model, prompt, optionsJson, chunkCb, cancelCb, out IntPtr outText);
+        GC.KeepAlive(chunkCb);
+        GC.KeepAlive(cancelCb);
+        if (status != SdxLlmConstants.SDX_LLM_STATUS_OK)
+            throw new InvalidOperationException(
+                $"sdxLlmGenerateStreaming failed (status={status}): {_rt.LastError()}");
+        return _rt.ReadAndFree(outText);
+    }
+
+    public string GenerateChat(string requestJson, string? optionsJson = null)
+    {
+        CheckNotDisposed();
+        int status = SdxLlmNative.sdxLlmGenerateChat(
+            _rt.RuntimeHandle, _model, requestJson, optionsJson, out IntPtr outJson);
+        if (status != SdxLlmConstants.SDX_LLM_STATUS_OK)
+            throw new InvalidOperationException(
+                $"sdxLlmGenerateChat failed (status={status}): {_rt.LastError()}");
+        return _rt.ReadAndFree(outJson);
+    }
+
+    public string ParseChatResult(string requestJson, string rawText)
+    {
+        CheckNotDisposed();
+        int status = SdxLlmNative.sdxLlmParseChatResult(
+            _rt.RuntimeHandle, _model, requestJson, rawText, out IntPtr outJson);
+        if (status != SdxLlmConstants.SDX_LLM_STATUS_OK)
+            throw new InvalidOperationException(
+                $"sdxLlmParseChatResult failed (status={status}): {_rt.LastError()}");
+        return _rt.ReadAndFree(outJson);
+    }
+
+    public string RenderChatPrompt(string messagesOrContextJson, bool addGenerationPrompt = true)
+    {
+        CheckNotDisposed();
+        int status = SdxLlmNative.sdxLlmRenderChatPrompt(
+            _rt.RuntimeHandle, _model, messagesOrContextJson, addGenerationPrompt ? 1 : 0, out IntPtr outPrompt);
+        if (status != SdxLlmConstants.SDX_LLM_STATUS_OK)
+            throw new InvalidOperationException(
+                $"sdxLlmRenderChatPrompt failed (status={status}): {_rt.LastError()}");
+        return _rt.ReadAndFree(outPrompt);
     }
 
     // ── Stats + info ──────────────────────────────────────────────────────────

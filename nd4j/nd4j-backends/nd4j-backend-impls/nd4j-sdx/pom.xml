@@ -173,7 +173,7 @@
                                 <exclude>*.dll</exclude>
                                 <exclude>*.dylib</exclude>
                                 <exclude>*.so</exclude>
-                                <exclude>META-INF/native-image/**</exclude>
+                                <exclude>META-INF/native-image/${sdx.platform.classifier}/**</exclude>
                             </excludes>
                         </configuration>
                     </execution>

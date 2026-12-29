@@ -38,6 +38,8 @@ public static class SdxConstants
     public const int SDX_BACKEND_METAL = 12;
     public const int SDX_BACKEND_TPU = 13;
     public const int SDX_BACKEND_HEXAGON = 14;
+    public const int SDX_BACKEND_OPENVINO = 15;
+    public const int SDX_BACKEND_WEBGPU = 16;
 
     // sdx_device_type_t
     public const int SDX_DEVICE_HOST = 0;
@@ -505,6 +507,10 @@ internal static class NativeMethods
     [DllImport(ImportLibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern int sdxGetOutputTensor(
         IntPtr context, int outputIndex, out SdxTensorView output);
+
+    [DllImport(ImportLibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern int sdxExportWebPlan(
+        IntPtr context, string outputDir, int allowF16, int allowSubgroups);
 }
 
 /// <summary>
@@ -932,6 +938,38 @@ public sealed class SdxContext : IDisposable
         var names = new string?[count];
         for (var i = 0; i < count; ++i) names[i] = OutputName(i);
         return names;
+    }
+
+    /// <summary>
+    /// Exports this compiled, shaped context to a WebAssembly + WebGPU SDWP v1
+    /// directory (<c>plan.bin</c> + <c>artifacts/webgpu/*.spv</c>).
+    /// Requires at least one prior <see cref="Run"/> call.
+    /// </summary>
+    public void ExportWebPlan(string outputDir, bool allowF16 = false, bool allowSubgroups = false)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(SdxContext));
+        if (string.IsNullOrEmpty(outputDir))
+            throw new ArgumentException("outputDir must not be null or empty", nameof(outputDir));
+        Directory.CreateDirectory(outputDir);
+        var status = NativeMethods.sdxExportWebPlan(
+            _handle, outputDir, allowF16 ? 1 : 0, allowSubgroups ? 1 : 0);
+        _runtime.ThrowOnError(status, "sdxExportWebPlan");
+    }
+
+    /// <summary>
+    /// Exports this context, packages it with optional <paramref name="sourceSdz"/> weights,
+    /// and starts the self-contained browser WebGPU runner.
+    /// </summary>
+    public SdxWebRunner ServeWeb(
+        string? sourceSdz = null,
+        string host = "127.0.0.1",
+        int port = 8080,
+        bool allowF16 = false,
+        bool allowSubgroups = false,
+        string? assetsDir = null)
+    {
+        return SdxWebRunner.ServeContext(this, sourceSdz, host, port, allowF16, allowSubgroups, assetsDir);
     }
 
     /// <inheritdoc/>

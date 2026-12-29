@@ -202,6 +202,73 @@ public final class SdxLlmModel {
         return String(cString: ptr)
     }
 
+    /// Streaming text generation delivering UTF-8 chunks via C callbacks.
+    public func generateStreaming(
+        _ prompt: String,
+        optionsJson: String? = nil,
+        onChunk: sdx_llm_chunk_callback_t? = nil,
+        shouldCancel: sdx_llm_cancel_callback_t? = nil
+    ) throws -> String {
+        var outText: UnsafeMutablePointer<CChar>? = nil
+        let rawStatus = prompt.withCString { promptC in
+            optionsJson?.withCString { optsC in
+                sdxLlmGenerateStreaming(runtime.handle, handle, promptC, optsC, onChunk, shouldCancel, &outText)
+            } ?? sdxLlmGenerateStreaming(runtime.handle, handle, promptC, nil, onChunk, shouldCancel, &outText)
+        }
+        let s = SdxLlmStatusCode.from(rawStatus)
+        guard s == .ok, let ptr = outText else {
+            throw SdxLlmError.nativeStatus(code: s, message: runtime.lastError())
+        }
+        defer { sdxLlmFree(runtime.handle, ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Structured model-owned chat generation returning normalized JSON.
+    public func generateChat(_ requestJson: String, optionsJson: String? = nil) throws -> String {
+        var outJson: UnsafeMutablePointer<CChar>? = nil
+        let rawStatus = requestJson.withCString { reqC in
+            optionsJson?.withCString { optsC in
+                sdxLlmGenerateChat(runtime.handle, handle, reqC, optsC, &outJson)
+            } ?? sdxLlmGenerateChat(runtime.handle, handle, reqC, nil, &outJson)
+        }
+        let s = SdxLlmStatusCode.from(rawStatus)
+        guard s == .ok, let ptr = outJson else {
+            throw SdxLlmError.nativeStatus(code: s, message: runtime.lastError())
+        }
+        defer { sdxLlmFree(runtime.handle, ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Decode streamed assistant text using the model's chat/tool-call protocol.
+    public func parseChatResult(requestJson: String, rawText: String) throws -> String {
+        var outJson: UnsafeMutablePointer<CChar>? = nil
+        let rawStatus = requestJson.withCString { reqC in
+            rawText.withCString { rawC in
+                sdxLlmParseChatResult(runtime.handle, handle, reqC, rawC, &outJson)
+            }
+        }
+        let s = SdxLlmStatusCode.from(rawStatus)
+        guard s == .ok, let ptr = outJson else {
+            throw SdxLlmError.nativeStatus(code: s, message: runtime.lastError())
+        }
+        defer { sdxLlmFree(runtime.handle, ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Render a chat prompt from a JSON message array or full chat context object.
+    public func renderChatPrompt(_ messagesOrContextJson: String, addGenerationPrompt: Bool = true) throws -> String {
+        var outPrompt: UnsafeMutablePointer<CChar>? = nil
+        let rawStatus = messagesOrContextJson.withCString { ctxC in
+            sdxLlmRenderChatPrompt(runtime.handle, handle, ctxC, addGenerationPrompt ? 1 : 0, &outPrompt)
+        }
+        let s = SdxLlmStatusCode.from(rawStatus)
+        guard s == .ok, let ptr = outPrompt else {
+            throw SdxLlmError.nativeStatus(code: s, message: runtime.lastError())
+        }
+        defer { sdxLlmFree(runtime.handle, ptr) }
+        return String(cString: ptr)
+    }
+
     // MARK: - Tokenization
 
     /// Encode `text` to token IDs.
@@ -380,6 +447,84 @@ public final class SdxLlmRuntime {
             throw SdxLlmError.nativeStatus(
                 code: .modelLoadFailed,
                 message: lastError())
+        }
+        return SdxLlmModel(runtime: self, handle: h)
+    }
+
+    /// Convert GGUF to canonical SDZ, compile/resolve for `targetProfile`, and return v6 JSON.
+    public func prepareGguf(
+        sourceGguf: String,
+        targetProfile: String,
+        cacheDirectory: String,
+        tokenizerPath: String? = nil,
+        optionsJson: String? = nil
+    ) throws -> String {
+        var outJson: UnsafeMutablePointer<CChar>? = nil
+        let rawStatus: sdx_llm_status_t = sourceGguf.withCString { srcC in
+            targetProfile.withCString { tgtC in
+                cacheDirectory.withCString { cacheC in
+                    let withTok: (UnsafePointer<CChar>?) -> sdx_llm_status_t = { tokC in
+                        optionsJson.flatMap { oj in
+                            oj.withCString { ojC in
+                                sdxLlmPrepareGguf(handle, srcC, tokC, tgtC, cacheC, ojC, &outJson)
+                            }
+                        } ?? sdxLlmPrepareGguf(handle, srcC, tokC, tgtC, cacheC, nil, &outJson)
+                    }
+                    return tokenizerPath.flatMap { tp in tp.withCString { withTok($0) } } ?? withTok(nil)
+                }
+            }
+        }
+        let s = SdxLlmStatusCode.from(rawStatus)
+        guard s == .ok, let ptr = outJson else {
+            throw SdxLlmError.nativeStatus(code: s, message: lastError())
+        }
+        defer { sdxLlmFree(handle, ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Resolve a cached canonical SDZ bundle for `targetProfile`.
+    public func resolveModelBundle(
+        sourceSdz: String,
+        targetProfile: String,
+        cacheDirectory: String
+    ) throws -> String {
+        var outJson: UnsafeMutablePointer<CChar>? = nil
+        let rawStatus = sourceSdz.withCString { srcC in
+            targetProfile.withCString { tgtC in
+                cacheDirectory.withCString { cacheC in
+                    sdxLlmResolveModelBundle(handle, srcC, tgtC, cacheC, &outJson)
+                }
+            }
+        }
+        let s = SdxLlmStatusCode.from(rawStatus)
+        guard s == .ok, let ptr = outJson else {
+            throw SdxLlmError.nativeStatus(code: s, message: lastError())
+        }
+        defer { sdxLlmFree(handle, ptr) }
+        return String(cString: ptr)
+    }
+
+    /// Open a compiled accelerator bundle through the shared SDX runtime.
+    public func loadCompiledModel(
+        bundlePath: String,
+        targetProfile: String,
+        tokenizerPath: String? = nil,
+        optionsJson: String? = nil
+    ) throws -> SdxLlmModel {
+        let modelHandle: OpaquePointer? = bundlePath.withCString { bpC in
+            targetProfile.withCString { tgtC in
+                let withTok: (UnsafePointer<CChar>?) -> OpaquePointer? = { tokC in
+                    optionsJson.flatMap { oj in
+                        oj.withCString { ojC in
+                            OpaquePointer(sdxLlmLoadCompiledModel(handle, bpC, tokC, tgtC, ojC))
+                        }
+                    } ?? OpaquePointer(sdxLlmLoadCompiledModel(handle, bpC, tokC, tgtC, nil))
+                }
+                return tokenizerPath.flatMap { tp in tp.withCString { withTok($0) } } ?? withTok(nil)
+            }
+        }
+        guard let h = modelHandle else {
+            throw SdxLlmError.nativeStatus(code: .modelLoadFailed, message: lastError())
         }
         return SdxLlmModel(runtime: self, handle: h)
     }

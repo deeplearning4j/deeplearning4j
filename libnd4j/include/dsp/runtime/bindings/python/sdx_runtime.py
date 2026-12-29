@@ -34,6 +34,8 @@ SDX_BACKEND_VULKAN = 11
 SDX_BACKEND_METAL = 12
 SDX_BACKEND_TPU = 13
 SDX_BACKEND_HEXAGON = 14
+SDX_BACKEND_OPENVINO = 15
+SDX_BACKEND_WEBGPU = 16
 
 SDX_DEVICE_HOST = 0
 SDX_DEVICE_CUDA = 1
@@ -755,6 +757,15 @@ class SdxRuntime:
         ]
         self._lib.sdxGetOutputTensor.restype = ctypes.c_int
 
+        if hasattr(self._lib, "sdxExportWebPlan"):
+            self._lib.sdxExportWebPlan.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+            ]
+            self._lib.sdxExportWebPlan.restype = ctypes.c_int
+
     def abi_version(self) -> int:
         return int(self._lib.sdxGetRuntimeAbiVersion())
 
@@ -1122,6 +1133,55 @@ class SdxContext:
         self.run(ordered_inputs, outputs, options=options)
         raw = self.execution_report()
         return ExecutionSummary._from_ctypes(raw)
+
+    def export_web_plan(
+        self,
+        output_dir: Union[str, os.PathLike],
+        *,
+        allow_f16: bool = False,
+        allow_subgroups: bool = False,
+    ) -> Path:
+        """Export this compiled, shaped context to a WebGPU SDWP v1 bundle directory."""
+        if not hasattr(self._runtime._lib, "sdxExportWebPlan"):
+            raise RuntimeError(
+                "Loaded SDX native library does not export sdxExportWebPlan; "
+                "rebuild libnd4j with WebGPU export support."
+            )
+        out_path = Path(output_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        status = self._runtime._lib.sdxExportWebPlan(
+            self._context_handle,
+            str(out_path).encode("utf-8"),
+            1 if allow_f16 else 0,
+            1 if allow_subgroups else 0,
+        )
+        self._runtime._raise_on_error(status, self._runtime._handles.runtime, "sdxExportWebPlan")
+        return out_path
+
+    def serve_web(
+        self,
+        *,
+        source_sdz: Optional[Union[str, os.PathLike]] = None,
+        host: str = "127.0.0.1",
+        port: int = 8080,
+        allow_f16: bool = False,
+        allow_subgroups: bool = False,
+        assets_dir: Optional[Union[str, os.PathLike]] = None,
+    ):
+        """Export this context, package with source_sdz weights, and start SdxWebRunner."""
+        try:
+            from .sdx_web_runner import SdxWebRunner
+        except ImportError:
+            from sdx_web_runner import SdxWebRunner  # type: ignore
+        return SdxWebRunner.serve_context(
+            self,
+            source_sdz=source_sdz,
+            host=host,
+            port=port,
+            allow_f16=allow_f16,
+            allow_subgroups=allow_subgroups,
+            assets_dir=assets_dir,
+        )
 
     def close(self) -> None:
         if self._context_handle:

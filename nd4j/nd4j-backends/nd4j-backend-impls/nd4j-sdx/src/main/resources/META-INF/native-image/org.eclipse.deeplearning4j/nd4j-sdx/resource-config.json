@@ -1,0 +1,18 @@
+{
+  "resources": {
+    "includes": [
+      {
+        "pattern": "\\Qorg/nd4j/dsp/runtime/web/index.html\\E"
+      },
+      {
+        "pattern": "\\Qorg/nd4j/dsp/runtime/web/sdx-web-host.js\\E"
+      },
+      {
+        "pattern": "\\Qorg/nd4j/dsp/runtime/web/pkg/sdx_web_runtime.js\\E"
+      },
+      {
+        "pattern": "\\Qorg/nd4j/dsp/runtime/web/pkg/sdx_web_runtime_bg.wasm\\E"
+      }
+    ]
+  }
+}

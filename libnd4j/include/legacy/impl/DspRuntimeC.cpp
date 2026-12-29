@@ -24,6 +24,8 @@
 #include <graph/DspDeviceDispatch.h>
 #include <graph/DspDiagnostics.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/ExecutionState.h>
+#include <graph/webgpu/WebPlanExporter.h>
 #include <graph/kernelspec/EmissionProbe.h>
 #include <graph/kernelspec/LaneEngineNames.h>
 
@@ -2612,3 +2614,51 @@ std::string modelCacheFingerprint(const sdx_model_t* model) {
 }  // namespace runtime
 }  // namespace dsp
 }  // namespace sd
+
+extern "C" sdx_status_t sdxExportWebPlan(
+    sdx_context_t* context,
+    const char* output_dir,
+    int32_t allow_f16,
+    int32_t allow_subgroups) {
+  if (context == nullptr || output_dir == nullptr || output_dir[0] == '\0') {
+    return SDX_STATUS_INVALID_ARGUMENT;
+  }
+  auto* plan = reinterpret_cast<sd::graph::NativeDynamicShapePlan*>(context->plan_handle);
+  if (plan == nullptr || context->graph_context == nullptr) {
+    setContextError(context, "sdxExportWebPlan: context has no compiled plan");
+    return SDX_STATUS_INVALID_ARGUMENT;
+  }
+  sd::NDArray** outputSlots = plan->getOutputSlots();
+  const auto* planDef = plan->getPlanDefinition();
+  const int totalOutputSlots = planDef != nullptr ? planDef->totalOutputSlots() : 0;
+  if (outputSlots == nullptr || totalOutputSlots <= 0) {
+    setContextError(context,
+                    "sdxExportWebPlan: plan has no populated outputSlots (run at least once first)");
+    return SDX_STATUS_EXECUTION_FAILED;
+  }
+
+  std::vector<sd::NDArray*> extInputs(static_cast<size_t>(std::max(0, context->plan_num_inputs)), nullptr);
+  for (int i = 0; i < context->plan_num_inputs; ++i) {
+    extInputs[static_cast<size_t>(i)] = context->graph_context->array(i);
+  }
+
+  sd::graph::WebPlanExportOptions opts;
+  opts.outputDirectory = output_dir;
+  if (context->model != nullptr) {
+    opts.sourceSdzPath = context->model->model_path;
+  }
+  opts.publicInputIndices = context->public_to_plan_input;
+  opts.requestedOutputNames = context->output_names;
+  opts.caps.shaderF16 = (allow_f16 != 0);
+  opts.caps.subgroups = (allow_subgroups != 0);
+
+  const sd::graph::WebPlanExportResult res = sd::graph::exportWebPlan(
+      plan, extInputs.empty() ? nullptr : extInputs.data(), static_cast<int>(extInputs.size()),
+      outputSlots, totalOutputSlots, opts);
+  if (!res.ok) {
+    setContextError(context, res.errorMessage);
+    return SDX_STATUS_EXECUTION_FAILED;
+  }
+  setContextError(context, "");
+  return SDX_STATUS_OK;
+}

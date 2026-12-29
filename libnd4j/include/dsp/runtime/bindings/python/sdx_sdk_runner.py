@@ -532,6 +532,14 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--disable-grpc", action="store_true", help="Disable gRPC server")
 
+    parser.add_argument("--web-model", help="Serve this WebGPU .sdz via the self-contained browser runner")
+    parser.add_argument("--web-export-dir", help="Package and serve this raw sdxExportWebPlan dir in the browser runner")
+    parser.add_argument("--web-source-sdz", help="Optional source .sdz with .sdnb weights for --web-export-dir")
+    parser.add_argument("--web-host", default="127.0.0.1", help="Browser runner bind address")
+    parser.add_argument("--web-port", type=int, default=8081, help="Browser runner bind port")
+    parser.add_argument("--web-assets-dir", help="Optional override directory for bundled sdx-web assets")
+    parser.add_argument("--web-open", action="store_true", help="Open the browser runner URL automatically")
+
     parser.add_argument("--log-level", default="INFO", help="Logging level (DEBUG, INFO, WARNING, ERROR)")
     return parser.parse_args()
 
@@ -540,8 +548,41 @@ def main() -> int:
     args = _parse_args()
     logging.basicConfig(level=getattr(logging, args.log_level.upper(), logging.INFO), format="%(asctime)s %(levelname)s %(message)s")
 
-    if args.disable_rest and args.disable_grpc:
+    has_web = bool(args.web_model or args.web_export_dir)
+    if args.disable_rest and args.disable_grpc and not has_web:
         raise SystemExit("At least one protocol must be enabled")
+
+    web_runner = None
+    if has_web:
+        from sdx_web_runner import SdxWebRunner
+        if args.web_export_dir:
+            web_runner = SdxWebRunner.serve_export(
+                args.web_export_dir,
+                source_sdz=args.web_source_sdz,
+                host=args.web_host,
+                port=args.web_port,
+                assets_dir=args.web_assets_dir,
+            )
+        else:
+            web_runner = SdxWebRunner(
+                args.web_model,
+                host=args.web_host,
+                port=args.web_port,
+                assets_dir=args.web_assets_dir,
+            )
+        logging.info("SDX WebGPU browser runner serving '%s' at %s", web_runner.model_path, web_runner.url)
+        if args.web_open:
+            web_runner.open_in_browser()
+
+    if args.disable_rest and args.disable_grpc:
+        try:
+            threading.Event().wait()
+        except KeyboardInterrupt:
+            logging.info("Shutting down SDX WebGPU browser runner")
+        finally:
+            if web_runner is not None:
+                web_runner.close()
+        return 0
 
     registry = SdxModelRegistry(
         library=args.library,
@@ -585,6 +626,8 @@ def main() -> int:
     except KeyboardInterrupt:
         logging.info("Shutting down SDX SDK runner")
     finally:
+        if web_runner is not None:
+            web_runner.close()
         if grpc_server is not None:
             grpc_server.stop(grace=2)
         registry.close()

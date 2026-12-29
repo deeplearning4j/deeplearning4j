@@ -15,6 +15,8 @@ from .sdx_runtime import (
     SDX_BACKEND_METAL,
     SDX_BACKEND_TPU,
     SDX_BACKEND_HEXAGON,
+    SDX_BACKEND_OPENVINO,
+    SDX_BACKEND_WEBGPU,
     SDX_DEVICE_HOST,
     SDX_DEVICE_CUDA,
     SDX_DEVICE_AMD,
@@ -45,4 +47,9 @@ from .sdx_llm import (
     vlm_extract,
     audio_transcribe,
     load_library,
+)
+from .sdx_web_runner import (
+    SdxWebRunner,
+    discover_web_assets_dir,
+    package_web_sdz,
 )

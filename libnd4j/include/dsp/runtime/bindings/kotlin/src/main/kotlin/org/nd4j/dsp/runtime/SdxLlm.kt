@@ -191,6 +191,32 @@ class KotlinSdxLlmRuntime private constructor(
         delegate.loadModel(modelPath, tokenizerPath, optionsJson)
     )
 
+    /** Convert GGUF to canonical SDZ, compile/resolve for [targetProfile], and return v6 JSON. */
+    fun prepareGguf(
+        sourceGguf: String,
+        targetProfile: String,
+        cacheDirectory: String,
+        tokenizerPath: String? = null,
+        optionsJson: String? = null,
+    ): String = delegate.prepareGguf(sourceGguf, tokenizerPath, targetProfile, cacheDirectory, optionsJson)
+
+    /** Resolve a cached canonical SDZ bundle for [targetProfile]. */
+    fun resolveModelBundle(
+        sourceSdz: String,
+        targetProfile: String,
+        cacheDirectory: String,
+    ): String = delegate.resolveModelBundle(sourceSdz, targetProfile, cacheDirectory)
+
+    /** Open a compiled accelerator bundle through the shared SDX runtime. */
+    fun loadCompiledModel(
+        bundlePath: String,
+        targetProfile: String,
+        tokenizerPath: String? = null,
+        optionsJson: String? = null,
+    ): KotlinSdxLlmModel = KotlinSdxLlmModel(
+        delegate.loadCompiledModel(bundlePath, tokenizerPath, targetProfile, optionsJson)
+    )
+
     /**
      * VLM document extraction (SmolDocling) — stateless, loads and releases per call.
      *
@@ -257,6 +283,31 @@ class KotlinSdxLlmRuntime private constructor(
          */
         fun generate(prompt: String, optionsJson: String? = null): String =
             delegate.generate(prompt, optionsJson)
+
+        /** Streaming text generation delivering UTF-8 chunks with optional cooperative cancellation. */
+        fun generateStreaming(
+            prompt: String,
+            optionsJson: String? = null,
+            onChunk: ((String) -> Unit)? = null,
+            shouldCancel: (() -> Boolean)? = null,
+        ): String = delegate.generateStreaming(
+            prompt,
+            optionsJson,
+            onChunk?.let { cb -> java.util.function.Consumer { cb(it) } },
+            shouldCancel?.let { cb -> java.util.function.BooleanSupplier { cb() } },
+        )
+
+        /** Structured model-owned chat generation returning normalized JSON. */
+        fun generateChat(requestJson: String, optionsJson: String? = null): String =
+            delegate.generateChat(requestJson, optionsJson)
+
+        /** Parse streamed assistant text using the model's chat/tool-call protocol. */
+        fun parseChatResult(requestJson: String, rawText: String): String =
+            delegate.parseChatResult(requestJson, rawText)
+
+        /** Render a chat prompt from a JSON message array or context object. */
+        fun renderChatPrompt(messagesOrContextJson: String, addGenerationPrompt: Boolean = true): String =
+            delegate.renderChatPrompt(messagesOrContextJson, addGenerationPrompt)
 
         // ── Stats + info ──────────────────────────────────────────────────────
 

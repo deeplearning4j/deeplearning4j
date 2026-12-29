@@ -119,7 +119,8 @@ public static final int
   SDX_BACKEND_METAL = 12,
   SDX_BACKEND_TPU = 13,
   SDX_BACKEND_HEXAGON = 14,
-  SDX_BACKEND_OPENVINO = 15;
+  SDX_BACKEND_OPENVINO = 15,
+  SDX_BACKEND_WEBGPU = 16;
 
 /** enum sdx_device_type_t */
 public static final int
@@ -830,6 +831,23 @@ public static native @Cast("sdx_status_t") int sdxGetOutputTensor(
     sdx_context_t context,
     @Cast("int32_t") int output_index,
     sdx_tensor_view_t out_tensor);
+
+/**
+ * Export a compiled, shaped context's NativeDynamicShapePlan to an executable
+ * WebAssembly + WebGPU SDWP v1 bundle directory ({@code plan.bin} +
+ * {@code artifacts/webgpu/*.spv}). Requires at least one prior sdxRun() so live
+ * shapes and output buffers are populated.
+ */
+public static native @Cast("sdx_status_t") int sdxExportWebPlan(
+    sdx_context_t context,
+    @Cast("const char*") BytePointer output_dir,
+    @Cast("int32_t") int allow_f16,
+    @Cast("int32_t") int allow_subgroups);
+public static native @Cast("sdx_status_t") int sdxExportWebPlan(
+    sdx_context_t context,
+    String output_dir,
+    @Cast("int32_t") int allow_f16,
+    @Cast("int32_t") int allow_subgroups);
 
 // #ifdef __cplusplus
 // #endif

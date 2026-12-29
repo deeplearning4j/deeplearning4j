@@ -64,6 +64,7 @@ public final class SdxRuntime implements AutoCloseable {
     public static final int SDX_BACKEND_TPU = SdxNative.SDX_BACKEND_TPU;
     public static final int SDX_BACKEND_HEXAGON = SdxNative.SDX_BACKEND_HEXAGON;
     public static final int SDX_BACKEND_OPENVINO = SdxNative.SDX_BACKEND_OPENVINO;
+    public static final int SDX_BACKEND_WEBGPU = SdxNative.SDX_BACKEND_WEBGPU;
 
     public static final int SDX_DEVICE_HOST = SdxNative.SDX_DEVICE_HOST;
     public static final int SDX_DEVICE_CUDA = SdxNative.SDX_DEVICE_CUDA;
@@ -742,6 +743,28 @@ public final class SdxRuntime implements AutoCloseable {
                 checkStatus(status, "sdxGetExecutionReport");
                 return ExecutionReport.fromNative(nativeReport);
             }
+        }
+
+        /**
+         * Export this compiled, shaped context's plan to a WebAssembly + WebGPU SDWP v1
+         * directory ({@code plan.bin} + {@code artifacts/webgpu/*.spv}).
+         * Requires at least one prior {@link #run} so live shapes and buffers are populated.
+         */
+        public synchronized void exportWebPlan(
+                String outputDir, boolean allowF16, boolean allowSubgroups) {
+            ensureContextOpen();
+            Objects.requireNonNull(outputDir, "outputDir");
+            checkStatus(
+                    SdxNative.sdxExportWebPlan(
+                            contextHandle,
+                            outputDir,
+                            allowF16 ? 1 : 0,
+                            allowSubgroups ? 1 : 0),
+                    "sdxExportWebPlan");
+        }
+
+        public synchronized void exportWebPlan(String outputDir) {
+            exportWebPlan(outputDir, false, false);
         }
 
         private void ensureContextOpen() {

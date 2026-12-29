@@ -154,7 +154,16 @@ impl std::error::Error for LlmError {}
 pub struct sdx_llm_runtime_t { _private: [u8; 0] }
 
 #[repr(C)]
+pub struct sdx_llm_isolate_t { _private: [u8; 0] }
+
+#[repr(C)]
 pub struct sdx_llm_model_t { _private: [u8; 0] }
+
+/// ABI version this Rust wrapper targets (`SDX_LLM_ABI_VERSION` in `sdx_llm_c.h`).
+pub const SDX_LLM_ABI_VERSION: i32 = 2;
+
+pub type SdxLlmChunkCallback = Option<unsafe extern "C" fn(chunk: *const c_char)>;
+pub type SdxLlmCancelCallback = Option<unsafe extern "C" fn() -> i32>;
 
 // ── FFI declarations ─────────────────────────────────────────────────────────
 
@@ -162,12 +171,41 @@ pub struct sdx_llm_model_t { _private: [u8; 0] }
 extern "C" {
     fn sdxLlmCreateRuntime() -> *mut sdx_llm_runtime_t;
     fn sdxLlmDestroyRuntime(runtime: *mut sdx_llm_runtime_t) -> c_int;
+    fn sdxLlmGetIsolate(runtime: *mut sdx_llm_runtime_t) -> *mut sdx_llm_isolate_t;
+    fn sdxLlmAttachThread(isolate: *mut sdx_llm_isolate_t) -> *mut sdx_llm_runtime_t;
+    fn sdxLlmDetachThread(runtime: *mut sdx_llm_runtime_t) -> c_int;
     fn sdxLlmAbiVersion(runtime: *mut sdx_llm_runtime_t) -> c_int;
+
+    fn sdxLlmPrepareGguf(
+        runtime: *mut sdx_llm_runtime_t,
+        source_gguf: *const c_char,
+        tokenizer_path: *const c_char,
+        target_profile: *const c_char,
+        cache_directory: *const c_char,
+        options_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> i32;
+
+    fn sdxLlmResolveModelBundle(
+        runtime: *mut sdx_llm_runtime_t,
+        source_sdz: *const c_char,
+        target_profile: *const c_char,
+        cache_directory: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> i32;
 
     fn sdxLlmLoadModel(
         runtime: *mut sdx_llm_runtime_t,
         model_path: *const c_char,
         tokenizer_path: *const c_char,
+        options_json: *const c_char,
+    ) -> *mut sdx_llm_model_t;
+
+    fn sdxLlmLoadCompiledModel(
+        runtime: *mut sdx_llm_runtime_t,
+        bundle_path: *const c_char,
+        tokenizer_path: *const c_char,
+        target_profile: *const c_char,
         options_json: *const c_char,
     ) -> *mut sdx_llm_model_t;
 
@@ -182,6 +220,40 @@ extern "C" {
         prompt: *const c_char,
         options_json: *const c_char,
         out_text: *mut *mut c_char,
+    ) -> i32;
+
+    fn sdxLlmGenerateStreaming(
+        runtime: *mut sdx_llm_runtime_t,
+        model: *mut sdx_llm_model_t,
+        prompt: *const c_char,
+        options_json: *const c_char,
+        on_chunk: SdxLlmChunkCallback,
+        should_cancel: SdxLlmCancelCallback,
+        out_text: *mut *mut c_char,
+    ) -> i32;
+
+    fn sdxLlmGenerateChat(
+        runtime: *mut sdx_llm_runtime_t,
+        model: *mut sdx_llm_model_t,
+        request_json: *const c_char,
+        options_json: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> i32;
+
+    fn sdxLlmParseChatResult(
+        runtime: *mut sdx_llm_runtime_t,
+        model: *mut sdx_llm_model_t,
+        request_json: *const c_char,
+        raw_text: *const c_char,
+        out_json: *mut *mut c_char,
+    ) -> i32;
+
+    fn sdxLlmRenderChatPrompt(
+        runtime: *mut sdx_llm_runtime_t,
+        model: *mut sdx_llm_model_t,
+        messages_or_context_json: *const c_char,
+        add_generation_prompt: i32,
+        out_prompt: *mut *mut c_char,
     ) -> i32;
 
     fn sdxLlmLastResultJson(
@@ -444,6 +516,77 @@ impl LlmRuntime {
         Ok(LlmModel { runtime: self.ptr, ptr: model_ptr })
     }
 
+    /// Convert GGUF to canonical SDZ, compile/resolve for `target_profile`, and return v6 JSON.
+    pub fn prepare_gguf(
+        &self,
+        source_gguf: impl AsRef<Path>,
+        target_profile: &str,
+        cache_directory: impl AsRef<Path>,
+        tokenizer_path: Option<&str>,
+        options_json: Option<&str>,
+    ) -> Result<String, LlmError> {
+        let c_src = to_cstring(&source_gguf.as_ref().to_string_lossy(), "source_gguf")?;
+        let c_tok = opt_cstring(tokenizer_path, "tokenizer_path")?;
+        let c_tgt = to_cstring(target_profile, "target_profile")?;
+        let c_cache = to_cstring(&cache_directory.as_ref().to_string_lossy(), "cache_directory")?;
+        let c_opts = opt_cstring(options_json, "options_json")?;
+        let mut out: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            sdxLlmPrepareGguf(
+                self.ptr, c_src.as_ptr(), raw_ptr(&c_tok), c_tgt.as_ptr(),
+                c_cache.as_ptr(), raw_ptr(&c_opts), &mut out,
+            )
+        };
+        check(status, self.ptr, "sdxLlmPrepareGguf")?;
+        Ok(unsafe { take_string(out, self.ptr) })
+    }
+
+    /// Resolve a cached canonical SDZ bundle for `target_profile`.
+    pub fn resolve_model_bundle(
+        &self,
+        source_sdz: impl AsRef<Path>,
+        target_profile: &str,
+        cache_directory: impl AsRef<Path>,
+    ) -> Result<String, LlmError> {
+        let c_src = to_cstring(&source_sdz.as_ref().to_string_lossy(), "source_sdz")?;
+        let c_tgt = to_cstring(target_profile, "target_profile")?;
+        let c_cache = to_cstring(&cache_directory.as_ref().to_string_lossy(), "cache_directory")?;
+        let mut out: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            sdxLlmResolveModelBundle(self.ptr, c_src.as_ptr(), c_tgt.as_ptr(), c_cache.as_ptr(), &mut out)
+        };
+        check(status, self.ptr, "sdxLlmResolveModelBundle")?;
+        Ok(unsafe { take_string(out, self.ptr) })
+    }
+
+    /// Open a compiled accelerator bundle through the shared SDX runtime.
+    pub fn load_compiled_model(
+        &self,
+        bundle_path: impl AsRef<Path>,
+        target_profile: &str,
+        tokenizer_path: Option<&str>,
+        options_json: Option<&str>,
+    ) -> Result<LlmModel, LlmError> {
+        let path_str = bundle_path.as_ref().to_string_lossy();
+        let c_bundle = to_cstring(&path_str, "bundle_path")?;
+        let c_tok = opt_cstring(tokenizer_path, "tokenizer_path")?;
+        let c_tgt = to_cstring(target_profile, "target_profile")?;
+        let c_opts = opt_cstring(options_json, "options_json")?;
+        let model_ptr = unsafe {
+            sdxLlmLoadCompiledModel(
+                self.ptr, c_bundle.as_ptr(), raw_ptr(&c_tok), c_tgt.as_ptr(), raw_ptr(&c_opts),
+            )
+        };
+        if model_ptr.is_null() {
+            return Err(LlmError::ModelLoad {
+                path: path_str.into_owned(),
+                status: StatusCode::ModelLoadFailed,
+                detail: last_error(self.ptr),
+            });
+        }
+        Ok(LlmModel { runtime: self.ptr, ptr: model_ptr })
+    }
+
     /// VLM document extraction (SmolDocling): image/PDF → doctags/markdown/text.
     ///
     /// Stateless — loads and releases the model per call.
@@ -562,6 +705,73 @@ impl LlmModel {
                 detail: last_error(self.runtime),
             });
         }
+        Ok(unsafe { take_string(out, self.runtime) })
+    }
+
+    /// Streaming text generation with raw C chunk/cancel callbacks.
+    pub fn generate_streaming_raw(
+        &self,
+        prompt: &str,
+        options_json: Option<&str>,
+        on_chunk: SdxLlmChunkCallback,
+        should_cancel: SdxLlmCancelCallback,
+    ) -> Result<String, LlmError> {
+        let c_prompt = to_cstring(prompt, "prompt")?;
+        let c_opts = opt_cstring(options_json, "options_json")?;
+        let mut out: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            sdxLlmGenerateStreaming(
+                self.runtime, self.ptr, c_prompt.as_ptr(), raw_ptr(&c_opts),
+                on_chunk, should_cancel, &mut out,
+            )
+        };
+        check(status, self.runtime, "sdxLlmGenerateStreaming")?;
+        Ok(unsafe { take_string(out, self.runtime) })
+    }
+
+    /// Structured model-owned chat generation returning normalized JSON.
+    pub fn generate_chat(
+        &self,
+        request_json: &str,
+        options_json: Option<&str>,
+    ) -> Result<String, LlmError> {
+        let c_req = to_cstring(request_json, "request_json")?;
+        let c_opts = opt_cstring(options_json, "options_json")?;
+        let mut out: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            sdxLlmGenerateChat(self.runtime, self.ptr, c_req.as_ptr(), raw_ptr(&c_opts), &mut out)
+        };
+        check(status, self.runtime, "sdxLlmGenerateChat")?;
+        Ok(unsafe { take_string(out, self.runtime) })
+    }
+
+    /// Decode streamed assistant text using the model's chat/tool-call protocol.
+    pub fn parse_chat_result(&self, request_json: &str, raw_text: &str) -> Result<String, LlmError> {
+        let c_req = to_cstring(request_json, "request_json")?;
+        let c_raw = to_cstring(raw_text, "raw_text")?;
+        let mut out: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            sdxLlmParseChatResult(self.runtime, self.ptr, c_req.as_ptr(), c_raw.as_ptr(), &mut out)
+        };
+        check(status, self.runtime, "sdxLlmParseChatResult")?;
+        Ok(unsafe { take_string(out, self.runtime) })
+    }
+
+    /// Render a chat prompt from a JSON message array or full chat context object.
+    pub fn render_chat_prompt(
+        &self,
+        messages_or_context_json: &str,
+        add_generation_prompt: bool,
+    ) -> Result<String, LlmError> {
+        let c_ctx = to_cstring(messages_or_context_json, "messages_or_context_json")?;
+        let mut out: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            sdxLlmRenderChatPrompt(
+                self.runtime, self.ptr, c_ctx.as_ptr(),
+                if add_generation_prompt { 1 } else { 0 }, &mut out,
+            )
+        };
+        check(status, self.runtime, "sdxLlmRenderChatPrompt")?;
         Ok(unsafe { take_string(out, self.runtime) })
     }
 

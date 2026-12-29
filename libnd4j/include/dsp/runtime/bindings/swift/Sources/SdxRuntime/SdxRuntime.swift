@@ -46,6 +46,8 @@ public enum SdxBackend: Int32, CustomStringConvertible {
     case metal      = 12
     case tpu        = 13
     case hexagon    = 14
+    case openVino   = 15
+    case webGpu     = 16
 
     public var description: String {
         switch self {
@@ -64,6 +66,8 @@ public enum SdxBackend: Int32, CustomStringConvertible {
         case .metal:       return "METAL"
         case .tpu:         return "TPU"
         case .hexagon:     return "HEXAGON"
+        case .openVino:    return "OPENVINO"
+        case .webGpu:      return "WEBGPU"
         }
     }
 }
@@ -911,6 +915,54 @@ public final class SdxContext {
         let count = numOutputs()
         guard count > 0 else { return [] }
         return (0..<count).map { outputName($0) }
+    }
+
+    // MARK: - WebGPU export
+
+    /// Export this compiled, shaped context to a WebAssembly + WebGPU SDWP v1
+    /// directory (`plan.bin` + `artifacts/webgpu/*.spv`). Requires at least one prior `run`.
+    public func exportWebPlan(
+        outputDir: String,
+        allowF16: Bool = false,
+        allowSubgroups: Bool = false
+    ) throws {
+        try FileManager.default.createDirectory(
+            atPath: outputDir,
+            withIntermediateDirectories: true
+        )
+        let status = outputDir.withCString { cDir in
+            sdxExportWebPlan(handle, cDir, allowF16 ? 1 : 0, allowSubgroups ? 1 : 0)
+        }
+        guard status == SDX_STATUS_OK else {
+            throw SdxError.nativeStatus(code: status, message: runtime.lastError())
+        }
+    }
+
+    /// Export this context, package it as a browser-ready `.sdz`, and start ``SdxWebRunner``.
+    public func serveWeb(
+        host: String = "127.0.0.1",
+        port: UInt16 = 8080,
+        allowF16: Bool = false,
+        allowSubgroups: Bool = false,
+        assetsDir: String? = nil
+    ) throws -> SdxWebRunner {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sdx-web-runner-\(UUID().uuidString)")
+        let exportDir = tmpDir.appendingPathComponent("export")
+        try exportWebPlan(
+            outputDir: exportDir.path,
+            allowF16: allowF16,
+            allowSubgroups: allowSubgroups
+        )
+        let outSdz = tmpDir.appendingPathComponent("model-web.sdz")
+        _ = try SdxWebRunner.packageWebSdz(exportDir: exportDir.path, outputSdz: outSdz.path)
+        return try SdxWebRunner(
+            modelSdz: outSdz.path,
+            host: host,
+            port: port,
+            assetsDir: assetsDir,
+            tempOwnedDir: tmpDir
+        )
     }
 
     // MARK: - Resource management

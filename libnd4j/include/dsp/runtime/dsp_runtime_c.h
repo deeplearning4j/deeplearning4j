@@ -86,7 +86,8 @@ typedef enum {
   SDX_BACKEND_METAL = 12,
   SDX_BACKEND_TPU = 13,
   SDX_BACKEND_HEXAGON = 14,
-  SDX_BACKEND_OPENVINO = 15
+  SDX_BACKEND_OPENVINO = 15,
+  SDX_BACKEND_WEBGPU = 16
 } sdx_backend_t;
 
 typedef enum {
@@ -531,6 +532,18 @@ SDX_API sdx_status_t sdxGetOutputTensor(
     sdx_context_t* context,
     int32_t output_index,
     sdx_tensor_view_t* out_tensor);
+
+/**
+ * Export a compiled, shaped context's NativeDynamicShapePlan to an executable
+ * WebAssembly + WebGPU SDWP v1 bundle directory (`plan.bin` +
+ * `artifacts/webgpu/*.spv`). Requires at least one prior sdxRun() so live
+ * shapes and output buffers are populated.
+ */
+SDX_API sdx_status_t sdxExportWebPlan(
+    sdx_context_t* context,
+    const char* output_dir,
+    int32_t allow_f16,
+    int32_t allow_subgroups);
 
 #ifdef __cplusplus
 }

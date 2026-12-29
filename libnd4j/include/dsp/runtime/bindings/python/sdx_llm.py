@@ -225,26 +225,59 @@ def _configure_prototypes(lib: ctypes.CDLL) -> None:
     pp_i32 = ctypes.POINTER(ctypes.POINTER(i32))
     p_i32 = ctypes.POINTER(i32)
 
-    # Runtime lifecycle
+    # Runtime lifecycle (ABI v2)
     lib.sdxLlmCreateRuntime.restype = vp
     lib.sdxLlmCreateRuntime.argtypes = []
 
     lib.sdxLlmDestroyRuntime.restype = cint
     lib.sdxLlmDestroyRuntime.argtypes = [vp]
 
+    lib.sdxLlmGetIsolate.restype = vp
+    lib.sdxLlmGetIsolate.argtypes = [vp]
+
+    lib.sdxLlmAttachThread.restype = vp
+    lib.sdxLlmAttachThread.argtypes = [vp]
+
+    lib.sdxLlmDetachThread.restype = cint
+    lib.sdxLlmDetachThread.argtypes = [vp]
+
     lib.sdxLlmAbiVersion.restype = cint
     lib.sdxLlmAbiVersion.argtypes = [vp]
+
+    # Canonical model preparation / resolution
+    lib.sdxLlmPrepareGguf.restype = i32
+    lib.sdxLlmPrepareGguf.argtypes = [vp, cp, cp, cp, cp, cp, pp_char]
+
+    lib.sdxLlmResolveModelBundle.restype = i32
+    lib.sdxLlmResolveModelBundle.argtypes = [vp, cp, cp, cp, pp_char]
 
     # Model lifecycle
     lib.sdxLlmLoadModel.restype = vp
     lib.sdxLlmLoadModel.argtypes = [vp, cp, cp, cp]
 
+    lib.sdxLlmLoadCompiledModel.restype = vp
+    lib.sdxLlmLoadCompiledModel.argtypes = [vp, cp, cp, cp, cp]
+
     lib.sdxLlmUnloadModel.restype = i32
     lib.sdxLlmUnloadModel.argtypes = [vp, vp]
 
-    # Generation
+    # Generation + chat
     lib.sdxLlmGenerate.restype = i32
     lib.sdxLlmGenerate.argtypes = [vp, vp, cp, cp, pp_char]
+
+    chunk_cb_t = ctypes.CFUNCTYPE(None, cp)
+    cancel_cb_t = ctypes.CFUNCTYPE(i32)
+    lib.sdxLlmGenerateStreaming.restype = i32
+    lib.sdxLlmGenerateStreaming.argtypes = [vp, vp, cp, cp, chunk_cb_t, cancel_cb_t, pp_char]
+
+    lib.sdxLlmGenerateChat.restype = i32
+    lib.sdxLlmGenerateChat.argtypes = [vp, vp, cp, cp, pp_char]
+
+    lib.sdxLlmParseChatResult.restype = i32
+    lib.sdxLlmParseChatResult.argtypes = [vp, vp, cp, cp, pp_char]
+
+    lib.sdxLlmRenderChatPrompt.restype = i32
+    lib.sdxLlmRenderChatPrompt.argtypes = [vp, vp, cp, i32, pp_char]
 
     lib.sdxLlmLastResultJson.restype = i32
     lib.sdxLlmLastResultJson.argtypes = [vp, vp, pp_char]
@@ -393,6 +426,79 @@ class SdxLlmRuntime:
             raise SdxLlmError("sdxLlmLoadModel", LlmStatus.MODEL_LOAD_FAILED, detail)
         return SdxLlmModel(self._lib, self._ptr, ctypes.c_void_p(model_ptr))
 
+    def prepare_gguf(
+        self,
+        source_gguf: str,
+        target_profile: str,
+        cache_directory: str,
+        tokenizer_path: Optional[str] = None,
+        options_json: Optional[str] = None,
+    ) -> str:
+        """Convert GGUF to canonical SDZ, compile/resolve for *target_profile*, return v6 JSON."""
+        _ensure_native_lib_dir()
+        out_ptr = ctypes.c_char_p(None)
+        status = self._lib.sdxLlmPrepareGguf(
+            self._ptr,
+            _enc(source_gguf),
+            _enc(tokenizer_path),
+            _enc(target_profile),
+            _enc(cache_directory),
+            _enc(options_json),
+            ctypes.byref(out_ptr),
+        )
+        _check(self._lib, self._ptr, status, "sdxLlmPrepareGguf")
+        if not out_ptr:
+            return ""
+        raw = out_ptr.value
+        text = raw.decode("utf-8", errors="replace") if raw else ""
+        self._lib.sdxLlmFree(self._ptr, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
+        return text
+
+    def resolve_model_bundle(
+        self,
+        source_sdz: str,
+        target_profile: str,
+        cache_directory: str,
+    ) -> str:
+        """Resolve a cached canonical SDZ bundle for *target_profile*."""
+        _ensure_native_lib_dir()
+        out_ptr = ctypes.c_char_p(None)
+        status = self._lib.sdxLlmResolveModelBundle(
+            self._ptr,
+            _enc(source_sdz),
+            _enc(target_profile),
+            _enc(cache_directory),
+            ctypes.byref(out_ptr),
+        )
+        _check(self._lib, self._ptr, status, "sdxLlmResolveModelBundle")
+        if not out_ptr:
+            return ""
+        raw = out_ptr.value
+        text = raw.decode("utf-8", errors="replace") if raw else ""
+        self._lib.sdxLlmFree(self._ptr, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
+        return text
+
+    def load_compiled_model(
+        self,
+        bundle_path: str,
+        target_profile: str,
+        tokenizer_path: Optional[str] = None,
+        options_json: Optional[str] = None,
+    ) -> "SdxLlmModel":
+        """Open a compiled accelerator bundle through the shared SDX runtime."""
+        _ensure_native_lib_dir()
+        model_ptr = self._lib.sdxLlmLoadCompiledModel(
+            self._ptr,
+            _enc(bundle_path),
+            _enc(tokenizer_path),
+            _enc(target_profile),
+            _enc(options_json),
+        )
+        if not model_ptr:
+            detail = _get_last_error(self._lib, self._ptr)
+            raise SdxLlmError("sdxLlmLoadCompiledModel", LlmStatus.MODEL_LOAD_FAILED, detail)
+        return SdxLlmModel(self._lib, self._ptr, ctypes.c_void_p(model_ptr))
+
     # ── Stateless VLM / audio helpers on the runtime ─────────────────────────
 
     def vlm_extract(
@@ -515,6 +621,82 @@ class SdxLlmModel:
         raw = out_ptr.value  # bytes or None; capture before free
         text = raw.decode("utf-8", errors="replace") if raw else ""
         # Free via the raw integer address so ctypes doesn't try to marshal the pointer.
+        self._lib.sdxLlmFree(self._rt, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
+        return text
+
+    def generate_streaming(
+        self,
+        prompt: str,
+        options_json: Optional[str] = None,
+        on_chunk=None,
+        should_cancel=None,
+    ) -> str:
+        """Streaming text generation delivering UTF-8 chunks with optional cancellation."""
+        chunk_cb_t = ctypes.CFUNCTYPE(None, ctypes.c_char_p)
+        cancel_cb_t = ctypes.CFUNCTYPE(ctypes.c_int32)
+        c_chunk = chunk_cb_t(lambda b: on_chunk(b.decode("utf-8", errors="replace")) if b else None) if on_chunk else chunk_cb_t(0)
+        c_cancel = cancel_cb_t(lambda: 1 if should_cancel() else 0) if should_cancel else cancel_cb_t(0)
+        out_ptr = ctypes.c_char_p(None)
+        status = self._lib.sdxLlmGenerateStreaming(
+            self._rt,
+            self._ptr,
+            _enc(prompt),
+            _enc(options_json),
+            c_chunk,
+            c_cancel,
+            ctypes.byref(out_ptr),
+        )
+        _check(self._lib, self._rt, status, "sdxLlmGenerateStreaming")
+        if not out_ptr:
+            return ""
+        raw = out_ptr.value
+        text = raw.decode("utf-8", errors="replace") if raw else ""
+        self._lib.sdxLlmFree(self._rt, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
+        return text
+
+    def generate_chat(self, request_json: str, options_json: Optional[str] = None) -> str:
+        """Structured model-owned chat generation returning normalized JSON."""
+        out_ptr = ctypes.c_char_p(None)
+        status = self._lib.sdxLlmGenerateChat(
+            self._rt, self._ptr, _enc(request_json), _enc(options_json), ctypes.byref(out_ptr)
+        )
+        _check(self._lib, self._rt, status, "sdxLlmGenerateChat")
+        if not out_ptr:
+            return ""
+        raw = out_ptr.value
+        text = raw.decode("utf-8", errors="replace") if raw else ""
+        self._lib.sdxLlmFree(self._rt, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
+        return text
+
+    def parse_chat_result(self, request_json: str, raw_text: str) -> str:
+        """Decode streamed assistant text using the model's chat/tool-call protocol."""
+        out_ptr = ctypes.c_char_p(None)
+        status = self._lib.sdxLlmParseChatResult(
+            self._rt, self._ptr, _enc(request_json), _enc(raw_text), ctypes.byref(out_ptr)
+        )
+        _check(self._lib, self._rt, status, "sdxLlmParseChatResult")
+        if not out_ptr:
+            return ""
+        raw = out_ptr.value
+        text = raw.decode("utf-8", errors="replace") if raw else ""
+        self._lib.sdxLlmFree(self._rt, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
+        return text
+
+    def render_chat_prompt(self, messages_or_context_json: str, add_generation_prompt: bool = True) -> str:
+        """Render a chat prompt from a JSON message array or full chat context object."""
+        out_ptr = ctypes.c_char_p(None)
+        status = self._lib.sdxLlmRenderChatPrompt(
+            self._rt,
+            self._ptr,
+            _enc(messages_or_context_json),
+            ctypes.c_int32(1 if add_generation_prompt else 0),
+            ctypes.byref(out_ptr),
+        )
+        _check(self._lib, self._rt, status, "sdxLlmRenderChatPrompt")
+        if not out_ptr:
+            return ""
+        raw = out_ptr.value
+        text = raw.decode("utf-8", errors="replace") if raw else ""
         self._lib.sdxLlmFree(self._rt, ctypes.c_void_p(ctypes.cast(out_ptr, ctypes.c_void_p).value))
         return text
 

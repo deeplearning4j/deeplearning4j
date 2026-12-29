@@ -43,6 +43,9 @@
 #[cfg(feature = "llm")]
 pub mod llm;
 
+/// Self-contained zero-dependency browser WebGPU + WebAssembly runner.
+pub mod web;
+
 use std::ffi::{CStr, CString};
 use std::fmt;
 use std::os::raw::{c_char, c_int, c_void};
@@ -51,6 +54,11 @@ use std::ptr;
 // ── ABI status code ─────────────────────────────────────────────────────────
 
 pub const SDX_STATUS_OK: i32 = 0;
+
+// ── Backend codes ────────────────────────────────────────────────────────────
+
+pub const SDX_BACKEND_OPENVINO: i32 = 15;
+pub const SDX_BACKEND_WEBGPU: i32 = 16;
 
 // ── GPU target codes ─────────────────────────────────────────────────────────
 
@@ -290,6 +298,12 @@ macro_rules! declare_sdx_ffi {
             context: *mut sdx_context_t,
             output_index: i32,
             out_tensor: *mut sdx_tensor_view_t,
+        ) -> c_int;
+        fn sdxExportWebPlan(
+            context: *mut sdx_context_t,
+            output_dir: *const c_char,
+            allow_f16: i32,
+            allow_subgroups: i32,
         ) -> c_int;
     };
 }
@@ -938,6 +952,60 @@ impl Context {
             "sdxGetExecutionReport",
         )?;
         Ok(report)
+    }
+
+    /// Export this compiled, shaped context's plan to a WebAssembly + WebGPU SDWP v1
+    /// directory (`plan.bin` + `artifacts/webgpu/*.spv`). Requires at least one prior run.
+    pub fn export_web_plan(
+        &self,
+        output_dir: impl AsRef<std::path::Path>,
+        allow_f16: bool,
+        allow_subgroups: bool,
+    ) -> Result<(), Error> {
+        let dir_str = output_dir.as_ref().to_string_lossy();
+        let c_dir = to_cstring(&dir_str, "output_dir")?;
+        check(
+            unsafe {
+                sdxExportWebPlan(
+                    self.ptr,
+                    c_dir.as_ptr(),
+                    if allow_f16 { 1 } else { 0 },
+                    if allow_subgroups { 1 } else { 0 },
+                )
+            },
+            self.runtime,
+            "sdxExportWebPlan",
+        )
+    }
+
+    /// Export this shaped context's plan, package it as a browser-ready `.sdz`,
+    /// and start the self-contained zero-dependency [`web::SdxWebRunner`].
+    pub fn serve_web(
+        &self,
+        host: &str,
+        port: u16,
+        allow_f16: bool,
+        allow_subgroups: bool,
+        assets_dir: Option<&std::path::Path>,
+    ) -> Result<web::SdxWebRunner, Error> {
+        let tmp = std::env::temp_dir().join(format!(
+            "sdx-web-ctx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let export_dir = tmp.join("export");
+        std::fs::create_dir_all(&export_dir).map_err(|e| Error::Run {
+            status: 6,
+            detail: format!("failed to create temp export dir: {e}"),
+        })?;
+        self.export_web_plan(&export_dir, allow_f16, allow_subgroups)?;
+        web::SdxWebRunner::serve_export(&export_dir, host, port, assets_dir).map_err(|e| Error::Run {
+            status: 6,
+            detail: format!("failed to start SdxWebRunner: {e}"),
+        })
     }
 }
 

@@ -82,11 +82,22 @@ class SdxAotContractTest {
         Set<String> javaNames = annotatedEntryPoints(javaApi);
         Set<String> headerNames = declaredHeaderFunctions(Files.readAllLines(LLM_HEADER));
 
-        assertEquals(21, javaNames.size(), "Unexpected Java C-entry-point count");
+        assertEquals(24, javaNames.size(), "Unexpected Java C-entry-point count");
         assertEquals(javaNames, headerNames,
                 "sdx_llm_c.h and SdxLlmCApi @CEntryPoint declarations diverged");
         assertEquals(javaIntegerValue(javaApi, "ABI_VERSION"),
                 integerValue(llmHeader, "SDX_LLM_ABI_VERSION"));
+
+        Path iosExports = SDX_AOT_ROOT.resolve("src/main/ios/sdx_ios_exports.txt");
+        Set<String> iosNames = new LinkedHashSet<>();
+        for (String line : Files.readAllLines(iosExports)) {
+            String trimmed = line.trim();
+            if (trimmed.startsWith("_")) {
+                iosNames.add(trimmed.substring(1));
+            }
+        }
+        assertEquals(javaNames, iosNames,
+                "sdx_ios_exports.txt and SdxLlmCApi @CEntryPoint declarations diverged");
 
         Map<String, Integer> javaStatuses = new LinkedHashMap<>();
         javaStatuses.put("OK", javaIntegerValue(javaApi, "OK"));
@@ -165,7 +176,7 @@ class SdxAotContractTest {
         String resolveMethod = sourceBetween(
                 Files.readString(PREPARER),
                 "static String resolve(",
-                "private static Path configureTemporaryDirectory(");
+                "static Path configureTemporaryDirectory(");
         Set<String> emitted = resultPutKeys(resolveMethod);
         assertTrue(emitted.containsAll(List.of(
                 "schema",
@@ -178,6 +189,56 @@ class SdxAotContractTest {
                 "compilerId",
                 "executionProvider"
         )), () -> "Resolved-bundle envelope is incomplete: " + emitted);
+    }
+
+    @Test
+    void sharedNativeImagePropertiesDoesNotHardcodeMobilePlatform() throws IOException {
+        Path props = SDX_AOT_ROOT.resolve(
+                "src/main/resources/META-INF/native-image/org.eclipse.deeplearning4j/sdx-aot/native-image.properties");
+        String content = Files.readString(props);
+        assertTrue(!content.contains("javacpp.platform=android-arm64"),
+                "Shared sdx-aot native-image.properties must not hardcode android-arm64 (breaks desktop -Pnative)");
+    }
+
+    @Test
+    void publicLanguageWrappersBindAbiV2CompiledSdxFunctions() throws IOException {
+        List<String> requiredV2Symbols = List.of(
+                "sdxLlmPrepareGguf",
+                "sdxLlmResolveModelBundle",
+                "sdxLlmLoadCompiledModel",
+                "sdxLlmGenerateStreaming",
+                "sdxLlmGenerateChat",
+                "sdxLlmParseChatResult",
+                "sdxLlmRenderChatPrompt"
+        );
+        Map<String, Path> wrappers = new LinkedHashMap<>();
+        wrappers.put("Java", PROJECT_ROOT.resolve(
+                "nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/src/main/java/org/nd4j/dsp/runtime/SdxLlm.java"));
+        wrappers.put("Python", PROJECT_ROOT.resolve(
+                "libnd4j/include/dsp/runtime/bindings/python/sdx_llm.py"));
+        wrappers.put("Rust", PROJECT_ROOT.resolve(
+                "libnd4j/include/dsp/runtime/bindings/rust/src/llm.rs"));
+        wrappers.put("C#", PROJECT_ROOT.resolve(
+                "libnd4j/include/dsp/runtime/bindings/csharp/SdxLlmRuntime.cs"));
+        wrappers.put("Swift", PROJECT_ROOT.resolve(
+                "libnd4j/include/dsp/runtime/bindings/swift/Sources/SdxLlm/SdxLlm.swift"));
+        for (Map.Entry<String, Path> entry : wrappers.entrySet()) {
+            String src = Files.readString(entry.getValue());
+            for (String sym : requiredV2Symbols) {
+                assertTrue(src.contains(sym),
+                        () -> entry.getKey() + " wrapper (" + entry.getValue() + ") is missing ABI v2 symbol: " + sym);
+            }
+        }
+        String javaSrc = Files.readString(wrappers.get("Java"));
+        assertEquals(2, javaIntegerValue(javaSrc, "SDX_LLM_ABI_VERSION"));
+        String csSrc = Files.readString(wrappers.get("C#"));
+        assertTrue(csSrc.contains("SDX_LLM_ABI_VERSION = 2"), "C# wrapper must target SDX_LLM_ABI_VERSION = 2");
+        String ktSrc = Files.readString(PROJECT_ROOT.resolve(
+                "libnd4j/include/dsp/runtime/bindings/kotlin/src/main/kotlin/org/nd4j/dsp/runtime/SdxLlm.kt"));
+        for (String method : List.of("prepareGguf", "resolveModelBundle", "loadCompiledModel",
+                "generateStreaming", "generateChat", "parseChatResult", "renderChatPrompt")) {
+            assertTrue(ktSrc.contains(method), () -> "Kotlin wrapper missing ABI v2 method: " + method);
+        }
     }
 
     private static Path locateProjectRoot() {

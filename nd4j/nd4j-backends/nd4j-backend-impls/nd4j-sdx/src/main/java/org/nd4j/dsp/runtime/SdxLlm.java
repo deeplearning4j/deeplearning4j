@@ -18,6 +18,7 @@
  */
 package org.nd4j.dsp.runtime;
 
+import com.sun.jna.Callback;
 import com.sun.jna.Library;
 import com.sun.jna.Native;
 import com.sun.jna.Pointer;
@@ -26,6 +27,8 @@ import com.sun.jna.ptr.PointerByReference;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Java wrapper for the SDX LLM C ABI ({@code sdx_llm_c.h}).
@@ -96,7 +99,7 @@ import java.nio.charset.StandardCharsets;
 public final class SdxLlm {
 
     /** ABI version this wrapper was written against ({@code sdx_llm_c.h}). */
-    public static final int SDX_LLM_ABI_VERSION = 1;
+    public static final int SDX_LLM_ABI_VERSION = 2;
 
     // ── Status codes (sdx_llm_status_t) ──────────────────────────────────────
 
@@ -121,14 +124,49 @@ public final class SdxLlm {
      */
     interface NativeApi extends Library {
 
+        /** Native callback receiving one UTF-8 chunk during {@link #sdxLlmGenerateStreaming}. */
+        interface ChunkCallback extends Callback {
+            void invoke(String chunk);
+        }
+
+        /** Native callback returning non-zero to cancel {@link #sdxLlmGenerateStreaming}. */
+        interface CancelCallback extends Callback {
+            int invoke();
+        }
+
         /** Creates a GraalVM isolate (runtime). Returns {@code null} on failure. */
         Pointer sdxLlmCreateRuntime();
 
         /** Tears down the runtime. All model handles become invalid. Returns 0 on success. */
         int sdxLlmDestroyRuntime(Pointer runtime);
 
+        /** Returns the owning GraalVM isolate for attaching worker threads. */
+        Pointer sdxLlmGetIsolate(Pointer runtime);
+
+        /** Attaches the current OS thread to an existing isolate. */
+        Pointer sdxLlmAttachThread(Pointer isolate);
+
+        /** Detaches a thread previously attached via {@link #sdxLlmAttachThread}. */
+        int sdxLlmDetachThread(Pointer runtime);
+
         /** Returns the ABI version compiled into the library. */
         int sdxLlmAbiVersion(Pointer runtime);
+
+        /** Converts GGUF into canonical SDZ and compiles/resolves the selected target profile. */
+        int sdxLlmPrepareGguf(Pointer runtime,
+                              String source_gguf,
+                              String tokenizer_path,
+                              String target_profile,
+                              String cache_directory,
+                              String options_json,
+                              PointerByReference out_json);
+
+        /** Resolves a canonical SDZ already present in the immutable target cache. */
+        int sdxLlmResolveModelBundle(Pointer runtime,
+                                     String source_sdz,
+                                     String target_profile,
+                                     String cache_directory,
+                                     PointerByReference out_json);
 
         /**
          * Loads a model and builds the generation pipeline. Returns {@code null} on failure.
@@ -145,6 +183,13 @@ public final class SdxLlm {
                                  String tokenizer_path,
                                  String options_json);
 
+        /** Loads a compiled accelerator bundle through the shared SDX runtime. */
+        Pointer sdxLlmLoadCompiledModel(Pointer runtime,
+                                        String bundle_path,
+                                        String tokenizer_path,
+                                        String target_profile,
+                                        String options_json);
+
         /** Unloads a model and releases associated resources. Returns 0 on success. */
         int sdxLlmUnloadModel(Pointer runtime, Pointer model);
 
@@ -160,6 +205,36 @@ public final class SdxLlm {
                            String prompt,
                            String options_json,
                            PointerByReference out_text);
+
+        /** Streaming text generation with chunk callback and cooperative cancellation. */
+        int sdxLlmGenerateStreaming(Pointer runtime,
+                                    Pointer model,
+                                    String prompt,
+                                    String options_json,
+                                    ChunkCallback on_chunk,
+                                    CancelCallback should_cancel,
+                                    PointerByReference out_text);
+
+        /** Structured model-owned chat generation (rendering + reasoning + tool-call decode). */
+        int sdxLlmGenerateChat(Pointer runtime,
+                               Pointer model,
+                               String request_json,
+                               String options_json,
+                               PointerByReference out_json);
+
+        /** Decodes streamed assistant text using the model's chat/tool-call protocol. */
+        int sdxLlmParseChatResult(Pointer runtime,
+                                  Pointer model,
+                                  String request_json,
+                                  String raw_text,
+                                  PointerByReference out_json);
+
+        /** Renders a chat prompt from a message array or context object. */
+        int sdxLlmRenderChatPrompt(Pointer runtime,
+                                   Pointer model,
+                                   String messages_or_context_json,
+                                   int add_generation_prompt,
+                                   PointerByReference out_prompt);
 
         /**
          * Returns a JSON string with stats for the most recent
@@ -389,6 +464,46 @@ public final class SdxLlm {
             return new Model(this, model);
         }
 
+        /** Convert GGUF to canonical SDZ, compile/resolve for {@code targetProfile}, and return v6 JSON. */
+        public String prepareGguf(String sourceGguf, String tokenizerPath,
+                                  String targetProfile, String cacheDirectory, String optionsJson) {
+            checkNotClosed();
+            PointerByReference outJson = new PointerByReference();
+            int status = api.sdxLlmPrepareGguf(handle, sourceGguf, tokenizerPath,
+                    targetProfile, cacheDirectory, optionsJson, outJson);
+            if (status != SDX_LLM_STATUS_OK) {
+                throw new IllegalStateException(
+                    "sdxLlmPrepareGguf failed (status=" + status + "): " + lastError());
+            }
+            return readAndFree(outJson.getValue());
+        }
+
+        /** Resolve a cached canonical SDZ bundle for {@code targetProfile}. */
+        public String resolveModelBundle(String sourceSdz, String targetProfile, String cacheDirectory) {
+            checkNotClosed();
+            PointerByReference outJson = new PointerByReference();
+            int status = api.sdxLlmResolveModelBundle(handle, sourceSdz, targetProfile, cacheDirectory, outJson);
+            if (status != SDX_LLM_STATUS_OK) {
+                throw new IllegalStateException(
+                    "sdxLlmResolveModelBundle failed (status=" + status + "): " + lastError());
+            }
+            return readAndFree(outJson.getValue());
+        }
+
+        /** Open a compiled accelerator bundle through the shared SDX runtime. */
+        public Model loadCompiledModel(String bundlePath, String tokenizerPath,
+                                       String targetProfile, String optionsJson) {
+            checkNotClosed();
+            Pointer model = api.sdxLlmLoadCompiledModel(handle, bundlePath, tokenizerPath, targetProfile, optionsJson);
+            if (model == null) {
+                throw new IllegalStateException(
+                    "sdxLlmLoadCompiledModel failed: " + lastError() +
+                    "\n  bundle_path=" + bundlePath +
+                    "\n  target_profile=" + targetProfile);
+            }
+            return new Model(this, model);
+        }
+
         /**
          * Returns the last error string from the native runtime, or an empty string.
          */
@@ -521,6 +636,67 @@ public final class SdxLlm {
                     "sdxLlmGenerate failed (status=" + status + "): " + runtime.lastError());
             }
             return runtime.readAndFree(outText.getValue());
+        }
+
+        /** Streaming text generation delivering UTF-8 chunks with optional cooperative cancellation. */
+        public String generateStreaming(String prompt, String optionsJson,
+                                        Consumer<String> onChunk, BooleanSupplier shouldCancel) {
+            checkNotClosed();
+            PointerByReference outText = new PointerByReference();
+            NativeApi.ChunkCallback chunkCb = onChunk == null ? null : chunk -> {
+                if (chunk != null) {
+                    onChunk.accept(chunk);
+                }
+            };
+            NativeApi.CancelCallback cancelCb = shouldCancel == null ? null
+                    : () -> shouldCancel.getAsBoolean() ? 1 : 0;
+            int status = runtime.api.sdxLlmGenerateStreaming(
+                    runtime.handle, modelHandle, prompt, optionsJson, chunkCb, cancelCb, outText);
+            if (status != SDX_LLM_STATUS_OK) {
+                throw new IllegalStateException(
+                    "sdxLlmGenerateStreaming failed (status=" + status + "): " + runtime.lastError());
+            }
+            return runtime.readAndFree(outText.getValue());
+        }
+
+        /** Structured model-owned chat generation returning normalized JSON. */
+        public String generateChat(String requestJson, String optionsJson) {
+            checkNotClosed();
+            PointerByReference outJson = new PointerByReference();
+            int status = runtime.api.sdxLlmGenerateChat(
+                    runtime.handle, modelHandle, requestJson, optionsJson, outJson);
+            if (status != SDX_LLM_STATUS_OK) {
+                throw new IllegalStateException(
+                    "sdxLlmGenerateChat failed (status=" + status + "): " + runtime.lastError());
+            }
+            return runtime.readAndFree(outJson.getValue());
+        }
+
+        /** Parse streamed assistant text using the model's chat/tool-call protocol. */
+        public String parseChatResult(String requestJson, String rawText) {
+            checkNotClosed();
+            PointerByReference outJson = new PointerByReference();
+            int status = runtime.api.sdxLlmParseChatResult(
+                    runtime.handle, modelHandle, requestJson, rawText, outJson);
+            if (status != SDX_LLM_STATUS_OK) {
+                throw new IllegalStateException(
+                    "sdxLlmParseChatResult failed (status=" + status + "): " + runtime.lastError());
+            }
+            return runtime.readAndFree(outJson.getValue());
+        }
+
+        /** Render a chat prompt from a JSON message array or full chat context object. */
+        public String renderChatPrompt(String messagesOrContextJson, boolean addGenerationPrompt) {
+            checkNotClosed();
+            PointerByReference outPrompt = new PointerByReference();
+            int status = runtime.api.sdxLlmRenderChatPrompt(
+                    runtime.handle, modelHandle, messagesOrContextJson,
+                    addGenerationPrompt ? 1 : 0, outPrompt);
+            if (status != SDX_LLM_STATUS_OK) {
+                throw new IllegalStateException(
+                    "sdxLlmRenderChatPrompt failed (status=" + status + "): " + runtime.lastError());
+            }
+            return runtime.readAndFree(outPrompt.getValue());
         }
 
         /**

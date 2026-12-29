@@ -2692,6 +2692,8 @@ set(SDX_RUNTIME_LANGUAGE_BINDINGS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/dsp/r
 # at staging time so the exported SDK is self-contained without duplicating
 # the source in the libnd4j tree.
 set(SDX_RUNTIME_JAVA_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/src/main/java")
+set(SDX_RUNTIME_JAVA_RESOURCES_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/src/main/resources")
+set(SDX_RUNTIME_WEB_ASSETS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/dsp/runtime/web/www")
 set(SDX_RUNTIME_SDK_DIR "${CMAKE_BINARY_DIR}/sdx-runtime-sdk" CACHE PATH
     "Output directory for staged SDX C runtime SDK artifacts")
 
@@ -2700,6 +2702,7 @@ if(TARGET ${SD_LIBRARY_NAME} AND EXISTS "${SDX_RUNTIME_HEADER}")
     set(_sdx_sdk_tokenizer_include_dir "${SDX_RUNTIME_SDK_DIR}/include/tokenizer")
     set(_sdx_sdk_lib_dir "${SDX_RUNTIME_SDK_DIR}/lib")
     set(_sdx_sdk_schema_dir "${SDX_RUNTIME_SDK_DIR}/share/dsp")
+    set(_sdx_sdk_web_dir "${SDX_RUNTIME_SDK_DIR}/share/sdx-web")
     set(_sdx_sdk_wrappers_dir "${SDX_RUNTIME_SDK_DIR}/wrappers")
     set(_sdx_schema_stage_cmds "")
     if(EXISTS "${SDX_RUNTIME_SCHEMA}")
@@ -2726,6 +2729,15 @@ if(TARGET ${SD_LIBRARY_NAME} AND EXISTS "${SDX_RUNTIME_HEADER}")
     if(EXISTS "${SDX_RUNTIME_JAVA_SRC_DIR}")
         list(APPEND _sdx_wrapper_stage_cmds
             COMMAND ${CMAKE_COMMAND} -E copy_directory "${SDX_RUNTIME_JAVA_SRC_DIR}" "${_sdx_sdk_wrappers_dir}/java/src/main/java")
+    endif()
+    if(EXISTS "${SDX_RUNTIME_JAVA_RESOURCES_DIR}")
+        list(APPEND _sdx_wrapper_stage_cmds
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${SDX_RUNTIME_JAVA_RESOURCES_DIR}" "${_sdx_sdk_wrappers_dir}/java/src/main/resources")
+    endif()
+    if(EXISTS "${SDX_RUNTIME_WEB_ASSETS_DIR}")
+        list(APPEND _sdx_wrapper_stage_cmds
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${_sdx_sdk_web_dir}"
+            COMMAND ${CMAKE_COMMAND} -E copy_directory "${SDX_RUNTIME_WEB_ASSETS_DIR}" "${_sdx_sdk_web_dir}")
     endif()
 
     # The tokenizer is built separately (Rust) so the portable runtime remains

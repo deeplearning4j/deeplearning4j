@@ -2,6 +2,7 @@ package org.nd4j.dsp.runtime
 
 import com.sun.jna.Memory
 import com.sun.jna.Pointer
+import java.nio.file.Path
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Domain enumerations — idiomatic Kotlin alternatives to bare Int constants.
@@ -27,7 +28,9 @@ enum class SdxBackend(val code: Int) {
     VULKAN(SdxRuntime.SDX_BACKEND_VULKAN),
     METAL(SdxRuntime.SDX_BACKEND_METAL),
     TPU(SdxRuntime.SDX_BACKEND_TPU),
-    HEXAGON(SdxRuntime.SDX_BACKEND_HEXAGON);
+    HEXAGON(SdxRuntime.SDX_BACKEND_HEXAGON),
+    OPENVINO(SdxRuntime.SDX_BACKEND_OPENVINO),
+    WEBGPU(SdxRuntime.SDX_BACKEND_WEBGPU);
 
     companion object {
         /** Returns the enum constant for [code], or null if unrecognised. */
@@ -615,6 +618,33 @@ class KotlinSdxRuntime private constructor(
                 strictSignature = strictSignature,
             )
         }
+
+        /**
+         * Exports this shaped context's compiled plan to a WebAssembly + WebGPU SDWP v1
+         * directory (`plan.bin` + `artifacts/webgpu/*.spv`). Requires at least one prior [run].
+         */
+        fun exportWebPlan(
+            outputDir: String,
+            allowF16: Boolean = false,
+            allowSubgroups: Boolean = false,
+        ): Unit = delegate.exportWebPlan(outputDir, allowF16, allowSubgroups)
+
+        /**
+         * Exports this context, packages it with optional [sourceSdz] `.sdnb` weights, and
+         * starts the self-contained browser WebGPU runner using bundled classpath assets.
+         */
+        fun serveWeb(
+            sourceSdz: Path? = null,
+            port: Int = 8080,
+            allowF16: Boolean = false,
+            allowSubgroups: Boolean = false,
+        ): SdxWebRunner = SdxWebRunner.serveContext(
+            delegate,
+            sourceSdz,
+            port,
+            allowF16,
+            allowSubgroups,
+        )
 
         override fun close(): Unit = delegate.close()
     }

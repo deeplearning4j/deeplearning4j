@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DL4J SDX WebGPU + WebAssembly Runner</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --ok: #34d399;
+      --err: #f87171;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f8fafc;
+        --panel: #ffffff;
+        --border: #cbd5e1;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #0284c7;
+        --ok: #059669;
+        --err: #dc2626;
+      }
+    }
+    body {
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      max-width: 960px;
+      margin: 2rem auto;
+      padding: 0 1.25rem;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    h1 { margin: 0 0 0.25rem; font-size: 1.5rem; }
+    .subtitle { color: var(--muted); margin: 0 0 1.25rem; font-size: 0.95rem; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 1rem 1.25rem;
+      margin-bottom: 1rem;
+    }
+    .row { display: flex; gap: 0.75rem; align-items: center; flex-wrap: wrap; }
+    button {
+      padding: 0.55rem 1.1rem;
+      font-size: 0.95rem;
+      font-weight: 600;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      cursor: pointer;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.secondary { background: transparent; color: var(--text); border-color: var(--border); }
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+      padding: 0.5rem 0.75rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .badge {
+      display: inline-block;
+      padding: 0.15rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--ok); border-color: var(--ok); }
+    .badge.err { color: var(--err); border-color: var(--err); }
+    pre {
+      background: rgba(15, 23, 42, 0.25);
+      border: 1px solid var(--border);
+      padding: 0.9rem 1rem;
+      border-radius: 8px;
+      overflow-x: auto;
+      font-size: 0.85rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <h1>DL4J SDX WebGPU + WebAssembly Runner</h1>
+  <p class="subtitle">
+    Self-contained browser runtime for SDX <code>.sdz</code> models (raw SPIR-V or pre-compiled WGSL + zero-copy <code>.sdnb</code> weights) executing directly on <code>navigator.gpu</code>.
+    <span id="gpuBadge" class="badge">Checking WebGPU...</span>
+  </p>
+
+  <div class="card">
+    <div class="row">
+      <input id="modelUrl" type="text" placeholder="/model.sdz" value="/model.sdz" />
+      <button id="loadUrlBtn" class="secondary">Load URL</button>
+      <input id="sdzFile" type="file" accept=".sdz,.zip" />
+      <button id="runBtn" disabled>Run on WebGPU</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <strong>Status &amp; Output</strong>
+    <pre id="status">Initializing...</pre>
+  </div>
+
+  <script type="module" src="./sdx-web-host.js"></script>
+</body>
+</html>
