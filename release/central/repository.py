@@ -266,7 +266,13 @@ def _write_split_jar(
             out_info = zipfile.ZipInfo(info.filename, date_time=SPLIT_ZIP_DATE)
             out_info.compress_type = zipfile.ZIP_DEFLATED
             out_info.external_attr = info.external_attr
-            with source_archive.open(info, "r") as reader, target.open(out_info, "w") as writer:
+            force_zip64 = (
+                info.file_size >= zipfile.ZIP64_LIMIT
+                or info.compress_size >= zipfile.ZIP64_LIMIT
+            )
+            with source_archive.open(info, "r") as reader, target.open(
+                out_info, "w", force_zip64=force_zip64
+            ) as writer:
                 shutil.copyfileobj(reader, writer, length=4 * 1024 * 1024)
         for extra_name, payload in sorted((extra_entries or {}).items()):
             extra_info = zipfile.ZipInfo(extra_name, date_time=SPLIT_ZIP_DATE)
@@ -341,7 +347,9 @@ def _chunk_oversized_primary_binary(
                     target.writestr(manifest_info, SPLIT_MANIFEST)
                     out_info = zipfile.ZipInfo(chunk_entry, date_time=SPLIT_ZIP_DATE)
                     out_info.compress_type = zipfile.ZIP_DEFLATED
-                    with target.open(out_info, "w") as writer:
+                    with target.open(
+                        out_info, "w", force_zip64=remaining >= zipfile.ZIP64_LIMIT
+                    ) as writer:
                         left = remaining
                         while left > 0:
                             buf = reader.read(min(4 * 1024 * 1024, left))

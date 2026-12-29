@@ -905,6 +905,53 @@ class OversizedClassifierSplitTests(unittest.TestCase):
             self.assertEqual(rng_payload, reassembled)
             self.assertEqual(overflow_payload, all_entries[prefix + "libMLIR.so"])
 
+    def test_split_jar_enables_zip64_when_entry_exceeds_zip64_limit(self):
+        version = "1.0.0-SNAPSHOT"
+        prefix = "org/nd4j/linalg/jcublas/bindings/linux-x86_64-compile/"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            jar_dir = root / "org/eclipse/deeplearning4j/nd4j-cuda-12.6" / version
+            primary_jar = jar_dir / f"nd4j-cuda-12.6-{version}-linux-x86_64-compile.jar"
+            large_primary = b"".join(hashlib.sha256(f"zip64-{i}".encode()).digest() for i in range(300))
+            overflow_payload = b"".join(hashlib.sha256(f"overflow-{i}".encode()).digest() for i in range(40))
+            with mock.patch.object(zipfile, "ZIP64_LIMIT", 4096):
+                primary_jar.parent.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(primary_jar, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for name, payload in (
+                        (prefix + "shared-runtime-manifest.txt", b"# nd4j-shared-runtime-manifest-v1\n# runtime-count=1\nlibMLIR.so\n"),
+                        (prefix + "libjnind4jcuda.so", b"jni-bridge"),
+                        (prefix + "libnd4jcuda.so", large_primary),
+                        (prefix + "libMLIR.so", overflow_payload),
+                    ):
+                        info = zipfile.ZipInfo(name, date_time=(2026, 1, 1, 0, 0, 0))
+                        info.compress_type = zipfile.ZIP_DEFLATED
+                        with zf.open(info, "w", force_zip64=len(payload) >= zipfile.ZIP64_LIMIT) as writer:
+                            writer.write(payload)
+
+                rel = primary_jar.relative_to(root).as_posix()
+                ownership = {rel: ["worker-cuda-12-6"]}
+                records = repository.split_oversized_classifier_jars(
+                    root,
+                    ownership,
+                    max_artifact_bytes=4000,
+                    part_target_bytes=3000,
+                )
+            self.assertEqual(1, len(records))
+            self.assertLessEqual(primary_jar.stat().st_size, 4000)
+            with zipfile.ZipFile(primary_jar, "r") as zf:
+                manifest_text = zf.read(prefix + repository.SPLIT_BINARY_MANIFEST_NAME).decode("utf-8")
+            chunk_line = next(line for line in manifest_text.splitlines() if line.startswith("libnd4jcuda.so|"))
+            chunk_names = chunk_line.split("|chunks=", 1)[1].split(",")
+            all_entries = {}
+            for archive_path in [primary_jar, *(root / p["path"] for p in records[0]["parts"])]:
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir() or info.filename.startswith("META-INF/"):
+                            continue
+                        all_entries[info.filename] = zf.read(info.filename)
+            self.assertEqual(large_primary, b"".join(all_entries[prefix + name] for name in chunk_names))
+            self.assertEqual(overflow_payload, all_entries[prefix + "libMLIR.so"])
+
 
 if __name__ == "__main__":
     unittest.main()
