@@ -2156,6 +2156,41 @@ DECLARE_CUSTOM_OP(gdp_prepare_inputs, 5, 5, false, -2, -2);
 DECLARE_CUSTOM_OP(gdp_gated_rms_norm, 3, 1, false, -2, -2);
 #endif
 
+/**
+ * grouped_rms_norm - Fused per-stream grouped RMSNorm over [..., hc * D] with per-stream weight [hc * D].
+ * Normalizes each contiguous D-element slice in FP32 and scales by weight[s*D + d], writing in outDtype.
+ * Inputs: 0 x [..., hc * D], 1 weight (hc * D elements).
+ * Output: 0 out [..., hc * D] in outDtype (iArg 1: 0=x dtype, 1=FLOAT32, 2=HALF, 3=BFLOAT16).
+ * I args: 0 hc (>= 1), 1 outDtypeCode (default 0).
+ * T args: 0 eps (default 1e-5).
+ */
+#if NOT_EXCLUDED(OP_grouped_rms_norm)
+DECLARE_CUSTOM_OP(grouped_rms_norm, 2, 1, false, -2, -2);
+#endif
+
+/**
+ * hc_gated_mean - Fused Qwen4 Gated Hyper-Connections sigmoid-gated stream mean.
+ * Computes out[..., d] = (1 / hc) * sum_{s=0..hc-1} xn[..., s*D + d] * sigmoid(gate[..., s*D + d]) in FP32.
+ * Inputs: 0 xn [..., hc * D], 1 gate [..., hc * D].
+ * Output: 0 out [..., D] in outDtype (iArg 1: 0=xn dtype, 1=FLOAT32, 2=HALF, 3=BFLOAT16).
+ * I args: 0 hc (>= 1), 1 outDtypeCode (default 0).
+ */
+#if NOT_EXCLUDED(OP_hc_gated_mean)
+DECLARE_CUSTOM_OP(hc_gated_mean, 2, 1, false, 0, -2);
+#endif
+
+/**
+ * hc_combine - Fused Qwen4 Gated Hyper-Connections residual stream combine.
+ * Computes out[..., s*D + d] = residual[..., s*D + d] + w_s * blockOut[..., d] in FP32,
+ * where w_s = 2 * sigmoid(inject[..., s]) when optional input 2 (inject [..., hc]) is present, else 1.
+ * Inputs: 0 residual [..., hc * D], 1 blockOut [..., D], optional 2 inject [..., hc].
+ * Output: 0 out [..., hc * D] in outDtype (iArg 1: 0=residual dtype, 1=FLOAT32, 2=HALF, 3=BFLOAT16).
+ * I args: 0 hc (>= 1), 1 outDtypeCode (default 0).
+ */
+#if NOT_EXCLUDED(OP_hc_combine)
+DECLARE_CUSTOM_OP(hc_combine, 2, 1, false, 0, -2);
+#endif
+
 // ── GLU-family gated activations: out = act(x[...,:D/2]) * x[...,D/2:] ──
 // (implementations in generic/nn/llm_composed_ops.cpp)
 #if NOT_EXCLUDED(OP_swiglu)

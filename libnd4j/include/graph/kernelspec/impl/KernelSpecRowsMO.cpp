@@ -587,6 +587,43 @@ bool registerMORows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
+#if NOT_EXCLUDED(OP_grouped_rms_norm)
+  require(KernelSpecBuilder("grouped_rms_norm")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(2)
+              .iArgDefault("hc", 0, 2)
+              .iArgDefault("outDtypeCode", 1, 0)
+              .sampleTArgs({1e-5})
+              .sampleInputShapes({{1, 2, 8}, {8}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_hc_gated_mean)
+  require(KernelSpecBuilder("hc_gated_mean")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(2)
+              .iArgDefault("hc", 0, 2)
+              .iArgDefault("outDtypeCode", 1, 0)
+              .sampleInputShapes({{1, 2, 8}, {1, 2, 8}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_hc_combine)
+  require(KernelSpecBuilder("hc_combine")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(2)
+              .iArgDefault("hc", 0, 2)
+              .iArgDefault("outDtypeCode", 1, 0)
+              .sampleInputShapes({{1, 2, 8}, {1, 2, 4}})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_per_layer_embedding)
   // per_layer_embedding.cpp:50-111, helpers/cpu/per_layer_embedding.cpp:38-101, helpers/cuda/per_layer_embedding.cu:
   // hiddenStates [B, S, D], pleWeight [V, D] of hidden's dtype, tokenIds [B, S] INT32 / INT64, the output hidden's

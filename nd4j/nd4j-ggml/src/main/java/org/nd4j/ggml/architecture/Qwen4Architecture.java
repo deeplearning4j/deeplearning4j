@@ -31,6 +31,9 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GroupedRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.HcCombine;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.HcGatedMean;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -632,6 +635,28 @@ public class Qwen4Architecture extends LLaMAArchitecture {
     }
 
     /**
+     * Fused grouped RMSNorm over {@code [B, S, hc * D]}: normalizes each contiguous {@code D}-element
+     * stream in FP32, scales by {@code w[hc * D]}, and writes {@code [B, S, hc * D]} directly in {@code outDtype}.
+     */
+    protected SDVariable buildGroupedRmsNormFlat(SameDiff sd, SDVariable xFlat, String namePrefix,
+                                                 String weightKey, Map<String, INDArray> weights,
+                                                 int hc, int hiddenSize, double eps, DataType outDtype) {
+        INDArray wArr = weights.get(weightKey);
+        if (wArr == null) {
+            throw new IllegalStateException("Missing grouped RMSNorm weight: " + weightKey);
+        }
+        long expectedLen = (long) hc * hiddenSize;
+        if (wArr.length() != expectedLen) {
+            throw new IllegalArgumentException("Grouped RMSNorm weight " + weightKey
+                    + " has " + wArr.length() + " elements, expected " + expectedLen);
+        }
+        INDArray wFlat = wArr.rank() == 1 ? wArr : wArr.reshape(expectedLen);
+        SDVariable wVar = sd.var(namePrefix + ".weight", wFlat);
+        SDVariable normed = new GroupedRmsNorm(sd, xFlat, wVar, hc, eps, outDtype).outputVariable();
+        return sd.updateVariableNameAndReference(normed, namePrefix + "_out");
+    }
+
+    /**
      * Grouped RMSNorm over {@code [B, S, hc * D]} reshaped to {@code [B, S, hc, D]}:
      * normalizes along the last axis {@code D} in FP32 and scales each stream with {@code w[hc, D]}.
      * Returns {@code [B, S, hc, D]} in FP32 accumulation dtype.
@@ -639,32 +664,13 @@ public class Qwen4Architecture extends LLaMAArchitecture {
     protected SDVariable buildGroupedRmsNorm4d(SameDiff sd, SDVariable xFlat, String namePrefix,
                                                String weightKey, Map<String, INDArray> weights,
                                                int hc, int hiddenSize, double eps) {
-        INDArray wArr = weights.get(weightKey);
-        if (wArr == null) {
-            throw new IllegalStateException("Missing grouped RMSNorm weight: " + weightKey);
-        }
-        if (wArr.length() != (long) hc * hiddenSize) {
-            throw new IllegalArgumentException("Grouped RMSNorm weight " + weightKey
-                    + " has " + wArr.length() + " elements, expected " + ((long) hc * hiddenSize));
-        }
+        SDVariable normedFlat = buildGroupedRmsNormFlat(sd, xFlat, namePrefix, weightKey, weights,
+                hc, hiddenSize, eps, DataType.FLOAT);
         SDVariable batchSize = sd.sizeAt(xFlat, 0);
         SDVariable seqLen = sd.sizeAt(xFlat, 1);
         SDVariable hcConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hc));
         SDVariable dConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hiddenSize));
-
-        SDVariable x4d = sd.reshape(namePrefix + "_4d", xFlat, sd.stack(0, batchSize, seqLen, hcConst, dConst));
-        SDVariable x4dAccum = GGMLDTypePolicy.castForAccumulation(x4d, namePrefix + "_accum");
-
-        String unitGammaName = "shared_rms_unit_gamma_" + hiddenSize;
-        SDVariable unitGamma = sd.hasVariable(unitGammaName)
-                ? sd.getVariable(unitGammaName)
-                : sd.constant(unitGammaName, Nd4j.ones(DataType.FLOAT, hiddenSize));
-        SDVariable normed = sd.nn().rmsNorm(namePrefix + "_unit", x4dAccum, unitGamma, eps);
-
-        INDArray wReshaped = wArr.reshape(1, 1, hc, hiddenSize);
-        SDVariable wVar = sd.var(namePrefix + ".weight", wReshaped);
-        SDVariable wAccum = GGMLDTypePolicy.castForAccumulation(wVar, namePrefix + "_w_accum");
-        return normed.mul(namePrefix + "_scaled", wAccum);
+        return sd.reshape(namePrefix + "_scaled", normedFlat, sd.stack(0, batchSize, seqLen, hcConst, dConst));
     }
 
     private HcMixResult buildHcMix(SameDiff sd, SDVariable xFlat, String namePrefix,
@@ -673,20 +679,9 @@ public class Qwen4Architecture extends LLaMAArchitecture {
                                    ArchitectureConfig config, Map<String, INDArray> weights, DataType dtype) {
         int hc = Math.max(1, config.getHyperConnectionCount());
         int hiddenSize = config.getHiddenSize();
-        int hcDim = hc * hiddenSize;
 
-        SDVariable xn4dAccum = buildGroupedRmsNorm4d(sd, xFlat, namePrefix + "_norm",
-                normKey, weights, hc, hiddenSize, config.getLayerNormEpsilon());
-
-        SDVariable batchSize = sd.sizeAt(xFlat, 0);
-        SDVariable seqLen = sd.sizeAt(xFlat, 1);
-        SDVariable hcConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hc));
-        SDVariable dConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hiddenSize));
-        SDVariable hcDimConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hcDim));
-
-        SDVariable xnFlatAccum = sd.reshape(namePrefix + "_xn_flat_accum", xn4dAccum,
-                sd.stack(0, batchSize, seqLen, hcDimConst));
-        SDVariable xnFlat = GGMLDTypePolicy.castTo(xnFlatAccum, namePrefix + "_xn_flat", dtype);
+        SDVariable xnFlat = buildGroupedRmsNormFlat(sd, xFlat, namePrefix + "_norm",
+                normKey, weights, hc, hiddenSize, config.getLayerNormEpsilon(), dtype);
 
         double invHc = 1.0 / (double) hc;
         SDVariable lo;
@@ -737,13 +732,8 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         SDVariable wUpVar = sd.var(namePrefix + ".up.weight", wUp);
         SDVariable gateFlat = QuantizedLinear.matMulFloatOutput(
                 sd, namePrefix + "_gate_raw", loActDtype, wUpVar, weights, upKey, dtype);
-        SDVariable gateSig = sd.nn.sigmoid(namePrefix + "_gate_sig", gateFlat);
-        SDVariable gate4d = sd.reshape(namePrefix + "_gate_4d", gateSig,
-                sd.stack(0, batchSize, seqLen, hcConst, dConst));
-
-        SDVariable mixedAccum = xn4dAccum.mul(namePrefix + "_gated_4d", gate4d)
-                .mean(namePrefix + "_mixed_accum", false, 2);
-        SDVariable mixed = GGMLDTypePolicy.castTo(mixedAccum, namePrefix + "_mixed", dtype);
+        SDVariable mixed = new HcGatedMean(sd, xnFlat, gateFlat, hc, dtype).outputVariable();
+        sd.updateVariableNameAndReference(mixed, namePrefix + "_mixed");
         return new HcMixResult(mixed, inject);
     }
 
@@ -751,36 +741,8 @@ public class Qwen4Architecture extends LLaMAArchitecture {
                                       SDVariable inject, String outName,
                                       ArchitectureConfig config, DataType dtype) {
         int hc = Math.max(1, config.getHyperConnectionCount());
-        int hiddenSize = config.getHiddenSize();
-        int hcDim = hc * hiddenSize;
-
-        SDVariable batchSize = sd.sizeAt(residualFlat, 0);
-        SDVariable seqLen = sd.sizeAt(residualFlat, 1);
-        SDVariable hcConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hc));
-        SDVariable oneConst = sd.constant(Nd4j.scalar(DataType.INT64, 1L));
-        SDVariable dConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hiddenSize));
-        SDVariable hcDimConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) hcDim));
-
-        SDVariable res4d = GGMLDTypePolicy.castForAccumulation(
-                sd.reshape(outName + "_res_4d", residualFlat, sd.stack(0, batchSize, seqLen, hcConst, dConst)),
-                outName + "_res_accum");
-        SDVariable block4d = GGMLDTypePolicy.castForAccumulation(
-                sd.reshape(outName + "_blk_4d", blockOut, sd.stack(0, batchSize, seqLen, oneConst, dConst)),
-                outName + "_blk_accum");
-
-        SDVariable delta;
-        if (inject != null) {
-            SDVariable w = sd.nn.sigmoid(outName + "_inj_sig", inject).mul(outName + "_inj_scale", 2.0);
-            SDVariable w4d = sd.reshape(outName + "_inj_4d", w,
-                    sd.stack(0, batchSize, seqLen, hcConst, oneConst));
-            delta = block4d.mul(outName + "_scaled_blk", w4d);
-        } else {
-            delta = block4d;
-        }
-        SDVariable combined4d = res4d.add(outName + "_add_4d", delta);
-        SDVariable combinedFlat = sd.reshape(outName + "_flat_accum", combined4d,
-                sd.stack(0, batchSize, seqLen, hcDimConst));
-        return GGMLDTypePolicy.castTo(combinedFlat, outName, dtype);
+        SDVariable combined = new HcCombine(sd, residualFlat, blockOut, inject, hc, dtype).outputVariable();
+        return sd.updateVariableNameAndReference(combined, outName);
     }
 
     // ========================================================================
@@ -891,11 +853,9 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         SDVariable gatedFlat = GGMLDTypePolicy.castTo(gatedFlatAccum, "ple_gated_flat_" + layerIdx, dtype);
 
         // Grouped RMSNorm before dilated causal depthwise Conv1d
-        SDVariable normConv4d = buildGroupedRmsNorm4d(sd, gatedFlat, plePrefix + "norm_conv",
-                prefix + ".ple_norm_conv.weight", weights, hc, hiddenSize, config.getLayerNormEpsilon());
-        SDVariable convIn = GGMLDTypePolicy.castTo(
-                sd.reshape("ple_conv_in_accum_" + layerIdx, normConv4d, sd.stack(0, batchSize, seqLen, hcDimConst)),
-                "ple_conv_in_" + layerIdx, dtype);
+        SDVariable convIn = buildGroupedRmsNormFlat(sd, gatedFlat, plePrefix + "norm_conv",
+                prefix + ".ple_norm_conv.weight", weights, hc, hiddenSize, config.getLayerNormEpsilon(), dtype);
+        sd.updateVariableNameAndReference(convIn, "ple_conv_in_" + layerIdx);
 
         INDArray wConvArr = weights.get(prefix + ".ple_conv1d.weight");
         if (wConvArr != null && wConvArr.dataType() != dtype) {

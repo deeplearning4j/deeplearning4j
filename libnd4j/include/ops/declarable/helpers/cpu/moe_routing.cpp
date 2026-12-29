@@ -1218,6 +1218,145 @@ void gdpGatedRmsNorm(LaunchContext* context, NDArray* gdrOut, NDArray* gateLin,
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Public: groupedRmsNorm (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void groupedRmsNorm(LaunchContext* context, NDArray* x, NDArray* weight,
+                    NDArray* output, int hc, float eps) {
+    (void)context;
+    const LongType hcD = x->sizeAt(-1);
+    if (hc <= 0 || hcD <= 0 || (hcD % hc) != 0) return;
+    const LongType D = hcD / hc;
+    const LongType numTokens = x->lengthOf() / hcD;
+    const LongType totalRows = numTokens * hc;
+    if (totalRows <= 0) return;
+
+    NDArray::preparePrimaryUse({output}, {x, weight});
+    const void* xBuf = x->buffer();
+    const void* wBuf = weight->buffer();
+    void* outBuf = output->buffer();
+    const DataType xDt = x->dataType();
+    const DataType wDt = weight->dataType();
+    const DataType outDt = output->dataType();
+
+    moeRunSpinOrParallel_(totalRows, totalRows * D * 2, [&](LongType start, LongType stop) {
+        std::vector<float> row(static_cast<size_t>(D));
+        for (LongType r = start; r < stop; ++r) {
+            const LongType s = r % hc;
+            const LongType xBase = r * D;
+            const LongType wBase = s * D;
+            double sumSq = 0.0;
+            for (LongType d = 0; d < D; ++d) {
+                const float v = moeCpuReadF(xBuf, xDt, xBase + d);
+                row[static_cast<size_t>(d)] = v;
+                sumSq += static_cast<double>(v) * static_cast<double>(v);
+            }
+            const float invRms = 1.0f / std::sqrt(static_cast<float>(sumSq / static_cast<double>(D)) + eps);
+            for (LongType d = 0; d < D; ++d) {
+                const float wv = moeCpuReadF(wBuf, wDt, wBase + d);
+                moeCpuWriteF(outBuf, outDt, xBase + d, row[static_cast<size_t>(d)] * invRms * wv);
+            }
+        }
+    });
+    NDArray::registerPrimaryUse({output}, {x, weight});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: hcGatedMean (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void hcGatedMean(LaunchContext* context, NDArray* xn, NDArray* gate,
+                 NDArray* output, int hc) {
+    (void)context;
+    const LongType hcD = xn->sizeAt(-1);
+    if (hc <= 0 || hcD <= 0 || (hcD % hc) != 0) return;
+    const LongType D = hcD / hc;
+    const LongType numTokens = xn->lengthOf() / hcD;
+    if (numTokens <= 0) return;
+
+    NDArray::preparePrimaryUse({output}, {xn, gate});
+    const void* xnBuf = xn->buffer();
+    const void* gBuf = gate->buffer();
+    void* outBuf = output->buffer();
+    const DataType xnDt = xn->dataType();
+    const DataType gDt = gate->dataType();
+    const DataType outDt = output->dataType();
+    const float invHc = 1.0f / static_cast<float>(hc);
+
+    moeRunSpinOrParallel_(numTokens, numTokens * hcD, [&](LongType start, LongType stop) {
+        for (LongType t = start; t < stop; ++t) {
+            const LongType inBase = t * hcD;
+            const LongType outBase = t * D;
+            for (LongType d = 0; d < D; ++d) {
+                float acc = 0.0f;
+                for (int s = 0; s < hc; ++s) {
+                    const LongType idx = inBase + static_cast<LongType>(s) * D + d;
+                    const float xv = moeCpuReadF(xnBuf, xnDt, idx);
+                    const float gv = moeCpuReadF(gBuf, gDt, idx);
+                    const float sig = 1.0f / (1.0f + std::exp(-gv));
+                    acc += xv * sig;
+                }
+                moeCpuWriteF(outBuf, outDt, outBase + d, acc * invHc);
+            }
+        }
+    });
+    NDArray::registerPrimaryUse({output}, {xn, gate});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: hcCombine (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void hcCombine(LaunchContext* context, NDArray* residual, NDArray* blockOut,
+               NDArray* inject, NDArray* output, int hc) {
+    (void)context;
+    const LongType hcD = residual->sizeAt(-1);
+    if (hc <= 0 || hcD <= 0 || (hcD % hc) != 0) return;
+    const LongType D = hcD / hc;
+    const LongType numTokens = residual->lengthOf() / hcD;
+    if (numTokens <= 0) return;
+
+    if (inject != nullptr) {
+        NDArray::preparePrimaryUse({output}, {residual, blockOut, inject});
+    } else {
+        NDArray::preparePrimaryUse({output}, {residual, blockOut});
+    }
+    const void* resBuf = residual->buffer();
+    const void* blkBuf = blockOut->buffer();
+    const void* injBuf = (inject != nullptr) ? inject->buffer() : nullptr;
+    void* outBuf = output->buffer();
+    const DataType resDt = residual->dataType();
+    const DataType blkDt = blockOut->dataType();
+    const DataType injDt = (inject != nullptr) ? inject->dataType() : DataType::FLOAT32;
+    const DataType outDt = output->dataType();
+
+    moeRunSpinOrParallel_(numTokens, numTokens * hcD, [&](LongType start, LongType stop) {
+        std::vector<float> injW(static_cast<size_t>(hc), 1.0f);
+        for (LongType t = start; t < stop; ++t) {
+            if (injBuf != nullptr) {
+                const LongType injBase = t * hc;
+                for (int s = 0; s < hc; ++s) {
+                    const float iv = moeCpuReadF(injBuf, injDt, injBase + s);
+                    injW[static_cast<size_t>(s)] = 2.0f / (1.0f + std::exp(-iv));
+                }
+            }
+            const LongType resBase = t * hcD;
+            const LongType blkBase = t * D;
+            for (LongType d = 0; d < D; ++d) {
+                const float bv = moeCpuReadF(blkBuf, blkDt, blkBase + d);
+                for (int s = 0; s < hc; ++s) {
+                    const LongType idx = resBase + static_cast<LongType>(s) * D + d;
+                    const float rv = moeCpuReadF(resBuf, resDt, idx);
+                    moeCpuWriteF(outBuf, outDt, idx, rv + injW[static_cast<size_t>(s)] * bv);
+                }
+            }
+        }
+    });
+    if (inject != nullptr) {
+        NDArray::registerPrimaryUse({output}, {residual, blockOut, inject});
+    } else {
+        NDArray::registerPrimaryUse({output}, {residual, blockOut});
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Public: moeTopkSoftmax
 //////////////////////////////////////////////////////////////////////////////
 void moeTopkSoftmax(LaunchContext* context,

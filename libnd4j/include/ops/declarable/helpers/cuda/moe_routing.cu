@@ -8157,6 +8157,677 @@ void gdpGatedRmsNorm(LaunchContext* context, NDArray* gdrOut, NDArray* gateLin,
     }
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Round 170: Fused Qwen4 Gated Hyper-Connections
+//   - groupedRmsNorm: [..., hc*D] -> [..., hc*D]
+//   - hcGatedMean:    [..., hc*D], [..., hc*D] -> [..., D]
+//   - hcCombine:      [..., hc*D], [..., D], optional [..., hc] -> [..., hc*D]
+//////////////////////////////////////////////////////////////////////////////
+
+template <typename T>
+SD_DEVICE SD_INLINE void hcLoadVec8(const void* __restrict__ buf, LongType baseElem, float out[8]) {
+    if constexpr (std::is_same<T, float>::value) {
+        const auto* f4 = reinterpret_cast<const float4*>(buf) + (baseElem >> 2);
+        const float4 a = __ldg(f4);
+        const float4 b = __ldg(f4 + 1);
+        out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+        out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+    } else {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(buf) + (baseElem >> 3));
+        moeUnpackVec128ToFloat<T>(raw, out);
+    }
+}
+
+template <typename T, bool kEmitAmax = false>
+SD_DEVICE SD_INLINE void hcStoreVec8(void* __restrict__ buf, LongType baseElem, const float in[8], uint32_t& localMax) {
+    if constexpr (std::is_same<T, float>::value) {
+        auto* f4 = reinterpret_cast<float4*>(buf) + (baseElem >> 2);
+        f4[0] = make_float4(in[0], in[1], in[2], in[3]);
+        f4[1] = make_float4(in[4], in[5], in[6], in[7]);
+    } else {
+        reinterpret_cast<uint4*>(buf)[baseElem >> 3] = moePackFloatToVec128<T, kEmitAmax>(in, localMax);
+    }
+}
+
+template <typename InT, typename OutT, bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 4) void groupedRmsNormVec8Kernel(
+    const void* __restrict__ xBuf,
+    const void* __restrict__ wBuf, int wTypeCode,
+    void* __restrict__ outBuf,
+    LongType totalRows, int hc, LongType D, float eps,
+    uint32_t* __restrict__ amaxOut) {
+    __shared__ float sWarpSum[8];
+    __shared__ float sInvRms;
+
+    const LongType row = static_cast<LongType>(blockIdx.x);
+    if (row >= totalRows) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const LongType vec8D = D >> 3;  // <= 256 (D <= 2048)
+    const LongType rowBase = row * D;
+    const LongType s = row % hc;
+    const LongType wRowBase = s * D;
+
+    float v[8];
+    float localSumSq = 0.0f;
+    if (tid < vec8D) {
+        hcLoadVec8<InT>(xBuf, rowBase + static_cast<LongType>(tid) * 8, v);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) localSumSq = fmaf(v[j], v[j], localSumSq);
+    }
+
+    localSumSq = moeWarpReduceSum(localSumSq);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) sWarpSum[warpId] = localSumSq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += sWarpSum[w];
+        sInvRms = rsqrtf(total / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+
+    const float invRms = sInvRms;
+    const bool wAligned16 = ((reinterpret_cast<uintptr_t>(wBuf) & 15u) == 0u);
+    uint32_t localMax = 0u;
+
+    if (tid < vec8D) {
+        const LongType dOff = static_cast<LongType>(tid) * 8;
+        float wv[8];
+        if (wAligned16 && wTypeCode == 0) {
+            hcLoadVec8<float>(wBuf, wRowBase + dOff, wv);
+        } else if (wAligned16 && wTypeCode == 2) {
+            hcLoadVec8<bfloat16>(wBuf, wRowBase + dOff, wv);
+        } else if (wAligned16 && wTypeCode == 1) {
+            hcLoadVec8<float16>(wBuf, wRowBase + dOff, wv);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) wv[j] = moeLoadFloat(wBuf, wTypeCode, wRowBase + dOff + j);
+        }
+        float y[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) y[j] = v[j] * invRms * wv[j];
+        hcStoreVec8<OutT, kEmitAmax>(outBuf, rowBase + dOff, y, localMax);
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <bool kEmitAmax>
+SD_DEVICE SD_INLINE void hcStoreFloatAndAmax(void* __restrict__ outBuf, int outTypeCode, LongType idx, float y, uint32_t& localMax) {
+    if constexpr (kEmitAmax) {
+        if (outTypeCode == 2) {
+            const bfloat16 b = static_cast<bfloat16>(y);
+            reinterpret_cast<bfloat16*>(outBuf)[idx] = b;
+            uint16_t raw = 0;
+            memcpy(&raw, &b, sizeof(uint16_t));
+            const uint32_t m = moeFiniteAbs16(raw, true);
+            if (m > localMax) localMax = m;
+        } else if (outTypeCode == 1) {
+            const float16 hf = static_cast<float16>(y);
+            reinterpret_cast<float16*>(outBuf)[idx] = hf;
+            uint16_t raw = 0;
+            memcpy(&raw, &hf, sizeof(uint16_t));
+            const uint32_t m = moeFiniteAbs16(raw, false);
+            if (m > localMax) localMax = m;
+        } else {
+            moeStoreFloat(outBuf, outTypeCode, idx, y);
+        }
+    } else {
+        moeStoreFloat(outBuf, outTypeCode, idx, y);
+    }
+}
+
+template <bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 4) void groupedRmsNormGenericKernel(
+    const void* __restrict__ xBuf, int xTypeCode,
+    const void* __restrict__ wBuf, int wTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType totalRows, int hc, LongType D, float eps, bool useSmemCache,
+    uint32_t* __restrict__ amaxOut) {
+    extern __shared__ float sRow[];
+    __shared__ float sWarpSum[8];
+    __shared__ float sInvRms;
+
+    const LongType row = static_cast<LongType>(blockIdx.x);
+    if (row >= totalRows) return;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const LongType rowBase = row * D;
+    const LongType s = row % hc;
+    const LongType wRowBase = s * D;
+
+    float localSumSq = 0.0f;
+    for (LongType d = tid; d < D; d += blockDim.x) {
+        const float v = moeLoadFloat(xBuf, xTypeCode, rowBase + d);
+        if (useSmemCache) sRow[d] = v;
+        localSumSq = fmaf(v, v, localSumSq);
+    }
+
+    localSumSq = moeWarpReduceSum(localSumSq);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) sWarpSum[warpId] = localSumSq;
+    __syncthreads();
+    if (tid == 0) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += sWarpSum[w];
+        sInvRms = rsqrtf(total / static_cast<float>(D) + eps);
+    }
+    __syncthreads();
+
+    const float invRms = sInvRms;
+    uint32_t localMax = 0u;
+    for (LongType d = tid; d < D; d += blockDim.x) {
+        const float v = useSmemCache ? sRow[d] : moeLoadFloat(xBuf, xTypeCode, rowBase + d);
+        const float wv = moeLoadFloat(wBuf, wTypeCode, wRowBase + d);
+        const float y = v * invRms * wv;
+        hcStoreFloatAndAmax<kEmitAmax>(outBuf, outTypeCode, rowBase + d, y, localMax);
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <typename XnT, typename GateT, typename OutT, bool kEmitAmax>
+SD_KERNEL __launch_bounds__(128, 4) void hcGatedMeanVec8Kernel(
+    const void* __restrict__ xnBuf,
+    const void* __restrict__ gateBuf,
+    void* __restrict__ outBuf,
+    LongType numTokens, int hc, LongType D,
+    uint32_t* __restrict__ amaxOut) {
+    const LongType vec8D = D >> 3;
+    const LongType vecIdx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool active = (vecIdx < vec8D);
+    const LongType dOff = vecIdx * 8;
+    const LongType hcD = static_cast<LongType>(hc) * D;
+    const float invHc = 1.0f / static_cast<float>(hc);
+    uint32_t localMax = 0u;
+
+    for (LongType tok = static_cast<LongType>(blockIdx.y); tok < numTokens; tok += static_cast<LongType>(gridDim.y)) {
+        if (active) {
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            const LongType tokInBase = tok * hcD + dOff;
+            #pragma unroll 1
+            for (int s = 0; s < hc; ++s) {
+                float xv[8], gv[8];
+                const LongType off = tokInBase + static_cast<LongType>(s) * D;
+                hcLoadVec8<XnT>(xnBuf, off, xv);
+                hcLoadVec8<GateT>(gateBuf, off, gv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float sig = 1.0f / (1.0f + expf(-gv[j]));
+                    acc[j] = fmaf(xv[j], sig, acc[j]);
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) acc[j] *= invHc;
+            hcStoreVec8<OutT, kEmitAmax>(outBuf, tok * D + dOff, acc, localMax);
+        }
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[4];
+        const int warpId = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <bool kEmitAmax>
+SD_KERNEL __launch_bounds__(256, 4) void hcGatedMeanGenericKernel(
+    const void* __restrict__ xnBuf, int xnTypeCode,
+    const void* __restrict__ gateBuf, int gateTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType numTokens, int hc, LongType D,
+    uint32_t* __restrict__ amaxOut) {
+    const LongType total = numTokens * D;
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    const LongType hcD = static_cast<LongType>(hc) * D;
+    const float invHc = 1.0f / static_cast<float>(hc);
+    uint32_t localMax = 0u;
+
+    for (LongType idx = start; idx < total; idx += step) {
+        const LongType tok = idx / D;
+        const LongType d = idx - tok * D;
+        const LongType inBase = tok * hcD + d;
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const LongType off = inBase + static_cast<LongType>(s) * D;
+            const float xv = moeLoadFloat(xnBuf, xnTypeCode, off);
+            const float gv = moeLoadFloat(gateBuf, gateTypeCode, off);
+            acc = fmaf(xv, 1.0f / (1.0f + expf(-gv)), acc);
+        }
+        const float y = acc * invHc;
+        hcStoreFloatAndAmax<kEmitAmax>(outBuf, outTypeCode, idx, y, localMax);
+    }
+
+    if constexpr (kEmitAmax) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, localMax, offset);
+            if (other > localMax) localMax = other;
+        }
+        __shared__ uint32_t sWarpMax[8];
+        const int warpId = threadIdx.x >> 5;
+        const int lane = threadIdx.x & 31;
+        if (lane == 0) sWarpMax[warpId] = localMax;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t bMax = 0u;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (sWarpMax[w] > bMax) bMax = sWarpMax[w];
+            }
+            if (bMax > 0u) atomicMax(amaxOut, bMax);
+        }
+    }
+}
+
+template <typename ResT, typename BlkT, typename OutT>
+SD_KERNEL __launch_bounds__(128, 4) void hcCombineVec8Kernel(
+    const void* __restrict__ resBuf,
+    const void* __restrict__ blkBuf,
+    const void* __restrict__ injBuf, int injTypeCode,
+    void* __restrict__ outBuf,
+    LongType numTokens, int hc, LongType D) {
+    __shared__ float sInjW[32];
+    const LongType vec8D = D >> 3;
+    const LongType vecIdx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool active = (vecIdx < vec8D);
+    const LongType dOff = vecIdx * 8;
+    const LongType hcD = static_cast<LongType>(hc) * D;
+    uint32_t dummyMax = 0u;
+
+    for (LongType tok = static_cast<LongType>(blockIdx.y); tok < numTokens; tok += static_cast<LongType>(gridDim.y)) {
+        if (hc <= 32) {
+            if (static_cast<int>(threadIdx.x) < hc) {
+                if (injBuf != nullptr) {
+                    const float iv = moeLoadFloat(injBuf, injTypeCode, tok * hc + threadIdx.x);
+                    sInjW[threadIdx.x] = 2.0f / (1.0f + expf(-iv));
+                } else {
+                    sInjW[threadIdx.x] = 1.0f;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (active) {
+            float bv[8];
+            hcLoadVec8<BlkT>(blkBuf, tok * D + dOff, bv);
+            const LongType tokResBase = tok * hcD + dOff;
+            #pragma unroll 1
+            for (int s = 0; s < hc; ++s) {
+                float w;
+                if (hc <= 32) {
+                    w = sInjW[s];
+                } else if (injBuf != nullptr) {
+                    w = 2.0f / (1.0f + expf(-moeLoadFloat(injBuf, injTypeCode, tok * hc + s)));
+                } else {
+                    w = 1.0f;
+                }
+                float rv[8], y[8];
+                const LongType off = tokResBase + static_cast<LongType>(s) * D;
+                hcLoadVec8<ResT>(resBuf, off, rv);
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) y[j] = fmaf(w, bv[j], rv[j]);
+                hcStoreVec8<OutT, false>(outBuf, off, y, dummyMax);
+            }
+        }
+
+        if (hc <= 32 && (tok + static_cast<LongType>(gridDim.y) < numTokens)) {
+            __syncthreads();
+        }
+    }
+}
+
+SD_KERNEL __launch_bounds__(256, 4) void hcCombineGenericKernel(
+    const void* __restrict__ resBuf, int resTypeCode,
+    const void* __restrict__ blkBuf, int blkTypeCode,
+    const void* __restrict__ injBuf, int injTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType numTokens, int hc, LongType D) {
+    const LongType total = numTokens * D;
+    const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+    const LongType hcD = static_cast<LongType>(hc) * D;
+
+    for (LongType idx = start; idx < total; idx += step) {
+        const LongType tok = idx / D;
+        const LongType d = idx - tok * D;
+        const float bv = moeLoadFloat(blkBuf, blkTypeCode, idx);
+        const LongType resBase = tok * hcD + d;
+        for (int s = 0; s < hc; ++s) {
+            const float w = (injBuf != nullptr)
+                ? (2.0f / (1.0f + expf(-moeLoadFloat(injBuf, injTypeCode, tok * hc + s))))
+                : 1.0f;
+            const LongType off = resBase + static_cast<LongType>(s) * D;
+            const float rv = moeLoadFloat(resBuf, resTypeCode, off);
+            moeStoreFloat(outBuf, outTypeCode, off, fmaf(w, bv, rv));
+        }
+    }
+}
+
+void groupedRmsNorm(LaunchContext* context, NDArray* x, NDArray* weight,
+                    NDArray* output, int hc, float eps) {
+    const LongType hcD = x->sizeAt(-1);
+    if (hc <= 0 || hcD <= 0 || (hcD % hc) != 0) return;
+    const LongType D = hcD / hc;
+    const LongType numTokens = x->lengthOf() / hcD;
+    const LongType totalRows = numTokens * hc;
+    if (totalRows <= 0) return;
+
+    NDArray::prepareSpecialUse({output}, {x, weight});
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+
+    const int xTypeCode = moeFloatTypeCode(x->dataType());
+    const int wTypeCode = moeFloatTypeCode(weight->dataType());
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+
+    uint32_t* amaxOut = nullptr;
+    if ((outTypeCode == 1 || outTypeCode == 2) && modelOptArmPrecomputedAmax(context, output)) {
+        amaxOut = modelOptClaimPrecomputedAmaxWriter(output, static_cast<void*>(streamPtr));
+    }
+
+    const bool vec8Eligible =
+        (D <= 2048) && ((D & 7) == 0) &&
+        (xTypeCode >= 0 && xTypeCode <= 2) && (outTypeCode >= 0 && outTypeCode <= 2) &&
+        ((reinterpret_cast<uintptr_t>(x->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u);
+
+    const unsigned int gridRows = static_cast<unsigned int>(totalRows);
+    bool launched = false;
+    if (vec8Eligible) {
+        if (xTypeCode == 2 && outTypeCode == 2) {
+            if (amaxOut != nullptr) {
+                groupedRmsNormVec8Kernel<bfloat16, bfloat16, true><<<gridRows, 256, 0, stream>>>(
+                    x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                    totalRows, hc, D, eps, amaxOut);
+            } else {
+                groupedRmsNormVec8Kernel<bfloat16, bfloat16, false><<<gridRows, 256, 0, stream>>>(
+                    x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                    totalRows, hc, D, eps, nullptr);
+            }
+            launched = true;
+        } else if (xTypeCode == 2 && outTypeCode == 0) {
+            groupedRmsNormVec8Kernel<bfloat16, float, false><<<gridRows, 256, 0, stream>>>(
+                x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                totalRows, hc, D, eps, nullptr);
+            launched = true;
+        } else if (xTypeCode == 0 && outTypeCode == 0) {
+            groupedRmsNormVec8Kernel<float, float, false><<<gridRows, 256, 0, stream>>>(
+                x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                totalRows, hc, D, eps, nullptr);
+            launched = true;
+        } else if (xTypeCode == 1 && outTypeCode == 1) {
+            if (amaxOut != nullptr) {
+                groupedRmsNormVec8Kernel<float16, float16, true><<<gridRows, 256, 0, stream>>>(
+                    x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                    totalRows, hc, D, eps, amaxOut);
+            } else {
+                groupedRmsNormVec8Kernel<float16, float16, false><<<gridRows, 256, 0, stream>>>(
+                    x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                    totalRows, hc, D, eps, nullptr);
+            }
+            launched = true;
+        } else if (xTypeCode == 1 && outTypeCode == 0) {
+            groupedRmsNormVec8Kernel<float16, float, false><<<gridRows, 256, 0, stream>>>(
+                x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                totalRows, hc, D, eps, nullptr);
+            launched = true;
+        } else if (xTypeCode == 0 && outTypeCode == 2) {
+            if (amaxOut != nullptr) {
+                groupedRmsNormVec8Kernel<float, bfloat16, true><<<gridRows, 256, 0, stream>>>(
+                    x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                    totalRows, hc, D, eps, amaxOut);
+            } else {
+                groupedRmsNormVec8Kernel<float, bfloat16, false><<<gridRows, 256, 0, stream>>>(
+                    x->specialBuffer(), weight->specialBuffer(), wTypeCode, output->specialBuffer(),
+                    totalRows, hc, D, eps, nullptr);
+            }
+            launched = true;
+        }
+    }
+
+    if (!launched) {
+        const bool useSmemCache = (D <= 8192);
+        const size_t smemBytes = useSmemCache ? (static_cast<size_t>(D) * sizeof(float)) : 0;
+        if (amaxOut != nullptr) {
+            groupedRmsNormGenericKernel<true><<<gridRows, 256, smemBytes, stream>>>(
+                x->specialBuffer(), xTypeCode, weight->specialBuffer(), wTypeCode,
+                output->specialBuffer(), outTypeCode, totalRows, hc, D, eps, useSmemCache, amaxOut);
+        } else {
+            groupedRmsNormGenericKernel<false><<<gridRows, 256, smemBytes, stream>>>(
+                x->specialBuffer(), xTypeCode, weight->specialBuffer(), wTypeCode,
+                output->specialBuffer(), outTypeCode, totalRows, hc, D, eps, useSmemCache, nullptr);
+        }
+    }
+
+    DebugHelper::checkGlobalErrorCode("groupedRmsNorm failed");
+    NDArray::registerSpecialUse({output}, {x, weight});
+    if (amaxOut != nullptr) {
+        modelOptFinalizePrecomputedAmax(context, output);
+    }
+}
+
+void hcGatedMean(LaunchContext* context, NDArray* xn, NDArray* gate,
+                 NDArray* output, int hc) {
+    const LongType hcD = xn->sizeAt(-1);
+    if (hc <= 0 || hcD <= 0 || (hcD % hc) != 0) return;
+    const LongType D = hcD / hc;
+    const LongType numTokens = xn->lengthOf() / hcD;
+    if (numTokens <= 0) return;
+
+    NDArray::prepareSpecialUse({output}, {xn, gate});
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+
+    const int xnTypeCode = moeFloatTypeCode(xn->dataType());
+    const int gateTypeCode = moeFloatTypeCode(gate->dataType());
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+
+    uint32_t* amaxOut = nullptr;
+    if ((outTypeCode == 1 || outTypeCode == 2) && modelOptArmPrecomputedAmax(context, output)) {
+        amaxOut = modelOptClaimPrecomputedAmaxWriter(output, static_cast<void*>(streamPtr));
+    }
+
+    const bool vec8Eligible =
+        ((D & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(xn->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(gate->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u);
+
+    bool launched = false;
+    if (vec8Eligible) {
+        const LongType vec8D = D >> 3;
+        const dim3 grid(static_cast<unsigned int>((vec8D + 127) / 128),
+                        static_cast<unsigned int>(std::min<LongType>(numTokens, 65535)), 1);
+        if (xnTypeCode == 2 && gateTypeCode == 0 && outTypeCode == 2) {
+            if (amaxOut != nullptr) {
+                hcGatedMeanVec8Kernel<bfloat16, float, bfloat16, true><<<grid, 128, 0, stream>>>(
+                    xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                    numTokens, hc, D, amaxOut);
+            } else {
+                hcGatedMeanVec8Kernel<bfloat16, float, bfloat16, false><<<grid, 128, 0, stream>>>(
+                    xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                    numTokens, hc, D, nullptr);
+            }
+            launched = true;
+        } else if (xnTypeCode == 2 && gateTypeCode == 2 && outTypeCode == 2) {
+            if (amaxOut != nullptr) {
+                hcGatedMeanVec8Kernel<bfloat16, bfloat16, bfloat16, true><<<grid, 128, 0, stream>>>(
+                    xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                    numTokens, hc, D, amaxOut);
+            } else {
+                hcGatedMeanVec8Kernel<bfloat16, bfloat16, bfloat16, false><<<grid, 128, 0, stream>>>(
+                    xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                    numTokens, hc, D, nullptr);
+            }
+            launched = true;
+        } else if (xnTypeCode == 0 && gateTypeCode == 0 && outTypeCode == 0) {
+            hcGatedMeanVec8Kernel<float, float, float, false><<<grid, 128, 0, stream>>>(
+                xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                numTokens, hc, D, nullptr);
+            launched = true;
+        } else if (xnTypeCode == 1 && gateTypeCode == 0 && outTypeCode == 1) {
+            if (amaxOut != nullptr) {
+                hcGatedMeanVec8Kernel<float16, float, float16, true><<<grid, 128, 0, stream>>>(
+                    xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                    numTokens, hc, D, amaxOut);
+            } else {
+                hcGatedMeanVec8Kernel<float16, float, float16, false><<<grid, 128, 0, stream>>>(
+                    xn->specialBuffer(), gate->specialBuffer(), output->specialBuffer(),
+                    numTokens, hc, D, nullptr);
+            }
+            launched = true;
+        }
+    }
+
+    if (!launched) {
+        const LongType total = numTokens * D;
+        const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((total + 255) / 256, 4096));
+        if (amaxOut != nullptr) {
+            hcGatedMeanGenericKernel<true><<<blocks, 256, 0, stream>>>(
+                xn->specialBuffer(), xnTypeCode, gate->specialBuffer(), gateTypeCode,
+                output->specialBuffer(), outTypeCode, numTokens, hc, D, amaxOut);
+        } else {
+            hcGatedMeanGenericKernel<false><<<blocks, 256, 0, stream>>>(
+                xn->specialBuffer(), xnTypeCode, gate->specialBuffer(), gateTypeCode,
+                output->specialBuffer(), outTypeCode, numTokens, hc, D, nullptr);
+        }
+    }
+
+    DebugHelper::checkGlobalErrorCode("hcGatedMean failed");
+    NDArray::registerSpecialUse({output}, {xn, gate});
+    if (amaxOut != nullptr) {
+        modelOptFinalizePrecomputedAmax(context, output);
+    }
+}
+
+void hcCombine(LaunchContext* context, NDArray* residual, NDArray* blockOut,
+               NDArray* inject, NDArray* output, int hc) {
+    const LongType hcD = residual->sizeAt(-1);
+    if (hc <= 0 || hcD <= 0 || (hcD % hc) != 0) return;
+    const LongType D = hcD / hc;
+    const LongType numTokens = residual->lengthOf() / hcD;
+    if (numTokens <= 0) return;
+
+    if (inject != nullptr) {
+        NDArray::prepareSpecialUse({output}, {residual, blockOut, inject});
+    } else {
+        NDArray::prepareSpecialUse({output}, {residual, blockOut});
+    }
+    auto* streamPtr = context->getCudaStream();
+    cudaStream_t stream = *streamPtr;
+
+    const int resTypeCode = moeFloatTypeCode(residual->dataType());
+    const int blkTypeCode = moeFloatTypeCode(blockOut->dataType());
+    const int injTypeCode = (inject != nullptr) ? moeFloatTypeCode(inject->dataType()) : 0;
+    const int outTypeCode = moeFloatTypeCode(output->dataType());
+    const void* injPtr = (inject != nullptr) ? inject->specialBuffer() : nullptr;
+
+    const bool vec8Eligible =
+        ((D & 7) == 0) &&
+        ((reinterpret_cast<uintptr_t>(residual->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(blockOut->specialBuffer()) & 15u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(output->specialBuffer()) & 15u) == 0u);
+
+    bool launched = false;
+    if (vec8Eligible) {
+        const LongType vec8D = D >> 3;
+        const dim3 grid(static_cast<unsigned int>((vec8D + 127) / 128),
+                        static_cast<unsigned int>(std::min<LongType>(numTokens, 65535)), 1);
+        if (resTypeCode == 2 && blkTypeCode == 2 && outTypeCode == 2) {
+            hcCombineVec8Kernel<bfloat16, bfloat16, bfloat16><<<grid, 128, 0, stream>>>(
+                residual->specialBuffer(), blockOut->specialBuffer(), injPtr, injTypeCode,
+                output->specialBuffer(), numTokens, hc, D);
+            launched = true;
+        } else if (resTypeCode == 0 && blkTypeCode == 0 && outTypeCode == 0) {
+            hcCombineVec8Kernel<float, float, float><<<grid, 128, 0, stream>>>(
+                residual->specialBuffer(), blockOut->specialBuffer(), injPtr, injTypeCode,
+                output->specialBuffer(), numTokens, hc, D);
+            launched = true;
+        } else if (resTypeCode == 1 && blkTypeCode == 1 && outTypeCode == 1) {
+            hcCombineVec8Kernel<float16, float16, float16><<<grid, 128, 0, stream>>>(
+                residual->specialBuffer(), blockOut->specialBuffer(), injPtr, injTypeCode,
+                output->specialBuffer(), numTokens, hc, D);
+            launched = true;
+        } else if (resTypeCode == 2 && blkTypeCode == 0 && outTypeCode == 2) {
+            hcCombineVec8Kernel<bfloat16, float, bfloat16><<<grid, 128, 0, stream>>>(
+                residual->specialBuffer(), blockOut->specialBuffer(), injPtr, injTypeCode,
+                output->specialBuffer(), numTokens, hc, D);
+            launched = true;
+        }
+    }
+
+    if (!launched) {
+        const LongType total = numTokens * D;
+        const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((total + 255) / 256, 4096));
+        hcCombineGenericKernel<<<blocks, 256, 0, stream>>>(
+            residual->specialBuffer(), resTypeCode, blockOut->specialBuffer(), blkTypeCode,
+            injPtr, injTypeCode, output->specialBuffer(), outTypeCode, numTokens, hc, D);
+    }
+
+    DebugHelper::checkGlobalErrorCode("hcCombine failed");
+    if (inject != nullptr) {
+        NDArray::registerSpecialUse({output}, {residual, blockOut, inject});
+    } else {
+        NDArray::registerSpecialUse({output}, {residual, blockOut});
+    }
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

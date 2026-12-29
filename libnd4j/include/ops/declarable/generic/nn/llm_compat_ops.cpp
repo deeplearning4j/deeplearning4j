@@ -947,5 +947,172 @@ DECLARE_SHAPE_FN(gdp_gated_rms_norm) {
 }
 #endif
 
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_grouped_rms_norm)
+CUSTOM_OP_IMPL(grouped_rms_norm, 2, 1, false, -2, -2) {
+    auto xIn = INPUT_VARIABLE(0);
+    auto wIn = INPUT_VARIABLE(1);
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(block.numI() >= 1, 0, "grouped_rms_norm: iArg 0 (hc) is required");
+    const int hc = static_cast<int>(INT_ARG(0));
+    const float eps = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1e-5f;
+
+    REQUIRE_TRUE(xIn->rankOf() >= 1 && xIn->isR() && wIn->isR() && out->isR(), 0,
+                 "grouped_rms_norm: invalid input/output ranks or dtypes");
+    const LongType hcD = xIn->sizeAt(-1);
+    REQUIRE_TRUE(hc > 0 && hcD > 0 && (hcD % hc) == 0, 0,
+                 "grouped_rms_norm: last dim %lld must be divisible by hc=%d", (long long)hcD, hc);
+    REQUIRE_TRUE(wIn->lengthOf() == hcD, 0,
+                 "grouped_rms_norm: weight length %lld != last dim %lld",
+                 (long long)wIn->lengthOf(), (long long)hcD);
+
+    bool ownX = false, ownW = false;
+    NDArray* x = llmCompatMakeContig(xIn, ownX);
+    NDArray* w = llmCompatMakeContig(wIn, ownW);
+
+    helpers::groupedRmsNorm(block.launchContext(), x, w, out, hc, eps);
+
+    if (ownW) MmulHelper::deleteTemporary(w);
+    if (ownX) MmulHelper::deleteTemporary(x);
+    return Status::OK;
+}
+
+DECLARE_TYPES(grouped_rms_norm) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(grouped_rms_norm) {
+    auto xShape = inputShape->at(0);
+    const int rank = shape::rank(xShape);
+    REQUIRE_TRUE(rank >= 1, 0, "grouped_rms_norm: input must have rank >= 1");
+    const int dtypeCode = block.numI() > 1 ? static_cast<int>(INT_ARG(1)) : 0;
+    const DataType outType = wideStreamDecodeOutDtype(dtypeCode, ArrayOptions::dataType(xShape));
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+        outType, 'c', rank, shape::shapeOf(xShape)));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_hc_gated_mean)
+CUSTOM_OP_IMPL(hc_gated_mean, 2, 1, false, 0, -2) {
+    auto xnIn = INPUT_VARIABLE(0);
+    auto gateIn = INPUT_VARIABLE(1);
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(block.numI() >= 1, 0, "hc_gated_mean: iArg 0 (hc) is required");
+    const int hc = static_cast<int>(INT_ARG(0));
+
+    REQUIRE_TRUE(xnIn->rankOf() >= 1 && gateIn->rankOf() == xnIn->rankOf() &&
+                     xnIn->isR() && gateIn->isR() && out->isR(),
+                 0, "hc_gated_mean: invalid input/output ranks or dtypes");
+    const LongType hcD = xnIn->sizeAt(-1);
+    REQUIRE_TRUE(hc > 0 && hcD > 0 && (hcD % hc) == 0, 0,
+                 "hc_gated_mean: last dim %lld must be divisible by hc=%d", (long long)hcD, hc);
+    REQUIRE_TRUE(xnIn->lengthOf() == gateIn->lengthOf() && gateIn->sizeAt(-1) == hcD, 0,
+                 "hc_gated_mean: xn and gate shape mismatch");
+
+    bool ownXn = false, ownGate = false;
+    NDArray* xn = llmCompatMakeContig(xnIn, ownXn);
+    NDArray* gate = llmCompatMakeContig(gateIn, ownGate);
+
+    helpers::hcGatedMean(block.launchContext(), xn, gate, out, hc);
+
+    if (ownGate) MmulHelper::deleteTemporary(gate);
+    if (ownXn) MmulHelper::deleteTemporary(xn);
+    return Status::OK;
+}
+
+DECLARE_TYPES(hc_gated_mean) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(hc_gated_mean) {
+    auto xnShape = inputShape->at(0);
+    const int rank = shape::rank(xnShape);
+    REQUIRE_TRUE(rank >= 1, 0, "hc_gated_mean: input must have rank >= 1");
+    REQUIRE_TRUE(block.numI() >= 1, 0, "hc_gated_mean: iArg 0 (hc) is required");
+    const LongType hc = INT_ARG(0);
+    const LongType hcD = shape::sizeAt(xnShape, -1);
+    REQUIRE_TRUE(hc > 0 && (hcD % hc) == 0, 0, "hc_gated_mean: last dim must be divisible by hc");
+    const int dtypeCode = block.numI() > 1 ? static_cast<int>(INT_ARG(1)) : 0;
+    const DataType outType = wideStreamDecodeOutDtype(dtypeCode, ArrayOptions::dataType(xnShape));
+    std::vector<LongType> outDims(rank);
+    for (int d = 0; d < rank - 1; ++d) outDims[d] = shape::sizeAt(xnShape, d);
+    outDims[rank - 1] = hcD / hc;
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outType, 'c', outDims));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_hc_combine)
+CUSTOM_OP_IMPL(hc_combine, 2, 1, false, 0, -2) {
+    REQUIRE_TRUE(block.width() == 2 || block.width() == 3, 0,
+                 "hc_combine: expected 2 or 3 inputs (residual, blockOut, optional inject), got %d",
+                 block.width());
+    REQUIRE_TRUE(block.numI() >= 1, 0, "hc_combine: iArg 0 (hc) is required");
+    const int hc = static_cast<int>(INT_ARG(0));
+
+    auto resIn = INPUT_VARIABLE(0);
+    auto blkIn = INPUT_VARIABLE(1);
+    NDArray* injIn = (block.width() >= 3) ? INPUT_VARIABLE(2) : nullptr;
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(resIn->rankOf() >= 1 && blkIn->rankOf() == resIn->rankOf() &&
+                     resIn->isR() && blkIn->isR() && out->isR(),
+                 0, "hc_combine: invalid input/output ranks or dtypes");
+    const LongType hcD = resIn->sizeAt(-1);
+    REQUIRE_TRUE(hc > 0 && hcD > 0 && (hcD % hc) == 0, 0,
+                 "hc_combine: last dim %lld must be divisible by hc=%d", (long long)hcD, hc);
+    const LongType D = hcD / hc;
+    const LongType numTokens = resIn->lengthOf() / hcD;
+    REQUIRE_TRUE(blkIn->sizeAt(-1) == D && blkIn->lengthOf() == numTokens * D, 0,
+                 "hc_combine: blockOut shape mismatch");
+    if (injIn != nullptr) {
+        REQUIRE_TRUE(injIn->isR() && injIn->sizeAt(-1) == hc && injIn->lengthOf() == numTokens * hc, 0,
+                     "hc_combine: inject shape mismatch");
+    }
+
+    bool ownRes = false, ownBlk = false, ownInj = false;
+    NDArray* res = llmCompatMakeContig(resIn, ownRes);
+    NDArray* blk = llmCompatMakeContig(blkIn, ownBlk);
+    NDArray* inj = (injIn != nullptr) ? llmCompatMakeContig(injIn, ownInj) : nullptr;
+
+    helpers::hcCombine(block.launchContext(), res, blk, inj, out, hc);
+
+    if (ownInj) MmulHelper::deleteTemporary(inj);
+    if (ownBlk) MmulHelper::deleteTemporary(blk);
+    if (ownRes) MmulHelper::deleteTemporary(res);
+    return Status::OK;
+}
+
+DECLARE_TYPES(hc_combine) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(hc_combine) {
+    auto resShape = inputShape->at(0);
+    const int rank = shape::rank(resShape);
+    REQUIRE_TRUE(rank >= 1, 0, "hc_combine: residual must have rank >= 1");
+    const int dtypeCode = block.numI() > 1 ? static_cast<int>(INT_ARG(1)) : 0;
+    const DataType outType = wideStreamDecodeOutDtype(dtypeCode, ArrayOptions::dataType(resShape));
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+        outType, 'c', rank, shape::shapeOf(resShape)));
+}
+#endif
+
 }  // namespace ops
 }  // namespace sd

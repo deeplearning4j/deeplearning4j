@@ -169,6 +169,26 @@ SD_LIB_HIDDEN void gdpGatedRmsNorm(LaunchContext* context,
                                      int r,
                                      float eps);
 
+SD_LIB_HIDDEN void groupedRmsNorm(LaunchContext* context,
+                                    NDArray* x,
+                                    NDArray* weight,
+                                    NDArray* output,
+                                    int hc,
+                                    float eps);
+
+SD_LIB_HIDDEN void hcGatedMean(LaunchContext* context,
+                                 NDArray* xn,
+                                 NDArray* gate,
+                                 NDArray* output,
+                                 int hc);
+
+SD_LIB_HIDDEN void hcCombine(LaunchContext* context,
+                               NDArray* residual,
+                               NDArray* blockOut,
+                               NDArray* inject,
+                               NDArray* output,
+                               int hc);
+
 /**
  * MoE top-K routing with softmax gating.
  *

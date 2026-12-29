@@ -58,6 +58,9 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1dWithPrefix;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedMRoPE;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GroupedRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.HcCombine;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.HcGatedMean;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -3189,5 +3192,121 @@ public class TestQwen4OpsAndArchitecture {
         }
         assertTrue(maxDiff <= tol, label + " maxDiff=" + maxDiff + " > tol=" + tol
                 + (worstIdx >= 0 ? " at idx " + worstIdx + " (expected=" + e[worstIdx] + ", actual=" + a[worstIdx] + ")" : ""));
+    }
+
+    @Test
+    @DisplayName("Round 170: Fused grouped_rms_norm, hc_gated_mean, hc_combine FP32 + BF16 + fallback parity")
+    void testRound170FusedHyperConnectionsParity() {
+        double eps = 1e-6;
+        int[][] shapes = new int[][] {
+                {2, 5, 4, 2048}, // exact Qwen4-35B-A3B vec8 hot path (hc=4, D=2048)
+                {1, 1, 4, 2048}, // single-token decode vec8 path
+                {2, 3, 3, 19}    // non-multiple-of-8 generic fallback path
+        };
+
+        for (int[] cfg : shapes) {
+            int B = cfg[0], S = cfg[1], hc = cfg[2], D = cfg[3];
+            int hcD = hc * D;
+            String tag = "B=" + B + ",S=" + S + ",hc=" + hc + ",D=" + D;
+
+            INDArray xF32 = Nd4j.randn(DataType.FLOAT, B, S, hcD).muli(0.7f);
+            INDArray wF32 = Nd4j.randn(DataType.FLOAT, hcD).muli(0.5f).addi(1.0f);
+            INDArray gateF32 = Nd4j.randn(DataType.FLOAT, B, S, hcD).muli(1.2f);
+            INDArray blkF32 = Nd4j.randn(DataType.FLOAT, B, S, D).muli(0.6f);
+            INDArray injF32 = Nd4j.randn(DataType.FLOAT, B, S, hc).muli(1.1f);
+
+            // Reference math in FP32
+            float[] xArr = xF32.data().asFloat();
+            float[] wArr = wF32.data().asFloat();
+            float[] gArr = gateF32.data().asFloat();
+            float[] blkArr = blkF32.data().asFloat();
+            float[] injArr = injF32.data().asFloat();
+
+            int tokens = B * S;
+            float[] refNorm = new float[tokens * hcD];
+            float[] refMean = new float[tokens * D];
+            float[] refCombInj = new float[tokens * hcD];
+            float[] refCombNoInj = new float[tokens * hcD];
+
+            for (int t = 0; t < tokens; t++) {
+                for (int s = 0; s < hc; s++) {
+                    int base = (t * hc + s) * D;
+                    double sumSq = 0.0;
+                    for (int d = 0; d < D; d++) {
+                        float v = xArr[base + d];
+                        sumSq += (double) v * (double) v;
+                    }
+                    float invRms = (float) (1.0 / Math.sqrt(sumSq / D + eps));
+                    for (int d = 0; d < D; d++) {
+                        refNorm[base + d] = xArr[base + d] * invRms * wArr[s * D + d];
+                    }
+                }
+                for (int d = 0; d < D; d++) {
+                    float acc = 0.0f;
+                    for (int s = 0; s < hc; s++) {
+                        int off = (t * hc + s) * D + d;
+                        float sig = (float) (1.0 / (1.0 + Math.exp(-gArr[off])));
+                        acc += refNorm[off] * sig;
+                    }
+                    refMean[t * D + d] = acc / hc;
+                }
+                for (int s = 0; s < hc; s++) {
+                    float wInj = (float) (2.0 / (1.0 + Math.exp(-injArr[t * hc + s])));
+                    for (int d = 0; d < D; d++) {
+                        int off = (t * hc + s) * D + d;
+                        float bv = blkArr[t * D + d];
+                        refCombInj[off] = xArr[off] + wInj * bv;
+                        refCombNoInj[off] = xArr[off] + bv;
+                    }
+                }
+            }
+
+            INDArray expNorm = Nd4j.create(refNorm, new long[]{B, S, hcD}, DataType.FLOAT);
+            INDArray expMean = Nd4j.create(refMean, new long[]{B, S, D}, DataType.FLOAT);
+            INDArray expCombInj = Nd4j.create(refCombInj, new long[]{B, S, hcD}, DataType.FLOAT);
+            INDArray expCombNoInj = Nd4j.create(refCombNoInj, new long[]{B, S, hcD}, DataType.FLOAT);
+
+            // 1. FP32 exact parity
+            INDArray actNormF32 = Nd4j.exec(new GroupedRmsNorm(xF32, wF32, hc, eps, DataType.FLOAT))[0];
+            assertEquals(DataType.FLOAT, actNormF32.dataType());
+            assertClose(expNorm, actNormF32, 1e-4f, "grouped_rms_norm F32 " + tag);
+
+            INDArray actMeanF32 = Nd4j.exec(new HcGatedMean(actNormF32, gateF32, hc, DataType.FLOAT))[0];
+            assertEquals(DataType.FLOAT, actMeanF32.dataType());
+            assertClose(expMean, actMeanF32, 1e-4f, "hc_gated_mean F32 " + tag);
+
+            INDArray actCombInjF32 = Nd4j.exec(new HcCombine(xF32, blkF32, injF32, hc, DataType.FLOAT))[0];
+            assertEquals(DataType.FLOAT, actCombInjF32.dataType());
+            assertClose(expCombInj, actCombInjF32, 1e-4f, "hc_combine(inj) F32 " + tag);
+
+            INDArray actCombNoInjF32 = Nd4j.exec(new HcCombine(xF32, blkF32, null, hc, DataType.FLOAT))[0];
+            assertEquals(DataType.FLOAT, actCombNoInjF32.dataType());
+            assertClose(expCombNoInj, actCombNoInjF32, 1e-4f, "hc_combine(no-inj) F32 " + tag);
+
+            // 2. BF16 live Qwen4 path parity (compare against BF16-quantized reference inputs; at |v|~9 one BF16 ULP is 0.0625)
+            INDArray xBf16 = xF32.castTo(DataType.BFLOAT16);
+            INDArray wBf16 = wF32.castTo(DataType.BFLOAT16);
+            INDArray blkBf16 = blkF32.castTo(DataType.BFLOAT16);
+
+            INDArray actNormBf16 = Nd4j.exec(new GroupedRmsNorm(xBf16, wF32, hc, eps, DataType.BFLOAT16))[0];
+            assertEquals(DataType.BFLOAT16, actNormBf16.dataType());
+            assertClose(expNorm, actNormBf16, 0.12f, "grouped_rms_norm BF16(wF32) " + tag);
+
+            INDArray actNormBf16ToF32 = Nd4j.exec(new GroupedRmsNorm(xBf16, wBf16, hc, eps, DataType.FLOAT))[0];
+            assertEquals(DataType.FLOAT, actNormBf16ToF32.dataType());
+            assertClose(expNorm, actNormBf16ToF32, 0.12f, "grouped_rms_norm BF16->F32 " + tag);
+
+            INDArray actMeanBf16 = Nd4j.exec(new HcGatedMean(actNormBf16, gateF32, hc, DataType.BFLOAT16))[0];
+            assertEquals(DataType.BFLOAT16, actMeanBf16.dataType());
+            assertClose(expMean, actMeanBf16, 0.08f, "hc_gated_mean BF16xF32->BF16 " + tag);
+
+            INDArray actCombInjBf16 = Nd4j.exec(new HcCombine(xBf16, blkBf16, injF32, hc, DataType.BFLOAT16))[0];
+            assertEquals(DataType.BFLOAT16, actCombInjBf16.dataType());
+            assertClose(expCombInj, actCombInjBf16, 0.08f, "hc_combine(inj) BF16 " + tag);
+
+            INDArray actCombNoInjBf16 = Nd4j.exec(new HcCombine(xBf16, blkBf16, null, hc, DataType.BFLOAT16))[0];
+            assertEquals(DataType.BFLOAT16, actCombNoInjBf16.dataType());
+            assertClose(expCombNoInj, actCombNoInjBf16, 0.08f, "hc_combine(no-inj) BF16 " + tag);
+        }
     }
 }

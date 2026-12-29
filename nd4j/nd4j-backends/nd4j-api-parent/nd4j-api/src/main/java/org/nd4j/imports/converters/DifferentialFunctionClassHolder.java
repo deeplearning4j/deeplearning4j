@@ -831,6 +831,9 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeWeightedSum;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamMixWrite;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamReadRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GroupedRmsNorm;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.HcGatedMean;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.HcCombine;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedBiasDropoutResidual;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedElementwiseChain;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
@@ -1822,6 +1825,9 @@ public class DifferentialFunctionClassHolder {
                 GdpGatedRmsNorm.class,
                 WideStreamReadRmsNorm.class,
                 WideStreamMixWrite.class,
+                GroupedRmsNorm.class,
+                HcGatedMean.class,
+                HcCombine.class,
                 // Fused ops
                 FusedBiasDropoutResidual.class,
                 FusedElementwiseChain.class,
