@@ -1242,6 +1242,250 @@ public class NemoChonkArchitectureContractTest {
         }
     }
 
+    private static final float[] GGML_MXFP4_LUT = new float[]{
+            0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+            -0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
+    };
+
+    private static final class GgmlMxfp4Bank {
+        final INDArray packedU8;   // [E, rows, (cols/32)*17] UINT8
+        final float[] decoded;     // [E * rows * cols] exact FP32
+
+        GgmlMxfp4Bank(INDArray packedU8, float[] decoded) {
+            this.packedU8 = packedU8;
+            this.decoded = decoded;
+        }
+    }
+
+    private static GgmlMxfp4Bank buildExactGgmlMxfp4Bank(int numExperts, int rows, int cols, int seed) {
+        assertEquals(0, cols % 32);
+        int nBlocks = cols / 32;
+        int rowBytes = nBlocks * 17;
+        byte[] raw = new byte[numExperts * rows * rowBytes];
+        float[] dec = new float[numExperts * rows * cols];
+        int s = seed * 1664525 + 1013904223;
+        for (int e = 0; e < numExperts; e++) {
+            for (int r = 0; r < rows; r++) {
+                int rByteBase = (e * rows + r) * rowBytes;
+                int rDecBase = (e * rows + r) * cols;
+                for (int b = 0; b < nBlocks; b++) {
+                    s = s * 1664525 + 1013904223;
+                    int ue = 120 + ((s >>> 24) & 7); // scales ~2^-7 .. 2^0 * 0.5
+                    float scale = Float.intBitsToFloat(ue << 23) * 0.5f;
+                    int bOff = rByteBase + b * 17;
+                    raw[bOff] = (byte) ue;
+                    for (int j = 0; j < 16; j++) {
+                        s = s * 1664525 + 1013904223;
+                        int lo = (s >>> 20) & 0xF;
+                        int hi = (s >>> 24) & 0xF;
+                        raw[bOff + 1 + j] = (byte) (lo | (hi << 4));
+                        dec[rDecBase + b * 32 + j] = GGML_MXFP4_LUT[lo] * scale;
+                        dec[rDecBase + b * 32 + 16 + j] = GGML_MXFP4_LUT[hi] * scale;
+                    }
+                }
+            }
+        }
+        int[] rawInt = new int[raw.length];
+        for (int i = 0; i < raw.length; i++) rawInt[i] = raw[i] & 0xFF;
+        INDArray packed = Nd4j.createFromArray(rawInt).castTo(DataType.UINT8).reshape(numExperts, rows, rowBytes);
+        return new GgmlMxfp4Bank(packed, dec);
+    }
+
+    @Test
+    @DisplayName("Round 169: MoE Prefill TC Half-sA 3-CTA/SM + Sorted interBuf STG.128 + MXFP4 ContigRaw Up & Sraw512 Down parity")
+    void testRound169MoePrefillTcHalfSaContigRawAndSraw512Parity() {
+        Nd4j.getRandom().setSeed(169001L);
+        final int Q_MXFP4 = 23;
+        final float clampScale = 16.0f;
+
+        // 1) NemoChonk fast paths: ContigRaw Up (dIn<=768, %128==0) + Sraw512 Down (hExp>=512, %512==0)
+        //    Tests halfM (<=16), 2-M-tile (33..64), 4-M-tile (65..128), empty expert, AND multi-pass (>128 tokens)!
+        {
+            int E = 4, topK = 2, dIn = 256, hExp = 512, T = 148;
+            GgmlMxfp4Bank wUp = buildExactGgmlMxfp4Bank(E, hExp, dIn, 11);
+            GgmlMxfp4Bank wDn = buildExactGgmlMxfp4Bank(E, dIn, hExp, 29);
+            INDArray xBf16 = Nd4j.randn(DataType.FLOAT, T, dIn).mul(0.25f).castTo(DataType.BFLOAT16);
+            float[] xArr = xBf16.castTo(DataType.FLOAT).dup('c').data().asFloat();
+
+            int[] idxData = new int[T * topK];
+            float[] wgtData = new float[T * topK];
+            for (int t = 0; t < T; t++) {
+                // Expert 0 gets 148 tokens (>128 multi-pass!), Expert 1 gets 100 (4-M-tile),
+                // Expert 2 gets 40 (2-M-tile), Expert 3 gets 8 (halfM <= 16)
+                idxData[t * 2] = 0;
+                idxData[t * 2 + 1] = (t < 100) ? 1 : (t < 140 ? 2 : 3);
+                wgtData[t * 2] = 0.6f;
+                wgtData[t * 2 + 1] = 0.4f;
+            }
+            INDArray topkIdx = Nd4j.createFromArray(idxData).reshape(T, topK);
+            INDArray topkWgt = Nd4j.createFromArray(wgtData).reshape(T, topK);
+
+            INDArray out = Nd4j.exec(MoeIndexedFfn.ggmlPacked(
+                    xBf16, wUp.packedU8, wDn.packedU8, topkIdx, topkWgt,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, true, Q_MXFP4, Q_MXFP4))[0];
+            float[] got = out.dup('c').data().asFloat();
+
+            float[] inter = new float[hExp];
+            double maxErr = 0.0, maxRef = 1e-6;
+            for (int t = 0; t < T; t++) {
+                float[] refRow = new float[dIn];
+                for (int k = 0; k < topK; k++) {
+                    int e = idxData[t * topK + k];
+                    float rw = wgtData[t * topK + k];
+                    for (int h = 0; h < hExp; h++) {
+                        float acc = 0.0f;
+                        int uOff = (e * hExp + h) * dIn;
+                        for (int d = 0; d < dIn; d++) acc += xArr[t * dIn + d] * wUp.decoded[uOff + d];
+                        float c = clampScale * (float) Math.tanh(acc / clampScale);
+                        float r = Math.max(0.0f, c);
+                        inter[h] = r * r;
+                    }
+                    for (int d = 0; d < dIn; d++) {
+                        float acc = 0.0f;
+                        int dOff = (e * dIn + d) * hExp;
+                        for (int h = 0; h < hExp; h++) acc += inter[h] * wDn.decoded[dOff + h];
+                        refRow[d] += rw * acc;
+                    }
+                }
+                for (int d = 0; d < dIn; d++) {
+                    maxRef = Math.max(maxRef, Math.abs(refRow[d]));
+                    maxErr = Math.max(maxErr, Math.abs(got[t * dIn + d] - refRow[d]));
+                }
+            }
+            assertTrue(maxErr / maxRef < 0.02,
+                    "Round 169 ContigRaw+Sraw512 relErr=" + (maxErr / maxRef) + " abs=" + maxErr + " maxRef=" + maxRef);
+        }
+
+        // 2) Universal Half-sA + Sorted interBuf with non-512 hExp=288 (%32==0) and non-32 tail hExp=280, dIn=384 (256+128 tail!)
+        for (int hExp : new int[]{288, 280}) {
+            int E = 4, topK = 2, dIn = 384, T = 44;
+            // For hExp=280 (not /32), use dense BF16 for Down; for hExp=288 (/32), use MXFP4 for both!
+            boolean mxfp4Down = (hExp % 32 == 0);
+            GgmlMxfp4Bank wUp = buildExactGgmlMxfp4Bank(E, hExp, dIn, 41 + hExp);
+            INDArray wDnArr;
+            float[] wDnDec;
+            int dnQ;
+            if (mxfp4Down) {
+                GgmlMxfp4Bank wDn = buildExactGgmlMxfp4Bank(E, dIn, hExp, 53);
+                wDnArr = wDn.packedU8;
+                wDnDec = wDn.decoded;
+                dnQ = Q_MXFP4;
+            } else {
+                INDArray wDnBf = Nd4j.randn(DataType.FLOAT, E, dIn, hExp).mul(0.05f).castTo(DataType.BFLOAT16);
+                wDnArr = wDnBf;
+                wDnDec = wDnBf.castTo(DataType.FLOAT).dup('c').data().asFloat();
+                dnQ = -1;
+            }
+            INDArray xBf16 = Nd4j.randn(DataType.FLOAT, T, dIn).mul(0.25f).castTo(DataType.BFLOAT16);
+            float[] xArr = xBf16.castTo(DataType.FLOAT).dup('c').data().asFloat();
+
+            int[] idxData = new int[T * topK];
+            float[] wgtData = new float[T * topK];
+            for (int t = 0; t < T; t++) {
+                idxData[t * 2] = t % 2;       // E0=22, E1=22
+                idxData[t * 2 + 1] = 2 + (t % 2); // E2=22, E3=22 -> totalSlots=88 >= 4*4 -> TC prefill!
+                wgtData[t * 2] = 0.55f;
+                wgtData[t * 2 + 1] = 0.45f;
+            }
+            INDArray topkIdx = Nd4j.createFromArray(idxData).reshape(T, topK);
+            INDArray topkWgt = Nd4j.createFromArray(wgtData).reshape(T, topK);
+
+            INDArray out = Nd4j.exec(MoeIndexedFfn.ggmlPacked(
+                    xBf16, wUp.packedU8, wDnArr, topkIdx, topkWgt,
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, true, Q_MXFP4, dnQ))[0];
+            float[] got = out.dup('c').data().asFloat();
+
+            float[] inter = new float[hExp];
+            double maxErr = 0.0, maxRef = 1e-6;
+            for (int t = 0; t < T; t++) {
+                float[] refRow = new float[dIn];
+                for (int k = 0; k < topK; k++) {
+                    int e = idxData[t * topK + k];
+                    float rw = wgtData[t * topK + k];
+                    for (int h = 0; h < hExp; h++) {
+                        float acc = 0.0f;
+                        int uOff = (e * hExp + h) * dIn;
+                        for (int d = 0; d < dIn; d++) acc += xArr[t * dIn + d] * wUp.decoded[uOff + d];
+                        float c = clampScale * (float) Math.tanh(acc / clampScale);
+                        float r = Math.max(0.0f, c);
+                        inter[h] = r * r;
+                    }
+                    for (int d = 0; d < dIn; d++) {
+                        float acc = 0.0f;
+                        int dOff = (e * dIn + d) * hExp;
+                        for (int h = 0; h < hExp; h++) acc += inter[h] * wDnDec[dOff + h];
+                        refRow[d] += rw * acc;
+                    }
+                }
+                for (int d = 0; d < dIn; d++) {
+                    maxRef = Math.max(maxRef, Math.abs(refRow[d]));
+                    maxErr = Math.max(maxErr, Math.abs(got[t * dIn + d] - refRow[d]));
+                }
+            }
+            assertTrue(maxErr / maxRef < 0.02,
+                    "Round 169 Half-sA hExp=" + hExp + " relErr=" + (maxErr / maxRef) + " abs=" + maxErr + " maxRef=" + maxRef);
+        }
+
+        // 3) SwiGLU Half-sA snake-order parity (dIn=384 -> tests both 256 full chunk AND 128 half-chunk handoff, T=76 -> >64 multi-pass!)
+        {
+            int E = 4, topK = 2, dIn = 384, hExp = 128, T = 76;
+            GgmlMxfp4Bank wGate = buildExactGgmlMxfp4Bank(E, hExp, dIn, 71);
+            GgmlMxfp4Bank wUp = buildExactGgmlMxfp4Bank(E, hExp, dIn, 83);
+            GgmlMxfp4Bank wDn = buildExactGgmlMxfp4Bank(E, dIn, hExp, 97);
+            INDArray xBf16 = Nd4j.randn(DataType.FLOAT, T, dIn).mul(0.25f).castTo(DataType.BFLOAT16);
+            float[] xArr = xBf16.castTo(DataType.FLOAT).dup('c').data().asFloat();
+
+            int[] idxData = new int[T * topK];
+            float[] wgtData = new float[T * topK];
+            for (int t = 0; t < T; t++) {
+                // E0 gets 76 tokens (>64 SwiGLU multi-pass!), E1 gets 48 (2-M-tile snake), E2 gets 20 (<=32), E3 gets 8 (halfM)
+                idxData[t * 2] = 0;
+                idxData[t * 2 + 1] = (t < 48) ? 1 : (t < 68 ? 2 : 3);
+                wgtData[t * 2] = 0.65f;
+                wgtData[t * 2 + 1] = 0.35f;
+            }
+            INDArray topkIdx = Nd4j.createFromArray(idxData).reshape(T, topK);
+            INDArray topkWgt = Nd4j.createFromArray(wgtData).reshape(T, topK);
+
+            INDArray out = Nd4j.exec(new MoeIndexedFfn(
+                    xBf16, wGate.packedU8, wUp.packedU8, wDn.packedU8, topkIdx, topkWgt,
+                    true, Q_MXFP4, Q_MXFP4, Q_MXFP4))[0];
+            float[] got = out.dup('c').data().asFloat();
+
+            float[] inter = new float[hExp];
+            double maxErr = 0.0, maxRef = 1e-6;
+            for (int t = 0; t < T; t++) {
+                float[] refRow = new float[dIn];
+                for (int k = 0; k < topK; k++) {
+                    int e = idxData[t * topK + k];
+                    float rw = wgtData[t * topK + k];
+                    for (int h = 0; h < hExp; h++) {
+                        float accG = 0.0f, accU = 0.0f;
+                        int uOff = (e * hExp + h) * dIn;
+                        for (int d = 0; d < dIn; d++) {
+                            float xv = xArr[t * dIn + d];
+                            accG += xv * wGate.decoded[uOff + d];
+                            accU += xv * wUp.decoded[uOff + d];
+                        }
+                        inter[h] = (accG / (1.0f + (float) Math.exp(-accG))) * accU;
+                    }
+                    for (int d = 0; d < dIn; d++) {
+                        float acc = 0.0f;
+                        int dOff = (e * dIn + d) * hExp;
+                        for (int h = 0; h < hExp; h++) acc += inter[h] * wDn.decoded[dOff + h];
+                        refRow[d] += rw * acc;
+                    }
+                }
+                for (int d = 0; d < dIn; d++) {
+                    maxRef = Math.max(maxRef, Math.abs(refRow[d]));
+                    maxErr = Math.max(maxErr, Math.abs(got[t * dIn + d] - refRow[d]));
+                }
+            }
+            assertTrue(maxErr / maxRef < 0.02,
+                    "Round 169 SwiGLU Half-sA relErr=" + (maxErr / maxRef) + " abs=" + maxErr + " maxRef=" + maxRef);
+        }
+    }
+
     private static void writeLeInt(ByteArrayOutputStream out, int v) {
         out.write(v & 0xff);
         out.write((v >>> 8) & 0xff);
