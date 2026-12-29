@@ -11,13 +11,31 @@ name: Build & Deploy Mobile iOS SDX XCFramework & Native Artifacts
 on:
   workflow_call:
     inputs:
+      releaseVersion:
+        description: Release version (non-SNAPSHOT) when deployToReleaseStaging=1
+        required: false
+        default: 1.0.0-rewrite-alpha
+        type: string
       snapshotVersion:
         description: Snapshot version ending in -SNAPSHOT
         required: false
         default: 1.0.0-SNAPSHOT
         type: string
+      deployToReleaseStaging:
+        description: Set to 1 to sign and upload to the explicit OPEN release staging repository instead of Central Snapshots
+        required: false
+        default: "0"
+        type: string
+      stagingProfileId:
+        required: false
+        default: ""
+        type: string
+      stagingRepositoryId:
+        required: false
+        default: ""
+        type: string
       dryRun:
-        description: Build and verify without deploying to Central Snapshots
+        description: Build and verify without deploying to Central
         required: false
         default: "true"
         type: string
@@ -46,6 +64,10 @@ on:
         required: false
       CENTRAL_SONATYPE_TOKEN_PASSWORD:
         required: false
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
+        required: false
       R2_ACCESS_KEY_ID:
         required: false
       R2_SECRET_ACCESS_KEY:
@@ -60,8 +82,86 @@ env:
   R2_SCCACHE_ENDPOINT: https://318204901782458555a243ad96f80e3f.r2.cloudflarestorage.com
 
 jobs:
+  plan:
+    name: Plan mobile iOS SDX build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Require GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        run: |
+          echo "::error::Mobile SDX jobs run on GitHub-hosted runners only."
+          exit 1
+      - name: Checkout staging tooling
+        if: inputs.deployToReleaseStaging == '1' && inputs.dryRun == 'false'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+      - name: Validate publication configuration
+        id: plan
+        shell: bash
+        env:
+          DEPLOY_TO_RELEASE_STAGING: ${{ inputs.deployToReleaseStaging }}
+          INPUT_VERSION: ${{ inputs.deployToReleaseStaging == '1' && inputs.releaseVersion || inputs.snapshotVersion }}
+          STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+          DRY_RUN: ${{ inputs.dryRun }}
+          CENTRAL_USER: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_PASS: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASS: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -Eeuo pipefail
+          case "${DEPLOY_TO_RELEASE_STAGING}" in
+            0)
+              [[ "${INPUT_VERSION}" == *-SNAPSHOT ]] || {
+                echo "::error::Snapshot publication requires a -SNAPSHOT version: ${INPUT_VERSION}"
+                exit 2
+              }
+              ;;
+            1)
+              [[ "${INPUT_VERSION}" != *-SNAPSHOT ]] || {
+                echo "::error::Release staging requires a non-SNAPSHOT version: ${INPUT_VERSION}"
+                exit 2
+              }
+              ;;
+            *)
+              echo "::error::deployToReleaseStaging must be 0 or 1: ${DEPLOY_TO_RELEASE_STAGING}"
+              exit 2
+              ;;
+          esac
+          if [[ "${DRY_RUN}" == "false" ]]; then
+            test -n "${CENTRAL_USER}" && test -n "${CENTRAL_PASS}" || {
+              echo "::error::CENTRAL_SONATYPE_TOKEN_USERNAME/PASSWORD required when dryRun=false"
+              exit 2
+            }
+            if [[ "${DEPLOY_TO_RELEASE_STAGING}" == "1" ]]; then
+              test -n "${GPG_KEY}" && test -n "${GPG_PASS}" || {
+                echo "::error::GPG_PRIVATE_KEY/GPG_PASSPHRASE required when deployToReleaseStaging=1 and dryRun=false"
+                exit 2
+              }
+              test -n "${STAGING_PROFILE_ID}" && test -n "${STAGING_REPOSITORY_ID}" || {
+                echo "::error::stagingProfileId and stagingRepositoryId required when deployToReleaseStaging=1 and dryRun=false"
+                exit 2
+              }
+            fi
+          fi
+          printf 'version=%s\n' "${INPUT_VERSION}" >> "${GITHUB_OUTPUT}"
+      - name: Verify explicit OPEN release staging target
+        if: inputs.deployToReleaseStaging == '1' && inputs.dryRun == 'false'
+        shell: bash
+        env:
+          CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+        run: python3 release/central/ossrh.py check
+
   build-slice:
     name: Build iOS native slice (${{ matrix.sdk }})
+    needs: [plan]
     if: ${{ inputs.sourceRunId == '' }}
     runs-on: macos-15
     timeout-minutes: 300
@@ -260,8 +360,8 @@ jobs:
 
   build:
     name: Build iOS arm64 SDX XCFramework & natives
-    needs: [build-slice]
-    if: ${{ !cancelled() && !inputs.deployStagedOnly && (inputs.sourceRunId != '' || needs.build-slice.result == 'success') }}
+    needs: [plan, build-slice]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && !inputs.deployStagedOnly && (inputs.sourceRunId != '' || needs.build-slice.result == 'success') }}
     runs-on: macos-15
     timeout-minutes: 180
     steps:
@@ -369,7 +469,7 @@ jobs:
         shell: bash
         env:
           MIN_IOS: ${{ inputs.minIos }}
-          VERSION: ${{ inputs.snapshotVersion }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -Eeuo pipefail
           chmod +x nd4j/sdx-aot/src/main/ios/build-ios-xcframework.sh
@@ -383,17 +483,18 @@ jobs:
             --maven "$(command -v mvn)" \
             --jobs "$(sysctl -n hw.ncpu)" \
             --min-ios "${MIN_IOS}" \
-            --short-version "${VERSION%-SNAPSHOT}" \
+            --short-version "${VERSION%%-*}" \
             --iphoneos-libs-dir "${RUNNER_TEMP}/ios-libs-device" \
             --iphonesimulator-libs-dir "${RUNNER_TEMP}/ios-libs-sim" \
             "${METALLIB_ARG[@]}" \
             --work-dir "${RUNNER_TEMP}/sdx-ios-aot-work" \
             --output-dir "${RUNNER_TEMP}/sdx-ios-aot-out"
 
-      - name: Stage iOS XCFramework and Maven snapshot repository
+      - name: Stage iOS XCFramework and Maven repository
         shell: bash
         env:
-          VERSION: ${{ inputs.snapshotVersion }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          DEPLOY_TO_RELEASE_STAGING: ${{ inputs.deployToReleaseStaging }}
         run: |
           set -Eeuo pipefail
           STAGE_DIR="${GITHUB_WORKSPACE}/.mobile-ios-sdx-stage"
@@ -438,15 +539,17 @@ jobs:
           (cd "${TOK_JAR_STAGE}" && "${JAVA17_HOME}/bin/jar" cf \
             "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}-ios-arm64.jar" .)
 
-          # 3. Copy POMs and attach sdx-aot ios-arm64-metal-xcframework.zip
-          cp -f "nd4j/sdx-aot/pom.xml" \
-            "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}.pom"
+          # 3. Attach sdx-aot ios-arm64-metal-xcframework.zip (and snapshot POMs when deploying snapshots)
           cp -f "${XCFW_ZIP}" \
             "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}-ios-arm64-metal-xcframework.zip"
-          cp -f "nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native/pom.xml" \
-            "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-native/${VERSION}/nd4j-native-${VERSION}.pom"
-          cp -f "nd4j/nd4j-tokenizers/tokenizers-native/pom.xml" \
-            "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}.pom"
+          if [[ "${DEPLOY_TO_RELEASE_STAGING}" != "1" ]]; then
+            cp -f "nd4j/sdx-aot/pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}.pom"
+            cp -f "nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native/pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-native/${VERSION}/nd4j-native-${VERSION}.pom"
+            cp -f "nd4j/nd4j-tokenizers/tokenizers-native/pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}.pom"
+          fi
 
           find "${REPO_DIR}" -type f | sort
 
@@ -460,13 +563,13 @@ jobs:
           retention-days: 14
 
   deploy:
-    name: Deploy iOS SDX XCFramework & natives to Central Snapshots
-    needs: [build]
-    if: ${{ always() && !cancelled() && inputs.dryRun == 'false' && (needs.build.result == 'success' || (inputs.deployStagedOnly && inputs.sourceRunId != '' && needs.build.result == 'skipped')) }}
+    name: Deploy iOS SDX XCFramework & natives
+    needs: [plan, build]
+    if: ${{ always() && !cancelled() && needs.plan.result == 'success' && inputs.dryRun == 'false' && (needs.build.result == 'success' || (inputs.deployStagedOnly && inputs.sourceRunId != '' && needs.build.result == 'skipped')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
-      group: ossrh-upload-snapshots
+      group: ossrh-upload-${{ inputs.deployToReleaseStaging == '1' && inputs.stagingRepositoryId || 'snapshots' }}
       cancel-in-progress: false
     steps:
       - name: Require GitHub-hosted runner
@@ -481,11 +584,24 @@ jobs:
           fetch-depth: 1
 
       - name: Configure Maven Central snapshots
+        if: ${{ inputs.deployToReleaseStaging != '1' }}
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
           server-id: central-portal-snapshots
+          server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
+          server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
+
+      - name: Configure Maven Central release signing
+        if: ${{ inputs.deployToReleaseStaging == '1' }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+          server-id: central
           server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
           server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
 
@@ -511,11 +627,12 @@ jobs:
           find staged-ios -maxdepth 5 -type f | sort
 
       - name: Deploy iOS SDX artifacts to Central Snapshots with carry-forward
+        if: ${{ inputs.deployToReleaseStaging != '1' }}
         shell: bash
         env:
           CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
           CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
-          VERSION: ${{ inputs.snapshotVersion }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -Eeuo pipefail
           MERGED="${GITHUB_WORKSPACE}/merged-ios-repo"
@@ -533,3 +650,40 @@ jobs:
             --carry-forward nd4j-native \
             --carry-forward sdx-aot \
             --maven-executable mvn
+
+      - name: Upload iOS SDX artifacts to shared OPEN staging
+        if: ${{ inputs.deployToReleaseStaging == '1' }}
+        shell: bash
+        env:
+          CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+        run: |
+          set -Eeuo pipefail
+          MERGED="${GITHUB_WORKSPACE}/merged-ios-repo"
+          mkdir -p "${MERGED}"
+          while IFS= read -r repo; do
+            cp -af "${repo}/." "${MERGED}/"
+          done < <(find staged-ios -type d -name maven-repository | sort)
+          # iOS uploads classifier-only attachments; never overwrite release POMs.
+          find "${MERGED}" -name '*.pom' -delete
+          find "${MERGED}" -type f | sort
+          python3 release/central/ossrh.py upload \
+            --repository "${MERGED}" \
+            --receipt "${GITHUB_WORKSPACE}/open-staging.json" \
+            --allow-classifier-only \
+            2>&1 | tee "${GITHUB_WORKSPACE}/central-deployment.log"
+
+      - name: Retain open staging publication evidence
+        if: ${{ always() && inputs.deployToReleaseStaging == '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-ios-sdx-publication-${{ needs.plan.outputs.version }}
+          include-hidden-files: true
+          path: |
+            ${{ github.workspace }}/open-staging.json
+            ${{ github.workspace }}/central-deployment.log
+          if-no-files-found: warn
+          retention-days: 90

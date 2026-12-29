@@ -13,10 +13,27 @@ name: Build & Deploy Mobile Android SDX AARs
 on:
   workflow_call:
     inputs:
+      releaseVersion:
+        type: string
+        required: false
+        default: 1.0.0-rewrite-alpha
       snapshotVersion:
         type: string
         required: false
         default: 1.0.0-SNAPSHOT
+      deployToReleaseStaging:
+        description: Set to 1 to sign and upload to the explicit OPEN release staging repository instead of Central Snapshots
+        type: string
+        required: false
+        default: "0"
+      stagingProfileId:
+        type: string
+        required: false
+        default: ""
+      stagingRepositoryId:
+        type: string
+        required: false
+        default: ""
       dryRun:
         type: string
         required: false
@@ -39,6 +56,10 @@ on:
       CENTRAL_SONATYPE_TOKEN_USERNAME:
         required: false
       CENTRAL_SONATYPE_TOKEN_PASSWORD:
+        required: false
+      GPG_PRIVATE_KEY:
+        required: false
+      GPG_PASSPHRASE:
         required: false
 
 permissions:
@@ -67,22 +88,60 @@ jobs:
         run: |
           echo "::error::Mobile SDX jobs run on GitHub-hosted runners only."
           exit 1
+      - name: Checkout staging tooling
+        if: inputs.deployToReleaseStaging == '1' && inputs.dryRun == 'false'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
       - name: Resolve mobile Android profiles
         id: plan
         shell: bash
         env:
           INPUT_PROFILES: ${{ inputs.profiles || 'vulkan,tensor-g3-nnapi,sdx-aot' }}
-          INPUT_VERSION: ${{ inputs.snapshotVersion || '1.0.0-SNAPSHOT' }}
+          DEPLOY_TO_RELEASE_STAGING: ${{ inputs.deployToReleaseStaging }}
+          INPUT_VERSION: ${{ inputs.deployToReleaseStaging == '1' && inputs.releaseVersion || inputs.snapshotVersion }}
+          STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
           DRY_RUN: ${{ inputs.dryRun }}
           CENTRAL_USER: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
           CENTRAL_PASS: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          GPG_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASS: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -Eeuo pipefail
+          case "${DEPLOY_TO_RELEASE_STAGING}" in
+            0)
+              [[ "${INPUT_VERSION}" == *-SNAPSHOT ]] || {
+                echo "::error::Snapshot publication requires a -SNAPSHOT version: ${INPUT_VERSION}"
+                exit 2
+              }
+              ;;
+            1)
+              [[ "${INPUT_VERSION}" != *-SNAPSHOT ]] || {
+                echo "::error::Release staging requires a non-SNAPSHOT version: ${INPUT_VERSION}"
+                exit 2
+              }
+              ;;
+            *)
+              echo "::error::deployToReleaseStaging must be 0 or 1: ${DEPLOY_TO_RELEASE_STAGING}"
+              exit 2
+              ;;
+          esac
           if [[ "${DRY_RUN}" == "false" ]]; then
             test -n "${CENTRAL_USER}" && test -n "${CENTRAL_PASS}" || {
               echo "::error::CENTRAL_SONATYPE_TOKEN_USERNAME/PASSWORD required when dryRun=false"
               exit 2
             }
+            if [[ "${DEPLOY_TO_RELEASE_STAGING}" == "1" ]]; then
+              test -n "${GPG_KEY}" && test -n "${GPG_PASS}" || {
+                echo "::error::GPG_PRIVATE_KEY/GPG_PASSPHRASE required when deployToReleaseStaging=1 and dryRun=false"
+                exit 2
+              }
+              test -n "${STAGING_PROFILE_ID}" && test -n "${STAGING_REPOSITORY_ID}" || {
+                echo "::error::stagingProfileId and stagingRepositoryId required when deployToReleaseStaging=1 and dryRun=false"
+                exit 2
+              }
+            fi
           fi
           python3 - <<'PY'
           import json, os, sys
@@ -117,6 +176,15 @@ jobs:
               fh.write(f"build_sdx_aot={'true' if build_sdx_aot else 'false'}\n")
               fh.write(f"version={os.environ['INPUT_VERSION'].strip()}\n")
           PY
+      - name: Verify explicit OPEN release staging target
+        if: inputs.deployToReleaseStaging == '1' && inputs.dryRun == 'false'
+        shell: bash
+        env:
+          CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+        run: python3 release/central/ossrh.py check
 
   build:
     name: Android SDX AAR (${{ matrix.variant }})
@@ -418,11 +486,12 @@ jobs:
               --optional-credentials
           fi
 
-      - name: Stage verified AAR and Maven snapshot repository
+      - name: Stage verified AAR and Maven repository
         shell: bash
         env:
           VARIANT_NAME: ${{ matrix.variant }}
           VERSION: ${{ needs.plan.outputs.version }}
+          DEPLOY_TO_RELEASE_STAGING: ${{ inputs.deployToReleaseStaging }}
         run: |
           set -Eeuo pipefail
           OUT_ROOT="${RUNNER_TEMP}/sdx-mobile-${VARIANT_NAME}"
@@ -444,17 +513,21 @@ jobs:
             ls -lh
           )
 
-          # Stage verified AAR and tokenizer classifier into canonical Maven snapshot layout
-          M2_SDX="$HOME/.m2/repository/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}"
-          M2_TOK="$HOME/.m2/repository/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}"
-          cp -f "${M2_SDX}/nd4j-sdx-${VERSION}.pom" \
-            "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}/nd4j-sdx-${VERSION}.pom"
+          # Stage verified AAR and tokenizer classifier into canonical Maven layout.
+          # build-android-accelerator.sh installs under the checkout POM version (1.0.0-SNAPSHOT).
+          POM_VERSION="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("pom.xml").getroot().findtext("{*}version").strip())')"
+          M2_SDX="$HOME/.m2/repository/org/eclipse/deeplearning4j/nd4j-sdx/${POM_VERSION}"
+          M2_TOK="$HOME/.m2/repository/org/eclipse/deeplearning4j/tokenizers-native/${POM_VERSION}"
           cp -f "${AAR_FILE}" \
             "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}/nd4j-sdx-${VERSION}-android-arm64-${VARIANT_NAME}.aar"
-          cp -f "${M2_TOK}/tokenizers-native-${VERSION}.pom" \
-            "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}.pom"
-          cp -f "${M2_TOK}/tokenizers-native-${VERSION}-android-arm64.jar" \
+          cp -f "${M2_TOK}/tokenizers-native-${POM_VERSION}-android-arm64.jar" \
             "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}-android-arm64.jar"
+          if [[ "${DEPLOY_TO_RELEASE_STAGING}" != "1" ]]; then
+            cp -f "${M2_SDX}/nd4j-sdx-${POM_VERSION}.pom" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}/nd4j-sdx-${VERSION}.pom"
+            cp -f "${M2_TOK}/tokenizers-native-${POM_VERSION}.pom" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}.pom"
+          fi
 
       - name: Upload staged mobile Android SDX artifact
         uses: actions/upload-artifact@v7
@@ -772,10 +845,11 @@ jobs:
             }
           done
 
-      - name: Stage verified Android SDX AOT SDK into Maven snapshot repository
+      - name: Stage verified Android SDX AOT SDK into Maven repository
         shell: bash
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          DEPLOY_TO_RELEASE_STAGING: ${{ inputs.deployToReleaseStaging }}
         run: |
           set -Eeuo pipefail
           AOT_SDK="${RUNNER_TEMP}/sdx-aot-sdk"
@@ -796,10 +870,40 @@ jobs:
             ls -lh
           )
 
-          cp -f "nd4j/sdx-aot/pom.xml" \
-            "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}.pom"
           cp -f "${ARCHIVE}" \
             "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}-android-arm64.zip"
+
+          if [[ "${DEPLOY_TO_RELEASE_STAGING}" == "1" ]]; then
+            POM_VERSION="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("pom.xml").getroot().findtext("{*}version").strip())')"
+            JAVA_HOME="${JDK17_HOME}" PATH="${JDK17_HOME}/bin:${PATH}" \
+              mvn -B -ntp -f nd4j/sdx-aot/pom.xml -DskipTests \
+                package \
+                org.apache.maven.plugins:maven-source-plugin:3.3.1:jar-no-fork \
+                org.apache.maven.plugins:maven-javadoc-plugin:3.10.1:jar \
+                -DfailOnError=false -Ddoclint=none
+            test -s "nd4j/sdx-aot/target/sdx-aot-${POM_VERSION}.jar"
+            test -s "nd4j/sdx-aot/target/sdx-aot-${POM_VERSION}-sources.jar"
+            test -s "nd4j/sdx-aot/target/sdx-aot-${POM_VERSION}-javadoc.jar"
+            bash ./update-versions.sh "${POM_VERSION}" "${VERSION}"
+            mkdir -p \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/deeplearning4j/${VERSION}" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j/${VERSION}"
+            cp -f "pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/deeplearning4j/${VERSION}/deeplearning4j-${VERSION}.pom"
+            cp -f "nd4j/pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/nd4j/${VERSION}/nd4j-${VERSION}.pom"
+            cp -f "nd4j/sdx-aot/pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}.pom"
+            cp -f "nd4j/sdx-aot/target/sdx-aot-${POM_VERSION}.jar" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}.jar"
+            cp -f "nd4j/sdx-aot/target/sdx-aot-${POM_VERSION}-sources.jar" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}-sources.jar"
+            cp -f "nd4j/sdx-aot/target/sdx-aot-${POM_VERSION}-javadoc.jar" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}-javadoc.jar"
+          else
+            cp -f "nd4j/sdx-aot/pom.xml" \
+              "${REPO_DIR}/org/eclipse/deeplearning4j/sdx-aot/${VERSION}/sdx-aot-${VERSION}.pom"
+          fi
 
       - name: Upload staged mobile Android SDX AOT artifact
         uses: actions/upload-artifact@v7
@@ -811,7 +915,7 @@ jobs:
           retention-days: 14
 
   deploy:
-    name: Deploy Android SDX AARs, tokenizers & AOT SDK to Central Snapshots
+    name: Deploy Android SDX AARs, tokenizers & AOT SDK
     needs: [plan, build, build-sdx-aot]
     if: >-
       ${{ always()
@@ -823,7 +927,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     concurrency:
-      group: ossrh-upload-snapshots
+      group: ossrh-upload-${{ inputs.deployToReleaseStaging == '1' && inputs.stagingRepositoryId || 'snapshots' }}
       cancel-in-progress: false
     steps:
       - name: Require GitHub-hosted runner
@@ -838,11 +942,24 @@ jobs:
           fetch-depth: 1
 
       - name: Configure Maven Central snapshots
+        if: ${{ inputs.deployToReleaseStaging != '1' }}
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
           server-id: central-portal-snapshots
+          server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
+          server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
+
+      - name: Configure Maven Central release signing
+        if: ${{ inputs.deployToReleaseStaging == '1' }}
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
+          gpg-passphrase: MAVEN_GPG_PASSPHRASE
+          server-id: central
           server-username: CENTRAL_SONATYPE_TOKEN_USERNAME
           server-password: CENTRAL_SONATYPE_TOKEN_PASSWORD
 
@@ -873,7 +990,8 @@ jobs:
               --dir "staged-mobile/run-${run_id}"
           done
 
-      - name: Merge staged Maven repositories and deploy with carry-forward
+      - name: Merge staged Maven repositories and deploy to Central Snapshots
+        if: ${{ inputs.deployToReleaseStaging != '1' }}
         shell: bash
         env:
           CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
@@ -897,3 +1015,44 @@ jobs:
             --carry-forward nd4j-sdx \
             --carry-forward sdx-aot \
             --maven-executable mvn
+
+      - name: Merge staged Maven repositories and upload to shared OPEN staging
+        if: ${{ inputs.deployToReleaseStaging == '1' }}
+        shell: bash
+        env:
+          CENTRAL_SONATYPE_TOKEN_USERNAME: ${{ secrets.CENTRAL_SONATYPE_TOKEN_USERNAME }}
+          CENTRAL_SONATYPE_TOKEN_PASSWORD: ${{ secrets.CENTRAL_SONATYPE_TOKEN_PASSWORD }}
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
+          STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -Eeuo pipefail
+          MERGED="${GITHUB_WORKSPACE}/merged-mobile-repo"
+          mkdir -p "${MERGED}"
+          while IFS= read -r repo; do
+            cp -af "${repo}/." "${MERGED}/"
+          done < <(find staged-mobile -type d -name maven-repository | sort)
+          # Never overwrite existing release POMs for nd4j-sdx or tokenizers-native.
+          rm -f \
+            "${MERGED}/org/eclipse/deeplearning4j/nd4j-sdx/${VERSION}/nd4j-sdx-${VERSION}.pom" \
+            "${MERGED}/org/eclipse/deeplearning4j/tokenizers-native/${VERSION}/tokenizers-native-${VERSION}.pom"
+          find "${MERGED}" -type f | sort
+
+          python3 release/central/ossrh.py upload \
+            --repository "${MERGED}" \
+            --receipt "${GITHUB_WORKSPACE}/open-staging.json" \
+            --allow-classifier-only \
+            2>&1 | tee "${GITHUB_WORKSPACE}/central-deployment.log"
+
+      - name: Retain open staging publication evidence
+        if: ${{ always() && inputs.deployToReleaseStaging == '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mobile-android-sdx-publication-${{ needs.plan.outputs.version }}
+          include-hidden-files: true
+          path: |
+            ${{ github.workspace }}/open-staging.json
+            ${{ github.workspace }}/central-deployment.log
+          if-no-files-found: warn
+          retention-days: 90

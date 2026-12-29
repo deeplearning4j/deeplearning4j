@@ -126,7 +126,11 @@ jobs:
     if: inputs.workflow != 'tokenizers-only' && inputs.workflow == 'mobile-android-sdx'
     uses: ./.github/workflows/build-mobile-android-sdx.yml
     with:
+      releaseVersion: ${{ inputs.releaseVersion }}
       snapshotVersion: ${{ inputs.snapshotVersion }}
+      deployToReleaseStaging: ${{ inputs.deployToReleaseStaging }}
+      stagingProfileId: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
+      stagingRepositoryId: ${{ fromJSON(inputs.staging || '{}').stagingRepositoryId }}
       dryRun: ${{ inputs.dryRun }}
       profiles: ${{ inputs.classifiers || 'vulkan,tensor-g3-nnapi,sdx-aot' }}
       sourceRunId: ${{ inputs.publishSourceRunId }}
@@ -136,7 +140,11 @@ jobs:
     if: inputs.workflow != 'tokenizers-only' && inputs.workflow == 'mobile-ios-sdx'
     uses: ./.github/workflows/build-mobile-ios-sdx.yml
     with:
+      releaseVersion: ${{ inputs.releaseVersion }}
       snapshotVersion: ${{ inputs.snapshotVersion }}
+      deployToReleaseStaging: ${{ inputs.deployToReleaseStaging }}
+      stagingProfileId: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
+      stagingRepositoryId: ${{ fromJSON(inputs.staging || '{}').stagingRepositoryId }}
       dryRun: ${{ inputs.dryRun }}
       sourceRunId: ${{ inputs.publishSourceRunId }}
       deployStagedOnly: ${{ inputs.publishArtifactPattern == 'mobile-ios-sdx-arm64' }}
