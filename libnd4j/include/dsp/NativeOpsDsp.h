@@ -2539,38 +2539,4 @@ SD_LIB_EXPORT void drainPlanFingerprintRing(sd::Pointer planHandle);
  */
 SD_LIB_EXPORT const char* getPlanFingerprintJson(sd::Pointer planHandle);
 
-// ========================
-// Meta-Emitter Side Loader (ADR-0141 extension)
-// ========================
-
-/**
- * Loads a JSON kernel-spec bundle into KernelSpecRegistry (and OpRegistrator for brand-new ops).
- * Returns "" on success, or an error message on validation/parse failure (atomic: no partial mutation).
- * The returned pointer is thread-local and valid until the calling thread's next call.
- */
-SD_LIB_EXPORT const char* loadCustomKernelSpecsFromJson(const char* json, const char* sourceHint);
-
-/**
- * Reads a JSON kernel-spec bundle file from disk and loads it atomically.
- * Returns "" on success, or an error message on failure.
- */
-SD_LIB_EXPORT const char* loadCustomKernelSpecsFromFile(const char* path);
-
-/**
- * Unloads a previously loaded side-loaded bundle by bundleId, restoring any overridden in-tree
- * specs back to their built-in definitions. Returns "" on success, or an error message.
- */
-SD_LIB_EXPORT const char* unloadCustomKernelSpecBundle(const char* bundleId);
-
-/**
- * Unloads all side-loaded kernel-spec bundles and restores all in-tree defaults.
- */
-SD_LIB_EXPORT void resetCustomKernelSpecs();
-
-/**
- * Returns a human-readable summary of active side-loaded kernel-spec bundles, overrides,
- * generation, and content digest.
- */
-SD_LIB_EXPORT const char* describeSideLoadedKernelSpecs();
-
 #endif // NATIVEOPSDSP_H
