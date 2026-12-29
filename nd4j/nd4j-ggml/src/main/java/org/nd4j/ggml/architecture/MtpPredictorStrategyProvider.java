@@ -35,7 +35,7 @@ public interface MtpPredictorStrategyProvider {
 
     /**
      * Architecture names (case-insensitive, matching GGUF {@code general.architecture} or
-     * {@link ArchitectureConfig#getArchitectureName()}) handled by this provider.
+     * {@link ArchitectureConfig} architecture name) handled by this provider.
      */
     Set<String> getSupportedArchitectures();
 
