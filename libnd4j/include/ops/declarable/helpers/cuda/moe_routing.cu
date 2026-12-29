@@ -1946,6 +1946,16 @@ SD_DEVICE SD_INLINE uint32_t moeReadSmemU32(const uint8_t* p) {
          | (static_cast<uint32_t>(p[3]) << 24);
 }
 
+// Round 164: 100% branchless 32-bit SMEM unaligned read via 2x aligned LDS.32 + single-cycle
+// hardware __funnelshift_r (SHF.R.WRAP). Requires >= 4B tail padding past p in a 4B-aligned SMEM
+// buffer (guaranteed for sW32 and sWStage). Eliminates 3-way warp divergence on 17B MXFP4 & IQ3_XXS.
+SD_DEVICE SD_INLINE uint32_t moeReadSmemU32Branchless(const uint8_t* p) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+    const uint32_t shift = static_cast<uint32_t>(addr & 3u) << 3;
+    const uint32_t* p4 = reinterpret_cast<const uint32_t*>(addr & ~static_cast<uintptr_t>(3u));
+    return __funnelshift_r(p4[0], p4[1], shift);
+}
+
 //   -1 = Dense float/fp16/bf16/f64
 //   -2 = Generic runtime fallback (other GGML formats or mixed gate/up quant)
 template <int kQuant, int kTileT, bool kStaged = false>
@@ -2342,29 +2352,24 @@ SD_DEVICE SD_INLINE void moeDotMxfp4Chunk1024(
         #pragma unroll 1
         for (int j4 = 0; j4 < 4; ++j4) {
             const int jBase = j4 << 2;
-            const uint32_t p4 = moeReadSmemU32(blk + 1 + jBase);
-            const uint32_t b0 = p4 & 0xFFu;
-            const uint32_t b1 = (p4 >> 8) & 0xFFu;
-            const uint32_t b2 = (p4 >> 16) & 0xFFu;
-            const uint32_t b3 = p4 >> 24;
-            bs = fmaf(xBlk[jBase + 0], moeGgmlMxfp4Lut(b0 & 0x0Fu), bs);
-            bs = fmaf(xBlk[jBase + 16], moeGgmlMxfp4Lut(b0 >> 4), bs);
-            bs = fmaf(xBlk[jBase + 1], moeGgmlMxfp4Lut(b1 & 0x0Fu), bs);
-            bs = fmaf(xBlk[jBase + 17], moeGgmlMxfp4Lut(b1 >> 4), bs);
-            bs = fmaf(xBlk[jBase + 2], moeGgmlMxfp4Lut(b2 & 0x0Fu), bs);
-            bs = fmaf(xBlk[jBase + 18], moeGgmlMxfp4Lut(b2 >> 4), bs);
-            bs = fmaf(xBlk[jBase + 3], moeGgmlMxfp4Lut(b3 & 0x0Fu), bs);
-            bs = fmaf(xBlk[jBase + 19], moeGgmlMxfp4Lut(b3 >> 4), bs);
+            const uint32_t p4 = moeReadSmemU32Branchless(blk + 1 + jBase);
+            bs = fmaf(xBlk[jBase + 0], moeGgmlMxfp4Lut(p4 & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 16], moeGgmlMxfp4Lut((p4 >> 4) & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 1], moeGgmlMxfp4Lut((p4 >> 8) & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 17], moeGgmlMxfp4Lut((p4 >> 12) & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 2], moeGgmlMxfp4Lut((p4 >> 16) & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 18], moeGgmlMxfp4Lut((p4 >> 20) & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 3], moeGgmlMxfp4Lut((p4 >> 24) & 0x0Fu), bs);
+            bs = fmaf(xBlk[jBase + 19], moeGgmlMxfp4Lut(p4 >> 28), bs);
         }
         acc = fmaf(bs, d, acc);
     }
     __syncwarp();
 }
 
-// Round 163b: Unified 1..4-superblock contiguous LDG.128 burst for IQ3_S (up to 440B = 27 uint4s)
-// and IQ3_XXS (up to 392B = 24 uint4s). Stages up to 4 contiguous super-blocks in a SINGLE full-warp
-// LDG.128 wave (4x fewer DRAM stalls & __syncwarp()s) and eliminates duplicate tail-path inlining so
-// moeIndexedDownExtDecodeKernelT<17/14, 1/2> hits REG<=64 STACK:0 at full 8 CTAs/SM.
+// Round 163b + Round 164: Unified 1..4-superblock contiguous LDG.128 burst for IQ3_S (up to 440B = 27 uint4s)
+// and IQ3_XXS (up to 392B = 24 uint4s). Branchless __funnelshift_r aux read, direct predicated sign-flip
+// (no FMUL latency), and unrolled 2-pass overlap using REG<=64 headroom at full 8 CTAs/SM.
 template <int kQuant>
 SD_DEVICE SD_INLINE void moeDotIq3BurstChunk(
     const float (* __restrict__ sInterBase)[MOE_FFN_EXT_CHUNK_K],
@@ -2381,7 +2386,7 @@ SD_DEVICE SD_INLINE void moeDotIq3BurstChunk(
         const uint8_t* blk = stagedBase + b * kBpb;
         const float* xSb = sInterBase[b];
         const float d0 = moeReadSmemHalf(blk);
-        #pragma unroll 1
+        #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
             const int entry = lane + pass * 32;
             const int elemBase = entry << 2;
@@ -2402,7 +2407,7 @@ SD_DEVICE SD_INLINE void moeDotIq3BurstChunk(
                 sg = blk[74 + g * 4 + l];
                 gWord = sIq3Grid[idx9];
             } else {
-                const uint32_t aux = moeReadSmemU32(blk + 66 + g * 4);
+                const uint32_t aux = moeReadSmemU32Branchless(blk + 66 + g * 4);
                 const int sc = static_cast<int>((aux >> 28) & 15u);
                 dg = (d0 * (static_cast<float>(sc) + 0.5f)) * 0.5f;
                 const int idx8 = static_cast<int>(blk[2 + entry]);
@@ -2410,10 +2415,14 @@ SD_DEVICE SD_INLINE void moeDotIq3BurstChunk(
                 sg = signs7 | ((static_cast<uint32_t>(__popc(signs7)) & 1u) << 7);
                 gWord = sIq3Grid[idx8];
             }
-            const float w0 = static_cast<float>(gWord & 255u) * (((sg >> (baseComp + 0)) & 1u) ? -1.0f : 1.0f);
-            const float w1 = static_cast<float>((gWord >> 8) & 255u) * (((sg >> (baseComp + 1)) & 1u) ? -1.0f : 1.0f);
-            const float w2 = static_cast<float>((gWord >> 16) & 255u) * (((sg >> (baseComp + 2)) & 1u) ? -1.0f : 1.0f);
-            const float w3 = static_cast<float>((gWord >> 24) & 255u) * (((sg >> (baseComp + 3)) & 1u) ? -1.0f : 1.0f);
+            const float f0 = static_cast<float>(gWord & 255u);
+            const float f1 = static_cast<float>((gWord >> 8) & 255u);
+            const float f2 = static_cast<float>((gWord >> 16) & 255u);
+            const float f3 = static_cast<float>(gWord >> 24);
+            const float w0 = ((sg >> (baseComp + 0)) & 1u) ? -f0 : f0;
+            const float w1 = ((sg >> (baseComp + 1)) & 1u) ? -f1 : f1;
+            const float w2 = ((sg >> (baseComp + 2)) & 1u) ? -f2 : f2;
+            const float w3 = ((sg >> (baseComp + 3)) & 1u) ? -f3 : f3;
             const float4 xv = *reinterpret_cast<const float4*>(xSb + elemBase);
             const float dot = fmaf(xv.x, w0, fmaf(xv.y, w1, fmaf(xv.z, w2, xv.w * w3)));
             acc = fmaf(dg, dot, acc);
@@ -2422,10 +2431,11 @@ SD_DEVICE SD_INLINE void moeDotIq3BurstChunk(
     __syncwarp();
 }
 
-// Round 163b: Specialized MXFP4 non-SwiGLU Up decode kernel for narrow dIn <= 768 (e.g. NemoChonk dIn=768,
-// hExp=4096): 32 rows/CTA (8 rows/warp in 2x 4-row sub-warp groups, 8 lanes/row => 100% 32/32 lane activity
-// vs 24/32 idle, 8x fewer sPad loads/barriers 10,240->1,280, 102-uint4 contiguous LDG.128 burst per group,
-// 4-way hardware broadcast on stride-33 sPad). minBlocks=6 gives REG<=72 STACK:0 (6-7 CTAs/SM, 24-28 warps/SM).
+// Round 163b + Round 164: Specialized MXFP4 non-SwiGLU Up decode kernel for narrow dIn <= 768 (e.g. NemoChonk
+// dIn=768, hExp=4096): 32 rows/CTA (2x 4-row sub-warp groups, 8 lanes/row => 100% 32/32 active lanes),
+// 8x fewer sPad loads/barriers (10,240->1,280), 102-uint4 contiguous LDG.128 burst, stride-36 16B-aligned sPad
+// with float4 LDS.128 (0 bank conflicts across 8-lane sub-warps + 4-way multicast), and 100% branchless
+// 5-word aligned LDS.32 + __funnelshift_r weight unpack (zero 3-way warp divergence).
 SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 6) void moeIndexedUpMxfp4Pack4Kernel(
     const void* __restrict__ xBuf, int xTypeCode,
     const uint8_t* __restrict__ wUp, LongType upRowBytes,
@@ -2433,8 +2443,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 6) void moeIndexedUpMxfp4Pack4Kerne
     float* __restrict__ inter,
     LongType numExperts, LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale) {
-    __shared__ float sPad[24 * 33];                       // 3,168 B (dIn <= 768, 0 bank conflicts)
-    __shared__ __align__(16) uint32_t sW32[MOE_FFN_WARPS][424]; // 6,784 B (4 * 408B = 1,632B + 32B pad)
+    __shared__ __align__(16) float sPad[24 * 36];         // 3,456 B (16B-aligned float4 LDS.128, 0 bank conflicts for 8-lane sub-warp)
+    __shared__ __align__(16) uint32_t sW32[MOE_FFN_WARPS][424]; // 6,784 B (4 * 408B = 1,632B + 64B pad)
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -2454,7 +2464,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 6) void moeIndexedUpMxfp4Pack4Kerne
         const LongType tok = slot / topK;
         const int dInInt = static_cast<int>(dIn);
         for (int i = threadIdx.x; i < dInInt; i += MOE_FFN_THREADS) {
-            sPad[(i >> 5) * 33 + (i & 31)] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + i);
+            sPad[(i >> 5) * 36 + (i & 31)] = moeLoadFloat(xBuf, xTypeCode, tok * dIn + i);
         }
     }
     __syncthreads();
@@ -2502,20 +2512,28 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 6) void moeIndexedUpMxfp4Pack4Kerne
             for (int b = subLane; b < nBlocks; b += 8) {
                 const uint8_t* blk = rowBase + b * 17;
                 const float d = moeGgmlMxfp4HalfScale(blk[0]);
-                const float* xBlk = sPad + b * 33;
+                const float* xBlk = sPad + b * 36;
+                const uintptr_t qAddr = reinterpret_cast<uintptr_t>(blk + 1);
+                const uint32_t qShift = static_cast<uint32_t>(qAddr & 3u) << 3;
+                const uint32_t* qW = reinterpret_cast<const uint32_t*>(qAddr & ~static_cast<uintptr_t>(3u));
+                uint32_t prevW = qW[0];
                 float bs = 0.0f;
                 #pragma unroll 1
                 for (int j4 = 0; j4 < 4; ++j4) {
                     const int jBase = j4 << 2;
-                    const uint32_t p4 = moeReadSmemU32(blk + 1 + jBase);
-                    bs = fmaf(xBlk[jBase + 0], moeGgmlMxfp4Lut(p4 & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 16], moeGgmlMxfp4Lut((p4 >> 4) & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 1], moeGgmlMxfp4Lut((p4 >> 8) & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 17], moeGgmlMxfp4Lut((p4 >> 12) & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 2], moeGgmlMxfp4Lut((p4 >> 16) & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 18], moeGgmlMxfp4Lut((p4 >> 20) & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 3], moeGgmlMxfp4Lut((p4 >> 24) & 0x0Fu), bs);
-                    bs = fmaf(xBlk[jBase + 19], moeGgmlMxfp4Lut(p4 >> 28), bs);
+                    const uint32_t nextW = qW[j4 + 1];
+                    const uint32_t p4 = __funnelshift_r(prevW, nextW, qShift);
+                    prevW = nextW;
+                    const float4 xLo = *reinterpret_cast<const float4*>(xBlk + jBase);
+                    const float4 xHi = *reinterpret_cast<const float4*>(xBlk + jBase + 16);
+                    bs = fmaf(xLo.x, moeGgmlMxfp4Lut(p4 & 0x0Fu), bs);
+                    bs = fmaf(xHi.x, moeGgmlMxfp4Lut((p4 >> 4) & 0x0Fu), bs);
+                    bs = fmaf(xLo.y, moeGgmlMxfp4Lut((p4 >> 8) & 0x0Fu), bs);
+                    bs = fmaf(xHi.y, moeGgmlMxfp4Lut((p4 >> 12) & 0x0Fu), bs);
+                    bs = fmaf(xLo.z, moeGgmlMxfp4Lut((p4 >> 16) & 0x0Fu), bs);
+                    bs = fmaf(xHi.z, moeGgmlMxfp4Lut((p4 >> 20) & 0x0Fu), bs);
+                    bs = fmaf(xLo.w, moeGgmlMxfp4Lut((p4 >> 24) & 0x0Fu), bs);
+                    bs = fmaf(xHi.w, moeGgmlMxfp4Lut(p4 >> 28), bs);
                 }
                 acc = fmaf(bs, d, acc);
             }

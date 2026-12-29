@@ -962,40 +962,37 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
                 }
 
                 if (fullTile) {
-                    // Round 163b: 2-block simultaneous wave with disjoint pLo/pHi lifetimes (pHi = aBase0 + kBase + elem0 + 32)
-                    // and zero extra loop pointer regs, eliminating sm_121 STACK:8 and keeping <bf16,bf16,4>/<ff,4> STACK:0.
+                    // Round 164: Pre-scale wLo0..3 = dSc0*qLo - dMin0 and wHi0..3 = dSc1*qHi - dMin1 ONCE
+                    // before the BM loop: cuts per-block ALU 72 -> 40 FLOPs (1.8x) and frees dSc0/dMin0/dot0/sum0
+                    // (4 live regs) across the BM loop, eliminating sm_121 STACK:8 while holding 288B in flight.
                     auto accumBlockFull = [&](uint4 hdr, uint32_t q4, long long kBase) {
                         AccT dSc0, dMin0, dSc1, dMin1;
                         qmmDecodeQ4KHeaderUint4<AccT>(hdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
                         {
                             const ActT* pLo = aBase0 + kBase + elem0;
-                            const AccT qLo0 = static_cast<AccT>(q4 & 0x0Fu);
-                            const AccT qLo1 = static_cast<AccT>((q4 >> 8) & 0x0Fu);
-                            const AccT qLo2 = static_cast<AccT>((q4 >> 16) & 0x0Fu);
-                            const AccT qLo3 = static_cast<AccT>((q4 >> 24) & 0x0Fu);
+                            const AccT wLo0 = dSc0 * static_cast<AccT>(q4 & 0x0Fu) - dMin0;
+                            const AccT wLo1 = dSc0 * static_cast<AccT>((q4 >> 8) & 0x0Fu) - dMin0;
+                            const AccT wLo2 = dSc0 * static_cast<AccT>((q4 >> 16) & 0x0Fu) - dMin0;
+                            const AccT wLo3 = dSc0 * static_cast<AccT>((q4 >> 24) & 0x0Fu) - dMin0;
 #pragma unroll
                             for (int mi = 0; mi < BM; ++mi) {
                                 AccT a0, a1, a2, a3;
                                 qmmLoad4<ActT, AccT>(pLo, true, a0, a1, a2, a3);
-                                const AccT dot0 = a0 * qLo0 + a1 * qLo1 + a2 * qLo2 + a3 * qLo3;
-                                const AccT sum0 = (a0 + a1) + (a2 + a3);
-                                acc[mi] += dSc0 * dot0 - dMin0 * sum0;
+                                acc[mi] += a0 * wLo0 + a1 * wLo1 + a2 * wLo2 + a3 * wLo3;
                                 pLo += K;
                             }
                         }
                         {
                             const ActT* pHi = aBase0 + kBase + elem0 + 32;
-                            const AccT qHi0 = static_cast<AccT>((q4 >> 4) & 0x0Fu);
-                            const AccT qHi1 = static_cast<AccT>((q4 >> 12) & 0x0Fu);
-                            const AccT qHi2 = static_cast<AccT>((q4 >> 20) & 0x0Fu);
-                            const AccT qHi3 = static_cast<AccT>(q4 >> 28);
+                            const AccT wHi0 = dSc1 * static_cast<AccT>((q4 >> 4) & 0x0Fu) - dMin1;
+                            const AccT wHi1 = dSc1 * static_cast<AccT>((q4 >> 12) & 0x0Fu) - dMin1;
+                            const AccT wHi2 = dSc1 * static_cast<AccT>((q4 >> 20) & 0x0Fu) - dMin1;
+                            const AccT wHi3 = dSc1 * static_cast<AccT>(q4 >> 28) - dMin1;
 #pragma unroll
                             for (int mi = 0; mi < BM; ++mi) {
                                 AccT b0, b1, b2, b3;
                                 qmmLoad4<ActT, AccT>(pHi, true, b0, b1, b2, b3);
-                                const AccT dot1 = b0 * qHi0 + b1 * qHi1 + b2 * qHi2 + b3 * qHi3;
-                                const AccT sum1 = (b0 + b1) + (b2 + b3);
-                                acc[mi] += dSc1 * dot1 - dMin1 * sum1;
+                                acc[mi] += b0 * wHi0 + b1 * wHi1 + b2 * wHi2 + b3 * wHi3;
                                 pHi += K;
                             }
                         }
@@ -2190,9 +2187,8 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : (BM <= 4 ? 6
                     acc[mi] = static_cast<AccT>(0);
                 }
 
-                // Round 161: Split low/high nibble passes & factor dsLo/dsHi out of the 4-elem dot so only
-                // 4 weight regs (instead of 8) and 1 base pointer (instead of BM pointers) are live across
-                // the BM loop — drops Q6K BM=4 from 116-128 regs (STACK:16 on f32) to <=80 regs (STACK:0, 6 CTAs/SM).
+                // Round 161 + Round 164: Split low/high nibble passes, pre-scale wLo0..3 / wHi0..3 ONCE
+                // before the BM loop (frees dsLo/dsHi regs & eliminates 2*BM muls), and step pLo/pHi += K.
                 auto accumQ6BlockMulti = [&](uint16_t dBits, int8_t scLo, int8_t scHi,
                                              uint32_t ql4, uint32_t qh4, long long kBase) {
                     const AccT d = static_cast<AccT>(__half2float(__ushort_as_half(dBits)));
@@ -2208,30 +2204,30 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : (BM <= 4 ? 6
                     const uint32_t qhB3 = qh4 >> 24;
                     const long long aBase = kBase + actOff;
                     {
-                        const AccT qLo0 = static_cast<AccT>(static_cast<int>((qlB0 & 0xFu) | (((qhB0 >> qhShiftLo) & 3u) << 4)) - 32);
-                        const AccT qLo1 = static_cast<AccT>(static_cast<int>((qlB1 & 0xFu) | (((qhB1 >> qhShiftLo) & 3u) << 4)) - 32);
-                        const AccT qLo2 = static_cast<AccT>(static_cast<int>((qlB2 & 0xFu) | (((qhB2 >> qhShiftLo) & 3u) << 4)) - 32);
-                        const AccT qLo3 = static_cast<AccT>(static_cast<int>((qlB3 & 0xFu) | (((qhB3 >> qhShiftLo) & 3u) << 4)) - 32);
+                        const AccT wLo0 = dsLo * static_cast<AccT>(static_cast<int>((qlB0 & 0xFu) | (((qhB0 >> qhShiftLo) & 3u) << 4)) - 32);
+                        const AccT wLo1 = dsLo * static_cast<AccT>(static_cast<int>((qlB1 & 0xFu) | (((qhB1 >> qhShiftLo) & 3u) << 4)) - 32);
+                        const AccT wLo2 = dsLo * static_cast<AccT>(static_cast<int>((qlB2 & 0xFu) | (((qhB2 >> qhShiftLo) & 3u) << 4)) - 32);
+                        const AccT wLo3 = dsLo * static_cast<AccT>(static_cast<int>((qlB3 & 0xFu) | (((qhB3 >> qhShiftLo) & 3u) << 4)) - 32);
 #pragma unroll
                         for (int mi = 0; mi < BM; ++mi) {
                             if (fullTile || (mBase + mi < M)) {
                                 AccT x0, x1, x2, x3;
                                 qmmLoadAct4<ActT, AccT>(aBase0 + mi * K + aBase, x0, x1, x2, x3);
-                                acc[mi] += dsLo * (qLo0 * x0 + qLo1 * x1 + qLo2 * x2 + qLo3 * x3);
+                                acc[mi] += wLo0 * x0 + wLo1 * x1 + wLo2 * x2 + wLo3 * x3;
                             }
                         }
                     }
                     {
-                        const AccT qHi0 = static_cast<AccT>(static_cast<int>((qlB0 >> 4) | (((qhB0 >> qhShiftHi) & 3u) << 4)) - 32);
-                        const AccT qHi1 = static_cast<AccT>(static_cast<int>((qlB1 >> 4) | (((qhB1 >> qhShiftHi) & 3u) << 4)) - 32);
-                        const AccT qHi2 = static_cast<AccT>(static_cast<int>((qlB2 >> 4) | (((qhB2 >> qhShiftHi) & 3u) << 4)) - 32);
-                        const AccT qHi3 = static_cast<AccT>(static_cast<int>((qlB3 >> 4) | (((qhB3 >> qhShiftHi) & 3u) << 4)) - 32);
+                        const AccT wHi0 = dsHi * static_cast<AccT>(static_cast<int>((qlB0 >> 4) | (((qhB0 >> qhShiftHi) & 3u) << 4)) - 32);
+                        const AccT wHi1 = dsHi * static_cast<AccT>(static_cast<int>((qlB1 >> 4) | (((qhB1 >> qhShiftHi) & 3u) << 4)) - 32);
+                        const AccT wHi2 = dsHi * static_cast<AccT>(static_cast<int>((qlB2 >> 4) | (((qhB2 >> qhShiftHi) & 3u) << 4)) - 32);
+                        const AccT wHi3 = dsHi * static_cast<AccT>(static_cast<int>((qlB3 >> 4) | (((qhB3 >> qhShiftHi) & 3u) << 4)) - 32);
 #pragma unroll
                         for (int mi = 0; mi < BM; ++mi) {
                             if (fullTile || (mBase + mi < M)) {
                                 AccT x0, x1, x2, x3;
                                 qmmLoadAct4<ActT, AccT>(aBase0 + mi * K + aBase + 64, x0, x1, x2, x3);
-                                acc[mi] += dsHi * (qHi0 * x0 + qHi1 * x1 + qHi2 * x2 + qHi3 * x3);
+                                acc[mi] += wHi0 * x0 + wHi1 * x1 + wHi2 * x2 + wHi3 * x3;
                             }
                         }
                     }
