@@ -447,18 +447,18 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
 
   if constexpr (std::is_same<AccT, float>::value && TileM == 64 && TileN == 64 && TileK == 32 &&
                 RegM == 4 && static_cast<int>(serialTile2DRegN) == 4) {
-    // Double-buffered 64x64x32 SMEM with stride=68 (16-byte aligned for float4 LDS.128,
-    // bank-conflict-free: 68 % 32 == 4, 34,816 B total -> 2 CTAs/SM). Each thread computes
-    // a contiguous 4x4 sub-tile (ty*4..+3, tx*4..+3) using 2 LDS.128 per K step (4x fewer
-    // SMEM loads vs 8 LDS.32), 1 __syncthreads() per 32-K step, register-pipelined LDG.128
-    // prefetch overlapped with 512 FMAs, and coalesced float4 STG.128 output store.
-    // Accumulates k = 0..K-1 in strictly ascending matmulFma order (100% bit-exact).
-    constexpr int kStride = 68;
-    constexpr int kStageMat = TileK * kStride;       // 2,176 floats (8,704 B)
-    constexpr int kStagePair = 2 * kStageMat;        // 4,352 floats (17,408 B)
+    // Double-buffered 64x64x32 SMEM with XOR-swizzled stride=64 (32,768 B total, exact 16B
+    // alignment for float4 LDS.128, ZERO bank conflicts on BOTH 8-element transposed STS.32
+    // stores and float4 LDS.128 reads!). Register double-buffering (av/bv prefetch) hides
+    // LDS.128 latency behind the 16 FMAs, while accumulating k = 0..K-1 in strictly ascending
+    // matmulFma order (100% bit-exact).
+    constexpr int kStride = 64;
+    constexpr int kStageMat = TileK * kStride;       // 2,048 floats (8,192 B)
+    constexpr int kStagePair = 2 * kStageMat;        // 4,096 floats (16,384 B)
     float* smemBase = reinterpret_cast<float*>(sharedStorage);
     const float alphaF = static_cast<float>(alpha);
     const float betaF = static_cast<float>(beta);
+    const int swzVecRow = vecRow ^ ((tid & 3) << 3);
 
     auto loadFullStage = [&](int stage, LongType firstRow, LongType firstCol, LongType firstK, int activeK) {
       float* aTile = smemBase + stage * kStagePair;
@@ -471,19 +471,19 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
               float xv[8];
               serialUnpack8ToFloat<X>(__ldg(reinterpret_cast<const uint4*>(xPtr)), xv);
               #pragma unroll
-              for (int j = 0; j < 8; ++j) aTile[(vecK0 + j) * kStride + vecRow] = xv[j];
+              for (int j = 0; j < 8; ++j) aTile[(vecK0 + j) * kStride + swzVecRow] = xv[j];
             } else {
               #pragma unroll
-              for (int j = 0; j < 8; ++j) aTile[(vecK0 + j) * kStride + vecRow] = static_cast<float>(xPtr[j]);
+              for (int j = 0; j < 8; ++j) aTile[(vecK0 + j) * kStride + swzVecRow] = static_cast<float>(xPtr[j]);
             }
           } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) aTile[(vecK0 + j) * kStride + vecRow] = 0.0f;
+            for (int j = 0; j < 8; ++j) aTile[(vecK0 + j) * kStride + swzVecRow] = 0.0f;
           }
         } else {
           for (int i = tid; i < TileM * activeK; i += blockDim.x) {
             const int r = i / activeK, k = i - r * activeK;
-            aTile[k * kStride + r] = (firstRow + r < layout.m)
+            aTile[k * kStride + (r ^ (((k >> 3) & 3) << 3))] = (firstRow + r < layout.m)
                 ? static_cast<float>(x[(firstRow + r) * layout.aRow + firstK + k]) : 0.0f;
           }
         }
@@ -491,37 +491,39 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
         if (activeK == TileK) {
           const int f4K0 = (tid & 7) << 2;
           const int f4RowBase = tid >> 3;
+          const int f4Swz = ((tid >> 1) & 3) << 3;
           #pragma unroll
           for (int pass = 0; pass < TileM; pass += 32) {
             const int r = f4RowBase + pass;
+            const int swzR = r ^ f4Swz;
             if (firstRow + r < layout.m) {
               const float* xPtr = x + (firstRow + r) * layout.aRow + firstK + f4K0;
               if ((reinterpret_cast<uintptr_t>(xPtr) & 15u) == 0u) {
                 const float4 fv = __ldg(reinterpret_cast<const float4*>(xPtr));
-                aTile[(f4K0 + 0) * kStride + r] = fv.x;
-                aTile[(f4K0 + 1) * kStride + r] = fv.y;
-                aTile[(f4K0 + 2) * kStride + r] = fv.z;
-                aTile[(f4K0 + 3) * kStride + r] = fv.w;
+                aTile[(f4K0 + 0) * kStride + swzR] = fv.x;
+                aTile[(f4K0 + 1) * kStride + swzR] = fv.y;
+                aTile[(f4K0 + 2) * kStride + swzR] = fv.z;
+                aTile[(f4K0 + 3) * kStride + swzR] = fv.w;
               } else {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * kStride + r] = __ldg(xPtr + j);
+                for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * kStride + swzR] = __ldg(xPtr + j);
               }
             } else {
               #pragma unroll
-              for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * kStride + r] = 0.0f;
+              for (int j = 0; j < 4; ++j) aTile[(f4K0 + j) * kStride + swzR] = 0.0f;
             }
           }
         } else {
           for (int i = tid; i < TileM * activeK; i += blockDim.x) {
             const int r = i / activeK, k = i - r * activeK;
-            aTile[k * kStride + r] = (firstRow + r < layout.m)
+            aTile[k * kStride + (r ^ (((k >> 3) & 3) << 3))] = (firstRow + r < layout.m)
                 ? __ldg(x + (firstRow + r) * layout.aRow + firstK + k) : 0.0f;
           }
         }
       } else {
         for (int i = tid; i < TileM * activeK; i += blockDim.x) {
           const int r = i / activeK, k = i - r * activeK;
-          aTile[k * kStride + r] = (firstRow + r < layout.m)
+          aTile[k * kStride + (r ^ (((k >> 3) & 3) << 3))] = (firstRow + r < layout.m)
               ? static_cast<float>(x[(firstRow + r) * layout.aRow + firstK + k]) : 0.0f;
         }
       }
@@ -534,19 +536,19 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
               float yv[8];
               serialUnpack8ToFloat<Y>(__ldg(reinterpret_cast<const uint4*>(yPtr)), yv);
               #pragma unroll
-              for (int j = 0; j < 8; ++j) bTile[(vecK0 + j) * kStride + vecRow] = yv[j];
+              for (int j = 0; j < 8; ++j) bTile[(vecK0 + j) * kStride + swzVecRow] = yv[j];
             } else {
               #pragma unroll
-              for (int j = 0; j < 8; ++j) bTile[(vecK0 + j) * kStride + vecRow] = static_cast<float>(yPtr[j]);
+              for (int j = 0; j < 8; ++j) bTile[(vecK0 + j) * kStride + swzVecRow] = static_cast<float>(yPtr[j]);
             }
           } else {
             #pragma unroll
-            for (int j = 0; j < 8; ++j) bTile[(vecK0 + j) * kStride + vecRow] = 0.0f;
+            for (int j = 0; j < 8; ++j) bTile[(vecK0 + j) * kStride + swzVecRow] = 0.0f;
           }
         } else {
           for (int i = tid; i < TileN * activeK; i += blockDim.x) {
             const int n = i / activeK, k = i - n * activeK;
-            bTile[k * kStride + n] = (firstCol + n < layout.n)
+            bTile[k * kStride + (n ^ (((k >> 3) & 3) << 3))] = (firstCol + n < layout.n)
                 ? static_cast<float>(y[(firstCol + n) * layout.k + firstK + k]) : 0.0f;
           }
         }
@@ -554,37 +556,39 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
         if (activeK == TileK) {
           const int f4K0 = (tid & 7) << 2;
           const int f4ColBase = tid >> 3;
+          const int f4Swz = ((tid >> 1) & 3) << 3;
           #pragma unroll
           for (int pass = 0; pass < TileN; pass += 32) {
             const int n = f4ColBase + pass;
+            const int swzN = n ^ f4Swz;
             if (firstCol + n < layout.n) {
               const float* yPtr = y + (firstCol + n) * layout.k + firstK + f4K0;
               if ((reinterpret_cast<uintptr_t>(yPtr) & 15u) == 0u) {
                 const float4 fv = __ldg(reinterpret_cast<const float4*>(yPtr));
-                bTile[(f4K0 + 0) * kStride + n] = fv.x;
-                bTile[(f4K0 + 1) * kStride + n] = fv.y;
-                bTile[(f4K0 + 2) * kStride + n] = fv.z;
-                bTile[(f4K0 + 3) * kStride + n] = fv.w;
+                bTile[(f4K0 + 0) * kStride + swzN] = fv.x;
+                bTile[(f4K0 + 1) * kStride + swzN] = fv.y;
+                bTile[(f4K0 + 2) * kStride + swzN] = fv.z;
+                bTile[(f4K0 + 3) * kStride + swzN] = fv.w;
               } else {
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * kStride + n] = __ldg(yPtr + j);
+                for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * kStride + swzN] = __ldg(yPtr + j);
               }
             } else {
               #pragma unroll
-              for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * kStride + n] = 0.0f;
+              for (int j = 0; j < 4; ++j) bTile[(f4K0 + j) * kStride + swzN] = 0.0f;
             }
           }
         } else {
           for (int i = tid; i < TileN * activeK; i += blockDim.x) {
             const int n = i / activeK, k = i - n * activeK;
-            bTile[k * kStride + n] = (firstCol + n < layout.n)
+            bTile[k * kStride + (n ^ (((k >> 3) & 3) << 3))] = (firstCol + n < layout.n)
                 ? __ldg(y + (firstCol + n) * layout.k + firstK + k) : 0.0f;
           }
         }
       } else {
         for (int i = tid; i < TileN * activeK; i += blockDim.x) {
           const int n = i / activeK, k = i - n * activeK;
-          bTile[k * kStride + n] = (firstCol + n < layout.n)
+          bTile[k * kStride + (n ^ (((k >> 3) & 3) << 3))] = (firstCol + n < layout.n)
               ? static_cast<float>(y[(firstCol + n) * layout.k + firstK + k]) : 0.0f;
         }
       }
@@ -594,6 +598,8 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
         ((layout.k & 7) == 0) && ((layout.aRow & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u) &&
         ((reinterpret_cast<uintptr_t>(y) & 15u) == 0u);
+    const int ty4 = ty << 2;
+    const int tx4 = tx << 2;
 
     for (LongType tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
       const LongType firstRow = (tile / nTiles) * TileM;
@@ -630,12 +636,9 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
             }
           }
 
-          const float* aCur = smemBase + curStage * kStagePair + ty * 4;
-          const float* bCur = smemBase + curStage * kStagePair + kStageMat + tx * 4;
-          #pragma unroll 4
-          for (int k = 0; k < activeK; ++k) {
-            const float4 av = *reinterpret_cast<const float4*>(aCur + k * kStride);
-            const float4 bv = *reinterpret_cast<const float4*>(bCur + k * kStride);
+          const float* aStage = smemBase + curStage * kStagePair;
+          const float* bStage = aStage + kStageMat;
+          auto accum4x4 = [&](float4 av, float4 bv) {
             sums[0][0] = ops::helpers::matmulFma(av.x, bv.x, sums[0][0]);
             sums[0][1] = ops::helpers::matmulFma(av.x, bv.y, sums[0][1]);
             sums[0][2] = ops::helpers::matmulFma(av.x, bv.z, sums[0][2]);
@@ -652,6 +655,41 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
             sums[3][1] = ops::helpers::matmulFma(av.w, bv.y, sums[3][1]);
             sums[3][2] = ops::helpers::matmulFma(av.w, bv.z, sums[3][2]);
             sums[3][3] = ops::helpers::matmulFma(av.w, bv.w, sums[3][3]);
+          };
+
+          if (activeK == TileK) {
+            float4 avCur = *reinterpret_cast<const float4*>(aStage + ty4);
+            float4 bvCur = *reinterpret_cast<const float4*>(bStage + tx4);
+            #pragma unroll
+            for (int kg = 0; kg < 4; ++kg) {
+              const int aOff = ty4 ^ (kg << 3);
+              const int bOff = tx4 ^ (kg << 3);
+              const int aNextGrp = ty4 ^ (((kg + 1) & 3) << 3);
+              const int bNextGrp = tx4 ^ (((kg + 1) & 3) << 3);
+              #pragma unroll
+              for (int kj = 0; kj < 8; ++kj) {
+                const int k = (kg << 3) + kj;
+                float4 avNxt, bvNxt;
+                if (k + 1 < TileK) {
+                  const int nAOff = (kj < 7) ? aOff : aNextGrp;
+                  const int nBOff = (kj < 7) ? bOff : bNextGrp;
+                  avNxt = *reinterpret_cast<const float4*>(aStage + (k + 1) * kStride + nAOff);
+                  bvNxt = *reinterpret_cast<const float4*>(bStage + (k + 1) * kStride + nBOff);
+                }
+                accum4x4(avCur, bvCur);
+                if (k + 1 < TileK) {
+                  avCur = avNxt;
+                  bvCur = bvNxt;
+                }
+              }
+            }
+          } else {
+            for (int k = 0; k < activeK; ++k) {
+              const int swz = ((k >> 3) & 3) << 3;
+              const float4 av = *reinterpret_cast<const float4*>(aStage + k * kStride + (ty4 ^ swz));
+              const float4 bv = *reinterpret_cast<const float4*>(bStage + k * kStride + (tx4 ^ swz));
+              accum4x4(av, bv);
+            }
           }
 
           if (hasNext) {
@@ -664,19 +702,19 @@ static SD_KERNEL __launch_bounds__(256, 2) void serialGemmTiled2DKernel(
                   float xv[8];
                   serialUnpack8ToFloat<X>(prefA, xv);
                   #pragma unroll
-                  for (int j = 0; j < 8; ++j) aNext[(vecK0 + j) * kStride + vecRow] = xv[j];
+                  for (int j = 0; j < 8; ++j) aNext[(vecK0 + j) * kStride + swzVecRow] = xv[j];
                 } else {
                   #pragma unroll
-                  for (int j = 0; j < 8; ++j) aNext[(vecK0 + j) * kStride + vecRow] = 0.0f;
+                  for (int j = 0; j < 8; ++j) aNext[(vecK0 + j) * kStride + swzVecRow] = 0.0f;
                 }
                 if (firstCol + vecRow < layout.n) {
                   float yv[8];
                   serialUnpack8ToFloat<Y>(prefB, yv);
                   #pragma unroll
-                  for (int j = 0; j < 8; ++j) bNext[(vecK0 + j) * kStride + vecRow] = yv[j];
+                  for (int j = 0; j < 8; ++j) bNext[(vecK0 + j) * kStride + swzVecRow] = yv[j];
                 } else {
                   #pragma unroll
-                  for (int j = 0; j < 8; ++j) bNext[(vecK0 + j) * kStride + vecRow] = 0.0f;
+                  for (int j = 0; j < 8; ++j) bNext[(vecK0 + j) * kStride + swzVecRow] = 0.0f;
                 }
               } else {
                 loadFullStage(nextStage, firstRow, firstCol, nextK, nextActiveK);
@@ -1099,7 +1137,7 @@ static void launchSerialGemmTiled2D(dim3 dims, cudaStream_t* stream, NDArray* x,
   }
   const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(dims.x, tiles64));
   const size_t smemBytes = (std::is_same<AccT, float>::value)
-      ? static_cast<size_t>(2 * 2 * serialTile2DK * 68) * sizeof(float)
+      ? static_cast<size_t>(2 * 2 * serialTile2DK * 64) * sizeof(float)
       : static_cast<size_t>(dims.z);
   serialGemmTiled2DKernel<X, Y, Z, static_cast<int>(serialTile2DM)><<<blocks, dims.y, smemBytes, *stream>>>(
       a, b, c, layout, alpha, beta);

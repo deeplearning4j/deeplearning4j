@@ -7397,7 +7397,42 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskKernel(
 //   2. qsaPoolNormRopeKernel (active visible blocks [0 .. maxVis) only; instant exit when maxVis <= kEff)
 //   3. qsaBlockScoreTopkMaskKernel (4-warp register-Q dot + 4-pass radix TopK + direct float4 mask expand)
 
-SD_DEVICE SD_INLINE void qsaCopyMaskRange(
+SD_DEVICE SD_INLINE float4 qsaLoadFloat4(const void* buf, int typeCode, LongType elemIdx) {
+    if (typeCode == 0) {
+        const float* p = static_cast<const float*>(buf) + elemIdx;
+        if ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u) {
+            return __ldg(reinterpret_cast<const float4*>(p));
+        }
+        return make_float4(__ldg(p), __ldg(p + 1), __ldg(p + 2), __ldg(p + 3));
+    }
+    if (typeCode == 2) {
+        const uint16_t* p = static_cast<const uint16_t*>(buf) + elemIdx;
+        if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
+            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(p));
+            return make_float4(
+                __uint_as_float((raw.x & 0xFFFFu) << 16),
+                __uint_as_float(raw.x & 0xFFFF0000u),
+                __uint_as_float((raw.y & 0xFFFFu) << 16),
+                __uint_as_float(raw.y & 0xFFFF0000u));
+        }
+    } else if (typeCode == 1) {
+        const uint16_t* p = static_cast<const uint16_t*>(buf) + elemIdx;
+        if ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u) {
+            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(p));
+            const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+            const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+            return make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+    }
+    return make_float4(
+        moeLoadFloat(buf, typeCode, elemIdx + 0),
+        moeLoadFloat(buf, typeCode, elemIdx + 1),
+        moeLoadFloat(buf, typeCode, elemIdx + 2),
+        moeLoadFloat(buf, typeCode, elemIdx + 3));
+}
+
+template <int kThreads>
+SD_DEVICE SD_INLINE void qsaCopyMaskRangeT(
     const float* __restrict__ maskRow, float* __restrict__ outRow,
     LongType beginK, LongType endK, int tid) {
     if (beginK >= endK) return;
@@ -7408,22 +7443,55 @@ SD_DEVICE SD_INLINE void qsaCopyMaskRange(
         const LongType alignedStart = (beginK + 3LL) & ~3LL;
         const LongType alignedEnd = endK & ~3LL;
         if (alignedStart < alignedEnd) {
-            for (LongType k = beginK + tid; k < alignedStart; k += 128) {
+            for (LongType k = beginK + tid; k < alignedStart; k += kThreads) {
                 outRow[k] = __ldg(maskRow + k);
             }
             const float4* m4 = reinterpret_cast<const float4*>(maskRow);
             float4* o4 = reinterpret_cast<float4*>(outRow);
             const LongType vStart = alignedStart >> 2;
             const LongType vEnd = alignedEnd >> 2;
-            for (LongType v = vStart + tid; v < vEnd; v += 128) {
+            for (LongType v = vStart + tid; v < vEnd; v += kThreads) {
                 o4[v] = __ldg(m4 + v);
             }
             k0 = alignedEnd;
         }
     }
-    for (LongType k = k0 + tid; k < endK; k += 128) {
+    for (LongType k = k0 + tid; k < endK; k += kThreads) {
         outRow[k] = __ldg(maskRow + k);
     }
+}
+
+template <int kThreads>
+SD_DEVICE SD_INLINE void qsaFillMaskRangeT(
+    float* __restrict__ outRow, LongType beginK, LongType endK, float fillVal, int tid) {
+    if (beginK >= endK) return;
+    LongType k0 = beginK;
+    if ((reinterpret_cast<uintptr_t>(outRow) & 15u) == 0u) {
+        const LongType alignedStart = (beginK + 3LL) & ~3LL;
+        const LongType alignedEnd = endK & ~3LL;
+        if (alignedStart < alignedEnd) {
+            for (LongType k = beginK + tid; k < alignedStart; k += kThreads) {
+                outRow[k] = fillVal;
+            }
+            float4* o4 = reinterpret_cast<float4*>(outRow);
+            const float4 fv = make_float4(fillVal, fillVal, fillVal, fillVal);
+            const LongType vStart = alignedStart >> 2;
+            const LongType vEnd = alignedEnd >> 2;
+            for (LongType v = vStart + tid; v < vEnd; v += kThreads) {
+                o4[v] = fv;
+            }
+            k0 = alignedEnd;
+        }
+    }
+    for (LongType k = k0 + tid; k < endK; k += kThreads) {
+        outRow[k] = fillVal;
+    }
+}
+
+SD_DEVICE SD_INLINE void qsaCopyMaskRange(
+    const float* __restrict__ maskRow, float* __restrict__ outRow,
+    LongType beginK, LongType endK, int tid) {
+    qsaCopyMaskRangeT<128>(maskRow, outRow, beginK, endK, tid);
 }
 
 SD_KERNEL __launch_bounds__(128, 4) void qsaPoolNormRopeKernel(
@@ -7576,29 +7644,49 @@ SD_KERNEL __launch_bounds__(128, 4) void qsaBlockScoreTopkMaskKernel(
 
     if (Hidx == 4 && Didx == 128) {
         // Fast register-Q path for Qwen4 (Hidx=4, Didx=128):
-        // each lane holds 4 heads x 4 dims = 16 floats permanently in registers;
-        // each warp scores one block per step with a single coalesced float4 LDG.128.
+        // vectorized Q load + 2x ILP float4 LDG.128 block scoring per warp.
         const LongType qBase = bq * 512LL + static_cast<LongType>(lane) * 4LL;
-        float4 q0, q1, q2, q3;
-        q0.x = moeLoadFloat(qBuf, qTypeCode, qBase + 0);
-        q0.y = moeLoadFloat(qBuf, qTypeCode, qBase + 1);
-        q0.z = moeLoadFloat(qBuf, qTypeCode, qBase + 2);
-        q0.w = moeLoadFloat(qBuf, qTypeCode, qBase + 3);
-        q1.x = moeLoadFloat(qBuf, qTypeCode, qBase + 128);
-        q1.y = moeLoadFloat(qBuf, qTypeCode, qBase + 129);
-        q1.z = moeLoadFloat(qBuf, qTypeCode, qBase + 130);
-        q1.w = moeLoadFloat(qBuf, qTypeCode, qBase + 131);
-        q2.x = moeLoadFloat(qBuf, qTypeCode, qBase + 256);
-        q2.y = moeLoadFloat(qBuf, qTypeCode, qBase + 257);
-        q2.z = moeLoadFloat(qBuf, qTypeCode, qBase + 258);
-        q2.w = moeLoadFloat(qBuf, qTypeCode, qBase + 259);
-        q3.x = moeLoadFloat(qBuf, qTypeCode, qBase + 384);
-        q3.y = moeLoadFloat(qBuf, qTypeCode, qBase + 385);
-        q3.z = moeLoadFloat(qBuf, qTypeCode, qBase + 386);
-        q3.w = moeLoadFloat(qBuf, qTypeCode, qBase + 387);
+        const float4 q0 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 0);
+        const float4 q1 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 128);
+        const float4 q2 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 256);
+        const float4 q3 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 384);
 
         const float4* kPool4 = reinterpret_cast<const float4*>(kPoolBatch);
-        for (LongType blk = warpId; blk < nVis; blk += 4) {
+        LongType blk = warpId;
+        for (; blk + 4 < nVis; blk += 8) {
+            const float4 kvA = __ldg(kPool4 + blk * 32LL + lane);
+            const float4 kvB = __ldg(kPool4 + (blk + 4LL) * 32LL + lane);
+            float d0A = fmaf(q0.x, kvA.x, fmaf(q0.y, kvA.y, fmaf(q0.z, kvA.z, q0.w * kvA.w)));
+            float d1A = fmaf(q1.x, kvA.x, fmaf(q1.y, kvA.y, fmaf(q1.z, kvA.z, q1.w * kvA.w)));
+            float d2A = fmaf(q2.x, kvA.x, fmaf(q2.y, kvA.y, fmaf(q2.z, kvA.z, q2.w * kvA.w)));
+            float d3A = fmaf(q3.x, kvA.x, fmaf(q3.y, kvA.y, fmaf(q3.z, kvA.z, q3.w * kvA.w)));
+            float d0B = fmaf(q0.x, kvB.x, fmaf(q0.y, kvB.y, fmaf(q0.z, kvB.z, q0.w * kvB.w)));
+            float d1B = fmaf(q1.x, kvB.x, fmaf(q1.y, kvB.y, fmaf(q1.z, kvB.z, q1.w * kvB.w)));
+            float d2B = fmaf(q2.x, kvB.x, fmaf(q2.y, kvB.y, fmaf(q2.z, kvB.z, q2.w * kvB.w)));
+            float d3B = fmaf(q3.x, kvB.x, fmaf(q3.y, kvB.y, fmaf(q3.z, kvB.z, q3.w * kvB.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0A += __shfl_xor_sync(0xffffffffu, d0A, off);
+                d1A += __shfl_xor_sync(0xffffffffu, d1A, off);
+                d2A += __shfl_xor_sync(0xffffffffu, d2A, off);
+                d3A += __shfl_xor_sync(0xffffffffu, d3A, off);
+                d0B += __shfl_xor_sync(0xffffffffu, d0B, off);
+                d1B += __shfl_xor_sync(0xffffffffu, d1B, off);
+                d2B += __shfl_xor_sync(0xffffffffu, d2B, off);
+                d3B += __shfl_xor_sync(0xffffffffu, d3B, off);
+            }
+            if (lane == 0) {
+                const float sA = ((fmaxf(0.0f, d0A) + fmaxf(0.0f, d1A))
+                                + (fmaxf(0.0f, d2A) + fmaxf(0.0f, d3A))) * scale;
+                const uint32_t oA = dsaFloatToOrdered(sA);
+                ordRow[blk] = oA ? oA : 1u;
+                const float sB = ((fmaxf(0.0f, d0B) + fmaxf(0.0f, d1B))
+                                + (fmaxf(0.0f, d2B) + fmaxf(0.0f, d3B))) * scale;
+                const uint32_t oB = dsaFloatToOrdered(sB);
+                ordRow[blk + 4LL] = oB ? oB : 1u;
+            }
+        }
+        if (blk < nVis) {
             const float4 kv = __ldg(kPool4 + blk * 32LL + lane);
             float d0 = fmaf(q0.x, kv.x, fmaf(q0.y, kv.y, fmaf(q0.z, kv.z, q0.w * kv.w)));
             float d1 = fmaf(q1.x, kv.x, fmaf(q1.y, kv.y, fmaf(q1.z, kv.z, q1.w * kv.w)));
@@ -7687,6 +7775,294 @@ SD_KERNEL __launch_bounds__(128, 4) void qsaBlockScoreTopkMaskKernel(
         outRow[kv] = __ldg(maskRow + kv);
     }
     dsaFillMaskRange(outRow, keepTailEnd, writeEnd, maskFill, tid);
+}
+
+// Split-KV QSA decode/verify fast path (totalQ <= 16, nBlocks >= 64):
+//   Stage 1 (qsaSplitScoreKernel): grid=(numSplits, totalQ, 1), 128 threads — saturates all SMs
+//     for low-Q decode/MTP-verify (e.g. totalQ=4 -> grid=(24,4)=96 CTAs instead of 4 CTAs).
+//     Instant zero-work exit when nVis <= kEff (short prompts <= topKBlocks*C).
+//   Stage 2 (qsaSplitTopkExpandKernel): grid=(totalQ, 1, 1), 256 threads — 4-banked uint4 radix
+//     TopK over ordRow[0..nVis) + direct float4 token-level mask expansion (or exact short-circuit).
+SD_KERNEL __launch_bounds__(128, 4) void qsaSplitScoreKernel(
+    const void* __restrict__ qBuf, int qTypeCode,
+    const float* __restrict__ kPooled,
+    const void* __restrict__ posOffsetBuf, bool posOffsetIsInt64,
+    uint32_t* __restrict__ ordScratch,
+    LongType B, LongType Tq, LongType Hidx, LongType Didx,
+    LongType nBlocks, LongType ordStride,
+    int topKBlocks, int C, float scale, int numSplits, bool useSmemQ) {
+    const int splitIdx = static_cast<int>(blockIdx.x);
+    const LongType bq = static_cast<LongType>(blockIdx.y);
+    if (splitIdx >= numSplits || bq >= B * Tq || topKBlocks <= 0) return;
+
+    const LongType bi = bq / Tq;
+    const LongType q = bq % Tq;
+    const LongType posOff = moeLoadIndex(posOffsetBuf, posOffsetIsInt64, 0);
+    const LongType qPos = posOff + q;
+    const LongType rawVis = (qPos >= 0)
+        ? ((qPos + static_cast<LongType>(1)) / static_cast<LongType>(C))
+        : static_cast<LongType>(0);
+    const LongType nVis = (rawVis < nBlocks) ? rawVis : nBlocks;
+    const LongType kEff = (nBlocks < static_cast<LongType>(topKBlocks))
+        ? nBlocks
+        : static_cast<LongType>(topKBlocks);
+    if (nVis <= kEff) return;
+
+    const LongType bBegin = (nVis * static_cast<LongType>(splitIdx)) / static_cast<LongType>(numSplits);
+    const LongType bEnd = (nVis * static_cast<LongType>(splitIdx + 1)) / static_cast<LongType>(numSplits);
+    if (bBegin >= bEnd) return;
+
+    extern __shared__ float sQsaQ[];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t* ordRow = ordScratch + bq * ordStride;
+    const float* kPoolBatch = kPooled + (bi * nBlocks) * Didx;
+
+    if (Hidx == 4 && Didx == 128) {
+        const LongType qBase = bq * 512LL + static_cast<LongType>(lane) * 4LL;
+        const float4 q0 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 0);
+        const float4 q1 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 128);
+        const float4 q2 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 256);
+        const float4 q3 = qsaLoadFloat4(qBuf, qTypeCode, qBase + 384);
+
+        const float4* kPool4 = reinterpret_cast<const float4*>(kPoolBatch);
+        LongType blk = bBegin + warpId;
+        for (; blk + 4 < bEnd; blk += 8) {
+            const float4 kvA = __ldg(kPool4 + blk * 32LL + lane);
+            const float4 kvB = __ldg(kPool4 + (blk + 4LL) * 32LL + lane);
+            float d0A = fmaf(q0.x, kvA.x, fmaf(q0.y, kvA.y, fmaf(q0.z, kvA.z, q0.w * kvA.w)));
+            float d1A = fmaf(q1.x, kvA.x, fmaf(q1.y, kvA.y, fmaf(q1.z, kvA.z, q1.w * kvA.w)));
+            float d2A = fmaf(q2.x, kvA.x, fmaf(q2.y, kvA.y, fmaf(q2.z, kvA.z, q2.w * kvA.w)));
+            float d3A = fmaf(q3.x, kvA.x, fmaf(q3.y, kvA.y, fmaf(q3.z, kvA.z, q3.w * kvA.w)));
+            float d0B = fmaf(q0.x, kvB.x, fmaf(q0.y, kvB.y, fmaf(q0.z, kvB.z, q0.w * kvB.w)));
+            float d1B = fmaf(q1.x, kvB.x, fmaf(q1.y, kvB.y, fmaf(q1.z, kvB.z, q1.w * kvB.w)));
+            float d2B = fmaf(q2.x, kvB.x, fmaf(q2.y, kvB.y, fmaf(q2.z, kvB.z, q2.w * kvB.w)));
+            float d3B = fmaf(q3.x, kvB.x, fmaf(q3.y, kvB.y, fmaf(q3.z, kvB.z, q3.w * kvB.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0A += __shfl_xor_sync(0xffffffffu, d0A, off);
+                d1A += __shfl_xor_sync(0xffffffffu, d1A, off);
+                d2A += __shfl_xor_sync(0xffffffffu, d2A, off);
+                d3A += __shfl_xor_sync(0xffffffffu, d3A, off);
+                d0B += __shfl_xor_sync(0xffffffffu, d0B, off);
+                d1B += __shfl_xor_sync(0xffffffffu, d1B, off);
+                d2B += __shfl_xor_sync(0xffffffffu, d2B, off);
+                d3B += __shfl_xor_sync(0xffffffffu, d3B, off);
+            }
+            if (lane == 0) {
+                const float sA = ((fmaxf(0.0f, d0A) + fmaxf(0.0f, d1A))
+                                + (fmaxf(0.0f, d2A) + fmaxf(0.0f, d3A))) * scale;
+                const uint32_t oA = dsaFloatToOrdered(sA);
+                ordRow[blk] = oA ? oA : 1u;
+                const float sB = ((fmaxf(0.0f, d0B) + fmaxf(0.0f, d1B))
+                                + (fmaxf(0.0f, d2B) + fmaxf(0.0f, d3B))) * scale;
+                const uint32_t oB = dsaFloatToOrdered(sB);
+                ordRow[blk + 4LL] = oB ? oB : 1u;
+            }
+        }
+        if (blk < bEnd) {
+            const float4 kv = __ldg(kPool4 + blk * 32LL + lane);
+            float d0 = fmaf(q0.x, kv.x, fmaf(q0.y, kv.y, fmaf(q0.z, kv.z, q0.w * kv.w)));
+            float d1 = fmaf(q1.x, kv.x, fmaf(q1.y, kv.y, fmaf(q1.z, kv.z, q1.w * kv.w)));
+            float d2 = fmaf(q2.x, kv.x, fmaf(q2.y, kv.y, fmaf(q2.z, kv.z, q2.w * kv.w)));
+            float d3 = fmaf(q3.x, kv.x, fmaf(q3.y, kv.y, fmaf(q3.z, kv.z, q3.w * kv.w)));
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                d0 += __shfl_xor_sync(0xffffffffu, d0, off);
+                d1 += __shfl_xor_sync(0xffffffffu, d1, off);
+                d2 += __shfl_xor_sync(0xffffffffu, d2, off);
+                d3 += __shfl_xor_sync(0xffffffffu, d3, off);
+            }
+            if (lane == 0) {
+                const float s = ((fmaxf(0.0f, d0) + fmaxf(0.0f, d1))
+                               + (fmaxf(0.0f, d2) + fmaxf(0.0f, d3))) * scale;
+                const uint32_t o = dsaFloatToOrdered(s);
+                ordRow[blk] = o ? o : 1u;
+            }
+        }
+    } else {
+        const LongType qLen = Hidx * Didx;
+        const LongType qGlobalBase = bq * qLen;
+        if (useSmemQ) {
+            for (LongType i = tid; i < qLen; i += 128) {
+                sQsaQ[i] = moeLoadFloat(qBuf, qTypeCode, qGlobalBase + i);
+            }
+            __syncthreads();
+        }
+        for (LongType blk = bBegin + warpId; blk < bEnd; blk += 4) {
+            const float* kPtr = kPoolBatch + blk * Didx;
+            float s = 0.0f;
+            for (LongType h = 0; h < Hidx; ++h) {
+                float dot = 0.0f;
+                if (useSmemQ) {
+                    const float* qh = sQsaQ + h * Didx;
+                    for (LongType d = lane; d < Didx; d += 32) {
+                        dot = fmaf(qh[d], __ldg(kPtr + d), dot);
+                    }
+                } else {
+                    const LongType qOff = qGlobalBase + h * Didx;
+                    for (LongType d = lane; d < Didx; d += 32) {
+                        dot = fmaf(moeLoadFloat(qBuf, qTypeCode, qOff + d), __ldg(kPtr + d), dot);
+                    }
+                }
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                }
+                if (lane == 0 && dot > 0.0f) s += dot;
+            }
+            if (lane == 0) {
+                const uint32_t o = dsaFloatToOrdered(s * scale);
+                ordRow[blk] = o ? o : 1u;
+            }
+        }
+    }
+}
+
+SD_KERNEL __launch_bounds__(256, 2) void qsaSplitTopkExpandKernel(
+    const float* __restrict__ causalMask, bool maskHasBatch,
+    const void* __restrict__ cachePosBuf, bool cachePosIsInt64,
+    const void* __restrict__ posOffsetBuf, bool posOffsetIsInt64,
+    const uint32_t* __restrict__ ordScratch,
+    float* __restrict__ effMask,
+    LongType B, LongType Tq, LongType Tk,
+    LongType nBlocks, LongType ordStride,
+    int topKBlocks, int C, float maskFill, bool inPlaceBounded) {
+    const LongType bq = static_cast<LongType>(blockIdx.x);
+    if (bq >= B * Tq) return;
+    const LongType bi = bq / Tq;
+    const LongType q = bq % Tq;
+    const int tid = static_cast<int>(threadIdx.x);
+
+    const LongType posOff = moeLoadIndex(posOffsetBuf, posOffsetIsInt64, 0);
+    const LongType cachePos = moeLoadIndex(cachePosBuf, cachePosIsInt64, 0);
+    const LongType boundEnd = ((cachePos + Tq) > (posOff + Tq)) ? (cachePos + Tq) : (posOff + Tq);
+    const LongType writeEnd = inPlaceBounded
+        ? ((cachePos >= 0) ? ((boundEnd < Tk) ? boundEnd : Tk) : Tk)
+        : Tk;
+
+    const float* maskRow = causalMask + ((maskHasBatch ? bi : static_cast<LongType>(0)) * Tq + q) * Tk;
+    float* outRow = effMask + bq * Tk;
+
+    if (topKBlocks <= 0) {
+        qsaCopyMaskRangeT<256>(maskRow, outRow, 0, writeEnd, tid);
+        return;
+    }
+
+    const LongType qPos = posOff + q;
+    const LongType rawVis = (qPos >= 0)
+        ? ((qPos + static_cast<LongType>(1)) / static_cast<LongType>(C))
+        : static_cast<LongType>(0);
+    const LongType nVis = (rawVis < nBlocks) ? rawVis : nBlocks;
+    const int kEff = static_cast<int>((nBlocks < static_cast<LongType>(topKBlocks))
+        ? nBlocks
+        : static_cast<LongType>(topKBlocks));
+
+    if (nVis <= static_cast<LongType>(kEff)) {
+        const LongType qPlus1 = qPos + static_cast<LongType>(1);
+        const LongType keepEnd = (qPos >= 0) ? ((qPlus1 < writeEnd) ? qPlus1 : writeEnd) : static_cast<LongType>(0);
+        qsaCopyMaskRangeT<256>(maskRow, outRow, 0, keepEnd, tid);
+        qsaFillMaskRangeT<256>(outRow, keepEnd, writeEnd, maskFill, tid);
+        return;
+    }
+
+    __shared__ uint32_t sHist[4][256];
+    __shared__ uint32_t sPrefix;
+    __shared__ int32_t sRemK;
+
+    const uint32_t* ordRow = ordScratch + bq * ordStride;
+    if (tid == 0) {
+        sPrefix = 0u;
+        sRemK = kEff;
+    }
+    __syncthreads();
+
+    const int bank = (tid >> 5) & 3;
+    const LongType n4 = nVis >> 2;
+    const uint4* ord4 = reinterpret_cast<const uint4*>(ordRow);
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(ordRow) & 15u) == 0u);
+    uint32_t prefixMask = 0u;
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        #pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            sHist[b][tid] = 0u;
+        }
+        __syncthreads();
+        const uint32_t curPrefix = sPrefix;
+        if (aligned4 && n4 > 0) {
+            for (LongType v = tid; v < n4; v += 256) {
+                const uint4 ov = __ldg(ord4 + v);
+                if (ov.x != 0u && (ov.x & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(ov.x >> shift) & 255u], 1u);
+                if (ov.y != 0u && (ov.y & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(ov.y >> shift) & 255u], 1u);
+                if (ov.z != 0u && (ov.z & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(ov.z >> shift) & 255u], 1u);
+                if (ov.w != 0u && (ov.w & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(ov.w >> shift) & 255u], 1u);
+            }
+            for (LongType blk = (n4 << 2) + tid; blk < nVis; blk += 256) {
+                const uint32_t ord = __ldg(ordRow + blk);
+                if (ord != 0u && (ord & prefixMask) == curPrefix) {
+                    atomicAdd(&sHist[bank][(ord >> shift) & 255u], 1u);
+                }
+            }
+        } else {
+            for (LongType blk = tid; blk < nVis; blk += 256) {
+                const uint32_t ord = __ldg(ordRow + blk);
+                if (ord != 0u && (ord & prefixMask) == curPrefix) {
+                    atomicAdd(&sHist[bank][(ord >> shift) & 255u], 1u);
+                }
+            }
+        }
+        __syncthreads();
+        sHist[0][tid] = (sHist[0][tid] + sHist[1][tid]) + (sHist[2][tid] + sHist[3][tid]);
+        __syncthreads();
+        if (tid == 0) {
+            int32_t running = 0;
+            const int32_t rem = sRemK;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int32_t c = static_cast<int32_t>(sHist[0][b]);
+                if (running + c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    sRemK = rem - running;
+                    break;
+                }
+                running += c;
+            }
+            sPrefix = curPrefix | (chosen << shift);
+        }
+        __syncthreads();
+        prefixMask |= (0xFFu << shift);
+    }
+
+    const uint32_t kthOrd = sPrefix;
+    const LongType visToks = nVis * static_cast<LongType>(C);
+    const LongType fullTokEnd = (visToks < writeEnd) ? visToks : writeEnd;
+    const LongType qPlus1 = qPos + static_cast<LongType>(1);
+    const LongType keepTailEnd = (qPos >= 0) ? ((qPlus1 < writeEnd) ? qPlus1 : writeEnd) : static_cast<LongType>(0);
+
+    if (C == 4 && (((reinterpret_cast<uintptr_t>(maskRow) |
+                     reinterpret_cast<uintptr_t>(outRow)) & 15u) == 0u)) {
+        const LongType fullBlocks = fullTokEnd >> 2;
+        const float4* m4 = reinterpret_cast<const float4*>(maskRow);
+        float4* o4 = reinterpret_cast<float4*>(outRow);
+        const float4 fv = make_float4(maskFill, maskFill, maskFill, maskFill);
+        for (LongType blk = tid; blk < fullBlocks; blk += 256) {
+            o4[blk] = (__ldg(ordRow + blk) >= kthOrd) ? __ldg(m4 + blk) : fv;
+        }
+        for (LongType kv = (fullBlocks << 2) + tid; kv < fullTokEnd; kv += 256) {
+            outRow[kv] = (__ldg(ordRow + (kv >> 2)) >= kthOrd) ? __ldg(maskRow + kv) : maskFill;
+        }
+    } else {
+        for (LongType kv = tid; kv < fullTokEnd; kv += 256) {
+            const LongType blk = kv / static_cast<LongType>(C);
+            outRow[kv] = (__ldg(ordRow + blk) >= kthOrd) ? __ldg(maskRow + kv) : maskFill;
+        }
+    }
+    for (LongType kv = fullTokEnd + tid; kv < keepTailEnd; kv += 256) {
+        outRow[kv] = __ldg(maskRow + kv);
+    }
+    qsaFillMaskRangeT<256>(outRow, keepTailEnd, writeEnd, maskFill, tid);
 }
 
 // ── Phase 3: Fused GDP Prepare Inputs + Gated RMSNorm (norm_before_gate=false) ──
@@ -8545,6 +8921,8 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
         ropeFreqBase, normEps);
 
     // 4. Fused block-score + 4-pass radix TopK + direct token-level mask expansion
+    // For low-Q decode / MTP-verify (totalQ <= 16, nBlocks >= 64), split nVis across CTAs
+    // to saturate all SMs instead of running totalQ CTAs sequentially over thousands of blocks.
     const int qTypeCode = moeFloatTypeCode(idxQ->dataType());
     const bool maskHasBatch = (causalMask->sizeAt(0) == B);
     const bool fastQwen4 = (Hidx == 4 && Didx == 128);
@@ -8552,18 +8930,42 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
     const size_t scoreSmemBytes = useSmemQ
         ? (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) * sizeof(float))
         : 0u;
-    qsaBlockScoreTopkMaskKernel<<<static_cast<unsigned int>(totalQ), 128, scoreSmemBytes, stream>>>(
-        idxQ->specialBuffer(), qTypeCode,
-        kPooledScratch,
-        reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
-        cachePosition->specialBuffer(), cachePosIsInt64,
-        positionOffset->specialBuffer(), posOffIsInt64,
-        ordScratch,
-        reinterpret_cast<float*>(effectiveMask->specialBuffer()),
-        B, Tq, Hidx, Didx, Tk,
-        nBlocks, ordStride,
-        topKBlocks, C, scale, maskFill,
-        inPlaceBounded, useSmemQ);
+    if (totalQ <= 16 && nBlocks >= 64 && topKBlocks > 0) {
+        const int targetSplits = (totalQ <= 2) ? 48 : ((totalQ <= 4) ? 24 : ((totalQ <= 8) ? 12 : 6));
+        const int maxUsefulSplits = std::max<int>(1, static_cast<int>((nBlocks + 31LL) / 32LL));
+        const int numSplits = std::min<int>(targetSplits, maxUsefulSplits);
+        const dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(totalQ), 1u);
+        qsaSplitScoreKernel<<<splitGrid, 128, scoreSmemBytes, stream>>>(
+            idxQ->specialBuffer(), qTypeCode,
+            kPooledScratch,
+            positionOffset->specialBuffer(), posOffIsInt64,
+            ordScratch,
+            B, Tq, Hidx, Didx,
+            nBlocks, ordStride,
+            topKBlocks, C, scale, numSplits, useSmemQ);
+        qsaSplitTopkExpandKernel<<<static_cast<unsigned int>(totalQ), 256, 0, stream>>>(
+            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+            cachePosition->specialBuffer(), cachePosIsInt64,
+            positionOffset->specialBuffer(), posOffIsInt64,
+            ordScratch,
+            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+            B, Tq, Tk,
+            nBlocks, ordStride,
+            topKBlocks, C, maskFill, inPlaceBounded);
+    } else {
+        qsaBlockScoreTopkMaskKernel<<<static_cast<unsigned int>(totalQ), 128, scoreSmemBytes, stream>>>(
+            idxQ->specialBuffer(), qTypeCode,
+            kPooledScratch,
+            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+            cachePosition->specialBuffer(), cachePosIsInt64,
+            positionOffset->specialBuffer(), posOffIsInt64,
+            ordScratch,
+            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+            B, Tq, Hidx, Didx, Tk,
+            nBlocks, ordStride,
+            topKBlocks, C, scale, maskFill,
+            inPlaceBounded, useSmemQ);
+    }
 
     DebugHelper::checkGlobalErrorCode("qsaBlockIndexer failed");
     NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask},

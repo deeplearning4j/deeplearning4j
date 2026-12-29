@@ -3098,6 +3098,14 @@ public class TestQwen4OpsAndArchitecture {
         verifyQsaBlockIndexerCase(1, 12, 4, 128, 64, 0, 0, 8, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, false);
         // Case 4: General fallback geometry (H=2, D=32, C=3, ropeType=1 NORM, hasKNorm=0, non-multiple Tk=50)
         verifyQsaBlockIndexerCase(1, 9, 2, 32, 50, 27, 27, 4, 3, 1, 16, 0, negLarge, 10000.0f, normEps, false);
+        // Case 5 (Round 175 Split-KV QSA): Qwen4 MTP verify (Tq=4, Tk=600 -> nBlocks=150 >= 64, active scoring + tail, inPlace=true)
+        verifyQsaBlockIndexerCase(1, 4, 4, 128, 600, 514, 514, 64, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, true);
+        // Case 6 (Round 175 Split-KV QSA): Qwen4 single-token decode (Tq=1, Tk=600 -> nBlocks=150 >= 64, inPlace=false)
+        verifyQsaBlockIndexerCase(1, 1, 4, 128, 600, 517, 517, 64, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, false);
+        // Case 7 (Round 175 Split-KV QSA): Exact short-circuit under Split-KV path (nBlocks=150 >= 64, nVis=5..6 <= 64)
+        verifyQsaBlockIndexerCase(1, 4, 4, 128, 600, 20, 20, 64, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, true);
+        // Case 8 (Round 175 Split-KV QSA): Generic fallback geometry under Split-KV path (H=2, D=32, C=3, nBlocks=80 >= 64)
+        verifyQsaBlockIndexerCase(1, 4, 2, 32, 240, 210, 210, 32, 3, 1, 16, 0, negLarge, 10000.0f, normEps, false);
     }
 
     private static void verifyQsaBlockIndexerCase(

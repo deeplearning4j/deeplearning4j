@@ -2292,6 +2292,9 @@ static constexpr int GDN_MMA_K64_STRIDE = 68;   // 64 + 4 padding (bank-conflict
 static constexpr int GDN_MMA_K32_STRIDE = 36;   // 32 + 4 padding (bank-conflict-free, 16B aligned for cp.async)
 static constexpr int GDN_MMA_K16_STRIDE = 20;   // 16 + 4 padding (bank-conflict-free, 16B aligned for cp.async)
 static constexpr int GDN_MMA_SCAN_TILE_FLOATS = 4 * GDN_CHUNK * GDN_MMA_K16_STRIDE; // 5,120 == 2*64*40 >= 2*64*36=4,608 >= 64*68=4,352
+static constexpr int GDN_DV_BLK16 = 16;
+static constexpr int GDN_MMA_U16_STRIDE = 24;   // 16 + 8 padding (bank-conflict-free)
+static constexpr int GDN_MMA_SCAN16_TILE_FLOATS = 5184; // (16+128)*72/2 = 5,184 floats (20,736 B: fits B1 20,480 B & full-Dk B3 20,736 B)
 
 template <typename T, bool kDual = std::is_same<T, float>::value>
 SD_KERNEL __launch_bounds__(256, 3) void gdnChunkIntraMmaKernel(
@@ -4360,6 +4363,643 @@ SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Kernel B (Dv16 Occupancy Specialization, !kDual FP16 MMA):
+// Halves Dv tile (32 -> 16) when numDvBlocks32 * B * H <= 48 (e.g. NemoChonk
+// Dv=64, H=24: grid=(2,24)=48 CTAs -> grid=(4,24)=96 CTAs = 2 CTAs/SM, 16
+// warps/SM, zero tail wave). Uses 35,840 B SMEM (leaves ~28 KB L1/SM), 4x2
+// warps (16x8 MMA/warp = half the B1/B2a accumulators), and 1x8 warps in B3
+// covering ALL Dk<=128 columns in a single pass with zero dt loop.
+// ---------------------------------------------------------------------------
+template <typename T>
+SD_KERNEL __launch_bounds__(256, 2) void gdnChunkScanMmaDv16Kernel(
+    const T* __restrict__ q,
+    const T* __restrict__ k,
+    const float* __restrict__ Kt,
+    const float* __restrict__ U0,
+    const float* __restrict__ MIn,
+    const float* __restrict__ lcgIn,
+    const LongType* __restrict__ actualLen,
+    const T* stateIn,
+    T* stateOut,
+    const int32_t* __restrict__ commitFlag,
+    T* __restrict__ y,
+    LongType B, LongType L, LongType H, LongType Dk, LongType Dv,
+    LongType nC,
+    LongType qkGroup,
+    LongType qS0, LongType qS1, LongType qS2, LongType qS3,
+    LongType kS0, LongType kS1, LongType kS2, LongType kS3,
+    LongType yS0, LongType yS1, LongType yS2, LongType yS3)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int dvBlk  = blockIdx.x;
+    const int bh     = blockIdx.y;
+    const int b      = bh / static_cast<int>(H);
+    const int h      = bh % static_cast<int>(H);
+    const int dv0    = dvBlk * GDN_DV_BLK16;
+    const int tid    = threadIdx.x;
+    const int warpId = tid >> 5;  // 0..7
+    const int lane   = tid & 31;  // 0..31
+    const int g      = lane >> 2; // 0..7
+    const int t      = lane & 3;  // 0..3
+    const LongType effL = (actualLen != nullptr)
+        ? max(static_cast<LongType>(0), min(L, *actualLen))
+        : L;
+
+    // 4x2 warp layout for U and y ([64, 16] -> 16x8 tile per warp)
+    const int wm42 = warpId >> 1;  // 0..3 (16 rows of i)
+    const int wn42 = warpId & 1;   // 0..1 (8 cols of dv)
+
+    extern __shared__ char smem_raw[];
+    float* S_s    = reinterpret_cast<float*>(smem_raw);             // [16 * 132] = 8,448 B
+    float* U_s    = S_s    + GDN_DV_BLK16 * GDN_MMA_S_STRIDE;       // [64 * 24]  = 6,144 B
+    float* tile_s = U_s    + GDN_CHUNK * GDN_MMA_U16_STRIDE;        // [5,184]    = 20,736 B
+    float* r_s    = tile_s + GDN_MMA_SCAN16_TILE_FLOATS;            // [64]       = 256 B
+    float* eg_s   = r_s    + GDN_CHUNK;                             // [64]       = 256 B
+    float* tileKt_s = tile_s;
+    float* tileQ_s  = tile_s + GDN_CHUNK * GDN_MMA_K32_STRIDE;
+
+    const LongType stateBase = (static_cast<LongType>(b) * H + h) * Dk * Dv;
+    for (int p = tid; p < GDN_DV_BLK16 * 128; p += 256) {
+        const int dk = p >> 4;
+        const int dv = p & 15;
+        S_s[dv * GDN_MMA_S_STRIDE + dk] = (stateIn != nullptr && dk < static_cast<int>(Dk))
+            ? static_cast<float>(stateIn[stateBase + static_cast<LongType>(dk) * Dv + (dv0 + dv)])
+            : 0.0f;
+    }
+    __syncthreads();
+
+    const T* q_bh = q + static_cast<LongType>(b) * qS0 + static_cast<LongType>(h / qkGroup) * qS2;
+    const T* k_bh = k + static_cast<LongType>(b) * kS0 + static_cast<LongType>(h / qkGroup) * kS2;
+    T* y_bh       = y + static_cast<LongType>(b) * yS0 + static_cast<LongType>(h) * yS2;
+    const int iBase  = wm42 * 16;
+    const int dvBase = wn42 * 8;
+    const bool u0Vec2 = ((Dv & 1) == 0) && ((dv0 & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(U0) & 7u) == 0u);
+    const bool ktScanVec4 = ((Dk & 3) == 0) && ((reinterpret_cast<uintptr_t>(Kt) & 15u) == 0u);
+    constexpr bool kIsHalfT = std::is_same<T, bfloat16>::value || std::is_same<T, float16>::value;
+    const bool qScanVec4  = std::is_same<T, float>::value && (qS3 == 1) && ((qS1 & 3) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(q_bh) & 15u) == 0u);
+    const bool kScanVec4  = std::is_same<T, float>::value && (kS3 == 1) && ((kS1 & 3) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(k_bh) & 15u) == 0u);
+    const bool yScanVec2  = std::is_same<T, float>::value && (yS3 == 1) && ((yS1 & 1) == 0) &&
+                            ((dv0 & 1) == 0) && ((reinterpret_cast<uintptr_t>(y_bh) & 7u) == 0u);
+    const bool qHalfVec4  = kIsHalfT && (qS3 == 1) && ((qS1 & 3) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(q_bh) & 7u) == 0u);
+    const bool kHalfVec4  = kIsHalfT && (kS3 == 1) && ((kS1 & 3) == 0) &&
+                            ((reinterpret_cast<uintptr_t>(k_bh) & 7u) == 0u);
+    const bool yHalfVec2  = kIsHalfT && (yS3 == 1) && ((yS1 & 1) == 0) &&
+                            ((dv0 & 1) == 0) && ((reinterpret_cast<uintptr_t>(y_bh) & 3u) == 0u);
+
+    for (int c = 0; c < static_cast<int>(nC); ++c) {
+        const int t0 = c * GDN_CHUNK;
+        const int tv = static_cast<int>(min(static_cast<LongType>(GDN_CHUNK), L - static_cast<LongType>(t0)));
+        const int tt = static_cast<int>(max(static_cast<LongType>(0), min(static_cast<LongType>(tv), effL - static_cast<LongType>(t0))));
+        const LongType chunk_off = (static_cast<LongType>(b) * H + h) * nC * GDN_CHUNK
+                                 + static_cast<LongType>(c) * GDN_CHUNK;
+        const LongType io_off = ((static_cast<LongType>(b) * H + h) * nC + c) * static_cast<LongType>(GDN_CHUNK);
+
+        if (tt > 0) {
+            const bool qHalfVec8 = kIsHalfT && (qS3 == 1) && ((qS1 & 7) == 0) &&
+                                   ((reinterpret_cast<uintptr_t>(q_bh) & 15u) == 0u);
+            const bool useFp16DoubleBufB1 =
+                ktScanVec4 && ((Dk & 31) == 0) && (Dk >= 32) &&
+                ((std::is_same<T, float>::value && qScanVec4) || qHalfVec8);
+            const bool useDoubleBufB1 =
+                (!useFp16DoubleBufB1) &&
+                ktScanVec4 && ((Dk & 15) == 0) && (Dk >= 16) &&
+                ((std::is_same<T, float>::value && qScanVec4) || (kIsHalfT && qHalfVec4));
+            const int i16  = tid >> 2;         // 0..63
+            const int d4_16 = (tid & 3) << 2;  // 0, 4, 8, 12
+            const int d8_32 = (tid & 3) << 3;  // 0, 8, 16, 24
+            constexpr int kStage16Floats = 2 * GDN_CHUNK * GDN_MMA_K16_STRIDE; // 2,560
+            constexpr int kTile16Floats  = GDN_CHUNK * GDN_MMA_K16_STRIDE;     // 1,280
+            constexpr int kTileH32       = GDN_CHUNK * GDN_MMA_HALF32_STRIDE;  // 2,560 uint16_t
+            constexpr int kStageH32      = 2 * kTileH32;                       // 5,120 uint16_t
+
+            const uint16_t* Kt16 = reinterpret_cast<const uint16_t*>(Kt);
+            uint16_t* tileH = reinterpret_cast<uint16_t*>(tile_s);
+            uint2 ktHalfPref0 = make_uint2(0u, 0u);
+            uint4 qFp16Pref0 = make_uint4(0u, 0u, 0u, 0u);
+            if (useFp16DoubleBufB1) {
+                uint16_t* ktDst0 = tileH;
+                uint16_t* qDst0  = tileH + kTileH32;
+                gdnCpAsyncCg16(ktDst0 + i16 * GDN_MMA_HALF32_STRIDE + d8_32,
+                               Kt16 + io_off * Dk + static_cast<LongType>(i16) * Dk + d8_32, 16);
+                if constexpr (std::is_same<T, float16>::value) {
+                    const void* qSrc0 = (i16 < tt)
+                        ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d8_32)
+                        : static_cast<const void*>(q_bh);
+                    gdnCpAsyncCg16(qDst0 + i16 * GDN_MMA_HALF32_STRIDE + d8_32, qSrc0, (i16 < tt) ? 16 : 0);
+                } else {
+                    qFp16Pref0 = (i16 < tt)
+                        ? gdnLoad8AsFp16Uint4<T>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d8_32)
+                        : make_uint4(0u, 0u, 0u, 0u);
+                }
+                gdnCpAsyncCommit();
+            } else if (useDoubleBufB1) {
+                float* qDst0 = tile_s + kTile16Floats;
+                ktHalfPref0 = __ldg(reinterpret_cast<const uint2*>(
+                    Kt16 + io_off * Dk + static_cast<LongType>(i16) * Dk + d4_16));
+                if constexpr (std::is_same<T, float>::value) {
+                    const void* qSrc0 = (i16 < tt)
+                        ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d4_16)
+                        : static_cast<const void*>(q_bh);
+                    gdnCpAsyncCg16(qDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc0, (i16 < tt) ? 16 : 0);
+                    gdnCpAsyncCommit();
+                } else if constexpr (kIsHalfT) {
+                    *reinterpret_cast<float4*>(qDst0 + i16 * GDN_MMA_K16_STRIDE + d4_16) = (i16 < tt)
+                        ? gdnLoadHalf4AsFloat4<T>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + d4_16)
+                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                }
+            }
+
+            const float lcgLast = __ldg(lcgIn + chunk_off + GDN_CHUNK - 1);
+            const float gateScale = __expf(lcgLast);
+            if (tid < GDN_CHUNK) {
+                const float lv = __ldg(lcgIn + chunk_off + tid);
+                r_s[tid]  = __expf(lcgLast - lv);
+                eg_s[tid] = __expf(lv);
+            }
+            if (useFp16DoubleBufB1) {
+                if constexpr (!std::is_same<T, float16>::value) {
+                    *reinterpret_cast<uint4*>(tileH + kTileH32 + i16 * GDN_MMA_HALF32_STRIDE + d8_32) = qFp16Pref0;
+                }
+                gdnCpAsyncWait<0>();
+            } else if (useDoubleBufB1) {
+                const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPref0.x));
+                const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPref0.y));
+                *reinterpret_cast<float4*>(tile_s + i16 * GDN_MMA_K16_STRIDE + d4_16) =
+                    make_float4(h01.x, h01.y, h23.x, h23.y);
+                if constexpr (std::is_same<T, float>::value) {
+                    gdnCpAsyncWait<0>();
+                }
+            }
+            __syncthreads();
+
+            // ---- Fused B1 (Kt @ S) + B2b (Q @ S) in ONE pass over S_s (16x8 tile per warp) ----
+            float accU[4] = {};
+            float accQ[4] = {};
+            const int dvLane = dvBase + g;
+            if (useFp16DoubleBufB1) {
+                const int numSteps32 = static_cast<int>(Dk >> 5);
+                for (int step = 0; step < numSteps32; ++step) {
+                    const int cur = step & 1;
+                    const int nxt = cur ^ 1;
+                    const LongType dt = static_cast<LongType>(step) << 5;
+                    uint4 qPrefNext = make_uint4(0u, 0u, 0u, 0u);
+                    if (step + 1 < numSteps32) {
+                        const LongType dtNext = dt + 32;
+                        uint16_t* ktDst = tileH + nxt * kStageH32;
+                        uint16_t* qDst  = ktDst + kTileH32;
+                        gdnCpAsyncCg16(ktDst + i16 * GDN_MMA_HALF32_STRIDE + d8_32,
+                                       Kt16 + io_off * Dk + static_cast<LongType>(i16) * Dk + dtNext + d8_32, 16);
+                        if constexpr (std::is_same<T, float16>::value) {
+                            const void* qSrc = (i16 < tt)
+                                ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d8_32)
+                                : static_cast<const void*>(q_bh);
+                            gdnCpAsyncCg16(qDst + i16 * GDN_MMA_HALF32_STRIDE + d8_32, qSrc, (i16 < tt) ? 16 : 0);
+                        } else {
+                            qPrefNext = (i16 < tt)
+                                ? gdnLoad8AsFp16Uint4<T>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d8_32)
+                                : make_uint4(0u, 0u, 0u, 0u);
+                        }
+                        gdnCpAsyncCommit();
+                    }
+                    const uint16_t* ktCur = tileH + cur * kStageH32;
+                    const uint16_t* qCur  = ktCur + kTileH32;
+                    #pragma unroll
+                    for (int kk = 0; kk < 32; kk += 16) {
+                        const int kCol0 = kk + (t << 1);
+                        const int kCol1 = kCol0 + 8;
+                        const uint32_t kt0 = *reinterpret_cast<const uint32_t*>(ktCur + (iBase + g)     * GDN_MMA_HALF32_STRIDE + kCol0);
+                        const uint32_t kt1 = *reinterpret_cast<const uint32_t*>(ktCur + (iBase + g + 8) * GDN_MMA_HALF32_STRIDE + kCol0);
+                        const uint32_t kt2 = *reinterpret_cast<const uint32_t*>(ktCur + (iBase + g)     * GDN_MMA_HALF32_STRIDE + kCol1);
+                        const uint32_t kt3 = *reinterpret_cast<const uint32_t*>(ktCur + (iBase + g + 8) * GDN_MMA_HALF32_STRIDE + kCol1);
+                        const uint32_t q0  = *reinterpret_cast<const uint32_t*>(qCur  + (iBase + g)     * GDN_MMA_HALF32_STRIDE + kCol0);
+                        const uint32_t q1  = *reinterpret_cast<const uint32_t*>(qCur  + (iBase + g + 8) * GDN_MMA_HALF32_STRIDE + kCol0);
+                        const uint32_t q2  = *reinterpret_cast<const uint32_t*>(qCur  + (iBase + g)     * GDN_MMA_HALF32_STRIDE + kCol1);
+                        const uint32_t q3  = *reinterpret_cast<const uint32_t*>(qCur  + (iBase + g + 8) * GDN_MMA_HALF32_STRIDE + kCol1);
+                        const float2 s01 = *reinterpret_cast<const float2*>(S_s + dvLane * GDN_MMA_S_STRIDE + (dt + kCol0));
+                        const float2 s23 = *reinterpret_cast<const float2*>(S_s + dvLane * GDN_MMA_S_STRIDE + (dt + kCol1));
+                        const uint32_t sb0 = gdnFloat2ToFp16Pair(s01.x, s01.y);
+                        const uint32_t sb1 = gdnFloat2ToFp16Pair(s23.x, s23.y);
+                        gdnMmaM16N8K16Half<float16>(accU, kt0, kt1, kt2, kt3, sb0, sb1);
+                        gdnMmaM16N8K16Half<float16>(accQ, q0, q1, q2, q3, sb0, sb1);
+                    }
+                    if (step + 1 < numSteps32) {
+                        if constexpr (!std::is_same<T, float16>::value) {
+                            uint16_t* qDst = tileH + nxt * kStageH32 + kTileH32;
+                            *reinterpret_cast<uint4*>(qDst + i16 * GDN_MMA_HALF32_STRIDE + d8_32) = qPrefNext;
+                        }
+                        gdnCpAsyncWait<0>();
+                    }
+                    __syncthreads();
+                }
+            } else if (useDoubleBufB1) {
+                const int numSteps16 = static_cast<int>(Dk >> 4);
+                for (int step = 0; step < numSteps16; ++step) {
+                    const int cur = step & 1;
+                    const int nxt = cur ^ 1;
+                    const LongType dt = static_cast<LongType>(step) << 4;
+                    uint2 ktHalfPrefNext = make_uint2(0u, 0u);
+                    if (step + 1 < numSteps16) {
+                        const LongType dtNext = dt + 16;
+                        float* qDst = tile_s + nxt * kStage16Floats + kTile16Floats;
+                        ktHalfPrefNext = __ldg(reinterpret_cast<const uint2*>(
+                            Kt16 + io_off * Dk + static_cast<LongType>(i16) * Dk + dtNext + d4_16));
+                        if constexpr (std::is_same<T, float>::value) {
+                            const void* qSrc = (i16 < tt)
+                                ? static_cast<const void*>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d4_16)
+                                : static_cast<const void*>(q_bh);
+                            gdnCpAsyncCg16(qDst + i16 * GDN_MMA_K16_STRIDE + d4_16, qSrc, (i16 < tt) ? 16 : 0);
+                            gdnCpAsyncCommit();
+                        } else if constexpr (kIsHalfT) {
+                            *reinterpret_cast<float4*>(qDst + i16 * GDN_MMA_K16_STRIDE + d4_16) = (i16 < tt)
+                                ? gdnLoadHalf4AsFloat4<T>(q_bh + static_cast<LongType>(t0 + i16) * qS1 + dtNext + d4_16)
+                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        }
+                    }
+                    const float* ktCur = tile_s + cur * kStage16Floats;
+                    const float* qCur  = ktCur + kTile16Floats;
+                    #pragma unroll
+                    for (int kk = 0; kk < 16; kk += 8) {
+                        const GdnFragA afKt = gdnPackFragA<false>(
+                            ktCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t)],
+                            ktCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t)],
+                            ktCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t + 4)],
+                            ktCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
+                        const GdnFragA afQ = gdnPackFragA<false>(
+                            qCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t)],
+                            qCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t)],
+                            qCur[(iBase + g)     * GDN_MMA_K16_STRIDE + (kk + t + 4)],
+                            qCur[(iBase + g + 8) * GDN_MMA_K16_STRIDE + (kk + t + 4)]);
+                        gdnMmaAccum<false>(accU, afKt,
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                        gdnMmaAccum<false>(accQ, afQ,
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                    }
+                    if (step + 1 < numSteps16) {
+                        float* ktDst = tile_s + nxt * kStage16Floats;
+                        const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPrefNext.x));
+                        const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&ktHalfPrefNext.y));
+                        *reinterpret_cast<float4*>(ktDst + i16 * GDN_MMA_K16_STRIDE + d4_16) =
+                            make_float4(h01.x, h01.y, h23.x, h23.y);
+                        if constexpr (std::is_same<T, float>::value) {
+                            gdnCpAsyncWait<0>();
+                        }
+                    }
+                    __syncthreads();
+                }
+            } else {
+                for (LongType dt = 0; dt < Dk; dt += 32) {
+                    const int tw = static_cast<int>(min(static_cast<LongType>(32), Dk - dt));
+                    for (int p = tid; p < GDN_CHUNK * 32; p += 256) {
+                        const int i  = p >> 5;
+                        const int dd = p & 31;
+                        float ktv = 0.0f;
+                        float qv  = 0.0f;
+                        if (dd < tw) {
+                            ktv = __half2float(__ushort_as_half(Kt16[io_off * Dk + static_cast<LongType>(i) * Dk + dt + dd]));
+                            if (i < tt) {
+                                qv = static_cast<float>(q_bh[static_cast<LongType>(t0 + i) * qS1 + (dt + dd) * qS3]);
+                            }
+                        }
+                        tileKt_s[i * GDN_MMA_K32_STRIDE + dd] = ktv;
+                        tileQ_s[i * GDN_MMA_K32_STRIDE + dd]  = qv;
+                    }
+                    __syncthreads();
+                    for (int kk = 0; kk < tw; kk += 8) {
+                        const GdnFragA afKt = gdnPackFragA<false>(
+                            tileKt_s[(iBase + g)     * GDN_MMA_K32_STRIDE + (kk + t)],
+                            tileKt_s[(iBase + g + 8) * GDN_MMA_K32_STRIDE + (kk + t)],
+                            tileKt_s[(iBase + g)     * GDN_MMA_K32_STRIDE + (kk + t + 4)],
+                            tileKt_s[(iBase + g + 8) * GDN_MMA_K32_STRIDE + (kk + t + 4)]);
+                        const GdnFragA afQ = gdnPackFragA<false>(
+                            tileQ_s[(iBase + g)     * GDN_MMA_K32_STRIDE + (kk + t)],
+                            tileQ_s[(iBase + g + 8) * GDN_MMA_K32_STRIDE + (kk + t)],
+                            tileQ_s[(iBase + g)     * GDN_MMA_K32_STRIDE + (kk + t + 4)],
+                            tileQ_s[(iBase + g + 8) * GDN_MMA_K32_STRIDE + (kk + t + 4)]);
+                        gdnMmaAccum<false>(accU, afKt,
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                        gdnMmaAccum<false>(accQ, afQ,
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                           S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                    }
+                    __syncthreads();
+                }
+            }
+
+            // Launch async lower-triangular MIn[64x64] staging into tileH (overlapped with U0 subtract)
+            const LongType m_base = ((static_cast<LongType>(b) * H + h) * nC + c)
+                                  * static_cast<LongType>(GDN_CHUNK * GDN_CHUNK);
+            uint16_t* mH_b2a  = tileH;                                        // [64 x 72] = 9,216 B
+            uint16_t* uTH_b2a = mH_b2a + GDN_CHUNK * GDN_MMA_HALF64_STRIDE;   // [16 x 72] = 2,304 B
+            {
+                const uint16_t* MIn16 = reinterpret_cast<const uint16_t*>(MIn);
+                const int i0  = tid >> 3;
+                const int c80 = (tid & 7) << 3;
+                if (c80 < (i0 & ~15) + 16) {
+                    gdnCpAsyncCg16(mH_b2a + i0 * GDN_MMA_HALF64_STRIDE + c80,
+                                   MIn16 + m_base + static_cast<LongType>(i0) * GDN_CHUNK + c80, 16);
+                }
+                const int i1  = (tid + 256) >> 3;
+                const int c81 = ((tid + 256) & 7) << 3;
+                if (c81 < (i1 & ~15) + 16) {
+                    gdnCpAsyncCg16(mH_b2a + i1 * GDN_MMA_HALF64_STRIDE + c81,
+                                   MIn16 + m_base + static_cast<LongType>(i1) * GDN_CHUNK + c81, 16);
+                }
+                gdnCpAsyncCommit();
+            }
+
+            const int r0 = iBase + g;
+            const int r1 = iBase + g + 8;
+            const int d0 = dvBase + t * 2;
+            if (u0Vec2) {
+                const float* u0Base = U0 + io_off * Dv;
+                float v00 = 0.0f, v01 = 0.0f, v10 = 0.0f, v11 = 0.0f;
+                if (r0 < tt) {
+                    const float2 u0p = __ldcs(reinterpret_cast<const float2*>(
+                        u0Base + static_cast<LongType>(r0) * Dv + (dv0 + d0)));
+                    v00 = u0p.x - accU[0];
+                    v01 = u0p.y - accU[1];
+                }
+                U_s[r0 * GDN_MMA_U16_STRIDE + d0]     = v00;
+                U_s[r0 * GDN_MMA_U16_STRIDE + d0 + 1] = v01;
+                if (r1 < tt) {
+                    const float2 u0p = __ldcs(reinterpret_cast<const float2*>(
+                        u0Base + static_cast<LongType>(r1) * Dv + (dv0 + d0)));
+                    v10 = u0p.x - accU[2];
+                    v11 = u0p.y - accU[3];
+                }
+                U_s[r1 * GDN_MMA_U16_STRIDE + d0]     = v10;
+                U_s[r1 * GDN_MMA_U16_STRIDE + d0 + 1] = v11;
+                uTH_b2a[d0       * GDN_MMA_HALF64_STRIDE + r0] = __half_as_ushort(__float2half_rn(v00));
+                uTH_b2a[(d0 + 1) * GDN_MMA_HALF64_STRIDE + r0] = __half_as_ushort(__float2half_rn(v01));
+                uTH_b2a[d0       * GDN_MMA_HALF64_STRIDE + r1] = __half_as_ushort(__float2half_rn(v10));
+                uTH_b2a[(d0 + 1) * GDN_MMA_HALF64_STRIDE + r1] = __half_as_ushort(__float2half_rn(v11));
+            } else {
+                const int rows[4] = {r0, r0, r1, r1};
+                const int dvs[4]  = {d0, d0 + 1, d0, d0 + 1};
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int row = rows[e];
+                    const int dv  = dvs[e];
+                    float val = 0.0f;
+                    if (row < tt) {
+                        const float u0v = __ldg(U0 + io_off * Dv + static_cast<LongType>(row) * Dv + (dv0 + dv));
+                        val = u0v - accU[e];
+                    }
+                    U_s[row * GDN_MMA_U16_STRIDE + dv] = val;
+                    uTH_b2a[dv * GDN_MMA_HALF64_STRIDE + row] = __half_as_ushort(__float2half_rn(val));
+                }
+            }
+            gdnCpAsyncWait<0>();
+            __syncthreads();
+
+            // ---- B2a: accY[i, dv] = sum_{j<=i} M[i, j] * U_corr[j, dv] ----
+            float accY[4] = {};
+            const int kTriEnd = (wm42 + 1) * 16;
+            for (int kk = 0; kk < kTriEnd; kk += 16) {
+                const int kCol0 = kk + (t << 1);
+                const int kCol1 = kCol0 + 8;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(mH_b2a + (iBase + g)     * GDN_MMA_HALF64_STRIDE + kCol0);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(mH_b2a + (iBase + g + 8) * GDN_MMA_HALF64_STRIDE + kCol0);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(mH_b2a + (iBase + g)     * GDN_MMA_HALF64_STRIDE + kCol1);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(mH_b2a + (iBase + g + 8) * GDN_MMA_HALF64_STRIDE + kCol1);
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(uTH_b2a + dvLane * GDN_MMA_HALF64_STRIDE + kCol0);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(uTH_b2a + dvLane * GDN_MMA_HALF64_STRIDE + kCol1);
+                gdnMmaM16N8K16Half<float16>(accY, a0, a1, a2, a3, b0, b1);
+            }
+            __syncthreads();
+
+            // Scale U_s by r_s[row] into transposed FP16 uTH_b3[16 x 72] AND write y[i, dv]
+            uint16_t* uTH_b3 = tileH;                                          // [16 x 72]  = 2,304 B
+            uint16_t* kTH_b3 = uTH_b3 + GDN_DV_BLK16 * GDN_MMA_HALF64_STRIDE;  // [128 x 72] = 18,432 B
+            for (int p = tid; p < GDN_CHUNK * GDN_DV_BLK16; p += 256) {
+                const int row = p >> 4;
+                const int dv  = p & 15;
+                const float us = U_s[row * GDN_MMA_U16_STRIDE + dv] * r_s[row];
+                uTH_b3[dv * GDN_MMA_HALF64_STRIDE + row] = __half_as_ushort(__float2half_rn(us));
+            }
+
+            if constexpr (std::is_same<T, float>::value) {
+                if (yScanVec2) {
+                    if (r0 < tt) {
+                        const float eg0 = eg_s[r0];
+                        __stcs(reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r0) * yS1 + dv0 + d0),
+                               make_float2(accY[0] + eg0 * accQ[0], accY[1] + eg0 * accQ[1]));
+                    }
+                    if (r1 < tt) {
+                        const float eg1 = eg_s[r1];
+                        __stcs(reinterpret_cast<float2*>(y_bh + static_cast<LongType>(t0 + r1) * yS1 + dv0 + d0),
+                               make_float2(accY[2] + eg1 * accQ[2], accY[3] + eg1 * accQ[3]));
+                    }
+                } else {
+                    const int rows[4] = {r0, r0, r1, r1};
+                    const int dvs[4]  = {d0, d0 + 1, d0, d0 + 1};
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        if (rows[e] < tt) {
+                            y_bh[static_cast<LongType>(t0 + rows[e]) * yS1 + static_cast<LongType>(dv0 + dvs[e]) * yS3] =
+                                static_cast<T>(accY[e] + eg_s[rows[e]] * accQ[e]);
+                        }
+                    }
+                }
+            } else if constexpr (kIsHalfT) {
+                if (yHalfVec2) {
+                    if (r0 < tt) {
+                        const float eg0 = eg_s[r0];
+                        *reinterpret_cast<uint32_t*>(y_bh + static_cast<LongType>(t0 + r0) * yS1 + dv0 + d0) =
+                            gdnFloat2ToHalfPair<T>(accY[0] + eg0 * accQ[0], accY[1] + eg0 * accQ[1]);
+                    }
+                    if (r1 < tt) {
+                        const float eg1 = eg_s[r1];
+                        *reinterpret_cast<uint32_t*>(y_bh + static_cast<LongType>(t0 + r1) * yS1 + dv0 + d0) =
+                            gdnFloat2ToHalfPair<T>(accY[2] + eg1 * accQ[2], accY[3] + eg1 * accQ[3]);
+                    }
+                } else {
+                    const int rows[4] = {r0, r0, r1, r1};
+                    const int dvs[4]  = {d0, d0 + 1, d0, d0 + 1};
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        if (rows[e] < tt) {
+                            y_bh[static_cast<LongType>(t0 + rows[e]) * yS1 + static_cast<LongType>(dv0 + dvs[e]) * yS3] =
+                                static_cast<T>(accY[e] + eg_s[rows[e]] * accQ[e]);
+                        }
+                    }
+                }
+            }
+
+            // ---- B3: Single-pass S[16, Dk] = gateScale * S + U_scaled^T @ K (1x8 warps, ZERO dt loop!) ----
+            if constexpr (std::is_same<T, float>::value) {
+                if (kScanVec4 && Dk == 128) {
+                    for (int p4 = tid; p4 < (GDN_CHUNK * 128) / 4; p4 += 256) {
+                        const int i  = p4 >> 5;
+                        const int d4 = (p4 & 31) << 2;
+                        float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (i < tt) {
+                            kv = __ldg(reinterpret_cast<const float4*>(
+                                k_bh + static_cast<LongType>(t0 + i) * kS1 + d4));
+                        }
+                        kTH_b3[(d4 + 0) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.x));
+                        kTH_b3[(d4 + 1) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.y));
+                        kTH_b3[(d4 + 2) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.z));
+                        kTH_b3[(d4 + 3) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.w));
+                    }
+                } else {
+                    const int dkInt = static_cast<int>(Dk);
+                    for (int p = tid; p < GDN_CHUNK * dkInt; p += 256) {
+                        const int i  = p / dkInt;
+                        const int dd = p - i * dkInt;
+                        float kv = 0.0f;
+                        if (i < tt) {
+                            kv = static_cast<float>(k_bh[static_cast<LongType>(t0 + i) * kS1 + static_cast<LongType>(dd) * kS3]);
+                        }
+                        kTH_b3[dd * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv));
+                    }
+                }
+            } else if constexpr (kIsHalfT) {
+                if (kHalfVec4 && Dk == 128) {
+                    for (int p4 = tid; p4 < (GDN_CHUNK * 128) / 4; p4 += 256) {
+                        const int i  = p4 >> 5;
+                        const int d4 = (p4 & 31) << 2;
+                        if (i < tt) {
+                            if constexpr (std::is_same<T, float16>::value) {
+                                const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
+                                    k_bh + static_cast<LongType>(t0 + i) * kS1 + d4));
+                                kTH_b3[(d4 + 0) * GDN_MMA_HALF64_STRIDE + i] = static_cast<uint16_t>(raw.x & 0xFFFFu);
+                                kTH_b3[(d4 + 1) * GDN_MMA_HALF64_STRIDE + i] = static_cast<uint16_t>(raw.x >> 16);
+                                kTH_b3[(d4 + 2) * GDN_MMA_HALF64_STRIDE + i] = static_cast<uint16_t>(raw.y & 0xFFFFu);
+                                kTH_b3[(d4 + 3) * GDN_MMA_HALF64_STRIDE + i] = static_cast<uint16_t>(raw.y >> 16);
+                            } else {
+                                const float4 kv = gdnLoadHalf4AsFloat4<T>(
+                                    k_bh + static_cast<LongType>(t0 + i) * kS1 + d4);
+                                kTH_b3[(d4 + 0) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.x));
+                                kTH_b3[(d4 + 1) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.y));
+                                kTH_b3[(d4 + 2) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.z));
+                                kTH_b3[(d4 + 3) * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv.w));
+                            }
+                        } else {
+                            kTH_b3[(d4 + 0) * GDN_MMA_HALF64_STRIDE + i] = 0u;
+                            kTH_b3[(d4 + 1) * GDN_MMA_HALF64_STRIDE + i] = 0u;
+                            kTH_b3[(d4 + 2) * GDN_MMA_HALF64_STRIDE + i] = 0u;
+                            kTH_b3[(d4 + 3) * GDN_MMA_HALF64_STRIDE + i] = 0u;
+                        }
+                    }
+                } else {
+                    const int dkInt = static_cast<int>(Dk);
+                    for (int p = tid; p < GDN_CHUNK * dkInt; p += 256) {
+                        const int i  = p / dkInt;
+                        const int dd = p - i * dkInt;
+                        float kv = 0.0f;
+                        if (i < tt) {
+                            kv = static_cast<float>(k_bh[static_cast<LongType>(t0 + i) * kS1 + static_cast<LongType>(dd) * kS3]);
+                        }
+                        kTH_b3[dd * GDN_MMA_HALF64_STRIDE + i] = __half_as_ushort(__float2half_rn(kv));
+                    }
+                }
+            }
+            __syncthreads();
+
+            // 1x8 warp layout: warpId owns columns [warpId*16 .. warpId*16 + 15], all 16 dv rows
+            const int dkSBase = warpId * 16;
+            if (dkSBase < static_cast<int>(Dk)) {
+                float accS[2][4];
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int sR0 = g;
+                    const int sR1 = g + 8;
+                    const int sD0 = dkSBase + nt * 8 + t * 2;
+                    accS[nt][0] = gateScale * S_s[sR0 * GDN_MMA_S_STRIDE + sD0];
+                    accS[nt][1] = gateScale * S_s[sR0 * GDN_MMA_S_STRIDE + sD0 + 1];
+                    accS[nt][2] = gateScale * S_s[sR1 * GDN_MMA_S_STRIDE + sD0];
+                    accS[nt][3] = gateScale * S_s[sR1 * GDN_MMA_S_STRIDE + sD0 + 1];
+                }
+                for (int kk = 0; kk < GDN_CHUNK; kk += 16) {
+                    const int kCol0 = kk + (t << 1);
+                    const int kCol1 = kCol0 + 8;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(uTH_b3 + g       * GDN_MMA_HALF64_STRIDE + kCol0);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(uTH_b3 + (g + 8) * GDN_MMA_HALF64_STRIDE + kCol0);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(uTH_b3 + g       * GDN_MMA_HALF64_STRIDE + kCol1);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(uTH_b3 + (g + 8) * GDN_MMA_HALF64_STRIDE + kCol1);
+                    #pragma unroll
+                    for (int nt = 0; nt < 2; ++nt) {
+                        const int dd = dkSBase + nt * 8 + g;
+                        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(kTH_b3 + dd * GDN_MMA_HALF64_STRIDE + kCol0);
+                        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(kTH_b3 + dd * GDN_MMA_HALF64_STRIDE + kCol1);
+                        gdnMmaM16N8K16Half<float16>(accS[nt], a0, a1, a2, a3, b0, b1);
+                    }
+                }
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int sR0 = g;
+                    const int sR1 = g + 8;
+                    const int sD0 = dkSBase + nt * 8 + t * 2;
+                    S_s[sR0 * GDN_MMA_S_STRIDE + sD0]     = accS[nt][0];
+                    S_s[sR0 * GDN_MMA_S_STRIDE + sD0 + 1] = accS[nt][1];
+                    S_s[sR1 * GDN_MMA_S_STRIDE + sD0]     = accS[nt][2];
+                    S_s[sR1 * GDN_MMA_S_STRIDE + sD0 + 1] = accS[nt][3];
+                }
+            }
+            __syncthreads();
+        }  // end if (tt > 0)
+
+        // ---- B4: Frozen-state readout for padded rows [tt .. tv - 1] (when actualLen < L) ----
+        if (tt < tv) {
+            float accPad[4] = {};
+            const int dvLane = dvBase + g;
+            for (LongType dt = 0; dt < Dk; dt += 64) {
+                const int tw = static_cast<int>(min(static_cast<LongType>(64), Dk - dt));
+                for (int p = tid; p < GDN_CHUNK * 64; p += 256) {
+                    const int i  = p >> 6;
+                    const int dd = p & 63;
+                    float qv = 0.0f;
+                    if (i >= tt && i < tv && dd < tw) {
+                        qv = static_cast<float>(q_bh[static_cast<LongType>(t0 + i) * qS1 + (dt + dd) * qS3]);
+                    }
+                    tile_s[i * GDN_MMA_K64_STRIDE + dd] = qv;
+                }
+                __syncthreads();
+                for (int kk = 0; kk < tw; kk += 8) {
+                    const GdnFragA af = gdnPackFragA<false>(
+                        tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t)],
+                        tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t)],
+                        tile_s[(iBase + g)     * GDN_MMA_K64_STRIDE + (kk + t + 4)],
+                        tile_s[(iBase + g + 8) * GDN_MMA_K64_STRIDE + (kk + t + 4)]);
+                    gdnMmaAccum<false>(accPad, af,
+                                       S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t)],
+                                       S_s[dvLane * GDN_MMA_S_STRIDE + (dt + kk + t + 4)]);
+                }
+                __syncthreads();
+            }
+            const int rows[4] = {iBase + g, iBase + g, iBase + g + 8, iBase + g + 8};
+            const int dvs[4]  = {dvBase + t * 2, dvBase + t * 2 + 1,
+                                 dvBase + t * 2, dvBase + t * 2 + 1};
+            #pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                if (rows[e] >= tt && rows[e] < tv) {
+                    y_bh[static_cast<LongType>(t0 + rows[e]) * yS1 + static_cast<LongType>(dv0 + dvs[e]) * yS3] =
+                        static_cast<T>(accPad[e]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    T* stateTarget = gatedDeltaStateTarget<T>(stateIn, stateOut, commitFlag);
+    for (int p = tid; p < GDN_DV_BLK16 * static_cast<int>(Dk); p += 256) {
+        const int dk = p >> 4;
+        const int dv = p & 15;
+        stateTarget[stateBase + static_cast<LongType>(dk) * Dv + (dv0 + dv)] =
+            static_cast<T>(S_s[dv * GDN_MMA_S_STRIDE + dk]);
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Persistent per-(device, stream) scratch slab for chunked GDN prefill.
 //
 // All chunked intermediates (workingState, workingStateOut, optional Q/K norm
@@ -4526,6 +5166,46 @@ static void launchGatedDeltaRuleChunkedMma(
         bS0, bS1, bS2,
         gS0, gS1, gS2);
     DebugHelper::checkGlobalErrorCode("gdnChunkIntraMmaKernel failed");
+
+    // Kernel B MMA: when Dv=64, H=24 (NemoChonk: numDvBlocks*B*H = 48 = 1 CTA/SM), halve Dv
+    // tile 32 -> 16 so grid=(4,24)=96 CTAs = 2 CTAs/SM (16 warps/SM, zero tail wave, 35.8 KB SMEM,
+    // ~28 KB L1/SM, single-pass 1x8 B3 with zero dt loop).
+    if constexpr (!kDual) {
+        if ((Dv > 0) && ((Dv & 15) == 0) && (Dk > 0) && (Dk <= 128) && (numDvBlocks * B * H <= 48)) {
+            const LongType numDvBlocks16 = Dv / GDN_DV_BLK16;
+            dim3 gridB16(numDvBlocks16, B * H, 1);
+            const size_t smemB16 = (static_cast<size_t>(GDN_DV_BLK16) * GDN_MMA_S_STRIDE
+                                    + static_cast<size_t>(GDN_CHUNK) * GDN_MMA_U16_STRIDE
+                                    + static_cast<size_t>(GDN_MMA_SCAN16_TILE_FLOATS)
+                                    + 2 * GDN_CHUNK) * sizeof(float);
+            const size_t launchSmemB16 = std::max<size_t>(smemB16, scanDims.z);
+            {
+                static bool configuredCarveoutB16[16] = {};
+                int dev = 0;
+                if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveoutB16[dev]) {
+                    cudaFuncSetAttribute(gdnChunkScanMmaDv16Kernel<T>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout,
+                                         cudaSharedmemCarveoutMaxShared);
+                    configuredCarveoutB16[dev] = true;
+                }
+            }
+            if (launchSmemB16 > 48ULL * 1024ULL &&
+                cudaFuncSetAttribute(gdnChunkScanMmaDv16Kernel<T>,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(launchSmemB16)) != cudaSuccess) {
+                THROW_EXCEPTION("gdnChunkScanMmaDv16Kernel shared-memory opt-in failed");
+            }
+            gdnChunkScanMmaDv16Kernel<T><<<gridB16, scanDims.y, launchSmemB16, stream>>>(
+                q, k, d_Kt, d_U0, d_M, d_lcg, actualLenDevice,
+                stateIn, stateOut, commitFlagDevice, out,
+                B, L, H, Dk, Dv, nC, qkGroup,
+                qS0, qS1, qS2, qS3,
+                kS0, kS1, kS2, kS3,
+                oS0, oS1, oS2, oS3);
+            DebugHelper::checkGlobalErrorCode("gdnChunkScanMmaDv16Kernel failed");
+            return;
+        }
+    }
 
     // Kernel B MMA smem: 32*132 + 64*40 + 4608 (2*64*36 >= 64*68) + 2*64 = 11,520 floats = 46,080 bytes (2 CTAs/SM = 92.2 KB -> requires MaxShared carveout)
     const size_t smemBMma = (static_cast<size_t>(GDN_DV_BLK) * GDN_MMA_S_STRIDE
