@@ -32,8 +32,12 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.ggml.GGMLImportException;
 import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.ggml.architecture.ArchitectureRegistry;
+import org.nd4j.ggml.architecture.ModelArchitecture;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLDataType;
+import org.nd4j.ggml.format.GGMLMetadata;
+import org.nd4j.ggml.format.GGUFReader;
 import org.nd4j.ggml.format.GGUFWriter;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
@@ -617,8 +621,19 @@ class QLoRAConversionOptionsTest {
         // mmproj under the same policy. Its Q8_0 projections must stay packed. The file carries
         // resampler.* but no LLM backbone, so the MiniCPM-V graph builder must not claim it.
         ConversionOptions opts = ConversionOptions.forInference(ND4JInferenceWeightDataType.INT4);
+        File mmprojFile = createTinyQ8_0MmprojGGUFFile();
+        ModelArchitecture detected;
+        try (GGUFReader reader = new GGUFReader(mmprojFile)) {
+            GGMLMetadata metadata = reader.getMetadata();
+            assertFalse(metadata.isStandaloneModel(), "clip mmproj is an auxiliary artifact");
+            detected = ArchitectureRegistry.detectArchitecture(metadata);
+        }
+        assertNotNull(detected);
+        assertEquals("generic", detected.getName(),
+                "MiniCPM-V graph builder must not claim a standalone clip mmproj without an LLM backbone");
+        opts.setArchitectureOverride(detected.getName());
 
-        try (SameDiff sd = GGMLModelImport.importModel(createTinyQ8_0MmprojGGUFFile(), opts)) {
+        try (SameDiff sd = GGMLModelImport.importModel(mmprojFile, opts)) {
             for (String name : new String[]{"v_blk_0_attn_q_weight", "resampler_attn_q_weight"}) {
                 SDVariable weight = sd.getVariable(name);
                 assertNotNull(weight, name);
