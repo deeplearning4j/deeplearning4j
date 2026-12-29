@@ -1543,4 +1543,94 @@ public class TestFusedGQADecodeKernel {
             }
         }
     }
+
+    @Test
+    @DisplayName("Round 168: EXAONE-32B M=4 DSplit D128Q32 (40Q/8KV, totalQ=20) & EXAONE-7.8B GqaSplit 4-row burst (32Q/8KV, FP16) parity")
+    public void testRound168ExaoneD128Q32AndGqaSplitBurst4Parity() {
+        INDArray emptyQueryMask = Nd4j.empty(DataType.FLOAT);
+        INDArray emptyValueMask = Nd4j.empty(DataType.FLOAT);
+
+        // 1. EXAONE-3.5-32B DRAFT K=3 verify shape: 40 Q heads, 8 KV heads (G=5), seqQ=4 (totalQ=20 in 17..32), D=128, BF16
+        {
+            int numQHeads = 40, numKvHeads = 8, headDim = 128, seqQ = 4, maxKv = 2048, basePos = 1536;
+            Nd4j.getRandom().setSeed(168001L);
+            INDArray query = Nd4j.randn(DataType.FLOAT, 1, seqQ, numQHeads, headDim).muli(0.15).castTo(DataType.BFLOAT16);
+            INDArray curKey = Nd4j.randn(DataType.FLOAT, 1, seqQ, numKvHeads, headDim).muli(0.15).castTo(DataType.BFLOAT16);
+            INDArray curVal = Nd4j.randn(DataType.FLOAT, 1, seqQ, numKvHeads, headDim).muli(0.15).castTo(DataType.BFLOAT16);
+            INDArray keyCache = Nd4j.randn(DataType.FLOAT, 1, maxKv, numKvHeads, headDim).muli(0.15).castTo(DataType.BFLOAT16);
+            INDArray valCache = Nd4j.randn(DataType.FLOAT, 1, maxKv, numKvHeads, headDim).muli(0.15).castTo(DataType.BFLOAT16);
+
+            INDArray actual = Nd4j.exec(new DotProductAttentionV2(
+                    query, curVal, curKey,
+                    emptyQueryMask, emptyValueMask, keyCache, valCache,
+                    Nd4j.scalar(DataType.INT64, basePos),
+                    null, 0.0, 0.0, true, false))[0];
+            assertFalse(actual.isNaN().any(), "NaN in Round 168 D128Q32 output");
+            assertFalse(actual.isInfinite().any(), "Inf in Round 168 D128Q32 output");
+
+            // Check every query row q in [0, seqQ) against manual FP32 reference
+            INDArray kFull = keyCache.castTo(DataType.FLOAT);
+            INDArray vFull = valCache.castTo(DataType.FLOAT);
+            INDArray kCurF = curKey.castTo(DataType.FLOAT);
+            INDArray vCurF = curVal.castTo(DataType.FLOAT);
+            for (int q = 0; q < seqQ; q++) {
+                kFull.get(NDArrayIndex.point(0), NDArrayIndex.point(basePos + q), NDArrayIndex.all(), NDArrayIndex.all())
+                        .assign(kCurF.get(NDArrayIndex.point(0), NDArrayIndex.point(q), NDArrayIndex.all(), NDArrayIndex.all()));
+                vFull.get(NDArrayIndex.point(0), NDArrayIndex.point(basePos + q), NDArrayIndex.all(), NDArrayIndex.all())
+                        .assign(vCurF.get(NDArrayIndex.point(0), NDArrayIndex.point(q), NDArrayIndex.all(), NDArrayIndex.all()));
+            }
+            for (int q = 0; q < seqQ; q++) {
+                int validLen = basePos + q + 1;
+                INDArray refQ = query.get(NDArrayIndex.all(), NDArrayIndex.interval(q, q + 1),
+                        NDArrayIndex.all(), NDArrayIndex.all()).dup().castTo(DataType.FLOAT)
+                        .reshape(1, 1, numQHeads * headDim);
+                INDArray refK = kFull.get(NDArrayIndex.all(), NDArrayIndex.interval(0, validLen),
+                        NDArrayIndex.all(), NDArrayIndex.all()).dup().reshape(1, validLen, numKvHeads * headDim);
+                INDArray refV = vFull.get(NDArrayIndex.all(), NDArrayIndex.interval(0, validLen),
+                        NDArrayIndex.all(), NDArrayIndex.all()).dup().reshape(1, validLen, numKvHeads * headDim);
+                INDArray expRow = computeReferenceGQA(refQ, refK, refV, null, 1, numQHeads, numKvHeads, headDim, validLen)
+                        .reshape(1, 1, numQHeads, headDim);
+                INDArray gotRow = actual.get(NDArrayIndex.all(), NDArrayIndex.interval(q, q + 1),
+                        NDArrayIndex.all(), NDArrayIndex.all()).dup().castTo(DataType.FLOAT);
+                double maxDiff = gotRow.sub(expRow).amaxNumber().doubleValue();
+                assertTrue(maxDiff <= 2e-2, "Round 168 D128Q32 q=" + q + " maxDiff=" + maxDiff);
+            }
+        }
+
+        // 2. EXAONE-3.5-7.8B draft shape: 32 Q heads, 8 KV heads (G=4), seqQ=1, D=128, FP32 Q + FP16 KV, long seqKV=5424
+        {
+            int numQHeads = 32, numKvHeads = 8, headDim = 128, maxKv = 6144, basePos = 5423;
+            Nd4j.getRandom().setSeed(168002L);
+            INDArray query = Nd4j.randn(DataType.FLOAT, 1, 1, numQHeads, headDim).muli(0.15);
+            INDArray curKey = Nd4j.randn(DataType.FLOAT, 1, 1, numKvHeads, headDim).muli(0.15);
+            INDArray curVal = Nd4j.randn(DataType.FLOAT, 1, 1, numKvHeads, headDim).muli(0.15);
+            INDArray keyCache = Nd4j.randn(DataType.FLOAT, 1, maxKv, numKvHeads, headDim).muli(0.15).castTo(DataType.HALF);
+            INDArray valCache = Nd4j.randn(DataType.FLOAT, 1, maxKv, numKvHeads, headDim).muli(0.15).castTo(DataType.HALF);
+
+            INDArray actual = Nd4j.exec(new DotProductAttentionV2(
+                    query, curVal, curKey,
+                    emptyQueryMask, emptyValueMask, keyCache, valCache,
+                    Nd4j.scalar(DataType.INT64, basePos),
+                    null, 0.0, 0.0, true, false))[0];
+            assertFalse(actual.isNaN().any(), "NaN in Round 168 GqaSplit burst4 output");
+            assertFalse(actual.isInfinite().any(), "Inf in Round 168 GqaSplit burst4 output");
+
+            int validLen = basePos + 1;
+            INDArray refK = keyCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, validLen),
+                    NDArrayIndex.all(), NDArrayIndex.all()).dup().castTo(DataType.FLOAT);
+            INDArray refV = valCache.get(NDArrayIndex.all(), NDArrayIndex.interval(0, validLen),
+                    NDArrayIndex.all(), NDArrayIndex.all()).dup().castTo(DataType.FLOAT);
+            refK.get(NDArrayIndex.point(0), NDArrayIndex.point(basePos), NDArrayIndex.all(), NDArrayIndex.all())
+                    .assign(curKey.castTo(DataType.HALF).castTo(DataType.FLOAT).get(NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all(), NDArrayIndex.all()));
+            refV.get(NDArrayIndex.point(0), NDArrayIndex.point(basePos), NDArrayIndex.all(), NDArrayIndex.all())
+                    .assign(curVal.castTo(DataType.HALF).castTo(DataType.FLOAT).get(NDArrayIndex.point(0), NDArrayIndex.point(0), NDArrayIndex.all(), NDArrayIndex.all()));
+            INDArray expected = computeReferenceGQA(
+                    query.reshape(1, 1, numQHeads * headDim),
+                    refK.reshape(1, validLen, numKvHeads * headDim),
+                    refV.reshape(1, validLen, numKvHeads * headDim),
+                    null, 1, numQHeads, numKvHeads, headDim, validLen).reshape(1, 1, numQHeads, headDim);
+            double maxDiff = actual.castTo(DataType.FLOAT).sub(expected).amaxNumber().doubleValue();
+            assertTrue(maxDiff <= 2e-3, "Round 168 GqaSplit burst4 maxDiff=" + maxDiff);
+        }
+    }
 }

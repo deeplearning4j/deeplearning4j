@@ -2595,6 +2595,41 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kG * kDimCols >= 16) ? 3 : 4) v
         const KV* tileKBase = Kbase + kvStart * kStride1;
         const AccT scaleAcc = static_cast<AccT>(scale);
         int r = warpId;
+        // Round 168: 4-row raw uint2 (LDG.64) burst prefetch for headDim=128 FP16/BF16 KV (2x DRAM MLP,
+        // zero per-row alignment branch, +4 regs only, keeping 3 CTAs/SM and STACK:0).
+        constexpr bool kBurst4HalfCols4 =
+            (kMaxCols == 4) && (kMaxG <= 5) &&
+            (std::is_same<KV, float16>::value || std::is_same<KV, bfloat16>::value);
+        if constexpr (kBurst4HalfCols4) {
+          const bool kRowAligned8 =
+              ((reinterpret_cast<uintptr_t>(tileKBase) & 7u) == 0u) &&
+              (((static_cast<size_t>(kStride1) * sizeof(KV)) & 7u) == 0u);
+          if (kRowAligned8) {
+            for (; r + 3 * GQA_SPLITK_WARPS < tileSize; r += 4 * GQA_SPLITK_WARPS) {
+              const uint2 raw0 = __ldg(reinterpret_cast<const uint2*>(tileKBase + static_cast<LongType>(r) * kStride1) + lane);
+              const uint2 raw1 = __ldg(reinterpret_cast<const uint2*>(tileKBase + static_cast<LongType>(r + GQA_SPLITK_WARPS) * kStride1) + lane);
+              const uint2 raw2 = __ldg(reinterpret_cast<const uint2*>(tileKBase + static_cast<LongType>(r + 2 * GQA_SPLITK_WARPS) * kStride1) + lane);
+              const uint2 raw3 = __ldg(reinterpret_cast<const uint2*>(tileKBase + static_cast<LongType>(r + 3 * GQA_SPLITK_WARPS) * kStride1) + lane);
+              const uint2 raws[4] = {raw0, raw1, raw2, raw3};
+#pragma unroll
+              for (int bi = 0; bi < 4; ++bi) {
+                AccT kReg[4];
+                flashUnpackHalfPair<KV, AccT>(raws[bi].x, kReg[0], kReg[1]);
+                flashUnpackHalfPair<KV, AccT>(raws[bi].y, kReg[2], kReg[3]);
+#pragma unroll
+                for (int g = 0; g < kMaxG; ++g) {
+                  AccT dot = qReg[g][0] * kReg[0] + qReg[g][1] * kReg[1] + qReg[g][2] * kReg[2] + qReg[g][3] * kReg[3];
+                  for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+                    dot += __shfl_down_sync(0xffffffff, dot, offset);
+                  }
+                  if (lane == 0) {
+                    sharedScores[g * GQA_SPLITK_TILE_KV + r + bi * GQA_SPLITK_WARPS] = dot * scaleAcc;
+                  }
+                }
+              }
+            }
+          }
+        }
         if constexpr (kMaxCols <= 4 || (kMaxCols == 8 && kMaxG <= 2)) {
           for (; r + GQA_SPLITK_WARPS < tileSize; r += 2 * GQA_SPLITK_WARPS) {
             AccT kReg0[kMaxCols];
@@ -2969,6 +3004,53 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kG * kDimCols >= 16) ? 3 : 4) v
       if (tilePureCache && vStride3 == 1) {
         const KV* tileVBase = Vbase + kvStart * vStride1;
         int r = warpId;
+        // Round 168: 4-row raw uint2 (LDG.64) burst prefetch for headDim=128 FP16/BF16 V rows (2x DRAM MLP,
+        // zero extra weight registers — reads sharedScores directly from SMEM per row after issuing all 4 loads).
+        constexpr bool kBurst4HalfCols4 =
+            (kMaxCols == 4) && (kMaxG <= 5) &&
+            (std::is_same<KV, float16>::value || std::is_same<KV, bfloat16>::value);
+        if constexpr (kBurst4HalfCols4) {
+          const bool vRowAligned8 =
+              ((reinterpret_cast<uintptr_t>(tileVBase) & 7u) == 0u) &&
+              (((static_cast<size_t>(vStride1) * sizeof(KV)) & 7u) == 0u);
+          if (vRowAligned8) {
+            for (; r + 3 * GQA_SPLITK_WARPS < tileSize; r += 4 * GQA_SPLITK_WARPS) {
+              bool any0 = false, any1 = false, any2 = false, any3 = false;
+#pragma unroll
+              for (int g = 0; g < kMaxG; ++g) {
+                const int sBase = g * GQA_SPLITK_TILE_KV + r;
+                if (sharedScores[sBase + 0 * GQA_SPLITK_WARPS] != static_cast<AccT>(0)) any0 = true;
+                if (sharedScores[sBase + 1 * GQA_SPLITK_WARPS] != static_cast<AccT>(0)) any1 = true;
+                if (sharedScores[sBase + 2 * GQA_SPLITK_WARPS] != static_cast<AccT>(0)) any2 = true;
+                if (sharedScores[sBase + 3 * GQA_SPLITK_WARPS] != static_cast<AccT>(0)) any3 = true;
+              }
+              if (!any0 && !any1 && !any2 && !any3) continue;
+              const uint2 raw0 = any0 ? __ldg(reinterpret_cast<const uint2*>(tileVBase + static_cast<LongType>(r + 0 * GQA_SPLITK_WARPS) * vStride1) + lane) : make_uint2(0u, 0u);
+              const uint2 raw1 = any1 ? __ldg(reinterpret_cast<const uint2*>(tileVBase + static_cast<LongType>(r + 1 * GQA_SPLITK_WARPS) * vStride1) + lane) : make_uint2(0u, 0u);
+              const uint2 raw2 = any2 ? __ldg(reinterpret_cast<const uint2*>(tileVBase + static_cast<LongType>(r + 2 * GQA_SPLITK_WARPS) * vStride1) + lane) : make_uint2(0u, 0u);
+              const uint2 raw3 = any3 ? __ldg(reinterpret_cast<const uint2*>(tileVBase + static_cast<LongType>(r + 3 * GQA_SPLITK_WARPS) * vStride1) + lane) : make_uint2(0u, 0u);
+              const bool anys[4] = {any0, any1, any2, any3};
+              const uint2 raws[4] = {raw0, raw1, raw2, raw3};
+#pragma unroll
+              for (int bi = 0; bi < 4; ++bi) {
+                if (anys[bi]) {
+                  AccT vReg[4];
+                  flashUnpackHalfPair<KV, AccT>(raws[bi].x, vReg[0], vReg[1]);
+                  flashUnpackHalfPair<KV, AccT>(raws[bi].y, vReg[2], vReg[3]);
+                  const int rb = r + bi * GQA_SPLITK_WARPS;
+#pragma unroll
+                  for (int g = 0; g < kMaxG; ++g) {
+                    const AccT wg = sharedScores[g * GQA_SPLITK_TILE_KV + rb] * wScale[g];
+                    warpV[g * 4 + 0] += wg * vReg[0];
+                    warpV[g * 4 + 1] += wg * vReg[1];
+                    warpV[g * 4 + 2] += wg * vReg[2];
+                    warpV[g * 4 + 3] += wg * vReg[3];
+                  }
+                }
+              }
+            }
+          }
+        }
         if constexpr (kMaxCols <= 4 || (kMaxCols == 8 && kMaxG <= 2)) {
           for (; r + GQA_SPLITK_WARPS < tileSize; r += 2 * GQA_SPLITK_WARPS) {
             AccT w0[kMaxG];
@@ -9443,7 +9525,12 @@ void fusedGQADecodeImplLauncher(
          : seqKV;
      const LongType effectiveSeqKV = (maxActiveKV < seqKV) ? maxActiveKV : seqKV;
      const int maxSplitCap = (useGqaGroupedSplit && workUnits * 32 <= smCount) ? 128 : 64;
-     const int targetBlocks = smCount * 8 > 128 ? smCount * 8 : 128;
+     // Round 168: Match targetBlocks/fullWaveBlocks to actual __launch_bounds__ occupancy
+     // (kG * kDimCols >= 16 => 3 CTAs/SM => 3 full waves = smCount*9, avoiding 2.67-wave tail on 48 SMs).
+     const int gqaBlocksPerSm = (useGqaGroupedSplit && static_cast<int>(headsPerKvHead) * vColsHost >= 16) ? 3 : 4;
+     const int targetBlocks = (useGqaGroupedSplit && gqaBlocksPerSm == 3)
+         ? (smCount * 9 > 128 ? smCount * 9 : 128)
+         : (smCount * 8 > 128 ? smCount * 8 : 128);
      const int baseMaxBySeq = static_cast<int>(effectiveSeqKV / 64 < maxSplitCap ? effectiveSeqKV / 64 : maxSplitCap);
      const int maxBySeq = (maxSplitCap == 128 && workUnits * baseMaxBySeq < static_cast<LongType>(smCount) * 2)
          ? static_cast<int>(effectiveSeqKV / 32 < maxSplitCap ? effectiveSeqKV / 32 : maxSplitCap)
@@ -9467,7 +9554,7 @@ void fusedGQADecodeImplLauncher(
      } else {
        const int oneWaveSplits = static_cast<int>(smCount / workUnits);
        const LongType fullWaveBlocks = useGqaGroupedSplit
-           ? static_cast<LongType>(smCount) * 4
+           ? static_cast<LongType>(smCount) * static_cast<LongType>(gqaBlocksPerSm)
            : static_cast<LongType>(smCount);
        const bool wasSingleTile = useGqaGroupedSplit &&
            ((effectiveSeqKV + static_cast<LongType>(numSplits) - 1) / static_cast<LongType>(numSplits)) <=
@@ -9655,6 +9742,11 @@ void fusedGQADecodeImplLauncher(
          useMultiQMma && headDim == 256 && valueDim == 256 && totalQ <= 16;
      const bool useMultiQMmaSplitD128Q16 =
          useMultiQMma && headDim == 128 && valueDim == 128 && totalQ <= 16;
+     // Round 168: D=128, 17<=totalQ<=32 (e.g. EXAONE-3.5-32B DRAFT K=3 M=4 verify: G=5, Q=4 => totalQ=20).
+     // Replaces 253-reg 2-CTA/SM SplitKernel (where warps 2&3 were idle) with 2 Q-warps x 2 D-warps
+     // DSplitKernel (<8,2,2,32,3>): ~145 regs STACK:0, 3 CTAs/SM (+50% occupancy), 100% active warps!
+     const bool useMultiQMmaSplitD128Q32 =
+         useMultiQMma && headDim == 128 && valueDim == 128 && totalQ > 16 && totalQ <= 32;
      const bool useMultiQMmaDim512 =
          (sizeof(AccT) == sizeof(float)) && lowPrecMultiQ &&
          headDim > 256 && headDim <= 512 && valueDim <= 512 &&
@@ -9664,7 +9756,7 @@ void fusedGQADecodeImplLauncher(
      const bool anyMultiQMma = useMultiQMma || useMultiQMmaDim512;
      const int targetBlocks = useMultiQMmaSplitD256Q16
          ? (smCount * 4 > 64 ? smCount * 4 : 64)
-         : ((useMultiQMmaSplitD256Q32 || useMultiQMmaSplitD128Q16)
+         : ((useMultiQMmaSplitD256Q32 || useMultiQMmaSplitD128Q16 || useMultiQMmaSplitD128Q32)
              ? (smCount * 3 > 64 ? smCount * 3 : 64)
              : (anyMultiQMma
                  ? (smCount * 2 > 64 ? smCount * 2 : 64)
@@ -9694,7 +9786,7 @@ void fusedGQADecodeImplLauncher(
            : ((useMultiQMmaSplitD256Q32 || useMultiQMmaSplitD256Q16)
                ? (static_cast<size_t>(2u * 16u * 256u) * sizeof(uint16_t) +
                   static_cast<size_t>(4u * 16u * 24u) * sizeof(float))
-               : (useMultiQMmaSplitD128Q16
+               : ((useMultiQMmaSplitD128Q16 || useMultiQMmaSplitD128Q32)
                    ? (static_cast<size_t>(2u * 32u * 128u) * sizeof(uint16_t) +
                       static_cast<size_t>(4u * 16u * 40u) * sizeof(float))
                    : (useMultiQMma
@@ -9745,6 +9837,8 @@ void fusedGQADecodeImplLauncher(
                launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 1, 4, 16, 4>, 2);
              } else if (useMultiQMmaSplitD128Q16) {
                launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 8, 1, 4, 32, 3>, 3);
+             } else if (useMultiQMmaSplitD128Q32) {
+               launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 8, 2, 2, 32, 3>, 7);
              } else if (headDim == 64) {
                launchMultiQMma(fusedGQADecodeMultiQMmaSplitKernel<T, KV, B, useBf16MultiQMma, 4, 32, 2>, 4);
              } else if (headDim == 128) {
