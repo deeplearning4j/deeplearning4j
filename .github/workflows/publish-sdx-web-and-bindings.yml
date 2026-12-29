@@ -328,8 +328,11 @@ jobs:
           RELEASE_VERSION: ${{ inputs.releaseVersion }}
         run: |
           set -Eeuo pipefail
-          gcc -Wall -Wextra -fsyntax-only nd4j/sdx-aot/src/test/c/sdx_llm_smoke.c -Ind4j/sdx-aot/include
-          gcc -Wall -Wextra -fsyntax-only nd4j/sdx-aot/src/test/c/sdx_llm_abi_test.c -Ind4j/sdx-aot/include
+          gcc -Wall -Wextra -fsyntax-only -x c libnd4j/include/dsp/runtime/dsp_runtime_c.h
+          gcc -Wall -Wextra -fsyntax-only -x c nd4j/sdx-aot/include/sdx_llm_c.h
+          for c_test in nd4j/sdx-aot/src/test/c/*.c; do
+            gcc -Wall -Wextra -fsyntax-only "$c_test" -Ind4j/sdx-aot/include
+          done
 
           # SwiftPM bundle (includes C ABI headers for CSdxRuntime / CSdxLlm)
           swift_stage="stage-swift/sdx-swift-bindings-${RELEASE_VERSION}"
