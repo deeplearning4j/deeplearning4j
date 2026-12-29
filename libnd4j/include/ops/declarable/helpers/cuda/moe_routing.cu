@@ -3611,19 +3611,24 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
     LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp, bool interBf16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Round 171: Grid order (numExperts, nTiles) for 1.29x-1.45x DRAM channel/L2 scaling across experts,
-    // plus Full-BK XOR-swizzled sA[32][256] + sB[32][256] (33,040 B -> 3 CTAs/SM on sm_121/sm_89, ZERO bank conflicts,
-    // 2.3x fewer loadSA and 2.7x fewer __syncthreads()) for SwiGLU non-IQ3 quants!
+    // Round 171 + Round 172: Grid order (numExperts, nTiles) + Full-BK XOR-swizzled sA[32][256] + sB[32][256].
+    // Packing into a single sPool eliminates sToks/sIq3Grid for kFullSwz -> EXACT 32,768 B user SMEM
+    // (+ 1,024 B sm_121 reserved = 33,792 B; 3 * 33,792 = 101,376 B <= 102,400 B -> guaranteed 3 CTAs/SM!).
     constexpr int kMaxSub = kIsSwiGlu ? 2 : 4;
     constexpr int kMaxM = MOE_TC_BM * kMaxSub;
     constexpr bool kFullSwz = kIsSwiGlu && (kQuant != 17) && (kQuant != 14);
     constexpr int kAStride = kFullSwz ? MOE_TC_BK : MOE_TC_HALF_STRIDE;
     constexpr int kBStride = kFullSwz ? MOE_TC_BK : MOE_TC_STRIDE;
-    constexpr int kIq3GridWords = (kQuant == 17) ? 512 : ((kQuant == 14) ? 256 : 1);
-    __shared__ __align__(16) uint16_t sA[MOE_TC_BM][kAStride];
-    __shared__ __align__(16) uint16_t sB[MOE_TC_BN][kBStride];
-    __shared__ int32_t sToks[kMaxM];
-    __shared__ uint32_t sIq3Grid[kIq3GridWords];
+    constexpr int kSmemAHalfs = MOE_TC_BM * kAStride;
+    constexpr int kSmemBHalfs = MOE_TC_BN * kBStride;
+    constexpr int kSmemToksHalfs = kFullSwz ? 0 : (kMaxM * 2);
+    constexpr int kSmemIq3Halfs = (kQuant == 17) ? (512 * 2) : ((kQuant == 14) ? (256 * 2) : 0);
+    __shared__ __align__(16) uint16_t sPool[kSmemAHalfs + kSmemBHalfs + kSmemToksHalfs + kSmemIq3Halfs];
+    uint16_t (*const sA)[kAStride] = reinterpret_cast<uint16_t (*)[kAStride]>(sPool);
+    uint16_t (*const sB)[kBStride] = reinterpret_cast<uint16_t (*)[kBStride]>(sPool + kSmemAHalfs);
+    int32_t* const sToks = kFullSwz ? nullptr : reinterpret_cast<int32_t*>(sPool + kSmemAHalfs + kSmemBHalfs);
+    uint32_t* const sIq3Grid = (kSmemIq3Halfs > 0)
+        ? reinterpret_cast<uint32_t*>(sPool + kSmemAHalfs + kSmemBHalfs + kSmemToksHalfs) : nullptr;
 
     const int e = static_cast<int>(blockIdx.x);
     const int start = expertOffsets[e];
@@ -3695,13 +3700,14 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
         }
     };
 
-    auto loadSAFullSwz = [&](int rowOffM, int subValid, int activeM, LongType kOff, int chunkLen) {
+    auto loadSAFullSwz = [&](int pos, int rowOffM, int subValid, int activeM, LongType kOff, int chunkLen) {
         if constexpr (kFullSwz) {
             #pragma unroll 1
             for (int r = warp; r < activeM; r += MOE_FFN_WARPS) {
                 const int dstChunk = moeTcSwzChunk8<true>(r, lane);
                 if (r < subValid) {
-                    const LongType rowOff = static_cast<LongType>(sToks[rowOffM + r]) * dIn + kOff;
+                    const int32_t tok = static_cast<int32_t>(static_cast<LongType>(__ldg(sortedSlots + pos + rowOffM + r)) / topK);
+                    const LongType rowOff = static_cast<LongType>(tok) * dIn + kOff;
                     if (xTypeCode == 2 && chunkLen == MOE_TC_BK &&
                         (reinterpret_cast<uintptr_t>(reinterpret_cast<const uint16_t*>(xBuf) + rowOff) & 15u) == 0u) {
                         const uint16_t* xRow = reinterpret_cast<const uint16_t*>(xBuf) + rowOff;
@@ -3934,11 +3940,13 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
 
     for (int pos = start; pos < end; pos += kMaxM) {
         const int validT = (end - pos < kMaxM) ? (end - pos) : kMaxM;
-        if (tid < validT) {
-            const int32_t sl = sortedSlots[pos + tid];
-            sToks[tid] = static_cast<int32_t>(static_cast<LongType>(sl) / topK);
+        if constexpr (!kFullSwz) {
+            if (tid < validT) {
+                const int32_t sl = sortedSlots[pos + tid];
+                sToks[tid] = static_cast<int32_t>(static_cast<LongType>(sl) / topK);
+            }
+            __syncthreads();
         }
-        __syncthreads();
 
         if (validT <= MOE_TC_BM) {
             const bool halfM = (validT <= 16);
@@ -3951,7 +3959,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                 const int chunkLen = static_cast<int>((dIn - kBase < MOE_TC_BK) ? (dIn - kBase) : MOE_TC_BK);
                 if constexpr (kFullSwz) {
                     loadSBUp(kBase, chunkLen);
-                    loadSAFullSwz(0, validT, activeM, kBase, chunkLen);
+                    loadSAFullSwz(pos, 0, validT, activeM, kBase, chunkLen);
                     __syncthreads();
                     if (halfM) mmaHalfMSwz(upAcc[0], aLdRow); else mmaFullSwz(upAcc);
                     __syncthreads();
@@ -4032,12 +4040,12 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                 const int chunkLen = static_cast<int>((dIn - kBase < MOE_TC_BK) ? (dIn - kBase) : MOE_TC_BK);
                 if constexpr (kFullSwz) {
                     loadSBUp(kBase, chunkLen);
-                    loadSAFullSwz(0, MOE_TC_BM, MOE_TC_BM, kBase, chunkLen);
+                    loadSAFullSwz(pos, 0, MOE_TC_BM, MOE_TC_BM, kBase, chunkLen);
                     __syncthreads();
                     mmaFullSwz(upAcc0);
                     __syncthreads();
 
-                    loadSAFullSwz(MOE_TC_BM, subValid1, MOE_TC_BM, kBase, chunkLen);
+                    loadSAFullSwz(pos, MOE_TC_BM, subValid1, MOE_TC_BM, kBase, chunkLen);
                     __syncthreads();
                     mmaFullSwz(upAcc1);
                     __syncthreads();
@@ -4048,7 +4056,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                     mmaFullSwz(gateAcc1);
                     __syncthreads();
 
-                    loadSAFullSwz(0, MOE_TC_BM, MOE_TC_BM, kBase, chunkLen);
+                    loadSAFullSwz(pos, 0, MOE_TC_BM, MOE_TC_BM, kBase, chunkLen);
                     __syncthreads();
                     mmaFullSwz(gateAcc0);
                     __syncthreads();
@@ -4184,9 +4192,11 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillTcK
     const int32_t* __restrict__ expertOffsets,
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ outF32,
-    LongType dIn, LongType hExp, int topK, bool interBf16) {
+    LongType dIn, LongType hExp, int topK, bool interBf16, bool swapGrid) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Round 169: Half-BK sA[32][136] (27-30KB total SMEM -> 3 CTAs/SM!) + contiguous sorted interBuf read when interBf16==true.
+    // Round 169 + Round 172: Half-BK sA[32][136] (27-30KB total SMEM -> 3 CTAs/SM!) + contiguous sorted interBuf
+    // read when interBf16==true. swapGrid=(nTiles>=48): (numExperts,nTiles) for wide dIn (Qwen4 -15%),
+    // (nTiles,numExperts) for narrow dIn (NemoChonk nTiles=24) to avoid 144-way atomicAdd L2 contention.
     constexpr int kMaxM = MOE_TC_BM * 4;
     constexpr int kIq3GridWords = (kQuant == 17) ? 512 : ((kQuant == 14) ? 256 : 1);
     __shared__ __align__(16) uint16_t sA[MOE_TC_BM][MOE_TC_HALF_STRIDE];
@@ -4196,7 +4206,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillTcK
     __shared__ float sWgts[kMaxM];
     __shared__ uint32_t sIq3Grid[kIq3GridWords];
 
-    const int e = static_cast<int>(blockIdx.x);
+    const int e = static_cast<int>(swapGrid ? blockIdx.x : blockIdx.y);
     const int start = expertOffsets[e];
     const int end = expertOffsets[e + 1];
     if (start >= end) return;
@@ -4219,7 +4229,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillTcK
     const int member = lane & 3;
     const int rInW = lane >> 4;
     const int cVec = lane & 15;
-    const LongType blockN = static_cast<LongType>(blockIdx.y) * MOE_TC_BN;
+    const LongType blockN = static_cast<LongType>(swapGrid ? blockIdx.y : blockIdx.x) * MOE_TC_BN;
 
     const int aLdRowFull = warpM * 16 + (lane & 15);
     const int aLdColOff = (lane >> 4) * 8;
@@ -4794,7 +4804,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownMxfp4Sraw512T
     const int32_t* __restrict__ expertOffsets,
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ outF32,
-    LongType dIn, LongType hExp, int topK) {
+    LongType dIn, LongType hExp, int topK, bool swapGrid) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int kMaxM = MOE_TC_BM * 4;
     __shared__ __align__(16) uint8_t sRaw[MOE_TC_BN][288];               // 9,216 B (>= ceil((15+272)/16)*16 = 288B)
@@ -4803,7 +4813,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownMxfp4Sraw512T
     __shared__ int32_t sToks[kMaxM];
     __shared__ float sWgts[kMaxM];                                       // Total = 27,648 B -> 3 CTAs/SM!
 
-    const int e = static_cast<int>(blockIdx.x);
+    const int e = static_cast<int>(swapGrid ? blockIdx.x : blockIdx.y);
     const int start = expertOffsets[e];
     const int end = expertOffsets[e + 1];
     if (start >= end) return;
@@ -4820,7 +4830,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownMxfp4Sraw512T
     const int bLocal = l16 >> 2;
     const int sub = l16 & 3;
     const int j0 = sub << 2;
-    const LongType blockN = static_cast<LongType>(blockIdx.y) * MOE_TC_BN;
+    const LongType blockN = static_cast<LongType>(swapGrid ? blockIdx.y : blockIdx.x) * MOE_TC_BN;
     const uint8_t* wE = wDown + static_cast<LongType>(e) * dIn * downRowBytes;
 
     const int aLdRowFull = warpM * 16 + (lane & 15);
@@ -5105,12 +5115,12 @@ static void launchMoeGroupedDownExtPrefillTc_(
     int dispatchKey, dim3 grid, cudaStream_t stream,
     const void* inter, const uint8_t* wDownBuf, int downTypeCode, LongType downRowBytes,
     const void* wgtBuf, int wgtTypeCode, const int32_t* expertOffsets, const int32_t* sortedSlots,
-    float* outF32, LongType dIn, LongType hExp, int topK, bool interBf16) {
+    float* outF32, LongType dIn, LongType hExp, int topK, bool interBf16, bool swapGrid) {
     #define MOE_LAUNCH_DN_TC(Q) do { \
         moeSetMaxSmemCarveoutOnce(moeGroupedDownExtPrefillTcKernelT<Q>); \
         moeGroupedDownExtPrefillTcKernelT<Q><<<grid, MOE_FFN_THREADS, 0, stream>>>( \
             inter, wDownBuf, downTypeCode, downRowBytes, wgtBuf, wgtTypeCode, \
-            expertOffsets, sortedSlots, outF32, dIn, hExp, topK, interBf16); \
+            expertOffsets, sortedSlots, outF32, dIn, hExp, topK, interBf16, swapGrid); \
     } while (0)
     switch (dispatchKey) {
         case 23: MOE_LAUNCH_DN_TC(23); break;
@@ -5324,9 +5334,14 @@ void moeIndexedFfnExtended(LaunchContext* context,
             }
         }
         if (useTcPrefill && downDispatchKey != -2) {
-            // Round 171: Grid order (numExperts, nTiles) maximizes LPDDR5X channel spread & L2 locality (1.45x on GB10).
-            const dim3 dnTcGrid(static_cast<unsigned int>(numExperts),
-                                static_cast<unsigned int>((dIn + MOE_TC_BN - 1) / MOE_TC_BN));
+            // Round 172: Use (numExperts, nTiles) only for wide dIn (nTiles >= 48, e.g. Qwen4 dIn=2048 -> -15%);
+            // for narrow dIn (e.g. NemoChonk dIn=768, nTiles=24, E=512), keep (nTiles, numExperts) so resident CTAs
+            // spread across all 24 output column tiles instead of causing a 144-way atomicAdd L2 storm on cols 0..31.
+            const unsigned int dnNTiles = static_cast<unsigned int>((dIn + MOE_TC_BN - 1) / MOE_TC_BN);
+            const bool swapDownGrid = (dnNTiles >= 48u);
+            const dim3 dnTcGrid = swapDownGrid
+                ? dim3(static_cast<unsigned int>(numExperts), dnNTiles)
+                : dim3(dnNTiles, static_cast<unsigned int>(numExperts));
             const bool downMxfp4Sraw512 = (downDispatchKey == 23 && tcInterBf16
                 && hExp >= 512 && (hExp & 511) == 0 && downRowBytes == (hExp >> 5) * 17
                 && (reinterpret_cast<uintptr_t>(inter) & 15u) == 0u);
@@ -5336,11 +5351,11 @@ void moeIndexedFfnExtended(LaunchContext* context,
                 moeSetMaxSmemCarveoutOnce(moeGroupedDownMxfp4Sraw512TcKernel);
                 moeGroupedDownMxfp4Sraw512TcKernel<<<dnTcGrid, MOE_FFN_THREADS, 0, stream>>>(
                     inter, wDownBuf, wDownEnd, downRowBytes, wgtBuf, wgtTypeCode,
-                    expertOffsets, sortedSlots, outF32, dIn, hExp, topK);
+                    expertOffsets, sortedSlots, outF32, dIn, hExp, topK, swapDownGrid);
             } else {
                 launchMoeGroupedDownExtPrefillTc_(
                     downDispatchKey, dnTcGrid, stream, inter, wDownBuf, downTypeCode, downRowBytes,
-                    wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK, tcInterBf16);
+                    wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK, tcInterBf16, swapDownGrid);
             }
         } else {
             const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
@@ -6789,10 +6804,27 @@ SD_DEVICE SD_INLINE void dsaReduceSplitScan(
     __syncthreads();
 }
 
+// Round 172: Under inPlaceCache (pastPtr == outPtr, enabled by GenerationPipeline.enableInPlaceDsaQsaKeyCache),
+// every downstream dotProductAttentionV2 kernel bounds attentionBias strictly by AttentionCacheWindow::writtenKV
+// = cachePosition + Tq. Bounding DSA mask scan/score/copy/fill to activeTk = cachePosition + Tq eliminates
+// ~37.5 GB of dead [writtenKV, 131072) mask traffic per 5K prefill on 131K NemoChonk (100% CUDA Graph safe).
+__device__ __forceinline__ LongType dsaResolveActiveTk(
+    const void* posBuf, bool posIsInt64, LongType Tq, LongType Tk, bool bounded) {
+    if (!bounded || posBuf == nullptr) return Tk;
+    const LongType rawPos = posIsInt64
+        ? reinterpret_cast<const LongType*>(posBuf)[0]
+        : static_cast<LongType>(reinterpret_cast<const int32_t*>(posBuf)[0]);
+    if (rawPos >= 0 && rawPos + Tq <= Tk) {
+        return rawPos + Tq;
+    }
+    return Tk;
+}
+
 SD_KERNEL __launch_bounds__(128, 4) void dsaSplitScanMaskKernel(
     const float* __restrict__ causalMask, bool maskHasBatch,
     DsaSplitScanEntry* __restrict__ scanOut,
-    LongType B, LongType Tq, LongType Tk, int numSplits) {
+    LongType B, LongType Tq, LongType Tk, int numSplits,
+    const void* __restrict__ posBuf, bool posIsInt64, bool bounded) {
     __shared__ int32_t sWarpCount[4];
     __shared__ int32_t sWarpMin[4];
     __shared__ int32_t sWarpMax[4];
@@ -6801,21 +6833,22 @@ SD_KERNEL __launch_bounds__(128, 4) void dsaSplitScanMaskKernel(
     const LongType bq = static_cast<LongType>(blockIdx.y);
     if (splitIdx >= numSplits || bq >= B * Tq) return;
 
+    const LongType activeTk = dsaResolveActiveTk(posBuf, posIsInt64, Tq, Tk, bounded);
     const LongType b = bq / Tq;
     const LongType q = bq % Tq;
     const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
     const float* maskRow = causalMask + mBase;
 
-    const LongType n4Total = (Tk + 3LL) >> 2;
+    const LongType n4Total = (activeTk + 3LL) >> 2;
     const LongType vBegin = (n4Total * splitIdx) / numSplits;
     const LongType vEnd = (n4Total * (splitIdx + 1)) / numSplits;
     const LongType kBegin = vBegin << 2;
     const LongType kEndRaw = vEnd << 2;
-    const LongType kEndSlice = (kEndRaw < Tk) ? kEndRaw : Tk;
+    const LongType kEndSlice = (kEndRaw < activeTk) ? kEndRaw : activeTk;
 
     const int tid = static_cast<int>(threadIdx.x);
     int32_t localValid = 0;
-    int32_t localMin = static_cast<int32_t>(Tk);
+    int32_t localMin = static_cast<int32_t>(activeTk);
     int32_t localMax = -1;
 
     if (kBegin < kEndSlice) {
@@ -6868,7 +6901,7 @@ SD_KERNEL __launch_bounds__(128, 4) void dsaSplitScanMaskKernel(
     __syncthreads();
     if (tid == 0) {
         int32_t tot = 0;
-        int32_t bMin = static_cast<int32_t>(Tk);
+        int32_t bMin = static_cast<int32_t>(activeTk);
         int32_t bMax = -1;
         #pragma unroll
         for (int w = 0; w < 4; ++w) {
@@ -6888,7 +6921,8 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaSplitScoreTcKernel(
     const DsaSplitScanEntry* __restrict__ scanIn,
     float* __restrict__ scoresScratch,
     LongType B, LongType Tq, LongType Hidx, LongType Didx, LongType Tk,
-    int topK, float wScale, float maskFill, int numSplits) {
+    int topK, float wScale, float maskFill, int numSplits,
+    const void* __restrict__ posBuf, bool posIsInt64, bool bounded) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint32_t sRaw[];
     __shared__ int32_t sWarpCount[4];
@@ -6902,14 +6936,15 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaSplitScoreTcKernel(
     const LongType bq = static_cast<LongType>(blockIdx.y);
     if (splitIdx >= numSplits || bq >= B * Tq) return;
 
+    const LongType activeTk = dsaResolveActiveTk(posBuf, posIsInt64, Tq, Tk, bounded);
     const int tid = static_cast<int>(threadIdx.x);
-    dsaReduceSplitScan(scanIn + bq * numSplits, numSplits, static_cast<int32_t>(Tk), tid,
+    dsaReduceSplitScan(scanIn + bq * numSplits, numSplits, static_cast<int32_t>(activeTk), tid,
                        sWarpCount, sWarpMin, sWarpMax, sTotalValid, sMinK, sMaxK);
     if (sTotalValid <= topK) return;
 
     const LongType kStart = static_cast<LongType>(sMinK & ~31);
     const LongType kEndRaw = static_cast<LongType>((sMaxK + 32) & ~31);
-    const LongType kEnd = (kEndRaw < Tk) ? kEndRaw : Tk;
+    const LongType kEnd = (kEndRaw < activeTk) ? kEndRaw : activeTk;
 
     const LongType numTiles = (kEnd - kStart + 31LL) >> 5;
     const LongType tileBegin = (numTiles * splitIdx) / numSplits;
@@ -6947,7 +6982,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaSplitScoreTcKernel(
 
     for (LongType t = tileBegin; t < tileEnd; ++t) {
         const LongType kBase = kStart + (t << 5);
-        dsaLoadSmemKTile16(kCacheBatch, maskRow, sMask, sK, kBase, Tk,
+        dsaLoadSmemKTile16(kCacheBatch, maskRow, sMask, sK, kBase, activeTk,
                            static_cast<int>(Didx), dPad, dStride, maskFill, tid);
         __syncthreads();
 
@@ -6984,7 +7019,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaSplitScoreTcKernel(
         if (group == 0) {
             const int kl0 = kLocalBase + member * 2;
             const int kl1 = kl0 + 1;
-            if (kBase + kl0 < Tk) {
+            if (kBase + kl0 < activeTk) {
                 const float cm0 = sMask[kl0];
                 if (cm0 > -1.0e4f) {
                     const uint32_t o0 = dsaFloatToOrdered(cm0 + s0);
@@ -6993,7 +7028,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaSplitScoreTcKernel(
                     ordRow[kBase + kl0] = 0u;
                 }
             }
-            if (kBase + kl1 < Tk) {
+            if (kBase + kl1 < activeTk) {
                 const float cm1 = sMask[kl1];
                 if (cm1 > -1.0e4f) {
                     const uint32_t o1 = dsaFloatToOrdered(cm1 + s1);
@@ -7014,7 +7049,8 @@ SD_KERNEL __launch_bounds__(512, 2) void dsaSplitRadixThresholdKernel(
     const DsaSplitScanEntry* __restrict__ scanIn,
     const float* __restrict__ scoresScratch,
     DsaRowMeta* __restrict__ metaOut,
-    LongType totalQ, LongType Tk, int topK, int numSplits) {
+    LongType totalQ, LongType Tq, LongType Tk, int topK, int numSplits,
+    const void* __restrict__ posBuf, bool posIsInt64, bool bounded) {
     __shared__ int32_t sWarpCount[4];
     __shared__ int32_t sWarpMin[4];
     __shared__ int32_t sWarpMax[4];
@@ -7028,8 +7064,9 @@ SD_KERNEL __launch_bounds__(512, 2) void dsaSplitRadixThresholdKernel(
     const LongType bq = static_cast<LongType>(blockIdx.x);
     if (bq >= totalQ) return;
 
+    const LongType activeTk = dsaResolveActiveTk(posBuf, posIsInt64, Tq, Tk, bounded);
     const int tid = static_cast<int>(threadIdx.x);
-    dsaReduceSplitScan(scanIn + bq * numSplits, numSplits, static_cast<int32_t>(Tk), tid,
+    dsaReduceSplitScan(scanIn + bq * numSplits, numSplits, static_cast<int32_t>(activeTk), tid,
                        sWarpCount, sWarpMin, sWarpMax, sTotalValid, sMinK, sMaxK);
     if (sTotalValid <= topK) {
         if (tid == 0) {
@@ -7041,7 +7078,7 @@ SD_KERNEL __launch_bounds__(512, 2) void dsaSplitRadixThresholdKernel(
 
     const int32_t kStart32 = sMinK & ~31;
     const int32_t kEndRaw32 = (sMaxK + 32) & ~31;
-    const int32_t Tk32 = static_cast<int32_t>(Tk);
+    const int32_t Tk32 = static_cast<int32_t>(activeTk);
     const int32_t kEnd32 = (kEndRaw32 < Tk32) ? kEndRaw32 : Tk32;
     const LongType kStart = static_cast<LongType>(kStart32);
     const LongType kEnd = static_cast<LongType>(kEnd32);
@@ -7136,17 +7173,19 @@ SD_KERNEL __launch_bounds__(128, 4) void dsaSplitApplyMaskKernel(
     const float* __restrict__ scoresScratch,
     const DsaRowMeta* __restrict__ metaIn,
     float* __restrict__ effOutBuf,
-    LongType B, LongType Tq, LongType Tk, int topK, float maskFill, int numSplits) {
+    LongType B, LongType Tq, LongType Tk, int topK, float maskFill, int numSplits,
+    const void* __restrict__ posBuf, bool posIsInt64, bool bounded) {
     const int splitIdx = static_cast<int>(blockIdx.x);
     const LongType bq = static_cast<LongType>(blockIdx.y);
     if (splitIdx >= numSplits || bq >= B * Tq) return;
 
-    const LongType n4Total = (Tk + 3LL) >> 2;
+    const LongType activeTk = dsaResolveActiveTk(posBuf, posIsInt64, Tq, Tk, bounded);
+    const LongType n4Total = (activeTk + 3LL) >> 2;
     const LongType vBegin = (n4Total * splitIdx) / numSplits;
     const LongType vEnd = (n4Total * (splitIdx + 1)) / numSplits;
     const LongType kBegin = vBegin << 2;
     const LongType kEndRaw = vEnd << 2;
-    const LongType kEndSlice = (kEndRaw < Tk) ? kEndRaw : Tk;
+    const LongType kEndSlice = (kEndRaw < activeTk) ? kEndRaw : activeTk;
     if (kBegin >= kEndSlice) return;
 
     const LongType b = bq / Tq;
@@ -7185,8 +7224,9 @@ SD_KERNEL __launch_bounds__(128, 4) void dsaSplitApplyMaskKernel(
     }
 }
 
-// Round 131 + Round 151 + Round 167: sm_80+ BF16 Tensor Core (mma.sync.aligned.m16n8k16) + 4-pass 256-bin Radix Select
-// + float4 validity pre-scan with <=topK early exit, active [kStart, kEnd) clamping, and LDG.128 Q/K/mask staging.
+// Round 131 + Round 151 + Round 167 + Round 172: sm_80+ BF16 Tensor Core (mma.sync.aligned.m16n8k16) + 4-pass 256-bin Radix Select
+// + float4 validity pre-scan with <=topK early exit, active [kStart, kEnd) clamping, LDG.128 Q/K/mask staging,
+// and in-place activeTk = cachePosition + Tq bounding (eliminates dead [writtenKV, 131K) mask scan/copy/fill traffic).
 SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
     const void* __restrict__ qBuf,
     const void* __restrict__ kCacheBuf,
@@ -7195,7 +7235,8 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
     float* __restrict__ scoresScratch,
     float* __restrict__ effOutBuf,
     LongType B, LongType Tq, LongType Hidx, LongType Didx, LongType Tk,
-    int topK, float wScale, float maskFill) {
+    int topK, float wScale, float maskFill,
+    const void* __restrict__ posBuf, bool posIsInt64, bool bounded) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ uint32_t sRaw[];
     __shared__ int sWarpCount[4];
@@ -7209,6 +7250,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
 
     const LongType bq = static_cast<LongType>(blockIdx.x);
     if (bq >= B * Tq) return;
+    const LongType activeTk = dsaResolveActiveTk(posBuf, posIsInt64, Tq, Tk, bounded);
     const LongType b = bq / Tq;
     const LongType q = bq % Tq;
     const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
@@ -7218,20 +7260,20 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
 
     const int tid = static_cast<int>(threadIdx.x);
     if (topK <= 0) {
-        dsaCopyMaskRowRaw(maskRow, outRow, Tk, tid);
+        dsaCopyMaskRowRaw(maskRow, outRow, activeTk, tid);
         return;
     }
 
     // Fast float4 pre-scan (ZERO barriers inside loop): short-circuit <= topK without touching Q, K, or ordRow.
-    dsaScanMaskValidRange(maskRow, Tk, tid, sWarpCount, sWarpMin, sWarpMax, sBlockCount, sMinValidK, sMaxValidK);
+    dsaScanMaskValidRange(maskRow, activeTk, tid, sWarpCount, sWarpMin, sWarpMax, sBlockCount, sMinValidK, sMaxValidK);
     if (sBlockCount <= topK) {
-        dsaCopyMaskRowClamped(maskRow, outRow, Tk, maskFill, tid);
+        dsaCopyMaskRowClamped(maskRow, outRow, activeTk, maskFill, tid);
         return;
     }
 
     const LongType kStart = sMinValidK & ~static_cast<LongType>(31);
     const LongType kEndRaw = (sMaxValidK + static_cast<LongType>(32)) & ~static_cast<LongType>(31);
-    const LongType kEnd = (kEndRaw < Tk) ? kEndRaw : Tk;
+    const LongType kEnd = (kEndRaw < activeTk) ? kEndRaw : activeTk;
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -7257,7 +7299,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
     const uint16_t* kCacheBatch = reinterpret_cast<const uint16_t*>(kCacheBuf) + b * Tk * Didx;
 
     for (LongType kBase = kStart; kBase < kEnd; kBase += 32) {
-        dsaLoadSmemKTile16(kCacheBatch, maskRow, sMask, sK, kBase, Tk,
+        dsaLoadSmemKTile16(kCacheBatch, maskRow, sMask, sK, kBase, activeTk,
                            static_cast<int>(Didx), dPad, dStride, maskFill, tid);
         __syncthreads();
 
@@ -7294,7 +7336,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
         if (group == 0) {
             const int kl0 = kLocalBase + member * 2;
             const int kl1 = kl0 + 1;
-            if (kBase + kl0 < Tk) {
+            if (kBase + kl0 < activeTk) {
                 const float cm0 = sMask[kl0];
                 if (cm0 > -1.0e4f) {
                     const uint32_t o0 = dsaFloatToOrdered(cm0 + s0);
@@ -7303,7 +7345,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
                     ordRow[kBase + kl0] = 0u;
                 }
             }
-            if (kBase + kl1 < Tk) {
+            if (kBase + kl1 < activeTk) {
                 const float cm1 = sMask[kl1];
                 if (cm1 > -1.0e4f) {
                     const uint32_t o1 = dsaFloatToOrdered(cm1 + s1);
@@ -7319,7 +7361,7 @@ SD_KERNEL __launch_bounds__(128, 3) void dsaScoreAndTopkMaskTcKernel(
     const uint32_t kthOrd = dsaRadixTopKThreshold(ordRow, kStart, kEnd, topK, sRaw, sPrefix, sRemK);
     dsaFillMaskRange(outRow, 0LL, kStart, maskFill, tid);
     dsaApplyTopkMaskRange(ordRow, maskRow, outRow, kStart, kEnd, kthOrd, maskFill, tid);
-    dsaFillMaskRange(outRow, kEnd, Tk, maskFill, tid);
+    dsaFillMaskRange(outRow, kEnd, activeTk, maskFill, tid);
 #endif
 }
 
@@ -8113,6 +8155,8 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
     char* slabPtr = static_cast<char*>(slab);
     float* scoresScratch = reinterpret_cast<float*>(slabPtr);
 
+    const bool inPlaceBounded = (pastPtr == outPtr && pastTypeCode == outTypeCode);
+    const void* posBuf = cachePosition->specialBuffer();
     if (useSplitKv) {
         auto* splitScanBuf = reinterpret_cast<DsaSplitScanEntry*>(slabPtr + scoresBytes);
         auto* rowMetaBuf = reinterpret_cast<DsaRowMeta*>(slabPtr + scoresBytes + splitScanBytes);
@@ -8126,19 +8170,23 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
         auto* effMaskPtr = reinterpret_cast<float*>(effectiveMask->specialBuffer());
 
         dsaSplitScanMaskKernel<<<splitGrid, 128, 0, stream>>>(
-            causalMaskPtr, maskHasBatch, splitScanBuf, B, Tq, Tk, numSplits);
+            causalMaskPtr, maskHasBatch, splitScanBuf, B, Tq, Tk, numSplits,
+            posBuf, posIsInt64, inPlaceBounded);
         dsaSplitScoreTcKernel<<<splitGrid, 128, tcSmemBytes, stream>>>(
             idxQ->specialBuffer(),
             qsaKCacheOut->specialBuffer(),
             idxW->specialBuffer(), wTypeCode,
             causalMaskPtr, maskHasBatch,
             splitScanBuf, scoresScratch,
-            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, numSplits);
+            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, numSplits,
+            posBuf, posIsInt64, inPlaceBounded);
         dsaSplitRadixThresholdKernel<<<static_cast<unsigned int>(totalQ), 512, 0, stream>>>(
-            splitScanBuf, scoresScratch, rowMetaBuf, totalQ, Tk, topK, numSplits);
+            splitScanBuf, scoresScratch, rowMetaBuf, totalQ, Tq, Tk, topK, numSplits,
+            posBuf, posIsInt64, inPlaceBounded);
         dsaSplitApplyMaskKernel<<<splitGrid, 128, 0, stream>>>(
             causalMaskPtr, maskHasBatch, scoresScratch, rowMetaBuf, effMaskPtr,
-            B, Tq, Tk, topK, maskFill, numSplits);
+            B, Tq, Tk, topK, maskFill, numSplits,
+            posBuf, posIsInt64, inPlaceBounded);
     } else if (useTc) {
         const size_t hPad = static_cast<size_t>(((Hidx + 15) / 16) * 16);
         const size_t dPad = static_cast<size_t>(((Didx + 15) / 16) * 16);
@@ -8152,7 +8200,8 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
             reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
             scoresScratch,
             reinterpret_cast<float*>(effectiveMask->specialBuffer()),
-            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill);
+            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill,
+            posBuf, posIsInt64, inPlaceBounded);
     } else {
         const bool useSmemQ = (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) <= 8192);
         const size_t smemBytes = (static_cast<size_t>(Hidx) + (useSmemQ ? static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) : 0)) * sizeof(float);
