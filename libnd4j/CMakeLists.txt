@@ -228,22 +228,24 @@ if(WIN32 AND SD_CUDA)
     set(CMAKE_CUDA_USE_RESPONSE_FILE_FOR_LIBRARIES 0 CACHE STRING "" FORCE)
 
     # 3. Clear per-config CUDA flags that may contain MSVC debug flags.
-    #    Keep hyphen-prefixed MSVC host optimization, string pooling (-GF), and
-    #    function-level linking (-Gy) so host code in CUDA translation units is
-    #    optimized and eligible for link.exe -OPT:REF -OPT:ICF. On CUDA toolkits
-    #    older than 12.8 (no ZSTD --compress-mode=size fatbin support), use -O1
-    #    (compact host code: /Og /Os /Oy /Ob2 /GF /Gy) to keep the final PE32+
-    #    DLL comfortably below the 2 GiB LNK1248 image-size ceiling while leaving
-    #    device kernels (-O3 in cicc/ptxas) and sccache PTX/CUBIN keys unchanged.
+    #    Use nvcc's native host optimization flag (-O1 / -O2) alongside
+    #    -Xcompiler=-GF -Xcompiler=-Gy so (a) host code in CUDA translation
+    #    units is optimized and eligible for link.exe -OPT:REF -OPT:ICF, and
+    #    (b) sccache hashes the host optimization level in its nvcc outer
+    #    cache key (sccache classifies -Xcompiler as PreprocessorArgument and
+    #    does not hash -Xcompiler-only flags when preprocessed output matches).
+    #    On CUDA toolkits older than 12.8 (no ZSTD --compress-mode=size fatbin
+    #    support), -O1 (/Og /Os /Oy /Ob2 /GF /Gy) keeps the PE32+ DLL below the
+    #    2 GiB LNK1248 limit while leaving cicc/ptxas device flags unchanged.
     set(CMAKE_CUDA_FLAGS_DEBUG "-Xcompiler=-Od" CACHE STRING "" FORCE)
     if(CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
-        set(CMAKE_CUDA_FLAGS_RELEASE "-Xcompiler=-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
-        set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-Xcompiler=-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
+        set(CMAKE_CUDA_FLAGS_RELEASE "-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
+        set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
     else()
-        set(CMAKE_CUDA_FLAGS_RELEASE "-Xcompiler=-O2 -Xcompiler=-Ob2 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
-        set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-Xcompiler=-O2 -Xcompiler=-Ob2 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
+        set(CMAKE_CUDA_FLAGS_RELEASE "-O2 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
+        set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O2 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
     endif()
-    set(CMAKE_CUDA_FLAGS_MINSIZEREL "-Xcompiler=-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
+    set(CMAKE_CUDA_FLAGS_MINSIZEREL "-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
 
     # 4. Fix CUDA flag variables: strip -Fd/-FS PDB flags and fix -Xcompiler quoting.
     #
