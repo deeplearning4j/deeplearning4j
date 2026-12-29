@@ -65,7 +65,9 @@ class SdxRuntimeLoaderTests(unittest.TestCase):
         )
 
     def test_backend_priority_validation(self):
-        self.assertEqual(_backend_priority("cuda"), ["cuda", "cpu", "amd"])
+        self.assertEqual(_backend_priority("cuda"), ["cuda", "vulkan", "metal", "cpu", "amd"])
+        self.assertEqual(_backend_priority("vulkan"), ["vulkan", "metal", "cpu", "cuda", "amd"])
+        self.assertEqual(_backend_priority("metal"), ["metal", "vulkan", "cpu", "cuda", "amd"])
         with self.assertRaisesRegex(ValueError, "Invalid backend preference"):
             _backend_priority("bogus")
 
