@@ -17460,7 +17460,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     // or once frozen/replaying/exec>=1, run inline directly.
     const bool noGraphCompileInline =
         graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-        (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty());
+        getGraphBackendCandidates().empty();
     const bool cpuInlineDynViewOp =
         slot.hasDynamicOutputSize() &&
         (slot.ident.opName == "strided_slice" || slot.ident.opName == "create" ||
@@ -18789,11 +18789,12 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     }
 
     // On exec=0: only fuse when no graph backend will compile this segment
-    // (GEM_SLOT_BY_SLOT, jitMode=off with no graph backend candidate, or once final
-    // segmentation is already frozen and the segment is non-capturable / non-GRAPH_BACKEND).
+    // (GEM_SLOT_BY_SLOT, no graph backend candidate such as plain onednn/cpu/armcompute
+    // or jitMode=off with no non-JIT backend, or once final segmentation is already frozen
+    // and the segment is non-capturable / non-GRAPH_BACKEND).
     const bool noGraphCompile =
         graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-        (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
+        getGraphBackendCandidates().empty() ||
         (!planLifecycle_.isSlotBySlot() &&
          (!seg.def.isCapturable || seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
           seg.exec.compilationFailed));
@@ -21500,7 +21501,7 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN) && !defined(SD_TPU)
     const bool noGraphCompile =
         graphExecutionMode_ == GraphExecutionMode::GEM_SLOT_BY_SLOT ||
-        (!runtimeCompilationAllowed_ && getGraphBackendCandidates().empty()) ||
+        getGraphBackendCandidates().empty() ||
         (!planLifecycle_.isSlotBySlot() &&
          (!seg.def.isCapturable || seg.def.selectedBackend != SelectedBackend::GRAPH_BACKEND ||
           seg.exec.compilationFailed));

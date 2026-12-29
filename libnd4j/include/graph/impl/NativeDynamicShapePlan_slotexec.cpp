@@ -6434,7 +6434,8 @@ Status NativeDynamicShapePlan::executeSlot(
     // slots, so skipping them avoids allocating and munmapping multi-MB unused
     // buffers on every fused chain execution (e.g. HiFi-GAN add+div+leakyrelu).
     const bool needFusedMemberBuffers =
-        sd::graph::dspHasDeviceMemory() || (static_cast<int>(jitMode_) != 3 && executeCount_ < 2);
+        sd::graph::dspHasDeviceMemory() ||
+        (static_cast<int>(jitMode_) != 3 && !getGraphBackendCandidates().empty() && executeCount_ < 2);
     if (needFusedMemberBuffers) {
     for (int ci = 0; ci < chainLength - 1; ci++) {
       const int chainSlotIdx = slot.fusedChain.fusedChainSlots[ci];
