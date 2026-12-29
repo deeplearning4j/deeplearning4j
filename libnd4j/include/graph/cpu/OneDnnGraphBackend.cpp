@@ -1502,7 +1502,14 @@ bool OneDnnGraphBackend::compileSegment(
              seg.def.startSlot, seg.def.endSlot, (int)compiled->partitions.size(), fusionRules.c_str());
     compiledArtifacts_.publish(compiled);
     seg.compilationAudit = compiled->compilationAudit;
-    seg.setCompiledGraphBackendArtifact(this, shapeKey, compiled);
+    size_t ownedBytes = compiled->constantBuffers.size() * sizeof(float);
+    for (const auto& kv : compiled->intermediateBuffers) {
+      ownedBytes += kv.second.capacity() * sizeof(float);
+    }
+    for (const auto& kv : compiled->runtimeBuffers) {
+      ownedBytes += kv.second.capacity();
+    }
+    seg.setCompiledGraphBackendArtifact(this, shapeKey, compiled, ownedBytes);
     return true;
   }
 

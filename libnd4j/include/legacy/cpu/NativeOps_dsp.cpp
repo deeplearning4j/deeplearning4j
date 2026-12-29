@@ -387,6 +387,27 @@ void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
   reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->clear();
 }
 
+void setNativePlanCacheMaxBytes(sd::LongType maxBytes) {
+  sd::graph::NativePlanCache::setGlobalMaxCacheBytes(maxBytes > 0 ? static_cast<size_t>(maxBytes) : 0);
+}
+
+sd::LongType getNativePlanCacheMaxBytes() {
+  return static_cast<sd::LongType>(sd::graph::NativePlanCache::globalMaxCacheBytes());
+}
+
+sd::LongType trimNativePlanCacheHandle(sd::Pointer cacheHandle, sd::LongType targetMaxBytes) {
+  if (!cacheHandle) return 0;
+  size_t target = targetMaxBytes > 0 ? static_cast<size_t>(targetMaxBytes) : 0;
+  return static_cast<sd::LongType>(
+      reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->trimUnpinned(target));
+}
+
+sd::LongType getNativePlanCacheEstimatedBytes(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return 0;
+  return static_cast<sd::LongType>(
+      reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->estimatedTotalOwnedBytes());
+}
+
 // The CPU backend has no persistent device allocations or cuBLAS workspaces.
 sd::LongType getDirectAllocationFailureCount(int deviceId) { return 0; }
 

@@ -3420,6 +3420,18 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
     static constexpr size_t kMaxEntries = 512;
 
+    MatmulPackedWeightCache() {
+      _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+      sd::graph::ThreadLocalWeightCacheHooks hooks;
+      hooks.ctx = this;
+      hooks.clearAll = &clearAllThunk;
+      sd::graph::registerThreadLocalWeightCache(hooks);
+    }
+
+    ~MatmulPackedWeightCache() {
+      sd::graph::unregisterThreadLocalWeightCache(this);
+    }
+
     struct Entry {
       const void* weightPtr = nullptr;
       dnnl::memory::desc wDesc;
@@ -3432,9 +3444,21 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
       dnnl::memory packedMem;
     };
 
+    void clear() {
+      _lru.clear();
+      _byPtr.clear();
+      _totalBytes = 0;
+      _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+    }
+
     dnnl::memory& getOrPack(const void* weightPtr, const DataBuffer* weightBuf, const dnnl::memory::desc& wDesc,
                             size_t userBytes, const dnnl::engine& engine, const dnnl::stream& stream,
                             dnnl::memory& yUserMem, const dnnl::reorder& wReorder) {
+      const uint64_t curEpoch = sd::graph::weightCachePurgeEpoch();
+      if (_purgeEpoch != curEpoch) {
+        clear();
+        _purgeEpoch = curEpoch;
+      }
       bool isSealedFrozen = false;
       const bool isConst =
           (weightBuf != nullptr &&
@@ -3491,6 +3515,10 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     }
 
    private:
+    static void clearAllThunk(void* ctx) {
+      static_cast<MatmulPackedWeightCache*>(ctx)->clear();
+    }
+
     void evictBack() {
       auto lastIt = std::prev(_lru.end());
       _totalBytes -= lastIt->packedBytes;
@@ -3512,6 +3540,7 @@ class OneDnnMatmulPrimitive final : public kernelspec::VendorPrimitive {
     std::list<Entry> _lru;
     std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
     size_t _totalBytes = 0;
+    uint64_t _purgeEpoch = 0;
   };
 
   static MatmulPackedWeightCache& matmulPackedWeightCache() {

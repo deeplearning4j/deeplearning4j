@@ -145,6 +145,15 @@ class SD_LIB_EXPORT NativePlanCache {
   static void setShutdownInProgress(bool inProgress);
   static bool isShutdownInProgress();
 
+  /**
+   * Process-wide soft/hard byte budget for NativePlanCache instances (0 = auto).
+   * Configurable from Java via -Dnd4j.samediff.maxCacheBytes or ND4J_SAMEDIFF_MAX_CACHE_BYTES.
+   * When non-zero, overrides the raw fraction * systemFreeMemory heuristic so CPU
+   * runs under bounded maxPhysicalBytes never accumulate unbounded plans.
+   */
+  static void setGlobalMaxCacheBytes(size_t maxBytes);
+  static size_t globalMaxCacheBytes();
+
   // -------------------------------------------------------------------------
   // Construction / destruction
   // -------------------------------------------------------------------------
@@ -234,6 +243,19 @@ class SD_LIB_EXPORT NativePlanCache {
   /** Current number of pinned (eviction-protected) plans. */
   size_t pinnedCount() const;
 
+  /**
+   * Passivate unpinned plans, trim pooled buffers, and evict LRU unpinned plans
+   * until estimated total owned bytes <= targetMaxBytes (0 evicts all unpinned plans).
+   * Deletes evicted plans outside the cache mutex. Returns estimated bytes reclaimed.
+   */
+  size_t trimUnpinned(size_t targetMaxBytes);
+
+  /**
+   * Total estimated native bytes currently held by plans in this cache
+   * (including owned arrays, compiled artifacts, workspaces, and structural metadata).
+   */
+  size_t estimatedTotalOwnedBytes() const;
+
  private:
   // LRU list: front = most-recently-used, back = least-recently-used.
   using Entry    = std::pair<Key, NativeDynamicShapePlan*>;
@@ -254,6 +276,7 @@ class SD_LIB_EXPORT NativePlanCache {
   // between the safety check and CUDA resource destruction.
   static std::atomic<bool> shutdownInProgress_;
   static std::mutex shutdownMutex_;
+  static std::atomic<size_t> globalMaxCacheBytes_;
 
   /**
    * Collect LRU entries that exceed the hard-count cap and memory-fraction

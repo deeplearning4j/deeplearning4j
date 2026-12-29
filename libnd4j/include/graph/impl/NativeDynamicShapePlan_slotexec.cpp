@@ -80,6 +80,7 @@ namespace graph {
 
 namespace {
 struct FrozenConstantBufferEntry {
+  const void* primaryPtr = nullptr;
   uint64_t contentGen = 0;
   uint32_t refCount = 0;
   bool conflict = false;
@@ -92,19 +93,47 @@ struct FrozenConstantBufferRegistryState {
 };
 
 static std::atomic<size_t> g_sealedFrozenBufferCount{0};
+static std::atomic<uint64_t> g_weightCachePurgeEpoch{0};
+
+struct ThreadLocalWeightCacheRegistry {
+  std::vector<ThreadLocalWeightCacheHooks> hooks;
+  static thread_local bool tlDestroyed;
+  ~ThreadLocalWeightCacheRegistry() { tlDestroyed = true; }
+  static ThreadLocalWeightCacheRegistry* get() {
+    if (tlDestroyed) return nullptr;
+    static thread_local ThreadLocalWeightCacheRegistry reg;
+    return &reg;
+  }
+};
+thread_local bool ThreadLocalWeightCacheRegistry::tlDestroyed = false;
+
+static void notifyThreadLocalWeightCachesEvict(const std::vector<const void*>& ptrs) {
+  if (ptrs.empty()) return;
+  auto* reg = ThreadLocalWeightCacheRegistry::get();
+  if (reg == nullptr || reg->hooks.empty()) return;
+  for (const auto& h : reg->hooks) {
+    if (h.evictPtrs != nullptr && h.ctx != nullptr) {
+      h.evictPtrs(h.ctx, ptrs.data(), ptrs.size());
+    }
+  }
+}
 
 static FrozenConstantBufferRegistryState& frozenConstantBufferRegistry() {
   static auto* state = new FrozenConstantBufferRegistryState();
   return *state;
 }
 
-static void clearOwnerLocked(FrozenConstantBufferRegistryState& reg, const void* planOwner) {
+static void clearOwnerLocked(FrozenConstantBufferRegistryState& reg, const void* planOwner,
+                             std::vector<const void*>* retiredPtrsOut) {
   auto ownerIt = reg.byOwner.find(planOwner);
   if (ownerIt == reg.byOwner.end()) return;
   for (const sd::DataBuffer* db : ownerIt->second) {
     auto bufIt = reg.byBuffer.find(db);
     if (bufIt != reg.byBuffer.end()) {
       if (bufIt->second.refCount <= 1) {
+        if (retiredPtrsOut != nullptr && bufIt->second.primaryPtr != nullptr) {
+          retiredPtrsOut->push_back(bufIt->second.primaryPtr);
+        }
         reg.byBuffer.erase(bufIt);
       } else {
         bufIt->second.refCount--;
@@ -116,47 +145,96 @@ static void clearOwnerLocked(FrozenConstantBufferRegistryState& reg, const void*
 }
 }  // namespace
 
+void registerThreadLocalWeightCache(const ThreadLocalWeightCacheHooks& hooks) {
+  if (hooks.ctx == nullptr) return;
+  auto* reg = ThreadLocalWeightCacheRegistry::get();
+  if (reg == nullptr) return;
+  for (auto& existing : reg->hooks) {
+    if (existing.ctx == hooks.ctx) {
+      existing = hooks;
+      return;
+    }
+  }
+  reg->hooks.push_back(hooks);
+}
+
+void unregisterThreadLocalWeightCache(void* ctx) {
+  if (ctx == nullptr) return;
+  auto* reg = ThreadLocalWeightCacheRegistry::get();
+  if (reg == nullptr) return;
+  auto& vec = reg->hooks;
+  for (size_t i = 0; i < vec.size(); ++i) {
+    if (vec[i].ctx == ctx) {
+      vec[i] = vec.back();
+      vec.pop_back();
+      return;
+    }
+  }
+}
+
+void purgeThreadLocalWeightCaches() {
+  g_weightCachePurgeEpoch.fetch_add(1, std::memory_order_acq_rel);
+  auto* reg = ThreadLocalWeightCacheRegistry::get();
+  if (reg == nullptr || reg->hooks.empty()) return;
+  for (const auto& h : reg->hooks) {
+    if (h.clearAll != nullptr && h.ctx != nullptr) {
+      h.clearAll(h.ctx);
+    }
+  }
+}
+
+uint64_t weightCachePurgeEpoch() {
+  return g_weightCachePurgeEpoch.load(std::memory_order_acquire);
+}
+
 void registerSealedFrozenConstantBuffers(
     const void* planOwner,
     const std::vector<std::pair<const sd::DataBuffer*, uint64_t>>& buffers) {
   if (planOwner == nullptr) return;
-  auto& reg = frozenConstantBufferRegistry();
-  std::lock_guard<std::mutex> lock(reg.mu);
-  clearOwnerLocked(reg, planOwner);
-  if (buffers.empty()) return;
-
-  std::unordered_map<const sd::DataBuffer*, uint64_t> uniqueBufs;
-  uniqueBufs.reserve(buffers.size());
-  for (const auto& entry : buffers) {
-    if (entry.first != nullptr) {
-      uniqueBufs[entry.first] = entry.second;
+  std::vector<const void*> retiredPtrs;
+  {
+    auto& reg = frozenConstantBufferRegistry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    clearOwnerLocked(reg, planOwner, &retiredPtrs);
+    if (!buffers.empty()) {
+      std::unordered_map<const sd::DataBuffer*, uint64_t> uniqueBufs;
+      uniqueBufs.reserve(buffers.size());
+      for (const auto& entry : buffers) {
+        if (entry.first != nullptr) {
+          uniqueBufs[entry.first] = entry.second;
+        }
+      }
+      if (!uniqueBufs.empty()) {
+        std::vector<const sd::DataBuffer*> ownedList;
+        ownedList.reserve(uniqueBufs.size());
+        for (const auto& kv : uniqueBufs) {
+          ownedList.push_back(kv.first);
+          auto& slot = reg.byBuffer[kv.first];
+          const void* dbPrimary = const_cast<sd::DataBuffer*>(kv.first)->primary();
+          if (slot.refCount == 0) {
+            slot.primaryPtr = dbPrimary;
+            slot.contentGen = kv.second;
+            slot.refCount = 1;
+            slot.conflict = false;
+          } else {
+            if (slot.primaryPtr == nullptr) slot.primaryPtr = dbPrimary;
+            if (slot.contentGen != kv.second) slot.conflict = true;
+            slot.refCount++;
+          }
+        }
+        reg.byOwner.emplace(planOwner, std::move(ownedList));
+        g_sealedFrozenBufferCount.store(reg.byBuffer.size(), std::memory_order_release);
+      }
     }
   }
-  if (uniqueBufs.empty()) return;
-
-  std::vector<const sd::DataBuffer*> ownedList;
-  ownedList.reserve(uniqueBufs.size());
-  for (const auto& kv : uniqueBufs) {
-    ownedList.push_back(kv.first);
-    auto& slot = reg.byBuffer[kv.first];
-    if (slot.refCount == 0) {
-      slot.contentGen = kv.second;
-      slot.refCount = 1;
-      slot.conflict = false;
-    } else {
-      if (slot.contentGen != kv.second) slot.conflict = true;
-      slot.refCount++;
-    }
-  }
-  reg.byOwner.emplace(planOwner, std::move(ownedList));
-  g_sealedFrozenBufferCount.store(reg.byBuffer.size(), std::memory_order_release);
+  notifyThreadLocalWeightCachesEvict(std::vector<const void*>{});
 }
 
 void clearSealedFrozenConstantBuffers(const void* planOwner) {
   if (planOwner == nullptr || g_sealedFrozenBufferCount.load(std::memory_order_acquire) == 0) return;
   auto& reg = frozenConstantBufferRegistry();
   std::lock_guard<std::mutex> lock(reg.mu);
-  clearOwnerLocked(reg, planOwner);
+  clearOwnerLocked(reg, planOwner, nullptr);
 }
 
 bool isSealedFrozenConstantBuffer(const sd::DataBuffer* db, uint64_t contentGen) {
@@ -3557,7 +3635,7 @@ void NativeDynamicShapePlan::detectFrozenConstants() {
     // non_max_suppression) and it must fall through to the normal
     // anyInputDependsOnExternal propagation below so it is never frozen.
     if (sl.isValueIndependentShapeOutput()) {
-      if (!dynOutputSizeTainted[s]) {
+      if (!dynOutputSizeTainted[s] && !sl.flags.isDynamicShape) {
         isValueIndependentSlot[s] = true;
         shapeOnlyCount++;
         continue;

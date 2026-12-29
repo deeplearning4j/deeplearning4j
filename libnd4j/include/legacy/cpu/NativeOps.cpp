@@ -56,6 +56,14 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/transforms.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/DspBufferPool.h>
+
+namespace sd {
+namespace graph {
+void clearCpuPlanExecutionReusePool();
+void purgeThreadLocalWeightCaches();
+}  // namespace graph
+}  // namespace sd
 #ifdef SD_TPU
 #include <graph/tpu/PjrtClientManager.h>
 #endif
@@ -157,6 +165,17 @@ bool isBlasVersionMatches(int major, int minor, int build) { return true; }
  * Since we'll use this from java, jni compiler would like to have method no matter what.
  */
 void initializeDevicesAndFunctions() {
+#if defined(__GLIBC__) && !defined(__ANDROID__)
+  // Prevent glibc dynamic M_MMAP_THRESHOLD inflation (up to 32 MB) from trapping
+  // freed multi-MB tensor buffers inside fragmented 64 MB secondary malloc arenas.
+  // Respect explicit operator environment overrides if set.
+  if (std::getenv("MALLOC_MMAP_THRESHOLD_") == nullptr) {
+    mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+  }
+  if (std::getenv("MALLOC_TRIM_THRESHOLD_") == nullptr) {
+    mallopt(M_TRIM_THRESHOLD, 256 * 1024);
+  }
+#endif
 #ifdef SD_TPU
   sd::graph::PjrtClientManager::getInstance().initialize();
 #endif
@@ -279,6 +298,9 @@ void getMemoryPoolStats(int deviceId, sd::LongType* usedBytes, sd::LongType* res
  * into API 21-27 artifacts. On glibc/Linux keep the classic malloc_trim(0).
  */
 void trimMemoryPool(int deviceId) {
+  sd::graph::clearCpuPlanExecutionReusePool();
+  sd::graph::DspBufferPool::forCurrentDevice().trim(0);
+  sd::graph::purgeThreadLocalWeightCaches();
 #if defined(__ANDROID__)
   purgeAndroidAllocator();
 #elif defined(__linux__)
@@ -287,6 +309,9 @@ void trimMemoryPool(int deviceId) {
 }
 
 void trimMemoryPoolOnStream(int deviceId, void *stream) {
+  sd::graph::clearCpuPlanExecutionReusePool();
+  sd::graph::DspBufferPool::forCurrentDevice().trim(0);
+  sd::graph::purgeThreadLocalWeightCaches();
 #if defined(__ANDROID__)
   purgeAndroidAllocator();
 #elif defined(__linux__)

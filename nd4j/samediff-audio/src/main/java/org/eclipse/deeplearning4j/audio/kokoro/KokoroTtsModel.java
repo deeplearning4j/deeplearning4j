@@ -143,6 +143,10 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
             this.modelId = builder.modelId;
             this.modelVersion = builder.modelVersion;
             this.configurationVersion = builder.configurationVersion;
+            if (ownsGraph) {
+                // Reclaim transient ONNX/SDZ import buffers and allocator arenas before first utterance.
+                loadedGraph.trimMemory();
+            }
         } catch (IOException | RuntimeException e) {
             if (ownsGraph && loadedGraph != null) {
                 loadedGraph.close();
@@ -254,6 +258,45 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
     }
 
     /**
+     * Synthesize a mono 24 kHz float32 waveform and return a plain Java {@code float[]} PCM buffer,
+     * deterministically closing all native arrays before returning.
+     */
+    public float[] synthesizeToPcmFloat(String text, String voice, String language, float speed, boolean isPhonemes)
+            throws IOException {
+        return synthesizeToPcmFloat(text, voice, language, speed, isPhonemes, () -> false);
+    }
+
+    /**
+     * Synthesize a mono 24 kHz float32 waveform with cooperative cancellation and return a plain
+     * Java {@code float[]} PCM buffer, deterministically closing all native arrays before returning.
+     */
+    public float[] synthesizeToPcmFloat(String text,
+                                        String voice,
+                                        String language,
+                                        float speed,
+                                        boolean isPhonemes,
+                                        BooleanSupplier cancelled) throws IOException {
+        try (INDArray waveform = synthesizeWaveform(text, voice, language, speed, isPhonemes, cancelled)) {
+            return waveform.toFloatVector();
+        }
+    }
+
+    /**
+     * Release evictable native caches (session scratch, unpinned DSP plans, TAD/reuse pools)
+     * without unloading model weights or voice embeddings.
+     *
+     * @return estimated native bytes reclaimed
+     */
+    public long trimMemory() {
+        inferenceLock.lock();
+        try {
+            return graph.trimMemory();
+        } finally {
+            inferenceLock.unlock();
+        }
+    }
+
+    /**
      * Synthesize text chunk-by-chunk, delivering each completed {@link AudioChunk} to {@code consumer}
      * immediately and releasing all native buffers before moving to the next chunk.
      */
@@ -327,12 +370,14 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
         float validatedSpeed = validateSpeed(speed);
 
         inferenceLock.lock();
+        INDArray rawInputIds = null;
         INDArray inputIds = null;
         INDArray style = null;
         INDArray speedArr = null;
         Map<String, INDArray> outputs = null;
         try {
-            inputIds = Nd4j.createFromArray(wrapped).reshape(1, wrapped.length);
+            rawInputIds = Nd4j.createFromArray(wrapped);
+            inputIds = rawInputIds.reshape(1, wrapped.length);
             style = voicePack.styleFor(voiceName, phonemeIds.length);
             speedArr = Nd4j.createFromArray(new float[]{validatedSpeed});
 
@@ -346,10 +391,13 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
                     outputs.get(waveformOutputName),
                     "Kokoro graph returned no output for '" + waveformOutputName + "'");
             if (rawWaveform.dataType() == DataType.FLOAT) {
-                return rawWaveform.reshape(rawWaveform.length()).dup();
+                try (INDArray flat = rawWaveform.reshape(rawWaveform.length())) {
+                    return flat.dup();
+                }
             }
-            try (INDArray casted = rawWaveform.castTo(DataType.FLOAT)) {
-                return casted.reshape(casted.length()).dup();
+            try (INDArray casted = rawWaveform.castTo(DataType.FLOAT);
+                 INDArray flat = casted.reshape(casted.length())) {
+                return flat.dup();
             }
         } finally {
             if (outputs != null) {
@@ -360,6 +408,7 @@ public final class KokoroTtsModel implements StreamingAudioGenerator, Closeable 
             closeQuietly(speedArr);
             closeQuietly(style);
             closeQuietly(inputIds);
+            closeQuietly(rawInputIds);
             inferenceLock.unlock();
         }
     }

@@ -456,6 +456,25 @@ void clearNativePlanCacheHandle(sd::Pointer handle) {
   if (handle != nullptr) reinterpret_cast<NativePlanCache*>(handle)->clear();
 }
 
+void setNativePlanCacheMaxBytes(sd::LongType maxBytes) {
+  NativePlanCache::setGlobalMaxCacheBytes(maxBytes > 0 ? static_cast<size_t>(maxBytes) : 0);
+}
+
+sd::LongType getNativePlanCacheMaxBytes() {
+  return static_cast<sd::LongType>(NativePlanCache::globalMaxCacheBytes());
+}
+
+sd::LongType trimNativePlanCacheHandle(sd::Pointer handle, sd::LongType targetMaxBytes) {
+  if (handle == nullptr) return 0;
+  size_t target = targetMaxBytes > 0 ? static_cast<size_t>(targetMaxBytes) : 0;
+  return static_cast<sd::LongType>(reinterpret_cast<NativePlanCache*>(handle)->trimUnpinned(target));
+}
+
+sd::LongType getNativePlanCacheEstimatedBytes(sd::Pointer handle) {
+  if (handle == nullptr) return 0;
+  return static_cast<sd::LongType>(reinterpret_cast<NativePlanCache*>(handle)->estimatedTotalOwnedBytes());
+}
+
 // Vulkan has no CudaMemoryPool::allocateDirect or cuBLAS workspace.
 sd::LongType getDirectAllocationFailureCount(int deviceId) { return 0; }
 

@@ -706,6 +706,27 @@ void clearNativePlanCacheHandle(sd::Pointer cacheHandle) {
   DSP_DIAG(MEMORY, "clearNativePlanCacheHandle: cleared cache=%p", cacheHandle);
 }
 
+void setNativePlanCacheMaxBytes(sd::LongType maxBytes) {
+  sd::graph::NativePlanCache::setGlobalMaxCacheBytes(maxBytes > 0 ? static_cast<size_t>(maxBytes) : 0);
+}
+
+sd::LongType getNativePlanCacheMaxBytes() {
+  return static_cast<sd::LongType>(sd::graph::NativePlanCache::globalMaxCacheBytes());
+}
+
+sd::LongType trimNativePlanCacheHandle(sd::Pointer cacheHandle, sd::LongType targetMaxBytes) {
+  if (!cacheHandle) return 0;
+  size_t target = targetMaxBytes > 0 ? static_cast<size_t>(targetMaxBytes) : 0;
+  return static_cast<sd::LongType>(
+      reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->trimUnpinned(target));
+}
+
+sd::LongType getNativePlanCacheEstimatedBytes(sd::Pointer cacheHandle) {
+  if (!cacheHandle) return 0;
+  return static_cast<sd::LongType>(
+      reinterpret_cast<sd::graph::NativePlanCache*>(cacheHandle)->estimatedTotalOwnedBytes());
+}
+
 sd::LongType getDirectAllocationFailureCount(int deviceId) {
   return static_cast<sd::LongType>(sd::memory::directAllocationFailureCount(deviceId));
 }

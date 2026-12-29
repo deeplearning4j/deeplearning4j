@@ -264,6 +264,53 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
     }
 
     /**
+     * Synthesize a mono float32 waveform and return a plain Java {@code float[]} PCM buffer,
+     * deterministically closing all native arrays before returning.
+     */
+    public float[] synthesizeToPcmFloat(String text,
+                                        String speaker,
+                                        String language,
+                                        float lengthScale,
+                                        float noiseScale,
+                                        float noiseW,
+                                        boolean isPhonemes) throws IOException {
+        return synthesizeToPcmFloat(text, speaker, language, lengthScale, noiseScale, noiseW, isPhonemes, () -> false);
+    }
+
+    /**
+     * Synthesize a mono float32 waveform with cooperative cancellation and return a plain Java
+     * {@code float[]} PCM buffer, deterministically closing all native arrays before returning.
+     */
+    public float[] synthesizeToPcmFloat(String text,
+                                        String speaker,
+                                        String language,
+                                        float lengthScale,
+                                        float noiseScale,
+                                        float noiseW,
+                                        boolean isPhonemes,
+                                        BooleanSupplier cancelled) throws IOException {
+        try (INDArray waveform = synthesizeWaveform(
+                text, speaker, language, lengthScale, noiseScale, noiseW, isPhonemes, cancelled)) {
+            return waveform.toFloatVector();
+        }
+    }
+
+    /**
+     * Release evictable native caches (session scratch, unpinned DSP plans, TAD/reuse pools)
+     * without unloading model weights.
+     *
+     * @return estimated native bytes reclaimed
+     */
+    public long trimMemory() {
+        inferenceLock.lock();
+        try {
+            return graph.trimMemory();
+        } finally {
+            inferenceLock.unlock();
+        }
+    }
+
+    /**
      * Synthesize text chunk-by-chunk, delivering each completed {@link AudioChunk} to {@code consumer}
      * immediately and releasing all native buffers before moving to the next chunk.
      */
@@ -408,13 +455,15 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
         }
 
         inferenceLock.lock();
+        INDArray rawInput = null;
         INDArray input = null;
         INDArray inputLengths = null;
         INDArray scales = null;
         INDArray sid = null;
         Map<String, INDArray> outputs = null;
         try {
-            input = Nd4j.createFromArray(tokenIds).reshape(1, tokenIds.length);
+            rawInput = Nd4j.createFromArray(tokenIds);
+            input = rawInput.reshape(1, tokenIds.length);
             inputLengths = Nd4j.createFromArray(new long[]{actualLength});
             scales = Nd4j.createFromArray(new float[]{noiseScale, lengthScale, noiseW});
 
@@ -433,10 +482,13 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
                     outputs.get(outputName),
                     "Piper graph returned no output for '" + outputName + "'");
             if (rawWaveform.dataType() == DataType.FLOAT) {
-                return rawWaveform.reshape(rawWaveform.length()).dup();
+                try (INDArray flat = rawWaveform.reshape(rawWaveform.length())) {
+                    return flat.dup();
+                }
             }
-            try (INDArray casted = rawWaveform.castTo(DataType.FLOAT)) {
-                return casted.reshape(casted.length()).dup();
+            try (INDArray casted = rawWaveform.castTo(DataType.FLOAT);
+                 INDArray flat = casted.reshape(casted.length())) {
+                return flat.dup();
             }
         } finally {
             if (outputs != null) {
@@ -448,6 +500,7 @@ public final class PiperTtsModel implements StreamingAudioGenerator, Closeable {
             closeQuietly(scales);
             closeQuietly(inputLengths);
             closeQuietly(input);
+            closeQuietly(rawInput);
             inferenceLock.unlock();
         }
     }

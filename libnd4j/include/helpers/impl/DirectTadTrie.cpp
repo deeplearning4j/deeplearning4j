@@ -31,6 +31,40 @@
 
 namespace sd {
 
+namespace {
+
+// The key of one trie node under its parent: enough to find or re-create it.
+struct TadTrieStep {
+  LongType value;
+  int level;
+  bool isDimension;
+  int shapeRank;
+};
+
+// A pack that something outside the trie still holds, with the path from its stripe root.
+struct HeldTadPack {
+  std::vector<TadTrieStep> path;
+  std::shared_ptr<TadPack> pack;
+};
+
+// Drops the trie's reference to every pack under node. A pack nothing else holds is destroyed here,
+// which runs its destructor (and its lifecycle-tracking deallocation record). A pack that something
+// else still holds is returned in held, with its path.
+void takeTadPacks(TadTrieNode* node, std::vector<TadTrieStep>& path, std::vector<HeldTadPack>& held) {
+  for (const auto& child : node->children()) {
+    path.push_back({child->value(), child->level(), child->isDimension(), child->shapeRank()});
+    takeTadPacks(child.get(), path, held);
+    path.pop_back();
+  }
+
+  std::shared_ptr<TadPack> pack = node->pack();
+  if (!pack) return;
+  node->setPack(nullptr);
+  if (pack.use_count() > 1) held.push_back({path, std::move(pack)});
+}
+
+}  // namespace
+
 std::shared_ptr<TadPack> DirectTadTrie::enhancedSearch(const std::vector<LongType>& dimensions, LongType* originalShape, size_t stripeIdx) {
   const TadTrieNode* current = _roots[stripeIdx].get();
   int rank = shape::rank(originalShape);
@@ -309,9 +343,68 @@ std::shared_ptr<TadPack> DirectTadTrie::insert(std::vector<LongType>& dimensions
       // Pass originalShape so the signature stores the original array's shape
       current->setPack(newPack, originalShape);
 
+      // Update approximate live counters and enforce a bounded CPU TAD cache budget
+      // so long-running variable-shape CPU workloads never accumulate unbounded TAD
+      // offset arrays. Only CPU strips unheld packs automatically: CUDA/Vulkan may
+      // bake TAD device pointers into captured graphs.
+      LongType addedBytes = 0;
+      if (newPack->primaryShapeInfo() != nullptr) {
+        addedBytes += shape::shapeInfoLength(newPack->primaryShapeInfo()) * static_cast<LongType>(sizeof(LongType));
+      }
+      if (newPack->primaryOffsets() != nullptr) {
+        addedBytes += newPack->numberOfTads() * static_cast<LongType>(sizeof(LongType));
+      }
+      _stripeCounts[stripeIdx].fetch_add(1, std::memory_order_relaxed);
+      LongType approxBytes = _current_bytes.fetch_add(addedBytes, std::memory_order_relaxed) + addedBytes;
+      LongType approxEntries = _current_entries.fetch_add(1, std::memory_order_relaxed) + 1;
+      LongType prevPeakEntries = _peak_entries.load(std::memory_order_relaxed);
+      while (approxEntries > prevPeakEntries &&
+             !_peak_entries.compare_exchange_weak(prevPeakEntries, approxEntries, std::memory_order_relaxed)) {}
+      LongType prevPeakBytes = _peak_bytes.load(std::memory_order_relaxed);
+      while (approxBytes > prevPeakBytes &&
+             !_peak_bytes.compare_exchange_weak(prevPeakBytes, approxBytes, std::memory_order_relaxed)) {}
+#if !defined(SD_CUDA) && !defined(SD_VULKAN)
+      constexpr LongType kDefaultCpuTadMaxBytes = 64LL * 1024LL * 1024LL;
+      constexpr LongType kDefaultCpuTadMaxEntries = 8192LL;
+      if ((approxBytes > kDefaultCpuTadMaxBytes || approxEntries > kDefaultCpuTadMaxEntries) &&
+          !_shutdownInProgress.load(std::memory_order_acquire)) {
+        // Evict unheld packs from this stripe (newPack stays alive via local shared_ptr
+        // and is kept in the trie).
+        std::vector<TadTrieStep> path;
+        std::vector<HeldTadPack> held;
+        LongType beforeEntries = 0, beforeBytes = 0;
+        countEntriesAndBytes(_roots[stripeIdx].get(), beforeEntries, beforeBytes);
+        takeTadPacks(_roots[stripeIdx].get(), path, held);
+        _roots[stripeIdx] = std::make_unique<TadTrieNode>(0, 0, false);
+        for (auto& entry : held) {
+          TadTrieNode* node = _roots[stripeIdx].get();
+          for (const auto& step : entry.path) {
+            node = node->findOrCreateChild(step.value, step.level, step.isDimension, step.shapeRank);
+          }
+          node->setPack(std::move(entry.pack));
+        }
+        LongType afterEntries = 0, afterBytes = 0;
+        countEntriesAndBytes(_roots[stripeIdx].get(), afterEntries, afterBytes);
+        _stripeCounts[stripeIdx].store(static_cast<size_t>(afterEntries), std::memory_order_relaxed);
+        LongType freedEntries = std::max<LongType>(0, beforeEntries - afterEntries);
+        LongType freedBytes = std::max<LongType>(0, beforeBytes - afterBytes);
+        if (freedEntries > 0) {
+          LongType curE = _current_entries.load(std::memory_order_relaxed);
+          while (!_current_entries.compare_exchange_weak(curE, std::max<LongType>(0, curE - freedEntries),
+                                                         std::memory_order_relaxed)) {}
+        }
+        if (freedBytes > 0) {
+          LongType curB = _current_bytes.load(std::memory_order_relaxed);
+          while (!_current_bytes.compare_exchange_weak(curB, std::max<LongType>(0, curB - freedBytes),
+                                                       std::memory_order_relaxed)) {}
+        }
+      }
+#endif
+
       // Clean up the calculator (safe now that offsets ownership was transferred)
       delete calculator;
       calculator = nullptr;
+      return newPack;
 
     } catch (const std::exception& e) {
       // Clean up on exception to prevent memory leaks
@@ -344,40 +437,6 @@ const TadTrieNode* DirectTadTrie::findChild(const TadTrieNode* node, LongType va
 
   return nullptr;
 }
-
-namespace {
-
-// The key of one trie node under its parent: enough to find or re-create it.
-struct TadTrieStep {
-  LongType value;
-  int level;
-  bool isDimension;
-  int shapeRank;
-};
-
-// A pack that something outside the trie still holds, with the path from its stripe root.
-struct HeldTadPack {
-  std::vector<TadTrieStep> path;
-  std::shared_ptr<TadPack> pack;
-};
-
-// Drops the trie's reference to every pack under node. A pack nothing else holds is destroyed here,
-// which runs its destructor (and its lifecycle-tracking deallocation record). A pack that something
-// else still holds is returned in held, with its path.
-void takeTadPacks(TadTrieNode* node, std::vector<TadTrieStep>& path, std::vector<HeldTadPack>& held) {
-  for (const auto& child : node->children()) {
-    path.push_back({child->value(), child->level(), child->isDimension(), child->shapeRank()});
-    takeTadPacks(child.get(), path, held);
-    path.pop_back();
-  }
-
-  std::shared_ptr<TadPack> pack = node->pack();
-  if (!pack) return;
-  node->setPack(nullptr);
-  if (pack.use_count() > 1) held.push_back({path, std::move(pack)});
-}
-
-}  // namespace
 
 void DirectTadTrie::clear() {
   if (_shutdownInProgress.load(std::memory_order_acquire)) {

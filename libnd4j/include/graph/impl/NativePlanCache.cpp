@@ -29,6 +29,9 @@
 #include <graph/DspDeviceDispatch.h>
 
 #include <limits>
+#if defined(__GLIBC__) && defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+#include <malloc.h>
+#endif
 
 namespace sd {
 namespace graph {
@@ -42,7 +45,38 @@ void registerPlanPureConstantKey(const NativeDynamicShapePlan* plan, const void*
                                  uint64_t planContentHash, uint64_t outputSetHash);
 void evictPureConstantSnapshotsForCache(const void* cacheOwner);
 
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+void clearCpuPlanExecutionReusePool();
+#endif
+
 namespace {
+size_t estimatePlanStructuralBytes(const NativeDynamicShapePlan* plan) {
+  if (plan == nullptr) return 0;
+  const size_t slotsBytes =
+      static_cast<size_t>(std::max(0, plan->getNumSlots())) * (sizeof(NativeSlot) + 512ULL);
+  const size_t segsBytes = plan->getSegments().size() * sizeof(GraphSegment);
+  return slotsBytes + segsBytes;
+}
+
+size_t parseEnvCacheBytesOnce() {
+  static size_t envBytes = []() -> size_t {
+    const char* raw = std::getenv("ND4J_SAMEDIFF_MAX_CACHE_BYTES");
+    if (raw == nullptr || raw[0] == '\0') return 0;
+    char* end = nullptr;
+    unsigned long long v = std::strtoull(raw, &end, 10);
+    if (end == raw || v == 0) return 0;
+    if (end != nullptr && (*end == 'm' || *end == 'M')) {
+      v *= 1024ULL * 1024ULL;
+    } else if (end != nullptr && (*end == 'g' || *end == 'G')) {
+      v *= 1024ULL * 1024ULL * 1024ULL;
+    } else if (end != nullptr && (*end == 'k' || *end == 'K')) {
+      v *= 1024ULL;
+    }
+    return static_cast<size_t>(v);
+  }();
+  return envBytes;
+}
+
 void judgePlanCaptureChurn(const NativePlanCache::Key& key, const NativeDynamicShapePlan* plan,
                            bool unbind) {
   if (plan == nullptr) return;
@@ -78,6 +112,7 @@ void judgePlanCaptureChurn(const NativePlanCache::Key& key, const NativeDynamicS
 
 std::atomic<bool> NativePlanCache::shutdownInProgress_{false};
 std::mutex NativePlanCache::shutdownMutex_;
+std::atomic<size_t> NativePlanCache::globalMaxCacheBytes_{0};
 
 void NativePlanCache::setShutdownInProgress(bool inProgress) {
   std::lock_guard<std::mutex> lock(shutdownMutex_);
@@ -86,6 +121,16 @@ void NativePlanCache::setShutdownInProgress(bool inProgress) {
 
 bool NativePlanCache::isShutdownInProgress() {
   return shutdownInProgress_.load(std::memory_order_acquire);
+}
+
+void NativePlanCache::setGlobalMaxCacheBytes(size_t maxBytes) {
+  globalMaxCacheBytes_.store(maxBytes, std::memory_order_release);
+}
+
+size_t NativePlanCache::globalMaxCacheBytes() {
+  size_t configured = globalMaxCacheBytes_.load(std::memory_order_acquire);
+  if (configured > 0) return configured;
+  return parseEnvCacheBytesOnce();
 }
 
 static void logPlanCacheMemoryState(
@@ -376,6 +421,11 @@ NativeDynamicShapePlan* NativePlanCache::getOrInsert(
   for (auto* victim : victims) {
     delete victim;
   }
+#if defined(__GLIBC__) && defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  if (!victims.empty()) {
+    malloc_trim(0);
+  }
+#endif
 
   return result;
 }
@@ -461,6 +511,128 @@ void NativePlanCache::unpinPlan(NativeDynamicShapePlan* plan) {
 size_t NativePlanCache::pinnedCount() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return pinCounts_.size();
+}
+
+size_t NativePlanCache::estimatedTotalOwnedBytes() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  size_t total = 0;
+  for (const auto& entry : lru_) {
+    NativeDynamicShapePlan* plan = entry.second;
+    if (plan == nullptr) continue;
+    size_t owned = (pinCounts_.count(plan) != 0)
+        ? plan->ownedBytesSnapshot()
+        : plan->estimatedOwnedBytes();
+    total += owned + estimatePlanStructuralBytes(plan);
+  }
+  return total;
+}
+
+size_t NativePlanCache::trimUnpinned(size_t targetMaxBytes) {
+  if (isShutdownInProgress()) return 0;
+
+  std::vector<NativeDynamicShapePlan*> victims;
+  size_t reclaimedBytes = 0;
+  bool cacheBecameEmpty = false;
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (lru_.empty()) {
+      if (targetMaxBytes == 0) {
+        DspBufferPool::forCurrentDevice().trim(0);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+        clearCpuPlanExecutionReusePool();
+#endif
+        cacheBecameEmpty = true;
+      }
+    } else {
+      auto computeTotalBytesLocked = [&]() -> size_t {
+        size_t total = 0;
+        for (const auto& entry : lru_) {
+          NativeDynamicShapePlan* plan = entry.second;
+          if (plan == nullptr) continue;
+          size_t owned = (pinCounts_.count(plan) != 0)
+              ? plan->ownedBytesSnapshot()
+              : plan->estimatedOwnedBytes();
+          total += owned + estimatePlanStructuralBytes(plan);
+        }
+        return total;
+      };
+
+      size_t totalBytes = computeTotalBytesLocked();
+      if (targetMaxBytes > 0 && totalBytes <= targetMaxBytes) {
+        return 0;
+      }
+
+      // Pass 1: incrementally passivate LRU unpinned active plans until
+      // totalBytes <= targetMaxBytes (targetMaxBytes == 0 passivates all unpinned).
+      for (auto it = std::prev(lru_.end()); ; ) {
+        if (targetMaxBytes > 0 && totalBytes <= targetMaxBytes) break;
+        NativeDynamicShapePlan* plan = it->second;
+        if (plan != nullptr && pinCounts_.count(plan) == 0 && !plan->isPassivated()) {
+          size_t freed = plan->passivate();
+          reclaimedBytes += freed;
+          totalBytes = (totalBytes > freed) ? (totalBytes - freed) : 0;
+        }
+        if (it == lru_.begin()) break;
+        --it;
+      }
+
+      // Pass 2: evict LRU unpinned plans until total bytes <= targetMaxBytes
+      // (targetMaxBytes == 0 evicts every unpinned plan).
+      if (targetMaxBytes == 0 || totalBytes > targetMaxBytes) {
+        totalBytes = computeTotalBytesLocked();
+      }
+      while (!lru_.empty() && (targetMaxBytes == 0 || totalBytes > targetMaxBytes)) {
+        auto victim = lru_.end();
+        for (auto it = std::prev(lru_.end()); ; ) {
+          if (pinCounts_.count(it->second) == 0) {
+            victim = it;
+            break;
+          }
+          if (it == lru_.begin()) break;
+          --it;
+        }
+        if (victim == lru_.end()) break;
+
+        NativeDynamicShapePlan* plan = victim->second;
+        size_t victimCost = (plan != nullptr)
+            ? (plan->estimatedOwnedBytes() + estimatePlanStructuralBytes(plan))
+            : 0;
+        reclaimedBytes += victimCost;
+        totalBytes = (totalBytes > victimCost) ? (totalBytes - victimCost) : 0;
+        judgePlanCaptureChurn(victim->first, plan, true);
+        map_.erase(victim->first);
+        lru_.erase(victim);
+        victims.push_back(plan);
+      }
+
+      if (targetMaxBytes == 0) {
+        reclaimedBytes += DspBufferPool::forCurrentDevice().trim(0);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+        clearCpuPlanExecutionReusePool();
+#endif
+        cacheBecameEmpty = lru_.empty();
+      } else if (totalBytes > targetMaxBytes) {
+        reclaimedBytes += DspBufferPool::forCurrentDevice().trim(totalBytes - targetMaxBytes);
+      }
+    }
+  }
+
+  for (NativeDynamicShapePlan* victim : victims) {
+    if (victim != nullptr) {
+      victim->releaseGpuIntermediates();
+      delete victim;
+    }
+  }
+  if (cacheBecameEmpty) {
+    evictPureConstantSnapshotsForCache(this);
+  }
+#if defined(__GLIBC__) && defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  if (reclaimedBytes > 0 || !victims.empty() || cacheBecameEmpty) {
+    malloc_trim(0);
+  }
+#endif
+  return reclaimedBytes;
 }
 
 // ---------------------------------------------------------------------------
@@ -577,16 +749,52 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
   }
 
   // ═══════════════════════════════════════════════════════════════════════
-  // Memory-based eviction (rounds 2-4) — only when budget fraction is set
+  // Memory-based eviction (rounds 2-4) — only when budget fraction or explicit cap is set
   // ═══════════════════════════════════════════════════════════════════════
-  if (fraction > 0.0f && !lru_.empty()) {
+  const size_t explicitMaxBytes = globalMaxCacheBytes();
+  if ((fraction > 0.0f || explicitMaxBytes > 0) && !lru_.empty()) {
     size_t totalDeviceMem = queryDeviceMemForBudget();
-    if (totalDeviceMem > 0) {
-      const size_t budgetBytes = static_cast<size_t>(fraction * static_cast<float>(totalDeviceMem));
+    size_t budgetBytes = 0;
+    if (explicitMaxBytes > 0) {
+      budgetBytes = explicitMaxBytes;
+    } else if (totalDeviceMem > 0 && fraction > 0.0f) {
+      budgetBytes = static_cast<size_t>(fraction * static_cast<float>(totalDeviceMem));
+      // On host-only CPU backends, raw getSystemFreeMemoryBytes() ignores
+      // JavaCPP maxPhysicalBytes and can report tens of gigabytes on desktop
+      // hosts or >1.5 GB on an 8 GB edge board. Cap the auto CPU cache budget
+      // at 512 MiB unless overridden via -Dnd4j.samediff.maxCacheBytes /
+      // ND4J_SAMEDIFF_MAX_CACHE_BYTES.
+      constexpr size_t kDefaultCpuAutoMaxBudgetBytes = 512ULL * 1024ULL * 1024ULL;
+      if (!dspHasDeviceMemory() && budgetBytes > kDefaultCpuAutoMaxBudgetBytes) {
+        budgetBytes = kDefaultCpuAutoMaxBudgetBytes;
+      }
+    }
+    if (budgetBytes > 0) {
+      auto computeTotalCacheBytes = [&]() -> size_t {
+        size_t total = 0;
+        for (const auto& entry : lru_) {
+          NativeDynamicShapePlan* plan = entry.second;
+          if (plan == nullptr) continue;
+          const size_t structural = estimatePlanStructuralBytes(plan);
+          if (pinCounts_.count(plan) != 0) {
+            size_t pinnedBytes = plan->ownedBytesSnapshot();
+            total += (pinnedBytes > 0 ? pinnedBytes : pinnedPlanEstimate) + structural;
+            continue;
+          }
+          size_t planBytes = plan->estimatedOwnedBytes();
+          if (plan->isPassivated()) {
+            total += planBytes + structural;
+          } else {
+            total += ((planBytes > 0) ? planBytes : kBytesPerPlanEstimate) + structural;
+          }
+        }
+        return total;
+      };
+
       size_t totalCacheBytes = computeCacheBytes();
 
       // ─────────────────────────────────────────────────────────────────
-      // Round 2: Passivation — release GPU intermediates, plan stays in cache
+      // Round 2: Passivation — release GPU/CPU intermediates, plan stays in cache
       // ─────────────────────────────────────────────────────────────────
       while (totalCacheBytes > budgetBytes) {
         auto candidate = findPassivationCandidate();
@@ -605,32 +813,39 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
         size_t planCost = (planBytes > 0) ? planBytes : kBytesPerPlanEstimate;
 
         DSP_DIAG(MEMORY, "PLAN_CACHE passivate LRU (memory budget %.1f%% of %zuMB total, "
-                 "cache=%zuMB): plan=%p planBytes=%zuMB",
+                 "cache=%zuMB, budget=%zuMB): plan=%p planBytes=%zuMB",
                  fraction * 100.0f,
                  totalDeviceMem / (1024 * 1024),
                  totalCacheBytes / (1024 * 1024),
+                 budgetBytes / (1024 * 1024),
                  (void*)plan,
                  planCost / (1024 * 1024));
         judgePlanCaptureChurn(candidate->first, plan, false);
         plan->passivate();
-        totalCacheBytes -= planCost;
+        totalCacheBytes = (totalCacheBytes > planCost) ? (totalCacheBytes - planCost) : 0;
       }
 
       // ─────────────────────────────────────────────────────────────────
-      // Round 3: Pool trim — free pooled buffers from DspBufferPool
+      // Round 3: Pool trim — free pooled buffers from DspBufferPool (and CPU reuse pool)
       // ─────────────────────────────────────────────────────────────────
-      if (totalCacheBytes > budgetBytes) {
-        size_t overshoot = totalCacheBytes - budgetBytes;
+      size_t totalWithStructural = computeTotalCacheBytes();
+      if (totalCacheBytes > budgetBytes || totalWithStructural > budgetBytes) {
+        size_t overshoot = (totalWithStructural > budgetBytes) ? (totalWithStructural - budgetBytes) : 0;
         auto& pool = DspBufferPool::forCurrentDevice();
         size_t poolFreed = pool.trim(overshoot);
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+        clearCpuPlanExecutionReusePool();
+#endif
         DSP_DIAG(MEMORY, "PLAN_CACHE pool trim: freed %zuMB from buffer pool (target=%zuMB)",
                  poolFreed / (1024 * 1024), overshoot / (1024 * 1024));
-        // Re-check: passivated plans now report ~0 bytes, recalculate
-        totalCacheBytes = computeCacheBytes();
+        totalCacheBytes = computeTotalCacheBytes();
+      } else {
+        totalCacheBytes = totalWithStructural;
       }
 
       // ─────────────────────────────────────────────────────────────────
-      // Round 4: Full eviction — delete LRU plans entirely
+      // Round 4: Full eviction — delete LRU plans entirely (including passivated
+      // plans whose structural metadata + compiled artifacts exceed the budget)
       // ─────────────────────────────────────────────────────────────────
       while (totalCacheBytes > budgetBytes && !lru_.empty()) {
         auto victim = findEvictionCandidate();
@@ -644,19 +859,20 @@ std::vector<NativeDynamicShapePlan*> NativePlanCache::evictIfOverBudgetLocked() 
           break;
         }
 
-        size_t victimBytes = victim->second->estimatedOwnedBytes();
+        size_t victimBytes = victim->second->estimatedOwnedBytes() + estimatePlanStructuralBytes(victim->second);
         size_t victimCost = (victimBytes > 0) ? victimBytes : kBytesPerPlanEstimate;
 
-        DSP_DIAG(MEMORY, "PLAN_CACHE evict LRU (memory budget %.1f%% of %zuMB total, cache=%zuMB): "
+        DSP_DIAG(MEMORY, "PLAN_CACHE evict LRU (memory budget %.1f%% of %zuMB total, cache=%zuMB, budget=%zuMB): "
                  "outputSetHash=%llu phCount=%lld contentHash=0x%016llx planBytes=%zuMB",
                  fraction * 100.0f,
                  totalDeviceMem / (1024 * 1024),
                  totalCacheBytes / (1024 * 1024),
+                 budgetBytes / (1024 * 1024),
                  (unsigned long long)victim->first.outputSetHash,
                  (long long)victim->first.phCount,
                  (unsigned long long)victim->first.phShapeContentHash,
                  victimCost / (1024 * 1024));
-        totalCacheBytes -= victimCost;
+        totalCacheBytes = (totalCacheBytes > victimCost) ? (totalCacheBytes - victimCost) : 0;
         NativeDynamicShapePlan* plan = victim->second;
         judgePlanCaptureChurn(victim->first, plan, true);
         map_.erase(victim->first);

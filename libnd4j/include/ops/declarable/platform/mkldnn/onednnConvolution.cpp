@@ -571,6 +571,25 @@ class OneDnnPackedWeightCache {
   static constexpr size_t kMaxBytes = 384ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 512;
 
+  OneDnnPackedWeightCache() {
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+    sd::graph::ThreadLocalWeightCacheHooks hooks;
+    hooks.ctx = this;
+    hooks.clearAll = &clearAllThunk;
+    sd::graph::registerThreadLocalWeightCache(hooks);
+  }
+
+  ~OneDnnPackedWeightCache() {
+    sd::graph::unregisterThreadLocalWeightCache(this);
+  }
+
+  void clear() {
+    _lru.clear();
+    _byPtr.clear();
+    _totalBytes = 0;
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+  }
+
   struct Entry {
     const void* weightPtr = nullptr;
     dnnl::memory::desc wUser;
@@ -588,6 +607,11 @@ class OneDnnPackedWeightCache {
                           const dnnl::stream& stream, dnnl::memory& wUserMem, const dnnl::reorder& wReorder,
                           size_t wReorderScratchBytes, dnnl::memory& wReorderScratchMem,
                           OneDnnConvScratchBuffer& scratchBuf) {
+    const uint64_t curEpoch = sd::graph::weightCachePurgeEpoch();
+    if (_purgeEpoch != curEpoch) {
+      clear();
+      _purgeEpoch = curEpoch;
+    }
     auto execReorder = [&](dnnl::memory& dstMem) {
       std::vector<uint8_t> transientSp;
       dnnl_exec_arg_t wArgs[3];
@@ -645,6 +669,10 @@ class OneDnnPackedWeightCache {
   }
 
  private:
+  static void clearAllThunk(void* ctx) {
+    static_cast<OneDnnPackedWeightCache*>(ctx)->clear();
+  }
+
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
     _totalBytes -= lastIt->packedBytes;
@@ -666,6 +694,7 @@ class OneDnnPackedWeightCache {
   std::list<Entry> _lru;
   std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
   size_t _totalBytes = 0;
+  uint64_t _purgeEpoch = 0;
 };
 
 OneDnnPackedWeightCache& oneDnnConvPackedWeightCache() {
@@ -788,6 +817,14 @@ class OneDnnDeconv1dPackedWeightCache {
   static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 128;
 
+  OneDnnDeconv1dPackedWeightCache() {
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+    sd::graph::ThreadLocalWeightCacheHooks hooks;
+    hooks.ctx = this;
+    hooks.clearAll = &clearAllThunk;
+    sd::graph::registerThreadLocalWeightCache(hooks);
+  }
+
   struct Entry {
     const void* weightPtr = nullptr;
     LongType iC = 0;
@@ -805,15 +842,31 @@ class OneDnnDeconv1dPackedWeightCache {
     size_t packedBytes = 0;
   };
 
-  ~OneDnnDeconv1dPackedWeightCache() {
+  void clear() {
     for (auto& e : _lru) {
       delete[] e.packedData;
       e.packedData = nullptr;
+      e.packedElems = 0;
+      e.packedBytes = 0;
     }
+    _lru.clear();
+    _byPtr.clear();
+    _totalBytes = 0;
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+  }
+
+  ~OneDnnDeconv1dPackedWeightCache() {
+    sd::graph::unregisterThreadLocalWeightCache(this);
+    clear();
   }
 
   const float* getOrPackStrided(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
                                 LongType sIc, LongType sOc, LongType sKw) {
+    const uint64_t curEpoch = sd::graph::weightCachePurgeEpoch();
+    if (_purgeEpoch != curEpoch) {
+      clear();
+      _purgeEpoch = curEpoch;
+    }
     const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
     const size_t userBytes = elems * sizeof(float);
     bool isSealedFrozen = false;
@@ -998,6 +1051,10 @@ class OneDnnDeconv1dPackedWeightCache {
   }
 
  private:
+  static void clearAllThunk(void* ctx) {
+    static_cast<OneDnnDeconv1dPackedWeightCache*>(ctx)->clear();
+  }
+
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
     _totalBytes -= lastIt->packedBytes;
@@ -1023,6 +1080,7 @@ class OneDnnDeconv1dPackedWeightCache {
   std::list<Entry> _lru;
   std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
   size_t _totalBytes = 0;
+  uint64_t _purgeEpoch = 0;
 };
 
 OneDnnDeconv1dPackedWeightCache& oneDnnDeconv1dWeightCache() {
@@ -2124,6 +2182,14 @@ class OneDnnConv1dTapWeightCache {
   static constexpr size_t kMaxBytes = 384ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 512;
 
+  OneDnnConv1dTapWeightCache() {
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+    sd::graph::ThreadLocalWeightCacheHooks hooks;
+    hooks.ctx = this;
+    hooks.clearAll = &clearAllThunk;
+    sd::graph::registerThreadLocalWeightCache(hooks);
+  }
+
   struct Entry {
     const void* wPtr = nullptr;
     LongType iC = 0, oC = 0, kW = 0;
@@ -2144,20 +2210,19 @@ class OneDnnConv1dTapWeightCache {
 #endif
   };
 
-  ~OneDnnConv1dTapWeightCache() {
+  void clear() {
     for (auto& e : _lru) {
-      delete[] e.packedData;
-      e.packedData = nullptr;
-      e.packedElems = 0;
-      delete[] e.microData;
-      e.microData = nullptr;
-      e.microElems = 0;
-#if defined(__aarch64__)
-      delete[] e.direct4Data;
-      e.direct4Data = nullptr;
-      e.direct4Elems = 0;
-#endif
+      freeEntryBuffers(e);
     }
+    _lru.clear();
+    _byPtr.clear();
+    _totalBytes = 0;
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+  }
+
+  ~OneDnnConv1dTapWeightCache() {
+    sd::graph::unregisterThreadLocalWeightCache(this);
+    clear();
   }
 
   // Parallel L1-tiled tap transpose: eliminates single-threaded zero-init memset and
@@ -2475,6 +2540,7 @@ class OneDnnConv1dTapWeightCache {
 
   const float* getOrPack(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
                          LongType sOc, LongType sIc, LongType sKw) {
+    checkPurgeEpoch();
     const size_t userBytes =
         static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
     bool isSealedFrozen = false;
@@ -2550,6 +2616,7 @@ class OneDnnConv1dTapWeightCache {
 #if defined(__aarch64__)
   const float* getOrPackMicro(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
                               LongType sOc, LongType sIc, LongType sKw) {
+    checkPurgeEpoch();
     const size_t userBytes =
         static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
     bool isSealedFrozen = false;
@@ -2621,6 +2688,7 @@ class OneDnnConv1dTapWeightCache {
 #if defined(__aarch64__) || ((defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64)))
   const float* getOrPackDirect4(const float* wPtr, const DataBuffer* wBuf, LongType iC, LongType oC, LongType kW,
                                 LongType sOc, LongType sIc, LongType sKw) {
+    checkPurgeEpoch();
     const size_t userBytes =
         static_cast<size_t>(kW) * static_cast<size_t>(oC) * static_cast<size_t>(iC) * sizeof(float);
     bool isSealedFrozen = false;
@@ -2710,24 +2778,47 @@ class OneDnnConv1dTapWeightCache {
 #endif
 
  private:
+  static void clearAllThunk(void* ctx) {
+    static_cast<OneDnnConv1dTapWeightCache*>(ctx)->clear();
+  }
+
+  void checkPurgeEpoch() {
+    const uint64_t curEpoch = sd::graph::weightCachePurgeEpoch();
+    if (_purgeEpoch != curEpoch) {
+      clear();
+      _purgeEpoch = curEpoch;
+    }
+  }
+
+  static size_t entryOwnedBytes(const Entry& e) {
+#if defined(__aarch64__)
+    return e.packedElems * sizeof(float) + e.microBytes + e.direct4Bytes;
+#else
+    return e.packedElems * sizeof(float) + e.microBytes;
+#endif
+  }
+
+  static void freeEntryBuffers(Entry& e) {
+    delete[] e.packedData;
+    e.packedData = nullptr;
+    e.packedElems = 0;
+    delete[] e.microData;
+    e.microData = nullptr;
+    e.microElems = 0;
+    e.microBytes = 0;
+#if defined(__aarch64__)
+    delete[] e.direct4Data;
+    e.direct4Data = nullptr;
+    e.direct4Elems = 0;
+    e.direct4Bytes = 0;
+#endif
+  }
+
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
-#if defined(__aarch64__)
-    _totalBytes -= (lastIt->packedElems * sizeof(float) + lastIt->microBytes + lastIt->direct4Bytes);
-#else
-    _totalBytes -= (lastIt->packedElems * sizeof(float) + lastIt->microBytes);
-#endif
-    delete[] lastIt->packedData;
-    lastIt->packedData = nullptr;
-    lastIt->packedElems = 0;
-    delete[] lastIt->microData;
-    lastIt->microData = nullptr;
-    lastIt->microElems = 0;
-#if defined(__aarch64__)
-    delete[] lastIt->direct4Data;
-    lastIt->direct4Data = nullptr;
-    lastIt->direct4Elems = 0;
-#endif
+    const size_t eb = entryOwnedBytes(*lastIt);
+    _totalBytes = (_totalBytes >= eb) ? (_totalBytes - eb) : 0;
+    freeEntryBuffers(*lastIt);
     auto mapIt = _byPtr.find(lastIt->wPtr);
     if (mapIt != _byPtr.end()) {
       auto& vec = mapIt->second;
@@ -2746,6 +2837,7 @@ class OneDnnConv1dTapWeightCache {
   std::list<Entry> _lru;
   std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
   size_t _totalBytes = 0;
+  uint64_t _purgeEpoch = 0;
 };
 
 OneDnnConv1dTapWeightCache& oneDnnConv1dTapWeightCache() {

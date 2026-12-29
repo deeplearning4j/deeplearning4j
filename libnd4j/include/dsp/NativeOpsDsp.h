@@ -160,6 +160,28 @@ SD_LIB_EXPORT int freeAbandonedNativePlanCache(sd::Pointer cacheHandle);
 SD_LIB_EXPORT void clearNativePlanCacheHandle(sd::Pointer cacheHandle);
 
 /**
+ * Configure the process-wide native plan cache byte budget (0 = auto).
+ */
+SD_LIB_EXPORT void setNativePlanCacheMaxBytes(sd::LongType maxBytes);
+
+/**
+ * Query the configured process-wide native plan cache byte budget (0 = auto).
+ */
+SD_LIB_EXPORT sd::LongType getNativePlanCacheMaxBytes();
+
+/**
+ * Passivate unpinned plans, trim pooled buffers, and evict LRU unpinned plans
+ * in cacheHandle until estimated total owned bytes <= targetMaxBytes (0 = evict all unpinned).
+ * Returns estimated bytes reclaimed.
+ */
+SD_LIB_EXPORT sd::LongType trimNativePlanCacheHandle(sd::Pointer cacheHandle, sd::LongType targetMaxBytes);
+
+/**
+ * Query total estimated native bytes held by all plans in cacheHandle.
+ */
+SD_LIB_EXPORT sd::LongType getNativePlanCacheEstimatedBytes(sd::Pointer cacheHandle);
+
+/**
  * Process-lifetime count of failed persistent (capture-safe) device allocations on
  * deviceId (CudaMemoryPool::allocateDirect). `deviceId &lt; 0` sums all devices.
  * Always 0 on backends without a device pool.

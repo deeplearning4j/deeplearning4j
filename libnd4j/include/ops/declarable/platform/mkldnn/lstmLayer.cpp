@@ -291,6 +291,18 @@ class OneDnnLstmWeightCache {
   static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 128;
 
+  OneDnnLstmWeightCache() {
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+    sd::graph::ThreadLocalWeightCacheHooks hooks;
+    hooks.ctx = this;
+    hooks.clearAll = &clearAllThunk;
+    sd::graph::registerThreadLocalWeightCache(hooks);
+  }
+
+  ~OneDnnLstmWeightCache() {
+    sd::graph::unregisterThreadLocalWeightCache(this);
+  }
+
   struct Entry {
     const void* weightPtr = nullptr;
     dnnl::memory::desc userDesc;
@@ -304,9 +316,21 @@ class OneDnnLstmWeightCache {
     dnnl::memory packedMem;
   };
 
+  void clear() {
+    _lru.clear();
+    _byPtr.clear();
+    _totalBytes = 0;
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+  }
+
   dnnl::memory& getOrPack(const void* weightPtr, const DataBuffer* weightBuf, const dnnl::memory::desc& userDesc,
                           const dnnl::memory::desc& targetDesc, size_t userBytes, const dnnl::engine& engine,
                           const dnnl::stream& stream, dnnl::memory& userMem, const dnnl::reorder& wReorder) {
+    const uint64_t curEpoch = sd::graph::weightCachePurgeEpoch();
+    if (_purgeEpoch != curEpoch) {
+      clear();
+      _purgeEpoch = curEpoch;
+    }
     bool isSealedFrozen = false;
     const bool isConst =
         (weightBuf != nullptr &&
@@ -362,6 +386,10 @@ class OneDnnLstmWeightCache {
   }
 
  private:
+  static void clearAllThunk(void* ctx) {
+    static_cast<OneDnnLstmWeightCache*>(ctx)->clear();
+  }
+
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
     _totalBytes -= lastIt->packedBytes;
@@ -383,6 +411,7 @@ class OneDnnLstmWeightCache {
   std::list<Entry> _lru;
   std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
   size_t _totalBytes = 0;
+  uint64_t _purgeEpoch = 0;
 };
 
 static OneDnnLstmWeightCache& lstmWeightCache() {
@@ -1996,6 +2025,12 @@ static bool tryRunDirectF32LstmB1(NDArray* x, NDArray* Wx, NDArray* Wr, NDArray*
           bitsOf(wrBase[(2 * totalWrElems) / 3]),
           bitsOf(wrBase[totalWrElems - 1])};
       static thread_local std::vector<LstmPackedWrCacheEntry_> tlWrCache;
+      static thread_local uint64_t tlWrCacheEpoch = 0;
+      const uint64_t curWrEpoch = sd::graph::weightCachePurgeEpoch();
+      if (tlWrCacheEpoch != curWrEpoch) {
+        std::vector<LstmPackedWrCacheEntry_>().swap(tlWrCache);
+        tlWrCacheEpoch = curWrEpoch;
+      }
       bool hit = false;
       for (auto& e : tlWrCache) {
         if (e.key == key && e.data.size() >= packedNeed) {

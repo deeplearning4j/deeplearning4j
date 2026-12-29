@@ -61,12 +61,11 @@ constexpr int kComponentWiseAxis = std::numeric_limits<int>::min();
 // outside capture/replay. Device-resident indices never reach it
 // (DEVICE_RESIDENT): the gather/scatter kernels record them.
 template <typename T>
-static sd::LongType countBadIndexMovementElements(NDArray* indices, NDArray* shapeRef, int axis) {
+static sd::LongType countBadIndexMovementElementsFromShape(NDArray* indices, const sd::LongType* zShapeInfo, int axis) {
   const sd::LongType len = indices->lengthOf();
   if (len <= 0) return 0;
   const auto x = indices->bufferAsT<T>();
   const auto xShapeInfo = indices->shapeInfo();
-  const auto zShapeInfo = shapeRef->shapeInfo();
   const auto xRank = shape::rank(xShapeInfo);
   const auto* xShape = shape::shapeOf(xShapeInfo);
   const auto* xStride = shape::stride(xShapeInfo);
@@ -113,6 +112,11 @@ static sd::LongType countBadIndexMovementElements(NDArray* indices, NDArray* sha
   };
   samediff::Threads::parallel_for(func, 0, len);
   return numOfBadIndx;
+}
+
+template <typename T>
+static sd::LongType countBadIndexMovementElements(NDArray* indices, NDArray* shapeRef, int axis) {
+  return countBadIndexMovementElementsFromShape<T>(indices, shapeRef->shapeInfo(), axis);
 }
 
 std::string upperCaseOpName(const std::string& name) {
@@ -732,17 +736,20 @@ HostGuardVerdict checkCompatSparseToDenseOnHost(const graph::NativeSlot& slot, N
 namespace sd {
 namespace kernelspec {
 
-HostGuardVerdict checkIndexMovementOnHost(const IndexCheckGuard& guard, NDArray* indices, NDArray* shapeRef,
-                                          NDArray* axisTensor) {
+namespace {
+
+HostGuardVerdict checkIndexMovementOnHostWithShapeInfo(const IndexCheckGuard& guard, NDArray* indices,
+                                                       const LongType* shapeRefInfo, NDArray* shapeRefArr,
+                                                       NDArray* axisTensor) {
   if (guard.guardCase == IndexCheckGuardCase::NONE) return HostGuardVerdict::holds();
   if (guard.segment != SegmentReduction::NONE || guard.rowShapedSegments)
-    return checkSegmentIdsOnHost(guard, indices, shapeRef, axisTensor);
-  if (shapeRef == nullptr)
+    return checkSegmentIdsOnHost(guard, indices, shapeRefArr, axisTensor);
+  if (shapeRefInfo == nullptr)
     return HostGuardVerdict::violation(guard.opNameUpper + " OP: index-check shape metadata is unavailable");
   if (!guard.literalIndicesPresent && indices == nullptr)
     return HostGuardVerdict::violation(guard.opNameUpper + " OP: index-check values are unavailable");
   if (!guard.literalIndicesPresent && indices->isEmpty()) return HostGuardVerdict::holds();
-  const int refRank = shapeRef->rankOf();
+  const int refRank = shape::rank(shapeRefInfo);
   int axis = guard.axis;
   if (guard.axisOperand >= 0) {
     if (axisTensor == nullptr || axisTensor->lengthOf() < 1)
@@ -777,8 +784,9 @@ HostGuardVerdict checkIndexMovementOnHost(const IndexCheckGuard& guard, NDArray*
   }
   sd::LongType numOfBadIndx = 0;
   if (guard.literalIndicesPresent) {
+    const LongType axisExtent = shape::sizeAt(shapeRefInfo, axis);
     for (LongType index : guard.literalIndices)
-      if (index < 0 || index >= shapeRef->sizeAt(axis)) ++numOfBadIndx;
+      if (index < 0 || index >= axisExtent) ++numOfBadIndx;
   } else {
     // The count reads the host buffer only when its host copy is current, with
     // no coherence call. Device-resident indices are the device record's case:
@@ -789,13 +797,21 @@ HostGuardVerdict checkIndexMovementOnHost(const IndexCheckGuard& guard, NDArray*
       return HostGuardVerdict::onDevice(guard.opNameUpper + " OP: the index-check values are device-resident");
     if (indices->dataBuffer() == nullptr || indices->dataBuffer()->primary() == nullptr)
       return HostGuardVerdict::violation(guard.opNameUpper + " OP: the index-check values have no host buffer");
-    BUILD_SINGLE_SELECTOR(indices->dataType(), numOfBadIndx = countBadIndexMovementElements,
-                          (indices, shapeRef, axis), SD_INTEGER_TYPES);
+    BUILD_SINGLE_SELECTOR(indices->dataType(), numOfBadIndx = countBadIndexMovementElementsFromShape,
+                          (indices, shapeRefInfo, axis), SD_INTEGER_TYPES);
   }
   if (numOfBadIndx == 0) return HostGuardVerdict::holds();
   return HostGuardVerdict::violation(guard.opNameUpper +
                                      " OP: please check elements of indices-array, total number of wrong elements is " +
                                      std::to_string(numOfBadIndx) + "!");
+}
+
+}  // namespace
+
+HostGuardVerdict checkIndexMovementOnHost(const IndexCheckGuard& guard, NDArray* indices, NDArray* shapeRef,
+                                          NDArray* axisTensor) {
+  return checkIndexMovementOnHostWithShapeInfo(
+      guard, indices, shapeRef != nullptr ? shapeRef->shapeInfo() : nullptr, shapeRef, axisTensor);
 }
 
 HostGuardVerdict checkIndexMovementOnHost(const IndexCheckGuard& guard, NDArray** outputSlots, int totalOutputSlots,
@@ -1045,6 +1061,12 @@ struct CachedSlotGuardMeta {
   bool gruLengthsBackprop = false;
   bool isReverseSequence = false;
   bool hasOnlyIndexGuard = false;
+  // Producer slot & output ordinal for internal shapeRefSrc (>= 0). Compiled
+  // segments may reclaim/elide strictly internal intermediate outputSlots_
+  // between replays while keeping the producer's shapeCache.cachedOutputShapes
+  // intact, so index-bounds validation can still read the exact shapeInfo.
+  int shapeRefProducerSlot = -1;
+  int shapeRefProducerOutIdx = -1;
   // Cached verified verdict for immutable/content-versioned index guards
   // (e.g. 122x gather(shape_of(...), const_idx) in transformer decode graphs).
   bool verifiedIndexHolds = false;
@@ -1143,6 +1165,21 @@ HostGuardVerdict checkSlotRuntimeGuardsWithTable(CachedPlanGuardTable& table, co
         freshMeta.indexGuard.guardCase != IndexCheckGuardCase::DEVICE_PRODUCED) {
       freshMeta.extentDefinedByIds =
           freshMeta.indexGuard.sortedSegments && !freshMeta.indexGuard.rowShapedSegments && hostShapesDataDependentExtent(slot);
+      if (freshMeta.indexGuard.shapeRefSrc >= 0) {
+        const int targetOutSlot = freshMeta.indexGuard.shapeRefSrc;
+        const int searchLimit = std::min(slotIdx + 1, totalSlots);
+        for (int p = searchLimit - 1; p >= 0 && freshMeta.shapeRefProducerSlot < 0; --p) {
+          const auto& prod = slots[p];
+          if (prod.wiring.outputSlotIndices == nullptr) continue;
+          for (int o = 0; o < prod.wiring.numOutputs; ++o) {
+            if (prod.wiring.outputSlotIndices[o] == targetOutSlot) {
+              freshMeta.shapeRefProducerSlot = p;
+              freshMeta.shapeRefProducerOutIdx = o;
+              break;
+            }
+          }
+        }
+      }
     }
     freshMeta.positionGuard = describeCachePositionGuard(slot);
     const KernelSpec* row = metaOpRow(slot);
@@ -1205,27 +1242,45 @@ HostGuardVerdict checkSlotRuntimeGuardsWithTable(CachedPlanGuardTable& table, co
         meta.indexGuard.segment == SegmentReduction::NONE &&
         !meta.indexGuard.rowShapedSegments;
     NDArray* shapeRefArr = nullptr;
+    const LongType* shapeRefInfo = nullptr;
     NDArray* indicesArr = nullptr;
     NDArray* axisArr = nullptr;
     const DataBuffer* idxDb = nullptr;
     const DataBuffer* axisDb = nullptr;
+    auto resolveSrc = [&](int srcIdx) -> NDArray* {
+      if (srcIdx < 0) {
+        const int extIdx = -(srcIdx + 1);
+        return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
+      }
+      return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
+    };
+    shapeRefArr = resolveSrc(meta.indexGuard.shapeRefSrc);
+    if (shapeRefArr != nullptr) {
+      shapeRefInfo = shapeRefArr->shapeInfo();
+    } else if (meta.shapeRefProducerSlot >= 0 && meta.shapeRefProducerSlot < totalSlots &&
+               meta.shapeRefProducerOutIdx >= 0) {
+      const auto& prod = slots[meta.shapeRefProducerSlot];
+      if (meta.shapeRefProducerOutIdx < static_cast<int>(prod.shapeCache.cachedOutputShapes.size())) {
+        shapeRefInfo = prod.shapeCache.cachedOutputShapes[static_cast<size_t>(meta.shapeRefProducerOutIdx)];
+      }
+      if (shapeRefInfo == nullptr &&
+          meta.shapeRefProducerOutIdx < static_cast<int>(prod.shapeCache.staticOutputShapeInfos.size()) &&
+          !prod.shapeCache.staticOutputShapeInfos[static_cast<size_t>(meta.shapeRefProducerOutIdx)].empty()) {
+        shapeRefInfo = prod.shapeCache.staticOutputShapeInfos[static_cast<size_t>(meta.shapeRefProducerOutIdx)].data();
+      }
+    }
+    indicesArr = meta.indexGuard.literalIndicesPresent ? nullptr : resolveSrc(meta.indexGuard.indexSrc);
+    axisArr = meta.indexGuard.axisOperand >= 0 ? resolveSrc(meta.indexGuard.axisSrc) : nullptr;
     if (canCacheIndexGuard) {
-      auto resolveSrc = [&](int srcIdx) -> NDArray* {
-        if (srcIdx < 0) {
-          const int extIdx = -(srcIdx + 1);
-          return (externalInputs != nullptr && extIdx < numExternalInputs) ? externalInputs[extIdx] : nullptr;
-        }
-        return (outputSlots != nullptr && srcIdx < totalOutputSlots) ? outputSlots[srcIdx] : nullptr;
-      };
-      shapeRefArr = resolveSrc(meta.indexGuard.shapeRefSrc);
-      indicesArr = meta.indexGuard.literalIndicesPresent ? nullptr : resolveSrc(meta.indexGuard.indexSrc);
-      axisArr = meta.indexGuard.axisOperand >= 0 ? resolveSrc(meta.indexGuard.axisSrc) : nullptr;
       idxDb = indicesArr != nullptr ? indicesArr->dataBuffer() : nullptr;
       axisDb = axisArr != nullptr ? axisArr->dataBuffer() : nullptr;
-      if (meta.verifiedIndexHolds &&
-          shapeRefArr != nullptr && shapeRefArr == meta.verifiedShapeRef &&
-          ((meta.verifiedRefShapeBuf != nullptr && shapeRefArr->shapeInfoConstBuffer() == meta.verifiedRefShapeBuf) ||
-           shapeRefArr->shapeInfo() == meta.verifiedRefShape) &&
+      const bool shapeRefMatches =
+          (shapeRefArr != nullptr && shapeRefArr == meta.verifiedShapeRef &&
+           ((meta.verifiedRefShapeBuf != nullptr && shapeRefArr->shapeInfoConstBuffer() == meta.verifiedRefShapeBuf) ||
+            shapeRefArr->shapeInfo() == meta.verifiedRefShape)) ||
+          (shapeRefArr == nullptr && meta.verifiedShapeRef == nullptr &&
+           shapeRefInfo != nullptr && shapeRefInfo == meta.verifiedRefShape);
+      if (meta.verifiedIndexHolds && shapeRefMatches &&
           indicesArr == meta.verifiedIndices && idxDb == meta.verifiedIndicesDb &&
           axisArr == meta.verifiedAxis && axisDb == meta.verifiedAxisDb) {
         const bool idxTrackable =
@@ -1258,15 +1313,20 @@ HostGuardVerdict checkSlotRuntimeGuardsWithTable(CachedPlanGuardTable& table, co
       }
     }
     if (!indexFastVerified) {
-      const HostGuardVerdict idxVerdict =
-          meta.extentDefinedByIds
-              ? checkHostShapedSortedSegmentOnHost(slot, meta.indexGuard, outputSlots, totalOutputSlots,
-                                                   externalInputs, numExternalInputs)
-              : checkIndexMovementOnHost(meta.indexGuard, outputSlots, totalOutputSlots, externalInputs,
-                                         numExternalInputs);
+      HostGuardVerdict idxVerdict;
+      if (meta.extentDefinedByIds) {
+        idxVerdict = checkHostShapedSortedSegmentOnHost(slot, meta.indexGuard, outputSlots, totalOutputSlots,
+                                                        externalInputs, numExternalInputs);
+      } else if (meta.indexGuard.segment != SegmentReduction::NONE || meta.indexGuard.rowShapedSegments) {
+        idxVerdict = checkIndexMovementOnHost(meta.indexGuard, outputSlots, totalOutputSlots, externalInputs,
+                                              numExternalInputs);
+      } else {
+        idxVerdict = checkIndexMovementOnHostWithShapeInfo(meta.indexGuard, indicesArr, shapeRefInfo, shapeRefArr,
+                                                           axisArr);
+      }
       foldVerdict(verdict, idxVerdict);
       if (verdict.violated()) return verdict;
-      if (canCacheIndexGuard && !idxVerdict.deviceResident() && shapeRefArr != nullptr) {
+      if (canCacheIndexGuard && !idxVerdict.deviceResident() && shapeRefInfo != nullptr) {
         const bool idxEmpty = !meta.indexGuard.literalIndicesPresent &&
                               indicesArr != nullptr && indicesArr->isEmpty();
         const bool idxTrackable =
@@ -1289,8 +1349,8 @@ HostGuardVerdict checkSlotRuntimeGuardsWithTable(CachedPlanGuardTable& table, co
              && axisDb->isPrimaryActual());
         if (idxTrackable && axisTrackable) {
           meta.verifiedShapeRef = shapeRefArr;
-          meta.verifiedRefShapeBuf = shapeRefArr->shapeInfoConstBuffer();
-          meta.verifiedRefShape = shapeRefArr->shapeInfo();
+          meta.verifiedRefShapeBuf = shapeRefArr != nullptr ? shapeRefArr->shapeInfoConstBuffer() : nullptr;
+          meta.verifiedRefShape = shapeRefInfo;
           meta.verifiedIndices = indicesArr;
           meta.verifiedIndicesDb = idxDb;
           meta.verifiedIndicesEmpty = idxEmpty;

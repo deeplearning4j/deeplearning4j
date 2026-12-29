@@ -245,6 +245,25 @@ class Deconv1dWidenedWeightCache_ {
   static constexpr size_t kMaxBytes = 32ULL * 1024ULL * 1024ULL;
   static constexpr size_t kMaxEntries = 16;
 
+  Deconv1dWidenedWeightCache_() {
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+    sd::graph::ThreadLocalWeightCacheHooks hooks;
+    hooks.ctx = this;
+    hooks.clearAll = &clearAllThunk;
+    sd::graph::registerThreadLocalWeightCache(hooks);
+  }
+
+  ~Deconv1dWidenedWeightCache_() {
+    sd::graph::unregisterThreadLocalWeightCache(this);
+  }
+
+  void clear() {
+    _lru.clear();
+    _byPtr.clear();
+    _totalBytes = 0;
+    _purgeEpoch = sd::graph::weightCachePurgeEpoch();
+  }
+
   struct Entry {
     const void* weightPtr = nullptr;
     const DataBuffer* weightBuf = nullptr;
@@ -265,6 +284,11 @@ class Deconv1dWidenedWeightCache_ {
 
   float* getOrPackStrided(const void* wPtr, const DataBuffer* wBuf, DataType srcType, LongType iC, LongType oC,
                           LongType kW, LongType sIc, LongType sOc, LongType sKw, bool asTransposed) {
+    const uint64_t curEpoch = sd::graph::weightCachePurgeEpoch();
+    if (_purgeEpoch != curEpoch) {
+      clear();
+      _purgeEpoch = curEpoch;
+    }
     const size_t elems = static_cast<size_t>(iC) * static_cast<size_t>(oC) * static_cast<size_t>(kW);
     const size_t srcElemBytes = (srcType == DataType::FLOAT32) ? sizeof(float) : sizeof(uint16_t);
     const size_t userBytes = elems * srcElemBytes;
@@ -403,6 +427,9 @@ class Deconv1dWidenedWeightCache_ {
   }
 
  private:
+  static void clearAllThunk(void* ctx) {
+    static_cast<Deconv1dWidenedWeightCache_*>(ctx)->clear();
+  }
 
   void evictBack() {
     auto lastIt = std::prev(_lru.end());
@@ -425,6 +452,7 @@ class Deconv1dWidenedWeightCache_ {
   std::list<Entry> _lru;
   std::unordered_map<const void*, std::vector<std::list<Entry>::iterator>> _byPtr;
   size_t _totalBytes = 0;
+  uint64_t _purgeEpoch = 0;
 };
 
 Deconv1dWidenedWeightCache_& deconv1dWidenedWeightCache_() {

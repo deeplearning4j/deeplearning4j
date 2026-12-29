@@ -1246,6 +1246,45 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
                  s, plan->slots_[s].ident.opName.c_str());
       }
     }
+    // An internal live-value shape-control producer (e.g. Kokoro's range(0, sum(pred_dur), 1)
+    // where pred_dur is computed from input tokens) produces a data-dependent output extent
+    // that can vary between two calls with IDENTICAL external input shapes. Unlike a pure
+    // shape_of -> gather -> stack chain (where computeLiveValueOutputSlots marks the source
+    // 0 = shape-invariant), a live shape-value input cannot be frozen: mark it and every
+    // transitive consumer isDynamicShape so frozen-context fast paths re-prove and resize
+    // downstream buffers (e.g. alignment matmul / decoder reshape) on every call.
+    const std::vector<uint8_t> liveValueOutputs =
+        dsp::computeLiveValueOutputSlots(plan->slots_, numSteps, totalOutputSlots);
+    const std::vector<bool> liveShapeControlTainted = dsp::computeTaintedSlotClosure(
+        plan->slots_, numSteps, totalOutputSlots,
+        [&liveValueOutputs, totalOutputSlots](const NativeSlot& slot) -> bool {
+          if (!slot.flags.outputShapeDependsOnInputValues || slot.ident.op == nullptr ||
+              slot.wiring.inputSourceIndices == nullptr) {
+            return false;
+          }
+          const auto* descriptor = slot.ident.op->getOpDescriptor();
+          if (descriptor == nullptr || !descriptor->declaresShapeValueInputs()) {
+            return false;
+          }
+          for (int i = 0; i < slot.wiring.numInputs; ++i) {
+            if (!descriptor->usesInputValuesForShape(i, slot.wiring.numInputs, slot.args.numIArgs,
+                                                     slot.args.bArgs, slot.args.numBArgs)) {
+              continue;
+            }
+            const int srcIdx = slot.wiring.inputSourceIndices[i];
+            if (srcIdx >= 0 && srcIdx < totalOutputSlots && liveValueOutputs[static_cast<size_t>(srcIdx)] != 0) {
+              return true;
+            }
+          }
+          return false;
+        });
+    for (int s = 0; s < numSteps; s++) {
+      if (liveShapeControlTainted[s] && plan->slots_[s].markDynamicShape()) {
+        DSP_DIAG(SHAPE,
+                 "LIVE_VALUE_SHAPE_CONTROL_CLOSURE: slot %d (%s) marked isDynamicShape (static closure)",
+                 s, plan->slots_[s].ident.opName.c_str());
+      }
+    }
   }
 
   plan->numExternalInputs_ = static_cast<int>(externalInputKeys.size());

@@ -200,9 +200,10 @@ public final class KokoroVoicePack implements Closeable {
     private INDArray sliceRow(INDArray table, int phonemeTokenCount) {
         long numRows = table.size(0);
         long rowIdx = Math.max(0L, Math.min(numRows - 1L, phonemeTokenCount));
-        return table.get(NDArrayIndex.point(rowIdx), NDArrayIndex.all())
-                .reshape(1, STYLE_DIM)
-                .dup();
+        try (INDArray row = table.get(NDArrayIndex.point(rowIdx), NDArrayIndex.all());
+             INDArray reshaped = row.reshape(1, STYLE_DIM)) {
+            return reshaped.dup();
+        }
     }
 
     private INDArray blendWeightedStyles(Map<String, Float> weights, int phonemeTokenCount) {

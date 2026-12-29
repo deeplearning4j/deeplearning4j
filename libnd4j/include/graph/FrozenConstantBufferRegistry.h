@@ -18,6 +18,7 @@
 #ifndef SD_GRAPH_FROZEN_CONSTANT_BUFFER_REGISTRY_H
 #define SD_GRAPH_FROZEN_CONSTANT_BUFFER_REGISTRY_H
 
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -54,6 +55,23 @@ void clearSealedFrozenConstantBuffers(const void* planOwner);
  * registered buffers.
  */
 bool isSealedFrozenConstantBuffer(const sd::DataBuffer* db, uint64_t contentGen);
+
+/**
+ * Thread-local packed weight cache lifecycle hooks (conv1d, deconv1d, matmul, LSTM).
+ * Allows plan release (`clearSealedFrozenConstantBuffers`) to surgically evict dead
+ * weight pointers and `trimMemoryPool()` to purge stale thread-local packed weights
+ * without link-time coupling to optional helper backends (e.g. oneDNN).
+ */
+struct ThreadLocalWeightCacheHooks {
+  void* ctx = nullptr;
+  void (*evictPtrs)(void* ctx, const void* const* ptrs, size_t count) = nullptr;
+  void (*clearAll)(void* ctx) = nullptr;
+};
+
+void registerThreadLocalWeightCache(const ThreadLocalWeightCacheHooks& hooks);
+void unregisterThreadLocalWeightCache(void* ctx);
+void purgeThreadLocalWeightCaches();
+uint64_t weightCachePurgeEpoch();
 
 }  // namespace graph
 }  // namespace sd

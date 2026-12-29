@@ -96,6 +96,7 @@ import org.nd4j.linalg.dataset.adapter.SingletonMultiDataSetIterator;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
 import org.nd4j.linalg.dataset.api.iterator.DataSetIterator;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
+import org.nd4j.linalg.exception.DeviceOutOfMemoryException;
 import org.nd4j.linalg.exception.ND4JIllegalArgumentException;
 import org.nd4j.linalg.exception.ND4JIllegalStateException;
 import org.nd4j.linalg.exception.ND4UnresolvedOutputVariables;
@@ -125,6 +126,7 @@ import java.nio.file.Files;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -169,6 +171,95 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      * the C++ cache returns the handle for a plan compiled against that exact shape signature
      * (compiling a new one on cache miss).</p>
      */
+    private static final String MAX_CACHE_BYTES_PROPERTY = "nd4j.samediff.maxCacheBytes";
+    private static final long DEFAULT_MAX_CACHE_BYTES = 512L * 1024L * 1024L;
+    private static final long MIN_AUTO_CACHE_BYTES = 16L * 1024L * 1024L;
+    private static final double SOFT_WATERMARK_RATIO = 0.80d;
+    private static final double HIGH_WATERMARK_RATIO = 0.85d;
+    private static final double AGGRESSIVE_WATERMARK_RATIO = 0.88d;
+    private static final long PRESSURE_WARN_INTERVAL_NS = 5_000_000_000L;
+
+    private final AtomicLong lastPressureWarnNanos = new AtomicLong(0L);
+
+    /**
+     * Breakdown of native memory currently attributed to this {@link SameDiff} instance and the
+     * surrounding JavaCPP physical memory allocator.
+     */
+    @Getter
+    public static final class NativeMemoryStats {
+        private final long modelWeightsBytes;
+        private final long sessionScratchBytes;
+        private final long planAndShapeCacheBytes;
+        private final long javacppPhysicalBytes;
+        private final long maxPhysicalBytes;
+
+        public NativeMemoryStats(long modelWeightsBytes,
+                                 long sessionScratchBytes,
+                                 long planAndShapeCacheBytes,
+                                 long javacppPhysicalBytes,
+                                 long maxPhysicalBytes) {
+            this.modelWeightsBytes = modelWeightsBytes;
+            this.sessionScratchBytes = sessionScratchBytes;
+            this.planAndShapeCacheBytes = planAndShapeCacheBytes;
+            this.javacppPhysicalBytes = javacppPhysicalBytes;
+            this.maxPhysicalBytes = maxPhysicalBytes;
+        }
+
+        @Override
+        public String toString() {
+            return String.format(
+                    "NativeMemoryStats{modelWeights=%.1fMB, sessionScratch=%.1fMB, planAndShapeCache=%.1fMB, "
+                            + "javacppPhysical=%.1fMB, maxPhysical=%.1fMB}",
+                    modelWeightsBytes / (1024.0 * 1024.0),
+                    sessionScratchBytes / (1024.0 * 1024.0),
+                    planAndShapeCacheBytes / (1024.0 * 1024.0),
+                    javacppPhysicalBytes / (1024.0 * 1024.0),
+                    maxPhysicalBytes / (1024.0 * 1024.0));
+        }
+    }
+
+    /**
+     * Resolve the effective native cache byte budget from {@code -Dnd4j.samediff.maxCacheBytes},
+     * defaulting to {@code min(512 MiB, 25% of Pointer.maxPhysicalBytes())}.
+     */
+    public static long resolveEffectiveNativeCacheMaxBytes() {
+        long parsed = parseByteSizeProperty(System.getProperty(MAX_CACHE_BYTES_PROPERTY));
+        if (parsed > 0L) {
+            return parsed;
+        }
+        long maxPhys = Pointer.maxPhysicalBytes();
+        if (maxPhys > 0L) {
+            long quarter = maxPhys / 4L;
+            return Math.min(DEFAULT_MAX_CACHE_BYTES, Math.max(MIN_AUTO_CACHE_BYTES, quarter));
+        }
+        return DEFAULT_MAX_CACHE_BYTES;
+    }
+
+    private static long parseByteSizeProperty(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return 0L;
+        }
+        String trimmed = raw.trim();
+        long multiplier = 1L;
+        char last = trimmed.charAt(trimmed.length() - 1);
+        if (last == 'k' || last == 'K') {
+            multiplier = 1024L;
+            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+        } else if (last == 'm' || last == 'M') {
+            multiplier = 1024L * 1024L;
+            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+        } else if (last == 'g' || last == 'G') {
+            multiplier = 1024L * 1024L * 1024L;
+            trimmed = trimmed.substring(0, trimmed.length() - 1).trim();
+        }
+        try {
+            long value = Long.parseLong(trimmed);
+            return value > 0L ? value * multiplier : 0L;
+        } catch (NumberFormatException e) {
+            return 0L;
+        }
+    }
+
     private NativePlanCacheOwner nativePlanCacheOwner;
 
     /**
@@ -4106,14 +4197,189 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
         }
 
 
-        InferenceSession is = sessions.get(threadId);
-        return is.output(outputs == null ? Collections.emptyList() : Arrays.asList(outputs),
-                placeholders,
-                otherPlaceHolders,
-                batch,
-                requiredActivations,
-                activeListeners,
-                at);
+        relieveNativeMemoryPressureIfNeeded();
+
+        List<String> requestedOutputList = outputs == null ? Collections.emptyList() : Arrays.asList(outputs);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            InferenceSession is = sessions.get(threadId);
+            if (is == null) {
+                is = getInferenceFactory().create(this);
+                sessions.put(threadId, is);
+            }
+            try {
+                ExecutionResult result = is.output(requestedOutputList,
+                        placeholders,
+                        otherPlaceHolders,
+                        batch,
+                        requiredActivations,
+                        activeListeners,
+                        at);
+                enforcePostExecuteNativeCacheBudget();
+                return result;
+            } catch (OutOfMemoryError oom) {
+                recoverFromOutOfMemory(threadId, oom, attempt == 0);
+                if (attempt == 1) {
+                    throw oom;
+                }
+            } catch (RuntimeException e) {
+                if (!isNativeOrHeapOom(e)) {
+                    throw e;
+                }
+                recoverFromOutOfMemory(threadId, e, attempt == 0);
+                if (attempt == 1) {
+                    throw e;
+                }
+            }
+        }
+        throw new IllegalStateException("Unreachable SameDiff directExecHelper retry fallthrough");
+    }
+
+    private static boolean isNativeOrHeapOom(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth++ < 16) {
+            if (cur instanceof OutOfMemoryError || cur instanceof DeviceOutOfMemoryException) {
+                return true;
+            }
+            String msg = cur.getMessage();
+            if (msg != null) {
+                String lower = msg.toLowerCase(Locale.ROOT);
+                if (lower.contains("physical memory usage is too high")
+                        || lower.contains("cannot allocate new")
+                        || lower.contains("out of memory")
+                        || lower.contains("oom")) {
+                    return true;
+                }
+            }
+            cur = cur.getCause();
+        }
+        return false;
+    }
+
+    private int releaseInactivePinnedPlanLeases() {
+        int released = 0;
+        for (InferenceSession session : sessions.values()) {
+            if (session == null) continue;
+            DynamicShapePlanExecutor executor = session.getDynamicShapePlanExecutor();
+            if (executor != null) {
+                released += executor.releaseInactivePinnedLeases();
+            }
+        }
+        return released;
+    }
+
+    private void enforcePostExecuteNativeCacheBudget() {
+        if (!Nd4j.getEnvironment().isCPU()) {
+            return;
+        }
+        Pointer cache = getNativePlanCache();
+        if (cache == null || cache.isNull()) {
+            return;
+        }
+        try {
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            long maxCacheBytes = resolveEffectiveNativeCacheMaxBytes();
+            long maxPhys = Pointer.maxPhysicalBytes();
+            // Keep steady-state cache well inside the soft watermark headroom on bounded CPU hosts.
+            long effectiveBudget = maxCacheBytes;
+            if (maxPhys > 0L) {
+                long capByTenth = Math.max(MIN_AUTO_CACHE_BYTES, maxPhys / 10L);
+                if (parseByteSizeProperty(System.getProperty(MAX_CACHE_BYTES_PROPERTY)) <= 0L) {
+                    effectiveBudget = Math.min(effectiveBudget, capByTenth);
+                }
+            }
+            long currentCacheBytes = nativeOps.getNativePlanCacheEstimatedBytes(cache);
+            if (currentCacheBytes > effectiveBudget) {
+                releaseInactivePinnedPlanLeases();
+                nativeOps.trimNativePlanCacheHandle(cache, effectiveBudget);
+            }
+        } catch (Exception e) {
+            log.debug("Post-execute native cache budget check error: {}", e.getMessage());
+        }
+    }
+
+    private void relieveNativeMemoryPressureIfNeeded() {
+        long maxPhys = Pointer.maxPhysicalBytes();
+        if (maxPhys <= 0L) {
+            return;
+        }
+        long curPhys = Pointer.physicalBytes();
+        if (curPhys <= 0L) {
+            return;
+        }
+        long softWatermark = (long) (maxPhys * SOFT_WATERMARK_RATIO);
+        if (curPhys >= softWatermark) {
+            long budget = resolveEffectiveNativeCacheMaxBytes();
+            long targetCacheBytes = curPhys >= (long) (maxPhys * AGGRESSIVE_WATERMARK_RATIO)
+                    ? 0L
+                    : Math.max(0L, budget / 2L);
+            try {
+                releaseInactivePinnedPlanLeases();
+                NativeOps nativeOps = Nd4j.getNativeOps();
+                nativeOps.setNativePlanCacheMaxBytes(budget);
+                Pointer cache = getNativePlanCache();
+                if (cache != null && !cache.isNull()) {
+                    nativeOps.trimNativePlanCacheHandle(cache, targetCacheBytes);
+                }
+                if (Nd4j.getEnvironment().isCPU()) {
+                    Nd4j.clearTADCache();
+                }
+                trimSessionMemory();
+                Nd4j.getMemoryManager().invokeGc();
+                trimSessionMemory();
+            } catch (Exception e) {
+                log.debug("Soft-watermark memory trim encountered error: {}", e.getMessage());
+            }
+        }
+        long afterPhys = Pointer.physicalBytes();
+        long highWatermark = (long) (maxPhys * HIGH_WATERMARK_RATIO);
+        if (afterPhys >= highWatermark) {
+            long now = System.nanoTime();
+            long prev = lastPressureWarnNanos.get();
+            if (prev == 0L || (now - prev) >= PRESSURE_WARN_INTERVAL_NS) {
+                if (lastPressureWarnNanos.compareAndSet(prev, now)) {
+                    log.warn("SameDiff native memory above 85% of maxPhysicalBytes: {}", getNativeMemoryStats());
+                }
+            }
+        }
+    }
+
+    private void recoverFromOutOfMemory(long threadId, Throwable oom, boolean willRetry) {
+        log.warn("SameDiff caught native/heap OOM (willRetry={}): {} | {}",
+                willRetry, oom.getMessage(), getNativeMemoryStats());
+        try {
+            InferenceSession failed = sessions.get(threadId);
+            if (failed != null) {
+                try {
+                    destroySession(failed);
+                } finally {
+                    sessions.remove(threadId, failed);
+                }
+            }
+        } catch (Exception cleanupErr) {
+            log.debug("OOM session teardown error: {}", cleanupErr.getMessage());
+        }
+        try {
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            nativeOps.setNativePlanCacheMaxBytes(resolveEffectiveNativeCacheMaxBytes());
+            Pointer cache = getNativePlanCache();
+            if (cache != null && !cache.isNull()) {
+                nativeOps.trimNativePlanCacheHandle(cache, 0L);
+            }
+            if (Nd4j.getEnvironment().isCPU()) {
+                Nd4j.clearTADCache();
+            }
+            if (NativePlanCacheOwner.frozenCacheCount() == 0) {
+                nativeOps.clearShapeCache();
+            }
+            trimSessionMemory();
+            Nd4j.getMemoryManager().invokeGc();
+            System.gc();
+            System.runFinalization();
+            trimSessionMemory();
+        } catch (Exception trimErr) {
+            log.debug("OOM native cache trim error: {}", trimErr.getMessage());
+        }
     }
 
 
@@ -4936,9 +5202,11 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public synchronized Pointer getOrCreateNativePlanCache() {
         if (nativePlanCacheOwner == null) {
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            nativeOps.setNativePlanCacheMaxBytes(resolveEffectiveNativeCacheMaxBytes());
             // NativePlanCacheOwner.create() already runs LowMemoryReclaim.reclaimIfLow() before
             // allocating, reclaiming caches of graphs dropped without close() under device pressure.
-            nativePlanCacheOwner = NativePlanCacheOwner.create(Nd4j.getNativeOps());
+            nativePlanCacheOwner = NativePlanCacheOwner.create(nativeOps);
             // Device-lifecycle events (DeviceLifecycle.suspend) clear every registered cache.
             NativePlanCacheRegistry.register(this);
             log.debug("Created native plan cache: {}", nativePlanCacheOwner.cache());
@@ -5527,40 +5795,134 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                     threadId, closedCount);
         }
 
-        // NOTE: Do NOT clear the DSP plan cache here. The compiled native plans are
-        // reusable across sessions — destroying them forces expensive recompilation
-        // on the next output() call (e.g., 1950 ops for the vision encoder).
-        // GPU memory held by native plan intermediates (outputSlots_) is freed during
-        // execution, not cached between calls. Session-specific data (InferenceSession
-        // buffers, workspace memory) is freed by destroySession() + trimSessionMemory().
-
-        trimSessionMemory();
-
-        // Force CUDA pool to release retained memory back to the device allocator.
-        // trimMemoryPoolOnStream only trims stream-local caches; trimMemoryPool does
-        // a full pool-wide trim that reclaims memory across all streams and devices.
-        // Without this, freed GPU memory stays in the pool and is unavailable to other
-        // models or subsequent pages in multi-model pipelines.
+        // Passivate unpinned plans and trim native plan cache down to the configured byte
+        // budget so repeated resetSession() calls on variable-shape inputs cannot accumulate
+        // unbounded cached intermediates or plan structs, while preserving hot compiled plans
+        // that fit within the budget.
         try {
-            // Go through Nd4j.getNativeOps() rather than NativeOpsHolder.getInstance()
-            // directly. Nd4j.NATIVE_OPS is a compile-time String constant, so referencing
-            // it does NOT trigger Nd4j's <clinit> (JLS 12.4.2). If NativeOpsHolder is the
-            // first nd4j-touching call in this JVM (e.g. a SameDiff graph that never ran
-            // an op before being reset/closed), its constructor reads Nd4jContext before
-            // Nd4j.initContext() has populated it, throwing "No native operations class
-            // found" - an Error that poisons NativeOpsHolder for the rest of the fork.
-            // Nd4j.getNativeOps() is a real static method call, so invoking it first
-            // forces Nd4j's <clinit> (and Nd4jContext population) to complete before
-            // NativeOpsHolder.getInstance() ever runs.
             NativeOps nativeOps = Nd4j.getNativeOps();
-            Nd4j.getExecutioner().commit();
-            int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
-            for (int d = 0; d < numDevices; d++) {
-                nativeOps.trimMemoryPool(d);
+            long cacheBudget = resolveEffectiveNativeCacheMaxBytes();
+            nativeOps.setNativePlanCacheMaxBytes(cacheBudget);
+            Pointer cache = getNativePlanCache();
+            if (cache != null && !cache.isNull()) {
+                nativeOps.trimNativePlanCacheHandle(cache, cacheBudget);
             }
         } catch (Exception e) {
-            log.debug("Pool trim after session reset: {}", e.getMessage());
+            log.debug("Native plan cache trim after session reset: {}", e.getMessage());
         }
+
+        trimSessionMemory();
+    }
+
+    /**
+     * Proactively release evictable native caches (session scratch, unpinned DSP plans,
+     * TAD cache on CPU, reuse/buffer pools, and host allocator free pages) without unloading
+     * model weights. Safe to call between utterances or under memory pressure.
+     *
+     * @return estimated native bytes reclaimed
+     */
+    public long trimMemory() {
+        long beforePhys = Pointer.physicalBytes();
+        long planReclaimed = 0L;
+        closeAllSessions();
+        try {
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            nativeOps.setNativePlanCacheMaxBytes(resolveEffectiveNativeCacheMaxBytes());
+            Pointer cache = getNativePlanCache();
+            if (cache != null && !cache.isNull()) {
+                planReclaimed = nativeOps.trimNativePlanCacheHandle(cache, 0L);
+            }
+            if (Nd4j.getEnvironment().isCPU()) {
+                Nd4j.clearTADCache();
+            }
+            if (NativePlanCacheOwner.frozenCacheCount() == 0) {
+                nativeOps.clearShapeCache();
+            }
+            trimSessionMemory();
+            Nd4j.getMemoryManager().invokeGc();
+            trimSessionMemory();
+        } catch (Exception e) {
+            log.debug("SameDiff.trimMemory() encountered error: {}", e.getMessage());
+        }
+        long afterPhys = Pointer.physicalBytes();
+        long physDelta = (beforePhys > 0L && afterPhys > 0L && beforePhys > afterPhys)
+                ? (beforePhys - afterPhys) : 0L;
+        return Math.max(planReclaimed, physDelta);
+    }
+
+    /**
+     * Return a point-in-time breakdown of native memory held by this graph's weights, active
+     * sessions, native DSP plan/shape/TAD caches, and the process-wide JavaCPP physical usage.
+     */
+    public NativeMemoryStats getNativeMemoryStats() {
+        IdentityHashMap<DataBuffer, Boolean> weightBufs = new IdentityHashMap<>();
+        long modelWeightsBytes = 0L;
+        for (SDVariable v : variables()) {
+            if (v.getVariableType() == VariableType.CONSTANT || v.getVariableType() == VariableType.VARIABLE) {
+                INDArray arr = v.getArr();
+                if (arr != null && !arr.wasClosed() && arr.data() != null) {
+                    DataBuffer db = arr.data();
+                    if (!db.wasClosed() && weightBufs.put(db, Boolean.TRUE) == null) {
+                        modelWeightsBytes += db.length() * (long) db.getElementSize();
+                    }
+                }
+            }
+        }
+
+        IdentityHashMap<DataBuffer, Boolean> sessionBufs = new IdentityHashMap<>();
+        long sessionScratchBytes = 0L;
+        for (InferenceSession session : sessions.values()) {
+            if (session == null) continue;
+            Map<VarId, SDValue> nodeOutputs = session.getNodeValueOutputs();
+            if (nodeOutputs == null) continue;
+            for (SDValue value : nodeOutputs.values()) {
+                if (value == null) continue;
+                if (value.getSdValueType() == SDValueType.TENSOR) {
+                    sessionScratchBytes += addUnseenBufferBytes(value.getTensorValue(), weightBufs, sessionBufs);
+                } else if (value.getSdValueType() == SDValueType.LIST && value.getListValue() != null) {
+                    for (INDArray arr : value.getListValue()) {
+                        sessionScratchBytes += addUnseenBufferBytes(arr, weightBufs, sessionBufs);
+                    }
+                } else if (value.getSdValueType() == SDValueType.DICT && value.getDictValue() != null) {
+                    for (INDArray arr : value.getDictValue().values()) {
+                        sessionScratchBytes += addUnseenBufferBytes(arr, weightBufs, sessionBufs);
+                    }
+                }
+            }
+        }
+
+        long planAndShapeCacheBytes = 0L;
+        try {
+            NativeOps nativeOps = Nd4j.getNativeOps();
+            Pointer cache = getNativePlanCache();
+            if (cache != null && !cache.isNull()) {
+                planAndShapeCacheBytes += Math.max(0L, nativeOps.getNativePlanCacheEstimatedBytes(cache));
+            }
+            planAndShapeCacheBytes += Math.max(0L, nativeOps.getShapeCachedBytes());
+            planAndShapeCacheBytes += Math.max(0L, nativeOps.getTADCachedBytes());
+        } catch (Exception e) {
+            log.debug("Failed to query native cache stats: {}", e.getMessage());
+        }
+
+        return new NativeMemoryStats(
+                modelWeightsBytes,
+                sessionScratchBytes,
+                planAndShapeCacheBytes,
+                Math.max(0L, Pointer.physicalBytes()),
+                Math.max(0L, Pointer.maxPhysicalBytes()));
+    }
+
+    private static long addUnseenBufferBytes(INDArray arr,
+                                             IdentityHashMap<DataBuffer, Boolean> weightBufs,
+                                             IdentityHashMap<DataBuffer, Boolean> seen) {
+        if (arr == null || arr.wasClosed() || arr.data() == null) {
+            return 0L;
+        }
+        DataBuffer db = arr.data();
+        if (db.wasClosed() || weightBufs.containsKey(db) || seen.put(db, Boolean.TRUE) != null) {
+            return 0L;
+        }
+        return db.length() * (long) db.getElementSize();
     }
 
     private int destroySession(InferenceSession session) {
@@ -5728,6 +6090,11 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
             // running an op) and poison NativeOpsHolder for the rest of the JVM fork.
             NativeOps nativeOps = Nd4j.getNativeOps();
             Nd4j.getExecutioner().commit();
+            if (Nd4j.getEnvironment().isCPU()) {
+                // CPU has no CUDA graphs baking raw TAD device pointers, and DirectTadTrie::clear()
+                // retains any TadPack still held by an active shared_ptr caller.
+                Nd4j.clearTADCache();
+            }
             int numDevices = Nd4j.getAffinityManager().getNumberOfDevices();
             for (int d = 0; d < numDevices; d++) {
                 nativeOps.trimMemoryPool(d);

@@ -756,8 +756,17 @@ public class DynamicShapePlanExecutor implements Closeable {
         if (mgrCap > 0) {
             effectiveTotal = effectiveTotal > 0 ? Math.min(effectiveTotal, mgrCap) : mgrCap;
         }
-        if (effectiveTotal > 0) return Math.max(1L, (long) (effectiveTotal * planLeaseBudgetFraction));
-        return 1L << 32; // 4 GiB default budget for host-only backends without device memory
+        if (effectiveTotal > 0) {
+            long budget = Math.max(1L, (long) (effectiveTotal * planLeaseBudgetFraction));
+            if (descriptor != null && descriptor.getDeviceType() == DeviceType.CPU) {
+                long cacheMaxBytes = SameDiff.resolveEffectiveNativeCacheMaxBytes();
+                if (cacheMaxBytes > 0L) {
+                    budget = Math.min(budget, cacheMaxBytes);
+                }
+            }
+            return budget;
+        }
+        return SameDiff.resolveEffectiveNativeCacheMaxBytes();
     }
 
     /**
@@ -3686,6 +3695,7 @@ public class DynamicShapePlanExecutor implements Closeable {
         Pointer cache = nativePlanCacheHandle != null && !nativePlanCacheHandle.isNull()
                 ? nativePlanCacheHandle : sd.getOrCreateNativePlanCache();
 
+        boolean evictedAny = false;
         for (PlanLeaseKey victim : lruOrder) {
             if (total + incomingCost <= budget) break;
             Long handleAddress = pinnedPlanHandlesByIdentity.get(victim);
@@ -3718,9 +3728,66 @@ public class DynamicShapePlanExecutor implements Closeable {
             configuredHandleAddresses.remove(handleAddress.longValue());
             mutableExternalInputsConfiguredHandleAddresses.remove(handleAddress.longValue());
             total = Math.max(0, total - evictedBytes);
+            evictedAny = true;
             log.info("Capacity-based plan ejection: unpinned lease {} (estimated {} MB) — "
                             + "projected pinned total now {} MB of {} MB budget",
                     victim, evictedBytes / (1024 * 1024), total / (1024 * 1024), budget / (1024 * 1024));
+        }
+        if (evictedAny && cache != null && !cache.isNull()) {
+            // Reclaim unpinned victims immediately instead of waiting for a later cache miss
+            // so the incoming plan does not spike RSS on top of unpinned plans.
+            nativeOps.trimNativePlanCacheHandle(cache, budget);
+        }
+    }
+
+    /**
+     * Unpin all cached plan leases except the currently active plan handle (and any handle
+     * referenced by an open native execution binding) so the native plan cache can passivate
+     * or evict them immediately under memory pressure.
+     *
+     * @return number of inactive leases released
+     */
+    public int releaseInactivePinnedLeases() {
+        nativeExecLock.lock();
+        try {
+            if (pinnedPlanHandlesByIdentity.isEmpty()) {
+                return 0;
+            }
+            NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+            Pointer cache = nativePlanCacheHandle != null && !nativePlanCacheHandle.isNull()
+                    ? nativePlanCacheHandle : sd.getNativePlanCache();
+            if (cache == null || cache.isNull()) {
+                return 0;
+            }
+            int released = 0;
+            List<PlanLeaseKey> keys = new ArrayList<>(pinnedPlanHandlesByIdentity.keySet());
+            for (PlanLeaseKey key : keys) {
+                Long handleAddress = pinnedPlanHandlesByIdentity.get(key);
+                if (handleAddress == null || hasNativeBinding(handleAddress)) continue;
+                if (nativePlanHandle != null && nativePlanHandle.address() == handleAddress.longValue()) {
+                    continue;
+                }
+                Pointer handle = pinnedPlanHandles.get(handleAddress.longValue());
+                if (handle == null) continue;
+                if (nativeMutableReplicaCaches.containsKey(handle.address())) {
+                    prepareMutableReplicaRelease(nativeOps, handle);
+                } else {
+                    releaseCopiedNativeResources(nativeOps, handle);
+                    detachMigrationContext(nativeOps);
+                }
+                nativeOps.unpinNativePlan(cache, handle);
+                pinnedPlanHandles.remove(handleAddress.longValue());
+                pinnedPlanHandlesByIdentity.remove(key);
+                pinnedLeaseLastUseNanos.remove(key);
+                pinnedLeaseEstimatedBytes.remove(key);
+                retainedExternalInputsByPlanHandle.remove(handleAddress.longValue());
+                configuredHandleAddresses.remove(handleAddress.longValue());
+                mutableExternalInputsConfiguredHandleAddresses.remove(handleAddress.longValue());
+                released++;
+            }
+            return released;
+        } finally {
+            nativeExecLock.unlock();
         }
     }
 
@@ -3782,7 +3849,10 @@ public class DynamicShapePlanExecutor implements Closeable {
         if (handleAddress == null) return 0;
         Pointer handle = pinnedPlanHandles.get(handleAddress.longValue());
         if (handle == null) return 0;
-        return Math.max(0L, NativeOpsHolder.getInstance().getDeviceNativeOps().getPlanOwnedArrayBytes(handle));
+        NativeOps nativeOps = NativeOpsHolder.getInstance().getDeviceNativeOps();
+        long ownedArrays = Math.max(0L, nativeOps.getPlanOwnedArrayBytes(handle));
+        long estimatedOwned = Math.max(0L, nativeOps.getPlanEstimatedOwnedBytes(handle));
+        return Math.max(ownedArrays, estimatedOwned);
     }
 
     /** Fallback per-lease cost on CUDA/ROCm GPUs with hidden capture/cuBLAS workspaces (0.5 GiB). */

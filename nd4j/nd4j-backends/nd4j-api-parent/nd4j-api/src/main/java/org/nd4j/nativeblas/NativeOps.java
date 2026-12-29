@@ -1802,6 +1802,35 @@ public interface NativeOps {
  void clearNativePlanCacheHandle(Pointer cache);
 
  /**
+  * Configure the process-wide native plan cache byte budget (0 = auto).
+  */
+ default void setNativePlanCacheMaxBytes(long maxBytes) {
+ }
+
+ /**
+  * Query the configured process-wide native plan cache byte budget (0 = auto).
+  */
+ default long getNativePlanCacheMaxBytes() {
+  return 0L;
+ }
+
+ /**
+  * Passivate unpinned plans, trim pooled buffers, and evict LRU unpinned plans
+  * in {@code cache} until estimated total owned bytes {@code <= targetMaxBytes}
+  * ({@code 0} evicts all unpinned plans). Returns estimated bytes reclaimed.
+  */
+ default long trimNativePlanCacheHandle(Pointer cache, long targetMaxBytes) {
+  return 0L;
+ }
+
+ /**
+  * Query total estimated native bytes held by all plans in {@code cache}.
+  */
+ default long getNativePlanCacheEstimatedBytes(Pointer cache) {
+  return 0L;
+ }
+
+ /**
   * Number of failed persistent device allocations ({@code CudaMemoryPool::allocateDirect})
   * on {@code deviceId} since process start; a negative device sums every device.
   * Backends without persistent device allocations return 0.

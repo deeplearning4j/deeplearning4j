@@ -177,6 +177,10 @@ class TritonCpuGraphBackend : public GraphBackend {
     TritonCpuKernel kernel;
     std::vector<TritonKernelArg> args;
     unsigned int gridX = 1;
+    // Runtime shape polymorphism metadata copied from TritonIRModule (0=baked, 1=totalElems, 2=rowBroadcastInner).
+    uint8_t cpuDynamicShapeMode = 0;
+    int64_t cpuDynamicStaticOuterRows = 0;
+    uint8_t cpuDynamicGridPolicy = 0;
     // The range members whose RUNTIME_STATE `args` reads, indexed by range
     // member (TritonKernelArg::runtimeMember); empty when `args` holds no
     // RUNTIME_STATE argument, and a member whose state the stage does not read

@@ -3894,6 +3894,42 @@ NativeDynamicShapePlan* NativeDynamicShapePlan::fromSerializedPlan(
                  s, plan->slots_[s].ident.opName.c_str());
       }
     }
+    // Same seed as NativePlanCompiler::compile(): internal live-value shape-control
+    // producers (e.g. Kokoro's range(0, sum(pred_dur), 1)) whose shape-value input
+    // varies across calls with identical external input shapes, and all transitive consumers.
+    const std::vector<uint8_t> liveValueOutputs =
+        dsp::computeLiveValueOutputSlots(plan->slots_, plan->numSlots_, plan->totalOutputSlots_);
+    const int totalOut = plan->totalOutputSlots_;
+    const std::vector<bool> liveShapeControlTainted = dsp::computeTaintedSlotClosure(
+        plan->slots_, plan->numSlots_, totalOut,
+        [&liveValueOutputs, totalOut](const NativeSlot& slot) -> bool {
+          if (!slot.flags.outputShapeDependsOnInputValues || slot.ident.op == nullptr ||
+              slot.wiring.inputSourceIndices == nullptr) {
+            return false;
+          }
+          const auto* descriptor = slot.ident.op->getOpDescriptor();
+          if (descriptor == nullptr || !descriptor->declaresShapeValueInputs()) {
+            return false;
+          }
+          for (int i = 0; i < slot.wiring.numInputs; ++i) {
+            if (!descriptor->usesInputValuesForShape(i, slot.wiring.numInputs, slot.args.numIArgs,
+                                                     slot.args.bArgs, slot.args.numBArgs)) {
+              continue;
+            }
+            const int srcIdx = slot.wiring.inputSourceIndices[i];
+            if (srcIdx >= 0 && srcIdx < totalOut && liveValueOutputs[static_cast<size_t>(srcIdx)] != 0) {
+              return true;
+            }
+          }
+          return false;
+        });
+    for (int s = 0; s < plan->numSlots_; s++) {
+      if (liveShapeControlTainted[s] && plan->slots_[s].markDynamicShape()) {
+        DSP_DIAG(SHAPE,
+                 "LIVE_VALUE_SHAPE_CONTROL_CLOSURE: slot %d (%s) marked isDynamicShape (static closure)",
+                 s, plan->slots_[s].ident.opName.c_str());
+      }
+    }
   }
 
   // Read release schedule
@@ -16009,6 +16045,66 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
         }
       }
     }
+    // Reclaim any remaining plan-owned wrappers not covered by Passes 1-3 (for example:
+    // VIEW_OF_SLOT wrappers nulled in Pass 1, VIEW_OF_WEIGHT / UNSET metadata-only
+    // placeholders nulled in Pass 3, and plan-owned wrappers overwritten out of
+    // outputSlots_[] before releaseGpuIntermediates()). Previously line 16082 called
+    // planOwnedArrays_.clear() directly, permanently leaking both these NDArray wrappers
+    // and any plan-allocated DataBuffers they still owned on every passivation/eviction.
+    // Delete borrowers/views BEFORE owning wrappers (same order as ~NativeDynamicShapePlan),
+    // and NEVER touch an external/protected/requested-output DataBuffer.
+    {
+      std::vector<NDArray*> remainingBorrowers;
+      std::vector<NDArray*> remainingOwners;
+      size_t remainingOwnerBytes = 0;
+      std::unordered_set<NDArray*> remainingToDelete;
+      for (NDArray* arr : planOwnedArrays_) {
+        if (arr == nullptr) continue;
+        if (deleted.count(arr) > 0 || retiredRequestedOutputOwnersSet_.count(arr) > 0) continue;
+        auto* db = arr->dataBuffer();
+        const bool isView = arr->shapeInfo() != nullptr && ArrayOptions::isView(arr->shapeInfo());
+        const bool ownsPlanStorage =
+            arr->ownsDataBuffer() && !isView && db != nullptr &&
+            planAllocatedBuffers.count(db) > 0 &&
+            protectedWeightBuffers_.count(db) == 0 &&
+            requestedOutputDataBuffers.count(db) == 0;
+        if (ownsPlanStorage) {
+          if (db->isValid() && !db->isClosed()) {
+            remainingOwnerBytes += db->getLenInBytes();
+          }
+          remainingOwners.push_back(arr);
+          remainingToDelete.insert(arr);
+        } else if (!arr->ownsDataBuffer() || isView || db == nullptr) {
+          // NDArray::~NDArray() never dereferences _buffer when !_ownsBuffer || isView || !_buffer.
+          remainingBorrowers.push_back(arr);
+          remainingToDelete.insert(arr);
+        }
+      }
+      if (!remainingToDelete.empty()) {
+        deferredSlotDeletes_.erase(
+            std::remove_if(deferredSlotDeletes_.begin(), deferredSlotDeletes_.end(),
+                           [&](NDArray* arr) { return remainingToDelete.count(arr) != 0; }),
+            deferredSlotDeletes_.end());
+        for (NDArray* arr : remainingBorrowers) {
+          if (deleted.insert(arr).second) {
+            delete arr;
+            freedCount++;
+          }
+        }
+        for (NDArray* arr : remainingOwners) {
+          if (deleted.insert(arr).second) {
+            freePlanAllocatedStorage(-1, arr);
+            arr->setShapeInfo((sd::LongType*)nullptr);
+            delete arr;
+            freedCount++;
+          }
+        }
+        DSP_DIAG(MEMORY,
+                 "RELEASE_REMAINING_PLAN_OWNED plan=%p borrowers=%zu owners=%zu ownerKB=%zu",
+                 (void*)this, remainingBorrowers.size(), remainingOwners.size(),
+                 remainingOwnerBytes / 1024ULL);
+      }
+    }
     planOwnedArrays_.clear();
   }
   // If there were no output slots, protected external refs still need to be
@@ -16056,6 +16152,9 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
       if (contextPool_[si] != nullptr && !contextPool_[si]->fastpath_in().empty()) {
         contextPool_[si]->fastpath_in().clear();
         clearedCtxInputs++;
+      }
+      if (contextPool_[si] != nullptr && !contextPool_[si]->intermediateResults().empty()) {
+        contextPool_[si]->clearIntermediateResults();
       }
     }
     if (clearedCtxOutputs > 0 || clearedCtxInputs > 0) {

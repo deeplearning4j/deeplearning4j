@@ -4623,11 +4623,7 @@ namespace {
 struct CpuSbsReusePool {
   static constexpr size_t kMinBytes = 16ULL * 1024ULL;
   static constexpr size_t kMaxArrays = 256;
-#if defined(__aarch64__)
   static constexpr size_t kMaxBytes = 64ULL * 1024ULL * 1024ULL;
-#else
-  static constexpr size_t kMaxBytes = 128ULL * 1024ULL * 1024ULL;
-#endif
   std::vector<NDArray*> arrays;
   std::vector<uint64_t> lastUseSeqs;
   uint64_t putSeq = 0;
@@ -11355,6 +11351,8 @@ struct SegmentTopologyCacheEntry {
 
   // Dynamic-shape drift stabilization state (CPU GEM_AUTO/GEM_TRITON and Vulkan GEM_AUTO/GEM_VULKAN).
   int driftConsecutiveUnreplayed = 0;
+  int driftDistinctShapeChanges = 0;
+  int driftRepeatStreak = 0;
   bool driftWaitingForRepeat = false;
   bool driftJustStabilized = false;
   LongType driftPendingShapeKey = 0;
@@ -11679,6 +11677,13 @@ void ensureSegmentPureShapeCone(
 
 #if (defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_TPU)) || defined(SD_VULKAN)
 static constexpr int kDynamicShapeDriftStabilizeThreshold = 1;
+static constexpr int kDynamicShapeDriftInitialStabilizeRepeats = 1;
+static constexpr int kDynamicShapeDriftRestabilizeRepeats = 3;
+
+static inline int requiredDynamicDriftRepeats(int driftDistinctShapeChanges) {
+  return driftDistinctShapeChanges <= 0 ? kDynamicShapeDriftInitialStabilizeRepeats
+                                        : kDynamicShapeDriftRestabilizeRepeats;
+}
 
 static inline bool canStabilizeDynamicShapeDriftMode(GraphExecutionMode mode) {
 #if defined(SD_VULKAN)
@@ -11979,6 +11984,7 @@ void dspMarkSegmentDriftDeferred(const NativeDynamicShapePlan* plan, const Graph
       plan, seg, slots, numSlots, totalOutputSlots, reqSlots, numReq);
   segTopo.driftWaitingForRepeat = true;
   segTopo.driftPendingShapeKey = shapeKey;
+  segTopo.driftRepeatStreak = 0;
   if (segTopo.driftConsecutiveUnreplayed < kDynamicShapeDriftStabilizeThreshold) {
     segTopo.driftConsecutiveUnreplayed = kDynamicShapeDriftStabilizeThreshold;
   }
@@ -13947,6 +13953,8 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         this, seg, slots_, numSlots_, totalOutputSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
     segTopo.driftConsecutiveUnreplayed = 0;
+    segTopo.driftDistinctShapeChanges = 0;
+    segTopo.driftRepeatStreak = 0;
     segTopo.driftWaitingForRepeat = false;
     segTopo.driftPendingShapeKey = 0;
   } else if (canStabilizeDynamicShapeDrift(
@@ -13980,13 +13988,25 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
       SegmentTopologyCacheEntry& driftTopo = getSegmentTopologyCacheEntry(
           this, seg, slots_, numSlots_, totalOutputSlots_,
           requestedOutputSlotIndices_, numRequestedOutputs_);
-      if (liveShapeKey != 0 && liveShapeKey == driftTopo.driftPendingShapeKey) {
+      const bool matchedPendingShape = (liveShapeKey != 0 && liveShapeKey == driftTopo.driftPendingShapeKey);
+      bool shouldStabilizeNow = false;
+      if (matchedPendingShape) {
+        ++driftTopo.driftRepeatStreak;
+        const int requiredRepeats = requiredDynamicDriftRepeats(driftTopo.driftDistinctShapeChanges);
+        const bool hasExactDiskArtifact = dspHasStabilizedDriftShapeKey(
+            seg, liveShapeKey, graphExecutionMode_, config::DispatchEpoch::getInstance().fingerprint());
+        shouldStabilizeNow = (driftTopo.driftRepeatStreak >= requiredRepeats) || hasExactDiskArtifact;
+      }
+      if (shouldStabilizeNow) {
         DSP_DIAG(COMPILE,
-                 "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated — resuming compilation",
-                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(liveShapeKey));
+                 "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated (%d/%d, changes=%d) — resuming compilation",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(liveShapeKey),
+                 driftTopo.driftRepeatStreak, requiredDynamicDriftRepeats(driftTopo.driftDistinctShapeChanges),
+                 driftTopo.driftDistinctShapeChanges);
         driftTopo.driftWaitingForRepeat = false;
         driftTopo.driftJustStabilized = true;
         driftTopo.driftConsecutiveUnreplayed = 0;
+        driftTopo.driftRepeatStreak = 0;
         driftTopo.driftPendingShapeKey = 0;
       } else {
         const bool canReuseLiveShapeKey = (liveShapeKey != 0 && driftTopo.hostShapedSlots.empty());
@@ -14031,14 +14051,24 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithGraphBackend(
         SegmentTopologyCacheEntry& postDriftTopo = getSegmentTopologyCacheEntry(
             this, seg, slots_, numSlots_, totalOutputSlots_,
             requestedOutputSlotIndices_, numRequestedOutputs_);
+        if (!matchedPendingShape || pendingKey != postDriftTopo.driftPendingShapeKey) {
+          if (postDriftTopo.driftPendingShapeKey != 0 && pendingKey != postDriftTopo.driftPendingShapeKey &&
+              postDriftTopo.driftDistinctShapeChanges < 1000) {
+            ++postDriftTopo.driftDistinctShapeChanges;
+          }
+          postDriftTopo.driftRepeatStreak = 0;
+        }
         postDriftTopo.driftPendingShapeKey = pendingKey;
         seg.def.shapeKeyState.recordComputed(postDriftTopo.driftPendingShapeKey);
         DSP_DIAG(COMPILE,
-                 "DYNAMIC_DRIFT_DEFERRED: seg[%d-%d] shapeKey=%lld (drifts=%d) — "
+                 "DYNAMIC_DRIFT_DEFERRED: seg[%d-%d] shapeKey=%lld (drifts=%d changes=%d streak=%d/%d) — "
                  "deferred speculative compile until shape repeats",
                  seg.def.startSlot, seg.def.endSlot,
                  static_cast<long long>(postDriftTopo.driftPendingShapeKey),
-                 postDriftTopo.driftConsecutiveUnreplayed);
+                 postDriftTopo.driftConsecutiveUnreplayed,
+                 postDriftTopo.driftDistinctShapeChanges,
+                 postDriftTopo.driftRepeatStreak,
+                 requiredDynamicDriftRepeats(postDriftTopo.driftDistinctShapeChanges));
         return DspExecutionResult(Status::OK, false, true);
       }
     }
@@ -14876,13 +14906,25 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         this, seg, slots_, numSlots_, totalOutputSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
     if (segTopo.driftWaitingForRepeat) {
-      if (segShapeKey != 0 && segShapeKey == segTopo.driftPendingShapeKey) {
+      const bool matchedPendingShape = (segShapeKey != 0 && segShapeKey == segTopo.driftPendingShapeKey);
+      bool shouldStabilizeNow = false;
+      if (matchedPendingShape) {
+        ++segTopo.driftRepeatStreak;
+        const int requiredRepeats = requiredDynamicDriftRepeats(segTopo.driftDistinctShapeChanges);
+        const bool hasExactDiskArtifact = dspHasStabilizedDriftShapeKey(
+            seg, segShapeKey, graphExecutionMode_, config::DispatchEpoch::getInstance().fingerprint());
+        shouldStabilizeNow = (segTopo.driftRepeatStreak >= requiredRepeats) || hasExactDiskArtifact;
+      }
+      if (shouldStabilizeNow) {
         DSP_DIAG(COMPILE,
-                 "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated — resuming compilation",
-                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey));
+                 "DYNAMIC_DRIFT_STABILIZED: seg[%d-%d] shapeKey=%lld repeated (%d/%d, changes=%d) — resuming compilation",
+                 seg.def.startSlot, seg.def.endSlot, static_cast<long long>(segShapeKey),
+                 segTopo.driftRepeatStreak, requiredDynamicDriftRepeats(segTopo.driftDistinctShapeChanges),
+                 segTopo.driftDistinctShapeChanges);
         segTopo.driftWaitingForRepeat = false;
         segTopo.driftJustStabilized = true;
         segTopo.driftConsecutiveUnreplayed = 0;
+        segTopo.driftRepeatStreak = 0;
         segTopo.driftPendingShapeKey = 0;
       } else {
         const bool canReuseSegShapeKey = (segShapeKey != 0 && segTopo.hostShapedSlots.empty());
@@ -14927,14 +14969,24 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         SegmentTopologyCacheEntry& postDriftTopo = getSegmentTopologyCacheEntry(
             this, seg, slots_, numSlots_, totalOutputSlots_,
             requestedOutputSlotIndices_, numRequestedOutputs_);
+        if (!matchedPendingShape || pendingKey != postDriftTopo.driftPendingShapeKey) {
+          if (postDriftTopo.driftPendingShapeKey != 0 && pendingKey != postDriftTopo.driftPendingShapeKey &&
+              postDriftTopo.driftDistinctShapeChanges < 1000) {
+            ++postDriftTopo.driftDistinctShapeChanges;
+          }
+          postDriftTopo.driftRepeatStreak = 0;
+        }
         postDriftTopo.driftPendingShapeKey = pendingKey;
         seg.def.shapeKeyState.recordComputed(postDriftTopo.driftPendingShapeKey);
         DSP_DIAG(COMPILE,
-                 "DYNAMIC_DRIFT_DEFERRED: seg[%d-%d] shapeKey=%lld (drifts=%d) — "
+                 "DYNAMIC_DRIFT_DEFERRED: seg[%d-%d] shapeKey=%lld (drifts=%d changes=%d streak=%d/%d) — "
                  "deferred speculative compile until shape repeats",
                  seg.def.startSlot, seg.def.endSlot,
                  static_cast<long long>(postDriftTopo.driftPendingShapeKey),
-                 postDriftTopo.driftConsecutiveUnreplayed);
+                 postDriftTopo.driftConsecutiveUnreplayed,
+                 postDriftTopo.driftDistinctShapeChanges,
+                 postDriftTopo.driftRepeatStreak,
+                 requiredDynamicDriftRepeats(postDriftTopo.driftDistinctShapeChanges));
         return DspExecutionResult(Status::OK, false, true);
       }
     }
@@ -15053,6 +15105,10 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
           this, seg, slots_, numSlots_, totalOutputSlots_,
           requestedOutputSlotIndices_, numRequestedOutputs_);
       ++segTopo.driftConsecutiveUnreplayed;
+      if (segTopo.driftDistinctShapeChanges < 1000) {
+        ++segTopo.driftDistinctShapeChanges;
+      }
+      segTopo.driftRepeatStreak = 0;
       if (segTopo.driftConsecutiveUnreplayed >= kDynamicShapeDriftStabilizeThreshold) {
         segTopo.driftWaitingForRepeat = true;
         segTopo.driftPendingShapeKey = segShapeKey;
@@ -15061,9 +15117,11 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         }
         DSP_DIAG(COMPILE,
                  "DYNAMIC_DRIFT_STABILIZE_ENTER: seg[%d-%d] consecutiveUnreplayedDrifts=%d "
-                 "pendingShapeKey=%lld — deferring recompile until shape repeats",
+                 "changes=%d requiredRepeats=%d pendingShapeKey=%lld — deferring recompile until shape repeats",
                  seg.def.startSlot, seg.def.endSlot,
                  segTopo.driftConsecutiveUnreplayed,
+                 segTopo.driftDistinctShapeChanges,
+                 requiredDynamicDriftRepeats(segTopo.driftDistinctShapeChanges),
                  static_cast<long long>(segShapeKey));
 #if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
         flushCpuPostSegmentExpiredSlotsImpl(
@@ -16285,6 +16343,60 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
   // reports it. externalArrays is this call's own raw parameter; the check
   // makes no coherence call, so it introduces no sync. The three slot lists
   // are empty for almost every segment, so the common case costs nothing.
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA) && !defined(SD_VULKAN)
+  // On CPU, exec=0 SBS warmup or drift-deferred executions may recycle strictly
+  // segment-internal intermediates into CpuSbsReusePool (nulling outputSlots_[si])
+  // before the segment transitions to compiled GRAPH_BACKEND dispatch. Compiled
+  // CPU backends (e.g. TritonCpuGraphBackend) bind every stage argument directly
+  // from outputSlots_[], so materialize any null non-frozen internal/boundary
+  // outputs from their proven cachedOutputShapes before guard checks & launch.
+  if (slots_ != nullptr && outputSlots_ != nullptr) {
+    for (int s = seg.def.startSlot; s <= seg.def.endSlot && s < numSlots_; ++s) {
+      const NativeSlot& sl = slots_[s];
+      if (sl.frozenConstantSlot() || sl.deadFrozenIntermediate || sl.hasDynamicOutputSize() ||
+          sl.wiring.outputSlotIndices == nullptr) {
+        continue;
+      }
+      for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+        const int si = sl.wiring.outputSlotIndices[o];
+        if (si < 0 || si >= totalOutputSlots_ || outputSlots_[si] != nullptr) {
+          continue;
+        }
+        if (sl.isIdentityOp() && o == 0 && sl.wiring.numInputs > 0 && sl.wiring.inputSourceIndices != nullptr) {
+          NDArray* in0 = dsp::resolveInputSourceArray(sl.wiring.inputSourceIndices[0], outputSlots_, totalOutputSlots_,
+                                                      externalArrays, numExt);
+          if (in0 != nullptr) {
+            writeOutputSlot(si, in0, "cpu-gb-restore-identity");
+            continue;
+          }
+        }
+        const LongType* cachedShape = nullptr;
+        if (o < static_cast<int>(sl.shapeCache.cachedOutputShapes.size())) {
+          cachedShape = sl.shapeCache.cachedOutputShapes[static_cast<size_t>(o)];
+        }
+        if (cachedShape == nullptr &&
+            o < static_cast<int>(sl.shapeCache.staticOutputShapeInfos.size()) &&
+            !sl.shapeCache.staticOutputShapeInfos[static_cast<size_t>(o)].empty()) {
+          cachedShape = sl.shapeCache.staticOutputShapeInfos[static_cast<size_t>(o)].data();
+        }
+        if (cachedShape == nullptr) continue;
+        NDArray* restored = nullptr;
+        if (shape::isEmptyConst(cachedShape) || shape::length(cachedShape) == 0) {
+          restored = new NDArray(const_cast<LongType*>(cachedShape), true, LaunchContext::defaultContext(), false);
+        } else {
+          const LongType* allocShape = ArrayOptions::isView(cachedShape)
+              ? ConstantShapeHelper::getInstance().createShapeInfo(
+                    ArrayOptions::dataType(cachedShape), shape::order(cachedShape),
+                    shape::rank(cachedShape), shape::shapeOf(cachedShape))
+              : cachedShape;
+          restored = new NDArray(const_cast<LongType*>(allocShape), true, LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(si, restored, "cpu-gb-reclaim-restore");
+      }
+    }
+  }
+#endif
+
   {
     const Status guardStatus =
         checkExternalInputRuntimeGuardsForReplay(seg, externalArrays, numExt);
@@ -16383,6 +16495,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
         this, seg, slots_, numSlots_, totalOutputSlots_,
         requestedOutputSlotIndices_, numRequestedOutputs_);
     segTopo.driftConsecutiveUnreplayed = 0;
+    segTopo.driftRepeatStreak = 0;
     segTopo.driftWaitingForRepeat = false;
     segTopo.driftPendingShapeKey = 0;
 #endif

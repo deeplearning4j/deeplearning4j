@@ -160,6 +160,16 @@ struct TritonIRModule {
   // argTable ABI, cache hash, shared module cache, and cuModuleLoadDataEx path.
   std::string directPtx;
   unsigned int sharedMemBytes = 0;
+  // CPU direct kernel runtime shape polymorphism (ADR-0194):
+  // 0 = baked extents/gridX (default),
+  // 1 = dense contiguous same-shape (reads runtime elementCount & gridX),
+  // 2 = dense contiguous row-broadcast [staticOuterRows, runtimeInnerCols]
+  //     (staticOuterRows baked; runtimeInnerCols = elementCount / staticOuterRows; reads runtime gridX).
+  uint8_t cpuDynamicShapeMode = 0;
+  int64_t cpuDynamicStaticOuterRows = 0;
+  // Live gridX policy for dynamic CPU direct kernels:
+  // 0 = standard (<=8192:1, min(8,(n+4095)/4096)), 1 = transcendental, 2 = chain-large (max16 >=65536).
+  uint8_t cpuDynamicGridPolicy = 0;
 };
 
 }  // namespace graph
