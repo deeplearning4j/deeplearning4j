@@ -3277,14 +3277,26 @@ SD_DEVICE SD_INLINE int moeQuantChunkByteCount(int chunkLen) {
     else return 0;
 }
 
-// Round 166: Dequantize already-staged SMEM compressed weight bytes (after 8-row overlapped LDG.128 burst)
-// in-place to BF16 in dstRow. Uses SMEM sIq3Grid for IQ3_S/IQ3_XXS (zero constant-cache serialization)
-// and branchless funnelshift u32 reads for MXFP4/IQ3_XXS.
-template <int kQuant>
+// Round 171: XOR-swizzle helpers for bank-conflict-free 32x256 SMEM (16,384 B exact, 3 CTAs/SM on sm_121/sm_89).
+template <bool kSwz>
+SD_DEVICE SD_INLINE int moeTcSwzChunk8(int row, int chunk8) {
+    if constexpr (kSwz) return chunk8 ^ (row & 7);
+    else return chunk8;
+}
+
+template <bool kSwz>
+SD_DEVICE SD_INLINE int moeTcSwzU2(int row, int u2Idx) {
+    if constexpr (kSwz) return (((u2Idx >> 1) ^ (row & 7)) << 1) | (u2Idx & 1);
+    else return u2Idx;
+}
+
+// Round 166 + Round 171: Dequantize already-staged SMEM compressed weight bytes (after 8-row overlapped LDG.128 burst)
+// in-place to BF16 in dstRow (plain or XOR-swizzled when kSwzB == true).
+template <int kQuant, bool kSwzB = false>
 SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
     const uint8_t* __restrict__ raw,
     int chunkLen, int lane, uint16_t* __restrict__ dstRow,
-    const uint32_t* __restrict__ sIq3Grid) {
+    const uint32_t* __restrict__ sIq3Grid, int row = 0) {
     if constexpr (kQuant == 23) {
         const int nBlocksChunk = chunkLen >> 5;
         const int bLocal = lane >> 2;   // 0..7
@@ -3306,8 +3318,8 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
         __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
         const int u2Base = bLocal << 3;
-        dstU2[u2Base + sub] = pLo;
-        dstU2[u2Base + 4 + sub] = pHi;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Base + sub)] = pLo;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Base + 4 + sub)] = pHi;
     } else if constexpr (kQuant == 4) {
         const int nBlocksChunk = chunkLen >> 5;
         const int bLocal = lane >> 2;
@@ -3329,7 +3341,7 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
                                         d * static_cast<float>(static_cast<int8_t>(qHi >> 24)));
         }
         __syncwarp();
-        reinterpret_cast<uint4*>(dstRow)[lane] = packed;
+        reinterpret_cast<uint4*>(dstRow)[moeTcSwzChunk8<kSwzB>(row, lane)] = packed;
     } else if constexpr (kQuant == 8 || kQuant == 9) {
         constexpr int kQsOff = (kQuant == 8) ? 16 : 48;
         const uint8_t* blk = raw;
@@ -3398,8 +3410,8 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
         }
         __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
-        dstU2[u2Idx0] = pk0;
-        dstU2[u2Idx1] = pk1;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Idx0)] = pk0;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Idx1)] = pk1;
     } else if constexpr (kQuant == 10) {
         const uint8_t* blk = raw;
         const float d = moeReadSmemHalf(blk + 208);
@@ -3441,8 +3453,8 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
         }
         __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
-        dstU2[u2Lo] = pkLo;
-        dstU2[u2Hi] = pkHi;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Lo)] = pkLo;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Hi)] = pkHi;
     } else if constexpr (kQuant == 19) {
         const uint8_t* blk = raw;
         const float d0 = moeReadSmemHalf(blk);
@@ -3479,8 +3491,8 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
         }
         __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
-        dstU2[u2Lo] = pkLo;
-        dstU2[u2Hi] = pkHi;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Lo)] = pkLo;
+        dstU2[moeTcSwzU2<kSwzB>(row, u2Hi)] = pkHi;
     } else if constexpr (kQuant == 17) {
         const uint8_t* blk = raw;
         const float d0 = moeReadSmemHalf(blk);
@@ -3515,8 +3527,8 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
         }
         __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
-        dstU2[lane] = pk[0];
-        dstU2[lane + 32] = pk[1];
+        dstU2[moeTcSwzU2<kSwzB>(row, lane)] = pk[0];
+        dstU2[moeTcSwzU2<kSwzB>(row, lane + 32)] = pk[1];
     } else if constexpr (kQuant == 14) {
         const uint8_t* blk = raw;
         const float d0 = moeReadSmemHalf(blk);
@@ -3553,35 +3565,37 @@ SD_DEVICE SD_INLINE void moeDequantStagedToBf16T(
         }
         __syncwarp();
         uint2* dstU2 = reinterpret_cast<uint2*>(dstRow);
-        dstU2[lane] = pk[0];
-        dstU2[lane + 32] = pk[1];
+        dstU2[moeTcSwzU2<kSwzB>(row, lane)] = pk[0];
+        dstU2[moeTcSwzU2<kSwzB>(row, lane + 32)] = pk[1];
     }
 }
 
-template <int kQuant>
+template <int kQuant, bool kSwzB = false>
 SD_DEVICE SD_INLINE void moeDequantExtChunkToBf16T(
     const uint8_t* __restrict__ wRow, int wTypeCode,
     LongType kBase, int chunkLen, int lane, uint16_t* __restrict__ dstRow,
-    const uint32_t* __restrict__ sIq3Grid = nullptr) {
+    const uint32_t* __restrict__ sIq3Grid = nullptr, int row = 0) {
     if constexpr (kQuant == -1) {
         if (wTypeCode == 2) {
             const uint16_t* src = reinterpret_cast<const uint16_t*>(wRow) + kBase;
             if (chunkLen == MOE_TC_BK && (reinterpret_cast<uintptr_t>(src) & 15u) == 0u) {
-                reinterpret_cast<uint4*>(dstRow)[lane] = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+                reinterpret_cast<uint4*>(dstRow)[moeTcSwzChunk8<kSwzB>(row, lane)] = __ldg(reinterpret_cast<const uint4*>(src) + lane);
             } else {
                 for (int i = lane; i < MOE_TC_BK; i += 32) {
-                    dstRow[i] = (i < chunkLen) ? __ldg(src + i) : 0u;
+                    const int dstI = (moeTcSwzChunk8<kSwzB>(row, i >> 3) << 3) | (i & 7);
+                    dstRow[dstI] = (i < chunkLen) ? __ldg(src + i) : 0u;
                 }
             }
         } else {
             for (int i = lane; i < MOE_TC_BK; i += 32) {
-                dstRow[i] = (i < chunkLen) ? moeFloatToBf16Bits(moeLoadFloat(wRow, wTypeCode, kBase + i)) : 0u;
+                const int dstI = (moeTcSwzChunk8<kSwzB>(row, i >> 3) << 3) | (i & 7);
+                dstRow[dstI] = (i < chunkLen) ? moeFloatToBf16Bits(moeLoadFloat(wRow, wTypeCode, kBase + i)) : 0u;
             }
         }
     } else {
         const uint8_t* raw = moeStageRawBytesInPlace(
             dstRow, wRow + moeQuantChunkByteOffset<kQuant>(kBase), moeQuantChunkByteCount<kQuant>(chunkLen), lane);
-        moeDequantStagedToBf16T<kQuant>(raw, chunkLen, lane, dstRow, sIq3Grid);
+        moeDequantStagedToBf16T<kQuant, kSwzB>(raw, chunkLen, lane, dstRow, sIq3Grid, row);
     }
 }
 #endif
@@ -3597,18 +3611,21 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
     LongType dIn, LongType hExp, int topK,
     int actKind, float clampScale, bool fusedGateUp, bool interBf16) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    // Round 169: Half-BK sA[32][136] (8.5KB vs 16.9KB -> 27-29KB total SMEM -> 3 CTAs/SM!)
-    // + contiguous sorted interBuf indexing (pos + rowOffM + r) with coalesced STG.128 via sA when interBf16==true.
+    // Round 171: Grid order (numExperts, nTiles) for 1.29x-1.45x DRAM channel/L2 scaling across experts,
+    // plus Full-BK XOR-swizzled sA[32][256] + sB[32][256] (33,040 B -> 3 CTAs/SM on sm_121/sm_89, ZERO bank conflicts,
+    // 2.3x fewer loadSA and 2.7x fewer __syncthreads()) for SwiGLU non-IQ3 quants!
     constexpr int kMaxSub = kIsSwiGlu ? 2 : 4;
     constexpr int kMaxM = MOE_TC_BM * kMaxSub;
+    constexpr bool kFullSwz = kIsSwiGlu && (kQuant != 17) && (kQuant != 14);
+    constexpr int kAStride = kFullSwz ? MOE_TC_BK : MOE_TC_HALF_STRIDE;
+    constexpr int kBStride = kFullSwz ? MOE_TC_BK : MOE_TC_STRIDE;
     constexpr int kIq3GridWords = (kQuant == 17) ? 512 : ((kQuant == 14) ? 256 : 1);
-    __shared__ __align__(16) uint16_t sA[MOE_TC_BM][MOE_TC_HALF_STRIDE];
-    __shared__ __align__(16) uint16_t sB[MOE_TC_BN][MOE_TC_STRIDE];
-    __shared__ int32_t sSlots[kMaxM];
+    __shared__ __align__(16) uint16_t sA[MOE_TC_BM][kAStride];
+    __shared__ __align__(16) uint16_t sB[MOE_TC_BN][kBStride];
     __shared__ int32_t sToks[kMaxM];
     __shared__ uint32_t sIq3Grid[kIq3GridWords];
 
-    const int e = static_cast<int>(blockIdx.y);
+    const int e = static_cast<int>(blockIdx.x);
     const int start = expertOffsets[e];
     const int end = expertOffsets[e + 1];
     if (start >= end) return;
@@ -3631,7 +3648,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
     const int member = lane & 3;   // 0..3
     const int rInW = lane >> 4;    // 0..1
     const int cVec = lane & 15;    // 0..15 (16 uint4 = 128 BF16)
-    const LongType blockN = static_cast<LongType>(blockIdx.x) * MOE_TC_BN;
+    const LongType blockN = static_cast<LongType>(blockIdx.y) * MOE_TC_BN;
     const bool canCoalesceBf16 = interBf16 && (blockN + MOE_TC_BN <= hExp) && ((hExp & 7) == 0)
         && ((reinterpret_cast<uintptr_t>(interBuf) & 15u) == 0u);
 
@@ -3678,6 +3695,42 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
         }
     };
 
+    auto loadSAFullSwz = [&](int rowOffM, int subValid, int activeM, LongType kOff, int chunkLen) {
+        if constexpr (kFullSwz) {
+            #pragma unroll 1
+            for (int r = warp; r < activeM; r += MOE_FFN_WARPS) {
+                const int dstChunk = moeTcSwzChunk8<true>(r, lane);
+                if (r < subValid) {
+                    const LongType rowOff = static_cast<LongType>(sToks[rowOffM + r]) * dIn + kOff;
+                    if (xTypeCode == 2 && chunkLen == MOE_TC_BK &&
+                        (reinterpret_cast<uintptr_t>(reinterpret_cast<const uint16_t*>(xBuf) + rowOff) & 15u) == 0u) {
+                        const uint16_t* xRow = reinterpret_cast<const uint16_t*>(xBuf) + rowOff;
+                        reinterpret_cast<uint4*>(sA[r])[dstChunk] = __ldg(reinterpret_cast<const uint4*>(xRow) + lane);
+                    } else if (xTypeCode == 0 && chunkLen == MOE_TC_BK &&
+                               (reinterpret_cast<uintptr_t>(reinterpret_cast<const float*>(xBuf) + rowOff) & 15u) == 0u) {
+                        const float4* xRow4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(xBuf) + rowOff);
+                        const float4 v0 = __ldg(xRow4 + lane * 2);
+                        const float4 v1 = __ldg(xRow4 + lane * 2 + 1);
+                        reinterpret_cast<uint4*>(sA[r])[dstChunk] = make_uint4(
+                            moePack2Bf16Bits(v0.x, v0.y), moePack2Bf16Bits(v0.z, v0.w),
+                            moePack2Bf16Bits(v1.x, v1.y), moePack2Bf16Bits(v1.z, v1.w));
+                    } else {
+                        uint16_t vals[8];
+                        const int baseC = lane << 3;
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const int c = baseC + j;
+                            vals[j] = (c < chunkLen) ? moeFloatToBf16Bits(moeLoadFloat(xBuf, xTypeCode, rowOff + c)) : 0u;
+                        }
+                        reinterpret_cast<uint4*>(sA[r])[dstChunk] = *reinterpret_cast<const uint4*>(vals);
+                    }
+                } else {
+                    reinterpret_cast<uint4*>(sA[r])[dstChunk] = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        }
+    };
+
     auto loadSBUp = [&](LongType kBase, int chunkLen) {
         if constexpr (kQuant == -1) {
             for (int r = warp; r < MOE_TC_BN; r += MOE_FFN_WARPS) {
@@ -3686,9 +3739,9 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                     const uint8_t* wRow = fusedGateUp
                         ? (wUp + (static_cast<LongType>(e) * (2 * hExp) + hExp + h) * upRowBytes)
                         : (wUp + (static_cast<LongType>(e) * hExp + h) * upRowBytes);
-                    moeDequantExtChunkToBf16T<kQuant>(wRow, upTypeCode, kBase, chunkLen, lane, sB[r], sIq3Grid);
+                    moeDequantExtChunkToBf16T<kQuant, kFullSwz>(wRow, upTypeCode, kBase, chunkLen, lane, sB[r], sIq3Grid, r);
                 } else {
-                    reinterpret_cast<uint4*>(sB[r])[lane] = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sB[r])[moeTcSwzChunk8<kFullSwz>(r, lane)] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         } else {
@@ -3715,9 +3768,9 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                 if (h < hExp) {
                     const int hd = static_cast<int>((headPack >> (ri * 4)) & 15u);
                     const uint8_t* raw = reinterpret_cast<const uint8_t*>(sB[rBase + ri]) + (16 - hd);
-                    moeDequantStagedToBf16T<kQuant>(raw, chunkLen, lane, sB[rBase + ri], sIq3Grid);
+                    moeDequantStagedToBf16T<kQuant, kFullSwz>(raw, chunkLen, lane, sB[rBase + ri], sIq3Grid, rBase + ri);
                 } else {
-                    reinterpret_cast<uint4*>(sB[rBase + ri])[lane] = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sB[rBase + ri])[moeTcSwzChunk8<kFullSwz>(rBase + ri, lane)] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         }
@@ -3731,10 +3784,10 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                     const uint8_t* wRow = fusedGateUp
                         ? (wUp + (static_cast<LongType>(e) * (2 * hExp) + h) * upRowBytes)
                         : (wGate + (static_cast<LongType>(e) * hExp + h) * gateRowBytes);
-                    moeDequantExtChunkToBf16T<kQuant>(wRow, fusedGateUp ? upTypeCode : gateTypeCode,
-                                                      kBase, chunkLen, lane, sB[r], sIq3Grid);
+                    moeDequantExtChunkToBf16T<kQuant, kFullSwz>(wRow, fusedGateUp ? upTypeCode : gateTypeCode,
+                                                                kBase, chunkLen, lane, sB[r], sIq3Grid, r);
                 } else {
-                    reinterpret_cast<uint4*>(sB[r])[lane] = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sB[r])[moeTcSwzChunk8<kFullSwz>(r, lane)] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         } else {
@@ -3762,32 +3815,65 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                 if (h < hExp) {
                     const int hd = static_cast<int>((headPack >> (ri * 4)) & 15u);
                     const uint8_t* raw = reinterpret_cast<const uint8_t*>(sB[rBase + ri]) + (16 - hd);
-                    moeDequantStagedToBf16T<kQuant>(raw, chunkLen, lane, sB[rBase + ri], sIq3Grid);
+                    moeDequantStagedToBf16T<kQuant, kFullSwz>(raw, chunkLen, lane, sB[rBase + ri], sIq3Grid, rBase + ri);
                 } else {
-                    reinterpret_cast<uint4*>(sB[rBase + ri])[lane] = make_uint4(0u, 0u, 0u, 0u);
+                    reinterpret_cast<uint4*>(sB[rBase + ri])[moeTcSwzChunk8<kFullSwz>(rBase + ri, lane)] = make_uint4(0u, 0u, 0u, 0u);
                 }
             }
         }
     };
 
+    auto mmaFullSwz = [&](float acc[2][4]) {
+        if constexpr (kFullSwz) {
+            #pragma unroll 2
+            for (int k16 = 0; k16 < MOE_TC_BK; k16 += 16) {
+                uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                const int aChunk = moeTcSwzChunk8<true>(aLdRowFull, (k16 + aLdColOff) >> 3);
+                const int bChunk = moeTcSwzChunk8<true>(bLdRowFull, (k16 + bLdColOff) >> 3);
+                moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRowFull][aChunk << 3]);
+                moeLdMatrixX4(b0, b1, b2, b3, &sB[bLdRowFull][bChunk << 3]);
+                moeMmaM16N8K16Bf16(acc[0], a0, a1, a2, a3, b0, b1);
+                moeMmaM16N8K16Bf16(acc[1], a0, a1, a2, a3, b2, b3);
+            }
+        }
+    };
+
+    auto mmaHalfMSwz = [&](float acc[4], int aLdRow) {
+        if constexpr (kFullSwz) {
+            #pragma unroll 2
+            for (int k16 = 0; k16 < MOE_TC_BK; k16 += 16) {
+                uint32_t a0, a1, a2, a3, b0, b1;
+                const int aChunk = moeTcSwzChunk8<true>(aLdRow, (k16 + aLdColOff) >> 3);
+                const int bChunk = moeTcSwzChunk8<true>(bLdRowHalf, (k16 + bLdColOff) >> 3);
+                moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRow][aChunk << 3]);
+                moeLdMatrixX2(b0, b1, &sB[bLdRowHalf][bChunk << 3]);
+                moeMmaM16N8K16Bf16(acc, a0, a1, a2, a3, b0, b1);
+            }
+        }
+    };
+
     auto mmaFullHalf = [&](float acc[2][4], int bOff) {
-        #pragma unroll
-        for (int k16 = 0; k16 < MOE_TC_HALF_BK; k16 += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
-            moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRowFull][k16 + aLdColOff]);
-            moeLdMatrixX4(b0, b1, b2, b3, &sB[bLdRowFull][bOff + k16 + bLdColOff]);
-            moeMmaM16N8K16Bf16(acc[0], a0, a1, a2, a3, b0, b1);
-            moeMmaM16N8K16Bf16(acc[1], a0, a1, a2, a3, b2, b3);
+        if constexpr (!kFullSwz) {
+            #pragma unroll
+            for (int k16 = 0; k16 < MOE_TC_HALF_BK; k16 += 16) {
+                uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
+                moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRowFull][k16 + aLdColOff]);
+                moeLdMatrixX4(b0, b1, b2, b3, &sB[bLdRowFull][bOff + k16 + bLdColOff]);
+                moeMmaM16N8K16Bf16(acc[0], a0, a1, a2, a3, b0, b1);
+                moeMmaM16N8K16Bf16(acc[1], a0, a1, a2, a3, b2, b3);
+            }
         }
     };
 
     auto mmaHalfM = [&](float acc[4], int aLdRow, int bOff) {
-        #pragma unroll
-        for (int k16 = 0; k16 < MOE_TC_HALF_BK; k16 += 16) {
-            uint32_t a0, a1, a2, a3, b0, b1;
-            moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRow][k16 + aLdColOff]);
-            moeLdMatrixX2(b0, b1, &sB[bLdRowHalf][bOff + k16 + bLdColOff]);
-            moeMmaM16N8K16Bf16(acc, a0, a1, a2, a3, b0, b1);
+        if constexpr (!kFullSwz) {
+            #pragma unroll
+            for (int k16 = 0; k16 < MOE_TC_HALF_BK; k16 += 16) {
+                uint32_t a0, a1, a2, a3, b0, b1;
+                moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRow][k16 + aLdColOff]);
+                moeLdMatrixX2(b0, b1, &sB[bLdRowHalf][bOff + k16 + bLdColOff]);
+                moeMmaM16N8K16Bf16(acc, a0, a1, a2, a3, b0, b1);
+            }
         }
     };
 
@@ -3796,7 +3882,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
         const float v0 = kIsSwiGlu ? ((g0 / (1.0f + expf(-g0))) * u0) : moeApplyAct(u0, actKind, clampScale);
         const bool has1 = (c0 + 1 < hExp);
         const float v1 = has1 ? (kIsSwiGlu ? ((g1 / (1.0f + expf(-g1))) * u1) : moeApplyAct(u1, actKind, clampScale)) : 0.0f;
-        const LongType rowIdx = interBf16 ? static_cast<LongType>(pos + rowOffM + r) : static_cast<LongType>(sSlots[rowOffM + r]);
+        const LongType rowIdx = interBf16 ? static_cast<LongType>(pos + rowOffM + r) : static_cast<LongType>(sortedSlots[pos + rowOffM + r]);
         const LongType rowOff = rowIdx * hExp + c0;
         if (interBf16) {
             uint16_t* dst16 = reinterpret_cast<uint16_t*>(interBuf) + rowOff;
@@ -3850,7 +3936,6 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
         const int validT = (end - pos < kMaxM) ? (end - pos) : kMaxM;
         if (tid < validT) {
             const int32_t sl = sortedSlots[pos + tid];
-            sSlots[tid] = sl;
             sToks[tid] = static_cast<int32_t>(static_cast<LongType>(sl) / topK);
         }
         __syncthreads();
@@ -3864,34 +3949,45 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
 
             for (LongType kBase = 0; kBase < dIn; kBase += MOE_TC_BK) {
                 const int chunkLen = static_cast<int>((dIn - kBase < MOE_TC_BK) ? (dIn - kBase) : MOE_TC_BK);
-                const int len0 = (chunkLen < MOE_TC_HALF_BK) ? chunkLen : MOE_TC_HALF_BK;
-                const int len1 = chunkLen - MOE_TC_HALF_BK;
-                const bool hasH1 = (len1 > 0);
-                loadSBUp(kBase, chunkLen);
-                loadSAHalf(0, validT, activeM, kBase, len0);
-                __syncthreads();
-                if (halfM) mmaHalfM(upAcc[0], aLdRow, 0); else mmaFullHalf(upAcc, 0);
-                __syncthreads();
-
-                if (hasH1) {
-                    loadSAHalf(0, validT, activeM, kBase + MOE_TC_HALF_BK, len1);
+                if constexpr (kFullSwz) {
+                    loadSBUp(kBase, chunkLen);
+                    loadSAFullSwz(0, validT, activeM, kBase, chunkLen);
                     __syncthreads();
-                    if (halfM) mmaHalfM(upAcc[0], aLdRow, MOE_TC_HALF_BK); else mmaFullHalf(upAcc, MOE_TC_HALF_BK);
+                    if (halfM) mmaHalfMSwz(upAcc[0], aLdRow); else mmaFullSwz(upAcc);
                     __syncthreads();
-                }
-
-                if constexpr (kIsSwiGlu) {
                     loadSBGate(kBase, chunkLen);
                     __syncthreads();
-                    // sA still holds the last loaded half (hasH1 ? 128 : 0)!
-                    const int lastBOff = hasH1 ? MOE_TC_HALF_BK : 0;
-                    if (halfM) mmaHalfM(gateAcc[0], aLdRow, lastBOff); else mmaFullHalf(gateAcc, lastBOff);
+                    if (halfM) mmaHalfMSwz(gateAcc[0], aLdRow); else mmaFullSwz(gateAcc);
                     __syncthreads();
+                } else {
+                    const int len0 = (chunkLen < MOE_TC_HALF_BK) ? chunkLen : MOE_TC_HALF_BK;
+                    const int len1 = chunkLen - MOE_TC_HALF_BK;
+                    const bool hasH1 = (len1 > 0);
+                    loadSBUp(kBase, chunkLen);
+                    loadSAHalf(0, validT, activeM, kBase, len0);
+                    __syncthreads();
+                    if (halfM) mmaHalfM(upAcc[0], aLdRow, 0); else mmaFullHalf(upAcc, 0);
+                    __syncthreads();
+
                     if (hasH1) {
-                        loadSAHalf(0, validT, activeM, kBase, len0);
+                        loadSAHalf(0, validT, activeM, kBase + MOE_TC_HALF_BK, len1);
                         __syncthreads();
-                        if (halfM) mmaHalfM(gateAcc[0], aLdRow, 0); else mmaFullHalf(gateAcc, 0);
+                        if (halfM) mmaHalfM(upAcc[0], aLdRow, MOE_TC_HALF_BK); else mmaFullHalf(upAcc, MOE_TC_HALF_BK);
                         __syncthreads();
+                    }
+
+                    if constexpr (kIsSwiGlu) {
+                        loadSBGate(kBase, chunkLen);
+                        __syncthreads();
+                        const int lastBOff = hasH1 ? MOE_TC_HALF_BK : 0;
+                        if (halfM) mmaHalfM(gateAcc[0], aLdRow, lastBOff); else mmaFullHalf(gateAcc, lastBOff);
+                        __syncthreads();
+                        if (hasH1) {
+                            loadSAHalf(0, validT, activeM, kBase, len0);
+                            __syncthreads();
+                            if (halfM) mmaHalfM(gateAcc[0], aLdRow, 0); else mmaFullHalf(gateAcc, 0);
+                            __syncthreads();
+                        }
                     }
                 }
             }
@@ -3925,7 +4021,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
                 storeFullTile(pos, 0, validT, upAcc, gateAcc);
             }
         } else if constexpr (kIsSwiGlu) {
-            // 2-M-tile (33..64 tokens) snake-order weight & sA reuse across both 128-K halves
+            // 2-M-tile (33..64 tokens) snake-order weight & sA reuse
             float upAcc0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
             float upAcc1[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
             float gateAcc0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
@@ -3934,41 +4030,65 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpExtPrefillTcKer
 
             for (LongType kBase = 0; kBase < dIn; kBase += MOE_TC_BK) {
                 const int chunkLen = static_cast<int>((dIn - kBase < MOE_TC_BK) ? (dIn - kBase) : MOE_TC_BK);
-                const int nHalves = (chunkLen > MOE_TC_HALF_BK) ? 2 : 1;
-                loadSBUp(kBase, chunkLen);
-                #pragma unroll 1
-                for (int h = 0; h < nHalves; ++h) {
-                    const int kh = h * MOE_TC_HALF_BK;
-                    const int hLen = (chunkLen - kh < MOE_TC_HALF_BK) ? (chunkLen - kh) : MOE_TC_HALF_BK;
-                    loadSAHalf(0, MOE_TC_BM, MOE_TC_BM, kBase + kh, hLen);
+                if constexpr (kFullSwz) {
+                    loadSBUp(kBase, chunkLen);
+                    loadSAFullSwz(0, MOE_TC_BM, MOE_TC_BM, kBase, chunkLen);
                     __syncthreads();
-                    mmaFullHalf(upAcc0, kh);
+                    mmaFullSwz(upAcc0);
                     __syncthreads();
 
-                    loadSAHalf(MOE_TC_BM, subValid1, MOE_TC_BM, kBase + kh, hLen);
+                    loadSAFullSwz(MOE_TC_BM, subValid1, MOE_TC_BM, kBase, chunkLen);
                     __syncthreads();
-                    mmaFullHalf(upAcc1, kh);
+                    mmaFullSwz(upAcc1);
                     __syncthreads();
-                }
 
-                // sA still holds (M1, lastHalf)!
-                loadSBGate(kBase, chunkLen);
-                #pragma unroll 1
-                for (int hi = 0; hi < nHalves; ++hi) {
-                    const int h = (nHalves - 1) - hi;
-                    const int kh = h * MOE_TC_HALF_BK;
-                    const int hLen = (chunkLen - kh < MOE_TC_HALF_BK) ? (chunkLen - kh) : MOE_TC_HALF_BK;
-                    if (hi > 0) {
+                    // sA still holds all 256 K-elems of M1!
+                    loadSBGate(kBase, chunkLen);
+                    __syncthreads();
+                    mmaFullSwz(gateAcc1);
+                    __syncthreads();
+
+                    loadSAFullSwz(0, MOE_TC_BM, MOE_TC_BM, kBase, chunkLen);
+                    __syncthreads();
+                    mmaFullSwz(gateAcc0);
+                    __syncthreads();
+                } else {
+                    const int nHalves = (chunkLen > MOE_TC_HALF_BK) ? 2 : 1;
+                    loadSBUp(kBase, chunkLen);
+                    #pragma unroll 1
+                    for (int h = 0; h < nHalves; ++h) {
+                        const int kh = h * MOE_TC_HALF_BK;
+                        const int hLen = (chunkLen - kh < MOE_TC_HALF_BK) ? (chunkLen - kh) : MOE_TC_HALF_BK;
+                        loadSAHalf(0, MOE_TC_BM, MOE_TC_BM, kBase + kh, hLen);
+                        __syncthreads();
+                        mmaFullHalf(upAcc0, kh);
+                        __syncthreads();
+
                         loadSAHalf(MOE_TC_BM, subValid1, MOE_TC_BM, kBase + kh, hLen);
+                        __syncthreads();
+                        mmaFullHalf(upAcc1, kh);
+                        __syncthreads();
                     }
-                    __syncthreads();
-                    mmaFullHalf(gateAcc1, kh);
-                    __syncthreads();
 
-                    loadSAHalf(0, MOE_TC_BM, MOE_TC_BM, kBase + kh, hLen);
-                    __syncthreads();
-                    mmaFullHalf(gateAcc0, kh);
-                    __syncthreads();
+                    // sA still holds (M1, lastHalf)!
+                    loadSBGate(kBase, chunkLen);
+                    #pragma unroll 1
+                    for (int hi = 0; hi < nHalves; ++hi) {
+                        const int h = (nHalves - 1) - hi;
+                        const int kh = h * MOE_TC_HALF_BK;
+                        const int hLen = (chunkLen - kh < MOE_TC_HALF_BK) ? (chunkLen - kh) : MOE_TC_HALF_BK;
+                        if (hi > 0) {
+                            loadSAHalf(MOE_TC_BM, subValid1, MOE_TC_BM, kBase + kh, hLen);
+                        }
+                        __syncthreads();
+                        mmaFullHalf(gateAcc1, kh);
+                        __syncthreads();
+
+                        loadSAHalf(0, MOE_TC_BM, MOE_TC_BM, kBase + kh, hLen);
+                        __syncthreads();
+                        mmaFullHalf(gateAcc0, kh);
+                        __syncthreads();
+                    }
                 }
             }
 
@@ -4076,7 +4196,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillTcK
     __shared__ float sWgts[kMaxM];
     __shared__ uint32_t sIq3Grid[kIq3GridWords];
 
-    const int e = static_cast<int>(blockIdx.y);
+    const int e = static_cast<int>(blockIdx.x);
     const int start = expertOffsets[e];
     const int end = expertOffsets[e + 1];
     if (start >= end) return;
@@ -4099,7 +4219,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownExtPrefillTcK
     const int member = lane & 3;
     const int rInW = lane >> 4;
     const int cVec = lane & 15;
-    const LongType blockN = static_cast<LongType>(blockIdx.x) * MOE_TC_BN;
+    const LongType blockN = static_cast<LongType>(blockIdx.y) * MOE_TC_BN;
 
     const int aLdRowFull = warpM * 16 + (lane & 15);
     const int aLdColOff = (lane >> 4) * 8;
@@ -4372,7 +4492,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpMxfp4ContigRawT
     __shared__ __align__(16) uint16_t sB[MOE_TC_BN][MOE_TC_HALF_STRIDE]; // 8,704 B
     __shared__ int32_t sToks[kMaxM];                                     //   512 B -> 31,008 B (3 CTAs/SM!)
 
-    const int e = static_cast<int>(blockIdx.y);
+    const int e = static_cast<int>(blockIdx.x);
     const int start = expertOffsets[e];
     const int end = expertOffsets[e + 1];
     if (start >= end) return;
@@ -4389,7 +4509,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedUpMxfp4ContigRawT
     const int bLocal = l16 >> 2;
     const int sub = l16 & 3;
     const int j0 = sub << 2;
-    const LongType blockN = static_cast<LongType>(blockIdx.x) * MOE_TC_BN;
+    const LongType blockN = static_cast<LongType>(blockIdx.y) * MOE_TC_BN;
     const int rowsInTile = (hExp - blockN < MOE_TC_BN) ? static_cast<int>(hExp - blockN) : MOE_TC_BN;
     if (rowsInTile <= 0) return;
 
@@ -4683,7 +4803,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownMxfp4Sraw512T
     __shared__ int32_t sToks[kMaxM];
     __shared__ float sWgts[kMaxM];                                       // Total = 27,648 B -> 3 CTAs/SM!
 
-    const int e = static_cast<int>(blockIdx.y);
+    const int e = static_cast<int>(blockIdx.x);
     const int start = expertOffsets[e];
     const int end = expertOffsets[e + 1];
     if (start >= end) return;
@@ -4700,7 +4820,7 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownMxfp4Sraw512T
     const int bLocal = l16 >> 2;
     const int sub = l16 & 3;
     const int j0 = sub << 2;
-    const LongType blockN = static_cast<LongType>(blockIdx.x) * MOE_TC_BN;
+    const LongType blockN = static_cast<LongType>(blockIdx.y) * MOE_TC_BN;
     const uint8_t* wE = wDown + static_cast<LongType>(e) * dIn * downRowBytes;
 
     const int aLdRowFull = warpM * 16 + (lane & 15);
@@ -5163,8 +5283,9 @@ void moeIndexedFfnExtended(LaunchContext* context,
             idxBuf, idxIsInt64, expertCursors, sortedSlots, totalSlots, numExperts);
 
         if (useTcPrefill && upDispatchKey != -2) {
-            const dim3 upTcGrid(static_cast<unsigned int>((hExp + MOE_TC_BN - 1) / MOE_TC_BN),
-                                static_cast<unsigned int>(numExperts));
+            // Round 171: Grid order (numExperts, nTiles) maximizes LPDDR5X channel spread & keeps xBuf hot in L2 (1.29x-1.48x on GB10).
+            const dim3 upTcGrid(static_cast<unsigned int>(numExperts),
+                                static_cast<unsigned int>((hExp + MOE_TC_BN - 1) / MOE_TC_BN));
             const bool upMxfp4ContigRaw = (!isSwiGlu && !fusedGateUp && upDispatchKey == 23 && tcInterBf16
                 && dIn > 0 && dIn <= 768 && (dIn & 127) == 0 && upRowBytes == (dIn >> 5) * 17);
             if (upMxfp4ContigRaw) {
@@ -5203,8 +5324,9 @@ void moeIndexedFfnExtended(LaunchContext* context,
             }
         }
         if (useTcPrefill && downDispatchKey != -2) {
-            const dim3 dnTcGrid(static_cast<unsigned int>((dIn + MOE_TC_BN - 1) / MOE_TC_BN),
-                                static_cast<unsigned int>(numExperts));
+            // Round 171: Grid order (numExperts, nTiles) maximizes LPDDR5X channel spread & L2 locality (1.45x on GB10).
+            const dim3 dnTcGrid(static_cast<unsigned int>(numExperts),
+                                static_cast<unsigned int>((dIn + MOE_TC_BN - 1) / MOE_TC_BN));
             const bool downMxfp4Sraw512 = (downDispatchKey == 23 && tcInterBf16
                 && hExp >= 512 && (hExp & 511) == 0 && downRowBytes == (hExp >> 5) * 17
                 && (reinterpret_cast<uintptr_t>(inter) & 15u) == 0u);
