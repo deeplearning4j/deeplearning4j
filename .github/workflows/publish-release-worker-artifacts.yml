@@ -231,8 +231,19 @@ jobs:
                 },
               ),
             ]);
-            const candidates = artifacts
-              .filter((artifact) => !artifact.expired && matcher.test(artifact.name))
+            const latestByName = new Map();
+            const countByName = new Map();
+            for (const artifact of artifacts) {
+              if (artifact.expired || !matcher.test(artifact.name)) {
+                continue;
+              }
+              countByName.set(artifact.name, (countByName.get(artifact.name) || 0) + 1);
+              const existing = latestByName.get(artifact.name);
+              if (!existing || Number(artifact.id) > Number(existing.id)) {
+                latestByName.set(artifact.name, artifact);
+              }
+            }
+            const candidates = Array.from(latestByName.values())
               .sort((left, right) => left.name.localeCompare(right.name));
             const previousCount = rows.length;
             for (const artifact of candidates) {
@@ -259,6 +270,8 @@ jobs:
               rows.push({
                 sourceRunId: String(runId),
                 name: artifact.name,
+                artifactId: String(artifact.id),
+                hasDuplicateName: (countByName.get(artifact.name) || 0) > 1,
                 sourceJobId: String(sourceJob.id),
                 sourceSha: sourceJob.head_sha,
               });
@@ -301,13 +314,29 @@ jobs:
           python3 - <<'PY'
           import json, os, pathlib, subprocess
           root = pathlib.Path(os.environ['GITHUB_WORKSPACE']) / '.release-worker-recovery'
+          repo = os.environ['GITHUB_REPOSITORY']
           for item in json.loads(os.environ['VERIFIED_ARTIFACTS']):
               name = item['name']
               if pathlib.Path(name).name != name or not name.startswith('release-worker-'):
                   raise ValueError('Invalid artifact name')
-              subprocess.run(['gh', 'run', 'download', item['sourceRunId'],
-                              '--repo', os.environ['GITHUB_REPOSITORY'], '--name', name,
-                              '--dir', str(root / name)], check=True)
+              dest = root / name
+              if item.get('hasDuplicateName') and item.get('artifactId'):
+                  dest.mkdir(parents=True, exist_ok=True)
+                  zip_path = root / f"{name}.zip"
+                  try:
+                      with open(zip_path, 'wb') as out:
+                          subprocess.run(
+                              ['gh', 'api', f"/repos/{repo}/actions/artifacts/{item['artifactId']}/zip"],
+                              stdout=out, check=True,
+                          )
+                      subprocess.run(['unzip', '-oq', str(zip_path), '-d', str(dest)], check=True)
+                  finally:
+                      if zip_path.exists():
+                          zip_path.unlink()
+              else:
+                  subprocess.run(['gh', 'run', 'download', item['sourceRunId'],
+                                  '--repo', repo, '--name', name,
+                                  '--dir', str(dest)], check=True)
           PY
       - name: Inspect staged worker artifact
         id: staged
