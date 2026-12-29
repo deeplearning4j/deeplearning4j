@@ -962,12 +962,13 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
                 }
 
                 if (fullTile) {
+                    // Round 163b: 2-block simultaneous wave with disjoint pLo/pHi lifetimes (pHi = aBase0 + kBase + elem0 + 32)
+                    // and zero extra loop pointer regs, eliminating sm_121 STACK:8 and keeping <bf16,bf16,4>/<ff,4> STACK:0.
                     auto accumBlockFull = [&](uint4 hdr, uint32_t q4, long long kBase) {
                         AccT dSc0, dMin0, dSc1, dMin1;
                         qmmDecodeQ4KHeaderUint4<AccT>(hdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
-                        const ActT* pLo = aBase0 + kBase + elem0;
-                        const ActT* pHi = aBase0 + kBase + elem1;
                         {
+                            const ActT* pLo = aBase0 + kBase + elem0;
                             const AccT qLo0 = static_cast<AccT>(q4 & 0x0Fu);
                             const AccT qLo1 = static_cast<AccT>((q4 >> 8) & 0x0Fu);
                             const AccT qLo2 = static_cast<AccT>((q4 >> 16) & 0x0Fu);
@@ -983,6 +984,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
                             }
                         }
                         {
+                            const ActT* pHi = aBase0 + kBase + elem0 + 32;
                             const AccT qHi0 = static_cast<AccT>((q4 >> 4) & 0x0Fu);
                             const AccT qHi1 = static_cast<AccT>((q4 >> 12) & 0x0Fu);
                             const AccT qHi2 = static_cast<AccT>((q4 >> 20) & 0x0Fu);
