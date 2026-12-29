@@ -2126,6 +2126,22 @@ DECLARE_CUSTOM_OP(dsa_lightning_indexer, 6, 2, false, -2, -2);
 #endif
 
 /**
+ * qsa_block_indexer — fused Qwen4 QSA compressed-key block indexer (raw K-cache update +
+ * active-prefix block mean pooling + optional RMSNorm + group-start RoPE + ReLU(Q@K_pooled^T)/sqrt(D) +
+ * exact causal top-K block selection + direct token-level mask expansion with unfinished tail).
+ * Inputs: 0 idxQ [B, Tq, H_idx, D_idx], 1 kRaw [B, Tq, D_idx], 2 kNormWeight [D_idx or 1],
+ *         3 pastQsaKCache [B, Tk, D_idx], 4 causalMask [1 or B, 1, Tq, Tk],
+ *         5 cachePosition [] (INT32/INT64), 6 positionOffset [] (INT32/INT64).
+ * Outputs: 0 qsaKCacheOut ([B, Tk, D_idx] or [1] when inPlaceCache=1), 1 effectiveMask [B, 1, Tq, Tk] (FLOAT32).
+ * I args: 0 topKBlocks, 1 inPlaceCache (0|1), 2 compressRatio (>=1), 3 ropeType (0=NEOX,1=NORM,-1=off),
+ *         4 rotaryDim, 5 hasKNorm (0|1).
+ * T args: 0 scale (1/sqrt(D_idx)), 1 maskFill (-1e9), 2 ropeFreqBase, 3 normEps.
+ */
+#if NOT_EXCLUDED(OP_qsa_block_indexer)
+DECLARE_CUSTOM_OP(qsa_block_indexer, 7, 2, false, -2, -2);
+#endif
+
+/**
  * gdp_prepare_inputs - Fused NemoChonk Gated Delta Product (GDP) pre-recurrence preparation
  *
  * Slices causalConv1d output [B, L, H*D_k + r*H*D_k + r*H*D_v], L2-normalizes Q and K,

@@ -26,6 +26,7 @@
 #include <graph/kernelspec/GgmlBlockDecodeTemplates.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/moe_routing.h>
+#include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <system/Environment.h>
 #include <system/type_boilerplate.h>
 
@@ -1049,6 +1050,201 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
 
     NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask},
                                 {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: qsaBlockIndexer (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArray* kNormWeight,
+                     NDArray* pastQsaKCache, NDArray* causalMask, NDArray* cachePosition,
+                     NDArray* positionOffset, NDArray* qsaKCacheOut, NDArray* effectiveMask,
+                     int topKBlocks, int compressRatio, int ropeType, int rotaryDim,
+                     bool hasKNorm, float scale, float maskFill, float ropeFreqBase, float normEps) {
+    (void)context;
+    const LongType B = idxQ->sizeAt(0);
+    const LongType Tq = idxQ->sizeAt(1);
+    const LongType Hidx = idxQ->sizeAt(2);
+    const LongType Didx = idxQ->sizeAt(3);
+    const LongType Tk = pastQsaKCache->sizeAt(1);
+    if (B <= 0 || Tq <= 0 || Tk <= 0) return;
+
+    const int C = compressRatio > 0 ? compressRatio : 1;
+    const LongType nBlocks = (Tk + C - 1) / C;
+    const int kEff = static_cast<int>(std::min<LongType>(nBlocks, static_cast<LongType>(topKBlocks)));
+
+    NDArray::preparePrimaryUse({qsaKCacheOut, effectiveMask},
+                               {idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
+
+    const LongType cachePos = (cachePosition->dataType() == DataType::INT64)
+        ? static_cast<const LongType*>(cachePosition->buffer())[0]
+        : static_cast<LongType>(static_cast<const int32_t*>(cachePosition->buffer())[0]);
+    const LongType posOff = (positionOffset->dataType() == DataType::INT64)
+        ? static_cast<const LongType*>(positionOffset->buffer())[0]
+        : static_cast<LongType>(static_cast<const int32_t*>(positionOffset->buffer())[0]);
+
+    const void* qBuf = idxQ->buffer();
+    const void* kRawBuf = kRaw->buffer();
+    const void* kNormBuf = kNormWeight->buffer();
+    const void* pastBuf = pastQsaKCache->buffer();
+    const float* maskBuf = static_cast<const float*>(causalMask->buffer());
+    void* kOutBuf = qsaKCacheOut->buffer();
+    float* effOutBuf = static_cast<float*>(effectiveMask->buffer());
+
+    const DataType qDt = idxQ->dataType();
+    const DataType kRawDt = kRaw->dataType();
+    const DataType kNormDt = kNormWeight->dataType();
+    const DataType pastDt = pastQsaKCache->dataType();
+    const DataType kOutDt = qsaKCacheOut->dataType();
+    const bool maskHasBatch = (causalMask->sizeAt(0) == B);
+
+    // 1. Update raw QSA K-cache (in-place fast path writes only [cachePos, cachePos + Tq))
+    if (pastBuf == kOutBuf && pastDt == kOutDt) {
+        const LongType kBegin = cachePos > 0 ? cachePos : 0;
+        const LongType kEnd = (cachePos + Tq) < Tk ? (cachePos + Tq) : Tk;
+        for (LongType bi = 0; bi < B; ++bi) {
+            for (LongType k = kBegin; k < kEnd; ++k) {
+                for (LongType d = 0; d < Didx; ++d) {
+                    const float val = moeCpuReadF(kRawBuf, kRawDt, ((bi * Tq + (k - cachePos)) * Didx) + d);
+                    moeCpuWriteF(kOutBuf, kOutDt, ((bi * Tk + k) * Didx) + d, val);
+                }
+            }
+        }
+    } else {
+        for (LongType bi = 0; bi < B; ++bi) {
+            for (LongType k = 0; k < Tk; ++k) {
+                const bool isNew = (k >= cachePos && k < cachePos + Tq);
+                for (LongType d = 0; d < Didx; ++d) {
+                    const float val = isNew
+                        ? moeCpuReadF(kRawBuf, kRawDt, ((bi * Tq + (k - cachePos)) * Didx) + d)
+                        : moeCpuReadF(pastBuf, pastDt, ((bi * Tk + k) * Didx) + d);
+                    moeCpuWriteF(kOutBuf, kOutDt, ((bi * Tk + k) * Didx) + d, val);
+                }
+            }
+        }
+    }
+
+    const LongType maxQPos = posOff + Tq - 1;
+    const LongType maxVis = (maxQPos >= 0) ? std::min<LongType>(nBlocks, (maxQPos + 1) / C) : 0;
+    const bool needScore = (topKBlocks > 0) && (maxVis > static_cast<LongType>(kEff));
+
+    // 2. Pool + optional k_norm + optional RoPE ONLY over active visible blocks [0 .. maxVis)
+    std::vector<float> kPooled;
+    if (needScore) {
+        kPooled.resize(static_cast<size_t>(B * maxVis * Didx));
+        const LongType effRot = (ropeType >= 0 && rotaryDim > 0) ? std::min<LongType>(rotaryDim, Didx) : 0;
+        const LongType halfRot = effRot / 2;
+        const float invC = 1.0f / static_cast<float>(C);
+        const float scaleF = static_cast<float>(C);
+        const float widthF = static_cast<float>(rotaryDim);
+        std::vector<float> gamma(static_cast<size_t>(Didx), 1.0f);
+        if (hasKNorm) {
+            for (LongType d = 0; d < Didx; ++d) gamma[static_cast<size_t>(d)] = moeCpuReadF(kNormBuf, kNormDt, d);
+        }
+        const LongType totalBlk = B * maxVis;
+        moeRunSpinOrParallel_(totalBlk, totalBlk * C * Didx, [&](LongType start, LongType stop) {
+            std::vector<float> tmp(static_cast<size_t>(Didx));
+            for (LongType bb = start; bb < stop; ++bb) {
+                const LongType bi = bb / maxVis;
+                const LongType blk = bb % maxVis;
+                float sumSq = 0.0f;
+                for (LongType d = 0; d < Didx; ++d) {
+                    float acc = 0.0f;
+                    for (int c = 0; c < C; ++c) {
+                        const LongType kIdx = blk * C + c;
+                        if (kIdx < Tk) {
+                            acc += moeCpuReadF(kOutBuf, kOutDt, (bi * Tk + kIdx) * Didx + d);
+                        }
+                    }
+                    const float m = acc * invC;
+                    tmp[static_cast<size_t>(d)] = m;
+                    sumSq += m * m;
+                }
+                if (hasKNorm) {
+                    const float invRms = 1.0f / std::sqrt(sumSq / static_cast<float>(Didx) + normEps);
+                    for (LongType d = 0; d < Didx; ++d) {
+                        tmp[static_cast<size_t>(d)] = tmp[static_cast<size_t>(d)] * invRms * gamma[static_cast<size_t>(d)];
+                    }
+                }
+                float* dst = kPooled.data() + bb * Didx;
+                if (halfRot > 0) {
+                    const float pos = static_cast<float>(blk);
+                    for (LongType p = 0; p < halfRot; ++p) {
+                        const LongType first = (ropeType == 1) ? (2 * p) : p;
+                        const LongType second = (ropeType == 1) ? (2 * p + 1) : (p + halfRot);
+                        const float theta = pos * ropeInverseFrequency<float>(ropeFreqBase, scaleF, static_cast<float>(p), widthF);
+                        float outFirst = 0.0f, outSecond = 0.0f;
+                        ropeRotatePair<float>(tmp[static_cast<size_t>(first)], tmp[static_cast<size_t>(second)],
+                                              std::cos(theta), std::sin(theta), outFirst, outSecond);
+                        dst[first] = outFirst;
+                        dst[second] = outSecond;
+                    }
+                }
+                for (LongType d = 2 * halfRot; d < Didx; ++d) {
+                    dst[d] = tmp[static_cast<size_t>(d)];
+                }
+            }
+        });
+    }
+
+    // 3. Score visible blocks, select exact top-kEff threshold, expand directly to token-level mask
+    const LongType totalQ = B * Tq;
+    moeRunSpinOrParallel_(totalQ, totalQ * (needScore ? maxVis * Hidx * Didx : Tk), [&](LongType start, LongType stop) {
+        std::vector<float> scores;
+        std::vector<float> scratch;
+        if (needScore) {
+            scores.resize(static_cast<size_t>(maxVis));
+            scratch.resize(static_cast<size_t>(maxVis));
+        }
+        for (LongType bq = start; bq < stop; ++bq) {
+            const LongType bi = bq / Tq;
+            const LongType q = bq % Tq;
+            const LongType mBase = ((maskHasBatch ? bi : 0) * Tq + q) * Tk;
+            float* outRow = effOutBuf + bq * Tk;
+            if (topKBlocks <= 0) {
+                std::memcpy(outRow, maskBuf + mBase, static_cast<size_t>(Tk) * sizeof(float));
+                continue;
+            }
+            const LongType qPos = posOff + q;
+            const LongType nVis = (qPos >= 0) ? std::min<LongType>(nBlocks, (qPos + 1) / C) : 0;
+            if (nVis <= static_cast<LongType>(kEff)) {
+                for (LongType kv = 0; kv < Tk; ++kv) {
+                    outRow[kv] = (kv <= qPos) ? maskBuf[mBase + kv] : maskFill;
+                }
+                continue;
+            }
+            const float* kPoolBatch = kPooled.data() + (bi * maxVis) * Didx;
+            for (LongType blk = 0; blk < nVis; ++blk) {
+                float s = 0.0f;
+                const float* kPtr = kPoolBatch + blk * Didx;
+                for (LongType h = 0; h < Hidx; ++h) {
+                    const LongType qOff = (bq * Hidx + h) * Didx;
+                    float dot = 0.0f;
+                    for (LongType d = 0; d < Didx; ++d) {
+                        dot += moeCpuReadF(qBuf, qDt, qOff + d) * kPtr[d];
+                    }
+                    if (dot > 0.0f) s += dot;
+                }
+                const float val = s * scale;
+                scores[static_cast<size_t>(blk)] = val;
+                scratch[static_cast<size_t>(blk)] = val;
+            }
+            std::nth_element(scratch.begin(), scratch.begin() + (kEff - 1), scratch.begin() + nVis,
+                             std::greater<float>());
+            const float kthVal = scratch[static_cast<size_t>(kEff - 1)];
+            for (LongType kv = 0; kv < Tk; ++kv) {
+                if (kv > qPos) {
+                    outRow[kv] = maskFill;
+                } else {
+                    const LongType blk = kv / C;
+                    const bool keep = (blk >= nVis) || (scores[static_cast<size_t>(blk)] >= kthVal);
+                    outRow[kv] = keep ? maskBuf[mBase + kv] : maskFill;
+                }
+            }
+        }
+    });
+
+    NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask},
+                                {idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
 }
 
 //////////////////////////////////////////////////////////////////////////////

@@ -825,6 +825,109 @@ DECLARE_SHAPE_FN(dsa_lightning_indexer) {
 }
 #endif
 
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_qsa_block_indexer)
+CUSTOM_OP_IMPL(qsa_block_indexer, 7, 2, false, -2, -2) {
+    auto qIn = INPUT_VARIABLE(0);
+    auto kRawIn = INPUT_VARIABLE(1);
+    auto kNormIn = INPUT_VARIABLE(2);
+    auto pastIn = INPUT_VARIABLE(3);
+    auto maskIn = INPUT_VARIABLE(4);
+    auto cachePosIn = INPUT_VARIABLE(5);
+    auto posOffIn = INPUT_VARIABLE(6);
+    auto kOut = OUTPUT_VARIABLE(0);
+    auto effOut = OUTPUT_VARIABLE(1);
+
+    const int topKBlocks = block.numI() > 0 ? static_cast<int>(INT_ARG(0)) : 0;
+    const bool inPlaceCache = block.numI() > 1 && INT_ARG(1) == 1;
+    const int compressRatio = block.numI() > 2 && INT_ARG(2) > 0 ? static_cast<int>(INT_ARG(2)) : 1;
+    const int ropeType = block.numI() > 3 ? static_cast<int>(INT_ARG(3)) : -1;
+    const int rotaryDim = block.numI() > 4 ? static_cast<int>(INT_ARG(4)) : 0;
+    const bool hasKNorm = block.numI() > 5 && INT_ARG(5) != 0;
+
+    const float scale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
+    const float maskFill = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : -1.0e9f;
+    const float ropeFreqBase = block.numT() > 2 ? static_cast<float>(T_ARG(2)) : 10000.0f;
+    const float normEps = block.numT() > 3 ? static_cast<float>(T_ARG(3)) : 1.0e-6f;
+
+    REQUIRE_TRUE(qIn->rankOf() == 4 && kRawIn->rankOf() == 3 &&
+                     pastIn->rankOf() == 3 && maskIn->rankOf() == 4,
+                 0, "qsa_block_indexer: invalid input ranks");
+    REQUIRE_TRUE(cachePosIn->dataType() == DataType::INT32 || cachePosIn->dataType() == DataType::INT64, 0,
+                 "qsa_block_indexer: cachePosition must be INT32 or INT64");
+    REQUIRE_TRUE(posOffIn->dataType() == DataType::INT32 || posOffIn->dataType() == DataType::INT64, 0,
+                 "qsa_block_indexer: positionOffset must be INT32 or INT64");
+
+    bool ownQ = false, ownK = false, ownKNorm = false, ownPast = false, ownMask = false, ownCachePos = false, ownPosOff = false;
+    NDArray* q = llmCompatMakeContig(qIn, ownQ);
+    NDArray* kRaw = llmCompatMakeContig(kRawIn, ownK);
+    NDArray* kNorm = llmCompatMakeContig(kNormIn, ownKNorm);
+    NDArray* past = llmCompatMakeContig(pastIn, ownPast);
+    REQUIRE_TRUE(!inPlaceCache || !ownPast, 0,
+                 "qsa_block_indexer: inPlaceCache=1 requires contiguous C-order pastQsaKCache");
+    NDArray* mask = llmCompatMakeContig(maskIn, ownMask);
+    if (mask->dataType() != DataType::FLOAT32) {
+        NDArray* castMask = mask->cast(DataType::FLOAT32);
+        if (ownMask) MmulHelper::deleteTemporary(mask);
+        mask = castMask;
+        ownMask = true;
+    }
+    NDArray* cachePos = llmCompatMakeContig(cachePosIn, ownCachePos);
+    NDArray* posOff = llmCompatMakeContig(posOffIn, ownPosOff);
+
+    helpers::qsaBlockIndexer(block.launchContext(), q, kRaw, kNorm, past, mask, cachePos, posOff,
+                             inPlaceCache ? past : kOut, effOut,
+                             topKBlocks, compressRatio, ropeType, rotaryDim, hasKNorm,
+                             scale, maskFill, ropeFreqBase, normEps);
+
+    if (ownPosOff) MmulHelper::deleteTemporary(posOff);
+    if (ownCachePos) MmulHelper::deleteTemporary(cachePos);
+    if (ownMask) MmulHelper::deleteTemporary(mask);
+    if (ownPast) MmulHelper::deleteTemporary(past);
+    if (ownKNorm) MmulHelper::deleteTemporary(kNorm);
+    if (ownK) MmulHelper::deleteTemporary(kRaw);
+    if (ownQ) MmulHelper::deleteTemporary(q);
+    return Status::OK;
+}
+
+DECLARE_TYPES(qsa_block_indexer) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedInputTypes(3, {ALL_FLOATS})
+        ->setAllowedInputTypes(4, {ALL_FLOATS})
+        ->setAllowedInputTypes(5, {INT32, INT64})
+        ->setAllowedInputTypes(6, {INT32, INT64})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->setAllowedOutputTypes(1, {FLOAT32})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+    // Round 174: When iArg(1) == 1 (inPlaceCache), input 3 (past_qsa_k_cache [B, Tk, Didx]) is
+    // updated directly in place at [cachePos .. cachePos + Tq) — caller-owned state like KV caches.
+    getOpDescriptor()->addInputWrites({3}, {{3, 3}, {5, 0}});
+    getOpDescriptor()->setInputWritesArgumentGate(1, 1);
+    getOpDescriptor()->addCallerOwnedStateWrite(7, {3});
+}
+
+DECLARE_SHAPE_FN(qsa_block_indexer) {
+    auto qShape = inputShape->at(0);
+    auto pastShape = inputShape->at(3);
+    const LongType B = shape::sizeAt(qShape, 0);
+    const LongType Tq = shape::sizeAt(qShape, 1);
+    const LongType Tk = shape::sizeAt(pastShape, 1);
+    const LongType Didx = shape::sizeAt(pastShape, 2);
+    const bool inPlaceCache = block.numI() > 1 && INT_ARG(1) == 1;
+    auto kOutShape = inPlaceCache
+        ? ConstantShapeHelper::getInstance().createShapeInfo(
+            ArrayOptions::dataType(pastShape), 'c', {1})
+        : ConstantShapeHelper::getInstance().createShapeInfo(
+            ArrayOptions::dataType(pastShape), 'c', {B, Tk, Didx});
+    auto effShape = ConstantShapeHelper::getInstance().createShapeInfo(
+        DataType::FLOAT32, 'c', {B, 1, Tq, Tk});
+    return SHAPELIST(kOutShape, effShape);
+}
+#endif
+
 #if NOT_EXCLUDED(OP_gdp_prepare_inputs)
 CUSTOM_OP_IMPL(gdp_prepare_inputs, 5, 5, false, -2, -2) {
     auto convIn = INPUT_VARIABLE(0);

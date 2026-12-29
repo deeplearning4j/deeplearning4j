@@ -559,6 +559,25 @@ bool registerMORows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
+#if NOT_EXCLUDED(OP_qsa_block_indexer)
+  require(KernelSpecBuilder("qsa_block_indexer")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(7)
+              .iArgDefault("topKBlocks", 0, 2)
+              .iArgDefault("inPlaceCache", 1, 0)
+              .iArgDefault("compressRatio", 2, 2)
+              .iArgDefault("ropeType", 3, 0)
+              .iArgDefault("rotaryDim", 4, 4)
+              .iArgDefault("hasKNorm", 5, 1)
+              .sampleTArgs({0.5, -1.0e9, 10000.0, 1.0e-6})
+              .sampleInputShapes({{1, 2, 2, 4}, {1, 2, 4}, {4}, {1, 4, 4}, {1, 1, 2, 4}, {}, {}})
+              .literalIntInput(5, {0}, DataType::INT64, {})
+              .literalIntInput(6, {0}, DataType::INT64, {})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_gdp_prepare_inputs)
   require(KernelSpecBuilder("gdp_prepare_inputs")
               .category(KernelCategory::FUSED_LLM)

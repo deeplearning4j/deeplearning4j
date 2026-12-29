@@ -3081,6 +3081,167 @@ public class TestQwen4OpsAndArchitecture {
         assertTrue(maxNormErr < 1e-5, "BF16 packed-u32 qsa_k_norm maxErr=" + maxNormErr);
     }
 
+    @Test
+    @DisplayName("Round 174: Fused qsa_block_indexer matches unfused reference (Qwen4 H=4/D=128/C=4, short-circuit, RoPE NEOX/NORM, fallback, in-place)")
+    public void testRound174QsaBlockIndexerParityAndInPlaceCache() {
+        Nd4j.getRandom().setSeed(174174L);
+        final float negLarge = -1e9f;
+        final float ropeFreqBase = 10000000.0f;
+        final float normEps = 1e-6f;
+
+        // Case 1: Qwen4 exact geometry (H=4, D=128, C=4, rotaryDim=64, ropeType=0 NEOX, hasKNorm=1)
+        // active scoring (posOff=40, Tq=14 -> nVis=10..13 > topKBlocks=6) AND unfinished tail!
+        verifyQsaBlockIndexerCase(1, 14, 4, 128, 80, 40, 40, 6, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, false);
+        // Case 2: Same Qwen4 geometry with inPlaceCache=1 (bounded write [0 .. cachePos + Tq))
+        verifyQsaBlockIndexerCase(1, 14, 4, 128, 80, 40, 40, 6, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, true);
+        // Case 3: Exact short-circuit (nVis <= topKBlocks: posOff=0, Tq=12, topKBlocks=8 -> nVis=0..3 <= 8)
+        verifyQsaBlockIndexerCase(1, 12, 4, 128, 64, 0, 0, 8, 4, 0, 64, 1, negLarge, ropeFreqBase, normEps, false);
+        // Case 4: General fallback geometry (H=2, D=32, C=3, ropeType=1 NORM, hasKNorm=0, non-multiple Tk=50)
+        verifyQsaBlockIndexerCase(1, 9, 2, 32, 50, 27, 27, 4, 3, 1, 16, 0, negLarge, 10000.0f, normEps, false);
+    }
+
+    private static void verifyQsaBlockIndexerCase(
+            int B, int Tq, int Hidx, int Didx, int Tk, long cachePosVal, long posOffVal,
+            int topKBlocks, int C, int ropeType, int rotaryDim, int hasKNorm,
+            float negLarge, float ropeFreqBase, float normEps, boolean inPlace) {
+        final float scale = (float) (1.0 / Math.sqrt((double) Didx));
+        INDArray qIdx = Nd4j.randn(DataType.FLOAT, B, Tq, Hidx, Didx).muli(0.4f).castTo(DataType.BFLOAT16);
+        INDArray kRaw = Nd4j.randn(DataType.FLOAT, B, Tq, Didx).muli(0.4f).castTo(DataType.BFLOAT16);
+        INDArray kNormW = hasKNorm != 0
+                ? Nd4j.randn(DataType.FLOAT, Didx).muli(0.2f).addi(1.0f)
+                : Nd4j.ones(DataType.FLOAT, 1);
+        INDArray pastK = Nd4j.randn(DataType.FLOAT, B, Tk, Didx).muli(0.4f).castTo(DataType.BFLOAT16);
+        INDArray causalMask = Nd4j.zeros(DataType.FLOAT, B, 1, Tq, Tk);
+        for (int b = 0; b < B; b++) {
+            for (int q = 0; q < Tq; q++) {
+                long qPos = posOffVal + q;
+                for (int kv = 0; kv < Tk; kv++) {
+                    if (kv > qPos) {
+                        causalMask.putScalar(new long[]{b, 0, q, kv}, negLarge);
+                    }
+                }
+            }
+        }
+        INDArray cachePos = Nd4j.scalar(DataType.INT64, cachePosVal);
+        INDArray posOff = Nd4j.scalar(DataType.INT64, posOffVal);
+
+        // Reference computation in FP32 matching unfused Qwen4Architecture.buildQsaSparseMask
+        float[] refPast = pastK.castTo(DataType.FLOAT).data().asFloat();
+        float[] refKRaw = kRaw.castTo(DataType.FLOAT).data().asFloat();
+        float[] refQ = qIdx.castTo(DataType.FLOAT).data().asFloat();
+        float[] refKNorm = kNormW.data().asFloat();
+        float[] refMask = causalMask.data().asFloat();
+
+        float[] fullK = new float[B * Tk * Didx];
+        for (int b = 0; b < B; b++) {
+            for (int k = 0; k < Tk; k++) {
+                boolean isNew = (k >= cachePosVal && k < cachePosVal + Tq);
+                for (int d = 0; d < Didx; d++) {
+                    fullK[(b * Tk + k) * Didx + d] = isNew
+                            ? refKRaw[(int) ((b * Tq + (k - cachePosVal)) * Didx + d)]
+                            : refPast[(b * Tk + k) * Didx + d];
+                }
+            }
+        }
+        int nBlocks = (Tk + C - 1) / C;
+        int kEff = Math.min(nBlocks, topKBlocks);
+        float[] kPooled = new float[B * nBlocks * Didx];
+        int halfRot = (ropeType >= 0 && rotaryDim > 0) ? Math.min(rotaryDim, Didx) / 2 : 0;
+        for (int b = 0; b < B; b++) {
+            for (int blk = 0; blk < nBlocks; blk++) {
+                float[] m = new float[Didx];
+                float sq = 0.0f;
+                for (int d = 0; d < Didx; d++) {
+                    float acc = 0.0f;
+                    for (int c = 0; c < C; c++) {
+                        int kIdx = blk * C + c;
+                        if (kIdx < Tk) acc += fullK[(b * Tk + kIdx) * Didx + d];
+                    }
+                    m[d] = acc / (float) C;
+                    sq += m[d] * m[d];
+                }
+                if (hasKNorm != 0) {
+                    float inv = 1.0f / (float) Math.sqrt(sq / (float) Didx + normEps);
+                    for (int d = 0; d < Didx; d++) m[d] = m[d] * inv * refKNorm[d];
+                }
+                float[] rot = m.clone();
+                for (int p = 0; p < halfRot; p++) {
+                    int first = (ropeType == 1) ? (2 * p) : p;
+                    int second = (ropeType == 1) ? (2 * p + 1) : (p + halfRot);
+                    double invFreq = (double) C / Math.pow((double) ropeFreqBase, (2.0 * p) / (double) rotaryDim);
+                    float theta = (float) ((double) blk * invFreq);
+                    float cs = (float) Math.cos(theta), sn = (float) Math.sin(theta);
+                    rot[first] = m[first] * cs - m[second] * sn;
+                    rot[second] = m[first] * sn + m[second] * cs;
+                }
+                System.arraycopy(rot, 0, kPooled, (b * nBlocks + blk) * Didx, Didx);
+            }
+        }
+        float[] expMask = new float[B * Tq * Tk];
+        for (int b = 0; b < B; b++) {
+            for (int q = 0; q < Tq; q++) {
+                long qPos = posOffVal + q;
+                int nVis = qPos >= 0 ? (int) Math.min(nBlocks, (qPos + 1) / C) : 0;
+                float[] scores = new float[nBlocks];
+                for (int blk = 0; blk < nBlocks; blk++) {
+                    if (blk >= nVis) {
+                        scores[blk] = negLarge;
+                    } else {
+                        float s = 0.0f;
+                        for (int h = 0; h < Hidx; h++) {
+                            float dot = 0.0f;
+                            int qOff = ((b * Tq + q) * Hidx + h) * Didx;
+                            int kOff = (b * nBlocks + blk) * Didx;
+                            for (int d = 0; d < Didx; d++) dot += refQ[qOff + d] * kPooled[kOff + d];
+                            if (dot > 0.0f) s += dot;
+                        }
+                        scores[blk] = s * scale;
+                    }
+                }
+                float[] sorted = scores.clone();
+                java.util.Arrays.sort(sorted);
+                float thresh = sorted[nBlocks - kEff];
+                for (int kv = 0; kv < Tk; kv++) {
+                    int blk = kv / C;
+                    boolean sel = blk < nVis && scores[blk] >= thresh;
+                    long tailStart = ((qPos + 1) / C) * C;
+                    boolean tail = kv >= tailStart && kv <= qPos;
+                    boolean keep = sel || tail;
+                    expMask[(b * Tq + q) * Tk + kv] = keep ? refMask[(b * Tq + q) * Tk + kv] : negLarge;
+                }
+            }
+        }
+
+        INDArray pastInput = pastK.dup();
+        INDArray[] outs = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.QsaBlockIndexer(
+                qIdx, kRaw, kNormW, pastInput, causalMask, cachePos, posOff,
+                topKBlocks, inPlace ? 1 : 0, C, ropeType, rotaryDim, hasKNorm,
+                scale, negLarge, ropeFreqBase, normEps));
+
+        // 1. Verify K-cache update (bit-exact)
+        float[] gotK = (inPlace ? pastInput : outs[0]).castTo(DataType.FLOAT).data().asFloat();
+        for (int i = 0; i < fullK.length; i++) {
+            assertEquals(fullK[i], gotK[i], 0.0f,
+                    "qsa_block_indexer cache mismatch (inPlace=" + inPlace + ") at idx=" + i);
+        }
+        // 2. Verify effective mask (exact within [0 .. checkEnd))
+        float[] gotMask = outs[1].data().asFloat();
+        int checkEnd = inPlace ? (int) Math.min(Tk, cachePosVal + Tq) : Tk;
+        int mismatches = 0;
+        for (int b = 0; b < B; b++) {
+            for (int q = 0; q < Tq; q++) {
+                for (int kv = 0; kv < checkEnd; kv++) {
+                    int idx = (b * Tq + q) * Tk + kv;
+                    if (Math.abs(gotMask[idx] - expMask[idx]) > 1e-3f) {
+                        mismatches++;
+                    }
+                }
+            }
+        }
+        assertEquals(0, mismatches,
+                "qsa_block_indexer mask mismatches (H=" + Hidx + ",D=" + Didx + ",C=" + C + ",inPlace=" + inPlace + ")");
+    }
+
     private static INDArray randBf16(long... shape) {
         return Nd4j.randn(DataType.FLOAT, shape).muli(0.05f).castTo(DataType.BFLOAT16);
     }

@@ -34,7 +34,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GroupedRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.HcCombine;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.HcGatedMean;
-import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.QsaBlockIndexer;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -1050,28 +1050,10 @@ public class Qwen4Architecture extends LLaMAArchitecture {
 
         SDVariable batchSize = sd.sizeAt(input, 0);
         SDVariable seqLen = sd.sizeAt(input, 1);
-        SDVariable kvLen = sd.sizeAt(qsaKeyCache, 1);
-        SDVariable one64 = sd.constant(Nd4j.scalar(DataType.INT64, 1L));
-        SDVariable zero64 = sd.constant(Nd4j.scalar(DataType.INT64, 0L));
         SDVariable idxHeadsConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) idxHeads));
         SDVariable idxDimConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) idxDim));
-        SDVariable cConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) compressRatio));
 
-        // 1. Update raw indexer key cache at [cachePosition .. cachePosition + seqLen)
-        SDVariable kvRange = sd.range(zero64, kvLen, one64, DataType.INT64); // [maxKvLen]
-        SDVariable relPos = kvRange.sub(cachePosition);
-        SDVariable isNew = sd.math.and(kvRange.gte(cachePosition), kvRange.lt(cachePosition.add(seqLen))); // [maxKvLen]
-        SDVariable maxRel = sd.math.max(seqLen.sub(one64), zero64);
-        SDVariable clampedRel = sd.math.min(sd.math.max(relPos, zero64), maxRel);
-        SDVariable gatheredNew = sd.gather("qsa_k_gathered_" + layerIdx, kRaw, clampedRel, 1); // [B, maxKvLen, idxDim]
-        gatheredNew = GGMLDTypePolicy.castTo(gatheredNew, "qsa_k_gathered_cast_" + layerIdx, qsaKeyCache.dataType());
-        SDVariable isNew3d = sd.reshape("qsa_k_isnew_" + layerIdx, isNew, sd.stack(0, one64, kvLen, one64));
-        SDVariable fullKRaw = sd.where(QSA_K_CACHE_OUT_PREFIX + layerIdx, gatheredNew, qsaKeyCache, isNew3d);
-        if (layerIdx < config.getNumLayers()) {
-            outputNames.add(QSA_K_CACHE_OUT_PREFIX + layerIdx);
-        }
-
-        // 2. Query norm + partial RoPE
+        // 1. Query norm + partial RoPE ([B, Sq, H_idx, D_idx])
         SDVariable qIdx = sd.reshape("qsa_q_4d_" + layerIdx, qIdxFlat,
                 sd.stack(0, batchSize, seqLen, idxHeadsConst, idxDimConst));
         INDArray idxQNorm = weights.get(prefix + ".indexer.q_norm.weight");
@@ -1085,102 +1067,29 @@ public class Qwen4Architecture extends LLaMAArchitecture {
                     config.getRopeType(), config.getRopeFreqBase(), 1.0, idxRotaryDim);
         }
 
-        // 3. Pool raw keys in blocks of compressRatio (pad right by C zeros then slice to nBlocks * C so nBlocks >= 1)
-        SDVariable nBlocks = sd.math.floorDiv(kvLen.add(cConst.sub(one64)), cConst);
-        SDVariable paddedLen = nBlocks.mul(cConst);
-        SDVariable zerosTail = sd.fill(sd.stack(0, batchSize, cConst, idxDimConst), fullKRaw.dataType(), 0.0);
-        SDVariable kPaddedFull = sd.concat("qsa_k_pad_cat_" + layerIdx, 1, fullKRaw, zerosTail);
-        SDVariable kPadded = sd.slice("qsa_k_pad_slice_" + layerIdx, kPaddedFull,
-                sd.stack(0, zero64, zero64, zero64),
-                sd.stack(0, batchSize, paddedLen, idxDimConst));
-
-        SDVariable kPooled;
-        if (compressRatio > 1) {
-            SDVariable kBlocks = sd.reshape("qsa_k_blocks_" + layerIdx, kPadded,
-                    sd.stack(0, batchSize, nBlocks, cConst, idxDimConst));
-            SDVariable kBlocksF = GGMLDTypePolicy.castForAccumulation(kBlocks, "qsa_k_blocks_f_" + layerIdx);
-            SDVariable kMean = kBlocksF.mean("qsa_k_mean_" + layerIdx, false, 2); // [B, nBlocks, idxDim]
-            kPooled = sd.reshape("qsa_k_pool_4d_" + layerIdx, kMean,
-                    sd.stack(0, batchSize, nBlocks, one64, idxDimConst));
-        } else {
-            kPooled = sd.reshape("qsa_k_pool_4d_" + layerIdx,
-                    GGMLDTypePolicy.castForAccumulation(kPadded, "qsa_k_blocks_f_" + layerIdx),
-                    sd.stack(0, batchSize, nBlocks, one64, idxDimConst));
-        }
+        // 2. Round 174: Fused QSA block indexer (raw K-cache update + active-prefix mean-pool +
+        // optional k_norm + group-start RoPE + ReLU(Q@K_pooled^T)/sqrt(D_idx) + exact causal top-K
+        // block selection + direct token-level mask expansion with unfinished tail).
         INDArray idxKNorm = weights.get(prefix + ".indexer.k_norm.weight");
-        if (idxKNorm != null) {
-            kPooled = applyHeadNorm(sd, kPooled, idxPrefix + "k_norm_" + layerIdx, idxKNorm, config.getLayerNormEpsilon());
-        }
-        if (config.isUseRotaryEmbeddings()) {
-            // Group-start position for block b is b * compressRatio; fusedRoPE uses invFreq = scale / base^(2i/d).
-            kPooled = sd.nn().fusedRoPE("qsa_k_rope_" + layerIdx, kPooled, zero64,
-                    config.getRopeType(), config.getRopeFreqBase(), (double) compressRatio, idxRotaryDim);
-        }
-
-        // 4. Score blocks: sum_h(relu(q_idx @ k_pooled^T)) / sqrt(idxDim) -> [B, Sq, nBlocks]
-        // Flatten [B, Sq, H_idx, D_idx] -> [B, Sq * H_idx, D_idx] so batched 3D matmul against
-        // [B, D_idx, nBlocks] needs no 4D head-broadcasting in libnd4j matmul.
-        SDVariable qIdx3d = sd.reshape("qsa_q_3d_" + layerIdx,
-                GGMLDTypePolicy.castForAccumulation(qIdx, "qsa_q_f_" + layerIdx),
-                sd.stack(0, batchSize, seqLen.mul(idxHeadsConst), idxDimConst)); // [B, Sq*H_idx, D_idx]
-        SDVariable kPooled3d = sd.reshape("qsa_k_3d_" + layerIdx,
-                GGMLDTypePolicy.castForAccumulation(kPooled, "qsa_k_f_" + layerIdx),
-                sd.stack(0, batchSize, nBlocks, idxDimConst))
-                .permute(0, 2, 1); // [B, D_idx, nBlocks]
-        SDVariable rawScores3d = sd.mmul("qsa_raw_scores_3d_" + layerIdx, qIdx3d, kPooled3d); // [B, Sq*H_idx, nBlocks]
-        SDVariable rawScores = sd.reshape("qsa_raw_scores_" + layerIdx, rawScores3d,
-                sd.stack(0, batchSize, seqLen, idxHeadsConst, nBlocks)); // [B, Sq, H_idx, nBlocks]
-        SDVariable blockScores = sd.nn.relu("qsa_relu_scores_" + layerIdx, rawScores, 0.0)
-                .sum("qsa_sum_scores_" + layerIdx, false, 2)
-                .mul("qsa_scaled_scores_" + layerIdx, 1.0 / Math.sqrt((double) idxDim)); // [B, Sq, nBlocks]
-
-        // 5. Causal block visibility: block b is visible iff b * C + (C - 1) <= qPos
-        SDVariable qRange = sd.range(zero64, seqLen, one64, DataType.INT64);
-        SDVariable qPos = sd.reshape("qsa_qpos_" + layerIdx, qRange.add(positionOffset),
-                sd.stack(0, one64, seqLen, one64)); // [1, Sq, 1]
-        SDVariable bRange = sd.reshape("qsa_brange_" + layerIdx,
-                sd.range(zero64, nBlocks, one64, DataType.INT64),
-                sd.stack(0, one64, one64, nBlocks)); // [1, 1, nBlocks]
-        SDVariable poolLast = bRange.mul(cConst).add(cConst.sub(one64));
-        SDVariable blockVisible = poolLast.lte(qPos); // [1, Sq, nBlocks]
-
+        int hasKNorm = idxKNorm != null ? 1 : 0;
+        SDVariable kNormVar = idxKNorm != null
+                ? sd.var(idxPrefix + "k_norm_" + layerIdx + ".weight", idxKNorm)
+                : sd.constant(Nd4j.ones(DataType.FLOAT, 1));
+        int ropeType = config.isUseRotaryEmbeddings() ? config.getRopeType() : -1;
+        int rotaryDim = config.isUseRotaryEmbeddings() ? idxRotaryDim : 0;
+        float scale = (float) (1.0 / Math.sqrt((double) idxDim));
         float negLarge = -1e9f;
-        SDVariable negFill = sd.constant(Nd4j.scalar(DataType.FLOAT, negLarge));
-        SDVariable maskedScores = sd.where("qsa_masked_scores_" + layerIdx, blockScores, negFill, blockVisible);
 
-        // 6. Top-K block selection with dynamic kEff = min(nBlocks, topKBlocks)
-        SDVariable topKConst = sd.constant(Nd4j.scalar(DataType.INT64, (long) topKBlocks));
-        SDVariable kEff = sd.math.min(nBlocks, topKConst).castTo(DataType.INT32);
-        SDVariable topVals = new TopK(sd, maskedScores, kEff, false).outputVariables()[0]; // [B, Sq, kEff]
-        SDVariable threshold = sd.min("qsa_threshold_" + layerIdx, topVals, true, -1); // [B, Sq, 1]
-        SDVariable selectedBlocks = sd.math.and(blockVisible, maskedScores.gte(threshold)); // [B, Sq, nBlocks]
-
-        // 7. Expand selected blocks to token positions and union with unfinished tail tokens
-        SDVariable selFloat = selectedBlocks.castTo(DataType.FLOAT);
-        SDVariable selTokens;
-        if (compressRatio > 1) {
-            SDVariable sel4d = sd.reshape("qsa_sel_4d_" + layerIdx, selFloat,
-                    sd.stack(0, batchSize, seqLen, nBlocks, one64));
-            SDVariable selExpanded = sd.tile("qsa_sel_tile_" + layerIdx, sel4d, 1, 1, 1, compressRatio);
-            SDVariable selFlat = sd.reshape("qsa_sel_flat_" + layerIdx, selExpanded,
-                    sd.stack(0, batchSize, seqLen, paddedLen));
-            selTokens = sd.slice("qsa_sel_slice_" + layerIdx, selFlat,
-                    sd.stack(0, zero64, zero64, zero64),
-                    sd.stack(0, batchSize, seqLen, kvLen)).gt(0.5);
-        } else {
-            selTokens = selFloat.gt(0.5);
+        SDVariable[] qsaOut = new QsaBlockIndexer(
+                sd, qIdx, kRaw, kNormVar, qsaKeyCache, causalMask, cachePosition, positionOffset,
+                topKBlocks, compressRatio, ropeType, rotaryDim, hasKNorm,
+                scale, negLarge, (float) config.getRopeFreqBase(), (float) config.getLayerNormEpsilon()
+        ).outputVariables();
+        sd.updateVariableNameAndReference(qsaOut[0], QSA_K_CACHE_OUT_PREFIX + layerIdx);
+        sd.updateVariableNameAndReference(qsaOut[1], "qsa_effective_mask_" + layerIdx);
+        if (layerIdx < config.getNumLayers()) {
+            outputNames.add(QSA_K_CACHE_OUT_PREFIX + layerIdx);
         }
-
-        // Unfinished tail: floor((qPos + 1) / C) * C <= kvPos <= qPos
-        SDVariable kvPos3d = sd.reshape("qsa_kvpos_" + layerIdx, kvRange, sd.stack(0, one64, one64, kvLen));
-        SDVariable tailStart = sd.math.floorDiv(qPos.add(one64), cConst).mul(cConst);
-        SDVariable isTail = sd.math.and(kvPos3d.gte(tailStart), kvPos3d.lte(qPos));
-
-        SDVariable keepToken = sd.math.or(selTokens, isTail); // [B, Sq, kvLen]
-        SDVariable keepToken4d = sd.reshape("qsa_keep_4d_" + layerIdx, keepToken,
-                sd.stack(0, batchSize, one64, seqLen, kvLen));
-
-        SDVariable maskFill = sd.constant(Nd4j.scalar(causalMask.dataType(), negLarge));
-        return sd.where("qsa_effective_mask_" + layerIdx, causalMask, maskFill, keepToken4d);
+        return qsaOut[1];
     }
 }

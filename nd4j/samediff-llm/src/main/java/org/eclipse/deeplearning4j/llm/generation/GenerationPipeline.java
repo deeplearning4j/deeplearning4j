@@ -9545,7 +9545,13 @@ public class GenerationPipeline implements AutoCloseable {
         }
         int enabled = 0;
         for (SameDiffOp op : sd.getOps().values()) {
-            if (op == null || op.getOp() == null || !"dsa_lightning_indexer".equals(op.getOp().opName())) {
+            if (op == null || op.getOp() == null) {
+                continue;
+            }
+            String opName = op.getOp().opName();
+            boolean isDsa = "dsa_lightning_indexer".equals(opName);
+            boolean isQsaBlock = "qsa_block_indexer".equals(opName);
+            if (!isDsa && !isQsaBlock) {
                 continue;
             }
             if (!(op.getOp() instanceof CustomOp)) {
@@ -9570,6 +9576,14 @@ public class GenerationPipeline implements AutoCloseable {
             if (iArgs != null && iArgs.length >= 2) {
                 if (iArgs[1] == 1L) {
                     enabled++;
+                    continue;
+                }
+                if (isQsaBlock && cop instanceof org.nd4j.linalg.api.ops.DynamicCustomOp) {
+                    long[] updated = Arrays.copyOf(iArgs, iArgs.length);
+                    updated[1] = 1L;
+                    ((org.nd4j.linalg.api.ops.DynamicCustomOp) cop).clearIArguments();
+                    cop.addIArgument(updated);
+                    enabled++;
                 }
                 continue;
             }
@@ -9581,7 +9595,7 @@ public class GenerationPipeline implements AutoCloseable {
             enabled++;
         }
         if (enabled > 0) {
-            log.info("[QSA-INPLACE] Enabled zero-copy in-place past_qsa_k_cache on {} dsa_lightning_indexer layer(s)",
+            log.info("[QSA-INPLACE] Enabled zero-copy in-place past_qsa_k_cache on {} fused QSA/DSA indexer layer(s)",
                     enabled);
         }
         return enabled;
@@ -9596,7 +9610,11 @@ public class GenerationPipeline implements AutoCloseable {
             return false;
         }
         SameDiffOp op = sd.getOps().get(outVar.getOutputOfOp());
-        if (op == null || op.getOp() == null || !"dsa_lightning_indexer".equals(op.getOp().opName())
+        if (op == null || op.getOp() == null) {
+            return false;
+        }
+        String opName = op.getOp().opName();
+        if ((!"dsa_lightning_indexer".equals(opName) && !"qsa_block_indexer".equals(opName))
                 || !(op.getOp() instanceof CustomOp)) {
             return false;
         }
