@@ -103,6 +103,10 @@ variant_cpu() {
     VARIANT=(-Dlibnd4j.triton=ON -Posx-aarch64-protoc -Djavacpp.platform.extension=-mps "-Dlibnd4j.classifier=${classifier}-mps" -Dlibnd4j.helper=mps)
   elif [ "${DL4J_HELPER}" = compile ]; then
     VARIANT=(-Dlibnd4j.triton=ON -Djavacpp.platform.extension=-compile "-Dlibnd4j.classifier=${classifier}-compile" -Dlibnd4j.helpers=mlir -Dlibnd4j.mlir=ON)
+  elif [ "${DL4J_HELPER}" = onednn-compile ]; then
+    VARIANT=(-Dlibnd4j.triton=ON -Djavacpp.platform.extension=-onednn-compile "-Dlibnd4j.classifier=${classifier}-onednn-compile" -Dlibnd4j.helper=onednn -Dlibnd4j.helpers=mlir,onednn -Dlibnd4j.mlir=ON)
+  elif [ "${DL4J_HELPER}" = armcompute-compile ]; then
+    VARIANT=(-Dlibnd4j.triton=ON -Djavacpp.platform.extension=-armcompute-compile "-Dlibnd4j.classifier=${classifier}-armcompute-compile" -Dlibnd4j.helper=armcompute -Dlibnd4j.helpers=mlir,armcompute -Dlibnd4j.mlir=ON)
   elif [ "${DL4J_HELPER}" = compile-nnapi ]; then
     VARIANT=(-Djavacpp.platform.extension=-compile-nnapi "-Dlibnd4j.classifier=${classifier}-compile-nnapi" -Dlibnd4j.helpers=mlir,nnapi -Dlibnd4j.mlir=ON)
   elif [ -n "${DL4J_HELPER}" ] && [ -n "${DL4J_EXTENSION}" ]; then

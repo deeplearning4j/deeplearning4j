@@ -54,7 +54,7 @@
       "build": {
         "backend": "cpu", "javacppPlatform": "linux-arm64", "buildCrossPlatform": true, "buildCrossPlatformJava": false, "profiles": ["cpu", "sdx", "osx-aarch64-protoc"],
         "modules": [":nd4j-native", ":nd4j-native-preset", ":libnd4j"],
-        "variants": [{"name": "base", "suffix": ""}, {"name": "armcompute", "helper": "armcompute", "suffix": "-armcompute"}, {"name": "onednn", "helper": "onednn", "suffix": "-onednn"}, {"name": "compile", "suffix": "-compile", "mlir": true}],
+        "variants": [{"name": "base", "suffix": ""}, {"name": "armcompute", "helper": "armcompute", "suffix": "-armcompute"}, {"name": "onednn", "helper": "onednn", "suffix": "-onednn"}, {"name": "compile", "suffix": "-compile", "mlir": true}, {"name": "onednn-compile", "helper": "onednn", "suffix": "-onednn-compile", "mlir": true, "helpers": ["mlir", "onednn"]}, {"name": "armcompute-compile", "helper": "armcompute", "suffix": "-armcompute-compile", "mlir": true, "helpers": ["mlir", "armcompute"]}],
         "buildThreads": 32
       }
     },

@@ -1671,8 +1671,53 @@ class ReleaseValidationTest(unittest.TestCase):
     def test_shared_variant_names_preserve_workflow_matrix_semantics(self):
         self.assertEqual("mps-compile", build_platform.shared_variant_helper({"name": "mps-compile", "helper": "mps", "mlir": True}))
         self.assertEqual("compile-nnapi", build_platform.shared_variant_helper({"name": "compile-nnapi", "mlir": True}))
+        self.assertEqual("onednn-compile", build_platform.shared_variant_helper({"name": "onednn-compile", "helper": "onednn", "mlir": True, "helpers": ["mlir", "onednn"]}))
+        self.assertEqual("armcompute-compile", build_platform.shared_variant_helper({"name": "armcompute-compile", "helper": "armcompute", "mlir": True, "helpers": ["mlir", "armcompute"]}))
         self.assertEqual("compile", build_platform.shared_variant_helper({"name": "compile", "mlir": True}))
         self.assertEqual("compile", build_platform.shared_variant_helper({"name": "compile", "triton": True}))
+
+    def test_linux_arm64_unified_compile_variants_emit_helper_and_mlir_flags(self):
+        repository_root = Path(__file__).resolve().parents[2]
+        plan = json.loads((Path(__file__).with_name("release-plan.json")).read_text(encoding="utf-8"))
+        arm_shard = next(shard for shard in plan["shards"] if shard["id"] == "linux-arm64-cpu")
+        build = arm_shard["build"]
+        variants = {variant["name"]: variant for variant in build["variants"]}
+        self.assertEqual(
+            {"base", "armcompute", "onednn", "compile", "onednn-compile", "armcompute-compile"},
+            set(variants),
+        )
+        for name, helper in (("onednn-compile", "onednn"), ("armcompute-compile", "armcompute")):
+            flags = build_platform.variant_flags(build, variants[name])
+            self.assertIn(f"-Dlibnd4j.classifier=linux-arm64-{name}", flags)
+            self.assertIn(f"-Djavacpp.platform.extension=-{name}", flags)
+            self.assertIn(f"-Dlibnd4j.helper={helper}", flags)
+            self.assertIn(f"-Dlibnd4j.helpers=mlir,{helper}", flags)
+            self.assertIn("-Dlibnd4j.triton=ON", flags)
+            self.assertIn("-Dlibnd4j.mlir=ON", flags)
+            printed = shlex.split(
+                subprocess.run(
+                    ["bash", str(repository_root / "build-scripts/release/native-platform.sh"), "--print"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "DL4J_FAMILY": "linux-arm64",
+                        "DL4J_BUILD_THREADS": "12",
+                        "DL4J_HELPER": build_platform.shared_variant_helper(variants[name]),
+                    },
+                ).stdout
+            )
+            self.assertIn(f"-Dlibnd4j.classifier=linux-arm64-{name}", printed)
+            self.assertIn(f"-Djavacpp.platform.extension=-{name}", printed)
+            self.assertIn(f"-Dlibnd4j.helper={helper}", printed)
+            self.assertIn(f"-Dlibnd4j.helpers=mlir,{helper}", printed)
+            self.assertIn("-Dlibnd4j.triton=ON", printed)
+            self.assertIn("-Dlibnd4j.mlir=ON", printed)
+        compile_flags = build_platform.variant_flags(build, variants["compile"])
+        self.assertIn("-Dlibnd4j.helpers=mlir", compile_flags)
+        self.assertNotIn("-Dlibnd4j.helper=onednn", compile_flags)
+        self.assertNotIn("-Dlibnd4j.helper=armcompute", compile_flags)
 
     def test_zluda_release_contract_is_explicit_for_every_cloud_plan(self):
         root = Path(__file__).parents[2]

@@ -552,6 +552,24 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("-windows-native-compile-", windows_scopes["compile"])
         self.assertNotEqual(windows_scopes["base"], windows_scopes["compile"])
 
+    def test_linux_arm64_cpu_includes_unified_compile_variants_with_distinct_caches(self):
+        rows = prepare_worker.workflow_rows(
+            self.plan, self.matrix, "build-deploy-linux-arm64.yml", "linux"
+        )
+        self.assertEqual(
+            ["base", "armcompute", "onednn", "compile", "onednn-compile", "armcompute-compile"],
+            [row["variant"] for row in rows],
+        )
+        scopes = {row["variant"]: row["dependencyCacheKey"] for row in rows}
+        self.assertEqual(6, len(set(scopes.values())))
+        self.assertIn("-onednn-mlir-", scopes["onednn-compile"])
+        self.assertIn("-armcompute-mlir-", scopes["armcompute-compile"])
+        by_variant = {row["variant"]: row for row in rows}
+        self.assertEqual("linux-arm64-onednn-compile", by_variant["onednn-compile"]["artifactId"])
+        self.assertEqual("linux-arm64-armcompute-compile", by_variant["armcompute-compile"]["artifactId"])
+        self.assertEqual("ubuntu-22.04-arm", by_variant["onednn-compile"]["runner"])
+        self.assertEqual("ubuntu-22.04-arm", by_variant["armcompute-compile"]["runner"])
+
     def test_linux_arm64_cuda_13_1_is_a_native_dgx_spark_matrix(self):
         rows = prepare_worker.workflow_rows(
             self.plan,

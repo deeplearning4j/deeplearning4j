@@ -65,12 +65,14 @@ class FullRepositoryTest(unittest.TestCase):
         arm64 = {("linux-arm64-cuda-13-1", variant)
                  for variant in ("base", "cudnn", "compile")}
         self.assertEqual(arm64, {key for key in expected if key[0] == "linux-arm64-cuda-13-1"})
+        self.assertIn(("linux-arm64-cpu", "onednn-compile"), expected)
+        self.assertIn(("linux-arm64-cpu", "armcompute-compile"), expected)
         self.assertIn(("linux-arm64-vulkan", "base"), expected)
         self.assertIn(("linux-arm64-vulkan-mlir", "compile"), expected)
         self.assertIn(("windows-arm64-cuda-13-5", "base"), expected)
         self.assertIn(("windows-arm64-cuda-13-5", "compile"), expected)
-        self.assertEqual(70, len(expected - arm64))
-        self.assertEqual(73, len(expected))
+        self.assertEqual(72, len(expected - arm64))
+        self.assertEqual(75, len(expected))
         self.assertEqual(len(expected), len(rows))
         self.assertEqual(expected, {(row["shard"], row["variant"]) for row in rows})
         self.assertEqual(len(rows), len({row["artifactId"] for row in rows}))
@@ -85,7 +87,9 @@ class FullRepositoryTest(unittest.TestCase):
     def test_receipts_require_complete_same_source_same_run_matrix(self):
         workers = self.receipts()
         found = full.inspect_workers(workers, self.plan, VERSION, COMMIT, RUN)
-        self.assertEqual(73, len(found))
+        self.assertEqual(75, len(found))
+        for variant in ("onednn-compile", "armcompute-compile"):
+            self.assertIn(("linux-arm64-cpu", variant), found)
         for variant in ("base", "cudnn", "compile"):
             self.assertIn(("linux-arm64-cuda-13-1", variant), found)
         for variant in ("base", "compile"):
@@ -175,7 +179,7 @@ class FullRepositoryTest(unittest.TestCase):
                 patch.object(full.driver, "attest_classifier_archive_contract") as archives:
             local = self.root / "m2"
             inventory = full.seed_native(found, self.plan, local, VERSION)
-        self.assertEqual(73, variants.call_count)
+        self.assertEqual(75, variants.call_count)
         self.assertEqual(len(expected), archives.call_count)
         self.assertTrue(expected.issubset({Path(p) for p in inventory}))
         self.assertFalse(any("/libnd4j/" in p for p in inventory))

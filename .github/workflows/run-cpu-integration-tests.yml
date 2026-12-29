@@ -77,6 +77,20 @@ jobs:
             runner: ubuntu-22.04-arm
             os: linux
 
+          - platform: linux-arm64-onednn-compile
+            classifier: linux-arm64-onednn-compile
+            javacpp_platform: linux-arm64
+            javacpp_extension: '-onednn-compile'
+            runner: ubuntu-22.04-arm
+            os: linux
+
+          - platform: linux-arm64-armcompute-compile
+            classifier: linux-arm64-armcompute-compile
+            javacpp_platform: linux-arm64
+            javacpp_extension: '-armcompute-compile'
+            runner: ubuntu-22.04-arm
+            os: linux
+
           # ── macOS ARM64 variants ──
           - platform: macosx-arm64
             classifier: macosx-arm64

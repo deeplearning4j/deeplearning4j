@@ -50,16 +50,39 @@ class Nd4jCpuPresetsTest {
         }
     }
 
+    @Test
+    void acceptsLinuxArm64UnifiedCompileExtensions() {
+        List<String> declaredExtensions = new ArrayList<>();
+        for (Platform configuration : presetPlatforms()) {
+            declaredExtensions.addAll(Arrays.asList(configuration.extension()));
+        }
+        for (String extension : List.of("-onednn-compile", "-armcompute-compile")) {
+            assertTrue(declaredExtensions.contains(extension), extension);
+            List<String> links = platformLinks("linux-arm64", extension);
+            assertTrue(links.contains("nd4jcpu"), extension);
+            assertTrue(links.contains("dl"), extension);
+            assertTrue(links.contains("gcc"), extension);
+        }
+    }
+
+    private static Platform[] presetPlatforms() {
+        return Nd4jCpuPresets.class
+                .getAnnotation(org.bytedeco.javacpp.annotation.Properties.class)
+                .value();
+    }
+
     private static List<String> platformLinks(String platform) {
+        return platformLinks(platform, "");
+    }
+
+    private static List<String> platformLinks(String platform, String extension) {
         Properties platformProperties = new Properties();
         platformProperties.putAll(Loader.loadProperties());
         platformProperties.setProperty("platform", platform);
-        platformProperties.setProperty("platform.extension", "");
+        platformProperties.setProperty("platform.extension", extension);
 
-        org.bytedeco.javacpp.annotation.Properties preset =
-                Nd4jCpuPresets.class.getAnnotation(org.bytedeco.javacpp.annotation.Properties.class);
         List<String> links = new ArrayList<>();
-        for (Platform configuration : preset.value()) {
+        for (Platform configuration : presetPlatforms()) {
             if (Loader.checkPlatform(configuration, platformProperties)) {
                 links.addAll(Arrays.asList(configuration.link()));
             }

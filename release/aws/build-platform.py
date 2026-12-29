@@ -3795,10 +3795,8 @@ def cuda_sbsa_cross_cmake_args(source: Path, env: dict[str, str]) -> str:
 def shared_variant_helper(variant: dict) -> str:
     """Translate a release-plan variant to the workflow matrix helper verbatim."""
     name = variant.get("name", "")
-    if name == "mps-compile":
-        return "mps-compile"
-    if name == "compile-nnapi":
-        return "compile-nnapi"
+    if name in {"mps-compile", "compile-nnapi", "onednn-compile", "armcompute-compile"}:
+        return name
     if name == "compile":
         # Windows uses the compile classifier for a native MSVC build.  Keep the
         # generic compile helper (which enables managed LLVM/MLIR) for other OSes.
