@@ -92,7 +92,7 @@ public class DistillationTrainer {
     private int totalEpochs = 0;
 
     /**
-     * Create a distillation trainer using Adam with {@link DistillationConfig#getLearningRate()}.
+     * Create a distillation trainer using Adam with the {@link DistillationConfig} learning rate.
      *
      * @param studentModel The student model (will be trained)
      * @param teacherModel The teacher model (frozen, used for generating soft targets)
