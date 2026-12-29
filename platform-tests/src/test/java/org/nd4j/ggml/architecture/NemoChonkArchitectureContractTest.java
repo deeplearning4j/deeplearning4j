@@ -1129,6 +1129,119 @@ public class NemoChonkArchitectureContractTest {
         }
     }
 
+    @Test
+    @DisplayName("Round 167: Split-KV multi-CTA DSA TC parity (5K decode, <=topK short-circuit, shifted kStart, multi-query MTP, unaligned Tk)")
+    void testRound167DsaSplitKvMultiCtaParity() {
+        java.util.Random rng = new java.util.Random(167001L);
+        final float maskFill = -1.0e9f;
+
+        // Case 1: Exact NemoChonk 5K decode inside large KV buffer (B=1, Tq=1, Hidx=32, Didx=128, Tk=5120, valid=3456, topK=2048)
+        // Case 2: Short-circuit <= topK path inside large KV buffer (B=1, Tq=1, Hidx=32, Didx=128, Tk=4096, valid=1024, topK=2048)
+        // Case 3: Multi-query MTP verify with shifted non-zero kStart + non-multiple-of-4 Tk (B=2, Tq=2, Hidx=16, Didx=64, Tk=2051, topK=512)
+        int[][] cases = new int[][]{
+                {1, 1, 32, 128, 5120, 0, 3456, 2048},
+                {1, 1, 32, 128, 4096, 0, 1024, 2048},
+                {2, 2, 16, 64,  2051, 137, 1600, 512},
+        };
+        for (int ci = 0; ci < cases.length; ci++) {
+            int B = cases[ci][0], Tq = cases[ci][1], Hidx = cases[ci][2], Didx = cases[ci][3];
+            int Tk = cases[ci][4], validStart = cases[ci][5], validEnd = cases[ci][6], topK = cases[ci][7];
+            int cachePos = validEnd - Tq;
+            float wScale = (float) (1.0 / Math.sqrt((double) Hidx * Didx));
+
+            float[] qRaw = new float[B * Tq * Hidx * Didx];
+            float[] kRaw = new float[B * Tq * Didx];
+            float[] wRaw = new float[B * Tq * Hidx];
+            float[] pRaw = new float[B * Tk * Didx];
+            for (int i = 0; i < qRaw.length; i++) qRaw[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+            for (int i = 0; i < kRaw.length; i++) kRaw[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+            for (int i = 0; i < wRaw.length; i++) wRaw[i] = (float) (0.2 + rng.nextDouble() * 1.5);
+            for (int i = 0; i < pRaw.length; i++) pRaw[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+
+            INDArray idxQ = Nd4j.createFromArray(qRaw).reshape('c', B, Tq, Hidx, Didx).castTo(DataType.BFLOAT16);
+            INDArray idxK = Nd4j.createFromArray(kRaw).reshape('c', B, Tq, Didx).castTo(DataType.BFLOAT16);
+            INDArray idxW = Nd4j.createFromArray(wRaw).reshape('c', B, Tq, Hidx).castTo(DataType.BFLOAT16);
+            INDArray pastK = Nd4j.createFromArray(pRaw).reshape('c', B, Tk, Didx).castTo(DataType.BFLOAT16);
+
+            float[] cmData = new float[B * Tq * Tk];
+            for (int b = 0; b < B; b++) {
+                for (int q = 0; q < Tq; q++) {
+                    int rowStart = validStart + b * 29;
+                    int rowEnd = Math.min(Tk, validEnd - (Tq - 1 - q));
+                    for (int k = 0; k < Tk; k++) {
+                        boolean ok = (k >= rowStart && k < rowEnd);
+                        // Add a small masked hole inside case 3 to verify interior mask handling without sAnyValid barrier
+                        if (ci == 2 && k >= rowStart + 256 && k < rowStart + 288) ok = false;
+                        cmData[(b * Tq + q) * Tk + k] = ok ? 0.0f : maskFill;
+                    }
+                }
+            }
+            INDArray causalMask = Nd4j.create(cmData, new long[]{B, 1, Tq, Tk}, 'c');
+            INDArray posScalar = Nd4j.scalar(DataType.INT64, cachePos);
+
+            INDArray[] outs = Nd4j.exec(new DsaLightningIndexer(
+                    idxQ, idxK, idxW, pastK, causalMask, posScalar, topK, wScale, maskFill));
+            float[] qBf = idxQ.castTo(DataType.FLOAT).dup('c').data().asFloat();
+            float[] wBf = idxW.castTo(DataType.FLOAT).dup('c').data().asFloat();
+            float[] kOutArr = outs[0].castTo(DataType.FLOAT).dup('c').data().asFloat();
+            float[] maskOutArr = outs[1].dup('c').data().asFloat();
+
+            for (int b = 0; b < B; b++) {
+                for (int q = 0; q < Tq; q++) {
+                    int bq = b * Tq + q;
+                    float[] sc = new float[Tk];
+                    float[] valid = new float[Tk];
+                    int nValid = 0;
+                    for (int k = 0; k < Tk; k++) {
+                        float cm = cmData[bq * Tk + k];
+                        if (cm <= -1.0e4f) {
+                            sc[k] = maskFill;
+                            continue;
+                        }
+                        float s = cm;
+                        int kOff = (b * Tk + k) * Didx;
+                        for (int h = 0; h < Hidx; h++) {
+                            float dot = 0.0f;
+                            int qOff = (bq * Hidx + h) * Didx;
+                            for (int d = 0; d < Didx; d++) dot += qBf[qOff + d] * kOutArr[kOff + d];
+                            if (dot > 0.0f) s += (wBf[bq * Hidx + h] * wScale) * dot;
+                        }
+                        sc[k] = s;
+                        valid[nValid++] = s;
+                    }
+                    int kept = 0;
+                    int mismatches = 0;
+                    if (nValid <= topK) {
+                        for (int k = 0; k < Tk; k++) {
+                            float exp = (cmData[bq * Tk + k] > -1.0e4f) ? cmData[bq * Tk + k] : maskFill;
+                            float got = maskOutArr[bq * Tk + k];
+                            if (Math.abs(exp - got) > 1e-4f) mismatches++;
+                            if (got > -1.0e4f) kept++;
+                        }
+                        assertEquals(0, mismatches, "Round 167 short-circuit mismatch case=" + ci + " bq=" + bq);
+                        assertEquals(nValid, kept, "Round 167 short-circuit kept count case=" + ci + " bq=" + bq);
+                    } else {
+                        Arrays.sort(valid, 0, nValid);
+                        float kthVal = valid[nValid - topK];
+                        for (int k = 0; k < Tk; k++) {
+                            boolean expKeep = (cmData[bq * Tk + k] > -1.0e4f) && (sc[k] >= kthVal);
+                            boolean gotKeep = maskOutArr[bq * Tk + k] > -1.0e4f;
+                            if (gotKeep) kept++;
+                            if (expKeep != gotKeep && Math.abs(sc[k] - kthVal) > 1e-3f) mismatches++;
+                            if (!gotKeep) {
+                                assertEquals(maskFill, maskOutArr[bq * Tk + k], 1e-3f,
+                                        "Round 167 masked value mismatch case=" + ci + " bq=" + bq + " k=" + k);
+                            }
+                        }
+                        assertEquals(0, mismatches, "Round 167 Split-KV mismatch case=" + ci + " bq=" + bq);
+                        assertTrue(kept >= topK && kept <= topK + 4,
+                                "Round 167 Split-KV kept count case=" + ci + " bq=" + bq + " kept=" + kept + " topK=" + topK);
+                    }
+                }
+            }
+        }
+    }
+
     private static void writeLeInt(ByteArrayOutputStream out, int v) {
         out.write(v & 0xff);
         out.write((v >>> 8) & 0xff);
