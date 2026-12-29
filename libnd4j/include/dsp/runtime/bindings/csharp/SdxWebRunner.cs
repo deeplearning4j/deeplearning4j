@@ -209,9 +209,16 @@ public sealed class SdxWebRunner : IDisposable
 
     private static int PickFreePort()
     {
-        using var tcp = new TcpListener(IPAddress.Loopback, 0);
-        tcp.Start();
-        return ((IPEndPoint)tcp.LocalEndpoint).Port;
+        var tcp = new TcpListener(IPAddress.Loopback, 0);
+        try
+        {
+            tcp.Start();
+            return ((IPEndPoint)tcp.LocalEndpoint).Port;
+        }
+        finally
+        {
+            tcp.Stop();
+        }
     }
 
     public bool OpenInBrowser()

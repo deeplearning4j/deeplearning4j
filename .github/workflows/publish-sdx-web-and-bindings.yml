@@ -444,7 +444,7 @@ jobs:
 
           Source commit: \`${SOURCE_SHA}\`
 
-          This GitHub Release publishes the non-Maven SDX artifacts that complement the Maven Central (\`org.nd4j\`) artifacts:
+          This GitHub Release publishes the non-Maven SDX artifacts that complement the Maven Central (\`org.eclipse.deeplearning4j\`) artifacts:
 
           ## Published on GitHub Releases (this release)
           - **WebAssembly / WebGPU browser bundle** (\`sdx-web-wasm-bundle-${RELEASE_VERSION}.{tar.gz,zip}\`): \`sdx_web_runtime.wasm\` + browser host (\`www/index.html\`, \`sdx-web-host.js\`, \`pkg/sdx_web_runtime.{js,_bg.wasm}\`)
@@ -458,11 +458,11 @@ jobs:
           - **Checksums & manifest**: \`sdx-web-and-bindings-SHA256SUMS.txt\`, \`sdx-web-and-bindings-manifest.json\`
 
           ## Published on Maven Central / Central Snapshots
-          - \`org.nd4j:nd4j-sdx:${RELEASE_VERSION}\` (Java SDX bindings, native classifiers, and embedded browser WASM assets)
-          - \`org.nd4j:nd4j-sdx-model:${RELEASE_VERSION}\`
-          - \`org.nd4j:nd4j-sdx-preset:${RELEASE_VERSION}\`
-          - \`org.nd4j:nd4j-sdx-litertlm:${RELEASE_VERSION}\`
-          - \`org.nd4j:sdx-aot:${RELEASE_VERSION}\` (Android AARs & iOS XCFramework)
+          - \`org.eclipse.deeplearning4j:nd4j-sdx:${RELEASE_VERSION}\` (Java SDX bindings, native classifiers, and embedded browser WASM assets)
+          - \`org.eclipse.deeplearning4j:nd4j-sdx-model:${RELEASE_VERSION}\`
+          - \`org.eclipse.deeplearning4j:nd4j-sdx-preset:${RELEASE_VERSION}\`
+          - \`org.eclipse.deeplearning4j:nd4j-sdx-litertlm:${RELEASE_VERSION}\`
+          - \`org.eclipse.deeplearning4j:sdx-aot:${RELEASE_VERSION}\` (Android AARs & iOS XCFramework)
           EOF
 
           prerelease_flag=""
