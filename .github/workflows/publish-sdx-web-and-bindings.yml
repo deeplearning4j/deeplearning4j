@@ -1,0 +1,503 @@
+name: Publish SDX WebAssembly & Language Bindings
+
+on:
+  workflow_call:
+    inputs:
+      commitId:
+        description: 'Source commit or ref to build and publish'
+        type: string
+        required: false
+        default: ''
+      releaseVersion:
+        description: 'Logical release or snapshot version (e.g. 1.0.0-SNAPSHOT or 1.0.0-rewrite-alpha)'
+        type: string
+        required: false
+        default: '1.0.0-SNAPSHOT'
+      releaseTag:
+        description: 'GitHub Release tag (e.g. sdx-1.0.0-SNAPSHOT)'
+        type: string
+        required: false
+        default: 'sdx-1.0.0-SNAPSHOT'
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        type: boolean
+        required: false
+        default: true
+      dryRun:
+        description: 'Build and package all artifacts without publishing a GitHub Release'
+        type: string
+        required: false
+        default: 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  webgpu-wasm-bundle:
+    name: Build & Verify WebGPU/WASM Runtime Bundle
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    outputs:
+      resolved_sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.commitId || github.sha }}
+
+      - name: Resolve commit identity
+        id: resolve
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sha="$(git rev-parse HEAD)"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Building SDX WebAssembly & language bindings from ${sha} (version=${{ inputs.releaseVersion }})"
+
+      - name: Set up Rust toolchain with wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build browser WebAssembly bundle (wasm32-unknown-unknown + Naga SPIR-V->WGSL)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cargo build --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml \
+            --target wasm32-unknown-unknown --no-default-features --features wasm,spirv-compiler --release
+          ls -lh libnd4j/include/dsp/runtime/web/target/wasm32-unknown-unknown/release/sdx_web_runtime.wasm
+
+      - name: Build sdx-web CLI and generate www/pkg browser bundle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cargo build --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml --release --bin sdx-web
+          libnd4j/include/dsp/runtime/web/target/release/sdx-web build-web-bundle
+          ls -lh libnd4j/include/dsp/runtime/web/www/pkg/
+
+      - name: Validate browser host and generated WASM JS syntax
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          node --check libnd4j/include/dsp/runtime/web/www/sdx-web-host.js
+          node --check libnd4j/include/dsp/runtime/web/www/pkg/sdx_web_runtime.js
+
+      - name: Run Rust SDWP / SDZ-SDNB / SPIR-V->WGSL unit tests
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cargo test --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml \
+            -- test_sdwp_plan_binary_roundtrip test_sdz_sdnb_range_streaming_and_header test_spirv_to_wgsl_translation_and_validation --nocapture
+
+      - name: Package standalone WebAssembly + WebGPU browser bundle
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+        run: |
+          set -Eeuo pipefail
+          stage="stage-wasm/sdx-web-wasm-bundle-${RELEASE_VERSION}"
+          mkdir -p "${stage}/www/pkg" dist
+          cp libnd4j/include/dsp/runtime/web/target/wasm32-unknown-unknown/release/sdx_web_runtime.wasm "${stage}/sdx_web_runtime.wasm"
+          cp libnd4j/include/dsp/runtime/web/www/index.html "${stage}/www/index.html"
+          cp libnd4j/include/dsp/runtime/web/www/sdx-web-host.js "${stage}/www/sdx-web-host.js"
+          cp libnd4j/include/dsp/runtime/web/www/pkg/sdx_web_runtime.js "${stage}/www/pkg/sdx_web_runtime.js"
+          cp libnd4j/include/dsp/runtime/web/www/pkg/sdx_web_runtime_bg.wasm "${stage}/www/pkg/sdx_web_runtime_bg.wasm"
+          if [[ -f libnd4j/include/dsp/runtime/web/README.md ]]; then
+            cp libnd4j/include/dsp/runtime/web/README.md "${stage}/README.md"
+          fi
+          tar -C stage-wasm -czf "dist/sdx-web-wasm-bundle-${RELEASE_VERSION}.tar.gz" "sdx-web-wasm-bundle-${RELEASE_VERSION}"
+          (cd stage-wasm && zip -rq "../dist/sdx-web-wasm-bundle-${RELEASE_VERSION}.zip" "sdx-web-wasm-bundle-${RELEASE_VERSION}")
+          ls -lh dist/
+
+      - name: Upload freshly generated www assets for CLI embedding and Python tests
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdx-web-www-assets
+          path: libnd4j/include/dsp/runtime/web/www/**
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload WebAssembly release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdx-release-wasm-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  sdx-web-cli:
+    name: Build sdx-web CLI (${{ matrix.platform }})
+    needs: [webgpu-wasm-bundle]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+            bin: sdx-web
+            archive: tar.gz
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            bin: sdx-web
+            archive: tar.gz
+          - platform: macos-arm64
+            runner: macos-15
+            bin: sdx-web
+            archive: tar.gz
+          - platform: windows-x86_64
+            runner: windows-2022
+            bin: sdx-web.exe
+            archive: zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.webgpu-wasm-bundle.outputs.resolved_sha }}
+
+      - name: Download freshly generated www assets
+        uses: actions/download-artifact@v7
+        with:
+          name: sdx-web-www-assets
+          path: libnd4j/include/dsp/runtime/web/www
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build sdx-web CLI with embedded WASM bundle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cargo build --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml --release --bin sdx-web
+          "libnd4j/include/dsp/runtime/web/target/release/${{ matrix.bin }}" --help || true
+
+      - name: Package sdx-web CLI archive
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+          PLATFORM: ${{ matrix.platform }}
+          BIN_NAME: ${{ matrix.bin }}
+          ARCHIVE_FMT: ${{ matrix.archive }}
+        run: |
+          set -Eeuo pipefail
+          pkg_name="sdx-web-cli-${RELEASE_VERSION}-${PLATFORM}"
+          stage="stage-cli/${pkg_name}"
+          mkdir -p "${stage}/www" dist
+          cp "libnd4j/include/dsp/runtime/web/target/release/${BIN_NAME}" "${stage}/${BIN_NAME}"
+          cp -r libnd4j/include/dsp/runtime/web/www/* "${stage}/www/"
+          if [[ "${ARCHIVE_FMT}" == "tar.gz" ]]; then
+            chmod +x "${stage}/${BIN_NAME}"
+            tar -C stage-cli -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+          else
+            powershell.exe -NoProfile -Command "Compress-Archive -Path '${stage}' -DestinationPath 'dist/${pkg_name}.zip' -Force"
+          fi
+          ls -lh dist/
+
+      - name: Upload sdx-web CLI release asset
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdx-release-cli-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  sdx-bindings:
+    name: Build & Verify SDX Language Bindings (Python, C#, Rust, Swift, Kotlin, C ABI)
+    needs: [webgpu-wasm-bundle]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.webgpu-wasm-bundle.outputs.resolved_sha }}
+
+      - name: Download freshly generated www assets
+        uses: actions/download-artifact@v7
+        with:
+          name: sdx-web-www-assets
+          path: libnd4j/include/dsp/runtime/web/www
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Set up .NET 6.0 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build & verify Python binding (wheel + sdist)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+        run: |
+          set -Eeuo pipefail
+          mkdir -p dist
+          python3 -m pip install --upgrade pip build numpy fastapi httpx
+          for f in libnd4j/include/dsp/runtime/bindings/python/*.py; do
+            python3 -m py_compile "$f"
+          done
+          PYTHONPATH=libnd4j/include/dsp/runtime/bindings/python \
+            python3 -m unittest discover -s libnd4j/include/dsp/runtime/bindings/python/tests -v
+
+          stage="stage-python"
+          rm -rf "${stage}"
+          cp -r libnd4j/include/dsp/runtime/bindings/python "${stage}"
+          rm -rf "${stage}/__pycache__" "${stage}/tests/__pycache__"
+          python3 - "${stage}/pyproject.toml" "${RELEASE_VERSION}" <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          raw = sys.argv[2].strip()
+          m = re.match(r'^(\d+\.\d+\.\d+)(?:-(.+))?$', raw)
+          if not m:
+              pep = '1.0.0.dev0'
+          else:
+              base, suffix = m.group(1), m.group(2)
+              if not suffix:
+                  pep = base
+              elif suffix.upper() == 'SNAPSHOT':
+                  pep = f'{base}.dev0'
+              elif 'alpha' in suffix.lower():
+                  num = re.search(r'(\d+)$', suffix)
+                  pep = f'{base}a{num.group(1) if num else 0}'
+              elif 'beta' in suffix.lower():
+                  num = re.search(r'(\d+)$', suffix)
+                  pep = f'{base}b{num.group(1) if num else 0}'
+              elif 'rc' in suffix.lower():
+                  num = re.search(r'(\d+)$', suffix)
+                  pep = f'{base}rc{num.group(1) if num else 0}'
+              else:
+                  pep = f'{base}.dev0'
+          text = path.read_text(encoding='utf-8')
+          updated = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{pep}"', text, count=1)
+          assert updated != text, 'Failed to update pyproject.toml version'
+          path.write_text(updated, encoding='utf-8')
+          print(f'Python package version: {raw} -> {pep}')
+          PY
+          python3 -m build --outdir dist "${stage}"
+
+      - name: Build & verify C# / .NET binding (.nupkg)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+        run: |
+          set -Eeuo pipefail
+          dotnet pack libnd4j/include/dsp/runtime/bindings/csharp/SdxRuntime.csproj \
+            -c Release \
+            -p:PackageVersion="${RELEASE_VERSION}" \
+            -p:Version="${RELEASE_VERSION}" \
+            -o dist
+
+      - name: Build & verify Rust binding (.crate + source archive)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+        run: |
+          set -Eeuo pipefail
+          cargo check --manifest-path libnd4j/include/dsp/runtime/bindings/rust/Cargo.toml
+          cargo check --manifest-path libnd4j/include/dsp/runtime/bindings/rust/Cargo.toml --features ndarray,standalone,llm
+
+          stage="stage-rust/sdx-runtime-${RELEASE_VERSION}"
+          rm -rf stage-rust
+          mkdir -p "${stage}"
+          cp libnd4j/include/dsp/runtime/bindings/rust/Cargo.toml "${stage}/"
+          cp libnd4j/include/dsp/runtime/bindings/rust/Cargo.lock "${stage}/"
+          cp libnd4j/include/dsp/runtime/bindings/rust/build.rs "${stage}/"
+          cp libnd4j/include/dsp/runtime/bindings/rust/README.md "${stage}/"
+          cp -r libnd4j/include/dsp/runtime/bindings/rust/src "${stage}/"
+          python3 - "${stage}/Cargo.toml" "${RELEASE_VERSION}" <<'PY'
+          import pathlib, re, sys
+          path = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2].strip()
+          text = path.read_text(encoding='utf-8')
+          updated = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', text, count=1)
+          assert updated != text, 'Failed to update Cargo.toml version'
+          path.write_text(updated, encoding='utf-8')
+          PY
+          cargo package --manifest-path "${stage}/Cargo.toml" --no-verify --allow-dirty
+          cp "${stage}/target/package/sdx-runtime-${RELEASE_VERSION}.crate" dist/
+          rm -rf "${stage}/target"
+          tar -C stage-rust -czf "dist/sdx-rust-bindings-${RELEASE_VERSION}.tar.gz" "sdx-runtime-${RELEASE_VERSION}"
+
+      - name: Verify C ABI headers and package Swift, Kotlin, and C ABI bundles
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+        run: |
+          set -Eeuo pipefail
+          gcc -Wall -Wextra -fsyntax-only nd4j/sdx-aot/src/test/c/sdx_llm_smoke.c -Ind4j/sdx-aot/include
+          gcc -Wall -Wextra -fsyntax-only nd4j/sdx-aot/src/test/c/sdx_llm_abi_test.c -Ind4j/sdx-aot/include
+
+          # SwiftPM bundle (includes C ABI headers for CSdxRuntime / CSdxLlm)
+          swift_stage="stage-swift/sdx-swift-bindings-${RELEASE_VERSION}"
+          rm -rf stage-swift
+          mkdir -p "${swift_stage}/include"
+          cp -r libnd4j/include/dsp/runtime/bindings/swift/* "${swift_stage}/"
+          cp libnd4j/include/dsp/runtime/dsp_runtime_c.h "${swift_stage}/include/"
+          cp nd4j/sdx-aot/include/sdx_llm_c.h "${swift_stage}/include/"
+          (cd stage-swift && zip -rq "../dist/sdx-swift-bindings-${RELEASE_VERSION}.zip" "sdx-swift-bindings-${RELEASE_VERSION}")
+
+          # Kotlin source/Gradle facade bundle
+          kt_stage="stage-kotlin/sdx-kotlin-bindings-${RELEASE_VERSION}"
+          rm -rf stage-kotlin
+          mkdir -p "${kt_stage}"
+          cp -r libnd4j/include/dsp/runtime/bindings/kotlin/* "${kt_stage}/"
+          (cd stage-kotlin && zip -rq "../dist/sdx-kotlin-bindings-${RELEASE_VERSION}.zip" "sdx-kotlin-bindings-${RELEASE_VERSION}")
+
+          # Standalone C ABI headers & bindings reference
+          c_stage="stage-c-abi/sdx-c-abi-${RELEASE_VERSION}"
+          rm -rf stage-c-abi
+          mkdir -p "${c_stage}/include"
+          cp libnd4j/include/dsp/runtime/dsp_runtime_c.h "${c_stage}/include/"
+          cp nd4j/sdx-aot/include/sdx_llm_c.h "${c_stage}/include/"
+          cp libnd4j/include/dsp/runtime/bindings/README.md "${c_stage}/README.md"
+          if [[ -f libnd4j/include/dsp/runtime/bindings/java/README.md ]]; then
+            cp libnd4j/include/dsp/runtime/bindings/java/README.md "${c_stage}/JAVA-README.md"
+          fi
+          (cd stage-c-abi && zip -rq "../dist/sdx-c-abi-${RELEASE_VERSION}.zip" "sdx-c-abi-${RELEASE_VERSION}")
+
+          ls -lh dist/
+
+      - name: Upload SDX language bindings release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdx-release-language-bindings
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-github-release:
+    name: Assemble & Publish GitHub Release
+    needs: [webgpu-wasm-bundle, sdx-web-cli, sdx-bindings]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all staged SDX WebAssembly & bindings assets
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sdx-release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS and manifest
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+          RELEASE_TAG: ${{ inputs.releaseTag }}
+          SOURCE_SHA: ${{ needs.webgpu-wasm-bundle.outputs.resolved_sha }}
+        run: |
+          set -Eeuo pipefail
+          ls -lh release-assets/
+          python3 - release-assets "${RELEASE_VERSION}" "${RELEASE_TAG}" "${SOURCE_SHA}" <<'PY'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          version, tag, sha = sys.argv[2], sys.argv[3], sys.argv[4]
+          files = sorted(p for p in root.iterdir() if p.is_file())
+          assert len(files) >= 10, f"Expected >= 10 release assets, found {len(files)}: {[p.name for p in files]}"
+          sums_lines = []
+          entries = []
+          for p in files:
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              size = p.stat().st_size
+              assert size > 0, f"Empty asset: {p.name}"
+              sums_lines.append(f"{digest}  {p.name}")
+              entries.append({"name": p.name, "size_bytes": size, "sha256": digest})
+          (root / "sdx-web-and-bindings-SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "source_sha": sha,
+              "asset_count": len(entries),
+              "assets": entries,
+          }
+          (root / "sdx-web-and-bindings-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdx-web-and-bindings-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish assets to GitHub Release
+        if: inputs.dryRun == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.releaseVersion }}
+          RELEASE_TAG: ${{ inputs.releaseTag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+          SOURCE_SHA: ${{ needs.webgpu-wasm-bundle.outputs.resolved_sha }}
+        run: |
+          set -Eeuo pipefail
+          notes_file="$(mktemp)"
+          cat > "${notes_file}" <<EOF
+          # Deeplearning4j SDX WebAssembly Runtime & Language Bindings (${RELEASE_VERSION})
+
+          Source commit: \`${SOURCE_SHA}\`
+
+          This GitHub Release publishes the non-Maven SDX artifacts that complement the Maven Central (\`org.nd4j\`) artifacts:
+
+          ## Published on GitHub Releases (this release)
+          - **WebAssembly / WebGPU browser bundle** (\`sdx-web-wasm-bundle-${RELEASE_VERSION}.{tar.gz,zip}\`): \`sdx_web_runtime.wasm\` + browser host (\`www/index.html\`, \`sdx-web-host.js\`, \`pkg/sdx_web_runtime.{js,_bg.wasm}\`)
+          - **\`sdx-web\` standalone CLI** (\`sdx-web-cli-${RELEASE_VERSION}-{linux-x86_64,linux-arm64,macos-arm64,windows-x86_64}.{tar.gz,zip}\`): native CLI with embedded WASM bundle
+          - **Python binding** (\`sdx_runtime-*.whl\`, \`sdx_runtime-*.tar.gz\`): \`sdx_runtime\`, \`sdx_llm\`, \`sdx_web_runner\`, \`sdx_sdk_runner\`, \`sdx_tensor_transport\`, gRPC stubs
+          - **C# / .NET binding** (\`SdxRuntime.${RELEASE_VERSION}.nupkg\`): \`net6.0\` NuGet package
+          - **Rust binding** (\`sdx-runtime-${RELEASE_VERSION}.crate\`, \`sdx-rust-bindings-${RELEASE_VERSION}.tar.gz\`): FFI + safe wrapper (\`standalone\`, \`ndarray\`, \`llm\` features)
+          - **Swift binding** (\`sdx-swift-bindings-${RELEASE_VERSION}.zip\`): SwiftPM \`SdxRuntime\` + \`SdxLlm\` package with C ABI headers
+          - **Kotlin binding** (\`sdx-kotlin-bindings-${RELEASE_VERSION}.zip\`): Kotlin facade project
+          - **C ABI headers** (\`sdx-c-abi-${RELEASE_VERSION}.zip\`): \`dsp_runtime_c.h\` + \`sdx_llm_c.h\`
+          - **Checksums & manifest**: \`sdx-web-and-bindings-SHA256SUMS.txt\`, \`sdx-web-and-bindings-manifest.json\`
+
+          ## Published on Maven Central / Central Snapshots
+          - \`org.nd4j:nd4j-sdx:${RELEASE_VERSION}\` (Java SDX bindings, native classifiers, and embedded browser WASM assets)
+          - \`org.nd4j:nd4j-sdx-model:${RELEASE_VERSION}\`
+          - \`org.nd4j:nd4j-sdx-preset:${RELEASE_VERSION}\`
+          - \`org.nd4j:nd4j-sdx-litertlm:${RELEASE_VERSION}\`
+          - \`org.nd4j:sdx-aot:${RELEASE_VERSION}\` (Android AARs & iOS XCFramework)
+          EOF
+
+          prerelease_flag=""
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            prerelease_flag="--prerelease"
+          fi
+
+          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${SOURCE_SHA}" \
+              --title "SDX WebAssembly & Language Bindings (${RELEASE_VERSION})" \
+              --notes-file "${notes_file}" \
+              ${prerelease_flag}
+          else
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${SOURCE_SHA}" \
+              --title "SDX WebAssembly & Language Bindings (${RELEASE_VERSION})" \
+              --notes-file "${notes_file}" \
+              ${prerelease_flag}
+          fi
+
+          gh release upload "${RELEASE_TAG}" release-assets/* --repo "${GITHUB_REPOSITORY}" --clobber
+
+          # Verify every local asset is live in the GitHub Release with exact byte size
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets > live-assets.json
+          python3 - release-assets live-assets.json <<'PY'
+          import json, pathlib, sys
+          local_dir = pathlib.Path(sys.argv[1])
+          live = {a["name"]: a["size"] for a in json.loads(pathlib.Path(sys.argv[2]).read_text())["assets"]}
+          expected = {p.name: p.stat().st_size for p in sorted(local_dir.iterdir()) if p.is_file()}
+          missing = sorted(set(expected) - set(live))
+          mismatched = sorted(k for k in expected if live.get(k) != expected[k])
+          assert not missing, f"Missing live GitHub Release assets: {missing}"
+          assert not mismatched, f"Size mismatch on live GitHub Release assets: {[(k, expected[k], live.get(k)) for k in mismatched]}"
+          print(f"Verified {len(expected)} live GitHub Release assets with exact byte sizes!")
+          PY
