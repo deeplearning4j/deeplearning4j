@@ -60,7 +60,9 @@
 
 namespace sd {
 namespace graph {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
 void clearCpuPlanExecutionReusePool();
+#endif
 void purgeThreadLocalWeightCaches();
 }  // namespace graph
 }  // namespace sd
@@ -298,7 +300,9 @@ void getMemoryPoolStats(int deviceId, sd::LongType* usedBytes, sd::LongType* res
  * into API 21-27 artifacts. On glibc/Linux keep the classic malloc_trim(0).
  */
 void trimMemoryPool(int deviceId) {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   sd::graph::clearCpuPlanExecutionReusePool();
+#endif
   sd::graph::DspBufferPool::forCurrentDevice().trim(0);
   sd::graph::purgeThreadLocalWeightCaches();
 #if defined(__ANDROID__)
@@ -309,7 +313,9 @@ void trimMemoryPool(int deviceId) {
 }
 
 void trimMemoryPoolOnStream(int deviceId, void *stream) {
+#if defined(SD_BACKEND_TYPE_CPU) && !defined(SD_CUDA)
   sd::graph::clearCpuPlanExecutionReusePool();
+#endif
   sd::graph::DspBufferPool::forCurrentDevice().trim(0);
   sd::graph::purgeThreadLocalWeightCaches();
 #if defined(__ANDROID__)
