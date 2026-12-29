@@ -999,17 +999,25 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
                     };
 
                     long long b = 0;
-                    for (; b + 1 < numBlocks; b += 2) {
+                    for (; b + 3 < numBlocks; b += 4) {
                         const uint8_t* blk0 = wRow + b * 144;
                         const uint8_t* blk1 = blk0 + 144;
+                        const uint8_t* blk2 = blk0 + 288;
+                        const uint8_t* blk3 = blk0 + 432;
                         const uint4 hdr0 = __ldg(reinterpret_cast<const uint4*>(blk0));
                         const uint32_t q4_0 = __ldcs(reinterpret_cast<const uint32_t*>(blk0 + qsOff));
                         const uint4 hdr1 = __ldg(reinterpret_cast<const uint4*>(blk1));
                         const uint32_t q4_1 = __ldcs(reinterpret_cast<const uint32_t*>(blk1 + qsOff));
+                        const uint4 hdr2 = __ldg(reinterpret_cast<const uint4*>(blk2));
+                        const uint32_t q4_2 = __ldcs(reinterpret_cast<const uint32_t*>(blk2 + qsOff));
+                        const uint4 hdr3 = __ldg(reinterpret_cast<const uint4*>(blk3));
+                        const uint32_t q4_3 = __ldcs(reinterpret_cast<const uint32_t*>(blk3 + qsOff));
                         accumBlockFull(hdr0, q4_0, b * 256);
                         accumBlockFull(hdr1, q4_1, (b + 1) * 256);
+                        accumBlockFull(hdr2, q4_2, (b + 2) * 256);
+                        accumBlockFull(hdr3, q4_3, (b + 3) * 256);
                     }
-                    if (b < numBlocks) {
+                    for (; b < numBlocks; ++b) {
                         const uint8_t* blk = wRow + b * 144;
                         const uint4 hdr = __ldg(reinterpret_cast<const uint4*>(blk));
                         const uint32_t q4 = __ldcs(reinterpret_cast<const uint32_t*>(blk + qsOff));
@@ -1023,44 +1031,45 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
                         }
                     }
                 } else {
-                    uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(wRow));
-                    uint32_t curQ4 = __ldcs(reinterpret_cast<const uint32_t*>(wRow + qsOff));
                     for (long long b = 0; b < numBlocks; ++b) {
-                        uint4 nextHdr;
-                        uint32_t nextQ4;
-                        if (b + 1 < numBlocks) {
-                            const uint8_t* nextBlk = wRow + (b + 1) * 144;
-                            nextHdr = __ldg(reinterpret_cast<const uint4*>(nextBlk));
-                            nextQ4 = __ldcs(reinterpret_cast<const uint32_t*>(nextBlk + qsOff));
-                        }
+                        const uint8_t* blk = wRow + b * 144;
+                        const uint4 curHdr = __ldg(reinterpret_cast<const uint4*>(blk));
+                        const uint32_t curQ4 = __ldcs(reinterpret_cast<const uint32_t*>(blk + qsOff));
                         AccT dSc0, dMin0, dSc1, dMin1;
                         qmmDecodeQ4KHeaderUint4<AccT>(curHdr, pairIdx, s0, dSc0, dMin0, dSc1, dMin1);
                         const long long kBase = b * 256;
-                        const long long k0 = kBase + elem0;
-                        const long long k1 = kBase + elem1;
-                        const AccT qLo0 = static_cast<AccT>(curQ4 & 0x0Fu);
-                        const AccT qLo1 = static_cast<AccT>((curQ4 >> 8) & 0x0Fu);
-                        const AccT qLo2 = static_cast<AccT>((curQ4 >> 16) & 0x0Fu);
-                        const AccT qLo3 = static_cast<AccT>((curQ4 >> 24) & 0x0Fu);
-                        const AccT qHi0 = static_cast<AccT>((curQ4 >> 4) & 0x0Fu);
-                        const AccT qHi1 = static_cast<AccT>((curQ4 >> 12) & 0x0Fu);
-                        const AccT qHi2 = static_cast<AccT>((curQ4 >> 20) & 0x0Fu);
-                        const AccT qHi3 = static_cast<AccT>(curQ4 >> 28);
+                        {
+                            const ActT* pLo = aBase0 + kBase + elem0;
+                            const AccT wLo0 = dSc0 * static_cast<AccT>(curQ4 & 0x0Fu) - dMin0;
+                            const AccT wLo1 = dSc0 * static_cast<AccT>((curQ4 >> 8) & 0x0Fu) - dMin0;
+                            const AccT wLo2 = dSc0 * static_cast<AccT>((curQ4 >> 16) & 0x0Fu) - dMin0;
+                            const AccT wLo3 = dSc0 * static_cast<AccT>((curQ4 >> 24) & 0x0Fu) - dMin0;
 #pragma unroll
-                        for (int mi = 0; mi < BM; ++mi) {
-                            if (mBase + mi < M) {
-                                AccT a0, a1, a2, a3, b0, b1, b2, b3;
-                                qmmLoad4<ActT, AccT>(aBase0 + mi * K + k0, true, a0, a1, a2, a3);
-                                qmmLoad4<ActT, AccT>(aBase0 + mi * K + k1, true, b0, b1, b2, b3);
-                                const AccT dot0 = a0 * qLo0 + a1 * qLo1 + a2 * qLo2 + a3 * qLo3;
-                                const AccT sum0 = (a0 + a1) + (a2 + a3);
-                                const AccT dot1 = b0 * qHi0 + b1 * qHi1 + b2 * qHi2 + b3 * qHi3;
-                                const AccT sum1 = (b0 + b1) + (b2 + b3);
-                                acc[mi] += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
+                            for (int mi = 0; mi < BM; ++mi) {
+                                if (mBase + mi < M) {
+                                    AccT a0, a1, a2, a3;
+                                    qmmLoad4<ActT, AccT>(pLo, true, a0, a1, a2, a3);
+                                    acc[mi] += a0 * wLo0 + a1 * wLo1 + a2 * wLo2 + a3 * wLo3;
+                                }
+                                pLo += K;
                             }
                         }
-                        curHdr = nextHdr;
-                        curQ4 = nextQ4;
+                        {
+                            const ActT* pHi = aBase0 + kBase + elem0 + 32;
+                            const AccT wHi0 = dSc1 * static_cast<AccT>((curQ4 >> 4) & 0x0Fu) - dMin1;
+                            const AccT wHi1 = dSc1 * static_cast<AccT>((curQ4 >> 12) & 0x0Fu) - dMin1;
+                            const AccT wHi2 = dSc1 * static_cast<AccT>((curQ4 >> 20) & 0x0Fu) - dMin1;
+                            const AccT wHi3 = dSc1 * static_cast<AccT>(curQ4 >> 28) - dMin1;
+#pragma unroll
+                            for (int mi = 0; mi < BM; ++mi) {
+                                if (mBase + mi < M) {
+                                    AccT b0, b1, b2, b3;
+                                    qmmLoad4<ActT, AccT>(pHi, true, b0, b1, b2, b3);
+                                    acc[mi] += b0 * wHi0 + b1 * wHi1 + b2 * wHi2 + b3 * wHi3;
+                                }
+                                pHi += K;
+                            }
+                        }
                     }
 #pragma unroll
                     for (int mi = 0; mi < BM; ++mi) {
@@ -1080,14 +1089,10 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
     for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
          mBase < M;
          mBase += static_cast<long long>(gridDim.y) * BM) {
-        const ActT* aRows[BM];
-        bool validRow[BM];
+        const ActT* aBase0 = act + mBase * K;
         AccT acc[BM];
 #pragma unroll
         for (int mi = 0; mi < BM; ++mi) {
-            const long long m = mBase + mi;
-            validRow[mi] = (m < M);
-            aRows[mi] = validRow[mi] ? (act + m * K) : act;
             acc[mi] = static_cast<AccT>(0);
         }
 
@@ -1097,40 +1102,44 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 4 ? 6 : 4) static vo
             uint32_t q4;
             qmmLoadQ4KHeaderAndQs<AccT>(block, alignedBlock, pairIdx, s0, s1, qsOff,
                                         dSc0, dMin0, dSc1, dMin1, q4);
-
-            const AccT qLo0 = static_cast<AccT>(q4 & 0x0Fu);
-            const AccT qHi0 = static_cast<AccT>((q4 >> 4) & 0x0Fu);
-            const AccT qLo1 = static_cast<AccT>((q4 >> 8) & 0x0Fu);
-            const AccT qHi1 = static_cast<AccT>((q4 >> 12) & 0x0Fu);
-            const AccT qLo2 = static_cast<AccT>((q4 >> 16) & 0x0Fu);
-            const AccT qHi2 = static_cast<AccT>((q4 >> 20) & 0x0Fu);
-            const AccT qLo3 = static_cast<AccT>((q4 >> 24) & 0x0Fu);
-            const AccT qHi3 = static_cast<AccT>(q4 >> 28);
-
             const long long kBase = b * 256;
-            const long long k0 = kBase + elem0;
-            const long long k1 = kBase + elem1;
-
+            {
+                const ActT* pLo = aBase0 + kBase + elem0;
+                const AccT wLo0 = dSc0 * static_cast<AccT>(q4 & 0x0Fu) - dMin0;
+                const AccT wLo1 = dSc0 * static_cast<AccT>((q4 >> 8) & 0x0Fu) - dMin0;
+                const AccT wLo2 = dSc0 * static_cast<AccT>((q4 >> 16) & 0x0Fu) - dMin0;
+                const AccT wLo3 = dSc0 * static_cast<AccT>((q4 >> 24) & 0x0Fu) - dMin0;
 #pragma unroll
-            for (int mi = 0; mi < BM; ++mi) {
-                if (validRow[mi]) {
-                    const ActT* aRow = aRows[mi];
-                    AccT a0, a1, a2, a3;
-                    qmmLoad4<ActT, AccT>(aRow + k0, alignedAct, a0, a1, a2, a3);
-                    const AccT dot0 = a0 * qLo0 + a1 * qLo1 + a2 * qLo2 + a3 * qLo3;
-                    const AccT sum0 = a0 + a1 + a2 + a3;
-                    AccT b0, b1, b2, b3;
-                    qmmLoad4<ActT, AccT>(aRow + k1, alignedAct, b0, b1, b2, b3);
-                    const AccT dot1 = b0 * qHi0 + b1 * qHi1 + b2 * qHi2 + b3 * qHi3;
-                    const AccT sum1 = b0 + b1 + b2 + b3;
-                    acc[mi] += (dSc0 * dot0 - dMin0 * sum0) + (dSc1 * dot1 - dMin1 * sum1);
+                for (int mi = 0; mi < BM; ++mi) {
+                    if (mBase + mi < M) {
+                        AccT a0, a1, a2, a3;
+                        qmmLoad4<ActT, AccT>(pLo, alignedAct, a0, a1, a2, a3);
+                        acc[mi] += a0 * wLo0 + a1 * wLo1 + a2 * wLo2 + a3 * wLo3;
+                    }
+                    pLo += K;
+                }
+            }
+            {
+                const ActT* pHi = aBase0 + kBase + elem0 + 32;
+                const AccT wHi0 = dSc1 * static_cast<AccT>((q4 >> 4) & 0x0Fu) - dMin1;
+                const AccT wHi1 = dSc1 * static_cast<AccT>((q4 >> 12) & 0x0Fu) - dMin1;
+                const AccT wHi2 = dSc1 * static_cast<AccT>((q4 >> 20) & 0x0Fu) - dMin1;
+                const AccT wHi3 = dSc1 * static_cast<AccT>(q4 >> 28) - dMin1;
+#pragma unroll
+                for (int mi = 0; mi < BM; ++mi) {
+                    if (mBase + mi < M) {
+                        AccT b0, b1, b2, b3;
+                        qmmLoad4<ActT, AccT>(pHi, alignedAct, b0, b1, b2, b3);
+                        acc[mi] += b0 * wHi0 + b1 * wHi1 + b2 * wHi2 + b3 * wHi3;
+                    }
+                    pHi += K;
                 }
             }
         }
 
 #pragma unroll
         for (int mi = 0; mi < BM; ++mi) {
-            if (validRow[mi]) {
+            if (mBase + mi < M) {
                 const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
                 if (laneId == 0) {
                     out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
