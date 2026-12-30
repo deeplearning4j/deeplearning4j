@@ -26,8 +26,10 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -230,8 +232,15 @@ public final class ExternalMtpGraphBuilder {
             if (sd.hasVariable(fcVarName)) {
                 sd.associateArrayWithVariable(fcAdapted, fcVarName);
             }
-            Map<String, INDArray> fcMap = Collections.singletonMap(fcVarName, fcAdapted);
-            SDVariable delta = QuantizedLinear.matMul(sd, "ext_mtp_3tap_delta", hCat, fcVar, fcMap, fcVarName, dtype);
+            SDVariable delta;
+            if ((dtype == DataType.HALF || dtype == DataType.BFLOAT16) && hasQuantizedTargetOps(sd)) {
+                MMulTranspose transposeB = MMulTranspose.builder().transposeB(true).build();
+                delta = new Mmul(sd, hCat, fcVar, transposeB, Mmul.Arithmetic.LEGACY)
+                        .outputVariable().rename("ext_mtp_3tap_delta");
+            } else {
+                Map<String, INDArray> fcMap = Collections.singletonMap(fcVarName, fcAdapted);
+                delta = QuantizedLinear.matMul(sd, "ext_mtp_3tap_delta", hCat, fcVar, fcMap, fcVarName, dtype);
+            }
             SDVariable baseHidden = finalHidden.dataType() == dtype
                     ? finalHidden
                     : GGMLDTypePolicy.castTo(finalHidden, "ext_mtp_3tap_base_cast", dtype);
@@ -728,5 +737,25 @@ public final class ExternalMtpGraphBuilder {
         SDVariable xIn = GGMLDTypePolicy.castTo(x, name + "_in", dtype);
         SDVariable wIn = GGMLDTypePolicy.castTo(weightVar, name + "_w", dtype);
         return sd.nn().rmsNorm(name, xIn, wIn, eps);
+    }
+
+    private static boolean hasQuantizedTargetOps(SameDiff sd) {
+        if (sd == null || sd.getOps() == null) {
+            return false;
+        }
+        for (SameDiffOp sdOp : sd.getOps().values()) {
+            if (sdOp == null || sdOp.getOp() == null) {
+                continue;
+            }
+            String opName = sdOp.getOp().opName();
+            if ("modelopt_nvfp4_linear".equals(opName)
+                    || "modelopt_fp8_linear".equals(opName)
+                    || "moe_indexed_ffn".equals(opName)
+                    || "ggml_qmatmul".equals(opName)
+                    || "mlx_affine_linear".equals(opName)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

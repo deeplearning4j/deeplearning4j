@@ -810,9 +810,9 @@ public class ModelIOConfig {
 
         for (String input : inputs) {
             // ModelIOConfig describes the target decoder. Auxiliary predictor branches own their
-            // inputs independently; allowing an mtp_* placeholder to win this first-match scan can
-            // silently route target prefill/decode controls to the predictor namespace.
-            if (input.startsWith("mtp_")) {
+            // inputs independently; allowing an mtp_* or dflash_* placeholder to win this first-match
+            // scan can silently route target prefill/decode controls to the predictor namespace.
+            if (input.startsWith("mtp_") || input.startsWith("dflash_")) {
                 continue;
             }
 

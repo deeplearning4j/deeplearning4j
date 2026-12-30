@@ -2207,6 +2207,35 @@ DECLARE_CUSTOM_OP(hc_gated_mean, 2, 1, false, 0, -2);
 DECLARE_CUSTOM_OP(hc_combine, 2, 1, false, 0, -2);
 #endif
 
+/**
+ * dflash_grouped_conv - DFlash2 grouped dynamic depthwise K-tap causal convolution across a block.
+ * Computes out[b, s, d] = sum_{t=0..taps-1, t <= (s % blockSize)} (base[t, d] + delta[b, s, t, d / groupSize]) * x[b, s - t, d]
+ * in FP32 accumulation and writes [B, S, D] in x's dtype.
+ * Inputs: 0 x [B, S, D], 1 delta [B, S, taps, numGroups], 2 base [taps, D].
+ * Output: 0 out [B, S, D].
+ * I args: 0 blockSize (> 0), 1 groupSize (> 0), 2 taps (> 0).
+ */
+#if NOT_EXCLUDED(OP_dflash_grouped_conv)
+DECLARE_CUSTOM_OP(dflash_grouped_conv, 3, 1, false, 0, 3);
+#endif
+
+/**
+ * dflash_candidate_select - DFlash2 fused top-K unary candidate extraction + rank-R greedy lattice walk.
+ * Inputs:
+ *   0 logits       [B, E, V]  FLOAT32/HALF/BFLOAT16
+ *   1 projHidden   [B, E, R]  FLOAT32/HALF/BFLOAT16
+ *   2 predCodebook [V, R]     FLOAT32/HALF/BFLOAT16
+ *   3 succCodebook [V, R]     FLOAT32/HALF/BFLOAT16
+ *   4 anchorIds    [B]        INT64 (or INT32)
+ * Output:
+ *   0 selectedIds  [B, E]     INT64
+ * I args: 0 topK (> 0, e.g. 16).
+ * T args (optional): 0 outputMultiplier (default 1.0), 1 softcap (default 0.0 = disabled).
+ */
+#if NOT_EXCLUDED(OP_dflash_candidate_select)
+DECLARE_CUSTOM_OP(dflash_candidate_select, 5, 1, false, -2, 1);
+#endif
+
 // ── GLU-family gated activations: out = act(x[...,:D/2]) * x[...,D/2:] ──
 // (implementations in generic/nn/llm_composed_ops.cpp)
 #if NOT_EXCLUDED(OP_swiglu)

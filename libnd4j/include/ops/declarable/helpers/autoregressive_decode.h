@@ -371,6 +371,36 @@ struct AutoregressiveDecodeConfig {
     int draftNumKvInputs = 0;
     int draftKvInputExtIndices[DRAFT_MAX_KV_INPUTS] = {};
 
+    // ─── Round 181: DFlash2 block-diffusion drafter (speculatorType 4) ────────
+    // Fixed-block causal sliding-window draft plan (T = dflashBlockSize, e.g. 8)
+    // + fixed-block KV materialization plan (L = dflashBlockSize, writes true
+    // target context K/V into dflash_past_key_values.{0..L-1} after verify).
+    // Wire: tArgs[27..42] + DFL2 trailer at tArgs[45..], optionalMask bit 18 (262144).
+    static constexpr int DFLASH2_MAX_LAYERS = 16;
+    graph::NativeDynamicShapePlan* dflashDraftPlanHandle = nullptr;
+    void* dflashDraftExtInputContext = nullptr;
+    int dflashDraftNumPlanExternalInputs = 0;
+    int dflashDraftNumPlanOutputs = 0;
+    int dflashDraftInputIdsExtIdx = -1;       // dflash_input_ids [1, B] INT64
+    int dflashDraftAnchorIdExtIdx = -1;       // dflash_anchor_id [1] INT64
+    int dflashDraftCausalMaskExtIdx = -1;     // dflash_causal_mask [1, 1, B, dflashCap] FLOAT
+    int dflashDraftPositionOffsetExtIdx = -1; // dflash_position_offset [] INT64
+    int dflashDraftCachePositionExtIdx = -1;  // dflash_cache_position [] INT64
+    int dflashDraftIdsOutputIdx = -1;         // dflash_draft_ids [1, B-1] INT64
+    int dflashTargetHiddenOutputIdx = -1;     // target_hidden_states output idx on TARGET plan
+    int dflashBlockSize = 0;                  // e.g. 8
+    LongType dflashMaskTokenId = 0;           // e.g. 248077
+    int dflashSlidingWindow = 0;              // e.g. 2048
+    graph::NativeDynamicShapePlan* dflashKvPlanHandle = nullptr;
+    void* dflashKvExtInputContext = nullptr;
+    int dflashKvNumPlanExternalInputs = 0;
+    int dflashKvNumPlanOutputs = 0;
+    int dflashKvCtxHiddenExtIdx = -1;         // dflash_kv_ctx_hidden [1, B, D]
+    int dflashKvPositionOffsetExtIdx = -1;    // dflash_kv_position_offset [] INT64
+    int dflashNumLayers = 0;                  // e.g. 5
+    int dflashDraftKvInputExtIndices[2 * DFLASH2_MAX_LAYERS] = {}; // k0,v0,k1,v1,... on draft context
+    int dflashKvOutputIndices[2 * DFLASH2_MAX_LAYERS] = {};        // k0,v0,k1,v1,... on kv plan outputs
+
     // Unified token-selection policy. Scalar greedy/sample are supported today; wider policies are
     // parsed and validated by tokenSamplePolicy so they cannot silently run as greedy.
     TokenSampleConfig sampleConfig;

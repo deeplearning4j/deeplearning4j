@@ -817,11 +817,11 @@ public class GenerationPipeline implements AutoCloseable {
                 && decoder.hasVariable("mtp_past_key_values.key")) {
             mtpDisabledReason = "Legacy unindexed MTP KV cache layout (mtp_past_key_values.key)";
         }
-        this.bundledMtpDetected = mtpDetected;
+        this.bundledMtpDetected = mtpDetected || hasDflash2Graph(decoder);
         this.bundledMtpDisabledReason = mtpDisabledReason;
-        this.bundledMtpActive = decoder != null && hasBundledMtpGraph(decoder);
+        this.bundledMtpActive = decoder != null && (hasDflash2Graph(decoder) || hasBundledMtpGraph(decoder));
         this.mtpHeadSource = this.bundledMtpActive ? "BUNDLED" : "NONE";
-        this.mtpHeadFormat = this.bundledMtpActive ? "BUNDLED" : null;
+        this.mtpHeadFormat = hasDflash2Graph(decoder) ? "DFLASH2" : (this.bundledMtpActive ? "BUNDLED" : null);
         this.mtpHeadPath = null;
         String specDisabledReason = null;
         if (decoder != null) {
@@ -845,7 +845,8 @@ public class GenerationPipeline implements AutoCloseable {
                 log.info("[ONNX-KV] Native OnnxMultiHeadAttention causal mask enabled ({} ops) before DSP compilation",
                         updated);
             }
-            if (hasBundledMtpGraph(decoder)
+            if (!hasDflash2Graph(decoder)
+                    && hasBundledMtpGraph(decoder)
                     && config.getMaxSpeculativeTokens() > 0
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.NGRAM
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.DRAFT) {
@@ -947,6 +948,9 @@ public class GenerationPipeline implements AutoCloseable {
         };
         for (String name : runtimeInputs) {
             if (name != null && decoder.hasVariable(name)) mutableInputs.add(name);
+        }
+        for (String dflashName : DFlash2SessionState.allMutablePlaceholderNames(decoder)) {
+            if (decoder.hasVariable(dflashName)) mutableInputs.add(dflashName);
         }
 
         ModelIOConfig.KVCacheNames kvInputs = ModelIOConfig.findKVCacheInputNames(decoder);
@@ -1923,7 +1927,7 @@ public class GenerationPipeline implements AutoCloseable {
         if (state == null || state.terminalResult != null || config == null) {
             return 0;
         }
-        DecodePolicy policy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+        DecodePolicy policy = resolveDecodePolicy(state.sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
         if (policy.kind != DecodePolicyKind.SPECULATIVE) {
             return 0;
         }
@@ -2564,7 +2568,7 @@ public class GenerationPipeline implements AutoCloseable {
 
     /** Resolve the ADR 0106 decode policy for the current call. */
     private DecodePolicy activeDecodePolicy() {
-        return resolveDecodePolicy(effectiveSampling(), config, hasBundledMtpGraph(), nativeSpeculationSupported);
+        return resolveDecodePolicy(effectiveSampling(), config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
     }
 
     /** Whether this pipeline's loaded decoder exposes a usable bundled NextN/MTP predictor. */
@@ -2605,7 +2609,7 @@ public class GenerationPipeline implements AutoCloseable {
         SamplingConfig sampling = activeSamplingConfig != null ? activeSamplingConfig : SamplingConfig.defaultConfig();
         DecodePolicy policy;
         try {
-            policy = resolveDecodePolicy(sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+            policy = resolveDecodePolicy(sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
         } catch (IllegalArgumentException ignored) {
             return "NONE";
         }
@@ -2638,7 +2642,7 @@ public class GenerationPipeline implements AutoCloseable {
         }
         SamplingConfig sampling = activeSamplingConfig != null ? activeSamplingConfig : SamplingConfig.defaultConfig();
         try {
-            DecodePolicy policy = resolveDecodePolicy(sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+            DecodePolicy policy = resolveDecodePolicy(sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
             switch (policy.kind) {
                 case BEAM:
                     return "BEAM";
@@ -3267,14 +3271,20 @@ public class GenerationPipeline implements AutoCloseable {
                 ? SpeculativeDrafter.AUTO : config.getSpeculativeDrafter();
         boolean speculating = decodePolicy.kind == DecodePolicyKind.SPECULATIVE
                 && config.getMaxSpeculativeTokens() > 0;
-        if (drafter == SpeculativeDrafter.MTP && speculating && !hasBundledMtpGraph()) {
+        if (drafter == SpeculativeDrafter.MTP && speculating && !hasNativeMtpOrDflashGraph()) {
             throw new IllegalStateException(
-                    "speculativeDrafter=MTP requires a decoder with a bundled MTP predictor");
+                    "speculativeDrafter=MTP requires a decoder with a bundled MTP or DFlash2 predictor");
         }
-        // Drafter precedence (AUTO): a configured draft model, then the bundled MTP predictor, then n-gram.
+        // Drafter precedence (AUTO): a configured draft model, then DFlash2, then bundled MTP, then n-gram.
         boolean useNativeDraft = usesNativeDraft(decodePolicy);
-        boolean useNativeMtp = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
-                && drafter != SpeculativeDrafter.DRAFT && hasBundledMtpGraph();
+        boolean useNativeDflash = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
+                && drafter != SpeculativeDrafter.DRAFT && hasDflash2Graph();
+        boolean useNativeMtp = speculating && !useNativeDraft && !useNativeDflash
+                && drafter != SpeculativeDrafter.NGRAM && drafter != SpeculativeDrafter.DRAFT
+                && hasBundledMtpGraph();
+        if (useNativeDflash) {
+            log.info("[DFLASH2] Parallel block-diffusion drafter enabled (K={})", config.getMaxSpeculativeTokens());
+        }
         if (useNativeMtp) {
             log.info("[MTP] Bundled NextN predictor enabled (K={})", config.getMaxSpeculativeTokens());
         }
@@ -3308,7 +3318,7 @@ public class GenerationPipeline implements AutoCloseable {
         // selected at runtime after a speculative freeze) runs as activeWindow=1 on
         // the SAME W-wide plan — greedy is the 1x1 special case of the substrate
         // (ADR 0106). Only widening beyond the frozen envelope forces a re-freeze.
-        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported), reuseState);
+        int decodeWidth = frozenDecodeWindow(resolveDecodePolicy(sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported), reuseState);
         if (decodeWidth > 1 && config.isRotatingKvEnabled()) {
             throw new IllegalStateException("Rotating KV decodes one token per native call (its physical "
                     + "write slot wraps per token), so it cannot run the W=" + decodeWidth
@@ -3345,7 +3355,7 @@ public class GenerationPipeline implements AutoCloseable {
         int configuredChunkSize = config.getPrefillChunkSize();
         boolean chunkedPrefill = fixedBuffers
                 && configuredChunkSize > 0
-                && canUseChunkedPrefill(config, decoder, kvInputNames, cachePosName, useNativeDraft, useNativeMtp)
+                && canUseChunkedPrefill(config, decoder, kvInputNames, cachePosName, useNativeDraft, useNativeMtp || useNativeDflash)
                 && configuredChunkSize < maxKvLen
                 && (((long) Math.max(0, actualPrefillLen - 1) / configuredChunkSize) * configuredChunkSize
                         + configuredChunkSize <= maxKvLen);
@@ -3400,9 +3410,9 @@ public class GenerationPipeline implements AutoCloseable {
             maskDtype = decoder.getVariable(causalMaskName).dataType();
         }
         boolean elideCausalMask = canElideMaterializedCausalMask(
-                decoder, causalMaskName, config, useNativeDraft, useNativeMtp, decodeWidth);
+                decoder, causalMaskName, config, useNativeDraft, useNativeMtp || useNativeDflash, decodeWidth);
         boolean elidePrefillCausalMask = elideCausalMask
-                || (chunkedPrefill && (useNativeMtp || useNativeDraft)
+                || (chunkedPrefill && (useNativeMtp || useNativeDraft || useNativeDflash)
                         && canElideMaterializedCausalMask(decoder, causalMaskName, config, false, false, 1));
         if (elidePrefillCausalMask) {
             int updated = enableNativeCausalMaskOnDecoder(decoder, causalMaskName);
@@ -3424,12 +3434,15 @@ public class GenerationPipeline implements AutoCloseable {
                     numLayers);
         }
 
-        boolean includeTargetHidden = useNativeMtp
+        final String activeTargetHiddenName = useNativeDflash
+                ? DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT : TARGET_HIDDEN_STATES_NAME;
+        final boolean needsTargetHidden = useNativeMtp || useNativeDflash;
+        boolean includeTargetHidden = needsTargetHidden
                 || (reuseState != null && reuseState.decodeOutputNames != null
-                        && reuseState.decodeOutputNames.contains(TARGET_HIDDEN_STATES_NAME));
+                        && reuseState.decodeOutputNames.contains(activeTargetHiddenName));
         List<String> prefillOutputNames = new ArrayList<>();
         prefillOutputNames.add(effectiveLogitsName);
-        if (includeTargetHidden) prefillOutputNames.add(TARGET_HIDDEN_STATES_NAME);
+        if (includeTargetHidden) prefillOutputNames.add(activeTargetHiddenName);
         if (!skipChunkedKvReadback) {
             for (int i = 0; i < numLayers; i++) {
                 int layerIdx = extractLayerIndex(kvInputNames.keyNames.get(i));
@@ -3456,6 +3469,12 @@ public class GenerationPipeline implements AutoCloseable {
         INDArray prefillLogits = null;
         INDArray targetPrefillHidden = null;
         MtpPreparedState chunkedMtp = null;
+        DFlash2SessionState preparedDflash = useNativeDflash
+                ? DFlash2SessionState.createOrReuse(decoder, reuseState != null ? reuseState.dflash2 : null, maxKvLen)
+                : null;
+        int dflashTailStart = (preparedDflash != null && preparedDflash.slidingWindow > 0)
+                ? Math.max(0, actualPrefillLen + 1 - preparedDflash.slidingWindow)
+                : 0;
         int chunkedMtpLastChunkOffset = 0;
         int chunkedMtpLastChunkLen = 0;
         int chunkedMtpChunkSeqLen = prefillSeqLen;
@@ -3480,12 +3499,14 @@ public class GenerationPipeline implements AutoCloseable {
             // pre-allocated staticKvBuffers [1, maxKvLen, kvH, headDim] and recurrentStateBuffers.
             // When reuseState already holds a matching leading prefix in place (KV + exact recurrent
             // state boundary when recurrent ops are present), skip straight to the suffix chunks.
-            boolean hasMtpKv = !useNativeMtp || (reuseState != null && reuseState.mtpKvBuffers != null
+            boolean hasMtpKv = (!useNativeMtp || (reuseState != null && reuseState.mtpKvBuffers != null
                     && reuseState.mtpKvBuffers.containsKey(MTP_KEY_CACHE_NAME)
-                    && reuseState.mtpKvBuffers.containsKey(MTP_VALUE_CACHE_NAME));
+                    && reuseState.mtpKvBuffers.containsKey(MTP_VALUE_CACHE_NAME)))
+                    && (!useNativeDflash || (reuseState != null && reuseState.dflash2 != null
+                    && reuseState.dflash2.hasAllocatedKvBuffers()));
             InPlacePrefixReuse inPlaceReuse = (!useNativeDraft && hasMtpKv)
                     ? resolveInPlaceChunkedReuse(
-                            reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty(), useNativeMtp)
+                            reuseState, promptTokenIds, actualPrefillLen, !recurrentStates.isEmpty(), useNativeMtp || useNativeDflash)
                     : InPlacePrefixReuse.NONE;
             int reusePrefixLen = inPlaceReuse.reusePrefixLen;
             if (reuseState != null && reuseState.deferredPrefixCachePromptIds != null && prefixBlockPool != null) {
@@ -3638,7 +3659,7 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
-            if (reusePrefixLen == 0 && prefixBlockPool != null && !useNativeDraft && !useNativeMtp
+            if (reusePrefixLen == 0 && prefixBlockPool != null && !useNativeDraft && !useNativeMtp && !useNativeDflash
                     && !config.isRotatingKvEnabled() && !isQuantizedV2 && actualPrefillLen > 1) {
                 int restoredFromPool = restorePrefixBlockPoolIntoFixedChunkedBuffers(
                         promptTokenIds, actualPrefillLen, prefillSeqLen, maxKvLen,
@@ -3945,6 +3966,15 @@ public class GenerationPipeline implements AutoCloseable {
                                     chunkedMtp, promptTokenIds, -1, chunkHidden,
                                     chunkOffset, actualChunkLen, activeChunkSeqLen, maxKvLen,
                                     reusePrefixLen == 0 && chunkOffset == 0);
+                        } else if (useNativeDflash && preparedDflash != null) {
+                            INDArray chunkHidden = chunkOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
+                            if (chunkHidden == null) {
+                                throw new IllegalStateException("DFlash2 graph did not return "
+                                        + DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT
+                                        + " during chunked target prefill at offset=" + chunkOffset);
+                            }
+                            preparedDflash.materializeContextRange(
+                                    chunkHidden, chunkOffset, actualChunkLen, dflashTailStart);
                         }
                         for (INDArray out : chunkOutputs.values()) {
                             if (out != null && !out.wasClosed()) {
@@ -3961,8 +3991,17 @@ public class GenerationPipeline implements AutoCloseable {
                             chunkedMtpLastChunkOffset = chunkOffset;
                             chunkedMtpLastChunkLen = actualChunkLen;
                             chunkedMtpClearOnLast = (reusePrefixLen == 0 && chunkOffset == 0);
+                        } else if (useNativeDflash && preparedDflash != null) {
+                            INDArray lastChunkHidden = chunkOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
+                            if (lastChunkHidden == null) {
+                                throw new IllegalStateException("DFlash2 graph did not return "
+                                        + DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT
+                                        + " during final chunked target prefill");
+                            }
+                            preparedDflash.materializeContextRange(
+                                    lastChunkHidden, chunkOffset, actualChunkLen, dflashTailStart);
                         } else if (includeTargetHidden) {
-                            INDArray unusedPrefillHidden = chunkOutputs.get(TARGET_HIDDEN_STATES_NAME);
+                            INDArray unusedPrefillHidden = chunkOutputs.get(activeTargetHiddenName);
                             if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
                                 unusedPrefillHidden.close();
                             }
@@ -4238,16 +4277,22 @@ public class GenerationPipeline implements AutoCloseable {
                 nativeOps.getMemoryPoolStats(dev, pu, pr);
                 System.err.printf("[DSP-TRACE] prefill-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
             }
-            targetPrefillHidden = useNativeMtp ? prefillOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
-            if (!useNativeMtp && includeTargetHidden) {
-                INDArray unusedPrefillHidden = prefillOutputs.get(TARGET_HIDDEN_STATES_NAME);
+            targetPrefillHidden = needsTargetHidden ? prefillOutputs.get(activeTargetHiddenName) : null;
+            if (!needsTargetHidden && includeTargetHidden) {
+                INDArray unusedPrefillHidden = prefillOutputs.get(activeTargetHiddenName);
                 if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
                     unusedPrefillHidden.close();
                 }
             }
-            if (useNativeMtp && targetPrefillHidden == null) {
-                throw new IllegalStateException("Bundled MTP graph did not return " + TARGET_HIDDEN_STATES_NAME
+            if (needsTargetHidden && targetPrefillHidden == null) {
+                throw new IllegalStateException("Target decoder did not return " + activeTargetHiddenName
                         + " during target prefill");
+            }
+            if (useNativeDflash && preparedDflash != null) {
+                preparedDflash.materializeContextRange(
+                        targetPrefillHidden, 0, actualPrefillLen, dflashTailStart);
+                targetPrefillHidden.close();
+                targetPrefillHidden = null;
             }
 
             prefillLogits = prefillOutputs.get(effectiveLogitsName);
@@ -4829,7 +4874,7 @@ public class GenerationPipeline implements AutoCloseable {
         warmupDecodeOutputNames.set(0, logitsName);
         List<String> decodeOutputNames = new ArrayList<>();
         decodeOutputNames.add(logitsName);
-        if (includeTargetHidden) decodeOutputNames.add(TARGET_HIDDEN_STATES_NAME);
+        if (includeTargetHidden) decodeOutputNames.add(activeTargetHiddenName);
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             if (!isInPlaceQsaKeyCache(decoder, pair)) {
                 decodeOutputNames.add(pair.outputName);
@@ -4875,15 +4920,15 @@ public class GenerationPipeline implements AutoCloseable {
         Map<String, INDArray> decodeOutputs =
                 decoder.output(decodeInputMap, warmupDecodeOutputNames.toArray(new String[0]));
 
-        INDArray targetWarmupHidden = useNativeMtp ? decodeOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
-        if (!useNativeMtp && includeTargetHidden) {
-            INDArray unusedWarmupHidden = decodeOutputs.get(TARGET_HIDDEN_STATES_NAME);
+        INDArray targetWarmupHidden = needsTargetHidden ? decodeOutputs.get(activeTargetHiddenName) : null;
+        if (!needsTargetHidden && includeTargetHidden) {
+            INDArray unusedWarmupHidden = decodeOutputs.get(activeTargetHiddenName);
             if (unusedWarmupHidden != null && !unusedWarmupHidden.wasClosed()) {
                 unusedWarmupHidden.close();
             }
         }
-        if (useNativeMtp && targetWarmupHidden == null) {
-            throw new IllegalStateException("Bundled MTP graph did not return " + TARGET_HIDDEN_STATES_NAME
+        if (needsTargetHidden && targetWarmupHidden == null) {
+            throw new IllegalStateException("Target decoder did not return " + activeTargetHiddenName
                     + " during target warmup");
         }
         INDArray decodeLogits = decodeOutputs.get(logitsName);
@@ -4958,6 +5003,9 @@ public class GenerationPipeline implements AutoCloseable {
             closeOutputsExcept(decodeOutputs, Collections.emptyList());
             if (targetPrefillHidden != null && !targetPrefillHidden.wasClosed()) targetPrefillHidden.close();
             if (targetWarmupHidden != null && !targetWarmupHidden.wasClosed()) targetWarmupHidden.close();
+            if (preparedDflash != null && (reuseState == null || reuseState.dflash2 != preparedDflash)) {
+                preparedDflash.close();
+            }
             log.warn("Native plan handle not available for GGUF -- returning partial result");
             // On reuse these buffers are the retained state's own — leave them for the caller to free
             // via reuseState.close(); only the non-reuse path owns and frees them inline here.
@@ -5035,7 +5083,7 @@ public class GenerationPipeline implements AutoCloseable {
         // leaving them open leaks ~736 MB of device pool memory per turn under nopointergc=true.
         List<INDArray> retainedWarmupOutputs = new ArrayList<>(warmupRecurrentCopyDonors.size() + 1);
         retainedWarmupOutputs.addAll(warmupRecurrentCopyDonors);
-        if (useNativeMtp && targetWarmupHidden != null) {
+        if (needsTargetHidden && targetWarmupHidden != null) {
             retainedWarmupOutputs.add(targetWarmupHidden);
         }
         closeOutputsExcept(decodeOutputs, retainedWarmupOutputs);
@@ -5050,8 +5098,8 @@ public class GenerationPipeline implements AutoCloseable {
         int pleNgramExtIdx = (pleHasher != null && decoder.hasVariable(PleNgramHasher.PLE_NGRAM_IDS_INPUT))
                 ? resolveExtInputIdx(executor, PleNgramHasher.PLE_NGRAM_IDS_INPUT) : -1;
         int logitsOutputIdx = resolveOutputIdx(executor, logitsName);
-        int targetHiddenOutputIdx = useNativeMtp
-                ? resolveOutputIdx(executor, TARGET_HIDDEN_STATES_NAME) : -1;
+        int targetHiddenOutputIdx = needsTargetHidden
+                ? resolveOutputIdx(executor, activeTargetHiddenName) : -1;
 
         int embeddingsExtIdx = -1;
         int maskExtIdx = -1;
@@ -5192,6 +5240,14 @@ public class GenerationPipeline implements AutoCloseable {
             // This source backs the queued h_P → MTP carry copy. The native decode's returned token
             // count is the next natural completion boundary, so retain it with the other warmup donors.
             warmupRecurrentCopyDonors.add(targetWarmupHidden);
+        }
+
+        if (useNativeDflash && preparedDflash != null) {
+            ownedState.dflash2 = preparedDflash;
+            preparedDflash.finalizeWarmupAndFreeze(targetWarmupHidden, firstDecodePos, secondTokenId);
+            if (targetWarmupHidden != null && !targetWarmupHidden.wasClosed()) {
+                targetWarmupHidden.close();
+            }
         }
 
         // Draft-model drafter: its own prefill over the prompt + the first sampled token through its own decode
@@ -7082,7 +7138,7 @@ public class GenerationPipeline implements AutoCloseable {
         // Gated behind DEBUG because counting visible mask columns and reading decodeActualSequenceLength
         // issue synchronous GPU reductions/D2H readbacks on every streaming chunk boundary.
         if (log.isDebugEnabled()) {
-            DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+            DecodePolicy recPolicy = resolveDecodePolicy(state.sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
             int recConfiguredK = config != null ? config.getMaxSpeculativeTokens() : 0;
             int recAdaptive = adaptiveSpecK < 0 ? recConfiguredK : adaptiveSpecK;
             int recResolved = state.forcedSpecDepth != null ? state.forcedSpecDepth : recAdaptive;
@@ -7126,6 +7182,7 @@ public class GenerationPipeline implements AutoCloseable {
                     recPolicy.kind, recConfiguredK, adaptiveSpecK, state.forcedSpecDepth,
                     recEffective,
                     state.draftModel != null ? "DRAFT"
+                            : state.dflash2 != null ? "DFLASH2"
                             : state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()
                             ? (config != null && config.getMaxSpeculativeTokens() > 0 ? "MTP" : "NGRAM") : "NONE",
                     recFrozenWindow, recActiveWindow,
@@ -7282,12 +7339,12 @@ public class GenerationPipeline implements AutoCloseable {
                 // from Java, recalculating the physical slot and rotating mask before each step.
                 // CUDA-graph safety: each single-step exec is a replay of the same frozen graph (the
                 // plan shape is fixed: 1 input token, 1 output token). No shape change occurs.
-                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
                 if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE
-                        && state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()) {
+                        && ((state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull()) || state.dflash2 != null)) {
                     throw new IllegalStateException(
-                            "Bundled MTP requires the standard monotonic KV cache; rotating KV uses "
-                                    + "a per-token physical-slot loop and cannot preserve the MTP cache prefix.");
+                            "Bundled MTP / DFlash2 requires the standard monotonic KV cache; rotating KV uses "
+                                    + "a per-token physical-slot loop and cannot preserve the drafter cache prefix.");
                 }
                 int generatedTokenOffset = state.generatedSoFar != null ? state.generatedSoFar.size() : 0;
 
@@ -7483,7 +7540,7 @@ public class GenerationPipeline implements AutoCloseable {
                         state.sampling.getRepetitionPenalty(),
                         state.stopTokenIds);
                 int generatedTokenOffset = state.generatedSoFar != null ? state.generatedSoFar.size() : 0;
-                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasBundledMtpGraph(), nativeSpeculationSupported);
+                DecodePolicy decodePolicy = resolveDecodePolicy(state.sampling, config, hasNativeMtpOrDflashGraph(), nativeSpeculationSupported);
                 applyNativePolicy(op, decodePolicy, state.sampling, generatedTokenOffset,
                         (int) state.decodeInputIds.size(1));
                 if (decodePolicy.kind == DecodePolicyKind.SPECULATIVE && config != null
@@ -7498,9 +7555,11 @@ public class GenerationPipeline implements AutoCloseable {
                     int effK = effectiveSpecK(state);
                     boolean hasMtpPlan = state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull();
                     boolean hasDraftPlan = state.draftModel != null;
-                    if (hasMtpPlan && hasDraftPlan) {
+                    boolean hasDflashPlan = state.dflash2 != null;
+                    int drafterCount = (hasMtpPlan ? 1 : 0) + (hasDraftPlan ? 1 : 0) + (hasDflashPlan ? 1 : 0);
+                    if (drafterCount > 1) {
                         throw new IllegalStateException(
-                                "A decode state cannot hold both the bundled MTP predictor and a draft model");
+                                "A decode state cannot hold multiple drafters (MTP/Draft/DFlash2)");
                     }
                     if (hasDraftPlan) {
                         // The draft KV rows [0, cachePosition) must equal the committed tokens when the native loop
@@ -7509,6 +7568,8 @@ public class GenerationPipeline implements AutoCloseable {
                         if (effK > 0) state.draftModel.syncTo(state.generatedSoFar, state.cachePosition);
                         state.draftModel.attachTo(op, effK, state.actualSeqLenExtIdx);
                         draftAdvancedNatively = effK > 0;
+                    } else if (hasDflashPlan) {
+                        state.dflash2.attachTo(op, effK, state.actualSeqLenExtIdx, state.targetHiddenOutputIdx);
                     } else {
                         op.withSpeculativeDecoding(
                                 effK,
@@ -9566,7 +9627,7 @@ public class GenerationPipeline implements AutoCloseable {
                     && config.getMaxSpeculativeTokens() > 0;
             boolean useNativeDraft = usesNativeDraft(policy);
             boolean useNativeMtp = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
-                    && drafter != SpeculativeDrafter.DRAFT && hasBundledMtpGraph();
+                    && drafter != SpeculativeDrafter.DRAFT && hasNativeMtpOrDflashGraph();
             if (canUseChunkedPrefill(config, decoder, kvInputNames, ioConfig.getCachePositionName(), useNativeDraft, useNativeMtp)
                     && chunkSize < expectedMaxKvLen
                     && (((long) Math.max(0, actualPrefillLen - 1) / chunkSize) * chunkSize + chunkSize
@@ -9579,6 +9640,18 @@ public class GenerationPipeline implements AutoCloseable {
 
     private boolean hasBundledMtpGraph() {
         return hasBundledMtpGraph(decoder);
+    }
+
+    private boolean hasDflash2Graph() {
+        return hasDflash2Graph(decoder);
+    }
+
+    private boolean hasNativeMtpOrDflashGraph() {
+        return hasDflash2Graph(decoder) || hasBundledMtpGraph(decoder);
+    }
+
+    static boolean hasDflash2Graph(SameDiff decoder) {
+        return DFlash2SessionState.hasDflash2Graph(decoder);
     }
 
     private static ExternalMtpHeadProvider.InjectionResult injectExternalMtpHead(

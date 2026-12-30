@@ -1514,6 +1514,62 @@ static void mtpDraftCarryAndWireLauncher(const cudaStream_t* stream,
         vMtpInputIdsDst, vDraftPtr, vTargetInputSlotDst);
 }
 
+// ─── Round 181: DFlash2 block-diffusion drafter CUDA kernels ────────────────
+static SD_KERNEL void prepareDflashBlockInputsKernel(
+    const LongType* __restrict__ targetInputIds,
+    LongType* __restrict__ dflashInputIds,
+    LongType* __restrict__ dflashAnchorId,
+    LongType* __restrict__ dflashPosOffset,
+    LongType* __restrict__ dflashCachePos,
+    float* __restrict__ dflashCausalMask,
+    LongType currentPos,
+    int blockSize,
+    LongType maskTokenId,
+    int slidingWindow,
+    LongType maskLen) {
+    const LongType tid = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid == 0) {
+        const LongType anchor = targetInputIds[0];
+        dflashInputIds[0] = anchor;
+        dflashAnchorId[0] = anchor;
+        for (int w = 1; w < blockSize; ++w) {
+            dflashInputIds[w] = maskTokenId;
+        }
+        dflashPosOffset[0] = currentPos;
+        dflashCachePos[0] = currentPos;
+    }
+    const LongType totalMask = static_cast<LongType>(blockSize) * maskLen;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType idx = tid; idx < totalMask; idx += stride) {
+        const LongType w = idx / maskLen;
+        const LongType col = idx - w * maskLen;
+        const LongType qPos = currentPos + w;
+        const LongType winStart = (slidingWindow > 0 && qPos >= static_cast<LongType>(slidingWindow))
+                                      ? (qPos - static_cast<LongType>(slidingWindow - 1))
+                                      : 0;
+        dflashCausalMask[idx] = (col >= winStart && col <= qPos) ? 0.0f : -1e9f;
+    }
+}
+
+static SD_KERNEL void copyDflashDraftsKernel(
+    const LongType* __restrict__ dflashDraftIds,
+    LongType* __restrict__ targetInputIds,
+    LongType* __restrict__ mtpDraftDevice,
+    int propose) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < propose) {
+        const LongType tok = dflashDraftIds[tid];
+        targetInputIds[tid + 1] = tok;
+        mtpDraftDevice[tid] = tok;
+    }
+}
+
+static SD_KERNEL void setDflashKvPosKernel(LongType* __restrict__ dflashKvPosOffset, LongType basePosition) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        dflashKvPosOffset[0] = basePosition;
+    }
+}
+
 /**
  * Fused speculative-step tail scalar update: writes positionIds, inputIds[0],
  * and up to two GGUF in-graph position scalars (position_offset, cache_position)
@@ -2727,6 +2783,7 @@ void autoregressiveDecode(
     };
     markPlanOutputRead(config->logitsOutputIdx);
     markPlanOutputRead(config->targetHiddenOutputIdx);
+    markPlanOutputRead(config->dflashTargetHiddenOutputIdx);
     for (int s = 0; config->gdnStateOutputIndices != nullptr && s < config->numGdnStatePairs; s++)
         markPlanOutputRead(config->gdnStateOutputIndices[s]);
     for (int s = 0; config->convStateOutputIndices != nullptr && s < config->numConvStatePairs; s++)
@@ -3063,7 +3120,14 @@ void autoregressiveDecode(
                            && config->speculatorType == 3
                            && config->draftPlanHandle != nullptr
                            && config->draftExtInputContext != nullptr);
-    const bool useSpeculative = useNgram || useMtp || useDraft;
+    // Round 181: DFlash2 block-diffusion drafter (speculatorType 4).
+    const bool useDflash = (targetWindowReady
+                            && config->speculatorType == 4
+                            && config->dflashDraftPlanHandle != nullptr
+                            && config->dflashDraftExtInputContext != nullptr
+                            && config->dflashKvPlanHandle != nullptr
+                            && config->dflashKvExtInputContext != nullptr);
+    const bool useSpeculative = useNgram || useMtp || useDraft || useDflash;
 
     // Host-side n-gram tables learned only from verified output tokens.
     // Order-3 preserves one token of context; order-2 remains the backoff when
@@ -3337,16 +3401,16 @@ void autoregressiveDecode(
     if (useSpeculative || mtpMetadataReady0) {
         std::vector<LongType> argmaxShape = {static_cast<LongType>(specK + 1)};
         specArgmaxDevice = NDArrayFactory::create('c', argmaxShape, DataType::INT64, context);
-        // Also the draft-model drafter's device-resident draft ids (slot p = draft p of the step).
-        if (useMtp || useDraft || (mtpMetadataReady0 && config->speculatorType == 2)) {
+        // Also the draft-model / DFlash2 drafter's device-resident draft ids (slot p = draft p of the step).
+        if (useMtp || useDraft || useDflash || (mtpMetadataReady0 && config->speculatorType == 2)) {
             mtpDraftDevice = NDArrayFactory::create('c', argmaxShape, DataType::INT64, context);
         }
     }
 
-    // MTP drafts are copied to host only alongside the target acceptance readback.
+    // MTP / draft / DFlash2 drafts are copied to host only alongside the target acceptance readback.
     LongType* pinnedDraftIds = nullptr;
     LongType stackDraftIds[33] = {};
-    if (useMtp || useDraft) {
+    if (useMtp || useDraft || useDflash) {
         cudaError_t draftPinErr = cudaMallocHost(&pinnedDraftIds, (specK + 1) * sizeof(LongType));
         if (draftPinErr != cudaSuccess) pinnedDraftIds = nullptr;
     }
@@ -3603,6 +3667,79 @@ void autoregressiveDecode(
         REQUIRE_TRUE(draftY0Err == cudaSuccess, 0,
                      "autoregressive_decode: draft-model start-token capture failed: %s", cudaGetErrorString(draftY0Err));
         NDArray::registerSpecialUse({draftY0Device}, {inputIds});
+    }
+
+    // -- Round 181: DFlash2 block-diffusion drafter (speculatorType 4) --------
+    graph::NativeDynamicShapePlan* dflashDraftPlan = useDflash ? config->dflashDraftPlanHandle : nullptr;
+    graph::NativeDynamicShapePlan* dflashKvPlan = useDflash ? config->dflashKvPlanHandle : nullptr;
+    std::vector<NDArray*> dflashDraftExtInputsVec;
+    std::vector<NDArray*> dflashDraftOutputsVec;
+    std::vector<NDArray*> dflashKvExtInputsVec;
+    std::vector<NDArray*> dflashKvOutputsVec;
+    NDArray* dflashInputIds = nullptr;
+    NDArray* dflashAnchorId = nullptr;
+    NDArray* dflashCausalMask = nullptr;
+    NDArray* dflashPosOffset = nullptr;
+    NDArray* dflashCachePos = nullptr;
+    NDArray* dflashKvCtxHidden = nullptr;
+    NDArray* dflashKvPosOffset = nullptr;
+    std::vector<NDArray*> dflashKvBuffersVec;
+    LongType dflashMaskLen = 0;
+    LongType dflashKvCap = 0;
+    if (useDflash) {
+        auto* dDraftCtx = reinterpret_cast<graph::Context*>(config->dflashDraftExtInputContext);
+        auto* dKvCtx = reinterpret_cast<graph::Context*>(config->dflashKvExtInputContext);
+        REQUIRE_TRUE(config->dflashDraftNumPlanExternalInputs > 0 && config->dflashDraftNumPlanOutputs > 0
+                         && dflashDraftPlan->getNumRequestedOutputs() == config->dflashDraftNumPlanOutputs,
+                     0, "autoregressive_decode: invalid DFlash2 draft plan dimensions");
+        REQUIRE_TRUE(config->dflashKvNumPlanExternalInputs > 0 && config->dflashKvNumPlanOutputs > 0
+                         && dflashKvPlan->getNumRequestedOutputs() == config->dflashKvNumPlanOutputs,
+                     0, "autoregressive_decode: invalid DFlash2 KV plan dimensions");
+        dflashDraftExtInputsVec.resize(config->dflashDraftNumPlanExternalInputs);
+        for (int i = 0; i < config->dflashDraftNumPlanExternalInputs; ++i) {
+            dflashDraftExtInputsVec[i] = dDraftCtx->array(i);
+        }
+        dflashDraftOutputsVec.resize(config->dflashDraftNumPlanOutputs, nullptr);
+        dflashKvExtInputsVec.resize(config->dflashKvNumPlanExternalInputs);
+        for (int i = 0; i < config->dflashKvNumPlanExternalInputs; ++i) {
+            dflashKvExtInputsVec[i] = dKvCtx->array(i);
+        }
+        dflashKvOutputsVec.resize(config->dflashKvNumPlanOutputs, nullptr);
+
+        dflashInputIds = dflashDraftExtInputsVec[config->dflashDraftInputIdsExtIdx];
+        dflashAnchorId = dflashDraftExtInputsVec[config->dflashDraftAnchorIdExtIdx];
+        dflashCausalMask = dflashDraftExtInputsVec[config->dflashDraftCausalMaskExtIdx];
+        dflashPosOffset = dflashDraftExtInputsVec[config->dflashDraftPositionOffsetExtIdx];
+        dflashCachePos = dflashDraftExtInputsVec[config->dflashDraftCachePositionExtIdx];
+        dflashKvCtxHidden = dflashKvExtInputsVec[config->dflashKvCtxHiddenExtIdx];
+        dflashKvPosOffset = dflashKvExtInputsVec[config->dflashKvPositionOffsetExtIdx];
+        REQUIRE_TRUE(dflashInputIds != nullptr && dflashAnchorId != nullptr && dflashCausalMask != nullptr
+                         && dflashPosOffset != nullptr && dflashCachePos != nullptr
+                         && dflashKvCtxHidden != nullptr && dflashKvPosOffset != nullptr,
+                     0, "autoregressive_decode: DFlash2 required external inputs missing in context");
+        REQUIRE_TRUE(dflashCausalMask->dataType() == DataType::FLOAT32 && dflashCausalMask->rankOf() == 4
+                         && dflashCausalMask->sizeAt(2) == config->dflashBlockSize,
+                     0, "autoregressive_decode: DFlash2 causal mask must be FLOAT32 [1,1,B,cap]");
+        dflashMaskLen = dflashCausalMask->sizeAt(3);
+        dflashKvCap = dflashMaskLen;
+        const int kvCount = 2 * config->dflashNumLayers;
+        dflashKvBuffersVec.resize(kvCount, nullptr);
+        for (int i = 0; i < kvCount; ++i) {
+            NDArray* kvBuf = dflashDraftExtInputsVec[config->dflashDraftKvInputExtIndices[i]];
+            REQUIRE_TRUE(kvBuf != nullptr && kvBuf->rankOf() == 4, 0,
+                         "autoregressive_decode: DFlash2 KV cache %d must be rank 4 [1,cap,kvH,headDim]", i);
+            dflashKvBuffersVec[i] = kvBuf;
+            dflashKvCap = std::min(dflashKvCap, kvBuf->sizeAt(1));
+            dflashDraftPlan->markExternalInputVariable(config->dflashDraftKvInputExtIndices[i]);
+            dflashDraftPlan->registerDeviceManagedExternalInput(kvBuf);
+        }
+        dflashDraftPlan->markExternalInputVariable(config->dflashDraftInputIdsExtIdx);
+        dflashDraftPlan->markExternalInputVariable(config->dflashDraftAnchorIdExtIdx);
+        dflashDraftPlan->markExternalInputVariable(config->dflashDraftCausalMaskExtIdx);
+        dflashDraftPlan->markExternalInputVariable(config->dflashDraftPositionOffsetExtIdx);
+        dflashDraftPlan->markExternalInputVariable(config->dflashDraftCachePositionExtIdx);
+        dflashKvPlan->markExternalInputVariable(config->dflashKvCtxHiddenExtIdx);
+        dflashKvPlan->markExternalInputVariable(config->dflashKvPositionOffsetExtIdx);
     }
 
     const bool mtpRepairReady = config->mtpRepairPlanHandle != nullptr
@@ -5518,6 +5655,7 @@ void autoregressiveDecode(
         (tokenReady.event2 != nullptr) &&
         !useSpeculative &&
         !useDraft &&
+        !useDflash &&
         !useNgram &&
         !useMtp &&
         (config->cancelCallback == nullptr) &&
@@ -5707,6 +5845,53 @@ void autoregressiveDecode(
             DSP_DIAG(KV_CACHE,
                      "DRAFT_PROPOSE_QUEUED step=%d basePos=%lld proposed=%d draftKvEnd=%lld",
                      step, (long long)currentPosition, proposedCount, (long long)draftKvEnd);
+        } else if (useDflash) {
+            const int propose = std::min(maxPropose, config->dflashBlockSize - 1);
+            if (propose > 0 && currentPosition + static_cast<LongType>(config->dflashBlockSize) <= dflashKvCap) {
+                NDArray::prepareSpecialUse(
+                    {dflashInputIds, dflashAnchorId, dflashPosOffset, dflashCachePos, dflashCausalMask},
+                    {inputIds});
+                const LongType totalMask = static_cast<LongType>(config->dflashBlockSize) * dflashMaskLen;
+                const unsigned int prepBlocks = static_cast<unsigned int>(std::min<LongType>((totalMask + 255) / 256, 512));
+                prepareDflashBlockInputsKernel<<<prepBlocks, 256, 0, *stream>>>(
+                    static_cast<const LongType*>(inputIds->specialBuffer()),
+                    static_cast<LongType*>(dflashInputIds->specialBuffer()),
+                    static_cast<LongType*>(dflashAnchorId->specialBuffer()),
+                    static_cast<LongType*>(dflashPosOffset->specialBuffer()),
+                    static_cast<LongType*>(dflashCachePos->specialBuffer()),
+                    static_cast<float*>(dflashCausalMask->specialBuffer()),
+                    currentPosition, config->dflashBlockSize, config->dflashMaskTokenId,
+                    config->dflashSlidingWindow, dflashMaskLen);
+                NDArray::registerSpecialUse(
+                    {dflashInputIds, dflashAnchorId, dflashPosOffset, dflashCachePos, dflashCausalMask},
+                    {inputIds});
+
+                mtpCarryEvent.syncIfCrossStream(*stream);
+                dflashDraftPlan->bindRandomGenerator(planRandomGenerator);
+                Status dfStatus = dflashDraftPlan->executeSteadyState(
+                    dflashDraftExtInputsVec.data(), config->dflashDraftNumPlanExternalInputs,
+                    dflashDraftOutputsVec.data(), config->dflashDraftNumPlanOutputs,
+                    reinterpret_cast<void*>(const_cast<cudaStream_t*>(stream)));
+                REQUIRE_TRUE(dfStatus == Status::OK, 0,
+                             "autoregressive_decode: DFlash2 draft plan failed at pos=%lld status=%d",
+                             (long long)currentPosition, static_cast<int>(dfStatus));
+                NDArray* dfDraftOut = dflashDraftOutputsVec[config->dflashDraftIdsOutputIdx];
+                REQUIRE_TRUE(dfDraftOut != nullptr && dfDraftOut->dataType() == DataType::INT64
+                                 && dfDraftOut->lengthOf() >= propose,
+                             0, "autoregressive_decode: DFlash2 draft output invalid");
+                NDArray::prepareSpecialUse({inputIds, mtpDraftDevice}, {dfDraftOut});
+                copyDflashDraftsKernel<<<1, 32, 0, *stream>>>(
+                    static_cast<const LongType*>(dfDraftOut->specialBuffer()),
+                    static_cast<LongType*>(inputIds->specialBuffer()),
+                    static_cast<LongType*>(mtpDraftDevice->specialBuffer()),
+                    propose);
+                NDArray::registerSpecialUse({inputIds, mtpDraftDevice}, {dfDraftOut});
+                proposedCount = propose;
+                p0.predictorProposalForwards++;
+            }
+            DSP_DIAG(KV_CACHE,
+                     "DFLASH2_PROPOSE_QUEUED step=%d basePos=%lld proposed=%d",
+                     step, (long long)currentPosition, proposedCount);
         }
 
         if (proposedCount > 0) {
@@ -6461,7 +6646,7 @@ void autoregressiveDecode(
             sd::memory::CudaMemoryPool::memcpyAsync(validityDst, specValidityDevice->specialBuffer(),
                             numRows * sizeof(LongType), cudaMemcpyDeviceToHost, *stream);
             LongType* mtpDraftDst = pinnedDraftIds ? pinnedDraftIds : stackDraftIds;
-            if (useMtp || useDraft) {
+            if (useMtp || useDraft || useDflash) {
                 sd::memory::CudaMemoryPool::memcpyAsync(mtpDraftDst, mtpDraftDevice->specialBuffer(),
                                 proposedCount * sizeof(LongType),
                                 cudaMemcpyDeviceToHost, *stream);
@@ -6581,7 +6766,7 @@ void autoregressiveDecode(
                 kvSelfRowAfterBuf = nullptr;
                 kvSelfRowAfterPos = -1;
             }
-            if (useMtp || useDraft) {
+            if (useMtp || useDraft || useDflash) {
                 std::copy(mtpDraftDst, mtpDraftDst + proposedCount, draftIds);
             }
             if (useMtp && DSP_DIAG_ENABLED(KV_CACHE)) {
@@ -7742,6 +7927,62 @@ void autoregressiveDecode(
                     // emitted - not the superseded verification token.
                     setMtpNextInputCuda(
                         specArgmaxDevice, carryRow, nextMtpPosition);
+                }
+            } else if (useDflash) {
+                REQUIRE_TRUE(config->dflashTargetHiddenOutputIdx >= 0
+                                 && config->dflashTargetHiddenOutputIdx < numPlanOutputs
+                                 && planOutputs[config->dflashTargetHiddenOutputIdx] != nullptr,
+                             0, "autoregressive_decode: DFlash2 target_hidden_states output unavailable");
+                NDArray* targetHiddenRows = planOutputs[config->dflashTargetHiddenOutputIdx];
+                const int rowsAvail = static_cast<int>(targetHiddenRows->sizeAt(1));
+                const int rowsToCommit = std::min(consumedCount, std::min(rowsAvail, config->dflashBlockSize));
+                if (rowsToCommit > 0 && basePosition + static_cast<LongType>(rowsToCommit) <= dflashKvCap) {
+                    const size_t copyBytes = static_cast<size_t>(std::min(rowsAvail, config->dflashBlockSize))
+                                             * static_cast<size_t>(targetHiddenRows->sizeAt(2))
+                                             * targetHiddenRows->sizeOfT();
+                    NDArray::prepareSpecialUse({dflashKvCtxHidden, dflashKvPosOffset}, {targetHiddenRows});
+                    auto hErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                        dflashKvCtxHidden->specialBuffer(), targetHiddenRows->specialBuffer(),
+                        copyBytes, cudaMemcpyDeviceToDevice, *stream);
+                    REQUIRE_TRUE(hErr == cudaSuccess, 0,
+                                 "autoregressive_decode: DFlash2 target hidden D2D copy failed: %s",
+                                 cudaGetErrorString(hErr));
+                    setDflashKvPosKernel<<<1, 1, 0, *stream>>>(
+                        static_cast<LongType*>(dflashKvPosOffset->specialBuffer()), basePosition);
+                    NDArray::registerSpecialUse({dflashKvCtxHidden, dflashKvPosOffset}, {targetHiddenRows});
+
+                    mtpCarryEvent.syncIfCrossStream(*stream);
+                    dflashKvPlan->bindRandomGenerator(planRandomGenerator);
+                    Status kvStatus = dflashKvPlan->executeSteadyState(
+                        dflashKvExtInputsVec.data(), config->dflashKvNumPlanExternalInputs,
+                        dflashKvOutputsVec.data(), config->dflashKvNumPlanOutputs,
+                        reinterpret_cast<void*>(const_cast<cudaStream_t*>(stream)));
+                    REQUIRE_TRUE(kvStatus == Status::OK, 0,
+                                 "autoregressive_decode: DFlash2 KV materialize plan failed at basePos=%lld status=%d",
+                                 (long long)basePosition, static_cast<int>(kvStatus));
+
+                    const int kvCount = 2 * config->dflashNumLayers;
+                    for (int i = 0; i < kvCount; ++i) {
+                        NDArray* srcKv = dflashKvOutputsVec[config->dflashKvOutputIndices[i]];
+                        NDArray* dstKv = dflashKvBuffersVec[i];
+                        REQUIRE_TRUE(srcKv != nullptr && dstKv != nullptr && srcKv->rankOf() == 4
+                                         && srcKv->sizeOfT() == dstKv->sizeOfT(),
+                                     0, "autoregressive_decode: DFlash2 KV output %d invalid", i);
+                        const size_t rowBytes = static_cast<size_t>(dstKv->sizeAt(2))
+                                                * static_cast<size_t>(dstKv->sizeAt(3))
+                                                * dstKv->sizeOfT();
+                        const size_t commitBytes = static_cast<size_t>(rowsToCommit) * rowBytes;
+                        NDArray::prepareSpecialUse({dstKv}, {srcKv});
+                        auto kvErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                            static_cast<char*>(dstKv->specialBuffer()) + static_cast<size_t>(basePosition) * rowBytes,
+                            srcKv->specialBuffer(),
+                            commitBytes, cudaMemcpyDeviceToDevice, *stream);
+                        REQUIRE_TRUE(kvErr == cudaSuccess, 0,
+                                     "autoregressive_decode: DFlash2 KV scatter %d failed: %s",
+                                     i, cudaGetErrorString(kvErr));
+                        NDArray::registerSpecialUse({dstKv}, {srcKv});
+                    }
+                    p0.predictorRepairForwards++;
                 }
             }
 

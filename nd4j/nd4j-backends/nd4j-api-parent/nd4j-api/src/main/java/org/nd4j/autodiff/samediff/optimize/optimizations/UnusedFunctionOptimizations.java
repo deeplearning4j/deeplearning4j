@@ -57,8 +57,10 @@ public class UnusedFunctionOptimizations extends BaseOptimizerSet {
                             continue;
                         }
                         // Preserve runtime sidecar metadata constants embedded in staged .sdz graphs
-                        // (e.g. Qwen4 PLE n-gram hasher parameters read by PleNgramHasher.fromGraph).
-                        if (v.getName() != null && v.getName().startsWith("qwen4_ple_")) {
+                        // (e.g. Qwen4 PLE n-gram hasher parameters and DFlash2 drafter metadata).
+                        if (v.getName() != null
+                                && (v.getName().startsWith("qwen4_ple_")
+                                || v.getName().equals("dflash_meta"))) {
                             continue;
                         }
                         if (helper != null && helper.isInPlace()) {

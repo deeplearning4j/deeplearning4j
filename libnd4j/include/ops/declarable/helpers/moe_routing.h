@@ -232,6 +232,26 @@ SD_LIB_HIDDEN void hcCombine(LaunchContext* context,
                                NDArray* output,
                                int hc);
 
+SD_LIB_HIDDEN void dflashGroupedConv(LaunchContext* context,
+                                     NDArray* x,
+                                     NDArray* delta,
+                                     NDArray* base,
+                                     NDArray* output,
+                                     int blockSize,
+                                     int groupSize,
+                                     int taps);
+
+SD_LIB_HIDDEN void dflashCandidateSelect(LaunchContext* context,
+                                         NDArray* logits,
+                                         NDArray* projHidden,
+                                         NDArray* predCodebook,
+                                         NDArray* succCodebook,
+                                         NDArray* anchorIds,
+                                         NDArray* selectedIds,
+                                         int topK,
+                                         float outputMultiplier,
+                                         float softcap);
+
 /**
  * MoE top-K routing with softmax gating.
  *

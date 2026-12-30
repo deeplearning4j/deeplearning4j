@@ -11916,6 +11916,395 @@ void hcCombine(LaunchContext* context, NDArray* residual, NDArray* blockOut,
     }
 }
 
+// ============================================================================
+// Round 181: DFlash2 Block-Diffusion Drafter Kernels
+//   - dflashGroupedConv:    [B, S, D], [B, S, taps, G], [taps, D] -> [B, S, D]
+//   - dflashCandidateSelect: [B, E, V], [B, E, R], [V, R], [V, R], [B] -> [B, E]
+// ============================================================================
+
+SD_KERNEL __launch_bounds__(256, 4) void dflashGroupedConvKernel(
+    const void* __restrict__ xBuf, int xTypeCode,
+    const void* __restrict__ deltaBuf, int deltaTypeCode,
+    const void* __restrict__ baseBuf, int baseTypeCode,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType B, LongType S, LongType D,
+    int blockSize, int groupSize, int taps) {
+    const LongType total = B * S * D;
+    const LongType numGroups = D / groupSize;
+    for (LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += static_cast<LongType>(gridDim.x) * blockDim.x) {
+        const LongType d = idx % D;
+        const LongType bs = idx / D;
+        const LongType s = bs % S;
+        const LongType b = bs / S;
+        const int posInBlock = static_cast<int>(s % blockSize);
+        const LongType g = d / groupSize;
+        const LongType deltaRow = bs * taps * numGroups;
+
+        float acc = 0.0f;
+        const int maxTap = (taps - 1 < posInBlock) ? (taps - 1) : posInBlock;
+        for (int t = 0; t <= maxTap; ++t) {
+            const float bv = moeLoadFloat(baseBuf, baseTypeCode, static_cast<LongType>(t) * D + d);
+            const float dv = moeLoadFloat(deltaBuf, deltaTypeCode, deltaRow + static_cast<LongType>(t) * numGroups + g);
+            const float xv = moeLoadFloat(xBuf, xTypeCode, (b * S + (s - t)) * D + d);
+            acc += (bv + dv) * xv;
+        }
+        moeStoreFloat(outBuf, outTypeCode, idx, acc);
+    }
+}
+
+void dflashGroupedConv(LaunchContext* context,
+                       NDArray* x,
+                       NDArray* delta,
+                       NDArray* base,
+                       NDArray* output,
+                       int blockSize,
+                       int groupSize,
+                       int taps) {
+    const LongType B = x->sizeAt(0);
+    const LongType S = x->sizeAt(1);
+    const LongType D = x->sizeAt(2);
+    if (B <= 0 || S <= 0 || D <= 0 || blockSize <= 0 || groupSize <= 0 || taps <= 0) return;
+
+    NDArray::prepareSpecialUse({output}, {x, delta, base});
+    cudaStream_t stream = *(context->getCudaStream());
+    const LongType total = B * S * D;
+    const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>((total + 255) / 256, 4096));
+    dflashGroupedConvKernel<<<blocks, 256, 0, stream>>>(
+        x->specialBuffer(), moeFloatTypeCode(x->dataType()),
+        delta->specialBuffer(), moeFloatTypeCode(delta->dataType()),
+        base->specialBuffer(), moeFloatTypeCode(base->dataType()),
+        output->specialBuffer(), moeFloatTypeCode(output->dataType()),
+        B, S, D, blockSize, groupSize, taps);
+    DebugHelper::checkGlobalErrorCode("dflashGroupedConv failed");
+    NDArray::registerSpecialUse({output}, {x, delta, base});
+}
+
+// Stage 1: Exact warp-ballot top-K extraction across vocabulary splits.
+// Grid: (numSplits, B * E, 1), Block: 256 (8 warps).
+// SMEM: 8 warps * 64 * (4 + 8) = 6144 bytes -> high occupancy, STACK:0 LOCAL:0.
+static constexpr int DFLASH_TOPK_MAX_K = 64;
+static constexpr int DFLASH_TOPK_WARPS = 8;
+
+SD_KERNEL __launch_bounds__(256, 4) void dflashTopKSplitKernel(
+    const void* __restrict__ logitsBuf, int logitsTypeCode,
+    float* __restrict__ partialVals,
+    LongType* __restrict__ partialIds,
+    LongType V, int K, int numSplits) {
+    __shared__ float sVal[DFLASH_TOPK_WARPS][DFLASH_TOPK_MAX_K];
+    __shared__ LongType sId[DFLASH_TOPK_WARPS][DFLASH_TOPK_MAX_K];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const int sp = static_cast<int>(blockIdx.x);
+    const LongType row = static_cast<LongType>(blockIdx.y);
+
+    for (int k = lane; k < K; k += 32) {
+        sVal[warpId][k] = -1e38f;
+        sId[warpId][k] = 0;
+    }
+    __syncwarp();
+
+    const LongType splitSize = (V + numSplits - 1) / numSplits;
+    const LongType spStart = static_cast<LongType>(sp) * splitSize;
+    const LongType spEnd = (spStart + splitSize < V) ? (spStart + splitSize) : V;
+    const LongType spLen = (spEnd > spStart) ? (spEnd - spStart) : 0;
+    const LongType warpChunk = (spLen + DFLASH_TOPK_WARPS - 1) / DFLASH_TOPK_WARPS;
+    const LongType wStart = spStart + static_cast<LongType>(warpId) * warpChunk;
+    const LongType wEnd = (wStart + warpChunk < spEnd) ? (wStart + warpChunk) : spEnd;
+
+    const LongType rowBase = row * V;
+    float warpMin = -1e38f;
+
+    for (LongType base = wStart; base < wEnd; base += 32) {
+        const LongType v = base + lane;
+        const float val = (v < wEnd) ? moeLoadFloat(logitsBuf, logitsTypeCode, rowBase + v) : -1e38f;
+        unsigned int mask = __ballot_sync(0xFFFFFFFFu, (v < wEnd) && (val > warpMin));
+        while (mask != 0u) {
+            const int srcLane = __ffs(mask) - 1;
+            mask &= ~(1u << srcLane);
+            const float candVal = __shfl_sync(0xFFFFFFFFu, val, srcLane);
+            const LongType candId = base + srcLane;
+            if (lane == 0 && candVal > sVal[warpId][K - 1]) {
+                int pos = K - 1;
+                while (pos > 0 && (candVal > sVal[warpId][pos - 1]
+                                   || (candVal == sVal[warpId][pos - 1] && candId < sId[warpId][pos - 1]))) {
+                    sVal[warpId][pos] = sVal[warpId][pos - 1];
+                    sId[warpId][pos] = sId[warpId][pos - 1];
+                    --pos;
+                }
+                sVal[warpId][pos] = candVal;
+                sId[warpId][pos] = candId;
+            }
+            warpMin = __shfl_sync(0xFFFFFFFFu, sVal[warpId][K - 1], 0);
+        }
+    }
+    __syncthreads();
+
+    // Merge 8 warps' sorted top-K lists in SMEM into K winners using 1 warp per output?
+    // Total candidates = 8 * K <= 512. Use parallel CTA argmax K times (K <= 64, tiny & exact).
+    const LongType outBase = (row * numSplits + sp) * K;
+    const int totalCand = DFLASH_TOPK_WARPS * K;
+    __shared__ float sBestVal[DFLASH_TOPK_WARPS];
+    __shared__ int sBestPos[DFLASH_TOPK_WARPS];
+
+    for (int outK = 0; outK < K; ++outK) {
+        float bestV = -1e38f;
+        int bestP = -1;
+        for (int i = tid; i < totalCand; i += 256) {
+            const int w = i / K;
+            const int j = i - w * K;
+            const float v = sVal[w][j];
+            if (v > bestV || (v == bestV && bestP >= 0 && sId[w][j] < sId[bestP / K][bestP % K])) {
+                bestV = v;
+                bestP = i;
+            }
+        }
+        // Warp reduce
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bestV, off);
+            const int op = __shfl_down_sync(0xFFFFFFFFu, bestP, off);
+            if (ov > bestV || (ov == bestV && op >= 0 && (bestP < 0 || sId[op / K][op % K] < sId[bestP / K][bestP % K]))) {
+                bestV = ov;
+                bestP = op;
+            }
+        }
+        if (lane == 0) {
+            sBestVal[warpId] = bestV;
+            sBestPos[warpId] = bestP;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gV = -1e38f;
+            int gP = -1;
+            for (int w = 0; w < DFLASH_TOPK_WARPS; ++w) {
+                const float ov = sBestVal[w];
+                const int op = sBestPos[w];
+                if (ov > gV || (ov == gV && op >= 0 && (gP < 0 || sId[op / K][op % K] < sId[gP / K][gP % K]))) {
+                    gV = ov;
+                    gP = op;
+                }
+            }
+            if (gP >= 0) {
+                const int gw = gP / K;
+                const int gj = gP - gw * K;
+                partialVals[outBase + outK] = gV;
+                partialIds[outBase + outK] = sId[gw][gj];
+                sVal[gw][gj] = -1e38f;
+            } else {
+                partialVals[outBase + outK] = -1e38f;
+                partialIds[outBase + outK] = 0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 2: Merge numSplits * K partial candidates per row into final K candidates + unary transform.
+// Grid: (B * E, 1, 1), Block: 256 (8 warps).
+SD_KERNEL __launch_bounds__(256, 4) void dflashTopKMergeKernel(
+    float* __restrict__ partialVals,
+    const LongType* __restrict__ partialIds,
+    float* __restrict__ candVals,
+    LongType* __restrict__ candIds,
+    int K, int numSplits,
+    float outputMultiplier, float softcap) {
+    const LongType row = static_cast<LongType>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const int totalCand = numSplits * K;
+    const LongType inBase = row * totalCand;
+    const LongType outBase = row * K;
+
+    __shared__ float sBestVal[DFLASH_TOPK_WARPS];
+    __shared__ int sBestPos[DFLASH_TOPK_WARPS];
+
+    for (int outK = 0; outK < K; ++outK) {
+        float bestV = -1e38f;
+        int bestP = -1;
+        for (int i = tid; i < totalCand; i += 256) {
+            const float v = partialVals[inBase + i];
+            if (v > bestV || (v == bestV && bestP >= 0 && partialIds[inBase + i] < partialIds[inBase + bestP])) {
+                bestV = v;
+                bestP = i;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xFFFFFFFFu, bestV, off);
+            const int op = __shfl_down_sync(0xFFFFFFFFu, bestP, off);
+            if (ov > bestV || (ov == bestV && op >= 0 && (bestP < 0 || partialIds[inBase + op] < partialIds[inBase + bestP]))) {
+                bestV = ov;
+                bestP = op;
+            }
+        }
+        if (lane == 0) {
+            sBestVal[warpId] = bestV;
+            sBestPos[warpId] = bestP;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float gV = -1e38f;
+            int gP = -1;
+            for (int w = 0; w < DFLASH_TOPK_WARPS; ++w) {
+                const float ov = sBestVal[w];
+                const int op = sBestPos[w];
+                if (ov > gV || (ov == gV && op >= 0 && (gP < 0 || partialIds[inBase + op] < partialIds[inBase + gP]))) {
+                    gV = ov;
+                    gP = op;
+                }
+            }
+            if (gP >= 0) {
+                float u = gV;
+                if (outputMultiplier != 1.0f) u *= outputMultiplier;
+                if (softcap > 0.0f) u = tanhf(u / softcap) * softcap;
+                candVals[outBase + outK] = u;
+                candIds[outBase + outK] = partialIds[inBase + gP];
+                partialVals[inBase + gP] = -1e38f;
+            } else {
+                candVals[outBase + outK] = -1e38f;
+                candIds[outBase + outK] = 0;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Stage 3: Greedy lattice walk across E proposal slots for each batch element b.
+// score[e, c] = unary[b, e, c] + sum_{r=0..R-1} (A[pred, r] * projH[b, e, r] * B[candIds[b, e, c], r]).
+// Grid: (B, 1, 1), Block: 256 (8 warps).
+SD_KERNEL __launch_bounds__(256, 4) void dflashLatticeWalkKernel(
+    const float* __restrict__ candVals,
+    const LongType* __restrict__ candIds,
+    const void* __restrict__ projBuf, int projTypeCode,
+    const void* __restrict__ predBuf, int predTypeCode,
+    const void* __restrict__ succBuf, int succTypeCode,
+    const void* __restrict__ anchorBuf, bool anchorIsInt64,
+    LongType* __restrict__ outIds,
+    LongType E, LongType V, LongType R, int K) {
+    __shared__ float sScores[DFLASH_TOPK_MAX_K];
+    __shared__ LongType sPredTok;
+
+    const LongType b = static_cast<LongType>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        LongType anc = moeLoadIndex(anchorBuf, anchorIsInt64, b);
+        if (anc < 0 || anc >= V) anc = 0;
+        sPredTok = anc;
+    }
+    __syncthreads();
+
+    for (LongType e = 0; e < E; ++e) {
+        const LongType row = b * E + e;
+        const LongType predTok = sPredTok;
+        const LongType predBase = predTok * R;
+        const LongType projBase = row * R;
+        const LongType candBase = row * K;
+
+        // 8 warps loop over K candidates in stride 8; each warp computes 1 full rank-R dot product!
+        for (int c = warpId; c < K; c += DFLASH_TOPK_WARPS) {
+            const LongType candTok = candIds[candBase + c];
+            const LongType succBase = candTok * R;
+            float acc = 0.0f;
+            for (LongType r = lane; r < R; r += 32) {
+                const float a = moeLoadFloat(predBuf, predTypeCode, predBase + r);
+                const float h = moeLoadFloat(projBuf, projTypeCode, projBase + r);
+                const float s = moeLoadFloat(succBuf, succTypeCode, succBase + r);
+                acc += (a * h) * s;
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+            }
+            if (lane == 0) {
+                sScores[c] = candVals[candBase + c] + acc;
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float bestScore = -1e38f;
+            LongType bestTok = candIds[candBase];
+            for (int c = 0; c < K; ++c) {
+                if (sScores[c] > bestScore) {
+                    bestScore = sScores[c];
+                    bestTok = candIds[candBase + c];
+                }
+            }
+            outIds[row] = bestTok;
+            sPredTok = bestTok;
+        }
+        __syncthreads();
+    }
+}
+
+void dflashCandidateSelect(LaunchContext* context,
+                           NDArray* logits,
+                           NDArray* projHidden,
+                           NDArray* predCodebook,
+                           NDArray* succCodebook,
+                           NDArray* anchorIds,
+                           NDArray* selectedIds,
+                           int topK,
+                           float outputMultiplier,
+                           float softcap) {
+    const LongType B = logits->sizeAt(0);
+    const LongType E = logits->sizeAt(1);
+    const LongType V = logits->sizeAt(2);
+    const LongType R = projHidden->sizeAt(2);
+    if (B <= 0 || E <= 0 || V <= 0 || R <= 0 || topK <= 0) return;
+    const int K = static_cast<int>(std::min<LongType>(topK, std::min<LongType>(V, DFLASH_TOPK_MAX_K)));
+
+    NDArray::prepareSpecialUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+    cudaStream_t stream = *(context->getCudaStream());
+    int deviceId = 0;
+    cudaGetDevice(&deviceId);
+    cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &capStatus) == cudaSuccess
+                            && capStatus != cudaStreamCaptureStatusNone);
+
+    const LongType numRows = B * E;
+    const int numSplits = (V >= 65536) ? 32 : ((V >= 8192) ? 8 : 1);
+    const size_t partCount = static_cast<size_t>(numRows) * static_cast<size_t>(numSplits) * static_cast<size_t>(K);
+    const size_t finalCount = static_cast<size_t>(numRows) * static_cast<size_t>(K);
+    const size_t partValBytes = ((partCount * sizeof(float) + 255u) & ~size_t(255u));
+    const size_t partIdBytes = ((partCount * sizeof(LongType) + 255u) & ~size_t(255u));
+    const size_t finalValBytes = ((finalCount * sizeof(float) + 255u) & ~size_t(255u));
+    const size_t finalIdBytes = ((finalCount * sizeof(LongType) + 255u) & ~size_t(255u));
+    const size_t totalBytes = partValBytes + partIdBytes + finalValBytes + finalIdBytes;
+
+    void* slab = acquireMoeIndexedFfnScratch(deviceId, stream, totalBytes, capturing);
+    auto* basePtr = reinterpret_cast<char*>(slab);
+    auto* partialVals = reinterpret_cast<float*>(basePtr);
+    auto* partialIds = reinterpret_cast<LongType*>(basePtr + partValBytes);
+    auto* candVals = reinterpret_cast<float*>(basePtr + partValBytes + partIdBytes);
+    auto* candIds = reinterpret_cast<LongType*>(basePtr + partValBytes + partIdBytes + finalValBytes);
+
+    dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(numRows), 1);
+    dflashTopKSplitKernel<<<splitGrid, 256, 0, stream>>>(
+        logits->specialBuffer(), moeFloatTypeCode(logits->dataType()),
+        partialVals, partialIds, V, K, numSplits);
+
+    dflashTopKMergeKernel<<<static_cast<unsigned int>(numRows), 256, 0, stream>>>(
+        partialVals, partialIds, candVals, candIds, K, numSplits, outputMultiplier, softcap);
+
+    dflashLatticeWalkKernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(
+        candVals, candIds,
+        projHidden->specialBuffer(), moeFloatTypeCode(projHidden->dataType()),
+        predCodebook->specialBuffer(), moeFloatTypeCode(predCodebook->dataType()),
+        succCodebook->specialBuffer(), moeFloatTypeCode(succCodebook->dataType()),
+        anchorIds->specialBuffer(), anchorIds->dataType() == DataType::INT64,
+        reinterpret_cast<LongType*>(selectedIds->specialBuffer()),
+        E, V, R, K);
+
+    DebugHelper::checkGlobalErrorCode("dflashCandidateSelect failed");
+    NDArray::registerSpecialUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

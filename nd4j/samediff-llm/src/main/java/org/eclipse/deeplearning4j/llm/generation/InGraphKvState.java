@@ -278,6 +278,12 @@ class InGraphKvState implements AutoCloseable {
     DraftModelState draftModel;
 
     /**
+     * The DFlash2 parallel block-diffusion drafter session state (speculatorType 4), or null.
+     * Owns isolated fixed-block draft and target-context KV materialization DSP sessions + KV caches.
+     */
+    DFlash2SessionState dflash2;
+
+    /**
      * Ends the execution leases at a generation boundary: both MTP repair leases. The repair
      * sessions stay for the next capture. A failed release keeps its lease, so the call can be
      * retried.
@@ -524,6 +530,13 @@ class InGraphKvState implements AutoCloseable {
                 draftModel.close();
             } finally {
                 draftModel = null;
+            }
+        }
+        if (dflash2 != null) {
+            try {
+                dflash2.close();
+            } finally {
+                dflash2 = null;
             }
         }
         // ADR 0107 §prefill invariant: V2 sessions must have freed float KV before decode.

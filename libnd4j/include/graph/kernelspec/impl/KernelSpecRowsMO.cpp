@@ -643,6 +643,30 @@ bool registerMORows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
+#if NOT_EXCLUDED(OP_dflash_grouped_conv)
+  require(KernelSpecBuilder("dflash_grouped_conv")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(3)
+              .iArgDefault("blockSize", 0, 4)
+              .iArgDefault("groupSize", 1, 2)
+              .iArgDefault("taps", 2, 2)
+              .sampleInputShapes({{1, 4, 4}, {1, 4, 2, 2}, {2, 4}})
+              .registerSpec(&rowErr));
+#endif
+
+#if NOT_EXCLUDED(OP_dflash_candidate_select)
+  require(KernelSpecBuilder("dflash_candidate_select")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(5)
+              .iArgDefault("topK", 0, 2)
+              .sampleInputShapes({{1, 2, 4}, {1, 2, 2}, {4, 2}, {4, 2}, {1}})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_per_layer_embedding)
   // per_layer_embedding.cpp:50-111, helpers/cpu/per_layer_embedding.cpp:38-101, helpers/cuda/per_layer_embedding.cu:
   // hiddenStates [B, S, D], pleWeight [V, D] of hidden's dtype, tokenIds [B, S] INT32 / INT64, the output hidden's

@@ -1711,6 +1711,151 @@ void moeTopkSoftmax(LaunchContext* context,
     NDArray::registerPrimaryUse({expertScores, expertIndices}, {gatingLogits});
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Public: dflashGroupedConv (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void dflashGroupedConv(LaunchContext* context,
+                       NDArray* x,
+                       NDArray* delta,
+                       NDArray* base,
+                       NDArray* output,
+                       int blockSize,
+                       int groupSize,
+                       int taps) {
+    (void)context;
+    const LongType B = x->sizeAt(0);
+    const LongType S = x->sizeAt(1);
+    const LongType D = x->sizeAt(2);
+    if (B <= 0 || S <= 0 || D <= 0 || blockSize <= 0 || groupSize <= 0 || taps <= 0) return;
+    const LongType numGroups = D / groupSize;
+
+    NDArray::preparePrimaryUse({output}, {x, delta, base});
+    const void* xBuf = x->buffer();
+    const void* dBuf = delta->buffer();
+    const void* bBuf = base->buffer();
+    void* oBuf = output->buffer();
+    const DataType xDt = x->dataType();
+    const DataType dDt = delta->dataType();
+    const DataType bDt = base->dataType();
+    const DataType oDt = output->dataType();
+
+    for (LongType b = 0; b < B; ++b) {
+        for (LongType s = 0; s < S; ++s) {
+            const LongType posInBlock = s % blockSize;
+            const LongType outRow = (b * S + s) * D;
+            const LongType deltaRow = (b * S + s) * taps * numGroups;
+            for (LongType d = 0; d < D; ++d) {
+                const LongType g = d / groupSize;
+                float acc = 0.0f;
+                for (int t = 0; t < taps; ++t) {
+                    if (t > posInBlock) break;
+                    const float bv = moeCpuReadF(bBuf, bDt, static_cast<LongType>(t) * D + d);
+                    const float dv = moeCpuReadF(dBuf, dDt, deltaRow + static_cast<LongType>(t) * numGroups + g);
+                    const float xv = moeCpuReadF(xBuf, xDt, (b * S + (s - t)) * D + d);
+                    acc += (bv + dv) * xv;
+                }
+                moeCpuWriteF(oBuf, oDt, outRow + d, acc);
+            }
+        }
+    }
+    NDArray::registerPrimaryUse({output}, {x, delta, base});
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: dflashCandidateSelect (CPU)
+//////////////////////////////////////////////////////////////////////////////
+void dflashCandidateSelect(LaunchContext* context,
+                           NDArray* logits,
+                           NDArray* projHidden,
+                           NDArray* predCodebook,
+                           NDArray* succCodebook,
+                           NDArray* anchorIds,
+                           NDArray* selectedIds,
+                           int topK,
+                           float outputMultiplier,
+                           float softcap) {
+    (void)context;
+    const LongType B = logits->sizeAt(0);
+    const LongType E = logits->sizeAt(1);
+    const LongType V = logits->sizeAt(2);
+    const LongType R = projHidden->sizeAt(2);
+    if (B <= 0 || E <= 0 || V <= 0 || R <= 0 || topK <= 0) return;
+    const int K = static_cast<int>(std::min<LongType>(topK, V));
+
+    NDArray::preparePrimaryUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+    const void* logBuf = logits->buffer();
+    const void* hidBuf = projHidden->buffer();
+    const void* predBuf = predCodebook->buffer();
+    const void* succBuf = succCodebook->buffer();
+    const DataType logDt = logits->dataType();
+    const DataType hidDt = projHidden->dataType();
+    const DataType predDt = predCodebook->dataType();
+    const DataType succDt = succCodebook->dataType();
+    const DataType ancDt = anchorIds->dataType();
+    auto* outPtr = selectedIds->bufferAsT<LongType>();
+
+    std::vector<float> topVals(static_cast<size_t>(K));
+    std::vector<LongType> topIds(static_cast<size_t>(K));
+    std::vector<float> scaledPred(static_cast<size_t>(R));
+
+    for (LongType b = 0; b < B; ++b) {
+        LongType predTok = (ancDt == DataType::INT64)
+            ? anchorIds->bufferAsT<LongType>()[b]
+            : static_cast<LongType>(anchorIds->bufferAsT<int>()[b]);
+        if (predTok < 0 || predTok >= V) predTok = 0;
+
+        for (LongType e = 0; e < E; ++e) {
+            const LongType logBase = (b * E + e) * V;
+            for (int k = 0; k < K; ++k) {
+                topVals[static_cast<size_t>(k)] = -std::numeric_limits<float>::infinity();
+                topIds[static_cast<size_t>(k)] = 0;
+            }
+            for (LongType v = 0; v < V; ++v) {
+                float val = moeCpuReadF(logBuf, logDt, logBase + v);
+                if (val > topVals[static_cast<size_t>(K - 1)]) {
+                    int pos = K - 1;
+                    while (pos > 0 && val > topVals[static_cast<size_t>(pos - 1)]) {
+                        topVals[static_cast<size_t>(pos)] = topVals[static_cast<size_t>(pos - 1)];
+                        topIds[static_cast<size_t>(pos)] = topIds[static_cast<size_t>(pos - 1)];
+                        --pos;
+                    }
+                    topVals[static_cast<size_t>(pos)] = val;
+                    topIds[static_cast<size_t>(pos)] = v;
+                }
+            }
+
+            const LongType hidBase = (b * E + e) * R;
+            const LongType predBase = predTok * R;
+            for (LongType r = 0; r < R; ++r) {
+                scaledPred[static_cast<size_t>(r)] =
+                    moeCpuReadF(predBuf, predDt, predBase + r) * moeCpuReadF(hidBuf, hidDt, hidBase + r);
+            }
+
+            float bestScore = -std::numeric_limits<float>::infinity();
+            LongType bestTok = topIds[0];
+            for (int k = 0; k < K; ++k) {
+                float u = topVals[static_cast<size_t>(k)];
+                if (outputMultiplier != 1.0f) u *= outputMultiplier;
+                if (softcap > 0.0f) u = std::tanh(u / softcap) * softcap;
+                const LongType cand = topIds[static_cast<size_t>(k)];
+                const LongType succBase = cand * R;
+                float dot = 0.0f;
+                for (LongType r = 0; r < R; ++r) {
+                    dot += scaledPred[static_cast<size_t>(r)] * moeCpuReadF(succBuf, succDt, succBase + r);
+                }
+                const float score = u + dot;
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestTok = cand;
+                }
+            }
+            outPtr[b * E + e] = bestTok;
+            predTok = bestTok;
+        }
+    }
+    NDArray::registerPrimaryUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

@@ -1254,5 +1254,129 @@ DECLARE_SHAPE_FN(hc_combine) {
 }
 #endif
 
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_dflash_grouped_conv)
+CUSTOM_OP_IMPL(dflash_grouped_conv, 3, 1, false, 0, 3) {
+    auto xIn = INPUT_VARIABLE(0);
+    auto deltaIn = INPUT_VARIABLE(1);
+    auto baseIn = INPUT_VARIABLE(2);
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(block.numI() >= 3, 0, "dflash_grouped_conv: iArgs [blockSize, groupSize, taps] required");
+    const int blockSize = static_cast<int>(INT_ARG(0));
+    const int groupSize = static_cast<int>(INT_ARG(1));
+    const int taps = static_cast<int>(INT_ARG(2));
+
+    REQUIRE_TRUE(xIn->rankOf() == 3 && deltaIn->rankOf() == 4 && baseIn->rankOf() == 2, 0,
+                 "dflash_grouped_conv: expected x[B,S,D], delta[B,S,taps,G], base[taps,D]");
+    const LongType B = xIn->sizeAt(0);
+    const LongType S = xIn->sizeAt(1);
+    const LongType D = xIn->sizeAt(2);
+    REQUIRE_TRUE(blockSize > 0 && groupSize > 0 && taps > 0 && (D % groupSize) == 0, 0,
+                 "dflash_grouped_conv: invalid blockSize=%d groupSize=%d taps=%d for D=%lld",
+                 blockSize, groupSize, taps, (long long)D);
+    const LongType G = D / groupSize;
+    REQUIRE_TRUE(deltaIn->sizeAt(0) == B && deltaIn->sizeAt(1) == S &&
+                     deltaIn->sizeAt(2) == taps && deltaIn->sizeAt(3) == G &&
+                     baseIn->sizeAt(0) == taps && baseIn->sizeAt(1) == D,
+                 0, "dflash_grouped_conv: delta/base shape mismatch");
+
+    bool ownX = false, ownDelta = false, ownBase = false;
+    NDArray* x = llmCompatMakeContig(xIn, ownX);
+    NDArray* delta = llmCompatMakeContig(deltaIn, ownDelta);
+    NDArray* base = llmCompatMakeContig(baseIn, ownBase);
+
+    helpers::dflashGroupedConv(block.launchContext(), x, delta, base, out, blockSize, groupSize, taps);
+
+    if (ownBase) MmulHelper::deleteTemporary(base);
+    if (ownDelta) MmulHelper::deleteTemporary(delta);
+    if (ownX) MmulHelper::deleteTemporary(x);
+    return Status::OK;
+}
+
+DECLARE_TYPES(dflash_grouped_conv) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(dflash_grouped_conv) {
+    auto xShape = inputShape->at(0);
+    REQUIRE_TRUE(shape::rank(xShape) == 3, 0, "dflash_grouped_conv: x must be rank 3 [B, S, D]");
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(
+        ArrayOptions::dataType(xShape), 'c', 3, shape::shapeOf(xShape)));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_dflash_candidate_select)
+CUSTOM_OP_IMPL(dflash_candidate_select, 5, 1, false, -2, 1) {
+    auto logitsIn = INPUT_VARIABLE(0);
+    auto projIn = INPUT_VARIABLE(1);
+    auto predIn = INPUT_VARIABLE(2);
+    auto succIn = INPUT_VARIABLE(3);
+    auto anchorIn = INPUT_VARIABLE(4);
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(block.numI() >= 1, 0, "dflash_candidate_select: iArg 0 (topK) required");
+    const int topK = static_cast<int>(INT_ARG(0));
+    const float outputMultiplier = block.numT() >= 1 ? static_cast<float>(T_ARG(0)) : 1.0f;
+    const float softcap = block.numT() >= 2 ? static_cast<float>(T_ARG(1)) : 0.0f;
+
+    REQUIRE_TRUE(logitsIn->rankOf() == 3 && projIn->rankOf() == 3 &&
+                     predIn->rankOf() == 2 && succIn->rankOf() == 2 &&
+                     anchorIn->rankOf() >= 1,
+                 0, "dflash_candidate_select: expected logits[B,E,V], proj[B,E,R], pred[V,R], succ[V,R], anchor[B]");
+    const LongType B = logitsIn->sizeAt(0);
+    const LongType E = logitsIn->sizeAt(1);
+    const LongType V = logitsIn->sizeAt(2);
+    const LongType R = projIn->sizeAt(2);
+    REQUIRE_TRUE(topK > 0 && topK <= 64 && projIn->sizeAt(0) == B && projIn->sizeAt(1) == E &&
+                     predIn->sizeAt(0) == V && predIn->sizeAt(1) == R &&
+                     succIn->sizeAt(0) == V && succIn->sizeAt(1) == R &&
+                     anchorIn->lengthOf() >= B,
+                 0, "dflash_candidate_select: dimension mismatch B=%lld E=%lld V=%lld R=%lld topK=%d",
+                 (long long)B, (long long)E, (long long)V, (long long)R, topK);
+
+    bool ownLog = false, ownProj = false, ownPred = false, ownSucc = false, ownAnc = false;
+    NDArray* logits = llmCompatMakeContig(logitsIn, ownLog);
+    NDArray* proj = llmCompatMakeContig(projIn, ownProj);
+    NDArray* pred = llmCompatMakeContig(predIn, ownPred);
+    NDArray* succ = llmCompatMakeContig(succIn, ownSucc);
+    NDArray* anc = llmCompatMakeContig(anchorIn, ownAnc);
+
+    helpers::dflashCandidateSelect(block.launchContext(), logits, proj, pred, succ, anc, out,
+                                   topK, outputMultiplier, softcap);
+
+    if (ownAnc) MmulHelper::deleteTemporary(anc);
+    if (ownSucc) MmulHelper::deleteTemporary(succ);
+    if (ownPred) MmulHelper::deleteTemporary(pred);
+    if (ownProj) MmulHelper::deleteTemporary(proj);
+    if (ownLog) MmulHelper::deleteTemporary(logits);
+    return Status::OK;
+}
+
+DECLARE_TYPES(dflash_candidate_select) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS})
+        ->setAllowedInputTypes(2, {ALL_FLOATS})
+        ->setAllowedInputTypes(3, {ALL_FLOATS})
+        ->setAllowedInputTypes(4, {DataType::INT64, DataType::INT32})
+        ->setAllowedOutputTypes(0, {DataType::INT64})
+        ->addTraits(OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(dflash_candidate_select) {
+    auto logitsShape = inputShape->at(0);
+    REQUIRE_TRUE(shape::rank(logitsShape) == 3, 0, "dflash_candidate_select: logits must be rank 3 [B, E, V]");
+    std::vector<LongType> outDims = {shape::sizeAt(logitsShape, 0), shape::sizeAt(logitsShape, 1)};
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(DataType::INT64, 'c', outDims));
+}
+#endif
+
 }  // namespace ops
 }  // namespace sd

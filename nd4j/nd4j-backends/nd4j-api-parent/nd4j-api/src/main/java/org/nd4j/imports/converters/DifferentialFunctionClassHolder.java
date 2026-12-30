@@ -835,6 +835,8 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamReadRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GroupedRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.HcGatedMean;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.HcCombine;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DFlashGroupedConv;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.DFlashCandidateSelect;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedBiasDropoutResidual;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedElementwiseChain;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedGemmSwiglu;
@@ -1830,6 +1832,8 @@ public class DifferentialFunctionClassHolder {
                 GroupedRmsNorm.class,
                 HcGatedMean.class,
                 HcCombine.class,
+                DFlashGroupedConv.class,
+                DFlashCandidateSelect.class,
                 // Fused ops
                 FusedBiasDropoutResidual.class,
                 FusedElementwiseChain.class,

@@ -27,6 +27,7 @@ import org.eclipse.deeplearning4j.safetensors.SafeTensorsReader;
 import org.nd4j.autodiff.samediff.ExternalMtpHeadProvider;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
+import org.nd4j.ggml.architecture.DFlash2GraphBuilder;
 import org.nd4j.ggml.architecture.ExternalMtpGraphBuilder;
 import org.nd4j.linalg.api.ndarray.INDArray;
 
@@ -95,6 +96,10 @@ public class SafeTensorsExternalMtpHeadProvider implements ExternalMtpHeadProvid
         Map<String, INDArray> rawWeights = SafeTensorsReader.loadFiles(stFiles);
         Map<String, Object> configMap = loadOptionalConfigJson(headPath);
 
+        if (isDFlash2Checkpoint(rawWeights, configMap)) {
+            return DFlash2GraphBuilder.inject(targetDecoder, rawWeights, configMap);
+        }
+
         if (isNemoChonkMtpOverlay(rawWeights)) {
             Map<String, INDArray> overlay = normalizeNemoChonkOverlayWeights(rawWeights);
             return ExternalMtpGraphBuilder.inject(
@@ -132,6 +137,36 @@ public class SafeTensorsExternalMtpHeadProvider implements ExternalMtpHeadProvid
         }
         String json = Files.readString(cfgPath, StandardCharsets.UTF_8);
         return GSON.fromJson(json, MAP_TYPE);
+    }
+
+    /**
+     * Detects a DFlash2 parallel block-diffusion drafter checkpoint (e.g.
+     * {@code RadixArk/Qwen4-35B-A3B-Dflash2}): {@code architectures} containing
+     * {@code DFlash2DraftModel} / {@code DFlashDraftModel}, {@code dflash_config} in
+     * {@code config.json}, or DFlash2-specific tensors ({@code candidate_selector.predecessor_codebook},
+     * {@code layers.0.attention_conv.base_kernel}).
+     */
+    static boolean isDFlash2Checkpoint(Map<String, INDArray> raw, Map<String, Object> configMap) {
+        if (configMap != null) {
+            Object archObj = configMap.get("architectures");
+            if (archObj instanceof List) {
+                for (Object item : (List<?>) archObj) {
+                    if (item != null && item.toString().toLowerCase(Locale.ROOT).contains("dflash")) {
+                        return true;
+                    }
+                }
+            }
+            if (configMap.get("dflash_config") instanceof Map) {
+                return true;
+            }
+        }
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        return raw.containsKey("candidate_selector.predecessor_codebook")
+                || raw.containsKey("model.candidate_selector.predecessor_codebook")
+                || raw.containsKey("layers.0.attention_conv.base_kernel")
+                || raw.containsKey("model.layers.0.attention_conv.base_kernel");
     }
 
     /**
