@@ -920,6 +920,13 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
       decodeConfig.dflashKvOutputIndices[i] = static_cast<int>(T_ARG(55 + kvPairs + i));
     }
     dflash2TrailerEnd = 55 + 2 * kvPairs;
+    constexpr double DFLASH_PREFIX_TRAILER_MARKER = 0x4D545050;
+    if (dflash2TrailerEnd < tArgCount && T_ARG(dflash2TrailerEnd) == DFLASH_PREFIX_TRAILER_MARKER) {
+      parsePrefixSelectTrailer(dflash2TrailerEnd);
+    } else {
+      REQUIRE_TRUE(dflash2TrailerEnd == tArgCount, 0,
+                   "autoregressive_decode: unexpected trailing DFlash2 metadata");
+    }
   } else {
     REQUIRE_TRUE(speculatorType_arg != 4, 0,
                  "autoregressive_decode: speculatorType=4 (DFlash2) requires bit 18 (262144)");

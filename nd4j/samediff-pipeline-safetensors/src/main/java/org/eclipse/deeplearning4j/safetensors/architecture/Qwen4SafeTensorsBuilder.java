@@ -25,6 +25,7 @@ import org.eclipse.deeplearning4j.pipeline.PipelineLoader;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
+import org.nd4j.ggml.architecture.ModelArchitecture;
 import org.nd4j.ggml.architecture.QuantizedLinear;
 import org.nd4j.ggml.architecture.Qwen4Architecture;
 import org.nd4j.ggml.convert.ConversionOptions;
@@ -347,7 +348,9 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 .pleHeadsPerNgram(pleHeadsPerNgram)
                 .pleEosTokenId(pleEosTokenId)
                 .pleImageTokenId(pleImageTokenId)
-                .mropeSection(mropeSection);
+                .mropeSection(mropeSection)
+                .exportRecurrentStatePrefixes(ModelArchitecture.recurrentStatePrefixesRequested())
+                .inPlaceRecurrentStateCommit(ModelArchitecture.inPlaceRecurrentStateCommitRequested());
 
         if (numExperts > 0 && numExpertsPerTok > 0) {
             builder.numExperts(numExperts)

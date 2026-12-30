@@ -2540,6 +2540,10 @@ public class TestQwen4OpsAndArchitecture {
         assertEquals(List.of(0), parsed.getPleLayerIds(), "1-indexed HF ple_layer_ids=[1] must map to [0]");
         assertEquals("sigmoid", parsed.getGdnOutputGateType());
         assertEquals(8, parsed.getRopeDimensionCount());
+        assertTrue(parsed.isExportRecurrentStatePrefixes(),
+                "Round 182: Qwen4SafeTensorsBuilder must honor ModelArchitecture.recurrentStatePrefixesRequested()");
+        assertTrue(parsed.isInPlaceRecurrentStateCommit(),
+                "Round 182: Qwen4SafeTensorsBuilder must honor ModelArchitecture.inPlaceRecurrentStateCommitRequested()");
 
         // Populate HF SafeTensors weights including FP8 weight_scale_inv and sharded PLE embedding
         Map<String, INDArray> hf = new LinkedHashMap<>();
@@ -2621,6 +2625,9 @@ public class TestQwen4OpsAndArchitecture {
         feed.put("past_key_values.1.key", Nd4j.zeros(DataType.FLOAT, 1, 4, 2, 16));
         feed.put("past_key_values.1.value", Nd4j.zeros(DataType.FLOAT, 1, 4, 2, 16));
         feed.put(Qwen4Architecture.QSA_K_CACHE_PREFIX + 1, Nd4j.zeros(DataType.FLOAT, 1, 4, 16));
+        if (sd.hasVariable(org.nd4j.ggml.architecture.ModelArchitecture.RECURRENT_STATE_COMMIT_NAME)) {
+            feed.put(org.nd4j.ggml.architecture.ModelArchitecture.RECURRENT_STATE_COMMIT_NAME, Nd4j.scalar(DataType.INT32, 0));
+        }
 
         INDArray logits = sd.outputSingle(feed, "lm_logits_last");
         assertArrayEquals(new long[]{1, 1, 64}, logits.shape());
@@ -2987,6 +2994,9 @@ public class TestQwen4OpsAndArchitecture {
         ph.put("past_qsa_k_cache.1", Nd4j.zeros(DataType.BFLOAT16, B, kvLen, idxD));
         ph.put("past_ple_conv_state.1", Nd4j.zeros(DataType.BFLOAT16, B, hcD, 9));
         ph.put("ple_ngram_ids", Nd4j.createFromArray(new long[][][]{{{0, 8, 16, 24}, {1, 9, 17, 25}, {2, 10, 18, 26}, {3, 11, 19, 27}}}));
+        if (reloaded.hasVariable(org.nd4j.ggml.architecture.ModelArchitecture.RECURRENT_STATE_COMMIT_NAME)) {
+            ph.put(org.nd4j.ggml.architecture.ModelArchitecture.RECURRENT_STATE_COMMIT_NAME, Nd4j.scalar(DataType.INT32, 0));
+        }
 
         Map<String, INDArray> out = reloaded.output(ph, "lm_logits_last", "target_hidden_states");
         assertAllFinite(out.get("lm_logits_last"), "reloaded sharded Qwen4Exp lm_logits_last");
@@ -3510,7 +3520,11 @@ public class TestQwen4OpsAndArchitecture {
         int[][] cases = {
                 {1,   64,  48, 4, 2, 0}, // Generic fallback (non-32-aligned H=48)
                 {1,  256, 256, 6, 3, 1}, // FastDecode BF16 (half-warp Down + SMEM GateUp)
+                {5,  256, 256, 2, 2, 1}, // Round 182: Grouped Verify BF16 tileM=8 (cnt=5 single tile)
+                {6,  256, 256, 2, 2, 0}, // Round 182: Grouped Verify FP32 tileM=4 (cnt=6 -> 4+2 split)
+                {8,  256, 256, 2, 2, 1}, // Round 182: Grouped Verify BF16 tileM=8 (cnt=8 full single tile)
                 {8,  256, 256, 4, 2, 1}, // Grouped Verify BF16 (DFlash2 T=8 colliding experts)
+                {12, 256, 256, 2, 2, 1}, // Round 182: Grouped Verify BF16 tileM=8 (cnt=12 -> 8+4 split)
                 {40, 256, 256, 4, 2, 1}, // BF16 TC Prefill (nSub=1..2)
                 {150, 256, 256, 4, 2, 0}, // BF16 TC Prefill (multi-subtile nSub>2 + FP32 I/O)
         };
@@ -3936,6 +3950,216 @@ public class TestQwen4OpsAndArchitecture {
                 System.setProperty(org.nd4j.ggml.architecture.QuantizedLinear.SERIAL_FMA_PROPERTY, savedProp);
             } else {
                 System.clearProperty(org.nd4j.ggml.architecture.QuantizedLinear.SERIAL_FMA_PROPERTY);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Round 182: Qwen4 GDN+PLE+QSA + DFlash2 with explicit SELECT prefix-capture (MTP_PREFIX_TRAILER_MARKER after DFL2) is 100% bit-identical to NONE_K0")
+    void testRound182Qwen4RecurrentDflash2WithPrefixSelectZeroReruns() throws Exception {
+        Nd4j.getRandom().setSeed(1820L);
+        int hc = 2, D = 16, hcD = hc * D, lo = 8;
+        int H = 2, Hkv = 1, headDim = 8;
+        int vocab = 32, maxKv = 48;
+        int gdnKeyHeads = 2, gdnValHeads = 2, gdnHeadDim = 8, gdnConvK = 3;
+        int idxH = 2, idxD = 8;
+        int pleNgramSize = 3, pleHeadsPerNgram = 2, pleHeadDim = 4, pleEmbedDim = 16;
+        int blockSize = 8, maskTokenId = 30, numGen = 16;
+
+        ArchitectureConfig cfg = ArchitectureConfig.builder()
+                .numLayers(2)
+                .numMtpLayers(0)
+                .exportRecurrentStatePrefixes(true)
+                .inPlaceRecurrentStateCommit(true)
+                .hiddenSize(D)
+                .intermediateSize(16)
+                .numAttentionHeads(H)
+                .numKVHeads(Hkv)
+                .headDim(headDim)
+                .vocabSize(vocab)
+                .contextLength(maxKv)
+                .layerNormEpsilon(1e-6f)
+                .useRotaryEmbeddings(true)
+                .ropeFreqBase(10000.0f)
+                .ropeDimensionCount(headDim)
+                .layerTypes(List.of("linear_attention", "full_attention"))
+                .ssmGroupCount(gdnKeyHeads)
+                .gdnOutputGateType("sigmoid")
+                .hyperConnectionCount(hc)
+                .hyperConnectionLowRank(lo)
+                .indexerNumHeads(idxH)
+                .indexerKvHeads(1)
+                .indexerHeadDim(idxD)
+                .indexerBudget(4)
+                .indexerCompressRatio(2)
+                .pleLayerIds(List.of(1))
+                .pleEmbedDim(pleEmbedDim)
+                .pleConvKernelSize(4)
+                .pleNgramSize(pleNgramSize)
+                .pleHeadsPerNgram(pleHeadsPerNgram)
+                .pleEosTokenId(2)
+                .pleLayerMultipliers(List.of(1000000007L, 0x2545F4914F6CDD1DL, 0x517CC1B727220A95L))
+                .pleHeadOffsets(List.of(0L, 16L, 32L, 48L))
+                .pleHeadVocabSizes(List.of(13L, 13L, 13L, 13L))
+                .build();
+
+        Map<String, INDArray> baseWeights = buildSyntheticQwen4Weights(
+                cfg, gdnKeyHeads, gdnValHeads, gdnHeadDim, gdnConvK, 64, pleHeadDim, false);
+        baseWeights.get("output.weight").putRow(31, Nd4j.zeros(DataType.FLOAT, D));
+
+        Map<String, INDArray> refWeights = new LinkedHashMap<>();
+        Map<String, INDArray> dfWeights = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : baseWeights.entrySet()) {
+            refWeights.put(e.getKey(), e.getValue().dup('c'));
+            dfWeights.put(e.getKey(), e.getValue().dup('c'));
+        }
+
+        ConversionOptions convOpts = ConversionOptions.builder().targetDataType(DataType.FLOAT).build();
+        Qwen4Architecture arch = new Qwen4Architecture();
+        SameDiff sdRef = arch.buildGraph(SameDiff.create(), cfg, refWeights, convOpts);
+        SameDiff sdDf = arch.buildGraph(SameDiff.create(), cfg, dfWeights, convOpts);
+
+        // Attach synthetic 1-layer DFlash2 drafter tapping layer 0 -> model.layers.1.hc_attn_mixed
+        java.util.Random rng = new java.util.Random(1821L);
+        int convTaps = 2, convGroupSize = 8, numGroups = D / convGroupSize, rank = 8;
+        Map<String, INDArray> dflashW = new LinkedHashMap<>();
+        dflashW.put("fc.weight", Nd4j.randn(DataType.FLOAT, D, D).muli(0.12f));
+        dflashW.put("hidden_norm.weight", Nd4j.ones(DataType.FLOAT, D));
+        dflashW.put("norm.weight", Nd4j.ones(DataType.FLOAT, D));
+        dflashW.put("candidate_selector.hidden_projection.weight", Nd4j.randn(DataType.FLOAT, rank, D).muli(0.12f));
+        dflashW.put("candidate_selector.predecessor_codebook", Nd4j.randn(DataType.FLOAT, vocab, rank).muli(0.12f));
+        dflashW.put("candidate_selector.successor_codebook", Nd4j.randn(DataType.FLOAT, vocab, rank).muli(0.12f));
+        float[] baseKernel = new float[2 * convTaps * D];
+        for (int side = 0; side < 2; side++) {
+            for (int d = 0; d < D; d++) baseKernel[side * convTaps * D + d] = 1.0f;
+        }
+        String lp = "layers.0.";
+        dflashW.put(lp + "input_layernorm.weight", Nd4j.ones(DataType.FLOAT, D));
+        dflashW.put(lp + "post_attention_layernorm.weight", Nd4j.ones(DataType.FLOAT, D));
+        dflashW.put(lp + "attention_conv.base_kernel", Nd4j.create(baseKernel, new long[]{2, convTaps, D}, DataType.FLOAT));
+        dflashW.put(lp + "attention_conv.kernel_projection.weight", Nd4j.randn(DataType.FLOAT, 2L * convTaps * numGroups, D).muli(0.05f));
+        dflashW.put(lp + "self_attn.q_proj.weight", Nd4j.randn(DataType.FLOAT, (long) H * headDim, D).muli(0.12f));
+        dflashW.put(lp + "self_attn.k_proj.weight", Nd4j.randn(DataType.FLOAT, (long) Hkv * headDim, D).muli(0.12f));
+        dflashW.put(lp + "self_attn.v_proj.weight", Nd4j.randn(DataType.FLOAT, (long) Hkv * headDim, D).muli(0.12f));
+        dflashW.put(lp + "self_attn.o_proj.weight", Nd4j.randn(DataType.FLOAT, D, (long) H * headDim).muli(0.12f));
+        dflashW.put(lp + "self_attn.q_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+        dflashW.put(lp + "self_attn.k_norm.weight", Nd4j.ones(DataType.FLOAT, headDim));
+        dflashW.put(lp + "mlp_conv.base_kernel", Nd4j.create(baseKernel, new long[]{2, convTaps, D}, DataType.FLOAT));
+        dflashW.put(lp + "mlp_conv.kernel_projection.weight", Nd4j.randn(DataType.FLOAT, 2L * convTaps * numGroups, D).muli(0.05f));
+        dflashW.put(lp + "mlp.gate_proj.weight", Nd4j.randn(DataType.FLOAT, 16, D).muli(0.12f));
+        dflashW.put(lp + "mlp.up_proj.weight", Nd4j.randn(DataType.FLOAT, 16, D).muli(0.12f));
+        dflashW.put(lp + "mlp.down_proj.weight", Nd4j.randn(DataType.FLOAT, D, 16).muli(0.12f));
+
+        Map<String, Object> dflashCfg = new LinkedHashMap<>();
+        dflashCfg.put("hidden_size", D);
+        dflashCfg.put("num_hidden_layers", 1);
+        dflashCfg.put("num_attention_heads", H);
+        dflashCfg.put("num_key_value_heads", Hkv);
+        dflashCfg.put("head_dim", headDim);
+        dflashCfg.put("rms_norm_eps", 1e-6);
+        dflashCfg.put("rope_theta", 10000.0);
+        dflashCfg.put("rope_is_neox_style", true);
+        dflashCfg.put("use_sliding_window", true);
+        dflashCfg.put("sliding_window", 32);
+        Map<String, Object> dc = new LinkedHashMap<>();
+        dc.put("block_size", blockSize);
+        dc.put("mask_token_id", maskTokenId);
+        dc.put("conv_kernel_size", convTaps);
+        dc.put("conv_group_size", convGroupSize);
+        dc.put("selector_top_k", 4);
+        dc.put("target_layer_ids", java.util.Collections.singletonList(0));
+        dflashCfg.put("dflash_config", dc);
+
+        org.nd4j.ggml.architecture.DFlash2GraphBuilder.inject(sdDf, dflashW, dflashCfg);
+        assertTrue(sdDf.hasVariable("gdn_state_prefix_0"), "Qwen4 graph must export gdn_state_prefix_0");
+        assertTrue(sdDf.hasVariable("conv_state_prefix_0"), "Qwen4 graph must export conv_state_prefix_0");
+        assertTrue(sdDf.hasVariable("ple_conv_state_prefix_1"), "Qwen4 graph must export ple_conv_state_prefix_1");
+
+        Map<String, Integer> vocabMap = new HashMap<>();
+        for (int i = 0; i < vocab; i++) vocabMap.put("t" + i, i);
+        org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer tok = new org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer() {
+            @Override
+            public org.eclipse.deeplearning4j.llm.tokenizer.Encoding encode(String text, boolean addSpecialTokens) {
+                return org.eclipse.deeplearning4j.llm.tokenizer.Encoding.builder()
+                        .ids(new int[]{1, 5, 11, 7})
+                        .tokens(new String[]{"t1", "t5", "t11", "t7"})
+                        .attentionMask(new int[]{1, 1, 1, 1})
+                        .build();
+            }
+            @Override
+            public List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> encodeBatch(List<String> texts, boolean addSpecialTokens) {
+                List<org.eclipse.deeplearning4j.llm.tokenizer.Encoding> out = new ArrayList<>();
+                for (String t : texts) out.add(encode(t, addSpecialTokens));
+                return out;
+            }
+            @Override public String decode(int[] ids, boolean skipSpecialTokens) { return Arrays.toString(ids); }
+            @Override
+            public List<String> decodeBatch(List<int[]> idsBatch, boolean skipSpecialTokens) {
+                List<String> out = new ArrayList<>();
+                for (int[] ids : idsBatch) out.add(decode(ids, skipSpecialTokens));
+                return out;
+            }
+            @Override public int getVocabSize() { return vocab; }
+            @Override public Integer getTokenId(String token) { return vocabMap.get(token); }
+            @Override public String getToken(int id) { return (id >= 0 && id < vocab) ? ("t" + id) : null; }
+            @Override public Map<String, Integer> getVocab() { return vocabMap; }
+            @Override public int getPadTokenId() { return 0; }
+            @Override public int getBosTokenId() { return 1; }
+            @Override public int getEosTokenId() { return 31; }
+            @Override public int getUnkTokenId() { return 0; }
+            @Override public boolean isValid() { return true; }
+            @Override public void close() {}
+        };
+
+        int[] expectedTokens;
+        sdRef.setDspNativeAutoCompileEnabled(true);
+        org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig refCfg =
+                org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                        .decoder(sdRef)
+                        .tokenizer(tok)
+                        .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                        .maxKvCacheLength(maxKv)
+                        .maxNewTokens(numGen)
+                        .maxSpeculativeTokens(0)
+                        .graphOptimizerEnabled(false)
+                        .dspEnabled(true)
+                        .build();
+        try (GenerationPipeline refPipe = GenerationPipeline.create(refCfg)) {
+            expectedTokens = refPipe.generate("hi", numGen).getTokenIds();
+        }
+        assertEquals(numGen, expectedTokens.length, "Expected full greedy reference sequence");
+
+        String savedPrefixProp = System.getProperty("nd4j.mtp.prefixSelect");
+        try {
+            // Explicit fail-closed SELECT mode: both Java attachPrefixSelect and C++ DFL2+MTP_PREFIX_TRAILER_MARKER must succeed!
+            System.setProperty("nd4j.mtp.prefixSelect", "select");
+            sdDf.setDspNativeAutoCompileEnabled(true);
+            org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig dfCfg =
+                    org.eclipse.deeplearning4j.llm.generation.GenerationPipelineConfig.builder()
+                            .decoder(sdDf)
+                            .tokenizer(tok)
+                            .samplingConfig(org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig.greedy())
+                            .maxKvCacheLength(maxKv)
+                            .maxNewTokens(numGen)
+                            .speculativeDrafter(org.eclipse.deeplearning4j.llm.generation.SpeculativeDrafter.MTP_AUTO)
+                            .maxSpeculativeTokens(blockSize - 1)
+                            .graphOptimizerEnabled(false)
+                            .dspEnabled(true)
+                            .build();
+            try (GenerationPipeline dfPipe = GenerationPipeline.create(dfCfg)) {
+                org.eclipse.deeplearning4j.llm.generation.GenerationResult dfRes = dfPipe.generate("hi", numGen);
+                Map<String, Object> diag = dfPipe.getDecodingDiagnostics();
+                assertEquals("DFLASH2", diag.get("mtpHeadFormat"), "Expected mtpHeadFormat=DFLASH2: " + diag);
+                long specSteps = ((Number) diag.getOrDefault("speculativeSteps", 0L)).longValue();
+                assertTrue(specSteps > 0, "Expected speculativeSteps > 0: " + diag);
+                assertArrayEquals(expectedTokens, dfRes.getTokenIds(),
+                        "Round 182 Qwen4 GDN+PLE+QSA+DFlash2 SELECT greedy decode must be 100% bit-identical to NONE_K0!");
+            }
+        } finally {
+            if (savedPrefixProp != null) {
+                System.setProperty("nd4j.mtp.prefixSelect", savedPrefixProp);
+            } else {
+                System.clearProperty("nd4j.mtp.prefixSelect");
             }
         }
     }

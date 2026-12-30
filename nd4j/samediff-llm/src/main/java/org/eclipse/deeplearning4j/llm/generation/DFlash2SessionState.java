@@ -65,6 +65,7 @@ final class DFlash2SessionState implements AutoCloseable {
     static final String DFLASH_POSITION_OFFSET_IN = "dflash_position_offset";
     static final String DFLASH_CACHE_POSITION_IN = "dflash_cache_position";
     static final String DFLASH_CAUSAL_MASK_IN = "dflash_causal_mask";
+    static final String DFLASH_DRAFT_LOGITS_NAME = "dflash_draft_logits";
     static final String DFLASH_DRAFT_IDS_OUT = "dflash_draft_ids";
     static final String DFLASH_KV_CTX_HIDDEN_IN = "dflash_kv_ctx_hidden";
     static final String DFLASH_KV_POS_OFFSET_IN = "dflash_kv_position_offset";
