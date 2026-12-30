@@ -453,6 +453,49 @@ class OpenStagingTests(unittest.TestCase):
         java_wf = (WORKFLOWS / "java-hotfix-release.yml").read_text()
         self.assertIn("--exclude-artifacts libtokenizers,tokenizers-native-preset,tokenizers-native", java_wf)
 
+    def test_keep_only_and_prune_published_artifacts_and_empty_skip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for aid in ("nd4j-vulkan", "nd4j-sdx", "nd4j-presets-common"):
+                d = root / "org/eclipse/deeplearning4j" / aid / "1.0.0-rewrite-alpha"
+                d.mkdir(parents=True)
+                (d / f"{aid}-1.0.0-rewrite-alpha.pom").write_text("<project/>")
+            removed = ossrh.keep_only_artifacts(root, ["nd4j-vulkan", "nd4j-presets-common"])
+            self.assertEqual(["nd4j-sdx"], removed)
+            self.assertFalse((root / "org/eclipse/deeplearning4j/nd4j-sdx").exists())
+
+            def fake_head(url, timeout=15):
+                if "/nd4j-presets-common/" in url:
+                    return 200, 1234
+                return 404, None
+
+            with mock.patch.object(ossrh, "_head_url", side_effect=fake_head):
+                pruned = ossrh.prune_published_artifacts(root)
+            self.assertEqual(["nd4j-presets-common:1.0.0-rewrite-alpha"], pruned)
+            self.assertFalse((root / "org/eclipse/deeplearning4j/nd4j-presets-common").exists())
+            self.assertTrue((root / "org/eclipse/deeplearning4j/nd4j-vulkan").is_dir())
+
+            # Empty repository skips Maven upload cleanly when allow_empty=True
+            ossrh.prune_excluded_artifacts(root, ["nd4j-vulkan"])
+            receipt_path = Path(directory) / "receipt.json"
+            with mock.patch.object(ossrh, "check_open") as checked, \
+                 mock.patch.object(ossrh, "sign_repository") as signed, \
+                 mock.patch.object(ossrh.subprocess, "run") as run:
+                ossrh.upload(root, PROFILE, REPO, receipt_path, allow_empty=True)
+            checked.assert_called_once_with(PROFILE, REPO)
+            signed.assert_not_called()
+            run.assert_not_called()
+            self.assertTrue(receipt_path.is_file())
+
+        pub_wf = (WORKFLOWS / "publish-release-worker-artifacts.yml").read_text()
+        self.assertIn("STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}", pub_wf)
+        self.assertIn("STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}", pub_wf)
+        self.assertIn("STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}", pub_wf)
+        cross_wf = (WORKFLOWS / "build-deploy-cross-platform.yml").read_text()
+        self.assertIn("excludeArtifacts: ${{ fromJSON(inputs.staging || '{}').excludeArtifacts || '' }}", cross_wf)
+        self.assertIn("onlyArtifacts: ${{ fromJSON(inputs.staging || '{}').onlyArtifacts || '' }}", cross_wf)
+        self.assertIn("skipPublished: ${{ fromJSON(inputs.staging || '{}').skipPublished || 'false' }}", cross_wf)
+
     def test_close_repository_uses_nexus_bulk_close_and_never_promotes(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "close.json"

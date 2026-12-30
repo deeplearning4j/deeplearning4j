@@ -273,6 +273,9 @@ jobs:
       artifactPattern: ${{ inputs.publishArtifactPattern }}
       stagingProfileId: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
       stagingRepositoryId: ${{ fromJSON(inputs.staging || '{}').stagingRepositoryId }}
+      excludeArtifacts: ${{ fromJSON(inputs.staging || '{}').excludeArtifacts || '' }}
+      onlyArtifacts: ${{ fromJSON(inputs.staging || '{}').onlyArtifacts || '' }}
+      skipPublished: ${{ fromJSON(inputs.staging || '{}').skipPublished || 'false' }}
       deployToReleaseStaging: ${{ inputs.deployToReleaseStaging }}
       dryRun: ${{ inputs.dryRun }}
     secrets: inherit

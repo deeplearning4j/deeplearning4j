@@ -808,10 +808,20 @@ def upload_command(repository, profile, repository_id, settings, maven="mvn"):
             "-DkeepStagingRepositoryOnFailure=true"]
 
 
-def upload(repository, profile, repository_id, output, maven="mvn", *, allow_classifier_only=False):
+def upload(repository, profile, repository_id, output, maven="mvn", *, allow_classifier_only=False, allow_empty=False):
     started = time.monotonic()
     _progress("upload", f"[1/3] Checking OPEN staging repository '{repository_id}' in '{profile}'...")
     check_open(profile, repository_id)
+    if allow_empty and summarize_repository(repository)["fileCount"] == 0:
+        _progress("upload", f"[3/3] No artifacts remain after filtering; skipping Maven upload into '{repository_id}'.")
+        summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        if summary_env:
+            _write_summary(
+                summary_env,
+                f"### Staged Upload → `{repository_id}` (`open`, 0 files — skipped after artifact filtering)",
+            )
+        receipt(output, profile, repository_id)
+        return
     if allow_classifier_only:
         sign_repository(repository, allow_classifier_only=True)
     else:
@@ -875,7 +885,54 @@ def prune_excluded_artifacts(repository, excluded_artifacts, group_id="org.eclip
             shutil.rmtree(artifact_dir)
             removed.append(artifact_id)
     if removed:
-        _progress("upload", f"Pruned excluded native-owned stub artifact(s): {', '.join(removed)}")
+        _progress("upload", f"Pruned excluded artifact(s): {', '.join(removed)}")
+    return removed
+
+
+def keep_only_artifacts(repository, allowed_artifacts, group_id="org.eclipse.deeplearning4j"):
+    """Keep only the listed artifactId directories in a staged Maven image, removing all others."""
+    allowed = set(allowed_artifacts or ())
+    removed = []
+    group_dir = Path(repository) / Path(*group_id.split("."))
+    if group_dir.is_dir():
+        for child in sorted(group_dir.iterdir()):
+            if child.is_dir() and child.name not in allowed:
+                shutil.rmtree(child)
+                removed.append(child.name)
+    if removed:
+        _progress("upload", f"Pruned non-selected artifact(s) (keeping {', '.join(sorted(allowed))}): {', '.join(removed)}")
+    return removed
+
+
+def prune_published_artifacts(repository, group_id="org.eclipse.deeplearning4j", timeout=15):
+    """Prune any (artifactId, version) whose POM is already live (HTTP 200) on repo1.maven.org."""
+    removed = []
+    group_path = "/".join(group_id.split("."))
+    group_dir = Path(repository) / Path(*group_id.split("."))
+    if not group_dir.is_dir():
+        return removed
+    for artifact_dir in sorted(group_dir.iterdir()):
+        if not artifact_dir.is_dir():
+            continue
+        artifact_id = artifact_dir.name
+        for version_dir in sorted(artifact_dir.iterdir()):
+            if not version_dir.is_dir():
+                continue
+            version = version_dir.name
+            pom_url = f"{MAVEN_CENTRAL_REPO_URL}/{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.pom"
+            code, _ = _head_url(pom_url, timeout=timeout)
+            if code == 200:
+                shutil.rmtree(version_dir)
+                removed.append(f"{artifact_id}:{version}")
+            elif code != 404:
+                raise RuntimeError(
+                    f"Failed to verify Maven Central publication status for {artifact_id}:{version} "
+                    f"(HTTP {code} from {pom_url})"
+                )
+        if artifact_dir.is_dir() and not any(artifact_dir.iterdir()):
+            shutil.rmtree(artifact_dir)
+    if removed:
+        _progress("upload", f"Pruned already-published artifact(s) live on repo1.maven.org: {', '.join(removed)}")
     return removed
 
 
@@ -902,7 +959,10 @@ def main():
     parser.add_argument("--receipt", type=Path, default=Path("open-staging.json"))
     parser.add_argument("--java-log", type=Path)
     parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION", ""))
-    parser.add_argument("--exclude-artifacts", default="")
+    parser.add_argument("--exclude-artifacts", default=os.environ.get("STAGING_EXCLUDE_ARTIFACTS", ""))
+    parser.add_argument("--only-artifacts", default=os.environ.get("STAGING_ONLY_ARTIFACTS", ""))
+    parser.add_argument("--skip-published", action="store_true",
+                        default=os.environ.get("STAGING_SKIP_PUBLISHED", "").strip().lower() in ("1", "true", "yes"))
     parser.add_argument("--allow-classifier-only", action="store_true")
     args = parser.parse_args()
     if args.action == "profiles":
@@ -951,13 +1011,20 @@ def main():
                 parser.error("--java-log requires --version")
             verify_java_parents(args.repository, args.java_log, args.version)
         excluded = [item.strip() for item in args.exclude_artifacts.split(",") if item.strip()]
+        only = [item.strip() for item in args.only_artifacts.split(",") if item.strip()]
+        if only:
+            keep_only_artifacts(args.repository, only)
         if excluded:
             prune_excluded_artifacts(args.repository, excluded)
+        if args.skip_published:
+            prune_published_artifacts(args.repository)
+        filtered = bool(only or excluded or args.skip_published)
         if args.allow_classifier_only:
             upload(args.repository, args.profile, args.repository_id, args.receipt,
-                   allow_classifier_only=True)
+                   allow_classifier_only=True, allow_empty=filtered)
         else:
-            upload(args.repository, args.profile, args.repository_id, args.receipt)
+            upload(args.repository, args.profile, args.repository_id, args.receipt,
+                   allow_empty=filtered)
 
 
 if __name__ == "__main__":

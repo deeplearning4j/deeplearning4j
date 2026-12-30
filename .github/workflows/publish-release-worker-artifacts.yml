@@ -47,6 +47,21 @@ on:
         required: false
         default: "false"
         type: string
+      excludeArtifacts:
+        description: Comma-separated artifactIds to exclude before staging upload.
+        required: false
+        default: ""
+        type: string
+      onlyArtifacts:
+        description: Comma-separated artifactIds to keep exclusively before staging upload.
+        required: false
+        default: ""
+        type: string
+      skipPublished:
+        description: Prune artifactIds whose POM is already live (HTTP 200) on repo1.maven.org.
+        required: false
+        default: "false"
+        type: string
     secrets:
       R2_ACCESS_KEY_ID:
         required: true
@@ -111,6 +126,21 @@ on:
         default: "false"
         type: choice
         options: ["false", "true"]
+      excludeArtifacts:
+        description: Comma-separated artifactIds to exclude before staging upload.
+        required: false
+        default: ""
+        type: string
+      onlyArtifacts:
+        description: Comma-separated artifactIds to keep exclusively before staging upload.
+        required: false
+        default: ""
+        type: string
+      skipPublished:
+        description: Prune artifactIds whose POM is already live (HTTP 200) on repo1.maven.org.
+        required: false
+        default: "false"
+        type: string
 
 permissions:
   actions: read
@@ -704,6 +734,9 @@ jobs:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
           STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+          STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}
+          STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}
+          STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}
         run: |
           set -Eeuo pipefail
           merged_root="${GITHUB_WORKSPACE}/.release-worker-recovery-merged"
