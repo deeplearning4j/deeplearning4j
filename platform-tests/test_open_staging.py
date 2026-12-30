@@ -258,6 +258,55 @@ class OpenStagingTests(unittest.TestCase):
                 ossrh.upload(repository, PROFILE, REPO, output, allow_classifier_only=True)
             sign.assert_called_once_with(repository, allow_classifier_only=True)
 
+    def test_manual_search_and_stage_portal_are_bearer_auth_and_never_automatic(self):
+        import base64
+        import io
+        key = f"user/1.2.3.4/{REPO}"
+        with mock.patch.dict(ossrh.os.environ, {
+            "CENTRAL_SONATYPE_TOKEN_USERNAME": "user",
+            "CENTRAL_SONATYPE_TOKEN_PASSWORD": "secret",
+        }), mock.patch.object(ossrh, "build_opener") as opener:
+            opener.return_value.open.return_value = io.BytesIO(
+                json.dumps({"repositories": [{"key": key, "state": "open"}]}).encode()
+            )
+            found = ossrh.search_repositories(PROFILE)
+            self.assertEqual(key, found["repositories"][0]["key"])
+            req = opener.return_value.open.call_args.args[0]
+            self.assertEqual("GET", req.get_method())
+            self.assertEqual("Bearer " + base64.b64encode(b"user:secret").decode(),
+                             req.get_header("Authorization"))
+            self.assertIn("/manual/search/repositories?", req.full_url)
+            self.assertIn("ip=any", req.full_url)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "portal.json"
+            with self.assertRaisesRegex(ValueError, "automatic release is forbidden"):
+                ossrh.stage_to_portal(PROFILE, REPO, output, publishing_type="automatic")
+
+            calls = []
+
+            def fake_manual(path, method="GET", query=None, timeout=60):
+                calls.append((method, path, query))
+                if path == "search/repositories":
+                    return {"repositories": [{"key": key, "state": "open" if len(calls) == 1 else "closed",
+                                              "portal_deployment_id": "dep-123"}]}
+                return {"status": 200}
+
+            with mock.patch.object(ossrh, "check_open") as checked, \
+                 mock.patch.object(ossrh, "manual_request", side_effect=fake_manual):
+                result = ossrh.stage_to_portal(PROFILE, REPO, output)
+            checked.assert_called_once_with(PROFILE, REPO)
+            self.assertEqual(
+                ("POST", "upload/repository/" + key, {"publishing_type": "user_managed"}),
+                calls[1],
+            )
+            self.assertEqual("user_managed", result["publishingType"])
+            self.assertEqual(key, result["repositoryKey"])
+            self.assertTrue(output.is_file())
+
+        source = (WORKFLOWS / "build-deploy-cross-platform.yml").read_text()
+        self.assertIn("Staging to Central Portal requires explicit dryRun=false", source)
+
 
 if __name__ == "__main__":
     unittest.main()
