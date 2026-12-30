@@ -210,7 +210,7 @@ endif()
 # CudaConfiguration.cmake already handles these via -Xcompiler=-bigobj etc.
 if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Gy>)  # Function-level linking
-    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -OPT:REF -OPT:ICF")
+    set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -OPT:REF -OPT:ICF=10")
     add_compile_options(
         $<$<COMPILE_LANGUAGE:C,CXX>:-bigobj>
         $<$<COMPILE_LANGUAGE:C,CXX>:-EHsc>

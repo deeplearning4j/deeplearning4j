@@ -241,6 +241,11 @@ if(WIN32 AND SD_CUDA)
     if(CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
         set(CMAKE_CUDA_FLAGS_RELEASE "-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
         set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O1 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
+        # Also optimize host C/C++ translation units for compact size (-O1 -Ob1 -GF -Gy -Gw)
+        # so the LZ4-compressed CUDA < 12.8 DLL stays under Windows' 2 GiB PE32+ LNK1248
+        # limit while leaving all .cu outer/device sccache keys untouched.
+        set(CMAKE_CXX_FLAGS_RELEASE "-O1 -Ob1 -GF -Gy -Gw -DNDEBUG" CACHE STRING "" FORCE)
+        set(CMAKE_C_FLAGS_RELEASE "-O1 -Ob1 -GF -Gy -Gw -DNDEBUG" CACHE STRING "" FORCE)
     else()
         set(CMAKE_CUDA_FLAGS_RELEASE "-O2 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
         set(CMAKE_CUDA_FLAGS_RELWITHDEBINFO "-O2 -Xcompiler=-GF -Xcompiler=-Gy -DNDEBUG" CACHE STRING "" FORCE)
