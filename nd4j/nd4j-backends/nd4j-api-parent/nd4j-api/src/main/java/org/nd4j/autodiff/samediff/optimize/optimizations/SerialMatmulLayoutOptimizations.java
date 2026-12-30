@@ -82,16 +82,23 @@ public class SerialMatmulLayoutOptimizations extends BaseOptimizerSet {
 
             String weightName = transposeOp.getInputsToOp().get(0);
             Variable weight = sd.getVariables().get(weightName);
-            if (weight == null || weight.getVariable().getVariableType() != VariableType.CONSTANT) return false;
+            if (weight == null) return false;
+            VariableType weightType = weight.getVariable().getVariableType();
+            if (weightType != VariableType.CONSTANT && weightType != VariableType.VARIABLE) return false;
+            ArrayHolder holder = weightType == VariableType.CONSTANT ? constantArrays : variablesArrays;
+            if (holder == null) return false;
             List<String> weightUsers = weight.getInputsForOp();
             if (weightUsers == null || weightUsers.size() != 1 || !weightUsers.get(0).equals(transposeOp.getName()))
                 return false;
-            INDArray stored = constantArrays.getArray(weightName);
-            if (stored == null || stored.rank() != 2) return false;
+            INDArray stored = holder.getArray(weightName);
+            if (stored == null || stored.rank() != 2 || !stored.dataType().isFPType()) return false;
 
-            INDArray kn = OptimizationUtils.markConstant(stored.transpose().dup('c'));
-            List<INDArray> removed = new ArrayList<>(constantArrays.removeAllCopies(weightName));
-            constantArrays.setArray(weightName, kn);
+            INDArray transposed = stored.transpose().dup('c');
+            INDArray kn = weightType == VariableType.CONSTANT
+                    ? OptimizationUtils.markConstant(transposed)
+                    : transposed;
+            List<INDArray> removed = new ArrayList<>(holder.removeAllCopies(weightName));
+            holder.setArray(weightName, kn);
             if (stored != kn) {
                 removed.add(stored);
             }

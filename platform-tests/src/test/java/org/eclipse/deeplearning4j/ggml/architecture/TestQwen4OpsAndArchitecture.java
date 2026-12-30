@@ -3808,4 +3808,79 @@ public class TestQwen4OpsAndArchitecture {
             opt.close();
         }
     }
+
+    @Test
+    @DisplayName("Round 179A: Packed-safe GraphOptimizer materializes [K,N] layout for dense SERIAL_FMA BF16 weights on hybrid NVFP4+BF16 graphs")
+    void testRound179PackedSafeSerialMatmulLayoutOptimizations() {
+        int E = 4, D = 64, H = 64, N = 128, T = 2, K = 2;
+        byte[] wUpBytes = new byte[E * 2 * H * (D / 2)];
+        byte[] sUpBytes = new byte[E * 2 * H * (D / 16)];
+        byte[] wDnBytes = new byte[E * D * (H / 2)];
+        byte[] sDnBytes = new byte[E * D * (H / 16)];
+        java.util.Arrays.fill(wUpBytes, (byte) 0x22);
+        java.util.Arrays.fill(sUpBytes, (byte) 0x38);
+        java.util.Arrays.fill(wDnBytes, (byte) 0x22);
+        java.util.Arrays.fill(sDnBytes, (byte) 0x38);
+
+        INDArray wUp = unsignedByteArray(wUpBytes, E, 2 * H, D / 2);
+        INDArray wDn = unsignedByteArray(wDnBytes, E, D, H / 2);
+        INDArray sUp = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{E, 2 * H, D / 16}, 'c');
+        INDArray sDn = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{E, D, H / 16}, 'c');
+        new org.bytedeco.javacpp.BytePointer(sUp.data().pointer()).capacity(sUpBytes.length).put(sUpBytes);
+        new org.bytedeco.javacpp.BytePointer(sDn.data().pointer()).capacity(sDnBytes.length).put(sDnBytes);
+        Nd4j.getAffinityManager().tagLocation(sUp, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(sDn, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+
+        INDArray denseW = Nd4j.linspace(DataType.FLOAT, -0.5, 0.5, (long) N * D).reshape('c', N, D).castTo(DataType.BFLOAT16);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable xVar = sd.placeHolder("x", DataType.BFLOAT16, 1, T, D);
+        SDVariable idxVar = sd.placeHolder("idx", DataType.INT64, 1, T, K);
+        SDVariable wgtVar = sd.placeHolder("wgt", DataType.FLOAT, 1, T, K);
+        SDVariable moeOut = org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.nvfp4(
+                sd, xVar,
+                sd.var("moe_w_up", wUp), sd.var("moe_w_dn", wDn),
+                idxVar, wgtVar,
+                sd.var("moe_s_up", sUp), sd.var("moe_s_dn", sDn),
+                sd.var("moe_g_up", Nd4j.ones(DataType.FLOAT, E, 2).muli(0.01f)),
+                sd.var("moe_g_dn", Nd4j.ones(DataType.FLOAT, E).muli(0.01f)),
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_SWIGLU, 0.0f, false).outputVariable();
+        SDVariable denseVar = sd.var("dense_bf16_w", denseW);
+        SDVariable proj = new org.nd4j.linalg.api.ops.impl.reduce.Mmul(
+                sd, moeOut, denseVar.permute(1, 0),
+                org.nd4j.linalg.api.blas.params.MMulTranspose.allFalse(),
+                org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.SERIAL_FMA,
+                DataType.FLOAT).outputVariable().rename("proj_out");
+        sd.setOutputs(java.util.Collections.singletonList("proj_out"));
+
+        INDArray xIn = Nd4j.ones(DataType.BFLOAT16, 1, T, D).muli(0.25f);
+        INDArray idxIn = Nd4j.createFromArray(new long[]{0, 1, 2, 3}).reshape('c', 1, T, K);
+        INDArray wgtIn = Nd4j.ones(DataType.FLOAT, 1, T, K).muli(0.5f);
+        java.util.Map<String, INDArray> ph = new java.util.HashMap<>();
+        ph.put("x", xIn);
+        ph.put("idx", idxIn);
+        ph.put("wgt", wgtIn);
+        INDArray ref = sd.output(ph, "proj_out").get("proj_out").dup();
+
+        SameDiff opt = org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimizeInPlace(
+                sd, java.util.Collections.singletonList("proj_out"));
+        try {
+            assertEquals(DataType.FLOAT8, opt.getArrForVarName("moe_s_up").dataType(),
+                    "Packed NVFP4 scale must stay FLOAT8");
+            String backend = Nd4j.getExecutioner().getEnvironmentInformation().getProperty("backend");
+            if ("CUDA".equalsIgnoreCase(backend)) {
+                assertArrayEquals(new long[]{D, N}, opt.getArrForVarName("dense_bf16_w").shape(),
+                        "SerialMatmulLayoutOptimizations must materialize [K,N] layout on CUDA hybrid NVFP4+BF16 graph");
+            }
+            INDArray act = opt.output(ph, "proj_out").get("proj_out");
+            assertArrayEquals(ref.shape(), act.shape());
+            float[] rData = ref.data().asFloat();
+            float[] aData = act.data().asFloat();
+            for (int i = 0; i < rData.length; i++) {
+                assertEquals(rData[i], aData[i], 0.0f, "Bit-exact SERIAL_FMA parity mismatch at " + i);
+            }
+        } finally {
+            opt.close();
+        }
+    }
 }

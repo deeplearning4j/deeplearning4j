@@ -231,7 +231,8 @@ public class GraphOptimizer {
                         packedSafe.add(set);
                     } else if (set instanceof AttentionFusionOptimizations
                             || set instanceof NormalizationFusionOptimizations
-                            || set instanceof HorizontalFusionOptimizations) {
+                            || set instanceof HorizontalFusionOptimizations
+                            || set instanceof SerialMatmulLayoutOptimizations) {
                         OptimizerSet filtered = filterPackedSafeOptimizers(set);
                         if (filtered != null) {
                             packedSafe.add(filtered);
@@ -865,7 +866,8 @@ public class GraphOptimizer {
                 || opt instanceof NormalizationFusionOptimizations.FuseDuplicateSkipAdd
                 || opt instanceof NormalizationFusionOptimizations.FuseAddRmsNorm
                 || opt instanceof NormalizationFusionOptimizations.FuseRmsNormGated
-                || opt instanceof HorizontalFusionOptimizations.FuseParallelMatmuls;
+                || opt instanceof HorizontalFusionOptimizations.FuseParallelMatmuls
+                || opt instanceof SerialMatmulLayoutOptimizations.TransposedConstantWeightToKn;
     }
 
     private static OptimizerSet filterPackedSafeOptimizers(OptimizerSet set) {
