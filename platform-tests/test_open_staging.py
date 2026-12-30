@@ -495,6 +495,11 @@ class OpenStagingTests(unittest.TestCase):
         self.assertIn("excludeArtifacts: ${{ fromJSON(inputs.staging || '{}').excludeArtifacts || '' }}", cross_wf)
         self.assertIn("onlyArtifacts: ${{ fromJSON(inputs.staging || '{}').onlyArtifacts || '' }}", cross_wf)
         self.assertIn("skipPublished: ${{ fromJSON(inputs.staging || '{}').skipPublished || 'false' }}", cross_wf)
+        for mobile_wf in ("build-mobile-android-sdx.yml", "build-mobile-ios-sdx.yml"):
+            text = (WORKFLOWS / mobile_wf).read_text()
+            self.assertIn("STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}", text)
+            self.assertIn("STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}", text)
+            self.assertIn("STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}", text)
 
     def test_upload_signs_before_pruning_published_parent_poms(self):
         with tempfile.TemporaryDirectory() as directory:

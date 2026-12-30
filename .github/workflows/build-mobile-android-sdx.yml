@@ -48,6 +48,21 @@ on:
         type: string
         required: false
         default: ""
+      excludeArtifacts:
+        description: Comma-separated artifactIds to exclude before staging upload.
+        type: string
+        required: false
+        default: ""
+      onlyArtifacts:
+        description: Comma-separated artifactIds to keep exclusively before staging upload.
+        type: string
+        required: false
+        default: ""
+      skipPublished:
+        description: Prune artifactIds whose POM is already live (HTTP 200) on repo1.maven.org.
+        type: string
+        required: false
+        default: "false"
     secrets:
       R2_ACCESS_KEY_ID:
         required: false
@@ -1025,6 +1040,9 @@ jobs:
           MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           STAGING_PROFILE_ID: ${{ inputs.stagingProfileId }}
           STAGING_REPOSITORY_ID: ${{ inputs.stagingRepositoryId }}
+          STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}
+          STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}
+          STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -Eeuo pipefail

@@ -131,6 +131,9 @@ jobs:
       deployToReleaseStaging: ${{ inputs.deployToReleaseStaging }}
       stagingProfileId: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
       stagingRepositoryId: ${{ fromJSON(inputs.staging || '{}').stagingRepositoryId }}
+      excludeArtifacts: ${{ fromJSON(inputs.staging || '{}').excludeArtifacts || '' }}
+      onlyArtifacts: ${{ fromJSON(inputs.staging || '{}').onlyArtifacts || '' }}
+      skipPublished: ${{ fromJSON(inputs.staging || '{}').skipPublished || 'false' }}
       dryRun: ${{ inputs.dryRun }}
       profiles: ${{ inputs.classifiers || 'vulkan,tensor-g3-nnapi,sdx-aot' }}
       sourceRunId: ${{ inputs.publishSourceRunId }}
@@ -145,6 +148,9 @@ jobs:
       deployToReleaseStaging: ${{ inputs.deployToReleaseStaging }}
       stagingProfileId: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
       stagingRepositoryId: ${{ fromJSON(inputs.staging || '{}').stagingRepositoryId }}
+      excludeArtifacts: ${{ fromJSON(inputs.staging || '{}').excludeArtifacts || '' }}
+      onlyArtifacts: ${{ fromJSON(inputs.staging || '{}').onlyArtifacts || '' }}
+      skipPublished: ${{ fromJSON(inputs.staging || '{}').skipPublished || 'false' }}
       dryRun: ${{ inputs.dryRun }}
       sourceRunId: ${{ inputs.publishSourceRunId }}
       deployStagedOnly: ${{ inputs.publishArtifactPattern == 'mobile-ios-sdx-arm64' }}
