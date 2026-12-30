@@ -28,6 +28,8 @@ import org.eclipse.deeplearning4j.safetensors.SafeTensorsPipelineLoader;
 import org.eclipse.deeplearning4j.safetensors.architecture.NemoChonkSafeTensorsBuilder;
 import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitecture;
 import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsArchitectureRegistry;
+import org.eclipse.deeplearning4j.safetensors.architecture.SafeTensorsExternalMtpHeadProvider;
+import org.nd4j.autodiff.samediff.ExternalMtpHeadProvider;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -67,6 +69,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -1486,6 +1489,215 @@ public class NemoChonkArchitectureContractTest {
         }
     }
 
+    @Test
+    @DisplayName("Round 177: NemoChonk bundled MTP ABI (target_hidden_states + mtp_past_qsa_k_cache + qsa_k_raw) & 3-Tap EAGLE-3 overlay parity")
+    void testRound177NemoChonkBundledMtpAbiAndEagle3OverlayParity() throws IOException {
+        FixtureData fx = buildFixture("score", 0.0f, false, true);
+
+        // 1. Base bundled MTP graph must satisfy GenerationPipeline's standard bundled MTP ABI
+        Path baseDir = tempDir.resolve("nemochonk_r177_base");
+        Files.createDirectories(baseDir);
+        Files.writeString(baseDir.resolve("params.json"), GSON.toJson(fx.paramsJson), StandardCharsets.UTF_8);
+        writeSingleShardWithConsolidatedIndex(baseDir, "consolidated.safetensors", fx.safeTensors);
+
+        SafeTensorsPipelineLoader loader = new SafeTensorsPipelineLoader();
+        PipelineLoader.LoadConfig cfg = PipelineLoader.LoadConfig.builder()
+                .dataType("float32")
+                .build();
+        SameDiff baseGraph = loader.loadModel(baseDir.toFile(), cfg);
+        assertTrue(baseGraph.hasVariable("target_hidden_states"), "Bundled MTP must export target_hidden_states");
+        assertTrue(baseGraph.hasVariable(NemoChonkArchitecture.MTP_QSA_K_CACHE_NAME),
+                "Bundled MTP QSA K-cache must use mtp_past_qsa_k_cache");
+        assertTrue(baseGraph.hasVariable("qsa_k_raw_2"), "Bundled MTP QSA must expose qsa_k_raw_<mtpLayer>");
+        assertFalse(baseGraph.hasVariable("past_qsa_k_cache.2"),
+                "MTP QSA K-cache must not collide with trunk past_qsa_k_cache.<L>");
+
+        // 2. Build a synthetic eagle3_v10_crown-style 26-tensor overlay (including mtp_fc_3tap.weight [D, 3*D])
+        Nd4j.getRandom().setSeed(17701L);
+        Map<String, INDArray> overlayTensors = new LinkedHashMap<>();
+        overlayTensors.put("mtp_fc_3tap.weight", randMat(DIM, 3 * DIM));
+        overlayTensors.put("mtp_linear.weight", randMat(DIM, 2 * DIM));
+        overlayTensors.put("mtp_norm_e.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)));
+        overlayTensors.put("mtp_norm_h.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)));
+        overlayTensors.put("mtp_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)));
+        overlayTensors.put("mtp_layers.0.attention_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)));
+        overlayTensors.put("mtp_layers.0.attention.wq.weight", randMat(N_HEADS * HEAD_DIM, DIM));
+        overlayTensors.put("mtp_layers.0.attention.wk.weight", randMat(N_KV_HEADS * HEAD_DIM, DIM));
+        overlayTensors.put("mtp_layers.0.attention.wv.weight", randMat(N_KV_HEADS * HEAD_DIM, DIM));
+        overlayTensors.put("mtp_layers.0.attention.wo.weight", randMat(DIM, N_HEADS * HEAD_DIM));
+        overlayTensors.put("mtp_layers.0.ffn_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)));
+        overlayTensors.put("mtp_layers.0.shortcut_moe_pre_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)));
+        overlayTensors.put("mtp_layers.0.gate.weight", randMat(N_EXPERTS, DIM));
+        overlayTensors.put("mtp_layers.0.router_biases", randVec(N_EXPERTS));
+        overlayTensors.put("mtp_layers.0.routed_expert_down_proj.weight", randMat(EXP_LATENT, DIM));
+        overlayTensors.put("mtp_layers.0.routed_expert_norm.weight", Nd4j.ones(DataType.FLOAT, EXP_LATENT).add(randVec(EXP_LATENT)));
+        overlayTensors.put("mtp_layers.0.routed_expert_up_proj.weight", randMat(DIM, EXP_LATENT));
+        overlayTensors.put("mtp_layers.0.shared_experts.w1.weight", randMat(HIDDEN_DIM, DIM));
+        overlayTensors.put("mtp_layers.0.shared_experts.w2.weight", randMat(DIM, HIDDEN_DIM));
+
+        // 3. Build a grafted checkpoint directly (overlay merged into SafeTensors shards before graph build)
+        Path graftDir = tempDir.resolve("nemochonk_r177_graft");
+        Files.createDirectories(graftDir);
+        Map<String, INDArray> graftedWeights = new LinkedHashMap<>(fx.safeTensors);
+        graftedWeights.putAll(overlayTensors);
+        Files.writeString(graftDir.resolve("params.json"), GSON.toJson(fx.paramsJson), StandardCharsets.UTF_8);
+        writeSingleShardWithConsolidatedIndex(graftDir, "consolidated.safetensors", graftedWeights);
+        SameDiff graftedGraph = loader.loadModel(graftDir.toFile(), cfg);
+
+        // 4. Write standalone eagle3_v10_crown.safetensors and overlay in-place via SafeTensorsExternalMtpHeadProvider
+        Path overlayDir = tempDir.resolve("nemochonk_r177_overlay");
+        Files.createDirectories(overlayDir);
+        writeSingleShardWithConsolidatedIndex(overlayDir, "eagle3_v10_crown.safetensors", overlayTensors);
+        Path overlayFile = overlayDir.resolve("eagle3_v10_crown.safetensors");
+
+        SafeTensorsExternalMtpHeadProvider provider = new SafeTensorsExternalMtpHeadProvider();
+        assertTrue(provider.supports(overlayFile));
+        ExternalMtpHeadProvider.InjectionResult res = provider.inject(baseGraph, overlayFile);
+        assertEquals(ExternalMtpGraphBuilder.FORMAT_NEMOCHONK_OVERLAY, res.getFormat());
+
+        // 5. Verify exact numerical parity between in-place overlaid graph and grafted graph!
+        Map<String, INDArray> inputs = buildForwardInputs(1, 3, 6, true);
+        List<String> outs = Arrays.asList("logits", "last_hidden_state", "target_hidden_states", "mtp_logits", "qsa_k_raw_2");
+        Map<String, INDArray> overlayOut = baseGraph.output(inputs, outs);
+        Map<String, INDArray> graftedOut = graftedGraph.output(inputs, outs);
+
+        for (String outName : outs) {
+            INDArray a = overlayOut.get(outName);
+            INDArray b = graftedOut.get(outName);
+            assertFiniteNonZero(a, "overlay " + outName);
+            double diff = Transforms.abs(a.sub(b)).maxNumber().doubleValue();
+            assertTrue(diff < 1e-5, "Round 177 overlay vs grafted " + outName + " maxDiff=" + diff);
+        }
+        // Verify target_hidden_states actually incorporated the non-zero 3-tap residual delta
+        double tapDelta = Transforms.abs(overlayOut.get("target_hidden_states").sub(overlayOut.get("last_hidden_state")))
+                .maxNumber().doubleValue();
+        assertTrue(tapDelta > 1e-4, "3-tap residual delta must be non-zero, got " + tapDelta);
+    }
+
+    @Test
+    @DisplayName("Round 177: Split-Scale MXFP4 (PackMxfp4RoutedExperts) fast Pack4 decode, grouped MTP verify, and TC prefill CUDA parity")
+    void testRound177SplitScaleMxfp4FastDecodeVerifyAndTcPrefillParity() {
+        final float[] E2M1 = {0f, 0.5f, 1f, 1.5f, 2f, 3f, 4f, 6f, -0f, -0.5f, -1f, -1.5f, -2f, -3f, -4f, -6f};
+        Random rng = new Random(17777L);
+        int[][] cases = {
+                // {T, numExperts, topK, dIn, hExp, isBf16}
+                {1, 6, 4, 128, 512, 1},    // T=1 fast Pack4 decode Up + FastDecode Down (BF16)
+                {5, 6, 3, 128, 512, 1},    // T=5 grouped multi-token MTP verify (BF16, colliding experts)
+                {40, 4, 2, 256, 512, 1},   // T=40 Split-Scale MXFP4 TC prefill (BF16, halfM/32M)
+                {150, 4, 2, 256, 512, 0},  // T=150 Split-Scale MXFP4 TC prefill (FP32, >64M & >128M multi-tile!)
+        };
+        for (int[] c : cases) {
+            int T = c[0], E = c[1], topK = c[2], dIn = c[3], hExp = c[4];
+            boolean isBf16 = c[5] != 0;
+
+            byte[] wUpB = new byte[E * hExp * (dIn / 2)];
+            byte[] sUpB = new byte[E * hExp * (dIn / 32)];
+            byte[] wDnB = new byte[E * dIn * (hExp / 2)];
+            byte[] sDnB = new byte[E * dIn * (hExp / 32)];
+            for (int i = 0; i < wUpB.length; i++) wUpB[i] = (byte) ((rng.nextInt(16) << 4) | rng.nextInt(16));
+            for (int i = 0; i < sUpB.length; i++) sUpB[i] = (byte) (124 + rng.nextInt(5)); // 2^-3 .. 2^1
+            for (int i = 0; i < wDnB.length; i++) wDnB[i] = (byte) ((rng.nextInt(16) << 4) | rng.nextInt(16));
+            for (int i = 0; i < sDnB.length; i++) sDnB[i] = (byte) (123 + rng.nextInt(5));
+
+            float[] xF = new float[T * dIn];
+            for (int i = 0; i < xF.length; i++) xF[i] = (rng.nextFloat() - 0.5f) * 0.6f;
+
+            int[] idxArr = new int[T * topK];
+            float[] wgtArr = new float[T * topK];
+            for (int t = 0; t < T; t++) {
+                float wSum = 0f;
+                for (int k = 0; k < topK; k++) {
+                    // Deliberately skew expert 0 on verify/prefill so validT spans both small & >96M hot paths
+                    idxArr[t * topK + k] = (k == 0 && (t % 2 == 0 || T >= 100)) ? 0 : ((t + k * 2) % E);
+                    float w = 0.2f + rng.nextFloat();
+                    wgtArr[t * topK + k] = w;
+                    wSum += w;
+                }
+                for (int k = 0; k < topK; k++) wgtArr[t * topK + k] /= wSum;
+            }
+
+            // CPU FP32 reference
+            float[] ref = new float[T * dIn];
+            float clamp = 16.0f;
+            float[] inter = new float[hExp];
+            for (int t = 0; t < T; t++) {
+                for (int k = 0; k < topK; k++) {
+                    int e = idxArr[t * topK + k];
+                    float rw = wgtArr[t * topK + k];
+                    for (int h = 0; h < hExp; h++) {
+                        float acc = 0f;
+                        int wBase = (e * hExp + h) * (dIn / 2);
+                        int sBase = (e * hExp + h) * (dIn / 32);
+                        for (int b = 0; b < dIn / 32; b++) {
+                            float sc = (float) Math.pow(2.0, (sUpB[sBase + b] & 0xFF) - 127);
+                            float bAcc = 0f;
+                            for (int j = 0; j < 16; j++) {
+                                int p = wUpB[wBase + b * 16 + j] & 0xFF;
+                                bAcc += E2M1[p & 0xF] * xF[t * dIn + b * 32 + 2 * j];
+                                bAcc += E2M1[(p >>> 4) & 0xF] * xF[t * dIn + b * 32 + 2 * j + 1];
+                            }
+                            acc += bAcc * sc;
+                        }
+                        float clamped = (float) (clamp * Math.tanh(acc / clamp));
+                        inter[h] = clamped > 0f ? clamped * clamped : 0f;
+                    }
+                    for (int d = 0; d < dIn; d++) {
+                        float acc = 0f;
+                        int wBase = (e * dIn + d) * (hExp / 2);
+                        int sBase = (e * dIn + d) * (hExp / 32);
+                        for (int b = 0; b < hExp / 32; b++) {
+                            float sc = (float) Math.pow(2.0, (sDnB[sBase + b] & 0xFF) - 127);
+                            float bAcc = 0f;
+                            for (int j = 0; j < 16; j++) {
+                                int p = wDnB[wBase + b * 16 + j] & 0xFF;
+                                bAcc += E2M1[p & 0xF] * inter[b * 32 + 2 * j];
+                                bAcc += E2M1[(p >>> 4) & 0xF] * inter[b * 32 + 2 * j + 1];
+                            }
+                            acc += bAcc * sc;
+                        }
+                        ref[t * dIn + d] += rw * acc;
+                    }
+                }
+            }
+
+            INDArray xNd = Nd4j.create(xF, new long[]{T, dIn}, 'c');
+            if (isBf16) xNd = xNd.castTo(DataType.BFLOAT16);
+            INDArray wUpNd = Nd4j.create(DataType.UINT8, E, hExp, dIn / 2);
+            new BytePointer(wUpNd.data().addressPointer()).put(wUpB);
+            Nd4j.getAffinityManager().tagLocation(wUpNd, AffinityManager.Location.HOST);
+            INDArray sUpNd = Nd4j.create(DataType.UINT8, E, hExp, dIn / 32);
+            new BytePointer(sUpNd.data().addressPointer()).put(sUpB);
+            Nd4j.getAffinityManager().tagLocation(sUpNd, AffinityManager.Location.HOST);
+            INDArray wDnNd = Nd4j.create(DataType.UINT8, E, dIn, hExp / 2);
+            new BytePointer(wDnNd.data().addressPointer()).put(wDnB);
+            Nd4j.getAffinityManager().tagLocation(wDnNd, AffinityManager.Location.HOST);
+            INDArray sDnNd = Nd4j.create(DataType.UINT8, E, dIn, hExp / 32);
+            new BytePointer(sDnNd.data().addressPointer()).put(sDnB);
+            Nd4j.getAffinityManager().tagLocation(sDnNd, AffinityManager.Location.HOST);
+            INDArray idxNd = Nd4j.createFromArray(idxArr).reshape('c', T, topK);
+            INDArray wgtNd = Nd4j.create(wgtArr, new long[]{T, topK}, 'c');
+
+            SameDiff sd = SameDiff.create();
+            SDVariable outV = new MoeIndexedFfn(sd,
+                    sd.constant("x", xNd), sd.constant("wu", wUpNd), sd.constant("wd", wDnNd),
+                    sd.constant("idx", idxNd), sd.constant("wgt", wgtNd),
+                    sd.constant("su", sUpNd), sd.constant("sd", sDnNd),
+                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clamp, false).outputVariable();
+            INDArray gotNd = sd.outputSingle(Collections.emptyMap(), outV.name());
+            float[] got = gotNd.castTo(DataType.FLOAT).data().asFloat();
+
+            double maxRef = 1e-6, maxErr = 0.0;
+            for (int i = 0; i < ref.length; i++) {
+                maxRef = Math.max(maxRef, Math.abs(ref[i]));
+                maxErr = Math.max(maxErr, Math.abs(got[i] - ref[i]));
+            }
+            double tol = (T > 16 || isBf16) ? 0.025 : 1e-3;
+            assertTrue(maxErr / maxRef < tol,
+                    "Round 177 Split-Scale MXFP4 T=" + T + " bf16=" + isBf16
+                            + " relErr=" + (maxErr / maxRef) + " maxErr=" + maxErr + " maxRef=" + maxRef);
+        }
+    }
+
     private static void writeLeInt(ByteArrayOutputStream out, int v) {
         out.write(v & 0xff);
         out.write((v >>> 8) & 0xff);
@@ -1962,7 +2174,7 @@ public class NemoChonkArchitectureContractTest {
             in.put("mtp_causal_mask", causalMask(seqLen, maxKv));
             in.put("mtp_past_key_values.0.key", Nd4j.zeros(DataType.FLOAT, batch, maxKv, N_KV_HEADS, HEAD_DIM));
             in.put("mtp_past_key_values.0.value", Nd4j.zeros(DataType.FLOAT, batch, maxKv, N_KV_HEADS, HEAD_DIM));
-            in.put("past_qsa_k_cache.2", Nd4j.zeros(DataType.FLOAT, batch, maxKv, IDX_DIM));
+            in.put(NemoChonkArchitecture.MTP_QSA_K_CACHE_NAME, Nd4j.zeros(DataType.FLOAT, batch, maxKv, IDX_DIM));
         }
         return in;
     }

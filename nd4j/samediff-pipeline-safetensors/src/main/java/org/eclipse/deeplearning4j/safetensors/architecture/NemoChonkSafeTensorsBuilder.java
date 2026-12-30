@@ -437,6 +437,10 @@ public class NemoChonkSafeTensorsBuilder implements SafeTensorsArchitecture {
             String np = "blk." + numTrunk + ".nextn.";
             putLinear(ggufWeights, blockWeights, np + "eh_proj.weight", targetDtype, releaseConsumed, 0, 0,
                     "mtp_linear");
+            if (blockWeights.containsKey("mtp_fc_3tap.weight")) {
+                putLinear(ggufWeights, blockWeights, np + "fc_3tap.weight", targetDtype, releaseConsumed, 0, 0,
+                        "mtp_fc_3tap");
+            }
             putTensor(ggufWeights, np + "enorm.weight", blockWeights.get("mtp_norm_e.weight"), DataType.FLOAT, false);
             putTensor(ggufWeights, np + "hnorm.weight", blockWeights.get("mtp_norm_h.weight"), DataType.FLOAT, false);
             putTensor(ggufWeights, np + "shared_head_norm.weight",

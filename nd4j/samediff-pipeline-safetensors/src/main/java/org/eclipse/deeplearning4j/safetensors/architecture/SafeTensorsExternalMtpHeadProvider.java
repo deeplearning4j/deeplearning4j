@@ -95,6 +95,12 @@ public class SafeTensorsExternalMtpHeadProvider implements ExternalMtpHeadProvid
         Map<String, INDArray> rawWeights = SafeTensorsReader.loadFiles(stFiles);
         Map<String, Object> configMap = loadOptionalConfigJson(headPath);
 
+        if (isNemoChonkMtpOverlay(rawWeights)) {
+            Map<String, INDArray> overlay = normalizeNemoChonkOverlayWeights(rawWeights);
+            return ExternalMtpGraphBuilder.inject(
+                    targetDecoder, overlay, parseConfig(configMap), ExternalMtpGraphBuilder.FORMAT_NEMOCHONK_OVERLAY);
+        }
+
         Map<String, INDArray> canonical = normalizeSafeTensorsHeadWeights(rawWeights);
         ArchitectureConfig cfg = parseConfig(configMap);
         String formatHint = inferFormatHintFromConfig(configMap);
@@ -126,6 +132,106 @@ public class SafeTensorsExternalMtpHeadProvider implements ExternalMtpHeadProvid
         }
         String json = Files.readString(cfgPath, StandardCharsets.UTF_8);
         return GSON.fromJson(json, MAP_TYPE);
+    }
+
+    /**
+     * Detects a NemoChonk EAGLE-3 MTP overlay (e.g. {@code eagle3_v10_crown.safetensors}):
+     * fine-tuned {@code mtp_linear} / {@code mtp_fc_3tap} + {@code mtp_layers.0.*} tensors
+     * intended to overlay NemoChonk's bundled {@code mtp_layers.0} (which supplies the 512 routed MXFP4 experts).
+     */
+    static boolean isNemoChonkMtpOverlay(Map<String, INDArray> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return false;
+        }
+        boolean hasMtpGlue = raw.containsKey("mtp_fc_3tap.weight")
+                || (raw.containsKey("mtp_linear.weight") && raw.containsKey("mtp_norm_e.weight"));
+        boolean hasMtpLayer0 = false;
+        boolean hasRoutedExperts = false;
+        for (String k : raw.keySet()) {
+            if (k.startsWith("mtp_layers.0.")) {
+                hasMtpLayer0 = true;
+                if (k.contains(".experts.")) {
+                    hasRoutedExperts = true;
+                }
+            }
+        }
+        return hasMtpGlue && hasMtpLayer0 && !hasRoutedExperts;
+    }
+
+    /**
+     * Normalizes NemoChonk EAGLE-3 MTP overlay keys into canonical {@code blk.0.*} keys consumed by
+     * {@link ExternalMtpGraphBuilder#FORMAT_NEMOCHONK_OVERLAY}.
+     */
+    static Map<String, INDArray> normalizeNemoChonkOverlayWeights(Map<String, INDArray> raw) {
+        Map<String, INDArray> out = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : raw.entrySet()) {
+            String k = e.getKey();
+            INDArray v = e.getValue();
+            if ("mtp_norm_e.weight".equals(k)) {
+                out.put("blk.0.nextn.enorm.weight", v);
+            } else if ("mtp_norm_h.weight".equals(k)) {
+                out.put("blk.0.nextn.hnorm.weight", v);
+            } else if ("mtp_linear.weight".equals(k)) {
+                out.put("blk.0.nextn.eh_proj.weight", v);
+            } else if ("mtp_norm.weight".equals(k)) {
+                out.put("blk.0.nextn.shared_head_norm.weight", v);
+            } else if ("mtp_fc_3tap.weight".equals(k)) {
+                out.put("blk.0.nextn.fc_3tap.weight", v);
+            } else if (k.startsWith("mtp_layers.0.")) {
+                String sub = k.substring("mtp_layers.0.".length());
+                if ("attention_norm.weight".equals(sub)) {
+                    out.put("blk.0.attn_norm.weight", v);
+                } else if ("attention.wq.weight".equals(sub)) {
+                    out.put("blk.0.attn_q.weight", v);
+                } else if ("attention.wk.weight".equals(sub)) {
+                    out.put("blk.0.attn_k.weight", v);
+                } else if ("attention.wv.weight".equals(sub)) {
+                    out.put("blk.0.attn_v.weight", v);
+                } else if ("attention.wo.weight".equals(sub)) {
+                    out.put("blk.0.attn_output.weight", v);
+                } else if ("ffn_norm.weight".equals(sub)) {
+                    out.put("blk.0.ffn_norm.weight", v);
+                } else if ("shortcut_moe_pre_norm.weight".equals(sub)) {
+                    out.put("blk.0.ffn_pre_exp_norm.weight", v);
+                } else if ("gate.weight".equals(sub) || "ffn.gate.weight".equals(sub)) {
+                    out.put("blk.0.ffn_gate_inp.weight", v);
+                } else if ("router_biases".equals(sub) || "router_biases.bias".equals(sub)
+                        || "ffn.router_biases".equals(sub)) {
+                    out.put("blk.0.ffn_exp_probs_b.bias", v);
+                } else if ("routed_expert_down_proj.weight".equals(sub)
+                        || "ffn.routed_expert_down_proj.weight".equals(sub)) {
+                    out.put("blk.0.ffn_latent_down.weight", v);
+                } else if ("routed_expert_norm.weight".equals(sub)
+                        || "ffn.routed_expert_norm.weight".equals(sub)) {
+                    out.put("blk.0.ffn_routed_norm.weight", v);
+                } else if ("routed_expert_up_proj.weight".equals(sub)
+                        || "ffn.routed_expert_up_proj.weight".equals(sub)) {
+                    out.put("blk.0.ffn_latent_up.weight", v);
+                } else if ("shared_experts.w1.weight".equals(sub)
+                        || "ffn.shared_experts.w1.weight".equals(sub)) {
+                    out.put("blk.0.ffn_up_shexp.weight", v);
+                } else if ("shared_experts.w2.weight".equals(sub)
+                        || "ffn.shared_experts.w2.weight".equals(sub)) {
+                    out.put("blk.0.ffn_down_shexp.weight", v);
+                } else if ("attention.indexer.wk.weight".equals(sub)) {
+                    out.put("blk.0.indexer.attn_k.weight", v);
+                } else if ("attention.indexer.wq_b.weight".equals(sub)) {
+                    out.put("blk.0.indexer.attn_q_b.weight", v);
+                } else if ("attention.indexer.k_norm.weight".equals(sub)) {
+                    out.put("blk.0.indexer.k_norm.weight", v);
+                } else if ("attention.indexer.k_norm.bias".equals(sub)) {
+                    out.put("blk.0.indexer.k_norm.bias", v);
+                } else if ("attention.indexer.q_norm.weight".equals(sub)) {
+                    out.put("blk.0.indexer.q_norm.weight", v);
+                } else if ("attention.indexer.q_norm.bias".equals(sub)) {
+                    out.put("blk.0.indexer.q_norm.bias", v);
+                } else if ("attention.indexer.weights_proj.weight".equals(sub)
+                        || "attention.indexer.wk_weights_proj.weight".equals(sub)) {
+                    out.put("blk.0.indexer.proj.weight", v);
+                }
+            }
+        }
+        return out;
     }
 
     /**

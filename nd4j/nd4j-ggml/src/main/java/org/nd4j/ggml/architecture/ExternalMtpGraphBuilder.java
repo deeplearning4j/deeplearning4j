@@ -24,14 +24,19 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.ExternalMtpHeadProvider.InjectionResult;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Attaches an external sidecar MTP / EAGLE-1/2 / EAGLE-3 predictor head directly onto any
@@ -59,6 +64,10 @@ public final class ExternalMtpGraphBuilder {
     public static final String FORMAT_NEXTN = "NEXTN";
     public static final String FORMAT_EAGLE = "EAGLE";
     public static final String FORMAT_EAGLE3 = "EAGLE3";
+    /** Fine-tuned overlay on top of NemoChonk's bundled {@code mtp_layers.0} + optional 3-tap {@code fc_3tap.weight}. */
+    public static final String FORMAT_NEMOCHONK_OVERLAY = "EAGLE3_OVERLAY";
+
+    private static final Pattern NEXTN_EH_PROJ_PATTERN = Pattern.compile("^blk\\.([0-9]+)\\.nextn\\.eh_proj\\.weight$");
 
     private ExternalMtpGraphBuilder() {
     }
@@ -91,12 +100,16 @@ public final class ExternalMtpGraphBuilder {
         if (sd == null) {
             throw new IllegalArgumentException("Target SameDiff decoder must not be null");
         }
+        if (headWeights == null || headWeights.isEmpty()) {
+            throw new IllegalArgumentException("External MTP head weights map is empty");
+        }
+        if (FORMAT_NEMOCHONK_OVERLAY.equals(formatHint)
+                || (sd.hasVariable("mtp_logits") && headWeights.containsKey("blk.0.nextn.fc_3tap.weight"))) {
+            return applyNemoChonkMtpOverlay(sd, headWeights);
+        }
         if (sd.hasVariable("mtp_logits")) {
             log.info("[EXT-MTP] Target graph already exposes mtp_logits; skipping duplicate injection");
             return new InjectionResult("BUNDLED", 1, "already present on decoder graph");
-        }
-        if (headWeights == null || headWeights.isEmpty()) {
-            throw new IllegalArgumentException("External MTP head weights map is empty");
         }
 
         int hiddenD = TargetHiddenTapper.inferHiddenSize(sd);
@@ -144,6 +157,124 @@ public final class ExternalMtpGraphBuilder {
                 + (headWeights.containsKey("d2t") ? ", d2tVocab=" + headWeights.get("d2t").length() : "");
         log.info("[EXT-MTP] Attached external {} predictor head ({})", format, detail);
         return new InjectionResult(format, 1, detail);
+    }
+
+    /**
+     * Applies a NemoChonk EAGLE-3 MTP overlay (e.g. {@code eagle3_v10_crown.safetensors}) directly onto
+     * a loaded NemoChonk decoder that already bundles {@code mtp_layers.0} (including its 512 MXFP4 routed
+     * experts), replacing the fine-tuned MTP weights in-place and wiring the 3-tap {@code fc_3tap.weight}
+     * residual fusion onto {@code target_hidden_states}.
+     */
+    private static InjectionResult applyNemoChonkMtpOverlay(SameDiff sd, Map<String, INDArray> overlayWeights) {
+        int mtpLayerIdx = -1;
+        for (String name : sd.variableMap().keySet()) {
+            Matcher m = NEXTN_EH_PROJ_PATTERN.matcher(name);
+            if (m.matches()) {
+                mtpLayerIdx = Integer.parseInt(m.group(1));
+                break;
+            }
+        }
+        if (mtpLayerIdx < 0) {
+            throw new IllegalStateException(
+                    "NemoChonk EAGLE-3 MTP overlay requires a base decoder with bundled mtp_layers.0 "
+                            + "(missing blk.<N>.nextn.eh_proj.weight). Use a checkpoint that retains mtp_layers.0 "
+                            + "(e.g. NemoChonk-Nano-95B-A7B-Preview or NVFP4-Spark).");
+        }
+
+        int replaced = 0;
+        String targetPrefix = "blk." + mtpLayerIdx + ".";
+        for (Map.Entry<String, INDArray> e : overlayWeights.entrySet()) {
+            String key = e.getKey();
+            if (!key.startsWith("blk.0.") || "blk.0.nextn.fc_3tap.weight".equals(key)) {
+                continue;
+            }
+            String targetVarName = targetPrefix + key.substring("blk.0.".length());
+            if (!sd.hasVariable(targetVarName)) {
+                continue;
+            }
+            SDVariable existing = sd.getVariable(targetVarName);
+            INDArray incoming = e.getValue();
+            DataType targetDt = existing.dataType();
+            INDArray adapted = (targetDt != null && incoming.dataType() != targetDt)
+                    ? incoming.castTo(targetDt) : incoming;
+            sd.associateArrayWithVariable(adapted, targetVarName);
+            replaced++;
+        }
+
+        boolean wired3Tap = false;
+        INDArray fc3Tap = overlayWeights.get("blk.0.nextn.fc_3tap.weight");
+        if (fc3Tap != null) {
+            int hiddenD = (int) fc3Tap.size(0);
+            DataType dtype = TargetHiddenTapper.inferWorkingDtype(sd);
+            int tap0Block = NemoChonkArchitecture.resolveEagle3Tap0Block(mtpLayerIdx);
+            int tap1Block = NemoChonkArchitecture.resolveEagle3Tap1Block(mtpLayerIdx);
+            SDVariable tap0 = sd.getVariable("attn_norm_" + tap0Block);
+            SDVariable tap1 = sd.getVariable("attn_norm_" + tap1Block);
+            SDVariable finalHidden = sd.getVariable("last_hidden_state");
+            if (tap0 == null || tap1 == null || finalHidden == null) {
+                throw new IllegalStateException(
+                        "Cannot attach NemoChonk 3-tap fc_3tap: missing tap variables (attn_norm_"
+                                + tap0Block + "=" + (tap0 != null) + ", attn_norm_" + tap1Block + "="
+                                + (tap1 != null) + ", last_hidden_state=" + (finalHidden != null) + ")");
+            }
+            SDVariable h0 = NemoChonkArchitecture.unitRmsNorm(sd, "ext_mtp_3tap_h0", tap0, hiddenD, 1e-5);
+            SDVariable h1 = NemoChonkArchitecture.unitRmsNorm(sd, "ext_mtp_3tap_h1", tap1, hiddenD, 1e-5);
+            SDVariable h2Unit = NemoChonkArchitecture.unitRmsNorm(sd, "ext_mtp_3tap_h2_unit", finalHidden, hiddenD, 1e-5);
+            SDVariable hCat = sd.concat("ext_mtp_3tap_cat", -1, h0, h1, h2Unit);
+            String fcVarName = targetPrefix + "nextn.fc_3tap.weight";
+            INDArray fcAdapted = fc3Tap.dataType() == dtype ? fc3Tap : fc3Tap.castTo(dtype);
+            SDVariable fcVar = sd.hasVariable(fcVarName) ? sd.getVariable(fcVarName) : sd.var(fcVarName, fcAdapted);
+            if (sd.hasVariable(fcVarName)) {
+                sd.associateArrayWithVariable(fcAdapted, fcVarName);
+            }
+            Map<String, INDArray> fcMap = Collections.singletonMap(fcVarName, fcAdapted);
+            SDVariable delta = QuantizedLinear.matMul(sd, "ext_mtp_3tap_delta", hCat, fcVar, fcMap, fcVarName, dtype);
+            SDVariable fused = finalHidden.add("ext_mtp_3tap_fused", delta);
+
+            if (sd.hasVariable(TargetHiddenTapper.TARGET_HIDDEN_STATES)) {
+                Variable thVar = sd.getVariables().get(TargetHiddenTapper.TARGET_HIDDEN_STATES);
+                String prodOpName = thVar != null ? thVar.getOutputOfOp() : null;
+                SameDiffOp prodSdOp = prodOpName != null ? sd.getOps().get(prodOpName) : null;
+                if (prodSdOp != null && prodSdOp.getOp() != null
+                        && "identity".equalsIgnoreCase(prodSdOp.getOp().opName())) {
+                    List<String> oldIns = prodSdOp.getInputsToOp();
+                    if (oldIns != null) {
+                        for (String oldIn : oldIns) {
+                            Variable ov = sd.getVariables().get(oldIn);
+                            if (ov != null && ov.getInputsForOp() != null) {
+                                ov.getInputsForOp().remove(prodOpName);
+                            }
+                        }
+                    }
+                    prodSdOp.setInputsToOp(new ArrayList<>(Collections.singletonList(fused.name())));
+                    Variable fv = sd.getVariables().get(fused.name());
+                    if (fv != null) {
+                        List<String> consumers = fv.getInputsForOp();
+                        if (consumers == null) {
+                            consumers = new ArrayList<>();
+                            fv.setInputsForOp(consumers);
+                        }
+                        if (!consumers.contains(prodOpName)) {
+                            consumers.add(prodOpName);
+                        }
+                    }
+                } else {
+                    throw new IllegalStateException(
+                            "Existing target_hidden_states on NemoChonk decoder is not an identity export; "
+                                    + "cannot rewire 3-tap overlay cleanly");
+                }
+            } else {
+                sd.identity(TargetHiddenTapper.TARGET_HIDDEN_STATES, fused);
+                TargetHiddenTapper.appendGraphOutput(sd, TargetHiddenTapper.TARGET_HIDDEN_STATES);
+            }
+            wired3Tap = true;
+        }
+        sd.invalidateAllPlanCaches();
+        String detail = "mtpLayer=" + mtpLayerIdx + ", overlaidTensors=" + replaced
+                + (wired3Tap ? ", 3tap=true(blocks " + NemoChonkArchitecture.resolveEagle3Tap0Block(mtpLayerIdx)
+                + "," + NemoChonkArchitecture.resolveEagle3Tap1Block(mtpLayerIdx) + ",final)" : ", 3tap=false");
+        log.info("[EXT-MTP] Applied NemoChonk EAGLE-3 MTP overlay ({})", detail);
+        return new InjectionResult(FORMAT_NEMOCHONK_OVERLAY, 1, detail);
     }
 
     public static String detectFormat(Map<String, INDArray> weights, int hiddenD, String formatHint) {

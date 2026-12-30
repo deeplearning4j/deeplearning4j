@@ -88,8 +88,13 @@ public class NemoChonkArchitecture implements ModelArchitecture {
 
     /** Indexer raw-key cache placeholder prefix matching {@code Qwen4Architecture} / {@code DecoderInputBuilder}. */
     public static final String QSA_K_CACHE_PREFIX = "past_qsa_k_cache.";
+    /** MTP QSA indexer compressed-key cache placeholder matching the standard bundled MTP ABI. */
+    public static final String MTP_QSA_K_CACHE_NAME = "mtp_past_qsa_k_cache";
     /** Indexer raw-key cache output prefix matching {@code Qwen4Architecture}. */
     public static final String QSA_K_CACHE_OUT_PREFIX = "qsa_k_cache_out_";
+    /** Standard 3-tap EAGLE-3 input block indices ({@code kEagle3Taps[0]+1 = 3}, {@code kEagle3Taps[1]+1 = 21}). */
+    public static final int EAGLE3_TAP0_BLOCK = 3;
+    public static final int EAGLE3_TAP1_BLOCK = 21;
 
     private static final double DEFAULT_RMS_NORM_EPS = 1e-5;
     private static final double DEFAULT_INDEXER_NORM_EPS = 1e-6;
@@ -243,6 +248,10 @@ public class NemoChonkArchitecture implements ModelArchitecture {
 
         List<String> outputs = new ArrayList<>();
         SDVariable actualLenGdp = null;
+        int tap0Block = resolveEagle3Tap0Block(c.numTrunkLayers);
+        int tap1Block = resolveEagle3Tap1Block(c.numTrunkLayers);
+        SDVariable tap0Raw = null;
+        SDVariable tap1Raw = null;
 
         for (int l = 0; l < c.numTrunkLayers; l++) {
             String p = "blk." + l + ".";
@@ -250,6 +259,12 @@ public class NemoChonkArchitecture implements ModelArchitecture {
                     weight(sd, weights, p + "hc_attn_read.weight"),
                     weight(sd, weights, p + "attn_norm.weight"),
                     c.rmsNormEps, "attn_norm_" + l, dtype);
+            if (l == tap0Block) {
+                tap0Raw = cur;
+            }
+            if (l == tap1Block) {
+                tap1Raw = cur;
+            }
 
             boolean hasShortcut = weights.containsKey(p + "hc_moe_read.weight")
                     && weights.containsKey(p + "ffn_pre_exp_norm.weight");
@@ -321,6 +336,18 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         outputs.add("logits");
 
         if (c.numMtpLayers > 0 && hasMtpWeights(weights, c.numTrunkLayers)) {
+            String fc3TapKey = "blk." + c.numTrunkLayers + ".nextn.fc_3tap.weight";
+            if (weights.containsKey(fc3TapKey) && tap0Raw != null && tap1Raw != null) {
+                SDVariable h0 = unitRmsNorm(sd, "mtp_3tap_h0", tap0Raw, c.hiddenSize, c.rmsNormEps);
+                SDVariable h1 = unitRmsNorm(sd, "mtp_3tap_h1", tap1Raw, c.hiddenSize, c.rmsNormEps);
+                SDVariable h2Unit = unitRmsNorm(sd, "mtp_3tap_h2_unit", finalHidden, c.hiddenSize, c.rmsNormEps);
+                SDVariable hCat = sd.concat("mtp_3tap_cat", -1, h0, h1, h2Unit);
+                SDVariable delta = linear(sd, weights, "mtp_3tap_delta", hCat, fc3TapKey, dtype);
+                finalHidden.add("target_hidden_states", delta);
+            } else {
+                sd.identity("target_hidden_states", finalHidden);
+            }
+            outputs.add("target_hidden_states");
             buildMtpBranch(sd, c, weights, dtype, tokEmbedW, lmHeadW, headKey, outputs);
         }
 
@@ -433,7 +460,7 @@ public class NemoChonkArchitecture implements ModelArchitecture {
 
         SDVariable effectiveMask = causalMask;
         if (qsaKCache != null && hasIndexer(weights, p)) {
-            effectiveMask = buildDsaIndexerMask(sd, inputIds, x, p, tag, c, weights, dtype,
+            effectiveMask = buildDsaIndexerMask(sd, inputIds, x, layerIdx, p, tag, c, weights, dtype,
                     positionOffset, cachePosition, causalMask, qsaKCache, qsaKOutName, outputs);
         }
 
@@ -447,14 +474,14 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         return linear(sd, weights, "attn_proj_" + tag, attnFlat, p + "attn_output.weight", dtype);
     }
 
-    private SDVariable buildDsaIndexerMask(SameDiff sd, SDVariable inputIds, SDVariable x,
+    private SDVariable buildDsaIndexerMask(SameDiff sd, SDVariable inputIds, SDVariable x, int layerIdx,
                                            String p, String tag, Layout c, Map<String, INDArray> weights,
                                            DataType dtype, SDVariable positionOffset, SDVariable cachePosition,
                                            SDVariable causalMask, SDVariable qsaKCache, String qsaKOutName,
                                            List<String> outputs) {
-        // 1. Indexer keys: LayerNorm(x @ W_k^T)
+        // 1. Indexer keys: LayerNorm(x @ W_k^T) — named qsa_k_raw_<L> to match the standard QSA MTP ABI.
         SDVariable idxKRaw = linear(sd, weights, "idx_k_proj_" + tag, x, p + "indexer.attn_k.weight", dtype);
-        SDVariable idxK = layerNorm(sd, "idx_k_ln_" + tag, idxKRaw,
+        SDVariable idxK = layerNorm(sd, "qsa_k_raw_" + layerIdx, idxKRaw,
                 weight(sd, weights, p + "indexer.k_norm.weight"),
                 optionalWeight(sd, weights, p + "indexer.k_norm.bias"), c.indexerNormEps);
 
@@ -578,7 +605,7 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         SDVariable mtpKc = sd.placeHolder("mtp_past_key_values.0.key", dtype, -1, -1, c.attnKvHeads, c.headDim);
         SDVariable mtpVc = sd.placeHolder("mtp_past_key_values.0.value", dtype, -1, -1, c.attnKvHeads, c.headDim);
         SDVariable mtpQsaKc = hasIndexer(weights, p)
-                ? sd.placeHolder(QSA_K_CACHE_PREFIX + il, dtype, -1, -1, c.idxHeadDim)
+                ? sd.placeHolder(MTP_QSA_K_CACHE_NAME, dtype, -1, -1, c.idxHeadDim)
                 : null;
 
         SDVariable eRaw = GGMLDTypePolicy.castTo(
@@ -623,6 +650,22 @@ public class NemoChonkArchitecture implements ModelArchitecture {
                 ? sd.getVariable(gammaName)
                 : sd.constant(gammaName, Nd4j.valueArrayOf(new long[]{dim}, (float) (1.0 / Math.sqrt(dim)), DataType.FLOAT));
         return rmsNorm(sd, name, x, gamma, L2_NORM_EPS / dim);
+    }
+
+    public static int resolveEagle3Tap0Block(int numTrunkLayers) {
+        return numTrunkLayers >= 40 ? EAGLE3_TAP0_BLOCK : Math.min(1, Math.max(0, numTrunkLayers - 1));
+    }
+
+    public static int resolveEagle3Tap1Block(int numTrunkLayers) {
+        return numTrunkLayers >= 40 ? EAGLE3_TAP1_BLOCK : Math.max(0, numTrunkLayers / 2);
+    }
+
+    public static SDVariable unitRmsNorm(SameDiff sd, String name, SDVariable x, int dim, double eps) {
+        String gammaName = "shared_nemochonk_unit_gamma_" + dim;
+        SDVariable gamma = sd.hasVariable(gammaName)
+                ? sd.getVariable(gammaName)
+                : sd.constant(gammaName, Nd4j.ones(DataType.FLOAT, dim));
+        return rmsNorm(sd, name, x, gamma, eps);
     }
 
     private static SDVariable rmsNorm(SameDiff sd, String name, SDVariable x, SDVariable gamma, double eps) {
