@@ -302,10 +302,10 @@ DECLARE_TYPES(gather) {
   // tensor axis (input 2) stays SHAPE (its shape-value declaration).
   getOpDescriptor()->addInputRole(InputRole::INDEX, {1}, 2);
   // Strings gather through strings::writeMapped (op body).
-  getOpDescriptor()->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL, ALL_STRINGS});
+  getOpDescriptor()->setAllowedInputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL, FLOAT8, FLOAT8_E5M2, ALL_STRINGS});
   // indices: integer dtypes only (see the index-contract REQUIRE_TRUE in the op body)
   getOpDescriptor()->setAllowedInputTypes(1, {ALL_INTS});
-  getOpDescriptor()->setAllowedOutputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL, ALL_STRINGS});
+  getOpDescriptor()->setAllowedOutputTypes(0, {ALL_INTS, ALL_FLOATS, BOOL, FLOAT8, FLOAT8_E5M2, ALL_STRINGS});
   // The standard 2-input form (gather(input, indices), axis via iArg) is NOT
   // value-dependent: its output shape is derivable from input shapes + the axis
   // iArg alone. The 3-input dynamic-axis form (gather(input, indices, axis))

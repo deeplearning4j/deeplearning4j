@@ -3629,4 +3629,59 @@ public class TestQwen4OpsAndArchitecture {
                     "Round 178 NVFP4 parity failed for " + tag + " maxAbs=" + maxAbs + " refMax=" + refMax + " rel=" + (maxAbs / refMax));
         }
     }
+
+    @Test
+    @DisplayName("Round 178b: FLOAT8 PLE table shard assign + gather (T=1 TAD & T=8 DenseWarp) + cast BF16 + scale exact parity")
+    void testRound178Float8PleGatherAndScaleParity() {
+        final byte[] validFp8 = {0x00, 0x20, 0x28, 0x30, 0x38, 0x40, (byte) 0xA8, (byte) 0xB8, (byte) 0xC0};
+        java.util.Random rng = new java.util.Random(1782L);
+        int shardRows = 64, cols = 128, totalRows = shardRows * 2;
+        byte[] raw0 = new byte[shardRows * cols];
+        byte[] raw1 = new byte[shardRows * cols];
+        for (int i = 0; i < raw0.length; i++) raw0[i] = validFp8[rng.nextInt(validFp8.length)];
+        for (int i = 0; i < raw1.length; i++) raw1[i] = validFp8[rng.nextInt(validFp8.length)];
+
+        INDArray s0 = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{shardRows, cols}, 'c');
+        INDArray s1 = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{shardRows, cols}, 'c');
+        new org.bytedeco.javacpp.BytePointer(s0.data().pointer()).capacity(raw0.length).put(raw0);
+        new org.bytedeco.javacpp.BytePointer(s1.data().pointer()).capacity(raw1.length).put(raw1);
+        Nd4j.getAffinityManager().tagLocation(s0, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(s1, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+
+        // Exercises exact Qwen4SafeTensorsBuilder shard assembly into combined FLOAT8 table
+        INDArray combined = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{totalRows, cols}, 'c');
+        combined.get(org.nd4j.linalg.indexing.NDArrayIndex.interval(0, shardRows),
+                org.nd4j.linalg.indexing.NDArrayIndex.all()).assign(s0);
+        combined.get(org.nd4j.linalg.indexing.NDArrayIndex.interval(shardRows, totalRows),
+                org.nd4j.linalg.indexing.NDArrayIndex.all()).assign(s1);
+
+        double pleScale = 0.015625;
+        for (int T : new int[]{1, 8}) {
+            int heads = 16;
+            long[] idxArr = new long[T * heads];
+            for (int i = 0; i < idxArr.length; i++) idxArr[i] = rng.nextInt(totalRows);
+            INDArray idx = Nd4j.createFromArray(idxArr).reshape('c', 1, T, heads);
+
+            SameDiff sd = SameDiff.create();
+            SDVariable tblVar = sd.var("ple_tbl", combined);
+            SDVariable idxVar = sd.placeHolder("idx", DataType.INT64, 1, T, heads);
+            SDVariable gathered = sd.gather("gathered", tblVar, idxVar, 0);
+            SDVariable cast = sd.castTo("cast", gathered, DataType.BFLOAT16);
+            cast.mul("scaled", pleScale);
+
+            INDArray out = sd.output(java.util.Collections.singletonMap("idx", idx), "scaled").get("scaled");
+            assertEquals(DataType.BFLOAT16, out.dataType());
+            float[] act = out.castTo(DataType.FLOAT).data().asFloat();
+            for (int i = 0; i < idxArr.length; i++) {
+                int r = (int) idxArr[i];
+                byte[] src = r < shardRows ? raw0 : raw1;
+                int localR = r < shardRows ? r : (r - shardRows);
+                for (int c = 0; c < cols; c++) {
+                    float exp = (float) (decodeE4M3FnJava(src[localR * cols + c]) * pleScale);
+                    assertEquals(exp, act[i * cols + c], Math.max(1e-4f, Math.abs(exp) * 1.5e-2f),
+                            "FLOAT8 PLE gather parity T=" + T + " i=" + i + " c=" + c);
+                }
+            }
+        }
+    }
 }

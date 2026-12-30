@@ -437,9 +437,11 @@ void gather(sd::LaunchContext* context, NDArray* input, NDArray* indices, NDArra
       const sd::LongType inStride = input->strideAt(0);
       const sd::LongType outStride = output->rankOf() == 1 ? output->strideAt(0) : 1;
 
-      // Fast path for matching common dtypes via framework selector
-      if (inputType == outputType && (DataTypeUtils::isR(inputType) || DataTypeUtils::isZ(inputType) || inputType == sd::DataType::BOOL)) {
-        BUILD_SINGLE_SELECTOR(inputType, gather1DFlatTyped_,
+      // Fast path for matching common dtypes via framework selector (FLOAT8/FLOAT8_E5M2 alias 1-byte UINT8: pure bit copy, 0x00 == +0.0)
+      const auto dispatchType =
+          (inputType == sd::DataType::FLOAT8 || inputType == sd::DataType::FLOAT8_E5M2) ? sd::DataType::UINT8 : inputType;
+      if (inputType == outputType && (DataTypeUtils::isR(dispatchType) || DataTypeUtils::isZ(dispatchType) || dispatchType == sd::DataType::BOOL)) {
+        BUILD_SINGLE_SELECTOR(dispatchType, gather1DFlatTyped_,
                               (input->bufferWithOffset(0), output->bufferWithOffset(0),
                                indicesPtr, numIndices, limit, inStride, outStride),
                               SD_COMMON_TYPES);

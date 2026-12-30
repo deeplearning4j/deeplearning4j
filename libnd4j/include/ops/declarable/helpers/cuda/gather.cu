@@ -623,11 +623,15 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
     yType = INT64;
   }
 
+  // Pure bit-copy: alias 1-byte FLOAT8/FLOAT8_E5M2 onto UINT8 (0x00 zero-fill == +0.0f) with zero template explosion.
+  const DataType gatherXType =
+      (input->dataType() == DataType::FLOAT8 || input->dataType() == DataType::FLOAT8_E5M2) ? DataType::UINT8 : input->dataType();
+
   if (inputRank == 1) {
     // Rank-1 input: element gather (output shape == indices shape). Routed on INPUT rank: the
     // linear kernel indexes x through its single stride and zero-fills indices outside the axis
     // size (ADR 0128).
-    BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLinear,
+    BUILD_DOUBLE_SELECTOR(gatherXType, yType, gatherCudaLinear,
                           (stream, input->specialBuffer(), input->specialShapeInfo(), yBuffer, yShapeInfo,
                            output->specialBuffer(), output->specialShapeInfo(), output->lengthOf(), status),
                           SD_COMMON_TYPES, SD_INDEXING_TYPES);
@@ -660,7 +664,7 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
                               std::getenv("BLOCK_SIZE_GATHER") == nullptr &&
                               std::getenv("SHARED_MEM_SIZE_GATHER") == nullptr;
     if (useDenseWarp) {
-      BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaDenseWarpLauncher,
+      BUILD_DOUBLE_SELECTOR(gatherXType, yType, gatherCudaDenseWarpLauncher,
                             (stream, outerLen, numIndices, dimSize, rowLen, xOuterStride, xAxisStride,
                              zOuterStride, zAxisStride, input->specialBuffer(), yBuffer, yShapeInfo,
                              output->specialBuffer(), status),
@@ -716,7 +720,7 @@ void gather(LaunchContext* context, NDArray* input, NDArray* indices, NDArray* o
       const LongType* zTadShapeInfo = outPack->specialShapeInfo();
       const LongType* zTadOffsets = outPack->specialOffsets();
 
-      BUILD_DOUBLE_SELECTOR(input->dataType(), yType, gatherCudaLauncher,
+      BUILD_DOUBLE_SELECTOR(gatherXType, yType, gatherCudaLauncher,
                             (stream, numIndices, dimSize, input->specialBuffer(), xTadShapeInfo, xTadOffsets, yBuffer,
                              yShapeInfo, output->specialBuffer(), zTadShapeInfo, zTadOffsets, status),
                             SD_COMMON_TYPES, SD_INDEXING_TYPES);
