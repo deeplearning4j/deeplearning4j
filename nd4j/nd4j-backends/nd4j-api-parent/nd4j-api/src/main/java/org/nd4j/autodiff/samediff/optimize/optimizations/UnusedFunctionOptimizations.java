@@ -56,6 +56,11 @@ public class UnusedFunctionOptimizations extends BaseOptimizerSet {
                         if (graphOutputs != null && graphOutputs.contains(v.getName())) {
                             continue;
                         }
+                        // Preserve runtime sidecar metadata constants embedded in staged .sdz graphs
+                        // (e.g. Qwen4 PLE n-gram hasher parameters read by PleNgramHasher.fromGraph).
+                        if (v.getName() != null && v.getName().startsWith("qwen4_ple_")) {
+                            continue;
+                        }
                         if (helper != null && helper.isInPlace()) {
                             List<INDArray> removed = constantArrays != null
                                     ? constantArrays.removeAllCopies(v.getName())

@@ -3395,7 +3395,7 @@ void autoregressiveDecode(
         REQUIRE_TRUE(validMtpExtIdx(config->mtpInputIdsExtIdx)
                          && validMtpExtIdx(config->mtpTargetHiddenExtIdx)
                          && validMtpExtIdx(config->mtpCausalMaskExtIdx)
-                         && validMtpExtIdx(config->mtpPositionOffsetExtIdx)
+                         && (config->mtpPositionOffsetExtIdx == -1 || validMtpExtIdx(config->mtpPositionOffsetExtIdx))
                          && validMtpExtIdx(config->mtpCachePositionExtIdx)
                          && validMtpExtIdx(config->mtpKvInputExtIndices[0])
                          && validMtpExtIdx(config->mtpKvInputExtIndices[1]),
@@ -3416,7 +3416,9 @@ void autoregressiveDecode(
         mtpExtInputsVec[config->mtpInputIdsExtIdx] = config->mtpInputIds;
         mtpExtInputsVec[config->mtpTargetHiddenExtIdx] = config->mtpTargetHidden;
         mtpExtInputsVec[config->mtpCausalMaskExtIdx] = config->mtpCausalMask;
-        mtpExtInputsVec[config->mtpPositionOffsetExtIdx] = config->mtpPositionOffset;
+        if (config->mtpPositionOffsetExtIdx >= 0) {
+            mtpExtInputsVec[config->mtpPositionOffsetExtIdx] = config->mtpPositionOffset;
+        }
         mtpExtInputsVec[config->mtpCachePositionExtIdx] = config->mtpCachePosition;
         mtpExtInputsVec[config->mtpKvInputExtIndices[0]] = config->mtpKvBuffers[0];
         mtpExtInputsVec[config->mtpKvInputExtIndices[1]] = config->mtpKvBuffers[1];
@@ -3432,7 +3434,9 @@ void autoregressiveDecode(
         mtpPlan->markExternalInputVariable(config->mtpInputIdsExtIdx);
         mtpPlan->markExternalInputVariable(config->mtpTargetHiddenExtIdx);
         mtpPlan->markExternalInputVariable(config->mtpCausalMaskExtIdx);
-        mtpPlan->markExternalInputVariable(config->mtpPositionOffsetExtIdx);
+        if (config->mtpPositionOffsetExtIdx >= 0) {
+            mtpPlan->markExternalInputVariable(config->mtpPositionOffsetExtIdx);
+        }
         mtpPlan->markExternalInputVariable(config->mtpCachePositionExtIdx);
         for (int kv = 0; kv < 2; kv++) {
             int kvIdx = config->mtpKvInputExtIndices[kv];

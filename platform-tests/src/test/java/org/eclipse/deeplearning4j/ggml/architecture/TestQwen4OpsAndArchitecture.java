@@ -3779,4 +3779,33 @@ public class TestQwen4OpsAndArchitecture {
             java.nio.file.Files.deleteIfExists(tmpDir);
         }
     }
+
+    @Test
+    @DisplayName("Round 178e: GraphOptimizer preserves unreferenced qwen4_ple_* runtime metadata constants on dense graphs")
+    void testRound178eGraphOptimizerPreservesQwen4PleMetadataConstants() {
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 4);
+        SDVariable y = x.add("y", 1.0);
+        sd.setOutputs(java.util.Collections.singletonList("y"));
+
+        sd.constant("qwen4_ple_meta", Nd4j.createFromArray(new long[]{3L, 8L, 248044L}));
+        sd.constant("qwen4_ple_multipliers", Nd4j.createFromArray(new long[]{23703573157769L, 20109073645365L, 8052911324071L}));
+        sd.constant("qwen4_ple_head_offsets", Nd4j.createFromArray(new long[]{0L, 10000019L}));
+        sd.constant("qwen4_ple_head_vocab_sizes", Nd4j.createFromArray(new long[]{10000019L, 10000079L}));
+        sd.constant("truly_unused_const", Nd4j.createFromArray(new long[]{42L}));
+
+        SameDiff opt = org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimizeInPlace(
+                sd, java.util.Collections.singletonList("y"));
+        try {
+            assertTrue(opt.hasVariable("qwen4_ple_meta"), "qwen4_ple_meta must survive RemoveUnusedConstants");
+            assertTrue(opt.hasVariable("qwen4_ple_multipliers"), "qwen4_ple_multipliers must survive RemoveUnusedConstants");
+            assertTrue(opt.hasVariable("qwen4_ple_head_offsets"), "qwen4_ple_head_offsets must survive RemoveUnusedConstants");
+            assertTrue(opt.hasVariable("qwen4_ple_head_vocab_sizes"), "qwen4_ple_head_vocab_sizes must survive RemoveUnusedConstants");
+            assertEquals(248044L, opt.getArrForVarName("qwen4_ple_meta").getLong(2));
+            assertEquals(23703573157769L, opt.getArrForVarName("qwen4_ple_multipliers").getLong(0));
+            assertFalse(opt.hasVariable("truly_unused_const"), "non-metadata unused constants should still be pruned");
+        } finally {
+            opt.close();
+        }
+    }
 }

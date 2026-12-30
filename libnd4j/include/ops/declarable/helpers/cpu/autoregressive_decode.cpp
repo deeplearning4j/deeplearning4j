@@ -1335,7 +1335,7 @@ void autoregressiveDecode(
         REQUIRE_TRUE(validMtpExtIdx_cpu(config->mtpInputIdsExtIdx)
                          && validMtpExtIdx_cpu(config->mtpTargetHiddenExtIdx)
                          && validMtpExtIdx_cpu(config->mtpCausalMaskExtIdx)
-                         && validMtpExtIdx_cpu(config->mtpPositionOffsetExtIdx)
+                         && (config->mtpPositionOffsetExtIdx == -1 || validMtpExtIdx_cpu(config->mtpPositionOffsetExtIdx))
                          && validMtpExtIdx_cpu(config->mtpCachePositionExtIdx)
                          && validMtpExtIdx_cpu(config->mtpKvInputExtIndices[0])
                          && validMtpExtIdx_cpu(config->mtpKvInputExtIndices[1]),
@@ -1348,7 +1348,9 @@ void autoregressiveDecode(
         mtpExtInputsVec_cpu[config->mtpInputIdsExtIdx] = config->mtpInputIds;
         mtpExtInputsVec_cpu[config->mtpTargetHiddenExtIdx] = config->mtpTargetHidden;
         mtpExtInputsVec_cpu[config->mtpCausalMaskExtIdx] = config->mtpCausalMask;
-        mtpExtInputsVec_cpu[config->mtpPositionOffsetExtIdx] = config->mtpPositionOffset;
+        if (config->mtpPositionOffsetExtIdx >= 0) {
+            mtpExtInputsVec_cpu[config->mtpPositionOffsetExtIdx] = config->mtpPositionOffset;
+        }
         mtpExtInputsVec_cpu[config->mtpCachePositionExtIdx] = config->mtpCachePosition;
         mtpExtInputsVec_cpu[config->mtpKvInputExtIndices[0]] = config->mtpKvBuffers[0];
         mtpExtInputsVec_cpu[config->mtpKvInputExtIndices[1]] = config->mtpKvBuffers[1];
@@ -1361,7 +1363,9 @@ void autoregressiveDecode(
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpInputIdsExtIdx);
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpTargetHiddenExtIdx);
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpCausalMaskExtIdx);
-        mtpPlan_cpu->markExternalInputPlaceholder(config->mtpPositionOffsetExtIdx);
+        if (config->mtpPositionOffsetExtIdx >= 0) {
+            mtpPlan_cpu->markExternalInputPlaceholder(config->mtpPositionOffsetExtIdx);
+        }
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpCachePositionExtIdx);
         mtpPlan_cpu->markExternalInputVariable(config->mtpKvInputExtIndices[0]);
         mtpPlan_cpu->markExternalInputVariable(config->mtpKvInputExtIndices[1]);
