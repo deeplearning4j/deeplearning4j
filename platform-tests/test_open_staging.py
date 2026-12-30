@@ -292,17 +292,33 @@ class OpenStagingTests(unittest.TestCase):
                                               "portal_deployment_id": "dep-123"}]}
                 return {"status": 200}
 
-            with mock.patch.object(ossrh, "check_open") as checked, \
+            with mock.patch.dict(ossrh.os.environ, {
+                "CENTRAL_SONATYPE_TOKEN_USERNAME": "token-user-abc",
+                "CENTRAL_SONATYPE_TOKEN_PASSWORD": "token-password-xyz",
+            }), mock.patch.object(ossrh, "check_open") as checked, \
                  mock.patch.object(ossrh, "manual_request", side_effect=fake_manual):
-                result = ossrh.stage_to_portal(PROFILE, REPO, output)
+                key_with_user = f"token-user-abc/any/{REPO}"
+                calls.clear()
+
+                def fake_manual_redacted(path, method="GET", query=None, timeout=60):
+                    calls.append((method, path, query))
+                    if path == "search/repositories":
+                        return {"repositories": [{"key": key_with_user, "state": "open" if len(calls) == 1 else "closed",
+                                                  "portal_deployment_id": "dep-123"}]}
+                    return {"status": 200}
+
+                with mock.patch.object(ossrh, "manual_request", side_effect=fake_manual_redacted):
+                    result = ossrh.stage_to_portal(PROFILE, REPO, output)
             checked.assert_called_once_with(PROFILE, REPO)
             self.assertEqual(
-                ("POST", "upload/repository/" + key, {"publishing_type": "user_managed"}),
+                ("POST", "upload/repository/" + key_with_user, {"publishing_type": "user_managed"}),
                 calls[1],
             )
             self.assertEqual("user_managed", result["publishingType"])
-            self.assertEqual(key, result["repositoryKey"])
-            self.assertTrue(output.is_file())
+            self.assertEqual(f"<redacted>/any/{REPO}", result["repositoryKey"])
+            receipt_text = output.read_text(encoding="utf-8")
+            self.assertNotIn("token-user-abc", receipt_text)
+            self.assertNotIn("token-password-xyz", receipt_text)
 
         source = (WORKFLOWS / "build-deploy-cross-platform.yml").read_text()
         self.assertIn("Staging to Central Portal requires explicit dryRun=false", source)

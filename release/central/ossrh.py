@@ -47,6 +47,27 @@ def _credentials_b64():
     return base64.b64encode(f"{username}:{password}".encode()).decode()
 
 
+def _redact_secrets(obj):
+    secrets = [
+        value for value in (
+            os.environ.get("CENTRAL_SONATYPE_TOKEN_USERNAME", ""),
+            os.environ.get("CENTRAL_SONATYPE_TOKEN_PASSWORD", ""),
+        )
+        if value
+    ]
+    if not secrets:
+        return obj
+    if isinstance(obj, str):
+        for secret in secrets:
+            obj = obj.replace(secret, "<redacted>")
+        return obj
+    if isinstance(obj, list):
+        return [_redact_secrets(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _redact_secrets(v) for k, v in obj.items()}
+    return obj
+
+
 def request(path, payload=None):
     auth = _credentials_b64()
     req = Request(ENDPOINT + "/service/local/staging/" + path,
@@ -135,7 +156,7 @@ def stage_to_portal(profile, repository_id, output, *, repository_key="", publis
         upload_timeout = True
         upload_result = {"timeout": True, "note": "Client timeout while Portal processes upload; inspect post-search state below"}
     post_search = search_repositories(profile)
-    data = {
+    data = _redact_secrets({
         "endpoint": ENDPOINT,
         "stagingProfileId": profile,
         "stagingRepositoryId": repository_id,
@@ -144,7 +165,7 @@ def stage_to_portal(profile, repository_id, output, *, repository_key="", publis
         "uploadTimedOutWaitingForValidation": upload_timeout,
         "uploadResponse": upload_result,
         "repositories": post_search.get("repositories", []),
-    }
+    })
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(data, indent=2), flush=True)
@@ -261,7 +282,7 @@ def main():
     elif args.action == "check":
         check_open(args.profile, args.repository_id)
     elif args.action == "search":
-        data = search_repositories(args.profile)
+        data = _redact_secrets(search_repositories(args.profile))
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(data, indent=2), flush=True)
