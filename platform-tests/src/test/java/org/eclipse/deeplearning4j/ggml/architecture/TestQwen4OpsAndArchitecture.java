@@ -3883,4 +3883,60 @@ public class TestQwen4OpsAndArchitecture {
             opt.close();
         }
     }
+
+    @Test
+    @DisplayName("Round 180: Hybrid ModelOpt/NVFP4+MTP models default dense BF16 projections to LEGACY Tensor Cores while pure dense BF16+MTP retains SERIAL_FMA")
+    void testRound180HybridModelOptMtpDefaultsToTensorCoreLegacy() {
+        String savedProp = System.getProperty(org.nd4j.ggml.architecture.QuantizedLinear.SERIAL_FMA_PROPERTY);
+        try {
+            System.clearProperty(org.nd4j.ggml.architecture.QuantizedLinear.SERIAL_FMA_PROPERTY);
+
+            // 1. Hybrid NVFP4 + MTP weights (RadixArk Qwen4-NVFP4 / NemoChonk-NVFP4-Spark pattern) -> LEGACY TC!
+            java.util.Map<String, INDArray> hybridWeights = new java.util.LinkedHashMap<>();
+            hybridWeights.put("model.layers.0.mlp.gate_up_exps.weight_scale", Nd4j.ones(DataType.UINT8, 4, 4));
+            hybridWeights.put("mtp.layers.0.self_attn.q_proj.weight", Nd4j.ones(DataType.BFLOAT16, 16, 16));
+            INDArray wDense = Nd4j.ones(DataType.BFLOAT16, 32, 16);
+            hybridWeights.put("dense.weight", wDense);
+            SameDiff sdHybrid = SameDiff.create();
+            SDVariable xH = sdHybrid.placeHolder("x", DataType.BFLOAT16, 1, 4, 16);
+            SDVariable wH = sdHybrid.constant("dense.weight", wDense);
+            SDVariable outH = org.nd4j.ggml.architecture.QuantizedLinear.matMul(
+                    sdHybrid, "h_out", xH, wH, hybridWeights, "dense.weight", DataType.BFLOAT16);
+            org.nd4j.autodiff.functions.DifferentialFunction fnH = sdHybrid.getVariableOutputOp(outH.name());
+            assertTrue(fnH instanceof org.nd4j.linalg.api.ops.impl.reduce.Mmul,
+                    "Expected Mmul op for hybrid dense BF16 projection, got " + fnH);
+            assertEquals(org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.LEGACY,
+                    ((org.nd4j.linalg.api.ops.impl.reduce.Mmul) fnH).arithmetic(),
+                    "Hybrid ModelOpt/NVFP4+MTP dense BF16 projections must default to LEGACY Tensor Cores");
+            sdHybrid.close();
+
+            // 2. Pure dense BF16 + MTP weights -> retains SERIAL_FMA
+            INDArray wDense2 = Nd4j.ones(DataType.BFLOAT16, 32, 16);
+            java.util.Map<String, INDArray> denseWeights = new java.util.LinkedHashMap<>();
+            denseWeights.put("mtp.layers.0.self_attn.q_proj.weight", Nd4j.ones(DataType.BFLOAT16, 16, 16));
+            denseWeights.put("dense.weight", wDense2);
+            SameDiff sdDense = SameDiff.create();
+            SDVariable xD = sdDense.placeHolder("x", DataType.BFLOAT16, 1, 4, 16);
+            SDVariable wD = sdDense.constant("dense.weight", wDense2);
+            SDVariable outD = org.nd4j.ggml.architecture.QuantizedLinear.matMul(
+                    sdDense, "d_out", xD, wD, denseWeights, "dense.weight", DataType.BFLOAT16);
+            org.nd4j.autodiff.functions.DifferentialFunction fnD = sdDense.getVariableOutputOp(outD.name());
+            org.nd4j.autodiff.functions.DifferentialFunction mmulFnD =
+                    (fnD instanceof org.nd4j.linalg.api.ops.impl.reduce.Mmul)
+                            ? fnD
+                            : sdDense.getVariableOutputOp(fnD.arg(0).name());
+            assertTrue(mmulFnD instanceof org.nd4j.linalg.api.ops.impl.reduce.Mmul,
+                    "Expected Mmul op for pure dense BF16+MTP, got " + mmulFnD);
+            assertEquals(org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.SERIAL_FMA,
+                    ((org.nd4j.linalg.api.ops.impl.reduce.Mmul) mmulFnD).arithmetic(),
+                    "Pure dense BF16+MTP models must retain SERIAL_FMA default");
+            sdDense.close();
+        } finally {
+            if (savedProp != null) {
+                System.setProperty(org.nd4j.ggml.architecture.QuantizedLinear.SERIAL_FMA_PROPERTY, savedProp);
+            } else {
+                System.clearProperty(org.nd4j.ggml.architecture.QuantizedLinear.SERIAL_FMA_PROPERTY);
+            }
+        }
+    }
 }

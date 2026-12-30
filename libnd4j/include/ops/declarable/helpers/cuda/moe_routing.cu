@@ -1319,14 +1319,14 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeIndexedDownSumMxfp4FastD
     }
 }
 
-// Round 177: Grouped Split-Scale MXFP4 Multi-Token Verify Up kernel (2 <= numTokens <= 16, dIn <= 768).
-// Reads each active expert's wUp + wUpScale ONCE for up to 4 colliding MTP verify tokens in parallel,
-// writing coalesced sorted inter[(pos + ti) * hExp + h] for moeGroupedDownAccumMxfp4VerifyKernel!
+// Round 180: Tile-compacted Split-Scale MXFP4 Multi-Token Verify Up kernel (2 <= numTokens <= 16, dIn <= 768).
+// Consumes compacted tiles from moeGroupPrefixSumKernel (tileM=4) so grid.y <= totalSlots (0 empty expert CTAs!).
 SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedUpActMxfp4VerifyKernel(
     const void* __restrict__ xBuf, int xTypeCode,
     const uint8_t* __restrict__ wUp,
     const uint8_t* __restrict__ wUpScale,
-    const int32_t* __restrict__ expertOffsets,
+    const int4* __restrict__ tiles,
+    const int32_t* __restrict__ tileCount,
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ interSorted,
     LongType dIn, LongType hExp, int topK,
@@ -1334,10 +1334,12 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedUpActMxfp4VerifyK
     __shared__ __align__(16) float sX[4][768]; // 12,288 B -> 4+ CTAs/SM!
     __shared__ int32_t sToks[4];
 
-    const int e = static_cast<int>(blockIdx.y);
-    const int start = expertOffsets[e];
-    const int end = expertOffsets[e + 1];
-    if (start >= end) return;
+    const int tileIdx = static_cast<int>(blockIdx.y);
+    if (tileIdx >= __ldg(tileCount)) return;
+    const int4 mt = __ldg(tiles + tileIdx);
+    const int e = mt.x;
+    const int pos = mt.y;
+    const int validT = mt.z;
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1351,159 +1353,174 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedUpActMxfp4VerifyK
     const uint8_t* wRow = (h < hExp) ? (wUp + (static_cast<LongType>(e) * hExp + h) * packedStride) : nullptr;
     const uint8_t* sRow = (h < hExp) ? (wUpScale + (static_cast<LongType>(e) * hExp + h) * scaleStride) : nullptr;
 
-    for (int pos = start; pos < end; pos += 4) {
-        const int validT = (end - pos < 4) ? (end - pos) : 4;
-        if (threadIdx.x < validT) {
-            sToks[threadIdx.x] = static_cast<int32_t>(static_cast<uint32_t>(sortedSlots[pos + threadIdx.x]) / static_cast<uint32_t>(topK));
-        }
-        __syncthreads();
-        for (int ti = 0; ti < validT; ++ti) {
-            const LongType tokBase = static_cast<LongType>(sToks[ti]) * dIn;
-            for (int i = threadIdx.x; i < dInInt; i += MOE_FFN_THREADS) {
-                sX[ti][i] = moeLoadFloat(xBuf, xTypeCode, tokBase + i);
-            }
-        }
-        __syncthreads();
-
-        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
-        if (h < hExp) {
-            #pragma unroll 1
-            for (int b = subLane; b < nBlocks; b += 8) {
-                const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wRow + (b << 4)));
-                const uint8_t eb = __ldg(sRow + b);
-                const int bOff = b << 5;
-                if (validT == 1) {
-                    acc0 += moeDotMxfp4Block32(sX[0] + bOff, w16, eb);
-                } else {
-                    float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-                    const uint32_t words[4] = {w16.x, w16.y, w16.z, w16.w};
-                    #pragma unroll
-                    for (int wi = 0; wi < 4; ++wi) {
-                        const uint32_t word = words[wi];
-                        const float2 f0 = moeDecodeE2m1Byte(word & 0xFFu);
-                        const float2 f1 = moeDecodeE2m1Byte((word >> 8) & 0xFFu);
-                        const float2 f2 = moeDecodeE2m1Byte((word >> 16) & 0xFFu);
-                        const float2 f3 = moeDecodeE2m1Byte(word >> 24);
-                        const int f4Off = (bOff >> 2) + wi * 2;
-                        auto accumRow = [&](int ti, float& dst) {
-                            const float4 x0 = reinterpret_cast<const float4*>(sX[ti])[f4Off];
-                            const float4 x1 = reinterpret_cast<const float4*>(sX[ti])[f4Off + 1];
-                            dst = fmaf(f0.x, x0.x, dst); dst = fmaf(f0.y, x0.y, dst);
-                            dst = fmaf(f1.x, x0.z, dst); dst = fmaf(f1.y, x0.w, dst);
-                            dst = fmaf(f2.x, x1.x, dst); dst = fmaf(f2.y, x1.y, dst);
-                            dst = fmaf(f3.x, x1.z, dst); dst = fmaf(f3.y, x1.w, dst);
-                        };
-                        accumRow(0, b0);
-                        accumRow(1, b1);
-                        if (validT > 2) accumRow(2, b2);
-                        if (validT > 3) accumRow(3, b3);
-                    }
-                    float extra = 1.0f;
-                    float sc = moeMxfp4BlockScale(eb, extra);
-                    if (extra != 1.0f) sc *= extra;
-                    acc0 = fmaf(b0, sc, acc0);
-                    acc1 = fmaf(b1, sc, acc1);
-                    if (validT > 2) acc2 = fmaf(b2, sc, acc2);
-                    if (validT > 3) acc3 = fmaf(b3, sc, acc3);
-                }
-            }
-        }
-        auto reduceAndStore = [&](int ti, float v) {
-            v += __shfl_down_sync(0xFFFFFFFFu, v, 4, 8);
-            v += __shfl_down_sync(0xFFFFFFFFu, v, 2, 8);
-            v += __shfl_down_sync(0xFFFFFFFFu, v, 1, 8);
-            if (subLane == 0 && h < hExp) {
-                interSorted[static_cast<LongType>(pos + ti) * hExp + h] = moeApplyAct(v, actKind, clampScale);
-            }
-        };
-        reduceAndStore(0, acc0);
-        if (validT > 1) reduceAndStore(1, acc1);
-        if (validT > 2) reduceAndStore(2, acc2);
-        if (validT > 3) reduceAndStore(3, acc3);
-        __syncthreads();
+    if (threadIdx.x < validT) {
+        sToks[threadIdx.x] = static_cast<int32_t>(static_cast<uint32_t>(sortedSlots[pos + threadIdx.x]) / static_cast<uint32_t>(topK));
     }
+    __syncthreads();
+    for (int ti = 0; ti < validT; ++ti) {
+        const LongType tokBase = static_cast<LongType>(sToks[ti]) * dIn;
+        for (int i = threadIdx.x; i < dInInt; i += MOE_FFN_THREADS) {
+            sX[ti][i] = moeLoadFloat(xBuf, xTypeCode, tokBase + i);
+        }
+    }
+    __syncthreads();
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    if (h < hExp) {
+        #pragma unroll 1
+        for (int b = subLane; b < nBlocks; b += 8) {
+            const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wRow + (b << 4)));
+            const uint8_t eb = __ldg(sRow + b);
+            const int bOff = b << 5;
+            if (validT == 1) {
+                acc0 += moeDotMxfp4Block32(sX[0] + bOff, w16, eb);
+            } else {
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                const uint32_t words[4] = {w16.x, w16.y, w16.z, w16.w};
+                #pragma unroll
+                for (int wi = 0; wi < 4; ++wi) {
+                    const uint32_t word = words[wi];
+                    const float2 f0 = moeDecodeE2m1Byte(word & 0xFFu);
+                    const float2 f1 = moeDecodeE2m1Byte((word >> 8) & 0xFFu);
+                    const float2 f2 = moeDecodeE2m1Byte((word >> 16) & 0xFFu);
+                    const float2 f3 = moeDecodeE2m1Byte(word >> 24);
+                    const int f4Off = (bOff >> 2) + wi * 2;
+                    auto accumRow = [&](int ti, float& dst) {
+                        const float4 x0 = reinterpret_cast<const float4*>(sX[ti])[f4Off];
+                        const float4 x1 = reinterpret_cast<const float4*>(sX[ti])[f4Off + 1];
+                        dst = fmaf(f0.x, x0.x, dst); dst = fmaf(f0.y, x0.y, dst);
+                        dst = fmaf(f1.x, x0.z, dst); dst = fmaf(f1.y, x0.w, dst);
+                        dst = fmaf(f2.x, x1.x, dst); dst = fmaf(f2.y, x1.y, dst);
+                        dst = fmaf(f3.x, x1.z, dst); dst = fmaf(f3.y, x1.w, dst);
+                    };
+                    accumRow(0, b0);
+                    accumRow(1, b1);
+                    if (validT > 2) accumRow(2, b2);
+                    if (validT > 3) accumRow(3, b3);
+                }
+                float extra = 1.0f;
+                float sc = moeMxfp4BlockScale(eb, extra);
+                if (extra != 1.0f) sc *= extra;
+                acc0 = fmaf(b0, sc, acc0);
+                acc1 = fmaf(b1, sc, acc1);
+                if (validT > 2) acc2 = fmaf(b2, sc, acc2);
+                if (validT > 3) acc3 = fmaf(b3, sc, acc3);
+            }
+        }
+    }
+    auto reduceAndStore = [&](int ti, float v) {
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 4, 8);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 2, 8);
+        v += __shfl_down_sync(0xFFFFFFFFu, v, 1, 8);
+        if (subLane == 0 && h < hExp) {
+            interSorted[static_cast<LongType>(pos + ti) * hExp + h] = moeApplyAct(v, actKind, clampScale);
+        }
+    };
+    reduceAndStore(0, acc0);
+    if (validT > 1) reduceAndStore(1, acc1);
+    if (validT > 2) reduceAndStore(2, acc2);
+    if (validT > 3) reduceAndStore(3, acc3);
 }
 
-// Round 177: Grouped Split-Scale MXFP4 Multi-Token Verify Down kernel (reads sorted interSorted).
-// Reads each active expert's wDown + wDownScale ONCE across up to 4 colliding MTP verify tokens!
+// Round 180: Tile-compacted Split-Scale MXFP4 Multi-Token Verify Down kernel (2 rows/warp = 8 rows/CTA).
+// Consumes compacted tiles from moeGroupPrefixSumKernel (tileM=4) -> 14x fewer CTAs on E=512 + 2x fewer sInter loads!
 SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownAccumMxfp4VerifyKernel(
     const float* __restrict__ interSorted,
     const uint8_t* __restrict__ wDown,
     const uint8_t* __restrict__ wDownScale,
     const void* __restrict__ topkWeights, int wgtTypeCode,
-    const int32_t* __restrict__ expertOffsets,
+    const int4* __restrict__ tiles,
+    const int32_t* __restrict__ tileCount,
     const int32_t* __restrict__ sortedSlots,
     float* __restrict__ outF32,
     LongType dIn, LongType hExp, int topK) {
-    __shared__ __align__(16) float sInter[4][MOE_FFN_CHUNK_K]; // 16,384 B -> 3-4 CTAs/SM
+    __shared__ __align__(16) float sInter[4][MOE_FFN_CHUNK_K]; // 16,384 B -> 4+ CTAs/SM
     __shared__ int32_t sToks[4];
     __shared__ float sWgts[4];
 
-    const int e = static_cast<int>(blockIdx.y);
-    const int start = expertOffsets[e];
-    const int end = expertOffsets[e + 1];
-    if (start >= end) return;
+    const int tileIdx = static_cast<int>(blockIdx.y);
+    if (tileIdx >= __ldg(tileCount)) return;
+    const int4 mt = __ldg(tiles + tileIdx);
+    const int e = mt.x;
+    const int pos = mt.y;
+    const int validT = mt.z;
 
     const int warpId = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const LongType d = static_cast<LongType>(blockIdx.x) * MOE_FFN_WARPS + warpId;
+    const LongType dBase = static_cast<LongType>(blockIdx.x) * (MOE_FFN_WARPS * 2) + warpId * 2;
     const LongType packedStride = hExp >> 1;
     const LongType scaleStride = hExp >> 5;
-    const uint8_t* wRow = (d < dIn) ? (wDown + (static_cast<LongType>(e) * dIn + d) * packedStride) : nullptr;
-    const uint8_t* sRow = (d < dIn) ? (wDownScale + (static_cast<LongType>(e) * dIn + d) * scaleStride) : nullptr;
+    const uint8_t* wE = wDown + static_cast<LongType>(e) * dIn * packedStride;
+    const uint8_t* sE = wDownScale + static_cast<LongType>(e) * dIn * scaleStride;
 
-    for (int pos = start; pos < end; pos += 4) {
-        const int validT = (end - pos < 4) ? (end - pos) : 4;
-        if (threadIdx.x < validT) {
-            const int32_t sl = sortedSlots[pos + threadIdx.x];
-            sToks[threadIdx.x] = static_cast<int32_t>(static_cast<uint32_t>(sl) / static_cast<uint32_t>(topK));
-            sWgts[threadIdx.x] = moeLoadFloat(topkWeights, wgtTypeCode, static_cast<LongType>(sl));
+    if (threadIdx.x < validT) {
+        const int32_t sl = sortedSlots[pos + threadIdx.x];
+        sToks[threadIdx.x] = static_cast<int32_t>(static_cast<uint32_t>(sl) / static_cast<uint32_t>(topK));
+        sWgts[threadIdx.x] = moeLoadFloat(topkWeights, wgtTypeCode, static_cast<LongType>(sl));
+    }
+    __syncthreads();
+
+    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const bool has0 = (dBase < dIn);
+    const bool has1 = (dBase + 1 < dIn);
+    const uint8_t* wRow0 = has0 ? (wE + dBase * packedStride) : nullptr;
+    const uint8_t* sRow0 = has0 ? (sE + dBase * scaleStride) : nullptr;
+    const uint8_t* wRow1 = has1 ? (wE + (dBase + 1) * packedStride) : nullptr;
+    const uint8_t* sRow1 = has1 ? (sE + (dBase + 1) * scaleStride) : nullptr;
+
+    for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_CHUNK_K) {
+        const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_CHUNK_K) ? (hExp - hBase) : MOE_FFN_CHUNK_K);
+        const int chunkVec4 = chunkLen >> 2;
+        for (int ti = 0; ti < validT; ++ti) {
+            const float4* __restrict__ src4 = reinterpret_cast<const float4*>(
+                interSorted + static_cast<LongType>(pos + ti) * hExp + hBase);
+            float4* __restrict__ dst4 = reinterpret_cast<float4*>(sInter[ti]);
+            for (int v = threadIdx.x; v < chunkVec4; v += MOE_FFN_THREADS) {
+                dst4[v] = __ldg(src4 + v);
+            }
         }
         __syncthreads();
 
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        for (LongType hBase = 0; hBase < hExp; hBase += MOE_FFN_CHUNK_K) {
-            const int chunkLen = static_cast<int>((hExp - hBase < MOE_FFN_CHUNK_K) ? (hExp - hBase) : MOE_FFN_CHUNK_K);
-            const int chunkVec4 = chunkLen >> 2;
-            for (int ti = 0; ti < validT; ++ti) {
-                const float4* __restrict__ src4 = reinterpret_cast<const float4*>(
-                    interSorted + static_cast<LongType>(pos + ti) * hExp + hBase);
-                float4* __restrict__ dst4 = reinterpret_cast<float4*>(sInter[ti]);
-                for (int v = threadIdx.x; v < chunkVec4; v += MOE_FFN_THREADS) {
-                    dst4[v] = __ldg(src4 + v);
+        const int nBlocksChunk = chunkLen >> 5;
+        if (lane < nBlocksChunk) {
+            const LongType blk = (hBase >> 5) + lane;
+            if (has0) {
+                const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wRow0 + (blk << 4)));
+                const uint8_t eb = __ldg(sRow0 + blk);
+                if (validT == 1) {
+                    acc0[0] += moeDotMxfp4Block32(sInter[0] + (lane << 5), w16, eb);
+                } else {
+                    moeDotMxfp4Block32Tile4(sInter, lane << 5, validT, w16, eb, acc0);
                 }
             }
-            __syncthreads();
-
-            if (d < dIn) {
-                const int nBlocksChunk = chunkLen >> 5;
-                if (lane < nBlocksChunk) {
-                    const LongType blk = (hBase >> 5) + lane;
-                    const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wRow + (blk << 4)));
-                    const uint8_t eb = __ldg(sRow + blk);
-                    if (validT == 1) {
-                        acc[0] += moeDotMxfp4Block32(sInter[0] + (lane << 5), w16, eb);
-                    } else {
-                        moeDotMxfp4Block32Tile4(sInter, lane << 5, validT, w16, eb, acc);
-                    }
-                }
-            }
-            __syncthreads();
-        }
-
-        if (d < dIn) {
-            #pragma unroll
-            for (int ti = 0; ti < 4; ++ti) {
-                if (ti < validT) {
-                    const float v = moeWarpReduceSum(acc[ti]);
-                    if (lane == 0) {
-                        atomicAdd(outF32 + static_cast<LongType>(sToks[ti]) * dIn + d, sWgts[ti] * v);
-                    }
+            if (has1) {
+                const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wRow1 + (blk << 4)));
+                const uint8_t eb = __ldg(sRow1 + blk);
+                if (validT == 1) {
+                    acc1[0] += moeDotMxfp4Block32(sInter[0] + (lane << 5), w16, eb);
+                } else {
+                    moeDotMxfp4Block32Tile4(sInter, lane << 5, validT, w16, eb, acc1);
                 }
             }
         }
         __syncthreads();
     }
+
+    auto flushRow = [&](LongType d, bool active, float acc[4]) {
+        if (!active) return;
+        #pragma unroll
+        for (int ti = 0; ti < 4; ++ti) {
+            if (ti < validT) {
+                const float v = moeWarpReduceSum(acc[ti]);
+                if (lane == 0) {
+                    atomicAdd(outF32 + static_cast<LongType>(sToks[ti]) * dIn + d, sWgts[ti] * v);
+                }
+            }
+        }
+    };
+    flushRow(dBase, has0, acc0);
+    flushRow(dBase + 1, has1, acc1);
 }
 
 template <typename W>
@@ -2086,9 +2103,10 @@ void moeIndexedFfn(LaunchContext* context,
     const bool needsGrouping = usePrefill || useGroupedVerifyMxfp4;
     const bool outNeedsF32Temp = needsGrouping && (outTypeCode != 0);
 
-    const int dnTileM = 128;
-    const int maxDnTiles = useSplitMxfp4Tc
-        ? static_cast<int>(numExperts + (totalSlots + dnTileM - 1) / dnTileM) : 0;
+    const bool useCompactTiles = useSplitMxfp4Tc || useGroupedVerifyMxfp4;
+    const int dnTileM = useSplitMxfp4Tc ? 128 : 4;
+    const int maxDnTiles = useCompactTiles
+        ? static_cast<int>(std::min<LongType>(totalSlots, numExperts + (totalSlots + dnTileM - 1) / dnTileM)) : 0;
 
     size_t interBytes = moeAlign256(static_cast<size_t>(totalSlots) * static_cast<size_t>(hExp)
         * (useSplitMxfp4Tc ? sizeof(uint16_t) : sizeof(float)));
@@ -2096,8 +2114,8 @@ void moeIndexedFfn(LaunchContext* context,
     size_t offsetsBytes = needsGrouping ? moeAlign256(static_cast<size_t>(numExperts + 1) * sizeof(int32_t)) : 0;
     size_t cursorsBytes = needsGrouping ? moeAlign256(static_cast<size_t>(numExperts) * sizeof(int32_t)) : 0;
     size_t sortedBytes = needsGrouping ? moeAlign256(static_cast<size_t>(totalSlots) * sizeof(int32_t)) : 0;
-    size_t dnTilesBytes = useSplitMxfp4Tc ? moeAlign256(static_cast<size_t>(maxDnTiles) * sizeof(int4)) : 0;
-    size_t dnCountBytes = useSplitMxfp4Tc ? moeAlign256(sizeof(int32_t)) : 0;
+    size_t dnTilesBytes = useCompactTiles ? moeAlign256(static_cast<size_t>(maxDnTiles) * sizeof(int4)) : 0;
+    size_t dnCountBytes = useCompactTiles ? moeAlign256(sizeof(int32_t)) : 0;
     size_t outF32Bytes = outNeedsF32Temp
         ? moeAlign256(static_cast<size_t>(numTokens) * static_cast<size_t>(dIn) * sizeof(float)) : 0;
 
@@ -2165,8 +2183,8 @@ void moeIndexedFfn(LaunchContext* context,
         int32_t* expertOffsets = reinterpret_cast<int32_t*>(cursor); cursor += offsetsBytes;
         int32_t* expertCursors = reinterpret_cast<int32_t*>(cursor); cursor += cursorsBytes;
         int32_t* sortedSlots = reinterpret_cast<int32_t*>(cursor); cursor += sortedBytes;
-        int4* dnTiles = useSplitMxfp4Tc ? reinterpret_cast<int4*>(cursor) : nullptr; cursor += dnTilesBytes;
-        int32_t* dnTileCount = useSplitMxfp4Tc ? reinterpret_cast<int32_t*>(cursor) : nullptr; cursor += dnCountBytes;
+        int4* dnTiles = useCompactTiles ? reinterpret_cast<int4*>(cursor) : nullptr; cursor += dnTilesBytes;
+        int32_t* dnTileCount = useCompactTiles ? reinterpret_cast<int32_t*>(cursor) : nullptr; cursor += dnCountBytes;
         float* outF32 = outNeedsF32Temp ? reinterpret_cast<float*>(cursor) : reinterpret_cast<float*>(outBuf);
 
         (void)cudaMemsetAsync(expertCounts, 0, static_cast<size_t>(numExperts) * sizeof(int32_t), stream);
@@ -2178,7 +2196,7 @@ void moeIndexedFfn(LaunchContext* context,
         moeGroupPrefixSumKernel<<<1, 1, 0, stream>>>(
             expertCounts, expertOffsets, expertCursors, static_cast<int>(numExperts),
             nullptr, nullptr, 0,
-            dnTiles, dnTileCount, useSplitMxfp4Tc ? dnTileM : 0);
+            dnTiles, dnTileCount, useCompactTiles ? dnTileM : 0);
         moeGroupScatterKernel<<<slotBlocks, 256, 0, stream>>>(
             idxBuf, idxIsInt64, expertCursors, sortedSlots, totalSlots, numExperts);
 
@@ -2187,17 +2205,17 @@ void moeIndexedFfn(LaunchContext* context,
             const uint8_t* wDownScalePtr = reinterpret_cast<const uint8_t*>(wDownScale->specialBuffer());
             if (useGroupedVerifyMxfp4) {
                 const dim3 upGrid(static_cast<unsigned int>((hExp + MOE_FFN_WARPS * 4 - 1) / (MOE_FFN_WARPS * 4)),
-                                  static_cast<unsigned int>(numExperts));
+                                  static_cast<unsigned int>(maxDnTiles));
                 moeGroupedUpActMxfp4VerifyKernel<<<upGrid, MOE_FFN_THREADS, 0, stream>>>(
                     xBuf, xTypeCode,
                     reinterpret_cast<const uint8_t*>(wUpBuf), wUpScalePtr,
-                    expertOffsets, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale);
-                const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS - 1) / MOE_FFN_WARPS),
-                                  static_cast<unsigned int>(numExperts));
+                    dnTiles, dnTileCount, sortedSlots, inter, dIn, hExp, topK, actKind, clampScale);
+                const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS * 2 - 1) / (MOE_FFN_WARPS * 2)),
+                                  static_cast<unsigned int>(maxDnTiles));
                 moeGroupedDownAccumMxfp4VerifyKernel<<<dnGrid, MOE_FFN_THREADS, 0, stream>>>(
                     inter,
                     reinterpret_cast<const uint8_t*>(wDownBuf), wDownScalePtr,
-                    wgtBuf, wgtTypeCode, expertOffsets, sortedSlots, outF32, dIn, hExp, topK);
+                    wgtBuf, wgtTypeCode, dnTiles, dnTileCount, sortedSlots, outF32, dIn, hExp, topK);
             } else if (useSplitMxfp4Tc) {
                 launchMoeGroupedSplitMxfp4TcPrefill_(
                     stream, xBuf, xTypeCode,
@@ -6597,9 +6615,11 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedDownNvfp4VerifyKe
     }
 }
 
-// Fast T>16 Prefill BF16 m16n8k16 Tensor Core Grouped GateUp (256-K staged NVFP4, 21.5 KB SMEM -> 4 CTAs/SM!)
-// Works for dIn % 256 == 0 (e.g. Qwen4 D=2048) and both SwiGLU (actKind==3) and 1-proj (actKind<=2).
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4TcKernel(
+// Round 180: Fast T>16 Prefill BF16 m16n8k16 Tensor Core Grouped GateUp.
+// - Direct 128-thread coalesced LDG.128 + LDG.16 dequant straight into sB (0 sRawW/sRawS SMEM bounce, 4x warp efficiency!)
+// - Holds sA[64][128] (16 KB) + sB[32][128] (8 KB) + sToks (0.5 KB) = 25,088 B -> 4 CTAs/SM on sm_89/sm_121!
+// - Loads sA ONCE for BOTH Gate & Up, and loads/dequants wGate/wUp ONCE per 64 tokens (2-4x fewer weight reads & 2x fewer activation reads!).
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedGateUpNvfp4TcKernel(
     const void* __restrict__ x, int xTypeCode,
     const uint8_t* __restrict__ wUp, const uint8_t* __restrict__ wUpScale,
     const float* __restrict__ wUpGlobal,
@@ -6611,11 +6631,10 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4TcKern
     int actKind, float clampScale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int kMaxM = 128;
-    __shared__ alignas(16) uint16_t sA[MOE_TC_BM][MOE_TC_HALF_BK];        //  8,192 B
+    constexpr int kChunkM = MOE_TC_BM * 2;                                // 64 tokens/pass
+    __shared__ alignas(16) uint16_t sA[kChunkM][MOE_TC_HALF_BK];          // 16,384 B
     __shared__ alignas(16) uint16_t sB[MOE_TC_BN][MOE_TC_HALF_BK];        //  8,192 B
-    __shared__ alignas(16) uint8_t sRawW[MOE_TC_BN][128];                 //  4,096 B (256 E2M1 weights/row)
-    __shared__ alignas(16) uint8_t sRawS[MOE_TC_BN][16];                  //    512 B (16 E4M3 scales/row)
-    __shared__ int32_t sToks[kMaxM];                                      //    512 B -> 21,504 B!
+    __shared__ int32_t sToks[kMaxM];                                      //    512 B -> 25,088 B (4 CTAs/SM!)
 
     const int ti = static_cast<int>(blockIdx.y);
     if (ti >= __ldg(upTileCount)) return;
@@ -6633,8 +6652,6 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4TcKern
     const int member = lane & 3;
     const int rInW = lane >> 4;
     const int l16 = lane & 15;
-    const int bLocal = l16 >> 1;   // 0..7 (8 blocks of 16 elems in 128 K)
-    const int sub = l16 & 1;       // 0..1 (2 uint32 = 8 bytes = 16 elems per block)
 
     const bool isSwiGlu = (actKind == 3);
     const LongType mUp = isSwiGlu ? (2 * hExp) : hExp;
@@ -6657,55 +6674,45 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4TcKern
     }
     __syncthreads();
 
-    auto stage256 = [&](LongType rowOffset, LongType kBase) {
-        const int rBase = warp * 8;
-        const LongType wOff = kBase >> 1;
-        const LongType sOff = kBase >> 4;
-        #pragma unroll
-        for (int ri = 0; ri < 8; ++ri) {
-            const LongType h = blockN + rBase + ri;
-            if (h < hExp) {
-                const LongType row = rowOffset + h;
-                if (lane < 8) {
-                    reinterpret_cast<uint4*>(sRawW[rBase + ri])[lane] =
-                        __ldg(reinterpret_cast<const uint4*>(wE + row * packedStride + wOff) + lane);
-                } else if (lane == 8) {
-                    *reinterpret_cast<uint4*>(sRawS[rBase + ri]) =
-                        __ldg(reinterpret_cast<const uint4*>(sE + row * scaleStride + sOff));
-                }
-            }
-        }
-        __syncwarp();
+    auto unpack8ToBf16 = [](uint32_t p4, float sc) -> uint4 {
+        const float2 f0 = moeDecodeE2m1Byte(p4 & 0xFFu);
+        const float2 f1 = moeDecodeE2m1Byte((p4 >> 8) & 0xFFu);
+        const float2 f2 = moeDecodeE2m1Byte((p4 >> 16) & 0xFFu);
+        const float2 f3 = moeDecodeE2m1Byte(p4 >> 24);
+        return make_uint4(
+            moePack2Bf16Bits(f0.x * sc, f0.y * sc),
+            moePack2Bf16Bits(f1.x * sc, f1.y * sc),
+            moePack2Bf16Bits(f2.x * sc, f2.y * sc),
+            moePack2Bf16Bits(f3.x * sc, f3.y * sc));
     };
 
-    auto dequant128 = [&](int sub128) {
-        const int rBase = warp * 8;
-        const int subWOff = sub128 * 64;
-        const int subSOff = sub128 * 8;
-        #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int r = rBase + step * 2 + rInW;
-            if (blockN + r < hExp) {
-                const uint32_t p4 = reinterpret_cast<const uint32_t*>(sRawW[r] + subWOff + (bLocal << 3))[sub];
-                const float sc = moeNvfp4E4M3ToFloat(sRawS[r][subSOff + bLocal]);
-                const float2 f0 = moeDecodeE2m1Byte(p4 & 0xFFu);
-                const float2 f1 = moeDecodeE2m1Byte((p4 >> 8) & 0xFFu);
-                const float2 f2 = moeDecodeE2m1Byte((p4 >> 16) & 0xFFu);
-                const float2 f3 = moeDecodeE2m1Byte(p4 >> 24);
-                reinterpret_cast<uint4*>(sB[r])[l16] = make_uint4(
-                    moePack2Bf16Bits(f0.x * sc, f0.y * sc),
-                    moePack2Bf16Bits(f1.x * sc, f1.y * sc),
-                    moePack2Bf16Bits(f2.x * sc, f2.y * sc),
-                    moePack2Bf16Bits(f3.x * sc, f3.y * sc));
-            } else {
-                reinterpret_cast<uint4*>(sB[r])[l16] = make_uint4(0u, 0u, 0u, 0u);
-            }
+    // All 128 threads participate: 4 threads per row, each thread reads 1 uint4 (32 E2M1 weights = 2 blocks) + 1 uint16 (2 scales).
+    auto dequant128Direct = [&](LongType rowOffset, LongType kOff) {
+        const int r = tid >> 2;      // 0..31
+        const int c4 = tid & 3;      // 0..3
+        uint4* dst4 = reinterpret_cast<uint4*>(sB[r]) + (c4 << 2);
+        const LongType h = blockN + r;
+        if (h < hExp) {
+            const LongType row = rowOffset + h;
+            const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wE + row * packedStride + (kOff >> 1)) + c4);
+            const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(sE + row * scaleStride + (kOff >> 4)) + c4);
+            const float sc0 = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
+            const float sc1 = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+            dst4[0] = unpack8ToBf16(w16.x, sc0);
+            dst4[1] = unpack8ToBf16(w16.y, sc0);
+            dst4[2] = unpack8ToBf16(w16.z, sc1);
+            dst4[3] = unpack8ToBf16(w16.w, sc1);
+        } else {
+            dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[2] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[3] = make_uint4(0u, 0u, 0u, 0u);
         }
     };
 
-    auto loadSA = [&](int rowOffM, int subValid, LongType kOff) {
-        for (int r = warp * 2 + rInW; r < MOE_TC_BM; r += 8) {
-            if (r < subValid) {
+    auto loadSA = [&](int rowOffM, int chunkValid, int rowsToFill, LongType kOff) {
+        for (int r = warp * 2 + rInW; r < rowsToFill; r += 8) {
+            if (r < chunkValid) {
                 const LongType tok = static_cast<LongType>(sToks[rowOffM + r]);
                 const LongType base = tok * dIn + kOff;
                 if (xTypeCode == 2) {
@@ -6725,11 +6732,11 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4TcKern
         }
     };
 
-    auto mma128Full = [&](float acc[2][4]) {
+    auto mma128Full = [&](float acc[2][4], int aRowBase) {
         #pragma unroll
         for (int k16 = 0; k16 < MOE_TC_HALF_BK; k16 += 16) {
             uint32_t a0, a1, a2, a3, b0, b1, b2, b3;
-            moeLdMatrixX4(a0, a1, a2, a3, &sA[aLdRowFull][k16 + aLdColOff]);
+            moeLdMatrixX4(a0, a1, a2, a3, &sA[aRowBase + aLdRowFull][k16 + aLdColOff]);
             moeLdMatrixX4(b0, b1, b2, b3, &sB[bLdRowFull][k16 + bLdColOff]);
             moeMmaM16N8K16Bf16(acc[0], a0, a1, a2, a3, b0, b1);
             moeMmaM16N8K16Bf16(acc[1], a0, a1, a2, a3, b2, b3);
@@ -6766,41 +6773,55 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4TcKern
         }
     };
 
-    for (int rowOffM = 0; rowOffM < validT; rowOffM += MOE_TC_BM) {
-        const int subValid = (validT - rowOffM < MOE_TC_BM) ? (validT - rowOffM) : MOE_TC_BM;
-        float accG[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        float accU[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        for (LongType kBase = 0; kBase < dIn; kBase += 256) {
-            stage256(0, kBase);
-            #pragma unroll 1
-            for (int s = 0; s < 2; ++s) {
-                const LongType kOff = kBase + s * MOE_TC_HALF_BK;
-                dequant128(s);
-                loadSA(rowOffM, subValid, kOff);
+    for (int chunkM = 0; chunkM < validT; chunkM += kChunkM) {
+        const int chunkValid = (validT - chunkM < kChunkM) ? (validT - chunkM) : kChunkM;
+        if (chunkValid <= MOE_TC_BM) {
+            float accG0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float accU0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            for (LongType kOff = 0; kOff < dIn; kOff += MOE_TC_HALF_BK) {
+                loadSA(chunkM, chunkValid, MOE_TC_BM, kOff);
+                dequant128Direct(0, kOff);
                 __syncthreads();
-                mma128Full(accG);
+                mma128Full(accG0, 0);
                 __syncthreads();
-            }
-            if (isSwiGlu) {
-                stage256(hExp, kBase);
-                #pragma unroll 1
-                for (int s = 0; s < 2; ++s) {
-                    const LongType kOff = kBase + s * MOE_TC_HALF_BK;
-                    dequant128(s);
-                    loadSA(rowOffM, subValid, kOff);
+                if (isSwiGlu) {
+                    dequant128Direct(hExp, kOff);
                     __syncthreads();
-                    mma128Full(accU);
+                    mma128Full(accU0, 0);
                     __syncthreads();
                 }
             }
+            storeOutTile(chunkM, chunkValid, accG0, accU0);
+        } else {
+            float accG0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float accG1[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float accU0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            float accU1[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+            for (LongType kOff = 0; kOff < dIn; kOff += MOE_TC_HALF_BK) {
+                loadSA(chunkM, chunkValid, kChunkM, kOff);
+                dequant128Direct(0, kOff);
+                __syncthreads();
+                mma128Full(accG0, 0);
+                mma128Full(accG1, MOE_TC_BM);
+                __syncthreads();
+                if (isSwiGlu) {
+                    dequant128Direct(hExp, kOff);
+                    __syncthreads();
+                    mma128Full(accU0, 0);
+                    mma128Full(accU1, MOE_TC_BM);
+                    __syncthreads();
+                }
+            }
+            storeOutTile(chunkM, MOE_TC_BM, accG0, accU0);
+            storeOutTile(chunkM + MOE_TC_BM, chunkValid - MOE_TC_BM, accG1, accU1);
         }
-        storeOutTile(rowOffM, subValid, accG, accU);
     }
 #endif
 }
 
-// Fast T>16 Prefill BF16 m16n8k16 Tensor Core Grouped Down (256-K staged NVFP4, 22 KB SMEM -> 4 CTAs/SM!)
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownNvfp4TcKernel(
+// Round 180: Fast T>16 Prefill BF16 m16n8k16 Tensor Core Grouped Down.
+// Direct 128-thread coalesced LDG.128 + LDG.16 dequant straight into sB (17.4 KB SMEM -> 4+ CTAs/SM, 0 sRawW/sRawS!).
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedDownNvfp4TcKernel(
     const void* __restrict__ interBf16,
     const uint8_t* __restrict__ wDown, const uint8_t* __restrict__ wDownScale,
     const float* __restrict__ wDownGlobal,
@@ -6814,10 +6835,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownNvfp4TcKernel
     constexpr int kMaxM = 128;
     __shared__ alignas(16) uint16_t sA[MOE_TC_BM][MOE_TC_HALF_BK];        //  8,192 B
     __shared__ alignas(16) uint16_t sB[MOE_TC_BN][MOE_TC_HALF_BK];        //  8,192 B
-    __shared__ alignas(16) uint8_t sRawW[MOE_TC_BN][128];                 //  4,096 B
-    __shared__ alignas(16) uint8_t sRawS[MOE_TC_BN][16];                  //    512 B
     __shared__ int32_t sToks[kMaxM];                                      //    512 B
-    __shared__ float sWgts[kMaxM];                                        //    512 B -> 22,016 B!
+    __shared__ float sWgts[kMaxM];                                        //    512 B -> 17,408 B (5+ CTAs/SM!)
 
     const int ti = static_cast<int>(swapGrid ? blockIdx.x : blockIdx.y);
     if (ti >= __ldg(dnTileCount)) return;
@@ -6835,8 +6854,6 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownNvfp4TcKernel
     const int member = lane & 3;
     const int rInW = lane >> 4;
     const int l16 = lane & 15;
-    const int bLocal = l16 >> 1;
-    const int sub = l16 & 1;
 
     const LongType blockN = static_cast<LongType>(swapGrid ? blockIdx.y : blockIdx.x) * MOE_TC_BN;
     const LongType packedStride = hExp >> 1;
@@ -6857,48 +6874,37 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownNvfp4TcKernel
     }
     __syncthreads();
 
-    auto stage256 = [&](LongType hBase) {
-        const int rBase = warp * 8;
-        const LongType wOff = hBase >> 1;
-        const LongType sOff = hBase >> 4;
-        #pragma unroll
-        for (int ri = 0; ri < 8; ++ri) {
-            const LongType d = blockN + rBase + ri;
-            if (d < dIn) {
-                if (lane < 8) {
-                    reinterpret_cast<uint4*>(sRawW[rBase + ri])[lane] =
-                        __ldg(reinterpret_cast<const uint4*>(wE + d * packedStride + wOff) + lane);
-                } else if (lane == 8) {
-                    *reinterpret_cast<uint4*>(sRawS[rBase + ri]) =
-                        __ldg(reinterpret_cast<const uint4*>(sE + d * scaleStride + sOff));
-                }
-            }
-        }
-        __syncwarp();
+    auto unpack8ToBf16 = [](uint32_t p4, float sc) -> uint4 {
+        const float2 f0 = moeDecodeE2m1Byte(p4 & 0xFFu);
+        const float2 f1 = moeDecodeE2m1Byte((p4 >> 8) & 0xFFu);
+        const float2 f2 = moeDecodeE2m1Byte((p4 >> 16) & 0xFFu);
+        const float2 f3 = moeDecodeE2m1Byte(p4 >> 24);
+        return make_uint4(
+            moePack2Bf16Bits(f0.x * sc, f0.y * sc),
+            moePack2Bf16Bits(f1.x * sc, f1.y * sc),
+            moePack2Bf16Bits(f2.x * sc, f2.y * sc),
+            moePack2Bf16Bits(f3.x * sc, f3.y * sc));
     };
 
-    auto dequant128 = [&](int sub128) {
-        const int rBase = warp * 8;
-        const int subWOff = sub128 * 64;
-        const int subSOff = sub128 * 8;
-        #pragma unroll
-        for (int step = 0; step < 4; ++step) {
-            const int r = rBase + step * 2 + rInW;
-            if (blockN + r < dIn) {
-                const uint32_t p4 = reinterpret_cast<const uint32_t*>(sRawW[r] + subWOff + (bLocal << 3))[sub];
-                const float sc = moeNvfp4E4M3ToFloat(sRawS[r][subSOff + bLocal]);
-                const float2 f0 = moeDecodeE2m1Byte(p4 & 0xFFu);
-                const float2 f1 = moeDecodeE2m1Byte((p4 >> 8) & 0xFFu);
-                const float2 f2 = moeDecodeE2m1Byte((p4 >> 16) & 0xFFu);
-                const float2 f3 = moeDecodeE2m1Byte(p4 >> 24);
-                reinterpret_cast<uint4*>(sB[r])[l16] = make_uint4(
-                    moePack2Bf16Bits(f0.x * sc, f0.y * sc),
-                    moePack2Bf16Bits(f1.x * sc, f1.y * sc),
-                    moePack2Bf16Bits(f2.x * sc, f2.y * sc),
-                    moePack2Bf16Bits(f3.x * sc, f3.y * sc));
-            } else {
-                reinterpret_cast<uint4*>(sB[r])[l16] = make_uint4(0u, 0u, 0u, 0u);
-            }
+    auto dequant128Direct = [&](LongType hOff) {
+        const int r = tid >> 2;      // 0..31
+        const int c4 = tid & 3;      // 0..3
+        uint4* dst4 = reinterpret_cast<uint4*>(sB[r]) + (c4 << 2);
+        const LongType d = blockN + r;
+        if (d < dIn) {
+            const uint4 w16 = __ldg(reinterpret_cast<const uint4*>(wE + d * packedStride + (hOff >> 1)) + c4);
+            const uint16_t s2 = __ldg(reinterpret_cast<const uint16_t*>(sE + d * scaleStride + (hOff >> 4)) + c4);
+            const float sc0 = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
+            const float sc1 = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+            dst4[0] = unpack8ToBf16(w16.x, sc0);
+            dst4[1] = unpack8ToBf16(w16.y, sc0);
+            dst4[2] = unpack8ToBf16(w16.z, sc1);
+            dst4[3] = unpack8ToBf16(w16.w, sc1);
+        } else {
+            dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[2] = make_uint4(0u, 0u, 0u, 0u);
+            dst4[3] = make_uint4(0u, 0u, 0u, 0u);
         }
     };
 
@@ -6945,41 +6951,32 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownNvfp4TcKernel
         }
     };
 
-    // Up to 4 sub-tiles of 32 tokens (128 tokens total), reusing sRawW/sRawS across all active sub-tiles!
+    // Up to 4 sub-tiles of 32 tokens (128 tokens total), reusing sB across all active sub-tiles!
     const int nSub = (validT + MOE_TC_BM - 1) / MOE_TC_BM;
     if (nSub == 1) {
         float acc0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-        for (LongType hBase = 0; hBase < hExp; hBase += 256) {
-            stage256(hBase);
-            #pragma unroll 1
-            for (int s = 0; s < 2; ++s) {
-                dequant128(s);
-                loadSA(0, validT, hBase + s * MOE_TC_HALF_BK);
-                __syncthreads();
-                mma128Full(acc0);
-                __syncthreads();
-            }
+        for (LongType hOff = 0; hOff < hExp; hOff += MOE_TC_HALF_BK) {
+            dequant128Direct(hOff);
+            loadSA(0, validT, hOff);
+            __syncthreads();
+            mma128Full(acc0);
+            __syncthreads();
         }
         storeFullTile(0, validT, acc0);
     } else if (nSub == 2) {
         float acc0[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
         float acc1[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
         const int sv1 = validT - MOE_TC_BM;
-        for (LongType hBase = 0; hBase < hExp; hBase += 256) {
-            stage256(hBase);
-            #pragma unroll 1
-            for (int s = 0; s < 2; ++s) {
-                const LongType hOff = hBase + s * MOE_TC_HALF_BK;
-                dequant128(s);
-                loadSA(0, MOE_TC_BM, hOff);
-                __syncthreads();
-                mma128Full(acc0);
-                __syncthreads();
-                loadSA(MOE_TC_BM, sv1, hOff);
-                __syncthreads();
-                mma128Full(acc1);
-                __syncthreads();
-            }
+        for (LongType hOff = 0; hOff < hExp; hOff += MOE_TC_HALF_BK) {
+            dequant128Direct(hOff);
+            loadSA(0, MOE_TC_BM, hOff);
+            __syncthreads();
+            mma128Full(acc0);
+            __syncthreads();
+            loadSA(MOE_TC_BM, sv1, hOff);
+            __syncthreads();
+            mma128Full(acc1);
+            __syncthreads();
         }
         storeFullTile(0, MOE_TC_BM, acc0);
         storeFullTile(MOE_TC_BM, sv1, acc1);
@@ -6991,30 +6988,25 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedDownNvfp4TcKernel
         const bool has3 = (validT > MOE_TC_BM * 3);
         const int sv2 = has3 ? MOE_TC_BM : (validT - MOE_TC_BM * 2);
         const int sv3 = has3 ? (validT - MOE_TC_BM * 3) : 0;
-        for (LongType hBase = 0; hBase < hExp; hBase += 256) {
-            stage256(hBase);
-            #pragma unroll 1
-            for (int s = 0; s < 2; ++s) {
-                const LongType hOff = hBase + s * MOE_TC_HALF_BK;
-                dequant128(s);
-                loadSA(0, MOE_TC_BM, hOff);
+        for (LongType hOff = 0; hOff < hExp; hOff += MOE_TC_HALF_BK) {
+            dequant128Direct(hOff);
+            loadSA(0, MOE_TC_BM, hOff);
+            __syncthreads();
+            mma128Full(acc0);
+            __syncthreads();
+            loadSA(MOE_TC_BM, MOE_TC_BM, hOff);
+            __syncthreads();
+            mma128Full(acc1);
+            __syncthreads();
+            loadSA(MOE_TC_BM * 2, sv2, hOff);
+            __syncthreads();
+            mma128Full(acc2);
+            __syncthreads();
+            if (has3) {
+                loadSA(MOE_TC_BM * 3, sv3, hOff);
                 __syncthreads();
-                mma128Full(acc0);
+                mma128Full(acc3);
                 __syncthreads();
-                loadSA(MOE_TC_BM, MOE_TC_BM, hOff);
-                __syncthreads();
-                mma128Full(acc1);
-                __syncthreads();
-                loadSA(MOE_TC_BM * 2, sv2, hOff);
-                __syncthreads();
-                mma128Full(acc2);
-                __syncthreads();
-                if (has3) {
-                    loadSA(MOE_TC_BM * 3, sv3, hOff);
-                    __syncthreads();
-                    mma128Full(acc3);
-                    __syncthreads();
-                }
             }
         }
         storeFullTile(0, MOE_TC_BM, acc0);

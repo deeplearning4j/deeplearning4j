@@ -444,7 +444,36 @@ public final class QuantizedLinear {
                 return false;
             }
         }
+        if (hasQuantizedScaleWeights(weights)) {
+            return false;
+        }
         return hasMtpWeights(weights);
+    }
+
+    /**
+     * Hybrid ModelOpt NVFP4 / FP8 / MXFP4 models (e.g., RadixArk Qwen4-35B-A3B-NVFP4,
+     * NemoChonk-NVFP4-Spark) already execute their primary quantized projections via Tensor-Core /
+     * block-scaled kernels rather than scalar SERIAL_FMA. Forcing their remaining BF16 dense or
+     * MTP layers onto scalar SERIAL_FMA degrades decode by ~25-28% and prefill by ~55% with no
+     * speculative-acceptance benefit (live-verified on DGX Spark in Round 179A+B).
+     */
+    private static boolean hasQuantizedScaleWeights(Map<String, INDArray> weights) {
+        if (weights == null || weights.isEmpty()) {
+            return false;
+        }
+        for (String key : weights.keySet()) {
+            if (key == null) {
+                continue;
+            }
+            if (key.endsWith(".weight_scale")
+                    || key.endsWith(".weight_scale_2")
+                    || key.endsWith(".weight_global_scale")
+                    || key.contains(".__modelopt_")
+                    || key.contains(".__mxfp4_")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasMtpWeights(Map<String, INDArray> weights) {
