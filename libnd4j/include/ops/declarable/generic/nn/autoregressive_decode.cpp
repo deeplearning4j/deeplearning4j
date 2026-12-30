@@ -536,6 +536,7 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
         double value = T_ARG(i);
         const bool pointerHalf = i >= repairStart + 1 && i <= repairStart + 4;
         const bool optionalIndex = i == repairStart + 9   // causal mask
+            || i == repairStart + 10                       // position offset (pruned on NoPE predictors)
             || i == repairStart + 11                       // cache position
             || i == repairStart + 14                       // key-cache input
             || i == repairStart + 15;                      // value-cache input
@@ -573,7 +574,8 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                        && decodeConfig.mtpRepairNumPlanOutputs > 0
                        && decodeConfig.mtpRepairInputIdsExtIdx >= 0
                        && decodeConfig.mtpRepairTargetHiddenExtIdx >= 0
-                       && decodeConfig.mtpRepairPositionOffsetExtIdx >= 0
+                       && decodeConfig.mtpRepairPositionOffsetExtIdx >= -1
+                       && decodeConfig.mtpRepairPositionOffsetExtIdx < decodeConfig.mtpRepairNumPlanExternalInputs
                        && decodeConfig.mtpRepairKeyOutputIdx >= 0
                        && decodeConfig.mtpRepairValueOutputIdx >= 0,
                    0, "autoregressive_decode: invalid MTP repair plan metadata");
@@ -593,6 +595,7 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
         double value = T_ARG(i);
         const bool pointerHalf = i >= batchRepairStart + 1 && i <= batchRepairStart + 4;
         const bool optionalIndex = i == batchRepairStart + 9
+            || i == batchRepairStart + 10
             || i == batchRepairStart + 11
             || i == batchRepairStart + 14
             || i == batchRepairStart + 15;
@@ -633,8 +636,6 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                        && decodeConfig.mtpRepairBatchInputIdsExtIdx < decodeConfig.mtpRepairBatchNumPlanExternalInputs
                        && decodeConfig.mtpRepairBatchTargetHiddenExtIdx >= 0
                        && decodeConfig.mtpRepairBatchTargetHiddenExtIdx < decodeConfig.mtpRepairBatchNumPlanExternalInputs
-                       && decodeConfig.mtpRepairBatchPositionOffsetExtIdx >= 0
-                       && decodeConfig.mtpRepairBatchPositionOffsetExtIdx < decodeConfig.mtpRepairBatchNumPlanExternalInputs
                        && decodeConfig.mtpRepairBatchKeyOutputIdx >= 0
                        && decodeConfig.mtpRepairBatchKeyOutputIdx < decodeConfig.mtpRepairBatchNumPlanOutputs
                        && decodeConfig.mtpRepairBatchValueOutputIdx >= 0
@@ -645,6 +646,7 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
         return idx == -1 || (idx >= 0 && idx < decodeConfig.mtpRepairBatchNumPlanExternalInputs);
       };
       REQUIRE_TRUE(optionalBatchIdxValid(decodeConfig.mtpRepairBatchCausalMaskExtIdx)
+                       && optionalBatchIdxValid(decodeConfig.mtpRepairBatchPositionOffsetExtIdx)
                        && optionalBatchIdxValid(decodeConfig.mtpRepairBatchCachePositionExtIdx)
                        && optionalBatchIdxValid(decodeConfig.mtpRepairBatchKvInputExtIndices[0])
                        && optionalBatchIdxValid(decodeConfig.mtpRepairBatchKvInputExtIndices[1]),
@@ -754,9 +756,6 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                        && decodeConfig.mtpRepairBatchTargetHiddenExtIdx >= 0
                        && decodeConfig.mtpRepairBatchTargetHiddenExtIdx
                            < decodeConfig.mtpRepairBatchNumPlanExternalInputs
-                       && decodeConfig.mtpRepairBatchPositionOffsetExtIdx >= 0
-                       && decodeConfig.mtpRepairBatchPositionOffsetExtIdx
-                           < decodeConfig.mtpRepairBatchNumPlanExternalInputs
                        && decodeConfig.mtpRepairBatchKeyOutputIdx >= 0
                        && decodeConfig.mtpRepairBatchKeyOutputIdx
                            < decodeConfig.mtpRepairBatchNumPlanOutputs
@@ -771,6 +770,7 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
         return idx == -1 || (idx >= 0 && idx < numBatchPlanInputs);
       };
       REQUIRE_TRUE(batchOptionalIdxValid(decodeConfig.mtpRepairBatchCausalMaskExtIdx)
+                       && batchOptionalIdxValid(decodeConfig.mtpRepairBatchPositionOffsetExtIdx)
                        && batchOptionalIdxValid(decodeConfig.mtpRepairBatchCachePositionExtIdx)
                        && batchOptionalIdxValid(decodeConfig.mtpRepairBatchKvInputExtIndices[0])
                        && batchOptionalIdxValid(decodeConfig.mtpRepairBatchKvInputExtIndices[1]),

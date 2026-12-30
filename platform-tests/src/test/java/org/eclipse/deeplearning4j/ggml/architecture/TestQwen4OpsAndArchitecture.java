@@ -3684,4 +3684,99 @@ public class TestQwen4OpsAndArchitecture {
             }
         }
     }
+
+    @Test
+    @DisplayName("Round 178d: Split-scale NVFP4 moe_indexed_ffn with >1MB FLOAT8 scales survives GraphOptimizer + SDZ save/load + DSP CUDA")
+    void testRound178dSplitScaleNvfp4Float8SdzRoundTripAndOptimizer() throws Exception {
+        // Use >1MB FLOAT8 scale tensors so SDZSerializer takes the appended-shard path (exact Qwen4-35B-A3B-NVFP4 path).
+        int E = 32, D = 512, H = 512, T = 4, K = 4; // sUp: [32, 1024, 32] = 1,048,576 bytes (1 MB!)
+        byte[] wUpBytes = new byte[E * 2 * H * (D / 2)];
+        byte[] sUpBytes = new byte[E * 2 * H * (D / 16)];
+        byte[] wDnBytes = new byte[E * D * (H / 2)];
+        byte[] sDnBytes = new byte[E * D * (H / 16)];
+        java.util.Arrays.fill(wUpBytes, (byte) 0x22); // E2M1 1.0 + 1.0
+        java.util.Arrays.fill(sUpBytes, (byte) 0x38); // E4M3 1.0
+        java.util.Arrays.fill(wDnBytes, (byte) 0x22);
+        java.util.Arrays.fill(sDnBytes, (byte) 0x38);
+
+        INDArray wUp = unsignedByteArray(wUpBytes, E, 2 * H, D / 2);
+        INDArray wDn = unsignedByteArray(wDnBytes, E, D, H / 2);
+        INDArray sUp = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{E, 2 * H, D / 16}, 'c');
+        INDArray sDn = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{E, D, H / 16}, 'c');
+        new org.bytedeco.javacpp.BytePointer(sUp.data().pointer()).capacity(sUpBytes.length).put(sUpBytes);
+        new org.bytedeco.javacpp.BytePointer(sDn.data().pointer()).capacity(sDnBytes.length).put(sDnBytes);
+        Nd4j.getAffinityManager().tagLocation(sUp, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(sDn, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+        INDArray gUp = Nd4j.ones(DataType.FLOAT, E, 2).muli(0.01f);
+        INDArray gDn = Nd4j.ones(DataType.FLOAT, E).muli(0.01f);
+
+        SameDiff sd = SameDiff.create();
+        SDVariable xVar = sd.placeHolder("x", DataType.BFLOAT16, 1, T, D);
+        SDVariable idxVar = sd.placeHolder("idx", DataType.INT64, 1, T, K);
+        SDVariable wgtVar = sd.placeHolder("wgt", DataType.FLOAT, 1, T, K);
+        SDVariable outVar = org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.nvfp4(
+                sd, xVar,
+                sd.var("model.layers.0.mlp.gate_up_exps.weight", wUp),
+                sd.var("model.layers.0.mlp.down_exps.weight", wDn),
+                idxVar, wgtVar,
+                sd.var("model.layers.0.mlp.gate_up_exps.weight_scale", sUp),
+                sd.var("model.layers.0.mlp.down_exps.weight_scale", sDn),
+                sd.var("model.layers.0.mlp.gate_up_exps.weight_scale_2", gUp),
+                sd.var("model.layers.0.mlp.down_exps.weight_scale_2", gDn),
+                org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_SWIGLU, 0.0f, false).outputVariable();
+        outVar = sd.updateVariableNameAndReference(outVar, "moe_out");
+        sd.setOutputs(java.util.Collections.singletonList("moe_out"));
+
+        // Stage 1: GraphOptimizer.optimizeInPlace (like StagedConvertMain)
+        SameDiff opt = org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimizeInPlace(
+                sd, java.util.Collections.singletonList("moe_out"));
+        assertEquals(DataType.FLOAT8, opt.getArrForVarName("model.layers.0.mlp.gate_up_exps.weight_scale").dataType(),
+                "After StagedConvert GraphOptimizer, weight_scale must stay FLOAT8");
+
+        java.nio.file.Path tmpDir = java.nio.file.Files.createTempDirectory("r178d_nvfp4_sdz_");
+        java.io.File sdzFile = tmpDir.resolve("test_nvfp4.sdz").toFile();
+        try {
+            org.nd4j.autodiff.samediff.serde.SDZSerializer.save(opt, sdzFile, false, java.util.Collections.emptyMap());
+            opt.close();
+
+            // Stage 2: SDZSerializer.load (like model-serving) + second GraphOptimizer.optimizeInPlace (like GenerationPipeline)
+            try (SameDiff loaded = org.nd4j.autodiff.samediff.serde.SDZSerializer.load(sdzFile, false)) {
+                INDArray loadedScale = loaded.getArrForVarName("model.layers.0.mlp.gate_up_exps.weight_scale");
+                assertNotNull(loadedScale, "loaded weight_scale");
+                assertEquals(DataType.FLOAT8, loadedScale.dataType(),
+                        "After SDZSerializer.load, weight_scale must be FLOAT8, got " + loadedScale.dataType());
+                INDArray loadedDnScale = loaded.getArrForVarName("model.layers.0.mlp.down_exps.weight_scale");
+                assertEquals(DataType.FLOAT8, loadedDnScale.dataType(),
+                        "After SDZSerializer.load, down weight_scale must be FLOAT8, got " + loadedDnScale.dataType());
+
+                SameDiff loadedOpt = org.nd4j.autodiff.samediff.optimize.GraphOptimizer.optimizeInPlace(
+                        loaded, java.util.Collections.singletonList("moe_out"));
+                assertEquals(DataType.FLOAT8,
+                        loadedOpt.getArrForVarName("model.layers.0.mlp.gate_up_exps.weight_scale").dataType(),
+                        "After second GraphOptimizer.optimizeInPlace, weight_scale must stay FLOAT8");
+
+                INDArray xIn = Nd4j.ones(DataType.BFLOAT16, 1, T, D).muli(0.25f);
+                long[] idxData = new long[T * K];
+                float[] wgtData = new float[T * K];
+                for (int t = 0; t < T; t++) {
+                    for (int k = 0; k < K; k++) {
+                        idxData[t * K + k] = (t + k) % E;
+                        wgtData[t * K + k] = 1.0f / K;
+                    }
+                }
+                java.util.Map<String, INDArray> ph = new java.util.HashMap<>();
+                ph.put("x", xIn);
+                ph.put("idx", Nd4j.createFromArray(idxData).reshape('c', 1, T, K));
+                ph.put("wgt", Nd4j.createFromArray(wgtData).reshape('c', 1, T, K));
+                INDArray out = loadedOpt.output(ph, "moe_out").get("moe_out");
+                assertNotNull(out);
+                assertFalse(out.isNaN().any(), "SDZ round-trip NVFP4 MoE output must not be NaN");
+                assertTrue(out.castTo(DataType.FLOAT).amaxNumber().doubleValue() > 0.0,
+                        "SDZ round-trip NVFP4 MoE output must be positive");
+            }
+        } finally {
+            sdzFile.delete();
+            java.nio.file.Files.deleteIfExists(tmpDir);
+        }
+    }
 }

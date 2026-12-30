@@ -31,6 +31,8 @@ import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.autodiff.samediff.optimize.debug.OptimizationDebugger;
 import org.nd4j.autodiff.samediff.optimize.optimizations.*;
 import org.nd4j.common.config.ND4JSystemProperties;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.Merge;
 import org.nd4j.linalg.api.ops.impl.controlflow.compat.Switch;
 
@@ -212,7 +214,7 @@ public class GraphOptimizer {
         String firstPackedOpType = null;
         if (!allowPacked) {
             for (SameDiffOp op : graph.getOps().values()) {
-                if (op.getOp() != null && isRuntimeQuantizedPackedOp(op.getOp().opName())) {
+                if (op.getOp() != null && isRuntimeQuantizedPackedOp(graph, op)) {
                     hasPacked = true;
                     firstPackedOpName = op.getName();
                     firstPackedOpType = op.getOp().opName();
@@ -823,11 +825,31 @@ public class GraphOptimizer {
         return clone;
     }
 
-    private static boolean isRuntimeQuantizedPackedOp(String opName) {
-        return "ggml_qmatmul".equals(opName)
+    private static boolean isRuntimeQuantizedPackedOp(SameDiff graph, SameDiffOp op) {
+        String opName = op.getOp().opName();
+        if ("ggml_qmatmul".equals(opName)
                 || "mlx_affine_linear".equals(opName)
                 || "modelopt_nvfp4_linear".equals(opName)
-                || "modelopt_fp8_linear".equals(opName);
+                || "modelopt_fp8_linear".equals(opName)) {
+            return true;
+        }
+        if ("moe_indexed_ffn".equals(opName)) {
+            List<String> inputs = op.getInputsToOp();
+            if (inputs != null) {
+                for (int i = 1; i <= 2 && i < inputs.size(); i++) {
+                    String inName = inputs.get(i);
+                    SDVariable v = graph.getVariable(inName);
+                    if (v != null && v.dataType() == DataType.UINT8) {
+                        return true;
+                    }
+                    INDArray arr = graph.getArrForVarName(inName);
+                    if (arr != null && arr.dataType() == DataType.UINT8) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     /**

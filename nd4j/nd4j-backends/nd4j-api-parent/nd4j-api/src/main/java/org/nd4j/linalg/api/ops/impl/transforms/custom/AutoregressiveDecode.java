@@ -1429,7 +1429,7 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         }
         if (numPlanExternalInputs <= 0 || numPlanOutputs <= 0
                 || inputIdsExtIdx < 0 || targetHiddenExtIdx < 0
-                || positionOffsetExtIdx < 0
+                || positionOffsetExtIdx < -1 || positionOffsetExtIdx >= numPlanExternalInputs
                 || keyOutputIdx < 0 || valueOutputIdx < 0) {
             throw new IllegalArgumentException("MTP repair metadata is incomplete");
         }
@@ -1499,15 +1499,16 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         }
         if (numPlanExternalInputs <= 0 || numPlanOutputs <= 0
                 || inputIdsExtIdx < 0 || targetHiddenExtIdx < 0
-                || positionOffsetExtIdx < 0 || keyOutputIdx < 0 || valueOutputIdx < 0) {
+                || keyOutputIdx < 0 || valueOutputIdx < 0) {
             throw new IllegalArgumentException("Batched MTP repair metadata is incomplete");
         }
-        // K/V-only pruning legitimately removes the attention mask, cache
-        // position, and past-K/V graph inputs; -1 marks an absent binding.
-        // Required ids/hidden/position/output mappings stay mandatory above.
-        if (causalMaskExtIdx < -1 || cachePositionExtIdx < -1
+        // K/V-only pruning legitimately removes the attention mask, position offset
+        // (NoPE predictors such as NemoChonk), cache position, and past-K/V graph inputs;
+        // -1 marks an absent binding. Required ids/hidden/output mappings stay mandatory above.
+        if (causalMaskExtIdx < -1 || positionOffsetExtIdx < -1 || cachePositionExtIdx < -1
                 || keyInputExtIdx < -1 || valueInputExtIdx < -1
                 || causalMaskExtIdx >= numPlanExternalInputs
+                || positionOffsetExtIdx >= numPlanExternalInputs
                 || cachePositionExtIdx >= numPlanExternalInputs
                 || keyInputExtIdx >= numPlanExternalInputs
                 || valueInputExtIdx >= numPlanExternalInputs) {
