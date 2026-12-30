@@ -10742,8 +10742,10 @@ public class GenerationPipeline implements AutoCloseable {
         prepared.repairKeyOutputIdx = repairOutputsRequested.indexOf(MTP_KEY_STATES_NAME);
         prepared.repairValueOutputIdx = repairOutputsRequested.indexOf(MTP_VALUE_STATES_NAME);
         prepared.repairQsaKRawOutputIdx = mtpQsaKRawName != null ? repairOutputsRequested.indexOf(mtpQsaKRawName) : -1;
+        // Position offset is also optional for NoPE MTP predictors (e.g. NemoChonk) whose
+        // K/V projections and pre-RoPE indexer keys do not depend on mtp_position_offset.
         if (prepared.repairInputIdsExtIdx < 0 || prepared.repairTargetHiddenExtIdx < 0
-                || prepared.repairPositionOffsetExtIdx < 0
+                || prepared.repairPositionOffsetExtIdx < -1
                 || prepared.repairKeyOutputIdx < 0 || prepared.repairValueOutputIdx < 0) {
             throw new IllegalStateException("MTP K/V repair plan has unresolved input/output indices: "
                     + "ids=" + prepared.repairInputIdsExtIdx
@@ -10910,7 +10912,7 @@ public class GenerationPipeline implements AutoCloseable {
             // binding; anything below -1 fails.
             if (prepared.repairBatchInputIdsExtIdx < 0
                     || prepared.repairBatchTargetHiddenExtIdx < 0
-                    || prepared.repairBatchPositionOffsetExtIdx < 0
+                    || prepared.repairBatchPositionOffsetExtIdx < -1
                     || prepared.repairBatchKeyOutputIdx < 0
                     || prepared.repairBatchValueOutputIdx < 0
                     || prepared.repairBatchCausalMaskExtIdx < -1
