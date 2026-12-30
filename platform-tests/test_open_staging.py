@@ -401,6 +401,58 @@ class OpenStagingTests(unittest.TestCase):
             self.assertEqual(1, summary["artifactCount"])
             self.assertEqual(["linux-x86_64"], summary["artifacts"]["nd4j-cuda-12.9"]["classifiers"])
 
+    def test_status_treats_post_publish_archived_purls_as_normal_and_flags_stub_jars(self):
+        archived_portal = {
+            "deploymentId": "dep-pub",
+            "deploymentName": "org.eclipse.deeplearning4j (via OSSRH Staging API)",
+            "deploymentState": "PUBLISHED",
+            "purls": [],
+            "errors": {"common": ["Deployment components info not found"]},
+        }
+        self.assertTrue(ossrh._is_post_publish_archived_info(archived_portal))
+        report = {
+            "stagingProfileId": PROFILE,
+            "repositories": [{
+                "repositoryId": REPO,
+                "state": "closed",
+                "transitioning": False,
+                "portalDeploymentId": "dep-pub",
+                "warnings": [],
+                "portal": archived_portal,
+            }],
+            "releaseCentralMatrix": {
+                "version": "1.0.0-rewrite-alpha",
+                "total": 2,
+                "live": 1,
+                "stub": 1,
+                "missing": 0,
+                "rows": [
+                    {"lane": "Core Java", "artifactId": "nd4j-api", "classifier": "(main)", "httpStatus": 200, "bytes": 1000000, "live": True, "stubWarning": False},
+                    {"lane": "Tokenizers", "artifactId": "tokenizers-native", "classifier": "linux-x86_64", "httpStatus": 200, "bytes": 4582, "live": True, "stubWarning": True},
+                ],
+            },
+        }
+        md = ossrh.render_status_markdown(report)
+        self.assertNotIn("validation error", md)
+        self.assertIn("archived (published)", md)
+        self.assertIn("STUB (<64KB!)", md)
+
+    def test_prune_excluded_artifacts_removes_only_stub_tokenizers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for aid in ("nd4j-api", "libtokenizers", "tokenizers-native", "tokenizers-native-preset"):
+                d = root / "org/eclipse/deeplearning4j" / aid / "1.0.0-rewrite-alpha"
+                d.mkdir(parents=True)
+                (d / f"{aid}-1.0.0-rewrite-alpha.pom").write_text("<project/>")
+            removed = ossrh.prune_excluded_artifacts(
+                root, ["libtokenizers", "tokenizers-native", "tokenizers-native-preset"]
+            )
+            self.assertEqual(["libtokenizers", "tokenizers-native", "tokenizers-native-preset"], removed)
+            self.assertTrue((root / "org/eclipse/deeplearning4j/nd4j-api").is_dir())
+            self.assertFalse((root / "org/eclipse/deeplearning4j/tokenizers-native").exists())
+        java_wf = (WORKFLOWS / "java-hotfix-release.yml").read_text()
+        self.assertIn("--exclude-artifacts libtokenizers,tokenizers-native-preset,tokenizers-native", java_wf)
+
     def test_close_repository_uses_nexus_bulk_close_and_never_promotes(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "close.json"

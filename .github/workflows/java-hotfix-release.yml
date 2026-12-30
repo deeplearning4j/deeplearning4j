@@ -338,6 +338,7 @@ jobs:
           python3 release/central/ossrh.py upload \
             --repository "${GITHUB_WORKSPACE}/.java-release-repository" \
             --java-log java-release-build.log --version "${RELEASE_VERSION}" \
+            --exclude-artifacts libtokenizers,tokenizers-native-preset,tokenizers-native \
             --receipt java-open-staging.json 2>&1 | tee java-open-staging.log
 
       - name: Verify published snapshot POM closure

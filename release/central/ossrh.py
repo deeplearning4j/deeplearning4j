@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -263,6 +264,99 @@ def _classify_purls(purls):
     return {"javaModules": sorted(java_mods), "nativeModules": sorted(native_mods), "other": sorted(other)}
 
 
+def _is_post_publish_archived_info(portal):
+    if not isinstance(portal, dict):
+        return False
+    if portal.get("deploymentState") != "PUBLISHED":
+        return False
+    errors = portal.get("errors")
+    return errors == {"common": ["Deployment components info not found"]}
+
+
+def _head_url(url, timeout=15):
+    opener = build_opener()
+    try:
+        with opener.open(Request(url, method="HEAD"), timeout=timeout) as resp:
+            length_hdr = resp.headers.get("Content-Length") if resp.headers else None
+            return getattr(resp, "status", 200), (int(length_hdr) if length_hdr and length_hdr.isdigit() else None)
+    except HTTPError as exc:
+        return exc.code, None
+    except (URLError, TimeoutError, OSError):
+        return 0, None
+
+
+RELEASE_PROGRESS_PROBES = (
+    ("Core Java & Parents", "deeplearning4j", "pom", None),
+    ("Core Java & Parents", "nd4j-api", "jar", None),
+    ("Core Java & Parents", "deeplearning4j-core", "jar", None),
+    ("Core Java & Parents", "samediff-llm", "jar", None),
+    ("Core Java & Parents", "samediff-vlm", "jar", None),
+    ("Tokenizers (native)", "libtokenizers", "jar", "linux-x86_64"),
+    ("Tokenizers (native)", "tokenizers-native", "jar", "linux-x86_64"),
+    ("CPU Native", "nd4j-native", "jar", "linux-x86_64"),
+    ("CPU Native", "nd4j-native", "jar", "windows-x86_64"),
+    ("CPU Native", "nd4j-native", "jar", "macosx-arm64"),
+    ("Vulkan", "nd4j-vulkan", "jar", "linux-x86_64"),
+    ("TPU", "nd4j-tpu", "jar", "linux-x86_64"),
+    ("Hexagon", "nd4j-hexagon", "jar", "linux-x86_64"),
+    ("Mobile SDX", "nd4j-sdx", "aar", "android-arm64-vulkan"),
+    ("Mobile SDX", "sdx-aot", "pom", None),
+    ("CUDA 12.6", "nd4j-cuda-12.6", "jar", "linux-x86_64"),
+    ("CUDA 12.6", "nd4j-cuda-12.6", "jar", "windows-x86_64"),
+    ("CUDA 12.9", "nd4j-cuda-12.9", "jar", "linux-x86_64"),
+    ("CUDA 12.9", "nd4j-cuda-12.9", "jar", "windows-x86_64"),
+    ("CUDA 13.1", "nd4j-cuda-13.1", "jar", "linux-x86_64"),
+    ("CUDA 13.1", "nd4j-cuda-13.1", "jar", "windows-x86_64"),
+    ("CUDA 13.5", "nd4j-cuda-13.5", "jar", "windows-arm64"),
+    ("ZLUDA ROCm", "nd4j-zluda-12.9", "jar", "linux-x86_64-rocm-7.2.4"),
+)
+
+
+def check_release_version_on_central(version, group_id="org.eclipse.deeplearning4j", timeout=15):
+    """Probe repo1.maven.org for live availability & native payload sizes for a release version."""
+    group_path = group_id.replace(".", "/")
+    rows = []
+    live_count = 0
+    stub_count = 0
+    for lane, artifact_id, ext, classifier in RELEASE_PROGRESS_PROBES:
+        suffix = f"-{classifier}.{ext}" if classifier else f".{ext}"
+        filename = f"{artifact_id}-{version}{suffix}"
+        url = f"{MAVEN_CENTRAL_REPO_URL}/{group_path}/{artifact_id}/{version}/{filename}"
+        code, content_length = _head_url(url, timeout=timeout)
+        is_live = code == 200
+        # Classified native JARs smaller than 64 KB indicate a stub built with native compile skipped.
+        is_stub = bool(is_live and classifier and content_length is not None and content_length < 65536)
+        if is_live and not is_stub:
+            live_count += 1
+        elif is_stub:
+            stub_count += 1
+        rows.append({
+            "lane": lane,
+            "artifactId": artifact_id,
+            "classifier": classifier or "(main)",
+            "httpStatus": code,
+            "bytes": content_length,
+            "live": is_live,
+            "stubWarning": is_stub,
+        })
+    return {
+        "version": version,
+        "total": len(rows),
+        "live": live_count,
+        "stub": stub_count,
+        "missing": len(rows) - live_count - stub_count,
+        "rows": rows,
+    }
+
+
+def _progress_bar(done, total, width=20):
+    if total <= 0:
+        return "[" + "-" * width + "] 0%"
+    filled = int(round((done / total) * width))
+    pct = int(round((done / total) * 100))
+    return "[" + ("#" * filled) + ("-" * (width - filled)) + f"] {pct}% ({done}/{total})"
+
+
 def render_status_markdown(report):
     lines = [
         f"## Sonatype Central Release Status (`{report['stagingProfileId']}`)",
@@ -276,12 +370,13 @@ def render_status_markdown(report):
         portal = entry.get("portal") or {}
         purls = portal.get("purls") or []
         central = entry.get("mavenCentral") or {}
+        archived = _is_post_publish_archived_info(portal)
         central_text = (
             f"{central.get('live', 0)}/{central.get('checked', 0)} live"
             if central.get("checked")
-            else "-"
+            else ("published (see matrix below)" if archived else "-")
         )
-        errors = portal.get("errors") or {}
+        errors = {} if archived else (portal.get("errors") or {})
         warnings = entry.get("warnings") or []
         issues = []
         if warnings:
@@ -290,10 +385,11 @@ def render_status_markdown(report):
             issues.append(f"{len(errors)} validation error(s)")
         if entry.get("portalError"):
             issues.append(str(entry["portalError"]))
+        comp_text = str(len(purls)) if purls else ("archived (published)" if archived else "-")
         lines.append(
             f"| `{entry.get('repositoryId', '-')}` | `{entry.get('state', '-')}` | "
             f"`{entry.get('transitioning', '-')}` | `{entry.get('portalDeploymentId') or '-'}` | "
-            f"`{portal.get('deploymentState') or '-'}` | {len(purls) if purls else '-'} | "
+            f"`{portal.get('deploymentState') or '-'}` | {comp_text} | "
             f"{central_text} | {', '.join(issues) if issues else 'none'} |"
         )
     for entry in report.get("repositories", []):
@@ -301,6 +397,7 @@ def render_status_markdown(report):
         dep_id = entry.get("portalDeploymentId")
         if not dep_id or not portal:
             continue
+        archived = _is_post_publish_archived_info(portal)
         breakdown = entry.get("componentBreakdown") or {}
         java_mods = breakdown.get("javaModules") or []
         native_mods = breakdown.get("nativeModules") or []
@@ -308,16 +405,39 @@ def render_status_markdown(report):
             "",
             f"### Portal Deployment `{dep_id}` (`{portal.get('deploymentState', 'UNKNOWN')}`)",
             f"- **Deployment name:** `{portal.get('deploymentName', '-')}`",
-            f"- **Components:** {len(java_mods)} pure-Java/parent modules, {len(native_mods)} native-owned modules",
         ])
-        if native_mods:
-            lines.append(f"- **Native-owned modules present:** {', '.join(f'`{m}`' for m in native_mods)}")
-        if portal.get("errors"):
-            lines.append(f"- **Validation errors:** `{json.dumps(portal['errors'])[:1000]}`")
+        if archived:
+            lines.append("- **Status note:** Published to Maven Central (Sonatype archives per-deployment `purls` after publish; see live `repo1.maven.org` matrix below).")
+        else:
+            lines.append(f"- **Components:** {len(java_mods)} pure-Java/parent modules, {len(native_mods)} native-owned modules")
+            if native_mods:
+                lines.append(f"- **Native-owned modules present:** {', '.join(f'`{m}`' for m in native_mods)}")
+            if portal.get("errors"):
+                lines.append(f"- **Validation errors:** `{json.dumps(portal['errors'])[:1000]}`")
+    release_matrix = report.get("releaseCentralMatrix")
+    if release_matrix:
+        bar = _progress_bar(release_matrix["live"], release_matrix["total"])
+        lines.extend([
+            "",
+            f"### Live Maven Central (`repo1.maven.org`) Progress — `{release_matrix['version']}`",
+            f"**Progress:** `{bar}` — {release_matrix['live']} live, {release_matrix['stub']} stub warning(s), {release_matrix['missing']} missing",
+            "",
+            "| Lane | ArtifactId | Classifier | Status | Size |",
+            "|---|---|---|---|---|",
+        ])
+        for row in release_matrix.get("rows", []):
+            if row["stubWarning"]:
+                state_str = "STUB (<64KB!)"
+            elif row["live"]:
+                state_str = "LIVE"
+            else:
+                state_str = f"MISSING ({row['httpStatus']})"
+            size_str = f"{row['bytes'] / (1024 * 1024):.2f} MB" if row["bytes"] is not None else "-"
+            lines.append(f"| {row['lane']} | `{row['artifactId']}` | `{row['classifier']}` | {state_str} | {size_str} |")
     return "\n".join(lines) + "\n"
 
 
-def status_report(profile, output, *, deployment_id="", check_central=True, summary_path=None):
+def status_report(profile, output, *, deployment_id="", release_version="", check_central=True, summary_path=None):
     identifier(profile)
     _progress("status", f"[1/3] Querying OSSRH staging repositories for profile '{profile}'...")
     manual_rows = search_repositories(profile).get("repositories", [])
@@ -377,11 +497,17 @@ def status_report(profile, output, *, deployment_id="", check_central=True, summ
             entry["portalError"] = f"HTTP {exc.code}"
         entries.append(entry)
 
+    release_matrix = None
+    if check_central and release_version:
+        _progress("status", f"[3/3] Probing repo1.maven.org live release matrix for '{release_version}'...")
+        release_matrix = check_release_version_on_central(release_version)
+
     report = _redact_secrets({
         "endpoint": ENDPOINT,
         "portalEndpoint": PORTAL_ENDPOINT,
         "stagingProfileId": profile,
         "repositories": entries,
+        **({"releaseCentralMatrix": release_matrix} if release_matrix else {}),
     })
     markdown = render_status_markdown(report)
     print(markdown, flush=True)
@@ -739,6 +865,20 @@ def upload(repository, profile, repository_id, output, maven="mvn", *, allow_cla
     receipt(output, profile, repository_id)
 
 
+def prune_excluded_artifacts(repository, excluded_artifacts, group_id="org.eclipse.deeplearning4j"):
+    """Remove excluded artifactId directories from a staged Maven image before signing/upload."""
+    removed = []
+    group_dir = Path(repository) / Path(*group_id.split("."))
+    for artifact_id in sorted(set(excluded_artifacts or ())):
+        artifact_dir = group_dir / artifact_id
+        if artifact_dir.is_dir():
+            shutil.rmtree(artifact_dir)
+            removed.append(artifact_id)
+    if removed:
+        _progress("upload", f"Pruned excluded native-owned stub artifact(s): {', '.join(removed)}")
+    return removed
+
+
 def verify_java_parents(repository, log, version):
     """Compare ALL installed reactor POMs, including parents, before upload."""
     for relative, installed in inventory(log.read_text(), version).items():
@@ -761,7 +901,8 @@ def main():
     parser.add_argument("--repository", type=Path)
     parser.add_argument("--receipt", type=Path, default=Path("open-staging.json"))
     parser.add_argument("--java-log", type=Path)
-    parser.add_argument("--version")
+    parser.add_argument("--version", default=os.environ.get("RELEASE_VERSION", ""))
+    parser.add_argument("--exclude-artifacts", default="")
     parser.add_argument("--allow-classifier-only", action="store_true")
     args = parser.parse_args()
     if args.action == "profiles":
@@ -782,6 +923,7 @@ def main():
             args.profile,
             args.receipt,
             deployment_id=args.deployment_id,
+            release_version=args.version,
             summary_path=args.summary_markdown or None,
         )
     elif args.action == "stage-portal":
@@ -808,6 +950,9 @@ def main():
             if not args.version:
                 parser.error("--java-log requires --version")
             verify_java_parents(args.repository, args.java_log, args.version)
+        excluded = [item.strip() for item in args.exclude_artifacts.split(",") if item.strip()]
+        if excluded:
+            prune_excluded_artifacts(args.repository, excluded)
         if args.allow_classifier_only:
             upload(args.repository, args.profile, args.repository_id, args.receipt,
                    allow_classifier_only=True)
