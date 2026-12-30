@@ -119,11 +119,13 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         if (tensorName == null) {
             return false;
         }
-        // Vision encoder weights are not consumed by the text decoder graph; skipping them
-        // avoids unnecessary disk I/O and RAM on multimodal checkpoints (e.g. Qwen3.8-Flash-Next, MLX VLMs).
+        // Vision encoder weights and calibration-only ModelOpt activation input_scale scalars
+        // are not consumed by the text decoder graph; skipping them avoids unnecessary disk I/O
+        // and RAM on multimodal / NVFP4 checkpoints (e.g. RadixArk/Qwen4-35B-A3B-NVFP4 has 30,720 input_scale tensors).
         return !tensorName.startsWith("model.visual.")
                 && !tensorName.startsWith("visual.")
-                && !tensorName.startsWith("vision_tower.");
+                && !tensorName.startsWith("vision_tower.")
+                && !tensorName.endsWith(".input_scale");
     }
 
     @Override
@@ -432,7 +434,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         int numLayers = config.getNumLayers();
         for (int i = 0; i < numLayers; i++) {
             translateLayerWeights(out, hfWeights, lmPrefix + "layers." + i + ".", "blk." + i + ".",
-                    config, fp8BlockSize, targetDtype, quantCfg);
+                    config, fp8BlockSize, targetDtype, quantCfg, releaseConsumedWeights);
         }
 
         // MTP predictor layers (official HF mtp.* layout OR lmPrefix + layers.<numLayers + m>)
@@ -443,7 +445,7 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             String altLayerPrefix = lmPrefix + "layers." + layerIdx + ".";
             boolean usesMtpPrefix = hasAnyKeyWithPrefix(hfWeights, mtpLayerPrefix);
             translateLayerWeights(out, hfWeights, usesMtpPrefix ? mtpLayerPrefix : altLayerPrefix,
-                    blk, config, fp8BlockSize, targetDtype, quantCfg);
+                    blk, config, fp8BlockSize, targetDtype, quantCfg, releaseConsumedWeights);
 
             String nextnPrefix = blk + "nextn.";
             putRmsNormPlusOneAny(out, hfWeights, nextnPrefix + "enorm.weight",
@@ -496,7 +498,8 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
     private static void translateLayerWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
                                               String hfLayer, String blk,
                                               ArchitectureConfig config, long[] fp8BlockSize,
-                                              DataType targetDtype, Map<String, Object> quantCfg) {
+                                              DataType targetDtype, Map<String, Object> quantCfg,
+                                              boolean releaseConsumedWeights) {
         // Attention & MLP Hyper-Connections (official HF qwen4_exp names + short aliases)
         putRmsNormPlusOneAny(out, hfWeights, blk + "hc_attn_norm.weight",
                 hfLayer + "attn_hyper_connection.hc_norm.weight",
@@ -603,6 +606,10 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                 hfLayer + "mlp.switch_mlp.up_proj.weight", hfLayer + "mlp.experts.up_proj");
         putWeightAny(out, hfWeights, blk + "ffn_down_exps.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.experts.down_proj", hfLayer + "mlp.switch_mlp.down_proj.weight");
+        if (!out.containsKey(blk + "ffn_down_exps.weight")) {
+            stackPerExpertRoutedWeights(out, hfWeights, hfLayer + "mlp.experts.", blk,
+                    config.getNumExperts(), targetDtype, releaseConsumedWeights);
+        }
         putWeightAny(out, hfWeights, blk + "ffn_gate_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 hfLayer + "mlp.shared_expert.gate_proj.weight");
         putWeightAny(out, hfWeights, blk + "ffn_up_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
@@ -726,17 +733,28 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             return;
         }
         if (partKeys.size() == 1) {
-            out.put("per_layer_token_embd.weight",
-                    dequantizeIfMlxAffine(hfWeights, partKeys.get(0), quantCfg, targetDtype, releaseConsumedWeights));
+            INDArray single = hfWeights.get(partKeys.get(0));
+            if (single != null && (single.dataType() == DataType.FLOAT8 || single.dataType() == DataType.FLOAT8_E5M2)) {
+                out.put("per_layer_token_embd.weight", single);
+            } else {
+                out.put("per_layer_token_embd.weight",
+                        dequantizeIfMlxAffine(hfWeights, partKeys.get(0), quantCfg, targetDtype, releaseConsumedWeights));
+            }
+            forwardPleEmbeddingScale(out, hfWeights, pleEmbPrefix, releaseConsumedWeights);
             return;
         }
 
         long totalRows = 0;
         long cols = resolveLogicalCols(hfWeights, partKeys.get(0), quantCfg);
         DataType firstRawDtype = hfWeights.get(partKeys.get(0)).dataType();
-        DataType tableDtype = targetDtype != null
-                ? targetDtype
-                : (firstRawDtype.isFPType() ? firstRawDtype : DataType.BFLOAT16);
+        // Keep FP8 PLE n-gram tables in 1-byte FLOAT8 (~20 GB vs 41 GB BF16); Qwen4Architecture casts
+        // only the 16 gathered rows per token and multiplies by per_layer_token_embd.scale.
+        boolean keepFp8Table = (firstRawDtype == DataType.FLOAT8 || firstRawDtype == DataType.FLOAT8_E5M2);
+        DataType tableDtype = keepFp8Table
+                ? firstRawDtype
+                : (targetDtype != null
+                        ? targetDtype
+                        : (firstRawDtype.isFPType() ? firstRawDtype : DataType.BFLOAT16));
         for (String key : partKeys) {
             totalRows += hfWeights.get(key).size(0);
         }
@@ -745,7 +763,9 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         for (String key : partKeys) {
             INDArray raw = hfWeights.get(key);
             long rows = raw.size(0);
-            INDArray src = dequantizeIfMlxAffine(hfWeights, key, quantCfg, tableDtype, releaseConsumedWeights);
+            INDArray src = keepFp8Table
+                    ? raw
+                    : dequantizeIfMlxAffine(hfWeights, key, quantCfg, tableDtype, releaseConsumedWeights);
             combined.get(NDArrayIndex.interval(rowOffset, rowOffset + rows), NDArrayIndex.all()).assign(src);
             if (src != raw || releaseConsumedWeights) {
                 if (src != null && !src.wasClosed()) {
@@ -758,6 +778,155 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             rowOffset += rows;
         }
         out.put("per_layer_token_embd.weight", combined);
+        forwardPleEmbeddingScale(out, hfWeights, pleEmbPrefix, releaseConsumedWeights);
+    }
+
+    private static void forwardPleEmbeddingScale(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                                 String pleEmbPrefix, boolean releaseConsumedWeights) {
+        String scaleKey = pleEmbPrefix + "ngram_embedding.weight_scale";
+        INDArray scale = hfWeights.get(scaleKey);
+        if (scale == null) {
+            scaleKey = pleEmbPrefix + "ngram_embedding.weight_scale_inv";
+            scale = hfWeights.get(scaleKey);
+        }
+        if (scale != null) {
+            float v = scale.getFloat(0);
+            out.put("per_layer_token_embd.scale", Nd4j.scalar(DataType.FLOAT, v));
+            if (releaseConsumedWeights) {
+                if (!scale.wasClosed()) {
+                    scale.close();
+                }
+                hfWeights.remove(scaleKey);
+            }
+        }
+    }
+
+    private static void stackPerExpertRoutedWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                                    String expPrefix, String blk, int declaredNumExperts,
+                                                    DataType targetDtype, boolean releaseConsumedWeights) {
+        String g0Key = expPrefix + "0.gate_proj.weight";
+        String u0Key = expPrefix + "0.up_proj.weight";
+        String d0Key = expPrefix + "0.down_proj.weight";
+        INDArray g0 = hfWeights.get(g0Key);
+        INDArray u0 = hfWeights.get(u0Key);
+        INDArray d0 = hfWeights.get(d0Key);
+        if (g0 == null || u0 == null || d0 == null) {
+            return;
+        }
+        int numExperts = declaredNumExperts;
+        if (numExperts <= 0) {
+            numExperts = 0;
+            while (hfWeights.containsKey(expPrefix + numExperts + ".gate_proj.weight")) {
+                numExperts++;
+            }
+        }
+        if (numExperts <= 0) {
+            return;
+        }
+
+        // 1. ModelOpt NVFP4 per-expert layout: U8 weight + F8_E4M3 weight_scale + F32 weight_scale_2 (group_size=16)
+        INDArray gs0 = hfWeights.get(expPrefix + "0.gate_proj.weight_scale");
+        INDArray gs2_0 = hfWeights.get(expPrefix + "0.gate_proj.weight_scale_2");
+        INDArray us0 = hfWeights.get(expPrefix + "0.up_proj.weight_scale");
+        INDArray us2_0 = hfWeights.get(expPrefix + "0.up_proj.weight_scale_2");
+        INDArray ds0 = hfWeights.get(expPrefix + "0.down_proj.weight_scale");
+        INDArray ds2_0 = hfWeights.get(expPrefix + "0.down_proj.weight_scale_2");
+        if (g0.dataType() == DataType.UINT8 && u0.dataType() == DataType.UINT8 && d0.dataType() == DataType.UINT8
+                && gs0 != null && gs2_0 != null && us0 != null && us2_0 != null && ds0 != null && ds2_0 != null) {
+            long hExp = g0.size(0);
+            long upPackedK = g0.size(1);
+            long upScaleK = gs0.size(1);
+            long dIn = d0.size(0);
+            long dnPackedK = d0.size(1);
+            long dnScaleK = ds0.size(1);
+            DataType scaleDt = gs0.dataType();
+
+            INDArray wGateUp = Nd4j.createUninitialized(DataType.UINT8, new long[]{numExperts, 2L * hExp, upPackedK}, 'c');
+            INDArray sGateUp = Nd4j.createUninitialized(scaleDt, new long[]{numExperts, 2L * hExp, upScaleK}, 'c');
+            float[] gGateUp = new float[numExperts * 2];
+            INDArray wDown = Nd4j.createUninitialized(DataType.UINT8, new long[]{numExperts, dIn, dnPackedK}, 'c');
+            INDArray sDown = Nd4j.createUninitialized(scaleDt, new long[]{numExperts, dIn, dnScaleK}, 'c');
+            float[] gDown = new float[numExperts];
+
+            for (int e = 0; e < numExperts; e++) {
+                String ep = expPrefix + e + ".";
+                INDArray gw = hfWeights.get(ep + "gate_proj.weight");
+                INDArray gs = hfWeights.get(ep + "gate_proj.weight_scale");
+                INDArray gs2 = hfWeights.get(ep + "gate_proj.weight_scale_2");
+                INDArray uw = hfWeights.get(ep + "up_proj.weight");
+                INDArray us = hfWeights.get(ep + "up_proj.weight_scale");
+                INDArray us2 = hfWeights.get(ep + "up_proj.weight_scale_2");
+                INDArray dw = hfWeights.get(ep + "down_proj.weight");
+                INDArray ds = hfWeights.get(ep + "down_proj.weight_scale");
+                INDArray ds2 = hfWeights.get(ep + "down_proj.weight_scale_2");
+                if (gw == null || gs == null || gs2 == null || uw == null || us == null || us2 == null
+                        || dw == null || ds == null || ds2 == null) {
+                    throw new IllegalStateException("Missing NVFP4 routed expert tensors for " + ep);
+                }
+                wGateUp.get(NDArrayIndex.point(e), NDArrayIndex.interval(0, hExp), NDArrayIndex.all()).assign(gw);
+                wGateUp.get(NDArrayIndex.point(e), NDArrayIndex.interval(hExp, 2L * hExp), NDArrayIndex.all()).assign(uw);
+                sGateUp.get(NDArrayIndex.point(e), NDArrayIndex.interval(0, hExp), NDArrayIndex.all()).assign(gs);
+                sGateUp.get(NDArrayIndex.point(e), NDArrayIndex.interval(hExp, 2L * hExp), NDArrayIndex.all()).assign(us);
+                gGateUp[e * 2] = gs2.getFloat(0);
+                gGateUp[e * 2 + 1] = us2.getFloat(0);
+
+                wDown.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).assign(dw);
+                sDown.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).assign(ds);
+                gDown[e] = ds2.getFloat(0);
+
+                if (releaseConsumedWeights) {
+                    releaseKey(hfWeights, ep + "gate_proj.weight");
+                    releaseKey(hfWeights, ep + "gate_proj.weight_scale");
+                    releaseKey(hfWeights, ep + "gate_proj.weight_scale_2");
+                    releaseKey(hfWeights, ep + "up_proj.weight");
+                    releaseKey(hfWeights, ep + "up_proj.weight_scale");
+                    releaseKey(hfWeights, ep + "up_proj.weight_scale_2");
+                    releaseKey(hfWeights, ep + "down_proj.weight");
+                    releaseKey(hfWeights, ep + "down_proj.weight_scale");
+                    releaseKey(hfWeights, ep + "down_proj.weight_scale_2");
+                }
+            }
+            String fusedKey = blk + "ffn_gate_up_exps.weight";
+            String downKey = blk + "ffn_down_exps.weight";
+            out.put(fusedKey, wGateUp);
+            out.put(fusedKey + QuantizedLinear.MODELOPT_BLOCK_SCALE, sGateUp);
+            out.put(fusedKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE,
+                    Nd4j.createFromArray(gGateUp).reshape('c', numExperts, 2));
+            out.put(downKey, wDown);
+            out.put(downKey + QuantizedLinear.MODELOPT_BLOCK_SCALE, sDown);
+            out.put(downKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE, Nd4j.createFromArray(gDown));
+            return;
+        }
+
+        // 2. Dense floating per-expert fallback
+        DataType dt = targetDtype != null ? targetDtype : g0.dataType();
+        long hExp = g0.size(0);
+        long dIn = g0.size(1);
+        INDArray wGateUp = Nd4j.createUninitialized(dt, new long[]{numExperts, 2L * hExp, dIn}, 'c');
+        INDArray wDown = Nd4j.createUninitialized(dt, new long[]{numExperts, dIn, hExp}, 'c');
+        for (int e = 0; e < numExperts; e++) {
+            String ep = expPrefix + e + ".";
+            INDArray gw = convertDenseWeight(hfWeights.get(ep + "gate_proj.weight"), dt);
+            INDArray uw = convertDenseWeight(hfWeights.get(ep + "up_proj.weight"), dt);
+            INDArray dw = convertDenseWeight(hfWeights.get(ep + "down_proj.weight"), dt);
+            wGateUp.get(NDArrayIndex.point(e), NDArrayIndex.interval(0, hExp), NDArrayIndex.all()).assign(gw);
+            wGateUp.get(NDArrayIndex.point(e), NDArrayIndex.interval(hExp, 2L * hExp), NDArrayIndex.all()).assign(uw);
+            wDown.get(NDArrayIndex.point(e), NDArrayIndex.all(), NDArrayIndex.all()).assign(dw);
+            if (releaseConsumedWeights) {
+                releaseKey(hfWeights, ep + "gate_proj.weight");
+                releaseKey(hfWeights, ep + "up_proj.weight");
+                releaseKey(hfWeights, ep + "down_proj.weight");
+            }
+        }
+        out.put(blk + "ffn_gate_up_exps.weight", wGateUp);
+        out.put(blk + "ffn_down_exps.weight", wDown);
+    }
+
+    private static void releaseKey(Map<String, INDArray> map, String key) {
+        INDArray arr = map.remove(key);
+        if (arr != null && !arr.wasClosed()) {
+            arr.close();
+        }
     }
 
     private static List<String> collectIndexedShardKeys(Map<String, INDArray> hfWeights, String prefix, String suffix) {
@@ -839,6 +1008,31 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
                         out.put(canonicalKey + QuantizedLinear.MLX_AFFINE_BIASES, mlxBiases);
                         out.put(canonicalKey + QuantizedLinear.MLX_AFFINE_META,
                                 buildMlxAffineMeta(arr, mlxScales, base, quantCfg));
+                        return;
+                    }
+                }
+                if (arr.dataType() == DataType.UINT8 && hfKey.endsWith(".weight")) {
+                    String base = hfKey.substring(0, hfKey.length() - ".weight".length());
+                    INDArray nvScale = hfWeights.get(base + ".weight_scale");
+                    INDArray nvGlobalDiv = hfWeights.get(base + ".weight_global_scale");
+                    INDArray nvScale2 = hfWeights.get(base + ".weight_scale_2");
+                    if (nvScale != null && nvGlobalDiv != null) {
+                        float div = nvGlobalDiv.getFloat(0);
+                        if (!Float.isFinite(div) || div <= 0.0f) {
+                            throw new IllegalArgumentException("Invalid NVFP4 weight_global_scale for " + base + ": " + div);
+                        }
+                        NemoChonkSafeTensorsBuilder.sanitizeNvfp4ZeroBlockScales(arr, nvScale);
+                        out.put(canonicalKey, arr);
+                        out.put(canonicalKey + QuantizedLinear.MODELOPT_BLOCK_SCALE, nvScale);
+                        out.put(canonicalKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE, Nd4j.scalar(DataType.FLOAT, 1.0f / div));
+                        return;
+                    }
+                    if (nvScale != null && nvScale2 != null) {
+                        NemoChonkSafeTensorsBuilder.sanitizeNvfp4ZeroBlockScales(arr, nvScale);
+                        out.put(canonicalKey, arr);
+                        out.put(canonicalKey + QuantizedLinear.MODELOPT_BLOCK_SCALE, nvScale);
+                        out.put(canonicalKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE,
+                                Nd4j.scalar(DataType.FLOAT, nvScale2.getFloat(0)));
                         return;
                     }
                 }

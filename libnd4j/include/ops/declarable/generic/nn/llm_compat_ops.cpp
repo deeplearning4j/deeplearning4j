@@ -413,8 +413,8 @@ static inline int moeGgmlBlockBytes_(int q) {
 }
 
 CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
-    REQUIRE_TRUE(block.width() == 5 || block.width() == 6 || block.width() == 7, 0,
-                 "moe_indexed_ffn: expected 5 (1-proj/fused), 6 (SwiGLU), or 7 (split MXFP4) inputs, got %d",
+    REQUIRE_TRUE(block.width() == 5 || block.width() == 6 || block.width() == 7 || block.width() == 9, 0,
+                 "moe_indexed_ffn: expected 5 (1-proj/fused), 6 (SwiGLU), 7 (split MXFP4), or 9 (split NVFP4) inputs, got %d",
                  block.width());
 
     const int actKind = block.numI() > 0 ? INT_ARG(0) : 0;
@@ -425,14 +425,18 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
     REQUIRE_TRUE(floatOut == 0 || floatOut == 1, 0, "moe_indexed_ffn: floatOutput must be 0 or 1");
 
     const bool isSeparateSwiGlu = (block.width() == 6);
+    const bool isSplitMxfp4 = (block.width() == 7);
+    const bool isSplitNvfp4 = (block.width() == 9);
     auto xIn = INPUT_VARIABLE(0);
     NDArray* wGateIn = isSeparateSwiGlu ? INPUT_VARIABLE(1) : nullptr;
     auto wUpIn = isSeparateSwiGlu ? INPUT_VARIABLE(2) : INPUT_VARIABLE(1);
     auto wDownIn = isSeparateSwiGlu ? INPUT_VARIABLE(3) : INPUT_VARIABLE(2);
     auto idxIn = isSeparateSwiGlu ? INPUT_VARIABLE(4) : INPUT_VARIABLE(3);
     auto wgtIn = isSeparateSwiGlu ? INPUT_VARIABLE(5) : INPUT_VARIABLE(4);
-    NDArray* wUpScaleIn = block.width() == 7 ? INPUT_VARIABLE(5) : nullptr;
-    NDArray* wDownScaleIn = block.width() == 7 ? INPUT_VARIABLE(6) : nullptr;
+    NDArray* wUpScaleIn = (isSplitMxfp4 || isSplitNvfp4) ? INPUT_VARIABLE(5) : nullptr;
+    NDArray* wDownScaleIn = (isSplitMxfp4 || isSplitNvfp4) ? INPUT_VARIABLE(6) : nullptr;
+    NDArray* wUpGlobalIn = isSplitNvfp4 ? INPUT_VARIABLE(7) : nullptr;
+    NDArray* wDownGlobalIn = isSplitNvfp4 ? INPUT_VARIABLE(8) : nullptr;
     auto out = OUTPUT_VARIABLE(0);
 
     REQUIRE_TRUE(xIn->rankOf() >= 2 && xIn->isR(), 0,
@@ -470,15 +474,39 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
                      (long long)numExperts, (long long)hExp);
     }
 
-    const bool isSplitMxfp4 = (block.width() == 7);
-    const bool isGgmlPacked = !isSplitMxfp4 && (wUpIn->dataType() == DataType::UINT8 ||
+    const bool isGgmlPacked = !isSplitMxfp4 && !isSplitNvfp4 && (wUpIn->dataType() == DataType::UINT8 ||
                                                 wDownIn->dataType() == DataType::UINT8 ||
                                                 (wGateIn != nullptr && wGateIn->dataType() == DataType::UINT8));
     int gateQuant = -1;
     int upQuant = -1;
     int downQuant = -1;
 
-    if (isSplitMxfp4) {
+    if (isSplitNvfp4) {
+        const LongType mUp = wUpIn->sizeAt(1);
+        const bool upScaleOk = (wUpScaleIn->dataType() == DataType::FLOAT8 || wUpScaleIn->dataType() == DataType::UINT8);
+        const bool dnScaleOk = (wDownScaleIn->dataType() == DataType::FLOAT8 || wDownScaleIn->dataType() == DataType::UINT8);
+        REQUIRE_TRUE(wUpIn->dataType() == DataType::UINT8 && wDownIn->dataType() == DataType::UINT8 &&
+                         upScaleOk && dnScaleOk &&
+                         wUpGlobalIn->dataType() == DataType::FLOAT32 &&
+                         wDownGlobalIn->dataType() == DataType::FLOAT32,
+                     0, "moe_indexed_ffn: split NVFP4 mode requires UINT8 weights, FLOAT8/UINT8 E4M3 scales, and FLOAT32 global scales");
+        REQUIRE_TRUE((dIn % 16) == 0 && (hExp % 16) == 0, 0,
+                     "moe_indexed_ffn: NVFP4 requires D_in (%lld) and H_exp (%lld) divisible by 16",
+                     (long long)dIn, (long long)hExp);
+        REQUIRE_TRUE(wUpIn->sizeAt(2) == dIn / 2 && wDownIn->sizeAt(2) == hExp / 2, 0,
+                     "moe_indexed_ffn: packed NVFP4 inner dim mismatch");
+        REQUIRE_TRUE(wUpScaleIn->rankOf() == 3 && wUpScaleIn->sizeAt(0) == numExperts &&
+                         wUpScaleIn->sizeAt(1) == mUp && wUpScaleIn->sizeAt(2) == dIn / 16,
+                     0, "moe_indexed_ffn: NVFP4 wUpScale shape mismatch");
+        REQUIRE_TRUE(wDownScaleIn->rankOf() == 3 && wDownScaleIn->sizeAt(0) == numExperts &&
+                         wDownScaleIn->sizeAt(1) == dIn && wDownScaleIn->sizeAt(2) == hExp / 16,
+                     0, "moe_indexed_ffn: NVFP4 wDownScale shape mismatch");
+        const bool upGlobalOk = isFusedSwiGlu
+                                    ? (wUpGlobalIn->rankOf() == 2 && wUpGlobalIn->sizeAt(0) == numExperts && wUpGlobalIn->sizeAt(1) == 2)
+                                    : (wUpGlobalIn->rankOf() == 1 && wUpGlobalIn->sizeAt(0) == numExperts);
+        REQUIRE_TRUE(upGlobalOk && wDownGlobalIn->rankOf() == 1 && wDownGlobalIn->sizeAt(0) == numExperts,
+                     0, "moe_indexed_ffn: NVFP4 global scale shape mismatch");
+    } else if (isSplitMxfp4) {
         REQUIRE_TRUE(actKind <= 2 && wUpIn->dataType() == DataType::UINT8 &&
                          wDownIn->dataType() == DataType::UINT8 &&
                          wUpScaleIn->dataType() == DataType::UINT8 &&
@@ -548,7 +576,7 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
     }
 
     bool ownX = false, ownWGate = false, ownWUp = false, ownWDown = false, ownIdx = false, ownWgt = false;
-    bool ownWUpS = false, ownWDownS = false;
+    bool ownWUpS = false, ownWDownS = false, ownWUpG = false, ownWDownG = false;
     NDArray* x = llmCompatMakeContig(xIn, ownX);
     NDArray* wGate = llmCompatMakeContig(wGateIn, ownWGate);
     NDArray* wUp = llmCompatMakeContig(wUpIn, ownWUp);
@@ -557,8 +585,13 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
     NDArray* wgt = llmCompatMakeContig(wgtIn, ownWgt);
     NDArray* wUpScale = llmCompatMakeContig(wUpScaleIn, ownWUpS);
     NDArray* wDownScale = llmCompatMakeContig(wDownScaleIn, ownWDownS);
+    NDArray* wUpGlobal = llmCompatMakeContig(wUpGlobalIn, ownWUpG);
+    NDArray* wDownGlobal = llmCompatMakeContig(wDownGlobalIn, ownWDownG);
 
-    if (isSplitMxfp4 || (!isGgmlPacked && actKind <= 2 && !isSeparateSwiGlu && wUp->dataType() == wDown->dataType())) {
+    if (isSplitNvfp4) {
+        helpers::moeIndexedFfnNvfp4(block.launchContext(), x, wUp, wDown, idx, wgt,
+                                    wUpScale, wDownScale, wUpGlobal, wDownGlobal, out, actKind, clampScale);
+    } else if (isSplitMxfp4 || (!isGgmlPacked && actKind <= 2 && !isSeparateSwiGlu && wUp->dataType() == wDown->dataType())) {
         helpers::moeIndexedFfn(block.launchContext(), x, wUp, wDown, idx, wgt,
                                wUpScale, wDownScale, out, actKind, clampScale);
     } else {
@@ -566,6 +599,8 @@ CUSTOM_OP_IMPL(moe_indexed_ffn, 5, 1, false, -2, -2) {
                                        out, actKind, clampScale, gateQuant, upQuant, downQuant, hExp);
     }
 
+    if (ownWDownG) MmulHelper::deleteTemporary(wDownGlobal);
+    if (ownWUpG) MmulHelper::deleteTemporary(wUpGlobal);
     if (ownWDownS) MmulHelper::deleteTemporary(wDownScale);
     if (ownWUpS) MmulHelper::deleteTemporary(wUpScale);
     if (ownWgt) MmulHelper::deleteTemporary(wgt);
@@ -585,7 +620,9 @@ DECLARE_TYPES(moe_indexed_ffn) {
         ->setAllowedInputTypes(3, {ALL_FLOATS, UINT8, INT32, INT64})
         ->setAllowedInputTypes(4, {ALL_FLOATS, INT32, INT64})
         ->setAllowedInputTypes(5, {ALL_FLOATS, UINT8})
-        ->setAllowedInputTypes(6, {UINT8})
+        ->setAllowedInputTypes(6, {ALL_FLOATS, UINT8})
+        ->setAllowedInputTypes(7, {FLOAT32})
+        ->setAllowedInputTypes(8, {FLOAT32})
         ->setAllowedOutputTypes(0, {ALL_FLOATS})
         ->addTraits(OP_TRAIT_FULLY_WRITING);
 }

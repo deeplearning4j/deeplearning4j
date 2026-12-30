@@ -91,6 +91,29 @@ SD_LIB_HIDDEN void moeIndexedFfn(LaunchContext* context,
                                    float clampScale);
 
 /**
+ * Sparse indexed / token-grouped routed MoE FFN for ModelOpt split-scale NVFP4 expert banks:
+ *   wUp:         UINT8 [E, M_up, D_in/2]  (M_up = 2*H_exp for SwiGLU [gate; up], else H_exp)
+ *   wDown:       UINT8 [E, D_in, H_exp/2]
+ *   wUpScale:    FLOAT8 (or UINT8 E4M3FN) [E, M_up, D_in/16]
+ *   wDownScale:  FLOAT8 (or UINT8 E4M3FN) [E, D_in, H_exp/16]
+ *   wUpGlobal:   FLOAT32 [E, 2] for SwiGLU ([e,0]=gate scale_2, [e,1]=up scale_2), or [E] for 1-proj
+ *   wDownGlobal: FLOAT32 [E]    ([e]=down scale_2)
+ */
+SD_LIB_HIDDEN void moeIndexedFfnNvfp4(LaunchContext* context,
+                                        NDArray* x,
+                                        NDArray* wUp,
+                                        NDArray* wDown,
+                                        NDArray* topkIdx,
+                                        NDArray* topkWeights,
+                                        NDArray* wUpScale,
+                                        NDArray* wDownScale,
+                                        NDArray* wUpGlobal,
+                                        NDArray* wDownGlobal,
+                                        NDArray* output,
+                                        int actKind,
+                                        float clampScale);
+
+/**
  * Extended sparse indexed / token-grouped routed MoE FFN supporting:
  * - Dense or GGML-packed (0..22 + 23=GGML MXFP4) 1-projection (actKind 0..2)
  * - Dense or GGML-packed SwiGLU (actKind 3), either separate wGate + wUp or fused wUp [E, 2*hExp, ...].

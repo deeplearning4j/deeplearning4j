@@ -384,7 +384,24 @@ public final class RoutedMoeFfn {
 
             int downQ = ggmlQuantCode(weights, downStackKey);
             SDVariable wDown = sd.var(mlpPrefix + "down_exps.weight", stacks.downExperts);
-            if (stacks.fusedExperts != null) {
+            INDArray fusedNvScale = stacks.fusedExperts != null
+                    ? weights.get(fusedStackKey + QuantizedLinear.MODELOPT_BLOCK_SCALE) : null;
+            INDArray fusedNvGlobal = stacks.fusedExperts != null
+                    ? weights.get(fusedStackKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE) : null;
+            INDArray downNvScale = weights.get(downStackKey + QuantizedLinear.MODELOPT_BLOCK_SCALE);
+            INDArray downNvGlobal = weights.get(downStackKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE);
+            if (stacks.fusedExperts != null && fusedNvScale != null && fusedNvGlobal != null
+                    && downNvScale != null && downNvGlobal != null) {
+                SDVariable wGateUp = sd.var(mlpPrefix + "gate_up_exps.weight", stacks.fusedExperts);
+                SDVariable wGateUpScale = sd.var(mlpPrefix + "gate_up_exps.weight_scale", fusedNvScale);
+                SDVariable wDownScale = sd.var(mlpPrefix + "down_exps.weight_scale", downNvScale);
+                SDVariable wGateUpGlobal = sd.var(mlpPrefix + "gate_up_exps.weight_scale_2", fusedNvGlobal);
+                SDVariable wDownGlobal = sd.var(mlpPrefix + "down_exps.weight_scale_2", downNvGlobal);
+                combined = MoeIndexedFfn.nvfp4(
+                        sd, input, wGateUp, wDown, topkIdx, topkWeights,
+                        wGateUpScale, wDownScale, wGateUpGlobal, wDownGlobal,
+                        MoeIndexedFfn.ACT_SWIGLU, 0.0f, false).outputVariable();
+            } else if (stacks.fusedExperts != null) {
                 int fusedQ = ggmlQuantCode(weights, fusedStackKey);
                 SDVariable wGateUp = sd.var(mlpPrefix + "gate_up_exps.weight", stacks.fusedExperts);
                 combined = MoeIndexedFfn.ggmlPacked(
@@ -403,9 +420,13 @@ public final class RoutedMoeFfn {
             if (releaseConsumedWeights) {
                 // Graph variables now own the stacked INDArrays — remove from map without closing.
                 weights.remove(fusedStackKey);
+                weights.remove(fusedStackKey + QuantizedLinear.MODELOPT_BLOCK_SCALE);
+                weights.remove(fusedStackKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE);
                 weights.remove(gateStackKey);
                 weights.remove(upStackKey);
                 weights.remove(downStackKey);
+                weights.remove(downStackKey + QuantizedLinear.MODELOPT_BLOCK_SCALE);
+                weights.remove(downStackKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE);
             }
             return addOptionalSharedExperts(sd, input, combined, layerIdx, config, weights, dtype);
         }
@@ -520,11 +541,14 @@ public final class RoutedMoeFfn {
         int numExperts = (int) downExperts.size(0);
         INDArray downMlxMeta = weights.get(downKey + QuantizedLinear.MLX_AFFINE_META);
         INDArray downGgmlMeta = weights.get(downKey + ".__q__");
+        INDArray downNvfp4Scale = weights.get(downKey + QuantizedLinear.MODELOPT_BLOCK_SCALE);
         int ffnWidth = (downMlxMeta != null && downMlxMeta.length() >= 3)
                 ? (int) downMlxMeta.getLong(2)
                 : (downGgmlMeta != null && downGgmlMeta.length() >= 3)
                         ? (int) downGgmlMeta.getLong(2)
-                        : (int) downExperts.size(2);
+                        : (downNvfp4Scale != null && downExperts.dataType() == DataType.UINT8)
+                                ? (int) (downExperts.size(2) * 2L)
+                                : (int) downExperts.size(2);
         int hidden = config.getHiddenSize();
         if (downExperts.size(1) != hidden) {
             throw new IllegalStateException(downKey + " must be [experts, hidden=" + hidden + ", ff], got shape "

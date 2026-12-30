@@ -100,6 +100,47 @@ public class MoeIndexedFfn extends DynamicCustomOp {
         return op;
     }
 
+    /** 9-input ModelOpt split-scale NVFP4 expert stack (UINT8 E2M1 + FLOAT8/UINT8 E4M3 group-16 scales + FLOAT32 global scales). */
+    public static MoeIndexedFfn nvfp4(SameDiff sd, SDVariable x, SDVariable wUp, SDVariable wDown,
+                                      SDVariable topkIdx, SDVariable topkWeights,
+                                      SDVariable wUpScale, SDVariable wDownScale,
+                                      SDVariable wUpGlobal, SDVariable wDownGlobal,
+                                      int actKind, float clampScale, boolean floatOutput) {
+        return new MoeIndexedFfn(sd, x, wUp, wDown, topkIdx, topkWeights,
+                wUpScale, wDownScale, wUpGlobal, wDownGlobal, actKind, clampScale, floatOutput);
+    }
+
+    public MoeIndexedFfn(SameDiff sd, SDVariable x, SDVariable wUp, SDVariable wDown,
+                         SDVariable topkIdx, SDVariable topkWeights,
+                         SDVariable wUpScale, SDVariable wDownScale,
+                         SDVariable wUpGlobal, SDVariable wDownGlobal,
+                         int actKind, float clampScale, boolean floatOutput) {
+        super(null, sd, new SDVariable[]{x, wUp, wDown, topkIdx, topkWeights,
+                wUpScale, wDownScale, wUpGlobal, wDownGlobal});
+        addIArgument(actKind, floatOutput ? 1 : 0);
+        addTArgument(clampScale);
+    }
+
+    public static MoeIndexedFfn nvfp4(INDArray x, INDArray wUp, INDArray wDown,
+                                      INDArray topkIdx, INDArray topkWeights,
+                                      INDArray wUpScale, INDArray wDownScale,
+                                      INDArray wUpGlobal, INDArray wDownGlobal,
+                                      int actKind, float clampScale, boolean floatOutput) {
+        return new MoeIndexedFfn(x, wUp, wDown, topkIdx, topkWeights,
+                wUpScale, wDownScale, wUpGlobal, wDownGlobal, actKind, clampScale, floatOutput);
+    }
+
+    public MoeIndexedFfn(INDArray x, INDArray wUp, INDArray wDown,
+                         INDArray topkIdx, INDArray topkWeights,
+                         INDArray wUpScale, INDArray wDownScale,
+                         INDArray wUpGlobal, INDArray wDownGlobal,
+                         int actKind, float clampScale, boolean floatOutput) {
+        super(null, new INDArray[]{x, wUp, wDown, topkIdx, topkWeights,
+                wUpScale, wDownScale, wUpGlobal, wDownGlobal}, null);
+        addIArgument(actKind, floatOutput ? 1 : 0);
+        addTArgument(clampScale);
+    }
+
     @Override
     public String opName() {
         return "moe_indexed_ffn";
@@ -113,8 +154,9 @@ public class MoeIndexedFfn extends DynamicCustomOp {
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkArgument(inputDataTypes != null
-                        && (inputDataTypes.size() == 5 || inputDataTypes.size() == 6 || inputDataTypes.size() == 7),
-                "MoeIndexedFfn requires 5 (1-proj/fused), 6 (SwiGLU), or 7 (split MXFP4) inputs");
+                        && (inputDataTypes.size() == 5 || inputDataTypes.size() == 6
+                                || inputDataTypes.size() == 7 || inputDataTypes.size() == 9),
+                "MoeIndexedFfn requires 5 (1-proj/fused), 6 (SwiGLU), 7 (split MXFP4), or 9 (split NVFP4) inputs");
         DataType xType = inputDataTypes.get(0);
         Preconditions.checkArgument(xType.isFPType(),
                 "MoeIndexedFfn input x must be floating point, got %s", xType);

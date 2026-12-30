@@ -579,6 +579,7 @@ public class NemoChonkSafeTensorsBuilder implements SafeTensorsArchitecture {
                     packedW = reorderRows(w, reorderHeads, reorderSteps);
                     blockS = reorderRows(nvScale, reorderHeads, reorderSteps);
                 }
+                sanitizeNvfp4ZeroBlockScales(packedW, blockS);
                 out.put(canonicalKey, packedW);
                 out.put(canonicalKey + QuantizedLinear.MODELOPT_BLOCK_SCALE, blockS);
                 out.put(canonicalKey + QuantizedLinear.MODELOPT_GLOBAL_SCALE,
@@ -595,6 +596,7 @@ public class NemoChonkSafeTensorsBuilder implements SafeTensorsArchitecture {
                         ? reorderRows(w, reorderHeads, reorderSteps) : w;
                 INDArray blockS = (reorderHeads > 0 && reorderSteps > 1)
                         ? reorderRows(nvScale, reorderHeads, reorderSteps) : nvScale;
+                sanitizeNvfp4ZeroBlockScales(packedW, blockS);
                 INDArray gScalar = nvScale2.rank() == 0
                         ? (nvScale2.dataType() == DataType.FLOAT ? nvScale2 : nvScale2.castTo(DataType.FLOAT))
                         : Nd4j.scalar(DataType.FLOAT, nvScale2.getFloat(0));
@@ -611,6 +613,49 @@ public class NemoChonkSafeTensorsBuilder implements SafeTensorsArchitecture {
             out.put(canonicalKey, dense);
             return;
         }
+    }
+
+    /**
+     * Real NVFP4 checkpoints (e.g. {@code NemoChonk-Nano-95B-A7B-Preview-NVFP4-Spark}, ModelOpt/compressed-tensors)
+     * legitimately emit {@code 0x00} (or {@code 0x80} signed zero) {@code F8_E4M3} block scales for all-zero /
+     * underflowed 16-element weight blocks. {@code modelopt_nvfp4_linear} enforces a strict positive-finite scale
+     * contract (trapping on {@code 0x00}). Replacing any zero block scale with {@code 0x01} (smallest positive finite
+     * E4M3 subnormal, {@code 2^-9}) while zeroing its 8 packed E2M1 weight bytes produces exact {@code 0.0f}
+     * dequantized weights bit-for-bit without violating {@code ModelOptNvfp4Linear}'s scale contract.
+     */
+    static void sanitizeNvfp4ZeroBlockScales(INDArray packedW, INDArray blockScale) {
+        if (packedW == null || blockScale == null || blockScale.dataType() != DataType.FLOAT8) {
+            return;
+        }
+        long nBlocks = blockScale.length();
+        if (nBlocks <= 0 || packedW.length() != nBlocks * 8L) {
+            return;
+        }
+        Nd4j.getAffinityManager().ensureLocation(blockScale, AffinityManager.Location.HOST);
+        BytePointer sPtr = new BytePointer(blockScale.data().pointer()).capacity(nBlocks);
+        long firstZero = -1;
+        for (long i = 0; i < nBlocks; i++) {
+            if ((sPtr.get(i) & 0x7F) == 0) {
+                firstZero = i;
+                break;
+            }
+        }
+        if (firstZero < 0) {
+            return;
+        }
+        Nd4j.getAffinityManager().ensureLocation(packedW, AffinityManager.Location.HOST);
+        BytePointer wPtr = new BytePointer(packedW.data().pointer()).capacity(nBlocks * 8L);
+        for (long i = firstZero; i < nBlocks; i++) {
+            if ((sPtr.get(i) & 0x7F) == 0) {
+                sPtr.put(i, (byte) 1);
+                long wOff = i * 8L;
+                for (int j = 0; j < 8; j++) {
+                    wPtr.put(wOff + j, (byte) 0);
+                }
+            }
+        }
+        Nd4j.getAffinityManager().tagLocation(blockScale, AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(packedW, AffinityManager.Location.HOST);
     }
 
     private static void stackRoutedExperts(Map<String, INDArray> out, Map<String, INDArray> src,

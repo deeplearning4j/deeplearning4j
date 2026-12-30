@@ -248,6 +248,26 @@ public class NemoChonkArchitectureContractTest {
         Map<String, INDArray> shardTensors = new LinkedHashMap<>(spark.safeTensors);
         // Orphan tensor left in shard 1 but omitted from index (patches/0002 & patches/0003)
         shardTensors.put("mtp_linear.qscale_weight", Nd4j.ones(DataType.FLOAT, DIM, 2 * DIM / 32));
+        // Real NVFP4-Spark checkpoints contain 0x00 F8_E4M3 block scales for zeroed 16-weight blocks
+        // (e.g. 502K zero blocks across 321 dense NVFP4 tensors). Inject one here to verify staging sanitizes
+        // 0x00 -> (w=0, scale=0x01) so modelopt_nvfp4_linear executes cleanly without trapping on CUDA.
+        for (Map.Entry<String, INDArray> e : shardTensors.entrySet()) {
+            if (e.getKey().endsWith(".weight_scale") && e.getValue().dataType() == DataType.FLOAT8) {
+                INDArray sc = e.getValue();
+                Nd4j.getAffinityManager().ensureLocation(sc, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+                new org.bytedeco.javacpp.BytePointer(sc.data().pointer()).capacity(sc.length()).put(0L, (byte) 0);
+                Nd4j.getAffinityManager().tagLocation(sc, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+                String wKey = e.getKey().substring(0, e.getKey().length() - "_scale".length());
+                INDArray wt = shardTensors.get(wKey);
+                if (wt != null && wt.dataType() == DataType.UINT8) {
+                    Nd4j.getAffinityManager().ensureLocation(wt, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+                    org.bytedeco.javacpp.BytePointer wp = new org.bytedeco.javacpp.BytePointer(wt.data().pointer()).capacity(wt.length());
+                    for (int j = 0; j < 8; j++) wp.put(j, (byte) 0);
+                    Nd4j.getAffinityManager().tagLocation(wt, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+                }
+                break;
+            }
+        }
         writeSingleShardWithConsolidatedIndex(modelDir, "consolidated-00001-of-00001.safetensors", shardTensors);
 
         SafeTensorsPipelineLoader loader = new SafeTensorsPipelineLoader();

@@ -3478,4 +3478,155 @@ public class TestQwen4OpsAndArchitecture {
             assertClose(expCombNoInj, actCombNoInjBf16, 0.08f, "hc_combine(no-inj) BF16 " + tag);
         }
     }
+
+    private static float decodeE4M3FnJava(byte b) {
+        int u = b & 0xFF;
+        int sign = (u >>> 7) & 1;
+        int exp = (u >>> 3) & 0xF;
+        int mant = u & 0x7;
+        if (exp == 0) {
+            float mag = mant * (1.0f / 512.0f);
+            return sign != 0 ? -mag : mag;
+        }
+        if (exp == 15 && mant == 7) {
+            return 0.0f;
+        }
+        int bits = (sign << 31) | ((exp + 120) << 23) | (mant << 20);
+        return Float.intBitsToFloat(bits);
+    }
+
+    @Test
+    @DisplayName("Round 178: Split-Scale NVFP4 moe_indexed_ffn (Generic, FastDecode, Verify T=8, BF16 TC Prefill T=40/150) exact parity vs FP32 reference")
+    void testRound178SplitScaleNvfp4MoeFastDecodeVerifyAndTcPrefillParity() {
+        final float[] kE2M1 = {
+                0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+                -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+        };
+        // Valid finite positive E4M3FN block scales in [0.0625, 2.0]
+        final byte[] validScales = {0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x38, 0x3C, 0x40};
+        java.util.Random rng = new java.util.Random(178L);
+
+        // Cases: {T, D, H, E, K, isBf16}
+        int[][] cases = {
+                {1,   64,  48, 4, 2, 0}, // Generic fallback (non-32-aligned H=48)
+                {1,  256, 256, 6, 3, 1}, // FastDecode BF16 (half-warp Down + SMEM GateUp)
+                {8,  256, 256, 4, 2, 1}, // Grouped Verify BF16 (DFlash2 T=8 colliding experts)
+                {40, 256, 256, 4, 2, 1}, // BF16 TC Prefill (nSub=1..2)
+                {150, 256, 256, 4, 2, 0}, // BF16 TC Prefill (multi-subtile nSub>2 + FP32 I/O)
+        };
+
+        for (int[] c : cases) {
+            int T = c[0], D = c[1], H = c[2], E = c[3], K = c[4];
+            boolean bf16 = c[5] == 1;
+            String tag = "T=" + T + ",D=" + D + ",H=" + H + ",E=" + E + ",K=" + K + ",bf16=" + bf16;
+
+            float[] xRaw = new float[T * D];
+            for (int i = 0; i < xRaw.length; i++) xRaw[i] = (rng.nextFloat() - 0.5f) * 0.4f;
+            INDArray xF32 = Nd4j.createFromArray(xRaw).reshape('c', 1, T, D);
+            INDArray xIn = bf16 ? xF32.castTo(DataType.BFLOAT16) : xF32;
+            float[] xRef = (bf16 ? xIn.castTo(DataType.FLOAT) : xF32).data().asFloat();
+
+            byte[] wUpBytes = new byte[E * 2 * H * (D / 2)];
+            byte[] sUpBytes = new byte[E * 2 * H * (D / 16)];
+            float[] gUpVals = new float[E * 2];
+            byte[] wDnBytes = new byte[E * D * (H / 2)];
+            byte[] sDnBytes = new byte[E * D * (H / 16)];
+            float[] gDnVals = new float[E];
+            rng.nextBytes(wUpBytes);
+            rng.nextBytes(wDnBytes);
+            for (int i = 0; i < sUpBytes.length; i++) sUpBytes[i] = validScales[rng.nextInt(validScales.length)];
+            for (int i = 0; i < sDnBytes.length; i++) sDnBytes[i] = validScales[rng.nextInt(validScales.length)];
+            for (int e = 0; e < E; e++) {
+                gUpVals[e * 2] = 0.05f + 0.05f * (e + 1);
+                gUpVals[e * 2 + 1] = 0.04f + 0.03f * (e + 1);
+                gDnVals[e] = 0.03f + 0.02f * (e + 1);
+            }
+
+            int[] idxRaw = new int[T * K];
+            float[] wgtRaw = new float[T * K];
+            for (int t = 0; t < T; t++) {
+                idxRaw[t * K] = (T >= 40) ? 0 : (t % E); // Force heavy expert-0 collisions on T=40/150
+                for (int k = 1; k < K; k++) {
+                    idxRaw[t * K + k] = (idxRaw[t * K] + k) % E;
+                }
+                for (int k = 0; k < K; k++) {
+                    wgtRaw[t * K + k] = 1.0f / K;
+                }
+            }
+
+            // Reference FP32 SwiGLU NVFP4 computation
+            float[] refOut = new float[T * D];
+            for (int t = 0; t < T; t++) {
+                for (int k = 0; k < K; k++) {
+                    int e = idxRaw[t * K + k];
+                    float rw = wgtRaw[t * K + k];
+                    float[] inter = new float[H];
+                    for (int h = 0; h < H; h++) {
+                        float gAcc = 0f, uAcc = 0f;
+                        int gRowOff = (e * 2 * H + h) * (D / 2);
+                        int gScOff = (e * 2 * H + h) * (D / 16);
+                        int uRowOff = (e * 2 * H + H + h) * (D / 2);
+                        int uScOff = (e * 2 * H + H + h) * (D / 16);
+                        for (int b = 0; b < D / 16; b++) {
+                            float sg = decodeE4M3FnJava(sUpBytes[gScOff + b]);
+                            float su = decodeE4M3FnJava(sUpBytes[uScOff + b]);
+                            float gs = 0f, us = 0f;
+                            for (int j = 0; j < 8; j++) {
+                                float x0 = xRef[t * D + b * 16 + j * 2];
+                                float x1 = xRef[t * D + b * 16 + j * 2 + 1];
+                                int pg = wUpBytes[gRowOff + b * 8 + j] & 0xFF;
+                                int pu = wUpBytes[uRowOff + b * 8 + j] & 0xFF;
+                                gs += x0 * kE2M1[pg & 0xF] + x1 * kE2M1[(pg >>> 4) & 0xF];
+                                us += x0 * kE2M1[pu & 0xF] + x1 * kE2M1[(pu >>> 4) & 0xF];
+                            }
+                            gAcc += gs * sg;
+                            uAcc += us * su;
+                        }
+                        float gv = gAcc * gUpVals[e * 2];
+                        float uv = uAcc * gUpVals[e * 2 + 1];
+                        inter[h] = (float) (gv / (1.0 + Math.exp(-gv))) * uv;
+                    }
+                    for (int d = 0; d < D; d++) {
+                        float dAcc = 0f;
+                        int dRowOff = (e * D + d) * (H / 2);
+                        int dScOff = (e * D + d) * (H / 16);
+                        for (int b = 0; b < H / 16; b++) {
+                            float sd = decodeE4M3FnJava(sDnBytes[dScOff + b]);
+                            float ds = 0f;
+                            for (int j = 0; j < 8; j++) {
+                                int pd = wDnBytes[dRowOff + b * 8 + j] & 0xFF;
+                                ds += inter[b * 16 + j * 2] * kE2M1[pd & 0xF]
+                                        + inter[b * 16 + j * 2 + 1] * kE2M1[(pd >>> 4) & 0xF];
+                            }
+                            dAcc += ds * sd;
+                        }
+                        refOut[t * D + d] += rw * gDnVals[e] * dAcc;
+                    }
+                }
+            }
+
+            INDArray wUpArr = unsignedByteArray(wUpBytes, E, 2 * H, D / 2);
+            INDArray sUpArr = unsignedByteArray(sUpBytes, E, 2 * H, D / 16);
+            INDArray gUpArr = Nd4j.createFromArray(gUpVals).reshape('c', E, 2);
+            INDArray wDnArr = unsignedByteArray(wDnBytes, E, D, H / 2);
+            INDArray sDnArr = unsignedByteArray(sDnBytes, E, D, H / 16);
+            INDArray gDnArr = Nd4j.createFromArray(gDnVals);
+            INDArray topkIdx = Nd4j.createFromArray(idxRaw).reshape('c', 1, T, K);
+            INDArray topkWgt = Nd4j.createFromArray(wgtRaw).reshape('c', 1, T, K);
+
+            INDArray out = Nd4j.exec(org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.nvfp4(
+                    xIn, wUpArr, wDnArr, topkIdx, topkWgt, sUpArr, sDnArr, gUpArr, gDnArr,
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn.ACT_SWIGLU, 0.0f, false))[0];
+            assertFalse(out.isNaN().any(), "Round 178 NVFP4 NaN for " + tag);
+            float[] act = (out.dataType() == DataType.FLOAT ? out : out.castTo(DataType.FLOAT)).data().asFloat();
+            double maxAbs = 0.0, refMax = 1.0;
+            for (int i = 0; i < refOut.length; i++) {
+                maxAbs = Math.max(maxAbs, Math.abs(refOut[i] - act[i]));
+                refMax = Math.max(refMax, Math.abs(refOut[i]));
+            }
+            double tol = (T > 16 || bf16) ? 2.5e-2 : 5e-4;
+            assertTrue(maxAbs / refMax < tol,
+                    "Round 178 NVFP4 parity failed for " + tag + " maxAbs=" + maxAbs + " refMax=" + refMax + " rel=" + (maxAbs / refMax));
+        }
+    }
 }
