@@ -504,6 +504,9 @@ class GitHubRunner:
             receipt = Path(tmpdir) / "open-staging.json"
             return json.loads(receipt.read_text(encoding="utf-8"))
 
+    def view_run(self, run_id: int) -> dict[str, Any]:
+        return self.run_json(["gh", "run", "view", str(run_id), "--json", "status,conclusion"])
+
     def fetch_deploy_upload_mb(self, run_id: int) -> float | None:
         view = self.run_json(["gh", "run", "view", str(run_id), "--json", "jobs"])
         for job in view.get("jobs", []):
@@ -572,27 +575,46 @@ def _run_lane_uploads(
     *,
     only_steps: set[str] | None = None,
     rerun: bool = False,
+    no_wait: bool = False,
+    max_steps: int | None = None,
     dry_run: bool = False,
-) -> None:
+) -> list[int]:
     lane = plan["lanes"][lane_name]
     steps = lane.get("steps", [])
+    dispatched_ids: list[int] = []
+    if no_wait:
+        active = sum(1 for s in steps if s.get("status") == "in_progress")
+        cap = min(max_steps if max_steps is not None else 2, max(0, 2 - active))
+        if cap == 0:
+            _log("upload", f"Lane '{lane_name}' already has {active} in_progress step(s) (max 2 per repo); run 'sync' first.")
+            return dispatched_ids
+    else:
+        cap = max_steps
     for step in steps:
+        if cap is not None and len(dispatched_ids) >= cap:
+            break
         sid = step["id"]
         if only_steps and sid not in only_steps:
             continue
         if not rerun and step.get("status") == "completed":
             _log("upload", f"Skipping completed step {lane_name}/{sid} (run {step.get('lastRunId')}; use --rerun to re-upload)")
             continue
+        if not rerun and step.get("status") == "in_progress":
+            _log("upload", f"Skipping in_progress step {lane_name}/{sid} (run {step.get('lastRunId')}; run 'sync' to refresh)")
+            continue
         cmd = build_upload_command(plan, lane_name, step, dry_run=dry_run)
         if dry_run:
             _log("dry-run", f"upload {lane_name}/{sid}: {' '.join(cmd)}")
+            dispatched_ids.append(0)
             continue
-        # Strictly one active upload per stagingRepositoryId so GitHub concurrency never cancels queued runs.
         run_id = runner.dispatch_and_locate(cmd, plan["workflow"], plan["ref"])
         step["lastRunId"] = run_id
         step["status"] = "in_progress"
         save_plan(plan_path, plan)
+        dispatched_ids.append(run_id)
         _log("upload", f"Dispatched {lane_name}/{sid} -> run {run_id} (repo {lane['stagingRepositoryId']})")
+        if no_wait:
+            continue
         conclusion = runner.watch_run(run_id, interval=20)
         if conclusion != "success":
             step["status"] = "failed"
@@ -605,6 +627,7 @@ def _run_lane_uploads(
         save_plan(plan_path, plan)
         mb_str = f"{uploaded_mb:.2f} MB" if uploaded_mb is not None else "size n/a"
         _log("upload", f"Completed {lane_name}/{sid} (run {run_id}, {mb_str}; lane total {lane_uploaded_mb(lane):.2f} MB)")
+    return dispatched_ids
 
 
 def cmd_upload(
@@ -615,15 +638,25 @@ def cmd_upload(
     *,
     only_steps: list[str] | None = None,
     rerun: bool = False,
+    no_wait: bool = False,
+    max_steps: int | None = None,
     max_parallel_lanes: int = 4,
     dry_run: bool = False,
-) -> None:
+) -> list[int]:
     step_filter = set(only_steps) if only_steps else None
-    workers = 1 if dry_run else max(1, min(max_parallel_lanes, len(lanes)))
+    workers = 1 if (dry_run or no_wait) else max(1, min(max_parallel_lanes, len(lanes)))
+    all_ids: list[int] = []
     if workers == 1:
         for lane_name in lanes:
-            _run_lane_uploads(plan_path, plan, lane_name, runner, only_steps=step_filter, rerun=rerun, dry_run=dry_run)
-        return
+            all_ids.extend(_run_lane_uploads(
+                plan_path, plan, lane_name, runner,
+                only_steps=step_filter, rerun=rerun, no_wait=no_wait, max_steps=max_steps, dry_run=dry_run,
+            ))
+        if no_wait and not dry_run and all_ids:
+            watch_cmd = "; ".join(f"gh run watch {rid} --interval 20" for rid in all_ids)
+            print(f"DISPATCHED_RUN_IDS={','.join(str(rid) for rid in all_ids)}", flush=True)
+            print(f"WATCH_CMD={watch_cmd}", flush=True)
+        return all_ids
     errors: list[str] = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
@@ -635,6 +668,8 @@ def cmd_upload(
                 runner,
                 only_steps=step_filter,
                 rerun=rerun,
+                no_wait=no_wait,
+                max_steps=max_steps,
                 dry_run=dry_run,
             ): lane_name
             for lane_name in lanes
@@ -642,11 +677,43 @@ def cmd_upload(
         for fut in as_completed(futures):
             lane_name = futures[fut]
             try:
-                fut.result()
+                all_ids.extend(fut.result())
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{lane_name}: {exc}")
     if errors:
         raise RuntimeError("Upload failed for lane(s):\n  - " + "\n  - ".join(errors))
+    return all_ids
+
+
+def cmd_sync(plan_path: Path, plan: dict[str, Any], lanes: list[str], runner: GitHubRunner) -> None:
+    """Refresh all in_progress step statuses and uploadedMb from GitHub Actions."""
+    changed = False
+    for lane_name in lanes:
+        lane = plan["lanes"][lane_name]
+        for step in lane.get("steps", []):
+            if step.get("status") != "in_progress" or not step.get("lastRunId"):
+                continue
+            run_id = int(step["lastRunId"])
+            info = runner.view_run(run_id)
+            status = str(info.get("status") or "")
+            conclusion = str(info.get("conclusion") or "")
+            if status != "completed":
+                _log("sync", f"{lane_name}/{step['id']} (run {run_id}): still {status}")
+                continue
+            if conclusion == "success":
+                uploaded_mb = runner.fetch_deploy_upload_mb(run_id)
+                step["status"] = "completed"
+                if uploaded_mb is not None:
+                    step["uploadedMb"] = uploaded_mb
+                changed = True
+                mb_str = f"{uploaded_mb:.2f} MB" if uploaded_mb is not None else "size n/a"
+                _log("sync", f"{lane_name}/{step['id']} (run {run_id}): completed ({mb_str})")
+            else:
+                step["status"] = "failed"
+                changed = True
+                _log("sync", f"{lane_name}/{step['id']} (run {run_id}): failed ({conclusion})")
+    if changed:
+        save_plan(plan_path, plan)
 
 
 def cmd_stage_portal(
@@ -757,8 +824,14 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
     p_up.add_argument("--lane", action="append", dest="lanes")
     p_up.add_argument("--step", action="append", dest="steps")
     p_up.add_argument("--rerun", action="store_true", help="Re-upload even already-completed steps into the open repo")
+    p_up.add_argument("--no-wait", action="store_true", help="Dispatch up to 2 steps per repo without blocking and print watch command")
+    p_up.add_argument("--max-steps", type=int, default=None, help="Limit number of steps dispatched per lane")
     p_up.add_argument("--max-parallel-lanes", type=int, default=4)
     p_up.add_argument("--dry-run", action="store_true")
+
+    p_sync = sub.add_parser("sync", help="Refresh in_progress step statuses and uploadedMb from GitHub Actions")
+    p_sync.add_argument("--plan", type=Path, required=True)
+    p_sync.add_argument("--lane", action="append", dest="lanes")
 
     p_sp = sub.add_parser("stage-portal", help="Transfer completed lanes to Central Portal (user_managed / portal_api only)")
     p_sp.add_argument("--plan", type=Path, required=True)
@@ -838,6 +911,9 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
 
     if args.command == "open":
         cmd_open(args.plan, plan, selected, gh, force=args.force, dry_run=args.dry_run)
+    elif args.command == "sync":
+        cmd_sync(args.plan, plan, selected, gh)
+        print(render_plan_table(plan))
     elif args.command == "upload":
         cmd_upload(
             args.plan,
@@ -846,6 +922,8 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
             gh,
             only_steps=args.steps,
             rerun=args.rerun,
+            no_wait=args.no_wait,
+            max_steps=args.max_steps,
             max_parallel_lanes=args.max_parallel_lanes,
             dry_run=args.dry_run,
         )

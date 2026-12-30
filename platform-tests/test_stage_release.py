@@ -36,6 +36,9 @@ class FakeGitHubRunner(stage_release.GitHubRunner):
             "state": "open",
         }
 
+    def view_run(self, run_id):
+        return {"status": "completed", "conclusion": "failure" if run_id in self._fail_runs else "success"}
+
     def fetch_deploy_upload_mb(self, run_id):
         return self._upload_mbs.get(run_id, 125.5)
 
@@ -183,6 +186,41 @@ class StageReleaseTests(unittest.TestCase):
         self.assertIn("publishArtifactPattern=mobile-ios-sdx-arm64", cmd)
         self.assertIn('"onlyArtifacts":"sdx-aot"', cmd)
         self.assertIn('"skipPublished":"true"', cmd)
+
+    def test_upload_no_wait_respects_concurrency_cap_and_sync_completes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            plan_path = Path(directory) / "plan.json"
+            plan = stage_release.build_default_plan(
+                "1.0.0-rewrite-alpha",
+                "ag_new_release_updates_2",
+                runs={"linux-x86_64-cuda-12.9": "52511559084", "windows-x86_64-cuda-12.9": "52744062937"},
+            )
+            plan["lanes"]["cuda-12.9"]["stagingRepositoryId"] = "org.eclipse.deeplearning4j--open-129"
+            stage_release.save_plan(plan_path, plan)
+
+            runner = FakeGitHubRunner(upload_mbs={1001: 583.72, 1002: 584.10})
+            rc = stage_release.main(
+                ["upload", "--plan", str(plan_path), "--lane", "cuda-12.9", "--no-wait", "--max-steps", "5"],
+                runner=runner,
+            )
+            self.assertEqual(0, rc)
+            # Capped strictly at 2 concurrent steps per repo (1 running + 1 pending)
+            self.assertEqual(2, len(runner.dispatched))
+            self.assertEqual([], runner.watched)
+
+            mid = stage_release.load_plan(plan_path)["lanes"]["cuda-12.9"]
+            self.assertEqual("in_progress", mid["steps"][0]["status"])
+            self.assertEqual("in_progress", mid["steps"][1]["status"])
+            self.assertEqual("pending", mid["steps"][2]["status"])
+
+            # Sync refreshes both completed steps and records uploadedMb
+            rc = stage_release.main(["sync", "--plan", str(plan_path), "--lane", "cuda-12.9"], runner=runner)
+            self.assertEqual(0, rc)
+            after = stage_release.load_plan(plan_path)["lanes"]["cuda-12.9"]
+            self.assertEqual("completed", after["steps"][0]["status"])
+            self.assertEqual(583.72, after["steps"][0]["uploadedMb"])
+            self.assertEqual("completed", after["steps"][1]["status"])
+            self.assertEqual(584.10, after["steps"][1]["uploadedMb"])
 
 
 if __name__ == "__main__":
