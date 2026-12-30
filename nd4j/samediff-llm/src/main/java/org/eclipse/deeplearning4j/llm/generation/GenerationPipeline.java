@@ -246,6 +246,45 @@ public class GenerationPipeline implements AutoCloseable {
     private volatile DynamicShapePlanExecutor activeDecoderExecutor;
 
     /**
+     * Per-mask dirty-column watermark (exclusive upper bound of columns ever written non-maskVal)
+     * for stable prefill causal mask buffers. Keyed by reference identity to avoid INDArray.equals().
+     */
+    private final IdentityHashMap<INDArray, Integer> prefillCausalMaskDirtyCols = new IdentityHashMap<>();
+
+    private int getPrefillCausalMaskDirtyCol(INDArray target) {
+        synchronized (prefillCausalMaskDirtyCols) {
+            Integer val = prefillCausalMaskDirtyCols.get(target);
+            return val != null ? val : -1;
+        }
+    }
+
+    private void setPrefillCausalMaskDirtyCol(INDArray target, int dirtyCol) {
+        synchronized (prefillCausalMaskDirtyCols) {
+            prefillCausalMaskDirtyCols.entrySet().removeIf(
+                    e -> e.getKey() == null || e.getKey().wasClosed());
+            prefillCausalMaskDirtyCols.put(target, dirtyCol);
+        }
+    }
+
+    private INDArray getOrBuildLowerTriangularMaskTile(
+            int size, DataType dtype, InGraphKvState reuseState, List<INDArray> localOwned) {
+        String key = "triMask:" + size + ":" + dtype;
+        if (reuseState != null) {
+            INDArray cached = reuseState.reusedScratch.get(key);
+            if (cached != null && !cached.wasClosed()) {
+                return cached;
+            }
+        }
+        INDArray tile = buildLowerTriangularMaskTile(size, dtype);
+        if (reuseState != null) {
+            reuseState.reusedScratch.put(key, tile);
+        } else if (localOwned != null) {
+            localOwned.add(tile);
+        }
+        return tile;
+    }
+
+    /**
      * Live DSP plan phase name ({@code SLOT_BY_SLOT}, {@code SHAPES_FROZEN}, {@code REPLAYING})
      * of the active decoder executor, or {@code null} if no native plan has been created yet.
      * Safe to call from any thread (e.g. HTTP status polling) without creating a thread-local session.
@@ -3701,7 +3740,7 @@ public class GenerationPipeline implements AutoCloseable {
                         if (causalMaskName != null && decoder.hasVariable(causalMaskName)) {
                             prefillInputMap.put(causalMaskName, elidePrefillCausalMask
                                     ? Nd4j.empty(maskDtype)
-                                    : Nd4j.zeros(maskDtype, 1, 1, activeChunkSeqLen, maxKvLen));
+                                    : Nd4j.createUninitialized(maskDtype, new long[]{1, 1, activeChunkSeqLen, maxKvLen}, 'c'));
                         }
                         for (String keyName : kvInputNames.keyNames) {
                             INDArray buf = chunkedKvBuffers.get(keyName);
@@ -3784,16 +3823,17 @@ public class GenerationPipeline implements AutoCloseable {
                     if (prefillInputMap.containsKey(ACTUAL_SEQUENCE_LENGTH_NAME)) {
                         prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign((long) actualChunkLen);
                     }
-                    INDArray builtMask = null;
                     if (!elidePrefillCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
-                        builtMask = buildChunkedPrefillCausalMask(
+                        INDArray targetMask = prefillInputMap.get(causalMaskName);
+                        INDArray triTile = getOrBuildLowerTriangularMaskTile(
+                                activeChunkSeqLen, maskDtype, reuseState, ownedChunkIdsScratches);
+                        int prevDirty = getPrefillCausalMaskDirtyCol(targetMask);
+                        int newDirty = fillChunkedPrefillCausalMaskInPlace(
+                                targetMask, triTile, prevDirty,
                                 chunkOffset, actualChunkLen, activeChunkSeqLen, maxKvLen, maskDtype);
-                        prefillInputMap.get(causalMaskName).assign(builtMask);
+                        setPrefillCausalMaskDirtyCol(targetMask, newDirty);
                     }
                     Nd4j.getExecutioner().commit();
-                    if (builtMask != null && !builtMask.wasClosed()) {
-                        builtMask.close();
-                    }
                     prefillInputIds.syncToDevice();
                     if (posOffsetName != null && prefillInputMap.containsKey(posOffsetName)) {
                         prefillInputMap.get(posOffsetName).syncToDevice();
@@ -4076,23 +4116,30 @@ public class GenerationPipeline implements AutoCloseable {
                         prefillInputMap.get(ACTUAL_SEQUENCE_LENGTH_NAME).assign(actualPrefillLen);
                     }
                     if (!elideCausalMask && causalMaskName != null && prefillInputMap.containsKey(causalMaskName)) {
-                        String maskScratchKey = "mask:" + prefillSeqLen + ":" + maxKvLen + ":" + maskDtype;
-                        freshMask = scratch.get(maskScratchKey);
-                        INDArray built = fixedBuffers
-                                ? buildPaddedPrefillCausalMask(actualPrefillLen, prefillSeqLen, maxKvLen, maskDtype)
-                                : DecoderInputBuilder.buildInGraphCausalMask(prefillSeqLen, maxKvLen, maskDtype);
-                        if (freshMask == null) {
-                            // First sample: adopt the built mask as the pooled scratch buffer.
-                            freshMask = built;
-                            scratch.put(maskScratchKey, freshMask);
+                        INDArray targetMask = prefillInputMap.get(causalMaskName);
+                        if (fixedBuffers) {
+                            INDArray triTile = getOrBuildLowerTriangularMaskTile(
+                                    prefillSeqLen, maskDtype, reuseState, null);
+                            int prevDirty = getPrefillCausalMaskDirtyCol(targetMask);
+                            int newDirty = fillChunkedPrefillCausalMaskInPlace(
+                                    targetMask, triTile, prevDirty,
+                                    0, actualPrefillLen, prefillSeqLen, maxKvLen, maskDtype);
+                            setPrefillCausalMaskDirtyCol(targetMask, newDirty);
                         } else {
-                            // Later samples: copy into the pooled scratch and discard the temp.
-                            freshMask.assign(built);
-                            built.close();
+                            String maskScratchKey = "mask:" + prefillSeqLen + ":" + maxKvLen + ":" + maskDtype;
+                            freshMask = scratch.get(maskScratchKey);
+                            INDArray built = DecoderInputBuilder.buildInGraphCausalMask(prefillSeqLen, maxKvLen, maskDtype);
+                            if (freshMask == null) {
+                                // First sample: adopt the built mask as the pooled scratch buffer.
+                                freshMask = built;
+                                scratch.put(maskScratchKey, freshMask);
+                            } else {
+                                // Later samples: copy into the pooled scratch and discard the temp.
+                                freshMask.assign(built);
+                                built.close();
+                            }
+                            targetMask.assign(freshMask);
                         }
-                        prefillInputMap.get(causalMaskName).assign(freshMask);
-                        // The scratch buffer itself is retained in the pool for the next
-                        // sample — do NOT close it here; the close() of this state frees it.
                     }
                     // Empty-KV sentinels reused as-is (no content). Re-zero recurrent state inputs (no history).
                     for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
@@ -9096,6 +9143,9 @@ public class GenerationPipeline implements AutoCloseable {
         // allocating a Q*K float[] on the JVM heap (e.g. 56.6 MB for 3072x4608) + JNI copy.
         INDArray mask = Nd4j.createUninitialized(DataType.FLOAT, new long[]{1, 1, paddedLen, maxKvLen}, 'c');
         if (Q > 0 && K > 0) {
+            // Tag HOST BEFORE taking addressPointer() so CUDA never copies uninitialized device
+            // memory D2H just before we overwrite every float on the host.
+            Nd4j.getAffinityManager().tagLocation(mask, AffinityManager.Location.HOST);
             FloatPointer fp = new FloatPointer(mask.data().addressPointer());
             float[] row = new float[K];
             Arrays.fill(row, maskVal);
@@ -9115,7 +9165,6 @@ public class GenerationPipeline implements AutoCloseable {
                     fp.position((long) q * K).put(row, 0, K);
                 }
             }
-            Nd4j.getAffinityManager().tagLocation(mask, AffinityManager.Location.HOST);
         }
         if (dtype != DataType.FLOAT) {
             INDArray cast = mask.castTo(dtype);
@@ -9300,6 +9349,104 @@ public class GenerationPipeline implements AutoCloseable {
             resident[prefillLen + i] = state.generatedSoFar.get(i);
         }
         state.residentTokenIds = resident;
+    }
+
+    static INDArray buildLowerTriangularMaskTile(int size, DataType dtype) {
+        float maskVal = (dtype == DataType.HALF || dtype == DataType.FLOAT16) ? -65504.0f : -1e9f;
+        INDArray tile = Nd4j.createUninitialized(DataType.FLOAT, new long[]{size, size}, 'c');
+        if (size > 0) {
+            Nd4j.getAffinityManager().tagLocation(tile, AffinityManager.Location.HOST);
+            FloatPointer fp = new FloatPointer(tile.data().addressPointer());
+            float[] row = new float[size];
+            Arrays.fill(row, maskVal);
+            for (int q = 0; q < size; q++) {
+                row[q] = 0.0f;
+                fp.position((long) q * size).put(row, 0, size);
+            }
+        }
+        if (dtype != DataType.FLOAT) {
+            INDArray cast = tile.castTo(dtype);
+            tile.close();
+            cast.syncToDevice();
+            return cast;
+        }
+        tile.syncToDevice();
+        return tile;
+    }
+
+    /**
+     * Populate {@code target} (shape {@code [1, 1, chunkSize, maxKvLen]}, dtype {@code dtype})
+     * in-place on-device for chunk {@code [chunkOffset .. chunkOffset + actualChunkLen)}.
+     *
+     * <p>Avoids allocating, CPU-filling, and H2D-copying a fresh 1+ GiB mask on every prefill
+     * chunk (e.g. {@code [1, 1, 2048, 131072]} on NemoChonk 131K) by initializing {@code target}
+     * to {@code maskVal} once on GPU and only updating the active prefix columns
+     * {@code [0 .. min(maxKvLen, chunkOffset + actualChunkLen))} in-place.</p>
+     *
+     * @return new exclusive upper bound of dirty columns (all columns {@code >= return} are {@code maskVal})
+     */
+    static int fillChunkedPrefillCausalMaskInPlace(
+            INDArray target,
+            INDArray lowerTriTile,
+            int prevDirtyCol,
+            int chunkOffset,
+            int actualChunkLen,
+            int chunkSize,
+            long maxKvLen,
+            DataType dtype) {
+        int Q = chunkSize;
+        int K = (int) maxKvLen;
+        if (Q <= 0 || K <= 0) {
+            return 0;
+        }
+        float maskVal = (dtype == DataType.HALF || dtype == DataType.FLOAT16) ? -65504.0f : -1e9f;
+        int clampedActual = Math.min(Q, Math.max(0, actualChunkLen));
+        int activeEnd = Math.min(K, Math.max(1, chunkOffset + clampedActual));
+
+        if (prevDirtyCol < 0) {
+            target.assign(maskVal);
+        } else if (prevDirtyCol > chunkOffset) {
+            int resetStart = Math.min(K, Math.max(0, chunkOffset));
+            int resetEnd = Math.min(K, prevDirtyCol);
+            if (resetStart < resetEnd) {
+                target.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
+                        NDArrayIndex.all(), NDArrayIndex.interval(resetStart, resetEnd)).assign(maskVal);
+            }
+        }
+
+        if (clampedActual > 0) {
+            int prefixEnd = Math.min(K, Math.max(0, chunkOffset));
+            if (prefixEnd > 0) {
+                target.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
+                        NDArrayIndex.interval(0, clampedActual),
+                        NDArrayIndex.interval(0, prefixEnd)).assign(0.0f);
+            }
+            int diagCols = Math.min(clampedActual, Math.max(0, K - chunkOffset));
+            if (diagCols > 0) {
+                INDArray triSlice = (clampedActual == lowerTriTile.size(0) && diagCols == lowerTriTile.size(1))
+                        ? lowerTriTile
+                        : lowerTriTile.get(
+                                NDArrayIndex.interval(0, clampedActual),
+                                NDArrayIndex.interval(0, diagCols));
+                target.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
+                        NDArrayIndex.interval(0, clampedActual),
+                        NDArrayIndex.interval(chunkOffset, chunkOffset + diagCols)).assign(triSlice);
+            }
+        }
+
+        if (clampedActual < Q) {
+            int padCleanEnd = Math.min(K, Math.max(activeEnd, Math.max(0, prevDirtyCol)));
+            if (padCleanEnd > 1) {
+                target.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
+                        NDArrayIndex.interval(clampedActual, Q),
+                        NDArrayIndex.interval(1, padCleanEnd)).assign(maskVal);
+            }
+            target.get(NDArrayIndex.point(0), NDArrayIndex.point(0),
+                    NDArrayIndex.interval(clampedActual, Q),
+                    NDArrayIndex.point(0)).assign(0.0f);
+        }
+
+        return activeEnd;
     }
 
     static INDArray buildChunkedPrefillCausalMask(
@@ -13592,6 +13739,9 @@ public class GenerationPipeline implements AutoCloseable {
         if (pendingFailedBindingCleanup != null) {
             pendingFailedBindingCleanup.closeExecutionLeases();
             pendingFailedBindingCleanup = null;
+        }
+        synchronized (prefillCausalMaskDirtyCols) {
+            prefillCausalMaskDirtyCols.clear();
         }
 
         // Close any open continuation session first — it holds retained KV buffers and a plan handle

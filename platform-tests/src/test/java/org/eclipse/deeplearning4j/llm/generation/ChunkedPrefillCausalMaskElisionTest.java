@@ -894,6 +894,45 @@ public class ChunkedPrefillCausalMaskElisionTest extends BaseNd4jTestWithBackend
         return res;
     }
 
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("Round 176: In-place GPU chunked causal mask fill matches CPU reference across chunks, tails, resets, and prefix jumps (FP32 & FP16)")
+    public void testRound176InPlaceGpuChunkedCausalMaskMatchesReference(Nd4jBackend backend) {
+        final int Q = 16;
+        final long K = 128;
+        final int[][] cases = new int[][]{
+                {0, 16},   // chunk 0 full
+                {16, 16},  // chunk 1 full (monotonic advance)
+                {32, 7},   // chunk 2 partial tail (padding rows attend key 0 only)
+                {0, 11},   // second request reset (dirtyCol > chunkOffset)
+                {24, 10},  // prefix-cache jump (chunkOffset > prevDirtyCol)
+                {16, 0},   // zero-actual edge case
+                {120, 16}, // tail clipping at K boundary (chunkOffset + actual > K)
+                {0, 16},   // full reset back to chunk 0
+        };
+        for (DataType dtype : new DataType[]{DataType.FLOAT, DataType.HALF}) {
+            try (INDArray target = Nd4j.createUninitialized(dtype, new long[]{1, 1, Q, K}, 'c');
+                 INDArray triTile = GenerationPipeline.buildLowerTriangularMaskTile(Q, dtype)) {
+                int dirty = -1;
+                for (int step = 0; step < cases.length; step++) {
+                    int offset = cases[step][0];
+                    int actual = cases[step][1];
+                    dirty = GenerationPipeline.fillChunkedPrefillCausalMaskInPlace(
+                            target, triTile, dirty, offset, actual, Q, K, dtype);
+                    Nd4j.getExecutioner().commit();
+                    try (INDArray ref = GenerationPipeline.buildChunkedPrefillCausalMask(offset, actual, Q, K, dtype);
+                         INDArray gotF = dtype == DataType.FLOAT ? null : target.castTo(DataType.FLOAT);
+                         INDArray refF = dtype == DataType.FLOAT ? null : ref.castTo(DataType.FLOAT)) {
+                        float[] gotVals = (dtype == DataType.FLOAT ? target : gotF).data().asFloat();
+                        float[] refVals = (dtype == DataType.FLOAT ? ref : refF).data().asFloat();
+                        assertClose(refVals, gotVals, refVals.length, 0.0,
+                                "dtype=" + dtype + " step=" + step + " offset=" + offset + " actual=" + actual);
+                    }
+                }
+            }
+        }
+    }
+
     private static void assertClose(float[] expected, float[] actual, int len, double tol, String label) {
         double maxAbs = 0.0;
         int worstIdx = -1;
