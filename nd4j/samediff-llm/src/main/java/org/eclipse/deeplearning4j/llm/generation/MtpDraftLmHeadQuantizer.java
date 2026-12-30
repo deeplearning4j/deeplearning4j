@@ -22,6 +22,8 @@ package org.eclipse.deeplearning4j.llm.generation;
 
 import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.BytePointer;
+import org.bytedeco.javacpp.FloatPointer;
+import org.bytedeco.javacpp.ShortPointer;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
@@ -32,6 +34,10 @@ import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.memory.MemoryWorkspace;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.shape.Permute;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptFp8Linear;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear;
 import org.nd4j.linalg.factory.Nd4j;
@@ -60,12 +66,37 @@ import java.util.stream.IntStream;
 final class MtpDraftLmHeadQuantizer {
 
     static final String SYS_PROP = "nd4j.mtp.nvfp4DraftLmHead";
+    /**
+     * Opt-in NVFP4 quantization of the target {@code logits} head ({@code -Dnd4j.lmHead.nvfp4Target=true|force}).
+     * Inspired by {@code nemochonk-fast-inference} Core 2310 / D5 (262k-row BF16 {@code lm_head} read every step).
+     * Disabled by default because target-head NVFP4 is lossy relative to exact FP8/BF16 logits.
+     */
+    static final String TARGET_SYS_PROP = "nd4j.lmHead.nvfp4Target";
     static final long DEFAULT_MIN_WEIGHT_BYTES = 256L * 1024L * 1024L;
     static final long MIN_FREE_VRAM_HEADROOM_BYTES = 2L * 1024L * 1024L * 1024L;
 
     static final String NVFP4_WEIGHT_VAR = "mtp.draft_nvfp4_lm_head.weight";
     static final String NVFP4_BLOCK_SCALE_VAR = "mtp.draft_nvfp4_lm_head.block_scale";
     static final String NVFP4_GLOBAL_SCALE_VAR = "mtp.draft_nvfp4_lm_head.global_scale";
+
+    static final String TARGET_NVFP4_WEIGHT_VAR = "target.nvfp4_lm_head.weight";
+    static final String TARGET_NVFP4_BLOCK_SCALE_VAR = "target.nvfp4_lm_head.block_scale";
+    static final String TARGET_NVFP4_GLOBAL_SCALE_VAR = "target.nvfp4_lm_head.global_scale";
+
+    /**
+     * Cross-backend on-load Q8_0 quantization of a dense BF16/F16/F32 target {@code output.weight} ({@code lm_head}).
+     * Inspired by Strata v0.2.46 ({@code 2a06cbcaba}, PR #12272): Unsloth Dynamic v3.5 ({@code UD-Q8_K_XL}) and
+     * large-vocab checkpoints keep {@code output.weight} in BF16 (~1.3-2.1 GB); serving it as {@code GGML_QUANT_Q8_0}
+     * via {@link GgmlQMatMul} cuts VRAM and decode head bandwidth by ~1.88x across CUDA, Vulkan, and CPU/ARM64 NEON
+     * with near-lossless logit parity. Defaults to auto-enabled for {@code BFLOAT16} weights {@code >= 256 MB};
+     * {@code false}/{@code 0}/{@code off} disables; {@code true}/{@code 1}/{@code on} enables for all float dtypes
+     * {@code >= 256 MB}; {@code force} enables regardless of size or dtype (for testing).
+     */
+    static final String Q8_TARGET_SYS_PROP = "nd4j.lmHead.q8Target";
+    static final String TARGET_Q8_WEIGHT_VAR = "target.q8_0_lm_head.weight";
+
+    private static final int Q8_BLOCK = 32;
+    private static final int Q8_BYTES_PER_BLOCK = 34;
 
     private static final int BLOCK = 16;
     private static final int CHUNK_ROWS = 64;
@@ -109,8 +140,9 @@ final class MtpDraftLmHeadQuantizer {
     }
 
     /**
-     * Quantize the bundled MTP predictor's FP8 {@code lm_head} to ModelOpt NVFP4 and rewire only
-     * {@code mtpLogitsVarName} in-place, leaving the target {@code logits} branch untouched.
+     * Quantize the bundled MTP predictor's FP8 or dense floating-point ({@code BFLOAT16}/{@code HALF}/{@code FLOAT})
+     * {@code lm_head} to ModelOpt NVFP4 and rewire only {@code mtpLogitsVarName} in-place, leaving the target
+     * {@code logits} branch untouched.
      *
      * @return {@code true} if {@code mtpLogitsVarName} was rewritten to {@link ModelOptNvfp4Linear}.
      */
@@ -137,12 +169,91 @@ final class MtpDraftLmHeadQuantizer {
                 return false;
             }
         }
+        return optimizeProjectionToNvfp4(decoder, mtpLogitsVarName, force,
+                NVFP4_WEIGHT_VAR, NVFP4_BLOCK_SCALE_VAR, NVFP4_GLOBAL_SCALE_VAR,
+                "[MTP-NVFP4-LMHEAD]", "bundled MTP draft lm_head");
+    }
 
-        Variable mtpLogitsVar = decoder.getVariables().get(mtpLogitsVarName);
-        if (mtpLogitsVar == null) {
+    /**
+     * Opt-in NVFP4 quantization of the target {@code logits} head ({@code -Dnd4j.lmHead.nvfp4Target=true|force}).
+     * Mirrors {@code nemochonk-fast-inference} Core 2310 (D5): after the MTP draft head has been derived from the
+     * original weights, quantizing a large (e.g. 262k-row) BF16/FP16/FP8 target {@code lm_head} to NVFP4 cuts
+     * per-step vocabulary-projection bandwidth by 1.8x-3.5x. Off by default.
+     */
+    static boolean maybeOptimizeTargetLmHead(SameDiff decoder, String logitsVarName) {
+        if (decoder == null || logitsVarName == null) {
             return false;
         }
-        String producerOpName = mtpLogitsVar.getOutputOfOp();
+        String prop = System.getProperty(TARGET_SYS_PROP);
+        if (prop == null || prop.trim().isEmpty()) {
+            return false;
+        }
+        String norm = prop.trim().toLowerCase();
+        boolean force;
+        if ("force".equals(norm)) {
+            force = true;
+        } else if ("true".equals(norm) || "1".equals(norm) || "on".equals(norm)) {
+            force = false;
+            if (!isCudaBackend()) {
+                return false;
+            }
+        } else {
+            if (!"false".equals(norm) && !"0".equals(norm) && !"off".equals(norm)) {
+                log.warn("[TARGET-NVFP4-LMHEAD] Ignoring unrecognized {}={}", TARGET_SYS_PROP, prop);
+            }
+            return false;
+        }
+        return optimizeProjectionToNvfp4(decoder, logitsVarName, force,
+                TARGET_NVFP4_WEIGHT_VAR, TARGET_NVFP4_BLOCK_SCALE_VAR, TARGET_NVFP4_GLOBAL_SCALE_VAR,
+                "[TARGET-NVFP4-LMHEAD]", "target lm_head");
+    }
+
+    /**
+     * Cross-backend on-load Q8_0 quantization of a dense {@code BFLOAT16}/{@code HALF}/{@code FLOAT} target
+     * {@code output.weight} ({@code lm_head}) via {@link GgmlQMatMul}.
+     *
+     * <p>By default, automatically rewrites large ({@code >= 256 MB}) {@code BFLOAT16} target heads (e.g. Unsloth
+     * Dynamic v3.5 {@code UD-Q8_K_XL} 248k-262k vocabularies) to {@code GGML_QUANT_Q8_0} across CUDA, Vulkan, and
+     * CPU/ARM64 NEON, halving head VRAM and decode bandwidth with near-lossless logit parity. Setting
+     * {@code -Dnd4j.lmHead.q8Target=true} enables for {@code HALF}/{@code FLOAT} as well; {@code force} bypasses the
+     * size floor (for unit tests); {@code false}/{@code 0}/{@code off} disables.</p>
+     *
+     * @return {@code true} if {@code logitsVarName} was rewritten to {@link GgmlQMatMul} ({@code Q8_0}).
+     */
+    static boolean maybeOptimizeTargetLmHeadToQ8(SameDiff decoder, String logitsVarName) {
+        if (decoder == null || logitsVarName == null) {
+            return false;
+        }
+        String prop = System.getProperty(Q8_TARGET_SYS_PROP);
+        boolean force = false;
+        boolean allowAllFloatDtypes = false;
+        if (prop != null && !prop.trim().isEmpty()) {
+            String norm = prop.trim().toLowerCase();
+            if ("false".equals(norm) || "0".equals(norm) || "off".equals(norm)) {
+                return false;
+            }
+            if ("force".equals(norm)) {
+                force = true;
+                allowAllFloatDtypes = true;
+            } else if ("true".equals(norm) || "1".equals(norm) || "on".equals(norm)) {
+                allowAllFloatDtypes = true;
+            } else {
+                log.warn("[TARGET-Q8-LMHEAD] Ignoring unrecognized {}={}", Q8_TARGET_SYS_PROP, prop);
+                return false;
+            }
+        }
+        return optimizeProjectionToQ8(decoder, logitsVarName, force, allowAllFloatDtypes,
+                TARGET_Q8_WEIGHT_VAR, "[TARGET-Q8-LMHEAD]", "target lm_head");
+    }
+
+    private static boolean optimizeProjectionToQ8(SameDiff decoder, String targetVarName, boolean force,
+                                                  boolean allowAllFloatDtypes, String weightVarName,
+                                                  String logTag, String roleLabel) {
+        Variable logitsVar = decoder.getVariables().get(targetVarName);
+        if (logitsVar == null) {
+            return false;
+        }
+        String producerOpName = logitsVar.getOutputOfOp();
         if (producerOpName == null) {
             return false;
         }
@@ -151,16 +262,344 @@ final class MtpDraftLmHeadQuantizer {
             return false;
         }
         DifferentialFunction df = producerSdOp.getOp();
-        if (!(df instanceof ModelOptFp8Linear)) {
-            return false;
-        }
         List<String> inputs = producerSdOp.getInputsToOp();
         List<String> outputs = producerSdOp.getOutputsOfOp();
-        if (inputs == null || (inputs.size() != 3 && inputs.size() != 4)
-                || outputs == null || outputs.size() != 1 || !mtpLogitsVarName.equals(outputs.get(0))) {
+        if (!(df instanceof Mmul) || inputs == null || inputs.size() != 2
+                || outputs == null || outputs.size() != 1 || !targetVarName.equals(outputs.get(0))) {
+            return false;
+        }
+        Mmul mmulOp = (Mmul) df;
+        boolean transposeA = mmulOp.numIArguments() >= 1 && mmulOp.getIArgument(0) != 0L;
+        boolean transposeB = mmulOp.numIArguments() >= 2 && mmulOp.getIArgument(1) != 0L;
+        if (transposeA) {
+            return false;
+        }
+        String xName = inputs.get(0);
+        String rhsName = inputs.get(1);
+        INDArray wArr = transposeB ? decoder.getArrForVarName(rhsName) : resolvePermutedWeight(decoder, rhsName);
+        if (wArr == null || wArr.wasClosed() || !isDenseRowMajor2D(wArr)) {
+            return false;
+        }
+        DataType wDt = wArr.dataType();
+        if (allowAllFloatDtypes) {
+            if (wDt != DataType.BFLOAT16 && wDt != DataType.HALF && wDt != DataType.FLOAT) {
+                return false;
+            }
+        } else if (wDt != DataType.BFLOAT16) {
+            return false;
+        }
+        long rows = wArr.size(0);
+        long cols = wArr.size(1);
+        if (rows <= 0 || cols <= 0 || (cols % Q8_BLOCK) != 0) {
+            return false;
+        }
+        long srcBytes = rows * cols * wDt.width();
+        if (!force && srcBytes < DEFAULT_MIN_WEIGHT_BYTES) {
+            return false;
+        }
+        long q8Bytes = rows * (cols / Q8_BLOCK) * Q8_BYTES_PER_BLOCK;
+        if (!hasMemoryHeadroom(force, q8Bytes, logTag)) {
             return false;
         }
 
+        long t0 = System.nanoTime();
+        INDArray packedQ8;
+        try {
+            packedQ8 = quantizeDenseToQ8_0(wArr);
+        } catch (Throwable t) {
+            log.warn("{} Failed to quantize {} [{}x{}] {} -> Q8_0; keeping original: {}",
+                    logTag, roleLabel, rows, cols, wDt, t.getMessage());
+            return false;
+        }
+
+        DataType outDtype = resolveQ8OutputDtype(decoder, mmulOp, targetVarName, xName, wDt);
+        installQ8Op(decoder, producerOpName, producerSdOp, inputs, xName, packedQ8, rows, cols,
+                outDtype, weightVarName);
+        boolean rewroteLast = !"lm_logits_last".equals(targetVarName)
+                && maybeShareQ8SecondaryHead(decoder, "lm_logits_last", wArr, packedQ8, rows, cols, wDt, weightVarName);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        log.info("{} Quantized {} [{}x{}] {} ({} MB) -> Q8_0 ({} MB, out={}, sharedLast={}) in {} ms",
+                logTag, roleLabel, rows, cols, wDt,
+                srcBytes / (1024L * 1024L),
+                q8Bytes / (1024L * 1024L),
+                outDtype,
+                rewroteLast,
+                elapsedMs);
+        return true;
+    }
+
+    private static boolean maybeShareQ8SecondaryHead(SameDiff decoder, String secondaryVarName,
+                                                     INDArray expectedWeight, INDArray packedQ8,
+                                                     long rows, long cols, DataType fallbackWeightDtype,
+                                                     String weightVarName) {
+        Variable secVar = decoder.getVariables().get(secondaryVarName);
+        if (secVar == null || secVar.getOutputOfOp() == null) {
+            return false;
+        }
+        String opName = secVar.getOutputOfOp();
+        SameDiffOp sdOp = decoder.getOps().get(opName);
+        if (sdOp == null) {
+            return false;
+        }
+        DifferentialFunction df = sdOp.getOp();
+        List<String> inputs = sdOp.getInputsToOp();
+        List<String> outputs = sdOp.getOutputsOfOp();
+        if (!(df instanceof Mmul) || inputs == null || inputs.size() != 2
+                || outputs == null || outputs.size() != 1 || !secondaryVarName.equals(outputs.get(0))) {
+            return false;
+        }
+        Mmul mmulOp = (Mmul) df;
+        boolean transposeA = mmulOp.numIArguments() >= 1 && mmulOp.getIArgument(0) != 0L;
+        boolean transposeB = mmulOp.numIArguments() >= 2 && mmulOp.getIArgument(1) != 0L;
+        if (transposeA) {
+            return false;
+        }
+        String xName = inputs.get(0);
+        String rhsName = inputs.get(1);
+        INDArray secWeight = transposeB ? decoder.getArrForVarName(rhsName) : resolvePermutedWeight(decoder, rhsName);
+        if (secWeight != expectedWeight) {
+            return false;
+        }
+        DataType outDtype = resolveQ8OutputDtype(decoder, mmulOp, secondaryVarName, xName, fallbackWeightDtype);
+        installQ8Op(decoder, opName, sdOp, inputs, xName, packedQ8, rows, cols, outDtype, weightVarName);
+        return true;
+    }
+
+    private static DataType resolveQ8OutputDtype(SameDiff decoder, Mmul mmulOp, String targetVarName,
+                                                 String xName, DataType fallbackWeightDtype) {
+        if (mmulOp.numDArguments() > 0 && mmulOp.dArgs().length == 1) {
+            DataType dArg = mmulOp.dArgs()[0];
+            if (dArg == DataType.FLOAT || dArg == DataType.HALF || dArg == DataType.BFLOAT16 || dArg == DataType.DOUBLE) {
+                return dArg;
+            }
+        }
+        Variable outVar = decoder.getVariables().get(targetVarName);
+        if (outVar != null && outVar.getVariable() != null) {
+            DataType outDt = outVar.getVariable().dataType();
+            if (outDt == DataType.FLOAT || outDt == DataType.HALF || outDt == DataType.BFLOAT16 || outDt == DataType.DOUBLE) {
+                return outDt;
+            }
+        }
+        Variable xVar = decoder.getVariables().get(xName);
+        if (xVar != null && xVar.getVariable() != null) {
+            DataType xDt = xVar.getVariable().dataType();
+            if (xDt == DataType.FLOAT || xDt == DataType.HALF || xDt == DataType.BFLOAT16 || xDt == DataType.DOUBLE) {
+                return DataType.doubleOrFloat32Accumulator(xDt);
+            }
+        }
+        return DataType.doubleOrFloat32Accumulator(fallbackWeightDtype);
+    }
+
+    private static void installQ8Op(SameDiff decoder, String producerOpName, SameDiffOp producerSdOp,
+                                    List<String> inputs, String xName, INDArray packedQ8,
+                                    long rows, long cols, DataType outDtype, String weightVarName) {
+        SDVariable packedVar;
+        if (decoder.hasVariable(weightVarName)) {
+            packedVar = decoder.getVariable(weightVarName);
+            if (decoder.getArrForVarName(weightVarName) != packedQ8) {
+                decoder.associateArrayWithVariable(packedQ8, weightVarName);
+            }
+        } else {
+            packedVar = decoder.constant(weightVarName, packedQ8);
+        }
+
+        GgmlQMatMul q8Op = new GgmlQMatMul();
+        q8Op.setSameDiff(decoder);
+        q8Op.setOwnName(producerOpName);
+        q8Op.addIArgument(GgmlQMatMul.GGML_QUANT_Q8_0, rows, cols, GGMLDequantize.outputCode(outDtype));
+
+        for (int i = 1; i < inputs.size(); i++) {
+            Variable oldVar = decoder.getVariables().get(inputs.get(i));
+            if (oldVar != null && oldVar.getInputsForOp() != null) {
+                oldVar.getInputsForOp().remove(producerOpName);
+            }
+        }
+
+        producerSdOp.setOp(q8Op);
+        producerSdOp.setInputsToOp(new ArrayList<>(Arrays.asList(xName, packedVar.name())));
+        Variable v = decoder.getVariables().get(packedVar.name());
+        if (v != null) {
+            List<String> consumers = v.getInputsForOp();
+            if (consumers == null) {
+                consumers = new ArrayList<>();
+                v.setInputsForOp(consumers);
+            }
+            if (!consumers.contains(producerOpName)) {
+                consumers.add(producerOpName);
+            }
+        }
+        decoder.invalidateAllPlanCaches();
+    }
+
+    /**
+     * Single-pass streaming row-parallel GGML {@code Q8_0} quantization of a dense C-order {@code [N, K]}
+     * floating-point ({@code BFLOAT16}, {@code HALF}, or {@code FLOAT}) weight matrix without materializing an
+     * intermediate {@code float[N * K]} buffer. Produces a rank-1 {@link DataType#BYTE} tensor of length
+     * {@code N * (K / 32) * 34} matching {@code GGML_QUANT_Q8_0} ({@code 2-byte LE FP16 scale + 32 signed int8}).
+     */
+    static INDArray quantizeDenseToQ8_0(INDArray weight) {
+        if (weight == null || !isDenseRowMajor2D(weight)) {
+            throw new IllegalArgumentException("Expected dense row-major 2D floating-point weight");
+        }
+        final DataType dt = weight.dataType();
+        if (dt != DataType.BFLOAT16 && dt != DataType.HALF && dt != DataType.FLOAT) {
+            throw new IllegalArgumentException("Expected BFLOAT16/HALF/FLOAT weight, got " + dt);
+        }
+        final long rows = weight.size(0);
+        final long cols = weight.size(1);
+        if (rows <= 0 || cols <= 0 || (cols % Q8_BLOCK) != 0) {
+            throw new IllegalArgumentException("Q8_0 quantization requires rows > 0, cols > 0, cols % 32 == 0");
+        }
+        Nd4j.getAffinityManager().ensureLocation(weight, AffinityManager.Location.HOST);
+
+        final int colsInt = Math.toIntExact(cols);
+        final int blocksPerRow = colsInt / Q8_BLOCK;
+        final int rowBytes = blocksPerRow * Q8_BYTES_PER_BLOCK;
+        final long totalElems = rows * cols;
+        final long totalBytes = rows * rowBytes;
+
+        final INDArray packedArr;
+        try (MemoryWorkspace ignored = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
+            packedArr = Nd4j.createUninitialized(DataType.BYTE, new long[]{totalBytes}, 'c');
+        }
+        final BytePointer packedBase = new BytePointer(packedArr.data().pointer());
+        final int numWorkers = (int) Math.min(
+                Math.max(1, Math.min(24, Runtime.getRuntime().availableProcessors())),
+                Math.max(1L, (rows + CHUNK_ROWS - 1L) / CHUNK_ROWS));
+        final boolean[] sawNonFinite = new boolean[1];
+
+        IntStream.range(0, numWorkers).parallel().forEach(workerId -> {
+            final long wRowStart = (rows * workerId) / numWorkers;
+            final long wRowEnd = (rows * (workerId + 1)) / numWorkers;
+            final int maxChunk = (int) Math.min(CHUNK_ROWS, wRowEnd - wRowStart);
+            final float[] fBuf = new float[maxChunk * colsInt];
+            final short[] sBuf = (dt == DataType.FLOAT) ? null : new short[maxChunk * colsInt];
+            final byte[] outBuf = new byte[maxChunk * rowBytes];
+            final FloatPointer fp = (dt == DataType.FLOAT)
+                    ? new FloatPointer(weight.data().pointer()).capacity(totalElems) : null;
+            final ShortPointer sp = (dt != DataType.FLOAT)
+                    ? new ShortPointer(weight.data().pointer()).capacity(totalElems) : null;
+            final BytePointer dst = new BytePointer(packedBase).capacity(totalBytes);
+
+            for (long rStart = wRowStart; rStart < wRowEnd; rStart += CHUNK_ROWS) {
+                final int rCount = (int) Math.min(CHUNK_ROWS, wRowEnd - rStart);
+                readDenseChunkAsFloat(dt, fp, sp, sBuf, fBuf, rStart * cols, rCount * colsInt);
+
+                for (int r = 0; r < rCount; r++) {
+                    final int rowInBase = r * colsInt;
+                    final int rowOutBase = r * rowBytes;
+                    for (int b = 0; b < blocksPerRow; b++) {
+                        final int blkIn = rowInBase + b * Q8_BLOCK;
+                        float amax = 0.0f;
+                        for (int i = 0; i < Q8_BLOCK; i++) {
+                            float a = Math.abs(fBuf[blkIn + i]);
+                            if (!Float.isFinite(a)) {
+                                sawNonFinite[0] = true;
+                                return;
+                            }
+                            if (a > amax) {
+                                amax = a;
+                            }
+                        }
+                        final float scale = amax / 127.0f;
+                        final short fp16Scale = floatToHalfBits(scale);
+                        final float effectiveScale = halfBitsToFloat(fp16Scale & 0xFFFF);
+                        final float invScale = effectiveScale == 0.0f ? 0.0f : (1.0f / effectiveScale);
+                        final int blkOut = rowOutBase + b * Q8_BYTES_PER_BLOCK;
+                        outBuf[blkOut] = (byte) (fp16Scale & 0xFF);
+                        outBuf[blkOut + 1] = (byte) ((fp16Scale >>> 8) & 0xFF);
+                        for (int i = 0; i < Q8_BLOCK; i++) {
+                            int q = Math.round(fBuf[blkIn + i] * invScale);
+                            if (q > 127) q = 127;
+                            else if (q < -127) q = -127;
+                            outBuf[blkOut + 2 + i] = (byte) q;
+                        }
+                    }
+                }
+                dst.position(rStart * rowBytes).put(outBuf, 0, rCount * rowBytes);
+            }
+        });
+
+        if (sawNonFinite[0]) {
+            packedArr.close();
+            throw new IllegalArgumentException("Dense weight contains NaN or Inf");
+        }
+        Nd4j.getAffinityManager().tagLocation(packedArr, AffinityManager.Location.HOST);
+        return packedArr;
+    }
+
+    /** IEEE-754 float32 -> binary16 (round-to-nearest-even, clamping finite overflow to 65504). */
+    static short floatToHalfBits(float value) {
+        int bits = Float.floatToIntBits(value);
+        int sign = (bits >>> 16) & 0x8000;
+        int exp = ((bits >>> 23) & 0xFF) - 127 + 15;
+        int mant = bits & 0x7FFFFF;
+        if (exp <= 0) {
+            if (exp < -10) {
+                return (short) sign;
+            }
+            mant = (mant | 0x800000) >>> (1 - exp);
+            if ((mant & 0x1000) != 0 && ((mant & 0x2FFF) != 0)) {
+                mant += 0x2000;
+            }
+            return (short) (sign | (mant >>> 13));
+        }
+        if (exp >= 31) {
+            return (short) (sign | 0x7BFF);
+        }
+        if ((mant & 0x1000) != 0 && ((mant & 0x2FFF) != 0)) {
+            mant += 0x2000;
+            if ((mant & 0x800000) != 0) {
+                mant = 0;
+                exp++;
+                if (exp >= 31) {
+                    return (short) (sign | 0x7BFF);
+                }
+            }
+        }
+        return (short) (sign | (exp << 10) | (mant >>> 13));
+    }
+
+    private static boolean optimizeProjectionToNvfp4(SameDiff decoder, String targetVarName, boolean force,
+                                                     String weightVarName, String blockScaleVarName,
+                                                     String globalScaleVarName, String logTag, String roleLabel) {
+        Variable logitsVar = decoder.getVariables().get(targetVarName);
+        if (logitsVar == null) {
+            return false;
+        }
+        String producerOpName = logitsVar.getOutputOfOp();
+        if (producerOpName == null) {
+            return false;
+        }
+        SameDiffOp producerSdOp = decoder.getOps().get(producerOpName);
+        if (producerSdOp == null) {
+            return false;
+        }
+        DifferentialFunction df = producerSdOp.getOp();
+        List<String> inputs = producerSdOp.getInputsToOp();
+        List<String> outputs = producerSdOp.getOutputsOfOp();
+        if (inputs == null || outputs == null || outputs.size() != 1 || !targetVarName.equals(outputs.get(0))) {
+            return false;
+        }
+
+        if (df instanceof ModelOptFp8Linear) {
+            return rewriteFp8Projection(decoder, producerOpName, producerSdOp, (ModelOptFp8Linear) df, inputs, force,
+                    weightVarName, blockScaleVarName, globalScaleVarName, logTag, roleLabel);
+        }
+        if (df instanceof Mmul) {
+            return rewriteDenseMmulProjection(decoder, producerOpName, producerSdOp, (Mmul) df, inputs, force,
+                    weightVarName, blockScaleVarName, globalScaleVarName, logTag, roleLabel);
+        }
+        return false;
+    }
+
+    private static boolean rewriteFp8Projection(SameDiff decoder, String producerOpName, SameDiffOp producerSdOp,
+                                                ModelOptFp8Linear fp8Op, List<String> inputs, boolean force,
+                                                String weightVarName, String blockScaleVarName,
+                                                String globalScaleVarName, String logTag, String roleLabel) {
+        if (inputs.size() != 3 && inputs.size() != 4) {
+            return false;
+        }
         String xName = inputs.get(0);
         String wName = inputs.get(1);
         String scaleName = inputs.get(2);
@@ -184,19 +623,13 @@ final class MtpDraftLmHeadQuantizer {
         if (scaleLen != 1L && scaleLen != rows) {
             return false;
         }
-        long fp8Bytes = rows * cols;
-        if (!force && fp8Bytes < DEFAULT_MIN_WEIGHT_BYTES) {
+        long srcBytes = rows * cols;
+        if (!force && srcBytes < DEFAULT_MIN_WEIGHT_BYTES) {
             return false;
         }
-
         long nvfp4Bytes = (rows * (cols / 2L)) + (rows * (cols / BLOCK));
-        if (!force && isCudaBackend()) {
-            long freeMem = GenerationRuntimeBudget.detectPostLoadAvailableMemoryBytes();
-            if (freeMem > 0 && freeMem < nvfp4Bytes + MIN_FREE_VRAM_HEADROOM_BYTES) {
-                log.info("[MTP-NVFP4-LMHEAD] Skipping draft lm_head NVFP4 quantization: need {} MB + 2048 MB headroom, avail {} MB",
-                        nvfp4Bytes / (1024L * 1024L), freeMem / (1024L * 1024L));
-                return false;
-            }
+        if (!hasMemoryHeadroom(force, nvfp4Bytes, logTag)) {
+            return false;
         }
 
         long t0 = System.nanoTime();
@@ -204,29 +637,145 @@ final class MtpDraftLmHeadQuantizer {
         try {
             q = quantizeFp8WeightOnly(wArr, scaleArr);
         } catch (Throwable t) {
-            log.warn("[MTP-NVFP4-LMHEAD] Failed to quantize MTP draft lm_head [{}x{}] to NVFP4; keeping FP8: {}",
-                    rows, cols, t.getMessage());
+            log.warn("{} Failed to quantize {} [{}x{}] FP8 -> NVFP4; keeping original: {}",
+                    logTag, roleLabel, rows, cols, t.getMessage());
             return false;
         }
 
-        ModelOptFp8Linear fp8Op = (ModelOptFp8Linear) df;
         boolean floatOutput = fp8Op.numIArguments() >= 1 && fp8Op.getIArgument(0) == 1L;
+        DataType[] dArgs = fp8Op.numDArguments() > 0 ? fp8Op.dArgs() : new DataType[0];
+        installNvfp4Op(decoder, producerOpName, producerSdOp, inputs, xName, q, floatOutput, dArgs,
+                weightVarName, blockScaleVarName, globalScaleVarName);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        log.info("{} Quantized {} [{}x{}] FP8 ({} MB) -> NVFP4 ({} MB) in {} ms",
+                logTag, roleLabel, rows, cols,
+                srcBytes / (1024L * 1024L),
+                nvfp4Bytes / (1024L * 1024L),
+                elapsedMs);
+        return true;
+    }
 
-        SDVariable packedVar = decoder.constant(NVFP4_WEIGHT_VAR, q.packed);
-        SDVariable blockScaleVar = decoder.constant(NVFP4_BLOCK_SCALE_VAR, q.blockScales);
-        SDVariable globalScaleVar = decoder.constant(NVFP4_GLOBAL_SCALE_VAR, q.globalScale);
+    private static boolean rewriteDenseMmulProjection(SameDiff decoder, String producerOpName, SameDiffOp producerSdOp,
+                                                      Mmul mmulOp, List<String> inputs, boolean force,
+                                                      String weightVarName, String blockScaleVarName,
+                                                      String globalScaleVarName, String logTag, String roleLabel) {
+        if (inputs.size() != 2) {
+            return false;
+        }
+        boolean transposeA = mmulOp.numIArguments() >= 1 && mmulOp.getIArgument(0) != 0L;
+        boolean transposeB = mmulOp.numIArguments() >= 2 && mmulOp.getIArgument(1) != 0L;
+        if (transposeA) {
+            return false;
+        }
+        String xName = inputs.get(0);
+        String rhsName = inputs.get(1);
+        INDArray wArr;
+        if (transposeB) {
+            wArr = decoder.getArrForVarName(rhsName);
+        } else {
+            // Handle Mmul(x, permute(W[V, H], [1, 0])) emitted by QuantizedLinear.linearMmul in SERIAL_FMA/FP32 mode.
+            wArr = resolvePermutedWeight(decoder, rhsName);
+        }
+        if (wArr == null || wArr.wasClosed() || !isDenseRowMajor2D(wArr)) {
+            return false;
+        }
+        DataType wDt = wArr.dataType();
+        if (wDt != DataType.BFLOAT16 && wDt != DataType.HALF && wDt != DataType.FLOAT) {
+            return false;
+        }
+        long rows = wArr.size(0);
+        long cols = wArr.size(1);
+        if (rows <= 0 || cols <= 0 || (cols % 32L) != 0 || (rows % 8L) != 0) {
+            return false;
+        }
+        long srcBytes = rows * cols * wDt.width();
+        if (!force && srcBytes < DEFAULT_MIN_WEIGHT_BYTES) {
+            return false;
+        }
+        long nvfp4Bytes = (rows * (cols / 2L)) + (rows * (cols / BLOCK));
+        if (!hasMemoryHeadroom(force, nvfp4Bytes, logTag)) {
+            return false;
+        }
+
+        long t0 = System.nanoTime();
+        QuantizedResult q;
+        try {
+            q = quantizeDenseWeightOnly(wArr);
+        } catch (Throwable t) {
+            log.warn("{} Failed to quantize {} [{}x{}] {} -> NVFP4; keeping original: {}",
+                    logTag, roleLabel, rows, cols, wDt, t.getMessage());
+            return false;
+        }
+
+        DataType[] dArgs = mmulOp.numDArguments() > 0 ? mmulOp.dArgs() : new DataType[0];
+        boolean floatOutput = false;
+        if (dArgs.length == 1 && dArgs[0] == DataType.FLOAT) {
+            floatOutput = true;
+        } else {
+            Variable outVar = decoder.getVariables().get(producerSdOp.getOutputsOfOp().get(0));
+            if (outVar != null && outVar.getVariable() != null
+                    && outVar.getVariable().dataType() == DataType.FLOAT) {
+                floatOutput = true;
+            }
+        }
+        installNvfp4Op(decoder, producerOpName, producerSdOp, inputs, xName, q, floatOutput, dArgs,
+                weightVarName, blockScaleVarName, globalScaleVarName);
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+        log.info("{} Quantized {} [{}x{}] {} ({} MB) -> NVFP4 ({} MB) in {} ms",
+                logTag, roleLabel, rows, cols, wDt,
+                srcBytes / (1024L * 1024L),
+                nvfp4Bytes / (1024L * 1024L),
+                elapsedMs);
+        return true;
+    }
+
+    private static INDArray resolvePermutedWeight(SameDiff decoder, String varName) {
+        Variable v = decoder.getVariables().get(varName);
+        if (v == null || v.getOutputOfOp() == null) {
+            return null;
+        }
+        SameDiffOp op = decoder.getOps().get(v.getOutputOfOp());
+        if (op == null || !(op.getOp() instanceof Permute)) {
+            return null;
+        }
+        List<String> permInputs = op.getInputsToOp();
+        if (permInputs == null || permInputs.isEmpty()) {
+            return null;
+        }
+        return decoder.getArrForVarName(permInputs.get(0));
+    }
+
+    private static boolean hasMemoryHeadroom(boolean force, long nvfp4Bytes, String logTag) {
+        if (!force && isCudaBackend()) {
+            long freeMem = GenerationRuntimeBudget.detectPostLoadAvailableMemoryBytes();
+            if (freeMem > 0 && freeMem < nvfp4Bytes + MIN_FREE_VRAM_HEADROOM_BYTES) {
+                log.info("{} Skipping NVFP4 lm_head quantization: need {} MB + 2048 MB headroom, avail {} MB",
+                        logTag, nvfp4Bytes / (1024L * 1024L), freeMem / (1024L * 1024L));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void installNvfp4Op(SameDiff decoder, String producerOpName, SameDiffOp producerSdOp,
+                                       List<String> inputs, String xName, QuantizedResult q,
+                                       boolean floatOutput, DataType[] dArgs,
+                                       String weightVarName, String blockScaleVarName, String globalScaleVarName) {
+        SDVariable packedVar = decoder.constant(weightVarName, q.packed);
+        SDVariable blockScaleVar = decoder.constant(blockScaleVarName, q.blockScales);
+        SDVariable globalScaleVar = decoder.constant(globalScaleVarName, q.globalScale);
 
         ModelOptNvfp4Linear nvfp4Op = new ModelOptNvfp4Linear();
         nvfp4Op.setSameDiff(decoder);
         nvfp4Op.setOwnName(producerOpName);
         nvfp4Op.addIArgument(floatOutput ? 1L : 0L);
-        if (fp8Op.numDArguments() > 0) {
-            for (DataType dt : fp8Op.dArgs()) {
+        if (dArgs != null) {
+            for (DataType dt : dArgs) {
                 nvfp4Op.addDArgument(dt);
             }
         }
 
-        // Detach producerOpName from the old FP8 weight/scale inputs (target logits retains its own consumer edge).
+        // Detach producerOpName from the old weight/scale inputs (other branches retain their own edges).
         for (int i = 1; i < inputs.size(); i++) {
             Variable oldVar = decoder.getVariables().get(inputs.get(i));
             if (oldVar != null && oldVar.getInputsForOp() != null) {
@@ -234,7 +783,6 @@ final class MtpDraftLmHeadQuantizer {
             }
         }
 
-        // Attach producerOpName to the 3 new NVFP4 constants and swap the op in place.
         producerSdOp.setOp(nvfp4Op);
         producerSdOp.setInputsToOp(new ArrayList<>(Arrays.asList(
                 xName, packedVar.name(), blockScaleVar.name(), globalScaleVar.name())));
@@ -251,16 +799,200 @@ final class MtpDraftLmHeadQuantizer {
                 }
             }
         }
-
         decoder.invalidateAllPlanCaches();
-        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-        log.info("[MTP-NVFP4-LMHEAD] Quantized bundled MTP draft lm_head [{}x{}] FP8 ({} MB) -> NVFP4 ({} MB) in {} ms "
-                        + "(target verify stays exact FP8)",
-                rows, cols,
-                fp8Bytes / (1024L * 1024L),
-                nvfp4Bytes / (1024L * 1024L),
-                elapsedMs);
-        return true;
+    }
+
+    /**
+     * Streaming row-parallel NVFP4 quantization of a dense C-order {@code [N, K]} floating-point
+     * ({@code BFLOAT16}, {@code HALF}, or {@code FLOAT}) weight without materializing an intermediate
+     * {@code float[N * K]} buffer. Bounds temporary memory to {@code CHUNK_ROWS * K} floats per worker
+     * (critical for 262k-row vocabularies like NemoChonk).
+     */
+    static QuantizedResult quantizeDenseWeightOnly(INDArray weight) {
+        if (weight == null || !isDenseRowMajor2D(weight)) {
+            throw new IllegalArgumentException("Expected dense row-major 2D floating-point weight");
+        }
+        final DataType dt = weight.dataType();
+        if (dt != DataType.BFLOAT16 && dt != DataType.HALF && dt != DataType.FLOAT) {
+            throw new IllegalArgumentException("Expected BFLOAT16/HALF/FLOAT weight, got " + dt);
+        }
+        final long rows = weight.size(0);
+        final long cols = weight.size(1);
+        if (rows <= 0 || cols <= 0 || (cols % BLOCK) != 0) {
+            throw new IllegalArgumentException("NVFP4 quantization requires rows > 0, cols > 0, cols % 16 == 0");
+        }
+        Nd4j.getAffinityManager().ensureLocation(weight, AffinityManager.Location.HOST);
+
+        final int colsInt = Math.toIntExact(cols);
+        final int blocksPerRow = colsInt / BLOCK;
+        final int packedCols = colsInt / 2;
+        final long totalElems = rows * cols;
+        final long packedTotalBytes = rows * packedCols;
+        final long scalesTotalBytes = rows * blocksPerRow;
+
+        final int numWorkers = (int) Math.min(
+                Math.max(1, Math.min(24, Runtime.getRuntime().availableProcessors())),
+                Math.max(1L, (rows + CHUNK_ROWS - 1L) / CHUNK_ROWS));
+
+        // Pass 1: streaming row-parallel global amax
+        final float[] workerMax = new float[numWorkers];
+        final boolean[] sawNonFinite = new boolean[1];
+        IntStream.range(0, numWorkers).parallel().forEach(workerId -> {
+            final long wRowStart = (rows * workerId) / numWorkers;
+            final long wRowEnd = (rows * (workerId + 1)) / numWorkers;
+            final int maxChunk = (int) Math.min(CHUNK_ROWS, wRowEnd - wRowStart);
+            final float[] fBuf = new float[maxChunk * colsInt];
+            final short[] sBuf = (dt == DataType.FLOAT) ? null : new short[maxChunk * colsInt];
+            final FloatPointer fp = (dt == DataType.FLOAT)
+                    ? new FloatPointer(weight.data().pointer()).capacity(totalElems) : null;
+            final ShortPointer sp = (dt != DataType.FLOAT)
+                    ? new ShortPointer(weight.data().pointer()).capacity(totalElems) : null;
+            float localMax = 0.0f;
+            for (long rStart = wRowStart; rStart < wRowEnd; rStart += CHUNK_ROWS) {
+                final int rCount = (int) Math.min(CHUNK_ROWS, wRowEnd - rStart);
+                final int count = rCount * colsInt;
+                readDenseChunkAsFloat(dt, fp, sp, sBuf, fBuf, rStart * cols, count);
+                for (int i = 0; i < count; i++) {
+                    float a = Math.abs(fBuf[i]);
+                    if (!Float.isFinite(a)) {
+                        sawNonFinite[0] = true;
+                        return;
+                    }
+                    if (a > localMax) {
+                        localMax = a;
+                    }
+                }
+            }
+            workerMax[workerId] = localMax;
+        });
+
+        if (sawNonFinite[0]) {
+            throw new IllegalArgumentException("Dense weight contains NaN or Inf");
+        }
+        float amax = 0.0f;
+        for (float cm : workerMax) {
+            if (cm > amax) {
+                amax = cm;
+            }
+        }
+        if (!(amax > 0.0f) || !Float.isFinite(amax)) {
+            throw new IllegalArgumentException("NVFP4 quantization requires finite nonzero weight, got amax=" + amax);
+        }
+
+        final float global = amax / (E2M1_MAX * E4M3_MAX);
+        final float blockDenominator = E2M1_MAX * global;
+
+        final INDArray packedArr;
+        final INDArray blockScaleArr;
+        final INDArray globalScaleArr;
+        try (MemoryWorkspace ignored = Nd4j.getWorkspaceManager().scopeOutOfWorkspaces()) {
+            packedArr = Nd4j.createUninitialized(DataType.UBYTE, new long[]{rows, packedCols}, 'c');
+            blockScaleArr = Nd4j.createUninitialized(DataType.FLOAT8, new long[]{rows, blocksPerRow}, 'c');
+            globalScaleArr = Nd4j.scalar(DataType.FLOAT, global);
+        }
+
+        final BytePointer packedBase = new BytePointer(packedArr.data().pointer());
+        final BytePointer scalesBase = new BytePointer(blockScaleArr.data().pointer());
+
+        // Pass 2: streaming row-parallel block-16 quantize & pack
+        IntStream.range(0, numWorkers).parallel().forEach(workerId -> {
+            final long wRowStart = (rows * workerId) / numWorkers;
+            final long wRowEnd = (rows * (workerId + 1)) / numWorkers;
+            final int maxChunk = (int) Math.min(CHUNK_ROWS, wRowEnd - wRowStart);
+            final float[] fBuf = new float[maxChunk * colsInt];
+            final short[] sBuf = (dt == DataType.FLOAT) ? null : new short[maxChunk * colsInt];
+            final byte[] packedBuf = new byte[maxChunk * packedCols];
+            final byte[] scaleBuf = new byte[maxChunk * blocksPerRow];
+            final FloatPointer fp = (dt == DataType.FLOAT)
+                    ? new FloatPointer(weight.data().pointer()).capacity(totalElems) : null;
+            final ShortPointer sp = (dt != DataType.FLOAT)
+                    ? new ShortPointer(weight.data().pointer()).capacity(totalElems) : null;
+            final BytePointer dstPack = new BytePointer(packedBase).capacity(packedTotalBytes);
+            final BytePointer dstScale = new BytePointer(scalesBase).capacity(scalesTotalBytes);
+
+            for (long rStart = wRowStart; rStart < wRowEnd; rStart += CHUNK_ROWS) {
+                final int rCount = (int) Math.min(CHUNK_ROWS, wRowEnd - rStart);
+                readDenseChunkAsFloat(dt, fp, sp, sBuf, fBuf, rStart * cols, rCount * colsInt);
+
+                for (int r = 0; r < rCount; r++) {
+                    final int rowInBase = r * colsInt;
+                    final int rowPackBase = r * packedCols;
+                    final int rowScaleBase = r * blocksPerRow;
+
+                    for (int b = 0; b < blocksPerRow; b++) {
+                        final int blkBase = rowInBase + b * BLOCK;
+                        float blkMax = 0.0f;
+                        for (int i = 0; i < BLOCK; i++) {
+                            float a = Math.abs(fBuf[blkBase + i]);
+                            if (a > blkMax) {
+                                blkMax = a;
+                            }
+                        }
+                        float bs = blkMax / blockDenominator;
+                        if (bs == 0.0f) {
+                            bs = 1.0f;
+                        }
+                        int scaleCode = encodeE4m3(bs);
+                        scaleBuf[rowScaleBase + b] = (byte) scaleCode;
+
+                        float denom = E4M3_POS_VALUES[scaleCode] * global;
+                        float invDenom = denom == 0.0f ? 0.0f : (1.0f / denom);
+                        final int packOut = rowPackBase + b * (BLOCK / 2);
+                        for (int i = 0; i < BLOCK; i += 2) {
+                            int c0 = encodeE2m1(fBuf[blkBase + i] * invDenom);
+                            int c1 = encodeE2m1(fBuf[blkBase + i + 1] * invDenom);
+                            packedBuf[packOut + (i >>> 1)] = (byte) (c0 | (c1 << 4));
+                        }
+                    }
+                }
+                dstPack.position(rStart * packedCols).put(packedBuf, 0, rCount * packedCols);
+                dstScale.position(rStart * blocksPerRow).put(scaleBuf, 0, rCount * blocksPerRow);
+            }
+        });
+
+        Nd4j.getAffinityManager().tagLocation(packedArr, AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(blockScaleArr, AffinityManager.Location.HOST);
+        Nd4j.getAffinityManager().tagLocation(globalScaleArr, AffinityManager.Location.HOST);
+        return new QuantizedResult(packedArr, blockScaleArr, globalScaleArr);
+    }
+
+    private static void readDenseChunkAsFloat(DataType dt, FloatPointer fp, ShortPointer sp,
+                                              short[] sBuf, float[] fBuf, long offset, int count) {
+        if (dt == DataType.FLOAT) {
+            fp.position(offset).get(fBuf, 0, count);
+        } else if (dt == DataType.BFLOAT16) {
+            sp.position(offset).get(sBuf, 0, count);
+            for (int i = 0; i < count; i++) {
+                fBuf[i] = Float.intBitsToFloat((sBuf[i] & 0xFFFF) << 16);
+            }
+        } else {
+            sp.position(offset).get(sBuf, 0, count);
+            for (int i = 0; i < count; i++) {
+                fBuf[i] = halfBitsToFloat(sBuf[i] & 0xFFFF);
+            }
+        }
+    }
+
+    private static float halfBitsToFloat(int h) {
+        int sign = (h & 0x8000) << 16;
+        int exp = (h >>> 10) & 0x1F;
+        int mant = h & 0x03FF;
+        if (exp == 0) {
+            if (mant == 0) {
+                return Float.intBitsToFloat(sign);
+            }
+            while ((mant & 0x0400) == 0) {
+                mant <<= 1;
+                exp--;
+            }
+            exp++;
+            mant &= ~0x0400;
+            return Float.intBitsToFloat(sign | ((exp + 112) << 23) | (mant << 13));
+        }
+        if (exp == 31) {
+            return Float.intBitsToFloat(sign | 0x7F800000 | (mant << 13));
+        }
+        return Float.intBitsToFloat(sign | ((exp + 112) << 23) | (mant << 13));
     }
 
     /**

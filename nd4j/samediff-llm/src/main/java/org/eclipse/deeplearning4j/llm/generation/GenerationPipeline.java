@@ -857,6 +857,12 @@ public class GenerationPipeline implements AutoCloseable {
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.DRAFT) {
                 MtpDraftLmHeadQuantizer.maybeOptimize(decoder, MTP_LOGITS_NAME);
             }
+            String targetLogitsVar = (ioConfig != null && ioConfig.getLogitsOutputName() != null)
+                    ? ioConfig.getLogitsOutputName()
+                    : "logits";
+            if (!MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHead(decoder, targetLogitsVar)) {
+                MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHeadToQ8(decoder, targetLogitsVar);
+            }
             if (config.isDspEnabled()) {
                 declareNativeDecodeInputsMutable(decoder, ioConfig);
                 enableDspIfConfigured(decoder, "decoder");

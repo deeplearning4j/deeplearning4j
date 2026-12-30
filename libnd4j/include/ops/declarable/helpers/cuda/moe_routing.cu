@@ -6610,13 +6610,31 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4Verify
         float g[TileM];
         #pragma unroll
         for (int m = 0; m < TileM; ++m) g[m] = 0.0f;
-        for (int b = lane; b < nBlocks32; b += 32) {
-            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wgRow + (b << 4)));
-            const uint16_t s2 = moeReadU16(sgRow + (b << 1));
-            const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
-            const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+        if (nBlocks32 == 64) {
+            // Round 183 fast path (dIn=2048): issue both b=lane and b=lane+32 LDG.128/LDG.16 upfront
+            // so both 16-byte row halves overlap in flight to LPDDR5X!
+            const uint4 wv0 = __ldg(reinterpret_cast<const uint4*>(wgRow + (lane << 4)));
+            const uint16_t s20 = moeReadU16(sgRow + (lane << 1));
+            const int b1 = lane + 32;
+            const uint4 wv1 = __ldg(reinterpret_cast<const uint4*>(wgRow + (b1 << 4)));
+            const uint16_t s21 = moeReadU16(sgRow + (b1 << 1));
             moeAccumNvfp4Words32<TileM, Bf16Smem>(
-                sGateUp, dInInt, b << 5, cnt, wv.x, wv.y, wv.z, wv.w, sLo, sHi, g);
+                sGateUp, dInInt, lane << 5, cnt, wv0.x, wv0.y, wv0.z, wv0.w,
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s20 & 0xFFu)),
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s20 >> 8)), g);
+            moeAccumNvfp4Words32<TileM, Bf16Smem>(
+                sGateUp, dInInt, b1 << 5, cnt, wv1.x, wv1.y, wv1.z, wv1.w,
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s21 & 0xFFu)),
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s21 >> 8)), g);
+        } else {
+            for (int b = lane; b < nBlocks32; b += 32) {
+                const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wgRow + (b << 4)));
+                const uint16_t s2 = moeReadU16(sgRow + (b << 1));
+                const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
+                const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+                moeAccumNvfp4Words32<TileM, Bf16Smem>(
+                    sGateUp, dInInt, b << 5, cnt, wv.x, wv.y, wv.z, wv.w, sLo, sHi, g);
+            }
         }
         #pragma unroll
         for (int m = 0; m < TileM; ++m) {
@@ -6642,13 +6660,29 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4Verify
         float u[TileM];
         #pragma unroll
         for (int m = 0; m < TileM; ++m) u[m] = 0.0f;
-        for (int b = lane; b < nBlocks32; b += 32) {
-            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wuRow + (b << 4)));
-            const uint16_t s2 = moeReadU16(suRow + (b << 1));
-            const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
-            const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+        if (nBlocks32 == 64) {
+            const uint4 wv0 = __ldg(reinterpret_cast<const uint4*>(wuRow + (lane << 4)));
+            const uint16_t s20 = moeReadU16(suRow + (lane << 1));
+            const int b1 = lane + 32;
+            const uint4 wv1 = __ldg(reinterpret_cast<const uint4*>(wuRow + (b1 << 4)));
+            const uint16_t s21 = moeReadU16(suRow + (b1 << 1));
             moeAccumNvfp4Words32<TileM, Bf16Smem>(
-                sGateUp, dInInt, b << 5, cnt, wv.x, wv.y, wv.z, wv.w, sLo, sHi, u);
+                sGateUp, dInInt, lane << 5, cnt, wv0.x, wv0.y, wv0.z, wv0.w,
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s20 & 0xFFu)),
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s20 >> 8)), u);
+            moeAccumNvfp4Words32<TileM, Bf16Smem>(
+                sGateUp, dInInt, b1 << 5, cnt, wv1.x, wv1.y, wv1.z, wv1.w,
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s21 & 0xFFu)),
+                moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s21 >> 8)), u);
+        } else {
+            for (int b = lane; b < nBlocks32; b += 32) {
+                const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wuRow + (b << 4)));
+                const uint16_t s2 = moeReadU16(suRow + (b << 1));
+                const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
+                const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+                moeAccumNvfp4Words32<TileM, Bf16Smem>(
+                    sGateUp, dInInt, b << 5, cnt, wv.x, wv.y, wv.z, wv.w, sLo, sHi, u);
+            }
         }
         #pragma unroll
         for (int m = 0; m < TileM; ++m) {
@@ -6668,10 +6702,13 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 3) void moeGroupedGateUpNvfp4Verify
     }
 }
 
-// Round 182: Tile-compacted Down Verify (TileM=8 or 4, 4 output rows/half-warp = 32 rows/CTA -> 2x fewer sIn reloads,
-// SMEM sTok/sRw -> 0 regs spent on token/weight metadata, decode-once FP4 nibbles!).
+// Round 183: Tile-compacted Down Verify:
+// - 8 output rows/half-warp = 64 rows/CTA (dnGrid.x = 32 on dIn=2048 -> 2x fewer CTAs & 2x fewer sDown reloads!)
+// - Bf16Smem=true: 8KB SMEM for hExp=512, TileM=8 -> __launch_bounds__(128, 6) = 6 CTAs/SM (24 warps/SM)
+// - 2-stage row-to-row LDG.128/LDG.16 software pipelining when nBlocks32 == 16 (hExp=512): overlaps row r+1's
+//   DRAM fetch with row r's FMA + red16 shuffle + atomicAdd!
 template <int TileM, bool Bf16Smem>
-SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedDownNvfp4VerifyKernel(
+SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, Bf16Smem ? 6 : 4) void moeGroupedDownNvfp4VerifyKernel(
     const float* __restrict__ interSorted,
     const uint8_t* __restrict__ wDown, const uint8_t* __restrict__ wDownScale,
     const float* __restrict__ wDownGlobal,
@@ -6696,7 +6733,8 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedDownNvfp4VerifyKe
     const int tid = static_cast<int>(threadIdx.x);
     const int halfWarp = tid >> 4;   // 0..7
     const int lane16 = tid & 15;     // 0..15
-    const LongType dBase = static_cast<LongType>(blockIdx.x) * (MOE_FFN_WARPS * 8);  // 32 rows/CTA
+    constexpr int kRowsPerHalfWarp = 8;
+    const LongType dBase = static_cast<LongType>(blockIdx.x) * (MOE_FFN_WARPS * 2 * kRowsPerHalfWarp);  // 64 rows/CTA
 
     const LongType packedStride = hExp >> 1;
     const LongType scaleStride = hExp >> 4;
@@ -6714,11 +6752,23 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedDownNvfp4VerifyKe
         const float* src = interSorted + static_cast<LongType>(pos + bi) * hExp;
         if constexpr (Bf16Smem) {
             uint16_t* dst = reinterpret_cast<uint16_t*>(sDown) + bi * hExpInt;
-            for (int i = tid; i < hExpInt; i += MOE_FFN_THREADS) {
-                const __nv_bfloat16 bh = __float2bfloat16(__ldg(src + i));
-                uint16_t bits = 0u;
-                memcpy(&bits, &bh, sizeof(uint16_t));
-                dst[i] = bits;
+            const float4* sVec = reinterpret_cast<const float4*>(src);
+            uint2* dVec = reinterpret_cast<uint2*>(dst);
+            const int nVec = hExpInt >> 2;
+            for (int i = tid; i < nVec; i += MOE_FFN_THREADS) {
+                const float4 v = __ldg(sVec + i);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                dVec[i] = make_uint2(moePack2Bf16Bits(v.x, v.y), moePack2Bf16Bits(v.z, v.w));
+#else
+                const __nv_bfloat16 b0 = __float2bfloat16(v.x);
+                const __nv_bfloat16 b1 = __float2bfloat16(v.y);
+                const __nv_bfloat16 b2 = __float2bfloat16(v.z);
+                const __nv_bfloat16 b3 = __float2bfloat16(v.w);
+                uint16_t u0 = 0u, u1 = 0u, u2 = 0u, u3 = 0u;
+                memcpy(&u0, &b0, 2); memcpy(&u1, &b1, 2); memcpy(&u2, &b2, 2); memcpy(&u3, &b3, 2);
+                dVec[i] = make_uint2(static_cast<uint32_t>(u0) | (static_cast<uint32_t>(u1) << 16),
+                                     static_cast<uint32_t>(u2) | (static_cast<uint32_t>(u3) << 16));
+#endif
             }
         } else {
             float* dst = reinterpret_cast<float*>(sDown) + bi * hExpInt;
@@ -6732,38 +6782,82 @@ SD_KERNEL __launch_bounds__(MOE_FFN_THREADS, 4) void moeGroupedDownNvfp4VerifyKe
     }
     __syncthreads();
 
-    #pragma unroll 1
-    for (int r = 0; r < 4; ++r) {
-        const LongType d = dBase + halfWarp * 4 + r;
-        if (d >= dIn) continue;
-        const uint8_t* wRow = wDown + (static_cast<LongType>(e) * dIn + d) * packedStride;
-        const uint8_t* sRow = wDownScale + (static_cast<LongType>(e) * dIn + d) * scaleStride;
-        float a[TileM];
+    auto red16 = [](float v) -> float {
         #pragma unroll
-        for (int m = 0; m < TileM; ++m) a[m] = 0.0f;
-        for (int b = lane16; b < nBlocks32; b += 16) {
-            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wRow + (b << 4)));
-            const uint16_t s2 = moeReadU16(sRow + (b << 1));
-            const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
-            const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
-            moeAccumNvfp4Words32<TileM, Bf16Smem>(
-                sDown, hExpInt, b << 5, cnt, wv.x, wv.y, wv.z, wv.w, sLo, sHi, a);
+        for (int off = 8; off >= 1; off >>= 1) {
+            v += __shfl_down_sync(0xFFFFFFFFu, v, off, 16);
         }
-        auto red16 = [](float v) -> float {
-            #pragma unroll
-            for (int off = 8; off >= 1; off >>= 1) {
-                v += __shfl_down_sync(0xFFFFFFFFu, v, off, 16);
+        return v;
+    };
+
+    const LongType dStart = dBase + static_cast<LongType>(halfWarp) * kRowsPerHalfWarp;
+    if (dStart >= dIn) return;
+    const int nRows = static_cast<int>(min(static_cast<LongType>(kRowsPerHalfWarp), dIn - dStart));
+    const uint8_t* wE = wDown + (static_cast<LongType>(e) * dIn + dStart) * packedStride;
+    const uint8_t* sE = wDownScale + (static_cast<LongType>(e) * dIn + dStart) * scaleStride;
+
+    if (nBlocks32 == 16) {
+        // Software-pipelined 2-stage row prefetch for hExp=512 (exact 16 blocks/row -> 1 LDG.128 per lane16):
+        // overlap row r+1's weight/scale DRAM load with row r's FMA + red16 shuffle + atomicAdd!
+        uint4 wvCur = __ldg(reinterpret_cast<const uint4*>(wE + (lane16 << 4)));
+        uint16_t s2Cur = moeReadU16(sE + (lane16 << 1));
+        #pragma unroll 1
+        for (int r = 0; r < nRows; ++r) {
+            uint4 wvNext{};
+            uint16_t s2Next = 0u;
+            if (r + 1 < nRows) {
+                wvNext = __ldg(reinterpret_cast<const uint4*>(
+                    wE + static_cast<LongType>(r + 1) * packedStride + (lane16 << 4)));
+                s2Next = moeReadU16(
+                    sE + static_cast<LongType>(r + 1) * scaleStride + (lane16 << 1));
             }
-            return v;
-        };
-        #pragma unroll
-        for (int m = 0; m < TileM; ++m) {
-            if (m < cnt) a[m] = red16(a[m]);
-        }
-        if (lane16 == 0) {
+            float a[TileM];
+            #pragma unroll
+            for (int m = 0; m < TileM; ++m) a[m] = 0.0f;
+            const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2Cur & 0xFFu));
+            const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2Cur >> 8));
+            moeAccumNvfp4Words32<TileM, Bf16Smem>(
+                sDown, hExpInt, lane16 << 5, cnt, wvCur.x, wvCur.y, wvCur.z, wvCur.w, sLo, sHi, a);
             #pragma unroll
             for (int m = 0; m < TileM; ++m) {
-                if (m < cnt) atomicAdd(outF32 + sTok[m] * dIn + d, sRw[m] * a[m]);
+                if (m < cnt) a[m] = red16(a[m]);
+            }
+            if (lane16 == 0) {
+                const LongType d = dStart + r;
+                #pragma unroll
+                for (int m = 0; m < TileM; ++m) {
+                    if (m < cnt) atomicAdd(outF32 + sTok[m] * dIn + d, sRw[m] * a[m]);
+                }
+            }
+            wvCur = wvNext;
+            s2Cur = s2Next;
+        }
+    } else {
+        #pragma unroll 1
+        for (int r = 0; r < nRows; ++r) {
+            const LongType d = dStart + r;
+            const uint8_t* wRow = wE + static_cast<LongType>(r) * packedStride;
+            const uint8_t* sRow = sE + static_cast<LongType>(r) * scaleStride;
+            float a[TileM];
+            #pragma unroll
+            for (int m = 0; m < TileM; ++m) a[m] = 0.0f;
+            for (int b = lane16; b < nBlocks32; b += 16) {
+                const uint4 wv = __ldg(reinterpret_cast<const uint4*>(wRow + (b << 4)));
+                const uint16_t s2 = moeReadU16(sRow + (b << 1));
+                const float sLo = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 & 0xFFu));
+                const float sHi = moeNvfp4E4M3ToFloat(static_cast<uint8_t>(s2 >> 8));
+                moeAccumNvfp4Words32<TileM, Bf16Smem>(
+                    sDown, hExpInt, b << 5, cnt, wv.x, wv.y, wv.z, wv.w, sLo, sHi, a);
+            }
+            #pragma unroll
+            for (int m = 0; m < TileM; ++m) {
+                if (m < cnt) a[m] = red16(a[m]);
+            }
+            if (lane16 == 0) {
+                #pragma unroll
+                for (int m = 0; m < TileM; ++m) {
+                    if (m < cnt) atomicAdd(outF32 + sTok[m] * dIn + d, sRw[m] * a[m]);
+                }
             }
         }
     }
@@ -7337,7 +7431,7 @@ void moeIndexedFfnNvfp4(LaunchContext* context,
             float* interF32 = reinterpret_cast<float*>(interPtr);
             const dim3 upGrid(static_cast<unsigned int>((hExp + MOE_FFN_WARPS * 4 - 1) / (MOE_FFN_WARPS * 4)),
                               static_cast<unsigned int>(maxTiles));
-            const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS * 8 - 1) / (MOE_FFN_WARPS * 8)),
+            const dim3 dnGrid(static_cast<unsigned int>((dIn + MOE_FFN_WARPS * 16 - 1) / (MOE_FFN_WARPS * 16)),
                               static_cast<unsigned int>(maxTiles));
             if (verifyUseBf16Smem) {
                 const size_t upSmem = static_cast<size_t>(8 * dIn) * sizeof(uint16_t);
@@ -7346,19 +7440,11 @@ void moeIndexedFfnNvfp4(LaunchContext* context,
                     xBuf, xTypeCode, wUpPtr, sUpPtr, gUpPtr, tiles, tileCount, sortedSlots,
                     interF32, dIn, hExp, topK, actKind, clampScale);
 
-                if (hExp <= 1024) {
-                    const size_t dnSmem = static_cast<size_t>(8 * hExp) * sizeof(float);
-                    moeSetMaxSmemCarveoutOnce(moeGroupedDownNvfp4VerifyKernel<8, false>);
-                    moeGroupedDownNvfp4VerifyKernel<8, false><<<dnGrid, MOE_FFN_THREADS, dnSmem, stream>>>(
-                        interF32, wDownPtr, sDownPtr, gDownPtr, wgtBuf, wgtTypeCode,
-                        tiles, tileCount, sortedSlots, outF32, dIn, hExp, topK);
-                } else {
-                    const size_t dnSmem = static_cast<size_t>(8 * hExp) * sizeof(uint16_t);
-                    moeSetMaxSmemCarveoutOnce(moeGroupedDownNvfp4VerifyKernel<8, true>);
-                    moeGroupedDownNvfp4VerifyKernel<8, true><<<dnGrid, MOE_FFN_THREADS, dnSmem, stream>>>(
-                        interF32, wDownPtr, sDownPtr, gDownPtr, wgtBuf, wgtTypeCode,
-                        tiles, tileCount, sortedSlots, outF32, dIn, hExp, topK);
-                }
+                const size_t dnSmem = static_cast<size_t>(8 * hExp) * sizeof(uint16_t);
+                moeSetMaxSmemCarveoutOnce(moeGroupedDownNvfp4VerifyKernel<8, true>);
+                moeGroupedDownNvfp4VerifyKernel<8, true><<<dnGrid, MOE_FFN_THREADS, dnSmem, stream>>>(
+                    interF32, wDownPtr, sDownPtr, gDownPtr, wgtBuf, wgtTypeCode,
+                    tiles, tileCount, sortedSlots, outF32, dIn, hExp, topK);
             } else {
                 const size_t upSmem = static_cast<size_t>(4 * dIn) * sizeof(float);
                 moeSetMaxSmemCarveoutOnce(moeGroupedGateUpNvfp4VerifyKernel<4, false>);

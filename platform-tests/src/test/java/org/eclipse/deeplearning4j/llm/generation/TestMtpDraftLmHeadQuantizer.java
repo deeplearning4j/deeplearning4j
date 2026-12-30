@@ -404,6 +404,113 @@ public class TestMtpDraftLmHeadQuantizer {
         }
     }
 
+    @Test
+    public void testRound183Bf16DraftNvfp4AndTargetQ8WithLastPosSharing() {
+        final int vocab = 256;
+        final int hidden = 128;
+        final int seqLen = 8;
+        Random rng = new Random(2026123101L);
+        float[] wData = new float[vocab * hidden];
+        for (int i = 0; i < wData.length; i++) {
+            wData[i] = (float) (rng.nextGaussian() * 0.08);
+        }
+        float[] xData = new float[seqLen * hidden];
+        for (int i = 0; i < xData.length; i++) {
+            xData[i] = (float) (rng.nextGaussian() * 0.5);
+        }
+        float[] xLastData = new float[hidden];
+        System.arraycopy(xData, (seqLen - 1) * hidden, xLastData, 0, hidden);
+
+        String prevDraftProp = System.getProperty(MtpDraftLmHeadQuantizer.SYS_PROP);
+        String prevQ8Prop = System.getProperty(MtpDraftLmHeadQuantizer.Q8_TARGET_SYS_PROP);
+        System.setProperty(MtpDraftLmHeadQuantizer.SYS_PROP, "force");
+        System.setProperty(MtpDraftLmHeadQuantizer.Q8_TARGET_SYS_PROP, "force");
+        try (INDArray wBf16 = Nd4j.create(wData, new long[]{vocab, hidden}, DataType.BFLOAT16);
+             INDArray xBf16 = Nd4j.create(xData, new long[]{1, seqLen, hidden}, DataType.BFLOAT16);
+             INDArray xLastBf16 = Nd4j.create(xLastData, new long[]{1, 1, hidden}, DataType.BFLOAT16)) {
+
+            SameDiff sd = SameDiff.create();
+            org.nd4j.autodiff.samediff.SDVariable xIn = sd.placeHolder("x", DataType.BFLOAT16, 1, seqLen, hidden);
+            org.nd4j.autodiff.samediff.SDVariable xLastIn = sd.placeHolder("x_last", DataType.BFLOAT16, 1, 1, hidden);
+            org.nd4j.autodiff.samediff.SDVariable wVar = sd.var("lm_head.weight", wBf16.dup());
+
+            // 1. DFlash2 draft logits: Mmul(x, lm_head.weight, transposeB=true, FLOAT)
+            org.nd4j.linalg.api.blas.params.MMulTranspose tB =
+                    org.nd4j.linalg.api.blas.params.MMulTranspose.builder().transposeB(true).build();
+            new org.nd4j.linalg.api.ops.impl.reduce.Mmul(
+                    sd, xIn, wVar, tB, org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                    .outputVariable().rename("dflash_draft_logits");
+
+            // 2. Target lm_logits & lm_logits_last: Mmul(x, permute(lm_head.weight, 1, 0), allFalse, FLOAT)
+            org.nd4j.autodiff.samediff.SDVariable wT = wVar.permute(1, 0);
+            new org.nd4j.linalg.api.ops.impl.reduce.Mmul(
+                    sd, xIn, wT, org.nd4j.linalg.api.blas.params.MMulTranspose.allFalse(),
+                    org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                    .outputVariable().rename("lm_logits");
+            new org.nd4j.linalg.api.ops.impl.reduce.Mmul(
+                    sd, xLastIn, wT, org.nd4j.linalg.api.blas.params.MMulTranspose.allFalse(),
+                    org.nd4j.linalg.api.ops.impl.reduce.Mmul.Arithmetic.LEGACY, DataType.FLOAT)
+                    .outputVariable().rename("lm_logits_last");
+
+            java.util.Map<String, INDArray> feed = new java.util.HashMap<>();
+            feed.put("x", xBf16);
+            feed.put("x_last", xLastBf16);
+            java.util.Map<String, INDArray> refOut = sd.output(
+                    feed, "dflash_draft_logits", "lm_logits", "lm_logits_last");
+            float[] refDraft = refOut.get("dflash_draft_logits").data().asFloat();
+            float[] refTarget = refOut.get("lm_logits").data().asFloat();
+            float[] refLast = refOut.get("lm_logits_last").data().asFloat();
+            refOut.values().forEach(INDArray::close);
+
+            // Rewrite draft -> NVFP4, then target lm_logits (+ shared lm_logits_last) -> Q8_0
+            assertTrue(MtpDraftLmHeadQuantizer.maybeOptimize(sd, "dflash_draft_logits"),
+                    "dflash_draft_logits BF16->NVFP4 rewrite must succeed");
+            assertTrue(MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHeadToQ8(sd, "lm_logits"),
+                    "lm_logits BF16->Q8_0 rewrite must succeed");
+
+            assertTrue(sd.getOps().get(sd.getVariables().get("dflash_draft_logits").getOutputOfOp()).getOp()
+                            instanceof org.nd4j.linalg.api.ops.impl.transforms.custom.ModelOptNvfp4Linear,
+                    "dflash_draft_logits must be ModelOptNvfp4Linear");
+            org.nd4j.autodiff.samediff.internal.SameDiffOp lmOp =
+                    sd.getOps().get(sd.getVariables().get("lm_logits").getOutputOfOp());
+            org.nd4j.autodiff.samediff.internal.SameDiffOp lastOp =
+                    sd.getOps().get(sd.getVariables().get("lm_logits_last").getOutputOfOp());
+            assertTrue(lmOp.getOp() instanceof org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul,
+                    "lm_logits must be GgmlQMatMul");
+            assertTrue(lastOp.getOp() instanceof org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul,
+                    "lm_logits_last must be GgmlQMatMul");
+            assertEquals(MtpDraftLmHeadQuantizer.TARGET_Q8_WEIGHT_VAR, lmOp.getInputsToOp().get(1));
+            assertEquals(MtpDraftLmHeadQuantizer.TARGET_Q8_WEIGHT_VAR, lastOp.getInputsToOp().get(1),
+                    "lm_logits_last must share TARGET_Q8_WEIGHT_VAR with lm_logits");
+
+            java.util.Map<String, INDArray> optOut = sd.output(
+                    feed, "dflash_draft_logits", "lm_logits", "lm_logits_last");
+            float[] optDraft = optOut.get("dflash_draft_logits").data().asFloat();
+            float[] optTarget = optOut.get("lm_logits").data().asFloat();
+            float[] optLast = optOut.get("lm_logits_last").data().asFloat();
+            optOut.values().forEach(INDArray::close);
+
+            assertTrue(cosine(refDraft, optDraft) > 0.990,
+                    "NVFP4 draft logits cosine too low: " + cosine(refDraft, optDraft));
+            assertTrue(cosine(refTarget, optTarget) > 0.9995,
+                    "Q8_0 target logits cosine too low: " + cosine(refTarget, optTarget));
+            assertTrue(cosine(refLast, optLast) > 0.9995,
+                    "Q8_0 lm_logits_last cosine too low: " + cosine(refLast, optLast));
+            for (int t = 0; t < seqLen; t++) {
+                float[] rRow = Arrays.copyOfRange(refTarget, t * vocab, (t + 1) * vocab);
+                float[] oRow = Arrays.copyOfRange(optTarget, t * vocab, (t + 1) * vocab);
+                assertEquals(argmax(rRow), argmax(oRow), "Q8_0 argmax mismatch at seq pos " + t);
+            }
+            assertEquals(argmax(refLast), argmax(optLast), "Q8_0 lm_logits_last argmax mismatch");
+            sd.close();
+        } finally {
+            if (prevDraftProp == null) System.clearProperty(MtpDraftLmHeadQuantizer.SYS_PROP);
+            else System.setProperty(MtpDraftLmHeadQuantizer.SYS_PROP, prevDraftProp);
+            if (prevQ8Prop == null) System.clearProperty(MtpDraftLmHeadQuantizer.Q8_TARGET_SYS_PROP);
+            else System.setProperty(MtpDraftLmHeadQuantizer.Q8_TARGET_SYS_PROP, prevQ8Prop);
+        }
+    }
+
     private static byte[] readRawBytes(INDArray arr) {
         Nd4j.getAffinityManager().ensureLocation(arr, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
         int n = Math.toIntExact(arr.length());
