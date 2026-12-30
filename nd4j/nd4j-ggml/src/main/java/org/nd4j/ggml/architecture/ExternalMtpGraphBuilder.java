@@ -205,7 +205,10 @@ public final class ExternalMtpGraphBuilder {
         INDArray fc3Tap = overlayWeights.get("blk.0.nextn.fc_3tap.weight");
         if (fc3Tap != null) {
             int hiddenD = (int) fc3Tap.size(0);
-            DataType dtype = TargetHiddenTapper.inferWorkingDtype(sd);
+            SDVariable mtpTargetPh = sd.getVariable("mtp_target_hidden_states");
+            DataType dtype = (mtpTargetPh != null && mtpTargetPh.dataType() != null && mtpTargetPh.dataType().isFPType())
+                    ? mtpTargetPh.dataType()
+                    : TargetHiddenTapper.inferWorkingDtype(sd);
             int tap0Block = NemoChonkArchitecture.resolveEagle3Tap0Block(mtpLayerIdx);
             int tap1Block = NemoChonkArchitecture.resolveEagle3Tap1Block(mtpLayerIdx);
             SDVariable tap0 = sd.getVariable("attn_norm_" + tap0Block);
@@ -229,7 +232,16 @@ public final class ExternalMtpGraphBuilder {
             }
             Map<String, INDArray> fcMap = Collections.singletonMap(fcVarName, fcAdapted);
             SDVariable delta = QuantizedLinear.matMul(sd, "ext_mtp_3tap_delta", hCat, fcVar, fcMap, fcVarName, dtype);
-            SDVariable fused = finalHidden.add("ext_mtp_3tap_fused", delta);
+            SDVariable baseHidden = finalHidden.dataType() == dtype
+                    ? finalHidden
+                    : GGMLDTypePolicy.castTo(finalHidden, "ext_mtp_3tap_base_cast", dtype);
+            SDVariable deltaAligned = delta.dataType() == dtype
+                    ? delta
+                    : GGMLDTypePolicy.castTo(delta, "ext_mtp_3tap_delta_cast", dtype);
+            SDVariable fused = baseHidden.add("ext_mtp_3tap_fused", deltaAligned);
+            if (fused.dataType() != dtype) {
+                fused = GGMLDTypePolicy.castTo(fused, "ext_mtp_3tap_fused_cast", dtype);
+            }
 
             if (sd.hasVariable(TargetHiddenTapper.TARGET_HIDDEN_STATES)) {
                 Variable thVar = sd.getVariables().get(TargetHiddenTapper.TARGET_HIDDEN_STATES);

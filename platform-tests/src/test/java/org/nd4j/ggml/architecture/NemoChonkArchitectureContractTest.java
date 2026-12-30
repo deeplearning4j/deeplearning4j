@@ -1595,6 +1595,85 @@ public class NemoChonkArchitectureContractTest {
     }
 
     @Test
+    @DisplayName("Round 179B: BF16 NemoChonk + FP32 past_gdn_state.0 preserves BFLOAT16 target_hidden_states under 3-Tap EAGLE-3 overlay")
+    void testRound179bBf16Eagle3OverlayPreservesTargetHiddenDtypeWithFp32GdnState() throws IOException {
+        FixtureData fx = buildFixture("score", 0.0f, false, true);
+
+        Path baseDir = tempDir.resolve("nemochonk_r179b_bf16");
+        Files.createDirectories(baseDir);
+        Files.writeString(baseDir.resolve("params.json"), GSON.toJson(fx.paramsJson), StandardCharsets.UTF_8);
+        writeSingleShardWithConsolidatedIndex(baseDir, "consolidated.safetensors", fx.safeTensors);
+
+        SafeTensorsPipelineLoader loader = new SafeTensorsPipelineLoader();
+        PipelineLoader.LoadConfig cfg = PipelineLoader.LoadConfig.builder()
+                .dataType("bfloat16")
+                .build();
+        SameDiff baseGraph = loader.loadModel(baseDir.toFile(), cfg);
+
+        assertEquals(DataType.FLOAT, baseGraph.getVariable("past_gdn_state.0").dataType(),
+                "GDN recurrent state must remain FLOAT32 even in BF16 graph");
+        assertEquals(DataType.BFLOAT16, baseGraph.getVariable("mtp_target_hidden_states").dataType(),
+                "MTP target_hidden_states input must be BFLOAT16");
+        assertEquals(DataType.BFLOAT16, TargetHiddenTapper.inferWorkingDtype(baseGraph),
+                "TargetHiddenTapper.inferWorkingDtype must not pick FP32 past_gdn_state.0 over BF16 trunk/MTP tensors");
+
+        Nd4j.getRandom().setSeed(17902L);
+        Map<String, INDArray> overlayTensors = new LinkedHashMap<>();
+        overlayTensors.put("mtp_fc_3tap.weight", randMat(DIM, 3 * DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_linear.weight", randMat(DIM, 2 * DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_norm_e.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_norm_h.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.attention_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.attention.wq.weight", randMat(N_HEADS * HEAD_DIM, DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.attention.wk.weight", randMat(N_KV_HEADS * HEAD_DIM, DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.attention.wv.weight", randMat(N_KV_HEADS * HEAD_DIM, DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.attention.wo.weight", randMat(DIM, N_HEADS * HEAD_DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.ffn_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.shortcut_moe_pre_norm.weight", Nd4j.ones(DataType.FLOAT, DIM).add(randVec(DIM)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.gate.weight", randMat(N_EXPERTS, DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.router_biases", randVec(N_EXPERTS).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.routed_expert_down_proj.weight", randMat(EXP_LATENT, DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.routed_expert_norm.weight", Nd4j.ones(DataType.FLOAT, EXP_LATENT).add(randVec(EXP_LATENT)).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.routed_expert_up_proj.weight", randMat(DIM, EXP_LATENT).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.shared_experts.w1.weight", randMat(HIDDEN_DIM, DIM).castTo(DataType.BFLOAT16));
+        overlayTensors.put("mtp_layers.0.shared_experts.w2.weight", randMat(DIM, HIDDEN_DIM).castTo(DataType.BFLOAT16));
+
+        Path overlayDir = tempDir.resolve("nemochonk_r179b_overlay");
+        Files.createDirectories(overlayDir);
+        writeSingleShardWithConsolidatedIndex(overlayDir, "eagle3_v10_crown.safetensors", overlayTensors);
+        Path overlayFile = overlayDir.resolve("eagle3_v10_crown.safetensors");
+
+        SafeTensorsExternalMtpHeadProvider provider = new SafeTensorsExternalMtpHeadProvider();
+        ExternalMtpHeadProvider.InjectionResult res = provider.inject(baseGraph, overlayFile);
+        assertEquals(ExternalMtpGraphBuilder.FORMAT_NEMOCHONK_OVERLAY, res.getFormat());
+
+        assertEquals(DataType.BFLOAT16, baseGraph.getVariable("target_hidden_states").dataType(),
+                "Overlaid target_hidden_states must stay BFLOAT16 to match mtp_target_hidden_states for CUDA batched repair");
+
+        Map<String, INDArray> inputs = buildForwardInputs(1, 3, 6, true);
+        Map<String, INDArray> typedInputs = new LinkedHashMap<>();
+        for (Map.Entry<String, INDArray> e : inputs.entrySet()) {
+            SDVariable v = baseGraph.getVariable(e.getKey());
+            INDArray arr = e.getValue();
+            if (v != null && v.dataType() != null && v.dataType().isFPType() && arr.dataType() != v.dataType()) {
+                arr = arr.castTo(v.dataType());
+            }
+            typedInputs.put(e.getKey(), arr);
+        }
+        Map<String, INDArray> out = baseGraph.output(typedInputs,
+                Arrays.asList("logits", "last_hidden_state", "target_hidden_states", "mtp_logits"));
+        INDArray th = out.get("target_hidden_states");
+        INDArray lh = out.get("last_hidden_state");
+        assertEquals(DataType.BFLOAT16, th.dataType(),
+                "Runtime target_hidden_states array must be BFLOAT16");
+        assertFiniteNonZero(th.castTo(DataType.FLOAT), "bf16 overlay target_hidden_states");
+        double tapDelta = Transforms.abs(th.castTo(DataType.FLOAT).sub(lh.castTo(DataType.FLOAT)))
+                .maxNumber().doubleValue();
+        assertTrue(tapDelta > 1e-4, "BF16 3-tap residual delta must be non-zero, got " + tapDelta);
+    }
+
+    @Test
     @DisplayName("Round 177: Split-Scale MXFP4 (PackMxfp4RoutedExperts) fast Pack4 decode, grouped MTP verify, and TC prefill CUDA parity")
     void testRound177SplitScaleMxfp4FastDecodeVerifyAndTcPrefillParity() {
         final float[] E2M1 = {0f, 0.5f, 1f, 1.5f, 2f, 3f, 4f, 6f, -0f, -0.5f, -1f, -1.5f, -2f, -3f, -4f, -6f};

@@ -189,7 +189,10 @@ public final class TargetHiddenTapper {
      * Infers the trunk working compute {@link DataType} from its KV caches or embeddings.
      */
     public static DataType inferWorkingDtype(SameDiff sd) {
-        for (String name : new String[]{"past_key_values.0.key", "past_key_values.1.key", "past_gdn_state.0"}) {
+        // Check MTP/hidden/KV variables BEFORE recurrent GDN state (past_gdn_state.* is always FP32
+        // even on BF16/FP16 hybrid models like NemoChonk/Qwen4).
+        for (String name : new String[]{"mtp_target_hidden_states", "last_hidden_state",
+                "past_key_values.0.key", "past_key_values.1.key"}) {
             if (sd.hasVariable(name)) {
                 DataType dt = sd.getVariable(name).dataType();
                 if (dt != null && dt.isFPType()) {
@@ -208,6 +211,12 @@ public final class TargetHiddenTapper {
         SDVariable emb = resolveTokenEmbedding(sd);
         if (emb != null && emb.dataType() != null && emb.dataType().isFPType()) {
             return emb.dataType();
+        }
+        if (sd.hasVariable("past_gdn_state.0")) {
+            DataType dt = sd.getVariable("past_gdn_state.0").dataType();
+            if (dt != null && dt.isFPType()) {
+                return dt;
+            }
         }
         return DataType.FLOAT;
     }
