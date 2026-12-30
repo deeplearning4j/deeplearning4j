@@ -87,6 +87,7 @@ jobs:
     outputs:
       source: ${{ steps.source.outputs.result }}
       linux: ${{ steps.rows.outputs.linux }}
+      host-cuda-base: ${{ steps.rows.outputs['host-cuda-base'] }}
       host: ${{ steps.rows.outputs.host }}
       release-version: ${{ steps.publication.outputs.release-version }}
       snapshot-version: ${{ steps.publication.outputs.snapshot-version }}
@@ -235,10 +236,14 @@ jobs:
           linux=$(python release/github/prepare-worker.py matrix \
             --workflow "$WORKFLOW" --group linux --runner-override "$RUNNER_OVERRIDE" \
             --classifiers "$CLASSIFIERS" --selection-mode "$selection_mode")
+          host_cuda_base=$(python release/github/prepare-worker.py matrix \
+            --workflow "$WORKFLOW" --group host --host-stage cuda-base --runner-override "$RUNNER_OVERRIDE" \
+            --classifiers "$CLASSIFIERS" --selection-mode "$selection_mode")
           host=$(python release/github/prepare-worker.py matrix \
-            --workflow "$WORKFLOW" --group host --runner-override "$RUNNER_OVERRIDE" \
+            --workflow "$WORKFLOW" --group host --host-stage remaining --runner-override "$RUNNER_OVERRIDE" \
             --classifiers "$CLASSIFIERS" --selection-mode "$selection_mode")
           printf 'linux=%s\n' "$linux" >>"$GITHUB_OUTPUT"
+          printf 'host-cuda-base=%s\n' "$host_cuda_base" >>"$GITHUB_OUTPUT"
           printf 'host=%s\n' "$host" >>"$GITHUB_OUTPUT"
 
   linux:
@@ -294,9 +299,61 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  host:
+  host-cuda-base:
     needs: matrix
-    if: needs.matrix.outputs.host != '[]'
+    if: needs.matrix.outputs['host-cuda-base'] != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs['host-cuda-base']) }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 720
+    steps:
+      - name: Require a GitHub-hosted runner
+        if: runner.environment != 'github-hosted'
+        shell: bash
+        run: |
+          echo "::error::Release jobs run on GitHub-hosted runners only; this runner reports '${{ runner.environment }}'."
+          exit 1
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.matrix.outputs.source }}
+      - name: Run worker
+        id: worker
+        uses: ./.github/actions/run-release-worker
+        with:
+          shard: ${{ matrix.shard }}
+          variant: ${{ matrix.variant }}
+          dependency-cache-key: ${{ matrix.dependencyCacheKey }}
+          source-commit: ${{ needs.matrix.outputs.source }}
+          release-version: ${{ needs.matrix.outputs['release-version'] }}
+          snapshot-version: ${{ needs.matrix.outputs['snapshot-version'] }}
+          build-threads: ${{ inputs.buildThreads }}
+          maven-flags: ${{ inputs.mvnFlags }}
+          libnd4j-url: ${{ inputs.libnd4jUrl }}
+          build-aot: ${{ inputs.buildAot }}
+          aot-all-spins: ${{ inputs.aotAllSpins }}
+          r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}
+          r2-secret-access-key: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      - name: Upload staged worker result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-worker-${{ matrix.artifactId }}
+          path: |
+            ${{ github.workspace }}/.release-worker/${{ matrix.shard }}/${{ matrix.variant }}
+            !${{ github.workspace }}/.release-worker/${{ matrix.shard }}/${{ matrix.variant }}/${{ inputs.workflow == 'all' && 'sdk-assets' || 'full-repository-exclusion-unused' }}/**
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 7
+
+  host:
+    needs: [matrix, host-cuda-base]
+    if: ${{ always() && needs.matrix.result == 'success' &&
+      (needs.host-cuda-base.result == 'success' || needs.host-cuda-base.result == 'skipped') &&
+      needs.matrix.outputs.host != '[]' }}
     strategy:
       fail-fast: false
       matrix:
@@ -351,11 +408,12 @@ jobs:
       source-commit: ${{ needs.matrix.outputs.source }}
       publication-mode: ${{ steps.staged.outputs['publication-mode'] }}
       publish: ${{ steps.staged.outputs.publish }}
-    needs: [matrix, linux, host]
+    needs: [matrix, linux, host, host-cuda-base]
     if: ${{ always() && needs.matrix.result == 'success' &&
       (needs.linux.result == 'success' || needs.linux.result == 'skipped') &&
       (needs.host.result == 'success' || needs.host.result == 'skipped') &&
-      (needs.matrix.outputs.linux != '[]' || needs.matrix.outputs.host != '[]') }}
+      (needs.host-cuda-base.result == 'success' || needs.host-cuda-base.result == 'skipped') &&
+      (needs.matrix.outputs.linux != '[]' || needs.matrix.outputs.host != '[]' || needs.matrix.outputs['host-cuda-base'] != '[]') }}
     name: publish / staged Maven repository
     runs-on: ubuntu-22.04
     timeout-minutes: 180

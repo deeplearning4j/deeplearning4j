@@ -398,6 +398,33 @@ def workflow_rows(
     return rows
 
 
+def split_host_cuda_warmup(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Separate multi-variant Windows CUDA base rows to warm shared R2 sccache first.
+
+    When a Windows CUDA shard builds both its base variant and secondary variants
+    (cudnn/compile) in the same workflow run, running base first warms C++/PTX/CUBIN
+    cache entries in R2 so secondary variants avoid duplicating cold compilations.
+    Single-variant targeted retries and non-CUDA host shards stay in remaining.
+    """
+    variants_by_shard: dict[str, set[str]] = {}
+    for row in rows:
+        if row.get("os") == "windows" and "-cuda-" in str(row.get("shard", "")):
+            variants_by_shard.setdefault(str(row["shard"]), set()).add(str(row["variant"]))
+    warmup_shards = {
+        shard_id
+        for shard_id, variants in variants_by_shard.items()
+        if "base" in variants and len(variants) > 1
+    }
+    warmup: list[dict] = []
+    remaining: list[dict] = []
+    for row in rows:
+        if row.get("shard") in warmup_shards and row.get("variant") == "base":
+            warmup.append(row)
+        else:
+            remaining.append(row)
+    return warmup, remaining
+
+
 def infer_release_version(source: Path) -> str:
     root = ET.parse(source / "pom.xml").getroot()
     namespace = {"m": "http://maven.apache.org/POM/4.0.0"}
@@ -505,6 +532,12 @@ def parse_args() -> argparse.Namespace:
     matrix_parser = subparsers.add_parser("matrix")
     matrix_parser.add_argument("--workflow", required=True)
     matrix_parser.add_argument("--group", choices=("linux", "host"), required=True)
+    matrix_parser.add_argument(
+        "--host-stage",
+        choices=("all", "cuda-base", "remaining"),
+        default="all",
+        help="Optional staging split for host group (cuda-base warms R2 before remaining variants)",
+    )
     matrix_parser.add_argument("--runner-override", default="")
     matrix_parser.add_argument(
         "--classifiers",
@@ -552,7 +585,7 @@ def main() -> None:
     plan = load_json(args.plan)
     if args.command == "matrix":
         matrix = load_json(args.matrix)
-        print(json.dumps(workflow_rows(
+        rows = workflow_rows(
             plan,
             matrix,
             args.workflow,
@@ -560,7 +593,11 @@ def main() -> None:
             args.runner_override.strip(),
             args.classifiers.strip(),
             args.selection_mode,
-        ), separators=(",", ":")))
+        )
+        if args.group == "host" and args.host_stage != "all":
+            warmup, remaining = split_host_cuda_warmup(rows)
+            rows = warmup if args.host_stage == "cuda-base" else remaining
+        print(json.dumps(rows, separators=(",", ":")))
         return
 
     config = worker_config(args)

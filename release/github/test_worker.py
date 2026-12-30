@@ -321,8 +321,8 @@ class WorkflowMatrixTests(unittest.TestCase):
             "this runner reports '${{ runner.environment }}'.\"\n"
             "          exit 1\n"
         )
-        self.assertEqual(5, workflow.count(guard))
-        for job in ("matrix", "linux", "host", "publish", "deploy"):
+        self.assertEqual(6, workflow.count(guard))
+        for job in ("matrix", "linux", "host-cuda-base", "host", "publish", "deploy"):
             with self.subTest(job=job):
                 body = workflow.split(f"\n  {job}:\n", 1)[1]
                 self.assertTrue(body.split("    steps:\n", 1)[1].startswith(guard))
@@ -336,7 +336,7 @@ class WorkflowMatrixTests(unittest.TestCase):
             1, workflow.count("ref: ${{ steps.source.outputs.result }}")
         )
         self.assertEqual(
-            2, workflow.split("\n  publish:", 1)[0].count("ref: ${{ needs.matrix.outputs.source }}")
+            3, workflow.split("\n  publish:", 1)[0].count("ref: ${{ needs.matrix.outputs.source }}")
         )
         # Workers build the pinned source; the publisher must use tooling that
         # understands the invoking workflow's verification flags.
@@ -384,7 +384,7 @@ class WorkflowMatrixTests(unittest.TestCase):
 
         reusable = (ROOT / ".github/workflows/_release-worker.yml").read_text()
         self.assertIn("          TARGETED_RETRY: ${{ inputs.targetedRetry }}", reusable)
-        self.assertEqual(2, reusable.count('--selection-mode "$selection_mode"'))
+        self.assertEqual(3, reusable.count('--selection-mode "$selection_mode"'))
 
     def test_every_covered_release_workflow_has_exactly_one_worker_mapping(self):
         self.assertEqual(
@@ -653,6 +653,38 @@ class WorkflowMatrixTests(unittest.TestCase):
                 shard["artifactRules"]["artifactIds"],
             )
             self.assertIn(":nd4j-cuda-13.1-platform", shard["build"]["modules"])
+
+    def test_windows_cuda_host_warmup_splits_base_before_secondary_variants(self):
+        windows_cuda = prepare_worker.workflow_rows(
+            self.plan, self.matrix, "build-deploy-windows-cuda-12.9.yml", "host"
+        )
+        warmup, remaining = prepare_worker.split_host_cuda_warmup(windows_cuda)
+        self.assertEqual(["windows-x86_64-cuda-12-9"], [r["artifactId"] for r in warmup])
+        self.assertEqual(
+            ["windows-x86_64-cuda-12-9-cudnn", "windows-x86_64-cuda-12-9-compile"],
+            [r["artifactId"] for r in remaining],
+        )
+
+        # Single-variant targeted retry must not split (runs directly in host).
+        single = prepare_worker.workflow_rows(
+            self.plan,
+            self.matrix,
+            "build-deploy-windows-cuda-12.9.yml",
+            "host",
+            classifiers="windows-x86_64-cuda-12-9",
+            selection_mode="targeted",
+        )
+        w_single, r_single = prepare_worker.split_host_cuda_warmup(single)
+        self.assertEqual([], w_single)
+        self.assertEqual(["windows-x86_64-cuda-12-9"], [r["artifactId"] for r in r_single])
+
+        # Non-CUDA Windows CPU stays entirely in remaining.
+        win_cpu = prepare_worker.workflow_rows(
+            self.plan, self.matrix, "build-deploy-windows.yml", "host"
+        )
+        w_cpu, r_cpu = prepare_worker.split_host_cuda_warmup(win_cpu)
+        self.assertEqual([], w_cpu)
+        self.assertEqual(len(win_cpu), len(r_cpu))
 
     def test_windows_arm64_cuda_13_5_uses_windows_11_arm_without_cudnn(self):
         rows = prepare_worker.workflow_rows(
@@ -1106,7 +1138,7 @@ class WorkflowMatrixTests(unittest.TestCase):
         self.assertIn("source-commit: ${{ needs.matrix.outputs.source }}", workflow)
         # Native worker uploads are distinct from the retained merged repository.
         worker_jobs = workflow.split("\n  publish:", 1)[0]
-        self.assertEqual(2, worker_jobs.count("compression-level: 0"))
+        self.assertEqual(3, worker_jobs.count("compression-level: 0"))
         self.assertIn(
             '<target if="dl4j.prune.native.intermediates">', vulkan_pom
         )
@@ -1150,7 +1182,7 @@ class WorkflowMatrixTests(unittest.TestCase):
             action,
         )
         self.assertEqual(
-            2, workflow.count("dependency-cache-key: ${{ matrix.dependencyCacheKey }}")
+            3, workflow.count("dependency-cache-key: ${{ matrix.dependencyCacheKey }}")
         )
         self.assertNotIn("actions/cache", workflow)
         self.assertNotIn("actions/cache", action)
@@ -1200,7 +1232,8 @@ class WorkflowMatrixTests(unittest.TestCase):
                 "--url https://central.sonatype.com/repository/maven-snapshots/"
             ),
         )
-        self.assertIn("needs: [matrix, linux, host]", workflow)
+        self.assertIn("needs: [matrix, linux, host, host-cuda-base]", workflow)
+        self.assertIn("needs: [matrix, host-cuda-base]", workflow)
         self.assertNotIn("max-parallel: 1", workflow)
         self.assertIn("merge-multiple: false", workflow)
         self.assertIn("if: ${{ always() && needs.matrix.result == 'success'", workflow)

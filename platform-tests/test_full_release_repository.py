@@ -261,7 +261,8 @@ class FullRepositoryTest(unittest.TestCase):
         self.assertIn("set -Eeuo pipefail", matrix_job)
         self.assertNotIn("continue-on-error", matrix_job)
         self.assertIn("needs: matrix", workflow.split("\n  linux:", 1)[1].split("steps:", 1)[0])
-        self.assertIn("needs: matrix", workflow.split("\n  host:", 1)[1].split("steps:", 1)[0])
+        self.assertIn("needs: matrix", workflow.split("\n  host-cuda-base:", 1)[1].split("steps:", 1)[0])
+        self.assertIn("needs: [matrix, host-cuda-base]", workflow.split("\n  host:", 1)[1].split("steps:", 1)[0])
 
     def test_workflow_full_assembly_is_distinct_from_partial_merge(self):
         workflow = (ROOT / ".github/workflows/_release-worker.yml").read_text()
