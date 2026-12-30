@@ -1,0 +1,661 @@
+{
+  "schemaVersion": 1,
+  "releaseVersion": "1.0.0-rewrite-alpha",
+  "ref": "ag_new_release_updates_2",
+  "workflow": "build-deploy-cross-platform.yml",
+  "stagingProfileId": "org.eclipse.deeplearning4j",
+  "portalMaxSizeMb": 1800.0,
+  "lanes": {
+    "java": {
+      "description": "Pure-Java modules and all reactor parent POMs (javaOnly=1)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--885b4f9b-aa1c-4fe6-832a-fda5fd9a1a42",
+      "portalDeploymentId": "32111852-edb4-4e8b-94ce-7145e0eeb433",
+      "portalState": "PUBLISHED",
+      "excludeArtifacts": "libtokenizers,tokenizers-native-preset,tokenizers-native",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "java-only",
+          "kind": "java-only",
+          "sourceRunId": "",
+          "artifactPattern": "",
+          "status": "completed",
+          "lastRunId": 52829164378,
+          "uploadedMb": 200.0
+        }
+      ]
+    },
+    "vulkan-tpu-hexagon": {
+      "description": "Vulkan (all 6 platforms incl. android-arm64-vulkan) + TPU + Hexagon (~550 MB)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--dba2e6f2-719b-4223-bc21-99db049866d7",
+      "portalDeploymentId": "cf590c2f-7d7d-4b39-9199-8bd2d41d14f5",
+      "portalState": "VALIDATED",
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "vulkan-desktop-5x",
+          "kind": "publish-staged",
+          "sourceRunId": "52511530600,52511535233",
+          "artifactPattern": "release-worker-*",
+          "status": "completed",
+          "lastRunId": 52841668366,
+          "uploadedMb": 446.52
+        },
+        {
+          "id": "vulkan-android",
+          "kind": "publish-staged",
+          "sourceRunId": "52511520925",
+          "artifactPattern": "release-worker-android-arm64-vulkan",
+          "status": "completed",
+          "lastRunId": 52840876525,
+          "uploadedMb": 34.48
+        },
+        {
+          "id": "tpu",
+          "kind": "publish-staged",
+          "sourceRunId": "52516710048",
+          "artifactPattern": "release-worker-*",
+          "status": "completed",
+          "lastRunId": 52841673188,
+          "uploadedMb": 40.0
+        },
+        {
+          "id": "hexagon",
+          "kind": "publish-staged",
+          "sourceRunId": "52506474981",
+          "artifactPattern": "release-worker-*",
+          "status": "completed",
+          "lastRunId": 52842213131,
+          "uploadedMb": 30.0
+        }
+      ]
+    },
+    "cuda-13.5": {
+      "description": "CUDA 13.5 windows-arm64 (~1.17 GB)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--6d0c70f3-bed1-4ded-ada3-ea37957afe59",
+      "portalDeploymentId": "91857782-aab8-43f6-baba-21d8c71ed548",
+      "portalState": "VALIDATED",
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "win-arm64-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511544304",
+          "artifactPattern": "release-worker-windows-arm64-cuda-13-5",
+          "status": "completed",
+          "lastRunId": 52843376240,
+          "uploadedMb": 585.0
+        },
+        {
+          "id": "win-arm64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511544304",
+          "artifactPattern": "release-worker-windows-arm64-cuda-13-5-compile",
+          "status": "completed",
+          "lastRunId": 52843380335,
+          "uploadedMb": 585.0
+        }
+      ]
+    },
+    "sdx-aot": {
+      "description": "nd4j-sdx (all desktop/CUDA/Vulkan/ZLUDA/Android) + sdx-aot (desktop/Android/iOS, ~1.25 GB)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--abaa00cf-cde2-44ea-b9f9-29020add9411",
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "",
+      "onlyArtifacts": "nd4j-sdx,sdx-aot",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "cpu-linux-x86_64-canonical",
+          "kind": "publish-staged",
+          "sourceRunId": "52511497215,52511501808",
+          "artifactPattern": "release-worker-*",
+          "status": "completed",
+          "lastRunId": 52845385321,
+          "uploadedMb": 2.78
+        },
+        {
+          "id": "mobile-android-sdx",
+          "kind": "mobile-android-sdx",
+          "sourceRunId": "52634546442",
+          "artifactPattern": "",
+          "status": "completed",
+          "lastRunId": 52845390789,
+          "uploadedMb": 830.0
+        },
+        {
+          "id": "mobile-ios-sdx",
+          "kind": "mobile-ios-sdx",
+          "sourceRunId": "52634551141",
+          "artifactPattern": "mobile-ios-sdx-arm64",
+          "onlyArtifacts": "sdx-aot",
+          "status": "completed",
+          "lastRunId": 52845886442,
+          "uploadedMb": 400.0
+        },
+        {
+          "id": "cpu-arm64-win-mac",
+          "kind": "publish-staged",
+          "sourceRunId": "52511506639,52511511500,52511516464",
+          "artifactPattern": "release-worker-*",
+          "status": "completed",
+          "lastRunId": 52846535983,
+          "uploadedMb": 0.64
+        },
+        {
+          "id": "android-and-vulkan",
+          "kind": "publish-staged",
+          "sourceRunId": "52511520925,52511525225,52511530600,52511535233",
+          "artifactPattern": "release-worker-*",
+          "status": "completed",
+          "lastRunId": 52847156240,
+          "uploadedMb": 0.5
+        },
+        {
+          "id": "cuda-12.9-linux-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9",
+          "status": "completed",
+          "lastRunId": 52849298747,
+          "uploadedMb": 0.06
+        },
+        {
+          "id": "cuda-12.9-linux-c",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-c*",
+          "status": "completed",
+          "lastRunId": 52849303371,
+          "uploadedMb": 0.12
+        },
+        {
+          "id": "cuda-12.9-win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52744062937",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-9",
+          "status": "completed",
+          "lastRunId": 52850382276,
+          "uploadedMb": 0.06
+        },
+        {
+          "id": "cuda-12.9-win-c",
+          "kind": "publish-staged",
+          "sourceRunId": "52744062937",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-9-c*",
+          "status": "completed",
+          "lastRunId": 52850386377,
+          "uploadedMb": 0.12
+        },
+        {
+          "id": "cuda-13.1-linux-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511563604",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1",
+          "status": "completed",
+          "lastRunId": 52851802249,
+          "uploadedMb": 0.06
+        },
+        {
+          "id": "cuda-13.1-linux-c",
+          "kind": "publish-staged",
+          "sourceRunId": "52511563604",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-c*",
+          "status": "completed",
+          "lastRunId": 52851807514,
+          "uploadedMb": 0.12
+        },
+        {
+          "id": "cuda-13.1-win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511581901",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1",
+          "status": "in_progress",
+          "lastRunId": 52852932086,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-13.1-win-c",
+          "kind": "publish-staged",
+          "sourceRunId": "52511581901",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1-c*",
+          "status": "in_progress",
+          "lastRunId": 52852936537,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-12.6-linux-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-12.6-linux-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-12.6-linux-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-12.6-win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-12.6-win-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "cuda-12.6-win-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "zluda-win-3x",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12.9-zluda-*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "zluda-linux-10",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "zluda-linux-624-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "zluda-linux-624-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "zluda-linux-724-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "zluda-linux-724-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.9": {
+      "description": "CUDA 12.9 Linux + Windows (~3.70 GB; requires >2 GiB Portal limit or artifact split)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "linux-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52744062937",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-9",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52744062937",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-9-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52744062937",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-9-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-13.1": {
+      "description": "CUDA 13.1 Linux x86_64/arm64 + Windows (~4.05 GB; requires >2 GiB Portal limit or artifact split)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "linux-arm64-3x",
+          "kind": "publish-staged",
+          "sourceRunId": "52511549101",
+          "artifactPattern": "release-worker-*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-x86_64-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511563604",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-x86_64-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511563604",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-x86_64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511563604",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511581901",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511581901",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511581901",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6": {
+      "description": "CUDA 12.6 Linux + Windows (~6.75 GB; held OPEN pending >2 GiB Portal limit)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--5fe359c3-63cc-4fb9-a185-52d7acf7be0f",
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "linux-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
+          "status": "completed",
+          "lastRunId": 52843406073,
+          "uploadedMb": 1238.07
+        },
+        {
+          "id": "linux-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-cudnn",
+          "status": "completed",
+          "lastRunId": 52843413817,
+          "uploadedMb": 1238.0
+        },
+        {
+          "id": "linux-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-compile",
+          "status": "completed",
+          "lastRunId": 52845569033,
+          "uploadedMb": 1320.0
+        },
+        {
+          "id": "win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6",
+          "status": "completed",
+          "lastRunId": 52845574257,
+          "uploadedMb": 985.0
+        },
+        {
+          "id": "win-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-cudnn",
+          "status": "completed",
+          "lastRunId": 52847448197,
+          "uploadedMb": 985.0
+        },
+        {
+          "id": "win-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-compile",
+          "status": "completed",
+          "lastRunId": 52847453904,
+          "uploadedMb": 985.0
+        }
+      ]
+    },
+    "cpu": {
+      "description": "CPU nd4j-native (Linux x86_64/arm64/compat + Windows + macOS + Android + iOS, ~7.4 GB; requires >2 GiB Portal limit or artifact split)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,sdx-aot,nd4j-vulkan,nd4j-vulkan-preset,nd4j-vulkan-platform",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "linux-x86_64-and-compat",
+          "kind": "publish-staged",
+          "sourceRunId": "52511497215,52511501808",
+          "artifactPattern": "release-worker-*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-arm64-and-win",
+          "kind": "publish-staged",
+          "sourceRunId": "52511506639,52511511500",
+          "artifactPattern": "release-worker-*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "mac-and-android",
+          "kind": "publish-staged",
+          "sourceRunId": "52511516464,52511520925,52511525225",
+          "artifactPattern": "release-worker-*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "ios-arm64",
+          "kind": "mobile-ios-sdx",
+          "sourceRunId": "52634551141",
+          "artifactPattern": "mobile-ios-sdx-arm64",
+          "onlyArtifacts": "nd4j-native",
+          "excludeArtifacts": "",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda": {
+      "description": "ZLUDA 12.9 ROCm 6.2.4 / 7.2.4 / 10.0.0 Linux + Windows (~15.1 GB; held OPEN pending >2 GiB Portal limit)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--3aca528e-8e4e-412c-bcaf-df4fa64bd095",
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "win-3x",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12.9-zluda-*",
+          "status": "completed",
+          "lastRunId": 52845395405,
+          "uploadedMb": 1703.85
+        },
+        {
+          "id": "linux-10-2x",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0*",
+          "status": "completed",
+          "lastRunId": 52845399936,
+          "uploadedMb": 2200.0
+        },
+        {
+          "id": "linux-624-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4",
+          "status": "completed",
+          "lastRunId": 52846540565,
+          "uploadedMb": 2800.0
+        },
+        {
+          "id": "linux-624-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4-compile",
+          "status": "completed",
+          "lastRunId": 52847160993,
+          "uploadedMb": 2800.0
+        },
+        {
+          "id": "linux-724-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
+          "status": "in_progress",
+          "lastRunId": 52849444770,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-724-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4-compile",
+          "status": "in_progress",
+          "lastRunId": 52849694085,
+          "uploadedMb": null
+        }
+      ]
+    }
+  }
+}

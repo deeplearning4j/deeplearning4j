@@ -92,4 +92,39 @@ Only documentation was fetched during implementation. No authenticated service
 call, staging upload, native build, release, or remote Actions dispatch was run.
 Offline tests from `platform-tests`:
 
-`PYTHONPATH=.. python3 -m unittest test_release_publication_safety test_java_snapshot_publication test_open_staging`
+`PYTHONPATH=.. python3 -m unittest test_release_publication_safety test_java_snapshot_publication test_open_staging test_stage_release`
+
+## Modular split-lane release orchestrator (`stage_release.py`)
+
+Because Sonatype Central Portal enforces a ~2 GiB single-deployment bundle cap
+(transferring larger OSSRH repositories fails with HTTP 400 `Upload request failed`
+and orphans the repository as `closed` without a `portal_deployment_id`), split
+releases into per-backend staging lanes driven by `release/central/stage_release.py`
+and a persisted JSON release plan:
+
+```bash
+# 1. Generate a modular split-lane plan (optionally seeded with completed source build run IDs)
+python3 release/central/stage_release.py init-plan \
+  --plan release-1.0.0.json \
+  --release-version 1.0.0-rewrite-alpha \
+  --runs-file source-runs.json
+
+# 2. Run any subset of lanes end-to-end (open -> upload -> stage-portal user_managed)
+python3 release/central/stage_release.py run \
+  --plan release-1.0.0.json \
+  --lane vulkan-tpu-hexagon --lane cuda-13.5 --lane sdx-aot
+
+# 3. Bind an existing OPEN staging repo to update/top-up or selectively rerun one step
+python3 release/central/stage_release.py set-repo \
+  --plan release-1.0.0.json --lane sdx-aot \
+  --repository-id org.eclipse.deeplearning4j--<existing-open-id>
+python3 release/central/stage_release.py upload \
+  --plan release-1.0.0.json --lane sdx-aot --step mobile-android-sdx --rerun
+
+# 4. Inspect local plan progress plus live Sonatype / repo1.maven.org dashboard
+python3 release/central/stage_release.py status --plan release-1.0.0.json --live
+```
+
+Every `stage-portal` transfer enforces `user_managed` or `portal_api` (never `automatic`),
+refuses incomplete lanes by default, and enforces `portalMaxSizeMb` (default `1800` MB)
+before closing any staging repository so oversize repos remain `open`.
