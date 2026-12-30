@@ -808,11 +808,26 @@ def upload_command(repository, profile, repository_id, settings, maven="mvn"):
             "-DkeepStagingRepositoryOnFailure=true"]
 
 
-def upload(repository, profile, repository_id, output, maven="mvn", *, allow_classifier_only=False, allow_empty=False):
+def upload(
+    repository,
+    profile,
+    repository_id,
+    output,
+    maven="mvn",
+    *,
+    allow_classifier_only=False,
+    allow_empty=False,
+    exclude_artifacts=None,
+    only_artifacts=None,
+    skip_published=False,
+):
     started = time.monotonic()
     _progress("upload", f"[1/3] Checking OPEN staging repository '{repository_id}' in '{profile}'...")
     check_open(profile, repository_id)
-    if allow_empty and summarize_repository(repository)["fileCount"] == 0:
+    if exclude_artifacts:
+        prune_excluded_artifacts(repository, exclude_artifacts)
+    filtered = bool(allow_empty or exclude_artifacts or only_artifacts or skip_published)
+    if filtered and summarize_repository(repository)["fileCount"] == 0:
         _progress("upload", f"[3/3] No artifacts remain after filtering; skipping Maven upload into '{repository_id}'.")
         summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
         if summary_env:
@@ -822,10 +837,27 @@ def upload(repository, profile, repository_id, output, maven="mvn", *, allow_cla
             )
         receipt(output, profile, repository_id)
         return
+    # Validate and sign BEFORE pruning parent POMs (only_artifacts / skip_published) so
+    # offline Central POM ancestry checks can resolve inherited scm/licenses/developers/url
+    # from already-published parent POMs such as deeplearning4j / nd4j / nd4j-backends.
     if allow_classifier_only:
         sign_repository(repository, allow_classifier_only=True)
     else:
         sign_repository(repository)
+    if only_artifacts:
+        keep_only_artifacts(repository, only_artifacts)
+    if skip_published:
+        prune_published_artifacts(repository)
+    if filtered and summarize_repository(repository)["fileCount"] == 0:
+        _progress("upload", f"[3/3] No artifacts remain after filtering; skipping Maven upload into '{repository_id}'.")
+        summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
+        if summary_env:
+            _write_summary(
+                summary_env,
+                f"### Staged Upload → `{repository_id}` (`open`, 0 files — skipped after artifact filtering)",
+            )
+        receipt(output, profile, repository_id)
+        return
     inventory_summary = summarize_repository(repository)
     _progress(
         "upload",
@@ -1012,19 +1044,16 @@ def main():
             verify_java_parents(args.repository, args.java_log, args.version)
         excluded = [item.strip() for item in args.exclude_artifacts.split(",") if item.strip()]
         only = [item.strip() for item in args.only_artifacts.split(",") if item.strip()]
-        if only:
-            keep_only_artifacts(args.repository, only)
-        if excluded:
-            prune_excluded_artifacts(args.repository, excluded)
-        if args.skip_published:
-            prune_published_artifacts(args.repository)
-        filtered = bool(only or excluded or args.skip_published)
-        if args.allow_classifier_only:
-            upload(args.repository, args.profile, args.repository_id, args.receipt,
-                   allow_classifier_only=True, allow_empty=filtered)
-        else:
-            upload(args.repository, args.profile, args.repository_id, args.receipt,
-                   allow_empty=filtered)
+        upload(
+            args.repository,
+            args.profile,
+            args.repository_id,
+            args.receipt,
+            allow_classifier_only=args.allow_classifier_only,
+            exclude_artifacts=excluded,
+            only_artifacts=only,
+            skip_published=args.skip_published,
+        )
 
 
 if __name__ == "__main__":

@@ -496,6 +496,50 @@ class OpenStagingTests(unittest.TestCase):
         self.assertIn("onlyArtifacts: ${{ fromJSON(inputs.staging || '{}').onlyArtifacts || '' }}", cross_wf)
         self.assertIn("skipPublished: ${{ fromJSON(inputs.staging || '{}').skipPublished || 'false' }}", cross_wf)
 
+    def test_upload_signs_before_pruning_published_parent_poms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "repo"
+            for aid in ("deeplearning4j", "nd4j-vulkan", "nd4j-sdx"):
+                d = root / "org/eclipse/deeplearning4j" / aid / "1.0.0-rewrite-alpha"
+                d.mkdir(parents=True)
+                (d / f"{aid}-1.0.0-rewrite-alpha.pom").write_text("<project/>")
+            receipt_path = Path(directory) / "receipt.json"
+            events = []
+
+            def fake_sign(repo, allow_classifier_only=False):
+                # Parent POM must still be present during ancestry validation; excluded nd4j-sdx already gone.
+                events.append((
+                    "sign",
+                    (repo / "org/eclipse/deeplearning4j/deeplearning4j").is_dir(),
+                    (repo / "org/eclipse/deeplearning4j/nd4j-sdx").exists(),
+                ))
+
+            def fake_head(url, timeout=15):
+                return (200, 500) if "/deeplearning4j/1.0.0-rewrite-alpha/" in url else (404, None)
+
+            def fake_run(cmd, cwd=None, check=False):
+                # Parent POM must be pruned BEFORE Maven uploads!
+                events.append((
+                    "mvn",
+                    (root / "org/eclipse/deeplearning4j/deeplearning4j").exists(),
+                    (root / "org/eclipse/deeplearning4j/nd4j-vulkan").is_dir(),
+                ))
+
+            with mock.patch.object(ossrh, "check_open"), \
+                 mock.patch.object(ossrh, "sign_repository", side_effect=fake_sign), \
+                 mock.patch.object(ossrh, "_head_url", side_effect=fake_head), \
+                 mock.patch.object(ossrh.subprocess, "run", side_effect=fake_run):
+                ossrh.upload(
+                    root,
+                    PROFILE,
+                    REPO,
+                    receipt_path,
+                    allow_classifier_only=True,
+                    exclude_artifacts=["nd4j-sdx"],
+                    skip_published=True,
+                )
+            self.assertEqual([("sign", True, False), ("mvn", False, True)], events)
+
     def test_close_repository_uses_nexus_bulk_close_and_never_promotes(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "close.json"
