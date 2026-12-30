@@ -147,15 +147,29 @@ def stage_to_portal(profile, repository_id, output, *, repository_key="", publis
             timeout=600,
         )
     except HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
         if exc.code in (502, 503, 504):
             upload_timeout = True
-            upload_result = {"httpError": exc.code, "note": "Gateway timeout while Portal processes upload; inspect post-search state below"}
+            upload_result = {
+                "httpError": exc.code,
+                "body": err_body,
+                "note": "Gateway timeout while Portal processes upload; inspect post-search state below",
+            }
         else:
+            print(json.dumps(_redact_secrets({"httpError": exc.code, "body": err_body})), flush=True)
             raise
     except TimeoutError:
         upload_timeout = True
         upload_result = {"timeout": True, "note": "Client timeout while Portal processes upload; inspect post-search state below"}
-    post_search = search_repositories(profile)
+    print("upload_response=" + json.dumps(_redact_secrets(upload_result)), flush=True)
+    try:
+        post_search = search_repositories(profile)
+    except HTTPError as exc:
+        post_search = {"repositories": [], "postSearchHttpError": exc.code}
     data = _redact_secrets({
         "endpoint": ENDPOINT,
         "stagingProfileId": profile,
