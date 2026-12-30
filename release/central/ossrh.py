@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explicit OPEN OSSRH compatibility staging. No close, release, or Portal upload API.
+"""Explicit OSSRH compatibility staging and Central Publisher Portal status/transfer.
 
 See OPEN-STAGING.md for API sources and the bootstrap/upload operator contract.
 """
@@ -11,7 +11,8 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from urllib.error import HTTPError
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
@@ -23,7 +24,31 @@ except ImportError:  # direct Actions invocation
     from verify_java_snapshots import inventory
 
 ENDPOINT = "https://ossrh-staging-api.central.sonatype.com"
+PORTAL_ENDPOINT = "https://central.sonatype.com/api/v1/publisher"
+PORTAL_DEPLOYMENTS_URL = "https://central.sonatype.com/publishing/deployments"
+MAVEN_CENTRAL_REPO_URL = "https://repo1.maven.org/maven2"
 PLUGIN = "org.sonatype.plugins:nexus-staging-maven-plugin:1.7.0"
+NATIVE_OWNED_ARTIFACTS = frozenset({
+    "libtokenizers",
+    "tokenizers-native-preset",
+    "tokenizers-native",
+    "nd4j-native",
+    "nd4j-native-preset",
+    "nd4j-sdx",
+    "nd4j-vulkan",
+    "nd4j-tpu",
+    "nd4j-hexagon",
+    "nd4j-cuda-12.6",
+    "nd4j-cuda-12.6-preset",
+    "nd4j-cuda-12.9",
+    "nd4j-cuda-12.9-preset",
+    "nd4j-cuda-13.1",
+    "nd4j-cuda-13.1-preset",
+    "nd4j-cuda-13.5",
+    "nd4j-cuda-13.5-preset",
+    "nd4j-zluda-12.9",
+    "sdx-aot",
+})
 
 
 def identifier(value):
@@ -134,14 +159,311 @@ def resolve_manual_key(profile, repository_id, explicit_key=""):
     return key
 
 
-def stage_to_portal(profile, repository_id, output, *, repository_key="", publishing_type="user_managed"):
+def _progress(stage, message):
+    print(f"[ossrh:{stage}] {message}", flush=True)
+
+
+def _write_summary(summary_path, markdown):
+    if not summary_path:
+        return
+    path = Path(summary_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(markdown.rstrip() + "\n\n")
+
+
+def portal_request(path, method="POST", query=None, timeout=60):
+    auth = _credentials_b64()
+    url = PORTAL_ENDPOINT + "/" + path
+    if query:
+        url = url + "?" + urlencode(query)
+    req = Request(url, data=b"" if method == "POST" else None, method=method,
+                  headers={"Authorization": "Bearer " + auth, "Accept": "application/json"})
+    with build_opener(NoRedirect()).open(req, timeout=timeout) as response:
+        body = response.read().decode("utf-8", errors="replace").strip()
+        if not body:
+            return {"status": getattr(response, "status", 200)}
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return {"status": getattr(response, "status", 200), "body": body}
+
+
+def portal_deployment_status(deployment_id, timeout=60):
+    if not deployment_id:
+        raise ValueError("A non-empty Central Portal deployment ID is required")
+    return portal_request("status", method="POST", query={"id": deployment_id}, timeout=timeout)
+
+
+def _parse_maven_purl(purl):
+    # pkg:maven/org.eclipse.deeplearning4j/nd4j-api@1.0.0-rewrite-alpha
+    match = re.fullmatch(r"pkg:maven/([^/]+)/([^@]+)@(.+)", purl or "")
+    if not match:
+        return None
+    return match.group(1), match.group(2), match.group(3)
+
+
+def check_maven_central_purls(purls, sample_limit=12, timeout=15):
+    """Probe repo1.maven.org for POMs of key published coordinates (read-only HEAD)."""
+    parsed = []
+    for purl in purls or []:
+        coord = _parse_maven_purl(purl)
+        if coord:
+            parsed.append(coord)
+    if not parsed:
+        return {"checked": 0, "live": 0, "pending": 0, "samples": []}
+    priority = [
+        "deeplearning4j", "nd4j-api", "nd4j-native", "nd4j-vulkan",
+        "nd4j-cuda-12.6", "nd4j-cuda-12.9", "nd4j-cuda-13.1", "nd4j-cuda-13.5",
+        "nd4j-zluda-12.9", "tokenizers-native", "nd4j-sdx", "sdx-aot",
+    ]
+    by_artifact = {coord[1]: coord for coord in parsed}
+    chosen = [by_artifact[name] for name in priority if name in by_artifact]
+    seen = {coord[1] for coord in chosen}
+    for coord in parsed:
+        if len(chosen) >= sample_limit:
+            break
+        if coord[1] not in seen:
+            chosen.append(coord)
+            seen.add(coord[1])
+    samples = []
+    live = 0
+    opener = build_opener()
+    for group_id, artifact_id, version in chosen[:sample_limit]:
+        group_path = group_id.replace(".", "/")
+        pom_url = f"{MAVEN_CENTRAL_REPO_URL}/{group_path}/{artifact_id}/{version}/{artifact_id}-{version}.pom"
+        code = 0
+        try:
+            with opener.open(Request(pom_url, method="HEAD"), timeout=timeout) as resp:
+                code = getattr(resp, "status", 200)
+        except HTTPError as exc:
+            code = exc.code
+        except (URLError, TimeoutError, OSError):
+            code = 0
+        if code == 200:
+            live += 1
+        samples.append({"coordinate": f"{group_id}:{artifact_id}:{version}", "httpStatus": code, "live": code == 200})
+    return {"checked": len(samples), "live": live, "pending": len(samples) - live, "samples": samples}
+
+
+def _classify_purls(purls):
+    java_mods = []
+    native_mods = []
+    other = []
+    for purl in purls or []:
+        coord = _parse_maven_purl(purl)
+        if not coord:
+            other.append(purl)
+            continue
+        artifact_id = coord[1]
+        if artifact_id in NATIVE_OWNED_ARTIFACTS or artifact_id.startswith(("nd4j-cuda-", "nd4j-zluda-")):
+            native_mods.append(f"{artifact_id}@{coord[2]}")
+        else:
+            java_mods.append(f"{artifact_id}@{coord[2]}")
+    return {"javaModules": sorted(java_mods), "nativeModules": sorted(native_mods), "other": sorted(other)}
+
+
+def render_status_markdown(report):
+    lines = [
+        f"## Sonatype Central Release Status (`{report['stagingProfileId']}`)",
+        "",
+        f"Portal UI: {PORTAL_DEPLOYMENTS_URL}",
+        "",
+        "| Staging Repo ID | OSSRH State | Transitioning | Portal Deployment ID | Portal State | Components | Central (`repo1`) | Warnings / Errors |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for entry in report.get("repositories", []):
+        portal = entry.get("portal") or {}
+        purls = portal.get("purls") or []
+        central = entry.get("mavenCentral") or {}
+        central_text = (
+            f"{central.get('live', 0)}/{central.get('checked', 0)} live"
+            if central.get("checked")
+            else "-"
+        )
+        errors = portal.get("errors") or {}
+        warnings = entry.get("warnings") or []
+        issues = []
+        if warnings:
+            issues.append(f"{len(warnings)} warning(s)")
+        if errors:
+            issues.append(f"{len(errors)} validation error(s)")
+        if entry.get("portalError"):
+            issues.append(str(entry["portalError"]))
+        lines.append(
+            f"| `{entry.get('repositoryId', '-')}` | `{entry.get('state', '-')}` | "
+            f"`{entry.get('transitioning', '-')}` | `{entry.get('portalDeploymentId') or '-'}` | "
+            f"`{portal.get('deploymentState') or '-'}` | {len(purls) if purls else '-'} | "
+            f"{central_text} | {', '.join(issues) if issues else 'none'} |"
+        )
+    for entry in report.get("repositories", []):
+        portal = entry.get("portal") or {}
+        dep_id = entry.get("portalDeploymentId")
+        if not dep_id or not portal:
+            continue
+        breakdown = entry.get("componentBreakdown") or {}
+        java_mods = breakdown.get("javaModules") or []
+        native_mods = breakdown.get("nativeModules") or []
+        lines.extend([
+            "",
+            f"### Portal Deployment `{dep_id}` (`{portal.get('deploymentState', 'UNKNOWN')}`)",
+            f"- **Deployment name:** `{portal.get('deploymentName', '-')}`",
+            f"- **Components:** {len(java_mods)} pure-Java/parent modules, {len(native_mods)} native-owned modules",
+        ])
+        if native_mods:
+            lines.append(f"- **Native-owned modules present:** {', '.join(f'`{m}`' for m in native_mods)}")
+        if portal.get("errors"):
+            lines.append(f"- **Validation errors:** `{json.dumps(portal['errors'])[:1000]}`")
+    return "\n".join(lines) + "\n"
+
+
+def status_report(profile, output, *, deployment_id="", check_central=True, summary_path=None):
+    identifier(profile)
+    _progress("status", f"[1/3] Querying OSSRH staging repositories for profile '{profile}'...")
+    manual_rows = search_repositories(profile).get("repositories", [])
+    profile_by_id = {}
+    try:
+        for row in request("profile_repositories/" + profile).get("data", []):
+            if row.get("repositoryId"):
+                profile_by_id[row["repositoryId"]] = row
+    except HTTPError as exc:
+        _progress("status", f"Warning: profile_repositories lookup returned HTTP {exc.code}; continuing with manual search")
+
+    entries = []
+    seen_deployments = set()
+    for row in manual_rows:
+        key = str(row.get("key", ""))
+        repo_id = key.rsplit("/", 1)[-1] if "/" in key else key
+        prof = profile_by_id.get(repo_id, {})
+        dep_id = row.get("portal_deployment_id")
+        entry = {
+            "repositoryId": repo_id,
+            "repositoryKey": key,
+            "state": row.get("state"),
+            "transitioning": prof.get("transitioning"),
+            "description": row.get("description"),
+            "portalDeploymentId": dep_id,
+            "warnings": row.get("warnings") or [],
+        }
+        if dep_id:
+            seen_deployments.add(dep_id)
+            _progress("status", f"[2/3] Querying Central Portal status for deployment '{dep_id}' ({repo_id})...")
+            try:
+                portal = portal_deployment_status(dep_id)
+                entry["portal"] = portal
+                purls = portal.get("purls") or []
+                entry["componentCount"] = len(purls)
+                entry["componentBreakdown"] = _classify_purls(purls)
+                if check_central and portal.get("deploymentState") in ("PUBLISHING", "PUBLISHED") and purls:
+                    _progress("status", f"[3/3] Probing repo1.maven.org live sync for {dep_id}...")
+                    entry["mavenCentral"] = check_maven_central_purls(purls)
+            except HTTPError as exc:
+                entry["portalError"] = f"HTTP {exc.code}"
+        entries.append(entry)
+
+    if deployment_id and deployment_id not in seen_deployments:
+        _progress("status", f"[2/3] Querying Central Portal status for explicit deployment '{deployment_id}'...")
+        entry = {"repositoryId": "(explicit)", "state": "-", "portalDeploymentId": deployment_id, "warnings": []}
+        try:
+            portal = portal_deployment_status(deployment_id)
+            entry["portal"] = portal
+            purls = portal.get("purls") or []
+            entry["componentCount"] = len(purls)
+            entry["componentBreakdown"] = _classify_purls(purls)
+            if check_central and portal.get("deploymentState") in ("PUBLISHING", "PUBLISHED") and purls:
+                _progress("status", f"[3/3] Probing repo1.maven.org live sync for {deployment_id}...")
+                entry["mavenCentral"] = check_maven_central_purls(purls)
+        except HTTPError as exc:
+            entry["portalError"] = f"HTTP {exc.code}"
+        entries.append(entry)
+
+    report = _redact_secrets({
+        "endpoint": ENDPOINT,
+        "portalEndpoint": PORTAL_ENDPOINT,
+        "stagingProfileId": profile,
+        "repositories": entries,
+    })
+    markdown = render_status_markdown(report)
+    print(markdown, flush=True)
+    _write_summary(summary_path, markdown)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2), flush=True)
+    return report
+
+
+def summarize_repository(repository):
+    root = Path(repository)
+    files = [path for path in root.rglob("*") if path.is_file()]
+    total_bytes = sum(path.stat().st_size for path in files)
+    artifacts = {}
+    for path in files:
+        if path.suffix in (".asc", ".md5", ".sha1", ".sha256", ".sha512"):
+            continue
+        rel = path.relative_to(root).parts
+        if len(rel) < 3:
+            continue
+        artifact_id = rel[-3]
+        version = rel[-2]
+        prefix = f"{artifact_id}-{version}"
+        entry = artifacts.setdefault(artifact_id, {"version": version, "classifiers": set(), "files": 0, "bytes": 0})
+        entry["files"] += 1
+        entry["bytes"] += path.stat().st_size
+        name = path.name
+        if name.startswith(prefix + "-") and not name.endswith(("-sources.jar", "-javadoc.jar")):
+            classifier = name[len(prefix) + 1:].rsplit(".", 1)[0]
+            entry["classifiers"].add(classifier)
+    return {
+        "fileCount": len(files),
+        "totalBytes": total_bytes,
+        "totalMB": round(total_bytes / (1024 * 1024), 2),
+        "artifactCount": len(artifacts),
+        "artifacts": {
+            aid: {
+                "version": info["version"],
+                "files": info["files"],
+                "mb": round(info["bytes"] / (1024 * 1024), 2),
+                "classifiers": sorted(info["classifiers"]),
+            }
+            for aid, info in sorted(artifacts.items())
+        },
+    }
+
+
+def _poll_portal_validation(deployment_id, wait_seconds):
+    started = time.monotonic()
+    deadline = started + max(0, wait_seconds)
+    last_state = None
+    status = None
+    while True:
+        status = portal_deployment_status(deployment_id)
+        state = status.get("deploymentState")
+        elapsed = int(time.monotonic() - started)
+        if state != last_state:
+            count = len(status.get("purls") or [])
+            _progress("stage-portal", f"[4/4] +{elapsed}s deployment={deployment_id} state={state} components={count}")
+            last_state = state
+        if state in ("VALIDATED", "PUBLISHING", "PUBLISHED", "FAILED"):
+            return status
+        if time.monotonic() >= deadline:
+            _progress("stage-portal", f"[4/4] +{elapsed}s validation still '{state}'; check {PORTAL_DEPLOYMENTS_URL}")
+            return status
+        time.sleep(10)
+
+
+def stage_to_portal(profile, repository_id, output, *, repository_key="", publishing_type="user_managed",
+                    wait_seconds=300, summary_path=None):
     if publishing_type not in ("user_managed", "portal_api"):
         raise ValueError("Only user_managed or portal_api manual staging is allowed; automatic release is forbidden")
+    started = time.monotonic()
+    _progress("stage-portal", f"[1/4] Verifying staging repository '{repository_id}' is OPEN in '{profile}'...")
     check_open(profile, repository_id)
+    _progress("stage-portal", f"[2/4] Resolving manual repository key for '{repository_id}'...")
     key = resolve_manual_key(profile, repository_id, repository_key)
     encoded_key = quote(key, safe="/")
     upload_result = None
     upload_timeout = False
+    _progress("stage-portal", f"[3/4] Transferring '{repository_id}' to Sonatype Central Portal (publishing_type={publishing_type})...")
     try:
         upload_result = manual_request(
             "upload/repository/" + encoded_key,
@@ -160,39 +482,85 @@ def stage_to_portal(profile, repository_id, output, *, repository_key="", publis
             upload_result = {
                 "httpError": exc.code,
                 "body": err_body,
-                "note": "Gateway timeout while Portal processes upload; inspect post-search state below",
+                "note": "Gateway/origin error while Portal processed upload; inspecting post-transfer repository state",
             }
         else:
             print(json.dumps(_redact_secrets({"httpError": exc.code, "body": err_body})), flush=True)
             raise
     except TimeoutError:
         upload_timeout = True
-        upload_result = {"timeout": True, "note": "Client timeout while Portal processes upload; inspect post-search state below"}
+        upload_result = {"timeout": True, "note": "Client timeout while Portal processed upload; inspecting post-transfer repository state"}
+    elapsed_upload = int(time.monotonic() - started)
+    _progress("stage-portal", f"[3/4] Transfer response after {elapsed_upload}s: {json.dumps(_redact_secrets(upload_result))}")
     print("upload_response=" + json.dumps(_redact_secrets(upload_result)), flush=True)
     try:
         post_search = search_repositories(profile)
     except HTTPError as exc:
         post_search = {"repositories": [], "postSearchHttpError": exc.code}
+    post_rows = post_search.get("repositories", [])
+    matched_post = [
+        row for row in post_rows
+        if row.get("key") == key or str(row.get("key", "")).endswith("/" + repository_id)
+    ]
+    post_state = matched_post[0].get("state") if len(matched_post) == 1 else None
+    portal_deployment_id = matched_post[0].get("portal_deployment_id") if len(matched_post) == 1 else None
+    portal_status = None
+    if portal_deployment_id and wait_seconds > 0:
+        try:
+            portal_status = _poll_portal_validation(portal_deployment_id, wait_seconds)
+        except HTTPError as exc:
+            portal_status = {"portalStatusHttpError": exc.code}
     data = _redact_secrets({
         "endpoint": ENDPOINT,
+        "portalEndpoint": PORTAL_ENDPOINT,
         "stagingProfileId": profile,
         "stagingRepositoryId": repository_id,
         "repositoryKey": key,
         "publishingType": publishing_type,
+        "elapsedSeconds": int(time.monotonic() - started),
         "uploadTimedOutWaitingForValidation": upload_timeout,
         "uploadResponse": upload_result,
-        "repositories": post_search.get("repositories", []),
+        "postState": post_state,
+        "portalDeploymentId": portal_deployment_id,
+        "portalStatus": portal_status,
+        "repositories": post_rows,
     })
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(data, indent=2), flush=True)
+    _write_summary(
+        summary_path,
+        "\n".join([
+            f"## Central Portal Transfer (`{repository_id}`)",
+            f"- **Publishing type:** `{publishing_type}` (manual review/publish; never auto-released)",
+            f"- **OSSRH post-state:** `{post_state or 'unknown'}`",
+            f"- **Portal deployment ID:** `{portal_deployment_id or 'NONE (transfer failed)'}`",
+            f"- **Portal state:** `{(portal_status or {}).get('deploymentState', '-')}`",
+            f"- **Portal UI:** {PORTAL_DEPLOYMENTS_URL}",
+        ]),
+    )
+    if upload_timeout and not portal_deployment_id:
+        raise RuntimeError(
+            f"Central Portal transfer failed for {repository_id} (uploadResponse={_redact_secrets(upload_result)}, "
+            f"postState={post_state}, portalDeploymentId=None). Sonatype's ossrh-staging-api origin likely "
+            f"hit a per-deployment size or timeout ceiling — split large artifactId families into separate staging repos."
+        )
+    if portal_status and portal_status.get("deploymentState") == "FAILED":
+        raise RuntimeError(
+            f"Central Portal validation FAILED for deployment {portal_deployment_id}: "
+            f"{json.dumps(portal_status.get('errors') or portal_status)}"
+        )
     return data
 
 
-def close_repository(profile, repository_id, output, *, description="DL4J staging close for Central Portal review"):
+def close_repository(profile, repository_id, output, *, description="DL4J staging close for Central Portal review",
+                     summary_path=None):
+    started = time.monotonic()
+    _progress("close", f"[1/3] Verifying staging repository '{repository_id}' is OPEN in '{profile}'...")
     check_open(profile, repository_id)
     close_result = None
     close_timeout = False
+    _progress("close", f"[2/3] Sending Nexus bulk/close for '{repository_id}' (autoDropAfterRelease=false; never promotes)...")
     try:
         close_result = request(
             "bulk/close",
@@ -214,6 +582,7 @@ def close_repository(profile, repository_id, output, *, description="DL4J stagin
     except TimeoutError:
         close_timeout = True
         close_result = {"timeout": True}
+    _progress("close", f"[3/3] Close response after {int(time.monotonic() - started)}s: {json.dumps(_redact_secrets(close_result))}")
     print("close_response=" + json.dumps(_redact_secrets(close_result)), flush=True)
     try:
         profile_rows = request("profile_repositories/" + profile).get("data", [])
@@ -223,19 +592,35 @@ def close_repository(profile, repository_id, output, *, description="DL4J stagin
         post_search = search_repositories(profile)
     except HTTPError as exc:
         post_search = {"repositories": [], "postSearchHttpError": exc.code}
+    post_rows = post_search.get("repositories", [])
+    matched_post = [row for row in post_rows if str(row.get("key", "")).endswith("/" + repository_id)]
+    post_state = matched_post[0].get("state") if len(matched_post) == 1 else None
+    portal_deployment_id = matched_post[0].get("portal_deployment_id") if len(matched_post) == 1 else None
     data = _redact_secrets({
         "endpoint": ENDPOINT,
         "stagingProfileId": profile,
         "stagingRepositoryId": repository_id,
         "action": "close",
+        "elapsedSeconds": int(time.monotonic() - started),
         "closeTimedOut": close_timeout,
         "closeResponse": close_result,
+        "postState": post_state,
+        "portalDeploymentId": portal_deployment_id,
         "profileRepositories": profile_rows,
-        "repositories": post_search.get("repositories", []),
+        "repositories": post_rows,
     })
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(data, indent=2), flush=True)
+    _write_summary(
+        summary_path,
+        f"## Nexus Close (`{repository_id}`)\n- **Post-state:** `{post_state or 'unknown'}`\n- **Portal deployment ID:** `{portal_deployment_id or 'NONE'}`\n",
+    )
+    if close_timeout and not portal_deployment_id and post_state in (None, "open"):
+        raise RuntimeError(
+            f"Nexus bulk/close failed for {repository_id} (closeResponse={_redact_secrets(close_result)}, "
+            f"postState={post_state}, portalDeploymentId=None)."
+        )
     return data
 
 
@@ -298,11 +683,19 @@ def upload_command(repository, profile, repository_id, settings, maven="mvn"):
 
 
 def upload(repository, profile, repository_id, output, maven="mvn", *, allow_classifier_only=False):
+    started = time.monotonic()
+    _progress("upload", f"[1/3] Checking OPEN staging repository '{repository_id}' in '{profile}'...")
     check_open(profile, repository_id)
     if allow_classifier_only:
         sign_repository(repository, allow_classifier_only=True)
     else:
         sign_repository(repository)
+    inventory_summary = summarize_repository(repository)
+    _progress(
+        "upload",
+        f"[2/3] Uploading {inventory_summary['fileCount']} files ({inventory_summary['totalMB']} MB, "
+        f"{inventory_summary['artifactCount']} artifactId(s)) into '{repository_id}'...",
+    )
     # Run outside the source reactor: no inherited extensions, lifecycle goals,
     # profiles or project .mvn configuration can turn this into a Portal upload.
     with tempfile.TemporaryDirectory(prefix="dl4j-open-staging-") as directory:
@@ -315,6 +708,34 @@ def upload(repository, profile, repository_id, output, maven="mvn", *, allow_cla
         subprocess.run(upload_command(repository, profile, repository_id, settings, maven),
                        cwd=directory, check=True)
     check_open(profile, repository_id)
+    elapsed = int(time.monotonic() - started)
+    _progress(
+        "upload",
+        f"[3/3] Completed upload into '{repository_id}' in {elapsed}s "
+        f"({inventory_summary['fileCount']} files, {inventory_summary['totalMB']} MB; state=open).",
+    )
+    summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
+    if summary_env:
+        artifact_lines = [
+            f"| `{aid}` | `{info['version']}` | {info['files']} | {info['mb']} MB | "
+            f"{', '.join(f'`{c}`' for c in info['classifiers']) or '(main/pom)'} |"
+            for aid, info in inventory_summary["artifacts"].items()
+        ]
+        _write_summary(
+            summary_env,
+            "\n".join([
+                f"### Staged Upload → `{repository_id}` (`open`, {elapsed}s, {inventory_summary['totalMB']} MB)",
+                "",
+                "| ArtifactId | Version | Files | Size | Classifiers |",
+                "|---|---|---|---|---|",
+                *artifact_lines[:40],
+                *(
+                    [f"| … | ({len(artifact_lines) - 40} more) | | | |"]
+                    if len(artifact_lines) > 40
+                    else []
+                ),
+            ]),
+        )
     receipt(output, profile, repository_id)
 
 
@@ -328,12 +749,15 @@ def verify_java_parents(repository, log, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("profiles", "open", "check", "upload", "search", "stage-portal", "close"))
+    parser.add_argument("action", choices=("profiles", "open", "check", "upload", "search", "status", "stage-portal", "close"))
     parser.add_argument("--profile", default=os.environ.get("STAGING_PROFILE_ID", ""))
     parser.add_argument("--repository-id", default=os.environ.get("STAGING_REPOSITORY_ID", ""))
     parser.add_argument("--repository-key", default=os.environ.get("STAGING_REPOSITORY_KEY", ""))
+    parser.add_argument("--deployment-id", default=os.environ.get("STAGING_DEPLOYMENT_ID", ""))
     parser.add_argument("--publishing-type", default=os.environ.get("STAGING_PUBLISHING_TYPE", "") or "user_managed",
                         choices=("user_managed", "portal_api"))
+    parser.add_argument("--wait-seconds", type=int, default=int(os.environ.get("STAGING_WAIT_SECONDS", "") or 300))
+    parser.add_argument("--summary-markdown", default=os.environ.get("GITHUB_STEP_SUMMARY", ""))
     parser.add_argument("--repository", type=Path)
     parser.add_argument("--receipt", type=Path, default=Path("open-staging.json"))
     parser.add_argument("--java-log", type=Path)
@@ -353,6 +777,13 @@ def main():
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         args.receipt.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(data, indent=2), flush=True)
+    elif args.action == "status":
+        status_report(
+            args.profile,
+            args.receipt,
+            deployment_id=args.deployment_id,
+            summary_path=args.summary_markdown or None,
+        )
     elif args.action == "stage-portal":
         stage_to_portal(
             args.profile,
@@ -360,9 +791,16 @@ def main():
             args.receipt,
             repository_key=args.repository_key,
             publishing_type=args.publishing_type,
+            wait_seconds=args.wait_seconds,
+            summary_path=args.summary_markdown or None,
         )
     elif args.action == "close":
-        close_repository(args.profile, args.repository_id, args.receipt)
+        close_repository(
+            args.profile,
+            args.repository_id,
+            args.receipt,
+            summary_path=args.summary_markdown or None,
+        )
     else:
         if args.repository is None:
             parser.error("upload requires --repository")

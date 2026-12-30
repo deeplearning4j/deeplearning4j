@@ -307,7 +307,12 @@ class OpenStagingTests(unittest.TestCase):
                                                   "portal_deployment_id": "dep-123"}]}
                     return {"status": 200}
 
-                with mock.patch.object(ossrh, "manual_request", side_effect=fake_manual_redacted):
+                with mock.patch.object(ossrh, "manual_request", side_effect=fake_manual_redacted), \
+                     mock.patch.object(ossrh, "portal_deployment_status", return_value={
+                         "deploymentId": "dep-123",
+                         "deploymentState": "VALIDATED",
+                         "purls": ["pkg:maven/org.eclipse.deeplearning4j/nd4j-api@1.0.0-rewrite-alpha"],
+                     }):
                     result = ossrh.stage_to_portal(PROFILE, REPO, output)
             checked.assert_called_once_with(PROFILE, REPO)
             self.assertEqual(
@@ -315,6 +320,8 @@ class OpenStagingTests(unittest.TestCase):
                 calls[1],
             )
             self.assertEqual("user_managed", result["publishingType"])
+            self.assertEqual("dep-123", result["portalDeploymentId"])
+            self.assertEqual("VALIDATED", result["portalStatus"]["deploymentState"])
             self.assertEqual(f"<redacted>/any/{REPO}", result["repositoryKey"])
             receipt_text = output.read_text(encoding="utf-8")
             self.assertNotIn("token-user-abc", receipt_text)
@@ -322,6 +329,77 @@ class OpenStagingTests(unittest.TestCase):
 
         source = (WORKFLOWS / "build-deploy-cross-platform.yml").read_text()
         self.assertIn("Staging to Central Portal requires explicit dryRun=false", source)
+
+    def test_stage_portal_fails_loudly_on_502_when_repo_stays_open(self):
+        import io
+        from urllib.error import HTTPError
+        key = f"user/any/{REPO}"
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "failed-portal.json"
+
+            def fake_manual(path, method="GET", query=None, timeout=60):
+                if path == "search/repositories":
+                    return {"repositories": [{"key": key, "state": "open", "portal_deployment_id": None}]}
+                raise HTTPError("https://example.invalid", 502, "Bad Gateway", {}, io.BytesIO(b"origin_bad_gateway"))
+
+            with mock.patch.object(ossrh, "check_open"), \
+                 mock.patch.object(ossrh, "manual_request", side_effect=fake_manual):
+                with self.assertRaisesRegex(RuntimeError, "Central Portal transfer failed"):
+                    ossrh.stage_to_portal(PROFILE, REPO, output)
+            self.assertTrue(output.is_file())
+            written = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(502, written["uploadResponse"]["httpError"])
+            self.assertIsNone(written["portalDeploymentId"])
+
+    def test_status_report_combines_ossrh_portal_and_central_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "status.json"
+            summary = Path(directory) / "summary.md"
+            with mock.patch.dict(ossrh.os.environ, {
+                "CENTRAL_SONATYPE_TOKEN_USERNAME": "secret-user",
+                "CENTRAL_SONATYPE_TOKEN_PASSWORD": "secret-password",
+            }), mock.patch.object(ossrh, "search_repositories", return_value={
+                "repositories": [
+                    {"key": f"secret-user/any/{REPO}", "state": "closed",
+                     "portal_deployment_id": "dep-live", "warnings": []},
+                ]
+            }), mock.patch.object(ossrh, "request", return_value={
+                "data": [{"repositoryId": REPO, "type": "closed", "transitioning": False}]
+            }), mock.patch.object(ossrh, "portal_deployment_status", return_value={
+                "deploymentId": "dep-live",
+                "deploymentName": "org.eclipse.deeplearning4j",
+                "deploymentState": "PUBLISHED",
+                "purls": [
+                    "pkg:maven/org.eclipse.deeplearning4j/nd4j-api@1.0.0-rewrite-alpha",
+                    "pkg:maven/org.eclipse.deeplearning4j/nd4j-cuda-12.9@1.0.0-rewrite-alpha",
+                ],
+            }), mock.patch.object(ossrh, "check_maven_central_purls", return_value={
+                "checked": 2, "live": 1, "pending": 1, "samples": [],
+            }):
+                report = ossrh.status_report(PROFILE, output, summary_path=summary)
+            self.assertEqual(1, len(report["repositories"]))
+            entry = report["repositories"][0]
+            self.assertEqual("PUBLISHED", entry["portal"]["deploymentState"])
+            self.assertEqual(["nd4j-api@1.0.0-rewrite-alpha"], entry["componentBreakdown"]["javaModules"])
+            self.assertEqual(["nd4j-cuda-12.9@1.0.0-rewrite-alpha"], entry["componentBreakdown"]["nativeModules"])
+            md = summary.read_text(encoding="utf-8")
+            self.assertIn("dep-live", md)
+            self.assertIn("PUBLISHED", md)
+            self.assertIn("1/2 live", md)
+            self.assertNotIn("secret-user", output.read_text(encoding="utf-8"))
+
+    def test_summarize_repository_counts_artifacts_and_classifiers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = root / "org/eclipse/deeplearning4j/nd4j-cuda-12.9/1.0.0-rewrite-alpha"
+            base.mkdir(parents=True)
+            (base / "nd4j-cuda-12.9-1.0.0-rewrite-alpha.pom").write_text("<project/>")
+            (base / "nd4j-cuda-12.9-1.0.0-rewrite-alpha-linux-x86_64.jar").write_bytes(b"1234")
+            (base / "nd4j-cuda-12.9-1.0.0-rewrite-alpha-linux-x86_64.jar.asc").write_text("sig")
+            summary = ossrh.summarize_repository(root)
+            self.assertEqual(3, summary["fileCount"])
+            self.assertEqual(1, summary["artifactCount"])
+            self.assertEqual(["linux-x86_64"], summary["artifacts"]["nd4j-cuda-12.9"]["classifiers"])
 
     def test_close_repository_uses_nexus_bulk_close_and_never_promotes(self):
         with tempfile.TemporaryDirectory() as directory:
