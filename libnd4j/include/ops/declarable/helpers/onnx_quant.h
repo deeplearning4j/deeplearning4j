@@ -81,7 +81,8 @@ SD_LIB_HIDDEN void convInteger(LaunchContext* context,
                                LongType pTop, LongType pLeft,
                                LongType pBottom, LongType pRight,
                                LongType dH, LongType dW,
-                               LongType group);
+                               LongType group,
+                               NDArray* residual = nullptr);
 
 }  // namespace helpers
 }  // namespace ops

@@ -49,6 +49,7 @@
 #include <graph/DspThreadState.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <ops/declarable/helpers/range.h>
+#include <ops/declarable/helpers/onnx_quant.h>
 #include <ops/ops.h>
 #include <graph/WrittenInputOverlap.h>
 #include <graph/DspDeviceDispatch.h>
@@ -930,13 +931,18 @@ static void sbsFusedNormEpilogueRowsNeon(
     const float* __restrict alpha, SbsNormParamMode alphaMode,
     const float* __restrict invAlpha, SbsNormParamMode invAlphaMode,
     bool snakeDiv, float eps, float leakyAlpha, SbsNormEpilogueKind epKind,
-    sd::LongType rBegin, sd::LongType rEnd, sd::LongType rowLen) {
+    sd::LongType rBegin, sd::LongType rEnd, sd::LongType rowLen,
+    float* outMinMax = nullptr) {
   const double invLen = 1.0 / static_cast<double>(rowLen);
   const bool rowConstParams = (gammaMode != SbsNormParamMode::PER_COL && betaMode != SbsNormParamMode::PER_COL &&
                                (epKind != SbsNormEpilogueKind::AFFINE_SNAKE1D ||
                                 (alphaMode != SbsNormParamMode::PER_COL && invAlphaMode != SbsNormParamMode::PER_COL)));
   const float32x4_t vZero = vdupq_n_f32(0.0f);
   const float32x4_t vLeaky = vdupq_n_f32(leakyAlpha);
+  const bool trackMM = (outMinMax != nullptr);
+  float32x4_t vMin0 = vdupq_n_f32(0.0f), vMin1 = vdupq_n_f32(0.0f);
+  float32x4_t vMax0 = vdupq_n_f32(0.0f), vMax1 = vdupq_n_f32(0.0f);
+  float sMin = 0.0f, sMax = 0.0f;
   for (sd::LongType r = rBegin; r < rEnd; ++r) {
     const float* __restrict xr = x + r * rowLen;
     float* __restrict outr = finalOut + r * rowLen;
@@ -1040,25 +1046,43 @@ static void sbsFusedNormEpilogueRowsNeon(
       j = 0;
       if (epKind == SbsNormEpilogueKind::AFFINE) {
         for (; j + 8 <= rowLen; j += 8) {
-          vst1q_f32(outr + j, vfmaq_f32(vBias, vld1q_f32(xr + j), vScale));
-          vst1q_f32(outr + j + 4, vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale));
+          const float32x4_t o0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+          const float32x4_t o1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
+          if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMin1 = vminq_f32(vMin1, o1); vMax0 = vmaxq_f32(vMax0, o0); vMax1 = vmaxq_f32(vMax1, o1); }
+          vst1q_f32(outr + j, o0);
+          vst1q_f32(outr + j + 4, o1);
         }
-        for (; j + 4 <= rowLen; j += 4) vst1q_f32(outr + j, vfmaq_f32(vBias, vld1q_f32(xr + j), vScale));
-        for (; j < rowLen; ++j) outr[j] = xr[j] * scale + bias;
+        for (; j + 4 <= rowLen; j += 4) {
+          const float32x4_t o0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
+          if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMax0 = vmaxq_f32(vMax0, o0); }
+          vst1q_f32(outr + j, o0);
+        }
+        for (; j < rowLen; ++j) {
+          const float o = xr[j] * scale + bias;
+          if (trackMM) { if (o < sMin) sMin = o; if (o > sMax) sMax = o; }
+          outr[j] = o;
+        }
       } else if (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU) {
         for (; j + 8 <= rowLen; j += 8) {
           const float32x4_t y0 = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
           const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
-          vst1q_f32(outr + j, vbslq_f32(vcgeq_f32(y0, vZero), y0, vmulq_f32(y0, vLeaky)));
-          vst1q_f32(outr + j + 4, vbslq_f32(vcgeq_f32(y1, vZero), y1, vmulq_f32(y1, vLeaky)));
+          const float32x4_t o0 = vbslq_f32(vcgeq_f32(y0, vZero), y0, vmulq_f32(y0, vLeaky));
+          const float32x4_t o1 = vbslq_f32(vcgeq_f32(y1, vZero), y1, vmulq_f32(y1, vLeaky));
+          if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMin1 = vminq_f32(vMin1, o1); vMax0 = vmaxq_f32(vMax0, o0); vMax1 = vmaxq_f32(vMax1, o1); }
+          vst1q_f32(outr + j, o0);
+          vst1q_f32(outr + j + 4, o1);
         }
         for (; j + 4 <= rowLen; j += 4) {
           const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
-          vst1q_f32(outr + j, vbslq_f32(vcgeq_f32(y, vZero), y, vmulq_f32(y, vLeaky)));
+          const float32x4_t o0 = vbslq_f32(vcgeq_f32(y, vZero), y, vmulq_f32(y, vLeaky));
+          if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMax0 = vmaxq_f32(vMax0, o0); }
+          vst1q_f32(outr + j, o0);
         }
         for (; j < rowLen; ++j) {
           const float y = xr[j] * scale + bias;
-          outr[j] = (y >= 0.0f) ? y : (y * leakyAlpha);
+          const float o = (y >= 0.0f) ? y : (y * leakyAlpha);
+          if (trackMM) { if (o < sMin) sMin = o; if (o > sMax) sMax = o; }
+          outr[j] = o;
         }
       } else {
         const float a = (alphaMode == SbsNormParamMode::SCALAR) ? alpha[0] : alpha[r];
@@ -1071,18 +1095,25 @@ static void sbsFusedNormEpilogueRowsNeon(
           const float32x4_t y1 = vfmaq_f32(vBias, vld1q_f32(xr + j + 4), vScale);
           float32x4_t s2_0, s2_1;
           sbsNeonSinCore2x4F32<true>(vmulq_f32(y0, vAlpha), vmulq_f32(y1, vAlpha), s2_0, s2_1);
-          vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
-          vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
+          const float32x4_t o0 = vfmaq_f32(y0, s2_0, vInvAlpha);
+          const float32x4_t o1 = vfmaq_f32(y1, s2_1, vInvAlpha);
+          if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMin1 = vminq_f32(vMin1, o1); vMax0 = vmaxq_f32(vMax0, o0); vMax1 = vmaxq_f32(vMax1, o1); }
+          vst1q_f32(outr + j, o0);
+          vst1q_f32(outr + j + 4, o1);
         }
         for (; j + 4 <= rowLen; j += 4) {
           const float32x4_t y = vfmaq_f32(vBias, vld1q_f32(xr + j), vScale);
           const float32x4_t s2 = sbsNeonSinSqF32(vmulq_f32(y, vAlpha));
-          vst1q_f32(outr + j, vfmaq_f32(y, s2, vInvAlpha));
+          const float32x4_t o0 = vfmaq_f32(y, s2, vInvAlpha);
+          if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMax0 = vmaxq_f32(vMax0, o0); }
+          vst1q_f32(outr + j, o0);
         }
         for (; j < rowLen; ++j) {
           const float y = xr[j] * scale + bias;
           const float s = std::sin(y * a);
-          outr[j] = y + (s * s) * invA;
+          const float o = y + (s * s) * invA;
+          if (trackMM) { if (o < sMin) sMin = o; if (o > sMax) sMax = o; }
+          outr[j] = o;
         }
       }
     } else {
@@ -1103,16 +1134,17 @@ static void sbsFusedNormEpilogueRowsNeon(
         const float32x4_t vg = (gammaMode == SbsNormParamMode::PER_COL) ? vld1q_f32(gamma + j) : vGRow;
         const float32x4_t vb = (betaMode == SbsNormParamMode::PER_COL) ? vld1q_f32(beta + j) : vBRow;
         const float32x4_t y = vfmaq_f32(vb, vmulq_f32(vsubq_f32(vld1q_f32(xr + j), vMean), vInvStd), vg);
-        if (epKind == SbsNormEpilogueKind::AFFINE) {
-          vst1q_f32(outr + j, y);
-        } else if (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU) {
-          vst1q_f32(outr + j, vbslq_f32(vcgeq_f32(y, vZero), y, vmulq_f32(y, vLeaky)));
-        } else {
+        float32x4_t o0 = y;
+        if (epKind == SbsNormEpilogueKind::AFFINE_LEAKY_RELU) {
+          o0 = vbslq_f32(vcgeq_f32(y, vZero), y, vmulq_f32(y, vLeaky));
+        } else if (epKind == SbsNormEpilogueKind::AFFINE_SNAKE1D) {
           const float32x4_t va = (alphaMode == SbsNormParamMode::PER_COL) ? vld1q_f32(alpha + j) : vARow;
           const float32x4_t via = (invAlphaMode == SbsNormParamMode::PER_COL) ? vld1q_f32(invAlpha + j) : vIARow;
           const float32x4_t s2 = sbsNeonSinSqF32(vmulq_f32(y, va));
-          vst1q_f32(outr + j, snakeDiv ? vaddq_f32(y, vdivq_f32(s2, via)) : vfmaq_f32(y, s2, via));
+          o0 = snakeDiv ? vaddq_f32(y, vdivq_f32(s2, via)) : vfmaq_f32(y, s2, via);
         }
+        if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMax0 = vmaxq_f32(vMax0, o0); }
+        vst1q_f32(outr + j, o0);
       }
       for (; j < rowLen; ++j) {
         const float g = (gammaMode == SbsNormParamMode::PER_COL) ? gamma[j] : gRow;
@@ -1126,9 +1158,14 @@ static void sbsFusedNormEpilogueRowsNeon(
           const float s = std::sin(y * a);
           y += snakeDiv ? ((s * s) / ia) : ((s * s) * ia);
         }
+        if (trackMM) { if (y < sMin) sMin = y; if (y > sMax) sMax = y; }
         outr[j] = y;
       }
     }
+  }
+  if (trackMM) {
+    outMinMax[0] = std::min(sMin, vminvq_f32(vminq_f32(vMin0, vMin1)));
+    outMinMax[1] = std::max(sMax, vmaxvq_f32(vmaxq_f32(vMax0, vMax1)));
   }
 }
 #endif
@@ -1178,12 +1215,24 @@ static void sbsFusedNormEpilogueRowsPortable(
   }
 }
 
+static SD_INLINE void sbsScanMinMaxRangeF32(const float* ptr, sd::LongType n, float& outMin, float& outMax) {
+  float mn = 0.0f, mx = 0.0f;
+  for (sd::LongType i = 0; i < n; ++i) {
+    const float v = ptr[i];
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+  }
+  outMin = mn;
+  outMax = mx;
+}
+
 static void runSbsFusedNormEpilogueF32(
     const float* x, float* meanOut, float* varOut, float* stdOut, float* finalOut,
     const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
     const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
     bool snakeDiv, float eps, float leakyAlpha, SbsNormEpilogueKind epKind,
-    sd::LongType numRows, sd::LongType rowLen) {
+    sd::LongType numRows, sd::LongType rowLen,
+    float* outMinMax = nullptr) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   static const bool useAvx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
@@ -1196,6 +1245,10 @@ static void runSbsFusedNormEpilogueF32(
         static_cast<sd::LongType>(maxThreads),
         std::min<sd::LongType>(numRows, std::max<sd::LongType>(1, totalElems / 8192))));
     if (nTasks >= 2) {
+      float tMins[64];
+      float tMaxs[64];
+      const int cappedTasks = std::min<int>(nTasks, 64);
+      for (int i = 0; i < cappedTasks; ++i) { tMins[i] = 0.0f; tMaxs[i] = 0.0f; }
       struct TaskCtx {
         const float* x;
         float* meanOut;
@@ -1218,8 +1271,12 @@ static void runSbsFusedNormEpilogueF32(
         sd::LongType rowLen;
         int nTasks;
         bool useAvx2;
+        float* tMins;
+        float* tMaxs;
+        bool wantMM;
       } ctx{x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode, alpha, alphaMode, invAlpha,
-            invAlphaMode, snakeDiv, eps, leakyAlpha, epKind, numRows, rowLen, nTasks, useAvx2};
+            invAlphaMode, snakeDiv, eps, leakyAlpha, epKind, numRows, rowLen, cappedTasks, useAvx2,
+            tMins, tMaxs, outMinMax != nullptr};
       auto fn = [](int tid, void* vctx) {
         const auto* c = static_cast<const TaskCtx*>(vctx);
         const sd::LongType r0 = (c->numRows * tid) / c->nTasks;
@@ -1231,21 +1288,41 @@ static void runSbsFusedNormEpilogueF32(
                                        c->gamma, c->gammaMode, c->beta, c->betaMode,
                                        c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
                                        c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
+          if (c->wantMM) {
+            sbsScanMinMaxRangeF32(c->finalOut + r0 * c->rowLen, (r1 - r0) * c->rowLen, c->tMins[tid], c->tMaxs[tid]);
+          }
           return;
         }
 #elif defined(__aarch64__)
+        float mm[2] = {0.0f, 0.0f};
         sbsFusedNormEpilogueRowsNeon(c->x, c->meanOut, c->varOut, c->stdOut, c->finalOut,
                                      c->gamma, c->gammaMode, c->beta, c->betaMode,
                                      c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
-                                     c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
+                                     c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen,
+                                     c->wantMM ? mm : nullptr);
+        if (c->wantMM) { c->tMins[tid] = mm[0]; c->tMaxs[tid] = mm[1]; }
         return;
 #endif
         sbsFusedNormEpilogueRowsPortable(c->x, c->meanOut, c->varOut, c->stdOut, c->finalOut,
                                          c->gamma, c->gammaMode, c->beta, c->betaMode,
                                          c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
                                          c->snakeDiv, c->eps, c->leakyAlpha, c->epKind, r0, r1, c->rowLen);
+        if (c->wantMM) {
+          sbsScanMinMaxRangeF32(c->finalOut + r0 * c->rowLen, (r1 - r0) * c->rowLen, c->tMins[tid], c->tMaxs[tid]);
+        }
       };
-      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)) return;
+      if (sd::detail::tryRunCpuWideSpinTasks(cappedTasks, fn, &ctx)) {
+        if (outMinMax != nullptr) {
+          float mn = 0.0f, mx = 0.0f;
+          for (int i = 0; i < cappedTasks; ++i) {
+            if (tMins[i] < mn) mn = tMins[i];
+            if (tMaxs[i] > mx) mx = tMaxs[i];
+          }
+          outMinMax[0] = mn;
+          outMinMax[1] = mx;
+        }
+        return;
+      }
     }
   }
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -1253,17 +1330,19 @@ static void runSbsFusedNormEpilogueF32(
     sbsFusedNormEpilogueRowsAvx2(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
                                  alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,
                                  0, numRows, rowLen);
+    if (outMinMax != nullptr) sbsScanMinMaxRangeF32(finalOut, totalElems, outMinMax[0], outMinMax[1]);
     return;
   }
 #elif defined(__aarch64__)
   sbsFusedNormEpilogueRowsNeon(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
                                alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,
-                               0, numRows, rowLen);
+                               0, numRows, rowLen, outMinMax);
   return;
 #endif
   sbsFusedNormEpilogueRowsPortable(x, meanOut, varOut, stdOut, finalOut, gamma, gammaMode, beta, betaMode,
                                    alpha, alphaMode, invAlpha, invAlphaMode, snakeDiv, eps, leakyAlpha, epKind,
                                    0, numRows, rowLen);
+  if (outMinMax != nullptr) sbsScanMinMaxRangeF32(finalOut, totalElems, outMinMax[0], outMinMax[1]);
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -1379,10 +1458,15 @@ static void sbsFusedAffineSnake1dRowsNeon(
     const float* x, float* finalOut,
     const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
     const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
-    bool hasAffine, bool snakeDiv, sd::LongType rowBegin, sd::LongType rowEnd, sd::LongType rowLen) {
+    bool hasAffine, bool snakeDiv, sd::LongType rowBegin, sd::LongType rowEnd, sd::LongType rowLen,
+    float* outMinMax = nullptr) {
   const bool perColAny =
       (hasAffine && (gammaMode == SbsNormParamMode::PER_COL || betaMode == SbsNormParamMode::PER_COL)) ||
       alphaMode == SbsNormParamMode::PER_COL || invAlphaMode == SbsNormParamMode::PER_COL;
+  const bool trackMM = (outMinMax != nullptr);
+  float32x4_t vMin0 = vdupq_n_f32(0.0f), vMin1 = vdupq_n_f32(0.0f);
+  float32x4_t vMax0 = vdupq_n_f32(0.0f), vMax1 = vdupq_n_f32(0.0f);
+  float sMin = 0.0f, sMax = 0.0f;
   for (sd::LongType r = rowBegin; r < rowEnd; ++r) {
     const float* xr = x + r * rowLen;
     float* outr = finalOut + r * rowLen;
@@ -1406,19 +1490,26 @@ static void sbsFusedAffineSnake1dRowsNeon(
         }
         float32x4_t s2_0, s2_1;
         sbsNeonSinCore2x4F32<true>(vmulq_f32(y0, vAlpha), vmulq_f32(y1, vAlpha), s2_0, s2_1);
-        vst1q_f32(outr + j, vfmaq_f32(y0, s2_0, vInvAlpha));
-        vst1q_f32(outr + j + 4, vfmaq_f32(y1, s2_1, vInvAlpha));
+        const float32x4_t o0 = vfmaq_f32(y0, s2_0, vInvAlpha);
+        const float32x4_t o1 = vfmaq_f32(y1, s2_1, vInvAlpha);
+        if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMin1 = vminq_f32(vMin1, o1); vMax0 = vmaxq_f32(vMax0, o0); vMax1 = vmaxq_f32(vMax1, o1); }
+        vst1q_f32(outr + j, o0);
+        vst1q_f32(outr + j + 4, o1);
       }
       for (; j + 4 <= rowLen; j += 4) {
         float32x4_t y = vld1q_f32(xr + j);
         if (hasAffine) y = vfmaq_f32(vB, y, vG);
         const float32x4_t s2 = sbsNeonSinSqF32(vmulq_f32(y, vAlpha));
-        vst1q_f32(outr + j, vfmaq_f32(y, s2, vInvAlpha));
+        const float32x4_t o0 = vfmaq_f32(y, s2, vInvAlpha);
+        if (trackMM) { vMin0 = vminq_f32(vMin0, o0); vMax0 = vmaxq_f32(vMax0, o0); }
+        vst1q_f32(outr + j, o0);
       }
       for (; j < rowLen; ++j) {
         const float y = hasAffine ? (xr[j] * g + b) : xr[j];
         const float s = std::sin(y * a);
-        outr[j] = y + (s * s) * invA;
+        const float o = y + (s * s) * invA;
+        if (trackMM) { if (o < sMin) sMin = o; if (o > sMax) sMax = o; }
+        outr[j] = o;
       }
     } else {
       for (sd::LongType j = 0; j < rowLen; ++j) {
@@ -1435,9 +1526,15 @@ static void sbsFusedAffineSnake1dRowsNeon(
         const float ia = (invAlphaMode == SbsNormParamMode::PER_COL) ? invAlpha[j]
                          : ((invAlphaMode == SbsNormParamMode::PER_ROW) ? invAlpha[r] : invAlpha[0]);
         const float s = std::sin(y * a);
-        outr[j] = y + (snakeDiv ? ((s * s) / ia) : ((s * s) * ia));
+        const float o = y + (snakeDiv ? ((s * s) / ia) : ((s * s) * ia));
+        if (trackMM) { if (o < sMin) sMin = o; if (o > sMax) sMax = o; }
+        outr[j] = o;
       }
     }
+  }
+  if (trackMM) {
+    outMinMax[0] = std::min(sMin, vminvq_f32(vminq_f32(vMin0, vMin1)));
+    outMinMax[1] = std::max(sMax, vmaxvq_f32(vmaxq_f32(vMax0, vMax1)));
   }
 }
 #endif
@@ -1473,7 +1570,8 @@ static void runSbsFusedAffineSnake1dF32(
     const float* x, float* finalOut,
     const float* gamma, SbsNormParamMode gammaMode, const float* beta, SbsNormParamMode betaMode,
     const float* alpha, SbsNormParamMode alphaMode, const float* invAlpha, SbsNormParamMode invAlphaMode,
-    bool hasAffine, bool snakeDiv, sd::LongType numRows, sd::LongType rowLen) {
+    bool hasAffine, bool snakeDiv, sd::LongType numRows, sd::LongType rowLen,
+    float* outMinMax = nullptr) {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
   static const bool useAvx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 #else
@@ -1486,6 +1584,10 @@ static void runSbsFusedAffineSnake1dF32(
         static_cast<sd::LongType>(maxThreads),
         std::min<sd::LongType>(numRows, std::max<sd::LongType>(1, totalElems / 8192))));
     if (nTasks >= 2) {
+      float tMins[64];
+      float tMaxs[64];
+      const int cappedTasks = std::min<int>(nTasks, 64);
+      for (int i = 0; i < cappedTasks; ++i) { tMins[i] = 0.0f; tMaxs[i] = 0.0f; }
       struct TaskCtx {
         const float* x;
         float* finalOut;
@@ -1503,8 +1605,11 @@ static void runSbsFusedAffineSnake1dF32(
         sd::LongType rowLen;
         int nTasks;
         bool useAvx2;
+        float* tMins;
+        float* tMaxs;
+        bool wantMM;
       } ctx{x, finalOut, gamma, gammaMode, beta, betaMode, alpha, alphaMode, invAlpha, invAlphaMode,
-            hasAffine, snakeDiv, numRows, rowLen, nTasks, useAvx2};
+            hasAffine, snakeDiv, numRows, rowLen, cappedTasks, useAvx2, tMins, tMaxs, outMinMax != nullptr};
       auto fn = [](int tid, void* vctx) {
         const auto* c = static_cast<const TaskCtx*>(vctx);
         const sd::LongType r0 = (c->numRows * tid) / c->nTasks;
@@ -1515,19 +1620,39 @@ static void runSbsFusedAffineSnake1dF32(
           sbsFusedAffineSnake1dRowsAvx2(c->x, c->finalOut, c->gamma, c->gammaMode, c->beta, c->betaMode,
                                         c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
                                         c->hasAffine, c->snakeDiv, r0, r1, c->rowLen);
+          if (c->wantMM) {
+            sbsScanMinMaxRangeF32(c->finalOut + r0 * c->rowLen, (r1 - r0) * c->rowLen, c->tMins[tid], c->tMaxs[tid]);
+          }
           return;
         }
 #elif defined(__aarch64__)
+        float mm[2] = {0.0f, 0.0f};
         sbsFusedAffineSnake1dRowsNeon(c->x, c->finalOut, c->gamma, c->gammaMode, c->beta, c->betaMode,
                                       c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
-                                      c->hasAffine, c->snakeDiv, r0, r1, c->rowLen);
+                                      c->hasAffine, c->snakeDiv, r0, r1, c->rowLen,
+                                      c->wantMM ? mm : nullptr);
+        if (c->wantMM) { c->tMins[tid] = mm[0]; c->tMaxs[tid] = mm[1]; }
         return;
 #endif
         sbsFusedAffineSnake1dRowsPortable(c->x, c->finalOut, c->gamma, c->gammaMode, c->beta, c->betaMode,
                                           c->alpha, c->alphaMode, c->invAlpha, c->invAlphaMode,
                                           c->hasAffine, c->snakeDiv, r0, r1, c->rowLen);
+        if (c->wantMM) {
+          sbsScanMinMaxRangeF32(c->finalOut + r0 * c->rowLen, (r1 - r0) * c->rowLen, c->tMins[tid], c->tMaxs[tid]);
+        }
       };
-      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, fn, &ctx)) return;
+      if (sd::detail::tryRunCpuWideSpinTasks(cappedTasks, fn, &ctx)) {
+        if (outMinMax != nullptr) {
+          float mn = 0.0f, mx = 0.0f;
+          for (int i = 0; i < cappedTasks; ++i) {
+            if (tMins[i] < mn) mn = tMins[i];
+            if (tMaxs[i] > mx) mx = tMaxs[i];
+          }
+          outMinMax[0] = mn;
+          outMinMax[1] = mx;
+        }
+        return;
+      }
     }
   }
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -1535,17 +1660,83 @@ static void runSbsFusedAffineSnake1dF32(
     sbsFusedAffineSnake1dRowsAvx2(x, finalOut, gamma, gammaMode, beta, betaMode,
                                   alpha, alphaMode, invAlpha, invAlphaMode,
                                   hasAffine, snakeDiv, 0, numRows, rowLen);
+    if (outMinMax != nullptr) sbsScanMinMaxRangeF32(finalOut, totalElems, outMinMax[0], outMinMax[1]);
     return;
   }
 #elif defined(__aarch64__)
   sbsFusedAffineSnake1dRowsNeon(x, finalOut, gamma, gammaMode, beta, betaMode,
                                 alpha, alphaMode, invAlpha, invAlphaMode,
-                                hasAffine, snakeDiv, 0, numRows, rowLen);
+                                hasAffine, snakeDiv, 0, numRows, rowLen, outMinMax);
   return;
 #endif
   sbsFusedAffineSnake1dRowsPortable(x, finalOut, gamma, gammaMode, beta, betaMode,
                                     alpha, alphaMode, invAlpha, invAlphaMode,
                                     hasAffine, snakeDiv, 0, numRows, rowLen);
+  if (outMinMax != nullptr) sbsScanMinMaxRangeF32(finalOut, totalElems, outMinMax[0], outMinMax[1]);
+}
+
+static void sbsQuantizeContiguousF32ToU8(const float* src, sd::LongType totalElems,
+                                         float xMin, float xMax,
+                                         uint8_t* yPtr, float& outScale, uint8_t& outZp) {
+  const float qMin = std::min(xMin, 0.0f);
+  const float qMax = std::max(xMax, 0.0f);
+  const float scale = (qMax - qMin) / 255.0f;
+  if (scale == 0.0f || !std::isfinite(scale)) {
+    outScale = 0.0f;
+    outZp = 0;
+    if (totalElems > 0) std::memset(yPtr, 0, static_cast<size_t>(totalElems));
+    return;
+  }
+  const float invScale = 1.0f / scale;
+  const float zpFloat = std::min(255.0f, std::max(0.0f, std::nearbyint(-qMin / scale)));
+  const uint8_t zpU8 = static_cast<uint8_t>(zpFloat);
+  const bool finiteBounds = std::isfinite(xMin) && std::isfinite(xMax);
+  outScale = scale;
+  outZp = zpU8;
+
+  auto runRange = [&](sd::LongType b, sd::LongType e) {
+    sd::LongType k = b;
+#if defined(__aarch64__)
+    if (finiteBounds) {
+      const float32x4_t vInv = vdupq_n_f32(invScale);
+      const int32x4_t vZpI32 = vdupq_n_s32(static_cast<int32_t>(zpU8));
+      for (; k + 16 <= e; k += 16) {
+        const int32x4_t q0 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + k + 0), vInv)), vZpI32);
+        const int32x4_t q1 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + k + 4), vInv)), vZpI32);
+        const int32x4_t q2 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + k + 8), vInv)), vZpI32);
+        const int32x4_t q3 = vaddq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src + k + 12), vInv)), vZpI32);
+        const uint16x8_t u01 = vcombine_u16(vqmovun_s32(q0), vqmovun_s32(q1));
+        const uint16x8_t u23 = vcombine_u16(vqmovun_s32(q2), vqmovun_s32(q3));
+        vst1q_u8(yPtr + k, vcombine_u8(vqmovn_u16(u01), vqmovn_u16(u23)));
+      }
+    }
+#endif
+    for (; k < e; ++k) {
+      const float q = std::min(255.0f, std::max(0.0f, std::nearbyint(src[k] * invScale) + zpFloat));
+      yPtr[k] = static_cast<uint8_t>(q);
+    }
+  };
+
+  if (totalElems >= 32768) {
+    const int maxThreads = sd::detail::cpuWideSpinPoolMaxThreads();
+    const int nTasks = static_cast<int>(std::min<sd::LongType>(
+        static_cast<sd::LongType>(maxThreads), std::max<sd::LongType>(1, totalElems / 16384)));
+    if (nTasks >= 2) {
+      struct QCtx {
+        decltype(runRange)* fn;
+        sd::LongType total;
+        int nTasks;
+      } ctx{&runRange, totalElems, nTasks};
+      auto task = [](int tid, void* vctx) {
+        const auto* c = static_cast<const QCtx*>(vctx);
+        const sd::LongType b = (c->total * tid) / c->nTasks;
+        const sd::LongType e = (c->total * (tid + 1)) / c->nTasks;
+        if (b < e) (*(c->fn))(b, e);
+      };
+      if (sd::detail::tryRunCpuWideSpinTasks(nTasks, task, &ctx)) return;
+    }
+  }
+  runRange(0, totalElems);
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(_M_X64))
@@ -18782,9 +18973,10 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     const bool startIsReduceMin = (firstOp == "reduce_min");
     const bool startIsCast = (firstOp == "cast");
     const bool startIsNeg = (firstOp == "neg");
+    const bool startIsConvInt = (firstOp == "conv_integer");
     if (!startIsConv && !startIsLeaky && !startIsAdd && !startIsDeconv &&
         !startIsTanh && !startIsSigmoid && !startIsXwPlusB && !startIsDivide && !startIsRound &&
-        !startIsReduceMax && !startIsReduceMin && !startIsCast && !startIsNeg) {
+        !startIsReduceMax && !startIsReduceMin && !startIsCast && !startIsNeg && !startIsConvInt) {
       return false;
     }
 
@@ -18871,6 +19063,166 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
           ++tlUseCache.useCount[static_cast<size_t>(rsi)];
         }
       }
+    }
+
+    // ── Pattern CI: Fused conv_integer (fusedFloat FP32) + add(residual) (2 slots) ──
+    // Eliminates the intermediate FP32 conv_integer write+read and fuses the residual add
+    // directly into the L1-hot 4-wide NEON NCW epilogue inside onnx_quant.cpp.
+    if (startIsConvInt) {
+      if (maxContig < 2 || sStart + 1 > seg.def.endSlot ||
+          slots_[sStart + 1].ident.opName != "add") {
+        return false;
+      }
+      if (sStart + 2 <= seg.def.endSlot && slots_[sStart + 2].fusedChain.isFusedChainTail) {
+        return false;
+      }
+      const NativeSlot& slConv = slots_[sStart];
+      const NativeSlot& slAdd = slots_[sStart + 1];
+      const auto& wConv = slConv.wiring;
+      const auto& wAdd = slAdd.wiring;
+      if (wConv.numInputs < 6 || wConv.numInputs > 7 || wConv.numOutputs != 1 ||
+          wAdd.numInputs != 2 || wAdd.numOutputs != 1) {
+        return false;
+      }
+      const int convOut = wConv.outputSlotIndices[0];
+      const int addOut = wAdd.outputSlotIndices[0];
+      if (convOut < 0 || convOut >= totalOutputSlots_ || addOut < 0 || addOut >= totalOutputSlots_) {
+        return false;
+      }
+      if (tlUseCache.useCount[static_cast<size_t>(convOut)] != 1) return false;
+      if (!reclaimCpuIntermediates && outputSlots_[convOut] == nullptr) return false;
+
+      int resSrc = -1;
+      if (wAdd.inputSourceIndices[0] == convOut) resSrc = wAdd.inputSourceIndices[1];
+      else if (wAdd.inputSourceIndices[1] == convOut) resSrc = wAdd.inputSourceIndices[0];
+      if (resSrc == -1) return false;
+
+      NDArray* x = planSourceArray(wConv.inputSourceIndices[0], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* w = planSourceArray(wConv.inputSourceIndices[1], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* xZpRaw = planSourceArray(wConv.inputSourceIndices[2], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* wZpRaw = planSourceArray(wConv.inputSourceIndices[3], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* xScale = planSourceArray(wConv.inputSourceIndices[4], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* wScale = planSourceArray(wConv.inputSourceIndices[5], externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      NDArray* biasRaw = (wConv.numInputs >= 7)
+                             ? planSourceArray(wConv.inputSourceIndices[6], externalArrays, numExt, outputSlots_, totalOutputSlots_)
+                             : nullptr;
+      NDArray* resArr = planSourceArray(resSrc, externalArrays, numExt, outputSlots_, totalOutputSlots_);
+      if (x == nullptr || w == nullptr || xScale == nullptr || wScale == nullptr || resArr == nullptr ||
+          x->isEmpty() || w->isEmpty() || xScale->isEmpty() || wScale->isEmpty() || resArr->isEmpty()) {
+        return false;
+      }
+      NDArray* xZp = (xZpRaw != nullptr && !xZpRaw->isEmpty()) ? xZpRaw : nullptr;
+      NDArray* wZp = (wZpRaw != nullptr && !wZpRaw->isEmpty()) ? wZpRaw : nullptr;
+      NDArray* bias = (biasRaw != nullptr && !biasRaw->isEmpty()) ? biasRaw : nullptr;
+
+      const int rank = x->rankOf();
+      const int spatialDims = rank - 2;
+      if ((spatialDims != 1 && spatialDims != 2) || w->rankOf() != rank || resArr->rankOf() != rank ||
+          resArr->dataType() != DataType::FLOAT32 || resArr->dataBuffer() == nullptr ||
+          resArr->dataBuffer()->primary() == nullptr || !shape::isDenseRowMajor(resArr->shapeInfo())) {
+        return false;
+      }
+      auto iArgOr = [&](int idx, LongType defVal) -> LongType {
+        return (slConv.args.iArgs != nullptr && idx < slConv.args.numIArgs) ? slConv.args.iArgs[idx] : defVal;
+      };
+      auto resolvePad1D = [](LongType inLen, LongType k, LongType s, LongType d, int mode,
+                             LongType& pL, LongType& pR, LongType& outLen) {
+        const LongType effK = (k - 1) * d + 1;
+        if (mode == 1 || mode == 2) {
+          outLen = (inLen + s - 1) / s;
+          const LongType totalPad = std::max<LongType>(0, (outLen - 1) * s + effK - inLen);
+          if (mode == 1) { pL = totalPad / 2; pR = totalPad - pL; }
+          else { pR = totalPad / 2; pL = totalPad - pR; }
+        } else {
+          outLen = (inLen + pL + pR - effK) / s + 1;
+        }
+      };
+
+      LongType kH = 1, kW = 1, sH = 1, sW = 1, pTop = 0, pLeft = 0, pBottom = 0, pRight = 0, dH = 1, dW = 1, group = 1;
+      LongType outH = 1, outW = 1;
+      if (spatialDims == 1) {
+        kW = iArgOr(0, w->sizeAt(2));
+        sW = iArgOr(1, 1);
+        pLeft = iArgOr(2, 0);
+        pRight = iArgOr(3, pLeft);
+        dW = iArgOr(4, 1);
+        group = iArgOr(5, 1);
+        const int autoPadMode = static_cast<int>(iArgOr(6, 0));
+        resolvePad1D(x->sizeAt(2), kW, sW, dW, autoPadMode, pLeft, pRight, outW);
+        if (outW <= 0 || resArr->sizeAt(0) != x->sizeAt(0) ||
+            resArr->sizeAt(1) != w->sizeAt(0) || resArr->sizeAt(2) != outW) {
+          return false;
+        }
+      } else {
+        kH = iArgOr(0, w->sizeAt(2));
+        kW = iArgOr(1, w->sizeAt(3));
+        sH = iArgOr(2, 1);
+        sW = iArgOr(3, 1);
+        pTop = iArgOr(4, 0);
+        pLeft = iArgOr(5, 0);
+        pBottom = iArgOr(6, pTop);
+        pRight = iArgOr(7, pLeft);
+        dH = iArgOr(8, 1);
+        dW = iArgOr(9, 1);
+        group = iArgOr(10, 1);
+        const int autoPadMode = static_cast<int>(iArgOr(11, 0));
+        resolvePad1D(x->sizeAt(2), kH, sH, dH, autoPadMode, pTop, pBottom, outH);
+        resolvePad1D(x->sizeAt(3), kW, sW, dW, autoPadMode, pLeft, pRight, outW);
+        if (outH <= 0 || outW <= 0 || resArr->sizeAt(0) != x->sizeAt(0) ||
+            resArr->sizeAt(1) != w->sizeAt(0) || resArr->sizeAt(2) != outH || resArr->sizeAt(3) != outW) {
+          return false;
+        }
+      }
+
+      NDArray* finalOutArr = outputSlots_[addOut];
+      if (finalOutArr != nullptr) {
+        if (finalOutArr->dataType() != DataType::FLOAT32 ||
+            finalOutArr->dataBuffer() == nullptr || finalOutArr->dataBuffer()->primary() == nullptr ||
+            !finalOutArr->isSameShape(resArr) || !shape::isDenseRowMajor(finalOutArr->shapeInfo())) {
+          return false;
+        }
+      } else {
+        const LongType* wantShape = resArr->shapeInfo();
+        if (ArrayOptions::isView(wantShape)) {
+          LongType dims[SD_MAX_RANK];
+          for (int d = 0; d < rank; ++d) dims[d] = resArr->sizeAt(d);
+          wantShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', rank, dims);
+        }
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          finalOutArr = cpuSbsReusePoolGuard.pool()->take(wantShape, DataType::FLOAT32, false);
+        }
+        if (finalOutArr == nullptr) {
+          finalOutArr = new NDArray(const_cast<LongType*>(wantShape), /*initialize=*/false,
+                                    LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(addOut, finalOutArr, "sbs-fused-conv-integer-add");
+        if (slotOwnership_ != nullptr && finalOutArr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, addOut);
+          auto& info = slotOwnership_[addOut];
+          info.deviceId = finalOutArr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = finalOutArr->dataBuffer();
+        }
+      }
+      const DataBuffer* fDb = finalOutArr->dataBuffer();
+      if (fDb == nullptr || fDb == x->dataBuffer() || fDb == w->dataBuffer() ||
+          (xZp != nullptr && fDb == xZp->dataBuffer()) || (wZp != nullptr && fDb == wZp->dataBuffer()) ||
+          fDb == xScale->dataBuffer() || fDb == wScale->dataBuffer() ||
+          (bias != nullptr && fDb == bias->dataBuffer())) {
+        return false;
+      }
+
+      sd::ops::helpers::convInteger(LaunchContext::defaultContext(), x, w, xZp, wZp, xScale, wScale, bias,
+                                    finalOutArr, spatialDims, kH, kW, sH, sW, pTop, pLeft, pBottom, pRight,
+                                    dH, dW, group, resArr);
+      finalOutArr->tickWriteHost();
+      dirtySlotGenerations_[addOut] = currentDirtyGeneration_;
+      slots_[sStart].bumpGeneration();
+      slots_[sStart + 1].bumpGeneration();
+      if (outConsumed != nullptr) *outConsumed = 2;
+      if (outLabel != nullptr) *outLabel = "fused:conv_integer_add";
+      return true;
     }
 
     // ── Pattern H: DynamicQuantizeLinear prefix (10 slots) ──
@@ -21597,6 +21949,87 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       }
     };
 
+    auto tryMatchTrailingDql = [&](int sDql, int snakeOutSlot,
+                                   int& outYSlot, int& outScaleSlot, int& outZpSlot) -> bool {
+      if (sDql < seg.def.startSlot || sDql > seg.def.endSlot || (sDql - sMean + 1) > maxAllowedSlots) {
+        return false;
+      }
+      const NativeSlot& sl = slots_[sDql];
+      if (sl.ident.opName != "dynamic_quantize_linear" ||
+          sl.frozenConstantSlot() || sl.needsPrezero() || sl.hasDynamicOutputSize() ||
+          sl.flags.ltEpilogueType != 0 || sl.cf.controlFlowType != CF_NONE) {
+        return false;
+      }
+      if (contextPool_[sDql] != nullptr && contextPool_[sDql]->engine() != samediff::ENGINE_ANY) return false;
+      const auto& w = sl.wiring;
+      if (w.numInputs != 1 || w.numOutputs != 3 ||
+          w.inputSourceIndices == nullptr || w.outputSlotIndices == nullptr ||
+          w.inputSourceIndices[0] != snakeOutSlot) {
+        return false;
+      }
+      if (sDql + 1 <= seg.def.endSlot && slots_[sDql + 1].fusedChain.isFusedChainTail) return false;
+      if (tlNormUse.useCount[static_cast<size_t>(snakeOutSlot)] != 1) return false;
+      const int yS = w.outputSlotIndices[0];
+      const int scS = w.outputSlotIndices[1];
+      const int zpS = w.outputSlotIndices[2];
+      if (yS < 0 || yS >= totalOutputSlots_ || scS < 0 || scS >= totalOutputSlots_ ||
+          zpS < 0 || zpS >= totalOutputSlots_ || yS == scS || yS == zpS || scS == zpS) {
+        return false;
+      }
+      outYSlot = yS;
+      outScaleSlot = scS;
+      outZpSlot = zpS;
+      return true;
+    };
+
+    auto ensureDqlOutputs = [&](NDArray* xArr, int ySlot, int scaleSlot, int zpSlot,
+                                NDArray*& yArr, NDArray*& scaleArr, NDArray*& zpArr) -> bool {
+      auto ensureOne = [&](int slotIdx, const LongType* wantShape, DataType dt,
+                           bool isScalar, NDArray*& outArr, const char* tag) -> bool {
+        NDArray* arr = outputSlots_[slotIdx];
+        if (arr != nullptr) {
+          if (arr->dataType() != dt || arr->dataBuffer() == nullptr ||
+              arr->dataBuffer()->primary() == nullptr || !shape::isDenseRowMajor(arr->shapeInfo())) {
+            return false;
+          }
+          if (isScalar) {
+            if (arr->lengthOf() != 1) return false;
+          } else {
+            if (!arr->isSameShape(xArr)) return false;
+          }
+          outArr = arr;
+          return true;
+        }
+        if (reclaimCpuIntermediates && cpuSbsReusePoolGuard.pool() != nullptr) {
+          arr = cpuSbsReusePoolGuard.pool()->take(wantShape, dt, false);
+        }
+        if (arr == nullptr) {
+          arr = new NDArray(const_cast<LongType*>(wantShape), /*initialize=*/false,
+                            LaunchContext::defaultContext(), false);
+        }
+        writeOutputSlot(slotIdx, arr, tag);
+        if (slotOwnership_ != nullptr && arr->dataBuffer() != nullptr) {
+          resetSlotBufferOwnership(slotOwnership_, totalOutputSlots_, slotIdx);
+          auto& info = slotOwnership_[slotIdx];
+          info.deviceId = arr->dataBuffer()->deviceId();
+          info.ownership = BufferOwnership::SLOT_OWNED;
+          info.parentSlotIdx = -1;
+          info.dataBuffer = arr->dataBuffer();
+        }
+        outArr = arr;
+        return true;
+      };
+      LongType dims[SD_MAX_RANK];
+      const int xr = xArr->rankOf();
+      for (int d = 0; d < xr; ++d) dims[d] = xArr->sizeAt(d);
+      const LongType* yShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::UINT8, 'c', xr, dims);
+      const LongType* scShape = ConstantShapeHelper::getInstance().scalarShapeInfo(DataType::FLOAT32);
+      const LongType* zpShape = ConstantShapeHelper::getInstance().scalarShapeInfo(DataType::UINT8);
+      return ensureOne(ySlot, yShape, DataType::UINT8, false, yArr, "sbs-fused-snake-dql-y") &&
+             ensureOne(scaleSlot, scShape, DataType::FLOAT32, true, scaleArr, "sbs-fused-snake-dql-scale") &&
+             ensureOne(zpSlot, zpShape, DataType::UINT8, true, zpArr, "sbs-fused-snake-dql-zp");
+    };
+
     // Fused `fused_layer_norm(x, eps)` (bare InstanceNorm/LayerNorm) + Affine [+ Snake1D | LeakyReLU]:
     //   8-slot fused:layernorm_affine_snake1d:  fused_layer_norm(x) -> mul(gamma) -> add(beta) -> mul(alpha) -> sin -> square -> div/mul(invAlpha) -> add(y)
     //   4-slot fused:layernorm_affine_leakyrelu: fused_layer_norm(x) -> mul(gamma) -> add(beta) -> leakyrelu
@@ -21741,14 +22174,99 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
         }
       }
 
-      if (sMean + consumed <= seg.def.endSlot && slots_[sMean + consumed].fusedChain.isFusedChainTail) {
+      int dqlYSlot = -1, dqlScaleSlot = -1, dqlZpSlot = -1;
+      const bool hasTrailingDql =
+          (epKind == SbsNormEpilogueKind::AFFINE_SNAKE1D) &&
+          tryMatchTrailingDql(sMean + consumed, finalOutSlot, dqlYSlot, dqlScaleSlot, dqlZpSlot);
+
+      if (!hasTrailingDql && sMean + consumed <= seg.def.endSlot &&
+          slots_[sMean + consumed].fusedChain.isFusedChainTail) {
         return false;
       }
       if (!reclaimCpuIntermediates) {
         for (int s = sMean; s < sMean + consumed; ++s) {
           const int osi = slots_[s].wiring.outputSlotIndices[0];
-          if (osi != finalOutSlot && osi >= 0 && osi < totalOutputSlots_ && outputSlots_[osi] == nullptr) {
+          if ((hasTrailingDql || osi != finalOutSlot) && osi >= 0 && osi < totalOutputSlots_ &&
+              outputSlots_[osi] == nullptr) {
             return false;
+          }
+        }
+      }
+
+      if (hasTrailingDql) {
+        NDArray* yArr = nullptr;
+        NDArray* scaleArr = nullptr;
+        NDArray* zpArr = nullptr;
+        if (ensureDqlOutputs(xArr, dqlYSlot, dqlScaleSlot, dqlZpSlot, yArr, scaleArr, zpArr)) {
+          const DataBuffer* yDb = yArr->dataBuffer();
+          if (yDb != nullptr && yDb != xArr->dataBuffer() &&
+              yDb != gammaArr->dataBuffer() && yDb != betaArr->dataBuffer() &&
+              (alphaArr == nullptr || yDb != alphaArr->dataBuffer()) &&
+              (invAlphaArr == nullptr || yDb != invAlphaArr->dataBuffer())) {
+            NDArray* tmpSnakeArr = nullptr;
+            bool borrowedTmp = false;
+            NDArray* existingSnake = outputSlots_[finalOutSlot];
+            if (existingSnake != nullptr && existingSnake->dataType() == DataType::FLOAT32 &&
+                existingSnake->dataBuffer() != nullptr && existingSnake->dataBuffer()->primary() != nullptr &&
+                existingSnake->isSameShape(xArr) && shape::isDenseRowMajor(existingSnake->shapeInfo()) &&
+                existingSnake->dataBuffer() != xArr->dataBuffer() &&
+                existingSnake->dataBuffer() != gammaArr->dataBuffer() &&
+                existingSnake->dataBuffer() != betaArr->dataBuffer() &&
+                existingSnake->dataBuffer() != alphaArr->dataBuffer() &&
+                existingSnake->dataBuffer() != invAlphaArr->dataBuffer()) {
+              tmpSnakeArr = existingSnake;
+            } else {
+              const LongType* wantOutShape = xArr->shapeInfo();
+              if (ArrayOptions::isView(wantOutShape)) {
+                LongType xDims[SD_MAX_RANK];
+                const int xr = xArr->rankOf();
+                for (int d = 0; d < xr; ++d) xDims[d] = xArr->sizeAt(d);
+                wantOutShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', xr, xDims);
+              }
+              if (cpuSbsReusePoolGuard.pool() != nullptr) {
+                tmpSnakeArr = cpuSbsReusePoolGuard.pool()->take(wantOutShape, DataType::FLOAT32, false);
+              }
+              if (tmpSnakeArr == nullptr) {
+                tmpSnakeArr = new NDArray(const_cast<LongType*>(wantOutShape), /*initialize=*/false,
+                                          LaunchContext::defaultContext(), false);
+              }
+              borrowedTmp = true;
+            }
+            float minMax[2] = {0.0f, 0.0f};
+            runSbsFusedNormEpilogueF32(
+                static_cast<const float*>(xArr->bufferWithOffset(0)),
+                nullptr, nullptr, nullptr,
+                static_cast<float*>(tmpSnakeArr->buffer()),
+                static_cast<const float*>(gammaArr->buffer()), gammaMode,
+                static_cast<const float*>(betaArr->buffer()), betaMode,
+                static_cast<const float*>(alphaArr->buffer()), alphaMode,
+                static_cast<const float*>(invAlphaArr->buffer()), invAlphaMode,
+                snakeDiv, epsVal, leakyAlpha, epKind, numRows, rowLen, minMax);
+            float outScale = 0.0f;
+            uint8_t outZp = 0;
+            sbsQuantizeContiguousF32ToU8(static_cast<const float*>(tmpSnakeArr->buffer()),
+                                         totalElems, minMax[0], minMax[1],
+                                         static_cast<uint8_t*>(yArr->buffer()), outScale, outZp);
+            if (borrowedTmp) {
+              if (cpuSbsReusePoolGuard.pool() != nullptr) cpuSbsReusePoolGuard.pool()->put(tmpSnakeArr);
+              else delete tmpSnakeArr;
+            } else {
+              tmpSnakeArr->tickWriteHost();
+              dirtySlotGenerations_[finalOutSlot] = currentDirtyGeneration_;
+            }
+            scaleArr->p(0, outScale);
+            zpArr->p(0, outZp);
+            yArr->tickWriteHost();
+            scaleArr->tickWriteHost();
+            zpArr->tickWriteHost();
+            dirtySlotGenerations_[dqlYSlot] = currentDirtyGeneration_;
+            dirtySlotGenerations_[dqlScaleSlot] = currentDirtyGeneration_;
+            dirtySlotGenerations_[dqlZpSlot] = currentDirtyGeneration_;
+            const int totalConsumed = consumed + 1;
+            for (int s = sMean; s < sMean + totalConsumed; ++s) slots_[s].bumpGeneration();
+            if (outConsumedSlots != nullptr) *outConsumedSlots = totalConsumed;
+            if (outLabel != nullptr) *outLabel = "fused:layernorm_affine_snake1d_dql";
+            return true;
           }
         }
       }
@@ -22001,6 +22519,86 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
       if (!sbsClassifyNormParam(alphaArr, xArr, numRows, rowLen, alphaMode) ||
           !sbsClassifyNormParam(invAlphaArr, xArr, numRows, rowLen, invAlphaMode)) {
         return false;
+      }
+
+      int dqlYSlot = -1, dqlScaleSlot = -1, dqlZpSlot = -1;
+      const bool hasTrailingDql =
+          tryMatchTrailingDql(sMean + consumed, finalOutSlot, dqlYSlot, dqlScaleSlot, dqlZpSlot);
+      if (hasTrailingDql && (reclaimCpuIntermediates || outputSlots_[finalOutSlot] != nullptr)) {
+        NDArray* yArr = nullptr;
+        NDArray* scaleArr = nullptr;
+        NDArray* zpArr = nullptr;
+        if (ensureDqlOutputs(xArr, dqlYSlot, dqlScaleSlot, dqlZpSlot, yArr, scaleArr, zpArr)) {
+          const DataBuffer* yDb = yArr->dataBuffer();
+          if (yDb != nullptr && yDb != xArr->dataBuffer() &&
+              (gammaArr == nullptr || yDb != gammaArr->dataBuffer()) &&
+              (betaArr == nullptr || yDb != betaArr->dataBuffer()) &&
+              yDb != alphaArr->dataBuffer() && yDb != invAlphaArr->dataBuffer()) {
+            NDArray* tmpSnakeArr = nullptr;
+            bool borrowedTmp = false;
+            NDArray* existingSnake = outputSlots_[finalOutSlot];
+            if (existingSnake != nullptr && existingSnake->dataType() == DataType::FLOAT32 &&
+                existingSnake->dataBuffer() != nullptr && existingSnake->dataBuffer()->primary() != nullptr &&
+                existingSnake->isSameShape(xArr) && shape::isDenseRowMajor(existingSnake->shapeInfo()) &&
+                existingSnake->dataBuffer() != xArr->dataBuffer() &&
+                (gammaArr == nullptr || existingSnake->dataBuffer() != gammaArr->dataBuffer()) &&
+                (betaArr == nullptr || existingSnake->dataBuffer() != betaArr->dataBuffer()) &&
+                existingSnake->dataBuffer() != alphaArr->dataBuffer() &&
+                existingSnake->dataBuffer() != invAlphaArr->dataBuffer()) {
+              tmpSnakeArr = existingSnake;
+            } else {
+              const LongType* wantOutShape = xArr->shapeInfo();
+              if (ArrayOptions::isView(wantOutShape)) {
+                LongType xDims[SD_MAX_RANK];
+                const int xr = xArr->rankOf();
+                for (int d = 0; d < xr; ++d) xDims[d] = xArr->sizeAt(d);
+                wantOutShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, 'c', xr, xDims);
+              }
+              if (cpuSbsReusePoolGuard.pool() != nullptr) {
+                tmpSnakeArr = cpuSbsReusePoolGuard.pool()->take(wantOutShape, DataType::FLOAT32, false);
+              }
+              if (tmpSnakeArr == nullptr) {
+                tmpSnakeArr = new NDArray(const_cast<LongType*>(wantOutShape), /*initialize=*/false,
+                                          LaunchContext::defaultContext(), false);
+              }
+              borrowedTmp = true;
+            }
+            float minMax[2] = {0.0f, 0.0f};
+            runSbsFusedAffineSnake1dF32(
+                static_cast<const float*>(xArr->buffer()),
+                static_cast<float*>(tmpSnakeArr->buffer()),
+                gammaArr != nullptr ? static_cast<const float*>(gammaArr->buffer()) : nullptr, gammaMode,
+                betaArr != nullptr ? static_cast<const float*>(betaArr->buffer()) : nullptr, betaMode,
+                static_cast<const float*>(alphaArr->buffer()), alphaMode,
+                static_cast<const float*>(invAlphaArr->buffer()), invAlphaMode,
+                hasAffine, snakeDiv, numRows, rowLen, minMax);
+            float outScale = 0.0f;
+            uint8_t outZp = 0;
+            sbsQuantizeContiguousF32ToU8(static_cast<const float*>(tmpSnakeArr->buffer()),
+                                         totalElems, minMax[0], minMax[1],
+                                         static_cast<uint8_t*>(yArr->buffer()), outScale, outZp);
+            if (borrowedTmp) {
+              if (cpuSbsReusePoolGuard.pool() != nullptr) cpuSbsReusePoolGuard.pool()->put(tmpSnakeArr);
+              else delete tmpSnakeArr;
+            } else {
+              tmpSnakeArr->tickWriteHost();
+              dirtySlotGenerations_[finalOutSlot] = currentDirtyGeneration_;
+            }
+            scaleArr->p(0, outScale);
+            zpArr->p(0, outZp);
+            yArr->tickWriteHost();
+            scaleArr->tickWriteHost();
+            zpArr->tickWriteHost();
+            dirtySlotGenerations_[dqlYSlot] = currentDirtyGeneration_;
+            dirtySlotGenerations_[dqlScaleSlot] = currentDirtyGeneration_;
+            dirtySlotGenerations_[dqlZpSlot] = currentDirtyGeneration_;
+            const int totalConsumed = consumed + 1;
+            for (int s = sMean; s < sMean + totalConsumed; ++s) slots_[s].bumpGeneration();
+            if (outConsumedSlots != nullptr) *outConsumedSlots = totalConsumed;
+            if (outLabel != nullptr) *outLabel = hasAffine ? "fused:affine_snake1d_dql" : "fused:snake1d_dql";
+            return true;
+          }
+        }
       }
 
       NDArray* finalOutArr = outputSlots_[finalOutSlot];
