@@ -165,7 +165,7 @@ jobs:
     secrets: inherit
 
   staging-bootstrap:
-    if: ${{ inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.workflow != 'mobile-ios-sdx' && inputs.workflow != 'sdx-web-and-bindings' && (fromJSON(inputs.staging || '{}').action == 'profiles' || fromJSON(inputs.staging || '{}').action == 'open' || fromJSON(inputs.staging || '{}').action == 'search' || fromJSON(inputs.staging || '{}').action == 'stage-portal') }}
+    if: ${{ inputs.workflow != 'tokenizers-only' && inputs.workflow != 'mobile-android-sdx' && inputs.workflow != 'mobile-ios-sdx' && inputs.workflow != 'sdx-web-and-bindings' && (fromJSON(inputs.staging || '{}').action == 'profiles' || fromJSON(inputs.staging || '{}').action == 'open' || fromJSON(inputs.staging || '{}').action == 'search' || fromJSON(inputs.staging || '{}').action == 'stage-portal' || fromJSON(inputs.staging || '{}').action == 'close') }}
     runs-on: ubuntu-latest
     env:
       STAGING_PROFILE_ID: ${{ fromJSON(inputs.staging || '{}').stagingProfileId }}
@@ -186,7 +186,7 @@ jobs:
             echo 'Opening requires explicit dryRun=false' >&2
             exit 2
           fi
-          if [[ "$STAGING_ACTION" == stage-portal && "$DRY_RUN" != false ]]; then
+          if [[ ( "$STAGING_ACTION" == stage-portal || "$STAGING_ACTION" == close ) && "$DRY_RUN" != false ]]; then
             echo 'Staging to Central Portal requires explicit dryRun=false' >&2
             exit 2
           fi

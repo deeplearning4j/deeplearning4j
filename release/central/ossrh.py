@@ -68,14 +68,17 @@ def _redact_secrets(obj):
     return obj
 
 
-def request(path, payload=None):
+def request(path, payload=None, timeout=60):
     auth = _credentials_b64()
     req = Request(ENDPOINT + "/service/local/staging/" + path,
                   data=json.dumps(payload).encode() if payload is not None else None,
                   headers={"Authorization": "Basic " + auth, "Accept": "application/json",
                            "Content-Type": "application/json"})
-    with build_opener(NoRedirect()).open(req, timeout=60) as response:
-        return json.load(response)
+    with build_opener(NoRedirect()).open(req, timeout=timeout) as response:
+        body = response.read().decode("utf-8", errors="replace").strip()
+        if not body:
+            return {"status": getattr(response, "status", 200)}
+        return json.loads(body)
 
 
 def manual_request(path, method="GET", query=None, timeout=60):
@@ -186,6 +189,56 @@ def stage_to_portal(profile, repository_id, output, *, repository_key="", publis
     return data
 
 
+def close_repository(profile, repository_id, output, *, description="DL4J staging close for Central Portal review"):
+    check_open(profile, repository_id)
+    close_result = None
+    close_timeout = False
+    try:
+        close_result = request(
+            "bulk/close",
+            {"data": {"stagedRepositoryIds": [repository_id], "description": description, "autoDropAfterRelease": False}},
+            timeout=600,
+        )
+    except HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        if exc.code in (502, 503, 504):
+            close_timeout = True
+            close_result = {"httpError": exc.code, "body": err_body}
+        else:
+            print(json.dumps(_redact_secrets({"httpError": exc.code, "body": err_body})), flush=True)
+            raise
+    except TimeoutError:
+        close_timeout = True
+        close_result = {"timeout": True}
+    print("close_response=" + json.dumps(_redact_secrets(close_result)), flush=True)
+    try:
+        profile_rows = request("profile_repositories/" + profile).get("data", [])
+    except HTTPError as exc:
+        profile_rows = [{"profileCheckHttpError": exc.code}]
+    try:
+        post_search = search_repositories(profile)
+    except HTTPError as exc:
+        post_search = {"repositories": [], "postSearchHttpError": exc.code}
+    data = _redact_secrets({
+        "endpoint": ENDPOINT,
+        "stagingProfileId": profile,
+        "stagingRepositoryId": repository_id,
+        "action": "close",
+        "closeTimedOut": close_timeout,
+        "closeResponse": close_result,
+        "profileRepositories": profile_rows,
+        "repositories": post_search.get("repositories", []),
+    })
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(data, indent=2), flush=True)
+    return data
+
+
 def profiles():
     rows = request("profiles")["data"]
     if not isinstance(rows, list):
@@ -275,7 +328,7 @@ def verify_java_parents(repository, log, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("profiles", "open", "check", "upload", "search", "stage-portal"))
+    parser.add_argument("action", choices=("profiles", "open", "check", "upload", "search", "stage-portal", "close"))
     parser.add_argument("--profile", default=os.environ.get("STAGING_PROFILE_ID", ""))
     parser.add_argument("--repository-id", default=os.environ.get("STAGING_REPOSITORY_ID", ""))
     parser.add_argument("--repository-key", default=os.environ.get("STAGING_REPOSITORY_KEY", ""))
@@ -308,6 +361,8 @@ def main():
             repository_key=args.repository_key,
             publishing_type=args.publishing_type,
         )
+    elif args.action == "close":
+        close_repository(args.profile, args.repository_id, args.receipt)
     else:
         if args.repository is None:
             parser.error("upload requires --repository")

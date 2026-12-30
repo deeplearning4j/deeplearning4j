@@ -323,6 +323,27 @@ class OpenStagingTests(unittest.TestCase):
         source = (WORKFLOWS / "build-deploy-cross-platform.yml").read_text()
         self.assertIn("Staging to Central Portal requires explicit dryRun=false", source)
 
+    def test_close_repository_uses_nexus_bulk_close_and_never_promotes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "close.json"
+            calls = []
+
+            def fake_request(path, payload=None, timeout=60):
+                calls.append((path, payload))
+                if path == "bulk/close":
+                    return {"status": 201}
+                return {"data": [{"repositoryId": REPO, "type": "closed", "transitioning": False}]}
+
+            with mock.patch.object(ossrh, "check_open") as checked, \
+                 mock.patch.object(ossrh, "request", side_effect=fake_request), \
+                 mock.patch.object(ossrh, "search_repositories", return_value={"repositories": []}):
+                result = ossrh.close_repository(PROFILE, REPO, output)
+            checked.assert_called_once_with(PROFILE, REPO)
+            self.assertEqual("bulk/close", calls[0][0])
+            self.assertEqual([REPO], calls[0][1]["data"]["stagedRepositoryIds"])
+            self.assertFalse(calls[0][1]["data"]["autoDropAfterRelease"])
+            self.assertEqual("close", result["action"])
+
 
 if __name__ == "__main__":
     unittest.main()
