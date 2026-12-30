@@ -4121,20 +4121,42 @@ else
             fi
             REMAINING=$(grep -c 'Xcompiler.*-Fd\|Xcompiler.*\/Fd\|Xcompiler.*\/FS' build.ninja 2>/dev/null || echo 0)
             print_colored "green" "Patched Ninja build files: removed $MATCH_COUNT MSVC PDB flag occurrences ($REMAINING remaining)"
-            # Keep heavy_compile strictly for CUDA (.cu) edges; let C/C++ (.cpp) edges run in
-            # light_compile (full NPROC) so 879 host C++ files and sccache hits are not serialized.
+            # Keep heavy_compile strictly for the ~20-30 double-selector / monolithic CUDA (.cu)
+            # TUs that can trigger MSVC C1060 on 16GB runners. Route all other ~800 normal .cu
+            # edges to cuda_compile (3x parallel on 16GB 4-core runners) and C/C++ (.cpp) edges
+            # to light_compile (full NPROC) so normal .cu compiles and sccache hits are not serialized.
             # Match CRLF-safely because CMake's Ninja generator writes \r\n on Windows.
             if grep -Eq '^pool light_compile[[:space:]]*$' build.ninja CMakeFiles/rules.ninja rules.ninja 2>/dev/null \
                 && grep -Eq '^  pool = heavy_compile[[:space:]]*$' build.ninja 2>/dev/null; then
-                MOVED_CXX=$(awk '
+                HAS_CUDA_POOL=0
+                if grep -Eq '^pool cuda_compile[[:space:]]*$' build.ninja CMakeFiles/rules.ninja rules.ninja 2>/dev/null; then
+                    HAS_CUDA_POOL=1
+                fi
+                POOL_COUNTS=$(awk -v has_cuda_pool="$HAS_CUDA_POOL" '
                     { cr = (/\r$/ ? "\r" : ""); sub(/\r$/, "") }
-                    /^build / { in_cxx = ($0 ~ /: (C|CXX)_COMPILER__/) }
-                    in_cxx && /^  pool = heavy_compile$/ { sub(/heavy_compile/, "light_compile"); moved++ }
+                    /^build / {
+                        target_pool = ""
+                        if ($0 ~ /: (C|CXX)_COMPILER__/) {
+                            target_pool = "light_compile"
+                        } else if (has_cuda_pool == 1 && $0 ~ /: CUDA_COMPILER__/) {
+                            if ($0 !~ /(NativeOpExecutioner_|NativeOps_|NDArray_tile|NDArray_repeat|[^A-Za-z0-9_](assign|addBias|image_resize|prefix|where|tileKernel|fused_qk_norm_rope|one_hot|sequence_mask|transforms|vision_embedding_merge|moe_routing|MmulHelper|gated_delta_rule)\.cu([^A-Za-z0-9_]|$))/) {
+                                target_pool = "cuda_compile"
+                            } else {
+                                kept_heavy++
+                            }
+                        }
+                    }
+                    target_pool != "" && /^  pool = heavy_compile$/ {
+                        sub(/heavy_compile/, target_pool)
+                        if (target_pool == "light_compile") moved_cxx++
+                        else if (target_pool == "cuda_compile") moved_cu++
+                    }
                     { printf "%s%s\n", $0, cr }
-                    END { print (moved + 0) > "/dev/stderr" }
+                    END { printf "%d %d %d\n", (moved_cxx + 0), (moved_cu + 0), (kept_heavy + 0) > "/dev/stderr" }
                 ' build.ninja 2>&1 > build.ninja.pooltmp)
                 mv build.ninja.pooltmp build.ninja
-                print_colored "green" "Moved $MOVED_CXX C/C++ compile edges from heavy_compile to light_compile"
+                read -r MOVED_CXX MOVED_CU KEPT_HEAVY <<< "$POOL_COUNTS"
+                print_colored "green" "Ninja pools updated: $MOVED_CXX C/C++ -> light_compile, $MOVED_CU CUDA -> cuda_compile, $KEPT_HEAVY heavy CUDA kept in heavy_compile"
             fi
         fi
     fi

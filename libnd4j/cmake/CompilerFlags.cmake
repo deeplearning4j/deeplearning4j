@@ -558,28 +558,43 @@ if(NOT SD_SANITIZE AND NOT DEFINED CMAKE_JOB_POOL_COMPILE)
         if(AVAILABLE_FOR_COMPILE LESS 1)
             set(AVAILABLE_FOR_COMPILE 1)
         endif()
+        # Standard single-type / split .cu TUs peak ~2.5-3GB each, so 3 concurrent
+        # normal .cu compiles fit safely on 16GB runners while only known
+        # double-selector / monolithic .cu TUs remain serialized in heavy_compile.
+        math(EXPR CUDA_PARALLEL_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 4000")
+        if(CUDA_PARALLEL_FOR_COMPILE LESS 2)
+            set(CUDA_PARALLEL_FOR_COMPILE 2)
+        endif()
     else()
         math(EXPR AVAILABLE_FOR_COMPILE "(${TOTAL_MEMORY_MB} - 4000) / 3000")
         if(AVAILABLE_FOR_COMPILE LESS 2)
             set(AVAILABLE_FOR_COMPILE 2)
         endif()
+        set(CUDA_PARALLEL_FOR_COMPILE ${AVAILABLE_FOR_COMPILE})
     endif()
     # Cap at 12 to avoid diminishing returns and I/O bottlenecks
     if(AVAILABLE_FOR_COMPILE GREATER 12)
         set(AVAILABLE_FOR_COMPILE 12)
     endif()
+    if(CUDA_PARALLEL_FOR_COMPILE GREATER 12)
+        set(CUDA_PARALLEL_FOR_COMPILE 12)
+    endif()
 
     # Only apply pool if we're limiting below what user might expect
     cmake_host_system_information(RESULT NPROC QUERY NUMBER_OF_LOGICAL_CORES)
+    if(CUDA_PARALLEL_FOR_COMPILE GREATER NPROC)
+        set(CUDA_PARALLEL_FOR_COMPILE ${NPROC})
+    endif()
     if(AVAILABLE_FOR_COMPILE LESS NPROC)
         set_property(GLOBAL PROPERTY JOB_POOLS
             heavy_compile=${AVAILABLE_FOR_COMPILE}
+            cuda_compile=${CUDA_PARALLEL_FOR_COMPILE}
             light_compile=${NPROC}
         )
         # Default pool for template-heavy files
         set(CMAKE_JOB_POOL_COMPILE heavy_compile)
-        message(STATUS "💾 Memory-based parallel limiting: ${AVAILABLE_FOR_COMPILE} jobs (${TOTAL_MEMORY_MB}MB RAM, ${NPROC} cores)")
-        message(STATUS "   Template instantiation files limited to prevent OOM (estimated ~3GB each)")
+        message(STATUS "💾 Memory-based parallel limiting: heavy=${AVAILABLE_FOR_COMPILE}, cuda=${CUDA_PARALLEL_FOR_COMPILE}, light=${NPROC} (${TOTAL_MEMORY_MB}MB RAM, ${NPROC} cores)")
+        message(STATUS "   Only double-selector/monolithic .cu TUs serialize in heavy_compile")
     endif()
 endif()
 
