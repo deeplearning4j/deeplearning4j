@@ -619,6 +619,39 @@ class OpenStagingTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unsigned or unchecksummed release artifacts"):
                     image.sign_repository(root)
 
+    def test_publish_validated_deployments_publishes_only_validated_and_skips_published(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "publish-validated.json"
+            published_calls = []
+            states = {
+                "dep-val": ["VALIDATED", "PUBLISHING"],
+                "dep-pub": ["PUBLISHED"],
+                "dep-fail": ["FAILED"],
+            }
+
+            def fake_status(dep_id):
+                seq = states[dep_id]
+                state = seq.pop(0) if len(seq) > 1 else seq[0]
+                return {"deploymentId": dep_id, "deploymentState": state}
+
+            def fake_publish(dep_id):
+                published_calls.append(dep_id)
+                return {"status": 204}
+
+            with mock.patch.object(ossrh, "portal_deployment_status", side_effect=fake_status), \
+                 mock.patch.object(ossrh, "portal_publish_deployment", side_effect=fake_publish):
+                data = ossrh.publish_validated_deployments("dep-val,dep-pub", output)
+            self.assertEqual(["dep-val"], published_calls)
+            self.assertEqual(1, data["publishedCount"])
+            self.assertEqual(1, data["skippedCount"])
+            self.assertEqual(0, data["refusedCount"])
+
+            with mock.patch.object(ossrh, "portal_deployment_status", side_effect=fake_status), \
+                 mock.patch.object(ossrh, "portal_publish_deployment", side_effect=fake_publish):
+                with self.assertRaisesRegex(RuntimeError, "1 refused"):
+                    ossrh.publish_validated_deployments("dep-fail", output)
+            self.assertEqual(["dep-val"], published_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

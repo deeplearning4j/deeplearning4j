@@ -199,6 +199,161 @@ def portal_deployment_status(deployment_id, timeout=60):
     return portal_request("status", method="POST", query={"id": deployment_id}, timeout=timeout)
 
 
+def portal_publish_deployment(deployment_id, timeout=60):
+    """Trigger publishing of an already-VALIDATED Central Portal deployment."""
+    if not deployment_id:
+        raise ValueError("A non-empty Central Portal deployment ID is required")
+    return portal_request(f"deployment/{quote(deployment_id, safe='')}", method="POST", timeout=timeout)
+
+
+def publish_validated_deployments(deployment_ids, output, *, wait_seconds=0, poll_interval=10, summary_path=None):
+    """Publish one or more explicitly named VALIDATED Central Portal deployments.
+
+    Never auto-publishes unvalidated or failed deployments: each ID is checked via
+    POST /api/v1/publisher/status first. Already-PUBLISHING/PUBLISHED IDs are skipped
+    idempotently; VALIDATED IDs are published via POST /api/v1/publisher/deployment/{id}.
+    """
+    if isinstance(deployment_ids, str):
+        ids = [item.strip() for item in deployment_ids.split(",") if item.strip()]
+    else:
+        ids = [str(item).strip() for item in (deployment_ids or []) if str(item).strip()]
+    if not ids:
+        raise ValueError("publish-validated requires at least one explicit Central Portal deployment ID")
+
+    started = time.monotonic()
+    results = []
+    triggered = []
+    refused = []
+    errors = []
+
+    for index, dep_id in enumerate(ids, 1):
+        _progress("publish-validated", f"[{index}/{len(ids)}] Checking status of deployment {dep_id}...")
+        try:
+            pre = portal_deployment_status(dep_id)
+        except HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            entry = {"deploymentId": dep_id, "action": "error", "httpError": exc.code, "body": err_body}
+            results.append(entry)
+            errors.append(entry)
+            continue
+
+        pre_state = pre.get("deploymentState")
+        if pre_state in ("PUBLISHED", "PUBLISHING"):
+            _progress("publish-validated", f"  -> Skipping {dep_id}: already {pre_state}")
+            results.append({
+                "deploymentId": dep_id,
+                "action": "skipped",
+                "preState": pre_state,
+                "postState": pre_state,
+            })
+            continue
+        if pre_state != "VALIDATED":
+            _progress("publish-validated", f"  -> Refusing {dep_id}: state is {pre_state} (expected VALIDATED)")
+            entry = {
+                "deploymentId": dep_id,
+                "action": "refused",
+                "preState": pre_state,
+                "postState": pre_state,
+            }
+            results.append(entry)
+            refused.append(entry)
+            continue
+
+        _progress("publish-validated", f"  -> Publishing VALIDATED deployment {dep_id}...")
+        try:
+            resp = portal_publish_deployment(dep_id)
+            post_state = "PUBLISHING"
+            try:
+                post = portal_deployment_status(dep_id)
+                post_state = post.get("deploymentState") or post_state
+            except HTTPError:
+                pass
+            entry = {
+                "deploymentId": dep_id,
+                "action": "published",
+                "preState": pre_state,
+                "postState": post_state,
+                "publishResponse": resp,
+            }
+            results.append(entry)
+            triggered.append(entry)
+            _progress("publish-validated", f"  -> Triggered publish for {dep_id} (state={post_state})")
+        except HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            entry = {
+                "deploymentId": dep_id,
+                "action": "error",
+                "preState": pre_state,
+                "httpError": exc.code,
+                "body": err_body,
+            }
+            results.append(entry)
+            errors.append(entry)
+            _progress("publish-validated", f"  -> HTTP {exc.code} publishing {dep_id}: {err_body}")
+
+    if wait_seconds > 0 and triggered:
+        deadline = time.monotonic() + wait_seconds
+        pending = [entry for entry in triggered if entry.get("postState") not in ("PUBLISHED", "FAILED")]
+        while pending and time.monotonic() < deadline:
+            time.sleep(min(poll_interval, max(1, int(deadline - time.monotonic()))))
+            still_pending = []
+            for entry in pending:
+                dep_id = entry["deploymentId"]
+                try:
+                    post = portal_deployment_status(dep_id)
+                    state = post.get("deploymentState") or entry.get("postState")
+                    if state != entry.get("postState"):
+                        _progress("publish-validated", f"  +{int(time.monotonic() - started)}s {dep_id} -> {state}")
+                    entry["postState"] = state
+                except HTTPError:
+                    pass
+                if entry.get("postState") not in ("PUBLISHED", "FAILED"):
+                    still_pending.append(entry)
+            pending = still_pending
+
+    data = _redact_secrets({
+        "portalEndpoint": PORTAL_ENDPOINT,
+        "action": "publish-validated",
+        "elapsedSeconds": int(time.monotonic() - started),
+        "requestedCount": len(ids),
+        "publishedCount": len(triggered),
+        "skippedCount": sum(1 for item in results if item.get("action") == "skipped"),
+        "refusedCount": len(refused),
+        "errorCount": len(errors),
+        "deployments": results,
+    })
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(data, indent=2), flush=True)
+
+    summary_lines = [
+        "## Central Portal Publish Validated Deployments",
+        f"- **Requested:** {len(ids)} | **Triggered:** {len(triggered)} | **Skipped (already publishing/published):** {data['skippedCount']} | **Refused:** {len(refused)} | **Errors:** {len(errors)}",
+        "",
+        "| Deployment ID | Action | Pre-State | Post-State |",
+        "|---|---|---|---|",
+    ]
+    for item in results:
+        summary_lines.append(
+            f"| `{item['deploymentId']}` | `{item.get('action', '-')}` | `{item.get('preState', '-')}` | `{item.get('postState', '-')}` |"
+        )
+    _write_summary(summary_path, "\n".join(summary_lines) + "\n")
+
+    if refused or errors:
+        raise RuntimeError(
+            f"publish-validated finished with {len(refused)} refused and {len(errors)} error(s)"
+        )
+    return data
+
+
 def _parse_maven_purl(purl):
     # pkg:maven/org.eclipse.deeplearning4j/nd4j-api@1.0.0-rewrite-alpha
     match = re.fullmatch(r"pkg:maven/([^/]+)/([^@]+)@(.+)", purl or "")
@@ -992,7 +1147,7 @@ def verify_java_parents(repository, log, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("profiles", "open", "check", "upload", "search", "status", "stage-portal", "close"))
+    parser.add_argument("action", choices=("profiles", "open", "check", "upload", "search", "status", "stage-portal", "close", "publish-validated"))
     parser.add_argument("--profile", default=os.environ.get("STAGING_PROFILE_ID", ""))
     parser.add_argument("--repository-id", default=os.environ.get("STAGING_REPOSITORY_ID", ""))
     parser.add_argument("--repository-key", default=os.environ.get("STAGING_REPOSITORY_KEY", ""))
@@ -1049,6 +1204,16 @@ def main():
             args.profile,
             args.repository_id,
             args.receipt,
+            summary_path=args.summary_markdown or None,
+        )
+    elif args.action == "publish-validated":
+        if not args.deployment_id:
+            parser.error("publish-validated requires --deployment-id (single ID or comma-separated list)")
+        wait_override = int(os.environ.get("STAGING_WAIT_SECONDS", "") or 0)
+        publish_validated_deployments(
+            args.deployment_id,
+            args.receipt,
+            wait_seconds=args.wait_seconds if "--wait-seconds" in sys.argv else wait_override,
             summary_path=args.summary_markdown or None,
         )
     else:

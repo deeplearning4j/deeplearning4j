@@ -229,6 +229,39 @@ class StageReleaseTests(unittest.TestCase):
             self.assertEqual("completed", after["steps"][1]["status"])
             self.assertEqual(584.10, after["steps"][1]["uploadedMb"])
 
+    def test_publish_validated_triggers_only_validated_lanes_and_updates_plan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_path = Path(tmp) / "plan.json"
+            plan = stage_release.build_default_plan("1.0.0-rewrite-alpha", "ag_new_release_updates_2")
+            plan["lanes"]["java"]["portalDeploymentId"] = "dep-java"
+            plan["lanes"]["java"]["portalState"] = "PUBLISHED"
+            plan["lanes"]["cuda-13.5"]["portalDeploymentId"] = "dep-135"
+            plan["lanes"]["cuda-13.5"]["portalState"] = "VALIDATED"
+            stage_release.save_plan(plan_path, plan)
+
+            runner = FakeGitHubRunner(
+                receipts={
+                    1001: {
+                        "action": "publish-validated",
+                        "deployments": [
+                            {"deploymentId": "dep-135", "action": "published", "preState": "VALIDATED", "postState": "PUBLISHING"}
+                        ],
+                    }
+                }
+            )
+            rc = stage_release.main(
+                ["publish-validated", "--plan", str(plan_path), "--lane", "java", "--lane", "cuda-13.5"],
+                runner=runner,
+            )
+            self.assertEqual(0, rc)
+            self.assertEqual(1, len(runner.dispatched))
+            cmd_text = " ".join(runner.dispatched[0][1])
+            self.assertIn('"action":"publish-validated"', cmd_text)
+            self.assertIn('"deploymentId":"dep-135"', cmd_text)
+            self.assertNotIn("dep-java", cmd_text)
+            after = stage_release.load_plan(plan_path)
+            self.assertEqual("PUBLISHING", after["lanes"]["cuda-13.5"]["portalState"])
+
 
 if __name__ == "__main__":
     unittest.main()

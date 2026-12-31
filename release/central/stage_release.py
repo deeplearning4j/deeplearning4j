@@ -1117,6 +1117,71 @@ def cmd_stage_portal(
         _log("stage-portal", f"Lane '{lane_name}' -> {portal_state} deploymentId={dep_id} ({PORTAL_URL})")
 
 
+def cmd_publish_validated(
+    plan_path: Path,
+    plan: dict[str, Any],
+    lanes: list[str],
+    runner: GitHubRunner,
+    *,
+    wait_seconds: int = 0,
+    dry_run: bool = False,
+) -> None:
+    """Trigger publishing on Central Portal for explicitly VALIDATED deployments in the plan."""
+    targets: list[tuple[str, str]] = []
+    for lane_name in lanes:
+        lane = plan["lanes"][lane_name]
+        dep_id = lane.get("portalDeploymentId")
+        state = lane.get("portalState")
+        if not dep_id:
+            _log("publish-validated", f"Skipping lane '{lane_name}': no portalDeploymentId recorded")
+            continue
+        if state == "PUBLISHED":
+            _log("publish-validated", f"Skipping lane '{lane_name}' ({dep_id}): already PUBLISHED")
+            continue
+        targets.append((lane_name, dep_id))
+
+    if not targets:
+        _log("publish-validated", "No unpublished VALIDATED deployments found in selected lane(s).")
+        return
+
+    dep_ids_csv = ",".join(dep_id for _, dep_id in targets)
+    staging = {
+        "action": "publish-validated",
+        "stagingProfileId": plan["stagingProfileId"],
+        "deploymentId": dep_ids_csv,
+        "waitSeconds": wait_seconds,
+    }
+    cmd = [
+        "gh", "workflow", "run", plan["workflow"],
+        "--ref", plan["ref"],
+        "-f", f"releaseVersion={plan['releaseVersion']}",
+        "-f", "deployToReleaseStaging=1",
+        "-f", f"dryRun={'true' if dry_run else 'false'}",
+        "-f", f"staging={json.dumps(staging, separators=(',', ':'))}",
+    ]
+    if dry_run:
+        _log("dry-run", f"publish-validated ({len(targets)} lane(s)): {' '.join(cmd)}")
+        return
+
+    run_id = runner.dispatch_and_locate(cmd, plan["workflow"], plan["ref"])
+    _log("publish-validated", f"Dispatched publish-validated for {len(targets)} deployment(s) -> run {run_id}")
+    conclusion = runner.watch_run(run_id, interval=15)
+    if conclusion != "success":
+        raise RuntimeError(f"publish-validated failed (run {run_id}, conclusion={conclusion})")
+    receipt = runner.download_open_staging_receipt(run_id)
+    by_dep = {
+        item.get("deploymentId"): item
+        for item in receipt.get("deployments", [])
+        if isinstance(item, dict) and item.get("deploymentId")
+    }
+    for lane_name, dep_id in targets:
+        item = by_dep.get(dep_id)
+        if item and item.get("postState"):
+            plan["lanes"][lane_name]["portalState"] = item["postState"]
+            _log("publish-validated", f"Lane '{lane_name}' ({dep_id}) -> {item['postState']} (action={item.get('action')})")
+    save_plan(plan_path, plan)
+
+
 def render_plan_table(plan: dict[str, Any]) -> str:
     lines = [
         f"Release plan: {plan['releaseVersion']} (ref={plan['ref']}, profile={plan['stagingProfileId']}, maxPortalMB={plan.get('portalMaxSizeMb', DEFAULT_PORTAL_MAX_SIZE_MB)})",
@@ -1182,6 +1247,12 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
     p_sp.add_argument("--allow-oversize", action="store_true")
     p_sp.add_argument("--allow-incomplete", action="store_true")
     p_sp.add_argument("--dry-run", action="store_true")
+
+    p_pv = sub.add_parser("publish-validated", help="Explicitly publish VALIDATED Central Portal deployments in the plan")
+    p_pv.add_argument("--plan", type=Path, required=True)
+    p_pv.add_argument("--lane", action="append", dest="lanes")
+    p_pv.add_argument("--wait-seconds", type=int, default=0)
+    p_pv.add_argument("--dry-run", action="store_true")
 
     p_run = sub.add_parser("run", help="End-to-end open -> upload -> stage-portal across selected lanes")
     p_run.add_argument("--plan", type=Path, required=True)
@@ -1280,6 +1351,16 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
             allow_incomplete=args.allow_incomplete,
             dry_run=args.dry_run,
         )
+    elif args.command == "publish-validated":
+        cmd_publish_validated(
+            args.plan,
+            plan,
+            selected,
+            gh,
+            wait_seconds=args.wait_seconds,
+            dry_run=args.dry_run,
+        )
+        print(render_plan_table(plan))
     elif args.command == "run":
         cmd_open(args.plan, plan, selected, gh, dry_run=args.dry_run)
         cmd_upload(
