@@ -5897,9 +5897,9 @@ public class GenerationPipeline implements AutoCloseable {
 
     /**
      * Tokenize a prompt using the tokenizer-owned chat-template handling.
-     * Shared by generation, streaming, and continuation sessions.
+     * Shared by generation, streaming, continuation sessions, and continuous batching.
      */
-    private int[] encodePromptToIds(String prompt) {
+    public int[] encodePromptToIds(String prompt) {
         Map<String, Object> templateArgs = chatTemplateArguments(null, modelMetadata, tokenizer);
         int[] promptTokenIds = tokenizer.encodePrompt(
                 prompt,
@@ -5911,7 +5911,11 @@ public class GenerationPipeline implements AutoCloseable {
         return promptTokenIds;
     }
 
-    private int[] encodeFormattedChatToIds(String formattedPrompt) {
+    /**
+     * Tokenize an already chat-template-rendered prompt using the pipeline's resolved leading-BOS
+     * policy without re-applying the chat template or duplicating BOS.
+     */
+    public int[] encodeFormattedChatToIds(String formattedPrompt) {
         boolean addBos = tokenizer.resolveAddBos(modelMetadata.getAddBosToken());
         int bosId = tokenizer.getBosTokenId() >= 0
                 ? tokenizer.getBosTokenId() : modelMetadata.getBosTokenId();

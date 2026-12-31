@@ -120,12 +120,13 @@ inline bool onnxMhaPastPresent(NDArray* past) {
 }
 
 /**
- * onnx_multi_head_attention's in-place cache position: one element of any integer dtype (the writers and the
- * attention read it as INT64 through helpers::kvPositionAsInt64).
+ * onnx_multi_head_attention's in-place cache position: scalar [1] or per-batch [batch] of any integer dtype
+ * (the writers and the attention read it as INT64 through helpers::kvPositionAsInt64).
  */
-inline bool onnxMhaCachePositionUsable(NDArray* position) {
-  return position != nullptr && !position->isEmpty() && position->lengthOf() == 1 &&
-         isIntegerScalarType(position->dataType());
+inline bool onnxMhaCachePositionUsable(NDArray* position, LongType batch = 1) {
+  if (position == nullptr || position->isEmpty() || !isIntegerScalarType(position->dataType())) return false;
+  const LongType len = position->lengthOf();
+  return len == 1 || (batch > 1 && position->rankOf() == 1 && len == batch);
 }
 
 /**

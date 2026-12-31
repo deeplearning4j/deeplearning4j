@@ -396,7 +396,13 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
                double freqBase, double freqScale, int ropeType, LaunchContext* context,
                int rotaryDims) {
 
-  // On CPU, safe to read position scalar directly.
+  const int rank = input->rankOf();
+  const LongType batch    = input->sizeAt(0);
+  const LongType seqLen   = input->sizeAt(1);
+  const LongType numHeads = (rank >= 4) ? input->sizeAt(2) : static_cast<LongType>(1);
+  const LongType headDim  = (rank >= 4) ? input->sizeAt(3) : input->sizeAt(2);
+
+  // On CPU, safe to read position scalar or per-batch [batch] vector directly.
   LongType positionOffset;
   if (positionArr->dataType() == DataType::INT64 && positionArr->buffer() != nullptr) {
     positionOffset = *positionArr->bufferAsT<LongType>();
@@ -405,16 +411,21 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
   } else {
     positionOffset = positionArr->e<LongType>(0);
   }
+  std::vector<LongType> batchPosVec;
+  const LongType* batchPosPtr = nullptr;
+  if (positionArr->lengthOf() > 1 && positionArr->lengthOf() >= batch) {
+    batchPosVec.resize(static_cast<size_t>(batch));
+    bool allEqual = true;
+    for (LongType b = 0; b < batch; ++b) {
+      batchPosVec[static_cast<size_t>(b)] = positionArr->e<LongType>(b);
+      if (batchPosVec[static_cast<size_t>(b)] != positionOffset) allEqual = false;
+    }
+    if (!allEqual) batchPosPtr = batchPosVec.data();
+  }
 
   // The loops below write the input's type through the output's own strides: an output of another type is written in
   // a copy that is assigned to it.
   NDArray* output = outputInType(originalOutput, input->dataType(), context);
-
-  const int rank = input->rankOf();
-  const LongType batch    = input->sizeAt(0);
-  const LongType seqLen   = input->sizeAt(1);
-  const LongType numHeads = (rank >= 4) ? input->sizeAt(2) : static_cast<LongType>(1);
-  const LongType headDim  = (rank >= 4) ? input->sizeAt(3) : input->sizeAt(2);
 
   const LongType rotateDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
   const LongType halfRotate = rotateDims / 2;
@@ -490,8 +501,8 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
     tlRopeCache.trigValid = false;
   }
   const bool useCachedFloatTrig =
-      (input->dataType() != DataType::DOUBLE && seqLen >= 1 && seqLen <= kMaxCachedRopeSeq &&
-       halfRotate > 0 && halfRotate <= kStackInvFreqCap);
+      (batchPosPtr == nullptr && input->dataType() != DataType::DOUBLE && seqLen >= 1 &&
+       seqLen <= kMaxCachedRopeSeq && halfRotate > 0 && halfRotate <= kStackInvFreqCap);
   if (useCachedFloatTrig &&
       (!tlRopeCache.trigValid || tlRopeCache.trigFreqBase != freqBaseF ||
        tlRopeCache.trigFreqScale != freqScaleF || tlRopeCache.trigRotateDims != rotateDims ||
@@ -570,7 +581,7 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
     Acc cosStack[kStackInvFreqCap];
     Acc sinStack[kStackInvFreqCap];
     const bool useDoublePrecomputedTrig =
-        std::is_same_v<Acc, double> && (seqLen == 1 && halfRotate <= kStackInvFreqCap);
+        batchPosPtr == nullptr && std::is_same_v<Acc, double> && (seqLen == 1 && halfRotate <= kStackInvFreqCap);
     if (useDoublePrecomputedTrig) {
       const Acc posF = static_cast<Acc>(static_cast<LongType>(positionOffset));
       for (LongType i = 0; i < halfRotate; ++i) {
@@ -587,7 +598,8 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
       LongType s = tmp % seqLen;
       LongType b = tmp / seqLen;
       for (auto idx = start; idx < stop; ++idx) {
-        const Acc posF = static_cast<Acc>(static_cast<LongType>(positionOffset) + s);
+        const LongType rowPos = batchPosPtr != nullptr ? batchPosPtr[b] : positionOffset;
+        const Acc posF = static_cast<Acc>(rowPos + s);
 
         const T* xPtr = xBuf + b * xS[0] + s * xS[1] + h * xS[2];
         T*       zPtr = zBuf + b * zS[0] + s * zS[1] + h * zS[2];
@@ -755,7 +767,8 @@ void fusedRoPE(NDArray* input, NDArray* originalOutput, NDArray* positionArr,
         const LongType tmp = idx / numHeads;
         const LongType s   = tmp % seqLen;
         const LongType b   = tmp / seqLen;
-        const float posF = static_cast<float>(static_cast<LongType>(positionOffset) + s);
+        const LongType rowPos = batchPosPtr != nullptr ? batchPosPtr[b] : positionOffset;
+        const float posF = static_cast<float>(rowPos + s);
         const LongType base = (b * seqLen + s) * numHeads * headDim + h * headDim;
         for (LongType i = 0; i < halfRotate; ++i) {
           const float theta = posF * invFreq[i];

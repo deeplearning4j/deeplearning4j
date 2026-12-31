@@ -29,9 +29,42 @@ namespace ops {
 namespace helpers {
 
 const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
+                              LongType& hostValue, std::vector<LongType>& hostValues) {
+  (void)context;
+  (void)scratch;
+  const DataType type = position->dataType();
+  const LongType count = position->lengthOf();
+  if (type == DataType::INT64 && (count <= 1 || position->ews() == 1)) {
+    if (position->buffer() != nullptr && count >= 1) {
+      hostValue = *reinterpret_cast<const LongType*>(position->buffer());
+    }
+    return position->buffer();
+  }
+  if (!isIntegerScalarType(type)) {
+    const std::string message = "KV cache position: dtype " + DataTypeUtils::asString(type) +
+                                " is not an integer type; the position is the window start";
+    THROW_EXCEPTION(message.c_str());
+  }
+  if (count <= 1) {
+    hostValue = integerScalarAsLong(position->buffer(), type);
+    return &hostValue;
+  }
+  hostValues.resize(static_cast<size_t>(count));
+  const LongType elemStride = position->rankOf() >= 1 ? position->strideAt(0) : 1;
+  const size_t elemSize = DataTypeUtils::sizeOfElement(type);
+  const auto* bytes = reinterpret_cast<const uint8_t*>(position->buffer());
+  for (LongType i = 0; i < count; ++i) {
+    hostValues[static_cast<size_t>(i)] =
+        integerScalarAsLong(bytes + static_cast<size_t>(i * elemStride) * elemSize, type);
+  }
+  hostValue = hostValues[0];
+  return hostValues.data();
+}
+
+const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
                               LongType& hostValue) {
   const DataType type = position->dataType();
-  if (type == DataType::INT64) {
+  if (type == DataType::INT64 && (position->lengthOf() <= 1 || position->ews() == 1)) {
     if (position->buffer() != nullptr) {
       hostValue = *reinterpret_cast<const LongType*>(position->buffer());
     }

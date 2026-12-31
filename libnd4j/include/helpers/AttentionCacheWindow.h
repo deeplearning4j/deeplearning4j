@@ -86,6 +86,27 @@ SD_HOST_DEVICE SD_INLINE AttentionCacheWindow attentionCacheWindow(const LongTyp
   return window;
 }
 
+struct KvPositionArg {
+  const LongType* ptr;
+  LongType batchStride;
+
+  SD_HOST_DEVICE SD_INLINE KvPositionArg() : ptr(nullptr), batchStride(0) {}
+  SD_HOST_DEVICE SD_INLINE KvPositionArg(const LongType* p, LongType stride = 0) : ptr(p), batchStride(stride) {}
+  SD_HOST_DEVICE SD_INLINE const LongType* atBatch(LongType batchIdx) const {
+    return ptr != nullptr ? (ptr + batchIdx * batchStride) : nullptr;
+  }
+};
+
+SD_HOST_DEVICE SD_INLINE AttentionCacheWindow attentionCacheWindowForBatch(const LongType* position,
+                                                                           LongType posBatchStride,
+                                                                           LongType batchIdx,
+                                                                           LongType currentSeq,
+                                                                           LongType seqKV,
+                                                                           LongType seqQ) {
+  return attentionCacheWindow(position != nullptr ? (position + batchIdx * posBatchStride) : nullptr,
+                              currentSeq, seqKV, seqQ);
+}
+
 }  // namespace sd
 
 #endif  // LIBND4J_ATTENTION_CACHE_WINDOW_H

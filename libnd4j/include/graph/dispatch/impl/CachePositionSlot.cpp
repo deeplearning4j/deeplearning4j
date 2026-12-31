@@ -102,7 +102,7 @@ HostGuardVerdict checkCachePositionOnHost(const graph::NativeSlot& slot, const C
     // Pasts that are not rank-4 BHSD are refused by the op itself before any write.
     if (key == nullptr || value == nullptr || !kv::onnxMhaPastPresent(pastKey) ||
         !kv::onnxMhaPastPresent(pastValue) || pastKey->rankOf() != 4 || pastValue->rankOf() != 4 ||
-        !kv::onnxMhaCachePositionUsable(position)) {
+        !kv::onnxMhaCachePositionUsable(position, pastKey->sizeAt(0))) {
       return HostGuardVerdict::holds();
     }
     windows = kv::describeOnnxMhaKvWindows(key, value, pastKey, pastValue);
@@ -132,16 +132,36 @@ HostGuardVerdict checkCachePositionOnHost(const graph::NativeSlot& slot, const C
     return HostGuardVerdict::onDevice(std::string(opName) + ": the cache position (input " +
                                       std::to_string(positionOperand) + ") is device-resident");
   }
-  LongType positionValue = 0;
-  if (!readHostActualScalarAsLong(position, &positionValue)) {
+  if (position->lengthOf() <= 1) {
+    LongType positionValue = 0;
+    if (!readHostActualScalarAsLong(position, &positionValue)) {
+      return HostGuardVerdict::violation(std::string(opName) + ": the cache position (input " +
+                                         std::to_string(positionOperand) +
+                                         ") is not a numeric scalar with a host buffer");
+    }
+    if (!windows.key.admits(positionValue))
+      return HostGuardVerdict::violation(describeKernelStatus(windows.key.refusal(positionValue)));
+    if (!windows.value.admits(positionValue))
+      return HostGuardVerdict::violation(describeKernelStatus(windows.value.refusal(positionValue)));
+    return HostGuardVerdict::holds();
+  }
+  const DataType posType = position->dataType();
+  if (!isIntegerScalarType(posType) || position->buffer() == nullptr) {
     return HostGuardVerdict::violation(std::string(opName) + ": the cache position (input " +
                                        std::to_string(positionOperand) +
-                                       ") is not a numeric scalar with a host buffer");
+                                       ") is not an integer vector with a host buffer");
   }
-  if (!windows.key.admits(positionValue))
-    return HostGuardVerdict::violation(describeKernelStatus(windows.key.refusal(positionValue)));
-  if (!windows.value.admits(positionValue))
-    return HostGuardVerdict::violation(describeKernelStatus(windows.value.refusal(positionValue)));
+  const LongType count = position->lengthOf();
+  const LongType elemStride = position->rankOf() >= 1 ? position->strideAt(0) : 1;
+  const size_t elemSize = DataTypeUtils::sizeOfElement(posType);
+  const auto* bytes = reinterpret_cast<const uint8_t*>(position->buffer());
+  for (LongType b = 0; b < count; ++b) {
+    const LongType posVal = integerScalarAsLong(bytes + static_cast<size_t>(b * elemStride) * elemSize, posType);
+    if (!windows.key.admits(posVal))
+      return HostGuardVerdict::violation(describeKernelStatus(windows.key.refusal(posVal)));
+    if (!windows.value.admits(posVal))
+      return HostGuardVerdict::violation(describeKernelStatus(windows.value.refusal(posVal)));
+  }
   return HostGuardVerdict::holds();
 }
 

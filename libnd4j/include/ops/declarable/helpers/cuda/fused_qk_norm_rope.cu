@@ -50,6 +50,7 @@ using QkNormAccT = typename simdOps::AggregateType<typename math::promote_type3<
 
 template <typename T, typename G, typename P>
 SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* position, LongType positionOffset,
+                                     LongType posBatchStride,
                                      const LongType* xInfo, const LongType* zInfo, LongType gs, LongType rows,
                                      LongType seqLen, LongType heads, LongType headDim, LongType rotaryDims,
                                      int ropeType, double epsilon, double freqBase, double freqScale,
@@ -64,7 +65,6 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
   __shared__ NormAccT inv;
   const LongType xs = xDenseC ? 1 : shape::stride(xInfo)[3];
   const LongType zs = zDenseC ? 1 : shape::stride(zInfo)[3];
-  const LongType start = position != nullptr ? static_cast<LongType>(position[0]) : positionOffset;
   const LongType halfRotate = rotaryDims / 2;
   const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
@@ -117,7 +117,11 @@ SD_KERNEL void fusedQkNormRopeKernel(const T* x, const G* g, T* z, const P* posi
     __syncthreads();
     const NormAccT invVal = inv;
 
-    const RopeAccT pos = static_cast<RopeAccT>(start + (row / heads) % seqLen);
+    const LongType bs = row / heads;
+    const LongType b = bs / seqLen;
+    const LongType s = bs - b * seqLen;
+    const LongType start = position != nullptr ? static_cast<LongType>(position[b * posBatchStride]) : positionOffset;
+    const RopeAccT pos = static_cast<RopeAccT>(start + s);
     if (singlePassHead) {
       // Execute rotated pairs (tid < halfRotate) and unrotated tail (tid >= rotaryDims)
       // in parallel so tail threads don't wait for warp 0's sincosf.
@@ -189,11 +193,14 @@ static void launchFusedQkNormRope(LaunchContext* context, NDArray* input, NDArra
   const unsigned int blocks = static_cast<unsigned int>(std::min<LongType>(rows, gridCap));
   const bool xDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(input->shapeInfo()).isDenseC();
   const bool zDenseC = kernelspec::VendorTensorLayout::fromShapeInfo(output->shapeInfo()).isDenseC();
+  const LongType batch = input->sizeAt(0);
+  const LongType posBatchStride =
+      (position != nullptr && position->lengthOf() > 1 && position->lengthOf() >= batch) ? position->strideAt(0) : 0;
   auto* stream = context->getCudaStream();
   fusedQkNormRopeKernel<T, G, P><<<blocks, dims.y, shared, *stream>>>(
       static_cast<const T*>(input->specialBuffer()), static_cast<const G*>(gamma->specialBuffer()),
       static_cast<T*>(output->specialBuffer()),
-      position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+      position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset, posBatchStride,
       input->specialShapeInfo(), output->specialShapeInfo(), gamma->strideAt(0), rows, seqLen, heads, headDim,
       rotaryDims, ropeType, epsilon, freqBase, freqScale, useSharedX, xDenseC, zDenseC);
   if (!DebugHelper::streamIsBeingCaptured(stream)) {
@@ -208,7 +215,7 @@ template <typename T, typename G, typename P>
 SD_KERNEL void fusedQkNormRopePairKernel(
     const T* __restrict__ qIn, const G* __restrict__ gQ, T* __restrict__ qOut,
     const T* __restrict__ kIn, const G* __restrict__ gK, T* __restrict__ kOut,
-    const P* __restrict__ position, LongType positionOffset,
+    const P* __restrict__ position, LongType positionOffset, LongType posBatchStride,
     LongType qS0, LongType qS1, LongType qS2, LongType qS3,
     LongType qoS0, LongType qoS1, LongType qoS2, LongType qoS3,
     LongType kS0, LongType kS1, LongType kS2, LongType kS3,
@@ -223,7 +230,6 @@ SD_KERNEL void fusedQkNormRopePairKernel(
   NormAccT* scratch = reinterpret_cast<NormAccT*>(qkNormRopeShared);
   NormAccT* xSmem = scratch + (blockDim.x >> 5);
   __shared__ NormAccT inv;
-  const LongType start = position != nullptr ? static_cast<LongType>(position[0]) : positionOffset;
   const LongType halfRotate = rotaryDims / 2;
   const RopeAccT base = static_cast<RopeAccT>(freqBase), scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(rotaryDims);
@@ -290,6 +296,7 @@ SD_KERNEL void fusedQkNormRopePairKernel(
     __syncthreads();
     const NormAccT invVal = inv;
 
+    const LongType start = position != nullptr ? static_cast<LongType>(position[b * posBatchStride]) : positionOffset;
     const RopeAccT pos = static_cast<RopeAccT>(start + s);
     if (singlePassHead) {
       if (doPair) {
@@ -372,7 +379,7 @@ template <typename T, typename G, typename P, int MAX_SLICES, bool SINGLE_WARP =
 SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fusedQkNormRopePairWarpKernel(
     const T* qIn, const G* __restrict__ gQ, T* qOut,
     const T* kIn, const G* __restrict__ gK, T* kOut,
-    const P* __restrict__ position, LongType positionOffset,
+    const P* __restrict__ position, LongType positionOffset, LongType posBatchStride,
     LongType qS0, LongType qS1, LongType qS2,
     LongType qoS0, LongType qoS1, LongType qoS2,
     LongType kS0, LongType kS1, LongType kS2,
@@ -402,7 +409,6 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
   uint4* sWarpU4 = sHeadBuf[warpInBlock];
   T* sWarpT = reinterpret_cast<T*>(sWarpU4);
 
-  const LongType start = position != nullptr ? static_cast<LongType>(position[0]) : positionOffset;
   const RopeAccT base = static_cast<RopeAccT>(freqBase);
   const RopeAccT scale = static_cast<RopeAccT>(freqScale);
   const RopeAccT width = static_cast<RopeAccT>(halfSlices * 64);
@@ -444,6 +450,7 @@ SD_KERNEL __launch_bounds__(SINGLE_WARP ? 32 : 256, SINGLE_WARP ? 8 : 3) void fu
     const LongType chunk = work - bs * chunksPerToken;
     const LongType b = bs / seqLen;
     const LongType s = bs - b * seqLen;
+    const LongType start = position != nullptr ? static_cast<LongType>(position[b * posBatchStride]) : positionOffset;
     const RopeAccT pos = static_cast<RopeAccT>(start + s);
 
     RopeAccT cosReg[MAX_HALF];
@@ -594,6 +601,8 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
   const LongType qHeads = query->sizeAt(2), kHeads = key->sizeAt(2), headDim = query->sizeAt(3);
   const LongType rowsQ = batch * seqLen * qHeads;
   const LongType totalRows = rowsQ + batch * seqLen * kHeads;
+  const LongType posBatchStride =
+      (position != nullptr && position->lengthOf() > 1 && position->lengthOf() >= batch) ? position->strideAt(0) : 0;
   const dim3 dims = rmsLaunchDims(context, headDim);
   const unsigned int gridCap = fusedQkNormRopeGridCap(context);
   auto* stream = context->getCudaStream();
@@ -621,7 +630,7 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
             static_cast<T*>(queryOut->specialBuffer()),
             static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
             static_cast<T*>(keyOut->specialBuffer()),
-            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset, posBatchStride,
             query->strideAt(0), query->strideAt(1), query->strideAt(2),
             queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
             key->strideAt(0), key->strideAt(1), key->strideAt(2),
@@ -635,7 +644,7 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
             static_cast<T*>(queryOut->specialBuffer()),
             static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
             static_cast<T*>(keyOut->specialBuffer()),
-            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset, posBatchStride,
             query->strideAt(0), query->strideAt(1), query->strideAt(2),
             queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
             key->strideAt(0), key->strideAt(1), key->strideAt(2),
@@ -651,7 +660,7 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
             static_cast<T*>(queryOut->specialBuffer()),
             static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
             static_cast<T*>(keyOut->specialBuffer()),
-            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset, posBatchStride,
             query->strideAt(0), query->strideAt(1), query->strideAt(2),
             queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
             key->strideAt(0), key->strideAt(1), key->strideAt(2),
@@ -665,7 +674,7 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
             static_cast<T*>(queryOut->specialBuffer()),
             static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
             static_cast<T*>(keyOut->specialBuffer()),
-            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+            position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset, posBatchStride,
             query->strideAt(0), query->strideAt(1), query->strideAt(2),
             queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2),
             key->strideAt(0), key->strideAt(1), key->strideAt(2),
@@ -693,7 +702,7 @@ static void launchFusedQkNormRopePair(LaunchContext* context, NDArray* query, ND
       static_cast<T*>(queryOut->specialBuffer()),
       static_cast<const T*>(key->specialBuffer()), static_cast<const G*>(gammaK->specialBuffer()),
       static_cast<T*>(keyOut->specialBuffer()),
-      position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset,
+      position != nullptr ? static_cast<const P*>(position->specialBuffer()) : nullptr, positionOffset, posBatchStride,
       query->strideAt(0), query->strideAt(1), query->strideAt(2), query->strideAt(3),
       queryOut->strideAt(0), queryOut->strideAt(1), queryOut->strideAt(2), queryOut->strideAt(3),
       key->strideAt(0), key->strideAt(1), key->strideAt(2), key->strideAt(3),

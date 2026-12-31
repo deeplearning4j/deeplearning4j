@@ -615,4 +615,63 @@ public class HybridContinuousBatchEngineTest {
         assertTrue(backend.isClosed());
         unmaskedDec.close();
     }
+
+    @Test
+    public void testHeterogeneousLengthMultiStreamSinglePassBatchingParity() {
+        final int maxKvLen = 40;
+        final int maxNewTokens = 6;
+        int[][] prompts = new int[][]{
+                {1, 4, 7},
+                {2, 5, 8, 11, 14},
+                {3, 6, 9, 12, 15, 18, 21},
+                {13, 14, 15, 16, 17, 18, 19, 20, 21}
+        };
+
+        int[][] refs = new int[prompts.length][];
+        for (int i = 0; i < prompts.length; i++) {
+            SameDiff refDec = buildSyntheticHybridDecoder(881234L, false);
+            refs[i] = runSingleStreamReference(refDec, prompts[i], maxNewTokens, maxKvLen);
+            refDec.close();
+        }
+
+        SameDiff decoder = buildSyntheticHybridDecoder(881234L, true);
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(maxKvLen)
+                .blockSize(8)
+                .prefillChunkSize(16)
+                .maxPrefillChunksPerTick(4)
+                .enablePrefixSharing(false)
+                .enablePersistentPrefixCache(false)
+                .enableKvPreemption(false)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .build();
+        HybridStatefulStepBackend backend = new HybridStatefulStepBackend(
+                decoder, ModelIOConfig.discover(decoder), GenerationPipelineConfig.builder().build(),
+                4, maxKvLen);
+        assertTrue(backend.isPerBatchPositionsEnabled(),
+                "Round 188 native backend must auto-detect per-batch [B] position_offset/cache_position support");
+
+        try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, backend, null,
+                GenerationPipeline.ModelMetadata.empty().withGeometry(maxKvLen, 2, NUM_HEADS, NUM_HEADS, HEAD_DIM, VOCAB_SIZE, 0L, 0),
+                2, NUM_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+            List<CompletableFuture<GenerationResult>> futures = new ArrayList<>();
+            for (int[] p : prompts) {
+                futures.add(engine.submitTokenIds(p, maxNewTokens, SamplingConfig.greedy(), null));
+            }
+            engine.drainAll();
+
+            for (int i = 0; i < prompts.length; i++) {
+                assertArrayEquals(refs[i], futures.get(i).join().getTokenIds(),
+                        "Heterogeneous C4 stream " + i + " (len=" + prompts[i].length
+                                + ") must match single-stream reference bit-for-bit");
+            }
+            assertTrue(backend.getHeterogeneousBatchGroupExecutions() >= maxNewTokens - 1,
+                    "Expected heterogeneous single-pass B=4 decode executions >= " + (maxNewTokens - 1)
+                            + ", got " + backend.getHeterogeneousBatchGroupExecutions());
+        }
+        assertTrue(backend.isClosed());
+        decoder.close();
+    }
 }

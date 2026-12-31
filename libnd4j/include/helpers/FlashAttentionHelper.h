@@ -170,7 +170,8 @@ class SD_LIB_EXPORT FlashAttentionHelper {
     // producer tensors instead of depending on that same invocation's write-back.
     NDArray* currentKeyWindow = nullptr;       // [batch, currentSeq, kvHeads, headDim]
     NDArray* currentValueWindow = nullptr;     // [batch, currentSeq, kvHeads, headDim]
-    const void* currentKvPosition = nullptr;   // Device LongType scalar; capture-stable address
+    const void* currentKvPosition = nullptr;   // Device/host LongType scalar or [batch]; capture-stable address
+    LongType currentKvPositionBatchStride = 0; // 1 for per-batch [batch] positions, 0 for scalar broadcast
     // Non-zero KernelStatusCode (KERNEL_STATUS_KV_IN_PLACE_WRITE or KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD):
     // CUDA direct decode/verify kernels fuse writing currentKeyWindow/currentValueWindow into key/value
     // at currentKvPosition into block 0 per (batch, kvHead), eliminating the separate kvInPlaceWrite launch.
@@ -552,7 +553,8 @@ extern void fusedGQAAttentionCudaWithScores(
     NDArray* currentKeyWindow = nullptr,
     NDArray* currentValueWindow = nullptr,
     const void* currentKvPosition = nullptr,
-    int windowSize = 0);
+    int windowSize = 0,
+    LongType currentKvPositionBatchStride = 0);
 
 // Fused causal mask + softmax - replaces mask kernel + softmax kernel with single kernel
 extern void fusedCausalMaskSoftmaxCuda(NDArray* input, NDArray* output, NDArray* logitsOut,
@@ -578,7 +580,8 @@ extern void fusedGQADecodeCuda(NDArray* query, NDArray* key, NDArray* value,
                                 int ropeType = 0,
                                 NDArray* outputGate = nullptr,
                                 NDArray* sparseBlockIndices = nullptr,
-                                int sparseBlockSize = 0);
+                                int sparseBlockSize = 0,
+                                LongType currentKvPositionBatchStride = 0);
 
 // V2 quantised variant: GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is
 // seqQ = 1, a speculative verify window seqQ = K + 1), dequantized inline.
@@ -628,7 +631,8 @@ extern void fusedGQADecodeQuantisedCuda(
     bool isCausal = false,                     // cap each query row at its own position
     int windowSize = 0,                        // sliding window size (0 = full attention)
     NDArray* sparseBlockIndices = nullptr,     // Round 185: INT32 [batch, seqQ, topKBlocks] sorted ascending (-2 = dense)
-    int sparseBlockSize = 0);                  // Round 185: QSA block size C (0 = disabled)
+    int sparseBlockSize = 0,                   // Round 185: QSA block size C (0 = disabled)
+    LongType currentKvPositionBatchStride = 0); // 1 for per-batch [batch] positions, 0 for scalar broadcast
 
 // In place on a floating-point (query-dtype) array holding a key mask, any layout (read and
 // written through its shape/strides): non-zero (kept) -> 0, zero (masked) -> -inf, the additive
@@ -643,7 +647,8 @@ extern void attentionMaskExclusionBiasCuda(NDArray* maskInQueryType, LaunchConte
 // fusedGQADecodeQuantisedCuda reads the rows of the same bound. false: every window row comes from the window.
 extern void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
                                         LaunchContext* context, NDArray* currentValueWindow,
-                                        const void* currentKvPosition, bool ownRowOnly = false);
+                                        const void* currentKvPosition, bool ownRowOnly = false,
+                                        LongType currentKvPositionBatchStride = 0);
 #else  // CPU build — provide no-op stubs so impl/*.cpp files need no #ifdef SD_CUDA
 static inline void fusedAttentionCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                       double, bool, LaunchContext*, NDArray* = nullptr,
@@ -652,7 +657,7 @@ static inline void fusedGQAAttentionCudaWithScores(
     NDArray*, NDArray*, NDArray*, NDArray*, NDArray*, NDArray*,
     double, bool, LaunchContext*, NDArray* = nullptr,
     NDArray* = nullptr, NDArray* = nullptr, const void* = nullptr,
-    int = 0) {}
+    int = 0, LongType = 0) {}
 static inline void fusedCausalMaskSoftmaxCuda(NDArray*, NDArray*, NDArray*,
                                                bool, LaunchContext*, int = 0) {}
 static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
@@ -660,17 +665,19 @@ static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                        NDArray* = nullptr, NDArray* = nullptr,
                                        const void* = nullptr, int = 0, int32_t = 0,
                                        NDArray* = nullptr, NDArray* = nullptr, int = 0,
-                                       NDArray* = nullptr, NDArray* = nullptr, int = 0) {}
+                                       NDArray* = nullptr, NDArray* = nullptr, int = 0,
+                                       LongType = 0) {}
 static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,
                                                 NDArray* = nullptr, NDArray* = nullptr,
                                                 const void* = nullptr, NDArray* = nullptr,
                                                 NDArray* = nullptr, int = 0, bool = false,
-                                                int = 0, NDArray* = nullptr, int = 0) {}
+                                                int = 0, NDArray* = nullptr, int = 0,
+                                                LongType = 0) {}
 static inline void attentionMaskExclusionBiasCuda(NDArray*, LaunchContext*) {}
 static inline void boundedWeightedValueSumCuda(NDArray*, NDArray*, NDArray*, bool, LaunchContext*,
-                                               NDArray*, const void*, bool = false) {}
+                                               NDArray*, const void*, bool = false, LongType = 0) {}
 #endif
 
 }  // namespace sd

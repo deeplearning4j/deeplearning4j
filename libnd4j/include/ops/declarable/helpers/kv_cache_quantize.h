@@ -236,9 +236,10 @@ SD_LIB_HIDDEN void kvInPlaceWriteQuantisedBSHD(
     NDArray* quantCache,     // INT8 [batch, maxKvLen, kvHeads, codeBytes(+4)] — modified in-place
     NDArray* scaleCache,     // FLOAT32 [batch, maxKvLen, kvHeads] or nullptr — modified in-place
     NDArray* newKv,          // T [batch, W, kvHeads, headDim]               — source (current window)
-    const void* cachePosPtr, // pointer to the int64 position of the first window row
+    const void* cachePosPtr, // pointer to the int64 position of the first window row (scalar or [batch])
     LaunchContext* context,
-    int quantFormat = static_cast<int>(KVQuantFormat::INT8));
+    int quantFormat = static_cast<int>(KVQuantFormat::INT8),
+    LongType cachePosBatchStride = 0);
 
 /**
  * CPU GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is seqQ = 1, a
@@ -296,7 +297,8 @@ SD_LIB_HIDDEN void fusedGQADecodeQuantisedCpu(
     bool isCausal = false,
     int windowSize = 0,
     NDArray* sparseBlockIndices = nullptr,
-    int sparseBlockSize = 0);
+    int sparseBlockSize = 0,
+    LongType currentKvPositionBatchStride = 0);
 
 }  // namespace helpers
 }  // namespace ops

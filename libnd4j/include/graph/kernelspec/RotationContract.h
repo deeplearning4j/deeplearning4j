@@ -248,12 +248,17 @@ inline RotationContract describeRotationContract(
       return reject("rotation cosine/sine table geometry is invalid");
     c.rotaryDims = head;
   } else {
-    // Only a rank-0 position is read (fused_rope's isScalar()); any other
-    // second input leaves the iArg offset in force.
+    // Only a rank-0 position is read by the compiled rotation template; a rank-1 [B] (B > 1)
+    // per-batch position vector declines to native kernels instead of silently falling back to iArg.
     const int position = row->rotaryArgs.positionInput;
-    if (position >= 0 && position < static_cast<int>(shapes.size()) &&
-        shapes[static_cast<size_t>(position)].empty())
-      c.positionInput = position;
+    if (position >= 0 && position < static_cast<int>(shapes.size())) {
+      const auto& posShape = shapes[static_cast<size_t>(position)];
+      if (posShape.empty()) {
+        c.positionInput = position;
+      } else if (posShape.size() == 1 && posShape[0] > 1 && posShape[0] == dataShape[0]) {
+        return reject("per-batch [B] position input is handled natively");
+      }
+    }
   }
   if (c.rotaryDims < 0 || c.rotaryDims % 2 != 0)
     return reject("rotation width must be nonnegative and even");

@@ -1329,6 +1329,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
     private final DataType kvDtype;
     private final BatchStepBackend backend;
     private final Tokenizer tokenizer;
+    private final GenerationPipeline.ModelMetadata modelMetadata;
     private final Set<Integer> defaultStopTokenIds;
     @Getter private final AutoFitAdmissionPlanner.AdmissionReceipt admissionReceipt;
     @Getter private final EngineStats stats = new EngineStats();
@@ -1354,6 +1355,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         this.config = Objects.requireNonNull(config, "config");
         this.backend = Objects.requireNonNull(backend, "backend");
         this.tokenizer = tokenizer;
+        this.modelMetadata = modelMetadata;
         this.defaultStopTokenIds = defaultStopTokenIds != null
                 ? new HashSet<>(defaultStopTokenIds) : Collections.emptySet();
         if (config.getMaxStreams() <= 0) {
@@ -1495,7 +1497,12 @@ public class ContinuousBatchEngine implements AutoCloseable {
         if (tokenizer == null) {
             throw new IllegalStateException("Tokenizer is required to submit text prompts; use submitTokenIds()");
         }
-        int[] promptIds = tokenizer.encode(prompt, true).getIds();
+        Boolean metaAddBos = modelMetadata != null ? modelMetadata.getAddBosToken() : null;
+        int metaBosId = modelMetadata != null ? modelMetadata.getBosTokenId() : -1;
+        boolean addBos = tokenizer.resolveAddBos(metaAddBos);
+        int bosId = tokenizer.getBosTokenId() >= 0 ? tokenizer.getBosTokenId() : metaBosId;
+        int[] promptIds = tokenizer.ensureLeadingBos(
+                tokenizer.encode(prompt, true), bosId, addBos).getIds();
         return submitTokenIds(promptIds, maxNewTokens, sampling, tokenCallback, options);
     }
 

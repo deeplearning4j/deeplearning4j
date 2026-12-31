@@ -1854,7 +1854,8 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
                          const void* currentKvPosition,
                          int windowSize,
                          NDArray* sparseBlockIndices = nullptr,
-                         int sparseBlockSize = 0) {
+                         int sparseBlockSize = 0,
+                         LongType currentKvPositionBatchStride = 0) {
   using AccT = typename HostAttentionAcc<T>::type;
   const LongType batch = query->sizeAt(0);
   const LongType seqQ = query->sizeAt(1);
@@ -1868,34 +1869,38 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   // Host builds hand the op's INT64 cache_position host buffer through dspBufferConst.
   const LongType currentSeq =
       currentKeyWindow != nullptr ? currentKeyWindow->sizeAt(1) : 0;
-  // The shared cache-window rule (AttentionCacheWindow.h): the written prefix, where query row qi sits, and
-  // whether rows are read from the window (validCurrentWindow). An empty window reads no row and bounds the
-  // prefix at cache_position.
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(
-      currentKeyWindow != nullptr && currentValueWindow != nullptr
-          ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
-      currentSeq, seqLenKV, seqQ);
-  // A refused window (AttentionCacheWindow.h) throws the text the CUDA record renders, before any row is computed.
-  if (cacheWindow.positionOutOfRange) {
-    throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart,
-                                         cacheWindow.startLimit});
+  const LongType* kvPosPtr =
+      (currentKeyWindow != nullptr && currentValueWindow != nullptr)
+          ? reinterpret_cast<const LongType*>(currentKvPosition)
+          : nullptr;
+  const LongType checkCount = (kvPosPtr != nullptr && currentKvPositionBatchStride != 0) ? batch : 1;
+  LongType maxWrittenKV = 0;
+  bool anyValidCurrentWindow = false;
+  for (LongType bb = 0; bb < checkCount; ++bb) {
+    const AttentionCacheWindow cw = attentionCacheWindowForBatch(
+        kvPosPtr, currentKvPositionBatchStride, bb, currentSeq, seqLenKV, seqQ);
+    if (cw.positionOutOfRange) {
+      throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW, cw.requestedStart, cw.startLimit});
+    }
+    if (cw.writtenKV > maxWrittenKV) maxWrittenKV = cw.writtenKV;
+    if (cw.readsWindow) anyValidCurrentWindow = true;
   }
+  const AttentionCacheWindow cacheWindow = attentionCacheWindowForBatch(
+      kvPosPtr, currentKvPositionBatchStride, 0, currentSeq, seqLenKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
-  const T* curKBuf = validCurrentWindow ? currentKeyWindow->bufferAsT<T>() : nullptr;
-  const T* curVBuf = validCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
-  const LongType cK0 = validCurrentWindow ? currentKeyWindow->strideAt(0) : 0;
-  const LongType cK1 = validCurrentWindow ? currentKeyWindow->strideAt(1) : 0;
-  const LongType cK2 = validCurrentWindow ? currentKeyWindow->strideAt(2) : 0;
-  const LongType cK3 = validCurrentWindow ? currentKeyWindow->strideAt(3) : 0;
-  const LongType cV0 = validCurrentWindow ? currentValueWindow->strideAt(0) : 0;
-  const LongType cV1 = validCurrentWindow ? currentValueWindow->strideAt(1) : 0;
-  const LongType cV2 = validCurrentWindow ? currentValueWindow->strideAt(2) : 0;
-  const LongType cV3 = validCurrentWindow ? currentValueWindow->strideAt(3) : 0;
+  const T* curKBuf = anyValidCurrentWindow ? currentKeyWindow->bufferAsT<T>() : nullptr;
+  const T* curVBuf = anyValidCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
+  const LongType cK0 = anyValidCurrentWindow ? currentKeyWindow->strideAt(0) : 0;
+  const LongType cK1 = anyValidCurrentWindow ? currentKeyWindow->strideAt(1) : 0;
+  const LongType cK2 = anyValidCurrentWindow ? currentKeyWindow->strideAt(2) : 0;
+  const LongType cK3 = anyValidCurrentWindow ? currentKeyWindow->strideAt(3) : 0;
+  const LongType cV0 = anyValidCurrentWindow ? currentValueWindow->strideAt(0) : 0;
+  const LongType cV1 = anyValidCurrentWindow ? currentValueWindow->strideAt(1) : 0;
+  const LongType cV2 = anyValidCurrentWindow ? currentValueWindow->strideAt(2) : 0;
+  const LongType cV3 = anyValidCurrentWindow ? currentValueWindow->strideAt(3) : 0;
 
-  // Same bounds as the CUDA kernels (AttentionCacheWindow.h): query rows right-aligned to the written prefix
-  // without a window or with an empty one, anchored at cache_position by a window with rows.
-  const LongType writtenKV = cacheWindow.writtenKV;
+  const LongType writtenKV = maxWrittenKV;
 
   const T* qBuf = query->bufferAsT<T>();
   const T* kBuf = key->bufferAsT<T>();
@@ -1980,7 +1985,8 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   {
     const bool supportedGqaGroup =
         headsPerKvHead == 2 || headsPerKvHead == 3 || headsPerKvHead == 4 || headsPerKvHead == 8;
-    if (sparseBlockIndices == nullptr && seqQ == 1 && supportedGqaGroup && kS3 == 1 && vS3 == 1) {
+    if (currentKvPositionBatchStride == 0 && sparseBlockIndices == nullptr && seqQ == 1 && supportedGqaGroup &&
+        kS3 == 1 && vS3 == 1) {
       const LongType queryPosition = cacheWindow.queryPosition(0);
       LongType boundKV = writtenKV;
       if (isCausal) {
@@ -2254,8 +2260,13 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
       const LongType qi = (row % rowsPerBatch) / numHeads;
       const LongType h = row % numHeads;
       const LongType kvHead = h / headsPerKvHead;
-      const LongType queryPosition = cacheWindow.queryPosition(qi);
-      LongType boundKV = writtenKV;
+      const AttentionCacheWindow rowWindow = (currentKvPositionBatchStride != 0 && kvPosPtr != nullptr)
+          ? attentionCacheWindowForBatch(kvPosPtr, currentKvPositionBatchStride, b, currentSeq, seqLenKV, seqQ)
+          : cacheWindow;
+      const LongType currentStart = rowWindow.start;
+      const bool validCurrentWindow = rowWindow.readsWindow;
+      const LongType queryPosition = rowWindow.queryPosition(qi);
+      LongType boundKV = rowWindow.writtenKV;
       if (isCausal) {
         boundKV = sd::math::sd_min<LongType>(queryPosition + 1, boundKV);
       } else if (windowSize > 0) {
@@ -4242,7 +4253,7 @@ static inline double keptWeightScale(double dropProbability) {
 template <typename T>
 static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
                                           NDArray* currentValueWindow, const void* currentKvPosition,
-                                          bool ownRowOnly) {
+                                          bool ownRowOnly, LongType currentKvPositionBatchStride = 0) {
   using AccT = typename HostAttentionAcc<T>::type;
   const LongType batch = output->sizeAt(0);
   const LongType seqQ = output->sizeAt(1);
@@ -4253,31 +4264,37 @@ static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDAr
   const LongType headsPerKvHead = numHeads / numKvHeads;
 
   const LongType currentSeq = currentValueWindow != nullptr ? currentValueWindow->sizeAt(1) : 0;
-  // cpuDecode4D_'s bound: the shared cache-window rule (AttentionCacheWindow.h).
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(
-      currentValueWindow != nullptr ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr, currentSeq,
-      seqLenKV, seqQ);
-  // A refused window (AttentionCacheWindow.h) throws the text the CUDA record renders, before any row is computed.
-  if (cacheWindow.positionOutOfRange) {
-    throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW_VALUE_SUM, cacheWindow.requestedStart,
-                                         cacheWindow.startLimit});
+  const LongType* kvPosPtr =
+      currentValueWindow != nullptr ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr;
+  const LongType checkCount = (kvPosPtr != nullptr && currentKvPositionBatchStride != 0) ? batch : 1;
+  LongType maxWrittenKV = 0;
+  bool anyValidCurrentWindow = false;
+  for (LongType bb = 0; bb < checkCount; ++bb) {
+    const AttentionCacheWindow cw = attentionCacheWindowForBatch(
+        kvPosPtr, currentKvPositionBatchStride, bb, currentSeq, seqLenKV, seqQ);
+    if (cw.positionOutOfRange) {
+      throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW_VALUE_SUM, cw.requestedStart,
+                                           cw.startLimit});
+    }
+    if (cw.writtenKV > maxWrittenKV) maxWrittenKV = cw.writtenKV;
+    if (cw.readsWindow) anyValidCurrentWindow = true;
   }
-  const LongType currentStart = cacheWindow.start;
-  const bool validCurrentWindow = cacheWindow.readsWindow;
-  const LongType writtenKV = cacheWindow.writtenKV;
+  const AttentionCacheWindow cacheWindow = attentionCacheWindowForBatch(
+      kvPosPtr, currentKvPositionBatchStride, 0, currentSeq, seqLenKV, seqQ);
+  const LongType writtenKV = maxWrittenKV;
 
   const T* wBuf = weights->bufferAsT<T>();
   const T* vBuf = value->bufferAsT<T>();
-  const T* curVBuf = validCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
+  const T* curVBuf = anyValidCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
   T* outBuf = output->bufferAsT<T>();
   const LongType w0 = weights->strideAt(0), w1 = weights->strideAt(1), w2 = weights->strideAt(2),
                  w3 = weights->strideAt(3);
   const LongType vS0 = value->strideAt(0), vS1 = value->strideAt(1), vS2 = value->strideAt(2),
                  vS3 = value->strideAt(3);
-  const LongType cV0 = validCurrentWindow ? currentValueWindow->strideAt(0) : 0;
-  const LongType cV1 = validCurrentWindow ? currentValueWindow->strideAt(1) : 0;
-  const LongType cV2 = validCurrentWindow ? currentValueWindow->strideAt(2) : 0;
-  const LongType cV3 = validCurrentWindow ? currentValueWindow->strideAt(3) : 0;
+  const LongType cV0 = anyValidCurrentWindow ? currentValueWindow->strideAt(0) : 0;
+  const LongType cV1 = anyValidCurrentWindow ? currentValueWindow->strideAt(1) : 0;
+  const LongType cV2 = anyValidCurrentWindow ? currentValueWindow->strideAt(2) : 0;
+  const LongType cV3 = anyValidCurrentWindow ? currentValueWindow->strideAt(3) : 0;
   const LongType oS0 = output->strideAt(0), oS1 = output->strideAt(1), oS2 = output->strideAt(2),
                  oS3 = output->strideAt(3);
   const LongType rowsPerBatch = seqQ * numHeads;
@@ -4289,17 +4306,23 @@ static void cpuBoundedWeightedValueSum4D_(NDArray* weights, NDArray* value, NDAr
       const LongType qi = (row % rowsPerBatch) / numHeads;
       const LongType h = row % numHeads;
       const LongType kvHead = h / headsPerKvHead;
-      const LongType queryPosition = cacheWindow.queryPosition(qi);
-      const LongType boundKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, writtenKV) : writtenKV;
+      const AttentionCacheWindow rowWindow = (currentKvPositionBatchStride != 0 && kvPosPtr != nullptr)
+          ? attentionCacheWindowForBatch(kvPosPtr, currentKvPositionBatchStride, b, currentSeq, seqLenKV, seqQ)
+          : cacheWindow;
+      const LongType rowCurrentStart = rowWindow.start;
+      const bool rowValidCurrentWindow = rowWindow.readsWindow;
+      const LongType queryPosition = rowWindow.queryPosition(qi);
+      const LongType boundKV = isCausal ? sd::math::sd_min<LongType>(queryPosition + 1, rowWindow.writtenKV)
+                                        : rowWindow.writtenKV;
       const LongType maxKV = boundKV > 0 ? boundKV : 0;
-      const LongType ownRow = validCurrentWindow && qi < currentSeq ? currentStart + qi : -1;
+      const LongType ownRow = rowValidCurrentWindow && qi < currentSeq ? rowCurrentStart + qi : -1;
       const T* wRow = wBuf + b * w0 + h * w1 + qi * w2;
       AccT* a = acc.data();
       for (LongType d = 0; d < headDim; ++d) a[d] = static_cast<AccT>(0);
       for (LongType t = 0; t < maxKV; ++t) {
         // The window row of key t: its own row for ownRowOnly (index qi), any window row otherwise.
-        const LongType currentIndex = ownRowOnly ? (t == ownRow ? qi : -1) : t - currentStart;
-        const bool useCurrent = validCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
+        const LongType currentIndex = ownRowOnly ? (t == ownRow ? qi : -1) : t - rowCurrentStart;
+        const bool useCurrent = rowValidCurrentWindow && currentIndex >= 0 && currentIndex < currentSeq;
         const T* v = useCurrent ? curVBuf + b * cV0 + currentIndex * cV1 + kvHead * cV2
                                 : vBuf + b * vS0 + t * vS1 + kvHead * vS2;
         axpyRow<AccT, T>(a, static_cast<AccT>(wRow[t * w3]), v, useCurrent ? cV3 : vS3, headDim);
@@ -4704,7 +4727,8 @@ void FlashAttentionHelper::forwardMaskedImpl(
     fusedGQADecodeQuantisedCuda(q4, quantised->keyCache, quantised->keyScaleCache, quantised->valueCache,
                                 quantised->valueScaleCache, out4, quantScale, context, bias,
                                 config4.currentKeyWindow, config4.currentValueWindow, config.currentKvPosition,
-                                kernelScores, logits4, quantised->quantFormat, config.isCausal, config.windowSize);
+                                kernelScores, logits4, quantised->quantFormat, config.isCausal, config.windowSize,
+                                config.sparseBlockIndices, config.sparseBlockSize, config.currentKvPositionBatchStride);
 #else
     // Host execution; a non-host device build (Vulkan) syncs the host copies first.
     const std::vector<NDArray*> writes = {out4, kernelScores, logits4};
@@ -4716,7 +4740,9 @@ void FlashAttentionHelper::forwardMaskedImpl(
                                              quantised->valueCache, quantised->valueScaleCache, out4, quantScale,
                                              bias, context, config4.currentKeyWindow, config4.currentValueWindow,
                                              config.currentKvPosition, kernelScores, logits4,
-                                             quantised->quantFormat, config.isCausal, config.windowSize);
+                                             quantised->quantFormat, config.isCausal, config.windowSize,
+                                             config.sparseBlockIndices, config.sparseBlockSize,
+                                             config.currentKvPositionBatchStride);
     NDArray::registerPrimaryUse(writes, reads);
 #endif
   }
@@ -4775,13 +4801,15 @@ void FlashAttentionHelper::forwardMaskedImpl(
     const bool boundCausal = config.isCausal;
     const bool ownRowOnly = quantised != nullptr;
     if (cudaBuild) {
-      boundedWeightedValueSumCuda(dropped, v, out4, boundCausal, context, curV, position, ownRowOnly);
+      boundedWeightedValueSumCuda(dropped, v, out4, boundCausal, context, curV, position, ownRowOnly,
+                                  config.currentKvPositionBatchStride);
     } else {
       std::vector<NDArray*> reads = {dropped, v};
       if (curV != nullptr) reads.push_back(curV);
       NDArray::preparePrimaryUse({out4}, reads);
       BUILD_SINGLE_SELECTOR(qType, cpuBoundedWeightedValueSum4D_,
-                            (dropped, v, out4, boundCausal, curV, position, ownRowOnly), SD_FLOAT_TYPES);
+                            (dropped, v, out4, boundCausal, curV, position, ownRowOnly,
+                             config.currentKvPositionBatchStride), SD_FLOAT_TYPES);
       NDArray::registerPrimaryUse({out4}, reads);
     }
     if (scores4 != nullptr) writeTo(scores4, dropped);
@@ -5300,7 +5328,8 @@ void FlashAttentionHelper::forward4D(
     const DataType biasType = bias != nullptr && !bias->isEmpty() ? bias->dataType() : qType;
     BUILD_DOUBLE_SELECTOR(qType, biasType, cpuDecode4D_,
                           (q, k, v, out, scale, config.isCausal, bias, scores, logits, curK, curV, position,
-                           config.windowSize, config.sparseBlockIndices, config.sparseBlockSize),
+                           config.windowSize, config.sparseBlockIndices, config.sparseBlockSize,
+                           config.currentKvPositionBatchStride),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 #if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerPrimaryUse(writes, reads);
@@ -5387,7 +5416,7 @@ void FlashAttentionHelper::forward4D(
           // scratch rows, no extra launch.
           fusedGQAAttentionCudaWithScores(query, k, v, out, logits, scores, scale, config.isCausal,
                                           context, bias, curK, curV, config.currentKvPosition,
-                                          config.windowSize);
+                                          config.windowSize, config.currentKvPositionBatchStride);
         }
       } else {
         if (config.writeCurrentToCacheCode != 0) {
@@ -5399,11 +5428,12 @@ void FlashAttentionHelper::forward4D(
         fusedGQADecodeCuda(query, k, v, out, scale, config.isCausal, context, bias, curK, curV,
                            config.currentKvPosition, config.windowSize, config.writeCurrentToCacheCode,
                            config.ropeCos, config.ropeSin, config.ropeType, config.outputGate,
-                           config.sparseBlockIndices, config.sparseBlockSize);
+                           config.sparseBlockIndices, config.sparseBlockSize, config.currentKvPositionBatchStride);
         outputGateAppliedInKernel = true;
       }
     } else {
       const bool tiledHandled =
+          config.currentKvPositionBatchStride == 0 &&
           config.sparseBlockIndices == nullptr &&
           sd::graph::dspIsHostBuild() && scores == nullptr && logits == nullptr &&
           qType == DataType::FLOAT32 &&

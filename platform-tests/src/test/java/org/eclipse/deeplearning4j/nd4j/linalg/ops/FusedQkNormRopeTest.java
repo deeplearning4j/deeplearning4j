@@ -304,11 +304,13 @@ public class FusedQkNormRopeTest extends BaseNd4jTestWithBackends {
         // rank 3 queries
         INDArray rank3 = random(DataType.FLOAT, 89, -1, 1, 2, 3, 16);
         assertThrows(RuntimeException.class, () -> Nd4j.exec(fused(rank3, k, g, g, null, 0, 0, 0)));
-        // an unknown rope type, a negative epsilon, and a position that is not a scalar
+        // an unknown rope type, a negative epsilon, and a position that is neither scalar nor rank-1 [batch]
         assertThrows(RuntimeException.class, () -> Nd4j.exec(fused(q, k, g, g, null, 3, 0, 0)));
         assertThrows(RuntimeException.class, () -> Nd4j.exec(
                 new FusedQkNormRope(q, k, g, g, null, 0, 0, 0, -1.0, BASE, SCALE)));
-        INDArray positions = Nd4j.createFromArray(1L, 2L);
-        assertThrows(RuntimeException.class, () -> Nd4j.exec(fused(q, k, g, g, positions, 0, 0, 0)));
+        INDArray wrongLengthPositions = Nd4j.createFromArray(1L, 2L, 3L);
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(fused(q, k, g, g, wrongLengthPositions, 0, 0, 0)));
+        INDArray rank2Positions = Nd4j.createFromArray(new long[][]{{1L, 2L}});
+        assertThrows(RuntimeException.class, () -> Nd4j.exec(fused(q, k, g, g, rank2Positions, 0, 0, 0)));
     }
 }

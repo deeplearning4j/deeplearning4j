@@ -290,6 +290,7 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
     const LongType numHeads,
     const LongType headDim,
     const P* __restrict__ positionPtr,
+    const LongType posBatchStride,
     const double freqBase,
     const double freqScale,
     const int ropeType,
@@ -302,7 +303,6 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
   const LongType halfRotate = rotateDims / 2;
   const LongType totalWork = batch * seqLen * numHeadGroups * workPerHeadGroup;
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
-  const LongType basePos = static_cast<LongType>(positionPtr[0]);
 
   const bool useU32 = (totalWork <= 0x7fffffffLL);
   const uint32_t uWorkPerGroup = static_cast<uint32_t>(workPerHeadGroup);
@@ -349,7 +349,7 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedRoPEKernel(
     const LongType bsBase = (b * seqLen + s) * numHeads;
 
     if (col < halfRotate) {
-      const LongType pos = basePos + s;
+      const LongType pos = static_cast<LongType>(positionPtr[b * posBatchStride]) + s;
       // Compute inverseFrequency + cos/sin ONCE and share across all heads in [hStart, hEnd).
       const AccT inverseFrequency = ropeInverseFrequency<AccT>(static_cast<AccT>(freqBase), static_cast<AccT>(freqScale),
                                                                static_cast<AccT>(col), static_cast<AccT>(rotateDims));
@@ -773,7 +773,8 @@ void launchFusedRoPE(
     double freqScale,
     int ropeType,
     cudaStream_t stream,
-    int rotaryDims = 0) {
+    int rotaryDims = 0,
+    LongType posBatchStride = 0) {
 
   LongType rotateDims = (rotaryDims > 0 && rotaryDims < headDim) ? rotaryDims : headDim;
   LongType halfRotate = rotateDims / 2;
@@ -804,7 +805,7 @@ void launchFusedRoPE(
 
   fusedRoPEKernel<T, P><<<numBlocks, threadsPerBlock, ropeDims.z, stream>>>(
       input, output, batch, seqLen, numHeads, headDim,
-      positionPtr, freqBase, freqScale, ropeType, rotateDims,
+      positionPtr, posBatchStride, freqBase, freqScale, ropeType, rotateDims,
       headChunk, numHeadGroups, workPerHeadGroup);
   DebugHelper::checkGlobalErrorCode("fusedRoPEKernel failed");
 }
@@ -974,12 +975,14 @@ void fusedRoPE_(NDArray* input, NDArray* output, NDArray* positionArr,
                 LongType batch, LongType seqLen, LongType numHeads, LongType headDim,
                 double freqBase, double freqScale, int ropeType,
                 cudaStream_t stream, int rotaryDims) {
+  const LongType posBatchStride =
+      (positionArr->lengthOf() > 1 && positionArr->lengthOf() >= batch) ? positionArr->strideAt(0) : 0;
   launchFusedRoPE<T, P>(
       reinterpret_cast<const T*>(input->specialBuffer()),
       reinterpret_cast<T*>(output->specialBuffer()),
       batch, seqLen, numHeads, headDim,
       reinterpret_cast<const P*>(positionArr->specialBuffer()),
-      freqBase, freqScale, ropeType, stream, rotaryDims);
+      freqBase, freqScale, ropeType, stream, rotaryDims, posBatchStride);
 }
 
 void fusedRoPE(NDArray* originalInput, NDArray* originalOutput, NDArray* positionArr,

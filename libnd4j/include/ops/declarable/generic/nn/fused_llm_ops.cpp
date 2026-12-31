@@ -306,8 +306,11 @@ CUSTOM_OP_IMPL(fused_rope, 1, 1, false, 0, 0) {
 
         if (block.width() == 2) {
             auto secondInput = INPUT_VARIABLE(1);
-            if (secondInput->rankOf() == 0 || secondInput->isScalar()) {
-                // Pass position NDArray directly — kernel reads from device pointer.
+            const bool isPerBatchPos =
+                secondInput->rankOf() == 1 && DataTypeUtils::isZ(secondInput->dataType()) &&
+                secondInput->lengthOf() == input->sizeAt(0);
+            if (secondInput->rankOf() == 0 || secondInput->isScalar() || isPerBatchPos) {
+                // Pass position NDArray directly — kernel reads from device pointer (scalar or [batch]).
                 helpers::fusedRoPE(input, output, secondInput, freqBase, freqScale, ropeType,
                                     block.launchContext(), rotaryDims);
             } else {
@@ -408,9 +411,11 @@ static LongType validateQkNormRopeContract(sd::graph::Context& block, const Long
                  "fused_qk_norm_rope: expected query, key, query gamma, key gamma and an optional position");
     validateQkNormRopeHeads(query, gammaQ, query, "query");
     validateQkNormRopeHeads(key, gammaK, query, "key");
-    // fused_rope's own position predicate: any other second input is not a start position to it.
-    REQUIRE_TRUE(position == nullptr || shape::rank(position) == 0 || shape::isScalar(position), 0,
-                 "fused_qk_norm_rope: the position must be a scalar start position");
+    // fused_rope's own position predicate: scalar or rank-1 [batch] start positions.
+    const bool validPos = position == nullptr || shape::rank(position) == 0 || shape::isScalar(position) ||
+                          (shape::rank(position) == 1 && shape::length(position) == shape::sizeAt(query, 0));
+    REQUIRE_TRUE(validPos, 0,
+                 "fused_qk_norm_rope: the position must be a scalar or rank-1 [batch] start position");
     // fused_rope's I-args and rms_norm's epsilon (tArg 0).
     const auto numI = block.getIArguments()->size();
     const int ropeType = numI > 0 ? INT_ARG(0) : 0;

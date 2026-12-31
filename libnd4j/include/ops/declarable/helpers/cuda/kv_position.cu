@@ -31,35 +31,47 @@ namespace sd {
 namespace ops {
 namespace helpers {
 
-// The position of dtype `type` at `position` as one INT64 at `converted`. One thread; the body runs on thread 0 of
-// block 0.
-static SD_KERNEL void kvPositionAsInt64Kernel(const void* position, DataType type, LongType* converted) {
-  if (blockIdx.x != 0 || threadIdx.x != 0) return;
-  *converted = integerScalarAsLong(position, type);
+// Converts `count` integer elements of dtype `type` (strided by `elemStride` elements) at `position` into
+// contiguous INT64 elements at `converted`.
+static SD_KERNEL void kvPositionAsInt64Kernel(const void* position, DataType type, LongType count, LongType elemStride,
+                                              size_t elemSize, LongType* converted) {
+  const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
+  const auto* bytes = reinterpret_cast<const uint8_t*>(position);
+  for (LongType i = idx; i < count; i += step) {
+    converted[i] = integerScalarAsLong(bytes + static_cast<size_t>(i * elemStride) * elemSize, type);
+  }
 }
 
 const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
-                              LongType& hostValue) {
+                              LongType& hostValue, std::vector<LongType>& hostValues) {
+  (void)hostValue;
+  (void)hostValues;
   const DataType type = position->dataType();
-  if (type == DataType::INT64) return position->specialBuffer();
+  const LongType count = position->lengthOf();
+  if (type == DataType::INT64 && (count <= 1 || position->ews() == 1)) return position->specialBuffer();
   if (!isIntegerScalarType(type)) {
     const std::string message = "KV cache position: dtype " + DataTypeUtils::asString(type) +
                                 " is not an integer type; the position is the window start";
     THROW_EXCEPTION(message.c_str());
   }
-  // Launch geometry is validated before anything is allocated or prepared. Registry key "kv_position_int64": one
-  // block, the body on thread 0 of block 0, no shared memory.
-  const dim3 dims = getGridStrideLaunchDims("kv_position_int64", 1);
-  // Under a graph capture this is the capture workspace, so the conversion is captured with a stable target.
-  auto* converted = reinterpret_cast<LongType*>(scratch.allocateDevMem(sizeof(LongType)));
+  const LongType elemStride = (count > 1 && position->rankOf() >= 1) ? position->strideAt(0) : 1;
+  const size_t elemSize = DataTypeUtils::sizeOfElement(type);
+  const dim3 dims = getGridStrideLaunchDims("kv_position_int64", count);
+  auto* converted = reinterpret_cast<LongType*>(scratch.allocateDevMem(static_cast<size_t>(count) * sizeof(LongType)));
   auto stream = context->getCudaStream();
   NDArray::prepareSpecialUse({}, {position});
-  kvPositionAsInt64Kernel<<<dims.x, dims.y, dims.z, *stream>>>(position->specialBuffer(), type, converted);
-  // Launch errors are reported after the enqueue (no synchronization); inside a graph capture there is nothing to
-  // query.
+  kvPositionAsInt64Kernel<<<dims.x, dims.y, dims.z, *stream>>>(
+      position->specialBuffer(), type, count, elemStride, elemSize, converted);
   if (!DebugHelper::streamIsBeingCaptured(stream)) DebugHelper::checkGlobalErrorCode("kvPositionAsInt64Kernel failed");
   NDArray::registerSpecialUse({}, {position});
   return converted;
+}
+
+const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
+                              LongType& hostValue) {
+  std::vector<LongType> unused;
+  return kvPositionAsInt64(context, position, scratch, hostValue, unused);
 }
 
 }  // namespace helpers

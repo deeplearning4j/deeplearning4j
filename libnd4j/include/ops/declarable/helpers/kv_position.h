@@ -39,12 +39,26 @@
 #include <helpers/PointersManager.h>
 #include <system/common.h>
 
+#include <vector>
+
 namespace sd {
 namespace ops {
 namespace helpers {
 
+/**
+ * Stride along the batch axis when indexing the INT64 buffer returned by kvPositionAsInt64:
+ * 1 for a per-batch rank-1 [batch] position vector (batch > 1), 0 for a broadcast scalar.
+ */
+inline LongType kvPositionBatchStride(NDArray* position, LongType batch) {
+  if (position == nullptr || batch <= 1 || position->lengthOf() <= 1) return 0;
+  return position->lengthOf() >= batch ? static_cast<LongType>(1) : static_cast<LongType>(0);
+}
+
 SD_LIB_HIDDEN const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
                                             LongType& hostValue);
+
+SD_LIB_HIDDEN const void* kvPositionAsInt64(LaunchContext* context, NDArray* position, PointersManager& scratch,
+                                            LongType& hostValue, std::vector<LongType>& hostValues);
 
 }  // namespace helpers
 }  // namespace ops

@@ -593,6 +593,7 @@ SD_KERNEL void kvInPlaceWriteQuantisedBSHDKernel(
     int8_t* quantCache,             // [batch, maxKvLen, kvHeads, headDim(+4)]
     float* scaleCache,              // [batch, maxKvLen, kvHeads] or null (row-inline)
     const LongType* cachePosPtr,
+    const LongType cachePosBatchStride,
     const LongType batch,
     const KvWindow kvWindow,
     const LongType kvHeads,
@@ -608,21 +609,33 @@ SD_KERNEL void kvInPlaceWriteQuantisedBSHDKernel(
     const LongType batchIdx = blockIdx.y;
     const LongType w        = blockIdx.z;
 
-    // Whole-window admission: rows [windowStart, windowStart + window) must all fit the cache, or no row is
-    // written and block (0, 0, 0) records the refusal. The condition is uniform over the grid, so every thread of
-    // every block returns together.
-    const LongType windowStart = *cachePosPtr;
-    if (!kvWindow.admits(windowStart)) {
-        if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
-            recordKernelStatus(status, kvWindow.code, windowStart, kvWindow.maxStart());
+    // Whole-window admission: every batch lane's [windowStart, windowStart + window) must fit the cache, or no row
+    // is written and block (0, 0, 0) records the refusal.
+    if (cachePosBatchStride == 0) {
+        const LongType ws = *cachePosPtr;
+        if (!kvWindow.admits(ws)) {
+            if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+            }
+            return;
         }
-        return;
+    } else {
+        for (LongType bb = 0; bb < batch; ++bb) {
+            const LongType ws = cachePosPtr[bb * cachePosBatchStride];
+            if (!kvWindow.admits(ws)) {
+                if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                    recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+                }
+                return;
+            }
+        }
     }
     const LongType window = kvWindow.rows;
     // A call without rows (or with empty rows) launches one block, for the check above, and writes nothing.
     if (batchIdx >= batch || kvHead >= kvHeads || w >= window || headDim == 0) return;
 
     // Window row w lands at windowStart + w, inside the cache by the admission above.
+    const LongType windowStart = cachePosPtr[batchIdx * cachePosBatchStride];
     const LongType cachePos = windowStart + w;
 
     __shared__ ::functions::indexreduce::IndexValue<AccT> foldScratch[KVQ_MAX_WARPS];
@@ -666,13 +679,14 @@ SD_KERNEL void kvInPlaceWriteQuantisedBSHDKernel(
 template <typename T>
 static void kvInPlaceWriteQuantisedBSHDLauncher(const dim3& grid, const int threads, const cudaStream_t* stream,
                                                 NDArray* newKv, NDArray* quantCache, NDArray* scaleCache,
-                                                const void* cachePosPtr, const KvWindow& kvWindow, int32_t* status) {
+                                                const void* cachePosPtr, const LongType cachePosBatchStride,
+                                                const KvWindow& kvWindow, int32_t* status) {
     const bool inlineScale = (scaleCache == nullptr);
     kvInPlaceWriteQuantisedBSHDKernel<T><<<grid, threads, 0, *stream>>>(
         reinterpret_cast<const T*>(newKv->specialBuffer()),
         reinterpret_cast<int8_t*>(quantCache->specialBuffer()),
         inlineScale ? nullptr : reinterpret_cast<float*>(scaleCache->specialBuffer()),
-        reinterpret_cast<const LongType*>(cachePosPtr),
+        reinterpret_cast<const LongType*>(cachePosPtr), cachePosBatchStride,
         newKv->sizeAt(0), kvWindow, newKv->sizeAt(2), newKv->sizeAt(3),
         newKv->strideAt(0), newKv->strideAt(1), newKv->strideAt(2), newKv->strideAt(3),
         quantCache->strideAt(0), quantCache->strideAt(1), quantCache->strideAt(2), quantCache->strideAt(3),
@@ -698,6 +712,7 @@ SD_KERNEL void kvInPlaceWriteQuantisedFp8BSHDKernel(
     int8_t* quantCache,             // [batch, maxKvLen, kvHeads, headDim(+4)]
     float* scaleCache,              // [batch, maxKvLen, kvHeads] or null (row-inline)
     const LongType* cachePosPtr,
+    const LongType cachePosBatchStride,
     const LongType batch,
     const KvWindow kvWindow,
     const LongType kvHeads,
@@ -710,18 +725,29 @@ SD_KERNEL void kvInPlaceWriteQuantisedFp8BSHDKernel(
     const LongType batchIdx = blockIdx.y;
     const LongType w        = blockIdx.z;
 
-    // Whole-window admission (as the INT8 kernel): all rows fit, or none is written and block (0, 0, 0) records.
-    const LongType windowStart = *cachePosPtr;
-    if (!kvWindow.admits(windowStart)) {
-        if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
-            recordKernelStatus(status, kvWindow.code, windowStart, kvWindow.maxStart());
+    if (cachePosBatchStride == 0) {
+        const LongType ws = *cachePosPtr;
+        if (!kvWindow.admits(ws)) {
+            if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+            }
+            return;
         }
-        return;
+    } else {
+        for (LongType bb = 0; bb < batch; ++bb) {
+            const LongType ws = cachePosPtr[bb * cachePosBatchStride];
+            if (!kvWindow.admits(ws)) {
+                if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                    recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+                }
+                return;
+            }
+        }
     }
     const LongType window = kvWindow.rows;
     if (batchIdx >= batch || kvHead >= kvHeads || w >= window || headDim == 0) return;
 
-    // Window row w lands at windowStart + w, inside the cache by the admission above.
+    const LongType windowStart = cachePosPtr[batchIdx * cachePosBatchStride];
     const LongType cachePos = windowStart + w;
 
     __shared__ ::functions::indexreduce::IndexValue<float> foldScratch[KVQ_MAX_WARPS];
@@ -757,13 +783,14 @@ SD_KERNEL void kvInPlaceWriteQuantisedFp8BSHDKernel(
 template <typename T>
 static void kvInPlaceWriteQuantisedFp8BSHDLauncher(const dim3& grid, const int threads, const cudaStream_t* stream,
                                                    NDArray* newKv, NDArray* quantCache, NDArray* scaleCache,
-                                                   const void* cachePosPtr, const int fp8Format, const KvWindow& kvWindow, int32_t* status) {
+                                                   const void* cachePosPtr, const LongType cachePosBatchStride,
+                                                   const int fp8Format, const KvWindow& kvWindow, int32_t* status) {
     const bool inlineScale = (scaleCache == nullptr);
     kvInPlaceWriteQuantisedFp8BSHDKernel<T><<<grid, threads, 0, *stream>>>(
         reinterpret_cast<const T*>(newKv->specialBuffer()),
         reinterpret_cast<int8_t*>(quantCache->specialBuffer()),
         inlineScale ? nullptr : reinterpret_cast<float*>(scaleCache->specialBuffer()),
-        reinterpret_cast<const LongType*>(cachePosPtr),
+        reinterpret_cast<const LongType*>(cachePosPtr), cachePosBatchStride,
         newKv->sizeAt(0), kvWindow, newKv->sizeAt(2), newKv->sizeAt(3),
         newKv->strideAt(0), newKv->strideAt(1), newKv->strideAt(2), newKv->strideAt(3),
         quantCache->strideAt(0), quantCache->strideAt(1), quantCache->strideAt(2), quantCache->strideAt(3),
@@ -790,6 +817,7 @@ SD_KERNEL void kvInPlaceWriteQuantisedInt4BSHDKernel(
     uint8_t* quantCache,            // [batch, maxKvLen, kvHeads, ceil(headDim/2)(+4)] packed nibbles
     float* scaleCache,              // [batch, maxKvLen, kvHeads] or null (row-inline)
     const LongType* cachePosPtr,
+    const LongType cachePosBatchStride,
     const LongType batch,
     const KvWindow kvWindow,
     const LongType kvHeads,
@@ -804,18 +832,29 @@ SD_KERNEL void kvInPlaceWriteQuantisedInt4BSHDKernel(
     const LongType batchIdx = blockIdx.y;
     const LongType w        = blockIdx.z;
 
-    // Whole-window admission (as the INT8 kernel): all rows fit, or none is written and block (0, 0, 0) records.
-    const LongType windowStart = *cachePosPtr;
-    if (!kvWindow.admits(windowStart)) {
-        if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
-            recordKernelStatus(status, kvWindow.code, windowStart, kvWindow.maxStart());
+    if (cachePosBatchStride == 0) {
+        const LongType ws = *cachePosPtr;
+        if (!kvWindow.admits(ws)) {
+            if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+            }
+            return;
         }
-        return;
+    } else {
+        for (LongType bb = 0; bb < batch; ++bb) {
+            const LongType ws = cachePosPtr[bb * cachePosBatchStride];
+            if (!kvWindow.admits(ws)) {
+                if (kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                    recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+                }
+                return;
+            }
+        }
     }
     const LongType window = kvWindow.rows;
     if (batchIdx >= batch || kvHead >= kvHeads || w >= window || headDim == 0) return;
 
-    // Window row w lands at windowStart + w, inside the cache by the admission above.
+    const LongType windowStart = cachePosPtr[batchIdx * cachePosBatchStride];
     const LongType cachePos = windowStart + w;
 
     __shared__ ::functions::indexreduce::IndexValue<AccT> foldScratch[KVQ_MAX_WARPS];
@@ -858,13 +897,14 @@ SD_KERNEL void kvInPlaceWriteQuantisedInt4BSHDKernel(
 template <typename T>
 static void kvInPlaceWriteQuantisedInt4BSHDLauncher(const dim3& grid, const int threads, const cudaStream_t* stream,
                                                     NDArray* newKv, NDArray* quantCache, NDArray* scaleCache,
-                                                    const void* cachePosPtr, const KvWindow& kvWindow, int32_t* status) {
+                                                    const void* cachePosPtr, const LongType cachePosBatchStride,
+                                                    const KvWindow& kvWindow, int32_t* status) {
     const bool inlineScale = (scaleCache == nullptr);
     kvInPlaceWriteQuantisedInt4BSHDKernel<T><<<grid, threads, 0, *stream>>>(
         reinterpret_cast<const T*>(newKv->specialBuffer()),
         reinterpret_cast<uint8_t*>(quantCache->specialBuffer()),
         inlineScale ? nullptr : reinterpret_cast<float*>(scaleCache->specialBuffer()),
-        reinterpret_cast<const LongType*>(cachePosPtr),
+        reinterpret_cast<const LongType*>(cachePosPtr), cachePosBatchStride,
         newKv->sizeAt(0), kvWindow, newKv->sizeAt(2), newKv->sizeAt(3),
         newKv->strideAt(0), newKv->strideAt(1), newKv->strideAt(2), newKv->strideAt(3),
         quantCache->strideAt(0), quantCache->strideAt(1), quantCache->strideAt(2), quantCache->strideAt(3),
@@ -883,7 +923,8 @@ void kvInPlaceWriteQuantisedBSHD(
     NDArray* newKv,
     const void* cachePosPtr,
     LaunchContext* context,
-    int quantFormat) {
+    int quantFormat,
+    LongType cachePosBatchStride) {
 
     // The header defaults nothing for the context, but a caller may pass none: resolve it, never dereference a null
     // stream.
@@ -957,15 +998,15 @@ void kvInPlaceWriteQuantisedBSHD(
     cudaStream_t* stream = context->getCudaStream();
     if (fp8Format == KV_RESOLVED_INT4) {
         BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedInt4BSHDLauncher,
-                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, kvWindow, status),
+                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, cachePosBatchStride, kvWindow, status),
                               SD_FLOAT_TYPES);
     } else if (fp8Format >= 0) {
         BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedFp8BSHDLauncher,
-                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, fp8Format, kvWindow, status),
+                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, cachePosBatchStride, fp8Format, kvWindow, status),
                               SD_FLOAT_TYPES);
     } else {
         BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedBSHDLauncher,
-                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, kvWindow, status),
+                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, cachePosBatchStride, kvWindow, status),
                               SD_FLOAT_TYPES);
     }
 

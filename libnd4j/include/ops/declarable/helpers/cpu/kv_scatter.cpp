@@ -328,15 +328,15 @@ LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchContext* context,
 
 template <typename T>
 static void kvInPlaceWrite_(NDArray* pastKv, NDArray* newKv,
-                             const void* cachePosPtr, LaunchContext* context) {
+                             const void* cachePosPtr, LaunchContext* context,
+                             LongType cachePosBatchStride) {
     // newKv is BSHD [batch, seqKV, numKvHeads, headDim]
     auto batch = newKv->sizeAt(0);
     auto seqKV = newKv->sizeAt(1);
     auto numKvHeads = newKv->sizeAt(2);
     auto headDim = newKv->sizeAt(3);
 
-    // Read cache position from host pointer
-    LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+    const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
 
     const T* __restrict srcBuf = newKv->bufferAsT<T>();
     T* __restrict dstBuf = pastKv->bufferAsT<T>();
@@ -360,6 +360,7 @@ static void kvInPlaceWrite_(NDArray* pastKv, NDArray* newKv,
     auto copyHeadRange = [&](LongType bh, LongType sStart, LongType sStop) {
         const LongType b = bh / numKvHeads;
         const LongType h = bh % numKvHeads;
+        const LongType cachePos = cachePosArr[b * cachePosBatchStride];
         const T* srcHead = srcBuf + b * srcBatchStride + h * srcHeadStride;
         T* dstHead = dstBuf + b * dstBatchStride + h * dstHeadStride + cachePos * dstSeqStride;
         if (contigDim) {
@@ -498,13 +499,14 @@ static void kvConvertRow_(DstT* __restrict dst, const SrcT* __restrict src, Long
 }
 
 template <typename SrcT, typename DstT>
-static void kvInPlaceWriteCast_(NDArray* pastKv, NDArray* newKv, const void* cachePosPtr) {
+static void kvInPlaceWriteCast_(NDArray* pastKv, NDArray* newKv, const void* cachePosPtr,
+                                LongType cachePosBatchStride) {
   auto batch = newKv->sizeAt(0);
   auto seqKV = newKv->sizeAt(1);
   auto numKvHeads = newKv->sizeAt(2);
   auto headDim = newKv->sizeAt(3);
   auto pastMaxSeqLen = pastKv->sizeAt(2);
-  const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+  const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
   const SrcT* __restrict srcBuf = newKv->bufferAsT<SrcT>();
   DstT* __restrict dstBuf = pastKv->bufferAsT<DstT>();
   const LongType totalElems = batch * seqKV * numKvHeads * headDim;
@@ -517,6 +519,7 @@ static void kvInPlaceWriteCast_(NDArray* pastKv, NDArray* newKv, const void* cac
   auto copyHeadRange = [&](LongType bh, LongType sStart, LongType sStop) {
     const LongType b = bh / numKvHeads;
     const LongType h = bh % numKvHeads;
+    const LongType cachePos = cachePosArr[b * cachePosBatchStride];
     const SrcT* srcHead = srcBuf + b * srcBatchStride + h * headDim;
     DstT* dstHead = dstBuf + b * dstBatchStride + h * dstHeadStride + cachePos * headDim;
     for (LongType s = sStart; s < sStop; ++s) {
@@ -550,17 +553,21 @@ static void kvInPlaceWriteCast_(NDArray* pastKv, NDArray* newKv, const void* cac
 }
 
 void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
-                     const void* cachePosPtr, LaunchContext* context) {
-    // Whole-window admission: [cachePos, cachePos + rows) must fit the cache. The one window decode
-    // (helpers/kv_window.h), shared with the device kernels, the op bodies and the plan's guard.
-    const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+                     const void* cachePosPtr, LaunchContext* context,
+                     LongType cachePosBatchStride) {
+    // Whole-window admission: [cachePos, cachePos + rows) must fit the cache for every batch lane.
+    const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
     const KvWindow window = describeKvWindow(KvWindowLayout::BHSD, pastKv, newKv->sizeAt(1));
-    if (!window.admits(cachePos)) throwKernelStatus(window.refusal(cachePos));
+    const LongType checkCount = cachePosBatchStride != 0 ? newKv->sizeAt(0) : 1;
+    for (LongType b = 0; b < checkCount; ++b) {
+      const LongType cp = cachePosArr[b * cachePosBatchStride];
+      if (!window.admits(cp)) throwKernelStatus(window.refusal(cp));
+    }
     // A newKv without rows (a call that adds no key) writes nothing.
     if (newKv->lengthOf() == 0) return;
     if (pastKv->dataType() == newKv->dataType()) {
       BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWrite_,
-                            (pastKv, newKv, cachePosPtr, context), SD_FLOAT_TYPES);
+                            (pastKv, newKv, cachePosPtr, context, cachePosBatchStride), SD_FLOAT_TYPES);
       return;
     }
     if (newKv->ordering() == 'c' && !newKv->isView() &&
@@ -568,13 +575,13 @@ void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
         kernelspec::isNativeFloatStorage(newKv->dataType()) &&
         kernelspec::isNativeFloatStorage(pastKv->dataType())) {
       BUILD_DOUBLE_SELECTOR(newKv->dataType(), pastKv->dataType(), kvInPlaceWriteCast_,
-                            (pastKv, newKv, cachePosPtr), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+                            (pastKv, newKv, cachePosPtr, cachePosBatchStride), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
       return;
     }
     // Fallback auto-cast for views or non-standard float types.
     NDArray* castBuf = newKv->cast(pastKv->dataType());
     BUILD_SINGLE_SELECTOR(castBuf->dataType(), kvInPlaceWrite_,
-                          (pastKv, castBuf, cachePosPtr, context), SD_FLOAT_TYPES);
+                          (pastKv, castBuf, cachePosPtr, context, cachePosBatchStride), SD_FLOAT_TYPES);
     delete castBuf;
 }
 
@@ -583,7 +590,8 @@ void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
 // ═══════════════════════════════════════════════════════════════════════════════
 
 template <typename SrcT, typename DstT>
-static void kvInPlaceWriteBSHDCast_(NDArray* cache, NDArray* newKv, const void* cachePosPtr) {
+static void kvInPlaceWriteBSHDCast_(NDArray* cache, NDArray* newKv, const void* cachePosPtr,
+                                    LongType cachePosBatchStride) {
   auto batch = newKv->sizeAt(0);
   auto seqKV = newKv->sizeAt(1);
   bool rank4 = newKv->rankOf() == 4;
@@ -600,7 +608,7 @@ static void kvInPlaceWriteBSHDCast_(NDArray* cache, NDArray* newKv, const void* 
   LongType dstStride2 = cache->strideAt(2);
   LongType dstStride3 = rank4 ? cache->strideAt(3) : 0;
 
-  LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+  const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
 
   const SrcT* __restrict srcBuf = newKv->bufferAsT<SrcT>();
   DstT* __restrict dstBuf = cache->bufferAsT<DstT>();
@@ -616,7 +624,7 @@ static void kvInPlaceWriteBSHDCast_(NDArray* cache, NDArray* newKv, const void* 
       for (LongType slice = sStart; slice < sStop; ++slice) {
         auto s = slice % seqKV;
         auto b = slice / seqKV;
-        auto dstSeq = cachePos + s;
+        auto dstSeq = cachePosArr[b * cachePosBatchStride] + s;
         kvConvertRow_<SrcT, DstT>(dstBuf + b * dstStride0 + dstSeq * dstStride1,
                                   srcBuf + b * srcStride0 + s * srcStride1, innerSize);
       }
@@ -625,7 +633,7 @@ static void kvInPlaceWriteBSHDCast_(NDArray* cache, NDArray* newKv, const void* 
     for (LongType slice = sStart; slice < sStop; ++slice) {
       auto s = slice % seqKV;
       auto b = slice / seqKV;
-      auto dstSeq = cachePos + s;
+      auto dstSeq = cachePosArr[b * cachePosBatchStride] + s;
       PRAGMA_OMP_SIMD
       for (LongType i = 0; i < innerSize; ++i) {
         LongType outer = i / innerDim;
@@ -643,7 +651,8 @@ static void kvInPlaceWriteBSHDCast_(NDArray* cache, NDArray* newKv, const void* 
 
 template <typename T>
 static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
-                                 const void* cachePosPtr, LaunchContext* context) {
+                                 const void* cachePosPtr, LaunchContext* context,
+                                 LongType cachePosBatchStride) {
     auto batch = newKv->sizeAt(0);
     auto seqKV = newKv->sizeAt(1);
     bool rank4 = newKv->rankOf() == 4;
@@ -660,7 +669,7 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
     LongType dstStride2 = cache->strideAt(2);
     LongType dstStride3 = rank4 ? cache->strideAt(3) : 0;
 
-    LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+    const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
 
     const T* __restrict srcBuf = newKv->bufferAsT<T>();
     T* __restrict dstBuf = cache->bufferAsT<T>();
@@ -677,7 +686,7 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
             for (LongType slice = sStart; slice < sStop; slice++) {
                 auto s = slice % seqKV;
                 auto b = slice / seqKV;
-                auto dstSeq = cachePos + s;
+                auto dstSeq = cachePosArr[b * cachePosBatchStride] + s;
                 std::memcpy(dstBuf + b * dstStride0 + dstSeq * dstStride1,
                             srcBuf + b * srcStride0 + s * srcStride1, sliceBytes);
             }
@@ -687,7 +696,7 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
             auto s = slice % seqKV;
             auto b = slice / seqKV;
             // kvInPlaceWriteBSHD admitted the whole window, so every row lands inside the cache.
-            auto dstSeq = cachePos + s;
+            auto dstSeq = cachePosArr[b * cachePosBatchStride] + s;
 
             PRAGMA_OMP_SIMD
             for (LongType i = 0; i < innerSize; i++) {
@@ -707,44 +716,50 @@ static void kvInPlaceWriteBSHD_(NDArray* cache, NDArray* newKv,
 }
 
 void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
-                         const void* cachePosPtr, LaunchContext* context) {
-    // Whole-window admission: [cachePos, cachePos + rows) must fit the cache. The one window decode
-    // (helpers/kv_window.h), shared with the device kernels, the op bodies and the plan's guard.
-    const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
+                         const void* cachePosPtr, LaunchContext* context,
+                         LongType cachePosBatchStride) {
+    // Whole-window admission: [cachePos, cachePos + rows) must fit the cache for every batch lane.
+    const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
     const KvWindow window = describeKvWindow(KvWindowLayout::BSHD, cache, newKv->sizeAt(1));
-    if (!window.admits(cachePos)) throwKernelStatus(window.refusal(cachePos));
+    const LongType checkCount = cachePosBatchStride != 0 ? newKv->sizeAt(0) : 1;
+    for (LongType b = 0; b < checkCount; ++b) {
+      const LongType cp = cachePosArr[b * cachePosBatchStride];
+      if (!window.admits(cp)) throwKernelStatus(window.refusal(cp));
+    }
     // A newKv without rows (a call that adds no key) writes nothing.
     if (newKv->lengthOf() == 0) return;
     if (cache->dataType() == newKv->dataType()) {
       BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteBSHD_,
-                            (cache, newKv, cachePosPtr, context), SD_FLOAT_TYPES);
+                            (cache, newKv, cachePosPtr, context, cachePosBatchStride), SD_FLOAT_TYPES);
       return;
     }
     if (kernelspec::isNativeFloatStorage(newKv->dataType()) &&
         kernelspec::isNativeFloatStorage(cache->dataType())) {
       BUILD_DOUBLE_SELECTOR(newKv->dataType(), cache->dataType(), kvInPlaceWriteBSHDCast_,
-                            (cache, newKv, cachePosPtr), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
+                            (cache, newKv, cachePosPtr, cachePosBatchStride), SD_FLOAT_TYPES, SD_FLOAT_TYPES);
       return;
     }
     // Fallback auto-cast for non-standard float types.
     NDArray* castBuf = newKv->cast(cache->dataType());
     BUILD_SINGLE_SELECTOR(castBuf->dataType(), kvInPlaceWriteBSHD_,
-                          (cache, castBuf, cachePosPtr, context), SD_FLOAT_TYPES);
+                          (cache, castBuf, cachePosPtr, context, cachePosBatchStride), SD_FLOAT_TYPES);
     delete castBuf;
 }
 
 void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
                         NDArray* pastV, NDArray* newV,
-                        const void* cachePosPtr, LaunchContext* context) {
-    kvInPlaceWrite(pastK, newK, cachePosPtr, context);
-    kvInPlaceWrite(pastV, newV, cachePosPtr, context);
+                        const void* cachePosPtr, LaunchContext* context,
+                        LongType cachePosBatchStride) {
+    kvInPlaceWrite(pastK, newK, cachePosPtr, context, cachePosBatchStride);
+    kvInPlaceWrite(pastV, newV, cachePosPtr, context, cachePosBatchStride);
 }
 
 void kvInPlaceWriteBSHDPair(NDArray* cacheK, NDArray* newK,
                             NDArray* cacheV, NDArray* newV,
-                            const void* cachePosPtr, LaunchContext* context) {
-    kvInPlaceWriteBSHD(cacheK, newK, cachePosPtr, context);
-    kvInPlaceWriteBSHD(cacheV, newV, cachePosPtr, context);
+                            const void* cachePosPtr, LaunchContext* context,
+                            LongType cachePosBatchStride) {
+    kvInPlaceWriteBSHD(cacheK, newK, cachePosPtr, context, cachePosBatchStride);
+    kvInPlaceWriteBSHD(cacheV, newV, cachePosPtr, context, cachePosBatchStride);
 }
 
 }  // namespace helpers

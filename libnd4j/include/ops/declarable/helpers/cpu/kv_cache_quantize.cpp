@@ -709,7 +709,8 @@ void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output, int
 //////////////////////////////////////////////////////////////////////////////
 template <typename T>
 static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCache, NDArray* newKv,
-                                         const LongType cachePos, const int fp8Format) {
+                                         const LongType* cachePosArr, const LongType cachePosBatchStride,
+                                         const int fp8Format) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const LongType batch    = newKv->sizeAt(0);
@@ -741,7 +742,7 @@ static void kvInPlaceWriteQuantisedBSHD_(NDArray* quantCache, NDArray* scaleCach
             const LongType h = unit % kvHeads;
             const LongType w = (unit / kvHeads) % window;
             const LongType b = unit / (kvHeads * window);
-            const LongType pos = cachePos + w;
+            const LongType pos = cachePosArr[b * cachePosBatchStride] + w;
 
             const T* srcRow = src + b * nkS0 + w * nkS1 + h * nkS2;
             int8_t* qRow = qBuf + b * qcS0 + pos * qcS1 + h * qcS2;
@@ -847,7 +848,8 @@ void kvInPlaceWriteQuantisedBSHD(
     NDArray* newKv,
     const void* cachePosPtr,
     LaunchContext* /*context*/,
-    int quantFormat) {
+    int quantFormat,
+    LongType cachePosBatchStride) {
 
     if (quantCache->dataType() != DataType::INT8) {
         THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: quantCache must be INT8");
@@ -898,17 +900,17 @@ void kvInPlaceWriteQuantisedBSHD(
         THROW_EXCEPTION("kvInPlaceWriteQuantisedBSHD: cache position pointer is null");
     }
 
-    // Host pointer on CPU: the position of window row 0. Window row w is written at cachePos + w. Whole-window
-    // admission, as the device kernels: [cachePos, cachePos + window) must fit the cache, else nothing is written.
-    const LongType cachePos = *reinterpret_cast<const LongType*>(cachePosPtr);
-    // The window and this format's writer code from the one window decode (helpers/kv_window.h), shared with the
-    // device kernels, the op body and the plan's guard.
+    const LongType* cachePosArr = reinterpret_cast<const LongType*>(cachePosPtr);
     const KvWindow kvWindow = describeKvWindow(KvWindowLayout::QUANTISED, quantCache, window, fp8Format);
-    if (!kvWindow.admits(cachePos)) throwKernelStatus(kvWindow.refusal(cachePos));
+    const LongType checkCount = cachePosBatchStride != 0 ? batch : 1;
+    for (LongType b = 0; b < checkCount; ++b) {
+        const LongType cp = cachePosArr[b * cachePosBatchStride];
+        if (!kvWindow.admits(cp)) throwKernelStatus(kvWindow.refusal(cp));
+    }
     if (batch == 0 || window == 0 || kvHeads == 0 || headDim == 0) return;
 
     BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedBSHD_,
-                          (quantCache, scaleCache, newKv, cachePos, fp8Format), SD_FLOAT_TYPES);
+                          (quantCache, scaleCache, newKv, cachePosArr, cachePosBatchStride, fp8Format), SD_FLOAT_TYPES);
 
     quantCache->tickWriteHost();
     if (scaleCache != nullptr) scaleCache->tickWriteHost();
@@ -953,7 +955,8 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
                                         const void* currentKvPosition, NDArray* attentionScores,
                                         NDArray* attentionLogits, const int fp8Format, const bool isCausal,
                                         const int windowSize,
-                                        NDArray* sparseBlockIndices, const int sparseBlockSize) {
+                                        NDArray* sparseBlockIndices, const int sparseBlockSize,
+                                        const LongType currentKvPositionBatchStride) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const LongType batch          = query->sizeAt(0);
@@ -1039,31 +1042,35 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
     // The shared cache-window rule (AttentionCacheWindow.h); validCurrentWindow means rows are read from the window.
     const bool windowArrays = currentKeyWindow != nullptr && currentValueWindow != nullptr;
     const LongType currentSeq = windowArrays ? currentKeyWindow->sizeAt(1) : 0;
-    const AttentionCacheWindow cacheWindow = attentionCacheWindow(
-        windowArrays ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr, currentSeq, seqKV, seqQ);
-    // A refused window (AttentionCacheWindow.h) throws the text the CUDA record renders, before any row is computed.
-    if (cacheWindow.positionOutOfRange) {
-        throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW_QUANTISED, cacheWindow.requestedStart,
-                                             cacheWindow.startLimit});
+    const LongType* kvPosPtr =
+        windowArrays ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr;
+    const LongType checkCount = (kvPosPtr != nullptr && currentKvPositionBatchStride != 0) ? batch : 1;
+    LongType maxWrittenKV = 0;
+    bool anyValidCurrentWindow = false;
+    for (LongType bb = 0; bb < checkCount; ++bb) {
+        const AttentionCacheWindow cw = attentionCacheWindowForBatch(
+            kvPosPtr, currentKvPositionBatchStride, bb, currentSeq, seqKV, seqQ);
+        if (cw.positionOutOfRange) {
+            throwKernelStatus(KernelStatusReport{KERNEL_STATUS_ATTENTION_WINDOW_QUANTISED, cw.requestedStart,
+                                                 cw.startLimit});
+        }
+        if (cw.writtenKV > maxWrittenKV) maxWrittenKV = cw.writtenKV;
+        if (cw.readsWindow) anyValidCurrentWindow = true;
     }
-    const LongType currentStart = cacheWindow.start;
-    const bool validCurrentWindow = cacheWindow.readsWindow;
-    const T* curKBuf = validCurrentWindow ? currentKeyWindow->bufferAsT<T>() : nullptr;
-    const T* curVBuf = validCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
-    const LongType cK0 = validCurrentWindow ? currentKeyWindow->strideAt(0) : 0;
-    const LongType cK1 = validCurrentWindow ? currentKeyWindow->strideAt(1) : 0;
-    const LongType cK2 = validCurrentWindow ? currentKeyWindow->strideAt(2) : 0;
-    const LongType cK3 = validCurrentWindow ? currentKeyWindow->strideAt(3) : 0;
-    const LongType cV0 = validCurrentWindow ? currentValueWindow->strideAt(0) : 0;
-    const LongType cV1 = validCurrentWindow ? currentValueWindow->strideAt(1) : 0;
-    const LongType cV2 = validCurrentWindow ? currentValueWindow->strideAt(2) : 0;
-    const LongType cV3 = validCurrentWindow ? currentValueWindow->strideAt(3) : 0;
+    const AttentionCacheWindow cacheWindow = attentionCacheWindowForBatch(
+        kvPosPtr, currentKvPositionBatchStride, 0, currentSeq, seqKV, seqQ);
+    const T* curKBuf = anyValidCurrentWindow ? currentKeyWindow->bufferAsT<T>() : nullptr;
+    const T* curVBuf = anyValidCurrentWindow ? currentValueWindow->bufferAsT<T>() : nullptr;
+    const LongType cK0 = anyValidCurrentWindow ? currentKeyWindow->strideAt(0) : 0;
+    const LongType cK1 = anyValidCurrentWindow ? currentKeyWindow->strideAt(1) : 0;
+    const LongType cK2 = anyValidCurrentWindow ? currentKeyWindow->strideAt(2) : 0;
+    const LongType cK3 = anyValidCurrentWindow ? currentKeyWindow->strideAt(3) : 0;
+    const LongType cV0 = anyValidCurrentWindow ? currentValueWindow->strideAt(0) : 0;
+    const LongType cV1 = anyValidCurrentWindow ? currentValueWindow->strideAt(1) : 0;
+    const LongType cV2 = anyValidCurrentWindow ? currentValueWindow->strideAt(2) : 0;
+    const LongType cV3 = anyValidCurrentWindow ? currentValueWindow->strideAt(3) : 0;
 
-    // Attend only over the rows written so far (AttentionCacheWindow.h, as cpuDecode4D_): with a current window
-    // the cache prefix ends at currentStart + currentSeq (at cache_position for a window without rows), so
-    // unwritten or stale rows past it are never read whatever the bias holds. Without a window the bias alone
-    // masks the unwritten rows.
-    const LongType writtenKV = cacheWindow.writtenKV;
+    const LongType writtenKV = maxWrittenKV;
 
     const AccT masked = -DataTypeUtils::maskSentinelOrMax<AccT>();
     const AccT scaleAcc = static_cast<AccT>(scale);
@@ -1100,8 +1107,11 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             const LongType qHead = row % numQHeads;
             const LongType kvHead = qHead / headsPerKvHead;
 
-            const LongType queryPosition = cacheWindow.queryPosition(qi);
-            LongType boundKV = writtenKV;
+            const AttentionCacheWindow rowWindow = (currentKvPositionBatchStride != 0 && kvPosPtr != nullptr)
+                ? attentionCacheWindowForBatch(kvPosPtr, currentKvPositionBatchStride, b, currentSeq, seqKV, seqQ)
+                : cacheWindow;
+            const LongType queryPosition = rowWindow.queryPosition(qi);
+            LongType boundKV = rowWindow.writtenKV;
             if (isCausal) {
                 boundKV = sd::math::sd_min<LongType>(queryPosition + 1, boundKV);
             } else if (windowSize > 0) {
@@ -1110,7 +1120,7 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
             const LongType maxKV = boundKV > 0 ? boundKV : 0;
             const LongType rawMinKV = windowSize > 0 ? queryPosition - static_cast<LongType>(windowSize) + 1 : 0;
             const LongType minKV = rawMinKV > 0 ? sd::math::sd_min<LongType>(rawMinKV, maxKV) : 0;
-            const LongType ownRow = validCurrentWindow && qi < currentSeq ? currentStart + qi : -1;
+            const LongType ownRow = rowWindow.readsWindow && qi < currentSeq ? rowWindow.start + qi : -1;
 
             const T* Q = qBuf + b * qS0 + qi * qS1 + qHead * qS2;
             const B* biasRow = biasBuf != nullptr ? biasBuf + b * bS0 + qHead * bS1 + qi * bS2 : nullptr;
@@ -1345,7 +1355,8 @@ void fusedGQADecodeQuantisedCpu(
     bool isCausal,
     int windowSize,
     NDArray* sparseBlockIndices,
-    int sparseBlockSize) {
+    int sparseBlockSize,
+    LongType currentKvPositionBatchStride) {
 
     // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
     // rather than being read as INT8.
@@ -1457,7 +1468,8 @@ void fusedGQADecodeQuantisedCpu(
                           (query, quantKeyCache, keyScaleCache, quantValCache, valScaleCache, output, scale,
                            attentionBias, hasWindow ? currentKeyWindow : nullptr,
                            hasWindow ? currentValueWindow : nullptr, currentKvPosition, scoresOut, logitsOut,
-                           fp8Format, isCausal, windowSize, sparseBlockIndices, sparseBlockSize),
+                           fp8Format, isCausal, windowSize, sparseBlockIndices, sparseBlockSize,
+                           currentKvPositionBatchStride),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     output->tickWriteHost();

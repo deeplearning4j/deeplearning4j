@@ -803,7 +803,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
     @Override
     public boolean prefersBatchedPrefillDrain() {
-        return !perBatchPositionsEnabled;
+        return true;
     }
 
     @Override

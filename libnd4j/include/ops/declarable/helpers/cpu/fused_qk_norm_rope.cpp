@@ -57,7 +57,8 @@ static LongType qkNormRopeRowOffset(LongType row, const LongType* info) {
 }
 
 template <typename T, typename G>
-static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, LongType startPosition, int ropeType,
+static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, LongType startPosition,
+                             const LongType* batchPositions, int ropeType,
                              LongType rotaryDims, double epsilon, double freqBase, double freqScale) {
   // rms_norm's accumulator (cpu/rms_norm.cpp rmsNorm_ with Z = T): FLOAT32 unless T or gamma is DOUBLE.
   using NormAccT = typename simdOps::AggregateType<typename math::promote_type3<T, G, T>::type>::type;
@@ -85,9 +86,9 @@ static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, Lo
   }
   const RopeAccT* invFreqPtr = invFreq.data();
 
-  // Precompute cos/sin once per sequence position instead of redundantly recomputing across every
-  // batch and attention head (8x-32x fewer trig evaluations, 0-ULP identical).
-  const bool precomputeTrig = halfRotate > 0 && seqLen > 0 && seqLen * halfRotate <= 16384;
+  // Precompute cos/sin once per sequence position when all batch rows share one startPosition.
+  const bool precomputeTrig =
+      batchPositions == nullptr && halfRotate > 0 && seqLen > 0 && seqLen * halfRotate <= 16384;
   std::vector<RopeAccT> cosTable;
   std::vector<RopeAccT> sinTable;
   if (precomputeTrig) {
@@ -126,7 +127,9 @@ static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, Lo
         return static_cast<T>(static_cast<NormAccT>(x[xo + i * xs]) * inv * static_cast<NormAccT>(g[i * gs]));
       };
 
-      const LongType seqIdx = (row / heads) % seqLen;
+      const LongType bs = row / heads;
+      const LongType seqIdx = bs % seqLen;
+      const LongType batchIdx = bs / seqLen;
       if (precomputeTrig) {
         const RopeAccT* cosRow = cosTablePtr + seqIdx * halfRotate;
         const RopeAccT* sinRow = sinTablePtr + seqIdx * halfRotate;
@@ -140,7 +143,8 @@ static void fusedQkNormRope_(NDArray* input, NDArray* gamma, NDArray* output, Lo
           z[zo + second * zs] = static_cast<T>(b);
         }
       } else {
-        const RopeAccT position = static_cast<RopeAccT>(startPosition + seqIdx);
+        const LongType rowStart = batchPositions != nullptr ? batchPositions[batchIdx] : startPosition;
+        const RopeAccT position = static_cast<RopeAccT>(rowStart + seqIdx);
         for (LongType p = 0; p < halfRotate; ++p) {
           const RopeAccT theta = position * invFreqPtr[p];
           const LongType first = ropeType == 1 ? 2 * p : p;
@@ -209,9 +213,21 @@ void fusedQkNormRope(LaunchContext* context, NDArray* input, NDArray* gamma, NDA
                      double freqScale) {
   if (input->isEmpty()) return;
   NDArray::preparePrimaryUse({output}, {input, gamma, position});
+  const LongType batch = input->sizeAt(0);
   const LongType start = position != nullptr ? position->e<LongType>(0) : positionOffset;
+  std::vector<LongType> batchPosVec;
+  const LongType* batchPosPtr = nullptr;
+  if (position != nullptr && position->lengthOf() > 1 && position->lengthOf() >= batch) {
+    batchPosVec.resize(static_cast<size_t>(batch));
+    bool allEqual = true;
+    for (LongType b = 0; b < batch; ++b) {
+      batchPosVec[static_cast<size_t>(b)] = position->e<LongType>(b);
+      if (batchPosVec[static_cast<size_t>(b)] != start) allEqual = false;
+    }
+    if (!allEqual) batchPosPtr = batchPosVec.data();
+  }
   BUILD_DOUBLE_SELECTOR(input->dataType(), gamma->dataType(), fusedQkNormRope_,
-                        (input, gamma, output, start, ropeType, rotaryDims, epsilon, freqBase, freqScale),
+                        (input, gamma, output, start, batchPosPtr, ropeType, rotaryDims, epsilon, freqBase, freqScale),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES);
   NDArray::registerPrimaryUse({output}, {input, gamma, position});
 }

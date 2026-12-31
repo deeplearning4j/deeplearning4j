@@ -187,7 +187,8 @@ SD_LIB_HIDDEN LongType kvScatterRuntimeRead(KvScatterRuntime* runtime, LaunchCon
  * @param context     launch context
  */
 SD_LIB_HIDDEN void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
-                                   const void* cachePosPtr, LaunchContext* context);
+                                   const void* cachePosPtr, LaunchContext* context,
+                                   LongType cachePosBatchStride = 0);
 
 /**
  * Fused K+V pair variant of kvInPlaceWrite (BHSD pastK/pastV, BSHD newK/newV).
@@ -198,7 +199,8 @@ SD_LIB_HIDDEN void kvInPlaceWrite(NDArray* pastKv, NDArray* newKv,
  */
 SD_LIB_HIDDEN void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
                                        NDArray* pastV, NDArray* newV,
-                                       const void* cachePosPtr, LaunchContext* context);
+                                       const void* cachePosPtr, LaunchContext* context,
+                                       LongType cachePosBatchStride = 0);
 
 /**
  * Write new K/V data at cache_position into a BSHD-layout KV cache in-place.
@@ -228,7 +230,8 @@ SD_LIB_HIDDEN void kvInPlaceWritePair(NDArray* pastK, NDArray* newK,
  * @param context     launch context
  */
 SD_LIB_HIDDEN void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
-                                       const void* cachePosPtr, LaunchContext* context);
+                                       const void* cachePosPtr, LaunchContext* context,
+                                       LongType cachePosBatchStride = 0);
 
 /**
  * Fused K+V pair variant of kvInPlaceWriteBSHD (BSHD/BSF caches and sources).
@@ -239,7 +242,8 @@ SD_LIB_HIDDEN void kvInPlaceWriteBSHD(NDArray* cache, NDArray* newKv,
  */
 SD_LIB_HIDDEN void kvInPlaceWriteBSHDPair(NDArray* cacheK, NDArray* newK,
                                            NDArray* cacheV, NDArray* newV,
-                                           const void* cachePosPtr, LaunchContext* context);
+                                           const void* cachePosPtr, LaunchContext* context,
+                                           LongType cachePosBatchStride = 0);
 
 }  // namespace helpers
 }  // namespace ops

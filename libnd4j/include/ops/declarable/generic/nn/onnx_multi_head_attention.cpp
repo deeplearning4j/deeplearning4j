@@ -220,22 +220,33 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // host builds legitimately have no specialBuffer(), while CUDA uses the device pointer.
   // helpers::onnxMhaPastPresent / onnxMhaCachePositionUsable are the in-place decision the plan's cache-position
   // guard (graph/dispatch/CachePositionSlot.h) asks too.
-  if (cachePosInput != nullptr && (!helpers::onnxMhaCachePositionUsable(cachePosInput)
+  const LongType pastBatch = pastKey != nullptr ? pastKey->sizeAt(0) : static_cast<LongType>(1);
+  if (cachePosInput != nullptr && (!helpers::onnxMhaCachePositionUsable(cachePosInput, pastBatch)
       || sd::graph::dspBufferConst(cachePosInput) == nullptr))
     cachePosInput = nullptr;
   bool useInPlaceKv = (cachePosInput != nullptr && pastKey != nullptr && pastValue != nullptr);
-  // A host-actual cache position is held to the writers' whole-window rule here, before anything is allocated or
-  // launched, so a refusal throws at the call with the writer's own text (describeKernelStatus). The windows come
-  // from the writers' one decode (helpers/kv_window.h), which the plan's guard uses too. A device-resident position
-  // is never read on the host (no sync): kvInPlaceWrite's kernel validates it and records the refusal
-  // (execution/KernelStatusRecord.h).
   LongType hostPosition = 0;
-  const bool haveHostPosition =
-      useInPlaceKv && readHostActualScalarAsLong(cachePosInput, &hostPosition);
-  if (haveHostPosition) {
+  bool haveHostPosition = false;
+  if (useInPlaceKv && cachePosInput->isActualOnHostSide()) {
     const helpers::KvWindowPair windows = helpers::describeOnnxMhaKvWindows(key, value, pastKey, pastValue);
-    if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
-    if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
+    if (cachePosInput->lengthOf() <= 1) {
+      haveHostPosition = readHostActualScalarAsLong(cachePosInput, &hostPosition);
+      if (haveHostPosition) {
+        if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
+        if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
+      }
+    } else if (cachePosInput->buffer() != nullptr && isIntegerScalarType(cachePosInput->dataType())) {
+      const LongType count = cachePosInput->lengthOf();
+      const LongType elemStride = cachePosInput->rankOf() >= 1 ? cachePosInput->strideAt(0) : 1;
+      const size_t elemSize = DataTypeUtils::sizeOfElement(cachePosInput->dataType());
+      const auto* bytes = reinterpret_cast<const uint8_t*>(cachePosInput->buffer());
+      for (LongType b = 0; b < count; ++b) {
+        const LongType posVal =
+            integerScalarAsLong(bytes + static_cast<size_t>(b * elemStride) * elemSize, cachePosInput->dataType());
+        if (!windows.key.admits(posVal)) throwKernelStatus(windows.key.refusal(posVal));
+        if (!windows.value.admits(posVal)) throwKernelStatus(windows.value.refusal(posVal));
+      }
+    }
   }
   
   auto output = OUTPUT_VARIABLE(0);
@@ -452,9 +463,12 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
   // and the host value back cachePosPtr for the whole call.
   PointersManager positionScratch(block.launchContext(), "onnx_multi_head_attention cache position");
   LongType positionHostValue = 0;
+  std::vector<LongType> positionHostValues;
+  const LongType cachePosBatchStride =
+      useInPlaceKv ? helpers::kvPositionBatchStride(cachePosInput, batch) : static_cast<LongType>(0);
   const void* cachePosPtr =
       useInPlaceKv ? helpers::kvPositionAsInt64(block.launchContext(), cachePosInput, positionScratch,
-                                                positionHostValue)
+                                                positionHostValue, positionHostValues)
                    : nullptr;
 
   if (useInPlaceKv) {
@@ -508,7 +522,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
 #endif
     if (!deferKvWriteToFlash) {
       helpers::kvInPlaceWritePair(origPastKey, kReshaped, origPastValue, vReshaped,
-                                  cachePosPtr, block.launchContext());
+                                  cachePosPtr, block.launchContext(), cachePosBatchStride);
     }
 
     // Use the (possibly cast) pastKey/pastValue for attention (permute BHSD→BSHD).
@@ -695,6 +709,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     config.currentKeyWindow = kReshaped;
     config.currentValueWindow = vReshaped;
     config.currentKvPosition = cachePosPtr;
+    config.currentKvPositionBatchStride = cachePosBatchStride;
     if (deferKvWriteToFlash) {
       config.writeCurrentToCacheCode = KERNEL_STATUS_KV_IN_PLACE_WRITE;
       if (fuseRopeInFlash) {
@@ -709,7 +724,7 @@ CUSTOM_OP_IMPL(onnx_multi_head_attention, 3, -1, false, -2, 2) {
     // pass the already-packed BHSD->BSHD views (or a zero-copy [0, seqKV) slice when seqKV < maxSeqLen) as
     // the current window so cpuTiledFlashAttention4dF32_ sees cK1 == headDim, cV1 == valueDim and skips
     // redundant K/V re-packing (e.g. 141 MB saved across 30 SmolDocling fixed-buffer prefill layers).
-    if (pastKey == origPastKey && pastValue == origPastValue && cachePosPtr != nullptr &&
+    if (cachePosBatchStride == 0 && pastKey == origPastKey && pastValue == origPastValue && cachePosPtr != nullptr &&
         *reinterpret_cast<const LongType*>(cachePosPtr) == 0 && seqKV > 0 && seqKV <= pastKey->sizeAt(2) &&
         kFinal->strideAt(3) == 1 && kFinal->strideAt(1) == headDim &&
         vFinal->strideAt(3) == 1 && vFinal->strideAt(1) == valueDim) {

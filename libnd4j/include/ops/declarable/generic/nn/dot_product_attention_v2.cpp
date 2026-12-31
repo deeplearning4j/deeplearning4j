@@ -200,14 +200,29 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
     const LongType formatArg = block.numI() > helpers::DPA_V2_KV_QUANT_FORMAT_IARG
                                    ? INT_ARG(helpers::DPA_V2_KV_QUANT_FORMAT_IARG)
                                    : static_cast<LongType>(helpers::KVQuantFormat::INT8);
-    LongType hostPosition = 0;
     if (helpers::dpaV2WritesKvInPlace(keyCacheInput, valueCacheInput, positionInput) &&
-        helpers::dpaV2KvQuantFormatKnown(formatArg) && readHostActualScalarAsLong(positionInput, &hostPosition)) {
+        helpers::dpaV2KvQuantFormatKnown(formatArg) && positionInput->isActualOnHostSide()) {
       const helpers::KvWindowPair windows =
           helpers::describeDpaV2KvWindows(queriesOrig->rankOf(), INPUT_VARIABLE(helpers::DPA_V2_KEY_INPUT),
                                           valuesOrig, keyCacheInput, valueCacheInput, formatArg);
-      if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
-      if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
+      if (positionInput->lengthOf() <= 1) {
+        LongType hostPosition = 0;
+        if (readHostActualScalarAsLong(positionInput, &hostPosition)) {
+          if (!windows.key.admits(hostPosition)) throwKernelStatus(windows.key.refusal(hostPosition));
+          if (!windows.value.admits(hostPosition)) throwKernelStatus(windows.value.refusal(hostPosition));
+        }
+      } else if (positionInput->buffer() != nullptr && isIntegerScalarType(positionInput->dataType())) {
+        const LongType count = positionInput->lengthOf();
+        const LongType elemStride = positionInput->rankOf() >= 1 ? positionInput->strideAt(0) : 1;
+        const size_t elemSize = DataTypeUtils::sizeOfElement(positionInput->dataType());
+        const auto* bytes = reinterpret_cast<const uint8_t*>(positionInput->buffer());
+        for (LongType b = 0; b < count; ++b) {
+          const LongType posVal =
+              integerScalarAsLong(bytes + static_cast<size_t>(b * elemStride) * elemSize, positionInput->dataType());
+          if (!windows.key.admits(posVal)) throwKernelStatus(windows.key.refusal(posVal));
+          if (!windows.value.admits(posVal)) throwKernelStatus(windows.value.refusal(posVal));
+        }
+      }
     }
   }
 
@@ -450,13 +465,17 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   // and the host value back currentKvPosition for the whole call.
   PointersManager positionScratch(block.launchContext(), "dot_product_attention_v2 cache position");
   LongType positionHostValue = 0;
+  std::vector<LongType> positionHostValues;
+  const LongType cachePosBatchStride =
+      useInPlaceKv ? helpers::kvPositionBatchStride(cachePosInput, queries->sizeAt(0)) : static_cast<LongType>(0);
   if (useInPlaceKv) {
     // CUDA graph compatible: kvInPlaceWriteBSHD / kvInPlaceWriteQuantisedBSHD reads
     // cache_position from a device-side pointer. The pointer ADDRESS is baked into the
     // graph at capture time; only the VALUE changes between replays (updated via D2D staging;
     // a converted position's kernel is captured and re-reads it).
     currentKvPosition =
-        helpers::kvPositionAsInt64(block.launchContext(), cachePosInput, positionScratch, positionHostValue);
+        helpers::kvPositionAsInt64(block.launchContext(), cachePosInput, positionScratch,
+                                   positionHostValue, positionHostValues);
     const void* cachePosPtr = currentKvPosition;
 
     // Keep the producer tensors available to the direct GQA attention kernel.
@@ -504,9 +523,9 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
                    queries->rankOf(), (long long)queries->sizeAt(1), keys->rankOf(), (long long)keys->sizeAt(1),
                    values->rankOf(), (long long)values->sizeAt(1));
       helpers::kvInPlaceWriteQuantisedBSHD(keyCache, keyScaleCache, keys, cachePosPtr, block.launchContext(),
-                                           kvQuantFormat);
+                                           kvQuantFormat, cachePosBatchStride);
       helpers::kvInPlaceWriteQuantisedBSHD(valueCache, valScaleCache, values, cachePosPtr, block.launchContext(),
-                                           kvQuantFormat);
+                                           kvQuantFormat, cachePosBatchStride);
     } else {
       // Float path: defer the in-place write until mask/dropout/dtype decisions are resolved below,
       // so CUDA direct decode/verify can fuse it into FlashAttentionHelper with zero extra launch.
@@ -648,6 +667,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   config.currentKeyWindow = currentKeyWindow;
   config.currentValueWindow = currentValueWindow;
   config.currentKvPosition = currentKvPosition;
+  config.currentKvPositionBatchStride = cachePosBatchStride;
 
   // Optional input 11: fused output gate (output = attn_out * sigmoid(outputGate)).
   NDArray* outputGate = block.width() > 11 ? INPUT_VARIABLE(11) : nullptr;
@@ -745,13 +765,13 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
       fusedGQADecodeQuantisedCuda(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut, scale,
                                   block.launchContext(), quantBias, keyWindow, valueWindow, currentKvPosition,
                                   attentionScores, attentionLogits, kvQuantFormat, config.isCausal, config.windowSize,
-                                  config.sparseBlockIndices, config.sparseBlockSize);
+                                  config.sparseBlockIndices, config.sparseBlockSize, cachePosBatchStride);
 #else
       helpers::fusedGQADecodeQuantisedCpu(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut,
                                           scale, quantBias, block.launchContext(), keyWindow, valueWindow,
                                           currentKvPosition, attentionScores, attentionLogits, kvQuantFormat,
                                           config.isCausal, config.windowSize,
-                                          config.sparseBlockIndices, config.sparseBlockSize);
+                                          config.sparseBlockIndices, config.sparseBlockSize, cachePosBatchStride);
 #endif
       if (dropoutMask != nullptr) {
         // No dropout was applied (inference or p == 0): every weight is kept.
@@ -803,6 +823,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
 #if !defined(SD_CUDA) && !defined(SD_VULKAN)
   const bool canPrefixHostCast =
       useInPlaceKv && !useQuantisedKv && !hasInputMasks && !applyDropout && isRank4 &&
+      cachePosBatchStride == 0 &&
       currentKeyWindow != nullptr && currentValueWindow != nullptr &&
       kernelspec::isNativeFloatStorage(queries->dataType()) &&
       keys->ordering() == 'c' && !keys->isView() &&
@@ -877,7 +898,7 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
       config.writeCurrentToCacheCode = KERNEL_STATUS_KV_IN_PLACE_WRITE_BSHD;
     } else {
       helpers::kvInPlaceWriteBSHDPair(keyCache, pendingKeysSrc, valueCache, pendingValuesSrc,
-                                       currentKvPosition, block.launchContext());
+                                       currentKvPosition, block.launchContext(), cachePosBatchStride);
     }
   }
   if (keys->dataType() != queries->dataType()) {

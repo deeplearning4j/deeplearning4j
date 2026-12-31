@@ -683,7 +683,7 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedGQAAttentionWithScores4DKernel(
     const T* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     LongType currentSeq,
     const B* __restrict__ attentionBias,
     T* __restrict__ output,
@@ -725,13 +725,12 @@ SD_KERNEL __launch_bounds__(256, 2) void fusedGQAAttentionWithScores4DKernel(
       + kvHead * strides.v[2];
   // The shared cache-window rule (AttentionCacheWindow.h). The launcher hands currentKvPosition only with a
   // window; a window without rows (currentSeq 0) reads no row and bounds the written prefix at the position.
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   // A refused window (AttentionCacheWindow.h) attends no key, so every row of this launch outputs zeros; one
   // thread records the refusal in the device's kernel status record for the next consumer.
-  if (cacheWindow.positionOutOfRange && status != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
-      blockIdx.z == 0 && threadIdx.x == 0) {
+  if (cacheWindow.positionOutOfRange && status != nullptr && (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
   const T* currentKBase = validCurrentWindow
@@ -971,7 +970,7 @@ static void fusedGQAAttentionWithScores4DLauncher(
     const void* value,
     const void* currentKeyWindow,
     const void* currentValueWindow,
-    const void* currentKvPosition,
+    KvPositionArg currentKvPosition,
     LongType currentSeq,
     const void* attentionBias,
     void* output,
@@ -1002,7 +1001,7 @@ static void fusedGQAAttentionWithScores4DLauncher(
       reinterpret_cast<const T*>(value),
       reinterpret_cast<const T*>(currentKeyWindow),
       reinterpret_cast<const T*>(currentValueWindow),
-      reinterpret_cast<const LongType*>(currentKvPosition),
+      currentKvPosition,
       currentSeq,
       reinterpret_cast<const B*>(attentionBias),
       reinterpret_cast<T*>(output),
@@ -1487,7 +1486,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    KV* __restrict__ value,           // [batch, seqKV, numKvHeads, headDim] BSHD
    const T* __restrict__ currentKeyWindow,
    const T* __restrict__ currentValueWindow,
-   const LongType* __restrict__ currentKvPosition,
+   KvPositionArg currentKvPosition,
    const LongType currentSeq,
    const B* __restrict__ attnBias,   // [batch, numQHeads, seqQ, seqKV] or nullptr
    T* __restrict__ output,           // [batch, seqQ, numQHeads, headDim] BSHD
@@ -1579,13 +1578,12 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  KV* Vbase = value + batchIdx * vStride0 + kvHead * vStride2;
  // The shared cache-window rule (AttentionCacheWindow.h). The launcher hands currentKvPosition only with a
  // window; a window without rows (currentSeq 0) reads no row and bounds the written prefix at the position.
- const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+ const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
  const LongType currentStart = cacheWindow.start;
  const bool validCurrentWindow = cacheWindow.readsWindow;
  // A refused window (AttentionCacheWindow.h) attends no key, so every row of this launch outputs zeros; one
  // thread records the refusal in the device's kernel status record for the next consumer.
- if (cacheWindow.positionOutOfRange && status != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
-     blockIdx.z == 0 && threadIdx.x == 0) {
+ if (cacheWindow.positionOutOfRange && status != nullptr && (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
    recordKernelStatus(status,
                       writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
                       cacheWindow.requestedStart, cacheWindow.startLimit);
@@ -2171,7 +2169,7 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     T* __restrict__ output,
@@ -2204,9 +2202,9 @@ SD_KERNEL __launch_bounds__(GQA_WARPREG_THREADS, 2) void fusedGQADecodeWarpRegKe
   const LongType kvHead = qHead / headsPerKvHead;
   if (kvHead >= numKvHeads) return;
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status,
                        writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
                        cacheWindow.requestedStart, cacheWindow.startLimit);
@@ -2515,7 +2513,7 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kG * kDimCols >= 16) ? 3 : 4) v
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     typename FlashAccType<T>::type* __restrict__ partialOut,
@@ -2555,9 +2553,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kG * kDimCols >= 16) ? 3 : 4) v
   const int G = (kG > 0) ? kG : static_cast<int>(headsPerKvHead);
   const LongType h0 = kvHead * static_cast<LongType>(G);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, 1);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, 1);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status,
                        writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
                        cacheWindow.requestedStart, cacheWindow.startLimit);
@@ -3488,14 +3486,14 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kG * kDimCols >= 16) ? 3 : 4) v
   }
 }
 
-template <typename T, typename KV, typename B>
-SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKernel(
+template <typename T, typename KV, typename B, int kMaxDimPerLane = GQA_SPLITK_MAX_DIM_PER_LANE, int kMinBlocksPerSm = 4>
+SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, kMinBlocksPerSm) void fusedGQADecodeSplitKernel(
     const T* __restrict__ query,
     KV* __restrict__ key,
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     typename FlashAccType<T>::type* __restrict__ partialOut,
@@ -3530,9 +3528,9 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, 4) void fusedGQADecodeSplitKerne
   const LongType kvHead = qHead / headsPerKvHead;
   if (kvHead >= numKvHeads) return;
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, 1);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, 1);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status,
                        writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
                        cacheWindow.requestedStart, cacheWindow.startLimit);
@@ -4045,7 +4043,7 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     typename FlashAccType<T>::type* __restrict__ partialOut,
@@ -4083,9 +4081,9 @@ SD_KERNEL __launch_bounds__(GQA_MULTIQ_THREADS, 1) void fusedGQADecodeMultiQSpli
   const int totalQ = G * Q;
   const LongType h0 = kvHead * static_cast<LongType>(G);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status,
                        writeCurrentToCacheCode != 0 ? writeCurrentToCacheCode : KERNEL_STATUS_ATTENTION_WINDOW,
                        cacheWindow.requestedStart, cacheWindow.startLimit);
@@ -4783,7 +4781,7 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL_THREADS, 1) void fusedGQAPrefillKernel(
     const KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     T* __restrict__ output,
@@ -4835,11 +4833,11 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL_THREADS, 1) void fusedGQAPrefillKernel(
   const int hDim = static_cast<int>(headDim);
   const int vDim = static_cast<int>(valueDim);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -5124,7 +5122,7 @@ static void launchFusedGQAPrefill(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
     const T* currentKeyWindow, const T* currentValueWindow,
-    const LongType* currentKvPosition, LongType currentSeq,
+    KvPositionArg currentKvPosition, LongType currentSeq,
     const B* attnBias, T* output,
     LongType batch, LongType seqQ, LongType seqKV,
     LongType numQHeads, LongType numKvHeads,
@@ -5353,7 +5351,7 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
     const KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     T* __restrict__ output,
@@ -5412,11 +5410,11 @@ SD_KERNEL __launch_bounds__(GQA_PREFILL64_THREADS, 3) void fusedGQAPrefillDim64K
   const int hDim = static_cast<int>(headDim);
   const int vDim = static_cast<int>(valueDim);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -5664,7 +5662,7 @@ static void launchFusedGQAPrefillDim64(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
     const T* currentKeyWindow, const T* currentValueWindow,
-    const LongType* currentKvPosition, LongType currentSeq,
+    KvPositionArg currentKvPosition, LongType currentSeq,
     const B* attnBias, T* output,
     LongType batch, LongType seqQ, LongType seqKV,
     LongType numQHeads, LongType numKvHeads,
@@ -6117,7 +6115,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     const KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     T* __restrict__ output,
@@ -6187,11 +6185,11 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const int hDim = static_cast<int>(headDim);
   const int vDim = static_cast<int>(valueDim);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -6933,7 +6931,7 @@ static void launchFusedGQAPrefillMma(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
     const T* currentKeyWindow, const T* currentValueWindow,
-    const LongType* currentKvPosition, LongType currentSeq,
+    KvPositionArg currentKvPosition, LongType currentSeq,
     const B* attnBias, T* output,
     LongType batch, LongType seqQ, LongType seqKV,
     LongType numQHeads, LongType numKvHeads,
@@ -7002,7 +7000,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     const KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     T* __restrict__ output,
@@ -7074,11 +7072,11 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const int hDim = static_cast<int>(headDim);
   const int vDim = static_cast<int>(valueDim);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -7598,7 +7596,7 @@ static void launchFusedGQAPrefillMmaDim512(
     const dim3 prefillGrid, const size_t prefillSmem, const cudaStream_t* stream,
     const T* query, const KV* key, const KV* value,
     const T* currentKeyWindow, const T* currentValueWindow,
-    const LongType* currentKvPosition, LongType currentSeq,
+    KvPositionArg currentKvPosition, LongType currentSeq,
     const B* attnBias, T* output,
     LongType batch, LongType seqQ, LongType seqKV,
     LongType numQHeads, LongType numKvHeads,
@@ -7663,7 +7661,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     float* __restrict__ partialOut,
@@ -7713,11 +7711,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   const int totalQ = G * Q;
   const LongType h0 = kvHead * headsPerKvHead;
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -8307,7 +8305,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     float* __restrict__ partialOut,
@@ -8362,11 +8360,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   const int totalQ = G * Q;
   const LongType h0 = kvHead * headsPerKvHead;
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -8898,7 +8896,7 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
     KV* __restrict__ value,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     float* __restrict__ partialOut,
@@ -8950,11 +8948,11 @@ SD_KERNEL __launch_bounds__(GQA_MMA_THREADS, MinBlocksPerSm) void fusedGQADecode
   const int totalQ = G * Q;
   const LongType h0 = kvHead * headsPerKvHead;
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW, cacheWindow.requestedStart, cacheWindow.startLimit);
   }
 
@@ -9486,7 +9484,7 @@ void fusedGQADecodeImplLauncher(
    const int sharedMem, const cudaStream_t* stream,
    const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
-   const void* vCurrentKvPosition, LongType currentSeq,
+   KvPositionArg vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
    LongType batch, LongType seqQ, LongType seqKV,
    LongType numQHeads, LongType numKvHeads,
@@ -9514,8 +9512,7 @@ void fusedGQADecodeImplLauncher(
      ? reinterpret_cast<const T*>(vCurrentKeyWindow) : nullptr;
  auto currentValueWindow = vCurrentValueWindow != nullptr
      ? reinterpret_cast<const T*>(vCurrentValueWindow) : nullptr;
- auto currentKvPosition = vCurrentKvPosition != nullptr
-     ? reinterpret_cast<const LongType*>(vCurrentKvPosition) : nullptr;
+ KvPositionArg currentKvPosition = vCurrentKvPosition;
  auto attnBias = vAttnBias != nullptr ? reinterpret_cast<const B*>(vAttnBias) : nullptr;
  auto output = reinterpret_cast<T*>(vOutput);
 
@@ -10051,21 +10048,37 @@ void fusedGQADecodeImplLauncher(
            const dim3 splitGrid(static_cast<unsigned int>(numSplits),
                                 static_cast<unsigned int>(numQHeads),
                                 static_cast<unsigned int>(batch));
-            fusedGQADecodeSplitKernel<T, KV, B><<<splitGrid, GQA_SPLITK_THREADS, splitSmem, *stream>>>(
-                query, key, value,
-                currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
-                attnBias, partialOut, partialMax, partialSum,
-                batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
-                headsPerKvHead, numSplits, scale, isCausal, windowSize,
-                qStride0, qStride2, qStride3,
-                kStride0, kStride1, kStride2, kStride3,
-                vStride0, vStride1, vStride2, vStride3,
-                currentKStride0, currentKStride1, currentKStride2, currentKStride3,
-                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-                biasStride0, biasStride1, biasStride3,
-                writeCurrentToCacheCode, status);
-          }
-          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
+           if (headDim <= 256 && valueDim <= 256) {
+             fusedGQADecodeSplitKernel<T, KV, B, GQA_SPLITK_MAX_DIM_PER_LANE, 4><<<splitGrid, GQA_SPLITK_THREADS, splitSmem, *stream>>>(
+                 query, key, value,
+                 currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+                 attnBias, partialOut, partialMax, partialSum,
+                 batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+                 headsPerKvHead, numSplits, scale, isCausal, windowSize,
+                 qStride0, qStride2, qStride3,
+                 kStride0, kStride1, kStride2, kStride3,
+                 vStride0, vStride1, vStride2, vStride3,
+                 currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+                 currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+                 biasStride0, biasStride1, biasStride3,
+                 writeCurrentToCacheCode, status);
+           } else {
+             fusedGQADecodeSplitKernel<T, KV, B, GQA_SPLITK_WIDE_MAX_DIM_PER_LANE, 2><<<splitGrid, GQA_SPLITK_THREADS, splitSmem, *stream>>>(
+                 query, key, value,
+                 currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+                 attnBias, partialOut, partialMax, partialSum,
+                 batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+                 headsPerKvHead, numSplits, scale, isCausal, windowSize,
+                 qStride0, qStride2, qStride3,
+                 kStride0, kStride1, kStride2, kStride3,
+                 vStride0, vStride1, vStride2, vStride3,
+                 currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+                 currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+                 biasStride0, biasStride1, biasStride3,
+                 writeCurrentToCacheCode, status);
+           }
+         }
+         const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : (valueDim <= 256 ? 256u : 512u));
          const unsigned int combineSlices = (numSplits >= 32 && numSplits <= 128)
              ? (combineThreads == 64u ? 8u : (combineThreads == 128u ? 4u : 1u))
              : ((numSplits >= 16 && numSplits <= 128)
@@ -10239,8 +10252,33 @@ void fusedGQADecodeImplLauncher(
                    biasStride0, biasStride1, biasStride2, biasStride3,
                    writeCurrentToCacheCode, status);
              };
+             auto launchMultiQMma = [&](auto kernelFn, int slot) {
+               if (multiQSmem > 16384 && dev >= 0 && dev < 16 && !configuredMultiQCarveout[slot][dev]) {
+                 cudaFuncSetAttribute(kernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                      cudaSharedmemCarveoutMaxShared);
+                 configuredMultiQCarveout[slot][dev] = true;
+               }
+               if (multiQSmem > 40960 && dev >= 0 && dev < 16 && !configuredMultiQMaxSmem[slot][dev]) {
+                 cudaFuncSetAttribute(kernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                      static_cast<int>(multiQSmem));
+                 configuredMultiQMaxSmem[slot][dev] = true;
+               }
+               kernelFn<<<multiQGrid, GQA_MMA_THREADS, multiQSmem, *stream>>>(
+                   query, key, value,
+                   currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+                   attnBias, partialOut, partialMax, partialSum,
+                   batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+                   headsPerKvHead, numSplits, scale, isCausal, windowSize,
+                   qStride0, qStride1, qStride2, qStride3,
+                   kStride0, kStride1, kStride2, kStride3,
+                   vStride0, vStride1, vStride2, vStride3,
+                   currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+                   currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+                   biasStride0, biasStride1, biasStride2, biasStride3,
+                   writeCurrentToCacheCode, sparseParams, status);
+             };
              if (useMultiQMmaDim512) {
-               launchMultiQMma(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>, 0);
+               launchMultiQMmaDim512(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>, 0);
              } else if (useMultiQMmaSplitD256Q32) {
                launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 2, 2, 16, 3>, 1);
              } else if (useMultiQMmaSplitD256Q16) {
@@ -10430,7 +10468,7 @@ void fusedGQADecodeImplLauncher(
 #define SD_INSTANTIATE_FUSED_GQA_DECODE(T, KV, B)                                                              \
   template void fusedGQADecodeImplLauncher<T, KV, B>(                                                          \
       const int, const int, const int, const cudaStream_t*,                                                    \
-      const void*, void*, void*, const void*, const void*, const void*, LongType,                              \
+      const void*, void*, void*, const void*, const void*, KvPositionArg, LongType,                            \
       const void*, void*, LongType, LongType, LongType, LongType, LongType,                                    \
       LongType, LongType, LongType, double, bool, int,                                                         \
       LongType, LongType, LongType, LongType,                                                                  \
@@ -10450,7 +10488,7 @@ void fusedGQADecodeImplLauncher(
     const int sharedMem, const cudaStream_t* stream,
     const void* vQuery, void* vKey, void* vValue,
     const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
-    const void* vCurrentKvPosition, LongType currentSeq,
+    KvPositionArg vCurrentKvPosition, LongType currentSeq,
     const void* vAttnBias, void* vOutput,
     LongType batch, LongType seqQ, LongType seqKV,
     LongType numQHeads, LongType numKvHeads,
@@ -10477,7 +10515,7 @@ static void fusedGQADecodeLauncher(
    const int sharedMem, const cudaStream_t* stream,
    const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
-   const void* vCurrentKvPosition, LongType currentSeq,
+   KvPositionArg vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
    LongType batch, LongType seqQ, LongType seqKV,
    LongType numQHeads, LongType numKvHeads,
@@ -10519,7 +10557,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
    const int sharedMem, const cudaStream_t* stream,
    const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
-   const void* vCurrentKvPosition, LongType currentSeq,
+   KvPositionArg vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
    LongType batch, LongType seqQ, LongType seqKV,
    LongType numQHeads, LongType numKvHeads,
@@ -10562,7 +10600,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
    const int sharedMem, const cudaStream_t* stream,
    const void* vQuery, void* vKey, void* vValue,
    const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
-   const void* vCurrentKvPosition, LongType currentSeq,
+   KvPositionArg vCurrentKvPosition, LongType currentSeq,
    const void* vAttnBias, void* vOutput,
    LongType batch, LongType seqQ, LongType seqKV,
    LongType numQHeads, LongType numKvHeads,
@@ -10670,7 +10708,8 @@ void fusedGQADecodeCuda(
    int32_t writeCurrentToCacheCode,
    NDArray* ropeCos, NDArray* ropeSin, int ropeType,
    NDArray* outputGate,
-   NDArray* sparseBlockIndices, int sparseBlockSize) {
+   NDArray* sparseBlockIndices, int sparseBlockSize,
+   LongType currentKvPositionBatchStride) {
 
  auto stream = context->getCudaStream();
 
@@ -10839,6 +10878,9 @@ void fusedGQADecodeCuda(
 
  const DataType qType = query->dataType();
  const DataType kType = key->dataType();
+ const KvPositionArg kvPosArg(
+     useCurrentWindow ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
+     currentKvPositionBatchStride);
  const DataType vType = value->dataType();
  bool launchedMixedKv = false;
 #if defined(HAS_FLOAT16)
@@ -10849,7 +10891,7 @@ void fusedGQADecodeCuda(
                           value->specialBuffer(),
                           useCurrentWindow ? currentKeyWindow->specialBuffer() : nullptr,
                           useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
-                          useCurrentWindow ? currentKvPosition : nullptr,
+                          kvPosArg,
                           currentSeq, biasPtr, output->specialBuffer(),
                           batch, seqQ, seqKV, numQHeads, numKvHeads,
                           headDim, valueDim, headsPerKvHead, scale, isCausal, windowSize,
@@ -10875,7 +10917,7 @@ void fusedGQADecodeCuda(
                           value->specialBuffer(),
                           useCurrentWindow ? currentKeyWindow->specialBuffer() : nullptr,
                           useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
-                          useCurrentWindow ? currentKvPosition : nullptr,
+                          kvPosArg,
                           currentSeq, biasPtr, output->specialBuffer(),
                           batch, seqQ, seqKV, numQHeads, numKvHeads,
                           headDim, valueDim, headsPerKvHead, scale, isCausal, windowSize,
@@ -10900,7 +10942,7 @@ void fusedGQADecodeCuda(
                           value->specialBuffer(),
                           useCurrentWindow ? currentKeyWindow->specialBuffer() : nullptr,
                           useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
-                          useCurrentWindow ? currentKvPosition : nullptr,
+                          kvPosArg,
                           currentSeq, biasPtr, output->specialBuffer(),
                           batch, seqQ, seqKV, numQHeads, numKvHeads,
                           headDim, valueDim, headsPerKvHead, scale, isCausal, windowSize,
@@ -10980,7 +11022,7 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
     const float* valueScales,     // [batch, seqKV, numKvHeads], nullptr when row-inline
     const T* currentKeyWindow,    // [batch, currentSeq, numKvHeads, headDim] or nullptr
     const T* currentValueWindow,  // [batch, currentSeq, numKvHeads, headDim] or nullptr
-    const LongType* currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* attnBias,            // logical [batch, numQHeads, seqQ, seqKV] or nullptr
     T* output,                    // [batch, seqQ, numQHeads, headDim]
@@ -11070,13 +11112,12 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
 
   // The shared cache-window rule (AttentionCacheWindow.h); fusedGQADecodeQuantisedCuda hands
   // currentKvPosition only with a window.
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   // A refused window (AttentionCacheWindow.h) attends no key, so every row of this launch outputs zeros; one
   // thread records the refusal in the device's kernel status record for the next consumer.
-  if (cacheWindow.positionOutOfRange && status != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
-      blockIdx.z == 0 && threadIdx.x == 0) {
+  if (cacheWindow.positionOutOfRange && status != nullptr && (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW_QUANTISED, cacheWindow.requestedStart,
                        cacheWindow.startLimit);
   }
@@ -11432,7 +11473,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
     const float* __restrict__ valueScales,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     float* __restrict__ partialOut,
@@ -11487,11 +11528,11 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
   const int G = static_cast<int>(headsPerKvHead);
   const LongType h0 = kvHead * headsPerKvHead;
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, 1);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, 1);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      splitIdx == 0 && kvHead == 0 && batchIdx == 0 && tid == 0) {
+      (currentKvPosition.batchStride != 0 || (splitIdx == 0 && kvHead == 0 && batchIdx == 0)) && tid == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW_QUANTISED,
                        cacheWindow.requestedStart, cacheWindow.startLimit);
   }
@@ -12141,7 +12182,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     const float* __restrict__ valueScales,
     const T* __restrict__ currentKeyWindow,
     const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition,
+    KvPositionArg currentKvPosition,
     const LongType currentSeq,
     const B* __restrict__ attnBias,
     T* __restrict__ output,
@@ -12205,11 +12246,11 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const bool validQ1 = q1 < seqQ;
   const int hDim = static_cast<int>(headDim);
 
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   if (cacheWindow.positionOutOfRange && status != nullptr &&
-      blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0 && threadIdx.x == 0) {
+      (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW_QUANTISED,
                        cacheWindow.requestedStart, cacheWindow.startLimit);
   }
@@ -12880,7 +12921,7 @@ static void launchFusedGQAPrefillQuantisedMma(
     const T* query, const int8_t* keyCache, const float* keyScales,
     const int8_t* valueCache, const float* valueScales,
     const T* currentKeyWindow, const T* currentValueWindow,
-    const LongType* currentKvPosition, LongType currentSeq,
+    KvPositionArg currentKvPosition, LongType currentSeq,
     const B* attnBias, T* output,
     LongType batch, LongType seqQ, LongType seqKV,
     LongType numQHeads, LongType numKvHeads, LongType headDim, LongType headsPerKvHead,
@@ -12936,7 +12977,7 @@ static void fusedGQADecodeQuantisedLauncher(
     const void* vQuery, const void* vKeyCache, const void* vKeyScales,
     const void* vValueCache, const void* vValueScales,
     const void* vCurrentKeyWindow, const void* vCurrentValueWindow,
-    const void* vCurrentKvPosition, LongType currentSeq,
+    KvPositionArg vCurrentKvPosition, LongType currentSeq,
     const void* vAttnBias, void* vOutput, void* vAttentionScores, void* vAttentionLogits,
     LongType batch, LongType seqQ, LongType seqKV, LongType numQHeads, LongType headDim, LongType headsPerKvHead,
     double scale, bool isCausal,
@@ -13187,7 +13228,8 @@ void fusedGQADecodeQuantisedCuda(
     bool isCausal,
     int windowSize,
     NDArray* sparseBlockIndices,
-    int sparseBlockSize) {
+    int sparseBlockSize,
+    LongType currentKvPositionBatchStride) {
 
   // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
   // rather than being read as INT8.
@@ -13387,6 +13429,9 @@ void fusedGQADecodeQuantisedCuda(
                                                 static_cast<int>(seqKV), static_cast<int>(headDim),
                                                 static_cast<int>(query->sizeOfT()));
 
+  const KvPositionArg kvPosArg(
+      useCurrentWindow ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
+      currentKvPositionBatchStride);
   BUILD_DOUBLE_SELECTOR(dtype, biasType, fusedGQADecodeQuantisedLauncher,
                         (launchDims.x, launchDims.y, launchDims.z, context->getCudaStream(),
                          query->specialBuffer(),
@@ -13394,7 +13439,7 @@ void fusedGQADecodeQuantisedCuda(
                          quantValCache->specialBuffer(), inlineScales ? nullptr : valScaleCache->specialBuffer(),
                          useCurrentWindow ? currentKeyWindow->specialBuffer() : nullptr,
                          useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
-                         useCurrentWindow ? currentKvPosition : nullptr, currentSeq,
+                         kvPosArg, currentSeq,
                          hasBias ? attentionBias->specialBuffer() : nullptr, output->specialBuffer(),
                          scoresOut != nullptr ? scoresOut->specialBuffer() : nullptr,
                          logitsOut != nullptr ? logitsOut->specialBuffer() : nullptr,
@@ -13443,7 +13488,8 @@ void fusedGQAAttentionCudaWithScores(
     NDArray* currentKeyWindow,
     NDArray* currentValueWindow,
     const void* currentKvPosition,
-    int windowSize) {
+    int windowSize,
+    LongType currentKvPositionBatchStride) {
   auto stream = context->getCudaStream();
 
   const LongType batch = query->sizeAt(0);
@@ -13523,6 +13569,9 @@ void fusedGQAAttentionCudaWithScores(
   // Read the device pointer only after prepareSpecialUse has synced a host-only bias.
   if (hasBias) biasPtr = attentionBias->specialBuffer();
 
+  const KvPositionArg kvPosArg(
+      useCurrentWindow ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
+      currentKvPositionBatchStride);
   BUILD_DOUBLE_SELECTOR(
       query->dataType(), biasType, fusedGQAAttentionWithScores4DLauncher,
       (stream,
@@ -13531,7 +13580,7 @@ void fusedGQAAttentionCudaWithScores(
        value->specialBuffer(),
        useCurrentWindow ? currentKeyWindow->specialBuffer() : nullptr,
        useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
-       useCurrentWindow ? currentKvPosition : nullptr,
+       kvPosArg,
        currentSeq,
        biasPtr,
        output->specialBuffer(),
@@ -13633,7 +13682,7 @@ void attentionMaskExclusionBiasCuda(NDArray* maskInQueryType, LaunchContext* con
 template <typename T>
 SD_KERNEL void boundedWeightedValueSum4DKernel(
     const T* __restrict__ weights, const T* __restrict__ value, const T* __restrict__ currentValueWindow,
-    const LongType* __restrict__ currentKvPosition, LongType currentSeq, T* __restrict__ output,
+    KvPositionArg currentKvPosition, LongType currentSeq, T* __restrict__ output,
     LongType batch, LongType seqQ, LongType seqKV, LongType numQHeads, LongType numKvHeads, LongType headDim,
     LongType headsPerKvHead, bool isCausal, bool ownRowOnly, GQAAttentionStrides4D strides,
     // The device's kernel status record (execution/KernelStatusRecord.h)
@@ -13648,7 +13697,7 @@ SD_KERNEL void boundedWeightedValueSum4DKernel(
 
   // The shared cache-window rule (AttentionCacheWindow.h); boundedWeightedValueSumCuda hands
   // currentKvPosition only with a window.
-  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition, currentSeq, seqKV, seqQ);
+  const AttentionCacheWindow cacheWindow = attentionCacheWindow(currentKvPosition.atBatch(batchIdx), currentSeq, seqKV, seqQ);
   const LongType currentStart = cacheWindow.start;
   const bool validCurrentWindow = cacheWindow.readsWindow;
   const LongType queryPosition = cacheWindow.queryPosition(queryIdx);
@@ -13657,8 +13706,7 @@ SD_KERNEL void boundedWeightedValueSum4DKernel(
   const LongType ownRow = validCurrentWindow && queryIdx < currentSeq ? currentStart + queryIdx : -1;
   // A refused window (AttentionCacheWindow.h) attends no key (maxKV 0), so every row of this launch outputs zeros;
   // one thread records the refusal in the device's kernel status record for the next consumer.
-  if (cacheWindow.positionOutOfRange && status != nullptr && blockIdx.x == 0 && blockIdx.y == 0 &&
-      blockIdx.z == 0 && threadIdx.x == 0) {
+  if (cacheWindow.positionOutOfRange && status != nullptr && (currentKvPosition.batchStride != 0 || (blockIdx.x == 0 && blockIdx.y == 0 && blockIdx.z == 0)) && threadIdx.x == 0) {
     recordKernelStatus(status, KERNEL_STATUS_ATTENTION_WINDOW_VALUE_SUM, cacheWindow.requestedStart,
                        cacheWindow.startLimit);
   }
@@ -13689,7 +13737,7 @@ SD_KERNEL void boundedWeightedValueSum4DKernel(
 template <typename T>
 static void boundedWeightedValueSum4DLauncher(
     const cudaStream_t* stream, const void* weights, const void* value, const void* currentValueWindow,
-    const void* currentKvPosition, LongType currentSeq, void* output, LongType batch, LongType seqQ,
+    KvPositionArg currentKvPosition, LongType currentSeq, void* output, LongType batch, LongType seqQ,
     LongType seqKV, LongType numQHeads, LongType numKvHeads, LongType headDim, LongType headsPerKvHead,
     bool isCausal, bool ownRowOnly, GQAAttentionStrides4D strides, int32_t* status) {
   // The grid is structural, one block per (query row, head, batch), checked against the per-axis
@@ -13699,7 +13747,7 @@ static void boundedWeightedValueSum4DLauncher(
   dim3 grid(launchDims.x, static_cast<unsigned int>(numQHeads), static_cast<unsigned int>(batch));
   boundedWeightedValueSum4DKernel<T><<<grid, launchDims.y, launchDims.z, *stream>>>(
       reinterpret_cast<const T*>(weights), reinterpret_cast<const T*>(value),
-      reinterpret_cast<const T*>(currentValueWindow), reinterpret_cast<const LongType*>(currentKvPosition),
+      reinterpret_cast<const T*>(currentValueWindow), currentKvPosition,
       currentSeq, reinterpret_cast<T*>(output), batch, seqQ, seqKV, numQHeads, numKvHeads, headDim,
       headsPerKvHead, isCausal, ownRowOnly, strides, status);
   if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
@@ -13709,7 +13757,8 @@ static void boundedWeightedValueSum4DLauncher(
 
 void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* output, bool isCausal,
                                  LaunchContext* context, NDArray* currentValueWindow,
-                                 const void* currentKvPosition, bool ownRowOnly) {
+                                 const void* currentKvPosition, bool ownRowOnly,
+                                 LongType currentKvPositionBatchStride) {
   const LongType batch = output->sizeAt(0);
   const LongType seqQ = output->sizeAt(1);
   const LongType numQHeads = output->sizeAt(2);
@@ -13734,11 +13783,14 @@ void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArray* outp
   std::vector<NDArray*> inputs = {weights, value};
   if (useCurrentWindow) inputs.push_back(currentValueWindow);
   NDArray::prepareSpecialUse({output}, inputs);
+  const KvPositionArg kvPosArg(
+      useCurrentWindow ? reinterpret_cast<const LongType*>(currentKvPosition) : nullptr,
+      currentKvPositionBatchStride);
   BUILD_SINGLE_SELECTOR(
       output->dataType(), boundedWeightedValueSum4DLauncher,
       (context->getCudaStream(), weights->specialBuffer(), value->specialBuffer(),
        useCurrentWindow ? currentValueWindow->specialBuffer() : nullptr,
-       useCurrentWindow ? currentKvPosition : nullptr, currentSeq, output->specialBuffer(),
+       kvPosArg, currentSeq, output->specialBuffer(),
        batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, numQHeads / numKvHeads, isCausal, ownRowOnly, strides,
        kernelStatusDeviceWords(context)),
       SD_FLOAT_TYPES);
