@@ -70,12 +70,27 @@ static NDArray* moeWeightsAsAcc(NDArray* weights) {
     return weights->dataType() == accType ? nullptr : weights->cast(accType);
 }
 
+// Raw 16-bit bit-pattern extraction for half-width floating storage types so 128-bit uint4
+// vectorized stores preserve the exact conversion semantics of static_cast<T>(acc).
+template <typename T>
+SD_INLINE SD_DEVICE uint16_t moeHalfToRawBits(T v);
+
+template <>
+SD_INLINE SD_DEVICE uint16_t moeHalfToRawBits<bfloat16>(bfloat16 v) {
+    return v._data;
+}
+
+template <>
+SD_INLINE SD_DEVICE uint16_t moeHalfToRawBits<float16>(float16 v) {
+    return v.data.getX();
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Dense layout kernel  [T, topK, D]  →  [T, D]
 //
-// Grid:  (T) blocks, one block per token
-// Block: BLOCK_SIZE_MOE_WEIGHTED_SUM threads tiling over D
-// Shmem: topK AccT values for the weights of this token
+// Grid:  dim3(T, colTiles, 1) — disjoint column-tiled blocks per token (zero atomics)
+// Block: up to BLOCK_SIZE_MOE_WEIGHTED_SUM threads (32/64-thread tiles at small T for SM spread)
+// Shmem: 0 (router weights are warp-uniform per token and broadcast directly from L1)
 // ─────────────────────────────────────────────────────────────────────────────
 
 template <typename T>
@@ -97,18 +112,56 @@ static void moeWeightedSumDenseKernel(
 
     using AccT = typename AccType<T>::type;
 
-    const sd::LongType t = blockIdx.x;
+    const sd::LongType t = static_cast<sd::LongType>(blockIdx.x);
     if (t >= T_tokens) return;
 
-    // Load this token's topK weights into shared memory (AccT for accumulation precision)
-    extern __shared__ char sharedBuf[];
-    AccT* sWeights = reinterpret_cast<AccT*>(sharedBuf);
+    const AccT* wToken = weights + t * wStrideT;
+    const sd::LongType colIdx    = static_cast<sd::LongType>(blockIdx.y) * blockDim.x + threadIdx.x;
+    const sd::LongType colStride = static_cast<sd::LongType>(gridDim.y) * blockDim.x;
 
-    // Strided over the block: topK may exceed the block size.
-    for (sd::LongType k = threadIdx.x; k < topK; k += blockDim.x) {
-        sWeights[k] = weights[t * wStrideT + k * wStrideK];
+    // Vectorized 128-bit uint4 fast path for contiguous bfloat16/float16 rows
+    // (8 elements per 128-bit load/store; D and eoStrideK multiples of 8, 16-byte aligned).
+    if constexpr (std::is_same<T, bfloat16>::value || std::is_same<T, float16>::value) {
+        static_assert(sizeof(T) == 2, "Expected 16-bit half-precision storage type");
+        const T* eoToken = expertOutputs + t * eoStrideT;
+        T* outToken = output + t * outStrideT;
+        if (eoStrideD == 1 && outStrideD == 1 && (D & 7) == 0 && (eoStrideK & 7) == 0 &&
+            ((reinterpret_cast<uintptr_t>(eoToken) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(outToken) & 15u) == 0u)) {
+            const sd::LongType vecD = D >> 3;
+            const sd::LongType eoVecStrideK = eoStrideK >> 3;
+            const uint4* eoVec = reinterpret_cast<const uint4*>(eoToken);
+            uint4* outVec = reinterpret_cast<uint4*>(outToken);
+            for (sd::LongType v = colIdx; v < vecD; v += colStride) {
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+                float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+                #pragma unroll 4
+                for (sd::LongType k = 0; k < topK; k++) {
+                    const float wk = wToken[k * wStrideK];
+                    const uint4 packed = eoVec[k * eoVecStrideK + v];
+                    acc0 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x & 0xFFFFu)));
+                    acc1 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x >> 16)));
+                    acc2 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y & 0xFFFFu)));
+                    acc3 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y >> 16)));
+                    acc4 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z & 0xFFFFu)));
+                    acc5 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z >> 16)));
+                    acc6 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w & 0xFFFFu)));
+                    acc7 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w >> 16)));
+                }
+                uint4 res;
+                res.x = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc0))) |
+                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc1))) << 16);
+                res.y = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc2))) |
+                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc3))) << 16);
+                res.z = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc4))) |
+                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc5))) << 16);
+                res.w = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc6))) |
+                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc7))) << 16);
+                outVec[v] = res;
+            }
+            return;
+        }
     }
-    __syncthreads();
 
     // Vectorized 128-bit float4 fast path for contiguous float32 rows (D multiple of 4, 16-byte aligned).
     if constexpr (std::is_same<T, float>::value) {
@@ -121,10 +174,11 @@ static void moeWeightedSumDenseKernel(
             const sd::LongType eoVecStrideK = eoStrideK >> 2;
             const float4* eoVec = reinterpret_cast<const float4*>(eoToken);
             float4* outVec = reinterpret_cast<float4*>(outToken);
-            for (sd::LongType v = threadIdx.x; v < vecD; v += blockDim.x) {
+            for (sd::LongType v = colIdx; v < vecD; v += colStride) {
                 float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                #pragma unroll 4
                 for (sd::LongType k = 0; k < topK; k++) {
-                    const float wk = sWeights[k];
+                    const float wk = wToken[k * wStrideK];
                     const float4 e = eoVec[k * eoVecStrideK + v];
                     acc.x += wk * e.x;
                     acc.y += wk * e.y;
@@ -137,12 +191,38 @@ static void moeWeightedSumDenseKernel(
         }
     }
 
-    // Each thread handles a contiguous tile of D elements
-    for (sd::LongType d = threadIdx.x; d < D; d += blockDim.x) {
+    // Vectorized 128-bit double2 fast path for contiguous float64 rows (D even, 16-byte aligned).
+    if constexpr (std::is_same<T, double>::value) {
+        const T* eoToken = expertOutputs + t * eoStrideT;
+        T* outToken = output + t * outStrideT;
+        if (eoStrideD == 1 && outStrideD == 1 && (D & 1) == 0 && (eoStrideK & 1) == 0 &&
+            ((reinterpret_cast<uintptr_t>(eoToken) & 15u) == 0u) &&
+            ((reinterpret_cast<uintptr_t>(outToken) & 15u) == 0u)) {
+            const sd::LongType vecD = D >> 1;
+            const sd::LongType eoVecStrideK = eoStrideK >> 1;
+            const double2* eoVec = reinterpret_cast<const double2*>(eoToken);
+            double2* outVec = reinterpret_cast<double2*>(outToken);
+            for (sd::LongType v = colIdx; v < vecD; v += colStride) {
+                double2 acc = make_double2(0.0, 0.0);
+                #pragma unroll 4
+                for (sd::LongType k = 0; k < topK; k++) {
+                    const double wk = wToken[k * wStrideK];
+                    const double2 e = eoVec[k * eoVecStrideK + v];
+                    acc.x += wk * e.x;
+                    acc.y += wk * e.y;
+                }
+                outVec[v] = acc;
+            }
+            return;
+        }
+    }
+
+    // General scalar path: handles arbitrary strides, F-order, stepped, and unaligned views.
+    for (sd::LongType d = colIdx; d < D; d += colStride) {
         AccT acc = static_cast<AccT>(0);
         for (sd::LongType k = 0; k < topK; k++) {
             const T eoVal = expertOutputs[t * eoStrideT + k * eoStrideK + d * eoStrideD];
-            acc += sWeights[k] * static_cast<AccT>(eoVal);
+            acc += wToken[k * wStrideK] * static_cast<AccT>(eoVal);
         }
         output[t * outStrideT + d * outStrideD] = static_cast<T>(acc);
     }
@@ -159,8 +239,8 @@ static void moeWeightedSumDenseCuda_(sd::LaunchContext* context,
     const sd::LongType topK     = expertOutputs->sizeAt(1);
     const sd::LongType D        = expertOutputs->sizeAt(2);
 
-    // No token, nothing to write (a zero-block launch is an invalid configuration).
-    if (T_tokens == 0) return;
+    // No work to write (a zero-block launch is an invalid configuration).
+    if (T_tokens == 0 || D == 0) return;
 
     // The kernel reads the weights as AccT.
     NDArray* weightsOwned = moeWeightsAsAcc<AccT>(weights);
@@ -175,16 +255,52 @@ static void moeWeightedSumDenseCuda_(sd::LaunchContext* context,
     const sd::LongType outStrideT = output->strideAt(0);
     const sd::LongType outStrideD = output->strideAt(1);
 
-    const dim3 dims = getLaunchDims("moe_weighted_sum");
-    const int  blockSize  = static_cast<int>(dims.y);
-    // Shmem: topK AccT values for per-token weights
-    const size_t shmem = static_cast<size_t>(topK) * sizeof(AccT);
+    const dim3 dims         = getLaunchDims("moe_weighted_sum");
+    const int  maxBlockSize = dims.y > 0 ? static_cast<int>(dims.y) : 256;
+
+    // Estimate per-row vectorized work items so 2D column-tiling spreads decode batches across SMs
+    // without launching under-filled warps. The kernel independently verifies per-token 16B alignment.
+    constexpr int vecElems =
+        (std::is_same<T, bfloat16>::value || std::is_same<T, float16>::value) ? 8 :
+        std::is_same<T, float>::value ? 4 :
+        std::is_same<T, double>::value ? 2 : 1;
+    const bool vecRowShape = (vecElems > 1) && (eoStrideD == 1) && (outStrideD == 1) &&
+                             ((D % vecElems) == 0) && ((eoStrideK % vecElems) == 0);
+    const sd::LongType workItems = vecRowShape ? (D / vecElems) : D;
+
+    int launchBlockSize = maxBlockSize;
+    int colTiles = 1;
+    if (T_tokens <= 16 && workItems >= 128) {
+        const int tileBlock = ((workItems <= 512 && T_tokens <= 8) || (workItems <= 1024 && T_tokens <= 4))
+                                  ? (maxBlockSize < 32 ? maxBlockSize : 32)
+                                  : (maxBlockSize < 64 ? maxBlockSize : 64);
+        const int targetBlocks = 128;
+        const int maxTilesByTarget = (targetBlocks + static_cast<int>(T_tokens) - 1) / static_cast<int>(T_tokens);
+        const sd::LongType maxTilesByWork = workItems / tileBlock;
+        const sd::LongType bounded = maxTilesByWork < maxTilesByTarget ? maxTilesByWork : maxTilesByTarget;
+        const int chosen = static_cast<int>(bounded < 32 ? bounded : 32);
+        if (chosen > 1) {
+            colTiles = chosen;
+            launchBlockSize = tileBlock;
+        }
+    } else if (T_tokens <= 64 && workItems >= 512 && maxBlockSize >= 128) {
+        const int targetBlocks = 128;
+        const int maxTilesByTarget = (targetBlocks + static_cast<int>(T_tokens) - 1) / static_cast<int>(T_tokens);
+        const sd::LongType maxTilesByWork = workItems / maxBlockSize;
+        const sd::LongType bounded = maxTilesByWork < maxTilesByTarget ? maxTilesByWork : maxTilesByTarget;
+        const int chosen = static_cast<int>(bounded < 4 ? bounded : 4);
+        if (chosen > 1) {
+            colTiles = chosen;
+        }
+    }
+
+    const dim3 grid(static_cast<unsigned int>(T_tokens), static_cast<unsigned int>(colTiles), 1u);
 
     const T*    eoPtr  = expertOutputs->specialBufferasT<T>();
     const AccT* wPtr   = weightsAcc->specialBufferasT<AccT>();
     T*          outPtr = output->specialBufferasT<T>();
 
-    moeWeightedSumDenseKernel<T><<<(int)T_tokens, blockSize, shmem, *context->getCudaStream()>>>(
+    moeWeightedSumDenseKernel<T><<<grid, launchBlockSize, 0, *context->getCudaStream()>>>(
         eoPtr, wPtr, outPtr,
         T_tokens, topK, D,
         eoStrideT, eoStrideK, eoStrideD,

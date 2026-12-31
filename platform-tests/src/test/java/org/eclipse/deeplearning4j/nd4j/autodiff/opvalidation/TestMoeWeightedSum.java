@@ -25,13 +25,24 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.nd4j.autodiff.samediff.SDVariable;
+import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeWeightedSum;
+import org.nd4j.linalg.factory.Environment;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.factory.Nd4jBackend;
+import org.nd4j.linalg.indexing.NDArrayIndex;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -574,6 +585,310 @@ public class TestMoeWeightedSum extends BaseOpValidation {
         for (DataType eoType : eoTypes) {
             for (DataType wType : wTypes) {
                 checkMixedTypes(eoType, wType);
+            }
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Dense 2D column-tiling + 128-bit vectorization parity (all float types,
+    // aligned/unaligned, F-order, stepped views, caller-provided outputs)
+    // ──────────────────────────────────────────────────────────────────────────
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("MoeWeightedSum Dense - bit-exact parity across 2D column-tiled, vectorized, unaligned, and F-order layouts")
+    public void testDenseColumnTiledAndVectorizedParity(Nd4jBackend backend) {
+        DataType[] dtypes = {DataType.BFLOAT16, DataType.HALF, DataType.FLOAT, DataType.DOUBLE};
+        int[] tVals = {1, 3, 8, 16};
+        int[] topKVals = {2, 8};
+        int[] dVals = {1024, 1536, 2048, 4096, 1025, 2050};
+
+        for (DataType dt : dtypes) {
+            DataType wType = (dt == DataType.DOUBLE) ? DataType.DOUBLE : DataType.FLOAT;
+            for (int T : tVals) {
+                for (int topK : topKVals) {
+                    for (int D : dVals) {
+                        Nd4j.getRandom().setSeed(88001L + dt.ordinal() * 1000L + T * 37L + topK * 13L + D);
+                        INDArray eo = Nd4j.rand(DataType.FLOAT, T, topK, D).subi(0.5f).castTo(dt);
+                        INDArray w = Nd4j.rand(DataType.FLOAT, T, topK);
+                        w = w.div(w.sum(true, 1)).castTo(wType);
+
+                        // 1. Contiguous C-order (exercises 2D col-tiling + 128-bit vectorized path when aligned)
+                        INDArray outContig = Nd4j.create(dt, T, D);
+                        DynamicCustomOp opContig = DynamicCustomOp.builder("moe_weighted_sum")
+                            .addInputs(eo, w)
+                            .addOutputs(outContig)
+                            .addIntegerArguments(0)
+                            .build();
+                        Nd4j.exec(opContig);
+
+                        // 2. 1-element-shifted unaligned view with identical values (forces scalar fallback on GPU)
+                        INDArray eoPadded = Nd4j.zeros(dt, T, topK, D + 8);
+                        INDArray eoUnaligned = eoPadded.get(
+                            NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.interval(1, D + 1));
+                        eoUnaligned.assign(eo);
+
+                        INDArray outPadded = Nd4j.zeros(dt, T, D + 8);
+                        INDArray outUnaligned = outPadded.get(
+                            NDArrayIndex.all(), NDArrayIndex.interval(1, D + 1));
+                        DynamicCustomOp opUnaligned = DynamicCustomOp.builder("moe_weighted_sum")
+                            .addInputs(eoUnaligned, w)
+                            .addOutputs(outUnaligned)
+                            .addIntegerArguments(0)
+                            .build();
+                        Nd4j.exec(opUnaligned);
+
+                        // Contiguous vectorized/tiled output MUST be bit-identical to unaligned scalar output
+                        if (dt == DataType.DOUBLE) {
+                            double[] c = outContig.toDoubleVector();
+                            double[] u = outUnaligned.dup('c').toDoubleVector();
+                            for (int i = 0; i < c.length; i++) {
+                                assertEquals(Double.doubleToRawLongBits(u[i]), Double.doubleToRawLongBits(c[i]),
+                                    String.format("Bit mismatch DOUBLE T=%d topK=%d D=%d idx=%d scalar=%g vec=%g",
+                                        T, topK, D, i, u[i], c[i]));
+                            }
+                        } else {
+                            float[] c = outContig.castTo(DataType.FLOAT).toFloatVector();
+                            float[] u = outUnaligned.dup('c').castTo(DataType.FLOAT).toFloatVector();
+                            for (int i = 0; i < c.length; i++) {
+                                assertEquals(Float.floatToRawIntBits(u[i]), Float.floatToRawIntBits(c[i]),
+                                    String.format("Bit mismatch %s T=%d topK=%d D=%d idx=%d scalar=%g vec=%g",
+                                        dt, T, topK, D, i, u[i], c[i]));
+                            }
+                        }
+
+                        // 3. Independent host reference check on representative slices
+                        if (T <= 3 && (D == 1024 || D == 2048 || D == 1025)) {
+                            double[] eoD = eo.castTo(DataType.DOUBLE).toDoubleVector();
+                            double[] wD = w.castTo(DataType.DOUBLE).toDoubleVector();
+                            double[] gotD = outContig.castTo(DataType.DOUBLE).toDoubleVector();
+                            double tol = (dt == DataType.DOUBLE) ? 1e-12
+                                : (dt == DataType.FLOAT) ? 1e-5
+                                : (dt == DataType.HALF) ? 2e-3
+                                : 8e-3;
+                            for (int t = 0; t < T; t++) {
+                                for (int d = 0; d < D; d++) {
+                                    double ref = 0.0;
+                                    for (int k = 0; k < topK; k++) {
+                                        ref += wD[t * topK + k] * eoD[(t * topK + k) * D + d];
+                                    }
+                                    double allowed = tol * Math.max(1.0, Math.abs(ref));
+                                    assertEquals(ref, gotD[t * D + d], allowed,
+                                        String.format("Host ref mismatch %s T=%d topK=%d D=%d t=%d d=%d",
+                                            dt, T, topK, D, t, d));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. F-order and stepped views (strideD != 1)
+            final int T = 3, topK = 8, D = 2048;
+            Nd4j.getRandom().setSeed(99001L + dt.ordinal());
+            INDArray eoC = Nd4j.rand(DataType.FLOAT, T, topK, D).subi(0.5f).castTo(dt);
+            INDArray eoF = eoC.dup('f');
+            INDArray wC = Nd4j.rand(DataType.FLOAT, T, topK);
+            wC = wC.div(wC.sum(true, 1)).castTo(wType);
+
+            INDArray refC = Nd4j.exec(new MoeWeightedSum(eoC, wC))[0];
+            INDArray outF = Nd4j.create(dt, new long[]{T, D}, 'f');
+            DynamicCustomOp opF = DynamicCustomOp.builder("moe_weighted_sum")
+                .addInputs(eoF, wC)
+                .addOutputs(outF)
+                .addIntegerArguments(0)
+                .build();
+            Nd4j.exec(opF);
+
+            INDArray eoWide = Nd4j.zeros(dt, T, topK, D * 2);
+            INDArray eoStepped = eoWide.get(
+                NDArrayIndex.all(), NDArrayIndex.all(), NDArrayIndex.interval(0, 2, D * 2));
+            eoStepped.assign(eoC);
+            INDArray outStepped = Nd4j.exec(new MoeWeightedSum(eoStepped, wC))[0];
+
+            double[] rArr = refC.castTo(DataType.DOUBLE).toDoubleVector();
+            double[] fArr = outF.dup('c').castTo(DataType.DOUBLE).toDoubleVector();
+            double[] sArr = outStepped.castTo(DataType.DOUBLE).toDoubleVector();
+            for (int i = 0; i < rArr.length; i++) {
+                assertEquals(Double.doubleToRawLongBits(rArr[i]), Double.doubleToRawLongBits(fArr[i]),
+                    "F-order bit mismatch for " + dt + " idx=" + i);
+                assertEquals(Double.doubleToRawLongBits(rArr[i]), Double.doubleToRawLongBits(sArr[i]),
+                    "Stepped view bit mismatch for " + dt + " idx=" + i);
+            }
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Decode microbenchmark:
+    //   1) DSP CUDA-Graph replay of 64 native moe_weighted_sum ops (isolates
+    //      pure GPU kernel latency at decode T in {1, 3, 8} without JNI overhead)
+    //   2) Eager sustained bandwidth sweep (T in {64, 256, 512})
+    // ──────────────────────────────────────────────────────────────────────────
+
+    @ParameterizedTest
+    @MethodSource("org.nd4j.linalg.BaseNd4jTestWithBackends#configs")
+    @DisplayName("MoeWeightedSum Dense - decode latency and bandwidth microbenchmark")
+    public void testDenseDecodeMicrobenchmark(Nd4jBackend backend) {
+        final int topK = 8;
+        final int trials = 5;
+
+        // Global upfront JIT + GPU clock warmup so the first timed shape is not cold
+        {
+            INDArray warmEo = Nd4j.rand(DataType.FLOAT, 8, topK, 2048).castTo(DataType.BFLOAT16);
+            INDArray warmW = Nd4j.ones(DataType.FLOAT, 8, topK).divi(topK);
+            INDArray warmOut = Nd4j.create(DataType.BFLOAT16, 8, 2048);
+            DynamicCustomOp warmOp = DynamicCustomOp.builder("moe_weighted_sum")
+                .addInputs(warmEo, warmW)
+                .addOutputs(warmOut)
+                .addIntegerArguments(0)
+                .build();
+            for (int i = 0; i < 300; i++) {
+                Nd4j.exec(warmOp);
+            }
+            Nd4j.getExecutioner().commit();
+        }
+
+        // Part 1: CUDA Graph Replay of 64 native moe_weighted_sum ops (T in {1, 3, 8})
+        final String backendName = backend != null ? backend.getClass().getSimpleName().toLowerCase() : "";
+        final boolean isCuda = backendName.contains("cuda") || backendName.contains("cublas");
+        if (isCuda) {
+            final int graphOps = 128;
+            final int graphWarmup = 10;   // enough executions to reach DSP REPLAYING
+            final int graphIters = 50;    // 6,400 kernel launches per trial
+            DataType[] graphDtypes = {DataType.BFLOAT16, DataType.HALF, DataType.FLOAT};
+            int[][] graphShapes = {
+                {1, 2048}, {3, 2048}, {8, 2048},
+                {1, 4096}, {3, 4096}, {8, 4096},
+                {1, 7168}, {3, 7168}, {8, 7168}
+            };
+
+            Environment env = Nd4j.getEnvironment();
+            boolean prevSkipTriton = env.tritonSkipKernels();
+            env.setTritonSkipKernels(true);
+            try {
+                for (DataType dt : graphDtypes) {
+                    final long elemBytes = dt.width();
+                    for (int[] shape : graphShapes) {
+                        final int T = shape[0];
+                        final int D = shape[1];
+                        Nd4j.getRandom().setSeed(5150L + dt.ordinal() * 100L + T * 10L + D);
+
+                        SameDiff sd = SameDiff.create();
+                        sd.setDspAutoCompileEnabled(true);
+                        sd.setDspNativeAutoCompileEnabled(true);
+
+                        SDVariable[] eoVars = new SDVariable[4];
+                        Map<String, INDArray> feeds = new LinkedHashMap<>();
+                        for (int b = 0; b < 4; b++) {
+                            String name = "eo_" + b;
+                            eoVars[b] = sd.placeHolder(name, dt, T, topK, D);
+                            feeds.put(name, Nd4j.rand(DataType.FLOAT, T, topK, D).subi(0.5f).castTo(dt));
+                        }
+                        SDVariable wVar = sd.placeHolder("w", DataType.FLOAT, T, topK);
+                        INDArray wArr = Nd4j.rand(DataType.FLOAT, T, topK);
+                        wArr = wArr.div(wArr.sum(true, 1));
+                        feeds.put("w", wArr);
+
+                        SDVariable[] opOuts = new SDVariable[graphOps];
+                        for (int opIdx = 0; opIdx < graphOps; opIdx++) {
+                            MoeWeightedSum mws = new MoeWeightedSum(sd, eoVars[opIdx & 3], wVar);
+                            opOuts[opIdx] = mws.outputVariable();
+                        }
+                        // Single variadic mergeAdd keeps all 128 ops live while copying only 1 output tensor
+                        SDVariable merged = sd.math().mergeAdd("merged_out", opOuts);
+                        List<String> outNames = List.of(merged.name());
+
+                        Map<String, INDArray> lastRes = null;
+                        for (int i = 0; i < graphWarmup; i++) {
+                            lastRes = sd.output(feeds, outNames);
+                        }
+                        Nd4j.getExecutioner().commit();
+
+                        double[] trialUs = new double[trials];
+                        for (int tr = 0; tr < trials; tr++) {
+                            long t0 = System.nanoTime();
+                            for (int i = 0; i < graphIters; i++) {
+                                lastRes = sd.output(feeds, outNames);
+                            }
+                            Nd4j.getExecutioner().commit();
+                            long t1 = System.nanoTime();
+                            trialUs[tr] = (t1 - t0) / (1000.0 * graphIters * graphOps);
+                        }
+                        Arrays.sort(trialUs);
+                        double medianUs = trialUs[trials / 2];
+                        double bytes = (double) T * topK * D * elemBytes + (double) T * topK * 4.0
+                            + (double) T * D * elemBytes;
+                        double effGBs = bytes / (medianUs * 1e3);
+
+                        System.out.printf(
+                            "MOE_GRAPH_BENCH dtype=%s T=%d topK=%d D=%d median_us_per_op=%.3f eff_GBs=%.2f%n",
+                            dt, T, topK, D, medianUs, effGBs);
+
+                        INDArray sampleOut = lastRes.get("merged_out");
+                        double sumAbs = sampleOut.castTo(DataType.DOUBLE).norm1Number().doubleValue();
+                        assertTrue(Double.isFinite(sumAbs) && sumAbs > 0.0,
+                            "Graph bench output must be finite and non-zero");
+                        sd.close();
+                    }
+                }
+            } finally {
+                env.setTritonSkipKernels(prevSkipTriton);
+            }
+        }
+
+        // Part 2: Eager sustained DRAM bandwidth sweep (exceeds 72 MB L2 on RTX 4090)
+        final int warmupIters = 20;
+        final int benchIters = 50;
+        DataType[] dtypes = {DataType.BFLOAT16, DataType.HALF, DataType.FLOAT};
+        int[][] shapes = {
+            {512, 4096}, {1024, 4096}, {2048, 4096}
+        };
+
+        for (DataType dt : dtypes) {
+            final long elemBytes = dt.width();
+            for (int[] shape : shapes) {
+                final int T = shape[0];
+                final int D = shape[1];
+                Nd4j.getRandom().setSeed(4242L + dt.ordinal() * 100L + T * 10L + D);
+
+                INDArray eo = Nd4j.rand(DataType.FLOAT, T, topK, D).subi(0.5f).castTo(dt);
+                INDArray w = Nd4j.rand(DataType.FLOAT, T, topK);
+                w = w.div(w.sum(true, 1));
+                INDArray out = Nd4j.create(dt, T, D);
+
+                DynamicCustomOp op = DynamicCustomOp.builder("moe_weighted_sum")
+                    .addInputs(eo, w)
+                    .addOutputs(out)
+                    .addIntegerArguments(0)
+                    .build();
+
+                for (int i = 0; i < warmupIters; i++) {
+                    Nd4j.exec(op);
+                }
+                Nd4j.getExecutioner().commit();
+
+                double[] trialUs = new double[trials];
+                for (int tr = 0; tr < trials; tr++) {
+                    long t0 = System.nanoTime();
+                    for (int i = 0; i < benchIters; i++) {
+                        Nd4j.exec(op);
+                    }
+                    Nd4j.getExecutioner().commit();
+                    long t1 = System.nanoTime();
+                    trialUs[tr] = (t1 - t0) / (1000.0 * benchIters);
+                }
+                Arrays.sort(trialUs);
+                double medianUs = trialUs[trials / 2];
+                double bytes = (double) T * topK * D * elemBytes + (double) T * topK * 4.0
+                    + (double) T * D * elemBytes;
+                double effGBs = bytes / (medianUs * 1e3);
+
+                System.out.printf("MOE_EAGER_BENCH dtype=%s T=%d topK=%d D=%d median_us=%.3f eff_GBs=%.2f%n",
+                    dt, T, topK, D, medianUs, effGBs);
+
+                double sumAbs = out.castTo(DataType.DOUBLE).norm1Number().doubleValue();
+                assertTrue(Double.isFinite(sumAbs) && sumAbs > 0.0,
+                    "Benchmark output must be finite and non-zero for " + dt + " T=" + T + " D=" + D);
             }
         }
     }
