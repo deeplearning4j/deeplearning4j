@@ -29,8 +29,10 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -113,6 +115,27 @@ public class Where extends DynamicCustomOp {
             //TODO allow this to be configured
             return Collections.singletonList(DataType.LONG);
         }
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> i_v) {
+        if (args().length == 1) {
+            return Collections.singletonList(sameDiff.zerosLike(arg(0)));
+        }
+        Preconditions.checkState(args().length == 3,
+                "Where.doDiff expects 1 or 3 inputs, got %s", args().length);
+        SDVariable cond = arg(0);
+        SDVariable x = arg(1);
+        SDVariable y = arg(2);
+        SDVariable grad = i_v.get(0);
+        SDVariable zeros = sameDiff.zerosLike(grad);
+        SDVariable gradXFull = sameDiff.where(grad, zeros, cond);
+        SDVariable gradYFull = sameDiff.where(zeros, grad, cond);
+        SDVariable xShape = x.dataType() == grad.dataType() ? x : x.castTo(grad.dataType());
+        SDVariable yShape = y.dataType() == grad.dataType() ? y : y.castTo(grad.dataType());
+        SDVariable gradX = new AddBpOp(sameDiff, xShape, gradXFull, gradXFull).outputVariables()[0];
+        SDVariable gradY = new AddBpOp(sameDiff, yShape, gradYFull, gradYFull).outputVariables()[0];
+        return Arrays.asList(sameDiff.zerosLike(cond), gradX, gradY);
     }
 
     @Override
