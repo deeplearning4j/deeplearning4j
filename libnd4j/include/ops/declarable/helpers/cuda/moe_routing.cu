@@ -8616,13 +8616,28 @@ SD_DEVICE SD_INLINE float dsaOrderedToFloat(uint32_t u) {
     return __uint_as_float(bits);
 }
 
+struct MoeIndexArg {
+    const void* buf;
+    bool isInt64;
+    LongType batchStride;
+
+    SD_DEVICE SD_INLINE LongType load(LongType b) const {
+        return moeLoadIndex(buf, isInt64, b * batchStride);
+    }
+};
+
+static inline MoeIndexArg makeMoeIndexArg(NDArray* arr, LongType B) {
+    const bool isInt64 = (arr->dataType() == DataType::INT64);
+    const LongType batchStride = (arr->lengthOf() > 1 && arr->lengthOf() >= B) ? arr->strideAt(0) : 0LL;
+    return MoeIndexArg{arr->specialBuffer(), isInt64, batchStride};
+}
+
 SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheKernel(
     const void* __restrict__ pastBuf, int pastTypeCode,
     const void* __restrict__ idxKBuf, int kTypeCode,
-    const void* __restrict__ cachePosBuf, bool posIsInt64,
+    MoeIndexArg cachePosArg,
     void* __restrict__ outBuf, int outTypeCode,
     LongType B, LongType Tq, LongType Tk, LongType Didx) {
-    const LongType cachePos = moeLoadIndex(cachePosBuf, posIsInt64, 0);
     const LongType total = B * Tk * Didx;
     const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
@@ -8631,6 +8646,7 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheKernel(
         const LongType bk = i / Didx;
         const LongType k = bk % Tk;
         const LongType b = bk / Tk;
+        const LongType cachePos = cachePosArg.load(b);
         float val;
         if (k >= cachePos && k < cachePos + Tq) {
             val = moeLoadFloat(idxKBuf, kTypeCode, ((b * Tq + (k - cachePos)) * Didx) + d);
@@ -8645,14 +8661,14 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheKernel(
 // updates ONLY the B * Tq * Didx newly written rows at [cachePos .. cachePos + Tq).
 SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheInPlaceKernel(
     const void* __restrict__ idxKBuf, int kTypeCode,
-    const void* __restrict__ cachePosBuf, bool posIsInt64,
+    MoeIndexArg cachePosArg,
     void* __restrict__ outBuf, int outTypeCode,
     LongType B, LongType Tq, LongType Tk, LongType Didx) {
-    const LongType cachePos = moeLoadIndex(cachePosBuf, posIsInt64, 0);
     const LongType totalNew = B * Tq * Didx;
     const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
     if (B == 1 && Tq == 1) {
+        const LongType cachePos = cachePosArg.load(0);
         if (cachePos < 0 || cachePos >= Tk) return;
         const LongType baseOut = cachePos * Didx;
         for (LongType d = start; d < Didx; d += step) {
@@ -8665,7 +8681,7 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheInPlaceKernel(
         const LongType bt = i / Didx;
         const LongType t = bt % Tq;
         const LongType b = bt / Tq;
-        const LongType k = cachePos + t;
+        const LongType k = cachePosArg.load(b) + t;
         if (k >= 0 && k < Tk) {
             moeStoreFloat(outBuf, outTypeCode, ((b * Tk + k) * Didx) + d, moeLoadFloat(idxKBuf, kTypeCode, i));
         }
@@ -8677,14 +8693,14 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheInPlaceKernel(
 SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheVec128Kernel(
     const uint4* __restrict__ pastVec,
     const uint4* __restrict__ idxKVec,
-    const void* __restrict__ cachePosBuf, bool posIsInt64,
+    MoeIndexArg cachePosArg,
     uint4* __restrict__ outVec,
     LongType B, LongType Tq, LongType Tk, LongType dVec, int dShift) {
-    const LongType cachePos = moeLoadIndex(cachePosBuf, posIsInt64, 0);
     const LongType totalVec = B * Tk * dVec;
     const LongType start = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
     const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
     if (B == 1 && dShift >= 0) {
+        const LongType cachePos = cachePosArg.load(0);
         const LongType dMask = (1LL << dShift) - 1LL;
         for (LongType i = start; i < totalVec; i += step) {
             const LongType k = i >> dShift;
@@ -8703,6 +8719,7 @@ SD_KERNEL __launch_bounds__(256, 4) void dsaUpdateQsaKCacheVec128Kernel(
         const LongType bk = (dShift >= 0) ? (i >> dShift) : (i / dVec);
         const LongType k = (B == 1) ? bk : (bk % Tk);
         const LongType b = (B == 1) ? 0LL : (bk / Tk);
+        const LongType cachePos = cachePosArg.load(b);
         if (k >= cachePos && k < cachePos + Tq) {
             outVec[i] = __ldg(idxKVec + (((b * Tq + (k - cachePos)) * dVec) + d));
         } else {
