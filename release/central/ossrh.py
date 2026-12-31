@@ -1209,11 +1209,10 @@ def main():
     elif args.action == "publish-validated":
         if not args.deployment_id:
             parser.error("publish-validated requires --deployment-id (single ID or comma-separated list)")
-        wait_override = int(os.environ.get("STAGING_WAIT_SECONDS", "") or 0)
         publish_validated_deployments(
             args.deployment_id,
             args.receipt,
-            wait_seconds=args.wait_seconds if "--wait-seconds" in sys.argv else wait_override,
+            wait_seconds=args.wait_seconds,
             summary_path=args.summary_markdown or None,
         )
     else:
