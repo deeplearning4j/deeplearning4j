@@ -566,6 +566,59 @@ class OpenStagingTests(unittest.TestCase):
             self.assertFalse(calls[0][1]["data"]["autoDropAfterRelease"])
             self.assertEqual("close", result["action"])
 
+    def test_sign_repository_signs_and_checksums_zip_classifier_artifacts(self):
+        from release.central import repository as image
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdx_dir = root / "org/eclipse/deeplearning4j/sdx-aot/1.0.0-rewrite-alpha"
+            sdx_dir.mkdir(parents=True)
+            android_zip = sdx_dir / "sdx-aot-1.0.0-rewrite-alpha-android-arm64.zip"
+            ios_zip = sdx_dir / "sdx-aot-1.0.0-rewrite-alpha-ios-arm64-metal-xcframework.zip"
+            android_zip.write_bytes(b"android-zip-payload")
+            ios_zip.write_bytes(b"ios-zip-payload")
+
+            def fake_gpg(command, **kwargs):
+                out_index = command.index("--output") + 1
+                Path(command[out_index]).write_text("fake-gpg-signature\n", encoding="ascii")
+
+            with mock.patch.object(image.subprocess, "run", side_effect=fake_gpg):
+                image.sign_repository(root, allow_classifier_only=True)
+
+            for artifact in (android_zip, ios_zip):
+                sig = Path(str(artifact) + ".asc")
+                self.assertTrue(sig.is_file(), f"missing signature for {artifact.name}")
+                for ext in (".md5", ".sha1", ".sha256", ".sha512"):
+                    self.assertTrue(Path(str(artifact) + ext).is_file(), f"missing {ext} for {artifact.name}")
+                    self.assertTrue(Path(str(sig) + ext).is_file(), f"missing {ext} for {sig.name}")
+
+    def test_sign_repository_rejects_unsigned_unknown_artifact_suffix(self):
+        from release.central import repository as image
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            comp = root / "org/eclipse/deeplearning4j/sdx-aot/1.0.0-rewrite-alpha"
+            comp.mkdir(parents=True)
+            pom = comp / "sdx-aot-1.0.0-rewrite-alpha.pom"
+            pom.write_text(
+                "<project><groupId>org.eclipse.deeplearning4j</groupId>"
+                "<artifactId>sdx-aot</artifactId><version>1.0.0-rewrite-alpha</version>"
+                "<packaging>pom</packaging><name>sdx-aot</name><description>d</description>"
+                "<url>https://example.org</url><scm><connection>c</connection>"
+                "<developerConnection>d</developerConnection><url>u</url></scm>"
+                "<licenses><license><name>Apache</name><url>https://apache.org</url></license></licenses>"
+                "<developers><developer><id>dev</id><name>Dev</name></developer></developers></project>",
+                encoding="utf-8",
+            )
+            unknown = comp / "sdx-aot-1.0.0-rewrite-alpha-linux.tgz"
+            unknown.write_bytes(b"unknown-archive")
+
+            def fake_gpg(command, **kwargs):
+                out_index = command.index("--output") + 1
+                Path(command[out_index]).write_text("fake-gpg-signature\n", encoding="ascii")
+
+            with mock.patch.object(image.subprocess, "run", side_effect=fake_gpg):
+                with self.assertRaisesRegex(ValueError, "Unsigned or unchecksummed release artifacts"):
+                    image.sign_repository(root)
+
 
 if __name__ == "__main__":
     unittest.main()

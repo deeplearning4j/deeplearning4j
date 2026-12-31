@@ -67,6 +67,8 @@ class StageReleaseTests(unittest.TestCase):
             plan = stage_release.load_plan(plan_path)
             self.assertIn("vulkan-tpu-hexagon", plan["lanes"])
             self.assertIn("sdx-aot", plan["lanes"])
+            self.assertIn("nd4j-sdx", plan["lanes"])
+            self.assertEqual(2, len(plan["lanes"]["sdx-aot"]["steps"]))
             self.assertEqual("52511530600,52511535233", plan["lanes"]["vulkan-tpu-hexagon"]["steps"][0]["sourceRunId"])
 
             # Bind existing OPEN repo to update/top-up a lane

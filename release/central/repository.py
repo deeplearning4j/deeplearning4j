@@ -26,7 +26,7 @@ import zlib
 from pathlib import Path
 from typing import Iterable
 
-PRIMARY_SUFFIXES = (".pom", ".jar", ".aar", ".war", ".module")
+PRIMARY_SUFFIXES = (".pom", ".jar", ".aar", ".war", ".zip", ".module")
 CHECKSUMS = {"md5": hashlib.md5, "sha1": hashlib.sha1, "sha256": hashlib.sha256, "sha512": hashlib.sha512}  # nosec: Central requires MD5/SHA1 metadata
 MAX_BUNDLE_BYTES = 1_000_000_000
 MAX_CENTRAL_ARTIFACT_BYTES = 995_000_000
@@ -922,7 +922,7 @@ def verify(
             raise ValueError(f"component is missing its POM: {directory.relative_to(repository)}")
         jars = [path for path in files if path.suffix == ".jar"]
         non_metadata_jars = [path for path in jars if not path.name.endswith(("-sources.jar", "-javadoc.jar"))]
-        if jars and not non_metadata_jars and not suffixes.intersection({".aar", ".war"}):
+        if jars and not non_metadata_jars and not suffixes.intersection({".aar", ".war", ".zip"}):
             raise ValueError(f"component has no main/classifier archive: {directory.relative_to(repository)}")
 
 
@@ -1308,6 +1308,24 @@ def sign_repository(
             input_bytes = (passphrase + "\n").encode()
         subprocess.run([*command, str(path)], input=input_bytes, check=True)
         write_checksums([path, signature])
+    sidecar_suffixes = (".asc", ".md5", ".sha1", ".sha256", ".sha512")
+    unsigned: list[str] = []
+    for path in repository_files(repository):
+        if path.name == "maven-metadata.xml" or path.name.startswith("maven-metadata.xml."):
+            continue
+        if path.name.endswith(sidecar_suffixes):
+            continue
+        missing = [
+            ext for ext in (".asc", ".md5", ".sha1")
+            if not Path(str(path) + ext).is_file()
+        ]
+        if missing:
+            unsigned.append(f"{path.relative_to(repository)} (missing {', '.join(missing)})")
+    if unsigned:
+        raise ValueError(
+            "Unsigned or unchecksummed release artifacts found after signing:\n"
+            + "\n".join(unsigned)
+        )
 
 
 def sign_bundle(repository: Path, output: Path, gpg_executable: str = "gpg") -> None:
