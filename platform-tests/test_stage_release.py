@@ -229,7 +229,7 @@ class StageReleaseTests(unittest.TestCase):
             self.assertEqual("completed", after["steps"][1]["status"])
             self.assertEqual(584.10, after["steps"][1]["uploadedMb"])
 
-    def test_publish_validated_triggers_only_validated_lanes_and_updates_plan(self):
+    def test_publish_validated_triggers_only_validated_lanes_in_batches_and_updates_plan(self):
         with tempfile.TemporaryDirectory() as tmp:
             plan_path = Path(tmp) / "plan.json"
             plan = stage_release.build_default_plan("1.0.0-rewrite-alpha", "ag_new_release_updates_2")
@@ -237,6 +237,10 @@ class StageReleaseTests(unittest.TestCase):
             plan["lanes"]["java"]["portalState"] = "PUBLISHED"
             plan["lanes"]["cuda-13.5"]["portalDeploymentId"] = "dep-135"
             plan["lanes"]["cuda-13.5"]["portalState"] = "VALIDATED"
+            plan["lanes"]["sdx-aot"]["portalDeploymentId"] = "dep-sdx"
+            plan["lanes"]["sdx-aot"]["portalState"] = "VALIDATED"
+            plan["lanes"]["nd4j-sdx"]["portalDeploymentId"] = "dep-nd4j-sdx"
+            plan["lanes"]["nd4j-sdx"]["portalState"] = "VALIDATED"
             stage_release.save_plan(plan_path, plan)
 
             runner = FakeGitHubRunner(
@@ -244,23 +248,44 @@ class StageReleaseTests(unittest.TestCase):
                     1001: {
                         "action": "publish-validated",
                         "deployments": [
-                            {"deploymentId": "dep-135", "action": "published", "preState": "VALIDATED", "postState": "PUBLISHING"}
+                            {"deploymentId": "dep-135", "action": "published", "preState": "VALIDATED", "postState": "PUBLISHED"},
+                            {"deploymentId": "dep-sdx", "action": "published", "preState": "VALIDATED", "postState": "PUBLISHED"},
                         ],
-                    }
+                    },
+                    1002: {
+                        "action": "publish-validated",
+                        "deployments": [
+                            {"deploymentId": "dep-nd4j-sdx", "action": "published", "preState": "VALIDATED", "postState": "PUBLISHED"},
+                        ],
+                    },
                 }
             )
             rc = stage_release.main(
-                ["publish-validated", "--plan", str(plan_path), "--lane", "java", "--lane", "cuda-13.5"],
+                [
+                    "publish-validated",
+                    "--plan", str(plan_path),
+                    "--lane", "java",
+                    "--lane", "cuda-13.5",
+                    "--lane", "sdx-aot",
+                    "--lane", "nd4j-sdx",
+                    "--batch-size", "2",
+                    "--wait-seconds", "600",
+                ],
                 runner=runner,
             )
             self.assertEqual(0, rc)
-            self.assertEqual(1, len(runner.dispatched))
-            cmd_text = " ".join(runner.dispatched[0][1])
-            self.assertIn('"action":"publish-validated"', cmd_text)
-            self.assertIn('"deploymentId":"dep-135"', cmd_text)
-            self.assertNotIn("dep-java", cmd_text)
+            self.assertEqual(2, len(runner.dispatched))
+            cmd1 = " ".join(runner.dispatched[0][1])
+            cmd2 = " ".join(runner.dispatched[1][1])
+            self.assertIn('"action":"publish-validated"', cmd1)
+            self.assertIn('"deploymentId":"dep-135,dep-sdx"', cmd1)
+            self.assertIn('"waitSeconds":600', cmd1)
+            self.assertIn('"deploymentId":"dep-nd4j-sdx"', cmd2)
+            self.assertNotIn("dep-java", cmd1 + cmd2)
             after = stage_release.load_plan(plan_path)
-            self.assertEqual("PUBLISHING", after["lanes"]["cuda-13.5"]["portalState"])
+            self.assertEqual("PUBLISHED", after["lanes"]["cuda-13.5"]["portalState"])
+            self.assertEqual("PUBLISHED", after["lanes"]["sdx-aot"]["portalState"])
+            self.assertEqual("PUBLISHED", after["lanes"]["nd4j-sdx"]["portalState"])
 
 
 if __name__ == "__main__":

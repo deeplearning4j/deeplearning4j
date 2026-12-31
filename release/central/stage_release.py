@@ -1123,10 +1123,17 @@ def cmd_publish_validated(
     lanes: list[str],
     runner: GitHubRunner,
     *,
-    wait_seconds: int = 0,
+    batch_size: int = 2,
+    wait_seconds: int = 900,
     dry_run: bool = False,
 ) -> None:
-    """Trigger publishing on Central Portal for explicitly VALIDATED deployments in the plan."""
+    """Trigger publishing on Central Portal for explicitly VALIDATED deployments in small batches.
+
+    Defaults to batch_size=2 with wait_seconds=900 so multi-GB releases drain cleanly
+    through Sonatype's per-namespace publish queue instead of bursting dozens of GB at once.
+    """
+    if batch_size < 0:
+        raise ValueError(f"batch_size must be >= 0 (0 means all in one batch), got {batch_size}")
     targets: list[tuple[str, str]] = []
     for lane_name in lanes:
         lane = plan["lanes"][lane_name]
@@ -1144,42 +1151,48 @@ def cmd_publish_validated(
         _log("publish-validated", "No unpublished VALIDATED deployments found in selected lane(s).")
         return
 
-    dep_ids_csv = ",".join(dep_id for _, dep_id in targets)
-    staging = {
-        "action": "publish-validated",
-        "stagingProfileId": plan["stagingProfileId"],
-        "deploymentId": dep_ids_csv,
-        "waitSeconds": wait_seconds,
-    }
-    cmd = [
-        "gh", "workflow", "run", plan["workflow"],
-        "--ref", plan["ref"],
-        "-f", f"releaseVersion={plan['releaseVersion']}",
-        "-f", "deployToReleaseStaging=1",
-        "-f", f"dryRun={'true' if dry_run else 'false'}",
-        "-f", f"staging={json.dumps(staging, separators=(',', ':'))}",
-    ]
-    if dry_run:
-        _log("dry-run", f"publish-validated ({len(targets)} lane(s)): {' '.join(cmd)}")
-        return
+    step = len(targets) if batch_size == 0 else batch_size
+    batches = [targets[i : i + step] for i in range(0, len(targets), step)]
+    for batch_idx, batch in enumerate(batches, 1):
+        dep_ids_csv = ",".join(dep_id for _, dep_id in batch)
+        staging = {
+            "action": "publish-validated",
+            "stagingProfileId": plan["stagingProfileId"],
+            "deploymentId": dep_ids_csv,
+            "waitSeconds": wait_seconds,
+        }
+        cmd = [
+            "gh", "workflow", "run", plan["workflow"],
+            "--ref", plan["ref"],
+            "-f", f"releaseVersion={plan['releaseVersion']}",
+            "-f", "deployToReleaseStaging=1",
+            "-f", f"dryRun={'true' if dry_run else 'false'}",
+            "-f", f"staging={json.dumps(staging, separators=(',', ':'))}",
+        ]
+        if dry_run:
+            _log("dry-run", f"publish-validated batch {batch_idx}/{len(batches)} ({len(batch)} lane(s)): {' '.join(cmd)}")
+            continue
 
-    run_id = runner.dispatch_and_locate(cmd, plan["workflow"], plan["ref"])
-    _log("publish-validated", f"Dispatched publish-validated for {len(targets)} deployment(s) -> run {run_id}")
-    conclusion = runner.watch_run(run_id, interval=15)
-    if conclusion != "success":
-        raise RuntimeError(f"publish-validated failed (run {run_id}, conclusion={conclusion})")
-    receipt = runner.download_open_staging_receipt(run_id)
-    by_dep = {
-        item.get("deploymentId"): item
-        for item in receipt.get("deployments", [])
-        if isinstance(item, dict) and item.get("deploymentId")
-    }
-    for lane_name, dep_id in targets:
-        item = by_dep.get(dep_id)
-        if item and item.get("postState"):
-            plan["lanes"][lane_name]["portalState"] = item["postState"]
-            _log("publish-validated", f"Lane '{lane_name}' ({dep_id}) -> {item['postState']} (action={item.get('action')})")
-    save_plan(plan_path, plan)
+        run_id = runner.dispatch_and_locate(cmd, plan["workflow"], plan["ref"])
+        _log(
+            "publish-validated",
+            f"Dispatched batch {batch_idx}/{len(batches)} ({len(batch)} deployment(s), waitSeconds={wait_seconds}) -> run {run_id}",
+        )
+        conclusion = runner.watch_run(run_id, interval=15)
+        if conclusion != "success":
+            raise RuntimeError(f"publish-validated batch {batch_idx}/{len(batches)} failed (run {run_id}, conclusion={conclusion})")
+        receipt = runner.download_open_staging_receipt(run_id)
+        by_dep = {
+            item.get("deploymentId"): item
+            for item in receipt.get("deployments", [])
+            if isinstance(item, dict) and item.get("deploymentId")
+        }
+        for lane_name, dep_id in batch:
+            item = by_dep.get(dep_id)
+            if item and item.get("postState"):
+                plan["lanes"][lane_name]["portalState"] = item["postState"]
+                _log("publish-validated", f"Lane '{lane_name}' ({dep_id}) -> {item['postState']} (action={item.get('action')})")
+        save_plan(plan_path, plan)
 
 
 def render_plan_table(plan: dict[str, Any]) -> str:
@@ -1248,10 +1261,11 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
     p_sp.add_argument("--allow-incomplete", action="store_true")
     p_sp.add_argument("--dry-run", action="store_true")
 
-    p_pv = sub.add_parser("publish-validated", help="Explicitly publish VALIDATED Central Portal deployments in the plan")
+    p_pv = sub.add_parser("publish-validated", help="Explicitly publish VALIDATED Central Portal deployments in small batches")
     p_pv.add_argument("--plan", type=Path, required=True)
     p_pv.add_argument("--lane", action="append", dest="lanes")
-    p_pv.add_argument("--wait-seconds", type=int, default=0)
+    p_pv.add_argument("--batch-size", type=int, default=2, help="Max deployments published per batch (default 2; 0 = all at once)")
+    p_pv.add_argument("--wait-seconds", type=int, default=900, help="Wait up to N seconds for each batch to reach PUBLISHED before starting next")
     p_pv.add_argument("--dry-run", action="store_true")
 
     p_run = sub.add_parser("run", help="End-to-end open -> upload -> stage-portal across selected lanes")
@@ -1357,6 +1371,7 @@ def main(argv: list[str] | None = None, runner: GitHubRunner | None = None) -> i
             plan,
             selected,
             gh,
+            batch_size=args.batch_size,
             wait_seconds=args.wait_seconds,
             dry_run=args.dry_run,
         )
