@@ -30,8 +30,12 @@ import org.eclipse.deeplearning4j.llm.generation.PleNgramHasher;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.CustomOp;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.factory.Nd4j;
@@ -144,6 +148,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     private final boolean hasActualSeqLen;
     private final boolean hasCausalMask;
     private final boolean hasRecurrentCommit;
+    private final boolean hasInPlaceGdnCommit;
     private final boolean elideCausalMask;
     private final DataType maskDtype;
     private final boolean quantizedKv;
@@ -151,9 +156,105 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     private final Map<String, long[]> kvPlaceholderOriginalShapes;
     private final ModelIOConfig.KVCacheNames kvInputs;
     private final List<RecurrentSlotSpec> recurrentSpecs;
+    private final String[] cachedRequestedOutputs;
     private final PleNgramHasher pleHasher;
     private final boolean perBatchPositionsEnabled;
     private final long estimatedBytesPerSlot;
+
+    /** Stable-address per-bucket decode feed tensors so frozen DSP CUDA graphs replay with zero rebinding. */
+    private static final class HybridBucketFeeds implements AutoCloseable {
+        final int batchSize;
+        final boolean rank1Positions;
+        final INDArray inputIds;
+        final INDArray posOffset;
+        final INDArray cachePos;
+        final INDArray actualSeqLen;
+        final INDArray pleIds;
+        final long[] pleFlat;
+        final long[][] pleGroupHistories;
+
+        HybridBucketFeeds(int batchSize, boolean rank1Positions,
+                          boolean hasPosOffset, boolean hasCachePos, boolean hasActualSeqLen,
+                          PleNgramHasher pleHasher) {
+            this.batchSize = batchSize;
+            this.rank1Positions = rank1Positions;
+            this.inputIds = Nd4j.create(DataType.INT64, batchSize, 1);
+            if (hasPosOffset) {
+                this.posOffset = rank1Positions
+                        ? Nd4j.create(DataType.INT64, batchSize)
+                        : Nd4j.scalar(DataType.INT64, 0L);
+            } else {
+                this.posOffset = null;
+            }
+            if (hasCachePos) {
+                this.cachePos = rank1Positions
+                        ? Nd4j.create(DataType.INT64, batchSize)
+                        : Nd4j.scalar(DataType.INT64, 0L);
+            } else {
+                this.cachePos = null;
+            }
+            if (hasActualSeqLen) {
+                this.actualSeqLen = Nd4j.scalar(DataType.INT64, 1L);
+                this.actualSeqLen.syncToDevice();
+            } else {
+                this.actualSeqLen = null;
+            }
+            if (pleHasher != null) {
+                int totalHeads = pleHasher.getTotalHeads();
+                this.pleIds = Nd4j.create(DataType.INT64, batchSize, 1, totalHeads);
+                this.pleFlat = new long[batchSize * totalHeads];
+                this.pleGroupHistories = new long[batchSize][];
+            } else {
+                this.pleIds = null;
+                this.pleFlat = null;
+                this.pleGroupHistories = null;
+            }
+        }
+
+        void updateAndSync(DecodeGroup group, PleNgramHasher pleHasher, long[][] slotPleHistory) {
+            for (int b = 0; b < batchSize; b++) {
+                inputIds.putScalar(new long[]{b, 0}, (long) group.laneTokenIds[b]);
+            }
+            if (rank1Positions) {
+                for (int b = 0; b < batchSize; b++) {
+                    long p = group.lanePositions[b];
+                    if (posOffset != null) posOffset.putScalar(new long[]{b}, p);
+                    if (cachePos != null) cachePos.putScalar(new long[]{b}, p);
+                }
+            } else {
+                long p = group.commonPosition;
+                if (posOffset != null) posOffset.putScalar(new long[]{}, p);
+                if (cachePos != null) cachePos.putScalar(new long[]{}, p);
+            }
+            if (pleIds != null && pleHasher != null) {
+                long[][] histories = null;
+                if (slotPleHistory != null) {
+                    for (int b = 0; b < batchSize; b++) {
+                        pleGroupHistories[b] = slotPleHistory[group.startLane + b];
+                    }
+                    histories = pleGroupHistories;
+                }
+                pleHasher.fillBatchSingleTokenHashIds(
+                        group.laneTokenIds, histories, group.laneActive, true, pleFlat);
+                pleIds.data().setData(pleFlat);
+                Nd4j.getAffinityManager().tagLocation(pleIds, AffinityManager.Location.HOST);
+            }
+            Nd4j.getExecutioner().commit();
+            inputIds.syncToDevice();
+            if (posOffset != null) posOffset.syncToDevice();
+            if (cachePos != null) cachePos.syncToDevice();
+            if (pleIds != null) pleIds.syncToDevice();
+        }
+
+        @Override
+        public void close() {
+            safeClose(pleIds);
+            safeClose(actualSeqLen);
+            safeClose(cachePos);
+            safeClose(posOffset);
+            safeClose(inputIds);
+        }
+    }
 
     // Lazily allocated contiguous [maxStreams, ...] state slabs on the active ND4J device.
     private boolean slabsAllocated;
@@ -161,14 +262,22 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     private final Map<String, INDArray> kvSlabs = new LinkedHashMap<>();
     private final Map<String, INDArray> recurrentSlabs = new LinkedHashMap<>();
     private final Map<String, INDArray> cachedSlabViews = new HashMap<>();
-    // Stable-address [1, ...] staging buffers used for single-stream prefill (and rare startLane > 0
-    // B=1 decode splits) when maxStreams > 1 so frozen DSP/CUDA-graph plans always observe the exact
-    // same offset-0 GPU buffer address across every slot.
+    // Stable-address [1, ...] staging buffers used for single-stream prefill (and B=1 decode
+    // steps when maxStreams > 1) so frozen DSP/CUDA-graph plans always observe the exact same
+    // offset-0 GPU buffer address across every slot. Writes back to slab lazily on slot switch
+    // or before a B > 1 batched decode step touches the staging owner.
     private final Map<String, INDArray> singleSlotKvStaging = new LinkedHashMap<>();
     private final Map<String, INDArray> singleSlotRecurrentStaging = new LinkedHashMap<>();
     private int singleSlotStagingOwner = -1;
     private int singleSlotStagingSyncedKvLen = 0;
-    private INDArray recurrentCommitZero;
+    private boolean singleSlotStagingDirty = false;
+    private int singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+    private int singleSlotStagingDirtyKvEnd = 0;
+    private final Map<Integer, HybridBucketFeeds> decodeBucketFeeds = new HashMap<>();
+    private INDArray prefillPosOffset;
+    private INDArray prefillCachePos;
+    private INDArray prefillActualSeqLen;
+    private INDArray recurrentCommitFlag;
     private INDArray emptyCausalMask;
     private long allocatedSlabBytes;
 
@@ -183,6 +292,8 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     private long decodeGroupExecutions;
     private long multiStreamBatchedGroupExecutions;
     private long heterogeneousBatchGroupExecutions;
+    private long reusableFeedHits;
+    private long stagingFlushes;
 
     public HybridStatefulStepBackend(SameDiff decoder,
                                      ModelIOConfig ioConfig,
@@ -244,7 +355,16 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 ? GenerationPipeline.mapConfiguredKvQuantFormat(this.pipelineConfig.getKvQuantFormat()) : 0;
 
         this.kvInputs = ModelIOConfig.findKVCacheInputNames(decoder);
-        this.recurrentSpecs = discoverRecurrentSpecs(decoder, this.ioConfig, maxKvLen);
+        this.recurrentSpecs = discoverRecurrentSpecs(decoder, this.ioConfig, maxKvLen, this.hasRecurrentCommit);
+        boolean anyInPlaceGdn = false;
+        for (RecurrentSlotSpec spec : this.recurrentSpecs) {
+            if (spec.pair.isGdn() && spec.inPlace) {
+                anyInPlaceGdn = true;
+                break;
+            }
+        }
+        this.hasInPlaceGdnCommit = anyInPlaceGdn;
+        this.cachedRequestedOutputs = buildRequestedOutputs().toArray(new String[0]);
         this.pleHasher = PleNgramHasher.fromGraph(decoder);
 
         this.slotOccupied = new boolean[maxStreams];
@@ -383,7 +503,8 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
     private static List<RecurrentSlotSpec> discoverRecurrentSpecs(SameDiff decoder,
                                                                   ModelIOConfig ioConfig,
-                                                                  int maxKvLen) {
+                                                                  int maxKvLen,
+                                                                  boolean hasRecurrentCommit) {
         List<ModelIOConfig.RecurrentStatePair> combined = new ArrayList<>();
         Set<String> seenInputs = new LinkedHashSet<>();
         for (ModelIOConfig.RecurrentStatePair p : ModelIOConfig.findRecurrentStatePairs(decoder, ioConfig)) {
@@ -405,10 +526,37 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             SDVariable v = decoder.getVariable(pair.inputName);
             DataType dt = (v != null && v.dataType() != null && v.dataType() != DataType.UNKNOWN)
                     ? v.dataType() : DataType.FLOAT;
-            boolean inPlace = GenerationPipeline.isInPlaceQsaKeyCache(decoder, pair);
+            boolean inPlace = GenerationPipeline.isInPlaceQsaKeyCache(decoder, pair)
+                    || isGdnInPlaceCommitSupported(decoder, pair, hasRecurrentCommit);
             specs.add(new RecurrentSlotSpec(pair, shape, dt, inPlace));
         }
         return specs;
+    }
+
+    private static boolean isGdnInPlaceCommitSupported(SameDiff sd,
+                                                       ModelIOConfig.RecurrentStatePair pair,
+                                                       boolean hasRecurrentCommit) {
+        if (!hasRecurrentCommit || sd == null || pair == null || !pair.isGdn() || pair.outputName == null) {
+            return false;
+        }
+        Variable outVar = sd.getVariables().get(pair.outputName);
+        if (outVar == null || outVar.getOutputOfOp() == null) {
+            return false;
+        }
+        SameDiffOp op = sd.getOps().get(outVar.getOutputOfOp());
+        if (op == null || op.getOp() == null || !(op.getOp() instanceof CustomOp)) {
+            return false;
+        }
+        String opName = op.getOp().opName();
+        if (!"gated_delta_rule".equals(opName) && !"gated_delta_rule_with_prefix".equals(opName)) {
+            return false;
+        }
+        long[] iArgs = ((CustomOp) op.getOp()).iArgs();
+        if (iArgs == null || iArgs.length < 1 || iArgs[0] != 1L) {
+            return false;
+        }
+        List<String> inputs = op.getInputsToOp();
+        return inputs != null && inputs.contains(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME);
     }
 
     private long computeEstimatedBytesPerSlot(int contextLen) {
@@ -482,7 +630,20 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 totalBytes += recSlab.length() * Math.max(1L, recSlab.dataType().width());
             }
             if (hasRecurrentCommit) {
-                recurrentCommitZero = Nd4j.scalar(DataType.INT, 0);
+                recurrentCommitFlag = Nd4j.scalar(DataType.INT, hasInPlaceGdnCommit ? 1 : 0);
+                recurrentCommitFlag.syncToDevice();
+            }
+            if (hasPosOffset) {
+                prefillPosOffset = Nd4j.scalar(DataType.INT64, 0L);
+                prefillPosOffset.syncToDevice();
+            }
+            if (hasCachePos) {
+                prefillCachePos = Nd4j.scalar(DataType.INT64, 0L);
+                prefillCachePos.syncToDevice();
+            }
+            if (hasActualSeqLen) {
+                prefillActualSeqLen = Nd4j.scalar(DataType.INT64, 1L);
+                prefillActualSeqLen.syncToDevice();
             }
             if (elideCausalMask) {
                 emptyCausalMask = Nd4j.empty(maskDtype);
@@ -510,12 +671,15 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             }
             singleSlotStagingOwner = -1;
             singleSlotStagingSyncedKvLen = 0;
+            singleSlotStagingDirty = false;
+            singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+            singleSlotStagingDirtyKvEnd = 0;
             allocatedSlabBytes = totalBytes;
             slabsAllocated = true;
             log.info("[HYBRID-BATCH] Allocated zero-copy hybrid slabs: maxStreams={}, maxKvLen={}, kvTensors={}, "
-                            + "recurrentTensors={}, ple={}, quantizedKv={}, elideCausalMask={}, perBatchPos={}, slabMB={}",
-                    maxStreams, maxKvLen, kvSlabs.size(), recurrentSlabs.size(), pleHasher != null,
-                    quantizedKv, elideCausalMask, perBatchPositionsEnabled,
+                            + "recurrentTensors={}, inPlaceGdn={}, ple={}, quantizedKv={}, elideCausalMask={}, perBatchPos={}, slabMB={}",
+                    maxStreams, maxKvLen, kvSlabs.size(), recurrentSlabs.size(), hasInPlaceGdnCommit,
+                    pleHasher != null, quantizedKv, elideCausalMask, perBatchPositionsEnabled,
                     String.format("%.1f", totalBytes / (1024.0 * 1024.0)));
         } catch (Throwable t) {
             releaseAllSlabs();
@@ -578,8 +742,12 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         slotOccupied[slotIdx] = false;
         slotPositions[slotIdx] = 0;
         if (singleSlotStagingOwner == slotIdx) {
+            // Finished slot's staged state is discarded directly without copying back to the slab.
             singleSlotStagingOwner = -1;
             singleSlotStagingSyncedKvLen = 0;
+            singleSlotStagingDirty = false;
+            singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+            singleSlotStagingDirtyKvEnd = 0;
         }
         if (slotPleHistory != null) {
             Arrays.fill(slotPleHistory[slotIdx], -1L);
@@ -591,7 +759,23 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         if (slotIdx < 0 || slotIdx >= maxStreams) {
             return;
         }
-        slotPositions[slotIdx] = Math.max(0, newLength);
+        int clamped = Math.max(0, newLength);
+        slotPositions[slotIdx] = clamped;
+        if (singleSlotStagingOwner == slotIdx) {
+            singleSlotStagingSyncedKvLen = Math.min(singleSlotStagingSyncedKvLen, clamped);
+            if (singleSlotStagingDirty) {
+                singleSlotStagingDirtyKvEnd = Math.min(singleSlotStagingDirtyKvEnd, clamped);
+                if (singleSlotStagingDirtyKvEnd <= singleSlotStagingDirtyKvStart) {
+                    singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+                    singleSlotStagingDirtyKvEnd = 0;
+                }
+            }
+        }
+    }
+
+    @Override
+    public boolean prefersBatchedPrefillDrain() {
+        return !perBatchPositionsEnabled;
     }
 
     @Override
@@ -607,6 +791,12 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         // Cached views share the underlying DataBuffer with their owning slab; clear references
         // first and close only the owning parent slabs so buffers are freed exactly once.
         cachedSlabViews.clear();
+        for (HybridBucketFeeds bucketFeeds : decodeBucketFeeds.values()) {
+            if (bucketFeeds != null) {
+                bucketFeeds.close();
+            }
+        }
+        decodeBucketFeeds.clear();
         for (INDArray arr : kvSlabs.values()) {
             safeClose(arr);
         }
@@ -625,8 +815,17 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         singleSlotRecurrentStaging.clear();
         singleSlotStagingOwner = -1;
         singleSlotStagingSyncedKvLen = 0;
-        safeClose(recurrentCommitZero);
-        recurrentCommitZero = null;
+        singleSlotStagingDirty = false;
+        singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+        singleSlotStagingDirtyKvEnd = 0;
+        safeClose(prefillPosOffset);
+        prefillPosOffset = null;
+        safeClose(prefillCachePos);
+        prefillCachePos = null;
+        safeClose(prefillActualSeqLen);
+        prefillActualSeqLen = null;
+        safeClose(recurrentCommitFlag);
+        recurrentCommitFlag = null;
         safeClose(emptyCausalMask);
         emptyCausalMask = null;
         allocatedSlabBytes = 0L;
@@ -648,6 +847,13 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         prefillChunkCalls++;
 
         if (startPosition == 0) {
+            if (singleSlotStagingOwner == slotIdx) {
+                singleSlotStagingOwner = -1;
+                singleSlotStagingSyncedKvLen = 0;
+                singleSlotStagingDirty = false;
+                singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+                singleSlotStagingDirtyKvEnd = 0;
+            }
             resetSlotRecurrentState(slotIdx);
             if (slotPleHistory != null) {
                 Arrays.fill(slotPleHistory[slotIdx], -1L);
@@ -668,9 +874,6 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
         INDArray inputIds = Nd4j.createFromArray(idsLong).reshape('c', 1, chunkLen);
         INDArray pleIds = null;
-        INDArray posOffset = null;
-        INDArray cachePos = null;
-        INDArray actualSeqLen = null;
         INDArray causalMask = null;
         boolean ownsCausalMask = false;
         Map<String, INDArray> out = null;
@@ -684,16 +887,28 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, pleIds);
             }
             if (hasPosOffset) {
-                posOffset = Nd4j.scalar(DataType.INT64, (long) startPosition);
-                feeds.put(posOffsetName, posOffset);
+                prefillPosOffset.putScalar(new long[]{}, (long) startPosition);
             }
             if (hasCachePos) {
-                cachePos = Nd4j.scalar(DataType.INT64, (long) startPosition);
-                feeds.put(cachePosName, cachePos);
+                prefillCachePos.putScalar(new long[]{}, (long) startPosition);
             }
             if (hasActualSeqLen) {
-                actualSeqLen = Nd4j.scalar(DataType.INT64, (long) chunkLen);
-                feeds.put(ACTUAL_SEQUENCE_LENGTH_NAME, actualSeqLen);
+                prefillActualSeqLen.putScalar(new long[]{}, (long) chunkLen);
+            }
+            if (hasPosOffset || hasCachePos || hasActualSeqLen) {
+                Nd4j.getExecutioner().commit();
+                if (hasPosOffset) {
+                    prefillPosOffset.syncToDevice();
+                    feeds.put(posOffsetName, prefillPosOffset);
+                }
+                if (hasCachePos) {
+                    prefillCachePos.syncToDevice();
+                    feeds.put(cachePosName, prefillCachePos);
+                }
+                if (hasActualSeqLen) {
+                    prefillActualSeqLen.syncToDevice();
+                    feeds.put(ACTUAL_SEQUENCE_LENGTH_NAME, prefillActualSeqLen);
+                }
             }
             if (hasCausalMask) {
                 if (elideCausalMask) {
@@ -705,7 +920,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(causalMaskName, causalMask);
             }
             if (hasRecurrentCommit) {
-                feeds.put(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, recurrentCommitZero);
+                feeds.put(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, recurrentCommitFlag);
             }
             for (Map.Entry<String, INDArray> e : kvSlabs.entrySet()) {
                 INDArray target = useStaging
@@ -720,8 +935,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(spec.pair.inputName, target);
             }
 
-            List<String> requestedOutputs = buildRequestedOutputs();
-            out = decoder.output(feeds, requestedOutputs.toArray(new String[0]));
+            out = decoder.output(feeds, cachedRequestedOutputs);
 
             for (RecurrentSlotSpec spec : recurrentSpecs) {
                 if (spec.inPlace) {
@@ -734,15 +948,13 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 }
             }
             if (useStaging) {
-                commitSingleSlotStagingToSlab(slotIdx, startPosition, chunkLen);
-                singleSlotStagingOwner = slotIdx;
-                singleSlotStagingSyncedKvLen = startPosition + chunkLen;
+                markSingleSlotStagingDirty(slotIdx, startPosition, startPosition + chunkLen);
             }
             slotPositions[slotIdx] = startPosition + chunkLen;
 
             INDArray logits = out.get(logitsName);
             if (logits == null && !out.isEmpty()) {
-                logits = out.get(requestedOutputs.get(0));
+                logits = out.get(cachedRequestedOutputs[0]);
             }
             return extractLastPositionLogits1D(logits);
         } finally {
@@ -750,9 +962,6 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             if (ownsCausalMask) {
                 safeClose(causalMask);
             }
-            safeClose(actualSeqLen);
-            safeClose(cachePos);
-            safeClose(posOffset);
             safeClose(pleIds);
             safeClose(inputIds);
         }
@@ -977,6 +1186,19 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         return true;
     }
 
+    private HybridBucketFeeds acquireBucketFeeds(int batchSize, boolean useRank1Positions) {
+        int key = (batchSize << 1) | (useRank1Positions ? 1 : 0);
+        HybridBucketFeeds existing = decodeBucketFeeds.get(key);
+        if (existing != null && !existing.inputIds.wasClosed()) {
+            reusableFeedHits++;
+            return existing;
+        }
+        HybridBucketFeeds created = new HybridBucketFeeds(
+                batchSize, useRank1Positions, hasPosOffset, hasCachePos, hasActualSeqLen, pleHasher);
+        decodeBucketFeeds.put(key, created);
+        return created;
+    }
+
     private INDArray executeDecodeGroup(DecodeGroup group, boolean scatterToCallerIndices) {
         decodeGroupExecutions++;
         int B = group.span;
@@ -987,51 +1209,30 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             heterogeneousBatchGroupExecutions++;
         }
 
-        long[] idsLong = new long[B];
-        for (int b = 0; b < B; b++) {
-            idsLong[b] = group.laneTokenIds[b];
-        }
+        // Round 187 C++ contract: scalar [1] / rank-0 when B==1 or equal-position without
+        // heterogeneous positions; rank-1 [B] INT64 when B > 1 with heterogeneous positions.
+        boolean useRank1Positions = B > 1 && perBatchPositionsEnabled && !group.allEqualPosition;
+        HybridBucketFeeds bucketFeeds = acquireBucketFeeds(B, useRank1Positions);
+        bucketFeeds.updateAndSync(group, pleHasher, slotPleHistory);
 
-        INDArray inputIds = Nd4j.createFromArray(idsLong).reshape('c', B, 1);
-        INDArray pleIds = null;
-        INDArray posOffset = null;
-        INDArray cachePos = null;
-        INDArray actualSeqLen = null;
         INDArray causalMask = null;
         boolean ownsCausalMask = false;
         Map<String, INDArray> out = null;
 
         try {
             Map<String, INDArray> feeds = new HashMap<>();
-            feeds.put(inputIdsName, inputIds);
-
-            if (pleHasher != null) {
-                long[][] groupHistories = null;
-                if (slotPleHistory != null) {
-                    groupHistories = new long[B][];
-                    for (int b = 0; b < B; b++) {
-                        groupHistories[b] = slotPleHistory[group.startLane + b];
-                    }
-                }
-                pleIds = pleHasher.computeBatchSingleTokenHashIds(
-                        group.laneTokenIds, groupHistories, group.laneActive, true);
-                feeds.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, pleIds);
+            feeds.put(inputIdsName, bucketFeeds.inputIds);
+            if (bucketFeeds.pleIds != null) {
+                feeds.put(PleNgramHasher.PLE_NGRAM_IDS_INPUT, bucketFeeds.pleIds);
             }
-
-            // Round 187 C++ contract: scalar [1] / rank-0 when B==1 or equal-position without
-            // heterogeneous positions; rank-1 [B] INT64 when B > 1 with heterogeneous positions.
-            boolean useRank1Positions = B > 1 && perBatchPositionsEnabled && !group.allEqualPosition;
-            if (hasPosOffset) {
-                posOffset = buildPositionTensor(group, useRank1Positions);
-                feeds.put(posOffsetName, posOffset);
+            if (bucketFeeds.posOffset != null) {
+                feeds.put(posOffsetName, bucketFeeds.posOffset);
             }
-            if (hasCachePos) {
-                cachePos = buildPositionTensor(group, useRank1Positions);
-                feeds.put(cachePosName, cachePos);
+            if (bucketFeeds.cachePos != null) {
+                feeds.put(cachePosName, bucketFeeds.cachePos);
             }
-            if (hasActualSeqLen) {
-                actualSeqLen = Nd4j.scalar(DataType.INT64, 1L);
-                feeds.put(ACTUAL_SEQUENCE_LENGTH_NAME, actualSeqLen);
+            if (bucketFeeds.actualSeqLen != null) {
+                feeds.put(ACTUAL_SEQUENCE_LENGTH_NAME, bucketFeeds.actualSeqLen);
             }
             if (hasCausalMask) {
                 if (elideCausalMask) {
@@ -1043,13 +1244,17 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(causalMaskName, causalMask);
             }
             if (hasRecurrentCommit) {
-                feeds.put(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, recurrentCommitZero);
+                feeds.put(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, recurrentCommitFlag);
             }
 
             int endLane = group.startLane + B;
             boolean useSingleStaging = (maxStreams > 1 && B == 1);
             if (useSingleStaging) {
                 prepareSingleSlotStagingForInput(group.startLane, group.lanePositions[0]);
+            } else if (singleSlotStagingOwner >= group.startLane && singleSlotStagingOwner < endLane) {
+                // Flush the staged slot's dirty KV/recurrent state into the slab once before the
+                // B > 1 batched step executes directly on the zero-copy offset-0 slab.
+                flushSingleSlotStagingIfDirty();
             }
             for (Map.Entry<String, INDArray> e : kvSlabs.entrySet()) {
                 INDArray target = useSingleStaging
@@ -1065,8 +1270,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(spec.pair.inputName, target);
             }
 
-            List<String> requestedOutputs = buildRequestedOutputs();
-            out = decoder.output(feeds, requestedOutputs.toArray(new String[0]));
+            out = decoder.output(feeds, cachedRequestedOutputs);
 
             for (RecurrentSlotSpec spec : recurrentSpecs) {
                 if (spec.inPlace) {
@@ -1079,13 +1283,16 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 }
             }
             if (useSingleStaging) {
-                commitSingleSlotStagingToSlab(group.startLane, group.lanePositions[0], 1);
-                singleSlotStagingOwner = group.startLane;
-                singleSlotStagingSyncedKvLen = group.lanePositions[0] + 1;
+                // Keep updated single-slot state hot in offset-0 staging; flush lazily only on
+                // slot switch or before a B > 1 batched decode step touches this lane.
+                markSingleSlotStagingDirty(group.startLane, group.lanePositions[0], group.lanePositions[0] + 1);
             } else if (singleSlotStagingOwner >= group.startLane && singleSlotStagingOwner < endLane) {
                 // Slab state advanced in place directly; invalidate cached staging copy for that slot.
                 singleSlotStagingOwner = -1;
                 singleSlotStagingSyncedKvLen = 0;
+                singleSlotStagingDirty = false;
+                singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+                singleSlotStagingDirtyKvEnd = 0;
             }
 
             for (int b = 0; b < B; b++) {
@@ -1096,7 +1303,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
             INDArray logits = out.get(logitsName);
             if (logits == null && !out.isEmpty()) {
-                logits = out.get(requestedOutputs.get(0));
+                logits = out.get(cachedRequestedOutputs[0]);
             }
             return extractGroupActiveLogits(logits, group, scatterToCallerIndices);
         } finally {
@@ -1104,11 +1311,6 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             if (ownsCausalMask) {
                 safeClose(causalMask);
             }
-            safeClose(actualSeqLen);
-            safeClose(cachePos);
-            safeClose(posOffset);
-            safeClose(pleIds);
-            safeClose(inputIds);
         }
     }
 
@@ -1188,7 +1390,48 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         return outs;
     }
 
+    private void markSingleSlotStagingDirty(int slotIdx, int startPos, int endPos) {
+        singleSlotStagingOwner = slotIdx;
+        singleSlotStagingSyncedKvLen = endPos;
+        singleSlotStagingDirty = true;
+        if (startPos < singleSlotStagingDirtyKvStart) {
+            singleSlotStagingDirtyKvStart = startPos;
+        }
+        if (endPos > singleSlotStagingDirtyKvEnd) {
+            singleSlotStagingDirtyKvEnd = endPos;
+        }
+    }
+
+    private void flushSingleSlotStagingIfDirty() {
+        if (!singleSlotStagingDirty || singleSlotStagingOwner < 0) {
+            return;
+        }
+        int owner = singleSlotStagingOwner;
+        if (owner >= maxStreams || !slotOccupied[owner]) {
+            singleSlotStagingOwner = -1;
+            singleSlotStagingSyncedKvLen = 0;
+            singleSlotStagingDirty = false;
+            singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+            singleSlotStagingDirtyKvEnd = 0;
+            return;
+        }
+        int start = Math.max(0, singleSlotStagingDirtyKvStart);
+        int end = Math.min(maxKvLen, singleSlotStagingDirtyKvEnd);
+        int len = Math.max(0, end - start);
+        commitSingleSlotStagingToSlab(owner, start, len);
+        stagingFlushes++;
+        singleSlotStagingDirty = false;
+        singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+        singleSlotStagingDirtyKvEnd = 0;
+    }
+
     private void prepareSingleSlotStagingForInput(int slotIdx, int validKvLen) {
+        if (singleSlotStagingOwner == slotIdx && singleSlotStagingSyncedKvLen == validKvLen) {
+            return; // Staging already holds this exact slot's live KV & recurrent state.
+        }
+        if (singleSlotStagingOwner >= 0) {
+            flushSingleSlotStagingIfDirty();
+        }
         if (validKvLen <= 0) {
             for (RecurrentSlotSpec spec : recurrentSpecs) {
                 if (spec.pair.isQsaKeyCache()) {
@@ -1201,10 +1444,10 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             }
             singleSlotStagingOwner = slotIdx;
             singleSlotStagingSyncedKvLen = 0;
+            singleSlotStagingDirty = false;
+            singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+            singleSlotStagingDirtyKvEnd = 0;
             return;
-        }
-        if (singleSlotStagingOwner == slotIdx && singleSlotStagingSyncedKvLen == validKvLen) {
-            return; // Staging already holds this exact slot's prefix KV & recurrent state.
         }
         // Copy only the active prefix [0 .. validKvLen) from slab[slotIdx] into offset-0 staging.
         for (Map.Entry<String, INDArray> e : kvSlabs.entrySet()) {
@@ -1241,6 +1484,9 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         }
         singleSlotStagingOwner = slotIdx;
         singleSlotStagingSyncedKvLen = validKvLen;
+        singleSlotStagingDirty = false;
+        singleSlotStagingDirtyKvStart = Integer.MAX_VALUE;
+        singleSlotStagingDirtyKvEnd = 0;
     }
 
     private void commitSingleSlotStagingToSlab(int slotIdx, int startPosition, int writtenLen) {
@@ -1470,5 +1716,17 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
     public long getHeterogeneousBatchGroupExecutions() {
         return heterogeneousBatchGroupExecutions;
+    }
+
+    public boolean hasInPlaceGdnCommit() {
+        return hasInPlaceGdnCommit;
+    }
+
+    public long getReusableFeedHits() {
+        return reusableFeedHits;
+    }
+
+    public long getStagingFlushes() {
+        return stagingFlushes;
     }
 }

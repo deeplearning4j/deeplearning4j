@@ -96,6 +96,10 @@ public class HybridContinuousBatchEngineTest {
      * </ul>
      */
     private static SameDiff buildSyntheticHybridDecoder(long seed) {
+        return buildSyntheticHybridDecoder(seed, false);
+    }
+
+    private static SameDiff buildSyntheticHybridDecoder(long seed, boolean withRecurrentCommit) {
         Random rng = new Random(seed);
         SameDiff sd = SameDiff.create();
 
@@ -104,6 +108,9 @@ public class HybridContinuousBatchEngineTest {
         SDVariable cachePosition = sd.placeHolder("cache_position", DataType.INT64);
         SDVariable actualSeqLen = sd.placeHolder("actual_sequence_length", DataType.INT64);
         SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
+        SDVariable recurrentCommit = withRecurrentCommit
+                ? sd.placeHolder(ModelIOConfig.RECURRENT_STATE_COMMIT_NAME, DataType.INT)
+                : null;
 
         // PLE n-gram metadata constants matching PleNgramHasher.fromGraph contract
         SDVariable pleNgramIds = sd.placeHolder(PleNgramHasher.PLE_NGRAM_IDS_INPUT, DataType.INT64, -1, -1, PLE_TOTAL_HEADS);
@@ -151,8 +158,9 @@ public class HybridContinuousBatchEngineTest {
         SDVariable gBeta = sd.nn().sigmoid("gdn_beta", sd.mmul(convOut, wGdnBeta));
         SDVariable gGate = sd.nn().sigmoid("gdn_gate", sd.mmul(convOut, wGdnGate)).mul(-0.5);
 
-        SDVariable[] gdnRes = new GatedDeltaRule(
-                sd, gQ, gK, gV, gBeta, gGate, gdnState0, actualSeqLen).outputVariables();
+        SDVariable[] gdnRes = (recurrentCommit != null
+                ? new GatedDeltaRule(sd, gQ, gK, gV, gBeta, gGate, gdnState0, actualSeqLen, recurrentCommit)
+                : new GatedDeltaRule(sd, gQ, gK, gV, gBeta, gGate, gdnState0, actualSeqLen)).outputVariables();
         SDVariable gdnOut = sd.updateVariableNameAndReference(gdnRes[0], "gdn_out_0");
         sd.updateVariableNameAndReference(gdnRes[1], "gdn_state_out_0");
 
@@ -463,5 +471,75 @@ public class HybridContinuousBatchEngineTest {
             pipeline.close();
             decoder.close();
         }
+    }
+
+    @Test
+    public void testInPlaceGdnCommitReusableFeedsAndLazyStagingFlushParity() {
+        final int maxKvLen = 32;
+        final int maxNewTokens = 6;
+        int[][] prompts = new int[][]{
+                {1, 4, 7, 10},
+                {2, 5, 8, 11},
+                {3, 6, 9, 12},
+                {13, 14, 15, 16}
+        };
+
+        int[][] refs = new int[prompts.length][];
+        for (int i = 0; i < prompts.length; i++) {
+            SameDiff refDec = buildSyntheticHybridDecoder(551234L, false);
+            refs[i] = runSingleStreamReference(refDec, prompts[i], maxNewTokens, maxKvLen);
+            refDec.close();
+        }
+
+        SameDiff decoder = buildSyntheticHybridDecoder(551234L, true);
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(4)
+                .maxContextLength(maxKvLen)
+                .blockSize(8)
+                .prefillChunkSize(8)
+                .maxPrefillChunksPerTick(1) // Default 1: prefersBatchedPrefillDrain() must still synchronize C4!
+                .enablePrefixSharing(false)
+                .enablePersistentPrefixCache(false)
+                .enableKvPreemption(false)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .build();
+        HybridStatefulStepBackend backend = new HybridStatefulStepBackend(
+                decoder, ModelIOConfig.discover(decoder), GenerationPipelineConfig.builder().build(),
+                4, maxKvLen);
+        assertTrue(backend.hasInPlaceGdnCommit(), "In-place GDN commit must activate when recurrent_state_commit is wired");
+
+        try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, backend, null,
+                GenerationPipeline.ModelMetadata.empty().withGeometry(maxKvLen, 2, NUM_HEADS, NUM_HEADS, HEAD_DIM, VOCAB_SIZE, 0L, 0),
+                2, NUM_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+
+            // Phase 1: Pure C1 request on maxStreams=4 must keep hot state in staging with ZERO slab flushes.
+            CompletableFuture<GenerationResult> c1 = engine.submitTokenIds(
+                    prompts[0], maxNewTokens, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertArrayEquals(refs[0], c1.join().getTokenIds(),
+                    "In-place GDN commit C1 output must match non-commit reference bit-for-bit");
+            assertEquals(0L, backend.getStagingFlushes(),
+                    "Pure C1 steady-state decode on maxStreams=4 must incur zero slab staging flushes");
+            assertTrue(backend.getReusableFeedHits() >= maxNewTokens - 2,
+                    "Expected reusable bucket feed hits across C1 decode steps, got " + backend.getReusableFeedHits());
+
+            // Phase 2: Simultaneous C4 equal-length arrivals with maxPrefillChunksPerTick=1 must drain
+            // prefills in one tick and execute true B=4 batched decode with bit-for-bit parity.
+            List<CompletableFuture<GenerationResult>> futures = new ArrayList<>();
+            for (int[] p : prompts) {
+                futures.add(engine.submitTokenIds(p, maxNewTokens, SamplingConfig.greedy(), null));
+            }
+            engine.drainAll();
+            for (int i = 0; i < prompts.length; i++) {
+                assertArrayEquals(refs[i], futures.get(i).join().getTokenIds(),
+                        "In-place GDN commit C4 stream " + i + " must match reference bit-for-bit");
+            }
+            assertTrue(backend.getMultiStreamBatchedGroupExecutions() >= maxNewTokens - 1,
+                    "Expected batched C4 group executions via prefersBatchedPrefillDrain, got "
+                            + backend.getMultiStreamBatchedGroupExecutions());
+        }
+        assertTrue(backend.isClosed());
+        decoder.close();
     }
 }

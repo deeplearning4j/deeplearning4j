@@ -193,6 +193,27 @@ public final class PleNgramHasher {
     }
 
     /**
+     * Fill {@code outFlat} (length {@code >= tokenIds.length * totalHeads}) with {@code [batch, 1, totalHeads]}
+     * INT64 hash indices for a batched single-token decode step without allocating an {@link INDArray}.
+     */
+    public void fillBatchSingleTokenHashIds(int[] tokenIds,
+                                            long[][] prevHistories,
+                                            boolean[] activeMask,
+                                            boolean updateHistory,
+                                            long[] outFlat) {
+        int batch = tokenIds.length;
+        long[] rowBuf = new long[totalHeads];
+        int[] one = new int[1];
+        for (int b = 0; b < batch; b++) {
+            boolean active = activeMask == null || activeMask[b];
+            one[0] = active ? tokenIds[b] : 0;
+            long[] hist = (prevHistories != null && b < prevHistories.length) ? prevHistories[b] : null;
+            computeHashIdsInto(one, 0, 1, 1, active ? hist : null, active && updateHistory, rowBuf);
+            System.arraycopy(rowBuf, 0, outFlat, b * totalHeads, totalHeads);
+        }
+    }
+
+    /**
      * Compute {@code [batch, 1, totalHeads]} INT64 hash indices for a batched single-token decode step,
      * using each lane's predecessor history {@code prevHistories[b]} and advancing it in place when
      * {@code updateHistory && (activeMask == null || activeMask[b])}.
@@ -203,15 +224,7 @@ public final class PleNgramHasher {
                                                    boolean updateHistory) {
         int batch = tokenIds.length;
         long[] flat = new long[batch * totalHeads];
-        long[] rowBuf = new long[totalHeads];
-        int[] one = new int[1];
-        for (int b = 0; b < batch; b++) {
-            boolean active = activeMask == null || activeMask[b];
-            one[0] = active ? tokenIds[b] : 0;
-            long[] hist = (prevHistories != null && b < prevHistories.length) ? prevHistories[b] : null;
-            computeHashIdsInto(one, 0, 1, 1, active ? hist : null, active && updateHistory, rowBuf);
-            System.arraycopy(rowBuf, 0, flat, b * totalHeads, totalHeads);
-        }
+        fillBatchSingleTokenHashIds(tokenIds, prevHistories, activeMask, updateHistory, flat);
         return Nd4j.createFromArray(flat).reshape('c', batch, 1, totalHeads);
     }
 

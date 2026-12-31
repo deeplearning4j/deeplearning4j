@@ -206,6 +206,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
         default void onSlotRollback(int slotIdx, int newLength) {
         }
 
+        /**
+         * Whether the backend benefits from draining all ready admitted prefill slots in the same
+         * scheduler tick so concurrently arriving streams enter decode synchronized (e.g. hybrid
+         * slab backends before per-batch heterogeneous {@code position_offset} kernels are active).
+         */
+        default boolean prefersBatchedPrefillDrain() {
+            return false;
+        }
+
         /** Deterministically release any native buffers owned by this backend on engine close. */
         default void closeBackend() {
         }
@@ -1703,6 +1712,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
         List<ContinuousBatchScheduler.SlotAssignment> prefillSlots = scheduler.getPrefillSlots();
         List<ContinuousBatchScheduler.SlotAssignment> coBatchedPrefillSlots = new ArrayList<>();
         int prefillBudget = Math.max(1, config.getMaxPrefillChunksPerTick());
+        if (backend.prefersBatchedPrefillDrain() && prefillSlots.size() > prefillBudget) {
+            prefillBudget = prefillSlots.size();
+        }
         int prefillRan = 0;
         for (ContinuousBatchScheduler.SlotAssignment assignment : prefillSlots) {
             int slotIdx = assignment.getSlotIndex();
