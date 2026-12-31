@@ -368,6 +368,13 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 : DataType.FLOAT;
         this.elideCausalMask = this.hasCausalMask && GenerationPipeline.canElideMaterializedCausalMask(
                 decoder, this.causalMaskName, this.pipelineConfig, false, false, 1);
+        if (this.elideCausalMask) {
+            int updatedCausalOps = GenerationPipeline.enableNativeCausalMaskOnDecoder(decoder, this.causalMaskName);
+            if (updatedCausalOps > 0) {
+                log.info("[HYBRID-BATCH] Enabled native causal mask on {} attention op(s) before eliding '{}'",
+                        updatedCausalOps, this.causalMaskName);
+            }
+        }
 
         this.quantizedKv = this.pipelineConfig.getKvCacheStrategy() == KvCacheStrategy.QUANTIZED
                 && this.pipelineConfig.getKvQuantFormat() > 0;

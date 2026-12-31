@@ -5763,7 +5763,7 @@ public class GenerationPipeline implements AutoCloseable {
      * binding {@code causalMaskName} to an empty {@link INDArray} so FlashAttention skips bias loads
      * and activates the unmasked fast path.
      */
-    static int enableNativeCausalMaskOnDecoder(SameDiff decoder, String causalMaskName) {
+    public static int enableNativeCausalMaskOnDecoder(SameDiff decoder, String causalMaskName) {
         if (decoder == null || causalMaskName == null) {
             return 0;
         }

@@ -100,6 +100,10 @@ public class HybridContinuousBatchEngineTest {
     }
 
     private static SameDiff buildSyntheticHybridDecoder(long seed, boolean withRecurrentCommit) {
+        return buildSyntheticHybridDecoder(seed, withRecurrentCommit, true);
+    }
+
+    private static SameDiff buildSyntheticHybridDecoder(long seed, boolean withRecurrentCommit, boolean useCausalMaskOnAttn) {
         Random rng = new Random(seed);
         SameDiff sd = SameDiff.create();
 
@@ -184,7 +188,7 @@ public class HybridContinuousBatchEngineTest {
         DotProductAttentionV2 dpa = new DotProductAttentionV2(
                 sd, q1, v1, k1, null, null,
                 kCache1, vCache1, cachePosition, causalMask,
-                0.0, 0.0, true, false);
+                0.0, 0.0, useCausalMaskOnAttn, false);
         SDVariable attnOut = sd.updateVariableNameAndReference(dpa.outputVariables()[0], "attn_out_1");
         hidden = hidden.add("post_attn_1", sd.mmul(attnOut.reshape(shape3d), wO1));
 
@@ -558,5 +562,57 @@ public class HybridContinuousBatchEngineTest {
         }
         assertTrue(backend.isClosed());
         decoder.close();
+    }
+
+    @Test
+    public void testElidedCausalMaskEnablesNativeCausalityWhenGraphBuiltWithUseCausalMaskFalse() {
+        // Guards Gemma-4 / GGUF architectures whose DotProductAttentionV2 ops start with
+        // useCausalMask=false (relying on _causal_mask until enableNativeCausalMaskOnDecoder runs).
+        final int maxKvLen = 32;
+        final int maxNewTokens = 6;
+        int[][] prompts = new int[][]{
+                {1, 4, 7, 10, 13},
+                {2, 5, 8, 11, 14}
+        };
+
+        int[][] refs = new int[prompts.length][];
+        for (int i = 0; i < prompts.length; i++) {
+            SameDiff refDec = buildSyntheticHybridDecoder(771234L, false, true);
+            refs[i] = runSingleStreamReference(refDec, prompts[i], maxNewTokens, maxKvLen);
+            refDec.close();
+        }
+
+        SameDiff unmaskedDec = buildSyntheticHybridDecoder(771234L, false, false);
+        ContinuousBatchConfig cfg = ContinuousBatchConfig.builder()
+                .maxStreams(2)
+                .maxContextLength(maxKvLen)
+                .blockSize(8)
+                .prefillChunkSize(8)
+                .enablePrefixSharing(false)
+                .enablePersistentPrefixCache(false)
+                .enableKvPreemption(false)
+                .availableMemoryBytesOverride(4L * 1024L * 1024L * 1024L)
+                .build();
+        HybridStatefulStepBackend backend = new HybridStatefulStepBackend(
+                unmaskedDec, ModelIOConfig.discover(unmaskedDec), GenerationPipelineConfig.builder().build(),
+                2, maxKvLen);
+        assertTrue(backend.isElideCausalMask(), "Expected _causal_mask elision to activate");
+
+        try (ContinuousBatchEngine engine = new ContinuousBatchEngine(
+                cfg, backend, null,
+                GenerationPipeline.ModelMetadata.empty().withGeometry(maxKvLen, 2, NUM_HEADS, NUM_HEADS, HEAD_DIM, VOCAB_SIZE, 0L, 0),
+                2, NUM_HEADS, HEAD_DIM, DataType.FLOAT, Collections.emptySet())) {
+            CompletableFuture<GenerationResult> f0 = engine.submitTokenIds(
+                    prompts[0], maxNewTokens, SamplingConfig.greedy(), null);
+            CompletableFuture<GenerationResult> f1 = engine.submitTokenIds(
+                    prompts[1], maxNewTokens, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertArrayEquals(refs[0], f0.join().getTokenIds(),
+                    "C2 stream 0 on useCausalMask=false graph must match causal reference bit-for-bit");
+            assertArrayEquals(refs[1], f1.join().getTokenIds(),
+                    "C2 stream 1 on useCausalMask=false graph must match causal reference bit-for-bit");
+        }
+        assertTrue(backend.isClosed());
+        unmaskedDec.close();
     }
 }
