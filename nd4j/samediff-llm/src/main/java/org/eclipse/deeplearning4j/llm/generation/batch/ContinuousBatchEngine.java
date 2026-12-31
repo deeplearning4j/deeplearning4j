@@ -172,6 +172,43 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 }
             }
         }
+
+        /**
+         * Returns {@code true} when this backend manages its own native per-slot KV and/or
+         * recurrent state buffers (e.g. {@link HybridStatefulStepBackend}), allowing
+         * {@link ContinuousBatchEngine} to skip allocating unused {@link PagedKVCache} pools.
+         */
+        default boolean managesOwnKvState() {
+            return false;
+        }
+
+        /**
+         * Live device/host memory bytes currently held by backend-owned state slabs (0 when
+         * {@link #managesOwnKvState()} is {@code false}).
+         */
+        default long getManagedStateMemoryBytes() {
+            return 0L;
+        }
+
+        /**
+         * Estimated state bytes per concurrent stream at {@code maxContextLength} for
+         * fail-closed admission checks (0 if unknown or managed by {@link PagedKVCache}).
+         */
+        default long estimateStateMemoryBytesPerSlot(int maxContextLength) {
+            return 0L;
+        }
+
+        /** Notification that {@code slotIdx} has finished or been cancelled and may be recycled. */
+        default void onSlotReleased(int slotIdx) {
+        }
+
+        /** Notification that {@code slotIdx}'s logical position was rolled back to {@code newLength}. */
+        default void onSlotRollback(int slotIdx, int newLength) {
+        }
+
+        /** Deterministically release any native buffers owned by this backend on engine close. */
+        default void closeBackend() {
+        }
     }
 
     /**
@@ -1320,9 +1357,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
         long availableMem = config.getAvailableMemoryBytesOverride() > 0L
                 ? config.getAvailableMemoryBytesOverride()
                 : GenerationRuntimeBudget.detectPostLoadAvailableMemoryBytes();
+        boolean backendManagesKv = backend.managesOwnKvState();
+        long prefillActBytes = GenerationRuntimeBudget.estimatePrefillActivationBytes(
+                modelMetadata, config.getPrefillChunkSize(), config.getMaxContextLength());
+        long perSlotManagedBytes = backendManagesKv
+                ? backend.estimateStateMemoryBytesPerSlot(config.getMaxContextLength())
+                : 0L;
         this.admissionReceipt = GenerationRuntimeBudget.evaluateAdmission(
                 modelMetadata,
-                KvCacheStrategy.PAGED,
+                backendManagesKv ? KvCacheStrategy.STATIC : KvCacheStrategy.PAGED,
                 0,
                 3,
                 availableMem,
@@ -1330,35 +1373,46 @@ public class ContinuousBatchEngine implements AutoCloseable {
                 config.getMaxContextLength(),
                 0L,
                 config.getMaxStreams(),
-                GenerationRuntimeBudget.estimatePrefillActivationBytes(
-                        modelMetadata, config.getPrefillChunkSize(), config.getMaxContextLength()));
-        if (config.isFailClosedMemoryAdmission() && !admissionReceipt.isAdmitted()) {
-            throw new IllegalStateException("ContinuousBatchEngine fail-closed memory admission refused: "
-                    + admissionReceipt.getRefusalReason());
+                prefillActBytes);
+        if (config.isFailClosedMemoryAdmission()) {
+            if (backendManagesKv && perSlotManagedBytes > 0L && availableMem > 0L) {
+                long requiredHybridBytes = perSlotManagedBytes * (long) config.getMaxStreams() + prefillActBytes;
+                if (requiredHybridBytes > availableMem) {
+                    throw new IllegalStateException("ContinuousBatchEngine fail-closed hybrid memory admission refused: "
+                            + "required=" + requiredHybridBytes + " bytes (maxStreams=" + config.getMaxStreams()
+                            + ", perSlot=" + perSlotManagedBytes + ", prefillAct=" + prefillActBytes
+                            + ") > available=" + availableMem + " bytes");
+                }
+            } else if (!admissionReceipt.isAdmitted()) {
+                throw new IllegalStateException("ContinuousBatchEngine fail-closed memory admission refused: "
+                        + admissionReceipt.getRefusalReason());
+            }
         }
 
         DataType resolvedKvDtype = kvDtype == null ? DataType.FLOAT : kvDtype;
         this.numKvHeads = numKvHeads;
         this.headDim = headDim;
         this.kvDtype = resolvedKvDtype;
-        this.layerCaches = new PagedKVCache[numLayers];
-        this.hostOffloaders = new KVCacheHostOffloader[numLayers];
+        this.layerCaches = backendManagesKv ? new PagedKVCache[0] : new PagedKVCache[numLayers];
+        this.hostOffloaders = backendManagesKv ? new KVCacheHostOffloader[0] : new KVCacheHostOffloader[numLayers];
         ExecutorService createdAsyncExecutor = null;
         ContinuousBatchScheduler createdScheduler = null;
         try {
-            for (int layer = 0; layer < numLayers; layer++) {
-                this.layerCaches[layer] = new PagedKVCache(
-                        config.getMaxStreams(),
-                        config.getMaxContextLength(),
-                        numKvHeads,
-                        headDim,
-                        config.getBlockSize(),
-                        resolvedKvDtype,
-                        config.getPoolHeadroomFactor(),
-                        config.getActiveKvQuantFormat());
-                this.layerCaches[layer].setPersistentPrefixCacheEnabled(config.isEnablePersistentPrefixCache());
-                if (config.getKvCacheQuantFormat() != null) {
-                    this.layerCaches[layer].setColdBlockQuantFormat(config.getKvCacheQuantFormat());
+            if (!backendManagesKv) {
+                for (int layer = 0; layer < numLayers; layer++) {
+                    this.layerCaches[layer] = new PagedKVCache(
+                            config.getMaxStreams(),
+                            config.getMaxContextLength(),
+                            numKvHeads,
+                            headDim,
+                            config.getBlockSize(),
+                            resolvedKvDtype,
+                            config.getPoolHeadroomFactor(),
+                            config.getActiveKvQuantFormat());
+                    this.layerCaches[layer].setPersistentPrefixCacheEnabled(config.isEnablePersistentPrefixCache());
+                    if (config.getKvCacheQuantFormat() != null) {
+                        this.layerCaches[layer].setColdBlockQuantFormat(config.getKvCacheQuantFormat());
+                    }
                 }
             }
             if (config.isEnableNgramSpeculation()) {
@@ -1377,7 +1431,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
                     : null;
             createdScheduler = new ContinuousBatchScheduler(config.getMaxStreams(), config.getMaxQueueDepth());
             // Layer 0 cache is attached to scheduler for reference; finishAndCleanup frees all layers cleanly.
-            createdScheduler.setKvCache(this.layerCaches[0]);
+            if (this.layerCaches.length > 0) {
+                createdScheduler.setKvCache(this.layerCaches[0]);
+            }
         } catch (Throwable t) {
             // Release all already-allocated layer KV pools before propagating OOM/init failure;
             // under org.nd4j.noarraygc=true, unclosed pools stay pinned on GPU indefinitely.
@@ -1746,7 +1802,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         int totalStepLanes = decodeSlots.size() + coBatchedPrefillSlots.size();
         if (totalStepLanes > 0) {
             // Ensure KV headroom for this batched step, preempting lowest-priority slot if needed.
-            if (config.isEnableKvPreemption() && layerCaches[0].getNumFreeBlocks() < totalStepLanes) {
+            if (layerCaches.length > 0 && config.isEnableKvPreemption() && layerCaches[0].getNumFreeBlocks() < totalStepLanes) {
                 preemptForKvHeadroom(totalStepLanes, -1);
                 decodeSlots.removeIf(a -> scheduler.getSlotState(a.getSlotIndex())
                         != ContinuousBatchScheduler.SlotState.DECODE);
@@ -1878,7 +1934,8 @@ public class ContinuousBatchEngine implements AutoCloseable {
     }
 
     private boolean tryAttachPersistentPrefix(int targetSlot, RequestMeta targetMeta) {
-        if (!config.isEnablePersistentPrefixCache() || targetMeta.promptTokenIds.length <= config.getBlockSize()) {
+        if (layerCaches.length == 0 || !config.isEnablePersistentPrefixCache()
+                || targetMeta.promptTokenIds.length <= config.getBlockSize()) {
             return false;
         }
         int matchedBlocks = layerCaches[0].attachCachedPrefix(targetSlot, targetMeta.promptTokenIds);
@@ -1907,7 +1964,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
     }
 
     private boolean ensureKvHeadroomOrPreempt(int protectedSlot, int neededBlocks) {
-        if (!config.isEnableKvPreemption() || layerCaches[0].getNumFreeBlocks() >= neededBlocks) {
+        if (layerCaches.length == 0 || !config.isEnableKvPreemption() || layerCaches[0].getNumFreeBlocks() >= neededBlocks) {
             return true;
         }
         preemptForKvHeadroom(neededBlocks, protectedSlot);
@@ -1947,6 +2004,10 @@ public class ContinuousBatchEngine implements AutoCloseable {
     private boolean trySwapInPreemptedSlot(int slotIdx,
                                            ContinuousBatchScheduler.SlotAssignment assignment,
                                            RequestMeta meta) {
+        if (layerCaches.length == 0) {
+            fallbackFromHostSwapToRecompute(assignment, meta);
+            return false;
+        }
         String key = swapKeyFor(meta.requestId);
         int neededBlocks = layerCaches[0].getSwappedBlockCount(key);
         if (neededBlocks <= 0 || layerCaches[0].getNumFreeBlocks() < neededBlocks) {
@@ -2009,6 +2070,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
     }
 
     private void preemptForKvHeadroom(int neededBlocks, int protectedSlot) {
+        if (layerCaches.length == 0) {
+            return;
+        }
         while (layerCaches[0].getNumFreeBlocks() < neededBlocks) {
             int victim = scheduler.selectPreemptionVictim();
             if (victim < 0 || victim == protectedSlot) {
@@ -2252,7 +2316,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
 
     /** Total active KV pool bytes across all layers (quantized footprint when active-quantized). */
     public long getActiveKvMemoryBytes() {
-        long total = 0L;
+        long total = backend.getManagedStateMemoryBytes();
         for (PagedKVCache cache : layerCaches) {
             total += cache.getActiveKvMemoryBytes();
         }
@@ -2474,6 +2538,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
                             cache.rollbackSequence(slotIdx, rollbackTarget);
                         }
                     }
+                    backend.onSlotRollback(slotIdx, rollbackTarget);
                     meta.kvPosition = rollbackTarget;
                     recordEmittedToken(slotIdx, a, meta, finalToken);
                     checkAndFinishIfTerminal(slotIdx, a, meta, finalToken);
@@ -2740,12 +2805,20 @@ public class ContinuousBatchEngine implements AutoCloseable {
         return Collections.unmodifiableMap(new LinkedHashMap<>(completedResults));
     }
 
+    /** Return the number of allocated paged KV layer pools (0 when backend manages its own state). */
+    public int getLayerKvCacheCount() {
+        return layerCaches.length;
+    }
+
     /** Return the shared paged KV cache for {@code layerIdx} (for inspection/testing). */
     public PagedKVCache getLayerKvCache(int layerIdx) {
         return layerCaches[layerIdx];
     }
 
     private void trySharePrefixFromActiveDonor(int targetSlot, RequestMeta targetMeta) {
+        if (layerCaches.length == 0) {
+            return;
+        }
         int blockSize = config.getBlockSize();
         if (targetMeta.promptTokenIds.length <= blockSize) {
             return;
@@ -2806,6 +2879,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         }
         scheduler.finishSlot(slotIdx, reason);
         slotMetas.remove(slotIdx);
+        backend.onSlotReleased(slotIdx);
         if (backend instanceof PagedSameDiffStepBackend) {
             ((PagedSameDiffStepBackend) backend).clearSlotHiddenState(slotIdx);
         }
@@ -2919,6 +2993,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
             pagedBackend.clearLoraPackCache();
             pagedBackend.clearReusableFeedBuffers();
         }
+        backend.closeBackend();
         adapterRegistry.close();
         for (RequestMeta meta : requestMetas.values()) {
             if (meta != null && meta.multimodalEmbeddings != null && !meta.multimodalEmbeddings.wasClosed()) {

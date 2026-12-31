@@ -34,9 +34,9 @@ import java.util.Arrays;
  * metadata constants. Matches {@code Qwen4PleHasher} and {@code llama.cpp}
  * {@code llm_graph_input_qwen4exp_ple} bit-for-bit.
  */
-final class PleNgramHasher {
+public final class PleNgramHasher {
 
-    static final String PLE_NGRAM_IDS_INPUT = "ple_ngram_ids";
+    public static final String PLE_NGRAM_IDS_INPUT = "ple_ngram_ids";
     private static final String META_VAR = "qwen4_ple_meta";
     private static final String MULTIPLIERS_VAR = "qwen4_ple_multipliers";
     private static final String HEAD_OFFSETS_VAR = "qwen4_ple_head_offsets";
@@ -50,8 +50,8 @@ final class PleNgramHasher {
     private final long[] headVocabSizes;
     private final long[] headOffsets;
 
-    PleNgramHasher(int ngramSize, int headsPerNgram, long eosTokenId,
-                   long[] multipliers, long[] headVocabSizes, long[] headOffsets) {
+    public PleNgramHasher(int ngramSize, int headsPerNgram, long eosTokenId,
+                          long[] multipliers, long[] headVocabSizes, long[] headOffsets) {
         this.ngramSize = ngramSize;
         this.headsPerNgram = headsPerNgram;
         this.totalHeads = (ngramSize - 1) * headsPerNgram;
@@ -65,7 +65,7 @@ final class PleNgramHasher {
      * Build a runtime PLE hasher from a SameDiff graph if it declares {@code ple_ngram_ids}.
      * Returns {@code null} when the graph does not use PLE inputs.
      */
-    static PleNgramHasher fromGraph(SameDiff decoder) {
+    public static PleNgramHasher fromGraph(SameDiff decoder) {
         if (decoder == null || !decoder.hasVariable(PLE_NGRAM_IDS_INPUT)) {
             return null;
         }
@@ -96,35 +96,35 @@ final class PleNgramHasher {
         return new PleNgramHasher(ngramSize, headsPerNgram, 0L, mults, vocabs, offsets);
     }
 
-    int getNgramSize() {
+    public int getNgramSize() {
         return ngramSize;
     }
 
-    int getHeadsPerNgram() {
+    public int getHeadsPerNgram() {
         return headsPerNgram;
     }
 
-    int getTotalHeads() {
+    public int getTotalHeads() {
         return totalHeads;
     }
 
-    long getEosTokenId() {
+    public long getEosTokenId() {
         return eosTokenId;
     }
 
-    long[] getMultipliers() {
+    public long[] getMultipliers() {
         return multipliers;
     }
 
-    long[] getHeadVocabSizes() {
+    public long[] getHeadVocabSizes() {
         return headVocabSizes;
     }
 
-    long[] getHeadOffsets() {
+    public long[] getHeadOffsets() {
         return headOffsets;
     }
 
-    int getHistoryLength() {
+    public int getHistoryLength() {
         return Math.max(0, ngramSize - 1);
     }
 
@@ -133,7 +133,7 @@ final class PleNgramHasher {
      * Used after native {@code AutoregressiveDecode} returns so multi-turn continuations resume
      * with the exact predecessor window immediately before the unwritten {@code lastGeneratedToken}.
      */
-    void advanceHistory(long[] prevHistory, java.util.List<Integer> tokens, int count) {
+    public void advanceHistory(long[] prevHistory, java.util.List<Integer> tokens, int count) {
         int nPrev = getHistoryLength();
         if (prevHistory == null || tokens == null || nPrev <= 0 || count <= 0) {
             return;
@@ -151,7 +151,7 @@ final class PleNgramHasher {
      * Build the predecessor history window {@code [ngramSize - 1]} immediately preceding
      * {@code position} in {@code promptTokens} (oldest-first, {@code -1} when before start).
      */
-    long[] historyBefore(int[] promptTokens, int position) {
+    public long[] historyBefore(int[] promptTokens, int position) {
         int nPrev = getHistoryLength();
         long[] hist = new long[nPrev];
         Arrays.fill(hist, -1L);
@@ -171,8 +171,8 @@ final class PleNgramHasher {
      * {@code tokens[offset .. offset + actualLen)}, padding trailing positions with token 0,
      * and optionally advancing {@code prevHistory} in place across {@code actualLen} real tokens.
      */
-    INDArray computeHashIds(int[] tokens, int offset, int actualLen, int paddedSeqLen,
-                            long[] prevHistory, boolean updateHistory) {
+    public INDArray computeHashIds(int[] tokens, int offset, int actualLen, int paddedSeqLen,
+                                   long[] prevHistory, boolean updateHistory) {
         long[] flat = new long[paddedSeqLen * totalHeads];
         computeHashIdsInto(tokens, offset, actualLen, paddedSeqLen, prevHistory, updateHistory, flat);
         return Nd4j.createFromArray(flat).reshape('c', 1, paddedSeqLen, totalHeads);
@@ -182,7 +182,7 @@ final class PleNgramHasher {
      * Compute hash indices for a single decode token {@code tokenId} into a {@code [1, decodeWidth, totalHeads]}
      * INT64 buffer (in place), advancing {@code prevHistory} by one token when {@code updateHistory} is true.
      */
-    void writeSingleTokenInto(INDArray target, int tokenId, long[] prevHistory, boolean updateHistory) {
+    public void writeSingleTokenInto(INDArray target, int tokenId, long[] prevHistory, boolean updateHistory) {
         int width = (int) target.size(1);
         int[] one = new int[]{tokenId};
         long[] flat = new long[width * totalHeads];
@@ -193,9 +193,32 @@ final class PleNgramHasher {
     }
 
     /**
+     * Compute {@code [batch, 1, totalHeads]} INT64 hash indices for a batched single-token decode step,
+     * using each lane's predecessor history {@code prevHistories[b]} and advancing it in place when
+     * {@code updateHistory && (activeMask == null || activeMask[b])}.
+     */
+    public INDArray computeBatchSingleTokenHashIds(int[] tokenIds,
+                                                   long[][] prevHistories,
+                                                   boolean[] activeMask,
+                                                   boolean updateHistory) {
+        int batch = tokenIds.length;
+        long[] flat = new long[batch * totalHeads];
+        long[] rowBuf = new long[totalHeads];
+        int[] one = new int[1];
+        for (int b = 0; b < batch; b++) {
+            boolean active = activeMask == null || activeMask[b];
+            one[0] = active ? tokenIds[b] : 0;
+            long[] hist = (prevHistories != null && b < prevHistories.length) ? prevHistories[b] : null;
+            computeHashIdsInto(one, 0, 1, 1, active ? hist : null, active && updateHistory, rowBuf);
+            System.arraycopy(rowBuf, 0, flat, b * totalHeads, totalHeads);
+        }
+        return Nd4j.createFromArray(flat).reshape('c', batch, 1, totalHeads);
+    }
+
+    /**
      * Compute {@code [batch, seqLen, totalHeads]} INT64 hash indices for scoring / batched forward passes.
      */
-    INDArray computeHashIdsForBatch(INDArray inputIds) {
+    public INDArray computeHashIdsForBatch(INDArray inputIds) {
         int batch = (int) inputIds.size(0);
         int seqLen = (int) inputIds.size(1);
         long[] flat = new long[batch * seqLen * totalHeads];

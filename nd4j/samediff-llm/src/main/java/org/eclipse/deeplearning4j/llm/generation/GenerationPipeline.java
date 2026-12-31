@@ -423,13 +423,63 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /**
+     * Returns {@code true} when this pipeline's decoder uses in-graph KV caches and/or recurrent/QSA
+     * states supported by {@link org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend}.
+     */
+    public boolean supportsHybridContinuousBatching() {
+        return decoder != null
+                && org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend.supportsDecoder(
+                        decoder, ioConfig);
+    }
+
+    /**
+     * Create a multi-stream {@link ContinuousBatchEngine} backed by
+     * {@link org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend} for hybrid
+     * and in-graph KV-cache decoders (e.g. Qwen4 GDN+QSA+PLE, Qwen3.5/3.6/3.8 GDN, NemoChonk DSA,
+     * Gemma-4 sliding+full). Manages zero-copy {@code [maxStreams, ...]} native GPU slabs directly
+     * without allocating unused {@code PagedKVCache} pools.
+     */
+    public ContinuousBatchEngine createHybridContinuousBatchEngine(ContinuousBatchConfig batchConfig) {
+        Objects.requireNonNull(batchConfig, "batchConfig");
+        if (decoder == null) {
+            throw new IllegalStateException("Decoder graph is required for hybrid continuous batching");
+        }
+        prepareQuantizedKvPlaceholdersIfNeeded();
+        int numLayers = Math.max(1, modelMetadata != null && modelMetadata.getNumLayers() > 0
+                ? modelMetadata.getNumLayers() : 1);
+        int numKvHeads = Math.max(1, modelMetadata != null && modelMetadata.getNumKvHeads() > 0
+                ? modelMetadata.getNumKvHeads() : 1);
+        int headDim = Math.max(1, modelMetadata != null && modelMetadata.getHeadDim() > 0
+                ? modelMetadata.getHeadDim() : 64);
+        org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend stepBackend =
+                new org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend(
+                        decoder,
+                        ioConfig,
+                        config,
+                        batchConfig.getMaxStreams(),
+                        batchConfig.getMaxContextLength(),
+                        kvPlaceholderOriginalShapes,
+                        org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend
+                                .resolvePerBatchPositionsEnabled());
+        DataType resolvedKvDtype = resolveConfiguredKvDataType();
+        return createContinuousBatchEngine(
+                batchConfig, stepBackend, numLayers, numKvHeads, headDim, resolvedKvDtype);
+    }
+
+    /**
      * Create a universal {@link ContinuousBatchEngine} backed by this pipeline's standard
      * {@code decoder} graph (works for HuggingFace {@code AutoModel}, {@code .sdz}, and any
      * architecture without a dedicated paged decode graph, enabling priority scheduling,
      * backpressure, deadlines, cancellation, streaming stop holdback, speculation, and SLOs).
+     * Automatically selects {@link org.eclipse.deeplearning4j.llm.generation.batch.HybridStatefulStepBackend}
+     * for in-graph KV / hybrid recurrent decoders (such as Qwen4) so multi-stream {@code C2/C4/C8}
+     * serving runs with full per-slot state isolation instead of stateless re-evaluation.
      */
     public ContinuousBatchEngine createUniversalContinuousBatchEngine(ContinuousBatchConfig batchConfig) {
         Objects.requireNonNull(batchConfig, "batchConfig");
+        if (supportsHybridContinuousBatching()) {
+            return createHybridContinuousBatchEngine(batchConfig);
+        }
         int numLayers = Math.max(1, modelMetadata != null && modelMetadata.getNumLayers() > 0
                 ? modelMetadata.getNumLayers() : 1);
         int numKvHeads = Math.max(1, modelMetadata != null && modelMetadata.getNumKvHeads() > 0
@@ -441,6 +491,12 @@ public class GenerationPipeline implements AutoCloseable {
                         decoder,
                         ioConfig != null ? ioConfig.getInputIdsName() : "input_ids",
                         ioConfig != null ? ioConfig.getLogitsOutputName() : "lm_logits");
+        DataType resolvedKvDtype = resolveConfiguredKvDataType();
+        return createContinuousBatchEngine(
+                batchConfig, stepBackend, numLayers, numKvHeads, headDim, resolvedKvDtype);
+    }
+
+    private DataType resolveConfiguredKvDataType() {
         DataType resolvedKvDtype = DataType.FLOAT;
         if (decoder != null && ioConfig != null && ioConfig.getKvCachePrefix() != null) {
             String prefix = ioConfig.getKvCachePrefix();
@@ -456,8 +512,57 @@ public class GenerationPipeline implements AutoCloseable {
                 && embeddingTable.dataType() != null && embeddingTable.dataType().isFPType()) {
             resolvedKvDtype = embeddingTable.dataType();
         }
-        return createContinuousBatchEngine(
-                batchConfig, stepBackend, numLayers, numKvHeads, headDim, resolvedKvDtype);
+        return resolvedKvDtype;
+    }
+
+    private void prepareQuantizedKvPlaceholdersIfNeeded() {
+        if (decoder == null || config == null
+                || config.getKvCacheStrategy() != KvCacheStrategy.QUANTIZED
+                || config.getKvQuantFormat() <= 0) {
+            return;
+        }
+        ModelIOConfig.KVCacheNames kvInputNames = ModelIOConfig.findKVCacheInputNames(decoder);
+        if (kvInputNames == null || kvInputNames.keyNames.isEmpty()) {
+            return;
+        }
+        Map<String, DataType> kvInt8 = new LinkedHashMap<>();
+        for (int i = 0; i < kvInputNames.keyNames.size(); i++) {
+            String kName = kvInputNames.keyNames.get(i);
+            String vName = kvInputNames.valueNames.get(i);
+            if (decoder.hasVariable(kName) && decoder.getVariable(kName).dataType() != DataType.INT8) {
+                kvInt8.put(kName, DataType.INT8);
+            }
+            if (decoder.hasVariable(vName) && decoder.getVariable(vName).dataType() != DataType.INT8) {
+                kvInt8.put(vName, DataType.INT8);
+            }
+        }
+        if (!kvInt8.isEmpty()) {
+            if (kvPlaceholderOriginalDtypes == null) {
+                kvPlaceholderOriginalDtypes = new LinkedHashMap<>();
+                kvPlaceholderOriginalShapes = new LinkedHashMap<>();
+                for (String kvn : kvInt8.keySet()) {
+                    kvPlaceholderOriginalDtypes.put(kvn, decoder.getVariable(kvn).dataType());
+                    long[] declared = decoder.getVariable(kvn).getShape();
+                    kvPlaceholderOriginalShapes.put(kvn, declared != null ? declared.clone() : null);
+                }
+            }
+            decoder.convertDataTypes(kvInt8);
+            for (String kvn : kvInt8.keySet()) {
+                long[] declared = decoder.getVariable(kvn).getShape();
+                if (declared != null && declared.length == 4) {
+                    decoder.getVariable(kvn).setShape(declared[0], declared[1], declared[2], -1);
+                }
+            }
+        }
+        if (!kvQuantFormatApplied) {
+            int nativeKvFormat = mapConfiguredKvQuantFormat(config.getKvQuantFormat());
+            int attentionOps = applyKvQuantFormat(decoder, nativeKvFormat);
+            if (attentionOps == 0 && nativeKvFormat != KVCacheQuantize.FORMAT_INT8) {
+                throw new IllegalStateException("KV quantization format " + nativeKvFormat
+                        + " is decoded by the dot_product_attention_v2 KV-cache ops, but the decoder has none.");
+            }
+            kvQuantFormatApplied = true;
+        }
     }
 
     /** Declared model context window length in tokens (0 if unknown). */
@@ -5500,7 +5605,7 @@ public class GenerationPipeline implements AutoCloseable {
     }
 
     /** Map public configuration values (1..4) to the native op enum (0..3). */
-    static int mapConfiguredKvQuantFormat(int configuredFormat) {
+    public static int mapConfiguredKvQuantFormat(int configuredFormat) {
         if (configuredFormat < 1 || configuredFormat > 4) {
             throw new IllegalArgumentException(
                     "Configured KV quantization format must be in [1,4], got "
@@ -5556,7 +5661,7 @@ public class GenerationPipeline implements AutoCloseable {
      * in {@code decoder} is a {@link DotProductAttentionV2} op reading it solely as {@code attentionBias}
      * (input 8 in KV-cache layout or input 5 in non-cache layout).</p>
      */
-    static boolean canElideMaterializedCausalMask(
+    public static boolean canElideMaterializedCausalMask(
             SameDiff decoder,
             String causalMaskName,
             GenerationPipelineConfig config,
@@ -8976,9 +9081,9 @@ public class GenerationPipeline implements AutoCloseable {
         return requireRecurrentStateShape(decoder, pair, -1L);
     }
 
-    private static long[] requireRecurrentStateShape(SameDiff decoder,
-                                                     ModelIOConfig.RecurrentStatePair pair,
-                                                     long maxKvLen) {
+    public static long[] requireRecurrentStateShape(SameDiff decoder,
+                                                    ModelIOConfig.RecurrentStatePair pair,
+                                                    long maxKvLen) {
         long[] shape;
         if (pair.isQsaKeyCache() && maxKvLen > 0) {
             long[] declared = decoder.hasVariable(pair.inputName)
@@ -9849,7 +9954,7 @@ public class GenerationPipeline implements AutoCloseable {
         return enabled;
     }
 
-    static boolean isInPlaceQsaKeyCache(SameDiff sd, ModelIOConfig.RecurrentStatePair pair) {
+    public static boolean isInPlaceQsaKeyCache(SameDiff sd, ModelIOConfig.RecurrentStatePair pair) {
         if (sd == null || pair == null || !pair.isQsaKeyCache() || pair.outputName == null) {
             return false;
         }
