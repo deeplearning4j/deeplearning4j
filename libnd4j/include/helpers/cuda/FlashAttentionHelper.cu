@@ -10252,33 +10252,8 @@ void fusedGQADecodeImplLauncher(
                    biasStride0, biasStride1, biasStride2, biasStride3,
                    writeCurrentToCacheCode, status);
              };
-             auto launchMultiQMma = [&](auto kernelFn, int slot) {
-               if (multiQSmem > 16384 && dev >= 0 && dev < 16 && !configuredMultiQCarveout[slot][dev]) {
-                 cudaFuncSetAttribute(kernelFn, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                      cudaSharedmemCarveoutMaxShared);
-                 configuredMultiQCarveout[slot][dev] = true;
-               }
-               if (multiQSmem > 40960 && dev >= 0 && dev < 16 && !configuredMultiQMaxSmem[slot][dev]) {
-                 cudaFuncSetAttribute(kernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                      static_cast<int>(multiQSmem));
-                 configuredMultiQMaxSmem[slot][dev] = true;
-               }
-               kernelFn<<<multiQGrid, GQA_MMA_THREADS, multiQSmem, *stream>>>(
-                   query, key, value,
-                   currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
-                   attnBias, partialOut, partialMax, partialSum,
-                   batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, valueDim,
-                   headsPerKvHead, numSplits, scale, isCausal, windowSize,
-                   qStride0, qStride1, qStride2, qStride3,
-                   kStride0, kStride1, kStride2, kStride3,
-                   vStride0, vStride1, vStride2, vStride3,
-                   currentKStride0, currentKStride1, currentKStride2, currentKStride3,
-                   currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-                   biasStride0, biasStride1, biasStride2, biasStride3,
-                   writeCurrentToCacheCode, sparseParams, status);
-             };
              if (useMultiQMmaDim512) {
-               launchMultiQMmaDim512(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>, 0);
+               launchMultiQMma(fusedGQADecodeMultiQMmaDim512SplitKernel<T, KV, B, useBf16MultiQMma, 16, 2>, 0);
              } else if (useMultiQMmaSplitD256Q32) {
                launchMultiQMma(fusedGQADecodeMultiQMmaSplitDSplitKernel<T, KV, B, useBf16MultiQMma, 16, 2, 2, 16, 3>, 1);
              } else if (useMultiQMmaSplitD256Q16) {
@@ -13035,7 +13010,7 @@ static void fusedGQADecodeQuantisedLauncher(
               reinterpret_cast<const int8_t*>(vKeyCache), reinterpret_cast<const float*>(vKeyScales),
               reinterpret_cast<const int8_t*>(vValueCache), reinterpret_cast<const float*>(vValueScales),
               reinterpret_cast<const T*>(vCurrentKeyWindow), reinterpret_cast<const T*>(vCurrentValueWindow),
-              reinterpret_cast<const LongType*>(vCurrentKvPosition), currentSeq,
+              vCurrentKvPosition, currentSeq,
               typedBias, reinterpret_cast<T*>(vOutput),
               batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, headsPerKvHead,
               scale, isCausal, windowSize,
@@ -13121,7 +13096,7 @@ static void fusedGQADecodeQuantisedLauncher(
                 reinterpret_cast<const int8_t*>(vKeyCache), reinterpret_cast<const float*>(vKeyScales),
                 reinterpret_cast<const int8_t*>(vValueCache), reinterpret_cast<const float*>(vValueScales),
                 reinterpret_cast<const T*>(vCurrentKeyWindow), reinterpret_cast<const T*>(vCurrentValueWindow),
-                reinterpret_cast<const LongType*>(vCurrentKvPosition), currentSeq,
+                vCurrentKvPosition, currentSeq,
                 reinterpret_cast<const B*>(vAttnBias), partialOut, partialMax, partialSum,
                 batch, seqKV, numQHeads, numKvHeads, headDim, headsPerKvHead, numSplits,
                 scale, isCausal, windowSize,
@@ -13185,7 +13160,7 @@ static void fusedGQADecodeQuantisedLauncher(
       reinterpret_cast<const int8_t*>(vKeyCache), reinterpret_cast<const float*>(vKeyScales),
       reinterpret_cast<const int8_t*>(vValueCache), reinterpret_cast<const float*>(vValueScales),
       reinterpret_cast<const T*>(vCurrentKeyWindow), reinterpret_cast<const T*>(vCurrentValueWindow),
-      reinterpret_cast<const LongType*>(vCurrentKvPosition), currentSeq,
+      vCurrentKvPosition, currentSeq,
       reinterpret_cast<const B*>(vAttnBias), reinterpret_cast<T*>(vOutput),
       reinterpret_cast<T*>(vAttentionScores), reinterpret_cast<T*>(vAttentionLogits),
       batch, seqQ, seqKV, numQHeads, headDim, headsPerKvHead, scale, isCausal,
