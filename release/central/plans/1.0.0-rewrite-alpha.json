@@ -307,9 +307,9 @@
     },
     "cuda-12.9-base": {
       "description": "CUDA 12.9 base (Linux + Windows + preset/common/platform, ~1.23 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--a9270d7b-216a-4493-bffc-a4f7e03dcabe",
+      "portalDeploymentId": "873829e0-4104-4dcc-93ea-b52b3de573ef",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.9,nd4j-cuda-12.9-preset,nd4j-cuda-12.9-backend-common,nd4j-cuda-12.9-platform",
       "skipPublished": true,
@@ -320,26 +320,26 @@
           "kind": "publish-staged",
           "sourceRunId": "52511559084",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-9",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52901677879,
+          "uploadedMb": 583.72
         },
         {
           "id": "win-base",
           "kind": "publish-staged",
           "sourceRunId": "52744062937",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-9",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52901695950,
+          "uploadedMb": 622.58
         }
       ]
     },
     "cuda-12.9-cudnn": {
       "description": "CUDA 12.9 cuDNN helper (nd4j-cuda-12.9-cudnn Linux + Windows, ~1.23 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--5a422cf5-8a91-43fb-8f45-9799ef8e7e19",
+      "portalDeploymentId": "ece59808-66b0-4329-9ace-d05ccc72965a",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.9-cudnn*",
       "skipPublished": true,
@@ -350,26 +350,26 @@
           "kind": "publish-staged",
           "sourceRunId": "52511559084",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52901719884,
+          "uploadedMb": 577.86
         },
         {
           "id": "win-cudnn",
           "kind": "publish-staged",
           "sourceRunId": "52744062937",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-9-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52901736355,
+          "uploadedMb": 622.83
         }
       ]
     },
     "cuda-12.9-compile": {
       "description": "CUDA 12.9 compile helper (nd4j-cuda-12.9-compile Linux + Windows, ~1.24 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--c789a40f-7797-447d-a917-7bd22a50dcbe",
+      "portalDeploymentId": "d291bc6c-faf0-4e4c-a0c6-8ee014125c7e",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.9-compile*",
       "skipPublished": true,
@@ -380,26 +380,26 @@
           "kind": "publish-staged",
           "sourceRunId": "52511559084",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52901760240,
+          "uploadedMb": 664.17
         },
         {
           "id": "win-compile",
           "kind": "publish-staged",
           "sourceRunId": "52744062937",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-9-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52901782219,
+          "uploadedMb": 622.59
         }
       ]
     },
     "cuda-13.1-base": {
       "description": "CUDA 13.1 base (Linux x86_64/arm64 + Windows + preset/common/platform, ~1.35 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--505ec713-d003-4f84-ad80-ee35291dc150",
+      "portalDeploymentId": "a74338cb-cb0d-4838-bc3e-471f4232a618",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-13.1,nd4j-cuda-13.1-preset,nd4j-cuda-13.1-backend-common,nd4j-cuda-13.1-platform",
       "skipPublished": true,
@@ -410,35 +410,35 @@
           "kind": "publish-staged",
           "sourceRunId": "52511549101",
           "artifactPattern": "release-worker-linux-arm64-cuda-13-1",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903585154,
+          "uploadedMb": 109.3
         },
         {
           "id": "linux-x86_64-base",
           "kind": "publish-staged",
           "sourceRunId": "52511563604",
           "artifactPattern": "release-worker-linux-x86_64-cuda-13-1",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903598411,
+          "uploadedMb": 592.63
         },
         {
           "id": "win-base",
           "kind": "publish-staged",
           "sourceRunId": "52511581901",
           "artifactPattern": "release-worker-windows-x86_64-cuda-13-1",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904732699,
+          "uploadedMb": 594.16
         }
       ]
     },
     "cuda-13.1-cudnn": {
       "description": "CUDA 13.1 cuDNN helper (nd4j-cuda-13.1-cudnn Linux x86_64/arm64 + Windows, ~1.35 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--3935570c-f145-435b-a400-48d438b995a2",
+      "portalDeploymentId": "66d053b5-d119-4fe0-a648-89ff61eb3db2",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-13.1-cudnn*",
       "skipPublished": true,
@@ -449,35 +449,35 @@
           "kind": "publish-staged",
           "sourceRunId": "52511549101",
           "artifactPattern": "release-worker-linux-arm64-cuda-13-1-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903618027,
+          "uploadedMb": 109.5
         },
         {
           "id": "linux-x86_64-cudnn",
           "kind": "publish-staged",
           "sourceRunId": "52511563604",
           "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903630761,
+          "uploadedMb": 586.79
         },
         {
           "id": "win-cudnn",
           "kind": "publish-staged",
           "sourceRunId": "52511581901",
           "artifactPattern": "release-worker-windows-x86_64-cuda-13-1-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904750495,
+          "uploadedMb": 594.36
         }
       ]
     },
     "cuda-13.1-compile": {
       "description": "CUDA 13.1 compile helper (nd4j-cuda-13.1-compile Linux x86_64/arm64 + Windows, ~1.40 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--ef9ff282-5aaa-45bd-9cf7-58833af25b3e",
+      "portalDeploymentId": "52adfc87-c7f0-4931-ba88-bd968eb20013",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-13.1-compile*",
       "skipPublished": true,
@@ -488,35 +488,35 @@
           "kind": "publish-staged",
           "sourceRunId": "52511549101",
           "artifactPattern": "release-worker-linux-arm64-cuda-13-1-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903649597,
+          "uploadedMb": 194.17
         },
         {
           "id": "linux-x86_64-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511563604",
           "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903662972,
+          "uploadedMb": 673.44
         },
         {
           "id": "win-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511581901",
           "artifactPattern": "release-worker-windows-x86_64-cuda-13-1-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904767515,
+          "uploadedMb": 594.17
         }
       ]
     },
     "cpu-base": {
       "description": "CPU nd4j-native base (all 8 OSes/arches + preset/common/platform, ~1.15 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--0ee837ba-1cd0-494b-8408-a9855b0eae24",
+      "portalDeploymentId": "f50a7b83-7162-46f8-84a8-12b6706edbe4",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,sdx-aot,nd4j-vulkan*",
       "onlyArtifacts": "nd4j-native,nd4j-native-preset,nd4j-cpu-backend-common,nd4j-native-platform,nd4j-presets-common",
       "skipPublished": true,
@@ -527,54 +527,54 @@
           "kind": "publish-staged",
           "sourceRunId": "52511497215",
           "artifactPattern": "release-worker-linux-x86_64",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903681820,
+          "uploadedMb": 155.4
         },
         {
           "id": "linux-x86_64-compat",
           "kind": "publish-staged",
           "sourceRunId": "52511501808",
           "artifactPattern": "release-worker-*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903694282,
+          "uploadedMb": 73.68
         },
         {
           "id": "linux-arm64-base",
           "kind": "publish-staged",
           "sourceRunId": "52511506639",
           "artifactPattern": "release-worker-linux-arm64",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904791173,
+          "uploadedMb": 139.37
         },
         {
           "id": "win-base",
           "kind": "publish-staged",
           "sourceRunId": "52511511500",
           "artifactPattern": "release-worker-windows-x86_64",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904802524,
+          "uploadedMb": 96.39
         },
         {
           "id": "mac-base",
           "kind": "publish-staged",
           "sourceRunId": "52511516464",
           "artifactPattern": "release-worker-macos-14-arm64",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52905770604,
+          "uploadedMb": 72.99
         },
         {
           "id": "android-base",
           "kind": "publish-staged",
           "sourceRunId": "52511520925,52511525225",
           "artifactPattern": "release-worker-android-*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52905790482,
+          "uploadedMb": 455.26
         },
         {
           "id": "ios-arm64",
@@ -583,17 +583,17 @@
           "artifactPattern": "mobile-ios-sdx-arm64",
           "onlyArtifacts": "nd4j-native",
           "excludeArtifacts": "",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52909557906,
+          "uploadedMb": 145.1
         }
       ]
     },
     "cpu-avx2-avx512": {
       "description": "CPU AVX2 + AVX512 helpers (nd4j-native-avx2, nd4j-native-avx512, ~620 MB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--2418615d-a65a-4a40-afc6-7538f291e999",
+      "portalDeploymentId": "d3c5cd7e-c2ac-4c23-94fb-166fe7bc4f97",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-native-avx2,nd4j-native-avx512",
       "skipPublished": true,
@@ -604,26 +604,26 @@
           "kind": "publish-staged",
           "sourceRunId": "52511497215",
           "artifactPattern": "release-worker-linux-x86_64-avx*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903706508,
+          "uploadedMb": 317.18
         },
         {
           "id": "win-x86_64-avx",
           "kind": "publish-staged",
           "sourceRunId": "52511511500",
           "artifactPattern": "release-worker-windows-x86_64-avx*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903718718,
+          "uploadedMb": 210.89
         }
       ]
     },
     "cpu-onednn": {
       "description": "CPU oneDNN helper (nd4j-native-onednn Linux x86_64/arm64 + Windows, ~1.10 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--748d8546-a946-4a27-9707-c481a61c310f",
+      "portalDeploymentId": "f7588118-240f-4297-95af-20d3c87a6def",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-native-onednn",
       "skipPublished": true,
@@ -634,35 +634,35 @@
           "kind": "publish-staged",
           "sourceRunId": "52511497215",
           "artifactPattern": "release-worker-linux-x86_64-onednn*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903731898,
+          "uploadedMb": 570.37
         },
         {
           "id": "win-x86_64-onednn",
           "kind": "publish-staged",
           "sourceRunId": "52511511500",
           "artifactPattern": "release-worker-windows-x86_64-onednn*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52903744980,
+          "uploadedMb": 369.9
         },
         {
           "id": "linux-arm64-onednn",
           "kind": "publish-staged",
           "sourceRunId": "52511506639",
           "artifactPattern": "release-worker-linux-arm64-onednn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904779380,
+          "uploadedMb": 160.1
         }
       ]
     },
     "cpu-armcompute-mps": {
       "description": "CPU ARM Compute + Apple MPS helpers (nd4j-native-armcompute, nd4j-native-mps, ~800 MB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--44a5ffea-93e1-45dc-b0d9-168304e5a530",
+      "portalDeploymentId": "bfa4f452-3e41-43ee-9b5c-b365b7e51a9e",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-native-armcompute,nd4j-native-mps",
       "skipPublished": true,
@@ -673,26 +673,26 @@
           "kind": "publish-staged",
           "sourceRunId": "52511506639",
           "artifactPattern": "release-worker-linux-arm64-armcompute*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904050501,
+          "uploadedMb": 386.48
         },
         {
           "id": "mac-arm64-mps",
           "kind": "publish-staged",
           "sourceRunId": "52511516464",
           "artifactPattern": "release-worker-macos-14-arm64-mps*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904069362,
+          "uploadedMb": 369.98
         }
       ]
     },
     "cpu-compile": {
       "description": "CPU compile helper (nd4j-native-compile Linux/Win/arm64/macOS, ~1.05 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--ffe95645-b4ef-4691-ada0-a11dae20c512",
+      "portalDeploymentId": "816498bf-912d-4f34-a0cf-3276a2eeed9b",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-native-compile",
       "skipPublished": true,
@@ -703,44 +703,44 @@
           "kind": "publish-staged",
           "sourceRunId": "52511497215",
           "artifactPattern": "release-worker-linux-x86_64-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904081219,
+          "uploadedMb": 341.29
         },
         {
           "id": "win-x86_64-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511511500",
           "artifactPattern": "release-worker-windows-x86_64-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904099460,
+          "uploadedMb": 96.4
         },
         {
           "id": "linux-arm64-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511506639",
           "artifactPattern": "release-worker-linux-arm64-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52905101694,
+          "uploadedMb": 234.95
         },
         {
           "id": "mac-arm64-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511516464",
           "artifactPattern": "release-worker-macos-14-arm64-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52905113285,
+          "uploadedMb": 184.99
         }
       ]
     },
     "cpu-compile-ext": {
       "description": "CPU extended compile helpers (compile-avx2, compile-avx512, onednn-compile, ~1.00 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--e701ae6b-8aa9-4814-b472-9f71b4b2d06d",
+      "portalDeploymentId": "f2be0019-e5c9-4231-85df-953a928dbf62",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-native-compile-avx2,nd4j-native-compile-avx512,nd4j-native-onednn-compile",
       "skipPublished": true,
@@ -751,26 +751,26 @@
           "kind": "publish-staged",
           "sourceRunId": "52511497215",
           "artifactPattern": "release-worker-linux-x86_64-compile-avx*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904113187,
+          "uploadedMb": 699.38
         },
         {
           "id": "linux-arm64-onednn-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511506639",
           "artifactPattern": "release-worker-linux-arm64-onednn-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904134077,
+          "uploadedMb": 255.79
         }
       ]
     },
     "cuda-12.6-win-and-base": {
       "description": "CUDA 12.6 Java/preset/platform + Windows base (nd4j-cuda-12.6-windows-x86_64, ~1.00 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--1a1dd541-ca28-418b-a945-f6e3b0eb3326",
+      "portalDeploymentId": "a23c4801-cdb8-4b92-b7d0-209e1c76f49c",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.6,nd4j-cuda-12.6-preset,nd4j-cuda-12.6-backend-common,nd4j-cuda-12.6-platform,nd4j-cuda-12.6-windows-x86_64,nd4j-cuda-12.6-windows-x86_64-deps*",
       "skipPublished": true,
@@ -782,9 +782,9 @@
           "sourceRunId": "52511554495",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
           "onlyArtifacts": "nd4j-cuda-12.6,nd4j-cuda-12.6-preset,nd4j-cuda-12.6-backend-common,nd4j-cuda-12.6-platform",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904479801,
+          "uploadedMb": 6.08
         },
         {
           "id": "win-base",
@@ -792,17 +792,17 @@
           "sourceRunId": "52728093631",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-6",
           "onlyArtifacts": "nd4j-cuda-12.6-windows-x86_64,nd4j-cuda-12.6-windows-x86_64-deps*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904491904,
+          "uploadedMb": 986.26
         }
       ]
     },
     "cuda-12.6-linux": {
       "description": "CUDA 12.6 Linux base (nd4j-cuda-12.6-linux-x86_64 + deps, ~1.24 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--f346d938-44df-4940-afc0-c2fbfefac552",
+      "portalDeploymentId": "cdec0ea1-d646-4d63-9a06-e1d51881b3eb",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.6-linux-x86_64,nd4j-cuda-12.6-linux-x86_64-deps*",
       "skipPublished": true,
@@ -813,17 +813,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511554495",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904509245,
+          "uploadedMb": 1232.01
         }
       ]
     },
     "cuda-12.6-cudnn-linux": {
       "description": "CUDA 12.6 Linux cuDNN (nd4j-cuda-12.6-cudnn-linux-x86_64 + deps, ~1.24 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--1683aa8a-983f-473c-8f2e-aff643a2ea75",
+      "portalDeploymentId": "7b49f2f4-0a73-49f4-9c23-556928c1b0d5",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.6-cudnn-linux-x86_64,nd4j-cuda-12.6-cudnn-linux-x86_64-deps*",
       "skipPublished": true,
@@ -834,17 +834,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511554495",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904516140,
+          "uploadedMb": 1232.25
         }
       ]
     },
     "cuda-12.6-cudnn-win": {
       "description": "CUDA 12.6 Windows cuDNN (nd4j-cuda-12.6-cudnn-windows-x86_64 + deps, ~0.99 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--10838b33-2f56-4057-93c3-bf8853564282",
+      "portalDeploymentId": "8257fb58-193a-47c6-bece-54144e605c54",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.6-cudnn-windows-x86_64,nd4j-cuda-12.6-cudnn-windows-x86_64-deps*",
       "skipPublished": true,
@@ -855,17 +855,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52728093631",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904522955,
+          "uploadedMb": 986.46
         }
       ]
     },
     "cuda-12.6-compile-linux": {
       "description": "CUDA 12.6 Linux compile (nd4j-cuda-12.6-compile-linux-x86_64 + deps, ~1.32 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--17e6e82f-f766-4784-bd69-b07f8109b685",
+      "portalDeploymentId": "e69db10f-baf8-4e57-a83f-e32a98780de1",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.6-compile-linux-x86_64,nd4j-cuda-12.6-compile-linux-x86_64-deps*",
       "skipPublished": true,
@@ -876,17 +876,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511554495",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904529642,
+          "uploadedMb": 1318.81
         }
       ]
     },
     "cuda-12.6-compile-win": {
       "description": "CUDA 12.6 Windows compile (nd4j-cuda-12.6-compile-windows-x86_64 + deps, ~0.99 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--ebee2c34-378e-457a-ab6c-f3aa6c6d62fa",
+      "portalDeploymentId": "906e9b02-586d-46d5-ba78-d60bfd3a3df8",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx",
       "onlyArtifacts": "nd4j-cuda-12.6-compile-windows-x86_64,nd4j-cuda-12.6-compile-windows-x86_64-deps*",
       "skipPublished": true,
@@ -897,17 +897,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52728093631",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52904536692,
+          "uploadedMb": 986.26
         }
       ]
     },
     "zluda-win-and-base": {
       "description": "ZLUDA 12.9 Java/platform + Windows ROCm 6.2.4/7.2.4/10.0.0 (~1.70 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--69457e7e-df32-49d7-a8dc-5e69bd4ec6dd",
+      "portalDeploymentId": "24ee4754-6faf-477f-8041-3cbba08f68ed",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9,nd4j-zluda-12.9-platform,nd4j-zluda-12.9-rocm-*-windows-x86_64*",
       "skipPublished": true,
@@ -918,17 +918,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12.9-zluda-*",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52909923935,
+          "uploadedMb": 1703.85
         }
       ]
     },
     "zluda-linux-10-base": {
       "description": "ZLUDA 12.9 Linux ROCm 10.0.0 base (~1.05 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--9f700361-6454-4bff-a882-34501cd9526e",
+      "portalDeploymentId": "5182ad87-b2dc-4c1f-b936-a10480c78a6f",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-10.0.0-linux-x86_64,nd4j-zluda-12.9-rocm-10.0.0-linux-x86_64-deps*",
       "skipPublished": true,
@@ -939,17 +939,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52909936066,
+          "uploadedMb": 1059.86
         }
       ]
     },
     "zluda-linux-10-compile": {
       "description": "ZLUDA 12.9 Linux ROCm 10.0.0 compile (~1.15 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--d342614f-efff-4f30-b46f-f84fffae4453",
+      "portalDeploymentId": "e664241a-081b-4049-8763-afb204fa06fc",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-10.0.0-compile-linux-x86_64,nd4j-zluda-12.9-rocm-10.0.0-compile-linux-x86_64-deps*",
       "skipPublished": true,
@@ -960,17 +960,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52909954064,
+          "uploadedMb": 1146.35
         }
       ]
     },
     "zluda-linux-624-base-p1": {
       "description": "ZLUDA 12.9 Linux ROCm 6.2.4 base part 1 (primary + deps1, ~1.20 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--6b23bb9f-4f4a-4659-a3e0-a993120ae996",
+      "portalDeploymentId": "8df296b4-4861-46f9-bfbe-608f81493912",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64,nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps1",
       "skipPublished": true,
@@ -981,17 +981,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52909970626,
+          "uploadedMb": 1532.68
         }
       ]
     },
     "zluda-linux-624-base-p2": {
       "description": "ZLUDA 12.9 Linux ROCm 6.2.4 base part 2 (deps2..deps4, ~1.60 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--dd106ad4-7ef8-4a76-ae24-a7d9675ce627",
+      "portalDeploymentId": "c30e6b6e-d890-4be9-976e-97ec91df26e8",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps4",
       "skipPublished": true,
@@ -1002,17 +1002,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52909981754,
+          "uploadedMb": 1204.62
         }
       ]
     },
     "zluda-linux-624-compile-p1": {
       "description": "ZLUDA 12.9 Linux ROCm 6.2.4 compile part 1 (primary + deps1, ~1.20 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--93c98a51-153c-4256-8a14-02ccbe559d7f",
+      "portalDeploymentId": "d3f5fbfb-0fd4-4aad-b9e9-55a9448731ee",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64,nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps1",
       "skipPublished": true,
@@ -1023,17 +1023,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52910014670,
+          "uploadedMb": 1601.13
         }
       ]
     },
     "zluda-linux-624-compile-p2": {
       "description": "ZLUDA 12.9 Linux ROCm 6.2.4 compile part 2 (deps2..deps4, ~1.60 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--4b03e530-2e76-43e4-b104-14507d8f591e",
+      "portalDeploymentId": "68f1fe90-94c8-4ca5-bbcf-ac8ef68d615b",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps4",
       "skipPublished": true,
@@ -1044,17 +1044,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52910033549,
+          "uploadedMb": 1222.69
         }
       ]
     },
     "zluda-linux-724-base-p1": {
       "description": "ZLUDA 12.9 Linux ROCm 7.2.4 base part 1 (primary + deps1, ~1.20 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--b6c9236f-d225-4c61-a6a1-4f79c4a8a53d",
+      "portalDeploymentId": "ce3474e0-8332-4871-b750-fc5f85ccbf7e",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64,nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps1",
       "skipPublished": true,
@@ -1065,17 +1065,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52910046262,
+          "uploadedMb": 1618.54
         }
       ]
     },
     "zluda-linux-724-base-p2": {
       "description": "ZLUDA 12.9 Linux ROCm 7.2.4 base part 2 (deps2..deps4, ~1.60 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--89e84bd1-dfa4-4210-b69a-1499fe30765e",
+      "portalDeploymentId": "92db1f2e-5db7-4617-8755-f99e8ab70735",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps4",
       "skipPublished": true,
@@ -1086,17 +1086,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52910058286,
+          "uploadedMb": 1158.82
         }
       ]
     },
     "zluda-linux-724-compile-p1": {
       "description": "ZLUDA 12.9 Linux ROCm 7.2.4 compile part 1 (primary + deps1, ~1.20 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--fb137db9-64ed-4c70-aa97-efbb2aaa4efe",
+      "portalDeploymentId": "7ec176fc-195c-4ac2-a3c1-3c3d1b396425",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64,nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps1",
       "skipPublished": true,
@@ -1107,17 +1107,17 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52910070292,
+          "uploadedMb": 1616.49
         }
       ]
     },
     "zluda-linux-724-compile-p2": {
       "description": "ZLUDA 12.9 Linux ROCm 7.2.4 compile part 2 (deps2..deps4, ~1.60 GB)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--20f11335-2e7b-4e26-84e6-72407b381c2e",
+      "portalDeploymentId": "d88cc952-3a37-45ec-b238-07e2b154adf1",
+      "portalState": "VALIDATED",
       "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
       "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps4",
       "skipPublished": true,
@@ -1128,9 +1128,30 @@
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
+          "status": "completed",
+          "lastRunId": 52910082403,
+          "uploadedMb": 1247.44
+        }
+      ]
+    },
+    "zluda-base": {
+      "description": "ZLUDA 12.9 base Java & platform metadata (nd4j-zluda-12.9 + nd4j-zluda-12.9-platform, ~1 MB)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--59029dc6-dbf6-4d5f-9594-e86cf8e71060",
+      "portalDeploymentId": "a964e82f-44cf-4072-ab37-0a7a5d7adb13",
+      "portalState": "VALIDATED",
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9,nd4j-zluda-12.9-platform",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-724-base-meta",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
+          "status": "completed",
+          "lastRunId": 52914841625,
+          "uploadedMb": 0.69
         }
       ]
     }

@@ -446,13 +446,26 @@ def build_default_plan(
                 _step("win-compile", "publish-staged", r.get("windows-x86_64-cuda-12.6", ""), "release-worker-windows-x86_64-cuda-12-6-compile"),
             ],
         },
-        "zluda-win-and-base": {
-            "description": "ZLUDA 12.9 Java/platform + Windows ROCm 6.2.4/7.2.4/10.0.0 (~1.70 GB)",
+        "zluda-base": {
+            "description": "ZLUDA 12.9 base Java & platform metadata (nd4j-zluda-12.9 + nd4j-zluda-12.9-platform, ~1 MB)",
             "stagingRepositoryId": None,
             "portalDeploymentId": None,
             "portalState": None,
             "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
-            "onlyArtifacts": "nd4j-zluda-12.9,nd4j-zluda-12.9-platform,nd4j-zluda-12.9-rocm-*-windows-x86_64*",
+            "onlyArtifacts": "nd4j-zluda-12.9,nd4j-zluda-12.9-platform",
+            "skipPublished": True,
+            "splitHelpers": True,
+            "steps": [
+                _step("linux-724-base-meta", "publish-staged", r.get("zluda", ""), "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4"),
+            ],
+        },
+        "zluda-win-and-base": {
+            "description": "ZLUDA 12.9 Windows ROCm 6.2.4/7.2.4/10.0.0 (~1.70 GB)",
+            "stagingRepositoryId": None,
+            "portalDeploymentId": None,
+            "portalState": None,
+            "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+            "onlyArtifacts": "nd4j-zluda-12.9-rocm-*-windows-x86_64*",
             "skipPublished": True,
             "splitHelpers": True,
             "steps": [
