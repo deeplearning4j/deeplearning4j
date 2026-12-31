@@ -299,9 +299,14 @@ def publish_validated_deployments(deployment_ids, output, *, wait_seconds=0, pol
             errors.append(entry)
             _progress("publish-validated", f"  -> HTTP {exc.code} publishing {dep_id}: {err_body}")
 
-    if wait_seconds > 0 and triggered:
+    wait_candidates = [
+        entry for entry in results
+        if entry.get("action") in ("published", "skipped")
+        and entry.get("postState") not in ("PUBLISHED", "FAILED")
+    ]
+    if wait_seconds > 0 and wait_candidates:
         deadline = time.monotonic() + wait_seconds
-        pending = [entry for entry in triggered if entry.get("postState") not in ("PUBLISHED", "FAILED")]
+        pending = wait_candidates
         while pending and time.monotonic() < deadline:
             time.sleep(min(poll_interval, max(1, int(deadline - time.monotonic()))))
             still_pending = []
