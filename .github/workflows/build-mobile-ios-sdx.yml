@@ -74,6 +74,11 @@ on:
         required: false
         default: "false"
         type: string
+      splitHelpers:
+        description: Split heavy backend helper/OS classifiers into independent Maven artifactIds before signing/upload.
+        required: false
+        default: "false"
+        type: string
     secrets:
       CENTRAL_SONATYPE_TOKEN_USERNAME:
         required: false
@@ -678,6 +683,7 @@ jobs:
           STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}
           STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}
           STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}
+          STAGING_SPLIT_HELPERS: ${{ inputs.splitHelpers }}
         run: |
           set -Eeuo pipefail
           MERGED="${GITHUB_WORKSPACE}/merged-ios-repo"

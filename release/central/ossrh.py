@@ -5,6 +5,7 @@ See OPEN-STAGING.md for API sources and the bootstrap/upload operator contract.
 """
 import argparse
 import base64
+import fnmatch
 import json
 import os
 from pathlib import Path
@@ -18,9 +19,11 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 try:
+    from .helper_split import split_repository_by_helpers
     from .repository import sign_repository, resolve_maven_command
     from .verify_java_snapshots import inventory
 except ImportError:  # direct Actions invocation
+    from helper_split import split_repository_by_helpers
     from repository import sign_repository, resolve_maven_command
     from verify_java_snapshots import inventory
 
@@ -820,13 +823,14 @@ def upload(
     exclude_artifacts=None,
     only_artifacts=None,
     skip_published=False,
+    split_helpers=False,
 ):
     started = time.monotonic()
     _progress("upload", f"[1/3] Checking OPEN staging repository '{repository_id}' in '{profile}'...")
     check_open(profile, repository_id)
     if exclude_artifacts:
         prune_excluded_artifacts(repository, exclude_artifacts)
-    filtered = bool(allow_empty or exclude_artifacts or only_artifacts or skip_published)
+    filtered = bool(allow_empty or exclude_artifacts or only_artifacts or skip_published or split_helpers)
     if filtered and summarize_repository(repository)["fileCount"] == 0:
         _progress("upload", f"[3/3] No artifacts remain after filtering; skipping Maven upload into '{repository_id}'.")
         summary_env = os.environ.get("GITHUB_STEP_SUMMARY", "")
@@ -837,6 +841,11 @@ def upload(
             )
         receipt(output, profile, repository_id)
         return
+    if split_helpers:
+        split_map = split_repository_by_helpers(repository)
+        if split_map:
+            details = ", ".join(f"{aid}({len(files)})" for aid, files in split_map.items())
+            _progress("upload", f"Split helper/variant artifact(s): {details}")
     # Validate and sign BEFORE pruning parent POMs (only_artifacts / skip_published) so
     # offline Central POM ancestry checks can resolve inherited scm/licenses/developers/url
     # from already-published parent POMs such as deeplearning4j / nd4j / nd4j-backends.
@@ -907,32 +916,37 @@ def upload(
     receipt(output, profile, repository_id)
 
 
+def _matches_any_pattern(name, patterns):
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+
+
 def prune_excluded_artifacts(repository, excluded_artifacts, group_id="org.eclipse.deeplearning4j"):
-    """Remove excluded artifactId directories from a staged Maven image before signing/upload."""
+    """Remove excluded artifactId directories (exact or glob) from a staged Maven image."""
+    patterns = sorted(set(excluded_artifacts or ()))
     removed = []
     group_dir = Path(repository) / Path(*group_id.split("."))
-    for artifact_id in sorted(set(excluded_artifacts or ())):
-        artifact_dir = group_dir / artifact_id
-        if artifact_dir.is_dir():
-            shutil.rmtree(artifact_dir)
-            removed.append(artifact_id)
+    if group_dir.is_dir() and patterns:
+        for child in sorted(group_dir.iterdir()):
+            if child.is_dir() and _matches_any_pattern(child.name, patterns):
+                shutil.rmtree(child)
+                removed.append(child.name)
     if removed:
         _progress("upload", f"Pruned excluded artifact(s): {', '.join(removed)}")
     return removed
 
 
 def keep_only_artifacts(repository, allowed_artifacts, group_id="org.eclipse.deeplearning4j"):
-    """Keep only the listed artifactId directories in a staged Maven image, removing all others."""
-    allowed = set(allowed_artifacts or ())
+    """Keep only artifactId directories matching exact names or globs, removing all others."""
+    allowed = sorted(set(allowed_artifacts or ()))
     removed = []
     group_dir = Path(repository) / Path(*group_id.split("."))
     if group_dir.is_dir():
         for child in sorted(group_dir.iterdir()):
-            if child.is_dir() and child.name not in allowed:
+            if child.is_dir() and not _matches_any_pattern(child.name, allowed):
                 shutil.rmtree(child)
                 removed.append(child.name)
     if removed:
-        _progress("upload", f"Pruned non-selected artifact(s) (keeping {', '.join(sorted(allowed))}): {', '.join(removed)}")
+        _progress("upload", f"Pruned non-selected artifact(s) (keeping {', '.join(allowed)}): {', '.join(removed)}")
     return removed
 
 
@@ -995,6 +1009,8 @@ def main():
     parser.add_argument("--only-artifacts", default=os.environ.get("STAGING_ONLY_ARTIFACTS", ""))
     parser.add_argument("--skip-published", action="store_true",
                         default=os.environ.get("STAGING_SKIP_PUBLISHED", "").strip().lower() in ("1", "true", "yes"))
+    parser.add_argument("--split-helpers", action="store_true",
+                        default=os.environ.get("STAGING_SPLIT_HELPERS", "").strip().lower() in ("1", "true", "yes"))
     parser.add_argument("--allow-classifier-only", action="store_true")
     args = parser.parse_args()
     if args.action == "profiles":
@@ -1053,6 +1069,7 @@ def main():
             exclude_artifacts=excluded,
             only_artifacts=only,
             skip_published=args.skip_published,
+            split_helpers=args.split_helpers,
         )
 
 

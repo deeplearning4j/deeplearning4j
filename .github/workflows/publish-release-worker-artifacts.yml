@@ -62,6 +62,11 @@ on:
         required: false
         default: "false"
         type: string
+      splitHelpers:
+        description: Split heavy backend helper/OS classifiers into independent Maven artifactIds before signing/upload.
+        required: false
+        default: "false"
+        type: string
     secrets:
       R2_ACCESS_KEY_ID:
         required: true
@@ -138,6 +143,11 @@ on:
         type: string
       skipPublished:
         description: Prune artifactIds whose POM is already live (HTTP 200) on repo1.maven.org.
+        required: false
+        default: "false"
+        type: string
+      splitHelpers:
+        description: Split heavy backend helper/OS classifiers into independent Maven artifactIds before signing/upload.
         required: false
         default: "false"
         type: string
@@ -737,6 +747,7 @@ jobs:
           STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}
           STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}
           STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}
+          STAGING_SPLIT_HELPERS: ${{ inputs.splitHelpers }}
         run: |
           set -Eeuo pipefail
           merged_root="${GITHUB_WORKSPACE}/.release-worker-recovery-merged"

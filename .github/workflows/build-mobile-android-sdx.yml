@@ -63,6 +63,11 @@ on:
         type: string
         required: false
         default: "false"
+      splitHelpers:
+        description: Split heavy backend helper/OS classifiers into independent Maven artifactIds before signing/upload.
+        type: string
+        required: false
+        default: "false"
     secrets:
       R2_ACCESS_KEY_ID:
         required: false
@@ -1043,6 +1048,7 @@ jobs:
           STAGING_EXCLUDE_ARTIFACTS: ${{ inputs.excludeArtifacts }}
           STAGING_ONLY_ARTIFACTS: ${{ inputs.onlyArtifacts }}
           STAGING_SKIP_PUBLISHED: ${{ inputs.skipPublished }}
+          STAGING_SPLIT_HELPERS: ${{ inputs.splitHelpers }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           set -Eeuo pipefail

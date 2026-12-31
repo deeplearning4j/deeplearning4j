@@ -305,38 +305,21 @@
         }
       ]
     },
-    "cuda-12.9": {
-      "description": "CUDA 12.9 Linux + Windows (~3.70 GB; requires >2 GiB Portal limit or artifact split)",
+    "cuda-12.9-base": {
+      "description": "CUDA 12.9 base (Linux + Windows + preset/common/platform, ~1.23 GB)",
       "stagingRepositoryId": null,
       "portalDeploymentId": null,
       "portalState": null,
       "excludeArtifacts": "nd4j-sdx",
-      "onlyArtifacts": "",
+      "onlyArtifacts": "nd4j-cuda-12.9,nd4j-cuda-12.9-preset,nd4j-cuda-12.9-backend-common,nd4j-cuda-12.9-platform",
       "skipPublished": true,
+      "splitHelpers": true,
       "steps": [
         {
           "id": "linux-base",
           "kind": "publish-staged",
           "sourceRunId": "52511559084",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12-9",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
-        },
-        {
-          "id": "linux-cudnn",
-          "kind": "publish-staged",
-          "sourceRunId": "52511559084",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-cudnn",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
-        },
-        {
-          "id": "linux-compile",
-          "kind": "publish-staged",
-          "sourceRunId": "52511559084",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-compile",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
@@ -349,12 +332,54 @@
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.9-cudnn": {
+      "description": "CUDA 12.9 cuDNN helper (nd4j-cuda-12.9-cudnn Linux + Windows, ~1.23 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.9-cudnn*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
         },
         {
           "id": "win-cudnn",
           "kind": "publish-staged",
           "sourceRunId": "52744062937",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12-9-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.9-compile": {
+      "description": "CUDA 12.9 compile helper (nd4j-cuda-12.9-compile Linux + Windows, ~1.24 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.9-compile*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511559084",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-9-compile",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
@@ -370,20 +395,21 @@
         }
       ]
     },
-    "cuda-13.1": {
-      "description": "CUDA 13.1 Linux x86_64/arm64 + Windows (~4.05 GB; requires >2 GiB Portal limit or artifact split)",
+    "cuda-13.1-base": {
+      "description": "CUDA 13.1 base (Linux x86_64/arm64 + Windows + preset/common/platform, ~1.35 GB)",
       "stagingRepositoryId": null,
       "portalDeploymentId": null,
       "portalState": null,
       "excludeArtifacts": "nd4j-sdx",
-      "onlyArtifacts": "",
+      "onlyArtifacts": "nd4j-cuda-13.1,nd4j-cuda-13.1-preset,nd4j-cuda-13.1-backend-common,nd4j-cuda-13.1-platform",
       "skipPublished": true,
+      "splitHelpers": true,
       "steps": [
         {
-          "id": "linux-arm64-3x",
+          "id": "linux-arm64-base",
           "kind": "publish-staged",
           "sourceRunId": "52511549101",
-          "artifactPattern": "release-worker-*",
+          "artifactPattern": "release-worker-linux-arm64-cuda-13-1",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
@@ -398,6 +424,36 @@
           "uploadedMb": null
         },
         {
+          "id": "win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511581901",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-13.1-cudnn": {
+      "description": "CUDA 13.1 cuDNN helper (nd4j-cuda-13.1-cudnn Linux x86_64/arm64 + Windows, ~1.35 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-13.1-cudnn*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-arm64-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511549101",
+          "artifactPattern": "release-worker-linux-arm64-cuda-13-1-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
           "id": "linux-x86_64-cudnn",
           "kind": "publish-staged",
           "sourceRunId": "52511563604",
@@ -407,28 +463,40 @@
           "uploadedMb": null
         },
         {
-          "id": "linux-x86_64-compile",
-          "kind": "publish-staged",
-          "sourceRunId": "52511563604",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-compile",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
-        },
-        {
-          "id": "win-base",
-          "kind": "publish-staged",
-          "sourceRunId": "52511581901",
-          "artifactPattern": "release-worker-windows-x86_64-cuda-13-1",
-          "status": "pending",
-          "lastRunId": null,
-          "uploadedMb": null
-        },
-        {
           "id": "win-cudnn",
           "kind": "publish-staged",
           "sourceRunId": "52511581901",
           "artifactPattern": "release-worker-windows-x86_64-cuda-13-1-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-13.1-compile": {
+      "description": "CUDA 13.1 compile helper (nd4j-cuda-13.1-compile Linux x86_64/arm64 + Windows, ~1.40 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-13.1-compile*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-arm64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511549101",
+          "artifactPattern": "release-worker-linux-arm64-cuda-13-1-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-x86_64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511563604",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-13-1-compile",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
@@ -444,103 +512,66 @@
         }
       ]
     },
-    "cuda-12.6": {
-      "description": "CUDA 12.6 Linux + Windows (~6.75 GB; held OPEN pending >2 GiB Portal limit)",
-      "stagingRepositoryId": "org.eclipse.deeplearning4j--5fe359c3-63cc-4fb9-a185-52d7acf7be0f",
+    "cpu-base": {
+      "description": "CPU nd4j-native base (all 8 OSes/arches + preset/common/platform, ~1.15 GB)",
+      "stagingRepositoryId": null,
       "portalDeploymentId": null,
       "portalState": null,
-      "excludeArtifacts": "nd4j-sdx",
-      "onlyArtifacts": "",
+      "excludeArtifacts": "nd4j-sdx,sdx-aot,nd4j-vulkan*",
+      "onlyArtifacts": "nd4j-native,nd4j-native-preset,nd4j-cpu-backend-common,nd4j-native-platform,nd4j-presets-common",
       "skipPublished": true,
+      "splitHelpers": true,
       "steps": [
         {
-          "id": "linux-base",
+          "id": "linux-x86_64-base",
           "kind": "publish-staged",
-          "sourceRunId": "52511554495",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
-          "status": "completed",
-          "lastRunId": 52843406073,
-          "uploadedMb": 1238.07
+          "sourceRunId": "52511497215",
+          "artifactPattern": "release-worker-linux-x86_64",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
         },
         {
-          "id": "linux-cudnn",
+          "id": "linux-x86_64-compat",
           "kind": "publish-staged",
-          "sourceRunId": "52511554495",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-cudnn",
-          "status": "completed",
-          "lastRunId": 52843413817,
-          "uploadedMb": 1238.0
+          "sourceRunId": "52511501808",
+          "artifactPattern": "release-worker-*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
         },
         {
-          "id": "linux-compile",
+          "id": "linux-arm64-base",
           "kind": "publish-staged",
-          "sourceRunId": "52511554495",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-compile",
-          "status": "completed",
-          "lastRunId": 52845569033,
-          "uploadedMb": 1320.0
+          "sourceRunId": "52511506639",
+          "artifactPattern": "release-worker-linux-arm64",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
         },
         {
           "id": "win-base",
           "kind": "publish-staged",
-          "sourceRunId": "52728093631",
-          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6",
-          "status": "completed",
-          "lastRunId": 52845574257,
-          "uploadedMb": 985.0
-        },
-        {
-          "id": "win-cudnn",
-          "kind": "publish-staged",
-          "sourceRunId": "52728093631",
-          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-cudnn",
-          "status": "completed",
-          "lastRunId": 52847448197,
-          "uploadedMb": 985.0
-        },
-        {
-          "id": "win-compile",
-          "kind": "publish-staged",
-          "sourceRunId": "52728093631",
-          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-compile",
-          "status": "completed",
-          "lastRunId": 52847453904,
-          "uploadedMb": 985.0
-        }
-      ]
-    },
-    "cpu": {
-      "description": "CPU nd4j-native (Linux x86_64/arm64/compat + Windows + macOS + Android + iOS, ~7.4 GB; requires >2 GiB Portal limit or artifact split)",
-      "stagingRepositoryId": null,
-      "portalDeploymentId": null,
-      "portalState": null,
-      "excludeArtifacts": "nd4j-sdx,sdx-aot,nd4j-vulkan,nd4j-vulkan-preset,nd4j-vulkan-platform",
-      "onlyArtifacts": "",
-      "skipPublished": true,
-      "steps": [
-        {
-          "id": "linux-x86_64-and-compat",
-          "kind": "publish-staged",
-          "sourceRunId": "52511497215,52511501808",
-          "artifactPattern": "release-worker-*",
+          "sourceRunId": "52511511500",
+          "artifactPattern": "release-worker-windows-x86_64",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
         },
         {
-          "id": "linux-arm64-and-win",
+          "id": "mac-base",
           "kind": "publish-staged",
-          "sourceRunId": "52511506639,52511511500",
-          "artifactPattern": "release-worker-*",
+          "sourceRunId": "52511516464",
+          "artifactPattern": "release-worker-macos-14-arm64",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
         },
         {
-          "id": "mac-and-android",
+          "id": "android-base",
           "kind": "publish-staged",
-          "sourceRunId": "52511516464,52511520925,52511525225",
-          "artifactPattern": "release-worker-*",
+          "sourceRunId": "52511520925,52511525225",
+          "artifactPattern": "release-worker-android-*",
           "status": "pending",
           "lastRunId": null,
           "uploadedMb": null
@@ -558,68 +589,548 @@
         }
       ]
     },
-    "zluda": {
-      "description": "ZLUDA 12.9 ROCm 6.2.4 / 7.2.4 / 10.0.0 Linux + Windows (~15.1 GB; held OPEN pending >2 GiB Portal limit)",
-      "stagingRepositoryId": "org.eclipse.deeplearning4j--3aca528e-8e4e-412c-bcaf-df4fa64bd095",
+    "cpu-avx2-avx512": {
+      "description": "CPU AVX2 + AVX512 helpers (nd4j-native-avx2, nd4j-native-avx512, ~620 MB)",
+      "stagingRepositoryId": null,
       "portalDeploymentId": null,
       "portalState": null,
       "excludeArtifacts": "nd4j-sdx",
-      "onlyArtifacts": "",
+      "onlyArtifacts": "nd4j-native-avx2,nd4j-native-avx512",
       "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-x86_64-avx",
+          "kind": "publish-staged",
+          "sourceRunId": "52511497215",
+          "artifactPattern": "release-worker-linux-x86_64-avx*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-x86_64-avx",
+          "kind": "publish-staged",
+          "sourceRunId": "52511511500",
+          "artifactPattern": "release-worker-windows-x86_64-avx*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cpu-onednn": {
+      "description": "CPU oneDNN helper (nd4j-native-onednn Linux x86_64/arm64 + Windows, ~1.10 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-native-onednn",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-x86_64-onednn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511497215",
+          "artifactPattern": "release-worker-linux-x86_64-onednn*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-x86_64-onednn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511511500",
+          "artifactPattern": "release-worker-windows-x86_64-onednn*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-arm64-onednn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511506639",
+          "artifactPattern": "release-worker-linux-arm64-onednn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cpu-armcompute-mps": {
+      "description": "CPU ARM Compute + Apple MPS helpers (nd4j-native-armcompute, nd4j-native-mps, ~800 MB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-native-armcompute,nd4j-native-mps",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-arm64-armcompute",
+          "kind": "publish-staged",
+          "sourceRunId": "52511506639",
+          "artifactPattern": "release-worker-linux-arm64-armcompute*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "mac-arm64-mps",
+          "kind": "publish-staged",
+          "sourceRunId": "52511516464",
+          "artifactPattern": "release-worker-macos-14-arm64-mps*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cpu-compile": {
+      "description": "CPU compile helper (nd4j-native-compile Linux/Win/arm64/macOS, ~1.05 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-native-compile",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-x86_64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511497215",
+          "artifactPattern": "release-worker-linux-x86_64-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-x86_64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511511500",
+          "artifactPattern": "release-worker-windows-x86_64-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-arm64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511506639",
+          "artifactPattern": "release-worker-linux-arm64-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "mac-arm64-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511516464",
+          "artifactPattern": "release-worker-macos-14-arm64-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cpu-compile-ext": {
+      "description": "CPU extended compile helpers (compile-avx2, compile-avx512, onednn-compile, ~1.00 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-native-compile-avx2,nd4j-native-compile-avx512,nd4j-native-onednn-compile",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-x86_64-compile-avx",
+          "kind": "publish-staged",
+          "sourceRunId": "52511497215",
+          "artifactPattern": "release-worker-linux-x86_64-compile-avx*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "linux-arm64-onednn-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511506639",
+          "artifactPattern": "release-worker-linux-arm64-onednn-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6-win-and-base": {
+      "description": "CUDA 12.6 Java/preset/platform + Windows base (nd4j-cuda-12.6-windows-x86_64, ~1.00 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.6,nd4j-cuda-12.6-preset,nd4j-cuda-12.6-backend-common,nd4j-cuda-12.6-platform,nd4j-cuda-12.6-windows-x86_64,nd4j-cuda-12.6-windows-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-base-meta",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
+          "onlyArtifacts": "nd4j-cuda-12.6,nd4j-cuda-12.6-preset,nd4j-cuda-12.6-backend-common,nd4j-cuda-12.6-platform",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        },
+        {
+          "id": "win-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6",
+          "onlyArtifacts": "nd4j-cuda-12.6-windows-x86_64,nd4j-cuda-12.6-windows-x86_64-deps*",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6-linux": {
+      "description": "CUDA 12.6 Linux base (nd4j-cuda-12.6-linux-x86_64 + deps, ~1.24 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.6-linux-x86_64,nd4j-cuda-12.6-linux-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6-cudnn-linux": {
+      "description": "CUDA 12.6 Linux cuDNN (nd4j-cuda-12.6-cudnn-linux-x86_64 + deps, ~1.24 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.6-cudnn-linux-x86_64,nd4j-cuda-12.6-cudnn-linux-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6-cudnn-win": {
+      "description": "CUDA 12.6 Windows cuDNN (nd4j-cuda-12.6-cudnn-windows-x86_64 + deps, ~0.99 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.6-cudnn-windows-x86_64,nd4j-cuda-12.6-cudnn-windows-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "win-cudnn",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-cudnn",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6-compile-linux": {
+      "description": "CUDA 12.6 Linux compile (nd4j-cuda-12.6-compile-linux-x86_64 + deps, ~1.32 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.6-compile-linux-x86_64,nd4j-cuda-12.6-compile-linux-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511554495",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12-6-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "cuda-12.6-compile-win": {
+      "description": "CUDA 12.6 Windows compile (nd4j-cuda-12.6-compile-windows-x86_64 + deps, ~0.99 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx",
+      "onlyArtifacts": "nd4j-cuda-12.6-compile-windows-x86_64,nd4j-cuda-12.6-compile-windows-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "win-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52728093631",
+          "artifactPattern": "release-worker-windows-x86_64-cuda-12-6-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-win-and-base": {
+      "description": "ZLUDA 12.9 Java/platform + Windows ROCm 6.2.4/7.2.4/10.0.0 (~1.70 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9,nd4j-zluda-12.9-platform,nd4j-zluda-12.9-rocm-*-windows-x86_64*",
+      "skipPublished": true,
+      "splitHelpers": true,
       "steps": [
         {
           "id": "win-3x",
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-windows-x86_64-cuda-12.9-zluda-*",
-          "status": "completed",
-          "lastRunId": 52845395405,
-          "uploadedMb": 1703.85
-        },
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-10-base": {
+      "description": "ZLUDA 12.9 Linux ROCm 10.0.0 base (~1.05 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-10.0.0-linux-x86_64,nd4j-zluda-12.9-rocm-10.0.0-linux-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
         {
-          "id": "linux-10-2x",
+          "id": "linux-10-base",
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
-          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0*",
-          "status": "completed",
-          "lastRunId": 52845399936,
-          "uploadedMb": 2200.0
-        },
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-10-compile": {
+      "description": "ZLUDA 12.9 Linux ROCm 10.0.0 compile (~1.15 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-10.0.0-compile-linux-x86_64,nd4j-zluda-12.9-rocm-10.0.0-compile-linux-x86_64-deps*",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-10-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-10.0.0-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-624-base-p1": {
+      "description": "ZLUDA 12.9 Linux ROCm 6.2.4 base part 1 (primary + deps1, ~1.20 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64,nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps1",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
         {
           "id": "linux-624-base",
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4",
-          "status": "completed",
-          "lastRunId": 52846540565,
-          "uploadedMb": 2800.0
-        },
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-624-base-p2": {
+      "description": "ZLUDA 12.9 Linux ROCm 6.2.4 base part 2 (deps2..deps4, ~1.60 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-6.2.4-linux-x86_64-deps4",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-624-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-624-compile-p1": {
+      "description": "ZLUDA 12.9 Linux ROCm 6.2.4 compile part 1 (primary + deps1, ~1.20 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64,nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps1",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
         {
           "id": "linux-624-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4-compile",
-          "status": "completed",
-          "lastRunId": 52847160993,
-          "uploadedMb": 2800.0
-        },
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-624-compile-p2": {
+      "description": "ZLUDA 12.9 Linux ROCm 6.2.4 compile part 2 (deps2..deps4, ~1.60 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-6.2.4-compile-linux-x86_64-deps4",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-624-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-6.2.4-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-724-base-p1": {
+      "description": "ZLUDA 12.9 Linux ROCm 7.2.4 base part 1 (primary + deps1, ~1.20 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64,nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps1",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
         {
           "id": "linux-724-base",
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
-          "status": "completed",
-          "lastRunId": 52849444770,
-          "uploadedMb": 2800.0
-        },
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-724-base-p2": {
+      "description": "ZLUDA 12.9 Linux ROCm 7.2.4 base part 2 (deps2..deps4, ~1.60 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-7.2.4-linux-x86_64-deps4",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-724-base",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-724-compile-p1": {
+      "description": "ZLUDA 12.9 Linux ROCm 7.2.4 compile part 1 (primary + deps1, ~1.20 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64,nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps1",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
         {
           "id": "linux-724-compile",
           "kind": "publish-staged",
           "sourceRunId": "52511568049",
           "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4-compile",
-          "status": "completed",
-          "lastRunId": 52849694085,
-          "uploadedMb": 2800.0
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
+        }
+      ]
+    },
+    "zluda-linux-724-compile-p2": {
+      "description": "ZLUDA 12.9 Linux ROCm 7.2.4 compile part 2 (deps2..deps4, ~1.60 GB)",
+      "stagingRepositoryId": null,
+      "portalDeploymentId": null,
+      "portalState": null,
+      "excludeArtifacts": "nd4j-sdx,nd4j-cuda-12.9*",
+      "onlyArtifacts": "nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps2,nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps3,nd4j-zluda-12.9-rocm-7.2.4-compile-linux-x86_64-deps4",
+      "skipPublished": true,
+      "splitHelpers": true,
+      "steps": [
+        {
+          "id": "linux-724-compile",
+          "kind": "publish-staged",
+          "sourceRunId": "52511568049",
+          "artifactPattern": "release-worker-linux-x86_64-cuda-12.9-zluda-rocm-7.2.4-compile",
+          "status": "pending",
+          "lastRunId": null,
+          "uploadedMb": null
         }
       ]
     }

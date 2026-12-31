@@ -195,32 +195,37 @@ class StageReleaseTests(unittest.TestCase):
             plan = stage_release.build_default_plan(
                 "1.0.0-rewrite-alpha",
                 "ag_new_release_updates_2",
-                runs={"linux-x86_64-cuda-12.9": "52511559084", "windows-x86_64-cuda-12.9": "52744062937"},
+                runs={
+                    "linux-arm64-cuda-13.1": "52511549101",
+                    "linux-x86_64-cuda-13.1": "52511563604",
+                    "windows-x86_64-cuda-13.1": "52511581901",
+                },
             )
-            plan["lanes"]["cuda-12.9"]["stagingRepositoryId"] = "org.eclipse.deeplearning4j--open-129"
+            plan["lanes"]["cuda-13.1-cudnn"]["stagingRepositoryId"] = "org.eclipse.deeplearning4j--open-131"
             stage_release.save_plan(plan_path, plan)
 
-            runner = FakeGitHubRunner(upload_mbs={1001: 583.72, 1002: 584.10})
+            runner = FakeGitHubRunner(upload_mbs={1001: 140.00, 1002: 584.10})
             rc = stage_release.main(
-                ["upload", "--plan", str(plan_path), "--lane", "cuda-12.9", "--no-wait", "--max-steps", "5"],
+                ["upload", "--plan", str(plan_path), "--lane", "cuda-13.1-cudnn", "--no-wait", "--max-steps", "5"],
                 runner=runner,
             )
             self.assertEqual(0, rc)
-            # Capped strictly at 2 concurrent steps per repo (1 running + 1 pending)
+            # Capped strictly at 2 concurrent steps per repo (2 in_progress, 1 pending)
             self.assertEqual(2, len(runner.dispatched))
             self.assertEqual([], runner.watched)
+            self.assertIn('"splitHelpers":"true"', " ".join(runner.dispatched[0][1]))
 
-            mid = stage_release.load_plan(plan_path)["lanes"]["cuda-12.9"]
+            mid = stage_release.load_plan(plan_path)["lanes"]["cuda-13.1-cudnn"]
             self.assertEqual("in_progress", mid["steps"][0]["status"])
             self.assertEqual("in_progress", mid["steps"][1]["status"])
             self.assertEqual("pending", mid["steps"][2]["status"])
 
             # Sync refreshes both completed steps and records uploadedMb
-            rc = stage_release.main(["sync", "--plan", str(plan_path), "--lane", "cuda-12.9"], runner=runner)
+            rc = stage_release.main(["sync", "--plan", str(plan_path), "--lane", "cuda-13.1-cudnn"], runner=runner)
             self.assertEqual(0, rc)
-            after = stage_release.load_plan(plan_path)["lanes"]["cuda-12.9"]
+            after = stage_release.load_plan(plan_path)["lanes"]["cuda-13.1-cudnn"]
             self.assertEqual("completed", after["steps"][0]["status"])
-            self.assertEqual(583.72, after["steps"][0]["uploadedMb"])
+            self.assertEqual(140.00, after["steps"][0]["uploadedMb"])
             self.assertEqual("completed", after["steps"][1]["status"])
             self.assertEqual(584.10, after["steps"][1]["uploadedMb"])
 
