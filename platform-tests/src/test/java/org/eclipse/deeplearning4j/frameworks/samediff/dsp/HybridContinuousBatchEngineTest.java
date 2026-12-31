@@ -524,8 +524,25 @@ public class HybridContinuousBatchEngineTest {
             assertTrue(backend.getReusableFeedHits() >= maxNewTokens - 2,
                     "Expected reusable bucket feed hits across C1 decode steps, got " + backend.getReusableFeedHits());
 
-            // Phase 2: Simultaneous C4 equal-length arrivals with maxPrefillChunksPerTick=1 must drain
+            // Phase 2: Simultaneous C2 arrival on maxStreams=4 MUST allocate lowest slots [0, 1]
+            // (startLane == 0 via min-heap freeSlots) and execute true batched B=2 without splitting.
+            long batchedBeforeC2 = backend.getMultiStreamBatchedGroupExecutions();
+            CompletableFuture<GenerationResult> c2a = engine.submitTokenIds(
+                    prompts[0], maxNewTokens, SamplingConfig.greedy(), null);
+            CompletableFuture<GenerationResult> c2b = engine.submitTokenIds(
+                    prompts[1], maxNewTokens, SamplingConfig.greedy(), null);
+            engine.drainAll();
+            assertArrayEquals(refs[0], c2a.join().getTokenIds(),
+                    "In-place GDN commit C2 stream 0 must match reference bit-for-bit");
+            assertArrayEquals(refs[1], c2b.join().getTokenIds(),
+                    "In-place GDN commit C2 stream 1 must match reference bit-for-bit");
+            assertTrue(backend.getMultiStreamBatchedGroupExecutions() - batchedBeforeC2 >= maxNewTokens - 1,
+                    "Expected true batched C2 executions at startLane=0 on maxStreams=4, got "
+                            + (backend.getMultiStreamBatchedGroupExecutions() - batchedBeforeC2));
+
+            // Phase 3: Simultaneous C4 equal-length arrivals with maxPrefillChunksPerTick=1 must drain
             // prefills in one tick and execute true B=4 batched decode with bit-for-bit parity.
+            long batchedBeforeC4 = backend.getMultiStreamBatchedGroupExecutions();
             List<CompletableFuture<GenerationResult>> futures = new ArrayList<>();
             for (int[] p : prompts) {
                 futures.add(engine.submitTokenIds(p, maxNewTokens, SamplingConfig.greedy(), null));
@@ -535,9 +552,9 @@ public class HybridContinuousBatchEngineTest {
                 assertArrayEquals(refs[i], futures.get(i).join().getTokenIds(),
                         "In-place GDN commit C4 stream " + i + " must match reference bit-for-bit");
             }
-            assertTrue(backend.getMultiStreamBatchedGroupExecutions() >= maxNewTokens - 1,
+            assertTrue(backend.getMultiStreamBatchedGroupExecutions() - batchedBeforeC4 >= maxNewTokens - 1,
                     "Expected batched C4 group executions via prefersBatchedPrefillDrain, got "
-                            + backend.getMultiStreamBatchedGroupExecutions());
+                            + (backend.getMultiStreamBatchedGroupExecutions() - batchedBeforeC4));
         }
         assertTrue(backend.isClosed());
         decoder.close();

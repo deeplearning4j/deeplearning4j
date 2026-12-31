@@ -28,8 +28,11 @@ import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.ModelIOConfig;
 import org.eclipse.deeplearning4j.llm.generation.PleNgramHasher;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
+import org.nd4j.autodiff.listeners.At;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.config.ExecutionResult;
+import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.internal.SameDiffOp;
 import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -156,15 +159,20 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     private final Map<String, long[]> kvPlaceholderOriginalShapes;
     private final ModelIOConfig.KVCacheNames kvInputs;
     private final List<RecurrentSlotSpec> recurrentSpecs;
-    private final String[] cachedRequestedOutputs;
+    private final List<String> cachedRequestedOutputs;
     private final PleNgramHasher pleHasher;
     private final boolean perBatchPositionsEnabled;
     private final long estimatedBytesPerSlot;
 
-    /** Stable-address per-bucket decode feed tensors so frozen DSP CUDA graphs replay with zero rebinding. */
+    /**
+     * Stable-address per-bucket decode feed tensors and dedicated {@link InferenceSession} so each
+     * decode bucket ({@code B=1,2,4,8}) keeps its own captured DSP CUDA graph in {@code REPLAYING}
+     * without prefill or other buckets triggering {@code REPLAYING -> SLOT_BY_SLOT} full resets.
+     */
     private static final class HybridBucketFeeds implements AutoCloseable {
         final int batchSize;
         final boolean rank1Positions;
+        final InferenceSession session;
         final INDArray inputIds;
         final INDArray posOffset;
         final INDArray cachePos;
@@ -173,11 +181,12 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         final long[] pleFlat;
         final long[][] pleGroupHistories;
 
-        HybridBucketFeeds(int batchSize, boolean rank1Positions,
+        HybridBucketFeeds(SameDiff decoder, int batchSize, boolean rank1Positions,
                           boolean hasPosOffset, boolean hasCachePos, boolean hasActualSeqLen,
                           PleNgramHasher pleHasher) {
             this.batchSize = batchSize;
             this.rank1Positions = rank1Positions;
+            this.session = decoder.getInferenceFactory().create(decoder);
             this.inputIds = Nd4j.create(DataType.INT64, batchSize, 1);
             if (hasPosOffset) {
                 this.posOffset = rank1Positions
@@ -246,8 +255,18 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             if (pleIds != null) pleIds.syncToDevice();
         }
 
+        void closeSession() {
+            if (session != null) {
+                try {
+                    session.closePooledResources();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
         @Override
         public void close() {
+            closeSession();
             safeClose(pleIds);
             safeClose(actualSeqLen);
             safeClose(cachePos);
@@ -259,6 +278,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     // Lazily allocated contiguous [maxStreams, ...] state slabs on the active ND4J device.
     private boolean slabsAllocated;
     private boolean closed;
+    private InferenceSession prefillSession;
     private final Map<String, INDArray> kvSlabs = new LinkedHashMap<>();
     private final Map<String, INDArray> recurrentSlabs = new LinkedHashMap<>();
     private final Map<String, INDArray> cachedSlabViews = new HashMap<>();
@@ -364,7 +384,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             }
         }
         this.hasInPlaceGdnCommit = anyInPlaceGdn;
-        this.cachedRequestedOutputs = buildRequestedOutputs().toArray(new String[0]);
+        this.cachedRequestedOutputs = Collections.unmodifiableList(buildRequestedOutputs());
         this.pleHasher = PleNgramHasher.fromGraph(decoder);
 
         this.slotOccupied = new boolean[maxStreams];
@@ -609,6 +629,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
         }
         long totalBytes = 0L;
         try {
+            this.prefillSession = decoder.getInferenceFactory().create(decoder);
             if (kvInputs != null) {
                 for (int i = 0; i < kvInputs.keyNames.size(); i++) {
                     String keyName = kvInputs.keyNames.get(i);
@@ -788,6 +809,20 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
     }
 
     private void releaseAllSlabs() {
+        // Destroy native DSP plan executors FIRST while every borrowed slab/feed buffer is still
+        // alive, preventing any dangling external-input references during plan teardown.
+        for (HybridBucketFeeds bucketFeeds : decodeBucketFeeds.values()) {
+            if (bucketFeeds != null) {
+                bucketFeeds.closeSession();
+            }
+        }
+        if (prefillSession != null) {
+            try {
+                prefillSession.closePooledResources();
+            } catch (Exception ignored) {
+            }
+            prefillSession = null;
+        }
         // Cached views share the underlying DataBuffer with their owning slab; clear references
         // first and close only the owning parent slabs so buffers are freed exactly once.
         cachedSlabViews.clear();
@@ -935,7 +970,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(spec.pair.inputName, target);
             }
 
-            out = decoder.output(feeds, cachedRequestedOutputs);
+            out = outputWithSession(prefillSession, feeds, cachedRequestedOutputs);
 
             for (RecurrentSlotSpec spec : recurrentSpecs) {
                 if (spec.inPlace) {
@@ -954,7 +989,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
             INDArray logits = out.get(logitsName);
             if (logits == null && !out.isEmpty()) {
-                logits = out.get(cachedRequestedOutputs[0]);
+                logits = out.get(cachedRequestedOutputs.get(0));
             }
             return extractLastPositionLogits1D(logits);
         } finally {
@@ -1194,9 +1229,51 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
             return existing;
         }
         HybridBucketFeeds created = new HybridBucketFeeds(
-                batchSize, useRank1Positions, hasPosOffset, hasCachePos, hasActualSeqLen, pleHasher);
+                decoder, batchSize, useRank1Positions, hasPosOffset, hasCachePos, hasActualSeqLen, pleHasher);
         decodeBucketFeeds.put(key, created);
         return created;
+    }
+
+    /**
+     * Execute {@code decoder} through a dedicated {@link InferenceSession} (matching
+     * {@link GenerationPipeline}'s session-isolated contract) so prefill and each decode batch
+     * bucket ({@code B=1,2,4,8}) retain their own captured CUDA graphs without resetting each other.
+     */
+    private static Map<String, INDArray> outputWithSession(
+            InferenceSession session, Map<String, INDArray> placeholders, List<String> outputs) {
+        for (INDArray array : placeholders.values()) {
+            if (array != null) {
+                array.setCloseable(false);
+            }
+        }
+        try {
+            ExecutionResult result = session.output(
+                    outputs,
+                    placeholders,
+                    Collections.emptyMap(),
+                    null,
+                    Collections.emptyList(),
+                    Collections.emptyList(),
+                    At.defaultAt());
+            if (result.getOutputs() != null) {
+                return ExecutionResult.unpack(result.getOutputs());
+            }
+            Map<String, INDArray> unpacked = new LinkedHashMap<>();
+            if (result.getValueOutputs() != null) {
+                result.getValueOutputs().forEach((name, value) ->
+                        unpacked.put(name, value != null ? value.getTensorValue() : null));
+            }
+            return unpacked;
+        } finally {
+            for (INDArray array : placeholders.values()) {
+                if (array != null) {
+                    try {
+                        array.setCloseable(true);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
     }
 
     private INDArray executeDecodeGroup(DecodeGroup group, boolean scatterToCallerIndices) {
@@ -1270,7 +1347,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
                 feeds.put(spec.pair.inputName, target);
             }
 
-            out = decoder.output(feeds, cachedRequestedOutputs);
+            out = outputWithSession(bucketFeeds.session, feeds, cachedRequestedOutputs);
 
             for (RecurrentSlotSpec spec : recurrentSpecs) {
                 if (spec.inPlace) {
@@ -1303,7 +1380,7 @@ public class HybridStatefulStepBackend implements ContinuousBatchEngine.BatchSte
 
             INDArray logits = out.get(logitsName);
             if (logits == null && !out.isEmpty()) {
-                logits = out.get(cachedRequestedOutputs[0]);
+                logits = out.get(cachedRequestedOutputs.get(0));
             }
             return extractGroupActiveLogits(logits, group, scatterToCallerIndices);
         } finally {

@@ -25,12 +25,11 @@ import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.Queue;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -183,7 +182,9 @@ public class ContinuousBatchScheduler {
     @Getter private final int maxQueueDepth;
     private final SlotAssignment[] slots;
     private final SlotState[] slotStates;
-    private final Deque<Integer> freeSlots;
+    // Min-heap (lowest slot index first) so contiguous [0 .. activeCount) prefixes are always
+    // allocated first, preserving offset-0 zero-copy slab views on hybrid continuous batching.
+    private final PriorityQueue<Integer> freeSlots;
     private final PriorityBlockingQueue<Request> waitingQueue;
     private PagedKVCache kvCache;
     private final AtomicInteger nextRequestId = new AtomicInteger(0);
@@ -208,12 +209,12 @@ public class ContinuousBatchScheduler {
         this.maxQueueDepth = Math.max(0, maxQueueDepth);
         this.slots = new SlotAssignment[maxBatchSize];
         this.slotStates = new SlotState[maxBatchSize];
-        this.freeSlots = new ArrayDeque<>(maxBatchSize);
+        this.freeSlots = new PriorityQueue<>(maxBatchSize);
         this.waitingQueue = new PriorityBlockingQueue<>(Math.max(16, maxBatchSize * 2), PRIORITY_FIFO_ORDER);
 
         for (int i = 0; i < maxBatchSize; i++) {
             slotStates[i] = SlotState.FREE;
-            freeSlots.push(i);
+            freeSlots.offer(i);
         }
     }
 
@@ -322,7 +323,7 @@ public class ContinuousBatchScheduler {
         SlotAssignment assignment = slots[slotIdx];
         slots[slotIdx] = null;
         slotStates[slotIdx] = SlotState.FREE;
-        freeSlots.push(slotIdx);
+        freeSlots.offer(slotIdx);
         if (requeue && assignment != null) {
             waitingQueue.add(assignment.getRequest());
         }
@@ -338,7 +339,7 @@ public class ContinuousBatchScheduler {
         List<SlotAssignment> newAssignments = new ArrayList<>();
 
         while (!freeSlots.isEmpty() && !waitingQueue.isEmpty()) {
-            int slotIdx = freeSlots.pop();
+            int slotIdx = freeSlots.poll();
             Request request = waitingQueue.poll();
 
             SlotAssignment assignment = new SlotAssignment(slotIdx, request);
@@ -386,7 +387,7 @@ public class ContinuousBatchScheduler {
 
         // Return slot to free pool
         slotStates[slotIdx] = SlotState.FREE;
-        freeSlots.push(slotIdx);
+        freeSlots.offer(slotIdx);
 
         log.debug("Finished slot {} (reason: {}, tokens: {}), {} free slots",
                 slotIdx, reason, slots[slotIdx].tokensGenerated, freeSlots.size());
