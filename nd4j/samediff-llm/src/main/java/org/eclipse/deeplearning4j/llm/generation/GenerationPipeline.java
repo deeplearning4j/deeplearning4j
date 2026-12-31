@@ -5566,7 +5566,24 @@ public class GenerationPipeline implements AutoCloseable {
         if (decoder == null || causalMaskName == null || !decoder.hasVariable(causalMaskName)) {
             return false;
         }
-        if (config == null || config.isRotatingKvEnabled() || useNativeDraft || useNativeMtp || decodeWidth > 1) {
+        if (config == null || config.isRotatingKvEnabled()) {
+            return false;
+        }
+        // Round 185: If no op in the decoder consumes _causal_mask (e.g. compact QSA block list
+        // where causal bounds are computed directly from position_offset / cache_position), elide
+        // it unconditionally across NONE, MTP, and DFlash2 — saving 6.64..16.8 GB per chunk!
+        boolean hasAnyConsumer = false;
+        for (SameDiffOp samediffOp : decoder.getOps().values()) {
+            List<String> inputs = samediffOp.getInputsToOp();
+            if (inputs != null && inputs.contains(causalMaskName)) {
+                hasAnyConsumer = true;
+                break;
+            }
+        }
+        if (!hasAnyConsumer) {
+            return true;
+        }
+        if (useNativeDraft || useNativeMtp || decodeWidth > 1) {
             return false;
         }
         int dpaConsumers = 0;

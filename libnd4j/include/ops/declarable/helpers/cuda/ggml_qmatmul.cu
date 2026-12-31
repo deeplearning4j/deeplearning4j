@@ -307,12 +307,13 @@ SD_DEVICE SD_INLINE uint32_t qmmReadSmemU32(const uint8_t* p) {
          | (static_cast<uint32_t>(p[3]) << 24);
 }
 
-// Round 148 + Round 155A + Round 156A: Warp-cooperative 128-bit LDG.128 SMEM-staged Q8_0 decode
-// (8 blocks = 272 B staged in <=17 coalesced LDG.128/warp vs 192 LDG.U16; 1,216 B SMEM),
-// extended to BM=2..8 speculative verify steps with single base-pointer addressing (eliminating
-// aRows[BM] 10-reg & validRow[BM] 5-reg pressure) and branch-free fullTile fast path.
+// Round 148 + Round 155A + Round 156A + Round 186: Warp-cooperative 128-bit LDG.128 SMEM-staged
+// Q8_0 decode (8 blocks = 272 B staged in <=17 coalesced LDG.128/warp), extended to BM=2..8 with
+// CTA-shared SMEM BF16/FP16 activation staging (4x less L1/L2 activation traffic), register-prefetched
+// 16B-aligned uint4 weight double-buffering (overlapping DRAM weight fetch with all BM*4 FMAs),
+// branch-free half/u32 SMEM decode, and 6 CTAs/SM occupancy (24 warps/SM on sm_89/sm_121).
 template <typename ActT, typename OutT, int BM>
-SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : (BM <= 5 ? 6 : 4)) static void ggmlQMatMulQ8_0WarpKernel(
+SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static void ggmlQMatMulQ8_0WarpKernel(
     const ActT*    __restrict__ act,        // [M, K]
     const uint8_t* __restrict__ wBytes,     // [N * numBlocks * 34]
     OutT*          __restrict__ out,        // [M, N]
@@ -326,11 +327,10 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : (BM <= 5 ? 6
     const int warpId = static_cast<int>(threadIdx.x) >> 5;
     const int laneId = static_cast<int>(threadIdx.x) & 31;
     const long long n = static_cast<long long>(blockIdx.x) * WARPS_PER_BLOCK_QMM + warpId;
-    if (n >= N) return;
-
-    const uint8_t* wRow = wBytes + n * numBlocks * 34;
 
     if constexpr (BM == 1) {
+        if (n >= N) return;
+        const uint8_t* wRow = wBytes + n * numBlocks * 34;
         __shared__ __align__(16) uint4 sQ8WarpBuf[WARPS_PER_BLOCK_QMM][19];
         const bool alignedAct = ((reinterpret_cast<uintptr_t>(act) & 15u) == 0);
         if (M == 1 && alignedAct && numBlocks >= 4) {
@@ -381,14 +381,145 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : (BM <= 5 ? 6
             return;
         }
     } else {
+        // Round 186 fast path: BF16/FP16 activations with 16-byte aligned act rows & 8-block-aligned
+        // Q8_0 rows (K % 256 == 0, e.g. Qwen4/LLM lm_head K=2048..8192). All 4 warps share ONE 4 KB
+        // SMEM activation tile (loaded in 2 coalesced LDG.128 per thread) while overlapping the next
+        // 272 B (17 uint4) Q8_0 weight fetch in registers with current-chunk FMAs.
+        constexpr bool kFastHalfAct =
+            (std::is_same<ActT, bfloat16>::value || std::is_same<ActT, float16>::value) &&
+            std::is_same<AccT, float>::value;
+        const bool rowsAligned = ((reinterpret_cast<uintptr_t>(act) & 15u) == 0u) &&
+                                 (((K * static_cast<long long>(sizeof(ActT))) & 15LL) == 0LL);
+        const bool wAligned16 = ((reinterpret_cast<uintptr_t>(wBytes) & 15u) == 0u) &&
+                                ((numBlocks & 7LL) == 0LL) && (numBlocks >= 8);
+        if constexpr (kFastHalfAct) {
+            if (rowsAligned && wAligned16) {
+                // 4 KB (for BM=8) activation tile + 1,088 B weight tile = 5.1 KB SMEM -> 6 CTAs/SM!
+                __shared__ __align__(16) uint2 sActU2[BM][64];
+                __shared__ __align__(16) uint4 sQ8Fast[WARPS_PER_BLOCK_QMM][17];
+
+                const int tid = static_cast<int>(threadIdx.x);
+                const int blkInGrp = laneId >> 3;  // 0..3
+                const int sub      = laneId & 7;   // 0..7
+                const int qsOff    = 2 + sub * 4;
+                const int grpU2    = blkInGrp * 8 + sub;  // 0..31 within 128 elems
+                const bool oddBlk  = (blkInGrp & 1) != 0;
+                const bool validN  = (n < N);
+                const uint4* wRowU4 = validN ? reinterpret_cast<const uint4*>(wBytes + n * numBlocks * 34) : nullptr;
+                const long long kU4Stride = K >> 3;  // 8 half/bf16 elems per uint4
+
+                for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
+                     mBase < M;
+                     mBase += static_cast<long long>(gridDim.y) * BM) {
+                    const bool fullTile = (mBase + BM <= M);
+                    const uint4* actU4Base = reinterpret_cast<const uint4*>(act + mBase * K);
+                    AccT acc[BM];
+#pragma unroll
+                    for (int mi = 0; mi < BM; ++mi) acc[mi] = static_cast<AccT>(0);
+
+                    // Prologue: kick off first 272 B (17 uint4) Q8_0 weight fetch before loop
+                    uint4 nextW;
+                    if (validN && laneId < 17) {
+                        nextW = __ldg(wRowU4 + laneId);
+                    }
+
+                    auto accum4FromSmem = [&](const uint8_t* sRaw4, int u2Base) {
+                        const uint8_t* blk = sRaw4 + blkInGrp * 34;
+                        // 34 is even and sRaw4 is 16B-aligned -> blk is always 2B-aligned
+                        __half dh;
+                        memcpy(&dh, blk, sizeof(uint16_t));
+                        const AccT d = static_cast<AccT>(__half2float(dh));
+                        const uint8_t* qp = blk + qsOff;
+                        uint32_t q4;
+                        if (oddBlk) {
+                            q4 = *reinterpret_cast<const uint32_t*>(qp);
+                        } else {
+                            const uint16_t lo = *reinterpret_cast<const uint16_t*>(qp);
+                            const uint16_t hi = *reinterpret_cast<const uint16_t*>(qp + 2);
+                            q4 = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+                        }
+                        const AccT w0 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 & 0xFFu)));
+                        const AccT w1 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 8) & 0xFFu)));
+                        const AccT w2 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 16) & 0xFFu)));
+                        const AccT w3 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 >> 24)));
+                        const int u2Idx = u2Base + grpU2;
+#pragma unroll
+                        for (int mi = 0; mi < BM; ++mi) {
+                            const uint2 v = sActU2[mi][u2Idx];
+                            AccT a0, a1, a2, a3;
+                            if constexpr (std::is_same<ActT, bfloat16>::value) {
+                                a0 = static_cast<AccT>(__uint_as_float((v.x & 0xFFFFu) << 16));
+                                a1 = static_cast<AccT>(__uint_as_float(v.x & 0xFFFF0000u));
+                                a2 = static_cast<AccT>(__uint_as_float((v.y & 0xFFFFu) << 16));
+                                a3 = static_cast<AccT>(__uint_as_float(v.y & 0xFFFF0000u));
+                            } else {
+                                const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+                                const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+                                a0 = static_cast<AccT>(f01.x);
+                                a1 = static_cast<AccT>(f01.y);
+                                a2 = static_cast<AccT>(f23.x);
+                                a3 = static_cast<AccT>(f23.y);
+                            }
+                            acc[mi] += a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3;
+                        }
+                    };
+
+                    constexpr int kActU4Total = BM * 32;  // 256 elems = 32 uint4 per row
+                    uint4* sActU4Flat = reinterpret_cast<uint4*>(sActU2);
+                    for (long long b = 0; b < numBlocks; b += 8) {
+                        const long long kU4Off = b << 2;  // b * 32 / 8
+                        // All 128 threads cooperatively stage BM x 256 activation elems into SMEM (<= 2 LDG.128/thread)
+                        for (int idx = tid; idx < kActU4Total; idx += WARPS_PER_BLOCK_QMM * 32) {
+                            const int mi = idx >> 5;
+                            const int colU4 = idx & 31;
+                            if (fullTile || mBase + mi < M) {
+                                sActU4Flat[idx] = __ldg(actU4Base + static_cast<long long>(mi) * kU4Stride + kU4Off + colU4);
+                            } else {
+                                sActU4Flat[idx] = make_uint4(0u, 0u, 0u, 0u);
+                            }
+                        }
+                        if (validN && laneId < 17) {
+                            sQ8Fast[warpId][laneId] = nextW;
+                        }
+                        __syncthreads();
+
+                        // Prefetch NEXT 272 B weight chunk in flight while computing current 8 blocks!
+                        if (validN && (b + 8 < numBlocks) && laneId < 17) {
+                            nextW = __ldg(wRowU4 + ((b + 8) >> 3) * 17LL + laneId);
+                        }
+
+                        if (validN) {
+                            const uint8_t* sRaw = reinterpret_cast<const uint8_t*>(sQ8Fast[warpId]);
+                            accum4FromSmem(sRaw,       0);
+                            accum4FromSmem(sRaw + 136, 32);
+                        }
+                        __syncthreads();
+                    }
+
+                    if (validN) {
+#pragma unroll
+                        for (int mi = 0; mi < BM; ++mi) {
+                            if (fullTile || mBase + mi < M) {
+                                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                                if (laneId == 0) {
+                                    out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+
+        if (n >= N) return;
+        const uint8_t* wRow = wBytes + n * numBlocks * 34;
         __shared__ __align__(16) uint4 sQ8WarpBuf[WARPS_PER_BLOCK_QMM][19];
         if (numBlocks >= 4) {
             const int blkInGrp = laneId >> 3;  // 0..3
             const int sub      = laneId & 7;   // 0..7
             const int qsOff    = 2 + sub * 4;
             const int elemOff  = blkInGrp * 32 + sub * 4;
-            const bool rowsAligned = ((reinterpret_cast<uintptr_t>(act) & 15u) == 0u) &&
-                                     (((K * static_cast<long long>(sizeof(ActT))) & 15LL) == 0LL);
 
             for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
                  mBase < M;
@@ -468,6 +599,9 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : (BM <= 5 ? 6
             return;
         }
     }
+
+    if (n >= N) return;
+    const uint8_t* wRow = wBytes + n * numBlocks * 34;
 
     for (long long mBase = static_cast<long long>(blockIdx.y) * BM;
          mBase < M;

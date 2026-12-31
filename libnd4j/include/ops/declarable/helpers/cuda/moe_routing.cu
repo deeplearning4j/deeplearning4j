@@ -10494,6 +10494,501 @@ SD_KERNEL __launch_bounds__(256, 2) void qsaSplitTopkExpandKernel(
     qsaFillMaskRangeT<256>(outRow, keepTailEnd, writeEnd, maskFill, tid);
 }
 
+// ── Round 185: Compact QSA Block Index List + BF16 Tensor Core Block Scorer ──
+// Eliminates the 6.64 GB dense [B, 1, Tq, Tk] effectiveMask allocation AND cuts kPooled DRAM
+// traffic by 64x (BQ=64 query rows share BK=32 pooled K blocks via mma.m16n8k16.f32.bf16.bf16.f32).
+
+SD_KERNEL __launch_bounds__(128, 3) void qsaTiledScoreMmaKernel(
+    const void* __restrict__ qBuf,
+    const float* __restrict__ kPooled,
+    const void* __restrict__ posOffsetBuf, bool posOffsetIsInt64,
+    uint32_t* __restrict__ ordScratch,
+    LongType B, LongType Tq, LongType qStart, LongType qChunk,
+    LongType nBlocks, LongType ordStride,
+    int topKBlocks, int C, float scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(HAVE_ZLUDA)
+    const LongType blkBase = static_cast<LongType>(blockIdx.x) * 32LL;
+    const LongType qTileLocal = static_cast<LongType>(blockIdx.y) * 64LL;
+    const LongType bi = static_cast<LongType>(blockIdx.z);
+    if (bi >= B || qTileLocal >= qChunk || blkBase >= nBlocks || topKBlocks <= 0) return;
+
+    const LongType posOff = moeLoadIndex(posOffsetBuf, posOffsetIsInt64, 0);
+    const LongType qTileEnd = ((qTileLocal + 64LL) < qChunk) ? (qTileLocal + 64LL) : qChunk;
+    const LongType maxQPosInTile = posOff + qStart + qTileEnd - 1LL;
+    const LongType rawMaxVis = (maxQPosInTile >= 0)
+        ? ((maxQPosInTile + 1LL) / static_cast<LongType>(C))
+        : 0LL;
+    const LongType maxVis = (rawMaxVis < nBlocks) ? rawMaxVis : nBlocks;
+    const LongType kEff = (nBlocks < static_cast<LongType>(topKBlocks))
+        ? nBlocks
+        : static_cast<LongType>(topKBlocks);
+    if (maxVis <= kEff || blkBase >= maxVis) return;
+
+    // 136-element stride avoids SMEM bank conflicts on uint32_t (2x BF16) reads.
+    // Total SMEM = (32 + 64) * 136 * 2 B = 26,112 B (25.5 KB, fits in default 48 KB SMEM).
+    __shared__ __align__(16) uint16_t sK[32][136];
+    __shared__ __align__(16) uint16_t sQ[64][136];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const int groupID = lane >> 2;  // 0..7
+    const int subTid = lane & 3;    // 0..3
+
+    // Load 32 pooled K blocks [blkBase .. blkBase + 32) x 128 FP32 -> BF16 SMEM ONCE for all 4 heads!
+    const float* kPoolBatch = kPooled + (bi * nBlocks) * 128LL;
+    const float4* kPool4 = reinterpret_cast<const float4*>(kPoolBatch);
+    for (int idx = tid; idx < 32 * 32; idx += 128) {
+        const int r = idx >> 5;
+        const int c4 = idx & 31;
+        const LongType blk = blkBase + r;
+        if (blk < maxVis) {
+            const float4 v = __ldg(kPool4 + blk * 32LL + c4);
+            sK[r][c4 * 4 + 0] = __bfloat16_as_ushort(__float2bfloat16_rn(v.x));
+            sK[r][c4 * 4 + 1] = __bfloat16_as_ushort(__float2bfloat16_rn(v.y));
+            sK[r][c4 * 4 + 2] = __bfloat16_as_ushort(__float2bfloat16_rn(v.z));
+            sK[r][c4 * 4 + 3] = __bfloat16_as_ushort(__float2bfloat16_rn(v.w));
+        } else {
+            sK[r][c4 * 4 + 0] = 0u;
+            sK[r][c4 * 4 + 1] = 0u;
+            sK[r][c4 * 4 + 2] = 0u;
+            sK[r][c4 * 4 + 3] = 0u;
+        }
+    }
+
+    using AccT = MoeAccT<bfloat16>;
+    static_assert(std::is_same<AccT, float>::value, "qsaTiledScoreMmaKernel requires 32-bit float AccT for BF16 MMA");
+    const AccT zeroAcc = static_cast<AccT>(0);
+    const AccT scaleAcc = static_cast<AccT>(scale);
+
+    AccT sumAcc[4][4];
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        sumAcc[nt][0] = zeroAcc;
+        sumAcc[nt][1] = zeroAcc;
+        sumAcc[nt][2] = zeroAcc;
+        sumAcc[nt][3] = zeroAcc;
+    }
+
+    const uint16_t* qBf16 = static_cast<const uint16_t*>(qBuf);
+    const int qRow0 = warpId * 16 + groupID;
+    const int qRow1 = qRow0 + 8;
+
+    for (int h = 0; h < 4; ++h) {
+        // Load 64 queries x 128 BF16 for head h into sQ (64 * 16 uint4 = 1024 uint4 / 128 = 8 LDG.128/thread)
+        for (int idx = tid; idx < 64 * 16; idx += 128) {
+            const int r = idx >> 4;
+            const int c8 = idx & 15;
+            const LongType ql = qTileLocal + r;
+            if (ql < qChunk) {
+                const LongType bq = bi * Tq + (qStart + ql);
+                const uint16_t* src = qBf16 + (bq * 4LL + h) * 128LL + c8 * 8;
+                *reinterpret_cast<uint4*>(&sQ[r][c8 * 8]) = __ldg(reinterpret_cast<const uint4*>(src));
+            } else {
+                *reinterpret_cast<uint4*>(&sQ[r][c8 * 8]) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        __syncthreads();
+
+        AccT dAcc[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            dAcc[nt][0] = zeroAcc;
+            dAcc[nt][1] = zeroAcc;
+            dAcc[nt][2] = zeroAcc;
+            dAcc[nt][3] = zeroAcc;
+        }
+
+#pragma unroll
+        for (int kt = 0; kt < 8; ++kt) {
+            const int cLo = kt * 16 + subTid * 2;
+            const int cHi = cLo + 8;
+            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sQ[qRow0][cLo]);
+            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sQ[qRow1][cLo]);
+            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sQ[qRow0][cHi]);
+            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sQ[qRow1][cHi]);
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int kRow = nt * 8 + groupID;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[kRow][cLo]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[kRow][cHi]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+                    : "=f"(dAcc[nt][0]), "=f"(dAcc[nt][1]), "=f"(dAcc[nt][2]), "=f"(dAcc[nt][3])
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+                      "r"(b0), "r"(b1),
+                      "f"(dAcc[nt][0]), "f"(dAcc[nt][1]), "f"(dAcc[nt][2]), "f"(dAcc[nt][3]));
+            }
+        }
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            sumAcc[nt][0] += sd::math::sd_max<AccT>(zeroAcc, dAcc[nt][0]);
+            sumAcc[nt][1] += sd::math::sd_max<AccT>(zeroAcc, dAcc[nt][1]);
+            sumAcc[nt][2] += sd::math::sd_max<AccT>(zeroAcc, dAcc[nt][2]);
+            sumAcc[nt][3] += sd::math::sd_max<AccT>(zeroAcc, dAcc[nt][3]);
+        }
+        __syncthreads();
+    }
+
+    const LongType ql0 = qTileLocal + qRow0;
+    const LongType ql1 = qTileLocal + qRow1;
+    const LongType qPos0 = posOff + qStart + ql0;
+    const LongType qPos1 = posOff + qStart + ql1;
+    const LongType nVis0 = (ql0 < qChunk && qPos0 >= 0)
+        ? (((qPos0 + 1LL) / static_cast<LongType>(C)) < nBlocks ? ((qPos0 + 1LL) / static_cast<LongType>(C)) : nBlocks)
+        : 0LL;
+    const LongType nVis1 = (ql1 < qChunk && qPos1 >= 0)
+        ? (((qPos1 + 1LL) / static_cast<LongType>(C)) < nBlocks ? ((qPos1 + 1LL) / static_cast<LongType>(C)) : nBlocks)
+        : 0LL;
+    uint32_t* ordRow0 = (nVis0 > kEff) ? (ordScratch + (bi * qChunk + ql0) * ordStride) : nullptr;
+    uint32_t* ordRow1 = (nVis1 > kEff) ? (ordScratch + (bi * qChunk + ql1) * ordStride) : nullptr;
+
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const LongType blk0 = blkBase + nt * 8 + subTid * 2;
+        const LongType blk1 = blk0 + 1LL;
+        if (ordRow0 != nullptr) {
+            if (blk0 < nVis0) {
+                const uint32_t o = dsaFloatToOrdered(static_cast<float>(sumAcc[nt][0] * scaleAcc));
+                ordRow0[blk0] = o ? o : 1u;
+            }
+            if (blk1 < nVis0) {
+                const uint32_t o = dsaFloatToOrdered(static_cast<float>(sumAcc[nt][1] * scaleAcc));
+                ordRow0[blk1] = o ? o : 1u;
+            }
+        }
+        if (ordRow1 != nullptr) {
+            if (blk0 < nVis1) {
+                const uint32_t o = dsaFloatToOrdered(static_cast<float>(sumAcc[nt][2] * scaleAcc));
+                ordRow1[blk0] = o ? o : 1u;
+            }
+            if (blk1 < nVis1) {
+                const uint32_t o = dsaFloatToOrdered(static_cast<float>(sumAcc[nt][3] * scaleAcc));
+                ordRow1[blk1] = o ? o : 1u;
+            }
+        }
+    }
+#else
+    (void)qBuf; (void)kPooled; (void)posOffsetBuf; (void)posOffsetIsInt64; (void)ordScratch;
+    (void)B; (void)Tq; (void)qStart; (void)qChunk; (void)nBlocks; (void)ordStride;
+    (void)topKBlocks; (void)C; (void)scale;
+#endif
+}
+
+// Generic chunked QSA block scorer for compact mode with proper AccT (MoeAccT<Q>: double for FP64, float for FP32/FP16/BF16).
+template <typename Q>
+SD_KERNEL __launch_bounds__(128, 4) void qsaChunkScoreScalarKernel(
+    const Q* __restrict__ qTyped,
+    const float* __restrict__ kPooled,
+    const void* __restrict__ posOffsetBuf, bool posOffsetIsInt64,
+    uint32_t* __restrict__ ordScratch,
+    LongType B, LongType Tq, LongType qStart, LongType qChunk,
+    LongType Hidx, LongType Didx, LongType nBlocks, LongType ordStride,
+    int topKBlocks, int C, double scale, bool useSmemQ) {
+    using AccT = MoeAccT<Q>;
+    const AccT zeroAcc = static_cast<AccT>(0);
+    const AccT scaleAcc = static_cast<AccT>(scale);
+
+    const LongType bql = static_cast<LongType>(blockIdx.x);
+    if (bql >= B * qChunk || topKBlocks <= 0) return;
+    const LongType bi = bql / qChunk;
+    const LongType ql = bql % qChunk;
+    const LongType q = qStart + ql;
+    const LongType bq = bi * Tq + q;
+
+    const LongType posOff = moeLoadIndex(posOffsetBuf, posOffsetIsInt64, 0);
+    const LongType qPos = posOff + q;
+    const LongType rawVis = (qPos >= 0) ? ((qPos + 1LL) / static_cast<LongType>(C)) : 0LL;
+    const LongType nVis = (rawVis < nBlocks) ? rawVis : nBlocks;
+    const LongType kEff = (nBlocks < static_cast<LongType>(topKBlocks))
+        ? nBlocks
+        : static_cast<LongType>(topKBlocks);
+    if (nVis <= kEff) return;
+
+    extern __shared__ unsigned char sQsaQRaw[];
+    AccT* sQsaQ = reinterpret_cast<AccT*>(sQsaQRaw);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t* ordRow = ordScratch + bql * ordStride;
+    const float* kPoolBatch = kPooled + (bi * nBlocks) * Didx;
+
+    if (Hidx == 4 && Didx == 128) {
+        const LongType qBase = bq * 512LL + static_cast<LongType>(lane) * 4LL;
+        AccT q0[4], q1[4], q2[4], q3[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            q0[j] = static_cast<AccT>(qTyped[qBase + 0 + j]);
+            q1[j] = static_cast<AccT>(qTyped[qBase + 128 + j]);
+            q2[j] = static_cast<AccT>(qTyped[qBase + 256 + j]);
+            q3[j] = static_cast<AccT>(qTyped[qBase + 384 + j]);
+        }
+        const float4* kPool4 = reinterpret_cast<const float4*>(kPoolBatch);
+        for (LongType blk = warpId; blk < nVis; blk += 4) {
+            const float4 kv = __ldg(kPool4 + blk * 32LL + lane);
+            const AccT kx = static_cast<AccT>(kv.x);
+            const AccT ky = static_cast<AccT>(kv.y);
+            const AccT kz = static_cast<AccT>(kv.z);
+            const AccT kw = static_cast<AccT>(kv.w);
+            AccT d0 = q0[0] * kx + q0[1] * ky + q0[2] * kz + q0[3] * kw;
+            AccT d1 = q1[0] * kx + q1[1] * ky + q1[2] * kz + q1[3] * kw;
+            AccT d2 = q2[0] * kx + q2[1] * ky + q2[2] * kz + q2[3] * kw;
+            AccT d3 = q3[0] * kx + q3[1] * ky + q3[2] * kz + q3[3] * kw;
+            d0 = sd::device::warpReduceSum<AccT>(d0);
+            d1 = sd::device::warpReduceSum<AccT>(d1);
+            d2 = sd::device::warpReduceSum<AccT>(d2);
+            d3 = sd::device::warpReduceSum<AccT>(d3);
+            if (lane == 0) {
+                const AccT s = ((sd::math::sd_max<AccT>(zeroAcc, d0) + sd::math::sd_max<AccT>(zeroAcc, d1))
+                              + (sd::math::sd_max<AccT>(zeroAcc, d2) + sd::math::sd_max<AccT>(zeroAcc, d3))) * scaleAcc;
+                const uint32_t o = dsaFloatToOrdered(static_cast<float>(s));
+                ordRow[blk] = o ? o : 1u;
+            }
+        }
+        return;
+    }
+
+    const LongType qLen = Hidx * Didx;
+    const LongType qGlobalBase = bq * qLen;
+    if (useSmemQ) {
+        for (LongType i = tid; i < qLen; i += 128) {
+            sQsaQ[i] = static_cast<AccT>(qTyped[qGlobalBase + i]);
+        }
+        __syncthreads();
+    }
+    for (LongType blk = warpId; blk < nVis; blk += 4) {
+        const float* kPtr = kPoolBatch + blk * Didx;
+        AccT s = zeroAcc;
+        for (LongType h = 0; h < Hidx; ++h) {
+            AccT dot = zeroAcc;
+            if (useSmemQ) {
+                const AccT* qh = sQsaQ + h * Didx;
+                for (LongType d = lane; d < Didx; d += 32) {
+                    dot += qh[d] * static_cast<AccT>(__ldg(kPtr + d));
+                }
+            } else {
+                const LongType qOff = qGlobalBase + h * Didx;
+                for (LongType d = lane; d < Didx; d += 32) {
+                    dot += static_cast<AccT>(qTyped[qOff + d]) * static_cast<AccT>(__ldg(kPtr + d));
+                }
+            }
+            dot = sd::device::warpReduceSum<AccT>(dot);
+            if (lane == 0 && dot > zeroAcc) s += dot;
+        }
+        if (lane == 0) {
+            const uint32_t o = dsaFloatToOrdered(static_cast<float>(s * scaleAcc));
+            ordRow[blk] = o ? o : 1u;
+        }
+    }
+}
+
+template <typename Q>
+static void launchQsaChunkScoreScalar_(
+    cudaStream_t stream,
+    const void* qBuf,
+    const float* kPooled,
+    const void* posOffsetBuf, bool posOffsetIsInt64,
+    uint32_t* ordScratch,
+    LongType B, LongType Tq, LongType qStart, LongType qChunk,
+    LongType Hidx, LongType Didx, LongType nBlocks, LongType ordStride,
+    int topKBlocks, int C, double scale) {
+    using AccT = MoeAccT<Q>;
+    const size_t qSmemBytes = static_cast<size_t>(Hidx * Didx) * sizeof(AccT);
+    const bool useSmemQ = (Hidx != 4 || Didx != 128) && (qSmemBytes <= 32768u);
+    const size_t smem = useSmemQ ? qSmemBytes : 0u;
+    qsaChunkScoreScalarKernel<Q><<<static_cast<unsigned int>(B * qChunk), 128, smem, stream>>>(
+        static_cast<const Q*>(qBuf),
+        kPooled,
+        posOffsetBuf, posOffsetIsInt64,
+        ordScratch,
+        B, Tq, qStart, qChunk,
+        Hidx, Didx, nBlocks, ordStride,
+        topKBlocks, C, scale, useSmemQ);
+}
+
+// Round 185: 4-pass 256-thread radix TopK + single-pass strictly-ascending INT32 block-index emitter.
+// Emits outRow[0] = -2 (dense causal sentinel) when nVis <= kEff or topKBlocks <= 0.
+// Otherwise emits exact kEff selected block indices in strictly ascending order, deterministic on ties.
+SD_KERNEL __launch_bounds__(256, 2) void qsaTopkCompactEmitKernel(
+    const void* __restrict__ posOffsetBuf, bool posOffsetIsInt64,
+    const uint32_t* __restrict__ ordScratch,
+    int32_t* __restrict__ compactOut,
+    LongType B, LongType Tq, LongType qStart, LongType qChunk,
+    LongType nBlocks, LongType ordStride,
+    int topKBlocks, LongType compactTopK, int C) {
+    const LongType bql = static_cast<LongType>(blockIdx.x);
+    if (bql >= B * qChunk) return;
+    const LongType bi = bql / qChunk;
+    const LongType ql = bql % qChunk;
+    const LongType q = qStart + ql;
+    const LongType bq = bi * Tq + q;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+
+    int32_t* outRow = compactOut + bq * compactTopK;
+    if (topKBlocks <= 0) {
+        if (tid == 0 && compactTopK > 0) outRow[0] = -2;
+        for (LongType j = 1 + tid; j < compactTopK; j += 256) outRow[j] = -1;
+        return;
+    }
+
+    const LongType posOff = moeLoadIndex(posOffsetBuf, posOffsetIsInt64, 0);
+    const LongType qPos = posOff + q;
+    const LongType rawVis = (qPos >= 0) ? ((qPos + 1LL) / static_cast<LongType>(C)) : 0LL;
+    const LongType nVis = (rawVis < nBlocks) ? rawVis : nBlocks;
+    const LongType kEff = (nBlocks < static_cast<LongType>(topKBlocks))
+        ? nBlocks
+        : static_cast<LongType>(topKBlocks);
+    if (nVis <= kEff) {
+        if (tid == 0 && compactTopK > 0) outRow[0] = -2;
+        for (LongType j = 1 + tid; j < compactTopK; j += 256) outRow[j] = -1;
+        return;
+    }
+
+    const uint32_t* ordRow = ordScratch + bql * ordStride;
+    __shared__ uint32_t sHist[4][256];
+    __shared__ uint32_t sPrefix;
+    __shared__ int32_t sRemK;
+    __shared__ int32_t sWarpTotals[8];
+    __shared__ int32_t sEqUsed;
+    __shared__ int32_t sOutUsed;
+    __shared__ int32_t sEqQuota;
+
+    if (tid == 0) {
+        sPrefix = 0u;
+        sRemK = static_cast<int32_t>(kEff);
+    }
+    __syncthreads();
+
+    uint32_t prefixMask = 0u;
+    const int bank = tid & 3;
+    const LongType nVis4 = nVis >> 2;
+    const uint4* ord4 = reinterpret_cast<const uint4*>(ordRow);
+
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        sHist[0][tid] = 0u;
+        sHist[1][tid] = 0u;
+        sHist[2][tid] = 0u;
+        sHist[3][tid] = 0u;
+        __syncthreads();
+
+        const uint32_t curPrefix = sPrefix;
+        for (LongType i4 = tid; i4 < nVis4; i4 += 256) {
+            const uint4 v = __ldg(ord4 + i4);
+            if ((v.x & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(v.x >> shift) & 0xFFu], 1u);
+            if ((v.y & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(v.y >> shift) & 0xFFu], 1u);
+            if ((v.z & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(v.z >> shift) & 0xFFu], 1u);
+            if ((v.w & prefixMask) == curPrefix) atomicAdd(&sHist[bank][(v.w >> shift) & 0xFFu], 1u);
+        }
+        for (LongType idx = (nVis4 << 2) + tid; idx < nVis; idx += 256) {
+            const uint32_t v = __ldg(ordRow + idx);
+            if ((v & prefixMask) == curPrefix) {
+                atomicAdd(&sHist[bank][(v >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        sHist[0][tid] = (sHist[0][tid] + sHist[1][tid]) + (sHist[2][tid] + sHist[3][tid]);
+        __syncthreads();
+
+        if (tid == 0) {
+            int32_t running = 0;
+            const int32_t rem = sRemK;
+            uint32_t chosen = 0u;
+            for (int b = 255; b >= 0; --b) {
+                const int32_t c = static_cast<int32_t>(sHist[0][b]);
+                if (running + c >= rem) {
+                    chosen = static_cast<uint32_t>(b);
+                    sRemK = rem - running;
+                    break;
+                }
+                running += c;
+            }
+            sPrefix = curPrefix | (chosen << shift);
+        }
+        __syncthreads();
+        prefixMask |= (0xFFu << shift);
+    }
+
+    const uint32_t kthOrd = sPrefix;
+
+    // Count strictly-greater elements so exact tie-breaking emits exactly kEff blocks in ascending order.
+    int32_t localGt = 0;
+    for (LongType i4 = tid; i4 < nVis4; i4 += 256) {
+        const uint4 v = __ldg(ord4 + i4);
+        localGt += (v.x > kthOrd) + (v.y > kthOrd) + (v.z > kthOrd) + (v.w > kthOrd);
+    }
+    for (LongType idx = (nVis4 << 2) + tid; idx < nVis; idx += 256) {
+        localGt += (__ldg(ordRow + idx) > kthOrd);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        localGt += __shfl_xor_sync(0xffffffffu, localGt, off);
+    }
+    if (lane == 0) sWarpTotals[warpId] = localGt;
+    __syncthreads();
+    if (tid == 0) {
+        int32_t totGt = 0;
+        for (int w = 0; w < 8; ++w) totGt += sWarpTotals[w];
+        int32_t eqQ = static_cast<int32_t>(kEff) - totGt;
+        sEqQuota = (eqQ > 0) ? eqQ : 0;
+        sEqUsed = 0;
+        sOutUsed = 0;
+    }
+    __syncthreads();
+
+    const int32_t eqQuota = sEqQuota;
+    const int32_t maxEmit = static_cast<int32_t>(kEff < compactTopK ? kEff : compactTopK);
+
+    // Single ascending scan in 256-block stripes -> strictly ascending block indices, zero sorting!
+    for (LongType base = 0; base < nVis; base += 256) {
+        if (sOutUsed >= maxEmit) break;
+        const LongType blk = base + tid;
+        const uint32_t v = (blk < nVis) ? __ldg(ordRow + blk) : 0u;
+        const bool isGt = (blk < nVis) && (v > kthOrd);
+        const bool isEq = (blk < nVis) && (v == kthOrd);
+
+        // 1. Warp + block exclusive prefix sum of isEq to honor eqQuota deterministically
+        const uint32_t eqBallot = __ballot_sync(0xffffffffu, isEq);
+        const int32_t eqLaneRank = __popc(eqBallot & ((1u << lane) - 1u));
+        const int32_t eqWarpTot = __popc(eqBallot);
+        if (lane == 0) sWarpTotals[warpId] = eqWarpTot;
+        __syncthreads();
+        int32_t eqWarpOff = 0;
+        for (int w = 0; w < warpId; ++w) eqWarpOff += sWarpTotals[w];
+        const int32_t eqRank = sEqUsed + eqWarpOff + eqLaneRank;
+        const bool keep = isGt || (isEq && eqRank < eqQuota);
+        const int32_t stripeEqTot = eqWarpOff + eqWarpTot;  // valid for warpId==7
+        __syncthreads();
+        if (warpId == 7 && lane == 0) sEqUsed += stripeEqTot;
+
+        // 2. Warp + block exclusive prefix sum of keep to write compact ascending output
+        const uint32_t keepBallot = __ballot_sync(0xffffffffu, keep);
+        const int32_t keepLaneRank = __popc(keepBallot & ((1u << lane) - 1u));
+        const int32_t keepWarpTot = __popc(keepBallot);
+        if (lane == 0) sWarpTotals[warpId] = keepWarpTot;
+        __syncthreads();
+        int32_t keepWarpOff = 0;
+        for (int w = 0; w < warpId; ++w) keepWarpOff += sWarpTotals[w];
+        const int32_t outPos = sOutUsed + keepWarpOff + keepLaneRank;
+        if (keep && outPos < maxEmit) {
+            outRow[outPos] = static_cast<int32_t>(blk);
+        }
+        const int32_t stripeKeepTot = keepWarpOff + keepWarpTot;
+        __syncthreads();
+        if (warpId == 7 && lane == 0) sOutUsed += stripeKeepTot;
+        __syncthreads();
+    }
+
+    const int32_t finalOut = sOutUsed;
+    for (LongType j = static_cast<LongType>(finalOut) + tid; j < compactTopK; j += 256) {
+        outRow[j] = -1;
+    }
+}
+
 // ── Phase 3: Fused GDP Prepare Inputs + Gated RMSNorm (norm_before_gate=false) ──
 
 template <typename ConvT>
@@ -11263,9 +11758,12 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
 
     const int C = compressRatio > 0 ? compressRatio : 1;
     const LongType nBlocks = (Tk + C - 1) / C;
+    const bool compactBlocks = (effectiveMask->dataType() == DataType::INT32);
+    const LongType compactTopK = compactBlocks ? effectiveMask->sizeAt(2) : 0;
 
-    NDArray::prepareSpecialUse({qsaKCacheOut, effectiveMask},
-                               {idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
+    std::vector<NDArray*> readInputs = {idxQ, kRaw, kNormWeight, pastQsaKCache, cachePosition, positionOffset};
+    if (!compactBlocks) readInputs.push_back(causalMask);
+    NDArray::prepareSpecialUse({qsaKCacheOut, effectiveMask}, readInputs);
     auto* streamPtr = context->getCudaStream();
     cudaStream_t stream = *streamPtr;
     const bool capturing = DebugHelper::streamIsBeingCaptured(streamPtr);
@@ -11323,11 +11821,15 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
             B, Tq, Tk, Didx);
     }
 
-    // 2. Acquire scratch slab for kPooled [B, nBlocks, Didx] (FP32) + ordScratch [B*Tq, ordStride] (u32)
+    // 2. Acquire scratch slab for kPooled [B, nBlocks, Didx] (FP32) + ordScratch
+    // In Round 185 compact mode, sub-batch Tq in chunks of <= 512 queries so ordScratch stays
+    // <= 512 MB even at 1M context (instead of 4 GB at Tq=4096).
     const LongType totalQ = B * Tq;
+    const LongType qChunkMax = compactBlocks ? std::min<LongType>(Tq, 512LL) : Tq;
+    const LongType ordRows = compactBlocks ? (B * qChunkMax) : totalQ;
     const LongType ordStride = (nBlocks + 3LL) & ~3LL;
     const size_t kPoolBytes = moeAlign256(static_cast<size_t>(B) * static_cast<size_t>(nBlocks) * static_cast<size_t>(Didx) * sizeof(float));
-    const size_t ordBytes = moeAlign256(static_cast<size_t>(totalQ) * static_cast<size_t>(ordStride) * sizeof(uint32_t));
+    const size_t ordBytes = moeAlign256(static_cast<size_t>(ordRows) * static_cast<size_t>(ordStride) * sizeof(uint32_t));
     void* slab = acquireMoeIndexedFfnScratch(deviceId, stream, kPoolBytes + ordBytes, capturing);
     if (slab == nullptr) {
         THROW_EXCEPTION("qsaBlockIndexer CUDA: failed to allocate scratch slab");
@@ -11349,56 +11851,117 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
         topKBlocks, C, ropeType, rotaryDim, hasKNorm,
         ropeFreqBase, normEps);
 
-    // 4. Fused block-score + 4-pass radix TopK + direct token-level mask expansion
-    // For low-Q decode / MTP-verify (totalQ <= 16, nBlocks >= 64), split nVis across CTAs
-    // to saturate all SMs instead of running totalQ CTAs sequentially over thousands of blocks.
+    // 4. Score + Radix TopK + Compact ascending INT32 emit (Round 185) OR dense float mask expand
     const int qTypeCode = moeFloatTypeCode(idxQ->dataType());
-    const bool maskHasBatch = (causalMask->sizeAt(0) == B);
     const bool fastQwen4 = (Hidx == 4 && Didx == 128);
     const bool useSmemQ = (!fastQwen4) && (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) <= 4096u);
     const size_t scoreSmemBytes = useSmemQ
         ? (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) * sizeof(float))
         : 0u;
-    if (totalQ <= 16 && nBlocks >= 64 && topKBlocks > 0) {
-        const int targetSplits = (totalQ <= 2) ? 48 : ((totalQ <= 4) ? 24 : ((totalQ <= 8) ? 12 : 6));
-        const int maxUsefulSplits = std::max<int>(1, static_cast<int>((nBlocks + 31LL) / 32LL));
-        const int numSplits = std::min<int>(targetSplits, maxUsefulSplits);
-        const dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(totalQ), 1u);
-        qsaSplitScoreKernel<<<splitGrid, 128, scoreSmemBytes, stream>>>(
-            idxQ->specialBuffer(), qTypeCode,
-            kPooledScratch,
-            positionOffset->specialBuffer(), posOffIsInt64,
-            ordScratch,
-            B, Tq, Hidx, Didx,
-            nBlocks, ordStride,
-            topKBlocks, C, scale, numSplits, useSmemQ);
-        qsaSplitTopkExpandKernel<<<static_cast<unsigned int>(totalQ), 256, 0, stream>>>(
-            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
-            cachePosition->specialBuffer(), cachePosIsInt64,
-            positionOffset->specialBuffer(), posOffIsInt64,
-            ordScratch,
-            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
-            B, Tq, Tk,
-            nBlocks, ordStride,
-            topKBlocks, C, maskFill, inPlaceBounded);
+
+    if (compactBlocks) {
+        int smMajor = 0;
+        cudaDeviceGetAttribute(&smMajor, cudaDevAttrComputeCapabilityMajor, deviceId);
+        const bool canUseMma = (smMajor >= 8) && (qTypeCode == 2) && (Hidx == 4) && (Didx == 128) &&
+                               ((reinterpret_cast<uintptr_t>(idxQ->specialBuffer()) & 15u) == 0u);
+        int32_t* compactOutPtr = reinterpret_cast<int32_t*>(effectiveMask->specialBuffer());
+
+        if (totalQ <= 16 && nBlocks >= 64 && topKBlocks > 0) {
+            const int targetSplits = (totalQ <= 2) ? 48 : ((totalQ <= 4) ? 24 : ((totalQ <= 8) ? 12 : 6));
+            const int maxUsefulSplits = std::max<int>(1, static_cast<int>((nBlocks + 31LL) / 32LL));
+            const int numSplits = std::min<int>(targetSplits, maxUsefulSplits);
+            const dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(totalQ), 1u);
+            qsaSplitScoreKernel<<<splitGrid, 128, scoreSmemBytes, stream>>>(
+                idxQ->specialBuffer(), qTypeCode,
+                kPooledScratch,
+                positionOffset->specialBuffer(), posOffIsInt64,
+                ordScratch,
+                B, Tq, Hidx, Didx,
+                nBlocks, ordStride,
+                topKBlocks, C, scale, numSplits, useSmemQ);
+            qsaTopkCompactEmitKernel<<<static_cast<unsigned int>(totalQ), 256, 0, stream>>>(
+                positionOffset->specialBuffer(), posOffIsInt64,
+                ordScratch, compactOutPtr,
+                B, Tq, 0LL, Tq,
+                nBlocks, ordStride,
+                topKBlocks, compactTopK, C);
+        } else {
+            for (LongType qStart = 0; qStart < Tq; qStart += qChunkMax) {
+                const LongType qChunk = std::min<LongType>(qChunkMax, Tq - qStart);
+                if (canUseMma && qChunk >= 16 && topKBlocks > 0) {
+                    const dim3 mmaGrid(
+                        static_cast<unsigned int>((nBlocks + 31LL) / 32LL),
+                        static_cast<unsigned int>((qChunk + 63LL) / 64LL),
+                        static_cast<unsigned int>(B));
+                    qsaTiledScoreMmaKernel<<<mmaGrid, 128, 0, stream>>>(
+                        idxQ->specialBuffer(),
+                        kPooledScratch,
+                        positionOffset->specialBuffer(), posOffIsInt64,
+                        ordScratch,
+                        B, Tq, qStart, qChunk,
+                        nBlocks, ordStride,
+                        topKBlocks, C, scale);
+                } else {
+                    BUILD_SINGLE_SELECTOR(
+                        idxQ->dataType(),
+                        launchQsaChunkScoreScalar_,
+                        (stream, idxQ->specialBuffer(), kPooledScratch,
+                         positionOffset->specialBuffer(), posOffIsInt64,
+                         ordScratch, B, Tq, qStart, qChunk,
+                         Hidx, Didx, nBlocks, ordStride,
+                         topKBlocks, C, static_cast<double>(scale)),
+                        SD_FLOAT_TYPES);
+                }
+                qsaTopkCompactEmitKernel<<<static_cast<unsigned int>(B * qChunk), 256, 0, stream>>>(
+                    positionOffset->specialBuffer(), posOffIsInt64,
+                    ordScratch, compactOutPtr,
+                    B, Tq, qStart, qChunk,
+                    nBlocks, ordStride,
+                    topKBlocks, compactTopK, C);
+            }
+        }
     } else {
-        qsaBlockScoreTopkMaskKernel<<<static_cast<unsigned int>(totalQ), 128, scoreSmemBytes, stream>>>(
-            idxQ->specialBuffer(), qTypeCode,
-            kPooledScratch,
-            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
-            cachePosition->specialBuffer(), cachePosIsInt64,
-            positionOffset->specialBuffer(), posOffIsInt64,
-            ordScratch,
-            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
-            B, Tq, Hidx, Didx, Tk,
-            nBlocks, ordStride,
-            topKBlocks, C, scale, maskFill,
-            inPlaceBounded, useSmemQ);
+        const bool maskHasBatch = (causalMask->sizeAt(0) == B);
+        if (totalQ <= 16 && nBlocks >= 64 && topKBlocks > 0) {
+            const int targetSplits = (totalQ <= 2) ? 48 : ((totalQ <= 4) ? 24 : ((totalQ <= 8) ? 12 : 6));
+            const int maxUsefulSplits = std::max<int>(1, static_cast<int>((nBlocks + 31LL) / 32LL));
+            const int numSplits = std::min<int>(targetSplits, maxUsefulSplits);
+            const dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(totalQ), 1u);
+            qsaSplitScoreKernel<<<splitGrid, 128, scoreSmemBytes, stream>>>(
+                idxQ->specialBuffer(), qTypeCode,
+                kPooledScratch,
+                positionOffset->specialBuffer(), posOffIsInt64,
+                ordScratch,
+                B, Tq, Hidx, Didx,
+                nBlocks, ordStride,
+                topKBlocks, C, scale, numSplits, useSmemQ);
+            qsaSplitTopkExpandKernel<<<static_cast<unsigned int>(totalQ), 256, 0, stream>>>(
+                reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+                cachePosition->specialBuffer(), cachePosIsInt64,
+                positionOffset->specialBuffer(), posOffIsInt64,
+                ordScratch,
+                reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+                B, Tq, Tk,
+                nBlocks, ordStride,
+                topKBlocks, C, maskFill, inPlaceBounded);
+        } else {
+            qsaBlockScoreTopkMaskKernel<<<static_cast<unsigned int>(totalQ), 128, scoreSmemBytes, stream>>>(
+                idxQ->specialBuffer(), qTypeCode,
+                kPooledScratch,
+                reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+                cachePosition->specialBuffer(), cachePosIsInt64,
+                positionOffset->specialBuffer(), posOffIsInt64,
+                ordScratch,
+                reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+                B, Tq, Hidx, Didx, Tk,
+                nBlocks, ordStride,
+                topKBlocks, C, scale, maskFill,
+                inPlaceBounded, useSmemQ);
+        }
     }
 
     DebugHelper::checkGlobalErrorCode("qsaBlockIndexer failed");
-    NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask},
-                                {idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
+    NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask}, readInputs);
 }
 
 void gdpPrepareInputs(LaunchContext* context, NDArray* convOut, NDArray* betaLin,

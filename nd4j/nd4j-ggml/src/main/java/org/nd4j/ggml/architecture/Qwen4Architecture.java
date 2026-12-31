@@ -994,15 +994,22 @@ public class Qwen4Architecture extends LLaMAArchitecture {
             }
         }
 
-        // Build QSA sparse attention mask from compressed-key block indexer
-        SDVariable effectiveMask = buildQsaSparseMask(sd, input, layerIdx, config, weights, dtype,
+        // Round 185: Build compact QSA selected-block list (INT32 [B, Tq, topKBlocks], 8 MB at 4K
+        // instead of 6.64..16.8 GB dense [B, 1, Tq, Tk]) and pass directly into DotProductAttentionV2
+        // with sparseBlockSize = compressRatio and built-in causal bounds (eliding _causal_mask).
+        SDVariable selectedBlocks = buildQsaSparseMask(sd, input, layerIdx, config, weights, dtype,
                 positionOffset, cachePosition, causalMask, qsaKeyCache, outputNames);
+        int compressRatio = Math.max(1, config.getIndexerCompressRatio());
 
         v = GGMLDTypePolicy.castTo(v, "v_attention_type_" + layerIdx, q.dataType());
-        SDVariable attnOut = sd.nn().dotProductAttentionV2(
-                "attn_out_" + layerIdx, q, v, k, null, null,
-                keyCache, valueCache, cachePosition, effectiveMask,
-                0.0, 0.0, false, false);
+        org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2 dpaOp =
+                new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(
+                        sd, q, v, k, null, null,
+                        keyCache, valueCache, cachePosition, selectedBlocks,
+                        0.0, 0.0, true, false);
+        dpaOp.setSparseBlockSize(compressRatio);
+        SDVariable attnOut = dpaOp.outputVariables()[0];
+        sd.updateVariableNameAndReference(attnOut, "attn_out_" + layerIdx);
 
         SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnDim);
         SDVariable attnFlat = sd.reshape("attn_flat_" + layerIdx, attnOut, outShapeVar);
@@ -1080,13 +1087,17 @@ public class Qwen4Architecture extends LLaMAArchitecture {
         float scale = (float) (1.0 / Math.sqrt((double) idxDim));
         float negLarge = -1e9f;
 
+        // Round 185: compactBlockIndices=1 emits INT32 [B, Tq, topKBlocks] sorted ascending block
+        // indices and does not read causalMask (pass 0-byte empty float constant so _causal_mask
+        // has zero consumers and is elided by GenerationPipeline!).
+        SDVariable emptyMask = sd.constant("qsa_empty_mask_" + layerIdx, Nd4j.empty(DataType.FLOAT));
         SDVariable[] qsaOut = new QsaBlockIndexer(
-                sd, qIdx, kRaw, kNormVar, qsaKeyCache, causalMask, cachePosition, positionOffset,
-                topKBlocks, compressRatio, ropeType, rotaryDim, hasKNorm,
+                sd, qIdx, kRaw, kNormVar, qsaKeyCache, emptyMask, cachePosition, positionOffset,
+                topKBlocks, compressRatio, ropeType, rotaryDim, hasKNorm, 1,
                 scale, negLarge, (float) config.getRopeFreqBase(), (float) config.getLayerNormEpsilon()
         ).outputVariables();
         sd.updateVariableNameAndReference(qsaOut[0], QSA_K_CACHE_OUT_PREFIX + layerIdx);
-        sd.updateVariableNameAndReference(qsaOut[1], "qsa_effective_mask_" + layerIdx);
+        sd.updateVariableNameAndReference(qsaOut[1], "qsa_selected_blocks_" + layerIdx);
         if (layerIdx < config.getNumLayers()) {
             outputNames.add(QSA_K_CACHE_OUT_PREFIX + layerIdx);
         }

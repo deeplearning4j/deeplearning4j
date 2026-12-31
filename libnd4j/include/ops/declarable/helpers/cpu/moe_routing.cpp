@@ -1195,6 +1195,83 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// Templated AccT helper for compact QSA scoring & ascending block emission (CPU)
+//////////////////////////////////////////////////////////////////////////////
+template <typename Q>
+static void qsaCompactScoreEmitCpu_(
+    const void* qBuf, const float* kPooled, int32_t* compactOutBuf,
+    LongType B, LongType Tq, LongType Hidx, LongType Didx,
+    LongType nBlocks, LongType maxVis, LongType compactTopK,
+    int topKBlocks, int kEff, int C, LongType posOff, double scale, bool needScore) {
+    using AccT = MoeAccT<Q>;
+    const Q* qTyped = static_cast<const Q*>(qBuf);
+    const AccT zeroAcc = static_cast<AccT>(0);
+    const AccT scaleAcc = static_cast<AccT>(scale);
+    const LongType totalQ = B * Tq;
+
+    moeRunSpinOrParallel_(totalQ, totalQ * (needScore ? maxVis * Hidx * Didx : compactTopK), [&](LongType start, LongType stop) {
+        std::vector<AccT> scores;
+        std::vector<AccT> scratch;
+        if (needScore) {
+            scores.resize(static_cast<size_t>(maxVis));
+            scratch.resize(static_cast<size_t>(maxVis));
+        }
+        for (LongType bq = start; bq < stop; ++bq) {
+            const LongType bi = bq / Tq;
+            const LongType q = bq % Tq;
+            int32_t* cRow = compactOutBuf + bq * compactTopK;
+            if (topKBlocks <= 0) {
+                if (compactTopK > 0) cRow[0] = -2;
+                for (LongType j = 1; j < compactTopK; ++j) cRow[j] = -1;
+                continue;
+            }
+            const LongType qPos = posOff + q;
+            const LongType nVis = (qPos >= 0) ? std::min<LongType>(nBlocks, (qPos + 1) / C) : 0;
+            if (nVis <= static_cast<LongType>(kEff)) {
+                if (compactTopK > 0) cRow[0] = -2;
+                for (LongType j = 1; j < compactTopK; ++j) cRow[j] = -1;
+                continue;
+            }
+            const float* kPoolBatch = kPooled + (bi * maxVis) * Didx;
+            for (LongType blk = 0; blk < nVis; ++blk) {
+                AccT s = zeroAcc;
+                const float* kPtr = kPoolBatch + blk * Didx;
+                for (LongType h = 0; h < Hidx; ++h) {
+                    const LongType qOff = (bq * Hidx + h) * Didx;
+                    AccT dot = zeroAcc;
+                    for (LongType d = 0; d < Didx; ++d) {
+                        dot += static_cast<AccT>(qTyped[qOff + d]) * static_cast<AccT>(kPtr[d]);
+                    }
+                    if (dot > zeroAcc) s += dot;
+                }
+                const AccT val = s * scaleAcc;
+                scores[static_cast<size_t>(blk)] = val;
+                scratch[static_cast<size_t>(blk)] = val;
+            }
+            std::nth_element(scratch.begin(), scratch.begin() + (kEff - 1), scratch.begin() + nVis,
+                             std::greater<AccT>());
+            const AccT kthVal = scratch[static_cast<size_t>(kEff - 1)];
+            LongType gtCount = 0;
+            for (LongType blk = 0; blk < nVis; ++blk) {
+                if (scores[static_cast<size_t>(blk)] > kthVal) ++gtCount;
+            }
+            LongType eqQuota = static_cast<LongType>(kEff) - gtCount;
+            LongType outIdx = 0;
+            for (LongType blk = 0; blk < nVis && outIdx < compactTopK && outIdx < kEff; ++blk) {
+                const AccT v = scores[static_cast<size_t>(blk)];
+                if (v > kthVal) {
+                    cRow[outIdx++] = static_cast<int32_t>(blk);
+                } else if (v == kthVal && eqQuota > 0) {
+                    cRow[outIdx++] = static_cast<int32_t>(blk);
+                    --eqQuota;
+                }
+            }
+            while (outIdx < compactTopK) cRow[outIdx++] = -1;
+        }
+    });
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Public: qsaBlockIndexer (CPU)
 //////////////////////////////////////////////////////////////////////////////
 void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArray* kNormWeight,
@@ -1213,9 +1290,12 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
     const int C = compressRatio > 0 ? compressRatio : 1;
     const LongType nBlocks = (Tk + C - 1) / C;
     const int kEff = static_cast<int>(std::min<LongType>(nBlocks, static_cast<LongType>(topKBlocks)));
+    const bool compactBlocks = (effectiveMask->dataType() == DataType::INT32);
+    const LongType compactTopK = compactBlocks ? effectiveMask->sizeAt(2) : 0;
 
-    NDArray::preparePrimaryUse({qsaKCacheOut, effectiveMask},
-                               {idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
+    std::vector<NDArray*> readInputs = {idxQ, kRaw, kNormWeight, pastQsaKCache, cachePosition, positionOffset};
+    if (!compactBlocks) readInputs.push_back(causalMask);
+    NDArray::preparePrimaryUse({qsaKCacheOut, effectiveMask}, readInputs);
 
     const LongType cachePos = (cachePosition->dataType() == DataType::INT64)
         ? static_cast<const LongType*>(cachePosition->buffer())[0]
@@ -1228,16 +1308,17 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
     const void* kRawBuf = kRaw->buffer();
     const void* kNormBuf = kNormWeight->buffer();
     const void* pastBuf = pastQsaKCache->buffer();
-    const float* maskBuf = static_cast<const float*>(causalMask->buffer());
+    const float* maskBuf = compactBlocks ? nullptr : static_cast<const float*>(causalMask->buffer());
     void* kOutBuf = qsaKCacheOut->buffer();
-    float* effOutBuf = static_cast<float*>(effectiveMask->buffer());
+    float* effOutBuf = compactBlocks ? nullptr : static_cast<float*>(effectiveMask->buffer());
+    int32_t* compactOutBuf = compactBlocks ? static_cast<int32_t*>(effectiveMask->buffer()) : nullptr;
 
     const DataType qDt = idxQ->dataType();
     const DataType kRawDt = kRaw->dataType();
     const DataType kNormDt = kNormWeight->dataType();
     const DataType pastDt = pastQsaKCache->dataType();
     const DataType kOutDt = qsaKCacheOut->dataType();
-    const bool maskHasBatch = (causalMask->sizeAt(0) == B);
+    const bool maskHasBatch = (!compactBlocks && causalMask->sizeAt(0) == B);
 
     // 1. Update raw QSA K-cache (in-place fast path writes only [cachePos, cachePos + Tq))
     if (pastBuf == kOutBuf && pastDt == kOutDt) {
@@ -1328,7 +1409,17 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
         });
     }
 
-    // 3. Score visible blocks, select exact top-kEff threshold, expand directly to token-level mask
+    // 3. Score visible blocks, select exact top-kEff threshold, emit dense mask or compact INT32 block list
+    if (compactBlocks) {
+        BUILD_SINGLE_SELECTOR(
+            qDt, qsaCompactScoreEmitCpu_,
+            (qBuf, kPooled.data(), compactOutBuf,
+             B, Tq, Hidx, Didx, nBlocks, maxVis, compactTopK,
+             topKBlocks, kEff, C, posOff, static_cast<double>(scale), needScore),
+            SD_FLOAT_TYPES);
+        NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask}, readInputs);
+        return;
+    }
     const LongType totalQ = B * Tq;
     moeRunSpinOrParallel_(totalQ, totalQ * (needScore ? maxVis * Hidx * Didx : Tk), [&](LongType start, LongType stop) {
         std::vector<float> scores;
@@ -1385,8 +1476,7 @@ void qsaBlockIndexer(LaunchContext* context, NDArray* idxQ, NDArray* kRaw, NDArr
         }
     });
 
-    NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask},
-                                {idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
+    NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask}, readInputs);
 }
 
 //////////////////////////////////////////////////////////////////////////////

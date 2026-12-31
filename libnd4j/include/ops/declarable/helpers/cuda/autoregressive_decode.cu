@@ -2408,22 +2408,39 @@ void autoregressiveDecode(
     auto vocabSize = embeddingTable->sizeAt(0);
     auto embTableRowStride = embeddingTable->strideAt(0);
 
+    LongType inferredMaxKvLen = (attentionMask != nullptr && !attentionMask->isEmpty() && attentionMask->rankOf() >= 1)
+        ? attentionMask->sizeAt(-1)
+        : 0;
+    if (inferredMaxKvLen <= 0 && staticKvBuffers != nullptr && numKvPairs > 0) {
+        const bool writesInPlace = config != nullptr && config->planOwnsKvScatter;
+        const int seqAxis = writesInPlace ? 1 : 2;
+        for (int kv = 0; kv < 2 * numKvPairs; ++kv) {
+            NDArray* buf = staticKvBuffers[kv];
+            if (buf != nullptr && buf->rankOf() == 4) {
+                const LongType cap = buf->sizeAt(seqAxis);
+                inferredMaxKvLen = (inferredMaxKvLen <= 0) ? cap : std::min(inferredMaxKvLen, cap);
+            }
+        }
+    }
+    if (inferredMaxKvLen <= 0) {
+        const LongType winExtra = (config != nullptr && config->planOwnsKvScatter && config->windowMax > 1)
+            ? static_cast<LongType>(config->windowMax - 1) : 0;
+        inferredMaxKvLen = static_cast<LongType>(prefillSeqLen) + static_cast<LongType>(maxNewTokens) + winExtra;
+    }
+
     // Whole-run KV admission (decode_loop.h): every step's physical write window must
     // fit the cache. Refused here, before the internal mask or any device work.
     decode::requireDecodeKvCapacity(
-        config, staticKvBuffers, numKvPairs, currentPosition, maxNewTokens,
-        attentionMask != nullptr ? attentionMask->sizeAt(-1)
-                                 : static_cast<LongType>(prefillSeqLen) + static_cast<LongType>(maxNewTokens));
+        config, staticKvBuffers, numKvPairs, currentPosition, maxNewTokens, inferredMaxKvLen);
 
     // -- Build internal attention mask if not provided --
     // Shape: [1, 1, 1, maxKvLen] - single-token decode mask
     NDArray* internalMask = nullptr;
-    LongType maxKvLen = 0;
-    if (attentionMask != nullptr) {
+    LongType maxKvLen = inferredMaxKvLen;
+    if (attentionMask != nullptr && !attentionMask->isEmpty() && attentionMask->rankOf() >= 1) {
         maxKvLen = attentionMask->sizeAt(-1);
     } else {
-        // Allocate: maxKvLen = prefillSeqLen + maxNewTokens
-        maxKvLen = prefillSeqLen + maxNewTokens;
+        // Allocate internal mask sized to inferred KV capacity (when causalMask was elided).
         std::vector<LongType> maskShape = {1, 1, 1, maxKvLen};
         internalMask = NDArrayFactory::create('c', maskShape, DataType::FLOAT32, context);
         internalMask->assign(zeroF);
@@ -2603,7 +2620,8 @@ void autoregressiveDecode(
     }
 
     const bool useWindowSubstrate = (config->windowMax > 1
-                                     && config->windowGridMask != nullptr
+                                     && (config->windowGridMask != nullptr
+                                         || (config->planOwnsKvScatter && config->causalMaskExtIdx < 0))
                                      && (config->windowPositionGrid != nullptr
                                          || config->planOwnsKvScatter));
 
@@ -5924,30 +5942,34 @@ void autoregressiveDecode(
             NDArray* wPos  = config->windowPositionGrid;
             LongType wMax  = static_cast<LongType>(config->windowMax);
             LongType aW    = static_cast<LongType>(config->activeWindow);
-            LongType rowLen = wMask->sizeAt(3);  // past_len + wMax
-
-            // Fill window mask on GPU: one thread per element
-            if (wPos != nullptr) NDArray::prepareSpecialUse({wMask, wPos}, {});
-            else NDArray::prepareSpecialUse({wMask}, {});
-            LongType totalElems = wMax * rowLen;
-            const dim3 maskFillDims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
-            fillWindowMaskKernel<<<maskFillDims.x, maskFillDims.y, maskFillDims.z, *stream>>>(
-                wMask->specialBuffer(), wMax, rowLen, currentPosition, aW, WINDOW_MASK_FILL);
-
-            if (wPos != nullptr) {
-                // One block of windowMax threads (windowMax <= the key's block, checked at entry); grid-stride in the kernel.
+            if (wMask != nullptr) {
+                LongType rowLen = wMask->sizeAt(3);  // past_len + wMax
+                if (wPos != nullptr) NDArray::prepareSpecialUse({wMask, wPos}, {});
+                else NDArray::prepareSpecialUse({wMask}, {});
+                LongType totalElems = wMax * rowLen;
+                const dim3 maskFillDims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
+                fillWindowMaskKernel<<<maskFillDims.x, maskFillDims.y, maskFillDims.z, *stream>>>(
+                    wMask->specialBuffer(), wMax, rowLen, currentPosition, aW, WINDOW_MASK_FILL);
+                if (wPos != nullptr) {
+                    fillWindowPositionGridKernel<<<windowPositionGridDims.x, static_cast<int>(wMax),
+                                                   windowPositionGridDims.z, *stream>>>(
+                        wPos->specialBuffer(), wMax, currentPosition, aW);
+                    NDArray::registerSpecialUse({wMask, wPos}, {});
+                } else {
+                    NDArray::registerSpecialUse({wMask}, {});
+                }
+            } else if (wPos != nullptr) {
+                NDArray::prepareSpecialUse({wPos}, {});
                 fillWindowPositionGridKernel<<<windowPositionGridDims.x, static_cast<int>(wMax),
                                                windowPositionGridDims.z, *stream>>>(
                     wPos->specialBuffer(), wMax, currentPosition, aW);
-                NDArray::registerSpecialUse({wMask, wPos}, {});
-            } else {
-                NDArray::registerSpecialUse({wMask}, {});
+                NDArray::registerSpecialUse({wPos}, {});
             }
 
-            if (config->maskExtIdx >= 0 && config->maskExtIdx < numExtInputs) {
+            if (wMask != nullptr && config->maskExtIdx >= 0 && config->maskExtIdx < numExtInputs) {
                 extInputs[config->maskExtIdx] = wMask;
             }
-            if (config->posIdsExtIdx >= 0 && config->posIdsExtIdx < numExtInputs) {
+            if (wPos != nullptr && config->posIdsExtIdx >= 0 && config->posIdsExtIdx < numExtInputs) {
                 extInputs[config->posIdsExtIdx] = wPos;
             }
         } else {
@@ -7195,29 +7217,29 @@ void autoregressiveDecode(
                     NDArray* wPos  = config->windowPositionGrid;
                     LongType wMax  = static_cast<LongType>(config->windowMax);
                     LongType aW    = static_cast<LongType>(rerunActiveWindow);
-                    LongType rowLen = wMask->sizeAt(3);
-                    // ACCESS BOOKKEEPING (Stage 3): refill kernels write ONLY
-                    // wMask/wPos; inputIds is not a fabricated output.
-                    if (wPos != nullptr) NDArray::prepareSpecialUse({wMask, wPos}, {});
-                    else NDArray::prepareSpecialUse({wMask}, {});
-                    LongType totalElems = wMax * rowLen;
-                    const dim3 maskFillDims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
-                    fillWindowMaskKernel<<<maskFillDims.x, maskFillDims.y, maskFillDims.z, *stream>>>(
-                        wMask->specialBuffer(), wMax, rowLen, currentPosition, aW, WINDOW_MASK_FILL);
-                    if (wPos != nullptr) {
+                    if (wMask != nullptr) {
+                        LongType rowLen = wMask->sizeAt(3);
+                        if (wPos != nullptr) NDArray::prepareSpecialUse({wMask, wPos}, {});
+                        else NDArray::prepareSpecialUse({wMask}, {});
+                        LongType totalElems = wMax * rowLen;
+                        const dim3 maskFillDims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
+                        fillWindowMaskKernel<<<maskFillDims.x, maskFillDims.y, maskFillDims.z, *stream>>>(
+                            wMask->specialBuffer(), wMax, rowLen, currentPosition, aW, WINDOW_MASK_FILL);
+                        if (wPos != nullptr) {
+                            fillWindowPositionGridKernel<<<windowPositionGridDims.x, static_cast<int>(wMax),
+                                                           windowPositionGridDims.z, *stream>>>(
+                                wPos->specialBuffer(), wMax, currentPosition, aW);
+                            NDArray::registerSpecialUse({wMask, wPos}, {});
+                        } else {
+                            NDArray::registerSpecialUse({wMask}, {});
+                        }
+                    } else if (wPos != nullptr) {
+                        NDArray::prepareSpecialUse({wPos}, {});
                         fillWindowPositionGridKernel<<<windowPositionGridDims.x, static_cast<int>(wMax),
                                                        windowPositionGridDims.z, *stream>>>(
                             wPos->specialBuffer(), wMax, currentPosition, aW);
+                        NDArray::registerSpecialUse({wPos}, {});
                     }
-                    // inputIds is NOT written here - the refill kernels only touch
-                    // wMask/wPos. No manual synchronization: inputIds' device buffer
-                    // is already current (host-written once at handoff,
-                    // device-authoritative since); the plan reads it as device-resident.
-                    // For a width-one rerun the frozen plan still runs W-wide but
-                    // consumes only row 0; for a multi-row rerun the plan consumes
-                    // rows [0, consumedCount-1] - both keyed off activeWindow.
-                    if (wPos != nullptr) NDArray::registerSpecialUse({wMask, wPos}, {});
-                    else NDArray::registerSpecialUse({wMask}, {});
                 }
                 NDArray* aslArr = extInputs[config->actualSequenceLengthExtIdx];
                 NDArray::prepareSpecialUse({aslArr}, {});
@@ -7556,21 +7578,30 @@ void autoregressiveDecode(
                             NDArray* wMask = config->windowGridMask;
                             NDArray* wPos  = config->windowPositionGrid;
                             LongType wMax  = static_cast<LongType>(config->windowMax);
-                            LongType rowLen = wMask->sizeAt(3);
-                            if (wPos != nullptr) NDArray::prepareSpecialUse({wMask, wPos}, {});
-                            else NDArray::prepareSpecialUse({wMask}, {});
-                            LongType totalElems = wMax * rowLen;
-                            const dim3 maskFillDims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
-                            fillWindowMaskKernel<<<maskFillDims.x, maskFillDims.y, maskFillDims.z, *stream>>>(
-                                wMask->specialBuffer(), wMax, rowLen, currentPosition, 1,
-                                WINDOW_MASK_FILL);
-                            if (wPos != nullptr) {
+                            if (wMask != nullptr) {
+                                LongType rowLen = wMask->sizeAt(3);
+                                if (wPos != nullptr) NDArray::prepareSpecialUse({wMask, wPos}, {});
+                                else NDArray::prepareSpecialUse({wMask}, {});
+                                LongType totalElems = wMax * rowLen;
+                                const dim3 maskFillDims = getGridStrideLaunchDims("decode_mask_fill", totalElems);
+                                fillWindowMaskKernel<<<maskFillDims.x, maskFillDims.y, maskFillDims.z, *stream>>>(
+                                    wMask->specialBuffer(), wMax, rowLen, currentPosition, 1,
+                                    WINDOW_MASK_FILL);
+                                if (wPos != nullptr) {
+                                    fillWindowPositionGridKernel<<<windowPositionGridDims.x, static_cast<int>(wMax),
+                                                                   windowPositionGridDims.z, *stream>>>(
+                                        wPos->specialBuffer(), wMax, currentPosition, 1);
+                                    NDArray::registerSpecialUse({wMask, wPos}, {});
+                                } else {
+                                    NDArray::registerSpecialUse({wMask}, {});
+                                }
+                            } else if (wPos != nullptr) {
+                                NDArray::prepareSpecialUse({wPos}, {});
                                 fillWindowPositionGridKernel<<<windowPositionGridDims.x, static_cast<int>(wMax),
                                                                windowPositionGridDims.z, *stream>>>(
                                     wPos->specialBuffer(), wMax, currentPosition, 1);
+                                NDArray::registerSpecialUse({wPos}, {});
                             }
-                            if (wPos != nullptr) NDArray::registerSpecialUse({wMask, wPos}, {});
-                            else NDArray::registerSpecialUse({wMask}, {});
                         }
                         {
                             NDArray* aslArr = extInputs[config->actualSequenceLengthExtIdx];
@@ -8206,7 +8237,9 @@ void autoregressiveDecode(
                     seamSlot->terminalNormalizeRan = true;
                     seamSlot->exitPath = (shouldStop ? "terminal-stop" : "terminal-budget");
                 }
-                publishCommittedWindowPrefix(stream, config->windowGridMask, currentPosition);
+                if (config->windowGridMask != nullptr) {
+                    publishCommittedWindowPrefix(stream, config->windowGridMask, currentPosition);
+                }
             }
 
             // Defer positionIds update into the fused speculative tail scalar kernel below.
@@ -8742,7 +8775,7 @@ void autoregressiveDecode(
         // this step is the terminal publication, so the window mask must expose
         // only the committed prefix - the proposing path's terminal rule. A
         // budget of one never proposes, so it always terminates here.
-        if (useWindowSubstrate && tokensGenerated >= callStopTokens) {
+        if (useWindowSubstrate && tokensGenerated >= callStopTokens && config->windowGridMask != nullptr) {
             publishCommittedWindowPrefix(stream, config->windowGridMask, currentPosition);
         }
 

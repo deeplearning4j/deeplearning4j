@@ -881,6 +881,9 @@ CUSTOM_OP_IMPL(qsa_block_indexer, 7, 2, false, -2, -2) {
     const int ropeType = block.numI() > 3 ? static_cast<int>(INT_ARG(3)) : -1;
     const int rotaryDim = block.numI() > 4 ? static_cast<int>(INT_ARG(4)) : 0;
     const bool hasKNorm = block.numI() > 5 && INT_ARG(5) != 0;
+    // Round 185: compactBlocks=1 emits INT32 [B, Tq, max(1, topKBlocks)] ascending block indices
+    // (-2 at index 0 = dense causal) instead of a dense FLOAT32 [B, 1, Tq, Tk] mask, and never reads maskIn.
+    const bool compactBlocks = block.numI() > 6 && INT_ARG(6) != 0;
 
     const float scale = block.numT() > 0 ? static_cast<float>(T_ARG(0)) : 1.0f;
     const float maskFill = block.numT() > 1 ? static_cast<float>(T_ARG(1)) : -1.0e9f;
@@ -888,7 +891,7 @@ CUSTOM_OP_IMPL(qsa_block_indexer, 7, 2, false, -2, -2) {
     const float normEps = block.numT() > 3 ? static_cast<float>(T_ARG(3)) : 1.0e-6f;
 
     REQUIRE_TRUE(qIn->rankOf() == 4 && kRawIn->rankOf() == 3 &&
-                     pastIn->rankOf() == 3 && maskIn->rankOf() == 4,
+                     pastIn->rankOf() == 3 && (compactBlocks || maskIn->rankOf() == 4),
                  0, "qsa_block_indexer: invalid input ranks");
     REQUIRE_TRUE(cachePosIn->dataType() == DataType::INT32 || cachePosIn->dataType() == DataType::INT64, 0,
                  "qsa_block_indexer: cachePosition must be INT32 or INT64");
@@ -902,8 +905,8 @@ CUSTOM_OP_IMPL(qsa_block_indexer, 7, 2, false, -2, -2) {
     NDArray* past = llmCompatMakeContig(pastIn, ownPast);
     REQUIRE_TRUE(!inPlaceCache || !ownPast, 0,
                  "qsa_block_indexer: inPlaceCache=1 requires contiguous C-order pastQsaKCache");
-    NDArray* mask = llmCompatMakeContig(maskIn, ownMask);
-    if (mask->dataType() != DataType::FLOAT32) {
+    NDArray* mask = compactBlocks ? maskIn : llmCompatMakeContig(maskIn, ownMask);
+    if (!compactBlocks && mask->dataType() != DataType::FLOAT32) {
         NDArray* castMask = mask->cast(DataType::FLOAT32);
         if (ownMask) MmulHelper::deleteTemporary(mask);
         mask = castMask;
@@ -937,7 +940,7 @@ DECLARE_TYPES(qsa_block_indexer) {
         ->setAllowedInputTypes(5, {INT32, INT64})
         ->setAllowedInputTypes(6, {INT32, INT64})
         ->setAllowedOutputTypes(0, {ALL_FLOATS})
-        ->setAllowedOutputTypes(1, {FLOAT32})
+        ->setAllowedOutputTypes(1, {FLOAT32, INT32})
         ->addTraits(OP_TRAIT_FULLY_WRITING);
     // Round 174: When iArg(1) == 1 (inPlaceCache), input 3 (past_qsa_k_cache [B, Tk, Didx]) is
     // updated directly in place at [cachePos .. cachePos + Tq) — caller-owned state like KV caches.
@@ -953,14 +956,19 @@ DECLARE_SHAPE_FN(qsa_block_indexer) {
     const LongType Tq = shape::sizeAt(qShape, 1);
     const LongType Tk = shape::sizeAt(pastShape, 1);
     const LongType Didx = shape::sizeAt(pastShape, 2);
+    const int topKBlocks = block.numI() > 0 ? static_cast<int>(INT_ARG(0)) : 0;
     const bool inPlaceCache = block.numI() > 1 && INT_ARG(1) == 1;
+    const bool compactBlocks = block.numI() > 6 && INT_ARG(6) != 0;
     auto kOutShape = inPlaceCache
         ? ConstantShapeHelper::getInstance().createShapeInfo(
             ArrayOptions::dataType(pastShape), 'c', {1})
         : ConstantShapeHelper::getInstance().createShapeInfo(
             ArrayOptions::dataType(pastShape), 'c', {B, Tk, Didx});
-    auto effShape = ConstantShapeHelper::getInstance().createShapeInfo(
-        DataType::FLOAT32, 'c', {B, 1, Tq, Tk});
+    auto effShape = compactBlocks
+        ? ConstantShapeHelper::getInstance().createShapeInfo(
+            DataType::INT32, 'c', {B, Tq, static_cast<LongType>(topKBlocks > 0 ? topKBlocks : 1)})
+        : ConstantShapeHelper::getInstance().createShapeInfo(
+            DataType::FLOAT32, 'c', {B, 1, Tq, Tk});
     return SHAPELIST(kOutShape, effShape);
 }
 #endif

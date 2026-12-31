@@ -188,6 +188,12 @@ class SD_LIB_EXPORT FlashAttentionHelper {
     // 3D [batch, seqQ, numHeads * valueDim]; applied in the CUDA kernel output epilogue with zero
     // extra kernel launches, copies, or register pressure inside the KV loop.
     NDArray* outputGate = nullptr;
+
+    // Round 185: Optional compact QSA selected-block indices (INT32 [batch, seqQ, topKBlocks],
+    // sorted ascending per query; sentinel -2 at index 0 means dense causal [0..qPos]).
+    // When non-null with sparseBlockSize > 0, replaces dense [B, 1, Tq, Tk] attentionBias.
+    NDArray* sparseBlockIndices = nullptr;
+    int sparseBlockSize = 0;
   };
 
   /**
@@ -570,7 +576,9 @@ extern void fusedGQADecodeCuda(NDArray* query, NDArray* key, NDArray* value,
                                 NDArray* ropeCos = nullptr,
                                 NDArray* ropeSin = nullptr,
                                 int ropeType = 0,
-                                NDArray* outputGate = nullptr);
+                                NDArray* outputGate = nullptr,
+                                NDArray* sparseBlockIndices = nullptr,
+                                int sparseBlockSize = 0);
 
 // V2 quantised variant: GQA decode over INT8 / FP8 / INT4 K/V caches for seqQ >= 1 query rows (a plain decode step is
 // seqQ = 1, a speculative verify window seqQ = K + 1), dequantized inline.
@@ -618,7 +626,9 @@ extern void fusedGQADecodeQuantisedCuda(
     NDArray* attentionLogits = nullptr,        // T [batch, qHeads, seqQ, seqKV] or nullptr
     int quantFormat = 0,                       // KVQuantFormat of the cache bytes: 0 INT8, 1/2 FP8_E4M3/E5M2, 3 INT4
     bool isCausal = false,                     // cap each query row at its own position
-    int windowSize = 0);                       // sliding window size (0 = full attention)
+    int windowSize = 0,                        // sliding window size (0 = full attention)
+    NDArray* sparseBlockIndices = nullptr,     // Round 185: INT32 [batch, seqQ, topKBlocks] sorted ascending (-2 = dense)
+    int sparseBlockSize = 0);                  // Round 185: QSA block size C (0 = disabled)
 
 // In place on a floating-point (query-dtype) array holding a key mask, any layout (read and
 // written through its shape/strides): non-zero (kept) -> 0, zero (masked) -> -inf, the additive
@@ -650,14 +660,14 @@ static inline void fusedGQADecodeCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                        NDArray* = nullptr, NDArray* = nullptr,
                                        const void* = nullptr, int = 0, int32_t = 0,
                                        NDArray* = nullptr, NDArray* = nullptr, int = 0,
-                                       NDArray* = nullptr) {}
+                                       NDArray* = nullptr, NDArray* = nullptr, int = 0) {}
 static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
                                                 NDArray*, NDArray*, NDArray*,
                                                 double, LaunchContext*, NDArray* = nullptr,
                                                 NDArray* = nullptr, NDArray* = nullptr,
                                                 const void* = nullptr, NDArray* = nullptr,
                                                 NDArray* = nullptr, int = 0, bool = false,
-                                                int = 0) {}
+                                                int = 0, NDArray* = nullptr, int = 0) {}
 static inline void attentionMaskExclusionBiasCuda(NDArray*, LaunchContext*) {}
 static inline void boundedWeightedValueSumCuda(NDArray*, NDArray*, NDArray*, bool, LaunchContext*,
                                                NDArray*, const void*, bool = false) {}

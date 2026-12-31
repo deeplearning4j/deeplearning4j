@@ -422,6 +422,15 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
                (long long)slidingWindowArg, std::numeric_limits<int>::max());
   const int windowSize = static_cast<int>(slidingWindowArg);
 
+  // Round 185: Optional I_ARG(3): compact QSA sparse block size C (0 = disabled).
+  // When > 0 and input[8] is INT32 [B, Tq, topKBlocks], input[8] supplies sorted ascending
+  // selected block indices (-2 at index 0 = dense causal) instead of a dense [B, 1, Tq, Tk] bias.
+  const LongType sparseBlockSizeArg = block.numI() > 3 ? INT_ARG(3) : 0;
+  REQUIRE_TRUE(sparseBlockSizeArg >= 0 && sparseBlockSizeArg <= 256, 0,
+               "dot_product_attention_v2: sparse block size %lld (I_ARG(3)) must be in [0, 256]",
+               (long long)sparseBlockSizeArg);
+  const int sparseBlockSize = static_cast<int>(sparseBlockSizeArg);
+
   // ADR 0107 V2 diagnosis: record whether the quantised-KV path is taken at each call.
   // At CUDA-graph capture the taken branch is baked into the replayed graph, so a capture-time
   // useQuant=0 on an INT8 cache means the frozen plan will forever run the float-on-INT8 path.
@@ -674,6 +683,17 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
   bool hasInputMasks = (qMask != nullptr) || (vMask != nullptr);
   bool hasAttentionBias = (attentionBias != nullptr && !attentionBias->isEmpty());
 
+  // Round 185: Compact QSA sparse block indices (INT32 [B, Tq, topKBlocks]) travel in input[8]
+  // when I_ARG(3) (sparseBlockSize) > 0, bypassing the dense float bias cast and materialization.
+  if (sparseBlockSize > 0 && hasAttentionBias &&
+      attentionBias->dataType() == DataType::INT32 && attentionBias->rankOf() == 3) {
+    config.sparseBlockIndices = attentionBias;
+    config.sparseBlockSize = sparseBlockSize;
+    config.isCausal = true;
+    attentionBias = nullptr;
+    hasAttentionBias = false;
+  }
+
   // A native float bias (SD_FLOAT_TYPES) is read by the attention kernels in its own dtype and
   // converted straight to the accumulator, as the compiled row programs read it; it is never
   // narrowed to the query dtype. A BOOL/INT/FP8 bias or mask from an importer graph is converted
@@ -724,12 +744,14 @@ CUSTOM_OP_IMPL(dot_product_attention_v2, -2, -1, false, -2, -2) {
 #if defined(__CUDACC__) || defined(SD_CUDA)
       fusedGQADecodeQuantisedCuda(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut, scale,
                                   block.launchContext(), quantBias, keyWindow, valueWindow, currentKvPosition,
-                                  attentionScores, attentionLogits, kvQuantFormat, config.isCausal, config.windowSize);
+                                  attentionScores, attentionLogits, kvQuantFormat, config.isCausal, config.windowSize,
+                                  config.sparseBlockIndices, config.sparseBlockSize);
 #else
       helpers::fusedGQADecodeQuantisedCpu(queries, keyCache, keyScaleCache, valueCache, valScaleCache, applyScoresOut,
                                           scale, quantBias, block.launchContext(), keyWindow, valueWindow,
                                           currentKvPosition, attentionScores, attentionLogits, kvQuantFormat,
-                                          config.isCausal, config.windowSize);
+                                          config.isCausal, config.windowSize,
+                                          config.sparseBlockIndices, config.sparseBlockSize);
 #endif
       if (dropoutMask != nullptr) {
         // No dropout was applied (inference or p == 0): every weight is kept.

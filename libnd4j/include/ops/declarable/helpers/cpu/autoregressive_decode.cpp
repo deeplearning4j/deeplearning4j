@@ -860,20 +860,37 @@ void autoregressiveDecode(
     auto hidden = embeddingTable->sizeAt(1);
     auto vocabSize = embeddingTable->sizeAt(0);
 
+    LongType inferredMaxKvLen = (attentionMask != nullptr && !attentionMask->isEmpty() && attentionMask->rankOf() >= 1)
+        ? attentionMask->sizeAt(-1)
+        : 0;
+    if (inferredMaxKvLen <= 0 && staticKvBuffers != nullptr && numKvPairs > 0) {
+        const bool writesInPlace = config != nullptr && config->planOwnsKvScatter;
+        const int seqAxis = writesInPlace ? 1 : 2;
+        for (int kv = 0; kv < 2 * numKvPairs; ++kv) {
+            NDArray* buf = staticKvBuffers[kv];
+            if (buf != nullptr && buf->rankOf() == 4) {
+                const LongType cap = buf->sizeAt(seqAxis);
+                inferredMaxKvLen = (inferredMaxKvLen <= 0) ? cap : std::min(inferredMaxKvLen, cap);
+            }
+        }
+    }
+    if (inferredMaxKvLen <= 0) {
+        const LongType winExtra = (config != nullptr && config->planOwnsKvScatter && config->windowMax > 1)
+            ? static_cast<LongType>(config->windowMax - 1) : 0;
+        inferredMaxKvLen = static_cast<LongType>(prefillSeqLen) + static_cast<LongType>(maxNewTokens) + winExtra;
+    }
+
     // Whole-run KV admission (decode_loop.h): every step's physical write window must
     // fit the cache. Refused here, before the internal mask or any plan execution.
     decode::requireDecodeKvCapacity(
-        config, staticKvBuffers, numKvPairs, currentPosition, maxNewTokens,
-        attentionMask != nullptr ? attentionMask->sizeAt(-1)
-                                 : static_cast<LongType>(prefillSeqLen) + static_cast<LongType>(maxNewTokens));
+        config, staticKvBuffers, numKvPairs, currentPosition, maxNewTokens, inferredMaxKvLen);
 
     // ── Build internal attention mask if not provided ──
     NDArray* internalMask = nullptr;
-    LongType maxKvLen = 0;
-    if (attentionMask != nullptr) {
+    LongType maxKvLen = inferredMaxKvLen;
+    if (attentionMask != nullptr && !attentionMask->isEmpty() && attentionMask->rankOf() >= 1) {
         maxKvLen = attentionMask->sizeAt(-1);
     } else {
-        maxKvLen = prefillSeqLen + maxNewTokens;
         std::vector<LongType> maskShape = {1, 1, 1, maxKvLen};
         internalMask = NDArrayFactory::create('c', maskShape, DataType::FLOAT32, context);
         internalMask->assign(zeroF);
@@ -1264,7 +1281,8 @@ void autoregressiveDecode(
     constexpr float WINDOW_MASK_FILL = -3.4028235e+38f;
 
     const bool useWindowSubstrate = (config->windowMax > 1
-                                     && config->windowGridMask != nullptr
+                                     && (config->windowGridMask != nullptr
+                                         || (config->planOwnsKvScatter && config->causalMaskExtIdx < 0))
                                      && (config->windowPositionGrid != nullptr || config->planOwnsKvScatter));
 
     // ── ADR 0106 Phase 2 speculative decode state (CPU) ───────────────────
@@ -2292,33 +2310,32 @@ void autoregressiveDecode(
             NDArray* wPos  = config->windowPositionGrid;
             LongType wMax  = config->windowMax;
             LongType aW    = config->activeWindow;
-            // wMask shape: [1,1,wMax,past+wMax] — treat as flat rows of length (past+wMax)
-            LongType rowLen = wMask->sizeAt(3);  // past_len + wMax
+            if (wMask != nullptr) {
+                // wMask shape: [1,1,wMax,past+wMax] — treat as flat rows of length (past+wMax)
+                LongType rowLen = wMask->sizeAt(3);  // past_len + wMax
 
-            // Fill entire mask with MASK_FILL (all masked) and unmask each causal
-            // band directly in host memory (one primary-use bracket instead of a
-            // GPU assign + wMax*causalEnd scalar NDArray::p() calls, ~1.95 ms -> ~0.01 ms).
-            const float maskFillVal = WINDOW_MASK_FILL;
-            const bool fastMaskFill =
-                wMask->ordering() == 'c' &&
-                shape::strideDescendingCAscendingF(wMask->shapeInfo()) &&
-                wMask->offset() == 0 && wMask->buffer() != nullptr &&
-                wMask->lengthOf() >= wMax * rowLen &&
-                DataTypeUtils::isR(wMask->dataType());
-            if (fastMaskFill) {
-                NDArray::preparePrimaryUse({wMask}, {}, true);
-                BUILD_SINGLE_SELECTOR(wMask->dataType(), fillWindowGridMaskHost,
-                                      (wMask->buffer(), wMax, rowLen, currentPosition, maskFillVal),
-                                      SD_FLOAT_TYPES);
-                NDArray::registerPrimaryUse({wMask}, {});
-            } else {
-                float fillCopy = maskFillVal;
-                wMask->assign(fillCopy);
-                float zeroVal = 0.0f;
-                for (LongType w = 0; w < wMax; w++) {
-                    LongType causalEnd = std::min(rowLen, currentPosition + w + 1);
-                    for (LongType k = 0; k < causalEnd; k++) {
-                        wMask->p(0LL, 0LL, w, k, zeroVal);
+                const float maskFillVal = WINDOW_MASK_FILL;
+                const bool fastMaskFill =
+                    wMask->ordering() == 'c' &&
+                    shape::strideDescendingCAscendingF(wMask->shapeInfo()) &&
+                    wMask->offset() == 0 && wMask->buffer() != nullptr &&
+                    wMask->lengthOf() >= wMax * rowLen &&
+                    DataTypeUtils::isR(wMask->dataType());
+                if (fastMaskFill) {
+                    NDArray::preparePrimaryUse({wMask}, {}, true);
+                    BUILD_SINGLE_SELECTOR(wMask->dataType(), fillWindowGridMaskHost,
+                                          (wMask->buffer(), wMax, rowLen, currentPosition, maskFillVal),
+                                          SD_FLOAT_TYPES);
+                    NDArray::registerPrimaryUse({wMask}, {});
+                } else {
+                    float fillCopy = maskFillVal;
+                    wMask->assign(fillCopy);
+                    float zeroVal = 0.0f;
+                    for (LongType w = 0; w < wMax; w++) {
+                        LongType causalEnd = std::min(rowLen, currentPosition + w + 1);
+                        for (LongType k = 0; k < causalEnd; k++) {
+                            wMask->p(0LL, 0LL, w, k, zeroVal);
+                        }
                     }
                 }
             }
@@ -2346,10 +2363,10 @@ void autoregressiveDecode(
             }
 
             // Wire window tensors into ext inputs (replacing 1-wide mask/posIds)
-            if (config->maskExtIdx >= 0 && config->maskExtIdx < numExtInputs) {
+            if (wMask != nullptr && config->maskExtIdx >= 0 && config->maskExtIdx < numExtInputs) {
                 extInputs[config->maskExtIdx] = wMask;
             }
-            if (config->posIdsExtIdx >= 0 && config->posIdsExtIdx < numExtInputs) {
+            if (wPos != nullptr && config->posIdsExtIdx >= 0 && config->posIdsExtIdx < numExtInputs) {
                 extInputs[config->posIdsExtIdx] = wPos;
             }
         } else {
@@ -3679,7 +3696,7 @@ void autoregressiveDecode(
                     });
                 // Publish the committed KV prefix on terminal window rows, rather
                 // than leaving the speculative verification suffix visible.
-                if (terminalWindowMask) {
+                if (terminalWindowMask && config->windowGridMask != nullptr) {
                     publishCommittedWindowPrefixCpu(config->windowGridMask, currentPosition);
                 }
                 NDArray::registerPrimaryUse(specHostMaskWrites, {});
@@ -4026,7 +4043,7 @@ void autoregressiveDecode(
         // The token budget is exhausted: this continuation is the terminal
         // publication, so the window mask must expose only the committed prefix
         // (the proposing path's terminal rule; a budget of one never proposes).
-        const bool budgetTerminal = useWindowSubstrate && tokensGenerated >= callStopTokens;
+        const bool budgetTerminal = useWindowSubstrate && tokensGenerated >= callStopTokens && config->windowGridMask != nullptr;
         if (budgetTerminal) hostMaskWrites.push_back(config->windowGridMask);
         NDArray::preparePrimaryUse(hostMaskWrites, {}, true);
         // 0/1 unmask skipped when the attention mask aliases the additive causal
@@ -4137,10 +4154,9 @@ void autoregressiveDecode(
             decodeEmbedding->syncToDevice();
         }
         if (useWindowSubstrate) {
-            // Sync the window tensors — on CUDA they must be device-authoritative
-            // before the next plan execution. On CPU this is a no-op.
-            config->windowGridMask->syncToDevice();
-            // In-graph KV plans use scalar position inputs, not a position grid.
+            if (config->windowGridMask != nullptr) {
+                config->windowGridMask->syncToDevice();
+            }
             if (config->windowPositionGrid != nullptr) {
                 config->windowPositionGrid->syncToDevice();
             }

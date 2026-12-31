@@ -58,6 +58,12 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
      * keys {@code k} with {@code q - windowSize < k <= q} (at most {@code windowSize} keys).
      */
     private int windowSize = 0;
+    /**
+     * Round 185: Optional compact QSA sparse block size C (0 = disabled). Carried as native I_ARG(3).
+     * When {@code sparseBlockSize > 0}, input 8 is an INT32 {@code [batch, seqQ, topKBlocks]} table
+     * of sorted ascending selected block indices ({@code -2} at index 0 = dense causal).
+     */
+    private int sparseBlockSize = 0;
 
     private SDVariable queryMask;
     private SDVariable valueMask;
@@ -369,6 +375,9 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
 
         if(iArguments.size() > 2)
             this.windowSize = Math.toIntExact(iArguments.get(2));
+
+        if(iArguments.size() > 3)
+            this.sparseBlockSize = Math.toIntExact(iArguments.get(3));
     }
 
     @Override
@@ -529,6 +538,40 @@ public class DotProductAttentionV2 extends DynamicCustomOp {
                 iArguments.add((long) windowSize);
             } else {
                 iArguments.set(2, (long) windowSize);
+            }
+        }
+        return this;
+    }
+
+    /** Round 185: Compact QSA sparse block size carried as native I_ARG(3) (0 = disabled). */
+    public int getSparseBlockSize() {
+        return sparseBlockSize;
+    }
+
+    /**
+     * Round 185: Set the native compact QSA sparse block size (I_ARG(3)). When {@code > 0},
+     * input 8 is interpreted as INT32 {@code [batch, seqQ, topKBlocks]} sorted ascending block indices.
+     */
+    public DotProductAttentionV2 setSparseBlockSize(int sparseBlockSize) {
+        if (sparseBlockSize < 0 || sparseBlockSize > 256) {
+            throw new IllegalArgumentException(
+                    "dot_product_attention_v2 sparse block size must be in [0, 256], got " + sparseBlockSize);
+        }
+        this.sparseBlockSize = sparseBlockSize;
+        if (sparseBlockSize > 0 || iArguments.size() > 3) {
+            if (iArguments.isEmpty()) {
+                iArguments.add((long) kvCachePosition);
+            }
+            if (iArguments.size() < 2) {
+                iArguments.add((long) kvQuantFormat);
+            }
+            if (iArguments.size() < 3) {
+                iArguments.add((long) windowSize);
+            }
+            if (iArguments.size() < 4) {
+                iArguments.add((long) sparseBlockSize);
+            } else {
+                iArguments.set(3, (long) sparseBlockSize);
             }
         }
         return this;

@@ -1852,7 +1852,9 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
                          NDArray* currentKeyWindow,
                          NDArray* currentValueWindow,
                          const void* currentKvPosition,
-                         int windowSize) {
+                         int windowSize,
+                         NDArray* sparseBlockIndices = nullptr,
+                         int sparseBlockSize = 0) {
   using AccT = typename HostAttentionAcc<T>::type;
   const LongType batch = query->sizeAt(0);
   const LongType seqQ = query->sizeAt(1);
@@ -1978,7 +1980,7 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
   {
     const bool supportedGqaGroup =
         headsPerKvHead == 2 || headsPerKvHead == 3 || headsPerKvHead == 4 || headsPerKvHead == 8;
-    if (seqQ == 1 && supportedGqaGroup && kS3 == 1 && vS3 == 1) {
+    if (sparseBlockIndices == nullptr && seqQ == 1 && supportedGqaGroup && kS3 == 1 && vS3 == 1) {
       const LongType queryPosition = cacheWindow.queryPosition(0);
       LongType boundKV = writtenKV;
       if (isCausal) {
@@ -2426,6 +2428,37 @@ static void cpuDecode4D_(NDArray* query, NDArray* key, NDArray* value,
           w[t] = logit;
           if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(logit);
           maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, logit);
+        }
+      }
+
+      // Round 185: Apply compact QSA sparse block filter before softmax when active.
+      if (sparseBlockIndices != nullptr && !sparseBlockIndices->isEmpty() &&
+          sparseBlockIndices->dataType() == DataType::INT32 && sparseBlockIndices->rankOf() == 3 &&
+          sparseBlockSize > 0) {
+        const LongType spTopK = sparseBlockIndices->sizeAt(2);
+        const int32_t* spRow = static_cast<const int32_t*>(sparseBlockIndices->buffer()) + (b * seqQ + qi) * spTopK;
+        if (spTopK > 0 && spRow[0] != -2) {
+          const LongType spTailStart = (queryPosition >= 0)
+              ? (((queryPosition + 1) / sparseBlockSize) * sparseBlockSize)
+              : static_cast<LongType>(0);
+          LongType spCursor = 0;
+          maxLogit = masked;
+          for (LongType t = minKV; t < maxKV; ++t) {
+            bool keep = (t >= spTailStart && t <= queryPosition);
+            if (!keep) {
+              const LongType blk = t / sparseBlockSize;
+              while (spCursor < spTopK && spRow[spCursor] >= 0 && static_cast<LongType>(spRow[spCursor]) < blk) {
+                ++spCursor;
+              }
+              keep = (spCursor < spTopK && spRow[spCursor] >= 0 && static_cast<LongType>(spRow[spCursor]) == blk);
+            }
+            if (!keep) {
+              w[t] = masked;
+              if (logitsRow != nullptr) logitsRow[t * logitsS3] = static_cast<T>(masked);
+            } else {
+              maxLogit = kernelspec::softmaxRowMax(softmax, maxLogit, w[t]);
+            }
+          }
         }
       }
 
@@ -5260,13 +5293,14 @@ void FlashAttentionHelper::forward4D(
     if (bias != nullptr) reads.push_back(bias);
     if (curK != nullptr) reads.push_back(curK);
     if (curV != nullptr) reads.push_back(curV);
+    if (config.sparseBlockIndices != nullptr) reads.push_back(config.sparseBlockIndices);
     NDArray::preparePrimaryUse(writes, reads);
 #endif
     // No bias: the bias dtype parameter is the query's (the kernel never reads it).
     const DataType biasType = bias != nullptr && !bias->isEmpty() ? bias->dataType() : qType;
     BUILD_DOUBLE_SELECTOR(qType, biasType, cpuDecode4D_,
                           (q, k, v, out, scale, config.isCausal, bias, scores, logits, curK, curV, position,
-                           config.windowSize),
+                           config.windowSize, config.sparseBlockIndices, config.sparseBlockSize),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 #if defined(SD_CUDA) || defined(SD_VULKAN)
     NDArray::registerPrimaryUse(writes, reads);
@@ -5346,11 +5380,15 @@ void FlashAttentionHelper::forward4D(
       if (scores != nullptr || logits != nullptr) {
         REQUIRE_TRUE(config.writeCurrentToCacheCode == 0, 0,
                      "FlashAttentionHelper::forward4D: fused KV cache write requires output-only path");
-        // The with-scores kernel skips an unrequested (null) aux output on a uniform flag: no
-        // scratch rows, no extra launch.
-        fusedGQAAttentionCudaWithScores(query, k, v, out, logits, scores, scale, config.isCausal,
-                                        context, bias, curK, curV, config.currentKvPosition,
-                                        config.windowSize);
+        if (config.sparseBlockIndices != nullptr) {
+          runHostRows(query, k, v, out, bias, scores, logits, curK, curV, config.currentKvPosition);
+        } else {
+          // The with-scores kernel skips an unrequested (null) aux output on a uniform flag: no
+          // scratch rows, no extra launch.
+          fusedGQAAttentionCudaWithScores(query, k, v, out, logits, scores, scale, config.isCausal,
+                                          context, bias, curK, curV, config.currentKvPosition,
+                                          config.windowSize);
+        }
       } else {
         if (config.writeCurrentToCacheCode != 0) {
           REQUIRE_TRUE(k == key && v == value && seqLenQ >= 1 && seqLenQ < 32 &&
@@ -5360,11 +5398,13 @@ void FlashAttentionHelper::forward4D(
         }
         fusedGQADecodeCuda(query, k, v, out, scale, config.isCausal, context, bias, curK, curV,
                            config.currentKvPosition, config.windowSize, config.writeCurrentToCacheCode,
-                           config.ropeCos, config.ropeSin, config.ropeType, config.outputGate);
+                           config.ropeCos, config.ropeSin, config.ropeType, config.outputGate,
+                           config.sparseBlockIndices, config.sparseBlockSize);
         outputGateAppliedInKernel = true;
       }
     } else {
       const bool tiledHandled =
+          config.sparseBlockIndices == nullptr &&
           sd::graph::dspIsHostBuild() && scores == nullptr && logits == nullptr &&
           qType == DataType::FLOAT32 &&
           cpuTiledFlashAttention4dF32_(query, k, v, out,

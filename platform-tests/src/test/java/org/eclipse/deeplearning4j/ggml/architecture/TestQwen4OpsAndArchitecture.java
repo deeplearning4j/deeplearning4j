@@ -4163,4 +4163,357 @@ public class TestQwen4OpsAndArchitecture {
             }
         }
     }
+
+    /**
+     * Executes dot_product_attention_v2 through a 1-op SameDiff+DSP graph requesting ONLY output[0]
+     * (so DSP elides dead scores/logits to ARRAY_EMPTY, hitting CUDA fusedGQADecodeCuda /
+     * fusedGQAPrefillMmaKernel / fusedGQAPrefillQuantisedMmaKernel — identical to production Qwen4).
+     */
+    private static INDArray execDpaV2OutputOnly(INDArray q, INDArray vCur, INDArray kCur,
+                                                INDArray kCache, INDArray vCache, INDArray cachePos,
+                                                INDArray biasOrBlocks, boolean causal, int sparseBlockSize) {
+        SameDiff sd = SameDiff.create();
+        sd.setDspNativeAutoCompileEnabled(true);
+        SDVariable qV = sd.placeHolder("q", q.dataType(), q.shape());
+        SDVariable vV = sd.placeHolder("v", vCur.dataType(), vCur.shape());
+        SDVariable kV = sd.placeHolder("k", kCur.dataType(), kCur.shape());
+        SDVariable kcV = sd.placeHolder("kc", kCache.dataType(), kCache.shape());
+        SDVariable vcV = sd.placeHolder("vc", vCache.dataType(), vCache.shape());
+        SDVariable cpV = sd.placeHolder("cp", cachePos.dataType(), cachePos.shape());
+        SDVariable bV = sd.placeHolder("b", biasOrBlocks.dataType(), biasOrBlocks.shape());
+        org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2 dpa =
+                new org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2(
+                        sd, qV, vV, kV, null, null, kcV, vcV, cpV, bV, 0.0, 0.0, causal, false);
+        if (sparseBlockSize > 0) {
+            dpa.setSparseBlockSize(sparseBlockSize);
+        }
+        SDVariable outV = dpa.outputVariables()[0];
+        Map<String, INDArray> feed = new LinkedHashMap<>();
+        feed.put("q", q);
+        feed.put("v", vCur);
+        feed.put("k", kCur);
+        feed.put("kc", kCache);
+        feed.put("vc", vCache);
+        feed.put("cp", cachePos);
+        feed.put("b", biasOrBlocks);
+        try {
+            INDArray res = sd.outputSingle(feed, outV.name()).dup('c');
+            return res;
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Round 185: Compact QSA INT32 block list + BF16 MMA scorer + BF16/INT8 KV prefill & decode parity")
+    void testRound185CompactQsaBlockListParityPrefillAndDecodeBf16AndInt8Kv() {
+        final int B = 1, Hidx = 4, Didx = 128, C = 4, topK = 16, Tk = 256;
+        final int numQHeads = 8, numKvHeads = 2, headDim = 128;
+        final float scale = (float) (1.0 / Math.sqrt(Didx));
+        final float maskFill = -1.0e9f;
+        java.util.Random rng = new java.util.Random(185L);
+
+        // Prepare shared KV caches & indexer K cache with deterministic values
+        float[] pastQsaF = new float[B * Tk * Didx];
+        for (int i = 0; i < pastQsaF.length; i++) pastQsaF[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+        float[] kNormF = new float[Didx];
+        for (int i = 0; i < Didx; i++) kNormF[i] = 0.8f + 0.4f * rng.nextFloat();
+
+        float[] fullKF = new float[B * Tk * numKvHeads * headDim];
+        float[] fullVF = new float[B * Tk * numKvHeads * headDim];
+        for (int i = 0; i < fullKF.length; i++) {
+            fullKF[i] = (float) ((rng.nextDouble() - 0.5) * 0.5);
+            fullVF[i] = (float) ((rng.nextDouble() - 0.5) * 0.5);
+        }
+
+        int[][] cases = new int[][]{
+                {64, 128}, // prefill MMA (BF16 Tensor Core scorer + MMA prefill bitmap!)
+                {8, 200},  // speculative verify / decode (split scorer + O(topK*C) sparse decode!)
+                {1, 210},  // single-token decode
+                {16, 0},   // short-prefix dense sentinel (-2)
+        };
+
+        for (int[] tc : cases) {
+            int Tq = tc[0];
+            int posOff = tc[1];
+            float[] qIdxF = new float[B * Tq * Hidx * Didx];
+            float[] kRawF = new float[B * Tq * Didx];
+            float[] qAttnF = new float[B * Tq * numQHeads * headDim];
+            for (int i = 0; i < qIdxF.length; i++) qIdxF[i] = (float) ((rng.nextDouble() - 0.5) * 0.5);
+            for (int i = 0; i < kRawF.length; i++) kRawF[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+            for (int i = 0; i < qAttnF.length; i++) qAttnF[i] = (float) ((rng.nextDouble() - 0.5) * 0.5);
+
+            // Build dense causal mask [B, 1, Tq, Tk] for reference dense QSA path
+            float[] causalF = new float[B * 1 * Tq * Tk];
+            for (int q = 0; q < Tq; q++) {
+                int qPos = posOff + q;
+                for (int kv = 0; kv < Tk; kv++) {
+                    causalF[q * Tk + kv] = (kv <= qPos) ? 0.0f : maskFill;
+                }
+            }
+
+            try (INDArray qIdx = Nd4j.createFromArray(qIdxF).reshape('c', B, Tq, Hidx, Didx).castTo(DataType.BFLOAT16);
+                 INDArray kRaw = Nd4j.createFromArray(kRawF).reshape('c', B, Tq, Didx).castTo(DataType.BFLOAT16);
+                 INDArray kNorm = Nd4j.createFromArray(kNormF).reshape('c', Didx).castTo(DataType.BFLOAT16);
+                 INDArray pastDense = Nd4j.createFromArray(pastQsaF).reshape('c', B, Tk, Didx).castTo(DataType.BFLOAT16);
+                 INDArray pastCompact = pastDense.dup('c');
+                 INDArray causalMask = Nd4j.createFromArray(causalF).reshape('c', B, 1, Tq, Tk);
+                 INDArray emptyMask = Nd4j.empty(DataType.FLOAT);
+                 INDArray cachePos = Nd4j.scalar(DataType.INT64, (long) posOff);
+                 INDArray posOffArr = Nd4j.scalar(DataType.INT64, (long) posOff)) {
+
+                INDArray[] denseOuts = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.QsaBlockIndexer(
+                        qIdx, kRaw, kNorm, pastDense, causalMask, cachePos, posOffArr,
+                        topK, 1, C, 0, 64, 1, 0, scale, maskFill, 10000.0f, 1e-6f));
+                INDArray[] compactOuts = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.QsaBlockIndexer(
+                        qIdx, kRaw, kNorm, pastCompact, emptyMask, cachePos, posOffArr,
+                        topK, 1, C, 0, 64, 1, 1, scale, maskFill, 10000.0f, 1e-6f));
+                INDArray denseMask = denseOuts[1];
+                INDArray compactBlocks = compactOuts[1];
+                try {
+                    assertEquals(DataType.INT32, compactBlocks.dataType(), "Compact QSA output must be INT32");
+                    assertArrayEquals(new long[]{B, Tq, topK}, compactBlocks.shape(), "Compact QSA shape");
+                    // Verify strictly ascending indices or -2 sentinel AND block-set agreement vs dense QSA
+                    int[] blkData = compactBlocks.dup('c').data().asInt();
+                    float[] denseMaskData = denseMask.dup('c').data().asFloat();
+                    float[] denseFromCompactData = new float[B * 1 * Tq * Tk];
+                    Arrays.fill(denseFromCompactData, maskFill);
+                    int totalSelected = 0;
+                    int matchedSelected = 0;
+                    for (int q = 0; q < Tq; q++) {
+                        int first = blkData[q * topK];
+                        int qPos = posOff + q;
+                        int nVis = Math.min(Tk / C, (qPos + 1) / C);
+                        if (nVis <= topK) {
+                            assertEquals(-2, first, "Short prefix must emit -2 sentinel for Tq=" + Tq + " q=" + q);
+                            for (int kv = 0; kv <= qPos && kv < Tk; kv++) {
+                                denseFromCompactData[q * Tk + kv] = 0.0f;
+                            }
+                        } else {
+                            int prev = -1;
+                            for (int j = 0; j < topK; j++) {
+                                int b = blkData[q * topK + j];
+                                assertTrue(b > prev && b < nVis,
+                                        "Compact blocks must be strictly ascending in [0, nVis): prev=" + prev + " b=" + b + " nVis=" + nVis);
+                                prev = b;
+                                totalSelected++;
+                                if (denseMaskData[q * Tk + b * C] > -1e8f) {
+                                    matchedSelected++;
+                                }
+                                for (int t = b * C; t < (b + 1) * C && t < Tk; t++) {
+                                    denseFromCompactData[q * Tk + t] = 0.0f;
+                                }
+                            }
+                            int tailStart = nVis * C;
+                            for (int t = tailStart; t <= qPos && t < Tk; t++) {
+                                denseFromCompactData[q * Tk + t] = 0.0f;
+                            }
+                        }
+                    }
+                    if (totalSelected > 0) {
+                        double overlap = (double) matchedSelected / totalSelected;
+                        assertTrue(overlap >= 0.95,
+                                "Round 185 QSA compact vs dense block overlap too low for Tq=" + Tq
+                                        + ": " + matchedSelected + "/" + totalSelected + " (" + overlap + ")");
+                    }
+
+                    // Compare DotProductAttentionV2 on BF16 KV cache using the exact same selected blocks
+                    // (isolates FlashAttention compact-bitmap kernel exactness from 1-ULP BF16 MMA scorer ties).
+                    try (INDArray qAttn = Nd4j.createFromArray(qAttnF).reshape('c', B, Tq, numQHeads, headDim).castTo(DataType.BFLOAT16);
+                         INDArray denseMaskExact = Nd4j.createFromArray(denseFromCompactData).reshape('c', B, 1, Tq, Tk);
+                         INDArray kCache1 = Nd4j.createFromArray(fullKF).reshape('c', B, Tk, numKvHeads, headDim).castTo(DataType.BFLOAT16);
+                         INDArray vCache1 = Nd4j.createFromArray(fullVF).reshape('c', B, Tk, numKvHeads, headDim).castTo(DataType.BFLOAT16);
+                         INDArray kCache2 = kCache1.dup('c');
+                         INDArray vCache2 = vCache1.dup('c');
+                         INDArray kCur = kCache1.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                 org.nd4j.linalg.indexing.NDArrayIndex.interval(posOff, posOff + Tq),
+                                 org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                 org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c');
+                         INDArray vCur = vCache1.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                 org.nd4j.linalg.indexing.NDArrayIndex.interval(posOff, posOff + Tq),
+                                 org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                                 org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c')) {
+
+                        // Dense BF16 KV reference (output-only via DSP -> real CUDA fusedGQAPrefillMmaKernel / fusedGQADecodeKernel!)
+                        INDArray outDenseBf16 = execDpaV2OutputOnly(
+                                qAttn, vCur, kCur, kCache1, vCache1, cachePos, denseMaskExact, false, 0);
+                        INDArray outCompactBf16 = execDpaV2OutputOnly(
+                                qAttn, vCur, kCur, kCache2, vCache2, cachePos, compactBlocks, true, C);
+                        try {
+                            assertClose(outDenseBf16, outCompactBf16, 2e-2f,
+                                    "Round 185 BF16 KV compact vs dense QSA Tq=" + Tq + " posOff=" + posOff);
+                        } finally {
+                            outDenseBf16.close();
+                            outCompactBf16.close();
+                        }
+
+                        // Now INT8 row-inline KV cache parity (prefill MMA + decode!)
+                        INDArray[] kqOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(
+                                kCache1, org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize.FORMAT_INT8, true));
+                        INDArray[] vqOut = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(
+                                vCache1, org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize.FORMAT_INT8, true));
+                        INDArray kInt8_1 = kqOut[0];
+                        INDArray vInt8_1 = vqOut[0];
+                        if (kqOut.length > 1 && kqOut[1] != null) kqOut[1].close();
+                        if (vqOut.length > 1 && vqOut[1] != null) vqOut[1].close();
+                        INDArray kInt8_2 = kInt8_1.dup('c');
+                        INDArray vInt8_2 = vInt8_1.dup('c');
+                        try {
+                            INDArray outDenseInt8 = execDpaV2OutputOnly(
+                                    qAttn, vCur, kCur, kInt8_1, vInt8_1, cachePos, denseMaskExact, false, 0);
+                            INDArray outCompactInt8 = execDpaV2OutputOnly(
+                                    qAttn, vCur, kCur, kInt8_2, vInt8_2, cachePos, compactBlocks, true, C);
+                            try {
+                                assertClose(outDenseInt8, outCompactInt8, 2e-2f,
+                                        "Round 185 INT8 KV compact vs dense QSA Tq=" + Tq + " posOff=" + posOff);
+                            } finally {
+                                outDenseInt8.close();
+                                outCompactInt8.close();
+                            }
+                        } finally {
+                            kInt8_1.close();
+                            vInt8_1.close();
+                            kInt8_2.close();
+                            vInt8_2.close();
+                        }
+                    }
+                } finally {
+                    for (INDArray a : denseOuts) if (a != null && !a.wasClosed()) a.close();
+                    for (INDArray a : compactOuts) if (a != null && !a.wasClosed()) a.close();
+                }
+            }
+        }
+
+        // Also exercise Qwen4's exact D=256 WARPS=8 (Tq=256, 100.9 KB SMEM opt-in) path for BOTH BF16 KV and INT8 KV!
+        final int d256 = 256, tq256 = 256, tk512 = 512, pos256 = 256, c4 = 4, k16 = 16;
+        float[] q256F = new float[B * tq256 * numQHeads * d256];
+        float[] k512F = new float[B * tk512 * numKvHeads * d256];
+        float[] v512F = new float[B * tk512 * numKvHeads * d256];
+        for (int i = 0; i < q256F.length; i++) q256F[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+        for (int i = 0; i < k512F.length; i++) {
+            k512F[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+            v512F[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+        }
+        int[] blocks256 = new int[B * tq256 * k16];
+        float[] denseMask256 = new float[B * 1 * tq256 * tk512];
+        Arrays.fill(denseMask256, maskFill);
+        for (int q = 0; q < tq256; q++) {
+            int qPos = pos256 + q;
+            int nVis = (qPos + 1) / c4;
+            int tailStart = nVis * c4;
+            for (int j = 0; j < k16; j++) {
+                int blk = (j * nVis) / k16;
+                blocks256[q * k16 + j] = blk;
+                for (int t = blk * c4; t < (blk + 1) * c4; t++) {
+                    denseMask256[q * tk512 + t] = 0.0f;
+                }
+            }
+            for (int t = tailStart; t <= qPos; t++) {
+                denseMask256[q * tk512 + t] = 0.0f;
+            }
+        }
+        try (INDArray q256 = Nd4j.createFromArray(q256F).reshape('c', B, tq256, numQHeads, d256).castTo(DataType.BFLOAT16);
+             INDArray kCacheD256_1 = Nd4j.createFromArray(k512F).reshape('c', B, tk512, numKvHeads, d256).castTo(DataType.BFLOAT16);
+             INDArray vCacheD256_1 = Nd4j.createFromArray(v512F).reshape('c', B, tk512, numKvHeads, d256).castTo(DataType.BFLOAT16);
+             INDArray kCacheD256_2 = kCacheD256_1.dup('c');
+             INDArray vCacheD256_2 = vCacheD256_1.dup('c');
+             INDArray kCur256 = kCacheD256_1.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                     org.nd4j.linalg.indexing.NDArrayIndex.interval(pos256, pos256 + tq256),
+                     org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                     org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c');
+             INDArray vCur256 = vCacheD256_1.get(org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                     org.nd4j.linalg.indexing.NDArrayIndex.interval(pos256, pos256 + tq256),
+                     org.nd4j.linalg.indexing.NDArrayIndex.all(),
+                     org.nd4j.linalg.indexing.NDArrayIndex.all()).dup('c');
+             INDArray cPos256 = Nd4j.scalar(DataType.INT64, (long) pos256);
+             INDArray dm256 = Nd4j.createFromArray(denseMask256).reshape('c', B, 1, tq256, tk512);
+             INDArray cb256 = Nd4j.createFromArray(blocks256).reshape('c', B, tq256, k16)) {
+            INDArray outDense256 = execDpaV2OutputOnly(
+                    q256, vCur256, kCur256, kCacheD256_1, vCacheD256_1, cPos256, dm256, false, 0);
+            INDArray outCompact256 = execDpaV2OutputOnly(
+                    q256, vCur256, kCur256, kCacheD256_2, vCacheD256_2, cPos256, cb256, true, c4);
+            try {
+                assertClose(outDense256, outCompact256, 2e-2f, "Round 185 D=256 WARPS=8 BF16 KV compact vs dense");
+            } finally {
+                outDense256.close();
+                outCompact256.close();
+            }
+
+            INDArray[] kq256 = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(
+                    kCacheD256_1, org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize.FORMAT_INT8, true));
+            INDArray[] vq256 = Nd4j.exec(new org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize(
+                    vCacheD256_1, org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize.FORMAT_INT8, true));
+            INDArray ki256_1 = kq256[0], vi256_1 = vq256[0];
+            if (kq256.length > 1 && kq256[1] != null) kq256[1].close();
+            if (vq256.length > 1 && vq256[1] != null) vq256[1].close();
+            INDArray ki256_2 = ki256_1.dup('c'), vi256_2 = vi256_1.dup('c');
+            try {
+                INDArray outDenseI256 = execDpaV2OutputOnly(
+                        q256, vCur256, kCur256, ki256_1, vi256_1, cPos256, dm256, false, 0);
+                INDArray outCompactI256 = execDpaV2OutputOnly(
+                        q256, vCur256, kCur256, ki256_2, vi256_2, cPos256, cb256, true, c4);
+                try {
+                    assertClose(outDenseI256, outCompactI256, 2e-2f, "Round 185 D=256 WARPS=8 INT8 KV compact vs dense");
+                } finally {
+                    outDenseI256.close();
+                    outCompactI256.close();
+                }
+            } finally {
+                ki256_1.close(); vi256_1.close(); ki256_2.close(); vi256_2.close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Round 186: ggmlQMatMulQ8_0WarpKernel SMEM-act + double-buffered weight parity for BM=1,2,4,8,9")
+    void testRound186Q8_0WarpKernelBm8Parity() {
+        final int N = 256, K = 2048;
+        final int numBlocks = K / 32;
+        java.util.Random rng = new java.util.Random(186L);
+        byte[] q8Bytes = new byte[N * numBlocks * 34];
+        float[] wF32 = new float[N * K];
+        // Pack exact Q8_0 blocks (FP16 scale = 1/128 = 0x2000 -> 2^-7 = 0.0078125f, exact in FP16 & FP32)
+        final float scale = 1.0f / 128.0f;
+        final short scaleHalf = 0x2000;
+        for (int n = 0; n < N; n++) {
+            for (int b = 0; b < numBlocks; b++) {
+                int off = (n * numBlocks + b) * 34;
+                q8Bytes[off] = (byte) (scaleHalf & 0xFF);
+                q8Bytes[off + 1] = (byte) ((scaleHalf >>> 8) & 0xFF);
+                for (int i = 0; i < 32; i++) {
+                    byte qv = (byte) (rng.nextInt(121) - 60);
+                    q8Bytes[off + 2 + i] = qv;
+                    wF32[n * K + b * 32 + i] = qv * scale;
+                }
+            }
+        }
+
+        try (INDArray wQ8 = Nd4j.create(DataType.INT8, q8Bytes.length);
+             INDArray wDequant = Nd4j.createFromArray(wF32).reshape('c', N, K)) {
+            wQ8.data().asNio().put(q8Bytes);
+            Nd4j.getAffinityManager().tagLocation(wQ8, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+            int[] ms = new int[]{1, 2, 4, 8, 9};
+            for (int M : ms) {
+                float[] xF32 = new float[M * K];
+                for (int i = 0; i < xF32.length; i++) xF32[i] = (float) ((rng.nextDouble() - 0.5) * 0.6);
+                try (INDArray xBf16 = Nd4j.createFromArray(xF32).reshape('c', M, K).castTo(DataType.BFLOAT16);
+                     INDArray xF32Cast = xBf16.castTo(DataType.FLOAT);
+                     INDArray ref = xF32Cast.mmul(wDequant.transpose())) {
+                    org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul q8Op =
+                            new org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul();
+                    q8Op.addInputArgument(xBf16, wQ8);
+                    q8Op.addIArgument(
+                            org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul.GGML_QUANT_Q8_0,
+                            N, K,
+                            org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize.outputCode(DataType.BFLOAT16));
+                    INDArray act = Nd4j.exec(q8Op)[0];
+                    try {
+                        assertClose(ref, act, 4e-2f, "Round 186 Q8_0 BF16 parity M=" + M);
+                    } finally {
+                        act.close();
+                    }
+                }
+            }
+        }
+    }
 }

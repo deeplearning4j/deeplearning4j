@@ -952,7 +952,8 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
                                         NDArray* currentKeyWindow, NDArray* currentValueWindow,
                                         const void* currentKvPosition, NDArray* attentionScores,
                                         NDArray* attentionLogits, const int fp8Format, const bool isCausal,
-                                        const int windowSize) {
+                                        const int windowSize,
+                                        NDArray* sparseBlockIndices, const int sparseBlockSize) {
     using AccT = typename simdOps::AggregateType<T>::type;
 
     const LongType batch          = query->sizeAt(0);
@@ -1122,9 +1123,34 @@ static void fusedGQADecodeQuantisedCpu_(NDArray* query, NDArray* quantKeyCache, 
                 if (scoresRow != nullptr) scoresRow[kvIdx * sS3] = static_cast<T>(0);
             }
 
-            // Scores: Q·K * scale + bias
+            // Scores: Q·K * scale + bias (with optional Round 185 compact QSA sparse block mask)
+            const bool useSparse =
+                (sparseBlockIndices != nullptr && !sparseBlockIndices->isEmpty() &&
+                 sparseBlockIndices->dataType() == DataType::INT32 && sparseBlockIndices->rankOf() == 3 &&
+                 sparseBlockSize > 0);
+            const LongType spTopK = useSparse ? sparseBlockIndices->sizeAt(2) : 0;
+            const int32_t* spRow = useSparse
+                ? (static_cast<const int32_t*>(sparseBlockIndices->buffer()) + (b * seqQ + qi) * spTopK)
+                : nullptr;
+            const bool spActive = (spRow != nullptr && spTopK > 0 && spRow[0] != -2);
+            const LongType spTailStart = (spActive && queryPosition >= 0)
+                ? (((queryPosition + 1) / sparseBlockSize) * sparseBlockSize)
+                : 0;
+            LongType spCursor = 0;
+
             AccT maxScore = masked;
             for (LongType kvIdx = minKV; kvIdx < maxKV; ++kvIdx) {
+                if (spActive && !(kvIdx >= spTailStart && kvIdx <= queryPosition)) {
+                    const LongType blk = kvIdx / sparseBlockSize;
+                    while (spCursor < spTopK && spRow[spCursor] >= 0 && static_cast<LongType>(spRow[spCursor]) < blk) {
+                        ++spCursor;
+                    }
+                    if (spCursor >= spTopK || spRow[spCursor] < 0 || static_cast<LongType>(spRow[spCursor]) != blk) {
+                        weights[kvIdx] = masked;
+                        if (logitsRow != nullptr) logitsRow[kvIdx * lS3] = static_cast<T>(masked);
+                        continue;
+                    }
+                }
                 const bool useCurrent = kvIdx == ownRow;
                 AccT dot = static_cast<AccT>(0);
                 if (useCurrent) {
@@ -1317,7 +1343,9 @@ void fusedGQADecodeQuantisedCpu(
     NDArray* attentionLogits,
     int quantFormat,
     bool isCausal,
-    int windowSize) {
+    int windowSize,
+    NDArray* sparseBlockIndices,
+    int sparseBlockSize) {
 
     // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
     // rather than being read as INT8.
@@ -1429,7 +1457,7 @@ void fusedGQADecodeQuantisedCpu(
                           (query, quantKeyCache, keyScaleCache, quantValCache, valScaleCache, output, scale,
                            attentionBias, hasWindow ? currentKeyWindow : nullptr,
                            hasWindow ? currentValueWindow : nullptr, currentKvPosition, scoresOut, logitsOut,
-                           fp8Format, isCausal, windowSize),
+                           fp8Format, isCausal, windowSize, sparseBlockIndices, sparseBlockSize),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
     output->tickWriteHost();

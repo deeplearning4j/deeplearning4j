@@ -26,9 +26,20 @@ public class QsaBlockIndexer extends DynamicCustomOp {
                            SDVariable cachePosition, SDVariable positionOffset,
                            int topKBlocks, int compressRatio, int ropeType, int rotaryDim, int hasKNorm,
                            float scale, float maskFill, float ropeFreqBase, float normEps) {
+        this(sd, idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset,
+                topKBlocks, compressRatio, ropeType, rotaryDim, hasKNorm, 0,
+                scale, maskFill, ropeFreqBase, normEps);
+    }
+
+    public QsaBlockIndexer(SameDiff sd, SDVariable idxQ, SDVariable kRaw, SDVariable kNormWeight,
+                           SDVariable pastQsaKCache, SDVariable causalMask,
+                           SDVariable cachePosition, SDVariable positionOffset,
+                           int topKBlocks, int compressRatio, int ropeType, int rotaryDim, int hasKNorm,
+                           int compactBlockIndices,
+                           float scale, float maskFill, float ropeFreqBase, float normEps) {
         super(null, sd, new SDVariable[]{
                 idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset});
-        addIArgument(topKBlocks, 0, compressRatio, ropeType, rotaryDim, hasKNorm);
+        addIArgument(topKBlocks, 0, compressRatio, ropeType, rotaryDim, hasKNorm, compactBlockIndices);
         addTArgument(scale, maskFill, ropeFreqBase, normEps);
     }
 
@@ -38,9 +49,20 @@ public class QsaBlockIndexer extends DynamicCustomOp {
                            int topKBlocks, int inPlaceCache, int compressRatio,
                            int ropeType, int rotaryDim, int hasKNorm,
                            float scale, float maskFill, float ropeFreqBase, float normEps) {
+        this(idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset,
+                topKBlocks, inPlaceCache, compressRatio, ropeType, rotaryDim, hasKNorm, 0,
+                scale, maskFill, ropeFreqBase, normEps);
+    }
+
+    public QsaBlockIndexer(INDArray idxQ, INDArray kRaw, INDArray kNormWeight,
+                           INDArray pastQsaKCache, INDArray causalMask,
+                           INDArray cachePosition, INDArray positionOffset,
+                           int topKBlocks, int inPlaceCache, int compressRatio,
+                           int ropeType, int rotaryDim, int hasKNorm, int compactBlockIndices,
+                           float scale, float maskFill, float ropeFreqBase, float normEps) {
         super(null, new INDArray[]{
                 idxQ, kRaw, kNormWeight, pastQsaKCache, causalMask, cachePosition, positionOffset}, null);
-        addIArgument(topKBlocks, inPlaceCache, compressRatio, ropeType, rotaryDim, hasKNorm);
+        addIArgument(topKBlocks, inPlaceCache, compressRatio, ropeType, rotaryDim, hasKNorm, compactBlockIndices);
         addTArgument(scale, maskFill, ropeFreqBase, normEps);
     }
 
@@ -58,6 +80,7 @@ public class QsaBlockIndexer extends DynamicCustomOp {
     public List<DataType> calculateOutputDataTypes(List<DataType> inputDataTypes) {
         Preconditions.checkArgument(inputDataTypes != null && inputDataTypes.size() == 7,
                 "QsaBlockIndexer requires 7 inputs");
-        return Arrays.asList(inputDataTypes.get(3), DataType.FLOAT);
+        boolean compact = iArguments != null && iArguments.size() > 6 && iArguments.get(6) != 0L;
+        return Arrays.asList(inputDataTypes.get(3), compact ? DataType.INT32 : DataType.FLOAT);
     }
 }

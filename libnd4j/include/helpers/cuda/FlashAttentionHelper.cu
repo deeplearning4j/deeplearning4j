@@ -1440,6 +1440,16 @@ struct GqaOutputGateParams {
   LongType stride3 = 0;
 };
 
+// Round 185: Optional compact QSA selected-block indices (INT32 [batch, seqQ, topK], sorted
+// ascending per query; sentinel -2 at index 0 means dense causal [0..qPos]).
+struct GqaSparseBlockParams {
+  const int32_t* blocks = nullptr;
+  LongType topK = 0;
+  int blockSize = 0;
+};
+
+static constexpr int GQA_SPARSE_BITMAP_WORDS = 256;  // 8,192 KV tiles/window = 262,144 KV tokens at BKV=32 (1 KB SMEM; loops for unlimited ctx)
+
 #ifdef SD_FLASH_ATTENTION_GQA_TU
 
 template <typename T, typename AccT>
@@ -1518,6 +1528,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
    const int32_t writeCurrentToCacheCode,
    // Optional fused output gate (output *= sigmoid(gate))
    const GqaOutputGateParams outputGate,
+   // Round 185: Optional compact QSA sparse block list (INT32 [B, Tq, topK], -2 = dense)
+   const GqaSparseBlockParams sparseParams,
    // The device's kernel status record (execution/KernelStatusRecord.h)
    int32_t* __restrict__ status) {
 
@@ -1635,6 +1647,140 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
  // An empty prefix (seqKV == 0 or nothing written yet) skips the tile loop, and Step 6 writes the
  // zero output of a row with nothing attended.
 
+ // Round 185: Compact QSA sparse block decode (strict O(topK * C) at 32K..1M context!).
+ const int32_t* spRow = (sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0)
+     ? (sparseParams.blocks + (batchIdx * seqQ + queryIdx) * sparseParams.topK)
+     : nullptr;
+ const bool useSparseDecode = (spRow != nullptr && spRow[0] != -2);
+
+ if (useSparseDecode) {
+   const int spC = sparseParams.blockSize;
+   const LongType spSelToks = sparseParams.topK * static_cast<LongType>(spC);
+   const LongType spTailStart = (queryPosition >= 0)
+       ? (((queryPosition + 1) / static_cast<LongType>(spC)) * static_cast<LongType>(spC))
+       : static_cast<LongType>(0);
+   const LongType spTailLen = (queryPosition >= spTailStart) ? (queryPosition - spTailStart + 1) : static_cast<LongType>(0);
+   const LongType spTotal = spSelToks + spTailLen;
+
+   auto mapSparseKv = [&](LongType sIdx) -> LongType {
+     if (sIdx < spSelToks) {
+       const int32_t blk = spRow[sIdx / spC];
+       return (blk >= 0) ? (static_cast<LongType>(blk) * spC + (sIdx % spC)) : static_cast<LongType>(-1);
+     }
+     return spTailStart + (sIdx - spSelToks);
+   };
+
+   for (LongType sStart = 0; sStart < spTotal; sStart += GQA_DECODE_TILE_SIZE_KV) {
+     const int tileSize = static_cast<int>(min(static_cast<LongType>(GQA_DECODE_TILE_SIZE_KV), spTotal - sStart));
+     for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
+       const LongType kvIdx = mapSparseKv(sStart + k);
+       AccT score = masked;
+       if (kvIdx >= 0 && kvIdx < maxKV && !flashWindowKeyExcluded(queryPosition, kvIdx, isCausal, windowSize)) {
+         const bool inCur = validCurrentWindow && kvIdx >= currentStart && kvIdx < currentStart + currentSeq;
+         score = static_cast<AccT>(0);
+         if (inCur) {
+           const T* kRow = currentKBase + (kvIdx - currentStart) * currentKStride1;
+           for (LongType d = 0; d < headDim; d++) {
+             score += queryRow[d] * static_cast<AccT>(kRow[d * currentKStride3]);
+           }
+         } else {
+           const KV* kRow = Kbase + kvIdx * kStride1;
+           for (LongType d = 0; d < headDim; d++) {
+             score += queryRow[d] * static_cast<AccT>(kRow[d * kStride3]);
+           }
+         }
+         score *= static_cast<AccT>(scale);
+       }
+       sharedScores[k] = score;
+     }
+     __syncthreads();
+
+     AccT tileMax = masked;
+     for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
+       tileMax = kernelspec::softmaxRowMax(softmax, tileMax, sharedScores[k]);
+     }
+     for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+       tileMax = kernelspec::softmaxRowMax(softmax, tileMax, __shfl_down_sync(0xffffffff, tileMax, offset));
+     }
+     __shared__ AccT spWarpMaxes[32];
+     if (threadIdx.x % WARP_SIZE == 0) spWarpMaxes[threadIdx.x / WARP_SIZE] = tileMax;
+     __syncthreads();
+     tileMax = (threadIdx.x < blockDim.x / WARP_SIZE) ? spWarpMaxes[threadIdx.x] : masked;
+     for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+       tileMax = kernelspec::softmaxRowMax(softmax, tileMax, __shfl_down_sync(0xffffffff, tileMax, offset));
+     }
+
+     __shared__ AccT spTileRescale;
+     if (threadIdx.x == 0) {
+       const auto frame = kernelspec::onlineSoftmaxFrame(softmax, globalMax, globalSum, tileMax);
+       spTileRescale = frame.rescale;
+       globalSum = frame.mass;
+       globalMax = frame.max;
+     }
+     __syncthreads();
+
+     if (!normalizeBeforePv && spTileRescale != static_cast<AccT>(1)) {
+       for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
+         sharedOutput[d] *= spTileRescale;
+       }
+     }
+
+     AccT tileSum = static_cast<AccT>(0);
+     for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
+       const AccT expScore = kernelspec::softmaxWeight(softmax, sharedScores[k], globalMax);
+       sharedScores[k] = expScore;
+       tileSum += expScore;
+     }
+     for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+       tileSum += __shfl_down_sync(0xffffffff, tileSum, offset);
+     }
+     __shared__ AccT spWarpSums[32];
+     if (threadIdx.x % WARP_SIZE == 0) spWarpSums[threadIdx.x / WARP_SIZE] = tileSum;
+     __syncthreads();
+     tileSum = (threadIdx.x < blockDim.x / WARP_SIZE) ? spWarpSums[threadIdx.x] : static_cast<AccT>(0);
+     for (int offset = WARP_SIZE / 2; offset > 0; offset /= 2) {
+       tileSum += __shfl_down_sync(0xffffffff, tileSum, offset);
+     }
+
+     __shared__ AccT spTileOldWeight;
+     __shared__ AccT spTileInvLNew;
+     if (threadIdx.x == 0) {
+       const kernelspec::OnlineSoftmaxFrame<AccT> frame{globalMax, globalSum, spTileRescale};
+       const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, normalizeBeforePv);
+       globalSum = blend.mass;
+       spTileInvLNew = blend.weightScale;
+       spTileOldWeight = blend.accumulatorWeight;
+     }
+     __syncthreads();
+
+     if (normalizeBeforePv) {
+       for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
+         sharedScores[k] *= spTileInvLNew;
+       }
+       __syncthreads();
+     }
+
+     for (LongType d = threadIdx.x; d < valueDim; d += blockDim.x) {
+       AccT acc = static_cast<AccT>(0);
+       for (int k = 0; k < tileSize; k++) {
+         const AccT w = sharedScores[k];
+         if (w == static_cast<AccT>(0)) continue;
+         const LongType kvIdx = mapSparseKv(sStart + k);
+         if (kvIdx >= 0 && kvIdx < maxKV) {
+           const bool inCur = validCurrentWindow && kvIdx >= currentStart && kvIdx < currentStart + currentSeq;
+           const AccT val = inCur
+               ? static_cast<AccT>(currentVBase[(kvIdx - currentStart) * currentVStride1 + d * currentVStride3])
+               : static_cast<AccT>(Vbase[kvIdx * vStride1 + d * vStride3]);
+           acc += w * val;
+         }
+       }
+       sharedOutput[d] = normalizeBeforePv
+           ? sharedOutput[d] * spTileOldWeight + acc
+           : sharedOutput[d] + acc;
+     }
+     __syncthreads();
+   }
+ } else
  // Tile only over the device-resident logical prefix. The cache tensor remains max-sized
  // (and therefore capture-stable), while cache_position controls the actual work per replay.
  for (LongType kvStart = 0; kvStart < maxKV; kvStart += GQA_DECODE_TILE_SIZE_KV) {
@@ -1833,9 +1979,11 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeKernel(
 constexpr int GQA_SPLITK_THREADS = 128;
 constexpr int GQA_SPLITK_WARPS = GQA_SPLITK_THREADS / WARP_SIZE;
 constexpr int GQA_SPLITK_TILE_KV = 128;
-constexpr int GQA_SPLITK_MAX_DIM_PER_LANE = 8;  // supports headDim/valueDim <= 256
-constexpr int GQA_SPLITK_MAX_GROUP = 8;         // max headsPerKvHead for GQA-grouped Split-KV
-constexpr int GQA_SPLITK_MAX_GROUP_VCOLS = 32;  // max G * ceil(valueDim / 32) in registers
+constexpr int GQA_SPLITK_MAX_DIM_PER_LANE = 8;        // supports headDim/valueDim <= 256
+constexpr int GQA_SPLITK_WIDE_MAX_DIM_PER_LANE = 18;  // supports headDim/valueDim <= 576 (Gemma-4 512, DeepSeek MLA 576/512)
+constexpr int GQA_SPLITK_MAX_GROUP = 8;               // max headsPerKvHead for GQA-grouped Split-KV
+constexpr int GQA_SPLITK_MAX_GROUP_VCOLS = 32;        // max G * ceil(valueDim / 32) in registers
+constexpr size_t kDefaultMaxSplitKvScratchBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;  // 2 GiB cap (FA4 #3395)
 
 #ifdef SD_FLASH_ATTENTION_GQA_TU
 
@@ -3721,12 +3869,13 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 
     const AccT gSum = sGlobalSum;
     const int activeSplits = sActiveSplits;
+
     AccT acc = static_cast<AccT>(0);
     if (d < valueDim && gSum > static_cast<AccT>(0) && activeSplits > 0) {
       const AccT* pOutBase = partialOut + headBase * valueDim + d;
-      const int perSlice = slices > 1 ? ((activeSplits + slices - 1) / slices) : activeSplits;
-      const int sStart = slices > 1 ? (slice * perSlice) : 0;
-      const int sEnd = (slices > 1 && sStart + perSlice < activeSplits) ? (sStart + perSlice) : activeSplits;
+      const int perSlice = (activeSplits + slices - 1) / slices;
+      const int sStart = slice * perSlice;
+      const int sEnd = (sStart + perSlice < activeSplits) ? (sStart + perSlice) : activeSplits;
       int s = sStart;
       for (; s + 7 < sEnd; s += 8) {
         const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
@@ -5998,6 +6147,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     const LongType biasStride0, const LongType biasStride1,
     const LongType biasStride2, const LongType biasStride3,
     const GqaOutputGateParams outputGate,
+    const GqaSparseBlockParams sparseParams,
     int32_t* __restrict__ status) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(HAVE_ZLUDA)
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
@@ -6082,6 +6232,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
   uint16_t* sK = kStageQInSmem ? (sQ + BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
   uint16_t* sV = kSeparateKv ? (sK + BKV * PADDED_DIM) : sK;
+  uint32_t* sTileBitmap = reinterpret_cast<uint32_t*>(sV + BKV * PADDED_DIM);
   const int ldMatIdx = lane >> 3;
   const int ldRowInMat = lane & 7;
 
@@ -6137,7 +6288,49 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const bool fullBlockQ = (qTileStart + BQ) <= seqQ;
   const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
 
-  const bool usePrefetchK = kSeparateKv && (attnBias == nullptr);
+  // Round 185: Compact QSA sparse block iteration via 1 KB CTA tile bitmap + __shared__ cursor state
+  // (keeps ALL sparse loop metadata out of live registers so D=256 WARPS=8 stays 100% STACK:0!).
+  // Thread 0 exclusively owns cursor state (sSpNextWin/sSpWordIdx/sSpWordBits) and publishes
+  // immutable-between-barriers sSpAction (0=DONE, 1=FILL_WINDOW, 2=HAVE_TILE) + broadcast fields
+  // before __syncthreads() so every CTA barrier is 100% race-free and uniform across all warps.
+  const bool hasSparseInput = (sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0);
+  const int tileQRowsAll = static_cast<int>(min(static_cast<LongType>(BQ), seqQ - qTileStart));
+  __shared__ int sAnySparseRow;
+  __shared__ LongType sSpNextWin;
+  __shared__ LongType sSpCurWin;
+  __shared__ LongType sSpWinEnd;
+  __shared__ LongType sSpKvStart;
+  __shared__ int sSpWinWords;
+  __shared__ int sSpWordIdx;
+  __shared__ uint32_t sSpWordBits;
+  __shared__ int sSpAction;
+  __shared__ int32_t sSpPtr[BQ];
+  if (hasSparseInput) {
+    if (threadIdx.x == 0) {
+      sAnySparseRow = 0;
+      sSpNextWin = 0;
+      sSpCurWin = 0;
+      sSpWinEnd = 0;
+      sSpWinWords = 0;
+      sSpWordIdx = 0;
+      sSpWordBits = 0u;
+      sSpAction = 0;
+    }
+    for (int qr = static_cast<int>(threadIdx.x); qr < BQ; qr += THREADS) {
+      sSpPtr[qr] = 0;
+    }
+    __syncthreads();
+    for (int qr = static_cast<int>(threadIdx.x); qr < tileQRowsAll; qr += THREADS) {
+      const LongType qIdx = qTileStart + qr;
+      if (sparseParams.blocks[(batchIdx * seqQ + qIdx) * sparseParams.topK] != -2) {
+        sAnySparseRow = 1;
+      }
+    }
+    __syncthreads();
+  }
+  const bool activeSparse = hasSparseInput && (sAnySparseRow != 0);
+
+  const bool usePrefetchK = kSeparateKv && (attnBias == nullptr) && !activeSparse;
   if constexpr (kSeparateKv) {
     if (usePrefetchK && blockMinKV < blockMaxKV) {
       const int firstTileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - blockMinKV));
@@ -6150,9 +6343,104 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     }
   }
 
-  for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
+  LongType kvStart = blockMinKV;
+  while (true) {
+    if (activeSparse) {
+      const LongType totalKvTiles = (blockMaxKV > blockMinKV) ? ((blockMaxKV - blockMinKV + BKV - 1) / BKV) : 0;
+      while (true) {
+        if (threadIdx.x == 0) {
+          uint32_t wb = sSpWordBits;
+          while (wb == 0u && sSpWordIdx < sSpWinWords) {
+            wb = sTileBitmap[sSpWordIdx++];
+          }
+          if (wb != 0u) {
+            const int bit = __ffs(wb) - 1;
+            sSpWordBits = wb & (wb - 1u);
+            const LongType relTile = sSpCurWin + static_cast<LongType>(sSpWordIdx - 1) * 32LL + bit;
+            sSpKvStart = blockMinKV + relTile * BKV;
+            sSpAction = 2;
+          } else if (sSpNextWin < totalKvTiles) {
+            sSpCurWin = sSpNextWin;
+            const LongType winCand = sSpCurWin + static_cast<LongType>(GQA_SPARSE_BITMAP_WORDS) * static_cast<LongType>(32);
+            const LongType winEndTile = (winCand < totalKvTiles) ? winCand : totalKvTiles;
+            sSpNextWin = winEndTile;
+            sSpWinEnd = winEndTile;
+            sSpWinWords = static_cast<int>((winEndTile - sSpCurWin + 31LL) / 32LL);
+            sSpWordIdx = 0;
+            sSpWordBits = 0u;
+            sSpAction = 1;
+          } else {
+            sSpWordBits = 0u;
+            sSpKvStart = -1;
+            sSpAction = 0;
+          }
+        }
+        __syncthreads();
+        const int action = sSpAction;
+        if (action == 2) {
+          kvStart = sSpKvStart;
+          break;
+        }
+        if (action == 0) {
+          kvStart = -1;
+          break;
+        }
+        const LongType curWin = sSpCurWin;
+        const LongType winEndTile = sSpWinEnd;
+        const int winWords = sSpWinWords;
+        const LongType spTopK = sparseParams.topK;
+        const int spBlockSize = sparseParams.blockSize;
+        for (int w = static_cast<int>(threadIdx.x); w < winWords; w += THREADS) {
+          sTileBitmap[w] = 0u;
+        }
+        __syncthreads();
+        const LongType totalChecks = static_cast<LongType>(tileQRowsAll) * spTopK;
+        for (LongType idx = static_cast<LongType>(threadIdx.x); idx < totalChecks; idx += THREADS) {
+          const int qr = static_cast<int>(idx / spTopK);
+          const LongType j = idx - static_cast<LongType>(qr) * spTopK;
+          const LongType qIdx = qTileStart + qr;
+          const int32_t* qSpRow = sparseParams.blocks + (batchIdx * seqQ + qIdx) * spTopK;
+          if (qSpRow[0] == -2) continue;
+          const int32_t blk = qSpRow[j];
+          if (blk < 0) continue;
+          const LongType kvLo = static_cast<LongType>(blk) * spBlockSize;
+          const LongType kvHi = kvLo + spBlockSize - 1;
+          if (kvHi < blockMinKV || kvLo >= blockMaxKV) continue;
+          const LongType tLo = (max(kvLo, blockMinKV) - blockMinKV) / BKV;
+          const LongType tHi = (min(kvHi, blockMaxKV - 1) - blockMinKV) / BKV;
+          for (LongType t = tLo; t <= tHi; ++t) {
+            if (t >= curWin && t < winEndTile) {
+              const int rel = static_cast<int>(t - curWin);
+              atomicOr(&sTileBitmap[rel >> 5], 1u << (rel & 31));
+            }
+          }
+        }
+        for (int qr = static_cast<int>(threadIdx.x); qr < tileQRowsAll; qr += THREADS) {
+          const LongType qIdx = qTileStart + qr;
+          const LongType qPos = cacheWindow.queryPosition(qIdx);
+          if (qPos < blockMinKV) continue;
+          const int32_t* qSpRow = sparseParams.blocks + (batchIdx * seqQ + qIdx) * spTopK;
+          const LongType kvLo = (qSpRow[0] == -2)
+              ? blockMinKV
+              : max(blockMinKV, ((qPos + 1) / spBlockSize) * spBlockSize);
+          const LongType kvHi = min(qPos, blockMaxKV - 1);
+          if (kvLo <= kvHi) {
+            const LongType tLo = max(curWin, (kvLo - blockMinKV) / BKV);
+            const LongType tHi = min(winEndTile - 1, (kvHi - blockMinKV) / BKV);
+            for (LongType t = tLo; t <= tHi; ++t) {
+              const int rel = static_cast<int>(t - curWin);
+              atomicOr(&sTileBitmap[rel >> 5], 1u << (rel & 31));
+            }
+          }
+        }
+        __syncthreads();
+      }
+      if (kvStart < 0 || kvStart >= blockMaxKV) break;
+    } else {
+      if (kvStart >= blockMaxKV) break;
+    }
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
-    const bool hasNext = (kvStart + BKV < blockMaxKV);
+    const bool hasNext = (!activeSparse) && (kvStart + BKV < blockMaxKV);
 
     // Round 184: Skip all-masked KV tiles (e.g. Qwen4 QSA topK=2048 masks 94%-99% of KV tiles at 32K..1M)
     // BEFORE staging K/V or launching Q@K^T / P@V Tensor Core MMAs!
@@ -6174,7 +6462,10 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
           }
         }
       }
-      if (!__syncthreads_or(anyActive)) continue;
+      if (!__syncthreads_or(anyActive)) {
+        if (!activeSparse) kvStart += BKV;
+        continue;
+      }
     }
 
     // Step 1: When usePrefetchK, curr sK is already in flight (prologue or prior iter); issue curr sV now so V
@@ -6297,7 +6588,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         fullBlockQ && (tileSize == BKV) && (kvStart + BKV <= writtenKV) &&
         (!isCausal || kvStart + BKV - 1 <= firstQPos) &&
         (windowSize <= 0 || kvStart > firstQPos - windowSize) &&
-        attnBias == nullptr;
+        attnBias == nullptr && !activeSparse;
 
     float tileMax0 = masked;
     float tileMax1 = masked;
@@ -6322,6 +6613,73 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       const B* biasRow1 = (validQ1 && attnBias != nullptr)
           ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + q1 * biasStride2)
           : nullptr;
+      const LongType spTopK = sparseParams.topK;
+      const int spBlockSize = sparseParams.blockSize;
+      const LongType spBlkStart = activeSparse ? (kvStart / spBlockSize) : 0;
+      const LongType spBlkEnd = activeSparse ? ((kvStart + tileSize - 1) / spBlockSize) : 0;
+      const int qr0 = warpId * 16 + groupID;
+      const int qr1 = qr0 + 8;
+      const LongType spTailStart0 = (activeSparse && validQ0 && qPos0 >= 0) ? (((qPos0 + 1) / spBlockSize) * spBlockSize) : 0;
+      const LongType spTailStart1 = (activeSparse && validQ1 && qPos1 >= 0) ? (((qPos1 + 1) / spBlockSize) * spBlockSize) : 0;
+      uint64_t spMask0 = ~0ULL;
+      uint64_t spMask1 = ~0ULL;
+      if (activeSparse) {
+        uint32_t m0Lo = 0xFFFFFFFFu, m0Hi = 0xFFFFFFFFu;
+        uint32_t m1Lo = 0xFFFFFFFFu, m1Hi = 0xFFFFFFFFu;
+        if (tid == 0) {
+          if (validQ0) {
+            const int32_t* spRow0 = sparseParams.blocks + (batchIdx * seqQ + q0) * spTopK;
+            if (spRow0[0] != -2) {
+              int32_t ptr = sSpPtr[qr0];
+              while (ptr < spTopK) {
+                const int32_t b = spRow0[ptr];
+                if (b < 0 || static_cast<LongType>(b) >= spBlkStart) break;
+                ++ptr;
+              }
+              uint64_t m = 0ULL;
+              int32_t nextPtr = ptr;
+              for (int32_t p = ptr; p < spTopK; ++p) {
+                const int32_t b = spRow0[p];
+                if (b < 0 || static_cast<LongType>(b) > spBlkEnd) break;
+                m |= (1ULL << static_cast<unsigned int>(static_cast<LongType>(b) - spBlkStart));
+                if (static_cast<LongType>(b) < spBlkEnd) nextPtr = p + 1;
+              }
+              sSpPtr[qr0] = nextPtr;
+              m0Lo = static_cast<uint32_t>(m & 0xFFFFFFFFu);
+              m0Hi = static_cast<uint32_t>(m >> 32);
+            }
+          }
+          if (validQ1) {
+            const int32_t* spRow1 = sparseParams.blocks + (batchIdx * seqQ + q1) * spTopK;
+            if (spRow1[0] != -2) {
+              int32_t ptr = sSpPtr[qr1];
+              while (ptr < spTopK) {
+                const int32_t b = spRow1[ptr];
+                if (b < 0 || static_cast<LongType>(b) >= spBlkStart) break;
+                ++ptr;
+              }
+              uint64_t m = 0ULL;
+              int32_t nextPtr = ptr;
+              for (int32_t p = ptr; p < spTopK; ++p) {
+                const int32_t b = spRow1[p];
+                if (b < 0 || static_cast<LongType>(b) > spBlkEnd) break;
+                m |= (1ULL << static_cast<unsigned int>(static_cast<LongType>(b) - spBlkStart));
+                if (static_cast<LongType>(b) < spBlkEnd) nextPtr = p + 1;
+              }
+              sSpPtr[qr1] = nextPtr;
+              m1Lo = static_cast<uint32_t>(m & 0xFFFFFFFFu);
+              m1Hi = static_cast<uint32_t>(m >> 32);
+            }
+          }
+        }
+        const int srcLane = groupID * 4;
+        m0Lo = __shfl_sync(0xffffffffu, m0Lo, srcLane);
+        m0Hi = __shfl_sync(0xffffffffu, m0Hi, srcLane);
+        m1Lo = __shfl_sync(0xffffffffu, m1Lo, srcLane);
+        m1Hi = __shfl_sync(0xffffffffu, m1Hi, srcLane);
+        spMask0 = (static_cast<uint64_t>(m0Hi) << 32) | static_cast<uint64_t>(m0Lo);
+        spMask1 = (static_cast<uint64_t>(m1Hi) << 32) | static_cast<uint64_t>(m1Lo);
+      }
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; ++nt) {
         const int col0 = nt * 8 + tid * 2;
@@ -6330,8 +6688,14 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         const LongType kv1 = kvStart + col1;
         const bool inTile0 = (col0 < tileSize) && (kv0 < writtenKV);
         const bool inTile1 = (col1 < tileSize) && (kv1 < writtenKV);
+        const unsigned int blkOff0 = activeSparse ? static_cast<unsigned int>(kv0 / spBlockSize - spBlkStart) : 0u;
+        const unsigned int blkOff1 = activeSparse ? static_cast<unsigned int>(kv1 / spBlockSize - spBlkStart) : 0u;
+        const bool spKeep00 = !activeSparse || (((spMask0 >> blkOff0) & 1ULL) != 0ULL) || (kv0 >= spTailStart0 && kv0 <= qPos0);
+        const bool spKeep01 = !activeSparse || (((spMask0 >> blkOff1) & 1ULL) != 0ULL) || (kv1 >= spTailStart0 && kv1 <= qPos0);
+        const bool spKeep10 = !activeSparse || (((spMask1 >> blkOff0) & 1ULL) != 0ULL) || (kv0 >= spTailStart1 && kv0 <= qPos1);
+        const bool spKeep11 = !activeSparse || (((spMask1 >> blkOff1) & 1ULL) != 0ULL) || (kv1 >= spTailStart1 && kv1 <= qPos1);
 
-        if (validQ0 && inTile0 && !flashWindowKeyExcluded(qPos0, kv0, isCausal, windowSize)) {
+        if (validQ0 && inTile0 && spKeep00 && !flashWindowKeyExcluded(qPos0, kv0, isCausal, windowSize)) {
           float sc = sAcc[nt][0] * scaleF;
           if (biasRow0 != nullptr) sc += static_cast<float>(biasRow0[kv0 * biasStride3]);
           sAcc[nt][0] = sc;
@@ -6339,7 +6703,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         } else {
           sAcc[nt][0] = masked;
         }
-        if (validQ0 && inTile1 && !flashWindowKeyExcluded(qPos0, kv1, isCausal, windowSize)) {
+        if (validQ0 && inTile1 && spKeep01 && !flashWindowKeyExcluded(qPos0, kv1, isCausal, windowSize)) {
           float sc = sAcc[nt][1] * scaleF;
           if (biasRow0 != nullptr) sc += static_cast<float>(biasRow0[kv1 * biasStride3]);
           sAcc[nt][1] = sc;
@@ -6347,7 +6711,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         } else {
           sAcc[nt][1] = masked;
         }
-        if (validQ1 && inTile0 && !flashWindowKeyExcluded(qPos1, kv0, isCausal, windowSize)) {
+        if (validQ1 && inTile0 && spKeep10 && !flashWindowKeyExcluded(qPos1, kv0, isCausal, windowSize)) {
           float sc = sAcc[nt][2] * scaleF;
           if (biasRow1 != nullptr) sc += static_cast<float>(biasRow1[kv0 * biasStride3]);
           sAcc[nt][2] = sc;
@@ -6355,7 +6719,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         } else {
           sAcc[nt][2] = masked;
         }
-        if (validQ1 && inTile1 && !flashWindowKeyExcluded(qPos1, kv1, isCausal, windowSize)) {
+        if (validQ1 && inTile1 && spKeep11 && !flashWindowKeyExcluded(qPos1, kv1, isCausal, windowSize)) {
           float sc = sAcc[nt][3] * scaleF;
           if (biasRow1 != nullptr) sc += static_cast<float>(biasRow1[kv1 * biasStride3]);
           sAcc[nt][3] = sc;
@@ -6497,6 +6861,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       }
     }
     __syncthreads();
+    if (!activeSparse) kvStart += BKV;
   }
 
   // Step 6: Finalize output scale and store to O directly from registers.
@@ -6558,6 +6923,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   (void)currentVStride0; (void)currentVStride1; (void)currentVStride2; (void)currentVStride3;
   (void)oStride0; (void)oStride1; (void)oStride2; (void)oStride3;
   (void)biasStride0; (void)biasStride1; (void)biasStride2; (void)biasStride3;
+  (void)sparseParams;
   (void)status;
 #endif
 }
@@ -6580,18 +6946,23 @@ static void launchFusedGQAPrefillMma(
     LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
     GqaOutputGateParams outputGate,
+    GqaSparseBlockParams sparseParams,
     int32_t* status) {
   auto* kernelFn = fusedGQAPrefillMmaKernel<T, KV, B, UseBf16, D_TILES, BKV, MinBlocksPerSm, WARPS>;
-  if (prefillSmem > 49152) {
+  const size_t totalSmem = prefillSmem +
+      ((sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0)
+           ? (static_cast<size_t>(GQA_SPARSE_BITMAP_WORDS) * sizeof(uint32_t))
+           : 0u);
+  if (totalSmem > 45056) {
     static size_t configuredSmem[16] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && configuredSmem[dev] < prefillSmem) {
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && configuredSmem[dev] < totalSmem) {
       if (cudaFuncSetAttribute(kernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(prefillSmem)) == cudaSuccess) {
-        configuredSmem[dev] = prefillSmem;
+                               static_cast<int>(totalSmem)) == cudaSuccess) {
+        configuredSmem[dev] = totalSmem;
       }
     }
-  } else if (prefillSmem * static_cast<size_t>(MinBlocksPerSm) > 65536) {
+  } else if (totalSmem * static_cast<size_t>(MinBlocksPerSm) > 65536) {
     static bool configuredCarveout[16] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && !configuredCarveout[dev]) {
@@ -6600,7 +6971,7 @@ static void launchFusedGQAPrefillMma(
       configuredCarveout[dev] = true;
     }
   }
-  kernelFn<<<prefillGrid, WARPS * WARP_SIZE, prefillSmem, *stream>>>(
+  kernelFn<<<prefillGrid, WARPS * WARP_SIZE, totalSmem, *stream>>>(
       query, key, value,
       currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
       attnBias, output,
@@ -6613,7 +6984,7 @@ static void launchFusedGQAPrefillMma(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      outputGate, status);
+      outputGate, sparseParams, status);
 }
 
 // FlashAttention-2 Tensor Core (sm_80+ mma.sync.aligned.m16n8k16) Prefill Kernel for 256 < maxDim <= 512
@@ -9133,6 +9504,7 @@ void fusedGQADecodeImplLauncher(
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
    GqaOutputGateParams outputGateParams,
+   GqaSparseBlockParams sparseParams,
    int32_t* status) {
 
  auto query = reinterpret_cast<const T*>(vQuery);
@@ -9220,7 +9592,7 @@ void fusedGQADecodeImplLauncher(
              currentVStride0, currentVStride1, currentVStride2, currentVStride3,
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
-             outputGateParams, status);
+             outputGateParams, sparseParams, status);
        } else if (maxDim <= 128) {
          if (seqQ >= 256) {
            // Round 78: 4-warp BQ=64, BKV=32, 3 CTAs/SM = 12 warps/SM (+50% occupancy vs 8-warp 1-CTA/SM):
@@ -9240,7 +9612,7 @@ void fusedGQADecodeImplLauncher(
                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                oStride0, oStride1, oStride2, oStride3,
                biasStride0, biasStride1, biasStride2, biasStride3,
-               outputGateParams, status);
+               outputGateParams, sparseParams, status);
          } else {
            launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 8, GQA_MMA_BKV, 2>(
                mmaGrid, mmaSmem, stream,
@@ -9256,11 +9628,14 @@ void fusedGQADecodeImplLauncher(
                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
                oStride0, oStride1, oStride2, oStride3,
                biasStride0, biasStride1, biasStride2, biasStride3,
-               outputGateParams, status);
+               outputGateParams, sparseParams, status);
          }
        } else if (seqQ >= 256 &&
                   ((seqQ + 127) / 128) * numQHeads * batch >= static_cast<LongType>(gqaDecodeDeviceSmCount(mmaDev)) &&
-                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >= 98304) {
+                  gqaDecodeDeviceMaxOptinSmem(mmaDev) >=
+                      (98304 + ((sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0)
+                                    ? static_cast<int>(GQA_SPARSE_BITMAP_WORDS * sizeof(uint32_t))
+                                    : 0) + 1024)) {
          // 8-warp 96 KB opt-in SMEM prefill (BQ=128, BKV=32 with separate 16 KB sK + 16 KB sV):
          // outperforms Split-D BQ=64/BKV=64 on DGX Spark GB10 (-20ms Gemma-4 D=256, -12ms Qwen3.6 D=256)
          // because BQ=128 halves global K/V DRAM reads and avoids Split-D sPartialS barriers.
@@ -9283,7 +9658,7 @@ void fusedGQADecodeImplLauncher(
              currentVStride0, currentVStride1, currentVStride2, currentVStride3,
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
-             outputGateParams, status);
+             outputGateParams, sparseParams, status);
        } else {
          launchFusedGQAPrefillMma<T, KV, B, useBf16Mma, 16, 32, 2>(
              mmaGrid, mmaSmem, stream,
@@ -9299,7 +9674,7 @@ void fusedGQADecodeImplLauncher(
              currentVStride0, currentVStride1, currentVStride2, currentVStride3,
              oStride0, oStride1, oStride2, oStride3,
              biasStride0, biasStride1, biasStride2, biasStride3,
-             outputGateParams, status);
+             outputGateParams, sparseParams, status);
        }
        if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
          DebugHelper::checkGlobalErrorCode("fusedGQAPrefillMma failed");
@@ -9406,7 +9781,7 @@ void fusedGQADecodeImplLauncher(
        const size_t prefillSmem64 = layoutSmem64 > static_cast<size_t>(sharedMem)
            ? layoutSmem64
            : static_cast<size_t>(sharedMem);
-       if (qTiles64 <= 65535 && prefillSmem64 <= 48 * 1024) {
+       if (sparseParams.blocks == nullptr && qTiles64 <= 65535 && prefillSmem64 <= 48 * 1024) {
          const dim3 prefillGrid64(static_cast<unsigned int>(numQHeads),
                                   static_cast<unsigned int>(batch),
                                   static_cast<unsigned int>(qTiles64));
@@ -9433,7 +9808,7 @@ void fusedGQADecodeImplLauncher(
      }
 
      const LongType qTiles = (seqQ + GQA_PREFILL_BQ - 1) / GQA_PREFILL_BQ;
-     if (maxDim <= 256 && qTiles <= 65535 && (lowPrecStorage || seqKV > GQA_DECODE_TILE_SIZE_KV)) {
+     if (sparseParams.blocks == nullptr && maxDim <= 256 && qTiles <= 65535 && (lowPrecStorage || seqKV > GQA_DECODE_TILE_SIZE_KV)) {
        const LongType paddedDim = maxDim <= 64 ? 64 : (maxDim <= 128 ? 128 : 256);
        const size_t layoutSmem = static_cast<size_t>(
            GQA_PREFILL_BKV * paddedDim + GQA_PREFILL_BQ * (GQA_PREFILL_BKV + 1)) * sizeof(float);
@@ -9504,9 +9879,10 @@ void fusedGQADecodeImplLauncher(
 
  validateFusedGQADecodeGrid(numQHeads, batch, seqQ);
 
- // Flash-Decoding Split-KV fast path for single-query decode with long KV caches.
- if (seqQ == 1 && seqKV >= 512 && headDim >= 32 && headDim <= 256 && valueDim >= 32 && valueDim <= 256 &&
-     numQHeads <= 65535 && batch <= 65535) {
+  // Flash-Decoding Split-KV fast path for single-query decode with long KV caches.
+  if (sparseParams.blocks == nullptr &&
+      seqQ == 1 && seqKV >= 512 && headDim >= 32 && headDim <= 256 && valueDim >= 32 && valueDim <= 256 &&
+      numQHeads <= 65535 && batch <= 65535) {
    const LongType totalHeads = numQHeads * batch;
    int dev = 0;
    if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -9531,25 +9907,25 @@ void fusedGQADecodeImplLauncher(
                headsPerKvHead * GQA_SPLITK_WARPS * valueDim +
                headsPerKvHead * valueDim) * sizeof(AccT)
          : static_cast<size_t>(0);
-     const bool useGqaGroupedSplit =
-         headsPerKvHead >= 2 && headsPerKvHead <= GQA_SPLITK_MAX_GROUP &&
-         static_cast<int>(headsPerKvHead) * vColsHost <= GQA_SPLITK_MAX_GROUP_VCOLS &&
-         (numQHeads % headsPerKvHead) == 0 &&
-         (numQHeads / headsPerKvHead) == numKvHeads &&
-         numKvHeads <= 65535 &&
-         gqaSmem > 0 && gqaSmem <= 48 * 1024;
-     // When G * vCols > GQA_SPLITK_MAX_GROUP_VCOLS (e.g. Qwen3.8-27B G=6, headDim=256 => 48 > 32)
-     // and fused RoPE is not active, prefer fusedGQADecodeMultiQSplitKernel (below) over the
-     // ungrouped fusedGQADecodeSplitKernel so all G query heads share a single KV cache pass.
-     const bool preferMultiQGroupedForSeq1 =
-         !useGqaGroupedSplit && ropeParams.cosDtype == 0 &&
-         headDim == valueDim && (headDim == 64 || headDim == 128 || headDim == 256) &&
-         headsPerKvHead >= 2 && headsPerKvHead <= GQA_MULTIQ_MAX_TOTAL_Q &&
-         (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
-         numKvHeads <= 65535 &&
-         static_cast<size_t>(GQA_MULTIQ_TILE_KV) * static_cast<size_t>(headDim) * sizeof(KV) +
-             static_cast<size_t>(headsPerKvHead + ((attnBias != nullptr && biasStride1 == 0) ? 1 : 0)) *
-                 static_cast<size_t>(GQA_MULTIQ_TILE_KV) * sizeof(AccT) <= 48 * 1024;
+      const bool useGqaGroupedSplit =
+          headsPerKvHead >= 2 && headsPerKvHead <= GQA_SPLITK_MAX_GROUP &&
+          static_cast<int>(headsPerKvHead) * vColsHost <= GQA_SPLITK_MAX_GROUP_VCOLS &&
+          (numQHeads % headsPerKvHead) == 0 &&
+          (numQHeads / headsPerKvHead) == numKvHeads &&
+          numKvHeads <= 65535 &&
+          gqaSmem > 0 && gqaSmem <= 48 * 1024;
+      // When G * vCols > GQA_SPLITK_MAX_GROUP_VCOLS (e.g. Qwen3.8-27B G=6, headDim=256 => 48 > 32)
+      // and fused RoPE is not active, prefer fusedGQADecodeMultiQSplitKernel (below) over the
+      // ungrouped fusedGQADecodeSplitKernel so all G query heads share a single KV cache pass.
+      const bool preferMultiQGroupedForSeq1 =
+          !useGqaGroupedSplit && ropeParams.cosDtype == 0 &&
+          headDim == valueDim && (headDim == 64 || headDim == 128 || headDim == 256) &&
+          headsPerKvHead >= 2 && headsPerKvHead <= GQA_MULTIQ_MAX_TOTAL_Q &&
+          (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
+          numKvHeads <= 65535 &&
+          static_cast<size_t>(GQA_MULTIQ_TILE_KV) * static_cast<size_t>(headDim) * sizeof(KV) +
+              static_cast<size_t>(headsPerKvHead + ((attnBias != nullptr && biasStride1 == 0) ? 1 : 0)) *
+                  static_cast<size_t>(GQA_MULTIQ_TILE_KV) * sizeof(AccT) <= 48 * 1024;
      if (!preferMultiQGroupedForSeq1) {
      const LongType workUnits = useGqaGroupedSplit ? (numKvHeads * batch) : totalHeads;
      const LongType maxActiveKV = (windowSize > 0)
@@ -9675,21 +10051,21 @@ void fusedGQADecodeImplLauncher(
            const dim3 splitGrid(static_cast<unsigned int>(numSplits),
                                 static_cast<unsigned int>(numQHeads),
                                 static_cast<unsigned int>(batch));
-           fusedGQADecodeSplitKernel<T, KV, B><<<splitGrid, GQA_SPLITK_THREADS, splitSmem, *stream>>>(
-               query, key, value,
-               currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
-               attnBias, partialOut, partialMax, partialSum,
-               batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
-               headsPerKvHead, numSplits, scale, isCausal, windowSize,
-               qStride0, qStride2, qStride3,
-               kStride0, kStride1, kStride2, kStride3,
-               vStride0, vStride1, vStride2, vStride3,
-               currentKStride0, currentKStride1, currentKStride2, currentKStride3,
-               currentVStride0, currentVStride1, currentVStride2, currentVStride3,
-               biasStride0, biasStride1, biasStride3,
-               writeCurrentToCacheCode, status);
-         }
-         const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
+            fusedGQADecodeSplitKernel<T, KV, B><<<splitGrid, GQA_SPLITK_THREADS, splitSmem, *stream>>>(
+                query, key, value,
+                currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
+                attnBias, partialOut, partialMax, partialSum,
+                batch, seqKV, numQHeads, numKvHeads, headDim, valueDim,
+                headsPerKvHead, numSplits, scale, isCausal, windowSize,
+                qStride0, qStride2, qStride3,
+                kStride0, kStride1, kStride2, kStride3,
+                vStride0, vStride1, vStride2, vStride3,
+                currentKStride0, currentKStride1, currentKStride2, currentKStride3,
+                currentVStride0, currentVStride1, currentVStride2, currentVStride3,
+                biasStride0, biasStride1, biasStride3,
+                writeCurrentToCacheCode, status);
+          }
+          const unsigned int combineThreads = valueDim <= 64 ? 64u : (valueDim <= 128 ? 128u : 256u);
          const unsigned int combineSlices = (numSplits >= 32 && numSplits <= 128)
              ? (combineThreads == 64u ? 8u : (combineThreads == 128u ? 4u : 1u))
              : ((numSplits >= 16 && numSplits <= 128)
@@ -9725,7 +10101,8 @@ void fusedGQADecodeImplLauncher(
          : ((sizeof(AccT) > sizeof(float) && headDim == 256)
                 ? static_cast<LongType>(GQA_MULTIQ_WARPS * 2)
                 : static_cast<LongType>(GQA_MULTIQ_MAX_TOTAL_Q));
- if (seqQ >= 1 && seqQ <= 8 && seqKV >= 256 &&
+ if (sparseParams.blocks == nullptr &&
+     seqQ >= 1 && seqQ <= 8 && seqKV >= 256 &&
      headDim == valueDim &&
      (headDim == 64 || headDim == 128 || headDim == 256 ||
       (headDim == 512 && sizeof(AccT) == sizeof(float))) &&
@@ -9804,9 +10181,9 @@ void fusedGQADecodeImplLauncher(
      const int maxBySeq = (workUnits * baseMaxBySeq < smCount)
          ? static_cast<int>(effectiveSeqKVMq / 32 < 64 ? effectiveSeqKVMq / 32 : 64)
          : baseMaxBySeq;
-     const int desired = static_cast<int>(targetBlocks / workUnits);
-     int numSplits = desired < maxBySeq ? desired : maxBySeq;
-     if (numSplits >= 2) {
+      const int desired = static_cast<int>(targetBlocks / workUnits);
+      int numSplits = desired < maxBySeq ? desired : maxBySeq;
+      if (numSplits >= 2) {
        const size_t totalPartials =
            static_cast<size_t>(batch) * static_cast<size_t>(seqQ) *
            static_cast<size_t>(numQHeads) * static_cast<size_t>(numSplits);
@@ -9965,7 +10342,7 @@ void fusedGQADecodeImplLauncher(
        std::is_same<T, bfloat16>::value || std::is_same<KV, bfloat16>::value ||
 #endif
        false;
-   if (isLowPrec && seqQ >= 1 && seqQ < 32 &&
+   if (sparseParams.blocks == nullptr && isLowPrec && seqQ >= 1 && seqQ < 32 &&
        headDim == valueDim && (headDim == 128 || headDim == 256) &&
        numQHeads <= 65535 && batch <= 65535 && seqQ <= 65535 &&
        static_cast<int>(getLaunchDims("fused_gqa_decode").y) <= 0) {
@@ -10044,7 +10421,7 @@ void fusedGQADecodeImplLauncher(
      currentVStride0, currentVStride1, currentVStride2, currentVStride3,
      oStride0, oStride1, oStride2, oStride3,
      biasStride0, biasStride1, biasStride2, biasStride3,
-     static_cast<int>(stageRows), writeCurrentToCacheCode, outputGateParams, status);
+     static_cast<int>(stageRows), writeCurrentToCacheCode, outputGateParams, sparseParams, status);
  if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
    DebugHelper::checkGlobalErrorCode("fusedGQADecode failed");
  }
@@ -10063,7 +10440,7 @@ void fusedGQADecodeImplLauncher(
       LongType, LongType, LongType, LongType,                                                                  \
       LongType, LongType, LongType, LongType,                                                                  \
       LongType, LongType, LongType, LongType,                                                                  \
-      int32_t, GqaDecodeRopeParams, GqaOutputGateParams, int32_t*)
+      int32_t, GqaDecodeRopeParams, GqaOutputGateParams, GqaSparseBlockParams, int32_t*)
 
 #else  // !SD_FLASH_ATTENTION_GQA_TU
 
@@ -10091,6 +10468,7 @@ void fusedGQADecodeImplLauncher(
     int32_t writeCurrentToCacheCode,
     GqaDecodeRopeParams ropeParams,
     GqaOutputGateParams outputGateParams,
+    GqaSparseBlockParams sparseParams,
     int32_t* status);
 
 template <typename T, typename B>
@@ -10117,6 +10495,7 @@ static void fusedGQADecodeLauncher(
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
    GqaOutputGateParams outputGateParams,
+   GqaSparseBlockParams sparseParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<T, T, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -10130,7 +10509,7 @@ static void fusedGQADecodeLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, ropeParams, outputGateParams, status);
+      writeCurrentToCacheCode, ropeParams, outputGateParams, sparseParams, status);
 }
 
 #if defined(HAS_FLOAT16)
@@ -10158,6 +10537,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
    GqaOutputGateParams outputGateParams,
+   GqaSparseBlockParams sparseParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, float16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -10171,7 +10551,7 @@ static void fusedGQADecodeF32HalfKvLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, ropeParams, outputGateParams, status);
+      writeCurrentToCacheCode, ropeParams, outputGateParams, sparseParams, status);
 }
 #endif
 
@@ -10200,6 +10580,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
    int32_t writeCurrentToCacheCode,
    GqaDecodeRopeParams ropeParams,
    GqaOutputGateParams outputGateParams,
+   GqaSparseBlockParams sparseParams,
    int32_t* status) {
   fusedGQADecodeImplLauncher<float, bfloat16, B>(
       blocksPerGrid, threadsPerBlock, sharedMem, stream,
@@ -10213,7 +10594,7 @@ static void fusedGQADecodeF32Bf16KvLauncher(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      writeCurrentToCacheCode, ropeParams, outputGateParams, status);
+      writeCurrentToCacheCode, ropeParams, outputGateParams, sparseParams, status);
 }
 #endif
 
@@ -10288,7 +10669,8 @@ void fusedGQADecodeCuda(
    const void* currentKvPosition, int windowSize,
    int32_t writeCurrentToCacheCode,
    NDArray* ropeCos, NDArray* ropeSin, int ropeType,
-   NDArray* outputGate) {
+   NDArray* outputGate,
+   NDArray* sparseBlockIndices, int sparseBlockSize) {
 
  auto stream = context->getCudaStream();
 
@@ -10398,9 +10780,25 @@ void fusedGQADecodeCuda(
    }
    inputs.push_back(outputGate);
  }
+ GqaSparseBlockParams sparseParams{};
+ const bool useSparseBlocks =
+     (sparseBlockIndices != nullptr && !sparseBlockIndices->isEmpty() &&
+      sparseBlockIndices->dataType() == DataType::INT32 && sparseBlockIndices->rankOf() == 3 &&
+      sparseBlockSize > 0);
+ if (useSparseBlocks) {
+   if (sparseBlockIndices->sizeAt(0) != batch || sparseBlockIndices->sizeAt(1) != seqQ) {
+     THROW_EXCEPTION("fusedGQADecodeCuda: sparseBlockIndices must be INT32 [batch, seqQ, topK]");
+   }
+   inputs.push_back(sparseBlockIndices);
+ }
  NDArray::prepareSpecialUse(outputs, inputs);
  // Read the device pointer only after prepareSpecialUse has synced a host-only bias/table.
  if (hasBias) biasPtr = attentionBias->specialBuffer();
+ if (useSparseBlocks) {
+   sparseParams.blocks = reinterpret_cast<const int32_t*>(sparseBlockIndices->specialBuffer());
+   sparseParams.topK = sparseBlockIndices->sizeAt(2);
+   sparseParams.blockSize = sparseBlockSize;
+ }
  if (useOutputGate) {
    outputGateParams.gatePtr = outputGate->specialBuffer();
    outputGateParams.gateDtype = gqaRopeDtypeCode(outputGate->dataType());
@@ -10464,7 +10862,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, ropeParams, outputGateParams, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, outputGateParams, sparseParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -10490,7 +10888,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, ropeParams, outputGateParams, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, outputGateParams, sparseParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES);
    launchedMixedKv = true;
  }
@@ -10515,7 +10913,7 @@ void fusedGQADecodeCuda(
                           currentVStride2, currentVStride3,
                           oStride0, oStride1, oStride2, oStride3,
                           biasStride0, biasStride1, biasStride2, biasStride3,
-                          activeWriteCode, ropeParams, outputGateParams, kernelStatusDeviceWords(context)),
+                          activeWriteCode, ropeParams, outputGateParams, sparseParams, kernelStatusDeviceWords(context)),
                          SD_FLOAT_TYPES, SD_FLOAT_TYPES);
  }
 
@@ -10617,7 +11015,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
     const int fp8Format,
     // The device's kernel status record (execution/KernelStatusRecord.h)
     int32_t* __restrict__ status,
-    const int windowSize) {
+    const int windowSize,
+    const GqaSparseBlockParams sparseParams) {
   using AccT = typename FlashAccType<T>::type;
 
   // Legacy decode launches (seqQ <= 1) use blockIdx.x = batch * numQHeads + qHead. Multi-row windows (seqQ > 1) use
@@ -10750,13 +11149,42 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
   }
   __syncthreads();
 
-  for (LongType kvStart = minKV; kvStart < maxKV; kvStart += GQA_DECODE_TILE_SIZE_KV) {
-    const int tileSize = static_cast<int>(sd::math::sd_min<LongType>(GQA_DECODE_TILE_SIZE_KV, maxKV - kvStart));
+  // Round 185: Compact QSA sparse block decode (strict O(topK * C) at 32K..1M context!).
+  const int32_t* spRow = (sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0)
+      ? (sparseParams.blocks + (batchIdx * seqQ + queryIdx) * sparseParams.topK)
+      : nullptr;
+  const bool useSparseDecode = (spRow != nullptr && spRow[0] != -2);
+  const int spC = useSparseDecode ? sparseParams.blockSize : 1;
+  const LongType spSelToks = useSparseDecode ? (sparseParams.topK * static_cast<LongType>(spC)) : 0;
+  const LongType spTailStart = (useSparseDecode && queryPosition >= 0)
+      ? (((queryPosition + 1) / static_cast<LongType>(spC)) * static_cast<LongType>(spC))
+      : static_cast<LongType>(0);
+  const LongType spTailLen = (useSparseDecode && queryPosition >= spTailStart)
+      ? (queryPosition - spTailStart + 1)
+      : static_cast<LongType>(0);
+  const LongType spTotal = spSelToks + spTailLen;
+
+  auto mapKvIdx = [&](LongType base, int k) -> LongType {
+    if (!useSparseDecode) return base + k;
+    const LongType sIdx = base + k;
+    if (sIdx < spSelToks) {
+      const int32_t blk = spRow[sIdx / spC];
+      return (blk >= 0) ? (static_cast<LongType>(blk) * spC + (sIdx % spC)) : static_cast<LongType>(-1);
+    }
+    return spTailStart + (sIdx - spSelToks);
+  };
+
+  const LongType loopBegin = useSparseDecode ? static_cast<LongType>(0) : minKV;
+  const LongType loopEnd = useSparseDecode ? spTotal : maxKV;
+
+  for (LongType kvStart = loopBegin; kvStart < loopEnd; kvStart += GQA_DECODE_TILE_SIZE_KV) {
+    const int tileSize = static_cast<int>(sd::math::sd_min<LongType>(GQA_DECODE_TILE_SIZE_KV, loopEnd - kvStart));
 
     // Step 1: scores = Q.K * scale + bias, plus a per-thread max.
     AccT localMax = masked;
     for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
-      const AccT score = scoreAt(kvStart + k);
+      const LongType kvIdx = mapKvIdx(kvStart, k);
+      const AccT score = (kvIdx >= minKV && kvIdx < maxKV) ? scoreAt(kvIdx) : masked;
       sharedScores[k] = score;
       localMax = kernelspec::softmaxRowMax(softmax, localMax, score);
     }
@@ -10784,8 +11212,10 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
     for (int k = threadIdx.x; k < tileSize; k += blockDim.x) {
       const AccT weight = kernelspec::softmaxWeight(softmax, sharedScores[k], globalMax);
       localSum += weight;
-      const LongType kvIdx = kvStart + k;
-      if (kvIdx == ownRow) {
+      const LongType kvIdx = mapKvIdx(kvStart, k);
+      if (kvIdx < minKV || kvIdx >= maxKV) {
+        sharedScores[k] = static_cast<AccT>(0);
+      } else if (kvIdx == ownRow) {
         sharedScores[k] = weight;
       } else {
         const float vRowScale = int8KvRowScale(
@@ -10825,7 +11255,8 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
     for (LongType d = threadIdx.x; d < headDim; d += blockDim.x) {
       AccT acc = static_cast<AccT>(0);
       for (int k = 0; k < tileSize; k++) {
-        const LongType kvIdx = kvStart + k;
+        const LongType kvIdx = mapKvIdx(kvStart, k);
+        if (kvIdx < minKV || kvIdx >= maxKV) continue;
         const AccT value = kvIdx == ownRow
                                ? static_cast<AccT>(currentVBase[queryIdx * currentVStride1 + d * currentVStride3])
                            : fp8Format == ops::helpers::KV_RESOLVED_INT4
@@ -11739,6 +12170,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     const LongType biasStride0, const LongType biasStride1,
     const LongType biasStride2, const LongType biasStride3,
     const int fp8Format,
+    const GqaSparseBlockParams sparseParams,
     int32_t* __restrict__ status) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(HAVE_ZLUDA)
   constexpr bool normalizeBeforePv = FlashNormalizeBeforePv<T>::value;
@@ -11829,6 +12261,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
   uint16_t* sK = kStageQInSmem ? (sQ + BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
   uint16_t* sV = kSeparateKv ? (sK + BKV * PADDED_DIM) : sK;
+  uint32_t* sTileBitmap = reinterpret_cast<uint32_t*>(sV + BKV * PADDED_DIM);
   const int ldMatIdx = lane >> 3;
   const int ldRowInMat = lane & 7;
 
@@ -11886,7 +12319,144 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   const bool fullBlockQ = (qTileStart + BQ) <= seqQ;
   const LongType firstQPos = cacheWindow.queryPosition(firstValidQ);
 
-  for (LongType kvStart = blockMinKV; kvStart < blockMaxKV; kvStart += BKV) {
+  // Round 185: Compact QSA sparse block iteration via 1 KB CTA tile bitmap + __shared__ cursor state
+  // (keeps ALL sparse loop metadata out of live registers so D=256 WARPS=8 stays 100% STACK:0!).
+  // Thread 0 exclusively owns cursor state (sSpNextWin/sSpWordIdx/sSpWordBits) and publishes
+  // immutable-between-barriers sSpAction (0=DONE, 1=FILL_WINDOW, 2=HAVE_TILE) + broadcast fields
+  // before __syncthreads() so every CTA barrier is 100% race-free and uniform across all warps.
+  const bool hasSparseInput = (sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0);
+  const int tileQRowsAll = static_cast<int>(min(static_cast<LongType>(BQ), seqQ - qTileStart));
+  __shared__ int sAnySparseRow;
+  __shared__ LongType sSpNextWin;
+  __shared__ LongType sSpCurWin;
+  __shared__ LongType sSpWinEnd;
+  __shared__ LongType sSpKvStart;
+  __shared__ int sSpWinWords;
+  __shared__ int sSpWordIdx;
+  __shared__ uint32_t sSpWordBits;
+  __shared__ int sSpAction;
+  __shared__ int32_t sSpPtr[BQ];
+  if (hasSparseInput) {
+    if (threadIdx.x == 0) {
+      sAnySparseRow = 0;
+      sSpNextWin = 0;
+      sSpCurWin = 0;
+      sSpWinEnd = 0;
+      sSpWinWords = 0;
+      sSpWordIdx = 0;
+      sSpWordBits = 0u;
+      sSpAction = 0;
+    }
+    for (int qr = static_cast<int>(threadIdx.x); qr < BQ; qr += THREADS) {
+      sSpPtr[qr] = 0;
+    }
+    __syncthreads();
+    for (int qr = static_cast<int>(threadIdx.x); qr < tileQRowsAll; qr += THREADS) {
+      const LongType qIdx = qTileStart + qr;
+      if (sparseParams.blocks[(batchIdx * seqQ + qIdx) * sparseParams.topK] != -2) {
+        sAnySparseRow = 1;
+      }
+    }
+    __syncthreads();
+  }
+  const bool activeSparse = hasSparseInput && (sAnySparseRow != 0);
+
+  LongType kvStart = blockMinKV;
+  while (true) {
+    if (activeSparse) {
+      const LongType totalKvTiles = (blockMaxKV > blockMinKV) ? ((blockMaxKV - blockMinKV + BKV - 1) / BKV) : 0;
+      while (true) {
+        if (threadIdx.x == 0) {
+          uint32_t wb = sSpWordBits;
+          while (wb == 0u && sSpWordIdx < sSpWinWords) {
+            wb = sTileBitmap[sSpWordIdx++];
+          }
+          if (wb != 0u) {
+            const int bit = __ffs(wb) - 1;
+            sSpWordBits = wb & (wb - 1u);
+            const LongType relTile = sSpCurWin + static_cast<LongType>(sSpWordIdx - 1) * 32LL + bit;
+            sSpKvStart = blockMinKV + relTile * BKV;
+            sSpAction = 2;
+          } else if (sSpNextWin < totalKvTiles) {
+            sSpCurWin = sSpNextWin;
+            const LongType winCand = sSpCurWin + static_cast<LongType>(GQA_SPARSE_BITMAP_WORDS) * static_cast<LongType>(32);
+            const LongType winEndTile = (winCand < totalKvTiles) ? winCand : totalKvTiles;
+            sSpNextWin = winEndTile;
+            sSpWinEnd = winEndTile;
+            sSpWinWords = static_cast<int>((winEndTile - sSpCurWin + 31LL) / 32LL);
+            sSpWordIdx = 0;
+            sSpWordBits = 0u;
+            sSpAction = 1;
+          } else {
+            sSpWordBits = 0u;
+            sSpKvStart = -1;
+            sSpAction = 0;
+          }
+        }
+        __syncthreads();
+        const int action = sSpAction;
+        if (action == 2) {
+          kvStart = sSpKvStart;
+          break;
+        }
+        if (action == 0) {
+          kvStart = -1;
+          break;
+        }
+        const LongType curWin = sSpCurWin;
+        const LongType winEndTile = sSpWinEnd;
+        const int winWords = sSpWinWords;
+        const LongType spTopK = sparseParams.topK;
+        const int spBlockSize = sparseParams.blockSize;
+        for (int w = static_cast<int>(threadIdx.x); w < winWords; w += THREADS) {
+          sTileBitmap[w] = 0u;
+        }
+        __syncthreads();
+        const LongType totalChecks = static_cast<LongType>(tileQRowsAll) * spTopK;
+        for (LongType idx = static_cast<LongType>(threadIdx.x); idx < totalChecks; idx += THREADS) {
+          const int qr = static_cast<int>(idx / spTopK);
+          const LongType j = idx - static_cast<LongType>(qr) * spTopK;
+          const LongType qIdx = qTileStart + qr;
+          const int32_t* qSpRow = sparseParams.blocks + (batchIdx * seqQ + qIdx) * spTopK;
+          if (qSpRow[0] == -2) continue;
+          const int32_t blk = qSpRow[j];
+          if (blk < 0) continue;
+          const LongType kvLo = static_cast<LongType>(blk) * spBlockSize;
+          const LongType kvHi = kvLo + spBlockSize - 1;
+          if (kvHi < blockMinKV || kvLo >= blockMaxKV) continue;
+          const LongType tLo = (max(kvLo, blockMinKV) - blockMinKV) / BKV;
+          const LongType tHi = (min(kvHi, blockMaxKV - 1) - blockMinKV) / BKV;
+          for (LongType t = tLo; t <= tHi; ++t) {
+            if (t >= curWin && t < winEndTile) {
+              const int rel = static_cast<int>(t - curWin);
+              atomicOr(&sTileBitmap[rel >> 5], 1u << (rel & 31));
+            }
+          }
+        }
+        for (int qr = static_cast<int>(threadIdx.x); qr < tileQRowsAll; qr += THREADS) {
+          const LongType qIdx = qTileStart + qr;
+          const LongType qPos = cacheWindow.queryPosition(qIdx);
+          if (qPos < blockMinKV) continue;
+          const int32_t* qSpRow = sparseParams.blocks + (batchIdx * seqQ + qIdx) * spTopK;
+          const LongType kvLo = (qSpRow[0] == -2)
+              ? blockMinKV
+              : max(blockMinKV, ((qPos + 1) / spBlockSize) * spBlockSize);
+          const LongType kvHi = min(qPos, blockMaxKV - 1);
+          if (kvLo <= kvHi) {
+            const LongType tLo = max(curWin, (kvLo - blockMinKV) / BKV);
+            const LongType tHi = min(winEndTile - 1, (kvHi - blockMinKV) / BKV);
+            for (LongType t = tLo; t <= tHi; ++t) {
+              const int rel = static_cast<int>(t - curWin);
+              atomicOr(&sTileBitmap[rel >> 5], 1u << (rel & 31));
+            }
+          }
+        }
+        __syncthreads();
+      }
+      if (kvStart < 0 || kvStart >= blockMaxKV) break;
+    } else {
+      if (kvStart >= blockMaxKV) break;
+    }
     const int tileSize = static_cast<int>(min(static_cast<LongType>(BKV), blockMaxKV - kvStart));
 
     // Round 184: Skip all-masked KV tiles (e.g. Qwen4 QSA topK=2048 masks 94%-99% of KV tiles at 32K..1M)
@@ -11909,7 +12479,10 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
           }
         }
       }
-      if (!__syncthreads_or(anyActive)) continue;
+      if (!__syncthreads_or(anyActive)) {
+        if (!activeSparse) kvStart += BKV;
+        continue;
+      }
     }
 
     bool usedAsync = stageGqaMmaQuantRowsSwizzled<T, UseBf16, PADDED_DIM, BKV, THREADS>(
@@ -11986,7 +12559,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         fullBlockQ && (tileSize == BKV) && (kvStart + BKV <= writtenKV) &&
         (!isCausal || kvStart + BKV - 1 <= firstQPos) &&
         (windowSize <= 0 || kvStart > firstQPos - windowSize) &&
-        attnBias == nullptr;
+        attnBias == nullptr && !activeSparse;
 
     float tileMax0 = masked;
     float tileMax1 = masked;
@@ -12009,6 +12582,73 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
           ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + q0 * biasStride2) : nullptr;
       const B* biasRow1 = (validQ1 && attnBias != nullptr)
           ? (attnBias + batchIdx * biasStride0 + qHead * biasStride1 + q1 * biasStride2) : nullptr;
+      const LongType spTopK = sparseParams.topK;
+      const int spBlockSize = sparseParams.blockSize;
+      const LongType spBlkStart = activeSparse ? (kvStart / spBlockSize) : 0;
+      const LongType spBlkEnd = activeSparse ? ((kvStart + tileSize - 1) / spBlockSize) : 0;
+      const int qr0 = warpId * 16 + groupID;
+      const int qr1 = qr0 + 8;
+      const LongType spTailStart0 = (activeSparse && validQ0 && qPos0 >= 0) ? (((qPos0 + 1) / spBlockSize) * spBlockSize) : 0;
+      const LongType spTailStart1 = (activeSparse && validQ1 && qPos1 >= 0) ? (((qPos1 + 1) / spBlockSize) * spBlockSize) : 0;
+      uint64_t spMask0 = ~0ULL;
+      uint64_t spMask1 = ~0ULL;
+      if (activeSparse) {
+        uint32_t m0Lo = 0xFFFFFFFFu, m0Hi = 0xFFFFFFFFu;
+        uint32_t m1Lo = 0xFFFFFFFFu, m1Hi = 0xFFFFFFFFu;
+        if (tid == 0) {
+          if (validQ0) {
+            const int32_t* spRow0 = sparseParams.blocks + (batchIdx * seqQ + q0) * spTopK;
+            if (spRow0[0] != -2) {
+              int32_t ptr = sSpPtr[qr0];
+              while (ptr < spTopK) {
+                const int32_t b = spRow0[ptr];
+                if (b < 0 || static_cast<LongType>(b) >= spBlkStart) break;
+                ++ptr;
+              }
+              uint64_t m = 0ULL;
+              int32_t nextPtr = ptr;
+              for (int32_t p = ptr; p < spTopK; ++p) {
+                const int32_t b = spRow0[p];
+                if (b < 0 || static_cast<LongType>(b) > spBlkEnd) break;
+                m |= (1ULL << static_cast<unsigned int>(static_cast<LongType>(b) - spBlkStart));
+                if (static_cast<LongType>(b) < spBlkEnd) nextPtr = p + 1;
+              }
+              sSpPtr[qr0] = nextPtr;
+              m0Lo = static_cast<uint32_t>(m & 0xFFFFFFFFu);
+              m0Hi = static_cast<uint32_t>(m >> 32);
+            }
+          }
+          if (validQ1) {
+            const int32_t* spRow1 = sparseParams.blocks + (batchIdx * seqQ + q1) * spTopK;
+            if (spRow1[0] != -2) {
+              int32_t ptr = sSpPtr[qr1];
+              while (ptr < spTopK) {
+                const int32_t b = spRow1[ptr];
+                if (b < 0 || static_cast<LongType>(b) >= spBlkStart) break;
+                ++ptr;
+              }
+              uint64_t m = 0ULL;
+              int32_t nextPtr = ptr;
+              for (int32_t p = ptr; p < spTopK; ++p) {
+                const int32_t b = spRow1[p];
+                if (b < 0 || static_cast<LongType>(b) > spBlkEnd) break;
+                m |= (1ULL << static_cast<unsigned int>(static_cast<LongType>(b) - spBlkStart));
+                if (static_cast<LongType>(b) < spBlkEnd) nextPtr = p + 1;
+              }
+              sSpPtr[qr1] = nextPtr;
+              m1Lo = static_cast<uint32_t>(m & 0xFFFFFFFFu);
+              m1Hi = static_cast<uint32_t>(m >> 32);
+            }
+          }
+        }
+        const int srcLane = groupID * 4;
+        m0Lo = __shfl_sync(0xffffffffu, m0Lo, srcLane);
+        m0Hi = __shfl_sync(0xffffffffu, m0Hi, srcLane);
+        m1Lo = __shfl_sync(0xffffffffu, m1Lo, srcLane);
+        m1Hi = __shfl_sync(0xffffffffu, m1Hi, srcLane);
+        spMask0 = (static_cast<uint64_t>(m0Hi) << 32) | static_cast<uint64_t>(m0Lo);
+        spMask1 = (static_cast<uint64_t>(m1Hi) << 32) | static_cast<uint64_t>(m1Lo);
+      }
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; ++nt) {
         const int col0 = nt * 8 + tid * 2;
@@ -12017,7 +12657,13 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         const LongType kv1 = kvStart + col1;
         const bool inTile0 = (col0 < tileSize) && (kv0 < writtenKV);
         const bool inTile1 = (col1 < tileSize) && (kv1 < writtenKV);
-        if (validQ0 && inTile0 && !flashWindowKeyExcluded(qPos0, kv0, isCausal, windowSize)) {
+        const unsigned int blkOff0 = activeSparse ? static_cast<unsigned int>(kv0 / spBlockSize - spBlkStart) : 0u;
+        const unsigned int blkOff1 = activeSparse ? static_cast<unsigned int>(kv1 / spBlockSize - spBlkStart) : 0u;
+        const bool spKeep00 = !activeSparse || (((spMask0 >> blkOff0) & 1ULL) != 0ULL) || (kv0 >= spTailStart0 && kv0 <= qPos0);
+        const bool spKeep01 = !activeSparse || (((spMask0 >> blkOff1) & 1ULL) != 0ULL) || (kv1 >= spTailStart0 && kv1 <= qPos0);
+        const bool spKeep10 = !activeSparse || (((spMask1 >> blkOff0) & 1ULL) != 0ULL) || (kv0 >= spTailStart1 && kv0 <= qPos1);
+        const bool spKeep11 = !activeSparse || (((spMask1 >> blkOff1) & 1ULL) != 0ULL) || (kv1 >= spTailStart1 && kv1 <= qPos1);
+        if (validQ0 && inTile0 && spKeep00 && !flashWindowKeyExcluded(qPos0, kv0, isCausal, windowSize)) {
           float sc = sAcc[nt][0] * scaleF;
           if (biasRow0 != nullptr) sc += static_cast<float>(biasRow0[kv0 * biasStride3]);
           sAcc[nt][0] = sc;
@@ -12025,7 +12671,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         } else {
           sAcc[nt][0] = masked;
         }
-        if (validQ0 && inTile1 && !flashWindowKeyExcluded(qPos0, kv1, isCausal, windowSize)) {
+        if (validQ0 && inTile1 && spKeep01 && !flashWindowKeyExcluded(qPos0, kv1, isCausal, windowSize)) {
           float sc = sAcc[nt][1] * scaleF;
           if (biasRow0 != nullptr) sc += static_cast<float>(biasRow0[kv1 * biasStride3]);
           sAcc[nt][1] = sc;
@@ -12033,7 +12679,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         } else {
           sAcc[nt][1] = masked;
         }
-        if (validQ1 && inTile0 && !flashWindowKeyExcluded(qPos1, kv0, isCausal, windowSize)) {
+        if (validQ1 && inTile0 && spKeep10 && !flashWindowKeyExcluded(qPos1, kv0, isCausal, windowSize)) {
           float sc = sAcc[nt][2] * scaleF;
           if (biasRow1 != nullptr) sc += static_cast<float>(biasRow1[kv0 * biasStride3]);
           sAcc[nt][2] = sc;
@@ -12041,7 +12687,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
         } else {
           sAcc[nt][2] = masked;
         }
-        if (validQ1 && inTile1 && !flashWindowKeyExcluded(qPos1, kv1, isCausal, windowSize)) {
+        if (validQ1 && inTile1 && spKeep11 && !flashWindowKeyExcluded(qPos1, kv1, isCausal, windowSize)) {
           float sc = sAcc[nt][3] * scaleF;
           if (biasRow1 != nullptr) sc += static_cast<float>(biasRow1[kv1 * biasStride3]);
           sAcc[nt][3] = sc;
@@ -12175,6 +12821,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       }
     }
     __syncthreads();
+    if (!activeSparse) kvStart += BKV;
   }
 
   T* O0 = validQ0 ? (output + batchIdx * oStride0 + q0 * oStride1 + qHead * oStride2) : nullptr;
@@ -12223,7 +12870,7 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
   (void)currentVStride0; (void)currentVStride1; (void)currentVStride2; (void)currentVStride3;
   (void)oStride0; (void)oStride1; (void)oStride2; (void)oStride3;
   (void)biasStride0; (void)biasStride1; (void)biasStride2; (void)biasStride3;
-  (void)fp8Format; (void)status;
+  (void)fp8Format; (void)sparseParams; (void)status;
 #endif
 }
 
@@ -12247,19 +12894,23 @@ static void launchFusedGQAPrefillQuantisedMma(
     LongType currentVStride0, LongType currentVStride1, LongType currentVStride2, LongType currentVStride3,
     LongType oStride0, LongType oStride1, LongType oStride2, LongType oStride3,
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
-    int fp8Format, int32_t* status) {
+    int fp8Format, GqaSparseBlockParams sparseParams, int32_t* status) {
   auto* kernelFn = fusedGQAPrefillQuantisedMmaKernel<T, B, UseBf16, D_TILES, BKV, MinBlocksPerSm, WARPS>;
-  if (prefillSmem > 49152) {
+  const size_t totalSmem = prefillSmem +
+      ((sparseParams.blocks != nullptr && sparseParams.topK > 0 && sparseParams.blockSize > 0)
+           ? (static_cast<size_t>(GQA_SPARSE_BITMAP_WORDS) * sizeof(uint32_t))
+           : 0u);
+  if (totalSmem > 45056) {
     static size_t configuredSmem[16] = {};
     int dev = 0;
-    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && configuredSmem[dev] < prefillSmem) {
+    if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 16 && configuredSmem[dev] < totalSmem) {
       if (cudaFuncSetAttribute(kernelFn, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                               static_cast<int>(prefillSmem)) == cudaSuccess) {
-        configuredSmem[dev] = prefillSmem;
+                               static_cast<int>(totalSmem)) == cudaSuccess) {
+        configuredSmem[dev] = totalSmem;
       }
     }
   }
-  kernelFn<<<prefillGrid, WARPS * WARP_SIZE, prefillSmem, *stream>>>(
+  kernelFn<<<prefillGrid, WARPS * WARP_SIZE, totalSmem, *stream>>>(
       query, keyCache, keyScales, valueCache, valueScales,
       currentKeyWindow, currentValueWindow, currentKvPosition, currentSeq,
       attnBias, output, batch, seqQ, seqKV, numQHeads, numKvHeads, headDim, headsPerKvHead,
@@ -12273,7 +12924,7 @@ static void launchFusedGQAPrefillQuantisedMma(
       currentVStride0, currentVStride1, currentVStride2, currentVStride3,
       oStride0, oStride1, oStride2, oStride3,
       biasStride0, biasStride1, biasStride2, biasStride3,
-      fp8Format, status);
+      fp8Format, sparseParams, status);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -12300,7 +12951,8 @@ static void fusedGQADecodeQuantisedLauncher(
     LongType biasStride0, LongType biasStride1, LongType biasStride2, LongType biasStride3,
     LongType scoresStride0, LongType scoresStride1, LongType scoresStride2, LongType scoresStride3,
     LongType logitsStride0, LongType logitsStride1, LongType logitsStride2, LongType logitsStride3,
-    const int fp8Format, int32_t* status, const int windowSize) {
+    const int fp8Format, int32_t* status, const int windowSize,
+    const GqaSparseBlockParams sparseParams) {
   using AccT = typename FlashAccType<T>::type;
 
   // High-throughput Tensor Core MMA prefill fast path for FP8 E4M3/E5M2 and INT8 KV caches (seqQ >= 16, sm_80+).
@@ -12355,7 +13007,7 @@ static void fusedGQADecodeQuantisedLauncher(
               currentVStride0, currentVStride1, currentVStride2, currentVStride3,
               oStride0, oStride1, oStride2, oStride3,
               biasStride0, biasStride1, biasStride2, biasStride3,
-              fp8Format, status);
+              fp8Format, sparseParams, status);
         };
         if (headDim == 64) {
           launchMma(std::integral_constant<int, 4>{}, std::integral_constant<int, 64>{},
@@ -12381,7 +13033,7 @@ static void fusedGQADecodeQuantisedLauncher(
     const bool shapeSupported =
         ((headDim == 64 || headDim == 128) && headsPerKvHead >= 1 && headsPerKvHead <= 8) ||
         (headDim == 256 && headsPerKvHead >= 1 && headsPerKvHead <= 4);
-    if (seqQ == 1 && vAttentionScores == nullptr && vAttentionLogits == nullptr &&
+    if (sparseParams.blocks == nullptr && seqQ == 1 && vAttentionScores == nullptr && vAttentionLogits == nullptr &&
         fp8Format != ops::helpers::KV_RESOLVED_INT4 &&
         shapeSupported && (numQHeads % headsPerKvHead) == 0 &&
         numKvHeads > 0 && numKvHeads <= 65535 && batch > 0 && batch <= 65535 &&
@@ -12507,7 +13159,7 @@ static void fusedGQADecodeQuantisedLauncher(
       biasStride0, biasStride1, biasStride2, biasStride3,
       scoresStride0, scoresStride1, scoresStride2, scoresStride3,
       logitsStride0, logitsStride1, logitsStride2, logitsStride3,
-      fp8Format, status, windowSize);
+      fp8Format, status, windowSize, sparseParams);
   if (!DebugHelper::streamIsBeingCaptured(const_cast<cudaStream_t*>(stream))) {
     DebugHelper::checkGlobalErrorCode("fusedGQADecodeQuantised failed");
   }
@@ -12533,7 +13185,9 @@ void fusedGQADecodeQuantisedCuda(
     NDArray* attentionLogits,
     int quantFormat,
     bool isCausal,
-    int windowSize) {
+    int windowSize,
+    NDArray* sparseBlockIndices,
+    int sparseBlockSize) {
 
   // KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the FP8 format whose bytes the caches hold; an unknown format throws
   // rather than being read as INT8.
@@ -12708,10 +13362,26 @@ void fusedGQADecodeQuantisedCuda(
     inputs.push_back(currentValueWindow);
   }
   if (hasBias) inputs.push_back(attentionBias);
+  GqaSparseBlockParams sparseParams{};
+  const bool useSparseBlocks =
+      (sparseBlockIndices != nullptr && !sparseBlockIndices->isEmpty() &&
+       sparseBlockIndices->dataType() == DataType::INT32 && sparseBlockIndices->rankOf() == 3 &&
+       sparseBlockSize > 0);
+  if (useSparseBlocks) {
+    if (sparseBlockIndices->sizeAt(0) != batch || sparseBlockIndices->sizeAt(1) != seqQ) {
+      THROW_EXCEPTION("fusedGQADecodeQuantisedCuda: sparseBlockIndices must be INT32 [batch, seqQ, topK]");
+    }
+    inputs.push_back(sparseBlockIndices);
+  }
   std::vector<NDArray*> outputs = {output};
   if (scoresOut != nullptr) outputs.push_back(scoresOut);
   if (logitsOut != nullptr) outputs.push_back(logitsOut);
   NDArray::prepareSpecialUse(outputs, inputs);
+  if (useSparseBlocks) {
+    sparseParams.blocks = reinterpret_cast<const int32_t*>(sparseBlockIndices->specialBuffer());
+    sparseParams.topK = sparseBlockIndices->sizeAt(2);
+    sparseParams.blockSize = sparseBlockSize;
+  }
 
   const dim3 launchDims = getFusedGQADecodeDims(static_cast<int>(numQHeads), static_cast<int>(batch),
                                                 static_cast<int>(seqKV), static_cast<int>(headDim),
@@ -12748,7 +13418,7 @@ void fusedGQADecodeQuantisedCuda(
                          logitsOut != nullptr ? logitsOut->strideAt(1) : 0,
                          logitsOut != nullptr ? logitsOut->strideAt(2) : 0,
                          logitsOut != nullptr ? logitsOut->strideAt(3) : 0,
-                         fp8Format, kernelStatusDeviceWords(context), windowSize),
+                         fp8Format, kernelStatusDeviceWords(context), windowSize, sparseParams),
                         SD_FLOAT_TYPES, SD_FLOAT_TYPES);
 
   NDArray::registerSpecialUse(outputs, inputs);
