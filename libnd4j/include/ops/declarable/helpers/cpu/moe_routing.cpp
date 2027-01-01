@@ -1160,7 +1160,8 @@ static inline float dsaDotF32_(const float* q, const float* k, LongType n) {
     float sum = vaddvq_f32(vaddq_f32(a0, a1));
     for (; d < n; ++d) sum += q[d] * k[d];
     return sum;
-#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#else
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     static const bool hasAvx2Fma = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
     if (hasAvx2Fma) return dsaDotF32Avx2_(q, k, n);
 #endif
@@ -1175,6 +1176,7 @@ static inline float dsaDotF32_(const float* q, const float* k, LongType n) {
     float sum = (s0 + s1) + (s2 + s3);
     for (; d < n; ++d) sum += q[d] * k[d];
     return sum;
+#endif
 }
 
 static inline void dsaDotF32x4_(const float* q, const float* k0, const float* k1,
@@ -1208,7 +1210,8 @@ static inline void dsaDotF32x4_(const float* q, const float* k0, const float* k1
     out[2] = s2;
     out[3] = s3;
     return;
-#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+#else
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     static const bool hasAvx2Fma = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"));
     if (hasAvx2Fma) {
         dsaDotF32x4Avx2_(q, k0, k1, k2, k3, n, out);
@@ -1227,6 +1230,7 @@ static inline void dsaDotF32x4_(const float* q, const float* k0, const float* k1
     out[1] = s1;
     out[2] = s2;
     out[3] = s3;
+#endif
 }
 
 //////////////////////////////////////////////////////////////////////////////
