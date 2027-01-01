@@ -93,13 +93,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp -Pcpu \
-            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native,nd4j/nd4j-tokenizers/tokenizers-native \
+          mvn -B -ntp -Pcpu,tokenizers-native,sdx,sdx-native \
+            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx,nd4j/nd4j-tokenizers/tokenizers-native \
             -am install -DskipTests -Dmaven.javadoc.skip=true \
-            -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true
-          mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
-          mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
-            -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true
+            -Dlibtokenizers.cpu.compile.skip=true \
+            -Djavacpp.compiler.skip=true
           # Pure-Java unit tests do not load native shared libraries; satisfy the
           # platform-classifier coordinates declared for GraalVM AOT packaging.
           STUB_JAR="${RUNNER_TEMP}/empty-native-stub.jar"
