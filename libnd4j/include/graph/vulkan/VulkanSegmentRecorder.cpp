@@ -3246,11 +3246,12 @@ bool canonicalizeRuntimeExtentsCarrier(
     }
   } else {
     for (kernelspec::SlotOperand& input : candidate.inputs) {
-      canonicalizeRuntimeExtentOperand(input);
       if (dispatch.kind == kernelspec::RowProgramKind::SCATTER_INDEX) {
+        canonicalizeRuntimeExtentOperand(input);
         input.values.clear();
         input.valuesKeyed = false;
       } else if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+        canonicalizeRuntimeExtentOperand(input);
         input.values.clear();
       }
     }
@@ -3530,6 +3531,13 @@ bool canonicalizeRuntimeExtentsCarrier(
       return false;
     }
   }
+  if (dispatch.kind == kernelspec::RowProgramKind::MAP && dispatch.mapReadsShapeTableExtents) {
+    if (!checkDispatch.map.admitted() || !checkDispatch.mapReadsShapeTableExtents ||
+        checkDispatch.map.invocation.spec != dispatch.map.invocation.spec ||
+        checkDispatch.map.invocation.scalars != dispatch.map.invocation.scalars) {
+      return false;
+    }
+  }
   for (size_t r = 0; r < dispatch.runtimeState.size(); ++r) {
     if (checkDispatch.runtimeState[r].type != dispatch.runtimeState[r].type ||
         checkDispatch.runtimeState[r].shape != dispatch.runtimeState[r].shape) {
@@ -3631,8 +3639,8 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
   if (allMap) {
     for (kernelspec::SlotDescriptor& member : candidateMembers) {
       for (kernelspec::SlotOperand& input : member.inputs) {
-        canonicalizeRuntimeExtentOperand(input);
         if (!input.valuesKeyed && input.inputRole == ::sd::ops::InputRole::DATA) {
+          canonicalizeRuntimeExtentOperand(input);
           input.values.clear();
         }
       }
@@ -3890,6 +3898,14 @@ bool canonicalizeRuntimeExtentsRangeCarrier(
         check.mapReadsShapeTableExtents != carriedDispatches[m].mapReadsShapeTableExtents ||
         check.runtimeState.size() != carriedDispatches[m].runtimeState.size()) {
       return false;
+    }
+    if (carriedDispatches[m].kind == kernelspec::RowProgramKind::MAP &&
+        carriedDispatches[m].mapReadsShapeTableExtents) {
+      if (!check.map.admitted() ||
+          check.map.invocation.spec != carriedDispatches[m].map.invocation.spec ||
+          check.map.invocation.scalars != carriedDispatches[m].map.invocation.scalars) {
+        return false;
+      }
     }
     for (size_t r = 0; r < check.runtimeState.size(); ++r) {
       if (check.runtimeState[r].type != carriedDispatches[m].runtimeState[r].type ||

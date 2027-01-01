@@ -122,7 +122,10 @@ public class Sum extends BaseReduceSameOp {
         // dL/dIn = dL/dOut * dOut/dIn
         //        = dL/dOut * 1
         // But broadcast to shape of the input
-        return new SumBp(sameDiff, arg(), i_v1.get(0), keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new SumBp(sameDiff, arg(), i_v1.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new SumBp(sameDiff, arg(), i_v1.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 
 

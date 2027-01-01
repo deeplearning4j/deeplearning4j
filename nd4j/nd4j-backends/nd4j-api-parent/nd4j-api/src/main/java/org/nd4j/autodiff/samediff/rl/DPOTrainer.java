@@ -95,24 +95,20 @@ public class DPOTrainer extends RLAlignmentTrainer<DPOConfig> {
                 break;
 
             case RDPO:
-                // RDPO: same as DPO but with label smoothing
+                // RDPO: label-smoothed DPO using exact -log(sigmoid(x)) = softplus(-x)
                 double eps = config.getLabelSmoothing();
                 SDVariable scaled = rewardDiff.mul("_dpo_scaled", beta);
-                SDVariable sigm = sd.nn().sigmoid("_dpo_sigmoid", scaled);
-                SDVariable logSigm = sd.math().log("_dpo_log_sigmoid", sigm.add("_dpo_eps", 1e-10));
-                SDVariable negScaled = scaled.neg("_dpo_neg_scaled");
-                SDVariable negSigm = sd.nn().sigmoid("_dpo_neg_sigmoid", negScaled);
-                SDVariable negLogSigm = sd.math().log("_dpo_neg_log_sigmoid", negSigm.add("_dpo_neg_eps", 1e-10));
-                SDVariable smoothed = logSigm.mul("_dpo_main", 1.0 - eps)
-                        .add("_dpo_smooth", negLogSigm.mul("_dpo_smooth_term", eps));
-                loss = smoothed.neg("_dpo_neg").mean("_dpo_loss");
+                SDVariable negLogSigmPos = sd.nn().softplus("_dpo_softplus_pos", scaled.neg("_dpo_neg_scaled"));
+                SDVariable negLogSigmNeg = sd.nn().softplus("_dpo_softplus_neg", scaled);
+                loss = negLogSigmPos.mul("_dpo_main", 1.0 - eps)
+                        .add("_dpo_smooth", negLogSigmNeg.mul("_dpo_smooth_term", eps))
+                        .mean("_dpo_loss");
                 break;
 
             default: // STANDARD
+                // Exact -log(sigmoid(x)) = softplus(-x): avoids sigmoid saturation and FP16 eps underflow
                 SDVariable scaledReward = rewardDiff.mul("_dpo_scaled", beta);
-                SDVariable sigmoid = sd.nn().sigmoid("_dpo_sigmoid", scaledReward);
-                SDVariable logSigmoid = sd.math().log("_dpo_log_sigmoid", sigmoid.add("_dpo_eps", 1e-10));
-                loss = logSigmoid.neg("_dpo_neg").mean("_dpo_loss");
+                loss = sd.nn().softplus("_dpo_softplus", scaledReward.neg("_dpo_neg_scaled")).mean("_dpo_loss");
                 break;
         }
 

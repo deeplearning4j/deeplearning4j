@@ -83,6 +83,7 @@ public class DistillationTrainer {
     private boolean trainingInitialized = false;
     private List<String> trainableParams;
     private Map<String, GradientUpdater> updaters;
+    private Map<String, INDArray> masterWeights;
     private final Map<String, String> featurePlaceholderByTeacherVar = new LinkedHashMap<>();
     private final Map<String, String> attentionPlaceholderByTeacherVar = new LinkedHashMap<>();
     private final Map<String, String> featureTeacherByStudentVar = new LinkedHashMap<>();
@@ -152,20 +153,43 @@ public class DistillationTrainer {
         double lossValue = oag.getOutputs().get(KD_LOSS_VAR).meanNumber().doubleValue();
 
         // 5. Apply gradient clipping, updater, and device-synced weight updates
+        //    (using FP32 master weights for HALF/BFLOAT16 parameters)
         for (String paramName : trainableParams) {
             INDArray rawGrad = oag.getGradients().get(paramName);
             if (rawGrad == null) {
                 continue;
             }
-            INDArray gradCopy = rawGrad.dup();
+            INDArray paramArr = studentModel.getVariable(paramName).getArr();
+            if (paramArr == null) {
+                continue;
+            }
+            DataType paramDtype = paramArr.dataType();
+            DataType updaterDtype = SameDiff.resolveUpdaterDataType(paramDtype, null);
+            INDArray gradCopy = rawGrad.dataType() == updaterDtype ? rawGrad.dup() : rawGrad.castTo(updaterDtype);
             try {
                 clipGradientsInPlace(gradCopy);
                 GradientUpdater gu = updaters.get(paramName);
                 if (gu != null) {
                     gu.applyUpdater(gradCopy, totalSteps, totalEpochs);
                 }
-                INDArray paramArr = studentModel.getVariable(paramName).getArr();
-                paramArr.subi(gradCopy);
+                if (updaterDtype != paramDtype) {
+                    INDArray master = masterWeights.get(paramName);
+                    if (master == null || master.wasClosed()) {
+                        master = paramArr.castTo(updaterDtype);
+                        masterWeights.put(paramName, master);
+                    }
+                    master.subi(gradCopy);
+                    INDArray narrowed = master.castTo(paramDtype);
+                    try {
+                        paramArr.assign(narrowed);
+                    } finally {
+                        if (!narrowed.wasClosed()) {
+                            narrowed.close();
+                        }
+                    }
+                } else {
+                    paramArr.subi(gradCopy);
+                }
                 paramArr.syncToDevice();
             } finally {
                 if (!gradCopy.wasClosed()) {
@@ -236,13 +260,16 @@ public class DistillationTrainer {
             Preconditions.checkState(teacherLogitsSample != null,
                     "Teacher logit variable '%s' was not produced by teacherModel", config.getTeacherLogitVariable());
 
-            DataType dt = studentLogits.dataType() != null && studentLogits.dataType().isFPType()
+            DataType rawDt = studentLogits.dataType() != null && studentLogits.dataType().isFPType()
                     ? studentLogits.dataType() : DataType.FLOAT;
+            DataType dt = (rawDt == DataType.HALF || rawDt == DataType.BFLOAT16) ? DataType.FLOAT : rawDt;
+            SDVariable studentLogitsFp = studentLogits.dataType() == dt
+                    ? studentLogits : studentLogits.castTo("_kd_student_logits_fp", dt);
             long[] teacherPlaceholderShape = dynamicBatchShape(teacherLogitsSample.shape());
             SDVariable teacherLogitsPh = studentModel.placeHolder(KD_TEACHER_LOGITS_PLACEHOLDER, dt, teacherPlaceholderShape);
             SDVariable tempPh = studentModel.placeHolder(KD_TEMP_PLACEHOLDER, dt, 1L);
 
-            SDVariable scaledStudent = studentLogits.div("_kd_scaled_student_logits", tempPh);
+            SDVariable scaledStudent = studentLogitsFp.div("_kd_scaled_student_logits", tempPh);
             SDVariable scaledTeacher = teacherLogitsPh.div("_kd_scaled_teacher_logits", tempPh);
             SDVariable teacherProbs = studentModel.nn().softmax("_kd_teacher_probs", scaledTeacher, -1);
             SDVariable teacherLogProbs = studentModel.nn().logSoftmax("_kd_teacher_log_probs", scaledTeacher, -1);
@@ -356,19 +383,23 @@ public class DistillationTrainer {
             }
         }
 
-        // Initialize per-parameter updaters matching each parameter's DataType
+        // Initialize per-parameter updaters (FP32 state + master weights for HALF/BFLOAT16)
         updaters = new LinkedHashMap<>();
+        masterWeights = new LinkedHashMap<>();
         for (String paramName : trainableParams) {
             INDArray param = studentModel.getVariable(paramName).getArr();
             if (param == null) {
                 continue;
             }
-            DataType dt = param.dataType() != null && param.dataType().isFPType() ? param.dataType() : DataType.FLOAT;
+            DataType dt = SameDiff.resolveUpdaterDataType(param.dataType(), null);
             long stateSize = updaterConfig.stateSize(param.length());
             INDArray stateView = stateSize > 0
                     ? Nd4j.createUninitialized(dt, 1, stateSize)
                     : Nd4j.empty(dt);
             updaters.put(paramName, updaterConfig.instantiate(stateView, true));
+            if (dt != param.dataType()) {
+                masterWeights.put(paramName, param.castTo(dt));
+            }
         }
 
         // Mark student parameters mutable on studentModel (and recursively on gradFn)

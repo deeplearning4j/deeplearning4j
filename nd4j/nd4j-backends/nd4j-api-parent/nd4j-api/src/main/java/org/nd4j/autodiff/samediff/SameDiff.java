@@ -3113,6 +3113,25 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      *    step (forward + backward + optimizer + weight-update) executes inside a single
      *    DynamicShapePlan without a Java-C++ round-trip.
      */
+    /**
+     * Resolve the floating-point data type used for optimizer state and master-weight updates.
+     *
+     * <p>Low-precision parameters ({@code HALF} / {@code BFLOAT16}) must run optimizer state and
+     * update arithmetic in at least {@code FLOAT} (or {@code TrainingConfig#getMasterWeightDataType()}
+     * when configured to {@code FLOAT}/{@code DOUBLE}) so Adam/RMSProp epsilon ({@code 1e-8}) and
+     * squared gradients do not underflow to zero in FP16 and produce {@code NaN}.</p>
+     */
+    public static DataType resolveUpdaterDataType(DataType paramDataType, TrainingConfig config) {
+        if (paramDataType == DataType.HALF || paramDataType == DataType.BFLOAT16) {
+            DataType master = config != null ? config.getMasterWeightDataType() : null;
+            if (master == DataType.FLOAT || master == DataType.DOUBLE) {
+                return master;
+            }
+            return DataType.FLOAT;
+        }
+        return paramDataType != null && paramDataType.isFPType() ? paramDataType : DataType.FLOAT;
+    }
+
     protected void initializeTraining() {
         if (!initializedTraining) {
             if (trainingConfig == null) {
@@ -3126,30 +3145,32 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 }
 
                 INDArray arr = v.getVariable().getArr();
+                DataType updaterDtype = resolveUpdaterDataType(arr.dataType(), trainingConfig);
                 long stateSize = trainingConfig.getUpdater().stateSize(arr.length());
-                INDArray view = stateSize == 0 ? null : Nd4j.createUninitialized(arr.dataType(), 1, stateSize);
+                INDArray view = stateSize == 0 ? null : Nd4j.createUninitialized(updaterDtype, 1, stateSize);
                 GradientUpdater gu = trainingConfig.getUpdater().instantiate(view, false);
                 gu.setStateViewArray(view, arr.shape(), arr.ordering(), true);
                 updaterMap.put(v.getName(), gu);
             }
 
-            // Fuse updater ops into the grad graph.
-            // The grad SameDiff must already exist (created by createGradFunction()).
-            // This appends updater ops and weight-assign ops so the DSP plan includes them.
-            SameDiff gradSd = getFunction(GRAD_FN_KEY);
-            if (gradSd != null && !UpdaterOpsAppender.hasUpdaterOps(gradSd)) {
-                boolean minimize = trainingConfig.isMinimize();
-                UpdaterOpsAppender.AppendResult appendResult =
-                        UpdaterOpsAppender.appendUpdaterOps(gradSd, trainingConfig, updaterMap, 0, minimize);
-                // Store on both: the outer SD (for reference) and the grad SD (for TrainingSession access).
-                this.updaterFusionResult = appendResult;
-                gradSd.updaterFusionResult = appendResult;
-                log.info("DSP updater fusion: appended ops for {}/{} variables ({} skipped)",
-                        appendResult.varToWeightUpdatedOutput.size(), updaterMap.size(),
-                        appendResult.skippedVars.size());
-            } else if (gradSd == null) {
-                log.warn("Updater fusion: grad function not yet created; " +
-                         "call createGradFunction() before initializeTraining()");
+            // Fused updater ops inside gradSd are opt-in while TrainingSession applies updaters
+            // outside the plan (see TrainingSession.tryDspTrainingIteration). Skipping dead
+            // appendUpdaterOps by default avoids bloating gradSd with unused ops and state vars.
+            if (Boolean.getBoolean("org.nd4j.samediff.dsp.fusedUpdaters")) {
+                SameDiff gradSd = getFunction(GRAD_FN_KEY);
+                if (gradSd != null && !UpdaterOpsAppender.hasUpdaterOps(gradSd)) {
+                    boolean minimize = trainingConfig.isMinimize();
+                    UpdaterOpsAppender.AppendResult appendResult =
+                            UpdaterOpsAppender.appendUpdaterOps(gradSd, trainingConfig, updaterMap, 0, minimize);
+                    this.updaterFusionResult = appendResult;
+                    gradSd.updaterFusionResult = appendResult;
+                    log.info("DSP updater fusion: appended ops for {}/{} variables ({} skipped)",
+                            appendResult.varToWeightUpdatedOutput.size(), updaterMap.size(),
+                            appendResult.skippedVars.size());
+                } else if (gradSd == null) {
+                    log.warn("Updater fusion: grad function not yet created; " +
+                             "call createGradFunction() before initializeTraining()");
+                }
             }
 
             initializedTraining = true;
@@ -3172,8 +3193,9 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
                 if (arr == null) {
                     continue;
                 }
+                DataType updaterDtype = resolveUpdaterDataType(arr.dataType(), trainingConfig);
                 long stateSize = trainingConfig.getUpdater().stateSize(arr.length());
-                INDArray view = stateSize == 0 ? null : Nd4j.createUninitialized(arr.dataType(), 1, stateSize);
+                INDArray view = stateSize == 0 ? null : Nd4j.createUninitialized(updaterDtype, 1, stateSize);
                 GradientUpdater gu = trainingConfig.getUpdater().instantiate(view, false);
                 gu.setStateViewArray(view, arr.shape(), arr.ordering(), true);
                 updaterMap.put(v.getName(), gu);
@@ -5722,6 +5744,14 @@ public class SameDiff extends SDBaseOps implements AutoCloseable {
      */
     public DspHandle dsp() {
         return new DspHandle(this);
+    }
+
+    /**
+     * Returns a {@link DspHandle} targeting this model's training DSP session
+     * ({@link #getLastTrainingSession()}), even when an inference session also exists.
+     */
+    public DspHandle trainingDsp() {
+        return DspHandle.forTraining(this);
     }
 
     /**

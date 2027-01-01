@@ -95,6 +95,6 @@ public class MinBp extends BaseReductionBp {
         SDVariable mask = x.eq(minVal).castTo(x.dataType());
         SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(mask), true);
 
-        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

@@ -96,6 +96,6 @@ public class SquaredNormBp extends BaseReductionBp {
         SDVariable dLdx = u.mul(gradOExpanded).mul(2.0);
         SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(x).mul(2.0), true);
 
-        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

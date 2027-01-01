@@ -6223,13 +6223,14 @@ Status NativeDynamicShapePlan::execute(
       return Status::BAD_OUTPUT;
     }
 
+    if (hasControlFlow_ && slotIsDead_ != nullptr &&
+        slotIdx < slotIsDeadSize_ && slotIsDead_[slotIdx]) {
+      requestedOutputs[i] = nullptr;
+      continue;
+    }
+
     NDArray* outArr = outputSlots_[slotIdx];
     if (outArr == nullptr) {
-      if (hasControlFlow_ && slotIsDead_ != nullptr &&
-          slotIdx < slotIsDeadSize_ && slotIsDead_[slotIdx]) {
-        requestedOutputs[i] = nullptr;
-        continue;
-      }
       const char* message =
           "DSP output publication rejected: required output slot was not populated";
       sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(message);
@@ -7126,12 +7127,12 @@ Status NativeDynamicShapePlan::executeSteadyState(
           result = Status::BAD_OUTPUT;
           break;
         }
+        if (hasControlFlow_ && slotIsDead_ != nullptr &&
+            slotIdx < slotIsDeadSize_ && slotIsDead_[slotIdx]) {
+          requestedOutputs[i] = nullptr;
+          continue;
+        }
         if (outputSlots_[slotIdx] == nullptr) {
-          if (hasControlFlow_ && slotIsDead_ != nullptr &&
-              slotIdx < slotIsDeadSize_ && slotIsDead_[slotIdx]) {
-            requestedOutputs[i] = nullptr;
-            continue;
-          }
           sd::LaunchContext::defaultContext()->errorReference()->setErrorMessage(
               "DSP steady-state output publication rejected");
           DSP_DIAG(EXECUTE,

@@ -94,6 +94,6 @@ public class MaxBp extends BaseReductionBp {
         SDVariable mask = x.eq(maxVal).castTo(x.dataType());
         SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(mask), true);
 
-        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

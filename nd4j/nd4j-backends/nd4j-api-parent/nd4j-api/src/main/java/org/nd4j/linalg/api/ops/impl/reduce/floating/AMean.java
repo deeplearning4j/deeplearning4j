@@ -121,7 +121,10 @@ public class  AMean extends BaseReduceFloatOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         SDVariable sgn = sameDiff.math().sign(arg());
-        SDVariable meanBp = new MeanBp(sameDiff, sameDiff.math().abs(arg()), f1.get(0), false, dimensions).outputVariable();
-        return Collections.singletonList(sgn.mul(meanBp));
+        SDVariable absArg = sameDiff.math().abs(arg());
+        SDVariable meanBp = hasDynamicDimensions()
+                ? new MeanBp(sameDiff, absArg, f1.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new MeanBp(sameDiff, absArg, f1.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(sgn.mul(meanBp));
     }
 }

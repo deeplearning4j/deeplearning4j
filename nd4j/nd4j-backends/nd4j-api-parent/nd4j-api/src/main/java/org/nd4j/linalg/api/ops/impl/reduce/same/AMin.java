@@ -129,8 +129,11 @@ public class AMin extends BaseReduceSameOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         SDVariable sgn = sameDiff.math().sign(arg());
-        SDVariable minBp = new MinBp(sameDiff, sameDiff.math().abs(arg()), f1.get(0), false, dimensions).outputVariable();
-        return Collections.singletonList(sgn.mul(minBp));
+        SDVariable absArg = sameDiff.math().abs(arg());
+        SDVariable minBp = hasDynamicDimensions()
+                ? new MinBp(sameDiff, absArg, f1.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new MinBp(sameDiff, absArg, f1.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(sgn.mul(minBp));
     }
 
 

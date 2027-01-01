@@ -150,6 +150,19 @@ std::string reduceBpCountedExtent(const OperandExtentCall& call) {
   return std::string();
 }
 
+template <bool kKeepDimsDefault, bool kBiasCorrected>
+std::string reduceBpAxesInputCountedExtent(const OperandExtentCall& call) {
+  const std::string rejection = reduceBpAxesInputExtent(call);
+  if (!rejection.empty()) return rejection;
+  const LongType gradOLen = std::max<LongType>(1, OperandExtentCall::shapeLength(call.inputShapes[1]));
+  const LongType reducedCount = OperandExtentCall::shapeLength(call.inputShapes[0]) / gradOLen;
+  if (reducedCount > kExactFloatCount) return "a reduced extent past 2^24, which the FLOAT32 count does not hold exactly";
+  if (reduceBpFlags(call, kKeepDimsDefault).biasCorrected != kBiasCorrected)
+    return kBiasCorrected ? "an uncorrected call, which the uncorrected graph states"
+                          : "a bias-corrected call, which the bias-corrected graph states";
+  return std::string();
+}
+
 // Appends a CALL node writing its own scratch value and returns that value.
 RowValue appendNode(RowGraph& graph, const char* row, std::vector<RowValue> operands, std::vector<ArgBinding> iArgs = {},
                     std::vector<ArgBinding> tArgs = {}, std::vector<ArgBinding> bArgs = {}) {
@@ -201,12 +214,12 @@ ArgBinding dimsOfNode(RowValue node) {
 
 // N' as an exact FLOAT32 count in the keepDims shape: reduce_sum of FLOAT32 ones over R, less one when corrected.
 // Returns {N', FLOAT32 ones in the keepDims shape}.
-std::pair<RowValue, RowValue> appendReducedCount(RowGraph& graph, bool biasCorrected) {
+std::pair<RowValue, RowValue> appendReducedCount(RowGraph& graph, bool biasCorrected, bool axesInput = false) {
   const RowValue ones = appendNode(graph, "ones_as", {RowValue::input(0)});
   const RowValue onesF =
       appendNode(graph, "cast", {ones}, {ArgBinding::literal(static_cast<LongType>(DataType::FLOAT32))});
   const RowValue count =
-      appendNode(graph, "reduce_sum", {onesF}, {reduceBpAxes()}, {}, {ArgBinding::literalBoolArg(true)});
+      appendNode(graph, "reduce_sum", {onesF}, {reduceBpAxes(axesInput)}, {}, {ArgBinding::literalBoolArg(true)});
   const RowValue unit = appendNode(graph, "ones_as", {count});
   const RowValue counted = biasCorrected ? appendNode(graph, "subtract", {count, unit}) : count;
   return {counted, unit};
@@ -227,38 +240,48 @@ RowGraph buildReduceNorm2BpGraph(bool axesInput = false) {
 // reduce_variance_bp: (x - mean(x, R, keepDims)) * T(2.0f / N'), then * gradO. 2.0f / N' is native's float division
 // (a float over an integer N'), so it is formed in FLOAT32 from the exact count and converted to T as native's scalar
 // operand is.
-RowGraph buildReduceVarianceBpGraph(bool biasCorrected) {
-  RowGraph graph = reduceBpGraph("reduce_variance_bp");
-  const RowValue mean = appendNode(graph, "reduce_mean", {RowValue::input(0)}, {reduceBpAxes()}, {},
+RowGraph buildReduceVarianceBpGraph(bool biasCorrected, bool axesInput = false) {
+  RowGraph graph = reduceBpGraph("reduce_variance_bp", axesInput);
+  if (axesInput) graph.sampleInputShapes = {{2, 3, 4}, {1, 3, 1}, {2}};
+  const RowValue mean = appendNode(graph, "reduce_mean", {RowValue::input(0)}, {reduceBpAxes(axesInput)}, {},
                                    {ArgBinding::literalBoolArg(true)});
   const RowValue centered = appendNode(graph, "subtract", {RowValue::input(0), mean});
-  const std::pair<RowValue, RowValue> count = appendReducedCount(graph, biasCorrected);
+  const std::pair<RowValue, RowValue> count = appendReducedCount(graph, biasCorrected, axesInput);
   const RowValue two = appendNode(graph, "mul_scalar", {count.second}, {}, {ArgBinding::literal(2.0)});
   const RowValue scale = appendNode(graph, "divide", {two, count.first});
   const RowValue scaleT = appendNode(graph, "cast", {scale}, {ArgBinding::typeOfOutput(0)});
   const RowValue scaled = appendNode(graph, "multiply", {centered, scaleT});
   const RowValue gradO = appendNode(graph, "reshape", {RowValue::input(1)}, {dimsOfNode(mean)});
   appendOutput(graph, "multiply", {scaled, gradO});
-  graph.operandExtent = biasCorrected ? &reduceBpCountedExtent<true, true> : &reduceBpCountedExtent<true, false>;
+  graph.operandExtent = axesInput
+                            ? (biasCorrected ? &reduceBpAxesInputCountedExtent<true, true>
+                                             : &reduceBpAxesInputCountedExtent<true, false>)
+                            : (biasCorrected ? &reduceBpCountedExtent<true, true>
+                                             : &reduceBpCountedExtent<true, false>);
   return graph;
 }
 
 // reduce_stdev_bp: divide_no_nan(x - mean(x, R, keepDims), stdev(x, R, keepDims, biasCorrected) * T(N')), then * gradO.
 // native's `variance * NminusOne` converts the integer N' to T; the exact FLOAT32 count converted to T is that value.
-RowGraph buildReduceStdevBpGraph(bool biasCorrected) {
-  RowGraph graph = reduceBpGraph("reduce_stdev_bp");
+RowGraph buildReduceStdevBpGraph(bool biasCorrected, bool axesInput = false) {
+  RowGraph graph = reduceBpGraph("reduce_stdev_bp", axesInput);
   const ArgBinding keepDims = ArgBinding::literalBoolArg(true);
-  const RowValue mean = appendNode(graph, "reduce_mean", {RowValue::input(0)}, {reduceBpAxes()}, {}, {keepDims});
+  const RowValue mean =
+      appendNode(graph, "reduce_mean", {RowValue::input(0)}, {reduceBpAxes(axesInput)}, {}, {keepDims});
   const RowValue centered = appendNode(graph, "subtract", {RowValue::input(0), mean});
-  const RowValue deviation = appendNode(graph, "reduce_stdev", {RowValue::input(0)}, {reduceBpAxes()}, {},
+  const RowValue deviation = appendNode(graph, "reduce_stdev", {RowValue::input(0)}, {reduceBpAxes(axesInput)}, {},
                                         {keepDims, ArgBinding::literalBoolArg(biasCorrected)});
-  const std::pair<RowValue, RowValue> count = appendReducedCount(graph, biasCorrected);
+  const std::pair<RowValue, RowValue> count = appendReducedCount(graph, biasCorrected, axesInput);
   const RowValue countT = appendNode(graph, "cast", {count.first}, {ArgBinding::typeOfOutput(0)});
   const RowValue denominator = appendNode(graph, "multiply", {deviation, countT});
   const RowValue quotient = appendNode(graph, "divide_no_nan", {centered, denominator});
   const RowValue gradO = appendNode(graph, "reshape", {RowValue::input(1)}, {dimsOfNode(mean)});
   appendOutput(graph, "multiply", {quotient, gradO});
-  graph.operandExtent = biasCorrected ? &reduceBpCountedExtent<false, true> : &reduceBpCountedExtent<false, false>;
+  graph.operandExtent = axesInput
+                            ? (biasCorrected ? &reduceBpAxesInputCountedExtent<false, true>
+                                             : &reduceBpAxesInputCountedExtent<false, false>)
+                            : (biasCorrected ? &reduceBpCountedExtent<false, true>
+                                             : &reduceBpCountedExtent<false, false>);
   return graph;
 }
 
@@ -366,26 +389,33 @@ bool registerRBRows(std::string* err) {
 #endif
 #if NOT_EXCLUDED(OP_reduce_variance)
   {
-    static const RowGraph graph = buildReduceVarianceBpGraph(false);
+    static const RowGraph graph = buildReduceVarianceBpGraph(false, false);
     static const RowGraph corrected =
-        biasCorrectedAlternative(buildReduceVarianceBpGraph(true), {{2, 3, 4}, {1, 3, 1}}, 1.0);
+        biasCorrectedAlternative(buildReduceVarianceBpGraph(true, false), {{2, 3, 4}, {1, 3, 1}}, 1.0);
+    static const RowGraph axesGraph = buildReduceVarianceBpGraph(false, true);
+    static const RowGraph axesCorrected =
+        biasCorrectedAlternative(buildReduceVarianceBpGraph(true, true), {{2, 3, 4}, {1, 3, 1}, {2}}, 1.0);
     require(reduceBpRow("reduce_variance_bp", {{2, 3, 4}, {1, 3, 1}})
                 .notes("gradI = ((x - mean_R(x)) * T(2.0f / N')) * gradO, N' = N, or N - 1 when biasCorrected "
                        "(reduceVariance.cpp:120-189); the count is exact in FLOAT32 (N <= 2^24)")
                 .composite(&graph)
-                .compositeAlternatives({&corrected})
+                .compositeAlternatives({&corrected, &axesGraph, &axesCorrected})
                 .registerSpec(&rowErr));
   }
 #endif
 #if NOT_EXCLUDED(OP_reduce_stdev)
   {
-    static const RowGraph graph = buildReduceStdevBpGraph(false);
-    static const RowGraph corrected = biasCorrectedAlternative(buildReduceStdevBpGraph(true), {{2, 3, 4}, {3}}, 0.0);
+    static const RowGraph graph = buildReduceStdevBpGraph(false, false);
+    static const RowGraph corrected =
+        biasCorrectedAlternative(buildReduceStdevBpGraph(true, false), {{2, 3, 4}, {3}}, 0.0);
+    static const RowGraph axesGraph = buildReduceStdevBpGraph(false, true);
+    static const RowGraph axesCorrected =
+        biasCorrectedAlternative(buildReduceStdevBpGraph(true, true), {{2, 3, 4}, {3}, {2}}, 0.0);
     require(reduceBpRow("reduce_stdev_bp", {{2, 3, 4}, {3}})
                 .notes("gradI = divide_no_nan(x - mean_R(x), stdev_R(x) * T(N')) * gradO, N' = N, or N - 1 when "
                        "biasCorrected (reduceStDev.cpp:126-205); the count is exact in FLOAT32 (N <= 2^24)")
                 .composite(&graph)
-                .compositeAlternatives({&corrected})
+                .compositeAlternatives({&corrected, &axesGraph, &axesCorrected})
                 .registerSpec(&rowErr));
   }
 #endif

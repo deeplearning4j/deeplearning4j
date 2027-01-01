@@ -106,6 +106,6 @@ public class ProdBp extends BaseReductionBp {
         SDVariable dLdx = gradOExpanded.mul(throughPrefix.add(throughSuffix));
         SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(productOfOthers), true);
 
-        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

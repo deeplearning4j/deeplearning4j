@@ -93,6 +93,6 @@ public class Norm1Bp extends BaseReductionBp {
 
         SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(sameDiff.math().sign(x)), true);
 
-        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

@@ -28,6 +28,7 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
@@ -299,9 +300,19 @@ public class FusedRoPE extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradients) {
-        return Collections.singletonList(
-            new FusedRoPEBp(sameDiff, arg(0), gradients.get(0), ropeType, positionOffset, freqBase, freqScale, rotaryDims).outputVariable()
-        );
+        SDVariable gradIn = new FusedRoPEBp(
+                sameDiff, arg(0), gradients.get(0), ropeType, positionOffset, freqBase, freqScale, rotaryDims
+        ).outputVariable();
+        SDVariable[] inArgs = args();
+        if (inArgs.length <= 1) {
+            return Collections.singletonList(gradIn);
+        }
+        List<SDVariable> out = new ArrayList<>(inArgs.length);
+        out.add(gradIn);
+        for (int i = 1; i < inArgs.length; i++) {
+            out.add(sameDiff.zerosLike(inArgs[i]));
+        }
+        return out;
     }
 
     @Override

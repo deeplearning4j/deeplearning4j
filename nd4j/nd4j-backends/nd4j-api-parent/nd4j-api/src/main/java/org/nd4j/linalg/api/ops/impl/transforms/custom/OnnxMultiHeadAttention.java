@@ -23,12 +23,15 @@ package org.nd4j.linalg.api.ops.impl.transforms.custom;
 import lombok.NoArgsConstructor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataBuffer;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.OpContext;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
@@ -397,6 +400,255 @@ public class OnnxMultiHeadAttention extends DynamicCustomOp {
     @Override
     public int getNumOutputs() {
         return numOutputs;
+    }
+
+    private static boolean isPresentOptionalInput(SDVariable v) {
+        if (v == null) {
+            return false;
+        }
+        if (v.getVariableType() == VariableType.CONSTANT) {
+            INDArray arr = v.getArr();
+            if (arr == null || arr.isEmpty() || arr.rank() == 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static SDVariable castIfNeeded(SDVariable v, DataType target) {
+        if (v == null || target == null || v.dataType() == target) {
+            return v;
+        }
+        return v.castTo(target);
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable[] inputs = args();
+        Preconditions.checkState(inputs != null && inputs.length >= 3,
+                "onnx_multi_head_attention requires at least 3 inputs (query, key, value)");
+        List<SDVariable> ret = new ArrayList<>(inputs.length);
+        for (int i = 0; i < inputs.length; i++) {
+            ret.add(null);
+        }
+
+        SDVariable gradOut = (gradients != null && !gradients.isEmpty()) ? gradients.get(0) : null;
+        SDVariable gradPresentKey = (gradients != null && gradients.size() > 1) ? gradients.get(1) : null;
+        SDVariable gradPresentValue = (gradients != null && gradients.size() > 2) ? gradients.get(2) : null;
+        if (gradOut == null && gradPresentKey == null && gradPresentValue == null) {
+            return ret;
+        }
+
+        SDVariable query = inputs[0];
+        SDVariable key = inputs[1];
+        SDVariable value = inputs[2];
+        SDVariable attnBias = inputs.length > 3 ? inputs[3] : null;
+        SDVariable pastKey = inputs.length > 4 ? inputs[4] : null;
+        SDVariable pastValue = inputs.length > 5 ? inputs[5] : null;
+
+        boolean hasAttnBias = isPresentOptionalInput(attnBias);
+        boolean hasPast = isPresentOptionalInput(pastKey) && isPresentOptionalInput(pastValue);
+
+        // Compute dtype matches forward onnxMhaComputeType (join of Q, K, V, pastKey, pastValue).
+        DataType computeType = query.dataType();
+        if (key.dataType().isFPType()) {
+            computeType = computeType.resultType(key.dataType());
+        }
+        if (value.dataType().isFPType()) {
+            computeType = computeType.resultType(value.dataType());
+        }
+        if (hasPast) {
+            if (pastKey.dataType().isFPType()) {
+                computeType = computeType.resultType(pastKey.dataType());
+            }
+            if (pastValue.dataType().isFPType()) {
+                computeType = computeType.resultType(pastValue.dataType());
+            }
+        }
+
+        SDVariable q = castIfNeeded(query, computeType);
+        SDVariable k = castIfNeeded(key, computeType);
+        SDVariable v = castIfNeeded(value, computeType);
+
+        // Derive all head/sequence extents dynamically so variable-shape training works cleanly.
+        SDVariable batch = sameDiff.sizeAt(query, 0);
+        SDVariable seqQ = sameDiff.sizeAt(query, 1);
+        SDVariable qHidden = sameDiff.sizeAt(query, 2);
+        SDVariable seqKV = sameDiff.sizeAt(key, 1);
+        SDVariable kHidden = sameDiff.sizeAt(key, 2);
+        SDVariable vHidden = sameDiff.sizeAt(value, 2);
+
+        SDVariable numHeadsVar = sameDiff.constant(Nd4j.scalar(DataType.INT64, (long) numHeads));
+        SDVariable headDim = qHidden.div(numHeadsVar);
+        SDVariable numKvHeadsVar = kHidden.div(headDim);
+        SDVariable valueDim = vHidden.div(numKvHeadsVar);
+        SDVariable headsPerKvHead = numHeadsVar.div(numKvHeadsVar);
+
+        SDVariable batchVec = sameDiff.reshape(batch, 1);
+        SDVariable seqQVec = sameDiff.reshape(seqQ, 1);
+        SDVariable seqKVVec = sameDiff.reshape(seqKV, 1);
+        SDVariable numHeadsVec = sameDiff.reshape(numHeadsVar, 1);
+        SDVariable numKvHeadsVec = sameDiff.reshape(numKvHeadsVar, 1);
+        SDVariable headDimVec = sameDiff.reshape(headDim, 1);
+        SDVariable valueDimVec = sameDiff.reshape(valueDim, 1);
+
+        SDVariable shapeQ4Bshd = sameDiff.concat(0, batchVec, seqQVec, numHeadsVec, headDimVec);
+        SDVariable shapeOut4Bshd = sameDiff.concat(0, batchVec, seqQVec, numHeadsVec, valueDimVec);
+        SDVariable shapeK4Bshd = sameDiff.concat(0, batchVec, seqKVVec, numKvHeadsVec, headDimVec);
+        SDVariable shapeV4Bshd = sameDiff.concat(0, batchVec, seqKVVec, numKvHeadsVec, valueDimVec);
+
+        SDVariable qBhsd = AttentionBpSupport.bshdToBhsd(q.reshape(shapeQ4Bshd));
+        SDVariable kCurBhsd = AttentionBpSupport.bshdToBhsd(k.reshape(shapeK4Bshd));
+        SDVariable vCurBhsd = AttentionBpSupport.bshdToBhsd(v.reshape(shapeV4Bshd));
+
+        SDVariable kFullBhsd;
+        SDVariable vFullBhsd;
+        SDVariable pastSeq = null;
+        SDVariable totalSeqKV;
+        if (hasPast) {
+            SDVariable pastKC = castIfNeeded(pastKey, computeType);
+            SDVariable pastVC = castIfNeeded(pastValue, computeType);
+            kFullBhsd = sameDiff.concat(2, pastKC, kCurBhsd);
+            vFullBhsd = sameDiff.concat(2, pastVC, vCurBhsd);
+            pastSeq = sameDiff.sizeAt(pastKey, 2);
+            totalSeqKV = pastSeq.add(seqKV);
+        } else {
+            kFullBhsd = kCurBhsd;
+            vFullBhsd = vCurBhsd;
+            totalSeqKV = seqKV;
+        }
+
+        SDVariable dQ = null;
+        SDVariable dKFullBhsd = null;
+        SDVariable dVFullBhsd = null;
+        SDVariable dAttnBias = null;
+
+        if (gradOut != null) {
+            SDVariable kExp4 = AttentionBpSupport.gqaRepeat(
+                    sameDiff, kFullBhsd, batch, numKvHeadsVar, headsPerKvHead, totalSeqKV, headDim);
+            SDVariable vExp4 = AttentionBpSupport.gqaRepeat(
+                    sameDiff, vFullBhsd, batch, numKvHeadsVar, headsPerKvHead, totalSeqKV, valueDim);
+
+            SDVariable scaleVar = scale > 0.0
+                    ? sameDiff.constant(Nd4j.scalar(computeType, scale))
+                    : sameDiff.math().sqrt(headDim.castTo(computeType)).rdiv(1.0);
+
+            SDVariable rawScores4 = qBhsd.mmul(null, kExp4, new MMulTranspose(false, true, false));
+            SDVariable scoresPreBias = rawScores4.mul(scaleVar);
+            SDVariable scores4 = scoresPreBias;
+            SDVariable attnBiasCast = null;
+            if (hasAttnBias) {
+                attnBiasCast = castIfNeeded(attnBias, computeType);
+                scores4 = scores4.add(attnBiasCast);
+            }
+            if (useCausalMask) {
+                SDVariable cBias = AttentionBpSupport.causalBias(sameDiff, computeType, seqQ, totalSeqKV);
+                scores4 = scores4.add(cBias);
+            }
+
+            SDVariable probs4 = sameDiff.nn().softmax(scores4, -1);
+            SDVariable dOutBhsd = AttentionBpSupport.bshdToBhsd(
+                    castIfNeeded(gradOut, computeType).reshape(shapeOut4Bshd));
+
+            // Backward through O = probs @ V_exp
+            SDVariable dProbs4 = dOutBhsd.mmul(null, vExp4, new MMulTranspose(false, true, false));
+            SDVariable dVExp4 = probs4.mmul(null, dOutBhsd, new MMulTranspose(true, false, false));
+
+            // Backward through probs = softmax(scores, axis=-1)
+            SDVariable rowSum4 = probs4.mul(dProbs4).sum(true, -1);
+            SDVariable dScores4 = probs4.mul(dProbs4.sub(rowSum4));
+
+            if (hasAttnBias && attnBias.dataType().isFPType()
+                    && attnBias.getVariableType() != VariableType.CONSTANT
+                    && attnBias.getVariableType() != VariableType.PLACEHOLDER) {
+                SDVariable biasGrad = new AddBpOp(sameDiff, scoresPreBias, attnBiasCast, dScores4).outputVariables()[1];
+                dAttnBias = castIfNeeded(biasGrad, attnBias.dataType());
+            }
+
+            // Backward through scores = (Q @ K_exp^T) * scale
+            SDVariable dScoresScaled4 = dScores4.mul(scaleVar);
+            SDVariable dQBhsd = dScoresScaled4.mmul(null, kExp4, MMulTranspose.allFalse());
+            SDVariable dKExp4 = dScoresScaled4.mmul(null, qBhsd, new MMulTranspose(true, false, false));
+
+            dQ = castIfNeeded(
+                    AttentionBpSupport.bhsdToBshd(dQBhsd).reshape(sameDiff.shape(query)),
+                    query.dataType());
+            dKFullBhsd = AttentionBpSupport.gqaUnRepeatSum(
+                    sameDiff, dKExp4, batch, numKvHeadsVar, headsPerKvHead, totalSeqKV, headDim);
+            dVFullBhsd = AttentionBpSupport.gqaUnRepeatSum(
+                    sameDiff, dVExp4, batch, numKvHeadsVar, headsPerKvHead, totalSeqKV, valueDim);
+        }
+
+        if (gradPresentKey != null) {
+            SDVariable gpk = castIfNeeded(gradPresentKey, computeType);
+            dKFullBhsd = (dKFullBhsd == null) ? gpk : dKFullBhsd.add(gpk);
+        }
+        if (gradPresentValue != null) {
+            SDVariable gpv = castIfNeeded(gradPresentValue, computeType);
+            dVFullBhsd = (dVFullBhsd == null) ? gpv : dVFullBhsd.add(gpv);
+        }
+
+        SDVariable dK = null;
+        SDVariable dV = null;
+        SDVariable dPastKey = null;
+        SDVariable dPastValue = null;
+
+        if (hasPast) {
+            SDVariable zeroVec = sameDiff.constant(Nd4j.createFromArray(new long[]{0L}));
+            SDVariable curBegin = sameDiff.concat(0, zeroVec, zeroVec, sameDiff.reshape(pastSeq, 1), zeroVec);
+            SDVariable pastBegin = sameDiff.concat(0, zeroVec, zeroVec, zeroVec, zeroVec);
+            if (dKFullBhsd != null) {
+                SDVariable shapeKCurBhsd = sameDiff.concat(0, batchVec, numKvHeadsVec, seqKVVec, headDimVec);
+                SDVariable dKCurBhsd = sameDiff.slice(dKFullBhsd, curBegin, shapeKCurBhsd);
+                dK = castIfNeeded(
+                        AttentionBpSupport.bhsdToBshd(dKCurBhsd).reshape(sameDiff.shape(key)),
+                        key.dataType());
+                if (pastKey.getVariableType() != VariableType.CONSTANT
+                        && pastKey.getVariableType() != VariableType.PLACEHOLDER) {
+                    dPastKey = castIfNeeded(
+                            sameDiff.slice(dKFullBhsd, pastBegin, sameDiff.shape(pastKey)),
+                            pastKey.dataType());
+                }
+            }
+            if (dVFullBhsd != null) {
+                SDVariable shapeVCurBhsd = sameDiff.concat(0, batchVec, numKvHeadsVec, seqKVVec, valueDimVec);
+                SDVariable dVCurBhsd = sameDiff.slice(dVFullBhsd, curBegin, shapeVCurBhsd);
+                dV = castIfNeeded(
+                        AttentionBpSupport.bhsdToBshd(dVCurBhsd).reshape(sameDiff.shape(value)),
+                        value.dataType());
+                if (pastValue.getVariableType() != VariableType.CONSTANT
+                        && pastValue.getVariableType() != VariableType.PLACEHOLDER) {
+                    dPastValue = castIfNeeded(
+                            sameDiff.slice(dVFullBhsd, pastBegin, sameDiff.shape(pastValue)),
+                            pastValue.dataType());
+                }
+            }
+        } else {
+            if (dKFullBhsd != null) {
+                dK = castIfNeeded(
+                        AttentionBpSupport.bhsdToBshd(dKFullBhsd).reshape(sameDiff.shape(key)),
+                        key.dataType());
+            }
+            if (dVFullBhsd != null) {
+                dV = castIfNeeded(
+                        AttentionBpSupport.bhsdToBshd(dVFullBhsd).reshape(sameDiff.shape(value)),
+                        value.dataType());
+            }
+        }
+
+        ret.set(0, dQ);
+        ret.set(1, dK);
+        ret.set(2, dV);
+        if (inputs.length > 3) {
+            ret.set(3, dAttnBias);
+        }
+        if (inputs.length > 4) {
+            ret.set(4, dPastKey);
+        }
+        if (inputs.length > 5) {
+            ret.set(5, dPastValue);
+        }
+        return ret;
     }
 
     /**

@@ -53,13 +53,22 @@ public class ORPOConfig extends RLAlignmentConfig {
 
     /**
      * Name of the variable containing chosen response token IDs.
+     * Default: "chosen"
      */
-    private String chosenVariable;
+    @lombok.Builder.Default
+    private String chosenVariable = "chosen";
 
     /**
      * Name of the variable containing rejected response token IDs.
+     * Default: "rejected"
      */
-    private String rejectedVariable;
+    @lombok.Builder.Default
+    private String rejectedVariable = "rejected";
+
+    @Override
+    public boolean isUseReferenceModel() {
+        return false;
+    }
 
     @Override
     public String getMethodName() {

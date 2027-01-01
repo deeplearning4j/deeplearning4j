@@ -387,31 +387,46 @@ public class PeftModel {
             }
 
             // Compute LoRA delta = scaling * ((A_flat @ loraAᵀ) @ loraBᵀ)
-            // Handle rank-3 activations [B,S,K] → reshape to [B*S,K] for the mmuls.
+            // Dynamically flatten leading dimensions [..., K] → [M, K] and restore [..., N]
+            // using graph shape ops so symbolic shapes (e.g. [-1, -1, K] in imported GGUFs)
+            // and arbitrary batch/sequence lengths work without static-shape assumptions.
             long[] actShape = activations.getShape();
-            boolean rank3 = (actShape != null && actShape.length == 3);
+            boolean knownRank2 = (actShape != null && actShape.length == 2);
 
-            SDVariable aFlat;
-            if (rank3) {
-                // [B,S,K] → [B*S, K]
-                // Shape may be symbolic (-1); use -1 for the merged dim
-                aFlat = activations.reshape(-1, K);
-            } else {
-                aFlat = activations;
+            SDVariable aFlat = knownRank2 ? activations : activations.reshape(-1, K);
+            if (aFlat.dataType() != adapterDtype) {
+                aFlat = aFlat.castTo(adapterDtype);
             }
 
             // aFlat [M,K] @ loraAᵀ [K,rank] → [M,rank]
             SDVariable afterA = model.mmul(aFlat, model.transpose(loraA));
             // [M,rank] @ loraBᵀ [rank,N] → [M,N]
             SDVariable afterB = model.mmul(afterA, model.transpose(loraB));
+            SDVariable deltaFlat = afterB.mul(scaling);
 
             SDVariable delta;
-            if (rank3 && actShape != null) {
-                // reshape back to [B,S,N]
-                SDVariable deltaFlat = afterB.mul(scaling);
-                delta = deltaFlat.reshape(actShape[0], actShape[1], N);
+            if (knownRank2) {
+                delta = deltaFlat;
+            } else if (actShape != null && actShape.length == 3) {
+                SDVariable bSize = model.sizeAt(activations, 0);
+                SDVariable sSize = model.sizeAt(activations, 1);
+                SDVariable nConst = model.constant(Nd4j.scalar(DataType.INT64, N));
+                SDVariable targetShape = model.stack(0, bSize, sSize, nConst);
+                delta = model.reshape(deltaFlat, targetShape);
             } else {
-                delta = afterB.mul(scaling);
+                // Unknown or rank > 3 activations (common for op outputs in SameDiff graphs):
+                // replace the last dimension of shape(activations) with N dynamically.
+                SDVariable origShape = model.shape(activations);
+                SDVariable rankMinus1 = model.rank(activations).sub(1).castTo(DataType.INT64).reshape(1);
+                SDVariable zeroIdx = model.constant(Nd4j.createFromArray(new long[]{0L}));
+                SDVariable prefixShape = model.slice(origShape, zeroIdx, rankMinus1);
+                SDVariable nVec = model.constant(Nd4j.createFromArray(new long[]{N}));
+                SDVariable targetShape = model.concat(0, prefixShape, nVec);
+                delta = model.reshape(deltaFlat, targetShape);
+            }
+
+            if (baseOutput.dataType() != null && delta.dataType() != baseOutput.dataType()) {
+                delta = delta.castTo(baseOutput.dataType());
             }
 
             // New output = base + delta
@@ -447,7 +462,7 @@ public class PeftModel {
         long[] shape = weightVar.getShape();
 
         if (shape == null || shape.length != 2) {
-            log.warn("Skipping non-2D variable for LoRA: {} shape={}", varName, Arrays.toString(shape));
+            log.debug("Skipping non-2D variable for LoRA: {} shape={}", varName, Arrays.toString(shape));
             return;
         }
 
@@ -616,7 +631,7 @@ public class PeftModel {
 
             long[] shape = var.getShape();
             if (shape == null || shape.length != 2) {
-                log.warn("Skipping non-2D variable for DoRA: {} shape={}", varName, Arrays.toString(shape));
+                log.debug("Skipping non-2D variable for DoRA: {} shape={}", varName, Arrays.toString(shape));
                 continue;
             }
 
@@ -873,7 +888,7 @@ public class PeftModel {
         long[] shape = weightVar.getShape();
 
         if (shape == null || shape.length != 2) {
-            log.warn("Skipping non-2D variable for LoHa: {} shape={}", varName, Arrays.toString(shape));
+            log.debug("Skipping non-2D variable for LoHa: {} shape={}", varName, Arrays.toString(shape));
             return;
         }
 
@@ -966,7 +981,7 @@ public class PeftModel {
         long[] shape = weightVar.getShape();
 
         if (shape == null || shape.length != 2) {
-            log.warn("Skipping non-2D variable for LoKr: {} shape={}", varName, Arrays.toString(shape));
+            log.debug("Skipping non-2D variable for LoKr: {} shape={}", varName, Arrays.toString(shape));
             return;
         }
 

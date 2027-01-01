@@ -122,7 +122,10 @@ public class Max extends BaseReduceSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        return new MaxBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new MaxBp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new MaxBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 
     @Override

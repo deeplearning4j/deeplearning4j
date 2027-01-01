@@ -128,6 +128,9 @@ public class Prod extends BaseReduceSameOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        return new ProdBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new ProdBp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new ProdBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 }

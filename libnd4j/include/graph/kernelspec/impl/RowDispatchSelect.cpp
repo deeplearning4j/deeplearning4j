@@ -13762,12 +13762,17 @@ bool mapBodyReadsSpaceGeometry(const ExprGraph& graph) {
 // from its SHAPE_TABLE. It must be described for a device that declares the capability
 // (DeviceProfile::mapExtentsFromShapeTable). Every output spans the index space and none is summed. It has no index
 // read, no shifted read and no gathered or value-baked input. A per-axis map states each positional read
-// (kernelExprReadAxes). Its body reads no geometry of its own (mapBodyReadsSpaceGeometry). Every other MAP keeps
-// its extents baked and its kernel text.
+// (kernelExprReadAxes). Its body reads no geometry of its own (mapBodyReadsSpaceGeometry) and none of its scalars
+// bakes a shape-dependent length ratio (ScalarParamSpec::lengthRatioNumeratorInput >= 0, e.g. reduce_mean_bp's 1/N
+// or simpo_loss_bp's batch, which planKernelExprMap resolves from tensor shapes). Every other MAP keeps its extents
+// baked and its kernel text.
 bool mapReadsExtentsFromShapeTable(const RowDispatch& d) {
   if (!d.slot.device.mapExtentsFromShapeTable || d.kind != RowProgramKind::MAP || !d.map.admitted()) return false;
   const KernelSpec* spec = d.map.invocation.spec;
   if (spec == nullptr || d.map.indexRead.present || !d.shiftedReads.empty() || d.map.outputs.empty()) return false;
+  for (const ScalarParamSpec& scalar : spec->scalars) {
+    if (scalar.lengthRatioNumeratorInput >= 0) return false;
+  }
   for (const KernelExprMapOutput& output : d.map.outputs)
     if (output.summed || output.shape != d.map.space) return false;
   for (const KernelExprMapInput& input : d.map.inputs) {

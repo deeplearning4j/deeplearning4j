@@ -29,6 +29,7 @@ import org.nd4j.linalg.api.ops.DynamicCustomOp;
 import org.nd4j.linalg.api.ops.impl.reduce.bp.StandardDeviationBp;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -115,6 +116,10 @@ public class ReduceStDev extends DynamicCustomOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        if (args().length > 1) {
+            SDVariable gradX = new StandardDeviationBp(sameDiff, arg(0), gradients.get(0), keepDims, arg(1), biasCorrected).outputVariable();
+            return Arrays.asList(gradX, sameDiff.zerosLike(arg(1)));
+        }
         return new StandardDeviationBp(sameDiff, arg(0), gradients.get(0), biasCorrected, keepDims, iArgs()).outputs();
     }
 }

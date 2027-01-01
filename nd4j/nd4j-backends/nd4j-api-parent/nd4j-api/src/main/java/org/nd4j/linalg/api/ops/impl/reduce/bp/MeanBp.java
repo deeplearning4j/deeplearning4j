@@ -82,6 +82,6 @@ public class MeanBp extends BaseReductionBp {
         SDVariable x = arg(0);
         SDVariable u = grad.get(0);
         SDVariable dLdGradOutput = reduceMean(u, keepDims);
-        return Arrays.asList(sameDiff.zerosLike(x), dLdGradOutput);
+        return wrapBpDiffResult(sameDiff.zerosLike(x), dLdGradOutput);
     }
 }

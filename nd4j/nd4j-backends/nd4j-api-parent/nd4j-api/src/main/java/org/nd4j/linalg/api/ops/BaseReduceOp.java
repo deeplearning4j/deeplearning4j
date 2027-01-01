@@ -33,10 +33,13 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.shape.Shape;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.common.util.ArrayUtil;
+import org.nd4j.linalg.api.ops.impl.reduce3.BaseReduce3Op;
 import org.tensorflow.framework.AttrValue;
 import org.tensorflow.framework.GraphDef;
 import org.tensorflow.framework.NodeDef;
 
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -216,6 +219,33 @@ public abstract class BaseReduceOp extends BaseOp implements ReduceOp {
 
     public BaseReduceOp(SameDiff sameDiff, SDVariable i_v, SDVariable i_v2, SDVariable dimensions) {
         this(sameDiff,i_v,dimensions,false);
+    }
+
+    /**
+     * True when reduction axes are supplied as a runtime integer {@link SDVariable} (arg 1)
+     * rather than static {@code long[] dimensions}.
+     */
+    protected boolean hasDynamicDimensions() {
+        SDVariable[] args = args();
+        return args.length == 2 && !(this instanceof BaseReduce3Op)
+                && (dimensionVariable != null
+                    || (args[1].dataType().isIntType() && (dimensions == null || dimensions.length == 0)));
+    }
+
+    /** The runtime axes tensor, valid only when {@link #hasDynamicDimensions()} is true. */
+    protected SDVariable dynamicDimensionsArg() {
+        return dimensionVariable != null ? dimensionVariable : arg(1);
+    }
+
+    /**
+     * Wraps the input gradient for {@code doDiff}, appending a zero gradient for the non-differentiable
+     * runtime axes tensor whenever {@link #hasDynamicDimensions()} is true.
+     */
+    protected List<SDVariable> wrapDiffResult(SDVariable gradX) {
+        if (hasDynamicDimensions()) {
+            return Arrays.asList(gradX, sameDiff.zerosLike(dynamicDimensionsArg()));
+        }
+        return Collections.singletonList(gradX);
     }
 
     @Override

@@ -5138,6 +5138,20 @@ public class DynamicShapePlanExecutor implements Closeable {
     }
 
     /**
+     * Reads the underlying {@code sd::NDArray*} pointer stored inside a JavaCPP {@link OpaqueNDArray}
+     * wrapper slot ({@code sd::NDArray**}), returning {@code 0L} if the wrapper or inner pointer is null.
+     * {@link OpaqueNDArray#address()} returns the wrapper slot address, which differs between separate
+     * JNI wrappers (e.g. {@code OpaqueNDArray.fromINDArray} vs {@code getOutputArrayNative}) even when
+     * both wrap the exact same native {@code sd::NDArray*}.
+     */
+    private static long rawNDArrayAddress(OpaqueNDArray array) {
+        if (array == null || array.isNull()) {
+            return 0L;
+        }
+        return new LongPointer(array).get(0);
+    }
+
+    /**
      * Resolve a flat native output-slot index back to its Java plan producer.
      * Native lifecycle validation reports flat slots because it intentionally does
      * not retain Java variable names; appending this context turns an otherwise
@@ -6367,9 +6381,15 @@ public class DynamicShapePlanExecutor implements Closeable {
             // native shapeInfo layout can produce "not empty but null buffer" in
             // createOpaqueNDArray on first execution. Any valid array works here —
             // C++ replaces the output buffer during execution.
+            INDArray[] dummyOutputArrays = new INDArray[numOutputs];
+            OpaqueNDArray[] dummyOutputOpaques = new OpaqueNDArray[numOutputs];
+            long[] dummyOutputAddrs = new long[numOutputs];
             for (int i = 0; i < numOutputs; i++) {
                 INDArray dummy = Nd4j.scalar(DataType.FLOAT, 0.0f);
                 OpaqueNDArray opaqueOut = OpaqueNDArray.fromINDArray(dummy);
+                dummyOutputArrays[i] = dummy;
+                dummyOutputOpaques[i] = opaqueOut;
+                dummyOutputAddrs[i] = rawNDArrayAddress(opaqueOut);
                 nativeOps.setGraphContextOutputArray(opContext, i, opaqueOut);
             }
 
@@ -6648,12 +6668,21 @@ public class DynamicShapePlanExecutor implements Closeable {
             // these NOW rather than when getFloat()/toFloatVector() crashes later.
             for (int i = 0; i < numOutputs; i++) {
                 OpaqueNDArray opaqueOut = getOwnedOutput(opContext, i);
-                if (opaqueOut == null || opaqueOut.isNull()) {
+                long rawOutAddr = rawNDArrayAddress(opaqueOut);
+                if (opaqueOut == null || opaqueOut.isNull() || rawOutAddr == 0L) {
+                    if (plan.hasControlFlowOps()) {
+                        continue;
+                    }
                     throw new IllegalStateException(
                         "ARRAY_INVALID: C++ returned null OpaqueNDArray for output " + i +
                         " after successful DSP execution (executionCount=" + lifecycleSnapshot.getExecutionCount() +
                         ", frozen=" + lifecycleSnapshot.isShapesFrozenOrReplaying() + "). " +
                         "This indicates the output slot was never populated by any op.");
+                }
+                if (dummyOutputAddrs[i] != 0L && rawOutAddr == dummyOutputAddrs[i]) {
+                    // C++ left the pre-bound dummy untouched (e.g., dead Switch/If branch or
+                    // direct constant/variable/placeholder request handled in extraction below).
+                    continue;
                 }
                 // Check the underlying buffers are accessible
                 Pointer specialBuf = nativeOps.getOpaqueNDArraySpecialBufferNoSync(opaqueOut);
@@ -6699,7 +6728,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             // closed by the GenerationPipeline after scatter), the cache is stale. Drop it so
             // we fall through to the allocation path below and rebuild a fresh cache.
             boolean hasOutputAxis1Slices = outputAxis1SliceIndices != null && !outputAxis1SliceIndices.isEmpty();
-            if (!hasOutputAxis1Slices && directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
+            if (!hasOutputAxis1Slices && !plan.hasControlFlowOps() && directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
                 List<INDArray> cachedArrays = new ArrayList<>(zeroCopyOutputCache.values());
                 if (zeroCopyOutputStaging != null) cachedArrays.addAll(zeroCopyOutputStaging.values());
                 for (INDArray arr : cachedArrays) {
@@ -6710,7 +6739,7 @@ public class DynamicShapePlanExecutor implements Closeable {
                     }
                 }
             }
-            if (!hasOutputAxis1Slices && directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
+            if (!hasOutputAxis1Slices && !plan.hasControlFlowOps() && directOutputMode && isShapesFrozen() && zeroCopyOutputCache != null) {
                 int copiedOutputs = 0;
                 boolean cacheDtypeMismatch = false;
                 for (int i = 0; i < numOutputs; i++) {
@@ -6880,14 +6909,18 @@ public class DynamicShapePlanExecutor implements Closeable {
                 }
 
                 OpaqueNDArray opaqueOut = getOwnedOutput(opContext, i);
-                if (opaqueOut == null || opaqueOut.isNull()) {
+                long rawOutAddr = rawNDArrayAddress(opaqueOut);
+                boolean isUntouchedDummy = rawOutAddr != 0L
+                        && dummyOutputAddrs[i] != 0L && rawOutAddr == dummyOutputAddrs[i];
+                if (opaqueOut == null || opaqueOut.isNull() || rawOutAddr == 0L || isUntouchedDummy) {
                     if (plan.hasControlFlowOps()) {
                         // Legitimately dead/untaken control-flow branch output (e.g., Switch dead
-                        // arm on whileLoop exit when sd.outputAll() requests every variable): omit
-                        // from the results map, matching InferenceSession's standard path.
+                        // arm on If/whileLoop where native execution sets outputPtrs[i] = nullptr
+                        // and leaves the pre-bound scalar dummy untouched): omit from the results
+                        // map, matching InferenceSession's standard path.
                         continue;
                     }
-                    throw new RuntimeException("Native executor: null output at index " + i + " for '" + outputName + "'");
+                    throw new RuntimeException("Native executor: null/unpopulated output at index " + i + " for '" + outputName + "'");
                 }
 
                 // Read shape info from the C++ output NDArray
@@ -7063,7 +7096,7 @@ public class DynamicShapePlanExecutor implements Closeable {
             // Cache allocated arrays for reuse on subsequent frozen direct-mode executions.
             // Only cache when directOutputMode=true: SameDiff.output() results belong to the
             // caller, so a later call must never write into them.
-            if (!anyOutputSliced && directOutputMode && isShapesFrozen() && zeroCopyOutputCache == null && !results.isEmpty()) {
+            if (!anyOutputSliced && !plan.hasControlFlowOps() && directOutputMode && isShapesFrozen() && zeroCopyOutputCache == null && !results.isEmpty()) {
                 zeroCopyOutputCache = new LinkedHashMap<>(results);
                 // Mark cached outputs as non-closeable — they are reused across steps
                 for (INDArray arr : zeroCopyOutputCache.values()) {
@@ -7136,6 +7169,8 @@ public class DynamicShapePlanExecutor implements Closeable {
             // The graph's plan cache is freed once the graph is collected; the graph must stay
             // reachable until the native execution and the readback of its plan are done.
             Reference.reachabilityFence(sd);
+            Reference.reachabilityFence(dummyOutputArrays);
+            Reference.reachabilityFence(dummyOutputOpaques);
         }
         }  // end bare block from input-setting
         } finally {

@@ -99,6 +99,6 @@ public class Norm2Bp extends BaseReductionBp {
                 .sub(gradOExpanded.mul(d).div(a.mul(a).mul(a)).mul(x));
         SDVariable dLdGradOutputKeepTrue = d.div(a);
 
-        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

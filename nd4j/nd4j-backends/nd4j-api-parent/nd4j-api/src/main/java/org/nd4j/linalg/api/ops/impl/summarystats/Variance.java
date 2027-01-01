@@ -397,7 +397,10 @@ public class Variance extends BaseReduceOp {
         //If out = var(in) then:
         //dL/dIn = dL/dOut * dOut/dIn
         // with dOut/dIn = (in-mean) * 2/(n-1)
-        return new VarianceBp(sameDiff, arg(), grad.get(0), biasCorrected, keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new VarianceBp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg(), biasCorrected).outputVariable()
+                : new VarianceBp(sameDiff, arg(), grad.get(0), biasCorrected, keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 
     @Override
@@ -477,11 +480,16 @@ public class Variance extends BaseReduceOp {
 
     @Override
     public List<DataType> calculateOutputDataTypes(List<DataType> dataTypes) {
-        Preconditions.checkState(dataTypes != null && dataTypes.size() == 1, "Expected exactly 1 input datatype for %s, got input %s", getClass(), dataTypes);
+        Preconditions.checkState(dataTypes != null && (dataTypes.size() == 1 || dataTypes.size() == 2),
+                "Expected 1 or 2 input datatypes for %s, got input %s", getClass(), dataTypes);
+        Preconditions.checkState(dataTypes.size() == 1 || dataTypes.get(1).isIntType(),
+                "When executing reductions with 2 inputs, second input (axis) must be an integer datatype for %s, got %s",
+                getClass(), dataTypes);
         //Variance and stdev reduction: Always FP out, but if FP in is float/double/half then it's float/double/half out
         //If not FP in, then return default FP type out
-        if(dataTypes.get(0).isFPType())
-            return dataTypes;
+        if (dataTypes.get(0).isFPType()) {
+            return Collections.singletonList(dataTypes.get(0));
+        }
         return Collections.singletonList(Nd4j.defaultFloatingPointType());
     }
 }

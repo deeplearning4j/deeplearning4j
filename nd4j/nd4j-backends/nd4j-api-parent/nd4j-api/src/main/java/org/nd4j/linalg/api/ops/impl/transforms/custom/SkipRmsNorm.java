@@ -27,7 +27,9 @@ import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.DynamicCustomOp;
+import org.nd4j.linalg.api.ops.impl.transforms.pairwise.arithmetic.bp.AddBpOp;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -121,6 +123,45 @@ public class SkipRmsNorm extends DynamicCustomOp {
             return List.of(inputDataTypes.get(0), inputDataTypes.get(0));
         }
         return Collections.singletonList(inputDataTypes.get(0));
+    }
+
+    @Override
+    public List<SDVariable> doDiff(List<SDVariable> gradients) {
+        SDVariable[] inArgs = args();
+        SDVariable input = inArgs[0];
+        SDVariable skip = inArgs[1];
+        SDVariable gamma = inArgs[2];
+        SDVariable bias = inArgs.length > 3 ? inArgs[3] : null;
+
+        SDVariable[] outs = outputVariables();
+        SDVariable hidden;
+        if (numOutputs == 2 && outs != null && outs.length > 1 && outs[1] != null) {
+            hidden = outs[1];
+        } else {
+            hidden = input.add(skip);
+            if (bias != null) {
+                hidden = hidden.add(bias);
+            }
+        }
+
+        SDVariable dNorm = gradients.get(0);
+        SDVariable[] rmsBp = new RmsNormBp(sameDiff, hidden, dNorm, gamma, epsilon).outputVariables();
+        SDVariable dHidden = rmsBp[0];
+        SDVariable dGamma = rmsBp[1];
+
+        if (numOutputs == 2 && gradients.size() > 1 && gradients.get(1) != null) {
+            dHidden = dHidden.add(gradients.get(1));
+        }
+
+        if (bias != null) {
+            SDVariable biasShapeRef = bias.dataType() == dHidden.dataType() ? bias : bias.castTo(dHidden.dataType());
+            SDVariable dBias = new AddBpOp(sameDiff, biasShapeRef, dHidden, dHidden).outputVariables()[0];
+            if (dBias.dataType() != bias.dataType()) {
+                dBias = dBias.castTo(bias.dataType());
+            }
+            return Arrays.asList(dHidden, dHidden, dGamma, dBias);
+        }
+        return Arrays.asList(dHidden, dHidden, dGamma);
     }
 
     @Override

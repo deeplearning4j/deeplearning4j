@@ -96,6 +96,6 @@ public class NormMaxBp extends BaseReductionBp {
         SDVariable coeff = mask.mul(sameDiff.math().sign(x));
         SDVariable dLdGradOutputKeepTrue = reduceSum(u.mul(coeff), true);
 
-        return Arrays.asList(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(sameDiff.zerosLike(x), collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

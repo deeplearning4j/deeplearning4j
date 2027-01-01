@@ -62,13 +62,17 @@ public class RewardModelConfig extends RLAlignmentConfig {
 
     /**
      * Name of the variable containing chosen response token IDs.
+     * Default: "chosen"
      */
-    private String chosenVariable;
+    @lombok.Builder.Default
+    private String chosenVariable = "chosen";
 
     /**
      * Name of the variable containing rejected response token IDs.
+     * Default: "rejected"
      */
-    private String rejectedVariable;
+    @lombok.Builder.Default
+    private String rejectedVariable = "rejected";
 
     /**
      * Margin for contrastive and regression loss types.
@@ -85,13 +89,22 @@ public class RewardModelConfig extends RLAlignmentConfig {
     private String rewardOutputVariable;
 
     @Override
+    public boolean isUseReferenceModel() {
+        return false;
+    }
+
+    @Override
     public String getMethodName() {
         return "RewardModel-" + rewardType;
     }
 
     @Override
     public void validate() {
-        super.validate();
+        // RewardModel trains a scalar reward head (rewardOutputVariable), not a vocabulary logit head,
+        // so do not require policyLogitVariable from RLAlignmentConfig.validate().
+        if (getMaxGradNorm() < 0) {
+            throw new IllegalStateException("maxGradNorm must be non-negative, got: " + getMaxGradNorm());
+        }
         if (chosenVariable == null || chosenVariable.isEmpty()) {
             throw new IllegalStateException("chosenVariable must be specified for RewardModel");
         }

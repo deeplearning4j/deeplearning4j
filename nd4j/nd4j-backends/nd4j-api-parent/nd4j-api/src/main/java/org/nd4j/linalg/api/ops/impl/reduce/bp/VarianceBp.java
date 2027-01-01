@@ -131,6 +131,6 @@ public class VarianceBp extends BaseReductionBp {
         SDVariable dLdx = k.mul(gradOExpanded).mul(u.sub(uBar));
         SDVariable dLdGradOutputKeepTrue = k.mul(reduceSum(u.mul(x.sub(mean)), true));
 
-        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

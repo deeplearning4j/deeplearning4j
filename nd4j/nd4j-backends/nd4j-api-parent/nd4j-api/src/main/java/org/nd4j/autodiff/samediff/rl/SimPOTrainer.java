@@ -94,10 +94,8 @@ public class SimPOTrainer extends RLAlignmentTrainer<SimPOConfig> {
         SDVariable marginDiff = lpDiff.sub("_simpo_margin_diff", gamma);
         SDVariable scaled = marginDiff.mul("_simpo_scaled", beta);
 
-        // Loss = -log(sigmoid(scaled)) = mean over batch
-        SDVariable sigmoid = sd.nn().sigmoid("_simpo_sigmoid", scaled);
-        SDVariable logSigmoid = sd.math().log("_simpo_log_sigmoid", sigmoid.add("_simpo_eps", 1e-10));
-        SDVariable loss = logSigmoid.neg("_simpo_neg").mean("_simpo_loss");
+        // Loss = -log(sigmoid(scaled)) = softplus(-scaled) mean over batch
+        SDVariable loss = sd.nn().softplus("_simpo_softplus", scaled.neg("_simpo_neg_scaled")).mean("_simpo_loss");
 
         return loss.name();
     }

@@ -31,6 +31,7 @@ import org.nd4j.linalg.api.ops.impl.reduce.same.Max;
 import org.nd4j.linalg.api.ops.impl.reduce.same.Min;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.CumProd;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -168,6 +169,17 @@ public abstract class BaseReductionBp extends DynamicCustomOp {
      */
     protected SDVariable dynamicDimensionsArg() {
         return arg(2);
+    }
+
+    /**
+     * Wraps double-backprop gradients {@code (dL/dx, dL/d(gradAtOutput))}, appending a zero gradient
+     * for the non-differentiable runtime axes tensor when {@link #hasDynamicDimensions()} is true.
+     */
+    protected List<SDVariable> wrapBpDiffResult(SDVariable dLdx, SDVariable dLdGradOutput) {
+        if (hasDynamicDimensions()) {
+            return Arrays.asList(dLdx, dLdGradOutput, sameDiff.zerosLike(dynamicDimensionsArg()));
+        }
+        return Arrays.asList(dLdx, dLdGradOutput);
     }
 
     /** sum(in, dims) that works with either static long[] dimensions or a runtime axes tensor. */

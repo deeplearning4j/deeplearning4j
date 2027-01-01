@@ -1198,7 +1198,7 @@ std::string reduceAxesAdmissionReason(const SlotDescriptor& slot) {
   const std::vector<LongType>& iArgs = slot.iArgs;
   bool readsInput = false;
   if (legacyStats) {
-    readsInput = false;
+    readsInput = n > 1;
   } else if (legacyReduce) {
     readsInput = n > 1;
   } else {
@@ -1369,9 +1369,16 @@ static ReduceContract describeReduceContractFor(const SlotDescriptor& slot, int 
   bool biasCorrected = false;
   if (legacyStats) {
     biasCorrected = !iArgs.empty() && iArgs[0] > 0;
-    if (iArgs.size() > 1 && !(iArgs.size() == 2 && iArgs[1] == DataTypeUtils::max<int>()))
-      raw.assign(iArgs.begin() + 1, iArgs.end());
-    c.keepDims = raw.empty() ? false : bArg0;
+    if (n > 1) {
+      const std::string why = readAxesInput();
+      if (!why.empty()) return reject(why);
+      emptyIsIdentity = true;
+      c.keepDims = bArg0;
+    } else {
+      if (iArgs.size() > 1 && !(iArgs.size() == 2 && iArgs[1] == DataTypeUtils::max<int>()))
+        raw.assign(iArgs.begin() + 1, iArgs.end());
+      c.keepDims = raw.empty() ? false : bArg0;
+    }
   } else if (legacyReduce3) {
     // LegacyReduce3Op.cpp's allDimsReduction: no iArgs, the {INT_MAX}
     // sentinel, or iArgs covering every rank of x all mean "reduce every

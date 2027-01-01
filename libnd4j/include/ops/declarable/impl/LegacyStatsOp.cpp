@@ -50,19 +50,46 @@ Status LegacyStatsOp::validateAndExecute(Context &block) {
   ExtraArguments extras(*block.getTArguments());
   PointersManager manager(block.launchContext(), "LegacyStatsOp");
 
-  if (block.getIArguments()->empty() || block.getIArguments()->size() == 1 ||
-      (block.getIArguments()->size() == 2 && INT_ARG(1) == DataTypeUtils::max<int>())) {
-    // scalar
+  std::vector<LongType> dims;
+  bool useScalar = false;
+  if (block.width() > 1) {
+    auto indices = INPUT_VARIABLE(1);
+    if (indices->lengthOf() == 0) {
+      // TF/ONNX noop_with_empty_axes identity: wired empty axes -> copy x unchanged.
+      z->assign(x);
+      NDArray::registerSpecialUse({z}, {x});
+      STORE_RESULT(*z);
+      traceExecIfNeeded(block);
+      return Status::OK;
+    }
+    dims.resize(indices->lengthOf());
+    for (LongType e = 0; e < indices->lengthOf(); e++) {
+      LongType f = indices->e<LongType>(e);
+      dims[e] = f >= 0 ? f : f + x->rankOf();
+    }
+    if ((block.getIArguments()->size() == 2 && INT_ARG(1) == DataTypeUtils::max<int>()) ||
+        dims.size() == static_cast<size_t>(x->rankOf()) || z->isScalar()) {
+      useScalar = true;
+    }
+  } else if (block.getIArguments()->empty() || block.getIArguments()->size() == 1 ||
+             (block.getIArguments()->size() == 2 && INT_ARG(1) == DataTypeUtils::max<int>())) {
+    useScalar = true;
+  } else {
+    // dimensions for TAD: skip iArgs[0] because it's biasCorrected, not a dim
+    dims.assign(block.getIArguments()->begin() + 1, block.getIArguments()->end());
+    for (size_t e = 0; e < dims.size(); e++)
+      if (dims[e] < 0) dims[e] += x->rankOf();
+    if (dims.size() == static_cast<size_t>(x->rankOf()) || z->isScalar()) {
+      useScalar = true;
+    }
+  }
+
+  if (useScalar) {
+    // scalar (or all-axes reduction into length-1 output)
     NativeOpExecutioner::execSummaryStatsScalar(block.launchContext(), opNum, sd::LegacyTensorArg::fromArray(x),
                                                 extras.argumentsAsT(z->dataType()), sd::LegacyTensorArg::fromArray(z),
                                                 biasCorrected);
   } else {
-    // dimensions for TAD
-    // skip iArgs[0] because it's biasCorrected, not a dim
-    std::vector<LongType> dims(block.getIArguments()->begin() + 1, block.getIArguments()->end());
-    for (size_t e = 0; e < dims.size(); e++)
-      if (dims[e] < 0) dims[e] += x->rankOf();
-
     REQUIRE_TRUE(dims.size() > 0, 0, "Some dimensions requuired for reduction!");
 
     if (x->isEmpty()) {
@@ -105,16 +132,18 @@ Status LegacyStatsOp::validateAndExecute(Context &block) {
 
 LegacyStatsOp::LegacyStatsOp() : LegacyOp(1) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  // Shape fn reads only input(0)'s shapeInfo, the reduction iArgs and keepDims; never a tensor value.
-  this->getOpDescriptor()->setShapeValueInputs({});
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyStatsOp::LegacyStatsOp(int opNum) : LegacyOp(1, opNum) {
   this->getOpDescriptor()->addTraits(
-      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING);
-  // Shape fn reads only input(0)'s shapeInfo, the reduction iArgs and keepDims; never a tensor value.
-  this->getOpDescriptor()->setShapeValueInputs({});
+      OP_TRAIT_REDUCTION | OP_TRAIT_FULLY_WRITING | OP_TRAIT_VALUE_DEPENDENT_SHAPE);
+  // Shape fn reads INPUT_VARIABLE(1) (axes) values when wired (block.width() > 1);
+  // natural numInputs gating excludes it for the width==1 (iArgs-only) invocation.
+  this->getOpDescriptor()->setShapeValueInputs({1});
 }
 
 LegacyOp *LegacyStatsOp::clone() { return new LegacyStatsOp(this->_opNum); }
@@ -135,10 +164,21 @@ void LegacyStatsOp::registerTypes() {
 ShapeList *LegacyStatsOp::calculateOutputShape(ShapeList *inputShape, Context &block) {
   auto inShape = inputShape->at(0);
 
+  if (block.width() > 1 && INPUT_VARIABLE(1)->lengthOf() == 0) {
+    return SHAPELIST(CONSTANT(inShape));
+  }
+
   // Summary-stats (variance, stdev) always produce a floating-point result.
   // Preserve input FP dtype; promote non-FP inputs to the default FP type.
   DataType inDtype = ArrayOptions::dataType(inShape);
   DataType outDtype = DataTypeUtils::isR(inDtype) ? inDtype : Environment::getInstance().defaultFloatDataType();
+
+  if (block.width() > 1) {
+    auto dims = INPUT_VARIABLE(1)->asVectorT<sd::LongType>();
+    auto keepDims = block.numB() > 0 ? B_ARG(0) : false;
+    sd::LongType *xShape2 = ShapeUtils::evalReduceShapeInfo('c', &dims, inShape, outDtype, keepDims, false);
+    return SHAPELIST(xShape2);
+  }
 
   // iArgs[0] = biasCorrected, iArgs[1..] = reduction dimensions (matches validateAndExecute).
   // Scalar reduction: no iArgs, just biasCorrected, or biasCorrected + MAX sentinel.

@@ -104,7 +104,6 @@ public class Dot extends BaseReduce3Op {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
-        //TODO KEEP DIMS
-        return new DotBp(sameDiff, arg(0), arg(1), f1.get(0), false, dimensions).outputs();
+        return new DotBp(sameDiff, arg(0), arg(1), f1.get(0), keepDims, dimensions).outputs();
     }
 }

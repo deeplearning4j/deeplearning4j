@@ -347,7 +347,10 @@ public class StandardDeviation extends Variance {
         //If out = stdev(in) then:
         //dL/dIn = dL/dOut * dOut/dIn
         //dOut/dIn_i = (in_i-mean)/(stdev * (n-1))
-        return new StandardDeviationBp(sameDiff, arg(), grad.get(0), biasCorrected, keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new StandardDeviationBp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg(), biasCorrected).outputVariable()
+                : new StandardDeviationBp(sameDiff, arg(), grad.get(0), biasCorrected, keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 
     @Override

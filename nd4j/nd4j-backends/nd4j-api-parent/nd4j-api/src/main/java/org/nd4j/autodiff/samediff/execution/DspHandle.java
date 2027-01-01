@@ -64,16 +64,39 @@ import java.util.stream.Collectors;
 public final class DspHandle {
 
     private final SameDiff sd;
+    private final boolean preferTraining;
 
     public DspHandle(SameDiff sd) {
+        this(sd, false);
+    }
+
+    private DspHandle(SameDiff sd, boolean preferTraining) {
         this.sd = sd;
+        this.preferTraining = preferTraining;
+    }
+
+    /**
+     * Create a {@link DspHandle} targeting the model's training DSP session
+     * ({@link SameDiff#getLastTrainingSession()}) even when an inference session also exists.
+     */
+    public static DspHandle forTraining(SameDiff sd) {
+        return new DspHandle(sd, true);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
     // Executor / handle access
     // ─────────────────────────────────────────────────────────────────────────
 
-    private DynamicShapePlanExecutor requireExecutor() {
+    private DynamicShapePlanExecutor resolveExecutorOrNull() {
+        if (preferTraining) {
+            InferenceSession trainingSession = sd.getLastTrainingSession();
+            if (trainingSession != null) {
+                DynamicShapePlanExecutor trainExec = trainingSession.getDynamicShapePlanExecutor();
+                if (trainExec != null) {
+                    return trainExec;
+                }
+            }
+        }
         InferenceSession session = sd.getOrCreateSession();
         DynamicShapePlanExecutor exec = session.getDynamicShapePlanExecutor();
         if (exec == null) {
@@ -86,6 +109,11 @@ public final class DspHandle {
                 exec = trainingSession.getDynamicShapePlanExecutor();
             }
         }
+        return exec;
+    }
+
+    private DynamicShapePlanExecutor requireExecutor() {
+        DynamicShapePlanExecutor exec = resolveExecutorOrNull();
         if (exec == null) {
             throw new IllegalStateException(
                 "DspHandle: no DynamicShapePlanExecutor. " +
@@ -118,7 +146,7 @@ public final class DspHandle {
      * Get the native plan handle, or null if not yet compiled.
      */
     public Pointer getNativePlanHandle() {
-        DynamicShapePlanExecutor exec = sd.getOrCreateSession().getDynamicShapePlanExecutor();
+        DynamicShapePlanExecutor exec = resolveExecutorOrNull();
         return exec != null ? exec.getNativePlanHandle() : null;
     }
 

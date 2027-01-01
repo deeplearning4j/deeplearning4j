@@ -115,13 +115,27 @@ public class Entropy extends BaseReduceFloatOp {
         //Then we can do sumBp(z, -dL/dOut)
         //Note d/dx(x*log(x)) = log(x)+1
 
-        return grad(sameDiff, arg(), f1.get(0), dimensions);
+        SDVariable gradX = hasDynamicDimensions()
+                ? grad(sameDiff, arg(), f1.get(0), keepDims, dynamicDimensionsArg()).get(0)
+                : grad(sameDiff, arg(), f1.get(0), keepDims, dimensions).get(0);
+        return wrapDiffResult(gradX);
     }
 
-    public static List<SDVariable> grad(SameDiff sd, SDVariable arg, SDVariable grad, long[] dimensions){
+    public static List<SDVariable> grad(SameDiff sd, SDVariable arg, SDVariable grad, long[] dimensions) {
+        return grad(sd, arg, grad, false, dimensions);
+    }
+
+    public static List<SDVariable> grad(SameDiff sd, SDVariable arg, SDVariable grad, boolean keepDims, long[] dimensions) {
         SDVariable logx = sd.math.log(arg);
         SDVariable xLogX = arg.mul(logx);
-        SDVariable sumBp = new SumBp(sd, xLogX, grad.neg(), false, dimensions).outputVariable();
+        SDVariable sumBp = new SumBp(sd, xLogX, grad.neg(), keepDims, dimensions).outputVariable();
+        return Collections.singletonList(sumBp.mul(logx.add(1.0)));
+    }
+
+    public static List<SDVariable> grad(SameDiff sd, SDVariable arg, SDVariable grad, boolean keepDims, SDVariable dimensions) {
+        SDVariable logx = sd.math.log(arg);
+        SDVariable xLogX = arg.mul(logx);
+        SDVariable sumBp = new SumBp(sd, xLogX, grad.neg(), keepDims, dimensions).outputVariable();
         return Collections.singletonList(sumBp.mul(logx.add(1.0)));
     }
 }

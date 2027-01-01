@@ -61,6 +61,7 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
 
     protected String lossVariableName;
     private Map<String, GradientUpdater> updaters;
+    private Map<String, INDArray> masterWeights;
     private List<String> trainableParams;
     private boolean trainingInitialized = false;
 
@@ -78,7 +79,7 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
         // Infer vocabSize from model's logit variable shape if not explicitly set
         if (config.getVocabSize() == 0) {
             String logitVar = config.getPolicyLogitVariable();
-            SDVariable logits = policyModel.getVariable(logitVar);
+            SDVariable logits = (logitVar != null && !logitVar.isEmpty()) ? policyModel.getVariable(logitVar) : null;
             if (logits != null && logits.getArr() != null) {
                 long[] shape = logits.getArr().shape();
                 if (shape != null && shape.length >= 1) {
@@ -117,27 +118,33 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
         lossVariableName = buildLossGraph(policyModel);
         policyModel.addLossVariable(lossVariableName);
 
-        // Collect trainable parameters
+        // Collect trainable floating-point parameters
         trainableParams = new ArrayList<>();
         for (SDVariable v : policyModel.variables()) {
-            if (v.getVariableType() == VariableType.VARIABLE) {
+            if (v.getVariableType() == VariableType.VARIABLE && v.dataType() != null && v.dataType().isFPType()) {
                 trainableParams.add(v.name());
             }
         }
 
-        // Initialize updaters
+        // Initialize updaters (FP32 state + master weights for HALF/BFLOAT16 parameters so
+        // Adam epsilon/g^2 never underflow to NaN)
         IUpdater updaterConfig = new Adam(config.getLearningRate());
         updaters = new LinkedHashMap<>();
+        masterWeights = new LinkedHashMap<>();
         for (String paramName : trainableParams) {
             INDArray param = policyModel.getVariable(paramName).getArr();
             if (param == null) continue;
+            DataType updaterDtype = SameDiff.resolveUpdaterDataType(param.dataType(), null);
             long numParams = param.length();
             long stateSize = updaterConfig.stateSize(numParams);
             INDArray stateView = stateSize > 0
-                    ? Nd4j.createUninitialized(DataType.FLOAT, 1, stateSize)
-                    : Nd4j.empty(DataType.FLOAT);
+                    ? Nd4j.createUninitialized(updaterDtype, 1, stateSize)
+                    : Nd4j.empty(updaterDtype);
             GradientUpdater gu = updaterConfig.instantiate(stateView, true);
             updaters.put(paramName, gu);
+            if (updaterDtype != param.dataType()) {
+                masterWeights.put(paramName, param.castTo(updaterDtype));
+            }
         }
 
         // Mark trainable parameters mutable on policyModel (propagating recursively to its gradFn)
@@ -212,12 +219,17 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
         double lossValue = oag.getOutputs().get(lossVariableName).meanNumber().doubleValue();
 
         // Apply gradient updates (dup each gradient to avoid mutating DSP slot buffers in-place,
-        // and sync updated weights to device so GPU/CUDA DSP replay sees the new values).
+        // run low-precision updates via FP32 master weights, and sync updated weights to device
+        // so GPU/CUDA DSP replay sees the new values).
         for (String paramName : trainableParams) {
             INDArray rawGrad = oag.getGradients().get(paramName);
             if (rawGrad == null) continue;
 
-            INDArray grad = rawGrad.dup();
+            INDArray paramArr = policyModel.getVariable(paramName).getArr();
+            if (paramArr == null) continue;
+            DataType paramDtype = paramArr.dataType();
+            DataType updaterDtype = SameDiff.resolveUpdaterDataType(paramDtype, null);
+            INDArray grad = rawGrad.dataType() == updaterDtype ? rawGrad.dup() : rawGrad.castTo(updaterDtype);
             try {
                 // Gradient clipping
                 grad = clipGradients(grad);
@@ -225,9 +237,25 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
                 // Apply updater (Adam, etc.)
                 updaters.get(paramName).applyUpdater(grad, totalSteps, totalEpochs);
 
-                // Update parameter: param -= processed_grad
-                INDArray paramArr = policyModel.getVariable(paramName).getArr();
-                paramArr.subi(grad);
+                // Update parameter (through FP32 master weight for HALF/BFLOAT16)
+                if (updaterDtype != paramDtype) {
+                    INDArray master = masterWeights.get(paramName);
+                    if (master == null || master.wasClosed()) {
+                        master = paramArr.castTo(updaterDtype);
+                        masterWeights.put(paramName, master);
+                    }
+                    master.subi(grad);
+                    INDArray narrowed = master.castTo(paramDtype);
+                    try {
+                        paramArr.assign(narrowed);
+                    } finally {
+                        if (!narrowed.wasClosed()) {
+                            narrowed.close();
+                        }
+                    }
+                } else {
+                    paramArr.subi(grad);
+                }
                 paramArr.syncToDevice();
             } finally {
                 if (!grad.wasClosed()) {
@@ -321,6 +349,9 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
             // whose getShape() returns null.
             logits3d = logits;
         }
+        if (logits3d.dataType() == DataType.HALF || logits3d.dataType() == DataType.BFLOAT16) {
+            logits3d = logits3d.castTo(prefix + "_logits_fp32", DataType.FLOAT);
+        }
         SDVariable logSM = sd.nn().logSoftmax(prefix + "_logsm", logits3d, -1);
 
         // Ensure tokenIds are 2D [batch, seq] — reshape 1D [seq] if needed
@@ -364,9 +395,16 @@ public abstract class RLAlignmentTrainer<C extends RLAlignmentConfig> {
                         vocabSize, java.util.Arrays.toString(shape));
             }
         }
-        // Ensure logits are 3D [batch, seq, vocab] — if 2D [batch, vocab], add seq=1 dimension
+        // Ensure logits are 3D [batch, seq, vocab] in at least FP32 — if 2D [batch, vocab], add seq=1 dimension
         INDArray logits3d = logits.rank() == 2 ? logits.reshape(logits.size(0), 1, logits.size(1)) : logits;
-        INDArray logSM = Transforms.log(Transforms.softmax(logits3d, false));
+        INDArray logitsFp = (logits3d.dataType() == DataType.FLOAT || logits3d.dataType() == DataType.DOUBLE)
+                ? logits3d : logits3d.castTo(DataType.FLOAT);
+        // Numerically stable log-softmax: (x - max(x)) - log(sum(exp(x - max(x))))
+        // Avoids log(softmax(x)) underflowing to -Infinity on large LLM vocabularies.
+        INDArray maxLogits = logitsFp.max(true, -1);
+        INDArray shifted = logitsFp.sub(maxLogits);
+        INDArray logSumExp = Transforms.log(Transforms.exp(shifted, true).sum(true, -1), false);
+        INDArray logSM = shifted.subi(logSumExp);
 
         long batchSize = logits3d.size(0);
         long seqLen    = logits3d.size(1);

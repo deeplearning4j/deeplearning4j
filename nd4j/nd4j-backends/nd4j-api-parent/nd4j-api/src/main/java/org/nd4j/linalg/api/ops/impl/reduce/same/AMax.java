@@ -125,8 +125,11 @@ public class AMax extends BaseReduceSameOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         SDVariable sgn = sameDiff.math().sign(arg());
-        SDVariable maxBp = new MaxBp(sameDiff, sameDiff.math().abs(arg()), f1.get(0), false, dimensions).outputVariable();
-        return Collections.singletonList(sgn.mul(maxBp));
+        SDVariable absArg = sameDiff.math().abs(arg());
+        SDVariable maxBp = hasDynamicDimensions()
+                ? new MaxBp(sameDiff, absArg, f1.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new MaxBp(sameDiff, absArg, f1.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(sgn.mul(maxBp));
     }
 
     @Override

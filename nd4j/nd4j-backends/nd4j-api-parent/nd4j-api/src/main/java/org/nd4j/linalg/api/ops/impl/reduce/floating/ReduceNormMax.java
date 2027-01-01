@@ -108,6 +108,9 @@ public class ReduceNormMax extends BaseReduceFloatOp {
 
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
-        return new NormMaxBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new NormMaxBp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new NormMaxBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 }

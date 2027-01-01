@@ -24,7 +24,10 @@ import lombok.Getter;
 import lombok.Setter;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.listeners.At;
+import org.nd4j.autodiff.listeners.BaseEvaluationListener;
+import org.nd4j.autodiff.listeners.BaseListener;
 import org.nd4j.autodiff.listeners.Listener;
+import org.nd4j.autodiff.listeners.ListenerVariables;
 import org.nd4j.autodiff.listeners.Loss;
 import org.nd4j.autodiff.listeners.Operation;
 import org.nd4j.autodiff.samediff.SDVariable;
@@ -42,6 +45,7 @@ import org.nd4j.autodiff.samediff.execution.ReplayProfileManager;
 import org.nd4j.autodiff.samediff.execution.UpdaterOpsAppender;
 import org.nd4j.autodiff.samediff.training.LossScaler;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.OpContext;
@@ -86,6 +90,10 @@ public class TrainingSession extends InferenceSession {
     // How many micro-batches have been accumulated so far in the current cycle.
     private int accumulationStep;
 
+    // FP32 master weights for low-precision (HALF / BFLOAT16) trainable parameters so optimizer
+    // state and weight updates run in full precision without FP16 epsilon/g^2 underflow or NaN.
+    private Map<String, INDArray> masterWeights;
+
 
     public TrainingSession(SameDiff sameDiff) {
         super(sameDiff);
@@ -110,6 +118,10 @@ public class TrainingSession extends InferenceSession {
     @Override
     public void closePooledResources() {
         discardAccumulatedGradients();
+        if (masterWeights != null) {
+            closeOwnedGradients(masterWeights);
+            masterWeights = null;
+        }
         super.closePooledResources();
     }
 
@@ -360,11 +372,57 @@ public class TrainingSession extends InferenceSession {
         });
     }
 
+    private boolean listenerRequiresAllOpOutputs(Listener listener) {
+        if (listener == null) {
+            return false;
+        }
+        Class<?> cls = listener.getClass();
+        if (!BaseListener.class.isAssignableFrom(cls)) {
+            return true;
+        }
+        try {
+            if (cls.getMethod("preOpExecution", SameDiff.class, At.class, SameDiffOp.class, OpContext.class)
+                    .getDeclaringClass() != BaseListener.class) {
+                return true;
+            }
+            if (cls.getMethod("opExecution", SameDiff.class, At.class, MultiDataSet.class, SameDiffOp.class,
+                    OpContext.class, INDArray[].class).getDeclaringClass() != BaseListener.class) {
+                return true;
+            }
+            if (!(listener instanceof BaseEvaluationListener)) {
+                if (cls.getMethod("activationAvailable", SameDiff.class, At.class, MultiDataSet.class,
+                        SameDiffOp.class, String.class, INDArray.class).getDeclaringClass() != BaseListener.class) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (NoSuchMethodException e) {
+            return true;
+        }
+    }
+
+    private boolean anyActiveListenerRequiresAllOpOutputs() {
+        if (this.listeners == null || this.listeners.isEmpty()) {
+            return false;
+        }
+        for (Listener l : this.listeners) {
+            if (listenerRequiresAllOpOutputs(l)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Build the full set of required variable names for DSP execution.
-     * When listeners are active, augments the base set with all op output variables so the
-     * DSP plan returns intermediate arrays needed for per-op listener callbacks.
-     * This mirrors the augmentation done in InferenceSession.output() for the inference path.
+     *
+     * <p>Only requests every intermediate op output when an active listener actually overrides
+     * per-op callbacks ({@code preOpExecution}, {@code opExecution}, or arbitrary
+     * {@code activationAvailable}). Standard training listeners such as {@code HistoryListener},
+     * {@code ScoreListener}, {@code CheckpointListener}, and {@code BaseEvaluationListener} only
+     * need their explicitly declared {@link Listener#requiredVariables(SameDiff)} (empty when no
+     * train evaluations are configured), allowing DSP buffer coloring and zero-overhead graph
+     * replay to stay active during {@code SameDiff.fit()}.</p>
      */
     private Set<String> buildDspAllRequired(ForwardExecutionDAG dag,
                                             List<String> effectiveOutputVars,
@@ -375,6 +433,20 @@ public class TrainingSession extends InferenceSession {
             return allRequired;
         }
         Set<String> dspAllRequired = new LinkedHashSet<>(allRequired);
+        boolean needAllOpOutputs = false;
+        for (Listener l : this.listeners) {
+            if (listenerRequiresAllOpOutputs(l)) {
+                needAllOpOutputs = true;
+                break;
+            }
+            ListenerVariables req = l.requiredVariables(sameDiff);
+            if (req != null && req.trainingVariables() != null) {
+                dspAllRequired.addAll(req.trainingVariables());
+            }
+        }
+        if (!needAllOpOutputs) {
+            return dspAllRequired;
+        }
         for (ExecutionNode node : dag.getExecutionOrder()) {
             if (node.getNodeType() == ExecutionNode.ExecutionNodeType.STANDARD_OP
                     || node.getNodeType() == ExecutionNode.ExecutionNodeType.MULTI_OUTPUT_OP) {
@@ -419,7 +491,8 @@ public class TrainingSession extends InferenceSession {
                                                  MultiDataSet batch,
                                                  At at) {
         if (this.listeners == null || this.listeners.isEmpty()
-                || at == null || at.operation() == null) {
+                || at == null || at.operation() == null
+                || !anyActiveListenerRequiresAllOpOutputs()) {
             return Collections.emptySet();
         }
         Set<String> firedActivationVars = new HashSet<>();
@@ -543,9 +616,9 @@ public class TrainingSession extends InferenceSession {
                 skipped++;
                 continue;
             }
-            if (at.iteration() < 5) {
+            if (log.isTraceEnabled() && at.iteration() < 5) {
                 log.trace("Raw gradient '{}' for var '{}': shape={}, mean={}, absMax={}, min={}, max={}",
-                    gradName, varName, java.util.Arrays.toString(gradArr.shape()),
+                    gradName, varName, Arrays.toString(gradArr.shape()),
                     gradArr.meanNumber(), gradArr.ameanNumber(),
                     gradArr.minNumber(), gradArr.maxNumber());
             }
@@ -1032,80 +1105,122 @@ public class TrainingSession extends InferenceSession {
         Variable var = sameDiff.getVariables().get(varName);
         INDArray paramArr = var.getVariable().getArr();
 
-        // Pre-updater regularization (L1, L2)
-        List<Regularization> r = config.getRegularizationForVariable(varName);
-        IUpdater varUpdater = config.getUpdaterForVariable(varName);
-        if (r != null && r.size() > 0) {
-            double lr = varUpdater.hasLearningRate() ? varUpdater.getLearningRate(at.iteration(), at.epoch()) : 1.0;
-            for (Regularization reg : r) {
-                if (reg.applyStep() == Regularization.ApplyStep.BEFORE_UPDATER) {
-                    if (this.listeners != null) {
-                        double score = reg.score(paramArr, at.iteration(), at.epoch());
-                        if (!currIterRegLoss.containsKey(reg.getClass())) {
-                            currIterRegLoss.put(reg.getClass(), new AtomicDouble());
+        DataType paramDtype = paramArr.dataType();
+        DataType updaterDtype = SameDiff.resolveUpdaterDataType(paramDtype, config);
+        boolean useMasterWeight = updaterDtype != paramDtype;
+        INDArray workGrad = useMasterWeight
+                ? (gradArr.dataType() == updaterDtype ? gradArr : gradArr.castTo(updaterDtype))
+                : (gradArr.dataType() == paramDtype ? gradArr : gradArr.castTo(paramDtype));
+        boolean ownsWorkGrad = workGrad != gradArr;
+        INDArray workParam = paramArr;
+        if (useMasterWeight) {
+            if (masterWeights == null) {
+                masterWeights = new LinkedHashMap<>();
+            }
+            INDArray master = masterWeights.get(varName);
+            if (master == null || master.wasClosed()
+                    || master.dataType() != updaterDtype
+                    || !Arrays.equals(master.shape(), paramArr.shape())) {
+                closeOwnedGradient(master);
+                master = paramArr.castTo(updaterDtype);
+                masterWeights.put(varName, master);
+            }
+            workParam = master;
+        }
+
+        try {
+            // Pre-updater regularization (L1, L2)
+            List<Regularization> r = config.getRegularizationForVariable(varName);
+            IUpdater varUpdater = config.getUpdaterForVariable(varName);
+            if (r != null && r.size() > 0) {
+                double lr = varUpdater.hasLearningRate() ? varUpdater.getLearningRate(at.iteration(), at.epoch()) : 1.0;
+                for (Regularization reg : r) {
+                    if (reg.applyStep() == Regularization.ApplyStep.BEFORE_UPDATER) {
+                        if (this.listeners != null) {
+                            double score = reg.score(workParam, at.iteration(), at.epoch());
+                            if (!currIterRegLoss.containsKey(reg.getClass())) {
+                                currIterRegLoss.put(reg.getClass(), new AtomicDouble());
+                            }
+                            currIterRegLoss.get(reg.getClass()).addAndGet(score);
                         }
-                        currIterRegLoss.get(reg.getClass()).addAndGet(score);
+                        reg.apply(workParam, workGrad, lr, at.iteration(), at.epoch());
                     }
-                    reg.apply(paramArr, gradArr, lr, at.iteration(), at.epoch());
                 }
             }
-        }
 
-        if (at.iteration() == 0) {
-            log.trace("Pre-updater grad '{}': shape={}, values={}", varName,
-                java.util.Arrays.toString(gradArr.shape()), gradArr.toStringFull());
-        }
+            if (log.isTraceEnabled() && at.iteration() == 0 && workGrad.length() <= 64) {
+                log.trace("Pre-updater grad '{}': shape={}, values={}", varName,
+                    Arrays.toString(workGrad.shape()), workGrad.toStringFull());
+            }
 
-        u.applyUpdater(gradArr, at.iteration(), at.epoch());
+            u.applyUpdater(workGrad, at.iteration(), at.epoch());
 
-        if (at.iteration() == 0) {
-            log.trace("Post-updater grad '{}': values={}", varName, gradArr.toStringFull());
-        }
+            if (log.isTraceEnabled() && at.iteration() == 0 && workGrad.length() <= 64) {
+                log.trace("Post-updater grad '{}': values={}", varName, workGrad.toStringFull());
+            }
 
-        // Post-apply regularization (weight decay)
-        if (r != null && r.size() > 0) {
-            double lr = varUpdater.hasLearningRate() ? varUpdater.getLearningRate(at.iteration(), at.epoch()) : 1.0;
-            for (Regularization reg : r) {
-                if (reg.applyStep() == Regularization.ApplyStep.POST_UPDATER) {
-                    if (this.listeners != null) {
-                        double score = reg.score(paramArr, at.iteration(), at.epoch());
-                        if (!currIterRegLoss.containsKey(reg.getClass())) {
-                            currIterRegLoss.put(reg.getClass(), new AtomicDouble());
+            // Post-apply regularization (weight decay)
+            if (r != null && r.size() > 0) {
+                double lr = varUpdater.hasLearningRate() ? varUpdater.getLearningRate(at.iteration(), at.epoch()) : 1.0;
+                for (Regularization reg : r) {
+                    if (reg.applyStep() == Regularization.ApplyStep.POST_UPDATER) {
+                        if (this.listeners != null) {
+                            double score = reg.score(workParam, at.iteration(), at.epoch());
+                            if (!currIterRegLoss.containsKey(reg.getClass())) {
+                                currIterRegLoss.put(reg.getClass(), new AtomicDouble());
+                            }
+                            currIterRegLoss.get(reg.getClass()).addAndGet(score);
                         }
-                        currIterRegLoss.get(reg.getClass()).addAndGet(score);
+                        reg.apply(workParam, workGrad, lr, at.iteration(), at.epoch());
                     }
-                    reg.apply(paramArr, gradArr, lr, at.iteration(), at.epoch());
                 }
             }
-        }
 
-        if (this.listeners != null) {
-            for (Listener l : this.listeners) {
-                if (l.isActive(at.operation()))
-                    l.preUpdate(sameDiff, at, var, gradArr);
+            if (this.listeners != null) {
+                for (Listener l : this.listeners) {
+                    if (l.isActive(at.operation()))
+                        l.preUpdate(sameDiff, at, var, workGrad);
+                }
+            }
+
+            // Update parameter (via FP32 master weight for HALF/BFLOAT16 parameters)
+            if (config.isMinimize()) {
+                workParam.subi(workGrad);
+            } else {
+                workParam.addi(workGrad);
+            }
+
+            if (useMasterWeight) {
+                INDArray narrowed = workParam.castTo(paramDtype);
+                try {
+                    paramArr.assign(narrowed);
+                } finally {
+                    closeOwnedGradient(narrowed);
+                }
+            }
+
+            // Force host→device sync after in-place weight update.
+            // The updater modifies the host buffer (subi/addi). Without this sync,
+            // the GPU still holds stale pre-update weights. If DSP uses frozen replay
+            // (CUDA graph), the next replay reads stale device memory → zero gradients → zero loss.
+            paramArr.syncToDevice();
+
+            log.trace("Applied updater to gradient and updated variable: {}", varName);
+        } finally {
+            if (ownsWorkGrad) {
+                closeOwnedGradient(workGrad);
             }
         }
-
-        // Update parameter
-        if (config.isMinimize()) {
-            paramArr.subi(gradArr);
-        } else {
-            paramArr.addi(gradArr);
-        }
-
-        // Force host→device sync after in-place weight update.
-        // The updater modifies the host buffer (subi/addi). Without this sync,
-        // the GPU still holds stale pre-update weights. If DSP uses frozen replay
-        // (CUDA graph), the next replay reads stale device memory → zero gradients → zero loss.
-        paramArr.syncToDevice();
-
-        log.trace("Applied updater to gradient and updated variable: {}", varName);
     }
 
     /**
-     * Detect batch shape changes between training iterations and reset the plan
-     * when shapes change, allowing the plan cache to dispatch a fresh entry.
-     * Training does NOT freeze shapes — see manageShapeFreezing comment.
+     * Track placeholder shape transitions between training iterations.
+     *
+     * <p>{@link DynamicShapePlanExecutor} already maintains a shape-keyed native plan cache
+     * supporting multi-plan switching across batch sizes and sequence-length buckets (e.g.
+     * full minibatches and tail minibatches). Calling {@code resetForNextPage()} here would
+     * destroy captured plans and GPU intermediates on every shape transition instead of letting
+     * the shape-keyed plan cache switch cleanly between cached plans.</p>
      */
     private void preparePlanForTrainingShapes(Map<String, INDArray> placeholders) {
         if (placeholders == null || placeholders.isEmpty()) {
@@ -1123,9 +1238,7 @@ public class TrainingSession extends InferenceSession {
         }
 
         if (previousPlaceholderShapes != null && !shapesMatch(previousPlaceholderShapes, currentShapes)) {
-            log.info("DSP training: shape change detected — resetting plan for batch shape");
-            executor.resetForNextPage();
-            previousPlaceholderShapes = null;
+            log.debug("DSP training: batch/sequence shape change detected — delegating to shape-keyed plan cache");
         }
     }
 

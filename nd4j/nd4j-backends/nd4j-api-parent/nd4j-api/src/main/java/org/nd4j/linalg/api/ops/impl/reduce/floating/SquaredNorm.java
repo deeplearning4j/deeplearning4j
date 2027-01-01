@@ -114,7 +114,10 @@ public class SquaredNorm extends BaseReduceFloatOp {
     }
 
     @Override
-    public List<SDVariable> doDiff(List<SDVariable> grad){
-        return new SquaredNormBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputs();
+    public List<SDVariable> doDiff(List<SDVariable> grad) {
+        SDVariable gradX = hasDynamicDimensions()
+                ? new SquaredNormBp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new SquaredNormBp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 }

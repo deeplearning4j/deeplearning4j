@@ -125,7 +125,10 @@ public class NormFrobenius extends BaseReduceFloatOp {
     public List<SDVariable> doDiff(List<SDVariable> grad) {
         //frobenius(in) = sqrt(sum(|x|^2)) == norm2(in) for real input, so
         //d frobenius(in)/dx = x / frobenius(in), exactly Norm2's gradient
-        return new Norm2Bp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new Norm2Bp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new Norm2Bp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 
     @Override

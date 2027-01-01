@@ -116,7 +116,11 @@ public class  LogEntropy extends BaseReduceFloatOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> f1) {
         //If y=log(x), and x=entropy(in) then dL/dx = dL/dy * dy/dx; d(log(x))/dx = 1/x
-        List<SDVariable> entropyGrad = Entropy.grad(sameDiff, arg(), f1.get(0), dimensions);
-        return Collections.singletonList(entropyGrad.get(0).div(sameDiff.math.exp(outputVariable())));
+        //Scale dL/dy by 1/exp(y) BEFORE broadcasting via SumBp so both tensors share the reduced shape.
+        SDVariable scaledGrad = f1.get(0).div(sameDiff.math.exp(outputVariable()));
+        SDVariable gradX = hasDynamicDimensions()
+                ? Entropy.grad(sameDiff, arg(), scaledGrad, keepDims, dynamicDimensionsArg()).get(0)
+                : Entropy.grad(sameDiff, arg(), scaledGrad, keepDims, dimensions).get(0);
+        return wrapDiffResult(gradX);
     }
 }

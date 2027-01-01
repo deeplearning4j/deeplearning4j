@@ -70,8 +70,10 @@ public class KTOConfig extends RLAlignmentConfig {
     /**
      * Name of the variable containing desirability labels.
      * Values should be 1 for desirable (good) and 0 for undesirable (bad) samples.
+     * Default: "desirable"
      */
-    private String desirabilityVariable;
+    @lombok.Builder.Default
+    private String desirabilityVariable = "desirable";
 
     @Override
     public String getMethodName() {

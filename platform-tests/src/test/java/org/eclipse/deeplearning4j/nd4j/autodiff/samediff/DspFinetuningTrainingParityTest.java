@@ -33,6 +33,7 @@ import org.nd4j.autodiff.samediff.DistillationTrainer;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.TrainingConfig;
+import org.nd4j.autodiff.samediff.api.OutAndGrad;
 import org.nd4j.autodiff.samediff.config.DPOConfig;
 import org.nd4j.autodiff.samediff.config.DistillationConfig;
 import org.nd4j.autodiff.samediff.config.DistillationConfig.DistillationType;
@@ -42,6 +43,8 @@ import org.nd4j.autodiff.samediff.config.LohaConfig;
 import org.nd4j.autodiff.samediff.config.LoraConfig;
 import org.nd4j.autodiff.samediff.config.ORPOConfig;
 import org.nd4j.autodiff.samediff.config.PeftConfig;
+import org.nd4j.autodiff.samediff.config.RewardModelConfig;
+import org.nd4j.autodiff.samediff.config.SimPOConfig;
 import org.nd4j.autodiff.samediff.config.TaskType;
 import org.nd4j.autodiff.samediff.execution.DspHandle;
 import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
@@ -50,11 +53,43 @@ import org.nd4j.autodiff.samediff.internal.InferenceSession;
 import org.nd4j.autodiff.samediff.peft.PeftModel;
 import org.nd4j.autodiff.samediff.rl.DPOTrainer;
 import org.nd4j.autodiff.samediff.rl.ORPOTrainer;
+import org.nd4j.autodiff.samediff.rl.RewardModelTrainer;
+import org.nd4j.autodiff.samediff.rl.SimPOTrainer;
 import org.nd4j.common.tests.BaseND4JTest;
 import org.nd4j.common.tests.tags.NativeTag;
 import org.nd4j.common.tests.tags.TagNames;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.MeanBp;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.Norm2Bp;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.SquaredNormBp;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.StandardDeviationBp;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.SumBp;
+import org.nd4j.linalg.api.ops.impl.reduce.bp.VarianceBp;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.AMean;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.Entropy;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.LogEntropy;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.Mean;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.Norm1;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.Norm2;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.NormMax;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.ShannonEntropy;
+import org.nd4j.linalg.api.ops.impl.reduce.floating.SquaredNorm;
+import org.nd4j.linalg.api.ops.impl.reduce.same.AMax;
+import org.nd4j.linalg.api.ops.impl.reduce.same.AMin;
+import org.nd4j.linalg.api.ops.impl.reduce.same.ASum;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Max;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Min;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Prod;
+import org.nd4j.linalg.api.ops.impl.reduce.same.Sum;
+import org.nd4j.linalg.api.ops.impl.reduce3.Dot;
+import org.nd4j.linalg.api.ops.impl.summarystats.StandardDeviation;
+import org.nd4j.linalg.api.ops.impl.summarystats.Variance;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.CausalConv1d;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedRoPE;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.SkipRmsNorm;
 import org.nd4j.linalg.dataset.MultiDataSet;
 import org.nd4j.linalg.dataset.adapter.SingletonMultiDataSetIterator;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
@@ -65,8 +100,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -588,6 +625,678 @@ public class DspFinetuningTrainingParityTest extends BaseND4JTest {
         }
     }
 
+    @Test
+    @DisplayName("HALF-precision PEFT/Adam training uses FP32 master weights (no NaN) and exposes trainingDsp()")
+    public void testHalfPrecisionAdamMasterWeightsAndTrainingDspHandle() {
+        Nd4j.getRandom().setSeed(707);
+        SameDiff base = SameDiff.create();
+        SDVariable x = base.placeHolder("x", DataType.HALF, -1, 4, 8);
+        SDVariable y = base.placeHolder("y", DataType.FLOAT, -1, 4);
+        SDVariable w1 = base.var("proj_1", Nd4j.randn(DataType.HALF, 8, 16).muli(0.2));
+        SDVariable w2 = base.var("head", Nd4j.randn(DataType.HALF, 16, 4).muli(0.2));
+        SDVariable h = base.nn().gelu(base.mmul(x, w1)).mean(false, 1);
+        SDVariable logits = base.mmul(h, w2).castTo(DataType.FLOAT).rename("logits");
+        base.loss().softmaxCrossEntropy("loss", y, logits, null);
+
+        LoraConfig lora = LoraConfig.builder()
+                .r(4).loraAlpha(8).loraDropout(0.0)
+                .targetModules(Arrays.asList("proj_1", "head"))
+                .taskType(TaskType.FEATURE_EXTRACTION)
+                .build();
+        PeftModel peft = PeftModel.fromPretrained(base, lora);
+        SameDiff sd = peft.getModel();
+        sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
+
+        INDArray xHalf = buildSeqFeatures(12).castTo(DataType.HALF);
+        INDArray yFloat = buildSeqLabels(12);
+        try {
+            // Run an inference output() BEFORE fit() so parent inference session exists too.
+            double lossBefore = evalLoss(sd, xHalf, yFloat);
+            assertTrue(Double.isFinite(lossBefore), "Initial HALF loss must be finite: " + lossBefore);
+
+            MultiDataSetIterator iter = new SingletonMultiDataSetIterator(
+                    new MultiDataSet(new INDArray[]{xHalf}, new INDArray[]{yFloat}));
+            sd.setTrainingConfig(TrainingConfig.builder()
+                    .updater(new Adam(1e-2))
+                    .dataSetFeatureMapping("x")
+                    .dataSetLabelMapping("y")
+                    .build());
+
+            for (int e = 0; e < 12; e++) {
+                sd.fit(iter, 1);
+                iter.reset();
+            }
+
+            // trainingDsp() must resolve to the training session even though output() ran first
+            DspHandle trainHandle = sd.trainingDsp();
+            assertTrue(trainHandle.isCompiled(), "sd.trainingDsp().isCompiled() must be true after fit()");
+            assertNotNull(trainHandle.getNativePlanHandle(), "sd.trainingDsp().getNativePlanHandle() must be non-null");
+
+            double lossAfter = evalLoss(sd, xHalf, yFloat);
+            assertTrue(Double.isFinite(lossAfter) && lossAfter < lossBefore * 0.7,
+                    "HALF LoRA Adam training must converge without NaN (before=" + lossBefore
+                            + ", after=" + lossAfter + ")");
+        } finally {
+            sd.close();
+            base.close();
+        }
+    }
+
+    @Test
+    @DisplayName("SkipRmsNorm 2-output residual backprop matches explicit Add + RmsNorm")
+    public void testSkipRmsNormBackpropParity() {
+        Nd4j.getRandom().setSeed(808);
+        INDArray xVal = Nd4j.randn(DataType.FLOAT, 2, 4, 8).muli(0.5);
+        INDArray skipVal = Nd4j.randn(DataType.FLOAT, 2, 4, 8).muli(0.5);
+        INDArray gammaVal = Nd4j.randn(DataType.FLOAT, 8).muli(0.2).addi(1.0);
+        INDArray wOutVal = Nd4j.randn(DataType.FLOAT, 8, 4).muli(0.3);
+
+        // Reference: explicit add + rmsNorm with both normalized and residual outputs used in loss
+        SameDiff ref = SameDiff.create();
+        SDVariable rx = ref.var("x", xVal.dup());
+        SDVariable rs = ref.var("skip", skipVal.dup());
+        SDVariable rg = ref.var("gamma", gammaVal.dup());
+        SDVariable rw = ref.var("w", wOutVal.dup());
+        SDVariable rHidden = rs.add(rx);
+        SDVariable rNorm = ref.nn().rmsNorm(rHidden, rg, 1e-5);
+        SDVariable rLoss = ref.mmul(rNorm, rw).mul(ref.mmul(rNorm, rw)).mean()
+                .add(rHidden.mul(rHidden).mean().mul(0.25)).rename("loss");
+        ref.addLossVariable(rLoss.name());
+
+        // Fused SkipRmsNorm (2 outputs: normalized + pre-norm hidden)
+        SameDiff fused = SameDiff.create();
+        SDVariable fx = fused.var("x", xVal.dup());
+        SDVariable fs = fused.var("skip", skipVal.dup());
+        SDVariable fg = fused.var("gamma", gammaVal.dup());
+        SDVariable fw = fused.var("w", wOutVal.dup());
+        SDVariable[] skipOut = new SkipRmsNorm(fused, fx, fs, fg, null, 1e-5, 2).outputVariables();
+        SDVariable fNorm = skipOut[0];
+        SDVariable fHidden = skipOut[1];
+        SDVariable fLoss = fused.mmul(fNorm, fw).mul(fused.mmul(fNorm, fw)).mean()
+                .add(fHidden.mul(fHidden).mean().mul(0.25)).rename("loss");
+        fused.addLossVariable(fLoss.name());
+
+        try {
+            List<String> vars = Arrays.asList("x", "skip", "gamma", "w");
+            OutAndGrad refOag = ref.calculateGradientsAndOutputs(Collections.emptyMap(), Collections.singletonList("loss"), vars);
+            OutAndGrad fusedOag = fused.calculateGradientsAndOutputs(Collections.emptyMap(), Collections.singletonList("loss"), vars);
+
+            assertWithinTol("SkipRmsNorm loss",
+                    refOag.getOutputs().get("loss").getDouble(0),
+                    fusedOag.getOutputs().get("loss").getDouble(0));
+            for (String v : vars) {
+                INDArray rgArr = refOag.getGradients().get(v);
+                INDArray fgArr = fusedOag.getGradients().get(v);
+                assertNotNull(fgArr, "Missing SkipRmsNorm gradient for " + v);
+                double maxDiff = rgArr.sub(fgArr).amaxNumber().doubleValue();
+                assertTrue(Double.isFinite(maxDiff) && maxDiff < 1e-4,
+                        "SkipRmsNorm grad mismatch for " + v + ": maxDiff=" + maxDiff);
+            }
+        } finally {
+            ref.close();
+            fused.close();
+        }
+    }
+
+    @Test
+    @DisplayName("FusedRoPE 2-input (dynamic positionOffset) differentiates without arity mismatch")
+    public void testFusedRoPEMultiInputDoDiff() {
+        Nd4j.getRandom().setSeed(909);
+        SameDiff sd = SameDiff.create();
+        SDVariable x = sd.var("x", Nd4j.randn(DataType.FLOAT, 2, 4, 2, 8).muli(0.3));
+        SDVariable posOffset = sd.placeHolder("position_offset", DataType.INT64);
+        SDVariable roped = new FusedRoPE(sd, x, posOffset, FusedRoPE.ROPE_TYPE_STANDARD, 10000.0, 1.0, 0).outputVariable();
+        SDVariable loss = roped.mul(roped).mean().rename("loss");
+        sd.addLossVariable(loss.name());
+        try {
+            OutAndGrad oag = sd.calculateGradientsAndOutputs(
+                    Collections.singletonMap("position_offset", Nd4j.scalar(DataType.INT64, 0L)),
+                    Collections.singletonList("loss"),
+                    Collections.singletonList("x"));
+            INDArray gx = oag.getGradients().get("x");
+            assertNotNull(gx, "FusedRoPE 2-input must produce gradient for x");
+            float[] gxVals = gx.toFloatVector();
+            float maxAbs = 0f;
+            for (float v : gxVals) {
+                assertTrue(Float.isFinite(v), "FusedRoPE 2-input gradient must be finite, got " + v);
+                maxAbs = Math.max(maxAbs, Math.abs(v));
+            }
+            assertTrue(maxAbs > 0.0f, "FusedRoPE 2-input gradient must be non-zero");
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    @DisplayName("DPO/ORPO/SimPO default config keys + HALF policy logits/weights train without NaN")
+    public void testRlPreferenceDefaultsAndHalfPolicyDtype() {
+        Nd4j.getRandom().setSeed(1010);
+        int vocab = 12;
+        INDArray chosen = Nd4j.createFromArray(new long[][]{{1, 2, 3, 4}, {2, 3, 4, 5}});
+        INDArray rejected = Nd4j.createFromArray(new long[][]{{5, 6, 7, 8}, {6, 7, 8, 9}});
+        Map<String, INDArray> batch = new LinkedHashMap<>();
+        batch.put("chosen", chosen);
+        batch.put("rejected", rejected);
+
+        // Build HALF-precision policy & reference models
+        SameDiff policy = SameDiff.create();
+        SDVariable input = policy.placeHolder("input", DataType.INT64, -1, 4);
+        SDVariable emb = policy.var("token_emb", Nd4j.randn(DataType.HALF, vocab, 8).muli(0.2));
+        SDVariable w = policy.var("lm_head", Nd4j.randn(DataType.HALF, 8, vocab).muli(0.2));
+        policy.mmul(policy.gather(emb, input, 0), w).rename("logits");
+        SameDiff ref = policy.dup();
+
+        try {
+            // DPOConfig with default chosenVariable="chosen" & rejectedVariable="rejected"
+            DPOConfig dpoCfg = DPOConfig.builder()
+                    .beta(0.1).learningRate(1e-2).maxGradNorm(1.0)
+                    .inputVariable("input").policyLogitVariable("logits")
+                    .vocabSize(vocab)
+                    .build();
+            DPOTrainer dpo = new DPOTrainer(policy, ref, dpoCfg);
+            double firstLoss = dpo.trainStep(batch);
+            double lastLoss = firstLoss;
+            for (int s = 0; s < 5; s++) {
+                lastLoss = dpo.trainStep(batch);
+            }
+            assertTrue(Double.isFinite(firstLoss) && Double.isFinite(lastLoss),
+                    "HALF DPO losses must be finite (" + firstLoss + " -> " + lastLoss + ")");
+            assertTrue(lastLoss < firstLoss,
+                    "HALF DPO loss must decrease (" + firstLoss + " -> " + lastLoss + ")");
+
+            // Verify ORPOConfig and SimPOConfig defaults validate cleanly too
+            ORPOConfig.builder().inputVariable("input").policyLogitVariable("logits").vocabSize(vocab).build().validate();
+            SimPOConfig.builder().inputVariable("input").policyLogitVariable("logits").vocabSize(vocab).build().validate();
+        } finally {
+            policy.close();
+            ref.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Mmul.doDiff skips dead matmul_bp weight gradient when weight is a frozen 2D CONSTANT")
+    public void testMmulDoDiffSkipsDeadWeightGradForFrozenConstant() {
+        Nd4j.getRandom().setSeed(1111);
+        INDArray xArr = Nd4j.randn(DataType.FLOAT, 2, 4, 8).muli(0.3);
+        INDArray wArr = Nd4j.randn(DataType.FLOAT, 12, 8).muli(0.3);
+        INDArray wArrNT = wArr.transpose().dup('c');
+
+        for (boolean transposeB : new boolean[]{false, true}) {
+            INDArray wData = transposeB ? wArr : wArrNT;
+            SameDiff frozen = SameDiff.create();
+            SameDiff trainable = SameDiff.create();
+            try {
+                SDVariable fx = frozen.var("x", xArr.dup());
+                SDVariable fw = frozen.constant("w", wData.dup());
+                SDVariable fout = frozen.mmul(fx, fw, false, transposeB, false);
+                SDVariable floss = fout.mul(fout).mean().rename("loss");
+                frozen.addLossVariable(floss.name());
+
+                SDVariable tx = trainable.var("x", xArr.dup());
+                SDVariable tw = trainable.var("w", wData.dup());
+                SDVariable tout = trainable.mmul(tx, tw, false, transposeB, false);
+                SDVariable tloss = tout.mul(tout).mean().rename("loss");
+                trainable.addLossVariable(tloss.name());
+
+                frozen.createGradFunction("x");
+                long frozenBpOps = Arrays.stream(frozen.getFunction("grad").ops())
+                        .filter(op -> "matmul_bp".equals(op.opName())).count();
+                assertEquals(0L, frozenBpOps,
+                        "Frozen 2D CONSTANT weight must emit single matmul instead of matmul_bp (transposeB=" + transposeB + ")");
+
+                INDArray gxFrozen = frozen.calculateGradients(Collections.emptyMap(), "x").get("x");
+                INDArray gxTrainable = trainable.calculateGradients(Collections.emptyMap(), "x").get("x");
+                double maxDiff = gxFrozen.sub(gxTrainable).amaxNumber().doubleValue();
+                assertTrue(Double.isFinite(maxDiff) && maxDiff < 1e-5,
+                        "Frozen-weight Mmul.doDiff must match matmul_bp for transposeB=" + transposeB + ": maxDiff=" + maxDiff);
+            } finally {
+                frozen.close();
+                trainable.close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("CausalConv1d.doDiff matches explicit shifted-tap reference for dX and dW (activation=0 and SiLU)")
+    public void testCausalConv1dBackpropParity() {
+        Nd4j.getRandom().setSeed(1212);
+        int B = 2, L = 6, D = 4, K = 3;
+        INDArray xArr = Nd4j.randn(DataType.FLOAT, B, L, D).muli(0.4);
+        INDArray wArr = Nd4j.randn(DataType.FLOAT, D, K).muli(0.4);
+        INDArray bArr = Nd4j.randn(DataType.FLOAT, D).muli(0.2);
+
+        for (int activation : new int[]{0, 1}) {
+            SameDiff fused = SameDiff.create();
+            SameDiff ref = SameDiff.create();
+            try {
+                SDVariable fx = fused.var("x", xArr.dup());
+                SDVariable fw = fused.var("w", wArr.dup());
+                SDVariable fb = fused.var("b", bArr.dup());
+                SDVariable fout = new CausalConv1d(fused, fx, fw, fb, null, null, activation, 0, 1).outputVariables()[0];
+                SDVariable floss = fout.mul(fout).mean().rename("loss");
+                fused.addLossVariable(floss.name());
+
+                // Explicit shifted-tap reference matching causal_conv1d.cu
+                SDVariable rx = ref.var("x", xArr.dup());
+                SDVariable rw = ref.var("w", wArr.dup());
+                SDVariable rb = ref.var("b", bArr.dup());
+                SDVariable sum = null;
+                for (int kk = 0; kk < K; kk++) {
+                    int wCol = K - 1 - kk;
+                    SDVariable tapW = ref.slice(rw, new int[]{0, wCol}, D, 1).reshape(1, 1, D);
+                    SDVariable shiftedX;
+                    if (kk == 0) {
+                        shiftedX = rx;
+                    } else {
+                        SDVariable zeros = ref.constant(Nd4j.zeros(DataType.FLOAT, B, kk, D));
+                        SDVariable prefix = ref.slice(rx, new int[]{0, 0, 0}, B, L - kk, D);
+                        shiftedX = ref.concat(1, zeros, prefix);
+                    }
+                    SDVariable term = shiftedX.mul(tapW);
+                    sum = (sum == null) ? term : sum.add(term);
+                }
+                sum = sum.add(rb);
+                SDVariable rout = activation == 1 ? ref.nn.swish(sum) : sum;
+                SDVariable rloss = rout.mul(rout).mean().rename("loss");
+                ref.addLossVariable(rloss.name());
+
+                Map<String, INDArray> fGrads = fused.calculateGradients(Collections.emptyMap(), "x", "w", "b");
+                Map<String, INDArray> rGrads = ref.calculateGradients(Collections.emptyMap(), "x", "w", "b");
+                for (String v : Arrays.asList("x", "w", "b")) {
+                    double maxDiff = fGrads.get(v).sub(rGrads.get(v)).amaxNumber().doubleValue();
+                    assertTrue(Double.isFinite(maxDiff) && maxDiff < 1e-4,
+                            "CausalConv1d grad mismatch for " + v + " (activation=" + activation + "): maxDiff=" + maxDiff);
+                }
+            } finally {
+                fused.close();
+                ref.close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Reference-free SimPO/ORPO/RewardModel builders default useReferenceModel=false and train cleanly")
+    public void testReferenceFreeTrainersConstructWithoutReferenceModel() {
+        Nd4j.getRandom().setSeed(1313);
+        int vocab = 10;
+        INDArray chosen = Nd4j.createFromArray(new long[][]{{1, 2, 3, 4}, {2, 3, 4, 5}});
+        INDArray rejected = Nd4j.createFromArray(new long[][]{{5, 6, 7, 8}, {6, 7, 8, 9}});
+        Map<String, INDArray> batch = new LinkedHashMap<>();
+        batch.put("chosen", chosen);
+        batch.put("rejected", rejected);
+
+        SameDiff simpoPolicy = SameDiff.create();
+        SDVariable sIn = simpoPolicy.placeHolder("input", DataType.INT64, -1, 4);
+        SDVariable sEmb = simpoPolicy.var("emb", Nd4j.randn(DataType.FLOAT, vocab, 8).muli(0.2));
+        SDVariable sW = simpoPolicy.var("w", Nd4j.randn(DataType.FLOAT, 8, vocab).muli(0.2));
+        simpoPolicy.mmul(simpoPolicy.gather(sEmb, sIn, 0), sW).rename("logits");
+        SameDiff orpoPolicy = simpoPolicy.dup();
+
+        SameDiff rewardModel = SameDiff.create();
+        SDVariable rIn = rewardModel.placeHolder("input", DataType.INT64, -1, 4);
+        SDVariable rEmb = rewardModel.var("emb", Nd4j.randn(DataType.FLOAT, vocab, 8).muli(0.2));
+        SDVariable rHead = rewardModel.var("head", Nd4j.randn(DataType.FLOAT, 8, 1).muli(0.2));
+        rewardModel.squeeze(rewardModel.mmul(rewardModel.gather(rEmb, rIn, 0).mean(1), rHead), 1).rename("reward");
+
+        try {
+            SimPOConfig sCfg = SimPOConfig.builder().inputVariable("input").policyLogitVariable("logits").vocabSize(vocab).build();
+            ORPOConfig oCfg = ORPOConfig.builder().inputVariable("input").policyLogitVariable("logits").vocabSize(vocab).build();
+            RewardModelConfig rCfg = RewardModelConfig.builder().inputVariable("input").rewardOutputVariable("reward").build();
+            assertTrue(!sCfg.isUseReferenceModel(), "SimPO must default useReferenceModel=false");
+            assertTrue(!oCfg.isUseReferenceModel(), "ORPO must default useReferenceModel=false");
+            assertTrue(!rCfg.isUseReferenceModel(), "RewardModel must default useReferenceModel=false");
+
+            double sLoss = new SimPOTrainer(simpoPolicy, sCfg).trainStep(batch);
+            double oLoss = new ORPOTrainer(orpoPolicy, oCfg).trainStep(batch);
+            double rLoss = new RewardModelTrainer(rewardModel, rCfg).trainStep(batch);
+            assertTrue(Double.isFinite(sLoss) && Double.isFinite(oLoss) && Double.isFinite(rLoss),
+                    "Reference-free trainer losses must be finite: simpo=" + sLoss + ", orpo=" + oLoss + ", reward=" + rLoss);
+        } finally {
+            simpoPolicy.close();
+            orpoPolicy.close();
+            rewardModel.close();
+        }
+    }
+
+    @Test
+    @DisplayName("DSP training omits dead Switch/Merge branch outputs instead of returning untouched scalar dummy")
+    public void testControlFlowSwitchUntakenBranchTraining() {
+        Nd4j.getRandom().setSeed(1414);
+        SameDiff sd = SameDiff.create();
+        try {
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 2, 8);
+            SDVariable y = sd.placeHolder("y", DataType.FLOAT, 2, 4);
+            SDVariable useAlt = sd.placeHolder("use_alt", DataType.BOOL);
+            SDVariable wFalse = sd.var("w_false", Nd4j.randn(DataType.FLOAT, 8, 4).muli(0.2));
+            SDVariable wTrue = sd.var("w_true", Nd4j.randn(DataType.FLOAT, 8, 4).muli(0.2));
+
+            SDVariable[] sw = sd.switchOp(x, useAlt);
+            SDVariable outFalse = sd.mmul(sw[0], wFalse);
+            SDVariable outTrue = sd.mmul(sw[1], wTrue);
+            SDVariable merged = sd.merge(outFalse, outTrue).rename("out");
+            SDVariable diff = merged.sub(y);
+            SDVariable loss = diff.mul(diff).mean().rename("loss");
+            sd.addLossVariable(loss.name());
+
+            TrainingConfig tc = TrainingConfig.builder()
+                    .updater(new Adam(1e-2))
+                    .dataSetFeatureMapping("x", "use_alt")
+                    .dataSetLabelMapping("y")
+                    .build();
+            sd.setTrainingConfig(tc);
+
+            INDArray xArr = Nd4j.randn(DataType.FLOAT, 2, 8);
+            INDArray yArr = Nd4j.randn(DataType.FLOAT, 2, 4);
+            INDArray falseFlag = Nd4j.scalar(false);
+            INDArray wFalseBefore = wFalse.getArr().dup();
+            INDArray wTrueBefore = wTrue.getArr().dup();
+
+            Map<String, INDArray> evalFeed = new LinkedHashMap<>();
+            evalFeed.put("x", xArr);
+            evalFeed.put("use_alt", falseFlag);
+            evalFeed.put("y", yArr);
+            double lossBefore = sd.outputSingle(evalFeed, "loss").getDouble(0);
+
+            // Train 4 iterations with use_alt=false: w_true is on the untaken Switch arm.
+            // Previously, DSP returned the untouched 1-element scalar dummy for w_true-grad,
+            // crashing AdamUpdater with reshape_no_copy: Cannot reshape array of 1 elements into [8, 4].
+            MultiDataSet ds = new MultiDataSet(new INDArray[]{xArr, falseFlag}, new INDArray[]{yArr});
+            for (int ep = 0; ep < 4; ep++) {
+                sd.fit(new SingletonMultiDataSetIterator(ds), 1);
+            }
+            double lossAfter = sd.outputSingle(evalFeed, "loss").getDouble(0);
+            assertTrue(Double.isFinite(lossAfter) && lossAfter < lossBefore,
+                    "Control-flow training loss must decrease (" + lossBefore + " -> " + lossAfter + ")");
+
+            double falseDelta = wFalse.getArr().sub(wFalseBefore).amaxNumber().doubleValue();
+            double trueDelta = wTrue.getArr().sub(wTrueBefore).amaxNumber().doubleValue();
+            assertTrue(falseDelta > 1e-4, "Taken branch weight w_false must update: delta=" + falseDelta);
+            assertEquals(0.0, trueDelta, 1e-7, "Untaken branch weight w_true must remain unchanged: delta=" + trueDelta);
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    @DisplayName("DSP composite replay preserves rank-0 INT64 slice scalars through concat under buffer coloring")
+    public void testCompositeReplayRank0ScalarConcatAfterSliceWithBufferColoring() {
+        Nd4j.getRandom().setSeed(1515);
+        SameDiff sd = SameDiff.create();
+        try {
+            // Earlier INT64 [1] / scalar ops holding value 4 so warmup buffer coloring can
+            // assign their 8-byte INT64 buffers to the downstream rank-0 slice scalars bDim/vDim.
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, 1, 8, 16);
+            SDVariable probe = sd.placeHolder("probe", DataType.INT64, 4, 4);
+            SDVariable probeShape = sd.shape(probe);
+            SDVariable p0 = sd.slice(probeShape, new int[]{0}, 1); // scalar 4
+            SDVariable p1 = sd.slice(probeShape, new int[]{1}, 1); // scalar 4
+            SDVariable pSum = p0.add(p1).castTo(DataType.FLOAT).reshape(1, 1, 1).mul(0.0f);
+
+            // Downstream dynamic-slice causal-LM head pattern:
+            // slice(1D shape, [i], 1) yields a rank-0 INT64 scalar; sDim.sub([1]) yields rank-1 [1];
+            // concat(0, bDim, sMinus1, vDim) promotes the two rank-0 scalars via copyDataForAssign.
+            SDVariable w = sd.var("w", Nd4j.randn(DataType.FLOAT, 16, 12).muli(0.2));
+            SDVariable logits = sd.mmul(x.add(pSum), w).rename("logits"); // [1, 8, 12]
+            SDVariable logitsShape = sd.shape(logits);
+            SDVariable bDim = sd.slice(logitsShape, new int[]{0}, 1); // scalar 1
+            SDVariable sDim = sd.slice(logitsShape, new int[]{1}, 1); // scalar 8
+            SDVariable vDim = sd.slice(logitsShape, new int[]{2}, 1); // scalar 12
+            SDVariable one = sd.constant(Nd4j.createFromArray(new long[]{1L}));
+            SDVariable zero = sd.constant(Nd4j.createFromArray(new long[]{0L}));
+            SDVariable sMinus1 = sDim.sub(one); // rank-1 [1] = [7]
+            SDVariable beginVec = sd.concat(0, zero, zero, zero);
+            SDVariable sizeVec = sd.concat(0, bDim, sMinus1, vDim);
+            SDVariable shifted = sd.slice(logits, beginVec, sizeVec);
+            SDVariable loss = shifted.mul(shifted).mean().rename("loss");
+
+            INDArray xArr = Nd4j.randn(DataType.FLOAT, 1, 8, 16);
+            INDArray probeArr = Nd4j.zeros(DataType.INT64, 4, 4);
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            feed.put("x", xArr);
+            feed.put("probe", probeArr);
+
+            double refLoss = Double.NaN;
+            // Run 6 steps so DSP advances through warmup (1-2), capture (3), and composite replay (4-6).
+            for (int step = 1; step <= 6; step++) {
+                Map<String, INDArray> out = sd.output(feed, loss.name(), logits.name());
+                double val = out.get(loss.name()).getDouble(0);
+                assertTrue(Double.isFinite(val) && val > 0.0,
+                        "Step " + step + " loss must be finite positive, got " + val);
+                if (step == 1) {
+                    refLoss = val;
+                } else {
+                    assertEquals(refLoss, val, 1e-4,
+                            "Step " + step + " replay loss must match warmup step 1");
+                }
+            }
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    @DisplayName("OnnxMultiHeadAttention doDiff matches finite differences and trains with GQA + attnBias + empty past KV")
+    public void testOnnxMultiHeadAttentionDoDiffGqaAndAttnBias() {
+        Nd4j.getRandom().setSeed(1616);
+        // 1. Finite-difference gradient verification for GQA (4 Q heads, 2 KV heads, headDim=4) with attnBias
+        SameDiff fd = SameDiff.create();
+        try {
+            int batch = 1, seq = 4, numHeads = 4, numKvHeads = 2, headDim = 4;
+            INDArray qInit = Nd4j.randn(DataType.DOUBLE, batch, seq, numHeads * headDim).muli(0.2);
+            INDArray kInit = Nd4j.randn(DataType.DOUBLE, batch, seq, numKvHeads * headDim).muli(0.2);
+            INDArray vInit = Nd4j.randn(DataType.DOUBLE, batch, seq, numKvHeads * headDim).muli(0.2);
+            INDArray biasArr = Nd4j.zeros(DataType.DOUBLE, batch, 1, seq, seq);
+            for (int r = 0; r < seq; r++) {
+                for (int c = r + 1; c < seq; c++) {
+                    biasArr.putScalar(new int[]{0, 0, r, c}, -1e9);
+                }
+            }
+            INDArray target = Nd4j.randn(DataType.DOUBLE, batch, seq, numHeads * headDim).muli(0.2);
+
+            SDVariable qVar = fd.var("q", qInit.dup());
+            SDVariable kVar = fd.var("k", kInit.dup());
+            SDVariable vVar = fd.var("v", vInit.dup());
+            SDVariable biasPh = fd.placeHolder("bias", DataType.DOUBLE, batch, 1, seq, seq);
+            SDVariable pastKPh = fd.placeHolder("past_k", DataType.DOUBLE, batch, numKvHeads, -1, headDim);
+            SDVariable pastVPh = fd.placeHolder("past_v", DataType.DOUBLE, batch, numKvHeads, -1, headDim);
+            SDVariable yPh = fd.placeHolder("y", DataType.DOUBLE, batch, seq, numHeads * headDim);
+
+            SDVariable[] mhaOuts = new OnnxMultiHeadAttention(
+                    fd, qVar, kVar, vVar, biasPh, pastKPh, pastVPh, numHeads, 0.0, false, 3).outputVariables();
+            SDVariable diff = mhaOuts[0].sub(yPh);
+            SDVariable loss = diff.mul(diff).mean().rename("loss");
+            fd.addLossVariable(loss.name());
+
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            feed.put("bias", biasArr);
+            feed.put("past_k", Nd4j.emptyWithShape(new long[]{batch, numKvHeads, 0, headDim}, DataType.DOUBLE));
+            feed.put("past_v", Nd4j.emptyWithShape(new long[]{batch, numKvHeads, 0, headDim}, DataType.DOUBLE));
+            feed.put("y", target);
+
+            Map<String, INDArray> grads = fd.calculateGradients(feed, "q", "k", "v");
+            double eps = 1e-5;
+            for (String name : new String[]{"q", "k", "v"}) {
+                INDArray param = fd.getVariable(name).getArr();
+                INDArray analytical = grads.get(name);
+                assertNotNull(analytical, "Missing gradient for " + name);
+                assertArrayEquals(param.shape(), analytical.shape(), "Gradient shape mismatch for " + name);
+                long[] pos = new long[]{0, 1, 2};
+                double orig = param.getDouble(pos);
+                param.putScalar(pos, orig + eps);
+                double lPlus = fd.outputSingle(feed, "loss").getDouble(0);
+                param.putScalar(pos, orig - eps);
+                double lMinus = fd.outputSingle(feed, "loss").getDouble(0);
+                param.putScalar(pos, orig);
+                double numerical = (lPlus - lMinus) / (2.0 * eps);
+                double analVal = analytical.getDouble(pos);
+                assertEquals(numerical, analVal, 1e-4,
+                        "Finite-diff gradient mismatch for " + name + " at [0,1,2]: num=" + numerical + " anal=" + analVal);
+            }
+        } finally {
+            fd.close();
+        }
+
+        // 2. End-to-end 5-step DSP training with LoRA-style projections + OnnxMultiHeadAttention (GQA + causal)
+        SameDiff sd = SameDiff.create();
+        try {
+            int batch = 1, seq = 6, hidden = 16, numHeads = 4, numKvHeads = 2, headDim = 4;
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, seq, hidden);
+            SDVariable y = sd.placeHolder("y", DataType.FLOAT, batch, seq, hidden);
+            SDVariable wq = sd.var("wq", Nd4j.randn(DataType.FLOAT, hidden, numHeads * headDim).muli(0.2));
+            SDVariable wk = sd.var("wk", Nd4j.randn(DataType.FLOAT, hidden, numKvHeads * headDim).muli(0.2));
+            SDVariable wv = sd.var("wv", Nd4j.randn(DataType.FLOAT, hidden, numKvHeads * headDim).muli(0.2));
+            SDVariable wo = sd.var("wo", Nd4j.randn(DataType.FLOAT, numHeads * headDim, hidden).muli(0.2));
+
+            SDVariable q = sd.mmul(x, wq);
+            SDVariable k = sd.mmul(x, wk);
+            SDVariable v = sd.mmul(x, wv);
+            SDVariable attnOut = new OnnxMultiHeadAttention(
+                    sd, q, k, v, null, null, null, numHeads, 0.0, true, 1).outputVariable();
+            SDVariable pred = sd.mmul(attnOut, wo);
+            SDVariable diff = pred.sub(y);
+            SDVariable loss = diff.mul(diff).mean().rename("loss");
+            sd.addLossVariable(loss.name());
+            sd.setTrainingConfig(TrainingConfig.builder()
+                    .updater(new Adam(2e-2))
+                    .dataSetFeatureMapping("x")
+                    .dataSetLabelMapping("y")
+                    .build());
+
+            INDArray xArr = Nd4j.randn(DataType.FLOAT, batch, seq, hidden);
+            INDArray yArr = Nd4j.randn(DataType.FLOAT, batch, seq, hidden);
+            Map<String, INDArray> evalFeed = new LinkedHashMap<>();
+            evalFeed.put("x", xArr);
+            evalFeed.put("y", yArr);
+            double lossBefore = sd.outputSingle(evalFeed, "loss").getDouble(0);
+            MultiDataSet ds = new MultiDataSet(new INDArray[]{xArr}, new INDArray[]{yArr});
+            for (int step = 0; step < 5; step++) {
+                sd.fit(new SingletonMultiDataSetIterator(ds), 1);
+            }
+            double lossAfter = sd.outputSingle(evalFeed, "loss").getDouble(0);
+            assertTrue(Double.isFinite(lossAfter) && lossAfter < lossBefore,
+                    "OnnxMultiHeadAttention DSP training loss must decrease (" + lossBefore + " -> " + lossAfter + ")");
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    @DisplayName("GatedDeltaRule doDiff matches finite differences (GQA + non-square Dk/Dv + stateIn/stateOut) and trains under DSP")
+    void testGatedDeltaRuleDoDiffFiniteDiffAndGqaTraining() {
+        // 1. Finite-difference gradient check for Q, K, V, beta, gate, stateIn with BOTH output & stateOut loss
+        SameDiff fd = SameDiff.create();
+        try {
+            int batch = 1, seq = 4, hQk = 2, hV = 4, dK = 4, dV = 6;
+            INDArray qInit = Nd4j.randn(DataType.DOUBLE, batch, seq, hQk, dK).muli(0.3);
+            INDArray kInit = Nd4j.randn(DataType.DOUBLE, batch, seq, hQk, dK).muli(0.3);
+            INDArray vInit = Nd4j.randn(DataType.DOUBLE, batch, seq, hV, dV).muli(0.3);
+            INDArray betaInit = Nd4j.rand(DataType.DOUBLE, batch, seq, hV).muli(0.6).addi(0.1);
+            INDArray gateInit = Nd4j.rand(DataType.DOUBLE, batch, seq, hV).muli(-0.5).subi(0.05);
+            INDArray s0Init = Nd4j.randn(DataType.DOUBLE, batch, hV, dK, dV).muli(0.2);
+            INDArray yOut = Nd4j.randn(DataType.DOUBLE, batch, seq, hV, dV).muli(0.3);
+            INDArray yState = Nd4j.randn(DataType.DOUBLE, batch, hV, dK, dV).muli(0.3);
+
+            SDVariable qVar = fd.var("q", qInit.dup());
+            SDVariable kVar = fd.var("k", kInit.dup());
+            SDVariable vVar = fd.var("v", vInit.dup());
+            SDVariable betaVar = fd.var("beta", betaInit.dup());
+            SDVariable gateVar = fd.var("gate", gateInit.dup());
+            SDVariable s0Var = fd.var("s0", s0Init.dup());
+            SDVariable yOutPh = fd.placeHolder("y_out", DataType.DOUBLE, batch, seq, hV, dV);
+            SDVariable yStatePh = fd.placeHolder("y_state", DataType.DOUBLE, batch, hV, dK, dV);
+
+            SDVariable[] gdrOuts = new GatedDeltaRule(fd, qVar, kVar, vVar, betaVar, gateVar, s0Var).outputVariables();
+            SDVariable dOut = gdrOuts[0].sub(yOutPh);
+            SDVariable dState = gdrOuts[1].sub(yStatePh);
+            SDVariable loss = dOut.mul(dOut).mean().add(dState.mul(dState).mean().mul(0.5)).rename("loss");
+            fd.addLossVariable(loss.name());
+
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            feed.put("y_out", yOut);
+            feed.put("y_state", yState);
+
+            String[] names = new String[]{"q", "k", "v", "beta", "gate", "s0"};
+            long[][] positions = new long[][]{
+                    {0, 2, 1, 2},
+                    {0, 1, 0, 3},
+                    {0, 2, 3, 4},
+                    {0, 2, 1},
+                    {0, 1, 2},
+                    {0, 2, 1, 3}
+            };
+            Map<String, INDArray> grads = fd.calculateGradients(feed, names);
+            double eps = 1e-5;
+            for (int i = 0; i < names.length; i++) {
+                String name = names[i];
+                INDArray param = fd.getVariable(name).getArr();
+                INDArray analytical = grads.get(name);
+                assertNotNull(analytical, "Missing gradient for " + name);
+                assertArrayEquals(param.shape(), analytical.shape(), "Gradient shape mismatch for " + name);
+                long[] pos = positions[i];
+                double orig = param.getDouble(pos);
+                param.putScalar(pos, orig + eps);
+                double lPlus = fd.outputSingle(feed, "loss").getDouble(0);
+                param.putScalar(pos, orig - eps);
+                double lMinus = fd.outputSingle(feed, "loss").getDouble(0);
+                param.putScalar(pos, orig);
+                double numerical = (lPlus - lMinus) / (2.0 * eps);
+                double analVal = analytical.getDouble(pos);
+                assertEquals(numerical, analVal, 1e-4,
+                        "Finite-diff gradient mismatch for " + name + ": num=" + numerical + " anal=" + analVal);
+            }
+        } finally {
+            fd.close();
+        }
+
+        // 2. End-to-end 5-step DSP training with GQA GatedDeltaRule (no initial state, matching Qwen3.5 forTraining)
+        SameDiff sd = SameDiff.create();
+        try {
+            int batch = 1, seq = 6, hidden = 16, hQk = 2, hV = 4, dHead = 4;
+            SDVariable x = sd.placeHolder("x", DataType.FLOAT, batch, seq, hidden);
+            SDVariable y = sd.placeHolder("y", DataType.FLOAT, batch, seq, hidden);
+            SDVariable wq = sd.var("wq", Nd4j.randn(DataType.FLOAT, hidden, hQk * dHead).muli(0.2));
+            SDVariable wk = sd.var("wk", Nd4j.randn(DataType.FLOAT, hidden, hQk * dHead).muli(0.2));
+            SDVariable wv = sd.var("wv", Nd4j.randn(DataType.FLOAT, hidden, hV * dHead).muli(0.2));
+            SDVariable wb = sd.var("wb", Nd4j.randn(DataType.FLOAT, hidden, hV).muli(0.2));
+            SDVariable wg = sd.var("wg", Nd4j.randn(DataType.FLOAT, hidden, hV).muli(0.2));
+            SDVariable wo = sd.var("wo", Nd4j.randn(DataType.FLOAT, hV * dHead, hidden).muli(0.2));
+
+            SDVariable q = sd.mmul(x, wq).reshape(batch, seq, hQk, dHead);
+            SDVariable k = sd.mmul(x, wk).reshape(batch, seq, hQk, dHead);
+            SDVariable v = sd.mmul(x, wv).reshape(batch, seq, hV, dHead);
+            SDVariable beta = sd.nn().sigmoid(sd.mmul(x, wb));
+            SDVariable gate = sd.nn().softplus(sd.mmul(x, wg)).mul(-0.2);
+
+            SDVariable gdnOut = new GatedDeltaRule(sd, q, k, v, beta, gate).outputVariables()[0]
+                    .reshape(batch, seq, hV * dHead);
+            SDVariable pred = sd.mmul(gdnOut, wo);
+            SDVariable diff = pred.sub(y);
+            SDVariable loss = diff.mul(diff).mean().rename("loss");
+            sd.addLossVariable(loss.name());
+            sd.setTrainingConfig(TrainingConfig.builder()
+                    .updater(new Adam(2e-2))
+                    .dataSetFeatureMapping("x")
+                    .dataSetLabelMapping("y")
+                    .build());
+
+            INDArray xArr = Nd4j.randn(DataType.FLOAT, batch, seq, hidden);
+            INDArray yArr = Nd4j.randn(DataType.FLOAT, batch, seq, hidden);
+            Map<String, INDArray> evalFeed = new LinkedHashMap<>();
+            evalFeed.put("x", xArr);
+            evalFeed.put("y", yArr);
+            double lossBefore = sd.outputSingle(evalFeed, "loss").getDouble(0);
+            MultiDataSet ds = new MultiDataSet(new INDArray[]{xArr}, new INDArray[]{yArr});
+            for (int step = 0; step < 5; step++) {
+                sd.fit(new SingletonMultiDataSetIterator(ds), 1);
+            }
+            double lossAfter = sd.outputSingle(evalFeed, "loss").getDouble(0);
+            assertTrue(Double.isFinite(lossAfter) && lossAfter < lossBefore,
+                    "GatedDeltaRule DSP training loss must decrease (" + lossBefore + " -> " + lossAfter + ")");
+        } finally {
+            sd.close();
+        }
+    }
+
     private static PeftConfig peftConfigFor(String adapterType) {
         switch (adapterType) {
             case "LORA":
@@ -692,6 +1401,368 @@ public class DspFinetuningTrainingParityTest extends BaseND4JTest {
                 .dataSetLabelMapping("y")
                 .build());
         return sd.fit(iter, epochs).getLossCurve().getLossValues();
+    }
+
+    @Test
+    @DisplayName("Reduce doDiff: keepDims=true/false & LogEntropy broadcast order match finite differences")
+    public void testReduceDoDiffKeepDimsAndLogEntropyBroadcastFiniteDiff() {
+        Nd4j.getRandom().setSeed(20270101L);
+        final long[] shape = new long[]{2, 3, 4};
+        final long[] dims = new long[]{1};
+        final double eps = 1e-3;
+
+        // Strictly positive, distinct values away from ties/kinks (for Entropy/LogEntropy/AMax/AMin/sign).
+        INDArray posX = Nd4j.linspace(0.25, 0.85, 24, DataType.FLOAT).reshape(shape);
+        INDArray signedX = Nd4j.create(new float[]{
+                -1.7f,  0.4f, -0.9f,  1.2f,
+                 0.6f, -1.5f,  1.9f, -0.3f,
+                -0.5f,  1.1f, -0.2f,  1.6f,
+                 1.4f, -0.8f,  0.3f, -1.8f,
+                -1.1f,  0.7f, -1.3f,  0.5f,
+                 0.9f, -0.6f,  1.5f, -0.4f
+        }, shape);
+        INDArray signedY = Nd4j.create(new float[]{
+                 0.5f, -0.7f,  1.1f, -0.4f,
+                -0.9f,  0.8f, -0.3f,  1.2f,
+                 0.6f, -1.0f,  0.4f, -0.8f,
+                -0.5f,  1.3f, -0.6f,  0.9f,
+                 0.7f, -0.4f,  1.0f, -1.1f,
+                -0.8f,  0.3f, -0.9f,  0.6f
+        }, shape);
+
+        String[] ops = {"amean", "asum", "amax", "amin", "entropy", "logentropy", "dot"};
+        for (String op : ops) {
+            for (boolean keepDims : new boolean[]{false, true}) {
+                INDArray xData = (op.equals("entropy") || op.equals("logentropy")) ? posX : signedX;
+                long[] outShape = keepDims ? new long[]{2, 1, 4} : new long[]{2, 4};
+                INDArray wData = Nd4j.linspace(0.3, 1.1, 8, DataType.FLOAT).reshape(outShape);
+
+                SameDiff sd = SameDiff.create();
+                SDVariable x = sd.var("x", xData.dup());
+                SDVariable y = op.equals("dot") ? sd.var("y", signedY.dup()) : null;
+                SDVariable w = sd.constant("w", wData.dup());
+                SDVariable out;
+                switch (op) {
+                    case "amean":
+                        out = new AMean(sd, x, dims, keepDims).outputVariable();
+                        break;
+                    case "asum":
+                        out = new ASum(sd, x, dims, keepDims).outputVariable();
+                        break;
+                    case "amax":
+                        out = new AMax(sd, x, dims, keepDims).outputVariable();
+                        break;
+                    case "amin":
+                        out = new AMin(sd, x, dims, keepDims).outputVariable();
+                        break;
+                    case "entropy":
+                        out = new Entropy(sd, x, dims, keepDims).outputVariable();
+                        break;
+                    case "logentropy":
+                        out = new LogEntropy(sd, x, dims, keepDims).outputVariable();
+                        break;
+                    case "dot": {
+                        Dot dotOp = new Dot(sd, x, y, dims);
+                        dotOp.setKeepDims(keepDims);
+                        out = dotOp.outputVariable();
+                        break;
+                    }
+                    default:
+                        throw new IllegalStateException(op);
+                }
+                SDVariable loss = out.mul(w).sum("loss");
+                Map<String, INDArray> grads = sd.calculateGradients(Collections.emptyMap(),
+                        op.equals("dot") ? Arrays.asList("x", "y") : Collections.singletonList("x"));
+                INDArray analyticDx = grads.get("x").dup();
+                assertArrayEquals(shape, analyticDx.shape(), op + " keepDims=" + keepDims + " grad shape");
+
+                // Central finite differences on x
+                INDArray flatX = xData.reshape(-1);
+                INDArray flatAnalytic = analyticDx.reshape(-1);
+                double maxErr = 0.0;
+                int worstIdx = -1;
+                double worstAna = 0.0;
+                double worstNum = 0.0;
+                double worstLp = 0.0;
+                double worstLm = 0.0;
+                for (int i = 0; i < flatX.length(); i++) {
+                    INDArray xp = xData.dup();
+                    xp.reshape(-1).putScalar(i, flatX.getDouble(i) + eps);
+                    INDArray xm = xData.dup();
+                    xm.reshape(-1).putScalar(i, flatX.getDouble(i) - eps);
+                    double lp = evalSingleScalarLoss(op, xp, signedY, wData, dims, keepDims);
+                    double lm = evalSingleScalarLoss(op, xm, signedY, wData, dims, keepDims);
+                    double num = (lp - lm) / (2.0 * eps);
+                    double ana = flatAnalytic.getDouble(i);
+                    double err = Math.abs(ana - num);
+                    if (err > maxErr) {
+                        maxErr = err;
+                        worstIdx = i;
+                        worstAna = ana;
+                        worstNum = num;
+                        worstLp = lp;
+                        worstLm = lm;
+                    }
+                }
+                assertTrue(maxErr < 5e-2,
+                        op + " keepDims=" + keepDims + " finite-diff mismatch: maxErr=" + maxErr
+                                + " at i=" + worstIdx + " ana=" + worstAna + " num=" + worstNum
+                                + " lp=" + worstLp + " lm=" + worstLm);
+                sd.close();
+            }
+        }
+    }
+
+    private static double evalSingleScalarLoss(String op, INDArray xData, INDArray yData, INDArray wData,
+                                               long[] dims, boolean keepDims) {
+        SameDiff sd = SameDiff.create();
+        try {
+            SDVariable x = sd.constant("x", xData.dup());
+            SDVariable w = sd.constant("w", wData.dup());
+            SDVariable out;
+            switch (op) {
+                case "amean":
+                    out = new AMean(sd, x, dims, keepDims).outputVariable();
+                    break;
+                case "asum":
+                    out = new ASum(sd, x, dims, keepDims).outputVariable();
+                    break;
+                case "amax":
+                    out = new AMax(sd, x, dims, keepDims).outputVariable();
+                    break;
+                case "amin":
+                    out = new AMin(sd, x, dims, keepDims).outputVariable();
+                    break;
+                case "entropy":
+                    out = new Entropy(sd, x, dims, keepDims).outputVariable();
+                    break;
+                case "logentropy":
+                    out = new LogEntropy(sd, x, dims, keepDims).outputVariable();
+                    break;
+                case "dot": {
+                    Dot dotOp = new Dot(sd, x, sd.constant("y", yData.dup()), dims);
+                    dotOp.setKeepDims(keepDims);
+                    out = dotOp.outputVariable();
+                    break;
+                }
+                default:
+                    throw new IllegalStateException(op);
+            }
+            out.mul(w).sum("loss");
+            return sd.outputSingle(Collections.emptyMap(), "loss").getDouble(0);
+        } finally {
+            sd.close();
+        }
+    }
+
+    @Test
+    @DisplayName("Reduce dynamic SDVariable axes: doDiff parity, 3-axis CONTROL canonicalization, and double-backprop")
+    public void testReduceDynamicAxesDoDiffAndDoubleBackprop() {
+        final long[] shape = new long[]{2, 3, 4};
+        INDArray posX = Nd4j.linspace(0.25, 0.85, 24, DataType.FLOAT).reshape(shape);
+        INDArray signedX = Nd4j.create(new float[]{
+                -1.7f,  0.4f, -0.9f,  1.2f,
+                 0.6f, -1.5f,  1.9f, -0.3f,
+                -0.5f,  1.1f, -0.2f,  1.6f,
+                 1.4f, -0.8f,  0.3f, -1.8f,
+                -1.1f,  0.7f, -1.3f,  0.5f,
+                 0.9f, -0.6f,  1.5f, -0.4f
+        }, shape);
+
+        // 1) Dynamic SDVariable axes across all BaseReduceOp subclasses: compare against static long[] axes.
+        //    Includes BOTH 2-element partial axes [0, 2] AND 3-element full axes [0, 1, 2] (exercises
+        //    VulkanSegmentRecorder CONTROL-input non-canonicalization when axes length > 2).
+        long[][] axisCases = new long[][]{{0, 2}, {0, 1, 2}};
+        String[] dynOps = {
+                "mean", "sum", "max", "min", "prod", "norm1", "norm2", "normmax", "sqnorm",
+                "var_uncorr", "var_corr", "std_uncorr", "std_corr",
+                "amean", "asum", "amax", "amin", "entropy", "logentropy", "shannon"
+        };
+        for (long[] axesArr : axisCases) {
+            for (boolean keepDims : new boolean[]{false, true}) {
+                long[] outShape;
+                if (axesArr.length == 2) {
+                    outShape = keepDims ? new long[]{1, 3, 1} : new long[]{3};
+                } else {
+                    outShape = keepDims ? new long[]{1, 1, 1} : new long[]{};
+                }
+                INDArray wData = outShape.length == 0
+                        ? Nd4j.scalar(0.75f)
+                        : Nd4j.linspace(0.4, 1.2, (int) Nd4j.zeros(outShape).length(), DataType.FLOAT).reshape(outShape);
+
+                for (String op : dynOps) {
+                    INDArray xData = (op.equals("entropy") || op.equals("logentropy") || op.equals("shannon"))
+                            ? posX : signedX;
+                    INDArray staticGrad = evalReduceGrad(op, xData, wData, axesArr, keepDims, false);
+                    INDArray dynamicGrad = evalReduceGrad(op, xData, wData, axesArr, keepDims, true);
+                    assertArrayEquals(staticGrad.shape(), dynamicGrad.shape(),
+                            op + " axes=" + Arrays.toString(axesArr) + " keepDims=" + keepDims + " grad shape");
+                    double maxDiff = staticGrad.sub(dynamicGrad).amaxNumber().doubleValue();
+                    assertTrue(maxDiff < 1e-4,
+                            op + " axes=" + Arrays.toString(axesArr) + " keepDims=" + keepDims
+                                    + " dynamic vs static grad mismatch: maxDiff=" + maxDiff);
+                }
+            }
+        }
+
+        // 2) Double-backprop through 3-input dynamic-axes *Bp ops (arity = 3: x, gradO, axes).
+        INDArray gOutData = Nd4j.create(new float[]{0.5f, -1.2f, 0.8f}, new long[]{3});
+        INDArray uData = Nd4j.linspace(-0.5, 0.9, 24, DataType.FLOAT).reshape(shape);
+        String[] bpOps = {"mean_bp", "sum_bp", "norm2_bp", "sqnorm_bp", "var_bp", "std_bp"};
+        for (String bp : bpOps) {
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.var("x", signedX.dup());
+            SDVariable gOut = sd.var("gOut", gOutData.dup());
+            SDVariable axes = sd.constant("axes", Nd4j.createFromArray(0, 2));
+            SDVariable u = sd.constant("u", uData.dup());
+            SDVariable gradX;
+            switch (bp) {
+                case "mean_bp":
+                    gradX = new MeanBp(sd, x, gOut, false, axes).outputVariable();
+                    break;
+                case "sum_bp":
+                    gradX = new SumBp(sd, x, gOut, false, axes).outputVariable();
+                    break;
+                case "norm2_bp":
+                    gradX = new Norm2Bp(sd, x, gOut, false, axes).outputVariable();
+                    break;
+                case "sqnorm_bp":
+                    gradX = new SquaredNormBp(sd, x, gOut, false, axes).outputVariable();
+                    break;
+                case "var_bp":
+                    gradX = new VarianceBp(sd, x, gOut, false, axes, true).outputVariable();
+                    break;
+                case "std_bp":
+                    gradX = new StandardDeviationBp(sd, x, gOut, false, axes, true).outputVariable();
+                    break;
+                default:
+                    throw new IllegalStateException(bp);
+            }
+            gradX.mul(u).sum("loss");
+            Map<String, INDArray> secondGrads = sd.calculateGradients(Collections.emptyMap(),
+                    Arrays.asList("x", "gOut"));
+            assertNotNull(secondGrads.get("x"), bp + " second grad x");
+            assertNotNull(secondGrads.get("gOut"), bp + " second grad gOut");
+            assertArrayEquals(shape, secondGrads.get("x").shape(), bp + " second grad x shape");
+            assertArrayEquals(gOutData.shape(), secondGrads.get("gOut").shape(), bp + " second grad gOut shape");
+            assertTrue(Double.isFinite(secondGrads.get("gOut").sumNumber().doubleValue()),
+                    bp + " second grad gOut must be finite");
+            sd.close();
+        }
+
+        // 3) Multi-shape reduce_mean_bp scaling invariance (Bug #20 + VulkanSegmentRecorder scalar check):
+        //    execute two distinct non-canonical shapes in the same process and verify exact 1/N scaling on both.
+        long[][] meanShapes = new long[][]{{1, 4, 16}, {2, 5, 7}};
+        for (long[] ms : meanShapes) {
+            SameDiff sd = SameDiff.create();
+            SDVariable x = sd.var("x", Nd4j.ones(DataType.FLOAT, ms));
+            x.mean().rename("loss");
+            INDArray dx = sd.calculateGradients(Collections.emptyMap(), Collections.singletonList("x")).get("x");
+            double expected = 1.0 / (ms[0] * ms[1] * ms[2]);
+            double maxDiff = dx.sub(expected).amaxNumber().doubleValue();
+            assertTrue(maxDiff < 1e-5, "reduce_mean_bp shape=" + Arrays.toString(ms)
+                    + " expected=" + expected + " maxDiff=" + maxDiff);
+            sd.close();
+        }
+    }
+
+    private static INDArray evalReduceGrad(String op, INDArray xData, INDArray wData, long[] axesArr,
+                                           boolean keepDims, boolean dynamicAxes) {
+        SameDiff sd = SameDiff.create();
+        try {
+            SDVariable x = sd.var("x", xData.dup());
+            SDVariable w = sd.constant("w", wData.dup());
+            SDVariable axesVar = dynamicAxes ? sd.constant("axes", Nd4j.createFromArray(axesArr).castTo(DataType.INT32)) : null;
+            SDVariable out;
+            switch (op) {
+                case "mean":
+                    out = dynamicAxes ? new Mean(sd, x, axesVar, keepDims).outputVariable()
+                            : new Mean(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "sum":
+                    out = dynamicAxes ? new Sum(sd, x, axesVar, keepDims).outputVariable()
+                            : new Sum(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "max":
+                    out = dynamicAxes ? new Max(sd, x, axesVar, keepDims).outputVariable()
+                            : new Max(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "min":
+                    out = dynamicAxes ? new Min(sd, x, axesVar, keepDims).outputVariable()
+                            : new Min(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "prod":
+                    out = dynamicAxes ? new Prod(sd, x, axesVar, keepDims).outputVariable()
+                            : new Prod(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "norm1":
+                    out = dynamicAxes ? new Norm1(sd, x, axesVar, keepDims).outputVariable()
+                            : new Norm1(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "norm2":
+                    out = dynamicAxes ? new Norm2(sd, x, axesVar, keepDims).outputVariable()
+                            : new Norm2(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "normmax":
+                    out = dynamicAxes ? new NormMax(sd, x, axesVar, keepDims).outputVariable()
+                            : new NormMax(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "sqnorm":
+                    out = dynamicAxes ? new SquaredNorm(sd, x, axesVar, keepDims).outputVariable()
+                            : new SquaredNorm(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "var_uncorr":
+                    out = dynamicAxes ? new Variance(sd, x, axesVar, keepDims, 0.0, 0.0, false).outputVariable()
+                            : new Variance(sd, x, false, keepDims, axesArr).outputVariable();
+                    break;
+                case "var_corr":
+                    out = dynamicAxes ? new Variance(sd, x, axesVar, keepDims, 0.0, 0.0, true).outputVariable()
+                            : new Variance(sd, x, true, keepDims, axesArr).outputVariable();
+                    break;
+                case "std_uncorr":
+                    out = dynamicAxes ? new StandardDeviation(sd, x, axesVar, keepDims, 0.0, 0.0, false).outputVariable()
+                            : new StandardDeviation(sd, x, false, keepDims, axesArr).outputVariable();
+                    break;
+                case "std_corr":
+                    out = dynamicAxes ? new StandardDeviation(sd, x, axesVar, keepDims, 0.0, 0.0, true).outputVariable()
+                            : new StandardDeviation(sd, x, true, keepDims, axesArr).outputVariable();
+                    break;
+                case "amean":
+                    out = dynamicAxes ? new AMean(sd, x, axesVar, keepDims).outputVariable()
+                            : new AMean(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "asum":
+                    out = dynamicAxes ? new ASum(sd, x, axesVar, keepDims).outputVariable()
+                            : new ASum(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "amax":
+                    out = dynamicAxes ? new AMax(sd, x, axesVar, keepDims).outputVariable()
+                            : new AMax(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "amin":
+                    out = dynamicAxes ? new AMin(sd, x, axesVar, keepDims).outputVariable()
+                            : new AMin(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "entropy":
+                    out = dynamicAxes ? new Entropy(sd, x, axesVar, keepDims).outputVariable()
+                            : new Entropy(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "logentropy":
+                    out = dynamicAxes ? new LogEntropy(sd, x, axesVar, keepDims).outputVariable()
+                            : new LogEntropy(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                case "shannon":
+                    out = dynamicAxes ? new ShannonEntropy(sd, x, axesVar, keepDims).outputVariable()
+                            : new ShannonEntropy(sd, x, axesArr, keepDims).outputVariable();
+                    break;
+                default:
+                    throw new IllegalStateException(op);
+            }
+            out.mul(w).sum("loss");
+            return sd.calculateGradients(Collections.emptyMap(), Collections.singletonList("x")).get("x").dup();
+        } finally {
+            sd.close();
+        }
     }
 
     private static void assertWithinTol(String label, double expected, double actual) {

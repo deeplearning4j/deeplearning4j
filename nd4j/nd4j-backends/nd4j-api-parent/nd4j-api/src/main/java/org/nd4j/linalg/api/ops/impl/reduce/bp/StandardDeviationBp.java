@@ -125,6 +125,6 @@ public class StandardDeviationBp extends BaseReductionBp {
         SDVariable dLdx = g.mul(u.sub(uBar).sub(cVec.mul(e).div(nPrime)));
         SDVariable dLdGradOutputKeepTrue = e.div(nPrime);
 
-        return Arrays.asList(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
+        return wrapBpDiffResult(dLdx, collapseToGradOutputShape(dLdGradOutputKeepTrue, gradAtOutput));
     }
 }

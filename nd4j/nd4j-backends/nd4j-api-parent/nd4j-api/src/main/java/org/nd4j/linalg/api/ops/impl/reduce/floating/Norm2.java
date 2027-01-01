@@ -117,7 +117,10 @@ public class Norm2 extends BaseReduceFloatOp {
     @Override
     public List<SDVariable> doDiff(List<SDVariable> grad) {
         //d norm2(in)/dx = x / norm2(in)
-        return new Norm2Bp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputs();
+        SDVariable gradX = hasDynamicDimensions()
+                ? new Norm2Bp(sameDiff, arg(), grad.get(0), keepDims, dynamicDimensionsArg()).outputVariable()
+                : new Norm2Bp(sameDiff, arg(), grad.get(0), keepDims, dimensions).outputVariable();
+        return wrapDiffResult(gradX);
     }
 
 

@@ -90,11 +90,9 @@ public class ORPOTrainer extends RLAlignmentTrainer<ORPOConfig> {
         // Log odds ratio: chosen_lp - rejected_lp
         SDVariable logOdds = chosenLP.sub("_orpo_log_odds", rejectedLP);
 
-        // Odds ratio loss: -log_sigmoid(log_odds)
-        SDVariable sigmoidOdds = sd.nn().sigmoid("_orpo_sigmoid_odds", logOdds);
-        SDVariable logSigmoidOdds = sd.math().log("_orpo_log_sigmoid",
-                sigmoidOdds.add("_orpo_sigmoid_eps", 1e-10));
-        SDVariable oddsRatioLoss = logSigmoidOdds.neg("_orpo_neg_log_sigmoid").mean("_orpo_odds_loss");
+        // Odds ratio loss: -log_sigmoid(log_odds) = softplus(-log_odds)
+        SDVariable oddsRatioLoss = sd.nn().softplus("_orpo_softplus_odds",
+                logOdds.neg("_orpo_neg_log_odds")).mean("_orpo_odds_loss");
 
         // Total loss: sft_loss + lambda * odds_ratio_loss
         SDVariable loss = sftLoss.add("_orpo_loss", oddsRatioLoss.mul("_orpo_lambda_scaled", lambda));
