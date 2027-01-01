@@ -272,7 +272,7 @@ public class LastKVRetrofittedModel {
     }
 
     /**
-     * Return names of trainable parameters (honoring {@link LastKVConfig#isFreezeBackboneMlp()}).
+     * Return names of trainable parameters (honoring {@code LastKVConfig#isFreezeBackboneMlp()}).
      */
     public List<String> getTrainableParameterNames() {
         List<String> names = new ArrayList<>();
