@@ -178,7 +178,7 @@ class R2CacheTests(unittest.TestCase):
         self.assertNotIn("args+=(--azure-cache)", action)
         self.assertEqual(3, action.count("start-server: 'false'"))
         workflow = (ROOT / ".github/workflows/_release-worker.yml").read_text()
-        self.assertEqual(2, workflow.count("r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}"))
+        self.assertEqual(3, workflow.count("r2-access-key-id: ${{ secrets.R2_ACCESS_KEY_ID }}"))
         self.assertNotIn("azure-cache-connection-string:", workflow)
         self.assertIn("release/github/dependency-cache.py", action)
 

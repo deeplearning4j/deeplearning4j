@@ -93,22 +93,40 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp -N install -DskipTests -Dmaven.javadoc.skip=true
-          mvn -B -ntp -f nd4j/pom.xml -N install -DskipTests -Dmaven.javadoc.skip=true
-          mvn -B -ntp -f nd4j/samediff-audio/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -Pcpu \
+            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native,nd4j/nd4j-tokenizers/tokenizers-native \
+            -am install -DskipTests -Dmaven.javadoc.skip=true \
+            -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true
           mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
           mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
             -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true
+          # Pure-Java unit tests do not load native shared libraries; satisfy the
+          # platform-classifier coordinates declared for GraalVM AOT packaging.
+          STUB_JAR="${RUNNER_TEMP}/empty-native-stub.jar"
+          mkdir -p "${RUNNER_TEMP}/stub"
+          jar cf "${STUB_JAR}" -C "${RUNNER_TEMP}/stub" .
+          mvn -B -ntp install:install-file -Dfile="${STUB_JAR}" \
+            -DgroupId=org.eclipse.deeplearning4j -DartifactId=nd4j-native \
+            -Dversion=1.0.0-SNAPSHOT -Dpackaging=jar -Dclassifier=linux-x86_64
+          mvn -B -ntp install:install-file -Dfile="${STUB_JAR}" \
+            -DgroupId=org.eclipse.deeplearning4j -DartifactId=tokenizers-native \
+            -Dversion=1.0.0-SNAPSHOT -Dpackaging=jar -Dclassifier=linux-x86_64
           mvn -B -ntp -f nd4j/sdx-aot/pom.xml test -Dmaven.javadoc.skip=true
 
       - name: Run SdxAotContractTest (cross-language ABI v2 + header + exports)
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp -f platform-tests/pom.xml test \
-            -Dbackend.artifactId=nd4j-native \
-            -Dtest=SdxAotContractTest \
-            -DskipTestResourceEnforcement=true
+          # SdxAotContractTest is a pure source-contract JUnit 5 test (no native/DL4J runtime imports).
+          CONTRACT_CP="$(mvn -B -ntp -q -f nd4j/sdx-aot/pom.xml dependency:build-classpath -DincludeScope=test -Dmdep.outputFile=/dev/stdout)"
+          mkdir -p "${RUNNER_TEMP}/sdx-contract-classes"
+          javac -cp "${CONTRACT_CP}" -d "${RUNNER_TEMP}/sdx-contract-classes" \
+            platform-tests/src/test/java/org/eclipse/deeplearning4j/nd4j/autodiff/sdx/SdxAotContractTest.java
+          mvn -B -ntp -q dependency:get -Dartifact=org.junit.platform:junit-platform-console-standalone:1.10.2
+          java -jar "${HOME}/.m2/repository/org/junit/platform/junit-platform-console-standalone/1.10.2/junit-platform-console-standalone-1.10.2.jar" \
+            --class-path "${RUNNER_TEMP}/sdx-contract-classes:${CONTRACT_CP}" \
+            --select-class org.eclipse.deeplearning4j.nd4j.autodiff.sdx.SdxAotContractTest \
+            --fail-if-no-tests
 
   webgpu-wasm-runtime:
     name: WebGPU + WebAssembly SDX Runtime (CLI + wasm32 + Tests)

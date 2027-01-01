@@ -106,7 +106,14 @@ public:
                 int concurrentManaged = 0;
                 if (cudaDeviceGetAttribute(&concurrentManaged, cudaDevAttrConcurrentManagedAccess, deviceId) == cudaSuccess
                     && concurrentManaged != 0) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+                    cudaMemLocation loc{};
+                    loc.type = cudaMemLocationTypeDevice;
+                    loc.id = deviceId;
+                    cudaMemAdvise(ptr, bytes, cudaMemAdviseSetAccessedBy, loc);
+#else
                     cudaMemAdvise(ptr, bytes, cudaMemAdviseSetAccessedBy, deviceId);
+#endif
                 }
             }
         } else {
