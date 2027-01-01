@@ -22,6 +22,7 @@ package org.nd4j.ggml.convert;
 
 import lombok.Builder;
 import lombok.Data;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.common.config.ND4JInferenceWeightDataType;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.device.DeviceType;
@@ -166,6 +167,21 @@ public class ConversionOptions {
      */
     @Builder.Default
     private int kvQuantFormat = 0;
+
+    /**
+     * Optional native NVMe SSD / tiered Mixture-of-Experts streaming configuration.
+     *
+     * <p>When non-null, 3D routed MoE expert stacks ({@code blk.*.ffn_{gate,up,down,gate_up}_exps.weight})
+     * are NOT loaded eagerly into RAM/VRAM during GGUF conversion; instead, their exact shard paths and
+     * byte offsets are registered in a {@link NativeExpertStreamStore} and routed layers emit
+     * {@link org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn} ops.</p>
+     */
+    private NativeExpertStreamStore.Config ssdExpertOffloadConfig;
+
+    /** Returns {@code true} when SSD / tiered MoE expert offloading is enabled. */
+    public boolean isSsdExpertOffloadEnabled() {
+        return ssdExpertOffloadConfig != null;
+    }
 
     /**
      * How to handle quantized weights during conversion

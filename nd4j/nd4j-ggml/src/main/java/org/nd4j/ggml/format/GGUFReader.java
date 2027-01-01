@@ -471,6 +471,23 @@ public class GGUFReader implements Closeable {
     }
 
     /**
+     * Resolve the owning GGUF shard {@link File} for {@code tensorInfo} (transparently handling
+     * multi-part split GGUF archives).
+     */
+    public File getTensorFile(GGMLTensorInfo tensorInfo) throws IOException {
+        return resolveOwner(tensorInfo).file;
+    }
+
+    /**
+     * Return the exact absolute byte offset of {@code tensorInfo}'s raw payload within its owning
+     * shard file ({@link #getTensorFile(GGMLTensorInfo)}).
+     */
+    public long getTensorAbsoluteOffset(GGMLTensorInfo tensorInfo) throws IOException {
+        GGUFReader owner = resolveOwner(tensorInfo);
+        return Math.addExact(owner.dataOffset, tensorInfo.getDataOffset());
+    }
+
+    /**
      * Read the raw data for a tensor
      */
     public byte[] readTensorData(GGMLTensorInfo tensorInfo) throws IOException {

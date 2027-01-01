@@ -38,6 +38,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.autodiff.samediff.config.ExecutionResult;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
@@ -52,6 +53,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.DotProductAttentionV2;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GatedDeltaRule;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheQuantize;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.KVCacheDequantize;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.OnnxMultiHeadAttention;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.indexing.conditions.Conditions;
@@ -184,6 +186,38 @@ public class GenerationPipeline implements AutoCloseable {
 
     @Getter
     private final SameDiff decoder;
+
+    /** Optional NVMe SSD / tiered MoE expert streaming store attached to or discovered from {@link #decoder}. */
+    @Getter
+    private volatile NativeExpertStreamStore expertStreamStore;
+
+    /** Live SSD expert streaming telemetry snapshot, or {@code null} when SSD expert offload is not active. */
+    public NativeExpertStreamStore.Stats getExpertStreamStats() {
+        NativeExpertStreamStore store = this.expertStreamStore;
+        return store != null ? store.getStats() : null;
+    }
+
+    private static NativeExpertStreamStore discoverExpertStreamStore(SameDiff decoder, GenerationPipelineConfig config) {
+        if (config != null && config.getExpertStreamStore() != null) {
+            return config.getExpertStreamStore();
+        }
+        if (decoder == null) {
+            return null;
+        }
+        for (DifferentialFunction fn : decoder.ops()) {
+            if (fn instanceof MoeStreamFfn || (fn != null && "moe_stream_ffn".equals(fn.opName()))) {
+                long[] iArgs = fn instanceof org.nd4j.linalg.api.ops.DynamicCustomOp
+                        ? ((org.nd4j.linalg.api.ops.DynamicCustomOp) fn).iArgs() : null;
+                if (iArgs != null && iArgs.length >= 1) {
+                    NativeExpertStreamStore found = NativeExpertStreamStore.lookup(iArgs[0]);
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+        }
+        return null;
+    }
 
     /** ADR 0107 V2: original KV placeholder dtypes/shapes recorded before the INT8 (row-inline)
      *  conversion in prefillWarmupAndFreeze — restored in close() because the decoder SameDiff
@@ -1374,6 +1408,14 @@ public class GenerationPipeline implements AutoCloseable {
         modelMetadata = enrichModelMetadata(
                 modelMetadata, decoder, ioConfig, resolvedHiddenSize, config.getDecoderPath());
 
+        NativeExpertStreamStore resolvedExpertStore = discoverExpertStreamStore(decoder, config);
+        boolean ssdWidePrefill = resolvedExpertStore != null && config.isSsdWidePrefillEnabled();
+        if (resolvedExpertStore != null) {
+            log.info("SSD MoE expert streaming active (storeId={}, widePrefill={}, maxChunk={}): {}",
+                    resolvedExpertStore.getStoreId(), ssdWidePrefill,
+                    config.getSsdWidePrefillMaxChunkSize(), resolvedExpertStore.getStats());
+        }
+
         GenerationRuntimeBudget.RuntimeEnvelope runtimeEnvelope =
                 GenerationRuntimeBudget.planForLoadedPipeline(
                         modelMetadata,
@@ -1383,7 +1425,9 @@ public class GenerationPipeline implements AutoCloseable {
                         config.getMaxPrefillLength(),
                         config.getMaxKvCacheLength(),
                         config.getPrefillChunkSize(),
-                        config.isAutoSizeRuntimeEnvelope());
+                        config.isAutoSizeRuntimeEnvelope(),
+                        ssdWidePrefill,
+                        config.getSsdWidePrefillMaxChunkSize());
         if (config.isFailClosedMemoryAdmission()) {
             AutoFitAdmissionPlanner.AdmissionReceipt receipt = runtimeEnvelope.getAdmissionReceipt();
             if (receipt == null || !receipt.isAdmitted()) {
@@ -1507,6 +1551,7 @@ public class GenerationPipeline implements AutoCloseable {
             }
         }
 
+        pipeline.expertStreamStore = resolvedExpertStore;
         warmupGpuBlasOnce(decoder);
         return pipeline;
     }
@@ -14156,6 +14201,17 @@ public class GenerationPipeline implements AutoCloseable {
                 embeddingTable.close();
             } catch (Exception e) {
                 log.warn("Error closing embedding table copy: {}", e.getMessage());
+            }
+        }
+        NativeExpertStreamStore store = this.expertStreamStore;
+        if (store != null) {
+            try {
+                log.info("[SSD-MoE] Closing pipeline with expert store telemetry: {}", store.getStats());
+                if (config != null && config.isCloseExpertStreamStoreOnClose()) {
+                    store.close();
+                }
+            } catch (Exception e) {
+                log.warn("Error closing NativeExpertStreamStore: {}", e.getMessage());
             }
         }
         // Return reserved-but-unused CUDA pool blocks after every buffer above is closed.

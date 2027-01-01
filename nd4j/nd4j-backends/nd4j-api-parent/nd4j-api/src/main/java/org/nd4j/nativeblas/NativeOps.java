@@ -3792,6 +3792,141 @@ public interface NativeOps {
   String opCoverageLedgerLaneAudit();
 
   /**
+   * Loads a JSON kernel-spec bundle into KernelSpecRegistry (and OpRegistrator for new ops).
+   * Returns "" on success or an error message starting with "ERROR:".
+   */
+  default String loadCustomKernelSpecsFromJson(String json, String sourceHint) {
+    throw new UnsupportedOperationException("loadCustomKernelSpecsFromJson requires rebuilt native bindings");
+  }
+
+  /**
+   * Reads and loads a JSON kernel-spec bundle file from disk.
+   * Returns "" on success or an error message starting with "ERROR:".
+   */
+  default String loadCustomKernelSpecsFromFile(String path) {
+    throw new UnsupportedOperationException("loadCustomKernelSpecsFromFile requires rebuilt native bindings");
+  }
+
+  /**
+   * Unloads a previously loaded side-loaded bundle by bundleId, restoring in-tree defaults.
+   * Returns "" on success or an error message starting with "ERROR:".
+   */
+  default String unloadCustomKernelSpecBundle(String bundleId) {
+    throw new UnsupportedOperationException("unloadCustomKernelSpecBundle requires rebuilt native bindings");
+  }
+
+  /**
+   * Unloads all side-loaded kernel-spec bundles and restores all in-tree defaults.
+   */
+  default void resetCustomKernelSpecs() {
+    throw new UnsupportedOperationException("resetCustomKernelSpecs requires rebuilt native bindings");
+  }
+
+  /**
+   * Returns a human-readable summary of active side-loaded bundles, overrides, and digest.
+   */
+  default String describeSideLoadedKernelSpecs() {
+    throw new UnsupportedOperationException("describeSideLoadedKernelSpecs requires rebuilt native bindings");
+  }
+
+  // =========================================================================
+  // SSD / Tiered Mixture-of-Experts Streaming Store
+  // =========================================================================
+
+  default long createExpertStreamStore(
+      int tierMode,
+      long deviceCacheBytes,
+      long hostCacheBytes,
+      long memoryFloorBytes,
+      boolean useIoUring,
+      boolean useODirect,
+      boolean apstKeepAlive,
+      String mirrorDir,
+      int mirrorHeadPpm,
+      int mirrorMinExperts,
+      String histogramPath,
+      boolean autoHistogram,
+      long autoHistogramFlushTokens,
+      boolean carEnabled,
+      float carTau0,
+      float carTau,
+      int carMaxTokens,
+      int deviceId) {
+    throw new UnsupportedOperationException("createExpertStreamStore requires rebuilt native bindings");
+  }
+
+  default int registerExpertStreamLayer(
+      long storeId,
+      int layerIdx,
+      int numExperts,
+      int topK,
+      long dIn,
+      long hExp,
+      boolean fusedGateUp,
+      String gateShardPath,
+      long gateBaseOffset,
+      long gateExpertStride,
+      long gatePieceBytes,
+      long gateRows,
+      long gateRowBytes,
+      int gateQuantType,
+      int gateDataType,
+      String upShardPath,
+      long upBaseOffset,
+      long upExpertStride,
+      long upPieceBytes,
+      long upRows,
+      long upRowBytes,
+      int upQuantType,
+      int upDataType,
+      String downShardPath,
+      long downBaseOffset,
+      long downExpertStride,
+      long downPieceBytes,
+      long downRows,
+      long downRowBytes,
+      int downQuantType,
+      int downDataType) {
+    throw new UnsupportedOperationException("registerExpertStreamLayer requires rebuilt native bindings");
+  }
+
+  default int finalizeExpertStreamStore(long storeId) {
+    throw new UnsupportedOperationException("finalizeExpertStreamStore requires rebuilt native bindings");
+  }
+
+  default int prefetchExpertStreamLayer(long storeId, int layerIdx, int[] expertIds, int count, int maxLoads) {
+    throw new UnsupportedOperationException("prefetchExpertStreamLayer requires rebuilt native bindings");
+  }
+
+  default int seedExpertStreamHistogram(long storeId, String histogramPath) {
+    throw new UnsupportedOperationException("seedExpertStreamHistogram requires rebuilt native bindings");
+  }
+
+  default int saveExpertStreamHistogram(long storeId, String histogramPath) {
+    throw new UnsupportedOperationException("saveExpertStreamHistogram requires rebuilt native bindings");
+  }
+
+  default long releaseExpertStreamBytes(long storeId, long bytesToRelease) {
+    throw new UnsupportedOperationException("releaseExpertStreamBytes requires rebuilt native bindings");
+  }
+
+  default void restoreExpertStreamCapacity(long storeId) {
+    throw new UnsupportedOperationException("restoreExpertStreamCapacity requires rebuilt native bindings");
+  }
+
+  default void setExpertStreamCarConfig(long storeId, boolean enabled, float tau0, float tau, int maxTokens) {
+    throw new UnsupportedOperationException("setExpertStreamCarConfig requires rebuilt native bindings");
+  }
+
+  default String getExpertStreamStoreStatsJson(long storeId) {
+    throw new UnsupportedOperationException("getExpertStreamStoreStatsJson requires rebuilt native bindings");
+  }
+
+  default void destroyExpertStreamStore(long storeId) {
+    throw new UnsupportedOperationException("destroyExpertStreamStore requires rebuilt native bindings");
+  }
+
+  /**
    * Clear all diagnostic events and stats.
    */
   void dspDiagClear();

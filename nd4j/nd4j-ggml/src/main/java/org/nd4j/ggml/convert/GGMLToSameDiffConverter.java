@@ -24,6 +24,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.bytedeco.javacpp.BytePointer;
 import org.bytedeco.javacpp.Pointer;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.autodiff.samediff.serde.ModelLoadingContext;
 import org.nd4j.autodiff.samediff.serde.ModelSizeInfo;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
@@ -31,6 +32,7 @@ import org.nd4j.common.primitives.Pair;
 import org.nd4j.ggml.GGMLImportException;
 import org.nd4j.ggml.architecture.ArchitectureRegistry;
 import org.nd4j.ggml.architecture.ModelArchitecture;
+import org.nd4j.ggml.architecture.RoutedMoeFfn;
 import org.nd4j.ggml.architecture.UnsupportedArchitectureException;
 import org.nd4j.ggml.format.*;
 import org.nd4j.ggml.quantization.DequantizerFactory;
@@ -57,6 +59,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Main converter class for GGML/GGUF to SameDiff/SDZ conversion.
@@ -64,7 +69,11 @@ import java.util.Map;
 @Slf4j
 public class GGMLToSameDiffConverter {
 
+    private static final Pattern ROUTED_MOE_STACK_PATTERN = Pattern.compile(
+            "^blk\\.([0-9]+)\\.ffn_(gate_up|gate|up|down)_exps\\.weight$");
+
     private final ConversionOptions options;
+    private volatile NativeExpertStreamStore lastExpertStreamStore;
 
     public GGMLToSameDiffConverter() {
         this(ConversionOptions.builder().build());
@@ -72,6 +81,14 @@ public class GGMLToSameDiffConverter {
 
     public GGMLToSameDiffConverter(ConversionOptions options) {
         this.options = options;
+    }
+
+    /**
+     * Return the {@link NativeExpertStreamStore} created during the most recent SSD-offloaded
+     * {@link #convert(File)} call, or {@code null} when SSD expert offloading was not active.
+     */
+    public NativeExpertStreamStore getLastExpertStreamStore() {
+        return lastExpertStreamStore;
     }
 
     /**
@@ -178,7 +195,7 @@ public class GGMLToSameDiffConverter {
                     }
                     architecture = resolveArchitecture(metadata);
                     weights = loadWeightsFromGGUF(reader, metadata.getTensors(), context,
-                            supportsPacked3dMoeStacks(architecture));
+                            supportsPacked3dMoeStacks(architecture), metadata);
                 }
             } else {
                 try (GGMLReader reader = new GGMLReader(ggmlFile)) {
@@ -278,7 +295,13 @@ public class GGMLToSameDiffConverter {
             boolean hasOutputWeight = hasDedicatedOutputWeight(tensorInfos);
             Map<String, Pair<Long, Long>> manifest = new LinkedHashMap<>();
             long offset = 0;
+            boolean ssdOffload = options.isSsdExpertOffloadEnabled();
+            boolean anyOffloadedExperts = false;
             for (GGMLTensorInfo info : tensorInfos) {
+                if (ssdOffload && isOffloadableRoutedMoeTensor(info)) {
+                    anyOffloadedExperts = true;
+                    continue;
+                }
                 long tensorBytes = estimateDestinationBytes(info, compactTokenEmbedding);
                 manifest.put(info.getName(), Pair.of(offset, tensorBytes));
                 offset = Math.addExact(offset, tensorBytes);
@@ -287,6 +310,10 @@ public class GGMLToSameDiffConverter {
                     manifest.put("output.weight", Pair.of(offset, packedBytes));
                     offset = Math.addExact(offset, packedBytes);
                 }
+            }
+            if (anyOffloadedExperts) {
+                long cacheBudget = Math.max(0L, options.getSsdExpertOffloadConfig().getDeviceCacheBytes());
+                manifest.put("__ssd_expert_device_cache__", Pair.of(offset, cacheBudget));
             }
 
             return ModelSizeInfo.fromManifest(manifest);
@@ -419,17 +446,132 @@ public class GGMLToSameDiffConverter {
     private Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
                                                        ModelLoadingContext context,
                                                        boolean keepPacked3dMoe) throws IOException {
+        return loadWeightsFromGGUF(reader, tensorInfos, context, keepPacked3dMoe, null);
+    }
+
+    private static final class PendingOffloadLayer {
+        int numExperts;
+        long dIn;
+        long hExp;
+        NativeExpertStreamStore.PieceSpec gate;
+        NativeExpertStreamStore.PieceSpec up;
+        NativeExpertStreamStore.PieceSpec down;
+        boolean fusedGateUp;
+    }
+
+    private boolean isOffloadableRoutedMoeTensor(GGMLTensorInfo info) {
+        if (info == null || info.getName() == null || info.getShape() == null || info.getShape().length != 3) {
+            return false;
+        }
+        if (!ROUTED_MOE_STACK_PATTERN.matcher(info.getName()).matches()) {
+            return false;
+        }
+        if (info.getDataType().isQuantized()) {
+            int blockSize = info.getDataType().getBlockSize();
+            return info.getDataType().toMoeGgmlQuantType() >= 0
+                    && info.getShape()[0] > 0 && blockSize > 0 && (info.getShape()[0] % blockSize) == 0;
+        }
+        DataType dt = info.getDataType().getNd4jType();
+        return dt == DataType.FLOAT || dt == DataType.HALF || dt == DataType.BFLOAT16;
+    }
+
+    private NativeExpertStreamStore.PieceSpec buildOffloadPieceSpec(GGUFReader reader, GGMLTensorInfo info)
+            throws IOException {
+        long[] shape = reverseShape(info.getShape()); // [E, N, K]
+        long numExperts = shape[0];
+        long numRows = shape[1];
+        long rowElems = shape[2];
+        long totalBytes = info.getDataSize();
+        long rowBytes;
+        int quantType;
+        DataType dataType;
+        if (info.getDataType().isQuantized()) {
+            int blockSize = info.getDataType().getBlockSize();
+            long blocksPerRow = rowElems / blockSize;
+            long totalBlocks = Math.multiplyExact(Math.multiplyExact(numExperts, numRows), blocksPerRow);
+            long bytesPerBlock = totalBytes / totalBlocks;
+            rowBytes = Math.multiplyExact(blocksPerRow, bytesPerBlock);
+            quantType = info.getDataType().toMoeGgmlQuantType();
+            dataType = DataType.UINT8;
+        } else {
+            dataType = info.getDataType().getNd4jType();
+            rowBytes = Math.multiplyExact(rowElems, (long) dataType.width());
+            quantType = -1;
+        }
+        long pieceBytes = Math.multiplyExact(numRows, rowBytes);
+        if (Math.multiplyExact(numExperts, pieceBytes) != totalBytes) {
+            throw new IOException("Irregular 3D MoE offload geometry for " + info.getName()
+                    + ": shape=" + Arrays.toString(shape) + " bytes=" + totalBytes);
+        }
+        return NativeExpertStreamStore.PieceSpec.builder()
+                .shardPath(reader.getTensorFile(info).getAbsolutePath())
+                .baseOffsetBytes(reader.getTensorAbsoluteOffset(info))
+                .expertStrideBytes(pieceBytes)
+                .pieceBytes(pieceBytes)
+                .rows(numRows)
+                .rowBytes(rowBytes)
+                .quantType(quantType)
+                .dataType(dataType)
+                .build();
+    }
+
+    private Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
+                                                       ModelLoadingContext context,
+                                                       boolean keepPacked3dMoe,
+                                                       GGMLMetadata metadata) throws IOException {
         Map<String, INDArray> weights = new LinkedHashMap<>();
         int totalTensors = tensorInfos.size();
         int loadedCount = 0;
         boolean compactTokenEmbedding = shouldUseCompactTokenEmbedding(tensorInfos);
         boolean hasOutputWeight = hasDedicatedOutputWeight(tensorInfos);
+        boolean ssdOffload = options.isSsdExpertOffloadEnabled();
+        Map<Integer, PendingOffloadLayer> pendingOffloadLayers = ssdOffload ? new TreeMap<>() : null;
+        long offloadedColdBytes = 0L;
 
-        log.info("Loading {} tensors from GGUF file (batch GPU transfer: {})",
-                totalTensors, context != null ? "enabled" : "disabled");
+        log.info("Loading {} tensors from GGUF file (batch GPU transfer: {}, ssdExpertOffload: {})",
+                totalTensors, context != null ? "enabled" : "disabled", ssdOffload ? "enabled" : "disabled");
 
         for (GGMLTensorInfo info : tensorInfos) {
             try {
+                if (ssdOffload && isOffloadableRoutedMoeTensor(info)) {
+                    Matcher m = ROUTED_MOE_STACK_PATTERN.matcher(info.getName());
+                    if (m.matches()) {
+                        int layerIdx = Integer.parseInt(m.group(1));
+                        String kind = m.group(2);
+                        long[] shape = reverseShape(info.getShape()); // [E, N, K]
+                        NativeExpertStreamStore.PieceSpec spec = buildOffloadPieceSpec(reader, info);
+                        PendingOffloadLayer pl = pendingOffloadLayers.computeIfAbsent(layerIdx, k -> new PendingOffloadLayer());
+                        pl.numExperts = (int) shape[0];
+                        switch (kind) {
+                            case "gate_up":
+                                pl.up = spec;
+                                pl.fusedGateUp = true;
+                                pl.hExp = shape[1] / 2L;
+                                pl.dIn = shape[2];
+                                break;
+                            case "gate":
+                                pl.gate = spec;
+                                pl.hExp = shape[1];
+                                pl.dIn = shape[2];
+                                break;
+                            case "up":
+                                pl.up = spec;
+                                pl.hExp = shape[1];
+                                pl.dIn = shape[2];
+                                break;
+                            case "down":
+                                pl.down = spec;
+                                pl.dIn = shape[1];
+                                pl.hExp = shape[2];
+                                break;
+                            default:
+                                break;
+                        }
+                        offloadedColdBytes += info.getDataSize();
+                        loadedCount++;
+                        continue;
+                    }
+                }
                 validateRuntimeWeightPolicy(info);
                 INDArray array;
                 if (info.getDataType().isQuantized()) {
@@ -538,6 +680,44 @@ public class GGMLToSameDiffConverter {
             } catch (RuntimeException failure) {
                 throw new IllegalStateException(
                         tensorLoadFailure(loadedCount, totalTensors, info), failure);
+            }
+        }
+
+        if (ssdOffload && pendingOffloadLayers != null && !pendingOffloadLayers.isEmpty()) {
+            NativeExpertStreamStore store = NativeExpertStreamStore.create(options.getSsdExpertOffloadConfig());
+            try {
+                int topK = (metadata != null && metadata.getExpertUsedCount() > 0)
+                        ? metadata.getExpertUsedCount() : 2;
+                int registeredCount = 0;
+                for (Map.Entry<Integer, PendingOffloadLayer> entry : pendingOffloadLayers.entrySet()) {
+                    int layerIdx = entry.getKey();
+                    PendingOffloadLayer pl = entry.getValue();
+                    if (pl.up == null || pl.down == null || (!pl.fusedGateUp && pl.gate == null)) {
+                        throw new IOException("Incomplete SSD-offloaded MoE layer " + layerIdx
+                                + " (fused=" + pl.fusedGateUp + ", gate=" + (pl.gate != null)
+                                + ", up=" + (pl.up != null) + ", down=" + (pl.down != null) + ")");
+                    }
+                    store.registerLayer(NativeExpertStreamStore.LayerSpec.builder()
+                            .layerIdx(layerIdx)
+                            .numExperts(pl.numExperts)
+                            .topK(topK)
+                            .dIn(pl.dIn)
+                            .hExp(pl.hExp)
+                            .fusedGateUp(pl.fusedGateUp)
+                            .gate(pl.gate)
+                            .up(pl.up)
+                            .down(pl.down)
+                            .build());
+                    registeredCount++;
+                }
+                store.finalizeLayout();
+                this.lastExpertStreamStore = store;
+                weights.put(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY, Nd4j.scalar(store.getStoreId()));
+                log.info("Registered {} SSD-offloaded MoE layers ({} MiB cold on NVMe) into NativeExpertStreamStore[id={}]: {}",
+                        registeredCount, offloadedColdBytes / (1024L * 1024L), store.getStoreId(), store.getStats());
+            } catch (RuntimeException | IOException failure) {
+                store.close();
+                throw failure;
             }
         }
 

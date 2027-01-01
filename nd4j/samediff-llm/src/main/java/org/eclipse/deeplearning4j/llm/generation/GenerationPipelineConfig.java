@@ -24,6 +24,7 @@ import lombok.Builder;
 import lombok.Getter;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.AutoFitAdmissionPlanner;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.autodiff.samediff.execution.PipelinedDecodeFeedbackController;
 import org.eclipse.deeplearning4j.llm.config.PreprocessorConfig;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
@@ -533,4 +534,29 @@ public class GenerationPipelineConfig {
      */
     @Builder.Default
     private final String prefixCacheModelFingerprint = null;
+
+    /**
+     * Optional native SSD / tiered MoE expert streaming store. If null, {@link GenerationPipeline}
+     * automatically discovers any active store referenced by {@code moe_stream_ffn} nodes in {@link #decoder}.
+     */
+    @Builder.Default
+    private final NativeExpertStreamStore expertStreamStore = null;
+
+    /**
+     * When {@code true}, {@link GenerationPipeline#close()} closes {@link #expertStreamStore}
+     * (atomically flushing the live auto-EMA histogram if enabled).
+     */
+    @Builder.Default
+    private final boolean closeExpertStreamStoreOnClose = false;
+
+    /**
+     * Unlock wide prefill chunks (up to {@link #ssdWidePrefillMaxChunkSize}, default 8192) when an
+     * SSD {@link NativeExpertStreamStore} is active so NVMe expert reads amortize across large batches.
+     */
+    @Builder.Default
+    private final boolean ssdWidePrefillEnabled = true;
+
+    /** Maximum auto-selected prefill chunk size when {@link #ssdWidePrefillEnabled} is active. */
+    @Builder.Default
+    private final int ssdWidePrefillMaxChunkSize = 8192;
 }

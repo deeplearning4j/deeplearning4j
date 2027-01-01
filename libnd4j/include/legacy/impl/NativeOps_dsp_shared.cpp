@@ -28,6 +28,7 @@
 
 #include <config.h>
 #include <dsp/NativeOpsDsp.h>
+#include <execution/ExpertStreamStore.h>
 #include <array/DataTypeUtils.h>
 #include <execution/LaunchContext.h>
 #include <exceptions/ErrorContextProbeGuard.h>
@@ -1946,4 +1947,213 @@ void setPlanGraphExecutionMode(sd::Pointer planHandle, int mode) {
            static_cast<int>(applied),
            sd::graph::ModeContract::modeName(static_cast<int>(applied)));
 }
+
+// =============================================================================
+// SSD / Tiered Mixture-of-Experts Streaming Store C ABI Bridge
+// =============================================================================
+
+sd::LongType createExpertStreamStore(
+    int tierMode,
+    sd::LongType deviceCacheBytes,
+    sd::LongType hostCacheBytes,
+    sd::LongType memoryFloorBytes,
+    bool useIoUring,
+    bool useODirect,
+    bool apstKeepAlive,
+    const char* mirrorDir,
+    int mirrorHeadPpm,
+    int mirrorMinExperts,
+    const char* histogramPath,
+    bool autoHistogram,
+    sd::LongType autoHistogramFlushTokens,
+    bool carEnabled,
+    float carTau0,
+    float carTau,
+    int carMaxTokens,
+    int deviceId) {
+  try {
+    sd::execution::ExpertStreamConfig cfg;
+    cfg.tierMode = static_cast<sd::execution::ExpertTierMode>(tierMode);
+    cfg.deviceCacheBytes = static_cast<int64_t>(deviceCacheBytes);
+    cfg.hostCacheBytes = static_cast<int64_t>(hostCacheBytes);
+    cfg.memoryFloorBytes = static_cast<int64_t>(memoryFloorBytes);
+    cfg.useIoUring = useIoUring;
+    cfg.useODirect = useODirect;
+    cfg.apstKeepAlive = apstKeepAlive;
+    if (mirrorDir != nullptr) cfg.mirrorDir = mirrorDir;
+    cfg.mirrorHeadPpm = mirrorHeadPpm;
+    cfg.mirrorMinExperts = mirrorMinExperts;
+    if (histogramPath != nullptr) cfg.histogramPath = histogramPath;
+    cfg.autoHistogram = autoHistogram;
+    cfg.autoHistogramFlushTokens = static_cast<int64_t>(autoHistogramFlushTokens);
+    cfg.carEnabled = carEnabled;
+    cfg.carTau0 = carTau0;
+    cfg.carTau = carTau;
+    cfg.carMaxTokens = carMaxTokens;
+    cfg.deviceId = deviceId;
+    auto store = std::make_shared<sd::execution::ExpertStreamStore>(cfg);
+    return static_cast<sd::LongType>(sd::execution::ExpertStreamStore::registerStore(std::move(store)));
+  } catch (const std::exception& e) {
+    sd_printf("createExpertStreamStore failed: %s\n", e.what());
+    return 0;
+  }
+}
+
+int registerExpertStreamLayer(
+    sd::LongType storeId,
+    int layerIdx,
+    int numExperts,
+    int topK,
+    sd::LongType dIn,
+    sd::LongType hExp,
+    bool fusedGateUp,
+    const char* gateShardPath,
+    sd::LongType gateBaseOffset,
+    sd::LongType gateExpertStride,
+    sd::LongType gatePieceBytes,
+    sd::LongType gateRows,
+    sd::LongType gateRowBytes,
+    int gateQuantType,
+    int gateDataType,
+    const char* upShardPath,
+    sd::LongType upBaseOffset,
+    sd::LongType upExpertStride,
+    sd::LongType upPieceBytes,
+    sd::LongType upRows,
+    sd::LongType upRowBytes,
+    int upQuantType,
+    int upDataType,
+    const char* downShardPath,
+    sd::LongType downBaseOffset,
+    sd::LongType downExpertStride,
+    sd::LongType downPieceBytes,
+    sd::LongType downRows,
+    sd::LongType downRowBytes,
+    int downQuantType,
+    int downDataType) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store) return -1;
+  sd::execution::ExpertLayerDescriptor desc;
+  desc.layerIdx = layerIdx;
+  desc.numExperts = numExperts;
+  desc.topK = topK;
+  desc.dIn = static_cast<int64_t>(dIn);
+  desc.hExp = static_cast<int64_t>(hExp);
+  desc.fusedGateUp = fusedGateUp;
+
+  if (!fusedGateUp) {
+    if (gateShardPath != nullptr) desc.gate.shardPath = gateShardPath;
+    desc.gate.baseOffsetBytes = static_cast<int64_t>(gateBaseOffset);
+    desc.gate.expertStrideBytes = static_cast<int64_t>(gateExpertStride);
+    desc.gate.pieceBytes = static_cast<int64_t>(gatePieceBytes);
+    desc.gate.rows = static_cast<int64_t>(gateRows);
+    desc.gate.rowBytes = static_cast<int64_t>(gateRowBytes);
+    desc.gate.quantType = gateQuantType;
+    desc.gate.dataType = static_cast<sd::DataType>(gateDataType);
+  }
+
+  if (upShardPath != nullptr) desc.up.shardPath = upShardPath;
+  desc.up.baseOffsetBytes = static_cast<int64_t>(upBaseOffset);
+  desc.up.expertStrideBytes = static_cast<int64_t>(upExpertStride);
+  desc.up.pieceBytes = static_cast<int64_t>(upPieceBytes);
+  desc.up.rows = static_cast<int64_t>(upRows);
+  desc.up.rowBytes = static_cast<int64_t>(upRowBytes);
+  desc.up.quantType = upQuantType;
+  desc.up.dataType = static_cast<sd::DataType>(upDataType);
+
+  if (downShardPath != nullptr) desc.down.shardPath = downShardPath;
+  desc.down.baseOffsetBytes = static_cast<int64_t>(downBaseOffset);
+  desc.down.expertStrideBytes = static_cast<int64_t>(downExpertStride);
+  desc.down.pieceBytes = static_cast<int64_t>(downPieceBytes);
+  desc.down.rows = static_cast<int64_t>(downRows);
+  desc.down.rowBytes = static_cast<int64_t>(downRowBytes);
+  desc.down.quantType = downQuantType;
+  desc.down.dataType = static_cast<sd::DataType>(downDataType);
+
+  return store->registerLayer(desc) ? 0 : -2;
+}
+
+int finalizeExpertStreamStore(sd::LongType storeId) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store) return -1;
+  return store->finalizeLayout() ? 0 : -2;
+}
+
+int prefetchExpertStreamLayer(
+    sd::LongType storeId, int layerIdx, const int* expertIds, int count, int maxLoads) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store) return 0;
+  return store->prefetchLayerAsync(layerIdx, expertIds, count, maxLoads);
+}
+
+int seedExpertStreamHistogram(sd::LongType storeId, const char* histogramPath) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store || histogramPath == nullptr) return 0;
+  return store->seedFromHistogram(histogramPath);
+}
+
+int saveExpertStreamHistogram(sd::LongType storeId, const char* histogramPath) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store || histogramPath == nullptr) return -1;
+  return store->saveHistogram(histogramPath) ? 0 : -2;
+}
+
+sd::LongType releaseExpertStreamBytes(sd::LongType storeId, sd::LongType bytesToRelease) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store) return 0;
+  return static_cast<sd::LongType>(store->releaseBytes(static_cast<int64_t>(bytesToRelease)));
+}
+
+void restoreExpertStreamCapacity(sd::LongType storeId) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (store) store->restoreCapacity();
+}
+
+void setExpertStreamCarConfig(
+    sd::LongType storeId, bool enabled, float tau0, float tau, int maxTokens) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (store) store->setCarConfig(enabled, tau0, tau, maxTokens);
+}
+
+const char* getExpertStreamStoreStatsJson(sd::LongType storeId) {
+  static thread_local std::string json;
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (!store) {
+    json = "{}";
+    return json.c_str();
+  }
+  const auto st = store->getStats();
+  std::ostringstream oss;
+  oss << "{"
+      << "\"effectiveTierMode\":" << st.effectiveTierMode
+      << ",\"ioBackendCode\":" << st.ioBackendCode
+      << ",\"totalDeviceSlots\":" << st.totalDeviceSlots
+      << ",\"activeDeviceSlots\":" << st.activeDeviceSlots
+      << ",\"totalHostSlots\":" << st.totalHostSlots
+      << ",\"activeHostSlots\":" << st.activeHostSlots
+      << ",\"devicePoolBytes\":" << st.devicePoolBytes
+      << ",\"hostPoolBytes\":" << st.hostPoolBytes
+      << ",\"releasedDeviceBytes\":" << st.releasedDeviceBytes
+      << ",\"tier0Hits\":" << st.tier0Hits
+      << ",\"tier1HostHits\":" << st.tier1HostHits
+      << ",\"tier2SsdMisses\":" << st.tier2SsdMisses
+      << ",\"ssdBytesRead\":" << st.ssdBytesRead
+      << ",\"hostH2dBytes\":" << st.hostH2dBytes
+      << ",\"ssdReadMicros\":" << st.ssdReadMicros
+      << ",\"h2dTransferMicros\":" << st.h2dTransferMicros
+      << ",\"prefetchLoads\":" << st.prefetchLoads
+      << ",\"prefetchHits\":" << st.prefetchHits
+      << ",\"carSubstitutions\":" << st.carSubstitutions
+      << ",\"overlapWaves\":" << st.overlapWaves
+      << ",\"multiWaveSplits\":" << st.multiWaveSplits
+      << ",\"mirrorRingReads\":" << st.mirrorRingReads
+      << "}";
+  json = oss.str();
+  return json.c_str();
+}
+
+void destroyExpertStreamStore(sd::LongType storeId) {
+  sd::execution::ExpertStreamStore::unregisterStore(static_cast<int64_t>(storeId));
+}
+
 

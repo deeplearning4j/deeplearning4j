@@ -828,6 +828,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpGatedRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpPrepareInputs;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeGate;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeWeightedSum;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamMixWrite;
@@ -1820,6 +1821,7 @@ public class DifferentialFunctionClassHolder {
                 MixtureOfExperts.class,
                 MoeGate.class,
                 MoeIndexedFfn.class,
+                MoeStreamFfn.class,
                 MoeTopkSigmoid.class,
                 MoeWeightedSum.class,
                 ClampedSquaredRelu.class,

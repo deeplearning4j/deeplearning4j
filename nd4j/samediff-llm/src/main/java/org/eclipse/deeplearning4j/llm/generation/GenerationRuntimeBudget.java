@@ -54,11 +54,22 @@ public final class GenerationRuntimeBudget {
     private static final int DEFAULT_FALLBACK_DECLARED_CONTEXT = 32768;
     private static final int MIN_DECODE_HEADROOM = 256;
     private static final int MAX_DECODE_HEADROOM = 4096;
+    private static final int WIDE_PREFILL_CHUNK_SIZE = 8192;
+    private static final int MEDIUM_WIDE_CHUNK_SIZE = 4096;
     private static final int LARGE_CHUNK_SIZE = 2048;
     private static final int MEDIUM_CHUNK_SIZE = 1024;
     private static final int SMALL_CHUNK_SIZE = 512;
     private static final int TINY_CHUNK_SIZE = 256;
     private static final int[] AUTO_CHUNK_CANDIDATES = new int[]{
+            LARGE_CHUNK_SIZE, MEDIUM_CHUNK_SIZE, SMALL_CHUNK_SIZE, TINY_CHUNK_SIZE
+    };
+    /**
+     * Wide prefill chunk ladder used when NVMe SSD MoE expert streaming is active:
+     * larger prefill batches amortize each SSD expert read across 4x more tokens
+     * while still stepping down cleanly when activation scratch exceeds headroom.
+     */
+    private static final int[] SSD_OFFLOAD_WIDE_CHUNK_CANDIDATES = new int[]{
+            WIDE_PREFILL_CHUNK_SIZE, MEDIUM_WIDE_CHUNK_SIZE,
             LARGE_CHUNK_SIZE, MEDIUM_CHUNK_SIZE, SMALL_CHUNK_SIZE, TINY_CHUNK_SIZE
     };
     private static final int PREFERRED_LARGE_CHUNK_MIN_KV = 16384;
@@ -222,6 +233,27 @@ public final class GenerationRuntimeBudget {
             int requestedMaxKv,
             int requestedPrefillChunk,
             boolean autoSize) {
+        return planForLoadedPipeline(
+                metadata, kvStrategy, kvQuantFormat, turboQuantBits,
+                requestedMaxPrefill, requestedMaxKv, requestedPrefillChunk,
+                autoSize, false, WIDE_PREFILL_CHUNK_SIZE);
+    }
+
+    /**
+     * Plan a runtime envelope using live device/host memory detection with optional wide-prefill
+     * chunk amortization for NVMe SSD MoE expert streaming.
+     */
+    public static RuntimeEnvelope planForLoadedPipeline(
+            GenerationPipeline.ModelMetadata metadata,
+            KvCacheStrategy kvStrategy,
+            int kvQuantFormat,
+            int turboQuantBits,
+            int requestedMaxPrefill,
+            int requestedMaxKv,
+            int requestedPrefillChunk,
+            boolean autoSize,
+            boolean ssdExpertOffloadWidePrefill,
+            int widePrefillMaxChunk) {
         long availableBytes = detectPostLoadAvailableMemoryBytes();
         return plan(
                 metadata,
@@ -233,7 +265,9 @@ public final class GenerationRuntimeBudget {
                 requestedMaxPrefill,
                 requestedMaxKv,
                 requestedPrefillChunk,
-                autoSize);
+                autoSize,
+                ssdExpertOffloadWidePrefill,
+                widePrefillMaxChunk);
     }
 
     /**
@@ -289,6 +323,30 @@ public final class GenerationRuntimeBudget {
             int requestedMaxKv,
             int requestedPrefillChunk,
             boolean autoSize) {
+        return plan(
+                metadata, kvStrategy, kvQuantFormat, turboQuantBits,
+                availableMemoryBytes, availableIncludesWeights,
+                requestedMaxPrefill, requestedMaxKv, requestedPrefillChunk,
+                autoSize, false, WIDE_PREFILL_CHUNK_SIZE);
+    }
+
+    /**
+     * Deterministic runtime envelope planner with optional wide-prefill chunk ladder for
+     * SSD-offloaded MoE models.
+     */
+    public static RuntimeEnvelope plan(
+            GenerationPipeline.ModelMetadata metadata,
+            KvCacheStrategy kvStrategy,
+            int kvQuantFormat,
+            int turboQuantBits,
+            long availableMemoryBytes,
+            boolean availableIncludesWeights,
+            int requestedMaxPrefill,
+            int requestedMaxKv,
+            int requestedPrefillChunk,
+            boolean autoSize,
+            boolean ssdExpertOffloadWidePrefill,
+            int widePrefillMaxChunk) {
         GenerationPipeline.ModelMetadata meta = metadata == null ? GenerationPipeline.ModelMetadata.empty() : metadata;
         KvCacheStrategy strategy = kvStrategy == null ? KvCacheStrategy.STATIC : kvStrategy;
         int declaredCtx = Math.max(0, meta.getContextLength());
@@ -410,11 +468,18 @@ public final class GenerationRuntimeBudget {
             // prefillChunkSize down (2048 -> 1024 -> 512 -> 256) so per-layer DSP prefill slot
             // allocations stay well inside device memory instead of OOMing mid-prefill.
             int minPreferredKv = Math.min(autoUpperCap, PREFERRED_LARGE_CHUNK_MIN_KV);
-            for (int chunkCandidate : AUTO_CHUNK_CANDIDATES) {
+            int[] chunkLadder = ssdExpertOffloadWidePrefill ? SSD_OFFLOAD_WIDE_CHUNK_CANDIDATES : AUTO_CHUNK_CANDIDATES;
+            int maxAllowedWide = widePrefillMaxChunk > 0 ? widePrefillMaxChunk : WIDE_PREFILL_CHUNK_SIZE;
+            for (int chunkCandidate : chunkLadder) {
+                if (ssdExpertOffloadWidePrefill && chunkCandidate > maxAllowedWide) {
+                    continue;
+                }
                 for (int i = candidates.length - 1; i >= 0; i--) {
                     int kv = candidates[i];
                     int prefill = Math.max(Math.min(512, kv - 1), kv - decodeHeadroomFor(kv));
-                    int chunk = resolveAutoChunkWithCap(chunkCandidate, prefill, kv, strategy);
+                    int chunk = ssdExpertOffloadWidePrefill
+                            ? resolveWideAutoChunkWithCap(chunkCandidate, prefill, kv, strategy)
+                            : resolveAutoChunkWithCap(chunkCandidate, prefill, kv, strategy);
                     int stepLen = chunk > 0 ? chunk : prefill;
                     long kvBytes = safeMul(kvBytesPerToken, kv);
                     long actBytes = estimatePrefillActivationBytes(meta, stepLen, kv);
@@ -787,6 +852,17 @@ public final class GenerationRuntimeBudget {
             return Math.min(defaultChunk, chunkCap);
         }
         return (maxPrefill > chunkCap && chunkCap > 0) ? chunkCap : 0;
+    }
+
+    private static int resolveWideAutoChunkWithCap(
+            int chunkCap, int maxPrefill, int maxKv, KvCacheStrategy strategy) {
+        if (!supportsChunkedPrefill(strategy) || chunkCap <= 0) {
+            return 0;
+        }
+        if (maxPrefill > chunkCap) {
+            return chunkCap;
+        }
+        return (maxKv >= 4096 && maxPrefill > TINY_CHUNK_SIZE) ? Math.min(maxPrefill, chunkCap) : 0;
     }
 
     private static int clampChunkSize(int chunk, int maxPrefill, int maxKv, KvCacheStrategy strategy) {

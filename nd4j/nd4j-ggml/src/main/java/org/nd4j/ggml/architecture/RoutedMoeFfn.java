@@ -24,9 +24,11 @@ import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.execution.ExpertResidencyCache;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.indexing.NDArrayIndex;
 
@@ -65,6 +67,13 @@ import java.util.Set;
  * and is rejected with the tensor name rather than approximated.</p>
  */
 public final class RoutedMoeFfn {
+
+    /**
+     * Optional weight-map sentinel holding a scalar {@code INT64} native {@code ExpertStreamStore}
+     * handle ID when routed MoE experts are offloaded to NVMe SSD / tiered cache instead of being
+     * loaded eagerly into RAM/VRAM.
+     */
+    public static final String EXPERT_STREAM_STORE_ID_KEY = "__dl4j_expert_stream_store_id__";
 
     /** HF/vLLM add this to the selected-weight sum before normalizing. */
     private static final float WEIGHT_SUM_EPS = 1e-20f;
@@ -348,12 +357,12 @@ public final class RoutedMoeFfn {
      * @param input post-FFN-norm activations {@code [batch, seq, hidden]}
      * @return FFN output {@code [batch, seq, hidden]} in {@code dtype}
      */
-    static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
+    public static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
             Map<String, INDArray> weights, DataType dtype) {
         return build(sd, input, layerIdx, config, weights, dtype, false);
     }
 
-    static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
+    public static SDVariable build(SameDiff sd, SDVariable input, int layerIdx, ArchitectureConfig config,
             Map<String, INDArray> weights, DataType dtype, boolean releaseConsumedWeights) {
 
         String prefix = "blk." + layerIdx;
@@ -361,6 +370,32 @@ public final class RoutedMoeFfn {
 
         String routerKey = prefix + ".ffn_gate_inp.weight";
         INDArray routerWeight = requireTensor(weights, routerKey);
+
+        // Fast SSD / tiered expert streaming path when routed experts were left on disk
+        // and registered into a NativeExpertStreamStore during GGUF conversion.
+        INDArray streamStoreIdArr = weights.get(EXPERT_STREAM_STORE_ID_KEY);
+        if (streamStoreIdArr != null && streamStoreIdArr.length() >= 1) {
+            long storeId = streamStoreIdArr.getLong(0);
+            NativeExpertStreamStore streamStore = NativeExpertStreamStore.lookup(storeId);
+            if (streamStore != null && streamStore.hasLayer(layerIdx)) {
+                int numExperts = config.getNumExperts() > 0
+                        ? config.getNumExperts()
+                        : (int) routerWeight.size(0);
+                int expertsPerToken = config.getNumExpertsPerToken();
+                SDVariable[] topkRouting = buildRoutingTopK(sd, input, layerIdx, config, weights, dtype,
+                        routerKey, routerWeight, numExperts, expertsPerToken);
+                SDVariable topkWeights = topkRouting[0];
+                SDVariable topkIdx = topkRouting[1];
+                SDVariable routerProbs = streamStore.getConfig().isCarEnabled() ? topkRouting[2] : null;
+                SDVariable combined = new MoeStreamFfn(
+                        sd, input, topkIdx, topkWeights, routerProbs,
+                        storeId, layerIdx, MoeStreamFfn.ACT_SWIGLU, 0.0f,
+                        false, streamStore.getConfig().isCarEnabled()).outputVariable();
+                combined = sd.updateVariableNameAndReference(combined, "moe_routed_" + layerIdx);
+                return addOptionalSharedExperts(sd, input, combined, layerIdx, config, weights, dtype);
+            }
+        }
+
         LayerStacks stacks = validateAndResolveLayerStacks(layerIdx, config, weights);
         int numExperts = stacks.numExperts;
         int expertsPerToken = config.getNumExpertsPerToken();
@@ -700,7 +735,7 @@ public final class RoutedMoeFfn {
         if (scale != 0.0f && scale != 1.0f) {
             topkWeights = topkWeights.mul("router_weights_scaled_" + layerIdx, (double) scale);
         }
-        return new SDVariable[]{topkWeights, topkIdx};
+        return new SDVariable[]{topkWeights, topkIdx, probs};
     }
 
     /**

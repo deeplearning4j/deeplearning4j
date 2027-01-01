@@ -2539,4 +2539,153 @@ SD_LIB_EXPORT void drainPlanFingerprintRing(sd::Pointer planHandle);
  */
 SD_LIB_EXPORT const char* getPlanFingerprintJson(sd::Pointer planHandle);
 
+// ========================
+// Meta-Emitter Side Loader (ADR-0141 extension)
+// ========================
+
+/**
+ * Loads a JSON kernel-spec bundle into KernelSpecRegistry (and OpRegistrator for brand-new ops).
+ * Returns "" on success, or an error message on validation/parse failure (atomic: no partial mutation).
+ * The returned pointer is thread-local and valid until the calling thread's next call.
+ */
+SD_LIB_EXPORT const char* loadCustomKernelSpecsFromJson(const char* json, const char* sourceHint);
+
+/**
+ * Reads a JSON kernel-spec bundle file from disk and loads it atomically.
+ * Returns "" on success, or an error message on failure.
+ */
+SD_LIB_EXPORT const char* loadCustomKernelSpecsFromFile(const char* path);
+
+/**
+ * Unloads a previously loaded side-loaded bundle by bundleId, restoring any overridden in-tree
+ * specs back to their built-in definitions. Returns "" on success, or an error message.
+ */
+SD_LIB_EXPORT const char* unloadCustomKernelSpecBundle(const char* bundleId);
+
+/**
+ * Unloads all side-loaded kernel-spec bundles and restores all in-tree defaults.
+ */
+SD_LIB_EXPORT void resetCustomKernelSpecs();
+
+/**
+ * Returns a human-readable summary of active side-loaded kernel-spec bundles, overrides,
+ * generation, and content digest.
+ */
+SD_LIB_EXPORT const char* describeSideLoadedKernelSpecs();
+
+// =============================================================================
+// SSD / Tiered Mixture-of-Experts Streaming Store
+// =============================================================================
+
+/**
+ * Create and register a native ExpertStreamStore for NVMe SSD / 3-tier / 2-tier
+ * Mixture-of-Experts weight streaming. Returns a positive storeId handle, or 0 on failure.
+ */
+SD_LIB_EXPORT sd::LongType createExpertStreamStore(
+    int tierMode,
+    sd::LongType deviceCacheBytes,
+    sd::LongType hostCacheBytes,
+    sd::LongType memoryFloorBytes,
+    bool useIoUring,
+    bool useODirect,
+    bool apstKeepAlive,
+    const char* mirrorDir,
+    int mirrorHeadPpm,
+    int mirrorMinExperts,
+    const char* histogramPath,
+    bool autoHistogram,
+    sd::LongType autoHistogramFlushTokens,
+    bool carEnabled,
+    float carTau0,
+    float carTau,
+    int carMaxTokens,
+    int deviceId);
+
+/**
+ * Register a routed MoE layer's file-backed shard descriptors before finalizeExpertStreamStore().
+ * Returns 0 on success, non-zero on failure.
+ */
+SD_LIB_EXPORT int registerExpertStreamLayer(
+    sd::LongType storeId,
+    int layerIdx,
+    int numExperts,
+    int topK,
+    sd::LongType dIn,
+    sd::LongType hExp,
+    bool fusedGateUp,
+    const char* gateShardPath,
+    sd::LongType gateBaseOffset,
+    sd::LongType gateExpertStride,
+    sd::LongType gatePieceBytes,
+    sd::LongType gateRows,
+    sd::LongType gateRowBytes,
+    int gateQuantType,
+    int gateDataType,
+    const char* upShardPath,
+    sd::LongType upBaseOffset,
+    sd::LongType upExpertStride,
+    sd::LongType upPieceBytes,
+    sd::LongType upRows,
+    sd::LongType upRowBytes,
+    int upQuantType,
+    int upDataType,
+    const char* downShardPath,
+    sd::LongType downBaseOffset,
+    sd::LongType downExpertStride,
+    sd::LongType downPieceBytes,
+    sd::LongType downRows,
+    sd::LongType downRowBytes,
+    int downQuantType,
+    int downDataType);
+
+/**
+ * Allocate device/host slot pools, open shard/mirror FDs, start io_uring rings,
+ * and seed from histogram if configured. Returns 0 on success, non-zero on failure.
+ */
+SD_LIB_EXPORT int finalizeExpertStreamStore(sd::LongType storeId);
+
+/**
+ * Submit non-blocking speculative prefetch of predicted experts for layerIdx.
+ * Returns number of prefetch jobs submitted.
+ */
+SD_LIB_EXPORT int prefetchExpertStreamLayer(
+    sd::LongType storeId, int layerIdx, const int* expertIds, int count, int maxLoads);
+
+/**
+ * Seed resident caches from an expert frequency histogram file. Returns count of experts loaded.
+ */
+SD_LIB_EXPORT int seedExpertStreamHistogram(sd::LongType storeId, const char* histogramPath);
+
+/**
+ * Atomically EMA-blend and save the live decode route histogram. Returns 0 on success.
+ */
+SD_LIB_EXPORT int saveExpertStreamHistogram(sd::LongType storeId, const char* histogramPath);
+
+/**
+ * Dynamically release up to bytesToRelease of unleased Tier-0 slots under memory pressure.
+ * Returns actual bytes released.
+ */
+SD_LIB_EXPORT sd::LongType releaseExpertStreamBytes(sd::LongType storeId, sd::LongType bytesToRelease);
+
+/**
+ * Restore previously released Tier-0 capacity back to the configured grant.
+ */
+SD_LIB_EXPORT void restoreExpertStreamCapacity(sd::LongType storeId);
+
+/**
+ * Update decode-only bounded Cache-Aware Routing (CAR) parameters at runtime.
+ */
+SD_LIB_EXPORT void setExpertStreamCarConfig(
+    sd::LongType storeId, bool enabled, float tau0, float tau, int maxTokens);
+
+/**
+ * Return a thread-local JSON snapshot of ExpertStreamStore telemetry counters and tier config.
+ */
+SD_LIB_EXPORT const char* getExpertStreamStoreStatsJson(sd::LongType storeId);
+
+/**
+ * Unregister and destroy an ExpertStreamStore (flushing auto-histogram if enabled).
+ */
+SD_LIB_EXPORT void destroyExpertStreamStore(sd::LongType storeId);
+
 #endif // NATIVEOPSDSP_H
