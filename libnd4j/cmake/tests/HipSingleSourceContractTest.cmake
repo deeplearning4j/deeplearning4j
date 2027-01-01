@@ -34,7 +34,12 @@ foreach(_token IN ITEMS
         "atomicAddAgent"
         "atomicMaxAgent"
         "atomicMinAgent"
-        "atomicExchAgent")
+        "atomicExchAgent"
+        "syncLdsOnly"
+        "s_waitcnt lgkmcnt(0)"
+        "SD_SCALAR_CONST_PTR"
+        "address_space(4)"
+        "pinLoadBatch4")
     string(FIND "${_hip_compat}" "${_token}" _pos)
     if(_pos EQUAL -1)
         message(FATAL_ERROR "HipRuntimeCompat.h is missing required primitive: ${_token}")
@@ -47,7 +52,10 @@ foreach(_token IN ITEMS
         "__builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12"
         "__builtin_amdgcn_wmma_f32_16x16x16_f16_w32"
         "__builtin_amdgcn_fdot2"
-        "movmatrixM8n8TransB16")
+        "movmatrixM8n8TransB16"
+        "int8x16ToBf16x8Magic"
+        "mxfp4x8ToBf16x4"
+        "dsSwizzleB32")
     string(FIND "${_hip_mma}" "${_token}" _pos)
     if(_pos EQUAL -1)
         message(FATAL_ERROR "HipMmaPrimitives.cuh is missing required RDNA primitive: ${_token}")
@@ -64,7 +72,10 @@ foreach(_token IN ITEMS
         "GPU_MAX_HW_QUEUES"
         "GPU_PINNED_MIN_XFER_SIZE"
         "HSA_ENABLE_SDMA"
-        "configureRdna2RuntimeDefaults")
+        "configureRdna2RuntimeDefaults"
+        "AmdGpuTopology"
+        "parseAmdGpuArchTopology"
+        "getAmdGpuTopology")
     string(FIND "${_zluda_rt}" "${_token}" _pos)
     if(_pos EQUAL -1)
         message(FATAL_ERROR "ZludaRuntime.h is missing ROCm/RDNA2 hardening token: ${_token}")

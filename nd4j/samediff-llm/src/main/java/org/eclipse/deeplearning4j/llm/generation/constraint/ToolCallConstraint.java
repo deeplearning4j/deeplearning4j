@@ -300,6 +300,11 @@ public class ToolCallConstraint implements TextConstraint {
     // -------------------------------------------------------------------------
 
     @Override
+    public boolean canPrunePrefix(String currentText, String prefix) {
+        return prefix != null && !prefix.isEmpty() && !canExtend(currentText, prefix);
+    }
+
+    @Override
     public boolean canExtend(String currentText, String piece) {
         if (piece == null || piece.isEmpty()) {
             // Empty piece — valid unless already done or broken.

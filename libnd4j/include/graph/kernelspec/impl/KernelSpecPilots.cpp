@@ -20,6 +20,7 @@
 #include <graph/kernelspec/ActivationMulSignature.h>
 #include <graph/kernelspec/FmaSumContraction.h>
 #include <graph/kernelspec/KernelSpec.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <graph/kernelspec/PromotedValueOutputSignature.h>
 #include <graph/kernelspec/ReduceContract.h>
 #include <graph/kernelspec/RuntimeOracles.h>
@@ -589,7 +590,13 @@ void registerAll() {
               .traits(OP_TRAIT_UNARY_ELEMENTWISE | OP_TRAIT_FULLY_WRITING | OP_TRAIT_ACTIVATION)
               .dtypes(kFloatTypes)
               .signature(builtinNativeFloatSignature(1))
-              .body([](ExprGraph& g) { return hardSigmoid(g.input(0)); })
+              .scalar("alpha", 0, static_cast<double>(0.2f), false)
+              .scalar("beta", 1, 0.5, false)
+              .body([](ExprGraph& g) {
+                auto scaled = storageRound(storageRound(g.scalarParam(0)) * g.input(0));
+                auto y = storageRound(scaled + g.scalarParam(1));
+                return sdMin(g.c(1.0), sdMax(g.c(0.0), y));
+              })
               .registerSpec(&err));
   require(legacyAlias(graph::LEGACY_TRANSFORM_STRICT, transform::HardSigmoid, "hardsigmoid"));
 #endif
@@ -1375,6 +1382,7 @@ void registerBuiltinKernelSpecs() {
   if (!failure.empty()) {
     THROW_EXCEPTION(failure.c_str());
   }
+  autoLoadSideLoadedKernelSpecsFromEnv();
 }
 
 void registerPilotKernelSpecs() { registerBuiltinKernelSpecs(); }

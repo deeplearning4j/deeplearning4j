@@ -31,6 +31,8 @@
 #include <execution/Engine.h>
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #if !defined(_WIN32)
@@ -390,6 +392,203 @@ inline int configureRdna2RuntimeDefaults(const char* archName = nullptr) {
 #else
     (void)archName;
     return 0;
+#endif
+}
+
+/**
+ * Cached AMD RDNA 2/3/3.5/4 topology descriptor (adapted from mavizao/napkin topologia_wgp.h).
+ *
+ * Disambiguates WGP vs CU reporting across Linux KFD, Windows WDDM, and WSL2, and exposes
+ * architecture-specific microarchitecture parameters (32 MiB MALL on Strix Halo gfx1151,
+ * 1536 vs 1024 VGPRs/SIMD, VGPR allocation granule, and Linux DRM UMA carveout size).
+ */
+struct AmdGpuTopology {
+    uint32_t wgpCount = 1u;
+    uint32_t cuCount = 2u;
+    uint32_t vgprsPerSimd = 1024u;
+    uint32_t vgprGranule = 16u;
+    uint64_t umaCarveoutBytes = 0ull;
+    bool hasMall32MiB = false;
+    bool isRdna2 = false;
+    bool isRdna3 = false;
+    bool isRdna35 = false;
+    bool isRdna4 = false;
+    bool isStrixHalo = false;
+};
+
+/**
+ * Pure arch/property classifier for AMD RDNA GPUs (unit-testable without live KFD sysfs).
+ */
+inline AmdGpuTopology parseAmdGpuArchTopology(const char* archName,
+                                              int multiProcessorCount,
+                                              int maxThreadsPerMultiProcessor,
+                                              uint32_t kfdSimdCount = 0u,
+                                              uint64_t umaCarveoutBytes = 0ull) {
+    AmdGpuTopology topo{};
+    topo.umaCarveoutBytes = umaCarveoutBytes;
+    const char* a = (archName != nullptr) ? archName : "";
+    const bool isGfx103 = isRdna2GfxArch(a);
+    const bool isGfx1151 = (std::strncmp(a, "gfx1151", 7) == 0);
+    const bool isGfx1150 = (std::strncmp(a, "gfx1150", 7) == 0);
+    const bool isGfx1152 = (std::strncmp(a, "gfx1152", 7) == 0);
+    const bool isGfx1153 = (std::strncmp(a, "gfx1153", 7) == 0);
+    const bool isGfx115  = (std::strncmp(a, "gfx115", 6) == 0);
+    const bool isGfx11   = (std::strncmp(a, "gfx11", 5) == 0);
+    const bool isGfx12   = (std::strncmp(a, "gfx12", 5) == 0);
+
+    topo.isRdna2 = isGfx103;
+    topo.isRdna3 = isGfx11 && !isGfx115;
+    topo.isRdna35 = isGfx115;
+    topo.isRdna4 = isGfx12;
+    topo.isStrixHalo = isGfx1151;
+    topo.hasMall32MiB = isGfx1151;
+    // Strix Halo (gfx1151) and discrete RDNA 3 (gfx1100/1101/1102) / RDNA 4 (gfx120x) have 1536 VGPR/SIMD,
+    // granule 24; Phoenix/Hawk/Strix/Krackan APUs (gfx1103, gfx1150, gfx1152, gfx1153) have 1024 VGPR/SIMD, granule 16.
+    const bool isCompactApu = (std::strncmp(a, "gfx1103", 7) == 0) || isGfx1150 || isGfx1152 || isGfx1153;
+    if ((isGfx11 || isGfx12) && !isCompactApu) {
+        topo.vgprsPerSimd = 1536u;
+        topo.vgprGranule = 24u;
+    } else {
+        topo.vgprsPerSimd = 1024u;
+        topo.vgprGranule = 16u;
+    }
+
+    uint32_t wgps = 0u;
+    if ((isGfx103 || isGfx11 || isGfx12) && kfdSimdCount >= 4u) {
+        wgps = kfdSimdCount / 4u;
+    }
+    if (wgps == 0u) {
+        const uint32_t mp = (multiProcessorCount > 0) ? static_cast<uint32_t>(multiProcessorCount) : 1u;
+        const bool cuMode = (maxThreadsPerMultiProcessor > 0 &&
+                             maxThreadsPerMultiProcessor <= 1024 &&
+                             (mp % 2u) == 0u);
+        if (cuMode || (isGfx1151 && mp > 20u) || (isGfx1150 && mp > 8u) || (isGfx1152 && mp > 4u)) {
+            wgps = mp / 2u;
+        } else {
+            wgps = mp;
+        }
+    }
+    if (wgps == 0u) wgps = 1u;
+    topo.wgpCount = wgps;
+    topo.cuCount = wgps * 2u;
+    return topo;
+}
+
+/**
+ * Query Linux KFD sysfs simd_count for a PCI (domain, bus, device) GPU node.
+ * Returns 0 on Windows, WSL2, or if KFD sysfs is unavailable.
+ */
+inline uint32_t detectLinuxKfdSimdCount(int pciDomain, int pciBus, int pciDevice) {
+#if !defined(_WIN32)
+    DIR* dir = opendir("/sys/class/kfd/kfd/topology/nodes");
+    if (dir == nullptr) return 0u;
+    uint32_t singleGpuSimd = 0u;
+    uint32_t gpuNodeCount = 0u;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string propPath = std::string("/sys/class/kfd/kfd/topology/nodes/") +
+                               ent->d_name + "/properties";
+        std::ifstream in(propPath);
+        if (!in.is_open()) continue;
+        std::string key;
+        unsigned long long val = 0ull;
+        uint64_t simdCount = 0ull, domain = 0ull, locId = 0ull;
+        bool hasDomain = false, hasLoc = false;
+        while (in >> key >> val) {
+            if (key == "simd_count") {
+                simdCount = static_cast<uint64_t>(val);
+            } else if (key == "domain") {
+                domain = static_cast<uint64_t>(val);
+                hasDomain = true;
+            } else if (key == "location_id") {
+                locId = static_cast<uint64_t>(val);
+                hasLoc = true;
+            }
+        }
+        if (simdCount == 0ull) continue;
+        ++gpuNodeCount;
+        singleGpuSimd = static_cast<uint32_t>(simdCount);
+        if (hasDomain && hasLoc) {
+            const int kfdBus = static_cast<int>((locId >> 8) & 0xFFull);
+            const int kfdDev = static_cast<int>((locId >> 3) & 0x1Full);
+            if (static_cast<int>(domain) == pciDomain && kfdBus == pciBus && kfdDev == pciDevice) {
+                closedir(dir);
+                return static_cast<uint32_t>(simdCount);
+            }
+        }
+    }
+    closedir(dir);
+    return (gpuNodeCount == 1u) ? singleGpuSimd : 0u;
+#else
+    (void)pciDomain; (void)pciBus; (void)pciDevice;
+    return 0u;
+#endif
+}
+
+/**
+ * Query Linux DRM sysfs UMA VRAM carveout (mem_info_vram_total) for an integrated AMD APU.
+ * Returns 0 for discrete GPUs or when sysfs is unavailable.
+ */
+inline uint64_t detectLinuxDrmUmaCarveoutBytes(int pciDomain, int pciBus, int pciDevice, bool isIntegrated) {
+#if !defined(_WIN32)
+    if (!isIntegrated) return 0ull;
+    DIR* dir = opendir("/sys/class/drm");
+    if (dir == nullptr) return 0ull;
+    char pciPrefix[32]{};
+    std::snprintf(pciPrefix, sizeof(pciPrefix), "PCI_SLOT_NAME=%04x:%02x:%02x.",
+                  static_cast<unsigned>(pciDomain) & 0xFFFFu,
+                  static_cast<unsigned>(pciBus) & 0xFFu,
+                  static_cast<unsigned>(pciDevice) & 0xFFu);
+    const size_t prefixLen = std::strlen(pciPrefix);
+    uint64_t singleVram = 0ull;
+    uint32_t amdCount = 0u;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strncmp(ent->d_name, "card", 4) != 0 || std::strchr(ent->d_name, '-') != nullptr) continue;
+        std::string devDir = std::string("/sys/class/drm/") + ent->d_name + "/device";
+        std::ifstream fv(devDir + "/vendor");
+        std::string vendor;
+        if (!(fv >> vendor) || (vendor != "0x1002" && vendor != "0X1002")) continue;
+        std::ifstream fm(devDir + "/mem_info_vram_total");
+        unsigned long long vram = 0ull;
+        if (!(fm >> vram) || vram == 0ull) continue;
+        ++amdCount;
+        singleVram = static_cast<uint64_t>(vram);
+        std::ifstream fue(devDir + "/uevent");
+        std::string line;
+        while (std::getline(fue, line)) {
+            if (line.compare(0, prefixLen, pciPrefix) == 0) {
+                closedir(dir);
+                return static_cast<uint64_t>(vram);
+            }
+        }
+    }
+    closedir(dir);
+    return (amdCount == 1u) ? singleVram : 0ull;
+#else
+    (void)pciDomain; (void)pciBus; (void)pciDevice; (void)isIntegrated;
+    return 0ull;
+#endif
+}
+
+/**
+ * Query live AMD GPU topology for the specified HIP/CUDA device ID.
+ */
+inline AmdGpuTopology getAmdGpuTopology(int deviceId = 0) {
+#if defined(SD_HIP) || defined(__HIPCC__)
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, deviceId) != cudaSuccess) {
+        return AmdGpuTopology{};
+    }
+    const uint32_t kfdSimd = detectLinuxKfdSimdCount(prop.pciDomainID, prop.pciBusID, prop.pciDeviceID);
+    const uint64_t carveout = detectLinuxDrmUmaCarveoutBytes(
+        prop.pciDomainID, prop.pciBusID, prop.pciDeviceID, prop.integrated != 0);
+    return parseAmdGpuArchTopology(prop.gcnArchName, prop.multiProcessorCount,
+                                   prop.maxThreadsPerMultiProcessor, kfdSimd, carveout);
+#else
+    (void)deviceId;
+    return AmdGpuTopology{};
 #endif
 }
 

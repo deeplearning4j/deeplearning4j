@@ -33,6 +33,7 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/dispatch/RuntimeOracleLive.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <graph/dispatch/RuntimeOracleReplay.h>
 #include <graph/dispatch/SlotBinding.h>
 #include <graph/kernelspec/EagerLaneHelperEngines.h>
@@ -1130,6 +1131,7 @@ uint64_t emissionOracleStamp() {
   const int count = ops::platforms::KernelDispatchHelper::helperEngines(engines);
   for (int i = 0; i < count; ++i) mix(ops::platforms::KernelSelectionEnvironment::isEngineDisabled(engines[i]));
   mix(ops::opRegistrationEpoch());
+  mix(sideLoadedGeneration());
   return stamp;
 }
 
@@ -1169,7 +1171,10 @@ bool emissionOraclesCurrent(const std::string& encodedTape, std::string& why) {
 
 std::string catalogOracleDigest() {
   registerBuiltinKernelSpecs();
-  return catalogEmissionOracleTape().digest();
+  const std::string base = catalogEmissionOracleTape().digest();
+  const std::string sideDigest = sideLoadedCatalogDigest();
+  if (sideDigest.empty()) return base;
+  return base + "+sideload:" + sideDigest;
 }
 
 bool appendEmissionOracleFields(const std::string& encodedTape, graph::KernelArtifactFieldList& fields) {

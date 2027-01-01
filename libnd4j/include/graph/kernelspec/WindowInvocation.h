@@ -47,9 +47,12 @@ inline std::string describeImageResize(const SlotDescriptor& slot, int methodInd
   r.antialias = numBArgs >= 2 && bArgs[1] != 0;
   r.excludeOutsideArg = numBArgs >= 3 ? bArgs[2] != 0 : true;
   r.coefficientArg = !slot.tArgs.empty() ? slot.tArgs[0] : h::kKeysCubicCoefficient;
+  r.explicitHeightScale = slot.tArgs.size() >= 3 ? slot.tArgs[1] : 0.0;
+  r.explicitWidthScale = slot.tArgs.size() >= 3 ? slot.tArgs[2] : 0.0;
   if (numIArgs >= 2) {
     const int mode = static_cast<int>(iArgs[1]);
-    if (mode < h::ASYMMETRIC || mode > h::HALF_PIXEL_NN) return "image_resize: unknown coordinate transformation mode";
+    if (mode < h::ASYMMETRIC || mode > h::PYTORCH_HALF_PIXEL)
+      return "image_resize: unknown coordinate transformation mode";
     r.coordMode = static_cast<h::CoordinateTransformationMode>(mode);
   } else {
     r.coordMode = method == h::kResizeNearest ? h::HALF_PIXEL_NN : h::HALF_PIXEL;
@@ -60,11 +63,16 @@ inline std::string describeImageResize(const SlotDescriptor& slot, int methodInd
     if (mode < h::FLOOR || mode > h::CEIL) return "image_resize: nearest mode out of range";
     r.nearestMode = static_cast<h::NearestMode>(mode);
   }
-  const bool halfPixelExcluding = r.coordMode == h::HALF_PIXEL && r.excludeOutsideArg;
+  const bool halfPixelLike = r.coordMode == h::HALF_PIXEL || r.coordMode == h::PYTORCH_HALF_PIXEL;
+  const bool halfPixelExcluding = halfPixelLike && r.excludeOutsideArg;
   if (r.antialias && method != h::kResizeNearest && !halfPixelExcluding)
-    return "image_resize: antialiasing needs HALF_PIXEL and exclude_outside";
-  if (method != h::kResizeBicubic && method != h::kResizeNearest && !halfPixelExcluding)
-    return "image_resize: this method supports only HALF_PIXEL with exclude_outside";
+    return "image_resize: antialiasing needs HALF_PIXEL/PYTORCH_HALF_PIXEL and exclude_outside";
+  if (method == h::kResizeBilinear && !r.antialias) {
+    if (!((halfPixelLike || r.coordMode == h::ASYMMETRIC) && r.excludeOutsideArg))
+      return "image_resize: bilinear resize supports HALF_PIXEL, PYTORCH_HALF_PIXEL, or ASYMMETRIC with exclude_outside";
+  } else if (method != h::kResizeBicubic && method != h::kResizeNearest && !halfPixelExcluding) {
+    return "image_resize: this method supports only HALF_PIXEL/PYTORCH_HALF_PIXEL with exclude_outside";
+  }
   switch (method) {
     case h::kResizeBilinear: r.kind = ResizeProgramKind::SPAN; r.spanKernel = ResizeSpanKernel::TRIANGLE; break;
     case h::kResizeNearest: r.kind = ResizeProgramKind::NEAREST; break;

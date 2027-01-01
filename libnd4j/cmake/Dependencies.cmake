@@ -2890,6 +2890,15 @@ function(setup_triton)
             "   LLVM targets: ${TRITON_LLVM_TARGETS} (GPU emitter package)")
     endif()
 
+    # Opt-in LLVM WebAssembly backend for AOT `.wasm` DSP kernel emission (MLIREngine AOTTarget::WASM32/WASM64).
+    # Off by default so existing CPU/CUDA/Vulkan managed LLVM dependency-cache keys are unchanged.
+    option(SD_LLVM_ENABLE_WASM "Include LLVM WebAssembly target in managed LLVM build" OFF)
+    if(SD_LLVM_ENABLE_WASM)
+        set(TRITON_LLVM_TARGETS "${TRITON_LLVM_TARGETS}$<SEMICOLON>WebAssembly")
+        message(STATUS
+            "   LLVM WebAssembly AOT target enabled (SD_LLVM_ENABLE_WASM=ON): targets=${TRITON_LLVM_TARGETS}")
+    endif()
+
     # Cross-target identity is part of every managed compiler cache key. Never
     # restore host, AArch64, or x86_64 Android libraries into another target.
     set(_TRITON_TARGET_CACHE_CONFIG "")

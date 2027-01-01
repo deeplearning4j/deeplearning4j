@@ -38,6 +38,7 @@ namespace ops {
 namespace helpers {
 
 constexpr int MLA_WARP_SIZE = 32;
+constexpr int MLA_TILE_S = 128;
 
 // Named geometry for a one-block-per-item kernel: x = grid cap, y = block, z = shared-memory floor (LaunchDims.h).
 // The kernel does not stride over blocks and block-reduces, so an environment-overridden axis it cannot honour is
@@ -112,74 +113,102 @@ SD_KERNEL __launch_bounds__(512, 1) void mlaAttentionKernel(
     // Pointer to query for this (batch, head)
     const T* qRow = query + (batchIdx * numHeads + headIdx) * headDim;
 
-    // Shared memory layout: after reduction scratch, store scores
-    // sdata[0..numWarps-1] = reduction scratch
+    // Shared memory layout (O(1) in seqLen — safe at 128K-1M context without overflowing 48 KB smem):
+    //   sdata[0 .. numWarps-1]           = warp reduction scratch
+    //   tileScores[0 .. MLA_TILE_S-1]    = attention logits / exp weights for the active tile
+    //   outAcc[0 .. headDim-1]           = running unnormalized online-softmax output accumulator
     const int numWarps = (blockDim.x + MLA_WARP_SIZE - 1) / MLA_WARP_SIZE;
-    AccT* scores = sdata + numWarps;  // [seqLen] in shared memory
-
-    // Pass 1: Compute Q @ K^T * scale for each sequence position
-    for (int s = threadIdx.x; s < seqLen; s += blockDim.x) {
-        const T* latentRow = latentKVCache + (batchIdx * maxSeqLen + s) * latentDim;
-
-        AccT dot = static_cast<AccT>(0);
-        for (int d = 0; d < headDim; ++d) {
-            // Decompress K[s, d] = latentRow @ kvDownProj[:, kvHead * headDim + d]
-            AccT kVal = static_cast<AccT>(0);
-            const int kColIdx = kvHead * headDim + d;
-            for (int l = 0; l < latentDim; ++l) {
-                kVal += static_cast<AccT>(latentRow[l]) * static_cast<AccT>(kvDownProj[l * projStride + kColIdx]);
-            }
-            dot += static_cast<AccT>(qRow[d]) * kVal;
-        }
-        scores[s] = dot * static_cast<AccT>(scale);
-    }
-    __syncthreads();
-
-    // Pass 2: Find max score (for numerical stability)
-    AccT localMax = static_cast<AccT>(-1e30);
-    for (int s = threadIdx.x; s < seqLen; s += blockDim.x) {
-        if (scores[s] > localMax) localMax = scores[s];
-    }
-    AccT globalMax = sd::device::blockReduceMax(localMax, sdata);
-    __shared__ AccT sharedMax;
-    if (threadIdx.x == 0) sharedMax = globalMax;
-    __syncthreads();
-
-    // Pass 3: Compute exp(score - max) and sum
-    AccT localSum = static_cast<AccT>(0);
-    for (int s = threadIdx.x; s < seqLen; s += blockDim.x) {
-        scores[s] = sd::math::sd_exp<AccT, AccT>(scores[s] - sharedMax);
-        localSum += scores[s];
-    }
-    AccT globalSum = sd::device::blockReduceSum(localSum, sdata);
-    __shared__ AccT sharedInvSum;
-    if (threadIdx.x == 0) sharedInvSum = static_cast<AccT>(1) / globalSum;
-    __syncthreads();
-
-    // Normalize scores
-    for (int s = threadIdx.x; s < seqLen; s += blockDim.x) {
-        scores[s] *= sharedInvSum;
-    }
-    __syncthreads();
-
-    // Pass 4: Compute weighted sum of V -> output
-    // Each thread handles a subset of headDim dimensions
-    T* outRow = output + (batchIdx * numHeads + headIdx) * headDim;
+    AccT* tileScores = sdata + numWarps;
+    AccT* outAcc = tileScores + MLA_TILE_S;
 
     for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
-        AccT val = static_cast<AccT>(0);
-        const int vColIdx = kvProjectedDim + kvHead * headDim + d;
+        outAcc[d] = static_cast<AccT>(0);
+    }
+    __syncthreads();
 
-        for (int s = 0; s < seqLen; ++s) {
-            // Decompress V[s, d] on the fly
-            const T* latentRow = latentKVCache + (batchIdx * maxSeqLen + s) * latentDim;
-            AccT vVal = static_cast<AccT>(0);
-            for (int l = 0; l < latentDim; ++l) {
-                vVal += static_cast<AccT>(latentRow[l]) * static_cast<AccT>(kvDownProj[l * projStride + vColIdx]);
+    AccT runningMax = static_cast<AccT>(-1e30);
+    AccT runningSum = static_cast<AccT>(0);
+
+    __shared__ AccT sharedNewMax;
+    __shared__ AccT sharedPrevScale;
+    __shared__ AccT sharedTileSum;
+
+    for (int tileStart = 0; tileStart < seqLen; tileStart += MLA_TILE_S) {
+        const int tileLen = (tileStart + MLA_TILE_S < seqLen) ? MLA_TILE_S : (seqLen - tileStart);
+
+        // Pass 1: Compute Q @ K^T * scale for positions in this tile
+        for (int s = threadIdx.x; s < tileLen; s += blockDim.x) {
+            const T* latentRow = latentKVCache + (batchIdx * maxSeqLen + (tileStart + s)) * latentDim;
+
+            AccT dot = static_cast<AccT>(0);
+            for (int d = 0; d < headDim; ++d) {
+                AccT kVal = static_cast<AccT>(0);
+                const int kColIdx = kvHead * headDim + d;
+                for (int l = 0; l < latentDim; ++l) {
+                    kVal += static_cast<AccT>(latentRow[l]) * static_cast<AccT>(kvDownProj[l * projStride + kColIdx]);
+                }
+                dot += static_cast<AccT>(qRow[d]) * kVal;
             }
-            val += scores[s] * vVal;
+            tileScores[s] = dot * static_cast<AccT>(scale);
         }
-        outRow[d] = static_cast<T>(val);
+        __syncthreads();
+
+        // Pass 2: Tile max and online-softmax rescale factor
+        AccT localMax = static_cast<AccT>(-1e30);
+        for (int s = threadIdx.x; s < tileLen; s += blockDim.x) {
+            if (tileScores[s] > localMax) localMax = tileScores[s];
+        }
+        AccT tileMax = sd::device::blockReduceMax(localMax, sdata);
+        if (threadIdx.x == 0) {
+            AccT newMax = (tileStart == 0 || tileMax > runningMax) ? tileMax : runningMax;
+            sharedNewMax = newMax;
+            sharedPrevScale = (tileStart == 0) ? static_cast<AccT>(0)
+                                               : sd::math::sd_exp<AccT, AccT>(runningMax - newMax);
+        }
+        __syncthreads();
+
+        const AccT newMax = sharedNewMax;
+        const AccT prevScale = sharedPrevScale;
+
+        // Pass 3: Compute unnormalized exp(score - newMax) and tile sum
+        AccT localSum = static_cast<AccT>(0);
+        for (int s = threadIdx.x; s < tileLen; s += blockDim.x) {
+            AccT w = sd::math::sd_exp<AccT, AccT>(tileScores[s] - newMax);
+            tileScores[s] = w;
+            localSum += w;
+        }
+        AccT tileSum = sd::device::blockReduceSum(localSum, sdata);
+        if (threadIdx.x == 0) {
+            sharedTileSum = tileSum;
+        }
+        __syncthreads();
+
+        // Pass 4: Rescale previous output accumulator and add this tile's weighted V
+        for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
+            AccT acc = outAcc[d] * prevScale;
+            const int vColIdx = kvProjectedDim + kvHead * headDim + d;
+            for (int s = 0; s < tileLen; ++s) {
+                const T* latentRow = latentKVCache + (batchIdx * maxSeqLen + (tileStart + s)) * latentDim;
+                AccT vVal = static_cast<AccT>(0);
+                for (int l = 0; l < latentDim; ++l) {
+                    vVal += static_cast<AccT>(latentRow[l]) * static_cast<AccT>(kvDownProj[l * projStride + vColIdx]);
+                }
+                acc += tileScores[s] * vVal;
+            }
+            outAcc[d] = acc;
+        }
+        __syncthreads();
+
+        runningMax = newMax;
+        runningSum = runningSum * prevScale + sharedTileSum;
+    }
+
+    // Final normalization -> output
+    T* outRow = output + (batchIdx * numHeads + headIdx) * headDim;
+    const AccT invSum = (runningSum > static_cast<AccT>(0)) ? (static_cast<AccT>(1) / runningSum)
+                                                            : static_cast<AccT>(0);
+    for (int d = threadIdx.x; d < headDim; d += blockDim.x) {
+        outRow[d] = static_cast<T>(outAcc[d] * invSum);
     }
 }
 
@@ -212,10 +241,11 @@ void launchMlaAttentionKernel(
     // headDim/seqLen > 256 test the launcher always used.
     int threadsPerBlock = static_cast<int>(dims.y);
 
-    // Shared memory: reduction scratch + scores array; the named z is a floor.
+    // O(1) shared memory in seqLen: warp reduction scratch + MLA_TILE_S scores + headDim online-softmax accumulator.
     // Use sizeof AccType<T>::type: double when T=double, float otherwise.
     int numWarps = (threadsPerBlock + MLA_WARP_SIZE - 1) / MLA_WARP_SIZE;
-    size_t sharedMemSize = std::max<size_t>((numWarps + seqLen) * sizeof(typename AccType<T>::type), dims.z);
+    size_t sharedMemSize = std::max<size_t>(
+        static_cast<size_t>(numWarps + MLA_TILE_S + headDim) * sizeof(typename AccType<T>::type), dims.z);
 
     mlaAttentionKernel<T><<<dims.x, threadsPerBlock, sharedMemSize, stream>>>(
         query, latentKVCache, kvDownProj, output,

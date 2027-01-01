@@ -116,6 +116,11 @@ public class Qwen35SafeTensorsBuilder implements SafeTensorsArchitecture {
         return !tensorName.startsWith("model.visual.")
                 && !tensorName.startsWith("visual.")
                 && !tensorName.startsWith("vision_tower.")
+                && !tensorName.startsWith("vpm.")
+                && !tensorName.startsWith("resampler.")
+                && !tensorName.startsWith("apm.")
+                && !tensorName.startsWith("audio_projection_layer.")
+                && !tensorName.startsWith("tts.")
                 && !tensorName.endsWith(".input_global_scale")
                 && !tensorName.endsWith(".k_scale")
                 && !tensorName.endsWith(".v_scale");
@@ -350,7 +355,7 @@ public class Qwen35SafeTensorsBuilder implements SafeTensorsArchitecture {
                     dequantizeOrConvertEmbed(hfWeights, embKey, quantCfg, targetDtype, releaseConsumedWeights));
         }
         putLinearAny(out, hfWeights, "output.weight", fp8BlockSize, targetDtype, quantCfg, releaseConsumedWeights,
-                "lm_head", "language_model.lm_head", lmPrefix + "lm_head");
+                "lm_head", "llm.lm_head", "language_model.lm_head", lmPrefix + "lm_head");
         putRmsNormPlusOneAny(out, hfWeights, "output_norm.weight", lmPrefix + "norm.weight");
 
         // Trunk layers 0 .. numLayers - 1
@@ -448,6 +453,18 @@ public class Qwen35SafeTensorsBuilder implements SafeTensorsArchitecture {
                 releaseConsumedWeights, hfLayer + "mlp.down_proj");
         putLinearAny(out, hfWeights, blk + "ffn_gate_inp.weight", fp8BlockSize, targetDtype, quantCfg,
                 releaseConsumedWeights, hfLayer + "mlp.gate");
+        putRoutedExpertWeightAny(out, hfWeights, blk + "ffn_gate_up_exps.weight", targetDtype,
+                releaseConsumedWeights, hfLayer + "mlp.experts.gate_up_proj");
+        putRoutedExpertWeightAny(out, hfWeights, blk + "ffn_gate_exps.weight", targetDtype,
+                releaseConsumedWeights, hfLayer + "mlp.switch_mlp.gate_proj.weight", hfLayer + "mlp.experts.gate_proj");
+        putRoutedExpertWeightAny(out, hfWeights, blk + "ffn_up_exps.weight", targetDtype,
+                releaseConsumedWeights, hfLayer + "mlp.switch_mlp.up_proj.weight", hfLayer + "mlp.experts.up_proj");
+        putRoutedExpertWeightAny(out, hfWeights, blk + "ffn_down_exps.weight", targetDtype,
+                releaseConsumedWeights, hfLayer + "mlp.experts.down_proj", hfLayer + "mlp.switch_mlp.down_proj.weight");
+        if (!out.containsKey(blk + "ffn_down_exps.weight")) {
+            stackPerExpertDenseWeights(out, hfWeights, hfLayer + "mlp.experts.", blk,
+                    targetDtype, releaseConsumedWeights);
+        }
         putLinearAny(out, hfWeights, blk + "ffn_gate_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 releaseConsumedWeights, hfLayer + "mlp.shared_expert.gate_proj");
         putLinearAny(out, hfWeights, blk + "ffn_up_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
@@ -456,6 +473,66 @@ public class Qwen35SafeTensorsBuilder implements SafeTensorsArchitecture {
                 releaseConsumedWeights, hfLayer + "mlp.shared_expert.down_proj");
         putLinearAny(out, hfWeights, blk + "ffn_gate_inp_shexp.weight", fp8BlockSize, targetDtype, quantCfg,
                 releaseConsumedWeights, hfLayer + "mlp.shared_expert_gate");
+    }
+
+    private static void putRoutedExpertWeightAny(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                                 String canonicalKey, DataType targetDtype,
+                                                 boolean releaseConsumedWeights, String... hfKeys) {
+        for (String key : hfKeys) {
+            INDArray arr = hfWeights.get(key);
+            if (arr != null) {
+                INDArray converted = convertDenseWeight(arr, targetDtype);
+                if (releaseConsumedWeights && converted != arr) {
+                    closeRemoved(hfWeights, key);
+                }
+                out.put(canonicalKey, converted);
+                return;
+            }
+        }
+    }
+
+    private static void stackPerExpertDenseWeights(Map<String, INDArray> out, Map<String, INDArray> hfWeights,
+                                                   String expertsPrefix, String blk,
+                                                   DataType targetDtype, boolean releaseConsumedWeights) {
+        int numExperts = 0;
+        while (hfWeights.containsKey(expertsPrefix + numExperts + ".gate_proj.weight")) {
+            numExperts++;
+        }
+        if (numExperts == 0) {
+            return;
+        }
+        INDArray g0 = hfWeights.get(expertsPrefix + "0.gate_proj.weight");
+        INDArray u0 = hfWeights.get(expertsPrefix + "0.up_proj.weight");
+        INDArray d0 = hfWeights.get(expertsPrefix + "0.down_proj.weight");
+        if (g0 == null || u0 == null || d0 == null) {
+            return;
+        }
+        INDArray[] gates = new INDArray[numExperts];
+        INDArray[] ups = new INDArray[numExperts];
+        INDArray[] downs = new INDArray[numExperts];
+        for (int e = 0; e < numExperts; e++) {
+            String ep = expertsPrefix + e + ".";
+            INDArray gw = hfWeights.get(ep + "gate_proj.weight");
+            INDArray uw = hfWeights.get(ep + "up_proj.weight");
+            INDArray dw = hfWeights.get(ep + "down_proj.weight");
+            if (gw == null || uw == null || dw == null) {
+                return;
+            }
+            gates[e] = convertDenseWeight(gw, targetDtype);
+            ups[e] = convertDenseWeight(uw, targetDtype);
+            downs[e] = convertDenseWeight(dw, targetDtype);
+        }
+        out.put(blk + "ffn_gate_exps.weight", Nd4j.stack(0, gates));
+        out.put(blk + "ffn_up_exps.weight", Nd4j.stack(0, ups));
+        out.put(blk + "ffn_down_exps.weight", Nd4j.stack(0, downs));
+        if (releaseConsumedWeights) {
+            for (int e = 0; e < numExperts; e++) {
+                String ep = expertsPrefix + e + ".";
+                closeRemoved(hfWeights, ep + "gate_proj.weight");
+                closeRemoved(hfWeights, ep + "up_proj.weight");
+                closeRemoved(hfWeights, ep + "down_proj.weight");
+            }
+        }
     }
 
     /**
@@ -714,6 +791,9 @@ public class Qwen35SafeTensorsBuilder implements SafeTensorsArchitecture {
             }
             if (key.startsWith("language_model.model.")) {
                 return "language_model.model.";
+            }
+            if (key.startsWith("llm.model.")) {
+                return "llm.model.";
             }
         }
         return "model.";

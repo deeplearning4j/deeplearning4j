@@ -215,9 +215,10 @@ public class GenerationPipelineConfig {
 
     /**
      * KV cache quantization format for QUANTIZED strategy. 0 = disabled (default), 1 = INT8,
-     * 2 = FP8_E4M3, 3 = FP8_E5M2, 4 = INT4. Matches {@code ConversionOptions.kvQuantFormat}
-     * and the C++ {@code KVQuantFormat} enum. Has no effect unless
-     * {@link #kvCacheStrategy} == {@link org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy#QUANTIZED}
+     * 2 = FP8_E4M3, 3 = FP8_E5M2, 4 = INT4, 5 = NVFP4 (block-16 E2M1 + UE4M3 scale). Matches
+     * {@code ConversionOptions.kvQuantFormat} and the C++ {@code KVQuantFormat} enum (+1 offset).
+     * Has no effect unless
+     * {@link #kvCacheStrategy} == {@link KvCacheStrategy#QUANTIZED}
      * and the decoder graph was built with matching {@code ConversionOptions.kvQuantFormat}.
      */
     @Builder.Default

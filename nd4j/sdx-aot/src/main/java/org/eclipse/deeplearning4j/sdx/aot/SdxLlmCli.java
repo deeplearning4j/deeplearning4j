@@ -17,15 +17,16 @@
  ******************************************************************************/
 package org.eclipse.deeplearning4j.sdx.aot;
 
-import org.eclipse.deeplearning4j.llm.generation.GenerationResult;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
+import org.nd4j.dsp.runtime.SdxWebRunner;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -79,6 +80,10 @@ public final class SdxLlmCli {
         Map<String, String> opts = parseOptions(args);
 
         switch (command) {
+            case "prepare":
+                return prepare(opts);
+            case "resolve":
+                return resolve(opts);
             case "generate":
                 return generate(opts);
             case "chat":
@@ -93,6 +98,8 @@ public final class SdxLlmCli {
                 return vlm(opts);
             case "transcribe":
                 return transcribe(opts);
+            case "serve-web":
+                return serveWeb(opts);
             case "version":
                 System.out.println("sdx-llm " + version());
                 return 0;
@@ -140,8 +147,39 @@ public final class SdxLlmCli {
         return "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 
-    private static int generate(Map<String, String> opts) throws Exception {
+    private static int prepare(Map<String, String> opts) throws Exception {
+        String sourceGguf = required(opts, "model");
+        String targetProfile = required(opts, "target");
+        String cacheDir = required(opts, "cache-dir");
+        String optionsJson = opts.get("options-json");
+        if (optionsJson == null && opts.containsKey("options-file")) {
+            optionsJson = new String(
+                    Files.readAllBytes(Paths.get(opts.get("options-file"))),
+                    StandardCharsets.UTF_8);
+        }
+        System.out.println(SdxGgufModelPreparer.prepare(
+                sourceGguf, opts.get("tokenizer"), targetProfile, cacheDir, optionsJson));
+        return 0;
+    }
+
+    private static int resolve(Map<String, String> opts) throws Exception {
+        String sourceSdz = required(opts, "model");
+        String targetProfile = required(opts, "target");
+        String cacheDir = required(opts, "cache-dir");
+        System.out.println(SdxGgufModelPreparer.resolve(sourceSdz, targetProfile, cacheDir));
+        return 0;
+    }
+
+    private static SdxLlmModel openModel(Map<String, String> opts, String optionsJson) throws Exception {
         String model = required(opts, "model");
+        String target = opts.get("target");
+        if (target != null && !target.isBlank()) {
+            return SdxCompiledLlmCore.load(model, opts.get("tokenizer"), target, optionsJson);
+        }
+        return SdxLlmCore.load(model, opts.get("tokenizer"), optionsJson);
+    }
+
+    private static int generate(Map<String, String> opts) throws Exception {
         String prompt = opts.get("prompt");
         if (prompt == null && opts.containsKey("prompt-file")) {
             prompt = new String(Files.readAllBytes(Paths.get(opts.get("prompt-file"))), StandardCharsets.UTF_8);
@@ -151,20 +189,38 @@ public final class SdxLlmCli {
         }
 
         String loadOptions = buildOptionsJson(opts);
-        try (SdxLlmCore core = SdxLlmCore.load(model, opts.get("tokenizer"), loadOptions)) {
+        try (SdxLlmModel core = openModel(opts, loadOptions)) {
             String effectivePrompt = prompt;
             if (opts.containsKey("chat")) {
-                Tokenizer tokenizer = core.tokenizer();
-                List<ChatTemplate.Message> messages = new ArrayList<>();
-                if (opts.containsKey("system")) {
-                    messages.add(ChatTemplate.Message.system(opts.get("system")));
+                if (core instanceof SdxLlmCore) {
+                    Tokenizer tokenizer = ((SdxLlmCore) core).tokenizer();
+                    List<ChatTemplate.Message> messages = new ArrayList<>();
+                    if (opts.containsKey("system")) {
+                        messages.add(ChatTemplate.Message.system(opts.get("system")));
+                    }
+                    messages.add(ChatTemplate.Message.user(prompt));
+                    effectivePrompt = tokenizer.applyChatTemplate(messages, true);
+                } else {
+                    StringBuilder msgs = new StringBuilder("[");
+                    if (opts.containsKey("system")) {
+                        msgs.append("{\"role\":\"system\",\"content\":")
+                                .append(quoteJson(opts.get("system"))).append("},");
+                    }
+                    msgs.append("{\"role\":\"user\",\"content\":")
+                            .append(quoteJson(prompt)).append("}]");
+                    effectivePrompt = core.renderChatPrompt(msgs.toString(), true);
                 }
-                messages.add(ChatTemplate.Message.user(prompt));
-                effectivePrompt = tokenizer.applyChatTemplate(messages, true);
             }
 
-            GenerationResult result = core.generate(effectivePrompt, null);
-            System.out.println(result.getText());
+            if (opts.containsKey("stream")) {
+                core.generateStreaming(effectivePrompt, null, chunk -> {
+                    System.out.print(chunk);
+                    System.out.flush();
+                }, null);
+                System.out.println();
+            } else {
+                System.out.println(core.generateText(effectivePrompt, null));
+            }
             if (opts.containsKey("stats")) {
                 System.err.println(core.lastResultJson());
             }
@@ -173,7 +229,6 @@ public final class SdxLlmCli {
     }
 
     private static int chat(Map<String, String> opts) throws Exception {
-        String model = required(opts, "model");
         String requestJson = opts.get("request");
         if (requestJson == null && opts.containsKey("request-file")) {
             requestJson = new String(
@@ -185,8 +240,7 @@ public final class SdxLlmCli {
                     "chat requires --request or --request-file");
         }
         String optionsJson = buildOptionsJson(opts);
-        try (SdxLlmCore core = SdxLlmCore.load(
-                model, opts.get("tokenizer"), optionsJson)) {
+        try (SdxLlmModel core = openModel(opts, optionsJson)) {
             System.out.println(core.generateChat(requestJson, optionsJson));
         }
         return 0;
@@ -222,9 +276,7 @@ public final class SdxLlmCli {
     }
 
     private static int info(Map<String, String> opts) throws Exception {
-        String model = required(opts, "model");
-        try (SdxLlmCore core = SdxLlmCore.load(model, opts.get("tokenizer"),
-                "{\"maxNewTokens\":1}")) {
+        try (SdxLlmModel core = openModel(opts, "{\"maxNewTokens\":1}")) {
             System.out.println(core.infoJson());
         }
         return 0;
@@ -251,6 +303,9 @@ public final class SdxLlmCli {
                 ? Integer.parseInt(opts.get("max-new-tokens")) : 128);
         if (opts.containsKey("no-graph-optimizer")) {
             json.append(",\"graphOptimizer\":false");
+        }
+        if (opts.containsKey("device-cache-dir")) {
+            json.append(",\"deviceCompilationCacheDirectory\":").append(quoteJson(opts.get("device-cache-dir")));
         }
         if (sampling.length() > 0) {
             json.append(",\"sampling\":").append(sampling);
@@ -295,22 +350,58 @@ public final class SdxLlmCli {
         return v != null ? v : "dev";
     }
 
+    private static int serveWeb(Map<String, String> opts) throws Exception {
+        String host = opts.getOrDefault("host", "127.0.0.1");
+        int port = opts.containsKey("port") ? Integer.parseInt(opts.get("port")) : 8080;
+        boolean open = opts.containsKey("open");
+        Path assetsDir = opts.containsKey("assets-dir") ? Path.of(opts.get("assets-dir")) : null;
+
+        SdxWebRunner runner;
+        if (opts.containsKey("export-dir")) {
+            Path exportDir = Path.of(opts.get("export-dir"));
+            Path sourceSdz = opts.containsKey("source-sdz") ? Path.of(opts.get("source-sdz")) : null;
+            Path tempSdz = Files.createTempDirectory("sdx-llm-web-").resolve("model-web.sdz");
+            SdxWebRunner.packageWebSdz(exportDir, sourceSdz, tempSdz);
+            runner = SdxWebRunner.serve(tempSdz, host, port, assetsDir);
+        } else {
+            Path model = Path.of(required(opts, "model"));
+            runner = SdxWebRunner.serve(model, host, port, assetsDir);
+        }
+
+        Runtime.getRuntime().addShutdownHook(new Thread(runner::close, "sdx-llm-web-shutdown"));
+        System.out.println("SDX WebGPU runner serving '" + runner.modelPath() + "' at " + runner.url());
+        System.out.println("Press Ctrl+C to stop.");
+        if (open) {
+            runner.openInBrowser();
+        }
+        Thread.currentThread().join();
+        return 0;
+    }
+
     private static void printUsage() {
         System.out.println(String.join(System.lineSeparator(),
                 "sdx-llm — SDX SDK LLM tool (AOT-compiled, no JVM required)",
                 "",
                 "Commands:",
+                "  prepare    --model <in.gguf> --target <profile> --cache-dir <dir> [--tokenizer <path>]",
+                "             [--options-json <json>|--options-file <path>]   Import + compile GGUF into SDX cache",
+                "  resolve    --model <in.sdz> --target <profile> --cache-dir <dir>   Resolve cached compiled bundle",
                 "  generate   --model <path> --prompt <text> [options]   Run text generation",
                 "  chat       --model <path> --request-file <json>       Run structured model-owned chat",
                 "  import     --model <in.gguf> --output <out.sdz>       Convert GGUF to SDZ for the C runtime",
                 "  tokenize   --model <path>|--tokenizer <path> --text <text> [--no-special]",
-                "  info       --model <path> [--tokenizer <path>]        Print model/tokenizer summary JSON",
+                "  info       --model <path> [--target <profile>] [--tokenizer <path>]   Print summary JSON",
                 "  vlm        --model <path> --input <img|pdf> [--tokenizer <path>] [--prompt <text>]",
                 "             [--format doctags|markdown|text] [--max-new-tokens <n>]",
                 "  transcribe --model <path> --audio <wav> [--language <code>] [--max-new-tokens <n>]",
+                "  serve-web  --model <web.sdz>|--export-dir <dir> [--source-sdz <in.sdz>]",
+                "             [--host 127.0.0.1] [--port 8080] [--open]   Serve self-contained WebGPU browser runner",
                 "  version",
                 "",
                 "generate options:",
+                "  --target <profile>          execute via compiled SDX runtime for the target profile",
+                "  --device-cache-dir <dir>    device compilation / KV prefix cache directory",
+                "  --stream                    stream decoded text chunks incrementally to stdout",
                 "  --tokenizer <path>          tokenizer.json file or directory (default: model dir)",
                 "  --prompt-file <path>        read the prompt from a file",
                 "  --max-new-tokens <n>        default 128",

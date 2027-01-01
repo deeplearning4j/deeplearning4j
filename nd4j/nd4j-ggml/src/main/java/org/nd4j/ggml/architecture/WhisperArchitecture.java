@@ -104,6 +104,9 @@ public class WhisperArchitecture implements ModelArchitecture {
     public boolean canHandle(GGMLMetadata metadata) {
         String arch = metadata.getArchitecture();
         if (arch == null) return false;
+        if (MiniCpmO55AudioArchitecture.isMiniCpmOmniAudioMetadata(metadata)) {
+            return false;
+        }
         return getSupportedVariants().contains(arch.toLowerCase(Locale.ROOT));
     }
 

@@ -141,41 +141,43 @@ public class GemmaArchitecture implements ModelArchitecture {
                 slidingWindow, sharedKvStartLayer, sharedKvSourceLayer,
                 localFreqBase, globalFreqBase, dtype);
 
+        boolean forTraining = options != null && options.isForTraining() && !options.isPagedKvAttention();
+
         // Autoregressive-decode infrastructure (GGUF in-graph KV contract). The
         // GenerationPipeline detects in-graph KV by the presence of
         // past_key_values.<layer>.key/value inputs and the absence of present_* outputs;
         // without these the loaded graph cannot decode at all.
-        // position_offset: scalar INT64 — current position for DualRoPE (enables DSP replay)
-        SDVariable positionOffset = sd.placeHolder("position_offset", DataType.INT64);
-        // cache_position: scalar INT64 — write position in the KV cache buffers
-        SDVariable cachePosition = sd.placeHolder("cache_position", DataType.INT64);
-        // _causal_mask: [1, 1, Tq, maxKvLen] — attention bias masking padded cache positions.
-        // Sliding-window layers get their local window baked into this bias by the pipeline.
-        SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
+        // For training graphs (forTraining == true), omit KV-cache/decode placeholders and
+        // use pure causal self-attention so training only feeds input_ids.
+        SDVariable positionOffset = forTraining ? null : sd.placeHolder("position_offset", DataType.INT64);
+        SDVariable cachePosition = forTraining ? null : sd.placeHolder("cache_position", DataType.INT64);
+        SDVariable causalMask = forTraining ? null : sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
 
         // Per-layer KV cache placeholders: [batch, maxKvLen, numKvHeads, headDim].
         // Shared-KV layers own a cache too; the runtime writes the donor layer's post-RoPE K/V
         // into every shared layer's buffer so each layer's cache is self-contained by name.
         Map<Integer, SDVariable> keyCachePlaceholders = new HashMap<>();
         Map<Integer, SDVariable> valueCachePlaceholders = new HashMap<>();
-        for (int layer = 0; layer < numLayers; layer++) {
-            // Per-layer KV width: Gemma 3n layers vary in KV head count, so derive
-            // each placeholder's kv-heads from that layer's actual attn_k weight.
-            int layerKvHeads = numKvHeads;
-            INDArray kWeightL = weights.get("blk." + layer + ".attn_k.weight");
-            if (kWeightL != null && headDim > 0) {
-                int kOutDim = QuantizedLinear.logicalOutputDim(
-                        weights, "blk." + layer + ".attn_k.weight", kWeightL);
-                if (kOutDim % headDim == 0) {
-                    layerKvHeads = kOutDim / headDim;
+        if (!forTraining) {
+            for (int layer = 0; layer < numLayers; layer++) {
+                // Per-layer KV width: Gemma 3n layers vary in KV head count, so derive
+                // each placeholder's kv-heads from that layer's actual attn_k weight.
+                int layerKvHeads = numKvHeads;
+                INDArray kWeightL = weights.get("blk." + layer + ".attn_k.weight");
+                if (kWeightL != null && headDim > 0) {
+                    int kOutDim = QuantizedLinear.logicalOutputDim(
+                            weights, "blk." + layer + ".attn_k.weight", kWeightL);
+                    if (kOutDim % headDim == 0) {
+                        layerKvHeads = kOutDim / headDim;
+                    }
                 }
+                SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
+                        dtype, -1, -1, layerKvHeads, headDim);
+                SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
+                        dtype, -1, -1, layerKvHeads, headDim);
+                keyCachePlaceholders.put(layer, keyCache);
+                valueCachePlaceholders.put(layer, valueCache);
             }
-            SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
-                    dtype, -1, -1, layerKvHeads, headDim);
-            SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
-                    dtype, -1, -1, layerKvHeads, headDim);
-            keyCachePlaceholders.put(layer, keyCache);
-            valueCachePlaceholders.put(layer, valueCache);
         }
 
         // Input placeholder: [batch, seq_len]
@@ -276,12 +278,14 @@ public class GemmaArchitecture implements ModelArchitecture {
                         "blk." + layer + ".post_attention_norm", weights, config, dtype);
             }
 
-            // Register per-layer post-RoPE K/V as graph outputs for prefill extraction:
+            // Register per-layer post-RoPE K/V as graph outputs for prefill extraction (inference only):
             // GenerationPipeline reads k_rope_<layer>/v_heads_<layer> to fill each layer's
             // past_key_values buffers. Shared layers emit the donor tensors under their own
             // layer names so their caches fill identically by name.
-            outputNames.add("k_rope_" + layer);
-            outputNames.add("v_heads_" + layer);
+            if (!forTraining) {
+                outputNames.add("k_rope_" + layer);
+                outputNames.add("v_heads_" + layer);
+            }
 
             // Post-attention residual
             SDVariable postAttn = hidden.add("post_attn_" + layer, attnOut);
@@ -664,16 +668,24 @@ public class GemmaArchitecture implements ModelArchitecture {
             v = v.castTo("v_cast_" + layerIdx, q.dataType());
         }
 
-        // Attention with in-graph KV cache: dotProductAttentionV2 scatters this batch's K/V
-        // into the cache at cache_position and attends over the full buffer. Masking is fully
-        // driven by _causal_mask (padded positions masked; sliding window applied there), so
-        // useCausalMask stays false — matching the LLaMA architecture pattern.
-        SDVariable attnOut = sd.nn.dotProductAttentionV2(
-                "attn_out_" + layerIdx,
-                q, v, k, null, null,
-                keyCache, valueCache, cachePosition, causalMask,
-                0.0, 0.0, false, false
-        );
+        // Attention: pure causal self-attention when training (no KV cache), or in-graph KV cache
+        // scatter + _causal_mask attention during inference.
+        SDVariable attnOut;
+        if (keyCache == null && valueCache == null && causalMask == null) {
+            attnOut = sd.nn.dotProductAttentionV2(
+                    "attn_out_" + layerIdx,
+                    q, v, k, null, null,
+                    null, null, null, null,
+                    0.0, 0.0, true, true
+            );
+        } else {
+            attnOut = sd.nn.dotProductAttentionV2(
+                    "attn_out_" + layerIdx,
+                    q, v, k, null, null,
+                    keyCache, valueCache, cachePosition, causalMask,
+                    0.0, 0.0, false, false
+            );
+        }
 
         // Reshape: [batch, seq, numHeads, headDim] -> [batch, seq, numHeads * headDim]
         SDVariable batchDim = sd.sizeAt(q, 0);
@@ -739,15 +751,27 @@ public class GemmaArchitecture implements ModelArchitecture {
         q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
                 config.getRopeType(), freqBase, freqScale, config.getRopeDimensionCount());
 
-        // Attend over the donor layer's cache contents, mirrored into this layer's
-        // past_key_values.<layer>.* buffers by the runtime. GQA is handled by the V2 op
-        // (fewer KV heads than query heads); masking fully via _causal_mask.
-        SDVariable attnOut = sd.nn.dotProductAttentionV2(
-                "shared_kv_attn_out_" + layerIdx,
-                q, sharedValue, sharedKey, null, null,
-                keyCache, valueCache, cachePosition, causalMask,
-                0.0, 0.0, false, false
-        );
+        // Attend over the donor layer's K/V (pure causal in training mode, cached during inference).
+        SDVariable sharedV = sharedValue.dataType() == q.dataType()
+                ? sharedValue : sharedValue.castTo("shared_v_cast_" + layerIdx, q.dataType());
+        SDVariable sharedK = sharedKey.dataType() == q.dataType()
+                ? sharedKey : sharedKey.castTo("shared_k_cast_" + layerIdx, q.dataType());
+        SDVariable attnOut;
+        if (keyCache == null && valueCache == null && causalMask == null) {
+            attnOut = sd.nn.dotProductAttentionV2(
+                    "shared_kv_attn_out_" + layerIdx,
+                    q, sharedV, sharedK, null, null,
+                    null, null, null, null,
+                    0.0, 0.0, true, true
+            );
+        } else {
+            attnOut = sd.nn.dotProductAttentionV2(
+                    "shared_kv_attn_out_" + layerIdx,
+                    q, sharedV, sharedK, null, null,
+                    keyCache, valueCache, cachePosition, causalMask,
+                    0.0, 0.0, false, false
+            );
+        }
 
         // Reshape: [batch, seq, numHeads, headDim] -> [batch, seq, numHeads * headDim]
         int attnOutDim = numHeads * headDim;

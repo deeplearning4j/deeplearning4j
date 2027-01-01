@@ -787,8 +787,8 @@ int attentionSplitKCount(const RowDispatch& d, const LaneTableTraits& traits) {
   if (!c.supported() || attentionForwardRunsStagedProgram(c)) return 1;
   if (c.scoresSlot >= 0 || c.logitsSlot >= 0 || c.queryMaskSrc >= 0 || c.valueMaskSrc >= 0) return 1;
   const bool largeF16OrF32Head =
-      c.valueDim > 64 && c.valueDim <= 256 && (c.valueDim % 32) == 0 && (c.headDim % 32) == 0 &&
-      c.headDim >= 32 && c.headDim <= 256 && !d.slot.inputs.empty() &&
+      c.valueDim > 64 && c.valueDim <= 512 && (c.valueDim % 32) == 0 && (c.headDim % 32) == 0 &&
+      c.headDim >= 32 && c.headDim <= 512 && !d.slot.inputs.empty() &&
       (d.slot.inputs[0].type == DataType::FLOAT32 || d.slot.inputs[0].type == DataType::HALF);
   if (c.valueDim <= 0 || (c.valueDim > 64 && !largeF16OrF32Head)) return 1;
   const LongType rows = static_cast<LongType>(c.batch) * c.seqQ * c.qHeads;

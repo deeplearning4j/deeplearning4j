@@ -681,6 +681,8 @@ public class GGMLMetadata {
             candidate = expertCount > 0 ? "glm4moe" : "glm4";
         } else if (h.contains("openelm")) {
             candidate = "openelm";
+        } else if (h.contains("bitnet")) {
+            candidate = "bitnet";
         } else if (containsToken(h, "yi")) {
             candidate = "yi";
         }

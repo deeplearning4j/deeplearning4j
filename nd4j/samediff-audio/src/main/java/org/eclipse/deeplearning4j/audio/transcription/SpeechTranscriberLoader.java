@@ -18,6 +18,7 @@ import org.eclipse.deeplearning4j.audio.ctc.ConformerCtcModel;
 import org.eclipse.deeplearning4j.audio.moonshine.MoonshineModel;
 import org.eclipse.deeplearning4j.audio.parakeet.ParakeetTdtModel;
 import org.eclipse.deeplearning4j.audio.whisper.WhisperModel;
+import org.eclipse.deeplearning4j.audio.zipformer.ZipformerTransducerModel;
 import org.eclipse.deeplearning4j.audio.zonos3.Zonos3SmallModel;
 import org.nd4j.shade.jackson.databind.JsonNode;
 import org.nd4j.shade.jackson.databind.ObjectMapper;
@@ -52,6 +53,11 @@ public final class SpeechTranscriberLoader {
         if (Files.isRegularFile(modelPath)) {
             String lower = modelPath.getFileName().toString().toLowerCase(Locale.ROOT);
             if (lower.endsWith(".gguf") || lower.endsWith(".ggml") || lower.endsWith(".bin")) {
+                if (lower.endsWith(".gguf") && ZipformerTransducerModel.isTinyAsrGguf(modelPath)) {
+                    throw new IOException("Detected TinyASR Zipformer-Transducer GGUF at " + modelPath
+                            + "; inspect metadata/vocab via ZipformerTransducerModel.inspectTinyAsrGguf or load "
+                            + "ONNX/SafeTensors graphs via ZipformerTransducerModel.fromDirectory / fromGraphs.");
+                }
                 return WhisperModel.fromGgml(modelPath.toFile());
             }
             // If pointed directly at an ONNX file inside a model directory, inspect the parent directory
@@ -70,6 +76,9 @@ public final class SpeechTranscriberLoader {
         }
         if (Files.isRegularFile(modelDir)) {
             String lower = modelDir.getFileName().toString().toLowerCase(Locale.ROOT);
+            if (lower.endsWith(".gguf") && ZipformerTransducerModel.isTinyAsrGguf(modelDir)) {
+                return "zipformer-transducer";
+            }
             if (lower.endsWith(".gguf") || lower.endsWith(".ggml") || lower.endsWith(".bin")) {
                 return "whisper-ggml";
             }
@@ -84,6 +93,9 @@ public final class SpeechTranscriberLoader {
             try {
                 JsonNode root = new ObjectMapper().readTree(cfg.toFile());
                 modelType = root.path("model_type").asText("").toLowerCase(Locale.ROOT);
+                if (modelType.contains("zipformer") || modelType.contains("tinyasr")) {
+                    return "zipformer-transducer";
+                }
                 if (root.has("model") && root.get("model").has("wave_encoder")) {
                     return "zonos3";
                 }
@@ -94,6 +106,12 @@ public final class SpeechTranscriberLoader {
         if (Files.isRegularFile(modelDir.resolve("lm_dense.safetensors"))
                 || Files.isRegularFile(modelDir.resolve("zonos3").resolve("lm_dense.safetensors"))) {
             return "zonos3";
+        }
+
+        // Zipformer-Transducer 3-file sherpa-onnx layout (encoder + decoder + joiner)
+        if (hasAny(modelDir, "joiner.onnx", "joiner.int8.onnx", "joiner-model.onnx", "joiner-model.int8.onnx")
+                || hasFileMatchingPrefixAndSuffix(modelDir, "joiner", ".onnx")) {
+            return "zipformer-transducer";
         }
 
         // Parakeet TDT / RNN-T transducer layout
@@ -129,6 +147,8 @@ public final class SpeechTranscriberLoader {
         String arch = detectArchitecture(modelDir);
         log.info("Detected STT architecture '{}' for {}", arch, modelDir);
         switch (arch) {
+            case "zipformer-transducer":
+                return ZipformerTransducerModel.fromDirectory(modelDir);
             case "parakeet-tdt":
                 return ParakeetTdtModel.fromDirectory(modelDir);
             case "moonshine":
@@ -141,7 +161,19 @@ public final class SpeechTranscriberLoader {
                 return Zonos3SmallModel.fromDirectory(modelDir);
             default:
                 throw new IOException("Could not detect supported STT architecture in " + modelDir
-                        + " (supported: whisper, parakeet-tdt, conformer-ctc, wav2vec2, moonshine, zonos3)");
+                        + " (supported: whisper, parakeet-tdt, zipformer-transducer, conformer-ctc, wav2vec2, moonshine, zonos3)");
+        }
+    }
+
+    private static boolean hasFileMatchingPrefixAndSuffix(Path dir, String prefix, String suffix) {
+        try (var stream = Files.list(dir)) {
+            return stream.filter(Files::isRegularFile)
+                    .anyMatch(p -> {
+                        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return n.startsWith(prefix) && n.endsWith(suffix);
+                    });
+        } catch (IOException ignored) {
+            return false;
         }
     }
 

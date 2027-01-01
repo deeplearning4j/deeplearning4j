@@ -23,21 +23,26 @@ package org.nd4j.torchscript.architecture;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.torchscript.format.TorchScriptMetadata;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
  * Registry for vision model architectures.
- * Provides architecture lookup and auto-detection.
+ * Provides thread-safe architecture lookup and auto-detection.
  */
 @Slf4j
 public class ArchitectureRegistry {
 
     private static final Map<String, VisionArchitecture> ARCHITECTURES = new ConcurrentHashMap<>();
-    private static final List<VisionArchitecture> ORDERED_ARCHITECTURES = new ArrayList<>();
+    private static final CopyOnWriteArrayList<VisionArchitecture> ORDERED_ARCHITECTURES = new CopyOnWriteArrayList<>();
 
     static {
-        // Register built-in architectures
         register(new ResNetArchitecture());
         register(new VGGArchitecture());
         register(new EfficientNetArchitecture());
@@ -54,18 +59,18 @@ public class ArchitectureRegistry {
      * @param architecture the architecture to register
      */
     public static synchronized void register(VisionArchitecture architecture) {
-        // Register by primary name
         ARCHITECTURES.put(architecture.getName().toLowerCase(), architecture);
 
-        // Register all variants
         for (String variant : architecture.getSupportedVariants()) {
             ARCHITECTURES.put(variant.toLowerCase(), architecture);
         }
 
-        // Add to ordered list and sort by priority
         if (!ORDERED_ARCHITECTURES.contains(architecture)) {
-            ORDERED_ARCHITECTURES.add(architecture);
-            ORDERED_ARCHITECTURES.sort((a, b) -> Integer.compare(b.getPriority(), a.getPriority()));
+            List<VisionArchitecture> updated = new ArrayList<>(ORDERED_ARCHITECTURES);
+            updated.add(architecture);
+            updated.sort((a, b) -> Integer.compare(b.getPriority(), a.getPriority()));
+            ORDERED_ARCHITECTURES.clear();
+            ORDERED_ARCHITECTURES.addAll(updated);
         }
 
         log.debug("Registered architecture: {} with variants: {}",
@@ -92,7 +97,6 @@ public class ArchitectureRegistry {
      * @return detected architecture or GenericCNNArchitecture as fallback
      */
     public static VisionArchitecture detectArchitecture(TorchScriptMetadata metadata) {
-        // First check if architecture is explicitly specified
         String arch = metadata.getArchitecture();
         if (arch != null && !arch.equals("unknown")) {
             VisionArchitecture found = getArchitecture(arch);
@@ -102,7 +106,6 @@ public class ArchitectureRegistry {
             }
         }
 
-        // Try to detect based on tensor patterns
         for (VisionArchitecture architecture : ORDERED_ARCHITECTURES) {
             if (architecture.canHandle(metadata)) {
                 log.debug("Detected architecture: {}", architecture.getName());
@@ -110,7 +113,6 @@ public class ArchitectureRegistry {
             }
         }
 
-        // Fallback to generic
         log.debug("Using generic CNN architecture as fallback");
         return getArchitecture("generic_cnn");
     }
@@ -144,6 +146,6 @@ public class ArchitectureRegistry {
      * @return list of architectures
      */
     public static List<VisionArchitecture> getAllArchitectures() {
-        return Collections.unmodifiableList(ORDERED_ARCHITECTURES);
+        return Collections.unmodifiableList(new ArrayList<>(ORDERED_ARCHITECTURES));
     }
 }

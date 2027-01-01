@@ -79,6 +79,8 @@ struct ResizeProgram {
   ops::helpers::NearestMode nearestMode = ops::helpers::FLOOR;
   bool excludeOutsideArg = true;
   double coefficientArg = -0.5;
+  double explicitHeightScale = 0.0;
+  double explicitWidthScale = 0.0;
   // SPAN only: the kernel function and image_resize's antialias bArg.
   ResizeSpanKernel spanKernel = ResizeSpanKernel::TRIANGLE;
   bool antialias = false;
@@ -132,14 +134,19 @@ struct ResizeProgram {
   // cascade are DOUBLE for every storage type, as cpu/ and cuda/image_resize's resizeBilinearFunctor_ compute
   // them. A lane without float64 declines the program's DOUBLE nodes at admission.
   static constexpr DataType bilinearType() { return DataType::DOUBLE; }
+  double explicitScaleForAxis(int d) const {
+    return d == 1 ? explicitHeightScale : (d == 2 ? explicitWidthScale : 0.0);
+  }
   double bilinearScale(int d) const {
-    return ops::helpers::imageResizeScale<double, LongType>(inputShape[d], outputShape[d], alignCorners);
+    return ops::helpers::imageResizeScale<double, LongType>(inputShape[d], outputShape[d], alignCorners,
+                                                            explicitScaleForAxis(d));
   }
   double scale(int d) const {
     const auto in = inputShape[d], out = outputShape[d];
+    const double expScale = explicitScaleForAxis(d);
     return computeType() == DataType::DOUBLE
-        ? ops::helpers::imageResizeScale<double, LongType>(in, out, alignCorners)
-        : ops::helpers::imageResizeScale<float, LongType>(in, out, alignCorners);
+        ? ops::helpers::imageResizeScale<double, LongType>(in, out, alignCorners, expScale)
+        : ops::helpers::imageResizeScale<float, LongType>(in, out, alignCorners, expScale);
   }
   double areaNormalizer() const {
     return computeType() == DataType::DOUBLE ? 1.0 / (scale(1) * scale(2))
@@ -197,19 +204,24 @@ typename Lane::Value interpolate4(window_program::Ops<Lane>& e, typename Lane::V
                                   typename Lane::Value v1, typename Lane::Value v2, typename Lane::Value v3) {
   return e.add(e.add(e.add(e.mul(v0, w0), e.mul(v1, w1)), e.mul(v2, w2)), e.mul(v3, w3));
 }
-// image_resize.h's LegacyScaler / HalfPixelScaler / HalfPixelScalerNN: the
+// image_resize.h's LegacyScaler / HalfPixelScaler / HalfPixelScalerNN / PyTorchHalfPixelScaler: the
 // source coordinate of one output position, each step separately rounded in
 // the work type (reproducible::add/multiply/subtract).
 template <typename Lane>
 typename Lane::Value scaledSource(window_program::Ops<Lane>& e, typename Lane::Value outCoord,
                                   ops::helpers::CoordinateTransformationMode mode, double scale,
-                                  DataType computeType) {
+                                  DataType computeType, LongType outSize = 2) {
   using V = typename Lane::Value;
+  if (mode == ops::helpers::PYTORCH_HALF_PIXEL && outSize <= 1) {
+    return e.number(0.0, computeType);
+  }
   V position = e.cast(outCoord, computeType);
-  const bool halfPixel = mode == ops::helpers::HALF_PIXEL || mode == ops::helpers::HALF_PIXEL_NN;
+  const bool halfPixel = mode == ops::helpers::HALF_PIXEL || mode == ops::helpers::HALF_PIXEL_NN ||
+                         mode == ops::helpers::PYTORCH_HALF_PIXEL;
   if (halfPixel) position = e.add(position, e.number(0.5, computeType));
   position = e.mul(position, e.number(scale, computeType));
-  if (mode == ops::helpers::HALF_PIXEL) position = e.sub(position, e.number(0.5, computeType));
+  if (mode == ops::helpers::HALF_PIXEL || mode == ops::helpers::PYTORCH_HALF_PIXEL)
+    position = e.sub(position, e.number(0.5, computeType));
   return position;
 }
 template <typename Lane>
@@ -230,7 +242,8 @@ CubicAxis<Lane> cubicAxis(window_program::Ops<Lane>& e, typename Lane::Value out
                           int axis) {
   using V = typename Lane::Value;
   const auto computeType = p.computeType();
-  const V position = scaledSource(e, outCoord, p.coordinateMode(), p.scale(axis), computeType);
+  const V position = scaledSource(e, outCoord, p.coordinateMode(), p.scale(axis), computeType,
+                                  p.outputShape[static_cast<size_t>(axis)]);
   const V inLocF = e.unary(ExprOp::FLOOR, position);
   const V inLoc = e.cast(inLocF, DataType::INT64);
   const V delta = e.sub(position, inLocF);
@@ -403,9 +416,11 @@ struct SpanAxisConstants {
   int spanSize = 0;
 };
 template <typename C>
-SpanAxisConstants spanAxisConstantsIn(LongType inSize, LongType outSize, bool antialias, C radius) {
+SpanAxisConstants spanAxisConstantsIn(LongType inSize, LongType outSize, bool antialias, C radius,
+                                      double explicitScale = 0.0) {
   SpanAxisConstants k;
-  const C scale = static_cast<C>(outSize) / inSize;  // resizeKernel's rowScale / columnScale
+  const C scale = explicitScale > 0.0 ? static_cast<C>(explicitScale)
+                                      : static_cast<C>(outSize) / inSize;  // resizeKernel's rowScale / columnScale
   const C invScale = 1.f / scale;
   const C invTranslate = -invScale * C(0);
   const C kernelScale = antialias ? (invScale > C(1.f) ? invScale : C(1.f)) : C(1.f);
@@ -432,9 +447,10 @@ inline double spanKernelRadius(ResizeSpanKernel kernel) {
 inline SpanAxisConstants spanAxisConstants(const ResizeProgram& p, int axis) {
   const LongType in = p.inputShape[static_cast<size_t>(axis)], out = p.outputShape[static_cast<size_t>(axis)];
   const double radius = spanKernelRadius(p.spanKernel);
+  const double expScale = p.explicitScaleForAxis(axis);
   return p.computeType() == DataType::DOUBLE
-             ? spanAxisConstantsIn<double>(in, out, p.antialias, radius)
-             : spanAxisConstantsIn<float>(in, out, p.antialias, static_cast<float>(radius));
+             ? spanAxisConstantsIn<double>(in, out, p.antialias, radius, expScale)
+             : spanAxisConstantsIn<float>(in, out, p.antialias, static_cast<float>(radius), expScale);
 }
 // The kernel function at s (already scaled by invKernelScale), in the work type.
 template <typename Lane>
@@ -489,11 +505,21 @@ SpanAxis<Lane> spanAxis(window_program::Ops<Lane>& e, const ResizeProgram& p, ty
   const auto computeType = p.computeType();
   const SpanAxisConstants k = spanAxisConstants(p, axis);
   const LongType inSize = p.inputShape[static_cast<size_t>(axis)];
+  const LongType outSize = p.outputShape[static_cast<size_t>(axis)];
   const V zero = e.number(0.0, computeType);
   const V half = e.number(0.5, computeType);
-  // columnFloat = x + 0.5f; sampleFloat = columnFloat * invScale + invTranslate.
-  const V column = e.add(e.cast(outCoord, computeType), half);
-  const V sample = e.add(e.mul(column, e.number(k.invScale, computeType)), e.number(k.invTranslate, computeType));
+  V sample;
+  if (p.coordMode == ops::helpers::PYTORCH_HALF_PIXEL && outSize <= 1) {
+    sample = half;
+  } else if (p.coordMode == ops::helpers::ASYMMETRIC) {
+    const V xOrig = e.mul(e.cast(outCoord, computeType), e.number(k.invScale, computeType));
+    const V clamped = e.max(zero, e.min(e.number(static_cast<double>(inSize - 1), computeType), xOrig));
+    sample = e.add(clamped, half);
+  } else {
+    // columnFloat = x + 0.5f; sampleFloat = columnFloat * invScale + invTranslate.
+    const V column = e.add(e.cast(outCoord, computeType), half);
+    sample = e.add(e.mul(column, e.number(k.invScale, computeType)), e.number(k.invTranslate, computeType));
+  }
   // Outside the source image: an empty span (start 0, every weight 0).
   const V outside = e.either(e.lt(sample, zero), e.gt(sample, e.number(static_cast<double>(inSize), computeType)));
   const V radius = e.number(k.radiusScaled, computeType);
@@ -565,7 +591,8 @@ typename Lane::Value imageResizeNearestIndex(window_program::Ops<Lane>& e, const
                                              typename Lane::Value outCoord, int axis) {
   using V = typename Lane::Value;
   const auto computeType = p.computeType();
-  const V source = scaledSource(e, outCoord, p.coordMode, p.scale(axis), computeType);
+  const V source = scaledSource(e, outCoord, p.coordMode, p.scale(axis), computeType,
+                                p.outputShape[static_cast<size_t>(axis)]);
   const V zero = e.number(0.0, computeType);
   const V negative = e.lt(source, zero);
   const V truncated = e.choose(negative, e.unary(ExprOp::CEIL, source), e.unary(ExprOp::FLOOR, source));
@@ -586,7 +613,8 @@ typename Lane::Value imageResizeNearestIndex(window_program::Ops<Lane>& e, const
     default: rounded = e.unary(ExprOp::FLOOR, source); break;
   }
   V index = e.min(e.integer(p.inputShape[static_cast<size_t>(axis)] - 1), e.cast(rounded, DataType::INT64));
-  if (p.coordMode == ops::helpers::HALF_PIXEL || p.coordMode == ops::helpers::HALF_PIXEL_NN)
+  if (p.coordMode == ops::helpers::HALF_PIXEL || p.coordMode == ops::helpers::HALF_PIXEL_NN ||
+      p.coordMode == ops::helpers::PYTORCH_HALF_PIXEL)
     index = e.max(e.integer(0), index);
   return index;
 }

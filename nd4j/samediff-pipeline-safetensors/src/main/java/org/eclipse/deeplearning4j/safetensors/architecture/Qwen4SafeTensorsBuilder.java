@@ -78,7 +78,15 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             "qwen4expforconditionalgeneration",
             "qwen4",
             "qwen4_moe",
-            "qwen4_exp"
+            "qwen4_exp",
+            "agnesmoeforcausallm",
+            "agnesmoeforconditionalgeneration",
+            "agnesproforcausallm",
+            "agnesproforconditionalgeneration",
+            "agnes_moe",
+            "agnes_moe_text",
+            "agnes_pro",
+            "agnes_pro_text"
     );
 
     @Override
@@ -99,8 +107,11 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         Object archField = config.get("architectures");
         if (archField instanceof List) {
             for (Object arch : (List<?>) archField) {
+                if (arch == null) {
+                    continue;
+                }
                 String norm = arch.toString().toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "");
-                if (norm.startsWith("qwen4")) {
+                if (norm.startsWith("qwen4") || norm.startsWith("agnesmoe") || norm.startsWith("agnespro")) {
                     return true;
                 }
             }
@@ -108,7 +119,14 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
         Object modelType = config.get("model_type");
         if (modelType != null) {
             String mt = modelType.toString().toLowerCase(Locale.ROOT);
-            if (mt.startsWith("qwen4")) {
+            if (mt.startsWith("qwen4") || mt.startsWith("agnes_moe") || mt.startsWith("agnes_pro")) {
+                return true;
+            }
+        }
+        Map<String, Object> textCfg = asMap(config.get("text_config"));
+        if (textCfg != null && textCfg.get("model_type") != null) {
+            String mt = textCfg.get("model_type").toString().toLowerCase(Locale.ROOT);
+            if (mt.startsWith("qwen4") || mt.startsWith("agnes_moe") || mt.startsWith("agnes_pro")) {
                 return true;
             }
         }
@@ -266,8 +284,19 @@ public class Qwen4SafeTensorsBuilder implements SafeTensorsArchitecture {
             mropeSection = new int[]{sectionList.get(0), sectionList.get(1), sectionList.get(2)};
         }
 
-        // Layer types (HF uses "linear_attention" and "full_attention" / "indexed_attention")
-        List<String> layerTypes = getStringList(cfg, "layer_types");
+        // Layer types (HF Qwen4 uses "linear_attention" and "full_attention" / "indexed_attention";
+        // Agnes-3.1 uses "agnes_delta_attention" and "agnes_global_attention")
+        List<String> rawLayerTypes = getStringList(cfg, "layer_types");
+        List<String> layerTypes = new ArrayList<>(rawLayerTypes.size());
+        for (String lt : rawLayerTypes) {
+            if ("agnes_delta_attention".equals(lt)) {
+                layerTypes.add("linear_attention");
+            } else if ("agnes_global_attention".equals(lt)) {
+                layerTypes.add("full_attention");
+            } else {
+                layerTypes.add(lt);
+            }
+        }
         int fullAttnInterval = getInt(cfg, "full_attention_interval", 4);
 
         // Hyper-Connections

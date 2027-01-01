@@ -253,8 +253,8 @@ static SD_KERNEL void resizeNeighborKernel(T const* input, LongType const* input
     const LongType y = (pixel / outWidth) % outHeight;
     const LongType b = pixel / (outWidth * outHeight);
 
-    const LongType inY = resizeNearestAxisIndex<Scaler>(y, static_cast<C>(heightScale), nearestMode, inHeight);
-    const LongType inX = resizeNearestAxisIndex<Scaler>(x, static_cast<C>(widthScale), nearestMode, inWidth);
+    const LongType inY = resizeNearestAxisIndex<Scaler>(y, static_cast<C>(heightScale), nearestMode, inHeight, outHeight);
+    const LongType inX = resizeNearestAxisIndex<Scaler>(x, static_cast<C>(widthScale), nearestMode, inWidth, outWidth);
 
     const T* source = input + b * inStride[0] + inY * inStride[1] + inX * inStride[2];
     Z* target = output + b * outStride[0] + y * outStride[1] + x * outStride[2];
@@ -270,7 +270,7 @@ static SD_KERNEL void resizeNeighborKernel(T const* input, LongType const* input
 template <typename T, typename Z, typename C = ResizeWorkType<Z>>
 Status resizeNeighborFunctor_(LaunchContext* context, NDArray * images, int const width, int const height,
                                   CoordinateTransformationMode coorMode, NearestMode nearestMode, bool alignCorner,
-                                  NDArray* output) {
+                                  NDArray* output, double explicitHeightScale = 0.0, double explicitWidthScale = 0.0) {
   const LongType batchSize = images->sizeAt(0);
   const LongType inHeight = images->sizeAt(1);
   const LongType inWidth = images->sizeAt(2);
@@ -279,15 +279,18 @@ Status resizeNeighborFunctor_(LaunchContext* context, NDArray * images, int cons
   const LongType outHeight = output->sizeAt(1);
   const LongType outWidth = output->sizeAt(2);
 
-  // Handle no-op resizes efficiently.
-  if (outHeight == inHeight && outWidth == inWidth) {
+  // Handle no-op resizes efficiently when no non-unit explicit scale overrides coordinates.
+  const bool explicitNonUnitScale =
+      (explicitHeightScale > 0.0 && explicitHeightScale != 1.0) ||
+      (explicitWidthScale > 0.0 && explicitWidthScale != 1.0);
+  if (!explicitNonUnitScale && outHeight == inHeight && outWidth == inWidth) {
     output->assign(images);
     return Status::OK;
   }
   if (output->lengthOf() == 0) return Status::OK;
 
-  C heightScale = ImageResizerStateT<C>::calculateResizeScale(inHeight, outHeight, alignCorner);
-  C widthScale = ImageResizerStateT<C>::calculateResizeScale(inWidth, outWidth, alignCorner);
+  C heightScale = ImageResizerStateT<C>::calculateResizeScale(inHeight, outHeight, alignCorner, explicitHeightScale);
+  C widthScale = ImageResizerStateT<C>::calculateResizeScale(inWidth, outWidth, alignCorner, explicitWidthScale);
 
   auto stream = context->getCudaStream();
   NDArray::prepareSpecialUse({output}, {images});
@@ -314,6 +317,11 @@ Status resizeNeighborFunctor_(LaunchContext* context, NDArray * images, int cons
           imagesBuffer, imagesShapeInfo, outputBuffer, outputShapeInfo, batchSize, inWidth, inHeight, outWidth,
           outHeight, channels, widthScale, heightScale, nearestMode);
       break;
+    case PYTORCH_HALF_PIXEL:
+      resizeNeighborKernel<T, Z, PyTorchHalfPixelScaler><<<neightborDims.x, neightborDims.y, neightborDims.z, *stream>>>(
+          imagesBuffer, imagesShapeInfo, outputBuffer, outputShapeInfo, batchSize, inWidth, inHeight, outWidth,
+          outHeight, channels, widthScale, heightScale, nearestMode);
+      break;
     default:
       resizeNeighborKernel<T, Z, HalfPixelScaler><<<neightborDims.x, neightborDims.y, neightborDims.z, *stream>>>(
           imagesBuffer, imagesShapeInfo, outputBuffer, outputShapeInfo, batchSize, inWidth, inHeight, outWidth,
@@ -330,7 +338,7 @@ Status resizeNeighborFunctor_(LaunchContext* context, NDArray * images, int cons
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 Status resizeNeighborFunctor(LaunchContext* context, NDArray * images, int const width, int const height,
                                  CoordinateTransformationMode coorMode, NearestMode nearestMode, bool alignCorner,
-                                 NDArray* output) {
+                                 NDArray* output, double explicitHeightScale, double explicitWidthScale) {
   if (!imageResizeTypesValid(images, output, true))
     return Logger::logStatusMsg(Status::BAD_INPUT, "resize_nearest_neighbor: invalid input/output dtype pair");
   // Nearest-neighbor resize copies pixels with zero arithmetic; pre-cast mixed-dtype inputs once
@@ -343,11 +351,13 @@ Status resizeNeighborFunctor(LaunchContext* context, NDArray * images, int const
   }
   if (output->isZ()) {
     BUILD_SINGLE_SELECTOR_TWICE(output->dataType(), return resizeNeighborFunctor_,
-                                (context, src, width, height, coorMode, nearestMode, alignCorner, output),
+                                (context, src, width, height, coorMode, nearestMode, alignCorner, output,
+                                 explicitHeightScale, explicitWidthScale),
                                 SD_INTEGER_TYPES);
   } else {
     BUILD_SINGLE_SELECTOR_TWICE(output->dataType(), return resizeNeighborFunctor_,
-                                (context, src, width, height, coorMode, nearestMode, alignCorner, output),
+                                (context, src, width, height, coorMode, nearestMode, alignCorner, output,
+                                 explicitHeightScale, explicitWidthScale),
                                 SD_FLOAT_TYPES);
   }
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeNeighbor: unsupported data type.");
@@ -369,7 +379,7 @@ static SD_KERNEL void computeBicubicWeightsKernel(C const* coeffsTable, C scale,
   const LongType step = static_cast<LongType>(gridDim.x) * blockDim.x;
   for (LongType i = start; i < count; i += step) {
     WeightsAndIndicesT<C>* wai = weights + i;
-    getWeightsAndIndices<Scaler>(coeffsTable, scale, i, limit, wai, excludeOutside);
+    getWeightsAndIndices<Scaler>(coeffsTable, scale, i, limit, wai, excludeOutside, count);
     wai->_index0 *= indexStride;
     wai->_index1 *= indexStride;
     wai->_index2 *= indexStride;
@@ -617,6 +627,9 @@ static Status resizeBicubicByMode(LaunchContext* context, NDArray * image, const
     case HALF_PIXEL_NN:
       bicubicInterpolateWithCaching<T, Z, HalfPixelScalerNN>(context, image, st, coefficient, exclude_outside, output);
       return Status::OK;
+    case PYTORCH_HALF_PIXEL:
+      bicubicInterpolateWithCaching<T, Z, PyTorchHalfPixelScaler>(context, image, st, coefficient, exclude_outside, output);
+      return Status::OK;
   }
   return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bicubic: Wrong coordinate transformation mode");
 }
@@ -624,11 +637,12 @@ static Status resizeBicubicByMode(LaunchContext* context, NDArray * image, const
 template <typename T, typename Z, typename C = ResizeWorkType<Z>>
 Status resizeBicubicFunctorA_(LaunchContext* context, NDArray * image, int const width, int const height,
                               bool const alignCorners, CoordinateTransformationMode coorMode, bool exclude_outside,
-                              double coefficient, NDArray* output) {
-  ImageResizerStateT<C> st(alignCorners, coorMode == HALF_PIXEL,
+                              double coefficient, NDArray* output,
+                              double explicitHeightScale = 0.0, double explicitWidthScale = 0.0) {
+  ImageResizerStateT<C> st(alignCorners, coorMode == HALF_PIXEL || coorMode == PYTORCH_HALF_PIXEL,
                        context->getCudaStream());  // align_corners, half_pixel_align
   NDArray::prepareSpecialUse({output}, {image});
-  Status res = st.validateAndCreateOutput(image, width, height);
+  Status res = st.validateAndCreateOutput(image, width, height, explicitHeightScale, explicitWidthScale);
   if (res == Status::OK) {
     res = resizeBicubicByMode<T, Z>(context, image, st, coorMode, exclude_outside, coefficient, output);
   }
@@ -637,11 +651,13 @@ Status resizeBicubicFunctorA_(LaunchContext* context, NDArray * image, int const
 }
 Status resizeBicubicFunctorA(LaunchContext* context, NDArray * image, int const width, int const height,
                                  bool const alignCorners, CoordinateTransformationMode coorMode, bool exclude_outside,
-                                 double coefficient, NDArray* output) {
+                                 double coefficient, NDArray* output,
+                                 double explicitHeightScale, double explicitWidthScale) {
   if (!imageResizeTypesValid(image, output))
     return Logger::logStatusMsg(Status::BAD_INPUT, "resize_bicubic: invalid input/output dtype pair");
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeBicubicFunctorA_,
-                        (context, image, width, height, alignCorners, coorMode, exclude_outside, coefficient, output),
+                        (context, image, width, height, alignCorners, coorMode, exclude_outside, coefficient, output,
+                         explicitHeightScale, explicitWidthScale),
                         SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION, "helpers::resizeBicubic: unsupported data type.");
 }

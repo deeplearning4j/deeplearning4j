@@ -23,7 +23,16 @@ package org.nd4j.torchscript.ir;
 import lombok.Builder;
 import lombok.Data;
 
-import java.util.*;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Queue;
+import java.util.Set;
 
 /**
  * Parsed representation of a TorchScript computation graph.
@@ -59,7 +68,7 @@ public class TorchScriptGraph {
      * Map of all values by name
      */
     @Builder.Default
-    private Map<String, TorchScriptValue> values = new HashMap<>();
+    private Map<String, TorchScriptValue> values = new LinkedHashMap<>();
 
     /**
      * Whether this is from a traced model (vs scripted)
@@ -74,80 +83,79 @@ public class TorchScriptGraph {
     private List<TorchScriptGraph> subgraphs = new ArrayList<>();
 
     /**
-     * Get nodes in topological order.
+     * Get nodes in topological order using Kahn's algorithm in O(V + E).
      *
      * @return topologically sorted nodes
      */
     public List<TorchScriptNode> topologicalSort() {
-        // Build dependency graph
-        Map<String, Set<String>> dependencies = new HashMap<>();
-        Map<String, TorchScriptNode> nodeByOutput = new HashMap<>();
+        if (nodes.isEmpty()) {
+            return new ArrayList<>();
+        }
+
+        // Map every output value name to the node that produces it
+        Map<String, TorchScriptNode> producerByValue = new HashMap<>();
+        for (TorchScriptNode node : nodes) {
+            for (String out : node.getOutputNames()) {
+                if (out != null) {
+                    producerByValue.put(out, node);
+                }
+            }
+        }
+
+        // Build adjacency list (producer -> consumers) and exact in-degree counts
+        Map<TorchScriptNode, List<TorchScriptNode>> consumers = new IdentityHashMap<>();
+        Map<TorchScriptNode, Integer> inDegree = new IdentityHashMap<>();
+        for (TorchScriptNode node : nodes) {
+            consumers.put(node, new ArrayList<>());
+            inDegree.put(node, 0);
+        }
 
         for (TorchScriptNode node : nodes) {
-            for (String output : node.getOutputNames()) {
-                nodeByOutput.put(output, node);
-                dependencies.put(output, new HashSet<>(node.getInputNames()));
-            }
-        }
-
-        // Kahn's algorithm
-        List<TorchScriptNode> sorted = new ArrayList<>();
-        Set<String> visited = new HashSet<>();
-        Queue<String> queue = new LinkedList<>();
-
-        // Start with inputs (no dependencies)
-        for (TorchScriptValue input : inputs) {
-            queue.add(input.getName());
-            visited.add(input.getName());
-        }
-
-        // Also add constants/parameters that have no producer
-        for (TorchScriptValue value : values.values()) {
-            if (value.isParameter() || value.isBuffer()) {
-                queue.add(value.getName());
-                visited.add(value.getName());
-            }
-        }
-
-        while (!queue.isEmpty()) {
-            String current = queue.poll();
-            TorchScriptNode node = nodeByOutput.get(current);
-
-            if (node != null && !sorted.contains(node)) {
-                // Check if all inputs are satisfied
-                boolean allInputsSatisfied = true;
-                for (String input : node.getInputNames()) {
-                    if (!visited.contains(input)) {
-                        allInputsSatisfied = false;
-                        break;
-                    }
+            Set<TorchScriptNode> seenProducers = Collections.newSetFromMap(new IdentityHashMap<>());
+            for (String inputName : node.getInputNames()) {
+                if (inputName == null) {
+                    continue;
                 }
+                TorchScriptNode producer = producerByValue.get(inputName);
+                if (producer != null && producer != node && seenProducers.add(producer)) {
+                    consumers.get(producer).add(node);
+                    inDegree.put(node, inDegree.get(node) + 1);
+                }
+            }
+        }
 
-                if (allInputsSatisfied) {
+        // Seed queue with all nodes whose dependencies are already satisfied (in-degree 0)
+        Queue<TorchScriptNode> ready = new ArrayDeque<>();
+        for (TorchScriptNode node : nodes) {
+            if (inDegree.get(node) == 0) {
+                ready.add(node);
+            }
+        }
+
+        List<TorchScriptNode> sorted = new ArrayList<>(nodes.size());
+        Set<TorchScriptNode> emitted = Collections.newSetFromMap(new IdentityHashMap<>());
+
+        while (!ready.isEmpty()) {
+            TorchScriptNode current = ready.poll();
+            if (!emitted.add(current)) {
+                continue;
+            }
+            sorted.add(current);
+
+            for (TorchScriptNode consumer : consumers.get(current)) {
+                int remaining = inDegree.get(consumer) - 1;
+                inDegree.put(consumer, remaining);
+                if (remaining == 0) {
+                    ready.add(consumer);
+                }
+            }
+        }
+
+        // Append any residual nodes (e.g. cyclic references) in original order so nothing is silently dropped
+        if (sorted.size() < nodes.size()) {
+            for (TorchScriptNode node : nodes) {
+                if (!emitted.contains(node)) {
                     sorted.add(node);
-                    for (String output : node.getOutputNames()) {
-                        visited.add(output);
-                        queue.add(output);
-                    }
-                }
-            }
-
-            // Find nodes whose dependencies are now satisfied
-            for (TorchScriptNode n : nodes) {
-                if (!sorted.contains(n)) {
-                    boolean satisfied = true;
-                    for (String input : n.getInputNames()) {
-                        if (!visited.contains(input)) {
-                            satisfied = false;
-                            break;
-                        }
-                    }
-                    if (satisfied) {
-                        sorted.add(n);
-                        for (String output : n.getOutputNames()) {
-                            visited.add(output);
-                        }
-                    }
                 }
             }
         }
@@ -162,6 +170,9 @@ public class TorchScriptGraph {
      * @return the node or null
      */
     public TorchScriptNode getNode(String name) {
+        if (name == null) {
+            return null;
+        }
         for (TorchScriptNode node : nodes) {
             if (name.equals(node.getName())) {
                 return node;
@@ -178,6 +189,9 @@ public class TorchScriptGraph {
      */
     public List<TorchScriptNode> getNodesByOp(String opType) {
         List<TorchScriptNode> result = new ArrayList<>();
+        if (opType == null) {
+            return result;
+        }
         for (TorchScriptNode node : nodes) {
             if (opType.equals(node.getOpType())) {
                 result.add(node);
@@ -194,6 +208,9 @@ public class TorchScriptGraph {
      */
     public List<TorchScriptNode> getNodesBySchema(String schemaName) {
         List<TorchScriptNode> result = new ArrayList<>();
+        if (schemaName == null) {
+            return result;
+        }
         for (TorchScriptNode node : nodes) {
             if (schemaName.equals(node.getSchemaName())) {
                 result.add(node);
@@ -209,7 +226,7 @@ public class TorchScriptGraph {
      * @return the value or null
      */
     public TorchScriptValue getValue(String name) {
-        return values.get(name);
+        return name == null ? null : values.get(name);
     }
 
     /**
@@ -227,7 +244,9 @@ public class TorchScriptGraph {
      * @param value the value to add
      */
     public void addValue(TorchScriptValue value) {
-        values.put(value.getName(), value);
+        if (value != null && value.getName() != null) {
+            values.put(value.getName(), value);
+        }
     }
 
     /**

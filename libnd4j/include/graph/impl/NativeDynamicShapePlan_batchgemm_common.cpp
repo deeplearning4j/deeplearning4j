@@ -255,7 +255,8 @@ void NativeDynamicShapePlan::detectBatchedGemmGroups(NDArray** externalArrays, i
       // share a shape and dtype groups like the plain matmul it computes.
       kernelspec::MatmulGemmFlags flags;
       if (!kernelspec::matmulGemmFlags(slot, flags) || slot.wiring.numInputs != 2 ||
-          slot.cf.controlFlowType != CF_NONE || slot.frozenConstantSlot()) continue;
+          slot.cf.controlFlowType != CF_NONE || slot.frozenConstantSlot() ||
+          slot.flags.parallelMatmul.isHead || slot.flags.parallelMatmul.isMember) continue;
       // Grouped cuBLAS changes the K recurrence and cannot implement SERIAL_FMA.
       if (flags.serialFma) continue;
       // The group call stores op(A) @ op(B) into C; a transposed output has no group field.

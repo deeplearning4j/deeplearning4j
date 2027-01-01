@@ -43,7 +43,7 @@ public class TorchScriptTensorInfo {
     private int numDimensions;
 
     /**
-     * Shape of the tensor
+     * Shape of the tensor (empty array for 0-D scalars)
      */
     private long[] shape;
 
@@ -53,7 +53,7 @@ public class TorchScriptTensorInfo {
     private TorchScriptDataType dataType;
 
     /**
-     * Offset of tensor data in the file
+     * Offset of tensor data in the file (for Safetensors) or numeric storage key fallback
      */
     private long dataOffset;
 
@@ -61,6 +61,34 @@ public class TorchScriptTensorInfo {
      * Size of tensor data in bytes
      */
     private long dataSize;
+
+    /**
+     * Storage entry key in a TorchScript ZIP archive (e.g., "0" or "140234829104128")
+     */
+    private String storageKey;
+
+    /**
+     * Storage directory inside the archive (e.g., "data" or "constants")
+     */
+    @Builder.Default
+    private String storageDir = "data";
+
+    /**
+     * Element offset within the backing storage (from _rebuild_tensor_v2)
+     */
+    @Builder.Default
+    private long storageOffset = 0;
+
+    /**
+     * Tensor strides in elements (null implies contiguous C-order)
+     */
+    private long[] strides;
+
+    /**
+     * Byte order of raw tensor data (true = little-endian, false = big-endian)
+     */
+    @Builder.Default
+    private boolean littleEndian = true;
 
     /**
      * Whether this tensor requires gradient (is a trainable parameter)
@@ -76,12 +104,16 @@ public class TorchScriptTensorInfo {
 
     /**
      * Get the total number of elements in this tensor.
+     * Returns 1 for 0-D scalar tensors (empty non-null shape), 0 if shape is null.
      *
      * @return number of elements
      */
     public long getNumElements() {
-        if (shape == null || shape.length == 0) {
+        if (shape == null) {
             return 0;
+        }
+        if (shape.length == 0) {
+            return 1;
         }
         long elements = 1;
         for (long dim : shape) {
@@ -96,6 +128,9 @@ public class TorchScriptTensorInfo {
      * @return expected size in bytes
      */
     public long getExpectedDataSize() {
+        if (dataType == null) {
+            return 0;
+        }
         return getNumElements() * dataType.getBytesPerElement();
     }
 
@@ -117,7 +152,7 @@ public class TorchScriptTensorInfo {
      * @return true if this is a weight/parameter tensor
      */
     public boolean isWeight() {
-        return !isBuffer && (name.endsWith(".weight") || name.endsWith("_weight"));
+        return !isBuffer && name != null && (name.endsWith(".weight") || name.endsWith("_weight"));
     }
 
     /**
@@ -126,7 +161,7 @@ public class TorchScriptTensorInfo {
      * @return true if this is a bias tensor
      */
     public boolean isBias() {
-        return name.endsWith(".bias") || name.endsWith("_bias");
+        return name != null && (name.endsWith(".bias") || name.endsWith("_bias"));
     }
 
     /**
@@ -135,7 +170,7 @@ public class TorchScriptTensorInfo {
      * @return true if this is a batch norm buffer
      */
     public boolean isBatchNormBuffer() {
-        return name.contains("running_mean") || name.contains("running_var") ||
-               name.contains("num_batches_tracked");
+        return name != null && (name.contains("running_mean") || name.contains("running_var") ||
+               name.contains("num_batches_tracked"));
     }
 }

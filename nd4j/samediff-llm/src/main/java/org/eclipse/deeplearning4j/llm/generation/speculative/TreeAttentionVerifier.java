@@ -32,7 +32,9 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 
 /**
  * Tree-structured verification for speculative decoding via attention mask manipulation.
@@ -325,6 +327,447 @@ public class TreeAttentionVerifier {
         int correction = SampledTokenContract.requireCandidate(
                 bestCorrectionToken, vocabSize, "TreeAttentionVerifier", bestAccepted);
         return new TreeVerificationResult(bestTokens, correction, treeSize, paths.size());
+    }
+
+    /** Default DFlash2 pair weight for alternate candidate ranking (Basalt PR #5325). */
+    public static final double DEFAULT_SPARE_ROW_PAIR_WEIGHT = 0.6;
+    /** Default per-step depth discount (10% per extra step, Basalt PR #5325). */
+    public static final double DEFAULT_SPARE_ROW_DEPTH_DISCOUNT = 0.9;
+
+    /** Ranked 2nd-choice alternate branch candidate for a spare verify row. */
+    public static final class SpareRowCandidate {
+        @Getter private final int forkPos;
+        @Getter private final int altTokenId;
+        @Getter private final double score;
+
+        public SpareRowCandidate(int forkPos, int altTokenId, double score) {
+            this.forkPos = forkPos;
+            this.altTokenId = altTokenId;
+            this.score = score;
+        }
+    }
+
+    /**
+     * Select the best 2nd-choice alternate branch to pack into a spare verify row, using Basalt
+     * PR #5325's {@code 0.6} pair weight and {@code 0.9^depth} (10%/step) discount.
+     *
+     * @return the highest-scoring valid alternate candidate, or {@code null} if none differs from primary
+     */
+    public static SpareRowCandidate selectBestAlternate(int[] primaryDraftIds,
+                                                        int[] altTokenIds,
+                                                        double[] altProbs,
+                                                        double pairWeight,
+                                                        double depthDiscount) {
+        if (primaryDraftIds == null || altTokenIds == null || altProbs == null) {
+            return null;
+        }
+        int len = Math.min(primaryDraftIds.length, Math.min(altTokenIds.length, altProbs.length));
+        SpareRowCandidate best = null;
+        double discount = 1.0;
+        for (int pos = 0; pos < len; pos++) {
+            int altTok = altTokenIds[pos];
+            if (altTok >= 0 && altTok != primaryDraftIds[pos] && altProbs[pos] > 0.0) {
+                double score = pairWeight * altProbs[pos] * discount;
+                if (best == null || score > best.score) {
+                    best = new SpareRowCandidate(pos, altTok, score);
+                }
+            }
+            discount *= depthDiscount;
+        }
+        return best;
+    }
+
+    /** Complete 2-branch spare-row verification plan (tree, mask, positions, and row mapping). */
+    public static final class SpareRowPlan {
+        @Getter private final TreeNode root;
+        @Getter private final int treeSize;
+        @Getter private final int[] primaryDraftIds;
+        @Getter private final int forkPos;
+        @Getter private final int altTokenId;
+        @Getter private final int altRowIndex;
+        @Getter private final int[] flatTokenIds;
+        @Getter private final INDArray attentionMask;
+        @Getter private final INDArray positionIds;
+
+        public SpareRowPlan(TreeNode root, int treeSize, int[] primaryDraftIds, int forkPos,
+                            int altTokenId, int altRowIndex, int[] flatTokenIds,
+                            INDArray attentionMask, INDArray positionIds) {
+            this.root = root;
+            this.treeSize = treeSize;
+            this.primaryDraftIds = primaryDraftIds.clone();
+            this.forkPos = forkPos;
+            this.altTokenId = altTokenId;
+            this.altRowIndex = altRowIndex;
+            this.flatTokenIds = flatTokenIds;
+            this.attentionMask = attentionMask;
+            this.positionIds = positionIds;
+        }
+
+        public void close() {
+            if (attentionMask != null && !attentionMask.wasClosed()) attentionMask.close();
+            if (positionIds != null && !positionIds.wasClosed()) positionIds.close();
+        }
+    }
+
+    /** Result of verifying a {@link SpareRowPlan}, including exact committed flat row indices. */
+    public static final class SpareRowVerificationResult {
+        @Getter private final int[] acceptedTokens;
+        @Getter private final int correctionToken;
+        @Getter private final boolean usedAlternateBranch;
+        /** Flat window row indices accepted (for KV compaction &amp; accepted-row-only indexer defer). */
+        @Getter private final int[] acceptedFlatRowIndices;
+
+        public SpareRowVerificationResult(int[] acceptedTokens, int correctionToken,
+                                          boolean usedAlternateBranch, int[] acceptedFlatRowIndices) {
+            this.acceptedTokens = acceptedTokens;
+            this.correctionToken = correctionToken;
+            this.usedAlternateBranch = usedAlternateBranch;
+            this.acceptedFlatRowIndices = acceptedFlatRowIndices;
+        }
+    }
+
+    /**
+     * Build a Basalt PR #5325 spare-row 2-branch verification plan.
+     *
+     * <p>Flat row layout: {@code [0] = root}, {@code [1..L] = primaryDraftIds[0..L-1]},
+     * {@code [L+1] = altTokenId} attached as a child of node {@code forkPos}. The spare row shares
+     * logical position {@code pastSeqLen + forkPos + 1} with primary row {@code forkPos + 1} and
+     * attends strictly to {@code pastKV} + ancestors {@code [0..forkPos]} + itself.</p>
+     */
+    public static SpareRowPlan buildSpareRowTwoBranchPlan(int rootTokenId,
+                                                          int[] primaryDraftIds,
+                                                          int forkPos,
+                                                          int altTokenId,
+                                                          long pastSeqLen) {
+        if (primaryDraftIds == null || primaryDraftIds.length == 0) {
+            throw new IllegalArgumentException("primaryDraftIds must be non-empty");
+        }
+        if (forkPos < 0 || forkPos >= primaryDraftIds.length) {
+            throw new IllegalArgumentException("forkPos out of range: " + forkPos);
+        }
+        int L = primaryDraftIds.length;
+        TreeNode root = new TreeNode(rootTokenId, 0, null, 0);
+        TreeNode cur = root;
+        TreeNode forkParent = (forkPos == 0) ? root : null;
+        for (int i = 0; i < L; i++) {
+            cur = cur.addChild(primaryDraftIds[i], i + 1);
+            if (i + 1 == forkPos) {
+                forkParent = cur;
+            }
+        }
+        int altRowIndex = L + 1;
+        forkParent.addChild(altTokenId, altRowIndex);
+        int treeSize = L + 2;
+
+        INDArray mask = buildTreeAttentionMask(root, treeSize, pastSeqLen);
+        INDArray posIds = buildTreePositionIds(root, treeSize, pastSeqLen);
+        int[] flatIds = flattenTokenIds(root, treeSize);
+        return new SpareRowPlan(root, treeSize, primaryDraftIds, forkPos, altTokenId, altRowIndex, flatIds, mask, posIds);
+    }
+
+    /**
+     * Greedy spare-row 2-branch verification: target evaluates once per step along primary; if the
+     * primary draft disagrees at {@code forkPos} and target's greedy pick equals {@code altTokenId},
+     * switches cleanly to {@code altRowIndex} and extracts the bonus token from {@code altRowIndex}
+     * without running an extra forward pass.
+     */
+    public static SpareRowVerificationResult verifySpareRowTwoBranch(SpareRowPlan plan, INDArray logits) {
+        final long vocabSize = logits.size(logits.rank() - 1);
+        int[] primary = plan.getPrimaryDraftIds();
+        int L = primary.length;
+        int forkPos = plan.getForkPos();
+        int altTok = plan.getAltTokenId();
+        int altRow = plan.getAltRowIndex();
+
+        List<Integer> accepted = new ArrayList<>(L + 1);
+        List<Integer> committedRows = new ArrayList<>(L + 2);
+        boolean usedAlt = false;
+        long bonusOrCorrection = -1;
+
+        for (int pos = 0; pos < L; pos++) {
+            committedRows.add(pos);
+            long modelToken = greedyTokenAtPosition(logits, pos);
+            if (modelToken == primary[pos]) {
+                accepted.add(primary[pos]);
+            } else if (pos == forkPos && modelToken == altTok) {
+                accepted.add(altTok);
+                committedRows.add(altRow);
+                bonusOrCorrection = greedyTokenAtPosition(logits, altRow);
+                usedAlt = true;
+                break;
+            } else {
+                bonusOrCorrection = modelToken;
+                break;
+            }
+        }
+        if (bonusOrCorrection < 0) {
+            committedRows.add(L);
+            bonusOrCorrection = greedyTokenAtPosition(logits, L);
+        }
+
+        int correction = SampledTokenContract.requireCandidate(
+                bonusOrCorrection, vocabSize, "TreeAttentionVerifier.spareRow", accepted.size());
+        return new SpareRowVerificationResult(
+                accepted.stream().mapToInt(Integer::intValue).toArray(),
+                correction,
+                usedAlt,
+                committedRows.stream().mapToInt(Integer::intValue).toArray());
+    }
+
+    /**
+     * Lossless stochastic spare-row 2-branch verification (Leviathan/Chen rejection sampling).
+     * Target draws ONCE at the first rejection; if that rejection occurs at {@code forkPos} and the
+     * drawn residual token equals {@code altTokenId}, immediately promotes {@code altRowIndex} and
+     * samples the bonus token from {@code targetProbs[altRowIndex]} using {@code altBonusUniform}.
+     */
+    public static SpareRowVerificationResult verifySpareRowTwoBranchSampled(SpareRowPlan plan,
+                                                                            INDArray targetProbs,
+                                                                            INDArray primaryDraftProbs,
+                                                                            double[] acceptUniforms,
+                                                                            double residualUniform,
+                                                                            double altBonusUniform) {
+        int[] primary = plan.getPrimaryDraftIds();
+        int L = primary.length;
+        int vocab = (int) targetProbs.size(targetProbs.rank() - 1);
+        int forkPos = plan.getForkPos();
+        int altTok = plan.getAltTokenId();
+        int altRow = plan.getAltRowIndex();
+
+        List<Integer> accepted = new ArrayList<>(L + 1);
+        List<Integer> committedRows = new ArrayList<>(L + 2);
+        boolean usedAlt = false;
+        int correction = -1;
+
+        for (int pos = 0; pos < L; pos++) {
+            committedRows.add(pos);
+            int dTok = primary[pos];
+            double p = readProb(targetProbs, pos, dTok);
+            double q = primaryDraftProbs != null ? readProb(primaryDraftProbs, pos, dTok) : 1.0;
+            double ratio = q > 0.0 ? Math.min(1.0, p / q) : (p > 0.0 ? 1.0 : 0.0);
+            if (acceptUniforms[pos] < ratio) {
+                accepted.add(dTok);
+            } else {
+                // Draw once from normalized residual max(0, p - q)
+                int drawn = drawResidual(targetProbs, primaryDraftProbs, pos, dTok, vocab, residualUniform);
+                if (pos == forkPos && drawn == altTok) {
+                    accepted.add(altTok);
+                    committedRows.add(altRow);
+                    correction = drawRow(targetProbs, altRow, vocab, altBonusUniform);
+                    usedAlt = true;
+                } else {
+                    correction = drawn;
+                }
+                break;
+            }
+        }
+        if (correction < 0) {
+            committedRows.add(L);
+            correction = drawRow(targetProbs, L, vocab, residualUniform);
+        }
+
+        return new SpareRowVerificationResult(
+                accepted.stream().mapToInt(Integer::intValue).toArray(),
+                correction,
+                usedAlt,
+                committedRows.stream().mapToInt(Integer::intValue).toArray());
+    }
+
+    private static double readProb(INDArray probs, int row, int tokenId) {
+        if (probs.rank() == 3) {
+            return probs.getDouble(0, row, tokenId);
+        }
+        return probs.getDouble(row, tokenId);
+    }
+
+    private static int drawRow(INDArray probs, int row, int vocab, double u) {
+        double total = 0.0;
+        for (int v = 0; v < vocab; v++) {
+            double w = Math.max(0.0, readProb(probs, row, v));
+            total += w;
+        }
+        if (total <= 0.0) return 0;
+        double target = u * total;
+        double running = 0.0;
+        int lastPos = 0;
+        for (int v = 0; v < vocab; v++) {
+            double w = Math.max(0.0, readProb(probs, row, v));
+            if (w > 0.0) {
+                lastPos = v;
+                running += w;
+                if (running >= target) return v;
+            }
+        }
+        return lastPos;
+    }
+
+    private static int drawResidual(INDArray targetProbs, INDArray draftProbs,
+                                    int row, int rejectedDraftTok, int vocab, double u) {
+        double total = 0.0;
+        for (int v = 0; v < vocab; v++) {
+            double p = Math.max(0.0, readProb(targetProbs, row, v));
+            double q = draftProbs != null ? Math.max(0.0, readProb(draftProbs, row, v)) : (v == rejectedDraftTok ? 1.0 : 0.0);
+            double r = Math.max(0.0, p - q);
+            total += r;
+        }
+        if (total <= 0.0) {
+            return drawRow(targetProbs, row, vocab, u);
+        }
+        double target = u * total;
+        double running = 0.0;
+        int lastPos = 0;
+        for (int v = 0; v < vocab; v++) {
+            double p = Math.max(0.0, readProb(targetProbs, row, v));
+            double q = draftProbs != null ? Math.max(0.0, readProb(draftProbs, row, v)) : (v == rejectedDraftTok ? 1.0 : 0.0);
+            double r = Math.max(0.0, p - q);
+            if (r > 0.0) {
+                lastPos = v;
+                running += r;
+                if (running >= target) return v;
+            }
+        }
+        return lastPos;
+    }
+
+    /** Default Strata PR #12041 DFlash-2 Tree-16 calibration parameters ({@code beta=0.5, tau=1.5}). */
+    public static final float DEFAULT_DFLASH_BETA = 0.5f;
+    public static final float DEFAULT_DFLASH_TAU = 1.5f;
+    public static final int DEFAULT_DFLASH_TREE_BUDGET = 16;
+
+    /**
+     * Build a calibrated DFlash-2 candidate token tree up to {@code maxTreeNodes} (default Tree-16)
+     * using temperature-calibrated log-probabilities and depth decay {@code beta} (Strata PR #12041:
+     * {@code beta=0.5, tau=1.5}).
+     *
+     * <p>Each step {@code d = 0..stepLogits.length-1} provides draft logits for depth {@code d + 1}.
+     * At every step, logits are temperature-scaled by {@code 1 / tau} into log-probabilities and the
+     * top {@code maxBranchPerStep} tokens are expanded via a best-first frontier ordered by cumulative
+     * calibrated path score {@code parentScore + (beta^depth) * logP(tok | tau)} until
+     * {@code maxTreeNodes} total nodes (including root) are allocated.</p>
+     *
+     * @param rootTokenId      last verified token ID at flat index 0
+     * @param stepLogits       per-step draft logits {@code [numSteps][vocabSize]}
+     * @param maxTreeNodes     maximum total tree nodes including root (e.g. 16 for Tree-16)
+     * @param maxBranchPerStep maximum candidate children considered per expanded node (e.g. 4)
+     * @param beta             depth decay factor in {@code (0, 1]} (default {@code 0.5f})
+     * @param tau              calibration temperature {@code > 0} (default {@code 1.5f})
+     * @return built tree result ready for {@link #buildTreeAttentionMask} and {@link #verifyTree}
+     */
+    public static TreeBuildResult buildCalibratedCandidateTree(
+            int rootTokenId,
+            float[][] stepLogits,
+            int maxTreeNodes,
+            int maxBranchPerStep,
+            float beta,
+            float tau) {
+        if (maxTreeNodes < 1) {
+            throw new IllegalArgumentException("maxTreeNodes must be >= 1, got " + maxTreeNodes);
+        }
+        if (tau <= 0.0f) {
+            throw new IllegalArgumentException("tau must be > 0, got " + tau);
+        }
+        if (beta <= 0.0f || beta > 1.0f) {
+            throw new IllegalArgumentException("beta must be in (0, 1], got " + beta);
+        }
+        TreeNode root = new TreeNode(rootTokenId, 0, null, 0);
+        if (stepLogits == null || stepLogits.length == 0 || maxTreeNodes == 1) {
+            return new TreeBuildResult(root, 1);
+        }
+
+        int numSteps = stepLogits.length;
+        int branchCap = Math.max(1, maxBranchPerStep);
+        int[][] topIds = new int[numSteps][];
+        double[][] topLogProbs = new double[numSteps][];
+
+        for (int s = 0; s < numSteps; s++) {
+            float[] row = stepLogits[s];
+            if (row == null || row.length == 0) {
+                topIds[s] = new int[0];
+                topLogProbs[s] = new double[0];
+                continue;
+            }
+            int k = Math.min(branchCap, row.length);
+            double maxScaled = Double.NEGATIVE_INFINITY;
+            for (float v : row) {
+                double sv = v / (double) tau;
+                if (sv > maxScaled) {
+                    maxScaled = sv;
+                }
+            }
+            double sumExp = 0.0;
+            for (float v : row) {
+                sumExp += Math.exp((v / (double) tau) - maxScaled);
+            }
+            double logZ = maxScaled + Math.log(Math.max(sumExp, 1e-30));
+
+            int[] bestTok = new int[k];
+            double[] bestLp = new double[k];
+            Arrays.fill(bestTok, -1);
+            Arrays.fill(bestLp, Double.NEGATIVE_INFINITY);
+            for (int v = 0; v < row.length; v++) {
+                double lp = (row[v] / (double) tau) - logZ;
+                if (lp > bestLp[k - 1]) {
+                    int pos = k - 1;
+                    while (pos > 0 && lp > bestLp[pos - 1]) {
+                        bestLp[pos] = bestLp[pos - 1];
+                        bestTok[pos] = bestTok[pos - 1];
+                        pos--;
+                    }
+                    bestLp[pos] = lp;
+                    bestTok[pos] = v;
+                }
+            }
+            topIds[s] = bestTok;
+            topLogProbs[s] = bestLp;
+        }
+
+        final class FrontierCandidate {
+            final TreeNode parent;
+            final int tokenId;
+            final int stepIdx;
+            final double score;
+
+            FrontierCandidate(TreeNode parent, int tokenId, int stepIdx, double score) {
+                this.parent = parent;
+                this.tokenId = tokenId;
+                this.stepIdx = stepIdx;
+                this.score = score;
+            }
+        }
+
+        PriorityQueue<FrontierCandidate> frontier = new PriorityQueue<>(
+                Comparator.comparingDouble((FrontierCandidate c) -> c.score).reversed()
+                        .thenComparingInt(c -> c.stepIdx)
+                        .thenComparingInt(c -> c.tokenId));
+
+        for (int i = 0; i < topIds[0].length; i++) {
+            if (topIds[0][i] >= 0) {
+                frontier.add(new FrontierCandidate(root, topIds[0][i], 0, topLogProbs[0][i]));
+            }
+        }
+
+        int nextFlatIdx = 1;
+        while (nextFlatIdx < maxTreeNodes && !frontier.isEmpty()) {
+            FrontierCandidate best = frontier.poll();
+            TreeNode child = best.parent.addChild(best.tokenId, nextFlatIdx++);
+            int nextStep = best.stepIdx + 1;
+            if (nextStep < numSteps && topIds[nextStep].length > 0) {
+                double depthWeight = Math.pow(beta, nextStep);
+                for (int i = 0; i < topIds[nextStep].length; i++) {
+                    if (topIds[nextStep][i] >= 0) {
+                        double childScore = best.score + depthWeight * topLogProbs[nextStep][i];
+                        frontier.add(new FrontierCandidate(child, topIds[nextStep][i], nextStep, childScore));
+                    }
+                }
+            }
+        }
+
+        return new TreeBuildResult(root, nextFlatIdx);
+    }
+
+    /** Convenience overload using Strata PR #12041 defaults ({@code Tree-16, branch=4, beta=0.5, tau=1.5}). */
+    public static TreeBuildResult buildCalibratedCandidateTree(int rootTokenId, float[][] stepLogits) {
+        return buildCalibratedCandidateTree(
+                rootTokenId, stepLogits, DEFAULT_DFLASH_TREE_BUDGET, 4, DEFAULT_DFLASH_BETA, DEFAULT_DFLASH_TAU);
     }
 
     /**

@@ -27,6 +27,7 @@
 #include <graph/kernelspec/MatmulContract.h>
 #include <graph/kernelspec/MetaOpTable.h>
 #include <graph/kernelspec/NativeFloatStorage.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <graph/kernelspec/NormContract.h>
 #include <graph/kernelspec/RowSoftmaxTemplates.h>
 #include <graph/kernelspec/RuntimeOracles.h>
@@ -1015,6 +1016,9 @@ NormProgram normProgramOf(const KernelSpec& row, int numParams) {
       program.error = row.name + " takes " + std::to_string(row.normAuthored.numParams) + " parameter operand(s)";
       return program;
     }
+    if (row.normAuthored.build == &sideLoadedNormProgramSentinel) {
+      return resolveSideLoadedNormProgram(row, numParams);
+    }
     return row.normAuthored.build(numParams);
   }
   if (row.normExpansion == NormExpansion::NONE) {
@@ -1717,11 +1721,17 @@ NormContract describeNormContractCore(const KernelSpec* row, DataType inputType,
     if (axis < 0) axis += rank;
     if (axis < 0 || axis >= rank) return reject("axis " + std::to_string(axis) + " is out of range");
     c.axes.push_back(static_cast<int>(axis));
+    const bool isSideLoadedNorm = (row->normAuthored.build == &sideLoadedNormProgramSentinel);
     for (int k = 0; k < row->normAuthored.numParams && why.empty(); k++) {
       // log_softmax_bp's second parameter (input 2, softmaxOut) is wired-but-dead: native and
       // NormRegion never read it (NormRegion.cpp:304-312), so it need not match dataType.
       const bool requireSameType = !(k == 1 && row->normAuthored.build == &logSoftmaxBpProgram);
-      why = param(k, kNormElementwiseParam, requireSameType);
+      int paramAxis = kNormElementwiseParam;
+      if (isSideLoadedNorm && k < numParams && paramShapes[k].size() == 1 && rank > 1 &&
+          paramShapes[k][0] == inputShape[static_cast<size_t>(axis)]) {
+        paramAxis = static_cast<int>(axis);
+      }
+      why = param(k, paramAxis, requireSameType);
     }
     if (why.empty() && optionalAxisParam && n == row->normAuthored.numParams + 2)
       why = param(row->normAuthored.numParams, static_cast<int>(axis), false);

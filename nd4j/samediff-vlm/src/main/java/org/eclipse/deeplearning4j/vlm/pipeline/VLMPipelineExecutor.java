@@ -22,11 +22,16 @@ package org.eclipse.deeplearning4j.vlm.pipeline;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
-import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.autodiff.samediff.VariableType;
+import org.nd4j.linalg.api.buffer.DataType;
+import org.nd4j.linalg.api.concurrency.AffinityManager;
 import org.nd4j.linalg.api.device.DeviceMemoryManager;
+import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -68,8 +73,23 @@ public class VLMPipelineExecutor implements AutoCloseable {
     /** Single-thread executor for encoder — ensures all encoder work stays on encoderDeviceId. */
     private final ExecutorService encoderExecutor;
 
+    private static final class OffloadedConstant {
+        final DataType dtype;
+        final long[] shape;
+        final byte[] rawBytes;
+
+        OffloadedConstant(DataType dtype, long[] shape, byte[] rawBytes) {
+            this.dtype = dtype;
+            this.shape = shape;
+            this.rawBytes = rawBytes;
+        }
+    }
+
     private volatile boolean closed = false;
     private volatile boolean encoderFreed = false;
+    private volatile boolean encoderOffloaded = false;
+    /** Pure Host-RAM backup of vision encoder constants while offloaded (0 bytes GPU VRAM). */
+    private final Map<String, OffloadedConstant> offloadedHostConstants = new LinkedHashMap<>();
 
     /**
      * Create a VLM pipeline executor for multi-GPU inference.
@@ -243,6 +263,137 @@ public class VLMPipelineExecutor implements AutoCloseable {
     }
 
     /**
+     * Universal Dynamic Elastic Vision (Strata v0.2.47: {@code 18871951d0}, {@code e74dd5bce0}):
+     * move vision encoder constants to Host RAM and reset the encoder session so idle GPU VRAM
+     * drops to zero during text decode without permanently destroying the encoder.
+     *
+     * @return number of encoder constants offloaded to Host RAM
+     */
+    public int offloadVisionEncoderToHost() {
+        checkNotClosed();
+        if (encoderFreed || encoderOffloaded) {
+            return 0;
+        }
+        try {
+            return encoderExecutor.submit(() -> {
+                if (encoderFreed || encoderOffloaded) {
+                    return 0;
+                }
+                visionEncoder.resetSession();
+                int count = 0;
+                for (SDVariable sdVar : visionEncoder.variables()) {
+                    if (sdVar != null && sdVar.getVariableType() == VariableType.CONSTANT) {
+                        INDArray arr = sdVar.getArr();
+                        if (arr != null && arr.data() != null && !arr.data().wasClosed()) {
+                            INDArray contig = (arr.isView() || arr.ordering() != 'c') ? arr.dup('c') : arr;
+                            try {
+                                Nd4j.getAffinityManager().ensureLocation(contig, AffinityManager.Location.HOST);
+                                long byteLenLong = contig.length() * (long) contig.dataType().width();
+                                if (byteLenLong > Integer.MAX_VALUE) {
+                                    throw new IllegalStateException("Vision constant exceeds 2GB offload cap: " + sdVar.name());
+                                }
+                                int byteLen = (int) byteLenLong;
+                                ByteBuffer src = contig.data().asNio().duplicate();
+                                src.clear();
+                                src.limit(byteLen);
+                                byte[] raw = new byte[byteLen];
+                                src.get(raw);
+                                offloadedHostConstants.put(sdVar.name(),
+                                        new OffloadedConstant(contig.dataType(), contig.shape().clone(), raw));
+                            } finally {
+                                if (contig != arr && !contig.wasClosed()) {
+                                    contig.close();
+                                }
+                            }
+                            visionEncoder.getConstantArrays().removeArray(sdVar.name());
+                            arr.data().setConstant(false);
+                            arr.setCloseable(true);
+                            try {
+                                arr.close();
+                            } catch (Exception ignored) {
+                            }
+                            count++;
+                        }
+                    }
+                }
+                encoderOffloaded = true;
+                log.info("VLMPipeline: elastically offloaded {} vision encoder constants to Host RAM (0 MiB idle GPU VRAM)", count);
+                return count;
+            }).get(60, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to offload vision encoder to Host RAM", e);
+        }
+    }
+
+    /**
+     * Re-stage previously offloaded vision encoder constants from Host RAM back onto
+     * {@code encoderDeviceId} before running image encoding.
+     *
+     * @return number of encoder constants restored to the encoder device
+     */
+    public int reloadVisionEncoderToDevice() {
+        checkNotClosed();
+        if (encoderFreed) {
+            throw new IllegalStateException("Vision encoder has been permanently freed");
+        }
+        if (!encoderOffloaded) {
+            return 0;
+        }
+        try {
+            return encoderExecutor.submit(() -> {
+                if (!encoderOffloaded) {
+                    return 0;
+                }
+                int count = 0;
+                for (Map.Entry<String, OffloadedConstant> entry : offloadedHostConstants.entrySet()) {
+                    SDVariable sdVar = visionEncoder.getVariable(entry.getKey());
+                    OffloadedConstant oc = entry.getValue();
+                    if (sdVar != null && oc != null) {
+                        INDArray restored = Nd4j.createUninitialized(oc.dtype, oc.shape, 'c');
+                        ByteBuffer dst = restored.data().asNio().duplicate();
+                        dst.clear();
+                        dst.put(oc.rawBytes);
+                        Nd4j.getAffinityManager().tagLocation(restored, AffinityManager.Location.HOST);
+                        Nd4j.getAffinityManager().ensureLocation(restored, AffinityManager.Location.DEVICE);
+                        sdVar.setArray(restored);
+                        count++;
+                    }
+                }
+                offloadedHostConstants.clear();
+                encoderOffloaded = false;
+                log.info("VLMPipeline: reloaded {} vision encoder constants onto GPU {}", count, encoderDeviceId);
+                return count;
+            }).get(60, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to reload vision encoder to GPU " + encoderDeviceId, e);
+        }
+    }
+
+    /**
+     * Encode images elastically: re-stages vision encoder weights on-device if currently offloaded,
+     * encodes all pages, and immediately offloads weights back to Host RAM so GPU VRAM returns
+     * to 100% text-decode capacity between multimodal turns.
+     */
+    public List<INDArray> encodeAllPagesElastic(List<Map<String, INDArray>> pageInputs, String[] outputNames) {
+        checkNotClosed();
+        if (encoderOffloaded) {
+            reloadVisionEncoderToDevice();
+        }
+        try {
+            return encodeAllPages(pageInputs, outputNames, false);
+        } finally {
+            if (!closed && !encoderFreed) {
+                offloadVisionEncoderToHost();
+            }
+        }
+    }
+
+    /** @return whether the vision encoder weights are currently offloaded to Host RAM. */
+    public boolean isEncoderOffloaded() {
+        return encoderOffloaded;
+    }
+
+    /**
      * Free the vision encoder constants to recover GPU memory on the encoder device.
      * After calling this, no further encoding is possible.
      */
@@ -255,12 +406,14 @@ public class VLMPipelineExecutor implements AutoCloseable {
             encoderExecutor.submit(() -> {
                 log.info("VLMPipeline: freeing vision encoder on GPU {}", encoderDeviceId);
                 try {
+                    offloadedHostConstants.clear();
+                    encoderOffloaded = false;
                     // Reset session to clear session references
                     visionEncoder.resetSession();
                     // Free constant arrays (model weights)
                     Map<String, INDArray> constants = new HashMap<>();
-                    for (org.nd4j.autodiff.samediff.SDVariable sdVar : visionEncoder.variables()) {
-                        if (sdVar != null && sdVar.getVariableType() == org.nd4j.autodiff.samediff.VariableType.CONSTANT) {
+                    for (SDVariable sdVar : visionEncoder.variables()) {
+                        if (sdVar != null && sdVar.getVariableType() == VariableType.CONSTANT) {
                             INDArray arr = sdVar.getArr();
                             if (arr != null) {
                                 constants.put(sdVar.name(), arr);

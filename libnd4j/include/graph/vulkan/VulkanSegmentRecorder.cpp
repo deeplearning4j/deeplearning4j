@@ -39,6 +39,7 @@
 #include <graph/kernelspec/IndexWidth.h>
 #include <graph/dispatch/IndexMovementSlot.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/dispatch/KernelLaneCoverage.h>
 #include <graph/dispatch/LaneSegmentAdmission.h>
 #include <graph/dispatch/RuntimeOracleReplay.h>
@@ -679,6 +680,9 @@ void appendSlotDescriptorBinaryKey(std::string& out, const kernelspec::SlotDescr
   appendPod(static_cast<uint8_t>(slot.compilation.runtimeCompilationAllowed ? 1u : 0u));
   appendStr(slot.compilation.runtimeArtifactDirectory);
   appendStr(slot.compilation.artifactOutputDirectory);
+  if (kernelspec::hasActiveKernelTunings()) {
+    appendStr(kernelspec::kernelTuningsDigest());
+  }
 }
 
 bool rowMayHaveHostRuntimeGuard(const kernelspec::KernelSpec* row) {
@@ -881,8 +885,30 @@ bool computeConvCanonicalTileTier(const kernelspec::ConvolutionContract& c,
   const size_t spAxis0 = c.isNCHW ? 2u : 1u;
   const LongType origBatch = yOp.shape[0];
   const LongType origYChannels = yOp.shape[cAxis];
+  int tunedConvTileTier = -1;
+  if (kernelspec::hasActiveKernelTunings()) {
+    kernelspec::KernelTuningQuery tq;
+    tq.backend = "vulkan";
+    tq.deviceName = device.acceleratorName;
+    tq.deviceId = device.deviceId;
+    tq.subgroupSize = device.subgroupSize;
+    tq.opName = slot.opName;
+    tq.category = "CONVOLUTION";
+    tq.dtype = DataTypeUtils::asString(xOp.type);
+    tq.rows = origYChannels;
+    tq.cols = (spatial == 1) ? yOp.shape[spAxis0] : yOp.shape[spAxis0 + 1];
+    tq.numel = origBatch * origYChannels * tq.cols;
+    const kernelspec::ResolvedKernelTuning tuned = kernelspec::resolveKernelTuning(tq);
+    if (tuned.matched && tuned.config.convTileTier >= 0) {
+      tunedConvTileTier = tuned.config.convTileTier;
+    }
+  }
   if (c.expansion == kernelspec::ConvolutionExpansion::CONV_IM2COL_GEMM &&
       spatial == 1 && c.stride[0] >= 1) {
+    if (!narrowSubgroupGpu && tunedConvTileTier >= 0) {
+      outTier = std::min(3, tunedConvTileTier);
+      return true;
+    }
     const LongType origOutW = yOp.shape[spAxis0];
     const bool useBigConv1dTile =
         !narrowSubgroupGpu && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
@@ -913,6 +939,10 @@ bool computeConvCanonicalTileTier(const kernelspec::ConvolutionContract& c,
         (origBatch > 0 && origOutH > 0 && origSW > 0 && origYChannels >= 64 && origQCount >= 64)
             ? (origBatch * origOutH * origSW * ((origYChannels + 63) / 64) * ((origQCount + 63) / 64))
             : 0;
+    if (!narrowSubgroupGpu && tunedConvTileTier >= 0) {
+      outTier = (tunedConvTileTier >= 1) ? 1 : 0;
+      return true;
+    }
     outTier = (!narrowSubgroupGpu && deconvTiles64 >= 128) ? 1 : 0;
     return true;
   }
@@ -3104,7 +3134,7 @@ bool canonicalizeRuntimeExtentsCarrier(
     //   3) mid32-tile (32x32x16, 2x2=4 acc/thread, totalTiles32 >= 96)
     //   4) small/narrow-tile (16x64x16 for oC<32 + 32x16x16 [totalTiles32x16>=96] + double-buf 16x16x16;
     //      saturates all 128 SMs on Kokoro decoder oC=1024/oW=63, oC=512/oW=126, oC=256/oW=126 & Piper oC=192)
-    const bool useBigConv1dTile =
+    bool useBigConv1dTile =
         !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && origBatch > 0 && origYChannels >= 64 && origOutW >= 64 &&
         origBatch * ((origYChannels + 63) / 64) * ((origOutW + 63) / 64) >= 96;
@@ -3116,10 +3146,10 @@ bool canonicalizeRuntimeExtentsCarrier(
     // vocoder oC=256/oW=1260 and oC=512/oW=630 with 160 tiles = 128 + 32 idle-tail): route those
     // to 32x32x16 (320 tiles -> 25% less bottleneck-SM work & 2x higher occupancy) while keeping
     // 32x64x16 for full single-wave (96..128) and >=2-wave (>=224, e.g. Piper oC=32/oW=25000+) shapes.
-    const bool useWideMidConv1dTile =
+    bool useWideMidConv1dTile =
         !useBigConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1 &&
         canonicalizeChannels && ((tiles32x64 >= 96 && tiles32x64 <= 128) || tiles32x64 >= 224);
-    const bool useMid32Conv1dTile =
+    bool useMid32Conv1dTile =
         !useBigConv1dTile && !useWideMidConv1dTile && !narrowSubgroupGpu && !isDeconv && !isDepthwise &&
         spatial == 1 && c.stride[0] >= 1 && canonicalizeChannels && origBatch > 0 && origYChannels >= 32 &&
         origOutW >= 32 && origBatch * ((origYChannels + 31) / 32) * ((origOutW + 31) / 32) >= 96;
@@ -3137,8 +3167,31 @@ bool canonicalizeRuntimeExtentsCarrier(
         (is1DLiftedDeconv && origBatch > 0 && origOutH > 0 && origSW > 0 && origYChannels >= 64 && origQCount >= 64)
             ? (origBatch * origOutH * origSW * ((origYChannels + 63) / 64) * ((origQCount + 63) / 64))
             : 0;
-    const bool useBigDeconv1dTile =
+    bool useBigDeconv1dTile =
         !narrowSubgroupGpu && is1DLiftedDeconv && canonicalizeChannels && deconvTiles64 >= 128;
+    if (!narrowSubgroupGpu && canonicalizeChannels && kernelspec::hasActiveKernelTunings()) {
+      kernelspec::KernelTuningQuery tq;
+      tq.backend = "vulkan";
+      tq.deviceName = candidate.device.acceleratorName;
+      tq.deviceId = candidate.device.deviceId;
+      tq.subgroupSize = candidate.device.subgroupSize;
+      tq.opName = candidate.opName;
+      tq.category = "CONVOLUTION";
+      tq.dtype = DataTypeUtils::asString(xOp.type);
+      tq.rows = origYChannels;
+      tq.cols = (spatial == 1) ? origOutW : origOutW2;
+      tq.numel = origBatch * origYChannels * tq.cols;
+      const kernelspec::ResolvedKernelTuning tuned = kernelspec::resolveKernelTuning(tq);
+      if (tuned.matched && tuned.config.convTileTier >= 0) {
+        if (!isDeconv && !isDepthwise && spatial == 1 && c.stride[0] >= 1) {
+          useBigConv1dTile = (tuned.config.convTileTier >= 3);
+          useWideMidConv1dTile = (tuned.config.convTileTier == 2);
+          useMid32Conv1dTile = (tuned.config.convTileTier == 1);
+        } else if (is1DLiftedDeconv) {
+          useBigDeconv1dTile = (tuned.config.convTileTier >= 1);
+        }
+      }
+    }
     const LongType canonOutC =
         (useBigConv1dTile || useBigDeconv1dTile) ? 64 : ((useWideMidConv1dTile || useMid32Conv1dTile) ? 32 : 2);
 

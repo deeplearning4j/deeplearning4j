@@ -56,6 +56,7 @@ public class SentencePieceTokenizer implements Tokenizer {
     private final Map<Integer, String> reverseVocab;
     private final Map<String, Float> scores;
     private final List<String> pieces;
+    private final Set<Integer> controlTokenIds;
 
     @Getter private int padTokenId = 0;
     @Getter private int bosTokenId = 1;
@@ -66,17 +67,27 @@ public class SentencePieceTokenizer implements Tokenizer {
     private boolean addEos = false;
 
     private SentencePieceTokenizer(Map<String, Integer> vocab, Map<String, Float> scores) {
+        this(vocab, scores, null);
+    }
+
+    private SentencePieceTokenizer(Map<String, Integer> vocab, Map<String, Float> scores,
+                                   Set<Integer> controlTokenIds) {
         this.vocab = vocab;
         this.scores = scores;
         this.reverseVocab = new HashMap<>();
         this.pieces = new ArrayList<>();
+        this.controlTokenIds = controlTokenIds == null
+                ? null : Collections.unmodifiableSet(new HashSet<>(controlTokenIds));
 
         for (Map.Entry<String, Integer> entry : vocab.entrySet()) {
             reverseVocab.put(entry.getValue(), entry.getKey());
             pieces.add(entry.getKey());
         }
 
-        // Try to find special tokens
+        // Try to find special tokens.
+        // Port of llama.cpp PR #36296: when control-token metadata is present, treat "</s>" as
+        // EOG only if it is marked as a control token (prevents premature stop on literal HTML
+        // "</s>" text in Gemma-3 / Qwen2.5 / Qwen3 vocabularies).
         if (vocab.containsKey("<pad>")) {
             padTokenId = vocab.get("<pad>");
         }
@@ -84,11 +95,41 @@ public class SentencePieceTokenizer implements Tokenizer {
             bosTokenId = vocab.get("<s>");
         }
         if (vocab.containsKey("</s>")) {
-            eosTokenId = vocab.get("</s>");
+            int candidateEos = vocab.get("</s>");
+            if (this.controlTokenIds == null || this.controlTokenIds.contains(candidateEos)) {
+                eosTokenId = candidateEos;
+            } else {
+                eosTokenId = -1;
+            }
         }
         if (vocab.containsKey("<unk>")) {
             unkTokenId = vocab.get("<unk>");
         }
+    }
+
+    /**
+     * Construct a SentencePiece tokenizer directly from in-memory vocab, scores, and optional
+     * control-token IDs (e.g. from GGUF {@code tokenizer.ggml.token_type == CONTROL}).
+     */
+    public static SentencePieceTokenizer fromVocab(Map<String, Integer> vocab,
+                                                   Map<String, Float> scores,
+                                                   Set<Integer> controlTokenIds) {
+        return new SentencePieceTokenizer(vocab, scores, controlTokenIds);
+    }
+
+    /**
+     * Returns true if {@code tokenId} is an end-of-generation token, respecting control-token
+     * metadata so literal text {@code "</s>"} tokens do not trigger early stop (llama.cpp PR #36296).
+     */
+    public boolean isEndOfGenerationToken(int tokenId) {
+        if (tokenId < 0 || tokenId != eosTokenId) {
+            return false;
+        }
+        String piece = reverseVocab.get(tokenId);
+        if ("</s>".equals(piece) && controlTokenIds != null) {
+            return controlTokenIds.contains(tokenId);
+        }
+        return true;
     }
 
     /**

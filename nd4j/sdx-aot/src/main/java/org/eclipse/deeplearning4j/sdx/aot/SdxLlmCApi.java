@@ -17,6 +17,7 @@
  ******************************************************************************/
 package org.eclipse.deeplearning4j.sdx.aot;
 
+import org.graalvm.nativeimage.Isolate;
 import org.graalvm.nativeimage.IsolateThread;
 import org.graalvm.nativeimage.ObjectHandle;
 import org.graalvm.nativeimage.ObjectHandles;
@@ -41,8 +42,10 @@ import java.util.function.Consumer;
  * stay in sync with that header. Conventions mirror {@code dsp_runtime_c.h}:
  * {@code sdxLlm} prefix, integer status codes, out-parameters, last-error query.
  *
- * <p>Threading (v1): a runtime handle is an isolate thread — create, use and destroy
- * it from the same OS thread. Multi-thread attachment is a v2 extension.</p>
+ * <p>Threading: a runtime handle is an isolate thread. Callers may either use the creating thread
+ * directly, or obtain the underlying isolate via {@link #sdxLlmGetIsolate(IsolateThread)} and
+ * attach/detach additional OS threads via {@link #sdxLlmAttachThread(Isolate)} /
+ * {@link #sdxLlmDetachThread(IsolateThread)}. Error strings are thread-local.</p>
  */
 public final class SdxLlmCApi {
 
@@ -56,9 +59,13 @@ public final class SdxLlmCApi {
     static final int EXECUTION_FAILED = 4;
     static final int IO_ERROR = 6;
 
-    private static volatile String lastError = "";
+    private static final ThreadLocal<String> LAST_ERROR = ThreadLocal.withInitial(() -> "");
 
     private SdxLlmCApi() {
+    }
+
+    private static void setLastError(String message) {
+        LAST_ERROR.set(message == null ? "" : message);
     }
 
     /* ── Runtime lifecycle ──────────────────────────────────────────────── */
@@ -68,6 +75,15 @@ public final class SdxLlmCApi {
 
     @CEntryPoint(name = "sdxLlmDestroyRuntime", builtin = CEntryPoint.Builtin.TEAR_DOWN_ISOLATE)
     public static native int sdxLlmDestroyRuntime(IsolateThread runtime);
+
+    @CEntryPoint(name = "sdxLlmGetIsolate", builtin = CEntryPoint.Builtin.GET_ISOLATE)
+    public static native Isolate sdxLlmGetIsolate(IsolateThread runtime);
+
+    @CEntryPoint(name = "sdxLlmAttachThread", builtin = CEntryPoint.Builtin.ATTACH_THREAD)
+    public static native IsolateThread sdxLlmAttachThread(Isolate isolate);
+
+    @CEntryPoint(name = "sdxLlmDetachThread", builtin = CEntryPoint.Builtin.DETACH_THREAD)
+    public static native int sdxLlmDetachThread(IsolateThread runtime);
 
     @CEntryPoint(name = "sdxLlmAbiVersion")
     public static int sdxLlmAbiVersion(IsolateThread runtime) {
@@ -87,14 +103,14 @@ public final class SdxLlmCApi {
             String target = toJavaString(targetProfile);
             String cache = toJavaString(cacheDirectory);
             if (source == null || target == null || cache == null || outJson.isNull()) {
-                lastError = "source_gguf, target_profile, cache_directory and out_json must not be null";
+                setLastError("source_gguf, target_profile, cache_directory and out_json must not be null");
                 return INVALID_ARGUMENT;
             }
             outJson.write(toCString(SdxGgufModelPreparer.prepare(source,
                     toJavaString(tokenizerPath), target, cache, toJavaString(optionsJson))));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return statusFor(t);
         }
     }
@@ -110,13 +126,13 @@ public final class SdxLlmCApi {
             String target = toJavaString(targetProfile);
             String cache = toJavaString(cacheDirectory);
             if (source == null || target == null || cache == null || outJson.isNull()) {
-                lastError = "source_sdz, target_profile, cache_directory and out_json must not be null";
+                setLastError("source_sdz, target_profile, cache_directory and out_json must not be null");
                 return INVALID_ARGUMENT;
             }
             outJson.write(toCString(SdxGgufModelPreparer.resolve(source, target, cache)));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return statusFor(t);
         }
     }
@@ -136,13 +152,13 @@ public final class SdxLlmCApi {
             SdxNativeLibs.bootstrapForEmbeddedNativeImage();
             String model = toJavaString(modelPath);
             if (model == null) {
-                lastError = "modelPath must not be null";
+                setLastError("modelPath must not be null");
                 return WordFactory.zero();
             }
             SdxLlmCore core = SdxLlmCore.load(model, toJavaString(tokenizerPath), toJavaString(optionsJson));
             return ObjectHandles.getGlobal().create(core);
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return WordFactory.zero();
         }
     }
@@ -159,14 +175,14 @@ public final class SdxLlmCApi {
             String bundle = toJavaString(bundlePath);
             String target = toJavaString(targetProfile);
             if (bundle == null || target == null) {
-                lastError = "bundle_path and target_profile must not be null";
+                setLastError("bundle_path and target_profile must not be null");
                 return WordFactory.zero();
             }
             SdxCompiledLlmCore core = SdxCompiledLlmCore.load(bundle,
                     toJavaString(tokenizerPath), target, toJavaString(optionsJson));
             return ObjectHandles.getGlobal().create(core);
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return WordFactory.zero();
         }
     }
@@ -183,7 +199,7 @@ public final class SdxLlmCApi {
             core.close();
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         } finally {
             if (destroyHandle) {
@@ -207,14 +223,14 @@ public final class SdxLlmCApi {
             core = resolve(model);
             String promptText = toJavaString(prompt);
             if (core == null || promptText == null || outText.isNull()) {
-                lastError = "model, prompt and out_text must not be null";
+                setLastError("model, prompt and out_text must not be null");
                 return INVALID_ARGUMENT;
             }
             core.clearDiagnostics();
             outText.write(toCString(core.generateText(promptText, toJavaString(optionsJson))));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         } finally {
             if (core != null) core.flushDiagnostics();
@@ -244,7 +260,7 @@ public final class SdxLlmCApi {
             core = resolve(model);
             String promptText = toJavaString(prompt);
             if (core == null || promptText == null || outText.isNull()) {
-                lastError = "model, prompt and out_text must not be null";
+                setLastError("model, prompt and out_text must not be null");
                 return INVALID_ARGUMENT;
             }
             core.clearDiagnostics();
@@ -256,7 +272,7 @@ public final class SdxLlmCApi {
                     toJavaString(optionsJson), consumer, cancel)));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         } finally {
             if (core != null) core.flushDiagnostics();
@@ -314,14 +330,14 @@ public final class SdxLlmCApi {
             SdxLlmModel core = resolve(model);
             String request = toJavaString(requestJson);
             if (core == null || request == null || outJson.isNull()) {
-                lastError = "model, request_json and out_json must not be null";
+                setLastError("model, request_json and out_json must not be null");
                 return INVALID_ARGUMENT;
             }
             outJson.write(toCString(core.generateChat(
                     request, toJavaString(optionsJson))));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -337,13 +353,13 @@ public final class SdxLlmCApi {
             String request = toJavaString(requestJson);
             String raw = toJavaString(rawText);
             if (core == null || request == null || raw == null || outJson.isNull()) {
-                lastError = "model, request_json, raw_text and out_json must not be null";
+                setLastError("model, request_json, raw_text and out_json must not be null");
                 return INVALID_ARGUMENT;
             }
             outJson.write(toCString(core.parseChatResult(request, raw)));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -358,13 +374,13 @@ public final class SdxLlmCApi {
             SdxLlmModel core = resolve(model);
             String context = toJavaString(messagesOrContextJson);
             if (core == null || context == null || outPrompt.isNull()) {
-                lastError = "model, chat context and out_prompt must not be null";
+                setLastError("model, chat context and out_prompt must not be null");
                 return INVALID_ARGUMENT;
             }
             outPrompt.write(toCString(core.renderChatPrompt(context, addGenerationPrompt != 0)));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -375,13 +391,13 @@ public final class SdxLlmCApi {
         try {
             SdxLlmModel core = resolve(model);
             if (core == null || outJson.isNull()) {
-                lastError = "model and out_json must not be null";
+                setLastError("model and out_json must not be null");
                 return INVALID_ARGUMENT;
             }
             outJson.write(toCString(core.lastResultJson()));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -392,13 +408,13 @@ public final class SdxLlmCApi {
         try {
             SdxLlmModel core = resolve(model);
             if (core == null || outJson.isNull()) {
-                lastError = "model and out_json must not be null";
+                setLastError("model and out_json must not be null");
                 return INVALID_ARGUMENT;
             }
             outJson.write(toCString(core.infoJson()));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -416,7 +432,7 @@ public final class SdxLlmCApi {
             SdxLlmModel core = resolve(model);
             String input = toJavaString(text);
             if (core == null || input == null || outIds.isNull() || outCount.isNull()) {
-                lastError = "model, text, out_ids and out_count must not be null";
+                setLastError("model, text, out_ids and out_count must not be null");
                 return INVALID_ARGUMENT;
             }
             int[] ids = core.tokenize(input, addSpecialTokens != 0);
@@ -428,7 +444,7 @@ public final class SdxLlmCApi {
             outCount.write(ids.length);
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -440,7 +456,7 @@ public final class SdxLlmCApi {
         try {
             SdxLlmModel core = resolve(model);
             if (core == null || ids.isNull() || count < 0 || outText.isNull()) {
-                lastError = "model, ids and out_text must not be null (count >= 0)";
+                setLastError("model, ids and out_text must not be null (count >= 0)");
                 return INVALID_ARGUMENT;
             }
             int[] javaIds = new int[count];
@@ -450,7 +466,7 @@ public final class SdxLlmCApi {
             outText.write(toCString(core.detokenize(javaIds, skipSpecialTokens != 0)));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -469,14 +485,14 @@ public final class SdxLlmCApi {
             String model = toJavaString(modelPath);
             String input = toJavaString(inputPath);
             if (model == null || input == null || outText.isNull()) {
-                lastError = "model_path, input_path and out_text must not be null";
+                setLastError("model_path, input_path and out_text must not be null");
                 return INVALID_ARGUMENT;
             }
             outText.write(toCString(SdxVlm.extract(model, toJavaString(tokenizerPath), input,
                     toJavaString(optionsJson))));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -493,13 +509,13 @@ public final class SdxLlmCApi {
             String model = toJavaString(modelPath);
             String audio = toJavaString(audioPath);
             if (model == null || audio == null || outText.isNull()) {
-                lastError = "model_path, audio_path and out_text must not be null";
+                setLastError("model_path, audio_path and out_text must not be null");
                 return INVALID_ARGUMENT;
             }
             outText.write(toCString(SdxAudio.transcribe(model, audio, toJavaString(optionsJson))));
             return OK;
         } catch (Throwable t) {
-            lastError = describe(t);
+            setLastError(describe(t));
             return EXECUTION_FAILED;
         }
     }
@@ -520,7 +536,7 @@ public final class SdxLlmCApi {
      */
     @CEntryPoint(name = "sdxLlmGetLastError")
     public static int sdxLlmGetLastError(IsolateThread runtime, CCharPointer buffer, int capacity) {
-        String message = lastError;
+        String message = LAST_ERROR.get();
         byte[] utf8 = message.getBytes(StandardCharsets.UTF_8);
         if (buffer.isNonNull() && capacity > 0) {
             int n = Math.min(utf8.length, capacity - 1);

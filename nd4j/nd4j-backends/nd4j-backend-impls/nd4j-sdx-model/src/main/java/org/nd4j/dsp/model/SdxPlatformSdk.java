@@ -110,6 +110,18 @@ public final class SdxPlatformSdk {
                 true,
                 false,
                 0));
+        register(targets, providerIds, descriptor(
+                SdxTargetProfile.WEB_WASM_WEBGPU,
+                "sdx.webgpu-wasm.v1",
+                "sdwp-wgsl-v1",
+                Platform.WEB,
+                Accelerator.WEBGPU_WASM,
+                "WebGPU_Core_Wasm32",
+                true,
+                false,
+                false,
+                true,
+                0));
 
         if (targets.size() != SdxTargetProfile.values().length) {
             throw new ExceptionInInitializerError(
@@ -174,7 +186,7 @@ public final class SdxPlatformSdk {
                 artifactFormat,
                 ARTIFACT_FORMAT_VERSION,
                 platform,
-                "arm64",
+                platform == Platform.WEB ? "wasm32" : "arm64",
                 accelerator,
                 defaultTargetSoc,
                 requiresAotArtifact,

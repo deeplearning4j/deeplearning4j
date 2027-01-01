@@ -1327,7 +1327,7 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
       // computes elementwise over that input. Resolve by trait + arity.
       if (sl.wiring.numInputs != 1) continue;
       if (!sl.hasOpTrait(sd::ops::OP_TRAIT_UNARY_ELEMENTWISE | sd::ops::OP_TRAIT_BINARY_ELEMENTWISE) ||
-          !sl.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING)) continue;
+          !sl.hasOpTrait(sd::ops::OP_TRAIT_FULLY_WRITING) || sl.aliasesInput()) continue;
       // An offset-read body reads its input at another element's position, which an aliased output has
       // already overwritten (OpDescriptor.h OP_TRAIT_OFFSET_READ: never an in-place-alias member).
       if (sl.hasOpTrait(sd::ops::OP_TRAIT_OFFSET_READ)) continue;
@@ -1546,6 +1546,35 @@ NativeDynamicShapePlan* NativePlanCompiler::compile(
 
   // Compute transitive variable dependency for the frozen fast-path gate.
   plan->computeSlotVariableDependency();
+
+  // Propagate lifetimes transitively across in-place fusion chains and zero-copy
+  // view/reshape aliases (TVM PR #21295 / #21378): when slot B reuses or views slot A's
+  // underlying DataBuffer, A must stay live at least as long as B's last consumer
+  // (including INT32_MAX when B is a requested final output). Reverse topological order
+  // closes arbitrary-length chains A -> B(in-place) -> C(reshape) -> consumer in one pass.
+  for (int s = numSteps - 1; s >= 0; --s) {
+    const auto& sl = plan->slots_[s];
+    if (sl.isInPlaceFused() && sl.wiring.numOutputs >= 1) {
+      const int srcSlot = sl.inPlaceSourceSlot();
+      const int outSlot = sl.wiring.outputSlotIndices[0];
+      if (srcSlot >= 0 && srcSlot < totalOutputSlots && outSlot >= 0 && outSlot < totalOutputSlots) {
+        if (slotLastConsumerStep[outSlot] > slotLastConsumerStep[srcSlot]) {
+          slotLastConsumerStep[srcSlot] = slotLastConsumerStep[outSlot];
+        }
+      }
+    } else if (sl.aliasesInput() && sl.wiring.numInputs >= 1) {
+      const int srcSlot = sl.wiring.inputSourceIndices[0];
+      if (srcSlot >= 0 && srcSlot < totalOutputSlots) {
+        for (int o = 0; o < sl.wiring.numOutputs; ++o) {
+          const int outSlot = sl.wiring.outputSlotIndices[o];
+          if (outSlot >= 0 && outSlot < totalOutputSlots &&
+              slotLastConsumerStep[outSlot] > slotLastConsumerStep[srcSlot]) {
+            slotLastConsumerStep[srcSlot] = slotLastConsumerStep[outSlot];
+          }
+        }
+      }
+    }
+  }
 
   plan->releaseAtStep_ = new int*[numSteps];
   plan->releaseAtStepCounts_ = new int[numSteps]();

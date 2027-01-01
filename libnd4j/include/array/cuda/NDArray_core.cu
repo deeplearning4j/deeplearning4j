@@ -165,8 +165,12 @@ void NDArray::preparePrimaryUse(const std::vector<NDArray*>& writeList,
 
 void NDArray::registerPrimaryUse(const std::vector<NDArray*>& writeList,
                                  const std::vector<NDArray*>& readList) {
-  for (const auto& p : readList)
-    if (p != nullptr) p->tickReadHost();
+  for (const auto& p : readList) {
+    // Do not mark a device-only buffer host-actual when preparePrimaryUse skipped D2H
+    // (e.g. during CUDA graph capture or DSP composite replay with tl_dspReplayActive);
+    // calling tickReadHost() would falsely set isActualOnHostSide()=true on stale host bytes.
+    if (p != nullptr && (!p->isActualOnDeviceSide() || p->isActualOnHostSide())) p->tickReadHost();
+  }
 
   for (const auto& p : writeList)
     if (p != nullptr) p->tickWriteHost();

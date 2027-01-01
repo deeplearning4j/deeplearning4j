@@ -3086,6 +3086,7 @@ NativeDynamicShapePlan::~NativeDynamicShapePlan() {
   // Free slot arrays. Only delete arrays that the plan created (in
   // planOwnedArrays_). Arrays from external inputs or model variables are NOT
   // plan-owned and must survive.
+  clearParallelMatmulCache();
   DSP_DIAG(MEMORY, "~NativeDynamicShapePlan: freeing outputSlots_ (%d slots, %zu plan-owned)",
            totalOutputSlots_, planOwnedArrays_.size());
   DSP_DTOR_PHASE("PHASE-OUTSLOTS-BEGIN");
@@ -15642,6 +15643,7 @@ int NativeDynamicShapePlan::releaseGpuIntermediates() {
   // slot-by-slot with every member warm.
   batchedGemmGroups_.clear();
   slotToBatchedGemmGroup_.clear();
+  clearParallelMatmulCache();
 
   // ── Buffer coloring: eject before teardown ─────────────────────────────
   // Undo coloring so each slot gets its own buffer before the deletion loop.

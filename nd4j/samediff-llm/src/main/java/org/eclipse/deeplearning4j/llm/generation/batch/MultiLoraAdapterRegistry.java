@@ -30,11 +30,15 @@ import org.nd4j.shade.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -169,6 +173,40 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
         }
     }
 
+    /**
+     * Cached horizontally-concatenated LoRA-A matrix for a shared-input projection group
+     * (e.g. {@code attn_q/k/v} or {@code ffn_gate/up}), deduplicating identical {@code loraA}
+     * references so {@code X @ A_group} runs in a single shrink GEMM (Strata PR #12839).
+     */
+    @Getter
+    public static final class GroupedLoraA implements AutoCloseable {
+        private final INDArray concatenatedA;
+        private final boolean ownsConcatenatedA;
+        private final Map<String, int[]> columnRanges;
+        private final int uniqueMatrixCount;
+
+        GroupedLoraA(INDArray concatenatedA,
+                     boolean ownsConcatenatedA,
+                     Map<String, int[]> columnRanges,
+                     int uniqueMatrixCount) {
+            this.concatenatedA = concatenatedA;
+            this.ownsConcatenatedA = ownsConcatenatedA;
+            this.columnRanges = columnRanges;
+            this.uniqueMatrixCount = uniqueMatrixCount;
+        }
+
+        public int[] getColumnRange(String targetKey) {
+            return targetKey == null ? null : columnRanges.get(targetKey);
+        }
+
+        @Override
+        public void close() {
+            if (ownsConcatenatedA && concatenatedA != null && !concatenatedA.wasClosed()) {
+                concatenatedA.close();
+            }
+        }
+    }
+
     /** Complete named LoRA adapter bundle (LM-head / logit delta + optional per-layer projections). */
     @Getter
     public static final class LoraAdapter implements AutoCloseable {
@@ -178,6 +216,7 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
         private final LoraMatrixPair lmHeadAdapter;
         private final LoraMatrixPair logitAdapter;
         private final Map<String, LoraMatrixPair> projectionAdapters;
+        private final Map<String, GroupedLoraA> groupedACache = new ConcurrentHashMap<>();
 
         public LoraAdapter(String adapterId,
                            int rank,
@@ -227,6 +266,77 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
             return targetName == null ? null : projectionAdapters.get(targetName);
         }
 
+        /**
+         * Build or return a cached {@link GroupedLoraA} horizontally concatenating the {@code loraA}
+         * matrices for {@code targetKeys} cast to {@code dtype}. Identical {@code loraA} matrix
+         * instances within the group are deduplicated so shared-A projections execute zero redundant
+         * columns (Strata PR #12839). Caller MUST NOT close the returned {@link GroupedLoraA}.
+         */
+        public GroupedLoraA getOrBuildGroupedLoraA(List<String> targetKeys, DataType dtype) {
+            if (targetKeys == null || targetKeys.isEmpty()) {
+                return null;
+            }
+            DataType resolvedDtype = dtype;
+            if (resolvedDtype == null) {
+                for (String key : targetKeys) {
+                    LoraMatrixPair pair = projectionAdapters.get(key);
+                    if (pair != null) {
+                        resolvedDtype = pair.getLoraA().dataType();
+                        break;
+                    }
+                }
+            }
+            if (resolvedDtype == null) {
+                return null;
+            }
+            StringBuilder cacheKey = new StringBuilder(resolvedDtype.name());
+            for (String key : targetKeys) {
+                cacheKey.append('|').append(key);
+            }
+            final DataType targetDtype = resolvedDtype;
+            return groupedACache.computeIfAbsent(cacheKey.toString(), k -> {
+                List<INDArray> uniqueMats = new ArrayList<>(targetKeys.size());
+                IdentityHashMap<INDArray, int[]> rangeByMatrix = new IdentityHashMap<>();
+                Map<String, int[]> rangesByTarget = new LinkedHashMap<>();
+                int colCursor = 0;
+                long expectedInDim = -1L;
+                for (String target : targetKeys) {
+                    LoraMatrixPair pair = projectionAdapters.get(target);
+                    if (pair == null) {
+                        continue;
+                    }
+                    INDArray aMat = pair.getLoraA(targetDtype);
+                    if (expectedInDim < 0L) {
+                        expectedInDim = aMat.size(0);
+                    } else if (aMat.size(0) != expectedInDim) {
+                        throw new IllegalArgumentException("Shared-input LoRA group input dim mismatch for target "
+                                + target + ": expected " + expectedInDim + ", got " + aMat.size(0));
+                    }
+                    int[] existingRange = rangeByMatrix.get(aMat);
+                    if (existingRange != null) {
+                        rangesByTarget.put(target, existingRange);
+                    } else {
+                        int cols = (int) aMat.size(1);
+                        int[] range = new int[]{colCursor, colCursor + cols};
+                        rangeByMatrix.put(aMat, range);
+                        rangesByTarget.put(target, range);
+                        uniqueMats.add(aMat);
+                        colCursor += cols;
+                    }
+                }
+                if (uniqueMats.isEmpty()) {
+                    return null;
+                }
+                if (uniqueMats.size() == 1) {
+                    return new GroupedLoraA(uniqueMats.get(0), false,
+                            Collections.unmodifiableMap(rangesByTarget), 1);
+                }
+                INDArray stacked = Nd4j.hstack(uniqueMats);
+                return new GroupedLoraA(stacked, true,
+                        Collections.unmodifiableMap(rangesByTarget), uniqueMats.size());
+            });
+        }
+
         public static final class Builder {
             private final String adapterId;
             private final int rank;
@@ -246,8 +356,18 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
                 return this;
             }
 
+            public Builder lmHead(INDArray loraA, INDArray loraB, float scale) {
+                this.lmHeadAdapter = new LoraMatrixPair(loraA, loraB, scale);
+                return this;
+            }
+
             public Builder logits(INDArray loraA, INDArray loraB) {
                 this.logitAdapter = new LoraMatrixPair(loraA, loraB, alpha / Math.max(1, rank));
+                return this;
+            }
+
+            public Builder logits(INDArray loraA, INDArray loraB, float scale) {
+                this.logitAdapter = new LoraMatrixPair(loraA, loraB, scale);
                 return this;
             }
 
@@ -258,6 +378,13 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
                 return this;
             }
 
+            /** Add a per-layer projection pair with explicit scale (supports heterogeneous per-layer ranks &amp; scaling). */
+            public Builder projection(String targetName, INDArray loraA, INDArray loraB, float scale) {
+                Objects.requireNonNull(targetName, "targetName");
+                this.projections.put(targetName.trim(), new LoraMatrixPair(loraA, loraB, scale));
+                return this;
+            }
+
             public LoraAdapter build() {
                 return new LoraAdapter(adapterId, rank, alpha, lmHeadAdapter, logitAdapter, projections);
             }
@@ -265,6 +392,12 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
 
         @Override
         public void close() {
+            for (GroupedLoraA grouped : groupedACache.values()) {
+                if (grouped != null) {
+                    grouped.close();
+                }
+            }
+            groupedACache.clear();
             if (lmHeadAdapter != null) {
                 lmHeadAdapter.close();
             }
@@ -308,6 +441,104 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
         Objects.requireNonNull(path, "path");
         if (adapterId == null || adapterId.isBlank()) {
             throw new IllegalArgumentException("adapterId must not be blank");
+        }
+        return loadFromDirectoryInternal(adapterId, path);
+    }
+
+    /**
+     * Load a standard llama.cpp {@code .gguf} LoRA adapter file with default scale multiplier {@code 1.0f}
+     * (Strata PR #12839 &amp; commit {@code c1a380418c}).
+     */
+    public LoraAdapter loadFromGguf(String adapterId, Path ggufPath) throws IOException {
+        return loadFromGguf(adapterId, ggufPath, 1.0f);
+    }
+
+    /**
+     * Load a standard llama.cpp {@code .gguf} LoRA adapter file ({@code *.lora_a} / {@code *.lora_b}
+     * tensors plus {@code adapter.lora.alpha} metadata), apply an optional {@code scaleMultiplier}
+     * (matching {@code --lora-scaled}), register it under {@code adapterId}, and return it.
+     *
+     * <p>Supports GGUF v2/v3 adapters encoded in {@code F32}, {@code F16}, {@code BF16}, and
+     * {@code Q8_0}, including heterogeneous per-layer ranks.</p>
+     */
+    public LoraAdapter loadFromGguf(String adapterId, Path ggufPath, float scaleMultiplier) throws IOException {
+        Objects.requireNonNull(ggufPath, "ggufPath");
+        if (adapterId == null || adapterId.isBlank()) {
+            throw new IllegalArgumentException("adapterId must not be blank");
+        }
+        if (!Files.isRegularFile(ggufPath)) {
+            throw new IOException("GGUF LoRA adapter file not found: " + ggufPath);
+        }
+
+        GgufLoraFile parsed = readGgufLoraFile(ggufPath);
+        Map<String, INDArray> aByTarget = parsed.loraATensors;
+        Map<String, INDArray> bByTarget = parsed.loraBTensors;
+        boolean success = false;
+        try {
+            int maxRank = 0;
+            for (INDArray a : aByTarget.values()) {
+                if (a != null && a.rank() == 2) {
+                    maxRank = Math.max(maxRank, (int) a.size(1));
+                }
+            }
+            if (maxRank <= 0) {
+                throw new IOException("No valid rank-2 LoRA A/B pairs found in GGUF adapter: " + ggufPath);
+            }
+            float effectiveAlpha = parsed.loraAlpha > 0.0f ? parsed.loraAlpha : (float) maxRank;
+            LoraAdapter.Builder builder = LoraAdapter.builder(adapterId, maxRank, effectiveAlpha * scaleMultiplier);
+            int paired = 0;
+            for (Map.Entry<String, INDArray> e : aByTarget.entrySet()) {
+                String target = e.getKey();
+                INDArray matA = e.getValue();
+                INDArray matB = bByTarget.remove(target);
+                if (matB == null) {
+                    if (matA != null && !matA.wasClosed()) {
+                        matA.close();
+                    }
+                    continue;
+                }
+                int pairRank = (int) matA.size(1);
+                float pairScale = (effectiveAlpha / Math.max(1, pairRank)) * scaleMultiplier;
+                if ("lm_head".equals(target)) {
+                    builder.lmHead(matA, matB, pairScale);
+                } else if ("logits".equals(target)) {
+                    builder.logits(matA, matB, pairScale);
+                } else {
+                    builder.projection(target, matA, matB, pairScale);
+                }
+                paired++;
+            }
+            for (INDArray leftoverB : bByTarget.values()) {
+                if (leftoverB != null && !leftoverB.wasClosed()) {
+                    leftoverB.close();
+                }
+            }
+            if (paired == 0) {
+                throw new IOException("No matched LoRA A/B pairs found in GGUF adapter: " + ggufPath);
+            }
+            LoraAdapter adapter = builder.build();
+            register(adapter);
+            success = true;
+            return adapter;
+        } finally {
+            if (!success) {
+                for (INDArray t : aByTarget.values()) {
+                    if (t != null && !t.wasClosed()) {
+                        t.close();
+                    }
+                }
+                for (INDArray t : bByTarget.values()) {
+                    if (t != null && !t.wasClosed()) {
+                        t.close();
+                    }
+                }
+            }
+        }
+    }
+
+    private LoraAdapter loadFromDirectoryInternal(String adapterId, Path path) throws IOException {
+        if (Files.isRegularFile(path) && path.getFileName().toString().toLowerCase().endsWith(".gguf")) {
+            return loadFromGguf(adapterId, path, 1.0f);
         }
         Path safetensorsPath;
         Path configPath = null;
@@ -540,6 +771,375 @@ public final class MultiLoraAdapterRegistry implements AutoCloseable {
             return out;
         }
         throw new IOException("Unsupported safetensors LoRA dtype: " + dtype + " (supported: F32, F16, BF16)");
+    }
+
+    private static final int GGUF_MAGIC = 0x46554747;
+    private static final int GGUF_TYPE_UINT8 = 0;
+    private static final int GGUF_TYPE_INT8 = 1;
+    private static final int GGUF_TYPE_UINT16 = 2;
+    private static final int GGUF_TYPE_INT16 = 3;
+    private static final int GGUF_TYPE_UINT32 = 4;
+    private static final int GGUF_TYPE_INT32 = 5;
+    private static final int GGUF_TYPE_FLOAT32 = 6;
+    private static final int GGUF_TYPE_BOOL = 7;
+    private static final int GGUF_TYPE_STRING = 8;
+    private static final int GGUF_TYPE_ARRAY = 9;
+    private static final int GGUF_TYPE_UINT64 = 10;
+    private static final int GGUF_TYPE_INT64 = 11;
+    private static final int GGUF_TYPE_FLOAT64 = 12;
+
+    private static final int GGML_TYPE_F32 = 0;
+    private static final int GGML_TYPE_F16 = 1;
+    private static final int GGML_TYPE_Q8_0 = 8;
+    private static final int GGML_TYPE_BF16 = 30;
+
+    private static final class GgufLoraFile {
+        final float loraAlpha;
+        final Map<String, INDArray> loraATensors;
+        final Map<String, INDArray> loraBTensors;
+
+        GgufLoraFile(float loraAlpha, Map<String, INDArray> loraATensors, Map<String, INDArray> loraBTensors) {
+            this.loraAlpha = loraAlpha;
+            this.loraATensors = loraATensors;
+            this.loraBTensors = loraBTensors;
+        }
+    }
+
+    private static final class GgufTensorDesc {
+        final String name;
+        final long[] dims;
+        final int ggmlType;
+        final long offset;
+
+        GgufTensorDesc(String name, long[] dims, int ggmlType, long offset) {
+            this.name = name;
+            this.dims = dims;
+            this.ggmlType = ggmlType;
+            this.offset = offset;
+        }
+    }
+
+    private static final class ChannelCursor {
+        private final FileChannel ch;
+        private long pos = 0L;
+        private final ByteBuffer scratch = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+
+        ChannelCursor(FileChannel ch) {
+            this.ch = ch;
+        }
+
+        long position() {
+            return pos;
+        }
+
+        void skip(long bytes) throws IOException {
+            if (bytes < 0L) {
+                throw new IOException("Negative GGUF skip: " + bytes);
+            }
+            pos += bytes;
+        }
+
+        void readFully(byte[] dst) throws IOException {
+            ByteBuffer bb = ByteBuffer.wrap(dst);
+            while (bb.hasRemaining()) {
+                int n = ch.read(bb, pos);
+                if (n < 0) {
+                    throw new IOException("Unexpected EOF in GGUF adapter at offset " + pos);
+                }
+                pos += n;
+            }
+        }
+
+        private ByteBuffer readExact(int count) throws IOException {
+            scratch.clear();
+            scratch.limit(count);
+            while (scratch.hasRemaining()) {
+                int n = ch.read(scratch, pos);
+                if (n < 0) {
+                    throw new IOException("Unexpected EOF in GGUF adapter at offset " + pos);
+                }
+                pos += n;
+            }
+            scratch.flip();
+            return scratch;
+        }
+
+        int readUInt8() throws IOException {
+            return readExact(1).get() & 0xFF;
+        }
+
+        short readInt16() throws IOException {
+            return readExact(2).getShort();
+        }
+
+        int readInt32() throws IOException {
+            return readExact(4).getInt();
+        }
+
+        long readInt64() throws IOException {
+            return readExact(8).getLong();
+        }
+
+        float readFloat32() throws IOException {
+            return readExact(4).getFloat();
+        }
+
+        double readFloat64() throws IOException {
+            return readExact(8).getDouble();
+        }
+
+        String readString() throws IOException {
+            long len = readInt64();
+            if (len < 0L || len > 16L * 1024L * 1024L) {
+                throw new IOException("Invalid GGUF string length: " + len);
+            }
+            byte[] bytes = new byte[(int) len];
+            readFully(bytes);
+            return new String(bytes, StandardCharsets.UTF_8);
+        }
+
+        void readFullyAt(byte[] dst, long fileOffset) throws IOException {
+            ByteBuffer bb = ByteBuffer.wrap(dst);
+            long p = fileOffset;
+            while (bb.hasRemaining()) {
+                int n = ch.read(bb, p);
+                if (n < 0) {
+                    throw new IOException("Unexpected EOF in GGUF tensor payload at offset " + p);
+                }
+                p += n;
+            }
+        }
+    }
+
+    private static GgufLoraFile readGgufLoraFile(Path ggufPath) throws IOException {
+        Map<String, INDArray> aByTarget = new LinkedHashMap<>();
+        Map<String, INDArray> bByTarget = new LinkedHashMap<>();
+        boolean success = false;
+        try (FileChannel ch = FileChannel.open(ggufPath, StandardOpenOption.READ)) {
+            ChannelCursor cursor = new ChannelCursor(ch);
+            int magic = cursor.readInt32();
+            if (magic != GGUF_MAGIC) {
+                throw new IOException("Invalid GGUF magic in LoRA adapter: 0x" + Integer.toHexString(magic));
+            }
+            int version = cursor.readInt32();
+            if (version < 2 || version > 3) {
+                throw new IOException("Unsupported GGUF version in LoRA adapter: " + version);
+            }
+            long tensorCount = cursor.readInt64();
+            long kvCount = cursor.readInt64();
+            if (tensorCount < 0L || tensorCount > 1_000_000L || kvCount < 0L || kvCount > 1_000_000L) {
+                throw new IOException("Invalid GGUF header counts: tensors=" + tensorCount + " kv=" + kvCount);
+            }
+
+            float loraAlpha = 0.0f;
+            long alignment = 32L;
+            for (long i = 0; i < kvCount; i++) {
+                String key = cursor.readString();
+                int valueType = cursor.readInt32();
+                Object val = readGgufMetadataValue(cursor, valueType);
+                if ("adapter.lora.alpha".equals(key) && val instanceof Number) {
+                    loraAlpha = ((Number) val).floatValue();
+                } else if ("general.alignment".equals(key) && val instanceof Number) {
+                    long candidate = ((Number) val).longValue();
+                    if (candidate > 0L) {
+                        alignment = candidate;
+                    }
+                }
+            }
+
+            List<GgufTensorDesc> descs = new ArrayList<>((int) tensorCount);
+            for (long i = 0; i < tensorCount; i++) {
+                String name = cursor.readString();
+                int nDims = cursor.readInt32();
+                if (nDims < 1 || nDims > 4) {
+                    throw new IOException("Invalid GGUF tensor rank " + nDims + " for " + name);
+                }
+                long[] rawDims = new long[nDims];
+                for (int d = 0; d < nDims; d++) {
+                    rawDims[d] = cursor.readInt64();
+                }
+                int end = nDims;
+                while (end > 2 && rawDims[end - 1] == 1L) {
+                    end--;
+                }
+                long[] dims = end == nDims ? rawDims : Arrays.copyOf(rawDims, end);
+                int ggmlType = cursor.readInt32();
+                long offset = cursor.readInt64();
+                descs.add(new GgufTensorDesc(name, dims, ggmlType, offset));
+            }
+
+            long headerEnd = cursor.position();
+            long rem = headerEnd % alignment;
+            long dataOffset = rem == 0L ? headerEnd : headerEnd + (alignment - rem);
+
+            for (GgufTensorDesc desc : descs) {
+                String lower = desc.name.toLowerCase();
+                boolean isA = lower.endsWith(".lora_a") || lower.endsWith("_lora_a");
+                boolean isB = lower.endsWith(".lora_b") || lower.endsWith("_lora_b");
+                if (!isA && !isB) {
+                    continue;
+                }
+                if (desc.dims.length != 2) {
+                    throw new IOException("Expected rank-2 LoRA tensor in GGUF for " + desc.name
+                            + ", got rank " + desc.dims.length);
+                }
+                // GGML column-major dims [ne0, ne1] correspond to row-major [ne1, ne0] in file bytes:
+                //   lora_a: ne0 = inDim, ne1 = rank -> row-major [rank, inDim] -> transpose -> [inDim, rank]
+                //   lora_b: ne0 = rank, ne1 = outDim -> row-major [outDim, rank] -> transpose -> [rank, outDim]
+                long ne0 = desc.dims[0];
+                long ne1 = desc.dims[1];
+                int numel = Math.toIntExact(Math.multiplyExact(ne0, ne1));
+                float[] decoded = readGgufTensorFloats(cursor, dataOffset + desc.offset, desc.ggmlType, numel);
+                INDArray rowMajor = Nd4j.create(decoded, new long[]{ne1, ne0}, 'c');
+                INDArray transposed = rowMajor.transpose().dup('c');
+                rowMajor.close();
+                String target = normalizeGgufLoraTargetName(desc.name);
+                if (isA) {
+                    aByTarget.put(target, transposed);
+                } else {
+                    bByTarget.put(target, transposed);
+                }
+            }
+            success = true;
+            return new GgufLoraFile(loraAlpha, aByTarget, bByTarget);
+        } finally {
+            if (!success) {
+                for (INDArray t : aByTarget.values()) {
+                    if (t != null && !t.wasClosed()) {
+                        t.close();
+                    }
+                }
+                for (INDArray t : bByTarget.values()) {
+                    if (t != null && !t.wasClosed()) {
+                        t.close();
+                    }
+                }
+            }
+        }
+    }
+
+    private static Object readGgufMetadataValue(ChannelCursor cursor, int valueType) throws IOException {
+        switch (valueType) {
+            case GGUF_TYPE_UINT8:
+            case GGUF_TYPE_INT8:
+            case GGUF_TYPE_BOOL:
+                return cursor.readUInt8();
+            case GGUF_TYPE_UINT16:
+            case GGUF_TYPE_INT16:
+                return (int) cursor.readInt16();
+            case GGUF_TYPE_UINT32:
+            case GGUF_TYPE_INT32:
+                return cursor.readInt32();
+            case GGUF_TYPE_FLOAT32:
+                return cursor.readFloat32();
+            case GGUF_TYPE_UINT64:
+            case GGUF_TYPE_INT64:
+                return cursor.readInt64();
+            case GGUF_TYPE_FLOAT64:
+                return cursor.readFloat64();
+            case GGUF_TYPE_STRING:
+                return cursor.readString();
+            case GGUF_TYPE_ARRAY: {
+                int elemType = cursor.readInt32();
+                long count = cursor.readInt64();
+                if (count < 0L || count > 10_000_000L) {
+                    throw new IOException("Invalid GGUF array count: " + count);
+                }
+                int fixedSize = fixedGgufScalarBytes(elemType);
+                if (fixedSize > 0) {
+                    cursor.skip(Math.multiplyExact(count, (long) fixedSize));
+                } else {
+                    for (long i = 0; i < count; i++) {
+                        readGgufMetadataValue(cursor, elemType);
+                    }
+                }
+                return null;
+            }
+            default:
+                throw new IOException("Unsupported GGUF metadata value type: " + valueType);
+        }
+    }
+
+    private static int fixedGgufScalarBytes(int valueType) {
+        switch (valueType) {
+            case GGUF_TYPE_UINT8:
+            case GGUF_TYPE_INT8:
+            case GGUF_TYPE_BOOL:
+                return 1;
+            case GGUF_TYPE_UINT16:
+            case GGUF_TYPE_INT16:
+                return 2;
+            case GGUF_TYPE_UINT32:
+            case GGUF_TYPE_INT32:
+            case GGUF_TYPE_FLOAT32:
+                return 4;
+            case GGUF_TYPE_UINT64:
+            case GGUF_TYPE_INT64:
+            case GGUF_TYPE_FLOAT64:
+                return 8;
+            default:
+                return -1;
+        }
+    }
+
+    private static float[] readGgufTensorFloats(ChannelCursor cursor, long fileOffset, int ggmlType, int numel)
+            throws IOException {
+        if (ggmlType == GGML_TYPE_F32) {
+            byte[] raw = new byte[Math.multiplyExact(numel, 4)];
+            cursor.readFullyAt(raw, fileOffset);
+            return decodeSafeTensorFloats(raw, 0, raw.length, "F32", numel);
+        }
+        if (ggmlType == GGML_TYPE_F16) {
+            byte[] raw = new byte[Math.multiplyExact(numel, 2)];
+            cursor.readFullyAt(raw, fileOffset);
+            return decodeSafeTensorFloats(raw, 0, raw.length, "F16", numel);
+        }
+        if (ggmlType == GGML_TYPE_BF16) {
+            byte[] raw = new byte[Math.multiplyExact(numel, 2)];
+            cursor.readFullyAt(raw, fileOffset);
+            return decodeSafeTensorFloats(raw, 0, raw.length, "BF16", numel);
+        }
+        if (ggmlType == GGML_TYPE_Q8_0) {
+            if (numel % 32 != 0) {
+                throw new IOException("Q8_0 LoRA tensor element count must be divisible by 32, got " + numel);
+            }
+            int blocks = numel / 32;
+            byte[] raw = new byte[Math.multiplyExact(blocks, 34)];
+            cursor.readFullyAt(raw, fileOffset);
+            ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+            float[] out = new float[numel];
+            for (int b = 0; b < blocks; b++) {
+                float scale = halfToFloat(bb.getShort() & 0xFFFF);
+                int base = b * 32;
+                for (int j = 0; j < 32; j++) {
+                    out[base + j] = bb.get() * scale;
+                }
+            }
+            return out;
+        }
+        throw new IOException("Unsupported GGUF LoRA tensor type: " + ggmlType + " (supported: F32, F16, BF16, Q8_0)");
+    }
+
+    private static String normalizeGgufLoraTargetName(String raw) {
+        String s = raw;
+        String lower = s.toLowerCase();
+        if (lower.endsWith(".lora_a") || lower.endsWith(".lora_b")
+                || lower.endsWith("_lora_a") || lower.endsWith("_lora_b")) {
+            s = s.substring(0, s.length() - 7);
+        }
+        if (s.endsWith(".weight")) {
+            s = s.substring(0, s.length() - ".weight".length());
+        }
+        if ("output".equals(s) || "lm_head".equals(s) || s.endsWith(".lm_head")) {
+            return "lm_head";
+        }
+        if ("logits".equals(s) || s.endsWith(".logits")) {
+            return "logits";
+        }
+        if (s.startsWith("blk.") || s.startsWith("token_embd")) {
+            return s;
+        }
+        return normalizePeftTargetName(s);
     }
 
     private static float halfToFloat(int hbits) {

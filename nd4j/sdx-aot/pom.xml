@@ -50,9 +50,15 @@
         <maven.compiler.target>17</maven.compiler.target>
         <graalvm.sdk.version>24.1.1</graalvm.sdk.version>
         <native.maven.plugin.version>0.10.6</native.maven.plugin.version>
-        <!-- Backend variant the images link against; the cuda profile flips both. -->
+        <!-- Backend variant the images link against; -Pcuda and -Pvulkan flip both. -->
         <sdx.aot.variant>cpu</sdx.aot.variant>
+        <sdx.aot.cuda.version>12.9</sdx.aot.cuda.version>
         <sdx.aot.backend.artifactId>nd4j-native</sdx.aot.backend.artifactId>
+        <!-- OS-specific GraalVM linker/compiler overrides populated by OS-activated profiles. -->
+        <sdx.aot.ccompiler.arg>-H:+JNI</sdx.aot.ccompiler.arg>
+        <sdx.aot.shared.linker.arg>-H:+JNI</sdx.aot.shared.linker.arg>
+        <!-- Optimization level: -O2 for production (default); override -Dsdx.aot.opt.arg=-Ob for fast dev builds. -->
+        <sdx.aot.opt.arg>-O2</sdx.aot.opt.arg>
         <!-- Optimized-math spin: the repo-wide javacpp.platform.extension convention
              (leading-dash composites like -avx2, -onednn-avx2, -armcompute, -cudnn).
              The backend classifier jar for that spin must exist in the repo — CI's
@@ -341,6 +347,13 @@
                                     <skip>${sdx.aot.skip.shared}</skip>
                                     <imageName>libsdx_llm</imageName>
                                     <sharedLibrary>true</sharedLibrary>
+                                    <buildArgs combine.children="append">
+                                        <!-- OS-specific export allowlist (GNU ld wrapper on Linux,
+                                             -exported_symbols_list on macOS) so libsdx_llm hides
+                                             graal_*/JNI_*/__svm_* and coexists with other GraalVM
+                                             native-image libraries in the same process. -->
+                                        <buildArg>${sdx.aot.shared.linker.arg}</buildArg>
+                                    </buildArgs>
                                 </configuration>
                             </execution>
                         </executions>
@@ -353,21 +366,15 @@
                                  not apply); native binaries are side-loaded, so EXCLUDE
                                  them here (CLI-arg channel beats jar resource-configs). -->
                             <buildArgs>
+                                <buildArg>${sdx.aot.opt.arg}</buildArg>
+                                <buildArg>-Dorg.bytedeco.javacpp.platform=${javacpp.platform}</buildArg>
+                                <buildArg>${sdx.aot.ccompiler.arg}</buildArg>
                                 <buildArg>-H:ExcludeResources=.*\.so$</buildArg>
                                 <buildArg>-H:ExcludeResources=.*\.so\..*</buildArg>
                                 <buildArg>-H:ExcludeResources=.*\.dylib$</buildArg>
                                 <buildArg>-H:ExcludeResources=.*\.dll$</buildArg>
                                 <buildArg>-H:ExcludeResources=.*\.a$</buildArg>
                                 <buildArg>-H:ExcludeResources=.*\.lib$</buildArg>
-                                <!-- Export-allowlist: inject the ld wrapper that strips
-                                     GraalVM's anonymous version script and substitutes
-                                     sdx_exports.lds (SDX_LLM_1 { global: sdx*; local: *; }).
-                                     This hides graal_*, JNI_*, __svm_* from .dynsym so that
-                                     libsdx_llm.so can be RTLD_LOCAL-loaded alongside other
-                                     GraalVM native-image libraries (e.g. libkompile_reasoning.so)
-                                     without symbol-collision ExceptionInInitializerErrors.
-                                     See nd4j/sdx-aot/src/main/linker/ld for details. -->
-                                <buildArg>-H:NativeLinkerOption=-B${project.basedir}/src/main/linker</buildArg>
                             </buildArgs>
                         </configuration>
                     </plugin>
@@ -528,18 +535,27 @@
         </profile>
 
         <!-- CUDA variant: same id as the repo-wide cuda profile so `-Pnative -Pcuda`
-             composes the way every other module in this build understands. -->
+             composes the way every other module in this build understands.
+             Override CUDA major.minor via -Dsdx.aot.cuda.version=13.5 etc. -->
         <profile>
             <id>cuda</id>
             <properties>
                 <sdx.aot.variant>cuda</sdx.aot.variant>
-                <sdx.aot.backend.artifactId>nd4j-cuda-12.9</sdx.aot.backend.artifactId>
+                <sdx.aot.backend.artifactId>nd4j-cuda-${sdx.aot.cuda.version}</sdx.aot.backend.artifactId>
             </properties>
         </profile>
 
-        <!-- Toolchain for the image link, following the javacpp.platform.compiler
-             convention used across nd4j-backend-impls / tokenizers-native. Linux-only:
-             native-image on macOS/Windows uses its own default toolchain discovery.
+        <!-- Vulkan variant: `-Pnative -Pvulkan` builds desktop sdx-llm / libsdx_llm
+             against nd4j-vulkan (cross-vendor GPU compute over SPIR-V). -->
+        <profile>
+            <id>vulkan</id>
+            <properties>
+                <sdx.aot.variant>vulkan</sdx.aot.variant>
+                <sdx.aot.backend.artifactId>nd4j-vulkan</sdx.aot.backend.artifactId>
+            </properties>
+        </profile>
+
+        <!-- Toolchain and GNU ld export-allowlist for Linux native-image builds.
              IMPORTANT: this must be a distro toolchain — a homebrew/linuxbrew gcc embeds
              the brew dynamic linker as ELF interpreter, whose ld.so.cache cannot see
              /usr/lib64 (the CUDA driver then cannot dlopen libnvidia-ptxjitcompiler.so.1,
@@ -555,20 +571,23 @@
             </activation>
             <properties>
                 <javacpp.platform.compiler>/usr/bin/gcc</javacpp.platform.compiler>
+                <sdx.aot.ccompiler.arg>-H:CCompilerPath=${javacpp.platform.compiler}</sdx.aot.ccompiler.arg>
+                <sdx.aot.shared.linker.arg>-H:NativeLinkerOption=-B${project.basedir}/src/main/linker</sdx.aot.shared.linker.arg>
             </properties>
-            <build>
-                <plugins>
-                    <plugin>
-                        <groupId>org.graalvm.buildtools</groupId>
-                        <artifactId>native-maven-plugin</artifactId>
-                        <configuration>
-                            <buildArgs combine.children="append">
-                                <buildArg>-H:CCompilerPath=${javacpp.platform.compiler}</buildArg>
-                            </buildArgs>
-                        </configuration>
-                    </plugin>
-                </plugins>
-            </build>
+        </profile>
+
+        <!-- macOS Apple ld64 export allowlist so libsdx_llm.dylib hides graal_*/JNI_*
+             and coexists with other GraalVM shared libraries in one process. -->
+        <profile>
+            <id>native-macos-linker</id>
+            <activation>
+                <os>
+                    <family>mac</family>
+                </os>
+            </activation>
+            <properties>
+                <sdx.aot.shared.linker.arg>-H:NativeLinkerOption=-Wl,-exported_symbols_list,${project.basedir}/src/main/ios/sdx_ios_exports.txt</sdx.aot.shared.linker.arg>
+            </properties>
         </profile>
     </profiles>
 

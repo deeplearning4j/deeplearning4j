@@ -508,6 +508,7 @@ pub struct ExecutionReport {
     pub num_buffer_copies: usize,
     pub total_weight_bytes_streamed: u64,
     pub num_physical_buffers: usize,
+    pub num_unique_bind_groups: usize,
 }
 
 struct CompiledPipeline {
@@ -519,7 +520,23 @@ struct CompiledPipeline {
 struct PreparedDispatch {
     shader_id: u32,
     workgroups: [u32; 3],
-    bind_group: wgpu::BindGroup,
+    bind_group_idx: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BindGroupEntryKey {
+    binding: u32,
+    /// 0 = physical_buffers[index], 1 = alias_scratch_buffers[index], 2 = shape_table_buffers[step_idx]
+    kind: u8,
+    index: usize,
+    offset: u64,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BindGroupCacheKey {
+    shader_id: u32,
+    entries: Vec<BindGroupEntryKey>,
 }
 
 enum PreparedOp {
@@ -555,6 +572,7 @@ struct PreparedBatch {
 
 struct PreparedExecution {
     batches: Vec<PreparedBatch>,
+    bind_groups: Vec<wgpu::BindGroup>,
     alias_scratch_buffers: Vec<wgpu::Buffer>,
     num_gpu_dispatches: usize,
     num_compute_passes: usize,
@@ -673,8 +691,10 @@ fn prepare_execution(
         alias_scratch_buffers.push(buf);
     }
 
-    // Pass 2: pre-build all BindGroups and split compute passes & submit batches.
+    // Pass 2: pre-build and deduplicate BindGroups (TVM PR #20428) and split compute passes & submit batches.
     let mut batches: Vec<PreparedBatch> = Vec::new();
+    let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+    let mut bind_group_cache: HashMap<BindGroupCacheKey, usize> = HashMap::new();
     let mut current_ops: Vec<PreparedOp> = Vec::new();
     let mut pending_dispatches: Vec<PreparedDispatch> = Vec::new();
     let mut pass_ro_buffers: HashSet<usize> = HashSet::new();
@@ -777,8 +797,16 @@ fn prepare_execution(
 
                 let mut bg_entries: Vec<wgpu::BindGroupEntry<'_>> =
                     Vec::with_capacity(resolved.len() + 1);
+                let mut cache_entries = Vec::with_capacity(resolved.len() + 1);
                 for (ri, r) in resolved.iter().enumerate() {
                     if let Some(&slot) = scratch_overrides.get(&ri) {
+                        cache_entries.push(BindGroupEntryKey {
+                            binding: r.binding,
+                            kind: 1,
+                            index: slot,
+                            offset: 0,
+                            size: r.size.map(|s| s.get()),
+                        });
                         bg_entries.push(wgpu::BindGroupEntry {
                             binding: r.binding,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -788,6 +816,13 @@ fn prepare_execution(
                             }),
                         });
                     } else {
+                        cache_entries.push(BindGroupEntryKey {
+                            binding: r.binding,
+                            kind: 0,
+                            index: r.phys_idx,
+                            offset: r.offset,
+                            size: r.size.map(|s| s.get()),
+                        });
                         bg_entries.push(wgpu::BindGroupEntry {
                             binding: r.binding,
                             resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -800,6 +835,13 @@ fn prepare_execution(
                 }
                 if *shape_table_binding != SDWP_NO_BINDING {
                     if let Some(st_buf) = shape_table_buffers.get(&step_idx) {
+                        cache_entries.push(BindGroupEntryKey {
+                            binding: *shape_table_binding,
+                            kind: 2,
+                            index: step_idx,
+                            offset: 0,
+                            size: None,
+                        });
                         bg_entries.push(wgpu::BindGroupEntry {
                             binding: *shape_table_binding,
                             resource: st_buf.as_entire_binding(),
@@ -807,15 +849,27 @@ fn prepare_execution(
                     }
                 }
 
-                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(&format!("bg_step_{step_idx}")),
-                    layout: &compiled.bind_group_layout,
-                    entries: &bg_entries,
-                });
+                let cache_key = BindGroupCacheKey {
+                    shader_id: *shader_id,
+                    entries: cache_entries,
+                };
+                let bind_group_idx = if let Some(&existing_idx) = bind_group_cache.get(&cache_key) {
+                    existing_idx
+                } else {
+                    let idx = bind_groups.len();
+                    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(&format!("bg_cached_{idx}")),
+                        layout: &compiled.bind_group_layout,
+                        entries: &bg_entries,
+                    });
+                    bind_groups.push(bind_group);
+                    bind_group_cache.insert(cache_key, idx);
+                    idx
+                };
                 pending_dispatches.push(PreparedDispatch {
                     shader_id: *shader_id,
                     workgroups: *workgroups,
-                    bind_group,
+                    bind_group_idx,
                 });
                 num_gpu_dispatches += 1;
                 dispatches_in_submit += 1;
@@ -908,6 +962,7 @@ fn prepare_execution(
 
     Ok(PreparedExecution {
         batches,
+        bind_groups,
         alias_scratch_buffers,
         num_gpu_dispatches,
         num_compute_passes,
@@ -982,10 +1037,19 @@ fn run_hoisted_init_steps(
                         label: Some("sdx_hoisted_init_pass"),
                         timestamp_writes: None,
                     });
+                    let mut last_shader_id: Option<u32> = None;
+                    let mut last_bind_group_idx: Option<usize> = None;
                     for d in dispatches {
-                        let compiled = &pipelines[&d.shader_id];
-                        pass.set_pipeline(&compiled.pipeline);
-                        pass.set_bind_group(0, &d.bind_group, &[]);
+                        if last_shader_id != Some(d.shader_id) {
+                            let compiled = &pipelines[&d.shader_id];
+                            pass.set_pipeline(&compiled.pipeline);
+                            last_shader_id = Some(d.shader_id);
+                            last_bind_group_idx = None;
+                        }
+                        if last_bind_group_idx != Some(d.bind_group_idx) {
+                            pass.set_bind_group(0, &init_prepared.bind_groups[d.bind_group_idx], &[]);
+                            last_bind_group_idx = Some(d.bind_group_idx);
+                        }
                         pass.dispatch_workgroups(
                             d.workgroups[0],
                             d.workgroups[1],
@@ -1102,6 +1166,9 @@ pub struct WebGpuExecutor {
     sync_fence_staging: std::sync::Mutex<Option<wgpu::Buffer>>,
     /// First `run()` validates every submit batch with explicit WebGPU error scopes.
     verified_first_run: AtomicBool,
+    /// Last-written uniform bytes keyed by `(dst_phys_idx, dst_offset)` to skip unchanged
+    /// `queue.write_buffer` uploads across repeated steps/runs (TVM PR #20429).
+    uniform_cache: std::sync::Mutex<HashMap<(usize, u64), Vec<u8>>>,
 }
 
 fn translate_shader_source(
@@ -1437,6 +1504,7 @@ impl WebGpuExecutor {
             sync_fence_src,
             sync_fence_staging: std::sync::Mutex::new(None),
             verified_first_run: AtomicBool::new(false),
+            uniform_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1794,6 +1862,7 @@ impl WebGpuExecutor {
             sync_fence_src,
             sync_fence_staging: std::sync::Mutex::new(None),
             verified_first_run: AtomicBool::new(false),
+            uniform_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1847,6 +1916,9 @@ impl WebGpuExecutor {
             .ok_or_else(|| ExecutorError::Runtime(format!("invalid buffer id {buf_id}")))?;
         let phys = &self.physical_buffers[phys_idx];
         let aligned = pad_to_4(bytes);
+        if let Ok(mut cache) = self.uniform_cache.lock() {
+            cache.retain(|&(p, _), _| p != phys_idx);
+        }
         self.queue.write_buffer(phys, 0, &aligned);
         Ok(())
     }
@@ -1912,10 +1984,23 @@ impl WebGpuExecutor {
                             label: Some("sdx_compute_pass"),
                             timestamp_writes: None,
                         });
+                        let mut last_shader_id: Option<u32> = None;
+                        let mut last_bind_group_idx: Option<usize> = None;
                         for d in dispatches {
-                            let compiled = &self.pipelines[&d.shader_id];
-                            cpass.set_pipeline(&compiled.pipeline);
-                            cpass.set_bind_group(0, &d.bind_group, &[]);
+                            if last_shader_id != Some(d.shader_id) {
+                                let compiled = &self.pipelines[&d.shader_id];
+                                cpass.set_pipeline(&compiled.pipeline);
+                                last_shader_id = Some(d.shader_id);
+                                last_bind_group_idx = None;
+                            }
+                            if last_bind_group_idx != Some(d.bind_group_idx) {
+                                cpass.set_bind_group(
+                                    0,
+                                    &self.prepared.bind_groups[d.bind_group_idx],
+                                    &[],
+                                );
+                                last_bind_group_idx = Some(d.bind_group_idx);
+                            }
                             cpass.dispatch_workgroups(
                                 d.workgroups[0],
                                 d.workgroups[1],
@@ -1944,6 +2029,9 @@ impl WebGpuExecutor {
                         dst_offset,
                         byte_length,
                     } => {
+                        if let Ok(mut cache) = self.uniform_cache.lock() {
+                            cache.retain(|&(p, _), _| p != *dst_phys_idx);
+                        }
                         encoder.copy_buffer_to_buffer(
                             &self.physical_buffers[*src_phys_idx],
                             *src_offset,
@@ -1957,8 +2045,24 @@ impl WebGpuExecutor {
                         dst_offset,
                         data,
                     } => {
-                        self.queue
-                            .write_buffer(&self.physical_buffers[*dst_phys_idx], *dst_offset, data);
+                        let skip = if let Ok(mut cache) = self.uniform_cache.lock() {
+                            let key = (*dst_phys_idx, *dst_offset);
+                            if cache.get(&key).map(|v| v.as_slice()) == Some(data.as_slice()) {
+                                true
+                            } else {
+                                cache.insert(key, data.clone());
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !skip {
+                            self.queue.write_buffer(
+                                &self.physical_buffers[*dst_phys_idx],
+                                *dst_offset,
+                                data,
+                            );
+                        }
                     }
                     PreparedOp::WasmKernel {
                         export_name,
@@ -2028,6 +2132,7 @@ impl WebGpuExecutor {
             num_buffer_copies: self.prepared.num_buffer_copies + loopbacks.len(),
             total_weight_bytes_streamed: self.total_weight_bytes_streamed,
             num_physical_buffers: self.physical_buffers.len(),
+            num_unique_bind_groups: self.prepared.bind_groups.len(),
         })
     }
 

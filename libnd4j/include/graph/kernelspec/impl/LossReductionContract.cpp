@@ -22,6 +22,7 @@
 #include <graph/kernelspec/FmaSumContraction.h>
 #include <graph/kernelspec/Fp8LegalizedCall.h>
 #include <graph/kernelspec/KernelExprMath.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <graph/kernelspec/LossReductionContract.h>
 #include <graph/kernelspec/MatmulContract.h>
 #include <graph/kernelspec/impl/KernelSpecBuiltinRegistration.h>
@@ -612,7 +613,10 @@ LossReductionProgram lossReductionProgramOf(const LossReductionContract& contrac
     program.error = "contract has no row-authored loss element program";
     return program;
   }
-  const LossElementProgram element = contract.row->lossReductionAuthored.build();
+  const LossElementProgram element =
+      (contract.row->lossReductionAuthored.build == &sideLoadedLossElementProgramSentinel)
+          ? resolveSideLoadedLossElementProgram(*contract.row)
+          : contract.row->lossReductionAuthored.build();
   if (!element.ok()) {
     program.error = element.error;
     return program;

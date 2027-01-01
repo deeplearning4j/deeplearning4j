@@ -826,6 +826,103 @@ public class TestFusedGQADecodeKernel {
         }
     }
 
+    @Test
+    @DisplayName("GQA Split-KV wide-head 512 and asymmetric MLA (576, 512) / (128, 512) decode parity")
+    public void testGqaSplitKvWideHead512AndAsymmetricMlaDecode() {
+        int batch = 1;
+        int seqKV = 1024;
+        int numQHeads = 8;
+        int numKvHeads = 2;
+
+        // Covers: (1) Gemma-4 512x512 symmetric (FLOAT, BFLOAT16, DOUBLE -> widened Split-KV path),
+        // (2) DeepSeek MLA asymmetric (576, 512) and FA4 beta46 (128, 512) -> widened Split-KV path.
+        int[][] dimPairs = {
+                {512, 512},
+                {576, 512},
+                {128, 512}
+        };
+        DataType[] dtypes = {DataType.FLOAT, DataType.BFLOAT16, DataType.DOUBLE};
+
+        INDArray emptyMask = Nd4j.empty(DataType.FLOAT);
+        for (int[] dims : dimPairs) {
+            int headDim = dims[0];
+            int valueDim = dims[1];
+            for (DataType dt : dtypes) {
+                Nd4j.getRandom().setSeed(12345L + headDim * 31L + valueDim * 7L + dt.ordinal());
+                INDArray query = Nd4j.randn(DataType.FLOAT, batch, 1, numQHeads, headDim).muli(0.08).castTo(dt);
+                INDArray key = Nd4j.randn(DataType.FLOAT, batch, seqKV, numKvHeads, headDim).muli(0.08).castTo(dt);
+                INDArray value = Nd4j.randn(DataType.FLOAT, batch, seqKV, numKvHeads, valueDim).muli(0.08).castTo(dt);
+
+                INDArray output = Nd4j.exec(new DotProductAttentionV2(
+                        query, value, key,
+                        emptyMask, emptyMask,
+                        null, null, null, null,
+                        0.0, 0.0, false, false))[0];
+
+                assertArrayEquals(new long[]{batch, 1, numQHeads, valueDim}, output.shape(),
+                        "Shape mismatch for dims=(" + headDim + "," + valueDim + "), dtype=" + dt);
+
+                INDArray reference = computeReferenceAsymmetricGQA(
+                        query, key, value, batch, numQHeads, numKvHeads, headDim, valueDim, seqKV);
+
+                INDArray outF64 = output.castTo(DataType.DOUBLE);
+                double maxDiff = outF64.sub(reference).amaxNumber().doubleValue();
+                double tol = (dt == DataType.BFLOAT16) ? 1.5e-2 : 1e-3;
+                assertTrue(maxDiff < tol,
+                        "Split-KV wide/MLA mismatch for dims=(" + headDim + "," + valueDim + "), dtype=" + dt
+                                + ": maxDiff=" + maxDiff + " (tol=" + tol + ")");
+            }
+        }
+    }
+
+    /** Manual double-precision reference for asymmetric GQA/MLA decode [B, 1, numQHeads, headDim] x [B, seqKV, numKvHeads, headDim/valueDim]. */
+    private static INDArray computeReferenceAsymmetricGQA(
+            INDArray query, INDArray key, INDArray value,
+            int batch, int numQHeads, int numKvHeads, int headDim, int valueDim, int seqKV) {
+        double scale = 1.0 / Math.sqrt(headDim);
+        int headsPerKv = numQHeads / numKvHeads;
+        double[] qData = query.dup('c').castTo(DataType.DOUBLE).data().asDouble();
+        double[] kData = key.dup('c').castTo(DataType.DOUBLE).data().asDouble();
+        double[] vData = value.dup('c').castTo(DataType.DOUBLE).data().asDouble();
+        double[] outData = new double[batch * numQHeads * valueDim];
+        double[] scores = new double[seqKV];
+
+        for (int b = 0; b < batch; b++) {
+            for (int qh = 0; qh < numQHeads; qh++) {
+                int kvh = qh / headsPerKv;
+                int qBase = (b * numQHeads + qh) * headDim;
+                double maxScore = Double.NEGATIVE_INFINITY;
+                for (int s = 0; s < seqKV; s++) {
+                    int kBase = ((b * seqKV + s) * numKvHeads + kvh) * headDim;
+                    double dot = 0.0;
+                    for (int d = 0; d < headDim; d++) {
+                        dot += qData[qBase + d] * kData[kBase + d];
+                    }
+                    double sc = dot * scale;
+                    scores[s] = sc;
+                    if (sc > maxScore) {
+                        maxScore = sc;
+                    }
+                }
+                double sumExp = 0.0;
+                for (int s = 0; s < seqKV; s++) {
+                    scores[s] = Math.exp(scores[s] - maxScore);
+                    sumExp += scores[s];
+                }
+                int oBase = (b * numQHeads + qh) * valueDim;
+                for (int d = 0; d < valueDim; d++) {
+                    double acc = 0.0;
+                    for (int s = 0; s < seqKV; s++) {
+                        int vBase = ((b * seqKV + s) * numKvHeads + kvh) * valueDim;
+                        acc += (scores[s] / sumExp) * vData[vBase + d];
+                    }
+                    outData[oBase + d] = acc;
+                }
+            }
+        }
+        return Nd4j.create(outData, new long[]{batch, 1, numQHeads, valueDim}, DataType.DOUBLE);
+    }
+
     /** Exact float comparison that treats equal infinities (-Inf == -Inf for masked logits) as 0 diff. */
     private static void assertArrayExactMatchingInfinities(INDArray expected, INDArray actual, String message) {
         assertArrayEquals(expected.shape(), actual.shape(), message + ": shape mismatch");

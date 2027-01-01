@@ -26,10 +26,10 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * Defines a model type with built-in prompt templates for specific tasks.
@@ -304,30 +304,36 @@ public class ModelType {
     private static class ClassifierOutputParser implements OutputParser {
         static final ClassifierOutputParser INSTANCE = new ClassifierOutputParser();
 
-        // Common classification categories to look for
-        private static final Set<String> COMMON_CATEGORIES;
+        // Common classification categories matched on word boundaries so substrings
+        // like "no" inside "technology" or "ok" inside "cooking" do not false-match.
+        private static final Map<String, Pattern> COMMON_CATEGORY_PATTERNS;
         static {
-            Set<String> cats = new HashSet<>();
-            cats.add("positive"); cats.add("negative"); cats.add("neutral");
-            cats.add("spam"); cats.add("ham");
-            cats.add("yes"); cats.add("no");
-            cats.add("true"); cats.add("false");
-            cats.add("happy"); cats.add("sad"); cats.add("angry");
-            cats.add("good"); cats.add("bad"); cats.add("ok");
-            cats.add("high"); cats.add("medium"); cats.add("low");
-            cats.add("urgent"); cats.add("normal");
-            COMMON_CATEGORIES = Collections.unmodifiableSet(cats);
+            Map<String, Pattern> patterns = new LinkedHashMap<>();
+            String[] cats = {
+                "positive", "negative", "neutral",
+                "spam", "ham",
+                "yes", "no",
+                "true", "false",
+                "happy", "sad", "angry",
+                "good", "bad", "ok",
+                "high", "medium", "low",
+                "urgent", "normal"
+            };
+            for (String cat : cats) {
+                patterns.put(cat, Pattern.compile("\\b" + Pattern.quote(cat) + "\\b"));
+            }
+            COMMON_CATEGORY_PATTERNS = Collections.unmodifiableMap(patterns);
         }
 
         @Override
         public ParsedOutput parse(String rawOutput) {
             String cleaned = rawOutput.trim().toLowerCase();
             String category;
-            
-            // First, try to find common category keywords anywhere in the output
-            for (String cat : COMMON_CATEGORIES) {
-                if (cleaned.contains(cat)) {
-                    category = cat;
+
+            // First, try to find common category keywords as whole words in the output
+            for (Map.Entry<String, Pattern> entry : COMMON_CATEGORY_PATTERNS.entrySet()) {
+                if (entry.getValue().matcher(cleaned).find()) {
+                    category = entry.getKey();
                     Map<String, Object> metadata = new HashMap<>();
                     metadata.put("category", category);
                     metadata.put("confidence", 1.0); // Placeholder - actual confidence from model

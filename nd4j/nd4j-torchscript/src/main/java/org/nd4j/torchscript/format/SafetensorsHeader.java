@@ -29,6 +29,7 @@ import org.nd4j.torchscript.TorchScriptImportException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -58,10 +59,10 @@ public class SafetensorsHeader {
     private Map<String, Object> metadata = new HashMap<>();
 
     /**
-     * Map of tensor names to their entries
+     * Map of tensor names to their entries (preserves header order)
      */
     @Builder.Default
-    private Map<String, TensorEntry> tensors = new HashMap<>();
+    private Map<String, TensorEntry> tensors = new LinkedHashMap<>();
 
     /**
      * Represents a single tensor entry in the Safetensors header.
@@ -113,28 +114,27 @@ public class SafetensorsHeader {
     public static SafetensorsHeader parse(String json) throws TorchScriptImportException {
         try {
             Map<String, Object> rawHeader = OBJECT_MAPPER.readValue(json,
-                    new TypeReference<Map<String, Object>>() {});
+                    new TypeReference<LinkedHashMap<String, Object>>() {});
 
-            SafetensorsHeader.SafetensorsHeaderBuilder builder = SafetensorsHeader.builder();
+            SafetensorsHeaderBuilder builder = SafetensorsHeader.builder();
 
-            Map<String, Object> metadata = new HashMap<>();
-            Map<String, TensorEntry> tensors = new HashMap<>();
+            Map<String, Object> metadata = new LinkedHashMap<>();
+            Map<String, TensorEntry> tensors = new LinkedHashMap<>();
 
             for (Map.Entry<String, Object> entry : rawHeader.entrySet()) {
                 String key = entry.getKey();
 
                 if (METADATA_KEY.equals(key)) {
-                    // Parse metadata section
                     if (entry.getValue() instanceof Map) {
                         metadata = (Map<String, Object>) entry.getValue();
                     }
                 } else {
-                    // Parse tensor entry
-                    if (entry.getValue() instanceof Map) {
-                        Map<String, Object> tensorMap = (Map<String, Object>) entry.getValue();
-                        TensorEntry tensorEntry = parseTensorEntry(tensorMap);
-                        tensors.put(key, tensorEntry);
+                    if (!(entry.getValue() instanceof Map)) {
+                        throw new TorchScriptImportException("Malformed Safetensors entry for key: " + key);
                     }
+                    Map<String, Object> tensorMap = (Map<String, Object>) entry.getValue();
+                    TensorEntry tensorEntry = parseTensorEntry(key, tensorMap);
+                    tensors.put(key, tensorEntry);
                 }
             }
 
@@ -149,27 +149,47 @@ public class SafetensorsHeader {
     }
 
     @SuppressWarnings("unchecked")
-    private static TensorEntry parseTensorEntry(Map<String, Object> map) {
-        String dtype = (String) map.get("dtype");
+    private static TensorEntry parseTensorEntry(String name, Map<String, Object> map)
+            throws TorchScriptImportException {
+        Object dtypeObj = map.get("dtype");
+        if (!(dtypeObj instanceof String)) {
+            throw new TorchScriptImportException("Missing or invalid dtype for tensor: " + name);
+        }
+        String dtype = (String) dtypeObj;
 
-        // Parse shape
-        List<Number> shapeList = (List<Number>) map.get("shape");
+        Object shapeObj = map.get("shape");
+        if (!(shapeObj instanceof List)) {
+            throw new TorchScriptImportException("Missing or invalid shape for tensor: " + name);
+        }
+        List<?> shapeList = (List<?>) shapeObj;
         long[] shape = new long[shapeList.size()];
         for (int i = 0; i < shapeList.size(); i++) {
-            shape[i] = shapeList.get(i).longValue();
+            Object dim = shapeList.get(i);
+            if (!(dim instanceof Number) || ((Number) dim).longValue() < 0) {
+                throw new TorchScriptImportException("Invalid dimension in shape for tensor: " + name);
+            }
+            shape[i] = ((Number) dim).longValue();
         }
 
-        // Parse data_offsets
-        List<Number> offsetList = (List<Number>) map.get("data_offsets");
-        long[] offsets = new long[offsetList.size()];
-        for (int i = 0; i < offsetList.size(); i++) {
-            offsets[i] = offsetList.get(i).longValue();
+        Object offsetObj = map.get("data_offsets");
+        if (!(offsetObj instanceof List)) {
+            throw new TorchScriptImportException("Missing or invalid data_offsets for tensor: " + name);
+        }
+        List<?> offsetList = (List<?>) offsetObj;
+        if (offsetList.size() != 2 || !(offsetList.get(0) instanceof Number) || !(offsetList.get(1) instanceof Number)) {
+            throw new TorchScriptImportException("Invalid data_offsets for tensor: " + name);
+        }
+        long start = ((Number) offsetList.get(0)).longValue();
+        long end = ((Number) offsetList.get(1)).longValue();
+        if (start < 0 || end < start) {
+            throw new TorchScriptImportException(
+                    "Invalid data_offsets range [" + start + ", " + end + "] for tensor: " + name);
         }
 
         return TensorEntry.builder()
                 .dtype(dtype)
                 .shape(shape)
-                .dataOffsets(offsets)
+                .dataOffsets(new long[]{start, end})
                 .build();
     }
 
@@ -185,16 +205,19 @@ public class SafetensorsHeader {
         for (Map.Entry<String, TensorEntry> entry : tensors.entrySet()) {
             String name = entry.getKey();
             TensorEntry te = entry.getValue();
+            TorchScriptDataType dt = te.getDataType();
+            boolean isBuffer = name.contains("running_") || name.contains("num_batches")
+                    || (dt != null && !dt.isFloatingPoint());
 
             TorchScriptTensorInfo info = TorchScriptTensorInfo.builder()
                     .name(name)
                     .numDimensions(te.getShape().length)
                     .shape(te.getShape())
-                    .dataType(te.getDataType())
+                    .dataType(dt)
                     .dataOffset(dataOffset + te.getDataOffsets()[0])
                     .dataSize(te.getDataSize())
-                    .requiresGrad(!name.contains("running_") && !name.contains("num_batches"))
-                    .isBuffer(name.contains("running_") || name.contains("num_batches"))
+                    .requiresGrad(!isBuffer)
+                    .isBuffer(isBuffer)
                     .build();
 
             infos.add(info);

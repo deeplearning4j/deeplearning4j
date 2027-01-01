@@ -8,6 +8,9 @@
         "pattern": "sdx-classgraph-scan\\.json"
       },
       {
+        "pattern": "org/nd4j/dsp/runtime/web/.*"
+      },
+      {
         "pattern": "\\QMETA-INF/services/javax.imageio.spi.ImageInputStreamSpi\\E"
       },
       {

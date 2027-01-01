@@ -33,6 +33,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
+import java.util.regex.PatternSyntaxException;
 
 /**
  * Incremental JSON Schema {@link TextConstraint} for OpenAI-compatible {@code response_format: json_schema}
@@ -118,6 +120,11 @@ public class JsonSchemaConstraint implements TextConstraint {
         IncrementalState next = base.copy();
         next.advance(ext, 0, ext.length());
         return !next.invalid;
+    }
+
+    @Override
+    public boolean canPrunePrefix(String currentText, String prefix) {
+        return prefix != null && !prefix.isEmpty() && !canExtend(currentText, prefix);
     }
 
     @Override
@@ -553,6 +560,12 @@ public class JsonSchemaConstraint implements TextConstraint {
                 return;
             }
             if (c == '\\') {
+                if (!stringIsKey && activeScalarSchema != null
+                        && activeScalarSchema.maxLength != null
+                        && tokenBuf.codePointCount(0, tokenBuf.length()) >= activeScalarSchema.maxLength) {
+                    invalid = true;
+                    return;
+                }
                 stringEscape = true;
                 return;
             }
@@ -592,8 +605,20 @@ public class JsonSchemaConstraint implements TextConstraint {
                         && !top.schema.hasMatchingRemainingKeyPrefix(tokenBuf.toString(), top.seenKeys)) {
                     invalid = true;
                 }
-            } else if (activeScalarSchema != null && activeScalarSchema.hasStringEnumOrConst()) {
-                if (!activeScalarSchema.matchesStringEnumPrefix(tokenBuf.toString())) {
+            } else if (activeScalarSchema != null) {
+                String partial = tokenBuf.toString();
+                if (activeScalarSchema.maxLength != null
+                        && partial.codePointCount(0, partial.length()) > activeScalarSchema.maxLength) {
+                    invalid = true;
+                    return;
+                }
+                if (activeScalarSchema.hasStringPattern()
+                        && !activeScalarSchema.matchesStringPatternPrefix(partial)) {
+                    invalid = true;
+                    return;
+                }
+                if (activeScalarSchema.hasStringEnumOrConst()
+                        && !activeScalarSchema.matchesStringEnumPrefix(partial)) {
                     invalid = true;
                 }
             }
@@ -837,7 +862,7 @@ public class JsonSchemaConstraint implements TextConstraint {
     private static final class SchemaNode {
         static final SchemaNode ANY = new SchemaNode(
                 Collections.emptySet(), Collections.emptyMap(), Collections.emptySet(),
-                true, null, null, false, null);
+                true, null, null, false, null, null, null, false, null, null);
 
         final Set<String> types;
         final Map<String, SchemaNode> properties;
@@ -847,6 +872,11 @@ public class JsonSchemaConstraint implements TextConstraint {
         final List<Object> enumValues;
         final boolean hasConst;
         final Object constValue;
+        final String patternSource;
+        final Pattern compiledPattern;
+        final boolean invalidPattern;
+        final Integer minLength;
+        final Integer maxLength;
 
         SchemaNode(Set<String> types,
                    Map<String, SchemaNode> properties,
@@ -855,7 +885,12 @@ public class JsonSchemaConstraint implements TextConstraint {
                    SchemaNode items,
                    List<Object> enumValues,
                    boolean hasConst,
-                   Object constValue) {
+                   Object constValue,
+                   String patternSource,
+                   Pattern compiledPattern,
+                   boolean invalidPattern,
+                   Integer minLength,
+                   Integer maxLength) {
             this.types = types;
             this.properties = properties;
             this.required = required;
@@ -864,6 +899,11 @@ public class JsonSchemaConstraint implements TextConstraint {
             this.enumValues = enumValues;
             this.hasConst = hasConst;
             this.constValue = constValue;
+            this.patternSource = patternSource;
+            this.compiledPattern = compiledPattern;
+            this.invalidPattern = invalidPattern;
+            this.minLength = minLength;
+            this.maxLength = maxLength;
         }
 
         @SuppressWarnings("unchecked")
@@ -928,6 +968,24 @@ public class JsonSchemaConstraint implements TextConstraint {
             boolean hasConst = map.containsKey("const");
             Object constVal = hasConst ? map.get("const") : null;
 
+            String patternSource = null;
+            Pattern compiledPattern = null;
+            boolean invalidPattern = false;
+            Object rawPattern = map.get("pattern");
+            if (rawPattern instanceof String && !((String) rawPattern).isEmpty()) {
+                patternSource = (String) rawPattern;
+                try {
+                    compiledPattern = Ecma262RegexCompiler.compile(patternSource);
+                } catch (PatternSyntaxException invalid) {
+                    invalidPattern = true;
+                }
+            }
+
+            Integer minLength = (map.get("minLength") instanceof Number)
+                    ? ((Number) map.get("minLength")).intValue() : null;
+            Integer maxLength = (map.get("maxLength") instanceof Number)
+                    ? ((Number) map.get("maxLength")).intValue() : null;
+
             return new SchemaNode(
                     Collections.unmodifiableSet(types),
                     Collections.unmodifiableMap(props),
@@ -936,7 +994,12 @@ public class JsonSchemaConstraint implements TextConstraint {
                     items,
                     enumVals,
                     hasConst,
-                    constVal);
+                    constVal,
+                    patternSource,
+                    compiledPattern,
+                    invalidPattern,
+                    minLength,
+                    maxLength);
         }
 
         boolean allowsType(String jsonType) {
@@ -971,6 +1034,17 @@ public class JsonSchemaConstraint implements TextConstraint {
             return false;
         }
 
+        boolean hasStringPattern() {
+            return compiledPattern != null || invalidPattern;
+        }
+
+        boolean matchesStringPatternPrefix(String partial) {
+            if (invalidPattern) {
+                return false;
+            }
+            return Ecma262RegexCompiler.matchesPrefix(patternSource, partial);
+        }
+
         boolean hasStringEnumOrConst() {
             if (hasConst && constValue instanceof String) {
                 return true;
@@ -1001,6 +1075,22 @@ public class JsonSchemaConstraint implements TextConstraint {
         }
 
         boolean matchesScalarValue(Object value) {
+            if (value instanceof String) {
+                String text = (String) value;
+                int cpLen = text.codePointCount(0, text.length());
+                if (minLength != null && cpLen < minLength) {
+                    return false;
+                }
+                if (maxLength != null && cpLen > maxLength) {
+                    return false;
+                }
+                if (invalidPattern) {
+                    return false;
+                }
+                if (compiledPattern != null && !Ecma262RegexCompiler.matchesComplete(compiledPattern, text)) {
+                    return false;
+                }
+            }
             if (hasConst && !valuesEqual(constValue, value)) {
                 return false;
             }

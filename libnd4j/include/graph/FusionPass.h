@@ -51,6 +51,7 @@ struct FusionCandidate {
         MATMUL_BIAS_ACTIVATION, // matmul [-> add(bias)] [-> add(residual)] [-> activation] [-> add(residual)]
         CONVOLUTION_BIAS_ACTIVATION, // the same chain after a forward convolution
         NORM_ACTIVATION,        // forward batchnorm -> activation only (no bias, no residual member)
+        PARALLEL_MATMUL,        // horizontal matmuls sharing the same left operand (Q/K/V, SwiGLU gate/up), cycle-checked
     };
 
     FusionType type;
@@ -59,6 +60,12 @@ struct FusionCandidate {
     // Producer epilogue chains: the kernelspec::EpilogueMember role of
     // slotIndices[i + 1] (BIAS / RESIDUAL / ACTIVATION), as detected.
     std::vector<int> epilogueRoles;
+    // PARALLEL_MATMUL (TVM PRs #21313, #21407, #21408): optional downstream
+    // concat slot that reassembles all branch outputs along the trailing axis.
+    int trailingConcatSlot = -1;
+    // True when every branch output is consumed solely by trailingConcatSlot
+    // (not a requested output, no other consumers), allowing split elision.
+    bool elideBranchOutputs = false;
 };
 
 /**

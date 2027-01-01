@@ -43,6 +43,32 @@ namespace helpers {
 // target t = targets[r] is in [0, width) and fewer than k elements of row r rank before
 // (pred[r, t], t) under topKRanksBefore — exactly "t is among top_k(pred[r], k) indices". An
 // out-of-range target is false; k <= 0 gives false.
+namespace detail {
+
+// Branchless signed-magnitude integer key for IEEE-754 binary16 / bfloat16 sorting
+// (TVM PR #21362): replaces up to 4 software float32 decodes per comparison with integer
+// bit operations on CPUs lacking scalar FP16 arithmetic (e.g., Raspberry Pi 4B Cortex-A72,
+// x86-64). Both -0.0 and +0.0 map to 0; every NaN maps to the single sentinel 0x10000
+// strictly above +inf, matching topKRanksBefore / legacySortComesBefore / legacySortExchangeGreater
+// bit-for-bit across all 65,536 bit patterns.
+SD_INLINE SD_HOST_DEVICE int32_t float16SortKey(const float16 v) {
+  const uint16_t bits = static_cast<uint16_t>(v.data.getX());
+  const uint16_t mag = bits & 0x7FFFu;
+  if (mag > 0x7C00u) return 0x10000;
+  const int32_t signMask = -static_cast<int32_t>(bits >> 15);
+  return (static_cast<int32_t>(mag) ^ signMask) - signMask;
+}
+
+SD_INLINE SD_HOST_DEVICE int32_t bfloat16SortKey(const bfloat16 v) {
+  const uint16_t bits = v._data;
+  const uint16_t mag = bits & 0x7FFFu;
+  if (mag > 0x7F80u) return 0x10000;
+  const int32_t signMask = -static_cast<int32_t>(bits >> 15);
+  return (static_cast<int32_t>(mag) ^ signMask) - signMask;
+}
+
+}  // namespace detail
+
 template <typename T>
 SD_INLINE SD_HOST_DEVICE bool topKRanksBefore(const T a, const LongType ia, const T b, const LongType ib) {
   const bool aNaN = !(a == a);
@@ -54,6 +80,22 @@ SD_INLINE SD_HOST_DEVICE bool topKRanksBefore(const T a, const LongType ia, cons
   if (a > b) return true;
   if (b > a) return false;
   return ia < ib;
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE bool topKRanksBefore<float16>(const float16 a, const LongType ia, const float16 b,
+                                                       const LongType ib) {
+  const int32_t ka = detail::float16SortKey(a);
+  const int32_t kb = detail::float16SortKey(b);
+  return (ka != kb) ? (ka > kb) : (ia < ib);
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE bool topKRanksBefore<bfloat16>(const bfloat16 a, const LongType ia, const bfloat16 b,
+                                                        const LongType ib) {
+  const int32_t ka = detail::bfloat16SortKey(a);
+  const int32_t kb = detail::bfloat16SortKey(b);
+  return (ka != kb) ? (ka > kb) : (ia < ib);
 }
 
 // legacy_sort[_tad]/legacy_sort_by_key/by_value[_tad] cross-backend stability contract (ADR-0141
@@ -95,6 +137,24 @@ SD_INLINE SD_HOST_DEVICE bool legacySortComesBefore(const T a, const LongType ia
   return ia < ib;
 }
 
+template <>
+SD_INLINE SD_HOST_DEVICE bool legacySortComesBefore<float16>(const float16 a, const LongType ia, const float16 b,
+                                                             const LongType ib, const bool descending) {
+  const int32_t ka = detail::float16SortKey(a);
+  const int32_t kb = detail::float16SortKey(b);
+  if (ka != kb) return descending ? (ka > kb) : (ka < kb);
+  return ia < ib;
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE bool legacySortComesBefore<bfloat16>(const bfloat16 a, const LongType ia, const bfloat16 b,
+                                                              const LongType ib, const bool descending) {
+  const int32_t ka = detail::bfloat16SortKey(a);
+  const int32_t kb = detail::bfloat16SortKey(b);
+  if (ka != kb) return descending ? (ka > kb) : (ka < kb);
+  return ia < ib;
+}
+
 template <typename T>
 SD_INLINE SD_HOST_DEVICE bool legacySortExchangeGreater(const T a, const LongType ia, const T b, const LongType ib,
                                                          const bool descending) {
@@ -111,6 +171,24 @@ SD_INLINE SD_HOST_DEVICE bool legacySortExchangeGreater(const T a, const LongTyp
   // Tie (equal keys, or both NaN): pre-counter-rotated against the caller's own direction flip,
   // see the doc comment above, so the OBSERVED result is always ascending original index in BOTH
   // directions.
+  return descending ? (ia < ib) : (ia > ib);
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE bool legacySortExchangeGreater<float16>(const float16 a, const LongType ia, const float16 b,
+                                                                 const LongType ib, const bool descending) {
+  const int32_t ka = detail::float16SortKey(a);
+  const int32_t kb = detail::float16SortKey(b);
+  if (ka != kb) return ka > kb;
+  return descending ? (ia < ib) : (ia > ib);
+}
+
+template <>
+SD_INLINE SD_HOST_DEVICE bool legacySortExchangeGreater<bfloat16>(const bfloat16 a, const LongType ia, const bfloat16 b,
+                                                                  const LongType ib, const bool descending) {
+  const int32_t ka = detail::bfloat16SortKey(a);
+  const int32_t kb = detail::bfloat16SortKey(b);
+  if (ka != kb) return ka > kb;
   return descending ? (ia < ib) : (ia > ib);
 }
 

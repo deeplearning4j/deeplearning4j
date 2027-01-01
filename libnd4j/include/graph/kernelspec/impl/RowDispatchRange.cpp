@@ -518,6 +518,115 @@ KernelStages dispatchRangeMemberStages(const std::vector<RowDispatch>& members, 
   return stages;
 }
 
+namespace {
+
+bool exprOpIsExpensiveTranscendental(ExprOp op) {
+  switch (op) {
+    case ExprOp::EXP:
+    case ExprOp::EXPM1:
+    case ExprOp::LOG:
+    case ExprOp::LOG1P:
+    case ExprOp::SQRT:
+    case ExprOp::TANH:
+    case ExprOp::SIN:
+    case ExprOp::COS:
+    case ExprOp::TAN:
+    case ExprOp::ERF:
+    case ExprOp::ERFC:
+    case ExprOp::POW:
+    case ExprOp::ATAN2:
+    case ExprOp::ASIN:
+    case ExprOp::ACOS:
+    case ExprOp::ATAN:
+    case ExprOp::SINH:
+    case ExprOp::COSH:
+    case ExprOp::ASINH:
+    case ExprOp::ACOSH:
+    case ExprOp::ATANH:
+    case ExprOp::FMOD:
+    case ExprOp::REMAINDER:
+      return true;
+    default:
+      return false;
+  }
+}
+
+void accumulateExprGraphCost(const ExprGraph& graph, int& aluOps, bool& hasTranscendental) {
+  const auto& nodes = graph.nodes();
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const ExprOp op = nodes[i].op;
+    if (op == ExprOp::INPUT || op == ExprOp::SCALAR_PARAM || op == ExprOp::CONST_F ||
+        op == ExprOp::STORAGE_ROUND || op == ExprOp::POSITION_WORD) {
+      continue;
+    }
+    if (op == ExprOp::BOUNDED_LOOP) {
+      accumulateExprGraphCost(graph.loopBody(static_cast<int32_t>(i)).body, aluOps, hasTranscendental);
+      continue;
+    }
+    ++aluOps;
+    if (exprOpIsExpensiveTranscendental(op)) hasTranscendental = true;
+  }
+}
+
+// TVM PR #21338 broadcast-recomputation guard: estimate redundant ALU work when a multi-member
+// range contains an expensive producer (transcendental or >=4 arithmetic ops) whose inputs or
+// internal edges expand across a GPU broadcast >= maxThreadsPerBlock. Cheap broadcasts (bias add,
+// scale mul) and same-shape chains return 0.0.
+double broadcastRecomputePenalty(const std::vector<RowDispatch>& members, const DispatchRangePlan& plan) {
+  if (members.size() < 2) return 0.0;
+  LongType maxThreadsPerBlock = 256;
+  if (members.front().slot.device.maxWorkgroupSize > maxThreadsPerBlock) {
+    maxThreadsPerBlock = members.front().slot.device.maxWorkgroupSize;
+  }
+  double penalty = 0.0;
+  for (size_t m = 0; m < members.size(); ++m) {
+    const RowDispatch& d = members[m];
+    if (d.kind != RowProgramKind::MAP || d.map.invocation.spec == nullptr) continue;
+    int aluOps = 0;
+    bool hasTranscendental = false;
+    accumulateExprGraphCost(d.map.invocation.spec->body, aluOps, hasTranscendental);
+    if (!hasTranscendental && aluOps < 4) continue;
+
+    LongType outElems = 0;
+    for (const SlotOperand& out : d.slot.outputs) {
+      if (out.elements() > outElems) outElems = out.elements();
+    }
+    if (outElems <= 0) continue;
+
+    // Check whether this expensive member operates over a broadcast-expanded domain (all inputs
+    // have fewer elements than outElems, or an internal-edge input is broadcast-expanded by >=
+    // maxThreadsPerBlock across the consumer's output space).
+    LongType maxExpansion = 1;
+    bool allInputsSmaller = !d.slot.inputs.empty();
+    for (size_t i = 0; i < d.slot.inputs.size(); ++i) {
+      const LongType inElems = d.slot.inputs[i].elements();
+      if (inElems <= 0 || inElems >= outElems) {
+        allInputsSmaller = false;
+        continue;
+      }
+      const LongType ratio = outElems / inElems;
+      const bool isInternalEdge = (m < plan.inputs.size() && i < plan.inputs[m].size() && plan.inputs[m][i].member >= 0);
+      if (isInternalEdge && ratio > maxExpansion) maxExpansion = ratio;
+    }
+    if (allInputsSmaller) {
+      LongType maxInputElems = 1;
+      for (const SlotOperand& in : d.slot.inputs) {
+        if (in.elements() > maxInputElems) maxInputElems = in.elements();
+      }
+      const LongType domainExpansion = outElems / maxInputElems;
+      if (domainExpansion > maxExpansion) maxExpansion = domainExpansion;
+    }
+    if (maxExpansion >= maxThreadsPerBlock) {
+      const double cappedExpansion = static_cast<double>(std::min<LongType>(maxExpansion, 4096));
+      const double opWeight = hasTranscendental ? 8.0 : 1.0;
+      penalty += cappedExpansion * opWeight * static_cast<double>(aluOps) / 64.0;
+    }
+  }
+  return penalty;
+}
+
+}  // namespace
+
 double scoreDispatchRange(const std::vector<RowDispatch>& members, const DispatchRangePlan& plan) {
   if (!plan.ok() || members.empty() || !fusionScoringEnabled()) return 0.0;
   double bytes = 0.0;
@@ -532,6 +641,7 @@ double scoreDispatchRange(const std::vector<RowDispatch>& members, const Dispatc
   for (size_t m = 1; m < members.size(); ++m)
     if ((stagesAsMatmul(members[m - 1].kind) || members[m - 1].kind == RowProgramKind::NORM) &&
         (members[m].kind == RowProgramKind::MAP || members[m].kind == RowProgramKind::CAST)) score += 40.0;
+  score -= broadcastRecomputePenalty(members, plan);
   return score;
 }
 

@@ -378,7 +378,9 @@ public class ComputationGraphSameDiffConverter {
             Deconvolution2D layer, SDVariable input, ComputationGraph cg, DataType dataType) {
 
         org.deeplearning4j.nn.api.Layer cgLayer = cg.getLayer(layerName);
-        INDArray weights = cgLayer.getParam("W");
+        // DL4J stores Deconvolution2D weights in [nIn, nOut, kH, kW] (OIYX); permute to [kH, kW, oC, iC] (YXIO)
+        // to match DeConv2DConfig default (same as Deconvolution2DLayer).
+        INDArray weights = cgLayer.getParam("W").permute(2, 3, 1, 0).dup();
         INDArray bias = layer.hasBias() ? cgLayer.getParam("b") : null;
 
         SDVariable w = sd.var(layerName + "_W", weights);
@@ -416,8 +418,11 @@ public class ComputationGraphSameDiffConverter {
             SeparableConvolution2D layer, SDVariable input, ComputationGraph cg, DataType dataType) {
 
         org.deeplearning4j.nn.api.Layer cgLayer = cg.getLayer(layerName);
-        INDArray depthWeights = cgLayer.getParam("W");
-        INDArray pointWeights = cgLayer.getParam("pW");
+        // DL4J stores SeparableConvolution2D weights in OIYX:
+        // depth [depthMultiplier, nIn, kH, kW], point [nOut, nIn * depthMultiplier, 1, 1].
+        // Permute to YXIO ([kH, kW, iC, mC], [1, 1, iC*mC, oC]) to match Conv2DConfig default (SeparableConvolution2DLayer).
+        INDArray depthWeights = cgLayer.getParam("W").permute(2, 3, 1, 0).dup();
+        INDArray pointWeights = cgLayer.getParam("pW").permute(2, 3, 1, 0).dup();
         INDArray bias = layer.hasBias() ? cgLayer.getParam("b") : null;
 
         SDVariable dw = sd.var(layerName + "_W", depthWeights);
@@ -587,7 +592,7 @@ public class ComputationGraphSameDiffConverter {
             try {
                 var = cgLayer.getParam("log10stdev");
                 if (var != null) {
-                    var = Nd4j.math().pow(Nd4j.math().pow(Nd4j.scalar(10.0), var), 2);
+                    var = Nd4j.math().pow(Nd4j.math().pow(Nd4j.scalar(dataType, 10.0), var), 2).castTo(dataType);
                 }
             } catch (Exception e) {
                 // ignore

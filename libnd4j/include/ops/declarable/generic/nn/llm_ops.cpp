@@ -1767,7 +1767,8 @@ static bool isKvQuantFormatArg(const LongType value) {
     return value == static_cast<LongType>(helpers::KVQuantFormat::INT8) ||
            value == static_cast<LongType>(helpers::KVQuantFormat::FP8_E4M3) ||
            value == static_cast<LongType>(helpers::KVQuantFormat::FP8_E5M2) ||
-           value == static_cast<LongType>(helpers::KVQuantFormat::INT4);
+           value == static_cast<LongType>(helpers::KVQuantFormat::INT4) ||
+           value == static_cast<LongType>(helpers::KVQuantFormat::NVFP4);
 }
 #endif
 
@@ -1902,6 +1903,10 @@ DECLARE_TYPES(kv_cache_quantize) {
 }
 #endif
 
+static bool isKvDequantFormatArg(const LongType value) {
+    return isKvQuantFormatArg(value) || value == static_cast<LongType>(helpers::KVQuantFormat::MXFP8);
+}
+
 //////////////////////////////////////////////////////////////////////////
 // kv_cache_dequantize - KV Cache Dequantization
 #if NOT_EXCLUDED(OP_kv_cache_dequantize)
@@ -1912,13 +1917,14 @@ CUSTOM_OP_IMPL(kv_cache_dequantize, 2, 1, false, 0, 1) {
 
     const LongType quantFormatArg = INT_ARG(0);
 
-    REQUIRE_TRUE(isKvQuantFormatArg(quantFormatArg), 0, "kv_cache_dequantize: unsupported quantization format %lld",
+    REQUIRE_TRUE(isKvDequantFormatArg(quantFormatArg), 0, "kv_cache_dequantize: unsupported quantization format %lld",
                  (long long)quantFormatArg);
     const int quantFormat = static_cast<int>(quantFormatArg);
-    const int resolvedFormat = helpers::kvResolveFp8Format(quantFormat, "kv_cache_dequantize");
+    const int resolvedFormat = helpers::kvResolveDequantFormat(quantFormat, "kv_cache_dequantize");
 
     // quantized carries helpers::kvRowCodeBytes bytes per output row along the last dimension (one byte per output
-    // element for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4), and each row has one scale.
+    // element for INT8/FP8, the compact ceil(rowLen / 2) packed bytes for INT4, or ceil(rowLen / 32) * 33 bytes for
+    // MXFP8), and each row has one scale.
     // Row-inline tensors carry their scales in-row and are read directly by the attention kernels, not by this op.
     REQUIRE_TRUE(output->rankOf() >= 1, 0, "kv_cache_dequantize: input must have rank >= 1");
     REQUIRE_TRUE(quantized->rankOf() == output->rankOf(), 0,
@@ -1957,13 +1963,12 @@ DECLARE_SHAPE_FN(kv_cache_dequantize) {
     REQUIRE_TRUE(rank >= 1, 0, "kv_cache_dequantize: input must have rank >= 1");
     REQUIRE_TRUE(block.numI() > 0, 0, "kv_cache_dequantize: the quantization format (I_ARG(0)) is required");
     const LongType quantFormatArg = INT_ARG(0);
-    REQUIRE_TRUE(isKvQuantFormatArg(quantFormatArg), 0, "kv_cache_dequantize: unsupported quantization format %lld",
+    REQUIRE_TRUE(isKvDequantFormatArg(quantFormatArg), 0, "kv_cache_dequantize: unsupported quantization format %lld",
                  (long long)quantFormatArg);
-    const int resolvedFormat = helpers::kvResolveFp8Format(static_cast<int>(quantFormatArg), "kv_cache_dequantize");
+    const int resolvedFormat = helpers::kvResolveDequantFormat(static_cast<int>(quantFormatArg), "kv_cache_dequantize");
 
     // The element count of an output row is I_ARG(1) when given. Without it the quantized row width states it for
-    // INT8/FP8 (one byte per element), but not for INT4: a compact row of ceil(rowLen / 2) bytes holds both 2k - 1
-    // and 2k elements, so an INT4 dequantize must be told rowLen.
+    // INT8/FP8 (one byte per element), or (codeBytes / 33) * 32 for MXFP8, but not for INT4/NVFP4.
     const LongType codeBytes = shape::sizeAt(quantShape, rank - 1);
     LongType rowLen = codeBytes;
     if (block.numI() > 1) {
@@ -1974,16 +1979,26 @@ DECLARE_SHAPE_FN(kv_cache_dequantize) {
                      static_cast<long long>(rowLen),
                      static_cast<long long>(helpers::kvRowCodeBytes(resolvedFormat, rowLen)),
                      static_cast<long long>(codeBytes));
+    } else if (resolvedFormat == helpers::KV_RESOLVED_MXFP8) {
+        REQUIRE_TRUE((codeBytes % helpers::KV_MXFP8_BLOCK_BYTES) == 0, 0,
+                     "kv_cache_dequantize: MXFP8 row width %lld must be a multiple of %lld bytes",
+                     static_cast<long long>(codeBytes), static_cast<long long>(helpers::KV_MXFP8_BLOCK_BYTES));
+        rowLen = (codeBytes / helpers::KV_MXFP8_BLOCK_BYTES) * helpers::KV_MXFP8_BLOCK_SIZE;
     } else {
-        REQUIRE_TRUE(resolvedFormat != helpers::KV_RESOLVED_INT4, 0,
-                     "kv_cache_dequantize: an INT4 row does not determine its element count (ceil(rowLen / 2) bytes "
-                     "hold 2k - 1 and 2k elements): pass rowLen as I_ARG(1)");
+        REQUIRE_TRUE(resolvedFormat != helpers::KV_RESOLVED_INT4 && resolvedFormat != helpers::KV_RESOLVED_NVFP4, 0,
+                     "kv_cache_dequantize: a packed 4-bit row (INT4/NVFP4) does not determine its element count: "
+                     "pass rowLen as I_ARG(1)");
     }
 
-    // Output: the quantized input's leading dimensions and [..., rowLen], FLOAT32 dtype (flagged empty when zero-length)
+    DataType outDtype = DataType::FLOAT32;
+    if (block.numD() > 0) {
+        outDtype = block.getDArguments()->at(0);
+    }
+
+    // Output: the quantized input's leading dimensions and [..., rowLen], outDtype (default FLOAT32)
     std::vector<LongType> outShapeVec(shape::shapeOf(quantShape), shape::shapeOf(quantShape) + rank);
     outShapeVec[rank - 1] = rowLen;
-    auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(DataType::FLOAT32, shape::order(quantShape), outShapeVec);
+    auto outShape = ConstantShapeHelper::getInstance().createShapeInfo(outDtype, shape::order(quantShape), outShapeVec);
 
     return SHAPELIST(outShape);
 }

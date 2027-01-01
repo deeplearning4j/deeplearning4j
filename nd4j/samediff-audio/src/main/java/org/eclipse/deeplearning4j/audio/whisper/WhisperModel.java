@@ -110,6 +110,17 @@ public class WhisperModel implements Closeable, StreamingSpeechTranscriber {
     }
 
     /**
+     * Configure maximum number of tokens to decode per 30-second window (clamped by
+     * {@code config.getMaxTargetPositions()}).
+     */
+    public WhisperModel maxTokens(int maxTokens) {
+        if (maxTokens > 0) {
+            this.maxTokens = maxTokens;
+        }
+        return this;
+    }
+
+    /**
      * Load a Whisper model from an ONNX model directory.
      */
     public static WhisperModel fromOnnx(File modelDir) throws IOException {

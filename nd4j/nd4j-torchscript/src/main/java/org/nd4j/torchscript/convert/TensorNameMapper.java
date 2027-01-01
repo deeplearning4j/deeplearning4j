@@ -38,17 +38,14 @@ public class TensorNameMapper {
     /**
      * Map a PyTorch tensor name to a SameDiff-compatible name.
      *
-     * @param torchName the PyTorch tensor name
+     * @param torchName      the PyTorch tensor name
      * @param customMappings custom name mappings (may be null)
      * @return the mapped name
      */
     public static String mapName(String torchName, Map<String, String> customMappings) {
-        // Check custom mappings first
         if (customMappings != null && customMappings.containsKey(torchName)) {
             return customMappings.get(torchName);
         }
-
-        // Normalize the name
         return normalizeName(torchName);
     }
 
@@ -60,17 +57,13 @@ public class TensorNameMapper {
      * @return normalized name
      */
     public static String normalizeName(String name) {
-        if (name == null) {
+        if (name == null || name.isEmpty()) {
             return "unnamed";
         }
 
-        // Replace dots with underscores (PyTorch uses dots for hierarchy)
         String normalized = name.replace(".", "_");
-
-        // Replace any remaining invalid characters
         normalized = INVALID_CHARS.matcher(normalized).replaceAll("_");
 
-        // Ensure doesn't start with a number
         if (!normalized.isEmpty() && Character.isDigit(normalized.charAt(0))) {
             normalized = "t_" + normalized;
         }
@@ -85,7 +78,7 @@ public class TensorNameMapper {
      * @return true if this is a weight tensor
      */
     public static boolean isWeightTensor(String name) {
-        return name.endsWith(".weight") || name.endsWith("_weight");
+        return name != null && (name.endsWith(".weight") || name.endsWith("_weight"));
     }
 
     /**
@@ -95,7 +88,7 @@ public class TensorNameMapper {
      * @return true if this is a bias tensor
      */
     public static boolean isBiasTensor(String name) {
-        return name.endsWith(".bias") || name.endsWith("_bias");
+        return name != null && (name.endsWith(".bias") || name.endsWith("_bias"));
     }
 
     /**
@@ -105,6 +98,9 @@ public class TensorNameMapper {
      * @return true if this is a batch norm buffer
      */
     public static boolean isBatchNormBuffer(String name) {
+        if (name == null) {
+            return false;
+        }
         String lower = name.toLowerCase();
         return lower.contains("running_mean") ||
                lower.contains("running_var") ||
@@ -119,6 +115,9 @@ public class TensorNameMapper {
      * @return the layer name
      */
     public static String extractLayerName(String paramName) {
+        if (paramName == null) {
+            return "";
+        }
         int lastDot = paramName.lastIndexOf('.');
         if (lastDot > 0) {
             return paramName.substring(0, lastDot);
@@ -134,6 +133,9 @@ public class TensorNameMapper {
      * @return the parameter type
      */
     public static String extractParamType(String paramName) {
+        if (paramName == null) {
+            return "";
+        }
         int lastDot = paramName.lastIndexOf('.');
         if (lastDot >= 0 && lastDot < paramName.length() - 1) {
             return paramName.substring(lastDot + 1);
@@ -168,6 +170,9 @@ public class TensorNameMapper {
      * @return inferred layer type or "unknown"
      */
     public static String inferLayerType(String paramName) {
+        if (paramName == null) {
+            return "unknown";
+        }
         String lower = paramName.toLowerCase();
 
         if (lower.contains("conv")) {
@@ -175,10 +180,12 @@ public class TensorNameMapper {
             if (lower.contains("conv3d")) return "conv3d";
             return "conv2d";
         }
-        if (lower.contains("bn") || lower.contains("batch_norm") || lower.contains("batchnorm")) {
+        if (lower.contains("batch_norm") || lower.contains("batchnorm")
+                || lower.startsWith("bn") || lower.contains(".bn") || lower.contains("_bn")) {
             return "batch_norm";
         }
-        if (lower.contains("fc") || lower.contains("linear") || lower.contains("dense")) {
+        if (lower.contains("fc") || lower.contains("linear") || lower.contains("dense")
+                || lower.contains("classifier")) {
             return "linear";
         }
         if (lower.contains("lstm")) return "lstm";

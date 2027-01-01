@@ -1,5 +1,8 @@
 _sdxLlmCreateRuntime
 _sdxLlmDestroyRuntime
+_sdxLlmGetIsolate
+_sdxLlmAttachThread
+_sdxLlmDetachThread
 _sdxLlmAbiVersion
 _sdxLlmPrepareGguf
 _sdxLlmResolveModelBundle

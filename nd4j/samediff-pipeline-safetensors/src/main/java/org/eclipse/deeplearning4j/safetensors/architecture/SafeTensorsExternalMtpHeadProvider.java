@@ -146,13 +146,16 @@ public class SafeTensorsExternalMtpHeadProvider implements ExternalMtpHeadProvid
      * {@code config.json}, or DFlash2-specific tensors ({@code candidate_selector.predecessor_codebook},
      * {@code layers.0.attention_conv.base_kernel}).
      */
-    static boolean isDFlash2Checkpoint(Map<String, INDArray> raw, Map<String, Object> configMap) {
+    public static boolean isDFlash2Checkpoint(Map<String, INDArray> raw, Map<String, Object> configMap) {
         if (configMap != null) {
             Object archObj = configMap.get("architectures");
             if (archObj instanceof List) {
                 for (Object item : (List<?>) archObj) {
-                    if (item != null && item.toString().toLowerCase(Locale.ROOT).contains("dflash")) {
-                        return true;
+                    if (item != null) {
+                        String lower = item.toString().toLowerCase(Locale.ROOT);
+                        if (lower.contains("dflash") || lower.contains("dspark")) {
+                            return true;
+                        }
                     }
                 }
             }
@@ -166,7 +169,9 @@ public class SafeTensorsExternalMtpHeadProvider implements ExternalMtpHeadProvid
         return raw.containsKey("candidate_selector.predecessor_codebook")
                 || raw.containsKey("model.candidate_selector.predecessor_codebook")
                 || raw.containsKey("layers.0.attention_conv.base_kernel")
-                || raw.containsKey("model.layers.0.attention_conv.base_kernel");
+                || raw.containsKey("model.layers.0.attention_conv.base_kernel")
+                || raw.containsKey("markov_w1.weight")
+                || raw.containsKey("model.markov_w1.weight");
     }
 
     /**

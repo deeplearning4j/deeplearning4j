@@ -15575,6 +15575,7 @@ DspExecutionResult NativeDynamicShapePlan::executeSegmentWithSpecificBackend(
             !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
             !slot.needsPrezero() && !slot.fusedChain.isFusedChainHead &&
             !slot.fusedChain.isFusedChainTail && slot.flags.ltEpilogueType == 0 &&
+            !slot.flags.parallelMatmul.isHead && !slot.flags.parallelMatmul.isMember &&
             slot.cf.controlFlowType == CF_NONE &&
             (slot.wiring.numOutputs >= 1 && slot.wiring.numOutputs <= 16) &&
             !slot.ident.opName.empty();
@@ -24159,18 +24160,43 @@ Status NativeDynamicShapePlan::executeSegmentSlotBySlot(
     // calls per decode step.
     if (status == Status::OK && executeCount_ < 3) {
       auto& doneSlot = slots_[stepIdx];
-      char postSlotErr[512] = {};
-      int badOutputs = validateSlotOutputs(
-          stepIdx, doneSlot.ident.opName.c_str(),
-          outputSlots_, totalOutputSlots_,
-          doneSlot.wiring.outputSlotIndices, doneSlot.wiring.numOutputs,
-          executeCount_, planLifecycle_.toLegacyCode(),
-          postSlotErr, sizeof(postSlotErr));
-      if (badOutputs > 0) {
-        DSP_THROW(MEMORY,
-                 "SLOT_OUTPUT_INVALID: %d invalid output(s) detected AFTER slot %d (%s) "
-                 "execution: %s",
-                 badOutputs, stepIdx, doneSlot.ident.opName.c_str(), postSlotErr);
+      const bool pmHeadElided =
+          doneSlot.flags.parallelMatmul.isHead && doneSlot.flags.parallelMatmul.elideBranchOutputs;
+      const bool pmMemberElided =
+          doneSlot.flags.parallelMatmul.isMember && !doneSlot.flags.parallelMatmul.isAbsorbedConcat &&
+          doneSlot.flags.parallelMatmul.headSlot >= 0 && doneSlot.flags.parallelMatmul.headSlot < numSlots_ &&
+          slots_[doneSlot.flags.parallelMatmul.headSlot].flags.parallelMatmul.elideBranchOutputs;
+      if (!pmHeadElided && !pmMemberElided) {
+        char postSlotErr[512] = {};
+        int badOutputs = validateSlotOutputs(
+            stepIdx, doneSlot.ident.opName.c_str(),
+            outputSlots_, totalOutputSlots_,
+            doneSlot.wiring.outputSlotIndices, doneSlot.wiring.numOutputs,
+            executeCount_, planLifecycle_.toLegacyCode(),
+            postSlotErr, sizeof(postSlotErr));
+        if (badOutputs > 0) {
+          DSP_THROW(MEMORY,
+                   "SLOT_OUTPUT_INVALID: %d invalid output(s) detected AFTER slot %d (%s) "
+                   "execution: %s",
+                   badOutputs, stepIdx, doneSlot.ident.opName.c_str(), postSlotErr);
+        }
+      } else if (pmHeadElided && doneSlot.flags.parallelMatmul.trailingConcatSlot >= 0 &&
+                 doneSlot.flags.parallelMatmul.trailingConcatSlot < numSlots_) {
+        auto& catSlot = slots_[doneSlot.flags.parallelMatmul.trailingConcatSlot];
+        char postSlotErr[512] = {};
+        int badOutputs = validateSlotOutputs(
+            doneSlot.flags.parallelMatmul.trailingConcatSlot, catSlot.ident.opName.c_str(),
+            outputSlots_, totalOutputSlots_,
+            catSlot.wiring.outputSlotIndices, catSlot.wiring.numOutputs,
+            executeCount_, planLifecycle_.toLegacyCode(),
+            postSlotErr, sizeof(postSlotErr));
+        if (badOutputs > 0) {
+          DSP_THROW(MEMORY,
+                   "SLOT_OUTPUT_INVALID: %d invalid output(s) detected AFTER parallel-matmul head slot %d (%s) "
+                   "absorbed concat slot %d: %s",
+                   badOutputs, stepIdx, doneSlot.ident.opName.c_str(),
+                   doneSlot.flags.parallelMatmul.trailingConcatSlot, postSlotErr);
+        }
       }
     }
 

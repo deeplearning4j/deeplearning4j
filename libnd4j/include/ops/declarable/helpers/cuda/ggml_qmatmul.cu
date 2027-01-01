@@ -7332,6 +7332,882 @@ static NDArray* qmatmulDenseTarget(NDArray* output) {
     return new NDArray('c', shape, output->dataType(), output->getContext());
 }
 
+// ─── Unified 16-col INT8 Tensor Core MMA MMVQ (sm_80+, all 23 GGML/IQ/TQ formats) ──
+// Ported from Basalt PR #5289 (unified 16-col INT8 MMA MMVQ), PR #5281 (sm_89 5120-wide
+// IQ1_S/IQ2_XXS register-spill launch bounds), and PR #3658 (bit-exact __fdiv_rn Q8_1 scale).
+//
+// Orientation: Weights W = A (16 output rows x 32 K), Activations X = B (32 K x 8 batch cols).
+// - MT = 2 weight tiles/warp (32 rows/warp x 4 warps = 128 output rows/CTA), or MT = 1 (64 rows/CTA)
+//   on sm_89 for K >= 5120 IQ1_S/IQ2_XXS to hold 2 blocks/SM with zero register spills.
+// - NT = 1 for 2 <= M <= 8, NT = 2 for 9 <= M <= 16 (16 activation columns).
+// - Weight row n0=groupId and n1=groupId+8 match D fragment ownership directly (zero scale shuffles).
+// - Bank-conflict-free split SMEM (actHi0/actHi1 [4][16][4]) for 128-element K super-tiles.
+// - Mode ND4J_GGML_QMATMUL_INT8_MMVQ: 1 (default: 15-bit residual exact INT8 MMA),
+//   2/fast (1-pass 8-bit activation MMA), 0 (disable).
+
+static int qmmInt8MmaMmvqMode() {
+    static const int mode = []() {
+        const char* v = std::getenv("ND4J_GGML_QMATMUL_INT8_MMVQ");
+        if (v == nullptr || v[0] == '\0') return 1;
+        if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') {
+            if (v[0] == 'f' || v[0] == 'F') {
+                // "fast" -> mode 2, "false" -> mode 0
+                if (v[1] == 'a' && v[2] == 's') return 2;
+            }
+            return 0;
+        }
+        if (v[0] == '2') return 2;
+        return 1;
+    }();
+    return mode;
+}
+
+static void qmmDeviceSmVersion(int device, int& major, int& minor) {
+    major = qmatmulDeviceSmMajor(device);
+    minor = 0;
+    if (device >= 0 && device < 16 && major > 0) {
+        static int8_t cachedMinor[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+        int8_t m = cachedMinor[device];
+        if (m < 0) {
+            int val = 0;
+            if (cudaDeviceGetAttribute(&val, cudaDevAttrComputeCapabilityMinor, device) != cudaSuccess || val < 0) {
+                DebugHelper::clearExpectedCudaErrorNoexcept(cudaSuccess, "qmmDeviceSmVersion");
+                val = 0;
+            }
+            m = static_cast<int8_t>(val);
+            cachedMinor[device] = m;
+        }
+        minor = static_cast<int>(m);
+    }
+}
+
+SD_DEVICE SD_INLINE uint16_t qmmLoadU16Unaligned(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+
+SD_DEVICE SD_INLINE uint32_t qmmLoadU32Unaligned(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+SD_DEVICE SD_INLINE float qmmLoadHalfUnaligned(const uint8_t* p) {
+    return __half2float(__ushort_as_half(qmmLoadU16Unaligned(p)));
+}
+
+SD_DEVICE SD_INLINE uint32_t qmmPack4s8(int a, int b, int c, int d) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(a))) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(b))) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(c))) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(d))) << 24);
+}
+
+// Branchless SWAR negation of 4 unsigned bytes in [0, 127] according to 4-bit sign mask s4.
+SD_DEVICE SD_INLINE uint32_t qmmApplySign4(uint32_t g4, uint32_t s4) {
+    const uint32_t bits = (s4 & 1u) | ((s4 & 2u) << 7) | ((s4 & 4u) << 14) | ((s4 & 8u) << 21);
+    const uint32_t mask = bits * 0xFFu;
+    const uint32_t neg = (0x80808080u - g4) ^ 0x80808080u;
+    return (g4 & ~mask) | (neg & mask);
+}
+
+// Branchless SWAR IQ1_S / IQ1_M fold: converts 4 signed bytes in {-1, 0, +1} -> 8*w + (delta ? -1 : +1) in [-9, +9].
+SD_DEVICE SD_INLINE uint32_t qmmIq1Fold4(uint32_t w4, uint32_t delta) {
+    if (delta == 0u) {
+        return ((w4 << 3) & 0xF8F8F8F8u) | 0x01010101u;
+    }
+    return (((w4 & 0x01010101u) * 0xF8u) ^ 0xF8F8F8F8u) | (w4 & 0xF0F0F0F0u) | 0x07070707u;
+}
+
+SD_DEVICE SD_INLINE int8_t qmmClampS8(float v) {
+    int q = __float2int_rn(v);
+    if (q > 127) q = 127;
+    if (q < -127) q = -127;
+    return static_cast<int8_t>(q);
+}
+
+SD_DEVICE SD_INLINE float qmmLoadActFloat(const void* actPtr, int dtypeCode, long long idx) {
+    if (dtypeCode == 0) {
+        return reinterpret_cast<const float*>(actPtr)[idx];
+    }
+    if (dtypeCode == 1) {
+        return static_cast<float>(reinterpret_cast<const float16*>(actPtr)[idx]);
+    }
+    return static_cast<float>(reinterpret_cast<const bfloat16*>(actPtr)[idx]);
+}
+
+SD_DEVICE SD_INLINE void qmmStoreOutFloat(void* outPtr, int dtypeCode, long long idx, float val) {
+    if (dtypeCode == 0) {
+        reinterpret_cast<float*>(outPtr)[idx] = val;
+    } else if (dtypeCode == 1) {
+        reinterpret_cast<float16*>(outPtr)[idx] = static_cast<float16>(val);
+    } else {
+        reinterpret_cast<bfloat16*>(outPtr)[idx] = static_cast<bfloat16>(val);
+    }
+}
+
+SD_DEVICE SD_INLINE void qmmMmaS8M16N8K32(
+    int32_t d[4],
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(0), "r"(0), "r"(0), "r"(0));
+#else
+    (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+    d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
+#endif
+}
+
+SD_HOST_DEVICE constexpr bool qmmFormatIsSplit16(int F) {
+    return F == 7 || F == 10 || F == 13 || F == 18 || F == 20;
+}
+
+SD_HOST_DEVICE constexpr bool qmmFormatIsAffine(int F) {
+    return F == 1 || F == 3 || F == 6 || F == 8 || F == 9;
+}
+
+template <int Format>
+SD_DEVICE SD_INLINE void qmmDecodeMmaSubBlock(
+    const uint8_t* __restrict__ wRowPtr,
+    long long sbIdx,
+    int t,
+    uint32_t& w0,
+    uint32_t& w1,
+    float& d0,
+    float& d1,
+    float& bias0,
+    float& bias1) {
+
+    using namespace sd::kernelspec::ggml::device_tables;
+    const int kBlockBytes = sd::kernelspec::ggml::blockBytes(Format);
+    const int kBlockElems = sd::kernelspec::ggml::blockElements(Format);
+    const long long blkIdx = (kBlockElems == 32) ? sbIdx : (sbIdx >> 3);
+    const int group = (kBlockElems == 32) ? 0 : static_cast<int>(sbIdx & 7LL);
+    const uint8_t* blk = wRowPtr + blkIdx * static_cast<long long>(kBlockBytes);
+
+    bias0 = 0.0f;
+    bias1 = 0.0f;
+
+    if constexpr (Format == 0) {
+        // Q4_0 (18 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        const uint8_t* qs = blk + 2 + 4 * t;
+        const uint8_t b0 = qs[0], b1 = qs[1], b2 = qs[2], b3 = qs[3];
+        w0 = qmmPack4s8(int(b0 & 15) - 8, int(b1 & 15) - 8, int(b2 & 15) - 8, int(b3 & 15) - 8);
+        w1 = qmmPack4s8(int(b0 >> 4) - 8, int(b1 >> 4) - 8, int(b2 >> 4) - 8, int(b3 >> 4) - 8);
+    } else if constexpr (Format == 1) {
+        // Q4_1 (20 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        bias0 = bias1 = qmmLoadHalfUnaligned(blk + 2);
+        const uint8_t* qs = blk + 4 + 4 * t;
+        const uint8_t b0 = qs[0], b1 = qs[1], b2 = qs[2], b3 = qs[3];
+        w0 = qmmPack4s8(int(b0 & 15), int(b1 & 15), int(b2 & 15), int(b3 & 15));
+        w1 = qmmPack4s8(int(b0 >> 4), int(b1 >> 4), int(b2 >> 4), int(b3 >> 4));
+    } else if constexpr (Format == 2) {
+        // Q5_0 (22 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        const uint32_t qh = qmmLoadU32Unaligned(blk + 2);
+        const uint8_t* qs = blk + 6 + 4 * t;
+        const int base = 4 * t;
+        int q0[4], q1[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t b = qs[i];
+            q0[i] = (int(b & 15) | (int((qh >> (base + i)) & 1u) << 4)) - 16;
+            q1[i] = (int(b >> 4) | (int((qh >> (16 + base + i)) & 1u) << 4)) - 16;
+        }
+        w0 = qmmPack4s8(q0[0], q0[1], q0[2], q0[3]);
+        w1 = qmmPack4s8(q1[0], q1[1], q1[2], q1[3]);
+    } else if constexpr (Format == 3) {
+        // Q5_1 (24 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        bias0 = bias1 = qmmLoadHalfUnaligned(blk + 2);
+        const uint32_t qh = qmmLoadU32Unaligned(blk + 4);
+        const uint8_t* qs = blk + 8 + 4 * t;
+        const int base = 4 * t;
+        int q0[4], q1[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t b = qs[i];
+            q0[i] = int(b & 15) | (int((qh >> (base + i)) & 1u) << 4);
+            q1[i] = int(b >> 4) | (int((qh >> (16 + base + i)) & 1u) << 4);
+        }
+        w0 = qmmPack4s8(q0[0], q0[1], q0[2], q0[3]);
+        w1 = qmmPack4s8(q1[0], q1[1], q1[2], q1[3]);
+    } else if constexpr (Format == 4) {
+        // Q8_0 (34 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        w0 = qmmLoadU32Unaligned(blk + 2 + 4 * t);
+        w1 = qmmLoadU32Unaligned(blk + 18 + 4 * t);
+    } else if constexpr (Format == 5) {
+        // Q8_1 (36 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        w0 = qmmLoadU32Unaligned(blk + 4 + 4 * t);
+        w1 = qmmLoadU32Unaligned(blk + 20 + 4 * t);
+    } else if constexpr (Format == 6) {
+        // Q2_K (84 bytes / 256 elems): fold 4-bit scale (<=15) * 2-bit q (<=3) <= 45 into s8
+        const uint8_t sc0 = blk[2 * group];
+        const uint8_t sc1 = blk[2 * group + 1];
+        const int s0 = sc0 & 15;
+        const int s1 = sc1 & 15;
+        const float d = qmmLoadHalfUnaligned(blk + 80);
+        const float dmin = qmmLoadHalfUnaligned(blk + 82);
+        d0 = d1 = d;
+        bias0 = -dmin * static_cast<float>(sc0 >> 4);
+        bias1 = -dmin * static_cast<float>(sc1 >> 4);
+        const uint8_t* qBase = blk + 16 + (group >> 2) * 32;
+        const int shift = 2 * (group & 3);
+        const int base = 4 * t;
+        w0 = qmmPack4s8(
+            ((qBase[base + 0] >> shift) & 3) * s0,
+            ((qBase[base + 1] >> shift) & 3) * s0,
+            ((qBase[base + 2] >> shift) & 3) * s0,
+            ((qBase[base + 3] >> shift) & 3) * s0);
+        w1 = qmmPack4s8(
+            ((qBase[16 + base + 0] >> shift) & 3) * s1,
+            ((qBase[16 + base + 1] >> shift) & 3) * s1,
+            ((qBase[16 + base + 2] >> shift) & 3) * s1,
+            ((qBase[16 + base + 3] >> shift) & 3) * s1);
+    } else if constexpr (Format == 7) {
+        // Q3_K (110 bytes / 256 elems, split16)
+        const float d = qmmLoadHalfUnaligned(blk + 108);
+        const int s0Idx = 2 * group;
+        const int s1Idx = s0Idx + 1;
+        const int lo0 = (blk[96 + (s0Idx & 7)] >> (4 * (s0Idx >> 3))) & 15;
+        const int hi0 = (blk[104 + (s0Idx & 3)] >> (2 * (s0Idx >> 2))) & 3;
+        const int lo1 = (blk[96 + (s1Idx & 7)] >> (4 * (s1Idx >> 3))) & 15;
+        const int hi1 = (blk[104 + (s1Idx & 3)] >> (2 * (s1Idx >> 2))) & 3;
+        d0 = d * static_cast<float>((lo0 | (hi0 << 4)) - 32);
+        d1 = d * static_cast<float>((lo1 | (hi1 << 4)) - 32);
+        const uint8_t* qBase = blk + 32 + (group >> 2) * 32;
+        const int shift = 2 * (group & 3);
+        const uint8_t hmBit = static_cast<uint8_t>(1u << group);
+        const int base = 4 * t;
+        int q0[4], q1[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int i0 = base + i;
+            const int i1 = 16 + base + i;
+            q0[i] = int((qBase[i0] >> shift) & 3) - ((blk[i0] & hmBit) ? 0 : 4);
+            q1[i] = int((qBase[i1] >> shift) & 3) - ((blk[i1] & hmBit) ? 0 : 4);
+        }
+        w0 = qmmPack4s8(q0[0], q0[1], q0[2], q0[3]);
+        w1 = qmmPack4s8(q1[0], q1[1], q1[2], q1[3]);
+    } else if constexpr (Format == 8 || Format == 9) {
+        // Q4_K (144 bytes) / Q5_K (176 bytes)
+        const uint8_t lowScale = blk[4 + (group & 3)];
+        const uint8_t lowMin = blk[8 + (group & 3)];
+        const uint8_t packed = blk[12 + (group & 3)];
+        const int sc = (group < 4) ? (lowScale & 63) : ((packed & 15) | ((lowScale >> 6) << 4));
+        const int mn = (group < 4) ? (lowMin & 63) : ((packed >> 4) | ((lowMin >> 6) << 4));
+        d0 = d1 = qmmLoadHalfUnaligned(blk) * static_cast<float>(sc);
+        bias0 = bias1 = -qmmLoadHalfUnaligned(blk + 2) * static_cast<float>(mn);
+        const uint8_t* qBase = blk + (Format == 8 ? 16 : 48) + (group >> 1) * 32;
+        const int shift = 4 * (group & 1);
+        const int base = 4 * t;
+        if constexpr (Format == 8) {
+            w0 = qmmPack4s8(
+                (qBase[base + 0] >> shift) & 15, (qBase[base + 1] >> shift) & 15,
+                (qBase[base + 2] >> shift) & 15, (qBase[base + 3] >> shift) & 15);
+            w1 = qmmPack4s8(
+                (qBase[16 + base + 0] >> shift) & 15, (qBase[16 + base + 1] >> shift) & 15,
+                (qBase[16 + base + 2] >> shift) & 15, (qBase[16 + base + 3] >> shift) & 15);
+        } else {
+            int q0[4], q1[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int i0 = base + i;
+                const int i1 = 16 + base + i;
+                q0[i] = ((qBase[i0] >> shift) & 15) | (((blk[16 + i0] >> group) & 1) << 4);
+                q1[i] = ((qBase[i1] >> shift) & 15) | (((blk[16 + i1] >> group) & 1) << 4);
+            }
+            w0 = qmmPack4s8(q0[0], q0[1], q0[2], q0[3]);
+            w1 = qmmPack4s8(q1[0], q1[1], q1[2], q1[3]);
+        }
+    } else if constexpr (Format == 10) {
+        // Q6_K (210 bytes / 256 elems, split16)
+        const float d = qmmLoadHalfUnaligned(blk + 208);
+        d0 = d * static_cast<float>(static_cast<int8_t>(blk[192 + 2 * group]));
+        d1 = d * static_cast<float>(static_cast<int8_t>(blk[192 + 2 * group + 1]));
+        const int half128 = group >> 2;
+        const int quarter = group & 3;
+        const uint8_t* qlBase = blk + half128 * 64 + (quarter & 1) * 32;
+        const int qlShift = 4 * (quarter >> 1);
+        const uint8_t* qhBase = blk + 128 + half128 * 32;
+        const int qhShift = 2 * quarter;
+        const int base = 4 * t;
+        int q0[4], q1[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int i0 = base + i;
+            const int i1 = 16 + base + i;
+            q0[i] = (((qlBase[i0] >> qlShift) & 15) | (((qhBase[i0] >> qhShift) & 3) << 4)) - 32;
+            q1[i] = (((qlBase[i1] >> qlShift) & 15) | (((qhBase[i1] >> qhShift) & 3) << 4)) - 32;
+        }
+        w0 = qmmPack4s8(q0[0], q0[1], q0[2], q0[3]);
+        w1 = qmmPack4s8(q1[0], q1[1], q1[2], q1[3]);
+    } else if constexpr (Format == 11) {
+        // Q8_K (292 bytes / 256 elems)
+        d0 = d1 = __uint_as_float(qmmLoadU32Unaligned(blk));
+        const uint8_t* qs = blk + 4 + group * 32;
+        w0 = qmmLoadU32Unaligned(qs + 4 * t);
+        w1 = qmmLoadU32Unaligned(qs + 16 + 4 * t);
+    } else if constexpr (Format == 12) {
+        // IQ2_XXS (66 bytes / 256 elems)
+        const uint32_t aux = qmmLoadU32Unaligned(blk + 6 + group * 8);
+        d0 = d1 = (qmmLoadHalfUnaligned(blk) * (static_cast<float>((aux >> 28) & 15u) + 0.5f)) * 0.25f;
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint32_t s7_0 = (aux >> (7 * l0)) & 127u;
+        const uint32_t s8_0 = s7_0 | ((static_cast<uint32_t>(__popc(s7_0)) & 1u) << 7);
+        const uint32_t s7_1 = (aux >> (7 * l1)) & 127u;
+        const uint32_t s8_1 = s7_1 | ((static_cast<uint32_t>(__popc(s7_1)) & 1u) << 7);
+        const uint64_t g0 = iq2xxs_grid[blk[2 + group * 8 + l0]];
+        const uint64_t g1 = iq2xxs_grid[blk[2 + group * 8 + l1]];
+        w0 = qmmApplySign4(hi4 ? static_cast<uint32_t>(g0 >> 32) : static_cast<uint32_t>(g0), (s8_0 >> (4 * hi4)) & 0xFu);
+        w1 = qmmApplySign4(hi4 ? static_cast<uint32_t>(g1 >> 32) : static_cast<uint32_t>(g1), (s8_1 >> (4 * hi4)) & 0xFu);
+    } else if constexpr (Format == 13) {
+        // IQ2_XS (74 bytes / 256 elems, split16)
+        const float dBase = qmmLoadHalfUnaligned(blk);
+        const uint8_t scByte = blk[66 + group];
+        d0 = (dBase * (static_cast<float>(scByte & 15u) + 0.5f)) * 0.25f;
+        d1 = (dBase * (static_cast<float>(scByte >> 4) + 0.5f)) * 0.25f;
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint16_t bits0 = qmmLoadU16Unaligned(blk + 2 + group * 8 + 2 * l0);
+        const uint16_t bits1 = qmmLoadU16Unaligned(blk + 2 + group * 8 + 2 * l1);
+        const uint32_t s7_0 = bits0 >> 9;
+        const uint32_t s8_0 = s7_0 | ((static_cast<uint32_t>(__popc(s7_0)) & 1u) << 7);
+        const uint32_t s7_1 = bits1 >> 9;
+        const uint32_t s8_1 = s7_1 | ((static_cast<uint32_t>(__popc(s7_1)) & 1u) << 7);
+        const uint64_t g0 = iq2xs_grid[bits0 & 511u];
+        const uint64_t g1 = iq2xs_grid[bits1 & 511u];
+        w0 = qmmApplySign4(hi4 ? static_cast<uint32_t>(g0 >> 32) : static_cast<uint32_t>(g0), (s8_0 >> (4 * hi4)) & 0xFu);
+        w1 = qmmApplySign4(hi4 ? static_cast<uint32_t>(g1 >> 32) : static_cast<uint32_t>(g1), (s8_1 >> (4 * hi4)) & 0xFu);
+    } else if constexpr (Format == 14) {
+        // IQ3_XXS (98 bytes / 256 elems)
+        const uint32_t aux = qmmLoadU32Unaligned(blk + 66 + group * 4);
+        d0 = d1 = (qmmLoadHalfUnaligned(blk) * (static_cast<float>((aux >> 28) & 15u) + 0.5f)) * 0.5f;
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint32_t s7_0 = (aux >> (7 * l0)) & 127u;
+        const uint32_t s8_0 = s7_0 | ((static_cast<uint32_t>(__popc(s7_0)) & 1u) << 7);
+        const uint32_t s7_1 = (aux >> (7 * l1)) & 127u;
+        const uint32_t s8_1 = s7_1 | ((static_cast<uint32_t>(__popc(s7_1)) & 1u) << 7);
+        w0 = qmmApplySign4(iq3xxs_grid[blk[2 + group * 8 + t]], (s8_0 >> (4 * hi4)) & 0xFu);
+        w1 = qmmApplySign4(iq3xxs_grid[blk[2 + group * 8 + 4 + t]], (s8_1 >> (4 * hi4)) & 0xFu);
+    } else if constexpr (Format == 15) {
+        // IQ1_S (50 bytes / 256 elems) with vectorized SWAR iq1_fold
+        const uint16_t high = qmmLoadU16Unaligned(blk + 34 + 2 * group);
+        const uint32_t sc = (high >> 12) & 7u;
+        const uint32_t delta = (high >> 15) & 1u;
+        d0 = d1 = (qmmLoadHalfUnaligned(blk) * static_cast<float>(2u * sc + 1u)) * 0.125f;
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint32_t idx0 = blk[2 + group * 4 + l0] | (((high >> (3 * l0)) & 7u) << 8);
+        const uint32_t idx1 = blk[2 + group * 4 + l1] | (((high >> (3 * l1)) & 7u) << 8);
+        const uint64_t g0 = iq1s_grid[idx0];
+        const uint64_t g1 = iq1s_grid[idx1];
+        w0 = qmmIq1Fold4(hi4 ? static_cast<uint32_t>(g0 >> 32) : static_cast<uint32_t>(g0), delta);
+        w1 = qmmIq1Fold4(hi4 ? static_cast<uint32_t>(g1 >> 32) : static_cast<uint32_t>(g1), delta);
+    } else if constexpr (Format == 16) {
+        // IQ4_NL (18 bytes / 32 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk);
+        const uint8_t* qs = blk + 2 + 4 * t;
+        const uint8_t b0 = qs[0], b1 = qs[1], b2 = qs[2], b3 = qs[3];
+        w0 = qmmPack4s8(kvalues_iq4nl[b0 & 15], kvalues_iq4nl[b1 & 15], kvalues_iq4nl[b2 & 15], kvalues_iq4nl[b3 & 15]);
+        w1 = qmmPack4s8(kvalues_iq4nl[b0 >> 4], kvalues_iq4nl[b1 >> 4], kvalues_iq4nl[b2 >> 4], kvalues_iq4nl[b3 >> 4]);
+    } else if constexpr (Format == 17) {
+        // IQ3_S (110 bytes / 256 elems)
+        const uint32_t sc = (blk[106 + (group >> 1)] >> (4 * (group & 1))) & 15u;
+        d0 = d1 = qmmLoadHalfUnaligned(blk) * static_cast<float>(1u + 2u * sc);
+        const uint8_t qh = blk[66 + group];
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint32_t idx0 = blk[2 + group * 8 + t] | (((qh >> t) & 1u) << 8);
+        const uint32_t idx1 = blk[2 + group * 8 + 4 + t] | (((qh >> (4 + t)) & 1u) << 8);
+        const uint32_t s8_0 = blk[74 + group * 4 + l0];
+        const uint32_t s8_1 = blk[74 + group * 4 + l1];
+        w0 = qmmApplySign4(iq3s_grid[idx0], (s8_0 >> (4 * hi4)) & 0xFu);
+        w1 = qmmApplySign4(iq3s_grid[idx1], (s8_1 >> (4 * hi4)) & 0xFu);
+    } else if constexpr (Format == 18) {
+        // IQ2_S (82 bytes / 256 elems, split16)
+        const float dBase = qmmLoadHalfUnaligned(blk);
+        const uint8_t scByte = blk[74 + group];
+        d0 = (dBase * (static_cast<float>(scByte & 15u) + 0.5f)) * 0.25f;
+        d1 = (dBase * (static_cast<float>(scByte >> 4) + 0.5f)) * 0.25f;
+        const uint8_t qh = blk[66 + group];
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint32_t idx0 = blk[2 + group * 4 + l0] | (((qh >> (2 * l0)) & 3u) << 8);
+        const uint32_t idx1 = blk[2 + group * 4 + l1] | (((qh >> (2 * l1)) & 3u) << 8);
+        const uint64_t g0 = iq2s_grid[idx0];
+        const uint64_t g1 = iq2s_grid[idx1];
+        const uint32_t s8_0 = blk[34 + group * 4 + l0];
+        const uint32_t s8_1 = blk[34 + group * 4 + l1];
+        w0 = qmmApplySign4(hi4 ? static_cast<uint32_t>(g0 >> 32) : static_cast<uint32_t>(g0), (s8_0 >> (4 * hi4)) & 0xFu);
+        w1 = qmmApplySign4(hi4 ? static_cast<uint32_t>(g1 >> 32) : static_cast<uint32_t>(g1), (s8_1 >> (4 * hi4)) & 0xFu);
+    } else if constexpr (Format == 19) {
+        // IQ4_XS (136 bytes / 256 elems)
+        const uint32_t scLow = (blk[4 + (group >> 1)] >> (4 * (group & 1))) & 15u;
+        const uint32_t scHi = (qmmLoadU16Unaligned(blk + 2) >> (2 * group)) & 3u;
+        d0 = d1 = qmmLoadHalfUnaligned(blk) * static_cast<float>(static_cast<int>(scLow | (scHi << 4)) - 32);
+        const uint8_t* qs = blk + 8 + group * 16 + 4 * t;
+        const uint8_t b0 = qs[0], b1 = qs[1], b2 = qs[2], b3 = qs[3];
+        w0 = qmmPack4s8(kvalues_iq4nl[b0 & 15], kvalues_iq4nl[b1 & 15], kvalues_iq4nl[b2 & 15], kvalues_iq4nl[b3 & 15]);
+        w1 = qmmPack4s8(kvalues_iq4nl[b0 >> 4], kvalues_iq4nl[b1 >> 4], kvalues_iq4nl[b2 >> 4], kvalues_iq4nl[b3 >> 4]);
+    } else if constexpr (Format == 20) {
+        // IQ1_M (56 bytes / 256 elems, split16) with vectorized SWAR iq1_fold
+        const uint16_t u0 = qmmLoadU16Unaligned(blk + 48);
+        const uint16_t u1 = qmmLoadU16Unaligned(blk + 50);
+        const uint16_t u2 = qmmLoadU16Unaligned(blk + 52);
+        const uint16_t u3 = qmmLoadU16Unaligned(blk + 54);
+        const uint16_t dBits = static_cast<uint16_t>((u0 >> 12) | ((u1 >> 8) & 0xF0u) | ((u2 >> 4) & 0xF00u) | (u3 & 0xF000u));
+        const float dBase = __half2float(__ushort_as_half(dBits));
+        const uint16_t scWord = qmmLoadU16Unaligned(blk + 48 + 2 * (group >> 1));
+        const uint32_t sc0 = (scWord >> (6 * (group & 1))) & 7u;
+        const uint32_t sc1 = (scWord >> (6 * (group & 1) + 3)) & 7u;
+        d0 = (dBase * static_cast<float>(2u * sc0 + 1u)) * 0.125f;
+        d1 = (dBase * static_cast<float>(2u * sc1 + 1u)) * 0.125f;
+        const int l0 = t >> 1;
+        const int l1 = 2 + l0;
+        const int hi4 = t & 1;
+        const uint8_t h0 = blk[32 + group * 2];
+        const uint8_t h1 = blk[32 + group * 2 + 1];
+        const uint32_t nib0 = (h0 >> (4 * (l0 & 1))) & 15u;
+        const uint32_t nib1 = (h1 >> (4 * (l1 & 1))) & 15u;
+        const uint32_t idx0 = blk[group * 4 + l0] | ((nib0 & 7u) << 8);
+        const uint32_t idx1 = blk[group * 4 + l1] | ((nib1 & 7u) << 8);
+        const uint64_t g0 = iq1s_grid[idx0];
+        const uint64_t g1 = iq1s_grid[idx1];
+        w0 = qmmIq1Fold4(hi4 ? static_cast<uint32_t>(g0 >> 32) : static_cast<uint32_t>(g0), nib0 >> 3);
+        w1 = qmmIq1Fold4(hi4 ? static_cast<uint32_t>(g1 >> 32) : static_cast<uint32_t>(g1), nib1 >> 3);
+    } else if constexpr (Format == 21) {
+        // TQ1_0 (54 bytes / 256 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk + 52);
+        auto decodeTq1 = [&](int e) -> int {
+            const int plane = (e < 160) ? (e / 32) : ((e < 240) ? ((e - 160) / 16) : ((e - 240) / 4));
+            const int at = (e < 160) ? (e % 32) : ((e < 240) ? (32 + (e - 160) % 16) : (48 + (e - 240) % 4));
+            int power = 1;
+            for (int p = 0; p < plane; ++p) power *= 3;
+            return (((static_cast<int>(blk[at]) * power) & 255) * 3 >> 8) - 1;
+        };
+        const int eBase = group * 32 + 4 * t;
+        w0 = qmmPack4s8(decodeTq1(eBase + 0), decodeTq1(eBase + 1), decodeTq1(eBase + 2), decodeTq1(eBase + 3));
+        w1 = qmmPack4s8(decodeTq1(eBase + 16), decodeTq1(eBase + 17), decodeTq1(eBase + 18), decodeTq1(eBase + 19));
+    } else {
+        // Format == 22: TQ2_0 (66 bytes / 256 elems)
+        d0 = d1 = qmmLoadHalfUnaligned(blk + 64);
+        const uint8_t* qBase = blk + (group >> 2) * 32;
+        const int shift = 2 * (group & 3);
+        const int base = 4 * t;
+        w0 = qmmPack4s8(
+            int((qBase[base + 0] >> shift) & 3) - 1,
+            int((qBase[base + 1] >> shift) & 3) - 1,
+            int((qBase[base + 2] >> shift) & 3) - 1,
+            int((qBase[base + 3] >> shift) & 3) - 1);
+        w1 = qmmPack4s8(
+            int((qBase[16 + base + 0] >> shift) & 3) - 1,
+            int((qBase[16 + base + 1] >> shift) & 3) - 1,
+            int((qBase[16 + base + 2] >> shift) & 3) - 1,
+            int((qBase[16 + base + 3] >> shift) & 3) - 1);
+    }
+}
+
+template <int Format, int MT, int NT>
+SD_KERNEL __launch_bounds__(128, 2) static void ggmlQMatMulInt8MmaMmvqKernel(
+    const void* __restrict__ actPtr,
+    int actDtypeCode,
+    const uint8_t* __restrict__ wBytes,
+    void* __restrict__ outPtr,
+    int outDtypeCode,
+    int M,
+    long long N,
+    long long K,
+    long long rowBytes,
+    bool exactResidual) {
+
+    const int tid = threadIdx.x;
+    const int warpId = tid >> 5;
+    const int laneId = tid & 31;
+    const int groupId = laneId >> 2;
+    const int t = laneId & 3;
+
+    constexpr int kCtaN = 4 * MT * 16;
+    const long long ctaNBase = static_cast<long long>(blockIdx.x) * kCtaN;
+    if (ctaNBase >= N) return;
+
+    __shared__ uint32_t sActHi0[4][16][4];
+    __shared__ uint32_t sActHi1[4][16][4];
+    __shared__ uint32_t sActMid0[4][16][4];
+    __shared__ uint32_t sActMid1[4][16][4];
+    __shared__ uint32_t sActLo0[4][16][4];
+    __shared__ uint32_t sActLo1[4][16][4];
+    __shared__ float sActScaleHi[4][16];
+    __shared__ float sActScaleMid[4][16];
+    __shared__ float sActScaleLo[4][16];
+    __shared__ float sActSum0[4][16];
+    __shared__ float sActSum1[4][16];
+
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            acc[mt][nt][0] = 0.0f;
+            acc[mt][nt][1] = 0.0f;
+            acc[mt][nt][2] = 0.0f;
+            acc[mt][nt][3] = 0.0f;
+        }
+    }
+
+    const uint8_t* wPtr0[MT];
+    const uint8_t* wPtr1[MT];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const long long n0 = ctaNBase + static_cast<long long>((warpId * MT + mt) * 16 + groupId);
+        const long long n1 = n0 + 8;
+        wPtr0[mt] = (n0 < N) ? (wBytes + n0 * rowBytes) : wBytes;
+        wPtr1[mt] = (n1 < N) ? (wBytes + n1 * rowBytes) : wBytes;
+    }
+
+    const long long totalSb = K / 32;
+    for (long long sbBase = 0; sbBase < totalSb; sbBase += 4) {
+        const int nSb = static_cast<int>((totalSb - sbBase) < 4 ? (totalSb - sbBase) : 4);
+
+        // Cooperative warp-per-subblock activation quantization with bit-exact __fdiv_rn scale (PR #3658).
+        if (warpId < nSb) {
+            const long long kOff = (sbBase + warpId) * 32 + laneId;
+            for (int m = 0; m < M; ++m) {
+                const float x = qmmLoadActFloat(actPtr, actDtypeCode, static_cast<long long>(m) * K + kOff);
+                float amax = fabsf(x);
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 16));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+
+                const float sHi = (amax > 0.0f && isfinite(amax)) ? __fdiv_rn(amax, 127.0f) : 0.0f;
+                const float invHi = (amax > 0.0f && isfinite(amax)) ? __fdiv_rn(127.0f, amax) : 0.0f;
+                const int8_t qHi = qmmClampS8(x * invHi);
+
+                int8_t* dstHi = (laneId < 16)
+                    ? reinterpret_cast<int8_t*>(sActHi0[warpId][m])
+                    : reinterpret_cast<int8_t*>(sActHi1[warpId][m]);
+                dstHi[laneId & 15] = qHi;
+
+                if (exactResidual) {
+                    const float rem1 = x - static_cast<float>(qHi) * sHi;
+                    float r1max = fabsf(rem1);
+                    r1max = fmaxf(r1max, __shfl_xor_sync(0xffffffffu, r1max, 16));
+                    r1max = fmaxf(r1max, __shfl_xor_sync(0xffffffffu, r1max, 8));
+                    r1max = fmaxf(r1max, __shfl_xor_sync(0xffffffffu, r1max, 4));
+                    r1max = fmaxf(r1max, __shfl_xor_sync(0xffffffffu, r1max, 2));
+                    r1max = fmaxf(r1max, __shfl_xor_sync(0xffffffffu, r1max, 1));
+                    const float sMid = (r1max > 0.0f && isfinite(r1max)) ? __fdiv_rn(r1max, 127.0f) : 0.0f;
+                    const float invMid = (r1max > 0.0f && isfinite(r1max)) ? __fdiv_rn(127.0f, r1max) : 0.0f;
+                    const int8_t qMid = qmmClampS8(rem1 * invMid);
+                    int8_t* dstMid = (laneId < 16)
+                        ? reinterpret_cast<int8_t*>(sActMid0[warpId][m])
+                        : reinterpret_cast<int8_t*>(sActMid1[warpId][m]);
+                    dstMid[laneId & 15] = qMid;
+
+                    const float rem2 = rem1 - static_cast<float>(qMid) * sMid;
+                    float r2max = fabsf(rem2);
+                    r2max = fmaxf(r2max, __shfl_xor_sync(0xffffffffu, r2max, 16));
+                    r2max = fmaxf(r2max, __shfl_xor_sync(0xffffffffu, r2max, 8));
+                    r2max = fmaxf(r2max, __shfl_xor_sync(0xffffffffu, r2max, 4));
+                    r2max = fmaxf(r2max, __shfl_xor_sync(0xffffffffu, r2max, 2));
+                    r2max = fmaxf(r2max, __shfl_xor_sync(0xffffffffu, r2max, 1));
+                    const float sLo = (r2max > 0.0f && isfinite(r2max)) ? __fdiv_rn(r2max, 127.0f) : 0.0f;
+                    const float invLo = (r2max > 0.0f && isfinite(r2max)) ? __fdiv_rn(127.0f, r2max) : 0.0f;
+                    const int8_t qLo = qmmClampS8(rem2 * invLo);
+                    int8_t* dstLo = (laneId < 16)
+                        ? reinterpret_cast<int8_t*>(sActLo0[warpId][m])
+                        : reinterpret_cast<int8_t*>(sActLo1[warpId][m]);
+                    dstLo[laneId & 15] = qLo;
+                    if (laneId == 0) {
+                        sActScaleMid[warpId][m] = sMid;
+                        sActScaleLo[warpId][m] = sLo;
+                    }
+                }
+
+                if constexpr (qmmFormatIsAffine(Format)) {
+                    float sHalf = x;
+                    sHalf += __shfl_xor_sync(0xffffffffu, sHalf, 8);
+                    sHalf += __shfl_xor_sync(0xffffffffu, sHalf, 4);
+                    sHalf += __shfl_xor_sync(0xffffffffu, sHalf, 2);
+                    sHalf += __shfl_xor_sync(0xffffffffu, sHalf, 1);
+                    if (laneId == 0) sActSum0[warpId][m] = sHalf;
+                    if (laneId == 16) sActSum1[warpId][m] = sHalf;
+                }
+
+                if (laneId == 0) {
+                    sActScaleHi[warpId][m] = sHi;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int sb = 0; sb < nSb; ++sb) {
+            const long long sbIdx = sbBase + sb;
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+                uint32_t a0, a2, a1, a3;
+                float d0_r0, d1_r0, b0_r0, b1_r0;
+                float d0_r1, d1_r1, b0_r1, b1_r1;
+                qmmDecodeMmaSubBlock<Format>(wPtr0[mt], sbIdx, t, a0, a2, d0_r0, d1_r0, b0_r0, b1_r0);
+                qmmDecodeMmaSubBlock<Format>(wPtr1[mt], sbIdx, t, a1, a3, d0_r1, d1_r1, b0_r1, b1_r1);
+
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const int mRowB = nt * 8 + groupId;
+                    const uint32_t b0Hi = (mRowB < M) ? sActHi0[sb][mRowB][t] : 0u;
+                    const uint32_t b1Hi = (mRowB < M) ? sActHi1[sb][mRowB][t] : 0u;
+
+                    const int m0 = nt * 8 + 2 * t;
+                    const int m1 = m0 + 1;
+                    const float sh0 = (m0 < M) ? sActScaleHi[sb][m0] : 0.0f;
+                    const float sh1 = (m1 < M) ? sActScaleHi[sb][m1] : 0.0f;
+
+                    if constexpr (qmmFormatIsSplit16(Format)) {
+                        int32_t res0[4], res1[4];
+                        qmmMmaS8M16N8K32(res0, a0, a1, 0u, 0u, b0Hi, 0u);
+                        qmmMmaS8M16N8K32(res1, 0u, 0u, a2, a3, 0u, b1Hi);
+                        acc[mt][nt][0] = fmaf(d0_r0 * sh0, static_cast<float>(res0[0]),
+                                              fmaf(d1_r0 * sh0, static_cast<float>(res1[0]), acc[mt][nt][0]));
+                        acc[mt][nt][1] = fmaf(d0_r0 * sh1, static_cast<float>(res0[1]),
+                                              fmaf(d1_r0 * sh1, static_cast<float>(res1[1]), acc[mt][nt][1]));
+                        acc[mt][nt][2] = fmaf(d0_r1 * sh0, static_cast<float>(res0[2]),
+                                              fmaf(d1_r1 * sh0, static_cast<float>(res1[2]), acc[mt][nt][2]));
+                        acc[mt][nt][3] = fmaf(d0_r1 * sh1, static_cast<float>(res0[3]),
+                                              fmaf(d1_r1 * sh1, static_cast<float>(res1[3]), acc[mt][nt][3]));
+
+                        if (exactResidual) {
+                            const uint32_t b0Mid = (mRowB < M) ? sActMid0[sb][mRowB][t] : 0u;
+                            const uint32_t b1Mid = (mRowB < M) ? sActMid1[sb][mRowB][t] : 0u;
+                            const float sm0 = (m0 < M) ? sActScaleMid[sb][m0] : 0.0f;
+                            const float sm1 = (m1 < M) ? sActScaleMid[sb][m1] : 0.0f;
+                            int32_t mid0[4], mid1[4];
+                            qmmMmaS8M16N8K32(mid0, a0, a1, 0u, 0u, b0Mid, 0u);
+                            qmmMmaS8M16N8K32(mid1, 0u, 0u, a2, a3, 0u, b1Mid);
+                            acc[mt][nt][0] = fmaf(d0_r0 * sm0, static_cast<float>(mid0[0]),
+                                                  fmaf(d1_r0 * sm0, static_cast<float>(mid1[0]), acc[mt][nt][0]));
+                            acc[mt][nt][1] = fmaf(d0_r0 * sm1, static_cast<float>(mid0[1]),
+                                                  fmaf(d1_r0 * sm1, static_cast<float>(mid1[1]), acc[mt][nt][1]));
+                            acc[mt][nt][2] = fmaf(d0_r1 * sm0, static_cast<float>(mid0[2]),
+                                                  fmaf(d1_r1 * sm0, static_cast<float>(mid1[2]), acc[mt][nt][2]));
+                            acc[mt][nt][3] = fmaf(d0_r1 * sm1, static_cast<float>(mid0[3]),
+                                                  fmaf(d1_r1 * sm1, static_cast<float>(mid1[3]), acc[mt][nt][3]));
+
+                            const uint32_t b0Lo = (mRowB < M) ? sActLo0[sb][mRowB][t] : 0u;
+                            const uint32_t b1Lo = (mRowB < M) ? sActLo1[sb][mRowB][t] : 0u;
+                            const float sl0 = (m0 < M) ? sActScaleLo[sb][m0] : 0.0f;
+                            const float sl1 = (m1 < M) ? sActScaleLo[sb][m1] : 0.0f;
+                            int32_t lo0[4], lo1[4];
+                            qmmMmaS8M16N8K32(lo0, a0, a1, 0u, 0u, b0Lo, 0u);
+                            qmmMmaS8M16N8K32(lo1, 0u, 0u, a2, a3, 0u, b1Lo);
+                            acc[mt][nt][0] = fmaf(d0_r0 * sl0, static_cast<float>(lo0[0]),
+                                                  fmaf(d1_r0 * sl0, static_cast<float>(lo1[0]), acc[mt][nt][0]));
+                            acc[mt][nt][1] = fmaf(d0_r0 * sl1, static_cast<float>(lo0[1]),
+                                                  fmaf(d1_r0 * sl1, static_cast<float>(lo1[1]), acc[mt][nt][1]));
+                            acc[mt][nt][2] = fmaf(d0_r1 * sl0, static_cast<float>(lo0[2]),
+                                                  fmaf(d1_r1 * sl0, static_cast<float>(lo1[2]), acc[mt][nt][2]));
+                            acc[mt][nt][3] = fmaf(d0_r1 * sl1, static_cast<float>(lo0[3]),
+                                                  fmaf(d1_r1 * sl1, static_cast<float>(lo1[3]), acc[mt][nt][3]));
+                        }
+                    } else {
+                        int32_t res[4];
+                        qmmMmaS8M16N8K32(res, a0, a1, a2, a3, b0Hi, b1Hi);
+                        acc[mt][nt][0] = fmaf(d0_r0 * sh0, static_cast<float>(res[0]), acc[mt][nt][0]);
+                        acc[mt][nt][1] = fmaf(d0_r0 * sh1, static_cast<float>(res[1]), acc[mt][nt][1]);
+                        acc[mt][nt][2] = fmaf(d0_r1 * sh0, static_cast<float>(res[2]), acc[mt][nt][2]);
+                        acc[mt][nt][3] = fmaf(d0_r1 * sh1, static_cast<float>(res[3]), acc[mt][nt][3]);
+
+                        if (exactResidual) {
+                            const uint32_t b0Mid = (mRowB < M) ? sActMid0[sb][mRowB][t] : 0u;
+                            const uint32_t b1Mid = (mRowB < M) ? sActMid1[sb][mRowB][t] : 0u;
+                            const float sm0 = (m0 < M) ? sActScaleMid[sb][m0] : 0.0f;
+                            const float sm1 = (m1 < M) ? sActScaleMid[sb][m1] : 0.0f;
+                            int32_t mid[4];
+                            qmmMmaS8M16N8K32(mid, a0, a1, a2, a3, b0Mid, b1Mid);
+                            acc[mt][nt][0] = fmaf(d0_r0 * sm0, static_cast<float>(mid[0]), acc[mt][nt][0]);
+                            acc[mt][nt][1] = fmaf(d0_r0 * sm1, static_cast<float>(mid[1]), acc[mt][nt][1]);
+                            acc[mt][nt][2] = fmaf(d0_r1 * sm0, static_cast<float>(mid[2]), acc[mt][nt][2]);
+                            acc[mt][nt][3] = fmaf(d0_r1 * sm1, static_cast<float>(mid[3]), acc[mt][nt][3]);
+
+                            const uint32_t b0Lo = (mRowB < M) ? sActLo0[sb][mRowB][t] : 0u;
+                            const uint32_t b1Lo = (mRowB < M) ? sActLo1[sb][mRowB][t] : 0u;
+                            const float sl0 = (m0 < M) ? sActScaleLo[sb][m0] : 0.0f;
+                            const float sl1 = (m1 < M) ? sActScaleLo[sb][m1] : 0.0f;
+                            int32_t lo[4];
+                            qmmMmaS8M16N8K32(lo, a0, a1, a2, a3, b0Lo, b1Lo);
+                            acc[mt][nt][0] = fmaf(d0_r0 * sl0, static_cast<float>(lo[0]), acc[mt][nt][0]);
+                            acc[mt][nt][1] = fmaf(d0_r0 * sl1, static_cast<float>(lo[1]), acc[mt][nt][1]);
+                            acc[mt][nt][2] = fmaf(d0_r1 * sl0, static_cast<float>(lo[2]), acc[mt][nt][2]);
+                            acc[mt][nt][3] = fmaf(d0_r1 * sl1, static_cast<float>(lo[3]), acc[mt][nt][3]);
+                        }
+
+                        if constexpr (qmmFormatIsAffine(Format)) {
+                            const float sum0_m0 = (m0 < M) ? sActSum0[sb][m0] : 0.0f;
+                            const float sum1_m0 = (m0 < M) ? sActSum1[sb][m0] : 0.0f;
+                            const float sum0_m1 = (m1 < M) ? sActSum0[sb][m1] : 0.0f;
+                            const float sum1_m1 = (m1 < M) ? sActSum1[sb][m1] : 0.0f;
+                            acc[mt][nt][0] = fmaf(b0_r0, sum0_m0, fmaf(b1_r0, sum1_m0, acc[mt][nt][0]));
+                            acc[mt][nt][1] = fmaf(b0_r0, sum0_m1, fmaf(b1_r0, sum1_m1, acc[mt][nt][1]));
+                            acc[mt][nt][2] = fmaf(b0_r1, sum0_m0, fmaf(b1_r1, sum1_m0, acc[mt][nt][2]));
+                            acc[mt][nt][3] = fmaf(b0_r1, sum0_m1, fmaf(b1_r1, sum1_m1, acc[mt][nt][3]));
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+        const long long n0 = ctaNBase + static_cast<long long>((warpId * MT + mt) * 16 + groupId);
+        const long long n1 = n0 + 8;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int m0 = nt * 8 + 2 * t;
+            const int m1 = m0 + 1;
+            if (n0 < N) {
+                if (m0 < M) qmmStoreOutFloat(outPtr, outDtypeCode, static_cast<long long>(m0) * N + n0, acc[mt][nt][0]);
+                if (m1 < M) qmmStoreOutFloat(outPtr, outDtypeCode, static_cast<long long>(m1) * N + n0, acc[mt][nt][1]);
+            }
+            if (n1 < N) {
+                if (m0 < M) qmmStoreOutFloat(outPtr, outDtypeCode, static_cast<long long>(m0) * N + n1, acc[mt][nt][2]);
+                if (m1 < M) qmmStoreOutFloat(outPtr, outDtypeCode, static_cast<long long>(m1) * N + n1, acc[mt][nt][3]);
+            }
+        }
+    }
+}
+
+template <int Format, int MT>
+static void launchQMatMulInt8MmaTile(
+    const void* actPtr, int actDtypeCode,
+    const uint8_t* wBytes,
+    void* outPtr, int outDtypeCode,
+    int M, long long N, long long K, long long rowBytes,
+    bool exactResidual, cudaStream_t stream) {
+
+    constexpr int kCtaN = 4 * MT * 16;
+    const dim3 grid(static_cast<unsigned int>((N + kCtaN - 1) / kCtaN), 1, 1);
+    const dim3 block(128, 1, 1);
+    if (M <= 8) {
+        ggmlQMatMulInt8MmaMmvqKernel<Format, MT, 1><<<grid, block, 0, stream>>>(
+            actPtr, actDtypeCode, wBytes, outPtr, outDtypeCode, M, N, K, rowBytes, exactResidual);
+    } else {
+        ggmlQMatMulInt8MmaMmvqKernel<Format, MT, 2><<<grid, block, 0, stream>>>(
+            actPtr, actDtypeCode, wBytes, outPtr, outDtypeCode, M, N, K, rowBytes, exactResidual);
+    }
+}
+
+static int qmmInt8MmaDtypeCode(DataType dt) {
+    if (dt == DataType::FLOAT32) return 0;
+    if (dt == DataType::HALF) return 1;
+    if (dt == DataType::BFLOAT16) return 2;
+    return -1;
+}
+
+static bool tryLaunchQMatMulInt8MmaMmvq(
+    sd::LaunchContext* context,
+    NDArray* act,
+    const uint8_t* wBytes,
+    NDArray* result,
+    long long M,
+    long long N,
+    long long K,
+    int quantType,
+    cudaStream_t* stream) {
+
+    const int mode = qmmInt8MmaMmvqMode();
+    if (mode == 0) return false;
+    if (M < 2 || M > 16 || N <= 0 || K < 32 || (K & 31) != 0) return false;
+    if (quantType < 0 || quantType > 22) return false;
+    if (zluda::isZludaRuntimeAvailable()) return false;
+
+    const int actCode = qmmInt8MmaDtypeCode(act->dataType());
+    const int outCode = qmmInt8MmaDtypeCode(result->dataType());
+    if (actCode < 0 || outCode < 0) return false;
+
+    const int blockElems = sd::kernelspec::ggml::blockElements(quantType);
+    const int blockBytes = sd::kernelspec::ggml::blockBytes(quantType);
+    if (blockElems <= 0 || blockBytes <= 0 || (K % blockElems) != 0) return false;
+
+    const int device = context->getDeviceID();
+    int smMajor = 0, smMinor = 0;
+    qmmDeviceSmVersion(device, smMajor, smMinor);
+    if (smMajor < 8) return false;
+
+    const bool exactResidual = (mode != 2);
+    const long long rowBytes = (K / blockElems) * static_cast<long long>(blockBytes);
+    const void* actPtr = act->specialBuffer();
+    void* outPtr = result->specialBuffer();
+    const int mInt = static_cast<int>(M);
+
+    // Basalt PR #5281: sm_89 5120-wide IQ1_S / IQ2_XXS uses MT=1 (64 cols/CTA, 2 blocks/SM)
+    // to prevent register spills on high-pressure codebook formats.
+    const bool useSm89LowRegTile = (smMajor == 8 && smMinor == 9 && K >= 5120 &&
+                                    (quantType == 12 || quantType == 15));
+
+    switch (quantType) {
+        case 0:  launchQMatMulInt8MmaTile<0, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 1:  launchQMatMulInt8MmaTile<1, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 2:  launchQMatMulInt8MmaTile<2, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 3:  launchQMatMulInt8MmaTile<3, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 4:  launchQMatMulInt8MmaTile<4, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 5:  launchQMatMulInt8MmaTile<5, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 6:  launchQMatMulInt8MmaTile<6, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 7:  launchQMatMulInt8MmaTile<7, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 8:  launchQMatMulInt8MmaTile<8, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 9:  launchQMatMulInt8MmaTile<9, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 10: launchQMatMulInt8MmaTile<10, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 11: launchQMatMulInt8MmaTile<11, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 12:
+            if (useSm89LowRegTile) {
+                launchQMatMulInt8MmaTile<12, 1>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream);
+            } else {
+                launchQMatMulInt8MmaTile<12, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream);
+            }
+            return true;
+        case 13: launchQMatMulInt8MmaTile<13, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 14: launchQMatMulInt8MmaTile<14, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 15:
+            if (useSm89LowRegTile) {
+                launchQMatMulInt8MmaTile<15, 1>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream);
+            } else {
+                launchQMatMulInt8MmaTile<15, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream);
+            }
+            return true;
+        case 16: launchQMatMulInt8MmaTile<16, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 17: launchQMatMulInt8MmaTile<17, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 18: launchQMatMulInt8MmaTile<18, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 19: launchQMatMulInt8MmaTile<19, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 20: launchQMatMulInt8MmaTile<20, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 21: launchQMatMulInt8MmaTile<21, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        case 22: launchQMatMulInt8MmaTile<22, 2>(actPtr, actCode, wBytes, outPtr, outCode, mInt, N, K, rowBytes, exactResidual, *stream); return true;
+        default: return false;
+    }
+}
+
 // ─── public entry point ───────────────────────────────────────────────────────
 void ggmlQMatMul(sd::LaunchContext* context,
                  sd::NDArray* activations,
@@ -7476,6 +8352,9 @@ void ggmlQMatMul(sd::LaunchContext* context,
     if (!exactSerialOrder) {
         NDArray* cacheableWeights = (weights == packedWeights) ? weights : nullptr;
         handledByCublas = tryLaunchQMatMulFp8Blackwell(context, act, cacheableWeights, wDev, result, M, N, K, quantType, stream, capturing);
+        if (!handledByCublas) {
+            handledByCublas = tryLaunchQMatMulInt8MmaMmvq(context, act, wDev, result, M, N, K, quantType, stream);
+        }
         if (!handledByCublas) {
             handledByCublas = tryLaunchQMatMulCublas(context, act, wDev, result, M, N, K, quantType, stream, capturing);
         }

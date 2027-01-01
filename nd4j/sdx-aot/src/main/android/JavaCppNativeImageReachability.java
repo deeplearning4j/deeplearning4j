@@ -232,7 +232,8 @@ public final class JavaCppNativeImageReachability {
     }
 
     private static String initializationProperties(Set<String> classes) {
-        return "Args = --initialize-at-run-time=" + String.join(",", classes) + "\n";
+        return "Args = -Dorg.bytedeco.javacpp.platform=" + expectedPlatform()
+                + " --initialize-at-run-time=" + String.join(",", classes) + "\n";
     }
 
     private static String reachabilityManifest(

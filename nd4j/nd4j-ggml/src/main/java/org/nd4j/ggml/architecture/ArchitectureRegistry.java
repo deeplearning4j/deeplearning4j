@@ -153,12 +153,15 @@ public class ArchitectureRegistry {
         register(new PhiArchitecture());
         register(new OpenELMArchitecture());
         register(new GptOssArchitecture());
+        register(new MiniCpmO55AudioArchitecture());
         register(new WhisperArchitecture());
         register(new GLMArchitecture());
         register(new Llama4Architecture());
         register(new SmolVLM2Architecture());
         register(new Qwen3VLArchitecture());
         register(new MiniCPMVArchitecture());
+        // MiniCPM-o 5.5 / MiniCPM-V 4.7 Vision Encoder + 16x Hierarchical Spatial Merger (GGUF mmproj "clip" + projector_type "minicpmo5")
+        register(new MiniCpmO55VisionArchitecture());
         // Qwen3-Next (GGUF architecture "qwen3next"): hybrid gated-delta/full attention + routed MoE + NextN/MTP
         register(new Qwen3NextArchitecture());
         // Qwen3.5-MoE (GGUF architecture "qwen35moe"): the qwen35 hybrid layers with a routed FFN + NextN/MTP
@@ -171,6 +174,10 @@ public class ArchitectureRegistry {
         register(new MuseGlimmerVisionArchitecture());
         // Mistral 5 / NemoChonk (GGUF "nemochonk"): 3-stream wide residual + GDP (Householder r=3) + NoPE MQA + DSA indexer + clamped ReLU^2 + Shortcut Latent MoE + MTP
         register(new NemoChonkArchitecture());
+        // BitNet b1.58 (GGUF "bitnet"): sub-layer RMSNorm (attn_sub_norm/ffn_sub_norm) + bitnet.hidden_activation (relu2 for Microsoft 2B4T / silu for 1bitLLM) + TQ1_0/TQ2_0
+        register(new BitNetArchitecture());
+        // Tencent Hy4.1-Flash (GGUF "hy_v4_flash" / "hy4-flash"): multi-stream Hyper-Connections + hybrid SWA/DSA MLA + external Engram streaming + latent clamped-SwiGLU MoE
+        register(new Hy4FlashArchitecture());
         register(new GenericArchitecture());
         loadServiceProviders();
     }

@@ -33,5 +33,11 @@ public enum Family {
     /** DeepSeek-V4.1 full-width-bar prompt encoder format. */
     DEEPSEEK,
     /** Meta Muse Glimmer 1.0/1.5 ({@code <|start|>role<|message|>...<|eot|>}). */
-    MUSE_GLIMMER
+    MUSE_GLIMMER,
+    /** Mistral 5 / NemoChonk ({@code [SYSTEM_PROMPT]...[MODEL_SETTINGS]...[INST]...[/INST]}). */
+    NEMOCHONK,
+    /** Tencent Hy4.1-Flash ({@code ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF}, 2-level {@code no_think}/{@code high} or 4-level effort). */
+    HY4_FLASH,
+    /** LG AI Research EXAONE 4.0 / EXAONE Deep ({@code [|system|]/[|user|]/[|assistant|]} with {@code <thought>} reasoning). */
+    EXAONE
 }

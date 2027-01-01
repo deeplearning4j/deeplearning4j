@@ -59,9 +59,11 @@ enum {
   SDX_LLM_ABI_VERSION = 2
 };
 
-/* Opaque handles. sdx_llm_runtime_t is a GraalVM isolate thread; sdx_llm_model_t
- * is an object handle valid only within the runtime that created it. */
+/* Opaque handles. sdx_llm_runtime_t is a GraalVM isolate thread; sdx_llm_isolate_t is
+ * the owning GraalVM isolate (for attaching additional worker threads); sdx_llm_model_t
+ * is an object handle valid across all threads attached to the same isolate. */
 typedef struct sdx_llm_runtime sdx_llm_runtime_t;
+typedef struct sdx_llm_isolate sdx_llm_isolate_t;
 typedef struct sdx_llm_model sdx_llm_model_t;
 
 /* Status codes — aligned with the sdx_status_t values of dsp_runtime_c.h. */
@@ -81,6 +83,15 @@ SDX_LLM_API sdx_llm_runtime_t* sdxLlmCreateRuntime(void);
 /* Tear the runtime down. All model handles created in it become invalid.
  * Returns 0 on success. */
 SDX_LLM_API int sdxLlmDestroyRuntime(sdx_llm_runtime_t* runtime);
+
+/* Return the GraalVM isolate owning this runtime thread (for attaching worker threads). */
+SDX_LLM_API sdx_llm_isolate_t* sdxLlmGetIsolate(sdx_llm_runtime_t* runtime);
+
+/* Attach the current OS thread to an existing isolate; returns a per-thread runtime handle. */
+SDX_LLM_API sdx_llm_runtime_t* sdxLlmAttachThread(sdx_llm_isolate_t* isolate);
+
+/* Detach a thread previously attached with sdxLlmAttachThread. Returns 0 on success. */
+SDX_LLM_API int sdxLlmDetachThread(sdx_llm_runtime_t* runtime);
 
 /* ABI version compiled into the library (compare with SDX_LLM_ABI_VERSION). */
 SDX_LLM_API int sdxLlmAbiVersion(sdx_llm_runtime_t* runtime);

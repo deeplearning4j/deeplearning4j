@@ -540,7 +540,8 @@ void bindFusedMembers() {
   bindFusedMember(SD_FUSED_MEMBER(FUSED_SOFTPLUS), "transform_strict/SoftPlus", unary);
   bindFusedMember(SD_FUSED_MEMBER(FUSED_SOFTSIGN), "transform_strict/SoftSign", unary);
 #if NOT_EXCLUDED(OP_hardsigmoid)
-  bindFusedMember(SD_FUSED_MEMBER(FUSED_HARD_SIGMOID), "hardsigmoid", unary);
+  bindFusedMember(SD_FUSED_MEMBER(FUSED_HARD_SIGMOID), "hardsigmoid", unary,
+                  {fusedFixed(static_cast<double>(0.2f)), fusedFixed(0.5)});
 #endif
   bindFusedMember(SD_FUSED_MEMBER(FUSED_HARDTANH), "transform_strict/HardTanh", unary);
   // RELU6's threshold binds the same SECONDARY role (fusedChainStep's `s`

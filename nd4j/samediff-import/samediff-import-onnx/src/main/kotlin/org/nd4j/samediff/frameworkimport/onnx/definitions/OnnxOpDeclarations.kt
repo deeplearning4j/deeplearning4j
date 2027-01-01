@@ -600,11 +600,9 @@ val max = OnnxMappingProcess(
 //TODO: Gradient
 //TODO: GraphCall
 val hardSigmoid = OnnxMappingProcess(
-        opName =  "hardsigmoid",
+        opName = "noop",
         inputFrameworkOpName = "HardSigmoid",
-        opMappingRegistry = onnxOpRegistry,
-        attributeMappingRules = booleanConstant(inputName = "inPlace",constantValue = false,argumentIndex = 0),
-        tensorMappingRules = listOf(mappingNDArrayInputs(mutableMapOf("input" to "X")))
+        opMappingRegistry = onnxOpRegistry
 )
 
 val hardSwish = OnnxMappingProcess(

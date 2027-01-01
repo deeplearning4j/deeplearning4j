@@ -46,6 +46,7 @@
 #include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <ops/declarable/helpers/per_token_quant.h>
 #include <atomic>
+#include <cstdlib>
 #include <string>
 #include <type_traits>
 
@@ -3598,13 +3599,13 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, kMinBlocksPerSm) void fusedGQADe
   // Stage Q row into registers once per warp lane.
   const int qCols = static_cast<int>((headDim + WARP_SIZE - 1) / WARP_SIZE);
   const int vCols = static_cast<int>((valueDim + WARP_SIZE - 1) / WARP_SIZE);
-  AccT qReg[GQA_SPLITK_MAX_DIM_PER_LANE];
+  AccT qReg[kMaxDimPerLane];
   for (int c = 0; c < qCols; ++c) {
     const LongType d = static_cast<LongType>(c * WARP_SIZE + lane);
     qReg[c] = (d < headDim) ? static_cast<AccT>(Q[d * qStride3]) : static_cast<AccT>(0);
   }
 
-  AccT runOut[GQA_SPLITK_MAX_DIM_PER_LANE];
+  AccT runOut[kMaxDimPerLane];
   if (warpId == 0) {
     for (int c = 0; c < vCols; ++c) runOut[c] = static_cast<AccT>(0);
   }
@@ -3701,7 +3702,7 @@ SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, kMinBlocksPerSm) void fusedGQADe
     const auto blend = kernelspec::onlineSoftmaxBlend(softmax, frame, tileSum, /*normalizeBeforePv=*/true);
 
     // Step 4: Warp-cooperative coalesced P @ V (all 128 threads active, 0 V smem staging).
-    AccT warpV[GQA_SPLITK_MAX_DIM_PER_LANE];
+    AccT warpV[kMaxDimPerLane];
     for (int c = 0; c < vCols; ++c) warpV[c] = static_cast<AccT>(0);
     for (int r = warpId; r < tileSize; r += GQA_SPLITK_WARPS) {
       const AccT w = sharedScores[r] * blend.weightScale;
@@ -3867,6 +3868,63 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
 
     const AccT gSum = sGlobalSum;
     const int activeSplits = sActiveSplits;
+    T* O = output + batchIdx * oStride0 + qHead * oStride2;
+    const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
+    const LongType gateRowBase = outputGate.gateDtype != 0
+        ? (batchIdx * outputGate.stride0 + qHead * outputGate.stride2) : 0;
+
+    if (slices == 1) {
+      for (LongType dCur = d; dCur < valueDim; dCur += static_cast<LongType>(dimThreads)) {
+        AccT acc = static_cast<AccT>(0);
+        if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
+          const AccT* pOutBase = partialOut + headBase * valueDim + dCur;
+          int s = 0;
+          for (; s + 7 < activeSplits; s += 8) {
+            const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+            const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+            const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
+            const AccT v3 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 3]) * valueDim);
+            const AccT v4 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 4]) * valueDim);
+            const AccT v5 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 5]) * valueDim);
+            const AccT v6 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 6]) * valueDim);
+            const AccT v7 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 7]) * valueDim);
+            acc += v0 * sWeights[s + 0];
+            acc += v1 * sWeights[s + 1];
+            acc += v2 * sWeights[s + 2];
+            acc += v3 * sWeights[s + 3];
+            acc += v4 * sWeights[s + 4];
+            acc += v5 * sWeights[s + 5];
+            acc += v6 * sWeights[s + 6];
+            acc += v7 * sWeights[s + 7];
+          }
+          if (s + 3 < activeSplits) {
+            const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+            const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+            const AccT v2 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 2]) * valueDim);
+            const AccT v3 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 3]) * valueDim);
+            acc += v0 * sWeights[s + 0];
+            acc += v1 * sWeights[s + 1];
+            acc += v2 * sWeights[s + 2];
+            acc += v3 * sWeights[s + 3];
+            s += 4;
+          }
+          if (s + 1 < activeSplits) {
+            const AccT v0 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 0]) * valueDim);
+            const AccT v1 = flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s + 1]) * valueDim);
+            acc += v0 * sWeights[s + 0];
+            acc += v1 * sWeights[s + 1];
+            s += 2;
+          }
+          if (s < activeSplits) {
+            acc += flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s]) * valueDim) * sWeights[s];
+          }
+        } else if (sd::math::sd_isnan(gSum)) {
+          acc = gSum;
+        }
+        O[dCur * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, dCur);
+      }
+      return;
+    }
 
     AccT acc = static_cast<AccT>(0);
     if (d < valueDim && gSum > static_cast<AccT>(0) && activeSplits > 0) {
@@ -3915,63 +3973,57 @@ SD_KERNEL void fusedGQADecodeSplitCombineKernel(
         acc += flashLoadScalarLdg(pOutBase + static_cast<LongType>(sSplitIdx[s]) * valueDim) * sWeights[s];
       }
     }
-    if (slices > 1) {
-      if (slice > 0 && d < valueDim) {
-        sSliceOut[(slice - 1) * dimThreads + static_cast<int>(d)] = acc;
+    if (slice > 0 && d < valueDim) {
+      sSliceOut[(slice - 1) * dimThreads + static_cast<int>(d)] = acc;
+    }
+    __syncthreads();
+    if (slice != 0 || d >= valueDim) return;
+    if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
+      for (int sl = 1; sl < slices; ++sl) {
+        acc += sSliceOut[(sl - 1) * dimThreads + static_cast<int>(d)];
       }
-      __syncthreads();
-      if (slice != 0 || d >= valueDim) return;
-      if (gSum > static_cast<AccT>(0) && activeSplits > 0) {
-        for (int sl = 1; sl < slices; ++sl) {
-          acc += sSliceOut[(sl - 1) * dimThreads + static_cast<int>(d)];
-        }
-      }
-    } else if (d >= valueDim) {
-      return;
     }
     if (!(gSum > static_cast<AccT>(0) && activeSplits > 0) && sd::math::sd_isnan(gSum)) {
       acc = gSum;
     }
 
-    T* O = output + batchIdx * oStride0 + qHead * oStride2;
-    const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
-    const LongType gateRowBase = outputGate.gateDtype != 0
-        ? (batchIdx * outputGate.stride0 + qHead * outputGate.stride2) : 0;
     O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
     return;
   }
 
-  if (slice != 0 || d >= valueDim) return;
-
-  AccT gMax = kernelspec::softmaxMaskedScore(softmax);
-  AccT gSum = static_cast<AccT>(0);
-  AccT acc = static_cast<AccT>(0);
-
-  for (int s = 0; s < numSplits; ++s) {
-    const LongType idx = headBase + static_cast<LongType>(s);
-    const AccT m_s = partialMax[idx];
-    const AccT l_s = partialSum[idx];
-    if (l_s == static_cast<AccT>(0) && !sd::math::sd_isnan(m_s) && !sd::math::sd_isnan(l_s)) continue;
-    const auto frame = kernelspec::onlineSoftmaxFrame(softmax, gMax, gSum, m_s);
-    const AccT beta = kernelspec::softmaxWeight(softmax, m_s, frame.max);
-    const AccT scaledNew = l_s * beta;
-    const AccT newSum = frame.mass + scaledNew;
-    if (newSum > static_cast<AccT>(0)) {
-      const AccT wOld = frame.mass / newSum;
-      const AccT wNew = scaledNew / newSum;
-      acc = acc * wOld + partialOut[idx * valueDim + d] * wNew;
-    } else if (sd::math::sd_isnan(newSum)) {
-      acc = newSum;
-    }
-    gMax = frame.max;
-    gSum = newSum;
-  }
+  if (slice != 0) return;
 
   T* O = output + batchIdx * oStride0 + qHead * oStride2;
-  const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
   const LongType gateRowBase = outputGate.gateDtype != 0
       ? (batchIdx * outputGate.stride0 + qHead * outputGate.stride2) : 0;
-  O[d * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, d);
+  for (LongType dCur = d; dCur < valueDim; dCur += static_cast<LongType>(dimThreads)) {
+    AccT gMax = kernelspec::softmaxMaskedScore(softmax);
+    AccT gSum = static_cast<AccT>(0);
+    AccT acc = static_cast<AccT>(0);
+
+    for (int s = 0; s < numSplits; ++s) {
+      const LongType idx = headBase + static_cast<LongType>(s);
+      const AccT m_s = partialMax[idx];
+      const AccT l_s = partialSum[idx];
+      if (l_s == static_cast<AccT>(0) && !sd::math::sd_isnan(m_s) && !sd::math::sd_isnan(l_s)) continue;
+      const auto frame = kernelspec::onlineSoftmaxFrame(softmax, gMax, gSum, m_s);
+      const AccT beta = kernelspec::softmaxWeight(softmax, m_s, frame.max);
+      const AccT scaledNew = l_s * beta;
+      const AccT newSum = frame.mass + scaledNew;
+      if (newSum > static_cast<AccT>(0)) {
+        const AccT wOld = frame.mass / newSum;
+        const AccT wNew = scaledNew / newSum;
+        acc = acc * wOld + partialOut[idx * valueDim + dCur] * wNew;
+      } else if (sd::math::sd_isnan(newSum)) {
+        acc = newSum;
+      }
+      gMax = frame.max;
+      gSum = newSum;
+    }
+
+    const bool valid = gSum > static_cast<AccT>(0) || sd::math::sd_isnan(gSum);
+    O[dCur * oStride3] = flashApplyOutputGate<T, AccT>(valid ? acc : static_cast<AccT>(0), outputGate, gateRowBase, dCur);
+  }
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -4672,9 +4724,34 @@ int gqaDecodeDeviceMaxOptinSmem(int device) {
   return smem;
 }
 
+size_t gqaSplitMaxScratchBytes() {
+  const char* env = std::getenv("SD_SPLITKV_MAX_SCRATCH_BYTES");
+  if (env != nullptr && env[0] != '\0') {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(env, &end, 10);
+    if (end != env && *end == '\0' && parsed > 0) {
+      return static_cast<size_t>(parsed);
+    }
+  }
+  return kDefaultMaxSplitKvScratchBytes;
+}
+
+int capSplitKvSplitsForScratch(int numSplits, LongType totalQueries, LongType valueDim, size_t accBytes) {
+  if (numSplits <= 1 || totalQueries <= 0 || valueDim <= 0 || accBytes == 0) return numSplits;
+  const size_t maxBytes = gqaSplitMaxScratchBytes();
+  const size_t elemsPerSplit = static_cast<size_t>(valueDim) + 2u;
+  if (static_cast<size_t>(totalQueries) > maxBytes / accBytes) return 0;
+  const size_t bytesPerQueryPerSplit = elemsPerSplit * accBytes;
+  if (bytesPerQueryPerSplit == 0 || static_cast<size_t>(totalQueries) > maxBytes / bytesPerQueryPerSplit) return 0;
+  const size_t perSplitBytes = static_cast<size_t>(totalQueries) * bytesPerQueryPerSplit;
+  const size_t maxAllowedSplits = maxBytes / perSplitBytes;
+  return static_cast<size_t>(numSplits) > maxAllowedSplits ? static_cast<int>(maxAllowedSplits) : numSplits;
+}
+
 void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream) {
   static thread_local GqaSplitScratchSlot tl_scratch[16] = {};
   if (device < 0 || device >= 16) return nullptr;
+  if (neededBytes > gqaSplitMaxScratchBytes()) return nullptr;
   if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
     return tl_scratch[device].ptr;
   }
@@ -4701,6 +4778,8 @@ void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream
 int gqaDecodeDeviceSmCount(int device);
 int gqaDecodeDeviceSmMajor(int device);
 int gqaDecodeDeviceMaxOptinSmem(int device);
+size_t gqaSplitMaxScratchBytes();
+int capSplitKvSplitsForScratch(int numSplits, LongType totalQueries, LongType valueDim, size_t accBytes);
 void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream);
 
 #endif
@@ -10253,10 +10332,11 @@ void fusedGQADecodeImplLauncher(
 
  validateFusedGQADecodeGrid(numQHeads, batch, seqQ);
 
-  // Flash-Decoding Split-KV fast path for single-query decode with long KV caches.
-  if (sparseParams.blocks == nullptr &&
-      seqQ == 1 && seqKV >= 512 && headDim >= 32 && headDim <= 256 && valueDim >= 32 && valueDim <= 256 &&
-      numQHeads <= 65535 && batch <= 65535) {
+ // Flash-Decoding Split-KV fast path for single-query decode with long KV caches.
+ // Supports headDim/valueDim up to 576 (Gemma-4 512-dim global layers and DeepSeek MLA (576, 512) / (128, 512)).
+ if (sparseParams.blocks == nullptr &&
+     seqQ == 1 && seqKV >= 512 && headDim >= 32 && headDim <= 576 && valueDim >= 32 && valueDim <= 576 &&
+     numQHeads <= 65535 && batch <= 65535) {
    const LongType totalHeads = numQHeads * batch;
    int dev = 0;
    if (cudaGetDevice(&dev) == cudaSuccess) {
@@ -10281,25 +10361,30 @@ void fusedGQADecodeImplLauncher(
                headsPerKvHead * GQA_SPLITK_WARPS * valueDim +
                headsPerKvHead * valueDim) * sizeof(AccT)
          : static_cast<size_t>(0);
-      const bool useGqaGroupedSplit =
-          headsPerKvHead >= 2 && headsPerKvHead <= GQA_SPLITK_MAX_GROUP &&
-          static_cast<int>(headsPerKvHead) * vColsHost <= GQA_SPLITK_MAX_GROUP_VCOLS &&
-          (numQHeads % headsPerKvHead) == 0 &&
-          (numQHeads / headsPerKvHead) == numKvHeads &&
-          numKvHeads <= 65535 &&
-          gqaSmem > 0 && gqaSmem <= 48 * 1024;
-      // When G * vCols > GQA_SPLITK_MAX_GROUP_VCOLS (e.g. Qwen3.8-27B G=6, headDim=256 => 48 > 32)
-      // and fused RoPE is not active, prefer fusedGQADecodeMultiQSplitKernel (below) over the
-      // ungrouped fusedGQADecodeSplitKernel so all G query heads share a single KV cache pass.
-      const bool preferMultiQGroupedForSeq1 =
-          !useGqaGroupedSplit && ropeParams.cosDtype == 0 &&
-          headDim == valueDim && (headDim == 64 || headDim == 128 || headDim == 256) &&
-          headsPerKvHead >= 2 && headsPerKvHead <= GQA_MULTIQ_MAX_TOTAL_Q &&
-          (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
-          numKvHeads <= 65535 &&
+     const bool useGqaGroupedSplit =
+         headDim <= 256 && valueDim <= 256 &&
+         headsPerKvHead >= 2 && headsPerKvHead <= GQA_SPLITK_MAX_GROUP &&
+         static_cast<int>(headsPerKvHead) * vColsHost <= GQA_SPLITK_MAX_GROUP_VCOLS &&
+         (numQHeads % headsPerKvHead) == 0 &&
+         (numQHeads / headsPerKvHead) == numKvHeads &&
+         numKvHeads <= 65535 &&
+         gqaSmem > 0 && gqaSmem <= 48 * 1024;
+     // When G * vCols > GQA_SPLITK_MAX_GROUP_VCOLS (e.g. Qwen3.8-27B G=6, headDim=256 => 48 > 32,
+     // or Gemma-4 symmetric 512x512 FP32/FP16/BF16 with G<=16) and fused RoPE is not active, prefer
+     // fusedGQADecodeMultiQSplitKernel (below) over the ungrouped fusedGQADecodeSplitKernel so all G
+     // query heads share a single KV cache pass.
+     const bool preferMultiQGroupedForSeq1 =
+         !useGqaGroupedSplit && ropeParams.cosDtype == 0 &&
+         headDim == valueDim &&
+         ((headDim == 64 || headDim == 128 || headDim == 256) ||
+          (headDim == 512 && sizeof(AccT) == sizeof(float) && headsPerKvHead <= GQA_MULTIQ_WARPS)) &&
+         headsPerKvHead >= 2 && headsPerKvHead <= GQA_MULTIQ_MAX_TOTAL_Q &&
+         (numQHeads % headsPerKvHead) == 0 && (numQHeads / headsPerKvHead) == numKvHeads &&
+         numKvHeads <= 65535 &&
+         (headDim == 512 ||
           static_cast<size_t>(GQA_MULTIQ_TILE_KV) * static_cast<size_t>(headDim) * sizeof(KV) +
               static_cast<size_t>(headsPerKvHead + ((attnBias != nullptr && biasStride1 == 0) ? 1 : 0)) *
-                  static_cast<size_t>(GQA_MULTIQ_TILE_KV) * sizeof(AccT) <= 48 * 1024;
+                  static_cast<size_t>(GQA_MULTIQ_TILE_KV) * sizeof(AccT) <= 48 * 1024);
      if (!preferMultiQGroupedForSeq1) {
      const LongType workUnits = useGqaGroupedSplit ? (numKvHeads * batch) : totalHeads;
      const LongType maxActiveKV = (windowSize > 0)
@@ -10355,6 +10440,7 @@ void fusedGQADecodeImplLauncher(
          numSplits = oneWaveSplits;
        }
      }
+     numSplits = capSplitKvSplitsForScratch(numSplits, totalHeads, valueDim, sizeof(AccT));
      if (numSplits >= 2) {
        const size_t totalPartials = static_cast<size_t>(totalHeads) * static_cast<size_t>(numSplits);
        const size_t outElems = totalPartials * static_cast<size_t>(valueDim);
@@ -10572,9 +10658,10 @@ void fusedGQADecodeImplLauncher(
      const int maxBySeq = (workUnits * baseMaxBySeq < smCount)
          ? static_cast<int>(effectiveSeqKVMq / 32 < 64 ? effectiveSeqKVMq / 32 : 64)
          : baseMaxBySeq;
-      const int desired = static_cast<int>(targetBlocks / workUnits);
-      int numSplits = desired < maxBySeq ? desired : maxBySeq;
-      if (numSplits >= 2) {
+     const int desired = static_cast<int>(targetBlocks / workUnits);
+     int numSplits = desired < maxBySeq ? desired : maxBySeq;
+     numSplits = capSplitKvSplitsForScratch(numSplits, batch * seqQ * numQHeads, valueDim, sizeof(AccT));
+     if (numSplits >= 2) {
        const size_t totalPartials =
            static_cast<size_t>(batch) * static_cast<size_t>(seqQ) *
            static_cast<size_t>(numQHeads) * static_cast<size_t>(numSplits);
@@ -11537,7 +11624,29 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
       const int8_t* kRow = kBase + kvIdx * kStride1;
       const float kRowScale =
           int8KvRowScale(kRow, codeBytes, kScaleBase != nullptr ? kScaleBase + kvIdx * kScaleStride1 : nullptr);
-      if (fp8Format == ops::helpers::KV_RESOLVED_INT4) {
+      if (fp8Format == ops::helpers::KV_RESOLVED_NVFP4) {
+        const LongType packedBytes = ops::helpers::kvNvfp4PackedBytes(headDim);
+        for (LongType j = 0; j < packedBytes; j++) {
+          const LongType d = 2 * j;
+          const uint8_t packed = static_cast<uint8_t>(kRow[j * kStride3]);
+          const uint8_t scaleByte = static_cast<uint8_t>(kRow[(packedBytes + (d >> 4)) * kStride3]);
+          float evenVal = 0.0f;
+          float oddVal = 0.0f;
+          ops::helpers::kvDecodeNvfp4Pair(packed, scaleByte, evenVal, oddVal);
+          const AccT v0 = kRowScale == 1.0f
+                              ? static_cast<AccT>(evenVal)
+                              : ops::helpers::reproducible::multiply<AccT>(static_cast<AccT>(evenVal),
+                                                                           static_cast<AccT>(kRowScale));
+          dot += static_cast<AccT>(Q[d * qStride3]) * v0;
+          if (d + 1 < headDim) {
+            const AccT v1 = kRowScale == 1.0f
+                                ? static_cast<AccT>(oddVal)
+                                : ops::helpers::reproducible::multiply<AccT>(static_cast<AccT>(oddVal),
+                                                                             static_cast<AccT>(kRowScale));
+            dot += static_cast<AccT>(Q[(d + 1) * qStride3]) * v1;
+          }
+        }
+      } else if (fp8Format == ops::helpers::KV_RESOLVED_INT4) {
         // INT4: every element is code * rowScale, then the float dot over those values.
         for (LongType d = 0; d < headDim; d++) {
           dot += static_cast<AccT>(Q[d * qStride3]) *
@@ -11680,6 +11789,9 @@ SD_KERNEL __launch_bounds__(512, 1) void fusedGQADecodeQuantisedKernel(
         if (kvIdx < minKV || kvIdx >= maxKV) continue;
         const AccT value = kvIdx == ownRow
                                ? static_cast<AccT>(currentVBase[queryIdx * currentVStride1 + d * currentVStride3])
+                           : fp8Format == ops::helpers::KV_RESOLVED_NVFP4
+                               ? ops::helpers::kvDequantizeNvfp4Element<AccT>(vBase + kvIdx * vStride1, vStride3,
+                                                                              headDim, d, sharedVScale[k])
                            : fp8Format == ops::helpers::KV_RESOLVED_INT4
                                ? ops::helpers::kvDequantizeInt4<AccT>(
                                      ops::helpers::kvInt4Code(vBase + kvIdx * vStride1, vStride3, d), sharedVScale[k])
@@ -11806,6 +11918,89 @@ template <int kMaxCols>
 static SD_DEVICE SD_INLINE void flashLoadQuantLaneColsUnscaled(
     const int8_t* __restrict__ row, const float* __restrict__ sLut, int fp8Format, int lane, float out[kMaxCols]) {
   const int dBase = lane * kMaxCols;
+  if (fp8Format == ops::helpers::KV_RESOLVED_INT4) {
+    const int byteBase = dBase >> 1;
+    if constexpr (kMaxCols == 2) {
+      const uint8_t b0 = static_cast<uint8_t>(__ldcs(row + byteBase));
+      out[0] = static_cast<float>(ops::helpers::kvUnpackInt4(b0, false));
+      out[1] = static_cast<float>(ops::helpers::kvUnpackInt4(b0, true));
+    } else if constexpr (kMaxCols == 4) {
+      uint8_t b0, b1;
+      if ((reinterpret_cast<uintptr_t>(row + byteBase) & 1u) == 0u) {
+        const uint16_t packed = __ldcs(reinterpret_cast<const uint16_t*>(row + byteBase));
+        b0 = static_cast<uint8_t>(packed & 0xFFu);
+        b1 = static_cast<uint8_t>(packed >> 8);
+      } else {
+        b0 = static_cast<uint8_t>(__ldcs(row + byteBase));
+        b1 = static_cast<uint8_t>(__ldcs(row + byteBase + 1));
+      }
+      out[0] = static_cast<float>(ops::helpers::kvUnpackInt4(b0, false));
+      out[1] = static_cast<float>(ops::helpers::kvUnpackInt4(b0, true));
+      out[2] = static_cast<float>(ops::helpers::kvUnpackInt4(b1, false));
+      out[3] = static_cast<float>(ops::helpers::kvUnpackInt4(b1, true));
+    } else if constexpr (kMaxCols == 8) {
+      uint8_t b[4];
+      if ((reinterpret_cast<uintptr_t>(row + byteBase) & 3u) == 0u) {
+        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(row + byteBase));
+        b[0] = static_cast<uint8_t>(packed & 0xFFu);
+        b[1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        b[2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+        b[3] = static_cast<uint8_t>(packed >> 24);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          b[i] = static_cast<uint8_t>(__ldcs(row + byteBase + i));
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        out[2 * i] = static_cast<float>(ops::helpers::kvUnpackInt4(b[i], false));
+        out[2 * i + 1] = static_cast<float>(ops::helpers::kvUnpackInt4(b[i], true));
+      }
+    }
+    return;
+  }
+  if (fp8Format == ops::helpers::KV_RESOLVED_NVFP4) {
+    constexpr int kPackedBytes = (32 * kMaxCols) >> 1;
+    const int byteBase = dBase >> 1;
+    // kMaxCols in {2, 4, 8} divides 16, so all elements owned by a lane share one NVFP4 micro-block scale.
+    const uint8_t scaleByte = static_cast<uint8_t>(__ldcs(row + kPackedBytes + (dBase >> 4)));
+    if constexpr (kMaxCols == 2) {
+      const uint8_t b0 = static_cast<uint8_t>(__ldcs(row + byteBase));
+      ops::helpers::kvDecodeNvfp4Pair(b0, scaleByte, out[0], out[1]);
+    } else if constexpr (kMaxCols == 4) {
+      uint8_t b0, b1;
+      if ((reinterpret_cast<uintptr_t>(row + byteBase) & 1u) == 0u) {
+        const uint16_t packed = __ldcs(reinterpret_cast<const uint16_t*>(row + byteBase));
+        b0 = static_cast<uint8_t>(packed & 0xFFu);
+        b1 = static_cast<uint8_t>(packed >> 8);
+      } else {
+        b0 = static_cast<uint8_t>(__ldcs(row + byteBase));
+        b1 = static_cast<uint8_t>(__ldcs(row + byteBase + 1));
+      }
+      ops::helpers::kvDecodeNvfp4Pair(b0, scaleByte, out[0], out[1]);
+      ops::helpers::kvDecodeNvfp4Pair(b1, scaleByte, out[2], out[3]);
+    } else if constexpr (kMaxCols == 8) {
+      uint8_t b[4];
+      if ((reinterpret_cast<uintptr_t>(row + byteBase) & 3u) == 0u) {
+        const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(row + byteBase));
+        b[0] = static_cast<uint8_t>(packed & 0xFFu);
+        b[1] = static_cast<uint8_t>((packed >> 8) & 0xFFu);
+        b[2] = static_cast<uint8_t>((packed >> 16) & 0xFFu);
+        b[3] = static_cast<uint8_t>(packed >> 24);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          b[i] = static_cast<uint8_t>(__ldcs(row + byteBase + i));
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        ops::helpers::kvDecodeNvfp4Pair(b[i], scaleByte, out[2 * i], out[2 * i + 1]);
+      }
+    }
+    return;
+  }
   if constexpr (kMaxCols == 4) {
     if ((reinterpret_cast<uintptr_t>(row) & 3u) == 0u) {
       const uint32_t packed = __ldcs(reinterpret_cast<const uint32_t*>(row + dBase));
@@ -11844,7 +12039,7 @@ static SD_DEVICE SD_INLINE void flashLoadQuantLaneColsUnscaled(
 }
 
 template <typename T, typename B, int kMaxG, int kMaxCols>
-SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kMaxG * kMaxCols > 16) ? 2 : 5)
+SD_KERNEL __launch_bounds__(GQA_SPLITK_THREADS, (kMaxG * kMaxCols >= 64) ? 1 : ((kMaxG * kMaxCols > 16) ? 2 : 5))
 void fusedGQADecodeGqaSplitQuantisedKernel(
     const T* __restrict__ query,
     const int8_t* __restrict__ keyCache,
@@ -11961,12 +12156,15 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
   const float* sLut = nullptr;
 #else
   __shared__ float sLut[256];
-  for (int i = tid; i < 256; i += GQA_SPLITK_THREADS) {
-    sLut[i] = (fp8Format >= 0)
-        ? ops::helpers::dequantizeFp8<float>(static_cast<int8_t>(i), 1.0f, fp8Format)
-        : static_cast<float>(static_cast<int8_t>(i));
+  if (fp8Format != ops::helpers::KV_RESOLVED_INT4 && fp8Format != ops::helpers::KV_RESOLVED_NVFP4) {
+    for (int i = tid; i < 256; i += GQA_SPLITK_THREADS) {
+      sLut[i] = (fp8Format >= 0)
+          ? ops::helpers::dequantizeFp8<float>(static_cast<int8_t>(i), 1.0f, fp8Format)
+          : static_cast<float>(static_cast<int8_t>(i));
+    }
   }
 #endif
+  const LongType codeBytes = ops::helpers::kvRowCodeBytes(fp8Format, headDim);
 
   extern __shared__ unsigned char smemRaw[];
   float* sharedScores = reinterpret_cast<float*>(smemRaw);
@@ -12025,10 +12223,10 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
         const int8_t* kRow0 = kBase + kv0 * kStride1;
         const int8_t* kRow1 = kBase + kv1 * kStride1;
         const float kScale0 = (lane == 0)
-            ? (int8KvRowScale(kRow0, headDim, kScaleBase != nullptr ? kScaleBase + kv0 * kScaleStride1 : nullptr) * scaleAcc)
+            ? (int8KvRowScale(kRow0, codeBytes, kScaleBase != nullptr ? kScaleBase + kv0 * kScaleStride1 : nullptr) * scaleAcc)
             : 0.0f;
         const float kScale1 = (lane == 0)
-            ? (int8KvRowScale(kRow1, headDim, kScaleBase != nullptr ? kScaleBase + kv1 * kScaleStride1 : nullptr) * scaleAcc)
+            ? (int8KvRowScale(kRow1, codeBytes, kScaleBase != nullptr ? kScaleBase + kv1 * kScaleStride1 : nullptr) * scaleAcc)
             : 0.0f;
         float kReg0[kMaxCols];
         float kReg1[kMaxCols];
@@ -12060,7 +12258,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
         const LongType kvIdx = kvStart + r;
         const int8_t* kRow = kBase + kvIdx * kStride1;
         const float kScale = (lane == 0)
-            ? (int8KvRowScale(kRow, headDim, kScaleBase != nullptr ? kScaleBase + kvIdx * kScaleStride1 : nullptr) * scaleAcc)
+            ? (int8KvRowScale(kRow, codeBytes, kScaleBase != nullptr ? kScaleBase + kvIdx * kScaleStride1 : nullptr) * scaleAcc)
             : 0.0f;
         float kReg[kMaxCols];
         flashLoadQuantLaneColsUnscaled<kMaxCols>(kRow, sLut, fp8Format, lane, kReg);
@@ -12095,7 +12293,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
           const int8_t* kRow = kBase + kvIdx * kStride1;
           if (lane == 0) {
             kScale =
-                int8KvRowScale(kRow, headDim, kScaleBase != nullptr ? kScaleBase + kvIdx * kScaleStride1 : nullptr) * scaleAcc;
+                int8KvRowScale(kRow, codeBytes, kScaleBase != nullptr ? kScaleBase + kvIdx * kScaleStride1 : nullptr) * scaleAcc;
           }
           flashLoadQuantLaneColsUnscaled<kMaxCols>(kRow, sLut, fp8Format, lane, kReg);
         }
@@ -12199,8 +12397,8 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
           const LongType kv1 = kv0 + GQA_SPLITK_WARPS;
           const int8_t* vRow0 = vBase + kv0 * vStride1;
           const int8_t* vRow1 = vBase + kv1 * vStride1;
-          const float vScale0 = int8KvRowScale(vRow0, headDim, vScaleBase != nullptr ? vScaleBase + kv0 * vScaleStride1 : nullptr);
-          const float vScale1 = int8KvRowScale(vRow1, headDim, vScaleBase != nullptr ? vScaleBase + kv1 * vScaleStride1 : nullptr);
+          const float vScale0 = int8KvRowScale(vRow0, codeBytes, vScaleBase != nullptr ? vScaleBase + kv0 * vScaleStride1 : nullptr);
+          const float vScale1 = int8KvRowScale(vRow1, codeBytes, vScaleBase != nullptr ? vScaleBase + kv1 * vScaleStride1 : nullptr);
           float vReg0[kMaxCols];
           float vReg1[kMaxCols];
           flashLoadQuantLaneColsUnscaled<kMaxCols>(vRow0, sLut, fp8Format, lane, vReg0);
@@ -12218,7 +12416,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
         } else if (any0) {
           const LongType kv0 = kvStart + r;
           const int8_t* vRow0 = vBase + kv0 * vStride1;
-          const float vScale0 = int8KvRowScale(vRow0, headDim, vScaleBase != nullptr ? vScaleBase + kv0 * vScaleStride1 : nullptr);
+          const float vScale0 = int8KvRowScale(vRow0, codeBytes, vScaleBase != nullptr ? vScaleBase + kv0 * vScaleStride1 : nullptr);
           float vReg0[kMaxCols];
           flashLoadQuantLaneColsUnscaled<kMaxCols>(vRow0, sLut, fp8Format, lane, vReg0);
 #pragma unroll
@@ -12233,7 +12431,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
         } else if (any1) {
           const LongType kv1 = kvStart + r + GQA_SPLITK_WARPS;
           const int8_t* vRow1 = vBase + kv1 * vStride1;
-          const float vScale1 = int8KvRowScale(vRow1, headDim, vScaleBase != nullptr ? vScaleBase + kv1 * vScaleStride1 : nullptr);
+          const float vScale1 = int8KvRowScale(vRow1, codeBytes, vScaleBase != nullptr ? vScaleBase + kv1 * vScaleStride1 : nullptr);
           float vReg1[kMaxCols];
           flashLoadQuantLaneColsUnscaled<kMaxCols>(vRow1, sLut, fp8Format, lane, vReg1);
 #pragma unroll
@@ -12260,7 +12458,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
         if (!anyW) continue;
         const LongType kvIdx = kvStart + r;
         const int8_t* vRow = vBase + kvIdx * vStride1;
-        const float vScale = int8KvRowScale(vRow, headDim, vScaleBase != nullptr ? vScaleBase + kvIdx * vScaleStride1 : nullptr);
+        const float vScale = int8KvRowScale(vRow, codeBytes, vScaleBase != nullptr ? vScaleBase + kvIdx * vScaleStride1 : nullptr);
         float vReg[kMaxCols];
         flashLoadQuantLaneColsUnscaled<kMaxCols>(vRow, sLut, fp8Format, lane, vReg);
 #pragma unroll
@@ -12295,7 +12493,7 @@ void fusedGQADecodeGqaSplitQuantisedKernel(
           }
         } else {
           const int8_t* vRow = vBase + kvIdx * vStride1;
-          vScale = int8KvRowScale(vRow, headDim, vScaleBase != nullptr ? vScaleBase + kvIdx * vScaleStride1 : nullptr);
+          vScale = int8KvRowScale(vRow, codeBytes, vScaleBase != nullptr ? vScaleBase + kvIdx * vScaleStride1 : nullptr);
           flashLoadQuantLaneColsUnscaled<kMaxCols>(vRow, sLut, fp8Format, lane, vReg);
         }
 #pragma unroll
@@ -12443,7 +12641,7 @@ static SD_DEVICE SD_INLINE bool stageGqaMmaQuantRowsSwizzled(
       constexpr int ROW_STEP = THREADS / CHUNKS_PER_ROW;
       const int c = static_cast<int>(threadIdx.x) & (CHUNKS_PER_ROW - 1);
       const int r0 = static_cast<int>(threadIdx.x) / CHUNKS_PER_ROW;
-      if (fastAlignedQuantCache &&
+      if (fastAlignedQuantCache && fp8Format != ops::helpers::KV_RESOLVED_NVFP4 &&
           (!validWindow || (firstKv + BKV <= windowStart) || (firstKv >= windowStart + windowSeq))) {
         const int8_t* rowPtr = cacheBase + (firstKv + r0) * cacheRowStride;
         const LongType rowStep = static_cast<LongType>(ROW_STEP) * cacheRowStride;
@@ -12535,6 +12733,31 @@ static SD_DEVICE SD_INLINE bool stageGqaMmaQuantRowsSwizzled(
             mmaPackPair<UseBf16>(vals[0], vals[1]), mmaPackPair<UseBf16>(vals[2], vals[3]),
             mmaPackPair<UseBf16>(vals[4], vals[5]), mmaPackPair<UseBf16>(vals[6], vals[7]));
       }
+    } else if (fp8Format == ops::helpers::KV_RESOLVED_NVFP4) {
+      const int8_t* rowPtr = cacheBase + kvIdx * cacheRowStride;
+      const LongType packedBytes = ops::helpers::kvNvfp4PackedBytes(dim);
+      const LongType codeBytes = packedBytes + ops::helpers::kvNvfp4NumBlocks(dim);
+      const float rowScale = int8KvRowScale(
+          rowPtr, codeBytes, scaleBase != nullptr ? (scaleBase + kvIdx * scaleRowStride) : nullptr);
+      const uint8_t scaleByte = static_cast<uint8_t>(__ldg(rowPtr + packedBytes + (colBase >> 4)));
+      float vals[8];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int col = colBase + 2 * j;
+        if (col < dim) {
+          const uint8_t packed = static_cast<uint8_t>(__ldg(rowPtr + (col >> 1)));
+          float ev = 0.0f, od = 0.0f;
+          ops::helpers::kvDecodeNvfp4Pair(packed, scaleByte, ev, od);
+          vals[2 * j] = (rowScale == 1.0f) ? ev : (ev * rowScale);
+          vals[2 * j + 1] = (col + 1 < dim) ? ((rowScale == 1.0f) ? od : (od * rowScale)) : 0.0f;
+        } else {
+          vals[2 * j] = 0.0f;
+          vals[2 * j + 1] = 0.0f;
+        }
+      }
+      *reinterpret_cast<uint4*>(dstChunk) = make_uint4(
+          mmaPackPair<UseBf16>(vals[0], vals[1]), mmaPackPair<UseBf16>(vals[2], vals[3]),
+          mmaPackPair<UseBf16>(vals[4], vals[5]), mmaPackPair<UseBf16>(vals[6], vals[7]));
     } else {
       const int8_t* rowPtr = cacheBase + kvIdx * cacheRowStride;
       const float rowScale = int8KvRowScale(
@@ -12548,6 +12771,75 @@ static SD_DEVICE SD_INLINE bool stageGqaMmaQuantRowsSwizzled(
       *reinterpret_cast<uint4*>(dstChunk) = make_uint4(
           mmaPackPair<UseBf16>(vals[0], vals[1]), mmaPackPair<UseBf16>(vals[2], vals[3]),
           mmaPackPair<UseBf16>(vals[4], vals[5]), mmaPackPair<UseBf16>(vals[6], vals[7]));
+    }
+  }
+  return usedAsync;
+}
+
+// Basalt PR #5641: Raw compact NVFP4 SMEM staging (36/72/144 B/row instead of 128/256/512 B/row FP16
+// expansion). Stages packed E2M1 nibbles + UE4M3 micro-block scales into sRaw (16B-padded row stride,
+// cp.async.cg when 16B-aligned) and row scales into sRawScale, so MMA warps decode B fragments directly
+// in registers via hardware cvt.rn.f16x2.e2m1x2 + mul.rn.f16x2.
+template <int PADDED_DIM, int BKV, int THREADS>
+static SD_DEVICE SD_INLINE bool stageGqaMmaNvfp4Raw(
+    uint8_t* __restrict__ sRaw,
+    float* __restrict__ sRawScale,
+    const int tileSize,
+    const LongType firstKv,
+    const int8_t* __restrict__ cacheBase,
+    const LongType cacheRowStride,
+    const float* __restrict__ scaleBase,
+    const LongType scaleRowStride) {
+  constexpr int kPackedBytes = PADDED_DIM / 2;
+  constexpr int kScaleBytes = PADDED_DIM / 16;
+  constexpr int kCodeBytes = kPackedBytes + kScaleBytes;
+  constexpr int kRawStride = (kCodeBytes + 15) & ~15;
+  constexpr int kWordsPerRow = kCodeBytes / 4;
+  constexpr bool kExact16B = ((kCodeBytes & 15) == 0);
+  const bool canAsync16 = kExact16B &&
+                          ((reinterpret_cast<uintptr_t>(cacheBase) & 15u) == 0u) &&
+                          ((static_cast<size_t>(cacheRowStride) & 15u) == 0u);
+  bool usedAsync = false;
+
+  if (canAsync16) {
+    constexpr int kChunks16 = kCodeBytes / 16;
+    const int totalChunks = tileSize * kChunks16;
+    for (int idx = static_cast<int>(threadIdx.x); idx < totalChunks; idx += THREADS) {
+      const int r = idx / kChunks16;
+      const int c = idx - r * kChunks16;
+      const int8_t* src = cacheBase + (firstKv + r) * cacheRowStride + c * 16;
+      cpAsyncCg16(sRaw + r * kRawStride + c * 16, src);
+    }
+    usedAsync = (totalChunks > 0);
+  } else {
+    const int totalWords = tileSize * kWordsPerRow;
+    const bool aligned4 = ((reinterpret_cast<uintptr_t>(cacheBase) & 3u) == 0u) &&
+                          ((static_cast<size_t>(cacheRowStride) & 3u) == 0u);
+    for (int idx = static_cast<int>(threadIdx.x); idx < totalWords; idx += THREADS) {
+      const int r = idx / kWordsPerRow;
+      const int w = idx - r * kWordsPerRow;
+      const int8_t* src = cacheBase + (firstKv + r) * cacheRowStride + w * 4;
+      uint32_t word = 0u;
+      if (aligned4) {
+        word = __ldg(reinterpret_cast<const uint32_t*>(src));
+      } else {
+        word = static_cast<uint32_t>(static_cast<uint8_t>(__ldg(src + 0))) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(src + 1))) << 8) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(src + 2))) << 16) |
+               (static_cast<uint32_t>(static_cast<uint8_t>(__ldg(src + 3))) << 24);
+      }
+      *reinterpret_cast<uint32_t*>(sRaw + r * kRawStride + w * 4) = word;
+    }
+  }
+
+  for (int r = static_cast<int>(threadIdx.x); r < BKV; r += THREADS) {
+    if (r < tileSize) {
+      const LongType kvIdx = firstKv + r;
+      const int8_t* rowPtr = cacheBase + kvIdx * cacheRowStride;
+      sRawScale[r] = int8KvRowScale(
+          rowPtr, kCodeBytes, scaleBase != nullptr ? (scaleBase + kvIdx * scaleRowStride) : nullptr);
+    } else {
+      sRawScale[r] = 0.0f;
     }
   }
   return usedAsync;
@@ -12678,11 +12970,28 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
 
   constexpr bool kStageQInSmem = (D_TILES >= 16);
   constexpr bool kSeparateKv = !kStageQInSmem;
+  constexpr int NVFP4_PACKED_BYTES = PADDED_DIM / 2;
+  constexpr int NVFP4_SCALE_BYTES = PADDED_DIM / 16;
+  constexpr int NVFP4_CODE_BYTES = NVFP4_PACKED_BYTES + NVFP4_SCALE_BYTES;
+  constexpr int NVFP4_RAW_STRIDE = (NVFP4_CODE_BYTES + 15) & ~15;
+  constexpr size_t NVFP4_TILE_BYTES =
+      static_cast<size_t>(BKV) * NVFP4_RAW_STRIDE + static_cast<size_t>(BKV) * sizeof(float);
+  const bool pureNvfp4Smem =
+      (fp8Format == ops::helpers::KV_RESOLVED_NVFP4) && (currentKeyWindow == nullptr || currentSeq <= 0);
   extern __shared__ char sharedMem[];
   uint16_t* sQ = kStageQInSmem ? reinterpret_cast<uint16_t*>(sharedMem) : nullptr;
-  uint16_t* sK = kStageQInSmem ? (sQ + BQ * PADDED_DIM) : reinterpret_cast<uint16_t*>(sharedMem);
+  char* kvSmemBase = kStageQInSmem ? reinterpret_cast<char*>(sQ + BQ * PADDED_DIM) : sharedMem;
+  uint16_t* sK = reinterpret_cast<uint16_t*>(kvSmemBase);
   uint16_t* sV = kSeparateKv ? (sK + BKV * PADDED_DIM) : sK;
-  uint32_t* sTileBitmap = reinterpret_cast<uint32_t*>(sV + BKV * PADDED_DIM);
+  uint8_t* sRawK = reinterpret_cast<uint8_t*>(kvSmemBase);
+  float* sRawScaleK = reinterpret_cast<float*>(sRawK + BKV * NVFP4_RAW_STRIDE);
+  uint8_t* sRawV = pureNvfp4Smem
+      ? (kSeparateKv ? (sRawK + NVFP4_TILE_BYTES) : sRawK)
+      : reinterpret_cast<uint8_t*>(sV);
+  float* sRawScaleV = reinterpret_cast<float*>(sRawV + BKV * NVFP4_RAW_STRIDE);
+  uint32_t* sTileBitmap = pureNvfp4Smem
+      ? reinterpret_cast<uint32_t*>(sRawV + NVFP4_TILE_BYTES)
+      : reinterpret_cast<uint32_t*>(sV + BKV * PADDED_DIM);
   const int ldMatIdx = lane >> 3;
   const int ldRowInMat = lane & 7;
 
@@ -12906,17 +13215,30 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       }
     }
 
-    bool usedAsync = stageGqaMmaQuantRowsSwizzled<T, UseBf16, PADDED_DIM, BKV, THREADS>(
-        sK, sLut, fp8Format, tileSize, kvStart, hDim,
-        kBase, kStride1, kScaleBase, kScaleStride1,
-        currentKBase, currentKStride1, currentKStride3,
-        validCurrentWindow, currentStart, currentSeq);
-    if constexpr (kSeparateKv) {
+    const bool tileUsesRawNvfp4 =
+        (fp8Format == ops::helpers::KV_RESOLVED_NVFP4) &&
+        (!validCurrentWindow || (kvStart + tileSize <= currentStart) || (kvStart >= currentStart + currentSeq));
+    bool usedAsync = false;
+    if (tileUsesRawNvfp4) {
+      usedAsync = stageGqaMmaNvfp4Raw<PADDED_DIM, BKV, THREADS>(
+          sRawK, sRawScaleK, tileSize, kvStart, kBase, kStride1, kScaleBase, kScaleStride1);
+      if constexpr (kSeparateKv) {
+        usedAsync = stageGqaMmaNvfp4Raw<PADDED_DIM, BKV, THREADS>(
+            sRawV, sRawScaleV, tileSize, kvStart, vBase, vStride1, vScaleBase, vScaleStride1) || usedAsync;
+      }
+    } else {
       usedAsync = stageGqaMmaQuantRowsSwizzled<T, UseBf16, PADDED_DIM, BKV, THREADS>(
-          sV, sLut, fp8Format, tileSize, kvStart, hDim,
-          vBase, vStride1, vScaleBase, vScaleStride1,
-          currentVBase, currentVStride1, currentVStride3,
-          validCurrentWindow, currentStart, currentSeq) || usedAsync;
+          sK, sLut, fp8Format, tileSize, kvStart, hDim,
+          kBase, kStride1, kScaleBase, kScaleStride1,
+          currentKBase, currentKStride1, currentKStride3,
+          validCurrentWindow, currentStart, currentSeq);
+      if constexpr (kSeparateKv) {
+        usedAsync = stageGqaMmaQuantRowsSwizzled<T, UseBf16, PADDED_DIM, BKV, THREADS>(
+            sV, sLut, fp8Format, tileSize, kvStart, hDim,
+            vBase, vStride1, vScaleBase, vScaleStride1,
+            currentVBase, currentVStride1, currentVStride3,
+            validCurrentWindow, currentStart, currentSeq) || usedAsync;
+      }
     }
     if (usedAsync) {
       cpAsyncCommitGroup();
@@ -12932,6 +13254,28 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       sAcc[nt][2] = 0.0f;
       sAcc[nt][3] = 0.0f;
     }
+
+    auto loadNvfp4KFrag = [&](int r, int ktBlock, uint32_t& b0, uint32_t& b1) {
+      if (r >= tileSize) {
+        b0 = 0u;
+        b1 = 0u;
+        return;
+      }
+      const uint8_t* rawRow = sRawK + r * NVFP4_RAW_STRIDE;
+      const uint8_t scaleByte = rawRow[NVFP4_PACKED_BYTES + ktBlock];
+      const float rScale = sRawScaleK[r];
+      float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+      ops::helpers::kvDecodeNvfp4Pair(rawRow[ktBlock * 8 + tid], scaleByte, e0, e1);
+      ops::helpers::kvDecodeNvfp4Pair(rawRow[ktBlock * 8 + 4 + tid], scaleByte, e2, e3);
+      if (rScale != 1.0f) {
+        e0 *= rScale;
+        e1 *= rScale;
+        e2 *= rScale;
+        e3 *= rScale;
+      }
+      b0 = mmaPackPair<UseBf16>(e0, e1);
+      b1 = mmaPackPair<UseBf16>(e2, e3);
+    };
 
 #pragma unroll
     for (int kt = 0; kt < D_TILES; ++kt) {
@@ -12950,10 +13294,15 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       const int kChunk = kt * 2 + (ldMatIdx & 1);
 #pragma unroll
       for (int nt = 0; nt < S_NTILES; nt += 2) {
-        const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
-        const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
         uint32_t b0_0, b1_0, b0_1, b1_1;
-        ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
+        if (tileUsesRawNvfp4) {
+          loadNvfp4KFrag(nt * 8 + groupID, kt, b0_0, b1_0);
+          loadNvfp4KFrag((nt + 1) * 8 + groupID, kt, b0_1, b1_1);
+        } else {
+          const int kRow = (nt + (ldMatIdx >> 1)) * 8 + ldRowInMat;
+          const uint16_t* kPtr = sK + kRow * PADDED_DIM + mmaSwizzleChunk(kRow, kChunk) * 8;
+          ldmatrixX4(b0_0, b1_0, b0_1, b1_1, kPtr);
+        }
         mmaM16N8K16<UseBf16>(
             sAcc[nt][0], sAcc[nt][1], sAcc[nt][2], sAcc[nt][3],
             a0, a1, a2, a3, b0_0, b1_0,
@@ -12968,11 +13317,16 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
     bool usedAsyncV = false;
     if constexpr (!kSeparateKv) {
       __syncthreads();
-      usedAsyncV = stageGqaMmaQuantRowsSwizzled<T, UseBf16, PADDED_DIM, BKV, THREADS>(
-          sV, sLut, fp8Format, tileSize, kvStart, hDim,
-          vBase, vStride1, vScaleBase, vScaleStride1,
-          currentVBase, currentVStride1, currentVStride3,
-          validCurrentWindow, currentStart, currentSeq);
+      if (tileUsesRawNvfp4) {
+        usedAsyncV = stageGqaMmaNvfp4Raw<PADDED_DIM, BKV, THREADS>(
+            sRawV, sRawScaleV, tileSize, kvStart, vBase, vStride1, vScaleBase, vScaleStride1);
+      } else {
+        usedAsyncV = stageGqaMmaQuantRowsSwizzled<T, UseBf16, PADDED_DIM, BKV, THREADS>(
+            sV, sLut, fp8Format, tileSize, kvStart, hDim,
+            vBase, vStride1, vScaleBase, vScaleStride1,
+            currentVBase, currentVStride1, currentVStride3,
+            validCurrentWindow, currentStart, currentSeq);
+      }
       if (usedAsyncV) cpAsyncCommitGroup();
     }
 
@@ -13218,6 +13572,18 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       __syncthreads();
     }
 
+    auto loadNvfp4VElem = [&](int r, int col, int blk) -> float {
+      if (r >= tileSize) return 0.0f;
+      const uint8_t* rawRow = sRawV + r * NVFP4_RAW_STRIDE;
+      const uint8_t packed = rawRow[col >> 1];
+      const uint8_t scaleByte = rawRow[NVFP4_PACKED_BYTES + blk];
+      float ev = 0.0f, od = 0.0f;
+      ops::helpers::kvDecodeNvfp4Pair(packed, scaleByte, ev, od);
+      const float val = ((col & 1) != 0) ? od : ev;
+      const float rScale = sRawScaleV[r];
+      return (rScale == 1.0f) ? val : (val * rScale);
+    };
+
 #pragma unroll
     for (int kt = 0; kt < P_KTILES; ++kt) {
       const uint32_t a0 = pReg[kt][0];
@@ -13225,12 +13591,26 @@ SD_KERNEL __launch_bounds__(WARPS * WARP_SIZE, MinBlocksPerSm) void fusedGQAPref
       const uint32_t a2 = pReg[kt][2];
       const uint32_t a3 = pReg[kt][3];
       const int vRow = kt * 16 + (ldMatIdx & 1) * 8 + ldRowInMat;
+      const int r0 = kt * 16 + tid * 2;
+      const int r1 = r0 + 1;
+      const int r2 = r0 + 8;
+      const int r3 = r0 + 9;
 #pragma unroll
       for (int nt = 0; nt < O_NTILES; nt += 2) {
-        const int vChunk = nt + (ldMatIdx >> 1);
-        const uint16_t* vPtr = sV + vRow * PADDED_DIM + mmaSwizzleChunk(vRow, vChunk) * 8;
         uint32_t b0_0, b1_0, b0_1, b1_1;
-        ldmatrixX4Trans(b0_0, b1_0, b0_1, b1_1, vPtr);
+        if (tileUsesRawNvfp4) {
+          const int col0 = nt * 8 + groupID;
+          const int col1 = col0 + 8;
+          const int blk = nt >> 1;
+          b0_0 = mmaPackPair<UseBf16>(loadNvfp4VElem(r0, col0, blk), loadNvfp4VElem(r1, col0, blk));
+          b1_0 = mmaPackPair<UseBf16>(loadNvfp4VElem(r2, col0, blk), loadNvfp4VElem(r3, col0, blk));
+          b0_1 = mmaPackPair<UseBf16>(loadNvfp4VElem(r0, col1, blk), loadNvfp4VElem(r1, col1, blk));
+          b1_1 = mmaPackPair<UseBf16>(loadNvfp4VElem(r2, col1, blk), loadNvfp4VElem(r3, col1, blk));
+        } else {
+          const int vChunk = nt + (ldMatIdx >> 1);
+          const uint16_t* vPtr = sV + vRow * PADDED_DIM + mmaSwizzleChunk(vRow, vChunk) * 8;
+          ldmatrixX4Trans(b0_0, b1_0, b0_1, b1_1, vPtr);
+        }
         mmaM16N8K16<UseBf16>(
             oAcc[nt][0], oAcc[nt][1], oAcc[nt][2], oAcc[nt][3],
             a0, a1, a2, a3, b0_0, b1_0,
@@ -13376,7 +13756,8 @@ static void fusedGQADecodeQuantisedLauncher(
     const GqaSparseBlockParams sparseParams) {
   using AccT = typename FlashAccType<T>::type;
 
-  // High-throughput Tensor Core MMA prefill fast path for FP8 E4M3/E5M2 and INT8 KV caches (seqQ >= 16, sm_80+).
+  // High-throughput Tensor Core MMA prefill fast path for FP8 E4M3/E5M2, INT8, and NVFP4 KV caches (seqQ >= 16, sm_80+).
+  // Basalt PR #5641: NVFP4 uses compact raw SMEM staging (36/72/144 B/row) + register-level E2M1 decode.
   // Round 184: Support float32 attentionBias alongside BFLOAT16/HALF queries (e.g. Qwen4 QSA effectiveMask)
   // instead of falling back to scalar fusedGQADecodeQuantisedKernel!
   if constexpr (sizeof(AccT) == sizeof(float) && (std::is_same<B, T>::value || std::is_same<B, float>::value)) {
@@ -13393,6 +13774,8 @@ static void fusedGQADecodeQuantisedLauncher(
           cudaDeviceGetAttribute(&smMajor, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
           smMajor >= 8) {
         const B* typedBias = reinterpret_cast<const B*>(vAttnBias);
+        const bool pureNvfp4Smem =
+            (fp8Format == ops::helpers::KV_RESOLVED_NVFP4) && (vCurrentKeyWindow == nullptr || currentSeq <= 0);
         auto launchMma = [&](auto tagD, auto tagBkv, auto tagMinBlk, auto tagWarps) {
           constexpr bool kUseBf16 = !std::is_same<T, float16>::value;
           constexpr int D_TILES = decltype(tagD)::value;
@@ -13402,13 +13785,18 @@ static void fusedGQADecodeQuantisedLauncher(
           constexpr int BQ = WARPS * 16;
           constexpr int PADDED_DIM = D_TILES * 16;
           constexpr bool kStageQ = (D_TILES >= 16);
+          constexpr int kNvfp4RawStride = ((PADDED_DIM / 2 + PADDED_DIM / 16) + 15) & ~15;
+          constexpr size_t kNvfp4TileBytes =
+              static_cast<size_t>(BKV) * kNvfp4RawStride + static_cast<size_t>(BKV) * sizeof(float);
           const LongType numQTiles = (seqQ + BQ - 1) / BQ;
           const dim3 prefillGrid(static_cast<unsigned int>(numQTiles * headsPerKvHead),
                                  static_cast<unsigned int>(numKvHeads),
                                  static_cast<unsigned int>(batch));
+          const size_t kvBufBytes =
+              pureNvfp4Smem ? kNvfp4TileBytes : (static_cast<size_t>(BKV) * PADDED_DIM * sizeof(uint16_t));
           const size_t prefillSmem = kStageQ
-              ? (static_cast<size_t>(BQ) * PADDED_DIM + static_cast<size_t>(BKV) * PADDED_DIM) * sizeof(uint16_t)
-              : (static_cast<size_t>(2) * BKV * PADDED_DIM) * sizeof(uint16_t);
+              ? (static_cast<size_t>(BQ) * PADDED_DIM * sizeof(uint16_t) + kvBufBytes)
+              : (static_cast<size_t>(2) * kvBufBytes);
           launchFusedGQAPrefillQuantisedMma<T, B, kUseBf16, D_TILES, BKV, MIN_BLK, WARPS>(
               prefillGrid, prefillSmem, stream,
               reinterpret_cast<const T*>(vQuery),
@@ -13448,14 +13836,13 @@ static void fusedGQADecodeQuantisedLauncher(
     }
   }
 
-  // High-bandwidth GQA-grouped Split-KV fast path for FP8 E4M3/E5M2 and INT8 decode (seqQ == 1).
+  // High-bandwidth GQA-grouped Split-KV fast path for FP8 E4M3/E5M2, INT8, INT4, and NVFP4 decode (seqQ == 1).
   if constexpr (sizeof(AccT) == sizeof(float)) {
     const LongType numKvHeads = (headsPerKvHead > 0) ? (numQHeads / headsPerKvHead) : 0;
     const bool shapeSupported =
-        ((headDim == 64 || headDim == 128) && headsPerKvHead >= 1 && headsPerKvHead <= 8) ||
-        (headDim == 256 && headsPerKvHead >= 1 && headsPerKvHead <= 4);
+        (headDim == 64 || headDim == 128 || headDim == 256) &&
+        headsPerKvHead >= 1 && headsPerKvHead <= 8;
     if (sparseParams.blocks == nullptr && seqQ == 1 && vAttentionScores == nullptr && vAttentionLogits == nullptr &&
-        fp8Format != ops::helpers::KV_RESOLVED_INT4 &&
         shapeSupported && (numQHeads % headsPerKvHead) == 0 &&
         numKvHeads > 0 && numKvHeads <= 65535 && batch > 0 && batch <= 65535 &&
         kStride3 == 1 && vStride3 == 1 && seqKV >= 64) {
@@ -13468,19 +13855,35 @@ static void fusedGQADecodeQuantisedLauncher(
                         : static_cast<LongType>(2) * static_cast<LongType>(windowSize) - 1)
             : seqKV;
         const LongType effectiveSeqKV = (maxActiveKV < seqKV) ? maxActiveKV : seqKV;
-        const int maxSplitCap = (workUnits * 32 <= smCount) ? 128 : 64;
-        // Match actual SM residency (5 CTAs/SM for <=4 GQA heads at D<=128, 4 CTAs/SM otherwise)
-        // so long-context quantized decode executes in 1 full wave without a starved tail wave.
+        const bool is4BitKv = (fp8Format == ops::helpers::KV_RESOLVED_INT4 ||
+                               fp8Format == ops::helpers::KV_RESOLVED_NVFP4);
         const int ctasPerSm = (headDim <= 128 && headsPerKvHead <= 4) ? 5 : 4;
-        const int targetBlocks = smCount * ctasPerSm > 128 ? smCount * ctasPerSm : 128;
-        const int maxBySeq = static_cast<int>(effectiveSeqKV / 64 < maxSplitCap ? effectiveSeqKV / 64 : maxSplitCap);
-        const int desired = static_cast<int>(targetBlocks / workUnits);
+        const LongType oneWaveBlocks = static_cast<LongType>(smCount) * static_cast<LongType>(ctasPerSm);
+        // WaveFit (arXiv:2612.48034) wave-aware split selection: adapt wave count to effectiveSeqKV and
+        // KV bit-width so long sequences in both small and large batches avoid single-wave starvation while
+        // snapping awkward 1.0x..1.5x tail waves cleanly to a full wave.
+        const int minRowsPerSplit = is4BitKv ? 96 : 64;
+        const int maxSplitCap = (workUnits * 32 <= smCount) ? 128 : 64;
+        const int maxBySeq = static_cast<int>(
+            effectiveSeqKV / minRowsPerSplit < maxSplitCap ? effectiveSeqKV / minRowsPerSplit : maxSplitCap);
+        const LongType desiredWaves = (effectiveSeqKV >= (is4BitKv ? 2048 : 1024)) ? 2 : 1;
+        const LongType targetBlocks = oneWaveBlocks * desiredWaves > 128 ? oneWaveBlocks * desiredWaves : 128;
+        int desired = static_cast<int>(targetBlocks / workUnits);
+        if (desired < 2 && maxBySeq >= 2 && effectiveSeqKV >= (is4BitKv ? 1024 : 512)) {
+          desired = maxBySeq < 4 ? maxBySeq : 4;
+        }
         int numSplits = desired < maxBySeq ? desired : maxBySeq;
+        const LongType totalSplitBlocks = static_cast<LongType>(numSplits) * workUnits;
+        if (totalSplitBlocks > oneWaveBlocks && totalSplitBlocks <= (oneWaveBlocks * 3) / 2) {
+          const int exactOneWave = static_cast<int>(oneWaveBlocks / workUnits);
+          if (exactOneWave >= 2) numSplits = exactOneWave;
+        }
         if (numSplits < 1) numSplits = 1;
-        const size_t totalPartials = static_cast<size_t>(numQHeads * batch) * static_cast<size_t>(numSplits);
+        numSplits = capSplitKvSplitsForScratch(numSplits, numQHeads * batch, headDim, sizeof(float));
+        const size_t totalPartials = numSplits >= 1 ? (static_cast<size_t>(numQHeads * batch) * static_cast<size_t>(numSplits)) : 0u;
         const size_t outElems = totalPartials * static_cast<size_t>(headDim);
         const size_t scratchBytes = (outElems + 2 * totalPartials) * sizeof(float);
-        void* scratch = ensureGqaSplitScratch(dev, scratchBytes, const_cast<cudaStream_t*>(stream));
+        void* scratch = numSplits >= 1 ? ensureGqaSplitScratch(dev, scratchBytes, const_cast<cudaStream_t*>(stream)) : nullptr;
         if (scratch != nullptr) {
           float* partialOut = reinterpret_cast<float*>(scratch);
           float* partialMax = partialOut + outElems;
@@ -13528,7 +13931,11 @@ static void fusedGQADecodeQuantisedLauncher(
               launchQuantSplit(fusedGQADecodeGqaSplitQuantisedKernel<T, B, 8, 2>);
             }
           } else {
-            launchQuantSplit(fusedGQADecodeGqaSplitQuantisedKernel<T, B, 4, 8>);
+            if (headsPerKvHead <= 4) {
+              launchQuantSplit(fusedGQADecodeGqaSplitQuantisedKernel<T, B, 4, 8>);
+            } else {
+              launchQuantSplit(fusedGQADecodeGqaSplitQuantisedKernel<T, B, 8, 8>);
+            }
           }
           const dim3 combineGrid(static_cast<unsigned int>(numQHeads), static_cast<unsigned int>(batch), 1u);
           fusedGQADecodeQuantisedCombineKernel<T><<<combineGrid, static_cast<unsigned int>(headDim), 0, *stream>>>(

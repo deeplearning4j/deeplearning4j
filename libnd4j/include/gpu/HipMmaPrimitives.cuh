@@ -111,6 +111,78 @@ __device__ __forceinline__ uint32_t e2m1x2ByteToBf16x2Bits(uint32_t byte) {
     return mag | mant | sgn;
 }
 
+/**
+ * Converts 16 packed signed INT8 weights (4 x uint32_t) into 8 packed BF16x2 words with
+ * 0-ULP exact parity to float(int8_t), using the IEEE-754 magic-number trick (adapted from
+ * mavizao/napkin converter_peso_denso_magico).
+ *
+ * Each byte x -> u = x ^ 0x80 (= x + 128) is placed into 0x4B0000uu (2^23 + u, exact in F32),
+ * then subtracting 8388736.0f (2^23 + 128) yields exact F32(x) including +0.0f for x == 0.
+ * On RDNA 3/3.5, the F32 subtraction pairs cleanly into VOPD dual-issue slots instead of
+ * bottlenecking on v_cvt_f32_i32.
+ */
+__device__ __forceinline__ void int8x16ToBf16x8Magic(
+    uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3, uint32_t (&outBf16x2)[8]) {
+    constexpr uint32_t kMagicExp = 0x4B000000u;
+    constexpr float kMagicBias = 8388736.0f;
+    const uint32_t words[4] = {w0, w1, w2, w3};
+    #pragma unroll
+    for (int e = 0; e < 16; e += 2) {
+        const uint32_t shifted = words[e >> 2] ^ 0x80808080u;
+        const uint32_t sel0 = 0x070C0C00u | static_cast<uint32_t>(e & 3);
+        const uint32_t sel1 = 0x070C0C00u | static_cast<uint32_t>((e + 1) & 3);
+        const float f0 = __builtin_bit_cast(float, __builtin_amdgcn_perm(kMagicExp, shifted, sel0)) - kMagicBias;
+        const float f1 = __builtin_bit_cast(float, __builtin_amdgcn_perm(kMagicExp, shifted, sel1)) - kMagicBias;
+        outBf16x2[e >> 1] = __builtin_amdgcn_perm(
+            __builtin_bit_cast(uint32_t, f1), __builtin_bit_cast(uint32_t, f0), 0x07060302u);
+    }
+}
+
+/**
+ * Converts an MXFP4 E8M0 shared exponent byte into the pre-biased F32 scale (2^(e8m0 - 127 + 14))
+ * expected by mxfp4x8ToBf16x4 (compensating for the 2^-14 denormal FP16 nibble placement).
+ */
+__device__ __forceinline__ float e8m0ToMxfp4Scale(uint8_t e8m0) {
+    return __builtin_bit_cast(float, (static_cast<uint32_t>(e8m0) + 14u) << 23);
+}
+
+/**
+ * Decodes 8 packed MXFP4 E2M1 nibbles (one uint32_t) with their shared E8M0 scale into 4 packed
+ * BF16x2 words with 0-ULP exactness (adapted from mavizao/napkin converter_mxfp4_palavra_bf16).
+ *
+ * Uses an opaque register mask so LLVM emits v_bfi_b32 instead of separate AND+OR, packs FP16
+ * pairs via 4 v_perm_b32 ops, promotes via F32 multiply by the power-of-2 E8M0 scale (leaving
+ * the low 16 mantissa bits exact zero), and extracts the BF16 high halves via v_perm_b32.
+ */
+__device__ __forceinline__ void mxfp4x8ToBf16x4(
+    uint32_t packed8, float biasedScale, uint32_t (&outBf16x2)[4]) {
+    uint32_t magMask = 0x0E0E0E0Eu;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(magMask));
+#endif
+    const uint32_t signs = packed8 & 0x88888888u;
+    const uint32_t evens = ((packed8 << 1) & magMask) | ((signs << 4) & ~magMask);
+    const uint32_t odds  = ((packed8 >> 3) & magMask) | (signs & ~magMask);
+    constexpr uint32_t kSels[4] = {0x040C000Cu, 0x050C010Cu, 0x060C020Cu, 0x070C030Cu};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t f16Pair = __builtin_amdgcn_perm(odds, evens, kSels[i]);
+        const wmma_v2f16 h2 = __builtin_bit_cast(wmma_v2f16, f16Pair);
+        const float f0 = static_cast<float>(h2[0]) * biasedScale;
+        const float f1 = static_cast<float>(h2[1]) * biasedScale;
+        outBf16x2[i] = __builtin_amdgcn_perm(
+            __builtin_bit_cast(uint32_t, f1), __builtin_bit_cast(uint32_t, f0), 0x07060302u);
+    }
+}
+
+/**
+ * Cross-lane register exchange via LDS datapath (ds_swizzle_b32), avoiding VALU shuffle pressure.
+ */
+template <uint32_t Pattern>
+__device__ __forceinline__ uint32_t dsSwizzleB32(uint32_t val) {
+    return static_cast<uint32_t>(__builtin_amdgcn_ds_swizzle(static_cast<int>(val), Pattern));
+}
+
 // ---- RDNA 2 (gfx103x) wave32 WMMA emulation via fdot2 / sdot4 / udot4 -------
 #if defined(SD_HIP_GFX103)
 

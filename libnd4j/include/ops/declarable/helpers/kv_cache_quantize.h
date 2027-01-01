@@ -24,6 +24,9 @@
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/per_token_quant.h>
 #include <system/common.h>
+#if defined(__CUDACC__)
+#include <cuda_fp16.h>
+#endif
 
 namespace sd {
 namespace ops {
@@ -34,20 +37,28 @@ enum class KVQuantFormat : int {
     INT8 = 0,
     FP8_E4M3 = 1,
     FP8_E5M2 = 2,
-    INT4 = 3
+    INT4 = 3,
+    NVFP4 = 4,
+    MXFP8 = 5
 };
 
-// What kvResolveFp8Format returns for the two formats that are not FP8: the symmetric INT8 codes and INT4's packed
-// nibbles. An FP8 format resolves to its non-negative per_token_quant.h FP8_QUANT_FORMAT_* id, so a resolved value is
-// exactly one of KV_RESOLVED_INT8, KV_RESOLVED_INT4 or an FP8 id (>= 0), and a reader branches on all three.
+// What kvResolveFp8Format returns for the formats that are not FP8: the symmetric INT8 codes, INT4's packed
+// nibbles, and NVFP4's block-16 E2M1 nibbles + UE4M3 block scales. An FP8 format resolves to its non-negative
+// per_token_quant.h FP8_QUANT_FORMAT_* id, so a resolved value is one of KV_RESOLVED_INT8, KV_RESOLVED_INT4,
+// KV_RESOLVED_NVFP4, KV_RESOLVED_MXFP8 (dequantize-only OCP MXFP8 / Basalt PR #5574) or an FP8 id (>= 0).
 static constexpr int KV_RESOLVED_INT8 = -1;
 static constexpr int KV_RESOLVED_INT4 = -2;
+static constexpr int KV_RESOLVED_NVFP4 = -3;
+static constexpr int KV_RESOLVED_MXFP8 = -4;
+static constexpr LongType KV_NVFP4_BLOCK_SIZE = 16;
+static constexpr float KV_NVFP4_MAX = 6.0f;
+static constexpr float KV_NVFP4_ROW_MAX = 6.0f * 448.0f;
+static constexpr LongType KV_MXFP8_BLOCK_SIZE = 32;
+static constexpr LongType KV_MXFP8_BLOCK_BYTES = 33;
 
-// The resolved code format (KV_RESOLVED_INT8, KV_RESOLVED_INT4 or the per_token_quant.h FP8_QUANT_FORMAT_* id) that a KV
-// quantFormat stores. The quantised-KV readers and writers behind dot_product_attention_v2 (the in-place quantised write,
-// the fused quantised GQA decode on CPU and CUDA, the masked/dropout route) take this resolved value, so INT8 and both
-// FP8 formats are encoded and decoded by the one definition of per_token_quant.h and INT4 by the packed-nibble helpers
-// below. An unknown quantFormat is a layout those readers do not decode: it throws here instead of being read as INT8.
+// The resolved code format (KV_RESOLVED_INT8, KV_RESOLVED_INT4, KV_RESOLVED_NVFP4 or the per_token_quant.h
+// FP8_QUANT_FORMAT_* id) that a KV quantFormat stores. An unknown quantFormat throws here instead of being
+// read as INT8.
 inline int kvResolveFp8Format(int quantFormat, const char* caller) {
     switch (static_cast<KVQuantFormat>(quantFormat)) {
         case KVQuantFormat::INT8:
@@ -58,27 +69,224 @@ inline int kvResolveFp8Format(int quantFormat, const char* caller) {
             return FP8_QUANT_FORMAT_E5M2;
         case KVQuantFormat::INT4:
             return KV_RESOLVED_INT4;
+        case KVQuantFormat::NVFP4:
+            return KV_RESOLVED_NVFP4;
         default:
             break;
     }
     THROW_EXCEPTION_FORMATTED(
-        "%s: the quantised KV readers decode KV quantization format INT8 (0), FP8_E4M3 (1), FP8_E5M2 (2) or INT4 (3), "
-        "got %i",
+        "%s: the quantised KV readers decode KV quantization format INT8 (0), FP8_E4M3 (1), FP8_E5M2 (2), INT4 (3) or "
+        "NVFP4 (4), got %i",
         caller, quantFormat);
     return KV_RESOLVED_INT8;
 }
 
-// INT8 folds a row's FLOAT32 scale into the dot product (K) and the softmax weight (V). FP8 and INT4 decode every element
-// as decode(code) * rowScale (one product, as kvCacheDequantize computes it) and run the float attention math on those
-// values, so a reader that has to stage the V row scale next to the codes does so for them.
+// Resolved format for kv_cache_dequantize, which also supports OCP MXFP8 (5: 33 B = 1 UE8M0 + 32 signed E4M3FN,
+// matching Basalt PR #5574 GGML_TYPE_MXFP8 = 43 for external Engram tables).
+inline int kvResolveDequantFormat(int quantFormat, const char* caller) {
+    if (static_cast<KVQuantFormat>(quantFormat) == KVQuantFormat::MXFP8) {
+        return KV_RESOLVED_MXFP8;
+    }
+    return kvResolveFp8Format(quantFormat, caller);
+}
+
+// INT8 folds a row's FLOAT32 scale into the dot product (K) and the softmax weight (V). FP8, INT4 and NVFP4 decode
+// every element against its scale(s) and run the float attention math on those values.
 SD_HOST_DEVICE SD_INLINE bool kvFoldsRowScale(const int resolvedFormat) {
     return resolvedFormat == KV_RESOLVED_INT8;
 }
 
+// Packed E2M1 nibble bytes and UE4M3 block-scale bytes for an NVFP4 row of rowLen elements.
+SD_HOST_DEVICE SD_INLINE LongType kvNvfp4PackedBytes(const LongType rowLen) {
+    return (rowLen + 1) / 2;
+}
+
+SD_HOST_DEVICE SD_INLINE LongType kvNvfp4NumBlocks(const LongType rowLen) {
+    return (rowLen + KV_NVFP4_BLOCK_SIZE - 1) / KV_NVFP4_BLOCK_SIZE;
+}
+
+SD_HOST_DEVICE SD_INLINE LongType kvMxfp8NumBlocks(const LongType rowLen) {
+    return (rowLen + KV_MXFP8_BLOCK_SIZE - 1) / KV_MXFP8_BLOCK_SIZE;
+}
+
 // The code bytes of one quantised row of rowLen elements: one byte per element for INT8 and both FP8 formats,
-// ceil(rowLen / 2) packed bytes for INT4. resolvedFormat is kvResolveFp8Format's result.
+// ceil(rowLen / 2) packed bytes for INT4, ceil(rowLen / 2) + ceil(rowLen / 16) bytes for NVFP4 (packed E2M1
+// nibbles followed immediately by one UE4M3 scale byte per 16-element block), and ceil(rowLen / 32) * 33 bytes
+// for MXFP8 (each 32-element block stores 1 UE8M0 scale byte followed by 32 signed E4M3FN element bytes).
 SD_HOST_DEVICE SD_INLINE LongType kvRowCodeBytes(const int resolvedFormat, const LongType rowLen) {
-    return resolvedFormat == KV_RESOLVED_INT4 ? (rowLen + 1) / 2 : rowLen;
+    if (resolvedFormat == KV_RESOLVED_INT4) return (rowLen + 1) / 2;
+    if (resolvedFormat == KV_RESOLVED_NVFP4) return kvNvfp4PackedBytes(rowLen) + kvNvfp4NumBlocks(rowLen);
+    if (resolvedFormat == KV_RESOLVED_MXFP8) return kvMxfp8NumBlocks(rowLen) * KV_MXFP8_BLOCK_BYTES;
+    return rowLen;
+}
+
+// OCP MXFP8 UE8M0 shared exponent scale: e == 0xFF -> NaN, e == 0 -> 2^-127, 1..254 -> 2^(e - 127).
+SD_HOST_DEVICE SD_INLINE float kvDecodeUe8m0Scale(const uint8_t e) {
+    const uint32_t bits = (e == 0xFFu)
+        ? 0x7FC00000u
+        : ((e == 0u) ? 0x00400000u : (static_cast<uint32_t>(e) << 23));
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(float));
+    return out;
+}
+
+// Decode a signed FP8 E4M3FN byte (OCP MXFP8 element) bit-identically across CPU and CUDA (hardware
+// cvt.rn.f16x2.e4m3x2 on sm_89+, exact IEEE-754 bit decode elsewhere).
+SD_HOST_DEVICE SD_INLINE float kvDecodeSignedE4m3fn(const uint8_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint16_t pair = static_cast<uint16_t>(b);
+    uint32_t h2Bits;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2Bits) : "h"(pair));
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&h2Bits);
+    return __half22float2(h2).x;
+#else
+    const uint32_t sign = (b & 0x80u) ? 0x80000000u : 0u;
+    const uint32_t exp = (b >> 3) & 0x0Fu;
+    const uint32_t mant = b & 0x07u;
+    if (exp == 15u && mant == 7u) {
+        const uint32_t nanBits = 0x7FC00000u;
+        float nanVal = 0.0f;
+        memcpy(&nanVal, &nanBits, sizeof(float));
+        return nanVal;
+    }
+    if (exp == 0u) {
+        if (mant == 0u) {
+            float z = 0.0f;
+            memcpy(&z, &sign, sizeof(float));
+            return z;
+        }
+        const float mag = static_cast<float>(mant) * (1.0f / 512.0f);
+        return (sign != 0u) ? -mag : mag;
+    }
+    const uint32_t fBits = sign | ((exp + 120u) << 23) | (mant << 20);
+    float out = 0.0f;
+    memcpy(&out, &fBits, sizeof(float));
+    return out;
+#endif
+}
+
+// NVFP4 global row scale: 1.0f for all normal rows (absMax <= 2688.0f = 6 * 448), else absMax / 2688.0f so extreme
+// outlier rows never overflow UE4M3 * E2M1 while normal rows keep exact unit global scale.
+SD_HOST_DEVICE SD_INLINE float kvNvfp4RowScaleFromAbsMax(const float absMax) {
+    if (sd::math::sd_isnan<float>(absMax)) return absMax;
+    return absMax > KV_NVFP4_ROW_MAX ? reproducible::divide<float>(absMax, KV_NVFP4_ROW_MAX) : 1.0f;
+}
+
+// Encode a non-negative 16-element block absmax (already divided by rowScale) into an unsigned E4M3 scale byte.
+SD_HOST_DEVICE SD_INLINE uint8_t kvNvfp4EncodeBlockScale(const float blockAbsMax) {
+    if (sd::math::sd_isnan<float>(blockAbsMax)) return 0x7Fu;
+    if (blockAbsMax <= 0.0f) return 0x38u;  // 1.0 in E4M3 for all-zero blocks
+    const float rawScale = reproducible::divide<float>(blockAbsMax, KV_NVFP4_MAX);
+    uint8_t byte = static_cast<uint8_t>(sd::math::sd_saturate<float, float8_e4m3>(rawScale).data.x) & 0x7Fu;
+    if (byte == 0x00u) byte = 0x01u;  // smallest positive E4M3 subnormal (2^-9) avoids division by zero
+    return byte;
+}
+
+SD_HOST_DEVICE SD_INLINE float kvNvfp4DecodeBlockScale(const uint8_t scaleByte) {
+    return static_cast<float>(float8_e4m3(quarter_e4m3{scaleByte}));
+}
+
+// Round-to-nearest-even saturating float -> E2M1 4-bit code (matches PTX cvt.rn.satfinite.e2m1x2.f32 bit-for-bit).
+SD_HOST_DEVICE SD_INLINE uint8_t kvQuantizeE2m1Nibble(const float value) {
+    if (sd::math::sd_isnan<float>(value)) return 0x0u;
+    const uint8_t sign = (value < 0.0f) ? 0x8u : 0x0u;
+    const float ax = value < 0.0f ? -value : value;
+    uint8_t mag;
+    if (ax <= 0.25f) {
+        mag = 0x0u;
+    } else if (ax < 0.75f) {
+        mag = 0x1u;
+    } else if (ax <= 1.25f) {
+        mag = 0x2u;
+    } else if (ax < 1.75f) {
+        mag = 0x3u;
+    } else if (ax <= 2.5f) {
+        mag = 0x4u;
+    } else if (ax < 3.5f) {
+        mag = 0x5u;
+    } else if (ax <= 5.0f) {
+        mag = 0x6u;
+    } else {
+        mag = 0x7u;
+    }
+    return static_cast<uint8_t>(sign | mag);
+}
+
+SD_HOST_DEVICE SD_INLINE uint8_t kvPackNvfp4(const uint8_t evenNibble, const uint8_t oddNibble) {
+    return static_cast<uint8_t>((evenNibble & 0x0Fu) | ((oddNibble & 0x0Fu) << 4));
+}
+
+SD_HOST_DEVICE SD_INLINE float kvDecodeE2m1Nibble(const uint8_t nibble) {
+    static constexpr float kE2m1Lut[16] = {
+        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return kE2m1Lut[nibble & 0x0Fu];
+}
+
+// Decode a packed NVFP4 byte (2 E2M1 nibbles) multiplied by its E4M3 block scale (Basalt PR #3693).
+// Every E2M1 value * non-NaN E4M3 scale is exact in FP16 with zero rounding.
+// - Blackwell (sm_100+ arch-specific): hardware cvt.rn.f16x2.e2m1x2 + cvt.rn.f16x2.e4m3x2 + mul.rn.f16x2
+// - Ada / plain sm_121 (sm_89+): hardware cvt.rn.f16x2.e4m3x2 (exact e2m1/64 transform) * 64 * scale
+// - CPU / pre-sm_89: exact LUT * E4M3 scale (bit-identical across all 65,536 (byte, scale) pairs)
+SD_HOST_DEVICE SD_INLINE void kvDecodeNvfp4Pair(const uint8_t packed, const uint8_t scaleByte,
+                                                float& outEven, float& outOdd) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))
+    uint32_t e2m1H2;
+    const uint16_t packedU16 = static_cast<uint16_t>(packed);
+    asm("{ .reg .b8 __lo, __hi; mov.b16 {__lo, __hi}, %1; cvt.rn.f16x2.e2m1x2 %0, __lo; }"
+        : "=r"(e2m1H2)
+        : "h"(packedU16));
+    uint32_t scaleH2;
+    const uint16_t scalePair = static_cast<uint16_t>(scaleByte) | (static_cast<uint16_t>(scaleByte) << 8);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(scaleH2) : "h"(scalePair));
+    uint32_t prodH2;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prodH2) : "r"(e2m1H2), "r"(scaleH2));
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&prodH2);
+    const float2 f2 = __half22float2(h2);
+    outEven = f2.x;
+    outOdd = f2.y;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    const uint8_t loN = packed & 0x0Fu;
+    const uint8_t hiN = (packed >> 4) & 0x0Fu;
+    const uint8_t loE4m3 = static_cast<uint8_t>(((loN & 0x8u) << 4) | ((loN & 0x7u) << 2));
+    const uint8_t hiE4m3 = static_cast<uint8_t>(((hiN & 0x8u) << 4) | ((hiN & 0x7u) << 2));
+    const uint16_t e4m3Pair = static_cast<uint16_t>(loE4m3) | (static_cast<uint16_t>(hiE4m3) << 8);
+    uint32_t e2m1Div64H2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(e2m1Div64H2) : "h"(e4m3Pair));
+    const __half2 c64 = __float2half2_rn(64.0f);
+    uint32_t e2m1H2;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(e2m1H2) : "r"(e2m1Div64H2), "r"(*reinterpret_cast<const uint32_t*>(&c64)));
+    uint32_t scaleH2;
+    const uint16_t scalePair = static_cast<uint16_t>(scaleByte) | (static_cast<uint16_t>(scaleByte) << 8);
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(scaleH2) : "h"(scalePair));
+    uint32_t prodH2;
+    asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(prodH2) : "r"(e2m1H2), "r"(scaleH2));
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&prodH2);
+    const float2 f2 = __half22float2(h2);
+    outEven = f2.x;
+    outOdd = f2.y;
+#else
+    const float blockScale = kvNvfp4DecodeBlockScale(scaleByte);
+    outEven = kvDecodeE2m1Nibble(packed & 0x0Fu) * blockScale;
+    outOdd = kvDecodeE2m1Nibble((packed >> 4) & 0x0Fu) * blockScale;
+#endif
+}
+
+template <typename AccT, typename ByteT>
+SD_HOST_DEVICE SD_INLINE AccT kvDequantizeNvfp4Element(const ByteT* row, const LongType byteStride,
+                                                       const LongType rowLen, const LongType element,
+                                                       const float rowScale) {
+    const LongType packedBytes = kvNvfp4PackedBytes(rowLen);
+    const uint8_t packed = static_cast<uint8_t>(row[(element >> 1) * byteStride]);
+    const uint8_t scaleByte = static_cast<uint8_t>(row[(packedBytes + (element >> 4)) * byteStride]);
+    float evenVal = 0.0f;
+    float oddVal = 0.0f;
+    kvDecodeNvfp4Pair(packed, scaleByte, evenVal, oddVal);
+    const float decoded = ((element & 1) != 0) ? oddVal : evenVal;
+    return rowScale == 1.0f ? static_cast<AccT>(decoded)
+                            : reproducible::multiply<AccT>(static_cast<AccT>(decoded), static_cast<AccT>(rowScale));
 }
 
 // The width of one quantised row: its code bytes, plus the 4 bytes of its FLOAT32 scale when the scale is row-inline.

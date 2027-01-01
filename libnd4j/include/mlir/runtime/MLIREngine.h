@@ -100,6 +100,8 @@ enum class AOTTarget {
     AARCH64_LINUX,      // ARM64 Linux (generic)
     AARCH64_ANDROID,    // ARM64 Android (NDK target)
     X86_64_LINUX,       // x86_64 Linux
+    WASM32,             // WebAssembly 32-bit (wasm32-unknown-unknown +simd128)
+    WASM64,             // WebAssembly 64-bit (wasm64-unknown-unknown +simd128)
 };
 
 /// Configuration for MLIR compilation
@@ -181,6 +183,9 @@ public:
 
     /// Get recommended compile options for an ARM Android target.
     static MLIRCompileOptions getArmAndroidDefaults();
+
+    /// Get recommended compile options for a WebAssembly AOT target (SIMD128 + bulk-memory).
+    static MLIRCompileOptions getWebAssemblyDefaults(bool wasm64 = false);
 
 private:
     MLIREngine();

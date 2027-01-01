@@ -54,7 +54,7 @@ static SD_DEVICE SD_INLINE C evalResizeKernel(ImageResizeMethods method, C param
 template <typename C>
 static SD_KERNEL void computeSpansKernel(ImageResizeMethods method, C param, LongType outSize, LongType inSize,
                                          C invScale, C invTranslate, C kernelScale, C kernelRadius, int maxSpanSize,
-                                         int* startsVec, C* weightsVector) {
+                                         CoordinateTransformationMode coorMode, int* startsVec, C* weightsVector) {
   const C invKernelScale = C(1.0) / kernelScale;
   const C weightThreshold = static_cast<C>(1000.0) * DataTypeUtils::min<C>();
   for (LongType x = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x; x < outSize;
@@ -63,8 +63,18 @@ static SD_KERNEL void computeSpansKernel(ImageResizeMethods method, C param, Lon
     for (int j = 0; j < maxSpanSize; ++j) {
       weightsVector[outIndex + j] = C(0);
     }
-    const C columnFloat = static_cast<C>(x) + static_cast<C>(0.5f);
-    const C sampleFloat = columnFloat * invScale + invTranslate;
+    C sampleFloat;
+    if (coorMode == PYTORCH_HALF_PIXEL && outSize <= 1) {
+      sampleFloat = static_cast<C>(0.5f);
+    } else if (coorMode == ASYMMETRIC) {
+      C xOrig = static_cast<C>(x) * invScale;
+      if (xOrig < C(0)) xOrig = C(0);
+      if (xOrig > static_cast<C>(inSize - 1)) xOrig = static_cast<C>(inSize - 1);
+      sampleFloat = xOrig + static_cast<C>(0.5f);
+    } else {
+      const C columnFloat = static_cast<C>(x) + static_cast<C>(0.5f);
+      sampleFloat = columnFloat * invScale + invTranslate;
+    }
 
     // Don't sample when the sampling location is outside the source image.
     if (sampleFloat < C(0) || sampleFloat > static_cast<C>(inSize)) {
@@ -105,7 +115,7 @@ static SD_KERNEL void computeSpansKernel(ImageResizeMethods method, C param, Lon
 template <typename C>
 static Status computeSpans(LaunchContext* context, ImageResizeMethods method, C param, C kernelRadius,
                            LongType const outSize, LongType const inSize, C const scale, C const translate,
-                           bool const antialias, Spans& spans) {
+                           bool const antialias, CoordinateTransformationMode coorMode, Spans& spans) {
   // When sampling, we need the inverse scale and translation, to map from an
   // output to an input pixel.
   C const invScale = C(1.0) / scale;
@@ -131,8 +141,8 @@ static Status computeSpans(LaunchContext* context, ImageResizeMethods method, C 
     int blocks = static_cast<int>((outSize + threads - 1) / threads);
     if (blocks > 1024) blocks = 1024;
     computeSpansKernel<C><<<blocks, threads, 0, *stream>>>(method, param, outSize, inSize, invScale, invTranslate,
-                                                           kernelScale, kernelRadius, spans._spanSize, startsDev,
-                                                           weightsDev);
+                                                           kernelScale, kernelRadius, spans._spanSize, coorMode,
+                                                           startsDev, weightsDev);
     if (!DebugHelper::streamIsBeingCaptured(stream))
       DebugHelper::checkGlobalErrorCode("computeSpansKernel failed");
   }
@@ -276,14 +286,17 @@ static void gatherSpans(LaunchContext* context, int const rowSpanSize, NDArray& 
 template <typename X, typename Z, typename C = ResizeWorkType<Z>>
 static Status resizeKernel(LaunchContext* context, ImageResizeMethods method, NDArray * input, LongType outWidth,
                            LongType outHeight, bool antialias, double coefficient,
-                               NDArray* output) {
+                           CoordinateTransformationMode coorMode, double explicitHeightScale, double explicitWidthScale,
+                           NDArray* output) {
   LongType const batchSize = input->sizeAt(0);
   LongType const inputHeight = input->sizeAt(1);
   LongType const inputWidth = input->sizeAt(2);
   LongType const channels = input->sizeAt(3);
   NDArray::prepareSpecialUse({output}, {input});
-  C rowScale = static_cast<C>(outHeight) / inputHeight;
-  C columnScale = static_cast<C>(outWidth) / inputWidth;
+  C rowScale = explicitHeightScale > 0.0 ? static_cast<C>(explicitHeightScale)
+                                         : static_cast<C>(outHeight) / inputHeight;
+  C columnScale = explicitWidthScale > 0.0 ? static_cast<C>(explicitWidthScale)
+                                           : static_cast<C>(outWidth) / inputWidth;
 
   // Return if the output is empty.
   if (output->lengthOf() == 0) return Status::OK;
@@ -293,35 +306,47 @@ static Status resizeKernel(LaunchContext* context, ImageResizeMethods method, ND
   auto res = Status::OK;
   switch (method) {
     case kResizeBilinear: {
-      res = computeSpans<C>(context, method, C(0), C(1), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(0), C(1), outWidth, inputWidth, columnScale, C(0), antialias, coorMode,
+                            colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans<C>(context, method, C(0), C(1), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, C(0), C(1), outHeight, inputHeight, rowScale, C(0), antialias, coorMode,
+                            rowSpans);
     } break;
     case kResizeBicubic: {
       C coef = static_cast<C>(coefficient);
-      res = computeSpans<C>(context, method, coef, C(2), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, coef, C(2), outWidth, inputWidth, columnScale, C(0), antialias, coorMode,
+                            colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans<C>(context, method, coef, C(2), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, coef, C(2), outHeight, inputHeight, rowScale, C(0), antialias, coorMode,
+                            rowSpans);
     } break;
     case kResizeLanczos3: {
-      res = computeSpans<C>(context, method, C(3), C(3), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(3), C(3), outWidth, inputWidth, columnScale, C(0), antialias, coorMode,
+                            colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans<C>(context, method, C(3), C(3), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, C(3), C(3), outHeight, inputHeight, rowScale, C(0), antialias, coorMode,
+                            rowSpans);
     } break;
     case kResizeLanczos5: {
-      res = computeSpans<C>(context, method, C(5), C(5), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(5), C(5), outWidth, inputWidth, columnScale, C(0), antialias, coorMode,
+                            colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans<C>(context, method, C(5), C(5), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, C(5), C(5), outHeight, inputHeight, rowScale, C(0), antialias, coorMode,
+                            rowSpans);
     } break;
     case kResizeGaussian: {
-      res = computeSpans<C>(context, method, C(1.5), C(1.5), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(1.5), C(1.5), outWidth, inputWidth, columnScale, C(0), antialias,
+                            coorMode, colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans<C>(context, method, C(1.5), C(1.5), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, C(1.5), C(1.5), outHeight, inputHeight, rowScale, C(0), antialias,
+                            coorMode, rowSpans);
     } break;
     case kResizeMitchellcubic: {
-      res = computeSpans<C>(context, method, C(0), C(2), outWidth, inputWidth, columnScale, C(0), antialias, colSpans);
+      res = computeSpans<C>(context, method, C(0), C(2), outWidth, inputWidth, columnScale, C(0), antialias, coorMode,
+                            colSpans);
       if (res != Status::OK) return res;
-      res = computeSpans<C>(context, method, C(0), C(2), outHeight, inputHeight, rowScale, C(0), antialias, rowSpans);
+      res = computeSpans<C>(context, method, C(0), C(2), outHeight, inputHeight, rowScale, C(0), antialias, coorMode,
+                            rowSpans);
     } break;
   };
 
@@ -342,61 +367,74 @@ static Status resizeKernel(LaunchContext* context, ImageResizeMethods method, ND
 
 
 static Status resizeTriangle(LaunchContext* context, NDArray * image, int const width, int const height,
-                                 bool const antialias, NDArray* output) {
+                                 bool const antialias, CoordinateTransformationMode coorMode,
+                                 double explicitHeightScale, double explicitWidthScale, NDArray* output) {
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (context, kResizeBilinear, image, width, height, antialias, 0, output), SD_NUMERIC_TYPES,
-                        SD_FLOAT_TYPES);
+                        (context, kResizeBilinear, image, width, height, antialias, 0, coorMode, explicitHeightScale,
+                         explicitWidthScale, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION,
                               "helpers::resizeTriangle: unsupported input/output data type pair");
 }
 
 static Status resizeLanczos3(LaunchContext* context, NDArray * image, int const width, int const height,
-                                 bool const antialias, NDArray* output) {
+                                 bool const antialias, CoordinateTransformationMode coorMode,
+                                 double explicitHeightScale, double explicitWidthScale, NDArray* output) {
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (context, kResizeLanczos3, image, width, height, antialias, 0, output), SD_NUMERIC_TYPES,
-                        SD_FLOAT_TYPES);
+                        (context, kResizeLanczos3, image, width, height, antialias, 0, coorMode, explicitHeightScale,
+                         explicitWidthScale, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION,
                               "helpers::resizeLanczos3: unsupported input/output data type pair");
 }
 
 static Status resizeLanczos5(LaunchContext* context, NDArray * image, int const width, int const height,
-                                 bool const antialias, NDArray* output) {
+                                 bool const antialias, CoordinateTransformationMode coorMode,
+                                 double explicitHeightScale, double explicitWidthScale, NDArray* output) {
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (context, kResizeLanczos5, image, width, height, antialias, 0, output), SD_NUMERIC_TYPES,
-                        SD_FLOAT_TYPES);
+                        (context, kResizeLanczos5, image, width, height, antialias, 0, coorMode, explicitHeightScale,
+                         explicitWidthScale, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION,
                               "helpers::resizeLanczos5: unsupported input/output data type pair");
 }
 
 static Status resizeGaussian(LaunchContext* context, NDArray * image, int const width, int const height,
-                                 bool const antialias, NDArray* output) {
+                                 bool const antialias, CoordinateTransformationMode coorMode,
+                                 double explicitHeightScale, double explicitWidthScale, NDArray* output) {
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (context, kResizeGaussian, image, width, height, antialias, 0, output), SD_NUMERIC_TYPES,
-                        SD_FLOAT_TYPES);
+                        (context, kResizeGaussian, image, width, height, antialias, 0, coorMode, explicitHeightScale,
+                         explicitWidthScale, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION,
                               "helpers::resizeGaussian: unsupported input/output data type pair");
 }
 static Status resizeMitchellcubic(LaunchContext* context, NDArray * image, int const width,
-                                      int const height, bool const antialias, NDArray* output) {
+                                      int const height, bool const antialias, CoordinateTransformationMode coorMode,
+                                      double explicitHeightScale, double explicitWidthScale, NDArray* output) {
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (context, kResizeMitchellcubic, image, width, height, antialias, 0, output), SD_NUMERIC_TYPES,
-                        SD_FLOAT_TYPES);
+                        (context, kResizeMitchellcubic, image, width, height, antialias, 0, coorMode,
+                         explicitHeightScale, explicitWidthScale, output),
+                        SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION,
                               "helpers::ResizeMitchellcubic: unsupported input/output data type pair");
 }
 
 static Status resizeBicubicA(LaunchContext* context, NDArray * image, int const width, int const height,
                                  CoordinateTransformationMode coorMode, bool exclude_outside, double coefficient,
-                                 NDArray* output) {
+                                 double explicitHeightScale, double explicitWidthScale, NDArray* output) {
   constexpr bool alignCorners = false;
   return resizeBicubicFunctorA(context, image, width, height, alignCorners, coorMode, exclude_outside, coefficient,
-                               output);
+                               output, explicitHeightScale, explicitWidthScale);
 }
 
 static Status resizeBicubicAntialias(LaunchContext* context, NDArray * image, int const width,
-                                         int const height, bool const antialias, double coefficient, NDArray* output) {
+                                         int const height, bool const antialias, double coefficient,
+                                         CoordinateTransformationMode coorMode, double explicitHeightScale,
+                                         double explicitWidthScale, NDArray* output) {
   BUILD_DOUBLE_SELECTOR(image->dataType(), output->dataType(), return resizeKernel,
-                        (context, kResizeBicubic, image, width, height, antialias, coefficient, output),
+                        (context, kResizeBicubic, image, width, height, antialias, coefficient, coorMode,
+                         explicitHeightScale, explicitWidthScale, output),
                         SD_NUMERIC_TYPES, SD_FLOAT_TYPES);
   return Logger::logStatusMsg(Status::VALIDATION,
                               "helpers::ResizeMitchellcubic: unsupported input/output data type pair");
@@ -405,32 +443,41 @@ static Status resizeBicubicAntialias(LaunchContext* context, NDArray * image, in
 ////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 Status resizeFunctor(LaunchContext* context, NDArray * image, int const width, int const height,
                          ImageResizeMethods method, CoordinateTransformationMode coorMode, bool exclude_outside,
-                         NearestMode nearestMode, double coefficient, bool antialias, NDArray* output) {
+                         NearestMode nearestMode, double coefficient, bool antialias, NDArray* output,
+                         double explicitHeightScale, double explicitWidthScale) {
   if (!imageResizeTypesValid(image, output, method == kResizeNearest))
     return Logger::logStatusMsg(Status::BAD_INPUT, "image_resize: invalid input/output dtype pair");
   switch (method) {
     case kResizeNearest:
-      return resizeNeighborFunctor(context, image, width, height, coorMode, nearestMode, false, output);
+      return resizeNeighborFunctor(context, image, width, height, coorMode, nearestMode, false, output,
+                                   explicitHeightScale, explicitWidthScale);
     case kResizeArea:
       return resizeAreaFunctor(context, image, width, height, false, output);
 
     case kResizeBilinear:
-      return resizeTriangle(context, image, width, height, antialias, output);
+      return resizeTriangle(context, image, width, height, antialias, coorMode, explicitHeightScale,
+                            explicitWidthScale, output);
     case kResizeLanczos3:
-      return resizeLanczos3(context, image, width, height, antialias, output);
+      return resizeLanczos3(context, image, width, height, antialias, coorMode, explicitHeightScale,
+                            explicitWidthScale, output);
     case kResizeLanczos5:
-      return resizeLanczos5(context, image, width, height, antialias, output);
+      return resizeLanczos5(context, image, width, height, antialias, coorMode, explicitHeightScale,
+                            explicitWidthScale, output);
     case kResizeGaussian:
-      return resizeGaussian(context, image, width, height, antialias, output);
+      return resizeGaussian(context, image, width, height, antialias, coorMode, explicitHeightScale,
+                            explicitWidthScale, output);
     case kResizeMitchellcubic:
-      return resizeMitchellcubic(context, image, width, height, antialias, output);
+      return resizeMitchellcubic(context, image, width, height, antialias, coorMode, explicitHeightScale,
+                                 explicitWidthScale, output);
     case kResizeBicubic: {
-      // if antialias then coorMode is HALF_PIXEL and exlude_outside is true
+      // if antialias then coorMode is HALF_PIXEL/PYTORCH_HALF_PIXEL and exclude_outside is true
       if (antialias) {
-        return resizeBicubicAntialias(context, image, width, height, antialias, coefficient, output);
+        return resizeBicubicAntialias(context, image, width, height, antialias, coefficient, coorMode,
+                                      explicitHeightScale, explicitWidthScale, output);
       } else {
         // use modified v1
-        return resizeBicubicA(context, image, width, height, coorMode, exclude_outside, coefficient, output);
+        return resizeBicubicA(context, image, width, height, coorMode, exclude_outside, coefficient,
+                              explicitHeightScale, explicitWidthScale, output);
       }
     }
     default:

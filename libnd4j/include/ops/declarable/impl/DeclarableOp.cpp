@@ -32,6 +32,7 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/DspLifecycleContext.h>
 #include <graph/kernelspec/CensusProbeScope.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <helpers/DenseOutputShape.h>
 #include <helpers/KernelSelectionEnvironment.h>
 #include <helpers/ShapeUtils.h>
@@ -2088,7 +2089,16 @@ sd::Status sd::ops::DeclarableOp::execute(Context *block) {
   {
     ValueInputDtypeGuard dtypeGuard(this, block, valueInputDescriptor, valueInputComputeType, &fp8Guard);
   try {
-    if (block->helpersAllowed() && sd::env_helpersAllowed()) {
+    // Side-loaded math override for an in-tree op: bypass compiled-in vendor helpers and
+    // CUSTOM_OP_IMPL so eager mode matches the overridden KernelSpec lowered by DSP.
+    // Fast O(1) atomic check costs nothing when no overrides are active.
+    if (sd::kernelspec::hasAnySideLoadedOverride() &&
+        sd::kernelspec::hasSideLoadedOverride(this->getOpHash())) {
+      status = sd::kernelspec::executeSideLoadedOpEager(this->getOpHash(), *block);
+      hasHelper = true;
+    }
+
+    if (!hasHelper && block->helpersAllowed() && sd::env_helpersAllowed()) {
       // Use the new multi-backend kernel selection infrastructure
       // This will auto-tune and select the best available backend helper
       {

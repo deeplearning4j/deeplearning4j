@@ -83,7 +83,8 @@ public class Qwen4Architecture extends LLaMAArchitecture {
     public static final String QSA_K_CACHE_OUT_PREFIX = "qsa_k_cache_out_";
 
     private static final Set<String> VARIANTS = Set.of(
-            "qwen4exp", "qwen4", "qwen4_moe", "qwen4_exp", "qwen4moe");
+            "qwen4exp", "qwen4", "qwen4_moe", "qwen4_exp", "qwen4moe",
+            "agnes_moe", "agnes_pro", "agnes-moe", "agnes-pro");
 
     @Override
     public String getName() {
@@ -206,8 +207,11 @@ public class Qwen4Architecture extends LLaMAArchitecture {
     @Override
     protected String getLayerType(ArchitectureConfig config, int layerIdx) {
         String raw = super.getLayerType(config, layerIdx);
-        if ("indexed_attention".equals(raw)) {
+        if ("indexed_attention".equals(raw) || "agnes_global_attention".equals(raw)) {
             return "full_attention";
+        }
+        if ("agnes_delta_attention".equals(raw)) {
+            return "linear_attention";
         }
         return raw;
     }

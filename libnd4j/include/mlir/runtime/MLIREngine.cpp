@@ -224,6 +224,10 @@ std::string MLIREngine::getTargetTriple(AOTTarget target) {
             return "aarch64-linux-android";
         case AOTTarget::X86_64_LINUX:
             return "x86_64-unknown-linux-gnu";
+        case AOTTarget::WASM32:
+            return "wasm32-unknown-unknown";
+        case AOTTarget::WASM64:
+            return "wasm64-unknown-unknown";
         default:
             return llvm::sys::getDefaultTargetTriple();
     }
@@ -241,6 +245,22 @@ MLIRCompileOptions MLIREngine::getArmAndroidDefaults() {
     opts.armTileSize = 16;       // ARM L1 cache friendly
     opts.armVectorWidth = 128;   // NEON is 128-bit fixed
     opts.armDotProduct = true;   // Most modern ARM SoCs support this
+    opts.optLevel = 2;
+    opts.tileSize = 16;
+    return opts;
+}
+
+MLIRCompileOptions MLIREngine::getWebAssemblyDefaults(bool wasm64) {
+    MLIRCompileOptions opts;
+    opts.aotMode = true;
+    opts.aotTarget = wasm64 ? AOTTarget::WASM64 : AOTTarget::WASM32;
+    opts.enableArmNeon = false;
+    opts.enableArmSVE = false;
+    opts.enableArmSME = false;
+    opts.enableX86Vector = false;
+    opts.enableAMX = false;
+    opts.enableVectorization = true;
+    opts.enableParallelization = false;
     opts.optLevel = 2;
     opts.tileSize = 16;
     return opts;
@@ -1159,7 +1179,10 @@ std::shared_ptr<CompiledKernel> MLIREngine::compileModule(
 void MLIREngine::buildHostCPUPipeline(mlir::PassManager& pm,
                                       const MLIRCompileOptions& options,
                                       bool armTarget) {
-    const bool armLowerings = armTarget || isArmHostCompilationTarget();
+    const bool wasmTarget = (options.aotTarget == AOTTarget::WASM32 ||
+                             options.aotTarget == AOTTarget::WASM64);
+    const bool wasm32Target = (options.aotTarget == AOTTarget::WASM32);
+    const bool armLowerings = !wasmTarget && (armTarget || isArmHostCompilationTarget());
 
     // Canonicalization and CSE
     pm.addPass(mlir::createCanonicalizerPass());
@@ -1213,7 +1236,7 @@ void MLIREngine::buildHostCPUPipeline(mlir::PassManager& pm,
     }
 #endif
 #ifdef SD_MLIR_HAS_VECTOR_TO_LLVM_PASS
-    if (options.enableVectorization && (armTarget || options.enableX86Vector)) {
+    if (options.enableVectorization && (armTarget || wasmTarget || options.enableX86Vector)) {
         pm.addPass(mlir::createConvertVectorToLLVMPass());
     }
 #endif
@@ -1221,10 +1244,28 @@ void MLIREngine::buildHostCPUPipeline(mlir::PassManager& pm,
     // shape_cast, from_elements) with ub.poison; it has no LLVM IR translation
     // of its own and must become llvm.mlir.poison before export.
     pm.addPass(mlir::createUBToLLVMConversionPass());
-    pm.addPass(mlir::createConvertFuncToLLVMPass());
-    pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
-    pm.addPass(mlir::createConvertControlFlowToLLVMPass());
-    pm.addPass(mlir::createArithToLLVMConversionPass());
+    if (wasm32Target) {
+        mlir::ConvertFuncToLLVMPassOptions funcOpts;
+        funcOpts.indexBitwidth = 32;
+        pm.addPass(mlir::createConvertFuncToLLVMPass(funcOpts));
+
+        mlir::FinalizeMemRefToLLVMConversionPassOptions memrefOpts;
+        memrefOpts.indexBitwidth = 32;
+        pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass(memrefOpts));
+
+        mlir::ConvertControlFlowToLLVMPassOptions cfOpts;
+        cfOpts.indexBitwidth = 32;
+        pm.addPass(mlir::createConvertControlFlowToLLVMPass(cfOpts));
+
+        mlir::ArithToLLVMConversionPassOptions arithOpts;
+        arithOpts.indexBitwidth = 32;
+        pm.addPass(mlir::createArithToLLVMConversionPass(arithOpts));
+    } else {
+        pm.addPass(mlir::createConvertFuncToLLVMPass());
+        pm.addPass(mlir::createFinalizeMemRefToLLVMConversionPass());
+        pm.addPass(mlir::createConvertControlFlowToLLVMPass());
+        pm.addPass(mlir::createArithToLLVMConversionPass());
+    }
 #ifdef SD_MLIR_HAS_MATH_TO_LLVM_PASS
     pm.addPass(mlir::createConvertMathToLLVMPass());
 #endif
@@ -1297,6 +1338,8 @@ bool MLIREngine::compileToObjectFile(
     }
 
     // Configure CPU features based on target
+    const bool isWasmTarget = (options.aotTarget == AOTTarget::WASM32 ||
+                               options.aotTarget == AOTTarget::WASM64);
     std::string cpu;
     std::string features;
     if (isArmTarget) {
@@ -1308,20 +1351,24 @@ bool MLIREngine::compileToObjectFile(
         if (options.enableArmSVE) {
             features += ",+sve";
         }
+    } else if (isWasmTarget) {
+        cpu = "generic";
+        features = "+simd128,+bulk-memory,+nontrapping-fptoint";
     }
 
     // Create target machine. FP-op fusion pinned to Strict, as for the JIT (createStrictFusionEngine):
     // only explicit fma ops fuse.
     llvm::TargetOptions targetOpts;
     targetOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
+    const llvm::Reloc::Model relocModel = isWasmTarget ? llvm::Reloc::Static : llvm::Reloc::PIC_;
 #if LLVM_VERSION_MAJOR >= 22
     auto targetMachine = std::unique_ptr<llvm::TargetMachine>(
         target->createTargetMachine(llvm::Triple(triple), cpu, features,
-                                    targetOpts, llvm::Reloc::PIC_));
+                                    targetOpts, relocModel));
 #else
     auto targetMachine = std::unique_ptr<llvm::TargetMachine>(
         target->createTargetMachine(triple, cpu, features,
-                                    targetOpts, llvm::Reloc::PIC_));
+                                    targetOpts, relocModel));
 #endif
     if (!targetMachine) {
         llvm::errs() << "MLIREngine: Failed to create target machine for " << triple << "\n";

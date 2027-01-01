@@ -21,6 +21,7 @@
 package org.nd4j.torchscript.convert;
 
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.serde.SDZSerializer;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -29,19 +30,31 @@ import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.torchscript.TorchScriptImportException;
 import org.nd4j.torchscript.architecture.ArchitectureRegistry;
 import org.nd4j.torchscript.architecture.VisionArchitecture;
-import org.nd4j.torchscript.format.*;
+import org.nd4j.torchscript.format.SafetensorsReader;
+import org.nd4j.torchscript.format.TorchScriptDataType;
+import org.nd4j.torchscript.format.TorchScriptFormat;
+import org.nd4j.torchscript.format.TorchScriptFormatDetector;
+import org.nd4j.torchscript.format.TorchScriptMetadata;
+import org.nd4j.torchscript.format.TorchScriptReader;
+import org.nd4j.torchscript.format.TorchScriptTensorInfo;
+import org.nd4j.torchscript.ir.PickleParser;
+import org.nd4j.torchscript.ir.TorchScriptGraph;
+import org.nd4j.torchscript.ir.TorchScriptNode;
+import org.nd4j.torchscript.ir.TorchScriptValue;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * Main converter class for TorchScript/Safetensors to SameDiff conversion.
+ * Main converter class for TorchScript, Safetensors, and PyTorch pickle to SameDiff conversion.
  */
 @Slf4j
 public class TorchScriptToSameDiffConverter {
@@ -53,7 +66,7 @@ public class TorchScriptToSameDiffConverter {
     }
 
     public TorchScriptToSameDiffConverter(ConversionOptions options) {
-        this.options = options;
+        this.options = options != null ? options : ConversionOptions.builder().build();
     }
 
     /**
@@ -64,8 +77,10 @@ public class TorchScriptToSameDiffConverter {
      * @throws TorchScriptImportException if conversion fails
      */
     public SameDiff convert(File file) throws TorchScriptImportException {
+        if (file == null) {
+            throw new TorchScriptImportException("Model file must not be null");
+        }
         try {
-            // Validate file
             if (!file.exists()) {
                 throw new TorchScriptImportException("File not found: " + file);
             }
@@ -75,11 +90,9 @@ public class TorchScriptToSameDiffConverter {
                         " bytes (max: " + options.getMaxFileSize() + ")");
             }
 
-            // Detect format
             TorchScriptFormat format = TorchScriptFormatDetector.detect(file);
             log.info("Detected format: {} for file: {}", format, file.getName());
 
-            // Convert based on format
             switch (format) {
                 case SAFETENSORS:
                     return convertFromSafetensors(file);
@@ -124,33 +137,170 @@ public class TorchScriptToSameDiffConverter {
         try (SafetensorsReader reader = new SafetensorsReader(file)) {
             TorchScriptMetadata metadata = reader.getMetadata();
             Map<String, INDArray> weights = loadWeightsFromSafetensors(reader, metadata.getTensors());
-
-            return buildGraph(metadata, weights);
+            return buildFromArchitecture(metadata, weights);
         }
     }
 
     private SameDiff convertFromTorchScript(File file) throws TorchScriptImportException, IOException {
         try (TorchScriptReader reader = new TorchScriptReader(file)) {
             TorchScriptMetadata metadata = reader.getMetadata();
-            Map<String, INDArray> weights = loadWeightsFromTorchScript(reader, metadata.getTensors());
+            boolean useDirectGraph = options.getArchitectureOverride() == null
+                    && metadata.hasGraph()
+                    && !metadata.getGraph().getNodes().isEmpty();
 
-            return buildGraph(metadata, weights);
+            if (useDirectGraph) {
+                // Keep native PyTorch weight layouts when lowering TorchScriptGraph directly
+                Map<String, INDArray> nativeWeights = loadWeightsFromTorchScript(reader, metadata.getTensors(), false);
+                return lowerGraph(metadata, nativeWeights);
+            }
+
+            Map<String, INDArray> weights = loadWeightsFromTorchScript(
+                    reader, metadata.getTensors(), options.isTransformWeights());
+            return buildFromArchitecture(metadata, weights);
         }
     }
 
-    private SameDiff convertFromPytorchBin(File file) throws TorchScriptImportException {
-        // PyTorch .bin files are just pickle files with tensors
-        // For now, treat similarly to TorchScript
-        throw new TorchScriptImportException("PyTorch .bin format not yet implemented");
+    private SameDiff convertFromPytorchBin(File file) throws TorchScriptImportException, IOException {
+        byte[] raw = Files.readAllBytes(file.toPath());
+        Object parsed = PickleParser.parse(raw);
+
+        TorchScriptMetadata metadata = TorchScriptMetadata.builder()
+                .format(TorchScriptFormat.PYTORCH_BIN)
+                .modelName(file.getName())
+                .build();
+
+        if (parsed == null) {
+            throw new TorchScriptImportException("PyTorch .bin file parsed to empty/null payload: " + file.getName());
+        }
+
+        // Legacy non-ZIP .bin files store inline pickle headers followed by concatenated raw storage
+        // streams, or serialized dicts of metadata. Without external storage files, fail clearly if
+        // external PersistentId storages are referenced.
+        throw new TorchScriptImportException(
+                "Legacy raw-pickle PyTorch .bin format without ZIP archive requires PyTorch ZIP (.pt) or Safetensors export: "
+                        + file.getName());
     }
 
-    private SameDiff buildGraph(TorchScriptMetadata metadata, Map<String, INDArray> weights)
+    /**
+     * Lower a parsed {@link TorchScriptGraph} directly into an executable {@link SameDiff} graph
+     * using {@link OpMappingRegistry}.
+     *
+     * @param metadata model metadata containing the parsed graph
+     * @param weights  map of tensor names to loaded native-layout INDArrays
+     * @return constructed SameDiff graph
+     * @throws TorchScriptImportException if an unsupported op is encountered and skipUnsupportedOps is false
+     */
+    public SameDiff lowerGraph(TorchScriptMetadata metadata, Map<String, INDArray> weights)
+            throws TorchScriptImportException {
+        TorchScriptGraph graph = metadata.getGraph();
+        SameDiff sd = SameDiff.create();
+        Map<String, SDVariable> variables = new LinkedHashMap<>();
+
+        DataType inputDtype = options.getTargetDataType() != null ? options.getTargetDataType() : DataType.FLOAT;
+
+        // 1. Create placeholders for graph inputs
+        List<TorchScriptValue> graphInputs = graph.getInputs();
+        for (int i = 0; i < graphInputs.size(); i++) {
+            TorchScriptValue inVal = graphInputs.get(i);
+            String varName = options.isPreserveInputNames() && inVal.getName() != null
+                    ? TensorNameMapper.normalizeName(inVal.getName())
+                    : (i == 0 ? "input" : "input_" + i);
+            long[] shape = inVal.getShape();
+            if (shape == null && i == 0 && options.getDefaultInputShape() != null) {
+                shape = options.getDefaultInputShape();
+            }
+            if (shape == null) {
+                shape = new long[]{-1, metadata.getInputChannels(), -1, -1};
+            }
+            DataType dt = inVal.getDtype() != null && inVal.getDtype().isSupported()
+                    ? inVal.getDtype().getNd4jType()
+                    : inputDtype;
+            SDVariable ph = sd.placeHolder(varName, dt, shape);
+            variables.put(inVal.getName(), ph);
+            variables.put(varName, ph);
+        }
+
+        // 2. Register loaded weight/constant tensors as SameDiff variables/constants
+        for (Map.Entry<String, INDArray> entry : weights.entrySet()) {
+            String rawName = entry.getKey();
+            String mappedName = TensorNameMapper.mapName(rawName, options.getTensorNameMapping());
+            SDVariable var = sd.hasVariable(mappedName)
+                    ? sd.getVariable(mappedName)
+                    : (options.isForTraining() ? sd.var(mappedName, entry.getValue()) : sd.constant(mappedName, entry.getValue()));
+            variables.put(rawName, var);
+            variables.put(mappedName, var);
+        }
+
+        // 3. Topologically execute op mappings
+        List<TorchScriptNode> orderedNodes = graph.topologicalSort();
+        SDVariable lastOutput = null;
+
+        for (TorchScriptNode node : orderedNodes) {
+            String opType = node.getOpType();
+            if (opType == null) {
+                continue;
+            }
+
+            OpMappingRegistry.MultiOutputOpMapping multi = OpMappingRegistry.getMultiMapping(opType);
+            if (multi != null && node.getNumOutputs() > 1) {
+                SDVariable[] outs = multi.convertMulti(sd, node, variables, weights);
+                List<String> outNames = node.getOutputNames();
+                for (int i = 0; i < outNames.size() && i < outs.length; i++) {
+                    if (outs[i] != null) {
+                        variables.put(outNames.get(i), outs[i]);
+                        lastOutput = outs[i];
+                    }
+                }
+                continue;
+            }
+
+            OpMappingRegistry.OpMapping mapping = OpMappingRegistry.getMapping(opType);
+            if (mapping == null) {
+                if (options.isSkipUnsupportedOps()) {
+                    log.warn("Skipping unsupported TorchScript op: {} (node={})", opType, node.getName());
+                    SDVariable passthrough = !node.getInputNames().isEmpty()
+                            ? variables.get(node.getInputNames().get(0))
+                            : null;
+                    if (passthrough != null && node.getOutputName() != null) {
+                        variables.put(node.getOutputName(), passthrough);
+                    }
+                    continue;
+                }
+                throw new TorchScriptImportException(
+                        "Unsupported TorchScript operation: " + opType + " (node=" + node.getName() + ")");
+            }
+
+            SDVariable out = mapping.convert(sd, node, variables, weights);
+            if (out != null && node.getOutputName() != null) {
+                variables.put(node.getOutputName(), out);
+                lastOutput = out;
+            }
+        }
+
+        // 4. Mark graph outputs
+        List<String> outputNames = new ArrayList<>();
+        for (TorchScriptValue outVal : graph.getOutputs()) {
+            SDVariable v = variables.get(outVal.getName());
+            if (v != null) {
+                outputNames.add(v.name());
+            }
+        }
+        if (outputNames.isEmpty() && lastOutput != null) {
+            outputNames.add(lastOutput.name());
+        }
+        if (!outputNames.isEmpty()) {
+            sd.setOutputs(outputNames.toArray(new String[0]));
+        }
+
+        return sd;
+    }
+
+    private SameDiff buildFromArchitecture(TorchScriptMetadata metadata, Map<String, INDArray> weights)
             throws TorchScriptImportException {
 
-        log.info("Building graph: {} tensors, {} parameters",
+        log.info("Building graph via architecture template: {} tensors, {} parameters",
                 metadata.getTensors().size(), metadata.getTotalParameters());
 
-        // Detect or override architecture
         VisionArchitecture architecture;
         if (options.getArchitectureOverride() != null) {
             architecture = ArchitectureRegistry.getArchitecture(options.getArchitectureOverride());
@@ -166,24 +316,19 @@ public class TorchScriptToSameDiffConverter {
         }
 
         log.info("Using architecture: {}", architecture.getName());
-
-        // Build SameDiff graph
-        SameDiff sd = architecture.buildGraph(metadata, weights, options);
-
-        return sd;
+        return architecture.buildGraph(metadata, weights, options);
     }
 
     private Map<String, INDArray> loadWeightsFromSafetensors(SafetensorsReader reader,
-                                                              List<TorchScriptTensorInfo> tensorInfos)
+                                                             List<TorchScriptTensorInfo> tensorInfos)
             throws IOException, TorchScriptImportException {
 
         Map<String, INDArray> weights = new LinkedHashMap<>();
 
         for (TorchScriptTensorInfo info : tensorInfos) {
             byte[] data = reader.readTensorData(info);
-            INDArray array = convertTensorData(data, info);
+            INDArray array = convertTensorData(data, info, options.isTransformWeights());
 
-            // Apply name mapping
             String name = TensorNameMapper.mapName(info.getName(), options.getTensorNameMapping());
             weights.put(name, array);
 
@@ -197,136 +342,197 @@ public class TorchScriptToSameDiffConverter {
     }
 
     private Map<String, INDArray> loadWeightsFromTorchScript(TorchScriptReader reader,
-                                                              List<TorchScriptTensorInfo> tensorInfos)
+                                                             List<TorchScriptTensorInfo> tensorInfos,
+                                                             boolean applyTransform)
             throws IOException, TorchScriptImportException {
 
         Map<String, INDArray> weights = new LinkedHashMap<>();
 
         for (TorchScriptTensorInfo info : tensorInfos) {
-            try {
-                byte[] data = reader.readTensorData(info);
-                INDArray array = convertTensorData(data, info);
+            byte[] data = reader.readTensorData(info);
+            INDArray array = convertTensorData(data, info, applyTransform);
 
+            if (applyTransform) {
                 String name = TensorNameMapper.mapName(info.getName(), options.getTensorNameMapping());
                 weights.put(name, array);
-            } catch (IOException e) {
-                log.warn("Failed to load tensor: {}", info.getName(), e);
+            } else {
+                // Keep exact TorchScript tensor name so graph nodes resolve directly
+                weights.put(info.getName(), array);
             }
         }
 
         return weights;
     }
 
-    private INDArray convertTensorData(byte[] data, TorchScriptTensorInfo info)
+    INDArray convertTensorData(byte[] data, TorchScriptTensorInfo info, boolean applyTransform)
             throws TorchScriptImportException {
 
         TorchScriptDataType dataType = info.getDataType();
         long[] shape = info.getShape();
 
         if (dataType == null || !dataType.isSupported()) {
-            throw new TorchScriptImportException("Unsupported data type: " + dataType);
+            throw new TorchScriptImportException("Unsupported data type: " + dataType + " for tensor " + info.getName());
+        }
+        if (shape == null) {
+            throw new TorchScriptImportException("Missing shape for tensor: " + info.getName());
+        }
+
+        long expectedBytes = info.getExpectedDataSize();
+        if (data.length < expectedBytes) {
+            throw new TorchScriptImportException("Insufficient byte data for tensor " + info.getName()
+                    + ": expected " + expectedBytes + " bytes, got " + data.length);
         }
 
         DataType nd4jType = dataType.getNd4jType();
-        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        ByteOrder order = info.isLittleEndian() ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN;
+        ByteBuffer buffer = ByteBuffer.wrap(data, 0, (int) expectedBytes).order(order);
         INDArray array;
 
         switch (nd4jType) {
-            case FLOAT:
-                float[] floatData = new float[data.length / 4];
+            case FLOAT: {
+                float[] floatData = new float[(int) (expectedBytes / 4)];
                 buffer.asFloatBuffer().get(floatData);
-                array = Nd4j.create(floatData, shape);
+                array = Nd4j.create(floatData, shape, DataType.FLOAT);
                 break;
-
-            case HALF:
-                short[] fp16Data = new short[data.length / 2];
+            }
+            case HALF: {
+                short[] fp16Data = new short[(int) (expectedBytes / 2)];
                 buffer.asShortBuffer().get(fp16Data);
                 array = Nd4j.create(fp16Data, shape, DataType.HALF);
                 break;
-
-            case BFLOAT16:
-                short[] bf16Data = new short[data.length / 2];
+            }
+            case BFLOAT16: {
+                short[] bf16Data = new short[(int) (expectedBytes / 2)];
                 buffer.asShortBuffer().get(bf16Data);
                 array = Nd4j.create(bf16Data, shape, DataType.BFLOAT16);
                 break;
-
-            case DOUBLE:
-                double[] doubleData = new double[data.length / 8];
+            }
+            case DOUBLE: {
+                double[] doubleData = new double[(int) (expectedBytes / 8)];
                 buffer.asDoubleBuffer().get(doubleData);
-                array = Nd4j.create(doubleData, shape);
+                array = Nd4j.create(doubleData, shape, DataType.DOUBLE);
                 break;
-
-            case BYTE:  // INT8
-                array = Nd4j.create(data, shape, DataType.INT8);
+            }
+            case FLOAT8: {
+                byte[] fp8Data = copySlice(data, (int) expectedBytes);
+                array = Nd4j.create(fp8Data, shape, DataType.FLOAT8);
                 break;
-
-            case SHORT:  // INT16
-                short[] shortData = new short[data.length / 2];
+            }
+            case FLOAT8_E5M2: {
+                byte[] fp8Data = copySlice(data, (int) expectedBytes);
+                array = Nd4j.create(fp8Data, shape, DataType.FLOAT8_E5M2);
+                break;
+            }
+            case BYTE: {
+                byte[] i8Data = copySlice(data, (int) expectedBytes);
+                array = Nd4j.create(i8Data, shape, DataType.INT8);
+                break;
+            }
+            case SHORT: {
+                short[] shortData = new short[(int) (expectedBytes / 2)];
                 buffer.asShortBuffer().get(shortData);
                 array = Nd4j.create(shortData, shape, DataType.INT16);
                 break;
-
-            case INT:  // INT32
-                int[] intData = new int[data.length / 4];
+            }
+            case INT: {
+                int[] intData = new int[(int) (expectedBytes / 4)];
                 buffer.asIntBuffer().get(intData);
                 array = Nd4j.create(intData, shape, DataType.INT32);
                 break;
-
-            case LONG:  // INT64
-                long[] longData = new long[data.length / 8];
+            }
+            case LONG: {
+                long[] longData = new long[(int) (expectedBytes / 8)];
                 buffer.asLongBuffer().get(longData);
                 array = Nd4j.create(longData, shape, DataType.INT64);
                 break;
-
-            case UBYTE:  // UINT8
-                array = Nd4j.create(data, shape, DataType.UINT8);
+            }
+            case UBYTE: {
+                byte[] u8Data = copySlice(data, (int) expectedBytes);
+                array = Nd4j.create(u8Data, shape, DataType.UINT8);
                 break;
-
-            case BOOL:
-                array = Nd4j.create(data, shape, DataType.BOOL);
+            }
+            case UINT16: {
+                int count = (int) (expectedBytes / 2);
+                int[] u16Data = new int[count];
+                for (int i = 0; i < count; i++) {
+                    u16Data[i] = buffer.getShort() & 0xFFFF;
+                }
+                array = Nd4j.create(u16Data, shape, DataType.UINT16);
                 break;
-
+            }
+            case UINT32: {
+                int count = (int) (expectedBytes / 4);
+                long[] u32Data = new long[count];
+                for (int i = 0; i < count; i++) {
+                    u32Data[i] = Integer.toUnsignedLong(buffer.getInt());
+                }
+                array = Nd4j.create(u32Data, shape, DataType.UINT32);
+                break;
+            }
+            case UINT64: {
+                long[] u64Data = new long[(int) (expectedBytes / 8)];
+                buffer.asLongBuffer().get(u64Data);
+                array = Nd4j.create(u64Data, shape, DataType.UINT64);
+                break;
+            }
+            case BOOL: {
+                byte[] boolData = copySlice(data, (int) expectedBytes);
+                array = Nd4j.create(boolData, shape, DataType.BOOL);
+                break;
+            }
             default:
                 throw new TorchScriptImportException("Unsupported data type: " + nd4jType);
         }
 
-        // Apply weight transformations if needed
-        if (options.isTransformWeights()) {
+        // Apply weight layout transformations when requested
+        if (applyTransform) {
             array = transformWeights(array, info);
         }
 
-        // Convert to target data type if needed
+        // Only cast floating-point tensors to target FP precision; preserve integer/bool buffers
         DataType targetType = options.getTargetDataType();
-        if (array.dataType() != targetType) {
+        if (targetType != null && dataType.isFloatingPoint() && array.dataType() != targetType) {
             array = array.castTo(targetType);
         }
 
         return array;
     }
 
+    private static byte[] copySlice(byte[] data, int len) {
+        if (data.length == len) {
+            return data;
+        }
+        byte[] out = new byte[len];
+        System.arraycopy(data, 0, out, 0, len);
+        return out;
+    }
+
     /**
-     * Transform weights from PyTorch format to ND4J format.
+     * Transform weights from PyTorch layout to ND4J YXIO / [in, out] layout and materialize
+     * a contiguous C-order copy.
      */
     private INDArray transformWeights(INDArray array, TorchScriptTensorInfo info) {
         String name = info.getName();
         long[] shape = info.getShape();
+        if (name == null || shape == null || !TensorNameMapper.isWeightTensor(name)) {
+            return array;
+        }
+
+        String layerType = TensorNameMapper.inferLayerType(name);
 
         // Conv2D weights: PyTorch [out, in, kH, kW] -> ND4J [kH, kW, in, out]
-        if (TensorNameMapper.inferLayerType(name).equals("conv2d") &&
-                TensorNameMapper.isWeightTensor(name) && shape.length == 4) {
-            return array.permute(2, 3, 1, 0);
+        if (shape.length == 4 && ("conv2d".equals(layerType) || "unknown".equals(layerType))) {
+            return array.permute(2, 3, 1, 0).dup('c');
         }
 
         // Conv1D weights: PyTorch [out, in, kW] -> ND4J [kW, in, out]
-        if (TensorNameMapper.inferLayerType(name).equals("conv1d") &&
-                TensorNameMapper.isWeightTensor(name) && shape.length == 3) {
-            return array.permute(2, 1, 0);
+        if (shape.length == 3 && "conv1d".equals(layerType)) {
+            return array.permute(2, 1, 0).dup('c');
         }
 
-        // Linear weights: PyTorch [out, in] -> ND4J [in, out] (transpose)
-        if (TensorNameMapper.inferLayerType(name).equals("linear") &&
-                TensorNameMapper.isWeightTensor(name) && shape.length == 2) {
-            return array.transpose();
+        // Linear weights: PyTorch [out, in] -> ND4J [in, out]
+        if (shape.length == 2 && ("linear".equals(layerType) || "unknown".equals(layerType))) {
+            return array.transpose().dup('c');
         }
 
         return array;

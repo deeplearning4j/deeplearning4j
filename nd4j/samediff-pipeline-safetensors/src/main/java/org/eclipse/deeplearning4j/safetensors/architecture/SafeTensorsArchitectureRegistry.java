@@ -67,6 +67,7 @@ public class SafeTensorsArchitectureRegistry {
     static {
         register(new Qwen3VLSafeTensorsBuilder());
         register(new Qwen35SafeTensorsBuilder());
+        register(new MiniCpmO55SafeTensorsBuilder());
         register(new Qwen4SafeTensorsBuilder());
         register(new Qwen3NextSafeTensorsBuilder());
         register(new DeepSeekSafeTensorsBuilder());

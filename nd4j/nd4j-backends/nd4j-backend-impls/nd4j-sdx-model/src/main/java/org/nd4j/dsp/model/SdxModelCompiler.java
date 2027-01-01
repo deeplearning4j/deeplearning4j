@@ -600,6 +600,8 @@ public final class SdxModelCompiler {
             }
         } else if (target == SdxTargetProfile.ANDROID_ARM64_HEXAGON_HTP) {
             validateHexagonDirectory(artifact);
+        } else if (target == SdxTargetProfile.WEB_WASM_WEBGPU) {
+            validateWebGpuDirectory(artifact);
         } else if (isDirectoryEmpty(artifact)) {
             throw new IOException(
                     "Target compiler produced an empty directory for " + target.id());
@@ -648,6 +650,40 @@ public final class SdxModelCompiler {
             if (!text.contains("cacheAbi=" + HexagonAot.CACHE_ABI + "\n")) {
                 throw new IOException(
                         "Hexagon artifact has no supported cache ABI: " + metadata);
+            }
+        }
+    }
+
+    static void validateWebGpuDirectory(Path directory) throws IOException {
+        Path planFile = directory.resolve("plan.bin");
+        if (!Files.isRegularFile(planFile) || Files.size(planFile) < 28L) {
+            throw new IOException("WebGPU artifact is missing a valid SDWP plan.bin: " + planFile);
+        }
+        byte[] header = new byte[8];
+        try (InputStream input = Files.newInputStream(planFile)) {
+            if (input.read(header) != header.length
+                    || header[0] != 'S'
+                    || header[1] != 'D'
+                    || header[2] != 'W'
+                    || header[3] != 'P') {
+                throw new IOException("Invalid SDWP plan magic: " + planFile);
+            }
+            int version = (header[4] & 0xFF)
+                    | ((header[5] & 0xFF) << 8)
+                    | ((header[6] & 0xFF) << 16)
+                    | ((header[7] & 0xFF) << 24);
+            if (version != 1) {
+                throw new IOException("Unsupported SDWP plan version " + version + ": " + planFile);
+            }
+        }
+        List<Path> wgsl = filesWithSuffix(directory, ".wgsl");
+        List<Path> spirv = filesWithSuffix(directory, ".spv");
+        if (wgsl.isEmpty() && spirv.isEmpty()) {
+            throw new IOException("WebGPU artifact produced no WGSL or SPIR-V shaders: " + directory);
+        }
+        for (Path module : spirv) {
+            if (Files.size(module) < 20L || Files.size(module) % 4L != 0L) {
+                throw new IOException("Invalid WebGPU SPIR-V byte length: " + module);
             }
         }
     }

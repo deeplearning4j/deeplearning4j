@@ -82,6 +82,25 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
             "deepseek2", "deepseek_v2", "deepseek-v2", "deepseekv2",
             "deepseek3", "deepseek_v3", "deepseek-v3", "deepseekv3");
 
+    /**
+     * System property enabling unabsorbed Flash-MLA prefill ({@code -Dnd4j.deepseek2.unabsorbedPrefill=true}).
+     * Inspired by Strata v0.2.45 ({@code 6fb77d43b8}, {@code 435aa60fa5}, {@code 80c5166124}): when building a
+     * stateless prefill graph ({@code keyCache == null && valueCache == null}), projecting {@code c_kv} once through
+     * {@code W_UK}/{@code W_UV} lets SDPA/FlashAttention run at head width {@code Dn + Dr} (~192) instead of absorbed
+     * latent width {@code R + Dr} (~576), cutting prefill attention FLOPs by 2.1x-3x while producing identical outputs.
+     */
+    public static final String UNABSORBED_PREFILL_SYS_PROP = "nd4j.deepseek2.unabsorbedPrefill";
+
+    /** Whether unabsorbed Flash-MLA prefill is enabled via {@link #UNABSORBED_PREFILL_SYS_PROP}. */
+    public static boolean isUnabsorbedPrefillEnabled() {
+        String prop = System.getProperty(UNABSORBED_PREFILL_SYS_PROP);
+        if (prop == null || prop.trim().isEmpty()) {
+            return false;
+        }
+        String norm = prop.trim().toLowerCase();
+        return "true".equals(norm) || "1".equals(norm) || "on".equals(norm);
+    }
+
     /** Whether a GGUF architecture string names the DeepSeek-V2/V3 decoder. */
     public static boolean handles(String architecture) {
         return architecture != null && VARIANTS.contains(architecture.toLowerCase());
@@ -585,8 +604,20 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
         keyRope = sd.reshape(keyRope, RoutedMoeFfn.shape(sd, input, 1, ropeDims));
         keyRope = rotateAdjacentPairs(sd, "k_pe_rope_" + layerIdx, keyRope, input, 1, ropeDims, trig, dtype);
 
-        // --- absorb W_UK into the query:  q_abs[h] = q_nope[h] @ W_UK[h]  ([Dn,R] per head) ---
+        // --- up-projections: W_UK [H, Dn, R] and W_UV^T [H, R, Dv] ---
         INDArray[] upProjections = latentUpProjections(config, weights, layerIdx);
+
+        // --- Unabsorbed Flash-MLA prefill path (Strata v0.2.45: 6fb77d43b8 / 435aa60fa5 / 80c5166124) ---
+        // When building a stateless prefill graph (keyCache == null && valueCache == null) and unabsorbed prefill
+        // is enabled, decompress c_kv once via W_UK / W_UV so SDPA/FlashAttention runs at head width Dn + Dr (~192)
+        // instead of absorbed latent width R + Dr (~576), cutting prefill attention FLOPs by 2.1x-3x while also
+        // exposing the compact latent cache rows [c_kv, k_pe] / [c_kv, 0] for downstream absorbed decode.
+        if (keyCache == null && valueCache == null && isUnabsorbedPrefillEnabled()) {
+            return buildUnabsorbedPrefillAttention(sd, input, queryNope, queryRope, kvLatent, keyRope,
+                    upProjections[0], upProjections[1], layerIdx, config, weights, dtype, causalMask);
+        }
+
+        // --- absorb W_UK into the query:  q_abs[h] = q_nope[h] @ W_UK[h]  ([Dn,R] per head) ---
         SDVariable keyUp = sd.var(attnPrefix + "k_up_proj.weight", upProjections[0]);
         SDVariable valueUp = sd.var(attnPrefix + "v_up_proj.weight", upProjections[1]);
         SDVariable queryNopeFlat = sd.reshape(queryNope.permute(2, 0, 1, 3), heads, -1, nopeDims);
@@ -614,6 +645,84 @@ public class DeepSeek2Architecture extends LLaMAArchitecture {
         SDVariable values = sd.reshape(valuesFlat,
                 sd.stack(0, sd.constant((long) heads), sd.sizeAt(input, 0), sd.sizeAt(input, 1),
                         sd.constant((long) valueDims))).permute(1, 2, 0, 3);
+        SDVariable flat = sd.reshape("attn_flat_" + layerIdx, values,
+                RoutedMoeFfn.shape(sd, input, heads * valueDims));
+        return linear(sd, "attn_proj_" + layerIdx, flat, attnPrefix + "o_proj.weight",
+                prefix + ".attn_output.weight", weights, dtype);
+    }
+
+    /**
+     * Unabsorbed Flash-MLA prefill path: decompresses {@code kvLatent} ({@code [B, S, R]}) once via dense GEMMs
+     * {@code K_nope = c_kv @ W_UK_2d} ({@code [R, H*Dn]}) and {@code V_unabs = c_kv @ W_UV_2d} ({@code [R, H*Dv]}),
+     * concatenates broadcast {@code keyRope} to width {@code Dn + Dr} (~192 vs absorbed 576), runs
+     * {@code dotProductAttentionV2} at the compact unabsorbed head width, and projects out via {@code o_proj}.
+     * Also materializes the compact latent cache tensors {@code k_rope_<layer>} and {@code v_heads_<layer>}
+     * ({@code [B, S, 1, R + Dr]}) so disaggregated prefill can hand them straight to absorbed decode.
+     */
+    SDVariable buildUnabsorbedPrefillAttention(SameDiff sd, SDVariable input,
+                                               SDVariable queryNope, SDVariable queryRope,
+                                               SDVariable kvLatent, SDVariable keyRope,
+                                               INDArray keyUpArr, INDArray valueUpArr,
+                                               int layerIdx, ArchitectureConfig config,
+                                               Map<String, INDArray> weights, DataType dtype,
+                                               SDVariable causalMask) {
+        String prefix = "blk." + layerIdx;
+        String attnPrefix = "model.layers." + layerIdx + ".self_attn.";
+        int heads = config.getNumAttentionHeads();
+        int latent = config.getKvLoraRank();
+        int ropeDims = config.getRopeDimensionCount();
+        int queryWidth = config.getKeyLengthMla();
+        int nopeDims = queryWidth - ropeDims;
+        int valueDims = config.getValueLengthMla();
+
+        // Preserve compact latent cache outputs [B, S, 1, R + Dr] for handoff to absorbed decode.
+        SDVariable latentHeads = sd.reshape(kvLatent, RoutedMoeFfn.shape(sd, input, 1, latent));
+        sd.concat("k_rope_" + layerIdx, 3, latentHeads, keyRope);
+        sd.concat("v_heads_" + layerIdx, 3, latentHeads, sd.zerosLike(keyRope));
+
+        // Decompress K_nope: c_kv [B, S, R] @ W_UK_2d [R, H * Dn] -> [B, S, H, Dn]
+        INDArray kUp2d = keyUpArr.permute(2, 0, 1).dup('c').reshape(latent, (long) heads * nopeDims);
+        SDVariable kUp2dVar = sd.var(attnPrefix + "k_up_unabs_2d.weight", kUp2d);
+        SDVariable kNopeFlat = sd.mmul("k_nope_unabs_f32_" + layerIdx,
+                GGMLDTypePolicy.castTo(kvLatent, "kv_latent_k_f32_" + layerIdx, DataType.FLOAT),
+                GGMLDTypePolicy.castTo(kUp2dVar, "k_up_2d_f32_" + layerIdx, DataType.FLOAT));
+        SDVariable kNope = sd.reshape(GGMLDTypePolicy.castTo(kNopeFlat, "k_nope_unabs_" + layerIdx, dtype),
+                RoutedMoeFfn.shape(sd, input, heads, nopeDims));
+        SDVariable kRopeBroadcast = sd.tile(keyRope, 1, 1, heads, 1);
+        SDVariable keyFull = sd.concat("k_unabs_" + layerIdx, 3, kNope, kRopeBroadcast);
+
+        // Decompress V: c_kv [B, S, R] @ W_UV_2d [R, H * Dv] -> [B, S, H, Dv]
+        INDArray vUp2d = valueUpArr.permute(1, 0, 2).dup('c').reshape(latent, (long) heads * valueDims);
+        SDVariable vUp2dVar = sd.var(attnPrefix + "v_up_unabs_2d.weight", vUp2d);
+        SDVariable vUnabsFlat = sd.mmul("v_unabs_f32_" + layerIdx,
+                GGMLDTypePolicy.castTo(kvLatent, "kv_latent_v_f32_" + layerIdx, DataType.FLOAT),
+                GGMLDTypePolicy.castTo(vUp2dVar, "v_up_2d_f32_" + layerIdx, DataType.FLOAT));
+        SDVariable vUnabs = sd.reshape(GGMLDTypePolicy.castTo(vUnabsFlat, "v_unabs_" + layerIdx, dtype),
+                RoutedMoeFfn.shape(sd, input, heads, valueDims));
+
+        // Match Q/K/V head width (Dn + Dr) when Dv < Dn + Dr by zero-padding trailing value columns,
+        // keeping Q/K/V uniform across every dotProductAttentionV2 backend while still 2.1x-3x narrower than R + Dr.
+        SDVariable valueFull;
+        if (valueDims < queryWidth) {
+            int padCols = queryWidth - valueDims;
+            SDVariable padZeros = padCols == ropeDims
+                    ? sd.zerosLike(kRopeBroadcast)
+                    : sd.zerosLike(sd.reshape(
+                            sd.tile(sd.zerosLike(queryRope.get(SDIndex.all(), SDIndex.all(), SDIndex.all(),
+                                    SDIndex.interval(0, 1))), 1, 1, 1, padCols),
+                            RoutedMoeFfn.shape(sd, input, heads, padCols)));
+            valueFull = sd.concat("v_unabs_padded_" + layerIdx, 3, vUnabs, padZeros);
+        } else {
+            valueFull = vUnabs;
+        }
+
+        SDVariable queryFull = sd.concat("q_unabs_" + layerIdx, 3, queryNope, queryRope);
+        SDVariable attended = sd.nn().dotProductAttentionV2("attn_out_" + layerIdx, queryFull, valueFull, keyFull,
+                null, null, null, null, null, causalMask,
+                attentionScale(config), 0.0, false, false);
+        SDVariable values = (valueDims < queryWidth)
+                ? attended.get(SDIndex.all(), SDIndex.all(), SDIndex.all(), SDIndex.interval(0, valueDims))
+                : attended;
         SDVariable flat = sd.reshape("attn_flat_" + layerIdx, values,
                 RoutedMoeFfn.shape(sd, input, heads * valueDims));
         return linear(sd, "attn_proj_" + layerIdx, flat, attnPrefix + "o_proj.weight",

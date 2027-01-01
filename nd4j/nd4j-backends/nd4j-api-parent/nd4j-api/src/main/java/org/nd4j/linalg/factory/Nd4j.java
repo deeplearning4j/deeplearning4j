@@ -34,6 +34,7 @@ import org.nd4j.linalg.profiler.data.eventlogger.LogEvent;
 import org.nd4j.linalg.profiler.data.eventlogger.ObjectAllocationType;
 import org.nd4j.nativeblas.BaseNativeNDArrayFactory;
 import org.nd4j.nativeblas.NativeOps;
+import org.nd4j.linalg.api.ops.contract.KernelSpecSideLoader;
 import org.nd4j.nativeblas.NativeOpsHolder;
 import org.nd4j.shade.guava.primitives.Longs;
 import lombok.NonNull;
@@ -5999,6 +6000,17 @@ public class Nd4j {
             // The device-profile override of the system property (ADR 0189) goes in before any graph is admitted or
             // compiled; a rejected value fails backend initialization rather than running on the unrestricted device.
             DeviceProfileOverride.applySystemProperty(backend.getEnvironment());
+            // Forward documented DSP capture workspace system properties (-Dnd4j.dsp.captureWorkspaceMb and
+            // -Dnd4j.dsp.captureHostWorkspaceMb) to the native Environment so Java -D flags work identically
+            // to ND4J_DSP_CAPTURE_WORKSPACE_MB / ND4J_DSP_CAPTURE_HOST_WORKSPACE_MB env vars.
+            String captureWsProp = System.getProperty(ND4JSystemProperties.DSP_CAPTURE_WORKSPACE_MB);
+            if (captureWsProp != null && !captureWsProp.trim().isEmpty()) {
+                backend.getEnvironment().setDspCaptureWorkspaceMb(Integer.parseInt(captureWsProp.trim()));
+            }
+            String captureHostWsProp = System.getProperty(ND4JSystemProperties.DSP_CAPTURE_HOST_WORKSPACE_MB);
+            if (captureHostWsProp != null && !captureHostWsProp.trim().isEmpty()) {
+                backend.getEnvironment().setDspCaptureHostWorkspaceMb(Integer.parseInt(captureHostWsProp.trim()));
+            }
 
             log.debug("=== ND4J Property Loading Complete ===");
             if (isFallback()) {
@@ -6023,6 +6035,11 @@ public class Nd4j {
             NativeOpsHolder.getInstance().getDeviceNativeOps().initializeShapeCache();
 
             DifferentialFunctionClassHolder.initInstance();
+
+            // Zero-code auto-discovery of post-release KernelSpec math & tuning packs
+            // (META-INF/nd4j/kernelspecs/manifest.json, ServiceLoader<KernelSpecPackProvider>,
+            // -Dnd4j.kernelspec.path, and ~/.nd4j/kernelspecs).
+            KernelSpecSideLoader.autoDiscover();
 
             backend.logBackendInit();
         } catch (Exception e) {

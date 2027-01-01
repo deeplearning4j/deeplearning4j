@@ -207,6 +207,11 @@ public class JsonObjectConstraint implements TextConstraint {
     }
 
     @Override
+    public boolean canPrunePrefix(String currentText, String prefix) {
+        return prefix != null && !prefix.isEmpty() && !canExtend(currentText, prefix);
+    }
+
+    @Override
     public boolean isAccepting(String currentText) {
         if (currentText == null || stripJsonWhitespace(currentText).isEmpty()) {
             return false;

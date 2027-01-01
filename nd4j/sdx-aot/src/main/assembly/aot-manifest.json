@@ -4,11 +4,23 @@
   "platform": "@PLATFORM@",
   "variant": "@VARIANT@",
   "extension": "@EXTENSION@",
-  "abiVersion": 1,
+  "abiVersion": 2,
   "artifacts": {
     "cli": "bin/sdx-llm",
     "sharedLibrary": "lib/libsdx_llm.so",
     "header": "include/sdx_llm_c.h"
   },
-  "capabilities": ["generate", "import-gguf-to-sdz", "tokenize", "info", "vlm", "transcribe"]
+  "capabilities": [
+    "prepare-gguf",
+    "resolve-model-bundle",
+    "compiled-sdx",
+    "generate",
+    "generate-streaming",
+    "chat",
+    "import-gguf-to-sdz",
+    "tokenize",
+    "info",
+    "vlm",
+    "transcribe"
+  ]
 }

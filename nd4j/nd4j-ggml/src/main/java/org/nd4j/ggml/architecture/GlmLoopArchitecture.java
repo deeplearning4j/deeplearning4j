@@ -66,7 +66,8 @@ public class GlmLoopArchitecture implements ModelArchitecture {
     private static final float MASK_FILL = -65504.0f;
     private static final double ROUTER_NORM_EPS = 1e-20;
     private static final Set<String> SUPPORTED_VARIANTS = Set.of(
-            "glm-loop", "glm_loop", "glm-dsa", "glm_dsa", "glm_moe_dsa");
+            "glm-loop", "glm_loop", "glm-dsa", "glm_dsa", "glm_moe_dsa",
+            "xing4_1_flash", "xing4-1-flash", "xing41flash");
 
     @Override
     public String getName() {
@@ -160,7 +161,9 @@ public class GlmLoopArchitecture implements ModelArchitecture {
             }
         }
 
-        SDVariable hadamard = sd.constant("glm_loop_hadamard", buildNormalizedHadamard(c.idxHeadDim));
+        SDVariable hadamard = c.useIndexerHadamard
+                ? sd.constant("glm_loop_hadamard", buildNormalizedHadamard(c.idxHeadDim))
+                : null;
 
         SDVariable tokenEmbed = weight(sd, weights, "token_embd.weight");
         SDVariable inpL = sd.gather(tokenEmbed.dataType() != dtype ? "embedded_storage" : "embedded",
@@ -277,7 +280,7 @@ public class GlmLoopArchitecture implements ModelArchitecture {
             }
 
             SDVariable attendedLatent = computeAbsorbedMla(sd, qCur, kAttend, attnMask, c.kvLoraRank,
-                    1.0 / Math.sqrt(c.headDimKMla), tag); // [B, Tq, H, kvLora]
+                    c.attnScale, tag); // [B, Tq, H, kvLora]
             SDVariable vProjected = projectValueLatent(sd, inputIds, attendedLatent, wvB,
                     c.numHeads, c.kvLoraRank, c.headDimVMla, dtype, tag);
             SDVariable attnFlat = sd.reshape("attn_flat_" + tag, vProjected, shape(sd, inputIds, c.numHeads * c.headDimVMla));
@@ -339,7 +342,7 @@ public class GlmLoopArchitecture implements ModelArchitecture {
         SDVariable idxQ = linear(sd, weights, "idx_q_proj_" + tag, qr, p + "indexer.wq_b.weight", dtype);
         idxQ = sd.reshape("idx_q_heads_" + tag, idxQ, shape(sd, inputIds, c.idxHeads, c.idxHeadDim));
         idxQ = sd.nn().fusedRoPE("idx_q_rope_" + tag, idxQ, positionOffset,
-                c.ropeType, c.ropeTheta, 1.0, c.qkRopeHeadDim);
+                c.indexerRopeType, c.ropeTheta, 1.0, c.qkRopeHeadDim);
 
         SDVariable idxK = linear(sd, weights, "idx_k_proj_" + tag, cur, p + "indexer.wk.weight", dtype);
         idxK = layerNorm(sd, "idx_k_ln_" + tag, idxK,
@@ -348,15 +351,20 @@ public class GlmLoopArchitecture implements ModelArchitecture {
                 c.normEps);
         idxK = sd.reshape("idx_k_heads_" + tag, idxK, shape(sd, inputIds, 1, c.idxHeadDim));
         idxK = sd.nn().fusedRoPE("idx_k_rope_" + tag, idxK, positionOffset,
-                c.ropeType, c.ropeTheta, 1.0, c.qkRopeHeadDim);
+                c.indexerRopeType, c.ropeTheta, 1.0, c.qkRopeHeadDim);
 
-        // Orthogonal Walsh-Hadamard rotation on last dimension via 2D matmul
-        SDVariable idxQ2d = sd.reshape("idx_q_2d_" + tag, cast(idxQ, DataType.FLOAT), -1, c.idxHeadDim);
-        idxQ = sd.reshape("idx_q_had_" + tag, sd.mmul("idx_q_had_mm_" + tag, idxQ2d, hadamard),
-                shape(sd, inputIds, c.idxHeads, c.idxHeadDim));
-        SDVariable idxK2d = sd.reshape("idx_k_2d_" + tag, cast(idxK, DataType.FLOAT), -1, c.idxHeadDim);
-        idxK = sd.reshape("idx_k_had_" + tag, sd.mmul("idx_k_had_mm_" + tag, idxK2d, hadamard),
-                shape(sd, inputIds, 1, c.idxHeadDim));
+        if (c.useIndexerHadamard && hadamard != null) {
+            // Orthogonal Walsh-Hadamard rotation on last dimension via 2D matmul
+            SDVariable idxQ2d = sd.reshape("idx_q_2d_" + tag, cast(idxQ, DataType.FLOAT), -1, c.idxHeadDim);
+            idxQ = sd.reshape("idx_q_had_" + tag, sd.mmul("idx_q_had_mm_" + tag, idxQ2d, hadamard),
+                    shape(sd, inputIds, c.idxHeads, c.idxHeadDim));
+            SDVariable idxK2d = sd.reshape("idx_k_2d_" + tag, cast(idxK, DataType.FLOAT), -1, c.idxHeadDim);
+            idxK = sd.reshape("idx_k_had_" + tag, sd.mmul("idx_k_had_mm_" + tag, idxK2d, hadamard),
+                    shape(sd, inputIds, 1, c.idxHeadDim));
+        } else {
+            idxQ = cast(idxQ, DataType.FLOAT);
+            idxK = cast(idxK, DataType.FLOAT);
+        }
 
         SDVariable idxKFull = appendKvCache(sd, inputIds, pastIdxK,
                 GGMLDTypePolicy.castTo(idxK, "idx_k_cast_" + tag, dtype),
@@ -729,6 +737,9 @@ public class GlmLoopArchitecture implements ModelArchitecture {
         final int numExpertsUsed;
         final int ffnExp;
         final int ropeType;
+        final int indexerRopeType;
+        final boolean useIndexerHadamard;
+        final double attnScale;
         final double normEps;
         final double ropeTheta;
         final double expertWeightsScale;
@@ -805,9 +816,20 @@ public class GlmLoopArchitecture implements ModelArchitecture {
             this.expertWeightsScale = getDouble(raw, arch, "expert_weights_scale", 1.0);
 
             Object rawRopeType = getRaw(raw, arch, "rope.type");
+            boolean isXing41 = arch.startsWith("xing4");
             this.ropeType = rawRopeType instanceof Number
                     ? ((Number) rawRopeType).intValue()
-                    : FusedRoPE.ROPE_TYPE_NEOX;
+                    : (isXing41 ? FusedRoPE.ROPE_TYPE_STANDARD : FusedRoPE.ROPE_TYPE_NEOX);
+            Object rawIdxRopeType = getRaw(raw, arch, "attention.indexer.rope.type");
+            this.indexerRopeType = rawIdxRopeType instanceof Number
+                    ? ((Number) rawIdxRopeType).intValue()
+                    : (isXing41 ? FusedRoPE.ROPE_TYPE_NEOX : this.ropeType);
+            Object rawIdxHad = getRaw(raw, arch, "attention.indexer.hadamard");
+            this.useIndexerHadamard = rawIdxHad instanceof Boolean
+                    ? (Boolean) rawIdxHad
+                    : !isXing41;
+            double defaultScale = 1.0 / Math.sqrt(headDimKMla);
+            this.attnScale = getDouble(raw, arch, "attention.scale", defaultScale);
 
             this.isIndexerFull = readIndexerTypes(raw, arch, nPhys, weights);
             if (!isIndexerFull[0]) {
@@ -832,7 +854,11 @@ public class GlmLoopArchitecture implements ModelArchitecture {
             if (v != null) {
                 return v;
             }
-            return raw.get("glm_dsa." + suffix);
+            v = raw.get("glm_dsa." + suffix);
+            if (v != null) {
+                return v;
+            }
+            return raw.get("xing4_1_flash." + suffix);
         }
 
         private static int getInt(Map<String, Object> raw, String arch, String suffix, int def) {

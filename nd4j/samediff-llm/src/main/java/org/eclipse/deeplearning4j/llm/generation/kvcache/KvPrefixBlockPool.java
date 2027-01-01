@@ -192,6 +192,22 @@ public class KvPrefixBlockPool implements AutoCloseable {
     /** Total prefill tokens covered by registered prefixes. */
     private final AtomicLong totalStoredTokens = new AtomicLong();
 
+    /** Count of automatic last user/tool turn prompt-cache checkpoints stored (Basalt PR #5158). */
+    private final AtomicLong lastTurnCheckpointsStored = new AtomicLong();
+
+    /** Count of disk offloads explicitly triggered on request preemption (vLLM #79158). */
+    private final AtomicLong preemptionDiskOffloads = new AtomicLong();
+
+    /** Policy controlling when prefix chunks are persisted to the optional L3 disk store. */
+    public enum DiskStoreTrigger {
+        /** Persist prefix chunks eagerly on every completed prefill (default). */
+        EAGER,
+        /** Skip eager disk writes on prefill; persist only via {@link #offloadOnPreemption}. */
+        ON_PREEMPTION
+    }
+
+    private volatile DiskStoreTrigger diskStoreTrigger = DiskStoreTrigger.EAGER;
+
     /** Lock for all pool state. */
     private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
 
@@ -200,24 +216,46 @@ public class KvPrefixBlockPool implements AutoCloseable {
 
     /** Result of querying both VRAM and optional L3 disk store for the longest valid prefix match. */
     public static final class BestPrefixMatch {
-        public static final BestPrefixMatch NONE = new BestPrefixMatch(0, false, false, null);
+        public static final BestPrefixMatch NONE = new BestPrefixMatch(0, false, false, null, -1);
 
         @Getter private final int matchedTokenCount;
         @Getter private final boolean fromDisk;
         @Getter private final boolean hasRecurrentSnapshot;
         final KvChunkDiskStore.DiskMatch diskMatch;
+        @Getter private final int terminalBlockId;
 
         BestPrefixMatch(int matchedTokenCount, boolean fromDisk, boolean hasRecurrentSnapshot,
                         KvChunkDiskStore.DiskMatch diskMatch) {
+            this(matchedTokenCount, fromDisk, hasRecurrentSnapshot, diskMatch, -1);
+        }
+
+        BestPrefixMatch(int matchedTokenCount, boolean fromDisk, boolean hasRecurrentSnapshot,
+                        KvChunkDiskStore.DiskMatch diskMatch, int terminalBlockId) {
             this.matchedTokenCount = matchedTokenCount;
             this.fromDisk = fromDisk;
             this.hasRecurrentSnapshot = hasRecurrentSnapshot;
             this.diskMatch = diskMatch;
+            this.terminalBlockId = terminalBlockId;
         }
 
         public boolean hasMatch() {
             return matchedTokenCount > 0;
         }
+    }
+
+    /** Configure when prefix chunks are persisted to the attached L3 disk store. */
+    public void setDiskStoreTrigger(DiskStoreTrigger trigger) {
+        this.diskStoreTrigger = trigger != null ? trigger : DiskStoreTrigger.EAGER;
+    }
+
+    /** Return the current L3 disk store persistence trigger policy. */
+    public DiskStoreTrigger getDiskStoreTrigger() {
+        return diskStoreTrigger;
+    }
+
+    /** Return the count of preemption-triggered disk offloads. */
+    public long getPreemptionDiskOffloads() {
+        return preemptionDiskOffloads.get();
     }
 
     /**
@@ -372,11 +410,40 @@ public class KvPrefixBlockPool implements AutoCloseable {
         PrefixLookupResult vramLookup = radixCache.lookup(tokenIds);
         int vramMatched = 0;
         boolean vramHasRecurrent = false;
+        int vramTerminalBlockId = -1;
         if (vramLookup.hasMatch() && vramLookup.getMatchedTokenCount() > 0) {
-            int candidate = vramLookup.getMatchedTokenCount();
-            if (!requireRecurrent || getRecurrentSnapshot(candidate) != null) {
-                vramMatched = candidate;
-                vramHasRecurrent = requireRecurrent;
+            int[] sharedIds = vramLookup.getSharedBlockIds();
+            lock.readLock().lock();
+            try {
+                int validBlocks = 0;
+                for (int i = 0; i < sharedIds.length; i++) {
+                    if (!blockData.containsKey(sharedIds[i])) {
+                        break;
+                    }
+                    validBlocks++;
+                }
+                if (validBlocks > 0) {
+                    if (!requireRecurrent) {
+                        vramMatched = Math.min(vramLookup.getMatchedTokenCount(), validBlocks * blockSize);
+                        vramTerminalBlockId = sharedIds[validBlocks - 1];
+                    } else {
+                        // Walk backwards from the longest resident prefix to find the longest block boundary
+                        // whose exact terminal blockId owns a live recurrent-state snapshot. Never key by
+                        // integer length alone (prevents equal-length prompt collisions & past-hit loads,
+                        // vLLM #79134).
+                        for (int b = validBlocks; b >= 1; b--) {
+                            int blockId = sharedIds[b - 1];
+                            if (blockRecurrentSnapshots.containsKey(blockId)) {
+                                vramMatched = b * blockSize;
+                                vramHasRecurrent = true;
+                                vramTerminalBlockId = blockId;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } finally {
+                lock.readLock().unlock();
             }
         }
 
@@ -390,12 +457,12 @@ public class KvPrefixBlockPool implements AutoCloseable {
         if (vramMatched >= diskMatched && vramMatched > 0) {
             totalHits.incrementAndGet();
             totalHitTokens.addAndGet(vramMatched);
-            return new BestPrefixMatch(vramMatched, false, vramHasRecurrent, null);
+            return new BestPrefixMatch(vramMatched, false, vramHasRecurrent, null, vramTerminalBlockId);
         }
         if (diskMatched > 0) {
             totalHits.incrementAndGet();
             totalHitTokens.addAndGet(diskMatched);
-            return new BestPrefixMatch(diskMatched, true, diskMatch.isHasRecurrentState(), diskMatch);
+            return new BestPrefixMatch(diskMatched, true, diskMatch.isHasRecurrentState(), diskMatch, -1);
         }
         return BestPrefixMatch.NONE;
     }
@@ -423,21 +490,36 @@ public class KvPrefixBlockPool implements AutoCloseable {
                 }
             }
             // Fall back to VRAM if disk chunk became unavailable/corrupt.
-            int vramRestored = restoreBlocksFromVramOnly(tokenIds, staticKvBuffers, layerNames);
-            if (vramRestored > 0 && recurrentOut != null) {
-                Map<String, INDArray> snap = getRecurrentSnapshot(vramRestored);
-                if (snap != null) {
-                    copyRecurrentSnapshot(snap, recurrentOut);
-                }
-            }
-            return vramRestored;
+            boolean needRecurrent = recurrentOut != null && match.isHasRecurrentSnapshot();
+            return restoreFromVramAligned(tokenIds, match.getMatchedTokenCount(), -1,
+                    needRecurrent, staticKvBuffers, layerNames, recurrentOut);
         }
 
-        int vramRestored = restoreBlocksFromVramOnly(tokenIds, staticKvBuffers, layerNames);
-        if (vramRestored > 0 && recurrentOut != null) {
-            Map<String, INDArray> snap = getRecurrentSnapshot(vramRestored);
+        boolean needRecurrent = recurrentOut != null && match.isHasRecurrentSnapshot();
+        return restoreFromVramAligned(tokenIds, match.getMatchedTokenCount(), match.getTerminalBlockId(),
+                needRecurrent, staticKvBuffers, layerNames, recurrentOut);
+    }
+
+    private int restoreFromVramAligned(int[] tokenIds,
+                                       int maxTokens,
+                                       int expectedTerminalBlockId,
+                                       boolean requireRecurrent,
+                                       Map<String, INDArray> staticKvBuffers,
+                                       List<String> layerNames,
+                                       Map<String, INDArray> recurrentOut) {
+        int[] terminalOut = new int[]{-1};
+        int vramRestored = restoreBlocksFromVramOnly(tokenIds, maxTokens, staticKvBuffers, layerNames, terminalOut);
+        if (vramRestored <= 0) {
+            return 0;
+        }
+        if (recurrentOut != null) {
+            int blockId = expectedTerminalBlockId >= 0 ? expectedTerminalBlockId : terminalOut[0];
+            Map<String, INDArray> snap = blockId >= 0 ? getRecurrentSnapshotForBlock(blockId) : null;
             if (snap != null) {
                 copyRecurrentSnapshot(snap, recurrentOut);
+            } else if (requireRecurrent) {
+                // Terminal block snapshot was evicted between lookup and restore — fail closed.
+                return 0;
             }
         }
         return vramRestored;
@@ -470,6 +552,11 @@ public class KvPrefixBlockPool implements AutoCloseable {
 
     private int restoreBlocksFromVramOnly(int[] tokenIds, Map<String, INDArray> staticKvBuffers,
                                           List<String> layerNames) {
+        return restoreBlocksFromVramOnly(tokenIds, Integer.MAX_VALUE, staticKvBuffers, layerNames, null);
+    }
+
+    private int restoreBlocksFromVramOnly(int[] tokenIds, int maxTokens, Map<String, INDArray> staticKvBuffers,
+                                          List<String> layerNames, int[] terminalBlockIdOut) {
         PrefixLookupResult result = radixCache.lookup(tokenIds);
         if (!result.hasMatch()) return 0;
 
@@ -477,9 +564,12 @@ public class KvPrefixBlockPool implements AutoCloseable {
         lock.writeLock().lock();
         try {
             int[] blockIds = result.getSharedBlockIds();
-            StoredBlock[] resolved = new StoredBlock[blockIds.length];
+            int maxBlocksAllowed = maxTokens == Integer.MAX_VALUE
+                    ? blockIds.length
+                    : Math.min(blockIds.length, Math.max(0, maxTokens / blockSize));
+            StoredBlock[] resolved = new StoredBlock[maxBlocksAllowed];
             int validBlocks = 0;
-            for (int bi = 0; bi < blockIds.length; bi++) {
+            for (int bi = 0; bi < maxBlocksAllowed; bi++) {
                 int blockId = blockIds[bi];
                 StoredBlock block = blockData.get(blockId);
                 if (block == null) {
@@ -493,6 +583,10 @@ public class KvPrefixBlockPool implements AutoCloseable {
             if (validBlocks == 0) {
                 return 0;
             }
+            if (terminalBlockIdOut != null && terminalBlockIdOut.length > 0) {
+                terminalBlockIdOut[0] = blockIds[validBlocks - 1];
+            }
+            int effectiveMatchTokens = Math.min(result.getMatchedTokenCount(), validBlocks * blockSize);
 
             int numLayers = layerNames.size();
             INDArray[] dstBuffers = new INDArray[numLayers];
@@ -539,7 +633,7 @@ public class KvPrefixBlockPool implements AutoCloseable {
                                 NDArrayIndex.all(),
                                 NDArrayIndex.all()).assign(src);
                     }
-                    restored += Math.min(runTokens, result.getMatchedTokenCount() - dstTokenOffset);
+                    restored += Math.min(runTokens, effectiveMatchTokens - dstTokenOffset);
                     bi = runEnd;
                 } else {
                     INDArray[] slices = first.slices;
@@ -555,7 +649,7 @@ public class KvPrefixBlockPool implements AutoCloseable {
                                 NDArrayIndex.all(),
                                 NDArrayIndex.all()).assign(slice);
                     }
-                    restored += Math.min(blockSize, result.getMatchedTokenCount() - dstTokenOffset);
+                    restored += Math.min(blockSize, effectiveMatchTokens - dstTokenOffset);
                     bi++;
                 }
             }
@@ -569,11 +663,33 @@ public class KvPrefixBlockPool implements AutoCloseable {
     }
 
     /**
+     * Retrieve the recurrent-state snapshot directly owned by a matched radix terminal {@code blockId},
+     * or {@code null} if that exact block has no snapshot or was evicted.
+     */
+    public Map<String, INDArray> getRecurrentSnapshotForBlock(int terminalBlockId) {
+        lock.readLock().lock();
+        try {
+            if (!blockData.containsKey(terminalBlockId)) {
+                return null;
+            }
+            Map<String, INDArray> snap = blockRecurrentSnapshots.get(terminalBlockId);
+            if (snap == null) return null;
+            Map<String, INDArray> result = new LinkedHashMap<>();
+            for (Map.Entry<String, INDArray> e : snap.entrySet()) {
+                result.put(e.getKey(), e.getValue());
+            }
+            return result;
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /**
      * Retrieve the recurrent-state snapshot for an exact-boundary prefix hit, or null.
      *
-     * <p>Returns a snapshot only if {@code prefixTokenCount} exactly matches a registered
-     * boundary and the associated block is still in the pool. Callers must check for
-     * {@code null} and fall back to full re-prefill if no snapshot is available.</p>
+     * <p><strong>Note:</strong> Prefer {@link #getRecurrentSnapshotForBlock(int)} or
+     * {@link #lookupBestPrefix(int[], boolean)}/{@link #restoreBestPrefix} which disambiguate
+     * equal-length distinct prompts by terminal radix {@code blockId}.</p>
      *
      * @param prefixTokenCount the number of tokens matched by the cache lookup
      * @return per-state-name snapshot map, or null if not available (partial hit or evicted)
@@ -583,18 +699,7 @@ public class KvPrefixBlockPool implements AutoCloseable {
         try {
             Integer lastBlockId = prefixEndBlockId.get(prefixTokenCount);
             if (lastBlockId == null) return null;
-            if (!blockData.containsKey(lastBlockId)) {
-                // Associated block was evicted
-                return null;
-            }
-            Map<String, INDArray> snap = blockRecurrentSnapshots.get(lastBlockId);
-            if (snap == null) return null;
-            // Return shallow copies so caller can use them without ownership confusion
-            Map<String, INDArray> result = new java.util.LinkedHashMap<>();
-            for (Map.Entry<String, INDArray> e : snap.entrySet()) {
-                result.put(e.getKey(), e.getValue());  // not dup'd — caller must not close these
-            }
-            return result;
+            return getRecurrentSnapshotForBlock(lastBlockId);
         } finally {
             lock.readLock().unlock();
         }
@@ -624,6 +729,99 @@ public class KvPrefixBlockPool implements AutoCloseable {
      * @param layerNames          ordered layer names matching staticKvBuffers
      * @param recurrentState      the recurrent state after prefill, or null
      */
+    /**
+     * Find the start index of the last non-reply turn (e.g., user or tool message) strictly between
+     * {@code floor} and {@code turnAt} (Basalt PR #5158 {@code user_turn_boundary}).
+     */
+    public static int findLastNonReplyTurnBoundary(int[] tokenIds,
+                                                   int turnAt,
+                                                   int floor,
+                                                   int turnMarkerToken,
+                                                   int replyRoleToken) {
+        if (tokenIds == null || tokenIds.length == 0) {
+            return -1;
+        }
+        int upper = Math.min(turnAt, tokenIds.length);
+        int lower = Math.max(0, floor);
+        if (upper - lower < 2) {
+            return -1;
+        }
+        for (int i = upper - 1; i >= lower; i--) {
+            if (tokenIds[i] == turnMarkerToken) {
+                if (i + 1 < upper && tokenIds[i + 1] != replyRoleToken) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Compute the block-aligned prompt-cache checkpoint token length right at the start of the last
+     * user/tool turn, or {@code -1} when no distinct block-aligned checkpoint exists inside
+     * {@code [blockSize, fullAlignedLen)}.
+     */
+    public int computeLastUserTurnCheckpointLength(int[] tokenIds,
+                                                   int prefillLen,
+                                                   int floor,
+                                                   int turnMarkerToken,
+                                                   int replyRoleToken) {
+        if (tokenIds == null || prefillLen <= blockSize) {
+            return -1;
+        }
+        int effectiveLen = Math.min(prefillLen, tokenIds.length);
+        int boundary = findLastNonReplyTurnBoundary(tokenIds, effectiveLen, floor, turnMarkerToken, replyRoleToken);
+        if (boundary < blockSize) {
+            return -1;
+        }
+        int alignedBoundary = (boundary / blockSize) * blockSize;
+        int fullAligned = (effectiveLen / blockSize) * blockSize;
+        if (alignedBoundary < blockSize || alignedBoundary >= fullAligned) {
+            return -1;
+        }
+        return alignedBoundary;
+    }
+
+    /**
+     * Store a completed prefill into both the optional L3 disk store (forwarding any
+     * {@link KvChunkDiskStore.KnownPrefix} so unchanged prefix blocks skip D2H and SHA-256
+     * rehashing) and the VRAM prefix pool, while also retaining an explicit prompt-cache
+     * checkpoint at the last user/tool turn boundary (Basalt PR #5183 + PR #5158).
+     *
+     * @return the block-aligned token length of the retained user/tool turn checkpoint, or {@code -1}
+     */
+    public int storeCompletedPrefillWithTurnCheckpoint(int[] tokenIds,
+                                                       int prefillLen,
+                                                       Map<String, INDArray> staticKvBuffers,
+                                                       List<String> layerNames,
+                                                       Map<String, INDArray> recurrentState,
+                                                       int floor,
+                                                       int turnMarkerToken,
+                                                       int replyRoleToken,
+                                                       KvChunkDiskStore.KnownPrefix knownPrefix) {
+        KvChunkDiskStore disk = this.diskStore;
+        if (disk != null && diskStoreTrigger == DiskStoreTrigger.EAGER) {
+            disk.submitPrefixChunks(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState, knownPrefix);
+        }
+        storeVramPrefixOnly(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState);
+
+        int checkpointLen = computeLastUserTurnCheckpointLength(
+                tokenIds, prefillLen, floor, turnMarkerToken, replyRoleToken);
+        if (checkpointLen > 0) {
+            boolean hasRecurrentState = recurrentState != null && !recurrentState.isEmpty();
+            if (!hasRecurrentState) {
+                storeVramPrefixOnly(tokenIds, checkpointLen, staticKvBuffers, layerNames, null);
+                lastTurnCheckpointsStored.incrementAndGet();
+                return checkpointLen;
+            }
+        }
+        return -1;
+    }
+
+    public long getLastTurnCheckpointsStored() {
+        return lastTurnCheckpointsStored.get();
+    }
+
     public void storeCompletedPrefill(int[] tokenIds, int prefillLen,
                                       Map<String, INDArray> staticKvBuffers,
                                       List<String> layerNames,
@@ -640,10 +838,55 @@ public class KvPrefixBlockPool implements AutoCloseable {
             return;
         }
         // Persist the FULL block-aligned prefix to the optional L3 disk store BEFORE applying the
-        // smaller VRAM budget clamp so long conversations (e.g. 48K+) survive restarts completely.
+        // smaller VRAM budget clamp so long conversations (e.g. 48K+) survive restarts completely,
+        // unless configured with DiskStoreTrigger.ON_PREEMPTION (vLLM #79158).
         KvChunkDiskStore disk = this.diskStore;
-        if (disk != null) {
+        if (disk != null && diskStoreTrigger == DiskStoreTrigger.EAGER) {
             disk.submitPrefixChunks(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState);
+        }
+        storeVramPrefixOnly(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState);
+    }
+
+    /**
+     * Explicitly offload a preempted request's KV prefix and optional recurrent state to the
+     * attached L3 disk store (vLLM #79158 {@code store_trigger="on_preemption"}).
+     *
+     * @return {@code true} if the disk store accepted the offload submission, {@code false} if no
+     *         disk store is attached or the prefix has fewer than {@code blockSize} tokens
+     */
+    public boolean offloadOnPreemption(int[] tokenIds,
+                                       int prefillLen,
+                                       Map<String, INDArray> staticKvBuffers,
+                                       List<String> layerNames,
+                                       Map<String, INDArray> recurrentState,
+                                       KvChunkDiskStore.KnownPrefix knownPrefix) {
+        KvChunkDiskStore disk = this.diskStore;
+        if (disk == null || prefillLen < blockSize) {
+            return false;
+        }
+        boolean hasRecurrentState = recurrentState != null && !recurrentState.isEmpty();
+        if (hasRecurrentState && (prefillLen % blockSize) != 0) {
+            return false;
+        }
+        disk.submitPrefixChunks(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState, knownPrefix);
+        preemptionDiskOffloads.incrementAndGet();
+        return true;
+    }
+
+    private void storeVramPrefixOnly(int[] tokenIds, int prefillLen,
+                                     Map<String, INDArray> staticKvBuffers,
+                                     List<String> layerNames,
+                                     Map<String, INDArray> recurrentState) {
+        int numFullBlocks = prefillLen / blockSize;
+        if (numFullBlocks == 0) {
+            log.debug("[KvPrefixBlockPool] prefillLen={} < blockSize={} — nothing to store", prefillLen, blockSize);
+            return;
+        }
+        boolean hasRecurrentState = recurrentState != null && !recurrentState.isEmpty();
+        if (hasRecurrentState && numFullBlocks * blockSize != prefillLen) {
+            log.debug("[KvPrefixBlockPool] skipping store for recurrent model: prefillLen={} is not block-aligned (blockSize={})",
+                    prefillLen, blockSize);
+            return;
         }
         long bytesPerBlockActual = 0L;
         for (String layerName : layerNames) {

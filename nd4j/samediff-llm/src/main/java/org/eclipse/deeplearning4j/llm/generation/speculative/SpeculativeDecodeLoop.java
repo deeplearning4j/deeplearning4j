@@ -67,6 +67,8 @@ public class SpeculativeDecodeLoop {
     @Getter private long totalAttempted;
     @Getter private long speculativeSteps;
     @Getter private long normalSteps;
+    @Getter private long spareRowAttempts;
+    @Getter private long spareRowHits;
     private long speculativeWallTimeMs;
     private long speculativeDecoderTimeMs;
     private long speculativeEmbedTimeMs;
@@ -472,12 +474,27 @@ public class SpeculativeDecodeLoop {
         );
     }
 
+    /** Record a spare-row 2-branch speculative verification outcome (Basalt PR #5325). */
+    public void recordSpareRowOutcome(boolean hit) {
+        spareRowAttempts++;
+        if (hit) {
+            spareRowHits++;
+        }
+    }
+
     /**
      * Get speculation statistics.
      */
     public String getStats() {
         double acceptRate = totalAttempted > 0 ? (double) totalAccepted / totalAttempted * 100 : 0;
         double avgAccepted = speculativeSteps > 0 ? (double) totalAccepted / speculativeSteps : 0;
+        if (spareRowAttempts > 0) {
+            double hitPct = (double) spareRowHits / spareRowAttempts * 100.0;
+            return String.format(
+                    "speculative=%d, normal=%d, attempted=%d, accepted=%d (%.1f%%), avg=%.1f tokens/spec, spareRow=%d/%d (%.1f%%)",
+                    speculativeSteps, normalSteps, totalAttempted, totalAccepted, acceptRate, avgAccepted,
+                    spareRowHits, spareRowAttempts, hitPct);
+        }
         return String.format("speculative=%d, normal=%d, attempted=%d, accepted=%d (%.1f%%), avg=%.1f tokens/spec",
                 speculativeSteps, normalSteps, totalAttempted, totalAccepted, acceptRate, avgAccepted);
     }

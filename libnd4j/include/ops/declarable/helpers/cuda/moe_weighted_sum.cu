@@ -37,6 +37,8 @@
 //
 
 #include <array/DataTypeUtils.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/MmulHelper.h>
@@ -139,24 +141,90 @@ static void moeWeightedSumDenseKernel(
                 for (sd::LongType k = 0; k < topK; k++) {
                     const float wk = wToken[k * wStrideK];
                     const uint4 packed = eoVec[k * eoVecStrideK + v];
-                    acc0 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x & 0xFFFFu)));
-                    acc1 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x >> 16)));
-                    acc2 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y & 0xFFFFu)));
-                    acc3 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y >> 16)));
-                    acc4 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z & 0xFFFFu)));
-                    acc5 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z >> 16)));
-                    acc6 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w & 0xFFFFu)));
-                    acc7 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w >> 16)));
+                    if constexpr (std::is_same<T, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                        const float2 f01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.x));
+                        const float2 f23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.y));
+                        const float2 f45 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.z));
+                        const float2 f67 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.w));
+                        acc0 += wk * f01.x; acc1 += wk * f01.y;
+                        acc2 += wk * f23.x; acc3 += wk * f23.y;
+                        acc4 += wk * f45.x; acc5 += wk * f45.y;
+                        acc6 += wk * f67.x; acc7 += wk * f67.y;
+#else
+                        acc0 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x & 0xFFFFu)));
+                        acc1 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x >> 16)));
+                        acc2 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y & 0xFFFFu)));
+                        acc3 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y >> 16)));
+                        acc4 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z & 0xFFFFu)));
+                        acc5 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z >> 16)));
+                        acc6 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w & 0xFFFFu)));
+                        acc7 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w >> 16)));
+#endif
+                    } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+                        const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&packed.x));
+                        const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&packed.y));
+                        const float2 f45 = __half22float2(*reinterpret_cast<const __half2*>(&packed.z));
+                        const float2 f67 = __half22float2(*reinterpret_cast<const __half2*>(&packed.w));
+                        acc0 += wk * f01.x; acc1 += wk * f01.y;
+                        acc2 += wk * f23.x; acc3 += wk * f23.y;
+                        acc4 += wk * f45.x; acc5 += wk * f45.y;
+                        acc6 += wk * f67.x; acc7 += wk * f67.y;
+#else
+                        acc0 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x & 0xFFFFu)));
+                        acc1 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.x >> 16)));
+                        acc2 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y & 0xFFFFu)));
+                        acc3 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.y >> 16)));
+                        acc4 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z & 0xFFFFu)));
+                        acc5 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.z >> 16)));
+                        acc6 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w & 0xFFFFu)));
+                        acc7 += wk * static_cast<float>(T::fromBits(static_cast<uint16_t>(packed.w >> 16)));
+#endif
+                    }
                 }
                 uint4 res;
-                res.x = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc0))) |
-                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc1))) << 16);
-                res.y = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc2))) |
-                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc3))) << 16);
-                res.z = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc4))) |
-                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc5))) << 16);
-                res.w = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc6))) |
-                        (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc7))) << 16);
+                if constexpr (std::is_same<T, bfloat16>::value) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+                    const __nv_bfloat162 b01 = __float22bfloat162_rn(make_float2(acc0, acc1));
+                    const __nv_bfloat162 b23 = __float22bfloat162_rn(make_float2(acc2, acc3));
+                    const __nv_bfloat162 b45 = __float22bfloat162_rn(make_float2(acc4, acc5));
+                    const __nv_bfloat162 b67 = __float22bfloat162_rn(make_float2(acc6, acc7));
+                    res.x = *reinterpret_cast<const uint32_t*>(&b01);
+                    res.y = *reinterpret_cast<const uint32_t*>(&b23);
+                    res.z = *reinterpret_cast<const uint32_t*>(&b45);
+                    res.w = *reinterpret_cast<const uint32_t*>(&b67);
+#else
+                    res.x = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc0))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc1))) << 16);
+                    res.y = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc2))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc3))) << 16);
+                    res.z = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc4))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc5))) << 16);
+                    res.w = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc6))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc7))) << 16);
+#endif
+                } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 530
+                    const __half2 h01 = __float22half2_rn(make_float2(acc0, acc1));
+                    const __half2 h23 = __float22half2_rn(make_float2(acc2, acc3));
+                    const __half2 h45 = __float22half2_rn(make_float2(acc4, acc5));
+                    const __half2 h67 = __float22half2_rn(make_float2(acc6, acc7));
+                    res.x = *reinterpret_cast<const uint32_t*>(&h01);
+                    res.y = *reinterpret_cast<const uint32_t*>(&h23);
+                    res.z = *reinterpret_cast<const uint32_t*>(&h45);
+                    res.w = *reinterpret_cast<const uint32_t*>(&h67);
+#else
+                    res.x = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc0))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc1))) << 16);
+                    res.y = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc2))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc3))) << 16);
+                    res.z = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc4))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc5))) << 16);
+                    res.w = static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc6))) |
+                            (static_cast<uint32_t>(moeHalfToRawBits<T>(static_cast<T>(acc7))) << 16);
+#endif
+                }
                 outVec[v] = res;
             }
             return;

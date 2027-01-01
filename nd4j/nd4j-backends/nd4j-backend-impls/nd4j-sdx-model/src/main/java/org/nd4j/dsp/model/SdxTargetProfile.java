@@ -69,7 +69,19 @@ public enum SdxTargetProfile {
             "COREML",
             "AUTO",
             "coreMlModel",
-            "artifacts/coreml/model.mlmodelc");
+            "artifacts/coreml/model.mlmodelc"),
+    /**
+     * WebAssembly + WebGPU AOT execution bundle: SDWP v1 `plan.bin` + validated WGSL/SPIR-V
+     * compute shaders alongside STORED `.sdnb` weight shards inside the `.sdz` archive.
+     */
+    WEB_WASM_WEBGPU(
+            "web-wasm-webgpu",
+            RuntimeKind.SDX_BUNDLE,
+            ArtifactKind.DIRECTORY,
+            "WEBGPU",
+            "WEBGPU",
+            "webGpuPlan",
+            "artifacts/webgpu");
 
     public enum RuntimeKind {
         SDX_BUNDLE,

@@ -3631,21 +3631,37 @@ def build_aot(source: Path, output: Path, build: dict, repository: Path, env: di
             flush=True,
         )
         return 0
-    graalvm_home = env.get("GRAALVM_HOME")
-    native_image = Path(graalvm_home) / "bin/native-image" if graalvm_home else None
-    if not native_image or not native_image.exists():
+    graalvm_home = env.get("GRAALVM_HOME") or env.get("JAVA_HOME")
+    native_image = None
+    if graalvm_home:
+        for exe_name in ("native-image", "native-image.cmd", "native-image.exe"):
+            candidate = Path(graalvm_home) / "bin" / exe_name
+            if candidate.exists():
+                native_image = candidate
+                break
+    if not native_image:
         raise RuntimeError("buildAot is enabled but GRAALVM_HOME/bin/native-image is unavailable")
     aot_env = env.copy()
     aot_env["JAVA_HOME"] = graalvm_home
+    aot_env["GRAALVM_HOME"] = graalvm_home
     aot_env["PATH"] = str(native_image.parent) + os.pathsep + aot_env.get("PATH", "")
     platform = build["javacppPlatform"]
-    variant = "cuda" if build["backend"] == "cuda" else "cpu"
-    profiles = "sdx-aot,native,cuda" if variant == "cuda" else "sdx-aot,native"
-    run([
+    backend = build.get("backend", "cpu")
+    if backend == "cuda":
+        profiles = "sdx-aot,native,cuda"
+    elif backend == "vulkan":
+        profiles = "sdx-aot,native,vulkan"
+    else:
+        profiles = "sdx-aot,native"
+    cmd = [
         "mvn", "--batch-mode", f"-P{profiles}", "-pl", ":sdx-aot", "-DskipTests",
         f"-Dmaven.repo.local={repository}", f"-Djavacpp.platform={platform}",
-        "-Djavacpp.platform.extension=", "package",
-    ], source, aot_env)
+        "-Djavacpp.platform.extension=",
+    ]
+    if backend == "cuda" and build.get("cudaVersion"):
+        cmd.append(f"-Dsdx.aot.cuda.version={build['cudaVersion']}")
+    cmd.append("package")
+    run(cmd, source, aot_env)
     produced = 0
     for asset in source.glob("nd4j/sdx-aot/target/sdx-aot-*-aot.zip"):
         destination = output / asset.name

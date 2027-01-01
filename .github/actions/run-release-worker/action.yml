@@ -68,9 +68,18 @@ runs:
       if: inputs.build-aot == '1'
       uses: graalvm/setup-graalvm@v1
       with:
-        java-version: "17"
+        java-version: "21"
         distribution: graalvm
+        set-java-home: true
         github-token: ${{ github.token }}
+
+    - name: Export GRAALVM_HOME for AOT workers
+      if: inputs.build-aot == '1'
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "GRAALVM_HOME=${JAVA_HOME}" >> "${GITHUB_ENV}"
+        "${JAVA_HOME}/bin/native-image" --version
 
     - name: Set up Python
       id: setup-python

@@ -166,6 +166,16 @@ public final class NativeToolCallConstraint implements TextConstraint {
         return validPrefix(current + extension);
     }
 
+    @Override
+    public boolean canPrunePrefix(String currentText, String prefix) {
+        // Whitespace-only prefixes may be rejected solely by the repeated-whitespace guard even when
+        // extending them with a structural token (e.g. " {") is legal; never prune whitespace-only prefixes.
+        if (prefix == null || prefix.isEmpty() || isOnlyWhitespace(prefix)) {
+            return false;
+        }
+        return !canExtend(currentText, prefix);
+    }
+
     /**
      * Structural whitespace is optional in the native function grammar. Allowing it to extend an
      * unchanged parser state forever lets a model exhaust its entire token budget without ever
@@ -776,12 +786,7 @@ public final class NativeToolCallConstraint implements TextConstraint {
         if (!(configuredPattern instanceof String) || ((String) configuredPattern).isEmpty()) {
             return true;
         }
-        try {
-            var matcher = Pattern.compile((String) configuredPattern).matcher(value);
-            return matcher.find() || matcher.hitEnd();
-        } catch (java.util.regex.PatternSyntaxException invalidSchema) {
-            return false;
-        }
+        return Ecma262RegexCompiler.matchesPrefix((String) configuredPattern, value);
     }
 
     private static boolean validIncompleteStringEscapePrefix(

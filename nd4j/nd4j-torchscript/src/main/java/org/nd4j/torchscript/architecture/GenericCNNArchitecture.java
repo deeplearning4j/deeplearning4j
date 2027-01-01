@@ -23,21 +23,34 @@ package org.nd4j.torchscript.architecture;
 import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.enums.WeightsFormat;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.Conv2DConfig;
+import org.nd4j.linalg.api.ops.impl.layers.convolution.config.PaddingMode;
+import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.torchscript.convert.ConversionOptions;
 import org.nd4j.torchscript.convert.TensorNameMapper;
 import org.nd4j.torchscript.format.TorchScriptMetadata;
 import org.nd4j.torchscript.format.TorchScriptTensorInfo;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Fallback architecture handler for unrecognized CNN models.
- * Attempts to build a graph by analyzing tensor names and shapes.
+ * Fallback architecture handler for weight-only models (e.g. Safetensors without a graph)
+ * whose structure is not a specialized template. Preserves tensor insertion order and emits
+ * real SameDiff convolution, batch normalization, and linear operations.
  */
 @Slf4j
 public class GenericCNNArchitecture implements VisionArchitecture {
+
+    private static final double BN_EPS = 1e-5;
 
     @Override
     public String getName() {
@@ -51,7 +64,6 @@ public class GenericCNNArchitecture implements VisionArchitecture {
 
     @Override
     public boolean canHandle(TorchScriptMetadata metadata) {
-        // Always returns true as fallback
         return true;
     }
 
@@ -60,29 +72,56 @@ public class GenericCNNArchitecture implements VisionArchitecture {
                                ConversionOptions options) {
         SameDiff sd = SameDiff.create();
         ArchitectureConfig config = getConfig(metadata);
+        boolean transformed = options == null || options.isTransformWeights();
+        DataType dtype = options != null && options.getTargetDataType() != null
+                ? options.getTargetDataType()
+                : DataType.FLOAT;
 
         log.info("Building generic CNN graph: {} tensors", metadata.getTensors().size());
 
-        // Input placeholder
-        SDVariable input = sd.placeHolder("input", DataType.FLOAT,
-                -1, config.getInputChannels(), -1, -1);
-
-        // Group weights by layer
         Map<String, List<TorchScriptTensorInfo>> layerWeights = groupByLayer(metadata.getTensors());
-
         log.info("Detected {} layers", layerWeights.size());
 
-        // Build layers in order
-        SDVariable x = input;
-        List<String> sortedLayers = new ArrayList<>(layerWeights.keySet());
-        Collections.sort(sortedLayers);
+        // Choose input rank based on first layer type (4D for CNNs, 2D for pure MLPs)
+        long[] inputShape = options != null && options.getDefaultInputShape() != null
+                ? options.getDefaultInputShape()
+                : inferInputShape(metadata, layerWeights, config);
+        SDVariable input = sd.placeHolder("input", dtype, inputShape);
 
-        for (String layerName : sortedLayers) {
-            List<TorchScriptTensorInfo> params = layerWeights.get(layerName);
-            x = buildLayer(sd, x, layerName, params, weights);
+        SDVariable x = input;
+        boolean is4d = inputShape.length == 4;
+
+        // Preserve insertion order from metadata rather than lexicographic sorting
+        for (Map.Entry<String, List<TorchScriptTensorInfo>> entry : layerWeights.entrySet()) {
+            String layerName = entry.getKey();
+            List<TorchScriptTensorInfo> params = entry.getValue();
+            String layerType = inferLayerType(params);
+
+            switch (layerType) {
+                case "conv2d":
+                    x = buildConv2d(sd, x, layerName, weights, transformed);
+                    is4d = true;
+                    break;
+                case "batch_norm":
+                    x = buildBatchNorm(sd, x, layerName, weights);
+                    break;
+                case "linear":
+                    if (is4d) {
+                        SDVariable inShape = sd.shape(x);
+                        SDVariable batch = sd.slice(inShape, new int[]{0}, 1);
+                        SDVariable negOne = sd.constant(Nd4j.createFromArray(new long[]{-1L}));
+                        x = sd.reshape(x, sd.concat(0, batch, negOne));
+                        is4d = false;
+                    }
+                    x = buildLinear(sd, x, layerName, weights, transformed);
+                    break;
+                default:
+                    log.debug("Unknown layer type for {}: storing weights only", layerName);
+                    storeWeights(sd, params, weights);
+                    break;
+            }
         }
 
-        // Mark output
         if (x != null) {
             sd.setOutputs(x.name());
         }
@@ -90,46 +129,38 @@ public class GenericCNNArchitecture implements VisionArchitecture {
         return sd;
     }
 
+    private long[] inferInputShape(TorchScriptMetadata metadata,
+                                   Map<String, List<TorchScriptTensorInfo>> layerWeights,
+                                   ArchitectureConfig config) {
+        for (List<TorchScriptTensorInfo> params : layerWeights.values()) {
+            String type = inferLayerType(params);
+            if ("conv2d".equals(type)) {
+                return new long[]{-1, config.getInputChannels(), -1, -1};
+            }
+            if ("linear".equals(type)) {
+                for (TorchScriptTensorInfo p : params) {
+                    if (p.getName() != null && (p.getName().endsWith(".weight") || p.getName().endsWith("_weight"))
+                            && p.getShape() != null && p.getShape().length == 2) {
+                        return new long[]{-1, p.getShape()[1]};
+                    }
+                }
+            }
+        }
+        return new long[]{-1, config.getInputChannels(), -1, -1};
+    }
+
     private Map<String, List<TorchScriptTensorInfo>> groupByLayer(List<TorchScriptTensorInfo> tensors) {
         Map<String, List<TorchScriptTensorInfo>> groups = new LinkedHashMap<>();
-
         for (TorchScriptTensorInfo tensor : tensors) {
             String layerName = TensorNameMapper.extractLayerName(tensor.getName());
             groups.computeIfAbsent(layerName, k -> new ArrayList<>()).add(tensor);
         }
-
         return groups;
-    }
-
-    private SDVariable buildLayer(SameDiff sd, SDVariable input, String layerName,
-                                   List<TorchScriptTensorInfo> params, Map<String, INDArray> weights) {
-        SDVariable x = input;
-
-        // Infer layer type from parameter names/shapes
-        String layerType = inferLayerType(params);
-
-        switch (layerType) {
-            case "conv2d":
-                x = buildConv2d(sd, x, layerName, params, weights);
-                break;
-            case "batch_norm":
-                x = buildBatchNorm(sd, x, layerName, params, weights);
-                break;
-            case "linear":
-                x = buildLinear(sd, x, layerName, params, weights);
-                break;
-            default:
-                log.debug("Unknown layer type for {}: storing weights only", layerName);
-                storeWeights(sd, layerName, params, weights);
-                break;
-        }
-
-        return x;
     }
 
     private String inferLayerType(List<TorchScriptTensorInfo> params) {
         for (TorchScriptTensorInfo param : params) {
-            String name = param.getName().toLowerCase();
+            String name = param.getName() != null ? param.getName().toLowerCase() : "";
             long[] shape = param.getShape();
 
             if (name.endsWith(".weight") || name.endsWith("_weight")) {
@@ -138,7 +169,7 @@ public class GenericCNNArchitecture implements VisionArchitecture {
                         return "conv2d";
                     } else if (shape.length == 2) {
                         return "linear";
-                    } else if (shape.length == 1 && name.contains("bn")) {
+                    } else if (shape.length == 1 && (name.contains("bn") || name.contains("batch_norm"))) {
                         return "batch_norm";
                     }
                 }
@@ -147,85 +178,97 @@ public class GenericCNNArchitecture implements VisionArchitecture {
                 return "batch_norm";
             }
         }
-
         return "unknown";
     }
 
     private SDVariable buildConv2d(SameDiff sd, SDVariable input, String layerName,
-                                    List<TorchScriptTensorInfo> params, Map<String, INDArray> weights) {
-        log.debug("Building conv2d layer: {}", layerName);
-
-        // Get weight and bias
+                                   Map<String, INDArray> weights, boolean transformed) {
         INDArray weightArr = findWeight(layerName, "weight", weights);
         INDArray biasArr = findWeight(layerName, "bias", weights);
-
-        if (weightArr != null) {
-            String wName = TensorNameMapper.normalizeName(layerName) + "_W";
-            sd.constant(wName, weightArr);
+        if (weightArr == null) {
+            return input;
         }
 
-        if (biasArr != null) {
-            String bName = TensorNameMapper.normalizeName(layerName) + "_b";
-            sd.constant(bName, biasArr);
-        }
+        String prefix = TensorNameMapper.normalizeName(layerName);
+        SDVariable w = getOrCreateConstant(sd, prefix + "_W", weightArr);
+        SDVariable b = biasArr != null ? getOrCreateConstant(sd, prefix + "_b", biasArr) : null;
 
-        // Note: Actual conv2d would be created here with proper config
-        return input;
+        long[] wShape = weightArr.shape();
+        long kH = transformed ? wShape[0] : wShape[2];
+        long kW = transformed ? wShape[1] : wShape[3];
+        Conv2DConfig cfg = Conv2DConfig.builder()
+                .kH(kH).kW(kW)
+                .sH(1).sW(1)
+                .pH(kH / 2).pW(kW / 2)
+                .paddingMode(PaddingMode.VALID)
+                .dataFormat(Conv2DConfig.NCHW)
+                .weightsFormat(transformed ? WeightsFormat.YXIO : WeightsFormat.OIYX)
+                .build();
+        return b != null
+                ? sd.cnn().conv2d(input, w, b, cfg)
+                : sd.cnn().conv2d(input, w, cfg);
     }
 
     private SDVariable buildBatchNorm(SameDiff sd, SDVariable input, String layerName,
-                                       List<TorchScriptTensorInfo> params, Map<String, INDArray> weights) {
-        log.debug("Building batch_norm layer: {}", layerName);
-
-        INDArray gamma = findWeight(layerName, "weight", weights);
-        INDArray beta = findWeight(layerName, "bias", weights);
-        INDArray runningMean = findWeight(layerName, "running_mean", weights);
-        INDArray runningVar = findWeight(layerName, "running_var", weights);
+                                      Map<String, INDArray> weights) {
+        INDArray gammaArr = findWeight(layerName, "weight", weights);
+        INDArray betaArr = findWeight(layerName, "bias", weights);
+        INDArray meanArr = findWeight(layerName, "running_mean", weights);
+        INDArray varArr = findWeight(layerName, "running_var", weights);
+        INDArray numBatchesArr = findWeight(layerName, "num_batches_tracked", weights);
 
         String prefix = TensorNameMapper.normalizeName(layerName);
-        if (gamma != null) sd.constant(prefix + "_gamma", gamma);
-        if (beta != null) sd.constant(prefix + "_beta", beta);
-        if (runningMean != null) sd.constant(prefix + "_mean", runningMean);
-        if (runningVar != null) sd.constant(prefix + "_var", runningVar);
+        SDVariable gamma = gammaArr != null ? getOrCreateConstant(sd, prefix + "_gamma", gammaArr) : null;
+        SDVariable beta = betaArr != null ? getOrCreateConstant(sd, prefix + "_beta", betaArr) : null;
+        SDVariable mean = meanArr != null ? getOrCreateConstant(sd, prefix + "_mean", meanArr) : null;
+        SDVariable var = varArr != null ? getOrCreateConstant(sd, prefix + "_var", varArr) : null;
+        if (numBatchesArr != null) {
+            getOrCreateConstant(sd, prefix + "_num_batches_tracked", numBatchesArr);
+        }
 
-        return input;
+        if (mean == null || var == null) {
+            return input;
+        }
+        if (gamma == null) gamma = sd.onesLike(mean);
+        if (beta == null) beta = sd.zerosLike(mean);
+        return sd.nn().batchNorm(input, mean, var, gamma, beta, BN_EPS, 1);
     }
 
     private SDVariable buildLinear(SameDiff sd, SDVariable input, String layerName,
-                                    List<TorchScriptTensorInfo> params, Map<String, INDArray> weights) {
-        log.debug("Building linear layer: {}", layerName);
-
+                                   Map<String, INDArray> weights, boolean transformed) {
         INDArray weightArr = findWeight(layerName, "weight", weights);
         INDArray biasArr = findWeight(layerName, "bias", weights);
-
-        if (weightArr != null) {
-            String wName = TensorNameMapper.normalizeName(layerName) + "_W";
-            SDVariable w = sd.constant(wName, weightArr);
-
-            if (biasArr != null) {
-                String bName = TensorNameMapper.normalizeName(layerName) + "_b";
-                SDVariable b = sd.constant(bName, biasArr);
-                return sd.nn().linear(input, w, b);
-            }
+        if (weightArr == null) {
+            return input;
         }
 
-        return input;
+        String prefix = TensorNameMapper.normalizeName(layerName);
+        SDVariable w = getOrCreateConstant(sd, prefix + "_W", weightArr);
+        boolean transposeB = !transformed;
+        if (biasArr != null) {
+            SDVariable b = getOrCreateConstant(sd, prefix + "_b", biasArr);
+            return sd.nn().linear(input, w, b, false, transposeB, false);
+        }
+        return sd.mmul(input, w, false, transposeB, false);
     }
 
-    private void storeWeights(SameDiff sd, String layerName, List<TorchScriptTensorInfo> params,
+    private void storeWeights(SameDiff sd, List<TorchScriptTensorInfo> params,
                               Map<String, INDArray> weights) {
         for (TorchScriptTensorInfo param : params) {
             String mappedName = TensorNameMapper.normalizeName(param.getName());
             if (weights.containsKey(mappedName)) {
-                sd.constant(mappedName, weights.get(mappedName));
+                getOrCreateConstant(sd, mappedName, weights.get(mappedName));
             } else if (weights.containsKey(param.getName())) {
-                sd.constant(mappedName, weights.get(param.getName()));
+                getOrCreateConstant(sd, mappedName, weights.get(param.getName()));
             }
         }
     }
 
+    private SDVariable getOrCreateConstant(SameDiff sd, String name, INDArray arr) {
+        return sd.hasVariable(name) ? sd.getVariable(name) : sd.constant(name, arr);
+    }
+
     private INDArray findWeight(String layerName, String paramType, Map<String, INDArray> weights) {
-        // Try different naming conventions
         String[] candidates = {
                 layerName + "." + paramType,
                 layerName + "_" + paramType,
@@ -238,7 +281,6 @@ public class GenericCNNArchitecture implements VisionArchitecture {
                 return weights.get(candidate);
             }
         }
-
         return null;
     }
 
@@ -254,6 +296,6 @@ public class GenericCNNArchitecture implements VisionArchitecture {
 
     @Override
     public int getPriority() {
-        return -1; // Lowest priority - fallback only
+        return -1;
     }
 }

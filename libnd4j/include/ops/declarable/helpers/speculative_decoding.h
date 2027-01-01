@@ -365,6 +365,37 @@ SD_LIB_HIDDEN void treeVerifyGreedy(LaunchContext* context,
                                      NDArray* outputTokenIds,
                                      NDArray* numAccepted);
 
+/**
+ * Spare-row 2-branch greedy speculative verification (Basalt PR #5325).
+ *
+ * Verifies a primary draft chain on rows [0..primaryLen-1] (with bonus row primaryLen) plus an
+ * optional 2nd-choice alternate branch at spare row altRowIdx[b] branching off altForkPos[b].
+ * If the primary chain mismatches at altForkPos[b] and the target argmax equals altTokenId[b],
+ * the verifier switches to the spare row, emits altTokenId[b] plus the bonus argmax(logits[altRow]),
+ * sets usedAltBranch[b] = 1, and records the exact accepted flat row indices for KV compaction
+ * and accepted-row-only DSA/QSA indexer updates.
+ *
+ * @param targetLogits       [B, W, V] floating target logits (W >= primaryLen + 1)
+ * @param primaryDraftIds    [B, primaryLen] INT32 primary draft token IDs
+ * @param altForkPos         [B] INT32 fork step in [0, primaryLen - 1] (negative disables spare row)
+ * @param altTokenId         [B] INT32 2nd-choice alternate token ID at altForkPos
+ * @param altRowIdx          [B] INT32 spare row index in [primaryLen + 1, W - 1] (negative disables)
+ * @param outputTokenIds     [B, primaryLen + 1] INT32 emitted tokens (-1 past numAccepted)
+ * @param numAccepted        [B] INT32 count of accepted draft tokens (excludes final bonus/correction)
+ * @param usedAltBranch      [B] INT32 1 if spare alternate branch was taken, 0 otherwise
+ * @param acceptedRowIndices [B, primaryLen + 1] INT32 flat window row indices committed (-1 unused)
+ */
+SD_LIB_HIDDEN void treeVerifyTwoBranchGreedy(LaunchContext* context,
+                                              NDArray* targetLogits,
+                                              NDArray* primaryDraftIds,
+                                              NDArray* altForkPos,
+                                              NDArray* altTokenId,
+                                              NDArray* altRowIdx,
+                                              NDArray* outputTokenIds,
+                                              NDArray* numAccepted,
+                                              NDArray* usedAltBranch,
+                                              NDArray* acceptedRowIndices);
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

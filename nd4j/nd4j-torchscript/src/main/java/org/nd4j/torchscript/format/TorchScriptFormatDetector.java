@@ -28,6 +28,8 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.channels.FileChannel;
+import java.util.Enumeration;
+import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 /**
@@ -54,7 +56,7 @@ public class TorchScriptFormatDetector {
      * @throws IOException if file cannot be read
      */
     public static TorchScriptFormat detect(File file) throws IOException {
-        if (!file.exists()) {
+        if (file == null || !file.exists()) {
             throw new IOException("File not found: " + file);
         }
 
@@ -67,7 +69,7 @@ public class TorchScriptFormatDetector {
             return TorchScriptFormat.SAFETENSORS;
         }
 
-        // Check for ZIP format (TorchScript .pt files)
+        // Check for ZIP format (TorchScript / PyTorch .pt files)
         if (isZipFile(file)) {
             if (isTorchScriptZip(file)) {
                 return TorchScriptFormat.TORCHSCRIPT_PT;
@@ -91,32 +93,36 @@ public class TorchScriptFormatDetector {
      * @throws IOException if file cannot be read
      */
     public static boolean isSafetensors(File file) throws IOException {
-        if (file.length() < 16) {
+        if (file == null || !file.exists() || file.length() < 10) {
             return false;
         }
 
         try (RandomAccessFile raf = new RandomAccessFile(file, "r");
              FileChannel channel = raf.getChannel()) {
 
-            ByteBuffer buffer = ByteBuffer.allocate(16);
+            ByteBuffer buffer = ByteBuffer.allocate(9);
             buffer.order(ByteOrder.LITTLE_ENDIAN);
-            channel.read(buffer);
+            while (buffer.hasRemaining()) {
+                int n = channel.read(buffer);
+                if (n < 0) {
+                    return false;
+                }
+            }
             buffer.flip();
 
             // First 8 bytes are header size (little-endian u64)
             long headerSize = buffer.getLong();
 
-            // Sanity check: header size should be reasonable
-            // and file should be large enough to contain header + data
-            if (headerSize <= 0 || headerSize > 100_000_000) { // 100MB max header
+            // Sanity check: header size should be reasonable and fit inside file
+            if (headerSize <= 0 || headerSize > 100_000_000) {
                 return false;
             }
 
-            if (file.length() < 8 + headerSize) {
+            if (file.length() - 8 < headerSize) {
                 return false;
             }
 
-            // Read first byte of header - should be '{' for JSON
+            // First byte of header JSON should be '{'
             byte firstByte = buffer.get();
             return firstByte == '{';
         }
@@ -130,6 +136,9 @@ public class TorchScriptFormatDetector {
      * @throws IOException if file cannot be read
      */
     public static boolean isZipFile(File file) throws IOException {
+        if (file == null || !file.exists() || file.length() < 4) {
+            return false;
+        }
         try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
             byte[] magic = new byte[4];
             raf.readFully(magic);
@@ -139,8 +148,10 @@ public class TorchScriptFormatDetector {
     }
 
     /**
-     * Check if a ZIP file is a TorchScript model.
-     * TorchScript ZIP files contain data.pkl and optionally code/ directory.
+     * Check if a ZIP file is a TorchScript / PyTorch ZIP archive.
+     * PyTorch archives store entries either at root ({@code data.pkl}, {@code constants.pkl},
+     * {@code code/}, {@code data/}) or under a single top-level directory named after the archive
+     * (e.g., {@code archive/data.pkl}, {@code lama/data.pkl}, {@code model/data.pkl}).
      *
      * @param file the ZIP file to check
      * @return true if this is a TorchScript ZIP
@@ -148,22 +159,47 @@ public class TorchScriptFormatDetector {
      */
     public static boolean isTorchScriptZip(File file) throws IOException {
         try (ZipFile zipFile = new ZipFile(file)) {
-            // TorchScript files contain data.pkl or model.pkl
-            boolean hasDataPkl = zipFile.getEntry("data.pkl") != null;
-            boolean hasModelPkl = zipFile.getEntry("model.pkl") != null;
-            boolean hasArchive = zipFile.getEntry("archive/data.pkl") != null;
+            boolean hasDataPkl = false;
+            boolean hasModelPkl = false;
+            boolean hasConstants = false;
+            boolean hasCode = false;
+            boolean hasData = false;
 
-            // Also check for typical TorchScript structure
-            boolean hasConstants = zipFile.getEntry("constants.pkl") != null;
-            boolean hasCode = zipFile.stream().anyMatch(e -> e.getName().startsWith("code/"));
-            boolean hasData = zipFile.stream().anyMatch(e -> e.getName().startsWith("data/"));
+            Enumeration<? extends ZipEntry> entries = zipFile.entries();
+            while (entries.hasMoreElements()) {
+                ZipEntry entry = entries.nextElement();
+                String name = entry.getName();
+                String rel = stripTopLevelPrefix(name);
 
-            return hasDataPkl || hasModelPkl || hasArchive ||
-                   (hasConstants && (hasCode || hasData));
+                if ("data.pkl".equals(name) || "data.pkl".equals(rel)) {
+                    hasDataPkl = true;
+                } else if ("model.pkl".equals(name) || "model.pkl".equals(rel)) {
+                    hasModelPkl = true;
+                } else if ("constants.pkl".equals(name) || "constants.pkl".equals(rel)) {
+                    hasConstants = true;
+                } else if (name.startsWith("code/") || rel.startsWith("code/")) {
+                    hasCode = true;
+                } else if (name.startsWith("data/") || rel.startsWith("data/")) {
+                    hasData = true;
+                }
+            }
+
+            return hasDataPkl || hasModelPkl || (hasConstants && (hasCode || hasData));
         } catch (Exception e) {
             log.debug("Failed to check ZIP structure: {}", e.getMessage());
             return false;
         }
+    }
+
+    /**
+     * Strip one leading path component (e.g., {@code "lama/data.pkl"} -&gt; {@code "data.pkl"}).
+     */
+    private static String stripTopLevelPrefix(String entryName) {
+        int slash = entryName.indexOf('/');
+        if (slash >= 0 && slash < entryName.length() - 1) {
+            return entryName.substring(slash + 1);
+        }
+        return entryName;
     }
 
     /**
@@ -174,9 +210,12 @@ public class TorchScriptFormatDetector {
      * @throws IOException if file cannot be read
      */
     public static boolean isPickleFile(File file) throws IOException {
+        if (file == null || !file.exists() || file.length() < 2) {
+            return false;
+        }
         try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
             byte firstByte = raf.readByte();
-            // Pickle protocol 2+ starts with 0x80 followed by protocol version
+            // Pickle protocol 2+ starts with 0x80 followed by protocol version (2..5)
             if (firstByte == PICKLE_PROTO) {
                 byte version = raf.readByte();
                 return version >= 2 && version <= 5;
@@ -192,6 +231,9 @@ public class TorchScriptFormatDetector {
      * @return typical file extension
      */
     public static String getExtension(TorchScriptFormat format) {
+        if (format == null) {
+            return "";
+        }
         switch (format) {
             case TORCHSCRIPT_PT:
                 return ".pt";

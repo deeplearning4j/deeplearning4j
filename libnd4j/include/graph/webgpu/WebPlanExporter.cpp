@@ -1503,6 +1503,54 @@ WebPlanExportResult exportWebPlan(const NativeDynamicShapePlan* plan,
     ++slotIdx;
   }
 
+  // Elide redundant byte-identical WRITE_UNIFORM steps (TVM PR #20429) when no intervening
+  // COPY_BUFFER or writable GPU_DISPATCH modified the target uniform buffer.
+  {
+    std::unordered_map<uint64_t, std::vector<uint8_t>> lastUniformByBufOff;
+    auto invalidateBuffer = [&](uint32_t bufId) {
+      for (auto it = lastUniformByBufOff.begin(); it != lastUniformByBufOff.end();) {
+        if (static_cast<uint32_t>(it->first >> 32) == bufId) {
+          it = lastUniformByBufOff.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    };
+    std::vector<WebStepDesc> optimizedSteps;
+    optimizedSteps.reserve(webPlan.steps.size());
+    for (WebStepDesc& st : webPlan.steps) {
+      if (st.kind == WebStepKind::WRITE_UNIFORM) {
+        const uint64_t key = (static_cast<uint64_t>(st.dstBufferId) << 32) |
+                             static_cast<uint64_t>(st.dstOffset & 0xFFFFFFFFull);
+        auto it = lastUniformByBufOff.find(key);
+        if (it != lastUniformByBufOff.end() && it->second == st.uniformBytes) {
+          continue;
+        }
+        lastUniformByBufOff[key] = st.uniformBytes;
+      } else if (st.kind == WebStepKind::COPY_BUFFER) {
+        invalidateBuffer(st.dstBufferId);
+      } else if (st.kind == WebStepKind::GPU_DISPATCH) {
+        if (st.shaderId < webPlan.shaders.size()) {
+          const WebShaderDesc& sh = webPlan.shaders[st.shaderId];
+          for (const WebDispatchBinding& db : st.bindings) {
+            bool isWritable = true;
+            for (const WebShaderBindingDesc& sb : sh.bindings) {
+              if (sb.binding == db.binding) {
+                isWritable = (sb.kind == WebShaderBindingKind::STORAGE_READ_WRITE);
+                break;
+              }
+            }
+            if (isWritable) invalidateBuffer(db.bufferId);
+          }
+        }
+      } else if (st.kind == WebStepKind::WASM_KERNEL) {
+        for (uint32_t bufId : st.wasmArgBuffers) invalidateBuffer(bufId);
+      }
+      optimizedSteps.push_back(std::move(st));
+    }
+    webPlan.steps = std::move(optimizedSteps);
+  }
+
   const std::vector<uint8_t> planBytes = serializeWebPlan(webPlan);
   const std::filesystem::path planPath = outRoot / "plan.bin";
   std::string writeErr;

@@ -315,7 +315,9 @@ public class MultiLayerNetworkSameDiffConverter {
             Deconvolution2D layer, SDVariable input, MultiLayerNetwork network, int layerIndex, DataType dataType) {
 
         org.deeplearning4j.nn.api.Layer mlnLayer = network.getLayer(layerIndex);
-        INDArray weights = mlnLayer.getParam("W");
+        // DL4J stores Deconvolution2D weights in [nIn, nOut, kH, kW] (OIYX); permute to [kH, kW, oC, iC] (YXIO)
+        // to match DeConv2DConfig default (same as Deconvolution2DLayer).
+        INDArray weights = mlnLayer.getParam("W").permute(2, 3, 1, 0).dup();
         INDArray bias = layer.hasBias() ? mlnLayer.getParam("b") : null;
 
         SDVariable w = sd.var(layerName + "_W", weights);
@@ -354,8 +356,11 @@ public class MultiLayerNetworkSameDiffConverter {
             SeparableConvolution2D layer, SDVariable input, MultiLayerNetwork network, int layerIndex, DataType dataType) {
 
         org.deeplearning4j.nn.api.Layer mlnLayer = network.getLayer(layerIndex);
-        INDArray depthWeights = mlnLayer.getParam("W");
-        INDArray pointWeights = mlnLayer.getParam("pW");
+        // DL4J stores SeparableConvolution2D weights in OIYX:
+        // depth [depthMultiplier, nIn, kH, kW], point [nOut, nIn * depthMultiplier, 1, 1].
+        // Permute to YXIO ([kH, kW, iC, mC], [1, 1, iC*mC, oC]) to match Conv2DConfig default (SeparableConvolution2DLayer).
+        INDArray depthWeights = mlnLayer.getParam("W").permute(2, 3, 1, 0).dup();
+        INDArray pointWeights = mlnLayer.getParam("pW").permute(2, 3, 1, 0).dup();
         INDArray bias = layer.hasBias() ? mlnLayer.getParam("b") : null;
 
         SDVariable dw = sd.var(layerName + "_W", depthWeights);
@@ -522,6 +527,17 @@ public class MultiLayerNetworkSameDiffConverter {
             var = mlnLayer.getParam("var");
         } catch (Exception e) {
             var = null;
+        }
+
+        if (var == null) {
+            try {
+                var = mlnLayer.getParam("log10stdev");
+                if (var != null) {
+                    var = Nd4j.math().pow(Nd4j.math().pow(Nd4j.scalar(dataType, 10.0), var), 2).castTo(dataType);
+                }
+            } catch (Exception e) {
+                // ignore
+            }
         }
 
         long nOut = 0;

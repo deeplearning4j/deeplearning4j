@@ -297,6 +297,38 @@ template <typename T>
 __device__ __forceinline__ void __stcs(T* ptr, T val) {
     *ptr = val;
 }
+
+// CUDA *_sync warp shuffle & ballot compatibility (wave32 on RDNA 2/3/3.5/4)
+#if !defined(HIP_ENABLE_WARP_SYNC_BUILTINS)
+template <typename T>
+__device__ __forceinline__ T __shfl_sync(unsigned, T var, int srcLane, int width = 32) {
+    return __shfl(var, srcLane, width);
+}
+template <typename T>
+__device__ __forceinline__ T __shfl_down_sync(unsigned, T var, unsigned delta, int width = 32) {
+    return __shfl_down(var, delta, width);
+}
+template <typename T>
+__device__ __forceinline__ T __shfl_up_sync(unsigned, T var, unsigned delta, int width = 32) {
+    return __shfl_up(var, delta, width);
+}
+template <typename T>
+__device__ __forceinline__ T __shfl_xor_sync(unsigned, T var, int laneMask, int width = 32) {
+    return __shfl_xor(var, laneMask, width);
+}
+__device__ __forceinline__ unsigned int __ballot_sync(unsigned mask, int predicate) {
+    return static_cast<unsigned int>(__ballot(predicate)) & mask;
+}
+__device__ __forceinline__ int __any_sync(unsigned, int predicate) {
+    return __any(predicate);
+}
+__device__ __forceinline__ int __all_sync(unsigned, int predicate) {
+    return __all(predicate);
+}
+__device__ __forceinline__ unsigned int __activemask() {
+    return static_cast<unsigned int>(__ballot(1));
+}
+#endif
 #endif  // __HIPCC__
 
 #else  // !SD_HIP && !__HIPCC__ (CUDA pass-through)
@@ -305,6 +337,17 @@ __device__ __forceinline__ void __stcs(T* ptr, T val) {
 
 #endif  // SD_HIP || __HIPCC__
 
+/**
+ * Route wave-uniform read-only pointers through AMD's scalar cache (K$ / SMEM, s_load_b32/b64)
+ * on the disjoint kmcnt queue instead of crowding VMEM/TCP (vmcnt) and VGPRs (adapted from
+ * mavizao/napkin mxfp4_delta_e8m0.h / qsahc_device.h). Plain const T* on CUDA and host.
+ */
+#if defined(__HIP_DEVICE_COMPILE__)
+#define SD_SCALAR_CONST_PTR(T) const T __attribute__((address_space(4)))*
+#else
+#define SD_SCALAR_CONST_PTR(T) const T*
+#endif
+
 // ============================================================================
 // Portable GPU device primitives (CUDA + native HIP)
 // ============================================================================
@@ -312,6 +355,50 @@ namespace sd {
 namespace gpu {
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
+
+/**
+ * Cast a wave-uniform device pointer into AMD's scalar constant address space (address_space(4))
+ * via uintptr_t (required by Clang/HIP since direct reinterpret_cast across address spaces is
+ * disallowed). Returns plain const T* on CUDA and host.
+ */
+template <typename T>
+__device__ __forceinline__ SD_SCALAR_CONST_PTR(T) asScalarPtr(const T* ptr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return reinterpret_cast<SD_SCALAR_CONST_PTR(T)>(reinterpret_cast<uintptr_t>(ptr));
+#else
+    return ptr;
+#endif
+}
+
+/**
+ * LDS-only CTA barrier (adapted from mavizao/napkin barreira_lds).
+ *
+ * On AMD ROCm, __syncthreads() drains both lgkmcnt (LDS) and vmcnt (global VMEM), stalling
+ * double-buffered global prefetches in flight across WMMA/MoE/attention loops. Waiting only on
+ * lgkmcnt(0) before s_barrier orders LDS visibility while keeping global loads for k+1/k+2
+ * fully in flight. Falls back to __syncthreads() on CUDA.
+ */
+__device__ __forceinline__ void syncLdsOnly() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+#elif defined(__CUDACC__)
+    __syncthreads();
+#endif
+}
+
+/**
+ * Pin a batch of 4 vector-register loads ahead of WMMA/ALU consumption without issuing an
+ * instruction or stalling VALU/LDS like s_sched_barrier (adapted from mavizao/napkin
+ * segurar_lote_K_QSA). Forces LLVM's AMDGPU scheduler to issue all 4 loads before any consumer.
+ */
+template <typename T>
+__device__ __forceinline__ void pinLoadBatch4(T& v0, T& v1, T& v2, T& v3) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(v0), "+v"(v1), "+v"(v2), "+v"(v3));
+#else
+    (void)v0; (void)v1; (void)v2; (void)v3;
+#endif
+}
 
 /**
  * Cross-CU / device-scope atomic add.

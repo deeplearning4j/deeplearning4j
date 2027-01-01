@@ -85,6 +85,9 @@ public class ChatTemplate {
     public static final String ATEM_TOOL_CALL_END = "</atem:function_calls>";
     public static final String ATEM_INVOKE_START = "<atem:invoke";
     public static final String ATEM_PARAMETER_START = "<atem:parameter";
+    /** Mistral 5 / NemoChonk markers. */
+    public static final String NEMOCHONK_SYSTEM_START = "[SYSTEM_PROMPT]";
+    public static final String NEMOCHONK_MODEL_SETTINGS_START = "[MODEL_SETTINGS]";
 
     private static final Pattern OUTPUT_BLOCK_TAG_PATTERN = Pattern.compile(
             "<([A-Za-z][A-Za-z0-9_.:-]*)>|</([A-Za-z][A-Za-z0-9_.:-]*)>");
@@ -154,6 +157,9 @@ public class ChatTemplate {
         } else if (template.contains("<|im_start|>")) {
             // ChatML format
             return applyChatML(messages, addGenerationPrompt);
+        } else if (isNemoChonkTemplate()) {
+            // Mistral 5 / NemoChonk format ([SYSTEM_PROMPT] + [MODEL_SETTINGS] + [INST])
+            return applyNemoChonk(messages, addGenerationPrompt);
         } else if (template.contains("[INST]")) {
             // Llama-2/Mistral format
             return applyLlama2(messages, addGenerationPrompt);
@@ -248,6 +254,13 @@ public class ChatTemplate {
                 && template.contains(MUSE_START)
                 && template.contains(MUSE_MESSAGE)
                 && template.contains(MUSE_EOT);
+    }
+
+    /** True when the template uses Mistral 5 / NemoChonk framing ({@code [MODEL_SETTINGS]} + {@code [INST]}). */
+    public boolean isNemoChonkTemplate() {
+        return template != null
+                && template.contains(NEMOCHONK_MODEL_SETTINGS_START)
+                && template.contains("[INST]");
     }
 
     /**
@@ -703,6 +716,50 @@ public class ChatTemplate {
         }
         if (addGenerationPrompt) {
             sb.append("<|start|>assistant");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Apply Mistral 5 / NemoChonk format ({@code [SYSTEM_PROMPT]...[MODEL_SETTINGS]...[INST]...[/INST]}).
+     */
+    private String applyNemoChonk(List<Message> messages, boolean addGenerationPrompt) {
+        StringBuilder sb = new StringBuilder();
+        if (template.contains("bos_token") && bosToken != null && !bosToken.isEmpty()) {
+            sb.append(bosToken);
+        }
+        boolean firstUser = true;
+        int n = messages.size();
+        for (int i = 0; i < n; i++) {
+            Message msg = messages.get(i);
+            String role = msg.getRole();
+            String content = msg.getContent() == null ? "" : msg.getContent();
+            boolean first = (i == 0) || !messages.get(i - 1).getRole().equals(role);
+            boolean last = (i == n - 1) || !messages.get(i + 1).getRole().equals(role);
+            if ("system".equals(role) || "developer".equals(role)) {
+                sb.append("[SYSTEM_PROMPT]").append(content).append("[/SYSTEM_PROMPT]");
+            } else if ("user".equals(role)) {
+                if (firstUser) {
+                    firstUser = false;
+                    sb.append("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]");
+                }
+                if (first) {
+                    sb.append("[INST]");
+                } else if (!content.isEmpty()) {
+                    sb.append("\n\n");
+                }
+                sb.append(content);
+                if (last) {
+                    sb.append("[/INST]");
+                }
+            } else if ("assistant".equals(role)) {
+                sb.append(content);
+                if (last && eosToken != null && !eosToken.isEmpty()) {
+                    sb.append(eosToken);
+                }
+            } else if ("tool".equals(role)) {
+                sb.append("[TOOL_RESULTS]").append(content).append("[/TOOL_RESULTS]");
+            }
         }
         return sb.toString();
     }

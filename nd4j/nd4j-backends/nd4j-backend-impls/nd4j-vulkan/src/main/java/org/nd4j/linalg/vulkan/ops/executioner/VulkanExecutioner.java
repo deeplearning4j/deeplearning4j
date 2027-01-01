@@ -1072,6 +1072,12 @@ public final class VulkanExecutioner extends DefaultOpExecutioner {
     }
 
     @Override
+    public synchronized void refreshCustomOperations() {
+        customOps = null;
+        customOpsByHash = null;
+    }
+
+    @Override
     public synchronized Map<String, CustomOpDescriptor> getCustomOperations() {
         if (customOps != null) {
             return customOps;

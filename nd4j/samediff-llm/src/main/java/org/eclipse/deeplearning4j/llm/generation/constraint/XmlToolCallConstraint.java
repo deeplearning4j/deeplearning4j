@@ -104,6 +104,16 @@ public final class XmlToolCallConstraint implements TextConstraint {
     }
 
     @Override
+    public boolean canPrunePrefix(String currentText, String prefix) {
+        // Whitespace-only prefixes may fail repeatsOpenStructuredValueWhitespace while a longer token
+        // beginning with whitespace is still legal; only prune non-whitespace-only dead prefixes.
+        if (prefix == null || prefix.isEmpty() || JsonObjectConstraint.isOnlyJsonWhitespace(prefix)) {
+            return false;
+        }
+        return !canExtend(currentText, prefix);
+    }
+
+    @Override
     public boolean allowsSpecialToken(String currentText, String piece) {
         String candidate = piece == null ? "" : piece;
         boolean protocolMarker = ChatTemplate.XML_TOOL_CALL_START.equals(candidate)

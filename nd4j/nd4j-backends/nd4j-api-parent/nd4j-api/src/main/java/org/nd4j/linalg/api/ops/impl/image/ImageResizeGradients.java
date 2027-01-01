@@ -77,11 +77,24 @@ final class ImageResizeGradients {
         return aligned.mul(useAligned).add(plain.mul(useAligned.mul(-1.0).add(1.0)));
     }
 
-    /** image_resize.h legacy_scaler/HalfPixelScaler/HalfPixelScalerNN, vectorized over outIdxF. */
+    /** image_resize.h legacy_scaler/HalfPixelScaler/HalfPixelScalerNN/PyTorchHalfPixelScaler, vectorized over outIdxF. */
     static SDVariable axisPosition(SDVariable outIdxF, SDVariable scale, CoordinateTransformationMode coorMode) {
+        return axisPosition(outIdxF, scale, null, coorMode);
+    }
+
+    static SDVariable axisPosition(SDVariable outIdxF, SDVariable scale, SDVariable outSizeF,
+                                   CoordinateTransformationMode coorMode) {
         switch (coorMode) {
             case HALF_PIXEL:
                 return outIdxF.add(0.5).mul(scale).sub(0.5);
+            case PYTORCH_HALF_PIXEL: {
+                SDVariable hp = outIdxF.add(0.5).mul(scale).sub(0.5);
+                if (outSizeF == null) {
+                    return hp;
+                }
+                SDVariable multi = outSizeF.gt(1.0).castTo(DataType.DOUBLE);
+                return hp.mul(multi);
+            }
             case HALF_PIXEL_NN:
                 return outIdxF.add(0.5).mul(scale);
             default:
@@ -110,7 +123,7 @@ final class ImageResizeGradients {
                                           CoordinateTransformationMode coorMode, NearestMode nearestMode) {
         SDVariable scale = axisScale(sd, inSizeF, outSizeF, alignCorners);
         SDVariable outIdx = axisRange(sd, outSizeF, true);
-        SDVariable pos = axisPosition(outIdx, scale, coorMode);
+        SDVariable pos = axisPosition(outIdx, scale, outSizeF, coorMode);
         SDVariable rounded;
         switch (nearestMode) {
             case CEIL:
@@ -185,7 +198,7 @@ final class ImageResizeGradients {
                                           double coefficient) {
         SDVariable scale = axisScale(sd, inSizeF, outSizeF, alignCorners);
         SDVariable outIdx = axisRange(sd, outSizeF, true);
-        SDVariable pos = axisPosition(outIdx, scale, coorMode);
+        SDVariable pos = axisPosition(outIdx, scale, outSizeF, coorMode);
         SDVariable inLoc = sd.math().floor(pos);
         SDVariable delta = pos.sub(inLoc);
         SDVariable quantDelta = sd.math().round(delta.mul(1024.0)).div(1024.0);

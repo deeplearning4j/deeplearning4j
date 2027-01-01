@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/kernelspec/RuntimeOracles.h>
 #include <graph/kernelspec/ScanBlock.h>
 
@@ -116,6 +117,17 @@ ScanBlock resolveScanBlock(ScanAssociation association, LongType numLines, LongT
   base.maxGridBlocks = envOr("GRID_SIZE_PREFIX_SCAN", 65535);
   base.sharedBytesBudget = envOr("SHARED_MEM_SIZE_PREFIX_SCAN", 16384);
   base.granularity = kScanGranularity;
+  if (hasActiveKernelTunings()) {
+    KernelTuningQuery tq;
+    tq.category = "SCAN";
+    tq.rows = numLines;
+    tq.cols = lineLength;
+    const ResolvedKernelTuning tr = resolveKernelTuning(tq);
+    if (tr.matched) {
+      if (tr.config.scanThreads > 0) base.threads = tr.config.scanThreads;
+      if (tr.config.scanSharedBytesBudget > 0) base.sharedBytesBudget = tr.config.scanSharedBytesBudget;
+    }
+  }
   return deriveScanBlock(base, numLines, lineLength, accBytes);
 }
 

@@ -25,6 +25,7 @@ import lombok.val;
 import onnx.Onnx;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.common.base.Preconditions;
 import org.nd4j.imports.descriptors.properties.PropertyMapping;
 import org.nd4j.linalg.api.blas.params.MMulTranspose;
@@ -106,6 +107,22 @@ public class Mmul extends DynamicCustomOp {
     protected double alpha = 1.0;
     protected double beta = 0.0;
 
+    public Mmul(SameDiff sameDiff,
+                SDVariable i_v1,
+                SDVariable i_v2,
+                double alpha,
+                double beta,
+                MMulTranspose mt) {
+        super(null, sameDiff, new SDVariable[]{i_v1, i_v2});
+        this.mt = mt == null ? MMulTranspose.allFalse() : mt;
+        this.alpha = alpha;
+        this.beta = beta;
+        addIArgument(ArrayUtil.fromBoolean(this.mt.isTransposeA()),
+                ArrayUtil.fromBoolean(this.mt.isTransposeB()),
+                ArrayUtil.fromBoolean(this.mt.isTransposeResult()));
+        addTArgument(alpha, beta);
+    }
+
     /**
      *
      * @param sameDiff
@@ -117,10 +134,7 @@ public class Mmul extends DynamicCustomOp {
                 SDVariable i_v1,
                 SDVariable i_v2,
                 MMulTranspose mt) {
-        super(null,sameDiff,new SDVariable[]{i_v1,i_v2});
-        this.mt = mt;
-        addIArgument(ArrayUtil.fromBoolean(mt.isTransposeA()), ArrayUtil.fromBoolean(mt.isTransposeB()), ArrayUtil.fromBoolean(mt.isTransposeResult()));
-        addTArgument(alpha, beta);
+        this(sameDiff, i_v1, i_v2, 1.0, 0.0, mt);
     }
 
 
@@ -372,7 +386,45 @@ public class Mmul extends DynamicCustomOp {
                 "SERIAL_FMA is an inference arithmetic contract; its rounded recurrence has no matmul_bp contract");
         // The alpha/beta fields are not restored from a saved graph; the serialized tArgs are.
         double alpha = numTArguments() > 0 ? getTArgument(0) : 1.0;
-        return Arrays.asList(new MmulBp(sameDiff, arg(0), arg(1), gradients.get(0), mt, alpha).outputVariables());
+        SDVariable x = arg(0);
+        SDVariable y = arg(1);
+        SDVariable eps = gradients.get(0);
+        // When exactly one operand is a frozen CONSTANT (e.g., frozen transformer weights in LoRA/PEFT
+        // or linear-probe fine-tuning), emitting matmul_bp would still compute and allocate a full-size
+        // dead weight gradient (tens to hundreds of MB per layer) that accumulateInputGradients discards.
+        // For a 2D constant operand, matmul_bp's live-operand branch (matmul.cpp lines 439-491) is an
+        // unconditional single matmul for all operand ranks >= 1, so emit that matmul directly.
+        boolean xConst = x.getVariableType() == VariableType.CONSTANT;
+        boolean yConst = y.getVariableType() == VariableType.CONSTANT;
+        if (xConst != yConst) {
+            boolean transX = numIArguments() > 0 ? getIArgument(0) != 0 : (mt != null && mt.isTransposeA());
+            boolean transY = numIArguments() > 1 ? getIArgument(1) != 0 : (mt != null && mt.isTransposeB());
+            boolean transZ = numIArguments() > 2 ? getIArgument(2) != 0 : (mt != null && mt.isTransposeResult());
+            if (yConst) {
+                long[] yShape = y.getShape();
+                if (yShape != null && yShape.length == 2) {
+                    MMulTranspose dxMt = MMulTranspose.builder()
+                            .transposeA(transZ).transposeB(!transY).transposeResult(transX).build();
+                    SDVariable dx = new Mmul(sameDiff, eps, y, alpha, 0.0, dxMt).outputVariable();
+                    if (x.dataType() != null && x.dataType().isFPType() && dx.dataType() != x.dataType()) {
+                        dx = dx.castTo(x.dataType());
+                    }
+                    return Arrays.asList(dx, null);
+                }
+            } else {
+                long[] xShape = x.getShape();
+                if (xShape != null && xShape.length == 2) {
+                    MMulTranspose dyMt = MMulTranspose.builder()
+                            .transposeA(!transX).transposeB(transZ).transposeResult(transY).build();
+                    SDVariable dy = new Mmul(sameDiff, x, eps, alpha, 0.0, dyMt).outputVariable();
+                    if (y.dataType() != null && y.dataType().isFPType() && dy.dataType() != y.dataType()) {
+                        dy = dy.castTo(y.dataType());
+                    }
+                    return Arrays.asList(null, dy);
+                }
+            }
+        }
+        return Arrays.asList(new MmulBp(sameDiff, x, y, eps, mt, alpha).outputVariables());
     }
 
 

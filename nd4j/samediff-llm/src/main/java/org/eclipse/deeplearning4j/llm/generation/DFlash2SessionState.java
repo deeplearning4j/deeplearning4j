@@ -86,6 +86,8 @@ final class DFlash2SessionState implements AutoCloseable {
     static final String MOHP_SHARPNESS_PROP = "nd4j.dflash2.mohpSharpness";
     static final String MOHP_EXTRA_PROP = "nd4j.dflash2.mohpExtraCandidates";
     static final String VOCAB_SHORTLIST_PROP = "nd4j.dflash2.vocabShortlist";
+    static final String VOCAB_SHORTLIST_PATH_PROP = "nd4j.dflash2.vocabShortlistPath";
+    static final String VOCAB_SHORTLIST_PATH_ENV = "ND4J_DFLASH2_VOCAB_SHORTLIST_PATH";
     static final double DEFAULT_MOHP_WEIGHT = 0.30;
     static final double DEFAULT_MOHP_SHARPNESS = 1.75;
     static final int DEFAULT_MOHP_EXTRA_CANDIDATES = 2;
@@ -740,6 +742,20 @@ final class DFlash2SessionState implements AutoCloseable {
     }
 
     static boolean maybeApplyVocabShortlist(SameDiff decoder) {
+        String pathStr = System.getProperty(VOCAB_SHORTLIST_PATH_PROP);
+        if (pathStr == null || pathStr.trim().isEmpty()) {
+            pathStr = System.getenv(VOCAB_SHORTLIST_PATH_ENV);
+        }
+        if (pathStr != null && !pathStr.trim().isEmpty()) {
+            try {
+                long[] ids = DFlash2VocabShortlistBuilder.loadIds(java.nio.file.Paths.get(pathStr.trim()));
+                return applyVocabShortlist(decoder, ids);
+            } catch (Exception e) {
+                log.warn("[DFLASH2-SHORTLIST] Failed to load calibrated shortlist from '{}': {}",
+                        pathStr.trim(), e.getMessage());
+                return false;
+            }
+        }
         int shortlistSize = parseIntProp(VOCAB_SHORTLIST_PROP, 0);
         if (shortlistSize <= 0) {
             return false;
@@ -782,7 +798,6 @@ final class DFlash2SessionState implements AutoCloseable {
         }
 
         if (logitsSdOp.getOp() instanceof GgmlQMatMul) {
-            if (!contiguousPrefix) return false;
             GgmlQMatMul qmm = (GgmlQMatMul) logitsSdOp.getOp();
             if (qmm.numIArguments() < 4) return false;
             int quantType = qmm.getIArgument(0).intValue();
@@ -794,8 +809,26 @@ final class DFlash2SessionState implements AutoCloseable {
             if (origW == null) return false;
             long rowBytes = (K / GgmlQMatMul.elemsPerBlock(quantType)) * GgmlQMatMul.bytesPerBlock(quantType);
             long sliceBytes = (long) shortV * rowBytes;
-            if (sliceBytes > origW.length()) return false;
-            INDArray slicedW = origW.get(NDArrayIndex.interval(0, sliceBytes)).dup('c');
+            if (rowBytes <= 0 || fullV * rowBytes > origW.length()) return false;
+            INDArray slicedW;
+            if (contiguousPrefix) {
+                slicedW = origW.get(NDArrayIndex.interval(0, sliceBytes)).dup('c');
+            } else {
+                // Gather frequency-calibrated non-contiguous quantized weight rows directly in packed byte space.
+                if (rowBytes > Integer.MAX_VALUE || sliceBytes > Integer.MAX_VALUE) return false;
+                INDArray orig2d = origW.reshape(fullV, rowBytes);
+                INDArray gathered2d = Nd4j.createUninitialized(origW.dataType(), shortV, rowBytes);
+                for (int i = 0; i < shortV; i++) {
+                    long rowId = vocabIds[i];
+                    if (rowId < 0 || rowId >= fullV) {
+                        gathered2d.close();
+                        return false;
+                    }
+                    gathered2d.putRow(i, orig2d.getRow(rowId));
+                }
+                slicedW = gathered2d.reshape(sliceBytes).dup('c');
+                gathered2d.close();
+            }
             decoder.constant(DFLASH_SHORTLIST_LM_HEAD_VAR, slicedW);
 
             GgmlQMatMul newQmm = new GgmlQMatMul();

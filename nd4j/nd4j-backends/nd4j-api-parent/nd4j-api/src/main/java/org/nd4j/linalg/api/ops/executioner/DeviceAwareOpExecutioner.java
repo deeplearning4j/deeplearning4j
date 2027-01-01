@@ -1061,6 +1061,16 @@ public class DeviceAwareOpExecutioner implements OpExecutioner {
     }
 
     @Override
+    public void refreshCustomOperations() {
+        delegate.refreshCustomOperations();
+        for (OpExecutioner exec : backendExecutioners.values()) {
+            if (exec != null && exec != delegate) {
+                exec.refreshCustomOperations();
+            }
+        }
+    }
+
+    @Override
     public CustomOp execAndReturn(CustomOp op) {
         DeviceDescriptor targetDevice = prepareOpForExecution(op);
         int originalDevice = setDeviceContextForExecution(targetDevice);

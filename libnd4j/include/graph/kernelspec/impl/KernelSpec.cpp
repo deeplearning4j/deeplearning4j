@@ -27,6 +27,7 @@
 #include <graph/kernelspec/KernelDTypeBits.h>
 #include <graph/kernelspec/KernelSpec.h>
 #include <graph/kernelspec/KernelSpecFusedMembers.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <graph/kernelspec/KernelLaneTables.h>
 #include <graph/kernelspec/LossReductionContract.h>
 #include <graph/kernelspec/NativeTypePolicy.h>
@@ -45,6 +46,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <deque>
 #include <iomanip>
 #include <limits>
 #include <locale>
@@ -2153,7 +2155,9 @@ std::string KernelSpec::validate() const {
     if (normAuthored.numParams < 0) return name + ": an authored norm program's numParams must be nonnegative";
     if (normAuthored.dataInput + 1 + normAuthored.numParams > numInputs)
       return name + ": an authored norm program's dataInput/numParams exceed numInputs";
-    const NormProgram program = normAuthored.build(normAuthored.numParams);
+    const NormProgram program = (normAuthored.build == &sideLoadedNormProgramSentinel)
+                                    ? resolveSideLoadedNormProgram(*this, normAuthored.numParams)
+                                    : normAuthored.build(normAuthored.numParams);
     if (!program.ok()) return name + ": " + program.error;
     if (program.streams < 1 || program.streams > 1 + normAuthored.numParams)
       return name + ": an authored norm program folds " + std::to_string(program.streams) +
@@ -2175,7 +2179,9 @@ std::string KernelSpec::validate() const {
       return name + ": an authored loss reduction program's weightsInput is out of range";
     if (lossReductionAuthored.labelsInput < 0 || lossReductionAuthored.labelsInput >= numInputs)
       return name + ": an authored loss reduction program's labelsInput is out of range";
-    const LossElementProgram elementProgram = lossReductionAuthored.build();
+    const LossElementProgram elementProgram = (lossReductionAuthored.build == &sideLoadedLossElementProgramSentinel)
+                                                  ? resolveSideLoadedLossElementProgram(*this)
+                                                  : lossReductionAuthored.build();
     if (!elementProgram.ok()) return name + ": " + elementProgram.error;
     // Mirrors normalization/normalizationAuthored below: the row's dtype mask
     // legitimately admits native's full input set, including integer/bool
@@ -2915,12 +2921,26 @@ std::string KernelSpec::validate() const {
 
 // ── registry ────────────────────────────────────────────────────────────────
 
-struct KernelSpecRegistry::Impl {
+namespace {
+
+struct OverlayBundleEntry {
+  const KernelSpec* spec = nullptr;
+  bool isLegacyOverride = false;
+  int legacyFamily = graph::LEGACY_NOT_SET;
+  int legacyOpNum = -1;
+};
+
+struct OverlayBundleRecord {
+  std::string bundleId;
+  std::vector<OverlayBundleEntry> entries;
+};
+
+struct RegistryCore {
   mutable std::mutex mutex;
   std::atomic<uint64_t> generation{1};
-  std::map<std::string, KernelSpec> specs;          // primary name -> spec
-  std::map<std::string, std::string> aliasToName;   // alias -> primary name
-  std::map<LongType, std::string> hashToName;       // canonical or legacy-alias descriptor hash -> primary name
+  std::map<std::string, KernelSpec> specs;          // built-in primary name -> spec
+  std::map<std::string, std::string> aliasToName;   // built-in alias -> primary name
+  std::map<LongType, std::string> hashToName;       // built-in canonical or legacy-alias hash -> primary name
   std::map<std::pair<int, int>, std::string> legacyToName;
   // A legacy-tuple alias whose wrapper places its operands differently from
   // the target row (nativeOperandPlacement): the target's copy carrying the
@@ -2928,9 +2948,24 @@ struct KernelSpecRegistry::Impl {
   std::map<std::pair<int, int>, KernelSpec> legacyPlaced;
   std::map<int, FusedBindingProfile> fusedByCode;  // target holds the primary name
 
-  // Call only while holding mutex. std::map nodes are insertion-only, so every
-  // pointer returned by the public lookups remains stable after unlocking.
-  const KernelSpec* byName(const std::string& nameOrAlias) const {
+  // Side-loaded overlay layer (KernelSpecSideLoader.h).
+  // `sideLoadedArena` is append-only so every returned `const KernelSpec*` stays
+  // valid after unlocking, unloading, or resetting.
+  std::deque<KernelSpec> sideLoadedArena;
+  std::map<std::string, const KernelSpec*> overlaySpecs;
+  std::map<std::string, std::string> overlayAliasToName;
+  std::map<LongType, std::string> overlayHashToName;
+  std::map<std::pair<int, int>, std::string> overlayLegacyToName;
+  std::vector<OverlayBundleRecord> overlayBundles;
+
+  const KernelSpec* specByPrimaryName(const std::string& primaryName) const {
+    auto ov = overlaySpecs.find(primaryName);
+    if (ov != overlaySpecs.end()) return ov->second;
+    auto base = specs.find(primaryName);
+    return base == specs.end() ? nullptr : &base->second;
+  }
+
+  const KernelSpec* builtinByName(const std::string& nameOrAlias) const {
     auto primary = specs.find(nameOrAlias);
     if (primary != specs.end()) return &primary->second;
     auto alias = aliasToName.find(nameOrAlias);
@@ -2939,38 +2974,129 @@ struct KernelSpecRegistry::Impl {
     return primary == specs.end() ? nullptr : &primary->second;
   }
 
-  template <typename Key>
-  const KernelSpec* byKey(const std::map<Key, std::string>& index, const Key& key) const {
-    auto entry = index.find(key);
-    if (entry == index.end()) return nullptr;
+  const KernelSpec* builtinByHash(LongType hash) const {
+    auto entry = hashToName.find(hash);
+    if (entry == hashToName.end()) return nullptr;
     auto primary = specs.find(entry->second);
     return primary == specs.end() ? nullptr : &primary->second;
   }
 
-  // The spec a legacy tuple executes: its placed alias copy, else its row or
-  // alias target.
-  const KernelSpec* legacySpec(const std::pair<int, int>& key) const {
+  const KernelSpec* builtinLegacySpec(const std::pair<int, int>& key) const {
     auto placed = legacyPlaced.find(key);
     if (placed != legacyPlaced.end()) return &placed->second;
+    auto entry = legacyToName.find(key);
+    if (entry == legacyToName.end()) return nullptr;
+    auto primary = specs.find(entry->second);
+    return primary == specs.end() ? nullptr : &primary->second;
+  }
+
+  // Call only while holding mutex. Built-in std::map nodes and sideLoadedArena
+  // deque elements are insertion-only, so every pointer returned by the public
+  // lookups remains stable after unlocking.
+  const KernelSpec* byName(const std::string& nameOrAlias) const {
+    auto ovPrimary = overlaySpecs.find(nameOrAlias);
+    if (ovPrimary != overlaySpecs.end()) return ovPrimary->second;
+    auto ovAlias = overlayAliasToName.find(nameOrAlias);
+    if (ovAlias != overlayAliasToName.end()) return specByPrimaryName(ovAlias->second);
+    auto primary = specs.find(nameOrAlias);
+    if (primary != specs.end()) return &primary->second;
+    auto alias = aliasToName.find(nameOrAlias);
+    if (alias == aliasToName.end()) return nullptr;
+    return specByPrimaryName(alias->second);
+  }
+
+  template <typename Key>
+  const KernelSpec* byKey(const std::map<Key, std::string>& index, const Key& key) const {
+    auto entry = index.find(key);
+    if (entry == index.end()) return nullptr;
+    return specByPrimaryName(entry->second);
+  }
+
+  const KernelSpec* byHash(LongType hash) const {
+    auto ov = overlayHashToName.find(hash);
+    if (ov != overlayHashToName.end()) return specByPrimaryName(ov->second);
+    return byKey(hashToName, hash);
+  }
+
+  // The spec a legacy tuple executes: an active legacy overlay first, else its
+  // placed alias copy (unless its target primary is overlaid), else its row or
+  // alias target.
+  const KernelSpec* legacySpec(const std::pair<int, int>& key) const {
+    auto ov = overlayLegacyToName.find(key);
+    if (ov != overlayLegacyToName.end()) return specByPrimaryName(ov->second);
+    auto placed = legacyPlaced.find(key);
+    if (placed != legacyPlaced.end()) {
+      auto ovTarget = overlaySpecs.find(placed->second.name);
+      if (ovTarget != overlaySpecs.end()) return ovTarget->second;
+      return &placed->second;
+    }
     return byKey(legacyToName, key);
   }
 
+  std::map<std::string, const KernelSpec*> activeSpecs() const {
+    std::map<std::string, const KernelSpec*> merged;
+    for (const auto& entry : specs) merged.emplace(entry.first, &entry.second);
+    for (const auto& entry : overlaySpecs) merged[entry.first] = entry.second;
+    return merged;
+  }
+
   size_t canonicalHashCount() const {
-    size_t count = 0;
+    std::set<LongType> counted;
     for (const auto& entry : hashToName) {
-      const auto* spec = byKey(hashToName, entry.first);
+      const auto* spec = byHash(entry.first);
       if (spec != nullptr && spec->identity == KernelIdentityKind::CANONICAL &&
-          spec->descriptorHash == entry.first) ++count;
+          spec->descriptorHash == entry.first) {
+        counted.insert(entry.first);
+      }
     }
-    return count;
+    for (const auto& entry : overlayHashToName) {
+      const auto* spec = byHash(entry.first);
+      if (spec != nullptr && spec->identity == KernelIdentityKind::CANONICAL &&
+          spec->descriptorHash == entry.first) {
+        counted.insert(entry.first);
+      }
+    }
+    return counted.size();
   }
 
   const KernelSpec* fusedTarget(int code) const {
     auto entry = fusedByCode.find(code);
     if (entry == fusedByCode.end()) return nullptr;
-    auto primary = specs.find(entry->second.target);
-    return primary == specs.end() ? nullptr : &primary->second;
+    return specByPrimaryName(entry->second.target);
   }
+
+  void rebuildOverlayIndices() {
+    overlaySpecs.clear();
+    overlayAliasToName.clear();
+    overlayHashToName.clear();
+    overlayLegacyToName.clear();
+    for (const auto& bundle : overlayBundles) {
+      for (const auto& item : bundle.entries) {
+        if (item.spec == nullptr) continue;
+        const KernelSpec& spec = *item.spec;
+        overlaySpecs[spec.name] = item.spec;
+        for (const auto& alias : spec.aliases) overlayAliasToName[alias] = spec.name;
+        if (spec.identity == KernelIdentityKind::CANONICAL && spec.descriptorHash != 0) {
+          overlayHashToName[spec.descriptorHash] = spec.name;
+        }
+        if (item.isLegacyOverride || spec.identity == KernelIdentityKind::LEGACY) {
+          const int fam = item.isLegacyOverride ? item.legacyFamily : spec.legacyFamily;
+          const int num = item.isLegacyOverride ? item.legacyOpNum : spec.legacyOpNum;
+          if (fam != graph::LEGACY_NOT_SET && num >= 0) {
+            overlayLegacyToName[std::make_pair(fam, num)] = spec.name;
+          }
+        }
+      }
+    }
+  }
+};
+
+RegistryCore* gRegistryCorePtr = nullptr;
+
+}  // namespace
+
+struct KernelSpecRegistry::Impl : RegistryCore {
+  Impl() { gRegistryCorePtr = this; }
 };
 
 namespace {
@@ -3770,7 +3896,7 @@ const KernelSpec* KernelSpecRegistry::find(LongType descriptorHash) const {
   const KernelSpec* spec = nullptr;
   {
     std::lock_guard<std::mutex> lock(state.mutex);
-    spec = state.byKey(state.hashToName, descriptorHash);
+    spec = state.byHash(descriptorHash);
   }
   if (state.generation.load(std::memory_order_acquire) == curGen) {
     cache.map.emplace(descriptorHash, spec);
@@ -3970,16 +4096,18 @@ std::vector<FusedBindingProfile> KernelSpecRegistry::fusedBindings() const {
 std::vector<const KernelSpec*> KernelSpecRegistry::all() const {
   auto& state = impl();
   std::lock_guard<std::mutex> lock(state.mutex);
+  const auto active = state.activeSpecs();
   std::vector<const KernelSpec*> result;
-  result.reserve(state.specs.size());
-  for (const auto& entry : state.specs) result.push_back(&entry.second);
+  result.reserve(active.size());
+  for (const auto& entry : active) result.push_back(entry.second);
   return result;
 }
 
 size_t KernelSpecRegistry::size() const {
   auto& state = impl();
   std::lock_guard<std::mutex> lock(state.mutex);
-  return state.specs.size();
+  if (state.overlaySpecs.empty()) return state.specs.size();
+  return state.activeSpecs().size();
 }
 
 namespace {
@@ -4112,14 +4240,16 @@ std::string KernelSpecRegistry::indexReport(size_t* specCount) const {
                                     nativeDtypeMask(*spec)});
     }
     lock.lock();
-    bool everySpecRowDerived = vendorOrdered.size() == state.specs.size();
-    for (const auto& entry : state.specs) {
-      if (reportsAsSpecRow(entry.second) && specRowDtypes.count(&entry.second) == 0) everySpecRowDerived = false;
-      if (vendorOrdered.count(&entry.second) == 0) everySpecRowDerived = false;
+    const auto active = state.activeSpecs();
+    bool everySpecRowDerived = vendorOrdered.size() == active.size();
+    for (const auto& entry : active) {
+      if (reportsAsSpecRow(*entry.second) && specRowDtypes.count(entry.second) == 0) everySpecRowDerived = false;
+      if (vendorOrdered.count(entry.second) == 0) everySpecRowDerived = false;
     }
     if (everySpecRowDerived) break;
     lock.unlock();
   }
+  const auto active = state.activeSpecs();
   std::ostringstream rows;
   rows.imbue(std::locale::classic());
   rows << std::setprecision(std::numeric_limits<double>::max_digits10);
@@ -4133,8 +4263,8 @@ std::string KernelSpecRegistry::indexReport(size_t* specCount) const {
   size_t nativeFused = 0;
   size_t expressionRows = 0;
   size_t opRows = 0;
-  for (const auto& entry : state.specs) {
-    const auto* spec = &entry.second;
+  for (const auto& entry : active) {
+    const auto* spec = entry.second;
     const bool legacy = spec->identity == KernelIdentityKind::LEGACY;
     const bool canonical = spec->identity == KernelIdentityKind::CANONICAL;
     if (spec->identity == KernelIdentityKind::NATIVE_FUSED) ++nativeFused;
@@ -4144,14 +4274,13 @@ std::string KernelSpecRegistry::indexReport(size_t* specCount) const {
       if (!checked(state.byName(alias) == spec)) aliasesResolved = false;
     const auto hashResolved = [&]() -> std::string {
       if (!canonical) return "n/a";
-      return std::to_string(checked(state.byKey(state.hashToName, spec->descriptorHash) == spec));
+      return std::to_string(checked(state.byHash(spec->descriptorHash) == spec));
     };
     const auto legacyResolved = [&]() -> std::string {
       if (!legacy) return "n/a";
       return std::to_string(checked(knownLegacyFamily(spec->legacyFamily) && spec->legacyOpNum >= 0 &&
                                     knownLegacyOpNum(spec->legacyFamily, spec->legacyOpNum) &&
-                                    state.byKey(state.legacyToName,
-                                                std::make_pair(spec->legacyFamily, spec->legacyOpNum)) == spec));
+                                    state.legacySpec(std::make_pair(spec->legacyFamily, spec->legacyOpNum)) == spec));
     };
     const bool reduces = reportedRowReduces(*spec);
     const bool normalizes = reportedRowNormalizes(*spec);
@@ -4298,7 +4427,8 @@ std::string KernelSpecRegistry::indexReport(size_t* specCount) const {
     bool declared = false;
     if (spec != nullptr)
       for (const auto& alias : spec->aliases) if (alias == entry.first) declared = true;
-    checked(spec != nullptr && entry.second == spec->name && declared &&
+    const bool overlaidPrimary = state.overlaySpecs.count(entry.second) > 0;
+    checked(spec != nullptr && entry.second == spec->name && (declared || overlaidPrimary) &&
             state.byName(entry.first) == spec);
   }
   size_t descriptorAliases = 0;
@@ -4342,7 +4472,12 @@ std::string KernelSpecRegistry::indexReport(size_t* specCount) const {
     // the target's.
     auto placed = state.legacyPlaced.find(entry.first);
     if (placed != state.legacyPlaced.end()) {
-      checked(placed->second.name == entry.second && state.legacySpec(entry.first) == &placed->second);
+      const auto ovTarget = state.overlaySpecs.find(placed->second.name);
+      const KernelSpec* expectedPlaced =
+          (state.overlayLegacyToName.count(entry.first) > 0)
+              ? state.legacySpec(entry.first)
+              : (ovTarget != state.overlaySpecs.end() ? ovTarget->second : &placed->second);
+      checked(placed->second.name == entry.second && state.legacySpec(entry.first) == expectedPlaced);
       rows << " placement=[";
       for (size_t i = 0; i < placed->second.alignments.size(); ++i)
         rows << (i != 0 ? ";" : "") << kernelOperandAlignmentName(placed->second.alignments[i]);
@@ -5113,6 +5248,191 @@ CastProgram castProgram(DataType srcType, DataType dstType) {
   program.step = (srcType == dstType) ? CastStep::IDENTITY : CastStep::NARROW;
   return program;
 }
+
+namespace sideload_detail {
+
+namespace {
+RegistryCore& registryCoreRef() {
+  // Ensures KernelSpecRegistry::impl() has constructed the singleton and set gRegistryCorePtr.
+  (void)KernelSpecRegistry::getInstance().size();
+  return *gRegistryCorePtr;
+}
+}  // namespace
+
+const KernelSpec* findBuiltinSpecByName(const std::string& nameOrAlias) {
+  auto& core = registryCoreRef();
+  std::lock_guard<std::mutex> lock(core.mutex);
+  return core.builtinByName(nameOrAlias);
+}
+
+const KernelSpec* findBuiltinSpecByHash(LongType descriptorHash) {
+  auto& core = registryCoreRef();
+  std::lock_guard<std::mutex> lock(core.mutex);
+  return core.builtinByHash(descriptorHash);
+}
+
+const KernelSpec* findBuiltinSpecByLegacy(int legacyFamily, int legacyOpNum) {
+  auto& core = registryCoreRef();
+  std::lock_guard<std::mutex> lock(core.mutex);
+  return core.builtinLegacySpec(std::make_pair(legacyFamily, legacyOpNum));
+}
+
+bool validateAndPrepareSideLoadedSpec(const KernelSpec& spec, bool isOverride, KernelSpec* outResolved,
+                                      std::string* error) {
+  if (outResolved == nullptr) {
+    if (error) *error = "internal error: outResolved is null";
+    return false;
+  }
+  EmissionOracleScope quiet(nullptr);
+  KernelSpec resolved = spec;
+  const bool explicitLegacy = spec.identity == KernelIdentityKind::LEGACY;
+  const bool canonical = spec.identity == KernelIdentityKind::CANONICAL;
+  uint64_t nativeTraits = 0;
+  if (explicitLegacy && knownLegacyFamily(spec.legacyFamily) && knownLegacyOpNum(spec.legacyFamily, spec.legacyOpNum)) {
+    nativeTraits = legacyDescriptorTraits(spec.legacyFamily, spec.legacyOpNum);
+  }
+  if (canonical) {
+    const OpDefinitionFacts op = opDefinitionFacts(spec.name);
+    if (!op.found) {
+      if (error) *error = spec.name + ": no canonical registered operation";
+      return false;
+    }
+    resolved.descriptorHash = op.hash;
+    const uint64_t descriptorTraits = op.traits;
+    nativeTraits = descriptorTraits;
+    if ((descriptorTraits & resolved.traits) != resolved.traits) {
+      if (error) *error = spec.name + ": KernelSpec traits are not an op-local descriptor subset";
+      return false;
+    }
+    const std::string roleDrift = inputRoleMirrorError(resolved, op.hash);
+    if (!roleDrift.empty()) {
+      if (error) *error = roleDrift;
+      return false;
+    }
+    if (!resolved.reduceOutputRows.empty()) {
+      const int declaredOutputs = op.numOutputs;
+      if (declaredOutputs != static_cast<int>(resolved.reduceOutputRows.size())) {
+        if (error) {
+          *error = spec.name + ": reduceOutputRows has " + std::to_string(resolved.reduceOutputRows.size()) +
+                   " member(s) but the op declares " + std::to_string(declaredOutputs) + " output(s)";
+        }
+        return false;
+      }
+    }
+  }
+  for (const auto& a : spec.aliases) {
+    const OpDefinitionFacts aliasOp = opDefinitionFacts(a);
+    if (!aliasOp.found) continue;
+    if (!canonical || aliasOp.hash != resolved.descriptorHash) {
+      if (error) *error = spec.name + ": alias '" + a + "' names a different registered operation";
+      return false;
+    }
+  }
+  if (resolved.alignments.empty()) resolved.alignments = nativeOperandPlacement(nativeTraits, resolved.numInputs);
+  // Synthesize/resolve integral & widened-scalar descriptions identically to KernelSpecRegistry::add().
+  synthesizeNativeIntegralSignatures(resolved);
+  resolveComputedIntegralDescription(resolved);
+  resolveWidenedScalarDescription(resolved);
+
+  const std::string err = resolved.validate();
+  if (!err.empty()) {
+    if (error) *error = err;
+    return false;
+  }
+
+  // Collision check against existing registry entries when not an explicit override.
+  if (!isOverride) {
+    auto& core = registryCoreRef();
+    std::lock_guard<std::mutex> lock(core.mutex);
+    if (core.byName(resolved.name) != nullptr) {
+      if (error) *error = resolved.name + ": already registered (set override to replace an existing spec)";
+      return false;
+    }
+    for (const auto& a : resolved.aliases) {
+      if (core.byName(a) != nullptr) {
+        if (error) *error = resolved.name + ": alias '" + a + "' is already registered";
+        return false;
+      }
+    }
+    if (canonical && core.byHash(resolved.descriptorHash) != nullptr) {
+      if (error) *error = resolved.name + ": descriptor hash already registered";
+      return false;
+    }
+    if (explicitLegacy && core.legacySpec(std::make_pair(resolved.legacyFamily, resolved.legacyOpNum)) != nullptr) {
+      if (error) *error = resolved.name + ": legacy key already registered";
+      return false;
+    }
+  }
+
+  *outResolved = std::move(resolved);
+  return true;
+}
+
+bool installSideLoadedBundleInRegistry(const std::string& bundleId,
+                                       const std::vector<PreparedSideLoadedSpec>& entries,
+                                       std::string* error) {
+  auto& core = registryCoreRef();
+  std::lock_guard<std::mutex> lock(core.mutex);
+  for (const auto& existing : core.overlayBundles) {
+    if (existing.bundleId == bundleId) {
+      if (error) *error = "side-loaded bundle '" + bundleId + "' is already loaded (unload it first)";
+      return false;
+    }
+  }
+  OverlayBundleRecord record;
+  record.bundleId = bundleId;
+  record.entries.reserve(entries.size());
+  const size_t arenaCheckpoint = core.sideLoadedArena.size();
+  try {
+    for (const auto& item : entries) {
+      core.sideLoadedArena.push_back(item.spec);
+      const KernelSpec* ptr = &core.sideLoadedArena.back();
+      OverlayBundleEntry entry;
+      entry.spec = ptr;
+      entry.isLegacyOverride = item.isLegacyOverride;
+      entry.legacyFamily = item.legacyFamily;
+      entry.legacyOpNum = item.legacyOpNum;
+      record.entries.push_back(entry);
+    }
+    core.overlayBundles.push_back(std::move(record));
+    core.rebuildOverlayIndices();
+  } catch (...) {
+    core.sideLoadedArena.resize(arenaCheckpoint);
+    if (!core.overlayBundles.empty() && core.overlayBundles.back().bundleId == bundleId) {
+      core.overlayBundles.pop_back();
+    }
+    core.rebuildOverlayIndices();
+    throw;
+  }
+  core.generation.fetch_add(1, std::memory_order_release);
+  return true;
+}
+
+bool removeSideLoadedBundleFromRegistry(const std::string& bundleId, std::string* error) {
+  auto& core = registryCoreRef();
+  std::lock_guard<std::mutex> lock(core.mutex);
+  auto it = std::find_if(core.overlayBundles.begin(), core.overlayBundles.end(),
+                         [&](const OverlayBundleRecord& r) { return r.bundleId == bundleId; });
+  if (it == core.overlayBundles.end()) {
+    if (error) *error = "side-loaded bundle '" + bundleId + "' is not loaded";
+    return false;
+  }
+  core.overlayBundles.erase(it);
+  core.rebuildOverlayIndices();
+  core.generation.fetch_add(1, std::memory_order_release);
+  return true;
+}
+
+void resetSideLoadedBundlesInRegistry() {
+  auto& core = registryCoreRef();
+  std::lock_guard<std::mutex> lock(core.mutex);
+  if (core.overlayBundles.empty()) return;
+  core.overlayBundles.clear();
+  core.rebuildOverlayIndices();
+  core.generation.fetch_add(1, std::memory_order_release);
+}
+
+}  // namespace sideload_detail
 
 }  // namespace kernelspec
 }  // namespace sd

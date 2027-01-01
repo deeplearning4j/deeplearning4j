@@ -36,6 +36,7 @@
 #include <graph/kernelspec/KernelExprEmitter.h>
 #include <graph/kernelspec/MatmulContract.h>
 #include <graph/dispatch/MatmulContractSlot.h>
+#include <graph/dispatch/MatmulGemmFlagsSlot.h>
 #include <graph/kernelspec/MatmulEpilogueBinding.h>
 #include <array/DataTypeUtils.h>
 
@@ -1249,6 +1250,233 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
         for (int idx : chain) fused[idx] = true;
     }
 
+    // Pass 5d: Cycle-safe horizontal parallel MatMul detection (TVM PR #21313).
+    // Groups unfused dense 2-input matmuls sharing the same left activation operand
+    // (e.g. Transformer Q/K/V and SwiGLU gate/up projections) only when combining them
+    // cannot create a direct or cross-group dependency cycle.
+    DSP_DIAG(FUSION, "detectFusions: pass 5d — cycle-safe parallel matmul detection");
+    {
+        // Map each slot -> direct producer slot indices (from wiring inputSourceIndices >= 0).
+        std::vector<std::vector<int>> slotDeps(static_cast<size_t>(numSlots));
+        for (int s = 0; s < numSlots; ++s) {
+            for (int k = 0; k < slots[s].wiring.numInputs; ++k) {
+                const int src = slots[s].wiring.inputSourceIndices[k];
+                if (src >= 0 && static_cast<size_t>(src) < graphIndex.producerOfOutput.size()) {
+                    const int prod = graphIndex.producerOfOutput[static_cast<size_t>(src)].first;
+                    if (prod >= 0 && prod < numSlots) {
+                        slotDeps[static_cast<size_t>(s)].push_back(prod);
+                    }
+                }
+            }
+        }
+
+        // Check whether combining `group` into one parallel matmul would create a cycle in
+        // `slotDeps` (which includes virtual union-of-inputs edges from all previously accepted
+        // parallel matmul groups, matching TVM PR #21313).
+        auto wouldCreateCycle = [&](const std::vector<int>& group) -> bool {
+            std::vector<uint8_t> inGroup(static_cast<size_t>(numSlots), 0);
+            for (int s : group) inGroup[static_cast<size_t>(s)] = 1;
+
+            std::vector<uint8_t> visited(static_cast<size_t>(numSlots), 0);
+            std::vector<int> stack;
+            for (int s : group) {
+                for (int dep : slotDeps[static_cast<size_t>(s)]) {
+                    if (inGroup[static_cast<size_t>(dep)]) return true;
+                    if (!visited[static_cast<size_t>(dep)]) {
+                        visited[static_cast<size_t>(dep)] = 1;
+                        stack.push_back(dep);
+                    }
+                }
+            }
+            while (!stack.empty()) {
+                const int cur = stack.back();
+                stack.pop_back();
+                for (int dep : slotDeps[static_cast<size_t>(cur)]) {
+                    if (inGroup[static_cast<size_t>(dep)]) return true;
+                    if (!visited[static_cast<size_t>(dep)]) {
+                        visited[static_cast<size_t>(dep)] = 1;
+                        stack.push_back(dep);
+                    }
+                }
+            }
+            return false;
+        };
+
+        auto knownSourceRank = [&](int src) -> int {
+            if (src < 0) {
+                const int extIdx = -(src + 1);
+                if (extIdx >= 0 && extIdx < static_cast<int>(externalInputRanks.size())) {
+                    return externalInputRanks[static_cast<size_t>(extIdx)];
+                }
+                return -1;
+            }
+            if (static_cast<size_t>(src) < graphIndex.producerOfOutput.size()) {
+                const auto prod = graphIndex.producerOfOutput[static_cast<size_t>(src)];
+                if (prod.first >= 0 && prod.first < numSlots) {
+                    const LongType* si = retainedOutputShapeInfo(slots[prod.first], prod.second);
+                    if (si != nullptr) return static_cast<int>(shape::rank(si));
+                }
+            }
+            return -1;
+        };
+
+        auto sourceProducerSlot = [&](int src) -> int {
+            if (src >= 0 && static_cast<size_t>(src) < graphIndex.producerOfOutput.size()) {
+                return graphIndex.producerOfOutput[static_cast<size_t>(src)].first;
+            }
+            return -1;
+        };
+
+        auto isParallelMatmulEligible = [&](int s) -> bool {
+            if (s < 0 || s >= numSlots || fused[s]) return false;
+            const NativeSlot& sl = slots[s];
+            if (sl.cf.controlFlowType != CF_NONE || sl.flags.isDynamicShape || sl.frozenConstantSlot()) return false;
+            const kernelspec::KernelSpec* row = slotRows[static_cast<size_t>(s)];
+            if (!kernelspec::isDenseGemmRow(row) || sl.wiring.numInputs != 2 || sl.wiring.numOutputs != 1) {
+                return false;
+            }
+            kernelspec::MatmulGemmFlags gemmFlags;
+            if (!kernelspec::matmulGemmFlags(sl, gemmFlags) || gemmFlags.serialFma || gemmFlags.transposeZ ||
+                gemmFlags.alpha != 1.0 || gemmFlags.beta != 0.0) {
+                return false;
+            }
+            const int lhsSrc = sl.wiring.inputSourceIndices[0];
+            const int rhsSrc = sl.wiring.inputSourceIndices[1];
+            if (lhsSrc == rhsSrc) return false;
+            // TVM PR #21407: require a rank-2 tensor weight on the RHS (never a scalar/vector
+            // or non-tensor) and a rank >= 2 LHS activation tensor whenever ranks are known.
+            const int lhsRank = knownSourceRank(lhsSrc);
+            const int rhsRank = knownSourceRank(rhsSrc);
+            if (lhsRank >= 0 && lhsRank < 2) return false;
+            if (rhsRank >= 0 && rhsRank != 2) return false;
+            return true;
+        };
+
+        auto sameParallelMatmulContract = [&](int a, int b) -> bool {
+            kernelspec::MatmulGemmFlags fa, fb;
+            if (!kernelspec::matmulGemmFlags(slots[a], fa) || !kernelspec::matmulGemmFlags(slots[b], fb)) {
+                return false;
+            }
+            return slots[a].wiring.inputSourceIndices[0] == slots[b].wiring.inputSourceIndices[0] &&
+                   slots[a].targetDeviceId == slots[b].targetDeviceId &&
+                   fa.transposeA == fb.transposeA &&
+                   fa.transposeB == fb.transposeB &&
+                   fa.transposeZ == fb.transposeZ &&
+                   fa.alpha == fb.alpha &&
+                   fa.beta == fb.beta &&
+                   slots[a].args.numDArgs == 0 &&
+                   slots[b].args.numDArgs == 0;
+        };
+
+        for (int i = 0; i < numSlots; ++i) {
+            if (!isParallelMatmulEligible(i)) continue;
+            std::vector<int> group = {i};
+            for (int j = i + 1; j < numSlots && static_cast<int>(group.size()) < MAX_PARALLEL_MATMUL; ++j) {
+                if (!isParallelMatmulEligible(j)) continue;
+                if (!sameParallelMatmulContract(i, j)) continue;
+                // Every member's RHS weight must already be available before headSlot (`i`) executes
+                // so lowering the combined GEMM at `i` never reads an uncomputed internal weight.
+                const int rhsProd = sourceProducerSlot(slots[j].wiring.inputSourceIndices[1]);
+                if (rhsProd >= i) continue;
+                group.push_back(j);
+                if (wouldCreateCycle(group)) {
+                    DSP_DIAG(FUSION,
+                             "parallel matmul: skipping slot %d for group starting at %d (dependency cycle)",
+                             j, i);
+                    group.pop_back();
+                }
+            }
+            if (group.size() < 2) continue;
+
+            // TVM PR #21408: detect a downstream concat slot that immediately reassembles
+            // all parallel matmul outputs along the trailing axis (`-1` or `lhsRank - 1`).
+            // If found, reorder `group` to match the concat's input order (safe because all
+            // members share the cycle-checked closure) so the merged GEMM writes the concat
+            // output directly with zero split+concat overhead.
+            int trailingConcatSlot = -1;
+            bool elideBranchOutputs = false;
+            const int lhsRank = knownSourceRank(slots[i].wiring.inputSourceIndices[0]);
+            std::unordered_map<int, int> outSlotToMember;
+            for (int s : group) {
+                outSlotToMember[slots[s].wiring.outputSlotIndices[0]] = s;
+            }
+            for (int c = group.back() + 1; c < numSlots; ++c) {
+                if (fused[c]) continue;
+                const NativeSlot& cs = slots[c];
+                if (!cs.hasOpTrait(sd::ops::OP_TRAIT_CONCAT)) continue;
+                if (cs.wiring.numOutputs != 1 || cs.targetDeviceId != slots[i].targetDeviceId ||
+                    cs.cf.controlFlowType != CF_NONE || cs.flags.isDynamicShape || cs.frozenConstantSlot() ||
+                    cs.flags.outputShapeDependsOnInputValues) {
+                    continue;
+                }
+                if (cs.wiring.numInputs != static_cast<int>(group.size()) || cs.args.numIArgs < 1) continue;
+                const LongType concatAxis = cs.args.iArgs[0];
+                const bool trailingAxis =
+                    (concatAxis == -1) || (lhsRank >= 2 && concatAxis == static_cast<LongType>(lhsRank - 1));
+                if (!trailingAxis) continue;
+
+                std::vector<int> orderedGroup;
+                orderedGroup.reserve(group.size());
+                std::unordered_set<int> seenMembers;
+                bool exactBijection = true;
+                for (int k = 0; k < cs.wiring.numInputs; ++k) {
+                    auto it = outSlotToMember.find(cs.wiring.inputSourceIndices[k]);
+                    if (it == outSlotToMember.end() || !seenMembers.insert(it->second).second) {
+                        exactBijection = false;
+                        break;
+                    }
+                    orderedGroup.push_back(it->second);
+                }
+                if (!exactBijection || orderedGroup.size() != group.size()) continue;
+
+                // All member outputs are consumed by `c`; if every branch has consumerCount == 1
+                // (remember consumerCounts includes requestedOutputSlots), no split is needed at all.
+                bool allSolelyFedToConcat = true;
+                for (int s : orderedGroup) {
+                    const int outIdx = slots[s].wiring.outputSlotIndices[0];
+                    auto cit = consumerCounts.find(outIdx);
+                    if (cit == consumerCounts.end() || cit->second != 1) {
+                        allSolelyFedToConcat = false;
+                        break;
+                    }
+                }
+                group = std::move(orderedGroup);
+                trailingConcatSlot = c;
+                elideBranchOutputs = allSolelyFedToConcat;
+                break;
+            }
+
+            // Record virtual combined-input dependencies across all members of this accepted group
+            // so later parallel matmul groups cannot introduce a cross-group cycle.
+            std::vector<int> combinedDeps;
+            for (int s : group) {
+                for (int dep : slotDeps[static_cast<size_t>(s)]) {
+                    if (std::find(combinedDeps.begin(), combinedDeps.end(), dep) == combinedDeps.end()) {
+                        combinedDeps.push_back(dep);
+                    }
+                }
+            }
+            for (int s : group) {
+                slotDeps[static_cast<size_t>(s)] = combinedDeps;
+                fused[s] = true;
+            }
+            if (trailingConcatSlot >= 0) {
+                fused[trailingConcatSlot] = true;
+            }
+
+            FusionCandidate candidate;
+            candidate.startSlot = *std::min_element(group.begin(), group.end());
+            candidate.endSlot = trailingConcatSlot >= 0 ? trailingConcatSlot
+                                                        : *std::max_element(group.begin(), group.end());
+            candidate.type = FusionCandidate::PARALLEL_MATMUL;
+            candidate.slotIndices = std::move(group);
+            candidate.chainLength = static_cast<int>(candidate.slotIndices.size());
+            candidate.trailingConcatSlot = trailingConcatSlot;
+            candidate.elideBranchOutputs = elideBranchOutputs;
+            candidates.push_back(std::move(candidate));
+        }
+    }
+
     // Pass 1: Detect element-wise chains
     DSP_DIAG(FUSION, "detectFusions: pass 1 — element-wise chain detection");
     for (int i = 0; i < numSlots; i++) {
@@ -1471,7 +1699,7 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
               });
 
     // Summary: count by type
-    int numElemChain = 0, numBiasAct = 0, numMatmulBias = 0, numConvBias = 0, numNormAct = 0;
+    int numElemChain = 0, numBiasAct = 0, numMatmulBias = 0, numConvBias = 0, numNormAct = 0, numParallelMatmul = 0;
     for (const auto& c : candidates) {
         switch (c.type) {
             case FusionCandidate::ELEMENTWISE_CHAIN: numElemChain++; break;
@@ -1479,11 +1707,12 @@ std::vector<FusionCandidate> FusionPass::detectFusions(
             case FusionCandidate::MATMUL_BIAS_ACTIVATION: numMatmulBias++; break;
             case FusionCandidate::CONVOLUTION_BIAS_ACTIVATION: numConvBias++; break;
             case FusionCandidate::NORM_ACTIVATION: numNormAct++; break;
+            case FusionCandidate::PARALLEL_MATMUL: numParallelMatmul++; break;
         }
     }
     DSP_DIAG(FUSION,
-             "detectFusions: END %d candidates (elemChain=%d biasAct=%d matmulBias=%d convBias=%d normAct=%d)",
-             (int)candidates.size(), numElemChain, numBiasAct, numMatmulBias, numConvBias, numNormAct);
+             "detectFusions: END %d candidates (elemChain=%d biasAct=%d matmulBias=%d convBias=%d normAct=%d parallelMatmul=%d)",
+             (int)candidates.size(), numElemChain, numBiasAct, numMatmulBias, numConvBias, numNormAct, numParallelMatmul);
 
     return candidates;
 }
@@ -1829,6 +2058,7 @@ int FusionPass::applyFusions(
         slots[s].flags.ltEpilogueMember = 0;
         slots[s].flags.ltEpilogueBiasSourceIdx = -1;
         slots[s].flags.ltEpilogueResidualSourceIdx = INT_MIN;
+        slots[s].flags.parallelMatmul.clear();
     }
 
     // Requested outputs are consumers: a chain must neither overwrite nor skip
@@ -1857,7 +2087,9 @@ int FusionPass::applyFusions(
             const NativeSlot& prev = slots[prevSlotIdx];
             // A control-flow op publishes an array it does not own (an Enter's input, a
             // loop Merge's carried copy), so nothing may overwrite it in place.
-            if (!isElementwiseSlot(slot) || prev.wiring.numOutputs < 1 || prev.aliasesInput() ||
+            // Also guard slot.aliasesInput() so a reshape/view consumer can never be
+            // rewritten in place onto a live aliased buffer (TVM PR #21295).
+            if (!isElementwiseSlot(slot) || slot.aliasesInput() || prev.wiring.numOutputs < 1 || prev.aliasesInput() ||
                 prev.frozenConstantSlot() || prev.cf.controlFlowType != CF_NONE) {
                 continue;
             }
@@ -2042,6 +2274,65 @@ int FusionPass::applyFusions(
                     DSP_DIAG(FUSION, "applied %s in-place fusion (no fused epilogue), slots %d-%d", label,
                              fusion.startSlot, fusion.endSlot);
                 }
+                applied++;
+                break;
+            }
+
+            case FusionCandidate::PARALLEL_MATMUL: {
+                const int k = static_cast<int>(fusion.slotIndices.size());
+                if (k < 2 || k > MAX_PARALLEL_MATMUL) break;
+                const int headSlot = *std::min_element(fusion.slotIndices.begin(), fusion.slotIndices.end());
+                if (headSlot < 0 || headSlot >= numSlots) break;
+                const int dev = slots[headSlot].targetDeviceId;
+                bool valid = true;
+                for (int s : fusion.slotIndices) {
+                    if (s < 0 || s >= numSlots || slots[s].targetDeviceId != dev ||
+                        slots[s].fusedChain.isFusedChainHead || slots[s].fusedChain.isFusedChainTail ||
+                        slots[s].flags.ltEpilogueType > 0) {
+                        valid = false;
+                        break;
+                    }
+                }
+                const int concatSlot = fusion.trailingConcatSlot;
+                if (concatSlot >= 0) {
+                    if (concatSlot >= numSlots || slots[concatSlot].targetDeviceId != dev ||
+                        slots[concatSlot].fusedChain.isFusedChainHead ||
+                        slots[concatSlot].fusedChain.isFusedChainTail ||
+                        slots[concatSlot].flags.ltEpilogueType > 0) {
+                        valid = false;
+                    }
+                }
+                if (!valid) break;
+
+                auto& headInfo = slots[headSlot].flags.parallelMatmul;
+                headInfo.clear();
+                headInfo.isHead = true;
+                headInfo.headSlot = headSlot;
+                headInfo.numMembers = k;
+                for (int m = 0; m < k; ++m) {
+                    headInfo.memberSlots[m] = fusion.slotIndices[static_cast<size_t>(m)];
+                }
+                headInfo.trailingConcatSlot = concatSlot;
+                headInfo.elideBranchOutputs = (concatSlot >= 0) && fusion.elideBranchOutputs;
+
+                for (int m = 0; m < k; ++m) {
+                    const int s = fusion.slotIndices[static_cast<size_t>(m)];
+                    if (s == headSlot) continue;
+                    auto& memInfo = slots[s].flags.parallelMatmul;
+                    memInfo.clear();
+                    memInfo.isMember = true;
+                    memInfo.headSlot = headSlot;
+                }
+                if (concatSlot >= 0) {
+                    auto& catInfo = slots[concatSlot].flags.parallelMatmul;
+                    catInfo.clear();
+                    catInfo.isMember = true;
+                    catInfo.isAbsorbedConcat = true;
+                    catInfo.headSlot = headSlot;
+                }
+                DSP_DIAG(FUSION,
+                         "applied PARALLEL_MATMUL group head=%d members=%d trailingConcat=%d elideSplit=%d",
+                         headSlot, k, concatSlot, headInfo.elideBranchOutputs ? 1 : 0);
                 applied++;
                 break;
             }

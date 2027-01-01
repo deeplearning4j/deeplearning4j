@@ -66,9 +66,12 @@ class Resize : PreImportHook {
         val mode = (attributes.getOrDefault("mode", "nearest") as? String) ?: "nearest"
         val nearestModeStr = (attributes.getOrDefault("nearest_mode", "round_prefer_floor") as? String) ?: "round_prefer_floor"
         val cubicCoeff = (attributes.getOrDefault("cubic_coeff_a", -0.75) as Number).toDouble()
+        val excludeOutside = (attributes.getOrDefault("exclude_outside", 0) as Number).toInt() != 0
 
         val rank = inferRank(sd, origInput, scales, sizes)
         val outputVarName = outputNames[0]
+        val hasSizes = sizes != null && (sizes.getArr() == null || sizes.getArr()!!.length() > 0)
+        val explicitScales = if (!hasSizes) resolveConstantSpatialScales(sd, scales, rank) else null
         val outputSize = computeOutputSize(sd, opName, rank, inputShape, scales, sizes)
 
         // Lift 3D [N, C, L] to 4D [N, C, 1, L], then permute NCHW -> NHWC
@@ -91,17 +94,20 @@ class Resize : PreImportHook {
             "align_corners" -> {
                 when (mode) {
                     "linear" -> invokeImageResize(sd, inputNhwc, outputSize, ImageResizeMethod.ResizeBilinear,
-                        CoordinateTransformationMode.HALF_PIXEL, parseNearestMode(nearestModeStr), cubicCoeff)
+                        CoordinateTransformationMode.HALF_PIXEL, parseNearestMode(nearestModeStr), cubicCoeff,
+                        excludeOutside, null)
                     "cubic" -> sd.image().resizeBiCubic(inputNhwc, outputSize, true, false)
                     "nearest" -> invokeImageResize(sd, inputNhwc, outputSize, ImageResizeMethod.ResizeNearest,
-                        CoordinateTransformationMode.ASYMMETRIC, parseNearestMode(nearestModeStr), cubicCoeff)
+                        CoordinateTransformationMode.ASYMMETRIC, parseNearestMode(nearestModeStr), cubicCoeff,
+                        excludeOutside, null)
                     else -> throw IllegalArgumentException("Resize ($opName): unsupported mode $mode")
                 }
             }
             else -> {
                 val coorMode = when (coordTransformationMode) {
                     "asymmetric" -> CoordinateTransformationMode.ASYMMETRIC
-                    "half_pixel", "pytorch_half_pixel" -> CoordinateTransformationMode.HALF_PIXEL
+                    "pytorch_half_pixel" -> CoordinateTransformationMode.PYTORCH_HALF_PIXEL
+                    "half_pixel" -> CoordinateTransformationMode.HALF_PIXEL
                     else -> CoordinateTransformationMode.HALF_PIXEL
                 }
                 val resizeMethod = when (mode) {
@@ -110,7 +116,8 @@ class Resize : PreImportHook {
                     "cubic" -> ImageResizeMethod.ResizeBicubic
                     else -> throw IllegalArgumentException("Resize ($opName): unsupported mode $mode")
                 }
-                invokeImageResize(sd, inputNhwc, outputSize, resizeMethod, coorMode, parseNearestMode(nearestModeStr), cubicCoeff)
+                invokeImageResize(sd, inputNhwc, outputSize, resizeMethod, coorMode,
+                    parseNearestMode(nearestModeStr), cubicCoeff, excludeOutside, explicitScales)
             }
         }
 
@@ -214,6 +221,33 @@ class Resize : PreImportHook {
         }
     }
 
+    /** Resolve constant spatial (scaleH, scaleW) from ONNX scales input (tracing through Cast/Identity) so native
+     *  image_resize uses exact inv_scale = 1/scale instead of inSize/floor(inSize*scale) (TVM PR #19698 / #19570). */
+    private fun resolveConstantSpatialScales(sd: SameDiff, scales: SDVariable?, rank: Int): Pair<Double, Double>? {
+        var cur = scales ?: return null
+        val visited = HashSet<String>()
+        while (visited.add(cur.name())) {
+            val arr = cur.getArr()
+            if (arr != null && arr.length() >= rank) {
+                val scaleH = if (rank == 3) 1.0 else arr.getDouble(2)
+                val scaleW = if (rank == 3) arr.getDouble(2) else arr.getDouble(3)
+                return if (scaleH.isFinite() && scaleW.isFinite() && scaleH > 0.0 && scaleW > 0.0) {
+                    Pair(scaleH, scaleW)
+                } else {
+                    null
+                }
+            }
+            val prod = sd.ops.values.firstOrNull { it.outputsOfOp.contains(cur.name()) } ?: break
+            val opName = prod.op?.opName()?.lowercase() ?: break
+            if ((opName == "cast" || opName == "identity") && prod.inputsToOp.isNotEmpty()) {
+                cur = sd.getVariable(prod.inputsToOp[0]) ?: break
+            } else {
+                break
+            }
+        }
+        return null
+    }
+
     private fun invokeImageResize(
         sd: SameDiff,
         inputNhwc: SDVariable,
@@ -221,16 +255,28 @@ class Resize : PreImportHook {
         method: ImageResizeMethod,
         coorMode: CoordinateTransformationMode,
         nearestMode: NearestMode,
-        cubicCoeff: Double
+        cubicCoeff: Double,
+        excludeOutside: Boolean,
+        explicitScales: Pair<Double, Double>?
     ): SDVariable {
         val resizeOp = if (method == ImageResizeMethod.ResizeBicubic) {
-            ImageResize(sd, inputNhwc, size, cubicCoeff, false, false)
+            ImageResize(sd, inputNhwc, size, cubicCoeff, false, false).also {
+                // ONNX default is exclude_outside=0 (false); native image_resize defaults bArg[2] to true if omitted.
+                it.addBArgument(excludeOutside)
+            }
         } else {
             ImageResize(sd, inputNhwc, size, false, false, method)
         }
         resizeOp.addIArgument(coorMode.index.toLong())
         if (method == ImageResizeMethod.ResizeNearest) {
             resizeOp.addIArgument(nearestMode.index.toLong())
+        }
+        if (explicitScales != null) {
+            if (method == ImageResizeMethod.ResizeBicubic) {
+                resizeOp.addTArgument(explicitScales.first, explicitScales.second)
+            } else {
+                resizeOp.addTArgument(cubicCoeff, explicitScales.first, explicitScales.second)
+            }
         }
         resizeOp.configureFromArguments()
         return resizeOp.outputVariable()

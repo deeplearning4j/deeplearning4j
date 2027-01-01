@@ -69,10 +69,12 @@ final class SdxAudio {
                 ? MAPPER.createObjectNode()
                 : MAPPER.readTree(optionsJson);
 
-        String language = opts.path("language").isMissingNode() || opts.path("language").isNull()
-                ? "en" : opts.path("language").asText("en");
+        JsonNode langNode = opts.path("language");
+        String language = (langNode.isMissingNode() || langNode.isNull() || langNode.asText().isBlank())
+                ? null : langNode.asText().trim();
         String task = opts.path("task").asText("transcribe");
         boolean timestamps = opts.path("timestamps").asBoolean(false);
+        int maxNewTokens = opts.path("maxNewTokens").asInt(0);
 
         File modelFile = new File(modelPath);
         if (!modelFile.exists()) {
@@ -84,6 +86,9 @@ final class SdxAudio {
         }
 
         try (WhisperModel model = loadModel(modelFile, opts)) {
+            if (maxNewTokens > 0) {
+                model.maxTokens(maxNewTokens);
+            }
             WhisperDecoderResult result = model.transcribe(audioFile, language, task, timestamps);
             String text = result.getText();
             return text != null ? text.trim() : "";

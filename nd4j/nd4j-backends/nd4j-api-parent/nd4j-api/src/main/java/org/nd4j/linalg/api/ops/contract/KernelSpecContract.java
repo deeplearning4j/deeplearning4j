@@ -194,6 +194,16 @@ public final class KernelSpecContract {
   private static volatile Map<String, KernelSpecContract> cache;
   private static final Object CACHE_LOCK = new Object();
 
+  /** Clears cached contract &amp; coverage tables after side-loading or unloading KernelSpec bundles. */
+  public static void refresh() {
+    synchronized (CACHE_LOCK) {
+      cache = null;
+    }
+    synchronized (COVERAGE_CACHE_LOCK) {
+      coverageStates.clear();
+    }
+  }
+
   /** @return opNameOrAlias's contract, or {@code null} if no KernelSpec row registers it. */
   public static KernelSpecContract contract(String opNameOrAlias) {
     return registry().get(opNameOrAlias);

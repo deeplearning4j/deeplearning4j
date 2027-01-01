@@ -42,7 +42,7 @@ public class TorchScriptMetadata {
     private TorchScriptFormat format;
 
     /**
-     * Detected architecture (e.g., "resnet", "vgg", "efficientnet")
+     * Detected architecture (e.g., "resnet50", "vgg16", "efficientnet")
      */
     private String architecture;
 
@@ -103,10 +103,10 @@ public class TorchScriptMetadata {
         TorchScriptMetadataBuilder builder = TorchScriptMetadata.builder()
                 .format(TorchScriptFormat.TORCHSCRIPT_PT)
                 .graph(graph)
-                .tensors(tensors);
+                .modelName(graph != null ? graph.getName() : null)
+                .tensors(tensors != null ? tensors : new ArrayList<>());
 
-        // Analyze tensors to infer architecture
-        analyzeArchitecture(builder, tensors);
+        analyzeArchitecture(builder, tensors != null ? tensors : new ArrayList<>());
 
         return builder.build();
     }
@@ -121,11 +121,10 @@ public class TorchScriptMetadata {
     public static TorchScriptMetadata fromSafetensors(SafetensorsHeader header, List<TorchScriptTensorInfo> tensors) {
         TorchScriptMetadataBuilder builder = TorchScriptMetadata.builder()
                 .format(TorchScriptFormat.SAFETENSORS)
-                .tensors(tensors)
-                .rawMetadata(header.getMetadata());
+                .tensors(tensors != null ? tensors : new ArrayList<>())
+                .rawMetadata(header != null && header.getMetadata() != null ? header.getMetadata() : new HashMap<>());
 
-        // Analyze tensors to infer architecture
-        analyzeArchitecture(builder, tensors);
+        analyzeArchitecture(builder, tensors != null ? tensors : new ArrayList<>());
 
         return builder.build();
     }
@@ -135,42 +134,88 @@ public class TorchScriptMetadata {
         int linearLayers = 0;
         int inputChannels = 3;
         int numClasses = 0;
-        String architecture = "unknown";
+
+        boolean hasResNetStem = false;
+        boolean hasResNetLayer1 = false;
+        boolean hasResNetLayer2 = false;
+        boolean hasResNetConv3 = false;
+        boolean hasFeatures = false;
+        boolean hasClassifier = false;
+        boolean hasVggBatchNorm = false;
+        boolean hasEfficientNet = false;
 
         for (TorchScriptTensorInfo tensor : tensors) {
+            if (tensor == null || tensor.getName() == null) {
+                continue;
+            }
             String name = tensor.getName().toLowerCase();
             long[] shape = tensor.getShape();
 
-            // Count layer types
-            if (name.contains("conv") && name.endsWith(".weight")) {
+            // Count conv weight layers
+            boolean is4dWeight = shape != null && shape.length == 4 && name.endsWith(".weight");
+            if ((name.contains("conv") && name.endsWith(".weight")) || is4dWeight) {
                 convLayers++;
-                // First conv layer input channels
-                if (convLayers == 1 && shape.length == 4) {
-                    inputChannels = (int) shape[1]; // PyTorch: [out, in, H, W]
+                if (convLayers == 1 && shape != null && shape.length == 4) {
+                    inputChannels = (int) shape[1]; // PyTorch: [out, in, kH, kW]
                 }
             }
-            if ((name.contains("fc") || name.contains("linear") || name.contains("classifier"))
-                    && name.endsWith(".weight")) {
+
+            // Count linear weight layers
+            boolean is2dWeight = shape != null && shape.length == 2 && name.endsWith(".weight");
+            if (((name.contains("fc") || name.contains("linear") || name.contains("classifier"))
+                    && name.endsWith(".weight")) || is2dWeight) {
                 linearLayers++;
-                // Last linear layer for num classes
-                if (shape.length == 2) {
+                if (shape != null && shape.length == 2) {
                     numClasses = (int) shape[0]; // PyTorch: [out, in]
                 }
             }
 
-            // Detect architecture from naming patterns
-            if (architecture.equals("unknown")) {
-                if (name.contains("layer1") || name.contains("layer2") ||
-                        name.contains("downsample") || name.contains("bottleneck")) {
-                    architecture = "resnet";
-                } else if (name.contains("features.") && name.contains("classifier.")) {
-                    if (convLayers <= 19) {
-                        architecture = "vgg";
-                    }
-                } else if (name.contains("_blocks.") || name.contains("_bn") ||
-                        name.contains("_se_")) {
-                    architecture = "efficientnet";
+            // Collect architecture signals across ALL tensors
+            if (name.equals("conv1.weight") || name.endsWith(".conv1.weight")) {
+                hasResNetStem = true;
+            }
+            if (name.startsWith("layer1.") || name.contains(".layer1.")) {
+                hasResNetLayer1 = true;
+            }
+            if (name.startsWith("layer2.") || name.contains(".layer2.")) {
+                hasResNetLayer2 = true;
+            }
+            if (name.contains("conv3.weight")) {
+                hasResNetConv3 = true;
+            }
+            if (name.startsWith("features.")) {
+                hasFeatures = true;
+                if (name.contains("running_mean") || name.contains("running_var")) {
+                    hasVggBatchNorm = true;
                 }
+            }
+            if (name.startsWith("classifier.")) {
+                hasClassifier = true;
+            }
+            if (name.contains("_blocks.") || name.contains("_conv_stem") || name.contains("_se_reduce")) {
+                hasEfficientNet = true;
+            }
+        }
+
+        String architecture = "unknown";
+        if (hasEfficientNet) {
+            architecture = "efficientnet";
+        } else if (hasFeatures && hasClassifier) {
+            String suffix = hasVggBatchNorm ? "_bn" : "";
+            if (convLayers <= 8) {
+                architecture = "vgg11" + suffix;
+            } else if (convLayers <= 10) {
+                architecture = "vgg13" + suffix;
+            } else if (convLayers <= 13) {
+                architecture = "vgg16" + suffix;
+            } else {
+                architecture = "vgg19" + suffix;
+            }
+        } else if (hasResNetStem && (hasResNetLayer1 || hasResNetLayer2)) {
+            if (hasResNetConv3) {
+                architecture = convLayers > 120 ? "resnet152" : (convLayers > 70 ? "resnet101" : "resnet50");
+            } else {
+                architecture = convLayers > 25 ? "resnet34" : "resnet18";
             }
         }
 
@@ -231,8 +276,11 @@ public class TorchScriptMetadata {
      * @return tensor info or null
      */
     public TorchScriptTensorInfo getTensor(String name) {
+        if (name == null) {
+            return null;
+        }
         for (TorchScriptTensorInfo tensor : tensors) {
-            if (tensor.getName().equals(name)) {
+            if (name.equals(tensor.getName())) {
                 return tensor;
             }
         }

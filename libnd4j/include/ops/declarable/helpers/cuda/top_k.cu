@@ -700,25 +700,26 @@ SD_KERNEL __launch_bounds__(32, 8) static void topKSmallWarpRowsCuda(
   }
 }
 
-// Fast 4-pass 8-bit 32-bit-key parallel shared-memory radix select for unsorted float top-K.
-// Replaces 5-pass 64-bit atomic histograms + 1,280 serial thread-0 bucket scans + 6 global passes
-// in topKRowsCuda (6-8x faster on Qwen4 QSA maxKv=12288 N=3072 k=512, and scales to arbitrary N).
-// When cacheKeysInSmem is true (tadLength <= 8192), caches all uint32_t keys in dynamic shared
-// memory so global x is read once during select; preserves exact topKKey NaN/-0/+0 and lower-index
-// ascending-order tie-breaking.
-template <typename Y>
-SD_KERNEL __launch_bounds__(256, 4) static void topKRadixF32UnsortedCuda(
+// Fast 3-pass (11+11+10-bit) fused single-block shared-memory radix select for unsorted float/bfloat16/float16 top-K
+// (llama.cpp PR #36394). Uses 8 KiB static SMEM histogram (2048/2048/1024 bins), aligned 128-bit vectorized loads
+// on contiguous rows, parallel warp-shuffle suffix scan, and exact-bin early exit (skipping lower passes when
+// count == nextRem, including single-element buckets). When cacheKeysInSmem is true (tadLength <= 4096), caches all
+// uint32_t keys in dynamic SMEM; preserves exact topKKey NaN/-0/+0 and lower-index ascending-order tie-breaking.
+template <typename X, typename Y>
+SD_KERNEL __launch_bounds__(256, 4) static void topKRadix3PassUnsortedCuda(
     const void* vx, const LongType* xTadShapeInfo, const LongType* xTadOffsets,
     void* vi, const LongType* iTadShapeInfo, const LongType* iTadOffsets,
     void* vz, const LongType* zTadShapeInfo, const LongType* zTadOffsets,
     const LongType tadLength, const LongType numTads, const LongType k,
     const bool cacheKeysInSmem) {
   extern __shared__ uint32_t sKeys[];
-  __shared__ uint32_t sHist[256];
+  __shared__ uint32_t sHist[2048];
   __shared__ uint32_t sWarpSums[8];
   __shared__ uint32_t sPrefix;
   __shared__ uint32_t sRemaining;
   __shared__ uint32_t sNeedEqual;
+  __shared__ uint32_t sThrMask;
+  __shared__ uint32_t sEarlyExit;
   __shared__ LongType sWarpTotalsEq[9];
   __shared__ LongType sWarpTotalsSel[9];
 
@@ -739,94 +740,176 @@ SD_KERNEL __launch_bounds__(256, 4) static void topKRadixF32UnsortedCuda(
   const unsigned int warp = static_cast<unsigned int>(tid >> 5);
   const unsigned int lane = static_cast<unsigned int>(tid & 31);
 
+  constexpr int kShifts[3] = {21, 10, 0};
+  constexpr int kNumBins[3] = {2048, 2048, 1024};
+  constexpr uint32_t kBinMasks[3] = {0x7FFu, 0x7FFu, 0x3FFu};
+  constexpr uint32_t kPrefixMasks[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
+
   for (LongType row = blockIdx.x; row < numTads; row += gridDim.x) {
-    const float* x = reinterpret_cast<const float*>(vx) + (xTadOffsets != nullptr ? xTadOffsets[row] : 0);
+    const X* x = reinterpret_cast<const X*>(vx) + (xTadOffsets != nullptr ? xTadOffsets[row] : 0);
     Y* outIndices = reinterpret_cast<Y*>(vi) + (iTadOffsets != nullptr ? iTadOffsets[row] : 0);
-    float* outValues = reinterpret_cast<float*>(vz) + (zTadOffsets != nullptr ? zTadOffsets[row] : 0);
+    X* outValues = reinterpret_cast<X*>(vz) + (zTadOffsets != nullptr ? zTadOffsets[row] : 0);
+    const bool xAligned16 = xContig && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0u);
 
     if (cacheKeysInSmem) {
       for (LongType e = tid; e < tadLength; e += 256) {
-        const float v = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
-        sKeys[e] = topKKey32(v);
+        const X v = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
+        sKeys[e] = TopKFastKey<X>::encode(v);
       }
     }
     if (tid == 0) {
       sPrefix = 0u;
       sRemaining = static_cast<uint32_t>(k);
       sNeedEqual = 0u;
+      sThrMask = 0xFFFFFFFFu;
+      sEarlyExit = 0u;
     }
 
     #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-      const int shift = 24 - pass * 8;
-      sHist[tid] = 0u;
+    for (int pass = 0; pass < 3; ++pass) {
+      const int shift = kShifts[pass];
+      const int numBins = kNumBins[pass];
+      const uint32_t binMask = kBinMasks[pass];
+      const uint32_t prefixMask = kPrefixMasks[pass];
+
+      for (int b = tid; b < numBins; b += 256) {
+        sHist[b] = 0u;
+      }
       __syncthreads();
 
       const uint32_t prefix = sPrefix;
-      const uint32_t prefixMask = (pass == 0) ? 0u : (~0u << (shift + 8));
-      for (LongType e = tid; e < tadLength; e += 256) {
-        const uint32_t key =
-            cacheKeysInSmem ? sKeys[e] : topKKey32(xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)]);
-        if ((key & prefixMask) == prefix) {
-          atomicAdd(&sHist[(key >> shift) & 0xFFu], 1u);
+      if (cacheKeysInSmem) {
+        for (LongType e = tid; e < tadLength; e += 256) {
+          const uint32_t key = sKeys[e];
+          if ((key & prefixMask) == prefix) {
+            atomicAdd(&sHist[(key >> shift) & binMask], 1u);
+          }
         }
-      }
-      __syncthreads();
-
-      // Parallel descending-bin prefix sum (tid 0 -> bin 255, tid 255 -> bin 0).
-      const uint32_t count = sHist[255 - tid];
-      uint32_t val = count;
-      #pragma unroll
-      for (int d = 1; d < 32; d <<= 1) {
-        const uint32_t u = __shfl_up_sync(0xffffffffu, val, d);
-        if (lane >= static_cast<unsigned int>(d)) val += u;
-      }
-      if (lane == 31u) sWarpSums[warp] = val;
-      __syncthreads();
-
-      if (warp == 0u) {
-        uint32_t ws = (lane < 8u) ? sWarpSums[lane] : 0u;
-        #pragma unroll
-        for (int d = 1; d < 8; d <<= 1) {
-          const uint32_t u = __shfl_up_sync(0xffffffffu, ws, d);
-          if (lane >= static_cast<unsigned int>(d)) ws += u;
-        }
-        if (lane < 8u) sWarpSums[lane] = ws;
-      }
-      __syncthreads();
-
-      const uint32_t warpOff = (warp == 0u) ? 0u : sWarpSums[warp - 1u];
-      const uint32_t incl = warpOff + val;
-      const uint32_t excl = incl - count;
-      const uint32_t rem = sRemaining;
-      if (excl < rem && incl >= rem) {
-        const uint32_t winBin = static_cast<uint32_t>(255 - tid);
-        sPrefix = prefix | (winBin << shift);
-        const uint32_t nextRem = rem - excl;
-        if (pass == 3) {
-          sNeedEqual = nextRem;
+      } else if constexpr (std::is_same<X, float>::value) {
+        if (xAligned16) {
+          const LongType vecLen = tadLength >> 2;
+          const float4* x4 = reinterpret_cast<const float4*>(x);
+          for (LongType v = tid; v < vecLen; v += 256) {
+            const float4 f = x4[v];
+            const uint32_t k0 = topKKey32(f.x);
+            const uint32_t k1 = topKKey32(f.y);
+            const uint32_t k2 = topKKey32(f.z);
+            const uint32_t k3 = topKKey32(f.w);
+            if ((k0 & prefixMask) == prefix) atomicAdd(&sHist[(k0 >> shift) & binMask], 1u);
+            if ((k1 & prefixMask) == prefix) atomicAdd(&sHist[(k1 >> shift) & binMask], 1u);
+            if ((k2 & prefixMask) == prefix) atomicAdd(&sHist[(k2 >> shift) & binMask], 1u);
+            if ((k3 & prefixMask) == prefix) atomicAdd(&sHist[(k3 >> shift) & binMask], 1u);
+          }
+          for (LongType e = (vecLen << 2) + tid; e < tadLength; e += 256) {
+            const uint32_t key = topKKey32(x[e]);
+            if ((key & prefixMask) == prefix) atomicAdd(&sHist[(key >> shift) & binMask], 1u);
+          }
         } else {
-          sRemaining = nextRem;
+          for (LongType e = tid; e < tadLength; e += 256) {
+            const uint32_t key = topKKey32(xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)]);
+            if ((key & prefixMask) == prefix) atomicAdd(&sHist[(key >> shift) & binMask], 1u);
+          }
         }
+      } else {
+        if (xAligned16) {
+          const LongType vecLen = tadLength >> 3;
+          const uint4* x8 = reinterpret_cast<const uint4*>(x);
+          for (LongType v = tid; v < vecLen; v += 256) {
+            const uint4 raw = x8[v];
+            const X* p = reinterpret_cast<const X*>(&raw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const uint32_t key = TopKFastKey<X>::encode(p[j]);
+              if ((key & prefixMask) == prefix) atomicAdd(&sHist[(key >> shift) & binMask], 1u);
+            }
+          }
+          for (LongType e = (vecLen << 3) + tid; e < tadLength; e += 256) {
+            const uint32_t key = TopKFastKey<X>::encode(x[e]);
+            if ((key & prefixMask) == prefix) atomicAdd(&sHist[(key >> shift) & binMask], 1u);
+          }
+        } else {
+          for (LongType e = tid; e < tadLength; e += 256) {
+            const uint32_t key = TopKFastKey<X>::encode(xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)]);
+            if ((key & prefixMask) == prefix) atomicAdd(&sHist[(key >> shift) & binMask], 1u);
+          }
+        }
+      }
+      __syncthreads();
+
+      // Parallel descending-bin suffix scan over 2048 or 1024 bins in 256-bin chunks.
+      uint32_t chunkBase = 0u;
+      const uint32_t rem = sRemaining;
+      const int numChunks = numBins >> 8;
+      for (int ch = 0; ch < numChunks; ++ch) {
+        const int binIdx = (numBins - 1) - (ch * 256 + tid);
+        const uint32_t count = sHist[binIdx];
+        uint32_t val = count;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+          const uint32_t u = __shfl_up_sync(0xffffffffu, val, d);
+          if (lane >= static_cast<unsigned int>(d)) val += u;
+        }
+        if (lane == 31u) sWarpSums[warp] = val;
+        __syncthreads();
+
+        if (warp == 0u) {
+          uint32_t ws = (lane < 8u) ? sWarpSums[lane] : 0u;
+          #pragma unroll
+          for (int d = 1; d < 8; d <<= 1) {
+            const uint32_t u = __shfl_up_sync(0xffffffffu, ws, d);
+            if (lane >= static_cast<unsigned int>(d)) ws += u;
+          }
+          if (lane < 8u) sWarpSums[lane] = ws;
+        }
+        __syncthreads();
+
+        const uint32_t chunkTotal = sWarpSums[7];
+        if (chunkBase + chunkTotal >= rem) {
+          const uint32_t warpOff = (warp == 0u) ? 0u : sWarpSums[warp - 1u];
+          const uint32_t incl = chunkBase + warpOff + val;
+          const uint32_t excl = incl - count;
+          if (excl < rem && incl >= rem) {
+            const uint32_t winBin = static_cast<uint32_t>(binIdx);
+            sPrefix = prefix | (winBin << shift);
+            const uint32_t nextRem = rem - excl;
+            if (pass == 2) {
+              sNeedEqual = nextRem;
+            } else if (count == nextRem) {
+              // Exact-bin early exit: every element in this bucket belongs to top-K regardless of lower bits.
+              sNeedEqual = nextRem;
+              sThrMask = ~0u << shift;
+              sEarlyExit = 1u;
+            } else {
+              sRemaining = nextRem;
+            }
+          }
+          break;
+        }
+        chunkBase += chunkTotal;
+        __syncthreads();
+      }
+      __syncthreads();
+      if (sEarlyExit != 0u) {
+        break;
       }
     }
-    __syncthreads();
 
     const uint32_t thr = sPrefix;
+    const uint32_t thrMask = sThrMask;
     const LongType needEq = static_cast<LongType>(sNeedEqual);
     LongType selectedBase = 0;
     LongType equalSeen = 0;
     for (LongType base = 0; base < tadLength; base += 256) {
       const LongType e = base + tid;
       const bool present = e < tadLength;
-      float val = 0.0f;
+      X val = static_cast<X>(0);
       uint32_t ke = 0u;
       if (present) {
         if (cacheKeysInSmem) {
-          ke = sKeys[e];
+          ke = sKeys[e] & thrMask;
         } else {
           val = xContig ? x[e] : x[topKOffset(e, xRank, xShape, xStride)];
-          ke = topKKey32(val);
+          ke = TopKFastKey<X>::encode(val) & thrMask;
         }
       }
       const bool isEq = present && (ke == thr);
@@ -865,6 +948,26 @@ struct TopKRadixF32Launcher {
   }
 };
 
+template <typename X, typename Y>
+static bool launchTopKRadix3Pass_(cudaStream_t* stream, LongType blocks,
+                                  const void* vx, const LongType* xTadShapeInfo,
+                                  const LongType* xTadOffsets, void* vi,
+                                  const LongType* iTadShapeInfo, const LongType* iTadOffsets,
+                                  void* vz, const LongType* zTadShapeInfo,
+                                  const LongType* zTadOffsets, LongType tadLength,
+                                  LongType numTads, LongType k) {
+  if (tadLength <= 512 || tadLength > 0x7FFFFFFFLL) return false;
+  const bool cacheKeysInSmem = (tadLength <= 4096);
+  const size_t smemBytes = cacheKeysInSmem ? static_cast<size_t>(tadLength) * sizeof(uint32_t) : 0u;
+  topKRadix3PassUnsortedCuda<X, Y><<<static_cast<unsigned int>(blocks), 256u, smemBytes, *stream>>>(
+      vx, xTadShapeInfo, xTadOffsets, vi, iTadShapeInfo, iTadOffsets,
+      vz, zTadShapeInfo, zTadOffsets, tadLength, numTads, k, cacheKeysInSmem);
+  if (!DebugHelper::streamIsBeingCaptured(stream)) {
+    DebugHelper::checkGlobalErrorCode("topKRadix3PassUnsortedCuda failed");
+  }
+  return true;
+}
+
 template <typename Y>
 struct TopKRadixF32Launcher<float, Y> {
   static bool launch(cudaStream_t* stream, LongType blocks,
@@ -874,16 +977,42 @@ struct TopKRadixF32Launcher<float, Y> {
                      void* vz, const LongType* zTadShapeInfo,
                      const LongType* zTadOffsets, LongType tadLength,
                      LongType numTads, LongType k) {
-    if (tadLength <= 512 || tadLength > 0x7FFFFFFFLL) return false;
-    const bool cacheKeysInSmem = (tadLength <= 8192);
-    const size_t smemBytes = cacheKeysInSmem ? static_cast<size_t>(tadLength) * sizeof(uint32_t) : 0u;
-    topKRadixF32UnsortedCuda<Y><<<static_cast<unsigned int>(blocks), 256u, smemBytes, *stream>>>(
-        vx, xTadShapeInfo, xTadOffsets, vi, iTadShapeInfo, iTadOffsets,
-        vz, zTadShapeInfo, zTadOffsets, tadLength, numTads, k, cacheKeysInSmem);
-    if (!DebugHelper::streamIsBeingCaptured(stream)) {
-      DebugHelper::checkGlobalErrorCode("topKRadixF32UnsortedCuda failed");
-    }
-    return true;
+    return launchTopKRadix3Pass_<float, Y>(stream, blocks, vx, xTadShapeInfo, xTadOffsets,
+                                           vi, iTadShapeInfo, iTadOffsets,
+                                           vz, zTadShapeInfo, zTadOffsets,
+                                           tadLength, numTads, k);
+  }
+};
+
+template <typename Y>
+struct TopKRadixF32Launcher<bfloat16, Y> {
+  static bool launch(cudaStream_t* stream, LongType blocks,
+                     const void* vx, const LongType* xTadShapeInfo,
+                     const LongType* xTadOffsets, void* vi,
+                     const LongType* iTadShapeInfo, const LongType* iTadOffsets,
+                     void* vz, const LongType* zTadShapeInfo,
+                     const LongType* zTadOffsets, LongType tadLength,
+                     LongType numTads, LongType k) {
+    return launchTopKRadix3Pass_<bfloat16, Y>(stream, blocks, vx, xTadShapeInfo, xTadOffsets,
+                                              vi, iTadShapeInfo, iTadOffsets,
+                                              vz, zTadShapeInfo, zTadOffsets,
+                                              tadLength, numTads, k);
+  }
+};
+
+template <typename Y>
+struct TopKRadixF32Launcher<float16, Y> {
+  static bool launch(cudaStream_t* stream, LongType blocks,
+                     const void* vx, const LongType* xTadShapeInfo,
+                     const LongType* xTadOffsets, void* vi,
+                     const LongType* iTadShapeInfo, const LongType* iTadOffsets,
+                     void* vz, const LongType* zTadShapeInfo,
+                     const LongType* zTadOffsets, LongType tadLength,
+                     LongType numTads, LongType k) {
+    return launchTopKRadix3Pass_<float16, Y>(stream, blocks, vx, xTadShapeInfo, xTadOffsets,
+                                             vi, iTadShapeInfo, iTadOffsets,
+                                             vz, zTadShapeInfo, zTadOffsets,
+                                             tadLength, numTads, k);
   }
 };
 

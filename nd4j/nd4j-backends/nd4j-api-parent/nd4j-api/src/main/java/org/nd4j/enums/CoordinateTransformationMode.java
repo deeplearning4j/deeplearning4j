@@ -27,11 +27,13 @@ package org.nd4j.enums;
  * ASYMMETRIC original = resized / scale
  * HALF_PIXEL original = (resized + 0.5) / scale - 0.5
  * HALF_PIXEL_NN original = (resized + 0.5) / scale  It is used to retain old behaviour in ResizeNearest
+ * PYTORCH_HALF_PIXEL original = length_resized > 1 ? (resized + 0.5) / scale - 0.5 : 0
  */
 public enum CoordinateTransformationMode {
     ASYMMETRIC(0),
     HALF_PIXEL(1),
-    HALF_PIXEL_NN(2);
+    HALF_PIXEL_NN(2),
+    PYTORCH_HALF_PIXEL(3);
     private final int index;
     CoordinateTransformationMode(int index) { this.index = index; }
     public int getIndex() { return index; }

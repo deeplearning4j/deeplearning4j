@@ -36,7 +36,39 @@
 namespace sd {
 namespace graph {
 
-static constexpr int MAX_FUSED_CHAIN = 8;  // Max ops in a fused elementwise chain
+static constexpr int MAX_FUSED_CHAIN = 8;      // Max ops in a fused elementwise chain
+static constexpr int MAX_PARALLEL_MATMUL = 8;  // Max horizontal matmuls in one combined GEMM group
+
+/**
+ * Horizontal parallel MatMul fusion metadata (TVM PRs #21313, #21407, #21408).
+ *
+ * Groups 2..MAX_PARALLEL_MATMUL cycle-safe dense 2-input matmuls sharing the
+ * same left operand into one horizontal GEMM `X @ concat(W_0..W_{k-1})`.
+ * When `trailingConcatSlot >= 0`, that downstream concat reuses the merged
+ * output directly without a copy; when `elideBranchOutputs` is also true, no
+ * per-branch split copies are emitted.
+ */
+struct ParallelMatmulInfo {
+  bool isHead = false;
+  bool isMember = false;          // Non-head matmul member OR absorbed trailing concat slot
+  bool isAbsorbedConcat = false;  // True only on the absorbed trailing concat slot
+  int headSlot = -1;
+  int numMembers = 0;             // Number of matmuls in column order (2..MAX_PARALLEL_MATMUL)
+  int memberSlots[MAX_PARALLEL_MATMUL] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  int trailingConcatSlot = -1;
+  bool elideBranchOutputs = false;
+
+  void clear() {
+    isHead = false;
+    isMember = false;
+    isAbsorbedConcat = false;
+    headSlot = -1;
+    numMembers = 0;
+    trailingConcatSlot = -1;
+    elideBranchOutputs = false;
+    for (int i = 0; i < MAX_PARALLEL_MATMUL; ++i) memberSlots[i] = -1;
+  }
+};
 
 /**
  * Execution flags and fusion metadata.
@@ -96,6 +128,9 @@ struct SlotFlags {
    * be promoted later when replay first observes that its internal producer has
    * a dynamic extent. It is never cleared.
    */
+  // Horizontal parallel MatMul group metadata (FusionPass Pass 5d).
+  ParallelMatmulInfo parallelMatmul;
+
   bool isDynamicShape = false;
 };
 

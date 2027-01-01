@@ -1862,6 +1862,12 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   for (int i = 0; i < numRequestedOutputs; ++i) {
     if (!delivered(i)) continue;
     const int slot = requestedOutputSlotIndices_[i];
+    if (slot >= 0 && slot < totalOutputSlots_ &&
+        hasControlFlow_ && slotIsDead_ != nullptr &&
+        slot < slotIsDeadSize_ && slotIsDead_[slot]) {
+      requestedOutputs[i] = nullptr;
+      continue;
+    }
     if (slot < 0 || slot >= totalOutputSlots_ || outputSlots_[slot] == nullptr) {
       DSP_DIAG(EXECUTE,
                "FROZEN_FAST_PATH: required output unpublished index=%d slot=%d",

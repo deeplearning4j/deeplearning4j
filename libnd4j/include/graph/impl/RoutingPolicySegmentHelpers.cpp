@@ -23,6 +23,7 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/GraphBackend.h>
 #include <graph/NativeDynamicShapePlan.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/kernelspec/RoutingIdentityKeys.h>
 #include <ops/declarable/DeclarableOp.h>
 #include <system/config/RoutingPolicy.h>
@@ -58,13 +59,57 @@ std::vector<std::string> slotIdentityKeys(const NativeSlot& slot) {
 // (lock-free fast path -- buildSegments() calls these functions once per slot per build, so an
 // unconfigured registry must stay cheap and must not derive a key).
 sd::config::RoutingDecision resolveDecision(const NativeSlot& slot, DataType representativeDtype) {
-  if (!sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE))
-    return sd::config::RoutingDecision{};
+  const bool hasEnvRules = sd::config::RoutingPolicy::getInstance().hasRules(sd::config::RoutingLevel::DSP_GRAPH_LANE);
+  const bool hasTunings = kernelspec::hasActiveKernelTunings();
+  if (!hasEnvRules && !hasTunings) return sd::config::RoutingDecision{};
+
   const std::string dtype = sd::execution::dtypeToken(representativeDtype);
-  for (const std::string& key : slotIdentityKeys(slot)) {
-    sd::config::RoutingDecision decision = sd::config::RoutingPolicy::getInstance().resolve(
-        sd::config::RoutingLevel::DSP_GRAPH_LANE, key, dtype, sd::execution::currentArtifactDeviceProfileName());
-    if (decision.hasRule) return decision;
+  const std::string deviceProfileName = sd::execution::currentArtifactDeviceProfileName();
+  if (hasEnvRules) {
+    for (const std::string& key : slotIdentityKeys(slot)) {
+      sd::config::RoutingDecision decision = sd::config::RoutingPolicy::getInstance().resolve(
+          sd::config::RoutingLevel::DSP_GRAPH_LANE, key, dtype, deviceProfileName);
+      if (decision.hasRule) return decision;
+    }
+  }
+  if (hasTunings) {
+    kernelspec::KernelTuningQuery q;
+#if defined(SD_CUDA)
+    q.backend = "cuda";
+#elif defined(SD_VULKAN)
+    q.backend = "vulkan";
+#else
+    q.backend = "cpu";
+#endif
+    q.deviceName = deviceProfileName;
+    if (slot.ident.op != nullptr && slot.ident.op->getOpName() != nullptr) {
+      q.opName = *slot.ident.op->getOpName();
+    } else {
+      q.opName = slot.ident.opName;
+    }
+    q.dtype = dtype;
+    if (!slot.shapeCache.cachedOutputShapes.empty() && slot.shapeCache.cachedOutputShapes[0] != nullptr) {
+      const LongType* si = slot.shapeCache.cachedOutputShapes[0];
+      const int rank = shape::rank(si);
+      q.numel = shape::length(si);
+      if (rank >= 1) {
+        q.cols = shape::sizeAt(si, rank - 1);
+        q.rows = q.cols > 0 ? (q.numel / q.cols) : 0;
+      }
+    }
+    const kernelspec::ResolvedKernelTuning tuned = kernelspec::resolveKernelTuning(q);
+    if (tuned.matched && !tuned.config.lanes.empty()) {
+      sd::config::RoutingDecision decision;
+      decision.hasRule = true;
+      decision.choices = tuned.config.lanes;
+      std::string ids;
+      for (size_t i = 0; i < tuned.matchedRuleIds.size(); ++i) {
+        if (i > 0) ids += ',';
+        ids += tuned.matchedRuleIds[i];
+      }
+      decision.ruleText = "tuning:" + ids;
+      return decision;
+    }
   }
   return sd::config::RoutingDecision{};
 }

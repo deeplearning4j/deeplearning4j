@@ -150,4 +150,10 @@ public final class OpTraits {
     public static boolean has(String opName, long traits) {
         return (of(opName) & traits) == traits;
     }
+
+    /** Clears cached op names and trait masks after runtime side-loading or unloading of custom ops. */
+    public static void refresh() {
+        registeredNames = null;
+        TRAITS.clear();
+    }
 }

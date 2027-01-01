@@ -24,6 +24,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.torchscript.TorchScriptImportException;
 
 import java.io.Closeable;
+import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -50,7 +51,6 @@ public class SafetensorsReader implements Closeable {
     private final File file;
     private final RandomAccessFile raf;
     private final FileChannel channel;
-    private MappedByteBuffer dataBuffer;
 
     private SafetensorsHeader header;
     private long headerSize;
@@ -80,26 +80,28 @@ public class SafetensorsReader implements Closeable {
         }
 
         try {
+            long fileLength = file.length();
+            if (fileLength < 8) {
+                throw new TorchScriptImportException("File too small to be a Safetensors file: " + fileLength);
+            }
+
             // Read header size (8 bytes, little-endian u64)
-            ByteBuffer sizeBuffer = ByteBuffer.allocate(8);
-            sizeBuffer.order(ByteOrder.LITTLE_ENDIAN);
-            channel.position(0);
-            channel.read(sizeBuffer);
+            ByteBuffer sizeBuffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(sizeBuffer, 0);
             sizeBuffer.flip();
             headerSize = sizeBuffer.getLong();
 
             log.debug("Header size: {} bytes", headerSize);
 
-            // Validate header size
-            if (headerSize <= 0 || headerSize > file.length() - 8) {
+            // Validate header size (overflow-safe)
+            if (headerSize <= 0 || headerSize > Integer.MAX_VALUE || headerSize > fileLength - 8) {
                 throw new TorchScriptImportException(
-                        "Invalid header size: " + headerSize + " (file size: " + file.length() + ")");
+                        "Invalid header size: " + headerSize + " (file size: " + fileLength + ")");
             }
 
-            // Read header JSON
+            // Read header JSON completely
             ByteBuffer headerBuffer = ByteBuffer.allocate((int) headerSize);
-            channel.position(8);
-            channel.read(headerBuffer);
+            readFully(headerBuffer, 8);
             headerBuffer.flip();
             String headerJson = StandardCharsets.UTF_8.decode(headerBuffer).toString();
 
@@ -143,27 +145,23 @@ public class SafetensorsReader implements Closeable {
     public byte[] readTensorData(TorchScriptTensorInfo tensorInfo) throws IOException {
         long offset = tensorInfo.getDataOffset();
         long size = tensorInfo.getDataSize();
+        long fileLength = file.length();
 
         log.debug("Reading tensor {} at offset {} with size {}", tensorInfo.getName(), offset, size);
 
-        // Validate
-        if (offset < dataOffset || offset + size > file.length()) {
+        // Overflow-safe validation
+        if (size < 0 || size > Integer.MAX_VALUE || offset < dataOffset || size > fileLength - offset) {
             throw new IOException("Invalid tensor data range: offset=" + offset +
-                    ", size=" + size + ", file length=" + file.length());
+                    ", size=" + size + ", file length=" + fileLength);
         }
 
-        // Read data
-        ByteBuffer buffer = ByteBuffer.allocate((int) size);
-        channel.position(offset);
-        int bytesRead = channel.read(buffer);
-
-        if (bytesRead != size) {
-            throw new IOException("Expected to read " + size + " bytes but got " + bytesRead);
+        if (size == 0) {
+            return new byte[0];
         }
 
-        buffer.flip();
         byte[] data = new byte[(int) size];
-        buffer.get(data);
+        ByteBuffer buffer = ByteBuffer.wrap(data);
+        readFully(buffer, offset);
         return data;
     }
 
@@ -177,12 +175,18 @@ public class SafetensorsReader implements Closeable {
     public MappedByteBuffer mapTensorData(TorchScriptTensorInfo tensorInfo) throws IOException {
         long offset = tensorInfo.getDataOffset();
         long size = tensorInfo.getDataSize();
+        long fileLength = file.length();
+
+        if (size < 0 || size > Integer.MAX_VALUE || offset < dataOffset || size > fileLength - offset) {
+            throw new IOException("Invalid tensor map range: offset=" + offset +
+                    ", size=" + size + ", file length=" + fileLength);
+        }
 
         return channel.map(FileChannel.MapMode.READ_ONLY, offset, size);
     }
 
     /**
-     * Get metadata for the model.
+     * Get metadata for the model, including analyzed architecture and layer counts.
      *
      * @return model metadata
      * @throws TorchScriptImportException if header not read
@@ -193,12 +197,7 @@ public class SafetensorsReader implements Closeable {
         }
 
         List<TorchScriptTensorInfo> tensors = readTensorInfos();
-
-        return TorchScriptMetadata.builder()
-                .format(TorchScriptFormat.SAFETENSORS)
-                .tensors(tensors)
-                .rawMetadata(header.getMetadata())
-                .build();
+        return TorchScriptMetadata.fromSafetensors(header, tensors);
     }
 
     /**
@@ -219,12 +218,19 @@ public class SafetensorsReader implements Closeable {
         return file;
     }
 
+    private void readFully(ByteBuffer buffer, long startPosition) throws IOException {
+        long pos = startPosition;
+        while (buffer.hasRemaining()) {
+            int n = channel.read(buffer, pos);
+            if (n < 0) {
+                throw new EOFException("Unexpected EOF reading Safetensors at position " + pos);
+            }
+            pos += n;
+        }
+    }
+
     @Override
     public void close() throws IOException {
-        if (dataBuffer != null) {
-            // MappedByteBuffer doesn't have explicit close, relies on GC
-            dataBuffer = null;
-        }
         if (channel != null) {
             channel.close();
         }

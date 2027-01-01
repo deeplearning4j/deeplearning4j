@@ -160,7 +160,8 @@ inline bool dpaV2KvQuantFormatKnown(LongType format) {
   return format == static_cast<LongType>(KVQuantFormat::INT8) ||
          format == static_cast<LongType>(KVQuantFormat::FP8_E4M3) ||
          format == static_cast<LongType>(KVQuantFormat::FP8_E5M2) ||
-         format == static_cast<LongType>(KVQuantFormat::INT4);
+         format == static_cast<LongType>(KVQuantFormat::INT4) ||
+         format == static_cast<LongType>(KVQuantFormat::NVFP4);
 }
 
 /**

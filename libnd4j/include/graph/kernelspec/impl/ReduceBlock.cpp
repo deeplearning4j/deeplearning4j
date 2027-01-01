@@ -16,6 +16,7 @@
  * SPDX-License-Identifier: Apache-2.0
  ******************************************************************************/
 
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/kernelspec/ReduceBlock.h>
 #include <graph/kernelspec/RuntimeOracles.h>
 #include <graph/kernelspec/StageSchedule.h>
@@ -138,6 +139,25 @@ ReduceBlock resolveReduceBlock(const ReduceBlockSpec& spec, LongType length, Red
   for (const ReduceBlockTier& t : spec.tiers)
     if (length >= t.fromLength) tier = &t;
   int threads = tierThreads(*tier, spec);
+  int tunedMaxBlocks = 0;
+  if (hasActiveKernelTunings()) {
+    KernelTuningQuery tq;
+    tq.category = "REDUCTION";
+    tq.cols = length;
+    const ResolvedKernelTuning tr = resolveKernelTuning(tq);
+    if (tr.matched) {
+      if (tr.config.reduceThreads > 0) {
+        int cand = tr.config.reduceThreads;
+        if (spec.group > 0) {
+          cand = ((cand + spec.group - 1) / spec.group) * spec.group;
+        }
+        threads = cand;
+      }
+      if (tr.config.reduceMaxBlocks > 0) {
+        tunedMaxBlocks = tr.config.reduceMaxBlocks;
+      }
+    }
+  }
   if (spec.maxThreads > 0 && threads > spec.maxThreads) threads = spec.maxThreads;
   if (spec.fitRow && length < threads) {
     const LongType groups = (length + spec.group - 1) / spec.group;
@@ -179,6 +199,7 @@ ReduceBlock resolveReduceBlock(const ReduceBlockSpec& spec, LongType length, Red
         maxBlocks = static_cast<int>(value);
       }
     }
+    if (tunedMaxBlocks > 0) maxBlocks = tunedMaxBlocks;
     if (maxBlocks > 1 && length > threads)
       block.blocks = static_cast<int>(std::min<LongType>((length + threads - 1) / threads, maxBlocks));
   }

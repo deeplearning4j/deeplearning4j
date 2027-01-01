@@ -320,6 +320,10 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
     int slotIdx = requestedOutputSlotIndices_[i];
     if (deliverOutputs != nullptr && !(*deliverOutputs)[i]) {
       requestedOutputs[i] = nullptr;
+    } else if (slotIdx >= 0 && slotIdx < totalOutputSlots_ &&
+               hasControlFlow_ && slotIsDead_ != nullptr &&
+               slotIdx < slotIsDeadSize_ && slotIsDead_[slotIdx]) {
+      requestedOutputs[i] = nullptr;
     } else if (slotIdx >= 0 && slotIdx < totalOutputSlots_) {
       requestedOutputs[i] = outputSlots_[slotIdx];
     } else {

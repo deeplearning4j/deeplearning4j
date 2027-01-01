@@ -404,9 +404,113 @@ SD_KERNEL void kvCacheDequantizeInt4Kernel(
 }
 
 //////////////////////////////////////////////////////////////////////////////
+// NVFP4 (block-16 E2M1 + UE4M3 block scale) quantize & dequantize kernels
+//////////////////////////////////////////////////////////////////////////////
+template <typename T>
+SD_KERNEL void kvCacheQuantizeNvfp4Kernel(
+    const T* input, const LongType* inputOffsets, const LongType inputStride,
+    uint8_t* quantized, const LongType* quantOffsets, const LongType quantStride,
+    float* scales, const LongType* scalesShapeInfo,
+    const LongType numRows, const LongType rowLen) {
+    __shared__ ::functions::indexreduce::IndexValue<float> foldScratch[KVQ_MAX_WARPS];
+    const LongType packedBytes = kvNvfp4PackedBytes(rowLen);
+    const LongType numBlocks = kvNvfp4NumBlocks(rowLen);
+    const LongType codeBytes = packedBytes + numBlocks;
+
+    for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+        const T* inputRow = input + inputOffsets[row];
+        uint8_t* quantRow = quantized + quantOffsets[row];
+
+        AbsMaxFold<float> threadFold;
+        for (LongType i = threadIdx.x; i < rowLen; i += blockDim.x) {
+            threadFold.offer(static_cast<float>(inputRow[i * inputStride]), i);
+        }
+        const float rowMax = blockAllMergeAbsMaxFold<float>(threadFold, foldScratch);
+        const float rowScale = kvNvfp4RowScaleFromAbsMax(rowMax);
+        if (threadIdx.x == 0) {
+            if (scales != nullptr) {
+                scales[kvRowScaleOffset(scalesShapeInfo, row)] = rowScale;
+            } else {
+                memcpy(quantRow + codeBytes, &rowScale, sizeof(float));
+            }
+        }
+        for (LongType blk = threadIdx.x; blk < numBlocks; blk += blockDim.x) {
+            const LongType bStart = blk * KV_NVFP4_BLOCK_SIZE;
+            const LongType bEnd = sd::math::sd_min<LongType>(bStart + KV_NVFP4_BLOCK_SIZE, rowLen);
+            AbsMaxFold<float> blkAbsMax;
+            for (LongType i = bStart; i < bEnd; ++i) {
+                const float v = rowScale == 1.0f
+                                    ? static_cast<float>(inputRow[i * inputStride])
+                                    : reproducible::divide<float>(static_cast<float>(inputRow[i * inputStride]), rowScale);
+                blkAbsMax.offer(v, i - bStart);
+            }
+            const uint8_t scaleByte = kvNvfp4EncodeBlockScale(blkAbsMax.value());
+            quantRow[(packedBytes + blk) * quantStride] = scaleByte;
+            const float blkScale = kvNvfp4DecodeBlockScale(scaleByte);
+            const float totalScale = rowScale == 1.0f
+                                         ? (blkScale == 0.0f ? 1.0f : blkScale)
+                                         : reproducible::multiply<float>(rowScale, blkScale == 0.0f ? 1.0f : blkScale);
+            for (LongType i = bStart; i < bEnd; i += 2) {
+                const uint8_t n0 = kvQuantizeE2m1Nibble(
+                    reproducible::divide<float>(static_cast<float>(inputRow[i * inputStride]), totalScale));
+                const uint8_t n1 = (i + 1 < bEnd)
+                                       ? kvQuantizeE2m1Nibble(reproducible::divide<float>(
+                                             static_cast<float>(inputRow[(i + 1) * inputStride]), totalScale))
+                                       : 0u;
+                quantRow[(i >> 1) * quantStride] = kvPackNvfp4(n0, n1);
+            }
+        }
+    }
+}
+
+template <typename T>
+SD_KERNEL void kvCacheDequantizeNvfp4Kernel(
+    const uint8_t* quantized, const LongType* quantOffsets, const LongType quantStride,
+    const float* scales, const LongType* scalesShapeInfo,
+    T* output, const LongType* outputOffsets, const LongType outputStride,
+    const LongType numRows, const LongType rowLen) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
+    const LongType packedBytes = kvNvfp4PackedBytes(rowLen);
+    const LongType codeBytes = kvRowCodeBytes(KV_RESOLVED_NVFP4, rowLen);
+
+    for (LongType row = blockIdx.x; row < numRows; row += gridDim.x) {
+        const uint8_t* quantRow = quantized + quantOffsets[row];
+        T* outputRow = output + outputOffsets[row];
+        float storedScale = 1.0f;
+        if (laneId == 0) {
+            if (scales != nullptr) {
+                storedScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
+            } else {
+                memcpy(&storedScale, quantRow + codeBytes, sizeof(float));
+            }
+        }
+        storedScale = __shfl_sync(0xffffffffu, storedScale, 0);
+
+        for (LongType j = threadIdx.x; j < packedBytes; j += blockDim.x) {
+            const LongType i = 2 * j;
+            const uint8_t packed = quantRow[j * quantStride];
+            const uint8_t scaleByte = quantRow[(packedBytes + (i >> 4)) * quantStride];
+            float evenVal = 0.0f;
+            float oddVal = 0.0f;
+            kvDecodeNvfp4Pair(packed, scaleByte, evenVal, oddVal);
+            outputRow[i * outputStride] = static_cast<T>(
+                storedScale == 1.0f
+                    ? static_cast<AccT>(evenVal)
+                    : reproducible::multiply<AccT>(static_cast<AccT>(evenVal), static_cast<AccT>(storedScale)));
+            if (i + 1 < rowLen) {
+                outputRow[(i + 1) * outputStride] = static_cast<T>(
+                    storedScale == 1.0f
+                        ? static_cast<AccT>(oddVal)
+                        : reproducible::multiply<AccT>(static_cast<AccT>(oddVal), static_cast<AccT>(storedScale)));
+            }
+        }
+    }
+}
+
+//////////////////////////////////////////////////////////////////////////////
 // Launchers
 //////////////////////////////////////////////////////////////////////////////
-// INT8 and the FP8 formats store one byte per element (the FP8 kernels write real FP8 codes); only INT4 packs nibbles.
 template <typename T>
 static void kvCacheQuantizeLauncher(const dim3& launchDims, const cudaStream_t* stream, const KVQuantFormat format,
                                     const void* vInput, const LongType* inputOffsets, const LongType inputStride,
@@ -414,7 +518,11 @@ static void kvCacheQuantizeLauncher(const dim3& launchDims, const cudaStream_t* 
                                     float* scales, const LongType* scalesShapeInfo,
                                     const LongType numRows, const LongType rowLen) {
     auto input = reinterpret_cast<const T*>(vInput);
-    if (format == KVQuantFormat::INT4) {
+    if (format == KVQuantFormat::NVFP4) {
+        kvCacheQuantizeNvfp4Kernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+            input, inputOffsets, inputStride, reinterpret_cast<uint8_t*>(vQuantized), quantOffsets, quantStride,
+            scales, scalesShapeInfo, numRows, rowLen);
+    } else if (format == KVQuantFormat::INT4) {
         kvCacheQuantizeInt4Kernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
             input, inputOffsets, inputStride, reinterpret_cast<uint8_t*>(vQuantized), quantOffsets, quantStride,
             scales, scalesShapeInfo, numRows, rowLen);
@@ -432,13 +540,77 @@ static void kvCacheQuantizeLauncher(const dim3& launchDims, const cudaStream_t* 
 }
 
 template <typename T>
+SD_KERNEL void kvCacheDequantizeMxfp8Kernel(
+    const uint8_t* quantized, const LongType* quantOffsets, const LongType quantStride,
+    const float* scales, const LongType* scalesShapeInfo,
+    T* output, const LongType* outputOffsets, const LongType outputStride,
+    const LongType numRows, const LongType rowLen) {
+    using AccT = typename simdOps::AggregateType<T>::type;
+    const LongType blocksPerRow = kvMxfp8NumBlocks(rowLen);
+    if (blocksPerRow <= 0 || numRows <= 0) return;
+    const LongType totalBlocks = numRows * blocksPerRow;
+    const int warpInBlock = static_cast<int>(threadIdx.x) >> 5;
+    const int laneId = static_cast<int>(threadIdx.x) & 31;
+    const int warpsPerBlock = static_cast<int>(blockDim.x) >> 5;
+    const LongType gridWarpStride = static_cast<LongType>(gridDim.x) * static_cast<LongType>(warpsPerBlock);
+    const LongType startBlock = static_cast<LongType>(blockIdx.x) * static_cast<LongType>(warpsPerBlock) + warpInBlock;
+    const LongType codeBytes = blocksPerRow * KV_MXFP8_BLOCK_BYTES;
+
+    for (LongType flatBlock = startBlock; flatBlock < totalBlocks; flatBlock += gridWarpStride) {
+        const LongType row = flatBlock / blocksPerRow;
+        const LongType blk = flatBlock - row * blocksPerRow;
+        const LongType elemIdx = blk * KV_MXFP8_BLOCK_SIZE + static_cast<LongType>(laneId);
+        if (elemIdx >= rowLen) continue;
+
+        const uint8_t* quantRow = quantized + quantOffsets[row];
+        T* outRow = output + outputOffsets[row];
+        const LongType blkByteBase = blk * KV_MXFP8_BLOCK_BYTES;
+
+        const uint8_t ue8m0 = (quantStride == 1)
+            ? __ldg(quantRow + blkByteBase)
+            : quantRow[blkByteBase * quantStride];
+        const uint8_t e4m3Byte = (quantStride == 1)
+            ? __ldg(quantRow + blkByteBase + 1 + laneId)
+            : quantRow[(blkByteBase + 1 + laneId) * quantStride];
+
+        float rowScale = 1.0f;
+        if (scales == nullptr) {
+            memcpy(&rowScale, quantRow + codeBytes, sizeof(float));
+        } else {
+            rowScale = scales[kvRowScaleOffset(scalesShapeInfo, row)];
+        }
+
+        const float blockScale = kvDecodeUe8m0Scale(ue8m0);
+        const float decoded = kvDecodeSignedE4m3fn(e4m3Byte) * blockScale;
+        const AccT finalVal = rowScale == 1.0f
+            ? static_cast<AccT>(decoded)
+            : reproducible::multiply<AccT>(static_cast<AccT>(decoded), static_cast<AccT>(rowScale));
+        outRow[elemIdx * outputStride] = static_cast<T>(finalVal);
+    }
+}
+
+template <typename T>
 static void kvCacheDequantizeLauncher(const dim3& launchDims, const cudaStream_t* stream, const KVQuantFormat format,
                                       const void* vQuantized, const LongType* quantOffsets, const LongType quantStride,
                                       const float* scales, const LongType* scalesShapeInfo,
                                       void* vOutput, const LongType* outputOffsets, const LongType outputStride,
                                       const LongType numRows, const LongType rowLen) {
     auto output = reinterpret_cast<T*>(vOutput);
-    if (format == KVQuantFormat::INT4) {
+    if (format == KVQuantFormat::MXFP8) {
+        const LongType blocksPerRow = kvMxfp8NumBlocks(rowLen);
+        const LongType totalBlocks = numRows * blocksPerRow;
+        constexpr unsigned int kThreads = 256u;
+        constexpr LongType kWarpsPerCta = 8;
+        const LongType rawGrid = (totalBlocks + kWarpsPerCta - 1) / kWarpsPerCta;
+        const unsigned int gridX = static_cast<unsigned int>(rawGrid > 65535 ? 65535 : (rawGrid < 1 ? 1 : rawGrid));
+        kvCacheDequantizeMxfp8Kernel<T><<<gridX, kThreads, 0, *stream>>>(
+            reinterpret_cast<const uint8_t*>(vQuantized), quantOffsets, quantStride, scales, scalesShapeInfo,
+            output, outputOffsets, outputStride, numRows, rowLen);
+    } else if (format == KVQuantFormat::NVFP4) {
+        kvCacheDequantizeNvfp4Kernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
+            reinterpret_cast<const uint8_t*>(vQuantized), quantOffsets, quantStride, scales, scalesShapeInfo,
+            output, outputOffsets, outputStride, numRows, rowLen);
+    } else if (format == KVQuantFormat::INT4) {
         kvCacheDequantizeInt4Kernel<T><<<launchDims.x, launchDims.y, launchDims.z, *stream>>>(
             reinterpret_cast<const uint8_t*>(vQuantized), quantOffsets, quantStride, scales, scalesShapeInfo,
             output, outputOffsets, outputStride, numRows, rowLen);
@@ -457,9 +629,15 @@ static void kvCacheDequantizeLauncher(const dim3& launchDims, const cudaStream_t
 
 static void validateKvQuantFormat(const KVQuantFormat format, const char* message) {
     if (format != KVQuantFormat::INT8 && format != KVQuantFormat::FP8_E4M3 &&
-        format != KVQuantFormat::FP8_E5M2 && format != KVQuantFormat::INT4) {
+        format != KVQuantFormat::FP8_E5M2 && format != KVQuantFormat::INT4 &&
+        format != KVQuantFormat::NVFP4) {
         THROW_EXCEPTION(message);
     }
+}
+
+static void validateKvDequantFormat(const KVQuantFormat format, const char* message) {
+    if (format == KVQuantFormat::MXFP8) return;
+    validateKvQuantFormat(format, message);
 }
 
 //////////////////////////////////////////////////////////////////////////////
@@ -520,13 +698,13 @@ void kvCacheDequantize(NDArray* quantized, NDArray* scales, NDArray* output,
     // The header defaults the context to nullptr: resolve it, never dereference a null stream.
     if (context == nullptr) context = LaunchContext::defaultContext();
     const auto format = static_cast<KVQuantFormat>(quantFormat);
-    validateKvQuantFormat(format, "kvCacheDequantize: unsupported quantization format");
+    validateKvDequantFormat(format, "kvCacheDequantize: unsupported quantization format");
 
     // ADR 0107 V2 ROW-INLINE: null scales = each quantized row carries its float32 scale right after its code bytes
     // (same contract as the CPU helper, see kv_cache_quantize.h: the quantized last dim is kvQuantizedRowWidth of the
-    // output's rowLen, ceil(rowLen / 2) (+4) for INT4).
+    // output's rowLen, ceil(rowLen / 2) (+4) for INT4, ceil(rowLen / 32) * 33 for MXFP8).
     const bool inlineScale = (scales == nullptr);
-    kvValidateDequantizeShapes(quantized, scales, output, kvResolveFp8Format(quantFormat, "kvCacheDequantize"));
+    kvValidateDequantizeShapes(quantized, scales, output, kvResolveDequantFormat(quantFormat, "kvCacheDequantize"));
 
     if (output->lengthOf() == 0) return;
 
@@ -914,6 +1092,116 @@ static void kvInPlaceWriteQuantisedInt4BSHDLauncher(const dim3& grid, const int 
         status);
 }
 
+template <typename T>
+SD_KERNEL void kvInPlaceWriteQuantisedNvfp4BSHDKernel(
+    const T* newKv,
+    uint8_t* quantCache,
+    float* scaleCache,
+    const LongType* cachePosPtr,
+    const LongType cachePosBatchStride,
+    const LongType batch,
+    const KvWindow kvWindow,
+    const LongType kvHeads,
+    const LongType headDim,
+    const LongType nkStride0, const LongType nkStride1, const LongType nkStride2, const LongType nkStride3,
+    const LongType qcStride0, const LongType qcStride1, const LongType qcStride2, const LongType qcStride3,
+    const LongType scStride0, const LongType scStride1, const LongType scStride2,
+    int32_t* status) {
+    const LongType kvHead = blockIdx.x;
+    const LongType batchIdx = blockIdx.y;
+    const LongType w = blockIdx.z;
+
+    if (cachePosBatchStride == 0) {
+        const LongType ws = *cachePosPtr;
+        if (!kvWindow.admits(ws)) {
+            if (status != nullptr && kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+            }
+            return;
+        }
+    } else {
+        for (LongType bb = 0; bb < batch; ++bb) {
+            const LongType ws = cachePosPtr[bb * cachePosBatchStride];
+            if (!kvWindow.admits(ws)) {
+                if (status != nullptr && kvHead == 0 && batchIdx == 0 && w == 0 && threadIdx.x == 0) {
+                    recordKernelStatus(status, kvWindow.code, ws, kvWindow.maxStart());
+                }
+                return;
+            }
+        }
+    }
+    if (kvHead >= kvHeads || batchIdx >= batch || w >= kvWindow.rows || headDim == 0) return;
+    const LongType basePos = cachePosPtr[batchIdx * cachePosBatchStride];
+    const LongType cachePos = basePos + w;
+
+    __shared__ ::functions::indexreduce::IndexValue<float> foldScratch[KVQ_MAX_WARPS];
+    const T* srcRow = newKv + batchIdx * nkStride0 + w * nkStride1 + kvHead * nkStride2;
+    uint8_t* dstRow = quantCache + batchIdx * qcStride0 + cachePos * qcStride1 + kvHead * qcStride2;
+    const LongType packedBytes = kvNvfp4PackedBytes(headDim);
+    const LongType numBlocks = kvNvfp4NumBlocks(headDim);
+    const LongType codeBytes = packedBytes + numBlocks;
+
+    AbsMaxFold<float> threadFold;
+    for (LongType i = threadIdx.x; i < headDim; i += blockDim.x) {
+        threadFold.offer(static_cast<float>(srcRow[i * nkStride3]), i);
+    }
+    const float rowMax = blockAllMergeAbsMaxFold<float>(threadFold, foldScratch);
+    const float rowScale = kvNvfp4RowScaleFromAbsMax(rowMax);
+    if (threadIdx.x == 0) {
+        if (scaleCache != nullptr) {
+            scaleCache[batchIdx * scStride0 + cachePos * scStride1 + kvHead * scStride2] = rowScale;
+        } else {
+            memcpy(dstRow + codeBytes, &rowScale, sizeof(float));
+        }
+    }
+    for (LongType blk = threadIdx.x; blk < numBlocks; blk += blockDim.x) {
+        const LongType bStart = blk * KV_NVFP4_BLOCK_SIZE;
+        const LongType bEnd = sd::math::sd_min<LongType>(bStart + KV_NVFP4_BLOCK_SIZE, headDim);
+        AbsMaxFold<float> blkAbsMax;
+        for (LongType i = bStart; i < bEnd; ++i) {
+            const float v = rowScale == 1.0f
+                                ? static_cast<float>(srcRow[i * nkStride3])
+                                : reproducible::divide<float>(static_cast<float>(srcRow[i * nkStride3]), rowScale);
+            blkAbsMax.offer(v, i - bStart);
+        }
+        const uint8_t scaleByte = kvNvfp4EncodeBlockScale(blkAbsMax.value());
+        dstRow[(packedBytes + blk) * qcStride3] = scaleByte;
+        const float blkScale = kvNvfp4DecodeBlockScale(scaleByte);
+        const float totalScale = rowScale == 1.0f
+                                     ? (blkScale == 0.0f ? 1.0f : blkScale)
+                                     : reproducible::multiply<float>(rowScale, blkScale == 0.0f ? 1.0f : blkScale);
+        for (LongType i = bStart; i < bEnd; i += 2) {
+            const uint8_t n0 = kvQuantizeE2m1Nibble(
+                reproducible::divide<float>(static_cast<float>(srcRow[i * nkStride3]), totalScale));
+            const uint8_t n1 = (i + 1 < bEnd)
+                                   ? kvQuantizeE2m1Nibble(reproducible::divide<float>(
+                                         static_cast<float>(srcRow[(i + 1) * nkStride3]), totalScale))
+                                   : 0u;
+            dstRow[(i >> 1) * qcStride3] = kvPackNvfp4(n0, n1);
+        }
+    }
+}
+
+template <typename T>
+static void kvInPlaceWriteQuantisedNvfp4BSHDLauncher(const dim3& grid, const int threads, const cudaStream_t* stream,
+                                                     NDArray* newKv, NDArray* quantCache, NDArray* scaleCache,
+                                                     const void* cachePosPtr, const LongType cachePosBatchStride,
+                                                     const KvWindow& kvWindow, int32_t* status) {
+    const bool inlineScale = (scaleCache == nullptr);
+    kvInPlaceWriteQuantisedNvfp4BSHDKernel<T><<<grid, threads, 0, *stream>>>(
+        reinterpret_cast<const T*>(newKv->specialBuffer()),
+        reinterpret_cast<uint8_t*>(quantCache->specialBuffer()),
+        inlineScale ? nullptr : reinterpret_cast<float*>(scaleCache->specialBuffer()),
+        reinterpret_cast<const LongType*>(cachePosPtr), cachePosBatchStride,
+        newKv->sizeAt(0), kvWindow, newKv->sizeAt(2), newKv->sizeAt(3),
+        newKv->strideAt(0), newKv->strideAt(1), newKv->strideAt(2), newKv->strideAt(3),
+        quantCache->strideAt(0), quantCache->strideAt(1), quantCache->strideAt(2), quantCache->strideAt(3),
+        inlineScale ? 0 : scaleCache->strideAt(0),
+        inlineScale ? 0 : scaleCache->strideAt(1),
+        inlineScale ? 0 : scaleCache->strideAt(2),
+        status);
+}
+
 //////////////////////////////////////////////////////////////////////////////
 // Public: kvInPlaceWriteQuantisedBSHD (CUDA)
 //////////////////////////////////////////////////////////////////////////////
@@ -996,7 +1284,11 @@ void kvInPlaceWriteQuantisedBSHD(
     const dim3 grid(static_cast<unsigned>(kvHeads > 0 ? kvHeads : 1), static_cast<unsigned>(batch > 0 ? batch : 1),
                     static_cast<unsigned>(window > 0 ? window : 1));
     cudaStream_t* stream = context->getCudaStream();
-    if (fp8Format == KV_RESOLVED_INT4) {
+    if (fp8Format == KV_RESOLVED_NVFP4) {
+        BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedNvfp4BSHDLauncher,
+                              (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, cachePosBatchStride, kvWindow, status),
+                              SD_FLOAT_TYPES);
+    } else if (fp8Format == KV_RESOLVED_INT4) {
         BUILD_SINGLE_SELECTOR(newKv->dataType(), kvInPlaceWriteQuantisedInt4BSHDLauncher,
                               (grid, threads, stream, newKv, quantCache, scaleCache, cachePosPtr, cachePosBatchStride, kvWindow, status),
                               SD_FLOAT_TYPES);

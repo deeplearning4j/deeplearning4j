@@ -24,11 +24,15 @@ import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.eclipse.deeplearning4j.llm.generation.speculative.SpeculativeDecodeLoop;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 
 /**
  * Zero-copy KV cache management for speculative decoding.
@@ -289,7 +293,7 @@ public class SpeculativeKVCacheManager {
         }
 
         // Determine which blocks contain accepted positions
-        java.util.Set<Integer> acceptedBlocks = new java.util.HashSet<>();
+        Set<Integer> acceptedBlocks = new HashSet<>();
         for (int pos : acceptedPositions) {
             int logicalBlock = pos / cache.getBlockSize();
             acceptedBlocks.add(logicalBlock);
@@ -315,6 +319,101 @@ public class SpeculativeKVCacheManager {
 
         log.trace("Compacted accepted path for seq {}: {} accepted blocks of {} total",
                 seqIdx, acceptedBlocks.size(), numAllocated);
+    }
+
+    /**
+     * Byte width of one NVFP4-quantized KV cache row for {@code headDim} elements, matching
+     * {@code libnd4j/include/ops/declarable/helpers/kv_cache_quantize.h::kvQuantizedRowWidth}
+     * (Basalt PR #5418 {@code nvfp4_row_bytes}):
+     * {@code ceil(headDim / 2)} packed E2M1 bytes + {@code ceil(headDim / 16)} UE4M3 block-scale bytes
+     * (+ 4 bytes when the per-row FP32 global scale is stored inline).
+     */
+    public static int nvfp4RowBytes(int headDim, boolean rowInlineScale) {
+        if (headDim <= 0) {
+            throw new IllegalArgumentException("headDim must be positive, got " + headDim);
+        }
+        int packedBytes = (headDim + 1) / 2;
+        int scaleBlocks = (headDim + 15) / 16;
+        return packedBytes + scaleBlocks + (rowInlineScale ? 4 : 0);
+    }
+
+    /**
+     * Compact static KV cache buffers after spare-row 2-branch speculative verification and invoke
+     * any deferred DSA/QSA indexer callback strictly for the committed accepted rows (Basalt PR #5325,
+     * commit 1dd4b22497; extended to NVFP4 KV pools and separate 3D per-row scale buffers per Basalt PR #5418,
+     * commit b3e85a1269).
+     *
+     * <p>Whenever {@code acceptedFlatRowIndices[k] != k} (i.e. the alternate spare row was selected),
+     * copies that row's KV state from slot {@code pastSeqLen + acceptedFlatRowIndices[k]} into the
+     * contiguous logical slot {@code pastSeqLen + k} across every static KV buffer:
+     * <ul>
+     *   <li>4D KV tensors (floating-point {@code [B, S, H, D]} / {@code [B, H, S, D]} and packed quantized
+     *       {@code INT8}/{@code UINT8} caches including NVFP4 {@code [B, S, H, nvfp4RowBytes]} or
+     *       {@code [B, H, S, nvfp4RowBytes]})</li>
+     *   <li>3D separate per-row scale tensors ({@code [B, S, H]} when {@code seqAxis == 1}, or
+     *       {@code [B, H, S]} when {@code seqAxis == 2})</li>
+     * </ul>
+     *
+     * @return new logical cache position {@code pastSeqLen + acceptedFlatRowIndices.length}
+     */
+    public long commitSpareRowAcceptedRows(Map<String, INDArray> staticKvBuffers,
+                                           int[] acceptedFlatRowIndices,
+                                           long pastSeqLen,
+                                           int seqAxis,
+                                           Consumer<long[]> deferredIndexerCallback) {
+        if (acceptedFlatRowIndices == null || acceptedFlatRowIndices.length == 0) {
+            return pastSeqLen;
+        }
+        long[] committedPositions = new long[acceptedFlatRowIndices.length];
+        for (int k = 0; k < acceptedFlatRowIndices.length; k++) {
+            int srcFlatRow = acceptedFlatRowIndices[k];
+            committedPositions[k] = pastSeqLen + k;
+            if (srcFlatRow != k && staticKvBuffers != null) {
+                long srcPos = pastSeqLen + srcFlatRow;
+                long dstPos = pastSeqLen + k;
+                long maxPos = Math.max(srcPos, dstPos);
+                for (INDArray kv : staticKvBuffers.values()) {
+                    if (kv == null || kv.wasClosed()) continue;
+                    int rank = kv.rank();
+                    if (rank == 4) {
+                        if (seqAxis == 1 && kv.size(1) > maxPos) {
+                            INDArray srcSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.point(srcPos),
+                                    NDArrayIndex.all(), NDArrayIndex.all());
+                            INDArray dstSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.point(dstPos),
+                                    NDArrayIndex.all(), NDArrayIndex.all());
+                            dstSlice.assign(srcSlice);
+                        } else if (seqAxis == 2 && kv.size(2) > maxPos) {
+                            INDArray srcSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                                    NDArrayIndex.point(srcPos), NDArrayIndex.all());
+                            INDArray dstSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                                    NDArrayIndex.point(dstPos), NDArrayIndex.all());
+                            dstSlice.assign(srcSlice);
+                        }
+                    } else if (rank == 3) {
+                        // Separate per-row scale buffers for quantized KV pools (INT8/FP8/INT4/NVFP4):
+                        // BSHD scales are [B, S, H] (seqAxis == 1); BHSD scales are [B, H, S] (seqAxis == 2).
+                        if (seqAxis == 1 && kv.size(1) > maxPos) {
+                            INDArray srcSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.point(srcPos),
+                                    NDArrayIndex.all());
+                            INDArray dstSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.point(dstPos),
+                                    NDArrayIndex.all());
+                            dstSlice.assign(srcSlice);
+                        } else if (seqAxis == 2 && kv.size(2) > maxPos) {
+                            INDArray srcSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                                    NDArrayIndex.point(srcPos));
+                            INDArray dstSlice = kv.get(NDArrayIndex.all(), NDArrayIndex.all(),
+                                    NDArrayIndex.point(dstPos));
+                            dstSlice.assign(srcSlice);
+                        }
+                    }
+                }
+            }
+        }
+        acceptCount++;
+        if (deferredIndexerCallback != null) {
+            deferredIndexerCallback.accept(committedPositions);
+        }
+        return pastSeqLen + acceptedFlatRowIndices.length;
     }
 
     /**

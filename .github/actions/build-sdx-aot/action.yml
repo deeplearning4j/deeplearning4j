@@ -13,9 +13,17 @@ inputs:
     description: 'SDX platform id: linux-x86_64, linux-arm64, windows-x86_64, macos-x86_64, macos-arm64'
     required: true
   variant:
-    description: 'Backend variant the image links against: "cpu" or "cuda"'
+    description: 'Backend variant the image links against: "cpu", "cuda", or "vulkan"'
     required: false
     default: cpu
+  cuda-version:
+    description: 'CUDA major.minor version when variant == "cuda" (e.g. 12.9, 13.1, 13.5)'
+    required: false
+    default: '12.9'
+  opt-arg:
+    description: 'GraalVM Native Image optimization flag (-O2 production, -Ob fast dev)'
+    required: false
+    default: '-O2'
   platform-extension:
     description: >
       Optimized-math spin as a javacpp.platform.extension composite with leading
@@ -61,10 +69,14 @@ runs:
           *)            JAVACPP_PLATFORM="${PLATFORM}" ;;
         esac
 
-        # The cuda variant composes with the repo-wide cuda profile id.
+        # Compose backend profile with sdx-aot,native.
         PROFILES="sdx-aot,native"
+        EXTRA_FLAGS=("-Dsdx.aot.opt.arg=${{ inputs.opt-arg }}")
         if [ "${VARIANT}" == "cuda" ]; then
           PROFILES="${PROFILES},cuda"
+          EXTRA_FLAGS+=("-Dsdx.aot.cuda.version=${{ inputs.cuda-version }}")
+        elif [ "${VARIANT}" == "vulkan" ]; then
+          PROFILES="${PROFILES},vulkan"
         fi
 
         echo "native-image version:"
@@ -79,21 +91,37 @@ runs:
         mvn -B -P"${PROFILES}" -pl :sdx-aot -DskipTests \
           -Djavacpp.platform="${JAVACPP_PLATFORM}" \
           -Djavacpp.platform.extension="${EXTENSION}" \
+          "${EXTRA_FLAGS[@]}" \
           package 2>&1 | tee sdx-aot-build.log
 
-    - name: Smoke test CLI
+    - name: Smoke test CLI and libsdx_llm C ABI
       shell: bash
       run: |
         set -euo pipefail
-        CLI="nd4j/sdx-aot/target/native/${{ inputs.variant }}${{ inputs.platform-extension }}/sdx-llm"
+        SPIN="${{ inputs.variant }}${{ inputs.platform-extension }}"
+        STAGE="nd4j/sdx-aot/target/aot-sdk/${SPIN}"
+        CLI="${STAGE}/bin/sdx-llm"
         if [ "${{ runner.os }}" == "Windows" ]; then
           CLI="${CLI}.exe"
         fi
-        if [ -f "${CLI}" ]; then
-          "${CLI}" --help
-          "${CLI}" version
-        else
-          echo "WARNING: CLI image not found at ${CLI}"
+        test -f "${CLI}"
+        "${CLI}" --help
+        "${CLI}" version
+
+        if [ "${{ runner.os }}" == "Linux" ]; then
+          SO="${STAGE}/lib/libsdx_llm.so"
+          test -f "${SO}"
+          # Verify export allowlist: no graal_* / JNI_* / __svm_* symbol leaks.
+          if nm -D --defined-only "${SO}" | grep -E ' (graal_|JNI_|__svm_)'; then
+            echo "ERROR: libsdx_llm.so leaked internal GraalVM/JNI symbols!" >&2
+            exit 1
+          fi
+          gcc -Wall -Wextra -Werror -pthread \
+            -o "${RUNNER_TEMP}/sdx_llm_abi_test" \
+            nd4j/sdx-aot/src/test/c/sdx_llm_abi_test.c \
+            -I"${STAGE}/include" -L"${STAGE}/lib" -lsdx_llm \
+            -Wl,-rpath,"${STAGE}/lib"
+          "${RUNNER_TEMP}/sdx_llm_abi_test"
         fi
 
     - name: Upload workflow artifact
@@ -101,7 +129,7 @@ runs:
       with:
         name: sdx-llm-aot-${{ inputs.platform }}${{ inputs.platform-extension }}-${{ inputs.variant }}
         path: nd4j/sdx-aot/target/sdx-aot-*-aot.zip
-        if-no-files-found: warn
+        if-no-files-found: error
         retention-days: ${{ inputs.retention-days }}
 
     - name: Upload to GitHub Release

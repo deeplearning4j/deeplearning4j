@@ -24,18 +24,84 @@
 #if NOT_EXCLUDED(OP_hardsigmoid)
 
 #include <ops/declarable/headers/activations.h>
+#include <ops/declarable/headers/boolean.h>
 #include <ops/declarable/helpers/legacy_helpers.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <vector>
 
 namespace sd {
 namespace ops {
-CONFIGURABLE_OP_IMPL(hardsigmoid, 1, 1, true, 0, 0) {
+CONFIGURABLE_OP_IMPL(hardsigmoid, 1, 1, true, -2, 0) {
   auto input = INPUT_VARIABLE(0);
   auto output = OUTPUT_VARIABLE(0);
 
-  input->applyTransform(transform::HardSigmoid, output);
+  const bool hasCustomParams = block.numT() >= 2;
+  const double alpha = hasCustomParams ? T_ARG(0) : 0.2;
+  const double beta = hasCustomParams ? T_ARG(1) : 0.5;
+
+  if (!hasCustomParams || (alpha == 0.2 && beta == 0.5)) {
+    input->applyTransform(transform::HardSigmoid, output);
+    STORE_RESULT(output);
+    return Status::OK;
+  }
+
+  // TVM PR #21411: when alpha == 0, naive constant-folding of 0 * x + beta
+  // destroys IEEE-754 nonfinite semantics (0 * +-inf = NaN, 0 * NaN = NaN).
+  // Select clip(beta, 0, 1) for finite inputs and NaN of output dtype otherwise.
+  if (alpha == 0.0) {
+    const double clampedBeta = std::isnan(beta) ? beta : std::min(1.0, std::max(0.0, beta));
+    if (output->isEmpty()) {
+      STORE_RESULT(output);
+      return Status::OK;
+    }
+    auto* shapeVec = output->getShapeAsVector();
+    std::vector<LongType> shape(*shapeVec);
+    delete shapeVec;
+    NDArray isFin('c', shape, DataType::BOOL, block.launchContext());
+    input->applyTransform(transform::IsFinite, &isFin);
+    NDArray finiteArr('c', shape, output->dataType(), block.launchContext());
+    finiteArr = clampedBeta;
+    NDArray nanArr('c', shape, output->dataType(), block.launchContext());
+    nanArr = std::numeric_limits<double>::quiet_NaN();
+    sd::ops::Where whereOp;
+    const Status st = whereOp.execute({&isFin, &finiteArr, &nanArr}, {output});
+    STORE_RESULT(output);
+    return st;
+  }
+
+  // Custom non-zero (alpha, beta): compute clip(alpha * x + beta, 0, 1) in
+  // FLOAT32 when storing HALF/BFLOAT16 (or output dtype for FLOAT32/DOUBLE),
+  // matching lstmHardSigmoid_ and preserving NaN / +-Inf semantics even when
+  // a vendor ClipByValue helper (e.g. oneDNN eltwise_clip) clamps NaN to 0.
+  if (output->isEmpty()) {
+    STORE_RESULT(output);
+    return Status::OK;
+  }
+  const DataType outType = output->dataType();
+  const DataType workType =
+      (outType == DataType::HALF || outType == DataType::BFLOAT16) ? DataType::FLOAT32 : outType;
+  NDArray* work = input->cast(workType);
+  ExtraArguments affineArgs({alpha, beta});
+  work->applyTransform(transform::Affine, work, &affineArgs);
+  auto* shapeVec = work->getShapeAsVector();
+  std::vector<LongType> shape(*shapeVec);
+  delete shapeVec;
+  NDArray isNan('c', shape, DataType::BOOL, block.launchContext());
+  work->applyTransform(transform::IsNan, &isNan);
+  NDArray clipped('c', shape, workType, block.launchContext());
+  ExtraArguments clipArgs({0.0, 1.0});
+  work->applyTransform(transform::ClipByValue, &clipped, &clipArgs);
+  NDArray resolved('c', shape, workType, block.launchContext());
+  sd::ops::Where whereOp;
+  const Status st = whereOp.execute({&isNan, work, &clipped}, {&resolved});
+  output->assign(&resolved);
+  delete work;
   STORE_RESULT(output);
 
-  return Status::OK;
+  return st;
 }
 
 DECLARE_TYPES(hardsigmoid) {

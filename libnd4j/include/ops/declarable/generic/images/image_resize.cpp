@@ -51,14 +51,23 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
   if (block.numB() >= 3) {
     exclude_outside = B_ARG(2);
   }
+  double explicitHeightScale = 0.0;
+  double explicitWidthScale = 0.0;
   if (block.numT() > 0) {
     bicubicCoefficient = T_ARG(0);
+  }
+  if (block.numT() >= 3) {
+    explicitHeightScale = T_ARG(1);
+    explicitWidthScale = T_ARG(2);
   }
   if (block.numI() >= 1) {
     method = (helpers::ImageResizeMethods)INT_ARG(0);
   }
   if (block.numI() >= 2) {
     coorMode = static_cast<helpers::CoordinateTransformationMode>(INT_ARG(1));
+    REQUIRE_TRUE(coorMode >= helpers::CoordinateTransformationMode::ASYMMETRIC &&
+                     coorMode <= helpers::CoordinateTransformationMode::PYTORCH_HALF_PIXEL,
+                 0, "image_resize: coordinate transformation mode out of range: %i", (int)coorMode);
   } else if (method == helpers::ImageResizeMethods::kResizeNearest) {
     // retain old behavour
     coorMode = helpers::CoordinateTransformationMode::HALF_PIXEL_NN;
@@ -81,15 +90,20 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
   REQUIRE_TRUE(inRank >= 3 && inRank <= 4, 0, "image_resize: Input rank should be 4 or 3, but %i given.",
                image->rankOf());
   // inform the user about the current state of the implementation
+  const bool halfPixelLike = (coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL ||
+                              coorMode == helpers::CoordinateTransformationMode::PYTORCH_HALF_PIXEL);
   if (antialias && method != helpers::ImageResizeMethods::kResizeNearest) {
-    REQUIRE_TRUE(coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL && exclude_outside, 0,
-                 "antialiasing is effective only with HALF_PIXEL and exclude_outside being set true");
+    REQUIRE_TRUE(halfPixelLike && exclude_outside, 0,
+                 "antialiasing is effective only with HALF_PIXEL/PYTORCH_HALF_PIXEL and exclude_outside being set true");
   }
-  //
-  if ((method != helpers::ImageResizeMethods::kResizeBicubic &&
-       method != helpers::ImageResizeMethods::kResizeNearest)) {
-    REQUIRE_TRUE(coorMode == helpers::CoordinateTransformationMode::HALF_PIXEL && exclude_outside, 0,
-                 "this method supports only HALF_PIXEL and exclude_outside being set true");
+  // Bilinear without antialiasing supports HALF_PIXEL, PYTORCH_HALF_PIXEL, and ASYMMETRIC (ONNX linear Resize).
+  if (method == helpers::ImageResizeMethods::kResizeBilinear && !antialias) {
+    REQUIRE_TRUE((halfPixelLike || coorMode == helpers::CoordinateTransformationMode::ASYMMETRIC) && exclude_outside, 0,
+                 "bilinear resize supports HALF_PIXEL, PYTORCH_HALF_PIXEL, or ASYMMETRIC with exclude_outside");
+  } else if (method != helpers::ImageResizeMethods::kResizeBicubic &&
+             method != helpers::ImageResizeMethods::kResizeNearest) {
+    REQUIRE_TRUE(halfPixelLike && exclude_outside, 0,
+                 "this method supports only HALF_PIXEL/PYTORCH_HALF_PIXEL and exclude_outside being set true");
   }
 
 #if !defined(__CUDACC__) && !defined(SD_CUDA) && !defined(SD_VULKAN)
@@ -101,7 +115,7 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
     width = output->sizeAt(2);
     height = output->sizeAt(1);
     return resizeFunctor(block.launchContext(), image, width, height, method, coorMode, exclude_outside,
-                         nearestMode, bicubicCoefficient, antialias, output);
+                         nearestMode, bicubicCoefficient, antialias, output, explicitHeightScale, explicitWidthScale);
   }
 #endif
 
@@ -124,7 +138,7 @@ CUSTOM_OP_IMPL(image_resize, 2, 1, false, -2, -2) {
   width = target->sizeAt(2);
   height = target->sizeAt(1);
   auto ret = resizeFunctor(block.launchContext(), source, width, height, method, coorMode, exclude_outside,
-                           nearestMode, bicubicCoefficient, antialias, target);
+                           nearestMode, bicubicCoefficient, antialias, target, explicitHeightScale, explicitWidthScale);
   delete source;
   delete target;
   return ret;

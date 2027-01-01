@@ -69,13 +69,23 @@ std::string cpuUniqueCpuMlirBodyName(mlir::ModuleOp module, const char* prefix);
 mlir::func::FuncOp declareCpuMlirRuntimeFn(mlir::OpBuilder& builder, mlir::ModuleOp module, mlir::Location loc,
                                            const char* name, mlir::FunctionType type);
 mlir::Value cpuMlirRawBasePointer(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value memref);
+mlir::Value cpuMlirRawBasePointer(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value memref,
+                                  unsigned ptrBitWidth);
 mlir::Value cpuMlirPackPointerTable(mlir::OpBuilder& builder, mlir::Location loc,
                                     const std::vector<mlir::Value>& rawPointers);
+mlir::Value cpuMlirPackPointerTable(mlir::OpBuilder& builder, mlir::Location loc,
+                                    const std::vector<mlir::Value>& rawPointers, unsigned ptrBitWidth);
 mlir::Value cpuMlirUnpackPointerTable(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ctxI64, int argIdx);
+mlir::Value cpuMlirUnpackPointerTable(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ctxInt, int argIdx,
+                                      unsigned ptrBitWidth);
 mlir::Value cpuMlirRawLoad(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
                            mlir::Type elementType);
+mlir::Value cpuMlirRawLoad(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
+                           mlir::Type elementType, unsigned ptrBitWidth);
 void cpuMlirRawStore(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
                      mlir::Value value, mlir::Type elementType);
+void cpuMlirRawStore(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
+                     mlir::Value value, mlir::Type elementType, unsigned ptrBitWidth);
 
 // An open `[start, stop)` loop (beginCpuMlirParallelFor). Inside it the
 // builder emits one iteration: `inductionVar` is the iteration index,

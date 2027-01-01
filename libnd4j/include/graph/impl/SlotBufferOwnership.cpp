@@ -1371,6 +1371,15 @@ int validateSlotRange(
         if (arr == nullptr) return;
         // A dead branch's output is never read, whatever placeholder it holds (header comment).
         if (slotIsDead != nullptr && outputSlot < slotIsDeadSize && slotIsDead[outputSlot]) return;
+        // Elided parallel-matmul branch outputs are intentionally unmaterialized when the head
+        // writes directly into an absorbed trailing concat output (TVM PR #21408).
+        const NativeSlot& prodSlot = slots[opIndex];
+        if ((prodSlot.flags.parallelMatmul.isHead && prodSlot.flags.parallelMatmul.elideBranchOutputs) ||
+            (prodSlot.flags.parallelMatmul.isMember && !prodSlot.flags.parallelMatmul.isAbsorbedConcat &&
+             prodSlot.flags.parallelMatmul.headSlot >= 0 && prodSlot.flags.parallelMatmul.headSlot < numSlots &&
+             slots[prodSlot.flags.parallelMatmul.headSlot].flags.parallelMatmul.elideBranchOutputs)) {
+          return;
+        }
 
         ArrayInvalidReason reason = validateArrayForExecution(arr);
         if (reason == ArrayInvalidReason::VALID) return;

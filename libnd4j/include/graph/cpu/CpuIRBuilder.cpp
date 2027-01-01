@@ -326,66 +326,97 @@ mlir::func::FuncOp declareCpuMlirRuntimeFn(mlir::OpBuilder& builder, mlir::Modul
 
 // Extracts a memref's base address as a raw `!llvm.ptr`, the same value the
 // standard memref-to-LLVM lowering computes for a layout-map-free rank-1
-// memref (ExtractAlignedPointerAsIndexOp -> index -> i64 -> inttoptr).
-mlir::Value cpuMlirRawBasePointer(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value memref) {
+// memref (ExtractAlignedPointerAsIndexOp -> index -> iN -> inttoptr).
+mlir::Value cpuMlirRawBasePointer(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value memref,
+                                  unsigned ptrBitWidth) {
   auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  auto ptrIntType = builder.getIntegerType(ptrBitWidth);
   mlir::Value idx = builder.create<mlir::memref::ExtractAlignedPointerAsIndexOp>(loc, memref);
-  mlir::Value asI64 = builder.create<mlir::arith::IndexCastOp>(loc, builder.getI64Type(), idx);
-  return builder.create<mlir::LLVM::IntToPtrOp>(loc, ptrType, mlir::ValueRange{asI64});
+  mlir::Value asInt = builder.create<mlir::arith::IndexCastOp>(loc, ptrIntType, idx);
+  return builder.create<mlir::LLVM::IntToPtrOp>(loc, ptrType, mlir::ValueRange{asInt});
+}
+
+mlir::Value cpuMlirRawBasePointer(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value memref) {
+  return cpuMlirRawBasePointer(builder, loc, memref, 64u);
 }
 
 // Packs `rawPointers` into a freshly alloca'd array of pointer-sized slots
-// and returns the array's own address as i64: the opaque `ctx` every worker
+// and returns the array's own address as iN: the opaque `ctx` every worker
 // thread's copy of an outlined body receives unmodified.
 mlir::Value cpuMlirPackPointerTable(mlir::OpBuilder& builder, mlir::Location loc,
-                                    const std::vector<mlir::Value>& rawPointers) {
+                                    const std::vector<mlir::Value>& rawPointers,
+                                    unsigned ptrBitWidth) {
   auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
-  auto i64Type = builder.getI64Type();
+  auto ptrIntType = builder.getIntegerType(ptrBitWidth);
+  const unsigned ptrAlign = ptrBitWidth / 8u;
   const int64_t slotCount = static_cast<int64_t>(std::max<size_t>(rawPointers.size(), 1));
-  mlir::Value count = builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(slotCount));
-  mlir::Value table = builder.create<mlir::LLVM::AllocaOp>(loc, ptrType, ptrType, count, /*alignment=*/8u);
+  mlir::Value count =
+      builder.create<mlir::arith::ConstantOp>(loc, ptrIntType, builder.getIntegerAttr(ptrIntType, slotCount));
+  mlir::Value table = builder.create<mlir::LLVM::AllocaOp>(loc, ptrType, ptrType, count, /*alignment=*/ptrAlign);
   for (size_t i = 0; i < rawPointers.size(); i++) {
-    mlir::Value index =
-        builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(static_cast<int64_t>(i)));
+    mlir::Value index = builder.create<mlir::arith::ConstantOp>(
+        loc, ptrIntType, builder.getIntegerAttr(ptrIntType, static_cast<int64_t>(i)));
     mlir::Value slot = builder.create<mlir::LLVM::GEPOp>(loc, ptrType, ptrType, table, mlir::ValueRange{index});
     builder.create<mlir::LLVM::StoreOp>(loc, rawPointers[i], slot);
   }
-  return builder.create<mlir::LLVM::PtrToIntOp>(loc, i64Type, table);
+  return builder.create<mlir::LLVM::PtrToIntOp>(loc, ptrIntType, table);
+}
+
+mlir::Value cpuMlirPackPointerTable(mlir::OpBuilder& builder, mlir::Location loc,
+                                    const std::vector<mlir::Value>& rawPointers) {
+  return cpuMlirPackPointerTable(builder, loc, rawPointers, 64u);
 }
 
 // The inverse of cpuMlirPackPointerTable, run inside the outlined function:
 // reads back the `argIdx`-th raw pointer packed at the call site.
-mlir::Value cpuMlirUnpackPointerTable(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ctxI64, int argIdx) {
+mlir::Value cpuMlirUnpackPointerTable(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ctxInt, int argIdx,
+                                      unsigned ptrBitWidth) {
   auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
-  auto i64Type = builder.getI64Type();
-  mlir::Value table = builder.create<mlir::LLVM::IntToPtrOp>(loc, ptrType, mlir::ValueRange{ctxI64});
-  mlir::Value index =
-      builder.create<mlir::arith::ConstantOp>(loc, i64Type, builder.getI64IntegerAttr(static_cast<int64_t>(argIdx)));
+  auto ptrIntType = builder.getIntegerType(ptrBitWidth);
+  mlir::Value table = builder.create<mlir::LLVM::IntToPtrOp>(loc, ptrType, mlir::ValueRange{ctxInt});
+  mlir::Value index = builder.create<mlir::arith::ConstantOp>(
+      loc, ptrIntType, builder.getIntegerAttr(ptrIntType, static_cast<int64_t>(argIdx)));
   mlir::Value slot = builder.create<mlir::LLVM::GEPOp>(loc, ptrType, ptrType, table, mlir::ValueRange{index});
   return builder.create<mlir::LLVM::LoadOp>(loc, ptrType, slot);
+}
+
+mlir::Value cpuMlirUnpackPointerTable(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value ctxI64, int argIdx) {
+  return cpuMlirUnpackPointerTable(builder, loc, ctxI64, argIdx, 64u);
 }
 
 // GEP+load of one `elementType`-typed element at `indexValue` (index-typed,
 // from emitLogicalOffset) through a raw base pointer (cpuMlirRawBasePointer /
 // cpuMlirUnpackPointerTable). LLVM dialect GEP indices are integer-typed, not
-// index-typed, so the offset is cast to i64 first; GEP's own element-type
+// index-typed, so the offset is cast to iN first; GEP's own element-type
 // scaling then matches memref.load's per-element (not per-byte) offset.
 mlir::Value cpuMlirRawLoad(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
-                          mlir::Type elementType) {
+                          mlir::Type elementType, unsigned ptrBitWidth) {
   auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
-  mlir::Value indexI64 = builder.create<mlir::arith::IndexCastOp>(loc, builder.getI64Type(), indexValue);
+  auto ptrIntType = builder.getIntegerType(ptrBitWidth);
+  mlir::Value indexInt = builder.create<mlir::arith::IndexCastOp>(loc, ptrIntType, indexValue);
   mlir::Value elemPtr =
-      builder.create<mlir::LLVM::GEPOp>(loc, ptrType, elementType, basePtr, mlir::ValueRange{indexI64});
+      builder.create<mlir::LLVM::GEPOp>(loc, ptrType, elementType, basePtr, mlir::ValueRange{indexInt});
   return builder.create<mlir::LLVM::LoadOp>(loc, elementType, elemPtr);
+}
+
+mlir::Value cpuMlirRawLoad(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
+                           mlir::Type elementType) {
+  return cpuMlirRawLoad(builder, loc, basePtr, indexValue, elementType, 64u);
+}
+
+void cpuMlirRawStore(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
+                     mlir::Value value, mlir::Type elementType, unsigned ptrBitWidth) {
+  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
+  auto ptrIntType = builder.getIntegerType(ptrBitWidth);
+  mlir::Value indexInt = builder.create<mlir::arith::IndexCastOp>(loc, ptrIntType, indexValue);
+  mlir::Value elemPtr =
+      builder.create<mlir::LLVM::GEPOp>(loc, ptrType, elementType, basePtr, mlir::ValueRange{indexInt});
+  builder.create<mlir::LLVM::StoreOp>(loc, value, elemPtr);
 }
 
 void cpuMlirRawStore(mlir::OpBuilder& builder, mlir::Location loc, mlir::Value basePtr, mlir::Value indexValue,
                      mlir::Value value, mlir::Type elementType) {
-  auto ptrType = mlir::LLVM::LLVMPointerType::get(builder.getContext());
-  mlir::Value indexI64 = builder.create<mlir::arith::IndexCastOp>(loc, builder.getI64Type(), indexValue);
-  mlir::Value elemPtr =
-      builder.create<mlir::LLVM::GEPOp>(loc, ptrType, elementType, basePtr, mlir::ValueRange{indexI64});
-  builder.create<mlir::LLVM::StoreOp>(loc, value, elemPtr);
+  cpuMlirRawStore(builder, loc, basePtr, indexValue, value, elementType, 64u);
 }
 
 CpuMlirParallelFor beginCpuMlirParallelFor(mlir::OpBuilder& builder, mlir::ModuleOp module, mlir::Location loc,

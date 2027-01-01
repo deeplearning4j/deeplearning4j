@@ -632,6 +632,120 @@ void treeVerifyGreedy(LaunchContext* context,
     numAccepted->tickWriteHost();
 }
 
+template <typename T>
+static void treeVerifyTwoBranchGreedyCpu_(NDArray* targetLogits,
+                                          NDArray* primaryDraftIds,
+                                          NDArray* altForkPos,
+                                          NDArray* altTokenId,
+                                          NDArray* altRowIdx,
+                                          NDArray* outputTokenIds,
+                                          NDArray* numAccepted,
+                                          NDArray* usedAltBranch,
+                                          NDArray* acceptedRowIndices) {
+    const LongType batchSize = targetLogits->sizeAt(0);
+    const LongType windowRows = targetLogits->sizeAt(1);
+    const LongType vocabSize = targetLogits->sizeAt(2);
+    const LongType primaryLen = primaryDraftIds->sizeAt(1);
+    const LongType outCols = primaryLen + 1;
+
+    const T* logits = targetLogits->bufferAsT<T>();
+    const int32_t* drafts = primaryDraftIds->bufferAsT<int32_t>();
+    const int32_t* forkPosArr = altForkPos->bufferAsT<int32_t>();
+    const int32_t* altTokArr = altTokenId->bufferAsT<int32_t>();
+    const int32_t* altRowArr = altRowIdx->bufferAsT<int32_t>();
+    int32_t* outToks = outputTokenIds->bufferAsT<int32_t>();
+    int32_t* numAcc = numAccepted->bufferAsT<int32_t>();
+    int32_t* usedAlt = usedAltBranch->bufferAsT<int32_t>();
+    int32_t* accRows = acceptedRowIndices->bufferAsT<int32_t>();
+
+    auto argmaxRow = [&](LongType b, LongType row) -> int32_t {
+        const T* rowPtr = logits + (b * windowRows + row) * vocabSize;
+        int32_t bestIdx = 0;
+        double bestVal = static_cast<double>(rowPtr[0]);
+        for (LongType v = 1; v < vocabSize; ++v) {
+            const double val = static_cast<double>(rowPtr[v]);
+            if (val > bestVal) {
+                bestVal = val;
+                bestIdx = static_cast<int32_t>(v);
+            }
+        }
+        return bestIdx;
+    };
+
+    for (LongType b = 0; b < batchSize; ++b) {
+        int32_t* bOut = outToks + b * outCols;
+        int32_t* bRows = accRows + b * outCols;
+        for (LongType i = 0; i < outCols; ++i) {
+            bOut[i] = -1;
+            bRows[i] = -1;
+        }
+        const int32_t* bDrafts = drafts + b * primaryLen;
+        const int32_t fPos = forkPosArr[b];
+        const int32_t aTok = altTokArr[b];
+        const int32_t aRow = altRowArr[b];
+        const bool hasAlt = (fPos >= 0 && fPos < primaryLen && aRow > primaryLen && aRow < windowRows && aTok >= 0);
+
+        int32_t accepted = 0;
+        int32_t tookAlt = 0;
+        bool mismatched = false;
+
+        for (LongType pos = 0; pos < primaryLen; ++pos) {
+            const int32_t bestTok = argmaxRow(b, pos);
+            bRows[pos] = static_cast<int32_t>(pos);
+            if (bestTok == bDrafts[pos]) {
+                bOut[accepted++] = bestTok;
+            } else if (hasAlt && pos == fPos && bestTok == aTok) {
+                // Spare-row 2nd-choice hit (Basalt PR #5325): accept alt token and emit bonus from altRow.
+                bOut[accepted++] = aTok;
+                bRows[accepted] = aRow;
+                bOut[accepted] = argmaxRow(b, aRow);
+                tookAlt = 1;
+                mismatched = true;
+                break;
+            } else {
+                bOut[accepted] = bestTok;
+                mismatched = true;
+                break;
+            }
+        }
+        if (!mismatched) {
+            bRows[accepted] = static_cast<int32_t>(primaryLen);
+            bOut[accepted] = argmaxRow(b, primaryLen);
+        }
+        numAcc[b] = accepted;
+        usedAlt[b] = tookAlt;
+    }
+}
+
+void treeVerifyTwoBranchGreedy(LaunchContext* context,
+                                NDArray* targetLogits,
+                                NDArray* primaryDraftIds,
+                                NDArray* altForkPos,
+                                NDArray* altTokenId,
+                                NDArray* altRowIdx,
+                                NDArray* outputTokenIds,
+                                NDArray* numAccepted,
+                                NDArray* usedAltBranch,
+                                NDArray* acceptedRowIndices) {
+    if (!DataTypeUtils::isR(targetLogits->dataType()) || targetLogits->rankOf() != 3) {
+        THROW_EXCEPTION("treeVerifyTwoBranchGreedy: targetLogits must be floating [B, W, V]");
+    }
+    NDArray::preparePrimaryUse(
+        {outputTokenIds, numAccepted, usedAltBranch, acceptedRowIndices},
+        {targetLogits, primaryDraftIds, altForkPos, altTokenId, altRowIdx});
+    BUILD_SINGLE_SELECTOR(targetLogits->dataType(), treeVerifyTwoBranchGreedyCpu_,
+                          (targetLogits, primaryDraftIds, altForkPos, altTokenId, altRowIdx,
+                           outputTokenIds, numAccepted, usedAltBranch, acceptedRowIndices),
+                          SD_FLOAT_TYPES);
+    outputTokenIds->tickWriteHost();
+    numAccepted->tickWriteHost();
+    usedAltBranch->tickWriteHost();
+    acceptedRowIndices->tickWriteHost();
+    NDArray::registerPrimaryUse(
+        {outputTokenIds, numAccepted, usedAltBranch, acceptedRowIndices},
+        {targetLogits, primaryDraftIds, altForkPos, altTokenId, altRowIdx});
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

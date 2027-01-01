@@ -983,7 +983,12 @@ public class NativeOpExecutioner extends DefaultOpExecutioner {
 
 
     @Override
-    public  Map<String, CustomOpDescriptor> getCustomOperations() {
+    public synchronized void refreshCustomOperations() {
+        customOps = null;
+    }
+
+    @Override
+    public synchronized Map<String, CustomOpDescriptor> getCustomOperations() {
         if (customOps == null) {
             String list = getNativeOps().getAllCustomOps();
 

@@ -59,10 +59,12 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.TopK;
 import org.nd4j.linalg.indexing.conditions.Conditions;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchConfig;
 import org.eclipse.deeplearning4j.llm.generation.batch.ContinuousBatchEngine;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.DsaIndexerCacheRebuilder;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvChunkDiskStore;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvPrefixBlockPool;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PrefixLookupResult;
+import org.eclipse.deeplearning4j.llm.generation.speculative.NgramSpeculator;
 import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.ExternalMtpHeadProvider;
 import org.nd4j.autodiff.samediff.internal.Variable;
@@ -2891,7 +2893,6 @@ public class GenerationPipeline implements AutoCloseable {
         switch (strategy) {
             case GREEDY:
                 if (mtpAuto && hasBundledMtp && effectiveSpecWidth > 0
-                        && !sampling.hasConstraint()
                         && sampling.getXtcProbability() <= 0.0
                         && sampling.getNativeRepetitionLoopMaxPeriod() <= 0) {
                     return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, effectiveSpecWidth + 1, false);
@@ -2940,7 +2941,6 @@ public class GenerationPipeline implements AutoCloseable {
             default:
                 if (sampling.isGreedy()) {
                     if (effectiveSpecWidth > 0
-                            && !sampling.hasConstraint()
                             && sampling.getXtcProbability() <= 0.0
                             && sampling.getNativeRepetitionLoopMaxPeriod() <= 0) {
                         return new DecodePolicy(DecodePolicyKind.SPECULATIVE, 1, effectiveSpecWidth + 1, false);
@@ -2954,25 +2954,20 @@ public class GenerationPipeline implements AutoCloseable {
     /**
      * The policy of a sampling configuration (temperature / top-k / top-p / penalties): scalar sampling, or, when
      * the pipeline configures speculation ({@code maxSpeculativeTokens > 0}), speculative decoding over a window of
-     * K+1 rows whose verification follows the sampler. The native loop accepts a draft with probability
-     * {@code min(1, p_target / p_draft)} and resamples a rejection from the normalized residual, so the emitted
-     * tokens are distributed exactly as non-speculative sampling for every drafter (n-gram, bundled MTP, draft
-     * model). Greedy configurations, including {@link SamplingConfig#speculative()}, keep argmax verification and
-     * are bit-identical to greedy decode.
+     * K+1 rows whose verification follows the sampler. Structural constraints ({@link ConstraintMasker}) remain
+     * eligible for speculative windows: {@link #runInGraphConstrainedDecode} verifies drafted tokens row-by-row
+     * through {@code ConstraintMasker} (inspired by Strata PR #12378), preserving grammar validity alongside
+     * multi-token throughput.
      *
-     * <p>Three sampler features have no speculative form and keep the scalar sampling substrate they always ran
-     * on, so a request that worked before {@code maxSpeculativeTokens} reached sampled configurations still works:
-     * a structural constraint (the Java {@code ConstraintMasker} must pick every token, which a native window
-     * cannot call between tokens), XTC (a randomized exclusion: there is no distribution a drafted window could be
-     * verified against) and native repetition-loop termination (checked per committed token). The explicit
-     * {@code SPECULATIVE} strategy keeps rejecting these.</p>
+     * <p>Two sampler features have no speculative form and keep the scalar sampling substrate they always ran on:
+     * XTC (a randomized exclusion: there is no distribution a drafted window could be verified against) and native
+     * repetition-loop termination (checked per committed token).</p>
      */
     private static DecodePolicy sampledPolicy(SamplingConfig sampling, int width) {
         if (width <= 0) {
             return new DecodePolicy(DecodePolicyKind.SAMPLE, 1, 1, false);
         }
-        String scalarOnlyFeature = sampling.hasConstraint() ? "a structural constraint"
-                : sampling.getXtcProbability() > 0.0 ? "XTC sampling"
+        String scalarOnlyFeature = sampling.getXtcProbability() > 0.0 ? "XTC sampling"
                 : sampling.getNativeRepetitionLoopMaxPeriod() > 0 ? "native repetition-loop termination"
                 : null;
         if (scalarOnlyFeature != null) {
@@ -6385,7 +6380,15 @@ public class GenerationPipeline implements AutoCloseable {
             }
             return 0;
         }
-        if (bestMatch.isFromDisk()) {
+        // Trim any stale KV tail beyond the restored prefix (Strata 4b72a4e105) and scrub
+        // stale tail rows in DSA indexer caches (Strata PR #12848) when reusing static buffers.
+        int trimmedKvLayers = DsaIndexerCacheRebuilder.trimStaleKvTail(
+                staticKvBuffers, allLayerNames, restored, -1);
+        DsaIndexerCacheRebuilder.RebuildSummary dsaSummary = hasRecurrent && recurrentStateBuffers != null
+                ? DsaIndexerCacheRebuilder.invalidateOrRebuildDsaIndexerCaches(
+                        recurrentStateBuffers, null, restored, false)
+                : null;
+        if (bestMatch.isFromDisk() || trimmedKvLayers > 0) {
             Nd4j.getExecutioner().commit();
             for (INDArray buf : staticKvBuffers.values()) {
                 if (buf != null && !buf.isEmpty()) buf.syncToDevice();
@@ -6396,8 +6399,9 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
         }
-        log.info("[PrefixCache] Restored {} prefix tokens ({}) into fixed-buffer chunked KV (chunkSize={} maxKvLen={} recurrent={})",
-                restored, bestMatch.isFromDisk() ? "DISK" : "VRAM", prefillSeqLen, maxKvLen, hasRecurrent);
+        log.info("[PrefixCache] Restored {} prefix tokens ({}) into fixed-buffer chunked KV (chunkSize={} maxKvLen={} recurrent={} trimmedKvLayers={} dsaTrimmed={})",
+                restored, bestMatch.isFromDisk() ? "DISK" : "VRAM", prefillSeqLen, maxKvLen, hasRecurrent,
+                trimmedKvLayers, dsaSummary != null ? dsaSummary.getTrimmedTailLayers() : 0);
         return restored;
     }
 
@@ -8065,15 +8069,89 @@ public class GenerationPipeline implements AutoCloseable {
         return hasConstraintMasker || (hasPleHasher && pleNgramExtIdx < 0);
     }
 
+    static final class ConstrainedSpecVerifyResult {
+        final List<Integer> emittedTokens;
+        final int draftAccepted;
+        final boolean stopped;
+
+        ConstrainedSpecVerifyResult(List<Integer> emittedTokens, int draftAccepted, boolean stopped) {
+            this.emittedTokens = emittedTokens;
+            this.draftAccepted = draftAccepted;
+            this.stopped = stopped;
+        }
+    }
+
+    /**
+     * Verify a drafted speculative window {@code [lastToken, drafts[0], ..., drafts[d-1]]} against
+     * target logits {@code [1, W, V]} while enforcing {@link ConstraintMasker} at every committed step.
+     *
+     * <p>Inspired by Strata PR #12378: instead of discarding speculative/MTP windows whenever a JSON or
+     * tool-call constraint is active, each row {@code j = 0..d} is masked and sampled through
+     * {@link #sampleToken}. As long as the constrained target pick matches {@code drafts[j]}, the draft
+     * survives and verification continues to {@code j + 1}; on the first mismatch (or completion / stop
+     * token), the grammar-valid target correction token is emitted and remaining drafted slots are
+     * discarded so the next step overwrites any speculative KV tail cleanly.</p>
+     */
+    static ConstrainedSpecVerifyResult verifyConstrainedDraftWindow(
+            INDArray logits,
+            int[] draftedTokens,
+            int draftCount,
+            int remainingBudget,
+            SamplingConfig sampling,
+            List<Integer> generatedSoFar,
+            Random rng,
+            ConstraintMasker constraintMasker,
+            Tokenizer tokenizer,
+            Set<Integer> stopTokenIds,
+            BooleanSupplier stopSequenceMatcher) {
+        List<Integer> emitted = new ArrayList<>();
+        int acceptedDrafts = 0;
+        boolean stopped = false;
+        int maxRows = Math.min(draftCount + 1, Math.max(0, remainingBudget));
+        DecodeTokenSampler sampler = DecodeTokenSampler.builder().build();
+        for (int j = 0; j < maxRows; j++) {
+            StopTokenSuppression floor = stopFloor(sampling, generatedSoFar.size(), stopTokenIds);
+            INDArray rowView = logits.get(
+                    NDArrayIndex.point(0),
+                    NDArrayIndex.point(j),
+                    NDArrayIndex.all());
+            int targetToken = sampler.sample(
+                    rowView, sampling, generatedSoFar, rng,
+                    constraintMasker, tokenizer, stopTokenIds, floor);
+            emitted.add(targetToken);
+            generatedSoFar.add(targetToken);
+
+            boolean hitStop = (stopTokenIds != null && stopTokenIds.contains(targetToken))
+                    || (constraintMasker != null && constraintMasker.isComplete())
+                    || (stopSequenceMatcher != null && stopSequenceMatcher.getAsBoolean());
+            if (hitStop) {
+                stopped = true;
+                break;
+            }
+            if (j < draftCount) {
+                if (targetToken == draftedTokens[j]) {
+                    acceptedDrafts++;
+                } else {
+                    break;
+                }
+            }
+        }
+        return new ConstrainedSpecVerifyResult(emitted, acceptedDrafts, stopped);
+    }
+
     private GenerationResult runInGraphConstrainedDecode(
             InGraphKvState state,
             int remainingTokens,
             boolean isContinuation,
             long startTime) {
-        if (state.decodeInputIds.size(1) != 1) {
-            throw new IllegalStateException(
-                    "Constrained in-graph decoding requires the scalar decode substrate; got width="
-                            + state.decodeInputIds.size(1));
+        int decodeWidth = (int) state.decodeInputIds.size(1);
+        if (decodeWidth > 1
+                && state.constraintMasker != null
+                && state.rotatingSlotMap == null
+                && state.recurrentStates.isEmpty()
+                && state.pleHasher == null) {
+            return runInGraphConstrainedSpeculativeDecode(
+                    state, remainingTokens, isContinuation, startTime);
         }
 
         List<Integer> callGenerated = new ArrayList<>();
@@ -8119,8 +8197,8 @@ public class GenerationPipeline implements AutoCloseable {
         putRecurrentCommitFlag(decodeInputs);
         String[] decodeOutputsArr = state.decodeOutputNames.toArray(new String[0]);
 
-        log.info("[Constraint] Entering constrained in-graph KV decode loop: remainingTokens={}",
-                steps);
+        log.info("[Constraint] Entering constrained in-graph KV decode loop: remainingTokens={} width={}",
+                steps, decodeWidth);
         long traceLastReserved = -1;
         for (int step = 0; step < steps; step++) {
             if (step % 32 == 0 || step == steps - 1) {
@@ -8138,12 +8216,16 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
             if (state.stopTokenIds.contains(state.lastGeneratedToken)
-                    || state.cachePosition >= state.maxKvLen) {
+                    || state.cachePosition >= state.maxKvLen
+                    || (decodeWidth > 1 && state.cachePosition + decodeWidth > state.maxKvLen)) {
                 break;
             }
 
             state.decodeInputIds.putScalar(
                     new long[]{0, 0}, state.lastGeneratedToken);
+            for (int padCol = 1; padCol < decodeWidth; padCol++) {
+                state.decodeInputIds.putScalar(new long[]{0, padCol}, state.lastGeneratedToken);
+            }
             if (state.pleHasher != null && state.decodePleNgramIds != null) {
                 state.pleHasher.writeSingleTokenInto(
                         state.decodePleNgramIds, state.lastGeneratedToken, state.plePrevTokens, true);
@@ -8152,7 +8234,12 @@ public class GenerationPipeline implements AutoCloseable {
             INDArray freshMask = null;
             boolean maskUpdatedOnDevice = false;
             if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
-                if (state.rotatingSlotMap != null) {
+                if (decodeWidth > 1) {
+                    freshMask = DecoderInputBuilder.buildInGraphWindowMask(
+                            DecoderInputBuilder.chainParents(1, decodeWidth),
+                            state.cachePosition, 1, decodeWidth, state.maxKvLen, state.maskDtype);
+                    state.decodeCausalMask.assign(freshMask);
+                } else if (state.rotatingSlotMap != null) {
                     float maskValue =
                             state.maskDtype == DataType.HALF
                                     || state.maskDtype == DataType.FLOAT16
@@ -8296,6 +8383,201 @@ public class GenerationPipeline implements AutoCloseable {
                 .lateSteadyStateTokensPerSecond(0.0)
                 .effectiveTokensPerSecond(
                         timeMs > 0 ? tokenIds.length * 1000.0 / timeMs : 0.0)
+                .sessionId(state.sessionId)
+                .build();
+    }
+
+    /**
+     * Multi-token speculative verification loop for constrained in-graph KV decoding (JSON schemas,
+     * tool-call grammars). Keeps the frozen {@code [1, decodeWidth]} DSP/CUDA-graph plan shape stable
+     * across rounds while verifying drafted tokens through {@link ConstraintMasker}.
+     */
+    private GenerationResult runInGraphConstrainedSpeculativeDecode(
+            InGraphKvState state,
+            int remainingTokens,
+            boolean isContinuation,
+            long startTime) {
+        int decodeWidth = (int) state.decodeInputIds.size(1);
+        int maxDraftK = decodeWidth - 1;
+        NgramSpeculator speculator = NgramSpeculator.withWideSuffixCopy(
+                3, Math.min(8, Math.max(1, maxDraftK)), Math.max(1, maxDraftK));
+
+        List<Integer> callGenerated = new ArrayList<>();
+        List<Integer> historyForDraft = new ArrayList<>();
+        if (state.residentTokenIds != null) {
+            for (int tid : state.residentTokenIds) {
+                historyForDraft.add(tid);
+            }
+        }
+        if (historyForDraft.isEmpty() && state.generatedSoFar != null) {
+            historyForDraft.addAll(state.generatedSoFar);
+        }
+
+        Map<String, INDArray> liveKv =
+                state.isQuantizedV2 ? state.quantizedKvBuffers : state.staticKvBuffers;
+        Map<String, INDArray> decodeInputs = new HashMap<>();
+        decodeInputs.put(state.inputIdsName, state.decodeInputIds);
+        if (state.causalMaskName != null && state.decodeCausalMask != null) {
+            decodeInputs.put(state.causalMaskName, state.decodeCausalMask);
+        }
+        if (state.posOffsetName != null && state.decodePositionOffset != null) {
+            decodeInputs.put(state.posOffsetName, state.decodePositionOffset);
+        }
+        if (state.cachePosName != null && state.decodeCachePosition != null) {
+            decodeInputs.put(state.cachePosName, state.decodeCachePosition);
+        }
+        if (state.actualSeqLenName != null && state.decodeActualSequenceLength != null) {
+            decodeInputs.put(state.actualSeqLenName, state.decodeActualSequenceLength);
+        }
+        if (liveKv != null) {
+            for (Map.Entry<String, INDArray> entry : liveKv.entrySet()) {
+                if (decoder.hasVariable(entry.getKey())) {
+                    decodeInputs.put(entry.getKey(), entry.getValue());
+                }
+            }
+        }
+        putRecurrentCommitFlag(decodeInputs);
+        String[] decodeOutputsArr = state.decodeOutputNames.toArray(new String[0]);
+
+        int remaining = Math.max(0, remainingTokens);
+        int totalProposed = 0;
+        int totalAccepted = 0;
+        int specRounds = 0;
+
+        log.info("[Constraint-Spec] Entering constrained speculative in-graph KV decode loop: remainingTokens={} width={}",
+                remaining, decodeWidth);
+
+        while (remaining > 0) {
+            if (state.stopTokenIds.contains(state.lastGeneratedToken)
+                    || state.cachePosition + decodeWidth > state.maxKvLen
+                    || (state.constraintMasker != null && state.constraintMasker.isComplete())) {
+                break;
+            }
+
+            int[] rawDrafts = speculator.speculate(historyForDraft);
+            int maxAllowedDrafts = Math.min(maxDraftK, Math.max(0, remaining - 1));
+            int draftCount = rawDrafts != null ? Math.min(rawDrafts.length, maxAllowedDrafts) : 0;
+            int wActive = draftCount + 1;
+
+            state.decodeInputIds.putScalar(new long[]{0, 0}, state.lastGeneratedToken);
+            for (int j = 0; j < draftCount; j++) {
+                state.decodeInputIds.putScalar(new long[]{0, j + 1}, rawDrafts[j]);
+            }
+            for (int j = wActive; j < decodeWidth; j++) {
+                state.decodeInputIds.putScalar(new long[]{0, j}, state.lastGeneratedToken);
+            }
+
+            INDArray freshMask = null;
+            if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
+                freshMask = DecoderInputBuilder.buildInGraphWindowMask(
+                        DecoderInputBuilder.chainParents(wActive, decodeWidth),
+                        state.cachePosition, wActive, decodeWidth, state.maxKvLen, state.maskDtype);
+                state.decodeCausalMask.assign(freshMask);
+            }
+            if (state.decodePositionOffset != null) {
+                state.decodePositionOffset.putScalar(new long[]{}, (long) state.cachePosition);
+            }
+            if (state.decodeCachePosition != null) {
+                state.decodeCachePosition.putScalar(new long[]{}, (long) state.cachePosition);
+            }
+            if (state.decodeActualSequenceLength != null) {
+                state.decodeActualSequenceLength.putScalar(new long[]{}, (long) wActive);
+                state.decodeActualSequenceLength.syncToDevice();
+            }
+            if (freshMask != null) {
+                Nd4j.getExecutioner().commit();
+                freshMask.close();
+            }
+            state.decodeInputIds.syncToDevice();
+            if (state.decodeCausalMask != null && !state.decodeCausalMask.isEmpty()) {
+                state.decodeCausalMask.syncToDevice();
+            }
+            if (state.decodePositionOffset != null) {
+                state.decodePositionOffset.syncToDevice();
+            }
+            if (state.decodeCachePosition != null) {
+                state.decodeCachePosition.syncToDevice();
+            }
+
+            Map<String, INDArray> outputs = decoder.outputDirect(decodeInputs, decodeOutputsArr);
+            INDArray logits = outputs.get(state.logitsName);
+            if (logits == null) {
+                throw new IllegalStateException(
+                        "Constrained speculative decode did not return logits '" + state.logitsName
+                                + "': " + outputs.keySet());
+            }
+
+            ConstrainedSpecVerifyResult verified = verifyConstrainedDraftWindow(
+                    logits, rawDrafts, draftCount, remaining,
+                    state.sampling, state.generatedSoFar, state.rng,
+                    state.constraintMasker, tokenizer, state.stopTokenIds,
+                    () -> matchesConfiguredStopSequence(state.generatedSoFar));
+            logits.close();
+
+            closeGeneratedKvOutputs(outputs, state.kvInputNames);
+            for (INDArray output : outputs.values()) {
+                if (output != null && !output.wasClosed()) {
+                    output.close();
+                }
+            }
+
+            state.releaseRecurrentCopyDonors();
+            int emittedCount = verified.emittedTokens.size();
+            state.cachePosition += emittedCount;
+            if (emittedCount > 0) {
+                state.lastGeneratedToken = verified.emittedTokens.get(emittedCount - 1);
+                callGenerated.addAll(verified.emittedTokens);
+                historyForDraft.addAll(verified.emittedTokens);
+            }
+            remaining -= emittedCount;
+            if (draftCount > 0) {
+                totalProposed += draftCount;
+                totalAccepted += verified.draftAccepted;
+                specRounds++;
+                speculator.recordOutcome(draftCount, verified.draftAccepted);
+            }
+
+            if (verified.stopped || emittedCount == 0) {
+                break;
+            }
+        }
+
+        if (totalProposed > 0) {
+            cumulativeSpeculativeProposed.addAndGet(totalProposed);
+            cumulativeSpeculativeAccepted.addAndGet(totalAccepted);
+            cumulativeSpeculativeSteps.addAndGet(specRounds);
+            lastSpeculativeAcceptanceRate = (double) totalAccepted / (double) totalProposed;
+        }
+
+        List<Integer> callTokens = isContinuation
+                ? callGenerated
+                : new ArrayList<>(state.generatedSoFar);
+        int[] tokenIds = callTokens.stream().mapToInt(Integer::intValue).toArray();
+        boolean hitEos = tokenIds.length > 0
+                && state.stopTokenIds.contains(tokenIds[tokenIds.length - 1]);
+        boolean hitStopSequence = matchesConfiguredStopSequence(state.generatedSoFar);
+        state.eosReached = state.eosReached || hitEos || hitStopSequence;
+        updateResidentTokenIds(state);
+
+        String text = decodeGeneratedText(tokenIds, state.stopTokenIds);
+        long timeMs = System.currentTimeMillis() - startTime;
+        log.info("[Constraint-Spec] Complete: callTokens={} proposed={} accepted={} rounds={} cachePosition={} ({} ms)",
+                callTokens.size(), totalProposed, totalAccepted, specRounds, state.cachePosition, timeMs);
+
+        return GenerationResult.builder()
+                .text(text)
+                .tokenIds(tokenIds)
+                .generatedTokenCount(tokenIds.length)
+                .promptTokenCount(state.promptTokenCount)
+                .totalTokenCount(state.promptTokenCount + state.generatedSoFar.size())
+                .finishReason(hitStopSequence ? GenerationResult.FinishReason.STOP_SEQUENCE
+                        : hitEos ? GenerationResult.FinishReason.EOS
+                        : GenerationResult.FinishReason.MAX_TOKENS)
+                .generationTimeMs(timeMs)
+                .tokensPerSecond(timeMs > 0 ? tokenIds.length * 1000.0 / timeMs : 0.0)
+                .steadyStateTokensPerSecond(0.0)
+                .lateSteadyStateTokensPerSecond(0.0)
+                .effectiveTokensPerSecond(timeMs > 0 ? tokenIds.length * 1000.0 / timeMs : 0.0)
                 .sessionId(state.sessionId)
                 .build();
     }
@@ -8937,11 +9219,45 @@ public class GenerationPipeline implements AutoCloseable {
             if (stepTokens <= 0) stepTokens = 1;
             List<Integer> loopTokens = new ArrayList<>();
             long start = System.currentTimeMillis();
+            RepetitionGuard.ThinkingLoopWatch thinkWatch =
+                    (guard != null && guard.isThinkingLoopWatchEnabled()) ? guard.newThinkingLoopWatch() : null;
+            if (thinkWatch != null && !state.generatedSoFar.isEmpty()) {
+                for (int tok : state.generatedSoFar) {
+                    thinkWatch.observeToken(tok);
+                }
+            }
             while (!state.eosReached && !state.cancelRequested && getRemainingCapacity() > 0) {
                 GenerationResult step = continueGeneration(stepTokens);
-                for (int t : step.getTokenIds()) loopTokens.add(t);
-                if (step.getTokenIds().length == 0) break;   // nothing produced (capacity exhausted)
-                if (guard != null && guard.isDegenerate(state.generatedSoFar)) {
+                int[] stepIds = step.getTokenIds();
+                for (int t : stepIds) loopTokens.add(t);
+                if (stepIds.length == 0) break;   // nothing produced (capacity exhausted)
+                if (thinkWatch != null) {
+                    RepetitionGuard.TriggerReason reason = RepetitionGuard.TriggerReason.NONE;
+                    for (int t : stepIds) {
+                        reason = thinkWatch.observeToken(t);
+                        if (reason != RepetitionGuard.TriggerReason.NONE) {
+                            break;
+                        }
+                    }
+                    if (reason != RepetitionGuard.TriggerReason.NONE) {
+                        if (guard.hasGracefulThinkWrapUp() && !thinkWatch.isWrappedUp()
+                                && !state.eosReached && getRemainingCapacity() > 0) {
+                            int[] closeIds = guard.getThinkCloseTokenIds();
+                            if (closeIds != null && closeIds.length > 0 && closeIds.length <= getRemainingCapacity()) {
+                                log.info("ThinkingLoopWatch tripped ({}) in session {}; injecting graceful </think> wrap-up ({} tokens)",
+                                        reason, state.sessionId, closeIds.length);
+                                append(closeIds);
+                                for (int cid : closeIds) {
+                                    loopTokens.add(cid);
+                                }
+                                thinkWatch.markWrappedUp();
+                                continue;
+                            }
+                        }
+                        return buildLoopResult(loopTokens, GenerationResult.FinishReason.REPETITION, start);
+                    }
+                }
+                if (guard != null && !guard.hasGracefulThinkWrapUp() && guard.isDegenerate(state.generatedSoFar)) {
                     return buildLoopResult(loopTokens, GenerationResult.FinishReason.REPETITION, start);
                 }
             }
@@ -11216,10 +11532,11 @@ public class GenerationPipeline implements AutoCloseable {
             prepared.repairBatchValueOutputIdx = batchRepairOutputsRequested.indexOf(MTP_VALUE_STATES_NAME);
             prepared.repairBatchQsaKRawOutputIdx = mtpQsaKRawName != null
                     ? batchRepairOutputsRequested.indexOf(mtpQsaKRawName) : -1;
-            // Required: ids, target hidden, position offset, key/value outputs.
-            // Optional (may be pruned from the K/V-only dependency set): attention
-            // mask, cache position, past-K/V graph inputs. -1 marks an absent
-            // binding; anything below -1 fails.
+            // Required: ids, target hidden, key/value outputs.
+            // Optional (may be pruned from the K/V-only dependency set, incl. NoPE
+            // predictors like NemoChonk): position offset, attention mask, cache
+            // position, past-K/V graph inputs. -1 marks an absent binding; anything
+            // below -1 fails.
             if (prepared.repairBatchInputIdsExtIdx < 0
                     || prepared.repairBatchTargetHiddenExtIdx < 0
                     || prepared.repairBatchPositionOffsetExtIdx < -1

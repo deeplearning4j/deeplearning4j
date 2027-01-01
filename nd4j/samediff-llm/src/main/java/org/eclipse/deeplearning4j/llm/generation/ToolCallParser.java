@@ -739,4 +739,191 @@ public final class ToolCallParser {
         }
         return List.copyOf(result.values());
     }
+
+    /** Event emitted incrementally by {@link AtemStreamParser} (Strata PR #12043). */
+    public static final class AtemStreamEvent {
+        public enum Kind {
+            CONTENT,
+            TOOL_START,
+            TOOL_ARGS_DELTA,
+            TOOL_END
+        }
+
+        private final Kind kind;
+        private final int callIndex;
+        private final String toolName;
+        private final String paramName;
+        private final String delta;
+
+        public AtemStreamEvent(Kind kind, int callIndex, String toolName, String paramName, String delta) {
+            this.kind = kind;
+            this.callIndex = callIndex;
+            this.toolName = toolName;
+            this.paramName = paramName;
+            this.delta = delta == null ? "" : delta;
+        }
+
+        public Kind getKind() { return kind; }
+        public int getCallIndex() { return callIndex; }
+        public String getToolName() { return toolName; }
+        public String getParamName() { return paramName; }
+        public String getDelta() { return delta; }
+    }
+
+    /**
+     * Stateful incremental parser for Muse-Glimmer ATEM tool calls
+     * ({@code <atem:function_calls><atem:invoke name="..."><atem:parameter name="...">...</atem:parameter></atem:invoke></atem:function_calls>}).
+     *
+     * <p>Emits {@link AtemStreamEvent.Kind#TOOL_START}, live {@link AtemStreamEvent.Kind#TOOL_ARGS_DELTA}
+     * string chunks, and {@link AtemStreamEvent.Kind#TOOL_END} as tokens arrive so streaming SSE clients
+     * never stall or hit idle timeouts during large tool-argument writes.</p>
+     */
+    public static final class AtemStreamParser {
+        private static final String OPEN_BLOCK = "<atem:function_calls>";
+        private static final String CLOSE_BLOCK = "</atem:function_calls>";
+        private static final String OPEN_INVOKE_PREFIX = "<atem:invoke ";
+        private static final String CLOSE_INVOKE = "</atem:invoke>";
+        private static final String OPEN_PARAM_PREFIX = "<atem:parameter ";
+        private static final String CLOSE_PARAM = "</atem:parameter>";
+        private static final Pattern NAME_ATTR = Pattern.compile("name=\"([^\"]+)\"");
+
+        private enum State { PROSE, IN_BLOCK, IN_INVOKE, IN_PARAM }
+
+        private State state = State.PROSE;
+        private final StringBuilder buf = new StringBuilder();
+        private int callIndex = -1;
+        private String currentTool = null;
+        private String currentParam = null;
+
+        /** Feed the next token/chunk and collect all newly ready incremental events. */
+        public List<AtemStreamEvent> feed(String chunk) {
+            if (chunk == null || chunk.isEmpty()) {
+                return List.of();
+            }
+            buf.append(chunk);
+            List<AtemStreamEvent> events = new ArrayList<>();
+            boolean progress = true;
+            while (progress) {
+                progress = false;
+                switch (state) {
+                    case PROSE: {
+                        int idx = buf.indexOf(OPEN_BLOCK);
+                        if (idx >= 0) {
+                            if (idx > 0) {
+                                events.add(new AtemStreamEvent(AtemStreamEvent.Kind.CONTENT, -1, null, null,
+                                        buf.substring(0, idx)));
+                            }
+                            buf.delete(0, idx + OPEN_BLOCK.length());
+                            state = State.IN_BLOCK;
+                            progress = true;
+                        } else {
+                            int safeLen = safePrefixLength(buf, OPEN_BLOCK);
+                            if (safeLen > 0) {
+                                events.add(new AtemStreamEvent(AtemStreamEvent.Kind.CONTENT, -1, null, null,
+                                        buf.substring(0, safeLen)));
+                                buf.delete(0, safeLen);
+                            }
+                        }
+                        break;
+                    }
+                    case IN_BLOCK: {
+                        int closeIdx = buf.indexOf(CLOSE_BLOCK);
+                        int invokeIdx = buf.indexOf(OPEN_INVOKE_PREFIX);
+                        if (invokeIdx >= 0 && (closeIdx < 0 || invokeIdx < closeIdx)) {
+                            int tagEnd = buf.indexOf(">", invokeIdx);
+                            if (tagEnd >= 0) {
+                                String tag = buf.substring(invokeIdx, tagEnd + 1);
+                                Matcher m = NAME_ATTR.matcher(tag);
+                                currentTool = m.find() ? unescapeXmlAttr(m.group(1)) : "";
+                                callIndex++;
+                                buf.delete(0, tagEnd + 1);
+                                state = State.IN_INVOKE;
+                                events.add(new AtemStreamEvent(
+                                        AtemStreamEvent.Kind.TOOL_START, callIndex, currentTool, null, ""));
+                                progress = true;
+                            }
+                        } else if (closeIdx >= 0) {
+                            buf.delete(0, closeIdx + CLOSE_BLOCK.length());
+                            state = State.PROSE;
+                            progress = true;
+                        }
+                        break;
+                    }
+                    case IN_INVOKE: {
+                        int closeIdx = buf.indexOf(CLOSE_INVOKE);
+                        int paramIdx = buf.indexOf(OPEN_PARAM_PREFIX);
+                        if (paramIdx >= 0 && (closeIdx < 0 || paramIdx < closeIdx)) {
+                            int tagEnd = buf.indexOf(">", paramIdx);
+                            if (tagEnd >= 0) {
+                                String tag = buf.substring(paramIdx, tagEnd + 1);
+                                Matcher m = NAME_ATTR.matcher(tag);
+                                currentParam = m.find() ? unescapeXmlAttr(m.group(1)) : "";
+                                buf.delete(0, tagEnd + 1);
+                                state = State.IN_PARAM;
+                                progress = true;
+                            }
+                        } else if (closeIdx >= 0) {
+                            buf.delete(0, closeIdx + CLOSE_INVOKE.length());
+                            events.add(new AtemStreamEvent(
+                                    AtemStreamEvent.Kind.TOOL_END, callIndex, currentTool, null, ""));
+                            currentTool = null;
+                            state = State.IN_BLOCK;
+                            progress = true;
+                        }
+                        break;
+                    }
+                    case IN_PARAM: {
+                        int closeIdx = buf.indexOf(CLOSE_PARAM);
+                        if (closeIdx >= 0) {
+                            if (closeIdx > 0) {
+                                events.add(new AtemStreamEvent(AtemStreamEvent.Kind.TOOL_ARGS_DELTA,
+                                        callIndex, currentTool, currentParam, buf.substring(0, closeIdx)));
+                            }
+                            buf.delete(0, closeIdx + CLOSE_PARAM.length());
+                            currentParam = null;
+                            state = State.IN_INVOKE;
+                            progress = true;
+                        } else {
+                            int safeLen = safePrefixLength(buf, CLOSE_PARAM);
+                            if (safeLen > 0) {
+                                events.add(new AtemStreamEvent(AtemStreamEvent.Kind.TOOL_ARGS_DELTA,
+                                        callIndex, currentTool, currentParam, buf.substring(0, safeLen)));
+                                buf.delete(0, safeLen);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            return events;
+        }
+
+        /** Flush any trailing prose when the stream ends. */
+        public List<AtemStreamEvent> finish() {
+            if (state == State.PROSE && buf.length() > 0) {
+                String tail = buf.toString();
+                buf.setLength(0);
+                return List.of(new AtemStreamEvent(AtemStreamEvent.Kind.CONTENT, -1, null, null, tail));
+            }
+            return List.of();
+        }
+
+        private static int safePrefixLength(StringBuilder sb, String marker) {
+            int maxKeep = Math.min(sb.length(), marker.length() - 1);
+            for (int keep = maxKeep; keep > 0; keep--) {
+                boolean match = true;
+                int start = sb.length() - keep;
+                for (int i = 0; i < keep; i++) {
+                    if (sb.charAt(start + i) != marker.charAt(i)) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    return start;
+                }
+            }
+            return sb.length();
+        }
+    }
 }

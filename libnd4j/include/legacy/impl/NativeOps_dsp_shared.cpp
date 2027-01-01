@@ -33,6 +33,7 @@
 #include <execution/LaunchContext.h>
 #include <exceptions/ErrorContextProbeGuard.h>
 #include <graph/DspDiagnostics.h>
+#include <graph/kernelspec/KernelSpecSideLoader.h>
 #include <legacy/NativeOps.h>
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/GraphBackend.h>
@@ -1626,6 +1627,69 @@ const char* opCoverageLedgerLaneAudit() {
   static thread_local std::string failures;
   failures = sd::kernelspec::nativeCoverageLaneNameForBackendAuditFailures();
   return failures.c_str();
+}
+
+const char* loadCustomKernelSpecsFromJson(const char* json, const char* sourceHint) {
+  static thread_local std::string result;
+  try {
+    if (json == nullptr) {
+      result = "ERROR:json is null";
+      return result.c_str();
+    }
+    const std::string hint = sourceHint != nullptr ? std::string(sourceHint) : std::string();
+    const auto res = sd::kernelspec::loadSideLoadedKernelSpecsFromJson(json, hint);
+    result = res.ok ? std::string() : (std::string("ERROR:") + res.error);
+  } catch (const std::exception& e) {
+    result = std::string("ERROR:") + e.what();
+  } catch (...) {
+    result = "ERROR:unknown non-std exception";
+  }
+  return result.c_str();
+}
+
+const char* loadCustomKernelSpecsFromFile(const char* path) {
+  static thread_local std::string result;
+  try {
+    if (path == nullptr || path[0] == '\0') {
+      result = "ERROR:path is null or empty";
+      return result.c_str();
+    }
+    const auto res = sd::kernelspec::loadSideLoadedKernelSpecsFromFile(path);
+    result = res.ok ? std::string() : (std::string("ERROR:") + res.error);
+  } catch (const std::exception& e) {
+    result = std::string("ERROR:") + e.what();
+  } catch (...) {
+    result = "ERROR:unknown non-std exception";
+  }
+  return result.c_str();
+}
+
+const char* unloadCustomKernelSpecBundle(const char* bundleId) {
+  static thread_local std::string result;
+  try {
+    if (bundleId == nullptr || bundleId[0] == '\0') {
+      result = "ERROR:bundleId is null or empty";
+      return result.c_str();
+    }
+    std::string err;
+    const bool ok = sd::kernelspec::unloadSideLoadedKernelSpecBundle(bundleId, &err);
+    result = ok ? std::string() : (std::string("ERROR:") + err);
+  } catch (const std::exception& e) {
+    result = std::string("ERROR:") + e.what();
+  } catch (...) {
+    result = "ERROR:unknown non-std exception";
+  }
+  return result.c_str();
+}
+
+void resetCustomKernelSpecs() {
+  sd::kernelspec::resetSideLoadedKernelSpecs();
+}
+
+const char* describeSideLoadedKernelSpecs() {
+  static thread_local std::string summary;
+  summary = sd::kernelspec::describeSideLoadedKernelSpecs();
+  return summary.c_str();
 }
 
 void setPlanRandomGenerator(sd::Pointer planHandle, OpaqueRandomGenerator* rng) {

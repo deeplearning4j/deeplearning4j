@@ -1452,6 +1452,12 @@ Status NativeDynamicShapePlan::platformTryFrozenFastPath(
   auto tPublish0 = stamp();
   for (int i = 0; i < numRequestedOutputs_; i++) {
     int slotIdx = requestedOutputSlotIndices_[i];
+    if (slotIdx >= 0 && slotIdx < totalOutputSlots_ &&
+        hasControlFlow_ && slotIsDead_ != nullptr &&
+        slotIdx < slotIsDeadSize_ && slotIsDead_[slotIdx]) {
+      requestedOutputs[i] = nullptr;
+      continue;
+    }
     if (slotIdx < 0 || slotIdx >= totalOutputSlots_ ||
         outputSlots_[slotIdx] == nullptr) {
       DSP_DIAG(EXECUTE,

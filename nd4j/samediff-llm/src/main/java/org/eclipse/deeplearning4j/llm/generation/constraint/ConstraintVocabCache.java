@@ -228,9 +228,25 @@ public class ConstraintVocabCache {
     }
 
     /**
-     * Computes the allowed set from scratch for the given state.
+     * Computes the allowed set from scratch for the given state. When {@code idToPiece} is a
+     * {@link ConstraintPieceTable} matching {@code vocabSize}, walks its lazily constructed
+     * codepoint prefix trie and prunes dead subtrees via {@link TextConstraint#canPrunePrefix}.
      */
     private static Entry computeAllowedTokens(
+            TextConstraint constraint,
+            String emittedText,
+            int vocabSize,
+            IntFunction<String> idToPiece) {
+        if (idToPiece instanceof ConstraintPieceTable) {
+            ConstraintPieceTable table = (ConstraintPieceTable) idToPiece;
+            if (table.vocabSize() == vocabSize) {
+                return computeAllowedTokensWithTrie(constraint, emittedText, vocabSize, table.getPrefixTrie());
+            }
+        }
+        return computeAllowedTokensLinear(constraint, emittedText, vocabSize, idToPiece);
+    }
+
+    static Entry computeAllowedTokensLinear(
             TextConstraint constraint,
             String emittedText,
             int vocabSize,
@@ -249,6 +265,68 @@ public class ConstraintVocabCache {
             }
         }
         return new Entry(allowed, count == ids.length ? ids : Arrays.copyOf(ids, count));
+    }
+
+    private static Entry computeAllowedTokensWithTrie(
+            TextConstraint constraint,
+            String emittedText,
+            int vocabSize,
+            ConstraintPieceTable.PrefixTrie trie) {
+        boolean[] allowed = new boolean[vocabSize];
+        int[] ids = new int[Math.min(vocabSize, 64)];
+        int[] countHolder = new int[]{0};
+        int[][] idsHolder = new int[][]{ids};
+        visitTrieChildren(constraint, emittedText, vocabSize, trie.root, allowed, idsHolder, countHolder);
+        int count = countHolder[0];
+        int[] resultIds = count == idsHolder[0].length ? idsHolder[0] : Arrays.copyOf(idsHolder[0], count);
+        Arrays.sort(resultIds);
+        return new Entry(allowed, resultIds);
+    }
+
+    private static void visitTrieChildren(
+            TextConstraint constraint,
+            String emittedText,
+            int vocabSize,
+            ConstraintPieceTable.PrefixTrie.Node parent,
+            boolean[] allowed,
+            int[][] idsHolder,
+            int[] countHolder) {
+        for (ConstraintPieceTable.PrefixTrie.Node child : parent.children) {
+            if (child.children.length == 0) {
+                if (child.tokenIds != null && constraint.canExtend(emittedText, child.prefix)) {
+                    recordAllowed(child.tokenIds, vocabSize, allowed, idsHolder, countHolder);
+                }
+                continue;
+            }
+            if (constraint.canPrunePrefix(emittedText, child.prefix)) {
+                continue;
+            }
+            if (child.tokenIds != null && constraint.canExtend(emittedText, child.prefix)) {
+                recordAllowed(child.tokenIds, vocabSize, allowed, idsHolder, countHolder);
+            }
+            visitTrieChildren(constraint, emittedText, vocabSize, child, allowed, idsHolder, countHolder);
+        }
+    }
+
+    private static void recordAllowed(
+            int[] tokenIds,
+            int vocabSize,
+            boolean[] allowed,
+            int[][] idsHolder,
+            int[] countHolder) {
+        int count = countHolder[0];
+        int[] ids = idsHolder[0];
+        for (int id : tokenIds) {
+            if (!allowed[id]) {
+                allowed[id] = true;
+                if (count == ids.length) {
+                    ids = Arrays.copyOf(ids, Math.min(vocabSize, Math.max(1, count * 2)));
+                }
+                ids[count++] = id;
+            }
+        }
+        idsHolder[0] = ids;
+        countHolder[0] = count;
     }
 
     /**

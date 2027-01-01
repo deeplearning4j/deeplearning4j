@@ -435,7 +435,25 @@ static std::vector<::sd::cuda::CaptureOutputCoverage> classifyZeroNodeOutputs(
       continue;
     }
     DataBuffer* buffer = out->dataBuffer();
-    if (buffer == nullptr || !buffer->isValid() || buffer->isClosed()) continue;
+    if (buffer == nullptr || !buffer->isValid() || buffer->isClosed()) {
+      // An elided parallel-matmul branch member intentionally leaves its intermediate
+      // output unmaterialized because the head wrote directly into the absorbed trailing
+      // concat output slot (TVM PR #21408). Credit it when the head captured nodes.
+      if (slot.flags.parallelMatmul.isMember && !slot.flags.parallelMatmul.isAbsorbedConcat) {
+        const int headIdx = slot.flags.parallelMatmul.headSlot;
+        if (headIdx >= 0 && headIdx < numSlots && slots[headIdx].flags.parallelMatmul.isHead &&
+            slots[headIdx].flags.parallelMatmul.elideBranchOutputs) {
+          for (const auto& entry : priorAudit) {
+            if (entry.slotIndex == headIdx && entry.nodesContributed > 0 &&
+                entry.hasDeviceWriteSet && !entry.deviceWrittenOutputSlots.empty()) {
+              result[o] = Coverage::ELIDED_FUSED_INTERMEDIATE;
+              break;
+            }
+          }
+        }
+      }
+      continue;
+    }
 
     if (slot.frozenConstantSlot()) {
       result[o] = Coverage::FROZEN_CONSTANT;
@@ -514,6 +532,30 @@ static std::vector<::sd::cuda::CaptureOutputCoverage> classifyZeroNodeOutputs(
         }
         if (result[o] != Coverage::UNVERIFIED) break;
       }
+    } else if (slot.flags.parallelMatmul.isMember) {
+      // Parallel horizontal MatMul member (or absorbed trailing concat): the head slot
+      // executed the combined GEMM and wrote all non-elided branch outputs and any
+      // absorbed trailing concat output during its captured step.
+      const int headIdx = slot.flags.parallelMatmul.headSlot;
+      if (headIdx >= 0 && headIdx < numSlots && slots[headIdx].flags.parallelMatmul.isHead) {
+        const NativeSlot& head = slots[headIdx];
+        for (const auto& entry : priorAudit) {
+          if (entry.slotIndex != headIdx || entry.nodesContributed == 0) continue;
+          for (int written : entry.deviceWrittenOutputSlots) {
+            if (written == outIdx && capturedDeviceAliasIsValid(out, outputSlots[written])) {
+              result[o] = Coverage::FUSED_PRODUCER;
+              break;
+            }
+          }
+          if (result[o] == Coverage::UNVERIFIED &&
+              head.flags.parallelMatmul.elideBranchOutputs &&
+              !slot.flags.parallelMatmul.isAbsorbedConcat &&
+              entry.hasDeviceWriteSet && !entry.deviceWrittenOutputSlots.empty()) {
+            result[o] = Coverage::ELIDED_FUSED_INTERMEDIATE;
+          }
+          if (result[o] != Coverage::UNVERIFIED) break;
+        }
+      }
     }
   }
   return result;
@@ -534,16 +576,39 @@ static std::vector<::sd::cuda::CaptureOutputCoverage> classifyZeroNodeOutputs(
   if (entry.nodesContributed > 0) {
     entry.kernels = 1;  // same conservative presence convention as recordSlotAudit
     entry.hasDeviceWriteSet = true;
-    const NativeSlot* writer = &slot;
-    const int count = slot.fusedChain.fusedChainLength;
-    if (slot.fusedChain.isFusedChainHead && count > 0 && count <= MAX_FUSED_CHAIN) {
-      int finalStep = slot.fusedChain.fusedChainSlots[count - 1];
-      if (finalStep >= 0 && finalStep < numSlots_) writer = &slots_[finalStep];
-    }
-    for (int o = 0; o < writer->wiring.numOutputs; ++o) {
-      int output = writer->wiring.outputSlotIndices[o];
-      if (output >= 0 && output < totalOutputSlots_ && outputSlots_[output] != nullptr &&
-          !outputSlots_[output]->isEmpty()) entry.deviceWrittenOutputSlots.push_back(output);
+    if (slot.flags.parallelMatmul.isHead) {
+      const auto& pm = slot.flags.parallelMatmul;
+      auto recordSlotOutputs = [&](int sIdx) {
+        if (sIdx < 0 || sIdx >= numSlots_) return;
+        const NativeSlot& ws = slots_[sIdx];
+        for (int o = 0; o < ws.wiring.numOutputs; ++o) {
+          int output = ws.wiring.outputSlotIndices[o];
+          if (output >= 0 && output < totalOutputSlots_ && outputSlots_[output] != nullptr &&
+              !outputSlots_[output]->isEmpty()) {
+            entry.deviceWrittenOutputSlots.push_back(output);
+          }
+        }
+      };
+      if (!pm.elideBranchOutputs) {
+        for (int m = 0; m < pm.numMembers && m < MAX_PARALLEL_MATMUL; ++m) {
+          recordSlotOutputs(pm.memberSlots[m]);
+        }
+      }
+      if (pm.trailingConcatSlot >= 0) {
+        recordSlotOutputs(pm.trailingConcatSlot);
+      }
+    } else {
+      const NativeSlot* writer = &slot;
+      const int count = slot.fusedChain.fusedChainLength;
+      if (slot.fusedChain.isFusedChainHead && count > 0 && count <= MAX_FUSED_CHAIN) {
+        int finalStep = slot.fusedChain.fusedChainSlots[count - 1];
+        if (finalStep >= 0 && finalStep < numSlots_) writer = &slots_[finalStep];
+      }
+      for (int o = 0; o < writer->wiring.numOutputs; ++o) {
+        int output = writer->wiring.outputSlotIndices[o];
+        if (output >= 0 && output < totalOutputSlots_ && outputSlots_[output] != nullptr &&
+            !outputSlots_[output]->isEmpty()) entry.deviceWrittenOutputSlots.push_back(output);
+      }
     }
   } else {
     entry.outputCoverage = classifyZeroNodeOutputs(
@@ -563,13 +628,15 @@ static bool slotSkipsPostReplayFixup(const NativeSlot& slot) {
   // register) ≈ 2.3s per 250-token decode (38.5 vs ~53 tok/s), with the ops
   // themselves costing ~3ms total.
   return slot.frozenConstantSlot() || slot.fusedChain.isFusedChainTail ||
-         slot.isViewCapableOp() ||
+         slot.isViewCapableOp() || slot.flags.parallelMatmul.isMember ||
          (slot.flags.ltEpilogueType > 0 && slot.flags.ltEpilogueMember > 0 && slot.isInPlaceFused());
 }
 
 static const char* postReplayFixupSkipReason(const NativeSlot& slot) {
   if (slot.frozenConstantSlot()) return "frozen constant output is stable";
   if (slot.fusedChain.isFusedChainTail) return "fused-chain tail output is produced by the chain head";
+  if (slot.flags.parallelMatmul.isMember)
+    return "parallel-matmul member output is produced by the group head";
   if (slot.flags.ltEpilogueType > 0 && slot.flags.ltEpilogueMember > 0 && slot.isInPlaceFused())
     return "epilogue-elided member output is produced by the fused upstream producer";
   if (slot.isViewCapableOp()) return "view/alias output — actuality follows the source buffer";
@@ -1441,6 +1508,16 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       if (CONFIGURED_CAPTURE_WORKSPACE <= ((size_t)-1) / 4) {
         adaptiveCeiling = CONFIGURED_CAPTURE_WORKSPACE * 4;
       }
+      // When warmup directly measured this segment's allocation traffic (e.g. a large
+      // transformer backward pass), clamping below the observed bytes guarantees
+      // CAPTURE_WORKSPACE_EXHAUSTED during capture. Allow measured samples up to half
+      // of free GPU memory beyond headroom.
+      if (gpuFree > CAPTURE_WORKSPACE_HEADROOM_BYTES) {
+        const size_t freeHalfCeiling = (gpuFree - CAPTURE_WORKSPACE_HEADROOM_BYTES) / 2;
+        if (freeHalfCeiling > adaptiveCeiling) {
+          adaptiveCeiling = freeHalfCeiling;
+        }
+      }
       size_t measuredWorkspace = seg.exec.warmupWorkspaceAllocationBytes;
       const size_t allocationCount = static_cast<size_t>(
           std::max(0, seg.exec.warmupWorkspaceAllocationCount));
@@ -2249,6 +2326,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
       }
       if (segments_.size() > 1) {
         size_t segmentWorkspaceTarget = workingSetWorkspace;
+        size_t segmentCeiling = adaptiveCeiling;
         const char* targetBasis = "output-byte estimate";
         if (hasWarmupAllocationSample) {
           segmentWorkspaceTarget = seg.exec.warmupWorkspaceAllocationBytes;
@@ -2264,12 +2342,18 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
           // The declared scratch inside the gross sample is reserved separately
           // after the scale-down below; do not count it twice.
           segmentWorkspaceTarget = withoutReservedCaptureScratch(segmentWorkspaceTarget);
+          if (gpuFree > headroom) {
+            const size_t freeHalfCeiling = (gpuFree - headroom) / 2;
+            if (freeHalfCeiling > segmentCeiling) {
+              segmentCeiling = freeHalfCeiling;
+            }
+          }
           targetBasis = "warmup allocation traffic";
         }
         const size_t minimumSegmentWorkspace =
-            std::min(static_cast<size_t>(32) * 1024 * 1024, adaptiveCeiling);
+            std::min(static_cast<size_t>(32) * 1024 * 1024, segmentCeiling);
         workspaceSize = std::max(minimumSegmentWorkspace,
-                                 std::min(segmentWorkspaceTarget, adaptiveCeiling));
+                                 std::min(segmentWorkspaceTarget, segmentCeiling));
         DSP_DIAG_SEG(MEMORY, segIdx,
                      "segmented capture workspace target seg[%d-%d]: basis=%s "
                      "configured=%zuMB outputEstimate=%zuMB warmupGross=%zuMB count=%d "
@@ -2280,7 +2364,7 @@ Status NativeDynamicShapePlan::executeSegmentWithGraph(
                      seg.exec.warmupWorkspaceAllocationBytes / (1024*1024),
                      seg.exec.warmupWorkspaceAllocationCount,
                      workspaceSize / (1024*1024),
-                     adaptiveCeiling / (1024*1024));
+                     segmentCeiling / (1024*1024));
       } else if (workingSetWorkspace > workspaceSize) {
         DSP_DIAG_SEG(MEMORY, segIdx,
                      "capture workspace grown from segment working set: configured=%zuMB "

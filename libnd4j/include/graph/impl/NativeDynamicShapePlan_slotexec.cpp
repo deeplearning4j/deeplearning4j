@@ -66,6 +66,9 @@
 #include <graph/dispatch/OpCoverageLedger.h>
 #include <graph/kernelspec/MatmulEpilogueBinding.h>
 #include <graph/kernelspec/MetaOpTable.h>
+#include <graph/dispatch/MatmulContractSlot.h>
+#include <graph/dispatch/MatmulGemmFlagsSlot.h>
+#include <ops/declarable/helpers/transforms.h>
 
 #include <algorithm>
 #include <cstring>
@@ -4904,6 +4907,29 @@ Status NativeDynamicShapePlan::executeSlot(
         syncOverrideDepth_);
   }
 
+  // ── Horizontal Parallel MatMul member skip (TVM PRs #21313, #21407, #21408) ──
+  // Member slots (other horizontal matmuls or an absorbed trailing concat) skip
+  // execution ONLY when their headSlot successfully executed the combined GEMM
+  // in this exact invocation (`invocationGeneration_`). Checked BEFORE input
+  // validation so an absorbed trailing concat does not trigger SLOT_INPUT_INVALID
+  // on intentionally unmaterialized elided branch placeholders.
+  if (slot.flags.parallelMatmul.isMember) {
+    const int headIdx = slot.flags.parallelMatmul.headSlot;
+    auto it = parallelMatmulCache_.find(headIdx);
+    if (it != parallelMatmulCache_.end() &&
+        it->second.lastSucceeded &&
+        invocationGeneration_ != 0 &&
+        it->second.lastInvocation == invocationGeneration_) {
+      DSP_DIAG(FUSION,
+               "PARALLEL_MATMUL_MEMBER_SKIP: step=%d op=%s head=%d absorbedConcat=%d",
+               stepIdx, slot.ident.opName.c_str(), headIdx,
+               slot.flags.parallelMatmul.isAbsorbedConcat ? 1 : 0);
+      slot.bumpGeneration();
+      backfillCachedOutputShapes(slot, outputSlots_, totalOutputSlots_);
+      return Status::OK;
+    }
+  }
+
   // ── Input validation ───────────────────────────────────────────────────────
   // Skip ALL input validation in frozen steady-state (executeCount >= 3):
   // by that point all slot inputs have been validated on prior executions
@@ -5094,6 +5120,14 @@ Status NativeDynamicShapePlan::executeSlot(
     }
   }
 
+  // ── Horizontal Parallel MatMul head execution (TVM PRs #21313, #21407, #21408) ──
+  if (slot.flags.parallelMatmul.isHead) {
+    Status pmStatus = Status::OK;
+    if (tryExecuteParallelMatmulHead(stepIdx, externalArrays, numExt, pmStatus)) {
+      return pmStatus;
+    }
+  }
+
   // ── FAST FROZEN PATH ─────────────────────────────────────────────────────
   // Once shapes are frozen and we've executed at least twice (past warmup +
   // capture), the context pool entry has valid output arrays with correct shapes
@@ -5131,6 +5165,8 @@ Status NativeDynamicShapePlan::executeSlot(
         !slot.frozenConstantSlot() &&
         !slot.fusedChain.isFusedChainHead &&
         !slot.fusedChain.isFusedChainTail &&
+        !slot.flags.parallelMatmul.isHead &&
+        !slot.flags.parallelMatmul.isMember &&
         !slot.flags.isDynamicShape)) {
       // Diagnostic: log why the frozen fast-path was not taken on first eligible execution
       if (DSP_DIAG_ENABLED(EXECUTE) && executeCount_ >= 4 && executeCount_ <= 5) {
@@ -7967,6 +8003,7 @@ Status NativeDynamicShapePlan::executeSlot(
       !slot.flags.isDynamicShape && !slot.hasDynamicOutputSize() &&
       !slot.frozenConstantSlot() && !slot.isListOp() && !slot.isIdentityOp() &&
       !slot.fusedChain.isFusedChainHead && !slot.fusedChain.isFusedChainTail &&
+      !slot.flags.parallelMatmul.isHead && !slot.flags.parallelMatmul.isMember &&
       slot.cf.controlFlowType == CF_NONE &&
       replayOrCpuSteady && contextPool_[stepIdx] != nullptr &&
       contextPool_[stepIdx]->shapeFunctionOverride() && slot.slotPhase.isSealed() &&
@@ -10358,6 +10395,7 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
       (slot.hasOpTrait(sd::ops::OP_TRAIT_SLICE) && slot.hasValueDependentShape()) ||
       slot.isListOp() || slot.isIdentityOp() ||
       slot.fusedChain.isFusedChainHead || slot.fusedChain.isFusedChainTail ||
+      slot.flags.parallelMatmul.isHead || slot.flags.parallelMatmul.isMember ||
       slot.cf.controlFlowType != CF_NONE) {
     return fallbackToExecuteSlot();
   }
@@ -10662,6 +10700,269 @@ Status NativeDynamicShapePlan::executeSlotGapFast(
     slot.bumpGeneration();
   }
   return result;
+}
+
+void NativeDynamicShapePlan::clearParallelMatmulCache() {
+  for (auto& kv : parallelMatmulCache_) {
+    delete kv.second.packedWeights;
+    kv.second.packedWeights = nullptr;
+    delete kv.second.mergedOutput;
+    kv.second.mergedOutput = nullptr;
+  }
+  parallelMatmulCache_.clear();
+}
+
+bool NativeDynamicShapePlan::tryExecuteParallelMatmulHead(
+    int stepIdx, NDArray** externalArrays, int numExt, Status& outStatus) {
+  outStatus = Status::OK;
+  if (stepIdx < 0 || stepIdx >= numSlots_ || invocationGeneration_ == 0) return false;
+  auto& slot = slots_[stepIdx];
+  const auto& pm = slot.flags.parallelMatmul;
+  if (!pm.isHead || pm.numMembers < 2 || pm.numMembers > MAX_PARALLEL_MATMUL) return false;
+
+  auto& entry = parallelMatmulCache_[stepIdx];
+  entry.headSlot = stepIdx;
+  entry.lastInvocation = invocationGeneration_;
+  entry.lastSucceeded = false;
+
+  kernelspec::MatmulGemmFlags gemmFlags;
+  if (!kernelspec::matmulGemmFlags(slot, gemmFlags) || gemmFlags.serialFma || gemmFlags.transposeZ ||
+      gemmFlags.alpha != 1.0 || gemmFlags.beta != 0.0) {
+    return false;
+  }
+  const bool transA = gemmFlags.transposeA;
+  const bool transB = gemmFlags.transposeB;
+
+  auto resolveSrc = [&](int srcIdx) -> NDArray* {
+    if (srcIdx >= 0) {
+      return (srcIdx < totalOutputSlots_) ? outputSlots_[srcIdx] : nullptr;
+    }
+    const int extIdx = -(srcIdx + 1);
+    return (externalArrays != nullptr && extIdx >= 0 && extIdx < numExt) ? externalArrays[extIdx] : nullptr;
+  };
+
+  auto hasLiveStorage = [](NDArray* arr) -> bool {
+    if (arr == nullptr || arr->isEmpty()) return false;
+    auto* db = arr->dataBuffer();
+    if (db == nullptr || !db->isValid()) return false;
+    return db->primary() != nullptr || db->special() != nullptr;
+  };
+
+  if (slot.wiring.numInputs != 2) return false;
+  NDArray* lhs = resolveSrc(slot.wiring.inputSourceIndices[0]);
+  if (!hasLiveStorage(lhs) || lhs->rankOf() < 2 || !DataTypeUtils::isR(lhs->dataType())) {
+    return false;
+  }
+  const DataType dtype = lhs->dataType();
+  const int rank = lhs->rankOf();
+  const LongType K_lhs = transA ? lhs->sizeAt(-2) : lhs->sizeAt(-1);
+  if (K_lhs <= 0) return false;
+
+  std::vector<NDArray*> weightArrs;
+  weightArrs.reserve(static_cast<size_t>(pm.numMembers));
+  std::vector<const void*> curPtrs;
+  curPtrs.reserve(static_cast<size_t>(pm.numMembers));
+  std::vector<std::vector<LongType>> curShapes;
+  curShapes.reserve(static_cast<size_t>(pm.numMembers));
+  std::vector<LongType> curCols;
+  curCols.reserve(static_cast<size_t>(pm.numMembers));
+
+  bool allWeightsStatic = true;
+  LongType totalCols = 0;
+  const size_t elemBytes = DataTypeUtils::sizeOf(dtype);
+  for (int m = 0; m < pm.numMembers; ++m) {
+    const int mSlot = pm.memberSlots[m];
+    if (mSlot < 0 || mSlot >= numSlots_) return false;
+    const NativeSlot& ms = slots_[mSlot];
+    if (ms.wiring.numInputs != 2 || ms.wiring.numOutputs != 1) return false;
+    const int rhsSrc = ms.wiring.inputSourceIndices[1];
+    NDArray* rhs = resolveSrc(rhsSrc);
+    // TVM PR #21407 runtime guard: RHS must be a rank-2 tensor matching LHS dtype & K.
+    if (!hasLiveStorage(rhs) || rhs->rankOf() != 2 || rhs->dataType() != dtype) {
+      return false;
+    }
+    const LongType K_m = transB ? rhs->sizeAt(1) : rhs->sizeAt(0);
+    const LongType N_m = transB ? rhs->sizeAt(0) : rhs->sizeAt(1);
+    if (K_m != K_lhs || N_m <= 0) return false;
+
+    const int rhsExtIdx = rhsSrc < 0 ? -(rhsSrc + 1) : -1;
+    const bool isMutableExt =
+        rhsExtIdx >= 0 &&
+        rhsExtIdx < static_cast<int>(externalInputIsVariable_.size()) &&
+        externalInputIsVariable_[static_cast<size_t>(rhsExtIdx)];
+    const bool isStaticWeight =
+        rhsSrc < 0 && !isMutableExt && ms.wiring.inputSourceTypes != nullptr &&
+        (ms.wiring.inputSourceTypes[1] == SOURCE_CONSTANT ||
+         ms.wiring.inputSourceTypes[1] == SOURCE_VARIABLE);
+    if (!isStaticWeight) allWeightsStatic = false;
+
+    const void* basePtr = rhs->specialBuffer() != nullptr ? rhs->specialBuffer() : rhs->buffer();
+    const void* effPtr = basePtr != nullptr
+                             ? static_cast<const void*>(static_cast<const uint8_t*>(basePtr) +
+                                                        static_cast<size_t>(rhs->offset()) * elemBytes)
+                             : nullptr;
+    weightArrs.push_back(rhs);
+    curPtrs.push_back(effPtr);
+    curShapes.push_back({rhs->sizeAt(0), rhs->sizeAt(1)});
+    curCols.push_back(N_m);
+    totalCols += N_m;
+  }
+
+  std::vector<LongType> mergedShape(static_cast<size_t>(rank));
+  for (int d = 0; d < rank; ++d) mergedShape[static_cast<size_t>(d)] = lhs->sizeAt(d);
+  mergedShape[static_cast<size_t>(rank - 2)] = transA ? lhs->sizeAt(-1) : lhs->sizeAt(-2);
+  mergedShape[static_cast<size_t>(rank - 1)] = totalCols;
+
+  int concatOutSlot = -1;
+  if (pm.trailingConcatSlot >= 0) {
+    if (pm.trailingConcatSlot >= numSlots_) return false;
+    const NativeSlot& cs = slots_[pm.trailingConcatSlot];
+    if (cs.wiring.numOutputs != 1 || cs.args.numIArgs < 1) return false;
+    LongType axis = cs.args.iArgs[0];
+    if (axis < 0) axis += rank;
+    if (axis != rank - 1) return false;
+    concatOutSlot = cs.wiring.outputSlotIndices[0];
+    if (concatOutSlot < 0 || concatOutSlot >= totalOutputSlots_) return false;
+  }
+
+  std::vector<LongType> packedShape =
+      transB ? std::vector<LongType>{totalCols, K_lhs} : std::vector<LongType>{K_lhs, totalCols};
+  bool needAllocPacked =
+      !hasLiveStorage(entry.packedWeights) ||
+      entry.packedWeights->dataType() != dtype ||
+      !entry.packedWeights->isSameShape(packedShape);
+  bool needConcatPacked =
+      needAllocPacked || !allWeightsStatic ||
+      entry.numMembers != pm.numMembers ||
+      entry.transB != transB ||
+      entry.dtype != dtype ||
+      entry.weightPtrs != curPtrs ||
+      entry.weightShapes != curShapes;
+
+  // Never allocate memory while a CUDA graph stream is actively capturing.
+  if (tl_graphExecutionActive) {
+    if (needAllocPacked) return false;
+    if (concatOutSlot >= 0) {
+      NDArray* existingCat = outputSlots_[concatOutSlot];
+      if (!hasLiveStorage(existingCat) || existingCat->dataType() != dtype || !existingCat->isSameShape(mergedShape)) {
+        return false;
+      }
+    } else if (!hasLiveStorage(entry.mergedOutput) || entry.mergedOutput->dataType() != dtype ||
+               !entry.mergedOutput->isSameShape(mergedShape)) {
+      return false;
+    }
+    if (!pm.elideBranchOutputs) {
+      for (int m = 0; m < pm.numMembers; ++m) {
+        const int outSlot = slots_[pm.memberSlots[m]].wiring.outputSlotIndices[0];
+        if (outSlot < 0 || outSlot >= totalOutputSlots_) return false;
+        std::vector<LongType> bShape = mergedShape;
+        bShape.back() = curCols[static_cast<size_t>(m)];
+        NDArray* existingB = outputSlots_[outSlot];
+        if (!hasLiveStorage(existingB) || existingB->dataType() != dtype || !existingB->isSameShape(bShape)) {
+          return false;
+        }
+      }
+    }
+  }
+
+  LaunchContext* lc = LaunchContext::defaultContext();
+  if (needAllocPacked) {
+    delete entry.packedWeights;
+    entry.packedWeights = new NDArray('c', packedShape, dtype, lc);
+  }
+  if (needConcatPacked) {
+    sd::ops::helpers::concat(lc, weightArrs, *entry.packedWeights, transB ? 0 : 1);
+    entry.numMembers = pm.numMembers;
+    entry.transB = transB;
+    entry.dtype = dtype;
+    entry.weightPtrs = std::move(curPtrs);
+    entry.weightShapes = std::move(curShapes);
+    entry.memberCols = curCols;
+  }
+
+  NDArray* mergedOut = nullptr;
+  if (concatOutSlot >= 0) {
+    NDArray* existingCat = outputSlots_[concatOutSlot];
+    if (!hasLiveStorage(existingCat) || existingCat->dataType() != dtype || !existingCat->isSameShape(mergedShape)) {
+      existingCat = new NDArray('c', mergedShape, dtype, lc);
+      writeOutputSlot(concatOutSlot, existingCat, "parallel-matmul-merged-concat");
+    }
+    mergedOut = existingCat;
+  } else {
+    if (!hasLiveStorage(entry.mergedOutput) || entry.mergedOutput->dataType() != dtype ||
+        !entry.mergedOutput->isSameShape(mergedShape)) {
+      delete entry.mergedOutput;
+      entry.mergedOutput = new NDArray('c', mergedShape, dtype, lc);
+      entry.mergedOutputShape = mergedShape;
+    }
+    mergedOut = entry.mergedOutput;
+  }
+
+  std::vector<NDArray*> branchOuts;
+  if (!pm.elideBranchOutputs) {
+    branchOuts.resize(static_cast<size_t>(pm.numMembers), nullptr);
+    for (int m = 0; m < pm.numMembers; ++m) {
+      const int outSlot = slots_[pm.memberSlots[m]].wiring.outputSlotIndices[0];
+      if (outSlot < 0 || outSlot >= totalOutputSlots_) return false;
+      std::vector<LongType> bShape = mergedShape;
+      bShape.back() = curCols[static_cast<size_t>(m)];
+      NDArray* bArr = outputSlots_[outSlot];
+      if (!hasLiveStorage(bArr) || bArr->dataType() != dtype || !bArr->isSameShape(bShape)) {
+        bArr = new NDArray('c', bShape, dtype, lc);
+        writeOutputSlot(outSlot, bArr, "parallel-matmul-branch-out");
+      }
+      branchOuts[static_cast<size_t>(m)] = bArr;
+    }
+  }
+
+  // Execute ONE combined horizontal GEMM through the slot's own DeclarableOp
+  // (works identically across CPU, CUDA, and Vulkan without MmulHelper link coupling).
+  if (slot.ident.op == nullptr) return false;
+  std::vector<double> tArgVec(slot.args.tArgs, slot.args.tArgs + slot.args.numTArgs);
+  std::vector<LongType> iArgVec(slot.args.iArgs, slot.args.iArgs + slot.args.numIArgs);
+  std::vector<bool> bArgVec;
+  bArgVec.reserve(static_cast<size_t>(slot.args.numBArgs));
+  for (int bi = 0; bi < slot.args.numBArgs; ++bi) {
+    bArgVec.push_back(slot.args.bArgs[bi]);
+  }
+  const Status mmStatus = slot.ident.op->execute({lhs, entry.packedWeights}, {mergedOut}, tArgVec, iArgVec, bArgVec);
+  if (mmStatus != Status::OK) {
+    outStatus = mmStatus;
+    return true;
+  }
+
+  // Distribute branch slices along the trailing axis unless split+concat was fully elided.
+  if (!pm.elideBranchOutputs) {
+    LongType colOffset = 0;
+    std::vector<LongType> indices(static_cast<size_t>(2 * rank), 0);
+    for (int m = 0; m < pm.numMembers; ++m) {
+      const LongType cSize = curCols[static_cast<size_t>(m)];
+      indices[static_cast<size_t>(2 * (rank - 1))] = colOffset;
+      indices[static_cast<size_t>(2 * (rank - 1) + 1)] = colOffset + cSize;
+      NDArray* sub = (*mergedOut)(indices, true);
+      branchOuts[static_cast<size_t>(m)]->assign(sub);
+      delete sub;
+      const int outSlot = slots_[pm.memberSlots[m]].wiring.outputSlotIndices[0];
+      if (outSlot >= 0 && static_cast<size_t>(outSlot) < dirtySlotGenerations_.size()) {
+        dirtySlotGenerations_[static_cast<size_t>(outSlot)] = currentDirtyGeneration_;
+      }
+      colOffset += cSize;
+    }
+  }
+
+  if (concatOutSlot >= 0 && static_cast<size_t>(concatOutSlot) < dirtySlotGenerations_.size()) {
+    dirtySlotGenerations_[static_cast<size_t>(concatOutSlot)] = currentDirtyGeneration_;
+  }
+
+  entry.lastSucceeded = true;
+  slot.bumpGeneration();
+  backfillCachedOutputShapes(slot, outputSlots_, totalOutputSlots_);
+  DSP_DIAG(FUSION,
+           "PARALLEL_MATMUL_EXEC: head=%d members=%d N_total=%lld absorbedConcat=%d elidedSplit=%d repacked=%d",
+           stepIdx, pm.numMembers, static_cast<long long>(totalCols), pm.trailingConcatSlot,
+           pm.elideBranchOutputs ? 1 : 0, needConcatPacked ? 1 : 0);
+  outStatus = Status::OK;
+  return true;
 }
 
 }  // namespace graph

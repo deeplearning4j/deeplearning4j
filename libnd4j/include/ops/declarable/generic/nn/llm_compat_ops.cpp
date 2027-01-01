@@ -795,6 +795,10 @@ CUSTOM_OP_IMPL(dsa_lightning_indexer, 6, 2, false, -2, -2) {
     REQUIRE_TRUE(qIn->rankOf() == 4 && kIn->rankOf() == 3 && wIn->rankOf() == 3 &&
                      pastIn->rankOf() == 3 && maskIn->rankOf() == 4,
                  0, "dsa_lightning_indexer: invalid input ranks");
+    const bool packedInt8Cache = (pastIn->dataType() == DataType::INT8 || pastIn->dataType() == DataType::UINT8);
+    const LongType expectedPastWidth = packedInt8Cache ? (qIn->sizeAt(3) + 4) : qIn->sizeAt(3);
+    REQUIRE_TRUE(pastIn->sizeAt(2) == expectedPastWidth, 0,
+                 "dsa_lightning_indexer: pastQsaKCache last dim must equal Didx (float) or Didx+4 (packed INT8/UINT8)");
     REQUIRE_TRUE(posIn->dataType() == DataType::INT32 || posIn->dataType() == DataType::INT64, 0,
                  "dsa_lightning_indexer: cachePosition must be INT32 or INT64");
 
@@ -831,10 +835,10 @@ DECLARE_TYPES(dsa_lightning_indexer) {
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {ALL_FLOATS})
         ->setAllowedInputTypes(2, {ALL_FLOATS})
-        ->setAllowedInputTypes(3, {ALL_FLOATS})
+        ->setAllowedInputTypes(3, {ALL_FLOATS, INT8, UINT8})
         ->setAllowedInputTypes(4, {ALL_FLOATS})
         ->setAllowedInputTypes(5, {INT32, INT64})
-        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS, INT8, UINT8})
         ->setAllowedOutputTypes(1, {FLOAT32})
         ->addTraits(OP_TRAIT_FULLY_WRITING);
     // Round 155B: When iArg(1) == 1 (inPlaceCache), input 3 (past_qsa_k_cache [B, Tk, Didx]) is

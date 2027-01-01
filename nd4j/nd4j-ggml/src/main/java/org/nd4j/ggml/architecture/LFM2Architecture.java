@@ -100,36 +100,40 @@ public class LFM2Architecture implements ModelArchitecture {
         // Input placeholder: [batch, seq_len]
         SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, -1, -1);
 
-        // KV cache placeholders (same as LLaMA)
-        SDVariable positionOffset = sd.placeHolder("position_offset", DataType.INT64);
-        SDVariable cachePosition = sd.placeHolder("cache_position", DataType.INT64);
+        boolean forTraining = options.isForTraining();
+
+        // KV cache & recurrent conv state placeholders (inference only; training uses pure causal self-attention & zero-state causal conv)
+        SDVariable positionOffset = forTraining ? null : sd.placeHolder("position_offset", DataType.INT64);
+        SDVariable cachePosition = forTraining ? null : sd.placeHolder("cache_position", DataType.INT64);
         // Real (unpadded) sequence length. The fixed-buffer generation path right-pads input_ids,
         // so both recurrent-state updates and last-token logits must use this runtime value.
-        SDVariable actualSequenceLength = sd.placeHolder("actual_sequence_length", DataType.INT64);
-        SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
+        SDVariable actualSequenceLength = forTraining ? null : sd.placeHolder("actual_sequence_length", DataType.INT64);
+        SDVariable causalMask = forTraining ? null : sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
 
-        // Per-layer state placeholders:
+        // Per-layer state placeholders (inference only):
         // - Attention layers: KV cache [batch, seqLen, kvHeads, headDim]
         // - Conv layers: CausalConv1d state [batch, convDim, kernelSize-1]
         int headDim = config.getHeadDimension();
         Map<Integer, SDVariable> keyCachePlaceholders = new HashMap<>();
         Map<Integer, SDVariable> valueCachePlaceholders = new HashMap<>();
         Map<Integer, SDVariable> convStatePlaceholders = new HashMap<>();
-        for (int layer = 0; layer < numLayers; layer++) {
-            if (isAttentionLayer(config, layer, weights)) {
-                int layerKvHeads = config.getNumKVHeadsForLayer(layer);
-                if (layerKvHeads > 0) {
-                    SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
-                            dtype, -1, -1, layerKvHeads, headDim);
-                    SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
-                            dtype, -1, -1, layerKvHeads, headDim);
-                    keyCachePlaceholders.put(layer, keyCache);
-                    valueCachePlaceholders.put(layer, valueCache);
+        if (!forTraining) {
+            for (int layer = 0; layer < numLayers; layer++) {
+                if (isAttentionLayer(config, layer, weights)) {
+                    int layerKvHeads = config.getNumKVHeadsForLayer(layer);
+                    if (layerKvHeads > 0) {
+                        SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
+                                dtype, -1, -1, layerKvHeads, headDim);
+                        SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
+                                dtype, -1, -1, layerKvHeads, headDim);
+                        keyCachePlaceholders.put(layer, keyCache);
+                        valueCachePlaceholders.put(layer, valueCache);
+                    }
+                } else {
+                    // CausalConv1d state: [batch, convDim, kernelSize-1]
+                    SDVariable convStateIn = sd.placeHolder("past_conv_state." + layer, dtype, -1, -1, -1);
+                    convStatePlaceholders.put(layer, convStateIn);
                 }
-            } else {
-                // CausalConv1d state: [batch, convDim, kernelSize-1]
-                SDVariable convStateIn = sd.placeHolder("past_conv_state." + layer, dtype, -1, -1, -1);
-                convStatePlaceholders.put(layer, convStateIn);
             }
         }
 
@@ -176,26 +180,28 @@ public class LFM2Architecture implements ModelArchitecture {
 
         // General graph consumers may need every prompt-position logit. The mobile
         // generation profile does not, so leave the full-vocabulary sequence branch out.
-        if (!options.isLastPositionLogitsOnly()) {
+        if (forTraining || !options.isLastPositionLogitsOnly()) {
             QuantizedLinear.matMulFloatOutput(
                     sd, "lm_logits", hidden, lmHead, weights, "output.weight", dtype);
             outputNames.add("lm_logits");
         }
 
-        // Project only the real final token for fixed-buffer prefill. Using shape(S)-1 here would
-        // select a right-padding token whenever actualSequenceLength < S and would corrupt the
-        // first sampled token even though the attention mask excludes padded keys.
-        SDVariable batchSize = sd.sizeAt(hidden, 0);
-        SDVariable hiddenDim = sd.sizeAt(hidden, 2);
-        SDVariable one = sd.constant(Nd4j.scalar(DataType.INT64, 1L));
-        SDVariable zero = sd.constant(Nd4j.scalar(DataType.INT64, 0L));
-        SDVariable actualLast = actualSequenceLength.sub(one);
-        SDVariable beginVec = sd.stack("lm_last_begin", 0, zero, actualLast, zero);
-        SDVariable sizeVec = sd.stack("lm_last_size", 0, batchSize, one, hiddenDim);
-        SDVariable hiddenLast = sd.slice("hidden_last", hidden, beginVec, sizeVec);
-        QuantizedLinear.matMulFloatOutput(
-                sd, "lm_logits_last", hiddenLast, lmHead, weights, "output.weight", dtype);
-        outputNames.add("lm_logits_last");
+        if (!forTraining) {
+            // Project only the real final token for fixed-buffer prefill. Using shape(S)-1 here would
+            // select a right-padding token whenever actualSequenceLength < S and would corrupt the
+            // first sampled token even though the attention mask excludes padded keys.
+            SDVariable batchSize = sd.sizeAt(hidden, 0);
+            SDVariable hiddenDim = sd.sizeAt(hidden, 2);
+            SDVariable one = sd.constant(Nd4j.scalar(DataType.INT64, 1L));
+            SDVariable zero = sd.constant(Nd4j.scalar(DataType.INT64, 0L));
+            SDVariable actualLast = actualSequenceLength.sub(one);
+            SDVariable beginVec = sd.stack("lm_last_begin", 0, zero, actualLast, zero);
+            SDVariable sizeVec = sd.stack("lm_last_size", 0, batchSize, one, hiddenDim);
+            SDVariable hiddenLast = sd.slice("hidden_last", hidden, beginVec, sizeVec);
+            QuantizedLinear.matMulFloatOutput(
+                    sd, "lm_logits_last", hiddenLast, lmHead, weights, "output.weight", dtype);
+            outputNames.add("lm_logits_last");
+        }
 
         sd.setOutputs(outputNames);
 
@@ -342,7 +348,7 @@ public class LFM2Architecture implements ModelArchitecture {
                     kNormWeight, config.getLayerNormEpsilon());
         }
 
-        // RoPE with dynamic position offset
+        // RoPE (positionOffset=null for training at position 0, dynamic positionOffset for inference)
         if (config.isUseRotaryEmbeddings()) {
             q = sd.nn().fusedRoPE("q_rope_" + layerIdx, q, positionOffset,
                     config.getRopeType(), config.getRopeFreqBase(), 1.0,
@@ -356,11 +362,19 @@ public class LFM2Architecture implements ModelArchitecture {
         // FusedRoPE promotes HALF→FLOAT internally; V must match Q/K dtype
         v = GGMLDTypePolicy.castTo(v, "v_cast_" + layerIdx, q.dataType());
 
-        // Attention with KV cache + causal mask
-        SDVariable attnOut = sd.nn().dotProductAttentionV2(
-                "attn_out_" + layerIdx, q, v, k, null, null,
-                keyCache, valueCache, cachePosition, causalMask,
-                0.0, 0.0, false, false);
+        // Attention: pure causal training mode vs KV-cached inference mode
+        SDVariable attnOut;
+        if (keyCache == null && valueCache == null && causalMask == null) {
+            attnOut = sd.nn().dotProductAttentionV2(
+                    "attn_out_" + layerIdx, q, v, k, null, null,
+                    null, null, null, null,
+                    0.0, 0.0, true, true);
+        } else {
+            attnOut = sd.nn().dotProductAttentionV2(
+                    "attn_out_" + layerIdx, q, v, k, null, null,
+                    keyCache, valueCache, cachePosition, causalMask,
+                    0.0, 0.0, false, false);
+        }
 
         int attnOutDim = actualNumHeads * headDim;
         SDVariable outShapeVar = sd.stack("attn_out_shape_" + layerIdx, 0,

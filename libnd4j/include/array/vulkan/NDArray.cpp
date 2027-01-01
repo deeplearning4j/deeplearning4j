@@ -172,7 +172,7 @@ void NDArray::preparePrimaryUse(const std::vector<NDArray*>& writeList,
 void NDArray::registerPrimaryUse(const std::vector<NDArray*>& writeList,
                                  const std::vector<NDArray*>& readList) {
   for (auto* array : readList) {
-    if (array != nullptr) array->tickReadHost();
+    if (array != nullptr && (!array->isActualOnDeviceSide() || array->isActualOnHostSide())) array->tickReadHost();
   }
   for (auto* array : writeList) {
     if (array != nullptr) array->tickWriteHost();

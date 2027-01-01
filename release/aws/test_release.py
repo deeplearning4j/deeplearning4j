@@ -1324,6 +1324,41 @@ class ReleaseValidationTest(unittest.TestCase):
         self.assertEqual(0, produced)
         run.assert_not_called()
 
+    def test_build_aot_supports_vulkan_and_versioned_cuda_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            graal_bin = root / "graal" / "bin"
+            graal_bin.mkdir(parents=True)
+            (graal_bin / "native-image").write_text("", encoding="utf-8")
+            env = {"GRAALVM_HOME": str(root / "graal")}
+
+            seen = []
+            with patch.object(build_platform, "run", side_effect=lambda cmd, *_a: seen.append(cmd)):
+                build_platform.build_aot(
+                    root, root / "out",
+                    {
+                        "javacppPlatform": "linux-x86_64",
+                        "backend": "vulkan",
+                        "variants": [{"name": "base"}],
+                        "buildAot": True,
+                    },
+                    root / "m2", env,
+                )
+                build_platform.build_aot(
+                    root, root / "out",
+                    {
+                        "javacppPlatform": "linux-arm64",
+                        "backend": "cuda",
+                        "cudaVersion": "13.1",
+                        "variants": [{"name": "base"}],
+                        "buildAot": True,
+                    },
+                    root / "m2", env,
+                )
+            self.assertIn("-Psdx-aot,native,vulkan", seen[0])
+            self.assertIn("-Psdx-aot,native,cuda", seen[1])
+            self.assertIn("-Dsdx.aot.cuda.version=13.1", seen[1])
+
     def test_native_lane_checkpoints_each_variant_before_a_later_failure(self):
         build = {
             "javacppPlatform": "linux-x86_64",
@@ -4444,6 +4479,17 @@ class ReleaseValidationTest(unittest.TestCase):
                         executable("nvcc-12.6", ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90"])
                     ),
                     sass(80, 86, 90) + ptx(90),
+                ),
+                # Windows CUDA < 12.8 lacks ZSTD fatbin compression and relies on sm_80
+                # minor-version binary compatibility for 8.6/8.9 to stay below PE32+'s 2 GiB limit.
+                (
+                    "release on Windows CUDA 12.6",
+                    "",
+                    "release",
+                    'set(WIN32 ON)\nset(CMAKE_CUDA_COMPILER_VERSION "12.6.85")\nset(CMAKE_CUDA_COMPILER "{}")\n'.format(
+                        executable("nvcc-12.6", ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90"])
+                    ),
+                    sass(80, 90) + ptx(90),
                 ),
                 # dev builds each distinct GPU architecture of the build machine.
                 (

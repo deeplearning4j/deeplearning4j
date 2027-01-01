@@ -151,21 +151,32 @@ public class TestSimPOTrainer {
             bad.validate();
         }, "Negative gamma should throw");
 
-        // Missing chosenVariable
+        // Builder defaults supply "chosen" and "rejected"
+        SimPOConfig defaulted = SimPOConfig.builder()
+                .policyLogitVariable("logits")
+                .vocabSize(VOCAB)
+                .build();
+        assertEquals("chosen", defaulted.getChosenVariable(), "Default chosenVariable should be 'chosen'");
+        assertEquals("rejected", defaulted.getRejectedVariable(), "Default rejectedVariable should be 'rejected'");
+        defaulted.validate();
+
+        // Missing (null/empty) chosenVariable
         assertThrows(IllegalStateException.class, () -> {
             SimPOConfig bad = SimPOConfig.builder()
                     .policyLogitVariable("logits")
+                    .chosenVariable(null)
                     .rejectedVariable("rejected")
                     .vocabSize(VOCAB)
                     .build();
             bad.validate();
         }, "Missing chosenVariable should throw");
 
-        // Missing rejectedVariable
+        // Missing (null/empty) rejectedVariable
         assertThrows(IllegalStateException.class, () -> {
             SimPOConfig bad = SimPOConfig.builder()
                     .policyLogitVariable("logits")
                     .chosenVariable("chosen")
+                    .rejectedVariable("")
                     .vocabSize(VOCAB)
                     .build();
             bad.validate();

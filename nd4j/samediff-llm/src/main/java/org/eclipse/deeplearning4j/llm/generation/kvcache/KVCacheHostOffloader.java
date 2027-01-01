@@ -96,6 +96,64 @@ public class KVCacheHostOffloader implements AutoCloseable {
 
     /** Default maximum number of blocks to keep in host memory. */
     public static final int DEFAULT_MAX_HOST_BLOCKS = 1024;
+    /** Minimum pinned bounce DMA buffer size (1 MiB, Basalt PR #5403). */
+    public static final long MIN_BOUNCE_BYTES = 1L << 20;
+    /** Maximum pinned bounce DMA buffer size (128 MiB, Basalt PR #5403). */
+    public static final long MAX_BOUNCE_BYTES = 128L << 20;
+    /** Default aggregate RAM headroom budget when unconfigured (4 GiB). */
+    public static final long DEFAULT_RAM_HEADROOM_BYTES = 4L << 30;
+
+    /**
+     * Configuration for bounded host-memory registration and multi-card bounce DMA budgeting
+     * (ported from Basalt PR #5403 &amp; commit 49820ba024).
+     */
+    public static final class BounceDmaConfig {
+        @Getter private final boolean boundedHostRegistration;
+        @Getter private final long ramHeadroomBytes;
+        @Getter private final int cardCount;
+        @Getter private final long maxBounceBytes;
+
+        public BounceDmaConfig(boolean boundedHostRegistration, long ramHeadroomBytes,
+                               int cardCount, long maxBounceBytes) {
+            this.boundedHostRegistration = boundedHostRegistration;
+            this.ramHeadroomBytes = Math.max(0L, ramHeadroomBytes);
+            this.cardCount = Math.max(1, cardCount);
+            this.maxBounceBytes = Math.max(MIN_BOUNCE_BYTES, Math.min(MAX_BOUNCE_BYTES, maxBounceBytes));
+        }
+
+        public static BounceDmaConfig defaults() {
+            return new BounceDmaConfig(true, DEFAULT_RAM_HEADROOM_BYTES, 1, MAX_BOUNCE_BYTES);
+        }
+
+        public static BounceDmaConfig bounded(long ramHeadroomBytes, int cardCount) {
+            return new BounceDmaConfig(true, ramHeadroomBytes, cardCount, MAX_BOUNCE_BYTES);
+        }
+    }
+
+    /**
+     * Compute the reusable pinned bounce buffer size in bytes for pageable checkpoint / host-pool
+     * DMA transfers, clamping to {@code [1 MiB, 128 MiB]} and budgeting aggregate multi-card bounce
+     * allocation against host RAM headroom (Basalt PR #5403 &amp; commit 49820ba024).
+     */
+    public static long computeBounceBytes(long transferBytes, boolean poolHasPageable,
+                                          long ramHeadroomBytes, int cardCount, long maxBounceCap) {
+        long cap = Math.max(MIN_BOUNCE_BYTES, Math.min(MAX_BOUNCE_BYTES, maxBounceCap));
+        if (ramHeadroomBytes > 0L) {
+            int cards = Math.max(1, cardCount);
+            // Reserve at most 25% of aggregate RAM headroom across all cards for bounce DMA buffers.
+            long perCardCap = (ramHeadroomBytes / 4L) / cards;
+            if (perCardCap > 0L) {
+                cap = Math.min(cap, Math.max(MIN_BOUNCE_BYTES, perCardCap));
+            } else {
+                cap = MIN_BOUNCE_BYTES;
+            }
+        }
+        if (!poolHasPageable) {
+            return MIN_BOUNCE_BYTES;
+        }
+        long clamped = Math.max(MIN_BOUNCE_BYTES, Math.min(cap, Math.max(transferBytes, MIN_BOUNCE_BYTES)));
+        return clamped;
+    }
 
     /** Block dimensions: [blockSize, numKvHeads, headDim]. */
     @Getter
@@ -113,6 +171,17 @@ public class KVCacheHostOffloader implements AutoCloseable {
     /** Maximum host blocks before LRU eviction kicks in. */
     @Getter
     private final int maxHostBlocks;
+
+    /** Bounded-registration bounce DMA configuration. */
+    @Getter
+    private final BounceDmaConfig bounceDmaConfig;
+
+    /** Computed reusable bounce buffer budget in bytes (clamped to [1 MiB, 128 MiB]). */
+    @Getter
+    private final long bounceBufferBytes;
+
+    /** Reusable 1-block accelerator staging buffer for pageable-host <-> GPU bounce DMA. */
+    private INDArray reusableBounceStaging;
 
     /**
      * LRU-ordered map of physical block ID to host-side KV block pair.
@@ -140,6 +209,7 @@ public class KVCacheHostOffloader implements AutoCloseable {
     @Getter private long restorationCount;
     @Getter private long hostEvictionCount;
     @Getter private long asyncPrefetchCount;
+    @Getter private long bounceTransferCount;
     private long evictionTimeMs;
     private long restorationTimeMs;
 
@@ -186,11 +256,28 @@ public class KVCacheHostOffloader implements AutoCloseable {
      */
     public KVCacheHostOffloader(int blockSize, int numKvHeads, int headDim,
                                 DataType dataType, int maxHostBlocks, int preallocate) {
+        this(blockSize, numKvHeads, headDim, dataType, maxHostBlocks, preallocate, BounceDmaConfig.defaults());
+    }
+
+    /**
+     * Create a KV cache host offloader with explicit bounded-registration bounce DMA configuration.
+     */
+    public KVCacheHostOffloader(int blockSize, int numKvHeads, int headDim,
+                                DataType dataType, int maxHostBlocks, int preallocate,
+                                BounceDmaConfig bounceDmaConfig) {
         this.blockSize = blockSize;
         this.numKvHeads = numKvHeads;
         this.headDim = headDim;
         this.dataType = dataType;
         this.maxHostBlocks = maxHostBlocks;
+        this.bounceDmaConfig = bounceDmaConfig != null ? bounceDmaConfig : BounceDmaConfig.defaults();
+        long blockBytes = (long) blockSize * (long) numKvHeads * (long) headDim * (long) dataType.width();
+        this.bounceBufferBytes = computeBounceBytes(
+                blockBytes,
+                this.bounceDmaConfig.isBoundedHostRegistration(),
+                this.bounceDmaConfig.getRamHeadroomBytes(),
+                this.bounceDmaConfig.getCardCount(),
+                this.bounceDmaConfig.getMaxBounceBytes());
         this.hostBlockCount = 0;
 
         // Use access-ordered LinkedHashMap for LRU behavior
@@ -207,14 +294,14 @@ public class KVCacheHostOffloader implements AutoCloseable {
             }
         });
 
-        // Pre-allocate host-only CPU-owned buffers (0 bytes GPU VRAM on CUDA/Vulkan)
+        // Pre-allocate host-only CPU-owned pageable buffers (0 bytes GPU VRAM on CUDA/Vulkan)
         for (int i = 0; i < preallocate; i++) {
             freeKeyBuffers.push(allocateHostBuffer());
             freeValueBuffers.push(allocateHostBuffer());
         }
 
-        log.info("KVCacheHostOffloader: maxBlocks={}, preallocated={}, blockShape=[{},{},{}], dtype={}",
-                maxHostBlocks, preallocate, blockSize, numKvHeads, headDim, dataType);
+        log.info("KVCacheHostOffloader: maxBlocks={}, preallocated={}, blockShape=[{},{},{}], dtype={}, bounceBytes={}",
+                maxHostBlocks, preallocate, blockSize, numKvHeads, headDim, dataType, bounceBufferBytes);
     }
 
     /**
@@ -408,8 +495,30 @@ public class KVCacheHostOffloader implements AutoCloseable {
             freeValueBuffers.pop().close();
         }
 
+        // Close reusable bounce staging buffer if allocated
+        if (reusableBounceStaging != null && !reusableBounceStaging.wasClosed()) {
+            reusableBounceStaging.close();
+        }
+        reusableBounceStaging = null;
+
         hostBlockCount = 0;
         log.info("KVCacheHostOffloader closed. Final stats: {}", getStats());
+    }
+
+    /** Total pageable CPU-only bytes currently held across active and pooled host blocks. */
+    public synchronized long getPageablePoolBytes() {
+        long blockBytes = (long) blockSize * (long) numKvHeads * (long) headDim * (long) dataType.width();
+        long totalBlocks = (long) hostBlocks.size() * 2L + freeKeyBuffers.size() + freeValueBuffers.size();
+        return totalBlocks * blockBytes;
+    }
+
+    private INDArray getOrCreateReusableBounceStaging() {
+        if (reusableBounceStaging == null || reusableBounceStaging.wasClosed()) {
+            try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
+                reusableBounceStaging = Nd4j.createUninitialized(dataType, blockSize, numKvHeads, headDim);
+            }
+        }
+        return reusableBounceStaging;
     }
 
     // ========== Internal Helpers ==========
@@ -478,28 +587,21 @@ public class KVCacheHostOffloader implements AutoCloseable {
             }
         }
 
-        // Accelerator backend (CUDA / Vulkan): isolate the single block via a 1-block bounce copy
-        // so we never mutate the shared keyBlockPool/valueBlockPool sync flags or migrate hostBuf to GPU.
-        INDArray singleBlockBounce;
-        try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-            singleBlockBounce = gpuSlice.dup('c');
+        // Accelerator backend (CUDA / Vulkan): reuse the single bounded bounce staging buffer
+        // so pageable host blocks never require full-pool cudaHostRegister or per-block allocations.
+        INDArray bounceStaging = getOrCreateReusableBounceStaging();
+        bounceStaging.assign(gpuSlice);
+        DataBuffer bounceBuf = bounceStaging.data();
+        if (bounceBuf.isHybrid()) {
+            bounceBuf.asHybrid().ensureAvailableOn(DeviceDescriptor.cpu());
+        } else {
+            bounceBuf.opaqueBuffer().syncToPrimary();
         }
-        try {
-            DataBuffer bounceBuf = singleBlockBounce.data();
-            if (bounceBuf.isHybrid()) {
-                bounceBuf.asHybrid().ensureAvailableOn(DeviceDescriptor.cpu());
-            } else {
-                bounceBuf.opaqueBuffer().syncToPrimary();
-            }
-            Pointer srcHost = bounceBuf.opaqueBuffer().primaryBuffer();
-            Pointer dstHost = hostBuf.data().opaqueBuffer().primaryBuffer();
-            Pointer.memcpy(dstHost, srcHost, totalBytes);
-            markHostOnlyCpu(hostBuf);
-        } finally {
-            if (singleBlockBounce != null && !singleBlockBounce.wasClosed()) {
-                singleBlockBounce.close();
-            }
-        }
+        Pointer srcHost = bounceBuf.opaqueBuffer().primaryBuffer();
+        Pointer dstHost = hostBuf.data().opaqueBuffer().primaryBuffer();
+        Pointer.memcpy(dstHost, srcHost, totalBytes);
+        markHostOnlyCpu(hostBuf);
+        bounceTransferCount++;
     }
 
     private void copyHostBufferToGpuSlice(INDArray hostBuf, INDArray dstGpuSlice) {
@@ -524,32 +626,23 @@ public class KVCacheHostOffloader implements AutoCloseable {
             return;
         }
 
-        // Accelerator backend (CUDA / Vulkan): upload hostBuf into a temporary 1-block GPU staging
-        // tensor and scatter on-device into dstGpuSlice, leaving hostBuf 100% CPU-owned (0 VRAM)
-        // and leaving all other active blocks in keyBlockPool/valueBlockPool untouched on GPU.
-        INDArray gpuStaging;
-        try (MemoryWorkspace ignored = Nd4j.getMemoryManager().scopeOutOfWorkspaces()) {
-            gpuStaging = Nd4j.createUninitialized(dataType, blockSize, numKvHeads, headDim);
+        // Accelerator backend (CUDA / Vulkan): stage hostBuf through the reusable bounded bounce
+        // buffer and scatter on-device into dstGpuSlice, keeping hostBuf 100% pageable CPU-owned.
+        INDArray gpuStaging = getOrCreateReusableBounceStaging();
+        Pointer srcHost = hostBuf.data().opaqueBuffer().primaryBuffer();
+        DataBuffer stgBuf = gpuStaging.data();
+        OpaqueDataBuffer stgOpaque = stgBuf.opaqueBuffer();
+        Pointer dstHost = stgOpaque.primaryBuffer();
+        if (dstHost == null || dstHost.isNull()) {
+            stgOpaque.syncToPrimary();
+            dstHost = stgOpaque.primaryBuffer();
         }
-        try {
-            Pointer srcHost = hostBuf.data().opaqueBuffer().primaryBuffer();
-            DataBuffer stgBuf = gpuStaging.data();
-            OpaqueDataBuffer stgOpaque = stgBuf.opaqueBuffer();
-            Pointer dstHost = stgOpaque.primaryBuffer();
-            if (dstHost == null || dstHost.isNull()) {
-                stgOpaque.syncToPrimary();
-                dstHost = stgOpaque.primaryBuffer();
-            }
-            Pointer.memcpy(dstHost, srcHost, totalBytes);
-            stgOpaque.backendOwner().nativeOps().dbTickHostWrite(stgOpaque);
-            Nd4j.getAffinityManager().tagLocation(gpuStaging, AffinityManager.Location.HOST);
-            stgOpaque.syncToSpecial();
-            dstGpuSlice.assign(gpuStaging);
-        } finally {
-            if (gpuStaging != null && !gpuStaging.wasClosed()) {
-                gpuStaging.close();
-            }
-        }
+        Pointer.memcpy(dstHost, srcHost, totalBytes);
+        stgOpaque.backendOwner().nativeOps().dbTickHostWrite(stgOpaque);
+        Nd4j.getAffinityManager().tagLocation(gpuStaging, AffinityManager.Location.HOST);
+        stgOpaque.syncToSpecial();
+        dstGpuSlice.assign(gpuStaging);
+        bounceTransferCount++;
     }
 
     private static void markHostOnlyCpu(INDArray arr) {

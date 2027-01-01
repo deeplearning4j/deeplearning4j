@@ -103,17 +103,24 @@ enum NearestMode {
  * ASYMMETRIC original = resized * inv_scale
  * HALF_PIXEL original = (resized + 0.5) * inv_scale - 0.5
  * HALF_PIXEL_NN original = (resized + 0.5) * inv_scale  It is used to retain old behaviour in ResizeNearest
+ * PYTORCH_HALF_PIXEL original = outSize > 1 ? (resized + 0.5) * inv_scale - 0.5 : 0
  */
 enum CoordinateTransformationMode {
   ASYMMETRIC = 0,  // LegacyScaler
   HALF_PIXEL = 1,
-  HALF_PIXEL_NN = 2
+  HALF_PIXEL_NN = 2,
+  PYTORCH_HALF_PIXEL = 3
 };
 
-// The F scaling factor from inSize to outSize: (in - 1) / (out - 1) with aligned corners and more than one output
-// element, otherwise in / out. ImageResizerStateCommon::calculateResizeScale is this function.
+// The F scaling factor from inSize to outSize: when alignCorners is false and an explicit positive forward ONNX scale
+// is supplied (e.g. fractional scale=2.5 where outSize=floor(inSize*scale)), returns 1/explicitScale so coordinates
+// match ONNX Runtime without floored-size drift; otherwise (in - 1) / (out - 1) with aligned corners and more than one
+// output element, else in / out. ImageResizerStateCommon::calculateResizeScale is this function.
 template <typename F, typename I>
-SD_HOST_DEVICE inline F imageResizeScale(I inSize, I outSize, bool alignCorners) {
+SD_HOST_DEVICE inline F imageResizeScale(I inSize, I outSize, bool alignCorners, double explicitScale = 0.0) {
+  if (!alignCorners && explicitScale > 0.0) {
+    return static_cast<F>(1.0) / static_cast<F>(explicitScale);
+  }
   return (alignCorners && outSize > 1) ? (inSize - 1) / static_cast<F>(outSize - 1) : inSize / static_cast<F>(outSize);
 }
 

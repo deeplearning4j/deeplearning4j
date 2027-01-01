@@ -23,6 +23,7 @@ import org.nd4j.autodiff.samediff.SDIndex
 import org.nd4j.autodiff.samediff.SDVariable
 import org.nd4j.autodiff.samediff.SameDiff
 import org.nd4j.autodiff.samediff.internal.SameDiffOp
+import org.nd4j.linalg.api.buffer.DataType
 import org.nd4j.linalg.factory.Nd4j
 import org.nd4j.samediff.frameworkimport.ImportGraph
 import org.nd4j.samediff.frameworkimport.hooks.PreImportHook
@@ -62,13 +63,21 @@ class InstanceNormalization : PreImportHook {
         val bias = sd.getVariable(op.inputsToOp[2])
         val epsilon = (attributes.getOrDefault("epsilon", 1e-5) as Number).toDouble()
 
+        // Widen FP16/BF16 inputs to FP32 before spatial mean/variance to avoid divisor overflow
+        // when spatial size exceeds FP16 max (e.g. 256x256 = 65536 > 65504 -> +inf, TVM PR #21384).
+        val origType = input.dataType()
+        val widenToFloat = origType == DataType.HALF || origType == DataType.BFLOAT16
+        val workInput = if (widenToFloat) input.castTo("${opName}_inFp32", DataType.FLOAT) else input
+        val workScale = if (widenToFloat) scale.castTo("${opName}_scaleFp32", DataType.FLOAT) else scale
+        val workBias = if (widenToFloat) bias.castTo("${opName}_biasFp32", DataType.FLOAT) else bias
+
         // Flatten all spatial dims into a single axis: [N, C, D1, ...] -> [N, C, S]
-        val origShape = sd.shape("${opName}_origShape", input)
+        val origShape = sd.shape("${opName}_origShape", workInput)
         val nDim = origShape.get(SDIndex.point(0)).reshape(1)
         val cDim = origShape.get(SDIndex.point(1)).reshape(1)
         val minusOne = sd.constant(Nd4j.createFromArray(-1L))
         val flatShape = sd.concat("${opName}_flatShape", 0, nDim, cDim, minusOne)
-        val xFlat = sd.reshape("${opName}_xFlat", input, flatShape)
+        val xFlat = sd.reshape("${opName}_xFlat", workInput, flatShape)
 
         val mean = sd.mean("${opName}_mean", xFlat, true, 2)
         val variance = sd.variance("${opName}_var", xFlat, false, true, 2)
@@ -76,12 +85,17 @@ class InstanceNormalization : PreImportHook {
         val stddev = sd.math.sqrt("${opName}_std", variance.add(epsilon))
         val normalized = sd.math.div("${opName}_normalized", centered, stddev)
 
-        val scaleReshaped = sd.reshape("${opName}_scaleReshaped", scale, 1, -1, 1)
-        val biasReshaped = sd.reshape("${opName}_biasReshaped", bias, 1, -1, 1)
+        val scaleReshaped = sd.reshape("${opName}_scaleReshaped", workScale, 1, -1, 1)
+        val biasReshaped = sd.reshape("${opName}_biasReshaped", workBias, 1, -1, 1)
         val scaled = sd.math.mul("${opName}_scaled", normalized, scaleReshaped)
         val shifted = sd.math.add("${opName}_shifted", scaled, biasReshaped)
 
-        val output = sd.reshape(outputNames[0], shifted, origShape)
+        val output = if (widenToFloat) {
+            val reshapedFp32 = sd.reshape("${opName}_outFp32", shifted, origShape)
+            reshapedFp32.castTo(outputNames[0], origType)
+        } else {
+            sd.reshape(outputNames[0], shifted, origShape)
+        }
         return mapOf(outputNames[0] to listOf(output))
     }
 }

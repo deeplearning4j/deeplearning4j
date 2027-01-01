@@ -105,6 +105,181 @@ public final class MultiLoraSgmv {
         }
     }
 
+    /** Per-call telemetry for shared-input grouped LoRA {@code A * x} reuse (Strata PR #12839). */
+    @Getter
+    public static final class GroupedSgmvStats {
+        public static final GroupedSgmvStats EMPTY = new GroupedSgmvStats(0, 0, 0, 0, 0, 0);
+
+        private final int totalRows;
+        private final int activeAdapterRows;
+        private final int segmentsExecuted;
+        private final int targetsApplied;
+        private final int shrinkMatmulsExecuted;
+        private final int unfusedShrinkMatmuls;
+
+        public GroupedSgmvStats(int totalRows,
+                                int activeAdapterRows,
+                                int segmentsExecuted,
+                                int targetsApplied,
+                                int shrinkMatmulsExecuted,
+                                int unfusedShrinkMatmuls) {
+            this.totalRows = totalRows;
+            this.activeAdapterRows = activeAdapterRows;
+            this.segmentsExecuted = segmentsExecuted;
+            this.targetsApplied = targetsApplied;
+            this.shrinkMatmulsExecuted = shrinkMatmulsExecuted;
+            this.unfusedShrinkMatmuls = unfusedShrinkMatmuls;
+        }
+
+        public int getShrinkLaunchesSaved() {
+            return Math.max(0, unfusedShrinkMatmuls - shrinkMatmulsExecuted);
+        }
+    }
+
+    /**
+     * Apply mixed-rank SGMV across a shared-input projection group (e.g. {@code attn_q/k/v},
+     * {@code ffn_gate/up}, or GDN {@code ssm_qkv/alpha/beta}) while computing a single fused
+     * shrink projection {@code H_group = X_seg @ A_group} per active adapter segment (Strata PR #12839).
+     *
+     * <p>Mathematically equivalent to calling {@link #applyProjectionInPlace} for each target in
+     * {@code outputsByTarget}, but gathers {@code X_seg} once, casts once, and replaces {@code G}
+     * separate shrink GEMMs with one concatenated (and shared-A deduplicated) shrink GEMM.</p>
+     */
+    public static GroupedSgmvStats applySharedInputGroupInPlace(
+            INDArray sharedInput,
+            Map<String, INDArray> outputsByTarget,
+            int activeCount,
+            String[] adapterIds,
+            MultiLoraAdapterRegistry registry) {
+        if (sharedInput == null || outputsByTarget == null || outputsByTarget.isEmpty()
+                || registry == null || adapterIds == null || activeCount <= 0) {
+            return GroupedSgmvStats.EMPTY;
+        }
+        int rows = Math.min(activeCount, Math.min(adapterIds.length, (int) sharedInput.size(0)));
+        if (rows <= 0) {
+            return GroupedSgmvStats.EMPTY;
+        }
+
+        Map<String, List<Integer>> lanesByAdapter = new LinkedHashMap<>();
+        int activeAdapterRows = 0;
+        for (int i = 0; i < rows; i++) {
+            String rawId = adapterIds[i];
+            if (rawId == null || rawId.isBlank()) {
+                continue;
+            }
+            String id = rawId.trim();
+            MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(id);
+            if (adapter == null) {
+                continue;
+            }
+            boolean hasAnyTarget = false;
+            for (String target : outputsByTarget.keySet()) {
+                if (adapter.getProjection(target) != null) {
+                    hasAnyTarget = true;
+                    break;
+                }
+            }
+            if (!hasAnyTarget) {
+                continue;
+            }
+            lanesByAdapter.computeIfAbsent(id, k -> new ArrayList<>()).add(i);
+            activeAdapterRows++;
+        }
+        if (lanesByAdapter.isEmpty()) {
+            return new GroupedSgmvStats(rows, 0, 0, 0, 0, 0);
+        }
+
+        long inDim = sharedInput.rank() == 3 ? sharedInput.size(2) : sharedInput.size(1);
+        int segmentsExecuted = 0;
+        int targetsApplied = 0;
+        int shrinkExecuted = 0;
+        int unfusedShrinks = 0;
+
+        for (Map.Entry<String, List<Integer>> entry : lanesByAdapter.entrySet()) {
+            MultiLoraAdapterRegistry.LoraAdapter adapter = registry.get(entry.getKey());
+            if (adapter == null) {
+                continue;
+            }
+            List<String> validTargets = new ArrayList<>(outputsByTarget.size());
+            DataType computeDtype = null;
+            for (Map.Entry<String, INDArray> targetEntry : outputsByTarget.entrySet()) {
+                String target = targetEntry.getKey();
+                INDArray out = targetEntry.getValue();
+                MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter.getProjection(target);
+                if (pair == null || out == null || out.wasClosed()) {
+                    continue;
+                }
+                long outDim = out.rank() == 3 ? out.size(2) : out.size(1);
+                if (pair.getInputDim() != inDim || pair.getOutputDim() != outDim) {
+                    continue;
+                }
+                if (computeDtype == null) {
+                    computeDtype = pair.getLoraA().dataType();
+                }
+                validTargets.add(target);
+            }
+            if (validTargets.isEmpty()) {
+                continue;
+            }
+
+            List<Integer> lanes = entry.getValue();
+            boolean contiguous = isContiguousRange(lanes);
+            MultiLoraAdapterRegistry.GroupedLoraA groupedA = adapter.getOrBuildGroupedLoraA(validTargets, computeDtype);
+            if (groupedA == null) {
+                continue;
+            }
+
+            segmentsExecuted++;
+            shrinkExecuted++;
+            unfusedShrinks += validTargets.size();
+            targetsApplied += validTargets.size();
+
+            INDArray segX = gatherSegmentRows(sharedInput, lanes, contiguous, inDim);
+            boolean closeSegX = !contiguous || (sharedInput.rank() == 3 && sharedInput.size(1) != 1);
+            try {
+                INDArray segXCast = segX.dataType() == computeDtype ? segX : segX.castTo(computeDtype);
+                boolean closeSegXCast = segXCast != segX;
+                try (INDArray groupedLowRank = segXCast.mmul(groupedA.getConcatenatedA())) {
+                    long totalGroupCols = groupedLowRank.size(1);
+                    for (String target : validTargets) {
+                        MultiLoraAdapterRegistry.LoraMatrixPair pair = adapter.getProjection(target);
+                        INDArray out = outputsByTarget.get(target);
+                        int[] colRange = groupedA.getColumnRange(target);
+                        if (pair == null || out == null || colRange == null) {
+                            continue;
+                        }
+                        INDArray targetLowRank = (colRange[0] == 0 && colRange[1] == totalGroupCols)
+                                ? groupedLowRank
+                                : groupedLowRank.get(NDArrayIndex.all(), NDArrayIndex.interval(colRange[0], colRange[1]));
+                        try (INDArray deltaCompute = targetLowRank.mmul(pair.getScaledLoraB(computeDtype))) {
+                            INDArray delta = deltaCompute.dataType() == out.dataType()
+                                    ? deltaCompute : deltaCompute.castTo(out.dataType());
+                            boolean closeDelta = delta != deltaCompute;
+                            try {
+                                scatterAddSegmentRows(out, lanes, contiguous, delta);
+                            } finally {
+                                if (closeDelta && !delta.wasClosed()) {
+                                    delta.close();
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    if (closeSegXCast && !segXCast.wasClosed()) {
+                        segXCast.close();
+                    }
+                }
+            } finally {
+                if (closeSegX && !segX.wasClosed()) {
+                    segX.close();
+                }
+            }
+        }
+
+        return new GroupedSgmvStats(rows, activeAdapterRows, segmentsExecuted,
+                targetsApplied, shrinkExecuted, unfusedShrinks);
+    }
+
     /** Function resolving the relevant {@link MultiLoraAdapterRegistry.LoraMatrixPair} from an adapter. */
     @FunctionalInterface
     public interface PairResolver {

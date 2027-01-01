@@ -197,17 +197,18 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
                 config.getLayerNormEpsilon(), config.getFullAttentionInterval(), dtype);
 
         // Input placeholder: [batch, seq_len]
+        boolean forTraining = options != null && options.isForTraining() && !options.isPagedKvAttention();
+
         SDVariable inputIds = sd.placeHolder("input_ids", DataType.INT64, -1, -1);
 
-        // KV cache placeholders for autoregressive decoding
-        // position_offset: scalar INT64 - current position for RoPE (enables DSP replay)
-        SDVariable positionOffset = sd.placeHolder("position_offset", DataType.INT64);
-        // cache_position: scalar INT64 - write position in KV cache buffers
-        SDVariable cachePosition = sd.placeHolder("cache_position", DataType.INT64);
-        // actual_sequence_length: scalar INT64 - real (unpadded) timesteps for recurrent GDN state updates
-        SDVariable actualSequenceLength = sd.placeHolder("actual_sequence_length", DataType.INT64);
-        // _causal_mask: [1, 1, Tq, maxKvLen] - attention bias masking padded cache positions
-        SDVariable causalMask = sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
+        // KV cache placeholders are only needed for autoregressive inference. When building a
+        // training graph (options.isForTraining() == true), omit KV-cache/decode placeholders so
+        // callers only need to feed input_ids and attention uses pure causal self-attention with
+        // working backward passes (DotProductAttentionV2Bp / FusedRoPEBp).
+        SDVariable positionOffset = forTraining ? null : sd.placeHolder("position_offset", DataType.INT64);
+        SDVariable cachePosition = forTraining ? null : sd.placeHolder("cache_position", DataType.INT64);
+        SDVariable actualSequenceLength = forTraining ? null : sd.placeHolder("actual_sequence_length", DataType.INT64);
+        SDVariable causalMask = forTraining ? null : sd.placeHolder("_causal_mask", DataType.FLOAT, -1, -1, -1, -1);
 
         // Per-layer KV cache placeholders (only for cacheable attention layers, not GDN)
         int cacheHeads = kvCacheHeads(config);
@@ -218,35 +219,37 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         // GDN recurrent state placeholders (only for linear_attention layers)
         Map<Integer, SDVariable> gdnStatePlaceholders = new HashMap<>();
         Map<Integer, SDVariable> convStatePlaceholders = new HashMap<>();
-        for (int layer = 0; layer < config.getNumLayers(); layer++) {
-            String layerType = getLayerType(config, layer);
-            if (!"linear_attention".equals(layerType)) {
-                // Cacheable layer: [batch, maxKvLen, numKVHeads, headDim]
-                // Note: when kvQuantFormat > 0, GenerationPipeline manages INT8-compressed storage
-                // (quantizedKvBuffers) alongside these float placeholders (staticKvBuffers). The graph
-                // always receives float KV - the dequantize step happens in Java before each decode batch.
-                SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
-                        dtype, -1, -1, cacheHeads, cacheKeyDim);
-                SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
-                        dtype, -1, -1, cacheHeads, cacheValueDim);
-                keyCachePlaceholders.put(layer, keyCache);
-                valueCachePlaceholders.put(layer, valueCache);
-            } else {
-                // GDN recurrent state: [batch, numGdnHeads, headDimKV, headDimKV]
-                // Qwen3.5 performs the Gated Delta Rule and retains its recurrent state in
-                // FP32 even when the surrounding model runs in FP16/BF16.
-                SDVariable gdnStateIn = sd.placeHolder(
-                        "past_gdn_state." + layer, GGMLDTypePolicy.accumulationType(dtype),
-                        -1, -1, -1, -1);
-                gdnStatePlaceholders.put(layer, gdnStateIn);
-                // CausalConv1d state: [batch, convDim, kernelSize-1]
-                // Retain in FP32 accumulation precision matching gdn_qkv_ (matMulAccumOutput)
-                // so multi-row speculative windows and chained single-token decode observe
-                // bit-identical conv history with zero FP16/BF16 state round-trip truncation.
-                SDVariable convStateIn = sd.placeHolder(
-                        "past_conv_state." + layer, GGMLDTypePolicy.accumulationType(dtype),
-                        -1, -1, -1);
-                convStatePlaceholders.put(layer, convStateIn);
+        if (!forTraining) {
+            for (int layer = 0; layer < config.getNumLayers(); layer++) {
+                String layerType = getLayerType(config, layer);
+                if (!"linear_attention".equals(layerType)) {
+                    // Cacheable layer: [batch, maxKvLen, numKVHeads, headDim]
+                    // Note: when kvQuantFormat > 0, GenerationPipeline manages INT8-compressed storage
+                    // (quantizedKvBuffers) alongside these float placeholders (staticKvBuffers). The graph
+                    // always receives float KV - the dequantize step happens in Java before each decode batch.
+                    SDVariable keyCache = sd.placeHolder("past_key_values." + layer + ".key",
+                            dtype, -1, -1, cacheHeads, cacheKeyDim);
+                    SDVariable valueCache = sd.placeHolder("past_key_values." + layer + ".value",
+                            dtype, -1, -1, cacheHeads, cacheValueDim);
+                    keyCachePlaceholders.put(layer, keyCache);
+                    valueCachePlaceholders.put(layer, valueCache);
+                } else {
+                    // GDN recurrent state: [batch, numGdnHeads, headDimKV, headDimKV]
+                    // Qwen3.5 performs the Gated Delta Rule and retains its recurrent state in
+                    // FP32 even when the surrounding model runs in FP16/BF16.
+                    SDVariable gdnStateIn = sd.placeHolder(
+                            "past_gdn_state." + layer, GGMLDTypePolicy.accumulationType(dtype),
+                            -1, -1, -1, -1);
+                    gdnStatePlaceholders.put(layer, gdnStateIn);
+                    // CausalConv1d state: [batch, convDim, kernelSize-1]
+                    // Retain in FP32 accumulation precision matching gdn_qkv_ (matMulAccumOutput)
+                    // so multi-row speculative windows and chained single-token decode observe
+                    // bit-identical conv history with zero FP16/BF16 state round-trip truncation.
+                    SDVariable convStateIn = sd.placeHolder(
+                            "past_conv_state." + layer, GGMLDTypePolicy.accumulationType(dtype),
+                            -1, -1, -1);
+                    convStatePlaceholders.put(layer, convStateIn);
+                }
             }
         }
 
@@ -275,19 +278,21 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
                     valueCachePlaceholders.get(layer),
                     gdnState, convState);
 
-            // Register per-layer K/V outputs for prefill extraction
-            String layerType = getLayerType(config, layer);
-            if (!"linear_attention".equals(layerType)) {
-                outputNames.add("k_rope_" + layer);
-                outputNames.add("v_heads_" + layer);
-            } else {
-                outputNames.add("gdn_state_out_" + layer);
-                outputNames.add("conv_state_out_" + layer);
-                if (config.isExportRecurrentStatePrefixes()) {
-                    // Accepted-prefix capture: register the checkpoint tensors so
-                    // the controller's layer/state binding map can resolve them.
-                    outputNames.add("gdn_state_prefix_" + layer);
-                    outputNames.add("conv_state_prefix_" + layer);
+            // Register per-layer K/V outputs for prefill extraction (inference only)
+            if (!forTraining) {
+                String layerType = getLayerType(config, layer);
+                if (!"linear_attention".equals(layerType)) {
+                    outputNames.add("k_rope_" + layer);
+                    outputNames.add("v_heads_" + layer);
+                } else {
+                    outputNames.add("gdn_state_out_" + layer);
+                    outputNames.add("conv_state_out_" + layer);
+                    if (config.isExportRecurrentStatePrefixes()) {
+                        // Accepted-prefix capture: register the checkpoint tensors so
+                        // the controller's layer/state binding map can resolve them.
+                        outputNames.add("gdn_state_prefix_" + layer);
+                        outputNames.add("conv_state_prefix_" + layer);
+                    }
                 }
             }
         }
@@ -339,7 +344,7 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         //
         // Implementation: slice hidden [B, S, H] -> [B, 1, H] at seq-dim index S-1.
         // begin = [0, S-1, 0], size = [B, 1, H] - all shape-derived via sizeAt.
-        {
+        if (!forTraining) {
             SDVariable batchSize = sd.sizeAt(hidden, 0);
             SDVariable hiddenDim = sd.sizeAt(hidden, 2);
             SDVariable one       = sd.constant(Nd4j.scalar(DataType.INT64, 1L));
@@ -1119,10 +1124,11 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         // writes them and this builder dropped them silently, changing the model).
         INDArray qNormWeight = weights.get(prefix + ".attn_q_norm.weight");
         INDArray kNormWeight = weights.get(prefix + ".attn_k_norm.weight");
-        SDVariable[] ropeTrig = config.isUseRotaryEmbeddings()
+        SDVariable[] ropeTrig = config.isUseRotaryEmbeddings() && positionOffset != null
                 ? sharedRopeFreqsTrig(sd, input, layerIdx, positionOffset, config, weights, headDim)
                 : null;
-        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings() && ropeTrig == null) {
+        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings()
+                && ropeTrig == null && positionOffset != null) {
             SDVariable wQNorm = weightVar(sd, "model.layers." + physLayer + ".self_attn.q_norm.weight", qNormWeight);
             SDVariable wKNorm = weightVar(sd, "model.layers." + physLayer + ".self_attn.k_norm.weight", kNormWeight);
             SDVariable[] qkRope = sd.nn().fusedQkNormRope(
@@ -1168,12 +1174,19 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         // FusedRoPE promotes HALF->FLOAT internally; V must match Q/K dtype
         v = GGMLDTypePolicy.castTo(v, "v_attention_type_" + layerIdx, q.dataType());
 
-        // Attention with built-in KV cache + attention bias for masking
-        // useCausalMask=false - the causalMask (attention bias) handles all masking
-        SDVariable attnOut = sd.nn().dotProductAttentionV2(
-                "attn_out_" + layerIdx, q, v, k, null, null,
-                keyCache, valueCache, cachePosition, causalMask,
-                0.0, 0.0, false, false);
+        // Attention: use pure causal self-attention when no KV cache is wired (training),
+        // or KV-cache attention with external causalMask during autoregressive inference.
+        SDVariable attnOut;
+        if (keyCache == null && valueCache == null) {
+            attnOut = sd.nn().dotProductAttentionV2(
+                    "attn_out_" + layerIdx, q, v, k, null, null,
+                    0.0, 0.0, true, true);
+        } else {
+            attnOut = sd.nn().dotProductAttentionV2(
+                    "attn_out_" + layerIdx, q, v, k, null, null,
+                    keyCache, valueCache, cachePosition, causalMask,
+                    0.0, 0.0, false, false);
+        }
 
         int attnOutDim = actualNumHeads * headDim;
         SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnOutDim);
@@ -1275,7 +1288,7 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         log.info("Layer {} v_heads shape info: varName={}", layerIdx, v.name());
 
         // Apply QK norms + RoPE in one fused op when both QK norms and RoPE are present
-        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings()) {
+        if (qNormWeight != null && kNormWeight != null && config.isUseRotaryEmbeddings() && positionOffset != null) {
             SDVariable wQNorm = weightVar(sd, attnPrefix + "q_norm_" + physLayer + ".weight", qNormWeight);
             SDVariable wKNorm = weightVar(sd, attnPrefix + "k_norm_" + physLayer + ".weight", kNormWeight);
             SDVariable[] qkRope = sd.nn().fusedQkNormRope(
@@ -1310,11 +1323,18 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         // FusedRoPE promotes HALF->FLOAT internally; V must match Q/K dtype
         v = GGMLDTypePolicy.castTo(v, "v_attention_type_" + layerIdx, q.dataType());
 
-        // Attention with built-in KV cache + attention bias for masking
-        SDVariable attnOut = sd.nn().dotProductAttentionV2(
-                "attn_out_" + layerIdx, q, v, k, null, null,
-                keyCache, valueCache, cachePosition, causalMask,
-                0.0, 0.0, false, false);
+        // Attention: pure causal self-attention for training, or KV-cache attention for inference
+        SDVariable attnOut;
+        if (keyCache == null && valueCache == null) {
+            attnOut = sd.nn().dotProductAttentionV2(
+                    "attn_out_" + layerIdx, q, v, k, null, null,
+                    0.0, 0.0, true, true);
+        } else {
+            attnOut = sd.nn().dotProductAttentionV2(
+                    "attn_out_" + layerIdx, q, v, k, null, null,
+                    keyCache, valueCache, cachePosition, causalMask,
+                    0.0, 0.0, false, false);
+        }
 
         // Reshape: [batch, seq, numHeads, headDim] -> [batch, seq, attnDim]
         SDVariable outShapeVar = sharedShapeVector(sd, input, layerIdx, config, attnDim);
@@ -1499,9 +1519,10 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
         }
 
         // 2. Causal conv1d with SiLU activation
+        boolean exportPrefixes = config.isExportRecurrentStatePrefixes() && actualSequenceLength != null;
         if (convWeight != null) {
             SDVariable wConv = weightVar(sd, attnPrefix + "conv.weight", convWeight);
-            if (config.isExportRecurrentStatePrefixes()) {
+            if (exportPrefixes) {
                 // Accepted-prefix capture: emit per-prefix history checkpoints.
                 // Namespaces a per-layer prefix output for the controller's
                 // layer/state binding map.
@@ -1701,11 +1722,11 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
             SDVariable commitFlag = sd.hasVariable(ModelArchitecture.RECURRENT_STATE_COMMIT_NAME)
                     ? sd.getVariable(ModelArchitecture.RECURRENT_STATE_COMMIT_NAME)
                     : sd.placeHolder(ModelArchitecture.RECURRENT_STATE_COMMIT_NAME, DataType.INT);
-            String[] names = config.isExportRecurrentStatePrefixes()
+            String[] names = exportPrefixes
                     ? new String[]{"gdn_out_" + layerIdx, "gdn_state_out_" + layerIdx,
                                    "gdn_state_prefix_" + layerIdx}
                     : new String[]{"gdn_out_" + layerIdx, "gdn_state_out_" + layerIdx};
-            SDVariable[] outputs = config.isExportRecurrentStatePrefixes()
+            SDVariable[] outputs = exportPrefixes
                     ? new GatedDeltaRuleWithPrefix(sd, q, k, v, beta, gateDecay, gdnStateIn,
                             actualSequenceLength, commitFlag).outputVariables()
                     : new GatedDeltaRule(sd, q, k, v, beta, gateDecay, gdnStateIn,
@@ -1714,7 +1735,7 @@ public class LLaMAArchitecture implements ModelArchitecture, MtpBlockHost {
             for (int i = 0; i < outputs.length; i++) {
                 gdrResult[i] = sd.updateVariableNameAndReference(outputs[i], names[i]);
             }
-        } else if (config.isExportRecurrentStatePrefixes()) {
+        } else if (exportPrefixes) {
             // Accepted-prefix capture: emit per-timestep state checkpoints from the
             // companion op. Ordinary outputs (activation + final state) are identical
             // to the legacy op; the extra third output is the prefix tensor.

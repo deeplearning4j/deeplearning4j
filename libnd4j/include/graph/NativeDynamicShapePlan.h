@@ -5771,6 +5771,28 @@ class SD_LIB_EXPORT NativeDynamicShapePlan {
   void prepareBatchedGemmDevice(void* stream);
   Status executeBatchedGemmGroup(int groupIdx, NDArray** externalArrays, int numExt, void* stream);
   void freeBatchedGemmResources();
+
+  // ── Horizontal Parallel MatMul cache (TVM PRs #21313, #21407, #21408) ──
+  // Caches packed horizontal weights W_merged = concat(W_0..W_{k-1}) and an
+  // optional merged output buffer per group head so warmup allocates once and
+  // frozen replay / CUDA graph capture perform zero allocations.
+  struct ParallelMatmulCacheEntry {
+    int headSlot = -1;
+    int numMembers = 0;
+    bool transB = false;
+    DataType dtype = DataType::UNKNOWN;
+    std::vector<const void*> weightPtrs;
+    std::vector<std::vector<LongType>> weightShapes;
+    std::vector<LongType> memberCols;
+    NDArray* packedWeights = nullptr;
+    NDArray* mergedOutput = nullptr;
+    std::vector<LongType> mergedOutputShape;
+    uint64_t lastInvocation = 0;
+    bool lastSucceeded = false;
+  };
+  std::unordered_map<int, ParallelMatmulCacheEntry> parallelMatmulCache_;
+  void clearParallelMatmulCache();
+  bool tryExecuteParallelMatmulHead(int stepIdx, NDArray** externalArrays, int numExt, Status& outStatus);
 };
 
 inline bool NativeDynamicShapePlan::isPassivated() const { return passivated_; }

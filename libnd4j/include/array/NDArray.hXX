@@ -3789,11 +3789,12 @@ void NDArray::copyDataForAssign(NDArray *thisArray, NDArray *other, const sd::Lo
     // Fix: use the device scalar-copy path instead so the captured node reads the
     // device value at replay time rather than a baked-in pinned-workspace zero.
 #if defined(SD_CUDA)
-    // Use the device path during CUDA graph capture AND whenever the source is
+    // Use the device path during CUDA graph capture, DSP composite replay
+    // (where syncToPrimary intentionally skips D2H), AND whenever the source is
     // device-actual and not host-actual (e.g., copying a 1-element view out of a
     // device-resident logits row: calling other->p(0, thisArray) would force
     // syncToPrimary on the entire backing DataBuffer).
-    const bool useDevicePath = tl_graphExecutionActive ||
+    const bool useDevicePath = tl_graphExecutionActive || tl_dspReplayActive ||
         (thisArray->isActualOnDeviceSide() && !thisArray->isActualOnHostSide());
 #else
     const bool useDevicePath = true;

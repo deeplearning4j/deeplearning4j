@@ -53,6 +53,12 @@ public final class FamilyChatTemplates {
                 return DeepSeekFamilyChatTemplate.instance();
             case MUSE_GLIMMER:
                 return MuseGlimmerFamilyChatTemplate.instance();
+            case NEMOCHONK:
+                return NemoChonkFamilyChatTemplate.instance();
+            case HY4_FLASH:
+                return Hy4FlashFamilyChatTemplate.instance();
+            case EXAONE:
+                return ExaoneFamilyChatTemplate.instance();
             default:
                 throw new IllegalArgumentException("Unsupported chat template family: " + family);
         }
@@ -86,5 +92,20 @@ public final class FamilyChatTemplates {
     /** Meta Muse Glimmer 1.0 / 1.5 ({@code meta-models/Muse-Glimmer-1.5-30B}) template. */
     public static MuseGlimmerFamilyChatTemplate museGlimmer() {
         return MuseGlimmerFamilyChatTemplate.instance();
+    }
+
+    /** Mistral 5 / NemoChonk ({@code mistralai/NemoChonk-Nano-95B-A7B-Preview}) template. */
+    public static NemoChonkFamilyChatTemplate nemochonk() {
+        return NemoChonkFamilyChatTemplate.instance();
+    }
+
+    /** LG AI Research EXAONE 4.0 chat template (toggled {@code <thought>} reasoning). */
+    public static ExaoneFamilyChatTemplate exaone4() {
+        return ExaoneFamilyChatTemplate.exaone4();
+    }
+
+    /** LG AI Research EXAONE Deep chat template (always-on {@code <thought>} reasoning). */
+    public static ExaoneFamilyChatTemplate exaoneDeep() {
+        return ExaoneFamilyChatTemplate.exaoneDeep();
     }
 }

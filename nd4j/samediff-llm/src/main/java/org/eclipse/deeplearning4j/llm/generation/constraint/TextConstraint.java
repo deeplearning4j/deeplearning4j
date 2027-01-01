@@ -66,6 +66,23 @@ public interface TextConstraint {
     boolean canExtend(String currentText, String piece);
 
     /**
+     * Returns {@code true} if no non-empty extension of {@code prefix} can be legal from
+     * {@code currentText}, permitting prefix-trie subtree pruning on {@code prefix}.
+     *
+     * <p>The default returns {@code false} (no pruning — safe for any custom constraint).
+     * Prefix-monotone constraints override this to prune dead vocabulary subtrees in O(trie)
+     * time while preserving bit-exact results with a linear vocabulary scan.</p>
+     *
+     * @param currentText the text emitted so far (may be empty)
+     * @param prefix      a non-empty candidate piece prefix being tested in a vocab prefix trie
+     * @return {@code true} only when {@code canExtend(currentText, prefix + suffix)} is guaranteed
+     *         {@code false} for every suffix (including the empty suffix)
+     */
+    default boolean canPrunePrefix(String currentText, String prefix) {
+        return false;
+    }
+
+    /**
      * Return a constraint view that requires any template-opened output blocks to close
      * before arbitrary content can continue. Constraints without output blocks return
      * themselves, so callers can apply this generically without knowing block names or

@@ -150,46 +150,51 @@ public class LastKVPostTrainingPipeline {
 
         // 2. Differentiable LastKV student forward + Deep-Chunk KL + CE loss graph
         SameDiff sd = SameDiff.create();
-        SDVariable idsPh = sd.placeHolder("input_ids", DataType.INT32, batchSize, seqLen);
-        SDVariable teacherPh = sd.placeHolder("teacher_logits", DataType.FLOAT, batchSize, shiftLen, vocabSize);
-        SDVariable labelsPh = sd.placeHolder("labels", DataType.INT32, batchSize, shiftLen);
+        try {
+            SDVariable idsPh = sd.placeHolder("input_ids", DataType.INT32, batchSize, seqLen);
+            SDVariable teacherPh = sd.placeHolder("teacher_logits", DataType.FLOAT, batchSize, shiftLen, vocabSize);
+            SDVariable labelsPh = sd.placeHolder("labels", DataType.INT32, batchSize, shiftLen);
 
-        List<String> trainable = model.registerParametersInGraph(sd);
-        SDVariable studentHidden = model.buildForwardHiddenGraph(
-                sd, idsPh, batchSize, seqLen, false, overrideAlpha);
-        SDVariable studentLogits = model.buildLmHeadLogits(sd, studentHidden, batchSize, seqLen);
-        SDVariable studentShift = sd.slice(
-                studentLogits, new int[]{0, 0, 0}, (int) batchSize, (int) shiftLen, vocabSize);
+            List<String> trainable = model.registerParametersInGraph(sd);
+            SDVariable studentHidden = model.buildForwardHiddenGraph(
+                    sd, idsPh, batchSize, seqLen, false, overrideAlpha);
+            SDVariable studentLogits = model.buildLmHeadLogits(sd, studentHidden, batchSize, seqLen);
+            SDVariable studentShift = sd.slice(
+                    studentLogits, new int[]{0, 0, 0}, (int) batchSize, (int) shiftLen, vocabSize);
 
-        DeepChunkKLDistillLoss.SDResult lossOut = distillLoss.buildLoss(
-                sd, studentShift, teacherPh, labelsPh, null, batchSize, shiftLen, vocabSize);
+            DeepChunkKLDistillLoss.SDResult lossOut = distillLoss.buildLoss(
+                    sd, studentShift, teacherPh, labelsPh, null, batchSize, shiftLen, vocabSize);
 
-        String lossVar = lossOut.getLoss().name();
-        String klVar = lossOut.getKlLoss().name();
-        String ceVar = lossOut.getCeLoss().name();
-        sd.addLossVariable(lossVar);
+            String lossVar = lossOut.getLoss().name();
+            String klVar = lossOut.getKlLoss().name();
+            String ceVar = lossOut.getCeLoss().name();
+            sd.addLossVariable(lossVar);
 
-        Map<String, INDArray> feed = new LinkedHashMap<>();
-        feed.put("input_ids", inputIds.castTo(DataType.INT32));
-        feed.put("teacher_logits", teacherShiftLogits);
-        feed.put("labels", shiftLabels);
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            feed.put("input_ids", inputIds.castTo(DataType.INT32));
+            feed.put("teacher_logits", teacherShiftLogits);
+            feed.put("labels", shiftLabels);
 
-        OutAndGrad oag = sd.calculateGradientsAndOutputs(
-                feed, Arrays.asList(lossVar, klVar, ceVar), trainable);
+            OutAndGrad oag = sd.calculateGradientsAndOutputs(
+                    feed, Arrays.asList(lossVar, klVar, ceVar), trainable);
 
-        double lossVal = oag.getOutputs().get(lossVar).meanNumber().doubleValue();
-        double klVal = oag.getOutputs().get(klVar).meanNumber().doubleValue();
-        double ceVal = oag.getOutputs().get(ceVar).meanNumber().doubleValue();
+            double lossVal = oag.getOutputs().get(lossVar).meanNumber().doubleValue();
+            double klVal = oag.getOutputs().get(klVar).meanNumber().doubleValue();
+            double ceVal = oag.getOutputs().get(ceVar).meanNumber().doubleValue();
 
-        double adapterGradNorm = applyUpdates(sd, trainable, oag.getGradients(), curStep);
-        return DistillStepMetrics.builder()
-                .step(curStep)
-                .loss(lossVal)
-                .klLoss(klVal)
-                .ceLoss(ceVal)
-                .adapterGradNorm(adapterGradNorm)
-                .overrideAlpha(overrideAlpha)
-                .build();
+            double adapterGradNorm = applyUpdates(sd, trainable, oag.getGradients(), curStep);
+            return DistillStepMetrics.builder()
+                    .step(curStep)
+                    .loss(lossVal)
+                    .klLoss(klVal)
+                    .ceLoss(ceVal)
+                    .adapterGradNorm(adapterGradNorm)
+                    .overrideAlpha(overrideAlpha)
+                    .build();
+        } finally {
+            // Release per-step native DSP plan / session resources without closing live model arrays
+            sd.clearDynamicShapePlanCache();
+        }
     }
 
     /**
@@ -228,59 +233,64 @@ public class LastKVPostTrainingPipeline {
 
         // 2. Differentiable LastKV student hidden + chunked StableReinforce + OPD loss
         SameDiff sd = SameDiff.create();
-        SDVariable idsPh = sd.placeHolder("input_ids", DataType.INT32, batchSize, seqLen);
-        SDVariable targetPh = sd.placeHolder("target_ids", DataType.INT32, batchSize, shiftLen);
-        SDVariable oldLpPh = sd.placeHolder("old_logprobs", DataType.FLOAT, batchSize, shiftLen);
-        SDVariable advPh = sd.placeHolder("advantages", DataType.FLOAT, batchSize, shiftLen);
-        SDVariable tiPh = sd.placeHolder("teacher_top_idx", DataType.INT32, batchSize, shiftLen, kEff);
-        SDVariable tlPh = sd.placeHolder("teacher_top_lp", DataType.FLOAT, batchSize, shiftLen, kEff);
+        try {
+            SDVariable idsPh = sd.placeHolder("input_ids", DataType.INT32, batchSize, seqLen);
+            SDVariable targetPh = sd.placeHolder("target_ids", DataType.INT32, batchSize, shiftLen);
+            SDVariable oldLpPh = sd.placeHolder("old_logprobs", DataType.FLOAT, batchSize, shiftLen);
+            SDVariable advPh = sd.placeHolder("advantages", DataType.FLOAT, batchSize, shiftLen);
+            SDVariable tiPh = sd.placeHolder("teacher_top_idx", DataType.INT32, batchSize, shiftLen, kEff);
+            SDVariable tlPh = sd.placeHolder("teacher_top_lp", DataType.FLOAT, batchSize, shiftLen, kEff);
 
-        List<String> trainable = model.registerParametersInGraph(sd);
-        SDVariable studentHidden = model.buildForwardHiddenGraph(sd, idsPh, batchSize, seqLen, false, null);
-        SDVariable studentShiftHidden = sd.slice(
-                studentHidden, new int[]{0, 0, 0}, (int) batchSize, (int) shiftLen, hiddenDim);
+            List<String> trainable = model.registerParametersInGraph(sd);
+            SDVariable studentHidden = model.buildForwardHiddenGraph(sd, idsPh, batchSize, seqLen, false, null);
+            SDVariable studentShiftHidden = sd.slice(
+                    studentHidden, new int[]{0, 0, 0}, (int) batchSize, (int) shiftLen, hiddenDim);
 
-        SDVariable lmHeadW = sd.getVariable("lm_head.weight");
-        SDVariable lmHeadB = sd.hasVariable("lm_head.bias") ? sd.getVariable("lm_head.bias") : null;
+            SDVariable lmHeadW = sd.getVariable("lm_head.weight");
+            SDVariable lmHeadB = sd.hasVariable("lm_head.bias") ? sd.getVariable("lm_head.bias") : null;
 
-        LastKVOpdRlLoss.SDOpdResult opdOut = opdLoss.buildChunkedLoss(
-                sd, studentShiftHidden, lmHeadW, lmHeadB, targetPh, oldLpPh, advPh,
-                tiPh, tlPh, batchSize, shiftLen, hiddenDim, vocabSize, kEff);
+            LastKVOpdRlLoss.SDOpdResult opdOut = opdLoss.buildChunkedLoss(
+                    sd, studentShiftHidden, lmHeadW, lmHeadB, targetPh, oldLpPh, advPh,
+                    tiPh, tlPh, batchSize, shiftLen, hiddenDim, vocabSize, kEff);
 
-        String lossVar = opdOut.getLoss().name();
-        String pgVar = opdOut.getPgLoss().name();
-        String opdVar = opdOut.getOpdLoss().name();
-        String klVar = opdOut.getKlK3().name();
-        String ratVar = opdOut.getMeanRatio().name();
-        sd.addLossVariable(lossVar);
+            String lossVar = opdOut.getLoss().name();
+            String pgVar = opdOut.getPgLoss().name();
+            String opdVar = opdOut.getOpdLoss().name();
+            String klVar = opdOut.getKlK3().name();
+            String ratVar = opdOut.getMeanRatio().name();
+            sd.addLossVariable(lossVar);
 
-        Map<String, INDArray> feed = new LinkedHashMap<>();
-        feed.put("input_ids", inputIds.castTo(DataType.INT32));
-        feed.put("target_ids", targetIds);
-        feed.put("old_logprobs", oldLogProbs.castTo(DataType.FLOAT));
-        feed.put("advantages", advantages.castTo(DataType.FLOAT));
-        feed.put("teacher_top_idx", topKTeacher.getIndices());
-        feed.put("teacher_top_lp", topKTeacher.getLogProbs());
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            feed.put("input_ids", inputIds.castTo(DataType.INT32));
+            feed.put("target_ids", targetIds);
+            feed.put("old_logprobs", oldLogProbs.castTo(DataType.FLOAT));
+            feed.put("advantages", advantages.castTo(DataType.FLOAT));
+            feed.put("teacher_top_idx", topKTeacher.getIndices());
+            feed.put("teacher_top_lp", topKTeacher.getLogProbs());
 
-        OutAndGrad oag = sd.calculateGradientsAndOutputs(
-                feed, Arrays.asList(lossVar, pgVar, opdVar, klVar, ratVar), trainable);
+            OutAndGrad oag = sd.calculateGradientsAndOutputs(
+                    feed, Arrays.asList(lossVar, pgVar, opdVar, klVar, ratVar), trainable);
 
-        double lossVal = oag.getOutputs().get(lossVar).meanNumber().doubleValue();
-        double pgVal = oag.getOutputs().get(pgVar).meanNumber().doubleValue();
-        double opdVal = oag.getOutputs().get(opdVar).meanNumber().doubleValue();
-        double klVal = oag.getOutputs().get(klVar).meanNumber().doubleValue();
-        double ratVal = oag.getOutputs().get(ratVar).meanNumber().doubleValue();
+            double lossVal = oag.getOutputs().get(lossVar).meanNumber().doubleValue();
+            double pgVal = oag.getOutputs().get(pgVar).meanNumber().doubleValue();
+            double opdVal = oag.getOutputs().get(opdVar).meanNumber().doubleValue();
+            double klVal = oag.getOutputs().get(klVar).meanNumber().doubleValue();
+            double ratVal = oag.getOutputs().get(ratVar).meanNumber().doubleValue();
 
-        double adapterGradNorm = applyUpdates(sd, trainable, oag.getGradients(), curStep);
-        return OpdStepMetrics.builder()
-                .step(curStep)
-                .loss(lossVal)
-                .pgLoss(pgVal)
-                .opdLoss(opdVal)
-                .klK3(klVal)
-                .meanRatio(ratVal)
-                .adapterGradNorm(adapterGradNorm)
-                .build();
+            double adapterGradNorm = applyUpdates(sd, trainable, oag.getGradients(), curStep);
+            return OpdStepMetrics.builder()
+                    .step(curStep)
+                    .loss(lossVal)
+                    .pgLoss(pgVal)
+                    .opdLoss(opdVal)
+                    .klK3(klVal)
+                    .meanRatio(ratVal)
+                    .adapterGradNorm(adapterGradNorm)
+                    .build();
+        } finally {
+            // Release per-step native DSP plan / session resources without closing live model arrays
+            sd.clearDynamicShapePlanCache();
+        }
     }
 
     /**

@@ -2472,34 +2472,8 @@ mappings {
 }
 mappings {
   frameworkName: "onnx"
-  opName: "hardsigmoid"
+  opName: "noop"
   inputFrameworkOpName: "HardSigmoid"
-  rule {
-    ruleName: "ndarraymapping"
-    functionName: "ndarraymapping"
-    inputTensorName: "X"
-    outputTensorName: "input"
-    inputToOutput {
-      key: "input"
-      value: "X"
-    }
-    ruleType: "tensor"
-    inputFrameworkOpName: "HardSigmoid"
-  }
-  rule {
-    ruleName: "argdescriptorconstant"
-    functionName: "argdescriptorconstant"
-    inputBooleanName: "inPlace"
-    ruleType: "attribute"
-    transformerArgs {
-      key: "value"
-      transformerArgs {
-        name: "inPlace"
-        argType: BOOL
-      }
-    }
-    inputFrameworkOpName: "HardSigmoid"
-  }
 }
 mappings {
   frameworkName: "onnx"

@@ -80,9 +80,9 @@ CUSTOM_OP_IMPL(concat, -1, 1, false, 0, 0) {
     if (!input->isEmpty()) {
       allOfSameType &= (typeOfFirstArr == input->dataType());
 
-      // VALIDATION: Check for pointer-like values in INT64 scalar inputs
-      // This catches a corruption bug where pointer addresses are stored as data values
-      if (input->rankOf() == 0 && input->dataType() == DataType::INT64) {
+      // VALIDATION: Check for pointer-like values in host-actual INT64 scalar inputs.
+      // Never force a D2H sync on a device-resident scalar during GPU execution/replay.
+      if (input->rankOf() == 0 && input->dataType() == DataType::INT64 && input->isActualOnHostSide()) {
         auto value = input->e<sd::LongType>(0);
         // Pointer values typically have high bits set (> 0x100000000000 = 256TB address space)
         // Valid shape dimensions should be much smaller

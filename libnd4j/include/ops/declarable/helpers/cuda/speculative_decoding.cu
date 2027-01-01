@@ -1512,6 +1512,149 @@ void treeVerifyGreedy(LaunchContext* context,
     NDArray::registerSpecialUse({outputTokenIds, numAccepted}, {targetLogits, draftTokenIds});
 }
 
+//////////////////////////////////////////////////////////////////////////////
+// Spare-row 2-branch greedy verification CUDA kernel (Basalt PR #5325)
+//////////////////////////////////////////////////////////////////////////////
+template <typename T>
+SD_KERNEL void treeVerifyTwoBranchGreedyKernel(
+    const T* __restrict__ targetLogits,
+    const int32_t* __restrict__ primaryDraftIds,
+    const int32_t* __restrict__ altForkPos,
+    const int32_t* __restrict__ altTokenId,
+    const int32_t* __restrict__ altRowIdx,
+    int32_t* __restrict__ outputTokenIds,
+    int32_t* __restrict__ numAccepted,
+    int32_t* __restrict__ usedAltBranch,
+    int32_t* __restrict__ acceptedRowIndices,
+    const LongType batchSize,
+    const LongType windowRows,
+    const LongType primaryLen,
+    const LongType vocabSize) {
+    const LongType b = static_cast<LongType>(blockIdx.x);
+    if (b >= batchSize || threadIdx.x != 0) return;
+
+    const LongType outCols = primaryLen + 1;
+    int32_t* bOut = outputTokenIds + b * outCols;
+    int32_t* bRows = acceptedRowIndices + b * outCols;
+    for (LongType i = 0; i < outCols; ++i) {
+        bOut[i] = -1;
+        bRows[i] = -1;
+    }
+
+    const int32_t* bDrafts = primaryDraftIds + b * primaryLen;
+    const int32_t fPos = altForkPos[b];
+    const int32_t aTok = altTokenId[b];
+    const int32_t aRow = altRowIdx[b];
+    const bool hasAlt = (fPos >= 0 && fPos < primaryLen && aRow > primaryLen && aRow < windowRows && aTok >= 0);
+
+    auto argmaxRow = [&](LongType row) -> int32_t {
+        const T* rowPtr = targetLogits + (b * windowRows + row) * vocabSize;
+        int32_t bestIdx = 0;
+        double bestVal = static_cast<double>(rowPtr[0]);
+        for (LongType v = 1; v < vocabSize; ++v) {
+            const double val = static_cast<double>(rowPtr[v]);
+            if (val > bestVal) {
+                bestVal = val;
+                bestIdx = static_cast<int32_t>(v);
+            }
+        }
+        return bestIdx;
+    };
+
+    int32_t accepted = 0;
+    int32_t tookAlt = 0;
+    bool mismatched = false;
+
+    for (LongType pos = 0; pos < primaryLen; ++pos) {
+        const int32_t bestTok = argmaxRow(pos);
+        bRows[pos] = static_cast<int32_t>(pos);
+        if (bestTok == bDrafts[pos]) {
+            bOut[accepted++] = bestTok;
+        } else if (hasAlt && pos == fPos && bestTok == aTok) {
+            bOut[accepted++] = aTok;
+            bRows[accepted] = aRow;
+            bOut[accepted] = argmaxRow(aRow);
+            tookAlt = 1;
+            mismatched = true;
+            break;
+        } else {
+            bOut[accepted] = bestTok;
+            mismatched = true;
+            break;
+        }
+    }
+    if (!mismatched) {
+        bRows[accepted] = static_cast<int32_t>(primaryLen);
+        bOut[accepted] = argmaxRow(primaryLen);
+    }
+    numAccepted[b] = accepted;
+    usedAltBranch[b] = tookAlt;
+}
+
+template <typename T>
+static void treeVerifyTwoBranchGreedyLauncher_(const void* targetLogits, const void* primaryDraftIds,
+                                               const void* altForkPos, const void* altTokenId,
+                                               const void* altRowIdx, void* outputTokenIds,
+                                               void* numAccepted, void* usedAltBranch,
+                                               void* acceptedRowIndices, LongType batchSize,
+                                               LongType windowRows, LongType primaryLen,
+                                               LongType vocabSize, int threads, size_t smem,
+                                               cudaStream_t stream) {
+    treeVerifyTwoBranchGreedyKernel<T><<<batchSize, threads, smem, stream>>>(
+        static_cast<const T*>(targetLogits),
+        static_cast<const int32_t*>(primaryDraftIds),
+        static_cast<const int32_t*>(altForkPos),
+        static_cast<const int32_t*>(altTokenId),
+        static_cast<const int32_t*>(altRowIdx),
+        static_cast<int32_t*>(outputTokenIds),
+        static_cast<int32_t*>(numAccepted),
+        static_cast<int32_t*>(usedAltBranch),
+        static_cast<int32_t*>(acceptedRowIndices),
+        batchSize, windowRows, primaryLen, vocabSize);
+}
+
+void treeVerifyTwoBranchGreedy(LaunchContext* context,
+                                NDArray* targetLogits,
+                                NDArray* primaryDraftIds,
+                                NDArray* altForkPos,
+                                NDArray* altTokenId,
+                                NDArray* altRowIdx,
+                                NDArray* outputTokenIds,
+                                NDArray* numAccepted,
+                                NDArray* usedAltBranch,
+                                NDArray* acceptedRowIndices) {
+    const auto dtype = targetLogits->dataType();
+    if (!DataTypeUtils::isR(dtype) || targetLogits->rankOf() != 3) {
+        THROW_EXCEPTION("treeVerifyTwoBranchGreedy: targetLogits must be floating [B, W, V]");
+    }
+    const LongType batchSize = targetLogits->sizeAt(0);
+    const LongType windowRows = targetLogits->sizeAt(1);
+    const LongType vocabSize = targetLogits->sizeAt(2);
+    const LongType primaryLen = primaryDraftIds->sizeAt(1);
+    const dim3 serialDims = getGridStrideLaunchDims("tree_verify_serial", batchSize);
+
+    NDArray::prepareSpecialUse(
+        {outputTokenIds, numAccepted, usedAltBranch, acceptedRowIndices},
+        {targetLogits, primaryDraftIds, altForkPos, altTokenId, altRowIdx});
+    auto stream = context->getCudaStream();
+
+    BUILD_SINGLE_SELECTOR(dtype, treeVerifyTwoBranchGreedyLauncher_,
+                          (targetLogits->specialBuffer(), primaryDraftIds->specialBuffer(),
+                           altForkPos->specialBuffer(), altTokenId->specialBuffer(), altRowIdx->specialBuffer(),
+                           outputTokenIds->specialBuffer(), numAccepted->specialBuffer(),
+                           usedAltBranch->specialBuffer(), acceptedRowIndices->specialBuffer(),
+                           batchSize, windowRows, primaryLen, vocabSize,
+                           static_cast<int>(serialDims.y), static_cast<size_t>(serialDims.z), *stream),
+                          SD_FLOAT_TYPES);
+
+    if (!DebugHelper::streamIsBeingCaptured(stream)) {
+        DebugHelper::checkGlobalErrorCode("treeVerifyTwoBranchGreedy failed");
+    }
+    NDArray::registerSpecialUse(
+        {outputTokenIds, numAccepted, usedAltBranch, acceptedRowIndices},
+        {targetLogits, primaryDraftIds, altForkPos, altTokenId, altRowIdx});
+}
+
 }  // namespace helpers
 }  // namespace ops
 }  // namespace sd

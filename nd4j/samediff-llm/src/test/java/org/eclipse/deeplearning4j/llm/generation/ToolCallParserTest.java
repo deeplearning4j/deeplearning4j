@@ -25,6 +25,7 @@ import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -510,6 +511,60 @@ class ToolCallParserTest {
         assertEquals("  exact spaces  ", result.getToolCalls().get(0).getArguments().get("query"));
         assertEquals(5, result.getToolCalls().get(0).getArguments().get("limit"));
         assertEquals("second", result.getToolCalls().get(1).getArguments().get("query"));
+    }
+
+    @Test
+    void atemStreamParserEmitsIncrementalToolStartAndArgumentDeltas() {
+        ToolCallParser.AtemStreamParser parser = new ToolCallParser.AtemStreamParser();
+        String[] chunks = {
+                "Writing file now.",
+                "<atem:funct",
+                "ion_calls><atem:invoke name=\"write_file\">",
+                "<atem:parameter name=\"path\">index.html</atem:par",
+                "ameter><atem:parameter name=\"content\"><h1>Hel",
+                "lo</h1></atem:parameter></atem:invoke></atem:function_calls>Done!"
+        };
+        List<ToolCallParser.AtemStreamEvent> all = new ArrayList<>();
+        for (String c : chunks) {
+            all.addAll(parser.feed(c));
+        }
+        all.addAll(parser.finish());
+
+        StringBuilder content = new StringBuilder();
+        StringBuilder pathArg = new StringBuilder();
+        StringBuilder contentArg = new StringBuilder();
+        int starts = 0;
+        int ends = 0;
+        int contentDeltas = 0;
+        for (ToolCallParser.AtemStreamEvent ev : all) {
+            switch (ev.getKind()) {
+                case CONTENT:
+                    content.append(ev.getDelta());
+                    break;
+                case TOOL_START:
+                    starts++;
+                    assertEquals("write_file", ev.getToolName());
+                    assertEquals(0, ev.getCallIndex());
+                    break;
+                case TOOL_ARGS_DELTA:
+                    if ("path".equals(ev.getParamName())) pathArg.append(ev.getDelta());
+                    if ("content".equals(ev.getParamName())) {
+                        contentArg.append(ev.getDelta());
+                        contentDeltas++;
+                    }
+                    break;
+                case TOOL_END:
+                    ends++;
+                    assertEquals("write_file", ev.getToolName());
+                    break;
+            }
+        }
+        assertEquals("Writing file now.Done!", content.toString());
+        assertEquals(1, starts);
+        assertEquals(1, ends);
+        assertEquals("index.html", pathArg.toString());
+        assertEquals("<h1>Hello</h1>", contentArg.toString());
+        assertTrue(contentDeltas >= 2, "Large parameter body must stream incrementally across chunks");
     }
 
     @Test

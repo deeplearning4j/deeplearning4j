@@ -20,6 +20,10 @@
 
 package org.eclipse.deeplearning4j.llm.generation.constraint;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.List;
 import java.util.function.IntFunction;
 
 /**
@@ -28,11 +32,16 @@ import java.util.function.IntFunction;
  * (vocabulary lookup with a one-token decode fallback for added / special tokens) is the
  * dominant host cost of a vocabulary-wide constraint scan; with the table each scan is a plain
  * array read, and the table is safe to read from the background prefetch thread.
+ *
+ * <p>On the first full-vocabulary constraint scan, {@link #getPrefixTrie()} lazily builds a
+ * compact radix-compressed codepoint prefix trie (porting llama.cpp PR #36319) so prefix-monotone
+ * constraints prune dead vocabulary subtrees in O(visited nodes) instead of O(vocabSize).</p>
  */
 public final class ConstraintPieceTable implements IntFunction<String> {
 
     private final Object source;
     private final String[] pieces;
+    private volatile PrefixTrie prefixTrie;
 
     private ConstraintPieceTable(Object source, String[] pieces) {
         this.source = source;
@@ -75,5 +84,133 @@ public final class ConstraintPieceTable implements IntFunction<String> {
     /** Number of ids the table covers. */
     public int vocabSize() {
         return pieces.length;
+    }
+
+    /**
+     * Lazily builds and returns the immutable radix-compressed codepoint prefix trie over all
+     * non-empty decoded pieces in this table. Safe for concurrent callers.
+     */
+    public PrefixTrie getPrefixTrie() {
+        PrefixTrie trie = prefixTrie;
+        if (trie == null) {
+            synchronized (this) {
+                trie = prefixTrie;
+                if (trie == null) {
+                    trie = PrefixTrie.build(pieces);
+                    prefixTrie = trie;
+                }
+            }
+        }
+        return trie;
+    }
+
+    /**
+     * Compact, immutable radix-compressed codepoint prefix trie over vocabulary pieces.
+     * Edge labels never split UTF-16 surrogate pairs.
+     */
+    public static final class PrefixTrie {
+
+        private static final Node[] EMPTY_CHILDREN = new Node[0];
+
+        static final class Node {
+            final String prefix;
+            final int[] tokenIds;
+            final Node[] children;
+
+            Node(String prefix, int[] tokenIds, Node[] children) {
+                this.prefix = prefix;
+                this.tokenIds = tokenIds;
+                this.children = children;
+            }
+        }
+
+        final Node root;
+        private final int nodeCount;
+        private final int vocabSize;
+
+        private PrefixTrie(Node root, int nodeCount, int vocabSize) {
+            this.root = root;
+            this.nodeCount = nodeCount;
+            this.vocabSize = vocabSize;
+        }
+
+        public int nodeCount() {
+            return nodeCount;
+        }
+
+        public int vocabSize() {
+            return vocabSize;
+        }
+
+        static PrefixTrie build(String[] pieces) {
+            int nonEmpty = 0;
+            for (String p : pieces) {
+                if (p != null && !p.isEmpty()) {
+                    nonEmpty++;
+                }
+            }
+            Integer[] sorted = new Integer[nonEmpty];
+            int idx = 0;
+            for (int id = 0; id < pieces.length; id++) {
+                String p = pieces[id];
+                if (p != null && !p.isEmpty()) {
+                    sorted[idx++] = id;
+                }
+            }
+            Arrays.sort(sorted, Comparator.comparing((Integer id) -> pieces[id]).thenComparingInt(Integer::intValue));
+            int[] ids = new int[nonEmpty];
+            for (int i = 0; i < nonEmpty; i++) {
+                ids[i] = sorted[i];
+            }
+            int[] counter = new int[]{0};
+            Node root = buildNode(pieces, ids, 0, nonEmpty, 0, "", counter);
+            return new PrefixTrie(root, counter[0], pieces.length);
+        }
+
+        private static Node buildNode(String[] pieces, int[] ids, int lo, int hi,
+                                      int depth, String prefix, int[] counter) {
+            counter[0]++;
+            int termEnd = lo;
+            while (termEnd < hi && pieces[ids[termEnd]].length() == depth) {
+                termEnd++;
+            }
+            int[] tokenIds = null;
+            if (termEnd > lo) {
+                tokenIds = Arrays.copyOfRange(ids, lo, termEnd);
+            }
+            if (termEnd >= hi) {
+                return new Node(prefix, tokenIds, EMPTY_CHILDREN);
+            }
+
+            List<Node> childList = new ArrayList<>();
+            int cur = termEnd;
+            while (cur < hi) {
+                int cp = pieces[ids[cur]].codePointAt(depth);
+                int gEnd = cur + 1;
+                while (gEnd < hi && pieces[ids[gEnd]].codePointAt(depth) == cp) {
+                    gEnd++;
+                }
+                String first = pieces[ids[cur]];
+                String last = pieces[ids[gEnd - 1]];
+                int lcp = commonPrefixLength(first, last, depth);
+                String childPrefix = first.substring(0, lcp);
+                childList.add(buildNode(pieces, ids, cur, gEnd, lcp, childPrefix, counter));
+                cur = gEnd;
+            }
+            return new Node(prefix, tokenIds, childList.toArray(EMPTY_CHILDREN));
+        }
+
+        private static int commonPrefixLength(String a, String b, int start) {
+            int max = Math.min(a.length(), b.length());
+            int i = start;
+            while (i < max && a.charAt(i) == b.charAt(i)) {
+                i++;
+            }
+            // Never split a UTF-16 surrogate pair across a trie edge.
+            if (i > start && Character.isHighSurrogate(a.charAt(i - 1))) {
+                i--;
+            }
+            return i;
+        }
     }
 }

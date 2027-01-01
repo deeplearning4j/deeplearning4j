@@ -18,7 +18,8 @@ import java.util.Objects;
 public final class SdxPlatformProviderDescriptor {
     public enum Platform {
         ANDROID,
-        IOS
+        IOS,
+        WEB
     }
 
     public enum Accelerator {
@@ -27,7 +28,8 @@ public final class SdxPlatformProviderDescriptor {
         NNAPI_TENSOR_G3,
         LITERT_TENSOR_G5,
         METAL,
-        COREML_ANE
+        COREML_ANE,
+        WEBGPU_WASM
     }
 
     private final SdxTargetProfile targetProfile;

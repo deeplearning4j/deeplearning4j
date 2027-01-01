@@ -1,0 +1,213 @@
+name: Build and Verify SDX AOT + WebGPU/WASM
+
+on:
+  workflow_dispatch:
+    inputs:
+      buildDesktopAot:
+        description: 'Build full desktop GraalVM 21 Native Image SDKs (sdx-llm + libsdx_llm)'
+        type: boolean
+        default: false
+      desktopAotVariant:
+        description: 'Desktop AOT backend variant (cpu or vulkan)'
+        type: choice
+        options: ['cpu', 'vulkan']
+        default: 'cpu'
+      desktopAotQuickBuild:
+        description: 'Use GraalVM -Ob quick build for faster verification'
+        type: boolean
+        default: true
+  push:
+    branches: [ag_new_release_updates_2]
+    paths:
+      - 'nd4j/sdx-aot/**'
+      - 'libnd4j/include/graph/webgpu/**'
+      - 'libnd4j/include/dsp/runtime/web/**'
+      - 'libnd4j/include/dsp/runtime/bindings/**'
+      - 'nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/**'
+      - 'nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model/**'
+      - 'platform-tests/src/test/java/org/eclipse/deeplearning4j/nd4j/autodiff/sdx/SdxAotContractTest.java'
+      - 'platform-tests/src/test/java/org/eclipse/deeplearning4j/nd4j/autodiff/sdx/WebGpuEndToEndExportTest.java'
+      - '.github/actions/build-sdx-aot/**'
+      - '.github/workflows/build-sdx-aot-and-web.yml'
+  pull_request:
+    paths:
+      - 'nd4j/sdx-aot/**'
+      - 'libnd4j/include/graph/webgpu/**'
+      - 'libnd4j/include/dsp/runtime/web/**'
+      - 'libnd4j/include/dsp/runtime/bindings/**'
+      - 'nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/**'
+      - 'nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model/**'
+      - 'platform-tests/src/test/java/org/eclipse/deeplearning4j/nd4j/autodiff/sdx/SdxAotContractTest.java'
+      - 'platform-tests/src/test/java/org/eclipse/deeplearning4j/nd4j/autodiff/sdx/WebGpuEndToEndExportTest.java'
+      - '.github/actions/build-sdx-aot/**'
+      - '.github/workflows/build-sdx-aot-and-web.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  sdx-aot-contracts:
+    name: SDX AOT Contracts, Unit Tests & Bindings
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run Android AOT shell contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash nd4j/sdx-aot/src/test/android/javacpp-native-image-reachability-test.sh
+          bash nd4j/sdx-aot/src/test/android/stage-module-resources-test.sh
+          bash nd4j/sdx-aot/src/test/android/native-image-object-identity-test.sh
+          bash nd4j/sdx-aot/src/test/android/native-image-cache-test.sh
+          bash nd4j/sdx-aot/src/test/android/prune-android-sdx-build-cache-test.sh
+
+      - name: Syntax-check Python and C ABI sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile libnd4j/include/dsp/runtime/bindings/python/sdx_llm.py
+          python3 -m py_compile libnd4j/include/dsp/runtime/bindings/python/sdx_runtime.py
+          python3 -m py_compile libnd4j/include/dsp/runtime/bindings/python/sdx_web_runner.py
+          python3 -m py_compile libnd4j/include/dsp/runtime/bindings/python/sdx_sdk_runner.py
+          gcc -Wall -Wextra -fsyntax-only nd4j/sdx-aot/src/test/c/sdx_llm_smoke.c -Ind4j/sdx-aot/include
+          gcc -Wall -Wextra -fsyntax-only nd4j/sdx-aot/src/test/c/sdx_llm_abi_test.c -Ind4j/sdx-aot/include
+
+      - name: Type-check Rust SDX runtime bindings (ABI v2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path libnd4j/include/dsp/runtime/bindings/rust/Cargo.toml
+
+      - name: Build & test sdx-aot Java module (SdxLlmCoreTokenizerTest)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -N install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/pom.xml -N install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/samediff-audio/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
+            -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true
+          mvn -B -ntp -f nd4j/sdx-aot/pom.xml test -Dmaven.javadoc.skip=true
+
+      - name: Run SdxAotContractTest (cross-language ABI v2 + header + exports)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -f platform-tests/pom.xml test \
+            -Dbackend.artifactId=nd4j-native \
+            -Dtest=SdxAotContractTest \
+            -DskipTestResourceEnforcement=true
+
+  webgpu-wasm-runtime:
+    name: WebGPU + WebAssembly SDX Runtime (CLI + wasm32 + Tests)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain with wasm32-unknown-unknown target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Build browser WebAssembly bundle (wasm32-unknown-unknown + Naga SPIR-V->WGSL)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml \
+            --target wasm32-unknown-unknown --no-default-features --features wasm,spirv-compiler --release
+          ls -lh libnd4j/include/dsp/runtime/web/target/wasm32-unknown-unknown/release/sdx_web_runtime.wasm
+
+      - name: Build sdx-web CLI, generate zero-install www/pkg bundle, and embed assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml --release --bin sdx-web
+          libnd4j/include/dsp/runtime/web/target/release/sdx-web build-web-bundle \
+            --sync-www nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/src/main/resources/org/nd4j/dsp/runtime/web
+          cargo build --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml --release --bin sdx-web
+          libnd4j/include/dsp/runtime/web/target/release/sdx-web --help || true
+
+      - name: Validate browser host and generated WASM JS syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --check libnd4j/include/dsp/runtime/web/www/sdx-web-host.js
+          node --check libnd4j/include/dsp/runtime/web/www/pkg/sdx_web_runtime.js
+
+      - name: Run Rust SDWP / SDZ-SDNB / SPIR-V->WGSL unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Run CPU-deterministic unit tests on headless runners without a Vulkan GPU.
+          cargo test --manifest-path libnd4j/include/dsp/runtime/web/Cargo.toml \
+            -- test_sdwp_plan_binary_roundtrip test_sdz_sdnb_range_streaming_and_header test_spirv_to_wgsl_translation_and_validation --nocapture
+
+      - name: Upload WebGPU/WASM runtime artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdx-web-runtime-linux-x86_64-wasm32
+          path: |
+            libnd4j/include/dsp/runtime/web/target/release/sdx-web
+            libnd4j/include/dsp/runtime/web/target/wasm32-unknown-unknown/release/sdx_web_runtime.wasm
+            libnd4j/include/dsp/runtime/web/www/**
+          if-no-files-found: error
+          retention-days: 14
+
+  desktop-sdx-aot:
+    name: Desktop GraalVM AOT (${{ matrix.platform }}-${{ inputs.desktopAotVariant || 'cpu' }})
+    if: github.event_name == 'workflow_dispatch' && inputs.buildDesktopAot
+    needs: [sdx-aot-contracts]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-22.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+          - platform: windows-x86_64
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 17 for Maven Java installs
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install local Java dependencies for sdx-aot
+        shell: bash
+        run: |
+          set -euo pipefail
+          mvn -B -ntp -N install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/pom.xml -N install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/samediff-audio/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model/pom.xml install -DskipTests -Dmaven.javadoc.skip=true
+          mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx/pom.xml install -DskipTests -Dmaven.javadoc.skip=true \
+            -Djavacpp.parser.skip=true -Djavacpp.compiler.skip=true
+
+      - name: Build and verify desktop GraalVM 21 AOT SDK
+        uses: ./.github/actions/build-sdx-aot
+        with:
+          platform: ${{ matrix.platform }}
+          variant: ${{ inputs.desktopAotVariant || 'cpu' }}
+          opt-arg: ${{ inputs.desktopAotQuickBuild && '-Ob' || '-O2' }}
+          graalvm-version: '21'

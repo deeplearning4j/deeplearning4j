@@ -20,6 +20,7 @@
 
 package org.eclipse.deeplearning4j.llm.generation;
 
+import org.eclipse.deeplearning4j.llm.generation.constraint.Ecma262RegexCompiler;
 import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
 
 import java.lang.reflect.Array;
@@ -246,7 +247,8 @@ public final class ToolSchemaValidator {
         }
         if (schema.get("pattern") instanceof String) {
             try {
-                if (!Pattern.compile((String) schema.get("pattern")).matcher(text).find()) {
+                if (!Ecma262RegexCompiler.matchesComplete(
+                        Ecma262RegexCompiler.compile((String) schema.get("pattern")), text)) {
                     errors.add(path + " does not match the required pattern");
                 }
             } catch (PatternSyntaxException invalidSchema) {

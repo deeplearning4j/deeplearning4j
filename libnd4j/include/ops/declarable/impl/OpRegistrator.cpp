@@ -142,6 +142,7 @@ const char* OpRegistrator::getAllCustomOperations() {
   _locker.lock();
 
   if (!isInit) {
+    _opsList.clear();
     for (SD_MAP_IMPL<std::string, DeclarableOp*>::iterator it = _declarablesD.begin();
          it != _declarablesD.end(); ++it) {
       std::string op = it->first + ":" + local_to_string(it->second->getOpDescriptor()->getHash()) + ":" +
@@ -197,6 +198,10 @@ bool OpRegistrator::registerOperation(const char* name, DeclarableOp* op) {
   auto hash = HashHelper::getInstance().getLongHash(str);
   std::pair<LongType, DeclarableOp*> pair2(hash, op);
   _declarablesLD.insert(pair2);
+  {
+    std::lock_guard<std::mutex> lock(_locker);
+    isInit = false;
+  }
   advanceOpRegistrationEpoch();
   return true;
 }

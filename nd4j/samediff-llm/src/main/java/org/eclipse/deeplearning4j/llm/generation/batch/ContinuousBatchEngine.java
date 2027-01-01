@@ -32,6 +32,7 @@ import org.eclipse.deeplearning4j.llm.generation.constraint.TextConstraint;
 import org.eclipse.deeplearning4j.llm.generation.constraint.TokenMask;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KVCacheHostOffloader;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.KvCacheStrategy;
+import org.eclipse.deeplearning4j.llm.generation.kvcache.KvChunkDiskStore;
 import org.eclipse.deeplearning4j.llm.generation.kvcache.PagedKVCache;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplerUtils;
 import org.eclipse.deeplearning4j.llm.generation.sampling.SamplingConfig;
@@ -1342,6 +1343,106 @@ public class ContinuousBatchEngine implements AutoCloseable {
     private final Map<Integer, RequestMeta> requestMetas = new ConcurrentHashMap<>();
     private final Map<Integer, RequestMeta> slotMetas = new HashMap<>();
     private final Map<Integer, GenerationResult> completedResults = new LinkedHashMap<>();
+    private volatile KvChunkDiskStore diskStore;
+    private final Map<Integer, CompletableFuture<Integer>> pendingDiskRestores = new ConcurrentHashMap<>();
+    private final Map<Integer, KvChunkDiskStore.KnownPrefix> slotKnownDiskPrefixes = new ConcurrentHashMap<>();
+
+    /**
+     * Attach an optional L3 {@link KvChunkDiskStore} so returning conversations can restore
+     * asynchronously beside active decode windows without pausing running slots (Basalt PR #5410).
+     */
+    public void setDiskStore(KvChunkDiskStore diskStore) {
+        this.diskStore = diskStore;
+    }
+
+    /**
+     * Submit a non-blocking background disk-tier prefix restore for {@code requestId}.
+     * Active decode slots continue stepping while the reader pool loads chunks from disk.
+     */
+    public CompletableFuture<Integer> submitAsyncDiskRestore(int requestId,
+                                                             KvChunkDiskStore.DiskMatch match,
+                                                             Map<String, INDArray> targetBuffers,
+                                                             List<String> layerNames,
+                                                             Map<String, INDArray> recurrentOut) {
+        return submitAsyncDiskRestore(requestId, match, targetBuffers, layerNames, recurrentOut, null);
+    }
+
+    /**
+     * Submit a non-blocking background disk-tier prefix restore for {@code requestId} and record
+     * the restored {@link KvChunkDiskStore.KnownPrefix} on completion so subsequent re-parks skip
+     * D2H transfer and SHA-256 rehashing for unchanged prefix blocks (Basalt PR #5410 + PR #5183).
+     */
+    public CompletableFuture<Integer> submitAsyncDiskRestore(int requestId,
+                                                             KvChunkDiskStore.DiskMatch match,
+                                                             Map<String, INDArray> targetBuffers,
+                                                             List<String> layerNames,
+                                                             Map<String, INDArray> recurrentOut,
+                                                             int[] promptTokenIds) {
+        KvChunkDiskStore store = this.diskStore;
+        if (store == null || match == null || !match.hasMatch()) {
+            return CompletableFuture.completedFuture(0);
+        }
+        CompletableFuture<Integer> fut = store.loadPrefixChunksAsync(match, targetBuffers, layerNames, recurrentOut);
+        pendingDiskRestores.put(requestId, fut);
+        fut.whenComplete((tokens, err) -> {
+            pendingDiskRestores.remove(requestId, fut);
+            if (err == null && tokens != null && tokens > 0 && promptTokenIds != null) {
+                KvChunkDiskStore.KnownPrefix kp = match.toKnownPrefix(promptTokenIds);
+                if (!kp.isEmpty()) {
+                    slotKnownDiskPrefixes.put(requestId, kp);
+                }
+            }
+        });
+        return fut;
+    }
+
+    /** Return the tracked immutable disk prefix for {@code requestId}, or {@link KvChunkDiskStore.KnownPrefix#EMPTY}. */
+    public KvChunkDiskStore.KnownPrefix getKnownDiskPrefix(int requestId) {
+        return slotKnownDiskPrefixes.getOrDefault(requestId, KvChunkDiskStore.KnownPrefix.EMPTY);
+    }
+
+    /** Narrow or invalidate a slot's tracked disk prefix fail-closed on truncation, slot reuse, or adapter change. */
+    public void invalidateKnownDiskPrefix(int requestId) {
+        slotKnownDiskPrefixes.remove(requestId);
+    }
+
+    /** Narrow a slot's tracked disk prefix to at most {@code survivingTokens} tokens (fail-closed). */
+    public void narrowKnownDiskPrefix(int requestId, int survivingTokens) {
+        slotKnownDiskPrefixes.computeIfPresent(requestId, (id, existing) -> {
+            KvChunkDiskStore.KnownPrefix narrowed = existing.narrowTo(survivingTokens);
+            return narrowed.isEmpty() ? null : narrowed;
+        });
+    }
+
+    /**
+     * Re-park a slot's KV prefix to the attached {@link KvChunkDiskStore}, skipping GPU-to-host
+     * D2H copies and SHA-256 rehashing for leading blocks already tracked in the slot's
+     * {@link KvChunkDiskStore.KnownPrefix} (Basalt PR #5183).
+     */
+    public void reparkSlotToDisk(int requestId,
+                                 int[] tokenIds,
+                                 int prefillLen,
+                                 Map<String, INDArray> staticKvBuffers,
+                                 List<String> layerNames,
+                                 Map<String, INDArray> recurrentState) {
+        KvChunkDiskStore store = this.diskStore;
+        if (store == null) {
+            return;
+        }
+        KvChunkDiskStore.KnownPrefix known = slotKnownDiskPrefixes.get(requestId);
+        store.submitPrefixChunks(tokenIds, prefillLen, staticKvBuffers, layerNames, recurrentState, known);
+    }
+
+    /** Number of background disk-tier KV restores currently running beside active decode slots. */
+    public int getPendingDiskRestoreCount() {
+        return pendingDiskRestores.size();
+    }
+
+    /** Host RAM bytes currently reserved by in-flight background disk restores. */
+    public long getDiskRestoreAdmittedBytes() {
+        KvChunkDiskStore store = this.diskStore;
+        return store != null ? store.getAdmitReservedBytes() : 0L;
+    }
 
     public ContinuousBatchEngine(ContinuousBatchConfig config,
                                  BatchStepBackend backend,
@@ -2183,9 +2284,15 @@ public class ContinuousBatchEngine implements AutoCloseable {
     /** Zero-VRAM N-gram suffix speculative proposer. */
     public static final class NgramBatchProposer implements BatchSpeculativeProposer {
         private final int ngramSize;
+        private final Tokenizer tokenizer;
 
         public NgramBatchProposer(int ngramSize) {
+            this(ngramSize, null);
+        }
+
+        public NgramBatchProposer(int ngramSize, Tokenizer tokenizer) {
             this.ngramSize = Math.max(1, ngramSize);
+            this.tokenizer = tokenizer;
         }
 
         @Override
@@ -2197,7 +2304,9 @@ public class ContinuousBatchEngine implements AutoCloseable {
         public int[] propose(int slotIdx, List<Integer> fullTokenHistory, int lastToken,
                              INDArray lastHiddenState, int maxDraftTokens) {
             NgramSpeculator speculator = new NgramSpeculator(ngramSize, Math.max(1, maxDraftTokens));
-            return speculator.speculate(fullTokenHistory);
+            return tokenizer != null
+                    ? speculator.speculate(fullTokenHistory, tokenizer)
+                    : speculator.speculate(fullTokenHistory);
         }
     }
 

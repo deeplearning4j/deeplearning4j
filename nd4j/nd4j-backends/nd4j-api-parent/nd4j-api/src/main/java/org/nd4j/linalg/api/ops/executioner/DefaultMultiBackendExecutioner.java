@@ -574,6 +574,11 @@ public class DefaultMultiBackendExecutioner implements MultiBackendExecutioner {
     }
 
     @Override
+    public void refreshCustomOperations() {
+        primaryExecutioner.refreshCustomOperations();
+    }
+
+    @Override
     public CustomOp execAndReturn(CustomOp op) {
         exec(op);
         return op;

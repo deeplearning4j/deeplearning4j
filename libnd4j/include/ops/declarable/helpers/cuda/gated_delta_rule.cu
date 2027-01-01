@@ -912,7 +912,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     AccT* const sharedKVBase = reinterpret_cast<AccT*>(
         gatedDeltaSharedStorage + gdrSplitRegTileBytes<T>(Parts, PartRows, columnsPerBlock));
     const LongType headOffset = static_cast<LongType>(bh) * kDepth * D_v;
-    constexpr int kMaxPrestageSteps = 8;
+    constexpr int kMaxPrestageSteps = 16;
     __shared__ AccT expGateShared[kMaxPrestageSteps];
     __shared__ AccT betaShared[kMaxPrestageSteps];
     __shared__ AccT kInvShared[kMaxPrestageSteps];
@@ -957,13 +957,25 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
     // onto stateIn with bit-identical reproducible::add/multiply arithmetic.
     const bool rank1Mode = std::is_same<T, float>::value
         && commitFlag != nullptr && *commitFlag == 2 && prefixOut != nullptr;
-    // In rank1Mode, tilePlane(1) is never used for state/prefix writeback. When L <= 8 and
-    // tilePlane(1) fits all L step k/q vectors, pre-stage all L steps in parallel across all
-    // warps during the async stateIn transfer so the L-step recurrence executes with 0 barriers.
-    const bool prestageAllRank1 = rank1Mode && wordTile && (L > 0) && (L <= kMaxPrestageSteps) &&
-        (static_cast<size_t>(tilePlaneElems) * sizeof(T) >=
-         static_cast<size_t>(L) * static_cast<size_t>(2 * kDepth) * sizeof(AccT));
-    AccT* const kvBase = prestageAllRank1 ? reinterpret_cast<AccT*>(tilePlane(1)) : sharedKVBase;
+    // Adapted from mavizao/napkin gdn_blocos.h multi-warp batched pre-staging:
+    // Whenever tilePlane(1) is unused during the step loop (rank1Mode OR prefixOut == nullptr),
+    // stage batches of up to kMaxPrestageSteps (16) steps in parallel across all warps into
+    // tilePlane(1) — overlapping batch 0 with cp.async stateIn load and eliminating 85-100%
+    // of CTA barriers across medium-length prefill / follow-up / spec-verify windows (L=2..63)
+    // while preserving 0-ULP bit-identical arithmetic.
+    const int maxStepsFitInPlane1 =
+        (wordTile && (rank1Mode || prefixOut == nullptr))
+            ? static_cast<int>((static_cast<size_t>(tilePlaneElems) * sizeof(T)) /
+                               (static_cast<size_t>(2 * kDepth) * sizeof(AccT)))
+            : 0;
+    const int prestageBatchSize =
+        (maxStepsFitInPlane1 >= 2 && L > 1)
+            ? (maxStepsFitInPlane1 < kMaxPrestageSteps
+                   ? (maxStepsFitInPlane1 < static_cast<int>(L) ? maxStepsFitInPlane1 : static_cast<int>(L))
+                   : (kMaxPrestageSteps < static_cast<int>(L) ? kMaxPrestageSteps : static_cast<int>(L)))
+            : 0;
+    const bool batchedPrestage = (prestageBatchSize >= 2);
+    AccT* const kvBase = batchedPrestage ? reinterpret_cast<AccT*>(tilePlane(1)) : sharedKVBase;
     auto kStepSlot = [&](int slot) -> AccT* {
         return kvBase + static_cast<LongType>(slot) * (2 * kDepth);
     };
@@ -1087,9 +1099,9 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
 #endif
     }
 
-    if (prestageAllRank1) {
-        // Stage all L steps in parallel (1 warp per step) while cp.async streams stateIn.
-        for (int step = static_cast<int>(warpId); step < static_cast<int>(L);
+    if (batchedPrestage) {
+        // Stage batch 0 (prestageBatchSize steps) in parallel (1 warp per step) while cp.async streams stateIn.
+        for (int step = static_cast<int>(warpId); step < prestageBatchSize;
              step += static_cast<int>(nWarps)) {
             stageOneStepWarp(static_cast<LongType>(step), step);
         }
@@ -1128,7 +1140,7 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
 
     #pragma unroll 1
     for (LongType t = 0; t < L; ++t) {
-        const int curSlot = prestageAllRank1 ? static_cast<int>(t) : static_cast<int>(t & 1);
+        const int curSlot = batchedPrestage ? static_cast<int>(t % prestageBatchSize) : static_cast<int>(t & 1);
         const bool updateState = t < effectiveLen;
         const AccT expGate = expGateShared[curSlot];
         const AccT* kPart = kStepSlot(curSlot) + firstRow;
@@ -1211,7 +1223,18 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
             }
         }
 
-        if (!prestageAllRank1 && t + 1 < L && !stagedNext) {
+        if (batchedPrestage) {
+            if (t + 1 < L && ((t + 1) % prestageBatchSize) == 0) {
+                __syncthreads();
+                const LongType batchStart = t + 1;
+                const int batchLen = static_cast<int>(
+                    (L - batchStart) < prestageBatchSize ? (L - batchStart) : prestageBatchSize);
+                for (int s = static_cast<int>(warpId); s < batchLen; s += static_cast<int>(nWarps)) {
+                    stageOneStepWarp(batchStart + s, s);
+                }
+                __syncthreads();
+            }
+        } else if (t + 1 < L && !stagedNext) {
             stageStepInputs(t + 1, curSlot ^ 1);
             __syncthreads();
         }
@@ -1223,6 +1246,10 @@ SD_KERNEL __launch_bounds__(512, 2) void gatedDeltaRuleSplitRegKernel(
 
     T* stateTarget = gatedDeltaStateTarget(stateIn, stateOut, commitFlag);
     if (wordTile) {
+        if (batchedPrestage) {
+            // Ensure all warps finish reading kvBase (tilePlane(1)) before reusing it for final state writeback.
+            __syncthreads();
+        }
         tileSlot ^= 1;
         T* const dstCol = columnSlot(tileSlot);
         #pragma unroll

@@ -254,8 +254,9 @@ struct ImageResizerStateCommon {
 #endif
 
   // calculateResizeScale determines the F scaling factor (imageResizeScale, image_resize_semantics.h).
-  static SD_HOST_DEVICE inline F calculateResizeScale(I inSize, I outSize, bool alignCorners) {
-    return imageResizeScale<F, I>(inSize, outSize, alignCorners);
+  static SD_HOST_DEVICE inline F calculateResizeScale(I inSize, I outSize, bool alignCorners,
+                                                      double explicitScale = 0.0) {
+    return imageResizeScale<F, I>(inSize, outSize, alignCorners, explicitScale);
   }
 
   // ValidateAndCalculateOutputSize checks the bounds on the input tensors
@@ -263,7 +264,8 @@ struct ImageResizerStateCommon {
   // heightScale and widthScale, and calculates the output size.
   // If any of these operations fails, it sets an error status in
   // the context, which the caller must check.
-  Status validateAndCalculateOutputSize(NDArray * input, int const width, int const height) {
+  Status validateAndCalculateOutputSize(NDArray * input, int const width, int const height,
+                                        double explicitHeightScale = 0.0, double explicitWidthScale = 0.0) {
     if (input->rankOf() != 4 || width <= 0 || height <= 0)
       return Logger::logStatusMsg(Status::BAD_INPUT, "resize: expected rank-four images and positive target dimensions");
     if (input->sizeAt(1) <= 0 || input->sizeAt(2) <= 0)
@@ -274,8 +276,8 @@ struct ImageResizerStateCommon {
     inHeight = static_cast<I>(input->sizeAt(1));
     inWidth = static_cast<I>(input->sizeAt(2));
     channels = input->sizeAt(3);  //.dim_size(3);
-    heightScale = calculateResizeScale(inHeight, outHeight, _alignCorners);
-    widthScale = calculateResizeScale(inWidth, outWidth, _alignCorners);
+    heightScale = calculateResizeScale(inHeight, outHeight, _alignCorners, explicitHeightScale);
+    widthScale = calculateResizeScale(inWidth, outWidth, _alignCorners, explicitWidthScale);
     bStride = input->strideAt(0);
     hStride = input->strideAt(1);
     wStride = input->strideAt(2);
@@ -292,8 +294,9 @@ struct ImageResizerStateCommon {
   }
 
   // Calculates all the required variables, and allocates the output.
-  Status validateAndCreateOutput(NDArray * input, int const width, int const height) {
-    return validateAndCalculateOutputSize(input, width, height);
+  Status validateAndCreateOutput(NDArray * input, int const width, int const height,
+                                 double explicitHeightScale = 0.0, double explicitWidthScale = 0.0) {
+    return validateAndCalculateOutputSize(input, width, height, explicitHeightScale, explicitWidthScale);
   }
 
   I batchSize;
@@ -371,7 +374,7 @@ SD_INLINE SD_HOST_DEVICE C legacy_scaler(const int x, const C scale) {
 struct LegacyScaler {
   SD_HOST_DEVICE LegacyScaler(){};
   template <typename C>
-  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale) const {
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale, const LongType /*outSize*/ = 2) const {
     return legacy_scaler(x, scale);
   }
 
@@ -384,7 +387,7 @@ struct LegacyScaler {
 struct HalfPixelScaler {
   SD_HOST_DEVICE HalfPixelScaler(){};
   template <typename C>
-  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale) const {
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale, const LongType /*outSize*/ = 2) const {
     // Note that we subtract 0.5 from the return value, as the existing bilinear
     // sampling code etc assumes pixels are in the old coordinate system.
     return reproducible::subtract<C>(reproducible::multiply<C>(
@@ -400,7 +403,7 @@ struct HalfPixelScaler {
 struct HalfPixelScalerNN {
   SD_HOST_DEVICE HalfPixelScalerNN(){};
   template <typename C>
-  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale) const {
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale, const LongType /*outSize*/ = 2) const {
     // Note that we subtract 0.5 from the return value, as the existing bilinear
     // sampling code etc assumes pixels are in the old coordinate system.
     return reproducible::multiply<C>(reproducible::add<C>(static_cast<C>(x), 0.5), scale);
@@ -408,6 +411,19 @@ struct HalfPixelScalerNN {
 
   // see: https://stackoverflow.com/questions/41552966/getting-new-delete-type-mismatch-from-asan
   SD_HOST_DEVICE ~HalfPixelScalerNN() = default;
+};
+
+// ONNX pytorch_half_pixel: length_resized > 1 ? (x + 0.5) * inv_scale - 0.5 : 0.
+struct PyTorchHalfPixelScaler {
+  SD_HOST_DEVICE PyTorchHalfPixelScaler(){};
+  template <typename C>
+  SD_INLINE SD_HOST_DEVICE C operator()(const int x, const C scale, const LongType outSize = 2) const {
+    if (outSize <= 1) return static_cast<C>(0);
+    return reproducible::subtract<C>(reproducible::multiply<C>(
+        reproducible::add<C>(static_cast<C>(x), 0.5), scale), 0.5);
+  }
+
+  SD_HOST_DEVICE ~PyTorchHalfPixelScaler() = default;
 };
 
 constexpr LongType kTableSize = (1 << 10);
@@ -479,9 +495,10 @@ static SD_INLINE SD_HOST_DEVICE C computeYInterpolation(int which, LongType chan
 template <typename Scaler, typename C>
 SD_INLINE SD_HOST_DEVICE void getWeightsAndIndices(const C* coeffs_table, const C scale, const LongType out_loc,
                                                    const LongType limit,
-                                                   WeightsAndIndicesT<C>* out, bool exclude_outside) {
+                                                   WeightsAndIndicesT<C>* out, bool exclude_outside,
+                                                   const LongType outSize = 2) {
   const Scaler scaler;
-  const C in_loc_f = scaler(out_loc, scale);
+  const C in_loc_f = scaler(out_loc, scale, outSize);
   const LongType in_loc = math::sd_floor<C, LongType>(in_loc_f);
   const C delta = in_loc_f - in_loc;
   // the nearest table entry, ties to even (TF's lrintf); sd_round would move every tie away from zero
@@ -710,11 +727,12 @@ SD_INLINE SD_HOST_DEVICE void computeBilinearAxisTap(LongType i, C scale, LongTy
 // `nearestSourceIndex` (SD_DEVICE-only, so the CPU side could never have called it).
 template <class Scaler, typename C>
 SD_INLINE SD_HOST_DEVICE LongType resizeNearestAxisIndex(LongType outIndex, C scale, NearestMode nearestMode,
-                                                         LongType inSize) {
-  constexpr bool halfPixelCenter =
-      std::is_same<Scaler, HalfPixelScaler>::value || std::is_same<Scaler, HalfPixelScalerNN>::value;
+                                                         LongType inSize, LongType outSize = 2) {
+  constexpr bool halfPixelCenter = std::is_same<Scaler, HalfPixelScaler>::value ||
+                                   std::is_same<Scaler, HalfPixelScalerNN>::value ||
+                                   std::is_same<Scaler, PyTorchHalfPixelScaler>::value;
   const Scaler scaler;
-  const C source = scaler(static_cast<int>(outIndex), scale);
+  const C source = scaler(static_cast<int>(outIndex), scale, outSize);
   C rounded;
   switch (nearestMode) {
     case ROUND_PREFER_FLOOR:
@@ -847,21 +865,24 @@ SD_LIB_HIDDEN Status resizeBilinearFunctor(LaunchContext* context, NDArray * ima
                                            NDArray* output);
 SD_LIB_HIDDEN Status resizeNeighborFunctor(LaunchContext* context, NDArray * images, int const width,
                                            int const height, CoordinateTransformationMode coorMode,
-                                           NearestMode nearestMode, bool alignCorner, NDArray* output);
+                                           NearestMode nearestMode, bool alignCorner, NDArray* output,
+                                           double explicitHeightScale = 0.0, double explicitWidthScale = 0.0);
 SD_LIB_HIDDEN Status resizeBicubicFunctor(LaunchContext* context, NDArray * image, int const width,
                                           int const height, bool preserveAspectRatio, bool antialias,
                                           NDArray* output);
 SD_LIB_HIDDEN Status resizeBicubicFunctorA(LaunchContext* context, NDArray * image, int const width,
                                            int const height, bool const alignCorners,
                                            CoordinateTransformationMode coorMode, bool exclude_outside,
-                                           double coefficient, NDArray* output);
+                                           double coefficient, NDArray* output,
+                                           double explicitHeightScale = 0.0, double explicitWidthScale = 0.0);
 SD_LIB_HIDDEN Status resizeAreaFunctor(LaunchContext* context, NDArray * image, int const width,
                                        int const height, bool const alignCorners, NDArray* output);
 
 SD_LIB_HIDDEN Status resizeFunctor(LaunchContext* context, NDArray * image, int const width,
                                    int const height, ImageResizeMethods method,
                                    CoordinateTransformationMode coorMode, bool exclude_outside,
-                                   NearestMode nearestMode, double coefficient, bool antialias, NDArray* output);
+                                   NearestMode nearestMode, double coefficient, bool antialias, NDArray* output,
+                                   double explicitHeightScale = 0.0, double explicitWidthScale = 0.0);
 
 SD_LIB_HIDDEN Status resizeImagesFunctor(LaunchContext* context, NDArray * image, int const width,
                                          int const height, ImageResizeMethods method, bool alignCorners,

@@ -203,7 +203,12 @@ fun ndarrayFromNameSpaceTensor(inputTensor: TensorNamespace.TensorProto): INDArr
         }
 
         DataType.FLOAT16,DataType.HALF -> {
-            val halfArray = inputTensor.halfValList.toIntArray()
+            // TensorFlow stores FP16 bit patterns in half_val; ONNX stores them in int32_data.
+            val halfArray = if (inputTensor.halfValCount > 0) {
+                inputTensor.halfValList.toIntArray()
+            } else {
+                inputTensor.int32DataList.toIntArray()
+            }
             if(halfArray.isEmpty()) {
                 return loadDataBufferFromRawData(inputTensor)
             } else if(totalLen <= 1 && shape.isEmpty()) {
@@ -227,7 +232,12 @@ fun ndarrayFromNameSpaceTensor(inputTensor: TensorNamespace.TensorProto): INDArr
         }
 
         DataType.BFLOAT16 -> {
-            val halfArray = inputTensor.halfValList.toIntArray()
+            // TensorFlow stores BF16 bit patterns in half_val; ONNX stores them in int32_data.
+            val halfArray = if (inputTensor.halfValCount > 0) {
+                inputTensor.halfValList.toIntArray()
+            } else {
+                inputTensor.int32DataList.toIntArray()
+            }
             if(halfArray.isEmpty()) {
                 return loadDataBufferFromRawData(inputTensor)
             } else if(totalLen <= 1 && shape.isEmpty()) {

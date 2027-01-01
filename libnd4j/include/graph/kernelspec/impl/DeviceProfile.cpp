@@ -23,6 +23,7 @@
 #include <graph/kernelspec/DeviceProfileOverride.h>
 #include <graph/kernelspec/ElementTypeTable.h>
 #include <graph/kernelspec/KernelExprEmitter.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/kernelspec/OneDnnElements.h>
 #include <graph/kernelspec/VendorDeviceApis.h>
 
@@ -1127,12 +1128,46 @@ std::vector<DeviceProfile> registeredHardwareDeviceProfiles(const std::string& e
 
 std::vector<DeviceProfile> canonicalDeviceProfiles(const std::string& engine) { return canonicalProfiles(engine); }
 
+namespace {
+
+DeviceProfile applyKernelTuningsToDeviceProfile(DeviceProfile profile) {
+  if (!hasActiveKernelTunings() || profile.unrestricted()) return profile;
+  KernelTuningQuery q;
+  q.backend = profile.engine;
+  q.deviceName = !profile.acceleratorName.empty() ? profile.acceleratorName : profile.deviceId;
+  q.deviceId = profile.deviceId;
+  q.subgroupSize = profile.subgroupSize;
+  const ResolvedKernelTuning resolved = resolveKernelTuning(q);
+  if (!resolved.matched) return profile;
+  const auto& cfg = resolved.config;
+  if (cfg.maxWorkgroupSize > 0) {
+    const int capped = static_cast<int>(cfg.maxWorkgroupSize);
+    profile.maxWorkgroupSize =
+        profile.maxWorkgroupSize > 0 ? std::min(profile.maxWorkgroupSize, capped) : capped;
+  }
+  if (cfg.preferredWorkgroupSize > 0 && profile.engine == "vulkan") {
+    const int capped = static_cast<int>(cfg.preferredWorkgroupSize);
+    profile.maxWorkgroupSize =
+        profile.maxWorkgroupSize > 0 ? std::min(profile.maxWorkgroupSize, capped) : capped;
+  }
+  if (cfg.positionsPerProgram > 0) {
+    profile.positionsPerProgram = static_cast<LongType>(cfg.positionsPerProgram);
+  }
+  if (cfg.maxFusedOps > 0) {
+    profile.maxFusedOps =
+        profile.maxFusedOps > 0 ? std::min(profile.maxFusedOps, cfg.maxFusedOps) : cfg.maxFusedOps;
+  }
+  return profile;
+}
+
+}  // namespace
+
 std::vector<DeviceProfile> registeredDeviceProfiles(const std::string& engine) {
   // The registry holds what the hardware is; every consumer (admission, a lane's slot device, the coverage census)
   // reads it here, through the device-profile override, so the one place that restricts a profile is the one place
   // that reads the registry (DeviceProfileOverride.h).
   std::vector<DeviceProfile> result = registeredHardwareDeviceProfiles(engine);
-  for (DeviceProfile& profile : result) profile = restrictDeviceProfile(profile);
+  for (DeviceProfile& profile : result) profile = applyKernelTuningsToDeviceProfile(restrictDeviceProfile(profile));
   return result;
 }
 
@@ -1152,7 +1187,7 @@ std::string findDeviceProfile(const std::string& engine, int ordinal, DeviceProf
     }
   }
   if (found) {
-    out = restrictDeviceProfile(matched);
+    out = applyKernelTuningsToDeviceProfile(restrictDeviceProfile(matched));
     return "";
   }
   return "no DeviceProfile registered for " + engine + " device " + std::to_string(device);

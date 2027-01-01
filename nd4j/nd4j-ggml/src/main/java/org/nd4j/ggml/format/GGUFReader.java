@@ -402,21 +402,33 @@ public class GGUFReader implements Closeable {
     }
 
     /**
-     * Some GGUF exporters (e.g. Unsloth NemoChonk-Nano-95B) serialize every tensor with
-     * {@code numDimensions == 4} ({@code GGML_MAX_DIMS}) and trailing unit dimensions
-     * ({@code [D, 1, 1, 1]}, {@code [K, N, 1, 1]}, {@code [K, N, E, 1]}). When an entire
-     * shard is right-padded to 4D in this way, trim trailing unit dimensions back to canonical
-     * rank so 1D norms, 2D quantized linears, and 3D packed MoE stacks resolve properly.
+     * Normalize trailing unit dimensions produced by GGUF exporters that emit {@code GGML_MAX_DIMS=4}
+     * padded shapes.
+     *
+     * <p>Handles both whole-file padded archives (e.g. Unsloth NemoChonk-Nano-95B where every tensor
+     * is 4D) and mixed-rank GGUF archives (e.g. ISTA-DASLab GSQ-RCO DeepSeek-V4.1 where specific
+     * dense matrices like {@code attn_output_b} / {@code ffn_down_shexp} are emitted as
+     * {@code [K, N, 1, 1]}, or Engram-only GGUFs with {@code [96, rows, 1, 1]} and zero 1D tensors,
+     * Strata PR #12846 &amp; commit {@code 284d3537da}). Genuine 4D spatial convolution kernels
+     * (e.g. {@code conv2d} / {@code patch_embd}) are preserved untouched.</p>
      */
     private static void normalizeMaxDimsPadding(List<GGMLTensorInfo> infos) {
-        if (!isMaxDimsPadded(infos)) {
+        if (infos == null || infos.isEmpty()) {
             return;
         }
+        boolean wholeFilePadded = isMaxDimsPadded(infos);
         int trimmedCount = 0;
         for (int i = 0; i < infos.size(); i++) {
             GGMLTensorInfo info = infos.get(i);
-            long[] trimmed = trimTrailingUnitDims(info.getShape());
-            if (trimmed.length != info.getShape().length) {
+            long[] shape = info.getShape();
+            if (shape == null || shape.length != 4 || shape[3] != 1L) {
+                continue;
+            }
+            if (!wholeFilePadded && !shouldTrimIndividual4dTensor(info)) {
+                continue;
+            }
+            long[] trimmed = trimTrailingUnitDims(shape);
+            if (trimmed.length != shape.length) {
                 infos.set(i, GGMLTensorInfo.builder()
                         .name(info.getName())
                         .numDimensions(trimmed.length)
@@ -427,8 +439,49 @@ public class GGUFReader implements Closeable {
                 trimmedCount++;
             }
         }
-        log.info("Detected GGML_MAX_DIMS=4 trailing-unit-dim padded GGUF ({} tensors); trimmed {} tensor shapes to canonical rank",
-                infos.size(), trimmedCount);
+        if (trimmedCount > 0) {
+            log.info("Normalized {} GGML_MAX_DIMS=4 trailing-unit-dim padded tensor(s) out of {} (wholeFilePadded={})",
+                    trimmedCount, infos.size(), wholeFilePadded);
+        }
+    }
+
+    private static boolean shouldTrimIndividual4dTensor(GGMLTensorInfo info) {
+        long[] shape = info.getShape();
+        if (shape == null || shape.length != 4 || shape[3] != 1L) {
+            return false;
+        }
+        if (isSpatialConv4dTensorName(info.getName())) {
+            return false;
+        }
+        // [K, N, 1, 1], [D, 1, 1, 1], [96, rows, 1, 1] (GSQ-RCO dense matrices & Engram shards)
+        if (shape[2] == 1L) {
+            return true;
+        }
+        // Mixed-rank 3D MoE expert stacks padded to [K, N, E, 1]
+        return isMoe3dStackTensorName(info.getName());
+    }
+
+    private static boolean isSpatialConv4dTensorName(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        String lower = name.toLowerCase();
+        return lower.contains("conv2d")
+                || lower.contains("patch_embd")
+                || lower.contains("patch_embed")
+                || lower.contains("conv_stem")
+                || lower.contains("downsample.conv")
+                || lower.contains("v.conv")
+                || lower.contains("vision.conv")
+                || lower.contains("audio.conv");
+    }
+
+    private static boolean isMoe3dStackTensorName(String name) {
+        if (name == null || name.isEmpty()) {
+            return false;
+        }
+        String lower = name.toLowerCase();
+        return lower.contains("_exps.") || lower.endsWith("_exps");
     }
 
     private static boolean isMaxDimsPadded(List<GGMLTensorInfo> infos) {

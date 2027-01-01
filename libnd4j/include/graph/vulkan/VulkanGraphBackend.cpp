@@ -18,6 +18,7 @@
 #include <graph/NativeDynamicShapePlan.h>
 #include <graph/RoutingPolicySegmentHelpers.h>
 #include <graph/kernelspec/DeviceProfile.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/dispatch/ArithmeticSequenceContractSlot.h>
 #include <graph/dispatch/DynamicOutputExtents.h>
 #include <graph/dispatch/ArtifactCacheWitness.h>
@@ -685,63 +686,76 @@ bool recordSegment(const GraphBackendRequest& request, GraphSegment& seg, Native
         (!caps->fp16 || !caps->int64 || (caps->denormPreserveMask & 0x2u) == 0);
     const LaneRangeCheck check = [&](const LaneSegmentAdmission& candidate,
                                      const kernelspec::DispatchRangePlan& plan) -> std::string {
-      if (softFloatNarrowSubgroupGpu && candidate.members.size() >= 2) {
-        // Split ranges centrally by ExprOp cost on soft-float V3D-class GPUs while keeping
-        // desktop GPUs and modern HW-denorm 16-wide mobile GPUs untouched.
-        if (candidate.members.size() > 4) {
-          return "narrow-subgroup device caps fused range length at 4 ops to avoid VIR register-allocator hang";
+      int maxFusedOpsLimit = softFloatNarrowSubgroupGpu ? 4 : 0;
+      int maxFusedWeightLimit = softFloatNarrowSubgroupGpu ? 6 : 0;
+      if (kernelspec::hasActiveKernelTunings() && !candidate.members.empty()) {
+        kernelspec::KernelTuningQuery tq;
+        tq.backend = "vulkan";
+        tq.deviceName = !rangeDevice.acceleratorName.empty() ? rangeDevice.acceleratorName : rangeDevice.deviceId;
+        tq.opName = candidate.members.front().slot.opName;
+        const kernelspec::ResolvedKernelTuning tr = kernelspec::resolveKernelTuning(tq);
+        if (tr.matched) {
+          if (tr.config.maxFusedOps > 0) maxFusedOpsLimit = tr.config.maxFusedOps;
+          if (tr.config.maxFusedExprWeight > 0) maxFusedWeightLimit = tr.config.maxFusedExprWeight;
         }
-        int weightedExprCost = 0;
-        for (const kernelspec::RowDispatch& member : candidate.members) {
-          if (member.kind != kernelspec::RowProgramKind::MAP) {
-            weightedExprCost += 3;
-            continue;
-          }
-          const kernelspec::KernelSpec* spec =
-              member.programSpec != nullptr ? member.programSpec : member.row;
-          if (spec == nullptr || spec->body.nodes().empty()) {
-            weightedExprCost += 1;
-            continue;
-          }
-          for (const kernelspec::ExprNode& node : spec->body.nodes()) {
-            switch (node.op) {
-              case kernelspec::ExprOp::INPUT:
-              case kernelspec::ExprOp::SCALAR_PARAM:
-              case kernelspec::ExprOp::CONST_F:
-                break;
-              case kernelspec::ExprOp::DIV:
-              case kernelspec::ExprOp::SQRT:
-              case kernelspec::ExprOp::POW:
-              case kernelspec::ExprOp::EXP:
-              case kernelspec::ExprOp::EXPM1:
-              case kernelspec::ExprOp::LOG:
-              case kernelspec::ExprOp::LOG1P:
-              case kernelspec::ExprOp::SIN:
-              case kernelspec::ExprOp::COS:
-              case kernelspec::ExprOp::TAN:
-              case kernelspec::ExprOp::SINH:
-              case kernelspec::ExprOp::COSH:
-              case kernelspec::ExprOp::TANH:
-              case kernelspec::ExprOp::ASIN:
-              case kernelspec::ExprOp::ACOS:
-              case kernelspec::ExprOp::ATAN:
-              case kernelspec::ExprOp::ATAN2:
-              case kernelspec::ExprOp::ASINH:
-              case kernelspec::ExprOp::ACOSH:
-              case kernelspec::ExprOp::ATANH:
-              case kernelspec::ExprOp::ERF:
-              case kernelspec::ExprOp::ERFC:
-              case kernelspec::ExprOp::FMOD:
-                weightedExprCost += 4;
-                break;
-              default:
-                weightedExprCost += 1;
-                break;
+      }
+      if ((maxFusedOpsLimit > 0 || maxFusedWeightLimit > 0) && candidate.members.size() >= 2) {
+        if (maxFusedOpsLimit > 0 && static_cast<int>(candidate.members.size()) > maxFusedOpsLimit) {
+          return "fused range length capped at " + std::to_string(maxFusedOpsLimit) + " ops";
+        }
+        if (maxFusedWeightLimit > 0) {
+          int weightedExprCost = 0;
+          for (const kernelspec::RowDispatch& member : candidate.members) {
+            if (member.kind != kernelspec::RowProgramKind::MAP) {
+              weightedExprCost += 3;
+              continue;
+            }
+            const kernelspec::KernelSpec* spec =
+                member.programSpec != nullptr ? member.programSpec : member.row;
+            if (spec == nullptr || spec->body.nodes().empty()) {
+              weightedExprCost += 1;
+              continue;
+            }
+            for (const kernelspec::ExprNode& node : spec->body.nodes()) {
+              switch (node.op) {
+                case kernelspec::ExprOp::INPUT:
+                case kernelspec::ExprOp::SCALAR_PARAM:
+                case kernelspec::ExprOp::CONST_F:
+                  break;
+                case kernelspec::ExprOp::DIV:
+                case kernelspec::ExprOp::SQRT:
+                case kernelspec::ExprOp::POW:
+                case kernelspec::ExprOp::EXP:
+                case kernelspec::ExprOp::EXPM1:
+                case kernelspec::ExprOp::LOG:
+                case kernelspec::ExprOp::LOG1P:
+                case kernelspec::ExprOp::SIN:
+                case kernelspec::ExprOp::COS:
+                case kernelspec::ExprOp::TAN:
+                case kernelspec::ExprOp::SINH:
+                case kernelspec::ExprOp::COSH:
+                case kernelspec::ExprOp::TANH:
+                case kernelspec::ExprOp::ASIN:
+                case kernelspec::ExprOp::ACOS:
+                case kernelspec::ExprOp::ATAN:
+                case kernelspec::ExprOp::ATAN2:
+                case kernelspec::ExprOp::ASINH:
+                case kernelspec::ExprOp::ACOSH:
+                case kernelspec::ExprOp::ATANH:
+                case kernelspec::ExprOp::ERF:
+                case kernelspec::ExprOp::ERFC:
+                case kernelspec::ExprOp::FMOD:
+                  weightedExprCost += 4;
+                  break;
+                default:
+                  weightedExprCost += 1;
+                  break;
+              }
             }
           }
-        }
-        if (weightedExprCost > 6) {
-          return "narrow-subgroup device caps fused range ExprOp weight at 6 to avoid VIR register-allocator hang";
+          if (weightedExprCost > maxFusedWeightLimit) {
+            return "fused range ExprOp weight capped at " + std::to_string(maxFusedWeightLimit);
+          }
         }
       }
       if (haveTables && candidate.members.size() >= 2) {

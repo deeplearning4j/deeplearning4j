@@ -33,6 +33,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.text.Normalizer;
 import java.util.*;
 
 /**
@@ -118,6 +119,7 @@ public class HuggingFaceTokenizer implements Tokenizer {
     private final Map<String, Integer> addedTokenIdsByContent;
     private final Map<Integer, String> addedTokensById;
     private final Set<Integer> addedSpecialTokenIds;
+    private final boolean applyNfcNormalization;
     private int padTokenId = -1;
     private int bosTokenId = -1;
     private int eosTokenId = -1;
@@ -138,6 +140,7 @@ public class HuggingFaceTokenizer implements Tokenizer {
         this.addedTokenIdsByContent.forEach((content, id) -> byId.put(id, content));
         this.addedTokensById = Collections.unmodifiableMap(byId);
         this.addedSpecialTokenIds = parseSpecialTokenIds(tokenizerJson);
+        this.applyNfcNormalization = requiresNfcNormalization(config, tokenizerConfigJson, tokenizerJson);
         initializeSpecialTokens(config);
     }
 
@@ -508,7 +511,8 @@ public class HuggingFaceTokenizer implements Tokenizer {
     @Override
     public Encoding encode(String text, boolean addSpecialTokens) {
         checkNotClosed();
-        NativeTokenizer.EncodedText encoded = impl.encodeWithTokens(text, addSpecialTokens);
+        String normalized = normalizeInputForEncoding(text, applyNfcNormalization);
+        NativeTokenizer.EncodedText encoded = impl.encodeWithTokens(normalized, addSpecialTokens);
         int[] attentionMask = new int[encoded.ids().length];
         Arrays.fill(attentionMask, 1);
         return Encoding.builder()
@@ -524,7 +528,8 @@ public class HuggingFaceTokenizer implements Tokenizer {
      */
     public long[] encodeLong(String text, boolean addSpecialTokens) {
         checkNotClosed();
-        return impl.encodeLong(text, addSpecialTokens);
+        String normalized = normalizeInputForEncoding(text, applyNfcNormalization);
+        return impl.encodeLong(normalized, addSpecialTokens);
     }
 
     @Override
@@ -733,9 +738,73 @@ public class HuggingFaceTokenizer implements Tokenizer {
             return;
         }
         bosTokenId = resolveSpecialToken(tokenizerConfig.getBosToken());
-        eosTokenId = resolveSpecialToken(tokenizerConfig.getEosToken());
+        int candidateEos = resolveSpecialToken(tokenizerConfig.getEosToken());
+        eosTokenId = isControlEogToken(tokenizerConfig.getEosToken(), candidateEos, addedSpecialTokenIds)
+                ? candidateEos : -1;
         padTokenId = resolveSpecialToken(tokenizerConfig.getPadToken());
         unkTokenId = resolveSpecialToken(tokenizerConfig.getUnkToken());
+    }
+
+    /**
+     * Port of llama.cpp PR #36296: treat literal {@code "</s>"} as an end-of-generation token only
+     * when it is declared as a special/control token in {@code added_tokens} (when special-token
+     * metadata is present). Prevents premature stop on HTML {@code </s>} in Gemma-3 / Qwen models.
+     */
+    public static boolean isControlEogToken(String tokenText, int tokenId, Set<Integer> specialTokenIds) {
+        if (tokenId < 0) {
+            return false;
+        }
+        if ("</s>".equals(tokenText) && specialTokenIds != null && !specialTokenIds.isEmpty()) {
+            return specialTokenIds.contains(tokenId);
+        }
+        return true;
+    }
+
+    /**
+     * Port of llama.cpp PR #36256: detect EXAONE 4.5 / K-EXAONE / Raon-1 BPE tokenizers that
+     * require Unicode NFC normalization on decomposed text (e.g. macOS Hangul) when
+     * {@code tokenizer.json} does not already configure a native NFC normalizer.
+     */
+    public static boolean requiresNfcNormalization(TokenizerConfig config,
+                                                   String tokenizerConfigJson,
+                                                   String tokenizerJson) {
+        if (tokenizerJson != null && !tokenizerJson.isBlank()) {
+            try {
+                JsonNode normalizer = JSON_MAPPER.readTree(tokenizerJson).path("normalizer");
+                if (!normalizer.isMissingNode() && !normalizer.isNull()
+                        && normalizer.toString().contains("\"NFC\"")) {
+                    return false;
+                }
+            } catch (Exception ignored) {
+                // Fall through to metadata heuristic.
+            }
+        }
+        StringBuilder probe = new StringBuilder();
+        if (config != null && config.getTokenizerClass() != null) {
+            probe.append(config.getTokenizerClass()).append(' ');
+        }
+        if (tokenizerConfigJson != null) {
+            probe.append(tokenizerConfigJson);
+        }
+        String lower = probe.toString().toLowerCase(Locale.ROOT);
+        return lower.contains("k-exaone")
+                || lower.contains("exaone-4.5")
+                || lower.contains("exaone_4_5")
+                || lower.contains("exaone-moe")
+                || lower.contains("exaone_moe")
+                || lower.contains("raon-1")
+                || lower.contains("normalizer.nfc");
+    }
+
+    /**
+     * Applies Unicode NFC normalization before BPE encoding when {@code applyNfc} is true.
+     */
+    public static String normalizeInputForEncoding(String text, boolean applyNfc) {
+        if (!applyNfc || text == null || text.isEmpty()) {
+            return text;
+        }
+        return Normalizer.isNormalized(text, Normalizer.Form.NFC)
+                ? text : Normalizer.normalize(text, Normalizer.Form.NFC);
     }
 
     private int resolveSpecialToken(String token) {

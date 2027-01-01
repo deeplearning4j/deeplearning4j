@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 #include <map>
 #include <helpers/CudaLaunchHelper.h>
+#include <graph/kernelspec/KernelTuningRegistry.h>
 #include <graph/kernelspec/ReduceBlock.h>
 
 std::unordered_map<std::string, dim3> algoDimMap = {
@@ -819,6 +820,10 @@ dim3 getLaunchDims(const std::string& key) {
     returnValue.z = std::atoi(envValueZ);
   } else {
     returnValue.z = defaultValue.z;
+  }
+
+  if (sd::kernelspec::hasActiveKernelTunings()) {
+    sd::kernelspec::resolveLaunchDimsTuning(key, "", &returnValue.x, &returnValue.y, &returnValue.z);
   }
 
   // Return the result
