@@ -196,6 +196,16 @@ export class SdxWebRunner {
         }
     }
     /**
+     * Wait for all previously submitted GPU work on the WebGPU queue to finish.
+     * Used to pace long prefill sequences so command buffers drain periodically
+     * without tripping Windows D3D12 TDR or browser GPU queue watchdogs.
+     * @returns {Promise<void>}
+     */
+    sync_gpu() {
+        const ret = wasm.sdxwebrunner_sync_gpu(this.__wbg_ptr);
+        return ret;
+    }
+    /**
      * @param {number} index
      * @param {Uint8Array | number[]} data
      */
@@ -1137,18 +1147,18 @@ function __wbg_get_imports() {
             arg0.writeBuffer(arg1, arg2, arg3, arg4, arg5);
         }, arguments); },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 250, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 259, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b);
             return ret;
         },
         __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 279, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 288, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__h9a7296ae360459e4);
             return ret;
         },
         __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 250, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_29);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("GPUUncapturedErrorEvent")], shim_idx: 259, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_30);
             return ret;
         },
         __wbindgen_generic_0000000000000004: function(arg0) {
@@ -1222,8 +1232,8 @@ function wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b(arg0, arg
     wasm.wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b(arg0, arg1, arg2);
 }
 
-function wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_29(arg0, arg1, arg2) {
-    wasm.wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_29(arg0, arg1, arg2);
+function wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_30(arg0, arg1, arg2) {
+    wasm.wasm_bindgen__convert__closures_____invoke__hf07d505fb12a132b_30(arg0, arg1, arg2);
 }
 
 function wasm_bindgen__convert__closures_____invoke__h9a7296ae360459e4(arg0, arg1, arg2) {

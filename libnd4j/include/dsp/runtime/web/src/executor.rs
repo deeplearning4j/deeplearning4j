@@ -1096,6 +1096,10 @@ pub struct WebGpuExecutor {
     state_loopbacks: std::sync::Mutex<Vec<(usize, usize, u64)>>,
     /// Reusable `MAP_READ | COPY_DST` staging buffer for output readbacks (0 per-token churn).
     readback_staging: std::sync::Mutex<Option<wgpu::Buffer>>,
+    /// 4-byte `COPY_SRC` dummy buffer used by `sync_gpu()` to create a cross-browser queue fence.
+    sync_fence_src: wgpu::Buffer,
+    /// Reusable 4-byte `MAP_READ | COPY_DST` staging buffer for `sync_gpu()` queue drains.
+    sync_fence_staging: std::sync::Mutex<Option<wgpu::Buffer>>,
     /// First `run()` validates every submit batch with explicit WebGPU error scopes.
     verified_first_run: AtomicBool,
 }
@@ -1402,6 +1406,12 @@ impl WebGpuExecutor {
             &pipelines,
             &shape_table_buffers,
         )?;
+        let sync_fence_src = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdx_sync_fence_src"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         check_gpu_error_sink(&gpu_errors, "model initialization")?;
 
         Ok(Self {
@@ -1424,6 +1434,8 @@ impl WebGpuExecutor {
             fusion_stats,
             state_loopbacks: std::sync::Mutex::new(Vec::new()),
             readback_staging: std::sync::Mutex::new(None),
+            sync_fence_src,
+            sync_fence_staging: std::sync::Mutex::new(None),
             verified_first_run: AtomicBool::new(false),
         })
     }
@@ -1745,6 +1757,12 @@ impl WebGpuExecutor {
             &pipelines,
             &shape_table_buffers,
         )?;
+        let sync_fence_src = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sdx_sync_fence_src"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
         queue.submit(std::iter::empty());
         yield_to_host().await;
         pop_gpu_error_scopes(&device, &gpu_errors, &adapter_diag, "weight upload and shape table init")
@@ -1773,6 +1791,8 @@ impl WebGpuExecutor {
             fusion_stats,
             state_loopbacks: std::sync::Mutex::new(Vec::new()),
             readback_staging: std::sync::Mutex::new(None),
+            sync_fence_src,
+            sync_fence_staging: std::sync::Mutex::new(None),
             verified_first_run: AtomicBool::new(false),
         })
     }
@@ -2197,6 +2217,125 @@ impl WebGpuExecutor {
         }
     }
 
+    /// Wait for all previously submitted GPU work on the queue to complete using a tiny 4-byte
+    /// fence copy + `map_async(Read)` round-trip. Works uniformly across Chrome Dawn, Firefox
+    /// wgpu-core, Safari, and native wgpu (without relying on `wgpu 24.0.5`'s unimplemented
+    /// wasm32 `queue.on_submitted_work_done()`).
+    pub async fn sync_gpu(&self) -> Result<(), ExecutorError> {
+        let mut staging_opt = self
+            .sync_fence_staging
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let staging = match staging_opt.take() {
+            Some(existing) => existing,
+            None => self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sdx_sync_fence_staging"),
+                size: 4,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("sdx_sync_fence"),
+            });
+        encoder.copy_buffer_to_buffer(&self.sync_fence_src, 0, &staging, 0, 4);
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = staging.slice(0..4);
+        if let Err(e) = self.map_slice_read(slice).await {
+            staging.destroy();
+            return Err(self.format_map_async_error(e, "sdx_sync_fence", 4).await);
+        }
+        staging.unmap();
+        if let Ok(mut guard) = self.sync_fence_staging.lock() {
+            *guard = Some(staging);
+        }
+        check_gpu_error_sink(&self.gpu_errors, "GPU queue sync")?;
+        Ok(())
+    }
+
+    async fn map_slice_read(&self, slice: wgpu::BufferSlice<'_>) -> Result<(), wgpu::BufferAsyncError> {
+        let ready = Arc::new(std::sync::Mutex::new((
+            Option::<Result<(), wgpu::BufferAsyncError>>::None,
+            Option::<std::task::Waker>::None,
+        )));
+        let ready_cb = Arc::clone(&ready);
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let mut guard = ready_cb.lock().unwrap();
+            guard.0 = Some(res);
+            if let Some(waker) = guard.1.take() {
+                waker.wake();
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.device.poll(wgpu::Maintain::Wait);
+
+        struct MapFuture(
+            Arc<std::sync::Mutex<(Option<Result<(), wgpu::BufferAsyncError>>, Option<std::task::Waker>)>>,
+        );
+        impl std::future::Future for MapFuture {
+            type Output = Result<(), wgpu::BufferAsyncError>;
+            fn poll(
+                self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Self::Output> {
+                let mut guard = self.0.lock().unwrap();
+                if let Some(res) = guard.0.take() {
+                    std::task::Poll::Ready(res)
+                } else {
+                    guard.1 = Some(cx.waker().clone());
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        MapFuture(ready).await
+    }
+
+    async fn format_map_async_error(
+        &self,
+        e: wgpu::BufferAsyncError,
+        buf_name: &str,
+        byte_size: u64,
+    ) -> ExecutorError {
+        yield_to_host().await;
+        let mut errs: Vec<String> = self
+            .gpu_errors
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if errs.is_empty() {
+            // Probe error scopes to surface Dawn/wgpu-core device-lost details when on_uncaptured_error did not fire.
+            push_gpu_error_scopes(&self.device);
+            let probe = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sdx_err_probe"),
+                size: 4,
+                usage: wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            probe.destroy();
+            if let Err(ExecutorError::Runtime(msg)) =
+                pop_gpu_error_scopes(&self.device, &self.gpu_errors, &self.adapter_diag, "device probe").await
+            {
+                errs.push(msg);
+            }
+        }
+        if !errs.is_empty() {
+            return ExecutorError::Runtime(format!(
+                "buffer map_async failed ({e:?}) for '{buf_name}' ({byte_size} B) [{}]: {}",
+                self.adapter_diag,
+                errs.join(" | ")
+            ));
+        }
+        ExecutorError::Runtime(format!(
+            "buffer map_async failed ({e:?}) for '{buf_name}' ({byte_size} B) [{}] — WebGPU device was likely lost/reset by GPU driver TDR timeout or VRAM pressure during compute (check chrome://gpu and DevTools console for exact Dawn message)",
+            self.adapter_diag
+        ))
+    }
+
     /// Asynchronously read back any logical buffer by id (used for outputs and diagnostics).
     pub async fn read_buffer_bytes(&self, buf_id: u32) -> Result<Vec<u8>, ExecutorError> {
         let buf_name = &self.plan.buffers[buf_id as usize].name;
@@ -2237,59 +2376,9 @@ impl WebGpuExecutor {
         self.queue.submit(std::iter::once(encoder.finish()));
 
         let slice = staging.slice(0..aligned_size);
-        let ready = Arc::new(std::sync::Mutex::new((
-            Option::<Result<(), wgpu::BufferAsyncError>>::None,
-            Option::<std::task::Waker>::None,
-        )));
-        let ready_cb = Arc::clone(&ready);
-        slice.map_async(wgpu::MapMode::Read, move |res| {
-            let mut guard = ready_cb.lock().unwrap();
-            guard.0 = Some(res);
-            if let Some(waker) = guard.1.take() {
-                waker.wake();
-            }
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        self.device.poll(wgpu::Maintain::Wait);
-
-        struct MapFuture(
-            Arc<std::sync::Mutex<(Option<Result<(), wgpu::BufferAsyncError>>, Option<std::task::Waker>)>>,
-        );
-        impl std::future::Future for MapFuture {
-            type Output = Result<(), wgpu::BufferAsyncError>;
-            fn poll(
-                self: std::pin::Pin<&mut Self>,
-                cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<Self::Output> {
-                let mut guard = self.0.lock().unwrap();
-                if let Some(res) = guard.0.take() {
-                    std::task::Poll::Ready(res)
-                } else {
-                    guard.1 = Some(cx.waker().clone());
-                    std::task::Poll::Pending
-                }
-            }
-        }
-
-        if let Err(e) = MapFuture(ready).await {
+        if let Err(e) = self.map_slice_read(slice).await {
             staging.destroy();
-            yield_to_host().await;
-            let errs: Vec<String> = self
-                .gpu_errors
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if !errs.is_empty() {
-                return Err(ExecutorError::Runtime(format!(
-                    "buffer map_async failed ({e:?}) for '{buf_name}' ({byte_size} B) [{}]: {}",
-                    self.adapter_diag,
-                    errs.join(" | ")
-                )));
-            }
-            return Err(ExecutorError::Runtime(format!(
-                "buffer map_async failed ({e:?}) for '{buf_name}' ({byte_size} B) [{}] — WebGPU device was likely lost/reset by GPU driver TDR timeout or VRAM pressure during compute (check chrome://gpu and DevTools console for exact Dawn message)",
-                self.adapter_diag
-            )));
+            return Err(self.format_map_async_error(e, buf_name, byte_size).await);
         }
 
         let mapped = slice.get_mapped_range();

@@ -239,6 +239,16 @@ impl SdxWebRunner {
         .to_string())
     }
 
+    /// Wait for all previously submitted GPU work on the WebGPU queue to finish.
+    /// Used to pace long prefill sequences so command buffers drain periodically
+    /// without tripping Windows D3D12 TDR or browser GPU queue watchdogs.
+    pub async fn sync_gpu(&self) -> Result<(), JsValue> {
+        self.executor
+            .sync_gpu()
+            .await
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
     pub async fn read_output_bytes(&self, name: String) -> Result<Vec<u8>, JsValue> {
         self.executor
             .read_output_bytes(&name)
