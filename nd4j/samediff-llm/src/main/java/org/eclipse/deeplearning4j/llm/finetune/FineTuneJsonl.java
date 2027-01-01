@@ -1,5 +1,8 @@
 package org.eclipse.deeplearning4j.llm.finetune;
 
+import org.nd4j.linalg.dataset.curation.format.ConversationTurn;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDataFormat;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader;
 import org.nd4j.shade.jackson.databind.ObjectMapper;
 
 import java.io.*;
@@ -9,10 +12,30 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Strict JSONL persistence for teacher requests and generated training examples. */
+/** Strict JSONL persistence and standard format bridge for fine-tuning examples. */
 public final class FineTuneJsonl {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private FineTuneJsonl() {}
+
+    /**
+     * Loads any standard fine-tuning format (OpenAI messages, ShareGPT, Alpaca, Prompt-Response,
+     * FIM, Parquet, CSV/TSV, WebDataset, or {@code samediff-generated-example-v1}) into
+     * {@link GeneratedTrainingExample} records ready for {@link ResponseMaskedDatasetBuilder}.
+     */
+    public static List<GeneratedTrainingExample> readStandardExamples(File file) throws IOException {
+        return readStandardExamples(file, FineTuneDataFormat.AUTO);
+    }
+
+    /** Loads fine-tuning examples using an explicit or auto-detected {@link FineTuneDataFormat}. */
+    public static List<GeneratedTrainingExample> readStandardExamples(File file, FineTuneDataFormat format)
+            throws IOException {
+        List<List<ConversationTurn>> conversations = FineTuneDatasetLoader.loadConversations(file, format);
+        List<GeneratedTrainingExample> examples = new ArrayList<>(conversations.size());
+        for (int i = 0; i < conversations.size(); i++) {
+            examples.add(GeneratedTrainingExample.fromConversations("ex-" + i, conversations.get(i)));
+        }
+        return examples;
+    }
 
     public static <T> List<T> read(File file, Class<T> type) throws IOException {
         try (InputStream stream = Files.newInputStream(file.toPath())) {

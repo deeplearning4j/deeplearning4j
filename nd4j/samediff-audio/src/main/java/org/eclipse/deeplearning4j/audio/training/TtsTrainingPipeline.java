@@ -22,6 +22,7 @@ package org.eclipse.deeplearning4j.audio.training;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.TrainingConfig;
@@ -36,12 +37,17 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
 import org.nd4j.linalg.dataset.SimpleListMultiDataSetIterator;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
+import org.nd4j.linalg.dataset.curation.TokenizedTextDataIterator;
 import org.nd4j.linalg.dataset.curation.audio.AudioDataProcessor;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.linalg.learning.config.Adam;
 import org.nd4j.linalg.schedule.CosineWarmupSchedule;
 import org.nd4j.linalg.schedule.ISchedule;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -124,6 +130,22 @@ public class TtsTrainingPipeline {
 
     /** Audio preprocessing pipeline driven by {@link #ttsConfig}. */
     private final AudioDataProcessor audioProcessor;
+
+    /** Optional text/phoneme tokenizer for conditioning TTS models on {@link TtsTrainingExample#getText()}. */
+    @Getter
+    private TokenizedTextDataIterator.TokenizerFunction textTokenizer;
+
+    /** Attach a {@link Tokenizer} for text/phoneme encoding in TTS fine-tuning. */
+    public TtsTrainingPipeline withTokenizer(Tokenizer tokenizer) {
+        this.textTokenizer = tokenizer == null ? null : text -> tokenizer.encode(text, false).getIds();
+        return this;
+    }
+
+    /** Attach a {@link TokenizedTextDataIterator.TokenizerFunction} for text/phoneme encoding. */
+    public TtsTrainingPipeline withTokenizer(TokenizedTextDataIterator.TokenizerFunction tokenizer) {
+        this.textTokenizer = tokenizer;
+        return this;
+    }
 
     /**
      * Private constructor — use {@link #create(SameDiff, TtsFineTuneConfig, TtsTrainingConfig)}.
@@ -264,6 +286,14 @@ public class TtsTrainingPipeline {
         train(iterator, totalSteps);
     }
 
+    /**
+     * Load TTS examples from LJSpeech ({@code metadata.csv} or directory), Piper/VCTK pipe
+     * manifests, JSONL, Parquet, or WebDataset {@code .tar} and train.
+     */
+    public void trainFromFile(File datasetSource) throws IOException {
+        train(TtsDatasetLoader.load(datasetSource, ttsConfig.getSampleRate()));
+    }
+
     // -------------------------------------------------------------------------
     // Export
     // -------------------------------------------------------------------------
@@ -308,9 +338,25 @@ public class TtsTrainingPipeline {
                 .epsilon(1e-8)
                 .build();
 
+        List<String> featureMapping = new ArrayList<>();
+        String textPlaceholder = resolveTextPlaceholder();
+        String speakerPlaceholder = resolveSpeakerPlaceholder();
+        if (hasPlaceholder("mel_spectrogram")) {
+            featureMapping.add("mel_spectrogram");
+        }
+        if (textPlaceholder != null) {
+            featureMapping.add(textPlaceholder);
+        }
+        if (speakerPlaceholder != null) {
+            featureMapping.add(speakerPlaceholder);
+        }
+        if (featureMapping.isEmpty()) {
+            featureMapping.add("mel_spectrogram");
+        }
+
         TrainingConfig.Builder builder = TrainingConfig.builder()
                 .updater(adam)
-                .dataSetFeatureMapping("mel_spectrogram")
+                .dataSetFeatureMapping(featureMapping.toArray(new String[0]))
                 .dataSetLabelMapping("target_mel")
                 .computeDataType(trainingConfig.getComputeDataType())
                 .masterWeightDataType(DataType.FLOAT)
@@ -363,17 +409,22 @@ public class TtsTrainingPipeline {
 
     /**
      * Process a list of {@link TtsTrainingExample} objects into batched
-     * {@link MultiDataSet} objects ready for {@link SameDiff#fit}.
+     * {@link MultiDataSet} objects ready for {@link SameDiff#fit}, resampling audio to
+     * {@link TtsFineTuneConfig#getSampleRate()} and wiring text token IDs and speaker embeddings
+     * whenever the model exposes matching placeholders.
      */
-    private List<MultiDataSet> buildDatasetsFromExamples(List<TtsTrainingExample> examples) {
+    public List<MultiDataSet> buildDatasetsFromExamples(List<TtsTrainingExample> examples) {
         List<MultiDataSet> result = new ArrayList<>();
         int batchSize = trainingConfig.getBatchSize();
         int maxSamples = (int) (trainingConfig.getMaxAudioLengthSec() * ttsConfig.getSampleRate());
 
         List<INDArray> batchMels = new ArrayList<>(batchSize);
+        List<int[]> batchTexts = new ArrayList<>(batchSize);
+        List<INDArray> batchSpeakers = new ArrayList<>(batchSize);
 
         for (TtsTrainingExample ex : examples) {
-            INDArray waveform = ex.getAudioWaveform();
+            INDArray waveform = AsrDatasetLoader.resampleIfNeeded(
+                    ex.getAudioWaveform(), ex.getSampleRate(), ttsConfig.getSampleRate());
 
             // Truncate to max audio length
             waveform = truncateWaveform(waveform, maxSamples);
@@ -387,16 +438,20 @@ public class TtsTrainingPipeline {
             }
 
             batchMels.add(mel);
+            batchTexts.add(encodeText(ex.getText()));
+            batchSpeakers.add(ex.getSpeakerEmbedding());
 
             if (batchMels.size() == batchSize) {
-                result.add(buildBatch(batchMels));
+                result.add(buildBatch(batchMels, batchTexts, batchSpeakers));
                 batchMels.clear();
+                batchTexts.clear();
+                batchSpeakers.clear();
             }
         }
 
         // Remainder batch
         if (!batchMels.isEmpty()) {
-            result.add(buildBatch(batchMels));
+            result.add(buildBatch(batchMels, batchTexts, batchSpeakers));
         }
 
         log.info("Built {} batches from {} examples (batchSize={})",
@@ -404,13 +459,7 @@ public class TtsTrainingPipeline {
         return result;
     }
 
-    /**
-     * Assemble a list of per-example mel spectrograms into a single padded
-     * {@link MultiDataSet}.  Spectrograms shorter than the longest one in the batch
-     * are zero-padded along the frames dimension.
-     */
-    private MultiDataSet buildBatch(List<INDArray> mels) {
-        // Find max frames in this batch
+    private MultiDataSet buildBatch(List<INDArray> mels, List<int[]> texts, List<INDArray> speakers) {
         long maxFrames = 0;
         for (INDArray m : mels) {
             maxFrames = Math.max(maxFrames, m.size(2));
@@ -418,22 +467,105 @@ public class TtsTrainingPipeline {
         long melBins = mels.get(0).size(1);
         int b = mels.size();
 
-        INDArray batch = Nd4j.zeros(DataType.FLOAT, b, melBins, maxFrames);
+        INDArray melBatch = Nd4j.zeros(DataType.FLOAT, b, melBins, maxFrames);
         for (int i = 0; i < b; i++) {
             INDArray m = mels.get(i);
-            batch.get(
-                    org.nd4j.linalg.indexing.NDArrayIndex.point(i),
-                    org.nd4j.linalg.indexing.NDArrayIndex.all(),
-                    org.nd4j.linalg.indexing.NDArrayIndex.interval(0, m.size(2))
+            melBatch.get(
+                    NDArrayIndex.point(i),
+                    NDArrayIndex.all(),
+                    NDArrayIndex.interval(0, m.size(2))
             ).assign(m.reshape(melBins, m.size(2)));
         }
 
-        // For reconstruction loss the label equals the input (autoencoder objective)
-        INDArray target = batch.dup();
+        List<INDArray> features = new ArrayList<>();
+        String textPlaceholder = resolveTextPlaceholder();
+        String speakerPlaceholder = resolveSpeakerPlaceholder();
+        if (hasPlaceholder("mel_spectrogram") || (textPlaceholder == null && speakerPlaceholder == null)) {
+            features.add(melBatch);
+        }
+        if (textPlaceholder != null) {
+            int maxTextLen = 1;
+            for (int[] t : texts) {
+                maxTextLen = Math.max(maxTextLen, t.length);
+            }
+            long[] flat = new long[b * maxTextLen];
+            for (int i = 0; i < b; i++) {
+                int[] t = texts.get(i);
+                for (int j = 0; j < t.length; j++) {
+                    flat[i * maxTextLen + j] = t[j];
+                }
+            }
+            DataType textDtype = model.getVariable(textPlaceholder).dataType();
+            INDArray textArr = Nd4j.createFromArray(flat)
+                    .castTo(textDtype != null ? textDtype : DataType.INT64)
+                    .reshape(b, maxTextLen);
+            features.add(textArr);
+        }
+        if (speakerPlaceholder != null) {
+            long embDim = resolveSpeakerDim(speakerPlaceholder, speakers);
+            INDArray spkBatch = Nd4j.zeros(DataType.FLOAT, b, embDim);
+            for (int i = 0; i < b; i++) {
+                INDArray s = speakers.get(i);
+                if (s != null) {
+                    spkBatch.putRow(i, s.castTo(DataType.FLOAT).reshape(embDim));
+                }
+            }
+            features.add(spkBatch);
+        }
 
+        INDArray target = melBatch.dup();
         return new org.nd4j.linalg.dataset.MultiDataSet(
-                new INDArray[]{batch},
+                features.toArray(new INDArray[0]),
                 new INDArray[]{target});
+    }
+
+    private int[] encodeText(String text) {
+        if (textTokenizer != null) {
+            int[] ids = textTokenizer.encode(text);
+            return ids.length > 0 ? ids : new int[]{0};
+        }
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        int[] ids = new int[Math.max(1, utf8.length)];
+        for (int i = 0; i < utf8.length; i++) {
+            ids[i] = (utf8[i] & 0xFF) + 1;
+        }
+        return ids;
+    }
+
+    private String resolveTextPlaceholder() {
+        for (String name : new String[]{"text_ids", "phoneme_ids", "input_ids"}) {
+            if (hasPlaceholder(name)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    private String resolveSpeakerPlaceholder() {
+        for (String name : new String[]{"speaker_embedding", "speaker_emb"}) {
+            if (hasPlaceholder(name)) {
+                return name;
+            }
+        }
+        return null;
+    }
+
+    private long resolveSpeakerDim(String placeholderName, List<INDArray> speakers) {
+        for (INDArray s : speakers) {
+            if (s != null) {
+                return s.length();
+            }
+        }
+        long[] shape = model.getVariable(placeholderName).placeholderShape();
+        if (shape != null && shape.length >= 2 && shape[shape.length - 1] > 0) {
+            return shape[shape.length - 1];
+        }
+        return 256;
+    }
+
+    private boolean hasPlaceholder(String name) {
+        SDVariable v = model.getVariable(name);
+        return v != null && v.isPlaceHolder();
     }
 
     /**
@@ -442,14 +574,11 @@ public class TtsTrainingPipeline {
     private INDArray truncateWaveform(INDArray waveform, int maxSamples) {
         if (waveform.rank() == 1) {
             if (waveform.size(0) > maxSamples) {
-                return waveform.get(
-                        org.nd4j.linalg.indexing.NDArrayIndex.interval(0, maxSamples));
+                return waveform.get(NDArrayIndex.interval(0, maxSamples));
             }
         } else {
             if (waveform.size(1) > maxSamples) {
-                return waveform.get(
-                        org.nd4j.linalg.indexing.NDArrayIndex.all(),
-                        org.nd4j.linalg.indexing.NDArrayIndex.interval(0, maxSamples));
+                return waveform.get(NDArrayIndex.all(), NDArrayIndex.interval(0, maxSamples));
             }
         }
         return waveform;

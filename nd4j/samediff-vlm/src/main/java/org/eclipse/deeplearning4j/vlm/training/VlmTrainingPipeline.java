@@ -22,7 +22,9 @@ package org.eclipse.deeplearning4j.vlm.training;
 
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.eclipse.deeplearning4j.vlm.model.VisionLanguageModel;
+import org.eclipse.deeplearning4j.vlm.preprocessing.VLMImagePreprocessor;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.TrainingConfig;
@@ -35,12 +37,20 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.SimpleListMultiDataSetIterator;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
+import org.nd4j.linalg.dataset.curation.TokenizedTextDataIterator;
+import org.nd4j.linalg.dataset.curation.format.ChatTemplate;
+import org.nd4j.linalg.dataset.curation.format.ConversationTurn;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.learning.config.Adam;
 import org.nd4j.linalg.schedule.CosineWarmupSchedule;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Orchestrates Vision-Language Model (VLM) supervised fine-tuning.
@@ -137,6 +147,32 @@ public class VlmTrainingPipeline {
      */
     @Getter
     private final PeftModel visionPeftModel;
+
+    /** Optional real tokenizer function for exact token-level VLM response masking. */
+    @Getter
+    private TokenizedTextDataIterator.TokenizerFunction tokenizer;
+
+    /** Optional image preprocessor used by {@link #trainFromFile}. */
+    @Getter
+    private VLMImagePreprocessor imagePreprocessor;
+
+    /** Attach a {@link Tokenizer} for exact VLM text tokenization and assistant-only loss masking. */
+    public VlmTrainingPipeline withTokenizer(Tokenizer llmTokenizer) {
+        this.tokenizer = llmTokenizer == null ? null : text -> llmTokenizer.encode(text, false).getIds();
+        return this;
+    }
+
+    /** Attach a {@link TokenizedTextDataIterator.TokenizerFunction} for exact VLM tokenization. */
+    public VlmTrainingPipeline withTokenizer(TokenizedTextDataIterator.TokenizerFunction tokenizer) {
+        this.tokenizer = tokenizer;
+        return this;
+    }
+
+    /** Attach a {@link VLMImagePreprocessor} for image decoding in {@link #trainFromFile}. */
+    public VlmTrainingPipeline withImagePreprocessor(VLMImagePreprocessor preprocessor) {
+        this.imagePreprocessor = preprocessor;
+        return this;
+    }
 
     // -------------------------------------------------------------------------
     // Private constructor
@@ -293,6 +329,22 @@ public class VlmTrainingPipeline {
         train(iterator, Math.max(1, totalSteps));
     }
 
+    /**
+     * Load VLM training examples from any supported on-disk dataset format (LLaVA JSON/JSONL,
+     * OpenAI Vision JSONL, COCO captions, HuggingFace Parquet, WebDataset {@code .tar},
+     * Video-QA JSONL) and train.
+     */
+    public void trainFromFile(File datasetFile) throws IOException {
+        trainFromFile(datasetFile, datasetFile.getParentFile());
+    }
+
+    /** Load VLM examples from {@code datasetFile} with an explicit {@code mediaRootDir} and train. */
+    public void trainFromFile(File datasetFile, File mediaRootDir) throws IOException {
+        List<VlmTrainingExample> examples = VlmDatasetLoader.load(
+                datasetFile, mediaRootDir, imagePreprocessor, trainingConfig.getImageSize());
+        train(examples);
+    }
+
     // -------------------------------------------------------------------------
     // Model management
     // -------------------------------------------------------------------------
@@ -411,66 +463,189 @@ public class VlmTrainingPipeline {
      * @return In-memory MultiDataSetIterator.
      */
     private MultiDataSetIterator buildIteratorFromExamples(List<VlmTrainingExample> examples) {
-        final int vocabSize = 50257; // GPT-2 vocab as heuristic for pseudo-tokenisation
+        final int vocabSize = 50257;
         final int charsPerToken = 4;
         final int maxSeq = trainingConfig.getMaxSeqLength();
+        final ChatTemplate template = trainingConfig.getChatTemplate() != null
+                ? trainingConfig.getChatTemplate() : ChatTemplate.CHATML;
 
         List<MultiDataSet> datasets = new ArrayList<>(examples.size());
 
         for (VlmTrainingExample ex : examples) {
-            // Image features: pass through as-is (add batch dim)
-            INDArray imgRaw = ex.getImageFeatures();
-            long[] imgShape = new long[imgRaw.rank() + 1];
-            imgShape[0] = 1L;
-            for (int d = 0; d < imgRaw.rank(); d++) {
-                imgShape[d + 1] = imgRaw.size(d);
+            INDArray imageFeatures = prepareImageFeatures(ex);
+
+            long[] tokenIds;
+            long[] labelIds;
+            float[] lossMask;
+
+            if (tokenizer != null) {
+                List<ConversationTurn> turns = resolveTurns(ex);
+                StringBuilder full = new StringBuilder();
+                List<int[]> assistantCharSpans = new ArrayList<>();
+                for (ConversationTurn turn : turns) {
+                    String prefix = template.getPrefix(turn.getRole());
+                    String suffix = template.getSuffix(turn.getRole());
+                    String content = turn.getContent();
+                    int start = full.length() + prefix.length();
+                    full.append(prefix).append(content).append(suffix);
+                    int end = start + content.length();
+                    if ("assistant".equals(turn.getRole()) || "model".equals(turn.getRole())) {
+                        assistantCharSpans.add(new int[]{start, end});
+                    }
+                }
+                String fullText = full.toString();
+                int[] encoded = tokenizer.encode(fullText);
+                int seqLen = Math.max(1, Math.min(maxSeq, encoded.length));
+                boolean[] assistantTarget = new boolean[seqLen];
+                for (int[] span : assistantCharSpans) {
+                    int[] before = tokenizer.encode(fullText.substring(0, span[0]));
+                    int[] through = tokenizer.encode(fullText.substring(0, span[1]));
+                    int tokStart = commonPrefixLength(before, encoded);
+                    int tokEnd = Math.min(commonPrefixLength(through, encoded), seqLen);
+                    if (tokStart < tokEnd) {
+                        Arrays.fill(assistantTarget, tokStart, tokEnd, true);
+                    }
+                }
+                tokenIds = new long[seqLen];
+                labelIds = new long[seqLen];
+                lossMask = new float[seqLen];
+                for (int t = 0; t < seqLen; t++) {
+                    tokenIds[t] = encoded[t];
+                }
+                for (int t = 0; t + 1 < seqLen; t++) {
+                    labelIds[t] = tokenIds[t + 1];
+                    lossMask[t] = assistantTarget[t + 1] ? 1.0f : 0.0f;
+                }
+                labelIds[seqLen - 1] = 0L;
+            } else {
+                log.warn("VlmTrainingPipeline.train(examples) called without a Tokenizer; "
+                        + "falling back to synthetic char-code tokenization. Call withTokenizer(...) for real VLM training.");
+                String promptText = ex.hasSystemMessage()
+                        ? ex.getSystemMessage() + "\n" + ex.getPrompt()
+                        : ex.getPrompt();
+                String responseText = ex.getResponse();
+                String fullText = promptText + responseText;
+
+                int promptTokenLen = (promptText.length() + charsPerToken - 1) / charsPerToken;
+                int seqLen = Math.max(1, Math.min(maxSeq,
+                        (fullText.length() + charsPerToken - 1) / charsPerToken));
+
+                tokenIds = new long[seqLen];
+                for (int t = 0; t < seqLen; t++) {
+                    int charIdx = Math.min(t * charsPerToken, fullText.length() - 1);
+                    tokenIds[t] = fullText.charAt(charIdx) % vocabSize;
+                }
+                labelIds = new long[seqLen];
+                for (int t = 0; t < seqLen - 1; t++) {
+                    labelIds[t] = tokenIds[t + 1];
+                }
+                labelIds[seqLen - 1] = 0L;
+
+                lossMask = new float[seqLen];
+                for (int t = 0; t < seqLen; t++) {
+                    lossMask[t] = (t >= promptTokenLen) ? 1.0f : 0.0f;
+                }
             }
-            INDArray imageFeatures = imgRaw.reshape(imgShape);
 
-            // Build combined text: prompt then response
-            String promptText   = ex.hasSystemMessage()
-                    ? ex.getSystemMessage() + "\n" + ex.getPrompt()
-                    : ex.getPrompt();
-            String responseText = ex.getResponse();
-            String fullText     = promptText + responseText;
-
-            int promptTokenLen   = (promptText.length() + charsPerToken - 1) / charsPerToken;
-            int seqLen           = Math.min(maxSeq,
-                    (fullText.length() + charsPerToken - 1) / charsPerToken);
-
-            // Pseudo token IDs (char code mod vocab)
-            long[] tokenIds = new long[seqLen];
-            for (int t = 0; t < seqLen; t++) {
-                int charIdx = Math.min(t * charsPerToken, fullText.length() - 1);
-                tokenIds[t] = fullText.charAt(charIdx) % vocabSize;
-            }
-
-            // Next-token labels (shift right by 1)
-            long[] labelIds = new long[seqLen];
-            for (int t = 0; t < seqLen - 1; t++) {
-                labelIds[t] = tokenIds[t + 1];
-            }
-            labelIds[seqLen - 1] = 0L;
-
-            // Loss mask: 0 on prompt tokens, 1 on response tokens
-            float[] lossMask = new float[seqLen];
-            for (int t = 0; t < seqLen; t++) {
-                lossMask[t] = (t >= promptTokenLen) ? 1.0f : 0.0f;
-            }
-
-            INDArray inputIds    = Nd4j.createFromArray(tokenIds).reshape(1, seqLen);
-            INDArray labels      = Nd4j.createFromArray(labelIds).reshape(1, seqLen);
-            INDArray lossMaskArr = Nd4j.createFromArray(lossMask).reshape(1, seqLen);
+            INDArray inputIds = Nd4j.createFromArray(tokenIds).castTo(DataType.INT64).reshape(1, tokenIds.length);
+            INDArray labels = Nd4j.createFromArray(labelIds).castTo(DataType.INT64).reshape(1, labelIds.length);
+            INDArray lossMaskArr = Nd4j.createFromArray(lossMask).reshape(1, lossMask.length);
 
             datasets.add(new org.nd4j.linalg.dataset.MultiDataSet(
-                    new INDArray[]{imageFeatures, inputIds},   // features
-                    new INDArray[]{labels},                     // labels
-                    new INDArray[]{null, lossMaskArr},          // feature masks (slot 0 image unmasked, slot 1 token loss mask)
-                    null                                        // label masks
+                    new INDArray[]{imageFeatures, inputIds},
+                    new INDArray[]{labels},
+                    new INDArray[]{null, lossMaskArr},
+                    null
             ));
         }
 
         return new SimpleListMultiDataSetIterator(datasets);
+    }
+
+    /**
+     * Prepare batched image features for the decoder: runs {@link #visionEncoder} on raw
+     * rank-3 pixel tensors when the encoder is present and the decoder expects encoded features.
+     */
+    private INDArray prepareImageFeatures(VlmTrainingExample ex) {
+        INDArray imgRaw = ex.getImageFeatures();
+        long[] imgShape = new long[imgRaw.rank() + 1];
+        imgShape[0] = 1L;
+        for (int d = 0; d < imgRaw.rank(); d++) {
+            imgShape[d + 1] = imgRaw.size(d);
+        }
+        INDArray batched = imgRaw.reshape(imgShape);
+
+        if (visionEncoder != null && !ex.isPreEncoded() && batched.rank() == 4) {
+            SDVariable decImgVar = decoderModel != null ? decoderModel.getVariable("image_features") : null;
+            long[] decShape = decImgVar != null ? decImgVar.placeholderShape() : null;
+            boolean decoderExpectsEncoded = decShape == null || decShape.length != 4;
+            if (decoderExpectsEncoded) {
+                INDArray encoded = runVisionEncoder(batched);
+                if (encoded != null) {
+                    return encoded;
+                }
+            }
+        }
+        return batched;
+    }
+
+    private INDArray runVisionEncoder(INDArray pixelBatch) {
+        String encIn = null;
+        for (String name : visionEncoder.inputs()) {
+            SDVariable v = visionEncoder.getVariable(name);
+            if (v != null && v.isPlaceHolder()) {
+                encIn = v.name();
+                break;
+            }
+        }
+        String outName = null;
+        List<String> encOuts = visionEncoder.outputs();
+        if (encOuts != null && !encOuts.isEmpty()) {
+            outName = encOuts.get(0);
+        } else {
+            // Fall back to leaf ARRAY variable (no outgoing consumer ops) or last ARRAY variable
+            String lastArray = null;
+            for (SDVariable v : visionEncoder.variables()) {
+                if (v.getVariableType() == VariableType.ARRAY) {
+                    lastArray = v.name();
+                    List<String> consumers = visionEncoder.getVariables().get(v.name()).getInputsForOp();
+                    if (consumers == null || consumers.isEmpty()) {
+                        outName = v.name();
+                    }
+                }
+            }
+            if (outName == null) {
+                outName = lastArray;
+            }
+        }
+        if (encIn == null || outName == null) {
+            return null;
+        }
+        Map<String, INDArray> res = visionEncoder.output(Collections.singletonMap(encIn, pixelBatch), outName);
+        INDArray out = res.get(outName);
+        return out != null ? out.dup() : null;
+    }
+
+    private static List<ConversationTurn> resolveTurns(VlmTrainingExample ex) {
+        if (ex.hasMultiTurnConversations()) {
+            return ex.getConversations();
+        }
+        List<ConversationTurn> turns = new ArrayList<>(3);
+        if (ex.hasSystemMessage()) {
+            turns.add(ConversationTurn.system(ex.getSystemMessage()));
+        }
+        turns.add(ConversationTurn.user(ex.getPrompt()));
+        turns.add(ConversationTurn.assistant(ex.getResponse()));
+        return turns;
+    }
+
+    private static int commonPrefixLength(int[] a, int[] b) {
+        int limit = Math.min(a.length, b.length);
+        int i = 0;
+        while (i < limit && a[i] == b[i]) {
+            i++;
+        }
+        return i;
     }
 
 }

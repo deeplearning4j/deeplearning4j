@@ -24,8 +24,11 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NonNull;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.dataset.curation.format.ConversationTurn;
 
 import java.io.Serializable;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * A single training example for Vision-Language Model (VLM) fine-tuning.
@@ -104,6 +107,20 @@ public class VlmTrainingExample implements Serializable {
     private final String systemMessage;
 
     /**
+     * Optional multi-turn conversation history for multi-turn VLM SFT (LLaVA / OpenAI Vision).
+     * When non-empty, takes precedence over single-turn {@code prompt}/{@code response}.
+     */
+    @Builder.Default
+    private final List<ConversationTurn> conversations = Collections.emptyList();
+
+    /**
+     * Optional additional image or video-frame tensors ({@code [C, H, W]} or {@code [P, D]})
+     * for multi-image or video-to-text fine-tuning.
+     */
+    @Builder.Default
+    private final List<INDArray> additionalImages = Collections.emptyList();
+
+    /**
      * Return whether this example contains pre-encoded patch features rather than
      * raw pixel data. Pre-encoded features have rank 2; raw pixel images have rank 3.
      *
@@ -111,6 +128,11 @@ public class VlmTrainingExample implements Serializable {
      */
     public boolean isPreEncoded() {
         return imageFeatures.rank() == 2;
+    }
+
+    /** Returns true if this example carries multi-turn conversation history. */
+    public boolean hasMultiTurnConversations() {
+        return conversations != null && !conversations.isEmpty();
     }
 
     /**

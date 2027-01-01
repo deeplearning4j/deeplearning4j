@@ -56,8 +56,13 @@ import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
+import org.nd4j.linalg.dataset.curation.TokenizedTextDataIterator;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader;
 import org.nd4j.linalg.factory.Nd4j;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -124,6 +129,35 @@ public class RLAlignmentPipeline {
     /** Most recent training result; null before the first training run. */
     @Getter
     private TrainingResult lastResult;
+
+    /** Optional tokenizer function for converting raw preference/KTO/online prompts to token IDs. */
+    @Getter
+    private TokenizedTextDataIterator.TokenizerFunction tokenizer;
+
+    /** Maximum sequence length when tokenizing raw strings inside the pipeline. */
+    @Getter
+    private int maxSeqLength = 256;
+
+    /** Batch size for raw-string online RL and KTO training methods. */
+    @Getter
+    private int batchSize = 1;
+
+    /** Attach a real tokenizer for preference-pair, KTO, and online RL training from raw strings or files. */
+    public RLAlignmentPipeline withTokenizer(TokenizedTextDataIterator.TokenizerFunction tokenizer,
+                                             int maxSeqLength) {
+        Preconditions.checkNotNull(tokenizer, "tokenizer must not be null");
+        Preconditions.checkArgument(maxSeqLength >= 2, "maxSeqLength must be >= 2");
+        this.tokenizer = tokenizer;
+        this.maxSeqLength = maxSeqLength;
+        return this;
+    }
+
+    /** Set batch size for string/file training loops. */
+    public RLAlignmentPipeline withBatchSize(int batchSize) {
+        Preconditions.checkArgument(batchSize >= 1, "batchSize must be >= 1");
+        this.batchSize = batchSize;
+        return this;
+    }
 
     // -------------------------------------------------------------------------
     // Private constructors — use factory methods
@@ -376,6 +410,89 @@ public class RLAlignmentPipeline {
      *                   reward function or be ignored if the trainer already has one)
      * @return Training result containing loss history and timing
      */
+    /**
+     * Load preference pairs from JSONL, JSON, CSV/TSV, or Parquet and train (DPO / SimPO / ORPO / KTO).
+     */
+    public TrainingResult trainFromPreferenceFile(File preferenceFile) throws IOException {
+        List<PreferencePair> pairs = FineTuneDatasetLoader.loadPreferencePairs(preferenceFile);
+        return trainDPO(pairs);
+    }
+
+    /**
+     * Train with unpaired binary feedback (Kahneman-Tversky Optimization).
+     */
+    public TrainingResult trainKTO(List<KtoExample> examples) {
+        Preconditions.checkNotNull(examples, "KTO examples must not be null");
+        Preconditions.checkState(!examples.isEmpty(), "KTO examples must not be empty");
+        Preconditions.checkState(trainer.getConfig() instanceof KTOConfig,
+                "trainKTO requires a KTOConfig trainer, got: " + trainer.getConfig().getMethodName());
+        KTOConfig ktoCfg = (KTOConfig) trainer.getConfig();
+
+        long startMs = System.currentTimeMillis();
+        List<Double> losses = new ArrayList<>();
+        int globalStep = 0;
+        double lastLoss = Double.NaN;
+
+        for (int epoch = 0; epoch < pipelineConfig.getNumEpochs(); epoch++) {
+            for (int start = 0; start < examples.size(); start += batchSize) {
+                if (isMaxStepsReached(globalStep)) {
+                    break;
+                }
+                int end = Math.min(start + batchSize, examples.size());
+                List<KtoExample> sub = examples.subList(start, end);
+                List<String> texts = new ArrayList<>(sub.size());
+                float[] labels = new float[sub.size()];
+                for (int i = 0; i < sub.size(); i++) {
+                    KtoExample ex = sub.get(i);
+                    texts.add(ex.getPrompt() + ex.getCompletion());
+                    labels[i] = ex.isDesirable() ? 1.0f : 0.0f;
+                }
+                INDArray tokenBatch = encodeTextsToModelInput(texts, ktoCfg.getInputVariable());
+                INDArray labelArr = Nd4j.createFromArray(labels);
+                Map<String, INDArray> inputs = new HashMap<>();
+                inputs.put(ktoCfg.getInputVariable(), tokenBatch);
+                inputs.put(ktoCfg.getDesirabilityVariable(), labelArr);
+
+                double loss = trainer.trainStep(inputs);
+                lastLoss = loss;
+                globalStep++;
+                if (globalStep % pipelineConfig.getLogEveryNSteps() == 0) {
+                    losses.add(loss);
+                }
+            }
+            if (isMaxStepsReached(globalStep)) {
+                break;
+            }
+        }
+
+        lastResult = TrainingResult.builder()
+                .totalSteps(globalStep)
+                .totalEpochs(pipelineConfig.getNumEpochs())
+                .losses(losses)
+                .finalLoss(lastLoss)
+                .trainingTimeMs(System.currentTimeMillis() - startMs)
+                .build();
+        return lastResult;
+    }
+
+    /** Load KTO binary-feedback examples from JSONL, JSON, CSV/TSV, or Parquet and train. */
+    public TrainingResult trainKtoFromFile(File ktoFile) throws IOException {
+        return trainKTO(FineTuneDatasetLoader.loadKtoExamples(ktoFile));
+    }
+
+    /**
+     * Load verifiable-reward prompts from JSONL, JSON, CSV/TSV, or Parquet and train online
+     * (GRPO / DrGRPO / DAPO / GSPO / PPO).
+     */
+    public TrainingResult trainOnlineFromFile(File promptFile, RewardFunction rewardFn) throws IOException {
+        List<VerifiablePromptExample> examples = FineTuneDatasetLoader.loadVerifiablePrompts(promptFile);
+        List<String> prompts = new ArrayList<>(examples.size());
+        for (VerifiablePromptExample ex : examples) {
+            prompts.add(ex.getPrompt());
+        }
+        return trainOnline(prompts, rewardFn);
+    }
+
     public TrainingResult trainOnline(List<String> prompts, RewardFunction rewardFn) {
         Preconditions.checkNotNull(prompts, "prompts must not be null");
         Preconditions.checkState(!prompts.isEmpty(), "prompts must not be empty");
@@ -392,25 +509,25 @@ public class RLAlignmentPipeline {
         for (int epoch = 0; epoch < pipelineConfig.getNumEpochs(); epoch++) {
             log.info("Epoch {}/{}", epoch + 1, pipelineConfig.getNumEpochs());
 
-            for (String prompt : prompts) {
+            for (int start = 0; start < prompts.size(); start += batchSize) {
                 if (isMaxStepsReached(globalStep)) {
                     break;
                 }
+                int end = Math.min(start + batchSize, prompts.size());
+                List<String> batchPrompts = prompts.subList(start, end);
+                INDArray promptTensor = encodeTextsToTokenBatch(batchPrompts);
 
-                // Callers must provide tokenised tensors; here we store the raw string
-                // so the trainer's prepareInputs can do further processing.
                 Map<String, INDArray> inputs = new HashMap<>();
-                // The "prompts" key convention matches GRPOTrainer.prepareInputs
-                // Callers that supply pre-tokenised data use train(MultiDataSetIterator, int) instead.
-                // This path requires the trainer to handle string-based prompt lookup or
-                // the callers to have installed a pre-processing hook.  We log a warning
-                // because the trainers expect tokenised INDArrays, not raw strings.
-                log.warn("trainOnline with raw strings: prompt tokenization is caller responsibility. "
-                        + "Supply pre-tokenised prompts via train(MultiDataSetIterator, int) for "
-                        + "production use. Skipping step for prompt: '{}'",
-                        prompt.length() > 60 ? prompt.substring(0, 60) + "..." : prompt);
-                // Skip — raw string path requires external tokenization; no-op here.
+                inputs.put("prompts", promptTensor);
+
+                double loss = trainer.trainStep(inputs);
+                lastLoss = loss;
                 globalStep++;
+
+                if (globalStep % pipelineConfig.getLogEveryNSteps() == 0) {
+                    losses.add(loss);
+                    log.info("  step={} loss={}", globalStep, String.format("%.6f", loss));
+                }
             }
 
             if (isMaxStepsReached(globalStep)) {
@@ -553,65 +670,185 @@ public class RLAlignmentPipeline {
         Map<String, INDArray> inputs = new HashMap<>();
         RLAlignmentConfig cfg = trainer.getConfig();
 
-        // Resolve the chosen / rejected key names for DPO-style trainers.
-        String chosenKey  = null;
+        String chosenText = pair.getPrompt().isEmpty()
+                ? pair.getChosen() : pair.getPrompt() + "\n" + pair.getChosen();
+        String rejectedText = pair.getPrompt().isEmpty()
+                ? pair.getRejected() : pair.getPrompt() + "\n" + pair.getRejected();
+
+        if (cfg instanceof KTOConfig) {
+            KTOConfig ktoCfg = (KTOConfig) cfg;
+            List<String> pairTexts = new ArrayList<>(2);
+            pairTexts.add(chosenText);
+            pairTexts.add(rejectedText);
+            inputs.put(ktoCfg.getInputVariable(), encodeTextsToModelInput(pairTexts, ktoCfg.getInputVariable()));
+            inputs.put(ktoCfg.getDesirabilityVariable(), Nd4j.createFromArray(new float[]{1.0f, 0.0f}));
+            return inputs;
+        }
+
+        String chosenKey = null;
         String rejectedKey = null;
         if (cfg instanceof DPOConfig) {
-            chosenKey  = ((DPOConfig) cfg).getChosenVariable();
+            chosenKey = ((DPOConfig) cfg).getChosenVariable();
             rejectedKey = ((DPOConfig) cfg).getRejectedVariable();
+        } else if (cfg instanceof SimPOConfig) {
+            chosenKey = ((SimPOConfig) cfg).getChosenVariable();
+            rejectedKey = ((SimPOConfig) cfg).getRejectedVariable();
         } else if (cfg instanceof ORPOConfig) {
-            chosenKey  = ((ORPOConfig) cfg).getChosenVariable();
+            chosenKey = ((ORPOConfig) cfg).getChosenVariable();
             rejectedKey = ((ORPOConfig) cfg).getRejectedVariable();
         }
 
         if (chosenKey == null) {
-            // Non-preference trainer; callers should supply a custom List<Map<String,INDArray>>.
             return inputs;
         }
 
-        // Infer the input feature dimension from the policy model's input placeholder.
-        long inputDim = 1;
-        SameDiff policyModel = trainer.getPolicyModel();
-        if (policyModel != null) {
-            SDVariable inVar = policyModel.getVariable(cfg.getInputVariable());
-            if (inVar != null) {
-                long[] shape = inVar.placeholderShape();
-                if (shape != null && shape.length >= 2 && shape[shape.length - 1] > 0) {
-                    inputDim = shape[shape.length - 1];
-                }
-            }
-        }
-
-        // Generate one synthetic sample per preference pair (batch=1).
-        // Production callers supply real tokenised arrays via a custom
-        // List<Map<String,INDArray>> overload or by subclassing this pipeline.
-        inputs.put(chosenKey,  Nd4j.randn(DataType.FLOAT, 1, inputDim));
-        inputs.put(rejectedKey, Nd4j.randn(DataType.FLOAT, 1, inputDim));
+        // Encode chosen and rejected together to a shared sequence length so batched
+        // concat(0, chosen, rejected) inside DPO/SimPO/ORPO trainers always aligns.
+        List<String> pairTexts = new ArrayList<>(2);
+        pairTexts.add(chosenText);
+        pairTexts.add(rejectedText);
+        INDArray stacked = encodeTextsToModelInput(pairTexts, cfg.getInputVariable());
+        INDArray chosenArr = stacked.getRow(0, true).dup();
+        INDArray rejectedArr = stacked.getRow(1, true).dup();
+        inputs.put(chosenKey, chosenArr);
+        inputs.put(rejectedKey, rejectedArr);
         return inputs;
     }
 
     /**
-     * Flatten a {@link MultiDataSet} into the flat string-keyed map expected by
+     * Encode texts into a padded INT64 token batch {@code [batch, seqLen]} using the configured
+     * {@link TokenizedTextDataIterator.TokenizerFunction} (or deterministic UTF-8 byte token IDs
+     * modulo vocab size when no tokenizer was attached).
+     */
+    private INDArray encodeTextsToTokenBatch(List<String> texts) {
+        int vocab = Math.max(256, trainer.getConfig().getVocabSize());
+        List<int[]> encoded = new ArrayList<>(texts.size());
+        int seqLen = 1;
+        for (String text : texts) {
+            int[] ids;
+            if (tokenizer != null) {
+                ids = tokenizer.encode(text);
+            } else {
+                byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+                int len = Math.max(1, Math.min(utf8.length, maxSeqLength));
+                ids = new int[len];
+                for (int i = 0; i < len; i++) {
+                    ids[i] = (utf8[i] & 0xFF) % vocab;
+                }
+            }
+            int capped = Math.max(1, Math.min(ids.length, maxSeqLength));
+            int[] slice = new int[capped];
+            System.arraycopy(ids, 0, slice, 0, Math.min(ids.length, capped));
+            encoded.add(slice);
+            seqLen = Math.max(seqLen, capped);
+        }
+        long[] flat = new long[texts.size() * seqLen];
+        for (int b = 0; b < encoded.size(); b++) {
+            int[] ids = encoded.get(b);
+            for (int t = 0; t < ids.length; t++) {
+                flat[b * seqLen + t] = ids[t];
+            }
+        }
+        return Nd4j.createFromArray(flat).castTo(DataType.INT64).reshape(texts.size(), seqLen);
+    }
+
+    /**
+     * Encode texts to match the policy model's input placeholder dtype/rank (INT64 token IDs
+     * for real language models, or fixed-width FLOAT vectors for synthetic MLP test models).
+     */
+    private INDArray encodeTextsToModelInput(List<String> texts, String inputVarName) {
+        INDArray tokenBatch = encodeTextsToTokenBatch(texts);
+        SameDiff policyModel = trainer.getPolicyModel();
+        if (policyModel != null && inputVarName != null) {
+            SDVariable inVar = policyModel.getVariable(inputVarName);
+            if (inVar != null) {
+                DataType expectedType = inVar.dataType();
+                long[] shape = inVar.placeholderShape();
+                if (expectedType != null && expectedType.isFPType()
+                        && shape != null && shape.length == 2 && shape[1] > 0) {
+                    int dim = (int) shape[1];
+                    int vocab = Math.max(256, trainer.getConfig().getVocabSize());
+                    INDArray out = Nd4j.zeros(expectedType, texts.size(), dim);
+                    for (int b = 0; b < texts.size(); b++) {
+                        long cols = Math.min(dim, tokenBatch.size(1));
+                        for (int c = 0; c < cols; c++) {
+                            out.putScalar(b, c, tokenBatch.getLong(b, c) / (double) vocab);
+                        }
+                    }
+                    return out;
+                }
+                if (expectedType != null && expectedType != tokenBatch.dataType()) {
+                    return tokenBatch.castTo(expectedType);
+                }
+            }
+        }
+        return tokenBatch;
+    }
+
+    /**
+     * Map a {@link MultiDataSet} into the trainer-specific input map expected by
      * {@link RLAlignmentTrainer#trainStep(Map)}.
-     *
-     * <p>Merges feature arrays (indexed {@code "feature_0"}, {@code "feature_1"}, …)
-     * and label arrays ({@code "label_0"}, …) into a single map.
      */
     private Map<String, INDArray> multiDataSetToInputs(MultiDataSet batch) {
         Map<String, INDArray> inputs = new HashMap<>();
         INDArray[] features = batch.getFeatures();
         INDArray[] labels = batch.getLabels();
+        RLAlignmentConfig cfg = trainer.getConfig();
+
+        if (cfg instanceof DPOConfig) {
+            DPOConfig dpo = (DPOConfig) cfg;
+            if (features != null && features.length >= 2) {
+                inputs.put(dpo.getChosenVariable(), features[0]);
+                inputs.put(dpo.getRejectedVariable(), features[1]);
+            }
+        } else if (cfg instanceof SimPOConfig) {
+            SimPOConfig simpo = (SimPOConfig) cfg;
+            if (features != null && features.length >= 2) {
+                inputs.put(simpo.getChosenVariable(), features[0]);
+                inputs.put(simpo.getRejectedVariable(), features[1]);
+            }
+        } else if (cfg instanceof ORPOConfig) {
+            ORPOConfig orpo = (ORPOConfig) cfg;
+            if (features != null && features.length >= 2) {
+                inputs.put(orpo.getChosenVariable(), features[0]);
+                inputs.put(orpo.getRejectedVariable(), features[1]);
+            }
+        } else if (cfg instanceof KTOConfig) {
+            KTOConfig kto = (KTOConfig) cfg;
+            if (features != null && features.length >= 1) {
+                inputs.put(kto.getInputVariable(), features[0]);
+            }
+            if (labels != null && labels.length >= 1) {
+                inputs.put(kto.getDesirabilityVariable(), labels[0]);
+            } else if (features != null && features.length >= 2) {
+                inputs.put(kto.getDesirabilityVariable(), features[1]);
+            }
+        } else if (cfg instanceof VlmGRPOConfig) {
+            VlmGRPOConfig vlmGrpo = (VlmGRPOConfig) cfg;
+            if (features != null && features.length >= 1) {
+                inputs.put("prompts", features[0]);
+            }
+            if (features != null && features.length >= 2) {
+                inputs.put(vlmGrpo.getImageInputVariable(), features[1]);
+            }
+        } else if (cfg instanceof GRPOConfig || cfg instanceof PPOConfig) {
+            if (features != null && features.length >= 1) {
+                inputs.put("prompts", features[0]);
+            }
+        }
+
+        // Preserve generic fallback keys for any extra custom placeholders
         if (features != null) {
             for (int i = 0; i < features.length; i++) {
                 if (features[i] != null) {
-                    inputs.put("feature_" + i, features[i]);
+                    inputs.putIfAbsent("feature_" + i, features[i]);
                 }
             }
         }
         if (labels != null) {
             for (int i = 0; i < labels.length; i++) {
                 if (labels[i] != null) {
-                    inputs.put("label_" + i, labels[i]);
+                    inputs.putIfAbsent("label_" + i, labels[i]);
                 }
             }
         }

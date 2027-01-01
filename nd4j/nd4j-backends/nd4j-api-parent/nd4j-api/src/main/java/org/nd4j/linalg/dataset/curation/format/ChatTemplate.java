@@ -36,6 +36,24 @@ public enum ChatTemplate {
         "<|assistant|>\n", "<|end|>\n"
     ),
 
+    GEMMA(
+        "<start_of_turn>user\n", "\n\n",
+        "<start_of_turn>user\n", "<end_of_turn>\n",
+        "<start_of_turn>model\n", "<end_of_turn>\n"
+    ),
+
+    MISTRAL(
+        "[INST] ", "\n\n",
+        "[INST] ", " [/INST]",
+        "", "</s>"
+    ),
+
+    QWEN(
+        "<|im_start|>system\n", "<|im_end|>\n",
+        "<|im_start|>user\n", "<|im_end|>\n",
+        "<|im_start|>assistant\n", "<|im_end|>\n"
+    ),
+
     RAW("", "\n", "", "\n", "", "\n");
 
     private final String systemPrefix;
@@ -57,20 +75,54 @@ public enum ChatTemplate {
     }
 
     public String getPrefix(String role) {
+        if (role == null) {
+            return userPrefix;
+        }
         switch (role) {
-            case "system": return systemPrefix;
-            case "user": return userPrefix;
-            case "assistant": return assistantPrefix;
-            default: return userPrefix;
+            case "system":
+            case "developer":
+                return systemPrefix;
+            case "user":
+                return userPrefix;
+            case "assistant":
+            case "model":
+                return assistantPrefix;
+            case "tool":
+                if (this == CHATML || this == QWEN) {
+                    return "<|im_start|>tool\n";
+                }
+                if (this == LLAMA3) {
+                    return "<|start_header_id|>ipython<|end_header_id|>\n\n";
+                }
+                if (this == MISTRAL) {
+                    return "[TOOL_RESULTS] ";
+                }
+                return userPrefix;
+            default:
+                return userPrefix;
         }
     }
 
     public String getSuffix(String role) {
+        if (role == null) {
+            return userSuffix;
+        }
         switch (role) {
-            case "system": return systemSuffix;
-            case "user": return userSuffix;
-            case "assistant": return assistantSuffix;
-            default: return userSuffix;
+            case "system":
+            case "developer":
+                return systemSuffix;
+            case "user":
+                return userSuffix;
+            case "assistant":
+            case "model":
+                return assistantSuffix;
+            case "tool":
+                if (this == MISTRAL) {
+                    return " [/TOOL_RESULTS]";
+                }
+                return userSuffix;
+            default:
+                return userSuffix;
         }
     }
 

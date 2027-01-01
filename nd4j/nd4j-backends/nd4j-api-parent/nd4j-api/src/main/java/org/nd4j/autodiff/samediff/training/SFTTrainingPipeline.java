@@ -31,17 +31,22 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.SimpleListMultiDataSetIterator;
 import org.nd4j.linalg.dataset.api.MultiDataSet;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
+import org.nd4j.linalg.dataset.curation.TokenizedTextDataIterator;
 import org.nd4j.linalg.dataset.curation.format.ChatTemplate;
 import org.nd4j.linalg.dataset.curation.format.ConversationExtension;
 import org.nd4j.linalg.dataset.curation.format.ConversationTurn;
 import org.nd4j.linalg.dataset.curation.format.FormattedExample;
 import org.nd4j.linalg.dataset.curation.format.InstructionDataFormatter;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDataFormat;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader;
 import org.nd4j.linalg.factory.Nd4j;
 import org.nd4j.linalg.learning.config.Adam;
 import org.nd4j.linalg.learning.regularization.WeightDecay;
 import org.nd4j.linalg.schedule.CosineWarmupSchedule;
 import org.nd4j.linalg.schedule.ISchedule;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -133,6 +138,14 @@ public class SFTTrainingPipeline {
     /** Formatter used to convert conversations into text + char-level masks. */
     private final InstructionDataFormatter formatter;
 
+    /** Optional real tokenizer function for exact token-level SFT masking. */
+    @Getter
+    private TokenizedTextDataIterator.TokenizerFunction tokenizer;
+
+    /** Per-batch sequence count used when building iterators from conversations/files. */
+    @Getter
+    private int batchSize = 1;
+
     // -------------------------------------------------------------------------
     // Construction
     // -------------------------------------------------------------------------
@@ -144,8 +157,18 @@ public class SFTTrainingPipeline {
      * @param config    SFT configuration (validated inside this constructor).
      */
     public SFTTrainingPipeline(SameDiff baseModel, SFTConfig config) {
+        this(baseModel, config, null);
+    }
+
+    /**
+     * Create a new SFT pipeline wired with a real tokenizer for exact token-level
+     * response masking.
+     */
+    public SFTTrainingPipeline(SameDiff baseModel, SFTConfig config,
+                               TokenizedTextDataIterator.TokenizerFunction tokenizer) {
         config.validate();
         this.config = config;
+        this.tokenizer = tokenizer;
 
         // Build the formatter using the chat template from config
         this.formatter = InstructionDataFormatter.builder()
@@ -166,6 +189,21 @@ public class SFTTrainingPipeline {
             this.model = baseModel;
             log.info("SFT pipeline: full fine-tune (no PEFT)");
         }
+    }
+
+    /** Attach a real tokenizer function for exact token-level encoding and response masking. */
+    public SFTTrainingPipeline withTokenizer(TokenizedTextDataIterator.TokenizerFunction tokenizer) {
+        this.tokenizer = tokenizer;
+        return this;
+    }
+
+    /** Set batch size for conversation/file training entry points. */
+    public SFTTrainingPipeline withBatchSize(int batchSize) {
+        if (batchSize < 1) {
+            throw new IllegalArgumentException("batchSize must be >= 1, got: " + batchSize);
+        }
+        this.batchSize = batchSize;
+        return this;
     }
 
     // -------------------------------------------------------------------------
@@ -214,10 +252,50 @@ public class SFTTrainingPipeline {
      * @param conversations List of multi-turn conversations to train on.
      */
     public void train(List<List<ConversationTurn>> conversations) {
+        if (tokenizer != null) {
+            TokenizedTextDataIterator iterator = TokenizedTextDataIterator.forSFT(
+                    tokenizer, conversations, config.getChatTemplate(),
+                    config.getMaxSeqLength(), batchSize, config.isPackSequences());
+            int totalSteps = estimateTotalSteps(conversations.size());
+            train(iterator, totalSteps);
+            return;
+        }
+        log.warn("SFTTrainingPipeline.train(conversations) called without a TokenizerFunction; "
+                + "falling back to synthetic char-code tokenization. Call withTokenizer(...) for real LLM training.");
         List<FormattedExample> examples = formatConversations(conversations);
         MultiDataSetIterator iterator = buildIteratorFromExamples(examples);
         int totalSteps = estimateTotalSteps(examples.size());
         train(iterator, totalSteps);
+    }
+
+    /**
+     * Load SFT conversations from any standard file format (OpenAI JSONL, ShareGPT, Alpaca,
+     * Parquet, CSV/TSV, WebDataset) and train.
+     */
+    public void trainFromFile(File datasetFile) throws IOException {
+        trainFromFile(datasetFile, FineTuneDataFormat.AUTO);
+    }
+
+    /**
+     * Load SFT conversations from a file using an explicit or auto-detected format and train.
+     */
+    public void trainFromFile(File datasetFile, FineTuneDataFormat format) throws IOException {
+        List<List<ConversationTurn>> conversations = FineTuneDatasetLoader.loadConversations(datasetFile, format);
+        if (config.getSystemMessage() != null && !config.getSystemMessage().isEmpty()) {
+            List<List<ConversationTurn>> withSystem = new ArrayList<>(conversations.size());
+            for (List<ConversationTurn> conv : conversations) {
+                if (!conv.isEmpty() && !"system".equals(conv.get(0).getRole())) {
+                    List<ConversationTurn> copy = new ArrayList<>(conv.size() + 1);
+                    copy.add(ConversationTurn.system(config.getSystemMessage()));
+                    copy.addAll(conv);
+                    withSystem.add(copy);
+                } else {
+                    withSystem.add(conv);
+                }
+            }
+            conversations = withSystem;
+        }
+        train(conversations);
     }
 
     /**

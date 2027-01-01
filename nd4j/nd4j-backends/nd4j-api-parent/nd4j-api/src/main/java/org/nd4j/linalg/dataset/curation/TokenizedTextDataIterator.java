@@ -28,10 +28,13 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.dataset.MultiDataSet;
 import org.nd4j.linalg.dataset.api.MultiDataSetPreProcessor;
 import org.nd4j.linalg.dataset.api.iterator.MultiDataSetIterator;
+import org.nd4j.linalg.dataset.curation.format.ChatTemplate;
+import org.nd4j.linalg.dataset.curation.format.ConversationTurn;
 import org.nd4j.linalg.dataset.curation.format.FormattedExample;
 import org.nd4j.linalg.factory.Nd4j;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 /**
@@ -302,6 +305,94 @@ public class TokenizedTextDataIterator implements MultiDataSetIterator {
         // Rebuild with the correct masks applied
         return new TokenizedTextDataIterator(
                 tokenizer, texts, tokenMaskList, maxSeqLength, batchSize, false, true);
+    }
+
+    /**
+     * Create an iterator for SFT directly from structured conversations using exact
+     * per-turn prefix tokenization (zero character-count heuristic).
+     *
+     * <p>For each assistant turn, tokenizes the prefix before assistant content and the
+     * prefix through assistant content to locate the exact token span in the full encoded
+     * sequence, shifting by 1 to align with causal next-token labels.</p>
+     */
+    public static TokenizedTextDataIterator forSFT(TokenizerFunction tokenizer,
+                                                    List<List<ConversationTurn>> conversations,
+                                                    ChatTemplate template,
+                                                    int maxSeqLength,
+                                                    int batchSize) {
+        return forSFT(tokenizer, conversations, template, maxSeqLength, batchSize, false);
+    }
+
+    /**
+     * Create an iterator for SFT directly from structured conversations with optional
+     * sequence packing and exact per-turn token-level response masking.
+     */
+    public static TokenizedTextDataIterator forSFT(TokenizerFunction tokenizer,
+                                                    List<List<ConversationTurn>> conversations,
+                                                    ChatTemplate template,
+                                                    int maxSeqLength,
+                                                    int batchSize,
+                                                    boolean packSequences) {
+        Preconditions.checkNotNull(tokenizer, "tokenizer must not be null");
+        Preconditions.checkNotNull(conversations, "conversations must not be null");
+        Preconditions.checkNotNull(template, "template must not be null");
+        Preconditions.checkState(maxSeqLength > 0, "maxSeqLength must be positive");
+        Preconditions.checkState(batchSize > 0, "batchSize must be positive");
+
+        List<String> renderedTexts = new ArrayList<>(conversations.size());
+        List<int[]> exactTokenMasks = new ArrayList<>(conversations.size());
+
+        for (List<ConversationTurn> conv : conversations) {
+            StringBuilder full = new StringBuilder();
+            List<int[]> assistantCharSpans = new ArrayList<>();
+            for (ConversationTurn turn : conv) {
+                String prefix = template.getPrefix(turn.getRole());
+                String suffix = template.getSuffix(turn.getRole());
+                String content = turn.getContent();
+                int contentStart = full.length() + prefix.length();
+                full.append(prefix).append(content).append(suffix);
+                int contentEnd = contentStart + content.length();
+                if ("assistant".equals(turn.getRole()) || "model".equals(turn.getRole())) {
+                    assistantCharSpans.add(new int[]{contentStart, contentEnd});
+                }
+            }
+            String fullText = full.toString();
+            int[] fullIds = tokenizer.encode(fullText);
+            int used = Math.min(fullIds.length, maxSeqLength);
+            boolean[] assistantTargetTokens = new boolean[used];
+
+            for (int[] span : assistantCharSpans) {
+                int[] beforeIds = tokenizer.encode(fullText.substring(0, span[0]));
+                int[] throughIds = tokenizer.encode(fullText.substring(0, span[1]));
+                int tokStart = commonPrefixLength(beforeIds, fullIds);
+                int tokEnd = Math.min(commonPrefixLength(throughIds, fullIds), used);
+                if (tokStart < tokEnd) {
+                    Arrays.fill(assistantTargetTokens, tokStart, tokEnd, true);
+                }
+            }
+
+            // Label at position t predicts token t+1, so mask[t] = 1 iff token t+1 is assistant target
+            int[] labelMask = new int[used];
+            for (int t = 0; t + 1 < used; t++) {
+                if (assistantTargetTokens[t + 1]) {
+                    labelMask[t] = 1;
+                }
+            }
+            renderedTexts.add(fullText);
+            exactTokenMasks.add(labelMask);
+        }
+
+        return new TokenizedTextDataIterator(
+                tokenizer, renderedTexts, exactTokenMasks, maxSeqLength, batchSize, packSequences, true);
+    }
+
+    private static int commonPrefixLength(int[] a, int[] b) {
+        int limit = Math.min(a.length, b.length);
+        int i = 0;
+        while (i < limit && a[i] == b[i]) {
+            i++;
+        }
+        return i;
     }
 
     // -------------------------------------------------------------------------

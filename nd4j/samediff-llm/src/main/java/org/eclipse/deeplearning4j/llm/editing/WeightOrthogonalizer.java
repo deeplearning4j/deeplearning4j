@@ -25,6 +25,7 @@ import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.factory.Nd4j;
 
@@ -88,8 +89,15 @@ public class WeightOrthogonalizer {
             if (weight == null || weight.rank() < 1) {
                 continue;
             }
+            if (!weight.dataType().isFPType()) {
+                log.warn("Skipping non-floating-point (quantized/integer) weight '{}' with dtype {}; "
+                        + "dequantize to FP before direct weight orthogonalization or apply a LoRA ablation adapter.",
+                        name, weight.dataType());
+                continue;
+            }
 
-            INDArray modified = weight.dup();
+            DataType origDtype = weight.dataType();
+            INDArray modified = weight.castTo(config.getComputeDataType());
             boolean wasModified = false;
 
             for (RefusalDirection dir : directions) {
@@ -98,8 +106,11 @@ public class WeightOrthogonalizer {
                 if (modified.rank() == 2) {
                     // W is [outDim, inDim], d is [hiddenDim]
                     // Need to match d's dimension to either rows or columns
-                    modified = orthogonalizeMatrix(modified, d, alpha);
-                    wasModified = true;
+                    INDArray updated = orthogonalizeMatrix(modified, d, alpha);
+                    if (updated != modified) {
+                        modified = updated;
+                        wasModified = true;
+                    }
                 } else if (modified.rank() == 1) {
                     // Bias or 1D embedding — project out the direction component
                     if (modified.length() == d.length()) {
@@ -111,10 +122,15 @@ public class WeightOrthogonalizer {
             }
 
             if (wasModified) {
-                model.setArrayForVariable(name, modified);
+                INDArray finalWeight = modified.dataType() == origDtype ? modified : modified.castTo(origDtype);
+                model.setArrayForVariable(name, finalWeight);
                 modifiedNames.add(name);
                 log.debug("Orthogonalized weight: {}", name);
             }
+        }
+
+        if (!modifiedNames.isEmpty()) {
+            model.clearDynamicShapePlanCache();
         }
 
         log.info("Orthogonalized {} weight matrices against {} direction(s)",
@@ -159,7 +175,7 @@ public class WeightOrthogonalizer {
 
     private boolean matchesAnyPattern(String name, List<Pattern> patterns) {
         for (Pattern p : patterns) {
-            if (p.matcher(name).matches()) {
+            if (p.matcher(name).find()) {
                 return true;
             }
         }

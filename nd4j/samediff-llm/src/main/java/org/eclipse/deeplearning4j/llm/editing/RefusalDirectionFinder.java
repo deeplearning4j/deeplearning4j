@@ -21,6 +21,7 @@
 package org.eclipse.deeplearning4j.llm.editing;
 
 import lombok.extern.slf4j.Slf4j;
+import org.nd4j.autodiff.functions.DifferentialFunction;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.VariableType;
@@ -34,8 +35,10 @@ import org.nd4j.linalg.indexing.NDArrayIndex;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 /**
@@ -123,32 +126,111 @@ public class RefusalDirectionFinder {
     }
 
     /**
-     * Identify variable names in the SameDiff graph that correspond to
-     * residual stream probe points, based on weight name patterns.
+     * Identify activation probe points in the SameDiff graph.
      *
-     * @param model the SameDiff model
-     * @param config configuration with target weight patterns
-     * @return list of variable names suitable for activation collection
+     * <p>Prefers {@link VariableType#ARRAY} activation outputs — either directly matching
+     * target patterns or produced by ops that consume matched projection weights (such as
+     * {@code o_proj}, {@code down_proj}, {@code w_out}). Falls back to direct variable
+     * matches only if the graph has no matching activation outputs.</p>
      */
     public List<String> identifyProbePoints(SameDiff model, AbliterationConfig config) {
-        List<String> probePoints = new ArrayList<>();
+        Set<String> activationProbes = new LinkedHashSet<>();
+        Set<String> fallbackProbes = new LinkedHashSet<>();
         List<Pattern> patterns = new ArrayList<>();
         for (String p : config.getTargetWeightPatterns()) {
             patterns.add(Pattern.compile(p));
         }
 
-        for (SDVariable var : model.variables()) {
-            String name = var.name();
-            for (Pattern pattern : patterns) {
-                if (pattern.matcher(name).matches()) {
-                    probePoints.add(name);
+        // 1) Find ARRAY activation outputs produced by ops consuming matched weight variables
+        for (DifferentialFunction fn : model.ops()) {
+            SDVariable[] args = fn.args();
+            SDVariable[] outs = fn.outputVariables();
+            if (args == null || outs == null || outs.length == 0) {
+                continue;
+            }
+            boolean consumesTargetWeight = false;
+            for (SDVariable arg : args) {
+                if (arg == null) {
+                    continue;
+                }
+                if ((arg.getVariableType() == VariableType.VARIABLE || arg.getVariableType() == VariableType.CONSTANT)
+                        && matchesAny(arg.name(), patterns)) {
+                    consumesTargetWeight = true;
                     break;
+                }
+            }
+            if (consumesTargetWeight) {
+                for (SDVariable out : outs) {
+                    if (out != null && out.getVariableType() == VariableType.ARRAY) {
+                        activationProbes.add(out.name());
+                    }
                 }
             }
         }
 
-        log.info("Identified {} probe points in model", probePoints.size());
+        // 2) Also include ARRAY activation variables whose own names match target/residual patterns
+        for (SDVariable var : model.variables()) {
+            String name = var.name();
+            if (matchesAny(name, patterns)) {
+                if (var.getVariableType() == VariableType.ARRAY) {
+                    activationProbes.add(name);
+                } else {
+                    fallbackProbes.add(name);
+                }
+            }
+        }
+
+        List<String> probePoints = !activationProbes.isEmpty()
+                ? new ArrayList<>(activationProbes)
+                : new ArrayList<>(fallbackProbes);
+        log.info("Identified {} probe points in model (activationOutputs={})",
+                probePoints.size(), activationProbes.size());
         return probePoints;
+    }
+
+    private static boolean matchesAny(String name, List<Pattern> patterns) {
+        for (Pattern pattern : patterns) {
+            if (pattern.matcher(name).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Collect and stack per-prompt last-token activations across a sequence of prompt feeds,
+     * returning {@code [numPrompts, hiddenDim]} per probe point.
+     */
+    public Map<String, INDArray> collectActivationsAcrossInputs(
+            SameDiff model,
+            List<Map<String, INDArray>> perPromptInputs,
+            List<String> probePointNames) {
+        Preconditions.checkArgument(perPromptInputs != null && !perPromptInputs.isEmpty(),
+                "perPromptInputs must not be empty");
+        Map<String, List<INDArray>> perProbe = new LinkedHashMap<>();
+        for (String p : probePointNames) {
+            perProbe.put(p, new ArrayList<>(perPromptInputs.size()));
+        }
+        for (Map<String, INDArray> feed : perPromptInputs) {
+            Map<String, INDArray> one = collectActivations(model, feed, probePointNames);
+            for (String p : probePointNames) {
+                INDArray act = one.get(p);
+                if (act != null) {
+                    if (act.rank() == 1) {
+                        act = act.reshape(1, act.length());
+                    }
+                    perProbe.get(p).add(act);
+                }
+            }
+        }
+        Map<String, INDArray> stacked = new LinkedHashMap<>();
+        for (Map.Entry<String, List<INDArray>> entry : perProbe.entrySet()) {
+            List<INDArray> list = entry.getValue();
+            if (!list.isEmpty()) {
+                stacked.put(entry.getKey(), list.size() == 1 ? list.get(0) : Nd4j.concat(0, list.toArray(new INDArray[0])));
+            }
+        }
+        return stacked;
     }
 
     /**

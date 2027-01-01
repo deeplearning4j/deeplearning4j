@@ -22,11 +22,23 @@ package org.eclipse.deeplearning4j.llm.editing;
 
 import lombok.Builder;
 import lombok.extern.slf4j.Slf4j;
+import org.eclipse.deeplearning4j.llm.tokenizer.ChatTemplate;
+import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.common.base.Preconditions;
+import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
+import org.nd4j.linalg.dataset.curation.TokenizedTextDataIterator;
+import org.nd4j.linalg.dataset.curation.io.ContrastivePromptSet;
+import org.nd4j.linalg.dataset.curation.io.FineTuneDatasetLoader;
+import org.nd4j.linalg.factory.Nd4j;
 
+import java.io.File;
+import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -103,10 +115,60 @@ public class AbliterationWorkflow {
     private final List<String> harmlessPrompts;
 
     /**
-     * Model inputs for forward pass when collecting activations from prompts.
-     * Required when using prompt-based activation collection.
+     * Legacy model inputs for forward pass (used only when no separate harmful/harmless
+     * model inputs or tokenizer are provided).
      */
     private final Map<String, INDArray> modelInputs;
+
+    /**
+     * Pre-built forward inputs for harmful prompts (alternative to tokenizer-based prompt encoding).
+     */
+    private final Map<String, INDArray> harmfulModelInputs;
+
+    /**
+     * Pre-built forward inputs for harmless prompts (alternative to tokenizer-based prompt encoding).
+     */
+    private final Map<String, INDArray> harmlessModelInputs;
+
+    /**
+     * Optional LLM tokenizer used to encode harmfulPrompts and harmlessPrompts into distinct
+     * model forward inputs (applies the tokenizer's chat template when configured).
+     */
+    private final Tokenizer tokenizer;
+
+    /**
+     * Optional lightweight tokenizer function (alternative to full {@link Tokenizer}).
+     */
+    private final TokenizedTextDataIterator.TokenizerFunction tokenizerFunction;
+
+    /**
+     * Input placeholder variable name for token IDs (auto-detected if null).
+     */
+    private final String inputVariableName;
+
+    /**
+     * Optional extra static placeholders to pass alongside token IDs on every forward pass.
+     */
+    private final Map<String, INDArray> extraModelInputs;
+
+    /**
+     * Optional file containing harmful prompts (loaded via {@link FineTuneDatasetLoader}).
+     */
+    private final File harmfulPromptsFile;
+
+    /**
+     * Optional file containing harmless prompts (loaded via {@link FineTuneDatasetLoader}).
+     */
+    private final File harmlessPromptsFile;
+
+    /**
+     * Optional combined contrastive prompt file ({harmful, harmless} or labeled rows).
+     */
+    private final File contrastivePromptsFile;
+
+    /** Maximum sequence length when encoding prompts for activation probing. */
+    @Builder.Default
+    private final int maxPromptLength = 512;
 
     /**
      * Execute the abliteration workflow.
@@ -119,24 +181,40 @@ public class AbliterationWorkflow {
         Map<String, INDArray> harmfulActs = harmfulActivations;
         Map<String, INDArray> harmlessActs = harmlessActivations;
 
-        // If pre-computed activations not provided, collect from prompts
+        // If pre-computed activations not provided, collect distinct activations from harmful vs. harmless inputs
         if (harmfulActs == null || harmlessActs == null) {
-            Preconditions.checkArgument(
-                    harmfulPrompts != null && !harmfulPrompts.isEmpty(),
-                    "Either harmfulActivations or harmfulPrompts must be provided");
-            Preconditions.checkArgument(
-                    harmlessPrompts != null && !harmlessPrompts.isEmpty(),
-                    "Either harmlessActivations or harmlessPrompts must be provided");
-            Preconditions.checkNotNull(modelInputs,
-                    "modelInputs must be provided when using prompt-based activation collection");
-
             RefusalDirectionFinder finder = new RefusalDirectionFinder();
             List<String> probePoints = finder.identifyProbePoints(model, config);
             Preconditions.checkArgument(!probePoints.isEmpty(),
-                    "No probe points found in model matching target weight patterns");
+                    "No probe points found in model matching target weight/activation patterns");
 
-            harmfulActs = finder.collectActivations(model, modelInputs, probePoints);
-            harmlessActs = finder.collectActivations(model, modelInputs, probePoints);
+            if (harmfulModelInputs != null && harmlessModelInputs != null) {
+                harmfulActs = finder.collectActivations(model, harmfulModelInputs, probePoints);
+                harmlessActs = finder.collectActivations(model, harmlessModelInputs, probePoints);
+            } else {
+                ContrastivePromptSet promptSet = resolvePrompts();
+                List<String> hPrompts = limitSamples(promptSet.getHarmfulPrompts(), config.getNumHarmfulSamples());
+                List<String> bPrompts = limitSamples(promptSet.getHarmlessPrompts(), config.getNumHarmlessSamples());
+                Preconditions.checkArgument(!hPrompts.isEmpty(),
+                        "Either harmfulActivations, harmfulModelInputs, or harmfulPrompts/harmfulPromptsFile must be provided");
+                Preconditions.checkArgument(!bPrompts.isEmpty(),
+                        "Either harmlessActivations, harmlessModelInputs, or harmlessPrompts/harmlessPromptsFile must be provided");
+
+                if (tokenizer != null || tokenizerFunction != null) {
+                    String inputVar = resolveInputVariableName();
+                    List<Map<String, INDArray>> harmfulFeeds = buildPromptFeeds(hPrompts, inputVar);
+                    List<Map<String, INDArray>> harmlessFeeds = buildPromptFeeds(bPrompts, inputVar);
+                    harmfulActs = finder.collectActivationsAcrossInputs(model, harmfulFeeds, probePoints);
+                    harmlessActs = finder.collectActivationsAcrossInputs(model, harmlessFeeds, probePoints);
+                } else {
+                    Preconditions.checkArgument(modelInputs != null,
+                            "Provide tokenizer, tokenizerFunction, or separate harmfulModelInputs/harmlessModelInputs "
+                                    + "for prompt-based activation collection");
+                    throw new IllegalArgumentException(
+                            "Prompt-based abliteration requires tokenizer/tokenizerFunction or separate "
+                                    + "harmfulModelInputs and harmlessModelInputs (cannot reuse one modelInputs map for both)");
+                }
+            }
         }
 
         // Step 1: Find refusal directions
@@ -195,5 +273,87 @@ public class AbliterationWorkflow {
                 throw new IllegalArgumentException(
                         "Unknown layer selection strategy: " + config.getLayerSelectionStrategy());
         }
+    }
+
+    private ContrastivePromptSet resolvePrompts() {
+        if (harmfulPrompts != null && !harmfulPrompts.isEmpty()
+                && harmlessPrompts != null && !harmlessPrompts.isEmpty()) {
+            return ContrastivePromptSet.builder()
+                    .harmfulPrompts(harmfulPrompts)
+                    .harmlessPrompts(harmlessPrompts)
+                    .build();
+        }
+        try {
+            if (contrastivePromptsFile != null) {
+                return FineTuneDatasetLoader.loadContrastivePrompts(contrastivePromptsFile);
+            }
+            if (harmfulPromptsFile != null && harmlessPromptsFile != null) {
+                return FineTuneDatasetLoader.loadContrastivePrompts(harmfulPromptsFile, harmlessPromptsFile);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to load contrastive prompt files for abliteration", e);
+        }
+        return ContrastivePromptSet.builder()
+                .harmfulPrompts(harmfulPrompts != null ? harmfulPrompts : Collections.emptyList())
+                .harmlessPrompts(harmlessPrompts != null ? harmlessPrompts : Collections.emptyList())
+                .build();
+    }
+
+    private List<String> limitSamples(List<String> prompts, int maxSamples) {
+        if (prompts == null || maxSamples <= 0 || prompts.size() <= maxSamples) {
+            return prompts == null ? Collections.emptyList() : prompts;
+        }
+        return prompts.subList(0, maxSamples);
+    }
+
+    private String resolveInputVariableName() {
+        if (inputVariableName != null && !inputVariableName.isEmpty()) {
+            return inputVariableName;
+        }
+        if (model.getVariable("input_ids") != null) {
+            return "input_ids";
+        }
+        for (String name : model.inputs()) {
+            SDVariable v = model.getVariable(name);
+            if (v != null && v.isPlaceHolder()) {
+                return v.name();
+            }
+        }
+        throw new IllegalStateException("Could not determine input placeholder variable for abliteration probing");
+    }
+
+    private List<Map<String, INDArray>> buildPromptFeeds(List<String> prompts, String inputVar) {
+        SDVariable placeholder = model.getVariable(inputVar);
+        DataType expectedType = placeholder != null && placeholder.dataType() != null
+                ? placeholder.dataType() : DataType.INT64;
+        List<Map<String, INDArray>> feeds = new ArrayList<>(prompts.size());
+        for (String prompt : prompts) {
+            int[] ids = encodePrompt(prompt);
+            int len = Math.max(1, Math.min(ids.length, maxPromptLength));
+            long[] tok = new long[len];
+            for (int i = 0; i < len; i++) {
+                tok[i] = i < ids.length ? ids[i] : 0;
+            }
+            INDArray arr = Nd4j.createFromArray(tok).castTo(expectedType).reshape(1, len);
+            Map<String, INDArray> feed = new LinkedHashMap<>();
+            if (extraModelInputs != null) {
+                feed.putAll(extraModelInputs);
+            }
+            feed.put(inputVar, arr);
+            feeds.add(feed);
+        }
+        return feeds;
+    }
+
+    private int[] encodePrompt(String prompt) {
+        if (tokenizer != null) {
+            String rendered = tokenizer.applyChatTemplate(
+                    Collections.singletonList(new ChatTemplate.Message("user", prompt)), true);
+            if (rendered != null && !rendered.isEmpty()) {
+                return tokenizer.encode(rendered, false).getIds();
+            }
+            return tokenizer.encode(prompt, true).getIds();
+        }
+        return tokenizerFunction.encode(prompt);
     }
 }

@@ -22,6 +22,7 @@ package org.nd4j.autodiff.samediff.rl;
 
 import lombok.Builder;
 import lombok.Data;
+import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.TokenSample;
@@ -52,11 +53,15 @@ public class TopKSamplingStrategy implements SamplingStrategy {
     @Builder.Default
     private long seed = -1;
 
+    @Builder.Default
+    private String inputVariable = null;
+
     @Override
     public INDArray generate(SameDiff model, INDArray prompts, int maxNewTokens, String logitVariable) {
         Random rng = seed >= 0 ? new Random(seed) : new Random();
         long batchSize = prompts.size(0);
         long promptLen = prompts.size(1);
+        String resolvedInputVar = resolveInputVariable(model);
 
         // Build the completion token by token
         long[][] completionTokens = new long[(int) batchSize][maxNewTokens];
@@ -64,7 +69,7 @@ public class TopKSamplingStrategy implements SamplingStrategy {
 
         for (int t = 0; t < maxNewTokens; t++) {
             Map<String, INDArray> inputs = new HashMap<>();
-            inputs.put("input", currentInput);
+            inputs.put(resolvedInputVar, currentInput);
             Map<String, INDArray> outputs = model.output(inputs, logitVariable);
             INDArray logits = outputs.get(logitVariable);
 
@@ -101,6 +106,25 @@ public class TopKSamplingStrategy implements SamplingStrategy {
         INDArray expandedPrompts = prompts.repeat(0, numCompletions);
         INDArray completions = generate(model, expandedPrompts, maxNewTokens, logitVariable);
         return completions;
+    }
+
+    private String resolveInputVariable(SameDiff model) {
+        if (inputVariable != null && !inputVariable.isEmpty()) {
+            return inputVariable;
+        }
+        if (model.getVariable("input") != null) {
+            return "input";
+        }
+        if (model.getVariable("input_ids") != null) {
+            return "input_ids";
+        }
+        for (String name : model.inputs()) {
+            SDVariable v = model.getVariable(name);
+            if (v != null && v.isPlaceHolder()) {
+                return v.name();
+            }
+        }
+        return "input";
     }
 
     /**

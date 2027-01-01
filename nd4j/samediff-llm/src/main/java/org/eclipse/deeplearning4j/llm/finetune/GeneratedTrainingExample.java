@@ -1,5 +1,7 @@
 package org.eclipse.deeplearning4j.llm.finetune;
 
+import org.nd4j.linalg.dataset.curation.format.ConversationTurn;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -17,6 +19,18 @@ public class GeneratedTrainingExample {
     private List<FineTuneMessage> messages = new ArrayList<>();
     private Map<String, Object> context = new LinkedHashMap<>();
     private Map<String, Object> metadata = new LinkedHashMap<>();
+
+    /** Adapts a standard {@link ConversationTurn} list (from {@code FineTuneDatasetLoader}) into a {@link GeneratedTrainingExample}. */
+    public static GeneratedTrainingExample fromConversations(String id, List<ConversationTurn> turns) {
+        GeneratedTrainingExample ex = new GeneratedTrainingExample();
+        ex.setId(id);
+        List<FineTuneMessage> msgs = new ArrayList<>(turns.size());
+        for (ConversationTurn turn : turns) {
+            msgs.add(new FineTuneMessage(turn.getRole(), turn.getContent()));
+        }
+        ex.setMessages(msgs);
+        return ex;
+    }
 
     public void validate() {
         if (!CURRENT_SCHEMA.equals(schemaVersion)) throw new IllegalArgumentException("Unsupported generated example schema: " + schemaVersion);
