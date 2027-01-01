@@ -50,7 +50,7 @@ import java.util.Map;
  * <ol>
  *   <li><b>Stage 1 — Deep-Chunk Forward KL + CE Distillation</b> ({@code Full-KV Teacher -> 1-KV Student}
  *       on the exact same weights, with optional {@link ProgressiveGateScheduler} annealing).</li>
- *   <li><b>Stage 2 — Zero-Extra-VRAM Same-Weight Full-KV -> 1-KV OPD-RL</b>
+ *   <li><b>Stage 2 — Zero-Extra-VRAM Same-Weight Full-KV &rarr; 1-KV OPD-RL</b>
  *       ({@link LastKVOpdRlLoss}: chunked FP32 StableReinforce + exact {@code (K+1)}-bucket top-K OPD).</li>
  *   <li><b>Stage 3 — White-Box Nullspace Specialist Merging &amp; Portable Export</b>
  *       ({@link LastKVModelMerger} + {@link LastKVRetrofittedModel#exportCheckpoint(Path)}).</li>
@@ -76,7 +76,7 @@ public class LastKVPostTrainingPipeline {
     }
 
     /**
-     * Metrics returned by a Stage 2 Same-Weight Full-KV -> 1-KV OPD-RL step.
+     * Metrics returned by a Stage 2 Same-Weight Full-KV &rarr; 1-KV OPD-RL step.
      */
     @Data
     @Builder
@@ -122,7 +122,7 @@ public class LastKVPostTrainingPipeline {
     }
 
     /**
-     * Stage 1: Execute one same-weight Full-KV Teacher -> 1-KV Student Deep-Chunk KL (+ optional CE)
+     * Stage 1: Execute one same-weight Full-KV Teacher &rarr; 1-KV Student Deep-Chunk KL (+ optional CE)
      * distillation step with real backpropagation and parameter updates.
      */
     public DistillStepMetrics distillStep(INDArray inputIds, DeepChunkKLDistillLoss distillLoss) {
@@ -198,7 +198,7 @@ public class LastKVPostTrainingPipeline {
     }
 
     /**
-     * Stage 2: Execute one zero-extra-VRAM same-weight Full-KV Teacher -> 1-KV Student OPD-RL step
+     * Stage 2: Execute one zero-extra-VRAM same-weight Full-KV Teacher &rarr; 1-KV Student OPD-RL step
      * (StableReinforce + exact {@code (K+1)}-bucket top-K OPD) with real backpropagation and updates.
      */
     public OpdStepMetrics opdRlStep(

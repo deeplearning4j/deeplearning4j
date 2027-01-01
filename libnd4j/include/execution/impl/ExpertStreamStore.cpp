@@ -483,7 +483,7 @@ bool preadFull(ShardFd* shard, int64_t offset, size_t len, uint8_t* dst) {
             ov.hEvent = ev;
 
             DWORD got = 0;
-            BOOL ok = ReadFile(h, buf + done, chunk, &got, &ov);
+            const bool ok = ReadFile(h, buf + done, chunk, &got, &ov) != 0;
             if (!ok) {
                 DWORD err = GetLastError();
                 if (err == ERROR_IO_PENDING) {
@@ -920,7 +920,7 @@ public:
                 slot.busy = true;
 
                 DWORD bytesRead = 0;
-                BOOL ok = ReadFile(h, _bufs[static_cast<size_t>(b)], op.alignedLen, &bytesRead, &slot.ov);
+                const bool ok = ReadFile(h, _bufs[static_cast<size_t>(b)], op.alignedLen, &bytesRead, &slot.ov) != 0;
                 if (!ok) {
                     DWORD err = GetLastError();
                     if (err != ERROR_IO_PENDING) {
@@ -952,7 +952,7 @@ public:
                 ULONG_PTR compKey = 0;
                 LPOVERLAPPED completedOv = nullptr;
                 DWORD timeoutMs = firstWait ? INFINITE : 0;
-                BOOL ok = GetQueuedCompletionStatus(_iocp, &bytesTransferred, &compKey, &completedOv, timeoutMs);
+                const bool ok = GetQueuedCompletionStatus(_iocp, &bytesTransferred, &compKey, &completedOv, timeoutMs) != 0;
                 if (completedOv == nullptr) {
                     break;
                 }

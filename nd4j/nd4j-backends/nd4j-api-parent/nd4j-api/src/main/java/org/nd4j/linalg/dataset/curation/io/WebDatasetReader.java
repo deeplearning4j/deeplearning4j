@@ -51,7 +51,7 @@ public final class WebDatasetReader {
 
     private WebDatasetReader() {}
 
-    /** A single WebDataset sample keyed by prefix with extension -> payload bytes. */
+    /** A single WebDataset sample keyed by prefix with extension &rarr; payload bytes. */
     public static final class WebDatasetSample {
         private final String key;
         private final Map<String, byte[]> fields;
