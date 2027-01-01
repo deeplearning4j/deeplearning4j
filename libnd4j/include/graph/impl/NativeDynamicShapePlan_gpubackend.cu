@@ -2182,10 +2182,16 @@ static bool isCaptureSafeInPlaceDpaV2(const NativeSlot& slot,
     return reject("cachePos is not INT64");
   }
   if (bias != nullptr && !bias->isEmpty()) {
-    const LongType biasLast = bias->sizeAt(bias->rankOf() - 1);
-    if (!isNativeFloat(bias->dataType()) || bias->rankOf() < 2 ||
-        (biasLast != pastK->sizeAt(1) && biasLast != 1)) {
-      return reject("incompatible bias rank/dtype/lastDim");
+    const int sparseBlockSize = (slot.args.numIArgs > 3 && slot.args.iArgs != nullptr)
+        ? static_cast<int>(slot.args.iArgs[3]) : 0;
+    const bool isCompactSparseBlocks =
+        (sparseBlockSize > 0 && bias->dataType() == DataType::INT32 && bias->rankOf() == 3);
+    if (!isCompactSparseBlocks) {
+      const LongType biasLast = bias->sizeAt(bias->rankOf() - 1);
+      if (!isNativeFloat(bias->dataType()) || bias->rankOf() < 2 ||
+          (biasLast != pastK->sizeAt(1) && biasLast != 1)) {
+        return reject("incompatible bias rank/dtype/lastDim");
+      }
     }
   }
   // Rank-4 dot_product_attention_v2 passes strided BSHD Q/K/V/out0 directly to

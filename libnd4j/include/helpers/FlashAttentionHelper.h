@@ -649,6 +649,10 @@ extern void boundedWeightedValueSumCuda(NDArray* weights, NDArray* value, NDArra
                                         LaunchContext* context, NDArray* currentValueWindow,
                                         const void* currentKvPosition, bool ownRowOnly = false,
                                         LongType currentKvPositionBatchStride = 0);
+
+// Copy `count` LongType values from a CUDA device pointer to host memory on the context stream.
+extern void copyDeviceLongsToHostCuda(const void* devPtr, LongType* hostDst, LongType count,
+                                      LaunchContext* context);
 #else  // CPU build — provide no-op stubs so impl/*.cpp files need no #ifdef SD_CUDA
 static inline void fusedAttentionCuda(NDArray*, NDArray*, NDArray*, NDArray*,
                                       double, bool, LaunchContext*, NDArray* = nullptr,
@@ -678,6 +682,7 @@ static inline void fusedGQADecodeQuantisedCuda(NDArray*, NDArray*, NDArray*,
 static inline void attentionMaskExclusionBiasCuda(NDArray*, LaunchContext*) {}
 static inline void boundedWeightedValueSumCuda(NDArray*, NDArray*, NDArray*, bool, LaunchContext*,
                                                NDArray*, const void*, bool = false, LongType = 0) {}
+static inline void copyDeviceLongsToHostCuda(const void*, LongType*, LongType, LaunchContext*) {}
 #endif
 
 }  // namespace sd

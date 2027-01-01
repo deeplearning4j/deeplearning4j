@@ -3476,7 +3476,7 @@ void autoregressiveDecode(
                      mtpNumExtInputs, mtpNumOutputs);
         REQUIRE_TRUE(validMtpExtIdx(config->mtpInputIdsExtIdx)
                          && validMtpExtIdx(config->mtpTargetHiddenExtIdx)
-                         && validMtpExtIdx(config->mtpCausalMaskExtIdx)
+                         && (config->mtpCausalMaskExtIdx == -1 || validMtpExtIdx(config->mtpCausalMaskExtIdx))
                          && (config->mtpPositionOffsetExtIdx == -1 || validMtpExtIdx(config->mtpPositionOffsetExtIdx))
                          && validMtpExtIdx(config->mtpCachePositionExtIdx)
                          && validMtpExtIdx(config->mtpKvInputExtIndices[0])
@@ -3497,7 +3497,9 @@ void autoregressiveDecode(
         }
         mtpExtInputsVec[config->mtpInputIdsExtIdx] = config->mtpInputIds;
         mtpExtInputsVec[config->mtpTargetHiddenExtIdx] = config->mtpTargetHidden;
-        mtpExtInputsVec[config->mtpCausalMaskExtIdx] = config->mtpCausalMask;
+        if (config->mtpCausalMaskExtIdx >= 0) {
+            mtpExtInputsVec[config->mtpCausalMaskExtIdx] = config->mtpCausalMask;
+        }
         if (config->mtpPositionOffsetExtIdx >= 0) {
             mtpExtInputsVec[config->mtpPositionOffsetExtIdx] = config->mtpPositionOffset;
         }
@@ -3508,14 +3510,18 @@ void autoregressiveDecode(
 
         mtpPlanOutputsVec.resize(mtpNumOutputs, nullptr);
         mtpPlanOutputs = mtpPlanOutputsVec.data();
-        mtpMaskLen = config->mtpCausalMask->sizeAt(-1);
+        mtpMaskLen = (config->mtpCausalMaskExtIdx >= 0 && config->mtpCausalMask != nullptr)
+            ? config->mtpCausalMask->sizeAt(-1)
+            : config->mtpKvBuffers[0]->sizeAt(1);
 
         // Every scalar/carry/mask input is written on this CUDA stream. VARIABLE
         // gives the predictor plan stable staging and D2D refresh semantics without
         // forcing stale host data back over those device-authoritative values.
         mtpPlan->markExternalInputVariable(config->mtpInputIdsExtIdx);
         mtpPlan->markExternalInputVariable(config->mtpTargetHiddenExtIdx);
-        mtpPlan->markExternalInputVariable(config->mtpCausalMaskExtIdx);
+        if (config->mtpCausalMaskExtIdx >= 0) {
+            mtpPlan->markExternalInputVariable(config->mtpCausalMaskExtIdx);
+        }
         if (config->mtpPositionOffsetExtIdx >= 0) {
             mtpPlan->markExternalInputVariable(config->mtpPositionOffsetExtIdx);
         }
@@ -4486,20 +4492,27 @@ void autoregressiveDecode(
             (long long)predictorRow, (long long)targetTokenPosition,
             (long long)kvRows0, (long long)kvRows1, (long long)mtpMaskLen);
 
-        NDArray::prepareSpecialUse(
-            {config->mtpPositionOffset, config->mtpCachePosition, config->mtpCausalMask}, {config->mtpCausalMask});
-        // Predictor RoPE position AND KV write slot are BOTH predictorRow:
-        // row r consumes x_(r+1) at rope=r, slot=r (packet 2). Fuse all three
-        // 1-thread writes (positionOffset, cachePosition, causalMask[row]=0) into
-        // a single launch per proposal/repair step.
-        BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateMtpStepInputsLauncher,
-                              (stream, config->mtpPositionOffset->specialBuffer(),
-                               config->mtpCachePosition->specialBuffer(),
-                               config->mtpCausalMask->specialBuffer(),
-                               predictorRow, mtpMaskLen),
-                              SD_FLOAT_TYPES);
-        NDArray::registerSpecialUse(
-            {config->mtpPositionOffset, config->mtpCachePosition, config->mtpCausalMask}, {config->mtpCausalMask});
+        if (config->mtpCausalMaskExtIdx >= 0) {
+            NDArray::prepareSpecialUse(
+                {config->mtpPositionOffset, config->mtpCachePosition, config->mtpCausalMask}, {config->mtpCausalMask});
+            // Predictor RoPE position AND KV write slot are BOTH predictorRow:
+            // row r consumes x_(r+1) at rope=r, slot=r (packet 2). Fuse all three
+            // 1-thread writes (positionOffset, cachePosition, causalMask[row]=0) into
+            // a single launch per proposal/repair step.
+            BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateMtpStepInputsLauncher,
+                                  (stream, config->mtpPositionOffset->specialBuffer(),
+                                   config->mtpCachePosition->specialBuffer(),
+                                   config->mtpCausalMask->specialBuffer(),
+                                   predictorRow, mtpMaskLen),
+                                  SD_FLOAT_TYPES);
+            NDArray::registerSpecialUse(
+                {config->mtpPositionOffset, config->mtpCachePosition, config->mtpCausalMask}, {config->mtpCausalMask});
+        } else {
+            NDArray::prepareSpecialUse({config->mtpPositionOffset, config->mtpCachePosition}, {});
+            updateTwoPositionIdsKernel<<<scalarUpdateDims.x, scalarUpdateDims.y, scalarUpdateDims.z, *stream>>>(
+                config->mtpPositionOffset->specialBuffer(), config->mtpCachePosition->specialBuffer(), predictorRow);
+            NDArray::registerSpecialUse({config->mtpPositionOffset, config->mtpCachePosition}, {});
+        }
 
         // KV self-row visibility probe: sample the predictor K row at THIS call's
         // predictor row BEFORE execution (must be zero/masked or stale prior draft) and
@@ -7863,7 +7876,9 @@ void autoregressiveDecode(
                 const LongType retainedPredictorEnd =
                     basePosition + static_cast<LongType>(consumedCount) - 1;  // exclusive
                 LongType nextMtpPosition = basePosition + consumedCount;
-                const bool remaskTail = retainedPredictorEnd < mtpMaskLen;
+                const bool mtpUsesCausalMask =
+                    (config->mtpCausalMaskExtIdx >= 0 || config->mtpRepairCausalMaskExtIdx >= 0);
+                const bool remaskTail = mtpUsesCausalMask && (retainedPredictorEnd < mtpMaskLen);
                 if (remaskTail) {
                     REQUIRE_TRUE(retainedPredictorEnd >= 0, 0,
                                  "autoregressive_decode: CUDA MTP future-row mask start "

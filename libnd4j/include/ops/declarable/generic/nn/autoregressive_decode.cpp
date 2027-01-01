@@ -709,7 +709,7 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                      && decodeConfig.mtpInputIdsExtIdx < decodeConfig.mtpNumPlanExternalInputs
                      && decodeConfig.mtpTargetHiddenExtIdx >= 0
                      && decodeConfig.mtpTargetHiddenExtIdx < decodeConfig.mtpNumPlanExternalInputs
-                     && decodeConfig.mtpCausalMaskExtIdx >= 0
+                     && decodeConfig.mtpCausalMaskExtIdx >= -1
                      && decodeConfig.mtpCausalMaskExtIdx < decodeConfig.mtpNumPlanExternalInputs
                      && decodeConfig.mtpPositionOffsetExtIdx >= -1
                      && decodeConfig.mtpPositionOffsetExtIdx < decodeConfig.mtpNumPlanExternalInputs

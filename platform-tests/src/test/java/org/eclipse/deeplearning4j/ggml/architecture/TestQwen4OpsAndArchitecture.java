@@ -4465,53 +4465,199 @@ public class TestQwen4OpsAndArchitecture {
     }
 
     @Test
-    @DisplayName("Round 186: ggmlQMatMulQ8_0WarpKernel SMEM-act + double-buffered weight parity for BM=1,2,4,8,9")
+    @DisplayName("Round 186: ggmlQMatMulQ8_0WarpKernel SMEM-act + double-buffered weight parity for N=256 & N=4096 (BM=1,2,4,8,9)")
     void testRound186Q8_0WarpKernelBm8Parity() {
-        final int N = 256, K = 2048;
+        final int K = 2048;
         final int numBlocks = K / 32;
-        java.util.Random rng = new java.util.Random(186L);
-        byte[] q8Bytes = new byte[N * numBlocks * 34];
-        float[] wF32 = new float[N * K];
-        // Pack exact Q8_0 blocks (FP16 scale = 1/128 = 0x2000 -> 2^-7 = 0.0078125f, exact in FP16 & FP32)
         final float scale = 1.0f / 128.0f;
         final short scaleHalf = 0x2000;
-        for (int n = 0; n < N; n++) {
-            for (int b = 0; b < numBlocks; b++) {
-                int off = (n * numBlocks + b) * 34;
-                q8Bytes[off] = (byte) (scaleHalf & 0xFF);
-                q8Bytes[off + 1] = (byte) ((scaleHalf >>> 8) & 0xFF);
-                for (int i = 0; i < 32; i++) {
-                    byte qv = (byte) (rng.nextInt(121) - 60);
-                    q8Bytes[off + 2 + i] = qv;
-                    wF32[n * K + b * 32 + i] = qv * scale;
+        // Test BOTH N=256 (SplitK path) and N=4096 (>2048, exercises ggmlQMatMulQ8_0WarpKernel BM=1..8!)
+        for (int N : new int[]{256, 4096}) {
+            java.util.Random rng = new java.util.Random(186L + N);
+            byte[] q8Bytes = new byte[N * numBlocks * 34];
+            float[] wF32 = new float[N * K];
+            for (int n = 0; n < N; n++) {
+                for (int b = 0; b < numBlocks; b++) {
+                    int off = (n * numBlocks + b) * 34;
+                    q8Bytes[off] = (byte) (scaleHalf & 0xFF);
+                    q8Bytes[off + 1] = (byte) ((scaleHalf >>> 8) & 0xFF);
+                    for (int i = 0; i < 32; i++) {
+                        byte qv = (byte) (rng.nextInt(121) - 60);
+                        q8Bytes[off + 2 + i] = qv;
+                        wF32[n * K + b * 32 + i] = qv * scale;
+                    }
+                }
+            }
+
+            try (INDArray wQ8 = Nd4j.create(DataType.INT8, q8Bytes.length);
+                 INDArray wDequant = Nd4j.createFromArray(wF32).reshape('c', N, K)) {
+                wQ8.data().asNio().put(q8Bytes);
+                Nd4j.getAffinityManager().tagLocation(wQ8, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
+                int[] ms = new int[]{1, 2, 4, 8, 9};
+                for (int M : ms) {
+                    float[] xF32 = new float[M * K];
+                    for (int i = 0; i < xF32.length; i++) xF32[i] = (float) ((rng.nextDouble() - 0.5) * 0.6);
+                    try (INDArray xBf16 = Nd4j.createFromArray(xF32).reshape('c', M, K).castTo(DataType.BFLOAT16);
+                         INDArray xF32Cast = xBf16.castTo(DataType.FLOAT);
+                         INDArray ref = xF32Cast.mmul(wDequant.transpose())) {
+                        org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul q8Op =
+                                new org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul();
+                        q8Op.addInputArgument(xBf16, wQ8);
+                        q8Op.addIArgument(
+                                org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul.GGML_QUANT_Q8_0,
+                                N, K,
+                                org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize.outputCode(DataType.BFLOAT16));
+                        INDArray act = Nd4j.exec(q8Op)[0];
+                        try {
+                            assertClose(ref, act, 4e-2f, "Round 186 Q8_0 BF16 parity N=" + N + " M=" + M);
+                            // Tight BM=8 vs BM=1 exactness check on row 0 and last row (prevents greedy argmax drift!)
+                            if (M == 8 && N == 4096) {
+                                for (int rowIdx : new int[]{0, 3, 7}) {
+                                    try (INDArray xRow = xBf16.getRow(rowIdx, true).dup('c')) {
+                                        org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul op1 =
+                                                new org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul();
+                                        op1.addInputArgument(xRow, wQ8);
+                                        op1.addIArgument(
+                                                org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul.GGML_QUANT_Q8_0,
+                                                N, K,
+                                                org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize.outputCode(DataType.BFLOAT16));
+                                        INDArray act1 = Nd4j.exec(op1)[0];
+                                        try (INDArray act8Row = act.getRow(rowIdx, true).dup('c')) {
+                                            assertClose(act1, act8Row, 1e-5f,
+                                                    "Round 186 Q8_0 BM=8 vs BM=1 bit-exact parity N=4096 row=" + rowIdx);
+                                        } finally {
+                                            act1.close();
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            act.close();
+                        }
+                    }
                 }
             }
         }
+    }
 
-        try (INDArray wQ8 = Nd4j.create(DataType.INT8, q8Bytes.length);
-             INDArray wDequant = Nd4j.createFromArray(wF32).reshape('c', N, K)) {
-            wQ8.data().asNio().put(q8Bytes);
-            Nd4j.getAffinityManager().tagLocation(wQ8, org.nd4j.linalg.api.concurrency.AffinityManager.Location.HOST);
-            int[] ms = new int[]{1, 2, 4, 8, 9};
-            for (int M : ms) {
-                float[] xF32 = new float[M * K];
-                for (int i = 0; i < xF32.length; i++) xF32[i] = (float) ((rng.nextDouble() - 0.5) * 0.6);
-                try (INDArray xBf16 = Nd4j.createFromArray(xF32).reshape('c', M, K).castTo(DataType.BFLOAT16);
-                     INDArray xF32Cast = xBf16.castTo(DataType.FLOAT);
-                     INDArray ref = xF32Cast.mmul(wDequant.transpose())) {
-                    org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul q8Op =
-                            new org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul();
-                    q8Op.addInputArgument(xBf16, wQ8);
-                    q8Op.addIArgument(
-                            org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul.GGML_QUANT_Q8_0,
-                            N, K,
-                            org.nd4j.linalg.api.ops.impl.transforms.custom.GGMLDequantize.outputCode(DataType.BFLOAT16));
-                    INDArray act = Nd4j.exec(q8Op)[0];
-                    try {
-                        assertClose(ref, act, 4e-2f, "Round 186 Q8_0 BF16 parity M=" + M);
-                    } finally {
-                        act.close();
+    @Test
+    @DisplayName("Round 185b: MultiQ MMA compact QSA sparse decode parity (seqQ=1,4,8, D=256, dense + sparse + boundary straddle)")
+    void testRound185bMultiQMmaCompactSparseParity() {
+        final int B = 1, numQHeads = 16, numKvHeads = 2, D = 256, seqKV = 512, C = 32, topK = 4;
+        final double scale = 1.0 / Math.sqrt(D);
+        java.util.Random rng = new java.util.Random(1852L);
+        float[] kCacheArr = new float[B * seqKV * numKvHeads * D];
+        float[] vCacheArr = new float[B * seqKV * numKvHeads * D];
+        for (int i = 0; i < kCacheArr.length; i++) {
+            kCacheArr[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+            vCacheArr[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+        }
+
+        // Test 3 regimes:
+        //   pos=96  (all dense -2),
+        //   pos=320 (all sparse topK=4 blocks out of 10),
+        //   pos=126 (seqQ=8 straddles block boundary: q=0..1 have 4 blocks => dense -2, q=2..7 have 4 complete blocks + tail or 5 blocks => sparse!)
+        int[][] configs = new int[][]{
+                {1, 96}, {4, 96}, {8, 96},
+                {1, 320}, {4, 320}, {8, 320},
+                {8, 126}
+        };
+        for (int[] cfg : configs) {
+            final int seqQ = cfg[0];
+            final int cachePosVal = cfg[1];
+            float[] qArr = new float[B * seqQ * numQHeads * D];
+            float[] kCurArr = new float[B * seqQ * numKvHeads * D];
+            float[] vCurArr = new float[B * seqQ * numKvHeads * D];
+            for (int i = 0; i < qArr.length; i++) qArr[i] = (float) ((rng.nextDouble() - 0.5) * 0.5);
+            for (int i = 0; i < kCurArr.length; i++) {
+                kCurArr[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+                vCurArr[i] = (float) ((rng.nextDouble() - 0.5) * 0.4);
+            }
+
+            // Build exact compact INT32 [B, seqQ, topK] + matching dense FLOAT32 [B, 1, seqQ, seqKV] reference mask
+            int[] compactIdx = new int[B * seqQ * topK];
+            float[] denseMask = new float[B * seqQ * seqKV];
+            java.util.Arrays.fill(denseMask, -1e9f);
+            for (int q = 0; q < seqQ; q++) {
+                int qPos = cachePosVal + q;
+                int tailBlk = (qPos + 1) / C;
+                int tailStart = tailBlk * C;
+                if (tailBlk <= topK) {
+                    compactIdx[q * topK] = -2;
+                    for (int k = 1; k < topK; k++) compactIdx[q * topK + k] = -1;
+                    for (int t = 0; t <= qPos; t++) denseMask[q * seqKV + t] = 0.0f;
+                } else {
+                    // Pick topK distinct ascending blocks < tailBlk (varying slightly per q)
+                    int[] picked = new int[topK];
+                    picked[0] = 0;
+                    picked[1] = Math.min(tailBlk - 1, 1 + (q % 2));
+                    picked[2] = Math.min(tailBlk - 1, tailBlk / 2);
+                    picked[3] = tailBlk - 1;
+                    java.util.Arrays.sort(picked);
+                    // Deduplicate into strictly ascending list padded with -1
+                    int write = 0;
+                    for (int k = 0; k < topK; k++) {
+                        if (write == 0 || picked[k] != compactIdx[q * topK + write - 1]) {
+                            compactIdx[q * topK + write++] = picked[k];
+                        }
                     }
+                    while (write < topK) compactIdx[q * topK + write++] = -1;
+                    for (int k = 0; k < topK; k++) {
+                        int blk = compactIdx[q * topK + k];
+                        if (blk >= 0) {
+                            for (int t = blk * C; t < (blk + 1) * C && t <= qPos; t++) {
+                                denseMask[q * seqKV + t] = 0.0f;
+                            }
+                        }
+                    }
+                    for (int t = tailStart; t <= qPos; t++) denseMask[q * seqKV + t] = 0.0f;
+                }
+            }
+
+            try (INDArray q = Nd4j.createFromArray(qArr).reshape('c', B, seqQ, numQHeads, D).castTo(DataType.BFLOAT16);
+                 INDArray kCur = Nd4j.createFromArray(kCurArr).reshape('c', B, seqQ, numKvHeads, D).castTo(DataType.BFLOAT16);
+                 INDArray vCur = Nd4j.createFromArray(vCurArr).reshape('c', B, seqQ, numKvHeads, D).castTo(DataType.BFLOAT16);
+                 INDArray kCacheCompact = Nd4j.createFromArray(kCacheArr).reshape('c', B, seqKV, numKvHeads, D).castTo(DataType.BFLOAT16);
+                 INDArray vCacheCompact = Nd4j.createFromArray(vCacheArr).reshape('c', B, seqKV, numKvHeads, D).castTo(DataType.BFLOAT16);
+                 INDArray kCacheDense = kCacheCompact.dup('c');
+                 INDArray vCacheDense = vCacheCompact.dup('c');
+                 INDArray cachePos = Nd4j.scalar(DataType.INT64, (long) cachePosVal);
+                 INDArray emptyMask = Nd4j.empty(DataType.FLOAT);
+                 INDArray spIdx = Nd4j.createFromArray(compactIdx).reshape('c', B, seqQ, topK);
+                 INDArray dMask = Nd4j.createFromArray(denseMask).reshape('c', B, 1, seqQ, seqKV)) {
+
+                // Run dense reference (output-only DSP graph -> CUDA fusedGQADecodeCuda)
+                INDArray refOut = execDpaV2OutputOnly(q, vCur, kCur, kCacheDense, vCacheDense, cachePos, dMask, true, 0);
+
+                // Run compact QSA MultiQ MMA path (output-only DSP graph -> CUDA fusedGQADecodeMultiQMmaSplitKernel)
+                INDArray spOut = execDpaV2OutputOnly(q, vCur, kCur, kCacheCompact, vCacheCompact, cachePos, spIdx, true, C);
+                try {
+                    assertClose(refOut, spOut, 3e-2f,
+                            "Round 185b MultiQ MMA compact sparse parity seqQ=" + seqQ + " pos=" + cachePosVal);
+                    // Also verify direct Nd4j.exec (with scores/logits -> CUDA runHostRows host-position copy)
+                    if (seqQ == 8 && cachePosVal == 320) {
+                        try (INDArray kCacheScores = Nd4j.createFromArray(kCacheArr).reshape('c', B, seqKV, numKvHeads, D).castTo(DataType.BFLOAT16);
+                             INDArray vCacheScores = Nd4j.createFromArray(vCacheArr).reshape('c', B, seqKV, numKvHeads, D).castTo(DataType.BFLOAT16)) {
+                            org.nd4j.linalg.api.ops.DynamicCustomOp spScoresOp = org.nd4j.linalg.api.ops.DynamicCustomOp.builder("dot_product_attention_v2")
+                                    .addInputs(q, vCur, kCur, emptyMask, emptyMask, kCacheScores, vCacheScores, cachePos, spIdx)
+                                    .addFloatingPointArguments(scale, 0.0)
+                                    .addBooleanArguments(false, false, true)
+                                    .addIntegerArguments(0, 0, 0, C)
+                                    .build();
+                            INDArray[] spScoresOuts = Nd4j.exec(spScoresOp);
+                            try {
+                                assertClose(refOut, spScoresOuts[0], 3e-2f,
+                                        "Round 185b compact sparse with-scores host fallback parity seqQ=8 pos=320");
+                            } finally {
+                                for (INDArray a : spScoresOuts) {
+                                    if (a != null) a.close();
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    refOut.close();
+                    spOut.close();
                 }
             }
         }

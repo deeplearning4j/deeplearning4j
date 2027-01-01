@@ -5324,10 +5324,21 @@ void FlashAttentionHelper::forward4D(
     if (config.sparseBlockIndices != nullptr) reads.push_back(config.sparseBlockIndices);
     NDArray::preparePrimaryUse(writes, reads);
 #endif
+    const void* hostPosition = position;
+#if defined(SD_CUDA)
+    std::vector<LongType> hostPosBuf;
+    if (position != nullptr) {
+      const LongType stride = config.currentKvPositionBatchStride;
+      const LongType posCount = (stride > 0 && batch > 1) ? ((batch - 1) * stride + 1) : 1;
+      hostPosBuf.resize(static_cast<size_t>(posCount));
+      copyDeviceLongsToHostCuda(position, hostPosBuf.data(), posCount, context);
+      hostPosition = hostPosBuf.data();
+    }
+#endif
     // No bias: the bias dtype parameter is the query's (the kernel never reads it).
     const DataType biasType = bias != nullptr && !bias->isEmpty() ? bias->dataType() : qType;
     BUILD_DOUBLE_SELECTOR(qType, biasType, cpuDecode4D_,
-                          (q, k, v, out, scale, config.isCausal, bias, scores, logits, curK, curV, position,
+                          (q, k, v, out, scale, config.isCausal, bias, scores, logits, curK, curV, hostPosition,
                            config.windowSize, config.sparseBlockIndices, config.sparseBlockSize,
                            config.currentKvPositionBatchStride),
                           SD_FLOAT_TYPES, SD_FLOAT_TYPES);

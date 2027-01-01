@@ -413,9 +413,13 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                      mBase += static_cast<long long>(gridDim.y) * BM) {
                     const bool fullTile = (mBase + BM <= M);
                     const uint4* actU4Base = reinterpret_cast<const uint4*>(act + mBase * K);
-                    AccT acc[BM];
+                    AccT acc0[BM];
+                    AccT acc1[BM];
 #pragma unroll
-                    for (int mi = 0; mi < BM; ++mi) acc[mi] = static_cast<AccT>(0);
+                    for (int mi = 0; mi < BM; ++mi) {
+                        acc0[mi] = static_cast<AccT>(0);
+                        acc1[mi] = static_cast<AccT>(0);
+                    }
 
                     // Prologue: kick off first 272 B (17 uint4) Q8_0 weight fetch before loop
                     uint4 nextW;
@@ -423,7 +427,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                         nextW = __ldg(wRowU4 + laneId);
                     }
 
-                    auto accum4FromSmem = [&](const uint8_t* sRaw4, int u2Base) {
+                    auto accum4FromSmem = [&](const uint8_t* sRaw4, int u2Base, AccT (&targetAcc)[BM]) {
                         const uint8_t* blk = sRaw4 + blkInGrp * 34;
                         // 34 is even and sRaw4 is 16B-aligned -> blk is always 2B-aligned
                         __half dh;
@@ -438,10 +442,10 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                             const uint16_t hi = *reinterpret_cast<const uint16_t*>(qp + 2);
                             q4 = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
                         }
-                        const AccT w0 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 & 0xFFu)));
-                        const AccT w1 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 8) & 0xFFu)));
-                        const AccT w2 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 16) & 0xFFu)));
-                        const AccT w3 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 >> 24)));
+                        const AccT q0 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 & 0xFFu)));
+                        const AccT q1 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 8) & 0xFFu)));
+                        const AccT q2 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 16) & 0xFFu)));
+                        const AccT q3 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 >> 24)));
                         const int u2Idx = u2Base + grpU2;
 #pragma unroll
                         for (int mi = 0; mi < BM; ++mi) {
@@ -460,7 +464,8 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                                 a2 = static_cast<AccT>(f23.x);
                                 a3 = static_cast<AccT>(f23.y);
                             }
-                            acc[mi] += a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3;
+                            const AccT dot = a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3;
+                            targetAcc[mi] += d * dot;
                         }
                     };
 
@@ -490,8 +495,8 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
 
                         if (validN) {
                             const uint8_t* sRaw = reinterpret_cast<const uint8_t*>(sQ8Fast[warpId]);
-                            accum4FromSmem(sRaw,       0);
-                            accum4FromSmem(sRaw + 136, 32);
+                            accum4FromSmem(sRaw,       0,  acc0);
+                            accum4FromSmem(sRaw + 136, 32, acc1);
                         }
                         __syncthreads();
                     }
@@ -500,7 +505,7 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
 #pragma unroll
                         for (int mi = 0; mi < BM; ++mi) {
                             if (fullTile || mBase + mi < M) {
-                                const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                                const AccT sum = sd::device::warpReduceSum<AccT>(acc0[mi] + acc1[mi]);
                                 if (laneId == 0) {
                                     out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
                                 }
@@ -526,27 +531,30 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                  mBase += static_cast<long long>(gridDim.y) * BM) {
                 const ActT* actBase = act + mBase * K;
                 const bool fullTile = (mBase + BM <= M);
-                AccT acc[BM];
+                AccT acc0[BM];
+                AccT acc1[BM];
 #pragma unroll
                 for (int mi = 0; mi < BM; ++mi) {
-                    acc[mi] = static_cast<AccT>(0);
+                    acc0[mi] = static_cast<AccT>(0);
+                    acc1[mi] = static_cast<AccT>(0);
                 }
 
-                auto accum4SmemMulti = [&](const uint8_t* sRaw4, long long bBase) {
+                auto accum4SmemMulti = [&](const uint8_t* sRaw4, long long bBase, AccT (&targetAcc)[BM]) {
                     const uint8_t* blk = sRaw4 + blkInGrp * 34;
                     const AccT d = static_cast<AccT>(qmmReadSmemHalf(blk));
                     const uint32_t q4 = qmmReadSmemU32(blk + qsOff);
-                    const AccT w0 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 & 0xFFu)));
-                    const AccT w1 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 8) & 0xFFu)));
-                    const AccT w2 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 16) & 0xFFu)));
-                    const AccT w3 = d * static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 >> 24)));
+                    const AccT q0 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 & 0xFFu)));
+                    const AccT q1 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 8) & 0xFFu)));
+                    const AccT q2 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>((q4 >> 16) & 0xFFu)));
+                    const AccT q3 = static_cast<AccT>(static_cast<int>(static_cast<int8_t>(q4 >> 24)));
                     const long long kOff = bBase * 32 + elemOff;
                     if (fullTile) {
 #pragma unroll
                         for (int mi = 0; mi < BM; ++mi) {
                             AccT a0, a1, a2, a3;
                             qmmLoad4<ActT, AccT>(actBase + static_cast<long long>(mi) * K + kOff, rowsAligned, a0, a1, a2, a3);
-                            acc[mi] += a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3;
+                            const AccT dot = a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3;
+                            targetAcc[mi] += d * dot;
                         }
                     } else {
 #pragma unroll
@@ -554,7 +562,8 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                             if (mBase + mi < M) {
                                 AccT a0, a1, a2, a3;
                                 qmmLoad4<ActT, AccT>(actBase + static_cast<long long>(mi) * K + kOff, rowsAligned, a0, a1, a2, a3);
-                                acc[mi] += a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3;
+                                const AccT dot = a0 * q0 + a1 * q1 + a2 * q2 + a3 * q3;
+                                targetAcc[mi] += d * dot;
                             }
                         }
                     }
@@ -563,13 +572,13 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
                 long long b = 0;
                 for (; b + 7 < numBlocks; b += 8) {
                     const uint8_t* sRaw = qmmStageRawBytes(sQ8WarpBuf[warpId], wRow + b * 34, 272, laneId);
-                    accum4SmemMulti(sRaw,       b);
-                    accum4SmemMulti(sRaw + 136, b + 4);
+                    accum4SmemMulti(sRaw,       b,     acc0);
+                    accum4SmemMulti(sRaw + 136, b + 4, acc1);
                     __syncwarp();
                 }
                 if (b + 3 < numBlocks) {
                     const uint8_t* sRaw = qmmStageRawBytes(sQ8WarpBuf[warpId], wRow + b * 34, 136, laneId);
-                    accum4SmemMulti(sRaw, b);
+                    accum4SmemMulti(sRaw, b, acc0);
                     __syncwarp();
                     b += 4;
                 }
@@ -582,14 +591,14 @@ SD_KERNEL __launch_bounds__(WARPS_PER_BLOCK_QMM * 32, BM <= 1 ? 8 : 6) static vo
 #pragma unroll
                     for (int mi = 0; mi < BM; ++mi) {
                         if (fullTile || mBase + mi < M) {
-                            acc[mi] += static_cast<AccT>(actBase[static_cast<long long>(mi) * K + kIdx]) * w;
+                            acc0[mi] += static_cast<AccT>(actBase[static_cast<long long>(mi) * K + kIdx]) * w;
                         }
                     }
                 }
 #pragma unroll
                 for (int mi = 0; mi < BM; ++mi) {
                     if (fullTile || mBase + mi < M) {
-                        const AccT sum = sd::device::warpReduceSum<AccT>(acc[mi]);
+                        const AccT sum = sd::device::warpReduceSum<AccT>(acc0[mi] + acc1[mi]);
                         if (laneId == 0) {
                             out[(mBase + mi) * N + n] = static_cast<OutT>(sum);
                         }

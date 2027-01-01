@@ -1352,7 +1352,7 @@ void autoregressiveDecode(
         };
         REQUIRE_TRUE(validMtpExtIdx_cpu(config->mtpInputIdsExtIdx)
                          && validMtpExtIdx_cpu(config->mtpTargetHiddenExtIdx)
-                         && validMtpExtIdx_cpu(config->mtpCausalMaskExtIdx)
+                         && (config->mtpCausalMaskExtIdx == -1 || validMtpExtIdx_cpu(config->mtpCausalMaskExtIdx))
                          && (config->mtpPositionOffsetExtIdx == -1 || validMtpExtIdx_cpu(config->mtpPositionOffsetExtIdx))
                          && validMtpExtIdx_cpu(config->mtpCachePositionExtIdx)
                          && validMtpExtIdx_cpu(config->mtpKvInputExtIndices[0])
@@ -1365,7 +1365,9 @@ void autoregressiveDecode(
         }
         mtpExtInputsVec_cpu[config->mtpInputIdsExtIdx] = config->mtpInputIds;
         mtpExtInputsVec_cpu[config->mtpTargetHiddenExtIdx] = config->mtpTargetHidden;
-        mtpExtInputsVec_cpu[config->mtpCausalMaskExtIdx] = config->mtpCausalMask;
+        if (config->mtpCausalMaskExtIdx >= 0) {
+            mtpExtInputsVec_cpu[config->mtpCausalMaskExtIdx] = config->mtpCausalMask;
+        }
         if (config->mtpPositionOffsetExtIdx >= 0) {
             mtpExtInputsVec_cpu[config->mtpPositionOffsetExtIdx] = config->mtpPositionOffset;
         }
@@ -1376,11 +1378,15 @@ void autoregressiveDecode(
 
         mtpPlanOutputsVec_cpu.resize(mtpNumOutputs_cpu, nullptr);
         mtpPlanOutputs_cpu = mtpPlanOutputsVec_cpu.data();
-        mtpMaskLen_cpu = config->mtpCausalMask->sizeAt(-1);
+        mtpMaskLen_cpu = (config->mtpCausalMaskExtIdx >= 0 && config->mtpCausalMask != nullptr)
+            ? config->mtpCausalMask->sizeAt(-1)
+            : config->mtpKvBuffers[0]->sizeAt(1);
 
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpInputIdsExtIdx);
         mtpPlan_cpu->markExternalInputPlaceholder(config->mtpTargetHiddenExtIdx);
-        mtpPlan_cpu->markExternalInputPlaceholder(config->mtpCausalMaskExtIdx);
+        if (config->mtpCausalMaskExtIdx >= 0) {
+            mtpPlan_cpu->markExternalInputPlaceholder(config->mtpCausalMaskExtIdx);
+        }
         if (config->mtpPositionOffsetExtIdx >= 0) {
             mtpPlan_cpu->markExternalInputPlaceholder(config->mtpPositionOffsetExtIdx);
         }
@@ -1633,11 +1639,13 @@ void autoregressiveDecode(
         config->mtpInputIds->p(0, tokenId);
         config->mtpPositionOffset->p(0, predictorRow);
         config->mtpCachePosition->p(0, predictorRow);
-        NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
-        BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
-                              (config->mtpCausalMask->buffer(), predictorRow, mtpMaskLen_cpu),
-                              SD_FLOAT_TYPES);
-        NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+        if (config->mtpCausalMaskExtIdx >= 0) {
+            NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
+            BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
+                                  (config->mtpCausalMask->buffer(), predictorRow, mtpMaskLen_cpu),
+                                  SD_FLOAT_TYPES);
+            NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+        }
 
         if (p0RepairActive) {
             p0.predictorRepairForwards++;
@@ -3606,7 +3614,8 @@ void autoregressiveDecode(
                 // visible in a later predictor call.
                 const LongType retainedPredictorEnd_cpu =
                     currentPosition + static_cast<LongType>(specConsumed_cpu) - 1;
-                if (retainedPredictorEnd_cpu < mtpMaskLen_cpu) {
+                if ((config->mtpCausalMaskExtIdx >= 0 || config->mtpRepairCausalMaskExtIdx >= 0)
+                        && retainedPredictorEnd_cpu < mtpMaskLen_cpu) {
                     NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
                     BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), maskCausalRangeCpu,
                                           (config->mtpCausalMask->buffer(), retainedPredictorEnd_cpu,
@@ -3908,12 +3917,14 @@ void autoregressiveDecode(
                 } else {
                     config->mtpPositionOffset->p(0, currentPosition - 1);
                     config->mtpCachePosition->p(0, currentPosition - 1);
-                    NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
-                    BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
-                                          (config->mtpCausalMask->buffer(), currentPosition - 1,
-                                           mtpMaskLen_cpu),
-                                          SD_FLOAT_TYPES);
-                    NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+                    if (config->mtpCausalMaskExtIdx >= 0) {
+                        NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
+                        BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
+                                              (config->mtpCausalMask->buffer(), currentPosition - 1,
+                                               mtpMaskLen_cpu),
+                                              SD_FLOAT_TYPES);
+                        NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+                    }
                     p0MaintenanceActive = true;
                     (void)executeMtpCpu(config->mtpInputIds->e<LongType>(0), currentPosition,
                                         /*computeDraft=*/false);
@@ -3922,12 +3933,14 @@ void autoregressiveDecode(
 #else
                 config->mtpPositionOffset->p(0, currentPosition - 1);
                 config->mtpCachePosition->p(0, currentPosition - 1);
-                NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
-                BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
-                                      (config->mtpCausalMask->buffer(), currentPosition - 1,
-                                       mtpMaskLen_cpu),
-                                      SD_FLOAT_TYPES);
-                NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+                if (config->mtpCausalMaskExtIdx >= 0) {
+                    NDArray::preparePrimaryUse({config->mtpCausalMask}, {}, true);
+                    BUILD_SINGLE_SELECTOR(config->mtpCausalMask->dataType(), updateCausalMaskCpu,
+                                          (config->mtpCausalMask->buffer(), currentPosition - 1,
+                                           mtpMaskLen_cpu),
+                                          SD_FLOAT_TYPES);
+                    NDArray::registerPrimaryUse({config->mtpCausalMask}, {});
+                }
                 p0MaintenanceActive = true;
                 (void)executeMtpCpu(config->mtpInputIds->e<LongType>(0), currentPosition,
                                     /*computeDraft=*/false);
