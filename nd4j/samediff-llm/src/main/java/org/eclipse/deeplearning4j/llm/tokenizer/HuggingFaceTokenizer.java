@@ -233,9 +233,10 @@ public class HuggingFaceTokenizer implements Tokenizer {
 
         HuggingFaceTokenizer tokenizer = new HuggingFaceTokenizer(impl, config, tokenizerConfigJson, tokenizerJson);
         try {
+            Set<Integer> stopIds = new LinkedHashSet<>();
             File generationFile = new File(parentDir, GENERATION_CONFIG_FILE);
             if (generationFile.isFile()) {
-                JsonNode root = new ObjectMapper().readTree(Files.readString(generationFile.toPath()));
+                JsonNode root = JSON_MAPPER.readTree(Files.readString(generationFile.toPath()));
                 // Model-owned generation metadata fills missing roles only. It does not
                 // infer roles from token spellings or change the post-processor's BOS policy.
                 if (tokenizer.bosTokenId < 0) {
@@ -245,7 +246,6 @@ public class HuggingFaceTokenizer implements Tokenizer {
                     tokenizer.padTokenId = tokenizer.generationTokenId(root, "pad_token_id");
                 }
                 JsonNode eos = root.get("eos_token_id");
-                Set<Integer> ids = new LinkedHashSet<>();
                 if (eos != null && !eos.isNull()) {
                     Iterable<JsonNode> entries = eos.isArray() ? eos : Collections.singletonList(eos);
                     for (JsonNode entry : entries) {
@@ -253,15 +253,74 @@ public class HuggingFaceTokenizer implements Tokenizer {
                                 || tokenizer.getToken(entry.intValue()) == null) {
                             throw new IllegalArgumentException("Invalid generation EOS token ID: " + entry);
                         }
-                        ids.add(entry.intValue());
+                        stopIds.add(entry.intValue());
                     }
                 }
-                tokenizer.generationStopTokenIds = Collections.unmodifiableSet(ids);
             }
+            if (parentDir != null) {
+                addModelConfigEosTokenIds(new File(parentDir, "config.json"), tokenizer, stopIds);
+            }
+            if (tokenizerConfigJson != null && !tokenizerConfigJson.isBlank()) {
+                addTokenizerConfigEotTokenId(tokenizerConfigJson, tokenizer, stopIds);
+            }
+            tokenizer.generationStopTokenIds = Collections.unmodifiableSet(stopIds);
             return tokenizer;
         } catch (Exception e) {
             tokenizer.close();
             throw new TokenizerException("Could not load generation_config.json: " + e.getMessage(), e);
+        }
+    }
+
+    private static void addModelConfigEosTokenIds(
+            File configFile, HuggingFaceTokenizer tokenizer, Set<Integer> target) {
+        if (configFile == null || !configFile.isFile()) {
+            return;
+        }
+        try {
+            JsonNode root = JSON_MAPPER.readTree(Files.readString(configFile.toPath()));
+            collectValidEosNodeIds(root.get("eos_token_id"), tokenizer, target);
+            JsonNode textCfg = root.get("text_config");
+            if (textCfg != null && textCfg.isObject()) {
+                collectValidEosNodeIds(textCfg.get("eos_token_id"), tokenizer, target);
+            }
+        } catch (Exception ignored) {
+            // Optional model config metadata; ignore malformed/non-HF configs.
+        }
+    }
+
+    private static void collectValidEosNodeIds(
+            JsonNode eos, HuggingFaceTokenizer tokenizer, Set<Integer> target) {
+        if (eos == null || eos.isNull()) {
+            return;
+        }
+        Iterable<JsonNode> entries = eos.isArray() ? eos : Collections.singletonList(eos);
+        for (JsonNode entry : entries) {
+            if (entry != null && entry.isIntegralNumber() && entry.canConvertToInt()) {
+                int id = entry.intValue();
+                if (id >= 0 && tokenizer.getToken(id) != null) {
+                    target.add(id);
+                }
+            }
+        }
+    }
+
+    private static void addTokenizerConfigEotTokenId(
+            String tokenizerConfigJson, HuggingFaceTokenizer tokenizer, Set<Integer> target) {
+        try {
+            JsonNode root = JSON_MAPPER.readTree(tokenizerConfigJson);
+            JsonNode eot = root.get("eot_token");
+            if (eot == null || eot.isNull()) {
+                return;
+            }
+            String tokenText = eot.isTextual() ? eot.asText() : eot.path("content").asText(null);
+            if (tokenText != null && !tokenText.isEmpty()) {
+                Integer id = tokenizer.getTokenId(tokenText);
+                if (id != null && id >= 0) {
+                    target.add(id);
+                }
+            }
+        } catch (Exception ignored) {
+            // Optional eot_token metadata; ignore if absent or unstructured.
         }
     }
 

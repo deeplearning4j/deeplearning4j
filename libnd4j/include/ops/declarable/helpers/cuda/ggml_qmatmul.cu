@@ -7342,13 +7342,19 @@ static NDArray* qmatmulDenseTarget(NDArray* output) {
 // - NT = 1 for 2 <= M <= 8, NT = 2 for 9 <= M <= 16 (16 activation columns).
 // - Weight row n0=groupId and n1=groupId+8 match D fragment ownership directly (zero scale shuffles).
 // - Bank-conflict-free split SMEM (actHi0/actHi1 [4][16][4]) for 128-element K super-tiles.
-// - Mode ND4J_GGML_QMATMUL_INT8_MMVQ: 1 (default: 15-bit residual exact INT8 MMA),
-//   2/fast (1-pass 8-bit activation MMA), 0 (disable).
+// - Mode ND4J_GGML_QMATMUL_INT8_MMVQ:
+//   unset/auto (-1): 15-bit residual INT8 MMA for formats without dedicated LDG.128 SMEM-staged
+//     multi-row Warp/SplitK kernels (IQ1/IQ2/IQ3/IQ4_NL/TQ/Q4_1/Q5_0/Q5_1/Q8_1), while keeping
+//     Q8_0/Q4_K/Q5_K/Q6_K/Q4_0/IQ4_XS/Q3_K/Q2_K/Q8_K on their dedicated Warp/SplitK/cuBLAS paths
+//     (measured 4.40x faster on Q8_0 MTP-4 verify on Spark GB10: 77.5 ms -> 17.6 ms, +44.7% tok/s).
+//   1: force 15-bit residual exact INT8 MMA on all formats 0..22.
+//   2/fast: force 1-pass 8-bit activation MMA on all formats 0..22.
+//   0: disable.
 
 static int qmmInt8MmaMmvqMode() {
     static const int mode = []() {
         const char* v = std::getenv("ND4J_GGML_QMATMUL_INT8_MMVQ");
-        if (v == nullptr || v[0] == '\0') return 1;
+        if (v == nullptr || v[0] == '\0') return -1;
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') {
             if (v[0] == 'f' || v[0] == 'F') {
                 // "fast" -> mode 2, "false" -> mode 0
@@ -7360,6 +7366,23 @@ static int qmmInt8MmaMmvqMode() {
         return 1;
     }();
     return mode;
+}
+
+static bool qmmHasDedicatedMultiRowWarpKernel(int quantType) {
+    switch (quantType) {
+        case GGML_QUANT_Q4_0:
+        case GGML_QUANT_Q8_0:
+        case GGML_QUANT_Q2_K:
+        case GGML_QUANT_Q3_K:
+        case GGML_QUANT_Q4_K:
+        case GGML_QUANT_Q5_K:
+        case GGML_QUANT_Q6_K:
+        case GGML_QUANT_Q8_K:
+        case GGML_QUANT_IQ4_XS:
+            return true;
+        default:
+            return false;
+    }
 }
 
 static void qmmDeviceSmVersion(int device, int& major, int& minor) {
@@ -8140,6 +8163,7 @@ static bool tryLaunchQMatMulInt8MmaMmvq(
 
     const int mode = qmmInt8MmaMmvqMode();
     if (mode == 0) return false;
+    if (mode < 0 && qmmHasDedicatedMultiRowWarpKernel(quantType)) return false;
     if (M < 2 || M > 16 || N <= 0 || K < 32 || (K & 31) != 0) return false;
     if (quantType < 0 || quantType > 22) return false;
     if (zluda::isZludaRuntimeAvailable()) return false;

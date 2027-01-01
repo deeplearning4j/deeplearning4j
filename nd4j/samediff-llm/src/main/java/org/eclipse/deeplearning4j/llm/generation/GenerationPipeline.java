@@ -411,12 +411,31 @@ public class GenerationPipeline implements AutoCloseable {
             DataType kvDtype) {
         Objects.requireNonNull(batchConfig, "batchConfig");
         Objects.requireNonNull(stepBackend, "stepBackend");
-        Set<Integer> stops = new LinkedHashSet<>();
-        if (config != null && config.getAdditionalStopTokenIds() != null) {
-            stops.addAll(config.getAdditionalStopTokenIds());
+        int eosTokenId = resolveEosTokenId(getSamplingConfig());
+        Set<Integer> chatStops = Collections.emptySet();
+        if (tokenizer != null && (config == null || config.isInheritChatTemplateStopTokenIds())) {
+            String activeTemplateText = effectiveChatTemplateText();
+            if (activeTemplateText != null && !activeTemplateText.isBlank()) {
+                chatStops = tokenizer.getChatTemplateStopTokenIds(activeTemplateText);
+            }
         }
-        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
-            stops.add(tokenizer.getEosTokenId());
+        Set<Integer> stops = config != null && tokenizer != null
+                ? buildStopTokenIds(eosTokenId, config, modelMetadata, tokenizer, chatStops)
+                : new LinkedHashSet<>();
+        if (stops.isEmpty()) {
+            if (eosTokenId >= 0) {
+                stops.add(eosTokenId);
+            }
+            if (config != null && config.getAdditionalStopTokenIds() != null) {
+                stops.addAll(config.getAdditionalStopTokenIds());
+            }
+            if (modelMetadata != null && modelMetadata.getStopTokenIds() != null) {
+                stops.addAll(modelMetadata.getStopTokenIds());
+            }
+            if (tokenizer != null) {
+                stops.addAll(tokenizer.getGenerationStopTokenIds());
+            }
+            stops.addAll(chatStops);
         }
         return new ContinuousBatchEngine(
                 batchConfig,

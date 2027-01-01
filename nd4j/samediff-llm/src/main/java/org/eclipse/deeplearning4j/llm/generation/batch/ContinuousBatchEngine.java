@@ -1637,10 +1637,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         int requestId = scheduler.submit(
                 promptTokenIds, maxNewTokens,
                 resolvedOpts.getPriority(), resolvedOpts.getDeadlineEpochMs(), resolvedOpts.getAdapterId());
-        Set<Integer> stops = new HashSet<>(defaultStopTokenIds);
-        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
-            stops.add(tokenizer.getEosTokenId());
-        }
+        Set<Integer> stops = resolveRequestStopTokenIds(sampling, resolvedOpts);
         RequestMeta meta = new RequestMeta(
                 requestId, promptTokenIds, maxNewTokens, sampling, stops, tokenCallback, resolvedOpts);
         requestMetas.put(requestId, meta);
@@ -1674,10 +1671,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         int[] placeholderIds = new int[seqLen];
         int requestId = scheduler.submit(placeholderIds, maxNewTokens,
                 resolvedOpts.getPriority(), resolvedOpts.getDeadlineEpochMs(), resolvedOpts.getAdapterId());
-        Set<Integer> stops = new HashSet<>(defaultStopTokenIds);
-        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
-            stops.add(tokenizer.getEosTokenId());
-        }
+        Set<Integer> stops = resolveRequestStopTokenIds(sampling, resolvedOpts);
         RequestMeta meta = new RequestMeta(
                 requestId, placeholderIds, maxNewTokens, sampling, stops, tokenCallback, resolvedOpts);
         meta.multimodalEmbeddings = inputsEmbeds.dup('c');
@@ -1726,6 +1720,74 @@ public class ContinuousBatchEngine implements AutoCloseable {
         }
         meta.cancelled = true;
         return true;
+    }
+
+    /**
+     * Resolve all model-owned and request-owned terminal stop token IDs for a submitted request:
+     * engine defaults, model metadata stop IDs, tokenizer generation stop IDs (including
+     * {@code generation_config.json} / {@code config.json} EOS arrays and {@code eot_token}),
+     * explicit sampling EOS, and per-request stop token IDs (e.g. chat-template turn stop tokens).
+     */
+    private Set<Integer> resolveRequestStopTokenIds(SamplingConfig sampling, BatchRequestOptions options) {
+        Set<Integer> stops = new HashSet<>(defaultStopTokenIds);
+        if (modelMetadata != null && modelMetadata.getStopTokenIds() != null) {
+            stops.addAll(modelMetadata.getStopTokenIds());
+        }
+        if (tokenizer != null) {
+            if (tokenizer.getEosTokenId() >= 0) {
+                stops.add(tokenizer.getEosTokenId());
+            }
+            Set<Integer> generationStops = tokenizer.getGenerationStopTokenIds();
+            if (generationStops != null) {
+                stops.addAll(generationStops);
+            }
+        }
+        if (sampling != null && sampling.getEosTokenId() >= 0) {
+            stops.add(sampling.getEosTokenId());
+        }
+        if (options != null && options.getStopTokenIds() != null) {
+            stops.addAll(options.getStopTokenIds());
+        }
+        return stops;
+    }
+
+    /**
+     * Abort every active and waiting request after a tick failure, releasing scheduler slots
+     * and failing all pending futures so {@code scheduler.hasWork()} immediately returns {@code false}.
+     */
+    public void abortAllPendingAndActive(Throwable failure) {
+        Throwable cause = failure != null
+                ? failure
+                : new IllegalStateException("ContinuousBatchEngine aborted active batch");
+        List<Integer> releasedSlots = scheduler.clearAll();
+        for (int slotIdx : releasedSlots) {
+            try {
+                for (PagedKVCache cache : layerCaches) {
+                    if (cache != null) {
+                        cache.freeSequence(slotIdx);
+                    }
+                }
+            } catch (Throwable ignored) {
+                // Best-effort KV release when device context may already be faulted.
+            }
+            try {
+                backend.onSlotReleased(slotIdx);
+            } catch (Throwable ignored) {
+                // Best-effort backend slot cleanup.
+            }
+        }
+        slotMetas.clear();
+        for (RequestMeta meta : requestMetas.values()) {
+            try {
+                discardHostSwappedBlocks(meta);
+            } catch (Throwable ignored) {
+                // Best-effort swap block cleanup.
+            }
+            if (!meta.future.isDone()) {
+                meta.future.completeExceptionally(cause);
+            }
+        }
+        requestMetas.clear();
     }
 
     /**
@@ -2564,10 +2626,7 @@ public class ContinuousBatchEngine implements AutoCloseable {
         int requestId = scheduler.submit(
                 envelope.getPromptTokenIds(), maxNewTokens,
                 resolvedOpts.getPriority(), resolvedOpts.getDeadlineEpochMs(), resolvedOpts.getAdapterId());
-        Set<Integer> stops = new HashSet<>(defaultStopTokenIds);
-        if (tokenizer != null && tokenizer.getEosTokenId() >= 0) {
-            stops.add(tokenizer.getEosTokenId());
-        }
+        Set<Integer> stops = resolveRequestStopTokenIds(sampling, resolvedOpts);
         RequestMeta meta = new RequestMeta(
                 requestId, envelope.getPromptTokenIds(), maxNewTokens,
                 sampling != null ? sampling : SamplingConfig.greedy(),

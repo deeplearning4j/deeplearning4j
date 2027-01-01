@@ -331,6 +331,26 @@ public class ContinuousBatchScheduler {
     }
 
     /**
+     * Drain all active slots and waiting requests after an unrecoverable tick failure so
+     * {@link #hasWork()} immediately returns {@code false}.
+     *
+     * @return every active slot index that was released
+     */
+    public List<Integer> clearAll() {
+        List<Integer> releasedSlots = new ArrayList<>();
+        for (int i = 0; i < maxBatchSize; i++) {
+            if (slotStates[i] != SlotState.FREE || slots[i] != null) {
+                slots[i] = null;
+                slotStates[i] = SlotState.FREE;
+                freeSlots.offer(i);
+                releasedSlots.add(i);
+            }
+        }
+        waitingQueue.clear();
+        return releasedSlots;
+    }
+
+    /**
      * Assign waiting requests to free slots.
      *
      * @return list of newly assigned slots (for prefill processing)

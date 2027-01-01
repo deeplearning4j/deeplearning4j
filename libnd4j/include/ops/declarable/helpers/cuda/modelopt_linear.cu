@@ -1407,26 +1407,30 @@ static bool modelOptLinearDequantLt(LaunchContext* context, NDArray* x, NDArray*
 // the K-loop (amortized across 4 M-tiles per warp = 1 weight dequant per mma.m16n8k16), and accumulating
 // in FP32 with exact ADR 0122 arithmetic. Zero scratch slab, zero dynamic allocation, capture-safe.
 
-// Wave 26 measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
+// Wave 26 / Spark GB10 measured routing (RTX 4090 sm_89 + DGX Spark GB10 sm_121):
 //   - ModelOptFp8WeightOnly: fused-prefill-mma beats dequant-cublaslt by +16.5% (4090) and +30.7% (GB10, -112.6 ms/chunk),
 //     so it is enabled by default on sm_80+.
-//   - ModelOptNvfp4: plain sm_121 targets without the 'a'/'f' suffix do not expose PTX cvt.rn.f16x2.e2m1x2, so NVFP4
-//     defaults to dequant-cublaslt (opt-in via ND4J_MODELOPT_FUSED_PREFILL=all|nvfp4; override off via =0|fp8).
+//   - ModelOptNvfp4: on Blackwell (sm_120/sm_121, prop.major >= 12) fused-prefill-mma eliminates the ~178 MB/op
+//     dequant workspace round-trip and measured +32.0% @ pp2048, +7.8% @ pp4096, +2.5% @ pp8192 and -40.5% short-prompt
+//     TTFT on DGX Spark GB10 with zero decode regression, so it defaults ON for prop.major >= 12 while staying
+//     FP8-WO-only on sm_89/pre-Blackwell. Explicit overrides via ND4J_MODELOPT_FUSED_PREFILL=0|fp8|nvfp4|all still win.
 template <typename Format>
 static bool modelOptFusedPrefillEnabledFor(const cudaDeviceProp& prop) {
-  (void)prop;
   static const int mode = []() {
     const char* env = std::getenv("ND4J_MODELOPT_FUSED_PREFILL");
-    if (env == nullptr || env[0] == '\0') return 1;  // 1 = FP8-WO only (default)
-    if (env[0] == '0' && env[1] == '\0') return 0;   // 0 = disabled
-    if (std::strcmp(env, "fp8") == 0) return 1;      // 1 = FP8-WO only
+    if (env == nullptr || env[0] == '\0') return -1;  // -1 = auto (FP8-WO everywhere + NVFP4 on Blackwell sm_120+)
+    if (env[0] == '0' && env[1] == '\0') return 0;    // 0 = disabled
+    if (std::strcmp(env, "fp8") == 0) return 1;       // 1 = FP8-WO only
     if (std::strcmp(env, "all") == 0 || std::strcmp(env, "nvfp4") == 0) return 2;  // 2 = FP8-WO + NVFP4
-    return 1;
+    return -1;
   }();
   if constexpr (std::is_same<Format, ModelOptNvfp4>::value) {
+    if (mode < 0) {
+      return prop.major >= 12;
+    }
     return mode == 2;
   }
-  return mode >= 1;
+  return mode != 0;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800

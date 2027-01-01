@@ -27,6 +27,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -54,6 +55,10 @@ public final class BatchRequestOptions {
     /** Optional text stop sequences enforced with streaming suffix holdback. */
     @Builder.Default
     private final List<String> stopSequences = Collections.emptyList();
+
+    /** Optional per-request terminal stop token IDs merged with engine defaults. */
+    @Builder.Default
+    private final Set<Integer> stopTokenIds = Collections.emptySet();
 
     /** Optional incremental grammar/JSON/tool constraint applied per decode step. */
     private final TextConstraint textConstraint;

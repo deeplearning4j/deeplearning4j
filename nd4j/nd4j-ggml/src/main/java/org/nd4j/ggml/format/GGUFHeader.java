@@ -130,6 +130,7 @@ public class GGUFHeader {
     public static final String KEY_TOKENIZER_TOKEN_TYPE = "tokenizer.ggml.token_type";
     public static final String KEY_TOKENIZER_BOS_ID = "tokenizer.ggml.bos_token_id";
     public static final String KEY_TOKENIZER_EOS_ID = "tokenizer.ggml.eos_token_id";
+    public static final String KEY_TOKENIZER_EOT_ID = "tokenizer.ggml.eot_token_id";
     public static final String KEY_TOKENIZER_PAD_ID = "tokenizer.ggml.padding_token_id";
     public static final String KEY_TOKENIZER_CHAT_TEMPLATE = "tokenizer.chat_template";
     public static final String KEY_TOKENIZER_ADD_BOS_TOKEN = "tokenizer.ggml.add_bos_token";
@@ -428,6 +429,13 @@ public class GGUFHeader {
      */
     public int getEosTokenId() {
         return getMetadataInt(KEY_TOKENIZER_EOS_ID, -1);
+    }
+
+    /**
+     * Get the EOT (end of turn) token ID declared by the model metadata, or {@code -1} if absent.
+     */
+    public int getEotTokenId() {
+        return getMetadataInt(KEY_TOKENIZER_EOT_ID, -1);
     }
 
     /**

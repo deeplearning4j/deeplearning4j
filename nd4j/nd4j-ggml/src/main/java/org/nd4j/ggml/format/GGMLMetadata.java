@@ -964,6 +964,8 @@ public class GGMLMetadata {
         private int[] tokenTypes;
         private int bosTokenId;
         private int eosTokenId;
+        @Builder.Default
+        private int eotTokenId = -1;
         private int padTokenId;
         private int unkTokenId;
         /** Jinja2 chat template from GGUF metadata (null if not present) */
@@ -981,6 +983,7 @@ public class GGMLMetadata {
                     .tokens(header.getTokens())
                     .bosTokenId(header.getBosTokenId())
                     .eosTokenId(header.getEosTokenId())
+                    .eotTokenId(header.getEotTokenId())
                     .padTokenId(header.getPadTokenId())
                     .chatTemplate(header.getChatTemplate())
                     .addBosToken(header.getAddBosToken())
