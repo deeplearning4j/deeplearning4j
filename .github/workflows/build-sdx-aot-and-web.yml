@@ -93,13 +93,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp -Ptokenizers-native,sdx,sdx-native \
-            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx,nd4j/nd4j-tokenizers/tokenizers-native \
-            -am install -DskipTests -Dmaven.javadoc.skip=true \
-            -Dlibtokenizers.cpu.compile.skip=true \
-            -Djavacpp.compiler.skip=true
-          # Pure-Java unit tests do not load native shared libraries; satisfy the
-          # backend + platform-classifier coordinates declared for GraalVM AOT packaging.
+          # Pure-Java unit tests do not load native shared libraries; pre-install
+          # empty stub jars for the backend + platform-classifier coordinates
+          # declared in test/AOT packaging scopes before building the Java reactor.
           STUB_JAR="${RUNNER_TEMP}/empty-native-stub.jar"
           mkdir -p "${RUNNER_TEMP}/stub"
           jar cf "${STUB_JAR}" -C "${RUNNER_TEMP}/stub" .
@@ -109,6 +105,11 @@ jobs:
           mvn -B -ntp install:install-file -Dfile="${STUB_JAR}" \
             -DgroupId=org.eclipse.deeplearning4j -DartifactId=nd4j-native \
             -Dversion=1.0.0-SNAPSHOT -Dpackaging=jar -Dclassifier=linux-x86_64
+          mvn -B -ntp -Ptokenizers-native,sdx,sdx-native \
+            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx,nd4j/nd4j-tokenizers/tokenizers-native \
+            -am install -DskipTests -Dmaven.test.skip=true -Dmaven.javadoc.skip=true \
+            -Dlibtokenizers.cpu.compile.skip=true \
+            -Djavacpp.compiler.skip=true
           mvn -B -ntp install:install-file -Dfile="${STUB_JAR}" \
             -DgroupId=org.eclipse.deeplearning4j -DartifactId=tokenizers-native \
             -Dversion=1.0.0-SNAPSHOT -Dpackaging=jar -Dclassifier=linux-x86_64
