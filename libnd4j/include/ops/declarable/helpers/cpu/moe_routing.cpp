@@ -1369,30 +1369,251 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
         return;
     }
 
+    // 2a. Packed-INT8 fast path with exact pigeonhole BlockAmax-Skip pruning (arXiv:2612.50314):
+    //     Reads directly from packed [B, Tk, Didx + 4] bytes (zero full-cache FP32 dequant allocation),
+    //     seeds tau_lower from sink + tail rows, and skips any mid-context row whose exact upper bound
+    //     cm_k + kScale_k * C_q < tau_lower (touching only the 4-byte kScale). Parallelizes across
+    //     mid-context chunks when totalQ == 1 (decode) and across queries when totalQ > 1 (prefill).
+    if (packedInt8Cache) {
+        const uint8_t* kOutBytes = static_cast<const uint8_t*>(kOutBuf);
+        const bool qIsF32 = (qDt == DataType::FLOAT32);
+        const float* qF32All = qIsF32 ? static_cast<const float*>(qBuf) : nullptr;
+
+        auto scoreInt8RowCpu = [](const float* qRowPtr, const float* wRowPtr,
+                                  const int8_t* kRowQ, float kScale,
+                                  LongType Hidx, LongType Didx, float cm) -> float {
+            float kStack[256];
+            std::vector<float> kHeap;
+            float* kTmp = kStack;
+            if (Didx > 256) {
+                kHeap.resize(static_cast<size_t>(Didx));
+                kTmp = kHeap.data();
+            }
+            for (LongType d = 0; d < Didx; ++d) {
+                kTmp[d] = static_cast<float>(kRowQ[d]);
+            }
+            float s = cm;
+            LongType h = 0;
+            for (; h + 4 <= Hidx; h += 4) {
+                float dots[4];
+                dsaDotF32x4_(kTmp,
+                             qRowPtr + (h + 0) * Didx,
+                             qRowPtr + (h + 1) * Didx,
+                             qRowPtr + (h + 2) * Didx,
+                             qRowPtr + (h + 3) * Didx,
+                             Didx, dots);
+                dots[0] *= kScale;
+                dots[1] *= kScale;
+                dots[2] *= kScale;
+                dots[3] *= kScale;
+                if (dots[0] > 0.0f) s += wRowPtr[h + 0] * dots[0];
+                if (dots[1] > 0.0f) s += wRowPtr[h + 1] * dots[1];
+                if (dots[2] > 0.0f) s += wRowPtr[h + 2] * dots[2];
+                if (dots[3] > 0.0f) s += wRowPtr[h + 3] * dots[3];
+            }
+            for (; h < Hidx; ++h) {
+                float dot = dsaDotF32_(kTmp, qRowPtr + h * Didx, Didx) * kScale;
+                if (dot > 0.0f) s += wRowPtr[h] * dot;
+            }
+            return s;
+        };
+
+        auto processQueryInt8 = [&](LongType bq, bool allowInnerParallel) {
+            const LongType b = bq / Tq;
+            const LongType q = bq % Tq;
+            const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
+            const float* maskRow = maskBuf + mBase;
+            float* outRow = effOutBuf + bq * Tk;
+
+            std::vector<LongType> validKeys;
+            validKeys.reserve(static_cast<size_t>(Tk));
+            for (LongType k = 0; k < Tk; ++k) {
+                if (maskRow[k] > -1.0e4f) {
+                    validKeys.push_back(k);
+                }
+            }
+            const LongType nValid = static_cast<LongType>(validKeys.size());
+            if (nValid <= static_cast<LongType>(topK)) {
+                for (LongType k = 0; k < Tk; ++k) {
+                    const float cm = maskRow[k];
+                    outRow[k] = (cm > -1.0e4f) ? cm : maskFill;
+                }
+                return;
+            }
+
+            std::vector<float> wRow(static_cast<size_t>(Hidx));
+            const LongType wBase = bq * Hidx;
+            for (LongType h = 0; h < Hidx; ++h) {
+                wRow[static_cast<size_t>(h)] = moeCpuReadF(wBuf, wDt, wBase + h) * wScale;
+            }
+            std::vector<float> qRowBuf;
+            const float* qRowPtr = nullptr;
+            if (qIsF32) {
+                qRowPtr = qF32All + bq * Hidx * Didx;
+            } else {
+                qRowBuf.resize(static_cast<size_t>(Hidx * Didx));
+                const LongType qBase = bq * Hidx * Didx;
+                for (LongType i = 0; i < Hidx * Didx; ++i) {
+                    qRowBuf[static_cast<size_t>(i)] = moeCpuReadF(qBuf, qDt, qBase + i);
+                }
+                qRowPtr = qRowBuf.data();
+            }
+
+            // Precompute exact query upper-bound multiplier C_q in double precision.
+            double cQuerySum = 0.0;
+            for (LongType h = 0; h < Hidx; ++h) {
+                const float wh = wRow[static_cast<size_t>(h)];
+                if (wh > 0.0f) {
+                    const float* qh = qRowPtr + h * Didx;
+                    double l1 = 0.0;
+                    for (LongType d = 0; d < Didx; ++d) {
+                        l1 += static_cast<double>(std::fabs(qh[d]));
+                    }
+                    cQuerySum += static_cast<double>(wh) * l1;
+                }
+            }
+            const float cQuery = static_cast<float>(cQuerySum * 128.0 * 1.0001);
+            const bool cQueryValid = std::isfinite(cQuery) && cQuery >= 0.0f;
+
+            const uint8_t* kBatchBytes = kOutBytes + b * Tk * packedRowBytes;
+            const float negInf = -std::numeric_limits<float>::infinity();
+            std::vector<float> scores(static_cast<size_t>(Tk), negInf);
+
+            // Seed min-heap from sink + recent tail keys (guaranteed >= topK valid keys).
+            const LongType tailTarget = std::max<LongType>(2LL * static_cast<LongType>(topK), 256LL);
+            const LongType tailCount = std::min<LongType>(nValid, tailTarget);
+            const LongType tailBegin = nValid - tailCount;
+            const LongType sinkCount = std::min<LongType>(32LL, tailBegin);
+
+            std::vector<float> topHeap;
+            topHeap.reserve(static_cast<size_t>(topK));
+            auto heapGreater = [](float a, float bVal) { return a > bVal; };
+
+            auto evalAndInsertSeed = [&](LongType idxInValid) {
+                const LongType k = validKeys[static_cast<size_t>(idxInValid)];
+                const uint8_t* kRowBytes = kBatchBytes + k * packedRowBytes;
+                float kScale = 0.0f;
+                std::memcpy(&kScale, kRowBytes + Didx, sizeof(float));
+                const float s = scoreInt8RowCpu(
+                    qRowPtr, wRow.data(), reinterpret_cast<const int8_t*>(kRowBytes),
+                    kScale, Hidx, Didx, maskRow[k]);
+                scores[static_cast<size_t>(k)] = s;
+                if (static_cast<int>(topHeap.size()) < topK) {
+                    topHeap.push_back(s);
+                    if (static_cast<int>(topHeap.size()) == topK) {
+                        std::make_heap(topHeap.begin(), topHeap.end(), heapGreater);
+                    }
+                } else if (s > topHeap.front()) {
+                    std::pop_heap(topHeap.begin(), topHeap.end(), heapGreater);
+                    topHeap.back() = s;
+                    std::push_heap(topHeap.begin(), topHeap.end(), heapGreater);
+                }
+            };
+
+            for (LongType i = 0; i < sinkCount; ++i) evalAndInsertSeed(i);
+            for (LongType i = tailBegin; i < nValid; ++i) evalAndInsertSeed(i);
+
+            const LongType midCount = tailBegin - sinkCount;
+            if (midCount > 0) {
+                const float seedTau = (static_cast<int>(topHeap.size()) == topK) ? topHeap.front() : negInf;
+                const bool seedCanPrune = cQueryValid && std::isfinite(seedTau) && seedTau > -1.0e30f;
+
+                if (allowInnerParallel && midCount >= 1024) {
+                    constexpr LongType kChunk = 256;
+                    const LongType numChunks = (midCount + kChunk - 1) / kChunk;
+                    moeRunSpinOrParallel_(numChunks, midCount * Hidx * Didx, [&](LongType cStart, LongType cStop) {
+                        for (LongType ci = cStart; ci < cStop; ++ci) {
+                            const LongType i0 = sinkCount + ci * kChunk;
+                            const LongType i1 = std::min<LongType>(tailBegin, i0 + kChunk);
+                            for (LongType i = i0; i < i1; ++i) {
+                                const LongType k = validKeys[static_cast<size_t>(i)];
+                                const float cm = maskRow[k];
+                                const uint8_t* kRowBytes = kBatchBytes + k * packedRowBytes;
+                                float kScale = 0.0f;
+                                std::memcpy(&kScale, kRowBytes + Didx, sizeof(float));
+                                if (seedCanPrune && kScale >= 0.0f && std::isfinite(kScale) &&
+                                    std::isfinite(cm) && (cm + kScale * cQuery) < seedTau) {
+                                    continue;
+                                }
+                                scores[static_cast<size_t>(k)] = scoreInt8RowCpu(
+                                    qRowPtr, wRow.data(), reinterpret_cast<const int8_t*>(kRowBytes),
+                                    kScale, Hidx, Didx, cm);
+                            }
+                        }
+                    });
+                } else {
+                    float curTau = seedTau;
+                    bool curCanPrune = seedCanPrune;
+                    for (LongType i = sinkCount; i < tailBegin; ++i) {
+                        const LongType k = validKeys[static_cast<size_t>(i)];
+                        const float cm = maskRow[k];
+                        const uint8_t* kRowBytes = kBatchBytes + k * packedRowBytes;
+                        float kScale = 0.0f;
+                        std::memcpy(&kScale, kRowBytes + Didx, sizeof(float));
+                        if (curCanPrune && kScale >= 0.0f && std::isfinite(kScale) &&
+                            std::isfinite(cm) && (cm + kScale * cQuery) < curTau) {
+                            continue;
+                        }
+                        const float s = scoreInt8RowCpu(
+                            qRowPtr, wRow.data(), reinterpret_cast<const int8_t*>(kRowBytes),
+                            kScale, Hidx, Didx, cm);
+                        scores[static_cast<size_t>(k)] = s;
+                        if (s > curTau && static_cast<int>(topHeap.size()) == topK) {
+                            std::pop_heap(topHeap.begin(), topHeap.end(), heapGreater);
+                            topHeap.back() = s;
+                            std::push_heap(topHeap.begin(), topHeap.end(), heapGreater);
+                            curTau = topHeap.front();
+                            curCanPrune = cQueryValid && std::isfinite(curTau) && curTau > -1.0e30f;
+                        }
+                    }
+                }
+            }
+
+            // Collect all unpruned valid scores (guaranteed to contain every true top-K key and all ties).
+            std::vector<float> survivingScores;
+            survivingScores.reserve(static_cast<size_t>(nValid));
+            for (LongType i = 0; i < nValid; ++i) {
+                const float s = scores[static_cast<size_t>(validKeys[static_cast<size_t>(i)])];
+                if (s != negInf) {
+                    survivingScores.push_back(s);
+                }
+            }
+            if (static_cast<int>(survivingScores.size()) <= topK) {
+                for (LongType k = 0; k < Tk; ++k) {
+                    const float cm = maskRow[k];
+                    outRow[k] = (cm > -1.0e4f && scores[static_cast<size_t>(k)] != negInf) ? cm : maskFill;
+                }
+            } else {
+                std::nth_element(survivingScores.begin(), survivingScores.begin() + (topK - 1),
+                                 survivingScores.end(), std::greater<float>());
+                const float kthVal = survivingScores[static_cast<size_t>(topK - 1)];
+                for (LongType k = 0; k < Tk; ++k) {
+                    const float cm = maskRow[k];
+                    outRow[k] = (cm > -1.0e4f && scores[static_cast<size_t>(k)] >= kthVal) ? cm : maskFill;
+                }
+            }
+        };
+
+        if (totalQ == 1) {
+            processQueryInt8(0, true);
+        } else {
+            moeRunSpinOrParallel_(totalQ, totalQ * Tk * Hidx * Didx, [&](LongType start, LongType stop) {
+                for (LongType bq = start; bq < stop; ++bq) {
+                    processQueryInt8(bq, false);
+                }
+            });
+        }
+
+        NDArray::registerPrimaryUse({qsaKCacheOut, effectiveMask},
+                                    {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
+        return;
+    }
+
     // Pack K cache once per batch into contiguous FP32 [B, Tk, Didx] (zero-copy when already F32).
-    // Preserves packedInt8Cache semantics (quantized int8 values + separate per-row kScale).
     std::vector<float> kPackedBuf;
     std::vector<float> kScalesBuf;
     const float* kPackedPtr = nullptr;
-    if (packedInt8Cache) {
-        kPackedBuf.resize(static_cast<size_t>(B * Tk * Didx));
-        kScalesBuf.resize(static_cast<size_t>(B * Tk));
-        const uint8_t* kOutBytes = static_cast<const uint8_t*>(kOutBuf);
-        moeRunSpinOrParallel_(B * Tk, B * Tk * Didx, [&](LongType start, LongType stop) {
-            for (LongType bk = start; bk < stop; ++bk) {
-                const uint8_t* kRowBytes = kOutBytes + bk * packedRowBytes;
-                const int8_t* kRowQ = reinterpret_cast<const int8_t*>(kRowBytes);
-                float kScale = 0.0f;
-                std::memcpy(&kScale, kRowBytes + Didx, sizeof(float));
-                kScalesBuf[static_cast<size_t>(bk)] = kScale;
-                float* dst = kPackedBuf.data() + bk * Didx;
-                for (LongType d = 0; d < Didx; ++d) {
-                    dst[d] = static_cast<float>(kRowQ[d]);
-                }
-            }
-        });
-        kPackedPtr = kPackedBuf.data();
-    } else if (kOutDt == DataType::FLOAT32) {
+    if (kOutDt == DataType::FLOAT32) {
         kPackedPtr = static_cast<const float*>(kOutBuf);
     } else {
         kPackedBuf.resize(static_cast<size_t>(B * Tk * Didx));

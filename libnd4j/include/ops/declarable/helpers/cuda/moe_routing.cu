@@ -10350,6 +10350,361 @@ SD_KERNEL __launch_bounds__(128, 4) void dsaUpdateQsaKCacheInt8Kernel(
     }
 }
 
+// Per-query exact pigeonhole BlockAmax-Skip metadata (arXiv:2612.50314) shared between
+// dsaSplitSeedInt8Kernel and dsaSplitScoreInt8Kernel.
+struct alignas(16) DsaInt8QueryBound {
+    float cQuery;       // 128.0 * 1.0001 * sum_{h: w_h > 0} w_h * ||Q_h||_1 (exact upper-bound multiplier)
+    float tauLower;     // exact topK-th largest score from the tail seed window
+    int32_t seedStart;  // [seedStart, kEnd) already scored in the seed kernel
+    int32_t canPrune;   // 1 iff exact BlockAmax-Skip pruning is provably valid for this query
+};
+
+// Computes C_q = 128.0 * 1.0001 * sum_{h: sW[h] > 0} sW[h] * ||Q_h||_1 in double precision
+// so the exact upper bound cm_k + kScale_k * C_q never under-estimates due to FP32 rounding
+// (uses 128.0 rather than 127.0 to remain sound even if an external INT8 row contains -128).
+SD_DEVICE SD_INLINE float dsaComputeInt8QueryBound(
+    const float* __restrict__ sW,
+    const float* __restrict__ sQ,
+    const void* __restrict__ qBuf, int qTypeCode, LongType qGlobalBase,
+    LongType Hidx, LongType Didx, bool useSmemQ, int tid,
+    double* __restrict__ sWarpDouble, float& sCqOut) {
+    const LongType totalElems = Hidx * Didx;
+    double localSum = 0.0;
+    for (LongType i = tid; i < totalElems; i += 128) {
+        const LongType h = i / Didx;
+        const float wh = sW[h];
+        if (wh > 0.0f) {
+            const float qv = useSmemQ ? sQ[i] : moeLoadFloat(qBuf, qTypeCode, qGlobalBase + i);
+            localSum += static_cast<double>(wh) * static_cast<double>(fabsf(qv));
+        }
+    }
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        localSum += __shfl_down_sync(0xffffffffu, localSum, offset);
+    }
+    if (lane == 0) sWarpDouble[warpId] = localSum;
+    __syncthreads();
+    if (tid == 0) {
+        const double total = (sWarpDouble[0] + sWarpDouble[1]) + (sWarpDouble[2] + sWarpDouble[3]);
+        sCqOut = static_cast<float>(total * 128.0 * 1.0001);
+    }
+    __syncthreads();
+    return sCqOut;
+}
+
+// Exact packed-INT8 key-row scorer using 32-bit char4 loads and 4-head unrolling when Didx % 4 == 0
+// and Q is resident in shared memory (bit-identical FMA and head accumulation order).
+SD_DEVICE SD_INLINE float dsaScoreInt8KeyRow(
+    const float* __restrict__ sW,
+    const float* __restrict__ sQ,
+    const void* __restrict__ qBuf, int qTypeCode, LongType qGlobalBase,
+    const uint8_t* __restrict__ kRowBytes,
+    float kScale, float cm,
+    LongType Hidx, LongType Didx, bool useSmemQ) {
+    const int8_t* kRowQ = reinterpret_cast<const int8_t*>(kRowBytes);
+    float s = cm;
+    if (useSmemQ && (Didx & 3LL) == 0LL && ((reinterpret_cast<uintptr_t>(kRowBytes) & 3u) == 0u)) {
+        const char4* kVec = reinterpret_cast<const char4*>(kRowQ);
+        const LongType dVec = Didx >> 2;
+        LongType h = 0;
+        for (; h + 3LL < Hidx; h += 4LL) {
+            const float* q0 = sQ + (h + 0LL) * Didx;
+            const float* q1 = sQ + (h + 1LL) * Didx;
+            const float* q2 = sQ + (h + 2LL) * Didx;
+            const float* q3 = sQ + (h + 3LL) * Didx;
+            float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+            for (LongType v = 0; v < dVec; ++v) {
+                const char4 kv = __ldg(kVec + v);
+                const float k0 = static_cast<float>(kv.x);
+                const float k1 = static_cast<float>(kv.y);
+                const float k2 = static_cast<float>(kv.z);
+                const float k3 = static_cast<float>(kv.w);
+                const LongType d = v << 2;
+                dot0 = fmaf(q0[d + 0], k0, dot0);
+                dot0 = fmaf(q0[d + 1], k1, dot0);
+                dot0 = fmaf(q0[d + 2], k2, dot0);
+                dot0 = fmaf(q0[d + 3], k3, dot0);
+                dot1 = fmaf(q1[d + 0], k0, dot1);
+                dot1 = fmaf(q1[d + 1], k1, dot1);
+                dot1 = fmaf(q1[d + 2], k2, dot1);
+                dot1 = fmaf(q1[d + 3], k3, dot1);
+                dot2 = fmaf(q2[d + 0], k0, dot2);
+                dot2 = fmaf(q2[d + 1], k1, dot2);
+                dot2 = fmaf(q2[d + 2], k2, dot2);
+                dot2 = fmaf(q2[d + 3], k3, dot2);
+                dot3 = fmaf(q3[d + 0], k0, dot3);
+                dot3 = fmaf(q3[d + 1], k1, dot3);
+                dot3 = fmaf(q3[d + 2], k2, dot3);
+                dot3 = fmaf(q3[d + 3], k3, dot3);
+            }
+            dot0 *= kScale;
+            dot1 *= kScale;
+            dot2 *= kScale;
+            dot3 *= kScale;
+            if (dot0 > 0.0f) s = fmaf(sW[h + 0LL], dot0, s);
+            if (dot1 > 0.0f) s = fmaf(sW[h + 1LL], dot1, s);
+            if (dot2 > 0.0f) s = fmaf(sW[h + 2LL], dot2, s);
+            if (dot3 > 0.0f) s = fmaf(sW[h + 3LL], dot3, s);
+        }
+        for (; h < Hidx; ++h) {
+            const float* qh = sQ + h * Didx;
+            float dot = 0.0f;
+            for (LongType v = 0; v < dVec; ++v) {
+                const char4 kv = __ldg(kVec + v);
+                const LongType d = v << 2;
+                dot = fmaf(qh[d + 0], static_cast<float>(kv.x), dot);
+                dot = fmaf(qh[d + 1], static_cast<float>(kv.y), dot);
+                dot = fmaf(qh[d + 2], static_cast<float>(kv.z), dot);
+                dot = fmaf(qh[d + 3], static_cast<float>(kv.w), dot);
+            }
+            dot *= kScale;
+            if (dot > 0.0f) s = fmaf(sW[h], dot, s);
+        }
+        return s;
+    }
+
+    for (LongType h = 0; h < Hidx; ++h) {
+        float dot = 0.0f;
+        if (useSmemQ) {
+            const float* qh = sQ + h * Didx;
+            LongType d = 0;
+            for (; d + 3LL < Didx; d += 4LL) {
+                dot = fmaf(qh[d + 0], static_cast<float>(kRowQ[d + 0]), dot);
+                dot = fmaf(qh[d + 1], static_cast<float>(kRowQ[d + 1]), dot);
+                dot = fmaf(qh[d + 2], static_cast<float>(kRowQ[d + 2]), dot);
+                dot = fmaf(qh[d + 3], static_cast<float>(kRowQ[d + 3]), dot);
+            }
+            for (; d < Didx; ++d) {
+                dot = fmaf(qh[d], static_cast<float>(kRowQ[d]), dot);
+            }
+        } else {
+            const LongType qOff = qGlobalBase + h * Didx;
+            for (LongType d = 0; d < Didx; ++d) {
+                dot = fmaf(moeLoadFloat(qBuf, qTypeCode, qOff + d),
+                           static_cast<float>(kRowQ[d]), dot);
+            }
+        }
+        dot *= kScale;
+        if (dot > 0.0f) s = fmaf(sW[h], dot, s);
+    }
+    return s;
+}
+
+// Multi-CTA INT8 Split-KV Phase 2: scores the recent tail seed window [seedStart, kEnd) once per query
+// to derive an exact pigeonhole lower bound tau_lower (topK-th largest seed score) and C_q.
+SD_KERNEL __launch_bounds__(128, 2) void dsaSplitSeedInt8Kernel(
+    const void* __restrict__ qBuf, int qTypeCode,
+    const uint8_t* __restrict__ kCacheBytes,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const float* __restrict__ causalMask, bool maskHasBatch,
+    const DsaSplitScanEntry* __restrict__ scanIn,
+    float* __restrict__ scoresScratch,
+    DsaInt8QueryBound* __restrict__ boundOut,
+    LongType B, LongType Tq, LongType Hidx, LongType Didx, LongType Tk,
+    int topK, float wScale, int numSplits, bool useSmemQ,
+    MoeIndexArg posArg, bool bounded) {
+    extern __shared__ float sDyn[];
+    __shared__ int32_t sWarpCount[4];
+    __shared__ int32_t sWarpMin[4];
+    __shared__ int32_t sWarpMax[4];
+    __shared__ int32_t sTotalValid;
+    __shared__ int32_t sMinK;
+    __shared__ int32_t sMaxK;
+    __shared__ double sWarpDouble[4];
+    __shared__ float sCq;
+    __shared__ int sSeedValidWarp[4];
+    __shared__ int sSeedValidTotal;
+    __shared__ uint32_t sHist[256];
+    __shared__ uint32_t sPrefix;
+    __shared__ int sRemK;
+
+    const LongType bq = static_cast<LongType>(blockIdx.x);
+    if (bq >= B * Tq) return;
+    const LongType b = bq / Tq;
+    const LongType q = bq % Tq;
+    const LongType activeTk = dsaResolveActiveTk(posArg, b, Tq, Tk, bounded);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    dsaReduceSplitScan(scanIn + bq * numSplits, numSplits, static_cast<int32_t>(activeTk), tid,
+                       sWarpCount, sWarpMin, sWarpMax, sTotalValid, sMinK, sMaxK);
+    if (sTotalValid <= topK) {
+        if (tid == 0) {
+            boundOut[bq] = DsaInt8QueryBound{0.0f, -1.0e38f, 0, 0};
+        }
+        return;
+    }
+
+    const LongType kStart = static_cast<LongType>(sMinK & ~31);
+    const LongType kEndRaw = static_cast<LongType>((sMaxK + 32) & ~31);
+    const LongType kEnd = (kEndRaw < activeTk) ? kEndRaw : activeTk;
+    const LongType seedLen = (2LL * static_cast<LongType>(topK) > 256LL)
+                                 ? (2LL * static_cast<LongType>(topK))
+                                 : 256LL;
+    const LongType seedStart = (kEnd - kStart > seedLen) ? (kEnd - seedLen) : kStart;
+
+    const LongType packedRowBytes = Didx + 4LL;
+    const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
+    const float* maskRow = causalMask + mBase;
+    uint32_t* ordRow = reinterpret_cast<uint32_t*>(scoresScratch + bq * Tk);
+    const LongType qGlobalBase = bq * Hidx * Didx;
+
+    float* sW = sDyn;
+    float* sQ = sDyn + Hidx;
+    for (LongType h = tid; h < Hidx; h += 128) {
+        sW[h] = moeLoadFloat(wBuf, wTypeCode, bq * Hidx + h) * wScale;
+    }
+    if (useSmemQ) {
+        const LongType qLen = Hidx * Didx;
+        for (LongType i = tid; i < qLen; i += 128) {
+            sQ[i] = moeLoadFloat(qBuf, qTypeCode, qGlobalBase + i);
+        }
+    }
+    __syncthreads();
+
+    const float cQuery = dsaComputeInt8QueryBound(
+        sW, sQ, qBuf, qTypeCode, qGlobalBase, Hidx, Didx, useSmemQ, tid, sWarpDouble, sCq);
+
+    // Score the tail seed window [seedStart, kEnd) once; Split-KV workers only process [kStart, seedStart).
+    int localValid = 0;
+    for (LongType k = seedStart + tid; k < kEnd; k += 128) {
+        const float cm = __ldg(maskRow + k);
+        if (cm <= -1.0e4f) {
+            ordRow[k] = 0u;
+            continue;
+        }
+        const uint8_t* kRowBytes = kCacheBytes + (b * Tk + k) * packedRowBytes;
+        const float kScale = dsaLoadScaleF32(kRowBytes + Didx);
+        const float s = dsaScoreInt8KeyRow(
+            sW, sQ, qBuf, qTypeCode, qGlobalBase, kRowBytes, kScale, cm, Hidx, Didx, useSmemQ);
+        const uint32_t o = dsaFloatToOrdered(s);
+        ordRow[k] = o ? o : 1u;
+        ++localValid;
+    }
+
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
+    }
+    if (lane == 0) sSeedValidWarp[warpId] = localValid;
+    __syncthreads();
+    if (tid == 0) {
+        sSeedValidTotal = (sSeedValidWarp[0] + sSeedValidWarp[1]) + (sSeedValidWarp[2] + sSeedValidWarp[3]);
+    }
+    __syncthreads();
+
+    uint32_t seedKthOrd = 0u;
+    if (sSeedValidTotal >= topK && seedStart > kStart) {
+        seedKthOrd = dsaRadixTopKThreshold(ordRow, seedStart, kEnd, topK, sHist, sPrefix, sRemK);
+    }
+    if (tid == 0) {
+        float tauLower = -1.0e38f;
+        int32_t canPrune = 0;
+        if (seedKthOrd > 1u) {
+            tauLower = dsaOrderedToFloat(seedKthOrd);
+            if (isfinite(tauLower) && tauLower > -1.0e30f && isfinite(cQuery) && cQuery >= 0.0f) {
+                canPrune = 1;
+            }
+        }
+        boundOut[bq] = DsaInt8QueryBound{cQuery, tauLower, static_cast<int32_t>(seedStart), canPrune};
+    }
+}
+
+// Multi-CTA INT8 Split-KV Phase 3: distributes [kStart, seedStart) across numSplits CTAs per query
+// with exact pigeonhole BlockAmax-Skip pruning (reading only 4-byte kScale for pruned rows).
+SD_KERNEL __launch_bounds__(128, 2) void dsaSplitScoreInt8Kernel(
+    const void* __restrict__ qBuf, int qTypeCode,
+    const uint8_t* __restrict__ kCacheBytes,
+    const void* __restrict__ wBuf, int wTypeCode,
+    const float* __restrict__ causalMask, bool maskHasBatch,
+    const DsaSplitScanEntry* __restrict__ scanIn,
+    const DsaInt8QueryBound* __restrict__ boundIn,
+    float* __restrict__ scoresScratch,
+    LongType B, LongType Tq, LongType Hidx, LongType Didx, LongType Tk,
+    int topK, float wScale, int numSplits, bool useSmemQ,
+    MoeIndexArg posArg, bool bounded) {
+    extern __shared__ float sDyn[];
+    __shared__ int32_t sWarpCount[4];
+    __shared__ int32_t sWarpMin[4];
+    __shared__ int32_t sWarpMax[4];
+    __shared__ int32_t sTotalValid;
+    __shared__ int32_t sMinK;
+    __shared__ int32_t sMaxK;
+
+    const int splitIdx = static_cast<int>(blockIdx.x);
+    const LongType bq = static_cast<LongType>(blockIdx.y);
+    if (splitIdx >= numSplits || bq >= B * Tq) return;
+
+    const LongType b = bq / Tq;
+    const LongType q = bq % Tq;
+    const LongType activeTk = dsaResolveActiveTk(posArg, b, Tq, Tk, bounded);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    dsaReduceSplitScan(scanIn + bq * numSplits, numSplits, static_cast<int32_t>(activeTk), tid,
+                       sWarpCount, sWarpMin, sWarpMax, sTotalValid, sMinK, sMaxK);
+    if (sTotalValid <= topK) return;
+
+    const DsaInt8QueryBound bound = boundIn[bq];
+    const LongType kStart = static_cast<LongType>(sMinK & ~31);
+    const LongType seedStart = static_cast<LongType>(bound.seedStart);
+    if (seedStart <= kStart) return;
+
+    const LongType span = seedStart - kStart;
+    const LongType n4 = (span + 3LL) >> 2;
+    const LongType vBegin = (n4 * splitIdx) / numSplits;
+    const LongType vEnd = (n4 * (splitIdx + 1)) / numSplits;
+    const LongType kBegin = kStart + (vBegin << 2);
+    const LongType kEndRaw = kStart + (vEnd << 2);
+    const LongType kEndSlice = (kEndRaw < seedStart) ? kEndRaw : seedStart;
+    if (kBegin >= kEndSlice) return;
+
+    const LongType packedRowBytes = Didx + 4LL;
+    const LongType mBase = ((maskHasBatch ? b : 0) * Tq + q) * Tk;
+    const float* maskRow = causalMask + mBase;
+    uint32_t* ordRow = reinterpret_cast<uint32_t*>(scoresScratch + bq * Tk);
+    const LongType qGlobalBase = bq * Hidx * Didx;
+
+    float* sW = sDyn;
+    float* sQ = sDyn + Hidx;
+    for (LongType h = tid; h < Hidx; h += 128) {
+        sW[h] = moeLoadFloat(wBuf, wTypeCode, bq * Hidx + h) * wScale;
+    }
+    if (useSmemQ) {
+        const LongType qLen = Hidx * Didx;
+        for (LongType i = tid; i < qLen; i += 128) {
+            sQ[i] = moeLoadFloat(qBuf, qTypeCode, qGlobalBase + i);
+        }
+    }
+    __syncthreads();
+
+    const bool canPrune = (bound.canPrune != 0);
+    const float cQuery = bound.cQuery;
+    const float tauLower = bound.tauLower;
+
+    for (LongType k = kBegin + tid; k < kEndSlice; k += 128) {
+        const float cm = __ldg(maskRow + k);
+        if (cm <= -1.0e4f) {
+            ordRow[k] = 0u;
+            continue;
+        }
+        const uint8_t* kRowBytes = kCacheBytes + (b * Tk + k) * packedRowBytes;
+        const float kScale = dsaLoadScaleF32(kRowBytes + Didx);
+        // Exact pigeonhole BlockAmax-Skip: strict upper bound < tau_lower guarantees k cannot enter topK (even on ties).
+        if (canPrune && kScale >= 0.0f && isfinite(kScale) && isfinite(cm) &&
+            (cm + kScale * cQuery) < tauLower) {
+            ordRow[k] = 1u;
+            continue;
+        }
+        const float s = dsaScoreInt8KeyRow(
+            sW, sQ, qBuf, qTypeCode, qGlobalBase, kRowBytes, kScale, cm, Hidx, Didx, useSmemQ);
+        const uint32_t o = dsaFloatToOrdered(s);
+        ordRow[k] = o ? o : 1u;
+    }
+}
+
 SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskInt8Kernel(
     const void* __restrict__ qBuf, int qTypeCode,
     const uint8_t* __restrict__ kCacheBytes,
@@ -10366,6 +10721,10 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskInt8Kernel(
     __shared__ int sBlockCount;
     __shared__ LongType sMinValidK;
     __shared__ LongType sMaxValidK;
+    __shared__ double sWarpDouble[4];
+    __shared__ float sCq;
+    __shared__ int sSeedValidWarp[4];
+    __shared__ int sSeedValidTotal;
     __shared__ uint32_t sHist[256];
     __shared__ uint32_t sPrefix;
     __shared__ int sRemK;
@@ -10394,6 +10753,7 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskInt8Kernel(
     const LongType kStart = sMinValidK;
     const LongType kEnd = sMaxValidK + 1LL;
     const LongType packedRowBytes = Didx + 4LL;
+    const LongType qGlobalBase = bq * Hidx * Didx;
 
     float* sW = sDyn;
     float* sQ = sDyn + Hidx;
@@ -10401,51 +10761,93 @@ SD_KERNEL __launch_bounds__(128, 2) void dsaScoreAndTopkMaskInt8Kernel(
         sW[h] = moeLoadFloat(wBuf, wTypeCode, bq * Hidx + h) * wScale;
     }
     if (useSmemQ) {
-        const LongType qBase = bq * Hidx * Didx;
         const LongType qLen = Hidx * Didx;
         for (LongType i = tid; i < qLen; i += 128) {
-            sQ[i] = moeLoadFloat(qBuf, qTypeCode, qBase + i);
+            sQ[i] = moeLoadFloat(qBuf, qTypeCode, qGlobalBase + i);
         }
     }
     __syncthreads();
 
-    const LongType qGlobalBase = bq * Hidx * Didx;
-    for (LongType k = kStart + tid; k < kEnd; k += 128) {
-        const float cm = maskRow[k];
-        if (cm <= -1.0e4f) {
-            ordRow[k] = 0u;
-            continue;
-        }
-        const uint8_t* kRowBytes = kCacheBytes + (b * Tk + k) * packedRowBytes;
-        const int8_t* kRowQ = reinterpret_cast<const int8_t*>(kRowBytes);
-        const float kScale = dsaLoadScaleF32(kRowBytes + Didx);
-        float s = cm;
-        for (LongType h = 0; h < Hidx; ++h) {
-            float dot = 0.0f;
-            if (useSmemQ) {
-                const float* qh = sQ + h * Didx;
-                LongType d = 0;
-                for (; d + 3 < Didx; d += 4) {
-                    dot = fmaf(qh[d + 0], static_cast<float>(kRowQ[d + 0]), dot);
-                    dot = fmaf(qh[d + 1], static_cast<float>(kRowQ[d + 1]), dot);
-                    dot = fmaf(qh[d + 2], static_cast<float>(kRowQ[d + 2]), dot);
-                    dot = fmaf(qh[d + 3], static_cast<float>(kRowQ[d + 3]), dot);
-                }
-                for (; d < Didx; ++d) {
-                    dot = fmaf(qh[d], static_cast<float>(kRowQ[d]), dot);
-                }
-            } else {
-                const LongType qOff = qGlobalBase + h * Didx;
-                for (LongType d = 0; d < Didx; ++d) {
-                    dot = fmaf(moeLoadFloat(qBuf, qTypeCode, qOff + d),
-                               static_cast<float>(kRowQ[d]), dot);
-                }
+    const LongType seedLen = (2LL * static_cast<LongType>(topK) > 256LL)
+                                 ? (2LL * static_cast<LongType>(topK))
+                                 : 256LL;
+    const bool tryBlockAmaxSkip = ((kEnd - kStart) > (seedLen + 128LL));
+    if (tryBlockAmaxSkip) {
+        const float cQuery = dsaComputeInt8QueryBound(
+            sW, sQ, qBuf, qTypeCode, qGlobalBase, Hidx, Didx, useSmemQ, tid, sWarpDouble, sCq);
+        const LongType seedStart = kEnd - seedLen;
+
+        int localValid = 0;
+        for (LongType k = seedStart + tid; k < kEnd; k += 128) {
+            const float cm = __ldg(maskRow + k);
+            if (cm <= -1.0e4f) {
+                ordRow[k] = 0u;
+                continue;
             }
-            dot *= kScale;
-            if (dot > 0.0f) s = fmaf(sW[h], dot, s);
+            const uint8_t* kRowBytes = kCacheBytes + (b * Tk + k) * packedRowBytes;
+            const float kScale = dsaLoadScaleF32(kRowBytes + Didx);
+            const float s = dsaScoreInt8KeyRow(
+                sW, sQ, qBuf, qTypeCode, qGlobalBase, kRowBytes, kScale, cm, Hidx, Didx, useSmemQ);
+            const uint32_t o = dsaFloatToOrdered(s);
+            ordRow[k] = o ? o : 1u;
+            ++localValid;
         }
-        const uint32_t o = dsaFloatToOrdered(s);
-        ordRow[k] = o ? o : 1u;
+
+        const int warpId = tid >> 5;
+        const int lane = tid & 31;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            localValid += __shfl_down_sync(0xffffffffu, localValid, offset);
+        }
+        if (lane == 0) sSeedValidWarp[warpId] = localValid;
+        __syncthreads();
+        if (tid == 0) {
+            sSeedValidTotal = (sSeedValidWarp[0] + sSeedValidWarp[1]) + (sSeedValidWarp[2] + sSeedValidWarp[3]);
+        }
+        __syncthreads();
+
+        float tauLower = -1.0e38f;
+        bool canPrune = false;
+        if (sSeedValidTotal >= topK) {
+            const uint32_t seedKthOrd = dsaRadixTopKThreshold(ordRow, seedStart, kEnd, topK, sHist, sPrefix, sRemK);
+            if (seedKthOrd > 1u) {
+                tauLower = dsaOrderedToFloat(seedKthOrd);
+                canPrune = isfinite(tauLower) && tauLower > -1.0e30f && isfinite(cQuery) && cQuery >= 0.0f;
+            }
+        }
+
+        for (LongType k = kStart + tid; k < seedStart; k += 128) {
+            const float cm = __ldg(maskRow + k);
+            if (cm <= -1.0e4f) {
+                ordRow[k] = 0u;
+                continue;
+            }
+            const uint8_t* kRowBytes = kCacheBytes + (b * Tk + k) * packedRowBytes;
+            const float kScale = dsaLoadScaleF32(kRowBytes + Didx);
+            if (canPrune && kScale >= 0.0f && isfinite(kScale) && isfinite(cm) &&
+                (cm + kScale * cQuery) < tauLower) {
+                ordRow[k] = 1u;
+                continue;
+            }
+            const float s = dsaScoreInt8KeyRow(
+                sW, sQ, qBuf, qTypeCode, qGlobalBase, kRowBytes, kScale, cm, Hidx, Didx, useSmemQ);
+            const uint32_t o = dsaFloatToOrdered(s);
+            ordRow[k] = o ? o : 1u;
+        }
+    } else {
+        for (LongType k = kStart + tid; k < kEnd; k += 128) {
+            const float cm = __ldg(maskRow + k);
+            if (cm <= -1.0e4f) {
+                ordRow[k] = 0u;
+                continue;
+            }
+            const uint8_t* kRowBytes = kCacheBytes + (b * Tk + k) * packedRowBytes;
+            const float kScale = dsaLoadScaleF32(kRowBytes + Didx);
+            const float s = dsaScoreInt8KeyRow(
+                sW, sQ, qBuf, qTypeCode, qGlobalBase, kRowBytes, kScale, cm, Hidx, Didx, useSmemQ);
+            const uint32_t o = dsaFloatToOrdered(s);
+            ordRow[k] = o ? o : 1u;
+        }
     }
     __syncthreads();
 
@@ -12387,24 +12789,85 @@ void dsaLightningIndexer(LaunchContext* context, NDArray* idxQ, NDArray* idxK, N
             reinterpret_cast<uint8_t*>(qsaKCacheOut->specialBuffer()),
             B, Tq, Tk, Didx, inPlace);
 
-        const size_t scoresBytes = moeAlign256(static_cast<size_t>(totalQ) * static_cast<size_t>(Tk) * sizeof(float));
-        void* slab = acquireMoeIndexedFfnScratch(deviceId, stream, scoresBytes, capturing);
-        if (slab == nullptr) {
-            THROW_EXCEPTION("dsaLightningIndexer CUDA (INT8): failed to allocate scores scratch slab");
-        }
         const bool useSmemQ = (static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) <= 8192);
         const size_t smemBytes = (static_cast<size_t>(Hidx) +
             (useSmemQ ? static_cast<size_t>(Hidx) * static_cast<size_t>(Didx) : 0)) * sizeof(float);
-        dsaScoreAndTopkMaskInt8Kernel<<<static_cast<unsigned int>(totalQ), 128, smemBytes, stream>>>(
-            idxQ->specialBuffer(), qTypeCode,
-            reinterpret_cast<const uint8_t*>(qsaKCacheOut->specialBuffer()),
-            idxW->specialBuffer(), wTypeCode,
-            reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
-            reinterpret_cast<float*>(slab),
-            reinterpret_cast<float*>(effectiveMask->specialBuffer()),
-            B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, useSmemQ);
+        const bool useSplitKvInt8 = (topK > 0) && (totalQ <= 16) && (Tk >= 2048) && (Tk <= 2000000000LL);
+        int numSplits = 1;
+        if (useSplitKvInt8) {
+            const int targetSplits = static_cast<int>(96LL / totalQ);
+            const int maxByTk = static_cast<int>(Tk / 128LL);
+            numSplits = std::min(std::min(targetSplits, maxByTk), 96);
+            if (numSplits < 2) numSplits = 2;
+        }
 
-        DebugHelper::checkGlobalErrorCode("dsaLightningIndexer INT8 failed");
+        const size_t scoresBytes = moeAlign256(static_cast<size_t>(totalQ) * static_cast<size_t>(Tk) * sizeof(float));
+        const size_t splitScanBytes = useSplitKvInt8
+            ? moeAlign256(static_cast<size_t>(totalQ) * static_cast<size_t>(numSplits) * sizeof(DsaSplitScanEntry))
+            : 0;
+        const size_t rowMetaBytes = useSplitKvInt8
+            ? moeAlign256(static_cast<size_t>(totalQ) * sizeof(DsaRowMeta))
+            : 0;
+        const size_t boundBytes = useSplitKvInt8
+            ? moeAlign256(static_cast<size_t>(totalQ) * sizeof(DsaInt8QueryBound))
+            : 0;
+        void* slab = acquireMoeIndexedFfnScratch(
+            deviceId, stream, scoresBytes + splitScanBytes + rowMetaBytes + boundBytes, capturing);
+        if (slab == nullptr) {
+            THROW_EXCEPTION("dsaLightningIndexer CUDA (INT8): failed to allocate scores scratch slab");
+        }
+        char* slabPtr = static_cast<char*>(slab);
+        float* scoresScratch = reinterpret_cast<float*>(slabPtr);
+
+        if (useSplitKvInt8) {
+            auto* splitScanBuf = reinterpret_cast<DsaSplitScanEntry*>(slabPtr + scoresBytes);
+            auto* rowMetaBuf = reinterpret_cast<DsaRowMeta*>(slabPtr + scoresBytes + splitScanBytes);
+            auto* boundBuf = reinterpret_cast<DsaInt8QueryBound*>(slabPtr + scoresBytes + splitScanBytes + rowMetaBytes);
+            const dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(totalQ), 1u);
+            const auto* causalMaskPtr = reinterpret_cast<const float*>(causalMask->specialBuffer());
+            auto* effMaskPtr = reinterpret_cast<float*>(effectiveMask->specialBuffer());
+            const auto* kCachePtr = reinterpret_cast<const uint8_t*>(qsaKCacheOut->specialBuffer());
+
+            dsaSplitScanMaskKernel<<<splitGrid, 128, 0, stream>>>(
+                causalMaskPtr, maskHasBatch, splitScanBuf, B, Tq, Tk, numSplits,
+                cachePosArg, false);
+            dsaSplitSeedInt8Kernel<<<static_cast<unsigned int>(totalQ), 128, smemBytes, stream>>>(
+                idxQ->specialBuffer(), qTypeCode,
+                kCachePtr,
+                idxW->specialBuffer(), wTypeCode,
+                causalMaskPtr, maskHasBatch,
+                splitScanBuf, scoresScratch, boundBuf,
+                B, Tq, Hidx, Didx, Tk, topK, wScale, numSplits, useSmemQ,
+                cachePosArg, false);
+            dsaSplitScoreInt8Kernel<<<splitGrid, 128, smemBytes, stream>>>(
+                idxQ->specialBuffer(), qTypeCode,
+                kCachePtr,
+                idxW->specialBuffer(), wTypeCode,
+                causalMaskPtr, maskHasBatch,
+                splitScanBuf, boundBuf, scoresScratch,
+                B, Tq, Hidx, Didx, Tk, topK, wScale, numSplits, useSmemQ,
+                cachePosArg, false);
+            dsaSplitRadixThresholdKernel<<<static_cast<unsigned int>(totalQ), 512, 0, stream>>>(
+                splitScanBuf, scoresScratch, rowMetaBuf, totalQ, Tq, Tk, topK, numSplits,
+                cachePosArg, false);
+            dsaSplitApplyMaskKernel<<<splitGrid, 128, 0, stream>>>(
+                causalMaskPtr, maskHasBatch, scoresScratch, rowMetaBuf, effMaskPtr,
+                B, Tq, Tk, topK, maskFill, numSplits,
+                cachePosArg, false);
+        } else {
+            dsaScoreAndTopkMaskInt8Kernel<<<static_cast<unsigned int>(totalQ), 128, smemBytes, stream>>>(
+                idxQ->specialBuffer(), qTypeCode,
+                reinterpret_cast<const uint8_t*>(qsaKCacheOut->specialBuffer()),
+                idxW->specialBuffer(), wTypeCode,
+                reinterpret_cast<const float*>(causalMask->specialBuffer()), maskHasBatch,
+                scoresScratch,
+                reinterpret_cast<float*>(effectiveMask->specialBuffer()),
+                B, Tq, Hidx, Didx, Tk, topK, wScale, maskFill, useSmemQ);
+        }
+
+        if (!capturing) {
+            DebugHelper::checkGlobalErrorCode("dsaLightningIndexer INT8 failed");
+        }
         NDArray::registerSpecialUse({qsaKCacheOut, effectiveMask},
                                     {idxQ, idxK, idxW, pastQsaKCache, causalMask, cachePosition});
         return;
