@@ -295,7 +295,9 @@ public class GGMLToSameDiffConverter {
             boolean hasOutputWeight = hasDedicatedOutputWeight(tensorInfos);
             Map<String, Pair<Long, Long>> manifest = new LinkedHashMap<>();
             long offset = 0;
-            boolean ssdOffload = options.isSsdExpertOffloadEnabled();
+            NativeExpertStreamStore.Config effectiveSsdConfig =
+                    resolveEffectiveSsdOffloadConfig(tensorInfos, compactTokenEmbedding);
+            boolean ssdOffload = effectiveSsdConfig != null;
             boolean anyOffloadedExperts = false;
             for (GGMLTensorInfo info : tensorInfos) {
                 if (ssdOffload && isOffloadableRoutedMoeTensor(info)) {
@@ -312,7 +314,7 @@ public class GGMLToSameDiffConverter {
                 }
             }
             if (anyOffloadedExperts) {
-                long cacheBudget = Math.max(0L, options.getSsdExpertOffloadConfig().getDeviceCacheBytes());
+                long cacheBudget = Math.max(0L, effectiveSsdConfig.getDeviceCacheBytes());
                 manifest.put("__ssd_expert_device_cache__", Pair.of(offset, cacheBudget));
             }
 
@@ -374,6 +376,21 @@ public class GGMLToSameDiffConverter {
      */
     public void convertToSDZ(File ggmlFile, File sdzFile, ModelLoadingContext context) throws GGMLImportException {
         SameDiff sd = convert(ggmlFile, context);
+        if (this.lastExpertStreamStore != null) {
+            NativeExpertStreamStore store = this.lastExpertStreamStore;
+            this.lastExpertStreamStore = null;
+            try {
+                store.close();
+            } catch (Exception ignored) {
+                // Best-effort cleanup
+            }
+            sd.close();
+            throw new GGMLImportException(
+                    "Cannot serialize an SSD-offloaded MoE graph into a standalone .sdz archive ("
+                            + sdzFile.getName() + "): routed experts stream directly from the source GGUF "
+                            + "shard file(s). Load the GGUF directly via GGMLModelImport.importModel / "
+                            + "sdxLlmLoadModel, or disable ssdExpertOffload for small resident .sdz builds.");
+        }
 
         try {
             Map<String, String> metadata = new HashMap<>();
@@ -515,6 +532,186 @@ public class GGMLToSameDiffConverter {
                 .build();
     }
 
+    private static long parseOptionalLongProperty(String sysProp, String envVar) {
+        String raw = System.getProperty(sysProp);
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv(envVar);
+        }
+        if (raw == null || raw.isBlank()) {
+            return -1L;
+        }
+        try {
+            return Long.parseLong(raw.trim());
+        } catch (NumberFormatException ignored) {
+            return -1L;
+        }
+    }
+
+    private static String parseOptionalStringProperty(String sysProp, String envVar) {
+        String raw = System.getProperty(sysProp);
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv(envVar);
+        }
+        return raw == null ? null : raw.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private static long detectAvailableHostMemoryBytes() {
+        // 1. Linux / Android: /proc/meminfo MemAvailable (most accurate, includes reclaimable cache)
+        File meminfo = new File("/proc/meminfo");
+        if (meminfo.isFile() && meminfo.canRead()) {
+            try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.FileReader(meminfo))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    if (line.startsWith("MemAvailable:")) {
+                        String[] parts = line.trim().split("\\s+");
+                        if (parts.length >= 2) {
+                            return Long.parseLong(parts[1]) * 1024L;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // fall through
+            }
+        }
+        // 2. Portable JVM OperatingSystemMXBean (macOS / Windows / BSD; Java 11 compatible)
+        try {
+            java.lang.management.OperatingSystemMXBean osBean =
+                    java.lang.management.ManagementFactory.getOperatingSystemMXBean();
+            if (osBean instanceof com.sun.management.OperatingSystemMXBean) {
+                @SuppressWarnings("deprecation")
+                com.sun.management.OperatingSystemMXBean sunOs =
+                        (com.sun.management.OperatingSystemMXBean) osBean;
+                @SuppressWarnings("deprecation")
+                long free = sunOs.getFreePhysicalMemorySize();
+                if (free > 0L) {
+                    return free;
+                }
+                @SuppressWarnings("deprecation")
+                long total = sunOs.getTotalPhysicalMemorySize();
+                if (total > 0L) {
+                    return (long) (total * 0.70);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Unavailable on minimal/mobile runtimes
+        }
+        long maxHeap = Runtime.getRuntime().maxMemory();
+        return maxHeap > 0L && maxHeap < Long.MAX_VALUE ? maxHeap : 4L * 1024L * 1024L * 1024L;
+    }
+
+    private static long detectAvailableDeviceMemoryBytes() {
+        try {
+            if (Nd4j.getBackendDeviceType().isGpu()) {
+                long free = Nd4j.getNativeOps().getDeviceFreeMemory(0);
+                if (free > 0L) {
+                    return free;
+                }
+                long total = Nd4j.getNativeOps().getDeviceTotalMemory(0);
+                if (total > 0L) {
+                    return (long) (total * 0.80);
+                }
+            }
+        } catch (Throwable ignored) {
+            // Fall back to host memory detection
+        }
+        return detectAvailableHostMemoryBytes();
+    }
+
+    /**
+     * Resolve the effective {@link NativeExpertStreamStore.Config} for this GGUF import:
+     * returns the explicit {@link ConversionOptions#getSsdExpertOffloadConfig()} when provided,
+     * or auto-configures bounded SSD expert streaming when {@link ConversionOptions#isAutoSsdExpertOffload()}
+     * is active and the model's 3D routed MoE weights exceed available memory headroom (or 2 GiB per tensor).
+     */
+    private NativeExpertStreamStore.Config resolveEffectiveSsdOffloadConfig(
+            List<GGMLTensorInfo> tensorInfos, boolean compactTokenEmbedding) {
+        if (options.getSsdExpertOffloadConfig() != null) {
+            return options.getSsdExpertOffloadConfig();
+        }
+        String modeOverride = parseOptionalStringProperty(
+                "nd4j.ggml.ssdExpertOffload", "ND4J_GGML_SSD_EXPERT_OFFLOAD");
+        if ("false".equals(modeOverride) || "0".equals(modeOverride) || "off".equals(modeOverride)) {
+            return null;
+        }
+        boolean forceEnable = "true".equals(modeOverride) || "1".equals(modeOverride) || "on".equals(modeOverride);
+        if (!forceEnable && !options.isAutoSsdExpertOffload()) {
+            return null;
+        }
+
+        long totalMoeBytes = 0L;
+        long maxSingleMoeBytes = 0L;
+        long nonMoeBytes = 0L;
+        int moeTensorCount = 0;
+        for (GGMLTensorInfo info : tensorInfos) {
+            if (isOffloadableRoutedMoeTensor(info)) {
+                long sz = Math.max(0L, info.getDataSize());
+                totalMoeBytes += sz;
+                if (sz > maxSingleMoeBytes) {
+                    maxSingleMoeBytes = sz;
+                }
+                moeTensorCount++;
+            } else {
+                try {
+                    nonMoeBytes += Math.max(0L, estimateDestinationBytes(info, compactTokenEmbedding));
+                } catch (RuntimeException ignored) {
+                    nonMoeBytes += Math.max(0L, info.getDataSize());
+                }
+            }
+        }
+        if (moeTensorCount == 0 || totalMoeBytes <= 0L) {
+            return null;
+        }
+
+        long availDeviceBytes = detectAvailableDeviceMemoryBytes();
+        long availHostBytes = detectAvailableHostMemoryBytes();
+        double frac = options.getAutoSsdExpertOffloadMemoryFraction();
+        if (frac <= 0.1 || frac > 0.95) {
+            frac = 0.65;
+        }
+        long thresholdBytes = (long) (availDeviceBytes * frac);
+        long totalEstimatedBytes = nonMoeBytes + totalMoeBytes;
+        boolean exceedsSingleTensorLimit = maxSingleMoeBytes > Integer.MAX_VALUE;
+        boolean exceedsMemoryBudget = availDeviceBytes > 0L && totalEstimatedBytes > thresholdBytes;
+
+        if (!forceEnable && !exceedsSingleTensorLimit && !exceedsMemoryBudget) {
+            return null;
+        }
+
+        boolean isGpu = false;
+        try {
+            isGpu = Nd4j.getBackendDeviceType().isGpu();
+        } catch (Throwable ignored) {
+            // CPU fallback
+        }
+
+        long explicitCacheBytes = parseOptionalLongProperty(
+                "nd4j.ggml.ssdExpertCacheBytes", "ND4J_GGML_SSD_EXPERT_CACHE_BYTES");
+        long reserveBytes = Math.max(512L * 1024L * 1024L, (long) (availDeviceBytes * 0.25));
+        long autoDeviceCache = Math.max(256L * 1024L * 1024L,
+                Math.min(totalMoeBytes, availDeviceBytes - nonMoeBytes - reserveBytes));
+        long deviceCacheBytes = explicitCacheBytes > 0L ? explicitCacheBytes : autoDeviceCache;
+
+        long hostCacheBytes = 0L;
+        if (isGpu && availHostBytes > 2L * 1024L * 1024L * 1024L) {
+            hostCacheBytes = Math.min(totalMoeBytes, Math.max(512L * 1024L * 1024L, availHostBytes / 3L));
+        }
+
+        log.info("Auto-enabling NVMe/flash SSD MoE expert streaming (moeTensors={}, coldMoe={} MiB, "
+                        + "nonMoe={} MiB, availDevice={} MiB, deviceCache={} MiB, hostCache={} MiB, force={})",
+                moeTensorCount, totalMoeBytes / (1024L * 1024L), nonMoeBytes / (1024L * 1024L),
+                availDeviceBytes / (1024L * 1024L), deviceCacheBytes / (1024L * 1024L),
+                hostCacheBytes / (1024L * 1024L), forceEnable);
+
+        return NativeExpertStreamStore.Config.builder()
+                .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                .deviceCacheBytes(deviceCacheBytes)
+                .hostCacheBytes(hostCacheBytes)
+                .useIoUring(true)
+                .useODirect(true)
+                .apstKeepAlive(false)
+                .build();
+    }
+
     private Map<String, INDArray> loadWeightsFromGGUF(GGUFReader reader, List<GGMLTensorInfo> tensorInfos,
                                                        ModelLoadingContext context,
                                                        boolean keepPacked3dMoe,
@@ -524,7 +721,9 @@ public class GGMLToSameDiffConverter {
         int loadedCount = 0;
         boolean compactTokenEmbedding = shouldUseCompactTokenEmbedding(tensorInfos);
         boolean hasOutputWeight = hasDedicatedOutputWeight(tensorInfos);
-        boolean ssdOffload = options.isSsdExpertOffloadEnabled();
+        NativeExpertStreamStore.Config effectiveSsdConfig =
+                resolveEffectiveSsdOffloadConfig(tensorInfos, compactTokenEmbedding);
+        boolean ssdOffload = effectiveSsdConfig != null;
         Map<Integer, PendingOffloadLayer> pendingOffloadLayers = ssdOffload ? new TreeMap<>() : null;
         long offloadedColdBytes = 0L;
 
@@ -684,7 +883,7 @@ public class GGMLToSameDiffConverter {
         }
 
         if (ssdOffload && pendingOffloadLayers != null && !pendingOffloadLayers.isEmpty()) {
-            NativeExpertStreamStore store = NativeExpertStreamStore.create(options.getSsdExpertOffloadConfig());
+            NativeExpertStreamStore store = NativeExpertStreamStore.create(effectiveSsdConfig);
             try {
                 int topK = (metadata != null && metadata.getExpertUsedCount() > 0)
                         ? metadata.getExpertUsedCount() : 2;

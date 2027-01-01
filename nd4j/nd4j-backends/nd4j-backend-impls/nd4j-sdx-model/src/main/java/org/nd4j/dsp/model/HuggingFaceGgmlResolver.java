@@ -33,7 +33,7 @@ public final class HuggingFaceGgmlResolver {
     private static final Pattern IMMUTABLE_REVISION = Pattern.compile("(?i)[0-9a-f]{40,64}");
     private static final Pattern CONTENT_SHA256 = Pattern.compile("(?i)[0-9a-f]{64}");
     private static final Pattern SPLIT_GGUF_SHARD = Pattern.compile(
-            "(?i).+-[0-9]{5}-of-[0-9]{5}\\.gguf");
+            "(?i)(.+)-([0-9]{5})-of-([0-9]{5})\\.gguf");
     private static final Pattern QUANTIZATION_HINT = Pattern.compile(
             "(?i)(IQ[1-4](?:_[A-Z0-9]+)+|Q[2-8](?:_[A-Z0-9]+)*|BF16|FP16|F16|INT8)");
     private static final List<String> TOKENIZER_ASSET_NAMES = List.of(
@@ -95,6 +95,11 @@ public final class HuggingFaceGgmlResolver {
         public boolean isExactModel() {
             return requestedPath != null && isGgufOrGgml(requestedPath)
                     && (kind == Kind.BLOB || kind == Kind.RESOLVE);
+        }
+
+        /** True when this exact file reference targets a split {@code -00001-of-000NN.gguf} shard. */
+        public boolean isSplitGgufShard() {
+            return requestedPath != null && HuggingFaceGgmlResolver.isSplitGgufShard(requestedPath);
         }
     }
 
@@ -189,6 +194,62 @@ public final class HuggingFaceGgmlResolver {
         }
     }
 
+    /**
+     * One physical file belonging to a {@link Candidate}. Monolithic GGUF/GGML candidates contain
+     * a single {@code ShardFile} ({@code shardIndex=1, shardCount=1}); split GGUF archives
+     * ({@code <prefix>-00001-of-000NN.gguf}) contain all contiguous shards {@code 1..N} in order.
+     */
+    public static final class ShardFile {
+        private final String path;
+        private final long size;
+        private final String sha256;
+        private final URI downloadUri;
+        private final int shardIndex;
+        private final int shardCount;
+
+        private ShardFile(
+                String path,
+                long size,
+                String sha256,
+                URI downloadUri,
+                int shardIndex,
+                int shardCount) {
+            this.path = path;
+            this.size = size;
+            this.sha256 = sha256;
+            this.downloadUri = downloadUri;
+            this.shardIndex = shardIndex;
+            this.shardCount = shardCount;
+        }
+
+        public String getPath() {
+            return path;
+        }
+
+        public long getSize() {
+            return size;
+        }
+
+        /** Optional immutable LFS content digest supplied by repository discovery. */
+        public String getSha256() {
+            return sha256;
+        }
+
+        public URI getDownloadUri() {
+            return downloadUri;
+        }
+
+        /** 1-based shard index within the archive. */
+        public int getShardIndex() {
+            return shardIndex;
+        }
+
+        /** Total number of shards in the archive (1 for monolithic files, 2 or more for split archives). */
+        public int getShardCount() {
+            return shardCount;
+        }
+    }
+
     public static final class Candidate {
         private final String path;
         private final long size;
@@ -198,6 +259,7 @@ public final class HuggingFaceGgmlResolver {
         private final boolean commitPinned;
         private final String sha256;
         private final List<TokenizerAsset> tokenizerAssets;
+        private final List<ShardFile> shards;
 
         private Candidate(
                 String path,
@@ -207,7 +269,8 @@ public final class HuggingFaceGgmlResolver {
                 URI downloadUri,
                 boolean commitPinned,
                 String sha256,
-                List<TokenizerAsset> tokenizerAssets) {
+                List<TokenizerAsset> tokenizerAssets,
+                List<ShardFile> shards) {
             this.path = path;
             this.size = size;
             this.format = format;
@@ -216,6 +279,7 @@ public final class HuggingFaceGgmlResolver {
             this.commitPinned = commitPinned;
             this.sha256 = sha256;
             this.tokenizerAssets = List.copyOf(tokenizerAssets);
+            this.shards = List.copyOf(shards);
         }
 
         public String getPath() {
@@ -243,7 +307,7 @@ public final class HuggingFaceGgmlResolver {
             return commitPinned;
         }
 
-        /** Optional immutable LFS content digest supplied by repository discovery. */
+        /** Optional immutable LFS content digest supplied by repository discovery (shard 1 for split sets). */
         public String getSha256() {
             return sha256;
         }
@@ -254,6 +318,21 @@ public final class HuggingFaceGgmlResolver {
          */
         public List<TokenizerAsset> getTokenizerAssets() {
             return tokenizerAssets;
+        }
+
+        /** Ordered list of physical shard files (1 element for monolithic files, N elements for split GGUF sets). */
+        public List<ShardFile> getShards() {
+            return shards;
+        }
+
+        /** True when this candidate represents a complete multi-shard split GGUF archive. */
+        public boolean isSplitArchive() {
+            return shards.size() > 1;
+        }
+
+        /** Number of physical GGUF/GGML files composing this candidate. */
+        public int getShardCount() {
+            return shards.size();
         }
     }
 
@@ -455,9 +534,6 @@ public final class HuggingFaceGgmlResolver {
         if ((kind == Kind.BLOB || kind == Kind.RESOLVE) && !isGgufOrGgml(path)) {
             throw new IllegalArgumentException("Hugging Face model URL must end in .gguf or .ggml");
         }
-        if ((kind == Kind.BLOB || kind == Kind.RESOLVE) && isSplitGgufShard(path)) {
-            throw splitGgufShardFailure();
-        }
         String canonical = "https://huggingface.co/" + repository + "/"
                 + kind.name().toLowerCase(Locale.ROOT) + "/" + encodePathSegment(revision)
                 + (path == null ? "" : "/" + encodeRepositoryPath(path))
@@ -478,6 +554,9 @@ public final class HuggingFaceGgmlResolver {
         requireReference(reference);
         if (!reference.isExactModel()) {
             throw new IllegalArgumentException("An exact Hugging Face GGUF/GGML file URL is required");
+        }
+        if (isSplitGgufShard(reference.getRequestedPath())) {
+            throw splitGgufShardFailure();
         }
         Candidate candidate = candidate(
                 reference.getRepository(),
@@ -616,16 +695,36 @@ public final class HuggingFaceGgmlResolver {
             }
         }
         Map<String, Candidate> byPath = new LinkedHashMap<>();
-        boolean splitGgufFound = false;
+        String requestedSplitGroupKey = reference.isExactModel() && isSplitGgufShard(reference.getRequestedPath())
+                ? splitGroupKey(reference.getRequestedPath()) : null;
+        Map<String, Map<Integer, RepositoryFile>> splitGroups = new LinkedHashMap<>();
+        Map<String, Integer> splitExpectedCounts = new LinkedHashMap<>();
+        boolean incompleteSplitFound = false;
+
         for (RepositoryFile file : repositoryByPath.values()) {
-            if (reference.isExactModel() && !file.getPath().equals(reference.getRequestedPath())) {
-                continue;
-            }
             if (!withinScope(file.getPath(), scope) || !isGgufOrGgml(file.getPath())) {
                 continue;
             }
             if (isSplitGgufShard(file.getPath())) {
-                splitGgufFound = true;
+                String groupKey = splitGroupKey(file.getPath());
+                int shardIdx = splitShardIndex(file.getPath());
+                int shardCount = splitShardCount(file.getPath());
+                if (requestedSplitGroupKey != null && !requestedSplitGroupKey.equals(groupKey)) {
+                    continue;
+                }
+                if (reference.isExactModel() && requestedSplitGroupKey == null) {
+                    continue;
+                }
+                if (shardCount < 2 || shardIdx < 1 || shardIdx > shardCount) {
+                    incompleteSplitFound = true;
+                    continue;
+                }
+                splitExpectedCounts.put(groupKey, shardCount);
+                splitGroups.computeIfAbsent(groupKey, k -> new LinkedHashMap<>())
+                        .putIfAbsent(shardIdx, file);
+                continue;
+            }
+            if (reference.isExactModel() && !file.getPath().equals(reference.getRequestedPath())) {
                 continue;
             }
             Candidate previous = byPath.putIfAbsent(
@@ -637,10 +736,42 @@ public final class HuggingFaceGgmlResolver {
                 throw new IllegalArgumentException("Duplicate model candidate: " + file.getPath());
             }
         }
+
+        // Assemble complete contiguous split GGUF archives (1..N); ignore/fail incomplete shard sets.
+        for (Map.Entry<String, Map<Integer, RepositoryFile>> entry : splitGroups.entrySet()) {
+            String groupKey = entry.getKey();
+            int expectedCount = splitExpectedCounts.get(groupKey);
+            Map<Integer, RepositoryFile> shardsByIndex = entry.getValue();
+            if (shardsByIndex.size() != expectedCount) {
+                incompleteSplitFound = true;
+                continue;
+            }
+            List<RepositoryFile> orderedFiles = new ArrayList<>(expectedCount);
+            boolean contiguous = true;
+            for (int idx = 1; idx <= expectedCount; idx++) {
+                RepositoryFile shard = shardsByIndex.get(idx);
+                if (shard == null) {
+                    contiguous = false;
+                    break;
+                }
+                orderedFiles.add(shard);
+            }
+            if (!contiguous) {
+                incompleteSplitFound = true;
+                continue;
+            }
+            Candidate splitCandidate = splitCandidate(
+                    reference.getRepository(), revision, orderedFiles, repositoryTokenizerAssets);
+            Candidate previous = byPath.putIfAbsent(splitCandidate.getPath(), splitCandidate);
+            if (previous != null) {
+                throw new IllegalArgumentException("Duplicate model candidate: " + splitCandidate.getPath());
+            }
+        }
+
         List<Candidate> candidates = new ArrayList<>(byPath.values());
         candidates.sort(Comparator.comparing(Candidate::getPath));
         if (candidates.isEmpty()) {
-            if (splitGgufFound) {
+            if (incompleteSplitFound || requestedSplitGroupKey != null) {
                 throw splitGgufShardFailure();
             }
             throw new IllegalArgumentException(
@@ -676,15 +807,55 @@ public final class HuggingFaceGgmlResolver {
         String format = safePath.toLowerCase(Locale.ROOT).endsWith(".ggml") ? "ggml" : "gguf";
         Matcher matcher = QUANTIZATION_HINT.matcher(fileName(safePath));
         String quantization = matcher.find() ? matcher.group(1).toUpperCase(Locale.ROOT) : null;
+        URI uri = downloadUri(repository, revision, safePath);
+        String normalizedSha = canonicalSha256(sha256);
+        ShardFile single = new ShardFile(safePath, size, normalizedSha, uri, 1, 1);
         return new Candidate(
                 safePath,
                 size,
                 format,
                 quantization,
-                downloadUri(repository, revision, safePath),
+                uri,
                 IMMUTABLE_REVISION.matcher(revision).matches(),
-                canonicalSha256(sha256),
-                tokenizerAssets);
+                normalizedSha,
+                tokenizerAssets,
+                List.of(single));
+    }
+
+    private static Candidate splitCandidate(
+            String repository,
+            String revision,
+            List<RepositoryFile> orderedShards,
+            List<TokenizerAsset> tokenizerAssets) {
+        int count = orderedShards.size();
+        List<ShardFile> shardFiles = new ArrayList<>(count);
+        long totalSize = 0L;
+        boolean unknownSize = false;
+        for (int i = 0; i < count; i++) {
+            RepositoryFile rf = orderedShards.get(i);
+            String safePath = requireRepositoryPath(rf.getPath(), "model shard file");
+            URI uri = downloadUri(repository, revision, safePath);
+            String sha = canonicalSha256(rf.getSha256());
+            if (rf.getSize() < 0L) {
+                unknownSize = true;
+            } else if (!unknownSize) {
+                totalSize = Math.addExact(totalSize, rf.getSize());
+            }
+            shardFiles.add(new ShardFile(safePath, rf.getSize(), sha, uri, i + 1, count));
+        }
+        ShardFile primary = shardFiles.get(0);
+        Matcher matcher = QUANTIZATION_HINT.matcher(fileName(primary.getPath()));
+        String quantization = matcher.find() ? matcher.group(1).toUpperCase(Locale.ROOT) : null;
+        return new Candidate(
+                primary.getPath(),
+                unknownSize ? -1L : totalSize,
+                "gguf",
+                quantization,
+                primary.getDownloadUri(),
+                IMMUTABLE_REVISION.matcher(revision).matches(),
+                primary.getSha256(),
+                tokenizerAssets,
+                shardFiles);
     }
 
     private static List<TokenizerAsset> tokenizerAssets(
@@ -881,6 +1052,26 @@ public final class HuggingFaceGgmlResolver {
 
     private static boolean isSplitGgufShard(String path) {
         return path != null && SPLIT_GGUF_SHARD.matcher(fileName(path)).matches();
+    }
+
+    private static String splitGroupKey(String path) {
+        int slash = path.lastIndexOf('/');
+        String dir = slash < 0 ? "" : path.substring(0, slash + 1);
+        Matcher m = SPLIT_GGUF_SHARD.matcher(fileName(path));
+        if (!m.matches()) {
+            return path;
+        }
+        return dir + m.group(1).toLowerCase(Locale.ROOT) + "#" + Integer.parseInt(m.group(3));
+    }
+
+    private static int splitShardIndex(String path) {
+        Matcher m = SPLIT_GGUF_SHARD.matcher(fileName(path));
+        return m.matches() ? Integer.parseInt(m.group(2)) : 0;
+    }
+
+    private static int splitShardCount(String path) {
+        Matcher m = SPLIT_GGUF_SHARD.matcher(fileName(path));
+        return m.matches() ? Integer.parseInt(m.group(3)) : 0;
     }
 
     private static String fileName(String path) {

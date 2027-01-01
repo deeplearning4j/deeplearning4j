@@ -66,7 +66,14 @@
 #include <unistd.h>
 #endif
 
-#if defined(__linux__)
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+
+// Android Zygote installs a seccomp-bpf filter that kills app processes with SIGSYS
+// on syscall(__NR_io_uring_setup, ...). Restrict raw io_uring to non-Android Linux
+// so Android cleanly uses ParallelPreadPool + O_DIRECT (with buffered fallback).
+#if defined(__linux__) && !defined(__ANDROID__)
 #include <sys/syscall.h>
 #if defined(__has_include)
 #if __has_include(<linux/io_uring.h>)
@@ -1174,7 +1181,13 @@ public:
 #endif
         if (_ioBackendCode == 0) {
             const unsigned hw = std::thread::hardware_concurrency();
+#if defined(__ANDROID__) || (defined(__APPLE__) && defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE)
+            const unsigned maxMobileThreads = 4u;
+            const size_t poolThreads = static_cast<size_t>(
+                std::min<unsigned>(maxMobileThreads, std::max<unsigned>(2u, hw)));
+#else
             const size_t poolThreads = static_cast<size_t>(std::min<unsigned>(8u, std::max<unsigned>(2u, hw)));
+#endif
             _preadPool.init(poolThreads);
             if (_preadPool.valid()) {
                 _ioBackendCode = wantMirrorRing ? 6 : 5;

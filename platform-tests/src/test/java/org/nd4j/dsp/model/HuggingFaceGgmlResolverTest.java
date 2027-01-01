@@ -299,25 +299,59 @@ class HuggingFaceGgmlResolverTest {
     }
 
     @Test
-    void splitGgufShardsAreNeverOfferedAsStandaloneDownloads() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> HuggingFaceGgmlResolver.parse(
-                        "https://huggingface.co/owner/model/resolve/main/"
-                                + "model-00001-of-00003.gguf"));
+    void completeSplitGgufSetsResolveWithAllShardsWhileIncompleteShardsFailClosed() {
+        // Standalone exact() without API discovery cannot resolve sibling shards -> fails closed.
+        HuggingFaceGgmlResolver.Reference splitRef = HuggingFaceGgmlResolver.parse(
+                "https://huggingface.co/owner/model/resolve/main/model-00001-of-00003.gguf");
+        assertTrue(splitRef.isSplitGgufShard());
+        assertThrows(IllegalArgumentException.class, () -> HuggingFaceGgmlResolver.exact(splitRef));
 
-        IllegalArgumentException onlyShards = assertThrows(
+        // Complete contiguous 2-shard split archive resolves into ONE multi-shard candidate.
+        HuggingFaceGgmlResolver.Discovery complete = HuggingFaceGgmlResolver.resolve(
+                HuggingFaceGgmlResolver.parse("owner/model"),
+                SHA,
+                List.of(
+                        new HuggingFaceGgmlResolver.RepositoryFile(
+                                "model-Q4_K_M-00002-of-00002.gguf", 250, CONTENT_SHA256),
+                        new HuggingFaceGgmlResolver.RepositoryFile(
+                                "model-Q4_K_M-00001-of-00002.gguf", 150, CONTENT_SHA256)));
+        assertFalse(complete.requiresSelection());
+        HuggingFaceGgmlResolver.Candidate splitCandidate = complete.selectedCandidate().orElseThrow();
+        assertTrue(splitCandidate.isSplitArchive());
+        assertEquals(2, splitCandidate.getShardCount());
+        assertEquals("model-Q4_K_M-00001-of-00002.gguf", splitCandidate.getPath());
+        assertEquals(400L, splitCandidate.getSize());
+        assertEquals("Q4_K_M", splitCandidate.getQuantizationHint());
+        assertEquals("model-Q4_K_M-00001-of-00002.gguf", splitCandidate.getShards().get(0).getPath());
+        assertEquals(1, splitCandidate.getShards().get(0).getShardIndex());
+        assertEquals("model-Q4_K_M-00002-of-00002.gguf", splitCandidate.getShards().get(1).getPath());
+        assertEquals(2, splitCandidate.getShards().get(1).getShardIndex());
+
+        // Exact resolve URL targeting shard 1 expands to all 3 shards via API resolve().
+        HuggingFaceGgmlResolver.Discovery exactSplitViaApi = HuggingFaceGgmlResolver.resolve(
+                splitRef,
+                SHA,
+                List.of(
+                        new HuggingFaceGgmlResolver.RepositoryFile("model-00001-of-00003.gguf", 10),
+                        new HuggingFaceGgmlResolver.RepositoryFile("model-00002-of-00003.gguf", 20),
+                        new HuggingFaceGgmlResolver.RepositoryFile("model-00003-of-00003.gguf", 30),
+                        new HuggingFaceGgmlResolver.RepositoryFile("other-Q8_0.gguf", 99)));
+        assertEquals(1, exactSplitViaApi.getCandidates().size());
+        assertEquals(3, exactSplitViaApi.selectedCandidate().orElseThrow().getShardCount());
+        assertEquals(60L, exactSplitViaApi.selectedCandidate().orElseThrow().getSize());
+
+        // Incomplete split shard set (missing shard 2 of 2) fails closed when no monolithic exists.
+        IllegalArgumentException incompleteOnly = assertThrows(
                 IllegalArgumentException.class,
                 () -> HuggingFaceGgmlResolver.resolve(
                         HuggingFaceGgmlResolver.parse("owner/model"),
                         SHA,
                         List.of(
                                 new HuggingFaceGgmlResolver.RepositoryFile(
-                                        "model-00001-of-00002.gguf", 1),
-                                new HuggingFaceGgmlResolver.RepositoryFile(
-                                        "model-00002-of-00002.gguf", 1))));
-        assertTrue(onlyShards.getMessage().contains("Split GGUF shard"));
+                                        "model-00001-of-00002.gguf", 1))));
+        assertTrue(incompleteOnly.getMessage().contains("Split GGUF shard"));
 
+        // Incomplete split shard is ignored when a valid monolithic GGUF is also present.
         HuggingFaceGgmlResolver.Discovery mixed = HuggingFaceGgmlResolver.resolve(
                 HuggingFaceGgmlResolver.parse("owner/model"),
                 SHA,
@@ -327,6 +361,7 @@ class HuggingFaceGgmlResolverTest {
                         new HuggingFaceGgmlResolver.RepositoryFile("model-Q4_K_M.gguf", 2)));
         assertEquals(1, mixed.getCandidates().size());
         assertEquals("model-Q4_K_M.gguf", mixed.getCandidates().get(0).getPath());
+        assertFalse(mixed.getCandidates().get(0).isSplitArchive());
     }
 
     @Test

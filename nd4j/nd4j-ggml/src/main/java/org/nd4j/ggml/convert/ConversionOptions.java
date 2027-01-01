@@ -178,7 +178,26 @@ public class ConversionOptions {
      */
     private NativeExpertStreamStore.Config ssdExpertOffloadConfig;
 
-    /** Returns {@code true} when SSD / tiered MoE expert offloading is enabled. */
+    /**
+     * Automatically engage bounded NVMe SSD / flash MoE expert streaming when importing a GGUF whose
+     * 3D routed MoE tensors would exceed available device/host memory headroom (or when any single
+     * routed MoE tensor exceeds 2 GiB), even if {@link #ssdExpertOffloadConfig} is null.
+     *
+     * <p>Can be overridden at runtime via system property {@code nd4j.ggml.ssdExpertOffload} or
+     * environment variable {@code ND4J_GGML_SSD_EXPERT_OFFLOAD} ({@code auto|true|false}), with
+     * optional cache cap {@code nd4j.ggml.ssdExpertCacheBytes} / {@code ND4J_GGML_SSD_EXPERT_CACHE_BYTES}.</p>
+     */
+    @Builder.Default
+    private boolean autoSsdExpertOffload = true;
+
+    /**
+     * Fraction of detected available memory above which {@link #autoSsdExpertOffload} engages
+     * bounded SSD expert streaming instead of eagerly materializing all 3D routed MoE tensors.
+     */
+    @Builder.Default
+    private double autoSsdExpertOffloadMemoryFraction = 0.65;
+
+    /** Returns {@code true} when explicit SSD / tiered MoE expert offloading is configured. */
     public boolean isSsdExpertOffloadEnabled() {
         return ssdExpertOffloadConfig != null;
     }

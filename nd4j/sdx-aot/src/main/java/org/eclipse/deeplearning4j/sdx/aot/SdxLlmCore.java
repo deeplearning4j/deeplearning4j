@@ -30,7 +30,9 @@ import org.eclipse.deeplearning4j.llm.tokenizer.HuggingFaceTokenizer;
 import org.eclipse.deeplearning4j.llm.tokenizer.Tokenizer;
 import org.nd4j.autodiff.samediff.SameDiff;
 import org.nd4j.autodiff.samediff.diagnostics.DspDiagnostics;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.ggml.GGMLModelImport;
+import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.shade.jackson.databind.JsonNode;
 import org.nd4j.shade.jackson.databind.ObjectMapper;
 import org.nd4j.shade.jackson.databind.node.ArrayNode;
@@ -86,7 +88,7 @@ public final class SdxLlmCore implements SdxLlmModel {
         JsonNode opts = optionsJson == null || optionsJson.isEmpty()
                 ? MAPPER.createObjectNode() : MAPPER.readTree(optionsJson);
 
-        SameDiff decoder = loadDecoder(modelPath);
+        SameDiff decoder = loadDecoder(modelPath, opts);
         Tokenizer tokenizer = resolveTokenizer(modelPath, tokenizerPath);
 
         int maxNewTokens = opts.path("maxNewTokens").asInt(128);
@@ -99,9 +101,11 @@ public final class SdxLlmCore implements SdxLlmModel {
                         .tokenizer(tokenizer)
                         .samplingConfig(sampling)
                         .maxNewTokens(maxNewTokens)
-                        .graphOptimizerEnabled(graphOptimizer);
+                        .graphOptimizerEnabled(graphOptimizer)
+                        .closeExpertStreamStoreOnClose(true);
         configureKvCache(configBuilder, opts);
         configurePrefixCache(configBuilder, modelPath, opts);
+        configureSsdExpertOffloadPipeline(configBuilder, opts);
         GenerationPipelineConfig config = configBuilder.build();
 
         GenerationPipeline pipeline = GenerationPipeline.create(config);
@@ -224,8 +228,142 @@ public final class SdxLlmCore implements SdxLlmModel {
         }
     }
 
+    static void configureSsdExpertOffloadPipeline(
+            GenerationPipelineConfig.GenerationPipelineConfigBuilder builder,
+            JsonNode opts) {
+        if (opts == null) {
+            return;
+        }
+        JsonNode ssd = opts.path("ssdExpertOffload");
+        if (ssd.isObject()) {
+            if (ssd.has("widePrefillEnabled")) {
+                builder.ssdWidePrefillEnabled(ssd.path("widePrefillEnabled").asBoolean(true));
+            }
+            if (ssd.path("widePrefillMaxChunkSize").isNumber()
+                    && ssd.path("widePrefillMaxChunkSize").asInt(0) > 0) {
+                builder.ssdWidePrefillMaxChunkSize(ssd.path("widePrefillMaxChunkSize").asInt());
+            }
+        }
+    }
+
+    static ConversionOptions buildGgufConversionOptions(JsonNode opts) {
+        ConversionOptions options = ConversionOptions.forInference();
+        if (opts == null || opts.isMissingNode() || opts.isNull()) {
+            return options;
+        }
+        JsonNode ssd = opts.path("ssdExpertOffload");
+        if (ssd.isMissingNode() || ssd.isNull()) {
+            return options;
+        }
+        if (ssd.isBoolean()) {
+            if (!ssd.asBoolean()) {
+                options.setAutoSsdExpertOffload(false);
+                options.setSsdExpertOffloadConfig(null);
+                return options;
+            }
+            options.setAutoSsdExpertOffload(true);
+            options.setSsdExpertOffloadConfig(NativeExpertStreamStore.Config.builder()
+                    .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                    .useIoUring(true)
+                    .useODirect(true)
+                    .apstKeepAlive(false)
+                    .build());
+            return options;
+        }
+        if (ssd.isTextual()) {
+            String mode = ssd.asText("").trim().toLowerCase(Locale.ROOT);
+            if ("off".equals(mode) || "false".equals(mode) || "disabled".equals(mode)) {
+                options.setAutoSsdExpertOffload(false);
+                options.setSsdExpertOffloadConfig(null);
+                return options;
+            }
+            if ("auto".equals(mode)) {
+                options.setAutoSsdExpertOffload(true);
+                options.setSsdExpertOffloadConfig(null);
+                return options;
+            }
+            if ("on".equals(mode) || "true".equals(mode) || "enabled".equals(mode)) {
+                options.setAutoSsdExpertOffload(true);
+                options.setSsdExpertOffloadConfig(NativeExpertStreamStore.Config.builder()
+                        .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                        .useIoUring(true)
+                        .useODirect(true)
+                        .apstKeepAlive(false)
+                        .build());
+                return options;
+            }
+            throw new IllegalArgumentException("Unsupported ssdExpertOffload mode: " + mode);
+        }
+        if (!ssd.isObject()) {
+            return options;
+        }
+        boolean autoEnabled = ssd.path("auto").asBoolean(true);
+        if (ssd.has("enabled") && !ssd.path("enabled").asBoolean(true)) {
+            options.setAutoSsdExpertOffload(false);
+            options.setSsdExpertOffloadConfig(null);
+            return options;
+        }
+        boolean explicitConfig = ssd.path("enabled").asBoolean(false)
+                || ssd.has("deviceCacheBytes") || ssd.has("hostCacheBytes")
+                || ssd.has("tierMode") || ssd.has("mirrorDir")
+                || ssd.has("histogramPath") || ssd.has("carEnabled");
+        if (!explicitConfig) {
+            options.setAutoSsdExpertOffload(autoEnabled);
+            if (ssd.path("memoryFraction").isNumber()) {
+                options.setAutoSsdExpertOffloadMemoryFraction(ssd.path("memoryFraction").asDouble(0.65));
+            }
+            return options;
+        }
+
+        NativeExpertStreamStore.Config.ConfigBuilder cb = NativeExpertStreamStore.Config.builder();
+        if (ssd.path("tierMode").isTextual()) {
+            String rawTier = ssd.path("tierMode").asText("").trim().toUpperCase(Locale.ROOT);
+            if (!rawTier.isEmpty()) {
+                cb.tierMode(NativeExpertStreamStore.TierMode.valueOf(rawTier));
+            }
+        }
+        if (ssd.path("deviceCacheBytes").isNumber()) {
+            cb.deviceCacheBytes(Math.max(0L, ssd.path("deviceCacheBytes").asLong()));
+        }
+        if (ssd.path("hostCacheBytes").isNumber()) {
+            cb.hostCacheBytes(Math.max(0L, ssd.path("hostCacheBytes").asLong()));
+        }
+        if (ssd.path("memoryFloorBytes").isNumber()) {
+            cb.memoryFloorBytes(Math.max(0L, ssd.path("memoryFloorBytes").asLong()));
+        }
+        if (ssd.has("useIoUring")) cb.useIoUring(ssd.path("useIoUring").asBoolean(true));
+        if (ssd.has("useODirect")) cb.useODirect(ssd.path("useODirect").asBoolean(true));
+        if (ssd.has("apstKeepAlive")) cb.apstKeepAlive(ssd.path("apstKeepAlive").asBoolean(false));
+        if (ssd.path("mirrorDir").isTextual() && !ssd.path("mirrorDir").asText("").isBlank()) {
+            cb.mirrorDir(java.nio.file.Path.of(ssd.path("mirrorDir").asText().trim()));
+        }
+        if (ssd.path("mirrorHeadPpm").isNumber()) cb.mirrorHeadPpm(ssd.path("mirrorHeadPpm").asInt());
+        if (ssd.path("mirrorMinExperts").isNumber()) cb.mirrorMinExperts(ssd.path("mirrorMinExperts").asInt());
+        if (ssd.path("histogramPath").isTextual() && !ssd.path("histogramPath").asText("").isBlank()) {
+            cb.histogramPath(java.nio.file.Path.of(ssd.path("histogramPath").asText().trim()));
+        }
+        if (ssd.has("autoHistogram")) cb.autoHistogram(ssd.path("autoHistogram").asBoolean(false));
+        if (ssd.path("autoHistogramFlushTokens").isNumber()) {
+            cb.autoHistogramFlushTokens(ssd.path("autoHistogramFlushTokens").asInt());
+        }
+        if (ssd.has("carEnabled")) cb.carEnabled(ssd.path("carEnabled").asBoolean(false));
+        if (ssd.path("carTau0").isNumber()) cb.carTau0((float) ssd.path("carTau0").asDouble());
+        if (ssd.path("carTau").isNumber()) cb.carTau((float) ssd.path("carTau").asDouble());
+        if (ssd.path("carMaxTokens").isNumber()) cb.carMaxTokens(ssd.path("carMaxTokens").asInt());
+        if (ssd.path("deviceId").isNumber()) cb.deviceId(ssd.path("deviceId").asInt());
+
+        options.setAutoSsdExpertOffload(autoEnabled);
+        options.setSsdExpertOffloadConfig(cb.build());
+        return options;
+    }
+
     /** Load a decoder graph from GGUF (via nd4j-ggml) or a native SameDiff format. */
     public static SameDiff loadDecoder(String modelPath) throws IOException {
+        return loadDecoder(modelPath, null);
+    }
+
+    /** Load a decoder graph from GGUF (via nd4j-ggml) or a native SameDiff format with optional JSON options. */
+    public static SameDiff loadDecoder(String modelPath, JsonNode opts) throws IOException {
         File modelFile = new File(modelPath);
         if (!modelFile.exists()) {
             throw new IOException("Model file not found: " + modelPath);
@@ -233,7 +371,8 @@ public final class SdxLlmCore implements SdxLlmModel {
         String name = modelFile.getName().toLowerCase(Locale.ROOT);
         if (name.endsWith(".gguf") || name.endsWith(".ggml")) {
             try {
-                return GGMLModelImport.importModel(modelFile);
+                ConversionOptions conversionOptions = buildGgufConversionOptions(opts);
+                return GGMLModelImport.importModel(modelFile, conversionOptions);
             } catch (Exception e) {
                 throw new IOException("GGUF import failed for " + modelPath, e);
             }
@@ -577,6 +716,7 @@ public final class SdxLlmCore implements SdxLlmModel {
         node.put("tokensPerSecond", r.getTokensPerSecond());
         node.put("firstTokenLatencyMs", r.getFirstTokenLatencyMs());
         node.put("finishReason", String.valueOf(r.getFinishReason()));
+        appendExpertStreamStats(node, pipeline.getExpertStreamStats());
         return node.toString();
     }
 
@@ -590,7 +730,34 @@ public final class SdxLlmCore implements SdxLlmModel {
         node.put("bosTokenId", tokenizer.getBosTokenId());
         node.put("eosTokenId", tokenizer.getEosTokenId());
         node.put("hasChatTemplate", tokenizer.getChatTemplate() != null);
+        appendExpertStreamStats(node, pipeline.getExpertStreamStats());
         return node.toString();
+    }
+
+    private static void appendExpertStreamStats(ObjectNode parent, NativeExpertStreamStore.Stats stats) {
+        if (stats == null) {
+            return;
+        }
+        ObjectNode s = parent.putObject("expertStreamStats");
+        s.put("tierMode", stats.getEffectiveTierMode().name());
+        s.put("ioBackend", stats.ioBackendName());
+        s.put("totalDeviceSlots", stats.getTotalDeviceSlots());
+        s.put("activeDeviceSlots", stats.getActiveDeviceSlots());
+        s.put("devicePoolBytes", stats.getDevicePoolBytes());
+        s.put("totalHostSlots", stats.getTotalHostSlots());
+        s.put("activeHostSlots", stats.getActiveHostSlots());
+        s.put("hostPoolBytes", stats.getHostPoolBytes());
+        s.put("tier0Hits", stats.getTier0Hits());
+        s.put("tier1HostHits", stats.getTier1HostHits());
+        s.put("tier2SsdMisses", stats.getTier2SsdMisses());
+        s.put("tier0HitRate", stats.tier0HitRate());
+        s.put("ssdAvoidanceRate", stats.ssdAvoidanceRate());
+        s.put("ssdBytesRead", stats.getSsdBytesRead());
+        s.put("effectiveSsdBandwidthGiBPerSec", stats.effectiveSsdBandwidthGiBPerSec());
+        s.put("overlapWaves", stats.getOverlapWaves());
+        s.put("multiWaveSplits", stats.getMultiWaveSplits());
+        s.put("mirrorRingReads", stats.getMirrorRingReads());
+        s.put("carSubstitutions", stats.getCarSubstitutions());
     }
 
     @Override

@@ -759,6 +759,110 @@ class SsdExpertStreamOffloadTest {
         }
     }
 
+    @Test
+    @DisplayName("Multi-shard split GGUF (-00001-of-00002) lazy SSD offload & auto-offload property parity")
+    void testSplitMultiShardGgufAutoSsdOffload(@TempDir Path tempDir) throws Exception {
+        float[] routerData = deterministicFloats(191, NUM_EXPERTS * D_IN);
+        float[] upData = deterministicFloats(192, NUM_EXPERTS * 2 * H_EXP * D_IN);
+        float[] downData = deterministicFloats(193, NUM_EXPERTS * D_IN * H_EXP);
+
+        Path shard1 = tempDir.resolve("moe-Q4-00001-of-00002.gguf");
+        Path shard2 = tempDir.resolve("moe-Q4-00002-of-00002.gguf");
+
+        try (GGUFWriter w1 = new GGUFWriter(shard1.toFile(), 3)) {
+            w1.addMetadata("general.architecture", "qwen3moe");
+            w1.addMetadataInt("split.no", 0);
+            w1.addMetadataInt("split.count", 2);
+            w1.addMetadataInt("qwen3moe.expert_count", NUM_EXPERTS);
+            w1.addMetadataInt("qwen3moe.expert_used_count", TOP_K);
+            w1.registerTensor("blk.0.ffn_gate_inp.weight", new long[]{D_IN, NUM_EXPERTS}, GGMLDataType.GGML_TYPE_F32);
+            w1.registerTensor("blk.0.ffn_gate_up_exps.weight", new long[]{D_IN, 2L * H_EXP, NUM_EXPERTS}, GGMLDataType.GGML_TYPE_F32);
+            w1.writeHeader();
+            w1.writeTensorData("blk.0.ffn_gate_inp.weight", floatArrayToLittleEndianBytes(routerData));
+            w1.writeTensorData("blk.0.ffn_gate_up_exps.weight", floatArrayToLittleEndianBytes(upData));
+            w1.finalizeFile();
+        }
+        try (GGUFWriter w2 = new GGUFWriter(shard2.toFile(), 3)) {
+            w2.addMetadataInt("split.no", 1);
+            w2.addMetadataInt("split.count", 2);
+            w2.registerTensor("blk.0.ffn_down_exps.weight", new long[]{H_EXP, D_IN, NUM_EXPERTS}, GGMLDataType.GGML_TYPE_F32);
+            w2.writeHeader();
+            w2.writeTensorData("blk.0.ffn_down_exps.weight", floatArrayToLittleEndianBytes(downData));
+            w2.finalizeFile();
+        }
+
+        long expertTotal = ((long) (2 * H_EXP) * D_IN + (long) D_IN * H_EXP) * 4L;
+        String prevMode = System.getProperty("nd4j.ggml.ssdExpertOffload");
+        String prevCache = System.getProperty("nd4j.ggml.ssdExpertCacheBytes");
+        System.setProperty("nd4j.ggml.ssdExpertOffload", "true");
+        System.setProperty("nd4j.ggml.ssdExpertCacheBytes", String.valueOf(expertTotal * 4L));
+        Map<String, INDArray> loadedWeights = Collections.emptyMap();
+        GGMLToSameDiffConverter converter = new GGMLToSameDiffConverter(ConversionOptions.forInference());
+        try {
+            // Confirm auto-offload activates on estimateModelSize & spans both split shards
+            ModelSizeInfo est = converter.estimateModelSize(shard1.toFile());
+            long fullColdBytes = expertTotal * NUM_EXPERTS;
+            assertTrue(est.getTotalBytes() < fullColdBytes,
+                    "Expected auto-offload estimateModelSize < full cold experts: "
+                            + est.getTotalBytes() + " vs cold=" + fullColdBytes);
+
+            try (GGUFReader reader = new GGUFReader(shard1.toFile())) {
+                loadedWeights = converter.loadWeightsFromGGUF(reader, reader.getTensorInfos(), null);
+            }
+            assertFalse(loadedWeights.containsKey("blk.0.ffn_gate_up_exps.weight"));
+            assertFalse(loadedWeights.containsKey("blk.0.ffn_down_exps.weight"));
+            assertTrue(loadedWeights.containsKey(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY));
+            assertNotNull(converter.getLastExpertStreamStore());
+
+            ArchitectureConfig archCfg = ArchitectureConfig.builder()
+                    .hiddenSize(D_IN)
+                    .numExperts(NUM_EXPERTS)
+                    .numExpertsPerToken(TOP_K)
+                    .expertGatingFunc(ArchitectureConfig.EXPERT_GATING_SOFTMAX)
+                    .expertWeightsNorm(true)
+                    .build();
+
+            try (NativeExpertStreamStore store = converter.getLastExpertStreamStore();
+                 INDArray routerW = Nd4j.createFromArray(routerData).reshape(NUM_EXPERTS, D_IN);
+                 INDArray wUp = Nd4j.createFromArray(upData).reshape(NUM_EXPERTS, 2 * H_EXP, D_IN);
+                 INDArray wDown = Nd4j.createFromArray(downData).reshape(NUM_EXPERTS, D_IN, H_EXP);
+                 INDArray input = Nd4j.createFromArray(deterministicFloats(194, 4 * D_IN)).reshape(1, 4, D_IN)) {
+
+                Map<String, INDArray> refWeights = new HashMap<>();
+                refWeights.put("blk.0.ffn_gate_inp.weight", routerW.dup());
+                refWeights.put("blk.0.ffn_gate_up_exps.weight", wUp.dup());
+                refWeights.put("blk.0.ffn_down_exps.weight", wDown.dup());
+
+                try (SameDiff refSd = SameDiff.create();
+                     SameDiff ssdSd = SameDiff.create()) {
+                    SDVariable refIn = refSd.placeHolder("x", DataType.FLOAT, -1, -1, D_IN);
+                    SDVariable refOutVar = RoutedMoeFfn.build(refSd, refIn, 0, archCfg, refWeights, DataType.FLOAT);
+
+                    SDVariable ssdIn = ssdSd.placeHolder("x", DataType.FLOAT, -1, -1, D_IN);
+                    SDVariable ssdOutVar = RoutedMoeFfn.build(ssdSd, ssdIn, 0, archCfg, loadedWeights, DataType.FLOAT);
+
+                    INDArray refOut = refSd.output(Collections.singletonMap("x", input), refOutVar.name()).get(refOutVar.name());
+                    INDArray ssdOut = ssdSd.output(Collections.singletonMap("x", input), ssdOutVar.name()).get(ssdOutVar.name());
+                    try {
+                        double maxDiff = Transforms.abs(refOut.sub(ssdOut)).maxNumber().doubleValue();
+                        assertTrue(maxDiff < TOL, "Split GGUF auto-SSD offload mismatch: maxDiff=" + maxDiff);
+                    } finally {
+                        refOut.close();
+                        ssdOut.close();
+                    }
+                }
+            }
+        } finally {
+            if (prevMode == null) System.clearProperty("nd4j.ggml.ssdExpertOffload");
+            else System.setProperty("nd4j.ggml.ssdExpertOffload", prevMode);
+            if (prevCache == null) System.clearProperty("nd4j.ggml.ssdExpertCacheBytes");
+            else System.setProperty("nd4j.ggml.ssdExpertCacheBytes", prevCache);
+            for (INDArray arr : loadedWeights.values()) {
+                if (arr != null && !arr.wasClosed()) arr.close();
+            }
+        }
+    }
+
     private static void registerFusedLayer(NativeExpertStreamStore store, Path upFile, Path downFile,
                                            long upPiece, long downPiece) {
         store.registerLayer(NativeExpertStreamStore.LayerSpec.builder()

@@ -1134,14 +1134,18 @@ final class SdxGgufModelPreparer {
             } catch (NoSuchAlgorithmException impossible) {
                 throw new IllegalStateException("SHA-256 is unavailable", impossible);
             }
+            java.util.List<java.io.File> shards =
+                    org.nd4j.ggml.format.GGUFReader.resolveSplitShardFiles(source.toFile());
             long bytes = 0;
             byte[] buffer = new byte[1024 * 1024];
-            try (InputStream input = Files.newInputStream(source)) {
-                int read;
-                while ((read = input.read(buffer)) >= 0) {
-                    if (read == 0) continue;
-                    digest.update(buffer, 0, read);
-                    bytes += read;
+            for (java.io.File shard : shards) {
+                try (InputStream input = Files.newInputStream(shard.toPath())) {
+                    int read;
+                    while ((read = input.read(buffer)) >= 0) {
+                        if (read == 0) continue;
+                        digest.update(buffer, 0, read);
+                        bytes += read;
+                    }
                 }
             }
             StringBuilder sha256 = new StringBuilder(64);

@@ -1,5 +1,47 @@
 [
   {
+    "name": "org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore$Config",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore$Stats",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore$TierMode",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore$LayerSpec",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
+    "name": "org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore$PieceSpec",
+    "allDeclaredConstructors": true,
+    "allDeclaredMethods": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "ch.qos.logback.core.ConsoleAppender",
     "allDeclaredConstructors": true,
     "allPublicMethods": true
