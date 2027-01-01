@@ -93,16 +93,19 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mvn -B -ntp -Pcpu,tokenizers-native,sdx,sdx-native \
-            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx,nd4j/nd4j-tokenizers/tokenizers-native \
+          mvn -B -ntp -Ptokenizers-native,sdx,sdx-native \
+            -pl nd4j/samediff-audio,nd4j/samediff-vlm,nd4j/samediff-llm,nd4j/nd4j-ggml,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model,nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx,nd4j/nd4j-tokenizers/tokenizers-native \
             -am install -DskipTests -Dmaven.javadoc.skip=true \
             -Dlibtokenizers.cpu.compile.skip=true \
             -Djavacpp.compiler.skip=true
           # Pure-Java unit tests do not load native shared libraries; satisfy the
-          # platform-classifier coordinates declared for GraalVM AOT packaging.
+          # backend + platform-classifier coordinates declared for GraalVM AOT packaging.
           STUB_JAR="${RUNNER_TEMP}/empty-native-stub.jar"
           mkdir -p "${RUNNER_TEMP}/stub"
           jar cf "${STUB_JAR}" -C "${RUNNER_TEMP}/stub" .
+          mvn -B -ntp install:install-file -Dfile="${STUB_JAR}" \
+            -DgroupId=org.eclipse.deeplearning4j -DartifactId=nd4j-native \
+            -Dversion=1.0.0-SNAPSHOT -Dpackaging=jar
           mvn -B -ntp install:install-file -Dfile="${STUB_JAR}" \
             -DgroupId=org.eclipse.deeplearning4j -DartifactId=nd4j-native \
             -Dversion=1.0.0-SNAPSHOT -Dpackaging=jar -Dclassifier=linux-x86_64
