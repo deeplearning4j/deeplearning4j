@@ -189,7 +189,10 @@ DL4J_AOT_SOURCE_ROOTS=(
   nd4j/nd4j-tokenizers/tokenizers-native-preset
   nd4j/nd4j-tokenizers/tokenizers-native
   nd4j/nd4j-ggml
+  nd4j/samediff-pipeline-core
   nd4j/samediff-llm
+  nd4j/samediff-vlm
+  nd4j/samediff-audio
   nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx
   nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model
   nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-preset
@@ -606,7 +609,10 @@ declare -A MODULE_ROOTS=(
   [tokenizers-native-preset]="nd4j/nd4j-tokenizers/tokenizers-native-preset"
   [tokenizers-native]="nd4j/nd4j-tokenizers/tokenizers-native"
   [nd4j-ggml]="nd4j/nd4j-ggml"
+  [samediff-pipeline-core]="nd4j/samediff-pipeline-core"
   [samediff-llm]="nd4j/samediff-llm"
+  [samediff-vlm]="nd4j/samediff-vlm"
+  [samediff-audio]="nd4j/samediff-audio"
   [nd4j-sdx-preset]="nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-preset"
   [nd4j-sdx-model]="nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx-model"
   [nd4j-sdx]="nd4j/nd4j-backends/nd4j-backend-impls/nd4j-sdx"
@@ -622,7 +628,10 @@ declare -A MODULE_CLASS_DIRS=(
   [tokenizers-native-preset]="$FRESH_CLASSES_ROOT/tokenizers-native-preset"
   [tokenizers-native]="$FRESH_CLASSES_ROOT/tokenizers-native"
   [nd4j-ggml]="$FRESH_CLASSES_ROOT/nd4j-ggml"
+  [samediff-pipeline-core]="$FRESH_CLASSES_ROOT/samediff-pipeline-core"
   [samediff-llm]="$FRESH_CLASSES_ROOT/samediff-llm"
+  [samediff-vlm]="$FRESH_CLASSES_ROOT/samediff-vlm"
+  [samediff-audio]="$FRESH_CLASSES_ROOT/samediff-audio"
   [nd4j-sdx-preset]="$FRESH_CLASSES_ROOT/nd4j-sdx-preset"
   [nd4j-sdx-model]="$FRESH_CLASSES_ROOT/nd4j-sdx-model"
   [nd4j-sdx]="$FRESH_CLASSES_ROOT/nd4j-sdx"
@@ -638,7 +647,10 @@ declare -A MODULE_PROBE_CLASSES=(
   [tokenizers-native-preset]="org/eclipse/deeplearning4j/tokenizers/presets/TokenizersPresets.class"
   [tokenizers-native]="org/eclipse/deeplearning4j/tokenizers/NativeTokenizer.class"
   [nd4j-ggml]="org/nd4j/ggml/GGMLModelImport.class"
+  [samediff-pipeline-core]="org/eclipse/deeplearning4j/pipeline/Pipeline.class"
   [samediff-llm]="org/eclipse/deeplearning4j/llm/tokenizer/HuggingFaceTokenizer.class"
+  [samediff-vlm]="org/eclipse/deeplearning4j/vlm/model/VisionLanguageModel.class"
+  [samediff-audio]="org/eclipse/deeplearning4j/audio/whisper/WhisperModel.class"
   [nd4j-sdx-preset]="org/nd4j/dsp/runtime/presets/SdxRuntimePresets.class"
   [nd4j-sdx-model]="org/nd4j/dsp/model/SdxLlmNative.class"
   [nd4j-sdx]="org/nd4j/dsp/runtime/SdxRuntime.class"
@@ -654,7 +666,10 @@ FRESH_COMPILE_ORDER=(
   tokenizers-native-preset
   tokenizers-native
   nd4j-ggml
+  samediff-pipeline-core
   samediff-llm
+  samediff-vlm
+  samediff-audio
   nd4j-sdx-preset
   nd4j-sdx-model
   nd4j-sdx
@@ -678,7 +693,7 @@ MAVEN_DEPENDENCY_ARGUMENTS_SHA256="$(
   printf '%s\n' \
     "profile=cpu-managed" \
     "reactor_modules=nd4j-api,nd4j-native-api,nd4j-presets-common,nd4j-native-preset,nd4j-cpu-backend-common,nd4j-native" \
-    "target_modules=tokenizers-native-preset,tokenizers-native,nd4j-ggml,samediff-llm,nd4j-sdx-preset,nd4j-sdx-model,nd4j-sdx,sdx-aot" \
+    "target_modules=tokenizers-native-preset,tokenizers-native,nd4j-ggml,samediff-pipeline-core,samediff-llm,samediff-vlm,samediff-audio,nd4j-sdx-preset,nd4j-sdx-model,nd4j-sdx,sdx-aot" \
     "dependency_scope=runtime" \
     "compiler_goal=compiler:compile" \
     "${maven_compile_flags[@]}" |
@@ -703,7 +718,7 @@ for module_id in nd4j-api nd4j-native-api nd4j-presets-common nd4j-native-preset
     fail "fresh Maven reactor compilation omitted ${MODULE_PROBE_CLASSES[$module_id]} for $module_id"
 done
 
-for module_id in tokenizers-native-preset tokenizers-native nd4j-ggml samediff-llm nd4j-sdx-preset nd4j-sdx-model nd4j-sdx sdx-aot; do
+for module_id in tokenizers-native-preset tokenizers-native nd4j-ggml samediff-pipeline-core samediff-llm samediff-vlm samediff-audio nd4j-sdx-preset nd4j-sdx-model nd4j-sdx sdx-aot; do
   module_root="$DL4J_ROOT/${MODULE_ROOTS[$module_id]}"
   module_classes="${MODULE_CLASS_DIRS[$module_id]}"
   mkdir -p "$module_classes"
@@ -777,12 +792,15 @@ declare -A CURRENT_CLASSPATH_DIRS=(
   [tokenizers-native-preset]="$FRESH_CLASSES_ROOT/tokenizers-native-preset"
   [tokenizers-native]="$FRESH_CLASSES_ROOT/tokenizers-native"
   [nd4j-ggml]="$FRESH_CLASSES_ROOT/nd4j-ggml"
+  [samediff-pipeline-core]="$FRESH_CLASSES_ROOT/samediff-pipeline-core"
   [samediff-llm]="$FRESH_CLASSES_ROOT/samediff-llm"
+  [samediff-vlm]="$FRESH_CLASSES_ROOT/samediff-vlm"
+  [samediff-audio]="$FRESH_CLASSES_ROOT/samediff-audio"
   [nd4j-sdx]="$FRESH_CLASSES_ROOT/nd4j-sdx"
   [nd4j-sdx-model]="$FRESH_CLASSES_ROOT/nd4j-sdx-model"
   [nd4j-sdx-preset]="$FRESH_CLASSES_ROOT/nd4j-sdx-preset"
 )
-CURRENT_CLASSPATH_IDS=(nd4j-native-runtime tokenizers-native-preset tokenizers-native nd4j-ggml samediff-llm nd4j-sdx nd4j-sdx-model nd4j-sdx-preset)
+CURRENT_CLASSPATH_IDS=(nd4j-native-runtime tokenizers-native-preset tokenizers-native nd4j-ggml samediff-pipeline-core samediff-llm samediff-vlm samediff-audio nd4j-sdx nd4j-sdx-model nd4j-sdx-preset)
 OVERRIDDEN_CLASSPATH_ARTIFACT_IDS=(
   nd4j-api
   nd4j-native-api
@@ -793,7 +811,10 @@ OVERRIDDEN_CLASSPATH_ARTIFACT_IDS=(
   tokenizers-native-preset
   tokenizers-native
   nd4j-ggml
+  samediff-pipeline-core
   samediff-llm
+  samediff-vlm
+  samediff-audio
   nd4j-sdx
   nd4j-sdx-model
   nd4j-sdx-preset

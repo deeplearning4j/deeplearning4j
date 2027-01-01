@@ -760,7 +760,7 @@ jobs:
           done
           mvn -B -ntp -T 1C install \
             -Pcpu-managed,sdx \
-            -pl :nd4j-api,:nd4j-native-api,:nd4j-presets-common,:nd4j-cpu-backend-common,:nd4j-ggml,:samediff-llm,:nd4j-sdx-model \
+            -pl :nd4j-api,:nd4j-native-api,:nd4j-presets-common,:nd4j-cpu-backend-common,:nd4j-ggml,:samediff-pipeline-core,:samediff-llm,:samediff-vlm,:samediff-audio,:nd4j-sdx-model \
             -DskipTests -Dmaven.javadoc.skip=true -Djavacpp.skip=true -Dlibnd4j.native.compile.skip=true
           mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native/pom.xml \
             -Djavacpp.platform=android-arm64 dependency:resolve

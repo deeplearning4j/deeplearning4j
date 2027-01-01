@@ -477,10 +477,16 @@ jobs:
             </activeProfiles>
           </settings>
           EOF
-          for pom_dir in . nd4j nd4j/nd4j-backends nd4j/nd4j-backends/nd4j-backend-impls nd4j/nd4j-tokenizers; do
+          for pom_dir in . nd4j nd4j/nd4j-backends nd4j/nd4j-backends/nd4j-api-parent nd4j/nd4j-backends/nd4j-backend-impls nd4j/nd4j-tokenizers; do
             JAVA_HOME="${JAVA17_HOME}" PATH="${JAVA17_HOME}/bin:${PATH}" \
               mvn -B -ntp -N -f "${pom_dir}/pom.xml" install -DskipTests
           done
+          # Install local reactor dependencies required by sdx-aot (including samediff-audio/vlm/llm)
+          JAVA_HOME="${JAVA17_HOME}" PATH="${JAVA17_HOME}/bin:${PATH}" \
+            mvn -B -ntp -T 1C install \
+              -Pcpu-managed,sdx \
+              -pl :nd4j-api,:nd4j-native-api,:nd4j-presets-common,:nd4j-cpu-backend-common,:nd4j-ggml,:samediff-pipeline-core,:samediff-llm,:samediff-vlm,:samediff-audio,:nd4j-sdx-model \
+              -DskipTests -Dmaven.javadoc.skip=true -Djavacpp.skip=true -Dlibnd4j.native.compile.skip=true
           # Install local nd4j-native-preset (contains the iOS SharedCompilerRuntime skip fix)
           JAVA_HOME="${JAVA17_HOME}" PATH="${JAVA17_HOME}/bin:${PATH}" \
             mvn -B -ntp -f nd4j/nd4j-backends/nd4j-backend-impls/nd4j-native-preset/pom.xml install -DskipTests

@@ -4480,13 +4480,23 @@ class ReleaseValidationTest(unittest.TestCase):
                     ),
                     sass(80, 86, 90) + ptx(90),
                 ),
-                # Windows CUDA < 12.8 lacks ZSTD fatbin compression and relies on sm_80
-                # minor-version binary compatibility for 8.6/8.9 to stay below PE32+'s 2 GiB limit.
+                # CUDA < 12.8 lacks ZSTD fatbin compression and relies on sm_80
+                # minor-version binary compatibility for 8.6/8.9 to stay below the 2 GiB
+                # image/relocation limit on both Windows PE32+ and Linux x86_64 ELF.
                 (
                     "release on Windows CUDA 12.6",
                     "",
                     "release",
                     'set(WIN32 ON)\nset(CMAKE_CUDA_COMPILER_VERSION "12.6.85")\nset(CMAKE_CUDA_COMPILER "{}")\n'.format(
+                        executable("nvcc-12.6", ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90"])
+                    ),
+                    sass(80, 90) + ptx(90),
+                ),
+                (
+                    "release on Linux CUDA 12.6",
+                    "",
+                    "release",
+                    'set(CMAKE_CUDA_COMPILER_VERSION "12.6.85")\nset(CMAKE_CUDA_COMPILER "{}")\n'.format(
                         executable("nvcc-12.6", ["sm_75", "sm_80", "sm_86", "sm_89", "sm_90"])
                     ),
                     sass(80, 90) + ptx(90),

@@ -1164,10 +1164,12 @@ function(resolve_cuda_architectures COMPUTE_VALUE PROFILE_VALUE)
     elseif(_requested_lower STREQUAL "release" OR _requested_lower STREQUAL "all")
         set(_profile "release")
         set(_release_arches "${SD_CUDA_RELEASE_ARCHITECTURES}")
-        if(WIN32 AND CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
+        if(CMAKE_CUDA_COMPILER_VERSION AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
             # CUDA toolkits before 12.8 lack ZSTD --compress-mode=size fatbin
             # compression and fall back to LZ4, pushing sm_80/86/90 + compute_90
-            # past Windows PE32+'s 2 GiB image ceiling (LINK fatal error LNK1248).
+            # past the 2 GiB image/relocation ceiling on both Windows PE32+
+            # (LINK fatal error LNK1248) and Linux x86_64 ELF (R_X86_64_PC32 /
+            # R_X86_64_REX_GOTPCRELX relocation truncated to fit).
             # Per NVIDIA binary compatibility (sm_X.Y runs natively with zero JIT
             # on all sm_X.Z where Z >= Y), sm_80 covers 8.0/8.6/8.7/8.9 natively
             # while sm_90 covers Hopper and compute_90 PTX covers newer GPUs.
