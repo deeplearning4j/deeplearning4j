@@ -30,6 +30,7 @@
 #include <cuda.h>
 #include <dsp/NativeOpsDsp.h>
 #include <execution/LaunchContext.h>
+#include <execution/ZludaRuntime.h>
 #include <graph/DspBufferPool.h>
 #include <graph/DspSegmentLifecycle.h>
 #include <graph/DspDiagnostics.h>
@@ -3257,8 +3258,11 @@ void captureCopy(WorkspaceLedgerScenario& scenario, void* dst, const void* src, 
     guard.commit();
   }
   if (scenario.graph == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: the capture produced no graph");
-  throwIfCaptureReplayFailed(cudaGraphInstantiateWithFlags(&scenario.exec, scenario.graph, 0),
-                             "cudaGraphInstantiateWithFlags");
+  {
+    const cudaError_t instErr = cudaGraphInstantiateWithFlags(&scenario.exec, scenario.graph, 0);
+    sd::zluda::clearGraphInstantiateFenceAfterSuccess(instErr);
+    throwIfCaptureReplayFailed(instErr, "cudaGraphInstantiateWithFlags");
+  }
 }
 
 // A stream ordered after the held read cannot complete while the gate holds it; one that is not
@@ -3510,8 +3514,11 @@ void dbCaptureAndReplay(OpaqueDataBuffer *dstBuffer, OpaqueDataBuffer *srcBuffer
     guard.commit();
   }
   if (replay.graph == nullptr) THROW_EXCEPTION("dbCaptureAndReplay: the capture produced no graph");
-  throwIfCaptureReplayFailed(cudaGraphInstantiateWithFlags(&replay.exec, replay.graph, 0),
-                             "cudaGraphInstantiateWithFlags");
+  {
+    const cudaError_t instErr = cudaGraphInstantiateWithFlags(&replay.exec, replay.graph, 0);
+    sd::zluda::clearGraphInstantiateFenceAfterSuccess(instErr);
+    throwIfCaptureReplayFailed(instErr, "cudaGraphInstantiateWithFlags");
+  }
 
   sd::DataBuffer* refillTarget = copies ? src : dst;
   for (int launch = 0; launch < launches; launch++) {

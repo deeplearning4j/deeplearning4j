@@ -27,6 +27,7 @@
 
 #include <cuda.h>
 #include <execution/AffinityManager.h>
+#include <execution/ZludaRuntime.h>
 #include <graph/RandomGeneratorDeviceState.h>
 #include <graph/CaptureStateGuard.h>
 #include <helpers/DebugHelper.h>
@@ -464,6 +465,7 @@ bool CudaGraphHandle::instantiate() {
     // Default ON — can be disabled via ND4J_TRITON_GRAPH_AUTOFREE=false env var.
     unsigned long long instantiateFlags = cudaGraphInstantiateFlagAutoFreeOnLaunch;
     cudaError_t err = cudaGraphInstantiateWithFlags(&_graphExec, _graph, instantiateFlags);
+    sd::zluda::clearGraphInstantiateFenceAfterSuccess(err);
 
     // Store the error code for the caller to inspect (OOM detection)
     _lastInstantiateError = static_cast<int>(err);
@@ -593,6 +595,7 @@ bool CudaGraphHandle::reInstantiate() {
     unsigned long long instantiateFlags = sd::env_tritonGraphAutoFree()
         ? cudaGraphInstantiateFlagAutoFreeOnLaunch : 0;
     cudaError_t err = cudaGraphInstantiateWithFlags(&_graphExec, _graph, instantiateFlags);
+    sd::zluda::clearGraphInstantiateFenceAfterSuccess(err);
 
     if (_deviceId != prevDevice) {
         cudaSetDevice(prevDevice);

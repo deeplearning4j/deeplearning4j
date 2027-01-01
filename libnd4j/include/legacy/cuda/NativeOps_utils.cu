@@ -35,6 +35,7 @@
 #include <helpers/ConstantHelper.h>
 #include <execution/LaunchContext.h>
 #include <execution/AffinityManager.h>
+#include <execution/ZludaRuntime.h>
 #include <execution/cuda/LaunchDims.h>
 #include <loops/special_kernels.h>
 #include <system/type_boilerplate.h>
@@ -63,6 +64,7 @@ void initializeDevicesAndFunctions() {
     static bool initialized = false;
     std::lock_guard<std::mutex> initializationLock(initializationMutex);
     if (!initialized) {
+      sd::zluda::initializeZludaRuntime();
       int devCnt = 0;
       auto deviceCountResult = cudaGetDeviceCount(&devCnt);
       if (deviceCountResult != cudaSuccess) {

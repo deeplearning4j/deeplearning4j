@@ -26,6 +26,7 @@
 #ifdef SD_CUDA
 
 #include <execution/AffinityManager.h>
+#include <execution/ZludaRuntime.h>
 #include <graph/RandomGeneratorDeviceState.h>
 #include <graph/CaptureStateGuard.h>
 #include <helpers/logger.h>
@@ -257,6 +258,7 @@ std::shared_ptr<CudaGraphHandle> CudaGraphScheduler::endCapture(cudaStream_t str
     char logBuffer[1024] = {0};
 
     err = cudaGraphInstantiate(&graphExec, cudaGraph, &errorNode, logBuffer, sizeof(logBuffer));
+    sd::zluda::clearGraphInstantiateFenceAfterSuccess(err);
 
     if (state.deviceId != prevDevice) {
         cudaSetDevice(prevDevice);

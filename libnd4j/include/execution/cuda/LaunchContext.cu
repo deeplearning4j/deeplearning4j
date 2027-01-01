@@ -24,6 +24,7 @@
 #include <execution/AffinityManager.h>
 #include <execution/KernelStatusRecord.h>
 #include <execution/LaunchContext.h>
+#include <execution/ZludaRuntime.h>
 #include <execution/cuda/VendorDelegation.h>
 #include <graph/RandomGeneratorDeviceState.h>
 #include <graph/CaptureStateGuard.h>
@@ -500,6 +501,7 @@ bool LaunchContext::instantiateGraph(cudaGraph_t graph, cudaGraphExec_t* outGrap
   char logBuffer[1024] = {0};
 
   cudaError_t err = cudaGraphInstantiate(outGraphExec, graph, &errorNode, logBuffer, sizeof(logBuffer));
+  sd::zluda::clearGraphInstantiateFenceAfterSuccess(err);
 
   if (err != cudaSuccess) {
     sd_printf("LaunchContext::instantiateGraph failed: %s", cudaGetErrorString(err));

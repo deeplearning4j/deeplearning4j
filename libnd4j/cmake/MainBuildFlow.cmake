@@ -688,6 +688,7 @@ function(collect_all_sources out_source_list)
             ShapeBufferPlatformHelper.cpp
             ShapeBuilders.cpp
             ShapeUtils.cpp
+            SimpleJson.cpp
             SimpleReadWriteLock.cpp
             StringMovement.cpp
             StringUtils.cpp
@@ -1553,6 +1554,18 @@ function(create_and_link_library)
     set(MAIN_LIB_NAME "${SD_LIBRARY_NAME}")
 
     if(NOT TARGET ${OBJECT_LIB_NAME})
+        if(SD_HIP)
+            set(_hip_cu_sources "")
+            foreach(_src IN LISTS ALL_SOURCES)
+                if(_src MATCHES "\\.cu$")
+                    list(APPEND _hip_cu_sources "${_src}")
+                endif()
+            endforeach()
+            if(_hip_cu_sources)
+                sd_mark_hip_sources(${_hip_cu_sources})
+            endif()
+            unset(_hip_cu_sources)
+        endif()
         add_library(${OBJECT_LIB_NAME} OBJECT ${ALL_SOURCES})
         if(WIN32 AND SD_ZLUDA)
             # Set these before any CUDA-generated build rule is emitted. The
@@ -1864,7 +1877,7 @@ function(create_and_link_library)
             target_include_directories(${OBJECT_LIB_NAME} BEFORE PUBLIC ${FLATBUFFERS_INCLUDES})
         endif()
 
-        if(SD_CUDA)
+        if(SD_CUDA AND NOT SD_HIP)
             # Find the CUDA Toolkit to make the CUDA::toolkit target available.
             find_package(CUDAToolkit REQUIRED)
 
@@ -1899,6 +1912,13 @@ function(create_and_link_library)
             endif()
 
             message(STATUS "🚀 CUDA object library configured with enhanced template support")
+        elseif(SD_HIP)
+            target_link_libraries(${OBJECT_LIB_NAME} PUBLIC sd_hip_runtime)
+            if(DEFINED CMAKE_HIP_ARCHITECTURES AND CMAKE_HIP_ARCHITECTURES)
+                set_target_properties(${OBJECT_LIB_NAME} PROPERTIES
+                    HIP_ARCHITECTURES "${CMAKE_HIP_ARCHITECTURES}")
+            endif()
+            message(STATUS "🚀 Native HIP object library configured (single-source .cu -> HIP via hip_shim/)")
         endif()
 
         target_include_directories(${OBJECT_LIB_NAME} PUBLIC
@@ -2135,9 +2155,12 @@ function(create_and_link_library)
     # For IMPORTED targets (partial linking), linking is handled by PartialLinking.cmake
     message(STATUS "DEBUG: SD_PARTIAL_LINKED_TARGET=${SD_PARTIAL_LINKED_TARGET}, SD_CUDA=${SD_CUDA}, MAIN_LIB_NAME=${MAIN_LIB_NAME}")
     if(NOT SD_PARTIAL_LINKED_TARGET)
-        if(SD_CUDA)
+        if(SD_CUDA AND NOT SD_HIP)
             message(STATUS "DEBUG: About to call configure_cuda_linking(${MAIN_LIB_NAME})")
             configure_cuda_linking(${MAIN_LIB_NAME})
+        elseif(SD_HIP)
+            target_link_libraries(${MAIN_LIB_NAME} PUBLIC sd_hip_runtime)
+            message(STATUS "✅ Linked ${MAIN_LIB_NAME} with native AMD HIP runtime (sd_hip_runtime)")
         elseif(SD_VULKAN)
             configure_vulkan_linking(${MAIN_LIB_NAME})
         else()
@@ -2234,11 +2257,16 @@ LIBND4J_SETUP_TYPE_VALIDATION()
 print_status_colored("SUCCESS" "Type validation integration complete")
 # =============================================================================
 
-if(SD_CUDA)
+if(SD_CUDA AND NOT SD_HIP)
     print_status_colored("INFO" "=== CUDA EARLY INITIALIZATION WITH TEMPLATE SUPPORT ===")
     include(CudaConfiguration)
     setup_cuda_build()
     print_status_colored("SUCCESS" "CUDA initialization complete with enhanced template support")
+elseif(SD_HIP)
+    print_status_colored("INFO" "=== NATIVE AMD HIP EARLY INITIALIZATION ===")
+    include(HipConfiguration)
+    setup_hip_environment()
+    print_status_colored("SUCCESS" "Native AMD HIP initialization complete (arches: ${CMAKE_HIP_ARCHITECTURES})")
 endif()
 
 # --- ZLUDA Transpiler Configuration ---

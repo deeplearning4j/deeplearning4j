@@ -156,13 +156,25 @@ if(SD_NNAPI_ACCELERATOR_ONLY)
         "NNAPI accelerator-only source contract: ${SD_NNAPI_REQUIRED_DEVICE_NAME}")
 endif()
 
-# --- ZLUDA Transpiler Options ---
+# --- ZLUDA Transpiler & Native HIP Options ---
 # The published ZLUDA backend translates the CUDA ABI to AMD HIP/ROCm.
 option(SD_ZLUDA "Enable the AMD ZLUDA CUDA-compatibility backend" OFF)
 set(SD_ZLUDA_TARGET "AMD" CACHE STRING "ZLUDA target backend (AMD only)")
 set_property(CACHE SD_ZLUDA_TARGET PROPERTY STRINGS AMD)
 set(SD_ZLUDA_VERSION "v7-preview.8" CACHE STRING "Pinned ZLUDA release used by the AMD backend")
 set_property(CACHE SD_ZLUDA_VERSION PROPERTY STRINGS v7-preview.8 v6)
+
+# Single-source native AMD ROCm/HIP backend compiling `.cu` kernels via HIP
+# (`include/hip_shim/` + `include/gpu/HipRuntimeCompat.h` + `cmake/HipConfiguration.cmake`).
+option(SD_HIP "Enable native AMD ROCm/HIP single-source compilation for .cu kernels" OFF)
+set(SD_HIP_ARCHITECTURES "" CACHE STRING
+    "Target AMD GPU architectures for native HIP builds (default: RDNA 2/3/3.5/4)")
+if(SD_HIP)
+    if(SD_ZLUDA)
+        message(FATAL_ERROR "SD_HIP=ON and SD_ZLUDA=ON are mutually exclusive AMD backends")
+    endif()
+    add_definitions(-DSD_HIP=1 -D__HIP_PLATFORM_AMD__=1)
+endif()
 
 # --- COMPILATION OPTIMIZATION OPTIONS (NEW) ---
 # These dramatically affect template compilation time

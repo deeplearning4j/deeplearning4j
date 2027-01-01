@@ -30,8 +30,14 @@
 
 #include <execution/Engine.h>
 #include <cublas_v2.h>
+#include <cuda_runtime.h>
 #include <cstdlib>
 #include <cstring>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <fstream>
+#include <string>
+#endif
 
 namespace sd {
 namespace zluda {
@@ -285,14 +291,117 @@ inline const char* getZludaTargetName() {
 }
 
 /**
- * Initialize ZLUDA runtime.
- * This should be called early in application startup when using ZLUDA.
- * Currently this is a no-op but may be extended for future initialization needs.
+ * Clear the dirty null-stream fence ROCm's hipGraphInstantiate / hipGraphInstantiateWithFlags
+ * leaves behind. Without a non-blocking stream query on the null stream immediately after a
+ * successful graph instantiation, subsequent launches on blocking streams can inject spurious
+ * system-scope barriers on AMD ROCm (adapted from yassinsolim/caldera runtime.hpp).
+ *
+ * No-op on native NVIDIA CUDA builds; active under HAVE_ZLUDA and SD_HIP.
+ */
+inline void clearGraphInstantiateFenceAfterSuccess(cudaError_t err) {
+#if defined(HAVE_ZLUDA) || defined(SD_HIP)
+    if (err == cudaSuccess) {
+        (void)cudaStreamQuery(nullptr);
+    }
+#else
+    (void)err;
+#endif
+}
+
+/**
+ * Returns true if the supplied AMD GCN architecture string identifies an RDNA 2 GPU
+ * (gfx1030..gfx1036, optionally followed by target feature suffixes like ':xnack-').
+ */
+inline bool isRdna2GfxArch(const char* archName) {
+    if (archName == nullptr) return false;
+    return std::strncmp(archName, "gfx103", 6) == 0 &&
+           archName[6] >= '0' && archName[6] <= '6' &&
+           (archName[7] == '\0' || archName[7] == ':');
+}
+
+/**
+ * Pre-HIP Linux KFD sysfs probe for RDNA 2 GPUs (gfx_target_version in [100300, 100399]).
+ * Reading sysfs avoids initializing HSA/HIP before process environment variables are set.
+ */
+inline bool detectLinuxKfdRdna2() {
+#if !defined(_WIN32)
+    DIR* dir = opendir("/sys/class/kfd/kfd/topology/nodes");
+    if (dir == nullptr) return false;
+    bool found = false;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        std::string propPath = std::string("/sys/class/kfd/kfd/topology/nodes/") +
+                               ent->d_name + "/properties";
+        std::ifstream in(propPath);
+        if (!in.is_open()) continue;
+        std::string key;
+        long long val = 0;
+        while (in >> key >> val) {
+            if (key == "gfx_target_version") {
+                if (val >= 100300 && val <= 100399) {
+                    found = true;
+                }
+                break;
+            }
+        }
+        if (found) break;
+    }
+    closedir(dir);
+    return found;
+#else
+    return false;
+#endif
+}
+
+namespace detail {
+inline int setEnvIfUnset(const char* name, const char* value) {
+    const char* carried = std::getenv(name);
+    if (carried != nullptr && carried[0] != '\0') return 2;
+#if defined(_WIN32)
+    std::string kv = std::string(name) + "=" + value;
+    return _putenv(kv.c_str()) == 0 ? 1 : 0;
+#else
+    return setenv(name, value, 1) == 0 ? 1 : 0;
+#endif
+}
+}  // namespace detail
+
+/**
+ * Apply non-clobbering ROCm runtime defaults required to prevent hangs and KFD memory-reclaim
+ * stalls on AMD RDNA 2 (gfx103*) GPUs (adapted from yassinsolim/caldera):
+ *   - GPU_MAX_HW_QUEUES=1          (prevents cross-queue HIP event handoff stalls; 2 is insufficient)
+ *   - GPU_PINNED_MIN_XFER_SIZE=1048576 (stages >=1 MiB pageable H2D copies via pinned buffers instead of KFD userptr)
+ *   - HSA_ENABLE_SDMA=0            (prevents ROCm SDMA ring hangs on gfx1030 during weight upload)
+ *
+ * Caller-supplied environment variables are never overwritten. Returns the bitmask of applied
+ * defaults (bit 0: GPU_MAX_HW_QUEUES, bit 1: GPU_PINNED_MIN_XFER_SIZE, bit 2: HSA_ENABLE_SDMA),
+ * or 0 if not on an AMD ROCm/ZLUDA/HIP RDNA 2 target.
+ */
+inline int configureRdna2RuntimeDefaults(const char* archName = nullptr) {
+#if (defined(HAVE_ZLUDA) && defined(ZLUDA_TARGET_AMD)) || defined(SD_HIP)
+    const bool isRdna2 = (archName != nullptr) ? isRdna2GfxArch(archName) : detectLinuxKfdRdna2();
+    if (!isRdna2) return 0;
+    int applied = 0;
+    if (detail::setEnvIfUnset("GPU_MAX_HW_QUEUES", "1") == 1) applied |= 1;
+    if (detail::setEnvIfUnset("GPU_PINNED_MIN_XFER_SIZE", "1048576") == 1) applied |= 2;
+    if (detail::setEnvIfUnset("HSA_ENABLE_SDMA", "0") == 1) applied |= 4;
+    return applied;
+#else
+    (void)archName;
+    return 0;
+#endif
+}
+
+/**
+ * Initialize ZLUDA / ROCm runtime defaults.
+ * Called early in startup before the first GPU device/queue/BLAS creation so non-clobbering
+ * rocBLAS and RDNA 2 KFD/HIP environment defaults take effect before driver initialization.
  */
 inline void initializeZludaRuntime() {
-#if defined(HAVE_ZLUDA)
-    // Future: Add any ZLUDA-specific initialization here
-    // For now, ZLUDA initialization is handled by the library loader
+#if defined(HAVE_ZLUDA) || defined(SD_HIP)
+    (void)configureRocblasAtomicsDefault();
+    (void)configureRdna2RuntimeDefaults();
 #endif
 }
 

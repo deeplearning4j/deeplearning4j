@@ -617,6 +617,8 @@ KERNEL_CACHING="${KERNEL_CACHING:-ON}"
 HELPER_PRIORITY="${HELPER_PRIORITY:-}"
 ZLUDA="${ZLUDA:-OFF}"  # ZLUDA CUDA-compatibility shim (OFF by default)
 ZLUDA_VERSION="${ZLUDA_VERSION:-v7-preview.8}"  # Pinned ZLUDA runtime bundle
+HIP="${HIP:-OFF}"  # Native single-source AMD ROCm/HIP build (-DSD_HIP=ON)
+HIP_ARCHES="${HIP_ARCHES:-}"  # Optional semicolon-separated gfx* targets (default: RDNA 2/3/3.5/4)
 CHECK_VECTORIZATION="${CHECK_VECTORIZATION:-OFF}"
 NAME="${NAME:-}"
 OP_OUTPUT_FILE="${OP_OUTPUT_FILE:-include/generated/include_ops.h}"
@@ -1855,6 +1857,32 @@ do
                     exit 2
                     ;;
             esac
+            shift # past argument
+            ;;
+        --hip)
+            if [ -n "$value" ] && [ "$value" != "--" ]; then
+                HIP="$value"
+            else
+                HIP="ON"
+            fi
+            HIP="$(uppercase "$HIP")"
+            case "$HIP" in
+                OFF)
+                    print_colored "blue" "✓ Native HIP mode disabled"
+                    ;;
+                ON)
+                    print_colored "green" "✓ Native AMD ROCm/HIP single-source mode enabled (-DSD_HIP=ON)"
+                    ;;
+                *)
+                    print_colored "red" "Unsupported --hip value '$HIP' (expected ON or OFF)"
+                    exit 2
+                    ;;
+            esac
+            shift # past argument
+            ;;
+        --hip-arches)
+            HIP_ARCHES="$value"
+            print_colored "green" "✓ Native HIP architectures selected: $HIP_ARCHES"
             shift # past argument
             ;;
         --default)
@@ -3280,6 +3308,14 @@ if [ "$ZLUDA" == "ON" ] || [ "$ZLUDA" == "AMD" ]; then
     ZLUDA_CMAKE="-DSD_ZLUDA=ON -DSD_ZLUDA_TARGET=AMD -DSD_ZLUDA_VERSION=${ZLUDA_VERSION}"
     print_colored "green" "✓ ZLUDA cmake flag: $ZLUDA_CMAKE"
 fi
+HIP_CMAKE=""
+if [ "$HIP" == "ON" ]; then
+    HIP_CMAKE="-DSD_HIP=ON"
+    if [ -n "$HIP_ARCHES" ]; then
+        HIP_CMAKE="${HIP_CMAKE} -DSD_HIP_ARCHITECTURES=${HIP_ARCHES}"
+    fi
+    print_colored "green" "✓ Native HIP cmake flag: $HIP_CMAKE"
+fi
 # SD_MLX (MLX graph backend: Metal on macOS arm64, CPU/CUDA on Linux). Set by
 # the Darwin/arm64 Triton=ON auto-enable above (or an SD_MLX=ON env/property
 # override on any platform). Consumed by setup_mlx() in Dependencies.cmake,
@@ -3548,6 +3584,7 @@ if [ "$PREPROCESS" == "ON" ]; then
             $HELPERS_CMAKE \
             $MLX_CMAKE \
             $ZLUDA_CMAKE \
+            $HIP_CMAKE \
             $KERNEL_CMAKE \
             $DEP_CACHE_CMAKE \
             $MLIR_ARG \
@@ -3587,6 +3624,7 @@ if [ "$PREPROCESS" == "ON" ]; then
             $HELPERS_CMAKE \
             $MLX_CMAKE \
             $ZLUDA_CMAKE \
+            $HIP_CMAKE \
             $KERNEL_CMAKE \
             $DEP_CACHE_CMAKE \
             $MLIR_ARG \
@@ -3663,6 +3701,7 @@ run_cmake_configure() {
         $HELPERS_CMAKE \
         $MLX_CMAKE \
         $ZLUDA_CMAKE \
+        $HIP_CMAKE \
         $KERNEL_CMAKE \
         $DEP_CACHE_CMAKE \
         $MLIR_ARG \

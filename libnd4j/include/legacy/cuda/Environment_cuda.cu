@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 #include <helpers/DebugHelper.h>
 #include <helpers/logger.h>
+#include <execution/ZludaRuntime.h>
 #include <system/CudaLimitType.h>
 #include <system/BlasVersionHelper.h>
 #include <system/common.h>
@@ -41,6 +42,10 @@ namespace sd {
 void Environment_initCuda(int& deviceCount,
                           std::vector<Pair>& capabilities,
                           int& blasMajor, int& blasMinor, int& blasPatch) {
+  // Apply non-clobbering ROCm/ZLUDA process defaults (rocBLAS atomics + RDNA 2 KFD/SDMA/queue
+  // workarounds) BEFORE the first GPU runtime call creates HSA/HIP queues.
+  zluda::initializeZludaRuntime();
+
   // --- device enumeration ---
   int devCnt = 0;
   cudaError_t err = cudaGetDeviceCount(&devCnt);

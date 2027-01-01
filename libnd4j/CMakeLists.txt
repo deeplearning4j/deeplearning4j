@@ -594,12 +594,20 @@ endif()
 
 include(cmake/MainBuildFlow.cmake)
 
-if(SD_CUDA)
+if(SD_HIP)
+    include(cmake/HipConfiguration.cmake)
+    setup_hip_environment()
+endif()
+
+if(SD_CUDA AND NOT SD_HIP)
     include(cmake/CudaConfiguration.cmake)
     setup_cuda_build()
     # CUDA cleanup hooks - clean temp files at configure time and create build targets
     include(cmake/CudaCleanup.cmake)
     cuda_create_cleanup_target()
+elseif(SD_HIP)
+    # Single-source native HIP build shares the CUDA source tree via hip_shim/.
+    message(STATUS "Native HIP single-source mode active (SD_HIP=ON)")
 elseif(SD_TPU)
     include(cmake/BuildTPU.cmake)
     setup_tpu_build()
