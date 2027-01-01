@@ -40,7 +40,7 @@ import java.util.regex.Pattern;
  * Managed Java handle to a native {@code libnd4j} {@code ExpertStreamStore} for NVMe SSD
  * Mixture-of-Experts weight offloading.
  *
- * <p>Supports both:
+ * <p>Supports both:</p>
  * <ul>
  *   <li><b>Discrete GPU 3-tier ({@link TierMode#DISCRETE_3TIER}):</b>
  *       Tier-0 VRAM resident slot pool &larr; Tier-1 pinned host RAM warm cache &larr;
@@ -48,8 +48,8 @@ import java.util.regex.Pattern;
  *   <li><b>Unified Memory / CPU 2-tier ({@link TierMode#UNIFIED_2TIER}, {@link TierMode#CPU_2TIER}):</b>
  *       Tier-0 unified/aligned RAM slot pool &larr; Tier-2 NVMe SSD (zero PCIe copy).</li>
  * </ul>
- * Referenced by {@link org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn} via its opaque
- * {@link #getStoreId()} handle so SameDiff graphs and {@code NativeDynamicShapePlan} replay stay
+ * <p>Referenced by {@link org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn} via its opaque
+ * {@code getStoreId()} handle so SameDiff graphs and {@code NativeDynamicShapePlan} replay stay
  * allocation-free and shape-stable.</p>
  */
 public final class NativeExpertStreamStore implements AutoCloseable {
