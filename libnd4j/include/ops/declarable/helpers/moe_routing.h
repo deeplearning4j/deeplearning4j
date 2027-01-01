@@ -250,7 +250,27 @@ SD_LIB_HIDDEN void dflashCandidateSelect(LaunchContext* context,
                                          NDArray* selectedIds,
                                          int topK,
                                          float outputMultiplier,
-                                         float softcap);
+                                         float softcap,
+                                         NDArray* mtpLogits = nullptr,
+                                         NDArray* vocabShortlist = nullptr,
+                                         float mtpWeight = 0.0f,
+                                         float mohpSharpness = 1.0f,
+                                         int mtpExtraCandidates = 2);
+
+SD_LIB_HIDDEN void casperLmHead(LaunchContext* context,
+                                NDArray* activations,
+                                NDArray* exactWeights,
+                                NDArray* packed2Bit,
+                                NDArray* groupMeta,
+                                NDArray* rowBounds,
+                                NDArray* output,
+                                int exactQuantType,
+                                LongType V,
+                                LongType K,
+                                int groupSize,
+                                int capacity,
+                                int maxScreenRows,
+                                float margin);
 
 /**
  * MoE top-K routing with softmax gating.

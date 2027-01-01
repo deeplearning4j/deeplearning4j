@@ -2220,20 +2220,47 @@ DECLARE_CUSTOM_OP(dflash_grouped_conv, 3, 1, false, 0, 3);
 #endif
 
 /**
- * dflash_candidate_select - DFlash2 fused top-K unary candidate extraction + rank-R greedy lattice walk.
+ * dflash_candidate_select - DFlash2 fused top-K unary candidate extraction + rank-R greedy lattice walk,
+ * with optional MoHP token-1 MTP fusion and optional draft vocabulary shortlist mapping.
  * Inputs:
- *   0 logits       [B, E, V]  FLOAT32/HALF/BFLOAT16
- *   1 projHidden   [B, E, R]  FLOAT32/HALF/BFLOAT16
- *   2 predCodebook [V, R]     FLOAT32/HALF/BFLOAT16
- *   3 succCodebook [V, R]     FLOAT32/HALF/BFLOAT16
- *   4 anchorIds    [B]        INT64 (or INT32)
+ *   0 logits          [B, E, V_logits] FLOAT32/HALF/BFLOAT16
+ *   1 projHidden      [B, E, R]        FLOAT32/HALF/BFLOAT16
+ *   2 predCodebook    [V_full, R]      FLOAT32/HALF/BFLOAT16
+ *   3 succCodebook    [V_full, R]      FLOAT32/HALF/BFLOAT16
+ *   4 anchorIds       [B]              INT64 (or INT32)
+ *   5/6 (optional) mtpLogits [B, 1, V_mtp] or [B, V_mtp] (float) — MTP logits for MoHP token-1 fusion
+ *   5/6 (optional) vocabShortlist [V_logits] (INT64/INT32) — maps shortlist col s -> full vocab ID
  * Output:
- *   0 selectedIds  [B, E]     INT64
- * I args: 0 topK (> 0, e.g. 16).
- * T args (optional): 0 outputMultiplier (default 1.0), 1 softcap (default 0.0 = disabled).
+ *   0 selectedIds     [B, E]           INT64 (full vocab token IDs)
+ * I args: 0 topK (> 0, e.g. 16), 1 (optional) mtpExtraCandidates (default 2).
+ * T args (optional): 0 outputMultiplier (default 1.0), 1 softcap (default 0.0),
+ *                    2 mtpWeight (default 0.0 = off), 3 mohpSharpness (default 1.0).
  */
 #if NOT_EXCLUDED(OP_dflash_candidate_select)
 DECLARE_CUSTOM_OP(dflash_candidate_select, 5, 1, false, -2, 1);
+#endif
+
+/**
+ * casper_lm_head - CASPEeR two-stage calibrated 2-bit LM-head pre-screening + exact sparse rescoring.
+ * Screens all V vocab rows using a Lloyd-Max 2-bit copy with per-row shrinkage rescue, selects up to
+ * `capacity` candidates per activation row, and rescores only those candidates against exactWeights
+ * (dense [V, K] when exactQuantType == -1, or GGML-packed 1D INT8 when exactQuantType >= 0).
+ * Falls back transparently to exact full projection on overflow or when M > maxScreenRows.
+ * Inputs:
+ *   0 activations   [M, K] or [B, S, K]  FLOAT32/HALF/BFLOAT16
+ *   1 exactWeights  [V, K] (float) or 1D INT8 (GGML packed)
+ *   2 packed2Bit    1D INT8/UINT8 [V * (K / 4)] (4 2-bit codes per byte)
+ *   3 groupMeta     [V, K / groupSize, 2] FLOAT32/HALF/BFLOAT16 (scale*raise, zero*raise)
+ *   4 (optional) rowBounds [V] FLOAT32/HALF/BFLOAT16 (calibrated per-token upper-bound shift)
+ * Output:
+ *   0 logits        [M, V] or [B, S, V]
+ * I args: 0 exactQuantType (-1 dense or GGML quantType 0..22), 1 V, 2 K, 3 groupSize (64|128),
+ *         4 capacity (1..8192), 5 (optional) outputDtype (-1 = activations dtype, else 0..3),
+ *         6 (optional) maxScreenRows (default 32).
+ * T args (optional): 0 margin (default 0.0).
+ */
+#if NOT_EXCLUDED(OP_casper_lm_head)
+DECLARE_CUSTOM_OP(casper_lm_head, 4, 1, false, -2, 5);
 #endif
 
 // ── GLU-family gated activations: out = act(x[...,:D/2]) * x[...,D/2:] ──

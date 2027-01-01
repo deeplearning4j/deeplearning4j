@@ -25,13 +25,19 @@ import org.nd4j.autodiff.samediff.ExternalMtpHeadProvider.InjectionResult;
 import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.internal.SameDiffOp;
+import org.nd4j.autodiff.samediff.internal.Variable;
 import org.nd4j.linalg.api.blas.params.MMulTranspose;
 import org.nd4j.linalg.api.buffer.DataType;
 import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.reduce.Mmul;
+import org.nd4j.linalg.api.ops.impl.shape.Permute;
+import org.nd4j.linalg.api.ops.impl.shape.Transpose;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DFlashCandidateSelect;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.DFlashGroupedConv;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.GgmlQMatMul;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -72,6 +78,7 @@ import java.util.Map;
 public final class DFlash2GraphBuilder {
 
     public static final String FORMAT_DFLASH2 = "DFLASH2";
+    public static final String FORMAT_DSPARK = "DSPARK";
 
     public static final String DFLASH_META_VAR = "dflash_meta";
     public static final String DFLASH_TARGET_HIDDEN_OUT = "dflash_target_hidden_states";
@@ -80,7 +87,23 @@ public final class DFlash2GraphBuilder {
     public static final String DFLASH_POSITION_OFFSET_IN = "dflash_position_offset";
     public static final String DFLASH_CACHE_POSITION_IN = "dflash_cache_position";
     public static final String DFLASH_CAUSAL_MASK_IN = "dflash_causal_mask";
+    public static final String DFLASH_MTP_LOGITS_IN = "dflash_mtp_logits";
+    public static final String DFLASH_DRAFT_LOGITS_NAME = "dflash_draft_logits";
+    public static final String DFLASH_DRAFT_REFINED_LOGITS_OUT = "dflash_draft_refined_logits";
+    public static final String DFLASH_DRAFT_CONFIDENCE_OUT = "dflash_draft_confidence";
     public static final String DFLASH_DRAFT_IDS_OUT = "dflash_draft_ids";
+    public static final String DFLASH_VOCAB_SHORTLIST_VAR = "dflash.vocab_shortlist";
+    public static final String DFLASH_SHORTLIST_LM_HEAD_VAR = "dflash.shortlist_lm_head.weight";
+
+    public static final String MOHP_SYS_PROP = "nd4j.dflash2.mohp";
+    public static final String MOHP_WEIGHT_PROP = "nd4j.dflash2.mohpWeight";
+    public static final String MOHP_SHARPNESS_PROP = "nd4j.dflash2.mohpSharpness";
+    public static final String MOHP_EXTRA_PROP = "nd4j.dflash2.mohpExtraCandidates";
+    public static final String VOCAB_SHORTLIST_PROP = "nd4j.dflash2.vocabShortlist";
+
+    public static final double DEFAULT_MOHP_WEIGHT = 0.30;
+    public static final double DEFAULT_MOHP_SHARPNESS = 1.75;
+    public static final int DEFAULT_MOHP_EXTRA_CANDIDATES = 2;
 
     public static final String DFLASH_KV_CTX_HIDDEN_IN = "dflash_kv_ctx_hidden";
     public static final String DFLASH_KV_POS_OFFSET_IN = "dflash_kv_position_offset";
@@ -349,12 +372,18 @@ public final class DFlash2GraphBuilder {
             newOutputs.add(ctxValueOutName(l));
         }
 
-        // 4. Final RMSNorm -> tail slice [1, 1..blockSize-1, D] -> shared LM head + candidate selector
+        // 4. Final RMSNorm -> draft slice -> shared LM head + DSpark Markov/Confidence or DFlash2 selector
         SDVariable finalNormed = weights.containsKey("norm.weight")
                 ? rmsNorm(sd, hidden, "dflash_final_norm", weights.get("norm.weight"), cfg.rmsNormEps, cfg.useGemmaNorm, dtype)
                 : hidden;
-        SDVariable tailHidden = finalNormed.get(SDIndex.all(), SDIndex.interval(1, cfg.blockSize), SDIndex.all());
-        sd.updateVariableNameAndReference(tailHidden, "dflash_tail_hidden");
+        int draftBeg = (cfg.isDspark && cfg.sampleFromAnchor) ? 0 : 1;
+        int numDraftSlots = cfg.blockSize - draftBeg;
+        SDVariable tailHidden = draftBeg == 0
+                ? sd.identity("dflash_tail_hidden", finalNormed)
+                : finalNormed.get(SDIndex.all(), SDIndex.interval(draftBeg, cfg.blockSize), SDIndex.all());
+        if (draftBeg != 0) {
+            sd.updateVariableNameAndReference(tailHidden, "dflash_tail_hidden");
+        }
 
         SDVariable lmHeadVar = weights.containsKey("lm_head.weight")
                 ? varWithDtype(sd, "dflash.lm_head.weight", weights.get("lm_head.weight"), dtype)
@@ -366,10 +395,16 @@ public final class DFlash2GraphBuilder {
         SDVariable draftLogits = mmulTensorCore(
                 sd, "dflash_draft_logits", lmHeadIn, lmHeadVar, lmHeadIn.dataType(), DataType.FLOAT);
 
+        INDArray markovW1Arr = weights.get("markov_w1.weight");
+        INDArray markovW2Arr = weights.get("markov_w2.weight");
         INDArray predCbArr = weights.get("candidate_selector.predecessor_codebook");
         INDArray succCbArr = weights.get("candidate_selector.successor_codebook");
         INDArray hiddenProjArr = weights.get("candidate_selector.hidden_projection.weight");
-        if (predCbArr != null && succCbArr != null && hiddenProjArr != null) {
+        if (markovW1Arr != null && markovW2Arr != null) {
+            buildDSparkMarkovAndConfidenceHeads(
+                    sd, weights, cfg, dtype, tailHidden, draftLogits, draftAnchorId,
+                    markovW1Arr, markovW2Arr, numDraftSlots, newOutputs);
+        } else if (predCbArr != null && succCbArr != null && hiddenProjArr != null) {
             SDVariable hiddenProjW = varWithDtype(sd, "dflash.candidate_selector.hidden_projection.weight", hiddenProjArr, dtype);
             SDVariable projHidden = mmulTensorCore(sd, "dflash_selector_proj", tailHidden, hiddenProjW, dtype, dtype);
             SDVariable predCb = varWithDtype(sd, "dflash.candidate_selector.predecessor_codebook", predCbArr, dtype);
@@ -389,14 +424,19 @@ public final class DFlash2GraphBuilder {
         newOutputs.add(DFLASH_DRAFT_IDS_OUT);
 
         // 5. Embed immutable metadata constant for GenerationPipeline discovery
-        // [blockSize, maskTokenId, numLayers, slidingWindow, numKvHeads, headDim]
+        // [blockSize, maskTokenId, numLayers, slidingWindow, numKvHeads, headDim,
+        //  isDspark, hasConfidenceHead, sampleFromAnchor, markovRank]
         sd.constant(DFLASH_META_VAR, Nd4j.createFromArray(new long[]{
                 cfg.blockSize,
                 cfg.maskTokenId,
                 cfg.numLayers,
                 cfg.slidingWindow,
                 cfg.numKvHeads,
-                cfg.headDim
+                cfg.headDim,
+                cfg.isDspark ? 1L : 0L,
+                cfg.hasConfidenceHead ? 1L : 0L,
+                cfg.sampleFromAnchor ? 1L : 0L,
+                cfg.markovRank
         }));
 
         for (String outName : newOutputs) {
@@ -404,15 +444,164 @@ public final class DFlash2GraphBuilder {
         }
         sd.invalidateAllPlanCaches();
 
-        String detail = "layers=" + cfg.numLayers
+        String format = cfg.isDspark ? FORMAT_DSPARK : FORMAT_DFLASH2;
+        String detail = "format=" + format
+                + ", layers=" + cfg.numLayers
                 + ", blockSize=" + cfg.blockSize
                 + ", maskTokenId=" + cfg.maskTokenId
                 + ", slidingWindow=" + cfg.slidingWindow
                 + ", taps=" + Arrays.toString(cfg.targetLayerIds)
-                + ", selectorTopK=" + cfg.selectorTopK
+                + (cfg.isDspark
+                    ? (", markovRank=" + cfg.markovRank
+                        + ", hasConfidenceHead=" + cfg.hasConfidenceHead
+                        + ", sampleFromAnchor=" + cfg.sampleFromAnchor)
+                    : (", selectorTopK=" + cfg.selectorTopK))
                 + ", dtype=" + dtype;
-        log.info("[DFLASH2] Attached DFlash2 parallel block-diffusion drafter ({})", detail);
-        return new InjectionResult(FORMAT_DFLASH2, cfg.numLayers, detail);
+        log.info("[{}] Attached parallel block-diffusion drafter ({})", format, detail);
+        return new InjectionResult(format, cfg.numLayers, detail);
+    }
+
+    /**
+     * Attaches the DSpark (arXiv:2607.05147) semi-autoregressive rank-R Markov bigram head and
+     * optional scalar confidence early-exit head, matching {@code llama.cpp/src/models/dspark.cpp}.
+     *
+     * <p>For each draft position {@code p = 0..numDraftSlots-1} starting from {@code prev = anchor}:</p>
+     * <ol>
+     *   <li>{@code markov_p = markov_w1[prev]} ({@code [B, R]})</li>
+     *   <li>{@code logits_p = base_logits[:, p, :] + markov_p @ markov_w2^T (+ markov_w2.bias)}</li>
+     *   <li>If {@code conf_proj.weight} is present:
+     *       {@code conf_p = sigmoid(alpha * (concat([tailHidden[:, p, :], markov_p]) @ conf_proj^T + b))}</li>
+     *   <li>{@code tok_p = argmax(logits_p, axis=-1)}; {@code prev = tok_p}</li>
+     * </ol>
+     */
+    private static void buildDSparkMarkovAndConfidenceHeads(
+            SameDiff sd,
+            Map<String, INDArray> weights,
+            DFlash2Config cfg,
+            DataType dtype,
+            SDVariable tailHidden,
+            SDVariable draftLogits,
+            SDVariable draftAnchorId,
+            INDArray markovW1Arr,
+            INDArray markovW2Arr,
+            int numDraftSlots,
+            List<String> newOutputs) {
+        int rank = cfg.markovRank;
+        // Orient markov_w1 as [V_in, R] for row gather
+        INDArray w1Table = markovW1Arr;
+        if (w1Table.rank() == 2 && w1Table.size(0) == rank && w1Table.size(1) != rank) {
+            w1Table = w1Table.transpose().dup('c');
+        }
+        SDVariable w1Var = varWithDtype(sd, "dflash.markov_w1.weight", w1Table, dtype);
+
+        // Orient markov_w2 as [V_draft, R] for QuantizedLinear.matMulFloatOutput (x [B, R] @ W^T [R, V_draft])
+        String w2Key = "markov_w2.weight";
+        SDVariable w2Var;
+        if (weights.containsKey(w2Key + ".__q__")) {
+            w2Var = sd.var("dflash." + w2Key, markovW2Arr);
+        } else {
+            INDArray w2Mat = markovW2Arr;
+            if (w2Mat.rank() == 2 && w2Mat.size(0) == rank && w2Mat.size(1) != rank) {
+                w2Mat = w2Mat.transpose().dup('c');
+            }
+            w2Var = varWithDtype(sd, "dflash." + w2Key, w2Mat, dtype);
+        }
+        SDVariable w2BiasVar = weights.containsKey("markov_w2.bias")
+                ? varWithDtype(sd, "dflash.markov_w2.bias", weights.get("markov_w2.bias"), DataType.FLOAT)
+                : null;
+
+        String confKey = "conf_proj.weight";
+        INDArray confProjArr = weights.get(confKey);
+        boolean hasConf = cfg.hasConfidenceHead && confProjArr != null;
+        SDVariable confProjVar = null;
+        SDVariable confBiasVar = null;
+        if (hasConf) {
+            if (weights.containsKey(confKey + ".__q__")) {
+                confProjVar = sd.var("dflash." + confKey, confProjArr);
+            } else {
+                INDArray confMat = confProjArr;
+                int expectedFeat = cfg.hiddenSize + rank;
+                if (confMat.rank() == 2 && confMat.size(0) == expectedFeat && confMat.size(1) == 1) {
+                    confMat = confMat.transpose().dup('c');
+                }
+                confProjVar = varWithDtype(sd, "dflash." + confKey, confMat, dtype);
+            }
+            if (weights.containsKey("conf_proj.bias")) {
+                confBiasVar = varWithDtype(sd, "dflash.conf_proj.bias", weights.get("conf_proj.bias"), DataType.FLOAT);
+            }
+        }
+
+        SDVariable prev = draftAnchorId;
+        SDVariable[] tokSteps = new SDVariable[numDraftSlots];
+        SDVariable[] logitSteps = new SDVariable[numDraftSlots];
+        SDVariable[] confSteps = hasConf ? new SDVariable[numDraftSlots] : null;
+
+        for (int p = 0; p < numDraftSlots; p++) {
+            SDVariable markov = sd.gather("dspark_w1_" + p, w1Var, prev, 0);
+            if (markov.dataType() != dtype) {
+                markov = GGMLDTypePolicy.castTo(markov, "dspark_w1_cast_" + p, dtype);
+            }
+
+            SDVariable bias = QuantizedLinear.matMulFloatOutput(
+                    sd, "dspark_w2_" + p, markov, w2Var, weights, w2Key, dtype);
+            if (w2BiasVar != null) {
+                bias = bias.add("dspark_w2_b_" + p, w2BiasVar);
+            }
+
+            SDVariable baseP = draftLogits.get(SDIndex.all(), SDIndex.point(p), SDIndex.all());
+            SDVariable col = baseP.add("dspark_logits_" + p, bias);
+            if (cfg.finalLogitSoftcapping > 0.0) {
+                col = sd.math().tanh("dspark_softcap_tanh_" + p, col.div(cfg.finalLogitSoftcapping))
+                        .mul("dspark_softcap_" + p, cfg.finalLogitSoftcapping);
+            }
+            logitSteps[p] = col;
+
+            if (hasConf) {
+                SDVariable hiddenP = tailHidden.get(SDIndex.all(), SDIndex.point(p), SDIndex.all());
+                if (hiddenP.dataType() != dtype) {
+                    hiddenP = GGMLDTypePolicy.castTo(hiddenP, "dspark_conf_h_cast_" + p, dtype);
+                }
+                SDVariable feat = sd.concat("dspark_conf_feat_" + p, -1, hiddenP, markov);
+                SDVariable confP = QuantizedLinear.matMulFloatOutput(
+                        sd, "dspark_conf_mm_" + p, feat, confProjVar, weights, confKey, dtype);
+                if (confBiasVar != null) {
+                    confP = confP.add("dspark_conf_b_" + p, confBiasVar);
+                }
+                if (cfg.confidenceHeadAlpha != 1.0) {
+                    confP = confP.mul("dspark_conf_alpha_" + p, cfg.confidenceHeadAlpha);
+                }
+                confSteps[p] = sd.nn().sigmoid("dspark_conf_sig_" + p, confP); // [B, 1]
+            }
+
+            SDVariable tokP = sd.argmax("dspark_tok_" + p, col, -1);
+            if (tokP.dataType() != DataType.INT64) {
+                tokP = tokP.castTo("dspark_tok_i64_" + p, DataType.INT64);
+            }
+            tokSteps[p] = tokP;
+            prev = tokP;
+        }
+
+        SDVariable draftIds = numDraftSlots == 1
+                ? sd.expandDims(DFLASH_DRAFT_IDS_OUT, tokSteps[0], 1)
+                : sd.stack(DFLASH_DRAFT_IDS_OUT, 1, tokSteps);
+        if (draftIds.dataType() != DataType.INT64) {
+            draftIds = draftIds.castTo(DFLASH_DRAFT_IDS_OUT + "_i64", DataType.INT64);
+            sd.updateVariableNameAndReference(draftIds, DFLASH_DRAFT_IDS_OUT);
+        }
+
+        SDVariable refinedLogits = numDraftSlots == 1
+                ? sd.expandDims(DFLASH_DRAFT_REFINED_LOGITS_OUT, logitSteps[0], 1)
+                : sd.stack(DFLASH_DRAFT_REFINED_LOGITS_OUT, 1, logitSteps);
+        newOutputs.add(DFLASH_DRAFT_REFINED_LOGITS_OUT);
+
+        if (hasConf) {
+            if (numDraftSlots == 1) {
+                sd.identity(DFLASH_DRAFT_CONFIDENCE_OUT, confSteps[0]);
+            } else {
+                sd.concat(DFLASH_DRAFT_CONFIDENCE_OUT, 1, confSteps);
+            }
+            newOutputs.add(DFLASH_DRAFT_CONFIDENCE_OUT);
+        }
     }
 
     private static SDVariable[] resolveTargetLayerTaps(SameDiff sd, int[] targetLayerIds, DataType dtype) {
@@ -498,6 +687,15 @@ public final class DFlash2GraphBuilder {
             if (k.startsWith("model.")) {
                 k = k.substring("model.".length());
             }
+            if ("enc.output_norm.weight".equals(k)) {
+                k = "hidden_norm.weight";
+            } else if ("output_norm.weight".equals(k)) {
+                k = "norm.weight";
+            } else if ("token_embd.weight".equals(k)) {
+                k = "embed_tokens.weight";
+            } else if ("output.weight".equals(k)) {
+                k = "lm_head.weight";
+            }
             out.put(k, e.getValue());
         }
         return out;
@@ -509,6 +707,301 @@ public final class DFlash2GraphBuilder {
             return fc.dataType();
         }
         return TargetHiddenTapper.inferWorkingDtype(sd);
+    }
+
+    // ========================================================================
+    // On-load MoHP (MTP + DFlash2 token-1 fusion) & Draft Vocab Shortlist rewriters
+    // (Zero .sdz re-import required!)
+    // ========================================================================
+
+    public static boolean isMohpEnabled() {
+        String prop = System.getProperty(MOHP_SYS_PROP);
+        if (prop == null || prop.trim().isEmpty()) {
+            return true; // Auto-enabled when both DFlash2 and bundled MTP exist on the decoder.
+        }
+        String norm = prop.trim().toLowerCase();
+        return !("false".equals(norm) || "0".equals(norm) || "off".equals(norm));
+    }
+
+    public static double configuredMohpWeight() {
+        return parseDoubleProp(MOHP_WEIGHT_PROP, DEFAULT_MOHP_WEIGHT);
+    }
+
+    public static double configuredMohpSharpness() {
+        return parseDoubleProp(MOHP_SHARPNESS_PROP, DEFAULT_MOHP_SHARPNESS);
+    }
+
+    public static int configuredMohpExtraCandidates() {
+        return parseIntProp(MOHP_EXTRA_PROP, DEFAULT_MOHP_EXTRA_CANDIDATES);
+    }
+
+    public static int configuredVocabShortlistSize() {
+        return parseIntProp(VOCAB_SHORTLIST_PROP, 0);
+    }
+
+    /**
+     * On-load rewrite: slices {@code dflash_draft_logits}'s LM head to a draft vocabulary shortlist
+     * (when {@code -Dnd4j.dflash2.vocabShortlist=N} is set with {@code 0 < N < V}) and attaches
+     * {@code dflash.vocab_shortlist} onto {@code dflash_candidate_select}. Must run BEFORE
+     * {@code MtpDraftLmHeadQuantizer} so NVFP4 quantization runs only on the narrowed shortlist slice.
+     */
+    public static boolean maybeApplyVocabShortlist(SameDiff decoder) {
+        int shortlistSize = configuredVocabShortlistSize();
+        if (shortlistSize <= 0) {
+            return false;
+        }
+        return applyVocabShortlist(decoder, shortlistSize);
+    }
+
+    public static boolean applyVocabShortlist(SameDiff decoder, int prefixShortlistSize) {
+        if (decoder == null || prefixShortlistSize <= 0) {
+            return false;
+        }
+        long[] ids = new long[prefixShortlistSize];
+        for (int i = 0; i < prefixShortlistSize; i++) {
+            ids[i] = i;
+        }
+        return applyVocabShortlist(decoder, ids);
+    }
+
+    /**
+     * Rewrites {@code dflash_draft_logits} to project only {@code vocabIds} and attaches the
+     * {@code dflash.vocab_shortlist} mapping tensor to {@code dflash_candidate_select}.
+     * Supports dense {@link Mmul} (arbitrary {@code vocabIds}) and contiguous prefix {@link GgmlQMatMul}.
+     */
+    public static boolean applyVocabShortlist(SameDiff decoder, long[] vocabIds) {
+        if (decoder == null || vocabIds == null || vocabIds.length == 0
+                || !decoder.hasVariable(DFLASH_DRAFT_LOGITS_NAME)
+                || !decoder.hasVariable(DFLASH_DRAFT_IDS_OUT)) {
+            return false;
+        }
+        if (decoder.hasVariable(DFLASH_VOCAB_SHORTLIST_VAR)) {
+            return true;
+        }
+        Variable idsVar = decoder.getVariables().get(DFLASH_DRAFT_IDS_OUT);
+        if (idsVar == null || idsVar.getOutputOfOp() == null) {
+            return false;
+        }
+        SameDiffOp selSdOp = decoder.getOps().get(idsVar.getOutputOfOp());
+        if (selSdOp == null || !(selSdOp.getOp() instanceof DFlashCandidateSelect)) {
+            return false;
+        }
+        Variable logitsVar = decoder.getVariables().get(DFLASH_DRAFT_LOGITS_NAME);
+        if (logitsVar == null || logitsVar.getOutputOfOp() == null) {
+            return false;
+        }
+        String logitsOpName = logitsVar.getOutputOfOp();
+        SameDiffOp logitsSdOp = decoder.getOps().get(logitsOpName);
+        if (logitsSdOp == null || logitsSdOp.getInputsToOp() == null || logitsSdOp.getInputsToOp().size() < 2) {
+            return false;
+        }
+
+        final int shortV = vocabIds.length;
+        boolean contiguousPrefix = true;
+        for (int i = 0; i < shortV; i++) {
+            if (vocabIds[i] != i) {
+                contiguousPrefix = false;
+                break;
+            }
+        }
+
+        if (logitsSdOp.getOp() instanceof GgmlQMatMul) {
+            if (!contiguousPrefix) {
+                log.warn("[DFLASH2-SHORTLIST] Non-contiguous shortlist requires dense draft LM head; skipping GGML head");
+                return false;
+            }
+            GgmlQMatMul qmm = (GgmlQMatMul) logitsSdOp.getOp();
+            if (qmm.numIArguments() < 4) return false;
+            int quantType = qmm.getIArgument(0).intValue();
+            long fullV = qmm.getIArgument(1);
+            long K = qmm.getIArgument(2);
+            long outDtypeCode = qmm.getIArgument(3);
+            if (shortV >= fullV) return false;
+            String origWName = logitsSdOp.getInputsToOp().get(1);
+            INDArray origW = decoder.getArrForVarName(origWName);
+            if (origW == null) return false;
+            long rowBytes = (K / GgmlQMatMul.elemsPerBlock(quantType)) * GgmlQMatMul.bytesPerBlock(quantType);
+            long sliceBytes = (long) shortV * rowBytes;
+            if (sliceBytes > origW.length()) return false;
+            INDArray slicedW = origW.get(NDArrayIndex.interval(0, sliceBytes)).dup('c');
+            decoder.constant(DFLASH_SHORTLIST_LM_HEAD_VAR, slicedW);
+
+            GgmlQMatMul newQmm = new GgmlQMatMul();
+            newQmm.setOwnName(logitsOpName);
+            newQmm.setSameDiff(decoder);
+            newQmm.addIArgument(quantType, shortV, K, outDtypeCode);
+            replaceInput(decoder, logitsOpName, logitsSdOp, 1, DFLASH_SHORTLIST_LM_HEAD_VAR);
+            logitsSdOp.setOp(newQmm);
+        } else if (logitsSdOp.getOp() instanceof Mmul) {
+            String wInputName = logitsSdOp.getInputsToOp().get(1);
+            Mmul origMmul = (Mmul) logitsSdOp.getOp();
+            boolean transposeB = origMmul.numIArguments() > 1 && origMmul.getIArgument(1) > 0;
+            String resolvedWName = wInputName;
+            boolean unpermuted = false;
+            Variable wv = decoder.getVariables().get(wInputName);
+            if (!transposeB && wv != null && wv.getOutputOfOp() != null) {
+                SameDiffOp wOp = decoder.getOps().get(wv.getOutputOfOp());
+                if (wOp != null && (wOp.getOp() instanceof Permute || wOp.getOp() instanceof Transpose)
+                        && wOp.getInputsToOp() != null && !wOp.getInputsToOp().isEmpty()) {
+                    resolvedWName = wOp.getInputsToOp().get(0);
+                    unpermuted = true;
+                }
+            }
+            INDArray origW = decoder.getArrForVarName(resolvedWName);
+            if (origW == null || origW.rank() != 2) return false;
+            long fullV = origW.size(0);
+            if (shortV >= fullV) return false;
+            for (long id : vocabIds) {
+                if (id < 0 || id >= fullV) {
+                    throw new IllegalArgumentException("Shortlist token ID out of range: " + id + " vs vocab " + fullV);
+                }
+            }
+            INDArray slicedW;
+            if (contiguousPrefix) {
+                slicedW = origW.get(NDArrayIndex.interval(0, shortV), NDArrayIndex.all()).dup('c');
+            } else {
+                slicedW = Nd4j.createUninitialized(origW.dataType(), shortV, origW.size(1));
+                for (int i = 0; i < shortV; i++) {
+                    slicedW.putRow(i, origW.getRow(vocabIds[i]));
+                }
+            }
+            decoder.constant(DFLASH_SHORTLIST_LM_HEAD_VAR, slicedW);
+            if (unpermuted || transposeB) {
+                // Keep exact original Mmul attributes (arithmetic, output dtype) while ensuring transposeB=true.
+                replaceInput(decoder, logitsOpName, logitsSdOp, 1, DFLASH_SHORTLIST_LM_HEAD_VAR);
+                if (!transposeB) {
+                    origMmul.clearIArguments();
+                    origMmul.addIArgument(0, 1, 0);
+                }
+            } else {
+                INDArray slicedWT = slicedW.transpose().dup('c');
+                slicedW.close();
+                decoder.associateArrayWithVariable(slicedWT, DFLASH_SHORTLIST_LM_HEAD_VAR);
+                replaceInput(decoder, logitsOpName, logitsSdOp, 1, DFLASH_SHORTLIST_LM_HEAD_VAR);
+            }
+        } else {
+            return false;
+        }
+
+        INDArray shortlistArr = Nd4j.createFromArray(vocabIds);
+        decoder.constant(DFLASH_VOCAB_SHORTLIST_VAR, shortlistArr);
+        appendInput(decoder, idsVar.getOutputOfOp(), selSdOp, DFLASH_VOCAB_SHORTLIST_VAR);
+        decoder.invalidateAllPlanCaches();
+        log.info("[DFLASH2-SHORTLIST] Applied draft vocab shortlist ({} rows, contiguousPrefix={})",
+                shortV, contiguousPrefix);
+        return true;
+    }
+
+    /**
+     * On-load rewrite: attaches MoHP token-1 fusion placeholder {@code dflash_mtp_logits} onto
+     * {@code dflash_candidate_select} when both DFlash2 and bundled MTP exist on {@code decoder}.
+     */
+    public static boolean maybeAttachMohp(SameDiff decoder) {
+        if (!isMohpEnabled()) {
+            return false;
+        }
+        return attachMohp(decoder, configuredMohpWeight(), configuredMohpSharpness(), configuredMohpExtraCandidates());
+    }
+
+    public static boolean attachMohp(SameDiff decoder, double mtpWeight, double sharpness, int extraCandidates) {
+        if (decoder == null || mtpWeight <= 0.0 || sharpness <= 0.0
+                || !decoder.hasVariable(DFLASH_DRAFT_IDS_OUT)
+                || !decoder.hasVariable("mtp_logits")) {
+            return false;
+        }
+        if (decoder.hasVariable(DFLASH_MTP_LOGITS_IN)) {
+            return true;
+        }
+        Variable idsVar = decoder.getVariables().get(DFLASH_DRAFT_IDS_OUT);
+        if (idsVar == null || idsVar.getOutputOfOp() == null) {
+            return false;
+        }
+        String selOpName = idsVar.getOutputOfOp();
+        SameDiffOp selSdOp = decoder.getOps().get(selOpName);
+        if (selSdOp == null || !(selSdOp.getOp() instanceof DFlashCandidateSelect)) {
+            return false;
+        }
+        List<String> selInputs = selSdOp.getInputsToOp();
+        if (selInputs == null || selInputs.size() < 5) {
+            return false;
+        }
+        INDArray predCb = decoder.getArrForVarName(selInputs.get(2));
+        if (predCb == null || predCb.rank() != 2) {
+            return false;
+        }
+        long fullVocab = predCb.size(0);
+        SDVariable mtpLogitsVar = decoder.getVariable("mtp_logits");
+        DataType mtpDtype = (mtpLogitsVar != null && mtpLogitsVar.dataType() != null && mtpLogitsVar.dataType().isFPType())
+                ? mtpLogitsVar.dataType() : DataType.FLOAT;
+
+        decoder.placeHolder(DFLASH_MTP_LOGITS_IN, mtpDtype, -1, 1, fullVocab);
+        DFlashCandidateSelect selOp = (DFlashCandidateSelect) selSdOp.getOp();
+        long topK = selOp.numIArguments() >= 1 ? selOp.getIArgument(0) : 16L;
+        double outMult = selOp.numTArguments() >= 1 ? selOp.getTArgument(0) : 1.0;
+        double softcap = selOp.numTArguments() >= 2 ? selOp.getTArgument(1) : 0.0;
+
+        DFlashCandidateSelect updated = new DFlashCandidateSelect();
+        updated.setOwnName(selOpName);
+        updated.setSameDiff(decoder);
+        updated.addIArgument(topK, Math.max(0, Math.min(16, extraCandidates)));
+        updated.addTArgument(outMult, softcap, Math.max(0.0, Math.min(1.0, mtpWeight)), sharpness);
+        selSdOp.setOp(updated);
+        appendInput(decoder, selOpName, selSdOp, DFLASH_MTP_LOGITS_IN);
+        decoder.invalidateAllPlanCaches();
+        log.info("[DFLASH2-MOHP] Attached MoHP token-1 fusion (mtpWeight={}, sharpness={}, extra={}, vocab={})",
+                mtpWeight, sharpness, extraCandidates, fullVocab);
+        return true;
+    }
+
+    private static void replaceInput(SameDiff sd, String opName, SameDiffOp sdOp, int idx, String newVarName) {
+        List<String> ins = new ArrayList<>(sdOp.getInputsToOp());
+        String oldName = ins.get(idx);
+        Variable oldVar = sd.getVariables().get(oldName);
+        if (oldVar != null && oldVar.getInputsForOp() != null) {
+            oldVar.getInputsForOp().remove(opName);
+        }
+        ins.set(idx, newVarName);
+        sdOp.setInputsToOp(ins);
+        Variable newVar = sd.getVariables().get(newVarName);
+        if (newVar != null) {
+            if (newVar.getInputsForOp() == null) newVar.setInputsForOp(new ArrayList<>());
+            if (!newVar.getInputsForOp().contains(opName)) newVar.getInputsForOp().add(opName);
+        }
+    }
+
+    private static void appendInput(SameDiff sd, String opName, SameDiffOp sdOp, String newVarName) {
+        List<String> ins = new ArrayList<>(sdOp.getInputsToOp());
+        if (!ins.contains(newVarName)) {
+            ins.add(newVarName);
+            sdOp.setInputsToOp(ins);
+        }
+        Variable newVar = sd.getVariables().get(newVarName);
+        if (newVar != null) {
+            if (newVar.getInputsForOp() == null) newVar.setInputsForOp(new ArrayList<>());
+            if (!newVar.getInputsForOp().contains(opName)) newVar.getInputsForOp().add(opName);
+        }
+    }
+
+    private static double parseDoubleProp(String key, double def) {
+        String s = System.getProperty(key);
+        if (s == null || s.trim().isEmpty()) return def;
+        try {
+            return Double.parseDouble(s.trim());
+        } catch (NumberFormatException e) {
+            log.warn("[DFLASH2] Ignoring invalid double {}={}", key, s);
+            return def;
+        }
+    }
+
+    private static int parseIntProp(String key, int def) {
+        String s = System.getProperty(key);
+        if (s == null || s.trim().isEmpty()) return def;
+        try {
+            return Integer.parseInt(s.trim());
+        } catch (NumberFormatException e) {
+            log.warn("[DFLASH2] Ignoring invalid int {}={}", key, s);
+            return def;
+        }
     }
 
     private static final class DFlash2Config {
@@ -532,6 +1025,11 @@ public final class DFlash2GraphBuilder {
         float ropeTheta;
         int ropeDim;
         int[] targetLayerIds;
+        boolean isDspark;
+        int markovRank;
+        boolean hasConfidenceHead;
+        boolean sampleFromAnchor;
+        double confidenceHeadAlpha;
     }
 
     @SuppressWarnings("unchecked")
@@ -569,11 +1067,13 @@ public final class DFlash2GraphBuilder {
 
         c.convTaps = optInt(dc, "conv_kernel_size", 2);
         c.convGroupSize = optInt(dc, "conv_group_size", 16);
-        if (c.hiddenSize % c.convGroupSize != 0) {
+        boolean hasGroupedConv = weights.containsKey("layers.0.attention_conv.base_kernel")
+                || weights.containsKey("layers.0.mlp_conv.base_kernel");
+        if (hasGroupedConv && c.hiddenSize % c.convGroupSize != 0) {
             throw new IllegalStateException("DFlash2 conv_group_size=" + c.convGroupSize
                     + " does not divide hidden_size=" + c.hiddenSize);
         }
-        c.numConvGroups = c.hiddenSize / c.convGroupSize;
+        c.numConvGroups = hasGroupedConv ? (c.hiddenSize / c.convGroupSize) : 1;
 
         c.selectorTopK = optInt(dc, "selector_top_k", 16);
         c.outputMultiplier = optDouble(dc, "output_multiplier", 1.0);
@@ -581,13 +1081,45 @@ public final class DFlash2GraphBuilder {
         c.rmsNormEps = (float) optDouble(root, "rms_norm_eps", 1e-6);
         c.useGemmaNorm = optBool(root, "use_gemma_norm", false);
 
+        Map<String, Object> ropeParams = root.get("rope_parameters") instanceof Map
+                ? (Map<String, Object>) root.get("rope_parameters")
+                : Collections.emptyMap();
         boolean neox = optBool(root, "rope_is_neox_style", optBool(root, "is_neox_style", true));
         c.ropeType = neox ? 2 : 0;
-        c.ropeTheta = (float) optDouble(root, "rope_theta", 10_000_000.0);
-        double partialRotary = optDouble(root, "partial_rotary_factor", 1.0);
-        c.ropeDim = Math.max(1, (int) Math.round(c.headDim * partialRotary));
+        c.ropeTheta = (float) optDouble(ropeParams, "rope_theta", optDouble(root, "rope_theta", 10_000_000.0));
+        double partialRotary = optDouble(ropeParams, "partial_rotary_factor",
+                optDouble(root, "partial_rotary_factor", 1.0));
+        int explicitRopeDim = optInt(ropeParams, "rope_dim", optInt(root, "rope_dim", 0));
+        c.ropeDim = explicitRopeDim > 0
+                ? explicitRopeDim
+                : Math.max(1, (int) Math.round(c.headDim * partialRotary));
+
+        // DSpark (arXiv:2607.05147) Markov bigram + scalar confidence head metadata
+        INDArray w1 = weights.get("markov_w1.weight");
+        INDArray w2 = weights.get("markov_w2.weight");
+        c.isDspark = (w1 != null && w2 != null);
+        if (c.isDspark) {
+            int inferredRank = (w1.rank() == 2) ? (int) Math.min(w1.size(0), w1.size(1)) : 256;
+            c.markovRank = optInt(dc, "markov_rank", optInt(root, "markov_rank", inferredRank));
+            boolean defaultHasConf = weights.containsKey("conf_proj.weight");
+            c.hasConfidenceHead = optBool(dc, "enable_confidence_head",
+                    optBool(root, "enable_confidence_head",
+                            optBool(root, "has_confidence_head", defaultHasConf)));
+            c.sampleFromAnchor = optBool(dc, "sample_from_anchor",
+                    optBool(root, "sample_from_anchor", true));
+            c.confidenceHeadAlpha = optDouble(dc, "confidence_head_alpha",
+                    optDouble(root, "confidence_head_alpha", 1.0));
+        } else {
+            c.markovRank = 0;
+            c.hasConfidenceHead = false;
+            c.sampleFromAnchor = false;
+            c.confidenceHeadAlpha = 1.0;
+        }
 
         Object rawTaps = dc.get("target_layer_ids");
+        if (rawTaps == null) {
+            rawTaps = root.get("target_layer_ids");
+        }
         if (rawTaps instanceof List) {
             List<?> list = (List<?>) rawTaps;
             c.targetLayerIds = new int[list.size()];

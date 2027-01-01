@@ -25,6 +25,7 @@
 #include <graph/kernelspec/AccumulatorPolicyTypes.h>
 #include <graph/kernelspec/GgmlBlockDecodeTemplates.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <ops/declarable/helpers/moe_routing.h>
 #include <ops/declarable/helpers/rotary_embedding_math.h>
 #include <system/Environment.h>
@@ -1879,7 +1880,7 @@ void dflashGroupedConv(LaunchContext* context,
 }
 
 //////////////////////////////////////////////////////////////////////////////
-// Public: dflashCandidateSelect (CPU)
+// Public: dflashCandidateSelect (CPU) — with optional MoHP token-1 fusion & shortlist
 //////////////////////////////////////////////////////////////////////////////
 void dflashCandidateSelect(LaunchContext* context,
                            NDArray* logits,
@@ -1890,16 +1891,29 @@ void dflashCandidateSelect(LaunchContext* context,
                            NDArray* selectedIds,
                            int topK,
                            float outputMultiplier,
-                           float softcap) {
+                           float softcap,
+                           NDArray* mtpLogits,
+                           NDArray* vocabShortlist,
+                           float mtpWeight,
+                           float mohpSharpness,
+                           int mtpExtraCandidates) {
     (void)context;
     const LongType B = logits->sizeAt(0);
     const LongType E = logits->sizeAt(1);
-    const LongType V = logits->sizeAt(2);
+    const LongType VLogits = logits->sizeAt(2);
+    const LongType VFull = predCodebook->sizeAt(0);
     const LongType R = projHidden->sizeAt(2);
-    if (B <= 0 || E <= 0 || V <= 0 || R <= 0 || topK <= 0) return;
-    const int K = static_cast<int>(std::min<LongType>(topK, V));
+    if (B <= 0 || E <= 0 || VLogits <= 0 || VFull <= 0 || R <= 0 || topK <= 0) return;
+    const int K = static_cast<int>(std::min<LongType>(topK, std::min<LongType>(VLogits, 64)));
+    const bool hasShortlist = (vocabShortlist != nullptr);
+    const bool useMohp = (mtpLogits != nullptr && mtpWeight > 0.0f);
+    const int extraMax = useMohp ? std::max(0, std::min(mtpExtraCandidates, 64 - K)) : 0;
 
-    NDArray::preparePrimaryUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+    std::vector<NDArray*> inputs = {logits, projHidden, predCodebook, succCodebook, anchorIds};
+    if (mtpLogits != nullptr) inputs.push_back(mtpLogits);
+    if (vocabShortlist != nullptr) inputs.push_back(vocabShortlist);
+    NDArray::preparePrimaryUse({selectedIds}, inputs);
+
     const void* logBuf = logits->buffer();
     const void* hidBuf = projHidden->buffer();
     const void* predBuf = predCodebook->buffer();
@@ -1911,33 +1925,133 @@ void dflashCandidateSelect(LaunchContext* context,
     const DataType ancDt = anchorIds->dataType();
     auto* outPtr = selectedIds->bufferAsT<LongType>();
 
-    std::vector<float> topVals(static_cast<size_t>(K));
-    std::vector<LongType> topIds(static_cast<size_t>(K));
+    const void* mtpBuf = useMohp ? mtpLogits->buffer() : nullptr;
+    const DataType mtpDt = useMohp ? mtpLogits->dataType() : DataType::FLOAT32;
+    const LongType VMtp = useMohp ? mtpLogits->sizeAt(mtpLogits->rankOf() - 1) : 0;
+
+    const auto readShortlist = [&](LongType col) -> LongType {
+        if (!hasShortlist) return col;
+        LongType tok = (vocabShortlist->dataType() == DataType::INT64)
+            ? vocabShortlist->bufferAsT<LongType>()[col]
+            : static_cast<LongType>(vocabShortlist->bufferAsT<int>()[col]);
+        if (tok < 0 || tok >= VFull) tok = 0;
+        return tok;
+    };
+    const auto transformUnary = [&](float u) -> float {
+        if (outputMultiplier != 1.0f) u *= outputMultiplier;
+        if (softcap > 0.0f) u = std::tanh(u / softcap) * softcap;
+        return u;
+    };
+
+    std::vector<float> topVals(static_cast<size_t>(K + extraMax));
+    std::vector<LongType> topIds(static_cast<size_t>(K + extraMax));
     std::vector<float> scaledPred(static_cast<size_t>(R));
 
     for (LongType b = 0; b < B; ++b) {
         LongType predTok = (ancDt == DataType::INT64)
             ? anchorIds->bufferAsT<LongType>()[b]
             : static_cast<LongType>(anchorIds->bufferAsT<int>()[b]);
-        if (predTok < 0 || predTok >= V) predTok = 0;
+        if (predTok < 0 || predTok >= VFull) predTok = 0;
 
         for (LongType e = 0; e < E; ++e) {
-            const LongType logBase = (b * E + e) * V;
+            const LongType logBase = (b * E + e) * VLogits;
             for (int k = 0; k < K; ++k) {
                 topVals[static_cast<size_t>(k)] = -std::numeric_limits<float>::infinity();
                 topIds[static_cast<size_t>(k)] = 0;
             }
-            for (LongType v = 0; v < V; ++v) {
-                float val = moeCpuReadF(logBuf, logDt, logBase + v);
-                if (val > topVals[static_cast<size_t>(K - 1)]) {
+            for (LongType v = 0; v < VLogits; ++v) {
+                const float val = moeCpuReadF(logBuf, logDt, logBase + v);
+                const LongType realTok = readShortlist(v);
+                if (val > topVals[static_cast<size_t>(K - 1)]
+                    || (val == topVals[static_cast<size_t>(K - 1)] && realTok < topIds[static_cast<size_t>(K - 1)])) {
                     int pos = K - 1;
-                    while (pos > 0 && val > topVals[static_cast<size_t>(pos - 1)]) {
+                    while (pos > 0 && (val > topVals[static_cast<size_t>(pos - 1)]
+                                       || (val == topVals[static_cast<size_t>(pos - 1)] && realTok < topIds[static_cast<size_t>(pos - 1)]))) {
                         topVals[static_cast<size_t>(pos)] = topVals[static_cast<size_t>(pos - 1)];
                         topIds[static_cast<size_t>(pos)] = topIds[static_cast<size_t>(pos - 1)];
                         --pos;
                     }
                     topVals[static_cast<size_t>(pos)] = val;
-                    topIds[static_cast<size_t>(pos)] = v;
+                    topIds[static_cast<size_t>(pos)] = realTok;
+                }
+            }
+            for (int k = 0; k < K; ++k) {
+                topVals[static_cast<size_t>(k)] = transformUnary(topVals[static_cast<size_t>(k)]);
+            }
+
+            int effK = K;
+            if (useMohp && e == 0 && VMtp > 0) {
+                const int KMtp = static_cast<int>(std::min<LongType>(K, VMtp));
+                const LongType mtpBase = b * VMtp;
+                std::vector<float> mtpTopV(static_cast<size_t>(KMtp), -std::numeric_limits<float>::infinity());
+                std::vector<LongType> mtpTopId(static_cast<size_t>(KMtp), 0);
+                for (LongType v = 0; v < VMtp; ++v) {
+                    const float mv = moeCpuReadF(mtpBuf, mtpDt, mtpBase + v);
+                    if (mv > mtpTopV[static_cast<size_t>(KMtp - 1)]
+                        || (mv == mtpTopV[static_cast<size_t>(KMtp - 1)] && v < mtpTopId[static_cast<size_t>(KMtp - 1)])) {
+                        int pos = KMtp - 1;
+                        while (pos > 0 && (mv > mtpTopV[static_cast<size_t>(pos - 1)]
+                                           || (mv == mtpTopV[static_cast<size_t>(pos - 1)] && v < mtpTopId[static_cast<size_t>(pos - 1)]))) {
+                            mtpTopV[static_cast<size_t>(pos)] = mtpTopV[static_cast<size_t>(pos - 1)];
+                            mtpTopId[static_cast<size_t>(pos)] = mtpTopId[static_cast<size_t>(pos - 1)];
+                            --pos;
+                        }
+                        mtpTopV[static_cast<size_t>(pos)] = mv;
+                        mtpTopId[static_cast<size_t>(pos)] = v;
+                    }
+                }
+                const float minDVal = topVals[static_cast<size_t>(K - 1)];
+                const float minMVal = mtpTopV[static_cast<size_t>(KMtp - 1)];
+                int added = 0;
+                for (int m = 0; m < KMtp && added < extraMax; ++m) {
+                    const LongType cand = mtpTopId[static_cast<size_t>(m)];
+                    if (cand < 0 || cand >= VFull) continue;
+                    bool dup = false;
+                    for (int k = 0; k < effK; ++k) {
+                        if (topIds[static_cast<size_t>(k)] == cand) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) continue;
+                    float dVal = minDVal - 2.0f;
+                    if (!hasShortlist) {
+                        if (cand < VLogits) dVal = transformUnary(moeCpuReadF(logBuf, logDt, logBase + cand));
+                    } else {
+                        for (LongType s = 0; s < VLogits; ++s) {
+                            if (readShortlist(s) == cand) {
+                                dVal = transformUnary(moeCpuReadF(logBuf, logDt, logBase + s));
+                                break;
+                            }
+                        }
+                    }
+                    topIds[static_cast<size_t>(effK)] = cand;
+                    topVals[static_cast<size_t>(effK)] = dVal;
+                    ++effK;
+                    ++added;
+                }
+                std::vector<float> poolM(static_cast<size_t>(effK));
+                float maxD = -std::numeric_limits<float>::infinity();
+                float maxM = -std::numeric_limits<float>::infinity();
+                for (int c = 0; c < effK; ++c) {
+                    const LongType tok = topIds[static_cast<size_t>(c)];
+                    const float mv = (tok >= 0 && tok < VMtp) ? moeCpuReadF(mtpBuf, mtpDt, mtpBase + tok) : (minMVal - 2.0f);
+                    poolM[static_cast<size_t>(c)] = mv;
+                    if (topVals[static_cast<size_t>(c)] > maxD) maxD = topVals[static_cast<size_t>(c)];
+                    if (mv > maxM) maxM = mv;
+                }
+                double sumD = 0.0, sumM = 0.0;
+                for (int c = 0; c < effK; ++c) {
+                    sumD += std::exp(static_cast<double>(topVals[static_cast<size_t>(c)] - maxD));
+                    sumM += std::exp(static_cast<double>(poolM[static_cast<size_t>(c)] - maxM));
+                }
+                const float lseD = maxD + static_cast<float>(std::log(sumD > 0.0 ? sumD : 1.0));
+                const float lseM = maxM + static_cast<float>(std::log(sumM > 0.0 ? sumM : 1.0));
+                const float dWeight = 1.0f - mtpWeight;
+                for (int c = 0; c < effK; ++c) {
+                    const float logPd = topVals[static_cast<size_t>(c)] - lseD;
+                    const float logPm = poolM[static_cast<size_t>(c)] - lseM;
+                    topVals[static_cast<size_t>(c)] = mohpSharpness * (dWeight * logPd + mtpWeight * logPm);
                 }
             }
 
@@ -1950,10 +2064,8 @@ void dflashCandidateSelect(LaunchContext* context,
 
             float bestScore = -std::numeric_limits<float>::infinity();
             LongType bestTok = topIds[0];
-            for (int k = 0; k < K; ++k) {
-                float u = topVals[static_cast<size_t>(k)];
-                if (outputMultiplier != 1.0f) u *= outputMultiplier;
-                if (softcap > 0.0f) u = std::tanh(u / softcap) * softcap;
+            for (int k = 0; k < effK; ++k) {
+                const float u = topVals[static_cast<size_t>(k)];
                 const LongType cand = topIds[static_cast<size_t>(k)];
                 const LongType succBase = cand * R;
                 float dot = 0.0f;
@@ -1970,7 +2082,176 @@ void dflashCandidateSelect(LaunchContext* context,
             predTok = bestTok;
         }
     }
-    NDArray::registerPrimaryUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+    NDArray::registerPrimaryUse({selectedIds}, inputs);
+}
+
+//////////////////////////////////////////////////////////////////////////////
+// Public: casperLmHead (CPU) — 2-bit calibrated screening + exact sparse rescore
+//////////////////////////////////////////////////////////////////////////////
+static float casperExactRowDotCpu(const float* actRow,
+                                  const void* exactBuf,
+                                  DataType exactDt,
+                                  int exactQuantType,
+                                  LongType row,
+                                  LongType K) {
+    if (exactQuantType < 0) {
+        const LongType wBase = row * K;
+        double acc = 0.0;
+        for (LongType k = 0; k < K; ++k) {
+            acc += static_cast<double>(actRow[k]) * static_cast<double>(moeCpuReadF(exactBuf, exactDt, wBase + k));
+        }
+        return static_cast<float>(acc);
+    }
+    namespace ggml = sd::kernelspec::ggml;
+    const int epb = ggml::blockElements(exactQuantType);
+    const int bpb = ggml::blockBytes(exactQuantType);
+    const LongType blocksPerRow = K / epb;
+    const auto* bytes = reinterpret_cast<const uint8_t*>(exactBuf) + row * blocksPerRow * bpb;
+    double acc = 0.0;
+    for (LongType blk = 0; blk < blocksPerRow; ++blk) {
+        ggml::ScalarAccess access{bytes + blk * bpb};
+        const float* aBlk = actRow + blk * epb;
+        for (int j = 0; j < epb; ++j) {
+            acc += static_cast<double>(aBlk[j]) * static_cast<double>(ggml::decode(access, exactQuantType, j));
+        }
+    }
+    return static_cast<float>(acc);
+}
+
+void casperLmHead(LaunchContext* context,
+                  NDArray* activations,
+                  NDArray* exactWeights,
+                  NDArray* packed2Bit,
+                  NDArray* groupMeta,
+                  NDArray* rowBounds,
+                  NDArray* output,
+                  int exactQuantType,
+                  LongType V,
+                  LongType K,
+                  int groupSize,
+                  int capacity,
+                  int maxScreenRows,
+                  float margin) {
+    const LongType M = (activations->rankOf() == 2)
+        ? activations->sizeAt(0)
+        : (activations->sizeAt(0) * activations->sizeAt(1));
+    if (M <= 0 || V <= 0 || K <= 0) return;
+
+    // Exact full fallback when M exceeds screening row budget or capacity covers full vocab.
+    if (M > maxScreenRows || capacity >= V) {
+        if (exactQuantType >= 0) {
+            ggmlQMatMul(context, activations, exactWeights, output, exactQuantType, V, K);
+            return;
+        }
+        NDArray::preparePrimaryUse({output}, {activations, exactWeights});
+        const void* actBuf = activations->buffer();
+        const void* exactBuf = exactWeights->buffer();
+        void* outBuf = output->buffer();
+        const DataType actDt = activations->dataType();
+        const DataType exactDt = exactWeights->dataType();
+        const DataType outDt = output->dataType();
+        std::vector<float> actRow(static_cast<size_t>(K));
+        for (LongType m = 0; m < M; ++m) {
+            for (LongType k = 0; k < K; ++k) actRow[static_cast<size_t>(k)] = moeCpuReadF(actBuf, actDt, m * K + k);
+            auto func = PRAGMA_THREADS_FOR {
+                for (auto v = start; v < stop; ++v) {
+                    const float val = casperExactRowDotCpu(actRow.data(), exactBuf, exactDt, -1, v, K);
+                    moeCpuWriteF(outBuf, outDt, m * V + v, val);
+                }
+            };
+            samediff::Threads::parallel_for(func, 0, V);
+        }
+        NDArray::registerPrimaryUse({output}, {activations, exactWeights});
+        return;
+    }
+
+    std::vector<NDArray*> inputs = {activations, exactWeights, packed2Bit, groupMeta};
+    if (rowBounds != nullptr) inputs.push_back(rowBounds);
+    NDArray::preparePrimaryUse({output}, inputs);
+
+    const void* actBuf = activations->buffer();
+    const void* exactBuf = exactWeights->buffer();
+    const auto* p2Buf = reinterpret_cast<const uint8_t*>(packed2Bit->buffer());
+    const void* metaBuf = groupMeta->buffer();
+    const void* boundsBuf = rowBounds != nullptr ? rowBounds->buffer() : nullptr;
+    void* outBuf = output->buffer();
+
+    const DataType actDt = activations->dataType();
+    const DataType exactDt = exactWeights->dataType();
+    const DataType metaDt = groupMeta->dataType();
+    const DataType boundsDt = rowBounds != nullptr ? rowBounds->dataType() : DataType::FLOAT32;
+    const DataType outDt = output->dataType();
+    const float negFloor = (outDt == DataType::HALF) ? -60000.0f : -1e30f;
+
+    const LongType numGroups = K / groupSize;
+    const LongType rowPackedBytes = K / 4;
+    const int bytesPerGroup = groupSize / 4;
+
+    std::vector<float> actRow(static_cast<size_t>(K));
+    std::vector<float> coarseScores(static_cast<size_t>(V));
+    std::vector<LongType> indices(static_cast<size_t>(V));
+
+    for (LongType m = 0; m < M; ++m) {
+        for (LongType k = 0; k < K; ++k) {
+            actRow[static_cast<size_t>(k)] = moeCpuReadF(actBuf, actDt, m * K + k);
+        }
+
+        // Stage 1: Coarse 2-bit projection across all V rows.
+        auto screenFunc = PRAGMA_THREADS_FOR {
+            for (auto v = start; v < stop; ++v) {
+                const uint8_t* pRow = p2Buf + v * rowPackedBytes;
+                const LongType metaRowBase = v * numGroups * 2;
+                float acc = 0.0f;
+                for (LongType g = 0; g < numGroups; ++g) {
+                    const float s = moeCpuReadF(metaBuf, metaDt, metaRowBase + g * 2);
+                    const float z = moeCpuReadF(metaBuf, metaDt, metaRowBase + g * 2 + 1);
+                    const uint8_t* pGrp = pRow + g * bytesPerGroup;
+                    const float* aGrp = actRow.data() + g * groupSize;
+                    float sumA = 0.0f;
+                    float dotQA = 0.0f;
+                    for (int bi = 0; bi < bytesPerGroup; ++bi) {
+                        const uint8_t packed = pGrp[bi];
+                        const int base = bi * 4;
+                        const float a0 = aGrp[base];
+                        const float a1 = aGrp[base + 1];
+                        const float a2 = aGrp[base + 2];
+                        const float a3 = aGrp[base + 3];
+                        sumA += a0 + a1 + a2 + a3;
+                        dotQA += a0 * static_cast<float>(packed & 3u)
+                               + a1 * static_cast<float>((packed >> 2) & 3u)
+                               + a2 * static_cast<float>((packed >> 4) & 3u)
+                               + a3 * static_cast<float>((packed >> 6) & 3u);
+                    }
+                    acc += z * sumA + s * dotQA;
+                }
+                const float shift = boundsBuf != nullptr ? moeCpuReadF(boundsBuf, boundsDt, v) : margin;
+                coarseScores[static_cast<size_t>(v)] = acc + shift;
+                moeCpuWriteF(outBuf, outDt, m * V + v, negFloor);
+            }
+        };
+        samediff::Threads::parallel_for(screenFunc, 0, V);
+
+        // Stage 2: Select top-capacity candidates.
+        for (LongType v = 0; v < V; ++v) indices[static_cast<size_t>(v)] = v;
+        std::nth_element(indices.begin(), indices.begin() + capacity, indices.end(),
+                         [&](LongType a, LongType b) {
+                             const float sa = coarseScores[static_cast<size_t>(a)];
+                             const float sb = coarseScores[static_cast<size_t>(b)];
+                             return sa > sb || (sa == sb && a < b);
+                         });
+
+        // Stage 3: Sparse exact rescore for top-capacity candidates only.
+        auto rescoreFunc = PRAGMA_THREADS_FOR {
+            for (auto c = start; c < stop; ++c) {
+                const LongType v = indices[static_cast<size_t>(c)];
+                const float exactVal = casperExactRowDotCpu(actRow.data(), exactBuf, exactDt, exactQuantType, v, K);
+                moeCpuWriteF(outBuf, outDt, m * V + v, exactVal);
+            }
+        };
+        samediff::Threads::parallel_for(rescoreFunc, 0, capacity);
+    }
+
+    NDArray::registerPrimaryUse({output}, inputs);
 }
 
 }  // namespace helpers

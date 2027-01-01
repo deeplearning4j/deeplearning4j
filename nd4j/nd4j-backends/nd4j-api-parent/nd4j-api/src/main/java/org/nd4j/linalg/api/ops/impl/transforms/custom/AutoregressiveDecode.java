@@ -139,9 +139,10 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     /** optionalMask bit 17 (131072): optional MTP QSA indexer key-cache trailer at end of iArgs. */
     public static final long MTP_QSA_TRAILER_MASK = 131072L;
     private static final long MTP_QSA_TRAILER_MAGIC = 0x4D515341L; // "MQSA"
-    /** optionalMask bit 18 (262144): DFlash2 block-diffusion drafter (speculatorType 4). */
+    /** optionalMask bit 18 (262144): DFlash2 block-diffusion drafter (speculatorType 4 or 5 MoHP). */
     public static final long DFLASH2_PLAN_MASK = 262144L;
     private static final long DFLASH2_TRAILER_MARKER = 0x44464C32L; // "DFL2"
+    private static final long DFLASH2_MOHP_TRAILER_MARKER = 0x44464D48L; // "DFMH"
     public static final int DFLASH2_MAX_LAYERS = 16;
 
     public static final int DECODE_STRATEGY_AUTO = 0;
@@ -157,6 +158,8 @@ public class AutoregressiveDecode extends DynamicCustomOp {
     public static final int SPECULATOR_TYPE_DRAFT = 3;
     /** DFlash2 block-diffusion drafter (fixed-block parallel draft + target context KV materialization). */
     public static final int SPECULATOR_TYPE_DFLASH2 = 4;
+    /** MoHP: DFlash2 block-diffusion drafter fused on token #1 with bundled MTP predictor. */
+    public static final int SPECULATOR_TYPE_DFLASH2_MOHP = 5;
     /** Most KV-cache ext inputs a draft model may declare (native AutoregressiveDecodeConfig.DRAFT_MAX_KV_INPUTS). */
     public static final int DRAFT_MAX_KV_INPUTS = 256;
     public static final int NATIVE_FINISH_NONE = 0;
@@ -1372,6 +1375,100 @@ public class AutoregressiveDecode extends DynamicCustomOp {
         long kCtxAddr = kvContextHandle.address();
         int numLayers = draftKvInputExtIndices.length / 2;
         tArguments.add((double) DFLASH2_TRAILER_MARKER);
+        tArguments.add((double) (kPlanAddr & 0xFFFFFFFFL));
+        tArguments.add((double) ((kPlanAddr >>> 32) & 0xFFFFFFFFL));
+        tArguments.add((double) (kCtxAddr & 0xFFFFFFFFL));
+        tArguments.add((double) ((kCtxAddr >>> 32) & 0xFFFFFFFFL));
+        tArguments.add((double) kvNumPlanExternalInputs);
+        tArguments.add((double) kvNumPlanOutputs);
+        tArguments.add((double) kvCtxHiddenExtIdx);
+        tArguments.add((double) kvPositionOffsetExtIdx);
+        tArguments.add((double) numLayers);
+        for (int idx : draftKvInputExtIndices) {
+            tArguments.add((double) idx);
+        }
+        for (int idx : kvOutputIndices) {
+            tArguments.add((double) idx);
+        }
+        return this;
+    }
+
+    /**
+     * Attach a DFlash2 drafter in MoHP token-1 fusion mode ({@link #SPECULATOR_TYPE_DFLASH2_MOHP})
+     * onto an invocation that already carries {@link #withMtpPlan} (and optional MTP repair trailers).
+     * Must be attached AFTER {@link #withMtpPlan} / repair trailers and BEFORE {@link #withMtpPrefixSelect}.
+     */
+    public AutoregressiveDecode withDflash2MohpPlan(
+            Pointer draftPlanHandle, Pointer draftContextHandle,
+            int draftNumPlanExternalInputs, int draftNumPlanOutputs,
+            int draftInputIdsExtIdx, int draftAnchorIdExtIdx,
+            int draftCausalMaskExtIdx, int draftPositionOffsetExtIdx, int draftCachePositionExtIdx,
+            int draftMtpLogitsExtIdx,
+            int draftIdsOutputIdx, int targetHiddenOutputIdx,
+            int blockSize, long maskTokenId, int slidingWindow,
+            Pointer kvPlanHandle, Pointer kvContextHandle,
+            int kvNumPlanExternalInputs, int kvNumPlanOutputs,
+            int kvCtxHiddenExtIdx, int kvPositionOffsetExtIdx,
+            int[] draftKvInputExtIndices, int[] kvOutputIndices) {
+        if (draftPlanHandle == null || draftPlanHandle.isNull()
+                || draftContextHandle == null || draftContextHandle.isNull()
+                || kvPlanHandle == null || kvPlanHandle.isNull()
+                || kvContextHandle == null || kvContextHandle.isNull()) {
+            throw new IllegalArgumentException("withDflash2MohpPlan requires non-null draft and KV plan/context handles");
+        }
+        if (draftKvInputExtIndices == null || kvOutputIndices == null
+                || draftKvInputExtIndices.length == 0
+                || draftKvInputExtIndices.length != kvOutputIndices.length
+                || (draftKvInputExtIndices.length % 2) != 0
+                || (draftKvInputExtIndices.length / 2) > DFLASH2_MAX_LAYERS) {
+            throw new IllegalArgumentException("withDflash2MohpPlan requires matching non-empty even KV index arrays");
+        }
+        if (draftMtpLogitsExtIdx < 0 || draftMtpLogitsExtIdx >= draftNumPlanExternalInputs) {
+            throw new IllegalArgumentException("withDflash2MohpPlan requires valid draftMtpLogitsExtIdx");
+        }
+        if (prefixTrailerAttached) {
+            throw new IllegalArgumentException("withDflash2MohpPlan must precede withMtpPrefixSelect");
+        }
+        long prevMask = iArguments.get(4);
+        if ((prevMask & 256L) == 0) {
+            throw new IllegalStateException("withDflash2MohpPlan requires withMtpPlan to be attached first");
+        }
+        if ((prevMask & DRAFT_PLAN_MASK) != 0 || (prevMask & DFLASH2_PLAN_MASK) != 0) {
+            throw new IllegalArgumentException("withDflash2MohpPlan cannot be combined with DraftModel or attached twice");
+        }
+        iArguments.set(4, prevMask | DFLASH2_PLAN_MASK);
+        this.optionalInputMask = (int) (prevMask | DFLASH2_PLAN_MASK);
+        this.speculatorType = SPECULATOR_TYPE_DFLASH2_MOHP;
+        tArguments.set(25, (double) SPECULATOR_TYPE_DFLASH2_MOHP);
+
+        while (tArguments.size() < 45) {
+            tArguments.add(0.0);
+        }
+
+        long dPlanAddr = draftPlanHandle.address();
+        long dCtxAddr = draftContextHandle.address();
+        long kPlanAddr = kvPlanHandle.address();
+        long kCtxAddr = kvContextHandle.address();
+        int numLayers = draftKvInputExtIndices.length / 2;
+
+        tArguments.add((double) DFLASH2_MOHP_TRAILER_MARKER);
+        tArguments.add((double) (dPlanAddr & 0xFFFFFFFFL));
+        tArguments.add((double) ((dPlanAddr >>> 32) & 0xFFFFFFFFL));
+        tArguments.add((double) (dCtxAddr & 0xFFFFFFFFL));
+        tArguments.add((double) ((dCtxAddr >>> 32) & 0xFFFFFFFFL));
+        tArguments.add((double) draftNumPlanExternalInputs);
+        tArguments.add((double) draftNumPlanOutputs);
+        tArguments.add((double) draftInputIdsExtIdx);
+        tArguments.add((double) draftAnchorIdExtIdx);
+        tArguments.add((double) draftCausalMaskExtIdx);
+        tArguments.add((double) draftPositionOffsetExtIdx);
+        tArguments.add((double) draftCachePositionExtIdx);
+        tArguments.add((double) draftIdsOutputIdx);
+        tArguments.add((double) targetHiddenOutputIdx);
+        tArguments.add((double) blockSize);
+        tArguments.add((double) maskTokenId);
+        tArguments.add((double) slidingWindow);
+        tArguments.add((double) draftMtpLogitsExtIdx);
         tArguments.add((double) (kPlanAddr & 0xFFFFFFFFL));
         tArguments.add((double) ((kPlanAddr >>> 32) & 0xFFFFFFFFL));
         tArguments.add((double) (kCtxAddr & 0xFFFFFFFFL));

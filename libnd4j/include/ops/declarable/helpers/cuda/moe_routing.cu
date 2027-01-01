@@ -27,6 +27,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <gpu/HipRuntimeCompat.h>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
@@ -43,6 +44,7 @@
 #include <system/type_boilerplate.h>
 #include <types/float16.h>
 #include <math/templatemath.h>
+#include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <ops/declarable/helpers/modelopt_linear.h>
 #include <ops/declarable/helpers/moe_routing.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
@@ -13179,14 +13181,18 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashTopKSplitKernel(
     }
 }
 
-// Stage 2: Merge numSplits * K partial candidates per row into final K candidates + unary transform.
+// Stage 2: Merge numSplits * K partial candidates per row into final K candidates + unary transform
+// (+ optional draft vocabulary shortlist remapping).
 // Grid: (B * E, 1, 1), Block: 256 (8 warps).
 SD_KERNEL __launch_bounds__(256, 4) void dflashTopKMergeKernel(
     float* __restrict__ partialVals,
     const LongType* __restrict__ partialIds,
     float* __restrict__ candVals,
     LongType* __restrict__ candIds,
-    int K, int numSplits,
+    const void* __restrict__ shortlistBuf,
+    bool shortlistIsInt64,
+    LongType VFull,
+    int K, int KStride, int numSplits,
     float outputMultiplier, float softcap) {
     const LongType row = static_cast<LongType>(blockIdx.x);
     const int tid = static_cast<int>(threadIdx.x);
@@ -13194,7 +13200,7 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashTopKMergeKernel(
     const int lane = tid & 31;
     const int totalCand = numSplits * K;
     const LongType inBase = row * totalCand;
-    const LongType outBase = row * K;
+    const LongType outBase = row * KStride;
 
     __shared__ float sBestVal[DFLASH_TOPK_WARPS];
     __shared__ int sBestPos[DFLASH_TOPK_WARPS];
@@ -13237,8 +13243,13 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashTopKMergeKernel(
                 float u = gV;
                 if (outputMultiplier != 1.0f) u *= outputMultiplier;
                 if (softcap > 0.0f) u = tanhf(u / softcap) * softcap;
+                LongType tok = partialIds[inBase + gP];
+                if (shortlistBuf != nullptr) {
+                    tok = moeLoadIndex(shortlistBuf, shortlistIsInt64, tok);
+                    if (tok < 0 || tok >= VFull) tok = 0;
+                }
                 candVals[outBase + outK] = u;
-                candIds[outBase + outK] = partialIds[inBase + gP];
+                candIds[outBase + outK] = tok;
                 partialVals[inBase + gP] = -1e38f;
             } else {
                 candVals[outBase + outK] = -1e38f;
@@ -13249,18 +13260,148 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashTopKMergeKernel(
     }
 }
 
+// Stage 2b (MoHP): Fuse MTP top-K candidates with DFlash2 top-K candidates on position 0 (token #1).
+// Grid: (B, 1, 1), Block: 256.
+SD_KERNEL __launch_bounds__(256, 4) void dflashMohpFusePos0Kernel(
+    float* __restrict__ candVals,
+    LongType* __restrict__ candIds,
+    const float* __restrict__ mtpCandVals,
+    const LongType* __restrict__ mtpCandIds,
+    const void* __restrict__ logitsBuf, int logitsTypeCode,
+    const void* __restrict__ mtpLogitsBuf, int mtpLogitsTypeCode,
+    const void* __restrict__ shortlistBuf, bool shortlistIsInt64,
+    int* __restrict__ pos0Counts,
+    LongType E, LongType VLogits, LongType VFull, LongType VMtp,
+    int K, int KStride, int KMtp, int extraMax,
+    float outputMultiplier, float softcap,
+    float mtpWeight, float mohpSharpness) {
+    const LongType b = static_cast<LongType>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    __shared__ LongType sPoolIds[DFLASH_TOPK_MAX_K];
+    __shared__ float sPoolD[DFLASH_TOPK_MAX_K];
+    __shared__ float sPoolM[DFLASH_TOPK_MAX_K];
+    __shared__ int sEffK;
+    __shared__ LongType sSearchTok;
+    __shared__ int sFoundCol;
+
+    const LongType candBase = (b * E) * KStride;
+    const LongType mtpCandBase = b * KMtp;
+    const LongType logBase = (b * E) * VLogits;
+    const LongType mtpBase = b * VMtp;
+
+    if (tid == 0) {
+        for (int c = 0; c < K; ++c) {
+            sPoolIds[c] = candIds[candBase + c];
+            sPoolD[c] = candVals[candBase + c];
+        }
+        sEffK = K;
+    }
+    __syncthreads();
+
+    // Promote up to extraMax MTP-only candidates into the position-0 candidate pool.
+    const float minDVal = candVals[candBase + K - 1];
+    const float minMVal = mtpCandVals[mtpCandBase + KMtp - 1];
+    int added = 0;
+    for (int m = 0; m < KMtp && added < extraMax; ++m) {
+        if (tid == 0) {
+            sSearchTok = -1;
+            const LongType cand = mtpCandIds[mtpCandBase + m];
+            if (cand >= 0 && cand < VFull) {
+                bool dup = false;
+                for (int c = 0; c < sEffK; ++c) {
+                    if (sPoolIds[c] == cand) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    sSearchTok = cand;
+                    sFoundCol = 0x7FFFFFFF;
+                }
+            }
+        }
+        __syncthreads();
+        const LongType targetTok = sSearchTok;
+        if (targetTok < 0) continue;
+
+        if (shortlistBuf != nullptr) {
+            for (LongType col = tid; col < VLogits; col += 256) {
+                if (moeLoadIndex(shortlistBuf, shortlistIsInt64, col) == targetTok) {
+                    atomicMin(&sFoundCol, static_cast<int>(col));
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid == 0) {
+            float dVal = minDVal - 2.0f;
+            LongType dCol = -1;
+            if (shortlistBuf == nullptr) {
+                if (targetTok < VLogits) dCol = targetTok;
+            } else if (sFoundCol < static_cast<int>(VLogits)) {
+                dCol = sFoundCol;
+            }
+            if (dCol >= 0) {
+                float u = moeLoadFloat(logitsBuf, logitsTypeCode, logBase + dCol);
+                if (outputMultiplier != 1.0f) u *= outputMultiplier;
+                if (softcap > 0.0f) u = tanhf(u / softcap) * softcap;
+                dVal = u;
+            }
+            const int idx = sEffK;
+            sPoolIds[idx] = targetTok;
+            sPoolD[idx] = dVal;
+            sEffK = idx + 1;
+        }
+        ++added;
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int effK = sEffK;
+        float maxD = -1e38f;
+        float maxM = -1e38f;
+        for (int c = 0; c < effK; ++c) {
+            const LongType tok = sPoolIds[c];
+            const float mv = (tok >= 0 && tok < VMtp)
+                ? moeLoadFloat(mtpLogitsBuf, mtpLogitsTypeCode, mtpBase + tok)
+                : (minMVal - 2.0f);
+            sPoolM[c] = mv;
+            if (sPoolD[c] > maxD) maxD = sPoolD[c];
+            if (mv > maxM) maxM = mv;
+        }
+        float sumD = 0.0f;
+        float sumM = 0.0f;
+        for (int c = 0; c < effK; ++c) {
+            sumD += expf(sPoolD[c] - maxD);
+            sumM += expf(sPoolM[c] - maxM);
+        }
+        const float lseD = maxD + logf(sumD > 0.0f ? sumD : 1.0f);
+        const float lseM = maxM + logf(sumM > 0.0f ? sumM : 1.0f);
+        const float dWeight = 1.0f - mtpWeight;
+        for (int c = 0; c < effK; ++c) {
+            const float logPd = sPoolD[c] - lseD;
+            const float logPm = sPoolM[c] - lseM;
+            candIds[candBase + c] = sPoolIds[c];
+            candVals[candBase + c] = mohpSharpness * (dWeight * logPd + mtpWeight * logPm);
+        }
+        pos0Counts[b] = effK;
+    }
+}
+
 // Stage 3: Greedy lattice walk across E proposal slots for each batch element b.
 // score[e, c] = unary[b, e, c] + sum_{r=0..R-1} (A[pred, r] * projH[b, e, r] * B[candIds[b, e, c], r]).
 // Grid: (B, 1, 1), Block: 256 (8 warps).
 SD_KERNEL __launch_bounds__(256, 4) void dflashLatticeWalkKernel(
     const float* __restrict__ candVals,
     const LongType* __restrict__ candIds,
+    const int* __restrict__ pos0Counts,
     const void* __restrict__ projBuf, int projTypeCode,
     const void* __restrict__ predBuf, int predTypeCode,
     const void* __restrict__ succBuf, int succTypeCode,
     const void* __restrict__ anchorBuf, bool anchorIsInt64,
     LongType* __restrict__ outIds,
-    LongType E, LongType V, LongType R, int K) {
+    LongType E, LongType VFull, LongType R, int K, int KStride) {
     __shared__ float sScores[DFLASH_TOPK_MAX_K];
     __shared__ LongType sPredTok;
 
@@ -13271,7 +13412,7 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashLatticeWalkKernel(
 
     if (tid == 0) {
         LongType anc = moeLoadIndex(anchorBuf, anchorIsInt64, b);
-        if (anc < 0 || anc >= V) anc = 0;
+        if (anc < 0 || anc >= VFull) anc = 0;
         sPredTok = anc;
     }
     __syncthreads();
@@ -13281,10 +13422,11 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashLatticeWalkKernel(
         const LongType predTok = sPredTok;
         const LongType predBase = predTok * R;
         const LongType projBase = row * R;
-        const LongType candBase = row * K;
+        const LongType candBase = row * KStride;
+        const int rowK = (e == 0 && pos0Counts != nullptr) ? pos0Counts[b] : K;
 
-        // 8 warps loop over K candidates in stride 8; each warp computes 1 full rank-R dot product!
-        for (int c = warpId; c < K; c += DFLASH_TOPK_WARPS) {
+        // 8 warps loop over rowK candidates in stride 8; each warp computes 1 full rank-R dot product!
+        for (int c = warpId; c < rowK; c += DFLASH_TOPK_WARPS) {
             const LongType candTok = candIds[candBase + c];
             const LongType succBase = candTok * R;
             float acc = 0.0f;
@@ -13306,7 +13448,7 @@ SD_KERNEL __launch_bounds__(256, 4) void dflashLatticeWalkKernel(
         if (tid == 0) {
             float bestScore = -1e38f;
             LongType bestTok = candIds[candBase];
-            for (int c = 0; c < K; ++c) {
+            for (int c = 0; c < rowK; ++c) {
                 if (sScores[c] > bestScore) {
                     bestScore = sScores[c];
                     bestTok = candIds[candBase + c];
@@ -13328,15 +13470,30 @@ void dflashCandidateSelect(LaunchContext* context,
                            NDArray* selectedIds,
                            int topK,
                            float outputMultiplier,
-                           float softcap) {
+                           float softcap,
+                           NDArray* mtpLogits,
+                           NDArray* vocabShortlist,
+                           float mtpWeight,
+                           float mohpSharpness,
+                           int mtpExtraCandidates) {
     const LongType B = logits->sizeAt(0);
     const LongType E = logits->sizeAt(1);
-    const LongType V = logits->sizeAt(2);
+    const LongType VLogits = logits->sizeAt(2);
+    const LongType VFull = predCodebook->sizeAt(0);
     const LongType R = projHidden->sizeAt(2);
-    if (B <= 0 || E <= 0 || V <= 0 || R <= 0 || topK <= 0) return;
-    const int K = static_cast<int>(std::min<LongType>(topK, std::min<LongType>(V, DFLASH_TOPK_MAX_K)));
+    if (B <= 0 || E <= 0 || VLogits <= 0 || VFull <= 0 || R <= 0 || topK <= 0) return;
+    const int K = static_cast<int>(std::min<LongType>(topK, std::min<LongType>(VLogits, DFLASH_TOPK_MAX_K)));
+    const bool useMohp = (mtpLogits != nullptr && mtpWeight > 0.0f);
+    const LongType VMtp = useMohp ? mtpLogits->sizeAt(mtpLogits->rankOf() - 1) : 0;
+    const int extraMax = (useMohp && VMtp > 0) ? std::max(0, std::min(mtpExtraCandidates, DFLASH_TOPK_MAX_K - K)) : 0;
+    const int KStride = K + extraMax;
+    const int KMtp = (useMohp && VMtp > 0) ? static_cast<int>(std::min<LongType>(K, VMtp)) : 0;
 
-    NDArray::prepareSpecialUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+    std::vector<NDArray*> inputs = {logits, projHidden, predCodebook, succCodebook, anchorIds};
+    if (mtpLogits != nullptr) inputs.push_back(mtpLogits);
+    if (vocabShortlist != nullptr) inputs.push_back(vocabShortlist);
+    NDArray::prepareSpecialUse({selectedIds}, inputs);
+
     cudaStream_t stream = *(context->getCudaStream());
     int deviceId = 0;
     cudaGetDevice(&deviceId);
@@ -13345,41 +13502,772 @@ void dflashCandidateSelect(LaunchContext* context,
                             && capStatus != cudaStreamCaptureStatusNone);
 
     const LongType numRows = B * E;
-    const int numSplits = (V >= 65536) ? 32 : ((V >= 8192) ? 8 : 1);
+    const int numSplits = (VLogits >= 65536) ? 32 : ((VLogits >= 8192) ? 8 : 1);
+    const int mtpSplits = (useMohp && VMtp >= 65536) ? 32 : ((useMohp && VMtp >= 8192) ? 8 : 1);
+
+    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
     const size_t partCount = static_cast<size_t>(numRows) * static_cast<size_t>(numSplits) * static_cast<size_t>(K);
-    const size_t finalCount = static_cast<size_t>(numRows) * static_cast<size_t>(K);
-    const size_t partValBytes = ((partCount * sizeof(float) + 255u) & ~size_t(255u));
-    const size_t partIdBytes = ((partCount * sizeof(LongType) + 255u) & ~size_t(255u));
-    const size_t finalValBytes = ((finalCount * sizeof(float) + 255u) & ~size_t(255u));
-    const size_t finalIdBytes = ((finalCount * sizeof(LongType) + 255u) & ~size_t(255u));
-    const size_t totalBytes = partValBytes + partIdBytes + finalValBytes + finalIdBytes;
+    const size_t finalCount = static_cast<size_t>(numRows) * static_cast<size_t>(KStride);
+    const size_t partValBytes = align256(partCount * sizeof(float));
+    const size_t partIdBytes = align256(partCount * sizeof(LongType));
+    const size_t finalValBytes = align256(finalCount * sizeof(float));
+    const size_t finalIdBytes = align256(finalCount * sizeof(LongType));
+
+    size_t mtpPartValBytes = 0, mtpPartIdBytes = 0, mtpCandValBytes = 0, mtpCandIdBytes = 0, pos0CountBytes = 0;
+    if (useMohp && KMtp > 0) {
+        const size_t mpCount = static_cast<size_t>(B) * static_cast<size_t>(mtpSplits) * static_cast<size_t>(KMtp);
+        const size_t mcCount = static_cast<size_t>(B) * static_cast<size_t>(KMtp);
+        mtpPartValBytes = align256(mpCount * sizeof(float));
+        mtpPartIdBytes = align256(mpCount * sizeof(LongType));
+        mtpCandValBytes = align256(mcCount * sizeof(float));
+        mtpCandIdBytes = align256(mcCount * sizeof(LongType));
+        pos0CountBytes = align256(static_cast<size_t>(B) * sizeof(int));
+    }
+    const size_t totalBytes = partValBytes + partIdBytes + finalValBytes + finalIdBytes
+        + mtpPartValBytes + mtpPartIdBytes + mtpCandValBytes + mtpCandIdBytes + pos0CountBytes;
 
     void* slab = acquireMoeIndexedFfnScratch(deviceId, stream, totalBytes, capturing);
     auto* basePtr = reinterpret_cast<char*>(slab);
-    auto* partialVals = reinterpret_cast<float*>(basePtr);
-    auto* partialIds = reinterpret_cast<LongType*>(basePtr + partValBytes);
-    auto* candVals = reinterpret_cast<float*>(basePtr + partValBytes + partIdBytes);
-    auto* candIds = reinterpret_cast<LongType*>(basePtr + partValBytes + partIdBytes + finalValBytes);
+    size_t off = 0;
+    auto* partialVals = reinterpret_cast<float*>(basePtr + off); off += partValBytes;
+    auto* partialIds = reinterpret_cast<LongType*>(basePtr + off); off += partIdBytes;
+    auto* candVals = reinterpret_cast<float*>(basePtr + off); off += finalValBytes;
+    auto* candIds = reinterpret_cast<LongType*>(basePtr + off); off += finalIdBytes;
+
+    const void* shortlistBuf = vocabShortlist != nullptr ? vocabShortlist->specialBuffer() : nullptr;
+    const bool shortlistIsInt64 = vocabShortlist != nullptr && vocabShortlist->dataType() == DataType::INT64;
 
     dim3 splitGrid(static_cast<unsigned int>(numSplits), static_cast<unsigned int>(numRows), 1);
     dflashTopKSplitKernel<<<splitGrid, 256, 0, stream>>>(
         logits->specialBuffer(), moeFloatTypeCode(logits->dataType()),
-        partialVals, partialIds, V, K, numSplits);
+        partialVals, partialIds, VLogits, K, numSplits);
 
     dflashTopKMergeKernel<<<static_cast<unsigned int>(numRows), 256, 0, stream>>>(
-        partialVals, partialIds, candVals, candIds, K, numSplits, outputMultiplier, softcap);
+        partialVals, partialIds, candVals, candIds,
+        shortlistBuf, shortlistIsInt64, VFull,
+        K, KStride, numSplits, outputMultiplier, softcap);
+
+    int* pos0Counts = nullptr;
+    if (useMohp && KMtp > 0) {
+        auto* mtpPartVals = reinterpret_cast<float*>(basePtr + off); off += mtpPartValBytes;
+        auto* mtpPartIds = reinterpret_cast<LongType*>(basePtr + off); off += mtpPartIdBytes;
+        auto* mtpCandVals = reinterpret_cast<float*>(basePtr + off); off += mtpCandValBytes;
+        auto* mtpCandIds = reinterpret_cast<LongType*>(basePtr + off); off += mtpCandIdBytes;
+        pos0Counts = reinterpret_cast<int*>(basePtr + off); off += pos0CountBytes;
+
+        dim3 mtpGrid(static_cast<unsigned int>(mtpSplits), static_cast<unsigned int>(B), 1);
+        dflashTopKSplitKernel<<<mtpGrid, 256, 0, stream>>>(
+            mtpLogits->specialBuffer(), moeFloatTypeCode(mtpLogits->dataType()),
+            mtpPartVals, mtpPartIds, VMtp, KMtp, mtpSplits);
+
+        dflashTopKMergeKernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(
+            mtpPartVals, mtpPartIds, mtpCandVals, mtpCandIds,
+            nullptr, true, VFull,
+            KMtp, KMtp, mtpSplits, 1.0f, 0.0f);
+
+        dflashMohpFusePos0Kernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(
+            candVals, candIds, mtpCandVals, mtpCandIds,
+            logits->specialBuffer(), moeFloatTypeCode(logits->dataType()),
+            mtpLogits->specialBuffer(), moeFloatTypeCode(mtpLogits->dataType()),
+            shortlistBuf, shortlistIsInt64,
+            pos0Counts,
+            E, VLogits, VFull, VMtp,
+            K, KStride, KMtp, extraMax,
+            outputMultiplier, softcap,
+            mtpWeight, mohpSharpness);
+    }
 
     dflashLatticeWalkKernel<<<static_cast<unsigned int>(B), 256, 0, stream>>>(
-        candVals, candIds,
+        candVals, candIds, pos0Counts,
         projHidden->specialBuffer(), moeFloatTypeCode(projHidden->dataType()),
         predCodebook->specialBuffer(), moeFloatTypeCode(predCodebook->dataType()),
         succCodebook->specialBuffer(), moeFloatTypeCode(succCodebook->dataType()),
         anchorIds->specialBuffer(), anchorIds->dataType() == DataType::INT64,
         reinterpret_cast<LongType*>(selectedIds->specialBuffer()),
-        E, V, R, K);
+        E, VFull, R, K, KStride);
 
     DebugHelper::checkGlobalErrorCode("dflashCandidateSelect failed");
-    NDArray::registerSpecialUse({selectedIds}, {logits, projHidden, predCodebook, succCodebook, anchorIds});
+    NDArray::registerSpecialUse({selectedIds}, inputs);
+}
+
+// ============================================================================
+// CASPEeR: Calibrated 2-bit LM-head pre-screening + exact sparse rescoring
+// ============================================================================
+static constexpr int CASPER_HIST_BINS = 1024;
+static constexpr int CASPER_SCREEN_WARPS = 8;    // 256 threads/block, 1 vocab row/warp, zero inner barriers
+static constexpr int CASPER_TILE_M = 8;
+
+SD_DEVICE SD_INLINE int casperFloatToOrderedInt(float f) {
+    const int bits = __float_as_int(f);
+    return (bits >= 0) ? bits : (bits ^ 0x7FFFFFFF);
+}
+
+SD_DEVICE SD_INLINE float casperOrderedIntToFloat(int ord) {
+    const int bits = (ord >= 0) ? ord : (ord ^ 0x7FFFFFFF);
+    return __int_as_float(bits);
+}
+
+SD_DEVICE SD_INLINE int casperScoreToBin(float val, float rMax, float invWidth) {
+    const float delta = rMax - val;
+    int bin = (delta <= 0.0f) ? 0 : static_cast<int>(delta * invWidth);
+    if (bin >= CASPER_HIST_BINS) bin = CASPER_HIST_BINS - 1;
+    return bin;
+}
+
+SD_DEVICE SD_INLINE float casperInvBinWidth(float rMax, float rMin) {
+    const float span = rMax - rMin;
+    return (span > 1e-6f) ? (static_cast<float>(CASPER_HIST_BINS) / span) : 1e6f;
+}
+
+// Convert non-FP32 activations [M, K] into contiguous FP32 scratch once (only ~64 KB for M=8, K=2048).
+SD_KERNEL void casperCastActToFloatKernel(
+    const void* __restrict__ actBuf, int actTypeCode,
+    float* __restrict__ actF32, LongType totalElems) {
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const LongType stride = static_cast<LongType>(gridDim.x) * blockDim.x;
+    for (LongType i = idx; i < totalElems; i += stride) {
+        actF32[i] = moeLoadFloat(actBuf, actTypeCode, i);
+    }
+}
+
+// Warp-cooperative exact dot product between FP32 activation row m and weight row v.
+// Supports dense [V, K] (exactQuantType < 0) and all GGML block formats (exactQuantType >= 0).
+SD_DEVICE SD_INLINE float casperExactDotWarp(
+    const float* __restrict__ actF32, LongType m,
+    const void* __restrict__ exactBuf, int exactQuantType, int exactTypeCode,
+    LongType v, LongType K, int epb, int bpb, int lane) {
+    const float* actRow = actF32 + m * K;
+    float acc = 0.0f;
+    if (exactQuantType < 0) {
+        const LongType wBase = v * K;
+        if (exactTypeCode == 0) {
+            const float* wF = reinterpret_cast<const float*>(exactBuf) + wBase;
+            for (LongType k = lane; k < K; k += 32) {
+                acc = fmaf(__ldg(&actRow[k]), __ldg(&wF[k]), acc);
+            }
+        } else {
+            for (LongType k = lane; k < K; k += 32) {
+                const float w = moeLoadFloat(exactBuf, exactTypeCode, wBase + k);
+                acc = fmaf(__ldg(&actRow[k]), w, acc);
+            }
+        }
+    } else if (exactQuantType == 4) {
+        // Fast inline Q8_0 decode (32 elements / 34 bytes per block: 2B fp16 scale + 32 int8 quants).
+        const LongType blocksPerRow = K >> 5;
+        const auto* rowBytes = reinterpret_cast<const uint8_t*>(exactBuf) + v * blocksPerRow * 34;
+        for (LongType blk = 0; blk < blocksPerRow; ++blk) {
+            const uint8_t* blkPtr = rowBytes + blk * 34;
+            const uint16_t dBits = static_cast<uint16_t>(__ldg(&blkPtr[0]))
+                                 | (static_cast<uint16_t>(__ldg(&blkPtr[1])) << 8);
+            const float scale = __half2float(__ushort_as_half(dBits));
+            const int8_t q = static_cast<int8_t>(__ldg(&blkPtr[2 + lane]));
+            acc = fmaf(__ldg(&actRow[(blk << 5) + lane]), scale * static_cast<float>(q), acc);
+        }
+    } else {
+        const LongType blocksPerRow = K / epb;
+        const auto* rowBytes = reinterpret_cast<const uint8_t*>(exactBuf) + v * blocksPerRow * bpb;
+        for (LongType blk = 0; blk < blocksPerRow; ++blk) {
+            const uint8_t* blkPtr = rowBytes + blk * bpb;
+            const LongType kBase = blk * epb;
+            for (int j = lane; j < epb; j += 32) {
+                const float w = moeDecodeGgmlElem(blkPtr, exactQuantType, j);
+                acc = fmaf(__ldg(&actRow[kBase + j]), w, acc);
+            }
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    }
+    return acc;
+}
+
+// Stage 1: Barrier-free persistent-grid coarse 2-bit projection.
+// - Templated on TILE_M (1 for single-token decode, 8 for speculative/batched decode)
+// - Fast path (groupSize == 128 && K % 512 == 0): 128-byte coalesced uint32_t packed weight loads
+//   (4 groups = 512 weights per warp instruction) + coalesced 32-group metadata preload
+// - Zero __syncthreads() inside vocab/group loops; block-reduced per-row max/min at epilogue
+// Grid: (min(ceil(V / 8), 2048), ceil(M / TILE_M), 1), Block: 256 (8 warps).
+template <int TILE_M>
+SD_KERNEL __launch_bounds__(256, 4) void casper2BitScreenKernel(
+    const float* __restrict__ actF32,
+    const uint8_t* __restrict__ packed2Buf,
+    const void* __restrict__ metaBuf, int metaTypeCode,
+    const void* __restrict__ boundsBuf, int boundsTypeCode,
+    float* __restrict__ coarseOut,
+    int* __restrict__ rowMaxInt,
+    int* __restrict__ rowMinInt,
+    LongType M, LongType V, LongType K, int groupSize, float margin) {
+    __shared__ float sBlockMax[CASPER_SCREEN_WARPS][TILE_M];
+    __shared__ float sBlockMin[CASPER_SCREEN_WARPS][TILE_M];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+
+    const LongType mBase = static_cast<LongType>(blockIdx.y) * TILE_M;
+    const int tileM = (TILE_M == 1)
+        ? 1
+        : static_cast<int>((M - mBase) < TILE_M ? (M - mBase) : TILE_M);
+    if (mBase >= M || tileM <= 0) return;
+
+    const LongType numGroups = K / groupSize;
+    const LongType rowPackedBytes = K >> 2;
+    const LongType vStride = static_cast<LongType>(gridDim.x) * CASPER_SCREEN_WARPS;
+    const float4* actF4 = reinterpret_cast<const float4*>(actF32);
+    const float2* actF2 = reinterpret_cast<const float2*>(actF32);
+    const LongType k4 = K >> 2;
+    const LongType k2 = K >> 1;
+    const bool fastVec512 = (groupSize == 128) && ((K & 511) == 0);
+
+    float localMax[TILE_M];
+    float localMin[TILE_M];
+    #pragma unroll
+    for (int tm = 0; tm < TILE_M; ++tm) {
+        localMax[tm] = -1e38f;
+        localMin[tm] = 1e38f;
+    }
+
+    for (LongType v = static_cast<LongType>(blockIdx.x) * CASPER_SCREEN_WARPS + warpId; v < V; v += vStride) {
+        const uint8_t* pRow = packed2Buf + v * rowPackedBytes;
+        const LongType metaRowBase = v * numGroups * 2;
+
+        float acc[TILE_M];
+        #pragma unroll
+        for (int tm = 0; tm < TILE_M; ++tm) acc[tm] = 0.0f;
+
+        if (TILE_M == 1 && fastVec512) {
+            // Single-token fast path: 128-byte coalesced uint32_t loads (4 groups = 512 weights/iter).
+            // Lanes 0..7 -> group c*4+0, 8..15 -> c*4+1, 16..23 -> c*4+2, 24..31 -> c*4+3.
+            const uint32_t* pRowU32 = reinterpret_cast<const uint32_t*>(pRow);
+            const LongType numChunks = K >> 9;
+            float myS = 0.0f, myZ = 0.0f;
+            for (LongType chunk = 0; chunk < numChunks; ++chunk) {
+                if ((chunk & 7) == 0) {
+                    const LongType gIdx = (chunk << 2) + lane;
+                    if (gIdx < numGroups) {
+                        if (metaTypeCode == 1) {
+                            const __half2 h2 = __ldg(reinterpret_cast<const __half2*>(metaBuf) + v * numGroups + gIdx);
+                            const float2 f2 = __half22float2(h2);
+                            myS = f2.x;
+                            myZ = f2.y;
+                        } else if (metaTypeCode == 0) {
+                            const float2 f2 = __ldg(reinterpret_cast<const float2*>(metaBuf) + v * numGroups + gIdx);
+                            myS = f2.x;
+                            myZ = f2.y;
+                        } else {
+                            myS = moeLoadFloat(metaBuf, metaTypeCode, metaRowBase + gIdx * 2);
+                            myZ = moeLoadFloat(metaBuf, metaTypeCode, metaRowBase + gIdx * 2 + 1);
+                        }
+                    }
+                }
+                const int metaLane = (static_cast<int>(chunk & 7) << 2) + (lane >> 3);
+                const float s = __shfl_sync(0xFFFFFFFFu, myS, metaLane);
+                const float z = __shfl_sync(0xFFFFFFFFu, myZ, metaLane);
+
+                const uint32_t p4 = __ldg(&pRowU32[chunk * 32 + lane]);
+                const LongType base4 = chunk * 128 + static_cast<LongType>(lane) * 4;
+
+                #pragma unroll
+                for (int bi = 0; bi < 4; ++bi) {
+                    const uint32_t pb = (p4 >> (bi * 8)) & 0xFFu;
+                    const float w0 = fmaf(s, static_cast<float>(pb & 3u), z);
+                    const float w1 = fmaf(s, static_cast<float>((pb >> 2) & 3u), z);
+                    const float w2 = fmaf(s, static_cast<float>((pb >> 4) & 3u), z);
+                    const float w3 = fmaf(s, static_cast<float>((pb >> 6) & 3u), z);
+                    const float4 a = __ldg(&actF4[mBase * k4 + base4 + bi]);
+                    acc[0] = fmaf(a.x, w0, acc[0]);
+                    acc[0] = fmaf(a.y, w1, acc[0]);
+                    acc[0] = fmaf(a.z, w2, acc[0]);
+                    acc[0] = fmaf(a.w, w3, acc[0]);
+                }
+            }
+        } else if (groupSize == 128) {
+            // Multi-row path: coalesced 32-group metadata preload + 100% coalesced float4 activation loads.
+            float myS = 0.0f, myZ = 0.0f;
+            #pragma unroll 4
+            for (LongType g = 0; g < numGroups; ++g) {
+                if ((g & 31) == 0) {
+                    const LongType gIdx = g + lane;
+                    if (gIdx < numGroups) {
+                        if (metaTypeCode == 1) {
+                            const __half2 h2 = __ldg(reinterpret_cast<const __half2*>(metaBuf) + v * numGroups + gIdx);
+                            const float2 f2 = __half22float2(h2);
+                            myS = f2.x;
+                            myZ = f2.y;
+                        } else if (metaTypeCode == 0) {
+                            const float2 f2 = __ldg(reinterpret_cast<const float2*>(metaBuf) + v * numGroups + gIdx);
+                            myS = f2.x;
+                            myZ = f2.y;
+                        } else {
+                            myS = moeLoadFloat(metaBuf, metaTypeCode, metaRowBase + gIdx * 2);
+                            myZ = moeLoadFloat(metaBuf, metaTypeCode, metaRowBase + gIdx * 2 + 1);
+                        }
+                    }
+                }
+                const float s = __shfl_sync(0xFFFFFFFFu, myS, static_cast<int>(g & 31));
+                const float z = __shfl_sync(0xFFFFFFFFu, myZ, static_cast<int>(g & 31));
+
+                const uint8_t p = __ldg(&pRow[g * 32 + lane]);
+                const float w0 = fmaf(s, static_cast<float>(p & 3u), z);
+                const float w1 = fmaf(s, static_cast<float>((p >> 2) & 3u), z);
+                const float w2 = fmaf(s, static_cast<float>((p >> 4) & 3u), z);
+                const float w3 = fmaf(s, static_cast<float>((p >> 6) & 3u), z);
+
+                const LongType g4 = g * 32 + lane;
+                #pragma unroll
+                for (int tm = 0; tm < TILE_M; ++tm) {
+                    if (TILE_M == 1 || tm < tileM) {
+                        const float4 a = __ldg(&actF4[(mBase + tm) * k4 + g4]);
+                        acc[tm] = fmaf(a.x, w0, acc[tm]);
+                        acc[tm] = fmaf(a.y, w1, acc[tm]);
+                        acc[tm] = fmaf(a.z, w2, acc[tm]);
+                        acc[tm] = fmaf(a.w, w3, acc[tm]);
+                    }
+                }
+            }
+        } else {
+            // groupSize == 64: 32 lanes * 2 elements = 64 elements
+            const int shift = (lane & 1) << 2;
+            for (LongType g = 0; g < numGroups; ++g) {
+                float s = 0.0f, z = 0.0f;
+                if (lane == 0) {
+                    if (metaTypeCode == 1) {
+                        const __half2 h2 = __ldg(reinterpret_cast<const __half2*>(metaBuf) + v * numGroups + g);
+                        const float2 f2 = __half22float2(h2);
+                        s = f2.x;
+                        z = f2.y;
+                    } else if (metaTypeCode == 0) {
+                        const float2 f2 = __ldg(reinterpret_cast<const float2*>(metaBuf) + v * numGroups + g);
+                        s = f2.x;
+                        z = f2.y;
+                    } else {
+                        s = moeLoadFloat(metaBuf, metaTypeCode, metaRowBase + g * 2);
+                        z = moeLoadFloat(metaBuf, metaTypeCode, metaRowBase + g * 2 + 1);
+                    }
+                }
+                s = __shfl_sync(0xFFFFFFFFu, s, 0);
+                z = __shfl_sync(0xFFFFFFFFu, z, 0);
+
+                const uint8_t p = __ldg(&pRow[g * 16 + (lane >> 1)]);
+                const float w0 = fmaf(s, static_cast<float>((p >> shift) & 3u), z);
+                const float w1 = fmaf(s, static_cast<float>((p >> (shift + 2)) & 3u), z);
+
+                const LongType g2 = g * 32 + lane;
+                #pragma unroll
+                for (int tm = 0; tm < TILE_M; ++tm) {
+                    if (TILE_M == 1 || tm < tileM) {
+                        const float2 a = __ldg(&actF2[(mBase + tm) * k2 + g2]);
+                        acc[tm] = fmaf(a.x, w0, acc[tm]);
+                        acc[tm] = fmaf(a.y, w1, acc[tm]);
+                    }
+                }
+            }
+        }
+
+        const float bShift = (boundsBuf != nullptr) ? moeLoadFloat(boundsBuf, boundsTypeCode, v) : margin;
+        #pragma unroll
+        for (int tm = 0; tm < TILE_M; ++tm) {
+            if (TILE_M == 1 || tm < tileM) {
+                float val = acc[tm];
+                for (int off = 16; off > 0; off >>= 1) {
+                    val += __shfl_down_sync(0xFFFFFFFFu, val, off);
+                }
+                if (lane == 0) {
+                    val += bShift;
+                    coarseOut[(mBase + tm) * V + v] = val;
+                    localMax[tm] = fmaxf(localMax[tm], val);
+                    localMin[tm] = fminf(localMin[tm], val);
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int tm = 0; tm < TILE_M; ++tm) {
+            sBlockMax[warpId][tm] = localMax[tm];
+            sBlockMin[warpId][tm] = localMin[tm];
+        }
+    }
+    __syncthreads();
+
+    if (tid < tileM) {
+        float bMax = -1e38f;
+        float bMin = 1e38f;
+        #pragma unroll
+        for (int w = 0; w < CASPER_SCREEN_WARPS; ++w) {
+            bMax = fmaxf(bMax, sBlockMax[w][tid]);
+            bMin = fminf(bMin, sBlockMin[w][tid]);
+        }
+        if (bMax >= bMin) {
+            sd::gpu::atomicMaxAgent(&rowMaxInt[mBase + tid], casperFloatToOrderedInt(bMax));
+            sd::gpu::atomicMinAgent(&rowMinInt[mBase + tid], casperFloatToOrderedInt(bMin));
+        }
+    }
+}
+
+// Stage 2: 1024-bin dynamic-range shared-memory histogram over [rowMin[m], rowMax[m]].
+// Grid: (min(ceil(V / 256), 256), M, 1), Block: 256.
+SD_KERNEL __launch_bounds__(256, 4) void casperHistogramKernel(
+    const float* __restrict__ coarse,
+    const int* __restrict__ rowMaxInt,
+    const int* __restrict__ rowMinInt,
+    uint32_t* __restrict__ globalBins,
+    LongType V) {
+    __shared__ uint32_t sBins[CASPER_HIST_BINS];
+    const int tid = static_cast<int>(threadIdx.x);
+    for (int b = tid; b < CASPER_HIST_BINS; b += 256) sBins[b] = 0u;
+    __syncthreads();
+
+    const LongType m = static_cast<LongType>(blockIdx.y);
+    const float rMax = casperOrderedIntToFloat(rowMaxInt[m]);
+    const float rMin = casperOrderedIntToFloat(rowMinInt[m]);
+    const float invWidth = casperInvBinWidth(rMax, rMin);
+    const LongType base = m * V;
+    const LongType stride = static_cast<LongType>(gridDim.x) * 256;
+
+    for (LongType v = static_cast<LongType>(blockIdx.x) * 256 + tid; v < V; v += stride) {
+        const int bin = casperScoreToBin(__ldg(&coarse[base + v]), rMax, invWidth);
+        atomicAdd(&sBins[bin], 1u);
+    }
+    __syncthreads();
+
+    uint32_t* dst = globalBins + m * CASPER_HIST_BINS;
+    for (int b = tid; b < CASPER_HIST_BINS; b += 256) {
+        const uint32_t c = sBins[b];
+        if (c > 0u) sd::gpu::atomicAddAgent(&dst[b], c);
+    }
+}
+
+// Stage 3: Choose per-row inclusive max bin so exact candidate count <= capacity (else mark overflow).
+// Grid: (ceil(M / 256), 1, 1), Block: 256.
+SD_KERNEL void casperThresholdKernel(
+    const uint32_t* __restrict__ globalBins,
+    int* __restrict__ maxBinOut,
+    uint32_t* __restrict__ overflow,
+    LongType M, int capacity) {
+    const LongType m = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+
+    const uint32_t* bins = globalBins + m * CASPER_HIST_BINS;
+    if (bins[0] > static_cast<uint32_t>(capacity)) {
+        overflow[m] = 1u;
+        maxBinOut[m] = -1;
+        return;
+    }
+    uint32_t cum = 0u;
+    int lastBin = 0;
+    for (int b = 0; b < CASPER_HIST_BINS; ++b) {
+        if (cum + bins[b] <= static_cast<uint32_t>(capacity)) {
+            cum += bins[b];
+            lastBin = b;
+        } else {
+            break;
+        }
+    }
+    overflow[m] = 0u;
+    maxBinOut[m] = lastBin;
+}
+
+// Stage 4: Fill output with negFloor and gather candidate IDs passing bin <= maxBin[m] via warp ballot.
+// Grid: (min(ceil(V / 256), 256), M, 1), Block: 256.
+SD_KERNEL __launch_bounds__(256, 4) void casperGatherAndMaskKernel(
+    const float* __restrict__ coarse,
+    const int* __restrict__ rowMaxInt,
+    const int* __restrict__ rowMinInt,
+    const int* __restrict__ maxBinIn,
+    uint32_t* __restrict__ overflow,
+    uint32_t* __restrict__ counts,
+    int* __restrict__ candIds,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType V, int capacity, float negFloor) {
+    const LongType m = static_cast<LongType>(blockIdx.y);
+    const bool ovf = (overflow[m] != 0u);
+    const int maxBin = maxBinIn[m];
+    const float rMax = casperOrderedIntToFloat(rowMaxInt[m]);
+    const float rMin = casperOrderedIntToFloat(rowMinInt[m]);
+    const float invWidth = casperInvBinWidth(rMax, rMin);
+    const LongType base = m * V;
+    const LongType stride = static_cast<LongType>(gridDim.x) * 256;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    int* rowCands = candIds + m * capacity;
+    float* outF = (outTypeCode == 0) ? (reinterpret_cast<float*>(outBuf) + base) : nullptr;
+
+    for (LongType vBase = static_cast<LongType>(blockIdx.x) * 256; vBase < V; vBase += stride) {
+        const LongType v = vBase + threadIdx.x;
+        bool keep = false;
+        if (v < V) {
+            if (outF != nullptr) {
+                outF[v] = negFloor;
+            } else {
+                moeStoreFloat(outBuf, outTypeCode, base + v, negFloor);
+            }
+            if (!ovf && maxBin >= 0) {
+                const int bin = casperScoreToBin(__ldg(&coarse[base + v]), rMax, invWidth);
+                keep = (bin <= maxBin);
+            }
+        }
+        const unsigned int mask = __ballot_sync(0xFFFFFFFFu, keep);
+        if (mask != 0u) {
+            const int leader = __ffs(mask) - 1;
+            uint32_t baseIdx = 0u;
+            if (lane == leader) {
+                baseIdx = sd::gpu::atomicAddAgent(&counts[m], static_cast<uint32_t>(__popc(mask)));
+            }
+            baseIdx = __shfl_sync(0xFFFFFFFFu, baseIdx, leader);
+            if (keep) {
+                const uint32_t laneOff = static_cast<uint32_t>(__popc(mask & ((1u << lane) - 1u)));
+                const uint32_t idx = baseIdx + laneOff;
+                if (idx < static_cast<uint32_t>(capacity)) {
+                    rowCands[idx] = static_cast<int>(v);
+                } else {
+                    sd::gpu::atomicExchAgent(&overflow[m], 1u);
+                }
+            }
+        }
+    }
+}
+
+// Stage 5: Sparse exact rescore — 4 warps/block (128 threads), 1 warp per surviving candidate c < counts[m].
+// Grid: (ceil(capacity / 4), M, 1), Block: 128.
+SD_KERNEL __launch_bounds__(128, 4) void casperExactRescoreKernel(
+    const float* __restrict__ actF32,
+    const void* __restrict__ exactBuf, int exactQuantType, int exactTypeCode,
+    const uint32_t* __restrict__ overflow,
+    const uint32_t* __restrict__ counts,
+    const int* __restrict__ candIds,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType V, LongType K, int capacity, int epb, int bpb) {
+    const LongType m = static_cast<LongType>(blockIdx.y);
+    if (overflow[m] != 0u) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const uint32_t c = static_cast<uint32_t>(blockIdx.x) * 4u + static_cast<uint32_t>(warpId);
+    if (c >= counts[m]) return;
+
+    const LongType v = static_cast<LongType>(candIds[m * capacity + c]);
+    const float exactVal = casperExactDotWarp(
+        actF32, m, exactBuf, exactQuantType, exactTypeCode, v, K, epb, bpb, lane);
+    if (lane == 0) {
+        moeStoreFloat(outBuf, outTypeCode, m * V + v, exactVal);
+    }
+}
+
+// Stage 6 (zero-host-sync safety fallback): Persistent grid; no-op in ~4us when overflow[m] == 0.
+// Grid: (min(ceil(V / 4), 512), M, 1), Block: 128 (4 warps).
+SD_KERNEL __launch_bounds__(128, 4) void casperExactFullRowKernel(
+    const float* __restrict__ actF32,
+    const void* __restrict__ exactBuf, int exactQuantType, int exactTypeCode,
+    const uint32_t* __restrict__ overflow,
+    void* __restrict__ outBuf, int outTypeCode,
+    LongType V, LongType K, int epb, int bpb) {
+    const LongType m = static_cast<LongType>(blockIdx.y);
+    if (overflow != nullptr && overflow[m] == 0u) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warpId = tid >> 5;
+    const int lane = tid & 31;
+    const LongType stride = static_cast<LongType>(gridDim.x) * 4;
+    for (LongType v = static_cast<LongType>(blockIdx.x) * 4 + warpId; v < V; v += stride) {
+        const float exactVal = casperExactDotWarp(
+            actF32, m, exactBuf, exactQuantType, exactTypeCode, v, K, epb, bpb, lane);
+        if (lane == 0) {
+            moeStoreFloat(outBuf, outTypeCode, m * V + v, exactVal);
+        }
+    }
+}
+
+SD_KERNEL void casperInitScratchKernel(
+    int* __restrict__ rowMaxInt,
+    int* __restrict__ rowMinInt,
+    int* __restrict__ maxBinOut,
+    uint32_t* __restrict__ globalBins,
+    uint32_t* __restrict__ counts,
+    uint32_t* __restrict__ overflow,
+    LongType M) {
+    const LongType idx = static_cast<LongType>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < M) {
+        rowMaxInt[idx] = casperFloatToOrderedInt(-1e38f);
+        rowMinInt[idx] = casperFloatToOrderedInt(1e38f);
+        maxBinOut[idx] = -1;
+        counts[idx] = 0u;
+        overflow[idx] = 0u;
+    }
+    const LongType totalBins = M * CASPER_HIST_BINS;
+    for (LongType i = idx; i < totalBins; i += static_cast<LongType>(gridDim.x) * blockDim.x) {
+        globalBins[i] = 0u;
+    }
+}
+
+void casperLmHead(LaunchContext* context,
+                  NDArray* activations,
+                  NDArray* exactWeights,
+                  NDArray* packed2Bit,
+                  NDArray* groupMeta,
+                  NDArray* rowBounds,
+                  NDArray* output,
+                  int exactQuantType,
+                  LongType V,
+                  LongType K,
+                  int groupSize,
+                  int capacity,
+                  int maxScreenRows,
+                  float margin) {
+    const LongType M = (activations->rankOf() == 2)
+        ? activations->sizeAt(0)
+        : (activations->sizeAt(0) * activations->sizeAt(1));
+    if (M <= 0 || V <= 0 || K <= 0) return;
+
+    cudaStream_t stream = *(context->getCudaStream());
+    int deviceId = 0;
+    cudaGetDevice(&deviceId);
+    cudaStreamCaptureStatus capStatus = cudaStreamCaptureStatusNone;
+    const bool capturing = (cudaStreamIsCapturing(stream, &capStatus) == cudaSuccess
+                            && capStatus != cudaStreamCaptureStatusNone);
+    auto align256 = [](size_t n) -> size_t { return (n + 255u) & ~size_t(255u); };
+
+    // Exact full fallback when M exceeds screening row budget or capacity covers full vocab.
+    if (M > maxScreenRows || capacity >= V) {
+        if (exactQuantType >= 0) {
+            ggmlQMatMul(context, activations, exactWeights, output, exactQuantType, V, K);
+            return;
+        }
+        NDArray::prepareSpecialUse({output}, {activations, exactWeights});
+        const int actCode = moeFloatTypeCode(activations->dataType());
+        const float* actF32 = nullptr;
+        if (actCode == 0) {
+            actF32 = reinterpret_cast<const float*>(activations->specialBuffer());
+        } else {
+            const size_t actBytes = align256(static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float));
+            auto* actTmp = reinterpret_cast<float*>(acquireMoeIndexedFfnScratch(deviceId, stream, actBytes, capturing));
+            const LongType totalElems = M * K;
+            const unsigned int castBlocks = static_cast<unsigned int>(std::min<LongType>((totalElems + 255) / 256, 256));
+            casperCastActToFloatKernel<<<castBlocks, 256, 0, stream>>>(
+                activations->specialBuffer(), actCode, actTmp, totalElems);
+            actF32 = actTmp;
+        }
+        const unsigned int fbBlocksX = static_cast<unsigned int>(std::min<LongType>((V + 3) / 4, 512));
+        dim3 grid(fbBlocksX, static_cast<unsigned int>(M), 1);
+        casperExactFullRowKernel<<<grid, 128, 0, stream>>>(
+            actF32,
+            exactWeights->specialBuffer(), -1, moeFloatTypeCode(exactWeights->dataType()),
+            nullptr,
+            output->specialBuffer(), moeFloatTypeCode(output->dataType()),
+            V, K, 1, 1);
+        DebugHelper::checkGlobalErrorCode("casperLmHead full fallback failed");
+        NDArray::registerSpecialUse({output}, {activations, exactWeights});
+        return;
+    }
+
+    std::vector<NDArray*> inputs = {activations, exactWeights, packed2Bit, groupMeta};
+    if (rowBounds != nullptr) inputs.push_back(rowBounds);
+    NDArray::prepareSpecialUse({output}, inputs);
+
+    const int actCode = moeFloatTypeCode(activations->dataType());
+    const size_t actTmpBytes = (actCode == 0) ? 0u : align256(static_cast<size_t>(M) * static_cast<size_t>(K) * sizeof(float));
+    const size_t coarseBytes = align256(static_cast<size_t>(M) * static_cast<size_t>(V) * sizeof(float));
+    const size_t maxBytes = align256(static_cast<size_t>(M) * sizeof(int));
+    const size_t minBytes = align256(static_cast<size_t>(M) * sizeof(int));
+    const size_t maxBinBytes = align256(static_cast<size_t>(M) * sizeof(int));
+    const size_t binsBytes = align256(static_cast<size_t>(M) * CASPER_HIST_BINS * sizeof(uint32_t));
+    const size_t countBytes = align256(static_cast<size_t>(M) * sizeof(uint32_t));
+    const size_t ovfBytes = align256(static_cast<size_t>(M) * sizeof(uint32_t));
+    const size_t candBytes = align256(static_cast<size_t>(M) * static_cast<size_t>(capacity) * sizeof(int));
+    const size_t totalBytes = actTmpBytes + coarseBytes + maxBytes + minBytes + maxBinBytes + binsBytes + countBytes + ovfBytes + candBytes;
+
+    void* slab = acquireMoeIndexedFfnScratch(deviceId, stream, totalBytes, capturing);
+    auto* basePtr = reinterpret_cast<char*>(slab);
+    size_t off = 0;
+    const float* actF32 = nullptr;
+    if (actCode == 0) {
+        actF32 = reinterpret_cast<const float*>(activations->specialBuffer());
+    } else {
+        auto* actTmp = reinterpret_cast<float*>(basePtr + off); off += actTmpBytes;
+        const LongType totalElems = M * K;
+        const unsigned int castBlocks = static_cast<unsigned int>(std::min<LongType>((totalElems + 255) / 256, 256));
+        casperCastActToFloatKernel<<<castBlocks, 256, 0, stream>>>(
+            activations->specialBuffer(), actCode, actTmp, totalElems);
+        actF32 = actTmp;
+    }
+    auto* coarse = reinterpret_cast<float*>(basePtr + off); off += coarseBytes;
+    auto* rowMaxInt = reinterpret_cast<int*>(basePtr + off); off += maxBytes;
+    auto* rowMinInt = reinterpret_cast<int*>(basePtr + off); off += minBytes;
+    auto* maxBinArr = reinterpret_cast<int*>(basePtr + off); off += maxBinBytes;
+    auto* globalBins = reinterpret_cast<uint32_t*>(basePtr + off); off += binsBytes;
+    auto* counts = reinterpret_cast<uint32_t*>(basePtr + off); off += countBytes;
+    auto* overflow = reinterpret_cast<uint32_t*>(basePtr + off); off += ovfBytes;
+    auto* candIds = reinterpret_cast<int*>(basePtr + off); off += candBytes;
+
+    const int exactCode = (exactQuantType < 0) ? moeFloatTypeCode(exactWeights->dataType()) : 0;
+    const int metaCode = moeFloatTypeCode(groupMeta->dataType());
+    const int boundsCode = rowBounds != nullptr ? moeFloatTypeCode(rowBounds->dataType()) : 0;
+    const int outCode = moeFloatTypeCode(output->dataType());
+    const float negFloor = (output->dataType() == DataType::HALF) ? -60000.0f : -1e30f;
+    const int epb = (exactQuantType >= 0) ? kernelspec::ggml::blockElements(exactQuantType) : 1;
+    const int bpb = (exactQuantType >= 0) ? kernelspec::ggml::blockBytes(exactQuantType) : 1;
+
+    // Init scratch
+    const unsigned int initBlocks = static_cast<unsigned int>(std::min<LongType>((M * CASPER_HIST_BINS + 255) / 256, 64));
+    casperInitScratchKernel<<<initBlocks, 256, 0, stream>>>(
+        rowMaxInt, rowMinInt, maxBinArr, globalBins, counts, overflow, M);
+
+    // Stage 1: Barrier-free persistent-grid coarse 2-bit screen + block-reduced row max/min
+    const unsigned int screenBlocksX = static_cast<unsigned int>(
+        std::min<LongType>((V + CASPER_SCREEN_WARPS - 1) / CASPER_SCREEN_WARPS, 2048));
+    if (M == 1) {
+        dim3 screenGrid(screenBlocksX, 1, 1);
+        casper2BitScreenKernel<1><<<screenGrid, 256, 0, stream>>>(
+            actF32,
+            reinterpret_cast<const uint8_t*>(packed2Bit->specialBuffer()),
+            groupMeta->specialBuffer(), metaCode,
+            rowBounds != nullptr ? rowBounds->specialBuffer() : nullptr, boundsCode,
+            coarse, rowMaxInt, rowMinInt, M, V, K, groupSize, margin);
+    } else {
+        dim3 screenGrid(screenBlocksX,
+                        static_cast<unsigned int>((M + CASPER_TILE_M - 1) / CASPER_TILE_M), 1);
+        casper2BitScreenKernel<CASPER_TILE_M><<<screenGrid, 256, 0, stream>>>(
+            actF32,
+            reinterpret_cast<const uint8_t*>(packed2Bit->specialBuffer()),
+            groupMeta->specialBuffer(), metaCode,
+            rowBounds != nullptr ? rowBounds->specialBuffer() : nullptr, boundsCode,
+            coarse, rowMaxInt, rowMinInt, M, V, K, groupSize, margin);
+    }
+
+    // Stage 2: Per-row 1024-bin dynamic-range histogram over [rowMin, rowMax]
+    const unsigned int histBlocksX = static_cast<unsigned int>(std::min<LongType>((V + 255) / 256, 256));
+    dim3 histGrid(histBlocksX, static_cast<unsigned int>(M), 1);
+    casperHistogramKernel<<<histGrid, 256, 0, stream>>>(coarse, rowMaxInt, rowMinInt, globalBins, V);
+
+    // Stage 3: Per-row exact bin cutoff
+    casperThresholdKernel<<<static_cast<unsigned int>((M + 255) / 256), 256, 0, stream>>>(
+        globalBins, maxBinArr, overflow, M, capacity);
+
+    // Stage 4: Fill output floor + warp-ballot gather candidate IDs
+    const unsigned int gatherBlocksX = static_cast<unsigned int>(std::min<LongType>((V + 255) / 256, 256));
+    dim3 gatherGrid(gatherBlocksX, static_cast<unsigned int>(M), 1);
+    casperGatherAndMaskKernel<<<gatherGrid, 256, 0, stream>>>(
+        coarse, rowMaxInt, rowMinInt, maxBinArr, overflow, counts, candIds,
+        output->specialBuffer(), outCode, V, capacity, negFloor);
+
+    // Stage 5: Sparse exact rescore for surviving <= capacity candidates (4 warps/block)
+    dim3 rescoreGrid(static_cast<unsigned int>((capacity + 3) / 4), static_cast<unsigned int>(M), 1);
+    casperExactRescoreKernel<<<rescoreGrid, 128, 0, stream>>>(
+        actF32,
+        exactWeights->specialBuffer(), exactQuantType, exactCode,
+        overflow, counts, candIds,
+        output->specialBuffer(), outCode, V, K, capacity, epb, bpb);
+
+    // Stage 6: Zero-sync on-device fallback for any overflow row (persistent grid)
+    const unsigned int ovfBlocksX = static_cast<unsigned int>(std::min<LongType>((V + 3) / 4, 512));
+    dim3 ovfGrid(ovfBlocksX, static_cast<unsigned int>(M), 1);
+    casperExactFullRowKernel<<<ovfGrid, 128, 0, stream>>>(
+        actF32,
+        exactWeights->specialBuffer(), exactQuantType, exactCode,
+        overflow,
+        output->specialBuffer(), outCode, V, K, epb, bpb);
+
+    DebugHelper::checkGlobalErrorCode("casperLmHead failed");
+    NDArray::registerSpecialUse({output}, inputs);
 }
 
 }  // namespace helpers

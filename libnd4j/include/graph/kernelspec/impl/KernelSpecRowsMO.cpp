@@ -667,6 +667,21 @@ bool registerMORows(std::string* err) {
               .registerSpec(&rowErr));
 #endif
 
+#if NOT_EXCLUDED(OP_casper_lm_head)
+  require(KernelSpecBuilder("casper_lm_head")
+              .category(KernelCategory::FUSED_LLM)
+              .traits(kernelCategoryTrait(KernelCategory::FUSED_LLM))
+              .dtypes(KDT_FLOAT_TYPES)
+              .inputs(4)
+              .iArgDefault("exactQuantType", 0, -1)
+              .iArgDefault("V", 1, 8)
+              .iArgDefault("K", 2, 64)
+              .iArgDefault("groupSize", 3, 64)
+              .iArgDefault("capacity", 4, 4)
+              .sampleInputShapes({{1, 2, 64}, {8, 64}, {128}, {8, 1, 2}})
+              .registerSpec(&rowErr));
+#endif
+
 #if NOT_EXCLUDED(OP_per_layer_embedding)
   // per_layer_embedding.cpp:50-111, helpers/cpu/per_layer_embedding.cpp:38-101, helpers/cuda/per_layer_embedding.cu:
   // hiddenStates [B, S, D], pleWeight [V, D] of hidden's dtype, tokenIds [B, S] INT32 / INT64, the output hidden's

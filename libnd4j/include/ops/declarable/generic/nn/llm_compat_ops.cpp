@@ -33,6 +33,8 @@
 #include <ops/declarable/headers/blas.h>
 #include <ops/declarable/headers/llm.h>
 #include <ops/declarable/headers/nn.h>
+#include <ops/declarable/helpers/ggml_dequantize.h>
+#include <ops/declarable/helpers/ggml_qmatmul.h>
 #include <ops/declarable/helpers/moe_routing.h>
 #include <ops/declarable/helpers/one_hot.h>
 #include <ops/declarable/helpers/scatter.h>
@@ -1331,8 +1333,32 @@ CUSTOM_OP_IMPL(dflash_candidate_select, 5, 1, false, -2, 1) {
 
     REQUIRE_TRUE(block.numI() >= 1, 0, "dflash_candidate_select: iArg 0 (topK) required");
     const int topK = static_cast<int>(INT_ARG(0));
+    const int mtpExtraCandidates = block.numI() >= 2 ? std::max(0, std::min(16, static_cast<int>(INT_ARG(1)))) : 2;
     const float outputMultiplier = block.numT() >= 1 ? static_cast<float>(T_ARG(0)) : 1.0f;
     const float softcap = block.numT() >= 2 ? static_cast<float>(T_ARG(1)) : 0.0f;
+    const float mtpWeight = block.numT() >= 3 ? std::max(0.0f, std::min(1.0f, static_cast<float>(T_ARG(2)))) : 0.0f;
+    const float mohpSharpness = block.numT() >= 4 ? static_cast<float>(T_ARG(3)) : 1.0f;
+
+    // Optional inputs 5/6: floating-point -> mtpLogits ([B, 1, V_mtp] or [B, V_mtp]),
+    // integer (INT64/INT32) -> vocabShortlist ([V_logits]).
+    NDArray* mtpLogitsIn = nullptr;
+    NDArray* shortlistIn = nullptr;
+    for (size_t i = 5; i < block.width(); ++i) {
+        auto* opt = INPUT_VARIABLE(i);
+        if (opt == nullptr) continue;
+        if (DataTypeUtils::isR(opt->dataType())) {
+            REQUIRE_TRUE(mtpLogitsIn == nullptr, 0,
+                         "dflash_candidate_select: duplicate floating-point mtpLogits optional input");
+            mtpLogitsIn = opt;
+        } else if (DataTypeUtils::isZ(opt->dataType())) {
+            REQUIRE_TRUE(shortlistIn == nullptr, 0,
+                         "dflash_candidate_select: duplicate integer vocabShortlist optional input");
+            shortlistIn = opt;
+        } else {
+            REQUIRE_TRUE(false, 0, "dflash_candidate_select: unsupported optional input %zu dtype %s",
+                         i, DataTypeUtils::asString(opt->dataType()).c_str());
+        }
+    }
 
     REQUIRE_TRUE(logitsIn->rankOf() == 3 && projIn->rankOf() == 3 &&
                      predIn->rankOf() == 2 && succIn->rankOf() == 2 &&
@@ -1340,25 +1366,42 @@ CUSTOM_OP_IMPL(dflash_candidate_select, 5, 1, false, -2, 1) {
                  0, "dflash_candidate_select: expected logits[B,E,V], proj[B,E,R], pred[V,R], succ[V,R], anchor[B]");
     const LongType B = logitsIn->sizeAt(0);
     const LongType E = logitsIn->sizeAt(1);
-    const LongType V = logitsIn->sizeAt(2);
+    const LongType VLogits = logitsIn->sizeAt(2);
+    const LongType VFull = predIn->sizeAt(0);
     const LongType R = projIn->sizeAt(2);
+    const bool vocabMatch = (shortlistIn != nullptr)
+        ? (shortlistIn->rankOf() == 1 && shortlistIn->sizeAt(0) == VLogits && VFull >= VLogits)
+        : (VFull == VLogits);
     REQUIRE_TRUE(topK > 0 && topK <= 64 && projIn->sizeAt(0) == B && projIn->sizeAt(1) == E &&
-                     predIn->sizeAt(0) == V && predIn->sizeAt(1) == R &&
-                     succIn->sizeAt(0) == V && succIn->sizeAt(1) == R &&
+                     vocabMatch && predIn->sizeAt(1) == R &&
+                     succIn->sizeAt(0) == VFull && succIn->sizeAt(1) == R &&
                      anchorIn->lengthOf() >= B,
-                 0, "dflash_candidate_select: dimension mismatch B=%lld E=%lld V=%lld R=%lld topK=%d",
-                 (long long)B, (long long)E, (long long)V, (long long)R, topK);
+                 0, "dflash_candidate_select: dimension mismatch B=%lld E=%lld VLogits=%lld VFull=%lld R=%lld topK=%d",
+                 (long long)B, (long long)E, (long long)VLogits, (long long)VFull, (long long)R, topK);
+    if (mtpLogitsIn != nullptr) {
+        const int mr = mtpLogitsIn->rankOf();
+        const bool mtpShapeOk = (mr == 2 && mtpLogitsIn->sizeAt(0) == B && mtpLogitsIn->sizeAt(1) > 0)
+            || (mr == 3 && mtpLogitsIn->sizeAt(0) == B && mtpLogitsIn->sizeAt(1) == 1 && mtpLogitsIn->sizeAt(2) > 0);
+        REQUIRE_TRUE(mtpShapeOk && mohpSharpness > 0.0f, 0,
+                     "dflash_candidate_select: mtpLogits must be [B, V_mtp] or [B, 1, V_mtp] and sharpness > 0");
+    }
 
     bool ownLog = false, ownProj = false, ownPred = false, ownSucc = false, ownAnc = false;
+    bool ownMtp = false, ownShort = false;
     NDArray* logits = llmCompatMakeContig(logitsIn, ownLog);
     NDArray* proj = llmCompatMakeContig(projIn, ownProj);
     NDArray* pred = llmCompatMakeContig(predIn, ownPred);
     NDArray* succ = llmCompatMakeContig(succIn, ownSucc);
     NDArray* anc = llmCompatMakeContig(anchorIn, ownAnc);
+    NDArray* mtpLogits = mtpLogitsIn != nullptr ? llmCompatMakeContig(mtpLogitsIn, ownMtp) : nullptr;
+    NDArray* shortlist = shortlistIn != nullptr ? llmCompatMakeContig(shortlistIn, ownShort) : nullptr;
 
     helpers::dflashCandidateSelect(block.launchContext(), logits, proj, pred, succ, anc, out,
-                                   topK, outputMultiplier, softcap);
+                                   topK, outputMultiplier, softcap,
+                                   mtpLogits, shortlist, mtpWeight, mohpSharpness, mtpExtraCandidates);
 
+    if (ownShort) MmulHelper::deleteTemporary(shortlist);
+    if (ownMtp) MmulHelper::deleteTemporary(mtpLogits);
     if (ownAnc) MmulHelper::deleteTemporary(anc);
     if (ownSucc) MmulHelper::deleteTemporary(succ);
     if (ownPred) MmulHelper::deleteTemporary(pred);
@@ -1374,6 +1417,8 @@ DECLARE_TYPES(dflash_candidate_select) {
         ->setAllowedInputTypes(2, {ALL_FLOATS})
         ->setAllowedInputTypes(3, {ALL_FLOATS})
         ->setAllowedInputTypes(4, {DataType::INT64, DataType::INT32})
+        ->setAllowedInputTypes(5, {ALL_FLOATS, DataType::INT64, DataType::INT32})
+        ->setAllowedInputTypes(6, {ALL_FLOATS, DataType::INT64, DataType::INT32})
         ->setAllowedOutputTypes(0, {DataType::INT64})
         ->addTraits(OP_TRAIT_FULLY_WRITING);
 }
@@ -1383,6 +1428,113 @@ DECLARE_SHAPE_FN(dflash_candidate_select) {
     REQUIRE_TRUE(shape::rank(logitsShape) == 3, 0, "dflash_candidate_select: logits must be rank 3 [B, E, V]");
     std::vector<LongType> outDims = {shape::sizeAt(logitsShape, 0), shape::sizeAt(logitsShape, 1)};
     return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(DataType::INT64, 'c', outDims));
+}
+#endif
+
+//////////////////////////////////////////////////////////////////////////
+#if NOT_EXCLUDED(OP_casper_lm_head)
+CUSTOM_OP_IMPL(casper_lm_head, 4, 1, false, -2, 5) {
+    auto actIn = INPUT_VARIABLE(0);
+    auto exactWIn = INPUT_VARIABLE(1);
+    auto packed2In = INPUT_VARIABLE(2);
+    auto metaIn = INPUT_VARIABLE(3);
+    auto boundsIn = (block.width() >= 5) ? INPUT_VARIABLE(4) : nullptr;
+    auto out = OUTPUT_VARIABLE(0);
+
+    REQUIRE_TRUE(block.numI() >= 5, 0,
+                 "casper_lm_head: requires 5 iArgs (exactQuantType, V, K, groupSize, capacity)");
+    const int exactQuantType = static_cast<int>(INT_ARG(0));
+    const LongType V = INT_ARG(1);
+    const LongType K = INT_ARG(2);
+    const int groupSize = static_cast<int>(INT_ARG(3));
+    const int capacity = static_cast<int>(INT_ARG(4));
+    const int maxScreenRows = (block.numI() >= 7 && INT_ARG(6) > 0) ? static_cast<int>(INT_ARG(6)) : 32;
+    const float margin = block.numT() >= 1 ? static_cast<float>(T_ARG(0)) : 0.0f;
+
+    const int actRank = actIn->rankOf();
+    REQUIRE_TRUE(actRank == 2 || actRank == 3, 0,
+                 "casper_lm_head: activations must be rank 2 [M,K] or rank 3 [B,S,K], got rank %d", actRank);
+    REQUIRE_TRUE(V > 0 && K > 0 && (groupSize == 64 || groupSize == 128) && (K % groupSize) == 0, 0,
+                 "casper_lm_head: invalid geometry V=%lld K=%lld groupSize=%d",
+                 (long long)V, (long long)K, groupSize);
+    REQUIRE_TRUE(actIn->sizeAt(actRank - 1) == K, 0,
+                 "casper_lm_head: activation inner dim %lld != K=%lld",
+                 (long long)actIn->sizeAt(actRank - 1), (long long)K);
+    REQUIRE_TRUE(capacity >= 1 && capacity <= 8192, 0,
+                 "casper_lm_head: capacity %d must be in [1, 8192]", capacity);
+
+    if (exactQuantType < 0) {
+        REQUIRE_TRUE(exactWIn->rankOf() == 2 && exactWIn->sizeAt(0) == V && exactWIn->sizeAt(1) == K
+                         && DataTypeUtils::isR(exactWIn->dataType()),
+                     0, "casper_lm_head: dense exactWeights must be float [V=%lld, K=%lld]",
+                     (long long)V, (long long)K);
+    } else {
+        const std::string mismatch = helpers::ggmlQMatMulWeightsMismatch(exactQuantType, V, K, exactWIn->lengthOf());
+        REQUIRE_TRUE(mismatch.empty(), 0, "casper_lm_head: %s", mismatch.c_str());
+    }
+
+    const LongType expectedPackedBytes = V * (K / 4);
+    const LongType expectedMetaElems = V * (K / groupSize) * 2;
+    REQUIRE_TRUE((packed2In->dataType() == DataType::INT8 || packed2In->dataType() == DataType::UINT8)
+                     && packed2In->lengthOf() == expectedPackedBytes,
+                 0, "casper_lm_head: packed2Bit must be INT8/UINT8 with %lld bytes, got %lld",
+                 (long long)expectedPackedBytes, (long long)packed2In->lengthOf());
+    REQUIRE_TRUE(DataTypeUtils::isR(metaIn->dataType()) && metaIn->lengthOf() == expectedMetaElems, 0,
+                 "casper_lm_head: groupMeta must be floating-point with %lld elements, got %lld",
+                 (long long)expectedMetaElems, (long long)metaIn->lengthOf());
+    if (boundsIn != nullptr) {
+        REQUIRE_TRUE(DataTypeUtils::isR(boundsIn->dataType()) && boundsIn->lengthOf() == V, 0,
+                     "casper_lm_head: rowBounds must be floating-point with %lld elements", (long long)V);
+    }
+
+    bool ownAct = false, ownW = false, ownP2 = false, ownMeta = false, ownBounds = false;
+    NDArray* act = llmCompatMakeContig(actIn, ownAct);
+    NDArray* exactW = llmCompatMakeContig(exactWIn, ownW);
+    NDArray* packed2 = llmCompatMakeContig(packed2In, ownP2);
+    NDArray* meta = llmCompatMakeContig(metaIn, ownMeta);
+    NDArray* bounds = boundsIn != nullptr ? llmCompatMakeContig(boundsIn, ownBounds) : nullptr;
+
+    helpers::casperLmHead(block.launchContext(), act, exactW, packed2, meta, bounds, out,
+                          exactQuantType, V, K, groupSize, capacity, maxScreenRows, margin);
+
+    if (ownBounds) MmulHelper::deleteTemporary(bounds);
+    if (ownMeta) MmulHelper::deleteTemporary(meta);
+    if (ownP2) MmulHelper::deleteTemporary(packed2);
+    if (ownW) MmulHelper::deleteTemporary(exactW);
+    if (ownAct) MmulHelper::deleteTemporary(act);
+    return Status::OK;
+}
+
+DECLARE_TYPES(casper_lm_head) {
+    getOpDescriptor()
+        ->setAllowedInputTypes(0, {ALL_FLOATS})
+        ->setAllowedInputTypes(1, {ALL_FLOATS, DataType::INT8, DataType::UINT8})
+        ->setAllowedInputTypes(2, {DataType::INT8, DataType::UINT8})
+        ->setAllowedInputTypes(3, {ALL_FLOATS})
+        ->setAllowedInputTypes(4, {ALL_FLOATS})
+        ->setAllowedOutputTypes(0, {ALL_FLOATS})
+        ->addTraits(OP_TRAIT_EXTERNAL_WORKSPACE | OP_TRAIT_MATMUL | OP_TRAIT_FULLY_WRITING);
+}
+
+DECLARE_SHAPE_FN(casper_lm_head) {
+    auto actShape = inputShape->at(0);
+    const int rank = shape::rank(actShape);
+    REQUIRE_TRUE(rank == 2 || rank == 3, 0, "casper_lm_head: activations must be rank 2 or 3");
+    REQUIRE_TRUE(block.numI() >= 5, 0, "casper_lm_head: requires at least 5 iArgs");
+    const LongType V = INT_ARG(1);
+    DataType outDtype = ArrayOptions::dataType(actShape);
+    if (block.numI() >= 6 && INT_ARG(5) >= 0) {
+        const DataType req = helpers::ggmlOutputDataType(INT_ARG(5));
+        REQUIRE_TRUE(req != DataType::UNKNOWN, 0, "casper_lm_head: invalid outputDtype %lld", (long long)INT_ARG(5));
+        outDtype = req;
+    }
+    std::vector<LongType> outDims;
+    if (rank == 2) {
+        outDims = {shape::sizeAt(actShape, 0), V};
+    } else {
+        outDims = {shape::sizeAt(actShape, 0), shape::sizeAt(actShape, 1), V};
+    }
+    return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outDtype, 'c', outDims));
 }
 #endif
 

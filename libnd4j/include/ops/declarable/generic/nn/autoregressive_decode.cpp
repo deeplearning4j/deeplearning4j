@@ -160,10 +160,12 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
   // context, so unlike the bundled predictor it adds NO op inputs; its plan/context/index metadata rides in
   // tArgs[27..42] and the DRFT trailer (see the draft block below).
   const bool hasDraftPlan = (optionalMask & 16384) != 0;
-  // Round 181: DFlash2 block-diffusion drafter (bit 18 / 262144, speculatorType=4).
+  // Round 181: DFlash2 block-diffusion drafter (bit 18 / 262144, speculatorType=4;
+  // or combined with bundled MTP for MoHP token-1 fusion when speculatorType=5).
   const bool hasDflash2Plan = (optionalMask & 262144) != 0;
-  REQUIRE_TRUE((hasMtpPlan ? 1 : 0) + (hasDraftPlan ? 1 : 0) + (hasDflash2Plan ? 1 : 0) <= 1, 0,
-               "autoregressive_decode: MTP, draft-model, and DFlash2 plans are mutually exclusive drafters");
+  const bool isMohpCombo = hasMtpPlan && hasDflash2Plan && !hasDraftPlan;
+  REQUIRE_TRUE(isMohpCombo || ((hasMtpPlan ? 1 : 0) + (hasDraftPlan ? 1 : 0) + (hasDflash2Plan ? 1 : 0) <= 1), 0,
+               "autoregressive_decode: draft-model is mutually exclusive with MTP/DFlash2; MTP+DFlash2 requires MoHP");
   NDArray* mtpInputIds = nullptr;
   NDArray* mtpTargetHidden = nullptr;
   NDArray* mtpCausalMask = nullptr;
@@ -488,9 +490,10 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
     }
   };
 
+  size_t mtpTrailerEnd = 0;
   if (hasMtpPlan) {
-    REQUIRE_TRUE(speculatorType_arg == 2, 0,
-                 "autoregressive_decode: MTP inputs require speculatorType=2, got %d",
+    REQUIRE_TRUE(speculatorType_arg == 2 || (speculatorType_arg == 5 && hasDflash2Plan), 0,
+                 "autoregressive_decode: MTP inputs require speculatorType=2 (or 5 with DFlash2 MoHP), got %d",
                  speculatorType_arg);
     REQUIRE_TRUE(block.getTArguments()->size() > 42, 0,
                  "autoregressive_decode: MTP metadata requires tArgs[27..42], got %d tArgs",
@@ -654,26 +657,32 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                        && optionalBatchIdxValid(decodeConfig.mtpRepairBatchKvInputExtIndices[1]),
                    0, "autoregressive_decode: invalid optional batched MTP repair index");
     } else {
-      // No batched repair trailer: the region from batchRepairStart onward is either
-      // empty or exactly the prefix-select trailer, which is parsed below.
+      // No batched repair trailer: the region from batchRepairStart onward is empty,
+      // the MoHP DFlash2 trailer (0x44464D48), or the prefix-select trailer.
+      constexpr double DFLASH2_MOHP_TRAILER_MARKER = 0x44464D48;  // "DFMH"
       REQUIRE_TRUE(batchRepairStart == tArgCount
-                       || T_ARG(batchRepairStart) == MTP_PREFIX_TRAILER_MARKER,
+                       || T_ARG(batchRepairStart) == MTP_PREFIX_TRAILER_MARKER
+                       || (hasDflash2Plan && T_ARG(batchRepairStart) == DFLASH2_MOHP_TRAILER_MARKER),
                    0, "autoregressive_decode: unexpected trailing MTP repair metadata");
     }
 
     // Accepted-prefix capture trailer (0x4D545050): self-contained and optional, and
-    // it may follow ANY combination of the repair trailers. Resolve where the repair
-    // trailers end, then parse the prefix trailer when one is present.
+    // it may follow ANY combination of the repair trailers. When MoHP (hasDflash2Plan)
+    // is active, the DFMH trailer sits immediately after the repair trailers and
+    // precedes the optional prefix trailer.
     {
       size_t trailerEnd = batchRepairStart;
       if (hasMtpBatchRepair) {
         trailerEnd = batchRepairStart + 16;
       }
-      if (trailerEnd < tArgCount && T_ARG(trailerEnd) == MTP_PREFIX_TRAILER_MARKER) {
-        parsePrefixSelectTrailer(trailerEnd);
-      } else {
-        REQUIRE_TRUE(trailerEnd == tArgCount, 0,
-                     "autoregressive_decode: unexpected trailing MTP metadata");
+      mtpTrailerEnd = trailerEnd;
+      if (!hasDflash2Plan) {
+        if (trailerEnd < tArgCount && T_ARG(trailerEnd) == MTP_PREFIX_TRAILER_MARKER) {
+          parsePrefixSelectTrailer(trailerEnd);
+        } else {
+          REQUIRE_TRUE(trailerEnd == tArgCount, 0,
+                       "autoregressive_decode: unexpected trailing MTP metadata");
+        }
       }
     }
 
@@ -862,12 +871,13 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
                  "autoregressive_decode: speculatorType=3 (draft model) requires the draft-model plan bit (16384)");
   }
 
-  // DFlash2 block-diffusion drafter (speculatorType 4, optionalMask bit 18 / 262144).
+  // DFlash2 block-diffusion drafter (speculatorType 4 standalone, or 5 MoHP combined with MTP; bit 18 / 262144).
   size_t dflash2TrailerEnd = 0;
-  constexpr double DFLASH2_TRAILER_MARKER = 0x44464C32;  // "DFL2"
-  if (hasDflash2Plan) {
+  constexpr double DFLASH2_TRAILER_MARKER = 0x44464C32;       // "DFL2"
+  constexpr double DFLASH2_MOHP_TRAILER_MARKER = 0x44464D48;  // "DFMH"
+  if (hasDflash2Plan && !hasMtpPlan) {
     REQUIRE_TRUE(speculatorType_arg == 4, 0,
-                 "autoregressive_decode: DFlash2 plan bit (262144) requires speculatorType=4, got %d",
+                 "autoregressive_decode: standalone DFlash2 plan bit (262144) requires speculatorType=4, got %d",
                  speculatorType_arg);
     const size_t tArgCount = block.getTArguments()->size();
     REQUIRE_TRUE(tArgCount >= 55, 0,
@@ -927,9 +937,74 @@ NATIVE_HOST_LOOP_OP_IMPL(autoregressive_decode, 3, 3, false, 3, 5) {
       REQUIRE_TRUE(dflash2TrailerEnd == tArgCount, 0,
                    "autoregressive_decode: unexpected trailing DFlash2 metadata");
     }
+  } else if (hasDflash2Plan && hasMtpPlan) {
+    REQUIRE_TRUE(speculatorType_arg == 5, 0,
+                 "autoregressive_decode: combined MTP+DFlash2 MoHP requires speculatorType=5, got %d",
+                 speculatorType_arg);
+    const size_t tArgCount = block.getTArguments()->size();
+    const size_t base = mtpTrailerEnd;
+    REQUIRE_TRUE(tArgCount >= base + 27 && T_ARG(base) == DFLASH2_MOHP_TRAILER_MARKER, 0,
+                 "autoregressive_decode: missing or truncated DFMH trailer at tArg %d (total=%d)",
+                 static_cast<int>(base), static_cast<int>(tArgCount));
+    const uint64_t draftPlanAddr = (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 2))) << 32)
+                                   | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 1)));
+    const uint64_t draftCtxAddr = (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 4))) << 32)
+                                  | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 3)));
+    decodeConfig.dflashDraftPlanHandle = reinterpret_cast<graph::NativeDynamicShapePlan*>(draftPlanAddr);
+    decodeConfig.dflashDraftExtInputContext = reinterpret_cast<void*>(draftCtxAddr);
+    decodeConfig.dflashDraftNumPlanExternalInputs = static_cast<int>(T_ARG(base + 5));
+    decodeConfig.dflashDraftNumPlanOutputs = static_cast<int>(T_ARG(base + 6));
+    decodeConfig.dflashDraftInputIdsExtIdx = static_cast<int>(T_ARG(base + 7));
+    decodeConfig.dflashDraftAnchorIdExtIdx = static_cast<int>(T_ARG(base + 8));
+    decodeConfig.dflashDraftCausalMaskExtIdx = static_cast<int>(T_ARG(base + 9));
+    decodeConfig.dflashDraftPositionOffsetExtIdx = static_cast<int>(T_ARG(base + 10));
+    decodeConfig.dflashDraftCachePositionExtIdx = static_cast<int>(T_ARG(base + 11));
+    decodeConfig.dflashDraftIdsOutputIdx = static_cast<int>(T_ARG(base + 12));
+    decodeConfig.dflashTargetHiddenOutputIdx = static_cast<int>(T_ARG(base + 13));
+    decodeConfig.dflashBlockSize = static_cast<int>(T_ARG(base + 14));
+    decodeConfig.dflashMaskTokenId = static_cast<LongType>(T_ARG(base + 15));
+    decodeConfig.dflashSlidingWindow = static_cast<int>(T_ARG(base + 16));
+    decodeConfig.dflashMtpLogitsExtIdx = static_cast<int>(T_ARG(base + 17));
+    const uint64_t kvPlanAddr = (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 19))) << 32)
+                                | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 18)));
+    const uint64_t kvCtxAddr = (static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 21))) << 32)
+                               | static_cast<uint64_t>(static_cast<uint32_t>(T_ARG(base + 20)));
+    decodeConfig.dflashKvPlanHandle = reinterpret_cast<graph::NativeDynamicShapePlan*>(kvPlanAddr);
+    decodeConfig.dflashKvExtInputContext = reinterpret_cast<void*>(kvCtxAddr);
+    decodeConfig.dflashKvNumPlanExternalInputs = static_cast<int>(T_ARG(base + 22));
+    decodeConfig.dflashKvNumPlanOutputs = static_cast<int>(T_ARG(base + 23));
+    decodeConfig.dflashKvCtxHiddenExtIdx = static_cast<int>(T_ARG(base + 24));
+    decodeConfig.dflashKvPositionOffsetExtIdx = static_cast<int>(T_ARG(base + 25));
+    decodeConfig.dflashNumLayers = static_cast<int>(T_ARG(base + 26));
+    REQUIRE_TRUE(decodeConfig.dflashDraftPlanHandle != nullptr && decodeConfig.dflashDraftExtInputContext != nullptr
+                     && decodeConfig.dflashKvPlanHandle != nullptr && decodeConfig.dflashKvExtInputContext != nullptr
+                     && decodeConfig.dflashBlockSize >= 2 && decodeConfig.dflashBlockSize <= 33
+                     && decodeConfig.dflashNumLayers >= 1
+                     && decodeConfig.dflashNumLayers <= helpers::AutoregressiveDecodeConfig::DFLASH2_MAX_LAYERS
+                     && decodeConfig.dflashTargetHiddenOutputIdx >= 0
+                     && decodeConfig.dflashMtpLogitsExtIdx >= 0
+                     && decodeConfig.dflashMtpLogitsExtIdx < decodeConfig.dflashDraftNumPlanExternalInputs,
+                 0, "autoregressive_decode: invalid DFlash2 MoHP plan metadata");
+    const size_t kvPairs = static_cast<size_t>(2 * decodeConfig.dflashNumLayers);
+    REQUIRE_TRUE(tArgCount >= base + 27 + 2 * kvPairs, 0,
+                 "autoregressive_decode: truncated DFMH trailer (need %d tArgs, got %d)",
+                 static_cast<int>(base + 27 + 2 * kvPairs), static_cast<int>(tArgCount));
+    for (size_t i = 0; i < kvPairs; ++i) {
+      decodeConfig.dflashDraftKvInputExtIndices[i] = static_cast<int>(T_ARG(base + 27 + i));
+      decodeConfig.dflashKvOutputIndices[i] = static_cast<int>(T_ARG(base + 27 + kvPairs + i));
+    }
+    dflash2TrailerEnd = base + 27 + 2 * kvPairs;
+    constexpr double DFLASH_PREFIX_TRAILER_MARKER = 0x4D545050;
+    if (dflash2TrailerEnd < tArgCount && T_ARG(dflash2TrailerEnd) == DFLASH_PREFIX_TRAILER_MARKER) {
+      parsePrefixSelectTrailer(dflash2TrailerEnd);
+    } else {
+      REQUIRE_TRUE(dflash2TrailerEnd == tArgCount, 0,
+                   "autoregressive_decode: unexpected trailing DFlash2 MoHP metadata");
+    }
   } else {
-    REQUIRE_TRUE(speculatorType_arg != 4, 0,
-                 "autoregressive_decode: speculatorType=4 (DFlash2) requires bit 18 (262144)");
+    REQUIRE_TRUE(speculatorType_arg != 4 && speculatorType_arg != 5, 0,
+                 "autoregressive_decode: speculatorType=%d (DFlash2/MoHP) requires bit 18 (262144)",
+                 speculatorType_arg);
   }
 
   int iArgCount = block.getIArguments()->size();

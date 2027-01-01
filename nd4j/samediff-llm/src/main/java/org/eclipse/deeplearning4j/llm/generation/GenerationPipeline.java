@@ -954,6 +954,10 @@ public class GenerationPipeline implements AutoCloseable {
                     && config.getMaxSpeculativeTokens() > 0
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.NGRAM
                     && config.getSpeculativeDrafter() != SpeculativeDrafter.DRAFT) {
+                DFlash2SessionState.maybeApplyVocabShortlist(decoder);
+                if (hasBundledMtpGraph(decoder) && DFlash2SessionState.maybeAttachMohp(decoder)) {
+                    MtpDraftLmHeadQuantizer.maybeOptimize(decoder, MTP_LOGITS_NAME);
+                }
                 MtpDraftLmHeadQuantizer.maybeOptimize(decoder, DFlash2SessionState.DFLASH_DRAFT_LOGITS_NAME);
             } else if (!hasDflash2Graph(decoder)
                     && hasBundledMtpGraph(decoder)
@@ -968,6 +972,7 @@ public class GenerationPipeline implements AutoCloseable {
             if (!MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHead(decoder, targetLogitsVar)) {
                 MtpDraftLmHeadQuantizer.maybeOptimizeTargetLmHeadToQ8(decoder, targetLogitsVar);
             }
+            CasperLmHeadOptimizer.maybeOptimize(decoder, targetLogitsVar);
             if (config.isDspEnabled()) {
                 declareNativeDecodeInputsMutable(decoder, ioConfig);
                 enableDspIfConfigured(decoder, "decoder");
@@ -3391,17 +3396,23 @@ public class GenerationPipeline implements AutoCloseable {
             throw new IllegalStateException(
                     "speculativeDrafter=MTP requires a decoder with a bundled MTP or DFlash2 predictor");
         }
-        // Drafter precedence (AUTO): a configured draft model, then DFlash2, then bundled MTP, then n-gram.
+        // Drafter precedence (AUTO): a configured draft model, then DFlash2 (+ MoHP bundled MTP if both exist),
+        // then bundled MTP, then n-gram.
         boolean useNativeDraft = usesNativeDraft(decodePolicy);
         boolean useNativeDflash = speculating && !useNativeDraft && drafter != SpeculativeDrafter.NGRAM
                 && drafter != SpeculativeDrafter.DRAFT && hasDflash2Graph();
-        boolean useNativeMtp = speculating && !useNativeDraft && !useNativeDflash
+        boolean useMohp = useNativeDflash && hasBundledMtpGraph()
+                && DFlash2SessionState.isMohpEnabled()
+                && decoder.hasVariable(DFlash2SessionState.DFLASH_MTP_LOGITS_IN);
+        boolean useNativeMtp = useMohp || (speculating && !useNativeDraft && !useNativeDflash
                 && drafter != SpeculativeDrafter.NGRAM && drafter != SpeculativeDrafter.DRAFT
-                && hasBundledMtpGraph();
-        if (useNativeDflash) {
+                && hasBundledMtpGraph());
+        if (useMohp) {
+            log.info("[DFLASH2-MOHP] Combined DFlash2 + bundled MTP token-1 fusion enabled (K={})",
+                    config.getMaxSpeculativeTokens());
+        } else if (useNativeDflash) {
             log.info("[DFLASH2] Parallel block-diffusion drafter enabled (K={})", config.getMaxSpeculativeTokens());
-        }
-        if (useNativeMtp) {
+        } else if (useNativeMtp) {
             log.info("[MTP] Bundled NextN predictor enabled (K={})", config.getMaxSpeculativeTokens());
         }
         if (useNativeDraft) {
@@ -3550,15 +3561,16 @@ public class GenerationPipeline implements AutoCloseable {
                     numLayers);
         }
 
-        final String activeTargetHiddenName = useNativeDflash
-                ? DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT : TARGET_HIDDEN_STATES_NAME;
-        final boolean needsTargetHidden = useNativeMtp || useNativeDflash;
-        boolean includeTargetHidden = needsTargetHidden
+        final boolean includeMtpHidden = useNativeMtp
                 || (reuseState != null && reuseState.decodeOutputNames != null
-                        && reuseState.decodeOutputNames.contains(activeTargetHiddenName));
+                        && reuseState.decodeOutputNames.contains(TARGET_HIDDEN_STATES_NAME));
+        final boolean includeDflashHidden = useNativeDflash
+                || (reuseState != null && reuseState.decodeOutputNames != null
+                        && reuseState.decodeOutputNames.contains(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT));
         List<String> prefillOutputNames = new ArrayList<>();
         prefillOutputNames.add(effectiveLogitsName);
-        if (includeTargetHidden) prefillOutputNames.add(activeTargetHiddenName);
+        if (includeMtpHidden) prefillOutputNames.add(TARGET_HIDDEN_STATES_NAME);
+        if (includeDflashHidden) prefillOutputNames.add(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
         if (!skipChunkedKvReadback) {
             for (int i = 0; i < numLayers; i++) {
                 int layerIdx = extractLayerIndex(kvInputNames.keyNames.get(i));
@@ -4082,7 +4094,8 @@ public class GenerationPipeline implements AutoCloseable {
                                     chunkedMtp, promptTokenIds, -1, chunkHidden,
                                     chunkOffset, actualChunkLen, activeChunkSeqLen, maxKvLen,
                                     reusePrefixLen == 0 && chunkOffset == 0);
-                        } else if (useNativeDflash && preparedDflash != null) {
+                        }
+                        if (useNativeDflash && preparedDflash != null) {
                             INDArray chunkHidden = chunkOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
                             if (chunkHidden == null) {
                                 throw new IllegalStateException("DFlash2 graph did not return "
@@ -4107,7 +4120,13 @@ public class GenerationPipeline implements AutoCloseable {
                             chunkedMtpLastChunkOffset = chunkOffset;
                             chunkedMtpLastChunkLen = actualChunkLen;
                             chunkedMtpClearOnLast = (reusePrefixLen == 0 && chunkOffset == 0);
-                        } else if (useNativeDflash && preparedDflash != null) {
+                        } else if (includeMtpHidden) {
+                            INDArray unusedMtpHidden = chunkOutputs.get(TARGET_HIDDEN_STATES_NAME);
+                            if (unusedMtpHidden != null && !unusedMtpHidden.wasClosed()) {
+                                unusedMtpHidden.close();
+                            }
+                        }
+                        if (useNativeDflash && preparedDflash != null) {
                             INDArray lastChunkHidden = chunkOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
                             if (lastChunkHidden == null) {
                                 throw new IllegalStateException("DFlash2 graph did not return "
@@ -4116,10 +4135,10 @@ public class GenerationPipeline implements AutoCloseable {
                             }
                             preparedDflash.materializeContextRange(
                                     lastChunkHidden, chunkOffset, actualChunkLen, dflashTailStart);
-                        } else if (includeTargetHidden) {
-                            INDArray unusedPrefillHidden = chunkOutputs.get(activeTargetHiddenName);
-                            if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
-                                unusedPrefillHidden.close();
+                        } else if (includeDflashHidden) {
+                            INDArray unusedDflashHidden = chunkOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
+                            if (unusedDflashHidden != null && !unusedDflashHidden.wasClosed()) {
+                                unusedDflashHidden.close();
                             }
                         }
                         prefillLogits = chunkOutputs.get(effectiveLogitsName);
@@ -4393,22 +4412,31 @@ public class GenerationPipeline implements AutoCloseable {
                 nativeOps.getMemoryPoolStats(dev, pu, pr);
                 System.err.printf("[DSP-TRACE] prefill-done poolReserved=%dMB%n", pr.get() / (1024 * 1024));
             }
-            targetPrefillHidden = needsTargetHidden ? prefillOutputs.get(activeTargetHiddenName) : null;
-            if (!needsTargetHidden && includeTargetHidden) {
-                INDArray unusedPrefillHidden = prefillOutputs.get(activeTargetHiddenName);
+            targetPrefillHidden = useNativeMtp ? prefillOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
+            if (!useNativeMtp && includeMtpHidden) {
+                INDArray unusedPrefillHidden = prefillOutputs.get(TARGET_HIDDEN_STATES_NAME);
                 if (unusedPrefillHidden != null && !unusedPrefillHidden.wasClosed()) {
                     unusedPrefillHidden.close();
                 }
             }
-            if (needsTargetHidden && targetPrefillHidden == null) {
-                throw new IllegalStateException("Target decoder did not return " + activeTargetHiddenName
+            if (useNativeMtp && targetPrefillHidden == null) {
+                throw new IllegalStateException("Target decoder did not return " + TARGET_HIDDEN_STATES_NAME
                         + " during target prefill");
             }
             if (useNativeDflash && preparedDflash != null) {
+                INDArray dflashPrefillHidden = prefillOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
+                if (dflashPrefillHidden == null) {
+                    throw new IllegalStateException("Target decoder did not return "
+                            + DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT + " during target prefill");
+                }
                 preparedDflash.materializeContextRange(
-                        targetPrefillHidden, 0, actualPrefillLen, dflashTailStart);
-                targetPrefillHidden.close();
-                targetPrefillHidden = null;
+                        dflashPrefillHidden, 0, actualPrefillLen, dflashTailStart);
+                dflashPrefillHidden.close();
+            } else if (includeDflashHidden) {
+                INDArray unusedDflashHidden = prefillOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
+                if (unusedDflashHidden != null && !unusedDflashHidden.wasClosed()) {
+                    unusedDflashHidden.close();
+                }
             }
 
             prefillLogits = prefillOutputs.get(effectiveLogitsName);
@@ -4990,7 +5018,8 @@ public class GenerationPipeline implements AutoCloseable {
         warmupDecodeOutputNames.set(0, logitsName);
         List<String> decodeOutputNames = new ArrayList<>();
         decodeOutputNames.add(logitsName);
-        if (includeTargetHidden) decodeOutputNames.add(activeTargetHiddenName);
+        if (includeMtpHidden) decodeOutputNames.add(TARGET_HIDDEN_STATES_NAME);
+        if (includeDflashHidden) decodeOutputNames.add(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
         for (ModelIOConfig.RecurrentStatePair pair : recurrentStates) {
             if (!isInPlaceQsaKeyCache(decoder, pair)) {
                 decodeOutputNames.add(pair.outputName);
@@ -5036,16 +5065,27 @@ public class GenerationPipeline implements AutoCloseable {
         Map<String, INDArray> decodeOutputs =
                 decoder.output(decodeInputMap, warmupDecodeOutputNames.toArray(new String[0]));
 
-        INDArray targetWarmupHidden = needsTargetHidden ? decodeOutputs.get(activeTargetHiddenName) : null;
-        if (!needsTargetHidden && includeTargetHidden) {
-            INDArray unusedWarmupHidden = decodeOutputs.get(activeTargetHiddenName);
+        INDArray targetWarmupHidden = useNativeMtp ? decodeOutputs.get(TARGET_HIDDEN_STATES_NAME) : null;
+        if (!useNativeMtp && includeMtpHidden) {
+            INDArray unusedWarmupHidden = decodeOutputs.get(TARGET_HIDDEN_STATES_NAME);
             if (unusedWarmupHidden != null && !unusedWarmupHidden.wasClosed()) {
                 unusedWarmupHidden.close();
             }
         }
-        if (needsTargetHidden && targetWarmupHidden == null) {
-            throw new IllegalStateException("Target decoder did not return " + activeTargetHiddenName
+        if (useNativeMtp && targetWarmupHidden == null) {
+            throw new IllegalStateException("Target decoder did not return " + TARGET_HIDDEN_STATES_NAME
                     + " during target warmup");
+        }
+        INDArray dflashWarmupHidden = useNativeDflash ? decodeOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT) : null;
+        if (!useNativeDflash && includeDflashHidden) {
+            INDArray unusedDflashWarmup = decodeOutputs.get(DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT);
+            if (unusedDflashWarmup != null && !unusedDflashWarmup.wasClosed()) {
+                unusedDflashWarmup.close();
+            }
+        }
+        if (useNativeDflash && dflashWarmupHidden == null) {
+            throw new IllegalStateException("Target decoder did not return "
+                    + DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT + " during target warmup");
         }
         INDArray decodeLogits = decodeOutputs.get(logitsName);
         int secondTokenId = sampleToken(
@@ -5197,10 +5237,13 @@ public class GenerationPipeline implements AutoCloseable {
         // decode request 96 prefix-capture outputs (gdn_state_prefix_N / conv_state_prefix_N, ~734 MB
         // on Qwen3.8-27B W=5) on the warmup forward so the frozen plan carries their output slots;
         // leaving them open leaks ~736 MB of device pool memory per turn under nopointergc=true.
-        List<INDArray> retainedWarmupOutputs = new ArrayList<>(warmupRecurrentCopyDonors.size() + 1);
+        List<INDArray> retainedWarmupOutputs = new ArrayList<>(warmupRecurrentCopyDonors.size() + 2);
         retainedWarmupOutputs.addAll(warmupRecurrentCopyDonors);
-        if (needsTargetHidden && targetWarmupHidden != null) {
+        if (useNativeMtp && targetWarmupHidden != null) {
             retainedWarmupOutputs.add(targetWarmupHidden);
+        }
+        if (useNativeDflash && dflashWarmupHidden != null) {
+            retainedWarmupOutputs.add(dflashWarmupHidden);
         }
         closeOutputsExcept(decodeOutputs, retainedWarmupOutputs);
 
@@ -5214,8 +5257,10 @@ public class GenerationPipeline implements AutoCloseable {
         int pleNgramExtIdx = (pleHasher != null && decoder.hasVariable(PleNgramHasher.PLE_NGRAM_IDS_INPUT))
                 ? resolveExtInputIdx(executor, PleNgramHasher.PLE_NGRAM_IDS_INPUT) : -1;
         int logitsOutputIdx = resolveOutputIdx(executor, logitsName);
-        int targetHiddenOutputIdx = needsTargetHidden
-                ? resolveOutputIdx(executor, activeTargetHiddenName) : -1;
+        int targetHiddenOutputIdx = useNativeMtp
+                ? resolveOutputIdx(executor, TARGET_HIDDEN_STATES_NAME) : -1;
+        int dflashTargetHiddenOutputIdx = useNativeDflash
+                ? resolveOutputIdx(executor, DFlash2SessionState.DFLASH_TARGET_HIDDEN_OUT) : -1;
 
         int embeddingsExtIdx = -1;
         int maskExtIdx = -1;
@@ -5360,9 +5405,9 @@ public class GenerationPipeline implements AutoCloseable {
 
         if (useNativeDflash && preparedDflash != null) {
             ownedState.dflash2 = preparedDflash;
-            preparedDflash.finalizeWarmupAndFreeze(targetWarmupHidden, firstDecodePos, secondTokenId);
-            if (targetWarmupHidden != null && !targetWarmupHidden.wasClosed()) {
-                targetWarmupHidden.close();
+            preparedDflash.finalizeWarmupAndFreeze(dflashWarmupHidden, firstDecodePos, secondTokenId);
+            if (dflashWarmupHidden != null && !dflashWarmupHidden.wasClosed()) {
+                dflashWarmupHidden.close();
             }
         }
 
@@ -5431,6 +5476,7 @@ public class GenerationPipeline implements AutoCloseable {
         state.actualSeqLenExtIdx = actualSeqLenExtIdx;
         state.logitsOutputIdx = logitsOutputIdx;
         state.targetHiddenOutputIdx = targetHiddenOutputIdx;
+        state.dflashTargetHiddenOutputIdx = dflashTargetHiddenOutputIdx;
         state.embeddingsExtIdx = embeddingsExtIdx;
         state.maskExtIdx = maskExtIdx;
         state.posIdsExtIdx = posIdsExtIdx;
@@ -7693,8 +7739,9 @@ public class GenerationPipeline implements AutoCloseable {
                     boolean hasMtpPlan = state.mtpPlanHandle != null && !state.mtpPlanHandle.isNull();
                     boolean hasDraftPlan = state.draftModel != null;
                     boolean hasDflashPlan = state.dflash2 != null;
+                    boolean isMohpCombo = hasMtpPlan && hasDflashPlan && !hasDraftPlan && state.dflash2.isMohpReady();
                     int drafterCount = (hasMtpPlan ? 1 : 0) + (hasDraftPlan ? 1 : 0) + (hasDflashPlan ? 1 : 0);
-                    if (drafterCount > 1) {
+                    if (drafterCount > 1 && !isMohpCombo) {
                         throw new IllegalStateException(
                                 "A decode state cannot hold multiple drafters (MTP/Draft/DFlash2)");
                     }
@@ -7705,11 +7752,14 @@ public class GenerationPipeline implements AutoCloseable {
                         if (effK > 0) state.draftModel.syncTo(state.generatedSoFar, state.cachePosition);
                         state.draftModel.attachTo(op, effK, state.actualSeqLenExtIdx);
                         draftAdvancedNatively = effK > 0;
-                    } else if (hasDflashPlan) {
-                        state.dflash2.attachTo(op, effK, state.actualSeqLenExtIdx, state.targetHiddenOutputIdx);
+                    } else if (hasDflashPlan && !isMohpCombo) {
+                        int dfTargetIdx = state.dflashTargetHiddenOutputIdx >= 0
+                                ? state.dflashTargetHiddenOutputIdx : state.targetHiddenOutputIdx;
+                        state.dflash2.attachTo(op, effK, state.actualSeqLenExtIdx, dfTargetIdx);
                     } else {
+                        int specKArg = isMohpCombo ? Math.min(effK, state.dflash2.blockSize - 1) : effK;
                         op.withSpeculativeDecoding(
-                                effK,
+                                specKArg,
                                 hasMtpPlan ? AutoregressiveDecode.SPECULATOR_TYPE_MTP
                                         : AutoregressiveDecode.SPECULATOR_TYPE_NGRAM);
                         op.withActualSequenceLengthExtIdx(state.actualSeqLenExtIdx);
@@ -7773,6 +7823,11 @@ public class GenerationPipeline implements AutoCloseable {
                                 state.mtpRepairBatchValueOutputIdx,
                                 state.mtpRepairBatchKvInputExtIndices[0],
                                 state.mtpRepairBatchKvInputExtIndices[1]);
+                    }
+                    if (isMohpCombo) {
+                        int dfTargetIdx = state.dflashTargetHiddenOutputIdx >= 0
+                                ? state.dflashTargetHiddenOutputIdx : state.targetHiddenOutputIdx;
+                        state.dflash2.attachMohpTo(op, dfTargetIdx);
                     }
                     // Accepted-prefix capture metadata: the deterministic GDN-first
                     // then conv checkpoint-output binding resolved at preparation time.

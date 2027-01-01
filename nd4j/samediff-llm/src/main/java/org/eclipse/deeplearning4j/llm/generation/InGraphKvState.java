@@ -254,6 +254,8 @@ class InGraphKvState implements AutoCloseable {
 
     /** Target-plan output carrying pre-final-norm hidden rows used to refresh the MTP state. */
     int targetHiddenOutputIdx = -1;
+    /** Target-plan output carrying DFlash2 projected context taps ({@code dflash_target_hidden_states}). */
+    int dflashTargetHiddenOutputIdx = -1;
     int mtpInputIdsExtIdx = -1;
     int mtpTargetHiddenExtIdx = -1;
     int mtpCausalMaskExtIdx = -1;

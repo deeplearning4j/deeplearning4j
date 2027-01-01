@@ -3138,13 +3138,18 @@ void autoregressiveDecode(
                            && config->speculatorType == 3
                            && config->draftPlanHandle != nullptr
                            && config->draftExtInputContext != nullptr);
-    // Round 181: DFlash2 block-diffusion drafter (speculatorType 4).
+    // Round 181: DFlash2 block-diffusion drafter (speculatorType 4 standalone, 5 MoHP with bundled MTP).
     const bool useDflash = (targetWindowReady
-                            && config->speculatorType == 4
+                            && (config->speculatorType == 4 || config->speculatorType == 5)
                             && config->dflashDraftPlanHandle != nullptr
                             && config->dflashDraftExtInputContext != nullptr
                             && config->dflashKvPlanHandle != nullptr
                             && config->dflashKvExtInputContext != nullptr);
+    const bool useMohp = (useDflash
+                          && config->speculatorType == 5
+                          && config->mtpPlanHandle != nullptr
+                          && config->mtpExtInputContext != nullptr
+                          && config->dflashMtpLogitsExtIdx >= 0);
     const bool useSpeculative = useNgram || useMtp || useDraft || useDflash;
 
     // Host-side n-gram tables learned only from verified output tokens.
@@ -3707,6 +3712,7 @@ void autoregressiveDecode(
     NDArray* dflashCachePos = nullptr;
     NDArray* dflashKvCtxHidden = nullptr;
     NDArray* dflashKvPosOffset = nullptr;
+    NDArray* dflashMtpLogits = nullptr;
     std::vector<NDArray*> dflashKvBuffersVec;
     LongType dflashMaskLen = 0;
     LongType dflashKvCap = 0;
@@ -3762,6 +3768,16 @@ void autoregressiveDecode(
         dflashDraftPlan->markExternalInputVariable(config->dflashDraftCausalMaskExtIdx);
         dflashDraftPlan->markExternalInputVariable(config->dflashDraftPositionOffsetExtIdx);
         dflashDraftPlan->markExternalInputVariable(config->dflashDraftCachePositionExtIdx);
+        if (useMohp) {
+            REQUIRE_TRUE(config->dflashMtpLogitsExtIdx >= 0
+                             && config->dflashMtpLogitsExtIdx < config->dflashDraftNumPlanExternalInputs,
+                         0, "autoregressive_decode: dflashMtpLogitsExtIdx out of range");
+            dflashMtpLogits = dflashDraftExtInputsVec[config->dflashMtpLogitsExtIdx];
+            REQUIRE_TRUE(dflashMtpLogits != nullptr, 0,
+                         "autoregressive_decode: MoHP dflash_mtp_logits external input is null");
+            dflashDraftPlan->markExternalInputVariable(config->dflashMtpLogitsExtIdx);
+            dflashDraftPlan->registerDeviceManagedExternalInput(dflashMtpLogits);
+        }
         dflashKvPlan->markExternalInputVariable(config->dflashKvCtxHiddenExtIdx);
         dflashKvPlan->markExternalInputVariable(config->dflashKvPositionOffsetExtIdx);
     }
@@ -5897,6 +5913,26 @@ void autoregressiveDecode(
                     {dflashInputIds, dflashAnchorId, dflashPosOffset, dflashCachePos, dflashCausalMask},
                     {inputIds});
 
+                if (useMohp && dflashMtpLogits != nullptr) {
+                    // MoHP: run 1 bundled MTP step on the current anchor and stage its logits
+                    // into DFlash2's stable dflash_mtp_logits input before token-1 fusion.
+                    executeMtpCuda(currentPosition, 0, false);
+                    NDArray* mohpMtpOut = mtpPlanOutputs[config->mtpLogitsOutputIdx];
+                    REQUIRE_TRUE(mohpMtpOut != nullptr
+                                     && mohpMtpOut->lengthOf() == dflashMtpLogits->lengthOf()
+                                     && mohpMtpOut->dataType() == dflashMtpLogits->dataType(),
+                                 0, "autoregressive_decode: MoHP mtp_logits output mismatch with dflash_mtp_logits");
+                    NDArray::prepareSpecialUse({dflashMtpLogits}, {mohpMtpOut});
+                    const size_t logitBytes = static_cast<size_t>(dflashMtpLogits->lengthOf()) * dflashMtpLogits->sizeOfT();
+                    auto mErr = sd::memory::CudaMemoryPool::memcpyAsync(
+                        dflashMtpLogits->specialBuffer(), mohpMtpOut->specialBuffer(),
+                        logitBytes, cudaMemcpyDeviceToDevice, *stream);
+                    REQUIRE_TRUE(mErr == cudaSuccess, 0,
+                                 "autoregressive_decode: MoHP mtp_logits D2D copy failed: %s",
+                                 cudaGetErrorString(mErr));
+                    NDArray::registerSpecialUse({dflashMtpLogits}, {mohpMtpOut});
+                }
+
                 mtpCarryEvent.syncIfCrossStream(*stream);
                 dflashDraftPlan->bindRandomGenerator(planRandomGenerator);
                 Status dfStatus = dflashDraftPlan->executeSteadyState(
@@ -7771,7 +7807,7 @@ void autoregressiveDecode(
             const int prefixToStore = std::min(n, std::max(0, maxNewTokens - tokensGenerated));
             bool tokensStoredOnDevice = false;
 
-            if (useMtp) {
+            if (useMtp || useMohp) {
                 REQUIRE_TRUE(config->targetHiddenOutputIdx >= 0
                                  && config->targetHiddenOutputIdx < numPlanOutputs
                                  && planOutputs[config->targetHiddenOutputIdx] != nullptr,
@@ -7974,7 +8010,8 @@ void autoregressiveDecode(
                     setMtpNextInputCuda(
                         specArgmaxDevice, carryRow, nextMtpPosition);
                 }
-            } else if (useDflash) {
+            }
+            if (useDflash) {
                 REQUIRE_TRUE(config->dflashTargetHiddenOutputIdx >= 0
                                  && config->dflashTargetHiddenOutputIdx < numPlanOutputs
                                  && planOutputs[config->dflashTargetHiddenOutputIdx] != nullptr,

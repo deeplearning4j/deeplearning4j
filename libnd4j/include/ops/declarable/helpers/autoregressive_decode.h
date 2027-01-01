@@ -386,6 +386,7 @@ struct AutoregressiveDecodeConfig {
     int dflashDraftCausalMaskExtIdx = -1;     // dflash_causal_mask [1, 1, B, dflashCap] FLOAT
     int dflashDraftPositionOffsetExtIdx = -1; // dflash_position_offset [] INT64
     int dflashDraftCachePositionExtIdx = -1;  // dflash_cache_position [] INT64
+    int dflashMtpLogitsExtIdx = -1;           // optional dflash_mtp_logits [1, 1, V] (MoHP speculatorType=5)
     int dflashDraftIdsOutputIdx = -1;         // dflash_draft_ids [1, B-1] INT64
     int dflashTargetHiddenOutputIdx = -1;     // target_hidden_states output idx on TARGET plan
     int dflashBlockSize = 0;                  // e.g. 8
