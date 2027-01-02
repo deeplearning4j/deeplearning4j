@@ -116,4 +116,19 @@ public abstract class DecoderMtpStrategy implements MtpPredictorStrategy {
         }
         throw new IllegalStateException("Bundled MTP payload is missing required tensor: " + names);
     }
+
+    /**
+     * Validate routed MoE expert stacks for layer {@code prefix}: when NVMe SSD expert streaming is
+     * active ({@link RoutedMoeFfn#EXPERT_STREAM_STORE_ID_KEY}), routed expert weights live in the
+     * native {@code ExpertStreamStore} instead of the in-memory {@code weights} map.
+     */
+    protected static void requireRoutedMoeExperts(Map<String, INDArray> weights, String prefix) {
+        if (weights.containsKey(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY)) {
+            return;
+        }
+        requireAll(weights, prefix + ".ffn_down_exps.weight");
+        if (!weights.containsKey(prefix + ".ffn_gate_up_exps.weight")) {
+            requireAll(weights, prefix + ".ffn_gate_exps.weight", prefix + ".ffn_up_exps.weight");
+        }
+    }
 }

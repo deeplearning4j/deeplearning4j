@@ -82,10 +82,8 @@ public final class Qwen4MtpStrategy extends DecoderMtpStrategy {
                 prefix + ".attn_v.weight",
                 prefix + ".attn_output.weight");
         if (config.getNumExperts() > 0) {
-            requireAnyOf(weights,
-                    prefix + ".ffn_gate_up_exps.weight",
-                    prefix + ".ffn_gate_exps.weight");
-            requireAll(weights, prefix + ".ffn_down_exps.weight", prefix + ".ffn_gate_inp.weight");
+            requireAll(weights, prefix + ".ffn_gate_inp.weight");
+            requireRoutedMoeExperts(weights, prefix);
         } else {
             requireAll(weights,
                     prefix + ".ffn_gate.weight",

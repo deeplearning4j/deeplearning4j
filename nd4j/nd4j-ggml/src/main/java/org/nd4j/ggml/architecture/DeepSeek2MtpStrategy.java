@@ -87,12 +87,8 @@ public final class DeepSeek2MtpStrategy extends DecoderMtpStrategy {
         DeepSeek2Architecture.requireAttentionTensors(config, weights, layerIdx, "Bundled MTP payload");
         requireAll(weights,
                 prefix + ".ffn_norm.weight",
-                prefix + ".ffn_gate_inp.weight",
-                prefix + ".ffn_down_exps.weight");
-        String fusedExperts = prefix + ".ffn_gate_up_exps.weight";
-        if (!weights.containsKey(fusedExperts)) {
-            requireAll(weights, prefix + ".ffn_gate_exps.weight", prefix + ".ffn_up_exps.weight");
-        }
+                prefix + ".ffn_gate_inp.weight");
+        requireRoutedMoeExperts(weights, prefix);
         if (config.getNumSharedExperts() > 0) {
             requireAll(weights,
                     prefix + ".ffn_gate_shexp.weight",

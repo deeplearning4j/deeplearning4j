@@ -20,6 +20,7 @@
 #include <execution/ExpertStreamStore.h>
 #include <helpers/ConstantShapeHelper.h>
 #include <ops/declarable/CustomOperations.h>
+#include <ops/declarable/headers/llm.h>
 
 #include <vector>
 
@@ -53,8 +54,7 @@ namespace ops {
  * Output:
  *   0: output       same shape as x, dtype FLOAT32 if floatOutput==1 else x->dataType()
  */
-DECLARE_CUSTOM_OP(moe_stream_ffn, 3, 1, false, -2, 2);
-
+#if NOT_EXCLUDED(OP_moe_stream_ffn)
 CUSTOM_OP_IMPL(moe_stream_ffn, 3, 1, false, -2, 2) {
     REQUIRE_TRUE(block.width() == 3 || block.width() == 4, 0,
                  "moe_stream_ffn: expected 3 inputs (x, topkIdx, topkWeights) or 4 (+ routerProbs), got %d",
@@ -104,12 +104,16 @@ CUSTOM_OP_IMPL(moe_stream_ffn, 3, 1, false, -2, 2) {
 }
 
 DECLARE_TYPES(moe_stream_ffn) {
+    // moe_stream_ffn reads routed expert indices back to the host to probe ExpertStreamStore
+    // and issue NVMe io_uring/O_DIRECT reads + dynamic CUDA launches, so it MUST NOT be merged
+    // into a CUDA graph capture segment.
     getOpDescriptor()
         ->setAllowedInputTypes(0, {ALL_FLOATS})
         ->setAllowedInputTypes(1, {INT32, INT64})
         ->setAllowedInputTypes(2, {ALL_FLOATS})
         ->setAllowedInputTypes(3, {ALL_FLOATS})
-        ->setAllowedOutputTypes({ALL_FLOATS});
+        ->setAllowedOutputTypes({ALL_FLOATS})
+        ->addTraits(OP_TRAIT_FULLY_WRITING | OP_TRAIT_HOST_READBACK);
 }
 
 DECLARE_SHAPE_FN(moe_stream_ffn) {
@@ -124,6 +128,7 @@ DECLARE_SHAPE_FN(moe_stream_ffn) {
     }
     return SHAPELIST(ConstantShapeHelper::getInstance().createShapeInfo(outType, 'c', outDims));
 }
+#endif  // NOT_EXCLUDED(OP_moe_stream_ffn)
 
 }  // namespace ops
 }  // namespace sd

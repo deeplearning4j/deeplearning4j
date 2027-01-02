@@ -65,11 +65,8 @@ public final class Qwen35MoeMtpStrategy extends DecoderMtpStrategy {
                 prefix + ".post_attention_norm.weight",
                 prefix + ".ffn_norm.weight");
         // The predictor's FFN is the trunk's routed MoE.
-        requireAnyOf(weights,
-                prefix + ".ffn_gate_up_exps.weight",
-                prefix + ".ffn_gate_exps.weight");
-        requireAnyOf(weights, prefix + ".ffn_down_exps.weight");
         requireAll(weights, prefix + ".ffn_gate_inp.weight");
+        requireRoutedMoeExperts(weights, prefix);
     }
 
     /** The optional tensors are honored when the GGUF ships them (llama.cpp qwen35moe graph_mtp). */

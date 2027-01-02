@@ -2085,6 +2085,10 @@ DECLARE_CUSTOM_OP(moe_topk_sigmoid, 1, 2, false, -2, -2);
 DECLARE_CUSTOM_OP(moe_indexed_ffn, 5, 1, false, -2, -2);
 #endif
 
+#if NOT_EXCLUDED(OP_moe_stream_ffn)
+DECLARE_CUSTOM_OP(moe_stream_ffn, 3, 1, false, -2, 2);
+#endif
+
 /**
  * clamped_squared_relu — fused relu(clamp * tanh(x / clamp))^2 elementwise activation.
  * Input: 0 x (floating, any rank). Output: 0 (same shape & dtype as x).

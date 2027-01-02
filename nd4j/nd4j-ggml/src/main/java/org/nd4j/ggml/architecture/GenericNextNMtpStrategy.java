@@ -146,10 +146,12 @@ public class GenericNextNMtpStrategy implements MtpPredictorStrategy {
 
         // FFN weights: routed MoE vs dense SwiGLU/GELU
         if (weights.containsKey(prefix + ".ffn_gate_inp.weight")) {
-            require(weights, prefix + ".ffn_down_exps.weight");
-            if (!weights.containsKey(prefix + ".ffn_gate_up_exps.weight")) {
-                require(weights, prefix + ".ffn_gate_exps.weight");
-                require(weights, prefix + ".ffn_up_exps.weight");
+            if (!weights.containsKey(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY)) {
+                require(weights, prefix + ".ffn_down_exps.weight");
+                if (!weights.containsKey(prefix + ".ffn_gate_up_exps.weight")) {
+                    require(weights, prefix + ".ffn_gate_exps.weight");
+                    require(weights, prefix + ".ffn_up_exps.weight");
+                }
             }
             if (config.getNumSharedExperts() > 0) {
                 require(weights, prefix + ".ffn_gate_shexp.weight");

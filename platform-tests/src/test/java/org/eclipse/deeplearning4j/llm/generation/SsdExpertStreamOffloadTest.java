@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.DynamicShapePlanExecutor;
 import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.ggml.architecture.ArchitectureConfig;
 import org.nd4j.ggml.architecture.RoutedMoeFfn;
@@ -859,6 +860,99 @@ class SsdExpertStreamOffloadTest {
             else System.setProperty("nd4j.ggml.ssdExpertCacheBytes", prevCache);
             for (INDArray arr : loadedWeights.values()) {
                 if (arr != null && !arr.wasClosed()) arr.close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("DSP auto-compile and CUDA graph replay keep moe_stream_ffn as live-host gap with exact parity")
+    void testDspAutoCompileAndReplayWithMoeStreamFfn(@TempDir Path tempDir) throws Exception {
+        float[] routerData = deterministicFloats(211, NUM_EXPERTS * D_IN);
+        float[] upData = deterministicFloats(212, NUM_EXPERTS * 2 * H_EXP * D_IN);
+        float[] downData = deterministicFloats(213, NUM_EXPERTS * D_IN * H_EXP);
+        float[] preScaleData = deterministicFloats(214, D_IN);
+        float[] postBiasData = deterministicFloats(215, D_IN);
+
+        Path upFile = tempDir.resolve("dsp-up.bin");
+        Path downFile = tempDir.resolve("dsp-down.bin");
+        Files.write(upFile, floatArrayToLittleEndianBytes(upData));
+        Files.write(downFile, floatArrayToLittleEndianBytes(downData));
+
+        long upPiece = (long) (2 * H_EXP) * D_IN * 4L;
+        long downPiece = (long) D_IN * H_EXP * 4L;
+        long expertTotal = upPiece + downPiece;
+
+        NativeExpertStreamStore.Config cfg = NativeExpertStreamStore.Config.builder()
+                .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                .deviceCacheBytes(expertTotal * 4L)
+                .hostCacheBytes(expertTotal * 8L)
+                .useIoUring(true)
+                .useODirect(true)
+                .build();
+
+        ArchitectureConfig archCfg = ArchitectureConfig.builder()
+                .hiddenSize(D_IN)
+                .intermediateSize(H_EXP)
+                .numExperts(NUM_EXPERTS)
+                .numExpertsPerToken(TOP_K)
+                .expertGatingFunc(ArchitectureConfig.EXPERT_GATING_SOFTMAX)
+                .expertWeightsNorm(true)
+                .build();
+
+        try (NativeExpertStreamStore store = NativeExpertStreamStore.create(cfg);
+             INDArray routerW = Nd4j.createFromArray(routerData).reshape(NUM_EXPERTS, D_IN);
+             INDArray wUp = Nd4j.createFromArray(upData).reshape(NUM_EXPERTS, 2 * H_EXP, D_IN);
+             INDArray wDown = Nd4j.createFromArray(downData).reshape(NUM_EXPERTS, D_IN, H_EXP);
+             INDArray preScale = Nd4j.createFromArray(preScaleData).reshape(1, 1, D_IN);
+             INDArray postBias = Nd4j.createFromArray(postBiasData).reshape(1, 1, D_IN)) {
+            registerFusedLayer(store, upFile, downFile, upPiece, downPiece);
+
+            Map<String, INDArray> refWeights = new HashMap<>();
+            refWeights.put("blk.0.ffn_gate_inp.weight", routerW.dup());
+            refWeights.put("blk.0.ffn_gate_up_exps.weight", wUp.dup());
+            refWeights.put("blk.0.ffn_down_exps.weight", wDown.dup());
+
+            Map<String, INDArray> ssdWeights = new HashMap<>();
+            ssdWeights.put("blk.0.ffn_gate_inp.weight", routerW.dup());
+            ssdWeights.put(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY, Nd4j.scalar(store.getStoreId()));
+
+            try (SameDiff refSd = SameDiff.create();
+                 SameDiff ssdSd = SameDiff.create()) {
+                // Keep DSP enabled in default AUTO mode so surrounding ops enter shape-freeze
+                // and CUDA graph capture/replay while moe_stream_ffn stays a live-host gap.
+                ssdSd.setDspAutoCompileEnabled(true);
+
+                SDVariable refX = refSd.placeHolder("x", DataType.FLOAT, -1, -1, D_IN);
+                SDVariable refPre = refX.mul(refSd.constant("pre_scale", preScale.dup()));
+                SDVariable refMoe = RoutedMoeFfn.build(refSd, refPre, 0, archCfg, refWeights, DataType.FLOAT);
+                SDVariable refOutVar = refX.add(refMoe).add(refSd.constant("post_bias", postBias.dup()));
+
+                SDVariable ssdX = ssdSd.placeHolder("x", DataType.FLOAT, -1, -1, D_IN);
+                SDVariable ssdPre = ssdX.mul(ssdSd.constant("pre_scale", preScale.dup()));
+                SDVariable ssdMoe = RoutedMoeFfn.build(ssdSd, ssdPre, 0, archCfg, ssdWeights, DataType.FLOAT);
+                SDVariable ssdOutVar = ssdX.add(ssdMoe).add(ssdSd.constant("post_bias", postBias.dup()));
+
+                for (int step = 0; step < 10; step++) {
+                    try (INDArray input = Nd4j.createFromArray(deterministicFloats(300 + step * 17, D_IN))
+                            .reshape(1, 1, D_IN)) {
+                        INDArray refOut = refSd.output(Collections.singletonMap("x", input), refOutVar.name())
+                                .get(refOutVar.name());
+                        INDArray ssdOut = ssdSd.output(Collections.singletonMap("x", input), ssdOutVar.name())
+                                .get(ssdOutVar.name());
+                        try {
+                            double maxDiff = Transforms.abs(refOut.sub(ssdOut)).maxNumber().doubleValue();
+                            assertTrue(maxDiff < TOL,
+                                    "DSP replay mismatch with moe_stream_ffn at step " + step + ": maxDiff=" + maxDiff);
+                        } finally {
+                            refOut.close();
+                            ssdOut.close();
+                        }
+                    }
+                }
+
+                DynamicShapePlanExecutor executor = ssdSd.getOrCreateSession().getDynamicShapePlanExecutor();
+                assertNotNull(executor, "Expected DSP executor to be initialized");
+                assertNotNull(executor.getCurrentPlan(), "Expected DSP plan to compile for moe_stream_ffn graph");
             }
         }
     }

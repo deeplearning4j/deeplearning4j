@@ -72,12 +72,8 @@ public final class Glm4MoeMtpStrategy extends DecoderMtpStrategy {
                 prefix + ".attn_output.weight",
                 prefix + ".post_attention_norm.weight",
                 prefix + ".ffn_gate_inp.weight",
-                prefix + ".exp_probs_b.bias",
-                prefix + ".ffn_down_exps.weight");
-        String fusedExperts = prefix + ".ffn_gate_up_exps.weight";
-        if (!weights.containsKey(fusedExperts)) {
-            requireAll(weights, prefix + ".ffn_gate_exps.weight", prefix + ".ffn_up_exps.weight");
-        }
+                prefix + ".exp_probs_b.bias");
+        requireRoutedMoeExperts(weights, prefix);
         if (config.getNumSharedExperts() > 0) {
             requireAll(weights,
                     prefix + ".ffn_gate_shexp.weight",
