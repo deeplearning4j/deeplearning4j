@@ -26,6 +26,9 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include <helpers/DebugHelper.h>
+#ifndef SD_FLASH_ATTENTION_GQA_TU
+#include <graph/gpu/CapturedDeviceScratch.h>
+#endif
 #include <graph/DspDiagnostics.h>
 #include <helpers/PointersManager.h>
 #include <helpers/FlashAttentionHelper.h>
@@ -4753,12 +4756,12 @@ void* ensureGqaSplitScratch(int device, size_t neededBytes, cudaStream_t* stream
   if (device < 0 || device >= 16) return nullptr;
   if (neededBytes > gqaSplitMaxScratchBytes()) return nullptr;
   if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
+    sd::cuda::retainCapturedDeviceScratch(tl_scratch[device].ptr, stream);
     return tl_scratch[device].ptr;
   }
   if (DebugHelper::streamIsBeingCaptured(stream)) return nullptr;
   if (tl_scratch[device].ptr != nullptr) {
-    cudaStreamSynchronize(*stream);
-    cudaFree(tl_scratch[device].ptr);
+    sd::cuda::retireCapturedDeviceScratch(tl_scratch[device].ptr, stream);
     tl_scratch[device].ptr = nullptr;
     tl_scratch[device].bytes = 0;
   }

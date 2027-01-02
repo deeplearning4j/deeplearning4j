@@ -32,6 +32,7 @@
 #include <graph/kernelspec/VendorTensorLayout.h>
 #include <helpers/BlasDelegation.h>
 #include <helpers/DebugHelper.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <helpers/MmulHelper.h>
 #include <ops/declarable/helpers/int8_gemm.h>
 #include <system/Environment.h>
@@ -145,12 +146,12 @@ static int32_t* ensureInt8AccumScratch(int device, size_t neededBytes, cudaStrea
     static thread_local Int8AccumScratchSlot tl_scratch[16] = {};
     if (device < 0 || device >= 16 || neededBytes == 0) return nullptr;
     if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
+        sd::cuda::retainCapturedDeviceScratch(tl_scratch[device].ptr, capturing);
         return reinterpret_cast<int32_t*>(tl_scratch[device].ptr);
     }
     if (capturing) return nullptr;
     if (tl_scratch[device].ptr != nullptr) {
-        cudaStreamSynchronize(*stream);
-        cudaFree(tl_scratch[device].ptr);
+        sd::cuda::retireCapturedDeviceScratch(tl_scratch[device].ptr, stream);
         tl_scratch[device].ptr = nullptr;
         tl_scratch[device].bytes = 0;
     }

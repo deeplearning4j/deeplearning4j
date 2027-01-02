@@ -22,6 +22,7 @@
 #include <ops/declarable/helpers/modelopt_linear.h>
 #include <array/NDArray.h>
 #include <helpers/DebugHelper.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -1880,6 +1881,8 @@ static bool ensureFusedSwiGLUSplitScratch(int device, size_t neededBytes, size_t
     const bool dataOk = slot.ptr != nullptr && slot.bytes >= neededBytes;
     const bool ticketsOk = slot.tickets != nullptr && slot.ticketCount >= neededTiles;
     if (dataOk && ticketsOk) {
+        sd::cuda::retainCapturedDeviceScratch(slot.ptr, stream);
+        sd::cuda::retainCapturedDeviceScratch(slot.tickets, stream);
         outScratch = slot.ptr;
         outTickets = slot.tickets;
         return true;
@@ -1887,8 +1890,7 @@ static bool ensureFusedSwiGLUSplitScratch(int device, size_t neededBytes, size_t
     if (DebugHelper::streamIsBeingCaptured(stream)) return false;
     if (!dataOk) {
         if (slot.ptr != nullptr) {
-            cudaStreamSynchronize(*stream);
-            cudaFree(slot.ptr);
+            sd::cuda::retireCapturedDeviceScratch(slot.ptr, stream);
             slot.ptr = nullptr;
             slot.bytes = 0;
         }
@@ -1903,8 +1905,7 @@ static bool ensureFusedSwiGLUSplitScratch(int device, size_t neededBytes, size_t
     }
     if (!ticketsOk) {
         if (slot.tickets != nullptr) {
-            cudaStreamSynchronize(*stream);
-            cudaFree(slot.tickets);
+            sd::cuda::retireCapturedDeviceScratch(slot.tickets, stream);
             slot.tickets = nullptr;
             slot.ticketCount = 0;
         }

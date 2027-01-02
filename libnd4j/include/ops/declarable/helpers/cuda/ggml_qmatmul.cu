@@ -40,6 +40,7 @@
 #include <cublas_v2.h>
 
 #include <ops/declarable/helpers/ggml_qmatmul.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <ops/declarable/helpers/ggml_dequantize.h>
 #include <ops/declarable/helpers/activation_mul.h>
 #include <math/KernelMathConstants.h>
@@ -5274,11 +5275,13 @@ static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t 
     static thread_local QMatMulDequantScratchSlot tl_scratch[16] = {};
     if (device < 0 || device >= 16 || minRowBytes == 0 || desiredBytes < minRowBytes) return nullptr;
     if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= desiredBytes) {
+        sd::cuda::retainCapturedDeviceScratch(tl_scratch[device].ptr, capturing);
         *availBytes = tl_scratch[device].bytes;
         return tl_scratch[device].ptr;
     }
     if (capturing) {
         if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= minRowBytes) {
+            sd::cuda::retainCapturedDeviceScratch(tl_scratch[device].ptr, true);
             *availBytes = tl_scratch[device].bytes;
             return tl_scratch[device].ptr;
         }
@@ -5286,8 +5289,7 @@ static void* ensureQMatMulDequantScratch(int device, size_t minRowBytes, size_t 
     }
     if (tl_scratch[device].ptr != nullptr) {
         invalidateQMatMulSlabActTag(tl_scratch[device].ptr);
-        cudaStreamSynchronize(*stream);
-        cudaFree(tl_scratch[device].ptr);
+        sd::cuda::retireCapturedDeviceScratch(tl_scratch[device].ptr, stream);
         tl_scratch[device].ptr = nullptr;
         tl_scratch[device].bytes = 0;
     }
@@ -5307,12 +5309,12 @@ static void* ensureQMatMulActHalfScratch(int device, size_t neededBytes,
     static thread_local QMatMulDequantScratchSlot tl_actScratch[16] = {};
     if (device < 0 || device >= 16 || neededBytes == 0 || neededBytes > qmatmulMaxScratchBytes(device)) return nullptr;
     if (tl_actScratch[device].ptr != nullptr && tl_actScratch[device].bytes >= neededBytes) {
+        sd::cuda::retainCapturedDeviceScratch(tl_actScratch[device].ptr, capturing);
         return tl_actScratch[device].ptr;
     }
     if (capturing) return nullptr;
     if (tl_actScratch[device].ptr != nullptr) {
-        cudaStreamSynchronize(*stream);
-        cudaFree(tl_actScratch[device].ptr);
+        sd::cuda::retireCapturedDeviceScratch(tl_actScratch[device].ptr, stream);
         tl_actScratch[device].ptr = nullptr;
         tl_actScratch[device].bytes = 0;
     }

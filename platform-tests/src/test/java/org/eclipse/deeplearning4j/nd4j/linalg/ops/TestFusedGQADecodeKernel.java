@@ -1730,4 +1730,123 @@ public class TestFusedGQADecodeKernel {
             assertTrue(maxDiff <= 2e-3, "Round 168 GqaSplit burst4 maxDiff=" + maxDiff);
         }
     }
+
+    @Test
+    @DisplayName("Captured GQA decode CUDA graph survives subsequent Split-KV scratch growth on same thread")
+    public void testCapturedGqaDecodeGraphSurvivesSplitScratchGrowth() {
+        // Reproduces Gemma-4 31B SwayBench Turn-2 CUDA 700 IMA:
+        // 1. Capture a seqQ=1 GQA decode CUDA graph (G=2, headDim=256, HALF) that bakes
+        //    ensureGqaSplitScratch's thread-local device scratch pointer into
+        //    fusedGQADecodeGqaSplitKernel.
+        // 2. Run larger non-capturing multi-Q Split-KV calls on the same thread that force
+        //    ensureGqaSplitScratch to grow past its initial 2 MiB allocation and retire the
+        //    prior pointer.
+        // 3. Replay the captured decode CUDA graph and verify no illegal memory access and
+        //    numerically exact parity with eager execution.
+        int batch = 1;
+        int numQHeads = 32;
+        int numKvHeads = 16;
+        int headDim = 256;
+        int maxKvLength = 1024;
+        int basePosition = 514;
+
+        Nd4j.getRandom().setSeed(20270102L);
+        INDArray query = Nd4j.randn(DataType.FLOAT, batch, 1, numQHeads, headDim).muli(0.15).castTo(DataType.HALF);
+        INDArray curKey = Nd4j.randn(DataType.FLOAT, batch, 1, numKvHeads, headDim).muli(0.15).castTo(DataType.HALF);
+        INDArray curVal = Nd4j.randn(DataType.FLOAT, batch, 1, numKvHeads, headDim).muli(0.15).castTo(DataType.HALF);
+        INDArray keyCache = Nd4j.randn(DataType.FLOAT, batch, maxKvLength, numKvHeads, headDim).muli(0.15).castTo(DataType.HALF);
+        INDArray valCache = Nd4j.randn(DataType.FLOAT, batch, maxKvLength, numKvHeads, headDim).muli(0.15).castTo(DataType.HALF);
+        INDArray cachePosition = Nd4j.scalar(DataType.INT64, basePosition);
+        INDArray emptyQueryMask = Nd4j.empty(DataType.FLOAT);
+        INDArray emptyValueMask = Nd4j.empty(DataType.FLOAT);
+
+        String previousDspProperty = System.getProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED);
+        boolean previousDspEnabled = InferenceSession.isDynamicShapePlanEnabled();
+        SameDiff sd = SameDiff.create();
+        try {
+            System.setProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, "true");
+            InferenceSession.setDynamicShapePlanEnabled(true);
+
+            SDVariable qVar = sd.placeHolder("query", DataType.HALF, batch, 1, numQHeads, headDim);
+            SDVariable kVar = sd.placeHolder("cur_key", DataType.HALF, batch, 1, numKvHeads, headDim);
+            SDVariable vVar = sd.placeHolder("cur_val", DataType.HALF, batch, 1, numKvHeads, headDim);
+            SDVariable kCacheVar = sd.placeHolder("k_cache", DataType.HALF, batch, maxKvLength, numKvHeads, headDim);
+            SDVariable vCacheVar = sd.placeHolder("v_cache", DataType.HALF, batch, maxKvLength, numKvHeads, headDim);
+            SDVariable posVar = sd.placeHolder("cache_pos", DataType.INT64);
+            SDVariable qMaskVar = sd.placeHolder("q_mask", DataType.FLOAT, 0);
+            SDVariable vMaskVar = sd.placeHolder("v_mask", DataType.FLOAT, 0);
+
+            SDVariable[] dpaOut = new DotProductAttentionV2(
+                    sd, qVar, vVar, kVar, qMaskVar, vMaskVar, kCacheVar, vCacheVar, posVar,
+                    null, 0.0, 0.0, true, false).outputVariables();
+            String outName = dpaOut[0].name();
+
+            Map<String, INDArray> inputs = new LinkedHashMap<>();
+            inputs.put("query", query);
+            inputs.put("cur_key", curKey);
+            inputs.put("cur_val", curVal);
+            inputs.put("k_cache", keyCache);
+            inputs.put("v_cache", valCache);
+            inputs.put("cache_pos", cachePosition);
+            inputs.put("q_mask", emptyQueryMask);
+            inputs.put("v_mask", emptyValueMask);
+
+            sd.setDspAutoCompileEnabled(true);
+            sd.setDspNativeAutoCompileEnabled(true);
+            sd.setGraphExecutionMode(GraphExecutionMode.AUTO);
+
+            // Step 1: Warm up and capture the seqQ=1 decode CUDA graph (reaches REPLAYING).
+            INDArray capturedBaseline = null;
+            for (int step = 0; step < 6; step++) {
+                Map<String, INDArray> out = sd.output(inputs, outName);
+                capturedBaseline = out.get(outName).dup();
+                assertFalse(capturedBaseline.isNaN().any(), "NaN during decode warmup/capture step " + step);
+            }
+
+            // Step 2: Force ensureGqaSplitScratch growth on the SAME thread (non-capturing)
+            // across multiple larger multi-Q Split-KV shapes (> 2 MiB, > 8 MiB).
+            int[][] growShapes = new int[][]{
+                    {1, 4, 32, 16, 256, 2048, 1536},
+                    {1, 8, 32, 16, 256, 2048, 1536},
+                    {2, 8, 32, 16, 256, 2048, 1536},
+            };
+            for (int[] s : growShapes) {
+                INDArray gq = Nd4j.randn(DataType.FLOAT, s[0], s[1], s[2], s[4]).muli(0.1).castTo(DataType.HALF);
+                INDArray gk = Nd4j.randn(DataType.FLOAT, s[0], s[1], s[3], s[4]).muli(0.1).castTo(DataType.HALF);
+                INDArray gv = Nd4j.randn(DataType.FLOAT, s[0], s[1], s[3], s[4]).muli(0.1).castTo(DataType.HALF);
+                INDArray gkc = Nd4j.randn(DataType.FLOAT, s[0], s[5], s[3], s[4]).muli(0.1).castTo(DataType.HALF);
+                INDArray gvc = Nd4j.randn(DataType.FLOAT, s[0], s[5], s[3], s[4]).muli(0.1).castTo(DataType.HALF);
+                INDArray gOut = Nd4j.exec(new DotProductAttentionV2(
+                        gq, gv, gk, emptyQueryMask, emptyValueMask, gkc, gvc,
+                        Nd4j.scalar(DataType.INT64, s[6]), null, 0.0, 0.0, true, false))[0];
+                assertFalse(gOut.isNaN().any(), "NaN in scratch-growth multi-Q call");
+            }
+
+            // Step 3: Replay the ALREADY-CAPTURED seqQ=1 decode CUDA graph.
+            // Without capture-refcounted scratch retirement, this writes to a freed device
+            // pointer and fails with cudaErrorIllegalAddress (err=700).
+            INDArray eagerRef = Nd4j.exec(new DotProductAttentionV2(
+                    query, curVal, curKey, emptyQueryMask, emptyValueMask,
+                    keyCache.dup(), valCache.dup(), cachePosition, null, 0.0, 0.0, true, false))[0];
+            for (int replay = 0; replay < 5; replay++) {
+                Map<String, INDArray> out = sd.output(inputs, outName);
+                INDArray actual = out.get(outName);
+                assertNotNull(actual, "Missing replayed output at replay " + replay);
+                assertFalse(actual.isNaN().any(), "NaN on replay " + replay);
+                assertFalse(actual.isInfinite().any(), "Inf on replay " + replay);
+                double maxDiff = actual.castTo(DataType.FLOAT)
+                        .sub(eagerRef.castTo(DataType.FLOAT)).amaxNumber().doubleValue();
+                assertTrue(maxDiff <= 1e-2,
+                        "Post-growth captured GQA replay " + replay + " diverged from eager: maxDiff=" + maxDiff);
+            }
+        } finally {
+            sd.close();
+            InferenceSession.setDynamicShapePlanEnabled(previousDspEnabled);
+            if (previousDspProperty == null) {
+                System.clearProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED);
+            } else {
+                System.setProperty(ND4JSystemProperties.DYNAMIC_SHAPE_PLAN_ENABLED, previousDspProperty);
+            }
+        }
+    }
 }

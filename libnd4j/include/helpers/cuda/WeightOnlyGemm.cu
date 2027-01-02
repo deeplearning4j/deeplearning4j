@@ -28,6 +28,7 @@
 #include <graph/DspDiagnostics.h>
 #include <helpers/CutlassHelper.h>
 #include <helpers/DebugHelper.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <helpers/shape.h>
 #include <math/templatemath.h>
 #include <ops/declarable/helpers/cuda/device_primitives.cuh>
@@ -1414,14 +1415,14 @@ static void ensureSplitScratch(cudaStream_t stream, LongType partialBytes, LongT
     if (cudaStreamSynchronize(stream) != cudaSuccess)
       THROW_EXCEPTION("WeightOnlyGemm: stream synchronize before split scratch growth failed");
     if (scratch.partialBytes < partialBytes) {
-      if (scratch.partials != nullptr) cudaFree(scratch.partials);
+      if (scratch.partials != nullptr) sd::cuda::retireCapturedDeviceScratch(scratch.partials, nullptr);
       scratch.partials = nullptr;
       if (cudaMalloc(&scratch.partials, partialBytes) != cudaSuccess)
         THROW_EXCEPTION("WeightOnlyGemm: split scratch allocation failed");
       scratch.partialBytes = partialBytes;
     }
     if (scratch.ticketCapacity < groups) {
-      if (scratch.tickets != nullptr) cudaFree(scratch.tickets);
+      if (scratch.tickets != nullptr) sd::cuda::retireCapturedDeviceScratch(scratch.tickets, nullptr);
       scratch.tickets = nullptr;
       // Zeroed on the GEMM's own stream: a legacy-stream cudaMemset does not order before kernels
       // on a non-blocking stream.
@@ -1431,6 +1432,8 @@ static void ensureSplitScratch(cudaStream_t stream, LongType partialBytes, LongT
       scratch.ticketCapacity = groups;
     }
   }
+  sd::cuda::retainCapturedDeviceScratch(scratch.partials, &stream);
+  sd::cuda::retainCapturedDeviceScratch(scratch.tickets, &stream);
   *partialsOut = scratch.partials;
   *ticketsOut = scratch.tickets;
 }
@@ -1690,7 +1693,7 @@ static float8_e4m3* ensureFp8ActScratch(cudaStream_t stream, LongType bytes) {
       return nullptr;
     }
     const LongType allocBytes = std::max<LongType>(bytes, 256 * 1024);
-    if (scratch.ptr != nullptr) cudaFree(scratch.ptr);
+    if (scratch.ptr != nullptr) sd::cuda::retireCapturedDeviceScratch(scratch.ptr, nullptr);
     scratch.ptr = nullptr;
     scratch.bytes = 0;
     if (cudaMalloc(&scratch.ptr, allocBytes) != cudaSuccess) {
@@ -1698,6 +1701,7 @@ static float8_e4m3* ensureFp8ActScratch(cudaStream_t stream, LongType bytes) {
     }
     scratch.bytes = allocBytes;
   }
+  sd::cuda::retainCapturedDeviceScratch(scratch.ptr, &stream);
   return scratch.ptr;
 }
 

@@ -24,6 +24,7 @@
 #include <ops/declarable/helpers/paged_attention.h>
 #include <helpers/PointersManager.h>
 #include <helpers/DebugHelper.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <helpers/MmulHelper.h>
 #include <execution/cuda/LaunchDims.h>
 #include <array/NDArrayFactory.h>
@@ -878,14 +879,14 @@ static void* ensurePagedSplitScratch(int device, size_t neededBytes, cudaStream_
         return nullptr;
     }
     if (tl_splitScratch[device].ptr != nullptr && tl_splitScratch[device].bytes >= neededBytes) {
+        sd::cuda::retainCapturedDeviceScratch(tl_splitScratch[device].ptr, capturing);
         return tl_splitScratch[device].ptr;
     }
     if (capturing) {
         return nullptr;
     }
     if (tl_splitScratch[device].ptr != nullptr) {
-        cudaStreamSynchronize(*stream);
-        cudaFree(tl_splitScratch[device].ptr);
+        sd::cuda::retireCapturedDeviceScratch(tl_splitScratch[device].ptr, stream);
         tl_splitScratch[device].ptr = nullptr;
         tl_splitScratch[device].bytes = 0;
     }

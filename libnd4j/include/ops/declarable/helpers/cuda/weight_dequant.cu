@@ -26,6 +26,7 @@
 #include <array/DataTypeUtils.h>
 #include <helpers/BlasDelegation.h>
 #include <helpers/DebugHelper.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <helpers/MmulHelper.h>
 #include <array/NDArray.h>
 #include <array/NDArrayFactory.h>
@@ -49,12 +50,12 @@ static void* ensureMarlinDequantScratch(int device, size_t neededBytes, cudaStre
     static thread_local MarlinDequantScratchSlot tl_scratch[16] = {};
     if (device < 0 || device >= 16 || neededBytes == 0) return nullptr;
     if (tl_scratch[device].ptr != nullptr && tl_scratch[device].bytes >= neededBytes) {
+        sd::cuda::retainCapturedDeviceScratch(tl_scratch[device].ptr, capturing);
         return tl_scratch[device].ptr;
     }
     if (capturing) return nullptr;
     if (tl_scratch[device].ptr != nullptr) {
-        cudaStreamSynchronize(*stream);
-        cudaFree(tl_scratch[device].ptr);
+        sd::cuda::retireCapturedDeviceScratch(tl_scratch[device].ptr, stream);
         tl_scratch[device].ptr = nullptr;
         tl_scratch[device].bytes = 0;
     }

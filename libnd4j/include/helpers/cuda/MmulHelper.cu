@@ -42,6 +42,7 @@
 #include <graph/DspDiagnostics.h>
 #include <graph/DspVerifyUtils.h>
 #include <helpers/DebugHelper.h>
+#include <graph/gpu/CapturedDeviceScratch.h>
 #include <execution/ZludaRuntime.h>
 #include <memory>
 #include <mutex>
@@ -4489,6 +4490,8 @@ static bool ensureMixedGemvSplitScratch(int device, size_t neededBytes, size_t n
   const bool dataOk = slot.ptr != nullptr && slot.bytes >= neededBytes;
   const bool ticketsOk = slot.tickets != nullptr && slot.ticketCount >= neededTiles;
   if (dataOk && ticketsOk) {
+    sd::cuda::retainCapturedDeviceScratch(slot.ptr, stream);
+    sd::cuda::retainCapturedDeviceScratch(slot.tickets, stream);
     outScratch = slot.ptr;
     outTickets = slot.tickets;
     return true;
@@ -4496,8 +4499,7 @@ static bool ensureMixedGemvSplitScratch(int device, size_t neededBytes, size_t n
   if (DebugHelper::streamIsBeingCaptured(stream)) return false;
   if (!dataOk) {
     if (slot.ptr != nullptr) {
-      cudaStreamSynchronize(*stream);
-      cudaFree(slot.ptr);
+      sd::cuda::retireCapturedDeviceScratch(slot.ptr, stream);
       slot.ptr = nullptr;
       slot.bytes = 0;
     }
@@ -4512,8 +4514,7 @@ static bool ensureMixedGemvSplitScratch(int device, size_t neededBytes, size_t n
   }
   if (!ticketsOk) {
     if (slot.tickets != nullptr) {
-      cudaStreamSynchronize(*stream);
-      cudaFree(slot.tickets);
+      sd::cuda::retireCapturedDeviceScratch(slot.tickets, stream);
       slot.tickets = nullptr;
       slot.ticketCount = 0;
     }
