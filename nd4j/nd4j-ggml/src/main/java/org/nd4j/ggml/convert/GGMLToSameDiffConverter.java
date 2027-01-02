@@ -1126,8 +1126,11 @@ public class GGMLToSameDiffConverter {
             return false;
         }
         String normalizedName = name.toLowerCase(Locale.ROOT);
-        // Embedding tables are consumed by gather rather than matrix multiplication.
-        return !normalizedName.contains("embd") && !normalizedName.contains("embedding");
+        // Embedding tables (token_embd, position_embd, blk.N.nextn.embed_tokens, etc.)
+        // are consumed by gather rather than matrix multiplication.
+        return !normalizedName.contains("embd")
+                && !normalizedName.contains("embedding")
+                && !normalizedName.contains("embed_tokens");
     }
 
     /**
@@ -1662,7 +1665,8 @@ public class GGMLToSameDiffConverter {
                     || name.endsWith("attn_rel_bias.weight"))) {
             return DataType.FLOAT;
         }
-        if (compactTokenEmbedding && "token_embd.weight".equals(info.getName())) {
+        if (compactTokenEmbedding && ("token_embd.weight".equals(name)
+                || (name != null && name.endsWith(".embed_tokens.weight")))) {
             return options.getEmbeddingDataType();
         }
         return getTargetDataType();

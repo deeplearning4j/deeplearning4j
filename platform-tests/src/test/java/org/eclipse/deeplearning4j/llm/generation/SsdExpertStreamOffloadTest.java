@@ -957,6 +957,62 @@ class SsdExpertStreamOffloadTest {
         }
     }
 
+    @Test
+    @DisplayName("Quantized blk.N.nextn.embed_tokens.weight stays 2D dense embedding under RUNTIME_QUANTIZED_INT4")
+    void testNextnEmbedTokensDequantizedUnderRuntimeQuantizedInt4(@TempDir Path tempDir) throws Exception {
+        final int vocab = 16;
+        final int hidden = 64; // multiple of Q4_0 block size 32
+        float[] embData = deterministicFloats(401, vocab * hidden);
+        float[] projData = deterministicFloats(402, hidden * hidden);
+        Q4_0Quantizer quantizer = new Q4_0Quantizer();
+        byte[] embQ4 = quantizer.quantize(embData);
+        byte[] projQ4 = quantizer.quantize(projData);
+
+        Path ggufPath = tempDir.resolve("glm45-nextn-embed-q4.gguf");
+        try (GGUFWriter writer = new GGUFWriter(ggufPath.toFile(), 3)) {
+            writer.addMetadata("general.architecture", "glm4moe");
+            writer.registerTensor("token_embd.weight", new long[]{hidden, vocab}, GGMLDataType.GGML_TYPE_Q4_0);
+            writer.registerTensor("output.weight", new long[]{hidden, vocab}, GGMLDataType.GGML_TYPE_Q4_0);
+            writer.registerTensor("blk.92.nextn.embed_tokens.weight", new long[]{hidden, vocab}, GGMLDataType.GGML_TYPE_Q4_0);
+            writer.registerTensor("blk.92.nextn.eh_proj.weight", new long[]{hidden, hidden}, GGMLDataType.GGML_TYPE_Q4_0);
+            writer.writeHeader();
+            writer.writeTensorData("token_embd.weight", embQ4);
+            writer.writeTensorData("output.weight", embQ4);
+            writer.writeTensorData("blk.92.nextn.embed_tokens.weight", embQ4);
+            writer.writeTensorData("blk.92.nextn.eh_proj.weight", projQ4);
+            writer.finalizeFile();
+        }
+
+        ConversionOptions opts = ConversionOptions.builder()
+                .forTraining(false)
+                .quantizationMode(ConversionOptions.QuantizationMode.RUNTIME_QUANTIZED_INT4)
+                .embeddingDataType(DataType.BFLOAT16)
+                .build();
+        GGMLToSameDiffConverter converter = new GGMLToSameDiffConverter(opts);
+        Map<String, INDArray> loaded;
+        try (GGUFReader reader = new GGUFReader(ggufPath.toFile())) {
+            loaded = converter.loadWeightsFromGGUF(reader, reader.getTensorInfos(), null);
+        }
+        try {
+            INDArray nextnEmb = loaded.get("blk.92.nextn.embed_tokens.weight");
+            assertNotNull(nextnEmb, "Expected blk.92.nextn.embed_tokens.weight to be loaded");
+            assertFalse(loaded.containsKey("blk.92.nextn.embed_tokens.weight.__q__"),
+                    "nextn.embed_tokens.weight is gathered as an embedding table and must NOT be packed as 1D linear");
+            assertArrayEquals(new long[]{vocab, hidden}, nextnEmb.shape(),
+                    "nextn.embed_tokens.weight must stay 2D [vocab, hidden]");
+            assertEquals(DataType.BFLOAT16, nextnEmb.dataType(),
+                    "nextn.embed_tokens.weight should honor compact embeddingDataType");
+            assertTrue(loaded.containsKey("blk.92.nextn.eh_proj.weight.__q__"),
+                    "Linear projection blk.92.nextn.eh_proj.weight should still remain packed for ggml_qmatmul");
+            assertTrue(loaded.containsKey("output.weight.__q__"),
+                    "output.weight should still remain packed for ggml_qmatmul");
+        } finally {
+            for (INDArray arr : loaded.values()) {
+                if (arr != null && !arr.wasClosed()) arr.close();
+            }
+        }
+    }
+
     private static void registerFusedLayer(NativeExpertStreamStore store, Path upFile, Path downFile,
                                            long upPiece, long downPiece) {
         store.registerLayer(NativeExpertStreamStore.LayerSpec.builder()
