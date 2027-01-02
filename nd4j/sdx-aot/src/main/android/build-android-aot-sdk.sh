@@ -1274,7 +1274,19 @@ fi
 UNSTRIPPED="$BUILD_ROOT/libsdx_llm.unstripped.so"
 LINKER_SCRIPT="$MODULE_DIR/src/main/linker/sdx_exports.lds"
 [[ -s "$LINKER_SCRIPT" ]] || fail "SDX export version script is missing"
-"$CLANG" -shared -o "$UNSTRIPPED" "$OBJECT"   -Wl,--start-group     "$REUSE_SVM_LIBS/libjvm.a" "$REUSE_SVM_LIBS/liblibchelper.a"     "$REUSE_JDK_LIBS/libjava.a" "$REUSE_JDK_LIBS/libnet.a"     "$REUSE_JDK_LIBS/libnio.a" "$REUSE_JDK_LIBS/libzip.a"     "$REUSE_JDK_LIBS/libprefs.a" "$REUSE_JDK_LIBS/libextnet.a"   -Wl,--end-group   -ldl -lz -lm -llog   -Wl,--no-undefined -Wl,--gc-sections -Wl,--build-id=sha1   -Wl,-z,relro,-z,now -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384   -Wl,-soname,libsdx_llm.so -Wl,--version-script="$LINKER_SCRIPT"
+LIBCHELPER_ARCHIVE="$REUSE_SVM_LIBS/liblibchelper.a"
+ANDROID_SUPPORT_DIR="$(dirname "$OBJECT_BUILDER")/src/main/android"
+if [[ -f "$ANDROID_SUPPORT_DIR/android_compat.c" && -f "$ANDROID_SUPPORT_DIR/android_compat.h" ]]; then
+  LIBCHELPER_ARCHIVE="$BUILD_ROOT/liblibchelper.a"
+  cp -f "$REUSE_SVM_LIBS/liblibchelper.a" "$LIBCHELPER_ARCHIVE"
+  "$CLANG" -O2 -fPIC -ffunction-sections -fdata-sections -D_GNU_SOURCE \
+    -I"$ANDROID_SUPPORT_DIR" \
+    -include "$ANDROID_SUPPORT_DIR/android_compat.h" \
+    -c "$ANDROID_SUPPORT_DIR/android_compat.c" \
+    -o "$BUILD_ROOT/android_compat.o"
+  "$TOOLCHAIN/llvm-ar" rcsD "$LIBCHELPER_ARCHIVE" "$BUILD_ROOT/android_compat.o"
+fi
+"$CLANG" -shared -o "$UNSTRIPPED" "$OBJECT"   -Wl,--start-group     "$REUSE_SVM_LIBS/libjvm.a" "$LIBCHELPER_ARCHIVE"     "$REUSE_JDK_LIBS/libjava.a" "$REUSE_JDK_LIBS/libnet.a"     "$REUSE_JDK_LIBS/libnio.a" "$REUSE_JDK_LIBS/libzip.a"     "$REUSE_JDK_LIBS/libprefs.a" "$REUSE_JDK_LIBS/libextnet.a"   -Wl,--end-group   -ldl -lz -lm -llog   -Wl,--no-undefined -Wl,--gc-sections -Wl,--build-id=sha1   -Wl,-z,relro,-z,now -Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384   -Wl,-soname,libsdx_llm.so -Wl,--version-script="$LINKER_SCRIPT"
 # JavaCPP registers JNI names independently of Java reachability, so the raw
 # Loader.Helper.addressof name can remain as inert metadata. Require the image-wide
 # substitutions instead: both Loader entry points throw this diagnostic before any
