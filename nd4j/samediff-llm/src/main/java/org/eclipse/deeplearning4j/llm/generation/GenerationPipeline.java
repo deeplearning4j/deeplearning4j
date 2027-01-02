@@ -4058,12 +4058,21 @@ public class GenerationPipeline implements AutoCloseable {
 
                     putRecurrentCommitFlag(prefillInputMap);
                     Map<String, INDArray> chunkOutputs;
+                    NativeExpertStreamStore activeExpertStore = this.expertStreamStore;
+                    boolean maskPaddedExperts = activeExpertStore != null && actualChunkLen < activeChunkSeqLen;
+                    if (maskPaddedExperts) {
+                        activeExpertStore.setActiveTokenLimit(actualChunkLen);
+                    }
                     try {
                         chunkOutputs = decoder.output(
                                 prefillInputMap, prefillOutputNames.toArray(new String[0]));
                     } catch (Exception e) {
                         log.error("[GGUF-KV] Chunked prefill decoder.output() failed at chunkOffset={}", chunkOffset, e);
                         throw e;
+                    } finally {
+                        if (maskPaddedExperts) {
+                            activeExpertStore.setActiveTokenLimit(-1);
+                        }
                     }
 
                     // Scatter real K/V rows [0..actualChunkLen-1] into staticKvBuffers[chunkOffset..chunkOffset+actualChunkLen-1]
@@ -4453,6 +4462,11 @@ public class GenerationPipeline implements AutoCloseable {
                 }
             }
 
+            NativeExpertStreamStore activeExpertStore = this.expertStreamStore;
+            boolean maskPaddedExperts = activeExpertStore != null && actualPrefillLen < prefillSeqLen;
+            if (maskPaddedExperts) {
+                activeExpertStore.setActiveTokenLimit(actualPrefillLen);
+            }
             try {
                 putRecurrentCommitFlag(prefillInputMap);
                 prefillOutputs = decoder.output(
@@ -4460,6 +4474,10 @@ public class GenerationPipeline implements AutoCloseable {
             } catch (Exception e) {
                 log.error("[GGUF-KV] Prefill decoder.output() failed", e);
                 throw e;
+            } finally {
+                if (maskPaddedExperts) {
+                    activeExpertStore.setActiveTokenLimit(-1);
+                }
             }
 
             log.info("[GGUF-KV] Prefill returned {} outputs: {} (prefillLastPos={})",
@@ -10814,8 +10832,20 @@ public class GenerationPipeline implements AutoCloseable {
         List<String> prefillOutputsRequested = mtpQsaKRawName != null
                 ? Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME, mtpQsaKRawName)
                 : Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
-        Map<String, INDArray> mtpPrefillOutputs = outputWithSession(
-                prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
+        NativeExpertStreamStore activeExpertStore = this.expertStreamStore;
+        boolean maskPaddedExperts = activeExpertStore != null && actualPrefillLen < prefillSeqLen;
+        if (maskPaddedExperts) {
+            activeExpertStore.setActiveTokenLimit(actualPrefillLen);
+        }
+        Map<String, INDArray> mtpPrefillOutputs;
+        try {
+            mtpPrefillOutputs = outputWithSession(
+                    prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
+        } finally {
+            if (maskPaddedExperts) {
+                activeExpertStore.setActiveTokenLimit(-1);
+            }
+        }
         INDArray keyStates = mtpPrefillOutputs.get(MTP_KEY_STATES_NAME);
         INDArray valueStates = mtpPrefillOutputs.get(MTP_VALUE_STATES_NAME);
         INDArray qsaKRawPrefill = mtpQsaKRawName != null ? mtpPrefillOutputs.get(mtpQsaKRawName) : null;
@@ -10987,8 +11017,20 @@ public class GenerationPipeline implements AutoCloseable {
         List<String> prefillOutputsRequested = mtpQsaKRawName != null
                 ? Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME, mtpQsaKRawName)
                 : Arrays.asList(MTP_KEY_STATES_NAME, MTP_VALUE_STATES_NAME);
-        Map<String, INDArray> mtpPrefillOutputs = outputWithSession(
-                prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
+        NativeExpertStreamStore activeExpertStore = this.expertStreamStore;
+        boolean maskPaddedExperts = activeExpertStore != null && actualChunkLen < chunkSeqLen;
+        if (maskPaddedExperts) {
+            activeExpertStore.setActiveTokenLimit(actualChunkLen);
+        }
+        Map<String, INDArray> mtpPrefillOutputs;
+        try {
+            mtpPrefillOutputs = outputWithSession(
+                    prepared.session, prepared.prefillInputMap, prefillOutputsRequested);
+        } finally {
+            if (maskPaddedExperts) {
+                activeExpertStore.setActiveTokenLimit(-1);
+            }
+        }
         INDArray keyStates = mtpPrefillOutputs.get(MTP_KEY_STATES_NAME);
         INDArray valueStates = mtpPrefillOutputs.get(MTP_VALUE_STATES_NAME);
         INDArray qsaKRawChunk = mtpQsaKRawName != null ? mtpPrefillOutputs.get(mtpQsaKRawName) : null;

@@ -214,6 +214,13 @@ public:
     /** Update CAR parameters at runtime (safe between forward passes). */
     void setCarConfig(bool enabled, float tau0, float tau, int maxTokens);
 
+    /**
+     * Restrict active token rows processed by executeLayer() to `[0, maxTokens)` (passing `<= 0`
+     * clears the limit). Used by fixed-chunk padded prefill so trailing pad tokens bypass expert
+     * routing, NVMe I/O, and Tier-0 eviction without breaking frozen DSP plan shapes.
+     */
+    void setActiveTokenLimit(int maxTokens);
+
     /** Returns true if layout has been finalized and the store is ready for execution. */
     bool isFinalized() const;
 

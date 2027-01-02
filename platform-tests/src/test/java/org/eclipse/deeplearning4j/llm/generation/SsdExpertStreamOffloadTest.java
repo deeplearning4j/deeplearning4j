@@ -45,6 +45,7 @@ import org.nd4j.linalg.api.ndarray.INDArray;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn;
 import org.nd4j.linalg.factory.Nd4j;
+import org.nd4j.linalg.indexing.NDArrayIndex;
 import org.nd4j.linalg.ops.transforms.Transforms;
 
 import java.io.IOException;
@@ -1006,6 +1007,238 @@ class SsdExpertStreamOffloadTest {
                     "Linear projection blk.92.nextn.eh_proj.weight should still remain packed for ggml_qmatmul");
             assertTrue(loaded.containsKey("output.weight.__q__"),
                     "output.weight should still remain packed for ggml_qmatmul");
+        } finally {
+            for (INDArray arr : loaded.values()) {
+                if (arr != null && !arr.wasClosed()) arr.close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("setActiveTokenLimit skips trailing padded prefill rows with exact parity and zero pad SSD misses")
+    void testActiveTokenLimitSkipsPaddedTokensWithExactParity(@TempDir Path tempDir) throws Exception {
+        float[] upData = deterministicFloats(501, NUM_EXPERTS * 2 * H_EXP * D_IN);
+        float[] downData = deterministicFloats(502, NUM_EXPERTS * D_IN * H_EXP);
+        Path upFile = tempDir.resolve("pad_up.bin");
+        Path downFile = tempDir.resolve("pad_down.bin");
+        writeShardWithPadding(upFile, 0, floatArrayToLittleEndianBytes(upData));
+        writeShardWithPadding(downFile, 0, floatArrayToLittleEndianBytes(downData));
+
+        long upPiece = (long) (2 * H_EXP) * D_IN * 4L;
+        long downPiece = (long) D_IN * H_EXP * 4L;
+        long expertTotal = upPiece + downPiece;
+
+        NativeExpertStreamStore.Config cfg = NativeExpertStreamStore.Config.builder()
+                .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                .deviceCacheBytes(expertTotal * 4L)
+                .hostCacheBytes(0L)
+                .useIoUring(true)
+                .useODirect(false)
+                .build();
+
+        final int paddedSeqLen = 16;
+        final int activeSeqLen = 3;
+        int[][] idxArr = new int[paddedSeqLen][TOP_K];
+        float[][] wgtArr = new float[paddedSeqLen][TOP_K];
+        for (int t = 0; t < paddedSeqLen; t++) {
+            if (t < activeSeqLen) {
+                idxArr[t][0] = 0;
+                idxArr[t][1] = 1;
+            } else {
+                // Pad rows route exclusively to cold experts {2..7}
+                idxArr[t][0] = 2 + ((t * 2) % 6);
+                idxArr[t][1] = 2 + ((t * 2 + 1) % 6);
+            }
+            wgtArr[t][0] = 0.6f;
+            wgtArr[t][1] = 0.4f;
+        }
+
+        try (NativeExpertStreamStore store = NativeExpertStreamStore.create(cfg);
+             INDArray wUp = Nd4j.createFromArray(upData).reshape(NUM_EXPERTS, 2 * H_EXP, D_IN);
+             INDArray wDown = Nd4j.createFromArray(downData).reshape(NUM_EXPERTS, D_IN, H_EXP);
+             INDArray x = Nd4j.createFromArray(deterministicFloats(503, paddedSeqLen * D_IN)).reshape(1, paddedSeqLen, D_IN);
+             INDArray topkIdx = Nd4j.createFromArray(idxArr).castTo(DataType.INT64).reshape(1, paddedSeqLen, TOP_K);
+             INDArray topkWgt = Nd4j.createFromArray(wgtArr).reshape(1, paddedSeqLen, TOP_K)) {
+
+            registerFusedLayer(store, upFile, downFile, upPiece, downPiece);
+            store.finalizeLayout();
+
+            store.setActiveTokenLimit(activeSeqLen);
+            INDArray streamOut;
+            try {
+                streamOut = Nd4j.exec(new MoeStreamFfn(x, topkIdx, topkWgt,
+                        store.getStoreId(), 0, MoeStreamFfn.ACT_SWIGLU, 0.0f, false, false))[0];
+            } finally {
+                store.setActiveTokenLimit(-1);
+            }
+
+            INDArray refOut = Nd4j.exec(MoeIndexedFfn.ggmlPacked(x, wUp, wDown, topkIdx, topkWgt,
+                    MoeIndexedFfn.ACT_SWIGLU, 0.0f, false, -1, -1))[0];
+            try {
+                INDArray activeStream = streamOut.get(NDArrayIndex.all(), NDArrayIndex.interval(0, activeSeqLen), NDArrayIndex.all());
+                INDArray activeRef = refOut.get(NDArrayIndex.all(), NDArrayIndex.interval(0, activeSeqLen), NDArrayIndex.all());
+                double activeDiff = Transforms.abs(activeRef.sub(activeStream)).maxNumber().doubleValue();
+                assertTrue(activeDiff < TOL, "Active token parity mismatch under activeTokenLimit: maxDiff=" + activeDiff);
+
+                INDArray padStream = streamOut.get(NDArrayIndex.all(), NDArrayIndex.interval(activeSeqLen, paddedSeqLen), NDArrayIndex.all());
+                double padMax = Transforms.abs(padStream).maxNumber().doubleValue();
+                assertEquals(0.0, padMax, 1e-6, "Padded rows >= activeTokenLimit should output zeros");
+
+                NativeExpertStreamStore.Stats stats = store.getStats();
+                assertEquals(2L, stats.getTier2SsdMisses(),
+                        "Only the 2 active-row experts {0,1} should be read from SSD (pad rows must incur 0 misses): " + stats);
+            } finally {
+                streamOut.close();
+                refOut.close();
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Scan-resistant 4-bit heat CLOCK protects hot decode experts across wide prefill wave")
+    void testScanResistantEvictionProtectsHotDecodeExpertsAcrossPrefill(@TempDir Path tempDir) throws Exception {
+        float[] upData = deterministicFloats(601, NUM_EXPERTS * 2 * H_EXP * D_IN);
+        float[] downData = deterministicFloats(602, NUM_EXPERTS * D_IN * H_EXP);
+        Path upFile = tempDir.resolve("heat_up.bin");
+        Path downFile = tempDir.resolve("heat_down.bin");
+        writeShardWithPadding(upFile, 0, floatArrayToLittleEndianBytes(upData));
+        writeShardWithPadding(downFile, 0, floatArrayToLittleEndianBytes(downData));
+
+        long upPiece = (long) (2 * H_EXP) * D_IN * 4L;
+        long downPiece = (long) D_IN * H_EXP * 4L;
+        long expertTotal = upPiece + downPiece;
+
+        NativeExpertStreamStore.Config cfg = NativeExpertStreamStore.Config.builder()
+                .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                .deviceCacheBytes(expertTotal * 4L) // 4 Tier-0 slots for 8 experts
+                .hostCacheBytes(0L)
+                .useIoUring(true)
+                .useODirect(false)
+                .build();
+
+        try (NativeExpertStreamStore store = NativeExpertStreamStore.create(cfg);
+             INDArray wUp = Nd4j.createFromArray(upData).reshape(NUM_EXPERTS, 2 * H_EXP, D_IN);
+             INDArray wDown = Nd4j.createFromArray(downData).reshape(NUM_EXPERTS, D_IN, H_EXP)) {
+
+            registerFusedLayer(store, upFile, downFile, upPiece, downPiece);
+            store.finalizeLayout();
+
+            // 1. Warm hot decode experts {0, 1} across 4 decode steps (T=1) so heat builds well above cold scans
+            int[][] hotIdx = {{0, 1}};
+            float[][] hotWgt = {{0.55f, 0.45f}};
+            for (int step = 0; step < 4; step++) {
+                verifyStepParity(store, null, wUp, wDown, true, hotIdx, hotWgt, 610 + step);
+            }
+
+            // 2. Run 4 wide-prefill passes (T=24 > carMaxTokens=16) streaming cold experts {2..7}
+            //    through the remaining 2 slots (> 4-slot pool capacity total). Under 1-bit CLOCK,
+            //    the 2nd pass wraps clockHand to slot 0 and evicts hot decode experts {0, 1};
+            //    under scan-resistant 4-bit heat CLOCK, heat==0 scan slots are recycled instead.
+            int[][] coldPairs = {{2, 3}, {4, 5}, {6, 7}, {2, 4}};
+            for (int p = 0; p < coldPairs.length; p++) {
+                int[][] prefillIdx = new int[24][TOP_K];
+                float[][] prefillWgt = new float[24][TOP_K];
+                for (int t = 0; t < 24; t++) {
+                    prefillIdx[t][0] = coldPairs[p][0];
+                    prefillIdx[t][1] = coldPairs[p][1];
+                    prefillWgt[t][0] = 0.6f;
+                    prefillWgt[t][1] = 0.4f;
+                }
+                verifyStepParity(store, null, wUp, wDown, true, prefillIdx, prefillWgt, 620 + p);
+            }
+
+            // 3. Hot decode experts {0, 1} must STILL be Tier-0 hits with 0 SSD misses!
+            NativeExpertStreamStore.Stats before = store.getStats();
+            verifyStepParity(store, null, wUp, wDown, true, hotIdx, hotWgt, 630);
+            NativeExpertStreamStore.Stats after = store.getStats();
+            assertEquals(before.getTier2SsdMisses(), after.getTier2SsdMisses(),
+                    "Hot decode experts {0,1} should survive wide prefill without SSD re-read: before="
+                            + before + " after=" + after);
+            assertEquals(before.getTier0Hits() + 2L, after.getTier0Hits(),
+                    "Expected 2 Tier-0 hits for hot decode experts {0,1}");
+        }
+    }
+
+    @Test
+    @DisplayName("Two-tensor non-gated MoE (ffn_up_exps + ffn_down_exps, ACT_CLAMPED_SQUARED_RELU) SSD offload parity")
+    void testTwoTensorNonGatedClampedSqReluSsdOffloadParity(@TempDir Path tempDir) throws Exception {
+        float[] upData = deterministicFloats(701, NUM_EXPERTS * H_EXP * D_IN);
+        float[] downData = deterministicFloats(702, NUM_EXPERTS * D_IN * H_EXP);
+
+        Path ggufPath = tempDir.resolve("nemochonk-2tensor-moe.gguf");
+        try (GGUFWriter writer = new GGUFWriter(ggufPath.toFile(), 3)) {
+            writer.addMetadata("general.architecture", "nemochonk");
+            writer.addMetadataInt("nemochonk.expert_count", NUM_EXPERTS);
+            writer.addMetadataInt("nemochonk.expert_used_count", TOP_K);
+            writer.registerTensor("blk.0.ffn_up_exps.weight", new long[]{D_IN, H_EXP, NUM_EXPERTS}, GGMLDataType.GGML_TYPE_F32);
+            writer.registerTensor("blk.0.ffn_down_exps.weight", new long[]{H_EXP, D_IN, NUM_EXPERTS}, GGMLDataType.GGML_TYPE_F32);
+            writer.writeHeader();
+            writer.writeTensorData("blk.0.ffn_up_exps.weight", floatArrayToLittleEndianBytes(upData));
+            writer.writeTensorData("blk.0.ffn_down_exps.weight", floatArrayToLittleEndianBytes(downData));
+            writer.finalizeFile();
+        }
+
+        long expertTotal = ((long) H_EXP * D_IN + (long) D_IN * H_EXP) * 4L;
+        NativeExpertStreamStore.Config cfg = NativeExpertStreamStore.Config.builder()
+                .tierMode(NativeExpertStreamStore.TierMode.AUTO)
+                .deviceCacheBytes(expertTotal * 4L)
+                .hostCacheBytes(0L)
+                .useIoUring(true)
+                .useODirect(false)
+                .build();
+
+        ConversionOptions opts = ConversionOptions.builder()
+                .forTraining(false)
+                .ssdExpertOffloadConfig(cfg)
+                .build();
+        GGMLToSameDiffConverter converter = new GGMLToSameDiffConverter(opts);
+        Map<String, INDArray> loaded;
+        try (GGUFReader reader = new GGUFReader(ggufPath.toFile())) {
+            loaded = converter.loadWeightsFromGGUF(reader, reader.getTensorInfos(), null);
+        }
+        try {
+            assertFalse(loaded.containsKey("blk.0.ffn_up_exps.weight"),
+                    "2-tensor ffn_up_exps.weight should be offloaded to NativeExpertStreamStore");
+            assertFalse(loaded.containsKey("blk.0.ffn_down_exps.weight"),
+                    "2-tensor ffn_down_exps.weight should be offloaded to NativeExpertStreamStore");
+            assertTrue(loaded.containsKey(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY));
+            NativeExpertStreamStore store = converter.getLastExpertStreamStore();
+            assertNotNull(store);
+            assertTrue(store.hasLayer(0));
+
+            try (NativeExpertStreamStore owned = store;
+                 INDArray wUp = Nd4j.createFromArray(upData).reshape(NUM_EXPERTS, H_EXP, D_IN);
+                 INDArray wDown = Nd4j.createFromArray(downData).reshape(NUM_EXPERTS, D_IN, H_EXP)) {
+
+                int[][] prefillIdx = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {1, 6}, {0, 7}};
+                float[][] prefillWgt = {{0.6f, 0.4f}, {0.5f, 0.5f}, {0.7f, 0.3f}, {0.55f, 0.45f}, {0.65f, 0.35f}, {0.5f, 0.5f}};
+                int[][] decodeIdx = {{3, 5}};
+                float[][] decodeWgt = {{0.6f, 0.4f}};
+                final float clampScale = 16.0f;
+
+                for (int mode = 0; mode < 2; mode++) {
+                    int[][] idx = (mode == 0) ? prefillIdx : decodeIdx;
+                    float[][] wgt = (mode == 0) ? prefillWgt : decodeWgt;
+                    int nTok = idx.length;
+                    try (INDArray x = Nd4j.createFromArray(deterministicFloats(710 + mode, nTok * D_IN)).reshape(1, nTok, D_IN);
+                         INDArray topkIdx = Nd4j.createFromArray(idx).castTo(DataType.INT64).reshape(1, nTok, TOP_K);
+                         INDArray topkWgt = Nd4j.createFromArray(wgt).reshape(1, nTok, TOP_K)) {
+                        INDArray refOut = Nd4j.exec(MoeIndexedFfn.ggmlPacked(x, wUp, wDown, topkIdx, topkWgt,
+                                MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, false, -1, -1))[0];
+                        INDArray ssdOut = Nd4j.exec(new MoeStreamFfn(x, topkIdx, topkWgt,
+                                owned.getStoreId(), 0, MoeStreamFfn.ACT_CLAMPED_SQUARED_RELU, clampScale, false, false))[0];
+                        try {
+                            double maxDiff = Transforms.abs(refOut.sub(ssdOut)).maxNumber().doubleValue();
+                            assertTrue(maxDiff < TOL,
+                                    "2-tensor non-gated ACT_CLAMPED_SQUARED_RELU SSD parity mismatch (mode="
+                                            + mode + "): maxDiff=" + maxDiff);
+                        } finally {
+                            refOut.close();
+                            ssdOut.close();
+                        }
+                    }
+                }
+            }
         } finally {
             for (INDArray arr : loaded.values()) {
                 if (arr != null && !arr.wasClosed()) arr.close();

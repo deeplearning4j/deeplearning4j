@@ -3918,6 +3918,10 @@ public interface NativeOps {
     throw new UnsupportedOperationException("setExpertStreamCarConfig requires rebuilt native bindings");
   }
 
+  default void setExpertStreamActiveTokenLimit(long storeId, int maxTokens) {
+    // Safe no-op on older native binaries so padded prefill remains functional.
+  }
+
   default String getExpertStreamStoreStatsJson(long storeId) {
     throw new UnsupportedOperationException("getExpertStreamStoreStatsJson requires rebuilt native bindings");
   }

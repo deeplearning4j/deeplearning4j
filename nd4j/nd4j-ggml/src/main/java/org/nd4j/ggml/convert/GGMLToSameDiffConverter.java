@@ -891,6 +891,11 @@ public class GGMLToSameDiffConverter {
                 for (Map.Entry<Integer, PendingOffloadLayer> entry : pendingOffloadLayers.entrySet()) {
                     int layerIdx = entry.getKey();
                     PendingOffloadLayer pl = entry.getValue();
+                    if (pl.gate == null && pl.up != null && pl.down != null) {
+                        // Two-tensor non-gated MoE (e.g. NemoChonk clamped squared-ReLU: ffn_up_exps + ffn_down_exps)
+                        // shares the single-up-tensor storage layout with fusedGateUp=true while preserving hExp=shape[1].
+                        pl.fusedGateUp = true;
+                    }
                     if (pl.up == null || pl.down == null || (!pl.fusedGateUp && pl.gate == null)) {
                         throw new IOException("Incomplete SSD-offloaded MoE layer " + layerIdx
                                 + " (fused=" + pl.fusedGateUp + ", gate=" + (pl.gate != null)

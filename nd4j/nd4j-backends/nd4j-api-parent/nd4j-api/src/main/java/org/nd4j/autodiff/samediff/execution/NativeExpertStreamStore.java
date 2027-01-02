@@ -404,6 +404,19 @@ public final class NativeExpertStreamStore implements AutoCloseable {
                 .setExpertStreamCarConfig(storeId, enabled, tau0, tau, maxTokens);
     }
 
+    /**
+     * Restrict active token rows processed by {@code moe_stream_ffn} to {@code [0, maxTokens)}
+     * (pass {@code <= 0} to clear the limit). Used around padded fixed-chunk prefill so trailing
+     * pad rows bypass expert routing, NVMe reads, and Tier-0 eviction without breaking frozen DSP plans.
+     */
+    public void setActiveTokenLimit(int maxTokens) {
+        if (closed.get()) {
+            return;
+        }
+        NativeOpsHolder.getInstance().getDeviceNativeOps()
+                .setExpertStreamActiveTokenLimit(storeId, maxTokens);
+    }
+
     /** Read a snapshot of live native counters and tier configuration. */
     public Stats getStats() {
         if (closed.get()) {

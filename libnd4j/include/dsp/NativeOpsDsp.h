@@ -2679,6 +2679,12 @@ SD_LIB_EXPORT void setExpertStreamCarConfig(
     sd::LongType storeId, bool enabled, float tau0, float tau, int maxTokens);
 
 /**
+ * Restrict active token rows processed by moe_stream_ffn to [0, maxTokens) (<= 0 clears).
+ * Allows fixed-chunk padded prefill plans to skip trailing pad tokens without recompilation.
+ */
+SD_LIB_EXPORT void setExpertStreamActiveTokenLimit(sd::LongType storeId, int maxTokens);
+
+/**
  * Return a thread-local JSON snapshot of ExpertStreamStore telemetry counters and tier config.
  */
 SD_LIB_EXPORT const char* getExpertStreamStoreStatsJson(sd::LongType storeId);

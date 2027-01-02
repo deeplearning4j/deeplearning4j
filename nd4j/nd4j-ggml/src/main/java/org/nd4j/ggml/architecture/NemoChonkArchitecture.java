@@ -24,6 +24,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.nd4j.autodiff.samediff.SDIndex;
 import org.nd4j.autodiff.samediff.SDVariable;
 import org.nd4j.autodiff.samediff.SameDiff;
+import org.nd4j.autodiff.samediff.execution.NativeExpertStreamStore;
 import org.nd4j.ggml.convert.ConversionOptions;
 import org.nd4j.ggml.format.GGMLMetadata;
 import org.nd4j.linalg.api.buffer.DataType;
@@ -34,6 +35,7 @@ import org.nd4j.linalg.api.ops.impl.transforms.custom.FusedLayerNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpGatedRmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.GdpPrepareInputs;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeIndexedFfn;
+import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeStreamFfn;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.MoeTopkSigmoid;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.RmsNorm;
 import org.nd4j.linalg.api.ops.impl.transforms.custom.WideStreamMixWrite;
@@ -542,26 +544,39 @@ public class NemoChonkArchitecture implements ModelArchitecture {
         SDVariable selW = sd.updateVariableNameAndReference(routerOut[0], "moe_sel_w_" + tag);
         SDVariable topkIdx = sd.updateVariableNameAndReference(routerOut[1], "moe_topk_idx_" + tag);
 
-        // 2. Sparse indexed / token-grouped routed experts in latent space (native packed MXFP4 or dense)
+        // 2. Sparse indexed / token-grouped routed experts in latent space (SSD stream, native packed MXFP4, or dense)
         SDVariable latent = linear(sd, weights, "moe_latent_down_" + tag,
                 routedIn, p + "ffn_latent_down.weight", dtype);
-        SDVariable wUpExps = weight(sd, weights, p + "ffn_up_exps.weight");
-        SDVariable wDownExps = weight(sd, weights, p + "ffn_down_exps.weight");
-        SDVariable wUpScale = optionalWeight(sd, weights, p + "ffn_up_exps.weight_scale");
-        SDVariable wDownScale = optionalWeight(sd, weights, p + "ffn_down_exps.weight_scale");
-        INDArray upQMeta = weights.get(p + "ffn_up_exps.weight.__q__");
-        INDArray downQMeta = weights.get(p + "ffn_down_exps.weight.__q__");
         SDVariable latentOut;
-        if ((upQMeta != null || downQMeta != null) && wUpScale == null && wDownScale == null) {
-            int upQ = upQMeta != null ? (int) upQMeta.getLong(0) : -1;
-            int downQ = downQMeta != null ? (int) downQMeta.getLong(0) : -1;
-            latentOut = MoeIndexedFfn.ggmlPacked(
-                    sd, latent, wUpExps, wDownExps, topkIdx, selW,
-                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false, upQ, downQ).outputVariable();
+        INDArray streamStoreIdArr = weights.get(RoutedMoeFfn.EXPERT_STREAM_STORE_ID_KEY);
+        long streamStoreId = (streamStoreIdArr != null && !streamStoreIdArr.isEmpty())
+                ? streamStoreIdArr.getLong(0) : -1L;
+        NativeExpertStreamStore streamStore = streamStoreId > 0L
+                ? NativeExpertStreamStore.lookup(streamStoreId) : null;
+        if (streamStore != null && streamStore.hasLayer(layerIdx)) {
+            latentOut = new MoeStreamFfn(
+                    sd, latent, topkIdx, selW, null,
+                    streamStoreId, layerIdx,
+                    MoeStreamFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false, false)
+                    .outputVariable();
         } else {
-            latentOut = new MoeIndexedFfn(
-                    sd, latent, wUpExps, wDownExps, topkIdx, selW, wUpScale, wDownScale,
-                    MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false).outputVariable();
+            SDVariable wUpExps = weight(sd, weights, p + "ffn_up_exps.weight");
+            SDVariable wDownExps = weight(sd, weights, p + "ffn_down_exps.weight");
+            SDVariable wUpScale = optionalWeight(sd, weights, p + "ffn_up_exps.weight_scale");
+            SDVariable wDownScale = optionalWeight(sd, weights, p + "ffn_down_exps.weight_scale");
+            INDArray upQMeta = weights.get(p + "ffn_up_exps.weight.__q__");
+            INDArray downQMeta = weights.get(p + "ffn_down_exps.weight.__q__");
+            if ((upQMeta != null || downQMeta != null) && wUpScale == null && wDownScale == null) {
+                int upQ = upQMeta != null ? (int) upQMeta.getLong(0) : -1;
+                int downQ = downQMeta != null ? (int) downQMeta.getLong(0) : -1;
+                latentOut = MoeIndexedFfn.ggmlPacked(
+                        sd, latent, wUpExps, wDownExps, topkIdx, selW,
+                        MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false, upQ, downQ).outputVariable();
+            } else {
+                latentOut = new MoeIndexedFfn(
+                        sd, latent, wUpExps, wDownExps, topkIdx, selW, wUpScale, wDownScale,
+                        MoeIndexedFfn.ACT_CLAMPED_SQUARED_RELU, c.reluClamp, false).outputVariable();
+            }
         }
         latentOut = sd.updateVariableNameAndReference(latentOut, "moe_lat_out_" + tag);
 

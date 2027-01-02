@@ -1622,10 +1622,12 @@ struct SizeClassKeyHash {
     }
 };
 
+static constexpr uint8_t kMaxHeat = 15;
+
 struct SlotMeta {
     bool valid = false;
     int64_t expertKey = -1;
-    bool secondChance = false;
+    uint8_t heat = 0;             // 4-bit saturated frequency-decaying CLOCK heat (0..15)
     int leaseCount = 0;
     bool loadedByPrefetch = false;
     bool touchedByDemand = false;
@@ -1718,10 +1720,29 @@ struct ExpertStreamStore::Impl {
     bool finalized = false;
 
     mutable std::mutex metaMu;
+    std::mutex execMu;
     std::unordered_map<int, std::unique_ptr<RegisteredLayer>> layers;
     std::vector<std::unique_ptr<SizeClassPool>> classes;
     std::unordered_map<std::string, std::unique_ptr<ShardFd>> shardFds;
     ExpertIoEngine ioEngine;
+
+    // Active token row limit for padded fixed-chunk prefill (<= 0 disables limiting)
+    std::atomic<int> activeTokenLimit{-1};
+
+    // Persistent reusable scratch buffers for executeLayer / executeWave (guarded by execMu)
+    int64_t* hostIdxPinned = nullptr;
+    size_t hostIdxCap = 0;
+    int32_t* hostIdx32Pinned = nullptr;
+    size_t hostIdx32Cap = 0;
+    int64_t* hitRemapHost = nullptr;
+    void* hitRemapDev = nullptr;
+    size_t hitRemapCap = 0;
+    int64_t* missRemapHost = nullptr;
+    void* missRemapDev = nullptr;
+    size_t missRemapCap = 0;
+    void* accumTmpDev = nullptr;
+    size_t accumTmpCapBytes = 0;
+    std::vector<int> scratchExpertToSlot;
 
     // Live telemetry counters
     std::atomic<int64_t> tier0Hits{0};
@@ -1757,7 +1778,119 @@ struct ExpertStreamStore::Impl {
         freePools();
     }
 
+    void freeScratchBuffers() {
+        const bool unified = (effectiveTier == ExpertTierMode::UNIFIED_2TIER);
+        if (hostIdxPinned != nullptr) {
+            backend->freePinnedHost(hostIdxPinned);
+            hostIdxPinned = nullptr;
+            hostIdxCap = 0;
+        }
+        if (hostIdx32Pinned != nullptr) {
+            backend->freePinnedHost(hostIdx32Pinned);
+            hostIdx32Pinned = nullptr;
+            hostIdx32Cap = 0;
+        }
+        if (hitRemapHost != nullptr) {
+            backend->freePinnedHost(hitRemapHost);
+            hitRemapHost = nullptr;
+        }
+        if (hitRemapDev != nullptr) {
+            backend->freeDevice(hitRemapDev, unified, config.deviceId);
+            hitRemapDev = nullptr;
+        }
+        hitRemapCap = 0;
+        if (missRemapHost != nullptr) {
+            backend->freePinnedHost(missRemapHost);
+            missRemapHost = nullptr;
+        }
+        if (missRemapDev != nullptr) {
+            backend->freeDevice(missRemapDev, unified, config.deviceId);
+            missRemapDev = nullptr;
+        }
+        missRemapCap = 0;
+        if (accumTmpDev != nullptr) {
+            backend->freeDevice(accumTmpDev, unified, config.deviceId);
+            accumTmpDev = nullptr;
+            accumTmpCapBytes = 0;
+        }
+        scratchExpertToSlot.clear();
+    }
+
+    bool ensureHostIdxScratch(size_t needSlots, bool need32) {
+        if (needSlots > hostIdxCap) {
+            size_t newCap = std::max<size_t>(needSlots, std::max<size_t>(64, hostIdxCap * 2));
+            if (hostIdxPinned != nullptr) {
+                backend->freePinnedHost(hostIdxPinned);
+                hostIdxPinned = nullptr;
+                hostIdxCap = 0;
+            }
+            hostIdxPinned = static_cast<int64_t*>(backend->allocatePinnedHost(newCap * sizeof(int64_t)));
+            if (hostIdxPinned == nullptr) return false;
+            hostIdxCap = newCap;
+        }
+        if (need32 && needSlots > hostIdx32Cap) {
+            size_t newCap = std::max<size_t>(needSlots, std::max<size_t>(64, hostIdx32Cap * 2));
+            if (hostIdx32Pinned != nullptr) {
+                backend->freePinnedHost(hostIdx32Pinned);
+                hostIdx32Pinned = nullptr;
+                hostIdx32Cap = 0;
+            }
+            hostIdx32Pinned = static_cast<int32_t*>(backend->allocatePinnedHost(newCap * sizeof(int32_t)));
+            if (hostIdx32Pinned == nullptr) return false;
+            hostIdx32Cap = newCap;
+        }
+        return true;
+    }
+
+    bool ensureRemapScratch(size_t needSlots) {
+        const bool isCuda = backend->isCuda();
+        const bool unified = (effectiveTier == ExpertTierMode::UNIFIED_2TIER);
+        if (needSlots > hitRemapCap) {
+            size_t newCap = std::max<size_t>(needSlots, std::max<size_t>(64, hitRemapCap * 2));
+            if (hitRemapHost != nullptr) { backend->freePinnedHost(hitRemapHost); hitRemapHost = nullptr; }
+            if (hitRemapDev != nullptr) { backend->freeDevice(hitRemapDev, unified, config.deviceId); hitRemapDev = nullptr; }
+            hitRemapCap = 0;
+            hitRemapHost = static_cast<int64_t*>(backend->allocatePinnedHost(newCap * sizeof(int64_t)));
+            if (hitRemapHost == nullptr) return false;
+            if (isCuda) {
+                hitRemapDev = backend->allocateDevice(newCap * sizeof(int64_t), unified, config.deviceId);
+                if (hitRemapDev == nullptr) return false;
+            }
+            hitRemapCap = newCap;
+        }
+        if (needSlots > missRemapCap) {
+            size_t newCap = std::max<size_t>(needSlots, std::max<size_t>(64, missRemapCap * 2));
+            if (missRemapHost != nullptr) { backend->freePinnedHost(missRemapHost); missRemapHost = nullptr; }
+            if (missRemapDev != nullptr) { backend->freeDevice(missRemapDev, unified, config.deviceId); missRemapDev = nullptr; }
+            missRemapCap = 0;
+            missRemapHost = static_cast<int64_t*>(backend->allocatePinnedHost(newCap * sizeof(int64_t)));
+            if (missRemapHost == nullptr) return false;
+            if (isCuda) {
+                missRemapDev = backend->allocateDevice(newCap * sizeof(int64_t), unified, config.deviceId);
+                if (missRemapDev == nullptr) return false;
+            }
+            missRemapCap = newCap;
+        }
+        return true;
+    }
+
+    bool ensureAccumScratch(size_t needBytes) {
+        if (needBytes <= accumTmpCapBytes && accumTmpDev != nullptr) return true;
+        const bool unified = (effectiveTier == ExpertTierMode::UNIFIED_2TIER);
+        size_t newCap = std::max<size_t>(needBytes, std::max<size_t>(4096, accumTmpCapBytes * 2));
+        if (accumTmpDev != nullptr) {
+            backend->freeDevice(accumTmpDev, unified, config.deviceId);
+            accumTmpDev = nullptr;
+            accumTmpCapBytes = 0;
+        }
+        accumTmpDev = backend->allocateDevice(newCap, unified, config.deviceId);
+        if (accumTmpDev == nullptr) return false;
+        accumTmpCapBytes = newCap;
+        return true;
+    }
+
     void freePools() {
+        freeScratchBuffers();
         const bool unified = (effectiveTier == ExpertTierMode::UNIFIED_2TIER);
         for (auto& cls : classes) {
             cls->devGateView.reset();
@@ -1985,17 +2118,21 @@ struct ExpertStreamStore::Impl {
                 return idx;
             }
         }
-        // Standard CLOCK second-chance sweep (2 passes)
-        for (int pass = 0; pass < 2; ++pass) {
+        // Scan-resistant multi-bit frequency-decaying CLOCK sweep:
+        // Pass 0 recycles any unleased heat==0 (wide-prefill / unconsumed prefetch) slot WITHOUT
+        // decaying hot decode experts. Passes 1..5 halve heat (15 -> 7 -> 3 -> 1 -> 0) only when
+        // all unleased slots are warm (normal decode working-set aging).
+        for (int pass = 0; pass < 6; ++pass) {
             for (int i = 0; i < limit; ++i) {
                 int idx = (clockHand + i) % limit;
                 SlotMeta& sm = slots[static_cast<size_t>(idx)];
                 if (sm.disabled || sm.leaseCount > 0) continue;
-                if (sm.secondChance) {
-                    sm.secondChance = false;
-                } else {
+                if (sm.heat == 0) {
                     clockHand = (idx + 1) % limit;
                     return idx;
+                }
+                if (pass > 0) {
+                    sm.heat >>= 1;
                 }
             }
         }
@@ -2013,7 +2150,7 @@ struct ExpertStreamStore::Impl {
             }
             sm.valid = false;
             sm.expertKey = -1;
-            sm.secondChance = false;
+            sm.heat = 0;
             sm.loadedByPrefetch = false;
             sm.touchedByDemand = false;
         }
@@ -2091,7 +2228,7 @@ struct ExpertStreamStore::Impl {
     // Apply opt-in decode-only bounded Cache-Aware Routing (CAR) on host routing arrays.
     void applyBoundedCarLocked(int layerIdx, SizeClassPool& pool, int numExperts,
                                int64_t numTokens, int topK,
-                               std::vector<int64_t>& hostIdx,
+                               int64_t* hostIdx,
                                std::vector<float>& hostWgt,
                                const std::vector<float>& hostProbs) {
         if (hostProbs.size() < static_cast<size_t>(numTokens * numExperts)) return;
@@ -2179,7 +2316,9 @@ struct ExpertStreamStore::Impl {
                        RegisteredLayer& rl,
                        SizeClassPool& pool,
                        NDArray* x,
-                       const std::vector<int64_t>& hostIdx,
+                       const int64_t* hostIdx,
+                       size_t totalSlots,
+                       size_t effectiveSlots,
                        NDArray* topkWeightsForWave,
                        NDArray* output,
                        const std::vector<int>& waveExperts,
@@ -2187,13 +2326,22 @@ struct ExpertStreamStore::Impl {
                        int topK,
                        int actKind,
                        float clampScale,
-                       bool accumulate) {
+                       bool accumulate,
+                       bool isDecodeStep) {
         const auto& d = rl.desc;
         const bool discrete3Tier = (effectiveTier == ExpertTierMode::DISCRETE_3TIER);
         const bool hasHostCache = (discrete3Tier && pool.capacityHostSlots > 0);
         const int layerIdx = d.layerIdx;
+        const int numExperts = std::max(1, d.numExperts);
+        const uint8_t hitBoost = isDecodeStep ? 3 : 1;
+        const uint8_t admitHeat = isDecodeStep ? 2 : 0;  // scan-resistant wide-prefill admission
 
-        std::unordered_map<int, int> hitExpertToDevSlot;
+        if (scratchExpertToSlot.size() < static_cast<size_t>(numExperts)) {
+            scratchExpertToSlot.assign(static_cast<size_t>(numExperts), -1);
+        }
+
+        std::vector<int> hitExperts;
+        hitExperts.reserve(waveExperts.size());
         std::vector<MissLoadPlan> misses;
         std::vector<int> leasedDevSlots;
         std::vector<int> leasedHostSlots;
@@ -2210,12 +2358,13 @@ struct ExpertStreamStore::Impl {
                     int s = it->second;
                     SlotMeta& sm = pool.devSlots[static_cast<size_t>(s)];
                     sm.leaseCount++;
-                    sm.secondChance = true;
+                    sm.heat = static_cast<uint8_t>(std::min<int>(kMaxHeat, static_cast<int>(sm.heat) + hitBoost));
                     if (sm.loadedByPrefetch && !sm.touchedByDemand) {
                         prefetchHits.fetch_add(1, std::memory_order_relaxed);
                     }
                     sm.touchedByDemand = true;
-                    hitExpertToDevSlot.emplace(e, s);
+                    scratchExpertToSlot[static_cast<size_t>(e)] = s;
+                    hitExperts.push_back(e);
                     leasedDevSlots.push_back(s);
                     tier0Hits.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -2224,11 +2373,12 @@ struct ExpertStreamStore::Impl {
             // Pass 2 leases victim Tier-0 slots (and Tier-1 slots in DISCRETE_3TIER) for misses.
             int stagingCursor = 0;
             for (int e : waveExperts) {
-                if (hitExpertToDevSlot.find(e) != hitExpertToDevSlot.end()) continue;
+                if (scratchExpertToSlot[static_cast<size_t>(e)] >= 0) continue;
                 int64_t key = packExpertKey(layerIdx, e);
                 int devVictim = selectVictimLocked(pool.devSlots, pool.devClockHand, pool.capacityDeviceSlots);
                 if (devVictim < 0) {
-                    // Rollback leases
+                    // Rollback leases and clear flat scratch table
+                    for (int he : hitExperts) scratchExpertToSlot[static_cast<size_t>(he)] = -1;
                     for (int s : leasedDevSlots) pool.devSlots[static_cast<size_t>(s)].leaseCount--;
                     for (int s : leasedHostSlots) pool.hostSlots[static_cast<size_t>(s)].leaseCount--;
                     return Status::VALIDATION;
@@ -2250,7 +2400,8 @@ struct ExpertStreamStore::Impl {
                     if (hit != pool.hostExpertToSlot.end()) {
                         int hs = hit->second;
                         pool.hostSlots[static_cast<size_t>(hs)].leaseCount++;
-                        pool.hostSlots[static_cast<size_t>(hs)].secondChance = true;
+                        SlotMeta& hsm = pool.hostSlots[static_cast<size_t>(hs)];
+                        hsm.heat = static_cast<uint8_t>(std::min<int>(kMaxHeat, static_cast<int>(hsm.heat) + hitBoost));
                         leasedHostSlots.push_back(hs);
                         plan.hostSlot = hs;
                         plan.tier1Hit = true;
@@ -2258,6 +2409,7 @@ struct ExpertStreamStore::Impl {
                     } else {
                         int hostVictim = selectVictimLocked(pool.hostSlots, pool.hostClockHand, pool.capacityHostSlots);
                         if (hostVictim < 0) {
+                            for (int he : hitExperts) scratchExpertToSlot[static_cast<size_t>(he)] = -1;
                             for (int s : leasedDevSlots) pool.devSlots[static_cast<size_t>(s)].leaseCount--;
                             for (int s : leasedHostSlots) pool.hostSlots[static_cast<size_t>(s)].leaseCount--;
                             return Status::VALIDATION;
@@ -2293,33 +2445,34 @@ struct ExpertStreamStore::Impl {
             }
         };
 
-        // Ensure prior compute kernels reading any evicted Tier-0 device slot have retired
-        // before overwriting those slots on h2dStream or via unified/CPU SSD reads.
-        if (reusedExecutedDeviceSlot && !misses.empty() && backend->isCuda()) {
-            // Sync compute stream safely via empty copyD2H/stream wait when reusing an active GPU slot.
+        // Ensure prior compute kernels reading any evicted Tier-0 device slot — or any prior wave's
+        // async H2D DMA from hitRemapHost/missRemapHost — have retired before overwriting them.
+        if (backend->isCuda() && ((reusedExecutedDeviceSlot && !misses.empty()) || accumulate)) {
             uint32_t dummy = 0;
-            // Calling syncH2DHost ensures any earlier H2D finished; compute stream sync handled below
-            // via LaunchContext stream synchronization through NDArray::synchronize or copyD2H.
-            (void)dummy;
             if (x != nullptr && x->specialBuffer() != nullptr) {
                 backend->copyD2H(&dummy, x->specialBuffer(), std::min<size_t>(sizeof(dummy), x->sizeOfT()), context);
             }
         }
 
-        // Helper to invoke moeIndexedFfnExtended with a host-built remapped slot index vector.
-        auto runMoePass = [&](const std::vector<int64_t>& remappedSlots, NDArray* dstOut) {
-            std::vector<LongType> idxShape;
-            for (int r = 0; r < x->rankOf() - 1; ++r) idxShape.push_back(x->sizeAt(r));
-            idxShape.push_back(static_cast<LongType>(topK));
-            NDArray slotIdxArr('c', idxShape, DataType::INT64, context);
-            const size_t idxBytes = remappedSlots.size() * sizeof(int64_t);
+        std::vector<LongType> idxShape;
+        idxShape.reserve(static_cast<size_t>(x->rankOf()));
+        for (int r = 0; r < x->rankOf() - 1; ++r) idxShape.push_back(x->sizeAt(r));
+        idxShape.push_back(static_cast<LongType>(topK));
+        auto* idxShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(DataType::INT64, 'c', idxShape);
+        const size_t idxBytes = totalSlots * sizeof(int64_t);
+
+        // Zero-allocation helper to invoke moeIndexedFfnExtended with persistent remap buffers.
+        auto runMoePass = [&](int64_t* remapHost, void* remapDev, NDArray* dstOut) {
+            DataBuffer* slotDb = nullptr;
             if (backend->isCuda()) {
-                backend->copyH2DSync(slotIdxArr.specialBuffer(), remappedSlots.data(), idxBytes, context);
-                slotIdxArr.tickWriteDevice();
+                backend->copyH2DSync(remapDev, remapHost, idxBytes, context);
+                slotDb = new DataBuffer(nullptr, remapDev, idxBytes, DataType::INT64, false, false, nullptr);
+                slotDb->writeSpecial();
             } else {
-                std::memcpy(slotIdxArr.buffer(), remappedSlots.data(), idxBytes);
-                slotIdxArr.tickWriteHost();
+                slotDb = new DataBuffer(remapHost, nullptr, idxBytes, DataType::INT64, false, false, nullptr);
+                slotDb->writePrimary();
             }
+            NDArray slotIdxArr(slotDb, idxShapeInfo, context, 0, true);
 
 #if !defined(SD_VULKAN)
             ops::helpers::moeIndexedFfnExtended(
@@ -2341,6 +2494,25 @@ struct ExpertStreamStore::Impl {
             sd_printf("ExpertStreamStore: moeIndexedFfnExtended is not yet implemented for the Vulkan backend.\n", "");
             (void)dstOut;
 #endif
+        };
+
+        auto runMoePassAccum = [&](int64_t* remapHost, void* remapDev) -> bool {
+            const size_t outBytes = static_cast<size_t>(output->lengthOf()) * static_cast<size_t>(output->sizeOfT());
+            if (!ensureAccumScratch(outBytes)) return false;
+            auto outShape = shapeVecOf(output);
+            auto* tmpShapeInfo = ConstantShapeHelper::getInstance().createShapeInfo(output->dataType(), 'c', outShape);
+            DataBuffer* tmpDb = nullptr;
+            if (backend->isCuda()) {
+                tmpDb = new DataBuffer(nullptr, accumTmpDev, outBytes, output->dataType(), false, false, nullptr);
+                tmpDb->writeSpecial();
+            } else {
+                tmpDb = new DataBuffer(accumTmpDev, nullptr, outBytes, output->dataType(), false, false, nullptr);
+                tmpDb->writePrimary();
+            }
+            NDArray tmpOut(tmpDb, tmpShapeInfo, context, 0, true);
+            runMoePass(remapHost, remapDev, &tmpOut);
+            backend->accumulateInto(context, output, &tmpOut);
+            return true;
         };
 
         // 2. Kick off async SSD reads + Tier-1 H2D transfers for misses BEFORE launching hit pass!
@@ -2401,7 +2573,7 @@ struct ExpertStreamStore::Impl {
         }
 
         // 3. PASS 1 (RESIDENT HITS): runs on compute stream IN PARALLEL with SSD + H2D miss transfers!
-        const bool hasHits = !hitExpertToDevSlot.empty();
+        const bool hasHits = !hitExperts.empty();
         const bool hasMisses = !misses.empty();
         bool outputWritten = accumulate;
 
@@ -2409,21 +2581,24 @@ struct ExpertStreamStore::Impl {
             if (hasMisses) {
                 overlapWaves.fetch_add(1, std::memory_order_relaxed);
             }
-            std::vector<int64_t> hitRemap(hostIdx.size(), -1);
-            for (size_t i = 0; i < hostIdx.size(); ++i) {
-                auto it = hitExpertToDevSlot.find(static_cast<int>(hostIdx[i]));
-                if (it != hitExpertToDevSlot.end()) {
-                    hitRemap[i] = it->second;
-                }
+            for (size_t i = 0; i < effectiveSlots; ++i) {
+                const int64_t e = hostIdx[i];
+                hitRemapHost[i] = (e >= 0 && e < numExperts) ? scratchExpertToSlot[static_cast<size_t>(e)] : -1;
+            }
+            for (size_t i = effectiveSlots; i < totalSlots; ++i) {
+                hitRemapHost[i] = -1;
+            }
+            for (int he : hitExperts) {
+                scratchExpertToSlot[static_cast<size_t>(he)] = -1;
             }
             if (!outputWritten) {
-                runMoePass(hitRemap, output);
+                runMoePass(hitRemapHost, hitRemapDev, output);
                 outputWritten = true;
             } else {
-                auto outShape = shapeVecOf(output);
-                NDArray hitTmp('c', outShape, output->dataType(), context);
-                runMoePass(hitRemap, &hitTmp);
-                backend->accumulateInto(context, output, &hitTmp);
+                if (!runMoePassAccum(hitRemapHost, hitRemapDev)) {
+                    releaseAllLeases();
+                    return Status::VALIDATION;
+                }
             }
         }
 
@@ -2478,25 +2653,23 @@ struct ExpertStreamStore::Impl {
             }
 
             // Publish loaded miss slots into cache maps ONLY after all reads & copies succeeded
-            std::unordered_map<int, int> missExpertToDevSlot;
-            missExpertToDevSlot.reserve(misses.size());
             {
                 std::lock_guard<std::mutex> lk(metaMu);
                 for (const auto& m : misses) {
                     SlotMeta& dsm = pool.devSlots[static_cast<size_t>(m.devSlot)];
                     dsm.valid = true;
                     dsm.expertKey = m.expertKey;
-                    dsm.secondChance = true;
+                    dsm.heat = admitHeat;
                     dsm.loadedByPrefetch = false;
                     dsm.touchedByDemand = true;
                     pool.devExpertToSlot[m.expertKey] = m.devSlot;
-                    missExpertToDevSlot.emplace(m.expertIdx, m.devSlot);
+                    scratchExpertToSlot[static_cast<size_t>(m.expertIdx)] = m.devSlot;
 
                     if (hasHostCache && !m.tier1Hit && m.hostSlot >= 0) {
                         SlotMeta& hsm = pool.hostSlots[static_cast<size_t>(m.hostSlot)];
                         hsm.valid = true;
                         hsm.expertKey = m.expertKey;
-                        hsm.secondChance = true;
+                        hsm.heat = admitHeat;
                         hsm.loadedByPrefetch = false;
                         hsm.touchedByDemand = true;
                         pool.hostExpertToSlot[m.expertKey] = m.hostSlot;
@@ -2504,23 +2677,26 @@ struct ExpertStreamStore::Impl {
                 }
             }
 
-            // Build remapped slot index for misses (hits -> -1)
-            std::vector<int64_t> missRemap(hostIdx.size(), -1);
-            for (size_t i = 0; i < hostIdx.size(); ++i) {
-                auto it = missExpertToDevSlot.find(static_cast<int>(hostIdx[i]));
-                if (it != missExpertToDevSlot.end()) {
-                    missRemap[i] = it->second;
-                }
+            // Build remapped slot index for misses (hits & padded rows -> -1)
+            for (size_t i = 0; i < effectiveSlots; ++i) {
+                const int64_t e = hostIdx[i];
+                missRemapHost[i] = (e >= 0 && e < numExperts) ? scratchExpertToSlot[static_cast<size_t>(e)] : -1;
+            }
+            for (size_t i = effectiveSlots; i < totalSlots; ++i) {
+                missRemapHost[i] = -1;
+            }
+            for (const auto& m : misses) {
+                scratchExpertToSlot[static_cast<size_t>(m.expertIdx)] = -1;
             }
 
             if (!outputWritten) {
-                runMoePass(missRemap, output);
+                runMoePass(missRemapHost, missRemapDev, output);
                 outputWritten = true;
             } else {
-                auto outShape = shapeVecOf(output);
-                NDArray missTmp('c', outShape, output->dataType(), context);
-                runMoePass(missRemap, &missTmp);
-                backend->accumulateInto(context, output, &missTmp);
+                if (!runMoePassAccum(missRemapHost, missRemapDev)) {
+                    releaseAllLeases();
+                    return Status::VALIDATION;
+                }
             }
         }
 
@@ -2557,40 +2733,57 @@ struct ExpertStreamStore::Impl {
             pool = classes[static_cast<size_t>(rl->classIdx)].get();
         }
 
+        std::lock_guard<std::mutex> execLk(execMu);
+
         const LongType dIn = x->sizeAt(-1);
         const LongType numTokens = dIn > 0 ? (x->lengthOf() / dIn) : 0;
         const int topK = static_cast<int>(topkIdx->sizeAt(-1));
         if (numTokens <= 0 || topK <= 0) return Status::OK;
 
+        const int limit = activeTokenLimit.load(std::memory_order_acquire);
+        const LongType effectiveTokens = (limit > 0 && static_cast<LongType>(limit) < numTokens)
+            ? static_cast<LongType>(limit)
+            : numTokens;
         const size_t totalSlots = static_cast<size_t>(numTokens) * static_cast<size_t>(topK);
-        std::vector<int64_t> hostIdx(totalSlots);
+        const size_t effectiveSlots = static_cast<size_t>(effectiveTokens) * static_cast<size_t>(topK);
+        const bool isInt64Idx = (topkIdx->dataType() == DataType::INT64);
+
+        if (!ensureHostIdxScratch(totalSlots, !isInt64Idx) || !ensureRemapScratch(totalSlots)) {
+            return Status::VALIDATION;
+        }
+
         if (backend->isCuda()) {
             NDArray::prepareSpecialUse({}, {topkIdx});
-            if (topkIdx->dataType() == DataType::INT64) {
-                if (!backend->copyD2H(hostIdx.data(), topkIdx->specialBuffer(), totalSlots * sizeof(int64_t), context)) {
+            if (isInt64Idx) {
+                if (!backend->copyD2H(hostIdxPinned, topkIdx->specialBuffer(), effectiveSlots * sizeof(int64_t), context)) {
                     return Status::VALIDATION;
                 }
             } else {
-                std::vector<int32_t> tmp32(totalSlots);
-                if (!backend->copyD2H(tmp32.data(), topkIdx->specialBuffer(), totalSlots * sizeof(int32_t), context)) {
+                if (!backend->copyD2H(hostIdx32Pinned, topkIdx->specialBuffer(), effectiveSlots * sizeof(int32_t), context)) {
                     return Status::VALIDATION;
                 }
-                for (size_t i = 0; i < totalSlots; ++i) hostIdx[i] = static_cast<int64_t>(tmp32[i]);
+                for (size_t i = 0; i < effectiveSlots; ++i) hostIdxPinned[i] = static_cast<int64_t>(hostIdx32Pinned[i]);
             }
         } else {
             NDArray::preparePrimaryUse({}, {topkIdx});
-            if (topkIdx->dataType() == DataType::INT64) {
-                std::memcpy(hostIdx.data(), topkIdx->buffer(), totalSlots * sizeof(int64_t));
+            if (isInt64Idx) {
+                std::memcpy(hostIdxPinned, topkIdx->buffer(), effectiveSlots * sizeof(int64_t));
             } else {
                 const auto* p32 = static_cast<const int32_t*>(topkIdx->buffer());
-                for (size_t i = 0; i < totalSlots; ++i) hostIdx[i] = static_cast<int64_t>(p32[i]);
+                for (size_t i = 0; i < effectiveSlots; ++i) hostIdxPinned[i] = static_cast<int64_t>(p32[i]);
             }
         }
+        for (size_t i = effectiveSlots; i < totalSlots; ++i) {
+            hostIdxPinned[i] = -1;
+        }
+
+        const bool isDecodeStep = (effectiveTokens <= static_cast<LongType>(std::max(1, config.carMaxTokens)));
 
         // Opt-in decode-only bounded Cache-Aware Routing (prefill always stays 100% exact)
         NDArray* effectiveWeights = topkWeights;
         std::unique_ptr<NDArray> carWeightsOwned;
         if (config.carEnabled && allowCar && routerProbsOpt != nullptr
+            && effectiveTokens == numTokens
             && numTokens <= static_cast<LongType>(config.carMaxTokens)) {
             const int numExperts = rl->desc.numExperts;
             std::vector<float> hostWgt(totalSlots, 0.0f);
@@ -2634,7 +2827,7 @@ struct ExpertStreamStore::Impl {
                 int64_t beforeSubs = carSubstitutions.load(std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> lk(metaMu);
-                    applyBoundedCarLocked(layerIdx, *pool, numExperts, numTokens, topK, hostIdx, hostWgt, hostProbs);
+                    applyBoundedCarLocked(layerIdx, *pool, numExperts, numTokens, topK, hostIdxPinned, hostWgt, hostProbs);
                 }
                 if (carSubstitutions.load(std::memory_order_relaxed) > beforeSubs) {
                     auto wgtShape = shapeVecOf(topkWeights);
@@ -2652,13 +2845,15 @@ struct ExpertStreamStore::Impl {
             }
         }
 
-        // Deduplicate active experts and record auto-histogram decode counts
+        // Deduplicate active experts over [0, effectiveSlots) only and record auto-histogram decode counts
         const int numExperts = rl->desc.numExperts;
         std::vector<int> uniqueActive;
         std::vector<uint8_t> seen(static_cast<size_t>(std::max(1, numExperts)), 0);
-        for (int64_t e : hostIdx) {
+        const bool recordDecodeHist = (config.autoHistogram && isDecodeStep && effectiveTokens == numTokens);
+        for (size_t i = 0; i < effectiveSlots; ++i) {
+            const int64_t e = hostIdxPinned[i];
             if (e < 0 || e >= numExperts) continue;
-            if (config.autoHistogram && numTokens <= static_cast<LongType>(config.carMaxTokens) && rl->countsInitialized) {
+            if (recordDecodeHist && rl->countsInitialized) {
                 rl->routeCounts[static_cast<size_t>(e)].fetch_add(1, std::memory_order_relaxed);
             }
             if (!seen[static_cast<size_t>(e)]) {
@@ -2666,8 +2861,7 @@ struct ExpertStreamStore::Impl {
                 uniqueActive.push_back(static_cast<int>(e));
             }
         }
-        if (config.autoHistogram && numTokens <= static_cast<LongType>(config.carMaxTokens)
-            && !config.histogramPath.empty() && config.autoHistogramFlushTokens > 0) {
+        if (recordDecodeHist && !config.histogramPath.empty() && config.autoHistogramFlushTokens > 0) {
             int64_t toks = decodeTokensSinceFlush.fetch_add(numTokens, std::memory_order_relaxed) + numTokens;
             if (toks >= config.autoHistogramFlushTokens) {
                 decodeTokensSinceFlush.store(0, std::memory_order_relaxed);
@@ -2688,8 +2882,9 @@ struct ExpertStreamStore::Impl {
 
         // Fast single-wave path (covers all decode steps and typical prefill)
         if (static_cast<int>(uniqueActive.size()) <= maxWaveCap) {
-            return executeWave(context, *rl, *pool, x, hostIdx, effectiveWeights, output,
-                               uniqueActive, numTokens, topK, actKind, clampScale, false);
+            return executeWave(context, *rl, *pool, x, hostIdxPinned, totalSlots, effectiveSlots,
+                               effectiveWeights, output, uniqueActive, numTokens, topK, actKind,
+                               clampScale, false, isDecodeStep);
         }
 
         // Multi-wave split path (wide prefill where active union > activeDeviceSlots):
@@ -2716,8 +2911,9 @@ struct ExpertStreamStore::Impl {
             size_t end = std::min(ordered.size(), offset + static_cast<size_t>(maxWaveCap));
             std::vector<int> wave(ordered.begin() + static_cast<ptrdiff_t>(offset),
                                   ordered.begin() + static_cast<ptrdiff_t>(end));
-            Status st = executeWave(context, *rl, *pool, x, hostIdx, effectiveWeights, output,
-                                    wave, numTokens, topK, actKind, clampScale, !firstWave);
+            Status st = executeWave(context, *rl, *pool, x, hostIdxPinned, totalSlots, effectiveSlots,
+                                    effectiveWeights, output, wave, numTokens, topK, actKind,
+                                    clampScale, !firstWave, isDecodeStep);
             if (st != Status::OK) return st;
             firstWave = false;
         }
@@ -2804,7 +3000,7 @@ struct ExpertStreamStore::Impl {
                 if (ok) {
                     sm.valid = true;
                     sm.expertKey = j.key;
-                    sm.secondChance = false;
+                    sm.heat = 0;
                     sm.loadedByPrefetch = true;
                     sm.touchedByDemand = false;
                     map[j.key] = j.slot;
@@ -2981,7 +3177,7 @@ struct ExpertStreamStore::Impl {
                     if (!ok) {
                         evictSlotLocked(pool.devSlots, pool.devExpertToSlot, item.devSlot);
                     } else {
-                        sm.secondChance = true;
+                        sm.heat = 6;
                     }
                     if (sm.leaseCount > 0) sm.leaseCount--;
                 }
@@ -2990,7 +3186,7 @@ struct ExpertStreamStore::Impl {
                     if (!ok) {
                         evictSlotLocked(pool.hostSlots, pool.hostExpertToSlot, item.hostSlot);
                     } else {
-                        sm.secondChance = true;
+                        sm.heat = 6;
                     }
                     if (sm.leaseCount > 0) sm.leaseCount--;
                 }
@@ -3205,6 +3401,10 @@ void ExpertStreamStore::setCarConfig(bool enabled, float tau0, float tau, int ma
     _impl->config.carTau0 = tau0;
     _impl->config.carTau = tau;
     _impl->config.carMaxTokens = std::max(1, maxTokens);
+}
+
+void ExpertStreamStore::setActiveTokenLimit(int maxTokens) {
+    _impl->activeTokenLimit.store(maxTokens, std::memory_order_release);
 }
 
 bool ExpertStreamStore::isFinalized() const {

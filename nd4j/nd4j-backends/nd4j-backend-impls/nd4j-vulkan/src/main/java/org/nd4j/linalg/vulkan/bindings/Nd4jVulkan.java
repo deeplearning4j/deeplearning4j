@@ -8682,6 +8682,12 @@ public native void setExpertStreamCarConfig(
     @Cast("sd::LongType") long storeId, @Cast("bool") boolean enabled, float tau0, float tau, int maxTokens);
 
 /**
+ * Restrict active token rows processed by moe_stream_ffn to [0, maxTokens) (<= 0 clears).
+ * Allows fixed-chunk padded prefill plans to skip trailing pad tokens without recompilation.
+ */
+public native void setExpertStreamActiveTokenLimit(@Cast("sd::LongType") long storeId, int maxTokens);
+
+/**
  * Return a thread-local JSON snapshot of ExpertStreamStore telemetry counters and tier config.
  */
 public native @Cast("char*") String getExpertStreamStoreStatsJson(@Cast("sd::LongType") long storeId);

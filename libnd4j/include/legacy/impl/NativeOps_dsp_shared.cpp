@@ -2179,6 +2179,11 @@ void setExpertStreamCarConfig(
   if (store) store->setCarConfig(enabled, tau0, tau, maxTokens);
 }
 
+void setExpertStreamActiveTokenLimit(sd::LongType storeId, int maxTokens) {
+  auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
+  if (store) store->setActiveTokenLimit(maxTokens);
+}
+
 const char* getExpertStreamStoreStatsJson(sd::LongType storeId) {
   static thread_local std::string json;
   auto store = sd::execution::ExpertStreamStore::lookupStore(static_cast<int64_t>(storeId));
