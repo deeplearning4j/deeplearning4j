@@ -26,6 +26,53 @@
         }
       ]
     },
+    "tokenizers": {
+      "description": "Native tokenizers (libtokenizers, tokenizers-native-preset, tokenizers-native for Linux x86_64/arm64, Windows, macOS, ~35 MB)",
+      "stagingRepositoryId": "org.eclipse.deeplearning4j--fd9e1eab-7ea8-4358-b461-7ad406c81f15",
+      "portalDeploymentId": "658632f6-d336-4b76-babf-6233bd08377a",
+      "portalState": "PUBLISHED",
+      "excludeArtifacts": "",
+      "onlyArtifacts": "libtokenizers,tokenizers-native-preset,tokenizers-native",
+      "skipPublished": true,
+      "steps": [
+        {
+          "id": "linux-x86_64",
+          "kind": "publish-staged",
+          "sourceRunId": "53120259286",
+          "artifactPattern": "release-worker-linux-x86_64",
+          "status": "completed",
+          "lastRunId": 53249509644,
+          "uploadedMb": 40.05
+        },
+        {
+          "id": "linux-arm64",
+          "kind": "publish-staged",
+          "sourceRunId": "53115721848",
+          "artifactPattern": "release-worker-linux-arm64",
+          "status": "completed",
+          "lastRunId": 53249529158,
+          "uploadedMb": 19.86
+        },
+        {
+          "id": "win-x86_64",
+          "kind": "publish-staged",
+          "sourceRunId": "53115724703",
+          "artifactPattern": "release-worker-windows-x86_64",
+          "status": "completed",
+          "lastRunId": 53250022550,
+          "uploadedMb": 7.27
+        },
+        {
+          "id": "mac-arm64",
+          "kind": "publish-staged",
+          "sourceRunId": "53115727135",
+          "artifactPattern": "release-worker-macos-14-arm64",
+          "status": "completed",
+          "lastRunId": 53250039360,
+          "uploadedMb": 12.17
+        }
+      ]
+    },
     "vulkan-tpu-hexagon": {
       "description": "Vulkan (all 6 platforms incl. android-arm64-vulkan) + TPU + Hexagon (~550 MB)",
       "stagingRepositoryId": "org.eclipse.deeplearning4j--1b6a600e-cee3-4db1-ae52-a3dbc112c8c5",

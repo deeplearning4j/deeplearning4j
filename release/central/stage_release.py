@@ -118,6 +118,21 @@ def build_default_plan(
                 _step("java-only", "java-only", artifact_pattern=""),
             ],
         },
+        "tokenizers": {
+            "description": "Native tokenizers (libtokenizers, tokenizers-native-preset, tokenizers-native for Linux x86_64/arm64, Windows, macOS, ~35 MB)",
+            "stagingRepositoryId": None,
+            "portalDeploymentId": None,
+            "portalState": None,
+            "excludeArtifacts": "",
+            "onlyArtifacts": "libtokenizers,tokenizers-native-preset,tokenizers-native",
+            "skipPublished": True,
+            "steps": [
+                _step("linux-x86_64", "publish-staged", r.get("linux-x86_64-cpu", ""), "release-worker-linux-x86_64"),
+                _step("linux-arm64", "publish-staged", r.get("linux-arm64-cpu", ""), "release-worker-linux-arm64"),
+                _step("win-x86_64", "publish-staged", r.get("windows-x86_64-cpu", ""), "release-worker-windows-x86_64"),
+                _step("mac-arm64", "publish-staged", r.get("mac-arm64-cpu", ""), "release-worker-macos-14-arm64"),
+            ],
+        },
         "vulkan-tpu-hexagon": {
             "description": "Vulkan (all 6 platforms incl. android-arm64-vulkan) + TPU + Hexagon (~550 MB)",
             "stagingRepositoryId": None,

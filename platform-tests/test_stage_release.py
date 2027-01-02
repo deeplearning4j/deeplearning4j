@@ -66,6 +66,12 @@ class StageReleaseTests(unittest.TestCase):
             self.assertEqual(0, rc)
             plan = stage_release.load_plan(plan_path)
             self.assertIn("vulkan-tpu-hexagon", plan["lanes"])
+            self.assertIn("tokenizers", plan["lanes"])
+            self.assertEqual(
+                "libtokenizers,tokenizers-native-preset,tokenizers-native",
+                plan["lanes"]["tokenizers"]["onlyArtifacts"],
+            )
+            self.assertEqual(4, len(plan["lanes"]["tokenizers"]["steps"]))
             self.assertIn("sdx-aot", plan["lanes"])
             self.assertIn("nd4j-sdx", plan["lanes"])
             self.assertEqual(2, len(plan["lanes"]["sdx-aot"]["steps"]))
