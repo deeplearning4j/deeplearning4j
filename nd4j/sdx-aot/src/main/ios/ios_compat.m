@@ -19,11 +19,13 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #include <errno.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 
 #define SDX_IOS_WEAK __attribute__((weak))
 
@@ -122,6 +124,50 @@ SDX_IOS_WEAK int64_t Java_com_sun_management_internal_OperatingSystemImpl_getTot
         return (int64_t)memsize;
     }
     return -1;
+}
+
+SDX_IOS_WEAK int64_t Java_com_sun_management_internal_OperatingSystemImpl_getFreeMemorySize0(
+        void *environment, void *obj) {
+    (void)environment;
+    (void)obj;
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 0;
+    if (host_page_size(host, &page_size) != KERN_SUCCESS || page_size == 0) {
+        return -1;
+    }
+    vm_statistics64_data_t vm_stat;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm_stat, &count) != KERN_SUCCESS) {
+        return -1;
+    }
+    uint64_t free_pages = (uint64_t)vm_stat.free_count + (uint64_t)vm_stat.inactive_count;
+    return (int64_t)(free_pages * (uint64_t)page_size);
+}
+
+SDX_IOS_WEAK int32_t Java_com_sun_management_internal_OperatingSystemImpl_getHostOnlineCpuCount0(
+        void *environment, void *obj) {
+    (void)environment;
+    (void)obj;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 0) {
+        return -1;
+    }
+    return (int32_t)n;
+}
+
+SDX_IOS_WEAK double Java_com_sun_management_internal_OperatingSystemImpl_getCpuLoad0(
+        void *environment, void *obj) {
+    (void)environment;
+    (void)obj;
+    return -1.0;
+}
+
+SDX_IOS_WEAK double Java_com_sun_management_internal_OperatingSystemImpl_getSingleCpuLoad0(
+        void *environment, void *obj, int32_t cpuNum) {
+    (void)environment;
+    (void)obj;
+    (void)cpuNum;
+    return -1.0;
 }
 
 SDX_IOS_WEAK void Java_apple_security_KeychainStore__1scanKeychain(void *env, void *obj) {
